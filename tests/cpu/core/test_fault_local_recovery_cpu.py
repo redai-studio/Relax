@@ -10,6 +10,7 @@ by these local recovery tests.
 import threading
 import time
 from dataclasses import asdict
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -26,6 +27,18 @@ from relax.utils.fault_events.recovery import expected_evidence
 from relax.utils.fault_events.runtime import FaultEventRuntime
 
 
+ROOT = Path(__file__).resolve().parents[3]
+Roles = ROLES
+_active_monkeypatch: pytest.MonkeyPatch | None = None
+
+
+def _restore_module_dict(module, saved):
+    for key in list(module.__dict__):
+        if key not in saved:
+            del module.__dict__[key]
+    module.__dict__.update(saved)
+
+
 class Remote:
     def __init__(self, function):
         self.remote = function
@@ -33,6 +46,7 @@ class Remote:
 
 @pytest.fixture(autouse=True)
 def cpu_algorithm_registry(monkeypatch):
+    global _active_monkeypatch
     # Controller recovery resolves roles through the registry; substitute the
     # same CPU role set without replacing the module in sys.modules.
     monkeypatch.setattr(
@@ -40,6 +54,16 @@ def cpu_algorithm_registry(monkeypatch):
         "resolve_algorithm",
         lambda config: {role: object for role in (ROLES.actor, ROLES.actor_fwd, ROLES.advantages, ROLES.sft)},
     )
+    saved_controller = dict(controller_module.__dict__)
+    saved_service = dict(service_module.__dict__)
+    previous = _active_monkeypatch
+    _active_monkeypatch = monkeypatch
+    try:
+        yield
+    finally:
+        _active_monkeypatch = previous
+        _restore_module_dict(controller_module, saved_controller)
+        _restore_module_dict(service_module, saved_service)
 
 
 @pytest.fixture
@@ -77,14 +101,24 @@ def records(runtime):
     pytest.fail("event consumer failed to drain")
 
 
-def make_service(monkeypatch, trace, *, failure=None):
-    monkeypatch.setattr(service_module, "logger", Mock())
-    monkeypatch.setattr(
-        service_module, "time", SimpleNamespace(sleep=lambda seconds: trace.append(("sleep", seconds)))
+def _patch_attr(monkeypatch, target, name, value):
+    mp = monkeypatch or _active_monkeypatch
+    if mp is not None:
+        mp.setattr(target, name, value)
+    else:
+        setattr(target, name, value)
+
+
+def make_service(trace, *, failure=None, monkeypatch=None):
+    _patch_attr(monkeypatch, service_module, "logger", Mock())
+    _patch_attr(
+        monkeypatch, service_module, "time", SimpleNamespace(sleep=lambda seconds: trace.append(("sleep", seconds)))
     )
-    monkeypatch.setattr(service_module, "serve", SimpleNamespace(delete=lambda role: trace.append(("delete", role))))
-    monkeypatch.setattr(service_module, "ray", SimpleNamespace(get=lambda value: value))
-    monkeypatch.setattr(service_module, "recovery_load_path", lambda config: trace.append("load_path"))
+    _patch_attr(
+        monkeypatch, service_module, "serve", SimpleNamespace(delete=lambda role: trace.append(("delete", role)))
+    )
+    _patch_attr(monkeypatch, service_module, "ray", SimpleNamespace(get=lambda value: value))
+    _patch_attr(monkeypatch, service_module, "recovery_load_path", lambda config: trace.append("load_path"))
 
     service = object.__new__(service_module.Service)
     service.role = ROLES.sft
@@ -124,7 +158,7 @@ def make_service(monkeypatch, trace, *, failure=None):
 
 
 def make_controller(
-    monkeypatch, runtime, services, trace, *, count=1, max_global_restart=3, fully_async=True, debug=False
+    runtime, services, trace, *, count=1, max_global_restart=3, fully_async=True, debug=False, monkeypatch=None
 ):
     logger = Mock()
 
@@ -132,11 +166,11 @@ def make_controller(
         trace.append(("exit", code))
         raise SystemExit(code)
 
-    monkeypatch.setattr(controller_module, "logger", logger)
-    monkeypatch.setattr(controller_module, "ALGOS", {"cpu": {}})
-    monkeypatch.setattr(controller_module, "resolve_sft_algo_key", lambda config: "cpu")
-    monkeypatch.setattr(controller_module, "register_extra_roles", lambda config, algo: None)
-    monkeypatch.setattr(controller_module.os, "_exit", exit_process)
+    _patch_attr(monkeypatch, controller_module, "logger", logger)
+    _patch_attr(monkeypatch, controller_module, "ALGOS", {"cpu": {}})
+    _patch_attr(monkeypatch, controller_module, "resolve_sft_algo_key", lambda config: "cpu")
+    _patch_attr(monkeypatch, controller_module, "register_extra_roles", lambda config, algo: None)
+    _patch_attr(monkeypatch, controller_module, "os", SimpleNamespace(_exit=exit_process))
 
     controller = object.__new__(controller_module.Controller)
     controller.config = SimpleNamespace(
@@ -175,13 +209,13 @@ def make_controller(
 def test_actual_local_restart_preserves_business_trace_and_uses_real_step_evidence(runtime, monkeypatch, failure):
     observe(runtime)
     baseline_trace = []
-    baseline_service = make_service(monkeypatch, baseline_trace, failure=failure)
-    baseline, _ = make_controller(monkeypatch, None, {ROLES.sft: baseline_service}, baseline_trace)
+    baseline_service = make_service(baseline_trace, failure=failure, monkeypatch=monkeypatch)
+    baseline, _ = make_controller(None, {ROLES.sft: baseline_service}, baseline_trace, monkeypatch=monkeypatch)
     baseline.restart_serve(ROLES.sft)
 
     trace = []
-    service = make_service(monkeypatch, trace, failure=failure)
-    controller, _ = make_controller(monkeypatch, runtime, {ROLES.sft: service}, trace)
+    service = make_service(trace, failure=failure, monkeypatch=monkeypatch)
+    controller, _ = make_controller(runtime, {ROLES.sft: service}, trace, monkeypatch=monkeypatch)
     controller.restart_serve(ROLES.sft)
 
     assert trace == baseline_trace
@@ -220,11 +254,11 @@ def test_observer_and_its_log_failure_do_not_change_actual_service_restart(monke
         raise RuntimeError("observation failure")
 
     baseline = []
-    baseline_service = make_service(monkeypatch, baseline)
+    baseline_service = make_service(baseline, monkeypatch=monkeypatch)
     baseline_service.restart()
 
     trace = []
-    observed_service = make_service(monkeypatch, trace)
+    observed_service = make_service(trace, monkeypatch=monkeypatch)
     observed_service.restart(fault_observer=fail_observation)
 
     assert trace == baseline
@@ -235,8 +269,8 @@ def test_default_off_never_evaluates_recovery_plan(monkeypatch):
     from relax.utils.fault_events import runtime as runtime_module
 
     trace = []
-    service = make_service(monkeypatch, trace)
-    controller, _ = make_controller(monkeypatch, None, {ROLES.sft: service}, trace)
+    service = make_service(trace, monkeypatch=monkeypatch)
+    controller, _ = make_controller(None, {ROLES.sft: service}, trace, monkeypatch=monkeypatch)
     plan = Mock(side_effect=AssertionError("disabled observation must not evaluate a plan"))
     monkeypatch.setattr(runtime_module, "expected_evidence", plan)
     controller.restart_serve(ROLES.sft)
@@ -269,7 +303,7 @@ def test_recovery_plan_preserves_role_and_configuration_rules(mode, roles, optio
 def test_local_recovery_context_stays_owned_until_restart_is_complete_and_consumed(runtime, monkeypatch):
     observe(runtime)
     trace = []
-    service = make_service(monkeypatch, trace)
+    service = make_service(trace, monkeypatch=monkeypatch)
     restart = service.restart
     entered, release, second_started = threading.Event(), threading.Event(), threading.Event()
     calls = []
@@ -281,7 +315,7 @@ def test_local_recovery_context_stays_owned_until_restart_is_complete_and_consum
         restart(fault_observer=fault_observer)
 
     service.restart = blocked_restart
-    controller, _ = make_controller(monkeypatch, runtime, {ROLES.sft: service}, trace)
+    controller, _ = make_controller(runtime, {ROLES.sft: service}, trace, monkeypatch=monkeypatch)
     first = threading.Thread(target=controller.restart_serve, args=(ROLES.sft,))
 
     def next_restart():
@@ -316,7 +350,9 @@ def test_local_recovery_context_stays_owned_until_restart_is_complete_and_consum
 def test_local_completion_follows_all_original_controller_success_actions(runtime, monkeypatch):
     observe(runtime)
     trace = []
-    controller, logger = make_controller(monkeypatch, runtime, {ROLES.sft: make_service(monkeypatch, trace)}, trace)
+    controller, logger = make_controller(
+        runtime, {ROLES.sft: make_service(trace, monkeypatch=monkeypatch)}, trace, monkeypatch=monkeypatch
+    )
 
     def fail_final_log(message, *args, **kwargs):
         if "restarted successfully" in message:
@@ -331,7 +367,7 @@ def test_local_completion_follows_all_original_controller_success_actions(runtim
 
 def test_unregistered_role_records_skip_and_preserves_upstream_failure_handshake(runtime, monkeypatch):
     observe(runtime, (ROLES.reference,))
-    controller, _ = make_controller(monkeypatch, runtime, {}, [])
+    controller, _ = make_controller(runtime, {}, [], monkeypatch=monkeypatch)
     controller.restart_serve(ROLES.reference)
     assert not controller._restart_consumed_event.is_set()
     assert controller._restart_done_event.is_set()
@@ -348,7 +384,7 @@ def test_early_recovery_error_stops_checker_and_cancels_without_reusing_previous
 ):
     observe(runtime, (ROLES.reference if failure == "unknown_role" else ROLES.sft,))
     trace = []
-    controller, _ = make_controller(monkeypatch, runtime if enabled else None, {}, trace)
+    controller, _ = make_controller(runtime if enabled else None, {}, trace, monkeypatch=monkeypatch)
     controller._fault_recovery = object()
     checker_stop = threading.Event()
     controller._health_manager._checker = SimpleNamespace(_stop_event=checker_stop)
@@ -373,7 +409,9 @@ def test_early_recovery_error_stops_checker_and_cancels_without_reusing_previous
 @pytest.mark.parametrize("raises", [False, True])
 def test_global_error_return_or_exception_is_recorded_without_false_success(runtime, monkeypatch, raises):
     faults = observe(runtime, (ROLES.actor, ROLES.actor_fwd))
-    controller, _ = make_controller(monkeypatch, runtime, {ROLES.actor: object(), ROLES.actor_fwd: object()}, [])
+    controller, _ = make_controller(
+        runtime, {ROLES.actor: object(), ROLES.actor_fwd: object()}, [], monkeypatch=monkeypatch
+    )
     error = RuntimeError("injected global failure")
 
     def fail_global():
@@ -395,7 +433,11 @@ def test_actual_global_budget_exit_terminates_all_members_once(runtime, monkeypa
     faults = observe(runtime, (ROLES.actor, ROLES.actor_fwd))
     trace = []
     controller, _ = make_controller(
-        monkeypatch, runtime, {ROLES.actor: object(), ROLES.actor_fwd: object()}, trace, max_global_restart=0
+        runtime,
+        {ROLES.actor: object(), ROLES.actor_fwd: object()},
+        trace,
+        max_global_restart=0,
+        monkeypatch=monkeypatch,
     )
     controller.restart_serve(ROLES.actor)
     assert trace == [("exit", 1)]
@@ -412,7 +454,7 @@ def test_actual_global_budget_exit_terminates_all_members_once(runtime, monkeypa
 
 def test_successful_global_rebuild_remains_unverified_in_this_batch(runtime, monkeypatch):
     observe(runtime, (ROLES.actor,))
-    controller, _ = make_controller(monkeypatch, runtime, {ROLES.actor: object()}, [])
+    controller, _ = make_controller(runtime, {ROLES.actor: object()}, [], monkeypatch=monkeypatch)
     controller._run_global_restart = lambda: None
     controller.restart_serve(ROLES.actor)
     events = records(runtime)
@@ -424,7 +466,7 @@ def test_successful_global_rebuild_remains_unverified_in_this_batch(runtime, mon
 def test_same_fault_can_retry_in_later_actual_controller_round(runtime, monkeypatch):
     faults = observe(runtime)
     controller, _ = make_controller(
-        monkeypatch, runtime, {ROLES.sft: make_service(monkeypatch, [], failure="step")}, []
+        runtime, {ROLES.sft: make_service([], failure="step", monkeypatch=monkeypatch)}, [], monkeypatch=monkeypatch
     )
     controller.restart_serve(ROLES.sft)
     first = controller._fault_recovery
@@ -437,7 +479,7 @@ def test_same_fault_can_retry_in_later_actual_controller_round(runtime, monkeypa
             "observation_error": False,
         }
     )
-    controller.serve_dict[ROLES.sft] = make_service(monkeypatch, [])
+    controller.serve_dict[ROLES.sft] = make_service([], monkeypatch=monkeypatch)
     controller.restart_serve(ROLES.sft)
     second = controller._fault_recovery
     assert first.recovery_id != second.recovery_id
@@ -463,7 +505,9 @@ def test_actual_local_end_releases_missing_evidence_without_blocking_next_recove
             evidence(recovery_ctx, **kwargs)
 
     monkeypatch.setattr(runtime, "evidence", contend_on_step)
-    controller, _ = make_controller(monkeypatch, runtime, {ROLES.sft: make_service(monkeypatch, [])}, [])
+    controller, _ = make_controller(
+        runtime, {ROLES.sft: make_service([], monkeypatch=monkeypatch)}, [], monkeypatch=monkeypatch
+    )
     controller.restart_serve(ROLES.sft)
     incomplete = controller._fault_recovery
     assert controller._restart_error is None
@@ -475,7 +519,7 @@ def test_actual_local_end_releases_missing_evidence_without_blocking_next_recove
     controller._consume_restart_cycle()
     monkeypatch.setattr(runtime, "evidence", evidence)
     observe(runtime)
-    controller.serve_dict[ROLES.sft] = make_service(monkeypatch, [])
+    controller.serve_dict[ROLES.sft] = make_service([], monkeypatch=monkeypatch)
     controller.restart_serve(ROLES.sft)
     assert controller._fault_recovery.outcome == "recovery_succeeded"
     assert pending_global.outcome is None and runtime.generation == 1
@@ -488,7 +532,7 @@ def test_actual_global_teardown_retires_old_receiver_even_when_reinit_fails(runt
     second = observe(runtime, (ROLES.actor,))[0]
     trace = []
     service = SimpleNamespace(_stop_heartbeat_thread=lambda: trace.append("heartbeat_stop"))
-    controller, _ = make_controller(monkeypatch, runtime, {ROLES.actor: service}, trace)
+    controller, _ = make_controller(runtime, {ROLES.actor: service}, trace, monkeypatch=monkeypatch)
     controller.runtime_env = {}
     controller.config.use_agentic_rollout = False
     controller._autoscaler_config = None
