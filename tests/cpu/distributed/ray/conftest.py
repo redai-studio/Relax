@@ -303,8 +303,10 @@ def patch_ray_get(monkeypatch):
 
 
 @pytest.fixture
-def patch_async_helpers(patch_ray_get):
+def patch_async_helpers(monkeypatch):
     """Replace ``ray.get`` and patch ``asyncio.to_thread`` for async tests."""
+    # Tests outside this directory import this fixture without patch_ray_get.
+    monkeypatch.setattr(ray, "get", mock_ray_get)
 
     async def _mock_to_thread(func, *args):
         return func(*args)

@@ -592,10 +592,14 @@ async def test_precheck_seed_failure_releases_lock(patch_async_helpers):
     seed.run_scale_weight_sync_precheck.remote.return_value = _raise_seed_failure()
     group = make_engine_group(engines=[seed])
     manager = create_test_manager(servers={"default": make_rollout_server(engine_groups=[group])})
+    # A busy lock returns False inside a truthy Ray ref.
+    manager._weight_sync_lock.acquire.remote.side_effect = [AwaitableValue(False), AwaitableValue(True)]
 
     ok = await manager._sync_weights_from_seed_engine([new], timeout=60, run_precheck=True)
 
     assert ok is False
+    assert manager._weight_sync_lock.acquire.remote.call_count == 2
+    seed.run_scale_weight_sync_precheck.remote.assert_called_once()
     assert manager._is_weight_updating is False
     manager._weight_sync_lock.release.remote.assert_called_once()
     new.continue_generation.remote.assert_not_called()
