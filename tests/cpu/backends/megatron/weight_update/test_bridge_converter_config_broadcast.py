@@ -178,3 +178,90 @@ def test_remote_gemma4_qkv_conversion_uses_owner_layer_geometry(monkeypatch):
     local_converted = dict(receiver.convert(local_name, local_weight))
     for name, expected in (("q", local_weight[:2]), ("k", local_weight[2:3]), ("v", local_weight[3:])):
         assert torch.equal(local_converted[name].view(torch.int16), expected.view(torch.int16))
+
+
+def test_dsv4_quantized_source_bf16_target_consistent_across_delta_off_fallback_and_seed():
+    from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
+    from megatron.bridge.models.deepseek.deepseek_v4_bridge import DeepSeekV4Bridge
+
+    from relax.backends.megatron.weight_update.delta_weight_sync.factory import create_delta_exporter
+
+    class _PatchedDSv4Bridge(DeepSeekV4Bridge):
+        if not hasattr(DeepSeekV4Bridge, "hf_export_preserves_tensor_bits"):
+
+            def hf_export_preserves_tensor_bits(self, task, hf_names, hf_state_dict):
+                if task.weight_dtype is not None:
+                    return True
+                return not any(
+                    n.endswith(".weight") and n[: -len(".weight")] + ".scale" in hf_state_dict for n in hf_names
+                )
+
+    w_key = "layers.0.attn.wq_a.weight"
+    s_key = "layers.0.attn.wq_a.scale"
+    bias_key = "layers.0.ffn.gate.bias"
+    # Quantized training source checkpoint contains weight + .scale and omits synthetic ffn.gate.bias.
+    bf16_weight = torch.linspace(-1.0, 1.0, 128, dtype=torch.bfloat16).reshape(8, 16)
+    hf_state = {w_key: torch.zeros((8, 16), dtype=torch.uint8), s_key: torch.ones((8, 1), dtype=torch.float32)}
+    raw_task = WeightConversionTask(
+        param_name="decoder.layers.0.self_attention.linear_q_down_proj.weight",
+        global_param_name="decoder.layers.0.self_attention.linear_q_down_proj.weight",
+        mapping=object(),
+        megatron_module=None,
+        param_weight=bf16_weight,
+    )
+    bias_task = WeightConversionTask(
+        param_name="decoder.layers.0.mlp.router.expert_bias",
+        global_param_name="decoder.layers.0.mlp.router.expert_bias",
+        mapping=object(),
+        megatron_module=None,
+        param_weight=torch.zeros(4, dtype=torch.bfloat16),
+    )
+
+    model_bridge = _PatchedDSv4Bridge()
+    # Sanity check: without weight_dtype set on the task, DSv4's real hook requantizes using .scale.
+    requantized = model_bridge.maybe_modify_converted_hf_weight(raw_task, {w_key: bf16_weight}, hf_state)
+    assert s_key in requantized and requantized[w_key].dtype != torch.bfloat16
+
+    def _run_path(mem_cfg):
+        args = SimpleNamespace(
+            fully_async=True,
+            hybrid=False,
+            bf16=True,
+            use_megatron_fsdp=False,
+            megatron_to_hf_mode="bridge",
+            lora_rank=0,
+            mtp_num_layers=0,
+            rollout_external=False,
+            sglang_pp_size=1,
+            sglang_dp_size=1,
+            sglang_attn_dp_size=1,
+            sglang_dtype="auto",
+            sglang_quantization=None,
+            sglang_speculative_algorithm=None,
+            sglang_config=None,
+            memory_weight_sync_config=mem_cfg,
+        )
+        converter = bridge_converter.BridgeConverter(args, [], quantization_config=None)
+        converter._bridge_task_map = {
+            raw_task.global_param_name: raw_task,
+            bias_task.global_param_name: bias_task,
+        }
+        converter._hf_alias_checkpoint_keys = frozenset()
+        converter._bind_model_export_hook(
+            SimpleNamespace(_model_bridge=model_bridge, hf_pretrained=SimpleNamespace(state=hf_state))
+        )
+        out_w = dict(converter.postprocess_hf_outputs(raw_task.global_param_name, {w_key: bf16_weight}))
+        out_b = dict(converter.postprocess_hf_outputs(bias_task.global_param_name, {bias_key: bias_task.param_weight}))
+        assert converter.local_hf_postprocess_preserves_bits(raw_task.global_param_name, frozenset({w_key})) is True
+        return args, out_w, out_b
+
+    _, off_w, off_b = _run_path(None)
+    fb_args, fb_w, fb_b = _run_path({"host_budget_bytes": 16 << 20})
+    assert create_delta_exporter(fb_args, [], model_name="dsv4", quantization_config=None, param_filter=None) is None
+    _, seed_w, seed_b = _run_path({"transport": "nccl_socket"})
+
+    for out_w, out_b in ((off_w, off_b), (fb_w, fb_b), (seed_w, seed_b)):
+        assert list(out_w.keys()) == [w_key]
+        assert out_w[w_key].dtype == torch.bfloat16
+        assert torch.equal(out_w[w_key].view(torch.int16), bf16_weight.view(torch.int16))
+        assert out_b == {}

@@ -63,7 +63,7 @@ def production_method(path, cls, method):
     tree = ast.parse((ROOT / path).read_text())
     node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == cls)
     function = next(n for n in node.body if isinstance(n, ast.FunctionDef) and n.name == method)
-    module = ast.Module(body=ast.parse("from __future__ import annotations").body + [function], type_ignores=[])
+    module = ast.Module(body=[*ast.parse("from __future__ import annotations").body, function], type_ignores=[])
     ns = {"ray": ray}
     exec(compile(ast.fix_missing_locations(module), str(ROOT / path), "exec"), ns)
     return ns[method]

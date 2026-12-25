@@ -27,7 +27,7 @@ logger = get_logger(__name__)
 _YAML_SUFFIXES = (".yaml", ".yml")
 
 
-def load_turbo_config(source: str | None) -> "FSDPTurboConfig":
+def load_turbo_config(source: str | None) -> FSDPTurboConfig:
     """Load a YAML path or inline JSON object into ``FSDPTurboConfig``."""
     if not source:
         raise ValueError(
@@ -257,7 +257,7 @@ def get_turbo_sglang_model_override(source: str, model_path: str, existing: str 
     return json.dumps(overrides)
 
 
-def validate_turbo_config(config: "FSDPTurboConfig", allow_cp: bool = False, native_cp: bool = False) -> None:
+def validate_turbo_config(config: FSDPTurboConfig, allow_cp: bool = False, native_cp: bool = False) -> None:
     """Reject unsupported FSDPTurbo plans.
 
     Qwen4 chunk loss requires TP=1. SFT and packed GRPO also support MTP and

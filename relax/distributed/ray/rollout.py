@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import Future
-from typing import Any, Optional
+from typing import Any
 
 import ray
 import requests
@@ -2108,13 +2108,15 @@ class RolloutManager(ReloadableMixin):
         )
 
     @ray.method(concurrency_group="recover_rollout_engines")
-    def register_recovered_engines(self, synced_actor_ids: list[str]) -> None:
+    def register_recovered_engines(self, synced_actor_ids: list[str]) -> bool:
         """Publish only current recovered generations that completed weight
-        sync."""
+        sync.
+
+        Returns True when no synced engine remains pending registration.
+        """
         synced = set(synced_actor_ids)
         with self._engine_lifecycle_lock:
-            if not self._training_weight_updating:
-                return
+            pending_targets = []
             for srv in self.servers.values():
                 for group in srv.engine_groups:
                     if (
@@ -2132,30 +2134,39 @@ class RolloutManager(ReloadableMixin):
                             or not record.pending_router_registration
                         ):
                             continue
-                        metadata, _, issue = _read_engine_metadata(
-                            group, slot, engine, record, self._engine_actor_states
-                        )
-                        if issue is not None or metadata is None or metadata["url"] is None:
-                            continue
-                        try:
-                            if ray.get(engine.is_evicted.remote(), timeout=5):
-                                continue
-                            if ray.get(engine.register_to_router.remote(), timeout=35) is not True:
-                                raise RuntimeError("Router rejected recovered engine")
-                        except Exception:
-                            logger.warning(
-                                "[Recovery] Router publication failed for actor=%s; retry after next weight sync",
-                                engine._actor_id.hex(),
-                                exc_info=True,
-                            )
-                            continue
-                        record.pending_router_registration = False
-                        logger.info(
-                            "[Recovery] Registered weight-synced engine rank=%s actor=%s url=%s to Router",
-                            group.rank_offset + slot,
-                            engine._actor_id.hex(),
-                            metadata["url"],
-                        )
+                        pending_targets.append((group, slot, engine, record))
+            if not pending_targets:
+                return True
+            if not self._training_weight_updating:
+                return False
+            all_registered = True
+            for group, slot, engine, record in pending_targets:
+                metadata, _, issue = _read_engine_metadata(group, slot, engine, record, self._engine_actor_states)
+                if issue is not None or metadata is None or metadata["url"] is None:
+                    all_registered = False
+                    continue
+                try:
+                    if ray.get(engine.is_evicted.remote(), timeout=5):
+                        all_registered = False
+                        continue
+                    if ray.get(engine.register_to_router.remote(), timeout=35) is not True:
+                        raise RuntimeError("Router rejected recovered engine")
+                except Exception:
+                    all_registered = False
+                    logger.warning(
+                        "[Recovery] Router publication failed for actor=%s; retry after next weight sync",
+                        engine._actor_id.hex(),
+                        exc_info=True,
+                    )
+                    continue
+                record.pending_router_registration = False
+                logger.info(
+                    "[Recovery] Registered weight-synced engine rank=%s actor=%s url=%s to Router",
+                    group.rank_offset + slot,
+                    engine._actor_id.hex(),
+                    metadata["url"],
+                )
+        return all_registered
 
     def clear_num_new_engines(self, model_name: str | None = None):
         # when fault tolerance is not enabled, we need to manually clear num_new_engines after update_weights
@@ -2334,7 +2345,7 @@ class RolloutManager(ReloadableMixin):
                 addrs.update(self._normalize_engine_addr(u) for u in r.engine_urls)
         return addrs
 
-    def _find_active_scale_request(self) -> Optional[dict]:
+    def _find_active_scale_request(self) -> dict | None:
         """Return info about any active (non-terminal) scale-out or scale-in
         request or claimed graceful eviction.
 
@@ -2369,8 +2380,8 @@ class RolloutManager(ReloadableMixin):
         self,
         model_name: str = "default",
         num_replicas: int = 0,
-        engine_urls: Optional[list[str]] = None,
-        timeout_secs: Optional[float] = None,
+        engine_urls: list[str] | None = None,
+        timeout_secs: float | None = None,
     ) -> dict:
         """Create and validate a scale-out request with idempotency guarantees.
 
@@ -4125,7 +4136,7 @@ class RolloutManager(ReloadableMixin):
                     logger.warning(f"Failed to kill engine actor during rollback: {e}")
 
     @ray.method(concurrency_group="scale_out")
-    def get_scale_out_status(self, request_id: str) -> Optional[dict]:
+    def get_scale_out_status(self, request_id: str) -> dict | None:
         """Get the status of a scale-out request.
 
         Args:
@@ -4138,7 +4149,7 @@ class RolloutManager(ReloadableMixin):
         return request.to_dict() if request else None
 
     @ray.method(concurrency_group="scale_out")
-    def cancel_scale_out(self, request_id: str) -> Optional[dict]:
+    def cancel_scale_out(self, request_id: str) -> dict | None:
         """Cancel a scale-out request.
 
         Supports cancellation in both PENDING and CREATING states.
@@ -4169,7 +4180,7 @@ class RolloutManager(ReloadableMixin):
         return {"router_ip": srv.router_ip, "router_port": srv.router_port}
 
     @ray.method(concurrency_group="scale_out")
-    def get_engines_info(self, model_name: Optional[str] = None) -> dict:
+    def get_engines_info(self, model_name: str | None = None) -> dict:
         """Get information about all engines.
 
         Args:
@@ -4231,7 +4242,7 @@ class RolloutManager(ReloadableMixin):
 
     @ray.method(concurrency_group="scale_out")
     def list_all_scale_out_requests(
-        self, model_name: Optional[str] = None, status_filter: Optional[str] = None
+        self, model_name: str | None = None, status_filter: str | None = None
     ) -> list[dict]:
         """List all scale-out requests with optional filtering.
 
@@ -4298,7 +4309,7 @@ class RolloutManager(ReloadableMixin):
 
     @ray.method(concurrency_group="scale_out")
     async def cancel_all_scale_out_requests(
-        self, model_name: Optional[str] = None, status_filter: Optional[str] = None, dry_run: bool = False
+        self, model_name: str | None = None, status_filter: str | None = None, dry_run: bool = False
     ) -> dict:
         """Cancel all scale-out requests matching criteria.
 
@@ -4517,8 +4528,8 @@ class RolloutManager(ReloadableMixin):
         self,
         model_name: str = "default",
         num_replicas: int = 0,
-        engine_urls: Optional[list] = None,
-        timeout_secs: Optional[float] = None,
+        engine_urls: list | None = None,
+        timeout_secs: float | None = None,
         force: bool = False,
         dry_run: bool = False,
     ) -> dict:
@@ -5059,13 +5070,13 @@ class RolloutManager(ReloadableMixin):
             logger.info(f"[ScaleIn] Cleaned up {len(groups_to_remove)} empty engine groups")
 
     @ray.method(concurrency_group="scale_in")
-    def get_scale_in_status(self, request_id: str) -> Optional[dict]:
+    def get_scale_in_status(self, request_id: str) -> dict | None:
         request = self._scale_in_requests.get(request_id)
         return request.to_dict() if request else None
 
     @ray.method(concurrency_group="scale_in")
     def list_all_scale_in_requests(
-        self, model_name: Optional[str] = None, status_filter: Optional[str] = None
+        self, model_name: str | None = None, status_filter: str | None = None
     ) -> list[dict]:
         """List all scale-in requests with optional filtering.
 
@@ -5782,7 +5793,7 @@ def _wait_engine_init_with_progress(
         if time.monotonic() >= next_log and pending:
             ready = total - len(pending)
             slow = sorted(pending.values())
-            preview = slow if len(slow) <= 10 else slow[:10] + ["..."]
+            preview = slow if len(slow) <= 10 else [*slow[:10], "..."]
             logger.info(f"[engine-init-barrier:{model_name}] ready {ready}/{total}, still-waiting ranks={preview}")
             next_log = time.monotonic() + log_interval
 

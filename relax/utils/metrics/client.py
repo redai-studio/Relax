@@ -3,7 +3,7 @@
 import math
 import threading
 from collections import defaultdict
-from typing import Any, Optional, Union
+from typing import Any, Optional
 
 import requests
 
@@ -66,7 +66,7 @@ class MetricsClient:
         self,
         step: int,
         metric_name: str,
-        metric_value: Union[float, str, dict],
+        metric_value: float | str | dict,
         tags: Optional[dict[str, str]] = None,
         immediate: bool = False,
     ) -> bool:
@@ -94,7 +94,7 @@ class MetricsClient:
     def log_metrics_batch(
         self,
         step: int,
-        metrics: dict[str, Union[float, int, str, dict, list[dict]]],
+        metrics: dict[str, float | int | str | dict | list[dict]],
         tags: Optional[dict[str, str]] = None,
         immediate: bool = False,
     ) -> bool:
@@ -185,7 +185,7 @@ class MetricsClient:
         self,
         step: int,
         metric_name: str,
-        metric_value: Union[float, str, dict],
+        metric_value: float | str | dict,
         tags: Optional[dict[str, str]] = None,
     ) -> bool:
         """Send a single metric to the service.
@@ -225,7 +225,7 @@ class MetricsClient:
     def _send_metrics_batch(
         self,
         step: int,
-        metrics: dict[str, Union[float, int, str, dict, list[dict]]],
+        metrics: dict[str, float | int | str | dict | list[dict]],
         tags: Optional[dict[str, str]] = None,
     ) -> bool:
         """Send multiple metrics as a batch to the service.
