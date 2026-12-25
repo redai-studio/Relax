@@ -26,7 +26,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional, Protocol
+from typing import Any, Protocol
 
 from relax.utils.logging_utils import get_logger
 
@@ -288,7 +288,7 @@ class JsonlAppender:
 
     def __init__(self, path: Path) -> None:
         self._path = Path(path)
-        self._handle: Optional[Any] = None
+        self._handle: Any | None = None
         self._error_count = 0
         self._write_error_logged = False
         self._written_count = 0
@@ -378,7 +378,7 @@ class AsyncJsonlAppender:
         path: Path,
         *,
         capacity: int = _DEFAULT_QUEUE_CAPACITY,
-        media_dir: Optional[Path] = None,
+        media_dir: Path | None = None,
         max_bytes: int = _DEFAULT_QUEUE_BYTES,
     ) -> None:
         self._path = path
@@ -394,7 +394,7 @@ class AsyncJsonlAppender:
     def start(self) -> None:
         """Kept for callers; the daemon starts lazily on first submission."""
 
-    def submit(self, record: _Record | dict[str, Any], *, media: Optional[dict[str, str]] = None) -> bool:
+    def submit(self, record: _Record | dict[str, Any], *, media:  = None) -> bool:
         try:
             payload = copy.deepcopy(record if isinstance(record, dict) else record.to_dict())
             media = dict(media or {})
@@ -468,7 +468,7 @@ def write_media(media_dir: Path, digest_to_uri: dict[str, str]) -> None:
 
     for digest, uri in digest_to_uri.items():
         target = media_dir / f"{digest}.bin"
-        tmp: Optional[Path] = None
+        tmp: Path | None = None
         try:
             if target.exists():
                 continue
