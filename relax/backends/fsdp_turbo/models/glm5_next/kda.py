@@ -38,7 +38,7 @@ def _is_missing_ascendc_module(exc: ModuleNotFoundError) -> bool:
     return (
         missing == "fla_npu"
         or (missing is not None and missing.startswith("fla_npu."))
-        or missing in {"fsdp_turbo.ops.npu.chunk_kda_ascendc", "fsdp_turbo.ops.kda.chunk_kda_ascendc"}
+        or missing == "fsdp_turbo.ops.kda.chunk_kda_ascendc"
     )
 
 
@@ -72,7 +72,7 @@ def _ensure_triton_ascend_kernels_alias() -> tuple[
     ``triton_ascend_kernels`` package name, causing FSDPTurbo's default import
     to fall back to eager CPU KDA. Assign valid ``ModuleSpec`` objects so
     subsequent ``importlib.util.find_spec`` calls remain safe and idempotent.
-    Remove this alias once all supported FSDPTurbo ``ops.npu.chunk_kda`` builds
+    Remove this alias once all supported FSDPTurbo ``ops.kda`` builds
     import ``fla.ops.kda.*`` directly instead of ``triton_ascend_kernels.*``.
     """
     existing = sys.modules.get("triton_ascend_kernels")
@@ -244,21 +244,21 @@ def _select_ascendc_l2norm_guard(ascendc_mod: Any) -> Any:
 
 
 def ensure_glm5_kda_backend(*, prefer_ascendc: bool = True) -> str:
-    """Bridge FSDPTurbo's NPU KDA dispatch to the image's FLA/AscendC kernels.
+    """Bridge FSDPTurbo's NPU KDA registry dispatch to FLA/AscendC kernels.
 
-    Supports both FSDPTurbo's registry-based ``fsdp_turbo.ops.kda`` layout and
-    the legacy ``fsdp_turbo.ops.npu.chunk_kda`` layout. Idempotent across
-    repeated calls in the same process. Falls back from AscendC to FLA Triton
-    only when optional AscendC modules (``fla_npu`` / ``chunk_kda_ascendc``)
-    are absent (``ModuleNotFoundError``); extension ABI ``ImportError`` or
-    unexpected initialization failures propagate instead of silently degrading.
+    Targets FSDPTurbo's registry-based ``fsdp_turbo.ops.kda`` layout.
+    Idempotent across repeated calls in the same process. Falls back from
+    AscendC to FLA Triton only when optional AscendC modules (``fla_npu`` /
+    ``fsdp_turbo.ops.kda.chunk_kda_ascendc``) are absent
+    (``ModuleNotFoundError``); extension ABI ``ImportError`` or unexpected
+    initialization failures propagate instead of silently degrading.
     """
     prefer_ascendc = bool(prefer_ascendc)
-    existing_registry_kda = sys.modules.get("fsdp_turbo.ops.kda.chunk_kda")
-    if existing_registry_kda is not None:
-        installed_backend = getattr(existing_registry_kda, _RELAX_KDA_BACKEND_ATTR, None)
-        installed_impl = getattr(existing_registry_kda, _RELAX_KDA_IMPL_ATTR, None)
-        installed_prefer = getattr(existing_registry_kda, _RELAX_KDA_PREFER_ATTR, None)
+    existing_kda = sys.modules.get("fsdp_turbo.ops.kda.chunk_kda")
+    if existing_kda is not None:
+        installed_backend = getattr(existing_kda, _RELAX_KDA_BACKEND_ATTR, None)
+        installed_impl = getattr(existing_kda, _RELAX_KDA_IMPL_ATTR, None)
+        installed_prefer = getattr(existing_kda, _RELAX_KDA_PREFER_ATTR, None)
         registry = sys.modules.get("fsdp_turbo.ops.registry")
         reg_key = "ascendc" if installed_backend == "ascendc" else "triton"
         registered_impl = (
@@ -274,67 +274,15 @@ def ensure_glm5_kda_backend(*, prefer_ascendc: bool = True) -> str:
         ):
             return installed_backend
 
-    existing_kda = sys.modules.get("fsdp_turbo.ops.npu.chunk_kda")
-    if existing_kda is not None:
-        installed_backend = getattr(existing_kda, _RELAX_KDA_BACKEND_ATTR, None)
-        installed_impl = getattr(existing_kda, _RELAX_KDA_IMPL_ATTR, None)
-        installed_prefer = getattr(existing_kda, _RELAX_KDA_PREFER_ATTR, None)
-        if (
-            installed_backend in {"ascendc", "fla_triton_ascend"}
-            and installed_prefer is prefer_ascendc
-            and installed_impl is getattr(existing_kda, "_chunk_kda_impl", None)
-        ):
-            return installed_backend
-
     inserted, inserted_attrs = _ensure_triton_ascend_kernels_alias()
     try:
-        try:
-            ft_registry_kda = importlib.import_module("fsdp_turbo.ops.kda.chunk_kda")
-        except ModuleNotFoundError as exc:
-            if exc.name not in {"fsdp_turbo.ops.kda", "fsdp_turbo.ops.kda.chunk_kda"}:
-                raise
-            ft_registry_kda = None
-
-        if ft_registry_kda is not None:
-            registry = importlib.import_module("fsdp_turbo.ops.registry")
-            if prefer_ascendc:
-                try:
-                    importlib.import_module("fla_npu")
-                    chunk_kda_ascendc_mod = importlib.import_module("fsdp_turbo.ops.kda.chunk_kda_ascendc")
-                    chunk_kda_ascendc = chunk_kda_ascendc_mod.chunk_kda_ascendc
-                except ModuleNotFoundError as exc:
-                    if not _is_missing_ascendc_module(exc):
-                        raise
-                    logger.warning(
-                        f"[glm5_next] AscendC chunk_kda unavailable ({exc}); falling back to FLA Triton KDA"
-                    )
-                else:
-                    wrapper = _make_kda_wrapper(
-                        chunk_kda_ascendc,
-                        map_skip_recompute=True,
-                        ascendc_mod=_select_ascendc_l2norm_guard(chunk_kda_ascendc_mod),
-                    )
-                    registry.register_op("chunk_kda", "ascendc", devices=("npu",))(wrapper)
-                    setattr(ft_registry_kda, _RELAX_KDA_BACKEND_ATTR, "ascendc")
-                    setattr(ft_registry_kda, _RELAX_KDA_IMPL_ATTR, wrapper)
-                    setattr(ft_registry_kda, _RELAX_KDA_PREFER_ATTR, prefer_ascendc)
-                    return "ascendc"
-
-            fla_chunk_kda = importlib.import_module("fla.ops.kda").chunk_kda
-            wrapper = _make_kda_wrapper(fla_chunk_kda, map_skip_recompute=False)
-            registry._BACKEND_REGISTRY.get("chunk_kda", {}).get("ascendc", {}).pop("npu", None)
-            registry.register_op("chunk_kda", "triton", devices=("npu",))(wrapper)
-            setattr(ft_registry_kda, _RELAX_KDA_BACKEND_ATTR, "fla_triton_ascend")
-            setattr(ft_registry_kda, _RELAX_KDA_IMPL_ATTR, wrapper)
-            setattr(ft_registry_kda, _RELAX_KDA_PREFER_ATTR, prefer_ascendc)
-            return "fla_triton_ascend"
-
-        ft_npu_kda = importlib.import_module("fsdp_turbo.ops.npu.chunk_kda")
+        ft_kda = importlib.import_module("fsdp_turbo.ops.kda.chunk_kda")
+        registry = importlib.import_module("fsdp_turbo.ops.registry")
 
         if prefer_ascendc:
             try:
                 importlib.import_module("fla_npu")
-                chunk_kda_ascendc_mod = importlib.import_module("fsdp_turbo.ops.npu.chunk_kda_ascendc")
+                chunk_kda_ascendc_mod = importlib.import_module("fsdp_turbo.ops.kda.chunk_kda_ascendc")
                 chunk_kda_ascendc = chunk_kda_ascendc_mod.chunk_kda_ascendc
             except ModuleNotFoundError as exc:
                 if not _is_missing_ascendc_module(exc):
@@ -346,20 +294,19 @@ def ensure_glm5_kda_backend(*, prefer_ascendc: bool = True) -> str:
                     map_skip_recompute=True,
                     ascendc_mod=_select_ascendc_l2norm_guard(chunk_kda_ascendc_mod),
                 )
-                ft_npu_kda._chunk_kda_impl = wrapper
-                ft_npu_kda._CHUNK_KDA_BACKEND = "ascendc"
-                setattr(ft_npu_kda, _RELAX_KDA_BACKEND_ATTR, "ascendc")
-                setattr(ft_npu_kda, _RELAX_KDA_IMPL_ATTR, wrapper)
-                setattr(ft_npu_kda, _RELAX_KDA_PREFER_ATTR, prefer_ascendc)
+                registry.register_op("chunk_kda", "ascendc", devices=("npu",))(wrapper)
+                setattr(ft_kda, _RELAX_KDA_BACKEND_ATTR, "ascendc")
+                setattr(ft_kda, _RELAX_KDA_IMPL_ATTR, wrapper)
+                setattr(ft_kda, _RELAX_KDA_PREFER_ATTR, prefer_ascendc)
                 return "ascendc"
 
         fla_chunk_kda = importlib.import_module("fla.ops.kda").chunk_kda
         wrapper = _make_kda_wrapper(fla_chunk_kda, map_skip_recompute=False)
-        ft_npu_kda._chunk_kda_impl = wrapper
-        ft_npu_kda._CHUNK_KDA_BACKEND = "fla_triton_ascend"
-        setattr(ft_npu_kda, _RELAX_KDA_BACKEND_ATTR, "fla_triton_ascend")
-        setattr(ft_npu_kda, _RELAX_KDA_IMPL_ATTR, wrapper)
-        setattr(ft_npu_kda, _RELAX_KDA_PREFER_ATTR, prefer_ascendc)
+        registry._BACKEND_REGISTRY.get("chunk_kda", {}).get("ascendc", {}).pop("npu", None)
+        registry.register_op("chunk_kda", "triton", devices=("npu",))(wrapper)
+        setattr(ft_kda, _RELAX_KDA_BACKEND_ATTR, "fla_triton_ascend")
+        setattr(ft_kda, _RELAX_KDA_IMPL_ATTR, wrapper)
+        setattr(ft_kda, _RELAX_KDA_PREFER_ATTR, prefer_ascendc)
         return "fla_triton_ascend"
     except Exception:
         _restore_modules(inserted, inserted_attrs)
