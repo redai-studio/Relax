@@ -68,7 +68,7 @@ from relax.utils.types import Sample
 from relax.utils.utils import compute_dp_size
 
 
-_RESIDENT_PIPELINE: Optional["AgenticResidentPipeline"] = None
+_RESIDENT_PIPELINE: Optional[AgenticResidentPipeline] = None
 _RESIDENT_ENTRY_LOCK = threading.Lock()
 _EVAL_ENTRY_LOCK = threading.Lock()
 _RESIDENT_ASYNC_LOCK = threading.Lock()

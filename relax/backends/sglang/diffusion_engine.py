@@ -25,7 +25,7 @@ from __future__ import annotations
 import os
 import time
 from dataclasses import fields
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping
 
 from relax.distributed.ray.ray_actor import RayActor
 from relax.utils.logging_utils import get_logger
@@ -152,7 +152,7 @@ def _verify_diffusion_patch_contract(pipeline_config=None) -> None:
         )
 
 
-def _launch_diffusion_server(server_args_dict: Dict[str, Any], cuda_visible_devices: Optional[str]) -> None:
+def _launch_diffusion_server(server_args_dict: Dict[str, Any], cuda_visible_devices: str | None) -> None:
     """``multiprocessing.Process`` target: run SGLang's own diffusion
     ``launch_server`` in a framework-managed child.
 
@@ -314,9 +314,9 @@ class SGLangNativeGenerationEngine(RayActor):
         args,
         rank,
         worker_type: str = "regular",
-        base_gpu_id: Optional[int] = None,
-        sglang_overrides: Optional[dict] = None,
-        num_gpus_per_engine: Optional[int] = None,
+        base_gpu_id: int | None = None,
+        sglang_overrides: dict | None = None,
+        num_gpus_per_engine: int | None = None,
         register_sigterm_handler: bool = False,
     ) -> None:
         # Signature mirrors SGLangEngine so RolloutManager builds both the same way.
@@ -326,15 +326,15 @@ class SGLangNativeGenerationEngine(RayActor):
         self.base_gpu_id = base_gpu_id
         self.sglang_overrides = sglang_overrides or {}
         self.num_gpus_per_engine = num_gpus_per_engine
-        self._url: Optional[str] = None
-        self.process: Optional[Any] = None  # multiprocessing.Process running launch_server
+        self._url: str | None = None
+        self.process: Any | None = None  # multiprocessing.Process running launch_server
         self._active_version = 0
         self._active_weight_manifest_sha256 = ""
         self._weight_updating = False
 
     # -- lifecycle ------------------------------------------------------------
 
-    def init(self, host: Optional[str] = None, port: Optional[int] = None, **engine_args) -> Dict[str, Any]:
+    def init(self, host: str | None = None, port: int | None = None, **engine_args) -> Dict[str, Any]:
         """Launch the actor-local diffusion server and wait until healthy.
 
         The manager supplies the node address for placement. Remote callers use
@@ -344,7 +344,7 @@ class SGLangNativeGenerationEngine(RayActor):
         self._wait_healthy(timeout=_HEALTH_TIMEOUT_S)
         return {"rank": self.rank, "url": self._url, "active_version": self._active_version}
 
-    def get_base_gpu_id(self) -> Optional[int]:
+    def get_base_gpu_id(self) -> int | None:
         """Physical GPU this engine is pinned to (``CUDA_VISIBLE_DEVICES``
         base).
 
@@ -357,7 +357,7 @@ class SGLangNativeGenerationEngine(RayActor):
         """
         return None if self.base_gpu_id is None else int(self.base_gpu_id)
 
-    def _launch_server(self, port: Optional[int], engine_args: Mapping[str, Any]) -> str:
+    def _launch_server(self, port: int | None, engine_args: Mapping[str, Any]) -> str:
         """Launch SGLang's diffusion ``launch_server`` in a managed mp.Process.
 
         Mirrors the text ``SGLangEngine._init_normal`` →
@@ -400,7 +400,7 @@ class SGLangNativeGenerationEngine(RayActor):
                 f"diffusion engine[{self.rank}] cannot pin CUDA_VISIBLE_DEVICES: args.num_gpus_per_node is "
                 f"{self.args.num_gpus_per_node!r}. Set --num-gpus-per-node to this node's GPU count."
             )
-        cuda_visible_devices: Optional[str] = self._cuda_visible_devices(self.base_gpu_id, num_gpus, total_gpus)
+        cuda_visible_devices: str | None = self._cuda_visible_devices(self.base_gpu_id, num_gpus, total_gpus)
 
         logger.info(
             f"SGLangNativeGenerationEngine[{self.rank}] launching diffusion server "
@@ -419,7 +419,7 @@ class SGLangNativeGenerationEngine(RayActor):
         return f"http://{host}:{port}"
 
     @staticmethod
-    def _cuda_visible_devices(base_gpu_id: Optional[int], num_gpus: int, total_gpus: int) -> Optional[str]:
+    def _cuda_visible_devices(base_gpu_id: int | None, num_gpus: int, total_gpus: int) -> str | None:
         """Reordered CUDA_VISIBLE_DEVICES: this engine's physical GPU block
         first, then every other GPU — so ALL GPUs stay visible.
 
@@ -573,7 +573,7 @@ class SGLangNativeGenerationEngine(RayActor):
         import requests
 
         deadline = time.time() + timeout
-        last_err: Optional[Exception] = None
+        last_err: Exception | None = None
         while time.time() < deadline:
             if self.process is not None and not self.process.is_alive():
                 raise RuntimeError(f"diffusion server exited early (exitcode {self.process.exitcode}).")
@@ -739,7 +739,7 @@ class SGLangNativeGenerationEngine(RayActor):
     # The text/Megatron NCCL-broadcast path has no diffusion caller here.
 
     def update_weights_from_tensor(
-        self, serialized_named_tensors: Any, flush_cache: bool = False, target_modules: Optional[List[str]] = None
+        self, serialized_named_tensors: Any, flush_cache: bool = False, target_modules: List[str] | None = None
     ) -> Dict[str, Any]:
         """Receive a bucket of full tensors via CUDA IPC (colocated engine).
 
@@ -795,7 +795,7 @@ class SGLangNativeGenerationEngine(RayActor):
             raise RuntimeError(f"set_lora_from_tensor failed: {result.get('message')}")
         return result
 
-    def get_weights_checksum(self, module_names: Optional[List[str]] = None) -> Dict[str, Any]:
+    def get_weights_checksum(self, module_names: List[str] | None = None) -> Dict[str, Any]:
         return self._post("/get_weights_checksum", {"module_names": module_names})
 
     def commit_weight_version(self, version: int, weight_manifest_sha256: str) -> Dict[str, Any]:
@@ -888,7 +888,7 @@ class SGLangNativeGenerationEngine(RayActor):
     # ones fail loudly with an actionable message. `--autoscaler-config` is
     # additionally rejected at preflight (see fsdp/arguments.py).
 
-    def get_url(self) -> Optional[str]:
+    def get_url(self) -> str | None:
         return self._url
 
     def get_rank(self) -> int:

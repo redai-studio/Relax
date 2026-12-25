@@ -33,6 +33,7 @@ from relax.utils.data.kimi_k3 import KIMI_K3_SFT_REQUEST, process_kimi_k3_sft_im
 from relax.utils.data.processing_utils import (
     adapt_processor_kwargs,
     expand_kimi_k25_placeholders,
+    extract_processor_input_ids,
     image_pixels_for_ipc,
     load_processor,
     remap_mm_train_inputs,
@@ -306,11 +307,7 @@ def process_sample_in_worker(
             adapted = adapt_processor_kwargs(_worker_processor, restored, processor_kwargs)
             processor_output = _worker_processor(text=text, **adapted)
 
-        prompt_ids = processor_output["input_ids"][0]
-        # K2.x adapt_processor_kwargs forces return_tensors="pt", so
-        # input_ids is a 1D Tensor; downstream sample.tokens contract is list[int].
-        if isinstance(prompt_ids, torch.Tensor):
-            prompt_ids = prompt_ids.tolist()
+        prompt_ids = extract_processor_input_ids(processor_output)
 
         mm_train_inputs = {}
         for k, v in processor_output.items():
