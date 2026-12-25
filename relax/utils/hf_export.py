@@ -37,7 +37,7 @@ import os
 import struct
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any
 
 
 if TYPE_CHECKING:
@@ -168,7 +168,7 @@ def write_bf16_export_config(path: str | Path) -> None:
 
 def reconcile_hf_export_index(
     output_dir: str,
-    reference_hf_dir: Optional[str] = None,
+    reference_hf_dir: str | None = None,
     supplement_mtp: bool = True,
     mtp_shard_name: str = "model-mtp-00001-of-00001.safetensors",
     *,
