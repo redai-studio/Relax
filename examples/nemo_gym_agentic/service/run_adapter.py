@@ -15,13 +15,16 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
 
 from ..app.protocol import RewardValue, TrialRequest, TrialStatus
-from .config import EnvironmentSpec
 from .verbose_logging import log_verbose_payload
+
+
+if TYPE_CHECKING:
+    from .config import EnvironmentSpec
 
 
 @dataclass(frozen=True)

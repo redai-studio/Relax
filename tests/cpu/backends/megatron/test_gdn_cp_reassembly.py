@@ -150,9 +150,7 @@ def _toy_gdn_like(full_seq, w_in, w_scan, w_out):
     return scanned @ w_out  # [S, 1, C]
 
 
-def _parity_worker(rank, world_size, port, tmp_path):
-    import os
-
+def _parity_worker(rank, world_size, init_method):
     import torch.distributed as dist
 
     from relax.backends.megatron.cp_utils import (
@@ -161,9 +159,7 @@ def _parity_worker(rank, world_size, port, tmp_path):
         gdn_reassemble_full,
     )
 
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group("gloo", rank=rank, world_size=world_size)
+    dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=world_size)
     try:
         torch.manual_seed(0)  # identical params + input on every rank (DDP replicas)
         c = 4
@@ -235,14 +231,6 @@ def _parity_worker(rank, world_size, port, tmp_path):
         dist.destroy_process_group()
 
 
-def _free_port() -> int:
-    import socket
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 @pytest.mark.parametrize("world_size", [1, 2, 4])
 def test_gdn_cp_forward_backward_parity(world_size, tmp_path):
     """CP=world_size reproduces the CP=1 (full-sequence) forward *and*
@@ -252,5 +240,4 @@ def test_gdn_cp_forward_backward_parity(world_size, tmp_path):
     """
     import torch.multiprocessing as mp
 
-    port = _free_port()
-    mp.spawn(_parity_worker, args=(world_size, port, str(tmp_path)), nprocs=world_size, join=True)
+    mp.spawn(_parity_worker, args=(world_size, (tmp_path / "gloo").as_uri()), nprocs=world_size, join=True)

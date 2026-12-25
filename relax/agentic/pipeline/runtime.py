@@ -1891,7 +1891,7 @@ class RuntimeDomain:
             group = GroupExport(
                 group_id=stream.group_id,
                 sessions=tuple(
-                    cast(SessionExport, session_export_ref.result()) for session_export_ref in session_export_refs
+                    cast("SessionExport", session_export_ref.result()) for session_export_ref in session_export_refs
                 ),
             )
             try:

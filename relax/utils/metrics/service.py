@@ -6,7 +6,7 @@ import threading
 from argparse import Namespace
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
-from typing import Any, Optional
+from typing import Any
 
 import wandb
 from fastapi import FastAPI, Request
@@ -50,13 +50,13 @@ class LogMetricRequest(BaseModel):
     step: int
     metric_name: str
     metric_value: float | int | str | dict | list[dict]
-    tags: Optional[dict[str, str]] = None
+    tags: dict[str, str] | None = None
 
 
 class LogMetricsBatchRequest(BaseModel):
     step: int
     metrics: dict[str, float | int | str | dict | list[dict]]
-    tags: Optional[dict[str, str]] = None
+    tags: dict[str, str] | None = None
 
 
 class ReportStepRequest(BaseModel):
@@ -64,12 +64,12 @@ class ReportStepRequest(BaseModel):
 
 
 class ClearMetricsRequest(BaseModel):
-    step: Optional[int] = None
+    step: int | None = None
 
 
 class LogErrorRequest(BaseModel):
     error_message: str
-    error_traceback: Optional[str] = None
+    error_traceback: str | None = None
 
 
 class MetricsBuffer:
@@ -79,7 +79,7 @@ class MetricsBuffer:
         self._buffer = defaultdict(list)
         self._lock = threading.Lock()
 
-    def add_metric(self, step: int, metric_name: str, metric_value: Any, tags: Optional[dict[str, str]] = None):
+    def add_metric(self, step: int, metric_name: str, metric_value: Any, tags: dict[str, str] | None = None):
         with self._lock:
             self._buffer[step].append({"name": metric_name, "value": metric_value, "tags": tags or {}})
 
@@ -121,7 +121,7 @@ class MetricsService:
     (TensorBoard, W&B, ClearML) at step boundaries.
     """
 
-    def __init__(self, healthy: Any, pg: Optional[Any], config: Namespace, role: str = "metrics") -> None:
+    def __init__(self, healthy: Any, pg: Any | None, config: Namespace, role: str = "metrics") -> None:
         self.config = config
         self.healthy = healthy
         self.role = role
@@ -130,7 +130,7 @@ class MetricsService:
         self._rollout_handle_task: asyncio.Task[Any] | None = None
         self._sglang_exporter = SGLangMetricsExporter(self._discover_sglang_engines)
         self._adapters = {}
-        self._tracking_finish_task: Optional[asyncio.Task] = None
+        self._tracking_finish_task: asyncio.Task | None = None
 
         if getattr(config, "use_tensorboard", False):
             try:
@@ -431,7 +431,7 @@ class MetricsService:
         }
 
     @app.get("/query_metrics")
-    async def query_metrics(self, step: Optional[int] = None) -> dict[str, Any]:
+    async def query_metrics(self, step: int | None = None) -> dict[str, Any]:
         return {"status": "success", "message": "Metrics retrieval not fully implemented", "metrics": {}}
 
     @app.post("/clear_metrics")

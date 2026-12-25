@@ -12,14 +12,13 @@ import asyncio
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from fastapi import FastAPI
 from pydantic import BaseModel, Field
 from ray import serve
 
 from relax.components.base import Base
-from relax.utils.autoscaler.config import AutoscalerConfig
 from relax.utils.autoscaler.metrics_collector import MetricsCollector
 from relax.utils.autoscaler.scaling_decision import (
     ScalingAction,
@@ -28,6 +27,10 @@ from relax.utils.autoscaler.scaling_decision import (
     is_scale_request_terminal,
 )
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from relax.utils.autoscaler.config import AutoscalerConfig
 
 
 logger = get_logger(__name__)

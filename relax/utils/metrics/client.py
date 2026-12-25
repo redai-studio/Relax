@@ -3,7 +3,7 @@
 import math
 import threading
 from collections import defaultdict
-from typing import Any, Optional
+from typing import Any
 
 import requests
 
@@ -67,7 +67,7 @@ class MetricsClient:
         step: int,
         metric_name: str,
         metric_value: float | str | dict,
-        tags: Optional[dict[str, str]] = None,
+        tags: dict[str, str] | None = None,
         immediate: bool = False,
     ) -> bool:
         """Log a single metric.
@@ -95,7 +95,7 @@ class MetricsClient:
         self,
         step: int,
         metrics: dict[str, float | int | str | dict | list[dict]],
-        tags: Optional[dict[str, str]] = None,
+        tags: dict[str, str] | None = None,
         immediate: bool = False,
     ) -> bool:
         """Log multiple metrics at once.
@@ -154,7 +154,7 @@ class MetricsClient:
         # Send to service
         return self._send_report_step(step)
 
-    def clear_buffer(self, step: Optional[int] = None):
+    def clear_buffer(self, step: int | None = None):
         """Clear the metrics buffer.
 
         Args:
@@ -166,7 +166,7 @@ class MetricsClient:
             elif step in self._buffer:
                 del self._buffer[step]
 
-    def get_buffered_metrics_count(self, step: Optional[int] = None) -> int:
+    def get_buffered_metrics_count(self, step: int | None = None) -> int:
         """Get the number of buffered metrics.
 
         Args:
@@ -186,7 +186,7 @@ class MetricsClient:
         step: int,
         metric_name: str,
         metric_value: float | str | dict,
-        tags: Optional[dict[str, str]] = None,
+        tags: dict[str, str] | None = None,
     ) -> bool:
         """Send a single metric to the service.
 
@@ -226,7 +226,7 @@ class MetricsClient:
         self,
         step: int,
         metrics: dict[str, float | int | str | dict | list[dict]],
-        tags: Optional[dict[str, str]] = None,
+        tags: dict[str, str] | None = None,
     ) -> bool:
         """Send multiple metrics as a batch to the service.
 
@@ -304,7 +304,7 @@ class MetricsClient:
 
 
 # Global metrics client instance (optional)
-_global_metrics_client: Optional[MetricsClient] = None
+_global_metrics_client: MetricsClient | None = None
 
 
 def get_metrics_client(service_url: str = "http://localhost:8000/metrics") -> MetricsClient:

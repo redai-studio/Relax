@@ -4,12 +4,15 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from relax.utils.replay.report import FieldDivergence, StageResult, StageStatus
-from relax.utils.replay.schema import Manifest, StageId
+
+
+if TYPE_CHECKING:
+    from relax.utils.replay.schema import Manifest, StageId
 
 
 def tolerance_for(

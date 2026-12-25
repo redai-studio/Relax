@@ -65,7 +65,7 @@ def trace_reward(*, args_arg: str, sample_arg: str) -> Callable[[_F], _F]:
                     _REWARD_ACTIVE.reset(token)
                     _record_reward_results(span, sample, result, reward_key, error)
 
-        return cast(_F, call)
+        return cast("_F", call)
 
     return decorate
 
@@ -162,7 +162,7 @@ def trace_transfer(*, samples_arg: str, partition_arg: str) -> Callable[[_F], _F
                     span.freeze_end()
                     span.data("rl.transfer.data", data)
 
-        return cast(_F, call)
+        return cast("_F", call)
 
     return decorate
 

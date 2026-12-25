@@ -1,16 +1,15 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-import ast
 import math
-import sys
-import time
 from contextlib import nullcontext
-from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 import torch
 
+from relax.backends.megatron import data as megatron_data
+from relax.backends.megatron import initialize as megatron_initialize
+from relax.engine.sft.eval import runner as eval_runner
 from relax.engine.sft.eval.preference import (
     compute_reward_model_eval_step,
     finalize_pair_metrics,
@@ -18,7 +17,6 @@ from relax.engine.sft.eval.preference import (
     preference_eval_chunk_sizes,
     preference_eval_local_batch_sizes,
 )
-from relax.engine.sft.runtime import is_dpo_mode
 
 
 @pytest.mark.parametrize(
@@ -92,14 +90,6 @@ def test_dpo_eval_accuracy_at_tie_boundaries(margin, strict, ties, tie_aware):
 def test_dpo_eval_scores_only_completion_tokens(
     monkeypatch, reference_free, chosen_completion_length, pair_count, dp_size, chunks
 ):
-    # Execute the actual runner without importing the GPU backend. Only the
-    # forward pass, data transport, and distributed/logging boundaries are replaced.
-    source = Path(__file__).resolve().parents[5] / "relax/engine/sft/eval/runner.py"
-    functions = [
-        node
-        for node in ast.parse(source.read_text()).body
-        if isinstance(node, ast.FunctionDef) and node.name == "_run_preference_eval"
-    ]
     masks = [[0, 0] + [1] * chosen_completion_length, torch.tensor([0, 0, 1, 1, 1])]
     original_masks = [torch.as_tensor(mask).clone() for mask in masks]
     rollout_data = {"loss_masks": masks}
@@ -122,50 +112,49 @@ def test_dpo_eval_scores_only_completion_tokens(
         if group == "dp":
             values.mul_(dp_size)
 
-    for name, members in {
-        "data": {
-            "expand_preference_rollout_data": lambda rows: rows,
-            "get_data_iterator": get_data_iterator,
-        },
-        "initialize": {"is_megatron_main_rank": lambda: True},
-        "model": {"forward_only": None},
-    }.items():
-        module_name = f"relax.backends.megatron.{name}"
-        module = ModuleType(module_name)
-        module.__dict__.update(members)
-        monkeypatch.setitem(sys.modules, module_name, module)
+    monkeypatch.setattr(megatron_data, "expand_preference_rollout_data", lambda rows: rows)
+    monkeypatch.setattr(megatron_data, "get_data_iterator", get_data_iterator)
+    monkeypatch.setattr(megatron_initialize, "is_megatron_main_rank", lambda: True)
 
     logged = {}
-    namespace = {
-        "is_dpo_mode": is_dpo_mode,
-        "torch": torch,
-        "time": time,
-        "mpu": SimpleNamespace(
+    monkeypatch.setattr(
+        eval_runner,
+        "mpu",
+        SimpleNamespace(
             get_data_parallel_world_size=lambda **_: dp_size,
             get_pipeline_model_parallel_world_size=lambda: 1,
             get_pipeline_model_parallel_group=lambda: "pp",
             get_data_parallel_group=lambda **_: "dp",
         ),
-        "dist": SimpleNamespace(
+    )
+    monkeypatch.setattr(
+        eval_runner,
+        "dist",
+        SimpleNamespace(
             barrier=lambda **_: None,
             get_rank=lambda: 0,
             get_world_size=lambda group: dp_size,
             all_reduce=all_reduce,
             ReduceOp=SimpleNamespace(SUM=None),
         ),
-        "device_utils": SimpleNamespace(make_current_torch_device=lambda: torch.device("cpu")),
-        "_wait_for_eval_plan": lambda *_: (len(chunks), pair_count),
-        "_wait_for_eval_partition_present": lambda *_: None,
-        "get_gloo_group": lambda: None,
-        "run": lambda result: result,
-        "timer": lambda *_: nullcontext(),
-        "compute_rollout_step": lambda *_: 1,
-        "tracking_utils": SimpleNamespace(
-            log=lambda _args, metrics, **_: logged.update(metrics), flush_metrics=lambda *_: None
-        ),
-        "logger": SimpleNamespace(info=lambda *_: None),
-    }
-    exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), namespace)
+    )
+    monkeypatch.setattr(
+        eval_runner,
+        "device_utils",
+        SimpleNamespace(make_current_torch_device=lambda: torch.device("cpu")),
+    )
+    monkeypatch.setattr(eval_runner, "_wait_for_eval_plan", lambda *_: (len(chunks), pair_count))
+    monkeypatch.setattr(eval_runner, "_wait_for_eval_partition_present", lambda *_: None)
+    monkeypatch.setattr(eval_runner, "get_gloo_group", lambda: None)
+    monkeypatch.setattr(eval_runner, "run", lambda result: result)
+    monkeypatch.setattr(eval_runner, "timer", lambda *_: nullcontext())
+    monkeypatch.setattr(eval_runner, "compute_rollout_step", lambda *_: 1)
+    monkeypatch.setattr(
+        eval_runner,
+        "tracking_utils",
+        SimpleNamespace(log=lambda _args, metrics, **_: logged.update(metrics), flush_metrics=lambda *_: None),
+    )
+    monkeypatch.setattr(eval_runner, "logger", SimpleNamespace(info=lambda *_: None))
 
     def get_pair_rows(_task, _rollout_id, fields, batch_size, _batch_index, **_):
         assert fields == [
@@ -191,7 +180,7 @@ def test_dpo_eval_scores_only_completion_tokens(
         },
         data_system_client=SimpleNamespace(async_clear_partition=lambda **_: None),
     )
-    namespace["_run_preference_eval"](actor, rollout_id=0)
+    eval_runner._run_preference_eval(actor, rollout_id=0)
 
     # Hand-computed sums include the first completion token and exclude the
     # final dummy label, for both one-token and longer completions.

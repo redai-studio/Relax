@@ -2,7 +2,7 @@
 
 from argparse import Namespace
 from copy import deepcopy
-from typing import Any, Optional
+from typing import Any
 
 from loguru import logger
 
@@ -133,7 +133,7 @@ class MetricsServiceAdapter:
         return self.client.report_step(step)
 
 
-_global_adapter: Optional[MetricsServiceAdapter] = None
+_global_adapter: MetricsServiceAdapter | None = None
 
 
 def init_metrics_service_adapter(args: Namespace) -> MetricsServiceAdapter:
@@ -154,5 +154,5 @@ def init_metrics_service_adapter(args: Namespace) -> MetricsServiceAdapter:
     return _global_adapter
 
 
-def get_metrics_service_adapter() -> Optional[MetricsServiceAdapter]:
+def get_metrics_service_adapter() -> MetricsServiceAdapter | None:
     return _global_adapter
