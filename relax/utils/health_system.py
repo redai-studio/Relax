@@ -125,7 +125,8 @@ class HealthStatus:
             error: Optional error message describing the failure
             return_fault: Whether to return the recorded fault after marking the service unhealthy
             reason_code: Reason recorded for the service failure
-            include_trace_context: Whether to include available trace contexts when returning the fault
+            include_trace_context: When both this flag and ``return_fault`` are true, wrap the fault
+                in a dict under ``"fault"`` and include ``"trace_contexts"`` when available
         """
         if role not in self.state:
             self.state[role] = ServiceHealthState()

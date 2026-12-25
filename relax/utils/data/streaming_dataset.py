@@ -1058,7 +1058,7 @@ class StreamingDataset(BaseDataset):
             teacher_prompt_key: Field containing the teacher's prompt
             teacher_multimodal_keys: Mapping of multimodal types to data fields for the teacher
             record_source: Whether to record the source file and original row ID for each sample
-            source_split: Dataset split name to include in the recorded source information
+            source_split: Default split for recorded samples whose row metadata omits ``split``
         """
         # Initialize base class
         super().__init__(
