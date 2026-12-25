@@ -1481,7 +1481,7 @@ class SGLangEngine(RayActor):
                 timeout=timeout,
                 **getattr(self, "_admin_request_kwargs", {}),
             )
-        except Exception as e:  # noqa: BLE001 — best-effort, keep offloading
+        except Exception as e:  # best-effort, keep offloading
             logger.info(f"abort_requests failed (continuing to flush): {e}")
 
     def flush_cache(self, timeout_s: float = 120.0, max_connect_errors: int = _MAX_CONSECUTIVE_CONNECT_ERRORS):
@@ -2402,7 +2402,7 @@ class GenRMEngine(SGLangEngine):
                             f"draining before release ({connect_errors} consecutive connection "
                             f"errors) — the server process is most likely dead."
                         ) from e
-                except Exception as e:  # noqa: BLE001
+                except Exception as e:
                     connect_errors = 0
                     logger.info(f"Error flushing GenRM cache: {e}")
                 time.sleep(1)
@@ -2430,7 +2430,7 @@ class GenRMEngine(SGLangEngine):
         """
         try:
             self.pause_generation(timeout=max(_MIN_HTTP_TIMEOUT_S, deadline - time.monotonic()))
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning(f"GenRM pause_generation before offload failed (continuing to drain): {e}")
 
 
