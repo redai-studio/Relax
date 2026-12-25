@@ -4,6 +4,7 @@
 
 import asyncio
 import threading
+from inspect import unwrap
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -143,12 +144,18 @@ def test_cancelled_generate_await_does_not_claim_thread_idle(monkeypatch):
         entered.set()
         assert release.wait(3)
 
-    monkeypatch.setitem(manager._generate_batch.__globals__, "call_rollout_fn", generate_batch)
+    monkeypatch.setattr(rollout_module, "call_rollout_fn", generate_batch)
+    batch_globals = unwrap(manager._generate_batch).__globals__
+    if batch_globals is not rollout_module.__dict__:
+        monkeypatch.setitem(batch_globals, "call_rollout_fn", generate_batch)
 
     async def run():
         task = asyncio.create_task(manager.generate(0))
         try:
-            assert await asyncio.to_thread(entered.wait, 3)
+            if not await asyncio.to_thread(entered.wait, 3):
+                if task.done():
+                    task.result()
+                pytest.fail("generate did not enter _generate_batch")
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
