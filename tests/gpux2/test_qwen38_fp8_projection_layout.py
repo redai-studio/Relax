@@ -14,6 +14,7 @@ import torch.multiprocessing as mp
 def _worker(rank: int, rendezvous: str) -> None:
     import transformer_engine.pytorch as te
     from megatron.core.extensions.transformer_engine import TELinear
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
     from megatron.core.transformer.transformer_config import TransformerConfig
     from transformer_engine.common.recipe import Float8CurrentScaling, Format
 
@@ -25,6 +26,7 @@ def _worker(rank: int, rendezvous: str) -> None:
         "nccl", init_method=rendezvous, rank=rank, world_size=2, device_id=device, timeout=timedelta(minutes=2)
     )
     try:
+        model_parallel_cuda_manual_seed(0, tp_rank=rank, ep_rank=0, etp_rank=0, force_reset_rng=True)
         group = dist.group.WORLD
         config = TransformerConfig(
             num_layers=1,

@@ -2,6 +2,8 @@
 
 """Single-GPU checks for packed Qwen3.8 projections and FP8 gradient order."""
 
+from collections.abc import Iterator
+
 import pytest
 import torch
 
@@ -68,6 +70,19 @@ def test_qwen38_fp8_projections_preserve_logical_order(
     torch.testing.assert_close(partial_grad.dequantize(), expected_grad.dequantize(), rtol=0, atol=0)
 
 
+@pytest.fixture
+def model_parallel_rng(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    from megatron.core.tensor_parallel import random as tp_random
+
+    # Isolate the whole tracker. Restoring empty states alone marks it initialized.
+    monkeypatch.setattr(tp_random, "_CUDA_RNG_STATE_TRACKER", None)
+    monkeypatch.setattr(tp_random, "_CUDA_RNG_STATE_TRACKER_INITIALIZED", False)
+    with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+        tp_random.model_parallel_cuda_manual_seed(0, tp_rank=0, ep_rank=0, etp_rank=0)
+        yield
+
+
+@pytest.mark.usefixtures("model_parallel_rng")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires one CUDA GPU for Transformer Engine linears")
 @pytest.mark.parametrize("last_chunk", ["tmL", "tm", "L"])
 def test_fp8_attention_across_shared_virtual_pipeline_config(last_chunk: str) -> None:
