@@ -274,40 +274,13 @@ def test_qsa_cute_rejects_unsupported_group_before_kernel_import(operator_import
 
 @pytest.mark.parametrize("bound_layout", [False, True])
 def test_mtp_physical_offsets_preserve_qsa_cp_producer_contract(operator_imports, bound_layout):
-    """Execute Bridge helpers without importing unrelated CUDA model classes.
-
-    Earlier packing/head tests never crossed MTP's packed-parameter copy. Both
-    producer contracts must survive that copy; this runs only CPU tensors.
-    """
-    import __future__
-
-    import ast
-    import importlib.util
-    from copy import copy
-    from dataclasses import dataclass, replace
-    from pathlib import Path
+    """Execute installed Bridge MTP packed-parameter helper directly on CPU tensors."""
+    from dataclasses import dataclass
 
     from relax.backends.megatron.qsa_layout_metadata import bind_physical_layout, valid_physical_layout
     from relax.models.qwen3_8.ops.qsa_cute.cp import producer_bounds
 
-    spec = importlib.util.find_spec("megatron")
-    if spec is None:
-        pytest.skip("requires the patched Megatron Bridge source")
-    roots = [Path(path) for path in spec.submodule_search_locations]
-    bridge = next((path / "bridge" for path in roots if (path / "bridge").is_dir()), None)
-    if bridge is None:
-        pytest.skip("requires the patched Megatron Bridge source")
-    namespace = {"copy": copy, "replace": replace}
-    for path, name in (
-        (bridge / "training/utils/packed_seq_utils.py", "get_packed_seq_q_cu_seqlens"),
-        (bridge / "models/qwen_vl/modelling_qwen3_vl/text_model.py", "_get_mtp_packed_seq_params"),
-    ):
-        # Execute the installed production function bodies, not an AST/text assertion
-        # or a rewritten implementation. The omitted classes import CUDA-only TE.
-        tree = ast.parse(path.read_text())
-        function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
-        code = ast.Module(body=[function], type_ignores=[])
-        exec(compile(code, str(path), "exec", flags=__future__.annotations.compiler_flag), namespace)
+    text_model = pytest.importorskip("megatron.bridge.models.qwen_vl.modelling_qwen3_vl.text_model")
 
     @dataclass
     class PackedFixture:
@@ -324,7 +297,7 @@ def test_mtp_physical_offsets_preserve_qsa_cp_producer_contract(operator_imports
     original.qsa_select_offsets_cpu = (0, 8, 32)
     if bound_layout:
         bind_physical_layout(original, (0, 8, 32))
-    result = namespace["_get_mtp_packed_seq_params"](original)
+    result = text_model._get_mtp_packed_seq_params(original)
     assert result is not original
     assert original.cu_seqlens_q is logical and original.cu_seqlens_kv is logical
     assert result.cu_seqlens_q is physical and result.cu_seqlens_kv is physical

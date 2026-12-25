@@ -1,12 +1,9 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """Exercise installed Bridge text and multimodal RoPE behavior on CPU."""
 
-import ast
 import importlib.util
 import sys
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Optional
 
 import pytest
 import torch
@@ -18,35 +15,14 @@ VISION, IMAGE, VIDEO = 248053, 248056, 248057
 
 @pytest.fixture
 def runtime(monkeypatch):
-    # Bridge's package initializer registers unrelated models. Execute its installed
-    # RoPE functions with the same CPU metadata boundary as the original test.
-    bridge = Path(importlib.util.find_spec("megatron.bridge").origin).parent
-    target = bridge / "models/qwen_vl/modelling_qwen3_vl/rope.py"
+    rope = pytest.importorskip("megatron.bridge.models.qwen_vl.modelling_qwen3_vl.rope")
     spec = importlib.util.spec_from_file_location("text_positions_recipe", ROOT / "relax/models/qwen3_5/recipe.py")
+    assert spec is not None and spec.loader is not None
     recipe = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(recipe)
     monkeypatch.setitem(sys.modules, "relax.models.qwen3_5.recipe", recipe)
-
-    def load_functions(text):
-        names = {
-            "_get_flat_packed_ranges",
-            "get_packed_seq_attention_mask",
-            "_build_llm_rope_positions",
-            "get_rope_index",
-        }
-        functions = [node for node in ast.parse(text).body if isinstance(node, ast.FunctionDef) and node.name in names]
-        assert len(functions) == len(names)
-        scope = dict(
-            torch=torch,
-            sys=sys,
-            Optional=Optional,
-            PackedSeqParams=SimpleNamespace,
-            get_packed_seq_q_cu_seqlens=lambda params: (params.cu_seqlens_q, params.cu_seqlens_q_padded),
-        )
-        exec(compile(ast.Module(body=functions, type_ignores=[]), str(target), "exec"), scope)
-        return SimpleNamespace(**scope)
-
-    return recipe, load_functions(target.read_text())
+    monkeypatch.setattr(recipe, "_TEXT_ONLY_CPT", False)
+    return recipe, rope
 
 
 def kwargs(**changes):
@@ -80,8 +56,14 @@ def test_text_markers_are_ordinary_positions(runtime, tokens):
 
 
 def test_flat_packed_documents_reset_and_preserve_padding_and_deltas(runtime):
+    from megatron.core.packed_seq_params import PackedSeqParams
+
     recipe, patched = runtime
-    params = SimpleNamespace(cu_seqlens_q=torch.tensor([0, 3, 5]), cu_seqlens_q_padded=torch.tensor([0, 4, 8]))
+    params = PackedSeqParams(
+        qkv_format="thd",
+        cu_seqlens_q=torch.tensor([0, 3, 5]),
+        cu_seqlens_q_padded=torch.tensor([0, 4, 8]),
+    )
     arguments = kwargs()
     arguments.pop("image_index")
     arguments.pop("video_index")
