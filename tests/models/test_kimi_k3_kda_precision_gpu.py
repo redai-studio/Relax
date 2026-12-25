@@ -1,24 +1,16 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""KDA backward must match a recurrent FP64 oracle, including small gate
-gradients.
+"""KDA backward must match a recurrent FP64 oracle, including small gate gradients.
 
-Run with RELAX_TEST_K3_PARALLEL_GPU=1 on one idle GPU. The unpatched FLA 0.4.2
-kernel loses gate accuracy in FP32 dots that default to TF32, even without TP.
+The unpatched FLA 0.4.2 kernel loses gate accuracy in FP32 dots that default to TF32, even without TP.
 """
-
-import os
 
 import pytest
 import torch
 from torch import Tensor
 
 
-pytestmark = pytest.mark.skipif(
-    os.environ.get("RELAX_TEST_K3_PARALLEL_GPU") != "1" or not torch.cuda.is_available(),
-    reason="Requires explicit RELAX_TEST_K3_PARALLEL_GPU=1 and one idle GPU with FLA.",
-)
-
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="KDA precision tests require CUDA.")
 
 def _inputs(length: int) -> tuple[list[Tensor], Tensor]:
     generator = torch.Generator(device="cuda").manual_seed(317)
