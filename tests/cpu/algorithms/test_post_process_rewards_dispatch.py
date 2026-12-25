@@ -12,9 +12,6 @@ from unittest.mock import Mock
 import pytest
 
 
-pytest.importorskip("torch")
-
-
 @pytest.fixture()
 def utils_mod(monkeypatch):
     """Load the real dispatcher without unrelated Ray, TensorDict, or HTTP
