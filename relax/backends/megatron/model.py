@@ -1281,6 +1281,7 @@ def forward_only(
         Args:
             data_iterator (DataIterator): Input data iterator.
             model (GPTModel): The GPT model chunk to execute.
+            return_schedule_plan (bool): Must be False for forward-only execution.
 
         Returns:
             tuple[torch.Tensor, Callable[[torch.Tensor], dict[str, list[torch.Tensor]]]]:
@@ -1751,6 +1752,7 @@ def train_one_step(
         Args:
             data_iterator (DataIterator): Input data iterator.
             model (GPTModel): The GPT model chunk to execute.
+            return_schedule_plan (bool): Build a combined 1F1B schedule plan for deferred execution.
 
         Returns:
             tuple[torch.Tensor, Callable[[torch.Tensor], tuple[torch.Tensor, int, dict[str, torch.Tensor | list[str]]]]]:
@@ -2649,6 +2651,8 @@ def save(
         model (Sequence[DDP]): Sequence of DDP-wrapped model chunks.
         optimizer (MegatronOptimizer): Optimizer instance.
         opt_param_scheduler (OptimizerParamScheduler): LR/WD scheduler.
+        lora_only (bool): Save a resumable LoRA checkpoint that omits frozen base weights.
+        checkpointing_context (dict, optional): State Megatron can reuse across checkpoint saves.
     """
     validate_checkpoint_model(model)
     args = get_args()
@@ -2882,8 +2886,10 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
     """Save Megatron model in HuggingFace format.
 
     Args:
-        model (Sequence[DDP]): Sequence of DDP-wrapped model chunks.
+        args: Export settings including the reference checkpoint, output path, and weight dtype.
         rollout_id (int): Rollout ID for path formatting.
+        model (Sequence[DDP]): Sequence of DDP-wrapped model chunks.
+        force_sync (bool): Call the post-save hook module's optional ``flush()`` to drain pending work.
     """
     should_log = not torch.distributed.is_initialized() or (
         mpu.get_data_parallel_rank(with_context_parallel=True) == 0 and mpu.get_tensor_model_parallel_rank() == 0
