@@ -185,17 +185,17 @@ select = [
     "PLE",
     "PLC3002",
     "PLR0206",
-    # "PLR0402",
+    "PLR0402",
     # "PLR1711",
     "PLR1722",
     "PLW3301",
 
     # Flake8-simplify
     "SIM101",
-    # "SIM117",
+    "SIM117",
 
     # Pygrep-hooks
-    # "PGH004",
+    "PGH004",
 
     # Flake8-type-checking
     # "TC001",
@@ -208,10 +208,10 @@ select = [
     "TC010",
 
     # Ruff-specific rules
-    # "RUF005",
+    "RUF005",
     "RUF008",
     "RUF009",
-    # "RUF010",
+    "RUF010",
     "RUF013",
     "RUF015",
     "RUF016",
