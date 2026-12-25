@@ -213,6 +213,7 @@ Fire the appropriate **expert subagent** or **load a skill** based on what you'r
 | Agentic rollout integration, runtime & hangs      | `agentic-expert`                       | `agentic-rollout`       |
 | Distributed training hang debugging               | `ray-expert`                           | `debug-hang`            |
 | Code review of git changes                        | `arch-expert` for architecture changes | `code-review`           |
+| GPU to Ascend migration or NPU training scripts   | --                                     | `easy-npu`              |
 | Creating new skills                               | --                                     | `creating-skills`       |
 | Git commits                                       | --                                     | `git-commit`            |
 | GitHub contribution, PRs & review follow-up       | --                                     | `relax-github-workflow` |

@@ -22,6 +22,6 @@ class ROCmFileSystemWriterAsync(FileSystemWriterAsync):
                 kwargs["non_blocking"] = False
             elif len(args) > 1 and isinstance(args[-1], bool):
                 # non_blocking is typically the last argument
-                args = args[:-1] + (False,)
+                args = (*args[:-1], False)
 
         return FileSystemWriterAsync.preload_tensors(*args, **kwargs)

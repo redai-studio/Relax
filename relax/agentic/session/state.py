@@ -542,7 +542,7 @@ class SessionForest:
         label: str | None = None,
         train_metadata: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
-    ) -> "SessionForest":
+    ) -> SessionForest:
         static_metadata = copy.deepcopy(metadata or {})
         forest = cls(
             session_id=session_id,

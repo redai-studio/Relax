@@ -8,7 +8,6 @@ Reference: https://huggingface.co/Qwen/Qwen3-VL-30B-A3B-Instruct
 """
 
 from dataclasses import dataclass, field
-from typing import List
 
 from megatron.bridge.models.conversion.transformers_compat import rope_theta_from_hf
 from megatron.bridge.models.qwen_vl.qwen3_vl_provider import Qwen3VLMoEModelProvider
@@ -82,7 +81,7 @@ class Qwen3OmniModelProvider(Qwen3VLMoEModelProvider):
 
     # Multimodal rope section for [temporal, height, width] dimensions
     # Based on HuggingFace Qwen3-VL config: mrope_section: [24, 20, 20]
-    mrope_section: List[int] = field(default_factory=lambda: [24, 20, 20])
+    mrope_section: list[int] = field(default_factory=lambda: [24, 20, 20])
 
     # RoPE theta value specific to Qwen3-VL models
     # From HuggingFace config: rope_theta: 5000000
@@ -106,7 +105,7 @@ class Qwen3OmniModelProvider(Qwen3VLMoEModelProvider):
 
     # Dense layers configuration (some layers may not use MoE)
     # Empty list means all layers use MoE, otherwise specify layer indices
-    mlp_only_layers: List[int] = field(default_factory=list)
+    mlp_only_layers: list[int] = field(default_factory=list)
 
     # Decoder sparse step (frequency of MoE layers)
     decoder_sparse_step: int = 1  # Every layer is MoE by default

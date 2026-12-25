@@ -414,7 +414,7 @@ def test_ordinary_component_calls_start_no_sender_and_observer_failure_keeps_exc
     cls = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == "Actor")
     fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "update_weights_fully_async")
     ns = {}
-    module = ast.Module(body=ast.parse("from __future__ import annotations").body + [fn], type_ignores=[])
+    module = ast.Module(body=[*ast.parse("from __future__ import annotations").body, fn], type_ignores=[])
     exec(compile(ast.fix_missing_locations(module), "Actor", "exec"), ns)
     calls = []
     owner = SimpleNamespace(

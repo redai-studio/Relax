@@ -12,9 +12,10 @@ import os
 import secrets
 import stat
 import time
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator, Iterator
+from typing import Any
 
 from relax.utils.logging_utils import get_logger
 

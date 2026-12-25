@@ -3,7 +3,7 @@
 import math
 import os
 from io import BytesIO
-from typing import Any, Optional, Union
+from typing import Any, Optional
 
 import av
 import librosa
@@ -44,14 +44,7 @@ if not hasattr(av, "AVError"):
 # to the torchcodec path as well.
 _USE_TORCHCODEC = version.parse(torch.__version__).release >= (2, 11)
 
-VideoInput = Union[
-    list["Image.Image"],
-    dict[str, "np.ndarray"],
-    list[bytes],
-    bytes,
-    bytearray,
-    str,
-]
+VideoInput = list["Image.Image"] | dict[str, "np.ndarray"] | list[bytes] | bytes | bytearray | str
 
 
 def video_smart_resize(
@@ -102,7 +95,7 @@ def smart_video_nframes(
     video_meta: dict[str, int],
     config: MultimodalConfig = None,
     **kwargs,
-) -> tuple[torch.Tensor, dict[str, Union[float, int]]]:
+) -> tuple[torch.Tensor, dict[str, float | int]]:
     fps = info.get("fps", get_video_fps(config))
     frame_factor = info.get("frame_factor", get_frame_factor(config))
     min_frames = info.get("min_frames", get_video_fps_min_frames(config))
@@ -163,7 +156,7 @@ def smart_audio_nframes(
 
 
 def _decode_video_torchcodec(
-    source: Union[str, bytes],
+    source: str | bytes,
     use_audio_in_video: bool,
 ) -> tuple[torch.Tensor, dict[str, int], Optional[np.ndarray], Optional[dict[str, int]]]:
     """Decode video (and optional audio) via torchcodec.
@@ -256,7 +249,7 @@ def load_video_from_path(
 
 
 def load_video_from_bytes_list(
-    video: Union[list[bytes], np.ndarray],
+    video: list[bytes] | np.ndarray,
     use_audio_in_video: bool = False,
     **kwargs: Any,
 ) -> tuple[torch.Tensor, dict[str, int], Optional[np.ndarray], Optional[dict[str, int]]]:
