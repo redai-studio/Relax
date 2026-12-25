@@ -6,8 +6,8 @@ import copy
 import inspect
 import uuid
 from argparse import Namespace
-from collections.abc import Callable
-from contextlib import AbstractAsyncContextManager, ExitStack, contextmanager
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, ExitStack, asynccontextmanager, contextmanager
 from enum import Enum
 from itertools import groupby
 from time import monotonic
@@ -1692,6 +1692,17 @@ async def eval_rollout(args: Namespace, rollout_id: int) -> tuple[RolloutFnEvalO
     return await _eval_datasets(args, rollout_id, state)
 
 
+@asynccontextmanager
+async def _eval_tasks() -> AsyncIterator[list[asyncio.Task]]:
+    """Drain sibling work before dropping the evaluation guard on failure."""
+    tasks = []
+    try:
+        yield tasks
+    except BaseException as error:
+        await _cancel_after_error(error, tasks)
+        raise
+
+
 async def _eval_datasets(
     args: Namespace, rollout_id: int, state: GenerateState
 ) -> tuple[RolloutFnEvalOutput, list[list[Sample]]]:
@@ -1701,8 +1712,10 @@ async def _eval_datasets(
     try:
         with prefer_eval_judge_error(getattr(args, "inference_recovery", False)):
             evaluate_dataset = observe_eval_task(eval_rollout_single_dataset)
-            coros = [evaluate_dataset(args, rollout_id, cfg) for cfg in getattr(args, "eval_datasets", []) or []]
-            results_list = await asyncio.gather(*coros)
+            async with _eval_tasks() as tasks:
+                for cfg in getattr(args, "eval_datasets", []) or []:
+                    tasks.append(asyncio.create_task(evaluate_dataset(args, rollout_id, cfg)))
+                results_list = await asyncio.gather(*tasks)
         results = {}
         for r in results_list:
             results.update(r)
@@ -1763,12 +1776,10 @@ async def eval_rollout_single_dataset(
 
     sample_index = 0
 
-    if args.group_rm:
-        # group_rm mode: group samples by prompt and use generate_and_rm_group
-        # so that the RM can see all responses for the same prompt together.
-        generate_group = observe_eval_task(generate_and_rm_group)
-        tasks = []
-        for _i, prompt_sample in enumerate(dataset.samples):
+    generate = observe_eval_task(generate_and_rm_group if args.group_rm else generate_and_rm)
+    data = []
+    async with _eval_tasks() as tasks:
+        for prompt_sample in dataset.samples:
             group = []
             for j in range(dataset_cfg.n_samples_per_eval_prompt):
                 sample = copy.deepcopy(prompt_sample)
@@ -1777,72 +1788,32 @@ async def eval_rollout_single_dataset(
                 sample.metadata = dataset_cfg.inject_metadata(getattr(sample, "metadata", None))
                 sample.generate_function_path = getattr(dataset_cfg, "custom_generate_function_path", None)
                 group.append(sample)
-            sampling_params = base_sampling_params
-            if args.sglang_enable_deterministic_inference:
-                sampling_params = base_sampling_params.copy()
-                sampling_params["sampling_seed"] = args.rollout_seed
-            tasks.append(
-                asyncio.create_task(generate_group(args, group, sampling_params=sampling_params, evaluation=True))
-            )
 
-        data = []
-        do_print = True
-        pbar = tqdm(total=len(tasks), desc=f"Eval {dataset_cfg.name}", disable=not do_print)
-        for coro in asyncio.as_completed(tasks):
-            group = await coro
-            if admission is not None:
-                admission.advance(dataset_cfg.n_samples_per_eval_prompt)
-            pbar.update(1)
-            if do_print and group:
-                sample = group[0]
-                logger.info(
-                    "eval_rollout_single_dataset example data: "
-                    f"{[str(sample.prompt) + sample.response]} "
-                    f"reward={sample.reward}"
-                )
-                do_print = False
-            data.extend(group)
-        pbar.close()
-    else:
-        generate_sample = observe_eval_task(generate_and_rm)
-        tasks = []
-        for _i, prompt_sample in enumerate(dataset.samples):
-            for j in range(dataset_cfg.n_samples_per_eval_prompt):
-                sample = copy.deepcopy(prompt_sample)
-                sample.index = sample_index
-                sample_index += 1
-                sample.metadata = dataset_cfg.inject_metadata(getattr(sample, "metadata", None))
-                sample.generate_function_path = getattr(dataset_cfg, "custom_generate_function_path", None)
+            # Group scoring sees all responses for a prompt in one request.
+            for j, item in enumerate([group] if args.group_rm else group):
                 sampling_params = base_sampling_params
                 if args.sglang_enable_deterministic_inference:
                     sampling_params = base_sampling_params.copy()
                     sampling_params["sampling_seed"] = args.rollout_seed + j
                 tasks.append(
-                    asyncio.create_task(
-                        generate_sample(args, sample, sampling_params=sampling_params, evaluation=True)
-                    )
+                    asyncio.create_task(generate(args, item, sampling_params=sampling_params, evaluation=True))
                 )
 
-        data = []
-        do_print = True
-        pbar = tqdm(total=len(tasks), desc=f"Eval {dataset_cfg.name}", disable=not do_print)
-        for coro in asyncio.as_completed(tasks):
-            sample = await coro
-            if admission is not None:
-                admission.advance()
-            if do_print:
-                logger.info(
-                    "eval_rollout_single_dataset example data: "
-                    f"{[str(sample.prompt) + sample.response]} "
-                    f"reward={sample.reward}"
-                )
-                do_print = False
-            if isinstance(sample, list):
-                data.extend(sample)
-            else:
-                data.append(sample)
-            pbar.update(1)
-        pbar.close()
+        with tqdm(total=len(tasks), desc=f"Eval {dataset_cfg.name}") as pbar:
+            for coro in asyncio.as_completed(tasks):
+                result = await coro
+                if admission is not None:
+                    admission.advance(dataset_cfg.n_samples_per_eval_prompt if args.group_rm else 1)
+                rows = result if isinstance(result, list) else [result]
+                if not data and rows:
+                    sample = rows[0]
+                    logger.info(
+                        "eval_rollout_single_dataset example data: "
+                        f"{[str(sample.prompt) + sample.response]} "
+                        f"reward={sample.reward}"
+                    )
+                data.extend(rows)
+                pbar.update(1)
 
     data.sort(key=lambda sample: sample.index)
 

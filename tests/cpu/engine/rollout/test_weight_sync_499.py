@@ -674,6 +674,89 @@ async def test_eval_distinguishes_invalid_inline_rewards_from_generation_errors(
         await sglang_rollout.eval_rollout_single_dataset(args, 1, cfg)
 
 
+@pytest.mark.parametrize("group_rm", [False, True])
+@pytest.mark.asyncio
+async def test_eval_preserves_request_groups_and_seeds(monkeypatch, native_eval, group_rm):
+    args, add_dataset = native_eval
+    args.group_rm = group_rm
+    args.sglang_enable_deterministic_inference = True
+    args.rollout_seed = 7
+    cfg = add_dataset("first", "second")
+    cfg.n_samples_per_eval_prompt = 2
+    requests = []
+
+    async def generate(_args, item, *, sampling_params, evaluation):
+        assert evaluation
+        rows = item if group_rm else [item]
+        requests.append(([row.index for row in rows], sampling_params["sampling_seed"]))
+        for row in rows:
+            row.response = "answer"
+            row.status = Sample.Status.COMPLETED
+            row.reward = {"eval_score": row.index}
+        return item
+
+    name = "generate_and_rm_group" if group_rm else "generate_and_rm"
+    monkeypatch.setattr(sglang_rollout, name, generate)
+    result = await sglang_rollout.eval_rollout_single_dataset(args, 0, cfg)
+    assert result[cfg.name]["rewards"] == [0, 1, 2, 3]
+    if group_rm:
+        assert sorted(requests) == [([0, 1], 7), ([2, 3], 7)]
+    else:
+        assert sorted(requests) == [([0], 7), ([1], 8), ([2], 7), ([3], 8)]
+
+
+@pytest.mark.parametrize("group_rm", [False, True])
+@pytest.mark.parametrize("mode", ["same_dataset", "other_dataset", "cancel"])
+@pytest.mark.asyncio
+async def test_eval_drains_generations_before_releasing_abort_guard(monkeypatch, native_eval, mode, group_rm):
+    args, add_dataset = native_eval
+    args.group_rm = group_rm
+    if mode == "same_dataset":
+        add_dataset("blocked", "failed")
+    else:
+        add_dataset("blocked")
+        if mode == "other_dataset":
+            add_dataset("failed")
+    state = sglang_rollout.GenerateState(args)
+    started = asyncio.Event()
+    unblock = asyncio.Event()
+    cleanup_counts = []
+    workers = []
+
+    async def generate(_args, item, **kwargs):
+        workers.append(asyncio.current_task())
+        sample = item[0] if group_rm else item
+        if sample.prompt == "failed":
+            await started.wait()
+            raise ConnectionError("generation failed")
+        started.set()
+        try:
+            await unblock.wait()
+        finally:
+            await asyncio.sleep(0)
+            cleanup_counts.append(state.evaluating)
+
+    name = "generate_and_rm_group" if group_rm else "generate_and_rm"
+    monkeypatch.setattr(sglang_rollout, name, generate)
+    evaluation = asyncio.create_task(sglang_rollout.eval_rollout(args, 0))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        if mode == "cancel":
+            evaluation.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await evaluation
+        else:
+            with pytest.raises(ConnectionError, match="generation failed"):
+                await asyncio.wait_for(evaluation, timeout=2)
+        assert cleanup_counts == [1]
+        assert all(task.done() for task in workers)
+        assert state.evaluating == 0
+    finally:
+        unblock.set()
+        evaluation.cancel()
+        await asyncio.gather(evaluation, *workers, return_exceptions=True)
+
+
 @pytest.mark.parametrize("same_dataset", [True, False])
 @pytest.mark.asyncio
 async def test_eval_preserves_observed_scoring_error_across_sibling_generations(
