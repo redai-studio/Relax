@@ -1,39 +1,32 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Execute component methods without importing GPU/Serve startup
-dependencies."""
+"""Exercise component lifecycle and inference sync methods directly."""
 
-import ast
 import asyncio
 import threading
 from inspect import unwrap
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from relax.utils import tracing
+
+def _new_actor():
+    from relax.components.actor import Actor
+
+    return object.__new__(Actor.func_or_class.__mro__[1])
 
 
-ROOT = Path(__file__).resolve().parents[3]
+def _new_actor_fwd():
+    from relax.components.actor_fwd import ActorFwd
+
+    return object.__new__(ActorFwd.func_or_class.__mro__[1])
 
 
-def component_methods(file: str, name: str, methods: list[str], **bindings):
-    source = ast.parse((ROOT / "relax" / "components" / file).read_text())
-    cls = next(node for node in source.body if isinstance(node, ast.ClassDef) and node.name == name)
-    cls.bases = []
-    cls.decorator_list = []
-    cls.body = [
-        node for node in cls.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in methods
-    ]
-    module = ast.Module(
-        body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), cls],
-        type_ignores=[],
-    )
-    env = {"asyncio": asyncio, "threading": threading, "tracing": tracing, **bindings}
-    exec(compile(ast.fix_missing_locations(module), str(ROOT / "relax" / "components" / file), "exec"), env)
-    return env[name]()
+def _new_advantages():
+    from relax.components.advantages import Advantages
+
+    return object.__new__(Advantages.func_or_class)
 
 
 def remote(fn):
@@ -129,7 +122,9 @@ def test_actor_failure_pauses_before_leaving_and_is_not_swallowed_by_health_chec
     actor.data_system_client.async_clear_partition.assert_not_called()
 
 
-def test_actor_fwd_receive_stays_ready_until_all_receive_results_return():
+def test_actor_fwd_receive_stays_ready_until_all_receive_results_return(monkeypatch):
+    from relax.components import actor_fwd as actor_fwd_module
+
     events = []
     ready = False
 
@@ -141,13 +136,8 @@ def test_actor_fwd_receive_stays_ready_until_all_receive_results_return():
     def wait_all(refs):
         events.append(("wait", tuple(refs), ready))
 
-    worker = component_methods(
-        "actor_fwd.py",
-        "ActorFwd",
-        ["compute_actor_log_prob", "_receive_after_forward"],
-        ray=SimpleNamespace(get=lambda value: value),
-        wait_all=wait_all,
-    )
+    monkeypatch.setattr(actor_fwd_module, "ray", SimpleNamespace(get=lambda value: value))
+    worker = _new_actor_fwd()
     worker.role = "actor_fwd"
     worker._recovery = SimpleNamespace(state=SimpleNamespace(set_fwd_ready=remote(set_ready)), wait=wait_all)
     worker.actor_model = SimpleNamespace(
@@ -166,8 +156,11 @@ def test_actor_fwd_receive_stays_ready_until_all_receive_results_return():
     ]
 
 
-def test_actor_fwd_recovery_refuses_live_forward_thread():
-    worker = component_methods("actor_fwd.py", "ActorFwd", ["stop_for_recovery"], wait_all=Mock())
+def test_actor_fwd_recovery_refuses_live_forward_thread(monkeypatch):
+    from relax.components import actor_fwd as actor_fwd_module
+
+    monkeypatch.setattr(actor_fwd_module, "wait_all", Mock())
+    worker = _new_actor_fwd()
     worker._stop_event = threading.Event()
     worker._loop_runner = SimpleNamespace(join=AsyncMock(return_value=False))
     worker.role = "actor_fwd"
@@ -179,11 +172,12 @@ def test_actor_fwd_recovery_refuses_live_forward_thread():
     worker.actor_model.async_inference_call.assert_not_called()
 
 
-def test_actor_fwd_recovery_unregisters_before_returning_only_owned_children():
+def test_actor_fwd_recovery_unregisters_before_returning_only_owned_children(monkeypatch):
+    from relax.components import actor_fwd as actor_fwd_module
+
     events = []
-    worker = component_methods(
-        "actor_fwd.py", "ActorFwd", ["stop_for_recovery"], wait_all=lambda refs: events.append(refs)
-    )
+    monkeypatch.setattr(actor_fwd_module, "wait_all", lambda refs: events.append(refs))
+    worker = _new_actor_fwd()
     worker._stop_event = threading.Event()
     worker._loop_runner = SimpleNamespace(join=AsyncMock(return_value=True))
     worker.actor_model = SimpleNamespace(
@@ -196,7 +190,7 @@ def test_actor_fwd_recovery_unregisters_before_returning_only_owned_children():
 
 def test_advantages_keeps_complete_partition_write_and_step_inside_operation():
     events = []
-    service = component_methods("advantages.py", "Advantages", ["_run_blocking"])
+    service = _new_advantages()
     service.config = SimpleNamespace(num_rollout=1)
     service.step = 0
     service._logger = Mock()
@@ -212,9 +206,9 @@ def test_advantages_keeps_complete_partition_write_and_step_inside_operation():
 
 
 @pytest.mark.parametrize("failed_phase", ["compute", "recv"])
-def test_forward_receive_error_requires_global_even_after_sender_finishes(failed_phase):
-    class UnsafeInferenceError(RuntimeError):
-        pass
+def test_forward_receive_error_requires_global_even_after_sender_finishes(monkeypatch, failed_phase):
+    from relax.components import actor_fwd as actor_fwd_module
+    from relax.distributed.settlement import UnsafeInferenceError
 
     events = []
     failure = ValueError(f"{failed_phase} failed")
@@ -223,14 +217,8 @@ def test_forward_receive_error_requires_global_even_after_sender_finishes(failed
         if refs == failed_phase:
             raise failure
 
-    worker = component_methods(
-        "actor_fwd.py",
-        "ActorFwd",
-        ["compute_actor_log_prob", "_receive_after_forward"],
-        ray=SimpleNamespace(get=lambda value: value),
-        wait_all=wait_all,
-        UnsafeInferenceError=UnsafeInferenceError,
-    )
+    monkeypatch.setattr(actor_fwd_module, "ray", SimpleNamespace(get=lambda value: value))
+    worker = _new_actor_fwd()
     worker.role = "actor_fwd"
     worker._recovery = SimpleNamespace(state=SimpleNamespace(set_fwd_ready=remote(events.append)), wait=wait_all)
     worker.actor_model = SimpleNamespace(
@@ -247,9 +235,12 @@ def test_forward_receive_error_requires_global_even_after_sender_finishes(failed
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_hybrid_training_uses_the_same_stages_with_or_without_recovery(enabled):
+def test_hybrid_training_uses_the_same_stages_with_or_without_recovery(monkeypatch, enabled):
+    from relax.components import actor as actor_module
+
     wait, get = Mock(), Mock()
-    actor = component_methods("actor.py", "Actor", ["_execute_training"], ray=SimpleNamespace(get=get))
+    monkeypatch.setattr(actor_module, "ray", SimpleNamespace(get=get))
+    actor = _new_actor()
     actor.config = SimpleNamespace(
         hybrid=True,
         fully_async=True,
@@ -487,7 +478,7 @@ async def test_rollout_discard_window_waits_for_its_data_source(monkeypatch, dis
 
 
 def test_fsdp_component_does_not_dispatch_megatron_tail():
-    actor = component_methods("actor.py", "Actor", ["_execute_training"])
+    actor = _new_actor()
     actor.config = SimpleNamespace(
         train_backend="fsdp",
         hybrid=False,
@@ -505,14 +496,12 @@ def test_fsdp_component_does_not_dispatch_megatron_tail():
 
 @pytest.mark.parametrize("role", ["actor_fwd", "reference"])
 @pytest.mark.parametrize("enabled", [False, True])
-def test_forward_roles_receive_once_and_only_actor_fwd_sets_readiness(role, enabled):
+def test_forward_roles_receive_once_and_only_actor_fwd_sets_readiness(monkeypatch, role, enabled):
+    from relax.components import actor_fwd as actor_fwd_module
+
     events = []
-    worker = component_methods(
-        "actor_fwd.py",
-        "ActorFwd",
-        ["compute_actor_log_prob", "compute_ref_log_prob", "_receive_after_forward"],
-        ray=SimpleNamespace(get=lambda value: value),
-    )
+    monkeypatch.setattr(actor_fwd_module, "ray", SimpleNamespace(get=lambda value: value))
+    worker = _new_actor_fwd()
     worker.role = role
     state = SimpleNamespace(set_fwd_ready=remote(lambda value: events.append(("ready", value)))) if enabled else None
     worker._recovery = SimpleNamespace(state=state, wait=lambda refs: events.append(refs))
@@ -569,8 +558,8 @@ def test_failed_step_with_unsettled_peer_requires_global_restart(monkeypatch):
 
 @pytest.mark.parametrize("sync_step", [0, 7])
 def test_initial_and_recovery_sync_use_one_explicit_step_for_sender_and_receiver(sync_step):
-    sender = component_methods("actor.py", "Actor", ["update_weights_fully_async"])
-    receiver = component_methods("actor_fwd.py", "ActorFwd", ["recv_weight_fully_async"])
+    sender = _new_actor()
+    receiver = _new_actor_fwd()
     sender.step, receiver.step = 5, 0
     receiver.role = "reference"
     for service in (sender, receiver):
