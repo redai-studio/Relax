@@ -10,7 +10,8 @@ import pytest
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_static_nb_key_preserves_disabled_lengths(enabled: bool) -> None:
-    conv_policy = pytest.importorskip("fla.modules.conv.triton.conv_policy")
+    pytest.importorskip("fla")
+    conv_policy = importlib.import_module("fla.modules.conv.triton.conv_policy")
     try:
         with pytest.MonkeyPatch.context() as patch:
             patch.setenv("RELAX_FLA_CONV_NB_MODE", "original")
@@ -24,7 +25,8 @@ def test_static_nb_key_preserves_disabled_lengths(enabled: bool) -> None:
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_static_output_configs_preserve_default_and_selected_profile(enabled: bool) -> None:
-    chunk_o = pytest.importorskip("fla.ops.common.chunk_o")
+    pytest.importorskip("fla")
+    chunk_o = importlib.import_module("fla.ops.common.chunk_o")
     try:
         with pytest.MonkeyPatch.context() as patch:
             patch.setenv("RELAX_QWEN38_GDN_OUTPUT_SAFE_CONFIG", str(int(enabled)))
