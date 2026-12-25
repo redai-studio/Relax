@@ -16,27 +16,20 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
+from megatron.core.ssm.gated_delta_net import GatedDeltaNet
+from megatron.training.arguments import parse_args as megatron_parse_args
 
-
-pytest.importorskip("megatron.core.context_parallel_layout", reason="requires the patched Megatron-LM")
-pytest.importorskip("megatron.training.arguments")
-
-from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group  # noqa: E402
-from megatron.core.ssm.gated_delta_net import GatedDeltaNet  # noqa: E402
-
-from relax.backends.megatron import model as gdn_model  # noqa: E402
-from relax.backends.megatron.arguments import _validate_linear_cp_mode  # noqa: E402
+from relax.backends.megatron import model as gdn_model
+from relax.backends.megatron.arguments import _validate_linear_cp_mode
 
 
 # ---------------------------------------------------------------------------
 # CLI flag
 # ---------------------------------------------------------------------------
 def _parse_megatron_args(monkeypatch, *argv):
-    pytest.importorskip("triton", reason="the full Megatron training CLI imports Triton kernels")
-    training_arguments = pytest.importorskip("megatron.training.arguments")
-
     monkeypatch.setattr("sys.argv", ["test-linear-cp-mode", *argv])
-    return training_arguments.parse_args(
+    return megatron_parse_args(
         ignore_unknown_args=False,
     )
 
@@ -481,19 +474,11 @@ def test_chunkwise_config_only_requires_heads_divisible_by_tp():
 def test_all_gather_config_uses_the_tp_only_head_rule():
     """Explicit all_gather must construct even when heads do not divide
     TP*CP."""
-    try:
-        cfg = _gdn_config(tensor_model_parallel_size=2, context_parallel_size=16, linear_cp_mode="all_gather")
-    except (AssertionError, ValueError) as exc:
-        if not hasattr(GatedDeltaNet, "_resolve_thd_cu_seqlens") and all(
-            name in str(exc) for name in ("linear_cp_mode", "headwise", "chunkwise")
-        ):
-            pytest.skip("installed MCore lacks all_gather support; rebuild with the current Relax Megatron patch")
-        raise
+    cfg = _gdn_config(tensor_model_parallel_size=2, context_parallel_size=16, linear_cp_mode="all_gather")
     assert cfg.linear_num_key_heads == 16 and cfg.linear_num_value_heads == 32
 
 
 def test_native_all_gather_config_does_not_enable_kda():
-    pytest.importorskip("megatron.core.ssm.gated_delta_net.common", reason="requires native GDN-family config")
     with pytest.raises(ValueError, match="linear_cp_mode"):
         _gdn_config(
             experimental_attention_variant="kda",
