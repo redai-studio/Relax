@@ -14,7 +14,7 @@ import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 
 logger = logging.getLogger(__name__)
@@ -54,7 +54,7 @@ class Histogram:
 
     DEFAULT_BUCKETS = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
 
-    def __init__(self, name: str, buckets: Optional[List[float]] = None):
+    def __init__(self, name: str, buckets: List[float] | None = None):
         """Initialize histogram.
 
         Args:
@@ -522,7 +522,7 @@ class MetricsCollector:
 
 
 # Global metrics instance (optional)
-_global_metrics: Optional[MetricsCollector] = None
+_global_metrics: MetricsCollector | None = None
 
 
 def get_metrics() -> MetricsCollector:
