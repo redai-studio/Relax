@@ -225,7 +225,7 @@ def capture_training_input(batch: Any) -> None:
         return
     try:
         _capture(state, batch)
-    except Exception as error:  # noqa: BLE001
+    except Exception as error:
         state.capture_ok = state.membership_ok = False
         logger.warning("agentic_obs: update %s input capture failed: %s", state.update_id, error)
 
@@ -366,7 +366,7 @@ def _write_update(state: _Update) -> None:
             ).to_dict(schema_version=TRAIN_SCHEMA_VERSION)
         )
         appender.close()
-    except Exception as error:  # noqa: BLE001
+    except Exception as error:
         key = (str(state.config.root), state.dp_rank)
         status = _PRODUCER_STATUS.setdefault(key, {"updates_dropped": 0})
         status["write_errors"] = status.get("write_errors", 0) + 1

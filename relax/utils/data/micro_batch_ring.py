@@ -102,7 +102,7 @@ class SFTWindowPrefetcher:
                 with self._condition:
                     self._result = result
                     self._condition.notify_all()
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:
                 with self._condition:
                     self._error = exc
                     self._condition.notify_all()
