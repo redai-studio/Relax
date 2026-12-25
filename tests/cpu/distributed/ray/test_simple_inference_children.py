@@ -30,8 +30,10 @@ def _manager():
     manager.servers = {"default": SimpleNamespace(engine_groups=[SimpleNamespace(all_engines=[engine, None])])}
     manager.rollout_engine_lock = object()
     manager._weight_sync_lock = object()
+    manager._engine_lifecycle_lock = threading.RLock()
     manager._recovery_generate_active = False
-    manager._is_weight_updating = False
+    manager._training_weight_updating = False
+    manager._scale_out_weight_updating = False
     manager._eviction_monitor_thread = None
     manager._stop_eviction_monitor = Mock()
     manager._health_monitors = []
@@ -98,7 +100,9 @@ def test_recovery_disposal_propagates_engine_shutdown_failure(monkeypatch):
     assert manager._recovery_router_processes == [router]
 
 
-@pytest.mark.parametrize("busy_field", ["_recovery_generate_active", "_is_weight_updating"])
+@pytest.mark.parametrize(
+    "busy_field", ["_recovery_generate_active", "_training_weight_updating", "_scale_out_weight_updating"]
+)
 def test_recovery_disposal_rejects_nonidle_manager(monkeypatch, busy_field):
     manager, engine = _manager()
     setattr(manager, busy_field, True)
@@ -139,7 +143,7 @@ def test_cancelled_generate_await_does_not_claim_thread_idle(monkeypatch):
         entered.set()
         assert release.wait(3)
 
-    monkeypatch.setattr(rollout_module, "call_rollout_fn", generate_batch)
+    monkeypatch.setitem(manager._generate_batch.__globals__, "call_rollout_fn", generate_batch)
 
     async def run():
         task = asyncio.create_task(manager.generate(0))
@@ -228,8 +232,8 @@ def _kv_manager():
     group = SimpleNamespace(onload=Mock(return_value=["kv-ref"]))
     manager = _new_rollout_manager()
     manager.args = SimpleNamespace(inference_recovery=True, rollout_http_timeout=9)
-    manager.servers = {"default": SimpleNamespace(engine_groups=[group])}
-    manager.rollout_engines = [engine]
+    manager._engine_lifecycle_lock = threading.RLock()
+    manager.servers = {"default": SimpleNamespace(engine_groups=[group], engines=[engine])}
     manager.status = "offload"
     manager._kv_onload_task = None
     return manager, engine

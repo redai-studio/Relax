@@ -123,8 +123,6 @@ def test_actor_failure_pauses_before_leaving_and_is_not_swallowed_by_health_chec
 
 
 def test_actor_fwd_receive_stays_ready_until_all_receive_results_return(monkeypatch):
-    from relax.components import actor_fwd as actor_fwd_module
-
     events = []
     ready = False
 
@@ -136,8 +134,8 @@ def test_actor_fwd_receive_stays_ready_until_all_receive_results_return(monkeypa
     def wait_all(refs):
         events.append(("wait", tuple(refs), ready))
 
-    monkeypatch.setattr(actor_fwd_module, "ray", SimpleNamespace(get=lambda value: value))
     worker = _new_actor_fwd()
+    monkeypatch.setitem(worker._receive_after_forward.__globals__, "ray", SimpleNamespace(get=lambda value: value))
     worker.role = "actor_fwd"
     worker._recovery = SimpleNamespace(state=SimpleNamespace(set_fwd_ready=remote(set_ready)), wait=wait_all)
     worker.actor_model = SimpleNamespace(
@@ -157,10 +155,8 @@ def test_actor_fwd_receive_stays_ready_until_all_receive_results_return(monkeypa
 
 
 def test_actor_fwd_recovery_refuses_live_forward_thread(monkeypatch):
-    from relax.components import actor_fwd as actor_fwd_module
-
-    monkeypatch.setattr(actor_fwd_module, "wait_all", Mock())
     worker = _new_actor_fwd()
+    monkeypatch.setitem(worker.stop_for_recovery.__globals__, "wait_all", Mock())
     worker._stop_event = threading.Event()
     worker._loop_runner = SimpleNamespace(join=AsyncMock(return_value=False))
     worker.role = "actor_fwd"
@@ -173,11 +169,9 @@ def test_actor_fwd_recovery_refuses_live_forward_thread(monkeypatch):
 
 
 def test_actor_fwd_recovery_unregisters_before_returning_only_owned_children(monkeypatch):
-    from relax.components import actor_fwd as actor_fwd_module
-
     events = []
-    monkeypatch.setattr(actor_fwd_module, "wait_all", lambda refs: events.append(refs))
     worker = _new_actor_fwd()
+    monkeypatch.setitem(worker.stop_for_recovery.__globals__, "wait_all", lambda refs: events.append(refs))
     worker._stop_event = threading.Event()
     worker._loop_runner = SimpleNamespace(join=AsyncMock(return_value=True))
     worker.actor_model = SimpleNamespace(
@@ -188,12 +182,13 @@ def test_actor_fwd_recovery_unregisters_before_returning_only_owned_children(mon
     assert events == ["unregister_inference_transport"]
 
 
-def test_advantages_keeps_complete_partition_write_and_step_inside_operation():
+def test_advantages_keeps_complete_partition_write_and_step_inside_operation(monkeypatch):
     events = []
+    monkeypatch.setattr("relax.utils.tq.lifecycle.detach_tq_client", Mock())
     service = _new_advantages()
     service.config = SimpleNamespace(num_rollout=1)
     service.step = 0
-    service._logger = Mock()
+    service._logger_instance = Mock()
     service._recovery = Gate(events)
     service._recovery.leave = lambda: events.append(("leave", service.step))
     service._advantage_fields = lambda: ["log_probs"]
@@ -207,7 +202,6 @@ def test_advantages_keeps_complete_partition_write_and_step_inside_operation():
 
 @pytest.mark.parametrize("failed_phase", ["compute", "recv"])
 def test_forward_receive_error_requires_global_even_after_sender_finishes(monkeypatch, failed_phase):
-    from relax.components import actor_fwd as actor_fwd_module
     from relax.distributed.settlement import UnsafeInferenceError
 
     events = []
@@ -217,8 +211,8 @@ def test_forward_receive_error_requires_global_even_after_sender_finishes(monkey
         if refs == failed_phase:
             raise failure
 
-    monkeypatch.setattr(actor_fwd_module, "ray", SimpleNamespace(get=lambda value: value))
     worker = _new_actor_fwd()
+    monkeypatch.setitem(worker._receive_after_forward.__globals__, "ray", SimpleNamespace(get=lambda value: value))
     worker.role = "actor_fwd"
     worker._recovery = SimpleNamespace(state=SimpleNamespace(set_fwd_ready=remote(events.append)), wait=wait_all)
     worker.actor_model = SimpleNamespace(
@@ -236,11 +230,9 @@ def test_forward_receive_error_requires_global_even_after_sender_finishes(monkey
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_hybrid_training_uses_the_same_stages_with_or_without_recovery(monkeypatch, enabled):
-    from relax.components import actor as actor_module
-
     wait, get = Mock(), Mock()
-    monkeypatch.setattr(actor_module, "ray", SimpleNamespace(get=get))
     actor = _new_actor()
+    monkeypatch.setitem(actor._execute_training.__globals__, "ray", SimpleNamespace(get=get))
     actor.config = SimpleNamespace(
         hybrid=True,
         fully_async=True,
@@ -497,11 +489,9 @@ def test_fsdp_component_does_not_dispatch_megatron_tail():
 @pytest.mark.parametrize("role", ["actor_fwd", "reference"])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_forward_roles_receive_once_and_only_actor_fwd_sets_readiness(monkeypatch, role, enabled):
-    from relax.components import actor_fwd as actor_fwd_module
-
     events = []
-    monkeypatch.setattr(actor_fwd_module, "ray", SimpleNamespace(get=lambda value: value))
     worker = _new_actor_fwd()
+    monkeypatch.setitem(worker._receive_after_forward.__globals__, "ray", SimpleNamespace(get=lambda value: value))
     worker.role = role
     state = SimpleNamespace(set_fwd_ready=remote(lambda value: events.append(("ready", value)))) if enabled else None
     worker._recovery = SimpleNamespace(state=state, wait=lambda refs: events.append(refs))
