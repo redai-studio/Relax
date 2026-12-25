@@ -110,11 +110,11 @@ class ControlledHealthManager(HealthManager):
         )
 
 
-def cpu_controller_class(ray_adapter, serve_adapter, *, native=False, monkeypatch=None):
+def cpu_controller_class(ray_adapter, serve_adapter, *, native=False, monkeypatch):
     async def noop(*args, **kwargs):
         return None
 
-    patch = monkeypatch.setattr if monkeypatch is not None else setattr
+    patch = monkeypatch.setattr
     controller_bindings = {
         "ray": ray_adapter,
         "serve": serve_adapter,

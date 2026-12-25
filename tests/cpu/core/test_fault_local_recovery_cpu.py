@@ -7,6 +7,7 @@ exit are explicit substitutes. No GPU initialization or Ray cluster is started
 by these local recovery tests.
 """
 
+import sys
 import threading
 import time
 from dataclasses import asdict
@@ -20,7 +21,6 @@ from relax.core import controller as controller_module
 from relax.core import registry as registry_module
 from relax.core import service as service_module
 from relax.core.registry import ROLES
-from relax.distributed.ray import rollout as rollout_module
 from relax.utils.fault_events import recovery
 from relax.utils.fault_events.models import FaultContext, RecoveryEvidence, new_id
 from relax.utils.fault_events.recovery import expected_evidence
@@ -45,21 +45,22 @@ class Remote:
 
 
 @pytest.fixture(autouse=True)
-def cpu_algorithm_registry(monkeypatch):
+def cpu_algorithm_registry():
     global _active_monkeypatch
-    # Controller recovery resolves roles through the registry; substitute the
-    # same CPU role set without replacing the module in sys.modules.
-    monkeypatch.setattr(
-        registry_module,
-        "resolve_algorithm",
-        lambda config: {role: object for role in (ROLES.actor, ROLES.actor_fwd, ROLES.advantages, ROLES.sft)},
-    )
     saved_controller = dict(controller_module.__dict__)
     saved_service = dict(service_module.__dict__)
     previous = _active_monkeypatch
-    _active_monkeypatch = monkeypatch
     try:
-        yield
+        with pytest.MonkeyPatch.context() as mp:
+            # Controller recovery resolves roles through the registry; substitute the
+            # same CPU role set without replacing the module in sys.modules.
+            mp.setattr(
+                registry_module,
+                "resolve_algorithm",
+                lambda config: {role: object for role in (ROLES.actor, ROLES.actor_fwd, ROLES.advantages, ROLES.sft)},
+            )
+            _active_monkeypatch = mp
+            yield
     finally:
         _active_monkeypatch = previous
         _restore_module_dict(controller_module, saved_controller)
@@ -103,10 +104,9 @@ def records(runtime):
 
 def _patch_attr(monkeypatch, target, name, value):
     mp = monkeypatch or _active_monkeypatch
-    if mp is not None:
-        mp.setattr(target, name, value)
-    else:
-        setattr(target, name, value)
+    if mp is None:
+        raise RuntimeError("monkeypatch or cpu_algorithm_registry fixture is required")
+    mp.setattr(target, name, value)
 
 
 def make_service(trace, *, failure=None, monkeypatch=None):
@@ -561,7 +561,7 @@ def test_actual_global_teardown_retires_old_receiver_even_when_reinit_fails(runt
         "time",
         SimpleNamespace(sleep=lambda seconds: trace.append(("sleep", seconds)), monotonic=time.monotonic),
     )
-    monkeypatch.setattr(rollout_module, "stop_launched_routers", lambda: 0)
+    monkeypatch.setitem(sys.modules, "relax.distributed.ray.rollout", SimpleNamespace(stop_launched_routers=lambda: 0))
     controller.restart_serve(ROLES.actor)
 
     assert trace.index("ray_shutdown") < trace.index("ray_init")
