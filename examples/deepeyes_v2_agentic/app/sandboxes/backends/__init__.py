@@ -10,7 +10,6 @@ not need them.
 """
 
 import importlib
-from typing import Type
 
 from relax.utils.logging_utils import get_logger
 
@@ -19,10 +18,10 @@ from ..base import BaseSandbox
 
 logger = get_logger(__name__)
 
-_REGISTRY: dict[str, Type[BaseSandbox]] = {}
+_REGISTRY: dict[str, type[BaseSandbox]] = {}
 
 
-def register_backend(name: str, cls: Type[BaseSandbox]) -> None:
+def register_backend(name: str, cls: type[BaseSandbox]) -> None:
     """Register a sandbox backend class under ``name``.
 
     Re-registering the same ``(name, cls)`` pair is a no-op; registering a
