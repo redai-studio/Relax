@@ -190,5 +190,4 @@ class GroupExport:
     @property
     def samples(self) -> list[Sample]:
         """Flatten exported Samples after the complete-group barrier."""
-
         return [export.sample for session in self.sessions for export in session.exports]
