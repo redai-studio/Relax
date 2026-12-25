@@ -307,7 +307,7 @@ class _FakeQwenHistoryTokenizer:
         return_dict=False,
         return_assistant_tokens_mask=False,
         **kwargs,
-    ):  # noqa: ARG002
+    ):
         self.last_template = kwargs.get("chat_template", self.chat_template)
         has_preserve_gate = (
             _QWEN_PRESERVE_HISTORY_GATE in self.last_template or "relax_has_visible_thinking" in self.last_template
@@ -358,7 +358,7 @@ class _FakeQwenHistoryTokenizer:
             return {"input_ids": result_ids}
         return ids
 
-    def __call__(self, text, *, add_special_tokens=False, return_offsets_mapping=False, **kwargs):  # noqa: ARG002
+    def __call__(self, text, *, add_special_tokens=False, return_offsets_mapping=False, **kwargs):
         ids, offsets = self._tokenize(text)
         result = {"input_ids": ids}
         if return_offsets_mapping:
@@ -767,7 +767,7 @@ def test_qwen35_render_to_text_uses_same_patch_dispatcher():
 class _FakeQwen38Tokenizer(_FakeQwenHistoryTokenizer):
     chat_template = _QWEN38_TEMPLATE
 
-    def apply_chat_template(self, messages, *, tools=None, tokenize=True, **kwargs):  # noqa: ARG002
+    def apply_chat_template(self, messages, *, tools=None, tokenize=True, **kwargs):
         self.last_template = kwargs.get("chat_template", self.chat_template)
         last_user = max((i for i, message in enumerate(messages) if message["role"] == "user"), default=-1)
         rendered = ""
