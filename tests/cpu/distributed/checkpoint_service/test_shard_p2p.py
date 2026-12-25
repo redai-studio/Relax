@@ -2335,6 +2335,7 @@ def test_connect_rollout_engines_restores_native_sync_groups_on_reconnect_fallba
     monkeypatch.setattr(uw.mpu, "get_expert_tensor_parallel_group", lambda: etp_pg)
     monkeypatch.setattr(uw.mpu, "get_expert_tensor_parallel_world_size", etp_pg.size)
     monkeypatch.setattr(uw.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(uw.device_utils, "get_accelerator_type", lambda: uw.device_utils.AcceleratorType.CUDA)
     monkeypatch.setattr(uw.torch.version, "hip", None)
     monkeypatch.setattr(uw.dist, "is_initialized", lambda: True)
     monkeypatch.setattr(uw.dist, "get_backend", lambda group=None: "nccl")
