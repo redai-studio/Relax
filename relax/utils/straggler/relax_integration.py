@@ -16,7 +16,7 @@ import os
 import socket
 from dataclasses import replace
 from functools import partial
-from typing import Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 import torch
 import torch.distributed as dist
@@ -45,8 +45,11 @@ from relax.utils.straggler.collectives import (
 )
 from relax.utils.straggler.core.collector import StragglerCollector
 from relax.utils.straggler.core.stats import LEVELS, RankMeta
-from relax.utils.straggler.core.timers import StragglerTimers
 from relax.utils.timer import TimelineEvent, Timer
+
+
+if TYPE_CHECKING:
+    from relax.utils.straggler.core.timers import StragglerTimers
 
 
 logger = get_logger(__name__)
