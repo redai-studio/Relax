@@ -22,10 +22,6 @@ def model_mod():
     from relax.backends.megatron import model
     from relax.utils.logging_utils import configure_logger
 
-try:
-    from relax.backends.megatron import model as model_mod
-except (ImportError, AssertionError) as _exc:
-    pytest.skip(f"relax.backends.megatron.model unavailable: {_exc}", allow_module_level=True)
     # First-time logging setup replaces root handlers, so run it before the test call.
     configure_logger()
     return model
