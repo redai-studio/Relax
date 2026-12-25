@@ -327,7 +327,8 @@ def test_dead_worker_cleanup_retries_only_definitely_unaccepted_delete(monkeypat
     assert cleanup("http://router:30000", old["url"], state)
 
 
-def test_native_registration_attaches_actual_actor_identity(monkeypatch, sglang_engine_module):
+@pytest.mark.parametrize("external", [False, True])
+def test_registration_attaches_actual_actor_identity(monkeypatch, sglang_engine_module, external):
     requests = _RouterRequests()
     payloads = []
     monkeypatch.setattr(requests, "post", lambda url, json, timeout: payloads.append(json) or _Response(202))
@@ -336,9 +337,89 @@ def test_native_registration_attaches_actual_actor_identity(monkeypatch, sglang_
         sglang_engine_module.ray, "get_runtime_context", lambda: SimpleNamespace(get_actor_id=lambda: "A")
     )
     engine = _make_engine(sglang_engine_module)
-    engine._is_scaled_out = True
+    engine._is_scaled_out = not external
+    engine._external_proxy = external
     assert engine.register_to_router()
     assert payloads[0]["labels"] == {"relax_actor_id": "A"}
+
+
+@pytest.mark.parametrize("actor_id", ["replacement-actor", "another-actor"])
+def test_external_router_cleanup_checks_healthy_worker_identity(monkeypatch, sglang_engine_module, actor_id):
+    worker = {
+        "id": "worker-1",
+        "url": "http://worker:8000",
+        "is_healthy": True,
+        "metadata": {"relax_actor_id": actor_id},
+    }
+    requests = _RouterRequests(worker_lists=[[worker], []], worker_id=worker["id"])
+    monkeypatch.setattr(sglang_engine_module, "requests", requests)
+    engine = _make_engine(sglang_engine_module)
+    engine._external_proxy = True
+    assert engine.register_to_router()
+    owned = actor_id == "replacement-actor"
+    assert engine.unregister_from_router(wait_for_removal=True) is owned
+    assert requests.deletes == (["http://router:30000/workers/worker-1"] if owned else [])
+
+
+@pytest.mark.parametrize("status", [400, 504])
+def test_external_rollback_distinguishes_rejection_from_lost_reply(monkeypatch, sglang_engine_module, status):
+    requests = _RouterRequests(worker_lists=[[]])
+    monkeypatch.setattr(requests, "post", lambda url, json, timeout: _Response(status))
+    monkeypatch.setattr(sglang_engine_module, "requests", requests)
+    engine = _make_engine(sglang_engine_module)
+    engine._external_proxy = True
+
+    assert not engine.register_to_router()
+    assert engine.unregister_from_router(wait_for_removal=True) is (status == 400)
+    assert not requests.deletes
+
+
+@pytest.mark.parametrize("finishes", [True, False])
+def test_external_rollback_waits_for_pending_router_add(monkeypatch, sglang_engine_module, finishes):
+    worker = {"id": "w", "url": "http://worker:8000", "metadata": {"relax_actor_id": "replacement-actor"}}
+    requests = _RouterRequests(worker_lists=[[worker], []], worker_id="w")
+    original_get = requests.get
+    clock = _Clock()
+
+    def get(url, timeout):
+        if not finishes or clock.now < 0.4:
+            if url.endswith("/workers"):
+                return _Response(200, {"workers": []})
+            return _Response(200, {"job_status": {"job_type": "AddWorker", "status": "processing"}})
+        return original_get(url, timeout)
+
+    monkeypatch.setattr(sglang_engine_module, "time", clock)
+    monkeypatch.setattr(sglang_engine_module, "requests", requests)
+    monkeypatch.setattr(requests, "get", get)
+    engine = _make_engine(sglang_engine_module)
+    engine._external_proxy = True
+    registration = engine.register_to_router()
+    assert registration.worker_id == "w"
+    assert engine.unregister_from_router(wait_for_removal=True, timeout=1) is finishes
+    assert requests.deletes == (["http://router:30000/workers/w"] if finishes else [])
+
+
+@pytest.mark.parametrize("actor_id", ["replacement-actor", "other"])
+def test_external_cleanup_uses_physical_id_only_for_owned_dp_ranks(monkeypatch, sglang_engine_module, actor_id):
+    ranks = [
+        {"url": "http://worker:8000@0", "metadata": {"relax_actor_id": "replacement-actor"}},
+        {"url": "http://worker:8000@1", "metadata": {"relax_actor_id": actor_id}},
+    ]
+    requests = _RouterRequests(worker_lists=[ranks, ranks[1:], []])
+    monkeypatch.setattr(sglang_engine_module, "requests", requests)
+    monkeypatch.setattr(sglang_engine_module, "time", _Clock())
+    engine = _make_engine(sglang_engine_module)
+    engine._external_proxy = True
+    registration = engine.register_to_router()
+
+    owned = actor_id == registration.actor_id
+    assert (
+        sglang_engine_module.remove_dead_router_worker("http://router:30000", "http://worker:8000", registration)
+        is owned
+    )
+    assert requests.deletes == (["http://router:30000/workers/physical-worker-id"] if owned else [])
+    if owned:
+        assert requests.worker_lists == [[]]
 
 
 @pytest.mark.parametrize("status", ["pending", "processing", "failed"])

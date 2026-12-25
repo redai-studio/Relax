@@ -69,16 +69,20 @@ class RouterWorkerCleanup:
     pd_worker_type: str | None = None
     bootstrap_port: int | None = None
     actor_confirmed_dead: bool = False
+    external_proxy: bool = False
+    registration_uncertain: bool = False
 
 
 def remove_dead_router_worker(
     router_url: str, worker_url: str, cleanup: RouterWorkerCleanup, timeout: float = 10.0
 ) -> bool:
-    """Remove one dead generation before its replacement is created.
+    """Remove one generation before its replacement can reuse the address.
 
     Router 0.3+ enqueues removal by URL even for its ID endpoint. An accepted
     or uncertain DELETE is therefore only polled, never submitted twice.
     """
+    # An external HTTP worker can remain healthy after its proxy is gone.
+    allow_healthy = cleanup.actor_confirmed_dead or cleanup.external_proxy
     deadline = time.monotonic() + timeout
 
     def remaining() -> float:
@@ -95,6 +99,13 @@ def remove_dead_router_worker(
             raise ValueError("invalid Router worker list")
         return rows
 
+    def worker_job() -> dict | None:
+        detail = requests.get(f"{router_url}/workers/{quote(cleanup.worker_id, safe='')}", timeout=remaining())
+        if detail.status_code == 404:
+            return None
+        detail.raise_for_status()
+        return detail.json().get("job_status") or {}
+
     def owns_worker(row: dict) -> bool:
         if row.get("url") != worker_url or not row.get("id"):
             return False
@@ -108,16 +119,25 @@ def remove_dead_router_worker(
             if cleanup.worker_id is not None:
                 return str(row["id"]) == cleanup.worker_id
             return row.get("metadata", {}).get("relax_actor_id") == cleanup.actor_id
-        return (cleanup.actor_confirmed_dead or row.get("is_healthy") is False) and row.get("metadata", {}).get(
-            "relax_actor_id"
-        ) == cleanup.actor_id
+        return (allow_healthy or row.get("is_healthy") is False) and (
+            row.get("metadata", {}).get("relax_actor_id") == cleanup.actor_id
+        )
 
     try:
+        # A just-accepted AddWorker can be absent from /workers until its job finishes.
+        if cleanup.external_proxy and cleanup.worker_id and not cleanup.delete_requested:
+            while True:
+                job = worker_job()
+                if not job or job.get("job_type") != "AddWorker" or job.get("status") not in ("pending", "processing"):
+                    break
+                time.sleep(min(0.2, remaining()))
+
         rows = workers()
         matches = [row for row in rows if router_worker_base_url(row.get("url", "")) == worker_url]
         if cleanup.worker_id is None:
             if not matches:
-                return True
+                # A lost POST reply can hide an AddWorker that is still queued.
+                return not cleanup.registration_uncertain
             if len(matches) != 1 or matches[0].get("url") != worker_url:
                 return False  # DP rank URLs or ambiguous ownership.
             candidate = matches[0]
@@ -126,8 +146,13 @@ def remove_dead_router_worker(
             cleanup.worker_id = str(candidate["id"])
         # Never target another generation even if it now occupies the same URL.
         owned = [row for row in rows if str(row.get("id", "")) == cleanup.worker_id]
-        if owned:
-            if (cleanup.pd_worker_type is not None or cleanup.actor_confirmed_dead) and (
+        # DP-aware routers list rank URLs but only accept the physical registration ID for deletion.
+        dp_ranks = cleanup.external_proxy and bool(matches) and all(row["url"] != worker_url for row in matches)
+        if dp_ranks:
+            if owned or any(row.get("metadata", {}).get("relax_actor_id") != cleanup.actor_id for row in matches):
+                return False
+        elif owned:
+            if (cleanup.pd_worker_type is not None or allow_healthy) and (
                 len(matches) != 1
                 or matches[0].get("url") != worker_url
                 or str(matches[0].get("id", "")) != cleanup.worker_id
@@ -135,13 +160,14 @@ def remove_dead_router_worker(
                 return False  # Router removal is URL-based even at its ID endpoint.
             if len(owned) != 1 or not owns_worker(owned[0]):
                 return False
+        if owned or dp_ranks:
             if not cleanup.delete_requested:
-                detail = requests.get(f"{router_url}/workers/{quote(cleanup.worker_id, safe='')}", timeout=remaining())
-                detail.raise_for_status()
-                job_status = detail.json().get("job_status") or {}
                 # A soft-failed actor may already have submitted its shutdown
                 # deletion. A failed workflow waiter need not cancel that job.
-                cleanup.delete_requested = job_status.get("job_type") == "RemoveWorker"
+                job = worker_job()
+                if job is None:
+                    return False  # The worker list and the detail endpoint disagree.
+                cleanup.delete_requested = job.get("job_type") == "RemoveWorker"
             if not cleanup.delete_requested:
                 request_timeout = remaining()
                 cleanup.delete_requested = True
@@ -164,10 +190,10 @@ def remove_dead_router_worker(
                     response.raise_for_status()
         while True:
             rows = workers()
+            url_in_use = any(router_worker_base_url(row.get("url", "")) == worker_url for row in rows)
             if not any(str(row.get("id", "")) == cleanup.worker_id for row in rows):
-                # A different owner of the URL also prevents recreating here.
-                removed = not any(router_worker_base_url(row.get("url", "")) == worker_url for row in rows)
-                return removed
+                if not dp_ranks or not url_in_use:
+                    return not url_in_use
             time.sleep(min(0.2, remaining()))
     except Exception as error:
         logger.warning(
@@ -786,6 +812,9 @@ class SGLangEngine(RayActor):
         self.router_ip = router_ip if router_ip is not None else self.args.sglang_router_ip
         self.router_port = router_port if router_port is not None else self.args.sglang_router_port
         self._skip_router_registration = skip_router_registration
+        self._external_proxy = bool(
+            init_external_kwargs and skip_router_registration and getattr(self.args, "fully_async", False)
+        )
         self._require_router_registration = require_router_registration
 
         host = host or get_host_info()[1]
@@ -1483,7 +1512,7 @@ class SGLangEngine(RayActor):
             time.sleep(1)
 
     def shutdown(self):
-        if self.args.rollout_external:
+        if self.args.rollout_external or getattr(self, "_external_proxy", False):
             return
 
         logger.info(f"Shutdown engine {self.server_host}:{self.server_port}...")
@@ -1622,7 +1651,7 @@ class SGLangEngine(RayActor):
             pass
         return {"pid": os.getpid(), "node_id": node_id}
 
-    def register_to_router(self, bootstrap_port: int | None = None, strict: bool = True) -> bool:
+    def register_to_router(self, bootstrap_port: int | None = None, strict: bool = True) -> bool | RouterWorkerCleanup:
         required = getattr(self, "_require_router_registration", False)
         if self.node_rank != 0:
             return True
@@ -1648,13 +1677,16 @@ class SGLangEngine(RayActor):
                 "url": worker_url,
                 "worker_type": self.worker_type,
             }
-            if (required or getattr(self, "_is_scaled_out", False)) and parse(sglang_router.__version__) >= parse(
-                "0.3.0"
-            ):
-                payload["labels"] = {"relax_actor_id": ray.get_runtime_context().get_actor_id()}
+            external_proxy = getattr(self, "_external_proxy", False)
+            tracked = required or getattr(self, "_is_scaled_out", False) or external_proxy
+            if tracked and parse(sglang_router.__version__) >= parse("0.3.0"):
+                actor_id = ray.get_runtime_context().get_actor_id()
+                payload["labels"] = {"relax_actor_id": actor_id}
+                if external_proxy:
+                    self._external_router_cleanup = RouterWorkerCleanup(actor_id, external_proxy=True)
             if self.worker_type == "prefill" and bootstrap_port is not None:
                 payload["bootstrap_port"] = bootstrap_port
-            if required:
+            if required or external_proxy:
                 # The router may accept the worker before its HTTP response
                 # is lost. Reconcile that mutation instead of posting twice.
                 self._router_registration_pending = True
@@ -1666,10 +1698,10 @@ class SGLangEngine(RayActor):
                     timeout=30,
                 )
             except ConnectTimeout:
-                if required:
+                if required or external_proxy:
                     self._router_registration_pending = False
                 raise
-            if required and response.status_code >= 400:
+            if (required or external_proxy) and response.status_code >= 400:
                 # Client rejections and the router's queue errors prove
                 # that no registration was submitted. A gateway timeout
                 # or an unrecognized server error can still hide acceptance.
@@ -1715,8 +1747,17 @@ class SGLangEngine(RayActor):
                 self._wait_for_registered_pd_worker()
                 self._router_registration_pending = False
             logger.info(f"Registered engine {worker_url} to router {self.router_ip}:{self.router_port}")
+            cleanup = getattr(self, "_external_router_cleanup", None)
+            if cleanup is not None:
+                # Keep the registration ID in the manager even if this proxy exits before AddWorker finishes.
+                cleanup.worker_id = self._router_worker_id
+                cleanup.registration_uncertain = self._router_worker_id is None
+                return cleanup
             return True
         except Exception as e:
+            cleanup = getattr(self, "_external_router_cleanup", None)
+            if cleanup is not None:
+                cleanup.registration_uncertain = self._router_registration_pending
             logger.warning(f"Failed to register engine to router: {e}")
             return False
 
@@ -1750,6 +1791,11 @@ class SGLangEngine(RayActor):
         if self.node_rank != 0 or not self.router_ip or not self.router_port:
             return True
         worker_url = f"http://{self.server_host}:{self.server_port}"
+        cleanup = getattr(self, "_external_router_cleanup", None)
+        if cleanup is not None:
+            return remove_dead_router_worker(
+                f"http://{self.router_ip}:{self.router_port}", worker_url, cleanup, timeout
+            )
         router_version = parse(sglang_router.__version__)
         if self._router_unregister_submitted:
             if not wait_for_removal or router_version < parse("0.3.0"):

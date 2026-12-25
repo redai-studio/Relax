@@ -129,6 +129,7 @@ PENDING → CREATING/CONNECTING → HEALTH_CHECKING → WEIGHT_SYNCING → READY
 | `WEIGHT_SYNCING`  | Health check passed, syncing latest model weights            |
 | `READY`           | Initial weight sync complete                                 |
 | `ACTIVE`          | Registered with the Router and ready to serve requests        |
+| `PARTIAL`         | Some engines are serving requests and others failed to join |
 | `FAILED`          | Scale-out failed (error at any stage)                        |
 | `CANCELLED`       | Cancelled by user                                            |
 
@@ -235,7 +236,9 @@ curl -X POST http://<rollout-host>/rollout/scale_out_cancel \
 ### Idempotency Guarantees
 
 - **ray_native mode**: `num_replicas` is an absolute target. If the current engine count (including in-flight creations) already meets or exceeds the target, the response returns `NOOP` with no action taken
-- **External mode** deduplicates endpoints by host and port in first-seen order and skips active or in-flight addresses. For example, `http://host:30003` and `host:030003` connect only once. Each address must include a hostname or IP. In fully async mode, the request returns `CONFLICT` if another model uses the address or is waiting for DCS to confirm its removal. Relax checks saved addresses first. If it cannot verify a live engine's address, retry the request after the engine responds.
+- **External mode** deduplicates endpoints by host and port in first-seen order and skips active or in-flight addresses. For example, `http://host:30003` and `host:030003` connect only once. Each address must include a hostname or IP. In fully async mode, the request returns `CONFLICT` if another model uses the address or is waiting for the Router or DCS to confirm removal. Relax checks saved addresses first. If it cannot verify a live engine's address, retry the request after the engine responds.
+
+With `keep_partial`, an external request that connects only some engines returns `PARTIAL`. Entries in `engine_ids` use the assigned rank. Entries in `failed_engines` use the zero-based position in the response's deduplicated and filtered `engine_urls`. For example, `input_1` identifies the second address, even if another address received `engine_1`.
 
 ### Weight Synchronization
 
@@ -243,9 +246,9 @@ Ray-native and external engines follow the same startup sequence.
 
 1. Start or connect to the engine with DCS and Router registration deferred. Check the engine's health.
 2. Copy weights from a healthy seed engine of the same model using remote instance weight sync. Relax prefers initial engines. If no suitable seed is available or the transfer fails, the new engine does not join the Router.
-3. Register the engine with DCS for subsequent weight updates, then register it with the Router. Once the Router accepts it, add the engine group to the model's rollout server.
+3. Register the engine with DCS while still holding the weight update lock from the seed copy. This ensures that the next training update includes the new engine. Release the lock before registering with the Router. Once the Router accepts the engine, add its group to the model's rollout server.
 
-If registration fails, Relax rolls back the new group. In fully async mode, Relax identifies each external registration by rank and actor ID. Once DCS confirms the old registration is gone, another model can reuse the address without a separate scale-in request.
+If registration fails, Relax rolls back the new group. In fully async mode, this includes any engines the Router already accepted. Relax confirms that the old Router no longer routes requests to an address, then deregisters the corresponding rank and actor ID from DCS. Another model can reuse the address only after both steps succeed. With Router 0.3 or later, Relax checks the actor ID before removing a worker and waits for a pending registration when the Router has returned a worker ID.
 
 ### Weight Sync Precheck
 
@@ -370,10 +373,10 @@ Scale-in follows these principles:
 3. **Graceful drain**: Before removal, traffic to target engines is isolated in the Router (marked unhealthy), allowing in-flight requests to complete
 4. **Partial success semantics**: Successfully removed engines are not rolled back — only failures are reported
 
-In fully async mode, after the Router removes an external engine, `GET /rollout/engines` reports the retained proxy as `draining` until DCS confirms deregistration. Replica counts exclude that engine. Retry scale-in on the original model with the address in `engine_urls`, even if recovery has already discarded the proxy. Wait for confirmation before using the address for another model.
+In fully async mode, an external engine can keep serving requests after its Ray proxy exits. If scale-in, recovery or rollback cannot confirm removal from the Router or DCS, Relax reserves the address for the original model. Retry scale-in on that model with the original address in `engine_urls`. Once the Router confirms removal, `GET /rollout/engines` reports any retained proxy as `draining` and excludes it from the active replica count.
 
 ::: warning
-Scale-in, rollback and reconnection wait for an ongoing weight update to finish before removing an external registration from DCS. A new training update cannot start during removal. If the wait times out or DCS cannot confirm removal, the address stays reserved. Retry on the original model.
+Scale-in, rollback and reconnection wait for ongoing weight updates before changing DCS membership. If recovery completes deregistration while scale-in waits, the pending request reuses that confirmation. If the wait times out, the address stays reserved. A lost Router registration response also keeps the address reserved while the registration outcome is unknown. Retry on the original model.
 :::
 
 ______________________________________________________________________

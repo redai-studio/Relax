@@ -68,7 +68,8 @@ class ScaleOutRequest:
 
     # Tracking information
     engine_ids: list[str] = dataclasses.field(default_factory=list)  # Created/connected engine IDs
-    failed_engines: list[str] = dataclasses.field(default_factory=list)  # Failed engine IDs
+    # External failures use input_N, where N is the index in engine_urls.
+    failed_engines: list[str] = dataclasses.field(default_factory=list)
     error_message: Optional[str] = None  # Error details if failed
     weight_version: Optional[str] = None  # Weight version after sync
     # Deduped category names (e.g. "PROVISION_TIMEOUT") for the monitor to bucket.
