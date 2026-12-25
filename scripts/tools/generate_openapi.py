@@ -25,7 +25,12 @@ import json
 import sys
 import types
 from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
+
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI
 
 
 # ---------------------------------------------------------------------------
@@ -121,8 +126,7 @@ sys.modules["httpx"] = MagicMock()
 # the OpenAPI spec is clean.
 # ═══════════════════════════════════════════════════════════════════════════
 
-from fastapi import FastAPI  # noqa: E402 – must come after shim injection
-from fastapi.routing import APIRouter  # noqa: E402
+from fastapi.routing import APIRouter  # noqa: E402 – must come after shim injection
 
 
 _original_add_api_route = APIRouter.add_api_route
@@ -141,12 +145,12 @@ def _strip_self(endpoint):
     if inspect.iscoroutinefunction(endpoint):
 
         @functools.wraps(endpoint)
-        async def wrapper(*args, **kw):  # noqa: ARG001
+        async def wrapper(*args, **kw):
             return {}
     else:
 
         @functools.wraps(endpoint)
-        def wrapper(*args, **kw):  # noqa: ARG001
+        def wrapper(*args, **kw):
             return {}
 
     wrapper.__signature__ = new_sig

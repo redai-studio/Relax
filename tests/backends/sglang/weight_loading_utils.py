@@ -4,6 +4,7 @@
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -15,6 +16,53 @@ def empty_module(cls: type[torch.nn.Module]) -> Any:
     module = cls.__new__(cls)
     torch.nn.Module.__init__(module)
     return module
+
+
+@contextmanager
+def cpu_weight_runner(model: torch.nn.Module) -> Iterator[Any]:
+    """Initialize the installed weight updater without launching a distributed model."""
+    from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.runtime_context import get_context, get_parallel
+
+    runner = ModelRunner.__new__(ModelRunner)
+    runner.device = "cpu"
+    runner.gpu_id = 0
+    runner.model_config = None
+    runner.model = model
+    with (
+        get_context().override_server_args(weight_cache_mode="off", custom_weight_loader=[]),
+        get_parallel().override(tp_rank=0),
+    ):
+        runner.init_weight_updater()
+        yield runner
+
+
+def qwen38_ple_model(
+    weight: torch.Tensor,
+    *,
+    start: int = 4,
+    org_vocab_size: int | None = None,
+    split_ngram_parts: int | None = None,
+    pinned_host: bool = False,
+) -> tuple[Any, Any]:
+    """Build a minimal Qwen4Exp model wired for real PLE shard loading."""
+    from sglang.srt.models.qwen4_exp import (
+        Qwen4ExpForConditionalGeneration,
+        Qwen4ExpNGramEmbedding,
+        Qwen4ExpPinnedHostEmbedding,
+    )
+
+    total_rows = start + weight.shape[0] if org_vocab_size is None else org_vocab_size
+    parts = total_rows if split_ngram_parts is None else split_ngram_parts
+    model = empty_module(Qwen4ExpForConditionalGeneration)
+    model.config = SimpleNamespace(num_experts=None, split_ngram_parts=parts, tie_word_embeddings=False)
+    model.ple = empty_module(Qwen4ExpNGramEmbedding)
+    emb = empty_module(Qwen4ExpPinnedHostEmbedding) if pinned_host else torch.nn.Module()
+    emb.weight = torch.nn.Parameter(weight, requires_grad=False)
+    emb.org_vocab_size = total_rows
+    emb.shard_indices = SimpleNamespace(org_vocab_start_index=start, org_vocab_end_index=start + weight.shape[0])
+    model.ple.ngram_embedding = emb
+    return model, emb
 
 
 def qwen38_model(device: str) -> Any:

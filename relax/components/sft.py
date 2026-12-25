@@ -593,7 +593,7 @@ class _SFTBatchProducerActor:
 
 @serve.deployment
 class SFT(Base):
-    def __init__(self, healthy, pgs, num_gpus, config, role, runtime_env=None):  # noqa: ARG002
+    def __init__(self, healthy, pgs, num_gpus, config, role, runtime_env=None):
         super().__init__()
         self.config = config
         self.role = role

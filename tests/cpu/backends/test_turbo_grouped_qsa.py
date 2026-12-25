@@ -72,7 +72,8 @@ def test_local_grouped_qsa_shares_plan_and_preserves_head_order_and_gradients(mo
         compress_ratio=4,
         return_value=torch.empty(1, 0, 3, dtype=torch.int32),
     )
-    x = torch.arange(12, dtype=torch.float32).reshape(1, 4, 3).requires_grad_()
+    layer.double()
+    x = torch.arange(12, dtype=torch.float64).reshape(1, 4, 3).requires_grad_()
     mask = torch.full((1, 1, 4, 4), -torch.inf).triu(1)
     with pytest.raises(ValueError, match="KV cache"):
         qsa_grouped_local_forward(layer, x, (), mask, past_key_values=object())

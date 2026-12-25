@@ -1492,7 +1492,7 @@ class UpdateWeightFromTensor:
         push_error: Exception | None = None
         try:
             self._push_lora_adapter(megatron_local_weights, first_sync=not self._lora_sync.adapter_loaded)
-        except Exception as e:  # noqa: BLE001 - re-raised by the resume helper, on every rank
+        except Exception as e:  # re-raised by the resume helper, on every rank
             logger.exception("LoRA adapter push failed; resuming generation before aborting")
             push_error = e
         else:
@@ -1546,7 +1546,7 @@ class UpdateWeightFromTensor:
         stamp_error: Exception | None = None
         try:
             self._push_lora_adapter(all_params, first_sync=not self._lora_sync.adapter_loaded)
-        except Exception as e:  # noqa: BLE001 - shared by the all-reduce below
+        except Exception as e:  # shared by the all-reduce below
             logger.exception("LoRA adapter push failed; resuming generation before aborting")
             push_error = e
 
@@ -1559,7 +1559,7 @@ class UpdateWeightFromTensor:
         if not any_push_failed and rank == 0:
             try:
                 ray.get([engine.update_weight_version.remote(str(next_ordinal)) for engine in self.rollout_engines])
-            except Exception as e:  # noqa: BLE001 - shared by the all-reduce below
+            except Exception as e:  # shared by the all-reduce below
                 logger.exception("Weight version stamp failed after a confirmed adapter push")
                 stamp_error = e
         if _reduce_failed(stamp_error) or any_push_failed:
@@ -1648,7 +1648,7 @@ class UpdateWeightFromTensor:
                 # failure still surfaces: the load right after reports "already loaded".
                 try:
                     ray.get(self._ipc_engine.unload_lora_adapter.remote(LORA_ADAPTER_NAME))
-                except Exception as e:  # noqa: BLE001 - see above; the load is the real gate
+                except Exception as e:  # see above; the load is the real gate
                     logger.warning(
                         "Unloading the previous LoRA adapter '%s' failed (%s); continuing to the "
                         "load, which will report 'already loaded' if a stale copy is still there.",

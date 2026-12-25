@@ -529,7 +529,7 @@ def test_forward_roles_receive_once_and_only_actor_fwd_sets_readiness(role, enab
     expected += [("recv_weight_fully_async", 5)]
     if enabled and role == "actor_fwd":
         expected += [("ready", False)]
-    assert events == expected + [("finish_forward_metrics", 5)]
+    assert events == [*expected, ("finish_forward_metrics", 5)]
 
 
 def test_healthy_step_can_outlast_recovery_deadline(monkeypatch):

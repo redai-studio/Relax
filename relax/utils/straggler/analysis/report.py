@@ -16,13 +16,16 @@ from __future__ import annotations
 
 import logging
 from time import perf_counter, time
-from typing import Any, Callable, NamedTuple
+from typing import TYPE_CHECKING, Any, Callable, NamedTuple
 
 from relax.utils.straggler.analysis.detector import DetectorConfig, DetectorState, WindowReport, analyze_window
 from relax.utils.straggler.analysis.trace import TIMELINE_PID_BASE
-from relax.utils.straggler.core.collector import ClosedWindow
 from relax.utils.straggler.core.health import HEALTH_DISABLE
 from relax.utils.straggler.core.stats import FIELD_INDEX, GPU_SEGMENTS, RankMeta, RankTrace
+
+
+if TYPE_CHECKING:
+    from relax.utils.straggler.core.collector import ClosedWindow
 
 
 logger = logging.getLogger(__name__)

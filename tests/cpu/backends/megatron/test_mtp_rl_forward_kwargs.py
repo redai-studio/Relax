@@ -17,13 +17,7 @@ here.
 
 from argparse import Namespace
 
-import pytest
-
-
-try:
-    from relax.backends.megatron.model import _attach_mtp_forward_kwargs
-except (ImportError, AssertionError) as _exc:
-    pytest.skip(f"relax.backends.megatron.model unavailable: {_exc}", allow_module_level=True)
+from relax.backends.megatron.model import _attach_mtp_forward_kwargs
 
 
 def _mk_args(enable_mtp_training: bool) -> Namespace:

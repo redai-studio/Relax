@@ -989,8 +989,9 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 type=_nonnegative_int,
                 default=1,
                 help=(
-                    "Maximum additional attempts per native, non-PD generation after a router "
-                    "call_upstream_request_error. Requires worker acknowledgment of the previous RID's abort. "
+                    "Maximum additional attempts per native, non-PD generation, shared across router "
+                    "call_upstream_request_error, httpx.ReadError, and httpx.RemoteProtocolError. "
+                    "Requires worker acknowledgment of the previous RID's abort. "
                     "Defaults to 1. Set to 0 to disable resampling."
                 ),
             )
@@ -1203,6 +1204,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 action="store_true",
                 help="Omit Qwen3.8/Qwen4 per-layer embeddings from training, rollout and weight loading. "
                 "Requires Megatron without FSDP. Disables whole-checkpoint page-cache warmup.",
+            )
+            parser.add_argument(
+                "--rollout-load-frozen-ple-from-hf",
+                action="store_true",
+                help="Load frozen Qwen PLE tables from the HF checkpoint on rollout. "
+                "Skip them only after the first successful full sync to each rollout engine.",
             )
             parser.add_argument(
                 "--qwen-ple-skip-frozen-sync",
@@ -3462,11 +3469,41 @@ def _parse_args_impl(add_custom_arguments=None, *, model_source=None):
     ):
         raise ValueError("--colocate-expert-weight-routing requires colocated Megatron Bridge training")
 
+    if getattr(args, "rollout_load_frozen_ple_from_hf", False):
+        _validate_rollout_ple_from_hf(args)
+
     # Only fully-async mode relies on the newer TransferQueue streaming sampler.
     if args.fully_async:
         check_transfer_queue_version()
 
     return args
+
+
+def _validate_rollout_ple_from_hf(args: argparse.Namespace) -> None:
+    option = "--rollout-load-frozen-ple-from-hf"
+    if args.train_backend != "megatron" or args.megatron_to_hf_mode != "bridge" or not args.colocate:
+        raise ValueError(f"{option} requires colocated Megatron Bridge weight updates")
+    if args.rollout_external or args.lora_rank or args.hybrid or args.fully_async:
+        raise ValueError(f"{option} requires native colocated policy updates without LoRA")
+    if getattr(args, "use_megatron_fsdp", False) or getattr(args, "use_torch_fsdp2", False):
+        raise ValueError(f"{option} does not support FSDP")
+    if args.disable_qwen_ple or args.qwen_ple_skip_frozen_sync:
+        raise ValueError(f"{option} conflicts with --disable-qwen-ple and --qwen-ple-skip-frozen-sync")
+
+    train_env = args.train_env_vars or {}
+    for key in ("QWEN38_PLE_CPU_OFFLOAD", "QWEN4_EXP_PLE_CPU_OFFLOAD"):
+        if str(train_env.get(key, os.getenv(key, "0"))).strip().lower() not in {"0", "false", "no", "off"}:
+            raise ValueError(f"{option} requires {key}=0")
+
+    from relax.backends.megatron.checkpoint import _is_hf_checkpoint, _select_hf_load_source, is_megatron_checkpoint
+
+    # An explicit Megatron step does not require a latest-iteration tracker.
+    if getattr(args, "ckpt_step", None) or (args.load and is_megatron_checkpoint(args.load)):
+        return
+    load_path = args.load if args.load and _is_hf_checkpoint(args.load) else None
+    actor_source = _select_hf_load_source(args, load_path)
+    if os.path.realpath(actor_source) != os.path.realpath(args.hf_checkpoint):
+        raise ValueError(f"{option} requires the actor to load --hf-checkpoint")
 
 
 def _resolve_eval_datasets(args) -> list[EvalDatasetConfig]:
@@ -4024,7 +4061,7 @@ def _declares_non_language_encoder(hf_checkpoint: str) -> bool | None:
 
     try:
         config = get_hf_config(hf_checkpoint)
-    except Exception as e:  # noqa: BLE001 - best-effort probe, never fatal
+    except Exception as e:  # best-effort probe, never fatal
         logger.warning("Could not read HF config at %s to check for a vision tower: %s", hf_checkpoint, e)
         return None
     return any(getattr(config, key, None) is not None for key in ("vision_config", "audio_config"))
