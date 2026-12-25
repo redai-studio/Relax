@@ -10,6 +10,17 @@ import pytest
 from relax.backends.megatron import actor as actor_module
 from relax.backends.megatron.actor import MegatronTrainRayActor
 from relax.utils.rotate_ckpt import rotate_ckpt
+from relax.utils.timer import Timer
+
+
+@pytest.fixture(autouse=True)
+def _isolated_train_wait_timer(monkeypatch):
+    timing_state = Timer()
+    monkeypatch.setattr(timing_state, "timers", {})
+    monkeypatch.setattr(timing_state, "start_time", {})
+    monkeypatch.setattr(timing_state, "start_info", {})
+    monkeypatch.setattr(timing_state, "records", [])
+    timing_state.start("train_wait")
 
 
 @pytest.fixture

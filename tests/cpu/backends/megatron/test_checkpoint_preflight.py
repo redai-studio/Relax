@@ -101,7 +101,7 @@ def test_checkpoint_explicit_model_only_load(monkeypatch, tmp_path, no_load_opti
     save({"model": torch.zeros(2)}, checkpoint_id=tmp_path / "iter_0000007")
     args = Namespace(load=str(tmp_path), ckpt_format="torch_dist", no_load_optim=no_load_optim, finetune=finetune)
     calls = _stub_loaders(monkeypatch, args)
-    checkpoint.load_checkpoint(None, object(), None, {}, False)
+    checkpoint.load_checkpoint([torch.nn.Module()], object(), None, {}, False)
     assert calls == [("dcp",)]
     assert args.no_load_optim is no_load_optim
 
@@ -124,7 +124,7 @@ def test_checkpoint_missing_optimizer_requires_explicit_reset(monkeypatch, tmp_p
     args = Namespace(load=str(tmp_path), ckpt_format="torch_dist")
     calls = _stub_loaders(monkeypatch, args)
     with pytest.raises(RuntimeError, match="no optimizer state"):
-        checkpoint.load_checkpoint(None, object(), None, {}, False)
+        checkpoint.load_checkpoint([torch.nn.Module()], object(), None, {}, False)
     assert calls == []
 
 
@@ -134,7 +134,7 @@ def test_checkpoint_release_remains_an_explicit_weights_only_source(monkeypatch,
     args = Namespace(load=str(tmp_path), ckpt_format="torch_dist")
     calls = _stub_loaders(monkeypatch, args)
     monkeypatch.setattr(checkpoint, "_load_checkpoint_metadata", lambda *a: {"iteration": 0})
-    checkpoint.load_checkpoint(None, object(), None, {}, False)
+    checkpoint.load_checkpoint([torch.nn.Module()], object(), None, {}, False)
     assert calls == [("dcp",)]
 
 
@@ -160,7 +160,7 @@ def test_checkpoint_shard_damage_is_detected_before_loading(monkeypatch, tmp_pat
     args = Namespace(load=str(tmp_path), ckpt_format="torch_dist")
     calls = _stub_loaders(monkeypatch, args)
     with pytest.raises(RuntimeError, match="missing|truncated|outside"):
-        checkpoint.load_checkpoint(None, object(), None, {}, False)
+        checkpoint.load_checkpoint([torch.nn.Module()], object(), None, {}, False)
     assert calls == []
 
 
@@ -246,10 +246,10 @@ def test_checkpoint_fsdp_dtensor_reads_real_dcp_state(monkeypatch, tmp_path, ove
     monkeypatch.setattr(checkpoint, "_load_checkpoint_hf", lambda **kw: calls.append("hf"))
     if error:
         with pytest.raises(RuntimeError, match=error):
-            checkpoint.load_checkpoint([Namespace(role="actor")], object(), None, {}, False)
+            checkpoint.load_checkpoint([torch.nn.Module()], object(), None, {}, False)
         assert calls == []
     else:
-        assert checkpoint.load_checkpoint([Namespace(role="actor")], object(), None, {}, False) == (7, 0)
+        assert checkpoint.load_checkpoint([torch.nn.Module()], object(), None, {}, False) == (7, 0)
         assert calls == ["native"]
         common = checkpoint_metadata.validate_native_checkpoint(
             directory,
@@ -268,7 +268,7 @@ def test_reward_model_resume_rejects_incomplete_checkpoint(monkeypatch, tmp_path
         save({"model": torch.zeros(2)}, checkpoint_id=tmp_path / "iter_0000007")
     calls = _stub_loaders(monkeypatch, args)
     with pytest.raises(RuntimeError, match="RM resume requires"):
-        checkpoint.load_checkpoint([Namespace(role="actor")], object(), None, {}, False)
+        checkpoint.load_checkpoint([torch.nn.Module()], object(), None, {}, False)
     assert calls == []
 
 
@@ -323,7 +323,7 @@ def _probe_worker(rank, rendezvous, output):
 
             checkpoint._checkpoint_load_state = probe
             try:
-                checkpoint.load_checkpoint(None, object(), None, {}, False)
+                checkpoint.load_checkpoint([torch.nn.Module()], object(), None, {}, False)
                 outcomes.append((mode, "ok", calls))
             except RuntimeError:
                 outcomes.append((mode, "error", calls))
