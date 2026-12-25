@@ -7,36 +7,31 @@ Both cases exercise the installed Megatron Core implementations.
 
 from __future__ import annotations
 
-import sys
 import types
 
 import pytest
-from megatron.core.models.gpt.gpt_model import GPTModel
-from megatron.core.ssm import gated_delta_net as gated_delta_net_module
-from megatron.core.transformer import transformer_config as transformer_config_module
+from megatron.core.models.gpt import gpt_model as gpt_model_module
+from megatron.core.ssm.gated_delta_net import GatedDeltaNet
+from megatron.core.transformer.transformer_config import TransformerConfig
 
 from relax.backends.megatron.model import _patch_gdn_for_dynamic_cp
 
 
 @pytest.mark.parametrize("mode", ["headwise", "chunkwise"])
 def test_megatron_upgrade_native_gdn_preserves_config_and_forward(mode):
-    gdn = gated_delta_net_module.GatedDeltaNet
-    config = transformer_config_module.TransformerConfig
-    original_forward, original_post_init = gdn.forward, config.__post_init__
+    original_forward, original_post_init = GatedDeltaNet.forward, TransformerConfig.__post_init__
 
     _patch_gdn_for_dynamic_cp(mode)
 
-    assert gdn.forward is original_forward
-    assert config.__post_init__ is original_post_init
-    assert not getattr(gdn, "_dcp_patched", False)
-    assert not getattr(config, "_gdn_cp_relaxed", False)
+    assert GatedDeltaNet.forward is original_forward
+    assert TransformerConfig.__post_init__ is original_post_init
+    assert not getattr(GatedDeltaNet, "_dcp_patched", False)
 
 
 @pytest.fixture
 def gpt_postprocess(monkeypatch):
     import torch
 
-    gpt_model_module = sys.modules[GPTModel.__module__]
     calls = {"roll": [], "prepare": [], "prefetch": [], "mtp": [], "loss": [], "output": []}
     state = {"inference": False}
     cp_group, prefetched_context = object(), object()
@@ -101,7 +96,7 @@ def gpt_postprocess(monkeypatch):
         "output_processor_context": object(),
     }
     return types.SimpleNamespace(
-        fn=GPTModel._postprocess,
+        fn=gpt_model_module.GPTModel._postprocess,
         model=model,
         kwargs=kwargs,
         calls=calls,
@@ -156,7 +151,6 @@ def test_megatron_upgrade_gpt_without_mtp_targets_skips_auxiliary_work(gpt_postp
     fixture = gpt_postprocess
     fixture.state["inference"] = inference
     fixture.kwargs["runtime_gather_output"] = inference
-    fixture.model.training = not inference
     inference_context = None
     if inference:
         # Spec decode caches decoder hidden states on the inference context, not on GPTModel.

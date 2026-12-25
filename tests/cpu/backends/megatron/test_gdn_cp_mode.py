@@ -246,7 +246,7 @@ def test_native_all_gather_uses_full_sequence_prep_and_preserves_gradients(monke
     packed = _fake_packed_seq_params(cp_group=_FakeGroup(2), local_cp_size=2)
     module._resolve_thd_cu_seqlens = lambda params, length, size: (cu, cu)
     module.in_proj = lambda value: (value.repeat(sp_size, 1, 1), None)
-    monkeypatch.setattr(gdn_model, "_gdn_cp_gather_full", lambda value, *args: value.repeat(2, 1, 1), raising=False)
+    monkeypatch.setattr(gdn_model, "_gdn_cp_gather_full", lambda value, *args: value.repeat(2, 1, 1))
     monkeypatch.setattr(gdn_model, "_assert_gdn_full_recompute", lambda: None)
 
     def prepare(value, batch, seq_len, **kwargs):
@@ -395,7 +395,7 @@ def test_dispatcher_respects_explicit_process_group_collection():
 
 
 def test_all_gather_still_requires_full_recompute(monkeypatch):
-    monkeypatch.setattr(gdn_model, "get_args", lambda: _args(recompute_granularity="selective"), raising=False)
+    monkeypatch.setattr(gdn_model, "get_args", lambda: _args(recompute_granularity="selective"))
     monkeypatch.setattr(gdn_model._assert_gdn_full_recompute, "_checked", False, raising=False)
     with torch.enable_grad(), pytest.raises(ValueError, match="all_gather.*whole-layer"):
         gdn_model._assert_gdn_full_recompute()
