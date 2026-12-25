@@ -23,6 +23,7 @@ class TimelineTraceAdapter:
         Args:
             dump_dir: Directory to dump timeline trace files. If None or empty,
                      the adapter is disabled.
+            max_dump: Maximum number of timeline traces this adapter can write.
         """
         self.dump_dir = dump_dir
         self.enabled = bool(dump_dir and dump_dir.strip())

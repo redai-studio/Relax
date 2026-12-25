@@ -40,7 +40,7 @@ import tempfile
 import threading
 import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any
 
 from relax.utils.logging_utils import get_logger
 
@@ -150,20 +150,20 @@ class ApptainerJupyterBackend(BaseSandbox):
         *,
         image: str,
         apptainer_bin: str = "apptainer",
-        command_prefix: Optional[list[str]] = None,
+        command_prefix: list[str] | None = None,
         connection_dir: str = _DEFAULT_CONNECTION_DIR,
-        bind_paths: Optional[Mapping[str, str]] = None,
-        extra_binds: Optional[list[str]] = None,
-        env: Optional[dict] = None,
+        bind_paths: Mapping[str, str] | None = None,
+        extra_binds: list[str] | None = None,
+        env: dict | None = None,
         nv: bool = False,
         writable_tmpfs: bool = True,
         cleanenv: bool = True,
         pid_isolation: bool = True,
-        home_dir: Optional[str] = "/root",
+        home_dir: str | None = "/root",
         create_max_retries: int = 5,
         kernel_ready_timeout_s: float = 120.0,
         kernel_python: str = "python",
-        config_dir: Optional[str] = None,
+        config_dir: str | None = None,
     ) -> None:
         if not image:
             raise ValueError("ApptainerJupyterBackend requires a non-empty image (URI or .sif path)")
@@ -189,7 +189,7 @@ class ApptainerJupyterBackend(BaseSandbox):
         self._kernel_python = kernel_python
 
     @staticmethod
-    def _resolve_image_path(image: str, config_dir: Optional[str]) -> str:
+    def _resolve_image_path(image: str, config_dir: str | None) -> str:
         # URI-form refs (docker://, library://, oras://, ...) and absolute
         # paths bypass resolution. Without a config_dir hint (e.g. direct
         # programmatic instantiation), keep the caller's CWD-relative
@@ -201,14 +201,14 @@ class ApptainerJupyterBackend(BaseSandbox):
     async def create_session(
         self,
         *,
-        metadata: Optional[dict] = None,
+        metadata: dict | None = None,
         request_timeout: timedelta,
     ) -> "ApptainerJupyterSession":
         # Deferred so the package imports without jupyter_client installed.
         from jupyter_client import AsyncKernelClient  # type: ignore[import-not-found]
         from jupyter_client.connect import write_connection_file  # type: ignore[import-not-found]
 
-        last_transient: Optional[Exception] = None
+        last_transient: Exception | None = None
         for attempt in range(1, self._create_max_retries + 1):
             try:
                 return await self._provision_session_once(
@@ -268,8 +268,8 @@ class ApptainerJupyterBackend(BaseSandbox):
         Cleans up partial state (process, kernel client, tmpdir) before raising
         on any failure so retries start from a clean slate.
         """
-        session_tmp: Optional[Path] = None
-        proc: Optional[asyncio.subprocess.Process] = None
+        session_tmp: Path | None = None
+        proc: asyncio.subprocess.Process | None = None
         kernel_client: Any = None
         try:
             session_tmp = Path(tempfile.mkdtemp(prefix=_SESSION_TMP_PREFIX))
@@ -475,18 +475,18 @@ class ApptainerJupyterSession(BaseSandboxSession):
         host_bind_dirs: dict[str, Path],
         kernel_ready_timeout_s: float,
         argv: list[str],
-        stderr_path: Optional[Path] = None,
-        stdout_path: Optional[Path] = None,
+        stderr_path: Path | None = None,
+        stdout_path: Path | None = None,
     ) -> None:
-        self._process: Optional[asyncio.subprocess.Process] = process
+        self._process: asyncio.subprocess.Process | None = process
         self._kernel_client = kernel_client
-        self._session_tmp: Optional[Path] = session_tmp
+        self._session_tmp: Path | None = session_tmp
         self._host_bind_dirs = host_bind_dirs
         self._kernel_ready_timeout_s = kernel_ready_timeout_s
         self._argv = argv
         self._stderr_path = stderr_path
         self._stdout_path = stdout_path
-        self._owner_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._owner_loop: asyncio.AbstractEventLoop | None = None
         self._closed = False
         self._exec_lock = asyncio.Lock()
         # Set to True by `_provision_session_once` once start_channels +
@@ -555,7 +555,7 @@ class ApptainerJupyterSession(BaseSandboxSession):
         msg_id = self._kernel_client.execute(code, allow_stdin=False, stop_on_error=False)
         stdout_parts: list[str] = []
         stderr_parts: list[str] = []
-        err: Optional[ExecutionError] = None
+        err: ExecutionError | None = None
         while True:
             msg = await self._kernel_client.get_iopub_msg()
             parent_id = msg.get("parent_header", {}).get("msg_id")
@@ -602,7 +602,7 @@ class ApptainerJupyterSession(BaseSandboxSession):
         except (ProcessLookupError, OSError) as exc:
             logger.warning("apptainer_jupyter: interrupt failed: %s", exc)
 
-    def _resolve_to_host(self, container_path: str) -> Optional[Path]:
+    def _resolve_to_host(self, container_path: str) -> Path | None:
         """Map a container-side path back to its host bind-mount path.
 
         Returns ``None`` if the path is not under any registered bind mount;
@@ -631,7 +631,7 @@ class ApptainerJupyterSession(BaseSandboxSession):
             for entry in host.iterdir():
                 if not entry.is_file():
                     continue
-                size: Optional[int]
+                size: int | None
                 try:
                     size = entry.stat().st_size
                 except OSError:
@@ -648,7 +648,7 @@ class ApptainerJupyterSession(BaseSandboxSession):
 
         return await asyncio.to_thread(_scan)
 
-    def _mount_root_for(self, container_path: str) -> Optional[str]:
+    def _mount_root_for(self, container_path: str) -> str | None:
         cp = container_path.rstrip("/") or "/"
         for mount in self._host_bind_dirs.keys():
             mount_norm = mount.rstrip("/") or "/"
@@ -823,9 +823,9 @@ def _is_port_collision(stderr_tail: str) -> bool:
 
 
 async def _teardown_partial(
-    proc: Optional[asyncio.subprocess.Process],
+    proc: asyncio.subprocess.Process | None,
     kernel_client: Any,
-    session_tmp: Optional[Path],
+    session_tmp: Path | None,
 ) -> None:
     """Tear down a half-built session (process, kernel client, tmpdir) in a
     fail-tolerant way; safe to call with any subset of the args being None."""
