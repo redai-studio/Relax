@@ -9,7 +9,6 @@ Small GPU fixtures use a reduced registry and miss that selection. These
 fixtures add no GPU or multi-process CI cost.
 """
 
-import importlib.util
 import json
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -20,20 +19,8 @@ import torch
 from safetensors.torch import save_file
 
 
-def _require_installed(module_name: str, reason: str) -> None:
-    try:
-        spec = importlib.util.find_spec(module_name)
-    except ModuleNotFoundError as exc:
-        if exc.name != module_name and not module_name.startswith(f"{exc.name}."):
-            raise
-        spec = None
-    if spec is None:
-        pytest.skip(reason)
-
-
 @pytest.fixture
 def api():
-    _require_installed("megatron.bridge", "Requires the installed Megatron Bridge")
     import megatron.bridge.models.conversion.model_bridge as bridge
     import megatron.bridge.models.conversion.param_mapping as mapping
     import megatron.bridge.models.hf_pretrained.state as state
@@ -48,8 +35,6 @@ def api():
 
 @pytest.fixture(scope="module")
 def qwen38_text_config():
-    _require_installed("megatron.bridge", "Requires the installed Megatron Bridge")
-    _require_installed("transformers.models.qwen4_exp", "Requires transformers with Qwen4Exp support")
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
     return Qwen4ExpTextConfig(num_hidden_layers=2, layer_types=["linear_attention", "full_attention"])
@@ -442,8 +427,6 @@ def test_fp8_master_guard_rejects_optimizers_that_ignore_captured_values(precisi
 
 @pytest.fixture
 def checkpoint_api(monkeypatch):
-    _require_installed("megatron.training", "Requires the installed Megatron training backend")
-    _require_installed("megatron.bridge", "Requires the installed Megatron Bridge")
     from relax.backends.megatron import checkpoint
 
     monkeypatch.setattr(checkpoint.megatron_bridge_utils, "patch_megatron_model", lambda model: nullcontext())

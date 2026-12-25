@@ -11,27 +11,16 @@ from unittest.mock import Mock
 
 import pytest
 
-
-pytest.importorskip("megatron.training.checkpointing", exc_type=ImportError)
-
 from relax.backends.megatron import checkpoint as checkpoint_module
 from relax.backends.megatron.model import _resolve_save_hf_path
 
 
 @pytest.fixture
 def checkpoint(monkeypatch):
-    monkeypatch.setattr(checkpoint_module, "_collective_checkpoint_probe", lambda probe: probe(), raising=False)
-    # These format-routing fixtures have placeholder metadata, not loadable
-    # shards; actual storage validation is covered in test_checkpoint_preflight.
-    monkeypatch.setattr(checkpoint_module, "_checkpoint_has_optimizer_state", lambda *args: True, raising=False)
-    monkeypatch.setattr(checkpoint_module, "validate_native_checkpoint", lambda *args, **kwargs: {}, raising=False)
-    monkeypatch.setattr(checkpoint_module, "is_rm_mode", lambda args: False, raising=False)
-    monkeypatch.setattr(
-        checkpoint_module, "_LORA_CHECKPOINT_METADATA_ATTR", "relax_lora_checkpoint_metadata", raising=False
-    )
-    monkeypatch.setattr(checkpoint_module, "logger", Mock(), raising=False)
-    monkeypatch.setattr(checkpoint_module, "_alias_renamed_transfer_queue_enum", lambda: None, raising=False)
-    monkeypatch.setattr(checkpoint_module, "_refill_frozen_ple_tables", lambda model: None, raising=False)
+    # Placeholder `.metadata` markers are not loadable DCP shards; stub storage
+    # validation while keeping checkpoint format routing real.
+    monkeypatch.setattr(checkpoint_module, "_checkpoint_has_optimizer_state", lambda *args: True)
+    monkeypatch.setattr(checkpoint_module, "validate_native_checkpoint", lambda *args, **kwargs: {})
     return checkpoint_module
 
 
@@ -53,7 +42,7 @@ def _route(checkpoint, monkeypatch, path, expected_path):
     monkeypatch.setattr(checkpoint, "_load_checkpoint_hf", hf, raising=False)
     monkeypatch.setattr(checkpoint, "_load_checkpoint_megatron", native, raising=False)
     monkeypatch.setattr(checkpoint, "_load_checkpoint_metadata", metadata, raising=False)
-    assert checkpoint.load_checkpoint(None, None, None, {}, False) == (0, 123)
+    assert checkpoint.load_checkpoint([], None, None, {}, False) == (0, 123)
     assert hf.call_args.kwargs["load_path"] == expected_path
     assert hf.call_args.kwargs["args"] is args
     native.assert_not_called()
@@ -101,9 +90,9 @@ def test_checkpoint_native_markers_take_priority(checkpoint, monkeypatch, tmp_pa
     monkeypatch.setattr(checkpoint, "_load_checkpoint_metadata", metadata, raising=False)
     monkeypatch.setattr(checkpoint, "_load_checkpoint_megatron", native, raising=False)
     monkeypatch.setattr(checkpoint, "_load_checkpoint_hf", Mock(side_effect=AssertionError("HF load")), raising=False)
-    assert checkpoint.load_checkpoint(None, None, None, {}, False) == (82, 456)
+    assert checkpoint.load_checkpoint([], None, None, {}, False) == (82, 456)
     expected_dir = path / "iter_0000082" if marker == "latest_checkpointed_iteration.txt" else path
-    metadata.assert_called_once_with(checkpoint.get_args(), None, expected_dir)
+    metadata.assert_called_once_with(checkpoint.get_args(), [], expected_dir)
     native.assert_called_once()
 
 
@@ -123,7 +112,7 @@ def test_checkpoint_incomplete_iteration_propagates_error(checkpoint, monkeypatc
     )
     monkeypatch.setattr(checkpoint, "_load_checkpoint_hf", Mock(side_effect=AssertionError("HF load")), raising=False)
     with pytest.raises(RuntimeError, match="incomplete checkpoint"):
-        checkpoint.load_checkpoint(None, None, None, {}, False)
+        checkpoint.load_checkpoint([], None, None, {}, False)
 
 
 @pytest.mark.parametrize("skip_load", [False, True])
@@ -151,7 +140,7 @@ def test_checkpoint_lora_iteration_resume_order(checkpoint, monkeypatch, tmp_pat
         monkeypatch.setattr(checkpoint, name, lambda *_: nullcontext(), raising=False)
     native = Mock(return_value=(82, 0), side_effect=lambda **kw: calls.append("native") or (82, 0))
     monkeypatch.setattr(checkpoint, "_load_checkpoint_megatron", native, raising=False)
-    assert checkpoint.load_checkpoint(None, None, None, {}, skip_load) == (82, 0)
+    assert checkpoint.load_checkpoint([], None, None, {}, skip_load) == (82, 0)
     assert calls == (["validate", "native"] if skip_load else ["validate", "base-model", "native"])
     assert native.call_args.kwargs["strict"] is True
 
