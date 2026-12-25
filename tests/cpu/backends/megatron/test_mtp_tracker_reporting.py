@@ -3,16 +3,13 @@
 """Acceptance reporting must not reduce or rescale current MCore losses
 twice."""
 
-import ast
-import sys
-import textwrap
-import types
-from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 
-from relax.models.common.mtp_metrics import mtp_metric_scales
+from relax.models.common import chunked_mtp_loss
+from tests.cpu.backends.megatron._mtp_train import run_mtp_train
 
 
 @pytest.mark.parametrize("total,expected", [(8.0, 0.75), (0.0, None)])
@@ -30,8 +27,12 @@ def test_current_tracker_is_reduced_once_and_loss_keeps_microbatch_average(
         }
 
         @staticmethod
+        def reduce_loss_in_tracker():
+            calls.append("loss")
+
+        @staticmethod
         def reduce_metrics_in_tracker():
-            calls.append("reduce")
+            calls.append("acceptance")
 
         @staticmethod
         def clean_loss_in_tracker():
@@ -39,65 +40,43 @@ def test_current_tracker_is_reduced_once_and_loss_keeps_microbatch_average(
             for value in Helper.tracker.values():
                 value.zero_()
 
-    module = types.ModuleType("megatron.core.transformer.multi_token_prediction")
-    module.MTPLossLoggingHelper = Helper
-    monkeypatch.setitem(sys.modules, module.__name__, module)
     if legacy_raw_ce:
         Helper.tracker["relax_mtp_microbatch_raw_ce"] = torch.tensor([3.0])
 
     def reduce_legacy(value, group, op):
         assert group == "dp" and op == torch.distributed.ReduceOp.AVG
+        assert value.tolist() == [3.0]
         calls.append("legacy_reduce")
 
     monkeypatch.setattr(torch.distributed, "all_reduce", reduce_legacy)
-    path = Path(__file__).resolve().parents[4] / "relax/backends/megatron/model.py"
-    source = path.read_text()
-    start = source.index("        mtp_losses = None\n")
-    end = source.index("        # per train step log.", start)
-    scope = {
-        "torch": torch,
-        "mtp_metric_scales": mtp_metric_scales,
-        "step_num_microbatches": 2,
-        "mpu": types.SimpleNamespace(get_data_parallel_group=lambda **kwargs: "dp"),
-        "args": types.SimpleNamespace(
-            enable_mtp_training=True, ci_test=False, calculate_per_token_loss=True, mtp_loss_scaling_factor=0.1
-        ),
-    }
-    exec(compile(textwrap.dedent(source[start:end]), str(path), "exec"), scope)
-    assert calls == (["legacy_reduce"] if legacy_raw_ce else []) + ["reduce", "clean"]
-    assert scope["mtp_losses"] == pytest.approx(0.8)
-    assert scope["mtp_acceptance"] == expected
-    assert scope["mtp_legacy_per_depth"] == ([1.5] if legacy_raw_ce else None)
+    # The external step has already accumulated two microbatches in the tracker.
+    (metrics,) = run_mtp_train(monkeypatch, lambda *args: ({}, 0.0), [iter(())], [2], Helper, per_token=True)
+    assert calls == (["legacy_reduce"] if legacy_raw_ce else []) + ["loss", "acceptance", "clean"]
+    assert metrics["train/mtp_objective"] == pytest.approx(0.8)
+    assert metrics["train/mtp_loss"] == pytest.approx(1.5 if legacy_raw_ce else 0.8)
+    if expected is None:
+        assert "train/mtp_acceptance" not in metrics
+    else:
+        assert metrics["train/mtp_acceptance"] == pytest.approx(expected)
     assert "relax_mtp_microbatch_raw_ce" not in Helper.tracker
 
 
 @pytest.fixture
-def mtp_tracker():
-    path = Path(__file__).resolve().parents[4] / "relax/models/common/chunked_mtp_loss.py"
-    function = next(
-        node
-        for node in ast.walk(ast.parse(path.read_text()))
-        if isinstance(node, ast.FunctionDef) and node.name == "_save_mtp_loss_to_tracker"
-    )
+def mtp_tracker(monkeypatch):
     objective_calls = []
-    helper = types.SimpleNamespace(
+    helper = SimpleNamespace(
         tracker={}, save_loss_to_tracker=lambda *args, **kwargs: objective_calls.append((args, kwargs))
     )
-    scope = {
-        "torch": torch,
-        "MTPLossLoggingHelper": helper,
-        "parallel_state": types.SimpleNamespace(
-            get_data_parallel_group=lambda **kwargs: "dp", get_context_parallel_world_size=lambda: 1
-        ),
-        "_MTP_TRACKER_PARAMETERS": {"num_tokens"},
-    }
-    exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), scope)
-    return scope["_save_mtp_loss_to_tracker"], helper.tracker, objective_calls
+    monkeypatch.setattr(chunked_mtp_loss, "MTPLossLoggingHelper", helper)
+    monkeypatch.setattr(chunked_mtp_loss, "_MTP_TRACKER_PARAMETERS", {"num_tokens"})
+    monkeypatch.setattr(chunked_mtp_loss.parallel_state, "get_data_parallel_group", lambda **kwargs: "dp")
+    monkeypatch.setattr(chunked_mtp_loss.parallel_state, "get_context_parallel_world_size", lambda: 1)
+    return chunked_mtp_loss._save_mtp_loss_to_tracker, helper.tracker, objective_calls
 
 
 def test_qwen38_tracker_preserves_legacy_microbatch_mean_without_rescaling_objective(mtp_tracker):
     save, tracker, objective_calls = mtp_tracker
-    config = types.SimpleNamespace(
+    config = SimpleNamespace(
         mhc_variant="gated_residual", mtp_num_layers=1, mtp_loss_scaling_factor=0.1, calculate_per_token_loss=True
     )
     save(torch.tensor([1.0, 3.0]), torch.tensor(2), 0, config)
@@ -111,7 +90,7 @@ def test_qwen38_tracker_preserves_legacy_microbatch_mean_without_rescaling_objec
 
 def test_qwen38_tracker_uses_zero_based_depths(mtp_tracker):
     save, tracker, objective_calls = mtp_tracker
-    config = types.SimpleNamespace(
+    config = SimpleNamespace(
         mhc_variant="gated_residual", mtp_num_layers=2, mtp_loss_scaling_factor=0.1, calculate_per_token_loss=True
     )
     save(torch.tensor([1.0]), torch.tensor(1), 0, config)
