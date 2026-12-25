@@ -6,7 +6,7 @@ import socket
 from argparse import Namespace
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import numpy as np
 import ray
@@ -430,7 +430,7 @@ def post_process_rewards(args: Any, samples: list[Sample] | list[list[Sample]]):
 def dict_to_tensordict(
     data: dict[str, list],
     batch_size: int | torch.Size | None = None,
-    device: Optional[torch.device] = None,
+    device: torch.device | None = None,
 ) -> TensorDict:
     """Convert a nested-list / tensor-list dictionary to a TensorDict.
 
@@ -452,7 +452,7 @@ def dict_to_tensordict(
             return 1 + (_nesting_depth(x[0]) if x else 0)
         return 0
 
-    def _scalar_dtype(sample) -> Optional[torch.dtype]:
+    def _scalar_dtype(sample) -> torch.dtype | None:
         """Return an explicit dtype only for bool/float; None lets torch.tensor
         infer."""
         if isinstance(sample, bool):
@@ -925,7 +925,7 @@ def get_serve_url(route_prefix: str = "") -> str:
     return serve_url
 
 
-def checkpoint_resume_step(path: str, ckpt_step: Optional[int] = None) -> int:
+def checkpoint_resume_step(path: str, ckpt_step: int | None = None) -> int:
     """Return the next rollout ID from the committed native checkpoint
     tracker."""
     root = Path(path)
@@ -938,7 +938,7 @@ def checkpoint_resume_step(path: str, ckpt_step: Optional[int] = None) -> int:
     return iteration + 1
 
 
-def recovery_load_path(args: Namespace) -> Optional[str]:
+def recovery_load_path(args: Namespace) -> str | None:
     """Determine the checkpoint path to load for recovery, if applicable."""
     load_path = None
     if args.save is not None:
