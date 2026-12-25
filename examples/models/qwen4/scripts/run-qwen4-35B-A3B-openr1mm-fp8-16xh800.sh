@@ -27,7 +27,7 @@ export RELAX_PROPAGATE_ENV_VARS
 
 REFIT_ARGS=()
 if [[ ${VERIFY_REFIT:-1} == 1 ]]; then
-    REFIT_ARGS=(--sglang-external-model-package relax.models.qwen4.verify_refit)
+    REFIT_ARGS=(--sglang-external-model-package relax.backends.sglang.qwen4.verify_refit)
 fi
 override='{"quantization_config":{
     "quant_method":"fp8","fmt":"e4m3","activation_scheme":"dynamic",

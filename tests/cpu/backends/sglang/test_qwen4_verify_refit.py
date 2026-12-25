@@ -24,7 +24,7 @@ def test_qwen4_preload_reads_host_table_once_before_online_updates(tmp_path, loa
     from sglang.srt.model_loader.loader import post_load_weights
     from sglang.srt.runtime_context import get_context
 
-    from relax.models.qwen4.verify_refit import model
+    from relax.backends.sglang.qwen4.verify_refit import model
 
     prefix = "model.language_model.layers.0.ple.ple_embedding.ngram_embedding"
     key = f"{prefix}.shard_0.weight"
@@ -73,16 +73,24 @@ def test_qwen4_preload_reads_host_table_once_before_online_updates(tmp_path, loa
 
 
 def test_qwen4_ple_scale_alone_is_not_a_table(tmp_path):
-    qwen4 = pytest.importorskip("sglang.srt.models.qwen4_exp", exc_type=ImportError)
+    pytest.importorskip("sglang.srt.models.qwen4_exp", exc_type=ImportError)
+    from sglang.srt.model_loader.loader import post_load_weights
+    from sglang.srt.runtime_context import get_context
+
+    from relax.backends.sglang.qwen4.verify_refit import model
+
     scale = "model.layers.0.ple.ple_embedding.ngram_embedding.weight_scale"
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {scale: "table.safetensors"}}))
-    with pytest.raises(ValueError, match="Missing Qwen4 n-gram table"):
-        list(qwen4._ple_shards(tmp_path))
+    receiver = empty_module(model.EntryClass)
+    receiver.config = SimpleNamespace(split_ngram_parts=1)
+    with get_context().override_server_args(model_path=str(tmp_path), load_format="dummy", qwen4_preload_ple=True):
+        with pytest.raises(ValueError, match="Missing Qwen4 n-gram table"):
+            post_load_weights(receiver)
 
 
 def test_refit_probe_restricts_fp8_only_for_routed_experts(monkeypatch):
     pytest.importorskip("sglang.srt.models.qwen4_exp", exc_type=ImportError)
-    from relax.models.qwen4.verify_refit import model
+    from relax.backends.sglang.qwen4.verify_refit import model
 
     def init(receiver, config):
         torch.nn.Module.__init__(receiver)
@@ -99,7 +107,7 @@ def test_refit_checks_each_update_without_forward(monkeypatch, corruption):
     pytest.importorskip("sglang.srt.models.qwen4_exp", exc_type=ImportError)
     from sglang.srt.model_executor.model_runner_components.weight_updater import WeightUpdater
 
-    from relax.models.qwen4.verify_refit import model
+    from relax.backends.sglang.qwen4.verify_refit import model
 
     monkeypatch.setattr(model, "get_model", lambda: SimpleNamespace(quantization="fp8"))
     monkeypatch.setattr(model.BaseQwen4, "load_weights", lambda _, weights: list(weights))
