@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from copy import deepcopy
-from typing import Any, Mapping, Optional
+from typing import Any, Optional
 
 
 PROTOCOL = "sensenova_i2i_flow_v1"
