@@ -2,7 +2,7 @@
 
 """CPU regressions for native GDN and the upgraded GPT MTP boundary.
 
-GPT cases exercise the installed Megatron Core ``GPTModel`` implementation.
+Both cases exercise the installed Megatron Core implementations.
 """
 
 from __future__ import annotations
@@ -18,38 +18,13 @@ from megatron.core.transformer import transformer_config as transformer_config_m
 from relax.backends.megatron.model import _patch_gdn_for_dynamic_cp
 
 
-@pytest.fixture
-def gdn_types(monkeypatch):
-    calls = []
-
-    class GatedDeltaNet:
-        def forward(self, hidden, attention_mask, inference_context, packed_seq_params, *args, **kwargs):
-            calls.append((self.cp_size, self.pg_collection.cp))
-            if kwargs.get("fail"):
-                raise RuntimeError("forward failure")
-            return hidden
-
-    class TransformerConfig:
-        def __post_init__(self):
-            calls.append((self.linear_num_key_heads, self.linear_num_value_heads))
-            divisor = self.tensor_model_parallel_size * self.context_parallel_size
-            assert self.linear_num_key_heads % divisor == 0
-            assert self.linear_num_value_heads % divisor == 0
-            if getattr(self, "fail", False):
-                raise RuntimeError("validation failure")
-
-    monkeypatch.setattr(gated_delta_net_module, "GatedDeltaNet", GatedDeltaNet)
-    monkeypatch.setattr(transformer_config_module, "TransformerConfig", TransformerConfig)
-    return GatedDeltaNet, TransformerConfig, calls, _patch_gdn_for_dynamic_cp
-
-
 @pytest.mark.parametrize("mode", ["headwise", "chunkwise"])
-def test_megatron_upgrade_native_gdn_preserves_config_and_forward(gdn_types, mode):
-    gdn, config, _, patch_gdn = gdn_types
-    gdn._prepare_input_for_gated_delta_rule = lambda self: None
+def test_megatron_upgrade_native_gdn_preserves_config_and_forward(mode):
+    gdn = gated_delta_net_module.GatedDeltaNet
+    config = transformer_config_module.TransformerConfig
     original_forward, original_post_init = gdn.forward, config.__post_init__
 
-    patch_gdn(mode)
+    _patch_gdn_for_dynamic_cp(mode)
 
     assert gdn.forward is original_forward
     assert config.__post_init__ is original_post_init
