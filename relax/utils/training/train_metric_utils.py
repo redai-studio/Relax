@@ -68,6 +68,7 @@ def log_perf_data_raw(
                 # Freeze regexes match one backend's parameter names; the
                 # estimator audits them against that backend's spellings only.
                 train_backend=getattr(args, "train_backend", None),
+                megatron_to_hf_mode=getattr(args, "megatron_to_hf_mode", None),
                 freeze_vision_model=args.freeze_vision_model,
                 freeze_vision_projection=args.freeze_vision_projection,
                 freeze_language_model=args.freeze_language_model,

@@ -192,7 +192,6 @@ def build_named_prompt_data_configs(
     values: Any, *, flag_name: str = "--eval-prompt-data"
 ) -> list[NamedPromptDataConfig]:
     """Normalize Relax prompt-data CLI values into name/path pairs."""
-
     if not values:
         return []
     items = list(values) if isinstance(values, (list, tuple)) else [values]

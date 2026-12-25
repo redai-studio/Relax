@@ -32,7 +32,7 @@ class RankTopology:
     cp: int = 1
 
     @classmethod
-    def from_rank_dict(cls, rank: Mapping[str, int]) -> "RankTopology":
+    def from_rank_dict(cls, rank: Mapping[str, int]) -> RankTopology:
         return cls(
             dp=int(rank.get("dp", 1)),
             tp=int(rank.get("tp", 1)),
@@ -69,7 +69,7 @@ class ShardSpec:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "ShardSpec":
+    def from_dict(cls, data: Mapping[str, Any]) -> ShardSpec:
         offsets = data.get("offsets")
         return cls(
             rank=int(data["rank"]),
@@ -97,7 +97,7 @@ class TensorLayout:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "TensorLayout":
+    def from_dict(cls, data: Mapping[str, Any]) -> TensorLayout:
         return cls(
             name=str(data["name"]),
             dims=tuple(int(v) for v in data["dims"]),

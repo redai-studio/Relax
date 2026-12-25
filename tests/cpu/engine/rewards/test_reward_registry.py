@@ -5,10 +5,10 @@
 """Pure-CPU tests for the reward registry and rm_type resolver.
 
 Loads relax/engine/rewards/registry.py standalone (spec_from_file_location, the
-same fallback pattern test_reward_worker.py uses for openr1mm.py) so the tests
-run without ray / torch / math_verify. Built-in dotted-path specs are checked
-for presence only and never resolved here: resolving them would import the
-heavy rewards package. Run with: pytest
+same pattern test_math_dapo_utils.py and test_openr1mm.py use) so the tests run
+without ray / torch / math_verify. Built-in dotted-path specs are checked for
+presence only and never resolved here: resolving them would import the heavy
+rewards package. Run with: pytest
 tests/cpu/engine/rewards/test_reward_registry.py -v
 """
 

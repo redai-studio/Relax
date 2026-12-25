@@ -12,7 +12,7 @@ import re
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional
 
 from relax.utils.logging_utils import get_logger
 
@@ -89,7 +89,7 @@ class EngineMetrics:
     num_decode_prealloc_queue_reqs: int = 0
     num_decode_transfer_queue_reqs: int = 0
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for serialization."""
         return {
             "engine_url": self.engine_url,
@@ -161,7 +161,7 @@ class AggregatedMetrics:
     coverage: float = 1.0
     timestamp: float = field(default_factory=time.time)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for serialization."""
         return {
             "num_engines": self.num_engines,
@@ -182,7 +182,7 @@ class AggregatedMetrics:
         }
 
 
-def parse_prometheus_metrics(text: str) -> Dict[str, float]:
+def parse_prometheus_metrics(text: str) -> dict[str, float]:
     """Parse Prometheus text format into a metric dictionary.
 
     This function parses the Prometheus exposition format and extracts
@@ -200,9 +200,9 @@ def parse_prometheus_metrics(text: str) -> Dict[str, float]:
         Dictionary mapping metric keys to aggregated values. Bucket keys carry
         the ``le`` label (``name{le="..."}``); all other keys are the bare name.
     """
-    metrics: Dict[str, float] = {}
+    metrics: dict[str, float] = {}
     # Track metrics that appear multiple times (different labels)
-    metric_counts: Dict[str, int] = {}
+    metric_counts: dict[str, int] = {}
 
     for line in text.strip().split("\n"):
         line = line.strip()
@@ -246,7 +246,7 @@ def parse_prometheus_metrics(text: str) -> Dict[str, float]:
 
 
 def extract_histogram_quantile(
-    metrics: Dict[str, float],
+    metrics: dict[str, float],
     metric_name: str,
     quantile: float,
     count_key: str,
@@ -273,7 +273,7 @@ def extract_histogram_quantile(
     if total_count == 0:
         return HistogramQuantile(0.0, False)
 
-    finite_buckets: List[tuple] = []
+    finite_buckets: list[tuple] = []
     bucket_prefix = f"{metric_name}_bucket"
     le_pattern = re.compile(r'le="([^"]+)"')
 
@@ -486,8 +486,8 @@ class MetricsCollector:
 
     async def collect_all(
         self,
-        engines: List[Dict[str, str]],
-    ) -> Dict[str, EngineMetrics]:
+        engines: list[dict[str, str]],
+    ) -> dict[str, EngineMetrics]:
         """Collect metrics from all engines concurrently.
 
         Args:
@@ -507,7 +507,7 @@ class MetricsCollector:
 
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
-        metrics_dict: Dict[str, EngineMetrics] = {}
+        metrics_dict: dict[str, EngineMetrics] = {}
         for engine, result in zip(engines, results):
             if isinstance(result, BaseException):
                 logger.warning(f"Exception collecting from {engine['id']}: {result}")
@@ -516,7 +516,7 @@ class MetricsCollector:
 
         return metrics_dict
 
-    def add_snapshot(self, snapshot: Dict[str, EngineMetrics], num_candidates: Optional[int] = None) -> None:
+    def add_snapshot(self, snapshot: dict[str, EngineMetrics], num_candidates: Optional[int] = None) -> None:
         """Add a metrics snapshot to history.
 
         Args:
@@ -608,7 +608,7 @@ class MetricsCollector:
             timestamp=time.time(),
         )
 
-    def get_history(self) -> List[Dict[str, Any]]:
+    def get_history(self) -> list[dict[str, Any]]:
         """Get the metrics history for debugging/observability.
 
         Returns:
@@ -623,7 +623,7 @@ class MetricsCollector:
     def get_condition_duration(
         self,
         condition_name: str,
-        check_fn: Callable[[Dict[str, EngineMetrics]], bool],
+        check_fn: Callable[[dict[str, EngineMetrics]], bool],
     ) -> float:
         """Check how long a condition has been continuously true.
 
