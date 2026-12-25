@@ -168,6 +168,7 @@ async def test_advantages_reports_worker_failure_before_recovery(monkeypatch, fa
 
 def controller_fixture(monkeypatch):
     controller_mod = _load_controller_module(monkeypatch)
+    monkeypatch.setattr(controller_mod, "run", asyncio.run)
     ctrl = object.__new__(controller_mod.Controller)
     ctrl._fault_events = None
     ctrl._fault_recovery = None

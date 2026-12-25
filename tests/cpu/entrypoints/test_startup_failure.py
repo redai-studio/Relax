@@ -660,6 +660,7 @@ def test_controller_partial_startup_cleans_teacher_and_routers(monkeypatch, mode
         sys.modules, "relax.distributed.ray.rollout", SimpleNamespace(stop_launched_routers=stop_routers)
     )
     stop_teacher = Mock()
+    monkeypatch.setattr(controller_mod, "run", asyncio.run)
     monkeypatch.setattr(controller_mod, "logger", Mock())
     monkeypatch.setattr(
         controller_mod, "require_control_plane_resource", Mock(side_effect=ValueError("startup failed"))
@@ -733,6 +734,7 @@ def test_controller_shutdown_cleans_routers_in_both_processes(monkeypatch, manag
         _stop_heartbeat_thread=Mock(),
     )
     ray_get = Mock(side_effect=RuntimeError("Manager unavailable") if manager_fails else None)
+    monkeypatch.setattr(controller_mod, "run", asyncio.run)
     monkeypatch.setattr(controller_mod, "logger", Mock())
     monkeypatch.setattr(controller_mod, "ray", SimpleNamespace(get=ray_get))
     monkeypatch.setattr(controller_mod, "shutdown_managed_opd_teacher", Mock())
