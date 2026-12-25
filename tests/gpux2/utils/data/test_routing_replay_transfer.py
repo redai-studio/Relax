@@ -1,12 +1,6 @@
-"""Routing replay transfer through the streaming dataloader.
-
-Run the NCCL cases explicitly on two otherwise available GPUs with
-``RELAX_ROUTING_REPLAY_GPU_TEST=1 pytest -q tests/gpux2/utils/data/test_routing_replay_transfer.py``.
-"""
+"""Routing replay transfer through the streaming dataloader."""
 
 import gc
-import os
-from argparse import Namespace
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,9 +10,10 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from tests.utils.data.test_routing_replay_transfer import _check_postprocess_keeps_full_batch_on_cpu
+
 
 _CHUNK_BYTES = 64 * 1024 * 1024
-_GPU_TESTS = os.environ.get("RELAX_ROUTING_REPLAY_GPU_TEST") == "1"
 
 
 class _ParallelGroups:
@@ -202,7 +197,6 @@ def test_routing_replay_cp_pp_tp_broadcast_is_chunked_and_cpu_resident(tmp_path:
     mp.spawn(_transfer_worker, args=(str(tmp_path / "gloo_init"), (2, 2, 2), "gloo"), nprocs=8, join=True)
 
 
-@pytest.mark.skipif(not _GPU_TESTS, reason="set RELAX_ROUTING_REPLAY_GPU_TEST=1 on two available GPUs")
 def test_routing_replay_nccl_staging_peak_is_independent_of_batch_size(tmp_path: Path) -> None:
     if not dist.is_nccl_available() or torch.cuda.device_count() < 2:
         pytest.skip("NCCL and two available GPUs are required")
@@ -230,43 +224,5 @@ def test_routing_replay_single_rank_preserves_ragged_offsets_without_collectives
     assert torch.equal(actual_offsets, offsets.to(torch.int64))
 
 
-@pytest.mark.parametrize(
-    "use_gpu", [False, pytest.param(True, marks=pytest.mark.skipif(not _GPU_TESTS, reason="GPU opt-in"))]
-)
-def test_routing_replay_postprocess_keeps_full_batch_on_cpu(monkeypatch, use_gpu: bool) -> None:
-    if use_gpu and not torch.cuda.is_available():
-        pytest.skip("CUDA is required")
-    device = torch.device("cuda", 0) if use_gpu else torch.device("cpu")
-    from relax.backends.megatron import cp_utils
-    from relax.utils.data import stream_dataloader
-
-    monkeypatch.setattr(cp_utils, "maybe_padded_total_lengths", lambda *args, **kwargs: None)
-    monkeypatch.setattr(cp_utils, "slice_log_prob_with_cp", lambda values, *args, **kwargs: values)
-    monkeypatch.setattr(stream_dataloader.device_utils, "make_current_torch_device", lambda: device)
-    monkeypatch.setattr(stream_dataloader, "_add_sft_token_lengths", lambda *args: None)
-    monkeypatch.setattr(stream_dataloader, "iter_opd_cp_float_fields", lambda: ())
-    post_process = stream_dataloader.post_process_rollout_data
-    routes = [torch.tensor([[4, 1], [2, 9]], dtype=torch.int64), torch.tensor([[3, 7]], dtype=torch.int64)]
-    data = {
-        "tokens": [[1, 2, 3], [4, 5]],
-        "loss_masks": [[0, 1, 1], [0, 1]],
-        "total_lengths": [3, 2],
-        "response_lengths": [2, 1],
-        "rollout_routed_experts": routes,
-    }
-    args = Namespace(
-        qkv_format="thd",
-        use_opd=False,
-        optimize_routing_replay=True,
-        train_backend="megatron",
-        use_rollout_indexer_replay=False,
-        opd_fkl_entropy_gate=False,
-    )
-
-    post_process(args, data)
-
-    assert all(value.device == device for value in data["tokens"])
-    for actual, expected in zip(data["rollout_routed_experts"], routes, strict=True):
-        assert actual.device.type == "cpu"
-        assert actual.dtype == torch.int32
-        assert torch.equal(actual, expected.to(torch.int32))
+def test_routing_replay_postprocess_keeps_full_batch_on_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    _check_postprocess_keeps_full_batch_on_cpu(monkeypatch, torch.device("cpu"))

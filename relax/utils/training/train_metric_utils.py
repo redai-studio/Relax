@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from argparse import Namespace
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
@@ -14,6 +13,8 @@ from relax.utils.timer import Timer
 
 
 if TYPE_CHECKING:
+    from argparse import Namespace
+
     from relax.utils.training.flops_counter import FlopsCounter
 
 
@@ -102,7 +103,7 @@ def log_perf_data_raw(
                 estimate_kwargs.update(dict(resolved_mtp_state))
             estimate_kwargs.update(head_projection_tokens or {})
             estimated_tflops, peak_tflops = flops_counter.estimate(**estimate_kwargs)
-        except Exception as e:  # noqa: BLE001 - perf metrics are advisory
+        except Exception as e:  # perf metrics are advisory
             logger.warning(
                 f"perf {rollout_id}: FLOPS/MFU estimation failed ({type(e).__name__}: {e}); skipping tflops/mfu"
             )

@@ -8,9 +8,8 @@ from __future__ import annotations
 import pickle
 from argparse import Namespace
 from copy import deepcopy
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -29,6 +28,10 @@ from relax.models.deepseekv41.configuration import (  # noqa: E402
 from relax.models.deepseekv41.execution_config import validate_execution_config  # noqa: E402
 from relax.models.deepseekv41.provider import DeepSeekV41ModelProvider  # noqa: E402
 from relax.utils.misc import resolve_is_vl_model  # noqa: E402
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 @pytest.fixture

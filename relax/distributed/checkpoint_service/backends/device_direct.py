@@ -1564,7 +1564,7 @@ class DeviceDirectBackend(CommBackend):
                 # advance below never runs on a failed or skipped call.
                 if self._push_lora_adapter_distributed(first_sync=not self._lora_sync.adapter_loaded):
                     self.weight_version += 1
-            except Exception as e:  # noqa: BLE001 - shared with the other ranks below
+            except Exception as e:  # shared with the other ranks below
                 logger.exception("LoRA adapter push failed; keeping generation paused for shutdown")
                 push_error = e
 
