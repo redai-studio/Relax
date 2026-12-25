@@ -26,8 +26,9 @@ import multiprocessing
 import os
 import re
 from collections import defaultdict
+from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
-from typing import Any, Callable, Optional
+from typing import Any
 
 import numpy as np
 import tqdm
@@ -167,7 +168,7 @@ def collect_message_multimodal_data(prompt: str | list[Any]) -> dict[str, list[A
     return collected
 
 
-def parse_generalized_path(s: str) -> tuple[str, Optional[slice]]:
+def parse_generalized_path(s: str) -> tuple[str, slice | None]:
     """Parse path with optional slice notation.
 
     Supports format like 'file.jsonl@[0:100]' to specify a subset of rows.
@@ -195,10 +196,10 @@ def parse_generalized_path(s: str) -> tuple[str, Optional[slice]]:
 def build_messages(
     data: dict,
     prompt_key: str,
-    system_prompt: Optional[str],
+    system_prompt: str | None,
     as_conversation: bool,
-    multimodal_keys: Optional[dict] = None,
-    custom_prompt_func: Optional[Callable[[Any, dict], Any]] = None,
+    multimodal_keys: dict | None = None,
+    custom_prompt_func: Callable[[Any, dict], Any] | None = None,
 ) -> Any:
     """Build message format from raw data.
 
@@ -351,18 +352,18 @@ def process_raw_sample(
     processor: Any,
     *,
     prompt_key: str = "text",
-    multimodal_keys: Optional[dict] = None,
-    label_key: Optional[str] = None,
-    tool_key: Optional[str] = None,
+    multimodal_keys: dict | None = None,
+    label_key: str | None = None,
+    tool_key: str | None = None,
     metadata_key: str = "metadata",
-    system_prompt: Optional[str] = None,
+    system_prompt: str | None = None,
     apply_chat_template: bool = False,
-    apply_chat_template_kwargs: Optional[dict] = None,
-    use_audio_in_video: Optional[bool] = False,
+    apply_chat_template_kwargs: dict | None = None,
+    use_audio_in_video: bool | None = False,
     multimodal_config: MultimodalConfig = None,
-    custom_prompt_func: Optional[Callable[[Any, dict], Any]] = None,
-    teacher_prompt_key: Optional[str] = None,
-    teacher_multimodal_keys: Optional[dict] = None,
+    custom_prompt_func: Callable[[Any, dict], Any] | None = None,
+    teacher_prompt_key: str | None = None,
+    teacher_multimodal_keys: dict | None = None,
 ) -> Sample:
     """Process a raw data dictionary into a Sample object.
 
@@ -539,7 +540,7 @@ def check_sample_length(
     processor: Any,
     max_length: int,
     *,
-    apply_chat_template_kwargs: Optional[dict] = None,
+    apply_chat_template_kwargs: dict | None = None,
 ) -> bool:
     """Check if a sample's prompt length is within the allowed limit.
 
@@ -615,7 +616,7 @@ _worker_apply_chat_template_kwargs = None
 def _init_check_length_worker(
     tokenizer: Any,
     processor: Any,
-    apply_chat_template_kwargs: Optional[dict],
+    apply_chat_template_kwargs: dict | None,
 ) -> None:
     """Initialize worker process with tokenizer and processor."""
     global _worker_tokenizer, _worker_processor
@@ -646,7 +647,7 @@ def filter_long_prompts(
     max_length: int,
     num_workers: int = 0,
     *,
-    apply_chat_template_kwargs: Optional[dict] = None,
+    apply_chat_template_kwargs: dict | None = None,
 ) -> list[Sample]:
     """Filter out samples that exceed the maximum length.
 
@@ -802,7 +803,7 @@ def _normalize_paths(path: Any) -> list[str]:
     return _as_list(path)
 
 
-def resolve_path_plan(path: Any) -> tuple[list[str], Optional[slice]]:
+def resolve_path_plan(path: Any) -> tuple[list[str], slice | None]:
     """Resolve a dataset path specification into physical file paths and an
     optional outer slice over the concatenated sample stream.
 
@@ -912,22 +913,22 @@ class BaseDataset(abc.ABC):
         self,
         tokenizer: Any,
         processor: Any,
-        max_length: Optional[int],
+        max_length: int | None,
         *,
         prompt_key: str = "text",
-        multimodal_keys: Optional[dict] = None,
-        label_key: Optional[str] = None,
-        tool_key: Optional[str] = None,
+        multimodal_keys: dict | None = None,
+        label_key: str | None = None,
+        tool_key: str | None = None,
         metadata_key: str = "metadata",
-        system_prompt: Optional[str] = None,
+        system_prompt: str | None = None,
         seed: int = 42,
         apply_chat_template: bool = False,
-        apply_chat_template_kwargs: Optional[dict] = None,
+        apply_chat_template_kwargs: dict | None = None,
         use_audio_in_video: bool = False,
         multimodal_config: MultimodalConfig = None,
-        custom_prompt_func: Optional[Callable[[Any, dict], Any]] = None,
-        teacher_prompt_key: Optional[str] = None,
-        teacher_multimodal_keys: Optional[dict] = None,
+        custom_prompt_func: Callable[[Any, dict], Any] | None = None,
+        teacher_prompt_key: str | None = None,
+        teacher_multimodal_keys: dict | None = None,
     ):
         """Initialize base dataset configuration.
 

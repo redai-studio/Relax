@@ -11978,8 +11978,8 @@ index 2439a1d..d32d77e 100644
 -                )
 +                target = emb.weight.data[local_start : local_start + n_rows]
 +                source = loaded_weight[src_start : src_start + n_rows]
-+                if target.device.type == "cpu" and source.dtype == target.dtype:
-+                    # Blocking copy keeps the sender's IPC-buffer lifetime safe.
++                if source.dtype == target.dtype:
++                    # Blocking copy directly into CPU or GPU target without an extra full-shard temporary.
 +                    target.copy_(source)
 +                else:
 +                    target.copy_(source.to(device=target.device, dtype=target.dtype))

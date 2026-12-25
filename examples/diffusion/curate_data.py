@@ -27,7 +27,8 @@ import argparse
 import hashlib
 import json
 import os
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 
 __all__ = [

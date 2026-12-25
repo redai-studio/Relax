@@ -63,7 +63,6 @@ export ASCEND_USE_FIA=1
 export GDN_ATTN_BACKEND_TRITON=0
 export STREAMS_PER_DEVICE=32
 export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
-export SGLANG_PREFILL_DELAYER_MAX_DELAY_PASSES=30
 export TASK_QUEUE_ENABLE=1
 export SGLANG_NPU_GDN_UPDATE_FUSED=1
 export SGLANG_NPU_TP_ASCENDC_FUSION=1
@@ -149,11 +148,11 @@ SGLANG_ARGS=(
   --sglang-disable-radix-cache
   --sglang-chunked-prefill-size 8192
   --sglang-max-prefill-tokens 8192
-  --sglang-enable-dp-attention
-  --sglang-enable-dp-lm-head
   --sglang-attention-backend ascend
   --sglang-pp-size 1
   --sglang-dp-size 1
+  --sglang-attn-dp-size 1
+  --sglang-prefill-delayer-max-delay-passes 30
   --sglang-ep-size 1
   --sglang-max-mamba-cache-size 192
   --sglang-router-policy round_robin
@@ -194,7 +193,7 @@ extra_env=(
     MULTI_STREAM_MEMORY_REUSE RELAX_ROLLOUT_EXTRA_ENV_VARS SGLANG_ENABLE_OVERLAP_PLAN_STREAM
     SGLANG_GMM2_TRITON SGLANG_MOE_FRONT_FUSION SGLANG_NPU_ASYNC_EXPONENTIAL SGLANG_NPU_EXP_RACE_TRITON
     SGLANG_NPU_FULL_ATTN_FUSION SGLANG_NPU_GDN_RECURRENT_ASCENDC SGLANG_NPU_GDN_UPDATE_FUSED
-    SGLANG_NPU_TP_ASCENDC_FUSION SGLANG_NPU_USE_MULTI_STREAM SGLANG_PREFILL_DELAYER_MAX_DELAY_PASSES
+    SGLANG_NPU_TP_ASCENDC_FUSION SGLANG_NPU_USE_MULTI_STREAM
     STREAMS_PER_DEVICE TASK_QUEUE_ENABLE TORCH_HCCL_ZERO_COPY
 )
 submit_910c_job "$mode" "http://${HOST_IP:-127.0.0.1}:8265" extra_env "${TRAIN_ARGS[@]}"

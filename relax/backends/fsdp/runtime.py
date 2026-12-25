@@ -10,7 +10,8 @@ sidecar write order (5.3).
 from __future__ import annotations
 
 import os
-from typing import Iterable, Optional
+from collections.abc import Iterable
+from typing import Optional
 
 import torch
 

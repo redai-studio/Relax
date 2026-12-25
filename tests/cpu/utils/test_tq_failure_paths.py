@@ -209,7 +209,7 @@ class _HandshakeHarness:
         self.strategies: list[Any] = []
 
         class Task:
-            def options(task_self, **options: Any) -> "Task":
+            def options(task_self, **options: Any) -> Task:
                 self.strategies.append(options["scheduling_strategy"])
                 return task_self
 
@@ -280,7 +280,7 @@ def test_handshake_scheduling_failure_cancels_submitted_workers(monkeypatch: pyt
     class Task:
         calls = 0
 
-        def options(self, **_kwargs: Any) -> "Task":
+        def options(self, **_kwargs: Any) -> Task:
             return self
 
         def remote(self, *_args: Any) -> object:

@@ -39,9 +39,10 @@ import signal
 import tempfile
 import threading
 import uuid
+from collections.abc import Mapping
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from relax.utils.logging_utils import get_logger
 

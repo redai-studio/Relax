@@ -193,7 +193,7 @@ def test_fault_source_snapshot_is_bounded_and_never_restores_cleared_roles():
     assert len(source.faults) == len(source.snapshot(roles)["faults"]) == 9
     source.error("unsupported", "reported_error")
     assert len(source.faults) == 9
-    original_roles = roles + ["unsupported"]
+    original_roles = [*roles, "unsupported"]
     snapshot = source.snapshot(original_roles)
     assert snapshot["roles"] is original_roles and len(snapshot["faults"]) <= 9
     assert snapshot["observation_error"]

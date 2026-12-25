@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-import torch
+from typing import TYPE_CHECKING
+
 from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
 from megatron.bridge.models.conversion.param_mapping import AutoMapping, GatedMLPMapping, ReplicatedMapping
@@ -13,6 +14,10 @@ from megatron.bridge.models.mimo_v2_flash.mimo_v2_flash_bridge import MiMoV2Flas
 from megatron.core.models.gpt.gpt_model import GPTModel
 
 from .provider import MiMoV2ModelProvider
+
+
+if TYPE_CHECKING:
+    import torch
 
 
 class MiMoV2QKVMapping(MiMoV2FlashQKVMapping):
