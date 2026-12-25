@@ -173,7 +173,7 @@ def _format_table(report: WindowReport) -> str:
         cells = []
         for column in _TABLE_COLUMNS:
             value = row[column]
-            cells.append(f"{value:>11.1f}" if isinstance(value, float) else f"{str(value):>11}")
+            cells.append(f"{value:>11.1f}" if isinstance(value, float) else f"{value!s:>11}")
         lines.append(" | ".join(cells) + f" | {row['reason']} | {row.get('uncertain', '')}")
     return "\n".join(lines)
 

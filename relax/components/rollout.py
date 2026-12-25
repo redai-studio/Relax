@@ -535,7 +535,7 @@ class Rollout(Base):
                         span.mark_error(e)
                         if isinstance(e, EvalJudgeError) and getattr(self.config, "inference_recovery", False):
                             raise
-                        error_msg = f"Rollout generation failed at step {local_step}: {type(e).__name__}: {str(e)}"
+                        error_msg = f"Rollout generation failed at step {local_step}: {type(e).__name__}: {e!s}"
                         self._logger.exception(error_msg)
                         self._recovery_gate.fail(e)
                         self.healthy.report_error.remote("rollout", error_msg)
@@ -627,7 +627,7 @@ class Rollout(Base):
         except Exception as e:
             if isinstance(e, EvalJudgeError) and getattr(self.config, "inference_recovery", False):
                 raise
-            error_msg = f"Rollout failed at step {self.step}: {type(e).__name__}: {str(e)}"
+            error_msg = f"Rollout failed at step {self.step}: {type(e).__name__}: {e!s}"
             self._logger.exception(error_msg)
             self._recovery_gate.fail(e)
             self.healthy.report_error.remote("rollout", error_msg)
@@ -693,7 +693,7 @@ class Rollout(Base):
                     self._scheduled_eval.set()
             return {"status": "ok", "rollout_id": train_step}
         except Exception as e:
-            error_msg = f"Evaluation failed for train_step {train_step}: {type(e).__name__}: {str(e)}"
+            error_msg = f"Evaluation failed for train_step {train_step}: {type(e).__name__}: {e!s}"
             self._logger.exception(error_msg)
             self.healthy.report_error.remote("rollout", error_msg)
             if requires_eval_barrier(self.config):
