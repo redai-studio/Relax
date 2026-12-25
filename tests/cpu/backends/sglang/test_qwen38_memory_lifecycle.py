@@ -2,59 +2,37 @@
 
 """GPU-free execution of SGLang scheduler/weight-updater memory lifecycle methods.
 
-Generic lifecycle cases import the installed SGLang package directly (honoring
-``SGLANG_SOURCE_DIR`` when set so whole-file runs against a Turbo checkout stay
-consistent in ``sys.modules``). Turbo NPU communication sleep-backend cases
-require ``SGLANG_SOURCE_DIR`` pointing at a patched Turbo checkout. Only
-hardware and collective boundaries are substituted in the single-process cases.
+Imports the installed scheduler and manager directly; only hardware and
+collective boundaries are substituted in the single-process cases. Turbo NPU
+communication sleep-backend cases skip automatically unless the installed
+SGLang provides ``make_sleep_comm_backend``.
 """
 
-import os
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 
-def _import_sglang_weight_updater(monkeypatch, source: str | None):
-    if source:
-        monkeypatch.syspath_prepend(str(Path(source) / "python"))
-    from sglang.srt.managers import scheduler as scheduler_module
+@pytest.fixture
+def _manager_module():
     from sglang.srt.managers.scheduler_components import weight_updater as module
 
-    if source:
-        for imported in (module, scheduler_module):
-            assert (Path(source) / "python").resolve() in Path(imported.__file__).resolve().parents
     return module
 
 
 @pytest.fixture
-def _manager_module(monkeypatch):
-    # Honor SGLANG_SOURCE_DIR when set so running the whole file against a Turbo
-    # checkout does not cache the installed sglang in sys.modules before Turbo tests.
-    return _import_sglang_weight_updater(monkeypatch, os.environ.get("SGLANG_SOURCE_DIR"))
-
-
-@pytest.fixture
-def _turbo_manager_module(monkeypatch):
-    source = os.environ.get("SGLANG_SOURCE_DIR")
-    if not source:
-        pytest.skip("Set SGLANG_SOURCE_DIR to the patched SGLang checkout")
-    return _import_sglang_weight_updater(monkeypatch, source)
-
-
-@pytest.fixture
-def npu_comm_backend(_turbo_manager_module):
-    if not hasattr(_turbo_manager_module, "make_sleep_comm_backend"):
+def npu_comm_backend(_manager_module):
+    if not hasattr(_manager_module, "make_sleep_comm_backend"):
         pytest.skip("Requires the SGLang FSDP Turbo NPU communication sleep backend")
-    return _turbo_manager_module
+    return _manager_module
 
 
-def _build_lifecycle(monkeypatch, module):
+@pytest.fixture
+def lifecycle(monkeypatch, _manager_module):
     from sglang.srt.managers import scheduler as scheduler_module
     from sglang.srt.managers.scheduler import Scheduler
 
+    module = _manager_module
     npu_comm = hasattr(module, "make_sleep_comm_backend")
     tp_consensus = not npu_comm and not module.SchedulerWeightUpdaterManager.__dataclass_fields__["tp_cpu_group"].init
     events = []
@@ -130,16 +108,6 @@ def _build_lifecycle(monkeypatch, module):
     return SimpleNamespace(
         scheduler=scheduler, updater=updater, events=events, tp_consensus=tp_consensus, npu_comm=npu_comm, ranks=ranks
     )
-
-
-@pytest.fixture
-def lifecycle(monkeypatch, _manager_module):
-    return _build_lifecycle(monkeypatch, _manager_module)
-
-
-@pytest.fixture
-def turbo_lifecycle(monkeypatch, npu_comm_backend):
-    return _build_lifecycle(monkeypatch, npu_comm_backend)
 
 
 def test_qwen38_flush_skips_unmapped_kv_pools(lifecycle):
@@ -341,9 +309,7 @@ def test_qwen38_restore_failure_blocks_collective_rebuild(resume_lifecycle, loca
     assert "comm" in state.updater.offload_tags
 
 
-def test_partial_comm_release_retry_runs_backend_again(npu_comm_backend, turbo_lifecycle, monkeypatch):
-    lifecycle = turbo_lifecycle
-
+def test_partial_comm_release_retry_runs_backend_again(npu_comm_backend, lifecycle, monkeypatch):
     class Backend:
         tag = "comm"
         handles_cuda_graph = False
@@ -384,13 +350,11 @@ def test_partial_comm_release_retry_runs_backend_again(npu_comm_backend, turbo_l
     assert backend.calls == 2
 
 
-def _weights_failure_worker(rank, rendezvous, source, full):
+def _weights_failure_worker(rank, rendezvous, full):
     from datetime import timedelta
     from unittest.mock import patch
 
     import torch.distributed as dist
-
-    sys.path.insert(0, str(Path(source) / "python"))
     from sglang.srt.managers.io_struct import ResumeMemoryOccupationReqInput
     from sglang.srt.managers.scheduler_components import weight_updater as module
 
@@ -451,21 +415,16 @@ def _weights_failure_worker(rank, rendezvous, source, full):
 
 @pytest.mark.parametrize("full", [False, True], ids=["weights-only", "full-resume"])
 def test_weights_failure_returns_on_both_real_gloo_ranks(npu_comm_backend, tmp_path, full):
-    source = os.environ.get("SGLANG_SOURCE_DIR")
-    if not source:
-        pytest.skip("Set SGLANG_SOURCE_DIR to the patched SGLang checkout")
     import torch.multiprocessing as mp
 
-    mp.spawn(_weights_failure_worker, args=(str(tmp_path / "rendezvous"), source, full), nprocs=2, join=True)
+    mp.spawn(_weights_failure_worker, args=(str(tmp_path / "rendezvous"), full), nprocs=2, join=True)
 
 
-def _kv_retry_worker(rank, rendezvous, source, explicit):
+def _kv_retry_worker(rank, rendezvous, explicit):
     from datetime import timedelta
     from unittest.mock import patch
 
     import torch.distributed as dist
-
-    sys.path.insert(0, str(Path(source) / "python"))
     from sglang.srt.managers.io_struct import ResumeMemoryOccupationReqInput
     from sglang.srt.managers.scheduler_components import weight_updater as module
 
@@ -530,9 +489,6 @@ def _kv_retry_worker(rank, rendezvous, source, explicit):
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["tagless", "explicit-tags"])
 def test_production_manager_kv_retry_agrees_on_both_ranks(npu_comm_backend, tmp_path, explicit):
-    source = os.environ.get("SGLANG_SOURCE_DIR")
-    if not source:
-        pytest.skip("Set SGLANG_SOURCE_DIR to the patched SGLang checkout")
     import torch.multiprocessing as mp
 
-    mp.spawn(_kv_retry_worker, args=(str(tmp_path / "kv-retry"), source, explicit), nprocs=2, join=True)
+    mp.spawn(_kv_retry_worker, args=(str(tmp_path / "kv-retry"), explicit), nprocs=2, join=True)
