@@ -27,7 +27,7 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query
@@ -64,7 +64,7 @@ class LRUDataCache:
         self._lock = threading.RLock()
         self._stats = {"hits": 0, "misses": 0, "evictions": 0}
 
-    def _estimate_size(self, obj: Any, seen: Optional[set] = None) -> int:
+    def _estimate_size(self, obj: Any, seen: set | None = None) -> int:
         if seen is None:
             seen = set()
         obj_id = id(obj)
@@ -80,7 +80,7 @@ class LRUDataCache:
             size += len(obj)
         return size
 
-    def get(self, key: str) -> Optional[Any]:
+    def get(self, key: str) -> Any | None:
         with self._lock:
             if key in self._cache:
                 self._cache.move_to_end(key)

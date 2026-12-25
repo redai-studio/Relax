@@ -7,8 +7,9 @@ NFT re-noised states or re-evaluate old velocities after the first update.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any
 
 import torch
 
@@ -21,7 +22,7 @@ def art_update_windows(
     world_size: int = 1,
     seed: int = 42,
     rollout_id: int = 0,
-    order: Optional[Sequence[int]] = None,
+    order: Sequence[int] | None = None,
 ) -> tuple[tuple[tuple[int, ...], ...], ...]:
     """Plan [two updates][rank][global candidate row] on CPU.
 
@@ -105,7 +106,7 @@ def art_backward(
     guidance_magnitude: torch.Tensor,
     global_item_count: int,
     data_parallel_world_size: int = 1,
-    sample_valid_mask: Optional[torch.Tensor] = None,
+    sample_valid_mask: torch.Tensor | None = None,
     corrective_mask_enabled: bool = True,
 ) -> dict[str, torch.Tensor]:
     """Backward cached states, leaving optimizer boundaries to the caller.

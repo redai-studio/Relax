@@ -350,7 +350,7 @@ def _check_bf16_replicas(rank: int, layout: ExpertLayout) -> None:
         size=2,
         src_rank=rank,
     )
-    iterator._expert_buckets = [infos + [tower]]
+    iterator._expert_buckets = [[*infos, tower]]
     original = iterator._expert_buckets
     iterator._bf16_expert_buckets = [infos]
     iterator._bf16_expert_gathers = []

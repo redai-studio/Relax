@@ -30,7 +30,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from typing import Any, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Any
 
 
 def read_records(path: str) -> list[dict[str, Any]]:

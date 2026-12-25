@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import copy
 import json
@@ -14,6 +13,7 @@ import threading
 import time
 import weakref
 from argparse import Namespace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -118,42 +118,36 @@ def test_session_export_compacts_incrementally_before_publishing(observe, failur
 
 
 @pytest.mark.parametrize("cancelled", [False, True])
-def test_group_reward_observation_preserves_results_and_cancellation(args, cancelled):
-    from contextlib import nullcontext
+def test_group_reward_observation_preserves_results_and_cancellation(args, cancelled, monkeypatch):
+    from relax.agentic.pipeline import GroupExport, SampleExport, SessionExport
+    from relax.agentic.pipeline.reward import RewardDomain
+    from relax.engine import rewards
+    from relax.utils.types import Sample
 
-    path = Path(__file__).resolve().parents[3] / "relax/agentic/pipeline/reward.py"
-    tree = ast.parse(path.read_text())
-    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "RewardDomain")
-    cls.body = [node for node in cls.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "score_group"]
-    cls.bases, cls.decorator_list = [], []
+    args.group_rm = True
+    args.agentic_custom_advantage_path = None
+    domain = RewardDomain(args, rollout_mode="train", group_filter=None)
+    exports = tuple(SampleExport(name=None, sample=Sample(sample_export_id=i)) for i in (7, 8))
+    group = GroupExport(group_id="g", sessions=(SessionExport(exports=exports),))
 
     async def scenario():
         entered = asyncio.Event()
 
         async def score(rm_args, samples, *, evaluation):
             assert evaluation is False
+            assert [sample.sample_export_id for sample in samples] == [7, 8]
             entered.set()
             if cancelled:
                 await asyncio.Event().wait()
             return [1.0, 2.0]
 
-        scope = {
-            "time": time,
-            "nullcontext": nullcontext,
-            "batched_async_rm": score,
-            "mark_sample_agentic_event": lambda *args: None,
-        }
-        exec("from __future__ import annotations\n" + ast.unparse(cls), scope)
-        domain = scope["RewardDomain"]()
-        domain.args = args
-        domain._evaluation = False
-        group = NS(samples=[NS(sample_export_id=export_id, reward=None) for export_id in (7, 8)])
+        monkeypatch.setattr(rewards, "_get_reward_executor", lambda _: NS(execute_batch=score))
         recorder = StageRecorder(args)
         task = asyncio.create_task(
             domain.score_group(
                 group,
                 observe_reward=lambda samples: recorder.observe(
-                    samples, rollout_id=1, group_id="g", stage="reward", operation="rm"
+                    samples, rollout_id=1, group_id=group.group_id, stage="reward", operation="rm"
                 ),
             )
         )
@@ -176,6 +170,7 @@ def test_group_reward_observation_preserves_results_and_cancellation(args, cance
     ]
     ends = [row for row in rows if row["status"] != "start"]
     assert len(ends) == 2
+    assert {row["sample_export_id"] for row in ends} == {"7", "8"}
     assert {row["status"] for row in ends} == {"cancelled" if cancelled else "completed"}
 
 
@@ -756,22 +751,18 @@ def test_restarted_dp_generations_cannot_be_combined_into_commit():
 
 
 def test_actor_group_distributes_one_generation_without_changing_training_args():
-    from relax.utils.agentic_obs.config import train_generation_args
+    from relax.distributed.ray.actor_group import RayTrainGroup
 
-    path = Path(__file__).resolve().parents[3] / "relax/distributed/ray/actor_group.py"
-    tree = ast.parse(path.read_text())
-    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "RayTrainGroup")
-    method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "async_init")
-    scope = {"train_generation_args": train_generation_args}
-    exec(ast.unparse(method), scope)
     seen = []
 
-    def initialize(args, role, **kwargs):
+    def initialize(actor_id, args, role, **kwargs):
         seen.append(args)
         assert role == "actor" and kwargs == {"with_ref": True, "with_opd_teacher": False}
-        return len(seen)
+        return actor_id
 
-    group = NS(_actor_handlers=[NS(init=NS(remote=initialize)) for _ in range(2)])
+    # Skip GPU placement while exercising the real dispatch to two distinct actors.
+    group = object.__new__(RayTrainGroup)
+    group._actor_handlers = [NS(init=NS(remote=partial(initialize, actor_id))) for actor_id in (1, 2)]
     args = Namespace(
         dump_agentic_obs="output",
         dump_agentic_obs_media=False,
@@ -779,17 +770,22 @@ def test_actor_group_distributes_one_generation_without_changing_training_args()
         resource={"actor": [1, 2]},
     )
     original = copy.deepcopy(vars(args))
-    assert scope["async_init"](group, args, "actor", with_ref=True) == [1, 2]
+
+    assert group.async_init(args, "actor", with_ref=True) == [1, 2]
     assert seen[0] is seen[1] and seen[0] is not args
     generation = seen[0].agentic_obs_train_generation_id
     assert generation
     assert {key: value for key, value in vars(seen[0]).items() if key != "agentic_obs_train_generation_id"} == original
     assert vars(args) == original and group.args is args
-    scope["async_init"](group, args, "actor", with_ref=True)
-    assert seen[2].agentic_obs_train_generation_id != generation
+
+    assert group.async_init(args, "actor", with_ref=True) == [1, 2]
     assert seen[2] is seen[3]
+    next_generation = seen[2].agentic_obs_train_generation_id
+    assert next_generation and next_generation != generation
+    assert vars(args) == original
+
     args.dump_agentic_obs = None
-    scope["async_init"](group, args, "actor", with_ref=True)
+    assert group.async_init(args, "actor", with_ref=True) == [1, 2]
     assert seen[4] is seen[5] is args
 
 

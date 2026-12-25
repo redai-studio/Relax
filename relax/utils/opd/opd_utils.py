@@ -1429,11 +1429,10 @@ def apply_opd_to_advantages(
     token_selection = args.opd_token_selection
     is_topk = token_selection in ("student_topk", "teacher_topk", "union")
 
-    if bool(args.opd_fkl_entropy_gate):
+    is_eopd = bool(args.opd_fkl_entropy_gate)
+    if is_eopd:
         # EOPD: advantages always use the sampled-token reverse-KL signal; the
         # top-k tensors feed the entropy-gated forward-KL loss path instead.
-        # A custom YAML override can change the estimator after argument validation.
-        _validate_sampled_kl_type(kl_type, eopd=True)
         is_topk = False
     if is_topk:
         student_topk_lp_list = rollout_data.get("opd_topk_student_log_probs")
@@ -1480,6 +1479,7 @@ def apply_opd_to_advantages(
         return
 
     # sampled_token：1D teacher_log_probs + rollout_log_probs
+    _validate_sampled_kl_type(kl_type, eopd=is_eopd)
     student_log_probs = rollout_data.get("rollout_log_probs")
     teacher_log_probs = rollout_data.get("teacher_log_probs")
     if student_log_probs is None or teacher_log_probs is None:
@@ -1587,6 +1587,7 @@ def compute_policy_opd_loss(
     else:
         if "teacher_log_probs" not in batch or batch["teacher_log_probs"] is None:
             return None, {}
+        _validate_sampled_kl_type(opd_kl_type, eopd=False)
         teacher_log_probs_loss = (
             torch.cat(batch["teacher_log_probs"], dim=0).to(device=log_probs.device, dtype=log_probs.dtype).detach()
         )

@@ -18,7 +18,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from typing import Any, Iterable, Optional
+from collections.abc import Iterable
+from typing import Any, Optional
 
 
 __all__ = ["normalize_record", "write_jsonl", "CONVERTERS", "TASKS"]

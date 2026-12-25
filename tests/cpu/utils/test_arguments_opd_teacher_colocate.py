@@ -275,11 +275,14 @@ def test_opd_sampled_token_loss_is_accepted(arguments_module):
     arguments_module.relax_validate_args(args)
 
 
-def _opd_advantage_args(selection: str, kl_type: str, *, eopd: bool) -> SimpleNamespace:
+def _opd_kl_args(selection: str, kl_type: str, *, eopd: bool) -> SimpleNamespace:
     args = _opd_args()
     args.opd_token_selection = selection
     args.opd_log_prob_top_k = 2
     args.opd_kl_type = kl_type
+    args.opd_jsd_alpha = 0.5
+    args.opd_norm_mode = "norm"
+    args.opd_log_prob_min_clamp = None
     args.opd_loss_coef = 1.0 if eopd else 0.0
     args.opd_fkl_entropy_gate = eopd
     return args
@@ -290,7 +293,7 @@ def _opd_advantage_args(selection: str, kl_type: str, *, eopd: bool) -> SimpleNa
     [("teacher_topk", "forward_kl", True), ("union", "jsd", True), ("student_sampled", "jsd", False)],
 )
 def test_opd_rejects_distribution_kl_for_sampled_advantages(arguments_module, selection, kl_type, eopd):
-    args = _opd_advantage_args(selection, kl_type, eopd=eopd)
+    args = _opd_kl_args(selection, kl_type, eopd=eopd)
 
     with pytest.raises(ValueError, match="opd-kl-type"):
         arguments_module.relax_validate_args(args)
@@ -306,33 +309,75 @@ def test_opd_rejects_distribution_kl_for_sampled_advantages(arguments_module, se
     ],
 )
 def test_opd_accepts_kl_for_effective_advantage_path(arguments_module, selection, kl_type, eopd):
-    args = _opd_advantage_args(selection, kl_type, eopd=eopd)
+    args = _opd_kl_args(selection, kl_type, eopd=eopd)
 
     arguments_module.relax_validate_args(args)
 
 
-def test_eopd_rejects_jsd_override_before_updating_advantages(arguments_module, tmp_path):
+@pytest.mark.parametrize(
+    ("selection", "eopd", "override", "match"),
+    [
+        ("teacher_topk", True, "opd_kl_type: jsd", "opd-kl-type"),
+        ("student_sampled", False, "opd_kl_type: forward_kl", "opd-kl-type"),
+        ("union", False, "opd_fkl_entropy_gate: true", "requires both"),
+    ],
+)
+def test_opd_revalidates_yaml_overrides_at_startup(arguments_module, tmp_path, selection, eopd, override, match):
+    args = _opd_kl_args(selection, "reverse_kl", eopd=eopd)
+    if not eopd:
+        args.opd_kl_coef = 0.0
+        args.opd_loss_coef = 1.0
+    config = tmp_path / "override.yaml"
+    config.write_text(override + "\n")
+    args.custom_config_path = str(config)
+
+    with pytest.raises(ValueError, match=match):
+        arguments_module.relax_validate_args(args)
+
+
+@pytest.mark.parametrize(("selection", "eopd"), [("teacher_topk", True), ("student_sampled", False)])
+def test_opd_rejects_jsd_before_updating_sampled_advantages(selection, eopd):
     import torch
 
     from relax.utils.opd.opd_utils import apply_opd_to_advantages
 
-    args = _opd_advantage_args("teacher_topk", "reverse_kl", eopd=True)
-    args.opd_jsd_alpha = 0.5
-    args.opd_norm_mode = "norm"
-    args.opd_log_prob_min_clamp = None
-    config = tmp_path / "override.yaml"
-    config.write_text("opd_kl_type: jsd\n")
-    args.custom_config_path = str(config)
+    args = _opd_kl_args(selection, "jsd", eopd=eopd)
     data = {
         "rollout_log_probs": [torch.tensor([-1.0, -2.0])],
         "teacher_log_probs": [torch.tensor([-2.0, -1.0])],
     }
-    advantages = [torch.zeros(2)]
+    advantages = [torch.tensor([1.0, -1.0])]
+    original = advantages[0].clone()
 
     with pytest.raises(ValueError, match="opd-kl-type"):
-        arguments_module.relax_validate_args(args)
         apply_opd_to_advantages(args, data, advantages)
-    assert torch.equal(advantages[0], torch.zeros(2))
+    assert torch.equal(advantages[0], original)
+
+
+def test_opd_rejects_jsd_before_reducing_sampled_loss():
+    import torch
+
+    from relax.utils.opd.opd_utils import compute_policy_opd_loss
+
+    args = _opd_kl_args("student_sampled", "jsd", eopd=False)
+    args.opd_kl_coef = 0.0
+    args.opd_loss_coef = 1.0
+    log_probs = torch.tensor([-1.0, -2.0])
+    batch = {
+        "teacher_log_probs": [torch.tensor([-2.0, -1.0])],
+        "response_lengths": [2],
+        "loss_masks": [torch.ones(2)],
+    }
+
+    with pytest.raises(ValueError, match="opd-kl-type"):
+        compute_policy_opd_loss(
+            args=args,
+            batch=batch,
+            metric_reducer=torch.mean,
+            log_probs=log_probs,
+            old_log_probs=log_probs,
+            log_probs_and_entropy={},
+        )
 
 
 def test_managed_opd_teacher_colocate_preserves_rollout_resource_split(arguments_module):

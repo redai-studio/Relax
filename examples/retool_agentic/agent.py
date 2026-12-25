@@ -8,8 +8,9 @@ import math
 import os
 import time
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from examples.retool_agentic.protocol import (
     CHAT_TEMPLATE,

@@ -21,7 +21,6 @@ import sys
 import threading
 import traceback
 from pathlib import Path
-from typing import Optional
 
 
 _INDEX_KEY = "__IDX"
@@ -130,7 +129,8 @@ def _build_app(step_num: int, data: dict, file_idx_map: dict):
     from textual.widgets import Footer, Header, Input, Select, SelectionList, Static
 
     class _Highlighter(ReprHighlighter):
-        highlights = ReprHighlighter.highlights + [
+        highlights = [
+            *ReprHighlighter.highlights,
             r"(?P<tag_name>[][\<\>{}()\|（）【】\[\]=`])",
             r"\<\|(?P<tag_name>[\w\W]*?)\|\>",
         ]
@@ -141,7 +141,7 @@ def _build_app(step_num: int, data: dict, file_idx_map: dict):
         pad = total - len(word)
         return char * (pad // 2) + " " + word + " " + char * ((pad + 1) // 2)
 
-    def _highlight_kw(content: str, keyword: Optional[str]):
+    def _highlight_kw(content: str, keyword: str | None):
         if not keyword:
             return Text(content)
         text = Text()
@@ -311,7 +311,7 @@ def _build_app(step_num: int, data: dict, file_idx_map: dict):
             self.ds_index = ds_index
             self.ds_select.value = ds_index
 
-        async def update_content(self, search_keyword: Optional[str] = None) -> None:
+        async def update_content(self, search_keyword: str | None = None) -> None:
             try:
                 samples = self.data[self.selected_step_index].get("samples", [])
                 options = self.sample_select._options
