@@ -509,8 +509,12 @@ class RayAdmissionClient:
                 except asyncio.CancelledError:
                     continue
             raise
-        except Exception:
-            await asyncio.gather(self.handle.cancel.remote(ticket_id), return_exceptions=True)
+        except Exception as error:
+            # A cancelled Ray task either never started or already cleaned up its
+            # caller. Cancelling the whole ticket here would also cancel a retry.
+            cause = error.cause if isinstance(error, ray.exceptions.RayTaskError) else error
+            if not isinstance(cause, ray.exceptions.TaskCancelledError):
+                await asyncio.gather(self.handle.cancel.remote(ticket_id), return_exceptions=True)
             return _decision(
                 AdmissionAction.BYPASS,
                 AdmissionReason.DEGRADED,

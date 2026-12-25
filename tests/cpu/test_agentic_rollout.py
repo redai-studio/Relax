@@ -45,7 +45,11 @@ from relax.agentic.session.admission import (
     WorkerSnapshot,
     compute_reservation_tokens,
 )
-from relax.agentic.session.admission_coordinator import AdmissionCoordinator, _parse_engine_kv_gauges
+from relax.agentic.session.admission_coordinator import (
+    AdmissionCoordinator,
+    RayAdmissionClient,
+    _parse_engine_kv_gauges,
+)
 from relax.agentic.session.service import (
     AgenticChatRequestError,
     AgenticSessionShard,
@@ -1812,6 +1816,7 @@ def test_budget_state_usage_window_tracks_peak_and_resets() -> None:
 def _admission_coordinator(*, max_wait_s: float = 30.0, capacity: int = 100):
     coordinator_cls = AdmissionCoordinator.__ray_metadata__.modified_class
     coordinator = object.__new__(coordinator_cls)
+    coordinator._program_admission = True
     coordinator._max_wait_s = max_wait_s
     coordinator._state = BudgetState(headroom=1.0, pressure_threshold=1.0, staleness_s=100.0)
     coordinator._state.reconcile([WorkerSnapshot("engine-0", capacity, 0.0)], now=time.monotonic())
@@ -1893,7 +1898,6 @@ sglang:token_usage{engine_type="decode",dp_rank="2",tp_rank="4"} 1
 
 async def test_admission_waits_for_router_before_starting_polling() -> None:
     _, coordinator = _admission_coordinator()
-    coordinator._program_admission = True
     coordinator._router_ip = None
     coordinator._router_port = 3000
     coordinator._poll_task = None
@@ -2057,11 +2061,34 @@ async def test_admission_cancelled_rpc_does_not_strand_capacity(cancel_before_gr
         decision = await asyncio.wait_for(successor, 1)
         assert decision["action"] == AdmissionAction.ADMIT.value
         await coordinator.release(decision["lease_id"])
-        assert coordinator._state.reserved == 0
+        assert (await coordinator.metrics())["budget/reserved"] == 0
     finally:
         for task in (abandoned, successor):
             task.cancel()
         await asyncio.gather(abandoned, successor, return_exceptions=True)
+
+
+async def test_admission_cancelling_queued_head_unblocks_smaller_request() -> None:
+    _, coordinator = _admission_coordinator()
+    owner = await coordinator.acquire({"ticket_id": "owner", "reservation_tokens": 60})
+    head = asyncio.create_task(coordinator.acquire({"ticket_id": "head", "reservation_tokens": 100}))
+    small = asyncio.create_task(coordinator.acquire({"ticket_id": "small", "reservation_tokens": 40}))
+    try:
+        await _wait_until(lambda: len(coordinator._waiters) == 2)
+        head.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await head
+        # Only the 40 unreserved tokens are available until the owner releases.
+        decision = await asyncio.wait_for(small, timeout=1)
+        assert decision["action"] == AdmissionAction.ADMIT.value
+        assert (await coordinator.metrics())["budget/reserved"] == 100
+        await coordinator.release(decision["lease_id"])
+    finally:
+        head.cancel()
+        small.cancel()
+        await asyncio.gather(head, small, return_exceptions=True)
+        await coordinator.release(owner["lease_id"])
+    assert (await coordinator.metrics())["budget/reserved"] == 0
 
 
 async def test_admission_cancelled_rpc_preserves_live_retry() -> None:
@@ -2077,9 +2104,9 @@ async def test_admission_cancelled_rpc_preserves_live_retry() -> None:
     await coordinator.release(owner["lease_id"])
     decision = await asyncio.wait_for(retry, 1)
     assert decision["action"] == AdmissionAction.ADMIT.value
-    assert coordinator._state.reserved == 100
+    assert (await coordinator.metrics())["budget/reserved"] == 100
     await coordinator.release(decision["lease_id"])
-    assert coordinator._state.reserved == 0
+    assert (await coordinator.metrics())["budget/reserved"] == 0
 
 
 async def test_admission_retry_collects_grant_before_cancelled_rpc_resumes() -> None:
@@ -2093,9 +2120,9 @@ async def test_admission_retry_collects_grant_before_cancelled_rpc_resumes() -> 
     original.cancel()
     with pytest.raises(asyncio.CancelledError):
         await original
-    assert coordinator._state.reserved == 100
+    assert (await coordinator.metrics())["budget/reserved"] == 100
     await coordinator.release(decision["lease_id"])
-    assert coordinator._state.reserved == 0
+    assert (await coordinator.metrics())["budget/reserved"] == 0
 
 
 async def test_admission_cancelled_ticket_rejoins_at_tail_on_retry() -> None:
@@ -2116,7 +2143,7 @@ async def test_admission_cancelled_ticket_rejoins_at_tail_on_retry() -> None:
         for task in (head, other, retry):
             decision = await asyncio.wait_for(task, timeout=1)
             await coordinator.release(decision["lease_id"])
-        assert coordinator._state.reserved == 0
+        assert (await coordinator.metrics())["budget/reserved"] == 0
     finally:
         for task in (head, other, retry):
             task.cancel()
@@ -2139,7 +2166,7 @@ async def test_admission_coordinator_cancellation_removes_waiter_or_granted_leas
     await coordinator_cls.acquire(coordinator, {"ticket_id": "granted", "reservation_tokens": 100})
     await coordinator_cls.cancel(coordinator, "granted")
     assert coordinator._state.lease_for_ticket("granted") is None
-    assert coordinator._state.reserved == 0
+    assert (await coordinator.metrics())["budget/reserved"] == 0
 
     await coordinator_cls.cancel(coordinator, "cancelled-before-acquire")
     cancelled_before_acquire = await coordinator_cls.acquire(
@@ -2154,6 +2181,45 @@ def _ray_task_cancellation(*, wrapped: bool) -> BaseException:
     if not wrapped:
         return cancellation
     return service_mod.ray.exceptions.RayTaskError("acquire", "traceback", cancellation)
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "wrapped"])
+@pytest.mark.parametrize("concurrent", [False, True], ids=["later", "in_flight"])
+async def test_admission_client_remote_cancellation_preserves_retry(wrapped: bool, concurrent: bool) -> None:
+    _, coordinator = _admission_coordinator()
+    owner = await coordinator.acquire({"ticket_id": "owner", "reservation_tokens": 100})
+    request = {"ticket_id": "reused", "reservation_tokens": 100}
+    retry = asyncio.create_task(coordinator.acquire(request)) if concurrent else None
+    if retry is not None:
+        await _wait_until(lambda: "reused" in coordinator._waiters)
+
+    # Ray reports a cancelled RPC after the coordinator has cleaned up that caller.
+    handle = SimpleNamespace(
+        acquire=SimpleNamespace(remote=AsyncMock(side_effect=_ray_task_cancellation(wrapped=wrapped))),
+        cancel=SimpleNamespace(remote=coordinator.cancel),
+    )
+    result = await RayAdmissionClient(handle).acquire(request)
+    assert result["reason"] == AdmissionReason.DEGRADED.value
+    await coordinator.release(owner["lease_id"])
+    decision = await asyncio.wait_for(retry if retry is not None else coordinator.acquire(request), timeout=1)
+    assert decision["action"] == AdmissionAction.ADMIT.value
+    assert (await coordinator.metrics())["budget/reserved"] == 100
+    await coordinator.release(decision["lease_id"])
+
+
+async def test_admission_client_cleans_up_after_losing_grant_reply() -> None:
+    _, coordinator = _admission_coordinator()
+
+    async def lose_reply(request):
+        await coordinator.acquire(request)
+        raise ConnectionError("lost grant reply")
+
+    handle = SimpleNamespace(
+        acquire=SimpleNamespace(remote=lose_reply), cancel=SimpleNamespace(remote=coordinator.cancel)
+    )
+    result = await RayAdmissionClient(handle).acquire({"ticket_id": "lost", "reservation_tokens": 100})
+    assert result["reason"] == AdmissionReason.DEGRADED.value
+    assert (await coordinator.metrics())["budget/reserved"] == 0
 
 
 async def test_request_permit_active_cancel_releases_without_tombstone() -> None:
