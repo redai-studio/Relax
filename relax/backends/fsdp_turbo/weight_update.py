@@ -44,13 +44,12 @@ import time
 from argparse import Namespace
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import ray
 import torch
 import torch.distributed as dist
 from ray import ObjectRef
-from ray.actor import ActorHandle
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.placement_types import Replicate, Shard
 
@@ -61,6 +60,10 @@ from relax.utils.device import device_module, make_current_torch_device
 from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.logging_utils import get_logger
 from relax.utils.memory_utils import print_memory
+
+
+if TYPE_CHECKING:
+    from ray.actor import ActorHandle
 
 
 logger = get_logger(__name__)

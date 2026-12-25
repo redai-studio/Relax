@@ -232,3 +232,38 @@ def test_sync_strategy_uses_the_configured_budget(tmp_path, monkeypatch, setting
             assert observed == ([] if expected is None else [expected])
     finally:
         torch.distributed.destroy_process_group()
+
+
+def test_sync_window_resolves_items_lazily_and_releases_resolved_tensors(tmp_path):
+    """Planners that allocate on resolve_data (e.g. MXFP8 dequantize) must stay
+    bounded to one live resolved tensor instead of materializing all items."""
+    from torch.distributed.checkpoint.default_planner import DefaultSavePlanner
+
+    live_refs = []
+    max_live = 0
+
+    class _DequantizingPlanner(DefaultSavePlanner):
+        def transform_object(self, write_item, obj):
+            nonlocal max_live
+            if torch.is_tensor(obj):
+                # Extra element forces _stage_sync_tensor to compact into a new
+                # staged buffer (mirroring CUDA dequantize -> pinned CPU copy),
+                # so the temporary resolved buffer is freeable right after stage.
+                buf = torch.empty(obj.numel() + 1, dtype=obj.dtype)
+                buf[:-1].copy_(obj.reshape(-1))
+                live_refs.append(weakref.ref(buf))
+                max_live = max(max_live, sum(1 for ref in live_refs if ref() is not None))
+                return buf[:-1].view(obj.shape)
+            return obj
+
+    state = {f"weight-{i}": torch.arange(100, dtype=torch.float32) + i for i in range(6)}
+    writer = bounded_staging.make_bounded_writer(checkpoint.FileSystemWriter, tmp_path, 400)
+    checkpoint.save(state, storage_writer=writer, planner=_DequantizingPlanner())
+
+    # Eagerly resolving [planner.resolve_data(item) for item in items] holds all
+    # 6 materialized tensors alive at once; lazy resolution holds at most 1.
+    assert max_live == 1
+    assert all(ref() is None for ref in live_refs)
+    restored = {key: torch.empty_like(value) for key, value in state.items()}
+    checkpoint.load(restored, checkpoint_id=tmp_path)
+    torch.testing.assert_close(restored, state)

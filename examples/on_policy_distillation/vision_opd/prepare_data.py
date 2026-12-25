@@ -16,7 +16,7 @@ import os
 import shutil
 import subprocess
 import sys
-from typing import Sequence
+from collections.abc import Sequence
 
 
 BBOX_HINT = "Only focus on the objects inside the red bounding box in the image to answer this question."
