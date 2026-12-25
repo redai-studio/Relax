@@ -10,18 +10,39 @@ keyword-only for forward compatibility.
 
 from __future__ import annotations
 
+import logging
 import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
 
 
-torch = pytest.importorskip("torch")
+@pytest.fixture(scope="module")
+def model_mod():
+    from relax.backends.megatron import model
+    from relax.utils.logging_utils import configure_logger
 
 try:
     from relax.backends.megatron import model as model_mod
 except (ImportError, AssertionError) as _exc:
     pytest.skip(f"relax.backends.megatron.model unavailable: {_exc}", allow_module_level=True)
+    # First-time logging setup replaces root handlers, so run it before the test call.
+    configure_logger()
+    return model
+
+
+def _assert_logged_exception(caplog, context, path, error):
+    captured = []
+    for record in caplog.records:
+        message = record.getMessage()
+        exception = record.exc_info[1] if record.exc_info else None
+        if record.levelno == logging.ERROR and context in message and path in message and exception is error:
+            return
+        captured.append(f"{record.levelname} {message!r}, exception={exception!r}, same_object={exception is error}")
+
+    pytest.fail(
+        f"Expected an ERROR log containing {context!r} and {path!r} with the original {error!r}. Captured: {captured}"
+    )
 
 
 def _install_fake_hook_module(monkeypatch, calls, *, raise_exc=None):
@@ -49,12 +70,12 @@ def _install_fake_hook_module(monkeypatch, calls, *, raise_exc=None):
 
 
 class TestInvokeSaveHfPostHook:
-    def test_noop_when_hook_path_is_none(self):
+    def test_noop_when_hook_path_is_none(self, model_mod):
         args = SimpleNamespace(save_hf_post_hook_path=None, save_hf_dtype="bf16")
         # Should simply return without raising.
         model_mod._invoke_save_hf_post_hook(args, "/tmp/hf", 3, is_lora=False)
 
-    def test_invokes_hook_with_expected_kwargs(self, monkeypatch):
+    def test_invokes_hook_with_expected_kwargs(self, model_mod, monkeypatch):
         calls = []
         path = _install_fake_hook_module(monkeypatch, calls)
         args = SimpleNamespace(save_hf_post_hook_path=path, save_hf_dtype="fp8")
@@ -69,16 +90,19 @@ class TestInvokeSaveHfPostHook:
         assert call["is_lora"] is True
         assert call["args"] is args
 
-    def test_hook_exception_is_swallowed(self, monkeypatch, caplog):
+    def test_hook_exception_is_swallowed(self, model_mod, monkeypatch, caplog):
         calls = []
-        path = _install_fake_hook_module(monkeypatch, calls, raise_exc=RuntimeError("boom"))
+        error = RuntimeError("boom")
+        path = _install_fake_hook_module(monkeypatch, calls, raise_exc=error)
         args = SimpleNamespace(save_hf_post_hook_path=path, save_hf_dtype="bf16")
 
+        caplog.set_level(logging.ERROR, logger=model_mod.logger.name)
         # Must not raise; caller (save_hf_model) relies on this.
         model_mod._invoke_save_hf_post_hook(args, "/tmp/hf", 2, is_lora=False)
         assert len(calls) == 1
+        _assert_logged_exception(caplog, "save-hf post-hook", path, error)
 
-    def test_hook_receives_string_path_not_pathlike(self, monkeypatch, tmp_path):
+    def test_hook_receives_string_path_not_pathlike(self, model_mod, monkeypatch, tmp_path):
         calls = []
         path = _install_fake_hook_module(monkeypatch, calls)
         args = SimpleNamespace(save_hf_post_hook_path=path, save_hf_dtype="bf16")
@@ -92,7 +116,7 @@ class TestFlushOnFinalSave:
     """`_invoke_save_hf_post_hook(force_sync=True)` calls the module-level
     `flush()` function on the hook module if defined."""
 
-    def test_force_sync_true_calls_flush_when_module_has_it(self, monkeypatch):
+    def test_force_sync_true_calls_flush_when_module_has_it(self, model_mod, monkeypatch):
         calls = []
         module_name = "relax_test_hook_with_flush_" + str(id(calls))
         module = ModuleType(module_name)
@@ -116,7 +140,7 @@ class TestFlushOnFinalSave:
         assert len(flush_calls) == 1
         assert flush_calls[0] > 0
 
-    def test_force_sync_false_does_not_call_flush(self, monkeypatch):
+    def test_force_sync_false_does_not_call_flush(self, model_mod, monkeypatch):
         calls = []
         module_name = "relax_test_hook_nofsync_" + str(id(calls))
         module = ModuleType(module_name)
@@ -138,7 +162,7 @@ class TestFlushOnFinalSave:
 
         assert flush_calls == []
 
-    def test_force_sync_without_flush_attr_is_noop(self, monkeypatch):
+    def test_force_sync_without_flush_attr_is_noop(self, model_mod, monkeypatch):
         calls = []
         path = _install_fake_hook_module(monkeypatch, calls)  # no flush attr
         args = SimpleNamespace(save_hf_post_hook_path=path, save_hf_dtype="bf16")
@@ -146,7 +170,7 @@ class TestFlushOnFinalSave:
         model_mod._invoke_save_hf_post_hook(args, "/tmp/hf", 7, is_lora=False, force_sync=True)
         assert len(calls) == 1
 
-    def test_flush_exception_is_swallowed(self, monkeypatch):
+    def test_flush_exception_is_swallowed(self, model_mod, monkeypatch, caplog):
         calls = []
         module_name = "relax_test_hook_flush_boom_" + str(id(calls))
         module = ModuleType(module_name)
@@ -154,17 +178,22 @@ class TestFlushOnFinalSave:
         def _hook(args, hf_path, rollout_id, *, dtype, is_lora):
             calls.append(rollout_id)
 
+        error = RuntimeError("flush boom")
+
         def _flush(timeout_sec: float = 1800.0):
-            raise RuntimeError("flush boom")
+            calls.append("flush")
+            raise error
 
         module.hook = _hook
         module.flush = _flush
         monkeypatch.setitem(sys.modules, module_name, module)
 
         args = SimpleNamespace(save_hf_post_hook_path=f"{module_name}.hook", save_hf_dtype="bf16")
+        caplog.set_level(logging.ERROR, logger=model_mod.logger.name)
         # Must not propagate the flush error.
         model_mod._invoke_save_hf_post_hook(args, "/tmp/hf", 9, is_lora=False, force_sync=True)
-        assert calls == [9]
+        assert calls == [9, "flush"]
+        _assert_logged_exception(caplog, "post-hook flush", args.save_hf_post_hook_path, error)
 
 
 class TestValidateSaveHfPostHookArgs:

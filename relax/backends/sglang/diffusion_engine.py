@@ -246,7 +246,7 @@ def _sglang_deserializer() -> Any:
             from sglang.multimodal_gen.runtime.entrypoints.post_training.utils import _maybe_deserialize
 
             _SGLANG_DESERIALIZER = _maybe_deserialize
-        except Exception as exc:  # noqa: BLE001 - import machinery, not a decode failure
+        except Exception as exc:  # import machinery, not a decode failure
             logger.info(f"SGLang tensor decoder unavailable ({exc}); using the local base64 decoder.")
             _SGLANG_DESERIALIZER = None
         _SGLANG_DESERIALIZER_RESOLVED = True
@@ -542,7 +542,7 @@ class SGLangNativeGenerationEngine(RayActor):
 
             adapter_cls = load_function(adapter_path)
             adapter = adapter_cls()
-        except Exception as exc:  # noqa: BLE001 - best-effort server memory hint
+        except Exception as exc:  # best-effort server memory hint
             logger.warning(f"Could not resolve LoRA target modules from adapter {adapter_path!r}: {exc}")
             return []
 

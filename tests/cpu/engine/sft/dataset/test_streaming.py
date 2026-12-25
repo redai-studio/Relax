@@ -380,12 +380,12 @@ class _FakeTokenizer:
         self,
         messages,
         *,
-        tools=None,  # noqa: ARG002
+        tools=None,
         tokenize=True,
-        return_tensors=None,  # noqa: ARG002
+        return_tensors=None,
         return_dict=False,
         return_assistant_tokens_mask=False,
-        **kwargs,  # noqa: ARG002
+        **kwargs,
     ):
         ids: list[int] = []
         masks: list[int] = []
@@ -1382,11 +1382,11 @@ def test_streaming_dataset_async_prefetch_waits_without_foreground_fallback(tmp_
             self.get_called = False
             self.get_cached_calls = 0
 
-        def get(self, idx: int):  # noqa: ARG002
+        def get(self, idx: int):
             self.get_called = True
             raise AssertionError("async prefetch path must not use synchronous fallback")
 
-        def get_cached(self, idx: int, *, record_miss: bool = True):  # noqa: ARG002
+        def get_cached(self, idx: int, *, record_miss: bool = True):
             self.get_cached_calls += 1
             if self.get_cached_calls == 1:
                 return False, None
@@ -1398,7 +1398,7 @@ def test_streaming_dataset_async_prefetch_waits_without_foreground_fallback(tmp_
                 source_idx=idx,
             )
 
-        def set_index_order(self, indices: list[int]) -> None:  # noqa: ARG002
+        def set_index_order(self, indices: list[int]) -> None:
             raise AssertionError("test should not re-prime prefetch")
 
         def stop(self) -> None:
@@ -1446,7 +1446,7 @@ def test_streaming_dataset_async_prefetch_rechecks_cache_after_worker_exit(tmp_p
         def __init__(self) -> None:
             self.get_cached_calls = 0
 
-        def get_cached(self, idx: int, *, record_miss: bool = True):  # noqa: ARG002
+        def get_cached(self, idx: int, *, record_miss: bool = True):
             self.get_cached_calls += 1
             if self.get_cached_calls == 1:
                 return False, None
@@ -1504,7 +1504,7 @@ def test_streaming_dataset_async_prefetch_reprimes_current_epoch_boundary_index(
         def set_index_order(self, indices: list[int]) -> None:
             self.index_orders.append(list(indices))
 
-        def get_cached(self, idx: int, *, record_miss: bool = True):  # noqa: ARG002
+        def get_cached(self, idx: int, *, record_miss: bool = True):
             return True, ProcessedSample(
                 tokens=torch.tensor([1], dtype=torch.long),
                 loss_mask=torch.tensor([1], dtype=torch.long),
@@ -1553,10 +1553,10 @@ def test_streaming_dataset_async_prefetch_raises_when_worker_exits(tmp_path: Pat
         cache_size = 0
         is_alive = False
 
-        def get_cached(self, idx: int, *, record_miss: bool = True):  # noqa: ARG002
+        def get_cached(self, idx: int, *, record_miss: bool = True):
             return False, None
 
-        def wait_for(self, idx: int, timeout: float | None = None):  # noqa: ARG002
+        def wait_for(self, idx: int, timeout: float | None = None):
             return False
 
         def stop(self) -> None:

@@ -29,7 +29,7 @@ from transformers.activations import ACT2FN
 
 
 try:
-    import torch_npu  # noqa: F401
+    import torch_npu
 except ImportError:
     torch_npu = None
 

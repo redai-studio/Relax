@@ -11,7 +11,6 @@ import json
 import os
 import shutil
 import tempfile
-from collections.abc import Iterable
 from dataclasses import dataclass, field
 from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 from pathlib import Path
@@ -24,6 +23,8 @@ from .verbose_logging import log_verbose_payload
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from .config import EnvironmentSpec
 
 

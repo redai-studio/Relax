@@ -93,7 +93,6 @@ class RewardDomain:
         A controlled Session drop ends this helper immediately, allowing the
         sibling Runtime gather in ``_run_group()`` to trigger Group cleanup.
         """
-
         tasks = tuple(
             asyncio.create_task(
                 self._score_session(result.session_id, result.completion, observe_reward),
@@ -122,7 +121,6 @@ class RewardDomain:
         observe_reward: Callable[[list[Sample]], AsyncContextManager] | None = None,
     ) -> None:
         """Run group RM after every Session export in the Group is complete."""
-
         async with observe_reward(group.samples) if observe_reward else nullcontext():
             samples = group.samples
             reward_start_at = time.time()
@@ -153,7 +151,6 @@ class RewardDomain:
     async def apply_custom_advantage(self, group: GroupExport) -> bool:
         """Write per-export custom advantage values or reject the whole
         Group."""
-
         with tracing.stages.advantage_compute(estimator=self.args.agentic_custom_advantage_path) as span:
             payload = [
                 {export.name: copy.deepcopy(export.sample.metadata) for export in session.exports}
@@ -182,7 +179,6 @@ class RewardDomain:
 
     def finalize_group(self, group: GroupExport) -> GroupExport | None:
         """Apply the final global filter and expose complete Sample refs."""
-
         samples = group.samples
         finalize_start_at = time.time()
         for sample in samples:
@@ -209,7 +205,6 @@ class RewardDomain:
     def collect_metrics(self) -> dict[str, int | float]:
         """Drain completed logical Group selection decisions since the last
         report."""
-
         metrics = self._metric_gatherer.collect()
         self._metric_gatherer = MetricGatherer()
         if self._pre_filter_raw_reward_count:
@@ -227,7 +222,6 @@ class RewardDomain:
         observe_reward: Callable[[list[Sample]], AsyncContextManager] | None = None,
     ) -> SessionExport | None:
         """Score every JSONL Sample exported by one completed Session."""
-
         outcome = await asyncio.shield(completion)
         if outcome is None:
             return None
@@ -252,7 +246,6 @@ class RewardDomain:
         observe_reward: Callable[[list[Sample]], AsyncContextManager] | None = None,
     ) -> None:
         """Reuse an exported reward or submit one ordinary RM call."""
-
         async with observe_reward([sample]) if observe_reward else nullcontext():
             if sample.reward is None:
                 mark_sample_agentic_event(sample, "reward_start_at")

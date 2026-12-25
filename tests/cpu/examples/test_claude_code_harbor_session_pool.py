@@ -80,13 +80,12 @@ def test_session_resource_guard_handoff_cannot_release_an_unconfirmed_attempt(tm
     monkeypatch.setenv("RELAX_RESOURCE_RELEASE_PATH", str(path))
     monkeypatch.setenv("RELAX_RESOURCE_RELEASE_NONCE", "owned-attempt")
     monkeypatch.setenv("RELAX_SESSION_ID", "owned")
-    with pytest.raises(RuntimeError, match="controlled startup failure"):
-        with session_resource_release():
-            guard = ResourceReleaseGuard.for_environment()
-            with pytest.raises(RuntimeError, match="exactly one Environment"):
-                ResourceReleaseGuard.for_environment()
-            guard.before_start()
-            raise RuntimeError("controlled startup failure")
+    with pytest.raises(RuntimeError, match="controlled startup failure"), session_resource_release():
+        guard = ResourceReleaseGuard.for_environment()
+        with pytest.raises(RuntimeError, match="exactly one Environment"):
+            ResourceReleaseGuard.for_environment()
+        guard.before_start()
+        raise RuntimeError("controlled startup failure")
     assert json.loads(path.read_text())["status"] == "unknown"
 
 

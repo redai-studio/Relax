@@ -1461,10 +1461,9 @@ def test_update_exception_does_not_run_a_collective_or_commit(tmp_path, fake_mpu
     fake_mpu()
     monkeypatch.setattr(torch.distributed, "all_gather_object", lambda *a, **kw: pytest.fail("unexpected gather"))
     args = _train_args(tmp_path)
-    with pytest.raises(RuntimeError, match="forward failed"):
-        with train_hooks.observe_train_step(args, 1, 0):
-            train_hooks.capture_training_input(_rollout_data([1]))
-            raise RuntimeError("forward failed")
+    with pytest.raises(RuntimeError, match="forward failed"), train_hooks.observe_train_step(args, 1, 0):
+        train_hooks.capture_training_input(_rollout_data([1]))
+        raise RuntimeError("forward failed")
     train_hooks.close_train_appenders()
     close_observation_writers()
     config = resolve_agentic_obs_config(args)
