@@ -2,8 +2,7 @@
 
 """GPU-free execution of SGLang scheduler/weight-updater memory lifecycle methods.
 
-Generic lifecycle cases import the installed SGLang package directly (or the
-checkout pointed to by ``SGLANG_SOURCE_DIR`` when set). Turbo NPU
+Generic lifecycle cases import the installed SGLang package directly. Turbo NPU
 communication sleep-backend cases require ``SGLANG_SOURCE_DIR`` pointing at a
 patched Turbo checkout. Only hardware and collective boundaries are substituted
 in the single-process cases.
@@ -17,21 +16,11 @@ from types import SimpleNamespace
 import pytest
 
 
-def _import_sglang_weight_updater(monkeypatch, source: str | None):
-    if source:
-        monkeypatch.syspath_prepend(str(Path(source) / "python"))
-    from sglang.srt.managers import scheduler as scheduler_module
+@pytest.fixture
+def _manager_module():
     from sglang.srt.managers.scheduler_components import weight_updater as module
 
-    if source:
-        for imported in (module, scheduler_module):
-            assert (Path(source) / "python").resolve() in Path(imported.__file__).resolve().parents
     return module
-
-
-@pytest.fixture
-def _manager_module(monkeypatch):
-    return _import_sglang_weight_updater(monkeypatch, os.environ.get("SGLANG_SOURCE_DIR"))
 
 
 @pytest.fixture
@@ -39,7 +28,13 @@ def _turbo_manager_module(monkeypatch):
     source = os.environ.get("SGLANG_SOURCE_DIR")
     if not source:
         pytest.skip("Set SGLANG_SOURCE_DIR to the patched SGLang checkout")
-    return _import_sglang_weight_updater(monkeypatch, source)
+    monkeypatch.syspath_prepend(str(Path(source) / "python"))
+    from sglang.srt.managers import scheduler as scheduler_module
+    from sglang.srt.managers.scheduler_components import weight_updater as module
+
+    for imported in (module, scheduler_module):
+        assert (Path(source) / "python").resolve() in Path(imported.__file__).resolve().parents
+    return module
 
 
 @pytest.fixture
