@@ -128,7 +128,7 @@ def _compiled_dq(dtype: torch.dtype, D: int, G: int, BQ: int):
 
         cdt = _cutlass_dtype(dtype)
         kernel = QSADqSm100(D, G, BQ)
-        bf = lambda: _fake(cdt, 4, D, 8, 16)  # noqa: E731
+        bf = lambda: _fake(cdt, 4, D, 8, 16)
         args = [
             bf(),  # q
             bf(),  # k
@@ -195,7 +195,7 @@ def _compiled_dkv(dtype: torch.dtype, D: int, G: int):
 
         cdt = _cutlass_dtype(dtype)
         kernel = QSADkvSm100(D, G, DKV_TILE_BLOCKS)
-        bf = lambda: _fake(cdt, 4, D, 8, 16)  # noqa: E731
+        bf = lambda: _fake(cdt, 4, D, 8, 16)
         args = [
             bf(),  # q
             bf(),  # k

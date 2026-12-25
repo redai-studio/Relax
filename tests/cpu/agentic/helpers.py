@@ -19,11 +19,14 @@ from __future__ import annotations
 import json
 import sys
 from argparse import Namespace
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from relax.agentic.session.state import SessionForest, check_messages
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:

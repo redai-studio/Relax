@@ -191,7 +191,7 @@ def resolve_shard_ordinal(default: int = 0) -> int:
         if not ray.is_initialized():
             return default
         actor_name = ray.get_runtime_context().get_actor_name()
-    except Exception:  # noqa: BLE001 — driver-side tests run outside an actor
+    except Exception:  # driver-side tests run outside an actor
         return default
     if not actor_name:
         return default
@@ -363,7 +363,7 @@ class ShardTrajectoryRecorder:
                 rollout_mode=rollout_mode,
             )
             self._writer.submit(record, media=media)
-        except Exception as error:  # noqa: BLE001 — observability must not fail an export
+        except Exception as error:  # observability must not fail an export
             logger.warning("agentic_obs: failed to build trajectory for %s: %s", forest.session_id, error)
             return
 

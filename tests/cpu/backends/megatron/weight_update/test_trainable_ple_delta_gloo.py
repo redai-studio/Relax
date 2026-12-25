@@ -4,8 +4,7 @@
 
 from __future__ import annotations
 
-import socket
-from contextlib import ExitStack, closing
+from contextlib import ExitStack
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -19,12 +18,6 @@ from relax.backends.megatron.weight_update.delta_weight_sync.source import Bridg
 from relax.backends.sglang.delta_weight_sync.delta_loader import _get_state, control, encode_command
 from relax.backends.sglang.delta_weight_sync.nan_mask import apply_flush
 from relax.distributed.delta_weight_sync.codec import DeltaWeight, encode, frame_flushes
-
-
-def _free_port() -> int:
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 class _RecordingPLEModel(torch.nn.Module):
@@ -109,12 +102,12 @@ def test_frozen_shards_excludes_trainable_ple_and_large_dense_stays_unsliced():
     ]
 
 
-def _gloo_trainable_ple_e2e_worker(rank: int, port: int, result_q: Any) -> None:
+def _gloo_trainable_ple_e2e_worker(rank: int, init_method: str, result_q: Any) -> None:
     from megatron.core import parallel_state as mpu
 
     from relax.backends.sglang.delta_weight_sync.verify import InstalledWeightVerifier
 
-    dist.init_process_group(backend="gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2)
+    dist.init_process_group(backend="gloo", init_method=init_method, rank=rank, world_size=2)
     try:
         gloo = dist.new_group(backend="gloo")
         ple_name = "decoder.layers.1.per_layer_embedding.ple_embedding.ngram_embedding.weight"
@@ -260,11 +253,11 @@ def _gloo_trainable_ple_e2e_worker(rank: int, port: int, result_q: Any) -> None:
         dist.destroy_process_group()
 
 
-def test_trainable_ple_seed_delta_verify_and_cross_pp_stream_gloo():
-    port = _free_port()
+def test_trainable_ple_seed_delta_verify_and_cross_pp_stream_gloo(tmp_path):
+    init_method = (tmp_path / "gloo").as_uri()
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
-    mp.spawn(_gloo_trainable_ple_e2e_worker, args=(port, q), nprocs=2, join=True)
+    mp.spawn(_gloo_trainable_ple_e2e_worker, args=(init_method, q), nprocs=2, join=True)
     res = sorted(q.get(timeout=20) for _ in range(2))
     expected = ["model.linear.weight", "model.ple.shard_0.weight", "model.ple.shard_1.weight"]
     assert res == [(0, 2, expected), (1, 2, expected)]
@@ -317,10 +310,10 @@ def test_frozen_cpu_ple_not_classified_as_trainable_ple_export(monkeypatch):
         dist.destroy_process_group()
 
 
-def _gloo_ple_oom_worker(rank: int, port: int, fail_mode: str, result_q: Any) -> None:
+def _gloo_ple_oom_worker(rank: int, init_method: str, fail_mode: str, result_q: Any) -> None:
     from megatron.core import parallel_state as mpu
 
-    dist.init_process_group(backend="gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2)
+    dist.init_process_group(backend="gloo", init_method=init_method, rank=rank, world_size=2)
     try:
         gloo = dist.new_group(backend="gloo")
         ple_name = "decoder.layers.1.per_layer_embedding.ple_embedding.ngram_embedding.weight"
@@ -420,11 +413,11 @@ def _gloo_ple_oom_worker(rank: int, port: int, fail_mode: str, result_q: Any) ->
 
 
 @pytest.mark.parametrize("fail_mode", ["recv_alloc", "device_copy", "rep_count", "rep_isfinite"])
-def test_trainable_ple_stream_oom_aborts_both_ranks_without_hang(fail_mode):
-    port = _free_port()
+def test_trainable_ple_stream_oom_aborts_both_ranks_without_hang(fail_mode, tmp_path):
+    init_method = (tmp_path / "gloo").as_uri()
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
-    procs = [ctx.Process(target=_gloo_ple_oom_worker, args=(r, port, fail_mode, q)) for r in range(2)]
+    procs = [ctx.Process(target=_gloo_ple_oom_worker, args=(r, init_method, fail_mode, q)) for r in range(2)]
     for p in procs:
         p.start()
     try:
@@ -447,12 +440,12 @@ def test_trainable_ple_stream_oom_aborts_both_ranks_without_hang(fail_mode):
             assert res[1][2] is True
 
 
-def _gloo_tp2_steady_ple_worker(rank: int, port: int, result_q: Any) -> None:
+def _gloo_tp2_steady_ple_worker(rank: int, init_method: str, result_q: Any) -> None:
     from megatron.core import parallel_state as mpu
 
     from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter
 
-    dist.init_process_group(backend="gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2)
+    dist.init_process_group(backend="gloo", init_method=init_method, rank=rank, world_size=2)
     try:
         gloo = dist.new_group(ranks=[0, 1], backend="gloo")
         tp_group = dist.new_group(ranks=[0, 1], backend="gloo")
@@ -577,11 +570,11 @@ def _gloo_tp2_steady_ple_worker(rank: int, port: int, result_q: Any) -> None:
         dist.destroy_process_group()
 
 
-def test_trainable_ple_tp2_non_rep_rank_steady_chunks_gloo():
-    port = _free_port()
+def test_trainable_ple_tp2_non_rep_rank_steady_chunks_gloo(tmp_path):
+    init_method = (tmp_path / "gloo").as_uri()
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
-    procs = [ctx.Process(target=_gloo_tp2_steady_ple_worker, args=(r, port, q)) for r in range(2)]
+    procs = [ctx.Process(target=_gloo_tp2_steady_ple_worker, args=(r, init_method, q)) for r in range(2)]
     for p in procs:
         p.start()
     try:

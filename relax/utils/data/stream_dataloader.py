@@ -83,7 +83,7 @@ def _maybe_log_per_rank_fetch_diag(rollout_data: list) -> None:
         for k in td.keys():
             try:
                 size_mb = _tensor_bytes(td.get(k)) / 1024 / 1024
-            except Exception:  # noqa: BLE001
+            except Exception:
                 size_mb = -1.0
             per_field.append((k, size_mb))
     else:
@@ -193,7 +193,7 @@ def _maybe_log_tgd_pickle_diag(rollout_data: list, should_fetch: bool) -> None:
         for k in td.keys():
             try:
                 size_mb = len(pickle.dumps(td.get(k), protocol=pickle.HIGHEST_PROTOCOL)) / 1024 / 1024
-            except Exception:  # noqa: BLE001
+            except Exception:
                 size_mb = -1.0
             per_field.append((k, size_mb))
         per_field.sort(key=lambda x: x[1], reverse=True)
@@ -336,7 +336,7 @@ class MicroBatchListIterator:
         """Return cached batches, including VPP alignment padding."""
         return self.mbs
 
-    def step(self, partition_id: str) -> None:  # noqa: ARG002
+    def step(self, partition_id: str) -> None:
         """API parity with `StreamingDataLoader.step`; no-op for this iterator
         (a fresh `MicroBatchListIterator` is constructed per rollout)."""
         return
@@ -1970,7 +1970,7 @@ class StreamingTQIterator:
         logging."""
         return self._buffer
 
-    def step(self, partition_id: str) -> None:  # noqa: ARG002
+    def step(self, partition_id: str) -> None:
         """API parity with StreamingDataLoader.step; no-op (iterator is per-
         rollout)."""
         return
