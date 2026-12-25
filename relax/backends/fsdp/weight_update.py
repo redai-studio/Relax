@@ -23,7 +23,8 @@ The iterator is the object injected into the existing
 
 from __future__ import annotations
 
-from typing import Callable, Iterator, Optional
+from collections.abc import Callable, Iterator
+from typing import Optional
 
 import torch
 
