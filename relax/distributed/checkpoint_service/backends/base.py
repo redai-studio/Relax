@@ -11,7 +11,7 @@ import asyncio
 import logging
 from abc import ABC
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Optional
 
 from relax.distributed.checkpoint_service.config import BackendType, RoleInfo
 
@@ -42,11 +42,11 @@ class SendRequest:
         metadata: Optional additional metadata to include (e.g., {"checkpoint_step": 100})
     """
 
-    tensor_dict: Dict[str, Any]  # torch.Tensor or ndarray
+    tensor_dict: dict[str, Any]  # torch.Tensor or ndarray
     dst_rank: int
     group_name: Optional[str] = None
     async_op: bool = True
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -63,9 +63,9 @@ class RecvRequest:
     """
 
     src_rank: int
-    tensor_names: Optional[List[str]] = None
+    tensor_names: Optional[list[str]] = None
     group_name: Optional[str] = None
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -149,8 +149,8 @@ class CommBackend(ABC):
         self.backend_type = backend_type
         self.role_info = role_info
         self._initialized = False
-        self._groups: Dict[str, Any] = {}  # group_name -> ProcessGroup or connection pool
-        self._peer_info: Dict[int, RoleInfo] = {}  # rank -> RoleInfo
+        self._groups: dict[str, Any] = {}  # group_name -> ProcessGroup or connection pool
+        self._peer_info: dict[int, RoleInfo] = {}  # rank -> RoleInfo
         self._lock = asyncio.Lock()
 
     @property
@@ -192,7 +192,7 @@ class CommBackend(ABC):
         """
         return self._peer_info.get(rank)
 
-    def get_all_peers(self) -> Dict[int, RoleInfo]:
+    def get_all_peers(self) -> dict[int, RoleInfo]:
         """Get all registered peers.
 
         Returns:
@@ -210,7 +210,7 @@ class CommBackend(ABC):
 
     def broadcast(
         self,
-        tensor_dict: Dict[str, Any],
+        tensor_dict: dict[str, Any],
         src: int,
         group: Optional[str] = None,
         async_op: bool = True,
@@ -233,10 +233,10 @@ class CommBackend(ABC):
 
     async def broadcast_async(
         self,
-        tensor_dict: Dict[str, Any],
+        tensor_dict: dict[str, Any],
         src: int,
         group: Optional[str] = None,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Async version of broadcast.
 
         Args:
@@ -252,7 +252,7 @@ class CommBackend(ABC):
         """
         raise NotImplementedError("Broadcast not implemented for this backend")
 
-    def create_group(self, name: str, ranks: List[int]) -> Any:
+    def create_group(self, name: str, ranks: list[int]) -> Any:
         """Create a new communication group.
 
         Args:
@@ -301,7 +301,7 @@ class TensorFusion:
         """
         self.threshold = threshold_bytes
 
-    def should_fuse(self, tensor_dict: Dict[str, Any]) -> bool:
+    def should_fuse(self, tensor_dict: dict[str, Any]) -> bool:
         """Check if tensors should be fused.
 
         Fusion is applied if:
@@ -325,7 +325,7 @@ class TensorFusion:
 
         return total_size >= self.threshold and len(tensor_dict) > 1
 
-    def fuse(self, tensor_dict: Dict[str, Any]) -> tuple:
+    def fuse(self, tensor_dict: dict[str, Any]) -> tuple:
         """Fuse tensors into a single buffer.
 
         Flattens all tensors and concatenates them into a single large tensor.
@@ -365,7 +365,7 @@ class TensorFusion:
         fused = torch.cat(flat_tensors)
         return fused, metadata
 
-    def unfuse(self, fused_buffer: Any, metadata: List[Dict]) -> Dict[str, Any]:
+    def unfuse(self, fused_buffer: Any, metadata: list[dict]) -> dict[str, Any]:
         """Unfuse a buffer back into individual tensors.
 
         Reconstructs original tensors from fused buffer using metadata.
