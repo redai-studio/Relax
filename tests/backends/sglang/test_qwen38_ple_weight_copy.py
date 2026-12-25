@@ -2,10 +2,6 @@
 
 """Exercise real installed SGLang Qwen3.8 PLE CUDA-to-pinned-host shard loading."""
 
-from collections.abc import Callable
-from pathlib import Path
-from typing import Any
-
 import pytest
 import torch
 
@@ -15,19 +11,10 @@ from tests.backends.sglang.weight_loading_utils import qwen38_ple_model
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA-to-pinned-host PLE copy requires a GPU")
 
 
-@pytest.fixture
-def ple_loader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., tuple[Any, Any]]:
-    monkeypatch.setenv("FLASHINFER_WORKSPACE_BASE", str(tmp_path))
-    pytest.importorskip("sglang")
-    return qwen38_ple_model
-
-
 @pytest.mark.parametrize("noncontiguous", [False, True])
-def test_qwen38_ple_copy_cuda_to_pinned_host_is_ready_on_return(
-    ple_loader: Callable[..., tuple[Any, Any]], noncontiguous: bool
-) -> None:
+def test_qwen38_ple_copy_cuda_to_pinned_host_is_ready_on_return(noncontiguous: bool) -> None:
     shape = (257, 32)
-    model, emb = ple_loader(
+    model, emb = qwen38_ple_model(
         torch.empty(shape, dtype=torch.bfloat16, pin_memory=True),
         start=shape[0],
         org_vocab_size=2 * shape[0],
