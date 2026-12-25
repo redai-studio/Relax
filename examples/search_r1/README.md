@@ -264,9 +264,18 @@ To measure how much time decoding together saves when several main or searcher r
 python -m examples.search_r1.benchmark_decode --model "$LOCAL_CHECKPOINT" --turns turns.json --device cuda:0
 ```
 
-Use a local safetensors checkpoint with a chat template, full causal attention and a Transformers dynamic cache. The command uses FP32 and eager attention. Both paths prefill each prompt independently. One finishes the turns serially. The other left-pads the KV rows, runs a shared decode step and removes rows as they reach their specified length. The longest prompt plus the largest step count must fit the context window. Greedy generation runs for the requested steps even if it encounters EOS or an action marker.
+Use a local safetensors checkpoint with a chat template, full causal attention and a Transformers dynamic cache. The command uses FP32 and eager attention. The longest prompt plus the largest step count must fit the context window. Greedy generation runs for the requested steps even if it encounters EOS or an action marker.
 
-The JSON report excludes loading, tokenization and one warm-up pair. It includes prefill, KV packing, decoding and device synchronization. Timed pairs alternate execution order. Each pair must match token IDs exactly and token log probabilities within 0.001 in absolute value. The speedup is the serial median divided by the batched median. This replay does not run retrieval, managed rollout, training or SGLang.
+| Option             | Control                                | Candidate                                                                                                     |
+| ------------------ | -------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Default            | `serial` finishes each turn separately | `batch` prefills each prompt separately, left-pads KV rows and decodes them together                          |
+| `--compare-prefix` | `batch` as above                       | `shared` prefills an exact common token prefix once, copies its KV rows and prefills padded suffixes together |
+
+Prefix reuse is local to one batch. It leaves at least one token per suffix for the initial logits. If padding would eliminate the savings, the benchmark splits the group at the first differing token and tries each subgroup separately. Unmatched rows use independent prefill. All groups then decode together and drop rows as they finish. Outputs follow the original request order.
+
+The JSON report lists the original row indices and reused prefix length for each sharing group (`shared_groups`). It also reports how many input positions each path processed during prefill (`prefill_positions`), including padding. Fewer input positions do not guarantee lower latency or memory use.
+
+The JSON report excludes loading, tokenization and one warm-up pair. It includes prefill, KV packing, decoding and device synchronization. Timed pairs alternate execution order. Each pair must match token IDs exactly and token log probabilities within 0.001 in absolute value. The speedup is the control median divided by the candidate median. This replay does not run retrieval, managed rollout, training or SGLang.
 
 ## Attribution
 
