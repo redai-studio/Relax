@@ -139,6 +139,8 @@ class TestDataSourceIntegration:
 
     @pytest.mark.parametrize("shuffle", [False, True])
     def test_eager_oversampling_fills_multiple_epochs_and_resumes(self, data_source_module, cursor_args, shuffle):
+        from relax.utils.data.data import Dataset
+
         cursor_args.rollout_shuffle = shuffle
         cursor_args.buffer_filter_path = None
         source = data_source_module.RolloutDataSourceWithBuffer(cursor_args)
@@ -157,9 +159,13 @@ class TestDataSourceIntegration:
         tail = resumed.get_samples(3)
         assert [g[0].group_index for g in tail] == [13, 14, 15]
         prompts = [g[0].prompt for g in first + groups[1:] + tail]
-        for start in range(0, 16, 4):
-            epoch = prompts[start : start + 4]
-            assert (sorted(epoch) if shuffle else epoch) == ["A", "B", "C", "D"]
+        reference = Dataset(cursor_args.prompt_data, None, None, None, seed=cursor_args.rollout_seed)
+        expected = []
+        for epoch_id in range(4):
+            if shuffle:
+                reference.shuffle(epoch_id)
+            expected.extend(sample.prompt for sample in reference.samples)
+        assert prompts == expected
         assert (resumed.epoch_id, resumed.sample_offset) == (3, 4)
 
     @pytest.mark.parametrize("streaming", [False, True])
