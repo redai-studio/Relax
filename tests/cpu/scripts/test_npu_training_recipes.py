@@ -115,6 +115,27 @@ def test_turbo_sft_checks_config_and_data_group():
     assert "expected --train-backend" in check(argv, 8).stderr
 
 
+def test_turbo_kv_cp_counts_shared_samples_only_for_deepseek_v41(tmp_path):
+    config = {
+        "model": {"engram_storage_backend": "host_offload"},
+        "distributed": {"fully_shard_parallel_size": 8, "kv_allgather_parallel_size": 4},
+    }
+    argv = ["--train-backend", "fsdp_turbo", "--colocate", "--loss-type", "sft"]
+    argv += ["--resource", '{"actor": [1, 8], "sft": [1, 0]}', "--max-tokens-per-gpu", "4096"]
+    argv += ["--turbo-config", json.dumps(config), "--hf-checkpoint", str(tmp_path), "--global-batch-size"]
+    checkpoint = tmp_path / "config.json"
+    checkpoint.write_text('{"model_type": "deepseek_v41"}')
+    # Four ranks share each sample, so two samples fill the eight ranks and one cannot.
+    valid = check([*argv, "2"], 8, "fsdp_turbo")
+    assert valid.returncode == 0, valid.stderr
+    assert "data group size 2" in check([*argv, "1"], 8, "fsdp_turbo").stderr
+
+    checkpoint.write_text('{"model_type": "deepseek_v4"}')
+    wrong_model = check([*argv, "2"], 8, "fsdp_turbo")
+    assert wrong_model.returncode != 0
+    assert "KV-allgather CP" in wrong_model.stderr
+
+
 def test_turbo_expert_mesh_is_independent_of_dense_sharding():
     # A 32-rank run can shard dense layers over all ranks while using two
     # shards per 16-way expert group. Four shards would require 64 ranks.

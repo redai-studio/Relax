@@ -115,9 +115,8 @@ fi
 TRAIN_ARGS+=("$@")
 
 if [[ "${DRY_RUN:-0}" == 1 ]]; then
-    printf '%q ' python3 -m relax.entrypoints.train "${TRAIN_ARGS[@]}"
-    printf '\n'
-    exit 0
+    exec python3 -c 'import json, sys; print(json.dumps({"model_type": "deepseek_v41", "argv": sys.argv[1:]}))' \
+        python3 -m relax.entrypoints.train "${TRAIN_ARGS[@]}"
 fi
 
 : "${FSDP_TURBO_ROOT:?Set FSDP_TURBO_ROOT to the shared FSDPTurbo checkout}"

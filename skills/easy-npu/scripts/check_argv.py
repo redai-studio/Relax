@@ -71,7 +71,7 @@ def parse_moe_layer_freq(raw: str | None, layers: int) -> int:
     raise ValueError(f"unsupported --moe-layer-freq expression: {raw!r}")
 
 
-def turbo_data_size(source: str | None, actor: int, sft: bool) -> int:
+def turbo_data_size(source: str | None, actor: int, sft: bool, option, model_type: str | None) -> int:
     """Check the sampler layout from get_turbo_dp_size without importing the
     training stack."""
     if not source:
@@ -103,7 +103,7 @@ def turbo_data_size(source: str | None, actor: int, sft: bool) -> int:
         sys.path.insert(0, str(REPO_ROOT))
     from relax.backends.fsdp_turbo.performance_config import PerformanceConfig
 
-    packing = PerformanceConfig.from_dict(config.get("relax_performance")).use_packing
+    performance = PerformanceConfig.from_dict(config.get("relax_performance"))
 
     def axis(name: str) -> int:
         value = mesh.get(f"{name}_parallel_size", 1)
@@ -112,17 +112,39 @@ def turbo_data_size(source: str | None, actor: int, sft: bool) -> int:
         return value
 
     replicas, shards, tp, cp = axis("data"), axis("fully_shard"), axis("tensor"), axis("ulysses")
-    if any(axis(name) != 1 for name in ("kda_p2p", "kcp", "kv_allgather")):
-        raise ValueError("fsdp_turbo does not support KDA P2P, KCP or KV-allgather CP")
+    if axis("kda_p2p") != 1 or axis("kcp") != 1:
+        raise ValueError("fsdp_turbo does not support KDA P2P or KCP")
+    kv_cp = axis("kv_allgather")
+    if kv_cp > 1:
+        from relax.backends.fsdp_turbo.turbo_config_utils import validate_turbo_config
+
+        # The recipe declares its model for offline runs. Prefer the actual checkpoint when mounted.
+        checkpoint = option("--hf-checkpoint")
+        if checkpoint and (path := Path(checkpoint) / "config.json").is_file():
+            model_type = json.loads(path.read_text(encoding="utf-8"))["model_type"]
+        if model_type != "deepseek_v41":
+            raise ValueError("KV-allgather CP requires a DeepSeek V4.1 checkpoint or dry-run model_type=deepseek_v41")
+        model = config.get("model", {})
+        turbo = SimpleNamespace(
+            distributed=SimpleNamespace(**mesh),
+            model=SimpleNamespace(**{"engram_storage_backend": None, **model}),
+            relax_performance=performance,
+        )
+        validate_turbo_config(turbo, allow_cp=sft, native_kv_cp=True)
+        if option("--eval-interval") and (option("--eval-size") or option("--eval-prompt-data")):
+            raise ValueError("DeepSeek V4.1 KV-allgather CP supports training only")
+        if int(option("--context-parallel-size", str(kv_cp))) != kv_cp:
+            raise ValueError("--context-parallel-size must match distributed.kv_allgather_parallel_size")
+        cp = kv_cp
     if not sft and (replicas, tp) != (1, 1):
         raise ValueError("fsdp_turbo RL requires data and tensor parallel sizes of 1")
-    if not sft and not packing and cp != 1:
+    if not sft and not performance.use_packing and cp != 1:
         raise ValueError(
             "fsdp_turbo unpacked RL requires distributed.ulysses_parallel_size=1; "
             "set relax_performance.use_packing=true for packed GRPO"
         )
     if actor % (shards * tp) or actor % (cp * tp):
-        raise ValueError(f"actor={actor} must be divisible by Turbo FSDP×TP={shards * tp} and Ulysses×TP={cp * tp}")
+        raise ValueError(f"actor={actor} must be divisible by Turbo FSDP×TP={shards * tp} and CP×TP={cp * tp}")
     # Turbo builds the expert mesh independently of the dense FSDP mesh.
     expert_group = axis("expert") * axis("expert_fully_shard")
     if actor % expert_group:
@@ -471,6 +493,7 @@ def check(
     check_sglang: bool = False,
     device_hbm_gib: float = 64.0,
     runtime_env: dict | None = None,
+    model_type: str | None = None,
 ) -> list[str]:
     """Validate a dry run and return the flags for the optional target image
     parser."""
@@ -618,7 +641,7 @@ def check(
         effective_gbs = validate_turbo_cli_args(
             argv, option, size, sglang_pp, sglang_dp, turbo_config, runtime_env=runtime_env
         )
-        data_size = turbo_data_size(turbo_config, actor, sft)
+        data_size = turbo_data_size(turbo_config, actor, sft, option, model_type)
         if effective_gbs is not None and effective_gbs % data_size:
             raise ValueError(f"--global-batch-size must be divisible by Turbo data group size {data_size}")
         optimizer_flags = ("--lr", "--min-lr", "--weight-decay", "--adam-beta1", "--adam-beta2", "--clip-grad")
@@ -785,6 +808,7 @@ if __name__ == "__main__":
             args.check_sglang,
             args.device_hbm_gib,
             runtime_env=payload.get("runtime_env"),
+            model_type=payload.get("model_type"),
         )
     except (ValueError, TypeError, KeyError, OSError, ImportError) as error:
         parser.error(str(error))
