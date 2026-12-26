@@ -50,14 +50,14 @@ def test_rotate_ckpt_skips_cleanup_on_metadata_error(tmp_path, monkeypatch):
     for path in checkpoints:
         path.mkdir()
 
-    original_stat = Path.stat
+    original_lstat = Path.lstat
 
-    def stale_stat(path, *args, **kwargs):
+    def stale_lstat(path):
         if path == checkpoints[1]:
             raise OSError(errno.ESTALE, "Stale file handle")
-        return original_stat(path, *args, **kwargs)
+        return original_lstat(path)
 
-    monkeypatch.setattr(Path, "stat", stale_stat)
+    monkeypatch.setattr(Path, "lstat", stale_lstat)
     args = SimpleNamespace(max_actor_ckpt_to_keep=1, rotate_ckpt=False, save=str(tmp_path))
     rotate_ckpt(args, global_step=3)
 
