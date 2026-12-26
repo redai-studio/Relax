@@ -26,7 +26,8 @@ async function main() {
     count: integer('count', '1', 1),
     devices: input('devices', ''),
     timeout: integer('timeout', '1800', 0),
-    lock_dir: input('lock-dir', '/tmp/acquire-devices'),
+    lock_dir:
+      input('lock-dir', '') || path.join(os.homedir(), '.local/state/relax-ci/acquire-devices'),
     parent_pid: process.pid,
   }
   if (!['nvidia', 'ascend'].includes(config.backend))
