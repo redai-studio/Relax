@@ -149,21 +149,20 @@ RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org
 
 COPY docker/npu_patch/fsdp_turbo/sgl-kernel-npu.patch /root/Relax/docker/npu_patch/fsdp_turbo/
 
-# Patch base: 2415c348f5b1dbbd603acc07a42e19c150e2175b (fishAndShrimp PR #1076 head,
-# per benchmark/qwen38_flash_next repro README; bundles the A3 kernels for
-# Qwen3.8-Flash-Next). Kernels build via the repo-root setup.py with
-# --arch-version 2201 (A3) + the ops_transformer third-party profile, per the
-# README: this base folds the QSA GBSA operators into ops_transformer's
-# sgl_ops_transformer_qsa additional build and serves grouped matmul via
-# torch.ops.npu, so the old optional ops_transformer_gmm93 profile is gone;
-# memory-saver and deepep still come from build.sh. The commit is not
-# on sgl-project main, so fetch it by sha before checkout.
+# The upstream 9.3 profile handles prerelease SDK metadata and routes QSA
+# through the CANN operators shipped with the base image.
+ARG SGL_KERNEL_NPU_COMMIT=afe6078c2fcc3b3edaa649504f00b6ec407110d5
+# SGLang's Qwen3.8 model still imports four fused PLE and HC operators from
+# the original integration. Keep their Python modules and license alongside
+# the new public APIs. The patch below merges their package exports.
+ARG SGL_QWEN_OPS_COMMIT=2415c348f5b1dbbd603acc07a42e19c150e2175b
 RUN git config --global --add url.https://gitcode.com/cann/.insteadOf git@atomgit.com:cann/ && \
     git config --global --add url.https://gitcode.com/cann/.insteadOf https://atomgit.com/cann/ && \
     git clone https://github.com/sgl-project/sgl-kernel-npu /root/sgl-kernel-npu && \
     cd /root/sgl-kernel-npu && \
-    git fetch --depth 1 origin 2415c348f5b1dbbd603acc07a42e19c150e2175b && \
-    git checkout 2415c348f5b1dbbd603acc07a42e19c150e2175b && \
+    git checkout --detach "${SGL_KERNEL_NPU_COMMIT}" && \
+    git fetch --depth 2 origin "${SGL_QWEN_OPS_COMMIT}" && \
+    git diff --diff-filter=A "${SGL_QWEN_OPS_COMMIT}^!" -- python/sgl_kernel_npu/sgl_kernel_npu | git apply && \
     git apply --check /root/Relax/docker/npu_patch/fsdp_turbo/sgl-kernel-npu.patch && \
     git apply /root/Relax/docker/npu_patch/fsdp_turbo/sgl-kernel-npu.patch && \
     source /usr/local/Ascend/cann/set_env.sh && \
