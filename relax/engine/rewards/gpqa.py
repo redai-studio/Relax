@@ -28,16 +28,15 @@ def _extract_letter_from_response(response: str, valid_letters: Iterable[str]) -
 
     text = _strip_chain_of_thought(response)
     patterns = [
-        r"(?:answer|option|choice)\s*(?:is|:)?\s*([A-Z])",
-        r"([A-Z])\s*(?:is\s*(?:the)?\s*correct)",
-        r"final\s*(?:answer|option)\s*(?:is|:)?\s*([A-Z])",
+        r"(?i:\bfinal\s+(?:answer|option|choice))\s*(?i:is\b|:)?\s*(?:\\boxed\{)?[*_`(\[]*([A-Z])\b",
+        r"(?<![A-Za-z0-9])[*_`(\[]*([A-Z])[*_`\])]*\s+(?i:is\s+(?:the\s+)?correct\b)",
+        r"(?i:\b(?:answer|option|choice))\s*(?i:is\b|:)\s*(?:\\boxed\{)?[*_`(\[]*([A-Z])\b",
     ]
 
     valid_letters = {letter.upper() for letter in valid_letters}
     for pattern in patterns:
-        match = re.search(pattern, text, flags=re.IGNORECASE)
-        if match:
-            letter = match.group(1).upper()
+        for match in reversed(list(re.finditer(pattern, text))):
+            letter = match.group(1)
             if letter in valid_letters:
                 return letter
 
@@ -88,12 +87,13 @@ def compute_gpqa_reward(response: str, label, metadata: dict | None = None) -> f
         if 0 <= idx < len(valid_letters):
             correct_letter = valid_letters[idx]
 
+    inferred_correct_answer = None
     if not correct_letter and choices and label_text:
         normalized_label = _normalize_text(label_text)
         for idx, choice in enumerate(choices):
-            if _normalize_text(str(choice)) == normalized_label:
+            if idx < len(valid_letters) and _normalize_text(str(choice)) == normalized_label:
                 correct_letter = valid_letters[idx]
-                metadata.setdefault("correct_answer", choice)
+                inferred_correct_answer = choice
                 break
 
     extracted_letter = _extract_letter_from_response(response, valid_letters)
@@ -113,6 +113,8 @@ def compute_gpqa_reward(response: str, label, metadata: dict | None = None) -> f
         value = metadata.get(key)
         if value:
             candidate_answers.append(str(value))
+    if inferred_correct_answer and not metadata.get("correct_answer"):
+        candidate_answers.append(str(inferred_correct_answer))
 
     if label_text:
         candidate_answers.append(label_text)
