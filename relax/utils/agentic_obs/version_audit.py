@@ -159,6 +159,10 @@ def compute_sample_stats(
     stats["token_missing_rate"] = unknown_tokens / effective_tokens if mask_known and effective_tokens else None
 
     current = _version_or_none(consumed_weight_version)
+    # Completion and consumption are stamped independently of the span
+    # versions. A missing completion stamp cannot be replaced by newest_lag.
+    completion = _version_or_none(completion_weight_version)
+    stats["post_generation_lag"] = current - completion if current is not None and completion is not None else None
     if known and current is not None:
         stats["oldest_lag"] = current - min_version
         # newest_lag is the age of the newest generation segment, not of the
@@ -166,13 +170,6 @@ def compute_sample_stats(
         # segment was produced (e.g. while the final tool call returned) is
         # counted here.
         stats["newest_lag"] = current - max_version
-        # The wait after generation completed, measured from the confirmed
-        # publication read at the completion event rather than from the newest
-        # segment. Unknown when that stamp was not captured — never silently
-        # replaced by ``newest_lag``, which counts releases that landed while
-        # the last tool call was still returning.
-        completion = _version_or_none(completion_weight_version)
-        stats["post_generation_lag"] = current - completion if completion is not None else None
         # Zero-effective known spans (fully masked out, or token_start ==
         # token_end) leave nothing to weight: undefined, reported as None
         # rather than a division crash.
@@ -185,7 +182,6 @@ def compute_sample_stats(
     else:
         stats["oldest_lag"] = None
         stats["newest_lag"] = None
-        stats["post_generation_lag"] = None
         # The numerator and its denominator travel with the lag so a run-level
         # mean can weight by tokens instead of by sample.
         stats["lag_token_sum"] = None
