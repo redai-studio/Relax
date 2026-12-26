@@ -1100,6 +1100,14 @@ class MegatronTrainRayActor(TrainRayActor):
                 f"expected parameter_sha256={expected.parameter_sha256}, actual={actual.parameter_sha256}"
             )
 
+    def _prepare_external_weights(self) -> None:
+        self.weights_backuper.materialize_shared_cpu_buffers()
+        # Subsequent role switches write the live buffer independently on each rank.
+        for chunk in self.model:
+            for module in chunk.modules():
+                if getattr(module, "_ple_load_group", None) is not None:
+                    module._detach_shared_ple()
+
     def _rebuild_dpo_reference(self, path: str) -> None:
         """Transactionally rebuild a frozen reference without touching
         optimizer state."""
@@ -1141,7 +1149,7 @@ class MegatronTrainRayActor(TrainRayActor):
             self.args.no_load_optim = True
             self.args.no_load_rng = True
             self.args.finetune = True
-            self.weights_backuper.materialize_shared_cpu_buffers()
+            self._prepare_external_weights()
             self._active_model_tag = None
             load_checkpoint(
                 self.model,
@@ -3389,7 +3397,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 old_ckpt_step = self.args.ckpt_step
                 self.args.ckpt_step = self.args.opd_teacher_ckpt_step
 
-            self.weights_backuper.materialize_shared_cpu_buffers()
+            self._prepare_external_weights()
             _, _ = load_checkpoint(
                 self.model,
                 None,
