@@ -185,11 +185,17 @@ env["FSDP_TURBO_ROOT"] = os.environ["FSDP_TURBO_ROOT"]
 env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(p for part in paths for p in part.split(os.pathsep) if p))
 # Use CANN's training operators and the libtorch shipped with the active interpreter.
 env.setdefault("SGL_KERNEL_NPU_SKIP_STANDARD_OPP", "1")
+# Both bundled ray-job launchers install the Ray CLI wrapper and inject generic defaults.
+# A caller can also set ray-job mode directly with its own worker environment.
+ray_launcher = os.environ["RELAX_ENTRYPOINT_MODE"] == "ray-job" and "RELAX_REAL_RAY" in os.environ
+worker_overrides = custom_env if ray_launcher or "_V41_RUNTIME_ENV_JSON" in os.environ else env
 # Without a submit-side path, let workers inherit the CANN libraries from Ray.
-lib_path = env.get("LD_LIBRARY_PATH", os.getenv("LD_LIBRARY_PATH"))
+lib_path = worker_overrides.get("LD_LIBRARY_PATH", os.getenv("LD_LIBRARY_PATH"))
 if lib_path:
     torch_lib = os.path.join(sysconfig.get_path("platlib"), "torch", "lib")
     env["LD_LIBRARY_PATH"] = os.pathsep.join(dict.fromkeys(filter(None, [*lib_path.split(os.pathsep), torch_lib])))
+else:
+    env.pop("LD_LIBRARY_PATH", None)
 env["RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES"] = "1"
 env["RAY_OVERRIDE_JOB_RUNTIME_ENV"] = "1"
 for key in (
@@ -197,10 +203,6 @@ for key in (
     "HCCL_CONNECT_TIMEOUT", "HCCL_EXEC_TIMEOUT",
 ):
     env.setdefault(key, os.environ[key])
-# Both bundled ray-job launchers install the Ray CLI wrapper and inject generic defaults.
-# A caller can also set ray-job mode directly with its own worker environment.
-ray_launcher = os.environ["RELAX_ENTRYPOINT_MODE"] == "ray-job" and "RELAX_REAL_RAY" in os.environ
-worker_overrides = custom_env if ray_launcher or "_V41_RUNTIME_ENV_JSON" in os.environ else env
 for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "PYTORCH_NPU_ALLOC_CONF"):
     env[key] = worker_overrides.get(key, os.environ[key])
 print(json.dumps(runtime))
