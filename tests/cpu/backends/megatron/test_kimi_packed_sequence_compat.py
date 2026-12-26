@@ -84,9 +84,10 @@ def test_kimi_forward_returns_mask_only_when_present(cp: int, has_labels: bool, 
     monkeypatch.setattr(parallel_state, "get_context_parallel_world_size", lambda: cp)
     monkeypatch.setattr(parallel_state, "get_context_parallel_rank", lambda: 0)
 
-    output = torch.randn(2, 3, 4, requires_grad=True)
-    labels = torch.ones(2, 3, dtype=torch.long) if has_labels else None
-    mask = torch.ones(2, 3) if has_mask else None
+    seq_len = 4
+    output = torch.randn(2, seq_len // cp, 4, requires_grad=True)
+    labels = torch.arange(2 * seq_len, dtype=torch.long).reshape(2, seq_len) if has_labels else None
+    mask = torch.arange(1, 2 * seq_len + 1, dtype=torch.float32).reshape(2, seq_len) if has_mask else None
     captured = {}
 
     def language_forward(**kwargs):
@@ -100,7 +101,7 @@ def test_kimi_forward_returns_mask_only_when_present(cp: int, has_labels: bool, 
     model.language_model = SimpleNamespace(forward=language_forward)
 
     result = model(
-        inputs_embeds=torch.zeros(3, 2, 4),
+        inputs_embeds=torch.zeros(seq_len, 2, 4),
         position_ids=None,
         attention_mask=None,
         labels=labels,
@@ -108,13 +109,24 @@ def test_kimi_forward_returns_mask_only_when_present(cp: int, has_labels: bool, 
         runtime_gather_output=False,
         packed_seq_params=None,
     )
+    expected_labels = labels[:, [0, 3]] if (cp > 1 and labels is not None) else labels
+    expected_mask = mask[:, [0, 3]] if (cp > 1 and mask is not None) else mask
     if cp > 1 and has_mask:
         assert isinstance(result, tuple) and len(result) == 2
-        assert result[0] is output and result[1] is mask
+        assert result[0] is output
+        assert result[1] is captured["loss_mask"]
+        torch.testing.assert_close(result[1], expected_mask, rtol=0, atol=0)
         logits_or_loss = result[0]
     else:
         assert result is output
         logits_or_loss = result
-    assert captured["labels"] is labels and captured["loss_mask"] is mask
+    if expected_labels is None:
+        assert captured["labels"] is None
+    else:
+        torch.testing.assert_close(captured["labels"], expected_labels, rtol=0, atol=0)
+    if expected_mask is None:
+        assert captured["loss_mask"] is None
+    else:
+        torch.testing.assert_close(captured["loss_mask"], expected_mask, rtol=0, atol=0)
     logits_or_loss.sum().backward()
     torch.testing.assert_close(output.grad, torch.ones_like(output))
