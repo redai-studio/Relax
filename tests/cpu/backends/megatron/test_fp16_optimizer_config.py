@@ -6,8 +6,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from megatron.core.optimizer import OptimizerConfig
 
 from relax.backends.megatron import arguments as megatron_arguments
+from relax.backends.megatron.model import _build_optimizer_config_kwargs
 from relax.utils.arguments import (
     _add_fp16_optimizer_arguments,
     get_slime_extra_args_provider,
@@ -201,10 +203,6 @@ def test_static_loss_scale_skips_dynamic_fallbacks_and_validation(monkeypatch):
 
 
 def test_static_loss_scale_leaves_unset_dynamic_values_alone(monkeypatch):
-    from megatron.core.optimizer import OptimizerConfig
-
-    from relax.backends.megatron.model import _build_optimizer_config_kwargs
-
     args = _optimizer_args(
         loss_scale=1024.0,
         use_precision_aware_optimizer=False,
@@ -255,8 +253,6 @@ def test_fp16_optimizer_invalid_values_fail_with_parameter_name(overrides, match
 
 @pytest.mark.parametrize("optimizer, expected_distributed", [("adam", True), ("sgd", False)])
 def test_bf16_unset_values_restore_native_megatron_defaults(monkeypatch, optimizer, expected_distributed):
-    from megatron.core.optimizer import OptimizerConfig
-
     args = _optimizer_args(fp16=False, optimizer=optimizer)
     args.seq_length = None
     args.vocab_size = None
@@ -295,10 +291,6 @@ def test_non_fp16_explicit_values_are_preserved(monkeypatch):
 
 
 def test_bf16_fallback_builds_valid_optimizer_config(monkeypatch):
-    from megatron.core.optimizer import OptimizerConfig
-
-    from relax.backends.megatron.model import _build_optimizer_config_kwargs
-
     args = _optimizer_args(fp16=False, bf16=True, params_dtype=torch.bfloat16)
     warnings = _capture_warnings(monkeypatch)
 
@@ -315,10 +307,6 @@ def test_bf16_fallback_builds_valid_optimizer_config(monkeypatch):
 
 
 def test_model_optimizer_kwargs_keep_explicit_fp16_values(monkeypatch):
-    from megatron.core.optimizer import OptimizerConfig
-
-    from relax.backends.megatron.model import _build_optimizer_config_kwargs
-
     args = _optimizer_args(
         initial_loss_scale=65536.0,
         min_loss_scale=2.0,
@@ -340,8 +328,6 @@ def test_model_optimizer_kwargs_keep_explicit_fp16_values(monkeypatch):
 
 
 def test_model_optimizer_kwargs_do_not_normalize_args(monkeypatch):
-    from relax.backends.megatron.model import _build_optimizer_config_kwargs
-
     args = _optimizer_args()
     warnings = _capture_warnings(monkeypatch)
     original_values = vars(args).copy()
@@ -357,10 +343,6 @@ def test_model_optimizer_kwargs_do_not_normalize_args(monkeypatch):
 
 
 def test_legacy_fp16_fallback_builds_valid_optimizer_config(monkeypatch):
-    from megatron.core.optimizer import OptimizerConfig
-
-    from relax.backends.megatron.model import _build_optimizer_config_kwargs
-
     args = _optimizer_args(use_distributed_optimizer=True, optimizer="adam")
     warnings = _capture_warnings(monkeypatch)
 
