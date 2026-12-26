@@ -12,7 +12,7 @@ import asyncio
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI
 from pydantic import BaseModel, Field
@@ -48,14 +48,14 @@ class ScaleHistoryItem(BaseModel):
     action: str
     status: str
     triggered_at: float
-    completed_at: Optional[float] = None
-    from_engines: Optional[int] = None
-    to_engines: Optional[int] = None
+    completed_at: float | None = None
+    from_engines: int | None = None
+    to_engines: int | None = None
     delta: int = 0
     reason: str = ""
     triggered_conditions: list[str] = Field(default_factory=list)
-    metrics_snapshot: Optional[dict[str, Any]] = None
-    error_message: Optional[str] = None
+    metrics_snapshot: dict[str, Any] | None = None
+    error_message: str | None = None
     # Carried through so the monitor buckets without re-parsing error_message.
     failure_categories: list[str] = Field(default_factory=list)
 
@@ -65,7 +65,7 @@ class ScaleHistoryResponse(BaseModel):
 
     history: list[ScaleHistoryItem]
     total_count: int
-    action_filter: Optional[str] = None
+    action_filter: str | None = None
     limit: int = 100
 
 
@@ -78,11 +78,11 @@ class AutoscalerStatusResponse(BaseModel):
     engine_observation: dict[str, Any]
     min_engines: int
     max_engines: int
-    last_scale_time: Optional[float] = None
-    last_scale_action: Optional[str] = None
-    last_decision: Optional[dict[str, Any]] = None
+    last_scale_time: float | None = None
+    last_scale_action: str | None = None
+    last_decision: dict[str, Any] | None = None
     pending_requests: list[dict[str, Any]] = Field(default_factory=list)
-    recent_metrics: Optional[dict[str, Any]] = None
+    recent_metrics: dict[str, Any] | None = None
     config: dict[str, Any] = Field(default_factory=dict)
     total_scale_operations: int = 0
 
@@ -104,49 +104,47 @@ class EnableRequest(BaseModel):
 class ScaleOutPolicyUpdate(BaseModel):
     """Request model for updating scale-out policy."""
 
-    token_usage_threshold: Optional[float] = Field(None, gt=0, le=1, description="Token usage threshold for scale-out")
-    queue_depth_per_engine: Optional[int] = Field(None, ge=0, description="Queue depth per engine threshold")
-    queue_time_p95_threshold: Optional[float] = Field(None, gt=0, description="P95 queue time threshold in seconds")
-    ttft_p95_threshold: Optional[float] = Field(None, gt=0, description="P95 TTFT threshold in seconds")
-    condition_duration_secs: Optional[float] = Field(None, ge=0, description="Condition duration before triggering")
-    max_delta: Optional[int] = Field(None, ge=1, description="Maximum engines to add in single scale-out")
+    token_usage_threshold: float | None = Field(None, gt=0, le=1, description="Token usage threshold for scale-out")
+    queue_depth_per_engine: int | None = Field(None, ge=0, description="Queue depth per engine threshold")
+    queue_time_p95_threshold: float | None = Field(None, gt=0, description="P95 queue time threshold in seconds")
+    ttft_p95_threshold: float | None = Field(None, gt=0, description="P95 TTFT threshold in seconds")
+    condition_duration_secs: float | None = Field(None, ge=0, description="Condition duration before triggering")
+    max_delta: int | None = Field(None, ge=1, description="Maximum engines to add in single scale-out")
 
 
 class ScaleInPolicyUpdate(BaseModel):
     """Request model for updating scale-in policy."""
 
-    token_usage_threshold: Optional[float] = Field(None, gt=0, lt=1, description="Token usage threshold for scale-in")
-    queue_depth_threshold: Optional[int] = Field(None, ge=0, description="Queue depth threshold for scale-in")
-    throughput_variance_threshold: Optional[float] = Field(None, ge=0, description="Throughput variance threshold")
-    condition_duration_secs: Optional[float] = Field(None, ge=0, description="Condition duration before triggering")
-    max_delta: Optional[int] = Field(None, ge=1, description="Maximum engines to remove in single scale-in")
-    projected_usage_max: Optional[float] = Field(
-        None, gt=0, le=1, description="Maximum projected usage after scale-in"
-    )
+    token_usage_threshold: float | None = Field(None, gt=0, lt=1, description="Token usage threshold for scale-in")
+    queue_depth_threshold: int | None = Field(None, ge=0, description="Queue depth threshold for scale-in")
+    throughput_variance_threshold: float | None = Field(None, ge=0, description="Throughput variance threshold")
+    condition_duration_secs: float | None = Field(None, ge=0, description="Condition duration before triggering")
+    max_delta: int | None = Field(None, ge=1, description="Maximum engines to remove in single scale-in")
+    projected_usage_max: float | None = Field(None, gt=0, le=1, description="Maximum projected usage after scale-in")
 
 
 class ConfigUpdateRequest(BaseModel):
     """Request model for updating autoscaler configuration."""
 
-    min_engines: Optional[int] = Field(None, ge=1, description="Minimum number of engines")
-    max_engines: Optional[int] = Field(None, ge=1, description="Maximum number of engines")
-    scale_out_cooldown_secs: Optional[float] = Field(None, ge=0, description="Cooldown after scale-out in seconds")
-    scale_in_cooldown_secs: Optional[float] = Field(None, ge=0, description="Cooldown after scale-in in seconds")
-    metrics_interval_secs: Optional[float] = Field(None, gt=0, description="Metrics collection interval in seconds")
-    evaluation_interval_secs: Optional[float] = Field(None, gt=0, description="Evaluation interval in seconds")
-    condition_window_secs: Optional[float] = Field(None, gt=0, description="Condition window in seconds")
-    min_coverage_scale_out: Optional[float] = Field(
+    min_engines: int | None = Field(None, ge=1, description="Minimum number of engines")
+    max_engines: int | None = Field(None, ge=1, description="Maximum number of engines")
+    scale_out_cooldown_secs: float | None = Field(None, ge=0, description="Cooldown after scale-out in seconds")
+    scale_in_cooldown_secs: float | None = Field(None, ge=0, description="Cooldown after scale-in in seconds")
+    metrics_interval_secs: float | None = Field(None, gt=0, description="Metrics collection interval in seconds")
+    evaluation_interval_secs: float | None = Field(None, gt=0, description="Evaluation interval in seconds")
+    condition_window_secs: float | None = Field(None, gt=0, description="Condition window in seconds")
+    min_coverage_scale_out: float | None = Field(
         None, gt=0, le=1, description="Minimum metrics coverage required to allow scale-out"
     )
-    min_coverage_scale_in: Optional[float] = Field(
+    min_coverage_scale_in: float | None = Field(
         None, gt=0, le=1, description="Minimum metrics coverage required to allow scale-in"
     )
-    scale_out_request_timeout_secs: Optional[float] = Field(
+    scale_out_request_timeout_secs: float | None = Field(
         None, gt=0, description="Per-request scale-out timeout in seconds forwarded to the Rollout service"
     )
-    rollout_service_url: Optional[str] = Field(None, description="Rollout service URL")
-    scale_out_policy: Optional[ScaleOutPolicyUpdate] = Field(None, description="Scale-out policy updates")
-    scale_in_policy: Optional[ScaleInPolicyUpdate] = Field(None, description="Scale-in policy updates")
+    rollout_service_url: str | None = Field(None, description="Rollout service URL")
+    scale_out_policy: ScaleOutPolicyUpdate | None = Field(None, description="Scale-out policy updates")
+    scale_in_policy: ScaleInPolicyUpdate | None = Field(None, description="Scale-in policy updates")
 
 
 class ConfigUpdateResponse(BaseModel):
@@ -167,13 +165,13 @@ class AutoscalerState:
 
     enabled: bool = False
     running: bool = False
-    last_scale_time: Optional[float] = None
-    last_scale_action: Optional[ScalingAction] = None
-    last_decision: Optional[ScalingDecision] = None
+    last_scale_time: float | None = None
+    last_scale_action: ScalingAction | None = None
+    last_decision: ScalingDecision | None = None
     pending_requests: list[dict[str, Any]] = field(default_factory=list)
     scale_history: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=1000))
     total_scale_operations: int = 0
-    last_error: Optional[str] = None
+    last_error: str | None = None
 
 
 # ===================== Autoscaler Service =====================
@@ -208,7 +206,7 @@ class AutoscalerService(Base):
     def __init__(
         self,
         healthy: Any,
-        pg: Optional[Any],
+        pg: Any | None,
         autoscaler_config: "AutoscalerConfig",
         role: str = "autoscaler",
     ) -> None:
@@ -222,8 +220,8 @@ class AutoscalerService(Base):
 
         # Runtime state
         self._state = AutoscalerState()
-        self._main_task: Optional[asyncio.Task] = None
-        self._http_session: Optional[Any] = None  # aiohttp.ClientSession
+        self._main_task: asyncio.Task | None = None
+        self._http_session: Any | None = None  # aiohttp.ClientSession
 
         logger.info(
             f"AutoscalerService initialized: min={self.config.min_engines}, "
@@ -676,7 +674,7 @@ class AutoscalerService(Base):
     async def get_scale_history(
         self,
         limit: int = 100,
-        action: Optional[str] = None,
+        action: str | None = None,
     ) -> ScaleHistoryResponse:
         history = list(self._state.scale_history)
 
