@@ -26,7 +26,8 @@ import torch.nn.functional
 
 from relax.backends.fsdp_turbo.models.glm5_next import build_glm5_next_turbo, glm5_next_token_nll, is_glm5_next
 from relax.backends.fsdp_turbo.router_precision import enable_qwen4_router_fp32
-from relax.backends.fsdp_turbo.sft_options import get_sft_model_options
+from relax.backends.fsdp_turbo.sft_options import SFTModelOptions, get_sft_model_options, set_sft_model_options
+from relax.backends.fsdp_turbo.turbo_config_utils import validate_turbo_config
 from relax.engine.sft.runtime import is_sft_mode
 from relax.utils.device import make_current_torch_device
 from relax.utils.env import Envs
@@ -69,10 +70,13 @@ def _pad_batch(
     tokens: Sequence[torch.Tensor],
     device: torch.device,
     pad_id_token: int | None = None,
+    *,
+    pad_multiple: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Right-pad tokens with ``pad_id_token``, using zero when it is
     omitted."""
     max_len = max(int(t.numel()) for t in tokens)
+    max_len += -max_len % pad_multiple
     input_ids = torch.full(
         (len(tokens), max_len), 0 if pad_id_token is None else pad_id_token, dtype=torch.long, device=device
     )
@@ -1308,6 +1312,15 @@ def sft_microbatch_loss(
     Positive ``mtp_loss_scaling`` adds the CP-aware MTP loss stashed by the
     patched forward.
     """
+    forward_nll = get_sft_model_options(model).native_nll
+    if forward_nll is not None:
+        nll_sums, token_counts = forward_nll(model, rollout_data, microbatch, device)
+        if not per_token_loss and nll_sums.numel() != len(microbatch):
+            raise ValueError("A native batch-mean head needs --calculate-per-token-loss for multi-sample SFT.")
+        return _normalize_sft_loss(
+            model, nll_sums, token_counts, num_local_samples, per_token_loss, step_token_count, None
+        )
+
     performance = getattr(getattr(model, "config", None), "relax_performance", None)
     if len(microbatch) > 1 and getattr(performance, "use_packing", False):
         from .packed_sft import packed_sft_loss
@@ -1342,6 +1355,20 @@ def sft_microbatch_loss(
         token_counts = token_counts.detach()
         dist.all_reduce(token_counts, op=dist.ReduceOp.SUM, group=ulysses_group)
 
+    return _normalize_sft_loss(
+        model, nll_sums, token_counts, num_local_samples, per_token_loss, step_token_count, mtp_loss_scaling
+    )
+
+
+def _normalize_sft_loss(
+    model: torch.nn.Module,
+    nll_sums: torch.Tensor,
+    token_counts: torch.Tensor,
+    num_local_samples: int,
+    per_token_loss: bool,
+    step_token_count: float | None,
+    mtp_loss_scaling: float | None,
+) -> tuple[torch.Tensor, dict[str, float]]:
     if per_token_loss:
         # Normalize the raw token sum by the grad-free whole-step constant.
         if step_token_count is None or float(step_token_count) <= 0:
@@ -1362,7 +1389,7 @@ def sft_microbatch_loss(
     else:
         sample_losses = nll_sums / token_counts.clamp(min=1.0)
         mean_loss = sample_losses.mean()
-        loss = mean_loss * (len(microbatch) / num_local_samples)
+        loss = mean_loss * (len(nll_sums) / num_local_samples)
         metrics = {"loss": float(mean_loss.detach().item())}
 
     mtp_loss = _take_mtp_loss(model) if mtp_loss_scaling else None
@@ -1372,10 +1399,10 @@ def sft_microbatch_loss(
             # by its token share in per-token mode.
             micro_share = float(mb_token_count.item()) / float(step_token_count)
         else:
-            micro_share = len(microbatch) / num_local_samples
+            micro_share = len(nll_sums) / num_local_samples
         loss = loss + mtp_loss_scaling * mtp_loss * micro_share
         metrics["mtp_loss"] = float(mtp_loss.detach().item())
-        metric_weight = float(mb_token_count.item()) if per_token_loss else float(len(microbatch))
+        metric_weight = float(mb_token_count.item()) if per_token_loss else float(len(nll_sums))
         metrics["mtp_numerator"] = metrics["mtp_loss"] * metric_weight
         metrics["mtp_denominator"] = metric_weight
     return loss, metrics
@@ -1393,6 +1420,11 @@ def sft_microbatch_nll_stats(
     PPL is ``exp(sum / count)`` after the DP-wide sum. Ulysses CP statistics
     are already CP-reduced; the actor's later deduplication counts tokens once.
     """
+    forward_nll = get_sft_model_options(model).native_nll
+    if forward_nll is not None:
+        nll_sums, token_counts = forward_nll(model, rollout_data, microbatch, device)
+        return float(nll_sums.sum().item()), int(token_counts.sum().item())
+
     performance = getattr(getattr(model, "config", None), "relax_performance", None)
     if len(microbatch) > 1 and getattr(performance, "use_packing", False):
         from .packed_sft import packed_sft_nll_stats
@@ -2190,6 +2222,11 @@ def _is_deepseek_v4(hf_config) -> bool:
     return False
 
 
+def _is_deepseek_v41(hf_config: Any) -> bool:
+    """V4.1 SFT requires the composite text and vision config."""
+    return hf_config.model_type == "deepseek_v41"
+
+
 def _apply_param_freeze(model: torch.nn.Module, args: Namespace) -> None:
     """Apply parameter freeze regexes to HF names before FSDP2 sharding.
 
@@ -2842,8 +2879,21 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     return turbo
 
 
-def build_turbo_model(args: Namespace, turbo_config, hf_config) -> torch.nn.Module:
+def build_turbo_model(args: Namespace, turbo_config, hf_config, *, tokenizer: Any = None) -> torch.nn.Module:
     """Build the configured model and wrap it with FSDPTurbo."""
+    is_qwen4_exp = _is_qwen4_exp(hf_config)
+    is_deepseek_v41 = _is_deepseek_v41(hf_config)
+    validate_turbo_config(
+        turbo_config, allow_cp=is_sft_mode(args), native_cp=is_qwen4_exp, native_kv_cp=is_deepseek_v41
+    )
+    if (
+        is_deepseek_v41
+        and turbo_config.distributed.kv_allgather_parallel_size > 1
+        and args.eval_interval is not None
+        and (args.eval_size is not None or args.eval_prompt_data)
+    ):
+        raise ValueError("DeepSeek V4.1 KV-AllGather supports training only. Disable --eval-interval or use CP=1.")
+
     # MoonEP's NPU backend still uses this legacy accelerator API.
     if not hasattr(torch.accelerator, "current_device"):
         torch.accelerator.current_device = torch.accelerator.current_device_index
@@ -2862,9 +2912,19 @@ def build_turbo_model(args: Namespace, turbo_config, hf_config) -> torch.nn.Modu
         }
         torch_dtype = dtype_map.get(str(raw_dtype).lower(), torch.bfloat16)
     logger.info(f"[fsdp_turbo] model.torch_dtype={raw_dtype!r} -> master dtype {torch_dtype}")
-    if is_glm5_next(hf_config):
+    if is_deepseek_v41:
+        from .checkpoint import validate_engram_checkpoint
+        from .deepseek_v41 import PAD_MULTIPLE, build_model, forward_nll, load_weights
+
+        model = build_model(args.hf_checkpoint, tokenizer, turbo_config, torch_dtype)
+        _apply_param_freeze(model, args)
+        turbo = FSDPTurbo(config=turbo_config, model=model)
+        validate_engram_checkpoint(args, turbo.model)
+        load_weights(turbo.model, args.hf_checkpoint)
+        set_sft_model_options(turbo.model, SFTModelOptions(native_nll=forward_nll, pad_multiple=PAD_MULTIPLE))
+    elif is_glm5_next(hf_config):
         turbo = build_glm5_next_turbo(args, turbo_config, torch_dtype)
-    elif _is_qwen4_exp(hf_config):
+    elif is_qwen4_exp:
         turbo = _build_qwen4_exp_turbo(args, turbo_config, torch_dtype)
     elif _is_deepseek_v4(hf_config):
         # 5L/256E ≈ 67 GiB BF16 — larger than one 61 GiB NPU — so the full
