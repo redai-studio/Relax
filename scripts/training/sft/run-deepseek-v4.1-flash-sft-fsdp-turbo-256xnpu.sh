@@ -13,13 +13,14 @@ EXP_NAME="${EXP_NAME:-deepseek-v4.1-flash-sft-fsdp-turbo-256xnpu}"
 now=$(date +%Y%m%d-%H%M%S)
 
 # Each CP group reads a full sequence. Relax takes a per-rank token budget.
-KV_CP=$(python3 - "$TURBO_CONFIG" <<'PYCFG'
+read -r KV_CP MBS < <(python3 - "$TURBO_CONFIG" <<'PYCFG'
 import sys
 
 import yaml
 
 with open(sys.argv[1]) as f:
-    print(int(yaml.safe_load(f)["distributed"]["kv_allgather_parallel_size"]))
+    config = yaml.safe_load(f)
+    print(int(config["distributed"]["kv_allgather_parallel_size"]), int(config["data"]["batch_size"]))
 PYCFG
 )
 
@@ -53,7 +54,7 @@ SFT_ARGS=(
     --loss-type sft
     --num-rollout "${NUM_STEPS:-50}"
     --global-batch-size 512
-    --micro-batch-size "${MICRO_BATCH_SIZE:-1}"
+    --micro-batch-size "${MICRO_BATCH_SIZE:-$MBS}"
     --max-tokens-per-gpu "$((32768 / KV_CP))"
     --context-parallel-size "$KV_CP"
     --seq-length 32768
@@ -119,8 +120,7 @@ if [[ "${DRY_RUN:-0}" == 1 ]]; then
         python3 -m relax.entrypoints.train "${TRAIN_ARGS[@]}"
 fi
 
-: "${FSDP_TURBO_ROOT:?Set FSDP_TURBO_ROOT to the shared FSDPTurbo checkout}"
-FSDP_TURBO_ROOT="$(cd -- "$FSDP_TURBO_ROOT" && pwd -P)"
+FSDP_TURBO_ROOT="${FSDP_TURBO_ROOT:-/root/FSDPTurbo}"
 : "${GLOO_SOCKET_IFNAME:?Set GLOO_SOCKET_IFNAME to the inter-host interface shared by all hosts}"
 export RAY_JOBS_ADDRESS="${RAY_JOBS_ADDRESS:-${RAY_JOB_ADDRESS:?Set RAY_JOB_ADDRESS to the Ray dashboard URL}}"
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
@@ -133,7 +133,7 @@ export HCCL_NPU_SOCKET_PORT_RANGE="${HCCL_NPU_SOCKET_PORT_RANGE:-auto}"
 export HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-900}"
 export HCCL_EXEC_TIMEOUT="${HCCL_EXEC_TIMEOUT:-900}"
 test -r "$HF_CHECKPOINT/model.safetensors.index.json" || { echo "Missing checkpoint index" >&2; exit 1; }
-test -r "$FSDP_TURBO_ROOT/fsdp_turbo/__init__.py" || { echo "Missing FSDPTurbo checkout" >&2; exit 1; }
+test -r "$FSDP_TURBO_ROOT/fsdp_turbo/__init__.py" || { echo "Missing FSDPTurbo in $FSDP_TURBO_ROOT" >&2; exit 1; }
 test -s "$DATA_PATH" || { echo "Missing training data" >&2; exit 1; }
 
 # SFT writes its cursor before the first model save. Check the final paths, including CLI overrides.
@@ -164,6 +164,7 @@ fi
 RUNTIME_ENV_JSON=$(python3 - <<'PY'
 import json
 import os
+import sysconfig
 
 runtime = json.loads(os.getenv("RUNTIME_ENV_JSON") or "{}")
 overrides = json.loads(os.getenv("_V41_RUNTIME_ENV_JSON") or "{}")
@@ -172,13 +173,21 @@ runtime.update(overrides)
 env = runtime.setdefault("env_vars", {})
 paths = [
     os.environ["FSDP_TURBO_ROOT"], os.environ["RELAX"],
+    os.environ.get("MEGATRON_BRIDGE_SRC", "/root/Megatron-Bridge/src"),
+    os.environ.get("MINDSPEED", "/root/MindSpeed"),
+    os.environ.get("MEGATRON", "/root/Megatron-LM"),
     custom_env.pop("PYTHONPATH", ""), env.get("PYTHONPATH", os.getenv("PYTHONPATH", "")),
 ]
 env.update(custom_env)
 env["FSDP_TURBO_ROOT"] = os.environ["FSDP_TURBO_ROOT"]
 if os.environ.get("FSDPTURBO_ADMIN_KEY_FILE"):
     env.setdefault("FSDPTURBO_ADMIN_KEY_FILE", os.environ["FSDPTURBO_ADMIN_KEY_FILE"])
-env["PYTHONPATH"] = os.pathsep.join(filter(None, paths))
+env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(p for part in paths for p in part.split(os.pathsep) if p))
+# Use CANN's training operators and the libtorch shipped with the active interpreter.
+env.setdefault("SGL_KERNEL_NPU_SKIP_STANDARD_OPP", "1")
+torch_lib = os.path.join(sysconfig.get_path("platlib"), "torch", "lib")
+lib_paths = env.get("LD_LIBRARY_PATH", os.getenv("LD_LIBRARY_PATH", "")).split(os.pathsep)
+env["LD_LIBRARY_PATH"] = os.pathsep.join(dict.fromkeys(filter(None, [*lib_paths, torch_lib])))
 env["RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES"] = "1"
 env["RAY_OVERRIDE_JOB_RUNTIME_ENV"] = "1"
 for key in (
