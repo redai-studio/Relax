@@ -285,11 +285,11 @@ for key in ("SGLANG_NPU_DSV41_FUSE_SINKHORN", "SGLANG_NPU_DSV41_FUSE_DECODE"):
     workers[key] = env.get(key, os.getenv(key, "1"))
 for key in (
     "GLOO_SOCKET_IFNAME", "HCCL_SOCKET_IFNAME", "TP_SOCKET_IFNAME", "HCCL_NPU_SOCKET_PORT_RANGE",
-    "HCCL_CONNECT_TIMEOUT", "HCCL_EXEC_TIMEOUT", "PYTORCH_NPU_ALLOC_CONF",
-    "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+    "HCCL_CONNECT_TIMEOUT", "HCCL_EXEC_TIMEOUT",
 ):
-    # Prefer explicit worker overrides, then the recipe, over ray-job.sh's generic thread defaults.
-    workers[key] = custom_env.get(key, os.environ[key])
+    workers[key] = env.get(key, os.environ[key])
+for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "PYTORCH_NPU_ALLOC_CONF"):
+    workers[key] = worker_overrides.get(key, os.environ[key])
 env.update(workers)
 names = [
     *workers,
