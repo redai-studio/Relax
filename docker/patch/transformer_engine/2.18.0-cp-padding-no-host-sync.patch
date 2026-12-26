@@ -112,3 +112,93 @@
  
              if self.capturable:
                  # If the optimizer is capturable, then if there's a grad scaler it works
+--- a/transformer_engine/pytorch/module/linear.py
++++ b/transformer_engine/pytorch/module/linear.py
+@@ -157,6 +157,7 @@
+     # --- Misc ---
+     cpu_offloading: bool
+     is_grad_enabled: bool
++    all_gather_gemm: Optional[Callable] = None
+
+
+ @dataclass(slots=True)
+@@ -308,6 +309,14 @@
+         parallel_mode == "column" and sequence_parallel and not ub_overlap_ag_fprop
+     )
+
++    if args.all_gather_gemm is not None and (
++        not with_input_all_gather_nccl or tp_group is None or tp_world_size < 2
++        or not fp8 or bias is not None or args.custom or debug or output_quantizer is not None
++        or backward_override is not None or ub_overlap_rs_fprop or cpu_offloading
++        or args.ub_bulk_dgrad or args.ub_bulk_wgrad
++    ):
++        raise RuntimeError("Custom all-gather GEMM requires a bias-free FP8 NCCL column projection")
++
+     # Amax reduction group for the input quantizer (column-parallel sequence parallel)
+     set_quantizer_amax_reduction_group(
+         input_quantizer,
+@@ -369,10 +378,11 @@
+             quantizer = input_quantizer
+             quantizer.set_usage(rowwise=True, columnwise=False)
+         if with_input_all_gather_nccl:  # Perform NCCL all-gather
+-            inputmat_total, _ = gather_along_first_dim(
++            inputmat_total, gather_work = gather_along_first_dim(
+                 inputmat,
+                 tp_group,
+                 quantizer=quantizer,
++                async_op=args.all_gather_gemm is not None,
+             )
+         elif ub_overlap_ag_fprop:  # Initialize Userbuffers all-gather
+             inputmat_total, _ = fill_userbuffers_buffer_for_all_gather(
+@@ -489,17 +499,23 @@
+     # Note: y = x * w^T
+     # ------------------------------------------------------
+     nvtx_range_push(f"{nvtx_label}.gemm")
+-    gemm_out, *_, reduce_scatter_out = general_gemm(
+-        weightmat,
+-        inputmat_total,
+-        quantization_params=output_quantizer,
+-        out_dtype=activation_dtype,
+-        bias=bias,
+-        use_split_accumulator=use_split_accumulator,
+-        ub=ub_obj,
+-        ub_type=ub_type,
+-        extra_output=reduce_scatter_out,
+-    )
++    if args.all_gather_gemm is not None:
++        # The callback must wait for the gather before reading the collected input.
++        gemm_out = args.all_gather_gemm(
++            args, weightmat, inputmat, inputmat_total, gather_work, use_split_accumulator
++        )
++    else:
++        gemm_out, *_, reduce_scatter_out = general_gemm(
++            weightmat,
++            inputmat_total,
++            quantization_params=output_quantizer,
++            out_dtype=activation_dtype,
++            bias=bias,
++            use_split_accumulator=use_split_accumulator,
++            ub=ub_obj,
++            ub_type=ub_type,
++            extra_output=reduce_scatter_out,
++        )
+     nvtx_range_pop(f"{nvtx_label}.gemm")
+     # ------------------------------------------------------
+     # Finished forward GEMM...
+@@ -1801,6 +1817,8 @@
+         is_first_microbatch: Optional[bool] = None,
+         fp8_output: Optional[bool] = False,
+         fp8_grad: Optional[bool] = False,
++        *,
++        all_gather_gemm: Optional[Callable] = None,
+     ) -> Union[torch.Tensor, Tuple[torch.Tensor, ...]]:
+         """
+         Apply the linear transformation to the input.
+@@ -1981,6 +1999,7 @@
+                 # misc
+                 cpu_offloading=is_cpu_offload_enabled(),
+                 is_grad_enabled=is_grad_enabled,
++                all_gather_gemm=all_gather_gemm,
+             )
+             out, new_weight_workspace = linear_fn(
+                 *autograd_ctx,

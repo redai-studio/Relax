@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """Check the public MoK configuration gate before allocating model weights."""
 
+import argparse
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -32,6 +34,275 @@ def _config(**overrides):
 
 def test_mok_fsdp_accepts_native_bf16_gradient_accumulation():
     _config()
+
+
+def _parse_fp8_args(*extra: str) -> argparse.Namespace:
+    from megatron.training.arguments import add_megatron_arguments
+
+    from relax.utils.arguments import get_slime_extra_args_provider
+
+    parser = get_slime_extra_args_provider()(add_megatron_arguments(argparse.ArgumentParser(allow_abbrev=False)))
+    options = "--bf16 --fp8-format hybrid --fp8-recipe tensorwise --megatron-to-hf-mode bridge".split()
+    return parser.parse_args([*options, *extra], namespace=argparse.Namespace(train_backend="megatron"))
+
+
+@pytest.fixture
+def fp8_mok_args() -> argparse.Namespace:
+    from relax.utils.arguments import _resolve_fp8_targets
+
+    args = _parse_fp8_args(
+        "--moe-megakernel-backend", "mok", "--use-megatron-fsdp", "--fp8-target-modules", "routed-experts"
+    )
+    args.moe_megakernel_backend_config = {"fsdp_bf16": True, "shared_expert_mode": "native"}
+    _resolve_fp8_targets(args)
+    return args
+
+
+def test_mok_targeted_fp8_keeps_bf16_storage_and_binds_weight_refresh(fp8_mok_args: argparse.Namespace) -> None:
+    from relax.backends.megatron.fp8.mok_hybrid import before_step
+    from relax.utils.arguments import _resolve_fp8_targets
+    from relax.utils.misc import load_function
+
+    args = fp8_mok_args
+    _resolve_fp8_targets(args)  # Revalidation must preserve the selected format and step hook.
+    # A global FP8 autocast would make MCore reject the split BF16 MoK parameters.
+    config = _config(fp8=args.fp8, fp8_recipe=args.fp8_recipe)
+    assert config.fp8 is None and args.fp8_target_format == "hybrid"
+    assert load_function(args.custom_megatron_before_train_step_hook_path) is before_step
+
+    args.mtp_only_training = True
+    with pytest.raises(ValueError, match="mtp-only-training"):
+        _resolve_fp8_targets(args)
+
+    attention = _parse_fp8_args("--fp8-target-modules", "attention")
+    _resolve_fp8_targets(attention)
+    assert attention.fp8 is None and attention.custom_megatron_before_train_step_hook_path is None
+
+    global_fp8 = _parse_fp8_args()
+    _resolve_fp8_targets(global_fp8)
+    assert global_fp8.fp8 == "hybrid"
+
+
+@pytest.mark.parametrize(
+    "setting,error",
+    [
+        ("qwen38_fp8_projections: true", "fp8-target-modules"),
+        ("mok_fp8_overlap_dx_dw: 'false'", "boolean"),
+    ],
+)
+def test_fp8_rejects_legacy_and_mistyped_yaml(tmp_path, setting: str, error: str) -> None:
+    from megatron.training.arguments import add_megatron_arguments
+
+    from relax.utils.arguments import (
+        _resolve_fp8_targets,
+        apply_custom_config_overrides,
+        get_slime_extra_args_provider,
+    )
+
+    config = tmp_path / "recipe.yaml"
+    config.write_text(setting)
+    parser = get_slime_extra_args_provider()(add_megatron_arguments(argparse.ArgumentParser(allow_abbrev=False)))
+    args = parser.parse_args(
+        ["--loss-type", "sft", "--custom-config-path", str(config)],
+        namespace=argparse.Namespace(train_backend="megatron"),
+    )
+    apply_custom_config_overrides(args)
+    with pytest.raises(ValueError, match=error):
+        _resolve_fp8_targets(args)
+
+
+@pytest.mark.parametrize("last_stage,shared,expected", [(True, True, 1), (True, False, 2), (False, True, 0)])
+def test_fp8_counts_physical_mtp_layers_on_each_stage(
+    monkeypatch: pytest.MonkeyPatch, last_stage: bool, shared: bool, expected: int
+) -> None:
+    from argparse import Namespace
+
+    from megatron.core import parallel_state
+
+    from relax.backends.megatron.fp8 import local_mtp_layer_count
+
+    monkeypatch.setattr(parallel_state, "is_pipeline_last_stage", lambda: last_stage)
+    args = Namespace(enable_mtp_training=True, mtp_num_layers=2, mtp_use_repeated_layer=shared)
+    assert local_mtp_layer_count(args) == expected
+
+
+def test_fp8_loss_only_stage_skips_projection_and_mok_work() -> None:
+    from argparse import Namespace
+
+    from torch import nn
+
+    from relax.backends.megatron.fp8.mok_binding import configure_mok
+    from relax.backends.megatron.fp8.mok_hybrid import before_step
+    from relax.backends.megatron.fp8.precision import configure_projections
+
+    # In Et*2|t*2m|L the loss stage owns neither decoder nor MTP layers.
+    model = nn.Module()
+    model.config = _config()
+    model.decoder = nn.Module()
+    model.decoder.layers = nn.ModuleList()
+    model.mtp_process = False
+    args = Namespace(
+        bf16=True,
+        enable_mtp_training=True,
+        mtp_num_layers=1,
+        use_megatron_fsdp=True,
+        moe_megakernel_backend="mok",
+        moe_megakernel_backend_config=model.config.moe_megakernel_backend_config,
+    )
+    assert configure_projections(model, args, post_process=True) == {}
+    assert model.config.quant_recipe is None
+    configure_mok(model, args, post_process=True)
+    wrapped = nn.Module()
+    wrapped.module = model
+    before_step(args, 0, 0, [wrapped], None, None)
+
+    # Conversely, a standalone MTP stage must still reject a missing MTP layer.
+    model.mtp_process = True
+    with pytest.raises(ValueError, match="Expected 1 local MTP"):
+        configure_mok(model, args, post_process=False)
+
+
+@pytest.fixture
+def mixed_mok_model(monkeypatch: pytest.MonkeyPatch) -> torch.nn.Module:
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from megatron.core.transformer.moe.megakernel.mok import backend as mok_backend
+    from torch import nn
+
+    model = nn.Module()
+    model.config = config = _config(num_layers=2, moe_layer_freq=[0, 1])
+    model.decoder = nn.Module()
+    dense, routed = nn.Module(), nn.Module()
+    model.decoder.layers = nn.ModuleList([dense, routed])
+    dense.is_moe_layer = False
+    dense.mlp = nn.Linear(256, 256, device="meta")
+    routed.is_moe_layer = True
+    routed.mlp = nn.Module()
+    experts = routed.mlp.experts = nn.Module()
+    experts.linear_fc1, experts.linear_fc2 = nn.Module(), nn.Module()
+    for index in range(config.num_moe_experts):
+        for fc, shape in ((experts.linear_fc1, (512, 256)), (experts.linear_fc2, (256, 256))):
+            weight = torch.empty(shape, device="meta", dtype=config.params_dtype)
+            fc.register_parameter(f"weight{index}", nn.Parameter(weight))
+    routed.mlp.megakernel_fuses_shared_expert = False
+    if hasattr(mok_backend.MoKMegakernel, "fsdp_main_grad_views"):
+        functional = ModuleType("mok.functional")
+        functional.MoKConfig = SimpleNamespace
+        monkeypatch.setitem(sys.modules, "mok.functional", functional)
+        backend = mok_backend.MoKMegakernel(config, None, experts, None, config.num_moe_experts)
+    else:
+        # Hopper CI lacks the Blackwell MoK constructor. Expose only the metadata
+        # consumed by the binding code, with the same live split parameters.
+        class RoutedExperts(nn.Module):
+            fsdp_bf16 = True
+            ultra_ep = swiglu_limit = situ_beta = _relax_routed_forward = None
+            num_local_experts = config.num_moe_experts
+            hidden_size = config.hidden_size
+            intermediate_size = config.moe_ffn_hidden_size
+            autograd_routed_parameters = tuple(experts.parameters())
+
+            def fsdp_main_grad_views(self) -> None:
+                raise AssertionError("Binding must not access gradient buffers")
+
+        monkeypatch.setattr(mok_backend, "MoKMegakernel", RoutedExperts)
+        backend = RoutedExperts()
+
+    routed.mlp.megakernel_experts = backend
+    return model
+
+
+@pytest.mark.parametrize("experts,freq", [(None, 1), (4, [0, 0])])
+def test_fp8_mok_rejects_globally_dense_model(
+    fp8_mok_args: argparse.Namespace, experts: int | None, freq: int | list[int]
+) -> None:
+    from relax.backends.megatron.fp8.mok_binding import configure_mok
+
+    model = torch.nn.Module()
+    language = model.language_model = torch.nn.Module()
+    language.config = _config(
+        num_layers=2, num_moe_experts=experts, moe_ffn_hidden_size=256 if experts else None, moe_layer_freq=freq
+    )
+    language.decoder = torch.nn.Module()
+    language.decoder.layers = torch.nn.ModuleList([torch.nn.Module()])
+    language.decoder.layers[0].is_moe_layer = False
+    with pytest.raises(ValueError, match="routed-experts.*MoE layer"):
+        configure_mok(model, fp8_mok_args)
+
+
+def test_fp8_mok_skips_dense_layers_and_requires_routed_bindings(
+    mixed_mok_model: torch.nn.Module, fp8_mok_args: argparse.Namespace
+) -> None:
+    from relax.backends.megatron.fp8.mok_binding import configure_mok
+    from relax.backends.megatron.fp8.mok_hybrid import before_step
+
+    model, args = mixed_mok_model, fp8_mok_args
+    # A mixed model may have a pipeline stage with only the first, dense layer.
+    routed = model.decoder.layers.pop(1)
+    configure_mok(model, args)
+    assert before_step(args, 0, 0, [model], None, None) is None
+
+    model.decoder.layers.append(routed)
+    backend = routed.mlp.megakernel_experts
+    del routed.mlp.megakernel_experts
+    with pytest.raises(ValueError, match="at local layer 1"):
+        configure_mok(model, args)
+    routed.mlp.megakernel_experts = backend
+    experts = routed.mlp.experts
+    experts.linear_fc2.weight0.requires_grad_(False)
+    with pytest.raises(ValueError, match="frozen routed expert weights"):
+        configure_mok(model, args)
+    experts.linear_fc2.weight0.requires_grad_(True)
+    configure_mok(model, args)
+    before_step(args, 0, 0, [model], None, None)
+    assert callable(backend._relax_routed_forward)
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["optimizer", "schedule-error"])
+def test_fp8_mok_train_one_step_releases_cached_weights(
+    monkeypatch: pytest.MonkeyPatch, mixed_mok_model: torch.nn.Module, fp8_mok_args: argparse.Namespace, fail: bool
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from relax.backends.megatron import model as trainer
+    from relax.backends.megatron.fp8 import mok_hybrid
+    from relax.backends.megatron.fp8.mok_binding import configure_mok
+
+    model, args = mixed_mok_model, fp8_mok_args
+    configure_mok(model, args)
+    backend = model.decoder.layers[1].mlp.megakernel_experts
+    model.zero_grad_buffer = Mock()
+    args.seq_length, args.micro_batch_size = 8, 1
+    monkeypatch.setattr(trainer, "get_args", lambda: args)
+    monkeypatch.setattr(trainer.mpu, "is_pipeline_last_stage", lambda **_: False)
+    monkeypatch.setattr(trainer, "_is_global_zero_token_step", lambda _: False)
+    # Only the device cast is external. Use the real step hook, weight cache and cleanup.
+    monkeypatch.setattr(mok_hybrid, "_weight_group", lambda weights: torch.empty(1))
+
+    def schedule(**kwargs: object) -> list:
+        weights = mok_hybrid._weights(backend, backend.autograd_routed_parameters)
+        assert backend._routed_weight_view_cache is weights
+        if fail:
+            raise RuntimeError("schedule failed")
+        return []
+
+    def step() -> tuple[bool, float, int]:
+        assert backend._routed_weight_view_cache is None
+        return True, 1.0, 0
+
+    monkeypatch.setattr(trainer, "get_forward_backward_func", lambda: schedule)
+    optimizer = SimpleNamespace(zero_grad=Mock(), step=Mock(side_effect=step))
+    inputs = (args, 1, 0, [], [model], optimizer, SimpleNamespace(step=Mock()), 1, 1)
+    if fail:
+        with pytest.raises(RuntimeError, match="schedule failed"):
+            trainer.train_one_step(*inputs)
+        optimizer.step.assert_not_called()
+    else:
+        trainer.train_one_step(*inputs)
+        optimizer.step.assert_called_once()
+    assert backend._routed_weight_view_cache is None
+    assert backend._hybrid_stats == [1, 0, 0]
 
 
 def test_mok_ordinary_ddp_still_requires_fused_accumulation():

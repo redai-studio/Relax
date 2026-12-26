@@ -132,6 +132,23 @@ def test_qwen38_lora_rejects_unsupported_modes(case, setting, value, message):
         resolve_lora_targets(model, args.lora_target_modules, args)
 
 
+def test_qwen38_lora_rejects_only_wrapped_packed_projections(case):
+    model, args = case
+    args.fp8_target_modules = ["attention"]
+    args.lora_target_modules = ["linear_proj"]
+    packed = torch.nn.Linear(2, 2)
+    packed._relax_fp8_projection = object()
+    model.linear_qkv = packed
+    model.linear_proj = torch.nn.Module()
+    model.linear_proj.to_wrap = torch.nn.Linear(2, 2)
+    finalize_lora_models([model], args)
+
+    model.linear_qkv = torch.nn.Module()
+    model.linear_qkv.to_wrap = packed
+    with pytest.raises(ValueError, match="packed FP8"):
+        finalize_lora_models([model], args)
+
+
 def test_qwen38_lora_rejects_streamed_ple_only_when_requested(case, monkeypatch):
     model, args = case
     monkeypatch.setenv("RELAX_QWEN38_PLE_STREAMED", "1")

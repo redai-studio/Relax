@@ -1704,11 +1704,14 @@ def train_one_step(
 
     collect_manual_gc(args)
 
+    after_backward = None
     if args.custom_megatron_before_train_step_hook_path:
         from relax.utils.misc import load_function
 
         custom_before_train_step_hook = load_function(args.custom_megatron_before_train_step_hook_path)
-        custom_before_train_step_hook(args, rollout_id, step_id, model, optimizer, opt_param_scheduler)
+        after_backward = custom_before_train_step_hook(
+            args, rollout_id, step_id, model, optimizer, opt_param_scheduler
+        )
 
     # Fetch only after optimizer-state offload and gradient cleanup, before
     # the native schedule needs the fixed accumulation count.
@@ -1982,6 +1985,9 @@ def train_one_step(
         span("forward_backward", "relax.train.forward_backward"),
         scoped_aten_no_fill(),
     ):
+        # A step hook may own temporary buffers shared by all microbatches.
+        if callable(after_backward):
+            hooks.callback(after_backward)
         if pipeline_adam is not None:
             # Start each transfer after the first local recompute group.
             for chunk in model:
