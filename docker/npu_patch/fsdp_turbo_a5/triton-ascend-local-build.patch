@@ -1,0 +1,14 @@
+diff --git a/third_party/ascend/build/setup_patch.py b/third_party/ascend/build/setup_patch.py
+--- a/third_party/ascend/build/setup_patch.py
++++ b/third_party/ascend/build/setup_patch.py
+@@ -530,9 +530,9 @@ def patch_module(mod):
+         def run(self):
+             mod.add_links(external_only=True)
+             bdist_wheel.run(self)
+ 
+-            if is_manylinux:
++            if is_manylinux and not mod.check_env_flag("TRITON_ASCEND_SKIP_AUDITWHEEL"):
+                 file = glob.glob(os.path.join(self.dist_dir, "*-linux_*.whl"))[0]
+                 auditwheel_cmd = [
+                     "auditwheel",
+                     "-v",

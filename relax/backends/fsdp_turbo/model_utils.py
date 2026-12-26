@@ -2625,12 +2625,14 @@ def _qwen4_exp_fsdp_order(model: torch.nn.Module, distributed: Any) -> Iterator[
 
     set_prefetch = fsp.set_modules_to_prefetch
 
-    def _configure(root, modules, plan, experts, moe_blocks):
+    def _configure(root, modules, plan, *expert_mappings):
+        # Older FSDPTurbo calls this hook without expert ownership mappings.
         if root is not model:
-            return set_prefetch(root, modules, plan, experts, moe_blocks)
+            return set_prefetch(root, modules, plan, *expert_mappings)
 
         # Turbo reuses these mappings for backward hooks and forward A2A waits.
-        if distributed.ep_plan is not None and distributed.ep_plan.apply_efsdp_modules:
+        if expert_mappings and distributed.ep_plan is not None and distributed.ep_plan.apply_efsdp_modules:
+            experts, moe_blocks = expert_mappings
             owners, blocks = fsp.get_layer_expert_units(root, distributed.ep_plan, dense)
             experts.clear()
             experts.update(owners)
@@ -2638,9 +2640,9 @@ def _qwen4_exp_fsdp_order(model: torch.nn.Module, distributed: Any) -> Iterator[
             moe_blocks.update(blocks)
 
         if not plan.num_to_forward_prefetch:
-            return set_prefetch(root, modules, plan, experts, moe_blocks)
+            return set_prefetch(root, modules, plan, *expert_mappings)
         if plan.num_to_backward_prefetch:
-            set_prefetch(root, modules, replace(plan, num_to_forward_prefetch=0), experts, moe_blocks)
+            set_prefetch(root, modules, replace(plan, num_to_forward_prefetch=0), *expert_mappings)
 
         forward = replace(plan, num_to_backward_prefetch=0)
         modules.clear()
@@ -2650,12 +2652,12 @@ def _qwen4_exp_fsdp_order(model: torch.nn.Module, distributed: Any) -> Iterator[
             if visual is not None:
                 vision = {unit: dense.pop(unit) for unit in visual.modules() if unit in dense}
                 if vision:
-                    set_prefetch(root, vision, forward, experts, moe_blocks)
+                    set_prefetch(root, vision, forward, *expert_mappings)
             for unit in (model.model, model.model.get_input_embeddings()):
                 if unit in dense:
                     modules[unit] = dense[unit]
         modules.update(dense)
-        set_prefetch(root, modules, forward, experts, moe_blocks)
+        set_prefetch(root, modules, forward, *expert_mappings)
 
     fsp.get_fsdp_modules = _post_order
     fsp.set_modules_to_prefetch = _configure
