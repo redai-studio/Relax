@@ -219,7 +219,8 @@ def _bypass_output_layer(
     assert mtp_output_layer_calls >= 0, f"{mtp_output_layer_calls=}"
     output_layer = _find_lm_output_layer(model)
     if output_layer is None:
-        if grpo_response_head:
+        # Only the final virtual chunk on the last PP rank owns the head.
+        if grpo_response_head and unwrap_model(model).post_process:
             raise ValueError("Chunked GRPO could not find the main LM head")
         yield None
         return
@@ -232,7 +233,7 @@ def _bypass_output_layer(
     ):
         raise ValueError("Chunked GRPO head requires an unscaled, unwrapped vocabulary-parallel head")
     if recompute_chunks and getattr(getattr(base_head, "config", None), "defer_embedding_wgrad_compute", False):
-        raise ValueError("Chunked SFT recomputation requires deferred embedding wgrad off in the model config")
+        raise ValueError("Chunked head recomputation requires deferred embedding wgrad off in the model config")
 
     original_forward = output_layer.forward
     sp_enabled = bool(getattr(base_head, "sequence_parallel", False))
@@ -291,7 +292,7 @@ def _bypass_output_layer(
         call_weight = weight if weight is not None else deferred_weight
         w = call_weight if call_weight is not None else output_layer.weight
         if w is None:
-            raise RuntimeError("Unable to resolve lm_head weight for chunked SFT loss")
+            raise RuntimeError("Unable to resolve the LM head weight for chunked projection")
         if input_.dtype != w.dtype:
             input_ = input_.to(w.dtype)
         if labels is not None:
@@ -386,7 +387,6 @@ def _bypass_output_layer(
     _chunked_call._relax_unfused_head_wgrad = unfused_head_wgrad
     _chunked_call._relax_chunked_grad_overlap_safe = getattr(output_layer, "_relax_chunked_grad_overlap_safe", False)
     _chunked_call._relax_supports_selective_rows = supports_selective_head_rows(base_head)
-    _chunked_call._relax_grpo_response_head = grpo_response_head
     output_layer.forward = _passthrough
     try:
         yield _chunked_call
@@ -638,7 +638,7 @@ def _configure_chunked_head_grad_sync(args: Namespace, model: Sequence[DDP]) -> 
     """Install the chunked head's completion policy after DDP builds
     buckets."""
     sft_head = args.loss_type == "sft" and args.sft_chunked_logits and args.recompute_loss_function
-    if not (getattr(args, "overlap_grad_reduce", False) and (sft_head or _use_grpo_response_head(args))):
+    if not (getattr(args, "overlap_grad_reduce", False) and (sft_head or _use_rl_selective_logits(args))):
         return
     if (
         not getattr(args, "untie_embeddings_and_output_weights", False)
@@ -1177,54 +1177,37 @@ def _restore_micro_batch_output_order(values: list, micro_batch_indices: list[li
     return origin_values
 
 
-def _use_score_centering_response_head(args: Namespace) -> bool:
-    if not Envs.RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD or args.advantage_estimator != "score_centering":
+def _use_rl_selective_logits(args: Namespace) -> bool:
+    """Check the selective head before scheduling the model forward."""
+    if not Envs.RELAX_RL_SELECTIVE_LOGITS or args.loss_type != "policy_loss":
         return False
-    for option in (
-        "overlap_grad_reduce",
-        "defer_embedding_wgrad_compute",
-        "overlap_moe_expert_parallel_comm",
-        "enable_mtp_training",
-        "fp8",
-        "fp4",
-    ):
-        if getattr(args, option, None):
-            raise ValueError(f"Score Centering response-only LM head requires {option} off")
-    if not args.recompute_loss_function or not args.recompute_loss_function_use_reentrant:
-        raise ValueError("Score Centering response-only LM head requires reentrant loss recomputation")
-    return True
-
-
-def _use_grpo_response_head(args: Namespace) -> bool:
-    if not Envs.RELAX_GRPO_CHUNKED_LM_HEAD or getattr(args, "loss_type", None) != "policy_loss":
+    algorithm = args.advantage_estimator
+    if algorithm not in ("grpo", "score_centering"):
         return False
-    if not use_response_only_fp32_logits(args) or getattr(args, "qkv_format", None) != "thd":
-        raise ValueError("Chunked GRPO head requires packed GRPO with response-only FP32 logits")
-    for option in (
-        "allgather_cp",
-        "dynamic_context_parallel",
-        "defer_embedding_wgrad_compute",
-        "sft_chunked_logits",
-        "recompute_loss_function",
+
+    incompatible = (
         "overlap_moe_expert_parallel_comm",
+        "use_rollout_sampling_replay",
         "use_megatron_fsdp",
         "use_torch_fsdp2",
         "fp8",
         "fp4",
-        "use_mup",
-    ):
+    )
+    if algorithm == "score_centering":
+        incompatible += ("overlap_grad_reduce", "enable_mtp_training")
+    else:
+        incompatible += ("allgather_cp", "dynamic_context_parallel")
+        if not use_response_only_fp32_logits(args) or args.qkv_format != "thd":
+            raise ValueError("Chunked GRPO head requires packed GRPO with response-only FP32 logits")
+        if not args.untie_embeddings_and_output_weights or getattr(args, "cuda_graph_impl", "none") != "none":
+            raise ValueError("Chunked GRPO head requires an untied head and CUDA graphs off")
+        if getattr(args, "enable_mtp_training", False):
+            incompatible += ("sft_chunked_logits",)
+            if "lm-head" not in args.mtp_detach_paths:
+                raise ValueError("Chunked GRPO head requires MTP to detach the LM head")
+    for option in incompatible:
         if getattr(args, option, None):
-            raise ValueError(f"Chunked GRPO head requires {option} off")
-    if (
-        not getattr(args, "untie_embeddings_and_output_weights", False)
-        or getattr(args, "cuda_graph_impl", "none") != "none"
-        or getattr(args, "pipeline_model_parallel_size", 1) != 1
-    ):
-        raise ValueError("Chunked GRPO head requires an untied head, PP1, and CUDA graphs off")
-    if getattr(args, "enable_mtp_training", False) and "lm-head" not in (
-        getattr(args, "mtp_detach_paths", None) or ()
-    ):
-        raise ValueError("Chunked GRPO head requires MTP to detach the LM head")
+            raise ValueError(f"Selective RL logits require {option} off")
     return True
 
 
@@ -1272,6 +1255,9 @@ def forward_only(
     score_with_sampling = (
         not store_prefix and f is not get_values and getattr(args, "use_rollout_sampling_replay", False)
     )
+
+    response_head = f is get_log_probs_and_entropy and _use_rl_selective_logits(args)
+    response_only_fp32 = f is get_log_probs_and_entropy and use_response_only_fp32_logits(args)
 
     def forward_step(
         data_iterator: DataIterator, model: GPTModel, return_schedule_plan: bool = False
@@ -1369,14 +1355,11 @@ def forward_only(
         }
         if batch.get("padding_mask") is not None:
             forward_kwargs["padding_mask"] = batch["padding_mask"]
-        response_head = f is get_log_probs_and_entropy and _use_score_centering_response_head(args)
         score = f
-        if f is get_log_probs_and_entropy and use_response_only_fp32_logits(args) and _supports_fp32_output(model):
+        if (response_only_fp32 or response_head) and _supports_fp32_output(model):
             forward_kwargs["fp32_output"] = False
         if response_head:
-            if args.bf16 or args.fp16:
-                forward_kwargs["fp32_output"] = False
-            with _bypass_output_layer(model) as lm_head_forward:
+            with _bypass_output_layer(model, grpo_response_head=args.advantage_estimator == "grpo") as lm_head_forward:
                 output_tensor = model(**forward_kwargs)
             score = partial(f, lm_head_forward=lm_head_forward)
         else:
@@ -1670,8 +1653,7 @@ def train_one_step(
     """
     args = get_args()
     # Validate before combined-1F1B can bypass the ordinary model forward.
-    response_head = _use_score_centering_response_head(args)
-    grpo_response_head = _use_grpo_response_head(args)
+    response_head = _use_rl_selective_logits(args)
     response_only_fp32 = use_response_only_fp32_logits(args)
     from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
     from relax.distributed.replay_manager.backend.megatron import RoutingReplay
@@ -1863,12 +1845,13 @@ def train_one_step(
             if is_vl_model and mm_inputs:
                 forward_kwargs.update(mm_inputs)
 
-            # These paths cast response logits after the full model forward.
-            if (response_only_fp32 and _supports_fp32_output(model)) or (
+            # Keep the original model precision until response scoring.
+            sc_mixed_precision = (
                 args.loss_type == "policy_loss"
                 and args.advantage_estimator == "score_centering"
                 and (args.bf16 or args.fp16)
-            ):
+            )
+            if (response_only_fp32 or response_head or sc_mixed_precision) and _supports_fp32_output(model):
                 forward_kwargs["fp32_output"] = False
 
             _attach_mtp_forward_kwargs(args, batch, forward_kwargs)
@@ -1885,8 +1868,10 @@ def train_one_step(
                 inner.pg_collection.cp = mpu.get_dynamic_data_context_parallel_groups(group_size=dynamic_cp_size)
 
             # Choose when to project. The batch's row plan only affects the deferred loss.
-            if response_head or grpo_response_head:
-                head = _bypass_output_layer(model, recompute_chunks=True, grpo_response_head=grpo_response_head)
+            if response_head:
+                head = _bypass_output_layer(
+                    model, recompute_chunks=True, grpo_response_head=args.advantage_estimator == "grpo"
+                )
             elif should_bypass_main_output_layer(args):
                 head_config = get_model_config(model)
                 fused_linear = (
@@ -1911,9 +1896,7 @@ def train_one_step(
 
         output_tensor = _unwrap_single_sequence_cp_output(output_tensor, batch)
 
-        # Always dispatch via loss_function. MTP-only consumes the bypassed
-        # hidden states directly; chunked SFT uses lm_head_forward to compute
-        # the regular language loss in bounded chunks.
+        # The loss callback projects the selected rows on the last pipeline stage.
         loss_callback = partial(loss_function, args, batch, num_microbatches, lm_head_forward=lm_head_forward)
 
         def loss_callback_with_packing_metrics(

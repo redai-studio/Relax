@@ -110,7 +110,8 @@ def test_chunked_mtp_process_uses_rolled_supervision_and_head_gradient_policy(mo
         task_type="causal_lm",
         enable_mtp_training=True,
         sft_chunked_logits=not is_grpo,
-        sft_logits_chunk_size=2,
+        sft_logits_chunk_size=3,
+        log_probs_chunk_size=2,
         mtp_detach_paths=["lm-head"] if is_grpo else [],
     )
     config = SimpleNamespace(
@@ -120,10 +121,12 @@ def test_chunked_mtp_process_uses_rolled_supervision_and_head_gradient_policy(mo
     monkeypatch.setenv("RELAX_GRPO_CHUNKED_MTP_LOSS", "1")
     monkeypatch.setattr(mtp, "ce_implementation", lambda _: "native")
     auxiliary_losses = []
+    projected_rows = []
     monkeypatch.setattr(mtp.MTPLossAutoScaler, "apply", lambda hidden, loss: auxiliary_losses.append(loss) or hidden)
 
     class Head(torch.nn.Linear):
         def forward(self, hidden, weight=None, runtime_gather_output=None):
+            projected_rows.append(hidden.size(0))
             return F.linear(hidden, self.weight if weight is None else weight), None
 
     def token_ce(labels, logits):
@@ -135,6 +138,7 @@ def test_chunked_mtp_process_uses_rolled_supervision_and_head_gradient_policy(mo
     labels = torch.tensor([[1, 5, 4, 3, 2]])
     mask = torch.tensor([[1, 1, 0, 1, 1]])
     actual_hidden = mtp.process_mtp_loss(hidden, labels, mask, head, None, None, False, token_ce, config)
+    assert max(projected_rows) == (2 if is_grpo else 3)
 
     # After one future-token roll, only rows 0, 2 and 3 are supervised.
     reference_hidden = hidden.detach().clone().requires_grad_()
@@ -211,6 +215,7 @@ def test_process_mtp_loss_records_multi_depth_gated_residual_ce_in_order(monkeyp
         enable_mtp_training=True,
         sft_chunked_logits=not is_grpo,
         sft_logits_chunk_size=2,
+        log_probs_chunk_size=2,
         mtp_detach_paths=["lm-head"] if is_grpo else [],
     )
     config = SimpleNamespace(

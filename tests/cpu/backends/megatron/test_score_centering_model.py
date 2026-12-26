@@ -1,17 +1,20 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""SC output-head activation must reject incompatible Megatron schedules."""
+"""RL selective logits use the original head for GRPO and Score Centering."""
 
 from argparse import Namespace
 
 import pytest
 
-from relax.backends.megatron.model import _use_score_centering_response_head
+from relax.backends.megatron.model import _use_rl_selective_logits
 
 
 def _args(**overrides):
     values = dict(
-        advantage_estimator="score_centering", recompute_loss_function=True, recompute_loss_function_use_reentrant=True
+        loss_type="policy_loss",
+        advantage_estimator="score_centering",
+        recompute_loss_function=False,
+        recompute_loss_function_use_reentrant=False,
     )
     values.update(overrides)
     return Namespace(**values)
@@ -21,38 +24,30 @@ def _args(**overrides):
     "option",
     [
         "overlap_grad_reduce",
-        "defer_embedding_wgrad_compute",
         "overlap_moe_expert_parallel_comm",
+        "use_megatron_fsdp",
+        "use_torch_fsdp2",
         "enable_mtp_training",
         "fp8",
         "fp4",
     ],
 )
 def test_sc_response_head_rejects_incompatible_schedule(monkeypatch, option):
-    monkeypatch.setenv("RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", "1")
+    monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", "1")
     with pytest.raises(ValueError, match=option):
-        _use_score_centering_response_head(_args(**{option: True}))
+        _use_rl_selective_logits(_args(**{option: True}))
 
 
-@pytest.mark.parametrize("option", ["recompute_loss_function", "recompute_loss_function_use_reentrant"])
-def test_sc_response_head_requires_reentrant_checkpoint(monkeypatch, option):
-    monkeypatch.setenv("RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", "1")
-    with pytest.raises(ValueError, match="reentrant loss recomputation"):
-        _use_score_centering_response_head(_args(**{option: False}))
-
-
-def test_sc_response_head_is_opt_in_and_leaves_other_algorithms_unchanged(monkeypatch):
-    monkeypatch.setenv("RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", "0")
-    assert not _use_score_centering_response_head(_args(overlap_grad_reduce=True))
-    monkeypatch.setenv("RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", "1")
-    assert _use_score_centering_response_head(_args())
-    assert not _use_score_centering_response_head(_args(advantage_estimator="grpo", overlap_grad_reduce=True))
+def test_rl_selective_logits_leaves_other_algorithms_unchanged(monkeypatch):
+    monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", "1")
+    assert not _use_rl_selective_logits(_args(advantage_estimator="gspo"))
+    assert not _use_rl_selective_logits(_args(loss_type="sft"))
 
 
 def test_combined_schedule_is_rejected_at_train_entry_before_mutation(monkeypatch):
     from relax.backends.megatron import model as module
 
-    monkeypatch.setenv("RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", "1")
+    monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", "1")
     args = _args(overlap_moe_expert_parallel_comm=True)
     monkeypatch.setattr(module, "get_args", lambda: args)
 
@@ -64,16 +59,24 @@ def test_combined_schedule_is_rejected_at_train_entry_before_mutation(monkeypatc
         module.train_one_step(args, 0, 0, [], [Untouched()], Untouched(), Untouched(), 1, 1)
 
 
-def test_fp32_response_head_obeys_native_model_forward_signature(monkeypatch):
+@pytest.mark.parametrize("algorithm", ["score_centering", "grpo"])
+@pytest.mark.parametrize("switch", [None, "0", "1"])
+def test_forward_only_projects_with_native_or_deferred_head(monkeypatch, algorithm, switch):
     from types import SimpleNamespace
 
     import torch
 
     from relax.backends.megatron import model as module
 
-    monkeypatch.setenv("RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", "1")
+    if switch is None:
+        monkeypatch.delenv("RELAX_RL_SELECTIVE_LOGITS", raising=False)
+    else:
+        monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", switch)
     args = _args(
-        bf16=False,
+        advantage_estimator=algorithm,
+        task_type="causal_lm",
+        untie_embeddings_and_output_weights=True,
+        bf16=algorithm == "grpo",
         fp16=False,
         allgather_cp=False,
         custom_megatron_before_log_prob_hook_path=None,
@@ -120,9 +123,12 @@ def test_fp32_response_head_obeys_native_model_forward_signature(monkeypatch):
         def reset(self):
             pass
 
-    def score(hidden, *, lm_head_forward, **kwargs):
-        logits, _ = lm_head_forward(hidden.transpose(0, 1))
-        return torch.empty(0), {"head_sum": [logits.sum().reshape(1)]}
+    def score(output, **kwargs):
+        if switch == "1":
+            output, _ = kwargs["lm_head_forward"](output.transpose(0, 1))
+        else:
+            assert "lm_head_forward" not in kwargs
+        return torch.empty(0), {"head_sum": [output.sum().reshape(1)]}
 
     model = NativeSignatureModel()
     iterator = Iterator()

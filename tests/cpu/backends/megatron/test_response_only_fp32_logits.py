@@ -94,7 +94,7 @@ def test_chunked_grpo_main_head_loss_and_gradients(monkeypatch, cp_size, cp_rank
         opd_token_selection=None,
         eps_clip=0.2,
         eps_clip_high=0.2,
-        sft_logits_chunk_size=3,
+        log_probs_chunk_size=3,
         entropy_coef=entropy_coef,
         overlap_grad_reduce=True,
         recompute_loss_function=False,
@@ -124,7 +124,6 @@ def test_chunked_grpo_main_head_loss_and_gradients(monkeypatch, cp_size, cp_rank
         call_sizes.append(states.size(0))
         return F.linear(states.float(), weight).bfloat16(), None
 
-    head._relax_grpo_response_head = True
     head._relax_chunked_grad_overlap_safe = True
 
     def unexpected_fused_ce(*_):
@@ -163,7 +162,7 @@ def test_chunked_grpo_main_head_loss_and_gradients(monkeypatch, cp_size, cp_rank
     )
     torch.testing.assert_close(got_loss, want_loss, rtol=0, atol=0)
     torch.testing.assert_close(got_metrics, want_metrics, rtol=0, atol=0)
-    assert max(call_sizes) <= args.sft_logits_chunk_size
+    assert max(call_sizes) <= args.log_probs_chunk_size
     assert sum(call_sizes) == max(1, token_count)
     got_loss.backward()
     want_loss.backward()
@@ -174,7 +173,7 @@ def test_chunked_grpo_main_head_loss_and_gradients(monkeypatch, cp_size, cp_rank
 
 def test_chunked_grpo_main_bypass_preserves_detached_mtp_calls(monkeypatch):
     training = pytest.importorskip("relax.backends.megatron.model", exc_type=ImportError)
-    use_head = training._use_grpo_response_head
+    use_head = training._use_rl_selective_logits
     args = _args(
         advantage_estimator="grpo",
         bf16=True,
@@ -183,9 +182,9 @@ def test_chunked_grpo_main_bypass_preserves_detached_mtp_calls(monkeypatch):
         mtp_detach_paths=("lm-head",),
         untie_embeddings_and_output_weights=True,
     )
-    monkeypatch.delenv("RELAX_GRPO_CHUNKED_LM_HEAD", raising=False)
+    monkeypatch.delenv("RELAX_RL_SELECTIVE_LOGITS", raising=False)
     assert not use_head(args)
-    monkeypatch.setenv("RELAX_GRPO_CHUNKED_LM_HEAD", "1")
+    monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", "1")
     assert use_head(args)
     with pytest.raises(ValueError, match="detach"):
         use_head(_args(**(vars(args) | {"mtp_detach_paths": ()})))
@@ -207,9 +206,21 @@ def test_chunked_grpo_main_bypass_preserves_detached_mtp_calls(monkeypatch):
             assert mtp_logits.shape == (5 - start, 1, 7)
         passthrough, _ = head(hidden)
         assert passthrough is hidden
-    assert project._relax_grpo_response_head
     main_logits, _ = project(hidden[:2])
     torch.testing.assert_close(main_logits, head(hidden[:2])[0], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("last_pp_rank", [False, True])
+def test_grpo_non_output_chunk_keeps_hidden_states(monkeypatch, last_pp_rank):
+    training = pytest.importorskip("relax.backends.megatron.model", exc_type=ImportError)
+    monkeypatch.setattr(training.mpu, "is_pipeline_last_stage", lambda: last_pp_rank)
+    stage = torch.nn.Module()
+    stage.post_process = False  # An earlier VPP chunk can live on the last physical rank.
+    stage.output_layer = torch.nn.Identity()
+    hidden = torch.randn(4, 1, 8, requires_grad=True)
+    with training._bypass_output_layer(stage, grpo_response_head=True) as project:
+        assert project is None
+        assert stage.output_layer(hidden) is hidden
 
 
 def test_supports_fp32_output_inspects_wrapper_stack_and_language_model():
@@ -368,7 +379,7 @@ def test_chunked_mtp_lora_sp_guard_covers_grpo_only_opt_in(monkeypatch):
         mtp_only_training=False,
         cross_entropy_loss_fusion=False,
     )
-    monkeypatch.delenv("RELAX_GRPO_CHUNKED_LM_HEAD", raising=False)
+    monkeypatch.delenv("RELAX_RL_SELECTIVE_LOGITS", raising=False)
     monkeypatch.delenv("RELAX_GRPO_CHUNKED_MTP_LOSS", raising=False)
     training._validate_chunked_mtp_lora_head(args, [chunk])
 
