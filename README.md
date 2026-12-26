@@ -152,11 +152,10 @@ docker pull ghcr.io/redai-studio/relaxrl:latest
 
 # Launch a container with GPUs, shared memory, and your workspace mounted
 docker run -it --gpus all --ipc=host --network=host \
-  -v /path/to/your/workspace:/root \
+  -v /path/to/your/workspace:/workspace \
   ghcr.io/redai-studio/relaxrl:latest bash
 
-# Inside the container
-git clone https://github.com/redai-studio/Relax.git /root/Relax
+# Inside the container (/root/Relax is pre-bundled in the image)
 cd /root/Relax && pip install -e .
 ```
 
@@ -166,17 +165,17 @@ ______________________________________________________________________
 
 ## 🚀 Quick Start
 
-Three end-to-end tasks cover **text**, **vision-language**, and **omni-modal** training. Each task downloads a public HuggingFace dataset and model, then launches training with a single script. Set `EXP_DIR=/root` (or wherever your models and datasets live) and the scripts will locate them automatically.
+Three end-to-end tasks cover **text**, **vision-language**, and **omni-modal** training. Each task downloads a public HuggingFace dataset and model, then launches training with a single script. Set `EXP_DIR=/workspace` (or wherever your models and datasets live) and the scripts will locate them automatically.
 
 ### Task 1 — DAPO Math (Text, 8 GPUs)
 
 Train Qwen3-4B on [`dapo-math-17k`](https://huggingface.co/datasets/zhuzilin/dapo-math-17k) with GRPO. Reward is rule-based answer extraction plus symbolic math verification.
 
 ```bash
-hf download --repo-type dataset zhuzilin/dapo-math-17k --local-dir /root/dapo-math-17k
-hf download Qwen/Qwen3-4B --local-dir /root/Qwen3-4B
+hf download --repo-type dataset zhuzilin/dapo-math-17k --local-dir /workspace/dapo-math-17k
+hf download Qwen/Qwen3-4B --local-dir /workspace/Qwen3-4B
 
-cd /root/Relax && export EXP_DIR=/root
+cd /root/Relax && export EXP_DIR=/workspace
 bash scripts/training/text/run-qwen3-4B-8xgpu.sh
 ```
 
@@ -186,10 +185,10 @@ Train Qwen3-VL-4B on [`multimodal-open-r1-8k-verified`](https://huggingface.co/d
 
 ```bash
 hf download --repo-type dataset lmms-lab/multimodal-open-r1-8k-verified \
-  --local-dir /root/multimodal-open-r1-8k-verified
-hf download Qwen/Qwen3-VL-4B-Instruct --local-dir /root/Qwen3-VL-4B-Instruct
+  --local-dir /workspace/multimodal-open-r1-8k-verified
+hf download Qwen/Qwen3-VL-4B-Instruct --local-dir /workspace/Qwen3-VL-4B-Instruct
 
-cd /root/Relax && export EXP_DIR=/root
+cd /root/Relax && export EXP_DIR=/workspace
 bash scripts/training/multimodal/run-qwen3-vl-4B-8xgpu.sh
 ```
 
@@ -198,10 +197,10 @@ bash scripts/training/multimodal/run-qwen3-vl-4B-8xgpu.sh
 Train Qwen3-Omni-30B-A3B on [`AVQA-R1-6K`](https://huggingface.co/datasets/harryhsing/AVQA-R1-6K) with GRPO and a multiple-choice reward.
 
 ```bash
-hf download --repo-type dataset harryhsing/AVQA-R1-6K --local-dir /root/AVQA-R1-6K
-hf download Qwen/Qwen3-Omni-30B-A3B-Instruct --local-dir /root/Qwen3-Omni-30B-A3B-Instruct
+hf download --repo-type dataset harryhsing/AVQA-R1-6K --local-dir /workspace/AVQA-R1-6K
+hf download Qwen/Qwen3-Omni-30B-A3B-Instruct --local-dir /workspace/Qwen3-Omni-30B-A3B-Instruct
 
-cd /root/Relax && export EXP_DIR=/root
+cd /root/Relax && export EXP_DIR=/workspace
 bash -x scripts/entrypoint/spmd-multinode.sh \
   scripts/training/multimodal/run-qwen3-30B-A3B-omni-16xgpu.sh
 ```
