@@ -42,7 +42,8 @@ BACKEND_ARGS=(
     --disable-weights-backuper
     --update-weight-buffer-size 1073741824
     --distributed-timeout-minutes 90
-    --train-env-vars '{"MIMALLOC_ALLOW_THP":"0"}'
+    # Only the training workers need CANN's standard operators. SGLang needs its bundled vendor.
+    --train-env-vars '{"MIMALLOC_ALLOW_THP":"0","SGL_KERNEL_NPU_SKIP_STANDARD_OPP":"1"}'
     --seed 1234
     --log-interval 1
 )
@@ -160,6 +161,8 @@ if [[ "${USE_CLEARML:-0}" == 1 ]]; then
         --tb-project-name "${PROJECT_NAME:-Relax/rl/openr1mm}"
         --tb-experiment-name "$EXP_NAME-$now"
     )
+else
+    TRAIN_ARGS+=(--no-use-metrics-service)
 fi
 TRAIN_ARGS+=("$@")
 
@@ -215,18 +218,27 @@ RUNTIME_ENV_JSON=$(python3 - "${TRAIN_ARGS[@]}" <<'PY'
 import json
 import os
 import sys
+import sysconfig
+from pathlib import Path
 
 runtime = json.loads(os.getenv("RUNTIME_ENV_JSON") or "{}")
 overrides = json.loads(os.getenv("_V41_RUNTIME_ENV_JSON") or "{}")
 custom_env = overrides.pop("env_vars", {})
 runtime.update(overrides)
 env = runtime.setdefault("env_vars", {})
+home = Path.home()
 paths = [
     os.environ["FSDP_TURBO_ROOT"], os.environ["RELAX"],
+    os.environ.get("MEGATRON_BRIDGE_SRC", str(home / "Megatron-Bridge/src")),
+    os.environ.get("MINDSPEED", str(home / "MindSpeed")),
+    os.environ.get("MEGATRON", str(home / "Megatron-LM")),
     custom_env.pop("PYTHONPATH", ""), env.get("PYTHONPATH", os.getenv("PYTHONPATH", "")),
 ]
 env.update(custom_env)
-env["PYTHONPATH"] = os.pathsep.join(filter(None, paths))
+env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(p for part in paths for p in part.split(os.pathsep) if p))
+torch_lib = os.path.join(sysconfig.get_path("platlib"), "torch", "lib")
+lib_paths = env.get("LD_LIBRARY_PATH", os.getenv("LD_LIBRARY_PATH", "")).split(os.pathsep)
+env["LD_LIBRARY_PATH"] = os.pathsep.join(dict.fromkeys(filter(None, [*lib_paths, torch_lib])))
 env["RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES"] = "1"
 env["RAY_OVERRIDE_JOB_RUNTIME_ENV"] = "1"
 # Propagate recipe settings through detached Serve replicas.
@@ -242,15 +254,21 @@ workers = {
     "SGLANG_MEMORY_SAVER_CUDA_GRAPH": "false",
     # The 910C allocator bypasses the memory saver for expandable segments.
     # Keep them for training only so inference can actually release weights.
-    "RELAX_ROLLOUT_EXTRA_ENV_VARS": "PYTORCH_NPU_ALLOC_CONF=expandable_segments:False,SGLANG_SKIP_FREEZE_GC=1",
+    "RELAX_ROLLOUT_EXTRA_ENV_VARS": (
+        "PYTORCH_NPU_ALLOC_CONF=expandable_segments:False,SGLANG_SKIP_FREEZE_GC=1,SGL_KERNEL_NPU_SKIP_STANDARD_OPP=0"
+    ),
     # Multiple training collectives remain initialized during rollout.
     # Limit the default per-group buffer, preserving the separate MoE budget.
     "HCCL_BUFFSIZE": "32",
     "DEEPEP_HCCL_BUFFSIZE": "512",
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "16",
+    "RELAX_FSDPTURBO_WEIGHT_SWITCH_TIMING": "1",
     "FSDPTURBO_SYNC_CPU_SHM": "1",
     "FSDPTURBO_SYNC_DENSE_BUCKET_MB": "256",
 }
+# Without an explicit file, Relax shares a per-job admin key through Ray.
+if key_file := env.get("FSDPTURBO_ADMIN_KEY_FILE", os.getenv("FSDPTURBO_ADMIN_KEY_FILE")):
+    workers["FSDPTURBO_ADMIN_KEY_FILE"] = key_file
 # P2P writes the BF16 expert shards in place and requires contiguous ND storage.
 if "--use-shard-p2p-weight-sync" in sys.argv[1:]:
     workers["SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT"] = "1"
