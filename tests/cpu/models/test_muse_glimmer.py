@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import math
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -24,6 +26,7 @@ from relax.utils.data.muse_glimmer import (
     muse_openr1mm_reward_func,
     normalize_muse_glimmer_messages,
 )
+from tests.cpu.backends.sglang.test_router_registration import sglang_engine_module as sglang_engine_module
 
 
 def _make_muse_15_hf_config():
@@ -368,6 +371,179 @@ def test_weight_update_recognizes_muse_vision_modules(monkeypatch):
         assert torch.equal(out_t, src_p)
 
 
+class _FakeNPUTensor(torch.Tensor):
+    @property
+    def device(self):
+        return SimpleNamespace(type="npu")
+
+    @property
+    def is_cuda(self):
+        return True
+
+
+class _CuSeqlensSpy(torch.Tensor):
+    conversions = []
+
+    def to(self, *args, **kwargs):
+        result = super().to(*args, **kwargs)
+        if kwargs.get("dtype") is torch.int32:
+            self.conversions.append((result.device.type, result.dtype))
+        return result
+
+
+def _make_packed_vision_attention():
+    from relax.models.muse_glimmer.model import MuseGlimmerVisionAttention
+
+    config = MuseGlimmerVisionConfig(
+        hidden_size=8,
+        intermediate_size=16,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        patch_size=2,
+        patch_temporal=1,
+        merge_size=2,
+        pos_emb_height=2,
+        pos_emb_width=2,
+        max_position_embeddings=4,
+        layer_types=["full_attention"],
+    )
+    attention = MuseGlimmerVisionAttention(config)
+    attention.q_proj = torch.nn.Identity()
+    attention.k_proj = torch.nn.Identity()
+    attention.v_proj = torch.nn.Identity()
+    attention.proj = torch.nn.Identity()
+    return attention
+
+
+def test_muse_glimmer_vision_attention_npu_dispatch(monkeypatch):
+    """NPU dispatch uses device.type even when transfer_to_npu aliases is_cuda."""
+    attention = _make_packed_vision_attention()
+    hidden_states = torch.tensor(
+        [[float(index + channel) for channel in range(8)] for index in range(3)],
+        dtype=torch.bfloat16,
+    ).as_subclass(_FakeNPUTensor)
+    cu_seqlens = torch.tensor([0, 2, 3], dtype=torch.int64).as_subclass(_CuSeqlensSpy)
+    _CuSeqlensSpy.conversions.clear()
+    position_embeddings = (torch.ones(3, 4), torch.zeros(3, 4))
+
+    def _attention(*args, **kwargs):
+        assert all(tensor.device.type == "npu" for tensor in args[:3])
+        return (args[2],)
+
+    npu_attention = Mock(side_effect=_attention)
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_fusion_attention=npu_attention))
+    output = attention(hidden_states, cu_seqlens, position_embeddings)
+
+    npu_attention.assert_called_once()
+    args, kwargs = npu_attention.call_args
+    assert args[3:] == (attention.num_heads, "TND")
+    assert kwargs["actual_seq_qlen"] == [2, 3]
+    assert kwargs["actual_seq_kvlen"] == [2, 3]
+    assert kwargs["scale"] == attention.head_dim**-0.5
+    assert kwargs["keep_prob"] == 1.0
+    assert kwargs["pre_tockens"] == 2147483647
+    assert kwargs["next_tockens"] == 2147483647
+    assert kwargs["sparse_mode"] == 0
+    assert _CuSeqlensSpy.conversions == [("cpu", torch.int32)]
+    assert torch.equal(output, hidden_states)
+
+
+def test_muse_glimmer_vision_attention_fp32_fallback(monkeypatch):
+    attention = _make_packed_vision_attention()
+    hidden_states = torch.tensor(
+        [[float(index * 2 + channel) / 8 for channel in range(8)] for index in range(3)],
+        dtype=torch.float32,
+    ).as_subclass(_FakeNPUTensor)
+    cu_seqlens = torch.tensor([0, 2, 3], dtype=torch.int32)
+    position_embeddings = (torch.ones(3, 4), torch.zeros(3, 4))
+    npu_attention = Mock()
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_fusion_attention=npu_attention))
+
+    output = attention(hidden_states, cu_seqlens, position_embeddings)
+
+    npu_attention.assert_not_called()
+    reference = hidden_states.as_subclass(torch.Tensor)
+    expected = []
+    for start, end in ((0, 2), (2, 3)):
+        values = reference[start:end].reshape(end - start, 2, 4).transpose(0, 1).unsqueeze(0)
+        weights = torch.matmul(values, values.transpose(-2, -1)) * 0.5
+        probabilities = torch.softmax(weights, dim=-1)
+        expected.append(torch.matmul(probabilities, values).squeeze(0).transpose(0, 1).reshape(end - start, 8))
+    torch.testing.assert_close(output.as_subclass(torch.Tensor), torch.cat(expected))
+
+
+def _transformer_engine_npu_modules():
+    backends = pytest.importorskip(
+        "transformer_engine.pytorch.attention.dot_product_attention.backends",
+        reason="TransformerEngineNPU is not importable in this CPU environment",
+    )
+    attention = pytest.importorskip(
+        "transformer_engine.pytorch.attention.dot_product_attention.dot_product_attention",
+        reason="TransformerEngineNPU is not importable in this CPU environment",
+    )
+    return backends, attention
+
+
+def test_transformer_engine_npu_swa_config():
+    backends, _ = _transformer_engine_npu_modules()
+
+    assert backends.get_fa_config("causal", (2047, 0)) == {
+        "pre_tokens": 2047,
+        "next_tokens": 0,
+        "sparse_mode": 4,
+    }
+    assert backends.get_fa_config("causal", (15, -1))["next_tokens"] == 0
+    for window_size in (None, (-1, -1), (-1, 0)):
+        assert backends.get_fa_config("causal", window_size)["sparse_mode"] == 2
+    with pytest.raises(ValueError, match="non-negative"):
+        backends.get_fa_config("causal", (-1, 1))
+    with pytest.raises(ValueError, match="non-negative"):
+        backends.get_fa_config("no_mask", (15, -1))
+
+
+def test_transformer_engine_npu_window_override_and_compressed_mask(monkeypatch):
+    backends, attention_module = _transformer_engine_npu_modules()
+    attention = attention_module.DotProductAttention(num_attention_heads=1, kv_channels=4, window_size=(15, 0))
+    compressed_mask = torch.tensor([[False]])
+    monkeypatch.setattr(backends, "get_compressed_causal_mask", lambda: compressed_mask)
+
+    class _Recorder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.calls = []
+
+        def forward(self, *args, **kwargs):
+            self.calls.append((args, kwargs))
+            return args[0]
+
+    recorder = _Recorder()
+    attention.core_attention = recorder
+    query = torch.randn(3, 1, 1, 4)
+    attention(query, query, query)
+    attention(query, query, query, window_size=(7, 0))
+
+    assert [kwargs["window_size"] for _, kwargs in recorder.calls] == [(15, 0), (7, 0)]
+    assert all(args[3] is compressed_mask for args, _ in recorder.calls)
+
+
+def test_transformer_engine_npu_swa_rejects_context_parallel(monkeypatch):
+    _, attention_module = _transformer_engine_npu_modules()
+    monkeypatch.setattr(
+        attention_module,
+        "get_distributed_world_size",
+        lambda group=None: 1 if group is None else 2,
+    )
+    monkeypatch.setattr(attention_module.torch.distributed, "get_rank", lambda group=None: 0)
+
+    with pytest.raises(NotImplementedError, match=r"Context Parallelism \(cp_size > 1\)"):
+        attention_module.DotProductAttention(
+            num_attention_heads=1,
+            kv_channels=4,
+            window_size=(15, 0),
+            cp_group=[object()],
+        )
+
+
 def test_muse_glimmer_vision_attention_precomputed_max_seqlen():
     """MuseGlimmerVisionModel._forward_chunk passes precomputed integer max_seqlen to each layer."""
     from types import SimpleNamespace
@@ -702,10 +878,16 @@ def test_opensearch_extract_calls_rejects_malformed_atem_and_to_tool_call():
         mod.extract_calls("<|start|>assistant to=tool_call<|message|>not-json<response>A</response>")
 
 
-def test_sglang_rollout_sanitizes_processor_media_tokens():
+def test_sglang_rollout_sanitizes_processor_media_tokens(monkeypatch):
     """Rollout media sanitization handles Muse processor IDs, text-only models, empty responses, and multi-EOS lists."""
     from types import SimpleNamespace
 
+    rollout_module = ModuleType("relax.distributed.ray.rollout")
+    rollout_module._log_rollout_data = Mock()
+    monkeypatch.setitem(sys.modules, "relax.distributed.ray.rollout", rollout_module)
+    lifecycle_module = ModuleType("relax.utils.tq.lifecycle")
+    lifecycle_module.clear_training_partition = Mock()
+    monkeypatch.setitem(sys.modules, "relax.utils.tq.lifecycle", lifecycle_module)
     from relax.engine.rollout.sglang_rollout import (
         _collect_media_token_ids,
         _resolve_pad_token_id,
@@ -1047,3 +1229,114 @@ def test_opensearch_vl_benchmark_muse_http_runner_multiturn_and_tool_calls():
     with pytest.raises(ValueError, match="finish_reason"):
         bad_runner.infer([{"role": "user", "parts": [{"text": "hi"}]}], system_instruction=sys_prompt)
     assert bad_runner.error == "server_finish_error"
+
+
+@pytest.mark.parametrize(
+    ("model_type", "megatron_to_hf_mode", "use_tensor_update"),
+    [
+        pytest.param("muse_glimmer", "bridge", True, id="muse-bridge-non-colocate-uses-tensor"),
+        pytest.param("qwen3_vl", "bridge", False, id="non-muse-bridge-non-colocate-uses-distributed"),
+        pytest.param("muse_glimmer", "raw", False, id="muse-raw-non-colocate-uses-distributed"),
+    ],
+)
+def test_actor_bridge_mode_selects_weight_updater_from_model_assets(
+    monkeypatch, model_type, megatron_to_hf_mode, use_tensor_update
+):
+    """actor._init_weight_management selects tensor sync for Muse bridge mode without changing non-Muse routing."""
+    from relax.backends.megatron import actor as actor_module
+
+    backuper = SimpleNamespace(backup=Mock(), get=Mock(return_value={}))
+    monkeypatch.setattr(actor_module.TensorBackuper, "create", lambda **kwargs: backuper)
+    tensor_updater = SimpleNamespace(actor_weight_retention_requested=False)
+    distributed_updater = SimpleNamespace(actor_weight_retention_requested=False)
+    tensor_cls = Mock(return_value=tensor_updater)
+    distributed_cls = Mock(return_value=distributed_updater)
+    monkeypatch.setattr(actor_module, "UpdateWeightFromTensor", tensor_cls)
+    monkeypatch.setattr(actor_module, "UpdateWeightFromDistributed", distributed_cls)
+
+    actor = object.__new__(actor_module.MegatronTrainRayActor)
+    actor.role = "actor"
+    actor.model = []
+    actor.hf_config = SimpleNamespace(model_type=model_type)
+    actor.args = SimpleNamespace(
+        colocate=False,
+        megatron_to_hf_mode=megatron_to_hf_mode,
+        fully_async=False,
+        hybrid=False,
+        hybrid_weights_backuper_on_gpu=False,
+        enable_weights_backuper=False,
+        use_shard_p2p_weight_sync=False,
+        keep_old_actor=False,
+        model_name="test-model",
+    )
+    actor._switch_model = Mock()
+    actor._resolve_push_quantization_config = Mock(return_value=None)
+
+    actor._init_weight_management(
+        with_ref=False, with_opd_teacher=False, resumed_from_megatron=False, loaded_rollout_id=0
+    )
+
+    if use_tensor_update:
+        assert actor.weight_updater is tensor_updater
+        tensor_cls.assert_called_once()
+        distributed_cls.assert_not_called()
+    else:
+        assert actor.weight_updater is distributed_updater
+        distributed_cls.assert_called_once()
+        tensor_cls.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("model_type", "is_npu", "initial_fia", "expected_fia"),
+    [
+        pytest.param("muse_glimmer", True, None, "1", id="muse-on-npu-sets-fia"),
+        pytest.param("qwen3_vl", True, None, None, id="non-muse-on-npu-leaves-unset"),
+        pytest.param("muse_glimmer", True, "0", "0", id="preexisting-fia-not-overwritten"),
+        pytest.param("muse_glimmer", False, None, None, id="non-npu-leaves-unset"),
+    ],
+)
+def test_sglang_engine_sets_ascend_use_fia_for_muse_glimmer_on_npu(
+    monkeypatch, sglang_engine_module, tmp_path, model_type, is_npu, initial_fia, expected_fia
+):
+    """SGLangEngine._init_normal sets ASCEND_USE_FIA=1 only for muse_glimmer on NPU when unset."""
+    import json
+    import os
+
+    engine_mod = sglang_engine_module
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
+    if initial_fia is None:
+        monkeypatch.delenv("ASCEND_USE_FIA", raising=False)
+    else:
+        monkeypatch.setenv("ASCEND_USE_FIA", initial_fia)
+    monkeypatch.setattr(engine_mod.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+    monkeypatch.setattr(engine_mod.device_utils, "is_npu_available", is_npu)
+    launch = Mock(return_value=SimpleNamespace(is_alive=lambda: False))
+    monkeypatch.setattr(engine_mod, "launch_server_process", launch)
+    monkeypatch.setattr(
+        engine_mod, "ServerArgs", lambda **kw: SimpleNamespace(dp_size=1, disaggregation_bootstrap_port=None)
+    )
+
+    engine = engine_mod.SGLangEngine.__new__(engine_mod.SGLangEngine)
+    engine.server_host = "127.0.0.1"
+    engine.server_port = 30000
+    engine._is_scaled_out = False
+    engine.is_policy_engine = True
+    engine._skip_router_registration = True
+    engine.worker_type = "regular"
+    engine.args = SimpleNamespace(
+        train_backend="megatron",
+        debug_rollout_only=False,
+        optimize_routing_replay=False,
+        sglang_external_model_package=None,
+        warm_hf_checkpoint_page_cache=False,
+        record_memory_history=False,
+    )
+
+    engine._init_normal(
+        {"host": "127.0.0.1", "port": 30000, "model_path": str(tmp_path), "load_format": "auto"},
+        apply_policy_load_plan=False,
+    )
+
+    launch.assert_called_once()
+    assert engine.process is launch.return_value
+    assert os.environ.get("ASCEND_USE_FIA") == expected_fia

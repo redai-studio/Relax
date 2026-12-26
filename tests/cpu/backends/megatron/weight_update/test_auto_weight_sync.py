@@ -477,3 +477,69 @@ def test_expert_eligibility_uses_full_buffer_instead_of_per_owner_quota(monkeypa
         None,
     )
     assert (iterator._bf16_expert_buckets is not None) is enabled
+
+
+@pytest.mark.parametrize(
+    ("device_type", "allocator_backend", "event_ready", "backend_calls", "query_calls", "empty_cache_calls"),
+    [
+        pytest.param("npu", "native", True, 0, 0, 0, id="npu-skips-cuda-allocator-and-empty-cache"),
+        pytest.param("cuda", "native", True, 1, 1, 1, id="cuda-native-ready-trims-cache"),
+        pytest.param("cuda", "native", False, 1, 1, 0, id="cuda-native-not-ready-skips-trim"),
+        pytest.param("cuda", "cudaMallocAsync", True, 1, 0, 0, id="cuda-non-native-allocator-skips-trim"),
+    ],
+)
+def test_bridge_lm_head_bucket_trims_cache_once_per_device_and_allocator(
+    monkeypatch, device_type, allocator_backend, event_ready, backend_calls, query_calls, empty_cache_calls
+):
+    from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
+    from relax.utils.types import ParamInfo
+
+    names = [
+        "decoder.layers.0.self_attention.linear_qkv.weight",
+        "output_layer.weight",
+        "language_model.output_layer.weight",
+    ]
+    infos = [
+        ParamInfo(name=name, dtype=torch.bfloat16, shape=torch.Size([2, 2]), attrs={}, size=8, src_rank=0)
+        for name in names
+    ]
+    trim_event = SimpleNamespace(query=Mock(return_value=event_ready))
+    get_allocator_backend = Mock(return_value=allocator_backend)
+    empty_cache = Mock()
+    monkeypatch.setattr(torch.cuda.memory, "get_allocator_backend", get_allocator_backend)
+    monkeypatch.setattr(torch.cuda, "empty_cache", empty_cache)
+    monkeypatch.setattr(bridge, "_load_to_gpu", lambda bucket, *args, **kwargs: [torch.ones(2, 2) for _ in bucket])
+    monkeypatch.setattr(bridge, "all_gather_param", lambda args, name, param: param)
+    monkeypatch.setattr(bridge.device_utils, "make_current_torch_device", lambda: SimpleNamespace(type=device_type))
+    monkeypatch.setattr(bridge.dist, "get_rank", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(bridge.mpu, "get_pipeline_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(bridge.mpu, "get_expert_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(
+        bridge,
+        "device_module",
+        SimpleNamespace(current_stream=lambda: SimpleNamespace(synchronize=lambda: None)),
+    )
+
+    iterator = HfWeightIteratorBridge.__new__(HfWeightIteratorBridge)
+    iterator.args = SimpleNamespace()
+    iterator.quantization_config = {"quant_method": "fp8"}
+    iterator._async_weight_gather = False
+    iterator.lora_merge_mode = False
+    iterator._expert_buckets = []
+    iterator._expert_broadcast_caches = []
+    iterator._non_expert_buckets = [[info] for info in infos]
+    iterator._vanilla_key_map = {info.name: info.name for info in infos}
+    iterator.param_filter = SimpleNamespace(should_skip=lambda _name: False)
+    iterator._bridge_converter = SimpleNamespace(
+        init_tasks=lambda: None,
+        broadcast_and_apply_configs=lambda: None,
+        convert=lambda name, tensor: [(f"hf.{name}", tensor)],
+    )
+
+    converted = list(iterator._iter_hf_params({}, native_expert_export=True, backup_done=trim_event))
+
+    assert [name for name, _ in converted] == [f"hf.{name}" for name in names]
+    assert all(torch.equal(tensor, torch.ones(2, 2)) for _, tensor in converted)
+    assert get_allocator_backend.call_count == backend_calls
+    assert trim_event.query.call_count == query_calls
+    assert empty_cache.call_count == empty_cache_calls

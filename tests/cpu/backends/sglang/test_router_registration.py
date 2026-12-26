@@ -49,6 +49,7 @@ def sglang_engine_module(monkeypatch):
 
     device = ModuleType("relax.utils.device")
     device.get_visible_devices_env_var = lambda: "CUDA_VISIBLE_DEVICES"
+    device.is_npu_available = False
     monkeypatch.setitem(sys.modules, "relax.utils.device", device)
 
     async_utils = ModuleType("relax.utils.async_utils")

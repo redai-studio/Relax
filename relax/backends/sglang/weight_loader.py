@@ -16,7 +16,7 @@ _PARAMETER = re.compile(r"model\.layers\.\d+\.mlp\.experts\.(w13_weight|w2_weigh
 
 
 def fence_native_weights(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]]) -> None:
-    """Wait for CUDA reads before SGLang acknowledges this empty weight update.
+    """Wait for device reads before SGLang acknowledges this empty weight update.
 
     Each TP worker waits for all streams on its current device. This loader
     does not load tensors or release Actor memory; its import path is part of
@@ -24,7 +24,7 @@ def fence_native_weights(model: torch.nn.Module, weights: Sequence[tuple[str, to
     """
     if weights:
         raise ValueError("A native weight fence must not contain tensors")
-    torch.cuda.synchronize()
+    torch.get_device_module().synchronize()
 
 
 def expert_slice_name(name: str, start: int, shape: Sequence[int]) -> str:

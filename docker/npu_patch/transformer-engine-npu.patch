@@ -1,3 +1,166 @@
+diff --git a/transformer_engine/pytorch/attention/dot_product_attention/backends.py b/transformer_engine/pytorch/attention/dot_product_attention/backends.py
+index fe41602..d206620 100644
+--- a/transformer_engine/pytorch/attention/dot_product_attention/backends.py
++++ b/transformer_engine/pytorch/attention/dot_product_attention/backends.py
+@@ -28,8 +28,33 @@ def get_compressed_causal_mask(device="npu"):
+     return _COMPRESSED_CAUSAL_MASK
+
+
+-def get_fa_config(attn_mask_type: str) -> Dict[str, int]:
++def _is_sliding_window(window_size: Optional[Tuple[int, int]]) -> bool:
++    return window_size is not None and (window_size[0] >= 0 or window_size[1] > 0)
++
++
++def get_fa_config(
++    attn_mask_type: str, window_size: Optional[Tuple[int, int]] = None
++) -> Dict[str, int]:
+     fa_config = {'pre_tokens': 65536, 'next_tokens': 0, 'sparse_mode': 0}
++    causal = attn_mask_type in (
++        'causal',
++        'padding_causal',
++        'padding,causal',
++        'causal,padding',
++        'causal_bottom_right',
++        'padding_causal_bottom_right',
++    )
++
++    if _is_sliding_window(window_size):
++        left, right = window_size
++        if causal and right < 0:
++            right = 0
++        if left < 0 or right < 0:
++            raise ValueError("Sliding Window Attention requires non-negative window_size bounds.")
++        if causal and right != 0:
++            raise ValueError("Causal Sliding Window Attention requires window_size[1] == 0.")
++        fa_config.update({'pre_tokens': left, 'next_tokens': right, 'sparse_mode': 4})
++        return fa_config
+
+     if attn_mask_type == 'no_mask':
+         return fa_config
+@@ -72,6 +97,7 @@ class FlashAttention(torch.nn.Module):
+         cu_seqlens_q: Optional[torch.Tensor] = None,
+         cu_seqlens_kv: Optional[torch.Tensor] = None,
+         attn_mask_type: str = "causal",
++        window_size: Optional[Tuple[int, int]] = None,
+     ):
+         if qkv_format == 'sbhd':
+             seq_length, bsz, n_head, head_dim = query_layer.shape
+@@ -100,7 +126,9 @@ class FlashAttention(torch.nn.Module):
+                 f"Unsupported qkv_format: {qkv_format}. Only 'sbhd' and 'thd' are supported."
+             )
+
+-        fa_config = get_fa_config(attn_mask_type)
++        fa_config = get_fa_config(attn_mask_type, window_size)
++        if fa_config['sparse_mode'] == 4 and attention_mask is None:
++            attention_mask = get_compressed_causal_mask()
+
+         output = torch_npu.npu_fusion_attention(  # pylint: disable=no-member
+             query_layer,
+diff --git a/transformer_engine/pytorch/attention/dot_product_attention/dot_product_attention.py b/transformer_engine/pytorch/attention/dot_product_attention/dot_product_attention.py
+index 475a1f2..f2675d0 100644
+--- a/transformer_engine/pytorch/attention/dot_product_attention/dot_product_attention.py
++++ b/transformer_engine/pytorch/attention/dot_product_attention/dot_product_attention.py
+@@ -8,11 +8,22 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+ import torch
+ from torch.distributed import ProcessGroup as dist_group_type
+
+-from .backends import FlashAttention
++from .backends import FlashAttention, _is_sliding_window
+ from .context_parallel import CPStrategyFactory
+ from .utils import get_distributed_world_size
+
+
++_SLIDING_WINDOW_CP_ERROR = (
++    "Sliding Window Attention is not yet supported with Context Parallelism "
++    "(cp_size > 1) on TransformerEngineNPU."
++)
++
++
++def _validate_window_size_cp(window_size: Optional[Tuple[int, int]], context_parallel: bool) -> None:
++    if context_parallel and _is_sliding_window(window_size):
++        raise NotImplementedError(_SLIDING_WINDOW_CP_ERROR)
++
++
+ class DotProductAttention(torch.nn.Module):
+     r"""Allows the model to jointly attend to information from different
+     representation subspaces as described in the paper:
+@@ -211,8 +222,7 @@ class DotProductAttention(torch.nn.Module):
+
+         self.qkv_format = qkv_format
+         self.attn_mask_type = attn_mask_type
+-        if window_size is not None:
+-            raise AssertionError("Sliding Window Attention is not supported!")
++        self.window_size = window_size
+
+         if tp_group is None:
+             self.tp_size = tp_size
+@@ -266,6 +276,7 @@ class DotProductAttention(torch.nn.Module):
+             for group in cp_group:
+                 cp_size *= get_distributed_world_size(group)
+         self.context_parallel = cp_size > 1
++        _validate_window_size_cp(self.window_size, self.context_parallel)
+
+         if self.context_parallel:
+             self.core_attention = CPStrategyFactory.create_strategy(
+@@ -343,6 +354,7 @@ class DotProductAttention(torch.nn.Module):
+             for group in cp_group:
+                 cp_size *= get_distributed_world_size(group)
+         self.context_parallel = cp_size > 1
++        _validate_window_size_cp(self.window_size, self.context_parallel)
+
+         if self.context_parallel:
+             self.core_attention = CPStrategyFactory.create_strategy(
+@@ -360,11 +372,15 @@ class DotProductAttention(torch.nn.Module):
+         cu_seqlens_q_padded=None,
+         cu_seqlens_kv_padded=None,
+         attn_mask_type=None,
++        window_size=None,
+         **other_kwargs,
+     ) -> Dict[str, Any]:
+         """
+         Build a unified parameter dictionary based on different core_attention types.
+         """
++        window_size = self.window_size if window_size is None else window_size
++        _validate_window_size_cp(window_size, self.context_parallel)
++
+         kwargs = {}
+         if self.context_parallel:
+             kwargs['cp_group'] = self.cp_group
+@@ -434,6 +450,8 @@ class DotProductAttention(torch.nn.Module):
+                 ring_config.inter_dkv_comm = inter_dkv_comm
+
+                 kwargs['ring_config'] = ring_config
++        else:
++            kwargs['window_size'] = window_size
+
+         return kwargs
+
+@@ -633,8 +651,15 @@ class DotProductAttention(torch.nn.Module):
+         # checks for attention mask
+         if attn_mask_type is None:
+             attn_mask_type = self.attn_mask_type
+-
+-        if attn_mask_type in ('causal', 'padding_causal', 'padding,causal', 'causal,padding'):
++        window_size = self.window_size if window_size is None else window_size
++        _validate_window_size_cp(window_size, self.context_parallel)
++
++        if _is_sliding_window(window_size) or attn_mask_type in (
++            'causal',
++            'padding_causal',
++            'padding,causal',
++            'causal,padding',
++        ):
+             from .backends import get_compressed_causal_mask
+
+             attention_mask = get_compressed_causal_mask()
+@@ -663,6 +688,7 @@ class DotProductAttention(torch.nn.Module):
+             cu_seqlens_q_padded,
+             cu_seqlens_kv_padded,
+             attn_mask_type,
++            window_size,
+             **kwargs,
+         )
+
 diff --git a/transformer_engine/pytorch/attention/dot_product_attention/ring_context_parallel.py b/transformer_engine/pytorch/attention/dot_product_attention/ring_context_parallel.py
 index 7dbeb58..6194e38 100644
 --- a/transformer_engine/pytorch/attention/dot_product_attention/ring_context_parallel.py
@@ -11,8 +174,8 @@ index 7dbeb58..6194e38 100644
  from typing import Any, Optional
 @@ -611,6 +612,24 @@ def forward_update(
      )
- 
- 
+
+
 +_FAST_WRITE_BACK_ENV = 'TENPU_RING_FAST_WRITE_BACK'
 +
 +
@@ -56,7 +219,7 @@ index 7dbeb58..6194e38 100644
 +        softmax_sum = write_back_rows(
 +            softmax_sum.view(-1, 8), softmax_indices, softmax_sum_updated.view(-1, 8)
 +        ).view(-1, n, 8)
- 
+
      return [attn_out, softmax_max, softmax_sum, rng_states]
 
 diff --git a/transformer_engine/pytorch/attention/dot_product_attention/ulysses_context_parallel.py b/transformer_engine/pytorch/attention/dot_product_attention/ulysses_context_parallel.py
@@ -68,13 +231,13 @@ index 17e07fa..6d4a05d 100644
  import torch_npu
  import torch.distributed as dist
 -from einops import rearrange
- 
+
  from .backends import get_fa_config
  from .utils import prepare_sbhd_format, prepare_thd_format
 @@ -25,6 +24,72 @@ PERMUTE_DIMS2 = {
  }
- 
- 
+
+
 +def _reorder_thd_blocks(tensor, cu_seqlens, cp_size: int, reverse: bool = False):
 +    """Reorder packed THD chunks between Ulysses gathered and natural order.
 +
@@ -159,12 +322,12 @@ index 17e07fa..6d4a05d 100644
 +        scatter_idx = ulysses_comm_para.get('scatter_idx')
 +        gather_idx = ulysses_comm_para.get('gather_idx')
      seq_world_size = torch.distributed.get_world_size(spg)
- 
+
      if seq_world_size > key_layer.shape[scatter_idx] and query_layer.shape[scatter_idx] % key_layer.shape[scatter_idx] == 0:
 @@ -58,17 +129,18 @@ def AttnFuncWithCPAndQKVOA2A(
- 
+
      fa_config = get_fa_config(attn_mask_type)
- 
+
 -    seq_length, bsz, n_head, head_dim = q.shape[0], q.shape[1], q.shape[2], q.shape[3]
 -    head_dim_k, head_dim_v = k.shape[3], v.shape[3]
 -    q, k, v, _ = prepare_sbhd_format(q, k, v)
@@ -187,19 +350,18 @@ index 17e07fa..6d4a05d 100644
 +        n_head = q.shape[2]
 +        q, k, v, _ = prepare_sbhd_format(q, k, v)
 +        shape_order = 'SBH'
- 
+
      context_layer = torch_npu.npu_fusion_attention(
          q, k, v, n_head, shape_order,
-@@ -85,9 +157,9 @@ def AttnFuncWithCPAndQKVOA2A(
+@@ -85,8 +157,8 @@ def AttnFuncWithCPAndQKVOA2A(
          actual_seq_kvlen=cu_seqlens_kv
      )[0]
- 
+
 -    if qkv_format == 'thd':
 -        context_layer = rearrange(context_layer, '(b s) h d -> s b (h d)', b=bsz)
 -        shape_order = 'TND'
 +    if is_thd:
 +        # Restore the gathered rank order expected by the reverse all-to-all.
 +        context_layer = _reorder_thd_blocks(context_layer, cu_seqlens_q, seq_world_size, reverse=True)
- 
+
      output = all_to_all(context_layer, spg, gather_idx, scatter_idx, query_layer.size(scatter_idx))
- 

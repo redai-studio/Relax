@@ -549,7 +549,11 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             if not bucket_infos:
                 continue
             if trim_event is not None and any(_is_lm_head(info.name) for info in bucket_infos):
-                if torch.cuda.memory.get_allocator_backend() == "native" and trim_event.query():
+                if (
+                    device.type == "cuda"
+                    and torch.cuda.memory.get_allocator_backend() == "native"
+                    and trim_event.query()
+                ):
                     torch.cuda.empty_cache()
                 trim_event = None
             t_b0 = time.monotonic()
