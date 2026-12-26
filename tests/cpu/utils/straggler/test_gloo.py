@@ -10,6 +10,14 @@ from datetime import timedelta
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+from relax.utils.straggler import collectives
+from relax.utils.straggler.analysis.report import WindowAnalyzer
+from relax.utils.straggler.core.collector import StragglerCollector
+from relax.utils.straggler.core.stats import RankMeta
+from tests.cpu.utils.straggler.helpers import FakeEvent, bracket
 
 
 class _Unpicklable(str):
@@ -18,14 +26,6 @@ class _Unpicklable(str):
 
 
 def _rank_worker(rank, world_size, init_file, out_dir, failure):
-    import torch.distributed as dist
-
-    from relax.utils.straggler import collectives
-    from relax.utils.straggler.analysis.report import WindowAnalyzer
-    from relax.utils.straggler.core.collector import StragglerCollector
-    from relax.utils.straggler.core.stats import RankMeta
-    from tests.cpu.utils.straggler.helpers import FakeEvent, bracket
-
     dist.init_process_group(
         "gloo",
         init_method=f"file://{init_file}",
@@ -72,14 +72,6 @@ def _rank_worker(rank, world_size, init_file, out_dir, failure):
 
 
 def _trace_worker(rank, world_size, init_file, out_dir, failure):
-    import torch.distributed as dist
-
-    from relax.utils.straggler import collectives
-    from relax.utils.straggler.analysis.report import WindowAnalyzer
-    from relax.utils.straggler.core.collector import StragglerCollector
-    from relax.utils.straggler.core.stats import RankMeta
-    from tests.cpu.utils.straggler.helpers import FakeEvent, bracket
-
     dist.init_process_group(
         "gloo",
         init_method=f"file://{init_file}",
@@ -151,8 +143,6 @@ def _trace_worker(rank, world_size, init_file, out_dir, failure):
     ],
 )
 def test_every_rank_hands_its_sample_to_the_primary_rank_in_the_same_window(tmp_path, failure, sunk, errors):
-    import torch.multiprocessing as mp
-
     mp.spawn(_trace_worker, args=(2, str(tmp_path / "gloo"), str(tmp_path), failure), nprocs=2, join=True)
     ranks = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(2)]
     assert ranks[0]["calls"] == ranks[1]["calls"] == [1, 1, 1, 1]
@@ -168,8 +158,6 @@ def test_every_rank_hands_its_sample_to_the_primary_rank_in_the_same_window(tmp_
 )
 @pytest.mark.parametrize("failure", ["pickle", "decode"])
 def test_a_metadata_failure_on_one_rank_keeps_every_rank_on_the_same_collectives(tmp_path, failure):
-    import torch.multiprocessing as mp
-
     mp.spawn(_rank_worker, args=(2, str(tmp_path / "gloo"), str(tmp_path), failure), nprocs=2, join=True)
     ranks = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(2)]
     assert ranks[0]["calls"] == ranks[1]["calls"] == ["objects", "row", "row", "row"]

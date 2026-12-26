@@ -7,6 +7,8 @@ from datetime import timedelta
 import pytest
 import torch
 
+from relax.utils import reloadable_process_group as reloadable
+
 
 dist = torch.distributed
 pytestmark = pytest.mark.skipif(
@@ -15,8 +17,6 @@ pytestmark = pytest.mark.skipif(
 
 
 def _collective_worker(rank: int, rendezvous: str, backend: str) -> None:
-    from relax.utils import reloadable_process_group as reloadable
-
     # Megatron imports these before Relax applies its module-level wrappers.
     gather_alias = dist.all_gather_into_tensor
     scatter_alias = dist.reduce_scatter_tensor
