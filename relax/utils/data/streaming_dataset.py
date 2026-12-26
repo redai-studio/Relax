@@ -404,8 +404,7 @@ class CompositeStreamingReader:
             for (original_pos, external_idx, _), (_, data) in zip(entries, fetched, strict=True):
                 results[original_pos] = (external_idx, data)
 
-        for result in results:
-            yield result
+        yield from results
 
 
 class SampleBuffer:
