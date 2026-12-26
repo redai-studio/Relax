@@ -6,13 +6,11 @@ import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
+import torch
 
-
-torch = pytest.importorskip("torch")
-
-from relax.algorithms import advantages as advantages_module  # noqa: E402
-from relax.algorithms.advantages import compute_advantages_and_returns  # noqa: E402
-from relax.utils.training import ppo_utils  # noqa: E402
+from relax.algorithms import advantages as advantages_module
+from relax.algorithms.advantages import compute_advantages_and_returns
+from relax.utils.training import ppo_utils
 
 
 def _args(estimator, **overrides):
