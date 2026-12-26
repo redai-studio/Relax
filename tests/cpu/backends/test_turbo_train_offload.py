@@ -384,13 +384,15 @@ def test_update_weights_onloads_genrm_with_rollout_kv(monkeypatch):
     _patch_actor_rpc_and_dist(monkeypatch, actor, calls)
 
     trainer.update_weights()
-    # Fixed prefix: wake the engines, broadcast the recovery outcome, sync on
-    # the barrier, discover the engines, then the weight update — the tail is
-    # rank 0's onload batch. The KV onload registers the background drain
+    # Fixed prefix: barrier after every rank flushes cached training memory,
+    # wake the engines, broadcast the recovery outcome, sync on the barrier,
+    # discover the engines, then the weight update — the tail is rank 0's
+    # onload batch. The KV onload registers the background drain
     # (fire-and-forget since #1055) and GenRM must be fully back before the
     # response returns, so their submission order is unconstrained — but the
     # broadcast that releases the ranks must come after both RPCs completed.
-    assert calls[:7] == [
+    assert calls[:8] == [
+        "barrier",
         "onload_weights",
         "get:onload_weights",
         "broadcast",
@@ -399,7 +401,7 @@ def test_update_weights_onloads_genrm_with_rollout_kv(monkeypatch):
         "get:engines",
         "weight_update",
     ]
-    assert set(calls[7:-1]) == {"start_kv_onload", "get:start_kv_onload", "genrm_onload", "get:genrm_onload"}
+    assert set(calls[8:-1]) == {"start_kv_onload", "get:start_kv_onload", "genrm_onload", "get:genrm_onload"}
     assert calls[-1] == "broadcast"
 
 
