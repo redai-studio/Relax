@@ -6,6 +6,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from relax.backends.megatron import arguments as megatron_arguments
 from relax.utils import model_source as m
 
 
@@ -161,9 +162,6 @@ def test_validate_ref_load_without_model_source_still_requires_local_path(tmp_pa
 
 
 def test_provider_source_is_attached_before_same_uri_ref_validation(monkeypatch, arguments_module):
-    importlib.import_module("megatron.training.arguments")
-    from relax.backends.megatron import arguments as megatron_arguments
-
     logical_uri = "somesource://models/policy"
     source = m.ModelSource("s3://bucket/models/policy/", provider_name="test")
     parsed = SimpleNamespace(
@@ -260,9 +258,6 @@ def test_disable_s3_model_download_skips_registered_provider(monkeypatch, argume
 
 
 def test_megatron_parse_applies_model_source_after_cli_parse(monkeypatch):
-    importlib.import_module("megatron.training.arguments")
-    from relax.backends.megatron import arguments
-
     parsed = SimpleNamespace(
         hf_checkpoint="/models/from-cli",
         critic_train_only=False,
@@ -270,31 +265,28 @@ def test_megatron_parse_applies_model_source_after_cli_parse(monkeypatch):
         actor_num_gpus_per_node=1,
     )
     source = m.ModelSource("s3://bucket/model/")
-    monkeypatch.setattr(arguments, "_megatron_parse_args", lambda **_kwargs: parsed)
-    monkeypatch.setattr(arguments, "_derive_cluster_args_from_resource", lambda _args: None)
-    monkeypatch.setattr(arguments, "_set_default_megatron_args", lambda args: args)
+    monkeypatch.setattr(megatron_arguments, "_megatron_parse_args", lambda **_kwargs: parsed)
+    monkeypatch.setattr(megatron_arguments, "_derive_cluster_args_from_resource", lambda _args: None)
+    monkeypatch.setattr(megatron_arguments, "_set_default_megatron_args", lambda args: args)
 
-    result = arguments.megatron_parse_args(None, skip_hf_validate=True, model_source=source)
+    result = megatron_arguments.megatron_parse_args(None, skip_hf_validate=True, model_source=source)
 
     assert result._model_source_original_hf_checkpoint == "/models/from-cli"
     assert result.hf_checkpoint == source.uri
 
 
 def test_megatron_parse_without_model_source_does_not_add_provenance(monkeypatch):
-    importlib.import_module("megatron.training.arguments")
-    from relax.backends.megatron import arguments
-
     parsed = SimpleNamespace(
         hf_checkpoint="/models/from-cli",
         critic_train_only=False,
         actor_num_nodes=1,
         actor_num_gpus_per_node=1,
     )
-    monkeypatch.setattr(arguments, "_megatron_parse_args", lambda **_kwargs: parsed)
-    monkeypatch.setattr(arguments, "_derive_cluster_args_from_resource", lambda _args: None)
-    monkeypatch.setattr(arguments, "_set_default_megatron_args", lambda args: args)
+    monkeypatch.setattr(megatron_arguments, "_megatron_parse_args", lambda **_kwargs: parsed)
+    monkeypatch.setattr(megatron_arguments, "_derive_cluster_args_from_resource", lambda _args: None)
+    monkeypatch.setattr(megatron_arguments, "_set_default_megatron_args", lambda args: args)
 
-    result = arguments.megatron_parse_args(None, skip_hf_validate=True)
+    result = megatron_arguments.megatron_parse_args(None, skip_hf_validate=True)
 
     assert not hasattr(result, "_model_source_original_hf_checkpoint")
     assert result.hf_checkpoint == "/models/from-cli"
