@@ -46,7 +46,7 @@ For throughput, exclude the first update and divide total `perf/actor_train_toke
 
 ## Optional CANN 9.3 preview
 
-Use the same patched checkout and run settings. Install matching toolkit, A3 ops and NNAL packages (`9.3.0~weekly.20261216.01`) in a separate directory at the same local path on every host. Set `CANN_ROOT` to that directory in a clean shell with the cluster settings above. Keep CANN 9.2 directories out of the search paths. The preview enables AscendC compression, sparse MLA and mHC premix. Keep the two Indexers, `inplace_rope` and `partial_rope` on the eager backend with KV CP.
+Use the same patched checkout and run settings. Install matching toolkit, A3 ops and NNAL packages (`9.3.0~weekly.20261216.01`) in a separate directory at the same local path on every host. Set `CANN_ROOT` to that directory in a clean shell with the cluster settings above. Keep CANN 9.2 directories out of the search paths. The preview enables AscendC compression, sparse MLA and mHC premix. With fused sparse MLA, each CP rank processes its local queries in one call. Whole-layer recomputation stays enabled. Keep the two Indexers, `inplace_rope` and `partial_rope` on the eager backend with KV CP.
 
 ```bash
 source "${CANN_ROOT:?Set CANN_ROOT to the preview installation}/cann/set_env.sh"
@@ -64,6 +64,7 @@ import yaml
 
 config = yaml.safe_load(Path("configs/turbo_config/deepseek_v41_flash.yaml").read_text())
 config["ops"].update(compressor="ascendc", sparse_flash_mla="ascendc", mhc_pre_sinkhorn_premix="ascendc")
+config["model"]["long_sequence_chunking_plan"]["attention_query_tile"] = 0
 Path(os.environ["TURBO_CONFIG"]).write_text(yaml.safe_dump(config, sort_keys=False))
 
 keys = ("PATH", "PYTHONPATH", "LD_LIBRARY_PATH", "ASCEND_HOME_PATH", "ASCEND_TOOLKIT_HOME",
