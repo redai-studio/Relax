@@ -1,5 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import errno
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -41,6 +43,25 @@ def test_rotate_ckpt_only_counts_checkpoint_directories(tmp_path, rotate):
     assert backup.is_dir()
     assert marker.is_file()
     assert alias.is_symlink()
+
+
+def test_rotate_ckpt_skips_cleanup_on_metadata_error(tmp_path, monkeypatch):
+    checkpoints = [tmp_path / f"iter_{step:07d}" for step in (1, 2, 3)]
+    for path in checkpoints:
+        path.mkdir()
+
+    original_stat = Path.stat
+
+    def stale_stat(path, *args, **kwargs):
+        if path == checkpoints[1]:
+            raise OSError(errno.ESTALE, "Stale file handle")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stale_stat)
+    args = SimpleNamespace(max_actor_ckpt_to_keep=1, rotate_ckpt=False, save=str(tmp_path))
+    rotate_ckpt(args, global_step=3)
+
+    assert set(tmp_path.iterdir()) == set(checkpoints)
 
 
 def test_rotate_ckpt_committed_only_ignores_failed_newer_directory(tmp_path):

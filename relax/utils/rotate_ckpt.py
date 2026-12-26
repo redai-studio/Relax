@@ -4,6 +4,7 @@ import re
 import shutil
 from argparse import Namespace
 from pathlib import Path
+from stat import S_ISDIR
 
 from relax.utils.logging_utils import get_logger
 
@@ -27,7 +28,7 @@ def rotate_ckpt(
     ``save_dir`` lets a backend whose layout nests the iteration dirs one level
     deeper pass the real parent. The FSDP generative backend writes
     ``<save>/<task>/iter_NNNNNNN`` (see ``relax/backends/fsdp/checkpoint.py``),
-    so it passes the per-task root; without it the glob below would match
+    so it passes the per-task root; without it the scan below would find
     nothing and retention would silently never run.
 
     Call only after ``global_step`` has been saved successfully. Newer dirs
@@ -38,16 +39,21 @@ def rotate_ckpt(
 
     root = save_dir if save_dir is not None else config.save
     ckpt_dirs = []
-    for ckpt_dir in Path(root).glob("iter_*"):
-        match = _ITER_DIR_PATTERN.fullmatch(ckpt_dir.name)
-        if match is None:
-            continue
-        step = int(match.group(1))
-        if step > global_step or ckpt_dir.is_symlink() or not ckpt_dir.is_dir():
-            continue
-        if committed_only and not (ckpt_dir / "COMMITTED").is_file():
-            continue
-        ckpt_dirs.append((step, ckpt_dir))
+    try:
+        for ckpt_dir in Path(root).iterdir():
+            match = _ITER_DIR_PATTERN.fullmatch(ckpt_dir.name)
+            if match is None:
+                continue
+            step = int(match.group(1))
+            if step > global_step or not S_ISDIR(ckpt_dir.lstat().st_mode):
+                continue
+            if committed_only and not (ckpt_dir / "COMMITTED").is_file():
+                continue
+            ckpt_dirs.append((step, ckpt_dir))
+    except OSError as exc:
+        # Never prune from a partial view of the available checkpoints.
+        logger.warning(f"Skipping checkpoint cleanup after failing to scan {root}: {exc}")
+        return
 
     if not ckpt_dirs:
         return
