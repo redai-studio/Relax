@@ -8,12 +8,19 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
+import transfer_queue.controller as module
+import zmq
+from tensordict import TensorDict
+from transfer_queue.client import AsyncTransferQueueClient
+from transfer_queue.controller import InsertReplayError
+from transfer_queue.storage.managers import base
+from transfer_queue.utils.enum_utils import Role
+from transfer_queue.utils.zmq_utils import ZMQMessage, ZMQServerInfo
 
 
 @pytest.fixture
 def controller_factory(monkeypatch):
-    import transfer_queue.controller as module
-
     controller_type = module.TransferQueueController.__ray_metadata__.modified_class
     # Only isolate network setup: allocation, completion, clear and checkpoint
     # still execute the dependency's actual implementation.
@@ -50,8 +57,6 @@ def test_insert_retry_returns_original_allocation(controller_factory):
 
 
 def test_replay_create_retry_preserves_pending_and_committed_updates(controller_factory):
-    import torch
-
     controller = controller_factory()
     partition = "__replay_body__:run"
     keys = ["layer-0", "layer-1"]
@@ -82,8 +87,6 @@ def test_replay_create_retry_preserves_pending_and_committed_updates(controller_
 
 
 def test_replay_create_rejects_conflicts_before_allocating_or_replacing_tickets(controller_factory):
-    from transfer_queue.controller import InsertReplayError
-
     controller = controller_factory()
     partition = "__replay_body__:run"
     keys = ["layer-0", "layer-1"]
@@ -98,14 +101,6 @@ def test_replay_create_rejects_conflicts_before_allocating_or_replacing_tickets(
 
 @pytest.mark.asyncio
 async def test_mooncake_replay_recovers_lost_ack_without_rewriting_data(controller_factory, monkeypatch) -> None:
-    import torch
-    import zmq
-    from tensordict import TensorDict
-    from transfer_queue.client import AsyncTransferQueueClient
-    from transfer_queue.storage.managers import base
-    from transfer_queue.utils.enum_utils import Role
-    from transfer_queue.utils.zmq_utils import ZMQMessage, ZMQServerInfo
-
     controller = controller_factory()
     partition = "__replay_body__:mooncake"
     meta = controller.kv_retrieve_meta(["layer-0"], partition, create=True)
@@ -159,8 +154,6 @@ async def test_mooncake_replay_recovers_lost_ack_without_rewriting_data(controll
 
 
 def test_completed_partition_retains_terminal_state_and_rejects_old_insert(controller_factory, tmp_path):
-    import torch
-
     controller = controller_factory()
     metadata = _insert(controller, "completed-insert", last=True)
     assert controller.update_production_status(

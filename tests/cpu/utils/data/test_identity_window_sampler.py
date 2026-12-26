@@ -3,6 +3,7 @@
 import pytest
 
 from relax.utils.data.identity_window_sampler import IdentityWindowSampler
+from relax.utils.data.packed_length_rounds import PLAN_KEY, packed_microbatches, restore_packed_plans
 
 
 class _Partition:
@@ -36,8 +37,6 @@ def test_turbo_packing_rejects_multirow_identities_before_placement(rows, length
 
 
 def test_rl_train_packs_the_complete_identity_window_and_replays_metadata():
-    from relax.utils.data.packed_length_rounds import PLAN_KEY, packed_microbatches, restore_packed_plans
-
     lengths = dict(enumerate([15, 5, 4, 3, 2, 1]))
     partition = _Partition(lengths)
     partition.set_custom_meta = partition._custom_meta.update
