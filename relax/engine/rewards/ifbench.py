@@ -23,7 +23,6 @@ _LOCAL_IFBENCH_REQUIREMENTS = _WORKSPACE_ROOT / "examples" / "eval_multi_task" /
 
 def _ensure_ifbench_repo() -> Path:
     """Clone IFBench repo if needed and ensure it is available on sys.path."""
-
     repo_path = _WORKSPACE_PARENT / "IFBench"
 
     if not repo_path.exists():
@@ -51,7 +50,6 @@ def _ensure_ifbench_repo() -> Path:
 
 def _ensure_ifbench_dependencies(repo_path: Path) -> None:
     """Install IFBench requirements the first time the module is imported."""
-
     requirements_file = _LOCAL_IFBENCH_REQUIREMENTS
 
     if not requirements_file.exists():
@@ -90,7 +88,6 @@ KwargsDict = dict[str, str | int | float | None]
 
 def _normalize_instruction_ids(raw_ids: Sequence[Any]) -> list[str]:
     """Ensure instruction identifiers are clean strings."""
-
     normalized: list[str] = []
     for entry in raw_ids or []:
         if entry is None:
@@ -107,7 +104,6 @@ def _coerce_kwargs_list(
     num_instructions: int,
 ) -> list[KwargsDict]:
     """Convert stored kwargs into the list structure expected by IFBench."""
-
     if isinstance(raw_kwargs, list):
         processed: list[KwargsDict] = []
         for entry in raw_kwargs:
@@ -158,7 +154,6 @@ def _build_input_example(metadata: JsonDict) -> InputExample | None:
 
 def compute_ifbench_reward(response: str, label: Any, metadata: JsonDict | None = None) -> float:
     """Score a model response using the official IFBench rules."""
-
     if metadata is None:
         logger.debug("No metadata provided for IFBench scoring.")
         return 0.0

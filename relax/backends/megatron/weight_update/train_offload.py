@@ -205,8 +205,7 @@ class _SelectiveOffloadStrategy:
                 # than the flat-buffer list exposed by ordinary Megatron DDP.
                 if buffers is None or callable(buffers):
                     continue
-                for buffer in buffers:
-                    yield buffer
+                yield from buffers
 
     def _iter_fsdp_buffers(self) -> Iterator[tuple[object, bool]]:
         """Yield Megatron-FSDP persistent buffers and whether their data must

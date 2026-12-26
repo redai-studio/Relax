@@ -2,31 +2,10 @@
 
 """Check Kimi's packed embedding call against the pinned Bridge helper."""
 
-import ast
-from importlib import metadata, util
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from packaging.version import Version
-
-
-torch = pytest.importorskip("torch")
-try:
-    _sglang_version = metadata.version("sglang")
-except metadata.PackageNotFoundError:
-    pytest.skip("SGLang is not installed", allow_module_level=True)
-pytestmark = pytest.mark.skipif(Version(_sglang_version) < Version("0.5.21"), reason="CUDA 13 SGLang 0.5.21 image")
-
-
-def _bridge_root() -> Path:
-    spec = util.find_spec("megatron")
-    roots = spec.submodule_search_locations if spec is not None else []
-    for location in roots or []:
-        path = Path(location) / "bridge/models"
-        if (path / "kimi_vl/modeling_kimi_k25_vl.py").is_file():
-            return path
-    pytest.skip("Megatron Bridge with Kimi support is required")
+import torch
 
 
 @pytest.mark.parametrize("tp,cp,rank", [(2, 2, 1)])
@@ -88,83 +67,57 @@ def test_kimi_packed_call_preserves_sequence_first_cp_layout(
     assert params.cu_seqlens_kv.tolist() == params.cu_seqlens_q.tolist()
 
 
-@pytest.mark.parametrize("cp,has_labels,has_mask", [(2, True, True), (1, False, False)])
-def test_kimi_forward_returns_mask_only_when_present(cp: int, has_labels: bool, has_mask: bool) -> None:
-    model_path = _bridge_root() / "kimi_vl/modeling_kimi_k25_vl.py"
-    tree = ast.parse(model_path.read_text())
-    forward = next(
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef)
-        and node.name == "forward"
-        and any(
-            isinstance(statement, ast.Assign)
-            and any(isinstance(target, ast.Name) and target.id == "outputs" for target in statement.targets)
-            for statement in node.body
-        )
-    )
-    start = next(
-        index
-        for index, statement in enumerate(forward.body)
-        if isinstance(statement, ast.Assign)
-        and any(isinstance(target, ast.Name) and target.id == "outputs" for target in statement.targets)
-    )
-    names = [
-        "self",
-        "cp_size",
-        "inputs_embeds",
-        "position_ids",
-        "attention_mask",
-        "labels",
-        "loss_mask",
-        "runtime_gather_output",
-        "packed_seq_params",
-    ]
-    function = ast.FunctionDef(
-        name="forward_tail",
-        args=ast.arguments(
-            posonlyargs=[],
-            args=[ast.arg(arg=name) for name in names],
-            kwonlyargs=[],
-            kw_defaults=[],
-            defaults=[],
-        ),
-        body=forward.body[start:],
-        decorator_list=[],
-        type_params=[],
-    )
-    namespace = {}
-    exec(
-        compile(ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[])), str(model_path), "exec"),
-        namespace,
-    )
-    output = torch.randn(2, 3, 4, requires_grad=True)
-    labels = torch.ones(2, 3, dtype=torch.long) if has_labels else None
-    mask = torch.ones(2, 3) if has_mask else None
+@pytest.mark.parametrize("cp,has_labels,has_mask", [(2, True, True), (2, True, False), (1, False, False)])
+def test_kimi_forward_returns_mask_only_when_present(cp: int, has_labels: bool, has_mask: bool, monkeypatch) -> None:
+    from megatron.bridge.models.kimi_vl import modeling_kimi_k25_vl
+    from megatron.core import parallel_state
+
+    monkeypatch.setattr(parallel_state, "get_context_parallel_world_size", lambda: cp)
+    monkeypatch.setattr(parallel_state, "get_context_parallel_rank", lambda: 0)
+
+    seq_len = 4
+    output = torch.randn(2, seq_len // cp, 4, requires_grad=True)
+    labels = torch.arange(2 * seq_len, dtype=torch.long).reshape(2, seq_len) if has_labels else None
+    mask = torch.arange(1, 2 * seq_len + 1, dtype=torch.float32).reshape(2, seq_len) if has_mask else None
     captured = {}
 
     def language_forward(**kwargs):
         captured.update(kwargs)
         return output
 
-    result = namespace["forward_tail"](
-        SimpleNamespace(language_model=SimpleNamespace(forward=language_forward)),
-        cp,
-        torch.zeros(3, 2, 4),
-        None,
-        None,
-        labels,
-        mask,
-        False,
-        None,
+    model = modeling_kimi_k25_vl.KimiK25VLModel.__new__(modeling_kimi_k25_vl.KimiK25VLModel)
+    torch.nn.Module.__init__(model)
+    model.pre_process = False
+    model.config = SimpleNamespace(sequence_parallel=False)
+    model.language_model = SimpleNamespace(forward=language_forward)
+
+    result = model(
+        inputs_embeds=torch.zeros(seq_len, 2, 4),
+        position_ids=None,
+        attention_mask=None,
+        labels=labels,
+        loss_mask=mask,
+        runtime_gather_output=False,
+        packed_seq_params=None,
     )
+    expected_labels = labels[:, [0, 3]] if (cp > 1 and labels is not None) else labels
+    expected_mask = mask[:, [0, 3]] if (cp > 1 and mask is not None) else mask
     if cp > 1 and has_mask:
         assert isinstance(result, tuple) and len(result) == 2
-        assert result[0] is output and result[1] is mask
+        assert result[0] is output
+        assert result[1] is captured["loss_mask"]
+        torch.testing.assert_close(result[1], expected_mask, rtol=0, atol=0)
         logits_or_loss = result[0]
     else:
         assert result is output
         logits_or_loss = result
-    assert captured["labels"] is labels and captured["loss_mask"] is mask
+    if expected_labels is None:
+        assert captured["labels"] is None
+    else:
+        torch.testing.assert_close(captured["labels"], expected_labels, rtol=0, atol=0)
+    if expected_mask is None:
+        assert captured["loss_mask"] is None
+    else:
+        torch.testing.assert_close(captured["loss_mask"], expected_mask, rtol=0, atol=0)
     logits_or_loss.sum().backward()
     torch.testing.assert_close(output.grad, torch.ones_like(output))
