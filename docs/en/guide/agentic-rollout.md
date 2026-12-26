@@ -1053,6 +1053,7 @@ Emits a run-level summary (lag mean/median/max, three missing-rate facets) and p
 
 ## Examples and Next Steps
 
+- [Wordle](../../../examples/wordle_agentic/README.md) runs TextArena locally, trains on the OpenEnv GRPO reward and records the raw game score separately.
 - `examples/search_r1/`: text-agent and multi-agent training.
 - `examples/deepeyes_agentic/`: multimodal tool-use training.
 - `examples/mini_swe_agent/`: external agent server and sandboxed coding tasks.
