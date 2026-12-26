@@ -1066,7 +1066,14 @@ class SGLangEngine(RayActor):
             server_args_dict = _apply_sglang_policy_load_plan(server_args_dict, self.args)
             if self.is_policy_engine and getattr(self.args, "rollout_load_frozen_ple_from_hf", False):
                 _validate_frozen_ple_load(server_args_dict, self.args.hf_checkpoint)
-            if self.args.train_backend == "fsdp_turbo" and not self.args.debug_rollout_only and self.is_policy_engine:
+            # debug_rollout_only skips the turbo arg validation, so a Turbo
+            # config is optional there: keep honoring the model override when
+            # the rollout-only debug launch explicitly passes --turbo-config.
+            if (
+                self.args.train_backend == "fsdp_turbo"
+                and (not self.args.debug_rollout_only or self.args.turbo_config)
+                and self.is_policy_engine
+            ):
                 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_sglang_model_override
 
                 config_path = resolve_s3_model_metadata_to_shm(server_args_dict["model_path"], self.args)

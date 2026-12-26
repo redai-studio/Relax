@@ -504,3 +504,119 @@ def test_qwen38_flops_megatron_visual_regex_skips_without_resolved_state(qwen38_
         [1024], 1.0, images_seqlens=[256], freeze_vision_model=True, freeze_vision_projection=True
     )
     assert with_flags > 0.0
+
+
+def test_qwen38_forward_only_skips_mtp(qwen38_config):
+    # The log-prob recompute runs packed_response_log_probs with with_mtp=False,
+    # so a forward-only estimate must not bill the MTP block, its
+    # hyper-connections or its observed head rows even with MTP training on.
+    policy = {**_QWEN38_POLICY, **_QWEN38_MTP}
+    forward, _ = FlopsCounter(qwen38_config).estimate([512, 1024, 4096], delta_time=2.0, forward_only=True, **policy)
+    forward_no_mtp, _ = FlopsCounter(qwen38_config).estimate(
+        [512, 1024, 4096], delta_time=2.0, forward_only=True, **_QWEN38_POLICY
+    )
+    training, _ = FlopsCounter(qwen38_config).estimate([512, 1024, 4096], delta_time=2.0, **policy)
+    assert forward == pytest.approx(forward_no_mtp)
+    # Dropping MTP's forward and every gradient pass must land below the
+    # naive train/3 fallback: the single-forward indexer constants only
+    # offset part of the skipped MTP forward, and the recurrence's 7-FLOP
+    # forward share under-bills train/3's 22/3 approximation.
+    assert forward < training / 3
+
+
+def test_qwen38_forward_only_differential_pins_indexer_and_gdn_billing(qwen38_config):
+    # All-trainable text-only run with PLE disabled: every matmul and head row
+    # bills 6 in training and 2 forward-only, so they cancel out of the
+    # 3*forward - training differential. What remains are the QSA indexer
+    # single-forward constants, billed identically in both modes and
+    # contributing +2 of themselves, and the GDN recurrence, whose
+    # forward-only 7 FLOPs per state element contribute (3*7 - 22) = -1
+    # against training's conventional 22. The differential must match exactly.
+    text = qwen38_config.text_config
+    qsa_layers = sum(
+        layer in {"full_attention", "qwen_sparse_attention", "indexed_attention"} for layer in text.layer_types
+    )
+    linear_layers = text.layer_types.count("linear_attention")
+    indexer_proj = (
+        2 * qsa_layers * text.hidden_size * (text.indexer_n_heads + text.indexer_kv_heads) * text.indexer_head_dim
+    )
+    recurrence_elements = (
+        linear_layers * text.linear_num_value_heads * text.linear_key_head_dim * text.linear_value_head_dim
+    )
+    seqlens = [512, 1024, 4096]
+    indexer_pairs = (
+        2
+        * qsa_layers
+        * text.indexer_n_heads
+        * text.indexer_head_dim
+        * sum(_qwen38_indexer_pairs(length, text.indexer_budget, text.indexer_compress_ratio) for length in seqlens)
+    )
+    differential = 2 * (indexer_proj * sum(seqlens) + indexer_pairs) - recurrence_elements * sum(seqlens)
+    policy = {"train_backend": "megatron", "disable_qwen_ple": True}
+    training, _ = FlopsCounter(qwen38_config.text_config).estimate(seqlens, delta_time=1.0, **policy)
+    forward, _ = FlopsCounter(qwen38_config.text_config).estimate(seqlens, delta_time=1.0, forward_only=True, **policy)
+    assert 3 * forward - training == pytest.approx(differential / 1e12)
+
+
+@pytest.mark.parametrize("freeze_vision,freeze_merger", [(True, True), (True, False), (False, True), (False, False)])
+def test_qwen38_forward_only_prices_vision_as_one_pass(qwen38_config, freeze_vision, freeze_merger):
+    # Forward-only collapses every vision scope, frozen or trainable, to its
+    # single forward, independent of the training freeze policy.
+    policy = {**_QWEN38_POLICY, "freeze_vision_model": freeze_vision, "freeze_vision_projection": freeze_merger}
+    counter = FlopsCounter(qwen38_config)
+    baseline, _ = counter.estimate([1024], 1.0, forward_only=True, **policy)
+    with_image, _ = counter.estimate([1024], 1.0, forward_only=True, images_seqlens=[256], **policy)
+    patch = 2 * 256 * 1152 * 3 * 2 * 16**2
+    blocks = 27 * (2 * 256 * (4 * 1152**2 + 2 * 1152 * 4304) + 4 * 256**2 * 1152)
+    merger = 2 * 64 * ((4 * 1152) ** 2 + 4 * 1152 * 2560)
+    assert with_image - baseline == pytest.approx((patch + blocks + merger) / 1e12)
+
+
+def test_qwen38_log_probs_tflops_price_forward_only_recompute(qwen38_config, monkeypatch):
+    # The log_probs timer activates the perf logger's infer branch: the
+    # reported tflops must come from a true forward-only estimate (no MTP,
+    # one pass per matmul) instead of the training estimate divided by three,
+    # while the training-side metrics keep the full fwd+bwd+MTP estimate.
+    from relax.utils.training import train_metric_utils
+
+    args = Namespace(
+        **_QWEN38_MTP,
+        train_backend="megatron",
+        freeze_params_name_list=_QWEN38_POLICY["freeze_params_name_list"],
+        freeze_language_model=False,
+        freeze_vision_model=True,
+        freeze_vision_projection=True,
+        lora_rank=0,
+        only_train_params_name_list=None,
+        qsa_indexer_loss_coeff=0.0,
+        wandb_always_use_train_step=False,
+    )
+    timer = SimpleNamespace(
+        seq_lens=[512, 1024, 4096],
+        log_dict=lambda: {"actor_train": 2.0, "log_probs": 2.0},
+        reset=lambda: None,
+    )
+    metrics = {}
+    monkeypatch.setattr(train_metric_utils, "Timer", lambda: timer)
+    monkeypatch.setattr(train_metric_utils.tracking_utils, "log", lambda _, values, **kw: metrics.update(values))
+    monkeypatch.setattr("relax.utils.training.flops_counter.get_device_peak_flops", lambda unit: 148.0)
+    counter = FlopsCounter(qwen38_config)
+    train_metric_utils.log_perf_data_raw(0, args, True, counter, world_size=32)
+
+    estimate_kwargs = dict(
+        train_backend="megatron",
+        freeze_params_name_list=_QWEN38_POLICY["freeze_params_name_list"],
+        freeze_language_model=False,
+        freeze_vision_model=True,
+        freeze_vision_projection=True,
+        lora_rank=0,
+        only_train_params_name_list=None,
+        qsa_indexer_loss_coeff=0.0,
+        **_QWEN38_MTP,
+    )
+    training, _ = counter.estimate([512, 1024, 4096], 1.0, **estimate_kwargs)
+    forward, _ = counter.estimate([512, 1024, 4096], 1.0, forward_only=True, **estimate_kwargs)
+    assert metrics["perf/log_probs_tflops"] == pytest.approx(forward / 32 / 2.0)
+    assert metrics["perf/mfu/actor_infer"] == pytest.approx(forward / 32 / 2.0 / 148)
+    assert metrics["perf/log_probs_tflops"] != pytest.approx(training / 3 / 32 / 2.0)
+    assert metrics["perf/actor_train_tflops"] == pytest.approx(training / 32 / 2.0)
