@@ -127,6 +127,16 @@ REMOVED_EXPRESSIONS = [
 ]
 
 
+_THOUSANDS_NUMBER_RE = re.compile(r"[+-]?[1-9][0-9]{0,2}(?:,[0-9]{3})+(?:\.[0-9]+)?")
+_INTEGER_STRING_RE = re.compile(r"[+-]?[0-9]+(?:\.0+)?")
+
+
+def _normalize_integer_string(value: str) -> str | None:
+    if _INTEGER_STRING_RE.fullmatch(value):
+        return str(int(value.split(".", 1)[0]))
+    return None
+
+
 def normalize_final_answer(final_answer: str) -> str:
     """Normalize a final answer to a quantitative reasoning question.
 
@@ -162,11 +172,13 @@ def normalize_final_answer(final_answer: str) -> str:
     final_answer = re.sub(r"(sqrt)([^{])", "sqrt{\\2}", final_answer)
     final_answer = final_answer.replace("$", "")
 
-    # Normalize numbers
-    if final_answer.replace(",", "").isdigit():
+    # Normalize thousands-grouped numbers (including signed and decimal forms)
+    # without collapsing comma-separated lists like "1,2" or decimal commas like "0,123".
+    final_answer = final_answer.strip()
+    if _THOUSANDS_NUMBER_RE.fullmatch(final_answer):
         final_answer = final_answer.replace(",", "")
 
-    return final_answer.strip()
+    return final_answer
 
 
 def is_correct_minerva(
@@ -190,8 +202,8 @@ def is_correct_minerva(
     if boxed_answer is not None:
         extracted_answer = remove_boxed(boxed_answer)
     pred = normalize_final_answer(extracted_answer)
-    if re.fullmatch(r"[+-]?\d+(?:\.0+)?", pred):
-        pred = str(int(pred.split(".", 1)[0]))
+    if (normalized_pred := _normalize_integer_string(pred)) is not None:
+        pred = normalized_pred
 
     # Process ground truth
     if gt_need_extract:
@@ -199,7 +211,10 @@ def is_correct_minerva(
     else:
         gt = normalize_final_answer(gt)
 
-    gt = str(int(float(gt)))  # in dapo, all answers are integers
+    if (normalized_gt := _normalize_integer_string(gt)) is not None:
+        gt = normalized_gt
+    else:
+        gt = str(int(float(gt)))  # in dapo, all answers are integers
 
     return (pred == gt), pred
 
