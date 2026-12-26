@@ -1819,6 +1819,7 @@ def _admission_coordinator(*, max_wait_s: float = 30.0, capacity: int = 100):
     coordinator._waiter_order = deque()
     coordinator._cancelled_tickets = {}
     coordinator._counters = {}
+    coordinator._blocked = None
     return coordinator_cls, coordinator
 
 
@@ -1996,6 +1997,71 @@ def test_session_shard_creation_explicitly_passes_current_replay_run(monkeypatch
     assert env["RELAX_REPLAY_REFERENCES"] == "1"
     assert env["RELAX_REPLAY_RUN_ID"] == "a" * 32
     assert env["MALLOC_ARENA_MAX"] == "2"
+
+
+async def test_admission_blocked_seconds_follow_fifo_head_across_windows() -> None:
+    _, coordinator = _admission_coordinator()
+    coordinator._program_admission = True
+    owner = await coordinator.acquire({"ticket_id": "owner", "reservation_tokens": 60})
+    now = time.monotonic()
+    with patch("relax.agentic.session.admission_coordinator.time", SimpleNamespace(monotonic=lambda: now)):
+        head = asyncio.create_task(coordinator.acquire({"ticket_id": "head", "reservation_tokens": 50}))
+        tail = asyncio.create_task(coordinator.acquire({"ticket_id": "tail", "reservation_tokens": 10}))
+        await _wait_until(lambda: len(coordinator._waiters) == 2)
+        try:
+            now += 1
+            coordinator._drain_waiters()
+            now += 1
+            # Two waiters share a single blocked interval. Reading it must not consume it.
+            peek = await coordinator.metrics()
+            first = await coordinator.metrics(reset=True)
+            assert peek == first
+            assert first["admission/capacity_blocked_seconds"] == 2
+            assert first["admission/pressure_blocked_seconds"] == 0
+
+            now += 1
+            coordinator._state.reconcile([WorkerSnapshot("engine-0", 100, 1.0)], now=now)
+            coordinator._drain_waiters()
+            now += 2
+            await coordinator.release(owner["lease_id"])
+            assert not head.done() and not tail.done()
+            now += 1
+            coordinator._state.reconcile([WorkerSnapshot("engine-0", 100, 0.0)], now=now)
+            coordinator._drain_waiters()
+            grants = await asyncio.wait_for(asyncio.gather(head, tail), timeout=1)
+            assert all(grant["action"] == "admit" for grant in grants)
+            now += 2
+            second = await coordinator.metrics(reset=True)
+            assert second["admission/capacity_blocked_seconds"] == 1
+            assert second["admission/pressure_blocked_seconds"] == 3
+            assert second["admission/wait_seconds_mean"] == 6
+        finally:
+            await coordinator.cancel("head")
+            await coordinator.cancel("tail")
+            await asyncio.gather(head, tail, return_exceptions=True)
+
+
+@pytest.mark.parametrize("outcome", ["cancelled", "aged", "degraded"])
+async def test_admission_blocked_seconds_stop_after_bypass(outcome: str) -> None:
+    _, coordinator = _admission_coordinator(max_wait_s=2 if outcome == "aged" else 30)
+    coordinator._program_admission = True
+    now = time.monotonic()
+    with patch("relax.agentic.session.admission_coordinator.time", SimpleNamespace(monotonic=lambda: now)):
+        pending = asyncio.create_task(coordinator.acquire({"ticket_id": "blocked", "reservation_tokens": 101}))
+        await _wait_until(lambda: "blocked" in coordinator._waiters)
+        now += 2
+        if outcome == "cancelled":
+            await coordinator.cancel("blocked")
+        else:
+            if outcome == "degraded":
+                coordinator._state.invalidate()
+            coordinator._drain_waiters()
+        assert (await asyncio.wait_for(pending, timeout=1))["reason"] == outcome
+        now += 3
+        metrics = await coordinator.metrics(reset=True)
+        assert metrics["admission/capacity_blocked_seconds"] == 2
+        assert metrics["admission/pressure_blocked_seconds"] == 0
+        assert (await coordinator.metrics())["admission/capacity_blocked_seconds"] == 0
 
 
 async def test_admission_coordinator_bypasses_protected_and_degraded_requests() -> None:
