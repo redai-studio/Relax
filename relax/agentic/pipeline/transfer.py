@@ -11,12 +11,15 @@ from __future__ import annotations
 import time
 from argparse import Namespace
 from dataclasses import dataclass, field
-from typing import Any, Callable, List, Tuple, cast
+from typing import TYPE_CHECKING, Any, Callable, List, Tuple, cast
 
 from relax.agentic.pipeline import GroupExport
 from relax.agentic.profile import mark_sample_agentic_event, mark_sample_agentic_event_once
 from relax.utils.tracing.decorators import trace_transfer
-from relax.utils.types import Sample
+
+
+if TYPE_CHECKING:
+    from relax.utils.types import Sample
 
 
 TransferBatch = Tuple[int, Tuple[GroupExport, ...], bool]

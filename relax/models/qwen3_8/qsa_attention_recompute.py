@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import inspect
 import json
-from collections.abc import Callable
 from contextvars import ContextVar
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from relax.utils.env import Envs
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 # Validated TP, PP, and the last-stage attention layer. The last-stage
