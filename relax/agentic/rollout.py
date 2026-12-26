@@ -18,7 +18,7 @@ from argparse import Namespace
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, Deque, List, Tuple, cast
+from typing import Any, cast
 
 from tqdm import tqdm
 
@@ -85,7 +85,7 @@ class _StepContext:
 
     rollout_id: int
     final_backfill: bool
-    output_groups: List[List[Sample]] = field(default_factory=list)
+    output_groups: list[list[Sample]] = field(default_factory=list)
     # Each task owns its groups once it starts; until then the step owns them.
     tq_put_tasks: dict[asyncio.Task[None], list[GroupExport]] = field(default_factory=dict)
     tq_group_counts: dict[asyncio.Task[None], int] = field(default_factory=dict)
@@ -300,9 +300,9 @@ class AgenticResidentPipeline:
         self.prepare_domain.set_progress_callback(self._changed.set)
         self.runtime_domain.set_progress_callback(self._changed.set)
         self.reward_domain.set_progress_callback(self._changed.set)
-        self._active_group_tasks: List[asyncio.Task[GroupExport | None]] = []
+        self._active_group_tasks: list[asyncio.Task[GroupExport | None]] = []
         self._group_observations: dict[asyncio.Task[GroupExport | None], _GroupObservation] = {}
-        self._finalized_groups: Deque[GroupExport] = deque()
+        self._finalized_groups: deque[GroupExport] = deque()
         self._active_step: _StepContext | None = None
         self._boundary_pause_reason: str | None = None
         self._refill_block_reason = "none"
@@ -631,7 +631,7 @@ class AgenticResidentPipeline:
         self,
         context: _StepContext,
         partition_id: int,
-        groups: Tuple[GroupExport, ...],
+        groups: tuple[GroupExport, ...],
         is_last: bool,
     ) -> None:
         """Cross the TQ boundary, then record the samples that made it.
@@ -1145,13 +1145,13 @@ async def _shutdown_agentic_resident_pipeline_async() -> None:
 async def _eval_groups(
     eval_id: int,
     scope_id: str,
-    groups: Tuple[Tuple[Sample, ...], ...],
+    groups: tuple[tuple[Sample, ...], ...],
     runtime_domain: RuntimeDomain,
     reward_domain: RewardDomain,
     progress: Any,
     stage_recorder: StageRecorder | None = None,
     observed_group_ids: set[str] | None = None,
-) -> Tuple[GroupExport, ...]:
+) -> tuple[GroupExport, ...]:
     """Evaluate finite source Groups through the shared Runtime/Reward core."""
     if not groups:
         return ()
