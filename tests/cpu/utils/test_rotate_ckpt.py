@@ -21,6 +21,28 @@ def test_rotate_ckpt_ignores_directories_newer_than_successful_save(tmp_path, ro
     assert incomplete.is_dir()
 
 
+@pytest.mark.parametrize("rotate", [False, True])
+def test_rotate_ckpt_only_counts_checkpoint_directories(tmp_path, rotate):
+    old, previous, latest = [tmp_path / f"iter_{step:07d}" for step in (2, 4, 12)]
+    backup = tmp_path / "iter_backup_0000006"
+    for path in (old, previous, latest, backup):
+        path.mkdir()
+    marker = tmp_path / "iter_0000008"
+    marker.touch()
+    alias = tmp_path / "iter_0000010"
+    alias.symlink_to(previous, target_is_directory=True)
+
+    args = SimpleNamespace(max_actor_ckpt_to_keep=2, rotate_ckpt=rotate, save=str(tmp_path), save_interval=2)
+    rotate_ckpt(args, global_step=12)
+
+    assert not old.exists()
+    assert previous.is_dir()
+    assert latest.is_dir()
+    assert backup.is_dir()
+    assert marker.is_file()
+    assert alias.is_symlink()
+
+
 def test_rotate_ckpt_committed_only_ignores_failed_newer_directory(tmp_path):
     committed = tmp_path / "iter_0000001"
     committed.mkdir()

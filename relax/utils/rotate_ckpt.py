@@ -8,7 +8,7 @@ from pathlib import Path
 from relax.utils.logging_utils import get_logger
 
 
-_ITER_DIR_PATTERN = re.compile(r"^iter_\d{7}$")
+_ITER_DIR_PATTERN = re.compile(r"iter_([0-9]{7})")
 
 
 logger = get_logger(__name__)
@@ -37,17 +37,18 @@ def rotate_ckpt(
         return
 
     root = save_dir if save_dir is not None else config.save
-    ckpt_dirs = list(Path(root).glob("iter_*"))
-    if committed_only:
-        ckpt_dirs = [ckpt_dir for ckpt_dir in ckpt_dirs if (ckpt_dir / "COMMITTED").is_file()]
-    if not ckpt_dirs:
-        return
+    ckpt_dirs = []
+    for ckpt_dir in Path(root).glob("iter_*"):
+        match = _ITER_DIR_PATTERN.fullmatch(ckpt_dir.name)
+        if match is None:
+            continue
+        step = int(match.group(1))
+        if step > global_step or ckpt_dir.is_symlink() or not ckpt_dir.is_dir():
+            continue
+        if committed_only and not (ckpt_dir / "COMMITTED").is_file():
+            continue
+        ckpt_dirs.append((step, ckpt_dir))
 
-    ckpt_dirs = [
-        (int(ckpt_dir.name.split("_")[-1]), ckpt_dir)
-        for ckpt_dir in ckpt_dirs
-        if ckpt_dir.name.split("_")[-1].isdigit() and int(ckpt_dir.name.split("_")[-1]) <= global_step
-    ]
     if not ckpt_dirs:
         return
 
@@ -98,7 +99,7 @@ def _max_keep_cleanup(config: Namespace, ckpt_dirs: list, *, keep_latest: bool =
 
 
 def _remove_ckpt(ckpt_dir: Path):
-    if not _ITER_DIR_PATTERN.match(ckpt_dir.name):
+    if not _ITER_DIR_PATTERN.fullmatch(ckpt_dir.name):
         logger.error(f"Refusing to remove {ckpt_dir}: directory name does not match iter_NNNNNNN pattern")
         return
     try:
