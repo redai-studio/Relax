@@ -966,7 +966,9 @@ def test_actor_train_step_calls_swap_manager_step_end(monkeypatch) -> None:
     for mod_name in ("fsdp_turbo", "fsdp_turbo.training"):
         monkeypatch.setitem(sys.modules, mod_name, types.ModuleType(mod_name))
     monkeypatch.setitem(sys.modules, "fsdp_turbo.training.clip_grads", clip_mod)
-    fake_timer = SimpleNamespace(start_time={}, start=lambda *a, **k: None, end=lambda *a, **k: None)
+    fake_timer = SimpleNamespace(
+        start_time={}, start=lambda *a, **k: None, end=lambda *a, **k: None, reset=lambda name=None: None
+    )
     monkeypatch.setattr(actor_mod, "Timer", lambda: fake_timer)
     monkeypatch.setattr(actor_mod, "make_current_torch_device", lambda: torch.device("cpu"))
     monkeypatch.setattr(actor_mod, "get_gloo_group", lambda: None)
