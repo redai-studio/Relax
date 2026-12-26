@@ -19,7 +19,7 @@ Use `DRY_RUN=1` to inspect the command or `NUM_STEPS=8` for a short run. For thr
 
 ## Run multimodal GRPO
 
-The [GRPO script](../../examples/models/deepseek-v41/scripts/run-deepseek-v4.1-flash-1214-openr1mm-256xnpu.sh) pairs the [GRPO configuration](deepseek_v41_flash_grpo.yaml) with the [OpenR1MM reward](../../examples/models/deepseek-v41/rewards/openr1mm.py). Build the image from this revision with the [SGLang patch](../../docker/npu_patch/fsdp_turbo/sglang.patch), [FSDP Turbo patch](../../docker/npu_patch/fsdp_turbo/fsdpturbo.patch) and [router](../../docker/patch/sglang-router/README.md). The router preserves expert IDs during generation. Online expert updates require BF16 weights in the default NZ format. Leave `SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT` unset on rollout workers.
+The [GRPO script](../../examples/models/deepseek-v41/scripts/run-deepseek-v4.1-flash-1214-openr1mm-256xnpu.sh) pairs the [GRPO configuration](deepseek_v41_flash_grpo.yaml) with the [OpenR1MM reward](../../examples/models/deepseek-v41/rewards/openr1mm.py). Build the image from this revision with the [SGLang patch](../../docker/npu_patch/fsdp_turbo/sglang.patch), [FSDP Turbo patch](../../docker/npu_patch/fsdp_turbo/fsdpturbo.patch) and [router](../../docker/patch/sglang-router/README.md). The router preserves expert IDs during generation. The default weight update uses BF16 experts in NZ format. The optional [Shard P2P path](#enable-shard-p2p-weight-sync) uses contiguous BF16 experts in ND format.
 
 Run once from the Relax root on an idle Ray head. Every host needs the same absolute paths. Point `MODEL_DIR` at the composite BF16 checkpoint and `OPENR1MM_SPLIT` at the `stratified-eval128-v1` directory containing `train.parquet` and `eval.parquet`. Both files use `prompt`, `image` and `label` columns. Keep the 128 evaluation examples separate from training.
 
@@ -42,7 +42,7 @@ Run `NUM_STEPS=2 bash "$script"` to exercise a complete update and the next roll
 | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Training    | TP 1, KV CP 2, EP 32, FSDP 64, expert FSDP 8, vocabulary parallelism 128. The 128 data groups process four samples each with microbatch size one. FSDP offloads shards to the host and uses fused AdamW. |
 | Rollout     | Eight colocated SGLang engines with 32 ranks each, EP 32 and attention DP 4. Decode graphs cover batch sizes 8 and 16. Prefill runs eagerly.                                                             |
-| Weight sync | One dense copy per host for each engine. Each EP rank sends complete local BF16 expert projections through shared memory. Keep the engine CPU backup enabled so frozen weights survive offload.          |
+| Weight sync | By default, each engine receives one dense copy per host and complete local BF16 expert projections through shared memory. Keep the engine CPU backup enabled so frozen weights survive offload.         |
 
 This recipe uses round-robin routing to distribute 512 requests across eight engines. For batches with shared prefixes, compare `--sglang-router-policy cache_aware` on your workload. Routing changes request placement and can change sampled replies.
 
@@ -63,3 +63,20 @@ To disable both kernel switches, set `SGLANG_NPU_DSV41_FUSE_SINKHORN=0`. Explici
 Check that each optimizer step completes and the next rollout uses the updated weights. Compare training reward and holdout accuracy separately. `train_rollout_logprob_abs_diff` averages the absolute difference between the actor and rollout log probabilities over valid response tokens. It compares the two paths on the same generated replies.
 
 Checkpoint writes are disabled by default. To save, set `SAVE_DIR` to a shared path and choose a fresh `EXP_NAME`. The script writes to `$SAVE_DIR/$EXP_NAME` with a default interval of 200 updates and retains one actor checkpoint. Allow space for a complete new checkpoint before the previous one is removed.
+
+### Enable Shard P2P weight sync
+
+Use a 910C image with HIXL and the SGLang patch from this revision on every host. Start fresh engines when changing layouts. The script sets `SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1` on training and rollout workers when you pass `--use-shard-p2p-weight-sync`. Keep `FSDPTURBO_SYNC_CPU_SHM=1` for weights that require native loading, including normalization, mHC and compressor parameters.
+
+```bash
+# First run after a model, topology or image change
+NUM_STEPS=4 bash "$script" --skip-eval-before-train \
+    --use-shard-p2p-weight-sync --check-shard-p2p-weight-consistency
+
+# Subsequent runs with the same layout
+bash "$script" --use-shard-p2p-weight-sync
+```
+
+Look for `Shard P2P mode=unified` and `transport=hixl scatter=triton` in the bound schedule. The logged `direct_pct` uses all registered parameter bytes in one rollout replica as the denominator, including frozen weights.
+
+For V4.1 the consistency check compares the initial publication and the first trained policy with native loading. It clears only the parameters written by the native loader before each replay, then compares fingerprints across all device parameters. Expect two `consistency_check PASSED` messages with `mismatches=0`. Exclude these checks and graph capture from steady-state timing.

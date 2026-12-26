@@ -327,6 +327,44 @@ def test_v41_sync_requires_restorable_frozen_tables_and_maps_trainable_experts()
     assert sent["model.layers.mlp.experts.gate_up_proj"] is expert.experts.gate_up_proj
 
 
+def test_v41_shard_p2p_falls_back_as_a_pair_for_incomplete_fused_targets() -> None:
+    from relax.distributed.checkpoint_service.backends.shard_p2p.fsdp_turbo_source import UnifiedFSDPTurboSource
+    from relax.distributed.checkpoint_service.backends.shard_p2p.schedule import TargetRegionSpec, build_slot_schedule
+    from relax.distributed.checkpoint_service.backends.shard_p2p.topology import EndpointIdentity
+
+    q, kv, out = (f"layers.0.attn.{proj}.weight" for proj in ("wq_a", "wkv", "wo_b"))
+    gate, up = (f"layers.0.ffn.shared_experts.{proj}.weight" for proj in ("w1", "w3"))
+    compressor = "layers.0.attn.compressor.wkv.weight"
+    params = [(name, torch.ones(8, 8)) for name in (q, kv, out, gate, up, compressor)]
+    source = UnifiedFSDPTurboSource(
+        torch.nn.Module(),
+        rank=0,
+        target_dtype=torch.bfloat16,
+        export_descriptor=wu._v41_export_descriptor,
+        named_params_fn=lambda: params,
+    )
+    result = source.build()
+    # The receiver accepts Q and gate but not their partners. Sending either
+    # alone would mix direct and native writes to the same fused projection.
+    endpoint = EndpointIdentity(rank=0, hostname="node", boot_id="boot", local_rank=0)
+    targets = [
+        TargetRegionSpec(0, r.logical_param, r.logical_param, r.region, "torch.bfloat16", 8 * 8 * 2)
+        for r in result.source_regions
+        if r.logical_param not in (kv, up)
+    ]
+    plan = build_slot_schedule(
+        [endpoint],
+        [endpoint],
+        result.source_regions,
+        targets,
+        all_logical_params=result.all_logical_params,
+        atomic_source_groups=result.atomic_source_groups,
+        rejected_logical_params=result.rejected_logical_params,
+    )
+    assert source.bind_direct_schedule(plan) == {out}
+    assert plan.fallback_logical_params == {q, kv, gate, up, compressor}
+
+
 def test_dense_rounds_restore_frozen_weights_after_unbacked_offload():
     # Two-round regression: offload without a weights CPU backup frees the
     # engine's copy after round 1, so the steady-state skip must stay off

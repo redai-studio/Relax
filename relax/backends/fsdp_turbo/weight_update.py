@@ -43,6 +43,7 @@ import time
 from argparse import Namespace
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import ray
@@ -63,6 +64,8 @@ from relax.utils.memory_utils import print_memory
 
 if TYPE_CHECKING:
     from ray.actor import ActorHandle
+
+    from relax.distributed.checkpoint_service.backends.shard_p2p.fsdp_turbo_source import FSDPTurboExportSpec
 
 
 logger = get_logger(__name__)
@@ -406,6 +409,33 @@ def _sglang_param_dtype(args: Namespace) -> torch.dtype | None:
     """
     name = str(getattr(args, "sglang_dtype", "") or "").lower()
     return _SGLANG_DTYPES.get(name)
+
+
+def _v41_export_descriptor(name: str, shape: tuple[int, ...]) -> FSDPTurboExportSpec:
+    """Only send projections that can be copied directly into BF16 SGLang storage."""
+    from relax.distributed.checkpoint_service.backends.shard_p2p.fsdp_turbo_source import (
+        default_fsdp_turbo_export_spec,
+    )
+
+    spec = default_fsdp_turbo_export_spec(name, shape)
+    if _is_fused_expert_param(name) or name in ("embed.weight", "head.weight"):
+        return spec
+    if len(shape) == 2 and name.endswith(".weight"):
+        stem, _, proj = name.removesuffix(".weight").rpartition(".")
+        # A fused destination cannot be split between direct and native writes.
+        if stem.endswith(".attn"):
+            if proj in ("wq_a", "wkv"):
+                return replace(spec, atomic_pair_key=f"v41_attn:{stem}")
+            if proj in ("wq_b", "wo_a", "wo_b"):
+                return spec
+        if stem.endswith(".ffn.shared_experts"):
+            if proj in ("w1", "w3"):
+                return replace(spec, atomic_pair_key=f"v41_gate_up:{stem}")
+            if proj == "w2":
+                return spec
+    # Norms, mHC, sinks, Engram and compressor weights rely on the native
+    # loader's dtype handling, packing or derived caches.
+    return replace(spec, fallback_only=True)
 
 
 def _iter_weight_chunks(
@@ -1119,7 +1149,8 @@ class FSDPTurboUpdateWeight:
         device: torch.device,
         audit: Any | None = None,
         timings: dict[str, float] | None = None,
-        export_descriptor: Callable[[str, tuple[int, ...]], Any] | None = None,
+        target_dtype: torch.dtype | None = None,
+        export_descriptor: Callable[[str, tuple[int, ...]], FSDPTurboExportSpec] | None = None,
         preserve_fp32_predicate: Callable[[str], bool] | None = None,
     ) -> frozenset[str]:
         from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import ShardP2PDriver
@@ -1154,7 +1185,7 @@ class FSDPTurboUpdateWeight:
                 rank=rank,
                 world_size=world_size,
                 gloo_group=world_group,
-                target_dtype=_sglang_param_dtype(self.args),
+                target_dtype=target_dtype or _sglang_param_dtype(self.args),
                 export_descriptor=export_descriptor,
                 preserve_fp32_predicate=preserve_fp32_predicate,
                 param_filter=self.param_filter,
@@ -1392,15 +1423,14 @@ class FSDPTurboUpdateWeight:
         # after pause/begin would strand them inside an open session.
         expert_stream = self._resolve_expert_sync_mode()
         device = make_current_torch_device()
-        whole_projection = (
-            expert_stream
-            and device.type == "npu"
-            and getattr(self.model, "forward_policy_log_probs", None) is not None
-        )
+        v41_npu = device.type == "npu" and getattr(self.model, "forward_policy_log_probs", None) is not None
+        whole_projection = expert_stream and v41_npu
         if whole_projection and (not _SYNC_CPU_SHM or self._expert_partition is not None):
             raise ValueError("V4.1 NPU expert sync requires matching EP groups and FSDPTURBO_SYNC_CPU_SHM=1")
         self.param_filter.begin(("rollout",), get_gloo_group())
         sp2p_mode = self._select_shard_p2p_mode()
+        if v41_npu and sp2p_mode == "unified" and os.environ.get("SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT") != "1":
+            raise ValueError("V4.1 Shard P2P requires SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1 on all workers")
         rank = dist.get_rank(group=get_gloo_group())
         timings: dict[str, float] | None = {} if _WSYNC_TIMING else None
 
@@ -1566,10 +1596,12 @@ class FSDPTurboUpdateWeight:
             return streamed
 
         audit: Any | None = None
+        # A partial update from the initial checkpoint can mask missing writes.
+        # Also verify the first updated policy before serving the next rollout.
         if (
             sp2p_mode == "unified"
             and getattr(self.args, "check_shard_p2p_weight_consistency", False)
-            and self.weight_version == 1
+            and (self.weight_version == 1 or (v41_npu and self.weight_version == 2))
         ):
             from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import ConsistencyAuditSession
 
@@ -1580,6 +1612,7 @@ class FSDPTurboUpdateWeight:
                 rpc_launcher=_make_shard_p2p_rpc_launcher(self.rollout_engines, self._engine_gpu_counts),
                 rpc_waiter=lambda refs: ray.get(list(refs)),
                 label="FSDPTurbo Shard P2P",
+                partial_update=v41_npu,
                 run_native_sync=lambda: (
                     _stream_native_weights(None, skip_experts_if_all_direct=False, settled=False),
                     dist.barrier(group=get_gloo_group()),
@@ -1603,7 +1636,13 @@ class FSDPTurboUpdateWeight:
                     return None
 
             free_before, t_direct0 = (_probe_free() if settle_probe else None), time.monotonic()
-            direct_raw_params = self._run_unified_shard_p2p_direct(device=device, audit=audit, timings=timings)
+            direct_raw_params = self._run_unified_shard_p2p_direct(
+                device=device,
+                audit=audit,
+                timings=timings,
+                target_dtype=torch.bfloat16 if v41_npu else None,
+                export_descriptor=_v41_export_descriptor if v41_npu else None,
+            )
             free_after = _probe_free() if (settle_probe and direct_raw_params and free_before is not None) else None
             direct_settled = (
                 free_after is not None

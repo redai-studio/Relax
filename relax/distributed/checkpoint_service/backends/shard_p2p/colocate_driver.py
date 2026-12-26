@@ -339,17 +339,20 @@ class ConsistencyAuditSession:
         run_native_sync: Callable[[], None],
         post_baseline: Callable[[], None] | None = None,
         baseline_log_suffix: str = "",
+        partial_update: bool = False,
     ) -> ConsistencyAuditSession:
         t_audit0 = time.monotonic()
-        zero_cmd = encode_command("zero_params")
+        # Frozen checkpoint weights have no sender. For partial updates, record
+        # the native destinations and clear only those before the P2P replay.
+        zero_cmd = encode_command("zero_params", {"updated_only": True} if partial_update else None)
         dispatch_control_all(
             engines,
-            zero_cmd,
+            encode_command("record_native_targets") if partial_update else zero_cmd,
             rank=rank,
             gloo_group=gloo_group,
             rpc_launcher=rpc_launcher,
             rpc_waiter=rpc_waiter,
-            context=f"{label} consistency audit pre-native zero_params failed",
+            context=f"{label} consistency audit preparation failed",
         )
         run_native_sync()
         native_fps = dispatch_control_all(

@@ -211,9 +211,10 @@ if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
     set +x
 fi
 
-RUNTIME_ENV_JSON=$(python3 - <<'PY'
+RUNTIME_ENV_JSON=$(python3 - "${TRAIN_ARGS[@]}" <<'PY'
 import json
 import os
+import sys
 
 runtime = json.loads(os.getenv("RUNTIME_ENV_JSON") or "{}")
 overrides = json.loads(os.getenv("_V41_RUNTIME_ENV_JSON") or "{}")
@@ -250,6 +251,9 @@ workers = {
     "FSDPTURBO_SYNC_CPU_SHM": "1",
     "FSDPTURBO_SYNC_DENSE_BUCKET_MB": "256",
 }
+# P2P writes the BF16 expert shards in place and requires contiguous ND storage.
+if "--use-shard-p2p-weight-sync" in sys.argv[1:]:
+    workers["SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT"] = "1"
 # Only this recipe opts into the 910C BF16 graph kernels.
 for key in ("SGLANG_NPU_DSV41_FUSE_SINKHORN", "SGLANG_NPU_DSV41_FUSE_DECODE"):
     workers[key] = env.get(key, os.getenv(key, "1"))

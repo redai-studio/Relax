@@ -1427,21 +1427,22 @@ def _handle_fingerprints(model: torch.nn.Module, tp_rank: int) -> dict[str, Any]
     return {"tp_rank": tp_rank, "fingerprints": fps}
 
 
-def _handle_zero_params(model: torch.nn.Module, tp_rank: int) -> dict[str, Any]:
-    """Zero all CUDA/NPU model parameters in-place before Shard P2P consistency-
-    check pass (preserving CPU-offloaded host tables untouched by Shard P2P and
-    restoring MXFP4 pristine synthetic biases / `_UE8M0_ONE` scale padding that
-    native loading does not overwrite)."""
-    params = list(model.named_parameters())
-    accel_types = {p.device.type for _, p in params if _is_accel_device(p.device)}
-    has_accel = bool(accel_types)
-    count = 0
-    for _, param in params:
-        if has_accel and not _is_accel_device(param.device):
-            continue
+def _handle_zero_params(model: torch.nn.Module, tp_rank: int, *, updated_only: bool = False) -> dict[str, Any]:
+    """Reset device parameters for replay, restricting partial updates to recorded destinations."""
+    params = list(model.parameters())
+    accel_types = {p.device.type for p in params if _is_accel_device(p.device)}
+    if accel_types:
+        params = [p for p in params if _is_accel_device(p.device)]
+    if updated_only:
+        targets = model.__dict__.pop("_relax_native_targets", None)
+        if not targets or not targets.issubset(params):
+            raise RuntimeError("Missing or invalid native destinations for partial Shard P2P audit")
+        params = [p for p in params if p in targets]
+    for param in params:
         param.detach().zero_()
-        count += 1
-    for mod in model.modules():
+    # Only full updates restore MXFP4 synthetic biases and padded scales.
+    modules = () if updated_only else model.modules()
+    for mod in modules:
         method = getattr(mod, "quant_method", None)
         restore = getattr(method, "restore_weights_before_loading", None)
         if callable(restore) and getattr(mod, "_mxfp4_pristine_params", None) is not None:
@@ -1450,11 +1451,11 @@ def _handle_zero_params(model: torch.nn.Module, tp_rank: int) -> dict[str, Any]:
         elif type(method).__name__ == "Mxfp4MoEMethod":
             for sname in ("w13_weight_scale", "w2_weight_scale"):
                 sparam = getattr(mod, sname, None)
-                if isinstance(sparam, torch.nn.Parameter) and (not has_accel or _is_accel_device(sparam.device)):
+                if isinstance(sparam, torch.nn.Parameter) and (not accel_types or _is_accel_device(sparam.device)):
                     sparam.detach().fill_(_UE8M0_ONE)
     for dev_type in accel_types:
         _accel_module(dev_type).synchronize()
-    return {"tp_rank": tp_rank, "zeroed": count}
+    return {"tp_rank": tp_rank, "zeroed": len(params)}
 
 
 @torch.no_grad()
@@ -1479,8 +1480,11 @@ def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]])
             reply = _handle_fingerprints(model, tp_rank)
             reply["pp_rank"] = pp_rank
             reply["local_rank"] = local_rank
+        elif op == "record_native_targets":
+            model._relax_native_targets = set()
+            reply = {"tp_rank": tp_rank, "recording": True}
         elif op == "zero_params":
-            reply = _handle_zero_params(model, tp_rank)
+            reply = _handle_zero_params(model, tp_rank, updated_only=bool(cmd.get("updated_only")))
         elif op == "retire":
             state = getattr(model, "_relax_shard_p2p_state", None)
             if state is not None:

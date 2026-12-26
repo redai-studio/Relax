@@ -2565,10 +2565,10 @@ index 15bf0c7..5644d19 100644
              )
 diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_weight_update.py b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_weight_update.py
 new file mode 100644
-index 0000000..f6d75bb
+index 0000000..731c20e
 --- /dev/null
 +++ b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_weight_update.py
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,101 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Load one complete local DeepSeek V4.1 expert projection for NPU replay."""
 +
@@ -2631,6 +2631,7 @@ index 0000000..f6d75bb
 +    """Repack in place to preserve both the memory saver and graph addresses."""
 +    import torch_npu
 +
++    from sglang.srt.environ import envs
 +    from sglang.srt.hardware_backend.npu.utils import NPUACLFormat
 +
 +    fields = weights[0][0].split(".")
@@ -2640,13 +2641,16 @@ index 0000000..f6d75bb
 +    experts = model.model.layers[layer].mlp.experts
 +    down = fields[-2] == "down_proj"
 +    target = experts.w2_weight if down else experts.w13_weight
++    fmt = torch_npu.get_npu_format(target)
++    is_nd = fmt == NPUACLFormat.ACL_FORMAT_ND
 +    if (
 +        model.num_fused_shared_experts
 +        or experts.moe_tp_size != 1
 +        or target.dtype != torch.bfloat16
-+        or torch_npu.get_npu_format(target) != NPUACLFormat.ACL_FORMAT_FRACTAL_NZ
++        or fmt not in (NPUACLFormat.ACL_FORMAT_FRACTAL_NZ, NPUACLFormat.ACL_FORMAT_ND)
++        or (is_nd and (not target.is_contiguous() or not envs.SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT.get()))
 +    ):
-+        raise ValueError("V4.1 expert updates require EP-only BF16 NZ weights")
++        raise ValueError("V4.1 expert updates require EP-only BF16 ND or NZ weights")
 +
 +    parts = ("down_proj",) if down else ("gate_proj", "up_proj")
 +    if not down and getattr(experts.quant_method, "load_up_proj_weight_first", False):
@@ -2654,12 +2658,18 @@ index 0000000..f6d75bb
 +    dense = pack_expert_projection(
 +        weights, layer, target, parts, experts._map_global_expert_id_to_local_expert_id
 +    )
-+    # Partial NZ writes may corrupt the other projection. Validate and
-+    # convert the entire local tensor before writing through the original.
-+    packed = torch_npu.npu_format_cast(
-+        dense.to(target.device), NPUACLFormat.ACL_FORMAT_FRACTAL_NZ
-+    )
-+    target.copy_(packed)
++    # ND accepts an in-place copy. Partial NZ writes can corrupt the other
++    # projection, so convert the entire local tensor before copying.
++    if is_nd:
++        target.copy_(dense)
++    else:
++        packed = torch_npu.npu_format_cast(
++            dense.to(target.device), NPUACLFormat.ACL_FORMAT_FRACTAL_NZ
++        )
++        target.copy_(packed)
++    targets = getattr(model, "_relax_native_targets", None)
++    if targets is not None:
++        targets.add(target)
 diff --git a/python/sglang/srt/layers/engram.py b/python/sglang/srt/layers/engram.py
 index aa59ce4..5a0586f 100644
 --- a/python/sglang/srt/layers/engram.py
@@ -3009,7 +3019,7 @@ index c74961f..1ec87ca 100644
          return _scale_routed_and_add_shared(
              final_hidden_states,
 diff --git a/python/sglang/srt/models/deepseek_v4.py b/python/sglang/srt/models/deepseek_v4.py
-index 1f665d6..c379d60 100644
+index 1f665d6..6f6ade4 100644
 --- a/python/sglang/srt/models/deepseek_v4.py
 +++ b/python/sglang/srt/models/deepseek_v4.py
 @@ -2527,6 +2527,8 @@ def _forward_prepare(
@@ -3134,7 +3144,17 @@ index 1f665d6..c379d60 100644
                                      if not name.startswith("mtp"):
                                          logger.warning(
                                              f"{name} not found in params_dict."
-@@ -5997,7 +6050,7 @@ def auto_weight_loader(module):
+@@ -5975,6 +6028,9 @@ class DeepseekV4ForCausalLM(
+                 "Skipped checkpoint tensors not wired yet: "
+                 + ", ".join(f"{k}={v}" for k, v in sorted(skipped_by_group.items())),
+             )
++        targets = getattr(self, "_relax_native_targets", None)
++        if partial and targets is not None:
++            targets.update(params_dict[name] for name in loaded_params)
+         unloaded_params = params_dict.keys() - loaded_params
+
+         skipped_checking_patterns = [
+@@ -5997,7 +6053,7 @@ class DeepseekV4ForCausalLM(
                  for skipped_checking_pattern in skipped_checking_patterns
              )
          }
