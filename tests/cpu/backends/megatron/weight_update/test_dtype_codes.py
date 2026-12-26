@@ -11,17 +11,12 @@ sync test so the module imports without a GPU.
 
 from __future__ import annotations
 
+import importlib
 import sys
 from types import ModuleType
 from unittest.mock import MagicMock
 
 import torch
-import triton
-
-
-# Import-only dependency check: the tests do not reference Triton directly, but
-# missing Triton must fail collection instead of silently passing.
-del triton
 
 
 _MEGATRON_MODULES = [
@@ -49,6 +44,8 @@ sys.modules["megatron.core.transformer.transformer_layer"].get_transformer_layer
 sys.modules["megatron.bridge.peft.lora"].LoRAMerge = MagicMock
 
 try:
+    importlib.import_module("triton")
+
     from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import (
         _CODE_TO_DTYPE,
         _DTYPE_TO_CODE,
