@@ -166,6 +166,21 @@ class TestStreamingReader:
         with pytest.raises(IndexError):
             empty[0]
 
+    @pytest.mark.parametrize("slice_spec", ["@[0:0]", "@[:0]"])
+    def test_reader_empty_zero_stop_slice_parquet(self, tmp_path, slice_spec):
+        """Test that slices ending at 0 return an empty reader for Parquet."""
+        pa = pytest.importorskip("pyarrow")
+        pq = pytest.importorskip("pyarrow.parquet")
+        from relax.utils.data.streaming_dataset import StreamingReader
+
+        source = tmp_path / "sample.parquet"
+        pq.write_table(pa.Table.from_pylist([{"text": "a"}, {"text": "b"}]), source)
+
+        reader = StreamingReader(f"{source}{slice_spec}", with_source=True)
+        assert len(reader) == 0
+        with pytest.raises(IndexError):
+            _ = reader[0]
+
     @pytest.fixture
     def multi_jsonl_files(self):
         data1 = [
@@ -1187,6 +1202,26 @@ class TestStreamingDataset:
             for path in files:
                 if os.path.exists(path):
                     os.unlink(path)
+
+    def test_dataset_empty_zero_stop_slice_get_batch_raises(self, tmp_path, mock_tokenizer):
+        """Test that sampling from an empty zero-stop sliced dataset fails fast."""
+        from relax.utils.data.streaming_dataset import StreamingDataset
+
+        source = tmp_path / "sample.jsonl"
+        source.write_text('{"text": "a"}\n{"text": "b"}\n', encoding="utf-8")
+
+        dataset = StreamingDataset(
+            path=f"[{source}@[:0]]",
+            tokenizer=mock_tokenizer,
+            processor=None,
+            max_length=None,
+            prompt_key="text",
+        )
+
+        assert len(dataset) == 0
+        assert dataset.get_batch(0) == ([], False)
+        with pytest.raises(ValueError, match="empty dataset"):
+            dataset.get_batch(1)
 
 
 if __name__ == "__main__":

@@ -805,7 +805,7 @@ def _normalize_paths(path: Any) -> list[str]:
         except (ValueError, SyntaxError):
             body = s[1:-1].strip()
             if body:
-                return [p.strip().strip("\"'") for p in body.split(",") if p.strip()]
+                return _as_list([p.strip().strip("\"'") for p in body.split(",") if p.strip()])
     return _as_list(path)
 
 
