@@ -27,7 +27,6 @@ from megatron.training import state as state_module
 from megatron.training.argument_utils import pretrain_cfg_container_from_args
 from megatron.training.arguments import parse_args, validate_args
 
-from relax.backends.megatron import checkpoint
 from relax.utils import distributed_utils
 
 
@@ -79,6 +78,8 @@ def _native_checkpoint_runtime(tmp_path, monkeypatch, *, num_layers, hidden_size
 
 
 def test_checkpoint_restores_scheduler_samples_independently_of_iteration(tmp_path, monkeypatch):
+    from relax.backends.megatron import checkpoint
+
     def optimizer_and_scheduler(model, *, override):
         max_lr = 1.0 if override else 0.5
         optimizer = torch.optim.AdamW(
@@ -160,6 +161,8 @@ def test_checkpoint_restores_scheduler_samples_independently_of_iteration(tmp_pa
 
 @pytest.mark.parametrize("pattern", ["G-*-", "*-*-"])
 def test_checkpoint_restores_qwen35_hybrid_decoder_with_or_without_architecture_marker(tmp_path, monkeypatch, pattern):
+    from relax.backends.megatron import checkpoint
+
     def make_model():
         config = TransformerConfig(num_layers=4, hidden_size=8, num_attention_heads=1, use_cpu_initialization=True)
         attention = get_gpt_layer_local_spec()
@@ -254,6 +257,8 @@ def test_checkpoint_restores_qwen35_hybrid_decoder_with_or_without_architecture_
 def test_checkpoint_validates_rank_local_qwen_decoder_before_loading(
     tmp_path, monkeypatch, source_layout, split_pattern
 ):
+    from relax.backends.megatron import checkpoint
+
     def make_config(num_layers):
         return TransformerConfig(
             num_layers=num_layers, hidden_size=8, num_attention_heads=1, use_cpu_initialization=True
