@@ -169,13 +169,25 @@ def _kv_shared_layers(model) -> set[int] | None:
     return set(range(num_layers - num_kv_shared, num_layers))
 
 
+_PACKED_CONFLICT = object()
+
+
 def _packed_modules_mapping(model) -> dict | None:
-    packed = getattr(model, "packed_modules_mapping", None)
-    if isinstance(packed, dict):
-        return packed
-    lang = getattr(model, "language_model", None)
-    packed = getattr(lang, "packed_modules_mapping", None)
-    return packed if isinstance(packed, dict) else None
+    """Merge `packed_modules_mapping` across wrapper and inner `language_model`,
+    marking any conflicting declaration for the same fused key as fail-closed."""
+    outer = getattr(model, "packed_modules_mapping", None)
+    inner = getattr(getattr(model, "language_model", None), "packed_modules_mapping", None)
+    dicts = [d for d in (inner, outer) if isinstance(d, dict)]
+    if not dicts:
+        return None
+    merged: dict = {}
+    for d in dicts:
+        for k, v in d.items():
+            if k in merged and merged[k] != v:
+                merged[k] = _PACKED_CONFLICT
+            else:
+                merged[k] = v
+    return merged
 
 
 def _supports_packed_qkv(model, resolved_param_name: str) -> bool:
@@ -205,111 +217,225 @@ def _supports_packed_qkv(model, resolved_param_name: str) -> bool:
     return resolved_param_name.endswith((".self_attn.qkv_proj.weight", ".self_attn.qkv_proj.weight_scale_inv"))
 
 
-def _kimi_k3_target(model, name: str):
-    """Map Kimi-K3 / KimiK3LinearForCausalLM HF parameters (excluding routed
-    experts, which are handled by ``_fused_moe_targets``)."""
-    mapper = getattr(model, "hf_to_sglang_mapper", None)
-    if mapper is not None:
-        mapped = mapper.apply_list([name])
-        if mapped:
-            name = mapped[0]
-    if ".experts." in name:
-        return None
-    if any(tok in name for tok in (".q_conv1d.", ".k_conv1d.", ".v_conv1d.", ".qkv_conv1d.", "rotary_emb.")):
-        return None
-    lang = getattr(model, "language_model", model)
-    lang_cfg = getattr(lang, "config", getattr(model, "config", None))
-    text_cfg = getattr(lang_cfg, "text_config", lang_cfg)
-    linear_attn_cfg = getattr(text_cfg, "linear_attn_config", None) or {}
-    use_full_rank_gate = bool(linear_attn_cfg.get("use_full_rank_gate", False))
-    if use_full_rank_gate:
-        fused_mappings = (
-            (".q_proj.", ".fused_qkvg_proj.", 0),
-            (".k_proj.", ".fused_qkvg_proj.", 1),
-            (".v_proj.", ".fused_qkvg_proj.", 2),
-            (".g_proj.", ".fused_qkvg_proj.", 3),
-        )
-    else:
-        fused_mappings = (
-            (".q_proj.", ".fused_qkvbfg_a_proj.", 0),
-            (".k_proj.", ".fused_qkvbfg_a_proj.", 1),
-            (".v_proj.", ".fused_qkvbfg_a_proj.", 2),
-            (".b_proj.", ".fused_qkvbfg_a_proj.", 3),
-            (".f_a_proj.", ".fused_qkvbfg_a_proj.", 4),
-            (".g_a_proj.", ".fused_qkvbfg_a_proj.", 5),
-            (".f_b_proj.", ".fused_fg_b_proj.", 0),
-            (".g_b_proj.", ".fused_fg_b_proj.", 1),
-        )
-    for original, fused, shard in (
-        (".gate_proj.", ".gate_up_proj.", 0),
-        (".up_proj.", ".gate_up_proj.", 1),
-        *fused_mappings,
-    ):
-        if original in name:
-            cand = _native_copy_name(model, name.replace(original, fused))
-            if _has_parameter(model, cand):
-                return cand, shard
-    for original, fused, shard in (
-        (".q_proj.", ".qkv_proj.", "q"),
-        (".k_proj.", ".qkv_proj.", "k"),
-        (".v_proj.", ".qkv_proj.", "v"),
-    ):
-        if original in name:
-            cand = _native_copy_name(model, name.replace(original, fused))
-            if _has_parameter(model, cand):
-                return cand, shard
-    resolved = _native_copy_name(model, name)
-    return (resolved, None) if _has_parameter(model, resolved) else None
+_UNSAFE_DIRECT_TOKENS = (
+    ".compressor.",
+    ".engram.",
+    "rotary_emb.",
+    ".q_conv1d.",
+    ".k_conv1d.",
+    ".v_conv1d.",
+    ".qkv_conv1d.",
+    ".conv1d.",
+    ".hc_attn_",
+    ".hc_ffn_",
+    ".attn_hc.",
+    ".ffn_hc.",
+    "hc_head_scale",
+    ".indexer.",
+)
+
+# Layer-level fused linear projection groups (KDA / GDN linear attention).
+# Matched by inspecting the actual fused submodule on the layer rather than
+# hardcoding model class names.
+_FUSED_LINEAR_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("fused_qkvg_proj", ("q_proj", "k_proj", "v_proj", "g_proj")),
+    ("fused_qkvbfg_a_proj", ("q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj")),
+    ("fused_bfg_a_proj", ("b_proj", "f_a_proj", "g_a_proj")),
+    ("fused_fg_b_proj", ("f_b_proj", "g_b_proj")),
+)
+_KNOWN_LINEAR_OR_EMBED_STEMS = (
+    ".q_proj",
+    ".k_proj",
+    ".v_proj",
+    ".gate_proj",
+    ".up_proj",
+    ".down_proj",
+    ".o_proj",
+    ".attn.proj",
+    ".merger.proj",
+    ".embed_tokens",
+    ".embed_tokens_per_layer",
+    ".per_layer_model_projection",
+    ".lm_head",
+    # Unfused MLA & KDA projections (verified downstream by tp_shard_layout._linear_module)
+    ".q_a_proj",
+    ".q_b_proj",
+    ".kv_a_proj_with_mqa",
+    ".wq_a",
+    ".wq_b",
+    ".wkv",
+    ".wo_a",
+    ".wo_b",
+    ".b_proj",
+    ".f_a_proj",
+    ".g_a_proj",
+    ".f_b_proj",
+    ".g_b_proj",
+    ".g_proj",
+)
+_KNOWN_POST_LOAD_REFRESH_MODS = (
+    "sglang.srt.models.glm5_next",
+    "sglang.srt.models.glm_moe_dsa",
+    "sglang.srt.models.deepseek_v2",
+    "sglang.srt.models.deepseek_v4",
+    "sglang.srt.models.kimi_k3",
+    "sglang.srt.models.qwen3_5",
+    "sglang.srt.models.qwen4_exp",
+)
 
 
-def _deepseek_v4_target(model, name: str):
-    """Map DeepSeek-V4 HF parameters (BF16 + blockwise FP8 linears/scales and
-    plain-copy norms/routers), strictly keeping fused/derived-cache weights on
-    native fallback."""
-    if ".experts." in name:
-        return None
-    if any(
-        tok in name
-        for tok in (".compressor.", ".engram.", "rotary_emb.", ".hc_attn_scale", ".hc_ffn_scale", "hc_head_scale")
+def _fused_partition_count(module, param) -> int | None:
+    """Return the declared fused shard count of a SGLang merged/batched linear
+    layer, or ``None`` if the layer exposes no verifiable partition metadata."""
+    out_sizes = getattr(module, "output_sizes", None)
+    if isinstance(out_sizes, (list, tuple)) and out_sizes:
+        return len(out_sizes)
+    out_parts = getattr(module, "output_partition_sizes", None)
+    if isinstance(out_parts, (list, tuple)) and out_parts:
+        return len(out_parts)
+    if type(module).__name__ == "ColumnParallelBatchedLinear" and getattr(param, "ndim", 0) == 3:
+        return int(param.shape[0])
+    return None
+
+
+def _mla_fused_target(model, name: str) -> tuple[bool, tuple[str, slice] | None]:
+    """Layer-level MLA fused input projection adapter (`fused_qkv_a_proj_with_mqa`
+    and `wqkv_a`), verified by introspecting the parent attention submodule."""
+    packed = _packed_modules_mapping(model)
+    lang = getattr(model, "language_model", None)
+    for orig, fused, is_q, flag, attr_a, attr_b_names, expected_pair in (
+        (
+            ".q_a_proj.",
+            ".fused_qkv_a_proj_with_mqa.",
+            True,
+            "fuse_qkv_a_proj",
+            "q_lora_rank",
+            ("kv_lora_rank", "qk_rope_head_dim"),
+            ("q_a_proj", "kv_a_proj_with_mqa"),
+        ),
+        (
+            ".kv_a_proj_with_mqa.",
+            ".fused_qkv_a_proj_with_mqa.",
+            False,
+            "fuse_qkv_a_proj",
+            "q_lora_rank",
+            ("kv_lora_rank", "qk_rope_head_dim"),
+            ("q_a_proj", "kv_a_proj_with_mqa"),
+        ),
+        (".wq_a.", ".wqkv_a.", True, "fuse_wqa_wkv", "q_lora_rank", ("head_dim",), ("wq_a", "wkv")),
+        (".wkv.", ".wqkv_a.", False, "fuse_wqa_wkv", "q_lora_rank", ("head_dim",), ("wq_a", "wkv")),
     ):
-        return None
-    if getattr(model, "num_fused_shared_experts", 0) > 0 and "mlp.shared_experts" in name:
-        return None
-    if not getattr(model, "wo_a_fp8", False) and ".wo_a." in name and name.endswith(".weight_scale_inv"):
-        return None
-    for original, fused, is_q in (
-        (".wq_a.", ".wqkv_a.", True),
-        (".wkv.", ".wqkv_a.", False),
-    ):
-        if original in name:
-            cand = _native_copy_name(model, name.replace(original, fused))
-            if _has_parameter(model, cand):
-                attn_path = cand.rpartition(".")[0].rpartition(".")[0]
-                try:
-                    attn_mod = model.get_submodule(attn_path) if attn_path else None
-                except AttributeError:
-                    attn_mod = None
-                q_rows = getattr(attn_mod, "q_lora_rank", None)
-                kv_rows = getattr(attn_mod, "head_dim", None)
+        if orig not in name:
+            continue
+        cand = _native_copy_name(model, name.replace(orig, fused))
+        pair = _resolve_module_and_param(model, cand)
+        if pair is None:
+            return False, None
+        fused_leaf = fused.strip(".")
+        declared_ok = False
+        if packed is not None and fused_leaf in packed:
+            declared = packed[fused_leaf]
+            if declared is _PACKED_CONFLICT or not (
+                isinstance(declared, (list, tuple)) and tuple(declared) == expected_pair
+            ):
+                return True, None
+            declared_ok = True
+        apath = cand.rpartition(".")[0].rpartition(".")[0]
+        try:
+            amod = model.get_submodule(apath) if apath else None
+        except AttributeError:
+            amod = None
+        fused_flag = (
+            declared_ok
+            or any(getattr(obj, flag, False) for obj in (amod, model, lang) if obj is not None)
+            or (fused_leaf == "fused_qkv_a_proj_with_mqa" and bool(getattr(amod, "has_fused_proj", False)))
+        )
+        first_rows = getattr(amod, attr_a, None)
+        rest_vals = tuple((attr, getattr(amod, attr, None)) for attr in attr_b_names)
+        if (
+            fused_flag
+            and type(first_rows) is int
+            and first_rows > 0
+            and all(type(v) is int and (v >= 0 if attr == "qk_rope_head_dim" else v > 0) for attr, v in rest_vals)
+            and sum(v for _, v in rest_vals) > 0
+        ):
+            second_rows = sum(v for _, v in rest_vals)
+            return True, (cand, slice(0, first_rows) if is_q else slice(first_rows, first_rows + second_rows))
+        return True, None
+    return False, None
+
+
+def _fused_linear_target(
+    model, name: str, *, allow_default_gdn: bool = False
+) -> tuple[bool, tuple[str, int | tuple[int, ...]] | None]:
+    """Layer-level KDA / GDN fused linear adapter driven by inspecting actual
+    fused parameters, partition counts, and declared packed ordering."""
+    stem, _, suffix = name.rpartition(".")
+    parent, _, leaf = stem.rpartition(".")
+    if not leaf or not suffix:
+        return False, None
+
+    def _cand(fused_name: str) -> str:
+        raw = f"{parent}.{fused_name}.{suffix}" if parent else f"{fused_name}.{suffix}"
+        return _native_copy_name(model, raw)
+
+    packed = _packed_modules_mapping(model)
+    for fused_name, default_sources in _FUSED_LINEAR_GROUPS:
+        sources = default_sources
+        if packed is not None and fused_name in packed:
+            declared = packed[fused_name]
+            valid_decl = (
+                isinstance(declared, (list, tuple))
+                and len(declared) == len(default_sources)
+                and all(isinstance(s, str) for s in declared)
+                and len(set(declared)) == len(default_sources)
+                and set(declared) == set(default_sources)
+            )
+            if not valid_decl:
                 if (
-                    getattr(attn_mod, "fuse_wqa_wkv", False)
-                    and type(q_rows) is int
-                    and type(kv_rows) is int
-                    and q_rows > 0
-                    and kv_rows > 0
-                ):
-                    return cand, (slice(0, q_rows) if is_q else slice(q_rows, q_rows + kv_rows))
-                return None
-    for original, fused, shard in (
-        (".gate_proj.", ".gate_up_proj.", 0),
-        (".up_proj.", ".gate_up_proj.", 1),
+                    leaf in default_sources or (isinstance(declared, (list, tuple)) and leaf in declared)
+                ) and _has_parameter(model, _cand(fused_name)):
+                    return True, None
+                continue
+            sources = tuple(declared)
+        if leaf not in sources:
+            continue
+        cand = _cand(fused_name)
+        pair = _resolve_module_and_param(model, cand)
+        if pair is None:
+            continue
+        if _fused_partition_count(pair[0], pair[1]) != len(sources):
+            return True, None
+        return True, (cand, sources.index(leaf))
+
+    for fused_name, default_order, expected_parts in (
+        ("in_proj_ba", ("in_proj_b", "in_proj_a"), 2),
+        ("in_proj_qkvz", ("in_proj_qkv", "in_proj_z"), 4),
     ):
-        if original in name:
-            cand = _native_copy_name(model, name.replace(original, fused))
-            if _has_parameter(model, cand):
-                return cand, shard
-    resolved = _native_copy_name(model, name)
-    return (resolved, None) if _has_parameter(model, resolved) else None
+        if leaf not in default_order:
+            continue
+        cand = _cand(fused_name)
+        pair = _resolve_module_and_param(model, cand)
+        if pair is None:
+            continue
+        if _fused_partition_count(pair[0], pair[1]) != expected_parts:
+            return True, None
+        has_decl = packed is not None and fused_name in packed
+        if has_decl:
+            declared = packed[fused_name]
+            if not isinstance(declared, (list, tuple)) or len(declared) != 2 or set(declared) != set(default_order):
+                return True, None
+            order = tuple(declared)
+        elif allow_default_gdn or packed_copy_loader(pair[0], pair[1]) is not None:
+            order = default_order
+        else:
+            return True, None
+        if fused_name == "in_proj_ba":
+            return True, (cand, order.index(leaf))
+        if order == ("in_proj_qkv", "in_proj_z"):
+            return True, (cand, (0, 1, 2) if leaf == "in_proj_qkv" else 3)
+        return True, (cand, 0 if leaf == "in_proj_z" else (1, 2, 3))
+    return False, None
 
 
 def target_parameter(
@@ -321,16 +447,14 @@ def target_parameter(
     remap = getattr(model, "remap_weight_name_to_dpsk_hf_format", None)
     if remap is not None:
         name = remap(name)
+    mapper = getattr(model, "hf_to_sglang_mapper", None)
+    if mapper is not None:
+        mapped = mapper.apply_list([name])
+        if mapped:
+            name = mapped[0]
+
     model_name = type(model).__name__
     model_mod = type(model).__module__
-    if model_name.startswith("DeepseekV4") and "deepseek_v4" in model_mod:
-        return _deepseek_v4_target(model, name)
-    if (
-        model_name in ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration", "KimiK3LinearForCausalLM")
-        and "kimi_k3" in model_mod
-    ):
-        return _kimi_k3_target(model, name)
-
     qwen = (
         model_name.startswith("Qwen3")
         and model_mod
@@ -341,30 +465,6 @@ def target_parameter(
         )
     ) or (model_name.startswith("Qwen4Exp") and model_mod == "sglang.srt.models.qwen4_exp")
 
-    stem = name.rpartition(".")[0]
-    known_linear_or_embed = stem.endswith(
-        (
-            ".q_proj",
-            ".k_proj",
-            ".v_proj",
-            ".gate_proj",
-            ".up_proj",
-            ".down_proj",
-            ".o_proj",
-            ".embed_tokens",
-            ".embed_tokens_per_layer",
-            ".per_layer_model_projection",
-            ".lm_head",
-        )
-    ) or name in ("lm_head.weight", "lm_head.weight_scale_inv")
-    if not qwen and not known_linear_or_embed:
-        if any(tok in name for tok in (".experts.", ".compressor.", "kv_b_proj", "rotary_emb.")):
-            return None
-        resolved = _native_copy_name(model, name)
-        resolved_pair = _resolve_module_and_param(model, resolved)
-        if resolved_pair is not None and full_copy_module(resolved_pair[0], resolved_pair[1]):
-            return resolved, None
-        return None
     if qwen and name.startswith("model.language_model."):
         name = "model." + name[len("model.language_model.") :]
     elif qwen and name.startswith("model.visual."):
@@ -375,15 +475,27 @@ def target_parameter(
         return name.replace(".attn.qkv.", ".attn.qkv_proj."), None
     if ".experts." in name:
         return (name, None) if qwen else None
-    if qwen and ".linear_attn." in name:
-        for original, fused, shard in (
-            (".in_proj_qkv.", ".in_proj_qkvz.", (0, 1, 2)),
-            (".in_proj_z.", ".in_proj_qkvz.", 3),
-            (".in_proj_b.", ".in_proj_ba.", 0),
-            (".in_proj_a.", ".in_proj_ba.", 1),
-        ):
-            if original in name:
-                return name.replace(original, fused), shard
+    if any(tok in name for tok in _UNSAFE_DIRECT_TOKENS):
+        return None
+    if getattr(model, "num_fused_shared_experts", 0) > 0 and "mlp.shared_experts" in name:
+        return None
+    if not getattr(model, "wo_a_fp8", False) and ".wo_a." in name and name.endswith(".weight_scale_inv"):
+        return None
+    stem = name.rpartition(".")[0]
+    leaf_stem = stem.rsplit(".", 1)[-1] if stem else ""
+    if leaf_stem in ("kv_b_proj", "wkv_b"):
+        if not needs_native_refresh(model):
+            return None
+        resolved = _native_copy_name(model, name)
+        return (resolved, None) if _has_parameter(model, resolved) else None
+
+    matched, mla_res = _mla_fused_target(model, name)
+    if matched:
+        return mla_res
+    matched, fused_res = _fused_linear_target(model, name, allow_default_gdn=qwen)
+    if matched:
+        return fused_res
+
     for original, fused, shard in (
         (".gate_proj.", ".gate_up_proj.", 0),
         (".up_proj.", ".gate_up_proj.", 1),
@@ -393,6 +505,10 @@ def target_parameter(
     ):
         if original in name:
             resolved = _native_copy_name(model, name.replace(original, fused))
+            if not _has_parameter(model, resolved):
+                unfused = _native_copy_name(model, name)
+                if _has_parameter(model, unfused):
+                    return unfused, None
             if fused == ".gate_up_proj.":
                 packed = _packed_modules_mapping(model)
                 if packed is not None and "gate_up_proj" in packed:
@@ -414,15 +530,33 @@ def target_parameter(
                         if shard == "v":
                             return None
             return resolved, shard
+
+    known_linear_or_embed = stem.endswith(_KNOWN_LINEAR_OR_EMBED_STEMS) or name in (
+        "lm_head.weight",
+        "lm_head.weight_scale_inv",
+    )
+    if not qwen and not known_linear_or_embed:
+        resolved = _native_copy_name(model, name)
+        resolved_pair = _resolve_module_and_param(model, resolved)
+        if resolved_pair is not None and full_copy_module(resolved_pair[0], resolved_pair[1]):
+            return resolved, None
+        return None
     return _native_copy_name(model, name), None
 
 
 def needs_native_refresh(model) -> bool:
-    """Return True when the model requires an empty ``load_weights([])``
-    refresh after direct weight sync to update derived caches (Qwen3.5/Qwen4Exp
-    LazyValue, DeepSeek-V4 mHC/sink/wo_a caches, Kimi-K3 MLA/attn_res/merged
-    decode caches)."""
+    """Return True when the model has a verified post-load cache refresh hook
+    that updates derived buffers/caches after direct weight sync (e.g. MLA
+    `kv_b_proj` -> `w_kc`/`w_vc` via `post_load_weights()`, Qwen3.5/Qwen4Exp
+    LazyValue, DeepSeek-V4 mHC/sink/wo_a caches, Kimi-K3 / GLM-5.3-Flash MLA +
+    fused KDA decode caches)."""
     mod, name = type(model).__module__, type(model).__name__
+    if callable(getattr(model, "post_load_weights", None)) and (
+        mod in _KNOWN_POST_LOAD_REFRESH_MODS
+        or any(mod.startswith(p + ".") for p in _KNOWN_POST_LOAD_REFRESH_MODS)
+        or bool(getattr(model, "_relax_post_load_refresh_verified", False))
+    ):
+        return True
     if (
         (mod == "sglang.srt.models.qwen3_5" and name == "Qwen3_5MoeForConditionalGeneration")
         or (

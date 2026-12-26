@@ -77,11 +77,9 @@ def _spread_expert_ids(rows: int, topk: int, num_experts: int) -> torch.Tensor:
 class RouterReplayController:
     """Owns the per-layer rollout top-k ids for the current microbatch.
 
-    The controller is referenced by every ``Qwen4ExpTextTopKRouter``
-    (``module._routing_replay_controller``) and consumed by
-    ``router_precision._qwen4_router_forward_fp32``.  A controller instance
-    lives for the whole actor lifetime; ``begin_*`` / ``clear`` only swap the
-    active microbatch payload.
+    The Qwen4 FP32 router and the native V4.1 gate read from the same
+    controller interface. One instance lives for the actor lifetime.
+    ``begin_*`` and ``clear`` replace only the active microbatch payload.
     """
 
     def __init__(
@@ -120,7 +118,7 @@ class RouterReplayController:
     def topk(self) -> int:
         topks = set()
         for layer_idx, module in self.routers.items():
-            value = getattr(module, "top_k", None)
+            value = getattr(module, "top_k", getattr(module, "topk", None))
             if value is None:
                 raise RuntimeError(f"routing replay: router for layer {layer_idx} has no top_k")
             topks.add(int(value))
@@ -322,6 +320,7 @@ class RouterReplayController:
         *,
         rollout_id: int | None = None,
         cp_size: int = 1,
+        kv_cp_group: torch.distributed.ProcessGroup | None = None,
     ) -> bool:
         """Prepare replay for ``_pad_batch`` (unpacked) microbatches."""
         self.clear()
@@ -352,6 +351,20 @@ class RouterReplayController:
             rollout_id=rollout_id,
             max_len=int(max_len),
         )
+        if self._active is not None and kv_cp_group is not None:
+            size = torch.distributed.get_world_size(kv_cp_group)
+            if max_len % size:
+                raise ValueError("KV replay requires equal contiguous shards of every padded row")
+            width = max_len // size
+            start = torch.distributed.get_rank(kv_cp_group) * width
+            # Slice each sequence before flattening. Each KV partner runs its
+            # local tokens through every MoE layer, including in recompute.
+            self._active = {
+                layer: tensor.view(len(microbatch), max_len, -1)[:, start : start + width].reshape(
+                    -1, tensor.shape[-1]
+                )
+                for layer, tensor in self._active.items()
+            }
         if self._active is not None:
             self._active = {layer: tensor.to(device=device) for layer, tensor in self._active.items()}
         return self._active is not None
@@ -519,12 +532,10 @@ class RouterReplayController:
 
 
 def install_router_replay(model: torch.nn.Module, args: Any) -> RouterReplayController:
-    """Attach a replay controller to every Qwen4 MoE router.
+    """Attach a replay controller to every supported MoE router.
 
-    ``model`` is the FSDPTurbo wrapper (``self.turbo``) or the underlying HF
-    module; ``getattr(model, "model", model)`` unwraps it.  The FP32 router
-    patch must already be installed; without it the router forward ignores the
-    controller and the replay would silently do nothing.
+    V4.1 installs replay directly on the native gates of the Turbo wrapper.
+    Qwen4 requires the FP32 router patch before the controller is attached.
     """
     distributed = getattr(getattr(model, "config", None), "distributed", None)
     performance = getattr(getattr(model, "config", None), "relax_performance", None)
@@ -535,7 +546,8 @@ def install_router_replay(model: torch.nn.Module, args: Any) -> RouterReplayCont
             "--use-rollout-routing-replay with distributed.ulysses_parallel_size>1 requires use_packing: "
             "only the packed path shards replay rows through the document layout"
         )
-    if not Envs.RELAX_SFT_ROUTER_FP32:
+    native_policy = getattr(model, "forward_policy_log_probs", None) is not None
+    if not native_policy and not Envs.RELAX_SFT_ROUTER_FP32:
         raise RuntimeError(
             "fsdp_turbo routing replay requires RELAX_SFT_ROUTER_FP32=1 "
             "(the replay-aware router implementation lives in router_precision.py)"
@@ -549,13 +561,25 @@ def install_router_replay(model: torch.nn.Module, args: Any) -> RouterReplayCont
         # ids, so the capture order remains a deployment prerequisite.
         logger.info("routing replay: EPLB enabled; requires pre-mapping logical id capture")
 
-    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextTopKRouter
-
     controller = RouterReplayController(
         strict=not bool(args.routing_replay_allow_mismatch),
         log_steps=int(args.routing_replay_log_steps or 0),
         dump_dir=args.routing_replay_dump_dir,
     )
+
+    if native_policy:
+        from .deepseek_v41 import install_policy_replay
+
+        install_policy_replay(model, controller)
+        logger.info(
+            "[fsdp_turbo] V4.1 routing replay enabled: layers=%d topk=%d strict=%s",
+            len(controller.routers),
+            controller.topk,
+            controller.strict,
+        )
+        return controller
+
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextTopKRouter
 
     base_model = getattr(model, "model", model)
     skipped_mtp = 0

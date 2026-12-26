@@ -43,7 +43,10 @@ def log_runtime_config(actor: FSDPTurboTrainRayActor, scheduler_steps: int, warm
     args = actor.args
     config = actor.turbo.config
     state = actor.parallel_state
-    model = actor.turbo.model.config
+    model = getattr(actor.turbo.model, "config", None)
+    if model is None:
+        # The native V4.1 adapter stores the effective depth in ModelArgs.
+        model = actor.turbo.model.model_args
     text_model = getattr(model, "text_config", model)
     optimizer = actor.optimizer
     scheduler = actor.lr_scheduler
@@ -94,6 +97,10 @@ def log_runtime_config(actor: FSDPTurboTrainRayActor, scheduler_steps: int, warm
     ):
         if hasattr(text_model, field):
             record(f"model.{field}", getattr(text_model, field), f"model.text_config.{field}")
+    if not hasattr(text_model, "num_hidden_layers") and hasattr(text_model, "n_layers"):
+        record("model.num_hidden_layers", text_model.n_layers, "model.model_args.n_layers")
+    if hasattr(text_model, "enable_shared_expert_overlap"):
+        record("model.enable_shared_expert_overlap", text_model.enable_shared_expert_overlap, "model.model_args")
     if hasattr(text_model, "_attn_implementation"):
         record("model.attn_implementation", text_model._attn_implementation, "text model attention registry key")
     if any(getattr(cfg, "model_type", None) == "qwen4_exp" for cfg in (model, text_model)):
@@ -121,9 +128,14 @@ def log_runtime_config(actor: FSDPTurboTrainRayActor, scheduler_steps: int, warm
     record("run.deterministic", torch.are_deterministic_algorithms_enabled(), "torch deterministic algorithms")
     record("run.gradient_accumulation_steps", None, "dynamic; see train/gradient_accumulation_steps for each step")
     record("run.logging_steps", 1, "Relax actor step metrics")
-    record(
-        "run.manual_gc_interval", getattr(config.run, "manual_gc_interval", 0), "Python GC interval in training steps"
-    )
+    if getattr(args, "manual_gc", False):
+        record("run.manual_gc_interval", args.manual_gc_interval, "Relax.manual_gc_interval")
+    else:
+        record(
+            "run.manual_gc_interval",
+            getattr(config.run, "manual_gc_interval", 0),
+            "Python GC interval in training steps",
+        )
     if actor._turbo_memory_snapshot.window_suppressed:
         record("run.memory_snapshot", None, "Turbo window suppressed by --record-memory-history on this rank")
     else:

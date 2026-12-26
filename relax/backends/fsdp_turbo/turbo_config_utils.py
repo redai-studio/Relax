@@ -67,10 +67,10 @@ def load_turbo_config(source: str | None) -> FSDPTurboConfig:
     from .performance_config import PerformanceConfig
 
     config.relax_performance = PerformanceConfig.from_dict(payload.get("relax_performance"))
-    if "ple_layer_ids" in model_payload:
-        # FSDPTurbo's ModelConfig drops unknown keys; preserve this Relax-side
-        # qwen4_exp override so the actor can apply it before model construction.
-        config.model.ple_layer_ids = model_payload["ple_layer_ids"]
+    # The inline JSON loader drops model-specific fields outside ModelConfig.
+    for key in ("ple_layer_ids", "long_sequence_chunking_plan", "enable_shared_expert_overlap"):
+        if key in model_payload:
+            setattr(config.model, key, model_payload[key])
     for _flag in (
         "mtp_detach_embedding",
         "mtp_detach_backbone",
@@ -130,6 +130,7 @@ def length_round_sampler(args, algo_key: str, dp_size: int):
         raise ValueError("sft_length_sorted_rounds does not support i2i SFT")
     distributed = payload.get("distributed") or {}
     unit = int(distributed.get("ulysses_parallel_size") or 1) * int(distributed.get("tensor_parallel_size") or 1)
+    unit *= int(distributed.get("kv_allgather_parallel_size") or 1)
     ep = int(distributed.get("expert_parallel_size") or 1)
     if ep <= 0 or (ep % unit and unit % ep):
         raise ValueError("Length rounds require nested EP and CP*TP domains")
@@ -186,6 +187,7 @@ def get_turbo_dp_size(args) -> int:
     replicas = int(distributed.get("data_parallel_size") or 1)
     shards = int(distributed.get("fully_shard_parallel_size") or 1)
     context = int(distributed.get("ulysses_parallel_size") or 1)
+    context *= int(distributed.get("kv_allgather_parallel_size") or 1)
     tensor = int(distributed.get("tensor_parallel_size") or 1)
     resource = args.resource or {}
     world_size = int(resource["actor"][1]) if "actor" in resource else replicas * shards * tensor
@@ -220,13 +222,18 @@ def get_turbo_sglang_model_override(source: str, model_path: str, existing: str 
     YAML."""
     from transformers import PretrainedConfig
 
-    config = load_turbo_config(source)
     # Read the raw layer types: Transformers normalizes Qwen4's full_attention
     # to indexed_attention, while SGLang's decoder registry uses the former.
     hf_config, _ = PretrainedConfig.get_config_dict(model_path)
     config_key = next((key for key in ("text_config", "language_config") if hf_config.get(key) is not None), None)
     text_config = hf_config[config_key] if config_key else hf_config
-    num_layers = config.model.num_hidden_layers
+    if hf_config.get("model_type") == "deepseek_v41":
+        # The rollout worker is outside the actor group. Building a training
+        # plan here would validate vocabulary sharding against the wrong world.
+        num_layers = (read_turbo_payload(source).get("model") or {}).get("num_hidden_layers")
+    else:
+        config = load_turbo_config(source)
+        num_layers = config.model.num_hidden_layers
     if num_layers is None:
         num_layers = text_config["num_hidden_layers"]
     if num_layers <= 0 or num_layers > text_config["num_hidden_layers"]:
@@ -257,16 +264,34 @@ def get_turbo_sglang_model_override(source: str, model_path: str, existing: str 
     return json.dumps(overrides)
 
 
-def validate_turbo_config(config: FSDPTurboConfig, allow_cp: bool = False, native_cp: bool = False) -> None:
+def validate_turbo_config(
+    config: FSDPTurboConfig, allow_cp: bool = False, native_cp: bool = False, *, native_kv_cp: bool = False
+) -> None:
     """Reject unsupported FSDPTurbo plans.
 
     Qwen4 chunk loss requires TP=1. SFT and packed GRPO also support MTP and
-    Ulysses CP with internal sequence sharding.
+    Ulysses CP with internal sequence sharding. DeepSeek V4.1 uses its native
+    KV-allgather path with TP=1 for SFT and GRPO.
     """
     distributed = config.distributed
     packing = getattr(getattr(config, "relax_performance", None), "use_packing", False)
     if int(getattr(distributed, "kda_p2p_parallel_size", 1) or 1) > 1:
         raise ValueError("fsdp_turbo does not support KDA P2P; keep distributed.kda_p2p_parallel_size=1.")
+    if native_kv_cp:
+        if packing:
+            raise ValueError("Document packing currently supports Qwen4-Exp. Disable use_packing for DeepSeek V4.1.")
+        if not allow_cp or any(
+            getattr(distributed, field, 1) != 1
+            for field in ("tensor_parallel_size", "ulysses_parallel_size", "kcp_parallel_size")
+        ):
+            raise ValueError("DeepSeek V4.1 requires SFT or GRPO, TP=1 and only supports KV-allgather CP.")
+        if getattr(config.model, "mtp_num_layers", 0):
+            raise ValueError("DeepSeek V4.1 requires MTP disabled.")
+        if getattr(config.model, "indexer_loss_coeff", 0):
+            raise ValueError("DeepSeek V4.1 requires model.indexer_loss_coeff=0.")
+        if config.model.engram_storage_backend != "host_offload":
+            raise ValueError("DeepSeek V4.1 requires model.engram_storage_backend=host_offload.")
+        return
     if getattr(config.memory, "chunk_loss", False):
         if not native_cp:
             raise ValueError("Relax chunk loss currently requires Qwen4 Exp.")

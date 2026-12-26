@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-from check_argv import check
+from check_argv import check_payload
 
 
 def parse_training_args(argv: list[str]) -> argparse.Namespace:
@@ -216,7 +216,7 @@ def main() -> None:
     )
     opts = cli.parse_args()
     try:
-        argv = check(json.load(sys.stdin)["argv"], opts.total, opts.expect_backend, check_sglang=True)
+        argv = check_payload(json.load(sys.stdin), opts.total, opts.expect_backend, check_sglang=True)
         args = parse_training_args(argv)
         if args.train_backend != opts.expect_backend:
             raise ValueError(f"resolved backend {args.train_backend} differs from {opts.expect_backend}")

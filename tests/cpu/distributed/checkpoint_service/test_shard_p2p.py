@@ -865,6 +865,45 @@ def test_unified_source_tp_fallback_under_ep_gt_1_and_fail_loud(monkeypatch: pyt
     assert torch.equal(restored, expected_full)
 
 
+def test_partial_audit_preserves_checkpoint_weights_and_detects_missing_writes() -> None:
+    from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import ConsistencyAuditSession
+
+    model = torch.nn.Linear(4, 4, dtype=torch.bfloat16).requires_grad_(False)
+    model.bias.fill_(7)
+
+    def send(receiver: torch.nn.Module, command: list[tuple[str, torch.Tensor]]) -> dict[str, object]:
+        control(receiver, command)
+        return {"success": True, "message": receiver._relax_shard_p2p_reply}
+
+    def load_native() -> None:
+        # The SGLang loader writes the projection, but its frozen bias is
+        # available only from the initial checkpoint.
+        model.weight.fill_(3)
+        model._relax_native_targets.add(model.weight)
+
+    audit = ConsistencyAuditSession.capture_native_baseline(
+        engines=[model],
+        rank=0,
+        gloo_group=None,
+        rpc_launcher=send,
+        rpc_waiter=list,
+        label="partial",
+        run_native_sync=load_native,
+        partial_update=True,
+    )
+    control(model, audit.zero_cmd)
+    assert torch.all(model.bias == 7)
+    assert torch.count_nonzero(model.weight) == 0
+    with pytest.raises(RuntimeError, match="mismatches=1"):
+        audit.verify_final()
+    model.weight.fill_(3)
+    audit.verify_final()
+    # Missing tracking (e.g. an incompatible loader) must never clear the model.
+    with pytest.raises(RuntimeError, match="Missing or invalid native destinations"):
+        control(model, audit.zero_cmd)
+    audit.verify_final()
+
+
 def test_tensor_bitwise_fingerprint_detects_bitflip_swap_and_zero() -> None:
     from relax.backends.sglang.shard_p2p_loader import tensor_bitwise_fingerprint
 

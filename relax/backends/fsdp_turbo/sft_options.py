@@ -2,9 +2,14 @@
 """Backend-internal capability flags attached by FSDPTurbo model builders."""
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable, Mapping, Sequence
 
 import torch
+
+
+NativeNLL = Callable[
+    [torch.nn.Module, Mapping[str, Any], Sequence[int], torch.device], tuple[torch.Tensor, torch.Tensor]
+]
 
 
 @dataclass(frozen=True)
@@ -18,6 +23,8 @@ class SFTModelOptions:
     use_supervised_projection: bool = False
     ce_chunk_rows: int | None = None
     visual_dtype: torch.dtype | None = None
+    native_nll: NativeNLL | None = None
+    pad_multiple: int | None = None
 
 
 _DEFAULT_SFT_MODEL_OPTIONS = SFTModelOptions()

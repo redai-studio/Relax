@@ -4,8 +4,11 @@ converter."""
 
 from argparse import Namespace
 
+import numpy as np
 import torch
 
+from relax.distributed.replay_manager import replay_data_manager
+from relax.utils.training.data_fields import build_data_fields
 from relax.utils.types import Sample
 from relax.utils.utils import convert_samples_to_train_data
 
@@ -81,3 +84,42 @@ def test_turbo_grpo_multimodal_batch_reaches_the_tensordict():
         payload = rollout_batch["multimodal_train_inputs"]
     assert payload == [sample.multimodal_train_inputs for sample in samples]
     assert rollout_batch["total_lengths"].tolist() == [len(sample.tokens) for sample in samples]
+
+
+def test_multimodal_rollout_preserves_image_spans_and_replay_rows() -> None:
+    args = _args(
+        use_rollout_routing_replay=True,
+        debug_train_only=False,
+        num_layers=2,
+        moe_router_topk=2,
+        num_experts=4,
+        use_rollout_logprobs=False,
+        fully_async=False,
+        hybrid=False,
+        colocate=True,
+        task_type="causal_lm",
+        true_on_policy_mode=False,
+    )
+    image = {
+        "pixel_values": torch.arange(48, dtype=torch.float32).reshape(4, 12),
+        "image_grid_hws": torch.tensor([[2, 2]]),
+        "image_spans": torch.tensor([[1, 1]]),
+    }
+    routes = np.array([[[0, 1], [3, 2]], [[1, 0], [2, 3]], [[2, 1], [3, 0]]], dtype=np.int32)
+    sample = Sample(
+        index=0,
+        group_index=0,
+        tokens=[7, 1, 3, 4],
+        multimodal_train_inputs=image,
+        response_length=1,
+        rollout_log_probs=[-0.2],
+        rollout_routed_experts=routes,
+        reward=1,
+    )
+    batch = convert_samples_to_train_data(args, [sample])
+    fields = build_data_fields(args, consumer="actor")
+    assert {"multimodal_train_inputs", "rollout_routed_experts"} <= set(fields) <= set(batch.keys())
+    for name, expected in image.items():
+        torch.testing.assert_close(batch["multimodal_train_inputs"][0][name], expected)
+    received = replay_data_manager.receive("rollout_routed_experts", batch["rollout_routed_experts"], device="cpu")
+    np.testing.assert_array_equal(received[0].reshape(routes.shape).numpy(), routes)

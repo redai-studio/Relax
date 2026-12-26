@@ -10,6 +10,20 @@ from relax.distributed.checkpoint_service.backends.shard_p2p.common import IPC_D
 from .tp_shard_adapters import full_copy_module, packed_copy_loader
 
 
+def is_npu_fractal_nz(param: torch.Tensor) -> bool:
+    """Fail-closed NPU internal format check (`ACL_FORMAT_ND == 2` only)."""
+    if getattr(param, "_sglang_npu_fractal_nz", False):
+        return True
+    if param.device.type != "npu":
+        return False
+    try:
+        import torch_npu
+
+        return int(torch_npu.get_npu_format(param)) != 2
+    except Exception:
+        return True
+
+
 def _matrix(shape: tuple[int, ...]) -> tuple[int, int]:
     if not shape or any(size <= 0 for size in shape):
         raise ValueError("Empty TP parameter")
@@ -75,9 +89,11 @@ def _linear_module(
     is_plain_param = type(param) is torch.nn.Parameter
     if (
         not (is_plain_param or _is_fp8_linear_param_subclass(param))
-        or (require_cuda and param.device.type != "cuda")
+        or param.ndim == 0
+        or (require_cuda and param.device.type not in ("cuda", "npu"))
         or str(param.dtype) not in IPC_DTYPES
         or not param.is_contiguous()
+        or is_npu_fractal_nz(param)
         or any(
             getattr(param, flag, False)
             for flag in (
@@ -104,6 +120,8 @@ def _linear_module(
         "ColumnParallelLinear",
         "RowParallelLinear",
         "MergedColumnParallelLinear",
+        "MergedColumnParallelRepeatedLinear",
+        "ColumnParallelBatchedLinear",
         "QKVParallelLinear",
     )
     if not (embedding or linear) or getattr(module, "use_presharded_weights", False):
@@ -134,12 +152,27 @@ def _linear_module(
             )
         ):
             return None
+    elif cls.__name__ == "ColumnParallelBatchedLinear":
+        if (
+            not is_plain_param
+            or param is not getattr(module, "weight", None)
+            or param.ndim != 3
+            or method is not None
+            or param.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        ):
+            return None
     else:
         fp8_bs = _fp8_block_size(method)
         if method_name == "UnquantizedLinearMethod":
             if not is_plain_param or param.dtype not in (torch.bfloat16, torch.float16, torch.float32):
                 return None
+            if cls.__name__ == "MergedColumnParallelRepeatedLinear" and (
+                param is not getattr(module, "weight", None) or param.ndim != 2
+            ):
+                return None
         elif fp8_bs is not None:
+            if cls.__name__ == "MergedColumnParallelRepeatedLinear":
+                return None
             if getattr(module, "aiter_bpreshuffled", False) or getattr(param, "packed_dim", None) is not None:
                 return None
             is_w = (
@@ -185,7 +218,38 @@ def _target_region(
 ) -> dict | None:
     shape = tuple(param.shape)
     source_shape = tuple(spec["shape"])
-    if spec["dtype"] != str(param.dtype) or len(source_shape) != len(shape):
+    if kind == "ColumnParallelBatchedLinear":
+        tp_rank, tp_size = _tp_pair(module)
+        if (
+            len(shape) != 3
+            or len(source_shape) != 2
+            or spec["dtype"] != str(param.dtype)
+            or type(shard) is not int
+            or not (0 <= shard < shape[0])
+            or type(tp_rank) is not int
+            or type(tp_size) is not int
+            or not (0 <= tp_rank < tp_size)
+        ):
+            return None
+        rows, width = shape[1], shape[2]
+        if rows <= 0 or width <= 0 or source_shape != (rows * tp_size, width):
+            return None
+        return dict(
+            hf=hf,
+            param=name,
+            global_shape=[source_shape[0], width],
+            offset=[tp_rank * rows, 0],
+            shape=[rows, width],
+            storage_offset=shard * rows * width,
+            stride=width,
+            dtype=spec["dtype"],
+        )
+    if (
+        len(shape) == 0
+        or len(source_shape) == 0
+        or spec["dtype"] != str(param.dtype)
+        or len(source_shape) != len(shape)
+    ):
         return None
     target_rows, width = _matrix(shape)
     source_rows, source_width = _matrix(source_shape)
@@ -330,6 +394,27 @@ def _target_region(
             rows = partitions[shard]
             start = sum(partitions[:shard])
             source_start = tp_rank * rows
+        elif kind == "MergedColumnParallelRepeatedLinear":
+            raw_parts, num_col = (
+                getattr(module, "output_partition_sizes", ()),
+                getattr(module, "num_column_parallel", None),
+            )
+            if (
+                is_fp8_scale
+                or len(shape) != 2
+                or len(source_shape) != 2
+                or type(shard) is not int
+                or not (0 <= shard < len(raw_parts))
+                or type(num_col) is not int
+                or not (0 <= num_col <= len(raw_parts))
+                or any(type(p) is not int or p <= 0 for p in raw_parts)
+                or sum(raw_parts) != target_rows
+            ):
+                return None
+            rows, start = raw_parts[shard], sum(raw_parts[:shard])
+            if source_rows != (rows * tp_size if shard < num_col else rows):
+                return None
+            source_start = tp_rank * rows if shard < num_col else 0
         else:
             return None
         if rows <= 0 or start + rows > target_rows:

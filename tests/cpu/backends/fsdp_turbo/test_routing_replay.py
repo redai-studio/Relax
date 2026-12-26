@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Router replay wiring for the fsdp_turbo Qwen4-Exp FP32 router."""
+"""Router replay wiring for padded and packed FSDPTurbo batches."""
 
 from __future__ import annotations
 
@@ -69,6 +69,27 @@ def _strict_controller(*, num_layers: int = 3, num_experts: int = 4, top_k: int 
     for layer_idx in range(num_layers):
         controller.register(layer_idx, SimpleNamespace(top_k=top_k, weight=torch.zeros(num_experts, 1)))
     return controller
+
+
+def test_padded_replay_slices_each_sequence_before_flattening(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Only the identity of the KV partner is external. The controller handles
+    # sample reordering, padding, layer selection and the contiguous split.
+    group = object()
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda g: 2 if g is group else 1)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda g: 1 if g is group else 0)
+    replay = _strict_controller(num_layers=1)
+    first = torch.tensor([[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]])
+    second = torch.tensor([[3, 2], [3, 1], [3, 0], [2, 1], [2, 0], [1, 0], [0, 2]])
+    replay.begin_padded(
+        {"rollout_routed_experts": [first, second], "total_lengths": [7, 8]},
+        [1, 0],
+        8,
+        torch.device("cpu"),
+        kv_cp_group=group,
+    )
+    local = replay.get(0, 8).view(2, 4, 2)
+    torch.testing.assert_close(local[0, :3], second[4:])
+    torch.testing.assert_close(local[1, :2], first[4:])
 
 
 def test_non_strict_row_mismatch_falls_back_to_router_topk() -> None:

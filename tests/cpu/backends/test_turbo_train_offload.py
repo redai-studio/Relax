@@ -1,3 +1,4 @@
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -273,10 +274,13 @@ def _make_train_actor(*, offload_rollout):
     return trainer
 
 
-def test_empty_rollout_keeps_training_storage_offloaded(monkeypatch):
+def test_empty_rollout_keeps_training_storage_offloaded_and_runs_final_gc(monkeypatch: pytest.MonkeyPatch) -> None:
     from relax.backends.fsdp_turbo import actor
 
     trainer = _make_train_actor(offload_rollout=False)
+    trainer.args.num_rollout = 2
+    trainer.args.manual_gc = True
+    trainer.args.manual_gc_interval = 0
     trainer.genrm_manager = None
     trainer._phase_offload = True
     trainer._model_backup = HostBackups()
@@ -291,6 +295,13 @@ def test_empty_rollout_keeps_training_storage_offloaded(monkeypatch):
     monkeypatch.setattr(actor.dist, "all_gather_object", lambda counts, count, group: counts.__setitem__(0, count))
 
     trainer.train(0)
+    # With automatic GC suspended, only a final collection can release the cycle.
+    cycle: list[object] = [torch.ones(1)]
+    tensor_ref = weakref.ref(cycle[0])
+    cycle.append(cycle)
+    del cycle
+    trainer.train(1)
+    assert tensor_ref() is None
     assert model.nbytes() == optimizer.nbytes() == 0
     trainer.wake_up()
     assert model.nbytes() == 32 and optimizer.nbytes() == 16
@@ -377,6 +388,7 @@ def test_update_weights_onloads_genrm_with_rollout_kv(monkeypatch):
         use_fault_tolerance=False,
         defer_reward_to_post_process=False,
     )
+    trainer.turbo = SimpleNamespace(forward_policy_log_probs=None)
     trainer._phase_offload = False
     trainer.genrm_manager = [_FakeGenrmManager(calls)]
     trainer.rollout_manager = _FakeRolloutManager(calls)
@@ -415,6 +427,7 @@ def test_update_weights_deferred_reward_keeps_genrm_offloaded(monkeypatch):
         use_fault_tolerance=False,
         defer_reward_to_post_process=True,
     )
+    trainer.turbo = SimpleNamespace(forward_policy_log_probs=None)
     trainer._phase_offload = False
     trainer.genrm_manager = [_FakeGenrmManager(calls)]
     trainer.rollout_manager = _FakeRolloutManager(calls)
