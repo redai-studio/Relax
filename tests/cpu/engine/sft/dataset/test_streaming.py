@@ -2529,3 +2529,67 @@ def test_canonicalize_flat_tool_call_rejects_invalid_arguments(arguments, error_
 
     with pytest.raises(error_type, match=message):
         _canonicalize_messages(raw, require_response=True)
+
+
+@pytest.mark.parametrize("prefetch", [0, 8])
+def test_mix_chat_and_raw_text_without_template_leakage(tmp_path, prefetch):
+    class Tokenizer(_FakeTokenizer):
+        eos_token_id = 0
+
+        def encode(self, text, *, add_special_tokens):
+            assert add_special_tokens
+            return list(map(ord, text))
+
+    messages = [
+        {"role": "user", "content": "Q"},
+        {"role": "assistant", "content": "A"},
+        {"role": "user", "content": "Q2"},
+        {"role": "assistant", "content": "OK"},
+    ]
+    _write_jsonl(tmp_path / "chat.jsonl", [{"messages": messages}])
+    _write_jsonl(tmp_path / "docs.jsonl", [{"text": " x\n"}, {"text": "Z\0"}])
+    config = tmp_path / "mix.yaml"
+    config.write_text(
+        "datasets:\n  chat: {path: chat.jsonl, weight: 1}\n  docs: {path: docs.jsonl, weight: 2, format: raw_text}\n"
+    )
+    ds = SFTStreamingDataset(str(config), tokenizer=Tokenizer(), prompt_key="messages", prefetch_max_cached=prefetch)
+    try:
+        ds.shuffle(0)
+        rows, _ = ds.get_batch(3)
+        chat, doc, eos = sorted(rows, key=lambda row: row.source_idx)
+        assert [chat.dataset_id, doc.dataset_id, eos.dataset_id] == [0, 1, 1]
+        assert chat.loss_mask.tolist() == [0, 1, 0, 0, 1, 1]
+        assert doc.tokens.tolist() == [32, 120, 10, 0]
+        assert doc.loss_mask.tolist() == [1, 1, 1, 1]
+        assert eos.tokens.tolist() == [90, 0]
+        assert eos.loss_mask.tolist() == [1, 1]
+        assert [row.source_idx for row in ds.get_batch_by_indices([2, 0, 1])] == [2, 0, 1]
+    finally:
+        ds.stop()
+
+
+def test_raw_text_mixture_obeys_cpt_capacity_and_rejects_images(tmp_path):
+    from relax.engine.sft.dataset.preference import PreferenceStreamingDataset
+
+    from .test_cpt import TextTokenizer
+
+    _write_jsonl(tmp_path / "docs.jsonl", [{"text": "ab"}, {"text": "x", "images": ["x.png"]}])
+    config = tmp_path / "mix.yaml"
+    config.write_text("datasets:\n  docs: {path: docs.jsonl, format: raw_text}\n")
+    ds = SFTStreamingDataset(
+        str(config),
+        tokenizer=TextTokenizer(),
+        prompt_key="messages",
+        multimodal_keys={"image": "images"},
+        apply_chat_template_kwargs={"hy4_opensearch_vl": True},
+        capacity=3,
+        oversize_strategy="skip",
+        prefetch_max_cached=0,
+    )
+    assert ds.get_batch_in_order(0, 1)[0].tokens.tolist() == [97, 98, 0]
+    with pytest.raises(ValueError, match="text-only CPT"):
+        ds.get_batch_in_order(1, 1)
+    with pytest.raises(ValueError, match="Preference training"):
+        PreferenceStreamingDataset(path=str(config), prefetch_max_cached=0)
+    with pytest.raises(ValueError, match="causal LM SFT"):
+        SFTStreamingDataset(str(config), training_mode="cpt", prefetch_max_cached=0)

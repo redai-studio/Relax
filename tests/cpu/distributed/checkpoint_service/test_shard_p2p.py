@@ -621,6 +621,60 @@ def test_vocab_padding_clip_and_bf16_expert_extraction_with_flat_storage(monkeyp
     assert r_fc2[0]["global_shape"] == [16, 16]
 
 
+@pytest.mark.parametrize("projection", ["gate_up_proj", "down_proj"])
+def test_stacked_experts_shard_p2p_ep_to_tp(projection, monkeypatch):
+    from relax.distributed.checkpoint_service.backends.shard_p2p import unified_source as source
+
+    monkeypatch.setattr(source, "_normalize_global_name", lambda name: name.removeprefix("module."))
+    base = "model.layers.21.mlp.experts"
+    hf = f"{base}.{projection}"
+    name = f"module.stage.{hf}"
+    mapping = SimpleNamespace(hf_param=hf, stacked_experts_by_ep=True)
+    bridge = SimpleNamespace(init_tasks=lambda: None, _lookup_task=lambda key: (key, SimpleNamespace(mapping=mapping)))
+    args = SimpleNamespace(num_experts=16, expert_model_parallel_size=8)
+    gate_up = projection == "gate_up_proj"
+    rows, cols = (32, 24) if gate_up else (24, 16)
+    full = torch.randn(16, rows, cols, dtype=torch.bfloat16)
+
+    def collect(rank, value, etp=1):
+        return source.collect_direct_local_sources(
+            rank,
+            [(name, value)],
+            args=args,
+            bridge_converter=bridge,
+            parallel_coords=(1, rank, 0, 0, 1, 0, etp, 0),
+        )
+
+    seen = set()
+    for rank, shard in enumerate(full.chunk(8)):
+        # Model a view in a larger pinned snapshot. Offsets start at the view.
+        packed = torch.empty(shard.numel() + 32, dtype=shard.dtype)[32:].view_as(shard)
+        packed.copy_(shard)
+        regions, m2l, specs, tensors = collect(rank, packed)
+        assert len(regions) == (4 if gate_up else 2)
+        assert m2l[name] == set(specs)
+        assert tensors[name].data_ptr() == packed.data_ptr()
+        for item in regions:
+            assert item.logical_param not in seen
+            seen.add(item.logical_param)
+            expert, key, _ = item.logical_param.removeprefix(base + ".").split(".")
+            expected = full[int(expert)]
+            if gate_up:
+                expected = expected.chunk(2)[{"gate_proj": 0, "up_proj": 1}[key]]
+            else:
+                assert key == "down_proj"
+            r = item.region
+            view = packed.as_strided(r.shard.shape, (r.row_stride, 1), packed.storage_offset() + r.storage_offset)
+            for a, b in zip(view.chunk(8, int(not gate_up)), expected.chunk(8, int(not gate_up)), strict=True):
+                assert torch.equal(a, b)
+    assert len(seen) == (32 if gate_up else 16)
+    for invalid in [packed.float(), packed.transpose(1, 2), packed[:1]]:
+        assert not collect(0, invalid)[0]
+    assert not collect(0, packed, etp=2)[0]
+    mapping.stacked_experts_by_ep = False
+    assert not collect(0, packed)[0]
+
+
 @pytest.mark.parametrize("backend", ["flashinfer_trtllm", "flashinfer_cutlass", "triton"])
 def test_shard_p2p_bf16_expert_targets_match_native_loader(backend: str) -> None:
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -654,6 +708,45 @@ def test_shard_p2p_bf16_expert_targets_match_native_loader(backend: str) -> None
         for region in regions:
             target = weight.as_strided(region["shape"], (region["stride"], 1), region["storage_offset"])
             torch.testing.assert_close(target, sources[region["hf"]], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("rank", [0, 5, 6, 7])
+def test_trtllm_padded_bf16_targets_use_native_tp_stride(rank):
+    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+    from sglang.srt.layers.moe.utils import MoeRunnerBackend
+    from sglang.srt.runtime_context import get_context, get_flags, get_parallel
+
+    from relax.backends.sglang.shard_p2p_loader import describe_target_regions_with_rejections
+
+    with (
+        get_context().override_server_args(device="cpu"),
+        get_parallel().override(moe_ep_rank=0, moe_tp_rank=0),
+        get_flags().moe.override(runner_backend=MoeRunnerBackend("flashinfer_trtllm")),
+    ):
+        model = torch.nn.Module()
+        model.mlp = torch.nn.Module()
+        mod = model.mlp.experts = FusedMoE(
+            num_experts=2, hidden_size=128, intermediate_size=256, layer_id=0, top_k=1, params_dtype=torch.bfloat16
+        )
+        mod.moe_tp_rank, mod.moe_tp_size = rank, 8
+        gate = torch.randn((1536, 128), dtype=torch.bfloat16)
+        sources = {}
+        for shard, proj, value in [("w1", "gate", gate), ("w3", "up", -gate), ("w2", "down", gate.T.contiguous())]:
+            key = "w2_weight" if shard == "w2" else "w13_weight"
+            weight = getattr(mod, key)
+            weight.weight_loader(weight, value, "mlp.experts." + key, shard, 1)
+            sources[f"mlp.experts.1.{proj}_proj.weight"] = value
+        specs = {key: {"shape": list(t.shape), "dtype": str(t.dtype)} for key, t in sources.items()}
+        regions, rejected = describe_target_regions_with_rejections(model, rank, specs)
+        assert not rejected
+        assert len(regions) == (3 if rank < 6 else 0)
+        if rank >= 6:
+            assert not mod.w13_weight[1].count_nonzero() and not mod.w2_weight[1].count_nonzero()
+        for r in regions:
+            weight = model.get_parameter(r["param"])
+            target = weight.as_strided(r["shape"], (r["stride"], 1), r["storage_offset"])
+            row, col = r["offset"]
+            assert torch.equal(target, sources[r["hf"]][row : row + target.size(0), col : col + target.size(1)])
 
 
 def test_unified_source_zero_nccl_gloo_fallback_and_target_deser() -> None:
@@ -1309,6 +1402,39 @@ def test_create_nixl_agent_uses_scoped_ucx_engine_config(monkeypatch: pytest.Mon
     with pytest.raises(RuntimeError, match="NIXL UCX backend is required"):
         create_nixl_agent("actor-sp2p-r1")
     assert created[1]["agent"].backends == []
+
+    from relax.distributed.checkpoint_service.backends.shard_p2p import staging
+
+    available_plugins[:] = ["UCX", "LIBFABRIC"]
+    monkeypatch.setattr(staging, "_has_active_efa", lambda: True)
+    assert create_nixl_agent("efa").backends == [
+        ("LIBFABRIC", {}),
+        ("UCX", {"engine_config": _UCX_ENGINE_CONFIG}),
+    ]
+    available_plugins[:] = ["LIBFABRIC"]
+    assert create_nixl_agent("efa-only").backends == [("LIBFABRIC", {})]
+    available_plugins[:] = ["UCX", "LIBFABRIC"]
+    for key in ("UCX_NET_DEVICES", "NCCL_IB_HCA"):
+        monkeypatch.setenv(key, "mlx5_0:1")
+        assert create_nixl_agent("explicit").backends[0][0] == "UCX"
+        monkeypatch.delenv(key)
+    monkeypatch.setattr(staging, "_has_active_efa", lambda: False)
+    assert create_nixl_agent("ib").backends[0][0] == "UCX"
+
+
+def test_shard_p2p_requires_active_efa_port(tmp_path):
+    from relax.distributed.checkpoint_service.backends.shard_p2p.staging import _has_active_efa
+
+    root = tmp_path / "rdmap0"
+    state = root / "ports" / "1" / "state"
+    state.parent.mkdir(parents=True)
+    state.write_text("4: ACTIVE")
+    assert not _has_active_efa(str(tmp_path))
+    (root / "device").mkdir()
+    (root / "device" / "driver").symlink_to(tmp_path / "efa")
+    assert _has_active_efa(str(tmp_path))
+    state.write_text("1: DOWN")
+    assert not _has_active_efa(str(tmp_path))
 
 
 def test_parallel_coords_survives_destroyed_reloadable_process_groups(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2725,3 +2851,206 @@ def test_perf_nic_affinity_routing_multicast_and_relay(monkeypatch, tmp_path) ->
     r4 = [_ep(r, "r0", r, 0) for r in range(4)]
     gp_d = sc.plan_global_writes(actor, r4, ds, dt, slot_bytes=131072, enable_host_ipc_relay=True)
     assert set(gp_d.dst_to_relay_by_src[0].values()) == {3}
+
+
+def test_hy4_shard_p2p_audit_preserves_only_base_assets_and_refreshes_graph_buffers():
+    from sglang.srt.models.hunyuan_v4_flash import FlashEngram, FlashIndexPool, HYV4FlashForConditionalGeneration
+    from torch import nn
+
+    from relax.backends.sglang.shard_p2p_loader import _handle_fingerprints, _handle_zero_params
+
+    def bare(cls):
+        module = cls.__new__(cls)
+        nn.Module.__init__(module)
+        return module
+
+    model = bare(HYV4FlashForConditionalGeneration)
+    model.visual = nn.Linear(4, 4)
+    model.model = nn.Module()
+    model.model.start_layer = model.model.end_layer = 0
+    index = model.model.indexer = bare(FlashIndexPool)
+    index.key_value_projection = nn.Linear(2, 3, bias=False)
+    index.key_gating = nn.Linear(2, 3, bias=False)
+    index.token_key_projection = nn.Linear(2, 3, bias=False)
+    index.head_weight_projection = nn.Linear(2, 1, bias=False)
+    index._weights_t = None
+    index._key_head_weight = None
+    engram = model.model.engram_layer = bare(FlashEngram)
+    table = engram.multi_head_embedding = nn.Embedding(4, 2)
+    table.weight_scale_inv = nn.Parameter(torch.ones(4))
+    engram.key_projs = nn.ModuleList([nn.Linear(2, 3)])
+    engram.value_proj = nn.Linear(2, 3)
+    engram._fused_kv = None
+    model.begin_weight_update()
+    model.end_weight_update()
+    assert index._weights_t is None and engram._fused_kv is None
+    with torch.inference_mode():
+        buffers = [*index._transposed_weights(), torch.zeros(4, 2), torch.zeros(6, 2), torch.zeros(6)]
+        index._key_head_weight = buffers[2]
+        engram._fused_kv = tuple(buffers[3:])
+        ptrs = [b.data_ptr() for b in buffers]
+        baseline = _handle_fingerprints(model, 0)["fingerprints"]
+        model.begin_weight_update()
+        _handle_zero_params(model, 0)
+        after = _handle_fingerprints(model, 0)["fingerprints"]
+        assert len(baseline) == len(after) == len(list(model.parameters()))
+        for name, param in model.named_parameters():
+            if name.startswith("visual.") or ".multi_head_embedding." in name:
+                assert baseline[name] == after[name]
+            else:
+                assert not param.count_nonzero()
+                param.fill_(len(name))
+        model.end_weight_update()
+        assert ptrs == [b.data_ptr() for b in (*index._weights_t, index._key_head_weight, *engram._fused_kv)]
+        expected = [
+            index.key_value_projection.weight.T,
+            index.key_gating.weight.T,
+            torch.cat([index.token_key_projection.weight, index.head_weight_projection.weight]),
+            torch.cat([engram.key_projs[0].weight, engram.value_proj.weight]),
+            torch.cat([engram.key_projs[0].bias, engram.value_proj.bias]),
+        ]
+        for got, want in zip(buffers, expected, strict=True):
+            assert torch.equal(got, want)
+
+
+def test_stacked_expert_export_and_fallback_keep_all_ep_shards(monkeypatch):
+    from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
+    from relax.distributed.checkpoint_service.backends.shard_p2p import unified_source as source
+
+    name = "module.module.stage.model.layers.7.mlp.experts.down_proj"
+    full = torch.arange(48, dtype=torch.bfloat16).reshape(8, 3, 2)
+    shards = full.chunk(2)
+    info = SimpleNamespace(
+        name=name,
+        dtype=full.dtype,
+        src_rank=0,
+        shape=shards[0].shape,
+        size=shards[0].nbytes,
+        attrs={"stacked_expert_shards": 2},
+    )
+    group = object()
+    monkeypatch.setattr(bridge.mpu, "get_expert_model_parallel_group", lambda: group)
+    monkeypatch.setattr(bridge.dist, "get_world_size", lambda g: 2 if g is group else 1)
+    seen = []
+
+    def gather(out, local, group):
+        seen.append(local)
+        out.copy_(full)
+
+    monkeypatch.setattr(bridge.dist, "all_gather_into_tensor", gather)
+    for rank in (0, 1):
+        (value,) = bridge._load_to_gpu([info], {"v": shards[rank]}, {name: "v"}, torch.device("cpu"), rank)
+        if not rank:
+            assert torch.equal(value, full)
+    bridge._load_to_gpu([info], {}, {}, torch.device("cpu"), 2)
+    assert len(seen) == 2 and all(torch.equal(t, shards[i]) for i, t in enumerate(seen))
+
+    iterator = SimpleNamespace(
+        _bridge_converter=SimpleNamespace(convert=lambda k, t: [(k, t)]),
+        _vanilla_key_map={name: "v"},
+        _expert_buckets=[[info]],
+        _non_expert_buckets=[],
+    )
+    src = UnifiedMegatronSource(iterator, SimpleNamespace(vocab_size=None))
+    coords = (0, 0, 0, 0, 1, 0, 1)
+    owners = [(1, (0, 1, 1, 0, 1, 0, 1), [name]), (0, coords, [name])]
+    monkeypatch.setattr(source, "_gather_global_direct_megatron", lambda **kw: (frozenset(), owners))
+    _, size = src.finalize_fallback_plan(
+        rank=0,
+        world_size=2,
+        gloo_group=None,
+        local_megatron_to_logical={},
+        direct_logical_params=frozenset(),
+        parallel_coords=coords,
+    )
+    assert size == src.logical_model_bytes(parallel_coords=coords) == full.nbytes
+
+    def gather_named(pairs, **kwargs):
+        if pairs[0][0].startswith("0\x00"):
+            return [("1\x00" + name, shards[1]), *pairs]
+        return pairs
+
+    monkeypatch.setattr(source, "_gloo_gather_named_tensors", gather_named)
+    chunks = list(src.iter_fallback_hf_chunks({"v": shards[0]}, gloo_group=None, chunk_bytes=1024))
+    assert torch.equal(chunks[0][0][1], full)
+
+
+def test_async_bridge_experts_merge_only_stacked_ep_shards(monkeypatch):
+    from types import SimpleNamespace
+
+    from relax.distributed.checkpoint_service.backends.shard_p2p import unified_source as src
+
+    monkeypatch.setattr(src, "_normalize_global_name", lambda name: name)
+    converter = SimpleNamespace(
+        _lookup_task=lambda name: (
+            name,
+            SimpleNamespace(mapping=SimpleNamespace(stacked_experts_by_ep=name == "stack")),
+        )
+    )
+    buckets = [[("stack", torch.full((64, 2, 3), rank)), (f"expert{rank}", torch.tensor(rank))] for rank in range(8)]
+    merged = list(src.iter_bridge_experts(buckets, converter, frozenset()))
+    assert [key for key, _ in merged] == ["stack"] + [f"expert{i}" for i in range(8)]
+    assert torch.equal(merged[0][1][:, 0, 0], torch.arange(8).repeat_interleave(64))
+    assert len(list(src.iter_bridge_experts(buckets, converter, frozenset({"stack"})))) == 8
+    buckets[1][0] = ("wrong", buckets[1][0][1])
+    with pytest.raises(ValueError, match="Inconsistent stacked EP"):
+        list(src.iter_bridge_experts(buckets, converter, frozenset()))
+
+
+def test_shard_control_retire_does_not_block_explicit_reconnect(monkeypatch):
+    from unittest.mock import Mock
+
+    from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
+
+    from relax.distributed.checkpoint_service.backends.shard_p2p.common import SHARD_P2P_LOADER
+    from relax.distributed.checkpoint_service.backends.shard_p2p.protocol import encode_command
+
+    monkeypatch.setattr("sglang.srt.managers.scheduler_components.weight_updater.get_parallel", Mock())
+    manager = SchedulerWeightUpdaterManager(
+        tp_worker=Mock(),
+        draft_worker=None,
+        memory_saver_adapter=None,
+        flush_cache=Mock(),
+        is_fully_idle=Mock(),
+        scheduler=Mock(),
+    )
+    manager.tp_worker.deserialize_own_rank.side_effect = lambda value: value
+    model = torch.nn.Module()
+    model.begin_weight_update = Mock()
+    runner = SimpleNamespace(model=model, weight_updater=Mock())
+    runner.weight_updater.get_model.return_value = model
+    runner.weight_updater.update_weights_from_tensor.return_value = (True, "ok")
+    manager.tp_worker.weight_update_runners.return_value = [("target", runner)]
+    monkeypatch.setattr(torch.distributed, "barrier", lambda **_: None)
+
+    def control(op):
+        req = SimpleNamespace(
+            selector="target",
+            load_format=SHARD_P2P_LOADER,
+            weight_version=None,
+            serialized_named_tensors=encode_command(op),
+            flush_cache=False,
+        )
+        assert manager.update_weights_from_tensor(req).success
+
+    control("execute_sync")
+    runner.weight_updater.begin_weight_update.assert_called_once()
+    manager.finalize_pending_bf16_weights()
+    runner.weight_updater.end_weight_update.assert_called_once()
+    control("retire")
+    assert not manager._legacy_weight_update_runners
+    assert manager.begin_weight_update(SimpleNamespace(selector="target")).success
+
+
+def test_hy4_prefill_refresh_retains_graph_address(monkeypatch):
+    from sglang.kernels.ops.layernorm import hy4_ihc
+
+    monkeypatch.setattr(hy4_ihc, "_fn3_cache", {})
+    weight = torch.randn(8, 64)
+    hy4_ihc.refresh_hc_fn(weight)
+    assert not hy4_ihc._fn3_cache
+    split = hy4_ihc._split_hc_fn(weight)
+    weight.copy_(torch.randn_like(weight))
+    hy4_ihc.refresh_hc_fn(weight)
+    assert split is hy4_ihc._split_hc_fn(weight)
+    torch.testing.assert_close(split.float().sum(0)[:, :8].t(), weight)

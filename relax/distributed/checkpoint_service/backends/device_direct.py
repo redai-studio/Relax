@@ -2379,12 +2379,17 @@ class DeviceDirectBackend(CommBackend):
                 self._update_bucket_weights_from_distributed_for_actor_fwd_ref(flattened)
             if not actor_fwd_only:
                 converted_hf_tensors = []
-                for name, param in flattened:
-                    if name in skip_rollout_names:
-                        continue
-                    if self._use_bridge:
+                if self._use_bridge:
+                    from .shard_p2p.unified_source import iter_bridge_experts
+
+                    for name, param in iter_bridge_experts(
+                        all_gathered_params, self._bridge_converter, skip_rollout_names
+                    ):
                         converted_hf_tensors += self._bridge_converter.convert(name, param)
-                    else:
+                else:
+                    for name, param in flattened:
+                        if name in skip_rollout_names:
+                            continue
                         converted_hf_tensors += self._megatron.convert_to_hf(
                             self.args, self.model_name, name, param, self.quantization_config
                         )

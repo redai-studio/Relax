@@ -450,11 +450,26 @@ def _fused_moe_targets(
         axis = 0 if gate_or_up else 1
         expected = shape.copy()
         expected[axis] *= module.moe_tp_size
-        if source_shape != expected:
-            _reject(hf)
-            continue
         offset = [0, 0]
         offset[axis] = module.moe_tp_rank * shape[axis]
+        if source_shape != expected:
+            # TRT-LLM's BF16 loader uses the padded TP stride, including
+            # whole zero-only ranks (e.g. 1536 / TP8 rounds 192 to 256).
+            # Never send into padding or treat it as a logical source slice.
+            if not (
+                method_name == "UnquantizedFusedMoEMethod"
+                and getattr(module, "use_flashinfer_trtllm_moe", False)
+                and getattr(module, "use_padded_loading", False)
+                and source_shape[1 - axis] == expected[1 - axis]
+                and 0 < source_shape[axis] < expected[axis]
+                and source_shape[axis] % module.moe_tp_size == 0
+                and (source_shape[axis] // module.moe_tp_size + 127) // 128 * 128 == shape[axis]
+                and source_shape[axis] % shape[axis] == 0
+            ):
+                _reject(hf)
+                continue
+            if offset[axis] >= source_shape[axis]:
+                continue
         dest_row = (projection == ("w1" if swap else "w3")) * shape[0] if gate_or_up else 0
         itemsize = param.element_size()
         nbytes = param.numel() * itemsize
@@ -996,8 +1011,18 @@ def _handle_zero_params(model: torch.nn.Module, tp_rank: int) -> dict[str, Any]:
     params = list(model.named_parameters())
     has_cuda = any(p.device.type == "cuda" for _, p in params)
     count = 0
-    for _, param in params:
+    hy4 = type(model).__name__ == "HYV4FlashForConditionalGeneration"
+    for name, param in params:
         if has_cuda and param.device.type != "cuda":
+            continue
+        # HY4 restores these assets solely from the base checkpoint. Keep
+        # them in both fingerprints, but never erase them between passes.
+        if hy4 and (
+            name.startswith("visual.")
+            or name.endswith(
+                (".engram_layer.multi_head_embedding.weight", ".engram_layer.multi_head_embedding.weight_scale_inv")
+            )
+        ):
             continue
         param.detach().zero_()
         count += 1

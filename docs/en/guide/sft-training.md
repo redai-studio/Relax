@@ -111,7 +111,7 @@ Do not combine this precision policy with TE operation fusion or a separate TE p
 
 ## YAML mixtures and per-dataset loss
 
-Megatron generative SFT/CPT accepts a YAML mixture through `--prompt-data`. Sources share the same sample field configuration, including `--input-key` and `--label-key`:
+Megatron generative SFT/CPT accepts a YAML mixture through `--prompt-data`. By default, sources share the same sample field configuration, including `--input-key` and `--label-key`:
 
 ```yaml
 datasets:
@@ -121,6 +121,14 @@ datasets:
   code:
     path: /data/code.parquet
     weight: 0.3
+```
+
+For midtraining with generative SFT, set `format: raw_text` on document sources. Relax reads one document per `text` field and applies raw CPT tokenization, EOS handling and full-text supervision. Other sources keep the SFT fields, template and masks, including image processing. Use a built-in oversize strategy and keep `--sft-training-mode sft`. With `--eval-size`, raw documents contribute to validation loss and are skipped during chat generation evaluation. Preference training rejects `raw_text` sources.
+
+```yaml
+datasets:
+  chat: {path: messages.jsonl, weight: 1}
+  documents: {path: documents.jsonl, weight: 1, format: raw_text}
 ```
 
 YAML mixtures automatically enable per-source training metrics, without an extra flag. Each optimizer step reports:

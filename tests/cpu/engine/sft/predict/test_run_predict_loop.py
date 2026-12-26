@@ -76,7 +76,9 @@ def test_split_prompt_and_reference_serializes_list_content_reference():
 
 
 @pytest.mark.parametrize("scoring", [False, True])
-def test_render_eval_prompts_uses_seeded_random_eval_rows(monkeypatch, scoring):
+@pytest.mark.parametrize("mixed", [False, True])
+def test_render_eval_prompts_uses_seeded_random_eval_rows(monkeypatch, scoring, mixed):
+    _, split = predict_loop.resolve_sft_split_indices(10, 0.2, seed=42)
     accessed_indices = []
     canonical_samples = []
 
@@ -86,6 +88,9 @@ def test_render_eval_prompts_uses_seeded_random_eval_rows(monkeypatch, scoring):
 
         def __len__(self):
             return 10
+
+        def is_raw_text(self, idx):
+            return mixed and idx == split[-1]
 
         def get_canonical_sample(self, idx):
             accessed_indices.append(idx)
@@ -135,11 +140,13 @@ def test_render_eval_prompts_uses_seeded_random_eval_rows(monkeypatch, scoring):
 
     samples = [] if scoring else None
     rendered = predict_loop.render_eval_prompts(config, samples=samples)
-    _, expected_eval_indices = predict_loop.resolve_sft_split_indices(10, 0.2, seed=42)
+    expected_eval_indices = split[:-1] if mixed else split
 
     assert accessed_indices == list(expected_eval_indices)
     assert [reference for _, reference, _ in rendered] == [f"a{idx}" for idx in expected_eval_indices]
-    expected_prompts = [f"q{expected_eval_indices[0]} none", f"q{expected_eval_indices[1]} low <think>"]
+    expected_prompts = [f"q{split[0]} none"]
+    if not mixed:
+        expected_prompts.append(f"q{split[1]} low <think>")
     assert [prompt for prompt, _, _ in rendered] == expected_prompts
     if scoring:
         for position, (sample, canonical, idx) in enumerate(

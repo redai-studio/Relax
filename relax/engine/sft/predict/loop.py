@@ -171,6 +171,9 @@ def render_eval_prompts(config, *, samples: list["Sample"] | None = None) -> lis
             eval_indices = range(len(dataset))
         out: list[tuple[str, str, dict | None]] = []
         for idx in eval_indices:
+            # Raw documents participate in held-out NLL, not chat generation.
+            if dataset.is_raw_text(idx):
+                continue
             try:
                 sample = dataset.get_canonical_sample(idx)
             except Exception:
