@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import pathlib
 import shutil
@@ -13,20 +12,14 @@ from argparse import Namespace
 
 import pytest
 import torch
+from safetensors.torch import load_file, save_file
+from torch.distributed.checkpoint import save
+
+from relax.utils.model_assets import load_model_assets
+from scripts.tools import merge_lora_adapter_to_hf as merge_lora
 
 
 _SCRIPT_PATH = pathlib.Path(__file__).resolve().parents[3] / "scripts/tools/merge_lora_adapter_to_hf.py"
-
-
-def _load_module():
-    spec = importlib.util.spec_from_file_location("merge_lora_adapter_to_hf_under_test", _SCRIPT_PATH)
-    mod = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(mod)
-    return mod
-
-
-merge_lora = _load_module()
 
 
 class _FakeAdapterFile:
@@ -88,8 +81,6 @@ class TestResolveBaseKeys:
 
 @pytest.mark.parametrize(("quantized_target", "dry_run"), [(True, False), (True, True), (False, False)])
 def test_merge_checks_quantization_for_peft_targets(tmp_path, monkeypatch, quantized_target, dry_run):
-    from safetensors.torch import load_file, save_file
-
     expert = "model.language_model.layers.0.mlp.experts.down_proj"
     attention = "model.language_model.layers.0.self_attn.q_proj.weight"
     key = expert if quantized_target else attention.removesuffix(".weight")
@@ -197,11 +188,8 @@ class TestReadAdapterScaling:
 @pytest.fixture
 def v41_lora_checkpoint(tmp_path, request):
     from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
-    from safetensors.torch import save_file
-    from torch.distributed.checkpoint import save
 
     from relax.backends.megatron.checkpoint import _hf_checkpoint_identity
-    from relax.utils.model_assets import load_model_assets
 
     base = tmp_path / "base"
     base.mkdir()
@@ -342,8 +330,6 @@ def _run_native_merge(monkeypatch, base, iteration, output, *extra):
 
 @pytest.mark.parametrize("v41_lora_checkpoint", [None, "all", "language"], indirect=True)
 def test_native_v41_lora_merges_language_and_preserves_composite_assets(tmp_path, monkeypatch, v41_lora_checkpoint):
-    from safetensors.torch import load_file
-
     base, iteration, expected = v41_lora_checkpoint
     output = tmp_path / "merged"
     _run_native_merge(monkeypatch, base, iteration, output, "--dry-run")
@@ -406,8 +392,6 @@ def test_peft_cli_merges_real_shards_and_preserves_auxiliary_files(tmp_path, mon
     Tiny CPU safetensors cover the old PEFT CLI and cross-shard FP8 scales; no
     model, GPU, subprocess or distributed process is required.
     """
-    from safetensors.torch import load_file, save_file
-
     base, adapter, output = (tmp_path / name for name in ("base", "adapter", "output"))
     base.mkdir()
     adapter.mkdir()

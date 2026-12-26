@@ -14,7 +14,6 @@ arithmetic and safetensors files to check values, scales, and preserved dtypes.
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import pathlib
 
@@ -28,19 +27,7 @@ import safetensors.torch  # noqa: E402
 
 from relax.utils.quant_cast import fp8 as fp8_mod  # noqa: E402
 from relax.utils.quant_cast import fp8_checkpoint as checkpoint_mod  # noqa: E402
-
-
-_SOURCE = pathlib.Path(__file__).resolve().parents[3] / "scripts/tools/convert_hf_to_fp8.py"
-
-
-def _load_module():
-    spec = importlib.util.spec_from_file_location("convert_hf_to_fp8_under_test", _SOURCE)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-mod = _load_module()
+from scripts.tools import convert_hf_to_fp8 as mod
 
 
 class _FakeReader:

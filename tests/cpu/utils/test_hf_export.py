@@ -27,7 +27,9 @@ from relax.utils.hf_export import (  # noqa: E402
     reconcile_hf_export_index,
     reference_expects_mtp,
     reference_expects_vision,
+    write_bf16_export_config,
 )
+from relax.utils.quant_cast import read_quantization_config
 
 
 _INDEX = "model.safetensors.index.json"
@@ -242,9 +244,6 @@ def test_reference_expects_vision(tmp_path):
 
 @pytest.mark.parametrize("model_type", ["qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"])
 def test_bf16_config_matches_ple_storage(tmp_path, model_type):
-    from relax.utils.hf_export import write_bf16_export_config
-    from relax.utils.quant_cast import read_quantization_config
-
     config = {"model_type": model_type, "quantization_config": {"quant_method": "fp8"}}
     text_config = config.setdefault("text_config", {}) if not model_type.endswith("_text") else config
     text_config.update(
@@ -260,8 +259,6 @@ def test_bf16_config_matches_ple_storage(tmp_path, model_type):
 
 
 def test_bf16_export_preserves_unquantized_copy_config_bytes(tmp_path):
-    from relax.utils.hf_export import write_bf16_export_config
-
     path = tmp_path / "config.json"
     original = b'{"model_type":"llama","hidden_size":128}\n'
     path.write_bytes(original)

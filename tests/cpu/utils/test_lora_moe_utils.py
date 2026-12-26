@@ -15,6 +15,7 @@ part of the adapter instead of raising:
 
 from __future__ import annotations
 
+import re
 import sys
 from types import ModuleType
 
@@ -165,8 +166,6 @@ def _stub_wildcard_match(monkeypatch):
     the only metacharacter, so a plain name is a pattern that must match the
     full path exactly.
     """
-    import re
-
     for name in ("megatron", "megatron.bridge", "megatron.bridge.peft", "megatron.bridge.peft.utils"):
         monkeypatch.setitem(sys.modules, name, sys.modules.get(name) or ModuleType(name))
     monkeypatch.setattr(
