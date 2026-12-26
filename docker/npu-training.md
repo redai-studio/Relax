@@ -27,7 +27,7 @@
 - 资源类型：`Ascend910 Snt9b23`
 - 驱动版本：`Software Version 25.5.1`
 - 固件版本：`Firmware Version 7.8.0.6.201`
-- 基础镜像：`quay.io/ascend/cann:9.0.0-a3-ubuntu22.04-py3.11`
+- 基础镜像：`quay.io/ascend/cann:9.2.0-a3-ubuntu22.04-py3.12`（`docker/Dockerfile.npu` 中 `BASE_IMAGE` 的默认值，可通过 `BASE_IMAGE=` 覆盖）
 
 ### 环境检查
 
@@ -42,8 +42,12 @@
 `docker/Dockerfile.npu` 采用多阶段构建：
 
 - `base`：系统依赖 + CANN 工具链层；
-- `train`：安装 torch_npu、MindSpeed、Megatron、sglang-npu 和 sgl-kernel-npu；
-- `relax`：安装 Relax 的 Python 运行时依赖，不复制或安装 Relax 源码。训练任务运行时挂载目标分支代码。
+- `qwen38_train_ops`：基于 ops-transformer 构建 QSA 与融合 HC 算子（`qwen38_qsa_hc` 的 `.run` 包与 torch extension wheel）；
+- `train`：安装 torch/torch_npu、triton-ascend、Megatron/Megatron-Bridge/MegatronAdaptor/TransformerEngineNPU、MindSpeed 系列（含 `docker/npu_patch` 补丁）与 hyper-multicore；
+- `router_builder`：构建 R3 版 sglang-router wheel；
+- `relax`：安装 sglang-npu、sgl-kernel-npu、flash-linear-attention-npu、router wheel 与 Relax 的 Python 运行时依赖，不复制或安装 Relax 源码。训练任务运行时挂载目标分支代码。
+
+`make docker-ascend` 以 `--target relax` 构建最终镜像。
 
 通过 Makefile 一次构建并推送完整 Ascend 镜像，标签形如 `ascend-dev-YYYYMMDD-<hash8>`：
 
@@ -57,7 +61,7 @@ REGISTRY=<registry> make docker-ascend
 REGISTRY=<registry> ASCEND_DOCKER_BUILDKIT=0 make docker-ascend
 ```
 
-可配置变量：`BASE_IMAGE`（默认 `quay.io/ascend/cann:9.0.0-a3-ubuntu22.04-py3.11`）、`SOC_VERSION`（默认 `ascend910_9391`）、`REGISTRY`、`DO_PUSH`（默认 `1`，设为 `0` 时不推送并检查本地镜像）、`ASCEND_DOCKER_BUILDKIT`（默认 `1`）。远端已存在同名镜像时会跳过构建。
+可配置变量：`BASE_IMAGE`（默认 `quay.io/ascend/cann:9.2.0-a3-ubuntu22.04-py3.12`）、`SOC_VERSION`（默认 `ascend910_9391`）、`REGISTRY`、`DO_PUSH`（默认 `1`，设为 `0` 时不推送并检查本地镜像）、`ASCEND_DOCKER_BUILDKIT`（默认 `1`）。远端已存在同名镜像时会跳过构建。
 
 ## 启动配置
 
