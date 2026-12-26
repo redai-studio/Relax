@@ -3,6 +3,7 @@
 """Regression tests for scale-out engine publication ordering."""
 
 import asyncio
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -104,6 +105,44 @@ async def test_weight_sync_failure_never_registers_engine_to_dcs():
     assert result.reason is not None and result.reason.category is ScaleOutFailureCategory.WEIGHT_SYNC_FAILED
     engine.register_dcs.remote.assert_not_called()
     engine.register_to_router.remote.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("registration_fails", [False, True])
+async def test_training_cannot_snapshot_topology_before_dcs_registration(patch_ray_get, registration_fails):
+    server = make_rollout_server()
+    manager = create_test_manager(servers={"default": server})
+    request = ScaleOutRequest(request_id="test", status=ScaleOutStatus.CONNECTING)
+    engine = make_mock_engine()
+    lock = threading.Lock()
+    manager._weight_sync_lock.acquire.remote.side_effect = lambda: lock.acquire(blocking=False)
+    manager._weight_sync_lock.release.remote.side_effect = lock.release
+    manager._allocate_weight_sync_ports = AsyncMock(return_value=["50000"])
+    registering = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def register():
+        registering.set()
+        await finish.wait()
+        if registration_fails:
+            raise TimeoutError
+
+    engine.register_dcs.remote = register
+    task = asyncio.create_task(manager._finalize_engine_group_registration(request, server, engines=[engine]))
+    try:
+        await asyncio.wait_for(registering.wait(), timeout=3)
+        # The trainer takes this lock before fetching /topology.
+        assert lock.locked()
+        engine.register_to_router.remote.assert_not_called()
+    finally:
+        finish.set()
+        result = await asyncio.wait_for(task, timeout=3)
+
+    assert not lock.locked()
+    assert result.success == (not registration_fails)
+    if registration_fails:
+        assert result.reason.category == ScaleOutFailureCategory.DCS_REGISTRATION_FAILED
+        engine.register_to_router.remote.assert_not_called()
 
 
 @pytest.mark.asyncio
