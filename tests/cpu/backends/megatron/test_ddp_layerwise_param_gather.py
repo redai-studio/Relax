@@ -3,6 +3,8 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import megatron.core.distributed.distributed_data_parallel as ddp
+import megatron.core.distributed.param_and_grad_buffer as buffers
 import torch
 
 
@@ -38,9 +40,6 @@ def _pending_bucket(buffers, gathered_value):
 
 
 def test_zero_grad_publishes_pending_layerwise_params_before_resetting_buffers():
-    import megatron.core.distributed.distributed_data_parallel as ddp
-    import megatron.core.distributed.param_and_grad_buffer as buffers
-
     dense = _pending_bucket(buffers, 5.0)
     expert = _pending_bucket(buffers, 7.0)
 

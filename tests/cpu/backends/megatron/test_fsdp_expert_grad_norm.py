@@ -12,19 +12,18 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from megatron.core import optimizer as factory
+from megatron.core import parallel_state, tensor_parallel
 from megatron.core.distributed.fsdp.src.megatron_fsdp.param_and_grad_buffer import (
     ParamAndGradBuffer,
     make_fsdp_dtensor,
 )
+from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import FSDPDistributedIndex
+from megatron.core.optimizer.optimizer import FP32Optimizer, MegatronOptimizer
+from torch.distributed.device_mesh import DeviceMesh
 
 
 def _check_fsdp_norm(rank: int, rendezvous: str, collection_kind: str) -> None:
-    from megatron.core import optimizer as factory
-    from megatron.core import parallel_state, tensor_parallel
-    from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import FSDPDistributedIndex
-    from megatron.core.optimizer.optimizer import FP32Optimizer, MegatronOptimizer
-    from torch.distributed.device_mesh import DeviceMesh
-
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=60))
     try:
         singleton_groups = [dist.new_group([member], backend="gloo") for member in range(2)]

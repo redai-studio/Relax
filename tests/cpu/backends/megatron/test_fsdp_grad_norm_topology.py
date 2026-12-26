@@ -7,28 +7,27 @@ from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import megatron.core.optimizer as factory
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp.src.megatron_fsdp.param_and_grad_buffer import (
     BucketingPolicy,
     ParamAndGradBuffer,
     _get_parameter_groups,
     make_fsdp_dtensor,
 )
+from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import FSDPDistributedIndex
+from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer.optimizer import ChainedOptimizer
+from megatron.core.process_groups_config import ProcessGroupCollection
+from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.tensor import DTensor, Shard
 
 
 def _check_topology(rank, url):
-    import megatron.core.optimizer as factory
-    from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
-    from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import FSDPDistributedIndex
-    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
-    from megatron.core.optimizer.optimizer import ChainedOptimizer
-    from megatron.core.process_groups_config import ProcessGroupCollection
-    from torch.distributed.device_mesh import DeviceMesh
-    from torch.distributed.tensor import DTensor, Shard
-
     dist.init_process_group("gloo", init_method=url, rank=rank, world_size=4, timeout=timedelta(seconds=90))
     try:
         groups = {}
