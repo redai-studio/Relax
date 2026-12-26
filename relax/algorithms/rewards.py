@@ -9,7 +9,8 @@ TransferQueue ``rewards`` column, so adding a strategy never changes the data
 schema.
 """
 
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 import torch
 

@@ -15,8 +15,9 @@ integration's business (``relax_integration``).
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from time import perf_counter, time
-from typing import TYPE_CHECKING, Any, Callable, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from relax.utils.straggler.analysis.detector import DetectorConfig, DetectorState, WindowReport, analyze_window
 from relax.utils.straggler.analysis.trace import TIMELINE_PID_BASE

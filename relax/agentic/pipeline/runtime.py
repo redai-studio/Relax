@@ -10,11 +10,12 @@ import os
 import time
 import uuid
 from argparse import Namespace
+from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import Executor
 from dataclasses import dataclass, field
 from functools import partial
 from io import BytesIO
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Literal, Sequence, Tuple, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import httpx
 import numpy as np
@@ -1158,7 +1159,7 @@ def _build_session_specs(
     *,
     session_ids: Sequence[str],
     include_input_payload: bool,
-) -> Tuple[SessionSpec, ...]:
+) -> tuple[SessionSpec, ...]:
     shared_messages = _sample_messages(samples[0]) if include_input_payload else []
     session_specs = []
     for sample, session_id in zip(samples, session_ids, strict=True):
@@ -1192,7 +1193,7 @@ class _SessionShardBinding:
     actor_name: str
     handle: Any
     node_id: str = ""
-    group_streams: Dict[str, RuntimeGroupStream] = field(default_factory=dict)
+    group_streams: dict[str, RuntimeGroupStream] = field(default_factory=dict)
     observed_revision: int = 0
     revision_changed: asyncio.Event = field(default_factory=asyncio.Event)
     observer_task: asyncio.Task[None] | None = None
@@ -1232,7 +1233,7 @@ class RuntimeGroupStream:
     group_id: str
     shard: _SessionShardBinding
     first_request_barrier: asyncio.Future[bool]
-    session_results: Tuple[_SessionResultRef, ...]
+    session_results: tuple[_SessionResultRef, ...]
     interrupted: bool = False
     protected: bool = False
     dropping: bool = False
@@ -1259,7 +1260,7 @@ class RuntimeDomain:
         self,
         args: Namespace,
         rollout_mode: Literal["train", "eval"],
-        shards: List[_SessionShardBinding],
+        shards: list[_SessionShardBinding],
         concurrency: int,
         admission_coordinator: Any | None = None,
         *,
@@ -1313,7 +1314,7 @@ class RuntimeDomain:
         )
         # Include Prepare calls that are still building Session specs. Reserve
         # synchronously so concurrent callers cannot all choose an idle node.
-        self._reserved_group_shards: Dict[str, _GroupShardReservation] = {}
+        self._reserved_group_shards: dict[str, _GroupShardReservation] = {}
         self._progress_callback: Callable[[], None] = lambda: None
         self._state_changed = asyncio.Event()
         self._inventory = InventoryRecorder(args, rollout_mode)
@@ -1402,7 +1403,7 @@ class RuntimeDomain:
             )
 
     @property
-    def interrupted_group_ids(self) -> Tuple[str, ...]:
+    def interrupted_group_ids(self) -> tuple[str, ...]:
         """Derive close credit from current handles and Shard tokens."""
         return tuple(
             stream.group_id for shard in self._shards for stream in shard.group_streams.values() if stream.interrupted
@@ -1633,8 +1634,8 @@ class RuntimeDomain:
                     if shard.observer_task is not None and shard.observer_task.done():
                         shard.observer_task.result()
                 await self._state_changed.wait()
-        node_load: Dict[str, int] = {}
-        shard_load: Dict[str, int] = {}
+        node_load: dict[str, int] = {}
+        shard_load: dict[str, int] = {}
         for previous in self._reserved_group_shards.values():
             shard = previous.shard
             node_id = getattr(shard, "node_id", "") or shard.actor_name
@@ -1663,7 +1664,7 @@ class RuntimeDomain:
             reservation.released.set()
             self._state_changed.set()
 
-    def _confirm_session_resources(self, stream: RuntimeGroupStream, session_ids: Tuple[str, ...]) -> None:
+    def _confirm_session_resources(self, stream: RuntimeGroupStream, session_ids: tuple[str, ...]) -> None:
         if self._session_capacity is None:
             return
         reservation = self._reserved_group_shards.get(stream.group_id)
@@ -1815,7 +1816,7 @@ class RuntimeDomain:
                     observer_task.result()
             await self._state_changed.wait()
 
-    async def _wait_for_shard_revisions(self, target_revisions: List[int]) -> None:
+    async def _wait_for_shard_revisions(self, target_revisions: list[int]) -> None:
         """Join control RPCs with their event-stream observations."""
 
         async def wait_for_revision(shard: _SessionShardBinding, target_revision: int) -> None:
@@ -2183,7 +2184,7 @@ class RuntimeDomain:
 
 async def _take_session_results(
     stream: RuntimeGroupStream,
-    results: Tuple[_SessionResultRef, ...],
+    results: tuple[_SessionResultRef, ...],
 ) -> None:
     """Take one Group's announced results into stable local refs."""
     session_ids = tuple(result.session_id for result in results)
