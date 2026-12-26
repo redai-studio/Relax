@@ -10,55 +10,26 @@ spies for dispatch; real layout communication is covered in
 from __future__ import annotations
 
 import argparse
-import ast
 import inspect
-from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
-
-
-pytest.importorskip("megatron.core.context_parallel_layout", reason="requires the patched Megatron-LM")
-
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.ssm.gated_delta_net import GatedDeltaNet
+from megatron.training.arguments import parse_args as megatron_parse_args
 
-
-def _load_relax_functions(filename, names):
-    """Execute the real functions without importing the Ray/optimizer stack."""
-    path = Path(__file__).resolve().parents[4] / "relax/backends/megatron" / filename
-    tree = ast.parse(path.read_text())
-    selected = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
-    assert {node.name for node in selected} == set(names)
-    module = ModuleType("_gdn_cp_test_" + path.stem)
-    module.__package__ = "relax.backends.megatron"
-    module.torch = torch
-    tree = ast.Module(
-        body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *selected],
-        type_ignores=[],
-    )
-    exec(compile(ast.fix_missing_locations(tree), str(path), "exec"), vars(module))
-    return module
-
-
-megatron_arguments = _load_relax_functions("arguments.py", ["_validate_linear_cp_mode"])
-gdn_model = _load_relax_functions(
-    "model.py", ["_patch_gdn_for_dynamic_cp", "_resolve_gdn_cp", "_assert_gdn_full_recompute"]
-)
-_validate_linear_cp_mode = megatron_arguments._validate_linear_cp_mode
+from relax.backends.megatron import model as gdn_model
+from relax.backends.megatron.arguments import _validate_linear_cp_mode
 
 
 # ---------------------------------------------------------------------------
 # CLI flag
 # ---------------------------------------------------------------------------
 def _parse_megatron_args(monkeypatch, *argv):
-    pytest.importorskip("triton", reason="the full Megatron training CLI imports Triton kernels")
-    training_arguments = pytest.importorskip("megatron.training.arguments")
-
     monkeypatch.setattr("sys.argv", ["test-linear-cp-mode", *argv])
-    return training_arguments.parse_args(
+    return megatron_parse_args(
         ignore_unknown_args=False,
     )
 
@@ -275,7 +246,7 @@ def test_native_all_gather_uses_full_sequence_prep_and_preserves_gradients(monke
     packed = _fake_packed_seq_params(cp_group=_FakeGroup(2), local_cp_size=2)
     module._resolve_thd_cu_seqlens = lambda params, length, size: (cu, cu)
     module.in_proj = lambda value: (value.repeat(sp_size, 1, 1), None)
-    monkeypatch.setattr(gdn_model, "_gdn_cp_gather_full", lambda value, *args: value.repeat(2, 1, 1), raising=False)
+    monkeypatch.setattr(gdn_model, "_gdn_cp_gather_full", lambda value, *args: value.repeat(2, 1, 1))
     monkeypatch.setattr(gdn_model, "_assert_gdn_full_recompute", lambda: None)
 
     def prepare(value, batch, seq_len, **kwargs):
@@ -424,7 +395,7 @@ def test_dispatcher_respects_explicit_process_group_collection():
 
 
 def test_all_gather_still_requires_full_recompute(monkeypatch):
-    monkeypatch.setattr(gdn_model, "get_args", lambda: _args(recompute_granularity="selective"), raising=False)
+    monkeypatch.setattr(gdn_model, "get_args", lambda: _args(recompute_granularity="selective"))
     monkeypatch.setattr(gdn_model._assert_gdn_full_recompute, "_checked", False, raising=False)
     with torch.enable_grad(), pytest.raises(ValueError, match="all_gather.*whole-layer"):
         gdn_model._assert_gdn_full_recompute()
@@ -503,19 +474,11 @@ def test_chunkwise_config_only_requires_heads_divisible_by_tp():
 def test_all_gather_config_uses_the_tp_only_head_rule():
     """Explicit all_gather must construct even when heads do not divide
     TP*CP."""
-    try:
-        cfg = _gdn_config(tensor_model_parallel_size=2, context_parallel_size=16, linear_cp_mode="all_gather")
-    except (AssertionError, ValueError) as exc:
-        if not hasattr(GatedDeltaNet, "_resolve_thd_cu_seqlens") and all(
-            name in str(exc) for name in ("linear_cp_mode", "headwise", "chunkwise")
-        ):
-            pytest.skip("installed MCore lacks all_gather support; rebuild with the current Relax Megatron patch")
-        raise
+    cfg = _gdn_config(tensor_model_parallel_size=2, context_parallel_size=16, linear_cp_mode="all_gather")
     assert cfg.linear_num_key_heads == 16 and cfg.linear_num_value_heads == 32
 
 
 def test_native_all_gather_config_does_not_enable_kda():
-    pytest.importorskip("megatron.core.ssm.gated_delta_net.common", reason="requires native GDN-family config")
     with pytest.raises(ValueError, match="linear_cp_mode"):
         _gdn_config(
             experimental_attention_variant="kda",
