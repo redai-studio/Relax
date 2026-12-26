@@ -180,8 +180,6 @@ paths = [
 ]
 env.update(custom_env)
 env["FSDP_TURBO_ROOT"] = os.environ["FSDP_TURBO_ROOT"]
-if os.environ.get("FSDPTURBO_ADMIN_KEY_FILE"):
-    env.setdefault("FSDPTURBO_ADMIN_KEY_FILE", os.environ["FSDPTURBO_ADMIN_KEY_FILE"])
 env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(p for part in paths for p in part.split(os.pathsep) if p))
 # Use CANN's training operators and the libtorch shipped with the active interpreter.
 env.setdefault("SGL_KERNEL_NPU_SKIP_STANDARD_OPP", "1")
