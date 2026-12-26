@@ -139,7 +139,7 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
             "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
             "RELAX_ENTRYPOINT_MODE": mode,
             "RAY_JOBS_ADDRESS": "unused",
-            "FSDP_TURBO_ROOT": str(tmp_path),
+            "FSDP_TURBO_ROOT": os.path.relpath(tmp_path),
             "TURBO_CONFIG": str(ROOT / "configs/turbo_config/deepseek_v41_flash.yaml"),
             "MODEL_DIR": str(tmp_path),
             "DATA_DIR": str(tmp_path),
@@ -157,7 +157,12 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
     expected = runtime_vars
     if wrapped:
         expected = {**worker, "OMP_NUM_THREADS": "4", "PYTORCH_NPU_ALLOC_CONF": allocator}
-    assert expected.items() <= json.loads(runtime)["env_vars"].items()
+    env_vars = json.loads(runtime)["env_vars"]
+    assert expected.items() <= env_vars.items()
+    # Workers run in a different directory and inherit the CANN paths from their own Ray service.
+    checkout = Path(env_vars["FSDP_TURBO_ROOT"])
+    assert checkout.is_absolute() and checkout.samefile(tmp_path)
+    assert "LD_LIBRARY_PATH" not in env_vars
 
 
 def test_turbo_kv_cp_counts_shared_samples_only_for_deepseek_v41(tmp_path):
