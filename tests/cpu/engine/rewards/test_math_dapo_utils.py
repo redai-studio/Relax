@@ -73,6 +73,23 @@ class TestNormalizeFinalAnswer:
 
         assert result == "1234"
 
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("-1,234", "-1234"),
+            ("+1,234", "+1234"),
+            ("1,234.0", "1234.0"),
+            ("-1,234.00", "-1234.00"),
+            ("12,345,678.5", "12345678.5"),
+            ("1,2", "1,2"),
+            ("-1,2", "-1,2"),
+            ("1,23", "1,23"),
+            ("0,123", "0,123"),
+        ],
+    )
+    def test_normalizes_only_thousands_grouped_commas(self, raw, expected):
+        assert math_dapo_utils.normalize_final_answer(raw) == expected
+
     def test_uses_answer_after_equals_sign(self):
         result = math_dapo_utils.normalize_final_answer("x = 42")
 
@@ -132,25 +149,39 @@ class TestIsCorrectStrictBox:
 
 class TestComputeScore:
     @pytest.mark.parametrize(
-        ("response", "label", "correct"),
+        ("response", "label", "correct", "expected_pred"),
         [
-            ("### Final Answer:\n\nAnswer: \\boxed{-8}", "-8", True),
-            ("### Final Answer:\n\n\\boxed{-8}", "-8", True),
-            ("Answer: \\boxed{2}; final correction: \\boxed{-1}", "-1", True),
-            ("Answer: \\boxed{\\text{-8}}", "-8", True),
-            ("Answer: \\boxed{34.00}", "34", True),
-            ("Answer: -8.0", "-8", True),
-            ("Answer: 34.5", "34", False),
-            ("Answer: 34.001", "34", False),
+            ("### Final Answer:\n\nAnswer: \\boxed{-8}", "-8", True, "-8"),
+            ("### Final Answer:\n\n\\boxed{-8}", "-8", True, "-8"),
+            ("Answer: \\boxed{2}; final correction: \\boxed{-1}", "-1", True, "-1"),
+            ("Answer: \\boxed{\\text{-8}}", "-8", True, "-8"),
+            ("Answer: \\boxed{34.00}", "34", True, "34"),
+            ("Answer: -8.0", "-8", True, "-8"),
+            ("Answer: -1,234", "-1234", True, "-1234"),
+            ("Answer: \\boxed{-1,234}", "-1234", True, "-1234"),
+            ("Answer: +1,234", "1234", True, "1234"),
+            ("Answer: 1,234.0", "1234", True, "1234"),
+            ("Answer: -1,234.00", "-1234", True, "-1234"),
+            ("Answer: -1234", "-1,234", True, "-1234"),
+            ("Answer: 1234", "1,234.0", True, "1234"),
+            ("Answer: 12345678901234567890", "12345678901234567890", True, "12345678901234567890"),
+            ("Answer: 34.5", "34", False, "34.5"),
+            ("Answer: 34.001", "34", False, "34.001"),
+            ("Answer: 1,234.5", "1234", False, "1234.5"),
+            ("Answer: 1,2", "12", False, "1,2"),
+            ("Answer: -1,2", "-12", False, "-1,2"),
+            ("Answer: 1,23", "123", False, "1,23"),
+            ("Answer: 0,123", "123", False, "0,123"),
         ],
     )
-    def test_default_path_extracts_final_answer_and_compares_integer_values(self, response, label, correct):
+    def test_default_path_extracts_final_answer_and_compares_integer_values(
+        self, response, label, correct, expected_pred
+    ):
         result = math_dapo_utils.compute_score(response, label)
 
         assert result["acc"] is correct
         assert result["score"] == (1.0 if correct else -1.0)
-        if correct:
-            assert result["pred"] == label
+        assert result["pred"] == expected_pred
 
     def test_returns_positive_dict_for_strict_boxed_answer(self):
         response = "reasoning steps... final answer is \\boxed{9}"
