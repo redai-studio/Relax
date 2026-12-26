@@ -20,12 +20,15 @@ Lifecycle when ``auto_select=True`` (and neither ``full_only``, ``verify_every
 from __future__ import annotations
 
 from enum import Enum
+from typing import TYPE_CHECKING
 
 import torch.distributed as dist
 
 from relax.utils.logging_utils import get_logger
 
-from .config import DeltaSyncConfig
+
+if TYPE_CHECKING:
+    from .config import DeltaSyncConfig
 
 
 logger = get_logger(__name__)
