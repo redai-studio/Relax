@@ -883,24 +883,26 @@ def test_muse_glimmer_forward_cp_non_first_pp_stage_and_sp_padding_mask(monkeypa
     assert torch.equal(captured["padding_mask"], torch.tensor([[True, True]]))
 
 
-def test_opensearch_vl_benchmark_muse_atem_helpers():
-    """OpenSearch-VL benchmark helpers normalize Muse tools, ATEM history, and tool responses."""
+def test_opensearch_vl_benchmark_muse_http_runner_multiturn_and_tool_calls():
+    """HTTPRunner.infer handles Muse tools, multi-turn history formats, control tokens, and structured tool_calls."""
     import importlib.util
+    import json
     import sys
     from pathlib import Path
 
     tools_dir = Path(__file__).resolve().parents[3] / "examples" / "opensearch_vl" / "tools"
     sys.path.insert(0, str(tools_dir))
     try:
-        spec = importlib.util.spec_from_file_location("opensearch_vl_benchmark", tools_dir / "benchmark.py")
+        spec = importlib.util.spec_from_file_location("opensearch_vl_benchmark_behav", tools_dir / "benchmark.py")
         bench = importlib.util.module_from_spec(spec)
         assert spec is not None and spec.loader is not None
         spec.loader.exec_module(bench)
+        common_spec = importlib.util.spec_from_file_location("opensearch_vl_common_behav", tools_dir / "common.py")
+        common = importlib.util.module_from_spec(common_spec)
+        assert common_spec is not None and common_spec.loader is not None
+        common_spec.loader.exec_module(common)
     finally:
         sys.path.remove(str(tools_dir))
-
-    MuseGlimmerProcessor = type("MuseGlimmerProcessor", (), {})
-    Qwen3VLProcessor = type("Qwen3VLProcessor", (), {})
 
     sys_prompt = (
         "Answer using images.\n"
@@ -910,42 +912,138 @@ def test_opensearch_vl_benchmark_muse_atem_helpers():
         'Call it as <tool_call>{"name":"crop","arguments":{"image":"img_1"}}</tool_call>.\n'
         "Finish with <response>A</response>."
     )
-    cleaned, tools = bench._muse_extract_system_tools(MuseGlimmerProcessor(), sys_prompt)
-    assert tools is not None and len(tools) == 1 and tools[0]["function"]["name"] == "crop"
-    assert "<tools>" not in cleaned and "<tool_call>" not in cleaned
 
-    # Non-Muse processors are untouched
-    qwen_sys, qwen_tools = bench._muse_extract_system_tools(Qwen3VLProcessor(), sys_prompt)
-    assert qwen_sys == sys_prompt and qwen_tools is None
+    tpl_calls = []
+    api_calls = []
 
-    # Assistant turn with reasoning + commentary + ATEM tool call
-    raw_turn = (
-        "<think>Check the sign.</think>Zooming in."
-        "<|start|>assistant to=crop<|message|><atem:function_calls>\n"
-        '<atem:invoke name="crop">\n'
-        '<atem:parameter name="image">img_1</atem:parameter>\n'
-        '<atem:parameter name="x">10</atem:parameter>\n'
-        "</atem:invoke>\n</atem:function_calls>"
-    )
-    counter = [0]
-    hf_msg, api_msg, pending = bench._muse_parse_assistant_history(raw_turn, counter)
-    assert hf_msg["reasoning_content"] == "Check the sign."
-    assert hf_msg["content"] == "Zooming in."
-    assert hf_msg["tool_calls"][0]["function"]["arguments"] == {"image": "img_1", "x": 10}
-    assert isinstance(api_msg["tool_calls"][0]["function"]["arguments"], str)
-    assert pending == [("call_1", "crop")]
+    class MuseGlimmerProcessor:
+        chat_template = "<|start|>assistant to="
 
-    # Tool response tag stripping (multimodal + single error part)
-    stripped = bench._strip_tool_response_tags(
-        [
-            {"type": "text", "text": "<tool_response>Image cropped."},
-            {"type": "image", "image": "IMG"},
-            {"type": "text", "text": "</tool_response>"},
-        ]
+        def apply_chat_template(self, messages, **kwargs):
+            tpl_calls.append((messages, kwargs))
+            return {"input_ids": SimpleNamespace(shape=(1, 128))}
+
+    def _make_runner(response_message, finish_reason="stop"):
+        runner = bench.HTTPRunner.__new__(bench.HTTPRunner)
+        runner.processor = MuseGlimmerProcessor()
+        runner.chat_template_kwargs = {}
+        runner.model, runner.requests, runner.error, runner.last_response = "muse", [], None, None
+
+        def create(**kwargs):
+            api_calls.append(kwargs)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=response_message, finish_reason=finish_reason)],
+                model="muse",
+                usage=None,
+            )
+
+        runner.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        return runner
+
+    # Multi-turn replay covering:
+    # (1) full ATEM block + commentary + <|eom|>/<|eot|>
+    # (2) shorthand leading to=crop<|message|> + bare <atem:invoke> + <|eom|>
+    # (3) <|start|>assistant to=tool_call<|message|>{...}<|eot|>
+    history = [
+        {"role": "user", "parts": [{"text": "What color is the sign?"}]},
+        {
+            "role": "model",
+            "parts": [
+                {
+                    "text": (
+                        "<think>Inspect left.</think>Zooming in.<|eom|>"
+                        "<|start|>assistant to=crop<|message|><atem:function_calls>\n"
+                        '<atem:invoke name="crop"><atem:parameter name="image">img_1</atem:parameter>'
+                        '<atem:parameter name="x">10</atem:parameter></atem:invoke>\n'
+                        "</atem:function_calls><|eot|>"
+                    )
+                }
+            ],
+        },
+        {"role": "user", "parts": [{"text": "<tool_response>Cropped img_2.</tool_response>"}]},
+        {
+            "role": "model",
+            "parts": [
+                {
+                    "text": (
+                        ' to=crop<|message|><atem:invoke name="crop">'
+                        '<atem:parameter name="image">img_2</atem:parameter></atem:invoke><|eom|>'
+                    )
+                }
+            ],
+        },
+        {"role": "user", "parts": [{"text": "<tool_response>Tool error: out of bounds</tool_response>"}]},
+        {
+            "role": "model",
+            "parts": [
+                {
+                    "text": (
+                        '<|start|>assistant to=tool_call<|message|>{"name":"crop","arguments":{"image":"img_1","x":20}}<|eot|>'
+                    )
+                }
+            ],
+        },
+        {"role": "user", "parts": [{"text": "<tool_response>Cropped img_3.</tool_response>"}]},
+    ]
+
+    # Server using --tool-call-parser muse returns structured tool_calls + finish_reason="tool_calls"
+    structured_resp = SimpleNamespace(
+        content="",
+        reasoning_content="Need one more crop.",
+        tool_calls=[
+            SimpleNamespace(
+                id="call_srv_1",
+                type="function",
+                function=SimpleNamespace(name="crop", arguments='{"image": "img_3", "x": 5}'),
+            )
+        ],
     )
-    assert stripped == [{"type": "text", "text": "Image cropped."}, {"type": "image", "image": "IMG"}]
-    err_stripped = bench._strip_tool_response_tags(
-        [{"type": "text", "text": "<tool_response>Tool error: out of bounds</tool_response>"}]
+    runner = _make_runner(structured_resp, finish_reason="tool_calls")
+    result = runner.infer(history, system_instruction=sys_prompt)
+
+    # Verify extracted tools forwarded to both template and API
+    hf_msgs, tpl_kwargs = tpl_calls[0]
+    api_req = api_calls[0]
+    assert len(tpl_kwargs["tools"]) == 1 and tpl_kwargs["tools"][0]["function"]["name"] == "crop"
+    assert api_req["tools"] == tpl_kwargs["tools"]
+    assert "<tools>" not in api_req["messages"][0]["content"]
+    assert "<tool_call>" not in api_req["messages"][0]["content"]
+
+    # Verify all 3 assistant turns & linked role="tool" replies (no leftover control tokens/headers)
+    api_msgs = api_req["messages"]
+    for turn_idx, expected_content, expected_args, expected_obs in (
+        (2, "Zooming in.", {"image": "img_1", "x": 10}, "Cropped img_2."),
+        (4, "", {"image": "img_2"}, "Tool error: out of bounds"),
+        (6, "", {"image": "img_1", "x": 20}, "Cropped img_3."),
+    ):
+        a_msg, t_msg = api_msgs[turn_idx], api_msgs[turn_idx + 1]
+        hf_a, hf_t = hf_msgs[turn_idx], hf_msgs[turn_idx + 1]
+        assert a_msg["role"] == "assistant" and a_msg["content"] == expected_content
+        assert "<|eom|>" not in a_msg["content"] and "<|eot|>" not in a_msg["content"]
+        assert "to=crop" not in a_msg["content"] and "to=tool_call" not in a_msg["content"]
+        assert json.loads(a_msg["tool_calls"][0]["function"]["arguments"]) == expected_args
+        assert hf_a["tool_calls"][0]["function"]["arguments"] == expected_args
+        call_id = a_msg["tool_calls"][0]["id"]
+        assert t_msg == {
+            "role": "tool",
+            "name": "crop",
+            "tool_call_id": call_id,
+            "content": [{"type": "text", "text": expected_obs}],
+        }
+        assert hf_t["role"] == "tool" and hf_t["tool_call_id"] == call_id and hf_t["name"] == "crop"
+    assert api_msgs[2]["reasoning_content"] == "Inspect left."
+
+    # Verify structured tool_calls response is converted into ATEM text parseable by common.extract_calls
+    out_text = result["candidates"][0]["content"]["parts"][0]["text"]
+    assert out_text.startswith("<think>Need one more crop.</think>")
+    assert common.extract_calls(out_text.rsplit("</think>", 1)[-1]) == [
+        {"name": "crop", "arguments": {"image": "img_3", "x": 5}}
+    ]
+
+    # Empty tool_calls with finish_reason="tool_calls" must still fail as server_finish_error
+    bad_runner = _make_runner(
+        SimpleNamespace(content="", reasoning_content=None, tool_calls=[]), finish_reason="tool_calls"
     )
-    assert err_stripped == [{"type": "text", "text": "Tool error: out of bounds"}]
-    assert bench._strip_tool_response_tags([{"type": "text", "text": "Plain user reply"}]) is None
+    with pytest.raises(ValueError, match="finish_reason"):
+        bad_runner.infer([{"role": "user", "parts": [{"text": "hi"}]}], system_instruction=sys_prompt)
+    assert bad_runner.error == "server_finish_error"
