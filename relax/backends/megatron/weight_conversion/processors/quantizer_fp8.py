@@ -7,6 +7,13 @@ from typing import Any
 
 import torch
 
+from relax.utils.quant_cast.routed_fp8 import (
+    ROUTED_EXPERT_TENSOR,
+    is_routed_blockwise_fp8,
+    is_routed_expert_projection,
+    validate_routed_blockwise_fp8_ignore_list,
+)
+
 
 try:
     from relax.backends.megatron.kernels.fp8_kernel import blockwise_cast_to_fp8_triton
@@ -141,6 +148,10 @@ def resolve_fp8_block_quant_policy(
     blockwise FP8 direct sync is supported on this runtime, else ``None``."""
     if not quantization_config or quantization_config.get("quant_method") != "fp8":
         return None
+    if quantization_config.get("routed_experts_only"):
+        validate_routed_blockwise_fp8_ignore_list(quantization_config)
+        if not is_routed_blockwise_fp8(quantization_config):
+            return None
     if quantization_config.get("fmt", "e4m3") != "e4m3":
         return None
     if quantization_config.get("activation_scheme") != "dynamic":
@@ -158,10 +169,15 @@ def resolve_fp8_block_quant_policy(
     block = [int(weight_block_size[0]), int(weight_block_size[1])]
     receivers = quantization_config.get("_sglang_receivers", ({},))
     probe = type("_Probe", (), {"dtype": torch.bfloat16, "shape": (block[0], block[1])})()
+    probes = (
+        ("mlp.experts.0.weight",)
+        if quantization_config.get("routed_experts_only")
+        else ("dense.weight", "mlp.experts.0.weight")
+    )
     if any(
         _requires_packed_ue8m0(probe_name, probe, block, args, receiver)
         for receiver in receivers
-        for probe_name in ("dense.weight", "mlp.experts.0.weight")
+        for probe_name in probes
     ):
         # Blackwell packed int32 UE8M0 scale layout stays on native fallback.
         return None
@@ -218,6 +234,17 @@ def should_fp8_quantize_param(
     ``(megatron_name, hf_name)``."""
     if not quantization_config or quantization_config.get("quant_method") != "fp8":
         return False
+    if quantization_config.get("routed_experts_only"):
+        module, _, param = megatron_name.replace(".to_wrap.", ".").rpartition(".")
+        if not is_routed_expert_projection(module) or not re.fullmatch(r"weight\d+", param):
+            return False
+        if not is_routed_blockwise_fp8(quantization_config):
+            raise ValueError("Routed experts require E4M3 128x128 blocks with continuous FP32 scales")
+        match = ROUTED_EXPERT_TENSOR.fullmatch(hf_name)
+        if match is None or match[4] != "weight" or ndim != 2 or dtype not in (torch.bfloat16, torch.float32):
+            raise ValueError(f"Expected an unquantized routed expert matrix, got {hf_name} {ndim=} {dtype=}")
+        validate_routed_blockwise_fp8_ignore_list(quantization_config, hf_name)
+        return True
     if not hf_name.endswith(".weight") or hf_name.endswith("_scale"):
         return False
     modules_to_not_convert = quantization_config.get("modules_to_not_convert", None)
@@ -243,8 +270,21 @@ def quantize_params_fp8(args, megatron_name, converted_named_params, quantizatio
         if len(layouts) != 1:
             raise ValueError(f"Rollout receivers require different FP8 scale layouts for {name}")
         pack = layouts.pop()
+        if pack and quantization_config.get("routed_experts_only"):
+            raise ValueError("Routed expert FP8 requires continuous FP32 scales, not packed UE8M0")
         grid = _resolve_online_weight_scale_fmt(args, scale_fmt, weight_block_size, pack_ue8m0=pack)
         return _quantize_param(name, weight, weight_block_size, grid, pack_ue8m0=pack)
+
+    if quantization_config.get("routed_experts_only"):
+        result = []
+        for name, tensor in converted_named_params:
+            if should_fp8_quantize_param(
+                megatron_name, name, quantization_config, ndim=tensor.ndim, dtype=tensor.dtype
+            ):
+                result.extend(quantize(name, tensor))
+            else:
+                result.append((name, tensor))
+        return result
 
     modules_to_not_convert = quantization_config.get("modules_to_not_convert", None)
     if modules_to_not_convert:

@@ -37,7 +37,7 @@ except ImportError:
     # imports working, but fail closed if S3 streaming is requested.
     _SGLANG_LOAD_FORMAT_CHOICES = None
 
-from relax.backends.sglang import model_launch_adapters
+from relax.backends.sglang import model_launch_adapters, should_preload_qwen4_ple
 from relax.backends.sglang.genrm_config import genrm_engine_env_vars, genrm_inherits_rollout_config
 from relax.distributed.checkpoint_service.client.engine import create_client
 from relax.distributed.ray.ray_actor import RayActor
@@ -1082,6 +1082,15 @@ class SGLangEngine(RayActor):
         if self.args.optimize_routing_replay:
             os.environ["RELAX_OPTIMIZE_ROUTING_REPLAY"] = "1"
 
+        if apply_policy_load_plan and self.is_policy_engine and should_preload_qwen4_ple(self.args):
+            if server_args_dict["load_format"] != "dummy":
+                raise ValueError("Qwen4 PLE preloading requires dummy initialization on all policy engines")
+            if os.path.normpath(server_args_dict["model_path"]) != os.path.normpath(self.args.hf_checkpoint):
+                raise ValueError("Qwen4 PLE preloading requires policy model_path to match --hf-checkpoint")
+            server_args_dict["qwen4_preload_ple"] = True
+        else:
+            server_args_dict.pop("qwen4_preload_ple", None)
+
         self._set_memory_history_env()
 
         if Envs.RELAX_OPD_PER_POS_TOKEN_IDS:
@@ -1343,6 +1352,7 @@ class SGLangEngine(RayActor):
             states
             and all("moe_runner_backend" in state for state in states)
             and layout.get("moe_runner_backend") == "auto"
+            and not layout.get("quantization")
             and layout["is_cuda"]
         ):
             # Unquantized CUDA FusedMoE uses the standard Triton layout for auto.

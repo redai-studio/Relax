@@ -18,6 +18,8 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from tests.cpu.utils.test_rollout_quantization import quantization_args as quantization_args
+
 
 @pytest.fixture
 def api():
@@ -534,3 +536,151 @@ def test_hf_loader_passes_original_values_to_optimizer_and_releases_capture(chec
     else:
         optimizer.reload_model_params.assert_not_called()
     assert bridge.unquantized_state_dict is None
+
+
+@pytest.fixture
+def blockwise(monkeypatch, quantization_args):
+    te = pytest.importorskip("transformer_engine.pytorch", exc_type=ImportError)
+    fp8 = pytest.importorskip("megatron.core.fp8_utils", exc_type=ImportError)
+    from transformer_engine.common.recipe import Float8BlockScaling, Format, QParams
+
+    recipe = Float8BlockScaling(fp8_format=Format.E4M3)
+    monkeypatch.setattr(fp8, "get_fp8_recipe", lambda config: recipe)
+    for field in ("fp8_quant_fwd_inp", "fp8_quant_fwd_weight", "fp8_quant_bwd_grad"):
+        setattr(recipe, field, QParams(power_2_scale=False))
+    config = dict(
+        quant_method="fp8", activation_scheme="dynamic", weight_block_size=[128, 128], routed_experts_only=True
+    )
+    args = quantization_args
+    args.fp8 = "e4m3"
+    args.bf16 = True
+    args.fp8_recipe = "blockwise"
+    args.sglang_json_model_override_args = json.dumps({"quantization_config": config})
+    return te, recipe, args
+
+
+@pytest.mark.parametrize(
+    "source, group_override, routed_only",
+    [
+        ("global", None, True),
+        ("checkpoint", None, True),
+        ("group", None, True),
+        ("group_without_gpu_count", None, True),
+        ("plain", None, False),
+        ("global", '{"quantization_config": {"quant_method": "fp8"}}', False),
+        ("global", '{"quantization_config": null}', False),
+    ],
+)
+def test_qwen_blockwise_expert_selection(precision, blockwise, tmp_path, source, group_override, routed_only):
+    from transformer_engine.common.recipe import QParams
+
+    te, recipe, args = blockwise
+    routed = {
+        f"language_model.decoder.layers.{layer}.mlp.experts.linear_fc{fc}" for layer in range(40) for fc in (1, 2)
+    }
+    shared = {f"language_model.decoder.layers.0.mlp.shared_experts.linear_fc{fc}" for fc in (1, 2)}
+    plain = {
+        "language_model.decoder.layers.0.self_attention.linear_qkv",
+        "language_model.decoder.layers.0.self_attention.in_proj",
+        "language_model.decoder.layers.0.self_attention.indexer.wq_b",
+        "language_model.decoder.layers.0.mlp.router",
+        "language_model.decoder.layers.0.attn_hyper_connection",
+        "vision_model.decoder.layers.0.mlp.experts.linear_fc1",
+        "language_model.mtp.layers.0.mlp.experts.linear_fc1",
+        "language_model.output_layer",
+    }
+    modules = {}
+    for name in routed | shared | plain:
+        layer = Mock(spec=te.GroupedLinear if name in routed else te.Linear)
+        layer.finish_init = Mock()
+        layer.named_parameters.return_value = [("weight0", torch.empty(128, 128))]
+        modules[name] = layer
+    model = SimpleNamespace(config=object(), named_modules=modules.items)
+    if source == "checkpoint":
+        (Path(args.hf_checkpoint) / "config.json").write_text(args.sglang_json_model_override_args)
+    if source == "group_without_gpu_count":
+        args.rollout_num_gpus = None
+    if source in {"group", "group_without_gpu_count"}:
+        group_override = args.sglang_json_model_override_args
+    if source != "global":
+        args.sglang_json_model_override_args = None
+    if group_override is not None:
+        group = {"worker_type": "regular", "num_gpus": 2, "overrides": {"json_model_override_args": group_override}}
+        path = tmp_path / "rollout.yaml"
+        path.write_text(json.dumps({"sglang": [{"name": "policy", "engine_groups": [group]}]}))
+        args.sglang_config = str(path)
+    if not routed_only:
+        recipe.fp8_quant_fwd_weight = QParams(power_2_scale=True)
+    expected = routed if routed_only else routed | shared
+    plan = precision.configure_fp8(model, args)
+    assert {name for name, mode in plan.items() if mode == "blockwise"} == expected
+    for name in expected:
+        modules[name].finish_init.assert_called_once_with(None)
+    for name in modules.keys() - expected:
+        assert modules[name].finish_init.call_args.args[0].config["training_recipe"] == {}
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        {"loss_type": "sft", "sft_predict_interval": None},
+        {"debug_train_only": True},
+        {"resource": {"actor": [1, 8]}},
+    ],
+)
+def test_qwen_blockwise_without_rollout(precision, blockwise, mode):
+    te, _, args = blockwise
+    vars(args).update(mode)
+    del args.sglang_hf_checkpoint
+    name = "decoder.layers.0.mlp.shared_experts.linear_fc1"
+    layer = Mock(spec=te.Linear)
+    layer.finish_init = Mock()
+    layer.named_parameters.return_value = []
+    model = SimpleNamespace(config=object(), named_modules=lambda: [(name, layer)])
+    assert precision.configure_fp8(model, args) == {name: "blockwise"}
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ("language_model.mtp.layers.0.mlp.experts.linear_fc1", "language_model.output_layer"),
+        ("language_model.embedding", "vision_model.decoder.layers.0.mlp.experts.linear_fc1"),
+    ],
+)
+def test_qwen_routed_blockwise_stage_without_decoder(precision, blockwise, names):
+    te, _, args = blockwise
+    modules = {name: Mock(spec=te.Linear, finish_init=Mock()) for name in names}
+    model = SimpleNamespace(config=object(), named_modules=modules.items)
+    assert precision.configure_fp8(model, args) == dict.fromkeys(names, "bf16")
+
+
+@pytest.mark.parametrize("ignored", ["layers.0.mlp.experts", "mlp.experts", "layers.0", "up_proj.weight"])
+def test_qwen_routed_blockwise_rejects_ignored_experts(precision, blockwise, ignored):
+    _, _, args = blockwise
+    override = json.loads(args.sglang_json_model_override_args)
+    override["quantization_config"]["modules_to_not_convert"] = ["mlp.gate", "mtp", ignored]
+    args.sglang_json_model_override_args = json.dumps(override)
+    model = SimpleNamespace(config=object(), named_modules=lambda: ())
+    with pytest.raises(ValueError, match="modules_to_not_convert"):
+        precision.configure_fp8(model, args)
+
+
+def test_qwen_routed_blockwise_requires_fp32_scales(precision, blockwise):
+    from transformer_engine.common.recipe import QParams
+
+    _, recipe, args = blockwise
+    model = SimpleNamespace(config=object(), named_modules=lambda: ())
+    recipe.fp8_quant_fwd_weight = QParams(power_2_scale=True)
+    with pytest.raises(ValueError, match="NVTE_FP8_BLOCK_SCALING_FP32_SCALES"):
+        precision.configure_fp8(model, args)
+
+
+def test_qwen_routed_blockwise_rejects_ungrouped_experts(precision, blockwise):
+    te, _, args = blockwise
+    layer = Mock(spec=te.Linear)
+    layer.finish_init = Mock()
+    modules = {"decoder.layers.0.mlp.experts.local_experts.0.linear_fc1": layer}
+    model = SimpleNamespace(config=object(), named_modules=modules.items)
+    with pytest.raises(ValueError, match="routed_experts_only"):
+        precision.configure_fp8(model, args)
+    layer.finish_init.assert_not_called()

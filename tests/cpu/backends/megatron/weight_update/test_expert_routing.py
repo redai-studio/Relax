@@ -28,7 +28,7 @@ ExpertRouter = _ROUTING.ExpertRouter
 TensorSpec = _ROUTING.TensorSpec
 build_transfer_plan = _ROUTING.build_transfer_plan
 validate_server_layout = _ROUTING.validate_server_layout
-validate_bf16_server_layout = _ROUTING.validate_bf16_server_layout
+validate_native_server_layout = _ROUTING.validate_native_server_layout
 
 
 def _name(expert: int, suffix: str = "packed") -> str:
@@ -163,10 +163,38 @@ def test_bf16_receiver_capabilities_reject_unsafe_layouts(override):
         moe_runner_backend="deep_gemm",
         num_shared_experts=0,
     )
-    validate_bf16_server_layout(config, 2, 2, 8)
-    validate_bf16_server_layout(config | {"speculative_algorithm": "EAGLE"}, 2, 2, 8)
+    validate_native_server_layout(config, 2, 2, 8)
+    validate_native_server_layout(config | {"speculative_algorithm": "EAGLE"}, 2, 2, 8)
     with pytest.raises(ValueError):
-        validate_bf16_server_layout(config | override, 2, 2, 8)
+        validate_native_server_layout(config | override, 2, 2, 8)
+
+
+def test_blockwise_fp8_routes_data_and_scales_to_each_local_expert():
+    layout = ExpertLayout(256, 4, (0, 4), 8, blockwise_fp8=True)
+    name = "model.language_model.layers.9.mlp.experts.128.up_proj.weight"
+    weight = TensorSpec(name, (512, 2048), torch.float8_e4m3fn)
+    scale = TensorSpec(name + "_scale_inv", (4, 16), torch.float32)
+    schemas = [[weight, scale]] + [[] for _ in range(7)]
+    size = weight.nbytes + scale.nbytes
+    for rank in range(8):
+        plan = build_transfer_plan(schemas, layout, rank)
+        assert plan.receive_specs[0] == ([weight, scale] if rank in (2, 6) else [])
+        assert plan.total_payload_bytes == 2 * size
+        assert plan.replicated_payload_bytes == 8 * size
+
+    with pytest.raises(ValueError, match="same source bucket"):
+        build_transfer_plan([[weight], [scale], *schemas[2:]], layout, 0)
+    with pytest.raises(ValueError, match="unique owner"):
+        build_transfer_plan([[weight, scale], *schemas[2:], [weight, scale]], layout, 0)
+    for invalid in (
+        [weight],
+        [scale],
+        [weight, TensorSpec(scale.name, (16, 4), torch.float32)],
+        [weight, TensorSpec(scale.name, scale.shape, torch.uint8)],
+        [TensorSpec(name, weight.shape, torch.bfloat16), scale],
+    ):
+        with pytest.raises(ValueError, match="FP8"):
+            build_transfer_plan([invalid] + schemas[1:], layout, 0)
 
 
 def _worker_stage(rank: int, stage: str) -> None:

@@ -16,6 +16,8 @@ from collections.abc import Callable, Sequence
 import torch
 import torch.distributed as dist
 
+from relax.utils.quant_cast.routed_fp8 import is_routed_blockwise_fp8, validate_routed_blockwise_fp8_ignore_list
+
 
 _EXPERT = re.compile(
     r"^(?:language_model\.)?model\.layers\.\d+\.block_sparse_moe\.experts\.(\d+)\.w[123]\.weight_(?:packed|scale)$"
@@ -47,6 +49,7 @@ class ExpertLayout:
     routed_expert_projection: Callable[[str], tuple[int, str] | None] = dataclasses.field(
         default=bf16_expert_projection, repr=False
     )
+    blockwise_fp8: bool = False
 
     def __post_init__(self) -> None:
         if self.ep_size <= 0 or self.num_experts <= 0 or self.num_experts % self.ep_size:
@@ -59,6 +62,8 @@ class ExpertLayout:
         match = _EXPERT.fullmatch(name)
         if match is not None:
             return self.expert_destinations(int(match[1]))
+        if self.blockwise_fp8:
+            name = name.removesuffix("_scale_inv")
         coordinate = self.routed_expert_projection(name)
         if coordinate is None:
             raise ValueError(f"Unsupported routed-expert tensor: {name}")
@@ -71,8 +76,10 @@ class ExpertLayout:
         return tuple(offset + shard for offset in self.engine_offsets)
 
 
-def validate_bf16_server_layout(config: dict, gpu_count: int, ep_size: int, num_experts: int) -> None:
-    """Route through the native HF loader only for verified static BF16 EP."""
+def validate_native_server_layout(
+    config: dict, gpu_count: int, ep_size: int, num_experts: int, quantization_config: dict | None = None
+) -> None:
+    """Check the native HF loader layout for BF16 and blockwise FP8."""
     required = dict(
         tp_size=gpu_count,
         ep_size=ep_size,
@@ -83,14 +90,29 @@ def validate_bf16_server_layout(config: dict, gpu_count: int, ep_size: int, num_
         is_cuda=True,
     )
     if gpu_count != ep_size or any(config.get(key) != value for key, value in required.items()):
-        raise ValueError("BF16 routing requires CUDA, matching experts, TP=EP, PP1 and MoE DP1")
+        raise ValueError("Expert routing requires CUDA, matching experts, TP=EP, PP1 and MoE DP1")
     overrides = json.loads(config.get("json_model_override_args") or "{}")
-    if (
-        not isinstance(overrides, dict)
-        or set(overrides) - {"language_only", "language_model_only"}
-        or any(type(v) is not bool for v in overrides.values())
+    if not isinstance(overrides, dict):
+        raise ValueError("Expected a JSON object for model overrides")
+    if quantization_config:
+        # _sglang_receivers records sender-side runtime probes, not HF model metadata.
+        expected = {k: v for k, v in quantization_config.items() if k != "_sglang_receivers"}
+        if (
+            not is_routed_blockwise_fp8(expected)
+            or config.get("moe_runner_backend") != "triton"
+            or config.get("moe_a2a_backend") != "none"
+            or config.get("quantization") != "fp8"
+            or overrides.pop("quantization_config", None) != expected
+            or config.get("quantization_config") != expected
+        ):
+            raise ValueError("Expert routing requires matching blockwise FP8 metadata and Triton without MoE A2A")
+        validate_routed_blockwise_fp8_ignore_list(expected)
+    elif config.get("quantization") or config.get("quantization_config"):
+        raise ValueError("BF16 routing requires an unquantized receiver")
+    if set(overrides) - {"language_only", "language_model_only"} or any(
+        type(v) is not bool for v in overrides.values()
     ):
-        raise ValueError("BF16 routing cannot verify this model override")
+        raise ValueError("Expert routing cannot verify this model override")
     if (
         config.get("moe_runner_backend") not in ("deep_gemm", "triton", "flashinfer_cutlass")
         or config.get("speculative_algorithm") not in (None, "NEXTN", "EAGLE")
@@ -101,15 +123,13 @@ def validate_bf16_server_layout(config: dict, gpu_count: int, ep_size: int, num_
         or config.get("ep_join_mode")
         or config.get("elastic_ep_backend")
         or config.get("dwdp_size", 1) != 1
-        or config.get("quantization")
-        or config.get("quantization_config")
         or config.get("enable_lora")
         or config.get("enforce_shared_experts_fusion")
         or config.get("kt_weight_path")
         or not config.get("disable_shared_experts_fusion")
         and config.get("num_shared_experts") != 0
     ):
-        raise ValueError("BF16 routing requires an unfused static expert layout and no separate draft/quantization")
+        raise ValueError("Expert routing requires an unfused static expert layout and no separate draft")
 
 
 def validate_server_layout(config: dict, gpu_count: int, ep_size: int, num_experts: int | None = None) -> None:
@@ -160,6 +180,22 @@ class TransferPlan:
     replicated_payload_bytes: int
 
 
+def _validate_fp8_pairs(schema: Sequence[TensorSpec]) -> None:
+    weights = {s.name: s for s in schema if s.name.endswith(".weight")}
+    scales = {s.name.removesuffix("_scale_inv"): s for s in schema if s.name.endswith(".weight_scale_inv")}
+    if weights.keys() != scales.keys() or len(weights) * 2 != len(schema):
+        raise ValueError("Expert routing requires FP8 weight/scale pairs from the same source bucket")
+    for name, weight in weights.items():
+        scale = scales[name]
+        if (
+            weight.dtype != torch.float8_e4m3fn
+            or len(weight.shape) != 2
+            or scale.dtype != torch.float32
+            or scale.shape != tuple((dim + 127) // 128 for dim in weight.shape)
+        ):
+            raise ValueError(f"Invalid blockwise FP8 expert layout for {name}")
+
+
 def build_transfer_plan(schemas: Sequence[Sequence[TensorSpec]], layout: ExpertLayout, rank: int) -> TransferPlan:
     if len(schemas) != layout.world_size or not 0 <= rank < layout.world_size:
         raise ValueError("Expert routing schema/rank does not match process group")
@@ -169,6 +205,8 @@ def build_transfer_plan(schemas: Sequence[Sequence[TensorSpec]], layout: ExpertL
     total_bytes = 0
     destination_bytes = [0] * layout.world_size
     for source, schema in enumerate(schemas):
+        if layout.blockwise_fp8:
+            _validate_fp8_pairs(schema)
         for index, spec in enumerate(schema):
             if spec.name in seen:
                 raise ValueError(f"Expert routing requires a unique owner: {spec.name}")
