@@ -166,3 +166,37 @@ def test_csr_grouped_backward_triton_cuda_masks_inactive_v_nan(monkeypatch: pyte
     assert q.grad is not None and k.grad is not None and v.grad is not None
     assert torch.isfinite(q.grad).all() and torch.isfinite(k.grad).all() and torch.isfinite(v.grad).all()
     assert torch.count_nonzero(k.grad[4:]) == 0 and torch.count_nonzero(v.grad[4:]) == 0
+
+
+@pytest.mark.parametrize("csr_backward", ["0", "1"])
+def test_grouped_replay_preserves_backward(monkeypatch: pytest.MonkeyPatch, csr_backward: str) -> None:
+    from unittest.mock import patch
+
+    from torch.utils.checkpoint import checkpoint
+
+    from relax.models.qwen3_8.qsa_cp import _with_replay
+
+    monkeypatch.setenv("RELAX_QWEN38_QSA_CP", "1")
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CSR_BACKWARD", csr_backward)
+    # Disjoint neighborhoods make the KV gradient accumulation deterministic.
+    indices = torch.arange(512, device="cuda", dtype=torch.int32).view(4, 128)
+    inputs = [
+        torch.randn(*shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        for shape in ((4, 8, 256), (512, 1, 256), (512, 1, 256))
+    ]
+    grad = torch.randn_like(inputs[0])
+
+    def attention(q, k, v):
+        return grouped.attention_bf16(q, k, v, indices, 256**-0.5)
+
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_REPLAY", "0")
+    expected = attention(*inputs)
+    gradients = torch.autograd.grad(expected, inputs, grad)
+
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_REPLAY", "1")
+    with patch.object(grouped._forward, "run", wraps=grouped._forward.run) as launch:
+        actual = checkpoint(_with_replay(attention), *inputs, use_reentrant=True)
+        actual.backward(grad)
+    assert launch.call_count == 1
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(tuple(x.grad for x in inputs), gradients)

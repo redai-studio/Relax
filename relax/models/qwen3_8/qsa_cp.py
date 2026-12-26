@@ -3,8 +3,8 @@
 """Opt-in local-query QSA and invocation-local MCore checkpoint replay.
 
 The replay tape belongs to a CheckpointFunction invocation, never to a layer.
-Only frozen indexer metadata and BlockMasks are retained; K/V stays
-differentiable.
+Grouped QSA can also retain the attention output and log-sum-exp.
+The backward pass still uses the recomputed Q/K/V tensors.
 """
 
 from __future__ import annotations
