@@ -79,10 +79,44 @@ def test_openr1mm_preserves_original_scoring(response: str, label: str, expected
     assert get_openr1mm_rule_based_reward(response, label) == expected
 
 
-def test_openr1mm_verifies_original_text_with_reference_as_gold(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "response,label,expected",
+    [
+        (r"<think>Try \boxed{42}.</think>No answer.", "42", 0.0),
+        (r"Try \boxed{42}.</think><answer>9</answer>", "42", 0.0),
+        ("<think>Try 42", "42", 0.0),
+        ("</think><think><answer>42</answer>", "42", 0.0),
+        (
+            "<think>The angle is 90.</think><answer>B</answer>",
+            "<think>The angle is 90.</think><answer>A</answer>",
+            0.0,
+        ),
+        ("<answer>9</answer>", r"<think>Try \boxed{9}</think><answer>42</answer>", 0.0),
+        ("Try <answer>A</answer></think><answer>B</answer>", "<answer>B</answer>", 1.0),
+        ("<answer>B</answer>", "<think>Try <answer>A</answer></think><answer>B</answer>", 1.0),
+        ("<think>Try 42</think>", "42", 0.0),
+        ("<answer>42</answer>", "<think>Try 42", 0.0),
+        ("Try 42", "<think>Check.</think><answer>42</answer>", 0.0),
+        ("Try <answer>42</answer>", "<think>Check.</think><answer>42</answer>", 0.0),
+        ("<answer>42", "<think>Check.</think><answer>42</answer>", 0.0),
+        ("42", "<think>Check.</think><answer>42</answer>", 1.0),
+        ("42.0", "<think>Check.</think><answer>42</answer>", 0.0),
+        ("<answer>42.0</answer>", "<think>Check.</think><answer>42</answer>", 1.0),
+        ("<answer>9</answer> 42", "<think>Check.</think><answer>42</answer>", 0.0),
+        ("42", "<answer>9</answer> 42", 0.0),
+        ("Try 42</think>Still working on 42", "<think>Check.</think><answer>42</answer>", 0.0),
+        ("<answer>42</answer>", "<think>Check.</think><answer>42</answer>", 1.0),
+        (r"Answer: \boxed{42}", "42", 1.0),
+    ],
+)
+def test_openr1mm_ignores_reasoning(response, label, expected):
+    assert get_openr1mm_rule_based_reward(response, label) == expected
+
+
+def test_openr1mm_verifies_final_answer_with_reference_as_gold(monkeypatch: pytest.MonkeyPatch) -> None:
     import math_verify
 
-    response = "<think>Calculate.</think><answer>36</answer><|im_end|>"
+    response = "<think>Calculate.</think><answer>6*6</answer><|im_end|>"
     label = "<think>Reference reasoning.</think><answer>36</answer>"
     parsed_texts: list[str] = []
     verified_pairs: list[tuple[list[str], list[str]]] = []
@@ -98,8 +132,8 @@ def test_openr1mm_verifies_original_text_with_reference_as_gold(monkeypatch: pyt
     monkeypatch.setattr(math_verify, "parse", parse)
     monkeypatch.setattr(math_verify, "verify", verify)
     assert get_openr1mm_rule_based_reward(response, label) == 1.0
-    assert parsed_texts == [response, label]
-    assert verified_pairs == [([label], [response])]
+    assert parsed_texts == ["6*6", "36"]
+    assert verified_pairs == [(["36"], ["6*6"])]
 
 
 def test_openr1mm_keeps_string_fallback_on_symbolic_failure(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -15,39 +15,56 @@ _ANSWER = re.compile(r"<answer>(.*?)</answer>", re.DOTALL)
 
 
 def get_openr1mm_rule_based_reward(response: str, label: str) -> float:
-    """Preserve the original symbolic verification and XML string fallback."""
-    if response.count("</think>") > 1 or response.count("<answer>") > 1 or response.count("</answer>") > 1:
+    """Check mathematical equivalence, then fall back to string matching."""
+    label_closed, reference = _split_think(label)
+    ground_truth = _extract_answer_tag(reference)
+    if not ground_truth:
         return 0.0
 
+    require_tag = label_closed and "<answer>" in reference
+    response_closed, final = _split_think(response)
+    # With a prefilled <think>, a bare reply may be a truncated draft.
+    # Accept a literal answer, but never search that draft for a number.
+    if require_tag and not response_closed and not final.startswith("<answer>"):
+        return float(final == ground_truth)
+
+    student_answer = _extract_answer_tag(final, required=require_tag)
+    if not student_answer:
+        return 0.0
+    if _symbolic_match(student_answer, ground_truth):
+        return 1.0
+    return float(student_answer == ground_truth)
+
+
+def _split_think(text: str) -> tuple[bool, str]:
+    """Return whether </think> was present and the text after reasoning."""
+    draft, closed, final = text.rpartition("</think>")
+    if "<think>" in final or "</think>" in draft or draft.count("<think>") > 1:
+        return False, ""
+    return bool(closed), final.strip()
+
+
+def _extract_answer_tag(text: str, *, required: bool = False) -> str:
+    opens, closes = text.count("<answer>"), text.count("</answer>")
+    if not required and opens == closes == 0:
+        return text
+    if opens != 1 or closes != 1:
+        return ""
+    match = _ANSWER.search(text)
+    return match.group(1).strip() if match else ""
+
+
+def _symbolic_match(response: str, label: str) -> bool:
     from math_verify import parse, verify
 
-    # -------------------------
-    # 1. symbolic verification
-    # -------------------------
     try:
         answer = parse(response)
         solution = parse(label)
         # math_verify is asymmetric: the reference must be its gold argument.
-        if verify(solution, answer):
-            return 1.0
+        return bool(verify(solution, answer))
     except Exception:
         logger.exception("OpenR1-MM symbolic verification failed")
-
-    # -------------------------
-    # 2. string-based matching
-    # -------------------------
-    try:
-        # extract ground truth
-        sol_match = _ANSWER.search(label)
-        ground_truth = sol_match.group(1).strip() if sol_match else label.strip()
-        # extract model answer
-        content_match = _ANSWER.search(response)
-        student_answer = content_match.group(1).strip() if content_match else response.strip()
-
-        return float(bool(student_answer) and student_answer == ground_truth)
-    except Exception:
-        logger.exception("OpenR1-MM answer matching failed")
-        return 0.0
+        return False
 
 
 def MiniR1Format(response, label):
