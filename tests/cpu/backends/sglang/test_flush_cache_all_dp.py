@@ -11,17 +11,11 @@ import pytest
 from sglang.srt.managers import communicator, tokenizer_control_mixin
 
 
-@pytest.fixture
-def control(monkeypatch):
-    module = tokenizer_control_mixin
-    monkeypatch.setattr(module, "get_parallel", lambda: SimpleNamespace(dp_size=2, num_dp_ranks=2))
-    return module
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("replies", [(True, True), (True, False), (False, True), (False, False)])
-async def test_flush_requires_every_attention_dp_ack(control, replies):
-    module = control
+async def test_flush_requires_every_attention_dp_ack(monkeypatch, replies):
+    module = tokenizer_control_mixin
+    monkeypatch.setattr(module, "get_parallel", lambda: SimpleNamespace(dp_size=2, num_dp_ranks=2))
     manager = module.TokenizerControlMixin()
     request_ready, requests = asyncio.Event(), []
 
