@@ -132,6 +132,8 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
     worker = {"GLOO_SOCKET_IFNAME": "worker0", "HCCL_CONNECT_TIMEOUT": "1800"}
     # Ray entrypoints supply generic defaults. External runtimes supply intentional worker settings.
     runtime_vars = {**worker, "OMP_NUM_THREADS": "24", "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"}
+    if wrapped:
+        runtime_vars["LD_LIBRARY_PATH"] = "/launcher/torch/lib"
     allocator = "expandable_segments:False"
     result = subprocess.run(
         ["bash", script],
