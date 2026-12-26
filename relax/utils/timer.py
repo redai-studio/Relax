@@ -113,8 +113,7 @@ class Timer(metaclass=SingletonMeta):
         }
 
     def end(self, name, keep: bool = True, *, record_as: str | None = None, **kwargs):
-        """
-        - keep: wheather to keep this metric and report to WANDB. if False, only record event without reporting.
+        """- keep: wheather to keep this metric and report to WANDB. if False, only record event without reporting.
         - record_as: optional name for the completed interval in both metrics and the timeline.
         """
         assert name in self.start_time, f"Timer {name} not started."

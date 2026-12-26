@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""
-DeviceDirectBackend - Communication backend using PyTorch distributed (NCCL/GLOO).
+"""DeviceDirectBackend - Communication backend using PyTorch distributed (NCCL/GLOO).
 
 Supports:
 - NCCL: For GPU-to-GPU communication, high efficiency

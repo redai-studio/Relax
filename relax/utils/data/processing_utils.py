@@ -527,8 +527,7 @@ def encode_image_for_rollout_engine(image) -> str:
 
 
 def encode_video_tensor_for_rollout_engine(video: torch.Tensor) -> str:
-    """
-    video: Tensor[T, C, H, W], RGB, uint8
+    """video: Tensor[T, C, H, W], RGB, uint8
     return: base64 encoded mp4
     """
     if video.dtype != torch.uint8:

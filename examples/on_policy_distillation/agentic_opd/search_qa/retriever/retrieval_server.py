@@ -421,8 +421,7 @@ async def start_retrieval_batcher():
 
 @app.post("/retrieve")
 async def retrieve_endpoint(request: QueryRequest):
-    """
-    Endpoint that accepts queries and performs retrieval.
+    """Endpoint that accepts queries and performs retrieval.
     Input format:
     {
       "queries": ["What is Python?", "Tell me about neural networks."],

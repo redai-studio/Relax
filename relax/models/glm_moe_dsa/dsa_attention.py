@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""
-DSAMLASelfAttention: Fused Dynamic Sparse Attention with Multi-Latent Attention.
+"""DSAMLASelfAttention: Fused Dynamic Sparse Attention with Multi-Latent Attention.
 
 Ported from https://github.com/THUDM/slime (slime_plugins/models/glm5/glm5.py).
 
