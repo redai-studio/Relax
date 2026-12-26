@@ -109,6 +109,42 @@ class _ScoreCenteringLogProbs(torch.autograd.Function):
         vocab_start = mpu.get_tensor_model_parallel_rank() * width
         valid_width = min(max(vocab_size - vocab_start, 0), width)
 
+        if logits.is_cuda and topk_k == 0:
+            from .kernels.score_centering_kernel import (
+                fused_score_centering_forward,
+                is_fused_score_centering_supported,
+            )
+
+            if is_fused_score_centering_supported(logits, topk_k):
+                values, entropy, row_indices, m_global, log_z, means, full_coverage = fused_score_centering_forward(
+                    logits,
+                    ids,
+                    spans,
+                    process_group,
+                    vocab_start=vocab_start,
+                    valid_width=valid_width,
+                    vocab_size=vocab_size,
+                    temperature=temperature,
+                    with_entropy=with_entropy,
+                )
+                ctx.use_triton = True
+                ctx.vocab_start = vocab_start
+                ctx.valid_width = valid_width
+                ctx.vocab_size = vocab_size
+                ctx.temperature = temperature
+                ctx.full_coverage = full_coverage
+                ctx.save_for_backward(
+                    logits,
+                    ids,
+                    row_indices,
+                    m_global,
+                    log_z,
+                    means if with_entropy_grad else None,
+                )
+                if entropy is not None and not with_entropy_grad:
+                    ctx.mark_non_differentiable(entropy)
+                return values, entropy, None
+
         values = logits.new_empty(ids.shape, dtype=torch.float32)
         maxima = values.new_empty((rows, 1))
         denominators = torch.empty_like(maxima)
@@ -151,6 +187,7 @@ class _ScoreCenteringLogProbs(torch.autograd.Function):
             denominators[result_rows] = denominator
             del work
 
+        ctx.use_triton = False
         ctx.save_for_backward(logits, ids, maxima, denominators, means)
         ctx.spans = spans
         ctx.chunk_size = chunk_size
@@ -165,6 +202,27 @@ class _ScoreCenteringLogProbs(torch.autograd.Function):
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad_values, grad_entropy, _grad_topk):
+        if ctx.use_triton:
+            from .kernels.score_centering_kernel import fused_score_centering_backward
+
+            logits, ids, row_indices, m_global, log_z, means = ctx.saved_tensors
+            grad_logits = fused_score_centering_backward(
+                logits,
+                ids,
+                row_indices,
+                m_global,
+                log_z,
+                means,
+                grad_values,
+                grad_entropy,
+                vocab_start=ctx.vocab_start,
+                valid_width=ctx.valid_width,
+                vocab_size=ctx.vocab_size,
+                temperature=ctx.temperature,
+                full_coverage=ctx.full_coverage,
+            )
+            return grad_logits, None, None, None, None, None, None, None, None, None
+
         logits, ids, maxima, denominators, means = ctx.saved_tensors
         width = logits.size(-1)
         grad_logits = torch.zeros_like(logits)
