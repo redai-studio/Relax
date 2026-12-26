@@ -572,6 +572,7 @@ class Envs(metaclass=_EnvsMeta):
     SLURM_JOB_HOSTNAMES = EnvProperty("SLURM_JOB_HOSTNAMES", str, None)
     SLURM_NODEID = EnvProperty("SLURM_NODEID", int, None)
     MASTER_ADDR = EnvProperty("MASTER_ADDR", str, "127.0.0.1")
+    USE_LIBUV = EnvProperty("USE_LIBUV", str, "1")
     RAY_JOB_ID = EnvProperty("RAY_JOB_ID", str, None)
     RELAX_LAUNCHER_NAMESPACE = EnvProperty("RELAX_LAUNCHER_NAMESPACE", str, None)
     RELAX_AGENTIC_LAUNCHER_CONCURRENCY = EnvProperty("RELAX_AGENTIC_LAUNCHER_CONCURRENCY", str, None)
