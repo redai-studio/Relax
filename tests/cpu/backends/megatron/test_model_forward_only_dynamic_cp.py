@@ -147,12 +147,14 @@ def test_forward_only_restores_recompute_on_error():
     chunk[0].moe_layer_recompute = True
     chunk[1].recompute_gdn = True
 
-    with pytest.raises(RuntimeError, match="forward failed"):
-        with model._forward_only_mode([chunk], chunk.config, keep_training=True):
-            assert chunk.config.recompute_granularity is chunk[0].config.recompute_granularity is None
-            assert not chunk[0].moe_layer_recompute and not chunk[1].recompute_gdn
-            chunk.eval()
-            raise RuntimeError("forward failed")
+    with (
+        pytest.raises(RuntimeError, match="forward failed"),
+        model._forward_only_mode([chunk], chunk.config, keep_training=True),
+    ):
+        assert chunk.config.recompute_granularity is chunk[0].config.recompute_granularity is None
+        assert not chunk[0].moe_layer_recompute and not chunk[1].recompute_gdn
+        chunk.eval()
+        raise RuntimeError("forward failed")
 
     assert chunk.training
     assert chunk.config.recompute_granularity == "full"

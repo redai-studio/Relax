@@ -125,9 +125,11 @@ def test_qwen4_ple_scale_alone_is_not_a_table(tmp_path):
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {scale: "table.safetensors"}}))
     receiver = empty_module(model.EntryClass)
     receiver.config = SimpleNamespace(split_ngram_parts=1)
-    with get_context().override_server_args(model_path=str(tmp_path), load_format="dummy", qwen4_preload_ple=True):
-        with pytest.raises(ValueError, match="Missing Qwen4 n-gram table"):
-            post_load_weights(receiver)
+    with (
+        get_context().override_server_args(model_path=str(tmp_path), load_format="dummy", qwen4_preload_ple=True),
+        pytest.raises(ValueError, match="Missing Qwen4 n-gram table"),
+    ):
+        post_load_weights(receiver)
 
 
 def test_refit_probe_restricts_fp8_only_for_routed_experts(monkeypatch):
