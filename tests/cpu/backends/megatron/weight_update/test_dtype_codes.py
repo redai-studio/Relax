@@ -16,6 +16,12 @@ from types import ModuleType
 from unittest.mock import MagicMock
 
 import torch
+import triton
+
+
+# Import-only dependency check: the tests do not reference Triton directly, but
+# missing Triton must fail collection instead of silently passing.
+del triton
 
 
 _MEGATRON_MODULES = [
