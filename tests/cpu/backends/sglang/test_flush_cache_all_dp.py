@@ -27,7 +27,7 @@ async def test_flush_requires_every_attention_dp_ack(monkeypatch, replies):
         request_ready.set()
 
     manager._dispatch_to_scheduler = send
-    manager._result_dispatcher = module.TypeBasedDispatcher([])
+    manager._result_dispatcher = tokenizer_control_mixin.TypeBasedDispatcher([])
     manager.auto_create_handle_loop = Mock()
     manager.mm_processor = SimpleNamespace(clear_preprocess_cache=Mock())
     manager.init_communicators()
@@ -38,10 +38,10 @@ async def test_flush_requires_every_attention_dp_ack(monkeypatch, replies):
     try:
         await asyncio.wait_for(request_ready.wait(), 1)
         assert len(requests) == 1 and requests[0].timeout_s == 0.5
-        manager._result_dispatcher(module.FlushCacheReqOutput(success=replies[0], message="rank0"))
+        manager._result_dispatcher(tokenizer_control_mixin.FlushCacheReqOutput(success=replies[0], message="rank0"))
         await asyncio.sleep(0)
         assert not task.done(), "flush returned before the second DP reply"
-        manager._result_dispatcher(module.FlushCacheReqOutput(success=replies[1], message="rank1"))
+        manager._result_dispatcher(tokenizer_control_mixin.FlushCacheReqOutput(success=replies[1], message="rank1"))
         result = await asyncio.wait_for(task, 1)
         assert result.success is all(replies)
         assert manager.mm_processor.clear_preprocess_cache.call_count == int(all(replies))
