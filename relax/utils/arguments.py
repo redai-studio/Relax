@@ -2491,6 +2491,39 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="Replay frozen Qwen visual embeddings through lossless BF16 references.",
             )
             parser.add_argument(
+                "--mm-replay-allow-trainable-projector",
+                action="store_true",
+                default=False,
+                help=(
+                    "Allow pre-projector frozen-ViT caching when --freeze-vision-model is set "
+                    "and --freeze-vision-projection is disabled so projector weights remain trainable."
+                ),
+            )
+            parser.add_argument(
+                "--mm-replay-allow-extended-models",
+                action="store_true",
+                default=False,
+                help=(
+                    "Enable registered Qwen3VL-compatible frozen-vision model profiles beyond "
+                    "qwen4_exp/qwen3_5_moe (e.g. qwen4_moe, qwen3_5, non-DeepStack qwen3_vl)."
+                ),
+            )
+            parser.add_argument(
+                "--mm-replay-preprocess-version",
+                type=str,
+                default="v1",
+                help=(
+                    "Preprocessing version tag included in actor-side pre-projector vision cache keys "
+                    "(used with --mm-replay-allow-trainable-projector)."
+                ),
+            )
+            parser.add_argument(
+                "--mm-replay-max-cache-bytes",
+                type=int,
+                default=2 * 1024 * 1024 * 1024,
+                help="Byte budget for the local lease-safe pre-projector embedding cache.",
+            )
+            parser.add_argument(
                 "--optimize-routing-replay",
                 action="store_true",
                 default=False,
@@ -4653,10 +4686,12 @@ def relax_validate_args(args):
 
     if args.use_rollout_mm_embedding_replay:
         from relax.distributed.replay_manager.core import enable_reference_replay
+        from relax.distributed.replay_manager.mm_cache_policy import uses_rollout_mm_reference_replay
         from relax.distributed.replay_manager.validation import validate_mm_embedding_replay_args
 
-        enable_reference_replay()
         validate_mm_embedding_replay_args(args, is_offline=is_offline)
+        if uses_rollout_mm_reference_replay(args):
+            enable_reference_replay()
 
     if args.use_rollout_indexer_replay:
         unsupported = []

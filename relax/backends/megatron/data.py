@@ -556,8 +556,9 @@ def get_batch(
     if isinstance(data_iterator, DataIterator):
         if getattr(get_args(), "use_rollout_mm_embedding_replay", False):
             from relax.distributed.replay_manager.backend.mm_megatron import bind_mm_replay_batch, uses_native_vision
+            from relax.distributed.replay_manager.mm_cache_policy import uses_rollout_mm_reference_replay
 
-            replay_mm = not uses_native_vision()
+            replay_mm = uses_rollout_mm_reference_replay(get_args()) and not uses_native_vision()
             if replay_mm and "rollout_replay_refs" not in keys:
                 keys = (*keys, "rollout_replay_refs")
         extra_keys = []
@@ -1110,6 +1111,13 @@ def get_batch(
                 multimodal_data["image_grid_thw_cpu"] = grid.tolist()
         batch["multimodal_train_inputs"] = multimodal_data
         batch["multimodal_num_items"] = multimodal_num_items
+        if getattr(get_args(), "use_rollout_mm_embedding_replay", False):
+            from relax.distributed.replay_manager.mm_cache_policy import uses_pre_projector_vision_cache
+
+            if uses_pre_projector_vision_cache(get_args()):
+                from relax.distributed.replay_manager.backend.mm_megatron import bind_pre_projector_host_metadata
+
+                bind_pre_projector_host_metadata(batch, model_chunk)
 
     if replay_mm:
         bind_mm_replay_batch(batch, model_chunk)

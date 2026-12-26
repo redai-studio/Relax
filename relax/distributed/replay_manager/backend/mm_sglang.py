@@ -398,8 +398,31 @@ def model_hidden_size() -> int:
 
     from relax.utils.misc import get_hf_config
 
-    config = get_hf_config(get_server_args().model_path)
-    return getattr(config, "text_config", config).hidden_size
+    server_args = get_server_args()
+    try:
+        config = get_hf_config(server_args.model_path)
+    except ValueError:
+        # SGLang supports native configs (e.g. qwen4_moe) absent from Transformers' registry.
+        # Keep the legacy sglang.srt.utils.hf_transformers_utils fallback while ROCm images
+        # still ship SGLang 0.5.21 (predating the v1 module move); remove once all images upgrade.
+        try:
+            from sglang.srt.hf_transformers.config import get_config as get_sglang_config
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"sglang.srt.hf_transformers", "sglang.srt.hf_transformers.config"}:
+                raise
+            from sglang.srt.utils.hf_transformers_utils import get_config as get_sglang_config
+
+        config = get_sglang_config(
+            server_args.model_path,
+            trust_remote_code=getattr(server_args, "trust_remote_code", True),
+            revision=getattr(server_args, "revision", None),
+        )
+    text_config = (
+        getattr(config, "text_config", None)
+        or getattr(getattr(config, "thinker_config", None), "text_config", None)
+        or config
+    )
+    return text_config.hidden_size
 
 
 def install_capture_patch(manager: Any) -> None:
