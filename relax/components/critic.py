@@ -83,7 +83,7 @@ class Critic(Base):
         try:
             self.train()
         except Exception as exc:
-            error_msg = f"Critic training failed at step {self.step}: {type(exc).__name__}: {str(exc)}"
+            error_msg = f"Critic training failed at step {self.step}: {type(exc).__name__}: {exc!s}"
             self._logger.exception(error_msg)
             try:
                 self.healthy.report_error.remote("critic", error_msg)

@@ -22,8 +22,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 
 if TYPE_CHECKING:
@@ -184,7 +184,7 @@ def test_scale_logits_fn_per_chunk(monkeypatch):
     """A per-token scalar scale_logits_fn is chunk-invariant."""
     head = _FakeHead(H, V)
     cfg = _make_config()
-    sfn = lambda x: 0.5 * x  # noqa: E731
+    sfn = lambda x: 0.5 * x
     _, ref = _run_and_capture(
         _native_process_mtp_loss, head=head, config=cfg, monkeypatch=monkeypatch, scale_logits_fn=sfn
     )

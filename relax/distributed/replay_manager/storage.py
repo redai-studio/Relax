@@ -22,11 +22,12 @@ from threading import RLock, Thread, current_thread
 from typing import TYPE_CHECKING, Any
 
 from .codecs import replay_codec
-from .ref_data import ReplayRef
 
 
 if TYPE_CHECKING:
     import numpy as np
+
+    from .ref_data import ReplayRef
 
 
 _NAMESPACE = "relax-replay"

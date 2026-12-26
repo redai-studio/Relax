@@ -157,7 +157,7 @@ class WebshopServerState:
         if env is not None:
             try:
                 env.close()
-            except Exception:  # noqa: BLE001 - close is best-effort
+            except Exception:
                 pass
         return {"ok": True}
 
@@ -194,14 +194,14 @@ class _Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length else b"{}"
         return json.loads(raw or b"{}")
 
-    def do_GET(self) -> None:  # noqa: N802 - stdlib naming
+    def do_GET(self) -> None:
         if self.path.rstrip("/") == "/health":
             ready = STATE is not None and STATE.ready
             self._send(200 if ready else 503, {"ready": bool(ready)})
         else:
             self._send(404, {"error": "not found"})
 
-    def do_POST(self) -> None:  # noqa: N802 - stdlib naming
+    def do_POST(self) -> None:
         if STATE is None or not STATE.ready:
             self._send(503, {"error": "server not ready"})
             return
@@ -218,7 +218,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(404, {"error": "not found"})
         except KeyError as exc:
             self._send(404, {"error": str(exc)})
-        except Exception as exc:  # noqa: BLE001 - surface env errors to the agent
+        except Exception as exc:
             logger.exception("request %s failed", route)
             self._send(500, {"error": f"{type(exc).__name__}: {exc}"})
 

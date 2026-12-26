@@ -8,8 +8,9 @@ graph; optional inner recomputation bounds the saved HC activations.
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from functools import lru_cache
-from typing import Any, Callable
+from typing import Any
 
 import torch
 import torch.nn.functional as F

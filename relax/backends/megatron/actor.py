@@ -11,7 +11,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from functools import partial
 from threading import Event
-from typing import Any, List
+from typing import Any
 
 import ray
 import torch
@@ -2536,7 +2536,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 sub_batch.update(self.compute_log_prob(data_iterator, num_microbatches, store_prefix=""))
 
     @staticmethod
-    def _split_rollout_batch(rollout_data: RolloutBatch, sample_counts: list[int]) -> List[RolloutBatch]:
+    def _split_rollout_batch(rollout_data: RolloutBatch, sample_counts: list[int]) -> list[RolloutBatch]:
         """Split a merged rollout batch along explicit sample boundaries.
 
         Keys whose value is not a per-sample list are copied into every chunk
@@ -2544,7 +2544,7 @@ class MegatronTrainRayActor(TrainRayActor):
         sub-batch forward loop (one global batch per chunk).
         """
         num_samples = len(rollout_data["tokens"])
-        chunks: List[RolloutBatch] = []
+        chunks: list[RolloutBatch] = []
         start = 0
         for sample_count in sample_counts:
             end = start + sample_count
@@ -3617,7 +3617,7 @@ class MegatronTrainRayActor(TrainRayActor):
             "task_name": task_name,
         }
 
-        mbs: List[tuple] = []
+        mbs: list[tuple] = []
         batch_index = 0
         empty_streak = 0
         while not self.all_consumed(task_name, rollout_id, partition_id=partition_id, streaming=True):
@@ -3928,7 +3928,7 @@ class MegatronTrainRayActor(TrainRayActor):
             # forward_only already restored these responses in their original sample order.
             token_fields -= {"log_probs", "ref_log_probs"}
         fields_to_gather = [
-            key for key, value in output_dict.items() if key in token_fields and isinstance(value, List)
+            key for key, value in output_dict.items() if key in token_fields and isinstance(value, list)
         ]
         if mpu.get_context_parallel_world_size() == 1 or not fields_to_gather:
             return output_dict
@@ -3984,7 +3984,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 return
             output_dict = {
                 key: value.cpu()
-                if not isinstance(value, List)
+                if not isinstance(value, list)
                 else torch.nested.as_nested_tensor([item.cpu() for item in value], layout=torch.jagged)
                 for key, value in output_dict.items()
             }

@@ -221,16 +221,16 @@ def test_actor_probe_reaps_and_cleans_up_on_unexpected_exception():
         patch("torch.cuda.mem_get_info", return_value=(4 * 1024**3, 80 * 1024**3)),
         patch("builtins.open", side_effect=_raising_open),
         patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7"}),
+        pytest.raises(RuntimeError, match="injected collection failure"),
     ):
-        with pytest.raises(RuntimeError, match="injected collection failure"):
-            engine.run_scale_weight_sync_precheck(
-                master_address="10.0.0.1",
-                ports="18000,18001",
-                group_rank=0,
-                run_token="reap",
-                tp_size=2,
-                timeout_secs=10,
-            )
+        engine.run_scale_weight_sync_precheck(
+            master_address="10.0.0.1",
+            ports="18000,18001",
+            group_rank=0,
+            run_token="reap",
+            tp_size=2,
+            timeout_secs=10,
+        )
 
     # every started child is terminated on the failure path
     assert terminate.call_count == len(created) == 2

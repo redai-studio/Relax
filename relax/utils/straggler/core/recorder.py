@@ -23,9 +23,10 @@ import gc
 import threading
 from array import array
 from collections import deque
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from time import perf_counter, time
-from typing import TYPE_CHECKING, Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any
 
 from relax.utils.straggler.core.stats import (
     FIELD_INDEX,

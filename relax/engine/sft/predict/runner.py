@@ -132,7 +132,7 @@ async def handle_predict(rollout, train_step: int) -> dict[str, Any]:
         await rollout.rollout_manager.run_predict.remote(train_step)
         return {"status": "ok", "rollout_id": train_step}
     except Exception as e:
-        error_msg = f"Predict failed for train_step {train_step}: {type(e).__name__}: {str(e)}"
+        error_msg = f"Predict failed for train_step {train_step}: {type(e).__name__}: {e!s}"
         rollout._logger.exception(error_msg)
         rollout.healthy.report_error.remote("rollout", error_msg)
         return {"status": "error", "message": error_msg}

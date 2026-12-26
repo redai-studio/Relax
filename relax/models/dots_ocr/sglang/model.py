@@ -2,7 +2,7 @@
 
 """SGLang external model for dotsocr2."""
 
-from typing import Iterable, Optional
+from collections.abc import Iterable
 
 import torch
 from sglang.srt.layers.logits_processor import LogitsProcessor
@@ -45,7 +45,7 @@ class DotsOCRForCausalLM(nn.Module):
     def __init__(
         self,
         config,
-        quant_config: Optional[QuantizationConfig] = None,
+        quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -99,7 +99,7 @@ class DotsOCRForCausalLM(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         get_embedding: bool = False,
-        pp_proxy_tensors: Optional[PPProxyTensors] = None,
+        pp_proxy_tensors: PPProxyTensors | None = None,
     ):
         hidden_states = general_mm_embed_routine(
             input_ids=input_ids,

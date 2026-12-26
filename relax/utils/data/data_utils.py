@@ -380,6 +380,10 @@ def process_raw_sample(
         apply_chat_template: Whether to apply chat template
         apply_chat_template_kwargs: Additional kwargs for chat template
         use_audio_in_video: Whether to extract audio from video files for multimodal processing
+        multimodal_config: Settings for processing multimodal inputs
+        custom_prompt_func: Optional ``(prompt, data) -> prompt`` hook applied before formatting messages
+        teacher_prompt_key: Field containing the teacher's prompt
+        teacher_multimodal_keys: Mapping of multimodal types to data fields for the teacher
 
     Returns:
         Processed Sample object
@@ -549,6 +553,7 @@ def check_sample_length(
         tokenizer: Tokenizer for encoding
         processor: Processor for multimodal inputs
         max_length: Maximum allowed length
+        apply_chat_template_kwargs: Chat template options merged with per-sample overrides before measuring length
 
     Returns:
         True if sample is valid (not too long), False otherwise
@@ -659,6 +664,7 @@ def filter_long_prompts(
         processor: Processor for multimodal inputs
         max_length: Maximum allowed length
         num_workers: Number of CPU workers for parallel processing. Default 0 (auto-detect).
+        apply_chat_template_kwargs: Chat template options passed to each sample's length check
 
     Returns:
         Filtered list of samples
@@ -888,6 +894,7 @@ def read_file(path: str, *, with_source: bool = False):
 
     Args:
         path: Path to data file (JSONL or Parquet)
+        with_source: Whether to wrap each row in a ``SourceRow`` with its file path and original row ID
 
     Yields:
         Parsed data dictionaries
@@ -946,6 +953,10 @@ class BaseDataset(abc.ABC):
             apply_chat_template: Whether to apply chat template
             apply_chat_template_kwargs: Additional kwargs for chat template
             use_audio_in_video: Whether to extract audio from video files for multimodal processing
+            multimodal_config: Settings for processing multimodal inputs
+            custom_prompt_func: Optional ``(prompt, data) -> prompt`` hook applied before formatting messages
+            teacher_prompt_key: Field containing the teacher's prompt
+            teacher_multimodal_keys: Mapping of multimodal types to data fields for the teacher
         """
         self.tokenizer = tokenizer
         self.processor = processor

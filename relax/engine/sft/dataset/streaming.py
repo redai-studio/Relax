@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from functools import cached_property
 from numbers import Integral
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable
 
 import torch
 
@@ -520,7 +520,7 @@ def apply_oversize_strategy(
     loss_mask: torch.Tensor,
     capacity: int | None,
     strategy: str,
-    custom_fn: Callable[..., Optional[tuple[torch.Tensor, torch.Tensor]]] | None,
+    custom_fn: Callable[..., tuple[torch.Tensor, torch.Tensor] | None] | None,
     idx: int,
     has_multimodal: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -604,7 +604,7 @@ class SFTStreamingDataset:
         prefetch_num_workers: int = 4,
         pad_token_ids: Iterable[int] | None = None,
         oversize_strategy: str = "keep",
-        oversize_custom_fn: Callable[..., Optional[tuple[torch.Tensor, torch.Tensor]]] | None = None,
+        oversize_custom_fn: Callable[..., tuple[torch.Tensor, torch.Tensor] | None] | None = None,
         invalid_multimodal_strategy: str = "error",
         apply_chat_template_kwargs: dict | None = None,
         task_type: str = "causal_lm",
@@ -1643,7 +1643,7 @@ def pack_samples_for_tq(
     sample_weights: list[float] | None = None,
     *,
     force_image_refs_field: bool = False,
-) -> Optional[dict]:
+) -> dict | None:
     if not samples:
         return None
     tokens = [s.tokens for s in samples]
