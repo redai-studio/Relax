@@ -29,7 +29,7 @@ prepare_runtime() (
     ln -sfn "$runtime" "$target/libstdc++.so.6"
 )
 
-mkdir -p "$root/runtime/lib" "$root/src" "$root/dist/qsa"
+mkdir -p "$root/runtime/lib" "$root/src" "$root/dist"
 prepare_runtime "$root/runtime/lib"
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 export LD_LIBRARY_PATH="$root/runtime/lib:${LD_LIBRARY_PATH:-}"
@@ -43,8 +43,8 @@ cd qhc-official
 git checkout --detach c7e1420dac3feae14772eb8cdf32e46d5c43a5d5
 bash build.sh --pkg --soc=ascend910_93 --ops=text_gated_residual,text_gated_residual_grad --vendor_name=qhcofficial -j8
 bash build.sh --torch_extension --ops=text_gated_residual,text_gated_residual_grad --vendor_name=qhcofficial
-bash "build_out/cann-ops-transformer-qhcofficial_linux-${arch}.run" --quiet --install-path="$root/qhc"
-python3 -m pip install --no-index --no-deps build_out/cann_ops_transformer_qhcofficial-1.0.0-py3-none-any.whl
+cp "build_out/cann-ops-transformer-qhcofficial_linux-${arch}.run" \
+    build_out/cann_ops_transformer_qhcofficial-1.0.0-py3-none-any.whl "$root/dist/"
 cd "$root/src"
 git clone https://gitcode.com/cann/ops-transformer.git qsa-patched
 cd qsa-patched
@@ -54,7 +54,4 @@ echo "2af68c10f7e7d1d59c517806624374919954a3040a65c595b2fb485a240497e7  $patch" 
 git apply --check "$patch"
 git apply --index "$patch"
 test "$(git write-tree)" = 65fd24b4752052ec19f8db406f6e46262d9126cf
-bash torch_extension/qwen38_fused_train_ops/build.sh "$root/dist/qsa"
-python3 -m pip install --no-index --no-deps "$root"/dist/qsa/qwen38_fused_train_ops-*.whl
-python3 -m qwen38_fused_train_ops.install --prefix "$root/qsa"
-install -m 0644 "$materials/fused_ops_env.sh" "$root/env.sh"
+bash torch_extension/qwen38_fused_train_ops/build.sh "$root/dist"

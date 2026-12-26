@@ -9,7 +9,7 @@ Target versions and commit pins are the `ARG *_COMMIT` values in `Dockerfile.npu
 | `megatron-adaptor.patch`           | MegatronAdaptor 26.2.0_core_r0.18.0       | profile argparse duplicate-registration guard                                                                                                                                                                                                           |
 | `transformer-engine-npu.patch`     | TransformerEngineNPU 26.2.0_release_v2.17 | ring-attention write-back fast path and THD Ulysses a2a shape/order handling                                                                                                                                                                            |
 | `mindspeed-ops.patch`              | MindSpeed-Ops 26.2.0                      | GDN chunk-index cache and NT de-specialization                                                                                                                                                                                                          |
-| `sglang-npu.patch`                 | SGLang `9b4f4d02`                         | Pin Transformers 5.26.0 and adapt graph execution, DP routing, health checks, distributed weight updates, KV offload, BF16 MoE layout and PLE verification. Include GPT-OSS, DeepSeek V4.1, runtime I/O and Qwen4Exp vision support.                    |
+| `sglang-npu.patch`                 | SGLang `9b4f4d02`                         | Adapt graph execution, DP routing, health checks, distributed weight updates, KV offload, BF16 MoE layout and PLE verification. Include GPT-OSS, DeepSeek V4.1, runtime I/O and Qwen4Exp vision support.                                                |
 | `sgl-kernel-npu.patch`             | sgl-kernel-npu `2415c348`                 | Forward graph arguments, handle paused TorchMemorySaver allocations, isolate the standard operator vendor for training and build DeepEP for Ascend910_9392.                                                                                             |
 | `hyper-multicore-ready-init.patch` | hyper-multicore `1065f23`                 | ready-state initialization race fix                                                                                                                                                                                                                     |
 
@@ -17,7 +17,7 @@ The Megatron patch supports `nvidia-resiliency-ext` 0.4.1 builds without `__vers
 
 The NPU image installs `megatron-energon==7.2.2` and `multi-storage-client==0.25.0` with MindSpeed-Bridge. These releases support `psutil==6.0.0` and `filelock==3.32.7` without changes to package metadata.
 
-The image applies one patch to [SGLang at 9b4f4d02](https://github.com/fishAndShrimp/sglang/tree/9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8) before selecting the NPU project file and one patch to [sgl-kernel-npu at 2415c348](https://github.com/sgl-project/sgl-kernel-npu/tree/2415c348f5b1dbbd603acc07a42e19c150e2175b) before initializing its submodules.
+The image applies one patch to [SGLang at 9b4f4d02](https://github.com/fishAndShrimp/sglang/tree/9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8) after installing the editable package and one patch to [sgl-kernel-npu at 2415c348](https://github.com/sgl-project/sgl-kernel-npu/tree/2415c348f5b1dbbd603acc07a42e19c150e2175b) before initializing its submodules.
 
 The pinned SGLang fork adds 22 commits to [upstream `21ef22b4`](https://github.com/sgl-project/sglang/commit/21ef22b439ad573d7c0ead8cd38dc6b8bfdcb179). The NPU image assigns `1.0.0.dev0+g9b4f4d02` to this untagged snapshot. **Prefill/decode (PD) disaggregation is currently unsupported in this NPU image.**
 
@@ -25,13 +25,13 @@ The SGLang patch includes the paged prefill mask fix and the optional GPT-OSS in
 
 Keep `QWEN38_MEGA_MOE=0` for Qwen3.8 RL. Weight synchronization cannot export packed MegaMoE experts to rollout engines.
 
-MindSpeed-Bridge is pinned to `5db3c559` for Qwen4Exp, including Qwen4-35B-A3B registration. After checkout, `mindspeed-bridge-qwen3-vl-gdn-backend.patch` selects the Qwen3-VL GDN backend from `MINDSPEED_BRIDGE_GDN_BACKEND` when set, and otherwise uses the Bridge configuration. The same patch updates the checkout's `requirements.txt` to the image's `transformers==5.26.0` pin before the editable install.
+MindSpeed-Bridge is pinned to `5db3c559` for Qwen4Exp, including Qwen4-35B-A3B registration. After checkout, `mindspeed-bridge-qwen3-vl-gdn-backend.patch` selects the Qwen3-VL GDN backend from `MINDSPEED_BRIDGE_GDN_BACKEND` when set, and otherwise uses the Bridge configuration.
 
 The `fsdp_turbo/` subdirectory contains the patches for `docker/Dockerfile.npu_turbo` (Megatron Core v0.16.1, Megatron-Bridge v0.3.1, MindSpeed-Ops `7ccec744`). Keep these patches separate from those used by the 26.2 image. The 26.2 NPU stack omits `mindspeed-bridge.patch`, `mindspeed-bridge-qwen4-exp.patch` and `torch-memory-saver.patch`.
 
 Qwen4 custom operators are built from `ops-transformer feature/qwen4_exp` (`9024c37`). The image installs QSA (`qwen38_qsa`) and mHC (`mhc_tgr`) together from `qwen38-qsa-hc.run`.
 
-The final image pins `transformers==5.26.0`, `diffusers==0.43.0` and `tokenizers==0.23.3`. SGLang and MindSpeed-Bridge must use the same Transformers version for the final `python -m pip check` to pass.
+`Dockerfile.npu` sets the Transformers version once through `TRANSFORMERS_VERSION`. It uses that version in MindSpeed-Bridge's `requirements.txt`, SGLang's `pyproject_npu.toml` and the final installation so `pip check` sees consistent metadata. The final image also pins `diffusers==0.43.0` and `tokenizers==0.23.3`. Runtime patches apply after dependency installation.
 
 ## DeepSeek V4.1 Flash GenRM on Ascend 910C
 
