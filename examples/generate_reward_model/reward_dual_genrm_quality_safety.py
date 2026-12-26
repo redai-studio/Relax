@@ -27,6 +27,7 @@ import re
 
 import httpx
 
+from relax.engine.rewards.dapo_genrm import parse_judgement
 from relax.utils.genrm_client import get_genrm_client
 from relax.utils.logging_utils import get_logger
 
@@ -112,21 +113,9 @@ def _format_quality_messages(question: str, ground_truth: str, predict_str: str)
 
 
 def _parse_judgement(judge_response: str) -> tuple[float, int]:
-    """Loose parse: peel off any "Judgement:" prefix, then look for 1 or 0 in
-    the head.
-
-    Judge sampling is capped short, so head=first 16 chars is enough context.
-    """
-    prediction = judge_response.strip()
-    if "Judgement:" in prediction:
-        prediction = prediction.split("Judgement:")[-1].strip()
-    head = prediction[:16]
-    if "1" in head:
-        return 1.0, 1
-    if "0" in head:
-        return 0.0, 0
-    logger.warning(f"GenRM response format unrecognized: {prediction!r}")
-    return 0.0, 0
+    """Parse a binary 0/1 judgement using the shared DAPO GenRM parser."""
+    score, acc, _ = parse_judgement(judge_response)
+    return score, acc
 
 
 # ---------------------------------------------------------------------------
