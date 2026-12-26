@@ -639,7 +639,8 @@ def get_log_probs_and_entropy(
         non_loss_data: Unused; kept for API compatibility.
         max_seq_lens: Padded row widths used to locate samples in BSHD output.
         padded_total_lengths: Physical lengths of padded THD documents used to locate zigzag CP shards.
-        cp_output_is_zigzag: Skip redistribution when the model already emits zigzag CP shards.
+        cp_output_is_zigzag: Treat the output as zigzag CP shards and skip allgather-CP redistribution
+            even when allgather CP is enabled.
         dynamic_cp_size: Size of the CP group selected for this microbatch.
         dynamic_cp_rank: Rank within that group used to identify local response rows.
         lm_head_forward: If set, ``logits`` is actually hidden_states; we defer
