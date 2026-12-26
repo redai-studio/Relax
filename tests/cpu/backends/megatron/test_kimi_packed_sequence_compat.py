@@ -2,19 +2,10 @@
 
 """Check Kimi's packed embedding call against the pinned Bridge helper."""
 
-from importlib import metadata
 from types import SimpleNamespace
 
 import pytest
 import torch
-from packaging.version import Version
-
-
-try:
-    _sglang_version = metadata.version("sglang")
-except metadata.PackageNotFoundError:
-    pytest.skip("SGLang is not installed", allow_module_level=True)
-pytestmark = pytest.mark.skipif(Version(_sglang_version) < Version("0.5.21"), reason="CUDA 13 SGLang 0.5.21 image")
 
 
 @pytest.mark.parametrize("tp,cp,rank", [(2, 2, 1)])
