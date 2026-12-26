@@ -161,6 +161,7 @@ RUN git config --global --add url.https://gitcode.com/cann/.insteadOf git@atomgi
     git clone https://github.com/sgl-project/sgl-kernel-npu /root/sgl-kernel-npu && \
     cd /root/sgl-kernel-npu && \
     git checkout --detach "${SGL_KERNEL_NPU_COMMIT}" && \
+    git submodule update --init --recursive && \
     git fetch --depth 2 origin "${SGL_QWEN_OPS_COMMIT}" && \
     git diff --diff-filter=A "${SGL_QWEN_OPS_COMMIT}^!" -- python/sgl_kernel_npu/sgl_kernel_npu | git apply && \
     git apply --check /root/Relax/docker/npu_patch/fsdp_turbo/sgl-kernel-npu.patch && \
