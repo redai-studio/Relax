@@ -14,7 +14,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from relax.core import controller as controller_mod
 from relax.core import service as service_mod
+from relax.distributed.ray import rollout as ray_rollout
 from relax.distributed.replay_manager import (
     ReplayConfig,
     ReplayManager,
@@ -23,18 +25,29 @@ from relax.distributed.replay_manager import (
 )
 from relax.distributed.replay_manager.core import ReplayInventory
 from relax.distributed.replay_manager.storage import TQReplayStorage
+from relax.entrypoints import train as train_mod
 from relax.utils.agentic_obs.run_hooks import RunRecorder
-from tests.cpu.core.controller_test_utils import (
-    load_controller_with_stubbed_dependencies,
-    load_train_with_stubbed_dependencies,
-)
 
 
 ROOT = Path(__file__).resolve().parents[3]
+_TRAIN_GLOBAL_STATE = (
+    "_ctrl",
+    "_shutdown_done",
+    "_training_completed",
+    "_kernel_cache_heartbeat",
+    "_fault_runtime",
+    "_run_recorder",
+    "_unhandled_exit_code",
+)
 
 
-def _train_module(monkeypatch=None):
-    train_mod = load_train_with_stubbed_dependencies("_test_startup_train")
+@pytest.fixture(autouse=True)
+def _isolate_train_globals(monkeypatch):
+    for attr in _TRAIN_GLOBAL_STATE:
+        monkeypatch.setattr(train_mod, attr, getattr(train_mod, attr))
+
+
+def _train_module(monkeypatch):
     overrides = {
         "configure_training_replay": Mock(),
         "signal": Mock(SIGTERM=signal.SIGTERM, SIGINT=signal.SIGINT, Signals=signal.Signals),
@@ -49,10 +62,7 @@ def _train_module(monkeypatch=None):
         "maybe_pin_baseline_to_stable": Mock(),
     }
     for attr, value in overrides.items():
-        if monkeypatch is not None:
-            monkeypatch.setattr(train_mod, attr, value)
-        else:
-            setattr(train_mod, attr, value)
+        monkeypatch.setattr(train_mod, attr, value)
     return train_mod
 
 
@@ -365,13 +375,17 @@ def test_train_base_exception_records_outcome_without_replacing_error(tmp_path, 
 def test_train_sigterm_flushes_run_outcome_before_hard_exit(tmp_path):
     script = f"""
 import os
-import runpy
 import signal
 import sys
 sys.path.insert(0, {str(ROOT)!r})
 from types import SimpleNamespace
+from unittest.mock import Mock
+from relax.entrypoints import train as train_mod
 from relax.utils.agentic_obs.run_hooks import RunRecorder
-train_mod = runpy.run_path({str(Path(__file__).resolve())!r})["_train_module"]()
+train_mod.logger = Mock()
+train_mod.ray = Mock()
+train_mod.serve = Mock()
+train_mod.tracing = SimpleNamespace(initialize_run=Mock(), flush=Mock())
 recorder = RunRecorder(SimpleNamespace(dump_agentic_obs={str(tmp_path)!r}, agentic_obs_run_id="run_test", dump_agentic_obs_media=False, n_samples_per_prompt=1, advantage_estimator="grpo"))
 recorder.start()
 recorder.set_phase("training")
@@ -391,13 +405,17 @@ os.kill(os.getpid(), signal.SIGTERM)
 @pytest.mark.parametrize("exit_code", [0, 1, 143])
 def test_train_shutdown_deadline_exits_blocked_process(tmp_path, hang_at, exit_code):
     script = f"""
-import runpy
 import sys
 import threading
 sys.path.insert(0, {str(ROOT)!r})
 from types import SimpleNamespace
+from unittest.mock import Mock
+from relax.entrypoints import train as train_mod
 from relax.utils.agentic_obs.run_hooks import RunRecorder
-train_mod = runpy.run_path({str(Path(__file__).resolve())!r})["_train_module"]()
+train_mod.logger = Mock()
+train_mod.ray = Mock()
+train_mod.serve = Mock()
+train_mod.tracing = SimpleNamespace(initialize_run=Mock(), flush=Mock())
 recorder = RunRecorder(SimpleNamespace(dump_agentic_obs={str(tmp_path)!r}, agentic_obs_run_id="run_test", dump_agentic_obs_media=False, n_samples_per_prompt=1, advantage_estimator="grpo"))
 recorder.start()
 recorder.record_outcome("completed" if {exit_code} == 0 else "failed")
@@ -426,7 +444,6 @@ class _RecordingRemovePG:
 
 
 def _service_phase(monkeypatch, fully_async, *, phase_name="DEPLOY", serve_dict=None, remove_pg=None):
-    controller_mod = load_controller_with_stubbed_dependencies("_test_startup_controller")
     fake_serve = Mock()
     monkeypatch.setattr(controller_mod, "serve", fake_serve)
     monkeypatch.setattr(controller_mod, "logger", Mock())
@@ -650,11 +667,8 @@ def test_train_failure_shutdown_uses_short_watchdog_budget(monkeypatch):
 
 @pytest.mark.parametrize("mode", ["missing_config", "text_sft", "i2i", "i2i_stop_failure"])
 def test_controller_partial_startup_cleans_teacher_and_routers(monkeypatch, mode):
-    controller_mod = load_controller_with_stubbed_dependencies("_test_startup_controller")
     stop_routers = Mock(return_value=1)
-    monkeypatch.setitem(
-        sys.modules, "relax.distributed.ray.rollout", SimpleNamespace(stop_launched_routers=stop_routers)
-    )
+    monkeypatch.setattr(ray_rollout, "stop_launched_routers", stop_routers)
     stop_teacher = Mock()
     monkeypatch.setattr(controller_mod, "run", asyncio.run)
     monkeypatch.setattr(controller_mod, "logger", Mock())
@@ -717,11 +731,8 @@ def test_tracking_finishes_only_after_confirmed_training_completion(monkeypatch,
 
 @pytest.mark.parametrize("manager_fails", [False, True])
 def test_controller_shutdown_cleans_routers_in_both_processes(monkeypatch, manager_fails):
-    controller_mod = load_controller_with_stubbed_dependencies("_test_startup_controller")
     stop_routers = Mock(return_value=1)
-    monkeypatch.setitem(
-        sys.modules, "relax.distributed.ray.rollout", SimpleNamespace(stop_launched_routers=stop_routers)
-    )
+    monkeypatch.setattr(ray_rollout, "stop_launched_routers", stop_routers)
     dispose_ref = object()
     dispose_remote = Mock(return_value=dispose_ref)
     manager = SimpleNamespace(dispose=SimpleNamespace(remote=dispose_remote))

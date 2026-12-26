@@ -3,7 +3,6 @@
 
 import asyncio
 import logging
-import sys
 import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -12,11 +11,27 @@ import pytest
 
 from relax.components.background_loop import BackgroundLoopRunner
 from relax.components.recovery import RecoveryGate
+from relax.core import controller as controller_mod
+from relax.core import registry as registry_mod
 from relax.distributed.replay_manager import ReplayConfig, ReplayManager
-from tests.cpu.core.controller_test_utils import (
-    load_controller_with_stubbed_dependencies,
-    load_train_with_stubbed_dependencies,
+from relax.entrypoints import train as train_mod
+
+
+_TRAIN_GLOBAL_STATE = (
+    "_ctrl",
+    "_shutdown_done",
+    "_training_completed",
+    "_kernel_cache_heartbeat",
+    "_fault_runtime",
+    "_run_recorder",
+    "_unhandled_exit_code",
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_train_globals(monkeypatch):
+    for attr in _TRAIN_GLOBAL_STATE:
+        monkeypatch.setattr(train_mod, attr, getattr(train_mod, attr))
 
 
 def actor_fixture(monkeypatch, health=True, fail=True, report_fail=False):
@@ -159,7 +174,6 @@ async def test_advantages_reports_worker_failure_before_recovery(monkeypatch, fa
 
 
 def controller_fixture(monkeypatch):
-    controller_mod = load_controller_with_stubbed_dependencies("_test_recovery_controller")
     monkeypatch.setattr(controller_mod, "run", asyncio.run)
     ctrl = object.__new__(controller_mod.Controller)
     ctrl._fault_events = None
@@ -294,26 +308,25 @@ def test_successful_recovery_allows_later_independent_recovery(monkeypatch):
 
 
 def test_reinitialization_preserves_recovery_synchronization(monkeypatch):
-    module = load_controller_with_stubbed_dependencies("_test_recovery_reinit_controller")
     isolated_replay = ReplayManager(config=ReplayConfig())
     monkeypatch.setattr("relax.distributed.replay_manager.replay_data_manager", isolated_replay)
-    if hasattr(module, "replay_data_manager"):
-        monkeypatch.setattr(module, "replay_data_manager", isolated_replay)
+    if hasattr(controller_mod, "replay_data_manager"):
+        monkeypatch.setattr(controller_mod, "replay_data_manager", isolated_replay)
     health = Mock()
-    monkeypatch.setattr(module, "HealthManager", Mock(return_value=health))
-    monkeypatch.setattr(module, "require_control_plane_resource", Mock())
-    monkeypatch.setattr(module, "with_control_plane_affinity", lambda config, options: options)
-    monkeypatch.setattr(module, "resolve_sft_num_rollout", Mock(return_value=None))
-    monkeypatch.setattr(module, "create_dcs_deployment", Mock(return_value=(None, None)))
-    monkeypatch.setattr(module.Controller, "_initialize_data_system", Mock())
-    monkeypatch.setattr(module.Controller, "register_all_serve", Mock())
+    monkeypatch.setattr(controller_mod, "HealthManager", Mock(return_value=health))
+    monkeypatch.setattr(controller_mod, "require_control_plane_resource", Mock())
+    monkeypatch.setattr(controller_mod, "with_control_plane_affinity", lambda config, options: options)
+    monkeypatch.setattr(controller_mod, "resolve_sft_num_rollout", Mock(return_value=None))
+    monkeypatch.setattr(controller_mod, "create_dcs_deployment", Mock(return_value=(None, None)))
+    monkeypatch.setattr(controller_mod.Controller, "_initialize_data_system", Mock())
+    monkeypatch.setattr(controller_mod.Controller, "register_all_serve", Mock())
     config = SimpleNamespace(
         use_health_check=True,
         use_agentic_rollout=False,
         debug_train_only=False,
         megatron_to_hf_mode="raw",
     )
-    ctrl = module.Controller(config)
+    ctrl = controller_mod.Controller(config)
     event, lock, consumed = ctrl._restart_done_event, ctrl._restart_lock, ctrl._restart_consumed_event
     ctrl._restarting = True
     error = RuntimeError("saved error")
@@ -329,7 +342,6 @@ def test_reinitialization_preserves_recovery_synchronization(monkeypatch):
 @pytest.mark.parametrize("fails,expected", [(False, 0), (True, 1)])
 def test_entrypoint_exits_nonzero_for_training_failure(monkeypatch, fails, expected):
     monkeypatch.delenv("RELAX_KERNEL_CACHE_DIR", raising=False)
-    train_mod = load_train_with_stubbed_dependencies("_test_recovery_train")
 
     def shutdown(*, exit_code):
         raise SystemExit(exit_code)
@@ -362,7 +374,6 @@ def test_entrypoint_exits_nonzero_for_training_failure(monkeypatch, fails, expec
 
 @pytest.mark.parametrize("native_ref", [False, True])
 def test_cancel_uses_the_matching_ray_api(monkeypatch, native_ref):
-    controller_mod = load_controller_with_stubbed_dependencies("_test_recovery_controller")
     fake_ray = SimpleNamespace(cancel=Mock(), ObjectRef=type("ObjectRef", (), {}))
     monkeypatch.setattr(controller_mod, "ray", fake_ray)
     ctrl = object.__new__(controller_mod.Controller)
@@ -410,11 +421,7 @@ def test_early_recovery_failure_signals_and_cancels(monkeypatch, failure):
     monkeypatch.setattr(controller_mod, "resolve_sft_algo_key", lambda config: "sft")
     monkeypatch.setattr(controller_mod, "ALGOS", {"sft": {"actor": object}})
     monkeypatch.setattr(controller_mod, "register_extra_roles", lambda config, algo: None)
-    monkeypatch.setitem(
-        sys.modules,
-        "relax.core.registry",
-        SimpleNamespace(resolve_algorithm=lambda config: {"actor": object}),
-    )
+    monkeypatch.setattr(registry_mod, "resolve_algorithm", lambda config: {"actor": object})
     ctrl._health_manager.increment_restart_count = Mock(side_effect=ValueError("counter failed"))
     ctrl.restart_serve("missing" if failure == "unknown_role" else "actor")
     assert ctrl._restart_done_event.is_set()
@@ -452,11 +459,7 @@ def test_recovery_dispatch_signals_only_after_work_finishes(role, global_restart
     monkeypatch.setattr(controller_mod, "resolve_sft_algo_key", lambda config: "sft")
     monkeypatch.setattr(controller_mod, "ALGOS", {"sft": {role: object}})
     monkeypatch.setattr(controller_mod, "register_extra_roles", lambda config, algo: None)
-    monkeypatch.setitem(
-        sys.modules,
-        "relax.core.registry",
-        SimpleNamespace(resolve_algorithm=lambda config: {role: object}),
-    )
+    monkeypatch.setattr(registry_mod, "resolve_algorithm", lambda config: {role: object})
 
     def unexpected_exit(code):
         raise AssertionError(f"unexpected drain timeout: {code}")
@@ -482,26 +485,25 @@ def test_recovery_dispatch_signals_only_after_work_finishes(role, global_restart
 
 
 def test_real_controller_initialization_wires_health_callback_and_preserves_restart_events(monkeypatch):
-    module = load_controller_with_stubbed_dependencies("_test_recovery_controller_contract")
     isolated_replay = ReplayManager(config=ReplayConfig())
     monkeypatch.setattr("relax.distributed.replay_manager.replay_data_manager", isolated_replay)
-    if hasattr(module, "replay_data_manager"):
-        monkeypatch.setattr(module, "replay_data_manager", isolated_replay)
+    if hasattr(controller_mod, "replay_data_manager"):
+        monkeypatch.setattr(controller_mod, "replay_data_manager", isolated_replay)
     health = Mock()
-    monkeypatch.setattr(module, "HealthManager", Mock(return_value=health))
-    monkeypatch.setattr(module, "require_control_plane_resource", Mock())
-    monkeypatch.setattr(module, "with_control_plane_affinity", lambda config, options: options)
-    monkeypatch.setattr(module, "resolve_sft_num_rollout", Mock(return_value=None))
-    monkeypatch.setattr(module, "create_dcs_deployment", Mock(return_value=(None, None)))
-    monkeypatch.setattr(module.Controller, "_initialize_data_system", Mock())
-    monkeypatch.setattr(module.Controller, "register_all_serve", Mock())
+    monkeypatch.setattr(controller_mod, "HealthManager", Mock(return_value=health))
+    monkeypatch.setattr(controller_mod, "require_control_plane_resource", Mock())
+    monkeypatch.setattr(controller_mod, "with_control_plane_affinity", lambda config, options: options)
+    monkeypatch.setattr(controller_mod, "resolve_sft_num_rollout", Mock(return_value=None))
+    monkeypatch.setattr(controller_mod, "create_dcs_deployment", Mock(return_value=(None, None)))
+    monkeypatch.setattr(controller_mod.Controller, "_initialize_data_system", Mock())
+    monkeypatch.setattr(controller_mod.Controller, "register_all_serve", Mock())
     config = SimpleNamespace(
         use_health_check=True,
         use_agentic_rollout=False,
         debug_train_only=False,
         megatron_to_hf_mode="raw",
     )
-    controller = module.Controller(config)
+    controller = controller_mod.Controller(config)
     health.start.assert_called_once_with(
         on_unhealthy=controller._on_service_unhealthy, on_fatal=controller._on_service_fatal
     )
