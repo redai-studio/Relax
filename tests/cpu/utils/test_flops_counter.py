@@ -36,6 +36,7 @@ class Config:
         ("NVIDIA L40S", 362.05e12),
         ("NVIDIA H20", 148e12),
         ("Ascend910B3", 354e12),
+        ("Ascend950", 531e12),
     ],
 )
 def test_get_device_peak_flops_known_gpus(device_name, expected_raw_flops):
