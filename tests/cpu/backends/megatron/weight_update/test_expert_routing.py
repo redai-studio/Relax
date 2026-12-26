@@ -194,7 +194,7 @@ def test_blockwise_fp8_routes_data_and_scales_to_each_local_expert():
         [TensorSpec(name, weight.shape, torch.bfloat16), scale],
     ):
         with pytest.raises(ValueError, match="FP8"):
-            build_transfer_plan([invalid] + schemas[1:], layout, 0)
+            build_transfer_plan([invalid, *schemas[1:]], layout, 0)
 
 
 def _worker_stage(rank: int, stage: str) -> None:
