@@ -14,24 +14,32 @@ from pathlib import Path
 
 import pytest
 import torch
+from megatron.bridge.peft import lora
+from megatron.bridge.peft.lora_layers import LoRALinear
+from megatron.bridge.peft.lora_merge import LoRAMerge
+from megatron.core import parallel_state
+from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
+from megatron.core.transformer import hyper_connection as hc
+from megatron.core.transformer import per_layer_embedding as ple
+from megatron.core.transformer.transformer_config import TransformerConfig
+
+from relax.models.common.chunked_grad_coalesce import _allreduce_non_tensor_model_parallel_grads
+from relax.models.common.lora import finalize_lora_models, resolve_lora_targets
+from relax.models.qwen3_8.lora import HC_TARGETS, PLE_TARGETS
+from relax.utils.distributed_utils import init_gloo_group
+from relax.utils.training.lora_grad_sync import inherit_lora_tp_grad_sync
 
 
 dist = torch.distributed
 
 
 def _runtime() -> tuple[type, type, type]:
-    import megatron.bridge.peft.lora as lora
-    import megatron.core.transformer.hyper_connection as hc
-    import megatron.core.transformer.per_layer_embedding as ple
-
     if not hasattr(hc, "GatedResidualHyperConnection") or not hasattr(ple, "PerLayerEmbedding"):
         pytest.skip("Requires the Qwen3.8 HC/PLE model implementation")
     return lora.LoRA, hc.GatedResidualHyperConnection, ple.PerLayerEmbedding
 
 
 def _model(tp_size: int, with_ple: bool, cp_size: int = 1) -> torch.nn.Module:
-    from megatron.core.transformer.transformer_config import TransformerConfig
-
     _, hc, ple = _runtime()
     config = TransformerConfig(
         num_layers=1,
@@ -69,10 +77,6 @@ def _model(tp_size: int, with_ple: bool, cp_size: int = 1) -> torch.nn.Module:
 
 
 def _inject(model: torch.nn.Module, dropout: float = 0.0, targets: list[str] | None = None) -> Namespace:
-    from relax.models.common.lora import resolve_lora_targets
-    from relax.models.qwen3_8.lora import HC_TARGETS, PLE_TARGETS
-    from relax.utils.training.lora_grad_sync import inherit_lora_tp_grad_sync
-
     lora, _, _ = _runtime()
     if targets is None:
         targets = list(HC_TARGETS) + (list(PLE_TARGETS) if hasattr(model, "ple") else [])
@@ -107,9 +111,6 @@ def _loss(output: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
 
 
 def _single_rank_contract(dropout: float) -> None:
-    from megatron.bridge.peft.lora_layers import LoRALinear
-    from megatron.bridge.peft.lora_merge import LoRAMerge
-
     model = _model(1, with_ple=True)
     hidden = torch.randn(16, 1, 16)
     weights = torch.arange(1, 17, dtype=torch.float32).view(16, 1, 1) / 16
@@ -185,12 +186,6 @@ def _single_rank_contract(dropout: float) -> None:
 
 
 def _tp_contract(rank: int) -> None:
-    from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
-
-    from relax.models.common.chunked_grad_coalesce import _allreduce_non_tensor_model_parallel_grads
-    from relax.models.common.lora import finalize_lora_models
-    from relax.utils.distributed_utils import init_gloo_group
-
     model = _model(2, with_ple=False)
     args = _inject(model)
     model.ddp_config = DistributedDataParallelConfig()
@@ -232,8 +227,6 @@ def _tp_contract(rank: int) -> None:
 
 
 def _worker(rank: int, rendezvous: str) -> None:
-    from megatron.core import parallel_state
-
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=120))
     try:

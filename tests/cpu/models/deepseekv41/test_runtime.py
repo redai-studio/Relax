@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+import torch.utils.checkpoint
 from megatron.core.transformer.transformer_layer import HyperConnectionTransformerLayer
 
 from relax.models.deepseekv41.model import V41TransformerLayer
@@ -204,8 +205,6 @@ def _fake_layer_forward(self, hidden_states, *args, **kwargs):
 
 @pytest.mark.parametrize("qkv_format", ["bshd", "thd"])
 def test_model_layer_recompute_restores_state_after_another_microbatch(model_config, monkeypatch, qkv_format) -> None:
-    import torch.utils.checkpoint
-
     monkeypatch.setattr(HyperConnectionTransformerLayer, "__init__", _fake_layer_init)
     monkeypatch.setattr(HyperConnectionTransformerLayer, "forward", _fake_layer_forward)
     model_config.recompute_granularity = "full"

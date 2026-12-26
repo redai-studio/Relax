@@ -15,7 +15,10 @@ import pytest
 import torch
 import transformers
 from megatron.bridge.models.conversion.auto_bridge import AutoBridge
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
+from relax.models import load_training_hf_config
+from relax.models.deepseekv41 import configuration
 from relax.models.deepseekv41.bridge import DeepSeekV41Bridge
 from relax.models.deepseekv41.configuration import (
     DeepSeekV41Config,
@@ -125,11 +128,6 @@ def bridge(checkpoint_config: dict[str, Any]) -> DeepSeekV41Bridge:
 def test_training_registration_restores_rollout_override_without_rebinding_config(
     monkeypatch: pytest.MonkeyPatch, checkpoint_config: dict[str, Any], tmp_path: Path
 ) -> None:
-    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
-
-    from relax.models import load_training_hf_config
-    from relax.models.deepseekv41 import configuration
-
     class RolloutOnlyConfig(transformers.PretrainedConfig):
         model_type = "deepseek_v41"
 
