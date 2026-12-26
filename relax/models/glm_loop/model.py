@@ -1,0 +1,138 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+"""GLM-5.4 BF16 on Megatron's split DSA/FFN stack, PP=CP=1."""
+
+from copy import copy
+from typing import Any
+
+import torch
+from megatron.bridge.models.glm5next.glm53flash_bridge import GLM53FlashModel
+from megatron.bridge.models.glm_moe_dsa.glm5_hybrid import GLMHybridStack
+from megatron.core import tensor_parallel
+from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention, dsa_layout
+from megatron.core.transformer.experimental_attention_variant.ops.tilelang_dsa import (
+    run_fused_absorbed_sparse_attention,
+)
+from megatron.core.utils import WrappedTensor
+from torch import Tensor, nn
+
+from .loop import mrope_axes, packed_positions, run_loop, two_bank_indices
+
+
+class PackedRotaryEmbedding(nn.Module):
+    """Provide a per-token frequency table to both absorbed MLA and the indexer."""
+
+    def get_rotary_seq_len(self, inference_context, decoder, hidden_states, config, packed_seq_params) -> Tensor:
+        return packed_seq_params.glm_freqs
+
+    def forward(self, freqs: Tensor, *, packed_seq: bool) -> Tensor:
+        return freqs
+
+
+class LoopAttention(DSAttention):
+    def forward(self, query: Tensor, key: Tensor, *, packed_seq_params: Any, **kwargs: Any) -> Tensor:
+        packed = packed_seq_params
+        if packed.prefix_kv is None:
+            packed.first_kv = key
+            return super().forward(query, key, packed_seq_params=packed, **kwargs)
+
+        # A shared layer reads its group's indices but always its own first-pass KV.
+        topk = self._get_index_share_topk_holder(packed)[self.source_layer]
+        indices = two_bank_indices(topk, packed.glm_starts, packed.glm_window)
+        query, _ = dsa_layout.ensure_sbhd(query, "query")
+        banks, _ = dsa_layout.ensure_sbhd(torch.cat((packed.prefix_kv, key)), "key")
+        latent = run_fused_absorbed_sparse_attention(
+            query, banks, indices, self.softmax_scale, self.config.kv_lora_rank
+        )
+        if latent is None:
+            raise RuntimeError("GLM-5.4 requires TileLang absorbed sparse attention for the second pass")
+        out = torch.einsum("sbhc,hdc->sbhd", latent, kwargs["up_v_weight"]).flatten(2)
+        return out.squeeze(1) if kwargs["x"].ndim == 2 else out
+
+
+class LoopStack(GLMHybridStack):
+    def __init__(self, config: Any, *args: Any, **kwargs: Any) -> None:
+        super().__init__(config, *args, **kwargs)
+        self.loop_gates = nn.ModuleList(nn.Linear(config.hidden_size, 1, dtype=config.params_dtype) for _ in range(2))
+        for parameter in self.loop_gates.parameters():
+            parameter.sequence_parallel = config.sequence_parallel
+        for layer in self.layers[::2]:
+            attention = layer.self_attention
+            attention.rotary_pos_emb = PackedRotaryEmbedding()
+            if attention.core_attention.indexer is not None:
+                attention.core_attention.indexer.rotary_pos_emb = PackedRotaryEmbedding()
+
+    def forward(
+        self,
+        hidden_states: Tensor,
+        attention_mask: Tensor | None,
+        *,
+        packed_seq_params: Any,
+        padding_mask: Tensor | None = None,
+        **kwargs: Any,
+    ) -> Tensor:
+        if isinstance(hidden_states, WrappedTensor):
+            hidden_states = hidden_states.unwrap()
+        start = self.config.loop_prelude_layers
+        end = start + self.config.loop_layers
+        packed = copy(packed_seq_params)
+        # The holder belongs to this microbatch, including its checkpoint replays.
+        packed._dsa_index_share_topk_holder = {}
+
+        def block(index: int, hidden: Tensor, prefix: Tensor | None = None) -> Tensor | tuple[Tensor, Tensor]:
+            def forward_block(x: Tensor, kv: Tensor | None) -> Tensor | tuple[Tensor, Tensor]:
+                state = copy(packed)
+                state.prefix_kv = kv
+                for offset in (0, 1):
+                    x, _ = self.layers[2 * index + offset](
+                        hidden_states=x,
+                        attention_mask=attention_mask,
+                        packed_seq_params=state,
+                        padding_mask=padding_mask,
+                    )
+                if start <= index < end and kv is None:
+                    return x, state.first_kv
+                return x
+
+            if self.config.recompute_granularity == "full" and self.training:
+                return tensor_parallel.checkpoint(forward_block, False, hidden, prefix)
+            return forward_block(hidden, prefix)
+
+        for index in range(start):
+            hidden_states = block(index, hidden_states)
+        hidden_states = run_loop(hidden_states, self.loop_gates, range(start, end), block)
+        for index in range(end, len(self.layers) // 2):
+            hidden_states = block(index, hidden_states)
+        return self.final_norm(hidden_states)
+
+
+class GlmLoopModel(GLM53FlashModel):
+    def __init__(self, config: Any, **kwargs: Any) -> None:
+        super().__init__(config, **kwargs)
+        self.register_buffer("axes", torch.tensor(mrope_axes(config.mrope_section)), persistent=False)
+
+    def forward(
+        self,
+        input_ids: Tensor,
+        *args: Any,
+        packed_seq_params: Any,
+        image_grid_thw: Tensor | None = None,
+        **kwargs: Any,
+    ) -> Tensor:
+        packed = copy(packed_seq_params)
+        cu = packed.cu_seqlens_q_padded
+        if cu is None:
+            cu = packed.cu_seqlens_q
+        rows = torch.arange(input_ids.numel(), device=input_ids.device, dtype=torch.int32)
+        # Indexer KL has its own backward path, independent of the SFT label mask.
+        packed.real_token_mask_q = rows < (0 if packed.is_dummy else packed.num_valid_tokens)
+        packed.glm_starts = cu[torch.bucketize(rows, cu[1:], right=True).clamp_max(cu.numel() - 2)]
+        packed.glm_window = self.config.loop_swa_window
+        positions = packed_positions(
+            input_ids, packed.glm_starts, image_grid_thw, self.config.image_token_id, self.config.spatial_merge_size
+        )
+        dims = torch.arange(self.axes.numel(), device=rows.device, dtype=torch.float32)
+        inv_freq = 1.0 / (self.config.rotary_base ** (dims / self.axes.numel()))
+        freqs = positions.index_select(1, self.axes).float() * inv_freq
+        packed.glm_freqs = torch.cat((freqs, freqs), dim=-1)[:, None, None, :]
+        return super().forward(input_ids, *args, packed_seq_params=packed, image_grid_thw=image_grid_thw, **kwargs)

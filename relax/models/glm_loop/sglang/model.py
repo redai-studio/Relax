@@ -1,0 +1,242 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+"""GLM-5.4 BF16 rollout on SGLang's eager TP path."""
+
+from typing import Any
+
+import torch
+from fast_hadamard_transform import hadamard_transform
+from sglang.srt.layers.attention import vision_utils
+from sglang.srt.layers.layer_boundary import get_attn_tp_context
+from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.layers.linear import ColumnParallelLinear, RowParallelLinear
+from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_context import get_req_to_token_pool, get_token_to_kv_pool
+from sglang.srt.models.deepseek_v2 import DeepseekV2MLP, DeepseekV2MoE
+from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration, Glm5NextVisionModel
+from sglang.srt.multimodal.processors.glm4v import Glm4vImageProcessor
+from sglang.srt.runtime_context import get_mm, get_parallel
+from sglang.srt.utils.common import LazyValue, add_prefix
+from torch import Tensor, nn
+
+from relax.models.glm_loop.config import GlmLoopConfig, GlmLoopTextConfig
+from relax.models.glm_loop.loop import mrope_axes, run_loop
+from relax.models.glm_loop.sglang.attention import attend, rotate, select_prefix
+
+
+class Indexer(nn.Module):
+    def __init__(self, config: GlmLoopTextConfig) -> None:
+        super().__init__()
+        self.heads = config.index_n_heads
+        self.dim = config.index_head_dim
+        self.wq_b = nn.Linear(config.q_lora_rank, self.heads * self.dim, bias=False)
+        self.wk = nn.Linear(config.hidden_size, self.dim, bias=False)
+        self.k_norm = nn.LayerNorm(self.dim, eps=1e-6, dtype=torch.float32)
+        self.weights_proj = nn.Linear(config.hidden_size, self.heads, bias=False, dtype=torch.float32)
+
+    def forward(self, x: Tensor, q: Tensor, rope: tuple[Tensor, Tensor]) -> tuple[Tensor, Tensor, Tensor]:
+        def project(t: Tensor) -> Tensor:
+            rot, tail = t.split((rope[0].size(-1) * 2, self.dim - rope[0].size(-1) * 2), dim=-1)
+            return hadamard_transform(torch.cat((rotate(rot, *rope), tail), dim=-1), scale=self.dim**-0.5)
+
+        query = project(self.wq_b(q).view(-1, self.heads, self.dim))
+        key = project(self.k_norm(self.wk(x).float()).to(x.dtype)[:, None, :])
+        return query, key.squeeze(1), self.weights_proj(x.float())
+
+
+class LoopAttention(nn.Module):
+    def __init__(self, c: GlmLoopTextConfig, layer_id: int) -> None:
+        super().__init__()
+        self.layer_id = layer_id
+        self.config = c
+        self.qk_nope_head_dim = c.qk_nope_head_dim
+        self.v_head_dim = c.v_head_dim
+        self.q_a_proj = nn.Linear(c.hidden_size, c.q_lora_rank, bias=False)
+        self.q_a_layernorm = RMSNorm(c.q_lora_rank, eps=c.rms_norm_eps)
+        self.q_b_proj = ColumnParallelLinear(c.q_lora_rank, c.num_attention_heads * c.qk_head_dim, bias=False)
+        self.kv_a_proj_with_mqa = nn.Linear(c.hidden_size, c.kv_lora_rank + c.qk_rope_head_dim, bias=False)
+        self.kv_a_layernorm = RMSNorm(c.kv_lora_rank, eps=c.rms_norm_eps)
+        self.kv_b_proj = ColumnParallelLinear(
+            c.kv_lora_rank, c.num_attention_heads * (c.qk_nope_head_dim + c.v_head_dim), bias=False
+        )
+        # Refreshed by Glm5Next's post_load_weights, including after a bucketed RL update.
+        self.w_kc = self.w_vc = None
+        self.o_proj = RowParallelLinear(c.num_attention_heads * c.v_head_dim, c.hidden_size, bias=False)
+        self.indexer = Indexer(c) if c.indexer_types[layer_id] == "full" else None
+
+    def forward(
+        self,
+        x: Tensor,
+        batch: ForwardBatch,
+        rope: tuple[Tensor, Tensor],
+        requests: list[tuple[slice, Tensor, Tensor]],
+        selected: list[Tensor],
+        recurrent: bool,
+    ) -> tuple[Tensor, list[Tensor]]:
+        c = self.config
+        low = self.q_a_layernorm(self.q_a_proj(x))
+        q = self.q_b_proj(low)[0].view(x.size(0), -1, c.qk_head_dim)
+        main, rot = q.split((c.qk_nope_head_dim, c.qk_rope_head_dim), dim=-1)
+        query = torch.cat((torch.bmm(main.transpose(0, 1), self.w_kc), rotate(rot, *rope).transpose(0, 1)), dim=-1)
+        latent, rot = self.kv_a_proj_with_mqa(x).split((c.kv_lora_rank, c.qk_rope_head_dim), dim=-1)
+        kv = torch.cat((self.kv_a_layernorm(latent), rotate(rot[:, None, :], *rope).squeeze(1)), dim=-1)
+
+        # Each SGLang MHA slot has two independent BF16 buffers. Store one compressed
+        # MLA bank per buffer, with the first pass's index key after its latent.
+        first, second = get_token_to_kv_pool().get_kv_buffer(self.layer_id)
+        first, second = first.flatten(1), second.flatten(1)
+        width = kv.size(-1)
+        slots = batch.out_cache_loc
+        if recurrent:
+            second[slots, :width] = kv
+        else:
+            first[slots, :width] = kv
+            if self.indexer is not None:
+                iq, ik, weights = self.indexer(x, low, rope)
+                first[slots, width : width + c.index_head_dim] = ik
+                selected = [
+                    select_prefix(
+                        iq[rows], first[ids, width : width + c.index_head_dim], weights[rows], causal, c.index_topk
+                    )
+                    for rows, ids, causal in requests
+                ]
+
+        outputs = []
+        for (rows, ids, _), mask in zip(requests, selected, strict=True):
+            q = query[:, rows]
+            recent = second[ids[1 - c.loop_swa_window - q.size(1) :], :width] if recurrent else None
+            outputs.append(
+                attend(q, first[ids, :width], mask, recent, c.loop_swa_window, c.kv_lora_rank, c.qk_head_dim**-0.5)
+            )
+        output = torch.bmm(torch.cat(outputs, dim=1), self.w_vc).transpose(0, 1).flatten(1)
+        return self.o_proj(output)[0], selected
+
+
+class LoopLayer(nn.Module):
+    def __init__(self, c: GlmLoopTextConfig, layer_id: int, prefix: str) -> None:
+        super().__init__()
+        self.input_layernorm = RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
+        self.self_attn = LoopAttention(c, layer_id)
+        self.post_attention_layernorm = RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
+        if c.mlp_layer_types[layer_id] == "sparse":
+            self.mlp = DeepseekV2MoE(c, layer_id, prefix=prefix)
+        else:
+            self.mlp = DeepseekV2MLP(c.hidden_size, c.intermediate_size, c.hidden_act, prefix=prefix)
+
+
+class LoopModel(nn.Module):
+    def __init__(self, c: GlmLoopTextConfig, gates: tuple[nn.Linear, nn.Linear], prefix: str) -> None:
+        super().__init__()
+        self.gates = gates
+        self.start_layer, self.end_layer = 0, c.num_hidden_layers
+        self.start = c.loop_prelude_layers
+        self.end = self.start + c.loop_layers
+        self.embed_tokens = VocabParallelEmbedding(c.vocab_size, c.hidden_size)
+        self.layers = nn.ModuleList(LoopLayer(c, i, f"{prefix}.layers.{i}.mlp") for i in range(self.end_layer))
+        self.norm = RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
+        axes = mrope_axes(c.rope_parameters["mrope_section"])
+        self.register_buffer("axes", torch.tensor(axes), persistent=False)
+        dims = torch.arange(len(axes), dtype=torch.float32)
+        self.register_buffer(
+            "inv_freq", 1.0 / (c.rope_parameters["rope_theta"] ** (dims / len(axes))), persistent=False
+        )
+
+    def get_input_embeddings(self) -> nn.Module:
+        return self.embed_tokens
+
+    def forward(
+        self,
+        input_ids: Tensor,
+        positions: Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: Tensor | None = None,
+        **kwargs: Any,
+    ) -> Tensor:
+        hidden = self.embed_tokens(input_ids) if input_embeds is None else input_embeds
+        freqs = positions.T.index_select(1, self.axes).float()[:, None, :] * self.inv_freq
+        rope = freqs.cos(), freqs.sin()
+        lengths = forward_batch.seq_lens_cpu
+        counts = forward_batch.extend_seq_lens_cpu or [1] * len(lengths)
+        slots = get_req_to_token_pool().req_to_token[forward_batch.req_pool_indices, : int(lengths.max())]
+        requests = []
+        offset = 0
+        for row, count, length in zip(slots, counts, lengths, strict=True):
+            n = int(length)
+            causal = torch.ones((count, n), device=hidden.device, dtype=torch.bool).tril_(n - count)
+            requests.append((slice(offset, offset + count), row[:n], causal))
+            offset += count
+
+        selected = []
+
+        def block(i: int, x: Tensor, prefix: list[Tensor] | None = None) -> Tensor | tuple[Tensor, list[Tensor]]:
+            nonlocal selected
+            layer = self.layers[i]
+            attn, selected = layer.self_attn(
+                layer.input_layernorm(x),
+                forward_batch,
+                rope,
+                requests,
+                selected if prefix is None else prefix,
+                prefix is not None,
+            )
+            x = x + attn
+            x = x + layer.mlp(layer.post_attention_layernorm(x))
+            if self.start <= i < self.end and prefix is None:
+                return x, selected
+            return x
+
+        for i in range(self.start):
+            hidden = block(i, hidden)
+        hidden = run_loop(hidden, self.gates, range(self.start, self.end), block)
+        for i in range(self.end, self.end_layer):
+            hidden = block(i, hidden)
+        return self.norm(hidden)
+
+
+class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration):
+    """Reuse GLM vision, embedding replacement, logits, and incremental HF weight loading."""
+
+    def __init__(self, config: GlmLoopConfig, quant_config: Any = None, prefix: str = "") -> None:
+        nn.Module.__init__(self)
+        self.pp_group = get_parallel().pp_group
+        self.tp_size = get_parallel().tp_size
+        self.mm_config = config
+        self.config = c = config.text_config
+        self.quant_config = quant_config
+        if quant_config is not None or self.pp_group.world_size != 1 or c.loop_cycles != 2:
+            raise ValueError("GLM-5.4 rollouts require unquantized weights, PP=1 and two cycles")
+        self.encoder_only = self.language_only = self.capture_aux_hidden_states = False
+        self.is_mrope_enabled = True
+        self.fuse_qkv_a_proj = False
+        self.determine_num_fused_shared_experts()
+        get_attn_tp_context().init_context(c.q_lora_rank, False, False)
+        self.loop_region_gate_1_0 = nn.Linear(c.hidden_size, 1)
+        self.loop_region_gate_1_1 = nn.Linear(c.hidden_size, 1)
+        self.model = LoopModel(c, (self.loop_region_gate_1_0, self.loop_region_gate_1_1), add_prefix("model", prefix))
+        self._routed_experts_weights_of_layer = LazyValue(
+            lambda: {
+                i: l.mlp.get_moe_weights() for i, l in enumerate(self.model.layers) if isinstance(l.mlp, DeepseekV2MoE)
+            }
+        )
+        self.lm_head = ParallelLMHead(c.vocab_size, c.hidden_size)
+        self.logits_processor = LogitsProcessor(c)
+        self.use_data_parallel = get_mm().mm_enable_dp_encoder
+        vision_utils.update_vit_attn_dummy_heads_config(config)
+        config.vision_config.swiglu_limit = float("inf")
+        self.visual = Glm5NextVisionModel(
+            config.vision_config, prefix=add_prefix("visual", prefix), use_data_parallel=self.use_data_parallel
+        )
+        # SGLang's GLM vision stack uses a fixed 1e-6 for these three norms.
+        eps = config.vision_config.rms_norm_eps
+        for block in self.visual.blocks:
+            block.attn.q_norm.variance_epsilon = block.attn.k_norm.variance_epsilon = eps
+        self.visual.merger.post_projection_norm.variance_epsilon = eps
+
+
+class GlmLoopProcessor(Glm4vImageProcessor):
+    models = [GlmLoopForConditionalGeneration]
+
+
+EntryClass = GlmLoopForConditionalGeneration
