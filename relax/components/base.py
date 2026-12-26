@@ -21,7 +21,7 @@ except ImportError:
         pass
 
 
-from typing import Any, Optional
+from typing import Any
 
 from pydantic import BaseModel
 
@@ -64,7 +64,7 @@ class ServiceStatus(BaseModel):
     state: ServiceState
     step: int
     healthy: bool
-    error_message: Optional[str] = None
+    error_message: str | None = None
     metrics: dict[str, Any] = {}
 
 

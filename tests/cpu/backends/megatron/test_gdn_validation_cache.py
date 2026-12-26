@@ -3,16 +3,15 @@
 """Validation memoization must not hide changed boundaries or validation
 errors."""
 
-import ast
-import sys
-import types
-from pathlib import Path
-
 import pytest
 import torch
 
 
 def _install(monkeypatch):
+    from megatron.core.ssm import gated_delta_net
+
+    from relax.backends.megatron.model import _patch_gdn_cu_seqlens_validation
+
     calls = []
 
     class GDN:
@@ -23,31 +22,24 @@ def _install(monkeypatch):
                 raise ValueError("invalid boundaries")
             return cu
 
-    module = types.ModuleType("megatron.core.ssm.gated_delta_net")
-    module.GatedDeltaNet = GDN
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-    path = Path(__file__).resolve().parents[4] / "relax/backends/megatron/model.py"
-    node = next(
-        n
-        for n in ast.parse(path.read_text()).body
-        if isinstance(n, ast.FunctionDef) and n.name == "_patch_gdn_cu_seqlens_validation"
-    )
-    scope = {}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
-    scope[node.name]()
-    scope[node.name]()  # installation is idempotent
+    monkeypatch.setattr(gated_delta_net, "GatedDeltaNet", GDN)
+    _patch_gdn_cu_seqlens_validation()
+    installed = GDN._resolve_cu_seqlens
+    _patch_gdn_cu_seqlens_validation()
+    assert GDN._resolve_cu_seqlens is installed
     return GDN(), calls
 
 
 def test_reuses_only_same_unchanged_boundaries_and_geometry(monkeypatch):
     gdn, calls = _install(monkeypatch)
     cu = torch.tensor([0, 4])
-    for _ in range(3):
-        assert gdn._resolve_cu_seqlens(None, cu, 4, "q") is cu
+    for name in ("q", "kv", "q"):
+        assert gdn._resolve_cu_seqlens(None, cu, 4, name) is cu
     assert len(calls) == 1
-    gdn._resolve_cu_seqlens(None, cu.clone(), 4, "kv")
-    gdn._resolve_cu_seqlens(None, cu, 4, "kv", cp_size=2)
-    assert len(calls) == 3
+    cu = cu.clone()
+    assert gdn._resolve_cu_seqlens(None, cu, 4, "q") is cu
+    assert gdn._resolve_cu_seqlens(None, cu, 4, "q", cp_size=2) is cu
+    assert calls == [(4, 1), (4, 1), (4, 2)]
     cu[-1] = 3
     with pytest.raises(ValueError):
         gdn._resolve_cu_seqlens(None, cu, 4, "q", cp_size=2)

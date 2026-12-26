@@ -9,7 +9,8 @@ algorithm. Score centering additionally consumes generation-time candidates
 through its explicit optional context.
 """
 
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 import torch
 

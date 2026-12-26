@@ -1108,7 +1108,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 try:
                     summary = _summarize_chrome_trace(trace_path)
                     logger.info(f"[fsdp_turbo] NPU kernel top summary (rollout={rollout_id} mb={mb_idx}):\n{summary}")
-                except Exception as e:  # noqa: BLE001 - summary is best-effort
+                except Exception as e:  # summary is best-effort
                     logger.warning(f"[fsdp_turbo] kernel summary unavailable: {e}")
                 try:
                     import gzip
@@ -1118,7 +1118,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                         shutil.copyfileobj(f_in, f_out)
                     os.remove(trace_path)
                     trace_path += ".gz"
-                except Exception as e:  # noqa: BLE001 - compression is best-effort
+                except Exception as e:  # compression is best-effort
                     logger.warning(f"[fsdp_turbo] trace gzip failed, kept raw json: {e}")
                 logger.info(f"[fsdp_turbo] NPU op-level profile exported to {trace_path}")
             if log_micro_metrics and profile_is_primary:

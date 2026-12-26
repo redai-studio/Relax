@@ -31,8 +31,9 @@ import threading
 import time
 from bisect import bisect_right
 from collections import OrderedDict
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from typing import Any, BinaryIO, Callable, Iterable, Iterator
+from typing import Any, BinaryIO
 from weakref import ref
 
 import numpy as np
@@ -102,6 +103,9 @@ class StreamingReader:
 
         Args:
             path: Path to the data file (JSONL or Parquet)
+            pre_make_index: Whether to rebuild JSONL line offsets and cache them when Ray is initialized
+            line_offsets_cache: Mapping from dataset paths to Ray object references for JSONL line offsets
+            with_source: Whether to wrap each row in a ``SourceRow`` with its file path and original row ID
         """
         self.path, self.row_slice = parse_generalized_path(path)
         self._pre_make_index = pre_make_index
@@ -400,8 +404,7 @@ class CompositeStreamingReader:
             for (original_pos, external_idx, _), (_, data) in zip(entries, fetched, strict=True):
                 results[original_pos] = (external_idx, data)
 
-        for result in results:
-            yield result
+        yield from results
 
 
 class SampleBuffer:
@@ -1051,6 +1054,11 @@ class StreamingDataset(BaseDataset):
                 prefetch buffer for I/O-bound media decoding.  Set to 1 to
                 serialise decoding (avoids FFmpeg thread-safety issues).
             multimodal_config: MultimodalConfig for multimodal processing
+            custom_prompt_func: Optional ``(prompt, data) -> prompt`` hook applied before formatting messages
+            teacher_prompt_key: Field containing the teacher's prompt
+            teacher_multimodal_keys: Mapping of multimodal types to data fields for the teacher
+            record_source: Whether to record the source file and original row ID for each sample
+            source_split: Default split for recorded samples whose row metadata omits ``split``
         """
         # Initialize base class
         super().__init__(

@@ -7,13 +7,13 @@ from __future__ import annotations
 import json
 import os
 import re
-import socket
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any
 
 import httpx
@@ -51,13 +51,6 @@ class EngineEndpoint:
     @property
     def signature(self) -> tuple[str, str, int]:
         return (self.actor_id, self.base_url, self.tp_size)
-
-
-def _find_free_port(host: str) -> int:
-    family = socket.AF_INET6 if ":" in host else socket.AF_INET
-    with closing(socket.socket(family, socket.SOCK_STREAM)) as sock:
-        sock.bind((host, 0))
-        return int(sock.getsockname()[1])
 
 
 def _normalize_cumem(val: str | None) -> str:
@@ -466,7 +459,7 @@ class ShardDeltaExporter:
         current_sigs, rejected_sigs = set(sig), set()
 
         def _fallback(reason: str) -> tuple[bool, str]:
-            keep = lambda ep: ep.signature in current_sigs and ep.signature not in rejected_sigs  # noqa: E731
+            keep = lambda ep: ep.signature in current_sigs and ep.signature not in rejected_sigs
             self._endpoints = tuple(ep for ep in self._endpoints if keep(ep))
             self._observed_endpoints = tuple(ep for ep in self._observed_endpoints if keep(ep))
             return False, reason
@@ -519,9 +512,20 @@ class ShardDeltaExporter:
 
         self._abort_or_close_group(abort=self._force_full and self.sync_group is not None)
         host = self._resolve_host()
+        world_size = 1 + sum(ep.tp_size for ep in endpoints)
+        # Bind before publishing the endpoint. Receivers cannot join until init_group is sent.
+        store = dist.TCPStore(
+            host,
+            0,
+            world_size=world_size,
+            is_master=True,
+            wait_for_workers=False,
+            timeout=timedelta(seconds=remaining_seconds(deadline)),
+            use_libuv=os.environ.get("USE_LIBUV", "1") == "1",
+        )
         conn_base = {
-            "init_method": f"tcp://{_wrap_ipv6(host)}:{_find_free_port(host)}",
-            "world_size": 1 + sum(ep.tp_size for ep in endpoints),
+            "init_method": f"tcp://{_wrap_ipv6(host)}:{store.port}",
+            "world_size": world_size,
             "group_name": f"relax-delta-{uuid.uuid4().hex[:12]}",
             "transport": self.config.transport,
             "timeout_s": self.config.sync_timeout_s,
@@ -532,7 +536,9 @@ class ShardDeltaExporter:
             rank_offset += ep.tp_size
         init_futs = self._submit_rpc(endpoints, "init_group", payloads, timeout_s=remaining_seconds(deadline))
         try:
-            self.sync_group = GpuSyncGroup(conn_base, rank=0, device=device, timeout_s=remaining_seconds(deadline))
+            self.sync_group = GpuSyncGroup(
+                conn_base, rank=0, device=device, timeout_s=remaining_seconds(deadline), store=store
+            )
             self._await_rpc(init_futs, endpoints, op="init_group", deadline=deadline)
         except BaseException:
             self._abort_or_close_group(abort=True)

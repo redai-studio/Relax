@@ -1179,7 +1179,7 @@ def chunked_gae(
         values (Tensor):  [B, T] value predictions. The next-value of the final
                           step is assumed to be zero (standard PPO convention).
         gamma (float): discount factor.
-        lam (float): GAE lambda.
+        lambd (float): GAE lambda.
         chunk_size (int): sequence chunk length for parallel scan.
 
     Returns:

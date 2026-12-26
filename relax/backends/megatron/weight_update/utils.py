@@ -130,6 +130,18 @@ def validate_colocate_ipc_completion(
     return None
 
 
+def ipc_engines_are_local(
+    actor_nodes: Sequence[str], engine_nodes: Sequence[str], counts: Sequence[int], offsets: Sequence[int]
+) -> bool:
+    """Check that each IPC group shares the engine's node."""
+    return all(
+        node
+        and 0 <= offset < offset + count <= len(actor_nodes)
+        and all(actor == node for actor in actor_nodes[offset : offset + count])
+        for node, count, offset in zip(engine_nodes, counts, offsets, strict=True)
+    )
+
+
 def validate_sglang_weight_sync_support(
     actor_nodes, engine_nodes, counts, offsets, receivers, engine_size: int, *, quantization_config: dict | None = None
 ) -> str | None:
@@ -155,10 +167,7 @@ def validate_sglang_weight_sync_support(
     # Current gap: the completion RPC still sends engine_size entries per engine.
     if any(count != engine_size for count in counts) or list(offsets) != list(range(0, world, engine_size)):
         return "completion fences require contiguous engines with the configured GPU count"
-    if any(
-        not node or any(actor != node for actor in actor_nodes[offset : offset + count])
-        for node, count, offset in zip(engine_nodes, counts, offsets, strict=True)
-    ):
+    if not ipc_engines_are_local(actor_nodes, engine_nodes, counts, offsets):
         return "CUDA IPC requires each engine and its Actor ranks on the same node"
     if len(receivers) != len(counts):
         return "receiver capability inventory is incomplete"

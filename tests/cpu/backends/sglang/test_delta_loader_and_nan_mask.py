@@ -4,11 +4,12 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import socket
 import time
-from contextlib import closing
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -22,12 +23,6 @@ from relax.distributed.delta_weight_sync.codec import DeltaWeight, encode, frame
 from relax.distributed.delta_weight_sync.config import DeltaSyncConfig
 from relax.distributed.delta_weight_sync.driver import EngineEndpoint, ShardDeltaExporter
 from relax.distributed.delta_weight_sync.sparse_gather import changed_words
-
-
-def _free_port() -> int:
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def _ok_reply(op: str, replies: list[dict]) -> dict:
@@ -172,8 +167,8 @@ class _DummySource:
             ]
 
 
-def _tp_worker_main(tp_rank: int, tp_size: int, tp_port: int, req_q, resp_q, fail_frame_rank: int | None) -> None:
-    dist.init_process_group(backend="gloo", init_method=f"tcp://127.0.0.1:{tp_port}", rank=tp_rank, world_size=tp_size)
+def _tp_worker_main(tp_rank: int, tp_size: int, init_method: str, req_q, resp_q, fail_frame_rank: int | None) -> None:
+    dist.init_process_group(backend="gloo", init_method=init_method, rank=tp_rank, world_size=tp_size)
     tp_cpu_group = dist.new_group(ranks=list(range(tp_size)), backend="gloo")
     model = _FakeTPModel(tp_rank=tp_rank, tp_size=tp_size)
     model._relax_delta_tp_context = (tp_rank, tp_size, 1, 1, tp_cpu_group)
@@ -194,19 +189,19 @@ def _tp_worker_main(tp_rank: int, tp_size: int, tp_port: int, req_q, resp_q, fai
 
 
 @pytest.mark.parametrize("fail_frame_rank", [None, 1])
-def test_e2e_gloo_multi_tp_seed_delta_verify_rollback_and_prepare_failure(fail_frame_rank):
+def test_e2e_gloo_multi_tp_seed_delta_verify_rollback_and_prepare_failure(fail_frame_rank, tmp_path, monkeypatch):
     tp_size = 2
     ctx = mp.get_context("spawn")
     req_qs, resp_q = [ctx.Queue() for _ in range(tp_size)], ctx.Queue()
-    tp_port = _free_port()
+    init_method = (tmp_path / "gloo").as_uri()
     procs = [
-        ctx.Process(target=_tp_worker_main, args=(r, tp_size, tp_port, req_qs[r], resp_q, fail_frame_rank))
+        ctx.Process(target=_tp_worker_main, args=(r, tp_size, init_method, req_qs[r], resp_q, fail_frame_rank))
         for r in range(tp_size)
     ]
     for p in procs:
         p.start()
 
-    dist.init_process_group(backend="gloo", init_method=f"tcp://127.0.0.1:{_free_port()}", rank=0, world_size=1)
+    dist.init_process_group(backend="gloo", store=dist.HashStore(), rank=0, world_size=1)
     try:
         gloo_group = dist.new_group(ranks=[0], backend="gloo")
 
@@ -233,6 +228,18 @@ def test_e2e_gloo_multi_tp_seed_delta_verify_rollback_and_prepare_failure(fail_f
         exporter = ShardDeltaExporter(_DummySource(), snapshot_budget_bytes=8 << 20, config=cfg)
         exporter._http_client = httpx.Client(transport=httpx.MockTransport(http_handler))
         exporter._resolve_host = lambda: "127.0.0.1"
+        submit_rpc = exporter._submit_rpc
+
+        def submit_with_port_check(endpoints, op, payloads=None, **kwargs):
+            if op == "init_group":
+                # Compete for the advertised port before any receiver can start connecting.
+                addr = urlsplit(payloads[0]["init_method"])
+                with socket.socket() as contender, pytest.raises(OSError) as exc:
+                    contender.bind((addr.hostname, addr.port))
+                assert exc.value.errno == errno.EADDRINUSE
+            return submit_rpc(endpoints, op, payloads, **kwargs)
+
+        monkeypatch.setattr(exporter, "_submit_rpc", submit_with_port_check)
 
         state = {
             "layer.0.w": torch.arange(16, dtype=torch.bfloat16).view(4, 4),
@@ -251,10 +258,12 @@ def test_e2e_gloo_multi_tp_seed_delta_verify_rollback_and_prepare_failure(fail_f
 
         if fail_frame_rank is not None:
             t0 = time.monotonic()
-            with pytest.raises(RuntimeError, match="version mismatch|apply_frame failed"):
-                with exporter.publication(gloo_group):
-                    exporter.synchronize(lambda: state, endpoints=[endpoint], version="2", group=gloo_group)
-                    exporter.finish_delivery()
+            with (
+                pytest.raises(RuntimeError, match="version mismatch|apply_frame failed"),
+                exporter.publication(gloo_group),
+            ):
+                exporter.synchronize(lambda: state, endpoints=[endpoint], version="2", group=gloo_group)
+                exporter.finish_delivery()
             assert (
                 time.monotonic() - t0 < 8.0 and exporter.acknowledged_version == "1" and exporter._force_full is True
             )
@@ -290,8 +299,8 @@ def test_e2e_gloo_multi_tp_seed_delta_verify_rollback_and_prepare_failure(fail_f
             assert p.exitcode == 0
 
 
-def _two_train_rank_fail_worker(rank: int, port: int, out_q) -> None:
-    dist.init_process_group(backend="gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2)
+def _two_train_rank_fail_worker(rank: int, init_method: str, out_q) -> None:
+    dist.init_process_group(backend="gloo", init_method=init_method, rank=rank, world_size=2)
     try:
         gloo_group = dist.new_group(ranks=[0, 1], backend="gloo")
         retired: list[bool] = []
@@ -347,10 +356,10 @@ def _two_train_rank_fail_worker(rank: int, port: int, out_q) -> None:
         dist.destroy_process_group()
 
 
-def test_two_training_ranks_rank0_send_failure_syncs_exit_zero_deadlock():
+def test_two_training_ranks_rank0_send_failure_syncs_exit_zero_deadlock(tmp_path):
     q = mp.get_context("spawn").Queue()
     t0 = time.monotonic()
-    mp.spawn(_two_train_rank_fail_worker, args=(_free_port(), q), nprocs=2, join=True)
+    mp.spawn(_two_train_rank_fail_worker, args=((tmp_path / "gloo").as_uri(), q), nprocs=2, join=True)
     assert time.monotonic() - t0 < 45.0
     results = {r: (exc_name, ret) for r, exc_name, ret in (q.get(timeout=5), q.get(timeout=5))}
     assert results[0] == ("RuntimeError", True) and results[1][0] == "RuntimeError"

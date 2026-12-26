@@ -5,10 +5,11 @@ import logging
 import pickle
 import time
 from argparse import Namespace
+from collections.abc import Callable
 from concurrent.futures import CancelledError
 from functools import partial
 from threading import Event
-from typing import Any, Callable
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -83,7 +84,7 @@ def _maybe_log_per_rank_fetch_diag(rollout_data: list) -> None:
         for k in td.keys():
             try:
                 size_mb = _tensor_bytes(td.get(k)) / 1024 / 1024
-            except Exception:  # noqa: BLE001
+            except Exception:
                 size_mb = -1.0
             per_field.append((k, size_mb))
     else:
@@ -193,7 +194,7 @@ def _maybe_log_tgd_pickle_diag(rollout_data: list, should_fetch: bool) -> None:
         for k in td.keys():
             try:
                 size_mb = len(pickle.dumps(td.get(k), protocol=pickle.HIGHEST_PROTOCOL)) / 1024 / 1024
-            except Exception:  # noqa: BLE001
+            except Exception:
                 size_mb = -1.0
             per_field.append((k, size_mb))
         per_field.sort(key=lambda x: x[1], reverse=True)
@@ -336,7 +337,7 @@ class MicroBatchListIterator:
         """Return cached batches, including VPP alignment padding."""
         return self.mbs
 
-    def step(self, partition_id: str) -> None:  # noqa: ARG002
+    def step(self, partition_id: str) -> None:
         """API parity with `StreamingDataLoader.step`; no-op for this iterator
         (a fresh `MicroBatchListIterator` is constructed per rollout)."""
         return
@@ -926,6 +927,10 @@ def get_data_from_transfer_queue(
             dominates ``tgd_bcast_tp_time``.  Caller must ensure
             ``rollout_routed_experts`` is not in ``data_fields`` (its bcast
             path is incompatible) — actor.py guards this.
+        token_budget: Target token count to request instead of a fixed batch size.
+        allow_underfill: Hint passed in ``sampling_config`` when ``token_budget`` is set
+            to indicate whether the sampler may return fewer tokens than requested.
+            ``IdentityWindowSampler`` ignores this hint.
         post_process: Move and reshape rollout fields for Megatron. Set to
             False only for CPU-only background prefetch; the training thread
             must materialize each micro-batch before use.
@@ -1970,7 +1975,7 @@ class StreamingTQIterator:
         logging."""
         return self._buffer
 
-    def step(self, partition_id: str) -> None:  # noqa: ARG002
+    def step(self, partition_id: str) -> None:
         """API parity with StreamingDataLoader.step; no-op (iterator is per-
         rollout)."""
         return

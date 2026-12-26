@@ -2,6 +2,8 @@
 
 import pytest
 
+from examples.deepeyes import rollout
+
 
 class _TextTokenizer:
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
@@ -15,7 +17,6 @@ class _TextTokenizer:
 
 @pytest.mark.parametrize("structured", [False, True])
 def test_deepeyes_initial_inputs_preserve_processor_messages(monkeypatch, structured: bool) -> None:
-    rollout = pytest.importorskip("examples.deepeyes.rollout")
     from relax.utils.types import Sample
 
     prompt = [{"role": "user", "content": "hello"}] if structured else "hello"
@@ -40,7 +41,6 @@ def test_deepeyes_initial_inputs_preserve_processor_messages(monkeypatch, struct
 
 @pytest.mark.parametrize("apply_chat_template", [False, True])
 def test_deepeyes_observation_inputs_preserve_processor_messages(monkeypatch, apply_chat_template: bool) -> None:
-    rollout = pytest.importorskip("examples.deepeyes.rollout")
     from relax.utils.data import processing_utils
 
     message = {"role": "user", "content": "observation"}

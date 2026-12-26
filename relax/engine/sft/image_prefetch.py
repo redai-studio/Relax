@@ -3,11 +3,10 @@
 
 from __future__ import annotations
 
-from argparse import Namespace
 from collections import deque
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from threading import Event
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
@@ -20,6 +19,9 @@ from relax.utils.timer import Timer
 
 
 if TYPE_CHECKING:
+    from argparse import Namespace
+    from threading import Event
+
     from relax.utils.data.processor_pool import ProcessorPool
 
 
@@ -230,7 +232,7 @@ class SFTImagePrefetch:
         local_error: Exception | None = None
         try:
             self.resolve(rollout_data, rollout_id, model=model, log=log)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             local_error = exc
         _raise_if_sft_image_resolution_error(local_error, rollout_id=rollout_id)
         return True

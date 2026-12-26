@@ -3,7 +3,7 @@
 """Configuration classes for the Distributed Checkpoint Service."""
 
 from enum import Enum
-from typing import Any, Dict, Optional
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -45,7 +45,7 @@ class RoleInfo(BaseModel):
     ip: str | None = None
     port: int | None = None
     device_id: int | None = None
-    metadata: Dict[str, Any] | None = None
+    metadata: dict[str, Any] | None = None
 
     @property
     def node_id(self) -> str:
@@ -139,11 +139,11 @@ class TopologyConfig(BaseModel):
                       Example: {'actor': 'rollout'} means actor:rank connects to rollout:rank
     """
 
-    role_mappings: Dict[str, str] = Field(
+    role_mappings: dict[str, str] = Field(
         default_factory=dict, description="Role mappings dict, e.g., {'actor': 'rollout'} for role-to-role connections"
     )
 
-    def get_peer_role(self, role: str) -> Optional[str]:
+    def get_peer_role(self, role: str) -> str | None:
         """Get the peer role for a given role.
 
         Args:

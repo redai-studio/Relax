@@ -14,7 +14,7 @@ import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 
 logger = logging.getLogger(__name__)
@@ -34,7 +34,7 @@ class MetricsSample:
 
     value: float
     timestamp: float = field(default_factory=time.time)
-    labels: Dict[str, str] = field(default_factory=dict)
+    labels: dict[str, str] = field(default_factory=dict)
 
 
 class Histogram:
@@ -54,7 +54,7 @@ class Histogram:
 
     DEFAULT_BUCKETS = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
 
-    def __init__(self, name: str, buckets: Optional[List[float]] = None):
+    def __init__(self, name: str, buckets: list[float] | None = None):
         """Initialize histogram.
 
         Args:
@@ -82,7 +82,7 @@ class Histogram:
                 if value <= bucket:
                     self._counts[bucket] += 1
 
-    def get_stats(self) -> Dict[str, Any]:
+    def get_stats(self) -> dict[str, Any]:
         """Get histogram statistics.
 
         Returns:
@@ -363,7 +363,7 @@ class MetricsCollector:
         """
         self.active_connections.set(count)
 
-    def get_all(self) -> Dict[str, Any]:
+    def get_all(self) -> dict[str, Any]:
         """Get all collected metrics as a dictionary.
 
         Returns:
@@ -441,7 +441,7 @@ class MetricsCollector:
         lines = []
 
         # Helper to format histogram
-        def format_histogram(name: str, histogram: Histogram) -> List[str]:
+        def format_histogram(name: str, histogram: Histogram) -> list[str]:
             result = []
             stats = histogram.get_stats()
             result.append(f"# HELP {name} Histogram of {name.replace('_', ' ')}")
@@ -455,7 +455,7 @@ class MetricsCollector:
             return result
 
         # Helper to format counter
-        def format_counter(name: str, counter: Counter) -> List[str]:
+        def format_counter(name: str, counter: Counter) -> list[str]:
             return [
                 f"# HELP {name} Counter of {name.replace('_', ' ')}",
                 f"# TYPE {name} counter",
@@ -463,7 +463,7 @@ class MetricsCollector:
             ]
 
         # Helper to format gauge
-        def format_gauge(name: str, gauge: Gauge) -> List[str]:
+        def format_gauge(name: str, gauge: Gauge) -> list[str]:
             return [
                 f"# HELP {name} Gauge of {name.replace('_', ' ')}",
                 f"# TYPE {name} gauge",
@@ -522,7 +522,7 @@ class MetricsCollector:
 
 
 # Global metrics instance (optional)
-_global_metrics: Optional[MetricsCollector] = None
+_global_metrics: MetricsCollector | None = None
 
 
 def get_metrics() -> MetricsCollector:

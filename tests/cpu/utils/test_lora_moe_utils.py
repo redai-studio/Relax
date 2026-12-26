@@ -22,7 +22,7 @@ import pytest
 
 
 torch = pytest.importorskip("torch")
-import torch.nn as nn  # noqa: E402
+from torch import nn  # noqa: E402
 
 from relax.utils.megatron_peft_utils import (  # noqa: E402
     GDN_SGLANG_FUSED_MODULE,

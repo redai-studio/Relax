@@ -9,10 +9,9 @@ from argparse import Namespace
 from collections import deque
 from contextlib import asynccontextmanager
 from functools import partial
-from pathlib import Path
 from threading import Event
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -64,6 +63,10 @@ from tests.cpu.engine.lora_versions.test_manager import publish
 from tests.cpu.engine.lora_versions.test_runtime import host_with_version, remote
 
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
 # ``relax.agentic.rollout`` only needs this logging helper at import time. Keep
 # the agentic unit tests collectible in environments without the optional
 # SGLang backend, while avoiding a process-wide stub after this import.
@@ -75,7 +78,7 @@ if _existing_rollout_module is None:
     _rollout_module_stub.get_local_rollout_manager = lambda: SimpleNamespace(training_weight_updating=False)
     sys.modules[_rollout_module_name] = _rollout_module_stub
 try:
-    from relax.agentic.rollout import AgenticResidentPipeline, _StepContext  # noqa: E402
+    from relax.agentic.rollout import AgenticResidentPipeline, _StepContext
 finally:
     if _existing_rollout_module is None:
         sys.modules.pop(_rollout_module_name, None)

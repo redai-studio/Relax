@@ -392,9 +392,13 @@ def attn_res_bwd_triton(
     """Fused attention-residual mix backward.
 
     Args:
-        prefix_sum, block_residual, norm_weight, proj_weight: the forward inputs.
+        prefix_sum: ``[tokens, hidden]`` Accumulated residual stream in the current block.
+        block_residual: ``[tokens, k, hidden]`` Residual tensors at the start of prior blocks.
+        norm_weight: ``[hidden]`` Learnable per-feature scaling weight used for RMSNorm scoring.
+        proj_weight: ``[hidden]`` Projection weight used to map each normalized residual vector to a scalar score.
         grad_out: ``[tokens, hidden]`` gradient of the mixed output (contiguous last dim).
         stats: the forward's ``[3, tokens, k+1]`` fp32 statistics.
+        need_weight_grad: Whether to compute the gradient of the combined score weight.
 
     Returns:
         ``(d_prefix_sum, d_block_residual, d_score_weight)``: the first two in their inputs' dtypes, the

@@ -38,7 +38,7 @@ class EnvironmentSpec:
     readiness_urls: tuple[str, ...] = ()
 
     @classmethod
-    def from_payload(cls, config: str, payload: Any) -> "EnvironmentSpec":
+    def from_payload(cls, config: str, payload: Any) -> EnvironmentSpec:
         if not isinstance(payload, dict):
             raise GatewayConfigError(f"Environment config {config!r} must be a JSON object")
         try:
@@ -119,7 +119,7 @@ class GatewaySettings:
     artifact_root: Path | None = None
 
     @classmethod
-    def from_env(cls, environ: dict[str, str] | None = None) -> "GatewaySettings":
+    def from_env(cls, environ: dict[str, str] | None = None) -> GatewaySettings:
         values = dict(os.environ) if environ is None else environ
         raw_environments = values.get("NEMO_GYM_GATEWAY_ENVIRONMENTS_JSON")
         if not raw_environments:

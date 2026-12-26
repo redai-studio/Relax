@@ -168,9 +168,11 @@ def test_bypass_rejects_mtp_call_count_mismatch_and_restores_forward():
 
     m = M()
     x = torch.randn(3, 4)
-    with pytest.raises(RuntimeError, match="main output_layer was not reached"):
-        with _bypass_output_layer(m, mtp_output_layer_calls=1):
-            m.output_layer(x)  # Consumed as the expected MTP call; main call is missing.
+    with (
+        pytest.raises(RuntimeError, match="main output_layer was not reached"),
+        _bypass_output_layer(m, mtp_output_layer_calls=1),
+    ):
+        m.output_layer(x)  # Consumed as the expected MTP call; main call is missing.
 
     logits, _ = m.output_layer(x)
     torch.testing.assert_close(logits, x @ head.weight.t())
@@ -238,9 +240,8 @@ def test_bypass_restores_after_exception():
             self.output_layer = head
 
     m = M()
-    with pytest.raises(RuntimeError):
-        with _bypass_output_layer(m):
-            raise RuntimeError("boom")
+    with pytest.raises(RuntimeError), _bypass_output_layer(m):
+        raise RuntimeError("boom")
 
     # forward must work normally after the exception
     x = torch.randn(2, 4)

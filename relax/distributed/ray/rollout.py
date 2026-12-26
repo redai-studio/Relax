@@ -37,7 +37,7 @@ from relax.distributed.ray.engine_env import finalize_engine_env
 from relax.distributed.ray.rollout_scale_types import (
     ScaleInRequest,
     ScaleInStatus,
-    ScaleOutMode,  # noqa: F401 - keep the existing import path
+    ScaleOutMode,  # keep the existing import path
     ScaleOutRequest,
     ScaleOutStatus,
 )
