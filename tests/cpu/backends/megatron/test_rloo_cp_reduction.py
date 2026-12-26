@@ -11,9 +11,6 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from relax.backends.megatron.cp_utils import get_cp_local_num_tokens, get_sum_of_sample_mean
-from relax.utils.training.ppo_utils import compute_rloo_leave_one_out_rewards
-
 
 def _response_slices(total_length: int, response_length: int, rank: int, world_size: int) -> list[slice]:
     """Derive the two shifted-token CP response slices independently."""
@@ -32,6 +29,9 @@ def _response_slices(total_length: int, response_length: int, rank: int, world_s
 
 
 def _rloo_cp_worker(rank, world_size, init_file):
+    from relax.backends.megatron.cp_utils import get_cp_local_num_tokens, get_sum_of_sample_mean
+    from relax.utils.training.ppo_utils import compute_rloo_leave_one_out_rewards
+
     dist.init_process_group(
         "gloo",
         init_method=f"file://{init_file}",
