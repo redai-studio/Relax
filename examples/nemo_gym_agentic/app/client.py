@@ -56,7 +56,7 @@ class ClientConfig:
     max_retries: int = 2
 
     @classmethod
-    def from_env(cls) -> "ClientConfig":
+    def from_env(cls) -> ClientConfig:
         gateway_url = _required_env("NEMO_GYM_URL").rstrip("/")
         if not gateway_url.startswith(("http://", "https://")):
             raise ValueError("NEMO_GYM_URL must be an absolute http(s) URL")
