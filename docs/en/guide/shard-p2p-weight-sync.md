@@ -145,8 +145,8 @@ When any condition below holds, Shard P2P logs a warning during startup admissio
 | Option / Setting | Relationship | Behavior |
 | --- | --- | --- |
 | `--use-direct-gpu-weight-sync` | **Mutually exclusive (Shard P2P takes precedence)** | They do not run together; when Shard P2P is admitted, `actor_weight_retention_requested` is set to `False`. |
-| `--colocate-expert-weight-routing` / automatic BF16 expert routing | **Mutually exclusive (superseded by Shard P2P)** | Shard P2P handles both dense TP and BF16 routed experts directly and suppresses native expert routing when active. |
-| `--qwen-ple-skip-frozen-sync` | **Compatible** | Shard P2P honors `param_filter`; frozen PLE tables use native sharded fallback (`iter_ple_shards`) on the first sync and are skipped afterward. |
+| `--colocate-expert-weight-routing` / automatic expert routing (BF16 / FP8) | **Mutually exclusive (superseded by Shard P2P)** | Shard P2P handles both dense TP and BF16 / blockwise FP8 routed experts directly and suppresses native expert routing when active. |
+| `--qwen-ple-skip-frozen-sync` | **Compatible** | Shard P2P honors `param_filter`; by default, frozen PLE tables use native sharded fallback (`iter_ple_shards`) on the first sync and are skipped afterward. For a colocated local Qwen4 checkpoint with `--sglang-load-format dummy` and `--sglang-qwen4-preload-ple`, the first sync is skipped as well. |
 | `--update-weight-buffer-size` | **Fallback chunks only** | Caps only fallback chunk sizes (`min(128 MiB, --update-weight-buffer-size)` in Colocate, configured value directly in Fully Async); direct P2P slot size is controlled by `--shard-p2p-staging-buffer-size`. |
 | `UCX_*` environment variables | **No manual override needed** | Shard P2P passes scoped `RCACHE_ENABLE=n,CUDA_IPC_CACHE=n,TLS=^rc_gda` to NIXL's UCX backend without mutating `os.environ`, preventing UCX `rc_gda` from retaining ~`3.5 GiB/GPU` of cross-GPU primary CUDA contexts in multi-GPU colocate runs. |
 
@@ -161,7 +161,7 @@ While a job runs on Shard P2P, individual unadapted parameters automatically fal
 
 ## Related Guides
 
-- [Update Weights Pipeline](./update-weights-pipeline.md) — Native colocate sync pipelining, communicator retention, and automatic BF16 expert routing
+- [Update Weights Pipeline](./update-weights-pipeline.md) — Native colocate sync pipelining, communicator retention, and automatic expert routing
 - [Fully Async Training Pipeline](./fully-async-training.md) — Disaggregated Fully Async architecture and DCS weight distribution
 - [Hybrid Training Mode](./hybrid-training.md) — Hybrid training reusing DCS and Shard P2P weight sync
 - [Weight Sync Parameter Filtering](./weight-sync-filter.md) — Skipping frozen Qwen PLE tables during weight synchronization

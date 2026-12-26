@@ -260,9 +260,15 @@ The build produces `fake_int4_quant_cuda.cpython-<py>-x86_64-linux-gnu.so` in th
 
 ## Qwen4-35B-A3B Online FP8 Quantization
 
-The OpenR1MM recipe points both `--hf-checkpoint` and `--load` at the same BF16 HF directory. Skip `convert_hf_to_fp8.py`. The script sets `NVTE_FP8_BLOCK_SCALING_FP32_SCALES=1` before importing Transformer Engine and trains with `--fp8-format e4m3 --fp8-recipe blockwise` (128×128 weight blocks, 1×128 activation blocks).
+The Qwen4 OpenR1MM recipe (`examples/models/qwen4/scripts/run-qwen4-35B-A3B-openr1mm-fp8-16xh800.sh`) uses a BF16 HF checkpoint directly—point both `--hf-checkpoint` and `--load` at the same local directory and skip `convert_hf_to_fp8.py`. Training enables `--fp8-format e4m3 --fp8-recipe blockwise` (`128×128` weight blocks, `1×128` activation blocks).
 
-For rollout, the script sets `--sglang-quantization fp8` and passes `quantization_config` through `--sglang-json-model-override-args`. With `"routed_experts_only": true`, Relax limits online quantization and routed refits to the gate, up and down projections of the main decoder's routed experts. Each weight travels with its FP32 `weight_scale_inv`. Also list shared experts, attention, the vision tower and MTP in `modules_to_not_convert` so SGLang keeps them at their original precision.
+For rollout, the script sets `--sglang-quantization fp8` and passes `quantization_config` via `--sglang-json-model-override-args`. With `"routed_experts_only": true`, Relax restricts online quantization and routed refits to the `gate`, `up`, and `down` projections of the main decoder's routed experts, sending each weight with its FP32 `weight_scale_inv`. List the remaining modules (shared experts, attention, vision tower, PLE, MTP, etc.) in `modules_to_not_convert` so SGLang keeps them in their original precision.
+
+When adapting this recipe into a custom script, three startup validations must be satisfied:
+
+- **Propagate FP32 scale policy to workers**: Set `NVTE_FP8_BLOCK_SCALING_FP32_SCALES=1` before Transformer Engine is imported, and propagate it to all Ray training workers via `RELAX_PROPAGATE_ENV_VARS` or `--train-env-vars`.
+- **Enable grouped GEMM on training**: Pass `--moe-grouped-gemm`; otherwise PP stages with decoder layers fail initialization because no grouped routed-expert projections match.
+- **Do not exclude main routed experts**: `modules_to_not_convert` (or `ignored_layers`) must not match the main decoder's routed experts (such as `layers.0.mlp.experts` or `mlp.experts`), or training setup, layout validation, and online quantization will raise a `ValueError`. Shared experts (`mlp.shared_expert*`), routers (`mlp.gate`), and `mtp` remain valid entries.
 
 ## Kimi-K2.6 256xGPU INT4 QAT (Text & Multimodal)
 
