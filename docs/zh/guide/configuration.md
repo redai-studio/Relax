@@ -33,7 +33,7 @@
 | `--num-data-storage-units` | int | 1 | TransferQueue SimpleStorageUnit Actor 数量 |
 | `--per-rank-fetch`（RL 兼容选项；SFT 自动选择） | flag | RL: False / Megatron SFT: True | 让每个 TP/PP rank 都并行地各自从 TransferQueue 拉一份数据，省掉 rank-0 pickle + TP/PP broadcast。跨 rank 一致性依赖 TQ sampler 的 `(partition_id, task_name, dp_rank, batch_index)` 缓存（PP/TP 不变量）。当 `rollout_routed_experts` 出现在 `data_fields` 时自动禁用（jagged NestedTensor broadcast 路径不兼容）。多卡训练推荐配合 `--num-data-storage-units >= TP world size` 使用。在 pickle 主导 `tgd_bcast_tp_time` 时有收益。 |
 | `--max-staleness` | int | 0 | TransferQueue 数据系统的最大陈旧度（0=on-policy） |
-| `--polling-mode` | bool | True | 获取 metadata 时是否使用轮询模式 |
+| `--polling-mode` | flag | True | 轮询获取 TransferQueue 元数据，使用 `--no-polling-mode` 关闭。 |
 | `--num-iters-per-train-update` | int | 1 | 全异步流水线中每个 global batch 的迭代次数 |
 
 ---

@@ -299,9 +299,9 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             )
             parser.add_argument(
                 "--polling-mode",
-                type=bool,
+                action=argparse.BooleanOptionalAction,
                 default=True,
-                help="Use polling for get metadata",
+                help="Poll TransferQueue for batch metadata.",
             )
             parser.add_argument(
                 "--num-iters-per-train-update",

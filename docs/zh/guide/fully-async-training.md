@@ -498,7 +498,7 @@ ______________________________________________________________________
 | `--num-data-storage-units`     | `1`     | TransferQueue SimpleStorageUnit actor 数量                              |
 | `--num-iters-per-train-update` | `1`     | 每个 global batch 的训练迭代次数                                        |
 | `--checkpoint-engine-backend`  | `nccl`  | DCS 通信后端（`nccl` 或 `gloo`）                                        |
-| `--polling-mode`               | `true`  | TransferQueue Controller 使用轮询模式获取元数据                         |
+| `--polling-mode`               | `true`  | 轮询获取 TransferQueue 元数据，使用 `--no-polling-mode` 关闭。          |
 | `--ref-update-interval`        | `None`  | 参考模型更新周期（None=不更新）                                         |
 | `--use-dynamic-batch-size`     | `false` | 按 token 预算流式打包 micro-batch（见「动态 Batch Size」）              |
 | `--max-tokens-per-gpu`         | `None`  | 每张 GPU 每个 micro-batch 的 token 预算（启用动态 batch 时必填）        |
