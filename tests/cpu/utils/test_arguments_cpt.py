@@ -11,7 +11,7 @@ from tests.cpu.utils.test_arguments_opd_teacher_colocate import arguments_module
 arguments_module = _arguments_module_fixture
 
 
-def _parsed_cpt_args(arguments_module):
+def _parsed_cpt_args(arguments_module, *extra_args):
     arguments_module.RouterArgs = SimpleNamespace(add_cli_args=lambda parser, **_kwargs: parser)
     parser = argparse.ArgumentParser()
     arguments_module.get_slime_extra_args_provider()(parser)
@@ -25,12 +25,26 @@ def _parsed_cpt_args(arguments_module):
             "causal_lm",
             "--tool-key",
             "",
+            *extra_args,
         ]
     )
 
 
 def test_cpt_accepts_the_sft_causal_lm_backend(arguments_module):
     arguments_module._validate_cpt_args(_parsed_cpt_args(arguments_module))
+
+
+def test_multimodal_cpt_accepts_tool_definitions(arguments_module):
+    args = _parsed_cpt_args(
+        arguments_module,
+        "--sft-cpt-template",
+        "multimodal",
+        "--tool-key",
+        "tools",
+        "--eval-tool-key",
+        "tools",
+    )
+    arguments_module._validate_cpt_args(args)
 
 
 def test_default_sft_and_rl_are_unchanged(arguments_module, monkeypatch):
