@@ -6,8 +6,6 @@
 from __future__ import annotations
 
 import copy
-from argparse import Namespace
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -18,6 +16,9 @@ from .attention import MiMoV2SelfAttention, MiMoV2TEDotProductAttention
 
 
 if TYPE_CHECKING:
+    from argparse import Namespace
+    from collections.abc import Callable
+
     from megatron.core.models.gpt.gpt_model import GPTModel
     from megatron.core.transformer import ModuleSpec
 
