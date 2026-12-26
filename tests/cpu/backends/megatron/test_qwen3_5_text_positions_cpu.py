@@ -15,13 +15,13 @@ VISION, IMAGE, VIDEO = 248053, 248056, 248057
 
 @pytest.fixture
 def runtime(monkeypatch):
-    rope = pytest.importorskip("megatron.bridge.models.qwen_vl.modelling_qwen3_vl.rope")
+    from megatron.bridge.models.qwen_vl.modelling_qwen3_vl import rope
+
     spec = importlib.util.spec_from_file_location("text_positions_recipe", ROOT / "relax/models/qwen3_5/recipe.py")
     assert spec is not None and spec.loader is not None
     recipe = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(recipe)
     monkeypatch.setitem(sys.modules, "relax.models.qwen3_5.recipe", recipe)
-    monkeypatch.setattr(recipe, "_TEXT_ONLY_CPT", False)
     return recipe, rope
 
 

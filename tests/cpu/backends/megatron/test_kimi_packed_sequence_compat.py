@@ -78,7 +78,7 @@ def test_kimi_packed_call_preserves_sequence_first_cp_layout(
 
 @pytest.mark.parametrize("cp,has_labels,has_mask", [(2, True, True), (2, True, False), (1, False, False)])
 def test_kimi_forward_returns_mask_only_when_present(cp: int, has_labels: bool, has_mask: bool, monkeypatch) -> None:
-    modeling_kimi_k25_vl = pytest.importorskip("megatron.bridge.models.kimi_vl.modeling_kimi_k25_vl")
+    from megatron.bridge.models.kimi_vl import modeling_kimi_k25_vl
     from megatron.core import parallel_state
 
     monkeypatch.setattr(parallel_state, "get_context_parallel_world_size", lambda: cp)
