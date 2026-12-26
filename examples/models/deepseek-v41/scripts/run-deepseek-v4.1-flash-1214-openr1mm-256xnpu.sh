@@ -221,6 +221,7 @@ import os
 import sys
 import sysconfig
 from pathlib import Path
+from uuid import uuid4
 
 runtime = json.loads(os.getenv("RUNTIME_ENV_JSON") or "{}")
 overrides = json.loads(os.getenv("_V41_RUNTIME_ENV_JSON") or "{}")
@@ -252,6 +253,11 @@ env["RAY_OVERRIDE_JOB_RUNTIME_ENV"] = "1"
 # Propagate recipe settings through detached Serve replicas.
 workers = {
     "FSDP_TURBO_ROOT": os.environ["FSDP_TURBO_ROOT"],
+    # MindSpeed removes a build directory with stale locks. Keep retries on a live Ray cluster isolated.
+    "TORCH_EXTENSIONS_DIR": (
+        env.get("TORCH_EXTENSIONS_DIR") or os.getenv("TORCH_EXTENSIONS_DIR")
+        or str(home / ".cache" / "relax" / "torch_extensions" / uuid4().hex)
+    ),
     "RELAX_SFT_ROUTER_FP32": "1",
     "SGLANG_DSV4_FP4_EXPERTS": "0",
     "SGLANG_OPT_FUSE_WQA_WKV": "0",
