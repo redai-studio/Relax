@@ -98,60 +98,7 @@ select = [
     "UP050",
 
     # Flake8-pyi
-    "PYI001",
-    "PYI002",
-    "PYI003",
-    "PYI004",
-    "PYI005",
-    "PYI006",
-    "PYI007",
-    "PYI008",
-    "PYI009",
-    "PYI010",
-    "PYI011",
-    "PYI012",
-    "PYI013",
-    "PYI014",
-    "PYI015",
-    "PYI016",
-    "PYI017",
-    "PYI018",
-    "PYI019",
-    "PYI020",
-    "PYI021",
-    "PYI025",
-    "PYI026",
-    "PYI029",
-    "PYI030",
-    "PYI032",
-    "PYI033",
-    "PYI034",
-    "PYI035",
-    "PYI036",
-    "PYI041",
-    "PYI042",
-    "PYI043",
-    "PYI044",
-    "PYI045",
-    "PYI046",
-    "PYI047",
-    "PYI048",
-    "PYI049",
-    "PYI050",
-    "PYI051",
-    "PYI052",
-    "PYI053",
-    "PYI054",
-    "PYI055",
-    "PYI056",
-    "PYI057",
-    "PYI058",
-    "PYI059",
-    "PYI061",
-    "PYI062",
-    "PYI063",
-    "PYI064",
-    "PYI066",
+    "PYI",
 
     # NumPy-specific rules
     "NPY001",
@@ -274,6 +221,9 @@ known-third-party = [
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
+
+[tool.ruff.lint.flake8-type-checking]
+runtime-evaluated-base-classes = ["pydantic.BaseModel"]
 
 [tool.ruff.format]
 exclude = ["*.md"]
