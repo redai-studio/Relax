@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import pickle
 from types import SimpleNamespace
 
@@ -29,11 +30,11 @@ class _StubClient:
         return self._responses.pop(0)
 
 
-def _response(status_code: int, *, body: str | dict):
+def _response(status_code: int, *, body: str | dict, headers=None):
     request = httpx.Request("POST", "http://test/post")
     if isinstance(body, dict):
-        return httpx.Response(status_code, request=request, json=body)
-    return httpx.Response(status_code, request=request, text=body)
+        return httpx.Response(status_code, request=request, json=body, headers=headers)
+    return httpx.Response(status_code, request=request, text=body, headers=headers)
 
 
 def _status_error(status_code: int, *, body: str | dict) -> httpx.HTTPStatusError:
@@ -275,6 +276,88 @@ def test_distributed_post_http_error_survives_ray_serialization_without_resend(
     assert exc_info.value.response.status_code == status_code
     assert is_expected_sglang_499(exc_info.value) is expected_abort
     assert local.calls == 0
+
+
+def test_distributed_post_http_error_preserves_headers_and_multi_values(monkeypatch):
+    from relax.utils import http_utils
+
+    headers = [
+        ("X-SGLang-PD-Cleanup", "unconfirmed"),
+        ("X-SMG-Error-Code", "prefill_server_error"),
+        ("X-Trace-Hop", "hop-a"),
+        ("X-Trace-Hop", "hop-b"),
+    ]
+    client = _StubClient([_response(502, body={"error": {"code": "prefill_server_error"}}, headers=headers)])
+    envelope = asyncio.run(http_utils._post_with_error_envelope(client, "http://test/generate", {}, max_retries=1))
+    actor = SimpleNamespace(do_post=SimpleNamespace(remote=lambda *args, **kwargs: _ReturningRef(envelope)))
+    local = _StubClient([_response(200, body={"ok": True})])
+    monkeypatch.setattr(http_utils, "_distributed_post_enabled", True)
+    monkeypatch.setattr(http_utils, "_post_actors", [actor])
+    monkeypatch.setattr(http_utils, "_http_client", local)
+
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        asyncio.run(http_utils.post("http://test/generate", {}, max_retries=1))
+
+    resp = exc_info.value.response
+    assert resp.status_code == 502
+    assert resp.headers.get("x-sglang-pd-cleanup") == "unconfirmed"
+    assert resp.headers.get("x-smg-error-code") == "prefill_server_error"
+    assert resp.headers.get_list("x-trace-hop") == ["hop-a", "hop-b"]
+    assert resp.json() == {"error": {"code": "prefill_server_error"}}
+    assert local.calls == 0
+
+
+def test_distributed_post_http_error_strips_transport_encoding_for_compressed_body(monkeypatch):
+    from relax.utils import http_utils
+
+    raw_json = b'{"error":{"code":"decode_server_error"}}'
+    gz_body = gzip.compress(raw_json)
+    request = httpx.Request("POST", "http://test/generate")
+    upstream = httpx.Response(
+        502,
+        request=request,
+        content=gz_body,
+        headers=[
+            ("Content-Encoding", "gzip"),
+            ("Content-Type", "application/json"),
+            ("Content-Length", str(len(gz_body))),
+            ("Transfer-Encoding", "chunked"),
+            ("X-SGLang-PD-Cleanup", "unconfirmed"),
+            ("X-SMG-Error-Code", "decode_server_error"),
+        ],
+    )
+    client = _StubClient([upstream])
+    envelope = asyncio.run(http_utils._post_with_error_envelope(client, "http://test/generate", {}, max_retries=1))
+    actor = SimpleNamespace(do_post=SimpleNamespace(remote=lambda *args, **kwargs: _ReturningRef(envelope)))
+    monkeypatch.setattr(http_utils, "_distributed_post_enabled", True)
+    monkeypatch.setattr(http_utils, "_post_actors", [actor])
+
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        asyncio.run(http_utils.post("http://test/generate", {}, max_retries=1))
+
+    resp = exc_info.value.response
+    assert resp.status_code == 502
+    assert "content-encoding" not in resp.headers
+    assert "transfer-encoding" not in resp.headers
+    assert resp.headers.get("x-sglang-pd-cleanup") == "unconfirmed"
+    assert resp.headers.get("x-smg-error-code") == "decode_server_error"
+    assert resp.json() == {"error": {"code": "decode_server_error"}}
+
+
+def test_distributed_post_accepts_legacy_two_tuple_error_envelope(monkeypatch):
+    from relax.utils import http_utils
+
+    actor = SimpleNamespace(
+        do_post=SimpleNamespace(remote=lambda *args, **kwargs: _ReturningRef((502, "bad gateway")))
+    )
+    monkeypatch.setattr(http_utils, "_distributed_post_enabled", True)
+    monkeypatch.setattr(http_utils, "_post_actors", [actor])
+
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        asyncio.run(http_utils.post("http://test/generate", {}, max_retries=1))
+
+    assert exc_info.value.response.status_code == 502
+    assert exc_info.value.response.text == "bad gateway"
 
 
 def test_distributed_post_success_envelope_preserves_payload(monkeypatch):
