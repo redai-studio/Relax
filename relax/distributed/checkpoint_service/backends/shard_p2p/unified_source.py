@@ -572,6 +572,8 @@ def _collect_direct_sources_core(
             )
 
     for info_name, raw_tensor, expected_shape, extra_attrs in items_iter:
+        if _MTP_RE.search(_normalize_global_name(info_name)) is not None:
+            continue
         value = raw_tensor.detach()
         if str(value.dtype) not in IPC_DTYPES or not value.is_contiguous() or value.numel() == 0:
             continue

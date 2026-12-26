@@ -1215,6 +1215,8 @@ class SGLangEngine(RayActor):
         load_format: str | None = None,
         flush_cache: bool = False,
         weight_version: str | None = None,
+        selector: str | None = None,
+        disable_draft_model: bool | None = None,
     ):
         """Update model weights from tensor data. The HTTP server will only
         post meta data, and the real weights will be copied directly from GPUs.
@@ -1229,6 +1231,10 @@ class SGLangEngine(RayActor):
         }
         if weight_version is not None:
             payload["weight_version"] = weight_version
+        if selector is not None:
+            payload["selector"] = selector
+        if disable_draft_model is not None:
+            payload["disable_draft_model"] = disable_draft_model
         return self._make_request(
             "update_weights_from_tensor",
             payload,
@@ -1263,6 +1269,7 @@ class SGLangEngine(RayActor):
                 break
         keys = (
             "model_path",
+            "revision",
             "device",
             "tp_size",
             "ep_size",
@@ -1276,6 +1283,7 @@ class SGLangEngine(RayActor):
             "elastic_ep_backend",
             "speculative_algorithm",
             "speculative_draft_model_path",
+            "speculative_draft_model_revision",
             "moe_runner_backend",
             "moe_a2a_backend",
             "json_model_override_args",

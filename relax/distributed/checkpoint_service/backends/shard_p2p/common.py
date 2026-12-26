@@ -175,8 +175,6 @@ def shard_p2p_admission_reason(
         return f"unsupported quantized weight sync ({qmethod!r})"
     if getattr(args, "use_megatron_fsdp", False):
         return "Megatron FSDP enabled"
-    if getattr(args, "sglang_speculative_algorithm", None):
-        return "speculative decoding enabled"
     sglang_dp = max(
         int(getattr(args, "sglang_dp_size", 1) or 1),
         int(getattr(args, "sglang_data_parallel_size", 1) or 1),
@@ -195,6 +193,4 @@ def shard_p2p_admission_reason(
     )
     if enable_dp_attn and sglang_pp > 1:
         return f"DP attention with pipeline parallelism enabled (pp_size={sglang_pp})"
-    if getattr(args, "enable_mtp_training", False):
-        return "MTP training enabled"
     return None

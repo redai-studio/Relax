@@ -2238,9 +2238,8 @@ def _make_connect_rollout_engines_harness(monkeypatch, uw, *, offload_train: boo
 
 
 def test_connect_rollout_engines_admits_dp_attention_and_rejects_spec_layout(monkeypatch) -> None:
-    """`connect_rollout_engines` keeps Shard P2P enabled when a receiver
-    reports `enable_dp_attention=True`, and disables it when speculative
-    decoding is active."""
+    """`connect_rollout_engines` keeps Shard P2P enabled for DP attention and
+    speculative layouts, and disables it for unsupported DP attention + PP > 1."""
     pytest.importorskip("megatron.core", reason="tensor weight updates require Megatron Core", exc_type=ImportError)
     pytest.importorskip(
         "sglang.srt.utils", reason="tensor weight updates require SGLang serialization", exc_type=ImportError
@@ -2250,7 +2249,8 @@ def test_connect_rollout_engines_admits_dp_attention_and_rejects_spec_layout(mon
     for layout, expected_enabled in (
         ({"enable_dp_attention": False, "device": "cuda"}, True),
         ({"enable_dp_attention": True, "device": "cuda"}, True),
-        ({"enable_dp_attention": False, "speculative_algorithm": "EAGLE", "device": "cuda"}, False),
+        ({"enable_dp_attention": False, "speculative_algorithm": "EAGLE", "device": "cuda"}, True),
+        ({"enable_dp_attention": True, "pp_size": 2, "device": "cuda"}, False),
     ):
         updater, fake_engine = _make_connect_rollout_engines_harness(monkeypatch, uw)
         monkeypatch.setattr(uw, "_query_receiver_layouts", lambda _engines, _group, cfg=layout: ([cfg], None))

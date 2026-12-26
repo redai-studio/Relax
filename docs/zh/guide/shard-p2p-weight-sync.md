@@ -135,9 +135,7 @@
 | **未适配的量化方案**（非 FP8 Blockwise / 非 MXFP4 `compressed-tensors` 的 `quantization_config`，如 INT4/AWQ/GPTQ） | 启动准入 | 已支持在线 FP8 Blockwise（`quant_method="fp8"`）与 MXFP4（`compressed-tensors` `mxfp4-pack-quantized`）；其余量化配置自动回退原生路径。 |
 | **LoRA 训练**（Merge 模式与 Adapter 模式） | 启动准入 | LoRA 推权仍使用原生合并/增量同步协议。 |
 | **Megatron FSDP**（`--use-megatron-fsdp`） | 启动准入 | 暂不支持 Megatron FSDP 参数切分直传。 |
-| **推测解码 / Draft Runner**（`--sglang-speculative-algorithm` 或 `--sglang-config` YAML 中配置 draft model） | 启动准入 & 接收端探测 | CLI 与 YAML 覆盖均会被拦截并回退原生同步。 |
 | **SGLang DP Attention + PP > 1**（`--sglang-attn-dp-size > 1` 与 `--sglang-pp-size > 1` 联用，含 YAML 配置） | 启动准入 & 接收端探测 | DP Attention 在 Rollout `PP=1` 时可用，与 Rollout `PP>1` 联用时自动回退原生同步（单独 Rollout `PP>1` 沿用基线准入，不承诺在当前上游 SGLang 版本下可用）。 |
-| **MTP 训练**（`--enable-mtp-training`） | 启动准入 | 启用 MTP 头训练时自动回退原生同步。 |
 | **重连时接收端布局探测失败** | 重连阶段 | 自动关闭 Shard P2P、清理旧引擎接收状态（Colocate 同步释放受限通信组标记并重新拉起原生 Megatron NCCL 通信组）并切回原生同步。 |
 
 ### 与其他权重同步参数的互斥与协同
@@ -156,6 +154,7 @@
 
 - 非连续张量、未适配的量化内核布局，以及转置 / 带 bias 的专家权重
 - `PP_last` 持有 `lm_head` 时的共享词表（`embed_tokens` / `word_embeddings`），交还原生路径确保首尾 PP 阶段双写一致
+- MTP / NextN 层（`--enable-mtp-training`）以及未与主模型共享存储的 draft `embed_tokens` / `lm_head`（如 `PP > 1` 独立词表或 `hot_token_id` 裁剪副本）自动回退原生路径，主模型权重继续走 Shard P2P 直传（仅开推测解码未开 MTP 训练时，冻结 draft 权重原样保留）
 - 其余未适配的 VLM 视觉塔权重（Qwen3.5 Vision QKV、Gemma-4 `attention_k_eq_v`、分离融合 GDN 投影、DeepSeek-V4 融合投影与 Kimi-K3/K3.1 布局已支持直传）以及 Qwen PLE n-gram 大表
 - 融合参数（如 QKV、`gate_up`）同一连通分量中存在未完整覆盖的切片时，整组原子回退原生路径，保证全 rank 数值一致
 

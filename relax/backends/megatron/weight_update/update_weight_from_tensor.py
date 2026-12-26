@@ -123,6 +123,7 @@ class UpdateWeightFromTensor:
         self._shard_p2p_source: Any = None
         self._shard_p2p_bound_engines: tuple[Any, ...] = ()
         self._shard_p2p_bound_gpu_counts: tuple[int, ...] = ()
+        self._shard_p2p_receiver_layouts: tuple[dict[str, Any], ...] = ()
         self._shard_p2p_sync_seq: int = 0
         self._shard_p2p_parallel_coords: tuple[int, ...] | None = None
         self._shard_p2p_fallback_group_kinds: frozenset[str] = frozenset()
@@ -203,6 +204,7 @@ class UpdateWeightFromTensor:
         self._ipc_engine = None
         self.actor_weight_retention_enabled = False
         self._shard_p2p_bound_engines = ()
+        self._shard_p2p_receiver_layouts = ()
         self.connect_rollout_engines(
             rollout_engines,
             rollout_engine_lock,
@@ -345,6 +347,7 @@ class UpdateWeightFromTensor:
         shard_p2p_disabled = False
         sp2p_layouts: list[dict] | None = None
         sp2p_err: str | None = None
+        self._shard_p2p_receiver_layouts = ()
         if self.use_distribute and getattr(self, "_shard_p2p_driver", None) is not None:
             from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
                 retire_rollout_engines,
@@ -395,9 +398,9 @@ class UpdateWeightFromTensor:
                 validate_shard_p2p_server_infos,
             )
 
-            # Query live receiver layouts so YAML --sglang-config overrides enabling
-            # speculative decoding / draft runners (which do not write back to Actor args)
-            # cleanly disable Shard P2P and fall back to native sync.
+            # Query live receiver layouts so YAML --sglang-config overrides (e.g.
+            # non-CUDA device, plain DP, DP-attention + PP > 1) cleanly disable
+            # Shard P2P and fall back to native sync.
             sp2p_layouts, sp2p_err = _query_receiver_layouts(self.rollout_engines, group)
             sp2p_reject = (
                 f"receiver layout query failed ({sp2p_err})"
@@ -438,9 +441,11 @@ class UpdateWeightFromTensor:
                 self._shard_p2p_fallback_group_kinds = frozenset()
                 if dist.get_rank(group=group) == 0:
                     logger.warning("Shard P2P disabled: %s; falling back to native weight sync", sp2p_reject)
-            elif tuple(self.rollout_engines) != self._shard_p2p_bound_engines:
-                self._shard_p2p_bound_engines = ()
-                self._shard_p2p_bound_gpu_counts = ()
+            else:
+                self._shard_p2p_receiver_layouts = tuple(sp2p_layouts or ())
+                if tuple(self.rollout_engines) != self._shard_p2p_bound_engines:
+                    self._shard_p2p_bound_engines = ()
+                    self._shard_p2p_bound_gpu_counts = ()
         placement = (tuple(colocate_gpu_offsets), tuple(colocate_gpu_counts))
         if self._ipc_placement not in (None, placement):
             raise ValueError("Weight sync cannot reconnect with changed IPC GPU placement")
@@ -1052,6 +1057,7 @@ class UpdateWeightFromTensor:
                 serialized_named_tensors=[serialized] * count_by_engine[id(engine)],
                 load_format=SHARD_P2P_LOADER,
                 flush_cache=False,
+                disable_draft_model=True,
             )
 
         return _launch
@@ -1063,6 +1069,7 @@ class UpdateWeightFromTensor:
             ConsistencyAuditSession,
             ShardP2PDriver,
             _raise_if_any_rank_failed,
+            layout_uses_target_checkpoint_for_draft,
         )
         from relax.distributed.checkpoint_service.backends.shard_p2p.unified_source import (
             UnifiedMegatronSource,
@@ -1127,6 +1134,12 @@ class UpdateWeightFromTensor:
                 if cur_device.type == "cuda":
                     clear_memory()
 
+            layouts = getattr(self, "_shard_p2p_receiver_layouts", ())
+            zero_draft: bool | list[bool] = (
+                [layout_uses_target_checkpoint_for_draft(layout) for layout in layouts]
+                if getattr(self.args, "enable_mtp_training", False) and len(layouts) == len(all_engines)
+                else False
+            )
             audit = ConsistencyAuditSession.capture_native_baseline(
                 engines=all_engines,
                 rank=rank,
@@ -1137,6 +1150,7 @@ class UpdateWeightFromTensor:
                 run_native_sync=_run_native_colocate,
                 post_baseline=_release_non_fallback_pgs,
                 baseline_log_suffix="; released non-fallback NCCL PGs",
+                zero_draft=zero_draft,
             )
 
         need_bind = self._shard_p2p_driver is None or self._shard_p2p_bound_engines != tuple(all_engines)
