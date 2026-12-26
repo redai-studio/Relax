@@ -65,8 +65,8 @@ an alert, which needs ``recover_windows`` consecutive clean windows.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Hashable, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Callable, Hashable, Sequence
 
 import numpy as np
 
