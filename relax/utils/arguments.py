@@ -16,6 +16,7 @@ from sglang_router.launch_router import RouterArgs
 from relax.algorithms import get_algorithm, list_algorithm_names
 from relax.backends.sglang.arguments import sglang_parse_args
 from relax.backends.sglang.arguments import validate_args as sglang_validate_args
+from relax.engine.draft.arguments import add_draft_training_arguments, normalize_draft_training_args
 from relax.engine.sft.data_pipeline_config import configure_sft_data_pipeline
 from relax.engine.sft.runtime import is_dpo_mode, is_offline_mode, is_sft_mode
 from relax.utils import device as device_utils
@@ -3246,6 +3247,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
         parser = add_genrm_arguments(parser)
         parser = add_rollout_buffer_arguments(parser)
         parser = add_mtp_training_arguments(parser)
+        parser = add_draft_training_arguments(parser)
         parser = add_ci_arguments(parser)
         parser = add_autoscaler_arguments(parser)
         parser = add_custom_megatron_plugins_arguments(parser)
@@ -5343,6 +5345,12 @@ def relax_validate_args(args):
         validate_async_checkpoint_args(args)
     _normalize_mtp_detach_paths(args)
     _normalize_mtp_only_training_args(args)
+    if getattr(args, "draft_algorithm", "none") != "none":
+        raise ValueError(
+            "--draft-algorithm is handled by relax/entrypoints/train_draft.py; "
+            "do not pass it to the RL/SFT training entrypoint"
+        )
+    normalize_draft_training_args(args)
 
     if args.enable_mtp_training:
         assert args.mtp_num_layers, "mtp_num_layers must be set when enable_mtp_training is set"
