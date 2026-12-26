@@ -275,24 +275,21 @@ def test_qsa_cute_rejects_unsupported_group_before_kernel_import(operator_import
 @pytest.mark.parametrize("bound_layout", [False, True])
 def test_mtp_physical_offsets_preserve_qsa_cp_producer_contract(operator_imports, bound_layout):
     """Execute installed Bridge MTP packed-parameter helper directly on CPU tensors."""
-    from dataclasses import dataclass
-
     from relax.backends.megatron.qsa_layout_metadata import bind_physical_layout, valid_physical_layout
     from relax.models.qwen3_8.ops.qsa_cute.cp import producer_bounds
 
     text_model = pytest.importorskip("megatron.bridge.models.qwen_vl.modelling_qwen3_vl.text_model")
-
-    @dataclass
-    class PackedFixture:
-        cu_seqlens_q: torch.Tensor
-        cu_seqlens_kv: torch.Tensor
-        cu_seqlens_q_padded: torch.Tensor
-        cu_seqlens_kv_padded: torch.Tensor
-        qkv_format: str = "thd"
+    from megatron.core.packed_seq_params import PackedSeqParams
 
     logical = torch.tensor([0, 5, 24], dtype=torch.int32)
     physical = torch.tensor([0, 8, 32], dtype=torch.int32)
-    original = PackedFixture(logical, logical, physical, physical)
+    original = PackedSeqParams(
+        qkv_format="thd",
+        cu_seqlens_q=logical,
+        cu_seqlens_kv=logical,
+        cu_seqlens_q_padded=physical,
+        cu_seqlens_kv_padded=physical,
+    )
     original.cp_partition_mode = "zigzag"
     original.qsa_select_offsets_cpu = (0, 8, 32)
     if bound_layout:

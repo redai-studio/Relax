@@ -6,10 +6,10 @@ from importlib import metadata
 from types import SimpleNamespace
 
 import pytest
+import torch
 from packaging.version import Version
 
 
-torch = pytest.importorskip("torch")
 try:
     _sglang_version = metadata.version("sglang")
 except metadata.PackageNotFoundError:
@@ -76,7 +76,7 @@ def test_kimi_packed_call_preserves_sequence_first_cp_layout(
     assert params.cu_seqlens_kv.tolist() == params.cu_seqlens_q.tolist()
 
 
-@pytest.mark.parametrize("cp,has_labels,has_mask", [(2, True, True), (1, False, False)])
+@pytest.mark.parametrize("cp,has_labels,has_mask", [(2, True, True), (2, True, False), (1, False, False)])
 def test_kimi_forward_returns_mask_only_when_present(cp: int, has_labels: bool, has_mask: bool, monkeypatch) -> None:
     modeling_kimi_k25_vl = pytest.importorskip("megatron.bridge.models.kimi_vl.modeling_kimi_k25_vl")
     from megatron.core import parallel_state
