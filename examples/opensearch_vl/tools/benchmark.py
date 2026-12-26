@@ -4,6 +4,7 @@
 
 import base64
 import hashlib
+import html
 import io
 import json
 import re
@@ -56,16 +57,66 @@ def _muse_extract_system_tools(processor, system_instruction: str | None) -> tup
     return cleaned.strip(), tools
 
 
-_MUSE_ASSISTANT_TOOL_BLOCK_RE = re.compile(
-    r"(?:<\|start\|>assistant\s+to=[^<\n]+<\|message\|>)?\s*<atem:function_calls>.*?</atem:function_calls>",
+_MUSE_CHANNEL_HEADER_PREFIX = r"(?:(?:<\|start\|>assistant\s+|^\s*)to=[^<\n]+<\|message\|>\s*)"
+_MUSE_CTRL_END_RE = r"(?:\s*(?:<\|eom\|>|<\|eot\|>|<\|end\|>))*"
+_MUSE_ATEM_FC_BLOCK_RE = re.compile(
+    rf"{_MUSE_CHANNEL_HEADER_PREFIX}?<atem:function_calls>.*?</atem:function_calls>{_MUSE_CTRL_END_RE}",
     re.DOTALL,
 )
-_MUSE_CHANNEL_TAG_RE = re.compile(r"<\|start\|>assistant\s+to=[^<\n]+<\|message\|>")
+_MUSE_ATEM_INVOKE_BLOCK_RE = re.compile(
+    rf"{_MUSE_CHANNEL_HEADER_PREFIX}?<atem:invoke\b.*?</atem:invoke>{_MUSE_CTRL_END_RE}",
+    re.DOTALL,
+)
+_MUSE_TO_TOOL_CALL_BLOCK_RE = re.compile(
+    r"(?:<\|start\|>assistant\s+|^\s*)to=tool_call<\|message\|>\s*\{.*?\}"
+    r"(?=\s*(?:<\|end\|>|<\|eot\|>|<\|eom\|>|<\|start\|>|$))",
+    re.DOTALL,
+)
+_MUSE_CHANNEL_TAG_RE = re.compile(_MUSE_CHANNEL_HEADER_PREFIX)
+_MUSE_CONTROL_TOKEN_RE = re.compile(r"(?:<\|eom\|>|<\|eot\|>|<\|end\|>)")
+
+
+def _format_atem_tool_calls(tool_calls) -> str:
+    """Serialize structured OpenAI ``tool_calls`` into Muse ATEM XML blocks."""
+    blocks: list[str] = []
+    for tc in tool_calls:
+        fn = tc.get("function") if isinstance(tc, dict) else getattr(tc, "function", None)
+        if fn is None:
+            continue
+        name = fn.get("name") if isinstance(fn, dict) else getattr(fn, "name", None)
+        raw_args = fn.get("arguments", {}) if isinstance(fn, dict) else getattr(fn, "arguments", {})
+        if not isinstance(name, str) or not name:
+            continue
+        if isinstance(raw_args, str):
+            args = json.loads(raw_args) if raw_args.strip() else {}
+        elif isinstance(raw_args, dict):
+            args = raw_args
+        else:
+            raise ValueError(f"Unsupported structured tool_call arguments type: {type(raw_args).__name__}")
+        if not isinstance(args, dict):
+            raise ValueError("Structured tool_call arguments must decode to a JSON object")
+        lines = [f'<atem:function_calls>\n<atem:invoke name="{html.escape(name, quote=True)}">']
+        for key, value in args.items():
+            if isinstance(value, bool):
+                rendered = "true" if value else "false"
+            elif value is None:
+                rendered = "null"
+            elif isinstance(value, (dict, list)):
+                rendered = json.dumps(value, ensure_ascii=False)
+            else:
+                rendered = str(value)
+            lines.append(
+                f'<atem:parameter name="{html.escape(str(key), quote=True)}">'
+                f"{html.escape(rendered, quote=False)}</atem:parameter>"
+            )
+        lines.append("</atem:invoke>\n</atem:function_calls>")
+        blocks.append("\n".join(lines))
+    return "\n".join(blocks)
 
 
 def _muse_parse_assistant_history(text: str, call_counter: list[int]) -> tuple[dict, dict, list[tuple[str, str]]]:
-    """Convert flat ``<think>...</think>...<atem:function_calls>...`` assistant text
-    back into structured Muse HF + OpenAI chat messages."""
+    """Convert flat ``<think>...</think>...`` assistant text back into structured
+    Muse HF + OpenAI chat messages."""
     reasoning = None
     body = text
     stripped = text.lstrip()
@@ -76,15 +127,17 @@ def _muse_parse_assistant_history(text: str, call_counter: list[int]) -> tuple[d
             body = stripped[close_pos + len("</think>") :]
 
     parsed_calls: list[dict] = []
-    if "<atem:function_calls>" in body or "<tool_call>" in body:
-        try:
-            parsed_calls = extract_calls(body)
-        except (ValueError, TypeError):
-            parsed_calls = []
+    try:
+        parsed_calls = extract_calls(body)
+    except (ValueError, TypeError):
+        parsed_calls = []
     if parsed_calls:
-        body = _MUSE_ASSISTANT_TOOL_BLOCK_RE.sub("", body)
+        body = _MUSE_ATEM_FC_BLOCK_RE.sub("", body)
+        body = _MUSE_ATEM_INVOKE_BLOCK_RE.sub("", body)
+        body = _MUSE_TO_TOOL_CALL_BLOCK_RE.sub("", body)
         body = re.sub(r"<tool_call>.*?</tool_call>", "", body, flags=re.DOTALL)
-    body = _MUSE_CHANNEL_TAG_RE.sub("", body).strip()
+    body = _MUSE_CHANNEL_TAG_RE.sub("", body)
+    body = _MUSE_CONTROL_TOKEN_RE.sub("", body).strip()
 
     hf_msg: dict = {"role": "assistant", "content": body}
     api_msg: dict = {"role": "assistant", "content": body}
@@ -255,6 +308,11 @@ class HTTPRunner:
             )
         choice = response.choices[0]
         text = choice.message.content or ""
+        raw_tool_calls = getattr(choice.message, "tool_calls", None) or []
+        if raw_tool_calls:
+            formatted_calls = _format_atem_tool_calls(raw_tool_calls)
+            if formatted_calls:
+                text = f"{text}\n{formatted_calls}" if text else formatted_calls
         reasoning = getattr(choice.message, "reasoning_content", None)
         if reasoning:
             text = "<think>" + reasoning + "</think>" + text
@@ -270,7 +328,9 @@ class HTTPRunner:
         if choice.finish_reason == "length":
             self.error = "context_limit"
             raise ValueError("Generation exhausted the 32K context budget")
-        if choice.finish_reason != "stop":
+        if choice.finish_reason not in ("stop", "tool_calls") or (
+            choice.finish_reason == "tool_calls" and not raw_tool_calls
+        ):
             self.error = "server_finish_error"
             raise ValueError(f"Model server ended the response with finish_reason={choice.finish_reason!r}")
         return {
