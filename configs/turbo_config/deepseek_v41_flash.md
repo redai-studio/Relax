@@ -70,7 +70,10 @@ The managed engines share a job-scoped admin key. To supply your own, mount the 
 
 ### Compare rollout settings
 
-The script enables `SGLANG_NPU_DSV41_FUSE_SINKHORN` and `SGLANG_NPU_DSV41_FUSE_DECODE` before graph capture. The first fuses the 4×4 mHC normalization. The second overlaps residual and shared expert computation, fuses partial RoPE, reuses attention metadata, skips padded expert rows and gathers all layers' expert IDs together. Both switches default to off outside this recipe.
+The script enables two switches before graph capture. Both default to off outside this recipe.
+
+- `SGLANG_NPU_DSV41_FUSE_SINKHORN` fuses the 4×4 mHC normalization.
+- `SGLANG_NPU_DSV41_FUSE_DECODE` overlaps residual and shared expert computation, fuses partial RoPE, reuses attention metadata, skips padded expert rows and gathers expert IDs across layers. Before replaying the 8- or 16-row BF16 graph, one kernel updates both sets of compressed KV indices. Inside the graph, inverse RoPE masks padded rows. Adjacent mHC sublayers share a kernel for the residual update and the next input, preserving the intermediate BF16 rounding.
 
 Run each command separately with fresh engines. Keep weight sync and routing fixed when measuring the decode kernels. Changing the router can change request placement and sampled responses.
 
