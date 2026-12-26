@@ -6,12 +6,16 @@ from __future__ import annotations
 
 import copy
 import json
-from argparse import Namespace
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 from relax.utils.agentic_obs.config import resolve_agentic_obs_config, write_manifest
 from relax.utils.agentic_obs.records import ExportStageRecord
 from relax.utils.agentic_obs.writers import JsonlAppender, best_effort, snapshot_size, submit_background
+
+
+if TYPE_CHECKING:
+    from argparse import Namespace
+    from pathlib import Path
 
 
 # Explicitly select task metadata instead of dumping args (which can include

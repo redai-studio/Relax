@@ -3,15 +3,14 @@
 slots."""
 
 import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 import torch
 from torch.utils.checkpoint import checkpoint
 
 from relax.models.qwen3_8.ops.qsa_mixed_ops.bits_to_ids import bits_to_ids
-from tests.cpu.backends.megatron.test_qsa_flex_mask_replay import _load_functions
-from tests.cpu.backends.megatron.test_qsa_mixed_checkpoint import ROOT, _load, checkpoint_modules  # noqa: F401
+from tests.cpu.backends.megatron.test_qsa_mixed_checkpoint import checkpoint_modules  # noqa: F401
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA and Triton")
@@ -35,7 +34,7 @@ def test_bits_to_ids_preserves_sparse_blocks_and_empty_rows(position_dtype):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA and Triton")
 def test_preserved_bits_checkpoint_replays_each_microbatch(checkpoint_modules, monkeypatch):  # noqa: F811
-    import relax.models.qwen3_8 as qwen38
+    from relax.models.qwen3_8 import qsa_cp as replay
 
     qsa, _, mixed = checkpoint_modules
     for name, value in {
@@ -49,15 +48,6 @@ def test_preserved_bits_checkpoint_replays_each_microbatch(checkpoint_modules, m
         "MIXED_FLEX_MAX_LEN": "0",
     }.items():
         monkeypatch.setenv("RELAX_QWEN38_QSA_" + name, value)
-    replay = ModuleType("relax.models.qwen3_8.qsa_cp")
-    monkeypatch.setitem(sys.modules, replay.__name__, replay)
-    _load_functions("qsa_cp.py", {"_ReplayTape", "_cached", "_with_replay", "_indexer_forward"}, replay.__dict__)
-    replay._active_tape = replay.ContextVar("test_preserved_bits_tape", default=None)
-    replay.torch = torch
-    dispatch = _load(monkeypatch, "relax.models.qwen3_8.qsa_dispatch", ROOT / "relax/models/qwen3_8/qsa_dispatch.py")
-    monkeypatch.setattr(qwen38, "qsa_dispatch", dispatch, raising=False)
-    replay.qsa_dispatch = dispatch
-    _load(monkeypatch, "relax.models.qwen3_8.qsa_select", ROOT / "relax/models/qwen3_8/qsa_select.py")
     monkeypatch.setitem(
         sys.modules,
         "relax.backends.megatron.qsa_layout_metadata",

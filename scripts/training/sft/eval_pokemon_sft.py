@@ -87,7 +87,7 @@ def build_messages(conversations: list[dict], images: list[Any] | None) -> tuple
     if image_parts:
         for t in input_turns:
             if t["role"] == "user":
-                t["content"] = image_parts + [{"type": "text", "text": t["content"]}]
+                t["content"] = [*image_parts, {"type": "text", "text": t["content"]}]
                 break
 
     return input_turns, reference

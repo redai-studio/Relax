@@ -27,8 +27,9 @@
 # attribute attached to each flat buffer.
 
 import os
-from contextlib import nullcontext
-from typing import Any, ContextManager, Iterator, List, Optional, Protocol, Tuple
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, nullcontext
+from typing import Any, Protocol
 
 import torch
 
@@ -114,7 +115,7 @@ class _OffloadStrategy(Protocol):
 
     def reload(self) -> None: ...
 
-    def disable_during_update(self) -> ContextManager: ...
+    def disable_during_update(self) -> AbstractContextManager: ...
 
 
 class _TmsOffloadStrategy:
@@ -130,7 +131,7 @@ class _TmsOffloadStrategy:
 
         torch_memory_saver.resume()
 
-    def disable_during_update(self) -> ContextManager:
+    def disable_during_update(self) -> AbstractContextManager:
         # Weight update allocates temp buffers that must NOT be tracked by TMS
         # (they'd be double-counted / paused on the next sleep).
         from torch_memory_saver import torch_memory_saver
@@ -142,7 +143,7 @@ class _SelectiveOffloadStrategy:
     """Selective, application-level CPU offload of the live Megatron train
     state."""
 
-    def __init__(self, model: Optional[List], optimizer, args) -> None:
+    def __init__(self, model: list | None, optimizer, args) -> None:
         self.model = model
         self.optimizer = optimizer
         self._actor_weights_pending_release = False
@@ -204,10 +205,9 @@ class _SelectiveOffloadStrategy:
                 # than the flat-buffer list exposed by ordinary Megatron DDP.
                 if buffers is None or callable(buffers):
                     continue
-                for buffer in buffers:
-                    yield buffer
+                yield from buffers
 
-    def _iter_fsdp_buffers(self) -> Iterator[Tuple[object, bool]]:
+    def _iter_fsdp_buffers(self) -> Iterator[tuple[object, bool]]:
         """Yield Megatron-FSDP persistent buffers and whether their data must
         survive.
 
@@ -235,7 +235,7 @@ class _SelectiveOffloadStrategy:
                 if grad_buffer is not None:
                     yield grad_buffer, False
 
-    def _iter_unique_fsdp_storages(self) -> Iterator[Tuple[object, bool]]:
+    def _iter_unique_fsdp_storages(self) -> Iterator[tuple[object, bool]]:
         """Yield one representative for each live FSDP storage allocation.
 
         Megatron-FSDP packs several gradient buffers into one dtype-level
@@ -610,7 +610,7 @@ class _SelectiveOffloadStrategy:
         gc.collect()
         device_module.empty_cache()
 
-    def disable_during_update(self) -> ContextManager:
+    def disable_during_update(self) -> AbstractContextManager:
         # Selective offload doesn't hook the allocator, so nothing to disable.
         #
         # This is also deliberately NOT the place to toggle expandable_segments. Enabling
@@ -639,7 +639,7 @@ class MegatronTrainStateOffloader:
     is a no-op.
     """
 
-    def __init__(self, model: Optional[List], optimizer, args) -> None:
+    def __init__(self, model: list | None, optimizer, args) -> None:
         self.enabled: bool = bool(args.offload_train)
         self.uses_tms: bool = False
 
@@ -756,7 +756,7 @@ class MegatronTrainStateOffloader:
             raise RuntimeError("Source weight sync requires selective train-state offload")
         return self._strategy.finish_weight_sync()
 
-    def disable_during_update(self) -> ContextManager:
+    def disable_during_update(self) -> AbstractContextManager:
         """Context manager wrapping weight update so offload bookkeeping stays
         consistent."""
         if not self.enabled:

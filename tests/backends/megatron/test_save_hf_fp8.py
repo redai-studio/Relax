@@ -21,17 +21,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
 
-
-torch = pytest.importorskip("torch")
-pytest.importorskip("safetensors")
-
-try:
-    from relax.backends.megatron import model as model_mod  # noqa: E402
-except (ImportError, AssertionError) as _exc:
-    pytest.skip(f"relax.backends.megatron.model unavailable: {_exc}", allow_module_level=True)
-
-from relax.utils.quant_cast import fp8_checkpoint as checkpoint_mod  # noqa: E402
+from relax.backends.megatron import model as model_mod
+from relax.utils.quant_cast import fp8_checkpoint as checkpoint_mod
 
 
 class _FakeSource:
@@ -108,13 +101,15 @@ class TestApplyFp8QuantizationConfig:
         assert qc["modules_to_not_convert"] == ["lm_head", "norm"]
 
     def test_noop_when_config_missing(self, tmp_path):
-        # Should not raise if config.json isn't there.
+        # Should not raise or create config.json if it isn't there.
+        cfg_path = tmp_path / "config.json"
         model_mod._apply_fp8_quantization_config(
-            str(tmp_path / "config.json"),
+            str(cfg_path),
             strategy="tensor",
             block_size=None,
             modules_to_not_convert=[],
         )
+        assert not cfg_path.exists()
 
     def test_tensor_strategy_writes_no_block_size(self, tmp_path):
         cfg_path = tmp_path / "config.json"
@@ -226,7 +221,7 @@ class TestSaveHfModelFp8Branch:
         # Force the non-distributed WORLD-rank-0 branch.
         monkeypatch.setattr(model_mod.torch.distributed, "is_initialized", lambda: False)
 
-        import relax.utils.hf_export as hf_export
+        from relax.utils import hf_export
 
         reconcile_calls = []
         monkeypatch.setattr(

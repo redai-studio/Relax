@@ -153,12 +153,11 @@ SGLANG_ARGS=(
    --sglang-device npu
    --sglang-chunked-prefill-size 8192
    --sglang-max-prefill-tokens 8192
-   --sglang-enable-dp-attention
-   --sglang-enable-dp-lm-head
+   --sglang-attn-dp-size 1
    --sglang-attention-backend ascend
    --sglang-max-mamba-cache-size 352
    --sglang-mamba-ssm-dtype bfloat16
-   --sglang-mamba-scheduler-strategy extra_buffer
+   --sglang-mamba-radix-cache-strategy extra_buffer
    --sglang-speculative-algorithm NEXTN
    --sglang-speculative-num-steps 2
    --sglang-speculative-eagle-topk 1

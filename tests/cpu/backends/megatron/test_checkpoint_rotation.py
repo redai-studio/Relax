@@ -2,36 +2,35 @@
 
 """Execute the actor's save method with a controlled persistence boundary."""
 
-import ast
-import os
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from relax.utils.agentic_obs.run_hooks import annotate_failure_stage
+from relax.backends.megatron import actor as actor_module
+from relax.backends.megatron.actor import MegatronTrainRayActor
 from relax.utils.rotate_ckpt import rotate_ckpt
+from relax.utils.timer import Timer
+
+
+@pytest.fixture(autouse=True)
+def _isolated_train_wait_timer(monkeypatch):
+    timing_state = Timer()
+    monkeypatch.setattr(timing_state, "timers", {})
+    monkeypatch.setattr(timing_state, "start_time", {})
+    monkeypatch.setattr(timing_state, "start_info", {})
+    monkeypatch.setattr(timing_state, "records", [])
+    timing_state.start("train_wait")
 
 
 @pytest.fixture
 def save_method():
-    source = Path(__file__).resolve().parents[4] / "relax/backends/megatron/actor.py"
-    cls = next(
-        n
-        for n in ast.parse(source.read_text()).body
-        if isinstance(n, ast.ClassDef) and n.name == "MegatronTrainRayActor"
-    )
-    method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "save_model")
-    method.decorator_list = []
-    namespace = {"os": os}
-    exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), namespace)
-    return namespace["save_model"], namespace
+    return MegatronTrainRayActor.save_model
 
 
 @pytest.mark.parametrize("rank,fail", [(0, False), (1, False), (0, True)])
-def test_checkpoint_sync_rotation_follows_successful_save(save_method, rank, fail):
-    method, namespace = save_method
+def test_checkpoint_sync_rotation_follows_successful_save(save_method, monkeypatch, rank, fail):
+    method = save_method
     events = []
     group = object()
 
@@ -41,17 +40,15 @@ def test_checkpoint_sync_rotation_follows_successful_save(save_method, rank, fai
             raise OSError("save failed")
 
     def get_rank(*, group):
-        assert group is namespace["get_gloo_group"]()
+        assert group is actor_module.get_gloo_group()
         return rank
 
-    namespace.update(
-        {
-            "dist": SimpleNamespace(get_rank=get_rank, barrier=lambda **kw: events.append("barrier")),
-            "get_gloo_group": lambda: group,
-            "save": save,
-            "rotate_ckpt": lambda *a, **kw: events.append("rotate"),
-        }
+    monkeypatch.setattr(
+        actor_module, "dist", SimpleNamespace(get_rank=get_rank, barrier=lambda **kw: events.append("barrier"))
     )
+    monkeypatch.setattr(actor_module, "get_gloo_group", lambda: group)
+    monkeypatch.setattr(actor_module, "save", save)
+    monkeypatch.setattr(actor_module, "rotate_ckpt", lambda *a, **kw: events.append("rotate"))
     actor = SimpleNamespace(
         args=SimpleNamespace(
             debug_rollout_only=False,
@@ -78,7 +75,7 @@ def test_checkpoint_sync_rotation_follows_successful_save(save_method, rank, fai
 @pytest.mark.parametrize("rotate", [False, True])
 @pytest.mark.parametrize("failure", [None, "save", "finalize"])
 def test_checkpoint_async_preserves_recovery_point(save_method, monkeypatch, tmp_path, rotate, failure):
-    method, namespace = save_method
+    method = save_method
     old = tmp_path / "iter_0000019"
     old.mkdir()
     tracker = tmp_path / "latest_checkpointed_iteration.txt"
@@ -113,12 +110,12 @@ def test_checkpoint_async_preserves_recovery_point(save_method, monkeypatch, tmp
     monkeypatch.setitem(
         sys.modules, "megatron.training.async_utils", SimpleNamespace(maybe_finalize_async_save=finalize)
     )
-    namespace.update(
-        dist=SimpleNamespace(get_rank=lambda **kwargs: 0, barrier=lambda **kwargs: None),
-        get_gloo_group=lambda: object(),
-        save=save,
-        rotate_ckpt=rotate_ckpt,
+    monkeypatch.setattr(
+        actor_module, "dist", SimpleNamespace(get_rank=lambda **kwargs: 0, barrier=lambda **kwargs: None)
     )
+    monkeypatch.setattr(actor_module, "get_gloo_group", lambda: object())
+    monkeypatch.setattr(actor_module, "save", save)
+    monkeypatch.setattr(actor_module, "rotate_ckpt", rotate_ckpt)
     actor = SimpleNamespace(
         args=SimpleNamespace(
             debug_rollout_only=False,
@@ -167,7 +164,7 @@ def test_checkpoint_async_preserves_recovery_point(save_method, monkeypatch, tmp
 def test_checkpoint_async_entry_skips_rotation_without_an_older_commit(
     save_method, monkeypatch, tmp_path, tracker_value
 ):
-    method, namespace = save_method
+    method = save_method
     old = tmp_path / "iter_0000019"
     old.mkdir()
     (tmp_path / "iter_0000023").mkdir()
@@ -183,12 +180,12 @@ def test_checkpoint_async_entry_skips_rotation_without_an_older_commit(
         "megatron.training.async_utils",
         SimpleNamespace(maybe_finalize_async_save=lambda **kwargs: None),
     )
-    namespace.update(
-        dist=SimpleNamespace(get_rank=lambda **kwargs: 0, barrier=lambda **kwargs: None),
-        get_gloo_group=lambda: object(),
-        save=save,
-        rotate_ckpt=rotate_ckpt,
+    monkeypatch.setattr(
+        actor_module, "dist", SimpleNamespace(get_rank=lambda **kwargs: 0, barrier=lambda **kwargs: None)
     )
+    monkeypatch.setattr(actor_module, "get_gloo_group", lambda: object())
+    monkeypatch.setattr(actor_module, "save", save)
+    monkeypatch.setattr(actor_module, "rotate_ckpt", rotate_ckpt)
     actor = SimpleNamespace(
         args=SimpleNamespace(
             debug_rollout_only=False,
@@ -214,7 +211,7 @@ def test_checkpoint_async_entry_skips_rotation_without_an_older_commit(
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("failure", [None, "finalize", "sidecar"])
 def test_checkpoint_async_dpo_rotation_requires_sidecar(save_method, monkeypatch, rank, failure):
-    method, namespace = save_method
+    method = save_method
     events = []
 
     def finalize(*, blocking):
@@ -231,14 +228,16 @@ def test_checkpoint_async_dpo_rotation_requires_sidecar(save_method, monkeypatch
     monkeypatch.setitem(
         sys.modules, "megatron.training.async_utils", SimpleNamespace(maybe_finalize_async_save=finalize)
     )
-    namespace.update(
-        dist=SimpleNamespace(get_rank=lambda **kwargs: rank, barrier=lambda **kwargs: events.append("barrier")),
-        get_gloo_group=lambda: object(),
-        save=lambda *args, **kwargs: events.append("save"),
-        rotate_ckpt=lambda *args, **kwargs: events.append("rotate"),
-        write_reference_identity=sidecar,
-        reference_identity_path=lambda *args: None,
+    monkeypatch.setattr(
+        actor_module,
+        "dist",
+        SimpleNamespace(get_rank=lambda **kwargs: rank, barrier=lambda **kwargs: events.append("barrier")),
     )
+    monkeypatch.setattr(actor_module, "get_gloo_group", lambda: object())
+    monkeypatch.setattr(actor_module, "save", lambda *args, **kwargs: events.append("save"))
+    monkeypatch.setattr(actor_module, "rotate_ckpt", lambda *args, **kwargs: events.append("rotate"))
+    monkeypatch.setattr(actor_module, "write_reference_identity", sidecar)
+    monkeypatch.setattr(actor_module, "reference_identity_path", lambda *args: None)
     actor = SimpleNamespace(
         args=SimpleNamespace(
             debug_rollout_only=False,
@@ -274,22 +273,8 @@ def test_checkpoint_async_dpo_rotation_requires_sidecar(save_method, monkeypatch
 
 @pytest.mark.parametrize("failure", ["write", "previous_async", "final_async"])
 def test_checkpoint_failure_annotation_covers_write_and_async_finalization(monkeypatch, tmp_path, failure):
-    import sys
     from types import ModuleType
 
-    source = Path(__file__).resolve().parents[4] / "relax/backends/megatron/actor.py"
-    cls = next(
-        n
-        for n in ast.parse(source.read_text()).body
-        if isinstance(n, ast.ClassDef) and n.name == "MegatronTrainRayActor"
-    )
-    method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "save_model")
-    # Keep the actual observability decorator; isolate the unrelated timer.
-    method.decorator_list = [
-        node
-        for node in method.decorator_list
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "annotate_failure_stage"
-    ]
     error = OSError("Disk quota exceeded")
     finalizations = []
 
@@ -308,15 +293,10 @@ def test_checkpoint_failure_annotation_covers_write_and_async_finalization(monke
             raise error
 
     group = object()
-    namespace = {
-        "annotate_failure_stage": annotate_failure_stage,
-        "os": os,
-        "dist": SimpleNamespace(get_rank=lambda **kw: 0, barrier=lambda **kw: None),
-        "get_gloo_group": lambda: group,
-        "save": save,
-        "rotate_ckpt": lambda *a, **kw: None,
-    }
-    exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), namespace)
+    monkeypatch.setattr(actor_module, "dist", SimpleNamespace(get_rank=lambda **kw: 0, barrier=lambda **kw: None))
+    monkeypatch.setattr(actor_module, "get_gloo_group", lambda: group)
+    monkeypatch.setattr(actor_module, "save", save)
+    monkeypatch.setattr(actor_module, "rotate_ckpt", lambda *a, **kw: None)
     actor = SimpleNamespace(
         args=SimpleNamespace(
             debug_rollout_only=False,
@@ -335,6 +315,6 @@ def test_checkpoint_failure_annotation_covers_write_and_async_finalization(monke
         _flush_resident_sft_parameters=lambda: None,
     )
     with pytest.raises(OSError) as caught:
-        namespace["save_model"](actor, 7, force_sync=True)
+        MegatronTrainRayActor.save_model(actor, 7, force_sync=True)
     assert caught.value is error and error._relax_run_failure_stage == "checkpoint"
     assert len(finalizations) == {"write": 0, "previous_async": 1, "final_async": 2}[failure]

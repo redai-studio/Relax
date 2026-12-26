@@ -5,7 +5,7 @@ Relax."""
 
 import re
 from fnmatch import fnmatchcase
-from typing import Iterable, Tuple
+from typing import Iterable
 
 import torch
 
@@ -21,7 +21,7 @@ VISION_REGION_TOKENS = ("vision_model", "visual", "vit", "image_encoder", "proje
 _LORA_NO_MATCH_SENTINEL = "__relax_lora_no_match__"
 
 
-def count_adapter_parameters(model) -> Tuple[int, int, float]:
+def count_adapter_parameters(model) -> tuple[int, int, float]:
     """Count the number of trainable adapter parameters.
 
     Args:
@@ -143,6 +143,7 @@ def convert_megatron_to_sglang_target_modules(
 
     Args:
         megatron_modules: List of Megatron-style module names.
+        model_type: For ``qwen4_moe``, map ``in_proj`` to both ``in_proj_qkvz`` and ``in_proj_ba``.
 
     Returns:
         List of SGLang-style module names with duplicates removed.
@@ -174,7 +175,7 @@ _LORA_TENSOR_SUFFIXES = (
 )
 
 
-def _split_lora_tensor_name(name: str) -> Tuple[str, str] | None:
+def _split_lora_tensor_name(name: str) -> tuple[str, str] | None:
     """Split ``<module path>.lora_A|B[.default].weight`` into ``(module_path,
     suffix)``.
 
@@ -210,6 +211,7 @@ def repack_gdn_adapter_for_sglang(
 
     Args:
         adapter: HF-named adapter tensors as returned by ``bridge.export_adapter_weights``.
+        model_type: For ``qwen4_moe``, retain the gate weights as ``in_proj_ba``.
 
     Returns:
         The adapter with every GDN ``in_proj`` group replaced by its fused counterpart.
@@ -509,8 +511,10 @@ def write_hf_peft_adapter(
     Args:
         merged: Full (TP-gathered, PP-merged) adapter tensors keyed by HF name.
         adapter_dir: Target directory (created if missing).
-        lora_rank/lora_alpha/target_modules/lora_dropout: PEFT config written to
-            ``adapter_config.json`` (HF-style target module names).
+        lora_rank: Rank of the LoRA adapter matrices.
+        lora_alpha: Scaling parameter for the LoRA update.
+        target_modules: HF-style names of the modules targeted by the adapter.
+        lora_dropout: Dropout probability for the LoRA layers.
         task_type: PEFT task type; ``FEATURE_EXTRACTION`` for diffusion DiTs.
 
     Returns:
@@ -586,7 +590,7 @@ def extract_lora_delta(
     new_lora_state: dict[str, torch.Tensor],
     old_lora_state: dict[str, torch.Tensor] | None = None,
     threshold: float = 1e-6,
-) -> Tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
     """Compute the change (delta) of LoRA parameters between two syncs.
 
     Used by adapter mode's incremental sync: the first sync returns the full state,

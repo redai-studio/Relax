@@ -14,7 +14,7 @@ from concurrent.futures import Executor
 from dataclasses import dataclass, field
 from functools import partial
 from io import BytesIO
-from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Sequence, Tuple, cast
+from typing import Any, Awaitable, Callable, Dict, List, Literal, Sequence, Tuple, cast
 
 import httpx
 import numpy as np
@@ -40,7 +40,7 @@ from relax.agentic.pipeline import (
 from relax.agentic.pipeline.chat_template import render_prompt
 from relax.agentic.pipeline.session_capacity import SessionCapacity, SessionReservation
 from relax.agentic.profile import mark_sample_agentic_event
-from relax.agentic.session.state import check_messages
+from relax.agentic.session.state import _multimodal_inputs_from_messages, check_messages
 from relax.agentic.startup_metrics import aggregate_first_request_metrics
 from relax.backends.sglang.admin_auth import admin_request_headers, get_engine_admin_headers
 from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
@@ -132,7 +132,6 @@ class AgenticCompilerResources:
 
 def load_agentic_compiler_resources(args: Namespace) -> AgenticCompilerResources:
     """Load compiler resources used by one SessionShard."""
-
     from relax.utils.data.processing_utils import configure_encode_executor, load_processor, load_tokenizer
 
     prepare_model_maybe_update_args(args, completeness="metadata")
@@ -254,8 +253,10 @@ class SGLangMessageCompiler:
         self.use_audio_in_video = use_audio_in_video
         self.multimodal_config = multimodal_config
         self.cpu_executor = cpu_executor
-        self._capture_generation_prompt = False
-        if reasoning_parser:
+        self._capture_generation_prompt = callable(
+            getattr(self.template_adapter, "visible_content_token_spans", None)
+        ) or callable(getattr(self.template_adapter, "should_force_reasoning", None))
+        if not self._capture_generation_prompt and reasoning_parser:
             from sglang.srt.parser.reasoning_parser import ReasoningParser
 
             self._capture_generation_prompt = hasattr(ReasoningParser, "for_generation")
@@ -268,7 +269,10 @@ class SGLangMessageCompiler:
         observation: bool = False,
         previous_message: dict[str, Any] | None = None,
         previous_token: int | None = None,
+        image_count: int = 0,
     ) -> tuple[str, list[int], int, dict[str, float], str | None]:
+        from relax.utils.data.processing_utils import encode_rollout_prompt
+
         template_started_at = time.monotonic()
         prompt_text, prefix, generation_prompt = render_prompt(
             self.tokenizer,
@@ -284,8 +288,8 @@ class SGLangMessageCompiler:
         template_elapsed_s = time.monotonic() - template_started_at
 
         tokenize_started_at = time.monotonic()
-        trim_length = len(self.tokenizer.encode(prefix, add_special_tokens=False)) if prefix else 0
-        backend_prompt_ids = list(self.tokenizer.encode(prompt_text, add_special_tokens=False))
+        trim_length = len(encode_rollout_prompt(self.tokenizer, prefix, 0)) if prefix else 0
+        backend_prompt_ids = encode_rollout_prompt(self.tokenizer, prompt_text, image_count)
         if trim_length:
             backend_prompt_ids = backend_prompt_ids[trim_length:]
         if observation and generation_prompt:
@@ -335,6 +339,7 @@ class SGLangMessageCompiler:
                 from relax.utils.data.processing_utils import (
                     adapt_processor_kwargs,
                     expand_kimi_k25_placeholders,
+                    extract_processor_input_ids,
                     remap_mm_train_inputs,
                 )
 
@@ -347,7 +352,7 @@ class SGLangMessageCompiler:
                     },
                 )
                 processor_output = self.processor(text=prompt_text, **processor_kwargs)
-                prompt_ids = list(processor_output["input_ids"][0])
+                prompt_ids = extract_processor_input_ids(processor_output)
                 train_inputs = {
                     key: (torch.from_numpy(value) if isinstance(value, np.ndarray) else value)
                     for key, value in processor_output.items()
@@ -433,6 +438,16 @@ class SGLangMessageCompiler:
         previous_token: int | None = None,
     ) -> EncodedMessages:
         total_started_at = time.monotonic()
+        order_fn = getattr(self.template_adapter, "order_messages", None)
+        if callable(order_fn):
+            ordered_messages = order_fn(messages, previous_message if observation else None)
+            if ordered_messages != messages:
+                messages = ordered_messages
+                if multimodal_inputs is not None:
+                    rebuilt = _multimodal_inputs_from_messages(ordered_messages)
+                    if rebuilt is not None:
+                        multimodal_inputs = rebuilt
+        image_count = sum(1 for value in ((multimodal_inputs or {}).get("images") or ()) if value is not None)
         loop = asyncio.get_running_loop()
         prompt_future = loop.run_in_executor(
             self.cpu_executor,
@@ -443,6 +458,7 @@ class SGLangMessageCompiler:
             observation,
             previous_message,
             previous_token,
+            image_count,
         )
         if multimodal_inputs is not None:
             multimodal_future = loop.run_in_executor(
@@ -483,6 +499,15 @@ class SGLangMessageCompiler:
             )
             train_prompt_ids, multimodal_train_inputs, processor_timing = processor_result
             image_data, audio_data, video_data, media_timing = media_result
+
+        trim_fn = getattr(self.template_adapter, "trim_observation_boundary", None)
+        if observation and previous_token is not None and callable(trim_fn):
+            train_prompt_ids, backend_prompt_ids = trim_fn(
+                self.tokenizer,
+                previous_token,
+                train_prompt_ids,
+                backend_prompt_ids,
+            )
 
         timing = {
             key: value
@@ -1164,11 +1189,11 @@ class _SessionShardBinding:
     actor_name: str
     handle: Any
     node_id: str = ""
-    group_streams: Dict[str, "RuntimeGroupStream"] = field(default_factory=dict)
+    group_streams: Dict[str, RuntimeGroupStream] = field(default_factory=dict)
     observed_revision: int = 0
     revision_changed: asyncio.Event = field(default_factory=asyncio.Event)
-    observer_task: Optional["asyncio.Task[None]"] = None
-    state_change_ref: Optional[Any] = None
+    observer_task: asyncio.Task[None] | None = None
+    state_change_ref: Any | None = None
     first_request_cursor: dict[str, Any] | None = None
 
 
@@ -1177,8 +1202,8 @@ class _SessionResultRef:
     """Driver-local completion ref addressed by the Session token."""
 
     session_id: str
-    completion: "asyncio.Future[SessionExport | None]"
-    take_task: Optional["asyncio.Task[None]"] = None
+    completion: asyncio.Future[SessionExport | None]
+    take_task: asyncio.Task[None] | None = None
 
 
 @dataclass(eq=False)
@@ -1187,7 +1212,7 @@ class _GroupShardReservation:
     handoff."""
 
     shard: _SessionShardBinding
-    launch_decision: Optional[asyncio.Future[bool]]
+    launch_decision: asyncio.Future[bool] | None
     released: asyncio.Event = field(default_factory=asyncio.Event)
     session_capacity: SessionReservation | None = None
     missing_release_receipt: bool = False
@@ -1203,14 +1228,14 @@ class RuntimeGroupStream:
 
     group_id: str
     shard: _SessionShardBinding
-    first_request_barrier: "asyncio.Future[bool]"
+    first_request_barrier: asyncio.Future[bool]
     session_results: Tuple[_SessionResultRef, ...]
     interrupted: bool = False
     protected: bool = False
     dropping: bool = False
     stop_reason: tuple[str, str, str] | None = None
     eager_session_generation: bool = False
-    preparation_task: Optional["asyncio.Task[None]"] = None
+    preparation_task: asyncio.Task[None] | None = None
     closing: bool = False
     runtime_admitted: bool = False
     recoverable_infra_failed: bool = False
@@ -1218,7 +1243,6 @@ class RuntimeGroupStream:
 
 def agentic_eval_concurrency_from_args(args: Namespace, eval_group_size: int) -> int:
     """Resolve the resident Eval Group capacity for one dataset."""
-
     if args.agentic_eval_concurrency is not None:
         return args.agentic_eval_concurrency
     train_session_capacity = args.agentic_concurrency * args.n_samples_per_prompt
@@ -1297,7 +1321,6 @@ class RuntimeDomain:
 
     def set_progress_callback(self, callback: Callable[[], None]) -> None:
         """Connect actor-local changes to the resident control loop."""
-
         self._progress_callback = callback
 
     @classmethod
@@ -1308,13 +1331,12 @@ class RuntimeDomain:
         concurrency: int,
         *,
         standalone_eager_session_generation: bool = False,
-    ) -> "RuntimeDomain":
+    ) -> RuntimeDomain:
         """Borrow Shard handles from the named Ray Serve deployment.
 
         Frequent control and terminal-data RPCs go directly to their Shard
         owners.
         """
-
         from ray import serve
 
         service = serve.get_app_handle(AGENTIC_CHAT_API_SERVICE_NAME)
@@ -1340,7 +1362,6 @@ class RuntimeDomain:
     @property
     def resident_group_count(self) -> int:
         """Derive Runtime residency from Shard group capabilities."""
-
         return sum(len(shard.group_streams) for shard in self._shards)
 
     @property
@@ -1380,7 +1401,6 @@ class RuntimeDomain:
     @property
     def interrupted_group_ids(self) -> Tuple[str, ...]:
         """Derive close credit from current handles and Shard tokens."""
-
         return tuple(
             stream.group_id for shard in self._shards for stream in shard.group_streams.values() if stream.interrupted
         )
@@ -1388,13 +1408,12 @@ class RuntimeDomain:
     async def prepare_group(
         self,
         group_input: GroupInput,
-        launch_decision: Optional[asyncio.Future[bool]] = None,
-    ) -> Optional[RuntimeGroupStream]:
+        launch_decision: asyncio.Future[bool] | None = None,
+    ) -> RuntimeGroupStream | None:
         """Register every member and return a leaseable Group capability.
 
         Members may reach their first IR independently after registration.
         """
-
         prepare_started_at = time.monotonic()
         prepare_started_at_utc = utc_now()
         group_id = group_input.group_id
@@ -1526,7 +1545,7 @@ class RuntimeDomain:
         preparation."""
         self._inventory.record_group(group_input.group_id, group_input.samples)
 
-    def _session_preparation_done(self, stream: RuntimeGroupStream, task: "asyncio.Task[None]") -> None:
+    def _session_preparation_done(self, stream: RuntimeGroupStream, task: asyncio.Task[None]) -> None:
         if task.cancelled():
             error = None if stream.closing else RuntimeGroupError("Session preparation cancelled without its owner")
         else:
@@ -1573,11 +1592,10 @@ class RuntimeDomain:
                 await self._state_changed.wait()
 
     async def _reserve_group_shard(
-        self, group_id: str, launch_decision: Optional[asyncio.Future[bool]], session_count: int = 0
+        self, group_id: str, launch_decision: asyncio.Future[bool] | None, session_count: int = 0
     ) -> _GroupShardReservation:
         """Keep one Group owner while balancing pending and resident Groups by
         node."""
-
         self._raise_capacity_cleanup_error()
         while previous := self._reserved_group_shards.get(group_id):
             decision = previous.launch_decision
@@ -1660,7 +1678,6 @@ class RuntimeDomain:
 
     async def lease_group(self, stream: RuntimeGroupStream, rollout_id: int) -> None:
         """Move one prepared group into Runtime and release its IR gate."""
-
         try:
             if stream.eager_session_generation:
                 if rollout_id != 0 or stream.closing or self._eager_closing or not self._eager_generation_open:
@@ -1679,7 +1696,6 @@ class RuntimeDomain:
 
     async def resume_generation(self, rollout_id: int) -> None:
         """Release the partial-resume gate for the same requests."""
-
         if self._standalone_eager_session_generation:
             if rollout_id != 0 or self._eager_closing:
                 raise RuntimeGroupError("Standalone eager generation cannot change step or reopen after shutdown")
@@ -1695,7 +1711,6 @@ class RuntimeDomain:
     async def pause_generation(self) -> None:
         """Seal train IR admission, abort active attempts, and join
         protection."""
-
         if self._standalone_eager_session_generation:
             raise RuntimeGroupError("Standalone eager generation supports permanent shutdown, not partial pause")
         await self._wait_for_no_protected_groups()
@@ -1705,7 +1720,6 @@ class RuntimeDomain:
 
     def _start_shard_observers(self) -> None:
         """Start the sole progress observer for each Ray Shard."""
-
         for shard in self._shards:
             if shard.observer_task is None:
                 shard.observer_task = asyncio.create_task(
@@ -1751,7 +1765,6 @@ class RuntimeDomain:
 
     def _apply_shard_progress(self, shard: _SessionShardBinding, progress: SessionShardProgress) -> None:
         """Apply control progress and dispatch terminal-data takes."""
-
         shard.observed_revision = progress.revision
         for group_progress in progress.groups:
             stream = shard.group_streams.get(group_progress.group_id)
@@ -1788,7 +1801,6 @@ class RuntimeDomain:
 
     async def _wait_for_no_protected_groups(self) -> None:
         """Join every protected Session around a train gate transition."""
-
         self._start_shard_observers()
         while any(stream.protected for shard in self._shards for stream in shard.group_streams.values()):
             self._state_changed.clear()
@@ -1822,7 +1834,6 @@ class RuntimeDomain:
 
     async def _stop_shard_observers(self) -> None:
         """Stop Shard observers during Runtime shutdown."""
-
         tasks = tuple(shard.observer_task for shard in self._shards if shard.observer_task is not None)
         remote_waiters = tuple(
             (shard, shard.state_change_ref)
@@ -1844,12 +1855,11 @@ class RuntimeDomain:
             if isinstance(outcome, BaseException) and not isinstance(outcome, asyncio.CancelledError):
                 raise outcome
 
-    async def collect_group(self, stream: RuntimeGroupStream) -> Optional[GroupExport]:
+    async def collect_group(self, stream: RuntimeGroupStream) -> GroupExport | None:
         """Gather original Session exports into one complete Group export.
 
         A controlled drop can complete the group early.
         """
-
         try:
             session_export_refs = tuple(result.completion for result in stream.session_results)
             pending = set(session_export_refs)
@@ -1865,7 +1875,7 @@ class RuntimeDomain:
             group = GroupExport(
                 group_id=stream.group_id,
                 sessions=tuple(
-                    cast(SessionExport, session_export_ref.result()) for session_export_ref in session_export_refs
+                    cast("SessionExport", session_export_ref.result()) for session_export_ref in session_export_refs
                 ),
             )
             try:
@@ -2023,7 +2033,6 @@ class RuntimeDomain:
 
     async def trim_memory(self) -> None:
         """Run allocator maintenance on every borrowed SessionShard."""
-
         await asyncio.gather(
             *(shard.handle.trim_memory.remote() for shard in self._shards),
             return_exceptions=True,
@@ -2031,7 +2040,6 @@ class RuntimeDomain:
 
     async def debug_state(self) -> dict[str, Any]:
         """Project Shard refs into one debug dictionary."""
-
         shard_snapshots = tuple(await asyncio.gather(*(shard.handle.debug_state.remote() for shard in self._shards)))
         return {
             "session_capacity": self.session_capacity_snapshot(),
@@ -2094,7 +2102,6 @@ class RuntimeDomain:
 
     async def shutdown(self) -> None:
         """Release local ownership and give remote cleanup a bounded grace."""
-
         metric_shards = tuple(self._shards)
         try:
             await self._shutdown_runtime()
@@ -2136,7 +2143,6 @@ class RuntimeDomain:
 
     async def _release_shard_group(self, stream: RuntimeGroupStream) -> None:
         """Release driver refs after Shard export/drop commits."""
-
         stream.closing = True
         reservation = self._reserved_group_shards.get(stream.group_id)
         if reservation is not None:
@@ -2167,7 +2173,6 @@ class RuntimeDomain:
 
     async def _drop_prepared_group(self, stream: RuntimeGroupStream, task_name: str) -> None:
         """Drop a registered Prepare group and release its local stream."""
-
         if stream.shard.group_streams.get(stream.group_id) is not stream:
             return
         await finish_before_cancellation(self._drop_group_and_release(stream), task_name)
@@ -2178,7 +2183,6 @@ async def _take_session_results(
     results: Tuple[_SessionResultRef, ...],
 ) -> None:
     """Take one Group's announced results into stable local refs."""
-
     session_ids = tuple(result.session_id for result in results)
     try:
         session_results = await stream.shard.handle.take_session_results.remote(stream.group_id, session_ids)
@@ -2225,7 +2229,6 @@ def _resolve_session_export(
     session_result: SessionExportTransport | RuntimeGroupError | None,
 ) -> None:
     """Resolve one terminal result into its driver-owned ref."""
-
     completion = result.completion
     if completion.done():
         return

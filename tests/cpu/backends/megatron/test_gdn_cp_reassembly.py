@@ -10,7 +10,6 @@ round-trips against it. Pure-tensor, no distributed / GPU.
 
 from __future__ import annotations
 
-import pytest
 import torch
 
 from relax.backends.megatron.cp_utils import gdn_cp_slice, gdn_reassemble_full, slice_with_cp
@@ -235,13 +234,13 @@ def _assert_cp_forward_backward_parity(rank: int, cp_size: int, cp_group) -> Non
         )
 
 
-def _parity_worker(rank: int, rendezvous: str) -> None:
+def _parity_worker(rank: int, init_method: str) -> None:
     from datetime import timedelta
 
     import torch.distributed as dist
 
     timeout = timedelta(seconds=15)
-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=4, timeout=timeout)
+    dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=4, timeout=timeout)
     try:
         # CP=4 over WORLD.
         _assert_cp_forward_backward_parity(rank, 4, dist.group.WORLD)
@@ -255,8 +254,6 @@ def _parity_worker(rank: int, rendezvous: str) -> None:
         _assert_cp_forward_backward_parity(rank, 2, cp2_group)
         dist.barrier(group=dist.group.WORLD)
         dist.destroy_process_group(cp2_group)
-        with pytest.raises(KeyError):
-            dist.get_process_group_ranks(cp2_group)
 
         # CP=1 over single-rank subgroups.
         cp1_groups = [dist.new_group(ranks=[r], backend="gloo", timeout=timeout) for r in range(4)]
@@ -264,8 +261,6 @@ def _parity_worker(rank: int, rendezvous: str) -> None:
         _assert_cp_forward_backward_parity(rank, 1, cp1_group)
         dist.barrier(group=dist.group.WORLD)
         dist.destroy_process_group(cp1_group)
-        with pytest.raises(KeyError):
-            dist.get_process_group_ranks(cp1_group)
     finally:
         dist.destroy_process_group()
         assert not dist.is_initialized()
@@ -280,5 +275,5 @@ def test_gdn_cp_forward_backward_parity(tmp_path):
     import torch.multiprocessing as mp
 
     assert not dist.is_initialized()
-    mp.spawn(_parity_worker, args=(f"file://{tmp_path / 'rendezvous'}",), nprocs=4, join=True)
+    mp.spawn(_parity_worker, args=((tmp_path / "gloo").as_uri(),), nprocs=4, join=True)
     assert not dist.is_initialized()

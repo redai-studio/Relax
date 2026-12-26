@@ -28,7 +28,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping
 
 from relax.agentic.profile import agentic_trace_events, mark_agentic_event
 from relax.utils.agentic_obs.writers import best_effort, submit_background
@@ -84,14 +84,12 @@ class SupervisorSpawnUnavailable(RuntimeError):
 
 def _encode_launcher_message(payload: Mapping[str, Any]) -> bytes:
     """Encode one length-prefixed launcher message."""
-
     body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return _LAUNCHER_MESSAGE_SIZE.pack(len(body)) + body
 
 
 async def _read_launcher_message(reader: asyncio.StreamReader) -> dict[str, Any]:
     """Decode and validate one launcher message."""
-
     (size,) = _LAUNCHER_MESSAGE_SIZE.unpack(await reader.readexactly(_LAUNCHER_MESSAGE_SIZE.size))
     if size <= 0:
         raise LauncherProtocolError("launcher message size must be positive")
@@ -103,7 +101,6 @@ async def _read_launcher_message(reader: asyncio.StreamReader) -> dict[str, Any]
 
 async def _write_launcher_message(writer: asyncio.StreamWriter, payload: Mapping[str, Any]) -> None:
     """Write and drain one launcher message."""
-
     writer.write(_encode_launcher_message(payload))
     await writer.drain()
 
@@ -130,12 +127,10 @@ class _LauncherProcess:
 
     async def wait(self) -> int:
         """Wait for the process exit frame."""
-
         return await asyncio.shield(self._exit)
 
     async def wait_closed(self) -> bool:
         """Wait for physical descendant cleanup independently of root exit."""
-
         if self._closed is None:
             raise LauncherProtocolError("physical cleanup was not requested for this launch")
         return await asyncio.shield(self._closed)
@@ -150,7 +145,6 @@ class _LauncherProcess:
 
     async def terminate(self) -> None:
         """Ask the daemon to terminate and join the complete process group."""
-
         try:
             if not self._exit.done():
                 await _write_launcher_message(self._writer, {"op": "terminate"})
@@ -163,7 +157,6 @@ class _LauncherProcess:
 
     async def close(self) -> None:
         """Release the process capability and trigger daemon cleanup."""
-
         self._writer.close()
         try:
             await asyncio.wait_for(self._writer.wait_closed(), timeout=_TERMINATION_GRACE_SECONDS)
@@ -185,7 +178,6 @@ class _LauncherProcess:
 
     async def _read_exit(self) -> int:
         """Decode the daemon exit frame."""
-
         response = await _read_launcher_message(self._reader)
         if response.get("op") != "exit" or not isinstance(response.get("return_code"), int):
             raise LauncherProtocolError(f"launcher expected an exit message, got {response!r}")
@@ -208,7 +200,6 @@ class LauncherClient:
         session_dir: str,
     ) -> _LauncherProcess:
         """Launch an agent and return its connection capability."""
-
         try:
             reader, writer = await asyncio.open_unix_connection(self._socket_path)
         except BaseException:
@@ -259,7 +250,7 @@ class SessionOutput:
     records: tuple[dict[str, Any], ...] = ()
 
     @classmethod
-    def from_payload(cls, payload: dict[str, Any]) -> "SessionOutput":
+    def from_payload(cls, payload: dict[str, Any]) -> SessionOutput:
         if not isinstance(payload, dict):
             raise TypeError(f"SessionOutput payload must be a JSON object, got {type(payload)}")
         if "messages" in payload:
@@ -280,7 +271,7 @@ class SessionOutput:
         return cls(metadata=metadata, reward=reward)
 
     @classmethod
-    def from_records(cls, records: list[dict[str, Any]]) -> "SessionOutput":
+    def from_records(cls, records: list[dict[str, Any]]) -> SessionOutput:
         normalized_records = tuple(_normalize_session_output_record(record) for record in records)
         names: set[str] = set()
         for record in normalized_records:
@@ -366,7 +357,6 @@ class ManagedCommandAppSpec:
 
 def load_agent_app_spec_from_args(args: argparse.Namespace) -> ManagedCommandAppSpec:
     """Normalize CLI-shaped agent settings once."""
-
     agent_env = {}
     for item in args.agent_env:
         key, value = item.split("=", 1)
@@ -405,24 +395,24 @@ class ManagedAgentProcess:
     ) -> None:
         self._require_resource_release = require_resource_release
         self.resource_released = False
-        self._cleanup_task: Optional["asyncio.Task[None]"] = None
+        self._cleanup_task: asyncio.Task[None] | None = None
         self._launcher = launcher
         self._spec = spec
         self._session_id = session_input.session_id
         self._group_id = session_input.group_id
         self._rollout_mode = session_input.rollout_mode
         self._remaining_timeout = spec.timeout_s
-        self._process: Optional[_LauncherProcess] = None
+        self._process: _LauncherProcess | None = None
         self._launch_finished = asyncio.Event()
         self._startup_ready_path: Path | None = None
         self._startup_nonce = secrets.token_hex(24)
-        self._timeout_started: Optional[float] = None
-        self._timeout_task: Optional["asyncio.Task[None]"] = None
+        self._timeout_started: float | None = None
+        self._timeout_task: asyncio.Task[None] | None = None
         self._timed_out = False
         self._terminated = False
         self._output = SessionOutput()
-        self._observation_log_path: Optional[Path] = None
-        self.observation_log_ref: Optional[str] = None
+        self._observation_log_path: Path | None = None
+        self.observation_log_ref: str | None = None
         self._task = asyncio.create_task(
             self._run(session_input.to_agent_payload()),
             name=f"managed-agent:{session_input.session_id}",
@@ -431,13 +421,11 @@ class ManagedAgentProcess:
 
     async def wait(self) -> None:
         """Wait for the managed process task."""
-
         await asyncio.shield(self._task)
 
     async def wait_resource_release(self) -> None:
         """Join physical cleanup without delaying logical root-exit
         delivery."""
-
         await asyncio.shield(asyncio.gather(self._task, return_exceptions=True))
         if self._cleanup_task is not None:
             await asyncio.shield(self._cleanup_task)
@@ -445,7 +433,6 @@ class ManagedAgentProcess:
     @property
     def output(self) -> SessionOutput:
         """Expose terminal agent output after process completion."""
-
         return self._output
 
     def configure_observability(self, log_path: Path) -> None:
@@ -515,7 +502,6 @@ class ManagedAgentProcess:
 
     async def set_timeout_active(self, active: bool) -> None:
         """Start or pause the process active-time budget."""
-
         if self._task.done():
             return
         if active:
@@ -531,7 +517,6 @@ class ManagedAgentProcess:
 
     async def terminate_and_join(self) -> None:
         """Terminate the process group and join its task."""
-
         self._terminated = True
         await self._pause_timeout()
 
@@ -556,7 +541,6 @@ class ManagedAgentProcess:
 
     async def _run(self, input_payload: Mapping[str, Any]) -> None:
         """Run one external agent process for its owning Session."""
-
         process_events: dict[str, Any] = {}
         mark_agentic_event(process_events, "managed_prepare_start_at")
         session_dir = tempfile.mkdtemp(prefix="relax-agentic-command-")
@@ -690,7 +674,6 @@ class ManagedAgentProcess:
     ) -> None:
         """Verify both the launcher tree closure and the task's release
         receipt."""
-
         try:
             group_closed = await asyncio.wait_for(
                 process.wait_closed(), timeout=_SUPERVISOR_TERMINATION_TIMEOUT_SECONDS
@@ -743,7 +726,6 @@ class ManagedAgentProcess:
 
     async def _expire_timeout(self) -> None:
         """Terminate the process after its active-time budget expires."""
-
         await asyncio.sleep(self._remaining_timeout)
         self._timed_out = True
         await self._launch_finished.wait()
@@ -753,7 +735,6 @@ class ManagedAgentProcess:
 
     async def _pause_timeout(self) -> None:
         """Retain the remaining timeout budget across generation gates."""
-
         started = self._timeout_started
         self._timeout_started = None
         if started is not None:
@@ -813,7 +794,6 @@ def _redact_cleanup_log(text: str, nonce: str) -> str:
 
 def _read_log_tail(path: Path, limit: int = 8192) -> str:
     """Read bounded managed-agent diagnostics."""
-
     with path.open("rb") as log_file:
         log_file.seek(0, os.SEEK_END)
         size = log_file.tell()
@@ -837,7 +817,6 @@ class ManagedAgentLauncher:
         self, session_input: SessionInput, *, require_resource_release: bool = False
     ) -> ManagedAgentProcess:
         """Create one process whose lifetime is owned by the Session record."""
-
         return ManagedAgentProcess(
             self._launcher,
             self._app,
@@ -848,13 +827,11 @@ class ManagedAgentLauncher:
 
 def _launcher_token(value: str) -> str:
     """Normalize one launcher namespace token."""
-
     return re.sub(r"[^0-9A-Za-z_.-]+", "-", value).strip("-") or "unknown"
 
 
 def _launcher_namespace() -> str:
     """Derive the per-Ray-job launcher namespace."""
-
     explicit = Envs.RELAX_LAUNCHER_NAMESPACE
     if explicit:
         return _launcher_token(explicit)
@@ -867,14 +844,12 @@ def _launcher_namespace() -> str:
 
 def launcher_socket_path() -> str:
     """Return the node-local launcher socket path."""
-
     user = _launcher_token(Envs.USER or Envs.LOGNAME or str(os.getuid()))
     return f"/tmp/relax-agentic-launcher-{user}-{_launcher_namespace()}-{_LAUNCHER_IMPLEMENTATION_REVISION}.sock"
 
 
 def _ping_launcher(socket_path: str) -> None:
     """Probe launcher readiness and protocol compatibility."""
-
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(1.0)
         client.connect(socket_path)
@@ -898,7 +873,6 @@ def _ping_launcher(socket_path: str) -> None:
 
 def _wait_for_launcher(socket_path: str) -> None:
     """Wait for bounded launcher daemon bootstrap."""
-
     deadline = time.monotonic() + _LAUNCHER_BOOTSTRAP_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
         try:
@@ -911,7 +885,6 @@ def _wait_for_launcher(socket_path: str) -> None:
 
 def _spawn_launcher_daemon(socket_path: str) -> None:
     """Spawn the node-local launcher daemon."""
-
     with Path(f"{socket_path}.log").open("a", encoding="utf-8") as log_file:
         subprocess.Popen(
             [
@@ -933,7 +906,6 @@ def _spawn_launcher_daemon(socket_path: str) -> None:
 
 def ensure_local_launcher_daemon() -> str:
     """Return this node's launcher socket, starting its daemon when needed."""
-
     socket_path = launcher_socket_path()
     with open(f"{socket_path}.lock", "a+", encoding="utf-8") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
@@ -957,7 +929,7 @@ class _SessionSupervisor:
         self.exit_task = asyncio.create_task(self._read_exit(), name=f"agent-root:{process.pid}")
 
     @classmethod
-    async def start(cls, request: Mapping[str, Any]) -> "_SessionSupervisor":
+    async def start(cls, request: Mapping[str, Any]) -> _SessionSupervisor:
         spawn = asyncio.create_task(
             asyncio.create_subprocess_exec(
                 sys.executable,
@@ -1036,7 +1008,6 @@ async def _supervise_launcher_process(
     require_resource_release: bool = False,
 ) -> bool:
     """Bind process lifetime and orphan cleanup to its owner connection."""
-
     request_task = asyncio.create_task(_read_launcher_message(reader))
     try:
         done, _ = await asyncio.wait((supervisor.exit_task, request_task), return_when=asyncio.FIRST_COMPLETED)
@@ -1110,7 +1081,6 @@ async def _launch_for_client(
     request: Mapping[str, Any],
 ) -> None:
     """Execute one command with file-backed diagnostics."""
-
     command = request.get("command")
     cwd = request.get("cwd")
     env = request.get("env")
@@ -1141,7 +1111,6 @@ async def _launch_for_client(
 
 async def _handle_launcher_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     """Dispatch ping or launch for one daemon connection."""
-
     try:
         request = await _read_launcher_message(reader)
         if request.get("op") == "ping":
@@ -1173,7 +1142,6 @@ async def _handle_launcher_client(reader: asyncio.StreamReader, writer: asyncio.
 
 async def _run_launcher_daemon(socket_path: str) -> None:
     """Run the node-local launcher Unix server."""
-
     socket_file = Path(socket_path)
     socket_file.unlink(missing_ok=True)
     loop = asyncio.get_running_loop()
@@ -1206,8 +1174,7 @@ def _enable_child_subreaper() -> None:
 
 def _supervise_attempt_process(process: subprocess.Popen, control: Any, report_exit: Callable[[int], None]) -> None:
     """Report root exit before reaping this attempt's adopted descendants."""
-
-    root_code: Optional[int] = None
+    root_code: int | None = None
 
     def reap() -> bool:
         nonlocal root_code
@@ -1324,7 +1291,6 @@ def _session_supervisor_main() -> None:
 
 def _main() -> None:
     """Run the launcher daemon CLI entrypoint."""
-
     parser = argparse.ArgumentParser(description="Relax agentic launcher daemon")
     parser.add_argument("--launcher-socket", required=True)
     args = parser.parse_args()

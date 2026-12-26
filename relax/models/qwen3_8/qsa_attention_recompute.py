@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import inspect
 import json
+from collections.abc import Callable
 from contextvars import ContextVar
-from typing import Any, Callable
+from typing import Any
 
 from relax.utils.env import Envs
 

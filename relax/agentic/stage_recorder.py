@@ -19,7 +19,7 @@ import uuid
 from argparse import Namespace
 from collections import OrderedDict
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any, AsyncIterator, Iterable, Literal, Mapping, Optional
+from typing import TYPE_CHECKING, Any, AsyncIterator, Iterable, Literal, Mapping
 
 from relax.agentic.observability import sample_reward_fields
 from relax.utils.agentic_obs import (
@@ -66,8 +66,8 @@ class StageRecorder:
     def __init__(self, args: Namespace, *, rollout_mode: Literal["train", "eval"] = "train") -> None:
         self._args = args
         self._rollout_mode = rollout_mode
-        self._config: Optional[AgenticObsConfig] = resolve_agentic_obs_config(args)
-        self._appenders: "OrderedDict[int, JsonlAppender]" = OrderedDict()
+        self._config: AgenticObsConfig | None = resolve_agentic_obs_config(args)
+        self._appenders: OrderedDict[int, JsonlAppender] = OrderedDict()
         self._producer_id = uuid.uuid4().hex
         self._worker = BoundedWorker(on_close=self._close_files)
         self._active: dict[tuple[int, str], tuple[str, dict[str, Any]]] = {}
@@ -81,7 +81,6 @@ class StageRecorder:
     def _appender(self, rollout_id: int) -> JsonlAppender:
         """Return the appender for one step, evicting the least recently
         used."""
-
         appender = self._appenders.get(rollout_id)
         if appender is not None:
             self._appenders.move_to_end(rollout_id)
@@ -96,17 +95,16 @@ class StageRecorder:
 
     async def record_group_dropped(
         self,
-        group: "GroupExport",
+        group: GroupExport,
         *,
         rollout_id: int,
         stage: str,
-        reason: Optional[str] = None,
+        reason: str | None = None,
         category: str = "selection",
-        reason_code: Optional[str] = None,
+        reason_code: str | None = None,
         status: str = STATUS_DROPPED,
     ) -> None:
         """Record one event per Sample of a dropped Group."""
-
         if self._config is None:
             return
         await self._record_samples(
@@ -123,13 +121,13 @@ class StageRecorder:
 
     async def record_groups_dropped(
         self,
-        groups: Iterable["GroupExport"],
+        groups: Iterable[GroupExport],
         *,
         rollout_id: int,
         stage: str,
-        reason: Optional[str] = None,
+        reason: str | None = None,
         category: str = "selection",
-        reason_code: Optional[str] = None,
+        reason_code: str | None = None,
         status: str = STATUS_DROPPED,
     ) -> None:
         if self._config is None:
@@ -148,18 +146,17 @@ class StageRecorder:
     @best_effort
     async def record_stream_dropped(
         self,
-        stream: "RuntimeGroupStream",
+        stream: RuntimeGroupStream,
         *,
         rollout_id: int,
         stage: str,
-        reason: Optional[str] = None,
+        reason: str | None = None,
         category: str = "selection",
-        reason_code: Optional[str] = None,
+        reason_code: str | None = None,
         status: str = STATUS_DROPPED,
     ) -> None:
         """Record already exported Sessions after their Group task is
         joined."""
-
         if self._config is None:
             return
         samples = []
@@ -185,11 +182,11 @@ class StageRecorder:
     @best_effort
     async def record_queued(
         self,
-        samples: list["Sample"],
+        samples: list[Sample],
         *,
         rollout_id: int,
         partition_id: int,
-        group_ids: Optional[Mapping[int, str]] = None,
+        group_ids: Mapping[int, str] | None = None,
     ) -> None:
         """Record a successful TransferQueue write.
 
@@ -197,7 +194,6 @@ class StageRecorder:
         the TransferQueue partition, which can differ because the transfer
         domain keeps a previous and a current partition open at the same time.
         """
-
         if self._config is None:
             return
         await self._record_samples(
@@ -213,17 +209,17 @@ class StageRecorder:
     @best_effort
     async def _record_samples(
         self,
-        samples: Iterable["Sample"],
+        samples: Iterable[Sample],
         *,
         rollout_id: int,
         group_ids: Mapping[int, str],
         stage: str,
         status: str,
-        reason: Optional[str],
-        partition_id: Optional[int],
-        is_terminal: Optional[bool] = None,
-        reason_code: Optional[str] = None,
-        category: Optional[str] = None,
+        reason: str | None,
+        partition_id: int | None,
+        is_terminal: bool | None = None,
+        reason_code: str | None = None,
+        category: str | None = None,
         operation: str | None = None,
         transfer_batch_id: str | None = None,
     ) -> None:
@@ -313,7 +309,7 @@ class StageRecorder:
     @best_effort
     async def begin_samples(
         self,
-        samples: Iterable["Sample"],
+        samples: Iterable[Sample],
         *,
         rollout_id: int,
         group_ids: Mapping[int, str],
@@ -337,7 +333,7 @@ class StageRecorder:
     @asynccontextmanager
     async def observe(
         self,
-        samples: Iterable["Sample"],
+        samples: Iterable[Sample],
         *,
         rollout_id: int,
         group_id: str,
@@ -372,7 +368,7 @@ class StageRecorder:
             await self._record_samples(samples, **fields, **result)
 
     @best_effort
-    async def record_reward(self, sample: "Sample", *, rollout_id: int, group_id: str) -> None:
+    async def record_reward(self, sample: Sample, *, rollout_id: int, group_id: str) -> None:
         if self._config is None:
             return
         await self._record_samples(
@@ -388,7 +384,7 @@ class StageRecorder:
     @best_effort
     async def record_transfer_unknown(
         self,
-        groups: Iterable["GroupExport"],
+        groups: Iterable[GroupExport],
         *,
         rollout_id: int,
         partition_id: int,
@@ -423,7 +419,7 @@ class StageRecorder:
         status: str = "start",
         stage_id: str | None = None,
         groups_finalized: bool = False,
-        reason: Optional[str] = None,
+        reason: str | None = None,
     ) -> None:
         if self._config is None:
             return
@@ -448,10 +444,9 @@ class StageRecorder:
         await self._append_records(rollout_id, [record])
 
     @best_effort
-    async def record_evaluated(self, group: "GroupExport", *, rollout_id: int) -> None:
+    async def record_evaluated(self, group: GroupExport, *, rollout_id: int) -> None:
         """Record the final Eval reward, retaining its dataset-scoped group
         id."""
-
         if self._config is None:
             return
         await self._record_samples(

@@ -380,12 +380,12 @@ class _FakeTokenizer:
         self,
         messages,
         *,
-        tools=None,  # noqa: ARG002
+        tools=None,
         tokenize=True,
-        return_tensors=None,  # noqa: ARG002
+        return_tensors=None,
         return_dict=False,
         return_assistant_tokens_mask=False,
-        **kwargs,  # noqa: ARG002
+        **kwargs,
     ):
         ids: list[int] = []
         masks: list[int] = []
@@ -1382,11 +1382,11 @@ def test_streaming_dataset_async_prefetch_waits_without_foreground_fallback(tmp_
             self.get_called = False
             self.get_cached_calls = 0
 
-        def get(self, idx: int):  # noqa: ARG002
+        def get(self, idx: int):
             self.get_called = True
             raise AssertionError("async prefetch path must not use synchronous fallback")
 
-        def get_cached(self, idx: int, *, record_miss: bool = True):  # noqa: ARG002
+        def get_cached(self, idx: int, *, record_miss: bool = True):
             self.get_cached_calls += 1
             if self.get_cached_calls == 1:
                 return False, None
@@ -1398,7 +1398,7 @@ def test_streaming_dataset_async_prefetch_waits_without_foreground_fallback(tmp_
                 source_idx=idx,
             )
 
-        def set_index_order(self, indices: list[int]) -> None:  # noqa: ARG002
+        def set_index_order(self, indices: list[int]) -> None:
             raise AssertionError("test should not re-prime prefetch")
 
         def stop(self) -> None:
@@ -1446,7 +1446,7 @@ def test_streaming_dataset_async_prefetch_rechecks_cache_after_worker_exit(tmp_p
         def __init__(self) -> None:
             self.get_cached_calls = 0
 
-        def get_cached(self, idx: int, *, record_miss: bool = True):  # noqa: ARG002
+        def get_cached(self, idx: int, *, record_miss: bool = True):
             self.get_cached_calls += 1
             if self.get_cached_calls == 1:
                 return False, None
@@ -1504,7 +1504,7 @@ def test_streaming_dataset_async_prefetch_reprimes_current_epoch_boundary_index(
         def set_index_order(self, indices: list[int]) -> None:
             self.index_orders.append(list(indices))
 
-        def get_cached(self, idx: int, *, record_miss: bool = True):  # noqa: ARG002
+        def get_cached(self, idx: int, *, record_miss: bool = True):
             return True, ProcessedSample(
                 tokens=torch.tensor([1], dtype=torch.long),
                 loss_mask=torch.tensor([1], dtype=torch.long),
@@ -1553,10 +1553,10 @@ def test_streaming_dataset_async_prefetch_raises_when_worker_exits(tmp_path: Pat
         cache_size = 0
         is_alive = False
 
-        def get_cached(self, idx: int, *, record_miss: bool = True):  # noqa: ARG002
+        def get_cached(self, idx: int, *, record_miss: bool = True):
             return False, None
 
-        def wait_for(self, idx: int, timeout: float | None = None):  # noqa: ARG002
+        def wait_for(self, idx: int, timeout: float | None = None):
             return False
 
         def stop(self) -> None:
@@ -1928,6 +1928,84 @@ def test_gemma4_real_processor_image_expansion_aligns_without_token_types():
     )
     assert output.sum() == 1
     assert expanded["input_ids"][0][output.bool()].tolist() == [tokenizer.convert_tokens_to_ids("A")]
+
+
+def test_qwen4_mapped_null_supervision_preserves_explicit_flags(tmp_path, monkeypatch):
+    monkeypatch.setattr(streaming_module, "qwen4_chat_encoder", lambda tokenizer: _FakeTokenizer)
+    path = tmp_path / "mapped.jsonl"
+    row = {
+        "messages": [
+            {"role": "user", "content": "Q"},
+            {"role": "assistant", "content": "A", "supervise": None, "loss": None},
+            {"role": "assistant", "content": "B", "supervise": False, "loss": True},
+            {"role": "assistant", "content": "C", "supervise": None, "loss": 0},
+            {"role": "assistant", "content": "D", "supervise": True},
+        ],
+        "message_loss_mask": None,
+    }
+    _write_jsonl(path, [row])
+    dataset = SFTStreamingDataset(
+        str(path),
+        tokenizer=_FakeTokenizer(),
+        prompt_key="messages",
+        conversation_key_map={"supervise": "learn"},
+        prefetch_max_cached=0,
+    )
+    sample = dataset.get_canonical_sample(0)
+    assert [message.learn for message in sample.messages] == [False, True, False, False, True]
+
+
+@pytest.mark.parametrize(("field", "excluded"), [("learn", False), ("loss", False), ("step_loss_mask", 0)])
+def test_streaming_parquet_preserves_native_and_aliased_supervision(tmp_path, monkeypatch, field, excluded):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    monkeypatch.setattr(streaming_module, "qwen4_chat_encoder", lambda tokenizer: _FakeTokenizer)
+    path = tmp_path / "mixed.parquet"
+    messages = [
+        {"role": "user", "content": "Q"},
+        {"role": "assistant", "content": "A", field: excluded},
+        {"role": "assistant", "content": "B", "supervise": excluded},
+        {"role": "assistant", "content": "C"},
+    ]
+    pq.write_table(pa.Table.from_pylist([{"messages": messages}]), path)
+    dataset = SFTStreamingDataset(
+        str(path),
+        tokenizer=_FakeTokenizer(),
+        prompt_key="messages",
+        conversation_key_map={"supervise": field},
+        prefetch_max_cached=0,
+    )
+    sample = dataset.get_canonical_sample(0)
+    assert [message.learn for message in sample.messages] == [False, False, False, True]
+
+
+@pytest.mark.parametrize(
+    ("strategy", "mask"),
+    [
+        ("truncate_right", [0, 0, 0, 0, 1, 1]),
+        ("truncate_left", [0, 0, 1, 0, 0, 0]),
+        ("skip", [0, 0, 0, 0, 0, 0]),
+    ],
+)
+def test_qwen4_checks_next_token_targets_after_oversize_policy(tmp_path, monkeypatch, strategy, mask):
+    path = tmp_path / "oversize.jsonl"
+    _write_jsonl(path, [{"input": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A"}]}])
+    # Supply the checkpoint tokenizer's output at the renderer boundary.
+    monkeypatch.setattr(streaming_module, "qwen4_chat_encoder", lambda tokenizer: _FakeTokenizer)
+    monkeypatch.setattr(
+        streaming_module,
+        "render_with_loss_mask",
+        lambda *args, **kwargs: (torch.arange(len(mask)), torch.tensor(mask)),
+    )
+    dataset = SFTStreamingDataset(
+        str(path), tokenizer=_FakeTokenizer(), capacity=4, oversize_strategy=strategy, prefetch_max_cached=0
+    )
+    if strategy == "skip":
+        assert dataset._process_one(0) is None
+    else:
+        with pytest.raises(ValueError, match="no supervised assistant tokens"):
+            dataset._process_one(0)
 
 
 def test_message_loss_mask_preserves_selected_assistant_round(tmp_path):
