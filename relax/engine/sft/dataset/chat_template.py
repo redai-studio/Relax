@@ -604,8 +604,26 @@ class _GLMDialect:
             marked.append(value)
         return "".join(marked)
 
-    def marked_template(self, template: str) -> str:
-        return _mark_glm_template(template)
+    @classmethod
+    @lru_cache(maxsize=128)
+    def marked_template(cls, template: str) -> str:
+        from jinja2 import Environment
+
+        environment = Environment(keep_trailing_newline=True)
+        rendered = []
+        expression = None
+        for _, kind, value in environment.lex(template):
+            if kind == "variable_begin":
+                rendered.append(value)
+                expression = []
+            elif kind == "variable_end":
+                rendered.extend((cls._mark_output_expression(environment, expression), value))
+                expression = None
+            elif expression is not None:
+                expression.append((kind, value))
+            else:
+                rendered.append(cls._mark_delimiters(value) if kind == "data" else value)
+        return "".join(rendered)
 
     def mask_text(self, marked_text: str) -> str:
         # Keep only delimiters emitted by the template. Payload positions
@@ -697,27 +715,6 @@ class _GLMDialect:
             if (msg.tool_calls or msg.content) and text.startswith(handoff, end):
                 learn_end += len(handoff)
         return _MsgSpan(start, learn_end, end)
-
-
-@lru_cache(maxsize=128)
-def _mark_glm_template(template: str) -> str:
-    from jinja2 import Environment
-
-    environment = Environment(keep_trailing_newline=True)
-    rendered = []
-    expression = None
-    for _, kind, value in environment.lex(template):
-        if kind == "variable_begin":
-            rendered.append(value)
-            expression = []
-        elif kind == "variable_end":
-            rendered.extend((_GLMDialect._mark_output_expression(environment, expression), value))
-            expression = None
-        elif expression is not None:
-            expression.append((kind, value))
-        else:
-            rendered.append(_GLMDialect._mark_delimiters(value) if kind == "data" else value)
-    return "".join(rendered)
 
 
 # ChatML is the implicit default: unknown non-ChatML templates degrade to it
