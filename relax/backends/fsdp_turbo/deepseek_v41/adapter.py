@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""DeepSeek V4.1 Flash composite checkpoints and native FSDPTurbo SFT."""
+"""Build DeepSeek V4.1 Flash and compute multimodal SFT loss with native KV parallelism."""
 
 from __future__ import annotations
 
@@ -142,7 +142,7 @@ def forward_nll(
     model: torch.nn.Module, data: Mapping[str, Any], microbatch: Sequence[int], device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Recover the microbatch NLL sum from the native CP token mean."""
-    from .model_utils import _pad_batch
+    from relax.backends.fsdp_turbo.model_utils import _pad_batch
 
     args = model.model.model_args
     lengths = [int(data["total_lengths"][i]) for i in microbatch]

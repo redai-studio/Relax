@@ -2913,8 +2913,7 @@ def build_turbo_model(args: Namespace, turbo_config, hf_config, *, tokenizer: An
     logger.info(f"[fsdp_turbo] model.torch_dtype={raw_dtype!r} -> master dtype {torch_dtype}")
     if is_deepseek_v41:
         from .checkpoint import validate_engram_checkpoint
-        from .deepseek_v41 import PAD_MULTIPLE, build_model, forward_nll
-        from .deepseek_v41_weights import load_weights
+        from .deepseek_v41 import PAD_MULTIPLE, build_model, forward_nll, load_weights
 
         model = build_model(args.hf_checkpoint, tokenizer, turbo_config, torch_dtype)
         _apply_param_freeze(model, args)

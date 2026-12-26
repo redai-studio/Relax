@@ -13,7 +13,7 @@ from safetensors.torch import save_file
 
 from relax.backends.fsdp_turbo import checkpoint
 from relax.backends.fsdp_turbo.deepseek_v41 import PAD_MULTIPLE, forward_nll
-from relax.backends.fsdp_turbo.deepseek_v41_weights import Checkpoint
+from relax.backends.fsdp_turbo.deepseek_v41.weights import Checkpoint
 from relax.backends.fsdp_turbo.model_utils import build_turbo_model, sft_microbatch_loss, sft_microbatch_nll_stats
 from relax.backends.fsdp_turbo.performance_config import PerformanceConfig
 from relax.backends.fsdp_turbo.sft_options import SFTModelOptions, get_sft_model_options, set_sft_model_options
