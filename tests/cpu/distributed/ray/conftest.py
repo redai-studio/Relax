@@ -281,6 +281,7 @@ def create_test_manager(args=None, servers=None):
     manager._health_monitors = []
     manager._max_terminal_requests = 100
     manager._port_cursors = {}
+    manager._eviction_wakeup = threading.Event()
     manager._eviction_monitor_stop = None
     manager._eviction_monitor_thread = None
     return manager
