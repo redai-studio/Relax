@@ -14,10 +14,9 @@ import os
 import re
 import types
 from argparse import Namespace
-from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import torch
 import torch.distributed as dist
@@ -2642,64 +2641,31 @@ def _restore_qwen4_exp_nonpersistent_buffers(model: torch.nn.Module, device: str
     logger.info(f"[qwen4_exp] restored non-persistent rotary buffers on {len(restored)} modules")
 
 
-@contextmanager
-def _qwen4_exp_fsdp_order(model: torch.nn.Module, distributed: Any) -> Iterator[None]:
-    """Shard children first and resolve expert ownership in parent-first
-    order."""
+def _configure_qwen4_forward_prefetch(model: torch.nn.Module, distributed: Any) -> None:
+    """Keep the optional vision tower off Qwen's text prefetch path."""
+    plan = distributed.fsdp_plan
+    if not plan.num_to_forward_prefetch or plan.prefetch_modules is not None:
+        return
+
     from fsdp_turbo.distributed.fully_shard_parallel import fully_shard_parallel as fsp
 
-    get_modules = fsp.get_fsdp_modules
-    dense: dict[torch.nn.Module, dict] = {}
+    # Turbo already shards children first and assigns experts to their nearest layer.
+    # Reuse its grouping after wrapping, leaving backward prefetch and its hooks intact.
+    ignored, _ = fsp.get_ignored_modules(model, plan)
+    modules = fsp.get_fsdp_modules(model, plan, ignored)
+    order = fsp.get_prefetch_order(model, modules, plan)
+    shards = dict.fromkeys(unit for _, unit in fsp._post_order_traverse(model) if unit in modules)
+    units = fsp.get_layer_prefetch_units(model, order, shards, distributed.ep_plan)
 
-    def _post_order(root: torch.nn.Module, fsdp_plan: Any, ignored_modules: set[str]) -> dict:
-        modules = get_modules(root, fsdp_plan, ignored_modules)
-        if root is not model:
-            return modules
-        # Turbo needs the original parent-first order to find each expert's nearest enclosing layer.
-        dense.update(modules)
-        return {unit: modules[unit] for _, unit in fsp._post_order_traverse(root) if unit in modules}
-
-    set_prefetch = fsp.set_modules_to_prefetch
-
-    def _configure(root, modules, plan, experts, moe_blocks):
-        if root is not model:
-            return set_prefetch(root, modules, plan, experts, moe_blocks)
-
-        # Turbo reuses these mappings for backward hooks and forward A2A waits.
-        if distributed.ep_plan is not None and distributed.ep_plan.apply_efsdp_modules:
-            owners, blocks = fsp.get_layer_expert_units(root, distributed.ep_plan, dense)
-            experts.clear()
-            experts.update(owners)
-            moe_blocks.clear()
-            moe_blocks.update(blocks)
-
-        if not plan.num_to_forward_prefetch:
-            return set_prefetch(root, modules, plan, experts, moe_blocks)
-        if plan.num_to_backward_prefetch:
-            set_prefetch(root, modules, replace(plan, num_to_forward_prefetch=0), experts, moe_blocks)
-
-        forward = replace(plan, num_to_backward_prefetch=0)
-        modules.clear()
-        if plan.prefetch_modules is None:
-            # Vision is optional. Only prefetch its blocks once the tower actually runs.
-            visual = getattr(model.model, "visual", None)
-            if visual is not None:
-                vision = {unit: dense.pop(unit) for unit in visual.modules() if unit in dense}
-                if vision:
-                    set_prefetch(root, vision, forward, experts, moe_blocks)
-            for unit in (model.model, model.model.get_input_embeddings()):
-                if unit in dense:
-                    modules[unit] = dense[unit]
-        modules.update(dense)
-        set_prefetch(root, modules, forward, experts, moe_blocks)
-
-    fsp.get_fsdp_modules = _post_order
-    fsp.set_modules_to_prefetch = _configure
-    try:
-        yield
-    finally:
-        fsp.get_fsdp_modules = get_modules
-        fsp.set_modules_to_prefetch = set_prefetch
+    visual = getattr(model.model, "visual", None)
+    vision = set(visual.modules()) if visual is not None else set()
+    # Qwen looks up embeddings before calling the language model. Each tower
+    # starts its own prefetches only when it runs.
+    first = (model.model, model.model.get_input_embeddings())
+    text = list(dict.fromkeys(unit for unit in (*first, *order) if unit in units and unit not in vision))
+    forward = replace(plan, num_to_backward_prefetch=0, backward_prefetch_on_moe_input=False)
+    fsp.set_modules_to_prefetch(forward, [unit for unit in order if unit in vision], [], units)
+    fsp.set_modules_to_prefetch(forward, text, [], units)
 
 
 def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
@@ -2816,11 +2782,9 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
         from fsdp_turbo.models.qwen.modeling_qwen4_exp import materialize_ngram_embedding_on_cpu
 
         materialize_ngram_embedding_on_cpu(model, dtype=torch.bfloat16, hf_dir=model_path, freeze=False)
-    with (
-        attention_recompute_policy(turbo_config, performance_options),
-        _qwen4_exp_fsdp_order(model, turbo_config.distributed),
-    ):
+    with attention_recompute_policy(turbo_config, performance_options):
         turbo = FSDPTurbo(config=turbo_config, model=model)
+    _configure_qwen4_forward_prefetch(turbo.model, turbo_config.distributed)
 
     if performance_options.token_chunk_size:
         from .performance_ops.token_chunks import initialize_token_distribution
