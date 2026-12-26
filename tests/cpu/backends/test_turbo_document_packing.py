@@ -576,7 +576,7 @@ def test_packed_chunk_loss_accepts_mtp_with_ulysses(sft):
         memory=SimpleNamespace(chunk_loss=True),
         relax_performance=PerformanceConfig(use_packing=True),
     )
-    validate_turbo_config(config, allow_cp=sft, native_cp=True)
+    validate_turbo_config(config, single_replica_only=not sft, native_cp=True)
     config.distributed.tensor_parallel_size = 2
     with pytest.raises(ValueError, match="TP=1"):
-        validate_turbo_config(config, allow_cp=sft, native_cp=True)
+        validate_turbo_config(config, single_replica_only=not sft, native_cp=True)
