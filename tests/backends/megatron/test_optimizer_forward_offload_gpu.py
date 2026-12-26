@@ -12,6 +12,9 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
+
+from relax.backends.megatron.compat import patch_te_optimizer_remainder_initialization
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Precision-aware TE Adam requires CUDA")
@@ -19,8 +22,6 @@ def test_checkpoint_initialization_preserves_fp32_masters_with_bf16_remainders(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from transformer_engine.pytorch import optimizers as te
-
-    from relax.backends.megatron.compat import patch_te_optimizer_remainder_initialization
 
     # Restore the process-wide compatibility patch when this test finishes.
     monkeypatch.setattr(te.FusedAdam, "initialize_state", te.FusedAdam.initialize_state)
@@ -66,7 +67,6 @@ def test_forward_offload_preserves_adam_updates_and_cpu_residency(
 ) -> None:
     from megatron.core.optimizer.cpu_offloading import chunked_optimizer_state_offload as offload_module
     from megatron.core.optimizer.optimizer import MegatronOptimizer
-    from torch.multiprocessing.reductions import StorageWeakRef
     from transformer_engine.pytorch import optimizers as te_optimizers
 
     from relax.backends.megatron import model as module

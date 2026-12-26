@@ -19,6 +19,9 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from relax.backends.megatron.weight_update.train_offload import _SelectiveOffloadStrategy
+from relax.utils.training.nonfinite_grad import configure_nonfinite_guard, install_nonfinite_guard
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="DistributedOptimizer and TE Adam require CUDA")
 @pytest.mark.parametrize("overlap", [False, True], ids=["synchronous_gather", "overlapped_gather"])
@@ -36,8 +39,6 @@ def test_distributed_optimizer_forward_offload_matches_resident_master(
     from transformer_engine.pytorch.optimizers import FusedAdam
 
     from relax.backends.megatron import model as module
-    from relax.backends.megatron.weight_update.train_offload import _SelectiveOffloadStrategy
-    from relax.utils.training.nonfinite_grad import configure_nonfinite_guard, install_nonfinite_guard
 
     assert not dist.is_initialized(), "Run this regression in a dedicated pytest process"
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))

@@ -9,7 +9,10 @@ from types import MethodType, SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
+from megatron.core.transformer.moe.router import TopKRouter
 
+from examples.chunkflow import rope
 from examples.chunkflow.adapters import DenseAttentionCall, dense_attention_adapter, register_attention_adapter
 from examples.chunkflow.integration import (
     ChunkedCoreAttention,
@@ -22,12 +25,8 @@ from examples.chunkflow.state_store import ChunkState, StateStore, StateStoreErr
 
 @pytest.fixture(autouse=True)
 def restore_rope_patch():
-    from examples.chunkflow import rope
-
     original = rope._ORIGINAL_GET_ROTARY_SEQ_LEN
     if original is not None:
-        from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
-
         patched_method = RotaryEmbedding.get_rotary_seq_len
     try:
         yield
@@ -225,8 +224,6 @@ def test_qwen3_vl_subtree_selection_keeps_validation_strict(invalid):
     ],
 )
 def test_install_checks_native_router_objective_before_mutation(mode, coeff, hash_layer, rejected):
-    from megatron.core.transformer.moe.router import TopKRouter
-
     router = torch.nn.Module()
     router.routing_type, router.is_hash_layer = mode, hash_layer
     router.config = SimpleNamespace(moe_aux_loss_coeff=coeff, moe_z_loss_coeff=0.01)
@@ -287,8 +284,6 @@ def test_reversed_backward_preserves_fused_weight_gradients(original_cache_disab
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float64])
 def test_kv_cache_fp32_accumulates_across_backward_without_changing_values(dtype):
-    from examples.chunkflow.state_store import ChunkState
-
     live = torch.zeros(2, 1, 4, dtype=dtype, requires_grad=True)
     state = ChunkState({})
     state.link_tensor("k", live, accumulate_fp32=True)

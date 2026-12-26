@@ -2,12 +2,14 @@
 """HC fusion parity, checkpoint, parameter-publication and fallback checks."""
 
 import importlib.util
+import inspect
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
+from torch import _dynamo
 from torch.utils.checkpoint import checkpoint
 
 
@@ -39,7 +41,6 @@ def runtime(monkeypatch):
     if not hasattr(hc, "GatedResidualHyperConnection"):
         pytest.skip("Requires the image-built Qwen38 MCore runtime")
     cls = hc.GatedResidualHyperConnection
-    import inspect
 
     if "fused_mix" not in inspect.getsource(cls._mix):
         pytest.skip("Requires the image-built static HC dispatch")
@@ -225,8 +226,6 @@ def test_hc_fusion_production_width_dynamic_tokens(runtime, monkeypatch, combine
 
 @gpu
 def test_hc_mixer_cache_limit_preserves_output_and_gradients(runtime):
-    from torch import _dynamo
-
     make, original = runtime
     # With one entry, the decoder and output-mixer signatures cannot both
     # compile. The second must still complete a real forward and backward.
