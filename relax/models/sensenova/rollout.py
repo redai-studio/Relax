@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from copy import deepcopy
-from typing import Any, Mapping, Optional
+from typing import Any
 
 
 PROTOCOL = "sensenova_i2i_flow_v1"
@@ -28,7 +29,7 @@ def build_sensenova_rollout_request(
     group_id: str,
     member_id: int,
     algorithm: str = "art",
-    dynamics: Optional[str] = None,
+    dynamics: str | None = None,
     height: int = 1024,
     width: int = 1024,
     num_inference_steps: int = 20,
@@ -40,17 +41,17 @@ def build_sensenova_rollout_request(
     enable_timestep_shift: bool = True,
     t_eps: float = 0.02,
     noise_level: float = 0.8,
-    sde_step_indices: Optional[list[int]] = None,
-    return_step_indices: Optional[list[int]] = None,
-    initial_seed: Optional[int] = None,
-    denoise_seeds: Optional[list[int]] = None,
-    sde_num_steps: Optional[int] = None,
-    sde_seed: Optional[int] = None,
-    sigmas: Optional[list[float]] = None,
-    timesteps: Optional[list[float]] = None,
+    sde_step_indices: list[int] | None = None,
+    return_step_indices: list[int] | None = None,
+    initial_seed: int | None = None,
+    denoise_seeds: list[int] | None = None,
+    sde_num_steps: int | None = None,
+    sde_seed: int | None = None,
+    sigmas: list[float] | None = None,
+    timesteps: list[float] | None = None,
     storage_dtype: str = "bfloat16",
     think_mode: bool = False,
-    think_token_ids: Optional[list[int]] = None,
+    think_token_ids: list[int] | None = None,
     max_think_tokens: int = 1024,
 ) -> dict[str, Any]:
     """Build one candidate; compatible candidates can be packed by the engine.
@@ -469,7 +470,7 @@ def _validate_art_ode_cache(
     *,
     num_steps: int,
     state_indices: list[int],
-    expected_indices: Optional[list[int]] = None,
+    expected_indices: list[int] | None = None,
 ) -> list[int]:
     """Validate CPU-owned ART capture without repairing missing or rounded
     data."""

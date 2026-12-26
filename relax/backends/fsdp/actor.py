@@ -19,19 +19,23 @@ from __future__ import annotations
 import hashlib
 import os
 import time
-from collections.abc import Callable, Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from relax.distributed.ray.train_actor import TrainRayActor
 from relax.engine.sft.runtime import is_i2i_sft
 from relax.models import flow_grpo
-from relax.models.generative import GenerativeModelAdapter
-from relax.models.generative_sft import GenerativeSFTAdapter
 from relax.utils.logging_utils import get_logger
 from relax.utils.tq.lifecycle import attach_tq_client, detach_tq_client
 from relax.utils.utils import load_function
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    from relax.models.generative import GenerativeModelAdapter
+    from relax.models.generative_sft import GenerativeSFTAdapter
 
 
 logger = get_logger(__name__)

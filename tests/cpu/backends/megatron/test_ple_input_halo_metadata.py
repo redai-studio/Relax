@@ -236,12 +236,14 @@ def test_changed_prepared_inputs_rejected_before_communication(change):
         layer._ngram_ids = torch.zeros(1, 400, 1, dtype=torch.long)
     else:
         hidden = torch.zeros(51, 1, 8)
-    with patch(
-        "megatron.core.parallel_state.get_context_parallel_group",
-        return_value=SimpleNamespace(rank=lambda: 0, size=lambda: 8),
+    with (
+        patch(
+            "megatron.core.parallel_state.get_context_parallel_group",
+            return_value=SimpleNamespace(rank=lambda: 0, size=lambda: 8),
+        ),
+        pytest.raises(RuntimeError, match="metadata|physical layout"),
     ):
-        with pytest.raises(RuntimeError, match="metadata|physical layout"):
-            forward_input_halo(layer, hidden)
+        forward_input_halo(layer, hidden)
 
 
 @pytest.mark.parametrize("case", ["sbhd", "empty_document", "native_prepare_missing"])

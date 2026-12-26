@@ -2,8 +2,9 @@
 
 """Training annotations for a selected rank's active PyTorch trace."""
 
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any
 
 import torch
 

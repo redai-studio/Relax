@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 from dataclasses import dataclass
-from typing import Optional
 
 import torch
 from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.utils import (
@@ -29,7 +28,7 @@ class DotsOCRTransformerConfig(TransformerConfig):
     language_max_sequence_length: int = 131072
     image_token_id: int = 151665
     video_token_id: int = 151656
-    vision_config: Optional[DotsVisionConfig] = None
+    vision_config: DotsVisionConfig | None = None
     fp16_lm_cross_entropy: bool = False
     rotary_percent: float = 1.0
     scatter_embedding_sequence_parallel: bool = False
@@ -47,10 +46,10 @@ class DotsOCRGPTModel(GPTModel):
         inference_context=None,
         packed_seq_params: PackedSeqParams = None,
         extra_block_kwargs: dict | None = None,
-        runtime_gather_output: Optional[bool] = None,
+        runtime_gather_output: bool | None = None,
         *,
         inference_params=None,
-        loss_mask: Optional[Tensor] = None,
+        loss_mask: Tensor | None = None,
     ) -> Tensor:
         return super().forward(
             input_ids=input_ids,
@@ -147,7 +146,7 @@ class DotsOCRModel(MegatronModule):
             for param in module.parameters():
                 param.requires_grad = False
 
-    def _position_ids(self, input_ids: torch.Tensor, attention_mask: Optional[torch.Tensor]) -> torch.Tensor:
+    def _position_ids(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None) -> torch.Tensor:
         if attention_mask is not None:
             position_ids = attention_mask.long().cumsum(-1) - 1
             position_ids.masked_fill_(attention_mask == 0, 1)

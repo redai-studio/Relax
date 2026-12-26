@@ -5,7 +5,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any, Callable
 
 import ray
 
@@ -21,7 +21,7 @@ class ServiceHealthState:
     """Health state for a single service."""
 
     healthy: bool = True
-    error: Optional[str] = None
+    error: str | None = None
     last_heartbeat: float = field(default_factory=time.time)
     current_step: int = 0
     task_running: bool = False
@@ -113,7 +113,7 @@ class HealthStatus:
     def mark_unhealthy(
         self,
         role: str,
-        error: Optional[str] = None,
+        error: str | None = None,
         return_fault: bool = False,
         reason_code: str = "reported_error",
         include_trace_context: bool = False,
@@ -310,7 +310,7 @@ class HealthChecker:
         health_status: HealthStatus,
         on_unhealthy: Callable[[str], None],
         check_interval: float = 1.0,
-        on_fatal: Optional[Callable[[str, str], None]] = None,
+        on_fatal: Callable[[str, str], None] | None = None,
         fault_events: Any = None,
     ):
         self.health_status = health_status
@@ -318,7 +318,7 @@ class HealthChecker:
         self.on_fatal = on_fatal
         self.fault_events = fault_events
         self.check_interval = check_interval
-        self._thread: Optional[threading.Thread] = None
+        self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
 
     def start(self) -> None:
@@ -468,7 +468,7 @@ class HealthManager:
     def __init__(
         self,
         check_interval: float = 1.0,
-        config: Optional[Any] = None,
+        config: Any | None = None,
         fault_events: Any = None,
         fault_recovery: Any = None,
     ):
@@ -484,14 +484,14 @@ class HealthManager:
         generation, seed = fault_events.bind_source(fault_recovery) if fault_events is not None else (None, None)
         status_class = HealthStatus.options(**with_control_plane_affinity(config))
         self.status = status_class.remote(fault_generation=generation, fault_seed=seed)
-        self._checker: Optional[HealthChecker] = None
+        self._checker: HealthChecker | None = None
         self._check_interval = check_interval
         logger.info("HealthManager initialized")
 
     def start(
         self,
         on_unhealthy: Callable[[str], None],
-        on_fatal: Optional[Callable[[str, str], None]] = None,
+        on_fatal: Callable[[str, str], None] | None = None,
     ) -> None:
         """Start the health management system.
 
@@ -544,7 +544,7 @@ class HealthManager:
         """
         self.status.mark_healthy.remote(role)
 
-    def mark_unhealthy(self, role: str, error: Optional[str] = None) -> None:
+    def mark_unhealthy(self, role: str, error: str | None = None) -> None:
         """Mark a service as unhealthy.
 
         Args:

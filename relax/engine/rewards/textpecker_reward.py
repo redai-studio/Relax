@@ -34,7 +34,7 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import torch
 
@@ -251,7 +251,7 @@ def tokenize_text(text: str) -> list[str]:
 
 
 def normalize_sentence(
-    text: Optional[str],
+    text: str | None,
     case_sensitive: bool = True,
     collapse_ws: bool = True,
     strip_punct: bool = True,

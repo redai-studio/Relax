@@ -81,7 +81,7 @@ def test_render_eval_prompts_uses_seeded_random_eval_rows(monkeypatch, scoring):
     canonical_samples = []
 
     class _FakeDataset:
-        def __init__(self, **kwargs):  # noqa: ARG002
+        def __init__(self, **kwargs):
             pass
 
         def __len__(self):

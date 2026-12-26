@@ -1,4 +1,3 @@
-# ruff: noqa
 # Adapt from https://github.com/tile-ai/tilelang/blob/4ff81c7d40803d269569e157e847623e84553f78/examples/deepseek_v32/sparse_mla_bwd.py
 import tilelang
 import torch
@@ -101,7 +100,7 @@ def bwd(
     dtype=T.bfloat16,
     accum_dtype=T.float32,
 ):
-    assert is_causal == True, "non-casual is not supported now"
+    assert is_causal == True, "non-casual is not supported now"  # noqa: E712
     assert topk % block_size == 0, "otherwise will load some index=0 thus causing wrong kv to be loaded"
     assert dtype == T.bfloat16
     assert accum_dtype == T.float32

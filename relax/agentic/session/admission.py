@@ -53,7 +53,6 @@ class GrantResult:
 def compute_reservation_tokens(*, prompt_tokens: int, remaining_completion_tokens: int) -> int:
     """Reserve the expanded training prefix plus the remaining decode
     budget."""
-
     return max(0, int(prompt_tokens)) + max(0, int(remaining_completion_tokens))
 
 

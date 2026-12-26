@@ -315,9 +315,11 @@ def test_qsa_profile_range_uses_registered_boolean(monkeypatch, value, expected)
         monkeypatch.delenv("RELAX_QWEN38_RECORD_FUNCTION_TAGS", raising=False)
     else:
         monkeypatch.setenv("RELAX_QWEN38_RECORD_FUNCTION_TAGS", value)
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
-        with profile_range("boolean-regression"):
-            torch.zeros(1)
+    with (
+        torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile,
+        profile_range("boolean-regression"),
+    ):
+        torch.zeros(1)
     assert ("QSA/boolean-regression" in {event.key for event in profile.key_averages()}) == expected
 
 
