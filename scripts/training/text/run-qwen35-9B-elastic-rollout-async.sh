@@ -6,8 +6,8 @@
 # rollout.
 #
 # Start with two single-GPU rollout engines and a four-GPU actor by default.
-# CE_ROLLOUT_GPUS=6 requests ten startup GPUs. With affinity enabled, the
-# initial node group must supply ten GPU bundles with matching CPU markers.
+# CE_ROLLOUT_GPUS=4 fills one stable 8-GPU worker. The six-engine profile
+# requires ten startup GPUs.
 # Rollout can scale out with single-GPU engines, up to eight engines total.
 
 set -ex
@@ -39,8 +39,11 @@ ROLLOUT_GPU_COUNT="${CE_ROLLOUT_GPUS:-2}"
 WORKING_DIR="${WORKING_DIR:-$(cd -- "${RELAX}" && pwd)}"
 
 DEFAULT_AUTOSCALER_CONFIG="${SCRIPT_DIR}/configs/qwen35-9b-elastic-autoscaler.yaml"
-if [[ "${ROLLOUT_GPU_COUNT}" == "6" ]]; then
+if [[ "${ROLLOUT_GPU_COUNT}" == "4" || "${ROLLOUT_GPU_COUNT}" == "6" ]]; then
     CE_FULL_ASYNC_PROFILE="qwen35-9b-elastic-autoscaler-ce-full-async.yaml"
+    if [[ "${ROLLOUT_GPU_COUNT}" == "4" ]]; then
+        CE_FULL_ASYNC_PROFILE="qwen35-9b-elastic-autoscaler-ce-full-async-4plus4.yaml"
+    fi
     DEFAULT_AUTOSCALER_CONFIG="${SCRIPT_DIR}/configs/${CE_FULL_ASYNC_PROFILE}"
     # Use the uploaded config when the job working directory is the recipe checkout.
     if [[ "${WORKING_DIR}" -ef "${SCRIPT_DIR}/../../.." ]]; then
