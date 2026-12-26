@@ -14,7 +14,7 @@ from concurrent.futures import Executor
 from dataclasses import dataclass, field
 from functools import partial
 from io import BytesIO
-from typing import Any, Awaitable, Callable, Dict, List, Literal, Sequence, Tuple, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Literal, Sequence, Tuple, cast
 
 import httpx
 import numpy as np
@@ -72,7 +72,10 @@ from relax.utils.score_centering import (
     resolve_score_centering_vocab_size,
     score_centering_enabled,
 )
-from relax.utils.types import Sample
+
+
+if TYPE_CHECKING:
+    from relax.utils.types import Sample
 
 
 logger = get_logger(__name__)

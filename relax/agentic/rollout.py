@@ -18,7 +18,7 @@ from argparse import Namespace
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, Deque, List, Tuple, cast
+from typing import TYPE_CHECKING, Any, Deque, List, Tuple, cast
 
 from tqdm import tqdm
 
@@ -62,10 +62,13 @@ from relax.utils.profile_utils import (
 )
 from relax.utils.tq.lifecycle import clear_training_partition, training_partition_steps
 from relax.utils.tracing.decorators import trace_filter_function
-from relax.utils.training.eval_config import EvalDatasetConfig
 from relax.utils.training.train_dump_utils import save_debug_rollout_data
 from relax.utils.types import Sample
 from relax.utils.utils import compute_dp_size
+
+
+if TYPE_CHECKING:
+    from relax.utils.training.eval_config import EvalDatasetConfig
 
 
 _RESIDENT_PIPELINE: AgenticResidentPipeline | None = None
