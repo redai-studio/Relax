@@ -175,15 +175,22 @@ RUN git config --global --add url.https://gitcode.com/cann/.insteadOf git@atomgi
     ln -s deep_ep/deep_ep_cpp*.so . && \
     cd /root && rm -rf /root/sgl-kernel-npu
 
-ARG FLA_NPU_COMMIT=56a21dc
-RUN apt-get update && apt-get install -y --no-install-recommends gawk && \
-    git clone https://github.com/flashserve/flash-linear-attention-npu.git /root/flash-linear-attention-npu && \
-    cd /root/flash-linear-attention-npu && git checkout ${FLA_NPU_COMMIT} && \
-    source /usr/local/Ascend/cann/set_env.sh && \
-    python -m pip install -r requirements.txt && \
-    python scripts/check_npu_env.py --build-only && \
-    FLA_NPU_SOC=ascend910_93 python scripts/build_wheel.py && \
-    python -m pip install --force-reinstall --no-cache-dir --no-deps dist/flash_linear_attention_npu*.whl
+ARG FLA_NPU_VERSION=26.11.0
+# Install the official Stable ABI prebuilt wheel (>= 26.10.0.post1 includes upstream
+# a2a3 ChunkKdaFwdPrepare fixes PR #1212 and PR #1415) instead of compiling an older
+# dev revision from source.
+RUN python -m pip install --upgrade --force-reinstall --no-cache-dir --no-deps \
+        --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/ \
+        "flash-linear-attention-npu-a3==${FLA_NPU_VERSION}" && \
+    python -c "import importlib.metadata as m, importlib.util, pathlib; \
+        v = m.version('flash-linear-attention-npu-a3'); \
+        assert v == '${FLA_NPU_VERSION}', v; \
+        spec = importlib.util.find_spec('fla_npu'); \
+        assert spec is not None and spec.origin is not None; \
+        pkg_dir = pathlib.Path(spec.origin).parent; \
+        opapi = list((pkg_dir / 'opp').rglob('libcust_opapi.so')); \
+        assert opapi, f'Missing embedded libcust_opapi.so under {pkg_dir}'; \
+        print('fla_npu:', v, opapi[0])"
 
 COPY docker/npu_patch/fsdp_turbo/fused_ops/hyper-multicore.patch /root/Relax/docker/npu_patch/fsdp_turbo/fused_ops/
 
