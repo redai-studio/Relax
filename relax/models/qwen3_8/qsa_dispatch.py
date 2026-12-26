@@ -2,8 +2,6 @@
 """Explicit QSA execution stages used by the build-time Megatron
 integration."""
 
-import os
-
 from relax.utils.env import Envs
 
 
@@ -20,7 +18,7 @@ def tp_forward(self, *args, **kwargs):
         from .ops.qsa_cute.cp import forward
 
         return forward(self, *args, **kwargs)
-    if os.environ.get("RELAX_QWEN38_QSA_TP_SELECTOR", "0") == "1":
+    if Envs.RELAX_QWEN38_QSA_TP_SELECTOR:
         if Envs.RELAX_QWEN38_QSA_COMMUNITY_BACKEND != "mixed":
             raise ValueError("TP QSA selector requires the mixed community attention backend")
         from .ops.qsa_mixed_ops.selector import forward

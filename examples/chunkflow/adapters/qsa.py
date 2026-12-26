@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import inspect
-import os
 from contextvars import ContextVar
 from functools import wraps
 from typing import TYPE_CHECKING, Any
@@ -14,6 +13,7 @@ import torch
 
 from examples.chunkflow.adapters import prefix
 from examples.chunkflow.runtime import UNIT_ATTR, ChunkflowRuntime
+from relax.utils.env import Envs
 
 
 if TYPE_CHECKING:
@@ -46,7 +46,7 @@ def validate(module: Any) -> None:
         "RELAX_QWEN38_QSA_RECOMPUTE_REPLAY",
         "RELAX_QWEN38_QSA_SPARSE_BLOCKMASK",
     ):
-        if os.environ.get(name, "0") not in ("", "0"):
+        if getattr(Envs, name):
             raise NotImplementedError(f"Native QSA prefix replay requires {name}=0")
     if (
         "forward" in module.__dict__

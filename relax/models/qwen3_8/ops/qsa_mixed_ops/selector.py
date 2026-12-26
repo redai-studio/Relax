@@ -15,6 +15,8 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
+from relax.utils.env import Envs
+
 
 def gemma_rmsnorm(x: Tensor, weight: Tensor, eps: float) -> Tensor:
     """Keep the image's FP32 reduction and zero-centered weight arithmetic."""
@@ -101,7 +103,7 @@ def forward(
         or any(parameter.requires_grad for parameter in self.parameters())
     ):
         raise NotImplementedError("TP selector supports CP1 frozen Stage-1 selected IDs")
-    selector_backend = os.environ.get("RELAX_QWEN38_QSA_SELECTOR_BACKEND", "torch")
+    selector_backend = Envs.RELAX_QWEN38_QSA_SELECTOR_BACKEND
     if selector_backend not in ("torch", "radix", "dosa"):
         raise ValueError("QSA selector backend must be torch, radix or dosa")
     if not self.config.layernorm_zero_centered_gamma:
@@ -193,7 +195,7 @@ def forward(
             # Other attention consumers retain the ordered-ID contract.
             boundary = (
                 os.environ.get("QWEN38_DOSA_VARIANT") == "boundary"
-                and os.environ.get("RELAX_QWEN38_QSA_MIXED_LONG_BACKEND") == "cute"
+                and Envs.RELAX_QWEN38_QSA_MIXED_LONG_BACKEND == "cute"
             )
             selected[first - first_query : last - first_query] = select_ids(
                 q[first:last],
@@ -211,7 +213,7 @@ def forward(
                 from relax.models.qwen3_8.ops.qsa_cute.selector import select_ids
 
                 ids = select_ids(q[start + a : start + b], pooled, local_positions, topk)
-            elif os.environ.get("RELAX_QWEN38_QSA_SELECTOR_COMPILE", "0") == "1":
+            elif Envs.RELAX_QWEN38_QSA_SELECTOR_COMPILE:
                 previous = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
                 try:
                     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False

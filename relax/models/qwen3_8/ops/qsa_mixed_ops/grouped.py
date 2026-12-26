@@ -6,13 +6,11 @@
 
 """Grouped sparse GQA with BF16 products and FP32 KV atomics."""
 
-import os
-
 import torch
 import triton
 import triton.language as tl
 
-from relax.utils.env import Envs
+from relax.utils.env import Envs, is_env_set
 
 
 @triton.jit
@@ -125,7 +123,7 @@ def _backward(
 
 class _Grouped(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, indices, scale, bf16_products=False, block_k=32, gradient_group=None):
+    def forward(ctx, q, k, v, indices, scale, bf16_products=False, block_k=32):
         assert q.dtype == k.dtype == v.dtype == torch.bfloat16
         q, k, v, indices = [x.contiguous() for x in (q, k, v, indices)]
         t, hq, d = q.shape
@@ -148,20 +146,18 @@ class _Grouped(torch.autograd.Function):
         launch = dict(num_warps=4, num_stages=1 if bf16_products else 3)
         _forward[(t, hk)](q, k, v, indices, out, lse, **params, **launch)
         ctx.save_for_backward(q, k, v, indices, out, lse)
-        ctx.gradient_group = gradient_group
-        backward_block_k = int(os.environ.get("RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K", str(block_k)))
+        backward_block_k = (
+            Envs.RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K
+            if is_env_set("RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K")
+            else block_k
+        )
         if backward_block_k not in (16, 32, 64, 128):
             raise ValueError("Unsupported Grouped QSA backward block size")
         ctx.params = dict(params, BK=backward_block_k) if bf16_products else params
-        ctx.launch = launch
-        backward_warps = Envs.RELAX_QWEN38_QSA_GROUPED_BACKWARD_WARPS
-        assert backward_warps in (4, 8, 16)
-        backward_stages = int(os.environ.get("RELAX_QWEN38_QSA_GROUPED_BACKWARD_STAGES", "1"))
+        backward_stages = Envs.RELAX_QWEN38_QSA_GROUPED_BACKWARD_STAGES
         if backward_stages not in (1, 2, 3):
             raise ValueError("Grouped QSA backward stages must be 1, 2 or 3")
-        ctx.backward_launch = dict(launch, num_warps=backward_warps)
-        if bf16_products:
-            ctx.backward_launch["num_stages"] = backward_stages
+        ctx.backward_launch = dict(launch, num_stages=backward_stages) if bf16_products else launch
         return out.to(q.dtype)
 
     @staticmethod
@@ -181,10 +177,7 @@ class _Grouped(torch.autograd.Function):
                 scale=ctx.params["SCALE"],
                 bf16_products=ctx.params["BF16_PRODUCTS"],
                 dq_block_k=ctx.params["BK"],
-                dq_num_warps=ctx.backward_launch["num_warps"],
                 dq_num_stages=ctx.backward_launch["num_stages"],
-                split_threshold=Envs.RELAX_QWEN38_QSA_GROUPED_CSR_SPLIT_THRESHOLD,
-                num_splits=Envs.RELAX_QWEN38_QSA_GROUPED_CSR_NUM_SPLITS,
             )
         else:
             dq = torch.empty_like(q, dtype=torch.float32)
@@ -193,21 +186,12 @@ class _Grouped(torch.autograd.Function):
             _backward[(q.shape[0], k.shape[1])](
                 q, k, v, indices, out, lse, grad.contiguous(), dq, dk, dv, **ctx.params, **ctx.backward_launch
             )
-        if ctx.gradient_group is not None:
-            import torch.distributed as dist
-
-            combined = torch.cat((dk, dv), dim=0)
-            dist.all_reduce(combined, group=ctx.gradient_group)
-            combined.div_(ctx.gradient_group.size())
-            dk, dv = combined.chunk(2, dim=0)
-        return (dq.to(q.dtype), dk.to(k.dtype), dv.to(v.dtype), None, None, None, None, None)[
-            : len(ctx.needs_input_grad)
-        ]
+        return (dq.to(q.dtype), dk.to(k.dtype), dv.to(v.dtype), None, None, None, None)[: len(ctx.needs_input_grad)]
 
 
 def attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, indices: torch.Tensor, scale: float) -> torch.Tensor:
     return _Grouped.apply(q, k, v, indices, scale)
 
 
-def attention_bf16(q, k, v, indices, scale, block_k=64, gradient_group=None):
-    return _Grouped.apply(q, k, v, indices, scale, True, block_k, gradient_group)
+def attention_bf16(q, k, v, indices, scale, block_k=64):
+    return _Grouped.apply(q, k, v, indices, scale, True, block_k)

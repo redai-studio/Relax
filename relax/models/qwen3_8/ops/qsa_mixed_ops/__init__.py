@@ -4,11 +4,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted for Relax.
 
-"""QSA adapter dispatching Flash/Flex/Grouped sparse GQA by document length."""
+"""QSA adapter dispatching Flash and sparse GQA by document length."""
 
 from __future__ import annotations
 
-import os
 from dataclasses import replace
 from typing import Any
 
@@ -79,7 +78,7 @@ def forward(
         raise NotImplementedError("Mixed QSA supports CP1 frozen Stage-1 indexers")
     if any(parameter.requires_grad for parameter in self.parameters()):
         raise NotImplementedError("Mixed QSA requires a frozen indexer")
-    if os.environ.get("RELAX_QWEN38_QSA_MIXED_PRESERVE_BITS_SELECTOR", "0") == "1":
+    if Envs.RELAX_QWEN38_QSA_MIXED_PRESERVE_BITS_SELECTOR:
         from relax.models.qwen3_8.ops.qsa_mixed_ops.bits_to_ids import bits_to_ids
         from relax.models.qwen3_8.qsa_cp import _cached
 

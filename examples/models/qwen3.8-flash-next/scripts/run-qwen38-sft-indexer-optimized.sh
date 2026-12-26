@@ -197,7 +197,6 @@ worker_env.update(
     QWEN38_PLE_INPUT_HALO_CP="1",
     QWEN38_PLE_INPUT_HALO_TRANSPORT="adaptive",
     RELAX_QWEN38_PLE_CP_FUSED_CONV="0",
-    RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE="1" if is_1m else "0",
 )
 if is_128k:
     worker_env["RELAX_FLA_CONV_NB_MODE"] = os.environ.get("RELAX_FLA_CONV_NB_MODE") or "none"

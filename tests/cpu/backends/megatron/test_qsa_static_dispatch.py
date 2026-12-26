@@ -27,7 +27,6 @@ def dispatch(monkeypatch):
     module = load(PACKAGE + ".qsa_dispatch", ROOT / "relax/models/qwen3_8/qsa_dispatch.py")
     for key in (
         "CPU_LAYOUT",
-        "RECOMPUTE_REPLAY",
         "FUSED_SELECTOR",
         "FIXED_POOL",
         "SPARSE_BLOCKMASK",
@@ -36,6 +35,7 @@ def dispatch(monkeypatch):
         "COMMUNITY_BACKEND",
     ):
         monkeypatch.delenv("RELAX_QWEN38_QSA_" + key, raising=False)
+    monkeypatch.setenv("RELAX_QWEN38_QSA_RECOMPUTE_REPLAY", "0")
     return module
 
 

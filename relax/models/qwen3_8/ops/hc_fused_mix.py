@@ -7,7 +7,6 @@ graph; optional inner recomputation bounds the saved HC activations.
 
 from __future__ import annotations
 
-import os
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
@@ -237,11 +236,11 @@ def fused_mix(self: Any, hidden_states: torch.Tensor) -> tuple[torch.Tensor, tor
         fn = compiled_mix(True, recompute_activations=True)
     else:
         fn = compiled_mix(fixed_width)
-    if os.environ.get("RELAX_QWEN38_HC_RECOMPUTE", "0") == "1" and torch.is_grad_enabled():
+    if Envs.RELAX_QWEN38_HC_RECOMPUTE and torch.is_grad_enabled():
         from megatron.core.tensor_parallel.random import is_checkpointing
         from torch.utils.checkpoint import checkpoint
 
-        max_local_rows = int(os.environ.get("RELAX_QWEN38_HC_OUTER_BYPASS_MAX_LOCAL_ROWS", "0"))
+        max_local_rows = Envs.RELAX_QWEN38_HC_OUTER_BYPASS_MAX_LOCAL_ROWS
         # Small decoder/MTP inputs covered by the outer uniform checkpoint
         # can retain intermediates during replay to avoid another recomputation.
         # Heads and longer inputs keep the inner non-reentrant checkpoint.

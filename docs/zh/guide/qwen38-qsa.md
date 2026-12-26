@@ -27,7 +27,6 @@ bash examples/models/qwen3.8-flash-next/scripts/run-qwen38-qsa-sft-32xgpu-blackw
 ```bash
 export QWEN38_CP_SIZE=2
 export RELAX_QWEN38_QSA_CP=1
-export RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE=1
 export RELAX_QWEN38_PLE_CP_FUSED_CONV=1
 export RELAX_QWEN38_QSA_CP_TP_SELECTOR=1
 export RELAX_QWEN38_QSA_SELECTOR_BACKEND=torch
@@ -42,7 +41,6 @@ CP4 使用 `QWEN38_CP_SIZE=4`，并换一个实验名。在 32 卡 TP2/PP4 下�
 | `RELAX_QWEN38_QSA_MIXED_LONG_BACKEND` | `grouped` | 显式选择 `cute`；保留 `grouped` 作为 CP1 对照 |
 | `QWEN38_CP_SIZE` | 本配方为 `1` | 设置静态 CP 度数；单独设置不会启用 CuTe CP |
 | `RELAX_QWEN38_QSA_CP` | `0` | CP>1 时使用本地 Q 的 CuTe attention 及配套 selector |
-| `RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE` | `0` | 从 producer CPU 文档边界构建每个 microbatch 的 GDN 布局路由并跨层复用；保留原生 FLA 计算 |
 | `RELAX_QWEN38_PLE_CP_FUSED_CONV` | `0` | 在原生 CP 重建之后融合 PLE 卷积尾部；不改变 gather 和输出切片 |
 | `RELAX_QWEN38_QSA_CP_TP_SELECTOR` | `0` | 将 CP selector 的查询 tile 分给 TP ranks，再汇集 selected IDs；要求 `torch` selector |
 | `RELAX_QWEN38_QSA_SELECTOR_BACKEND` | `torch` | 可为长文档选择 `radix`；CP1 走 TP-selector 路径，radix 不能与 CP TP 分摊同时开启 |
@@ -155,7 +153,6 @@ DRY_RUN=1 \
 | RELAX_QWEN38_QSA_COMMUNITY_BACKEND | mixed | 沿用现有 selector 和 packed 输入路径 |
 | RELAX_QWEN38_QSA_MIXED_LONG_BACKEND | cudnn_pr1765 | 长文档使用 NV |
 | RELAX_QWEN38_QSA_MIXED_FLASH_MAX_LEN | 2051 | 不超过 2051 token 的文档使用 Flash |
-| RELAX_QWEN38_QSA_MIXED_FLEX_MAX_LEN | 0 | 关闭中间的 Flex 分支 |
 | RELAX_QWEN38_QSA_NV_MAX_PACK_TOKENS | 0 | 每篇长文档分别调用 NV |
 | NVTE_USE_CUTLASS_GROUPED_GEMM | 0 | 默认关闭独立的 MoE GEMM 选项 |
 | CUDA_DEVICE_MAX_CONNECTIONS | 1 | 对齐 TP/sequence-parallel 运行时 |
@@ -204,7 +201,7 @@ export RELAX_QWEN38_QSA_FUSED_ATTENTION=0
 | 算子 | 具体做法 | 并行配置条件 | 主要限制 | 开启方式 |
 | --- | --- | --- | --- | --- |
 | cuDNN PR1765 | 将选中的块转换为 byte mask，调用 NVIDIA QSA 算子 | **要求 CP1**，接受 TP1 的 24Q/2KV/D256 和 TP2 的 12Q/1KV/D256 | CUDA BF16；冻结 indexer、indexer loss 为 0；R4、512 列 int32 块 ID；需要额外依赖 | 通过 Mixed 设置 `MIXED_LONG_BACKEND=cudnn_pr1765`，完整配置见下文；`MIXED_FLASH_MAX_LEN=0` 可使所有文档使用 cuDNN |
-| Grouped | 对共享同一 KV 头的 Q 头进行分组计算，将选中的块展开为 token 索引，仅访问这些 token | **要求 CP1**；本地 Q 头数能被 KV 头数整除，D256。本模型 TP1/2/4/8 的本地布局均满足头数条件，不固定要求 TP2 | 通过 Mixed 接入；CUDA BF16、冻结 indexer；反向用 FP32 atomic 累加 K/V 梯度 | Mixed 公共配置 + `MIXED_LONG_BACKEND=grouped`，将 Flash 和 Flex 上限都设为 `0` |
+| Grouped | 对共享同一 KV 头的 Q 头进行分组计算，将选中的块展开为 token 索引，仅访问这些 token | **要求 CP1**；本地 Q 头数能被 KV 头数整除，D256。本模型 TP1/2/4/8 的本地布局均满足头数条件，不固定要求 TP2 | 通过 Mixed 接入；CUDA BF16、冻结 indexer；反向用 FP32 atomic 累加 K/V 梯度 | Mixed 公共配置 + `MIXED_LONG_BACKEND=grouped`，将 Flash 上限设为 `0` 可使所有文档走 Grouped |
 | Flash | 对短文档直接执行完整的因果 attention | **要求 CP1**。Grouped 路线接受本模型的 TP1/2/4/8，cuDNN 路线接受 TP1/2。所有文档都走 Flash 时也会检查所选路线的头数 | 仅作为 Mixed 内部分支；不能用它替代长文档的稀疏选择；需要 Flash Attention | 通过 Mixed 的 `MIXED_FLASH_MAX_LEN` 控制，默认自动取选择预算 + 3 |
 | Triton v1 | 按 bitset 标记的稀疏块计算 attention，复用 selector 结果 | 本地 Q 头数能被 KV 头数整除，本模型 TP1/2/4/8 满足头数条件；CP1 直接计算，CP>1 由原生框架收集 Q/K/V 后计算，再切分本地输出 | CUDA、R4、D 为 64/128/256；selection 为单行；非 THD 输入要求 batch=1；不满足条件时回退到 Flex | `MCORE_QSA_SPARSE_BACKEND=flex`、`FUSED_ATTENTION=triton` |
 | Triton v2 | 沿用 v1 的选择结果，调整循环、tile 和反向计算 | TP 和 CP 条件与 v1 相同：不固定为 TP2；CP>1 通过框架处理通信 | 同 v1 | `MCORE_QSA_SPARSE_BACKEND=flex`、`FUSED_ATTENTION=triton_v2` |
@@ -223,13 +220,13 @@ export RELAX_QWEN38_QSA_FUSED_ATTENTION=0
 
 ### Mixed 几何与文档长度分流
 
-**Mixed 是按单篇文档的 token 长度选择 attention 算子的分流机制，本身不是独立的计算算子。** 当前有两条路线：**Flash/Flex/Grouped** 和 **Flash/cuDNN**。
+**Mixed 在 CP1 下按单篇文档长度分流。** 短文档使用 Flash，长文档可用 Grouped、CuTe 或 cuDNN PR1765。CuTe 的配置见[可选 CuTe Attention 与静态 CP](#可选-cute-attention-与静态-cp)。下文对比 Grouped 和 cuDNN 两条路线。
 
-第一条路线中，`mixed0` 和 `mixed16k` 是两种配置名称：分别表示关闭 Flex 分支、将 Flex 分支上限设为 16K。Grouped 是该路线中实际执行长文档计算的算子。两种配置使用相同的并行条件，仅分流边界不同。
+第一条路线在短文档走 Flash，长文档走 Grouped（设置 `COMMUNITY_BACKEND=mixed`、`MIXED_LONG_BACKEND=grouped`）。
 
-第二条路线将长文档后端替换为 `cudnn_pr1765`：将 selector 选出的块转换为 byte mask，交给 NVIDIA cuDNN Frontend PR1765 的 QSA 实现计算；短文档仍使用 Flash，没有 Flex 中间分支。它与 Grouped 使用相同的选择结果，区别在于稀疏数据的表示与计算实现。
+第二条路线将长文档后端替换为 `cudnn_pr1765`：将 selector 选出的块转换为 byte mask，交给 NVIDIA cuDNN Frontend PR1765 的 QSA 实现计算；短文档仍使用 Flash。它与 Grouped 使用相同的选择结果，区别在于稀疏数据的表示与计算实现。
 
-`mixed0` / `mixed16k` 不是 backend 可选值，两者均设置 `COMMUNITY_BACKEND=mixed`、`MIXED_LONG_BACKEND=grouped`。两条路线都要求 CUDA BF16、CP1、冻结的 Stage-1 indexer，且 indexer loss 为 0。Packed 输入需要携带 producer 提供的准确文档边界，每篇文档各自计算位置和因果尾块。
+两条路线都要求 CUDA BF16、CP1、冻结的 Stage-1 indexer，且 indexer loss 为 0。Packed 输入需要携带 producer 提供的准确文档边界，每篇文档各自计算位置和因果尾块。
 
 #### 本地头数与 TP
 
@@ -245,15 +242,15 @@ TP4/8 时，模型投影层会在 TP rank 之间共享 KV 组。TP4 的 6Q/1KV �
 
 以常用的 **2048-token 选择预算（512 个 R4 块）**为例：
 
-| 路线 | ≤2051 token | 2052～16384 token | >16384 token |
-| --- | --- | --- | --- |
-| mixed16k：Flash/Flex/Grouped，Flex 上限 16K | Flash | Flex | Grouped |
-| mixed0：Flash/Grouped，Flex 上限 0 | Flash | Grouped | Grouped |
-| Flash/cuDNN | Flash | cuDNN PR1765 | cuDNN PR1765 |
+| 路线 | ≤2051 token | ≥2052 token |
+| --- | --- | --- |
+| Flash/Grouped | Flash | Grouped |
+| Flash/CuTe（CP1） | Flash | CuTe |
+| Flash/cuDNN | Flash | cuDNN PR1765 |
 
 2051 = 2048 个选中 token + 最多 3 个因果尾部 token。在这个范围内，不需要丢弃可见历史，因而可用完整的因果 Flash attention。长度按**单篇文档**计算：例如 32K 的 pack 里装了多篇 1K 文档，这些文档仍各自走 Flash。
 
-Grouped 路线的自动 Flash 边界随选择预算变化，为 `4 × 块 ID 列数 + 3`；cuDNN 路线固定要求 512 列块 ID，自动边界为 2051。
+Grouped 和 CuTe 在 CP1 下的自动 Flash 边界随选择预算变化，为 `4 × 块 ID 列数 + 3`；cuDNN 路线固定要求 512 列块 ID，自动边界为 2051。
 
 #### 开启方式
 
@@ -266,20 +263,18 @@ export RELAX_QWEN38_QSA_FUSED_ATTENTION=0
 export RELAX_QWEN38_QSA_FUSED_SELECTOR=0
 ```
 
-**路线一：Flash/Flex/Grouped。** 以下为 mixed16k 配置，在 16K 以内保留 Flex 中间分支；将 `MIXED_FLEX_MAX_LEN` 改为 `0` 即为 mixed0，采用 Flash/Grouped 两段分流。
+**路线一：Flash/Grouped。** 超过 Flash 边界（默认自动取选择预算 + 3）的文档直接走稀疏 Grouped 计算。
 
 ```bash
 export RELAX_QWEN38_QSA_MIXED_LONG_BACKEND=grouped
 export RELAX_QWEN38_QSA_MIXED_FLASH_MAX_LEN=-1
-export RELAX_QWEN38_QSA_MIXED_FLEX_MAX_LEN=16384
 ```
 
-**路线二：Flash/cuDNN。** 没有 Flex 中间分支；超过 Flash 边界后使用 cuDNN。
+**路线二：Flash/cuDNN。** 超过 Flash 边界后使用 cuDNN。
 
 ```bash
 export RELAX_QWEN38_QSA_MIXED_LONG_BACKEND=cudnn_pr1765
 export RELAX_QWEN38_QSA_MIXED_FLASH_MAX_LEN=-1
-export RELAX_QWEN38_QSA_MIXED_FLEX_MAX_LEN=0
 export RELAX_QWEN38_QSA_NV_MAX_PACK_TOKENS=0
 ```
 
@@ -287,8 +282,7 @@ cuDNN 路线需要兼容的 CUDA 13 Blackwell 环境，以及额外的 NVIDIA cu
 
 默认值与配置说明：
 
-- 框架默认长后端是 `grouped`，Flash 上限为 `-1`（自动），Flex 上限为 `16384`；公共 QSA 训练脚本会把 Flex 上限设为 `0`，实际以启动脚本为准。
-- Grouped 路线的 Flex 上限范围是 `0..16384`。若显式设置 Flash 上限，必须同时将 Flex 上限设为 `0`；保留 Flex 中间分支时，Flash 上限用 `-1`。
+- 框架默认长后端是 `grouped`，Flash 上限为 `-1`（自动，取选择预算 + 3）。
 - 公共模型脚本默认开启 fused attention，Mixed 不能与它同时使用，所以公共配置中的 `FUSED_ATTENTION=0` 必须显式设置。
 
 实现入口：[Mixed 分发](https://github.com/fxsc03/Relax/blob/fit/fengxiaoshi/QSA/relax/models/qwen3_8/ops/qsa_mixed_ops/mixed.py)、[几何检查](https://github.com/fxsc03/Relax/blob/fit/fengxiaoshi/QSA/relax/models/qwen3_8/ops/qsa_mixed_ops/geometry.py)、[cuDNN 适配](https://github.com/fxsc03/Relax/blob/fit/fengxiaoshi/QSA/relax/models/qwen3_8/ops/qsa_mixed_ops/cudnn.py)、[Triton 选择](https://github.com/fxsc03/Relax/blob/fit/fengxiaoshi/QSA/relax/models/qwen3_8/qsa_fused.py)。

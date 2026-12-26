@@ -10,6 +10,7 @@ def supported(
     return (
         bias is None
         and residual.is_cuda
+        and torch.version.hip is None
         and residual.dtype in (torch.bfloat16, torch.float16, torch.float32)
         and output.dtype == residual.dtype
         and gates.dtype == torch.float32

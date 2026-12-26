@@ -727,7 +727,7 @@ def get_batch(
         packed_seq_params.cu_seqlens_q_cpu = offsets
         packed_seq_params.valid_seqlens_q_cpu = valid_lengths
         packed_seq_params.num_valid_tokens = sum(valid_lengths)
-        if getattr(args, "linear_cp_mode", None) == "chunkwise" and not use_dynamic_context_parallel:
+        if _should_prebuild_cp_route(args) and not use_dynamic_context_parallel:
             _prebuild_cp_route(packed_seq_params, offsets, cp_size, cp_rank, batch_device)
         batch["unsplit_tokens"] = torch.cat(padded_tokens).unsqueeze(0)
         batch["vlm_packed_seq_params"] = packed_seq_params
@@ -795,7 +795,7 @@ def get_batch(
                 select_offsets.append(select_offsets[-1] + length)
             vlm_packed_seq_params.cu_seqlens_q_cpu = select_offsets
             vlm_packed_seq_params.qsa_select_offsets_cpu = tuple(select_offsets)
-            if Envs.RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE and not use_dynamic_context_parallel and not allgather_cp:
+            if _should_prebuild_cp_route(args) and not use_dynamic_context_parallel and not allgather_cp:
                 _prebuild_cp_route(vlm_packed_seq_params, select_offsets, cp_size, cp_rank, device)
             if use_sharded_ple or Envs.RELAX_QWEN38_QSA_CPU_LAYOUT or use_ple_halo:
                 bind_physical_layout(vlm_packed_seq_params, tuple(select_offsets))
@@ -909,7 +909,7 @@ def get_batch(
         # Packed model layouts need physical endpoints without a device read.
         packed_seq_params.cu_seqlens_q_padded_cpu = tuple(select_offsets)
         packed_seq_params.qsa_select_offsets_cpu = tuple(select_offsets)
-        if Envs.RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE and not use_dynamic_context_parallel and not allgather_cp:
+        if _should_prebuild_cp_route(args) and not use_dynamic_context_parallel and not allgather_cp:
             _prebuild_cp_route(packed_seq_params, select_offsets, cp_size, cp_rank, batch_device)
         if use_sharded_ple or Envs.RELAX_QWEN38_QSA_CPU_LAYOUT or use_ple_halo:
             bind_physical_layout(packed_seq_params, tuple(select_offsets))
@@ -2089,6 +2089,12 @@ def sync_actor_critic_data(
     )
 
 
+def _should_prebuild_cp_route(args: Any) -> bool:
+    """Use the resolved model mode, falling back to the GDN default if still unset."""
+    mode = getattr(args, "linear_cp_mode", None)
+    return mode is None or mode == "chunkwise"
+
+
 def _prebuild_cp_route(
     packed: PackedSeqParams, offsets: Sequence[int], cp_size: int, cp_rank: int, device: torch.device
 ) -> None:
@@ -2096,7 +2102,11 @@ def _prebuild_cp_route(
     copy."""
     if cp_size <= 1:
         return
-    from megatron.core.context_parallel_layout.routes import build_thd_cp_partition_route
+    try:
+        from megatron.core.context_parallel_layout.routes import build_thd_cp_partition_route
+    except ImportError:
+        # Remove this fallback once all supported Megatron builds provide the route builder.
+        return
 
     packed.cp_partition_route = build_thd_cp_partition_route(
         torch.tensor(offsets, dtype=torch.int64, device="cpu"), cp_size, cp_rank, device=device
