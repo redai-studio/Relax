@@ -343,9 +343,11 @@ def test_adapter_publish_with_actor_fwd_advances_once(rollout_backend, monkeypat
     backend.coordinator_url = "http://dcs"
     backend.http_client = SimpleNamespace(post=lambda *a, **kw: SimpleNamespace(raise_for_status=lambda: None))
     timeline, requests = _wire_adapter_publish(backend, monkeypatch, adapter_loaded=True)
-    with patch.object(device_direct.dist, "broadcast"):
-        with patch.object(device_direct.dist, "all_reduce", lambda *a, **kw: None):
-            backend.update_weights_for_rollout(rollout_only=False)
+    with (
+        patch.object(device_direct.dist, "broadcast"),
+        patch.object(device_direct.dist, "all_reduce", lambda *a, **kw: None),
+    ):
+        backend.update_weights_for_rollout(rollout_only=False)
 
     assert requests["/update_weight_version"] == {"new_version": "4", "abort_all_requests": False}
     assert backend.weight_version == 4  # one publish: 3 -> 4, not 3 -> 5
@@ -372,9 +374,11 @@ def test_adapter_publish_with_param_filter_active_stamps_only_once(rollout_backe
     # (the all_reduce inside begin is patched to a no-op, leaving ready=1).
     backend.param_filter.patterns.append(re.compile(r"ngram_embedding\.weight$"))
     backend.param_filter.completed.update(("rollout", "raw"))
-    with patch.object(device_direct.dist, "broadcast"):
-        with patch.object(device_direct.dist, "all_reduce", lambda *a, **kw: None):
-            backend.update_weights_for_rollout(rollout_only=False)
+    with (
+        patch.object(device_direct.dist, "broadcast"),
+        patch.object(device_direct.dist, "all_reduce", lambda *a, **kw: None),
+    ):
+        backend.update_weights_for_rollout(rollout_only=False)
 
     # Exactly one stamp for the publish, inside _broadcast_adapter; the
     # generic explicit-version branch stayed out of the adapter path.
@@ -397,9 +401,11 @@ def test_adapter_stamp_receipt_failure_keeps_generation_paused(rollout_backend, 
     timeline, _ = _wire_adapter_publish(
         backend, monkeypatch, adapter_loaded=False, fail_receipt="/update_weight_version"
     )
-    with patch.object(device_direct.dist, "broadcast"):
-        with pytest.raises(RuntimeError, match="LoRA adapter push to the rollout engines failed"):
-            backend.update_weights_for_rollout(rollout_only=True)
+    with (
+        patch.object(device_direct.dist, "broadcast"),
+        pytest.raises(RuntimeError, match="LoRA adapter push to the rollout engines failed"),
+    ):
+        backend.update_weights_for_rollout(rollout_only=True)
 
     # The load was confirmed, but the stamp receipt raised inside the try
     # block, so the push unwound through the finally: the lock is released

@@ -105,8 +105,7 @@ SGLANG_ARGS=(
    --sglang-attention-backend ascend
    --sglang-chunked-prefill-size 32768
    --sglang-max-prefill-tokens 4000
-   --sglang-enable-dp-lm-head
-   --sglang-enable-dp-attention
+   --sglang-attn-dp-size 1
 )
 
 WANDB_ARGS=(

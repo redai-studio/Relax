@@ -37,7 +37,7 @@ from relax.distributed.ray.engine_env import finalize_engine_env
 from relax.distributed.ray.rollout_scale_types import (
     ScaleInRequest,
     ScaleInStatus,
-    ScaleOutMode,  # noqa: F401 - keep the existing import path
+    ScaleOutMode,  # keep the existing import path
     ScaleOutRequest,
     ScaleOutStatus,
 )
@@ -5793,7 +5793,7 @@ def _wait_engine_init_with_progress(
         if time.monotonic() >= next_log and pending:
             ready = total - len(pending)
             slow = sorted(pending.values())
-            preview = slow if len(slow) <= 10 else slow[:10] + ["..."]
+            preview = slow if len(slow) <= 10 else [*slow[:10], "..."]
             logger.info(f"[engine-init-barrier:{model_name}] ready {ready}/{total}, still-waiting ranks={preview}")
             next_log = time.monotonic() + log_interval
 

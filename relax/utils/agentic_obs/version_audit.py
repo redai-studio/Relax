@@ -32,13 +32,16 @@ import json
 import re
 import statistics
 import sys
-from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from relax.utils.agentic_obs.merge import merge_train_updates
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 logger = get_logger(__name__)

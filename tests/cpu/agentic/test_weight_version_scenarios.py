@@ -96,7 +96,6 @@ def _finalize_fixture():
     finalize path reads; the trajectory recorder counts real records so an
     orphan export is observable as a non-empty list.
     """
-
     shard, group, session, _ = _router_recovery_shard()
     shard.args.agentic_reasoning_parser = None
     shard.args.agentic_tool_call_parser = None
@@ -343,7 +342,6 @@ async def test_finalize_after_group_drop_during_stamp_query_keeps_the_dropped_re
     normal controlled drop into a fatal ``RuntimeGroupError`` in eager mode) or
     write an orphan trajectory no later drop could mark failed.
     """
-
     shard, group, session, _first, recorded = _finalize_fixture()
     entered = asyncio.Event()
     release = asyncio.Event()

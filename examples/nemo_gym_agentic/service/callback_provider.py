@@ -8,12 +8,15 @@ import asyncio
 import json
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from .registry import CallbackTarget, GatewayRegistry
 from .verbose_logging import _redact_payload, log_verbose_payload, logger
+
+
+if TYPE_CHECKING:
+    from .registry import CallbackTarget, GatewayRegistry
 
 
 _RETRYABLE_STATUS_CODES = {500, 502, 503, 504}

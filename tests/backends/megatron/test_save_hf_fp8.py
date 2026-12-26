@@ -21,13 +21,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
 
-
-torch = pytest.importorskip("torch")
-pytest.importorskip("safetensors")
-
-from relax.backends.megatron import model as model_mod  # noqa: E402
-from relax.utils.quant_cast import fp8_checkpoint as checkpoint_mod  # noqa: E402
+from relax.backends.megatron import model as model_mod
+from relax.utils.quant_cast import fp8_checkpoint as checkpoint_mod
 
 
 class _FakeSource:
@@ -224,7 +221,7 @@ class TestSaveHfModelFp8Branch:
         # Force the non-distributed WORLD-rank-0 branch.
         monkeypatch.setattr(model_mod.torch.distributed, "is_initialized", lambda: False)
 
-        import relax.utils.hf_export as hf_export
+        from relax.utils import hf_export
 
         reconcile_calls = []
         monkeypatch.setattr(

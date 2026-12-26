@@ -435,7 +435,7 @@ def test_tensor_backuper_packs_cpu_snapshots_contiguously(monkeypatch) -> None:
         monkeypatch.setitem(sys.modules, "megatron.core", meg_core)
         monkeypatch.setitem(sys.modules, "megatron.core.tensor_parallel", meg_tp)
 
-    src_fn = lambda: [("a", t1), ("b", t2)]  # noqa: E731
+    src_fn = lambda: [("a", t1), ("b", t2)]
     unpacked_bk = tensor_backuper.TensorBackuper.create(src_fn, single_tag=None)
     unpacked_bk.backup("actor")
     assert unpacked_bk.get("actor")["a"].untyped_storage().data_ptr() != (
@@ -2335,6 +2335,7 @@ def test_connect_rollout_engines_restores_native_sync_groups_on_reconnect_fallba
     monkeypatch.setattr(uw.mpu, "get_expert_tensor_parallel_group", lambda: etp_pg)
     monkeypatch.setattr(uw.mpu, "get_expert_tensor_parallel_world_size", etp_pg.size)
     monkeypatch.setattr(uw.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(uw.device_utils, "get_accelerator_type", lambda: uw.device_utils.AcceleratorType.CUDA)
     monkeypatch.setattr(uw.torch.version, "hip", None)
     monkeypatch.setattr(uw.dist, "is_initialized", lambda: True)
     monkeypatch.setattr(uw.dist, "get_backend", lambda group=None: "nccl")

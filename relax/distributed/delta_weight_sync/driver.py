@@ -7,13 +7,13 @@ from __future__ import annotations
 import json
 import os
 import re
-import socket
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any
 
 import httpx
@@ -23,6 +23,7 @@ import torch.distributed as dist
 from relax.utils.http_utils import _wrap_ipv6
 from relax.utils.logging_utils import get_logger
 
+from .auto_select import AutoSelectController
 from .codec import DeltaWeight, WireBucket, encode, schema_digest
 from .config import DeltaSyncConfig
 from .snapshot import CudaShardInputs, PinnedShardBank, ShardBackup, preallocate_spare_bank, shard_bank_layout
@@ -50,13 +51,6 @@ class EngineEndpoint:
     @property
     def signature(self) -> tuple[str, str, int]:
         return (self.actor_id, self.base_url, self.tp_size)
-
-
-def _find_free_port(host: str) -> int:
-    family = socket.AF_INET6 if ":" in host else socket.AF_INET
-    with closing(socket.socket(family, socket.SOCK_STREAM)) as sock:
-        sock.bind((host, 0))
-        return int(sock.getsockname()[1])
 
 
 def _normalize_cumem(val: str | None) -> str:
@@ -218,6 +212,7 @@ class ShardDeltaExporter:
         self.sync_group: GpuSyncGroup | None = None
         self._topology_sig: tuple[tuple[str, str, int], ...] | None = None
         self._endpoints: tuple[EngineEndpoint, ...] = ()
+        self._observed_endpoints: tuple[EngineEndpoint, ...] = ()
         self._acknowledged_bank: PinnedShardBank | None = None
         self._acknowledged_shards: dict[str, torch.Tensor] | None = None
         self._spare_bank: PinnedShardBank | None = None
@@ -234,6 +229,43 @@ class ShardDeltaExporter:
         self._force_full: bool = True
         self.recipients_confirmed: bool = True
         self._inflight_frame: tuple[list[Future], list[EngineEndpoint]] | None = None
+        self.auto_select = AutoSelectController(config)
+        self._native_schema_accum: dict[str, tuple[tuple[int, ...], torch.dtype]] = {}
+        self._adopt_native_base_version: str | None = None
+        self._pending_adopt_native: bool = False
+        self._pub_used_delta: bool = False
+        self._pub_fallback_to_full: bool = False
+        self._pub_started: float = 0.0
+
+    def record_native_catalog(self, named_tensors: Sequence[tuple[str, torch.Tensor]]) -> None:
+        """Accumulate HF parameter shapes/dtypes published via native FULL."""
+        for name, tensor in named_tensors:
+            self._native_schema_accum[str(name)] = (tuple(tensor.shape), tensor.dtype)
+
+    def _release_snapshots(self) -> None:
+        self._collect_spare_bank()
+        if self._spare_pool is not None:
+            self._spare_pool.shutdown(wait=True)
+            self._spare_pool = None
+        if hasattr(self.sharded, "clear_cache"):
+            self.sharded.clear_cache()
+        self._acknowledged_bank = self._spare_bank = self._pending_bank = None
+        self._acknowledged_shards = self._pending_shards = self._pending_version = self.acknowledged_version = None
+        self._pending_adopt_native = False
+        self._adopt_native_base_version = None
+        self._committed_deltas = self._verify_delta_count = 0
+        self._force_full = True
+
+    def on_topology_changed(self) -> None:
+        self._native_schema_accum.clear()
+        self._adopt_native_base_version = None
+        self.auto_select.on_topology_changed()
+
+    def mark_permanent_fallback(self) -> None:
+        """Lock permanently onto native FULL for the remainder of the run."""
+        self._pub_used_delta = False
+        self._pub_fallback_to_full = True
+        self.auto_select.on_permanent_fallback()
 
     def mark_recipients_unconfirmed(self) -> None:
         """Record that recipient registration/publication did not confirm."""
@@ -296,15 +328,15 @@ class ShardDeltaExporter:
             raise first_err
         return replies
 
-    def _abort_or_close_group(self, *, abort: bool, raise_on_error: bool = False) -> None:
+    def _abort_or_close_group(self, *, abort: bool, keep_on_error: bool = False, raise_on_error: bool = False) -> None:
         if self.sync_group is None:
             return
         group = self.sync_group
-        if not raise_on_error:
+        if not keep_on_error and not raise_on_error:
             self.sync_group = self._topology_sig = None
         try:
             group.abort() if abort else group.close()
-            if raise_on_error:
+            if keep_on_error or raise_on_error:
                 self.sync_group = self._topology_sig = None
         except Exception:
             if raise_on_error:
@@ -427,8 +459,9 @@ class ShardDeltaExporter:
         current_sigs, rejected_sigs = set(sig), set()
 
         def _fallback(reason: str) -> tuple[bool, str]:
-            keep = lambda ep: ep.signature in current_sigs and ep.signature not in rejected_sigs  # noqa: E731
+            keep = lambda ep: ep.signature in current_sigs and ep.signature not in rejected_sigs
             self._endpoints = tuple(ep for ep in self._endpoints if keep(ep))
+            self._observed_endpoints = tuple(ep for ep in self._observed_endpoints if keep(ep))
             return False, reason
 
         from relax.backends.sglang.delta_weight_sync.delta_loader import DELTA_LOADER
@@ -479,9 +512,20 @@ class ShardDeltaExporter:
 
         self._abort_or_close_group(abort=self._force_full and self.sync_group is not None)
         host = self._resolve_host()
+        world_size = 1 + sum(ep.tp_size for ep in endpoints)
+        # Bind before publishing the endpoint. Receivers cannot join until init_group is sent.
+        store = dist.TCPStore(
+            host,
+            0,
+            world_size=world_size,
+            is_master=True,
+            wait_for_workers=False,
+            timeout=timedelta(seconds=remaining_seconds(deadline)),
+            use_libuv=os.environ.get("USE_LIBUV", "1") == "1",
+        )
         conn_base = {
-            "init_method": f"tcp://{_wrap_ipv6(host)}:{_find_free_port(host)}",
-            "world_size": 1 + sum(ep.tp_size for ep in endpoints),
+            "init_method": f"tcp://{_wrap_ipv6(host)}:{store.port}",
+            "world_size": world_size,
             "group_name": f"relax-delta-{uuid.uuid4().hex[:12]}",
             "transport": self.config.transport,
             "timeout_s": self.config.sync_timeout_s,
@@ -492,7 +536,9 @@ class ShardDeltaExporter:
             rank_offset += ep.tp_size
         init_futs = self._submit_rpc(endpoints, "init_group", payloads, timeout_s=remaining_seconds(deadline))
         try:
-            self.sync_group = GpuSyncGroup(conn_base, rank=0, device=device, timeout_s=remaining_seconds(deadline))
+            self.sync_group = GpuSyncGroup(
+                conn_base, rank=0, device=device, timeout_s=remaining_seconds(deadline), store=store
+            )
             self._await_rpc(init_futs, endpoints, op="init_group", deadline=deadline)
         except BaseException:
             self._abort_or_close_group(abort=True)
@@ -570,12 +616,26 @@ class ShardDeltaExporter:
         router update)."""
         self._pending_delivered = False
         self.recipients_confirmed = True
+        self._pub_used_delta = False
+        self._pub_fallback_to_full = False
+        self._pub_started = time.monotonic()
         try:
             yield
         except BaseException:
             self._abort_pending()
+            self.auto_select.on_publication_aborted(used_delta=self._pub_used_delta)
             raise
-        self._commit_or_abort(group)
+        if self._pub_fallback_to_full:
+            self._abort_pending()
+            self.auto_select.on_permanent_fallback()
+            return
+        if not self._commit_or_abort(group):
+            self.auto_select.on_publication_aborted(used_delta=self._pub_used_delta)
+            return
+        elapsed_s = time.monotonic() - self._pub_started
+        decision = self.auto_select.on_publication_committed(elapsed_s, used_delta=self._pub_used_delta, group=group)
+        if decision == "full":
+            self._release_snapshots()
 
     def finish_delivery(self) -> None:
         self._pending_delivered = True
@@ -586,25 +646,154 @@ class ShardDeltaExporter:
                 self._spare_bank = self._pending_bank
             self._pending_bank = None
         self._pending_shards = self._pending_version = None
-        self._pending_delivered = False
+        self._pending_adopt_native = self._pending_delivered = False
         self._force_full = True
 
-    def _commit_or_abort(self, group: dist.ProcessGroup) -> None:
-        local_ok = int(self._pending_delivered and self.recipients_confirmed and self._pending_shards is not None)
+    def _commit_or_abort(self, group: dist.ProcessGroup) -> bool:
+        has_pending = self._pending_shards is not None
+        local_ok = int(self.recipients_confirmed and (not has_pending or self._pending_delivered))
         flag = torch.tensor([local_ok], dtype=torch.int32)
         dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=group)
         if not bool(flag.item()):
-            self._abort_pending()
-            return
+            if has_pending:
+                self._abort_pending()
+            return False
+        if not has_pending:
+            return True
         if self._acknowledged_bank is not None and self._spare_bank is None:
             self._spare_bank = self._acknowledged_bank
         self._acknowledged_bank, self._acknowledged_shards = self._pending_bank, self._pending_shards
         self.acknowledged_version = self._pending_version
+        self._adopt_native_base_version = self._pending_version if self._pending_adopt_native else None
         self._committed_deltas = 0 if self._pending_seed else self._committed_deltas + 1
         if not self._pending_seed:
             self._verify_delta_count += 1
         self._pending_bank = self._pending_shards = self._pending_version = None
-        self._pending_delivered = self._force_full = False
+        self._pending_adopt_native = self._pending_delivered = self._force_full = False
+        return True
+
+    @torch.no_grad()
+    def capture_native_baseline(
+        self,
+        weights_getter: Callable[[], Mapping[str, torch.Tensor]],
+        *,
+        version: str,
+        group: dist.ProcessGroup,
+    ) -> None:
+        """Stage a training-side baseline snapshot during PROBE_FULL so
+        PROBE_DELTA can run sparse delta without re-seeding."""
+        rank, world = dist.get_rank(group), dist.get_world_size(group)
+        gathered: list[dict[str, tuple[tuple[int, ...], torch.dtype]]] = [{} for _ in range(world)]
+        if world > 1:
+            dist.all_gather_object(gathered, dict(self._native_schema_accum), group=group)
+        else:
+            gathered[0] = dict(self._native_schema_accum)
+        merged: dict[str, tuple[tuple[int, ...], torch.dtype]] = {}
+        for part in gathered:
+            merged.update(part)
+        self.sharded.schema = merged
+
+        raw_shards = weights_getter()
+        device = next(iter(raw_shards.values())).device
+        backup: ShardBackup | None = None
+        err: BaseException | None = None
+        try:
+            backup, _ = self._snapshot_shards(raw_shards, frozen=self.sharded.frozen_shards(), device=device)
+            backup.finish()
+        except BaseException as exc:
+            err = exc
+        self._sync_group_error(group, rank, err)
+        assert backup is not None
+        self._pending_bank, self._pending_shards = backup.storage, backup.targets
+        self._pending_version, self._pending_seed, self._pending_adopt_native = version, True, True
+
+    def enable_native_observation(self, endpoints: Sequence[EngineEndpoint], *, group: dist.ProcessGroup) -> None:
+        """Probe `/server_info` and enable native catalog observation on
+        verified receivers for `auto_select` SEED/PROBE_FULL steps."""
+        rank = dist.get_rank(group)
+        err: BaseException | None = None
+        if rank == 0:
+            try:
+                if not endpoints:
+                    raise NativeFullFallback("No healthy rollout endpoints available for delta native observation")
+                active_sigs = {ep.signature for ep in endpoints}
+                self._observed_endpoints = tuple(ep for ep in self._observed_endpoints if ep.signature in active_sigs)
+                observed_sigs = {ep.signature for ep in self._observed_endpoints}
+                pending = [ep for ep in endpoints if ep.signature not in observed_sigs]
+                if pending:
+                    from relax.backends.sglang.delta_weight_sync.delta_loader import DELTA_LOADER
+
+                    deadline = time.monotonic() + self.config.sync_timeout_s
+                    client, pool = self._ensure_client(len(pending))
+                    info_t = remaining_seconds(deadline)
+                    info_futs = [pool.submit(_http_get_server_info, client, ep, timeout_s=info_t) for ep in pending]
+                    rejected_sigs: set[tuple[str, str, int]] = set()
+                    _, info_err = self._collect_probe_stage(
+                        pending,
+                        info_futs,
+                        deadline=deadline,
+                        parse_and_check=lambda ep, info: (info, _check_server_info(ep, info, DELTA_LOADER)),
+                        unsupported_statuses=(404, 405),
+                        rejected_sigs=rejected_sigs,
+                        stage_label="/server_info",
+                    )
+                    if info_err is not None:
+                        raise NativeFullFallback(info_err)
+                    obs_futs = self._submit_rpc(
+                        pending, "observe_native", {"enabled": True}, timeout_s=remaining_seconds(deadline)
+                    )
+                    _, obs_err = self._collect_probe_stage(
+                        pending,
+                        obs_futs,
+                        deadline=deadline,
+                        parse_and_check=lambda ep, body: (
+                            _parse_control_reply(body, expected_op="observe_native", expected_tp=None),
+                            None,
+                        ),
+                        unsupported_statuses=(400, 404, 405, 422),
+                        rejected_sigs=rejected_sigs,
+                        stage_label="observe_native",
+                    )
+                    confirmed = [ep for ep in pending if ep.signature not in rejected_sigs]
+                    self._observed_endpoints = tuple(
+                        {ep.signature: ep for ep in (*self._observed_endpoints, *confirmed)}.values()
+                    )
+                    if obs_err is not None:
+                        raise NativeFullFallback(obs_err)
+            except BaseException as exc:
+                err = exc
+        self._sync_group_error(group, rank, err)
+
+    def retire_in_pause_window(self, endpoints: Sequence[EngineEndpoint], *, group: dist.ProcessGroup) -> None:
+        """Retire receivers and destroy GpuSyncGroup safely while rollout
+        generation is paused."""
+        self._release_snapshots()
+        rank, root = dist.get_rank(group), dist.get_process_group_ranks(group)[0]
+        if rank == 0:
+            tracked_by_sig = {ep.signature: ep for ep in (*self._observed_endpoints, *self._endpoints)}
+            if tracked_by_sig and endpoints:
+                active_sigs = {ep.signature for ep in endpoints}
+                targets = tuple(ep for sig, ep in tracked_by_sig.items() if sig in active_sigs)
+            else:
+                targets = tuple(tracked_by_sig.values())
+            failed = self._retire_receivers_best_effort(targets, timeout_s=15.0) if targets else ()
+            failed_sigs = {ep.signature for ep in failed}
+            self._endpoints = tuple(ep for ep in self._endpoints if ep.signature in failed_sigs)
+            self._observed_endpoints = tuple(ep for ep in self._observed_endpoints if ep.signature in failed_sigs)
+            self._abort_or_close_group(abort=False, keep_on_error=True)
+            self._close_http_resources()
+        else:
+            self._endpoints = ()
+            self._observed_endpoints = ()
+        still_pending = (
+            [bool(self._endpoints) or bool(self._observed_endpoints) or self.sync_group is not None]
+            if rank == 0
+            else [False]
+        )
+        if dist.get_world_size(group) > 1:
+            dist.broadcast_object_list(still_pending, src=root, group=group)
+        self.auto_select.pending_retire = bool(still_pending[0])
+        self._native_schema_accum.clear()
 
     def _retire_receivers_best_effort(
         self, endpoints: Sequence[EngineEndpoint], *, timeout_s: float = 10.0
@@ -667,11 +856,20 @@ class ShardDeltaExporter:
         retire_receivers: bool = True,
         active_endpoints: Sequence[EngineEndpoint] | None = None,
         raise_on_close_error: bool = False,
+        permanent_fallback: bool = True,
     ) -> None:
         """Close delta communicator and free snapshot banks."""
         close_err: BaseException | None = None
+        if permanent_fallback:
+            self.mark_permanent_fallback()
+        else:
+            self._pub_used_delta = False
+            self._pub_fallback_to_full = False
+        self.auto_select.pending_retire = False
         if group is None or dist.get_rank(group) == 0:
-            endpoints, self._endpoints = self._endpoints, ()
+            endpoints = tuple({ep.signature: ep for ep in (*self._observed_endpoints, *self._endpoints)}.values())
+            self._endpoints = ()
+            self._observed_endpoints = ()
             if active_endpoints is not None:
                 active_sigs = {ep.signature for ep in active_endpoints}
                 endpoints = tuple(ep for ep in endpoints if ep.signature in active_sigs)
@@ -684,16 +882,7 @@ class ShardDeltaExporter:
             self._close_http_resources()
         else:
             self._endpoints = ()
-        self._collect_spare_bank()
-        if self._spare_pool is not None:
-            self._spare_pool.shutdown(wait=True)
-            self._spare_pool = None
-        if hasattr(self.sharded, "clear_cache"):
-            self.sharded.clear_cache()
-        self._acknowledged_bank = self._spare_bank = self._pending_bank = None
-        self._acknowledged_shards = self._pending_shards = self.acknowledged_version = None
-        self._committed_deltas = self._verify_delta_count = 0
-        self._force_full = True
+        self._release_snapshots()
         if close_err is not None:
             raise close_err
 
@@ -709,6 +898,7 @@ class ShardDeltaExporter:
         """Execute one seed or steady delta synchronization across all training
         and inference ranks."""
         started = time.perf_counter()
+        self._pub_used_delta = True
         rank, root = dist.get_rank(group), dist.get_process_group_ranks(group)[0]
         deadline = time.monotonic() + self.config.sync_timeout_s
 
@@ -741,6 +931,15 @@ class ShardDeltaExporter:
         # 2. Decide publication mode identically on every training rank.
         cfg = self.config
         anchor_due = cfg.anchor_interval > 0 and (self._committed_deltas + 1) % cfg.anchor_interval == 0
+        can_adopt = (
+            self._adopt_native_base_version is not None
+            and self._adopt_native_base_version == self.acknowledged_version
+            and self._acknowledged_shards is not None
+            and bool(self.sharded.schema)
+            and not self._force_full
+            and not cfg.full_only
+            and not anchor_due
+        )
         need_seed = (
             self.acknowledged_version is None
             or self._acknowledged_shards is None
@@ -750,9 +949,17 @@ class ShardDeltaExporter:
             or anchor_due
         )
         need_verify = cfg.verify_every > 0 and (self._verify_delta_count + 1) % cfg.verify_every == 0
-        mode_box = [("seed" if need_seed else ("delta_verify" if need_verify else "delta")) if rank == 0 else ""]
+        mode_box: list[tuple[str, bool]] = (
+            [
+                ("delta", True)
+                if can_adopt
+                else (("seed", False) if need_seed else (("delta_verify", False) if need_verify else ("delta", False)))
+            ]
+            if rank == 0
+            else [("", False)]
+        )
         dist.broadcast_object_list(mode_box, src=root, group=group)
-        mode = mode_box[0]
+        mode, adopt_native = mode_box[0]
         seed, verify = mode == "seed", mode == "delta_verify"
 
         # 3. Start async host snapshot backup (coordinated across training ranks).
@@ -773,7 +980,7 @@ class ShardDeltaExporter:
         assert backup is not None
         backup_done = backup.done_event
 
-        frame_idx = wire_bytes = changed_elems = 0
+        frame_idx = wire_bytes = changed_elems = ple_full_elems = 0
         total_elems = sum(int(torch.Size(s).numel()) for s, _ in self.sharded.schema.values())
         bucket = WireBucket(
             cfg.staging_budget_bytes,
@@ -801,11 +1008,15 @@ class ShardDeltaExporter:
             wire_bytes += int(raw.numel())
 
         def offer_weights(weights: list[DeltaWeight], *, is_verify: bool = False) -> None:
-            nonlocal changed_elems
+            nonlocal changed_elems, ple_full_elems
             if rank != 0 or not weights:
                 return
-            if not seed and not is_verify:
-                changed_elems += sum(int(w.values.numel()) for w in weights)
+            if not is_verify:
+                for w in weights:
+                    if w.always_full:
+                        ple_full_elems += int(w.values.numel())
+                    elif not seed:
+                        changed_elems += int(w.values.numel())
             total_raw = sum(w.values.numel() * w.dtype.itemsize for w in weights)
             is_atomic = any(w.atomic for w in weights)
             required_bytes = (2 * total_raw) if is_atomic else total_raw
@@ -841,9 +1052,39 @@ class ShardDeltaExporter:
                 del hf_chunk
             sync_call(lambda: emit_ready(bucket.finish()), rank0_only=True)
 
+        def stream_ple(*, is_verify: bool, record_schema: bool) -> None:
+            if not getattr(self.sharded, "ple_exports", None):
+                return
+            with closing(
+                self.sharded.stream_trainable_ple(
+                    live_shards,
+                    metadata_group=group,
+                    device=device,
+                    max_bytes=min(cfg.bucket_bytes, cfg.staging_budget_bytes),
+                    verify=is_verify,
+                    record_schema=record_schema,
+                )
+            ) as ple_stream:
+                for ple_chunk in ple_stream:
+                    sync_call(lambda c=ple_chunk: offer_weights(c, is_verify=is_verify), rank0_only=True)
+                    del ple_chunk
+            sync_call(lambda: emit_ready(bucket.finish()), rank0_only=True)
+
         try:
             # 4. Begin publication on receivers.
-            begin_payload = {"version": version, "seed": seed, "base": self.acknowledged_version, "verify": verify}
+            begin_payload: dict[str, Any] = {
+                "version": version,
+                "seed": seed,
+                "base": self.acknowledged_version,
+                "verify": verify,
+            }
+            if adopt_native:
+                digest_map = {
+                    k: (list(s), str(dt).removeprefix("torch.")) for k, (s, dt) in self.sharded.schema.items()
+                }
+                begin_payload["adopt_native_base"] = True
+                begin_payload["expected_schema_digest"] = schema_digest(digest_map)
+                begin_payload["expected_schema_count"] = len(self.sharded.schema)
             _rank0_broadcast_call(
                 group,
                 root,
@@ -859,12 +1100,16 @@ class ShardDeltaExporter:
 
             # 5. Stream weights (seed FULL or steady sparse Delta).
             if seed:
+                if hasattr(self.sharded, "ensure_trainable_ple_exports"):
+                    self.sharded.ensure_trainable_ple_exports(group)
                 self.sharded.param_filter_override(active=False)
                 try:
                     stream_dense_chunks(self.sharded.seed(live_shards, backup_done=backup_done))
+                    stream_ple(is_verify=False, record_schema=True)
                 finally:
                     self.sharded.param_filter_override(active=None)
-                total_elems = changed_elems = sum(int(torch.Size(s).numel()) for s, _ in self.sharded.schema.values())
+                total_elems = sum(int(torch.Size(s).numel()) for s, _ in self.sharded.schema.values())
+                changed_elems = max(0, total_elems - ple_full_elems)
                 self.sharded.prepare(group)
             else:
                 self.sharded.prepare(group)
@@ -876,17 +1121,20 @@ class ShardDeltaExporter:
                     bank=self._acknowledged_bank,
                 )
                 try:
-                    for delta_chunk in self.sharded.chunks(
-                        live_shards,
-                        prev_inputs,
-                        metadata_group=group,
-                        device=device,
-                        max_round_bytes=min(cfg.bucket_bytes, cfg.staging_budget_bytes),
-                        staging_budget_bytes=cfg.staging_budget_bytes,
-                        dense_budget_bytes=cfg.receiver_gpu_budget_bytes,
-                    ):
-                        sync_call(lambda c=delta_chunk: offer_weights(c), rank0_only=True)
-                        del delta_chunk
+                    with closing(
+                        self.sharded.chunks(
+                            live_shards,
+                            prev_inputs,
+                            metadata_group=group,
+                            device=device,
+                            max_round_bytes=min(cfg.bucket_bytes, cfg.staging_budget_bytes),
+                            staging_budget_bytes=cfg.staging_budget_bytes,
+                            dense_budget_bytes=cfg.receiver_gpu_budget_bytes,
+                        )
+                    ) as delta_stream:
+                        for delta_chunk in delta_stream:
+                            sync_call(lambda c=delta_chunk: offer_weights(c), rank0_only=True)
+                            del delta_chunk
                     sync_call(lambda: emit_ready(bucket.finish()), rank0_only=True)
                 finally:
                     if device.type == "cuda":
@@ -896,6 +1144,7 @@ class ShardDeltaExporter:
                     stream_dense_chunks(
                         self.sharded.native_chunks(live_shards, backup_done=backup_done), is_verify=True
                     )
+                    stream_ple(is_verify=True, record_schema=False)
 
             # 6. Wait for D2H snapshot backup + final pipelined frame, then finalize.
             sync_call(backup.finish)
@@ -931,7 +1180,7 @@ class ShardDeltaExporter:
                 if not seed
                 else 0
             )
-            tracked = max(0, total_elems - frozen_elems)
+            tracked = max(0, total_elems - frozen_elems - ple_full_elems)
             change_pct = (100.0 * changed_elems / tracked) if tracked else 0.0
             summary = {
                 "version": version,
@@ -940,6 +1189,7 @@ class ShardDeltaExporter:
                 "frames": frame_idx,
                 "wire_bytes": wire_bytes,
                 "changed_elems": changed_elems,
+                "ple_full_elems": ple_full_elems,
                 "total_elems": total_elems,
                 "change_pct": change_pct,
                 "sync_s": elapsed,
@@ -960,8 +1210,14 @@ class ShardDeltaExporter:
                 logger.warning("Host snapshot finish failed during delta error cleanup", exc_info=True)
             if rank == 0:
                 self._inflight_frame = None
-                self._abort_or_close_group(abort=True)
-                self._endpoints = self._retire_receivers_best_effort(endpoints, timeout_s=5.0)
+                if not isinstance(exc, NativeFullFallback):
+                    self._abort_or_close_group(abort=True)
+                    failed_retire = self._retire_receivers_best_effort(endpoints, timeout_s=5.0)
+                    self._endpoints = failed_retire
+                    retired_sigs = {ep.signature for ep in endpoints} - {ep.signature for ep in failed_retire}
+                    self._observed_endpoints = tuple(
+                        ep for ep in self._observed_endpoints if ep.signature not in retired_sigs
+                    )
             self._abort_pending()
             raise exc
         finally:

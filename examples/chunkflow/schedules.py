@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import contextlib
-from typing import TYPE_CHECKING, Iterator, List, Optional
+from collections.abc import Iterator
+from typing import TYPE_CHECKING
 
 import torch
 from megatron.core import parallel_state
@@ -119,15 +120,15 @@ def _start_grad_sync(model, config) -> None:
 def chunkflow_forward_backward_no_pipelining(
     *,
     forward_step_func,
-    data_iterator: Iterator | List[Iterator],
-    model: torch.nn.Module | List[torch.nn.Module],
+    data_iterator: Iterator | list[Iterator],
+    model: torch.nn.Module | list[torch.nn.Module],
     num_microbatches: int,
     seq_length: int,
     micro_batch_size: int,
-    decoder_seq_length: Optional[int] = None,
+    decoder_seq_length: int | None = None,
     forward_only: bool = False,
     collect_non_loss_data: bool = False,
-    first_val_step: Optional[bool] = None,
+    first_val_step: bool | None = None,
     **kwargs,
 ):
     del seq_length, micro_batch_size, decoder_seq_length, collect_non_loss_data

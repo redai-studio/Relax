@@ -13,8 +13,9 @@ the adapter's business (``megatron_adapter``).
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from time import perf_counter
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Protocol
 
 from relax.utils.straggler.core.stats import FIELD_INDEX
 

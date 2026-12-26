@@ -51,7 +51,7 @@ def _capture_engine_runtime_env(monkeypatch, args, sglang_overrides):
             return cls
 
         @classmethod
-        def remote(cls, *args, **kwargs):  # noqa: ARG003
+        def remote(cls, *args, **kwargs):
             return engine
 
     monkeypatch.setattr(rollout.ray, "remote", lambda cls: FakeRolloutRayActor)

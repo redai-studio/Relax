@@ -4,7 +4,7 @@ import asyncio
 import threading
 import time
 from argparse import Namespace
-from typing import Any, Dict
+from typing import Any
 
 import torch
 from ray import serve
@@ -146,7 +146,7 @@ class Advantages(Base):
                 break
         self._logger.info(f"Successfully run compute advantages and returns for step {step}.")
 
-    def compute_advantages_and_returns(self, rollout_data: Dict[str, Any]) -> Dict[str, Any] | None:
+    def compute_advantages_and_returns(self, rollout_data: dict[str, Any]) -> dict[str, Any] | None:
         """Compute advantages and returns based on
         `self.config.advantage_estimator`.
 

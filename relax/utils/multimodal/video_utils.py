@@ -3,7 +3,7 @@
 import math
 import os
 from io import BytesIO
-from typing import Any, Optional, Union
+from typing import Any
 
 import av
 import librosa
@@ -44,24 +44,17 @@ if not hasattr(av, "AVError"):
 # to the torchcodec path as well.
 _USE_TORCHCODEC = version.parse(torch.__version__).release >= (2, 11)
 
-VideoInput = Union[
-    list["Image.Image"],
-    dict[str, "np.ndarray"],
-    list[bytes],
-    bytes,
-    bytearray,
-    str,
-]
+VideoInput = list["Image.Image"] | dict[str, "np.ndarray"] | list[bytes] | bytes | bytearray | str
 
 
 def video_smart_resize(
     video: torch.Tensor,
     height: int,
     width: int,
-    scale_factor: Optional[int] = None,
-    video_min_pixels: Optional[int] = None,
-    video_max_pixels: Optional[int] = None,
-    max_ratio: Optional[float] = None,
+    scale_factor: int | None = None,
+    video_min_pixels: int | None = None,
+    video_max_pixels: int | None = None,
+    max_ratio: float | None = None,
     config: MultimodalConfig = None,
     **kwargs: Any,
 ) -> torch.Tensor:
@@ -102,7 +95,7 @@ def smart_video_nframes(
     video_meta: dict[str, int],
     config: MultimodalConfig = None,
     **kwargs,
-) -> tuple[torch.Tensor, dict[str, Union[float, int]]]:
+) -> tuple[torch.Tensor, dict[str, float | int]]:
     fps = info.get("fps", get_video_fps(config))
     frame_factor = info.get("frame_factor", get_frame_factor(config))
     min_frames = info.get("min_frames", get_video_fps_min_frames(config))
@@ -129,11 +122,11 @@ def smart_video_nframes(
 
 def smart_audio_nframes(
     info: dict[str, Any],
-    audio: Optional[np.ndarray],
-    audio_meta: Optional[dict[str, int]],
+    audio: np.ndarray | None,
+    audio_meta: dict[str, int] | None,
     config: MultimodalConfig = None,
     **kwargs: Any,
-) -> tuple[Optional[np.ndarray], Optional[dict[str, int]]]:
+) -> tuple[np.ndarray | None, dict[str, int] | None]:
     """Resample and return audio plus metadata adapted to requested sample
     rate.
 
@@ -163,9 +156,9 @@ def smart_audio_nframes(
 
 
 def _decode_video_torchcodec(
-    source: Union[str, bytes],
+    source: str | bytes,
     use_audio_in_video: bool,
-) -> tuple[torch.Tensor, dict[str, int], Optional[np.ndarray], Optional[dict[str, int]]]:
+) -> tuple[torch.Tensor, dict[str, int], np.ndarray | None, dict[str, int] | None]:
     """Decode video (and optional audio) via torchcodec.
 
     `source` may be a path/URL string or raw bytes; ``VideoDecoder`` accepts
@@ -197,7 +190,7 @@ def _decode_video_torchcodec(
 def _decode_video_path_torchvision(
     video: str,
     use_audio_in_video: bool,
-) -> tuple[torch.Tensor, dict[str, int], Optional[np.ndarray], Optional[dict[str, int]]]:
+) -> tuple[torch.Tensor, dict[str, int], np.ndarray | None, dict[str, int] | None]:
     """Decode video from a path/URL via the legacy torchvision.io API.
 
     Used on torch < 2.11 where torchcodec is not part of the stack.
@@ -237,7 +230,7 @@ def load_video_from_path(
     video: str,
     use_audio_in_video: bool = True,
     **kwargs: Any,
-) -> tuple[torch.Tensor, dict[str, int], Optional[np.ndarray], Optional[dict[str, int]]]:
+) -> tuple[torch.Tensor, dict[str, int], np.ndarray | None, dict[str, int] | None]:
     """Load video and optionally extract audio from a path or URL.
 
     Dispatches to torchcodec (torch >= 2.11) or the legacy torchvision API
@@ -256,10 +249,10 @@ def load_video_from_path(
 
 
 def load_video_from_bytes_list(
-    video: Union[list[bytes], np.ndarray],
+    video: list[bytes] | np.ndarray,
     use_audio_in_video: bool = False,
     **kwargs: Any,
-) -> tuple[torch.Tensor, dict[str, int], Optional[np.ndarray], Optional[dict[str, int]]]:
+) -> tuple[torch.Tensor, dict[str, int], np.ndarray | None, dict[str, int] | None]:
     """Loads video frames from a list of bytes with memory optimization.
 
     Expects 'fps' in kwargs for metadata.
@@ -300,7 +293,7 @@ def load_video_from_bytes_list(
 def _decode_video_bytes_torchvision(
     video: bytes,
     use_audio_in_video: bool,
-) -> tuple[torch.Tensor, dict[str, int], Optional[np.ndarray], Optional[dict[str, int]]]:
+) -> tuple[torch.Tensor, dict[str, int], np.ndarray | None, dict[str, int] | None]:
     """Decode video from raw bytes via PyAV + the legacy torchvision helper.
 
     Used on torch < 2.11 where torchcodec is not part of the stack.
@@ -347,7 +340,7 @@ def load_video_from_bytes(
     video: bytes,
     use_audio_in_video: bool = True,
     **kwargs: Any,
-) -> tuple[torch.Tensor, dict[str, int], Optional[np.ndarray], Optional[dict[str, int]]]:
+) -> tuple[torch.Tensor, dict[str, int], np.ndarray | None, dict[str, int] | None]:
     """Load video and optionally extract audio from raw bytes.
 
     Dispatches to torchcodec (torch >= 2.11) or the legacy PyAV + torchvision
@@ -363,7 +356,7 @@ def load_video(
     video: VideoInput,
     use_audio_in_video: bool,
     **kwargs: Any,
-) -> tuple[torch.Tensor, dict[str, int], Optional[np.ndarray], Optional[dict[str, int]]]:
+) -> tuple[torch.Tensor, dict[str, int], np.ndarray | None, dict[str, int] | None]:
     """Dispatch loader based on `video` input type.
 
     Supports local path/URL (`str`), `data:` URI string, raw bytes (`bytes`),
@@ -401,7 +394,7 @@ def fetch_video(
     use_audio_in_video: bool = True,
     config: MultimodalConfig = None,
     **kwargs: Any,
-) -> tuple[torch.Tensor, dict[str, Any], Optional[np.ndarray], Optional[dict[str, Any]]]:
+) -> tuple[torch.Tensor, dict[str, Any], np.ndarray | None, dict[str, Any] | None]:
     """Load and process a video according to `info` metadata.
 
     Parameters

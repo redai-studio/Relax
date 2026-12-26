@@ -22,7 +22,7 @@ import pytest
 # DeviceDirectBackend imports megatron.core at module level; skip on CPU-only checkouts.
 pytest.importorskip("megatron.core")
 
-from relax.distributed.checkpoint_service.backends.device_direct import (  # noqa: E402
+from relax.distributed.checkpoint_service.backends.device_direct import (
     bucket_tensor_counts,
 )
 

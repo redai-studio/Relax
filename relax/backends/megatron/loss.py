@@ -1652,7 +1652,7 @@ def dpo_loss_function(
     args: Namespace,
     batch: RolloutBatch,
     logits: torch.Tensor,
-    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],  # noqa: ARG001
+    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute a pair-summed DPO objective using explicit pair identity."""
     if len(batch["response_lengths"]) % 2 != 0:
@@ -1726,10 +1726,10 @@ def dpo_loss_function(
 
 
 def reward_model_loss_function(
-    args: Namespace,  # noqa: ARG001
+    args: Namespace,
     batch: RolloutBatch,
     logits: torch.Tensor,
-    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],  # noqa: ARG001
+    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute pair-summed Bradley-Terry loss over adjacent chosen/rejected
     branches."""
@@ -2187,7 +2187,7 @@ def loss_function(
         value.to(logits.device) if isinstance(value, torch.Tensor) else torch.tensor(value, device=logits.device)
         for value in log.values()
     ]
-    log_values = torch.stack([denominator] + metric_values)
+    log_values = torch.stack([denominator, *metric_values])
     if is_dummy:
         # Drop this mb's contribution from logged metric averages.
         log_values = torch.zeros_like(log_values)

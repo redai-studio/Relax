@@ -21,7 +21,8 @@ import dataclasses
 import importlib
 import re
 from collections import Counter
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from relax.utils.logging_utils import get_logger
 

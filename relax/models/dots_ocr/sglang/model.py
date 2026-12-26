@@ -2,10 +2,9 @@
 
 """SGLang external model for dotsocr2."""
 
-from typing import Iterable, Optional
+from collections.abc import Iterable
 
 import torch
-import torch.nn as nn
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.pooler import Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -16,6 +15,7 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen2 import Qwen2Model
+from torch import nn
 
 from relax.models.dots_ocr.configuration import DotsVisionConfig
 from relax.models.dots_ocr.vision import DotsVisionTransformer
@@ -45,7 +45,7 @@ class DotsOCRForCausalLM(nn.Module):
     def __init__(
         self,
         config,
-        quant_config: Optional[QuantizationConfig] = None,
+        quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -99,7 +99,7 @@ class DotsOCRForCausalLM(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         get_embedding: bool = False,
-        pp_proxy_tensors: Optional[PPProxyTensors] = None,
+        pp_proxy_tensors: PPProxyTensors | None = None,
     ):
         hidden_states = general_mm_embed_routine(
             input_ids=input_ids,

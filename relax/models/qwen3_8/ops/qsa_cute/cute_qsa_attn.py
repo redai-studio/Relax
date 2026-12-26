@@ -48,7 +48,7 @@ def cute_tile_queries(num_q_heads: int, num_kv_heads: int) -> int:
 
 
 def _fake(dtype, ndim: int, last: int | None = None, div: int = 1, align: int = 4):
-    import cutlass.cute as cute
+    from cutlass import cute
 
     shape = tuple((last if (i == ndim - 1 and last is not None) else cute.sym_int()) for i in range(ndim))
     stride = tuple(cute.sym_int64(divisibility=div) if i != ndim - 1 else 1 for i in range(ndim))
@@ -60,7 +60,7 @@ def _compiled_fwd(dtype: torch.dtype, D: int, G: int, BQ: int):
     fn = _COMPILED.get(key)
     if fn is None:
         import cutlass
-        import cutlass.cute as cute
+        from cutlass import cute
 
         from relax.models.qwen3_8.ops.qsa_cute.cute_qsa_attn_kernels import (  # pylint: disable=line-too-long
             QSAFwdSm100,
@@ -120,7 +120,7 @@ def _compiled_dq(dtype: torch.dtype, D: int, G: int, BQ: int):
     fn = _COMPILED.get(key)
     if fn is None:
         import cutlass
-        import cutlass.cute as cute
+        from cutlass import cute
 
         from relax.models.qwen3_8.ops.qsa_cute.cute_qsa_attn_kernels import (  # pylint: disable=line-too-long
             QSADqSm100,
@@ -128,7 +128,7 @@ def _compiled_dq(dtype: torch.dtype, D: int, G: int, BQ: int):
 
         cdt = _cutlass_dtype(dtype)
         kernel = QSADqSm100(D, G, BQ)
-        bf = lambda: _fake(cdt, 4, D, 8, 16)  # noqa: E731
+        bf = lambda: _fake(cdt, 4, D, 8, 16)
         args = [
             bf(),  # q
             bf(),  # k
@@ -187,7 +187,7 @@ def _compiled_dkv(dtype: torch.dtype, D: int, G: int):
     fn = _COMPILED.get(key)
     if fn is None:
         import cutlass
-        import cutlass.cute as cute
+        from cutlass import cute
 
         from relax.models.qwen3_8.ops.qsa_cute.cute_qsa_attn_kernels import (  # pylint: disable=line-too-long
             QSADkvSm100,
@@ -195,7 +195,7 @@ def _compiled_dkv(dtype: torch.dtype, D: int, G: int):
 
         cdt = _cutlass_dtype(dtype)
         kernel = QSADkvSm100(D, G, DKV_TILE_BLOCKS)
-        bf = lambda: _fake(cdt, 4, D, 8, 16)  # noqa: E731
+        bf = lambda: _fake(cdt, 4, D, 8, 16)
         args = [
             bf(),  # q
             bf(),  # k

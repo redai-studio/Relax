@@ -5,13 +5,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.metadata as metadata
 import json
 import os
 import platform
 import subprocess
 import sys
 import tempfile
+from importlib import metadata
 from pathlib import Path
 
 
@@ -127,11 +127,11 @@ def install(args) -> None:
     run(["tar", "-xzf", str(args.assets / lock["runtime"]["file"]), "--strip-components=1", "-C", str(runtime)])
     srt = runtime / "usr/local/lib/node_modules/@anthropic-ai/sandbox-runtime"
     patch = ["patch", "--batch", "--fuzz=0", "-p1", "-i", str(args.patch)]
-    reverse = subprocess.run(patch + ["--reverse", "--dry-run", "--force"], cwd=srt, capture_output=True)
+    reverse = subprocess.run([*patch, "--reverse", "--dry-run", "--force"], cwd=srt, capture_output=True)
     if reverse.returncode:
-        run(patch + ["--forward", "--dry-run"], cwd=srt)
-        run(patch + ["--forward"], cwd=srt)
-    run(patch + ["--reverse", "--dry-run", "--force"], cwd=srt)
+        run([*patch, "--forward", "--dry-run"], cwd=srt)
+        run([*patch, "--forward"], cwd=srt)
+    run([*patch, "--reverse", "--dry-run", "--force"], cwd=srt)
     for package, version in (
         ("claude-code", lock["runtime"]["claude_version"]),
         ("sandbox-runtime", lock["runtime"]["sandbox_runtime_version"]),
