@@ -103,7 +103,7 @@ def test_tracked_run_exit_codes_not_swallowed_by_reaper() -> None:
         try:
             result = agent_server._tracked_run(["bash", "-c", f"sleep 0.05; exit {code}"], text=True)
             results.append((code, result.returncode))
-        except Exception as exc:  # noqa: BLE001 - surfaced via assertion below
+        except Exception as exc:
             errors.append(exc)
 
     threads = [threading.Thread(target=worker, args=(i % 20 + 1,)) for i in range(60)]

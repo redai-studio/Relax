@@ -7,7 +7,6 @@ generative reward model evaluations.
 """
 
 import asyncio
-from typing import Dict, List, Optional
 
 import httpx
 
@@ -27,7 +26,7 @@ _GENRM_INITIAL_BACKOFF_SEC = 0.5
 logger = get_logger(__name__)
 
 # Module-level singleton to avoid creating a new client per request
-_genrm_client: Optional["GenRMClient"] = None
+_genrm_client: "GenRMClient | None" = None
 
 
 class GenRMClient:
@@ -38,7 +37,7 @@ class GenRMClient:
     event loop in async rollout contexts.
     """
 
-    def __init__(self, service_url: Optional[str] = None, timeout: float = 1800.0):
+    def __init__(self, service_url: str | None = None, timeout: float = 1800.0):
         """Initialize GenRM client.
 
         Args:
@@ -65,9 +64,9 @@ class GenRMClient:
 
     async def generate(
         self,
-        messages: List[dict],
-        sampling_params: Optional[Dict] = None,
-        route_key: Optional[str] = None,
+        messages: list[dict],
+        sampling_params: dict | None = None,
+        route_key: str | None = None,
     ) -> str:
         """Async generate response for given chat messages.
 
@@ -89,7 +88,7 @@ class GenRMClient:
         Returns:
             Raw response string from the GenRM model
         """
-        payload: Dict = {
+        payload: dict = {
             "messages": messages,
         }
         if sampling_params is not None:
@@ -148,7 +147,7 @@ class GenRMClient:
                 await asyncio.sleep(backoff)
                 backoff *= 2
 
-    def health_check(self) -> Dict:
+    def health_check(self) -> dict:
         """Check health status of GenRM service (sync, safe to call at init).
 
         Returns:
@@ -166,7 +165,7 @@ class GenRMClient:
                 "error": str(e),
             }
 
-    def get_metrics(self) -> Dict:
+    def get_metrics(self) -> dict:
         """Get metrics from GenRM service.
 
         Returns:
@@ -196,7 +195,7 @@ class GenRMClient:
         self.close()
 
 
-def get_genrm_client(service_url: Optional[str] = None, timeout: float = 1800.0) -> GenRMClient:
+def get_genrm_client(service_url: str | None = None, timeout: float = 1800.0) -> GenRMClient:
     """Get or create a singleton GenRM client.
 
     Uses module-level caching to avoid creating a new HTTP client and

@@ -2,10 +2,9 @@
 
 """SGLang external model for dotsocr2."""
 
-from typing import Iterable, List, Optional, Tuple
+from collections.abc import Iterable
 
 import torch
-import torch.nn as nn
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.pooler import Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -16,6 +15,7 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen2 import Qwen2Model
+from torch import nn
 
 from relax.models.dots_ocr.configuration import DotsVisionConfig
 from relax.models.dots_ocr.vision import DotsVisionTransformer
@@ -45,7 +45,7 @@ class DotsOCRForCausalLM(nn.Module):
     def __init__(
         self,
         config,
-        quant_config: Optional[QuantizationConfig] = None,
+        quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -66,11 +66,11 @@ class DotsOCRForCausalLM(nn.Module):
         self.logits_processor = LogitsProcessor(config)
         self.pooler = Pooler(pooling_type=PoolingType.LAST, normalize=True)
 
-    def pad_input_ids(self, input_ids: List[int], mm_inputs: MultimodalInputs):
+    def pad_input_ids(self, input_ids: list[int], mm_inputs: MultimodalInputs):
         pattern = MultiModalityDataPaddingPatternMultimodalTokens()
         return pattern.pad_input_tokens(input_ids, mm_inputs)
 
-    def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+    def get_image_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
         target_device = self.vision_tower.device
         pixel_values = torch.cat([item.feature for item in items], dim=0).to(
             device=target_device, dtype=self.vision_tower.dtype
@@ -80,7 +80,7 @@ class DotsOCRForCausalLM(nn.Module):
         assert image_grid_thw.dim() == 2, image_grid_thw.dim()
         return self.vision_tower(pixel_values, grid_thw=image_grid_thw)
 
-    def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+    def get_video_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
         target_device = self.vision_tower.device
         pixel_values = torch.cat([item.feature for item in items], dim=0).to(
             device=target_device, dtype=self.vision_tower.dtype
@@ -99,7 +99,7 @@ class DotsOCRForCausalLM(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         get_embedding: bool = False,
-        pp_proxy_tensors: Optional[PPProxyTensors] = None,
+        pp_proxy_tensors: PPProxyTensors | None = None,
     ):
         hidden_states = general_mm_embed_routine(
             input_ids=input_ids,
@@ -115,7 +115,7 @@ class DotsOCRForCausalLM(nn.Module):
             out = self.pooler(hidden_states, forward_batch)
         return out
 
-    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         stacked_params_mapping = [
             (".qkv_proj", ".q_proj", "q"),
             (".qkv_proj", ".k_proj", "k"),

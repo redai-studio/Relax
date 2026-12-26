@@ -7,7 +7,6 @@ DAPO-style math question answering tasks.
 """
 
 import re
-from typing import List
 
 import httpx
 
@@ -84,7 +83,7 @@ def _extract_boxed(text: str) -> str | None:
 
 
 def _extract_answer(text: str) -> str | None:
-    """Extract math answer: prefer last `\\boxed{...}`, else last `Answer:`
+    r"""Extract math answer: prefer last `\boxed{...}`, else last `Answer:`
     line."""
     boxed = _extract_boxed(text)
     if boxed:
@@ -95,7 +94,7 @@ def _extract_answer(text: str) -> str | None:
     return None
 
 
-def _format_messages(question: str, ground_truth: str, predict_str: str) -> List[dict]:
+def _format_messages(question: str, ground_truth: str, predict_str: str) -> list[dict]:
     prompt = DAPO_GENRM_PROMPT_TEMPLATE.format(
         ice_examples=DAPO_GENRM_ICE_EXAMPLES,
         question=question,
@@ -106,10 +105,10 @@ def _format_messages(question: str, ground_truth: str, predict_str: str) -> List
 
 
 async def async_compute_score_genrm(args, sample) -> dict:
-    """Compute reward score using GenRM service (async).
+    r"""Compute reward score using GenRM service (async).
 
     Format check short-circuits before calling GenRM: if the actor did not emit
-    a parseable answer (`\\boxed{...}` or `Answer: ...`), or the answer is
+    a parseable answer (`\boxed{...}` or `Answer: ...`), or the answer is
     absurdly long, reward is 0 and no judge call is issued.
 
     Returns dict with:

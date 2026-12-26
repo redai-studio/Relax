@@ -1,8 +1,8 @@
-"""Prepare MATH train + MATH-500 eval jsonl for the EOPD example.
+r"""Prepare MATH train + MATH-500 eval jsonl for the EOPD example.
 
 Output records: {"prompt": [{"role": "user", "content": ...}], "label": str}
 Prompt template follows EOPD (arXiv 2603.07079) / verl math_dataset.py: problem
-+ " Let's think step by step and output the final answer within \\boxed{}."
++ " Let's think step by step and output the final answer within \boxed{}."
 """
 
 import argparse
@@ -15,7 +15,7 @@ import pandas as pd
 
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
-from relax.engine.rewards.math_dapo_utils import last_boxed_only_string, remove_boxed  # noqa: E402
+from relax.engine.rewards.math_dapo_utils import last_boxed_only_string, remove_boxed
 
 
 INSTRUCTION = "Let's think step by step and output the final answer within \\boxed{}."

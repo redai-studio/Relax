@@ -8,18 +8,13 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from megatron.core.packed_seq_params import PackedSeqParams
 
-
-try:
-    from megatron.core.packed_seq_params import PackedSeqParams
-
-    from examples.chunkflow import rope as cf_rope
-    from examples.chunkflow.scheduler import build_chunks
-    from examples.chunkflow.unit_batch import _rope_offsets, _rows_for_unit, slice_parent_batch
-    from examples.chunkflow.units import build_micro_batches
-    from relax.backends.megatron.cp_utils import get_cp_local_num_tokens
-except ImportError as exc:
-    pytest.skip(f"ChunkFlow batch dependencies unavailable: {exc}", allow_module_level=True)
+from examples.chunkflow import rope as cf_rope
+from examples.chunkflow.scheduler import build_chunks
+from examples.chunkflow.unit_batch import _rope_offsets, _rows_for_unit, slice_parent_batch
+from examples.chunkflow.units import build_micro_batches
+from relax.backends.megatron.cp_utils import get_cp_local_num_tokens
 
 
 PAD = 0
