@@ -1,6 +1,7 @@
 relax_performance:
   adamw_fused: true
   sft_length_sorted_rounds: true
+  sft_balance_experts: true
 model:
   num_hidden_layers: 40
   enable_shared_expert_overlap: true
