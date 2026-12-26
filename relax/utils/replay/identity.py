@@ -9,8 +9,11 @@ refuses to guess when membership is missing.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
-from relax.utils.replay.schema import BundleIndex, SampleRecord
+
+if TYPE_CHECKING:
+    from relax.utils.replay.schema import BundleIndex, SampleRecord
 
 
 class ClosureError(ValueError):

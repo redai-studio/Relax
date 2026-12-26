@@ -9,12 +9,16 @@ from __future__ import annotations
 
 import os
 from functools import lru_cache
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
 
 from relax.utils.env import Envs
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def gated_residual_mix(

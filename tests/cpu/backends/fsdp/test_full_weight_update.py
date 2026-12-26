@@ -16,7 +16,7 @@ def _model():
 
 def test_manifest_matches_streamed_order_hash():
     named = [(n, p) for n, p in _model().named_parameters()]
-    name_map = lambda s: "transformer." + s  # noqa: E731
+    name_map = lambda s: "transformer." + s
     manifest = build_full_weight_manifest(
         named,
         model_family="test",

@@ -21,9 +21,9 @@ import json
 import re
 import sys
 import tempfile
-from collections import namedtuple
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import NamedTuple
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -141,7 +141,9 @@ class TestCheckpointModeDetection:
 
         from relax.backends.megatron.checkpoint import _save_lora_to_checkpoint
 
-        Item = namedtuple("Item", ["param_name", "weight"])
+        class Item(NamedTuple):
+            param_name: str
+            weight: torch.Tensor
 
         with tempfile.TemporaryDirectory() as tmpdir:
             model = MagicMock()

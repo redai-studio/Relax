@@ -13,7 +13,7 @@ first-divergent-stage determination.
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 from relax.utils.logging_utils import get_logger
 from relax.utils.replay.adapters import register_all
@@ -22,6 +22,10 @@ from relax.utils.replay.report import ReplayReport, StageResult, StageStatus
 from relax.utils.replay.schema import STAGE_ORDER, StageCapability, StageId
 from relax.utils.replay.selection import select_bundle
 from relax.utils.replay.stages import capability_for, get_adapter, topology_supported
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 logger = get_logger(__name__)

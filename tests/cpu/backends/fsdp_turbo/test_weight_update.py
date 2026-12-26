@@ -296,7 +296,7 @@ class _SyncModel(torch.nn.Module):
         self.model.layers.self_attn.q_proj.weight = torch.nn.Parameter(torch.full((2, 2), 5.0))
 
 
-def _updater(overrides) -> "wu.FSDPTurboUpdateWeight":
+def _updater(overrides) -> wu.FSDPTurboUpdateWeight:
     args = _retention_args(train_backend="fsdp_turbo", **overrides)
     return wu.FSDPTurboUpdateWeight(args, _SyncModel())
 

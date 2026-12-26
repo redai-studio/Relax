@@ -958,10 +958,10 @@ def _compute_advantages_and_returns(
         # when kl_coef is 0, we won't compute ref_log_prob
         xs = log_probs if log_probs is not None else values
         if xs is None and inline_log_probs and args.kl_coef == 0:
-            # Only shape/device are used. Sampling probabilities are never PPO old log-probs.
-            xs = rollout_data.get("rollout_log_probs")
+            # Only shape/device are used. Reference/sampling probabilities are never PPO old log-probs.
+            xs = ref_log_probs if ref_log_probs is not None else rollout_data.get("rollout_log_probs")
             if xs is None:
-                raise ValueError("Colocate true-on-policy GRPO requires rollout log-probs for zero-KL shapes.")
+                raise ValueError("Colocate true-on-policy GRPO requires ref or rollout log-probs for zero-KL shapes.")
         kl = [torch.zeros_like(x, dtype=torch.float32, device=x.device) for x in xs]
     else:
         kl = [
@@ -1652,7 +1652,7 @@ def dpo_loss_function(
     args: Namespace,
     batch: RolloutBatch,
     logits: torch.Tensor,
-    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],  # noqa: ARG001
+    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute a pair-summed DPO objective using explicit pair identity."""
     if len(batch["response_lengths"]) % 2 != 0:
@@ -1726,10 +1726,10 @@ def dpo_loss_function(
 
 
 def reward_model_loss_function(
-    args: Namespace,  # noqa: ARG001
+    args: Namespace,
     batch: RolloutBatch,
     logits: torch.Tensor,
-    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],  # noqa: ARG001
+    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute pair-summed Bradley-Terry loss over adjacent chosen/rejected
     branches."""
@@ -2187,7 +2187,7 @@ def loss_function(
         value.to(logits.device) if isinstance(value, torch.Tensor) else torch.tensor(value, device=logits.device)
         for value in log.values()
     ]
-    log_values = torch.stack([denominator] + metric_values)
+    log_values = torch.stack([denominator, *metric_values])
     if is_dummy:
         # Drop this mb's contribution from logged metric averages.
         log_values = torch.zeros_like(log_values)

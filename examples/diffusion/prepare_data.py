@@ -18,7 +18,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from typing import Any, Dict, Iterable, List, Optional
+from collections.abc import Iterable
+from typing import Any
 
 
 __all__ = ["normalize_record", "write_jsonl", "CONVERTERS", "TASKS"]
@@ -33,14 +34,14 @@ def normalize_record(
     task: str,
     sample_id: str,
     *,
-    images: Optional[List[str]] = None,
-    videos: Optional[List[str]] = None,
-    extra_metadata: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    images: list[str] | None = None,
+    videos: list[str] | None = None,
+    extra_metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Build one unified JSONL record; rejects unsupported tasks."""
     if task not in TASKS:
         raise ValueError(f"metadata.task must be one of {TASKS}, got {task!r}.")
-    record: Dict[str, Any] = {"prompt": prompt}
+    record: dict[str, Any] = {"prompt": prompt}
     if images:
         record["images"] = list(images)
     if videos:
@@ -52,7 +53,7 @@ def normalize_record(
     return record
 
 
-def write_jsonl(records: Iterable[Dict[str, Any]], path: str) -> int:
+def write_jsonl(records: Iterable[dict[str, Any]], path: str) -> int:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     n = 0
     with open(path, "w", encoding="utf-8") as f:
@@ -65,7 +66,7 @@ def write_jsonl(records: Iterable[Dict[str, Any]], path: str) -> int:
 # --- per-dataset converters (prompt/media extraction only) ------------------
 
 
-def _from_pickapic(src: str, task: str) -> Iterable[Dict[str, Any]]:
+def _from_pickapic(src: str, task: str) -> Iterable[dict[str, Any]]:
     """Pick-a-Pic unique prompts.
 
     Accepts the HF parquet layout (a `prompt` column) or a JSONL/txt fallback;
@@ -80,7 +81,7 @@ def _from_pickapic(src: str, task: str) -> Iterable[Dict[str, Any]]:
         n += 1
 
 
-def _from_prompts(src: str, task: str) -> Iterable[Dict[str, Any]]:
+def _from_prompts(src: str, task: str) -> Iterable[dict[str, Any]]:
     """Generic prompt source: a parquet with a `prompt`/`caption` column, a
     JSONL with a `prompt` field, or a one-prompt-per-line text file (COCO
     caption list, or any hand-curated prompt file)."""
@@ -99,7 +100,7 @@ CONVERTERS = {
 }
 
 
-def _read_jsonl(path: str) -> Iterable[Dict[str, Any]]:
+def _read_jsonl(path: str) -> Iterable[dict[str, Any]]:
     with open(path, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -107,11 +108,11 @@ def _read_jsonl(path: str) -> Iterable[Dict[str, Any]]:
                 yield json.loads(line)
 
 
-def _iter_parquet_files(path: str) -> List[str]:
+def _iter_parquet_files(path: str) -> list[str]:
     """Return parquet files under a dir (recursive), or [path] if it is one."""
     if os.path.isfile(path) and path.endswith(".parquet"):
         return [path]
-    hits: List[str] = []
+    hits: list[str] = []
     for dirpath, _dirs, files in os.walk(path):
         if ".cache" in dirpath:
             continue

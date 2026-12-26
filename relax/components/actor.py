@@ -4,9 +4,8 @@ import asyncio
 import threading
 import time
 from argparse import Namespace
-from concurrent.futures import Future
 from contextlib import suppress
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import ray
 from fastapi import FastAPI
@@ -32,6 +31,10 @@ from relax.utils.opd.opd_utils import set_managed_opd_teacher_on_train_group
 from relax.utils.tq.lifecycle import attach_tq_client, clear_training_partition
 from relax.utils.training.data_fields import build_async_train_data_fields, build_data_fields
 from relax.utils.training.intervals import should_save_checkpoint
+
+
+if TYPE_CHECKING:
+    from concurrent.futures import Future
 
 
 app = FastAPI()
@@ -221,7 +224,6 @@ class Actor(Base):
         This is a near-direct translation of the original run() logic but uses
         thread-safe access to `self.step` and respects a stop event.
         """
-
         try:
             while True:
                 if self._pending_sft_clear is not None and self._pending_sft_clear.done():
@@ -265,7 +267,7 @@ class Actor(Base):
                 self._finish_sft_clear()
             except Exception:
                 self._logger.exception("SFT partition cleanup also failed during shutdown")
-            error_msg = f"Actor training failed at step {self.step}: {type(e).__name__}: {str(e)}"
+            error_msg = f"Actor training failed at step {self.step}: {type(e).__name__}: {e!s}"
             self._logger.exception(error_msg)
             try:
                 # Acknowledge the report before waiting for the supervisor. A failed
@@ -441,7 +443,7 @@ class Actor(Base):
             self.actor_model.save_model(self.step, force_sync=self.step + 1 == self.config.num_rollout)
 
     @tracing.traced(tracing.stages.actor_step, step="step")
-    def train(self, step: int, clear_data: bool = True) -> Dict[str, Any]:
+    def train(self, step: int, clear_data: bool = True) -> dict[str, Any]:
         """Execute a single training step (for external control).
 
         This method is called by ServiceController/RLSP for fine-grained control.

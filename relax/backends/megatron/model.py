@@ -1228,6 +1228,53 @@ def _use_grpo_response_head(args: Namespace) -> bool:
     return True
 
 
+# Selective recompute decisions are cached when Megatron builds each layer.
+_RECOMPUTE_FLAGS = {
+    "checkpoint_core_attention",
+    "mhc_recompute_enabled",
+    "moe_layer_recompute",
+    "shared_experts_recompute",
+    "recompute_input_layernorm",
+    "recompute_pre_mlp_layernorm",
+    "recompute_mlp",
+    "recompute_up_proj",
+    "recompute_gdn",
+    "recompute_norm_out",
+    "recompute_in_proj",
+    "recompute_qkv",
+}
+
+
+@contextmanager
+def _forward_only_mode(model, config, keep_training):
+    # TE checkpoint queues FP8 state that only a backward pass can consume.
+    restore = []
+    try:
+        if keep_training:
+            configs = {id(config): config}
+            for chunk in model:
+                for module in chunk.modules():
+                    if (cfg := getattr(module, "config", None)) is not None:
+                        configs[id(cfg)] = cfg
+                    for flag in _RECOMPUTE_FLAGS.intersection(vars(module)):
+                        if enabled := getattr(module, flag):
+                            restore.append((module, flag, enabled))
+                            setattr(module, flag, False)
+            for cfg in configs.values():
+                if granularity := getattr(cfg, "recompute_granularity", None):
+                    restore.append((cfg, "recompute_granularity", granularity))
+                    cfg.recompute_granularity = None
+        else:
+            for chunk in model:
+                chunk.eval()
+        yield
+    finally:
+        for obj, name, value in restore:
+            setattr(obj, name, value)
+        for chunk in model:
+            chunk.train()
+
+
 @torch.no_grad()
 def forward_only(
     f: Callable[..., dict[str, list[torch.Tensor]]],
@@ -1240,8 +1287,7 @@ def forward_only(
 ) -> dict[str, list[torch.Tensor]]:
     """Run forward passes only and collect non-loss outputs (e.g., logprobs).
 
-    The model is put into evaluation mode, a forward-only pipeline pass is
-    executed, and relevant outputs are aggregated and returned.
+    Run a forward-only pipeline pass and aggregate the requested outputs.
 
     Args:
         f (Callable[..., dict[str, list[torch.Tensor]]]): Post-forward callback used to
@@ -1427,36 +1473,40 @@ def forward_only(
 
         return output_tensor, f_partial
 
-    # Turn on evaluation mode which disables dropout.
-    for model_module in model:
-        model_module.eval()
+    # TE selects different kernels in eval mode, breaking old/new policy parity.
+    target = f
+    while isinstance(target, partial):
+        target = target.func
+    keep_training = (
+        target is get_log_probs_and_entropy
+        and not store_prefix
+        and config.fp8
+        and config.fp8_recipe == "blockwise"
+        and not (config.hidden_dropout or config.attention_dropout or args.lora_dropout)
+    )
+    with _forward_only_mode(model, config, keep_training):
+        if args.custom_megatron_before_log_prob_hook_path:
+            from relax.utils.misc import load_function
 
-    if args.custom_megatron_before_log_prob_hook_path:
-        from relax.utils.misc import load_function
+            custom_before_log_prob_hook = load_function(args.custom_megatron_before_log_prob_hook_path)
+            custom_before_log_prob_hook(args, model, store_prefix)
 
-        custom_before_log_prob_hook = load_function(args.custom_megatron_before_log_prob_hook_path)
-        custom_before_log_prob_hook(args, model, store_prefix)
-
-    forward_backward_func = get_forward_backward_func()
-    config.timers = straggler_timers("forward_only", model, num_microbatches)
-    forward_data_store = []
-    num_steps_per_rollout = len(num_microbatches)
-    for step_id in range(num_steps_per_rollout):
-        forward_data_store += forward_backward_func(
-            forward_step_func=forward_step,
-            data_iterator=data_iterator,
-            model=model,
-            num_microbatches=num_microbatches[step_id],
-            seq_length=args.seq_length,
-            micro_batch_size=args.micro_batch_size,
-            forward_only=True,
-        )
-        if getattr(args, "empty_unused_memory_level", 0) >= 1:
-            device_module.empty_cache()
-
-    # Move model back to the train mode.
-    for model_module in model:
-        model_module.train()
+        forward_backward_func = get_forward_backward_func()
+        config.timers = straggler_timers("forward_only", model, num_microbatches)
+        forward_data_store = []
+        num_steps_per_rollout = len(num_microbatches)
+        for step_id in range(num_steps_per_rollout):
+            forward_data_store += forward_backward_func(
+                forward_step_func=forward_step,
+                data_iterator=data_iterator,
+                model=model,
+                num_microbatches=num_microbatches[step_id],
+                seq_length=args.seq_length,
+                micro_batch_size=args.micro_batch_size,
+                forward_only=True,
+            )
+            if getattr(args, "empty_unused_memory_level", 0) >= 1:
+                device_module.empty_cache()
 
     rollout_data = {}
     # Store the results on the last stage
@@ -1620,6 +1670,23 @@ def _prepare_mtp_training_window(
     return [MicroBatchListIterator(microbatches, loss_scale=stream.loss_scale * num_microbatches)], num_microbatches
 
 
+def _maybe_offload_optimizer_state_for_forward(args: Namespace, optimizer: Any) -> None:
+    """Offload chunked optimizer state (and FP32 masters when safe) before
+    forward."""
+    optimizer_config = getattr(optimizer, "config", None)
+    if getattr(optimizer_config, "chunked_optimizer_state_offload", False) and (
+        getattr(optimizer_config, "optimizer_state_offload_fraction", 1.0) > 0.0
+    ):
+        # Adam creates master weights on the first update (or checkpoint load).
+        # Release them before forward; prepare_grads restores them for the
+        # update. Keep masters resident when FP8 parameter staging still
+        # consumes them.
+        needs_master_for_param_sync = optimizer.optimizer_state_offload_requires_pre_forward_param_sync() or (
+            getattr(args, "reuse_grad_buf_for_mxfp8_param_ag", False) and getattr(args, "overlap_param_gather", False)
+        )
+        optimizer.offload_optimizer_state_for_forward(offload_master=not needs_master_for_param_sync)
+
+
 def train_one_step(
     args: Namespace,
     rollout_id: int,
@@ -1678,16 +1745,7 @@ def train_one_step(
     capture_hooks.begin_step_for(args, rollout_id, step_id)
 
     optimizer_config = getattr(optimizer, "config", None)
-    if getattr(optimizer_config, "chunked_optimizer_state_offload", False) and (
-        getattr(optimizer_config, "optimizer_state_offload_fraction", 1.0) > 0.0
-    ):
-        # Adam creates master weights on the first update. Release them at every
-        # optimizer-to-forward boundary; prepare_grads restores them for the update.
-        # Keep masters resident when FP8 parameter staging still consumes them.
-        needs_master_for_param_sync = optimizer.optimizer_state_offload_requires_pre_forward_param_sync() or (
-            getattr(args, "reuse_grad_buf_for_mxfp8_param_ag", False) and getattr(args, "overlap_param_gather", False)
-        )
-        optimizer.offload_optimizer_state_for_forward(offload_master=not needs_master_for_param_sync)
+    _maybe_offload_optimizer_state_for_forward(args, optimizer)
 
     # Set grad to zero.
     for model_chunk in model:
@@ -2658,6 +2716,8 @@ def save(
         args.head_type = "causal_lm_v1"
     if should_disable_forward_pre_hook(args):
         disable_forward_pre_hook(model)
+    if optimizer is not None and getattr(args, "no_save_optim", False):
+        _maybe_offload_optimizer_state_for_forward(args, optimizer)
     # Checkpoint planning can initialize NCCL communicators outside PyTorch's
     # allocator. Return unused training cache before those CUDA allocations.
     memory_before = available_memory()
@@ -3099,6 +3159,8 @@ def initialize_model_and_optimizer(
         assert loaded_classification_head_param_ids == classification_head_param_ids, (
             "sequence classification head parameter identities changed during checkpoint loading"
         )
+    if optimizer is not None:
+        _maybe_offload_optimizer_state_for_forward(args, optimizer)
     clear_memory()
 
     return model, optimizer, opt_param_scheduler, iteration

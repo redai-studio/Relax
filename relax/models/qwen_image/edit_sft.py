@@ -9,13 +9,16 @@ density, unweighted loss). Diffusers remains the model implementation.
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from relax.models.frozen_conditions import FrozenConditionCache, image_condition_key
 from relax.models.qwen_image.adapter import QwenImageAdapter
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 class QwenImageEditSFTModel(torch.nn.Module):

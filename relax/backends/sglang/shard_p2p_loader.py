@@ -1119,4 +1119,4 @@ def install_reply_forwarder(manager_type: type | None = None) -> None:
                 model.__dict__.pop("_relax_shard_p2p_reply", None)
 
     wrapped._relax_shard_p2p_reply_forwarder = True
-    setattr(manager_type, "update_weights_from_tensor", wrapped)
+    manager_type.update_weights_from_tensor = wrapped

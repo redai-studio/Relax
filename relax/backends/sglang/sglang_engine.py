@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from typing import Any, Optional
+from typing import Any
 from urllib.parse import quote, urlsplit
 
 import ray
@@ -37,7 +37,7 @@ except ImportError:
     # imports working, but fail closed if S3 streaming is requested.
     _SGLANG_LOAD_FORMAT_CHOICES = None
 
-from relax.backends.sglang import model_launch_adapters
+from relax.backends.sglang import model_launch_adapters, should_preload_qwen4_ple
 from relax.backends.sglang.genrm_config import genrm_engine_env_vars, genrm_inherits_rollout_config
 from relax.distributed.checkpoint_service.client.engine import create_client
 from relax.distributed.ray.ray_actor import RayActor
@@ -186,7 +186,6 @@ def remove_dead_router_worker(
 # TimeoutError instead of blocking rank-0 in ray.get() (and every other rank at
 # the downstream offload barrier) indefinitely.
 _GENRM_OFFLOAD_DRAIN_TIMEOUT_S = 120.0
-_GENRM_OFFLOAD_RELEASE_TIMEOUT_S = 120.0
 _SGLANG_HTTP_ATTEMPT_TIMEOUT_S = 30.0
 _MIN_HTTP_TIMEOUT_S = 1.0
 
@@ -251,6 +250,14 @@ def build_sglang_load_plan(server_args: dict, args) -> SGLangLoadPlan:
 
     model_path = maybe_resolve_s3_model_to_shm(model_source.uri, args)
     return SGLangLoadPlan(model_path=model_path, load_format=load_format, source=model_source)
+
+
+def _validate_frozen_ple_load(server_args: dict, hf_checkpoint: str) -> None:
+    option = "--rollout-load-frozen-ple-from-hf"
+    if server_args["load_format"] != "auto" or not server_args.get("enable_weights_cpu_backup"):
+        raise ValueError(f"{option} requires auto loading and SGLang weights CPU backup")
+    if os.path.realpath(server_args["model_path"]) != os.path.realpath(hf_checkpoint):
+        raise ValueError(f"{option} requires the policy engine to load --hf-checkpoint")
 
 
 def _apply_sglang_policy_load_plan(server_args: dict, args) -> dict:
@@ -471,14 +478,30 @@ def _run_scheduler_with_model_loading_timeout(
     return scheduler_entrypoint(*args, **kwargs)
 
 
-def _run_scheduler_with_shard_p2p(
-    *args: Any, scheduler_entrypoint: Callable[..., Any] | None = None, **kwargs: Any
-) -> Any:
-    """Install the lightweight Shard P2P reply forwarder inside the scheduler
-    subprocess."""
-    from relax.backends.sglang.shard_p2p_loader import install_reply_forwarder
+def _delta_sync_requested(
+    args: Any,
+    is_policy_engine: bool,
+    sglang_overrides: dict[str, Any] | None = None,
+) -> bool:
+    if not is_policy_engine:
+        return False
+    from relax.distributed.delta_weight_sync.config import delta_sync_static_eligible
 
-    install_reply_forwarder()
+    attn_dp = (sglang_overrides or {}).get("attn_dp_size", getattr(args, "sglang_attn_dp_size", 1))
+    return delta_sync_static_eligible(args) and int(attn_dp or 1) == 1
+
+
+def _run_scheduler_with_reply_forwarder(
+    *args: Any,
+    forwarder_module: str,
+    scheduler_entrypoint: Callable[..., Any] | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Install a lightweight control-reply forwarder inside the scheduler
+    subprocess."""
+    import importlib
+
+    importlib.import_module(forwarder_module).install_reply_forwarder()
     if scheduler_entrypoint is None:
         from sglang.srt.managers.scheduler import run_scheduler_process
 
@@ -542,14 +565,19 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
             scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
         )
     custom_loaders = getattr(server_args, "custom_weight_loader", None) or ()
-    if any(isinstance(loader, str) and loader.endswith("shard_p2p_loader.control") for loader in custom_loaders):
-        from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER
+    for suffix, mod_name, loader_attr in (
+        ("shard_p2p_loader.control", "relax.backends.sglang.shard_p2p_loader", "SHARD_P2P_LOADER"),
+        ("delta_loader.control", "relax.backends.sglang.delta_weight_sync.delta_loader", "DELTA_LOADER"),
+    ):
+        if any(isinstance(loader, str) and loader.endswith(suffix) for loader in custom_loaders):
+            import importlib
 
-        if SHARD_P2P_LOADER in custom_loaders:
-            launch_kwargs["run_scheduler_process_func"] = functools.partial(
-                _run_scheduler_with_shard_p2p,
-                scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
-            )
+            if getattr(importlib.import_module(mod_name), loader_attr) in custom_loaders:
+                launch_kwargs["run_scheduler_process_func"] = functools.partial(
+                    _run_scheduler_with_reply_forwarder,
+                    forwarder_module=mod_name,
+                    scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
+                )
     endpoint = os.environ.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
     if endpoint and getattr(server_args, "enable_trace", False):
         server_args.otlp_traces_endpoint = endpoint
@@ -770,7 +798,7 @@ class SGLangEngine(RayActor):
         disaggregation_bootstrap_port=None,
         router_ip=None,
         router_port=None,
-        init_external_kwargs: Optional[dict] = None,
+        init_external_kwargs: dict | None = None,
         skip_dcs_registration: bool = False,
         skip_router_registration: bool = False,
         require_router_registration: bool = False,
@@ -1023,6 +1051,8 @@ class SGLangEngine(RayActor):
             if self._is_scaled_out:
                 server_args_dict = _materialize_scaled_out_s3_model(server_args_dict, self.args)
             server_args_dict = _apply_sglang_policy_load_plan(server_args_dict, self.args)
+            if self.is_policy_engine and getattr(self.args, "rollout_load_frozen_ple_from_hf", False):
+                _validate_frozen_ple_load(server_args_dict, self.args.hf_checkpoint)
             if self.args.train_backend == "fsdp_turbo" and not self.args.debug_rollout_only and self.is_policy_engine:
                 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_sglang_model_override
 
@@ -1051,6 +1081,15 @@ class SGLangEngine(RayActor):
         logger.info(f"Launch HttpServerEngineAdapter at: {self.server_host}:{self.server_port}")
         if self.args.optimize_routing_replay:
             os.environ["RELAX_OPTIMIZE_ROUTING_REPLAY"] = "1"
+
+        if apply_policy_load_plan and self.is_policy_engine and should_preload_qwen4_ple(self.args):
+            if server_args_dict["load_format"] != "dummy":
+                raise ValueError("Qwen4 PLE preloading requires dummy initialization on all policy engines")
+            if os.path.normpath(server_args_dict["model_path"]) != os.path.normpath(self.args.hf_checkpoint):
+                raise ValueError("Qwen4 PLE preloading requires policy model_path to match --hf-checkpoint")
+            server_args_dict["qwen4_preload_ple"] = True
+        else:
+            server_args_dict.pop("qwen4_preload_ple", None)
 
         self._set_memory_history_env()
 
@@ -1083,6 +1122,15 @@ class SGLangEngine(RayActor):
             from relax.utils.hf_page_cache import warm_hf_checkpoint_page_cache
 
             warm_hf_checkpoint_page_cache(server_args_dict.get("model_path"))
+
+        if _delta_sync_requested(
+            self.args, getattr(self, "is_policy_engine", True), getattr(self, "sglang_overrides", None)
+        ):
+            # Align NCCL_CUMEM_ENABLE with Actor training workers before spawning SGLang.
+            os.environ.setdefault(
+                "NCCL_CUMEM_ENABLE",
+                str(getattr(self.args, "train_env_vars", {}).get("NCCL_CUMEM_ENABLE", Envs.NCCL_CUMEM_ENABLE)),
+            )
 
         server_args_dict = {**server_args_dict, "host": server_args_dict["host"].strip("[]")}
 
@@ -1304,6 +1352,7 @@ class SGLangEngine(RayActor):
             states
             and all("moe_runner_backend" in state for state in states)
             and layout.get("moe_runner_backend") == "auto"
+            and not layout.get("quantization")
             and layout["is_cuda"]
         ):
             # Unquantized CUDA FusedMoE uses the standard Triton layout for auto.
@@ -1442,7 +1491,7 @@ class SGLangEngine(RayActor):
                 timeout=timeout,
                 **getattr(self, "_admin_request_kwargs", {}),
             )
-        except Exception as e:  # noqa: BLE001 — best-effort, keep offloading
+        except Exception as e:  # best-effort, keep offloading
             logger.info(f"abort_requests failed (continuing to flush): {e}")
 
     def flush_cache(self, timeout_s: float = 120.0, max_connect_errors: int = _MAX_CONSECUTIVE_CONNECT_ERRORS):
@@ -1825,7 +1874,7 @@ class SGLangEngine(RayActor):
         """Return the engine rank assigned during __init__."""
         return self.rank
 
-    def get_weight_version(self) -> Optional[str]:
+    def get_weight_version(self) -> str | None:
         if self.node_rank != 0:
             return
         return self._get_engine_info("model_info")["weight_version"]
@@ -2363,11 +2412,11 @@ class GenRMEngine(SGLangEngine):
                             f"draining before release ({connect_errors} consecutive connection "
                             f"errors) — the server process is most likely dead."
                         ) from e
-                except Exception as e:  # noqa: BLE001
+                except Exception as e:
                     connect_errors = 0
                     logger.info(f"Error flushing GenRM cache: {e}")
                 time.sleep(1)
-        return self._make_request("release_memory_occupation", timeout=_GENRM_OFFLOAD_RELEASE_TIMEOUT_S)
+        return self._make_request("release_memory_occupation", timeout=Envs.GENRM_OFFLOAD_RELEASE_TIMEOUT_S)
 
     def resume_memory_occupation(self, tags: list[str] | None = None):
         result = super().resume_memory_occupation(tags=tags)
@@ -2391,7 +2440,7 @@ class GenRMEngine(SGLangEngine):
         """
         try:
             self.pause_generation(timeout=max(_MIN_HTTP_TIMEOUT_S, deadline - time.monotonic()))
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning(f"GenRM pause_generation before offload failed (continuing to drain): {e}")
 
 
@@ -2702,7 +2751,9 @@ def _compute_server_args(
         kwargs["enable_return_indexer_topk"] = True
     if args.fp16:
         kwargs["dtype"] = "float16"
-    skip_weight_sync = args.qwen_ple_skip_frozen_sync
+    skip_weight_sync = args.qwen_ple_skip_frozen_sync or (
+        is_policy_engine and getattr(args, "rollout_load_frozen_ple_from_hf", False)
+    )
     if args.offload_rollout and skip_weight_sync:
         # Training-only env overrides are not visible here. Preserve weights
         # whenever skipping is requested so they survive release/resume.
@@ -2778,6 +2829,11 @@ def _compute_server_args(
                 and SHARD_P2P_LOADER not in loaders
             ):
                 loaders.append(SHARD_P2P_LOADER)
+        if _delta_sync_requested(args, is_policy_engine, sglang_overrides):
+            from relax.backends.sglang.delta_weight_sync.delta_loader import DELTA_LOADER
+
+            if DELTA_LOADER not in loaders:
+                loaders.append(DELTA_LOADER)
         kwargs["custom_weight_loader"] = loaders
     if (
         "cuda_graph_backend_prefill" in server_arg_fields

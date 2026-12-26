@@ -163,15 +163,19 @@ def test_verify_diffusion_patch_contract_accepts_static_patch(native_flow_contro
 
 
 def test_verify_diffusion_patch_contract_rejects_missing_sampling_field():
-    with fake_sglang_static_patch(omit_sampling_field="denoise_seeds"):
-        with pytest.raises(RuntimeError, match="SamplingParams missing fields"):
-            _verify_diffusion_patch_contract()
+    with (
+        fake_sglang_static_patch(omit_sampling_field="denoise_seeds"),
+        pytest.raises(RuntimeError, match="SamplingParams missing fields"),
+    ):
+        _verify_diffusion_patch_contract()
 
 
 def test_verify_diffusion_patch_contract_rejects_stock_sigma_shifting():
-    with fake_sglang_static_patch(preserve_driver_sigmas=False):
-        with pytest.raises(RuntimeError, match="driver sigmas"):
-            _verify_diffusion_patch_contract()
+    with (
+        fake_sglang_static_patch(preserve_driver_sigmas=False),
+        pytest.raises(RuntimeError, match="driver sigmas"),
+    ):
+        _verify_diffusion_patch_contract()
 
 
 # ---------------------------------------------------------------------------
@@ -380,17 +384,15 @@ def test_health_generate_returns_true_on_200():
 def test_health_generate_raises_on_error_status():
     eng = SGLangNativeGenerationEngine(args=None, rank=0)
     eng._url = "http://127.0.0.1:21000"
-    with _fake_requests(_FakeResponse(500)):
-        with pytest.raises(RuntimeError):
-            eng.health_generate()
+    with _fake_requests(_FakeResponse(500)), pytest.raises(RuntimeError):
+        eng.health_generate()
 
 
 def test_health_generate_propagates_a_transport_failure():
     eng = SGLangNativeGenerationEngine(args=None, rank=0)
     eng._url = "http://127.0.0.1:21000"
-    with _fake_requests(TimeoutError("hung server")):
-        with pytest.raises(TimeoutError):
-            eng.health_generate()
+    with _fake_requests(TimeoutError("hung server")), pytest.raises(TimeoutError):
+        eng.health_generate()
 
 
 def test_offload_and_onload_are_fatal_on_failure():
