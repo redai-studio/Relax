@@ -12,13 +12,14 @@ from __future__ import annotations
 import copy
 import os
 import weakref
-from collections.abc import Callable
 from dataclasses import dataclass
 from types import MethodType
 from typing import TYPE_CHECKING, Any
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import torch
 
 
