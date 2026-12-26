@@ -264,18 +264,21 @@ class RolloutDataSource(DataSource):
                     self.epoch_id += 1
                     logger.info(f"Epoch boundary crossed, now at epoch {self.epoch_id}")
             else:
-                # Original logic for traditional Dataset
-                if self.sample_offset + num_samples <= len(self.dataset):
-                    prompt_samples = self.dataset.samples[self.sample_offset : self.sample_offset + num_samples]
-                    self.sample_offset += num_samples
-                else:
-                    prompt_samples = self.dataset.samples[self.sample_offset :]
-                    num_samples -= len(prompt_samples)
-                    self.epoch_id += 1
-                    if self.args.rollout_shuffle:
-                        self.dataset.shuffle(self.epoch_id)
-                    prompt_samples += self.dataset.samples[:num_samples]
-                    self.sample_offset = num_samples
+                # A prefetch or buffer top-up can span more than one full epoch.
+                # Advance only when the next prompt is requested, even on exact boundaries.
+                prompt_samples = []
+                size = len(self.dataset)
+                if num_samples > 0 and not size:
+                    raise ValueError("Cannot sample from an empty rollout dataset")
+                while len(prompt_samples) < num_samples:
+                    if self.sample_offset >= size:
+                        self.epoch_id += 1
+                        self.sample_offset = 0
+                        if self.args.rollout_shuffle:
+                            self.dataset.shuffle(self.epoch_id)
+                    end = min(size, self.sample_offset + num_samples - len(prompt_samples))
+                    prompt_samples.extend(self.dataset.samples[self.sample_offset : end])
+                    self.sample_offset = end
         else:
             prompt_samples = [Sample() for _ in range(num_samples)]
 
