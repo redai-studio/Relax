@@ -2,8 +2,9 @@
 
 """Process-local compatibility for the pinned TQ CPU thread context."""
 
+from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any, Iterator
+from typing import Any
 
 
 def install_tq_topology_cache() -> None:
@@ -17,8 +18,8 @@ def install_tq_topology_cache() -> None:
 
     import psutil
     import torch
-    import transfer_queue.client as client
     import transfer_queue.storage.simple_storage as storage
+    from transfer_queue import client
     from transfer_queue.utils.common import DEFAULT_TORCH_NUM_THREADS
 
     from relax.utils.logging_utils import get_logger

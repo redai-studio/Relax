@@ -4,7 +4,7 @@
 
 import json
 import os
-from typing import Any, Dict, List
+from typing import Any
 
 from relax.utils.timer import TimelineEvent
 
@@ -23,10 +23,11 @@ class TimelineTraceAdapter:
         Args:
             dump_dir: Directory to dump timeline trace files. If None or empty,
                      the adapter is disabled.
+            max_dump: Maximum number of timeline traces this adapter can write.
         """
         self.dump_dir = dump_dir
         self.enabled = bool(dump_dir and dump_dir.strip())
-        self._all_events: List[Dict[str, Any]] = []
+        self._all_events: list[dict[str, Any]] = []
         self._dump_cnt = 0
         self._max_dump = max_dump
 
@@ -38,7 +39,7 @@ class TimelineTraceAdapter:
         """Check if the adapter is enabled."""
         return self.enabled
 
-    def add_events(self, events: List[TimelineEvent]):
+    def add_events(self, events: list[TimelineEvent]):
         """Add TimelineEvent records.
 
         Args:
@@ -51,7 +52,7 @@ class TimelineTraceAdapter:
             trace_event = event.to_trace_event()
             self._all_events.append(trace_event)
 
-    def add_event_dicts(self, event_dicts: List[Dict[str, Any]]):
+    def add_event_dicts(self, event_dicts: list[dict[str, Any]]):
         """Add already-serialized event dictionaries.
 
         Args:

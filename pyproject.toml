@@ -40,7 +40,7 @@ select = [
     "D404",
     "D405",
     "D410",
-    # "D411",
+    "D411",
     "D412",
     "D414",
     "D416",
@@ -57,7 +57,7 @@ select = [
     "UP004",
     "UP005",
     # "UP006",
-    # "UP007",
+    "UP007",
     "UP008",
     "UP009",
     "UP010",
@@ -164,7 +164,7 @@ select = [
     "B004",
     "B005",
     "B009",
-    # "B010",
+    "B010",
     # "B011",
     "B012",
     "B013",
@@ -199,11 +199,11 @@ select = [
 
     # Flake8-type-checking
     # "TC001",
-    # "TC002",
+    "TC002",
     # "TC003",
     "TC004",
     "TC005",
-    # "TC006",
+    "TC006",
     "TC007",
     "TC010",
 
@@ -212,7 +212,7 @@ select = [
     "RUF008",
     "RUF009",
     # "RUF010",
-    # "RUF013",
+    "RUF013",
     "RUF015",
     "RUF016",
     "RUF017",
@@ -224,7 +224,7 @@ select = [
     # "RUF100",
 
     # Flake8-raise
-    # "RSE",
+    "RSE",
 
     # Refurb
     "FURB105",
@@ -245,7 +245,7 @@ select = [
     "FURB177",
     "FURB181",
     "FURB187",
-    # "FURB188",
+    "FURB188",
     "FURB192",
 
     # Flake8-future-annotations

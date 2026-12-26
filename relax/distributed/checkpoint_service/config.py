@@ -3,7 +3,7 @@
 """Configuration classes for the Distributed Checkpoint Service."""
 
 from enum import Enum
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 from pydantic import BaseModel, Field
 
@@ -143,7 +143,7 @@ class TopologyConfig(BaseModel):
         default_factory=dict, description="Role mappings dict, e.g., {'actor': 'rollout'} for role-to-role connections"
     )
 
-    def get_peer_role(self, role: str) -> Optional[str]:
+    def get_peer_role(self, role: str) -> str | None:
         """Get the peer role for a given role.
 
         Args:

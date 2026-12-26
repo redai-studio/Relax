@@ -11,7 +11,7 @@ import asyncio
 import logging
 from abc import ABC
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from relax.distributed.checkpoint_service.config import BackendType, RoleInfo
 
@@ -44,7 +44,7 @@ class SendRequest:
 
     tensor_dict: Dict[str, Any]  # torch.Tensor or ndarray
     dst_rank: int
-    group_name: Optional[str] = None
+    group_name: str | None = None
     async_op: bool = True
     metadata: Dict[str, Any] = field(default_factory=dict)
 
@@ -63,8 +63,8 @@ class RecvRequest:
     """
 
     src_rank: int
-    tensor_names: Optional[List[str]] = None
-    group_name: Optional[str] = None
+    tensor_names: List[str] | None = None
+    group_name: str | None = None
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -84,8 +84,8 @@ class CommHandle:
 
     request_id: str
     is_complete: bool = False
-    result: Optional[Any] = None
-    error: Optional[Exception] = None
+    result: Any | None = None
+    error: Exception | None = None
 
     def wait(self) -> Any:
         """Wait for the operation to complete (blocking).
@@ -138,7 +138,7 @@ class CommBackend(ABC):
     def __init__(
         self,
         backend_type: BackendType = BackendType.GLOO,
-        role_info: Optional[RoleInfo] = None,
+        role_info: RoleInfo | None = None,
     ):
         """Initialize the communication backend.
 
@@ -181,7 +181,7 @@ class CommBackend(ABC):
         self._peer_info[peer_info.rank] = peer_info
         logger.debug(f"Registered peer: {peer_info.node_id} at {peer_info.address}")
 
-    def get_peer(self, rank: int) -> Optional[RoleInfo]:
+    def get_peer(self, rank: int) -> RoleInfo | None:
         """Get peer info by rank.
 
         Args:
@@ -212,9 +212,9 @@ class CommBackend(ABC):
         self,
         tensor_dict: Dict[str, Any],
         src: int,
-        group: Optional[str] = None,
+        group: str | None = None,
         async_op: bool = True,
-    ) -> Optional[CommHandle]:
+    ) -> CommHandle | None:
         """Broadcast tensors from source to all ranks.
 
         Args:
@@ -235,7 +235,7 @@ class CommBackend(ABC):
         self,
         tensor_dict: Dict[str, Any],
         src: int,
-        group: Optional[str] = None,
+        group: str | None = None,
     ) -> Dict[str, Any]:
         """Async version of broadcast.
 

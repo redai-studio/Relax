@@ -176,7 +176,7 @@ def _sympy_parse(expr: str):
         py_expr,
         local_dict={},
         global_dict={"__builtins__": {}, **safe_dict},
-        transformations=(sympy_parser.standard_transformations + (sympy_parser.implicit_multiplication_application,)),
+        transformations=(*sympy_parser.standard_transformations, sympy_parser.implicit_multiplication_application),
     )
 
 

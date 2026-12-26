@@ -1,8 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 
-from typing import List
-
 import torch
 from torch import Tensor
 from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import Qwen3OmniMoeThinkerTextRotaryEmbedding
@@ -12,7 +10,7 @@ class Qwen3OmniMoeThinkerTextRotaryEmbedding(Qwen3OmniMoeThinkerTextRotaryEmbedd
     """Qwen3-Omni MoE text rotary position embedding."""
 
     def forward(
-        self, position_ids: torch.Tensor, mrope_section: List[int], packed_seq_params=None, **kwargs
+        self, position_ids: torch.Tensor, mrope_section: list[int], packed_seq_params=None, **kwargs
     ) -> Tensor:
         """Forward pass of multimodal RoPE embedding.
 
@@ -42,7 +40,7 @@ class Qwen3OmniMoeThinkerTextRotaryEmbedding(Qwen3OmniMoeThinkerTextRotaryEmbedd
         emb = emb[..., None, :].transpose(0, 1).contiguous()
         return emb
 
-    def apply_interleaved_mrope(self, freqs: Tensor, mrope_section: List[int]) -> Tensor:
+    def apply_interleaved_mrope(self, freqs: Tensor, mrope_section: list[int]) -> Tensor:
         """Interleave T/H/W frequencies; transformers>=5.19 no longer provides
         this method."""
         freqs_t = freqs[0]  # just overwrite the first dimension T

@@ -21,11 +21,15 @@ Timing the blocks of another model means adding specs to the adapter's list.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Sequence
+from typing import TYPE_CHECKING, Any
 
 from relax.utils.straggler.core.stats import NUM_FIELDS
-from relax.utils.straggler.core.timers import EventSink
+
+
+if TYPE_CHECKING:
+    from relax.utils.straggler.core.timers import EventSink
 
 
 @dataclass(frozen=True)

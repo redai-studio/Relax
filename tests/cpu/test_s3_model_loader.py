@@ -50,7 +50,7 @@ def arguments_module(monkeypatch):
             sys.modules[module_name] = original_module
         if utils_module is not None:
             if arguments_attr_was_set:
-                setattr(utils_module, "arguments", original_arguments_attr)
+                utils_module.arguments = original_arguments_attr
             elif hasattr(utils_module, "arguments"):
                 delattr(utils_module, "arguments")
 
@@ -1471,9 +1471,8 @@ def test_acquire_cleanup_lock_times_out(monkeypatch, tmp_path):
     monkeypatch.setattr(m, "_CLEANUP_LOCK_TIMEOUT_SECONDS", 1.0)
     monkeypatch.setattr(m.fcntl, "flock", lambda *_args: (_ for _ in ()).throw(BlockingIOError()))
 
-    with open(tmp_path / "model.lock", "w") as lock_file:
-        with pytest.raises(TimeoutError, match="SHM cache lock"):
-            m._acquire_cleanup_lock(lock_file)
+    with open(tmp_path / "model.lock", "w") as lock_file, pytest.raises(TimeoutError, match="SHM cache lock"):
+        m._acquire_cleanup_lock(lock_file)
 
 
 def test_model_manifest_uses_weight_map_and_preserves_unknown_binary_assets(tmp_path):

@@ -18,11 +18,14 @@ fully asynchronous or hybrid deployments.
 from __future__ import annotations
 
 import asyncio
-import logging
 import time
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any
 
 import ray
+
+
+if TYPE_CHECKING:
+    import logging
 
 
 class RolloutOffloadBarrier:
@@ -32,7 +35,7 @@ class RolloutOffloadBarrier:
         self,
         rollout_manager: Any,
         poll_interval: float = 1.0,
-        logger: Optional[logging.Logger] = None,
+        logger: logging.Logger | None = None,
     ) -> None:
         self._rollout_manager = rollout_manager
         self._poll_interval = poll_interval
@@ -71,7 +74,7 @@ class PeerStepBarrier:
         peers: dict[str, Any],
         poll_interval: float = 1.0,
         log_every: int = 30,
-        logger: Optional[logging.Logger] = None,
+        logger: logging.Logger | None = None,
     ) -> None:
         self._peers = dict(peers)
         self._poll_interval = poll_interval

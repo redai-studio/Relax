@@ -8,16 +8,19 @@ masked mean, then summed). KL-loss, OPD and TIS are out of V2.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
-from relax.utils.replay.bundle import LoadedBundle
 from relax.utils.replay.compare import report_scalar_fields, tolerance_for
 from relax.utils.replay.report import StageResult, StageStatus
 from relax.utils.replay.schema import StageId
 from relax.utils.replay.stages import register_adapter
 from relax.utils.training.ppo_utils import compute_policy_loss
+
+
+if TYPE_CHECKING:
+    from relax.utils.replay.bundle import LoadedBundle
 
 
 def _sum_of_sample_mean(x: torch.Tensor, response_lengths: list[int], loss_masks: list[list[int]]) -> torch.Tensor:

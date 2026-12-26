@@ -17,7 +17,8 @@ offsets) and the offload-on-start behavior shared by every manager type.
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 import ray
 
