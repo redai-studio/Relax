@@ -13,9 +13,11 @@ class SparseMLA(torch.autograd.Function):
     def forward(ctx, q, kv, indices, scaling):
         """
         Args:
+            ctx: Autograd context used to save the tensors and the scaling factor required for the backward pass
             q: Query tensor (seq_len, heads, dim_plus_tail_dim)
             kv: Key-Value tensor (seq_len_kv, kv_group, dim_plus_tail_dim)
             indices: Sparse indices tensor (seq_len, kv_group, topk)
+            scaling: Scaling factor applied to attention scores before softmax
 
         Returns:
             out: Output tensor (seq_len, heads, dim)
@@ -37,7 +39,9 @@ class SparseMLA(torch.autograd.Function):
     def backward(ctx, grad_output, grad_lse):
         """
         Args:
+            ctx: Autograd context used to retrieve the tensors and the scaling factor required for the backward pass
             grad_output: Gradient of the loss with respect to output
+            grad_lse: Gradient of the loss with respect to the LSE output, unused in this implementation
 
         Returns:
             Gradients for q, kv, and indices (None for indices)

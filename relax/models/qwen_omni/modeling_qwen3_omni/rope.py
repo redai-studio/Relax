@@ -18,6 +18,8 @@ class Qwen3OmniMoeThinkerTextRotaryEmbedding(Qwen3OmniMoeThinkerTextRotaryEmbedd
             position_ids (torch.Tensor): A postion_id tensor with shape [3, batchsize, seqlens]
             mrope_section (list[int]): Multimodal rope section is for channel dimension of temporal,
                 height and width in rope calculation.
+            packed_seq_params: Optional packed-sequence metadata unused in this implementation.
+            **kwargs: Additional keyword arguments for compatibility.
 
         Returns:
             Tensor: Raw frequency embeddings for Megatron Core (shape: [seq_length, bs, 1, dim]).
