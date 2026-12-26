@@ -2405,7 +2405,6 @@ class DeviceDirectBackend(CommBackend):
         broadcasts. This function blocks until all broadcasts and remote
         updates complete.
         """
-
         lock_acquired = False
         completed = False
         try:

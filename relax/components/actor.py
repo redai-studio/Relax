@@ -224,7 +224,6 @@ class Actor(Base):
         This is a near-direct translation of the original run() logic but uses
         thread-safe access to `self.step` and respects a stop event.
         """
-
         try:
             while True:
                 if self._pending_sft_clear is not None and self._pending_sft_clear.done():
