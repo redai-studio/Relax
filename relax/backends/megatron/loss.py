@@ -653,9 +653,9 @@ def get_log_probs_and_entropy(
         selective_logit_rows: Per-sample pairs of local response length and row indices
             to project through the deferred SFT head.
         use_rollout_sampling_replay: Normalize log-probabilities over the candidates retained during rollout.
-        rollout_sampling_mask_ids: Per-sample flattened lists of allowed token IDs in response order.
-        rollout_sampling_mask_offsets: Per-sample CSR offsets delimiting each response position's
-            candidates in ``rollout_sampling_mask_ids``, with one final offset past the last ID.
+        rollout_sampling_mask_ids: Per-sample 1D CPU integer tensors of allowed token IDs in response order.
+        rollout_sampling_mask_offsets: Per-sample 1D CPU integer CSR offset tensors delimiting each response
+            position's candidates in ``rollout_sampling_mask_ids``, with one final offset past the last ID.
 
     Returns:
         Tuple of:
