@@ -6,6 +6,7 @@ model:
   enable_shared_expert_overlap: true
   long_sequence_chunking_plan:
     attention_query_tile: 0
+    mhc_pre_sequence_tile_size: 0
   torch_dtype: fp32
   head_compute_dtype: bf16
   engram_storage_backend: host_offload
