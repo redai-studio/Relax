@@ -4,33 +4,16 @@
 replies."""
 
 import asyncio
-import importlib.util
-import os
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from sglang.srt.managers import communicator, tokenizer_control_mixin
 
 
 @pytest.fixture
 def control(monkeypatch):
-    source = os.environ.get("SGLANG_SOURCE_DIR")
-    if not source:
-        pytest.skip("Set SGLANG_SOURCE_DIR to the patched image checkout")
-    root = Path(source) / "python/sglang/srt/managers"
-    modules = []
-    for name, filename in (
-        ("sglang.srt.managers.communicator", "communicator.py"),
-        ("_relax_pinned_tokenizer_control", "tokenizer_control_mixin.py"),
-    ):
-        spec = importlib.util.spec_from_file_location(name, root / filename)
-        module = importlib.util.module_from_spec(spec)
-        monkeypatch.setitem(sys.modules, name, module)
-        spec.loader.exec_module(module)
-        modules.append(module)
-    module = modules[-1]
+    module = tokenizer_control_mixin
     monkeypatch.setattr(module, "get_parallel", lambda: SimpleNamespace(dp_size=2, num_dp_ranks=2))
     return module
 
@@ -51,6 +34,9 @@ async def test_flush_requires_every_attention_dp_ack(control, replies):
     manager.auto_create_handle_loop = Mock()
     manager.mm_processor = SimpleNamespace(clear_preprocess_cache=Mock())
     manager.init_communicators()
+
+    assert isinstance(manager.flush_cache_communicator, communicator.FanOutCommunicator)
+
     task = asyncio.create_task(manager.flush_cache(timeout_s=0.5))
     try:
         await asyncio.wait_for(request_ready.wait(), 1)
