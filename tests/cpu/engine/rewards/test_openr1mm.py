@@ -220,6 +220,82 @@ def test_openr1mm_choice_final_answer(response, label, expected):
 
 
 @pytest.mark.parametrize(
+    "response,label",
+    [
+        ("A. B and C", "A"),
+        ("A: B and C", "A"),
+        ("A) B and C", "A"),
+        ("A. B, C", "A"),
+        ("A. B、C", "A"),
+        ("A. B C D", "A"),
+        ("A. ABC", "A"),
+        ("A: B, C, D", "A"),
+        ("A. B; C", "A"),
+        ("A. B/C", "A"),
+        ("A. B or C", "A"),
+        ("A. B and C?", "A"),
+        ("A. and B", "A"),
+        ("A. (B)(C)", "A"),
+        ("The answer is A. B and C", "A"),
+        ("option A. B and C", "A"),
+        ("The answer is (A) and B", "A"),
+        ("The answer is A and B, 26", "The answer is option B: 26"),
+        ("答案是AB", "A"),
+        ("答案是A、B", "A"),
+        ("答案是A和B", "A"),
+        ("答案是A项和B项", "A"),
+        ("答案是(A)(B)", "A"),
+        ("答案是（A）和（B）", "A"),
+        ("答案是A：B、C", "A"),
+        ("答案是A和B：26", "The answer is option B: 26."),
+        ("A", "A. B and C"),
+    ],
+)
+def test_openr1mm_choice_rejects_unmarked_option_lists(response, label):
+    assert _module._accuracy_reward(f"<think>r</think><answer>{response}</answer>", f"<answer>{label}</answer>") == 0.0
+
+
+@pytest.mark.parametrize(
+    "response,label,expected",
+    [
+        ("A:", "A", 1.0),
+        ("A)", "A", 1.0),
+        ("The answer is (A)", "A", 1.0),
+        ("Option (A)", "A", 1.0),
+        ("答案是A", "A", 1.0),
+        ("答案是A项", "A", 1.0),
+        ("答案：A", "A", 1.0),
+        ("正确答案是A", "A", 1.0),
+        ("答案是（A）", "A", 1.0),
+        ("答案是B：26", "The answer is option B: 26.", 1.0),
+        ("答案是B: 26", "26", 1.0),
+        ("A", "答案是A", 1.0),
+        ("A. Vitamin B and C", "A", 1.0),
+        ("A. B and C are equal", "A", 1.0),
+        ("D. Both A and B", "D", 1.0),
+        ("A. DNA", "A", 1.0),
+        ("A. BCE", "A", 1.0),
+        ("A. I and II", "A", 1.0),
+        ("A. AB", "A", 1.0),
+        ("A. B", "A", 1.0),
+        ("A. X + Y", "A", 1.0),
+        ("A. B and C", "A. B and C", 1.0),
+        ("答案是A：26", "The answer is option B: 26.", 0.0),
+        ("答案是B：99", "The answer is option B: 26.", 0.0),
+        ("((A))", "A", 0.0),
+        ("(A))", "A", 0.0),
+        ("A:B", "A", 0.0),
+        ("答案是A。因为这是对的", "A", 0.0),
+    ],
+)
+def test_openr1mm_choice_single_option_forms_and_payload_boundaries(response, label, expected):
+    assert (
+        _module._accuracy_reward(f"<think>r</think><answer>{response}</answer>", f"<answer>{label}</answer>")
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
     "response,expected",
     [
         ("<think>line one\nline two</think>\n\n<answer>\nB\n</answer><|im_end|>", 1.0),
