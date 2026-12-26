@@ -34,6 +34,7 @@ from relax.engine.rewards.dapo_genrm import (
     MAX_ANSWER_LEN,
     _extract_answer,
     _format_messages,
+    parse_judgement,
 )
 from relax.utils.logging_utils import get_logger
 from relax.utils.utils import get_serve_url
@@ -73,13 +74,8 @@ async def _score_one(client, url, question, ground_truth, predict_str):
     except Exception as e:
         logger.error(f"GenRM judge call failed, degrading to 0: {e}")
         return 0.0
-    prediction = judge_response.strip()
-    if "Judgement:" in prediction:
-        prediction = prediction.split("Judgement:")[-1].strip()
-    head = prediction[:16]
-    if "1" in head:
-        return 1.0
-    return 0.0
+    score, _, _ = parse_judgement(judge_response)
+    return score
 
 
 async def _score_all(samples):

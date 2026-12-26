@@ -62,6 +62,78 @@ Judgement:"""
 MAX_ANSWER_LEN = 500
 
 _ANSWER_LINE_RE = re.compile(r"Answer\s*:\s*(.+?)(?:\n|$)", re.IGNORECASE)
+_FEW_SHOT_CONTINUATION_RE = re.compile(r"(?:^|\n)\s*\[Question\]\s*:", re.IGNORECASE)
+_JUDGEMENT_LABEL_RE = re.compile(
+    r"(?:\*{1,2}\bJudg(?:e)?ment(?:\s*:\*{1,2}|\*{1,2}\s*:|\s*:)|\bJudg(?:e)?ment\s*:)\s*",
+    re.IGNORECASE,
+)
+_WRAPPED_BINARY_TOKEN = r"(?:\\boxed\{([01])\}|\*\*([01])\*\*|\*([01])\*|`([01])`|([01]))"
+_STANDALONE_LINE_VERDICT_RE = re.compile(rf"^{_WRAPPED_BINARY_TOKEN}(?:/1)?(?:\.(?!\d))?(?:<[|｜/][^>\n]*>)?\s*$")
+_LEADING_VERDICT_RE = re.compile(
+    rf"^{_WRAPPED_BINARY_TOKEN}"
+    r"(?:"
+    r"(?=$|[.,:;!?](?!\d)|<(?=[|｜/])|\*{1,2}(?=$|\s|[.,:;!?](?!\d)))"
+    r"|(?=/1(?=$|\s|[.,:;!?](?!\d)|<(?=[|｜/])))"
+    r"|(?=\n|[^\S\n]+(?!(?:!=|==|[=<>+\-*^]|/(?!1(?=$|\s|[.,:;!?](?!\d)|<(?=[|｜/]))))))"
+    r")"
+)
+
+
+def _extract_verdict_group(match: re.Match[str] | None) -> str | None:
+    if match is None:
+        return None
+    return next(group for group in match.groups() if group is not None)
+
+
+def parse_judgement(judge_response: str) -> tuple[float, int, str]:
+    """Parse a binary 0/1 judgement from a GenRM response.
+
+    Returns ``(score, acc, pred)`` where unrecognized formats degrade to
+    ``(0.0, 0, "")``.
+    """
+    if not isinstance(judge_response, str):
+        logger.warning(f"GenRM response format unrecognized: {judge_response!r}")
+        return 0.0, 0, ""
+
+    text = judge_response.strip()
+    if "</think>" in text:
+        text = text.rsplit("</think>", 1)[1].strip()
+    if "<think>" in text:
+        logger.warning(f"GenRM response format unrecognized: {judge_response!r}")
+        return 0.0, 0, ""
+
+    # Drop any hallucinated continuation of the few-shot prompt template.
+    text = _FEW_SHOT_CONTINUATION_RE.split(text, maxsplit=1)[0].strip()
+    if not text:
+        logger.warning(f"GenRM response format unrecognized: {judge_response!r}")
+        return 0.0, 0, ""
+
+    # 1. Explicit leading "Judgement:" label takes precedence over any trailing lines.
+    leading_label = _JUDGEMENT_LABEL_RE.match(text)
+    verdict = _extract_verdict_group(_LEADING_VERDICT_RE.match(text[leading_label.end() :])) if leading_label else None
+
+    # 2. Standalone first-line binary verdict (e.g. "0\n\nQuestion: ...\nJudgement: 1").
+    if verdict is None:
+        first_line = text.splitlines()[0].strip()
+        verdict = _extract_verdict_group(_STANDALONE_LINE_VERDICT_RE.match(first_line))
+
+    # 3. Reasoning prose ending with an explicit "Judgement:" label.
+    if verdict is None:
+        label_matches = list(_JUDGEMENT_LABEL_RE.finditer(text))
+        if label_matches:
+            verdict = _extract_verdict_group(_LEADING_VERDICT_RE.match(text[label_matches[-1].end() :]))
+
+    # 4. Bare leading verdict followed by short non-equation commentary (e.g. "0 (not 1)").
+    if verdict is None:
+        verdict = _extract_verdict_group(_LEADING_VERDICT_RE.match(text))
+
+    if verdict == "1":
+        return 1.0, 1, "1"
+    if verdict == "0":
+        return 0.0, 0, "0"
+
+    logger.warning(f"GenRM response format unrecognized: {text!r}")
+    return 0.0, 0, ""
 
 
 def _extract_boxed(text: str) -> str | None:
@@ -149,20 +221,7 @@ async def async_compute_score_genrm(args, sample) -> dict:
                 "format_error": "judge_transient_error",
             }
 
-        # --- Loose parse: peel off any "Judgement:" prefix, then look for
-        # 1 or 0 in the head. Judge sampling is capped short (max_new_tokens
-        # ~32), so head=first 16 chars is enough context.
-        prediction = judge_response.strip()
-        if "Judgement:" in prediction:
-            prediction = prediction.split("Judgement:")[-1].strip()
-        head = prediction[:16]
-        if "1" in head:
-            score, acc = 1.0, 1
-        elif "0" in head:
-            score, acc = 0.0, 0
-        else:
-            logger.warning(f"GenRM response format unrecognized: {prediction!r}")
-            score, acc = 0.0, 0
+        score, acc, prediction = parse_judgement(judge_response)
 
         return {
             "score": score,
