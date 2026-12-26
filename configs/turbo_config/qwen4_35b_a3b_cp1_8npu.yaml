@@ -1,0 +1,89 @@
+# Qwen4-35B-A3B full 40-layer SFT on eight FSDPTurbo ranks.
+# Relax passes the full checkpoint through --hf-checkpoint.
+model:
+  model_name_or_path: ""
+  tokenizer_name_or_path: ""
+  torch_dtype: fp32
+  num_hidden_layers: 40
+  mtp_num_layers: 0
+
+optimizer:
+  # optimizer_type: AdamW
+  optimizer_type: AdamWSwap
+  lr: 1.0e-5
+  # Turbo passes T_max and eta_min to the scheduler. Equal endpoints and no
+  # warmup give a constant learning rate with its existing scheduler interface.
+  min_lr: 1.0e-5
+  warmup_ratio: 0.0
+  lr_scheduler_type: CosineAnnealingLR
+  weight_decay: 0.01
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  adam_epsilon: 1.0e-8
+  clip_grad: 1.0
+  clip_grad_norm_type: 2.0
+
+run:
+  seed: 1234
+  max_steps: -1
+  logging_steps: 1
+
+distributed:
+  data_parallel_size: 1
+  fully_shard_parallel_size: 8
+  tensor_parallel_size: 1
+  ulysses_parallel_size: 1
+  expert_parallel_size: 8
+  expert_fully_shard_parallel_size: 1
+  expert_data_parallel_size: 1
+
+  fsdp_plan:
+    ignored_modules:
+      # The frozen PLE n-gram table stays on CPU.
+      - model.language_model.layers.1.ple.ple_embedding
+    apply_modules:
+      model.visual: {}
+      model.visual.blocks.{*}: {}
+      model.language_model.embed_tokens: {}
+      model.language_model.layers.{*}: {}
+      model.language_model.layers.{*}.linear_attn: {}
+      model.language_model: {}
+      lm_head: {}
+    hook_modules:
+      - model.language_model.layers.{*}
+    param_dtype: bf16
+    reduce_dtype: fp32
+    output_dtype: bf16
+    cast_forward_inputs: true
+    # cpu_offload: false
+    cpu_offload: false
+    pin_memory: false
+    fsdp_implementation: native
+    # num_to_forward_prefetch: 1
+    # num_to_backward_prefetch: 1
+    num_to_forward_prefetch: 0
+    num_to_backward_prefetch: 0
+
+  ep_plan:
+    apply_modules:
+      - model.language_model.layers.{*}.mlp.experts
+    apply_efsdp_modules:
+      - model.language_model.layers.{*}.mlp.experts
+    dispatcher: all2all
+    use_fused_ops: false
+
+memory:
+  recompute: true
+  recompute_plan:
+    - model.language_model.layers.{*}
+  swap_activation: false
+  swap_activation_plan:
+    apply_modules:
+      - model.language_model.layers.{*}
+  chunk_batch: false
+  # Requires the native Qwen4 Exp SFT chunked head in the Turbo runtime.
+  chunk_loss: true
+  chunk_loss_size: 1024
+
+quantization:
+  quantization_plan: null
