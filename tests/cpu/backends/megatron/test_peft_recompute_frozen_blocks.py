@@ -7,6 +7,11 @@ from typing import Any
 
 import pytest
 import torch
+from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.utils import ensure_requires_grad_for_cp_collective
+from megatron.bridge.peft import recompute
+from megatron.core.models.hybrid.hybrid_block import HybridStack
+from megatron.core.transformer.transformer_block import TransformerBlock
+from megatron.core.utils import make_viewless_tensor
 from torch.utils.checkpoint import checkpoint
 
 
@@ -15,11 +20,6 @@ pytestmark = pytest.mark.filterwarnings("ignore:None of the inputs have requires
 
 @pytest.fixture
 def recompute_case() -> SimpleNamespace:
-    from megatron.bridge.peft import recompute
-    from megatron.core.models.hybrid.hybrid_block import HybridStack
-    from megatron.core.transformer.transformer_block import TransformerBlock
-    from megatron.core.utils import make_viewless_tensor
-
     class CheckpointBlock(torch.nn.Module):
         __call__ = torch.nn.Module.__call__
 
@@ -143,13 +143,11 @@ def test_checkpointed_vision_adapter_respects_trainability_changes(recompute_cas
 
 
 def test_viewless_tensor_preserves_frozen_and_upstream_grad_states():
-    from megatron.core import utils as core_utils
-
     for requires_grad in (False, True):
         inputs = torch.ones(4, 3, requires_grad=requires_grad)
         view = inputs[:, None]
         assert view._base is not None
-        output = core_utils.make_viewless_tensor(view, requires_grad=True, keep_graph=True)
+        output = make_viewless_tensor(view, requires_grad=True, keep_graph=True)
         assert output._base is None
         assert output.requires_grad is requires_grad
         if requires_grad:
@@ -161,8 +159,6 @@ def test_viewless_tensor_preserves_frozen_and_upstream_grad_states():
 
 @pytest.mark.parametrize("empty", [False, True])
 def test_cp_output_guard_enables_local_backward_without_vision_graph(recompute_case: SimpleNamespace, empty: bool):
-    from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.utils import ensure_requires_grad_for_cp_collective
-
     case = recompute_case
     model = case.root()
     case.install(model, set())

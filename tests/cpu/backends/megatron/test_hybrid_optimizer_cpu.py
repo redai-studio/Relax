@@ -16,8 +16,10 @@ from typing import TYPE_CHECKING
 
 import pytest
 import torch
+from megatron.core.optimizer import distrib_optimizer
 from megatron.core.optimizer.cpu_offloading import hybrid_optimizer as hybrid_module
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer.optimizer import ChainedOptimizer
 
 from relax.backends.megatron.compat import (
     _patch_hdo_group_steps,
@@ -355,9 +357,6 @@ def test_dp_reshardable_cpu_adam_updates_match_after_template_step_replacement(m
 
 @pytest.mark.parametrize("unknown_owner", [False, True])
 def test_mixed_hdo_resume_drops_only_cpu_owned_group_counter_before_chained_save(monkeypatch, unknown_owner):
-    from megatron.core.optimizer import distrib_optimizer
-    from megatron.core.optimizer.optimizer import ChainedOptimizer
-
     class HDO(HybridDeviceOptimizer):
         pass
 

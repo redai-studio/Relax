@@ -7,6 +7,7 @@ import sys
 from types import ModuleType
 
 import pytest
+import torch
 
 
 def _install_fake_megatron(monkeypatch):
@@ -25,8 +26,6 @@ def _install_fake_megatron(monkeypatch):
 
 @pytest.fixture()
 def opd_utils_module(monkeypatch):
-    import torch
-
     _install_fake_megatron(monkeypatch)
     sys.modules.pop("relax.utils.opd.opd_utils", None)
     module = importlib.import_module("relax.utils.opd.opd_utils")
