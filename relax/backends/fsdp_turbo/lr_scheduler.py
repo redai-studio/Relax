@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """Learning-rate schedule state for FSDPTurbo training."""
 
-from typing import Callable
+from collections.abc import Callable
 
 import torch
 

@@ -224,7 +224,7 @@ class TestSaveHfModelFp8Branch:
         # Force the non-distributed WORLD-rank-0 branch.
         monkeypatch.setattr(model_mod.torch.distributed, "is_initialized", lambda: False)
 
-        import relax.utils.hf_export as hf_export
+        from relax.utils import hf_export
 
         reconcile_calls = []
         monkeypatch.setattr(

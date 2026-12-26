@@ -11,8 +11,9 @@ gather is a single small collective regardless of model or parallelism.
 from __future__ import annotations
 
 from array import array
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any
 
 from relax.utils.straggler.core.health import HEALTH_DISABLE
 

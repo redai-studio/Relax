@@ -93,16 +93,14 @@ class TestGuardProcessOwnership(unittest.TestCase):
 
         base = SimpleNamespace(child_main=child_main)
         spec = SimpleNamespace(loader=SimpleNamespace(exec_module=lambda module: None))
-        with mock.patch.dict(os.environ, {}, clear=True):
-            with mock.patch.object(sys, "argv", ["child.py", "--supervise", "19"]):
-                with mock.patch.object(apptainer_sandbox.os, "fork", return_value=0):
-                    with mock.patch.object(
-                        apptainer_sandbox.importlib.util, "spec_from_file_location", return_value=spec
-                    ):
-                        with mock.patch.object(
-                            apptainer_sandbox.importlib.util, "module_from_spec", return_value=base
-                        ):
-                            apptainer_sandbox.supervise()
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(sys, "argv", ["child.py", "--supervise", "19"]),
+            mock.patch.object(apptainer_sandbox.os, "fork", return_value=0),
+            mock.patch.object(apptainer_sandbox.importlib.util, "spec_from_file_location", return_value=spec),
+            mock.patch.object(apptainer_sandbox.importlib.util, "module_from_spec", return_value=base),
+        ):
+            apptainer_sandbox.supervise()
         self.assertEqual(observed["RETOOL_GUARD_FD"], "19")
         for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
             self.assertEqual(observed[name], "1")
@@ -212,19 +210,21 @@ with mock.patch.object(sandbox.importlib.util, 'spec_from_file_location', return
             opened.extend(pair)
             return pair
 
-        with tempfile.TemporaryDirectory() as folder:
-            with mock.patch.object(landlock_sandbox.os, "pipe", side_effect=pipe):
-                with mock.patch.object(landlock_sandbox.subprocess, "Popen", side_effect=OSError("start failed")):
-                    with self.assertRaisesRegex(OSError, "start failed"):
-                        landlock_sandbox.run_guarded_process(
-                            lambda fd: ["not-started"],
-                            {},
-                            {},
-                            Path(folder),
-                            timeout=1,
-                            policy="test",
-                            started=time.monotonic(),
-                        )
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            mock.patch.object(landlock_sandbox.os, "pipe", side_effect=pipe),
+            mock.patch.object(landlock_sandbox.subprocess, "Popen", side_effect=OSError("start failed")),
+            self.assertRaisesRegex(OSError, "start failed"),
+        ):
+            landlock_sandbox.run_guarded_process(
+                lambda fd: ["not-started"],
+                {},
+                {},
+                Path(folder),
+                timeout=1,
+                policy="test",
+                started=time.monotonic(),
+            )
         for fd in opened:
             with self.assertRaises(OSError) as error:
                 os.fstat(fd)
@@ -234,31 +234,35 @@ with mock.patch.object(sandbox.importlib.util, 'spec_from_file_location', return
         process = mock.Mock(pid=1234567)
         process.communicate.side_effect = RuntimeError("transport failure")
         process.poll.return_value = None
-        with tempfile.TemporaryDirectory() as folder:
-            with mock.patch.object(landlock_sandbox.subprocess, "Popen", return_value=process):
-                with mock.patch.object(landlock_sandbox.os, "killpg") as kill:
-                    with self.assertRaisesRegex(RuntimeError, "transport failure"):
-                        landlock_sandbox.run_guarded_process(
-                            lambda fd: ["not-started"],
-                            {},
-                            {},
-                            Path(folder),
-                            timeout=1,
-                            policy="test",
-                            started=time.monotonic(),
-                        )
-                    kill.assert_called_once_with(process.pid, signal.SIGKILL)
-                    process.wait.assert_called_once()
-                    process.stdin.close.assert_called_once()
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            mock.patch.object(landlock_sandbox.subprocess, "Popen", return_value=process),
+            mock.patch.object(landlock_sandbox.os, "killpg") as kill,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "transport failure"):
+                landlock_sandbox.run_guarded_process(
+                    lambda fd: ["not-started"],
+                    {},
+                    {},
+                    Path(folder),
+                    timeout=1,
+                    policy="test",
+                    started=time.monotonic(),
+                )
+            kill.assert_called_once_with(process.pid, signal.SIGKILL)
+            process.wait.assert_called_once()
+            process.stdin.close.assert_called_once()
 
 
 class TestSandboxHTTPTransport(unittest.TestCase):
     def test_queue_deadline_is_not_the_execution_budget_and_never_retries(self):
         opener = mock.Mock()
         opener.open.side_effect = TimeoutError("new fixture timeout")
-        with mock.patch.object(sandbox.urllib.request, "build_opener", return_value=opener):
-            with self.assertRaisesRegex(RuntimeError, "completion is unknown.*not retried") as error:
-                sandbox.SandboxClient("http://sandbox.invalid/run_code")._request("print(29 * 31)")
+        with (
+            mock.patch.object(sandbox.urllib.request, "build_opener", return_value=opener),
+            self.assertRaisesRegex(RuntimeError, "completion is unknown.*not retried") as error,
+        ):
+            sandbox.SandboxClient("http://sandbox.invalid/run_code")._request("print(29 * 31)")
         self.assertIsInstance(error.exception.__cause__, TimeoutError)
         opener.open.assert_called_once()
         request = opener.open.call_args.args[0]

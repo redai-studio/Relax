@@ -176,7 +176,6 @@ def _capture_stdout(fn, *args):
     ``version_audit.main`` prints its report to stdout; asserting on that
     output exercises the CLI contract instead of internals.
     """
-
     import contextlib
     import io
 

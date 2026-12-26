@@ -503,7 +503,7 @@ def _cached_gloo_worker(rank: int, rendezvous: str) -> None:
     """Exercise real PP->EP collectives locally, without Ray or CUDA."""
     from datetime import timedelta
 
-    import torch.distributed as distributed
+    from torch import distributed
 
     distributed.init_process_group(
         "gloo", init_method=rendezvous, rank=rank, world_size=4, timeout=timedelta(seconds=60)
@@ -570,7 +570,7 @@ def _cached_gloo_worker(rank: int, rendezvous: str) -> None:
 
 
 def test_cached_broadcast_pp_ep_values_and_collective_invalidation(tmp_path):
-    import torch.multiprocessing as multiprocessing
+    from torch import multiprocessing
 
     multiprocessing.start_processes(
         _cached_gloo_worker,

@@ -33,7 +33,7 @@ import os
 import typing
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Any, Tuple, Type
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -240,7 +240,7 @@ try:
 
     class FwdMainLoop:
         def __init__(self, vocab_per_split: int):
-            self.acc_dtype: Type[cutlass.Numeric] = cutlass.Float32
+            self.acc_dtype: type[cutlass.Numeric] = cutlass.Float32
             self.use_2cta_instrs = False
             # This is the shape covered by tiledMMA, not just single MMA instruction
             self.mma_tiler = (128, 256, 1)
@@ -312,7 +312,7 @@ try:
             a_smem_layout_staged: cute.ComposedLayout,
             b_smem_layout_staged: cute.ComposedLayout,
             cluster_layout_vmnk: cute.Layout,
-            problem_mnk: Tuple[int, int, int],
+            problem_mnk: tuple[int, int, int],
             ignore_index: cutlass.Int64,
             rank: cutlass.Int32,
         ):
@@ -628,11 +628,11 @@ try:
 
         @staticmethod
         def _compute_grid(
-            problem_mnk: Tuple[int, int, int],
-            cluster_shape_mn: Tuple[int, int],
-            cta_tiler: Tuple[int, int, int],
+            problem_mnk: tuple[int, int, int],
+            cluster_shape_mn: tuple[int, int],
+            cta_tiler: tuple[int, int, int],
             num_splits: int,
-        ) -> Tuple[int, int, int]:
+        ) -> tuple[int, int, int]:
 
             cluster_shape = (*cluster_shape_mn, 1)
 
@@ -652,8 +652,8 @@ try:
             rank: cutlass.Int32,
             stream: cuda.CUstream,
         ) -> None:
-            a_dtype: Type[cutlass.Numeric] = hidden.element_type
-            b_dtype: Type[cutlass.Numeric] = weight.element_type
+            a_dtype: type[cutlass.Numeric] = hidden.element_type
+            b_dtype: type[cutlass.Numeric] = weight.element_type
 
             if cutlass.const_expr(hidden.element_type != weight.element_type):
                 raise RuntimeError(f"data type don't match: {hidden.element_type} v.s. {weight.element_type}")
@@ -804,10 +804,10 @@ try:
 
         def _compute_grid(
             self,
-            problem_mnk: Tuple[int, int, int],
-            cluster_shape_mn: Tuple[int, int],
-            cta_tiler: Tuple[int, int, int],
-        ) -> Tuple[int, int, int]:
+            problem_mnk: tuple[int, int, int],
+            cluster_shape_mn: tuple[int, int],
+            cta_tiler: tuple[int, int, int],
+        ) -> tuple[int, int, int]:
             cluster_shape_mnk = (*cluster_shape_mn, 1)
 
             grid = cute.round_up(
@@ -863,7 +863,7 @@ try:
             a_smem_layout_staged: cute.ComposedLayout,
             b_smem_layout_staged: cute.ComposedLayout,
             cluster_layout_vmnk: cute.Layout,
-            problem_mnk: Tuple[int, int, int],
+            problem_mnk: tuple[int, int, int],
             rank: cutlass.Int32,
         ) -> None:
             warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
@@ -1202,8 +1202,8 @@ try:
             rank: cutlass.Int32,
             stream: cuda.CUstream,
         ) -> None:
-            a_dtype: Type[cutlass.Numeric] = hidden.element_type
-            b_dtype: Type[cutlass.Numeric] = weight.element_type
+            a_dtype: type[cutlass.Numeric] = hidden.element_type
+            b_dtype: type[cutlass.Numeric] = weight.element_type
 
             if cutlass.const_expr(hidden.element_type != weight.element_type):
                 raise RuntimeError(f"data type don't match: {hidden.element_type} v.s. {weight.element_type}")
