@@ -4011,7 +4011,7 @@ class AgenticSessionShard:
                 session.session_id,
             )
             return None
-        except Exception as error:  # noqa: BLE001 - observability must not fail finalization
+        except Exception as error:
             logger.warning(
                 "agentic_obs: completion weight version unavailable for session_id=%s: %s: %s",
                 session.session_id,

@@ -459,7 +459,7 @@ class ShardDeltaExporter:
         current_sigs, rejected_sigs = set(sig), set()
 
         def _fallback(reason: str) -> tuple[bool, str]:
-            keep = lambda ep: ep.signature in current_sigs and ep.signature not in rejected_sigs  # noqa: E731
+            keep = lambda ep: ep.signature in current_sigs and ep.signature not in rejected_sigs
             self._endpoints = tuple(ep for ep in self._endpoints if keep(ep))
             self._observed_endpoints = tuple(ep for ep in self._observed_endpoints if keep(ep))
             return False, reason
