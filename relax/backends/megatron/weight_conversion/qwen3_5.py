@@ -64,13 +64,18 @@ def gdn_hf_to_mca(config, weights):
 
 
 def gdn_mca_to_hf(config, weight):
-    """
+    """Convert GDN weights from Megatron to Hugging Face format.
+
     Args:
-        args: 包含 hf_checkpoint 路径的参数
-        weight: hf_to_mca 输出的拼接张量，shape=(qk_dim*2 + v_dim + v_dim + num_v_heads*2, hidden_size)
+        config: Model configuration specifying the number of key and value
+            heads, their respective head dimensions, and the hidden size
+            for linear attention.
+        weight: Concatenated weight tensor produced by ``gdn_hf_to_mca``,
+            with shape (2 * qk_dim + 2 * v_dim + 2 * num_v_heads, hidden_size).
 
     Returns:
-        (qkv_weight, z_weight, b_weight, a_weight)：与 hf_to_mca 输入等价的四元组
+        A tuple of (qkv_weight, z_weight, b_weight, a_weight) corresponding
+        to the original inputs of ``gdn_hf_to_mca``.
     """
     qk_head_dim = config.linear_key_head_dim
     v_head_dim = config.linear_value_head_dim
@@ -84,10 +89,11 @@ def gdn_mca_to_hf(config, weight):
         [qk_dim, qk_dim, v_dim, v_dim, num_v_heads, num_v_heads],
         dim=0,
     )
-    qkv_weight = torch.cat([q, k, v], dim=0)  # (qk_dim*2 + v_dim, hidden_size)
-    z_weight = z.reshape(v_dim, hidden_size)  # 还原 z_weight 原始 shape
-    b_weight = b.reshape(num_v_heads, hidden_size)  # 还原 b_weight 原始 shape
-    a_weight = a.reshape(num_v_heads, hidden_size)  # 还原 a_weight 原始 shape
+    qkv_weight = torch.cat([q, k, v], dim=0)  # (2 * qk_dim + v_dim, hidden_size)
+    # Restore the original shapes of the projection weights.
+    z_weight = z.reshape(v_dim, hidden_size)
+    b_weight = b.reshape(num_v_heads, hidden_size)
+    a_weight = a.reshape(num_v_heads, hidden_size)
     return qkv_weight, z_weight, b_weight, a_weight
 
 

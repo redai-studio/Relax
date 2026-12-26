@@ -806,10 +806,23 @@ class SGLangEngine(RayActor):
         """Initialize the SGLang engine.
 
         Args:
+            dist_init_addr: Host and port used for distributed rendezvous across engine nodes.
+            port: HTTP port for the engine server.
+            nccl_port: Port for initializing the engine's NCCL process group.
+            host: Server bind address. Defaults to the local host IP.
+            disaggregation_bootstrap_port: Bootstrap port required by prefill workers for KV cache transfer.
+            router_ip: Override for the configured SGLang router address.
+            router_port: Override for the configured SGLang router port.
+            init_external_kwargs: A nonempty mapping selects an external engine and supplies
+                keyword arguments to ``_init_external``.
+            skip_dcs_registration: Skip registration with the distributed checkpoint coordinator
+                when the engine receives weights directly from a seed engine.
             skip_router_registration: If True, do not register to router during init.
                 This is used during scale-out to ensure the engine receives weights
                 before accepting requests. The caller must call register_to_router()
                 after weight sync completes.
+            require_router_registration: Require the router to confirm worker readiness
+                when node rank zero registers the engine.
         """
         self.router_ip = router_ip if router_ip is not None else self.args.sglang_router_ip
         self.router_port = router_port if router_port is not None else self.args.sglang_router_port
