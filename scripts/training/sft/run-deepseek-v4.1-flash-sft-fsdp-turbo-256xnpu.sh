@@ -181,13 +181,14 @@ if os.environ.get("FSDPTURBO_ADMIN_KEY_FILE"):
 env["PYTHONPATH"] = os.pathsep.join(filter(None, paths))
 env["RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES"] = "1"
 env["RAY_OVERRIDE_JOB_RUNTIME_ENV"] = "1"
+# Only a runtime built by ray-job.sh needs the pre-launch overrides restored.
+worker_overrides = custom_env if "_V41_RUNTIME_ENV_JSON" in os.environ else env
 for key in (
     "GLOO_SOCKET_IFNAME", "HCCL_SOCKET_IFNAME", "TP_SOCKET_IFNAME", "HCCL_NPU_SOCKET_PORT_RANGE",
     "HCCL_CONNECT_TIMEOUT", "HCCL_EXEC_TIMEOUT", "PYTORCH_NPU_ALLOC_CONF",
     "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
 ):
-    # Prefer explicit worker overrides, then the recipe, over ray-job.sh's generic thread defaults.
-    env[key] = custom_env.get(key, os.environ[key])
+    env[key] = worker_overrides.get(key, os.environ[key])
 print(json.dumps(runtime))
 PY
 )
