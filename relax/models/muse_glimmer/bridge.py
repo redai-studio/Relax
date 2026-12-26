@@ -4,16 +4,19 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models.muse_glimmer.muse_glimmer_bridge import MuseGlimmerBridge as _BaseMuseGlimmerBridge
-from transformers import PretrainedConfig
 
 from .config import MuseGlimmerModelConfig, MuseGlimmerVisionConfig
 from .model import MuseGlimmerModel
 from .provider import MuseGlimmerModelProvider
+
+
+if TYPE_CHECKING:
+    from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
+    from transformers import PretrainedConfig
 
 
 @MegatronModelBridge.register_bridge(
