@@ -1207,6 +1207,12 @@ def _run_native_post_load_refresh(model: torch.nn.Module) -> None:
     lang = getattr(model, "language_model", model)
     if getattr(lang, "_relax_defer_post_load", False):
         return
+    # A V4.1 online bucket already refreshes sinks and mHC and finalizes Engram.
+    # An empty full load would report every directly updated weight as missing.
+    load_bucket = getattr(model, "load_npu_weight_bucket", None)
+    if callable(load_bucket) and getattr(getattr(model, "config", None), "model_type", None) == "deepseek_v41":
+        load_bucket([])
+        return
     post_load = getattr(model, "post_load_weights", None)
     has_post_load = callable(post_load)
     if has_post_load:

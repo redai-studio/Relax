@@ -185,6 +185,7 @@ export HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-900}"
 export HCCL_EXEC_TIMEOUT="${HCCL_EXEC_TIMEOUT:-900}"
 test -r "$HF_CHECKPOINT/model.safetensors.index.json" || { echo "Missing checkpoint index" >&2; exit 1; }
 test -r "$FSDP_TURBO_ROOT/fsdp_turbo/__init__.py" || { echo "Missing FSDPTurbo checkout" >&2; exit 1; }
+FSDP_TURBO_ROOT="$(cd -- "$FSDP_TURBO_ROOT" && pwd)"
 for split in train eval; do
     test -s "$DATA_DIR/$split.parquet" || { echo "Missing $split.parquet" >&2; exit 1; }
 done
@@ -236,9 +237,16 @@ paths = [
 ]
 env.update(custom_env)
 env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(p for part in paths for p in part.split(os.pathsep) if p))
-torch_lib = os.path.join(sysconfig.get_path("platlib"), "torch", "lib")
-lib_paths = env.get("LD_LIBRARY_PATH", os.getenv("LD_LIBRARY_PATH", "")).split(os.pathsep)
-env["LD_LIBRARY_PATH"] = os.pathsep.join(dict.fromkeys(filter(None, [*lib_paths, torch_lib])))
+# ray-job.sh synthesizes CUDA library paths even when the submitter has none.
+# In that case inherit the CANN library path already set on each Ray worker.
+ray_launcher = os.environ["RELAX_ENTRYPOINT_MODE"] == "ray-job" and "RELAX_REAL_RAY" in os.environ
+worker_overrides = custom_env if ray_launcher or "_V41_RUNTIME_ENV_JSON" in os.environ else env
+lib_path = worker_overrides.get("LD_LIBRARY_PATH", os.getenv("LD_LIBRARY_PATH"))
+if lib_path:
+    torch_lib = os.path.join(sysconfig.get_path("platlib"), "torch", "lib")
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(dict.fromkeys(filter(None, [*lib_path.split(os.pathsep), torch_lib])))
+else:
+    env.pop("LD_LIBRARY_PATH", None)
 env["RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES"] = "1"
 env["RAY_OVERRIDE_JOB_RUNTIME_ENV"] = "1"
 # Propagate recipe settings through detached Serve replicas.
