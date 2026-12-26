@@ -1,7 +1,7 @@
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
 ARG NO_PROXY
-ARG BASE_IMAGE=quay.io/ascend/cann:9.2.0-a3-ubuntu22.04-py3.12
+ARG BASE_IMAGE=quay.io/ascend/cann:9.3.0-beta.2-a3-ubuntu22.04-py3.12@sha256:5526863fbdb93d697b6d49df847f25c3c84094f8d9ff518fc392e47635aae80e
 FROM ${BASE_IMAGE} AS base
 
 ARG HTTP_PROXY
@@ -41,7 +41,7 @@ RUN ARCH=$(uname -m) && \
     export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/${ARCH}-linux/devlib/linux/${ARCH}:${LD_LIBRARY_PATH}" && \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh && \
-    source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh
+    source /usr/local/Ascend/cann/share/info/ascendnpu-ir/bin/set_env.sh
 ARG PIP_INDEX_URL="https://pypi.org/simple"
 RUN pip config set global.index-url ${PIP_INDEX_URL} && \
     git config --global http.postBuffer 2147483648 && \
@@ -97,7 +97,7 @@ COPY docker/npu_patch/fsdp_turbo/mindspeed.patch /root/Relax/docker/npu_patch/
 RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh && \
-    source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh && \
+    source /usr/local/Ascend/cann/share/info/ascendnpu-ir/bin/set_env.sh && \
     cd /root/MindSpeed && git checkout e4772499 && \
     git apply --check /root/Relax/docker/npu_patch/mindspeed.patch && \
     git apply /root/Relax/docker/npu_patch/mindspeed.patch && \
@@ -246,16 +246,6 @@ RUN python -m pip install --no-cache-dir --no-deps \
         grpcio-health-checking==1.76.0 \
         grpcio-reflection==1.76.0
 
-COPY docker/npu_patch/fsdp_turbo/fsdpturbo.patch /root/Relax/docker/npu_patch/fsdp_turbo/
-
-# Patch base: 9d92ebbf973b7145d3e35477c5da24b1c4ffd43d.
-RUN git clone https://gitcode.com/Ascend/FSDPTurbo.git /root/FSDPTurbo && \
-    cd /root/FSDPTurbo && \
-    git checkout 9d92ebbf973b7145d3e35477c5da24b1c4ffd43d && \
-    git apply --check /root/Relax/docker/npu_patch/fsdp_turbo/fsdpturbo.patch && \
-    git apply /root/Relax/docker/npu_patch/fsdp_turbo/fsdpturbo.patch && \
-    pip install -e . --no-deps --no-build-isolation
-
 RUN python -m pip install --no-cache-dir --no-deps \
         --index-url https://download.pytorch.org/whl/cpu \
         torch==2.13.0+cpu torchvision==0.28.0+cpu torchaudio==2.11.0+cpu && \
@@ -285,6 +275,15 @@ RUN --mount=type=bind,from=router_builder,source=/opt/router-wheels,target=/tmp/
 RUN pip cache purge && \
     rm -rf /tmp/*
 
+ARG FSDPTURBO_COMMIT=64a857956aec27cb1d52e2316b2bfbe2a3ff086f
+RUN git clone https://gitcode.com/Ascend/FSDPTurbo.git /root/FSDPTurbo && \
+    git -C /root/FSDPTurbo checkout --detach "${FSDPTURBO_COMMIT}"
+RUN --mount=type=bind,source=docker/npu_patch/fsdp_turbo/fsdpturbo.patch,target=/tmp/fsdpturbo.patch \
+    cd /root/FSDPTurbo && \
+    git apply --check /tmp/fsdpturbo.patch && \
+    git apply /tmp/fsdpturbo.patch && \
+    python3 -m pip install -e . --no-deps --no-build-isolation
+
 # fsdp_turbo runs read the SGLang admin key from this file and start engines
 # with it. SGLang answers its weight-update and generation-control routes
 # with 403 unless the engine has an admin key. Generate the key once and place
@@ -293,5 +292,5 @@ RUN pip cache purge && \
 #   (umask 077; python3 -c 'import secrets; print(secrets.token_hex(32))' > /root/.sglang_admin_key)
 ENV FSDPTURBO_ADMIN_KEY_FILE=/root/.sglang_admin_key
 
-ENTRYPOINT ["/bin/bash", "-c", "set -e; source /usr/local/Ascend/ascend-toolkit/set_env.sh; source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh; source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=${ATB_CXX_ABI:-1}; source \"$(command -v hyper_multicore_set_env.bash)\"; source /opt/fused-ops/env.sh; exec \"$@\"", "--"]
+ENTRYPOINT ["/bin/bash", "-c", "set -e; source /usr/local/Ascend/ascend-toolkit/set_env.sh; source /usr/local/Ascend/cann/share/info/ascendnpu-ir/bin/set_env.sh; source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=${ATB_CXX_ABI:-1}; source \"$(command -v hyper_multicore_set_env.bash)\"; source /opt/fused-ops/env.sh; exec \"$@\"", "--"]
 CMD ["/bin/bash"]

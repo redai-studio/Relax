@@ -46,7 +46,7 @@ setup_910c_env
 
 export MINDSPEED_BRIDGE_GDN_BACKEND=ascendc
 export RELAX_ROLLOUT_EXTRA_ENV_VARS=SGLANG_MEMORY_SAVER_CUDA_GRAPH=false
-export ASCEND_CUSTOM_OPP_PATH="/usr/local/python3.12.15/lib/python3.12/site-packages/fla_npu/opp/vendors/fla_npu_transformer${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
+enable_910c_fla_ops
 export HCCL_HOST_SOCKET_PORT_RANGE=63000-63050
 export HCCL_NPU_SOCKET_PORT_RANGE=64000-64050
 export HYDRA_FULL_ERROR=1

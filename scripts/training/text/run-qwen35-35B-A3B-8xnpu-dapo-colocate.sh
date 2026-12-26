@@ -233,10 +233,7 @@ fi
 if [[ -z ${RELAX_ENTRYPOINT_MODE:-} ]]; then
    setup_910c_env
 fi
-fla_vendor=/usr/local/python3.12.15/lib/python3.12/site-packages/fla_npu/opp/vendors/fla_npu_transformer
-if [[ -d $fla_vendor ]]; then
-   export ASCEND_CUSTOM_OPP_PATH="$fla_vendor${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
-fi
+enable_910c_fla_ops
 # Ray owns the allocation. Preserve explicit RUNTIME_ENV_JSON overrides over recipe defaults.
 RUNTIME_ENV_JSON=$(merge_910c_recipe_runtime_env 0 "${RECIPE_ENV_DEFAULTS[@]}")
 source "$RELAX/scripts/entrypoint/ray-status.sh"
