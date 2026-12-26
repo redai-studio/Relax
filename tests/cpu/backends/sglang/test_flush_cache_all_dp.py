@@ -17,7 +17,7 @@ async def test_flush_requires_every_attention_dp_ack(monkeypatch, replies):
     monkeypatch.setattr(
         tokenizer_control_mixin,
         "get_parallel",
-        lambda: SimpleNamespace(dp_size=2, num_dp_ranks=2)，
+        lambda: SimpleNamespace(dp_size=2, num_dp_ranks=2),
     )
     manager = tokenizer_control_mixin.TokenizerControlMixin()
     request_ready, requests = asyncio.Event(), []
