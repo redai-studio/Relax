@@ -1,47 +1,37 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """Exercise production control flow without a Ray cluster or GPU workers."""
 
-import ast
 import asyncio
 import logging
-import os
 import threading
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Optional
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from relax.components.background_loop import BackgroundLoopRunner
 from relax.components.recovery import RecoveryGate
-from relax.engine.rewards.async_eval import EvalJudgeError
-from relax.engine.rollout.base_types import DatasetStateMismatchError
+from relax.core import controller as controller_mod
+from relax.core import registry as registry_mod
+from relax.distributed.replay_manager import ReplayConfig, ReplayManager
+from relax.entrypoints import train as train_mod
 
 
-ROOT = Path(__file__).resolve().parents[3]
+_TRAIN_GLOBAL_STATE = (
+    "_ctrl",
+    "_shutdown_done",
+    "_training_completed",
+    "_kernel_cache_heartbeat",
+    "_fault_runtime",
+    "_run_recorder",
+    "_unhandled_exit_code",
+)
 
 
-def restart_required_type():
-    tree = ast.parse((ROOT / "relax/core/controller.py").read_text())
-    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "GlobalRestartRequired")
-    namespace = {"Any": object}
-    exec(compile(ast.Module(body=[cls], type_ignores=[]), "controller.py", "exec"), namespace)
-    return namespace["GlobalRestartRequired"]
-
-
-GlobalRestartRequired = restart_required_type()
-
-
-def load_methods(path, class_name, names, namespace):
-    tree = ast.parse((ROOT / path).read_text())
-    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == class_name)
-    methods = [n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in names]
-    for method in methods:
-        method.decorator_list = []
-    module = ast.Module(body=methods, type_ignores=[])
-    exec(compile(module, str(ROOT / path), "exec"), namespace)
-    return type(class_name, (), {name: namespace[name] for name in names})
+@pytest.fixture(autouse=True)
+def _isolate_train_globals(monkeypatch):
+    for attr in _TRAIN_GLOBAL_STATE:
+        monkeypatch.setattr(train_mod, attr, getattr(train_mod, attr))
 
 
 def actor_fixture(monkeypatch, health=True, fail=True, report_fail=False):
@@ -183,26 +173,9 @@ async def test_advantages_reports_worker_failure_before_recovery(monkeypatch, fa
         worker.data_system_client = None
 
 
-def controller_fixture():
-    from relax.utils.fault_events.recovery import GlobalStartup
-
-    ns = dict(
-        logger=logging.getLogger(__name__),
-        run=asyncio.run,
-        asyncio=asyncio,
-        Optional=Optional,
-        ROLES=SimpleNamespace(rollout="rollout"),
-        Any=Any,
-        threading=threading,
-        GlobalRestartRequired=GlobalRestartRequired,
-        DatasetStateMismatchError=DatasetStateMismatchError,
-        EvalJudgeError=EvalJudgeError,
-        GlobalStartup=GlobalStartup,
-    )
-    cls = load_methods(
-        "relax/core/controller.py", "Controller", {"restart_serve", "training_loop", "_consume_restart_cycle"}, ns
-    )
-    ctrl = cls()
+def controller_fixture(monkeypatch):
+    monkeypatch.setattr(controller_mod, "run", asyncio.run)
+    ctrl = object.__new__(controller_mod.Controller)
     ctrl._fault_events = None
     ctrl._fault_recovery = None
     ctrl._fault_rebuild_ready = None
@@ -226,12 +199,12 @@ def controller_fixture():
     ctrl._cleanup_s3_model_weights_after_init = Mock()
     ctrl._cancel_pending_tasks = Mock()
     ctrl._report_error_to_metrics_service = Mock()
-    return ctrl
+    return controller_mod, ctrl
 
 
 @pytest.mark.parametrize("failure", [False, True])
-def test_restart_publishes_state_and_signals_on_every_exit(failure):
-    ctrl = controller_fixture()
+def test_restart_publishes_state_and_signals_on_every_exit(monkeypatch, failure):
+    _, ctrl = controller_fixture(monkeypatch)
     error = ValueError("checkpoint or teardown failed")
     event = ctrl._restart_done_event
 
@@ -252,8 +225,10 @@ def test_restart_publishes_state_and_signals_on_every_exit(failure):
 
 @pytest.mark.parametrize("recovery_fails", [False, True])
 @pytest.mark.parametrize("old_returns", [False, True])
-def test_controller_retries_recovery_but_never_reports_failed_recovery_as_success(recovery_fails, old_returns):
-    ctrl = controller_fixture()
+def test_controller_retries_recovery_but_never_reports_failed_recovery_as_success(
+    monkeypatch, recovery_fails, old_returns
+):
+    _, ctrl = controller_fixture(monkeypatch)
     calls = []
     error = ValueError("reinitialization failed")
 
@@ -283,8 +258,8 @@ def test_controller_retries_recovery_but_never_reports_failed_recovery_as_succes
         assert not ctrl._restart_done_event.is_set()
 
 
-def test_controller_unhandled_service_failure_propagates():
-    ctrl = controller_fixture()
+def test_controller_unhandled_service_failure_propagates(monkeypatch):
+    _, ctrl = controller_fixture(monkeypatch)
 
     async def service_run():
         raise ValueError("worker failed")
@@ -295,8 +270,8 @@ def test_controller_unhandled_service_failure_propagates():
     ctrl._report_error_to_metrics_service.assert_called_once()
 
 
-def test_next_recovery_waits_until_previous_error_is_consumed():
-    ctrl = controller_fixture()
+def test_next_recovery_waits_until_previous_error_is_consumed(monkeypatch):
+    _, ctrl = controller_fixture(monkeypatch)
     error = ValueError("first recovery failed")
     ctrl._restart_serve = Mock(side_effect=error)
     ctrl.restart_serve("actor")
@@ -314,8 +289,8 @@ def test_next_recovery_waits_until_previous_error_is_consumed():
     assert ctrl._restart_error is None
 
 
-def test_successful_recovery_allows_later_independent_recovery():
-    ctrl = controller_fixture()
+def test_successful_recovery_allows_later_independent_recovery(monkeypatch):
+    _, ctrl = controller_fixture(monkeypatch)
     ctrl._restart_serve = Mock()
     calls = []
 
@@ -332,118 +307,92 @@ def test_successful_recovery_allows_later_independent_recovery():
     assert len(calls) == 4
 
 
-def test_reinitialization_preserves_recovery_synchronization():
-    tree = ast.parse((ROOT / "relax/core/controller.py").read_text())
-    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Controller")
-    init = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
-    blocks = [
-        n
-        for n in init.body
-        if isinstance(n, ast.If)
-        and any(
-            isinstance(c, ast.Constant)
-            and c.value
-            in {
-                "_restart_done_event",
-                "_restart_lock",
-                "_restart_consumed_event",
-                "_restart_error",
-                "_restarting",
-                "_restart_mode",
-            }
-            for c in ast.walk(n.test)
-        )
-    ]
-    code = compile(ast.Module(body=blocks, type_ignores=[]), "controller.py", "exec")
-    ctrl = SimpleNamespace()
-    scope = {"self": ctrl, "threading": threading}
-    exec(code, scope)
-    event, lock = ctrl._restart_done_event, ctrl._restart_lock
+def test_reinitialization_preserves_recovery_synchronization(monkeypatch):
+    isolated_replay = ReplayManager(config=ReplayConfig())
+    monkeypatch.setattr("relax.distributed.replay_manager.replay_data_manager", isolated_replay)
+    if hasattr(controller_mod, "replay_data_manager"):
+        monkeypatch.setattr(controller_mod, "replay_data_manager", isolated_replay)
+    health = Mock()
+    monkeypatch.setattr(controller_mod, "HealthManager", Mock(return_value=health))
+    monkeypatch.setattr(controller_mod, "require_control_plane_resource", Mock())
+    monkeypatch.setattr(controller_mod, "with_control_plane_affinity", lambda config, options: options)
+    monkeypatch.setattr(controller_mod, "resolve_sft_num_rollout", Mock(return_value=None))
+    monkeypatch.setattr(controller_mod, "create_dcs_deployment", Mock(return_value=(None, None)))
+    monkeypatch.setattr(controller_mod.Controller, "_initialize_data_system", Mock())
+    monkeypatch.setattr(controller_mod.Controller, "register_all_serve", Mock())
+    config = SimpleNamespace(
+        use_health_check=True,
+        use_agentic_rollout=False,
+        debug_train_only=False,
+        megatron_to_hf_mode="raw",
+    )
+    ctrl = controller_mod.Controller(config)
+    event, lock, consumed = ctrl._restart_done_event, ctrl._restart_lock, ctrl._restart_consumed_event
     ctrl._restarting = True
     error = RuntimeError("saved error")
     ctrl._restart_error = error
-    exec(code, scope)
+    ctrl.__init__(config)
     assert ctrl._restart_done_event is event
     assert ctrl._restart_lock is lock
+    assert ctrl._restart_consumed_event is consumed
     assert ctrl._restarting
     assert ctrl._restart_error is error
 
 
 @pytest.mark.parametrize("fails,expected", [(False, 0), (True, 1)])
-def test_entrypoint_exits_nonzero_for_training_failure(fails, expected):
-    tree = ast.parse((ROOT / "relax/entrypoints/train.py").read_text())
-    main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
-    start = next(
-        i
-        for i, n in enumerate(main.body)
-        if isinstance(n, ast.Try)
-        and any(isinstance(c, ast.Attribute) and c.attr == "training_loop" for c in ast.walk(n))
-    )
-    code = compile(ast.Module(body=main.body[start:], type_ignores=[]), "train.py", "exec")
+def test_entrypoint_exits_nonzero_for_training_failure(monkeypatch, fails, expected):
+    monkeypatch.delenv("RELAX_KERNEL_CACHE_DIR", raising=False)
 
     def shutdown(*, exit_code):
         raise SystemExit(exit_code)
 
-    class Controller:
-        def __init__(self, *args):
+    class FakeController:
+        def __init__(self, *args, **kwargs):
             pass
 
         def training_loop(self):
             if fails:
                 raise ValueError("failed")
 
-    scope = {
-        "Controller": Controller,
-        "configure_training_replay": Mock(),
-        "os": SimpleNamespace(path=os.path, environ={}),
-        "cur_file_dir": str(ROOT),
-        "yaml": SimpleNamespace(safe_load=lambda file: {}),
-        "args": SimpleNamespace(fault_events_enabled=False, use_health_check=False, fault_events_port=0),
-        "post_process_env": lambda args, env: env,
-        "ray": SimpleNamespace(is_initialized=lambda: True),
-        "init_tracking": Mock(),
-        "maybe_pin_baseline_to_stable": Mock(),
-        "logger": logging.getLogger(__name__),
-        "_graceful_shutdown": shutdown,
-        "_fault_runtime": None,
-        "_run_recorder": Mock(),
-    }
+    monkeypatch.setattr(train_mod, "Controller", FakeController)
+    monkeypatch.setattr(train_mod, "configure_training_replay", Mock())
+    monkeypatch.setattr(train_mod, "post_process_env", lambda args, env: env)
+    monkeypatch.setattr(train_mod, "ray", SimpleNamespace(is_initialized=lambda: True))
+    monkeypatch.setattr(train_mod, "init_tracking", Mock())
+    monkeypatch.setattr(train_mod, "maybe_pin_baseline_to_stable", Mock())
+    monkeypatch.setattr(train_mod, "signal", Mock())
+    monkeypatch.setattr(train_mod, "atexit", Mock())
+    monkeypatch.setattr(train_mod, "tracing", SimpleNamespace(initialize_run=Mock(), flush=Mock()))
+    monkeypatch.setattr(train_mod, "RunRecorder", Mock(return_value=Mock()))
+    monkeypatch.setattr(train_mod, "_graceful_shutdown", shutdown)
+
+    args = SimpleNamespace(fault_events_enabled=False, use_health_check=False, fault_events_port=0)
     with pytest.raises(SystemExit) as caught:
-        exec(code, scope)
+        train_mod.main(args)
     assert caught.value.code == expected
 
 
 @pytest.mark.parametrize("native_ref", [False, True])
-def test_cancel_uses_the_matching_ray_api(native_ref):
-    ray = SimpleNamespace(cancel=Mock(), ObjectRef=type("ObjectRef", (), {}))
-    cls = load_methods(
-        "relax/core/controller.py",
-        "Controller",
-        {"_cancel_pending_tasks"},
-        {"ray": ray, "logger": logging.getLogger(__name__)},
-    )
-    ctrl = cls()
-    ref = ray.ObjectRef() if native_ref else SimpleNamespace(cancel=Mock())
+def test_cancel_uses_the_matching_ray_api(monkeypatch, native_ref):
+    fake_ray = SimpleNamespace(cancel=Mock(), ObjectRef=type("ObjectRef", (), {}))
+    monkeypatch.setattr(controller_mod, "ray", fake_ray)
+    ctrl = object.__new__(controller_mod.Controller)
+    ref = fake_ray.ObjectRef() if native_ref else SimpleNamespace(cancel=Mock())
     ctrl._pending_task_refs = [ref]
     ctrl._pending_task_refs_lock = threading.Lock()
     ctrl._cancel_pending_tasks()
     assert ctrl._pending_task_refs == []
     if native_ref:
-        ray.cancel.assert_called_once_with(ref, force=False)
+        fake_ray.cancel.assert_called_once_with(ref, force=False)
     else:
         ref.cancel.assert_called_once_with()
-        ray.cancel.assert_not_called()
+        fake_ray.cancel.assert_not_called()
 
 
-def test_failed_recovery_cancels_a_pending_serve_response_and_unblocks_training():
-    ctrl = controller_fixture()
-    cls = load_methods(
-        "relax/core/controller.py",
-        "Controller",
-        {"_cancel_pending_tasks"},
-        {"logger": logging.getLogger(__name__), "ray": SimpleNamespace(ObjectRef=type("ObjectRef", (), {}))},
-    )
-    ctrl._cancel_pending_tasks = cls._cancel_pending_tasks.__get__(ctrl)
+def test_failed_recovery_cancels_a_pending_serve_response_and_unblocks_training(monkeypatch):
+    controller_mod, ctrl = controller_fixture(monkeypatch)
+    monkeypatch.setattr(controller_mod, "ray", SimpleNamespace(ObjectRef=type("ObjectRef", (), {})))
+    del ctrl._cancel_pending_tasks
     error = ValueError("failed before replica deletion")
     ctrl._restart_serve = Mock(side_effect=error)
 
@@ -467,17 +416,12 @@ def test_failed_recovery_cancels_a_pending_serve_response_and_unblocks_training(
 
 
 @pytest.mark.parametrize("failure", ["unknown_role", "counter"])
-def test_early_recovery_failure_signals_and_cancels(failure):
-    ctrl = controller_fixture()
-    ns = dict(
-        threading=threading,
-        logger=logging.getLogger(__name__),
-        resolve_sft_algo_key=lambda config: "sft",
-        ALGOS={"sft": {"actor": object}},
-        register_extra_roles=lambda config, algo: None,
-    )
-    cls = load_methods("relax/core/controller.py", "Controller", {"_restart_serve"}, ns)
-    ctrl._restart_serve = cls._restart_serve.__get__(ctrl)
+def test_early_recovery_failure_signals_and_cancels(monkeypatch, failure):
+    controller_mod, ctrl = controller_fixture(monkeypatch)
+    monkeypatch.setattr(controller_mod, "resolve_sft_algo_key", lambda config: "sft")
+    monkeypatch.setattr(controller_mod, "ALGOS", {"sft": {"actor": object}})
+    monkeypatch.setattr(controller_mod, "register_extra_roles", lambda config, algo: None)
+    monkeypatch.setattr(registry_mod, "resolve_algorithm", lambda config: {"actor": object})
     ctrl._health_manager.increment_restart_count = Mock(side_effect=ValueError("counter failed"))
     ctrl.restart_serve("missing" if failure == "unknown_role" else "actor")
     assert ctrl._restart_done_event.is_set()
@@ -486,8 +430,8 @@ def test_early_recovery_failure_signals_and_cancels(failure):
     ctrl._cancel_pending_tasks.assert_called_once()
 
 
-def test_local_recovery_resumes_existing_task_without_restarting_service():
-    ctrl = controller_fixture()
+def test_local_recovery_resumes_existing_task_without_restarting_service(monkeypatch):
+    _, ctrl = controller_fixture(monkeypatch)
     consumed = []
 
     async def resumed():
@@ -511,38 +455,16 @@ def test_local_recovery_resumes_existing_task_without_restarting_service():
 
 @pytest.mark.parametrize("role,global_restart", [("actor", True), ("rollout", True), ("sft", False)])
 def test_recovery_dispatch_signals_only_after_work_finishes(role, global_restart, monkeypatch):
-    from relax.core import registry
-
-    monkeypatch.setattr(registry, "resolve_algorithm", lambda config: {role: object})
-    ctrl = controller_fixture()
-    ns = dict(
-        threading=threading,
-        logger=logging.getLogger(__name__),
-        resolve_sft_algo_key=lambda config: "sft",
-        ALGOS={"sft": {role: object}},
-        register_extra_roles=lambda config, algo: None,
-        ROLES=registry.ROLES,
-        GENRM_ROLE="genrm",
-    )
-    cls = load_methods("relax/core/controller.py", "Controller", {"_restart_serve"}, ns)
-    ctrl._restart_serve = cls._restart_serve.__get__(ctrl)
-    import time
+    controller_mod, ctrl = controller_fixture(monkeypatch)
+    monkeypatch.setattr(controller_mod, "resolve_sft_algo_key", lambda config: "sft")
+    monkeypatch.setattr(controller_mod, "ALGOS", {"sft": {role: object}})
+    monkeypatch.setattr(controller_mod, "register_extra_roles", lambda config, algo: None)
+    monkeypatch.setattr(registry_mod, "resolve_algorithm", lambda config: {role: object})
 
     def unexpected_exit(code):
         raise AssertionError(f"unexpected drain timeout: {code}")
 
-    helper_cls = load_methods(
-        "relax/core/controller.py",
-        "Controller",
-        {"_wait_recovery_exit"},
-        {
-            "threading": threading,
-            "time": time,
-            "logger": logging.getLogger(__name__),
-            "os": SimpleNamespace(_exit=unexpected_exit),
-        },
-    )
-    ctrl._wait_recovery_exit = helper_cls._wait_recovery_exit.__get__(ctrl)
+    monkeypatch.setattr(controller_mod.os, "_exit", unexpected_exit)
     ctrl._inference_recovery_timeout = 1
     ctrl._health_manager.increment_restart_count = Mock(return_value=1)
     ctrl._health_manager.mark_healthy = Mock()
@@ -563,31 +485,25 @@ def test_recovery_dispatch_signals_only_after_work_finishes(role, global_restart
 
 
 def test_real_controller_initialization_wires_health_callback_and_preserves_restart_events(monkeypatch):
-    import transfer_queue
-
-    from tests.cpu.core.controller_test_utils import load_controller_with_stubbed_dependencies
-
-    # Data-system initialization is a cluster boundary in this contract. Older
-    # host TQ builds need only these import names; no sampler behavior is faked.
-    for name in ("SeqlenBalancedSampler", "StreamingTokenBudgetSampler"):
-        if not hasattr(transfer_queue, name):
-            monkeypatch.setattr(transfer_queue, name, type(name, (), {}), raising=False)
-    module = load_controller_with_stubbed_dependencies("_test_recovery_controller_contract")
+    isolated_replay = ReplayManager(config=ReplayConfig())
+    monkeypatch.setattr("relax.distributed.replay_manager.replay_data_manager", isolated_replay)
+    if hasattr(controller_mod, "replay_data_manager"):
+        monkeypatch.setattr(controller_mod, "replay_data_manager", isolated_replay)
     health = Mock()
-    monkeypatch.setattr(module, "HealthManager", Mock(return_value=health))
-    monkeypatch.setattr(module, "require_control_plane_resource", Mock())
-    monkeypatch.setattr(module, "with_control_plane_affinity", lambda config, options: options)
-    monkeypatch.setattr(module, "resolve_sft_num_rollout", Mock(return_value=None))
-    monkeypatch.setattr(module, "create_dcs_deployment", Mock(return_value=(None, None)))
-    monkeypatch.setattr(module.Controller, "_initialize_data_system", Mock())
-    monkeypatch.setattr(module.Controller, "register_all_serve", Mock())
+    monkeypatch.setattr(controller_mod, "HealthManager", Mock(return_value=health))
+    monkeypatch.setattr(controller_mod, "require_control_plane_resource", Mock())
+    monkeypatch.setattr(controller_mod, "with_control_plane_affinity", lambda config, options: options)
+    monkeypatch.setattr(controller_mod, "resolve_sft_num_rollout", Mock(return_value=None))
+    monkeypatch.setattr(controller_mod, "create_dcs_deployment", Mock(return_value=(None, None)))
+    monkeypatch.setattr(controller_mod.Controller, "_initialize_data_system", Mock())
+    monkeypatch.setattr(controller_mod.Controller, "register_all_serve", Mock())
     config = SimpleNamespace(
         use_health_check=True,
         use_agentic_rollout=False,
         debug_train_only=False,
         megatron_to_hf_mode="raw",
     )
-    controller = module.Controller(config)
+    controller = controller_mod.Controller(config)
     health.start.assert_called_once_with(
         on_unhealthy=controller._on_service_unhealthy, on_fatal=controller._on_service_fatal
     )
