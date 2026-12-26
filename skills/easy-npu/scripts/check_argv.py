@@ -115,22 +115,26 @@ def turbo_data_size(source: str | None, actor: int, sft: bool, option, model_typ
     if axis("kda_p2p") != 1 or axis("kcp") != 1:
         raise ValueError("fsdp_turbo does not support KDA P2P or KCP")
     kv_cp = axis("kv_allgather")
-    if kv_cp > 1:
+    # A mounted checkpoint takes precedence over the offline recipe's model type.
+    checkpoint = option("--hf-checkpoint")
+    if checkpoint and (path := Path(checkpoint) / "config.json").is_file():
+        metadata = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(metadata, dict):
+            raise ValueError("expected a JSON object in the checkpoint config.json")
+        model_type = metadata.get("model_type")
+    if model_type == "deepseek_v41":
         from relax.backends.fsdp_turbo.turbo_config_utils import validate_turbo_config
 
-        # The recipe declares its model for offline runs. Prefer the actual checkpoint when mounted.
-        checkpoint = option("--hf-checkpoint")
-        if checkpoint and (path := Path(checkpoint) / "config.json").is_file():
-            model_type = json.loads(path.read_text(encoding="utf-8"))["model_type"]
-        if model_type != "deepseek_v41":
-            raise ValueError("KV-allgather CP requires a DeepSeek V4.1 checkpoint or dry-run model_type=deepseek_v41")
-        model = config.get("model", {})
+        model = config.get("model") or {}
         turbo = SimpleNamespace(
             distributed=SimpleNamespace(**mesh),
             model=SimpleNamespace(**{"engram_storage_backend": None, **model}),
             relax_performance=performance,
         )
         validate_turbo_config(turbo, allow_cp=sft, native_kv_cp=True)
+    if kv_cp > 1:
+        if model_type != "deepseek_v41":
+            raise ValueError("KV-allgather CP requires a DeepSeek V4.1 checkpoint or dry-run model_type=deepseek_v41")
         if option("--eval-interval") and (option("--eval-size") or option("--eval-prompt-data")):
             raise ValueError("DeepSeek V4.1 KV-allgather CP supports training only")
         if int(option("--context-parallel-size", str(kv_cp))) != kv_cp:
@@ -783,6 +787,25 @@ def check(
     return argv
 
 
+def check_payload(
+    payload: object, total: int, expected_backend: str | None, check_sglang: bool, device_hbm_gib: float = 64.0
+) -> list[str]:
+    """Apply the same dry-run contract in the offline and target-image checks."""
+    if not isinstance(payload, dict):
+        raise ValueError("expected a JSON object on stdin")
+    if "runtime_env" in payload:
+        check_runtime_env(payload["runtime_env"])
+    return check(
+        payload["argv"],
+        total,
+        expected_backend,
+        check_sglang,
+        device_hbm_gib,
+        runtime_env=payload.get("runtime_env"),
+        model_type=payload.get("model_type"),
+    )
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("total", type=int)
@@ -796,19 +819,6 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     try:
-        payload = json.load(sys.stdin)
-        if not isinstance(payload, dict):
-            raise ValueError("expected a JSON object on stdin")
-        if "runtime_env" in payload:
-            check_runtime_env(payload["runtime_env"])
-        check(
-            payload["argv"],
-            args.total,
-            args.expect_backend,
-            args.check_sglang,
-            args.device_hbm_gib,
-            runtime_env=payload.get("runtime_env"),
-            model_type=payload.get("model_type"),
-        )
+        check_payload(json.load(sys.stdin), args.total, args.expect_backend, args.check_sglang, args.device_hbm_gib)
     except (ValueError, TypeError, KeyError, OSError, ImportError) as error:
         parser.error(str(error))

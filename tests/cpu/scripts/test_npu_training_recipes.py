@@ -42,12 +42,14 @@ def dry_run(tmp_path, script, smoke, **overrides):
     return json.loads(result.stdout)["argv"]
 
 
-def check(argv, total, backend="megatron", runtime_env=None, env=None):
+def check(argv, total, backend="megatron", runtime_env=None, env=None, *, entrypoint="check_argv.py", model_type=None):
     payload = {"argv": argv}
+    if model_type is not None:
+        payload["model_type"] = model_type
     if runtime_env is not None:
         payload["runtime_env"] = runtime_env
     return subprocess.run(
-        [sys.executable, TOOLS / "check_argv.py", str(total), "--expect-backend", backend],
+        [sys.executable, TOOLS / entrypoint, str(total), "--expect-backend", backend],
         input=json.dumps(payload),
         env=env,
         capture_output=True,
@@ -134,6 +136,18 @@ def test_turbo_kv_cp_counts_shared_samples_only_for_deepseek_v41(tmp_path):
     wrong_model = check([*argv, "2"], 8, "fsdp_turbo")
     assert wrong_model.returncode != 0
     assert "KV-allgather CP" in wrong_model.stderr
+
+
+@pytest.mark.parametrize("entrypoint", ["check_argv.py", "check_runtime.py"])
+def test_turbo_v41_rejects_mtp_without_context_parallelism(entrypoint):
+    # Reject unsupported V4.1 options before the image check imports the training stack.
+    config = {"model": {"engram_storage_backend": "host_offload", "mtp_num_layers": 1}}
+    argv = ["--train-backend", "fsdp_turbo", "--colocate", "--loss-type", "sft"]
+    argv += ["--resource", '{"actor": [1, 8], "sft": [1, 0]}', "--max-tokens-per-gpu", "4096"]
+    argv += ["--turbo-config", json.dumps(config), "--global-batch-size", "8"]
+    result = check(argv, 8, "fsdp_turbo", entrypoint=entrypoint, model_type="deepseek_v41")
+    assert result.returncode == 2
+    assert "MTP disabled" in result.stderr
 
 
 def test_turbo_expert_mesh_is_independent_of_dense_sharding():
