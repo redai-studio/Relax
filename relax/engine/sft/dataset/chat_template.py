@@ -53,6 +53,7 @@ from relax.engine.sft.dataset.raw_text import _render_raw_text_concat, raw_text_
 from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
 from relax.utils.chat_template import THINKING_KEYS, merge_chat_template_kwargs
 from relax.utils.data.kimi_k3 import encode_kimi_k3_sft, is_kimi_k3_tokenizer, make_kimi_k3_sft_request
+from relax.utils.data.muse_glimmer import is_muse_glimmer_chat_template, normalize_muse_glimmer_messages
 from relax.utils.data.qwen4 import encode_qwen4_sft, qwen4_chat_encoder
 from relax.utils.logging_utils import get_logger
 
@@ -250,6 +251,7 @@ def _render_with_assistant_mask(
         normalize_deepseek_reasoning=normalize_deepseek_reasoning,
         normalize_qwen38_reasoning=normalize_qwen38_reasoning,
         normalize_mimo_reasoning=_is_mimo_chat_template(effective_template),
+        normalize_muse_glimmer=is_muse_glimmer_chat_template(effective_template),
         mask_reasoning=mask_reasoning,
     )
     result = tokenizer.apply_chat_template(
@@ -796,6 +798,7 @@ def _prepare_chat_messages(
     normalize_deepseek_reasoning: bool = False,
     normalize_qwen38_reasoning: bool = False,
     normalize_mimo_reasoning: bool = False,
+    normalize_muse_glimmer: bool = False,
     mask_reasoning: bool = False,
 ) -> tuple[list[dict[str, Any]], dict]:
     """Prepare template input, including the ms-swift non-thinking prefix.
@@ -817,6 +820,8 @@ def _prepare_chat_messages(
         normalize_mimo_reasoning=normalize_mimo_reasoning,
         mask_reasoning=mask_reasoning,
     )
+    if normalize_muse_glimmer:
+        messages = normalize_muse_glimmer_messages(messages)
     if _ASSISTANT_LEARN in template_kwargs:
         # MiniMax renders only assistant turns, including legacy function calls.
         for message in messages:
@@ -1631,6 +1636,7 @@ def _prepare_sft_chat(
         normalize_deepseek_reasoning=_EMBEDDED_THINK_INDICES_KEY in patch_result.kwargs,
         normalize_qwen38_reasoning=is_qwen38_chat_template(patch_result.template),
         normalize_mimo_reasoning=_is_mimo_chat_template(patch_result.template),
+        normalize_muse_glimmer=is_muse_glimmer_chat_template(patch_result.template),
     )
 
 

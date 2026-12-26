@@ -12880,3 +12880,960 @@ index 3e67cc9..136183b 100644
    "/unload_lora_adapter": "admin_force",
 +  "/update_lora_from_distributed": "admin_optional",
    "/update_weight_version": "admin_force",
+diff --git a/python/sglang/srt/configs/muse_glimmer.py b/python/sglang/srt/configs/muse_glimmer.py
+index c318a3b..1cf1ee2 100644
+--- a/python/sglang/srt/configs/muse_glimmer.py
++++ b/python/sglang/srt/configs/muse_glimmer.py
+@@ -52,8 +52,18 @@ class MuseGlimmerVisionConfig(PretrainedConfig):
+         pos_emb_width: int = 32,
+         rope_theta: float = 10000.0,
+         head_dim: Optional[int] = None,
++        use_ij_pos_encoding: bool = False,
++        video_compression_ratio: int = 1,
+         **kwargs,
+     ):
++        pool_factor = (
++            math.isqrt(video_compression_ratio) if video_compression_ratio >= 1 else 0
++        )
++        if video_compression_ratio < 1 or pool_factor * pool_factor != video_compression_ratio:
++            raise ValueError(
++                "`video_compression_ratio` must be a positive perfect square "
++                f"(e.g. 1, 4, 16), got {video_compression_ratio}."
++            )
+         self.hidden_size = hidden_size
+         self.intermediate_size = intermediate_size
+         self.num_hidden_layers = num_hidden_layers
+@@ -72,6 +82,8 @@ class MuseGlimmerVisionConfig(PretrainedConfig):
+         self.pos_emb_height = pos_emb_height
+         self.pos_emb_width = pos_emb_width
+         self.rope_theta = rope_theta
++        self.use_ij_pos_encoding = use_ij_pos_encoding
++        self.video_compression_ratio = video_compression_ratio
+         super().__init__(**kwargs)
+ 
+ 
+diff --git a/python/sglang/srt/configs/muse_glimmer_processing.py b/python/sglang/srt/configs/muse_glimmer_processing.py
+index 433d35c..b988cb3 100644
+--- a/python/sglang/srt/configs/muse_glimmer_processing.py
++++ b/python/sglang/srt/configs/muse_glimmer_processing.py
+@@ -18,7 +18,9 @@ import math
+ import os
+ from typing import Optional
+ 
++import numpy as np
+ import torch
++from PIL import Image as PILImage
+ from transformers import AutoTokenizer
+ from transformers.image_processing_backends import TorchvisionBackend
+ from transformers.image_processing_utils import BatchFeature
+@@ -167,7 +169,7 @@ class MuseGlimmerImageProcessor(TorchvisionBackend):
+             grid_t = grid_t // temporal_patch_size
+             grid_h, grid_w = resized_height // patch_size, resized_width // patch_size
+ 
+-            patches = patches.view(
++            patches = patches.reshape(
+                 batch_size,
+                 grid_t,
+                 temporal_patch_size,
+@@ -219,8 +221,222 @@ class MuseGlimmerImageProcessor(TorchvisionBackend):
+         super()._validate_preprocess_kwargs(**kwargs)
+ 
+ 
++class MuseGlimmerVideoProcessor:
++    """Video preprocessor matching Muse Glimmer 1.0 (vcr=1) and 1.5 (vcr=4/16)."""
++
++    def __init__(
++        self,
++        patch_size: int = 14,
++        temporal_patch_size: int = 2,
++        merge_size: int = 2,
++        video_compression_ratio: int = 1,
++        max_video_frame_tokens: int = 144,
++        num_frames: int = 96,
++        fps: float = 2.0,
++        do_resize: bool = True,
++        do_rescale: bool = True,
++        rescale_factor: float = 1 / 255,
++        do_normalize: bool = True,
++        image_mean=None,
++        image_std=None,
++        **kwargs,
++    ):
++        pool_factor = (
++            math.isqrt(video_compression_ratio) if video_compression_ratio >= 1 else 0
++        )
++        if video_compression_ratio < 1 or pool_factor * pool_factor != video_compression_ratio:
++            raise ValueError(
++                "`video_compression_ratio` must be a positive perfect square "
++                f"(e.g. 1, 4, 16), got {video_compression_ratio}."
++            )
++        self.patch_size = int(patch_size)
++        self.temporal_patch_size = int(temporal_patch_size)
++        self.merge_size = int(merge_size)
++        self.video_compression_ratio = int(video_compression_ratio)
++        self.pool_factor = pool_factor
++        self.max_video_frame_tokens = int(max_video_frame_tokens)
++        self.num_frames = int(num_frames)
++        self.fps = float(fps)
++        self.do_resize = bool(do_resize)
++        self.do_rescale = bool(do_rescale)
++        self.rescale_factor = float(rescale_factor)
++        self.do_normalize = bool(do_normalize)
++        self.image_mean = (
++            list(image_mean) if image_mean is not None else list(IMAGENET_STANDARD_MEAN)
++        )
++        self.image_std = (
++            list(image_std) if image_std is not None else list(IMAGENET_STANDARD_STD)
++        )
++
++    def sample_frame_indices(
++        self,
++        total_frames: int,
++        avg_fps: float,
++        num_frames: Optional[int] = None,
++        fps: Optional[float] = None,
++    ) -> tuple[list[int], list[float]]:
++        """Uniformly sample an even multiple of ``temporal_patch_size`` frames."""
++        sampling_fps = float(fps if fps is not None else self.fps)
++        max_frames = int(num_frames if num_frames is not None else self.num_frames)
++        pt = self.temporal_patch_size
++        src_fps = float(avg_fps) if avg_fps and avg_fps > 0 else 24.0
++        n = int(total_frames * sampling_fps / src_fps)
++        n = min(max(pt, n), max_frames, total_frames)
++        n = max(pt, (n // pt) * pt)
++        indices = torch.linspace(0, total_frames - 1, n, dtype=torch.float64).long().tolist()
++        timestamps = [float(i) / src_fps for i in indices]
++        return indices, timestamps
++
++    def preprocess_video(
++        self,
++        video,
++        num_frames: Optional[int] = None,
++        fps: Optional[float] = None,
++        max_video_frame_tokens: Optional[int] = None,
++        video_compression_ratio: Optional[int] = None,
++    ) -> tuple[torch.Tensor, torch.Tensor, list[float]]:
++        """Decode (if wrapper), resize, normalize, and temporally patchify one video.
++
++        Returns ``(pixel_values_videos, video_grid_thw, group_timestamps)``.
++        """
++        vcr = (
++            self.video_compression_ratio
++            if video_compression_ratio is None
++            else int(video_compression_ratio)
++        )
++        pool_factor = math.isqrt(vcr) if vcr >= 1 else 0
++        if vcr < 1 or pool_factor * pool_factor != vcr:
++            raise ValueError(
++                f"`video_compression_ratio` must be a positive perfect square, got {vcr}."
++            )
++        pt = self.temporal_patch_size
++        max_tokens = (
++            self.max_video_frame_tokens
++            if max_video_frame_tokens is None
++            else int(max_video_frame_tokens)
++        )
++        sampling_fps = float(fps if fps is not None else self.fps)
++
++        # Decode VideoDecoderWrapper or consume pre-decoded frames.
++        already_resized = False
++        if hasattr(video, "get_frames_at") and hasattr(video, "avg_fps"):
++            total_frames = len(video)
++            indices, frame_timestamps = self.sample_frame_indices(
++                total_frames=total_frames,
++                avg_fps=video.avg_fps,
++                num_frames=num_frames,
++                fps=sampling_fps,
++            )
++            # Chunk decoding to stay well under VideoDecoderWrapper's per-call
++            # MAX_DECODED_BYTES (1280 MiB) cap on long 720p/1080p/4K videos, and
++            # resize each chunk immediately so peak RAM stays bounded.
++            src_h, src_w = getattr(video, "frame_shape", (0, 0))
++            if src_h > 0 and src_w > 0:
++                frame_bytes = src_h * src_w * 3
++                chunk_frames = max(1, (256 << 20) // frame_bytes)
++                if self.do_resize:
++                    resized_h, resized_w = get_aspect_ratio_preserving_size(
++                        height=src_h,
++                        width=src_w,
++                        patch_size=self.patch_size * self.merge_size,
++                        max_tokens=max_tokens,
++                    )
++                    already_resized = True
++                else:
++                    resized_h, resized_w = src_h, src_w
++            else:
++                chunk_frames = 32
++                resized_h = resized_w = 0
++
++            pil_frames = []
++            for start_idx in range(0, len(indices), chunk_frames):
++                chunk = video.get_frames_at(indices[start_idx : start_idx + chunk_frames])
++                if isinstance(chunk, torch.Tensor):
++                    chunk = chunk.cpu().numpy()
++                for f in chunk:
++                    img = PILImage.fromarray(f.astype(np.uint8, copy=False)).convert("RGB")
++                    if already_resized:
++                        img = img.resize((resized_w, resized_h), PILImage.Resampling.LANCZOS)
++                    pil_frames.append(img)
++        elif isinstance(video, (np.ndarray, torch.Tensor)):
++            arr = video.cpu().numpy() if isinstance(video, torch.Tensor) else video
++            if arr.ndim == 4 and arr.shape[1] in (1, 3, 4) and arr.shape[-1] not in (1, 3, 4):
++                arr = np.transpose(arr, (0, 2, 3, 1))
++            pil_frames = [
++                PILImage.fromarray(f.astype(np.uint8, copy=False)).convert("RGB")
++                for f in arr
++            ]
++            frame_timestamps = [
++                float(i) / (sampling_fps if sampling_fps > 0 else 2.0)
++                for i in range(len(pil_frames))
++            ]
++        else:
++            pil_frames = [
++                f.convert("RGB")
++                if isinstance(f, PILImage.Image)
++                else PILImage.fromarray(np.asarray(f, dtype=np.uint8)).convert("RGB")
++                for f in video
++            ]
++            frame_timestamps = [
++                float(i) / (sampling_fps if sampling_fps > 0 else 2.0)
++                for i in range(len(pil_frames))
++            ]
++
++        if not pil_frames:
++            raise ValueError("Video must contain at least one frame.")
++
++        # Pad to a multiple of temporal_patch_size by repeating the final frame.
++        rem = len(pil_frames) % pt
++        if rem != 0:
++            pad = pt - rem
++            pil_frames.extend([pil_frames[-1]] * pad)
++            frame_timestamps.extend([frame_timestamps[-1]] * pad)
++
++        width, height = pil_frames[0].size
++        if self.do_resize and not already_resized:
++            resized_h, resized_w = get_aspect_ratio_preserving_size(
++                height=height,
++                width=width,
++                patch_size=self.patch_size * self.merge_size,
++                max_tokens=max_tokens,
++            )
++            pil_frames = [
++                f.resize((resized_w, resized_h), PILImage.Resampling.LANCZOS)
++                for f in pil_frames
++            ]
++        else:
++            resized_h, resized_w = height, width
++
++        # Convert to [T, C, H, W], rescale, normalize, and round to bf16 parity.
++        frames_np = np.stack([np.asarray(f, dtype=np.uint8) for f in pil_frames], axis=0)
++        tensor = torch.from_numpy(frames_np).permute(0, 3, 1, 2).to(torch.float32)
++        if self.do_rescale:
++            if math.isclose(self.rescale_factor, 1.0 / 255.0, rel_tol=1e-7):
++                tensor = tensor / 255.0
++            else:
++                tensor = tensor * self.rescale_factor
++        if self.do_normalize:
++            mean = torch.tensor(self.image_mean, dtype=torch.float32).view(1, 3, 1, 1)
++            std = torch.tensor(self.image_std, dtype=torch.float32).view(1, 3, 1, 1)
++            tensor = (tensor - mean) / std
++        tensor = tensor.to(torch.bfloat16)
++
++        grid_t = tensor.shape[0] // pt
++        grid_h = resized_h // self.patch_size
++        grid_w = resized_w // self.patch_size
++        p = self.patch_size
++        patches = tensor.reshape(grid_t, pt, 3, grid_h, p, grid_w, p)
++        patches = patches.permute(0, 3, 5, 1, 2, 4, 6).contiguous()
++        pixel_values_videos = patches.reshape(grid_t * grid_h * grid_w, pt * 3 * p * p)
++        video_grid_thw = torch.tensor([[grid_t, grid_h, grid_w]], dtype=torch.long)
++        group_timestamps = [frame_timestamps[g * pt] for g in range(grid_t)]
++        return pixel_values_videos, video_grid_thw, group_timestamps
++
++
+ class MuseGlimmerProcessor(ProcessorMixin):
+-    """Expands one ``<|patch|>`` placeholder into an image's patch-token run."""
++    """Expands ``<|patch|>`` and ``<|video|>`` placeholders into vision token runs."""
++
++    attributes = ["image_processor", "tokenizer"]
+ 
+     def __init__(
+         self,
+@@ -229,8 +445,23 @@ class MuseGlimmerProcessor(ProcessorMixin):
+         chat_template=None,
+         **kwargs,
+     ):
++        video_processor = kwargs.pop("video_processor", None)
+         self.image_token = "<|patch|>"
++        self.image_start_token = "<|image_start|>"
++        self.image_end_token = "<|image_end|>"
+         self.image_token_id = tokenizer.convert_tokens_to_ids(self.image_token)
++        self.image_start_token_id = tokenizer.convert_tokens_to_ids(
++            self.image_start_token
++        )
++        self.image_end_token_id = tokenizer.convert_tokens_to_ids(self.image_end_token)
++        self.video_token = "<|video|>"
++        self.video_token_id = tokenizer.convert_tokens_to_ids(self.video_token)
++        self.vid_start_token_id = tokenizer.convert_tokens_to_ids("<|vid_start|>")
++        self.vid_end_token_id = tokenizer.convert_tokens_to_ids("<|vid_end|>")
++        self.vid_frame_separator_token_id = tokenizer.convert_tokens_to_ids(
++            "<|vid_frame_separator|>"
++        )
++        self.video_processor = video_processor or MuseGlimmerVideoProcessor()
+ 
+         super().__init__(
+             image_processor=image_processor,
+@@ -243,6 +474,24 @@ class MuseGlimmerProcessor(ProcessorMixin):
+         trust_remote_code = kwargs.pop("trust_remote_code", False)
+         revision = kwargs.pop("revision", None)
+         use_fast = kwargs.pop("use_fast", True)
++        image_processor_overrides = dict(kwargs.pop("image_processor_kwargs", None) or {})
++        video_processor_overrides = dict(kwargs.pop("video_processor_kwargs", None) or {})
++        for key in (
++            "patch_size",
++            "temporal_patch_size",
++            "merge_size",
++            "max_image_tokens",
++        ):
++            if key in kwargs:
++                image_processor_overrides[key] = kwargs.pop(key)
++        for key in (
++            "num_frames",
++            "fps",
++            "max_video_frame_tokens",
++            "video_compression_ratio",
++        ):
++            if key in kwargs:
++                video_processor_overrides[key] = kwargs.pop(key)
+ 
+         tokenizer = AutoTokenizer.from_pretrained(
+             pretrained_model_name_or_path,
+@@ -250,21 +499,85 @@ class MuseGlimmerProcessor(ProcessorMixin):
+             revision=revision,
+             use_fast=use_fast,
+         )
+-        image_processor = MuseGlimmerImageProcessor(
+-            **_load_image_processor_kwargs(pretrained_model_name_or_path, revision)
++        image_processor_kwargs = _load_image_processor_kwargs(
++            pretrained_model_name_or_path, revision
+         )
++        image_processor_kwargs.update(image_processor_overrides)
++        image_processor = MuseGlimmerImageProcessor(**image_processor_kwargs)
++        video_processor_kwargs = _load_video_processor_kwargs(
++            pretrained_model_name_or_path, revision
++        )
++        video_processor_kwargs.update(video_processor_overrides)
++        video_processor = MuseGlimmerVideoProcessor(**video_processor_kwargs)
+         return cls(
+             image_processor=image_processor,
+             tokenizer=tokenizer,
+             chat_template=tokenizer.chat_template,
++            video_processor=video_processor,
+         )
+ 
++    def _process_videos(self, videos, **kwargs):
++        from transformers.video_utils import make_batched_videos
++
++        kwargs.pop("video_metadata", None)
++        kwargs.pop("return_metadata", None)
++        kwargs.pop("do_sample_frames", None)
++        kwargs.pop("resample", None)
++        kwargs.pop("do_convert_rgb", None)
++        kwargs.pop("return_tensors", None)
++        max_tokens = kwargs.pop("max_video_frame_tokens", None)
++        num_frames = kwargs.pop("num_frames", None)
++        fps = kwargs.pop("fps", None)
++        vcr = kwargs.pop("video_compression_ratio", None)
++
++        batched = make_batched_videos(videos)
++        vid_start_str, vid_end_str, vid_sep_str = self.tokenizer.convert_ids_to_tokens(
++            [
++                self.vid_start_token_id,
++                self.vid_end_token_id,
++                self.vid_frame_separator_token_id,
++            ]
++        )
++        pixels_list, grids_list, replacements = [], [], []
++        merge_length = self.video_processor.merge_size**2
++        for video in batched:
++            pv, grid, group_ts = self.video_processor.preprocess_video(
++                video,
++                num_frames=num_frames,
++                fps=fps,
++                max_video_frame_tokens=max_tokens,
++                video_compression_ratio=vcr,
++            )
++            pixels_list.append(pv)
++            grids_list.append(grid)
++            num_groups = int(grid[0, 0].item())
++            tokens_per_group = int(grid[0, 1:].prod().item()) // merge_length
++            parts = [vid_start_str]
++            for g in range(num_groups):
++                parts.append(f"Time: {float(group_ts[g]):.1f}s")
++                parts.append(self.video_token * tokens_per_group)
++                parts.append(vid_sep_str if g < num_groups - 1 else vid_end_str)
++            replacements.append("".join(parts))
++
++        processed = {
++            "pixel_values_videos": torch.cat(pixels_list, dim=0),
++            "video_grid_thw": torch.cat(grids_list, dim=0),
++        }
++        return processed, replacements
++
++    @property
++    def model_input_names(self) -> list:
++        return list(super().model_input_names) + [
++            "pixel_values_videos",
++            "video_grid_thw",
++        ]
++
+     def replace_image_token(self, image_inputs: dict, image_idx: int, **kwargs) -> str:
+         merge_length = self.image_processor.merge_size**2
+         num_image_tokens = (
+             image_inputs["image_grid_thw"][image_idx].prod() // merge_length
+         )
+-        return self.image_token * num_image_tokens
++        return self.image_start_token + self.image_token * num_image_tokens + self.image_end_token
+ 
+     def _get_num_multimodal_tokens(self, image_sizes=None, **kwargs):
+         """Placeholder counts per image, without running the image processor."""
+@@ -300,3 +613,36 @@ def _load_image_processor_kwargs(model_path: str, revision: Optional[str]) -> di
+         for key, value in image_processor_config.items()
+         if key != "image_processor_type"
+     }
++
++
++def _load_video_processor_kwargs(model_path: str, revision: Optional[str]) -> dict:
++    """Read video_processor from processor_config.json with config.json vcr fallback."""
++    local = os.path.join(model_path, PROCESSOR_CONFIG_NAME)
++    config_file = (
++        local
++        if os.path.isfile(local)
++        else cached_file(model_path, PROCESSOR_CONFIG_NAME, revision=revision)
++    )
++    with open(config_file) as f:
++        config = json.load(f)
++    video_processor_config = {
++        key: value
++        for key, value in config.get("video_processor", {}).items()
++        if key != "video_processor_type"
++    }
++    if "video_compression_ratio" not in video_processor_config:
++        try:
++            local_cfg = os.path.join(model_path, "config.json")
++            cfg_file = (
++                local_cfg
++                if os.path.isfile(local_cfg)
++                else cached_file(model_path, "config.json", revision=revision)
++            )
++            with open(cfg_file) as f:
++                model_cfg = json.load(f)
++            vcr = model_cfg.get("vision_config", {}).get("video_compression_ratio")
++            if vcr is not None:
++                video_processor_config["video_compression_ratio"] = vcr
++        except Exception:
++            pass
++    return video_processor_config
+diff --git a/python/sglang/srt/models/muse_glimmer.py b/python/sglang/srt/models/muse_glimmer.py
+index 1673a60..ea2b85b 100644
+--- a/python/sglang/srt/models/muse_glimmer.py
++++ b/python/sglang/srt/models/muse_glimmer.py
+@@ -411,11 +411,13 @@ class MuseGlimmerModel(nn.Module):
+         positions: torch.Tensor,
+         forward_batch: ForwardBatch,
+         input_embeds: Optional[torch.Tensor] = None,
++        *,
++        _embed_norm_done: bool = False,
+     ) -> torch.Tensor:
+         hidden_states = (
+             self.embed_tokens(input_ids) if input_embeds is None else input_embeds
+         )
+-        if self.embed_norm is not None:
++        if self.embed_norm is not None and not _embed_norm_done:
+             hidden_states = self.embed_norm(hidden_states)
+ 
+         aux_hidden_states = []
+@@ -431,7 +433,9 @@ class MuseGlimmerModel(nn.Module):
+ 
+ 
+ def muse_glimmer_bilinear_pos_embed_lookup(
+-    grid_thw: torch.Tensor, num_grid_per_side: int
++    grid_thw: torch.Tensor,
++    num_grid_per_side: int,
++    use_ij_pos_encoding: bool = False,
+ ) -> Tuple[torch.Tensor, torch.Tensor]:
+     """Bilinear resample of the position-embedding grid; returns (indices, weights) to gather-and-sum."""
+     side = num_grid_per_side
+@@ -440,9 +444,12 @@ def muse_glimmer_bilinear_pos_embed_lookup(
+     weight_parts: List[List[torch.Tensor]] = [[] for _ in range(4)]
+ 
+     for t, h, w in grid_thw.tolist():
+-        # Matches the trainer reference, which samples the position grid with
+-        # `meshgrid(pos_h, pos_w, indexing="xy")`: height and width swap roles.
+-        t, h, w = int(t), int(w), int(h)
++        # 1.0 samples the position grid with `meshgrid(pos_h, pos_w, indexing="xy")`
++        # (height and width swap roles); 1.5+ (`use_ij_pos_encoding=True`) uses `indexing="ij"`.
++        if use_ij_pos_encoding:
++            t, h, w = int(t), int(h), int(w)
++        else:
++            t, h, w = int(t), int(w), int(h)
+         h_grid = (torch.arange(h, device=device).float() + 0.5) * (side / h) - 0.5
+         w_grid = (torch.arange(w, device=device).float() + 0.5) * (side / w) - 0.5
+ 
+@@ -512,6 +519,7 @@ class MuseGlimmerVisionPatchEmbedder(nn.Module):
+     ):
+         super().__init__()
+         self.num_grid_per_side = config.pos_emb_height
++        self.use_ij_pos_encoding = bool(getattr(config, "use_ij_pos_encoding", False))
+         self.patch_embedding = ReplicatedLinear(
+             config.patch_temporal * 3 * config.patch_size**2,
+             config.hidden_size,
+@@ -528,7 +536,9 @@ class MuseGlimmerVisionPatchEmbedder(nn.Module):
+     ) -> torch.Tensor:
+         embeddings, _ = self.patch_embedding(pixel_values)
+         indices, weights = muse_glimmer_bilinear_pos_embed_lookup(
+-            grid_thw, self.num_grid_per_side
++            grid_thw,
++            self.num_grid_per_side,
++            use_ij_pos_encoding=self.use_ij_pos_encoding,
+         )
+         indices = indices.to(embeddings.device)
+         weights = weights.to(device=embeddings.device, dtype=torch.float32)
+@@ -709,22 +719,23 @@ class MuseGlimmerVisionModel(nn.Module):
+ 
+         return torch.cat(outputs, dim=0)
+ 
+-    def forward(
++    def _forward_chunk(
+         self, pixel_values: torch.Tensor, grid_thw: torch.Tensor
+     ) -> torch.Tensor:
+         pixel_values = pixel_values.to(device=self.device, dtype=self.dtype)
+         hidden_states = self.patch_embedder(pixel_values, grid_thw)
+         hidden_states = self.ln_pre(hidden_states)
+ 
+-        cu_seqlens = get_vision_cu_seqlens(grid_thw).to(self.device)
+-        window_index, cu_window_seqlens = get_vision_window_index(
++        cu_seqlens_cpu = get_vision_cu_seqlens(grid_thw)
++        cu_seqlens = cu_seqlens_cpu.to(self.device)
++        window_index, cu_window_seqlens_cpu = get_vision_window_index(
+             grid_thw,
+             spatial_merge_size=1,
+             window_size=self.window_size,
+             patch_size=self.patch_size,
+         )
+         window_index = window_index.to(self.device)
+-        cu_window_seqlens = cu_window_seqlens.to(self.device)
++        cu_window_seqlens = cu_window_seqlens_cpu.to(self.device)
+ 
+         # The reference offsets patch coordinates by 1 and orders them (w, h).
+         position_ids = get_vision_position_ids(grid_thw, spatial_merge_size=1)
+@@ -737,12 +748,20 @@ class MuseGlimmerVisionModel(nn.Module):
+             sin.to(self.dtype),
+         )
+ 
++        full_max_seqlen = int((cu_seqlens_cpu[1:] - cu_seqlens_cpu[:-1]).max().item())
++        win_max_seqlen = int(
++            (cu_window_seqlens_cpu[1:] - cu_window_seqlens_cpu[:-1]).max().item()
++        )
+         metadata_by_type = {
+             "full_attention": prepare_vision_attention_metadata(
+-                cu_seqlens, device=self.device
++                cu_seqlens,
++                device=self.device,
++                max_seqlen=full_max_seqlen,
+             ),
+             "window_attention": prepare_vision_attention_metadata(
+-                cu_window_seqlens, device=self.device
++                cu_window_seqlens,
++                device=self.device,
++                max_seqlen=win_max_seqlen,
+             ),
+         }
+         cu_seqlens_by_type = {
+@@ -765,6 +784,37 @@ class MuseGlimmerVisionModel(nn.Module):
+         hidden_states = self.ln_post(hidden_states)
+         return self.pixel_shuffle(hidden_states, grid_thw)
+ 
++    def forward(
++        self, pixel_values: torch.Tensor, grid_thw: torch.Tensor
++    ) -> torch.Tensor:
++        max_patches_per_chunk = 16384
++        total_patches = int(pixel_values.shape[0])
++        if total_patches <= max_patches_per_chunk:
++            return self._forward_chunk(pixel_values, grid_thw)
++
++        # Each temporal group attends only to itself; chunk along temporal-group
++        # boundaries to bound peak VRAM on long videos without altering math.
++        outputs = []
++        offset = 0
++        for t, h, w in grid_thw.tolist():
++            t, h, w = int(t), int(h), int(w)
++            patches_per_group = h * w
++            groups_per_chunk = max(1, max_patches_per_chunk // patches_per_group)
++            rem = t
++            while rem > 0:
++                g = min(rem, groups_per_chunk)
++                n = g * patches_per_group
++                chunk_grid = torch.tensor([[g, h, w]], dtype=grid_thw.dtype)
++                outputs.append(
++                    self._forward_chunk(
++                        pixel_values[offset : offset + n],
++                        chunk_grid,
++                    )
++                )
++                offset += n
++                rem -= g
++        return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
++
+ 
+ class MuseGlimmerVisionAdapter(nn.Module):
+     """Two-layer projector between the shuffled ViT output and the decoder width."""
+@@ -776,6 +826,13 @@ class MuseGlimmerVisionAdapter(nn.Module):
+         prefix: str = "",
+     ):
+         super().__init__()
++        tp_size = get_parallel().tp_size
++        if quant_config is None and config.projector_hidden_size % tp_size != 0:
++            raise ValueError(
++                f"MuseGlimmerVisionAdapter requires projector_hidden_size "
++                f"({config.projector_hidden_size}) to be divisible by tp_size "
++                f"({tp_size}) in unquantized mode."
++            )
+         sharded_size = config.padded_projector_hidden_size
+         self.fc1 = ColumnParallelLinear(
+             config.out_hidden_size,
+@@ -881,6 +938,14 @@ class MuseGlimmerForCausalLM(nn.Module):
+         self.capture_aux_hidden_states = True
+         self.model.layers_to_capture = list(layer_ids)
+ 
++    def _restore_weightless_norms(self) -> None:
++        """Restore has_weight=False RMSNorm unit scales after TMS resume."""
++        for mod in self.modules():
++            if isinstance(mod, RMSNorm) and not getattr(mod, "has_weight", True):
++                weight = getattr(mod, "weight", None)
++                if isinstance(weight, torch.Tensor):
++                    weight.fill_(1.0)
++
+     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+         stacked_params_mapping = [
+             # (param_name, shard_name, shard_id)
+@@ -941,6 +1006,7 @@ class MuseGlimmerForCausalLM(nn.Module):
+                 weight_loader(param, loaded_weight)
+                 loaded += 1
+ 
++        self._restore_weightless_norms()
+         logger.info("Muse Glimmer: loaded %d weight tensors", loaded)
+ 
+ 
+@@ -992,6 +1058,7 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
+         self.perception_emb_norm = RMSNorm(
+             config.hidden_size, eps=config.rms_norm_eps, has_weight=False
+         )
++        self._mm_lm_view = _MuseGlimmerEmbedRoutineLM(self.model)
+ 
+     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
+         return pad_mm_tokens(input_ids, mm_inputs)
+@@ -1007,6 +1074,17 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
+         features, _ = self.vision_projection(features)
+         return self.perception_emb_norm(features)
+ 
++    def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
++        pixel_values = torch.cat([item.feature for item in items], dim=0)
++        video_grid_thw = torch.cat([item.video_grid_thw for item in items], dim=0).cpu()
++        assert pixel_values.dim() == 2, pixel_values.dim()
++        assert video_grid_thw.dim() == 2, video_grid_thw.dim()
++
++        features = self.vision_tower(pixel_values, video_grid_thw)
++        features = self.vision_adapter(features)
++        features, _ = self.vision_projection(features)
++        return self.perception_emb_norm(features)
++
+     @torch.no_grad()
+     def forward(
+         self,
+@@ -1027,7 +1105,7 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
+             hidden_states = general_mm_embed_routine(
+                 input_ids=input_ids,
+                 forward_batch=forward_batch,
+-                language_model=self.model,
++                language_model=self._mm_lm_view,
+                 multimodal_model=self,
+                 positions=positions,
+             )
+@@ -1041,4 +1119,42 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
+         )
+ 
+ 
++class _MuseGlimmerTextEmbedNorm:
++    """Callable embedding view applying Muse embed_norm before vision scatter."""
++
++    def __init__(
++        self, embed_tokens: nn.Module, embed_norm: Optional[nn.Module]
++    ) -> None:
++        self._embed_tokens = embed_tokens
++        self._embed_norm = embed_norm
++        self.num_embeddings = embed_tokens.num_embeddings
++
++    @property
++    def weight(self) -> torch.Tensor:
++        return self._embed_tokens.weight
++
++    def __call__(self, input_ids: torch.Tensor) -> torch.Tensor:
++        out = self._embed_tokens(input_ids)
++        return self._embed_norm(out) if self._embed_norm is not None else out
++
++
++class _MuseGlimmerEmbedRoutineLM:
++    """Plain-Python LM view for general_mm_embed_routine (not an nn.Module)."""
++
++    def __init__(self, model: MuseGlimmerModel) -> None:
++        self._model = model
++
++    def get_input_embeddings(self) -> _MuseGlimmerTextEmbedNorm:
++        return _MuseGlimmerTextEmbedNorm(
++            self._model.embed_tokens, self._model.embed_norm
++        )
++
++    def __getattr__(self, name: str):
++        return getattr(self._model, name)
++
++    def __call__(self, *args, **kwargs) -> torch.Tensor:
++        kwargs["_embed_norm_done"] = kwargs.get("input_embeds") is not None
++        return self._model(*args, **kwargs)
++
++
+ EntryClass = [MuseGlimmerForCausalLM, MuseGlimmerForConditionalGeneration]
+diff --git a/python/sglang/srt/multimodal/processors/muse_glimmer.py b/python/sglang/srt/multimodal/processors/muse_glimmer.py
+index b7d4a41..0ca1e11 100644
+--- a/python/sglang/srt/multimodal/processors/muse_glimmer.py
++++ b/python/sglang/srt/multimodal/processors/muse_glimmer.py
+@@ -11,12 +11,15 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ # ==============================================================================
+-"""SGLang multimodal processor for Muse Glimmer (images)."""
++"""SGLang multimodal processor for Muse Glimmer (images and videos)."""
+ 
+-from typing import Dict, List, Union
++from typing import Dict, List, Optional, Union
+ 
+-from sglang.srt.managers.req_types import MultimodalProcessorOutput
++import torch
++
++from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
+ from sglang.srt.models.muse_glimmer import MuseGlimmerForConditionalGeneration
++from sglang.srt.multimodal.modality import Modality
+ from sglang.srt.multimodal.processors.base_processor import (
+     BaseMultimodalProcessor as SGLangBaseProcessor,
+ )
+@@ -32,12 +35,169 @@ class MuseGlimmerMultimodalProcessor(SGLangBaseProcessor):
+         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
+ 
+         self.image_token_id = _processor.image_token_id
++        self.image_start_token_id = getattr(_processor, "image_start_token_id", None)
++        self.image_end_token_id = getattr(_processor, "image_end_token_id", None)
++        self.video_token_id = getattr(_processor, "video_token_id", None)
++        self.vid_start_token_id = getattr(_processor, "vid_start_token_id", None)
++        self.vid_end_token_id = getattr(_processor, "vid_end_token_id", None)
++        self.vid_frame_separator_token_id = getattr(
++            _processor, "vid_frame_separator_token_id", None
++        )
++        vision_cfg = getattr(hf_config, "vision_config", None)
++        self.merge_size = int(getattr(vision_cfg, "merge_size", 2))
++        self.video_compression_ratio = int(
++            getattr(vision_cfg, "video_compression_ratio", 1)
++        )
+ 
+         self.mm_tokens = MultimodalSpecialTokens(
+             image_token=_processor.image_token,
+             image_token_id=self.image_token_id,
++            video_token=getattr(_processor, "video_token", "<|video|>"),
++            video_token_id=self.video_token_id,
+         ).build(_processor)
+ 
++    def _expand_input_ids(
++        self,
++        original_ids: List[int],
++        counts: List[int],
++        placeholder_token_id: Optional[int],
++    ) -> List[int]:
++        if placeholder_token_id is None:
++            raise ValueError("placeholder_token_id is not set for Muse Glimmer")
++        num_placeholders = sum(
++            1 for tid in original_ids if tid == placeholder_token_id
++        )
++        if num_placeholders != len(counts):
++            raise ValueError(
++                f"Muse prompt has {num_placeholders} image placeholder tokens "
++                f"but {len(counts)} images"
++            )
++        rebuilt: List[int] = []
++        image_idx = 0
++        start_id = self.image_start_token_id
++        end_id = self.image_end_token_id
++        for token_id in original_ids:
++            if token_id != placeholder_token_id:
++                rebuilt.append(token_id)
++                continue
++            if start_id is not None:
++                rebuilt.append(start_id)
++            rebuilt.extend([placeholder_token_id] * counts[image_idx])
++            if end_id is not None:
++                rebuilt.append(end_id)
++            image_idx += 1
++        return rebuilt
++
++    def _preprocess_video_and_build_output(self, base_output, processor=None):
++        proc = processor or self._processor
++        tokenizer = proc.tokenizer
++        video_processor = proc.video_processor
++        image_processor = proc.image_processor
++
++        image_items: list[MultimodalDataItem] = []
++        image_token_counts: list[int] = []
++        merge_length = self.merge_size**2
++        if base_output.images:
++            img_out = image_processor(images=base_output.images, return_tensors="pt")
++            pixel_values = img_out["pixel_values"].cpu()
++            image_grid_thw = img_out["image_grid_thw"]
++            offset = 0
++            for idx in range(image_grid_thw.shape[0]):
++                grid = image_grid_thw[idx : idx + 1]
++                n_patches = int(grid.prod().item())
++                image_items.append(
++                    MultimodalDataItem(
++                        modality=Modality.IMAGE,
++                        feature=pixel_values[offset : offset + n_patches],
++                        model_specific_data={"image_grid_thw": grid},
++                    )
++                )
++                image_token_counts.append(n_patches // merge_length)
++                offset += n_patches
++
++        video_items: list[MultimodalDataItem] = []
++        video_meta: list[tuple[int, int, list[float]]] = []
++        video_merge_length = merge_length
++        for video in base_output.videos:
++            pixel_values_videos, video_grid_thw, group_timestamps = (
++                video_processor.preprocess_video(
++                    video,
++                    video_compression_ratio=self.video_compression_ratio,
++                )
++            )
++            num_groups = int(video_grid_thw[0, 0].item())
++            tokens_per_group = int(video_grid_thw[0, 1:].prod().item()) // video_merge_length
++            video_items.append(
++                MultimodalDataItem(
++                    modality=Modality.VIDEO,
++                    feature=pixel_values_videos,
++                    model_specific_data={"video_grid_thw": video_grid_thw},
++                )
++            )
++            video_meta.append((num_groups, tokens_per_group, group_timestamps))
++
++        prompt_ids = base_output.input_ids
++        if prompt_ids is None:
++            bos = getattr(tokenizer, "bos_token", None)
++            add_specials = bool(bos and not base_output.input_text.startswith(bos))
++            prompt_ids = tokenizer.encode(
++                base_output.input_text, add_special_tokens=add_specials
++            )
++        elif isinstance(prompt_ids, torch.Tensor):
++            prompt_ids = prompt_ids.tolist()
++
++        input_ids: list[int] = []
++        mm_items: list[MultimodalDataItem] = []
++        img_idx = 0
++        vid_idx = 0
++        for tok in prompt_ids:
++            if tok == self.image_token_id and img_idx < len(image_items):
++                n_toks = image_token_counts[img_idx]
++                if self.image_start_token_id is not None:
++                    input_ids.append(self.image_start_token_id)
++                start = len(input_ids)
++                input_ids.extend([self.image_token_id] * n_toks)
++                if self.image_end_token_id is not None:
++                    input_ids.append(self.image_end_token_id)
++                item = image_items[img_idx]
++                item.offsets = [(start, start + n_toks - 1)]
++                mm_items.append(item)
++                img_idx += 1
++            elif tok == self.video_token_id and vid_idx < len(video_items):
++                num_groups, tokens_per_group, group_ts = video_meta[vid_idx]
++                group_offsets: list[tuple[int, int]] = []
++                input_ids.append(self.vid_start_token_id)
++                for g in range(num_groups):
++                    ts_text = f"Time: {float(group_ts[g]):.1f}s"
++                    input_ids.extend(tokenizer.encode(ts_text, add_special_tokens=False))
++                    start = len(input_ids)
++                    input_ids.extend([self.video_token_id] * tokens_per_group)
++                    group_offsets.append((start, start + tokens_per_group - 1))
++                    input_ids.append(
++                        self.vid_frame_separator_token_id
++                        if g < num_groups - 1
++                        else self.vid_end_token_id
++                    )
++                item = video_items[vid_idx]
++                item.offsets = group_offsets
++                mm_items.append(item)
++                vid_idx += 1
++            else:
++                input_ids.append(tok)
++
++        if img_idx != len(image_items) or vid_idx != len(video_items):
++            raise ValueError(
++                "MuseGlimmer prompt media placeholders do not match provided media: "
++                f"images {img_idx}/{len(image_items)}, videos {vid_idx}/{len(video_items)}."
++            )
++
++        return MultimodalProcessorOutput(
++            input_ids=input_ids,
++            mm_items=mm_items,
++            im_token_id=self.image_token_id,
++            video_token_id=self.video_token_id,
++        )
++
+     async def process_mm_data_async(
+         self,
+         image_data: List[Union[str, bytes, Dict]],
+@@ -46,16 +206,33 @@ class MuseGlimmerMultimodalProcessor(SGLangBaseProcessor):
+         *args,
+         **kwargs,
+     ):
++        video_data = getattr(request_obj, "video_data", None)
++        if video_data is not None and not isinstance(video_data, list):
++            video_data = [video_data]
++
++        if not video_data:
++            base_output = await self.load_mm_data(
++                prompt=input_text,
++                image_data=image_data,
++                multimodal_tokens=self.mm_tokens,
++            )
++            mm_items, input_ids, _ = await self.process_and_combine_mm_data_async(
++                base_output, self.mm_tokens
++            )
++            return MultimodalProcessorOutput(
++                input_ids=input_ids.tolist(),
++                mm_items=mm_items,
++                im_token_id=self.image_token_id,
++            )
++
+         base_output = await self.load_mm_data(
+             prompt=input_text,
+             image_data=image_data,
++            video_data=video_data,
+             multimodal_tokens=self.mm_tokens,
+         )
+-        mm_items, input_ids, _ = await self.process_and_combine_mm_data_async(
+-            base_output, self.mm_tokens
+-        )
+-        return MultimodalProcessorOutput(
+-            input_ids=input_ids.tolist(),
+-            mm_items=mm_items,
+-            im_token_id=self.image_token_id,
++        if self.mm_processor_executor is None:
++            return self._preprocess_video_and_build_output(base_output)
++        return await self.mm_processor_executor.run(
++            self._preprocess_video_and_build_output, base_output
+         )

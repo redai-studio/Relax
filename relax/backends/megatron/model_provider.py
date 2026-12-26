@@ -758,7 +758,7 @@ def _install_cp_probe(model: torch.nn.Module) -> None:
         logger.debug(f"[CP-PROBE] cp_rank={cp_rank}/{cp_size} module={type(module).__name__} shapes={shapes}")
         state["n"] += 1
 
-    skip_prefixes = ("vision_model", "visual", "vit", "image_encoder", "projector", "audio")
+    skip_prefixes = ("vision_model", "vision_tower", "visual", "vit", "image_encoder", "projector", "audio")
 
     def is_llm_backbone(n: str) -> bool:
         return not any(p in n for p in skip_prefixes)
