@@ -77,16 +77,23 @@ def ensure_think_prefix(s):
 _ACCURACY_CHINESE_LEAD_IN = (
     r"(?:(?:正确|最终)?答案\s*(?:(?:是|为)\s*[:：]?|[:：])\s*(?:选项\s*[:：]?\s*)?|选项\s*[:：]?\s*)"
 )
-_ACCURACY_CHOICE_MARKER = (
+_ACCURACY_BARE_CHOICE_FOLLOW = (
+    r"(?=$|[.:：)）,，、;；&。!！?？]"
+    r"|/(?=\s*[A-Z](?![A-Za-z0-9_]|\s*[=<>+\-*^]))"
+    r"|\s*(?:项|或者|或是|以及|和|或|与|及|且)"
+    r"|\s+(?:(?i:and/or|and|or)\b|[A-Z](?![A-Za-z0-9_])|\([A-Z]\)|（[A-Z]）))"
+)
+_ACCURACY_CHOICE_MARKER_RE = re.compile(
     r"(?:"
     r"(?:^|\s)(?:"
-    r"(?i:answer\s+is)\s*[:：]?\s*(?:(?i:option|choice)\s+)?(?:\([A-Z]\)|[A-Z]\b)"
-    r"|(?i:option|choice)\s+(?:\([A-Z]\)|[A-Z]\b)"
+    r"(?i:answer\s+is)\s*[:：]?\s*"
+    rf"(?:(?i:option|choice)\s+(?:\([A-Z]\)|（[A-Z]）|[A-Z]\b)|(?:\([A-Z]\)|（[A-Z]）|[A-Z]{_ACCURACY_BARE_CHOICE_FOLLOW}))"
+    r"|(?i:option|choice)\s+(?:\([A-Z]\)|（[A-Z]）|[A-Z]\b)"
     r"|\([A-Z]\)(?=\s|$|[.:：(（])"
     r"|[A-Z][.:)](?=\s|$)"
     r")"
-    rf"|{_ACCURACY_CHINESE_LEAD_IN}(?:(?:\([A-Z]\)|（[A-Z]）)(?:\s*项)?|[A-Z](?:项|[.:：)）])?)"
-    r"|(?<![A-Za-z0-9_])(?:（[A-Z]）|[A-Z](?:[：）]|项))"
+    rf"|{_ACCURACY_CHINESE_LEAD_IN}(?:(?:\([A-Z]\)|（[A-Z]）)(?:\s*项)?|[A-Z](?:项|{_ACCURACY_BARE_CHOICE_FOLLOW}))"
+    r"|(?:^|[\s,，、;；/&]|或者|或是|以及|和|或|与|及|且)(?:（[A-Z]）|[A-Z](?:：|项)|(?P<fw_rparen>[A-Z]）))"
     r")"
 )
 _ACCURACY_CHOICE_ANSWER_RE = re.compile(
@@ -96,7 +103,7 @@ _ACCURACY_CHOICE_ANSWER_RE = re.compile(
     rf"|{_ACCURACY_CHINESE_LEAD_IN}"
     r")?"
     r"(?:"
-    r"(?:\(([A-Z])\)|（([A-Z])）)(?:\s*项)?(?:[.。:：]?|(?:[.:]\s+|：\s*|\s+)(.+))"
+    r"(?:\(([A-Z])\)|（([A-Z])）)(?:\s*项)?(?:[.。:：]?|(?:[.:]\s+|：\s*)(.+))"
     r"|([A-Z])(?:\s*项(?:[.。:：]?|(?:[.:]\s+|：\s*)(.+))|[.。:：)）]?|(?:[.:)]\s+|[：）]\s*)(.+))"
     r")",
     re.DOTALL,
@@ -111,22 +118,39 @@ _ACCURACY_CHOICE_LIST_SEP = (
     r")"
 )
 _ACCURACY_CHOICE_LEADING_JOINER = r"(?:(?i:and/or|and|or)\s+|[,，、;；/&]\s*|(?:或者|或是|以及|和|或|与|及|且)\s*)"
-_ACCURACY_CHOICE_LIST_PAYLOAD_RE = re.compile(
-    rf"(?:{_ACCURACY_CHOICE_LEADING_JOINER}{_ACCURACY_CHOICE_LIST_ITEM}"
-    rf"(?:{_ACCURACY_CHOICE_LIST_SEP}{_ACCURACY_CHOICE_LIST_ITEM})*"
-    rf"|{_ACCURACY_CHOICE_LIST_ITEM}(?:{_ACCURACY_CHOICE_LIST_SEP}{_ACCURACY_CHOICE_LIST_ITEM})+)"
+_ACCURACY_CHOICE_LEADING_LIST_RE = re.compile(
+    rf"{_ACCURACY_CHOICE_LEADING_JOINER}{_ACCURACY_CHOICE_LIST_ITEM}(?![A-Za-z0-9_])"
 )
+_ACCURACY_CHOICE_LIST_PAYLOAD_RE = re.compile(
+    rf"{_ACCURACY_CHOICE_LIST_ITEM}(?:{_ACCURACY_CHOICE_LIST_SEP}{_ACCURACY_CHOICE_LIST_ITEM})+"
+)
+
+
+def _count_accuracy_choice_markers(text: str) -> int:
+    count = 0
+    for match in _ACCURACY_CHOICE_MARKER_RE.finditer(text):
+        if match.group("fw_rparen") is not None:
+            depth = 0
+            for ch in text[: match.start("fw_rparen")]:
+                if ch == "（":
+                    depth += 1
+                elif ch == "）" and depth > 0:
+                    depth -= 1
+            if depth > 0:
+                continue
+        count += 1
+    return count
 
 
 def _is_accuracy_choice_list_payload(payload: str) -> bool:
     if not payload:
         return False
-    if re.search(_ACCURACY_CHOICE_MARKER, payload):
+    if _count_accuracy_choice_markers(payload) > 0:
         return True
     body = payload.rstrip(".。!！?？").strip()
     if not body:
         return False
-    if _ACCURACY_CHOICE_LIST_PAYLOAD_RE.fullmatch(body):
+    if _ACCURACY_CHOICE_LEADING_LIST_RE.match(body) or _ACCURACY_CHOICE_LIST_PAYLOAD_RE.fullmatch(body):
         return True
     # Reject bare consecutive option runs like "ABC" or "BCD" without flagging
     # common uppercase acronyms such as "DNA", "USA", "BCE", or "III".
@@ -174,13 +198,14 @@ def _accuracy_reward(response: str, label: str) -> float:
     student_answer, ground_truth = _accuracy_final_answer(response), _accuracy_final_answer(label)
     if student_answer is None or ground_truth is None:
         return 0.0
-    if len(re.findall(_ACCURACY_CHOICE_MARKER, student_answer)) > 1:
+    student_marker_count = _count_accuracy_choice_markers(student_answer)
+    if student_marker_count > 1:
         return 0.0
     if student_answer == ground_truth:
         return 1.0
 
     student_choice, gold_choice = _accuracy_choice_answer(student_answer), _accuracy_choice_answer(ground_truth)
-    if gold_choice is not None and student_choice is None and re.search(_ACCURACY_CHOICE_MARKER, student_answer):
+    if gold_choice is not None and student_choice is None and student_marker_count > 0:
         return 0.0
     if student_choice is not None and gold_choice is not None:
         if student_choice[0] != gold_choice[0]:
