@@ -117,7 +117,8 @@ def test_turbo_sft_checks_config_and_data_group():
     assert "expected --train-backend" in check(argv, 8).stderr
 
 
-def test_turbo_v41_preserves_worker_overrides_with_external_entrypoint(tmp_path):
+@pytest.mark.parametrize(("mode", "wrapped"), [("external", False), ("ray-job", False), ("ray-job", True)])
+def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_path, mode, wrapped):
     # The submit host and workers may use different interfaces. Dry runs exit before the recipe builds the Ray request.
     script = tmp_path / "run.sh"
     script.write_bytes((ROOT / "scripts/training/sft/run-deepseek-v4.1-flash-sft-fsdp-turbo-256xnpu.sh").read_bytes())
@@ -128,19 +129,24 @@ def test_turbo_v41_preserves_worker_overrides_with_external_entrypoint(tmp_path)
     ray = tmp_path / "ray"
     ray.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
     ray.chmod(0o755)
-    worker = {"GLOO_SOCKET_IFNAME": "worker0", "HCCL_CONNECT_TIMEOUT": "1800", "OMP_NUM_THREADS": "12"}
+    worker = {"GLOO_SOCKET_IFNAME": "worker0", "HCCL_CONNECT_TIMEOUT": "1800"}
+    # Ray entrypoints supply generic defaults. External runtimes supply intentional worker settings.
+    runtime_vars = {**worker, "OMP_NUM_THREADS": "24", "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"}
+    allocator = "expandable_segments:False"
     result = subprocess.run(
         ["bash", script],
         env={
             "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
-            "RELAX_ENTRYPOINT_MODE": "external",
+            "RELAX_ENTRYPOINT_MODE": mode,
             "RAY_JOBS_ADDRESS": "unused",
             "FSDP_TURBO_ROOT": str(tmp_path),
             "TURBO_CONFIG": str(ROOT / "configs/turbo_config/deepseek_v41_flash.yaml"),
             "MODEL_DIR": str(tmp_path),
             "DATA_DIR": str(tmp_path),
             "GLOO_SOCKET_IFNAME": "submit0",
-            "RUNTIME_ENV_JSON": json.dumps({"env_vars": worker}),
+            "RUNTIME_ENV_JSON": json.dumps({"env_vars": runtime_vars}),
+            "PYTORCH_NPU_ALLOC_CONF": allocator,
+            **({"RELAX_REAL_RAY": str(ray)} if wrapped else {}),
         },
         capture_output=True,
         text=True,
@@ -148,7 +154,10 @@ def test_turbo_v41_preserves_worker_overrides_with_external_entrypoint(tmp_path)
         check=True,
     )
     runtime = next(arg.split("=", 1)[1] for arg in result.stdout.splitlines() if arg.startswith("--runtime-env-json="))
-    assert worker.items() <= json.loads(runtime)["env_vars"].items()
+    expected = runtime_vars
+    if wrapped:
+        expected = {**worker, "OMP_NUM_THREADS": "4", "PYTORCH_NPU_ALLOC_CONF": allocator}
+    assert expected.items() <= json.loads(runtime)["env_vars"].items()
 
 
 def test_turbo_kv_cp_counts_shared_samples_only_for_deepseek_v41(tmp_path):

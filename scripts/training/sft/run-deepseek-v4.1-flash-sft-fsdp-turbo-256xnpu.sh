@@ -181,13 +181,16 @@ if os.environ.get("FSDPTURBO_ADMIN_KEY_FILE"):
 env["PYTHONPATH"] = os.pathsep.join(filter(None, paths))
 env["RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES"] = "1"
 env["RAY_OVERRIDE_JOB_RUNTIME_ENV"] = "1"
-# Only a runtime built by ray-job.sh needs the pre-launch overrides restored.
-worker_overrides = custom_env if "_V41_RUNTIME_ENV_JSON" in os.environ else env
 for key in (
     "GLOO_SOCKET_IFNAME", "HCCL_SOCKET_IFNAME", "TP_SOCKET_IFNAME", "HCCL_NPU_SOCKET_PORT_RANGE",
-    "HCCL_CONNECT_TIMEOUT", "HCCL_EXEC_TIMEOUT", "PYTORCH_NPU_ALLOC_CONF",
-    "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+    "HCCL_CONNECT_TIMEOUT", "HCCL_EXEC_TIMEOUT",
 ):
+    env.setdefault(key, os.environ[key])
+# Both bundled ray-job launchers install the Ray CLI wrapper and inject generic defaults.
+# A caller can also set ray-job mode directly with its own worker environment.
+ray_launcher = os.environ["RELAX_ENTRYPOINT_MODE"] == "ray-job" and "RELAX_REAL_RAY" in os.environ
+worker_overrides = custom_env if ray_launcher or "_V41_RUNTIME_ENV_JSON" in os.environ else env
+for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "PYTORCH_NPU_ALLOC_CONF"):
     env[key] = worker_overrides.get(key, os.environ[key])
 print(json.dumps(runtime))
 PY
