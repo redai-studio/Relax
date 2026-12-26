@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Stream a torch_dist checkpoint to HF on CPU without constructing a model.
+"""Stream a torch_dist or FSDPTurbo DCP checkpoint to HF on CPU without constructing a model.
 
 DCP global offsets recover TP/PP/EP shards; mappings consume only model
 tensors. PLE tables and stacked vision layers use range-sized destination
@@ -62,6 +62,7 @@ from scripts.tools.convert_checkpoint_mapping import (
     Conversion,
     TensorSlice,
     build_conversions,
+    build_fsdp_turbo_conversions,
     get_checkpoint_exporter,
     model_key,
 )
@@ -106,7 +107,8 @@ def resolve_checkpoint(path: Path) -> Path:
     if tag == "release":
         path = path / tag
     elif tag.isdecimal():
-        path = path / f"iter_{int(tag):07d}"
+        iteration = path / f"iter_{int(tag):07d}"
+        path = iteration if iteration.is_dir() else path / str(int(tag))
     else:
         raise ValueError(f"Invalid checkpoint tracker: {tracker}")
     if not (path / ".metadata").is_file():
@@ -153,7 +155,7 @@ def read_hf_schema(path: Path) -> tuple[dict[str, str], dict[str, dict[str, Any]
     return actual_map, schema
 
 
-def check_chunks(key: str, metadata: Any) -> None:
+def check_chunks(key: str, metadata: Any, *, allow_empty_shards: bool = False) -> None:
     """Reject holes and overlaps before DCP can leave uninitialized values."""
     shape = tuple(metadata.size)
     rectangles = []
@@ -163,8 +165,12 @@ def check_chunks(key: str, metadata: Any) -> None:
         if (
             len(offset) != len(shape)
             or len(size) != len(shape)
-            or any(a < 0 or b <= 0 or a + b > n for a, b, n in zip(offset, size, shape))
+            or any(a < 0 or b < 0 or a + b > n for a, b, n in zip(offset, size, shape))
         ):
+            raise ValueError(f"Invalid DCP chunk bounds: {key}")
+        if 0 in size:
+            if allow_empty_shards:
+                continue
             raise ValueError(f"Invalid DCP chunk bounds: {key}")
         volume += math.prod(size)
         rectangles.append((offset, tuple(a + b for a, b in zip(offset, size))))
@@ -519,6 +525,113 @@ def _copy_assets(source: Path, output: Path) -> None:
         shutil.copytree(source / "chat_templates", output / "chat_templates")
 
 
+def _turbo_layers(text: dict, trained: dict, schema: dict) -> dict:
+    """Apply checkpoint depth and PLE overrides independently."""
+    depth = text.get("num_hidden_layers")
+    count = trained.get("num_hidden_layers", depth)
+    reduced = count != depth
+    if reduced:
+        if type(count) is not int or depth is None or not 0 < count < depth:
+            raise ValueError(f"Invalid FSDPTurbo layer count: {count}")
+        text["num_hidden_layers"] = count
+        # Transformers normalizes full_attention to indexed_attention on load.
+        # Keep the raw HF names used by the inference decoder registry.
+        layer_types = text.get("layer_types", trained.get("layer_types"))
+        if layer_types is not None:
+            if len(layer_types) < count:
+                raise ValueError("Not enough layer types for the FSDPTurbo checkpoint")
+            text["layer_types"] = layer_types[:count]
+        if "ple_layer_ids" in text and "ple_layer_ids" not in trained:
+            raise ValueError("Reduced FSDPTurbo config must include ple_layer_ids")
+
+    # PLE config IDs are one-based, while HF weight keys use zero-based indices.
+    ids = trained.get("ple_layer_ids")
+    if "ple_layer_ids" in trained:
+        if (
+            not isinstance(ids, list)
+            or any(type(i) is not int or count is None or not 1 <= i <= count for i in ids)
+            or len(set(ids)) != len(ids)
+        ):
+            raise ValueError(f"Invalid FSDPTurbo ple_layer_ids: {ids}")
+        text["ple_layer_ids"] = ids
+        if not ids:
+            text["number_of_conv_states"] = 1
+        elif "number_of_conv_states" in trained:
+            text["number_of_conv_states"] = trained["number_of_conv_states"]
+    if not reduced and ids is None:
+        return schema
+
+    layer = re.compile(r"model\.language_model\.layers\.(\d+)\.(ple\.)?")
+    for name in list(schema):
+        if match := layer.match(name):
+            index = int(match[1])
+            if (reduced and index >= count) or (match[2] and ids is not None and index + 1 not in ids):
+                del schema[name]
+    return schema
+
+
+def _turbo_schema(checkpoint: Path, config: dict, schema: dict, tensors: dict) -> dict:
+    """Reconcile the HF base with the trained FSDPTurbo architecture."""
+    text = config.get("text_config", config)
+    prefix = "app.model.model."
+    head = "lm_head.weight"
+    qwen4 = config.get("model_type") == "qwen4_exp"
+    if (
+        prefix + head in tensors
+        and head not in schema
+        and (qwen4 or text.get("tie_word_embeddings") or config.get("tie_word_embeddings"))
+    ):
+        # A head initialized from embeddings may have trained independently.
+        # Reuse the embedding schema for shape validation, not its values.
+        embed = (
+            "model.language_model.embed_tokens.weight"
+            if qwen4 or "text_config" in config
+            else "model.embed_tokens.weight"
+        )
+        if embed in schema:
+            schema[head] = schema[embed]
+            config["tie_word_embeddings"] = False
+            text["tie_word_embeddings"] = False
+
+    saved = checkpoint / "config.json"
+    if not saved.is_file() or not qwen4:
+        return schema
+    source = json.loads(saved.read_text())
+    trained = source.get("text_config", source)
+    schema = _turbo_layers(text, trained, schema)
+    # Training may initialize MTP from scratch when the HF base has no MTP.
+    depth = trained.get("mtp_num_layers") or 0
+    if depth and not any(name.startswith("mtp.") for name in schema):
+        if type(depth) is not int or depth < 1:
+            raise ValueError(f"Invalid FSDPTurbo mtp_num_layers: {depth}")
+        mtp_layers: set[int] = set()
+        for key, meta in tensors.items():
+            if not key.startswith(prefix + "mtp."):
+                continue
+            name = key.removeprefix(prefix)
+            if name.startswith("mtp.layers."):
+                match = re.fullmatch(r"mtp\.layers\.(\d+)\..+", name)
+                if not match or int(match[1]) >= depth:
+                    raise ValueError(f"Invalid FSDPTurbo MTP layer: {name}")
+                mtp_layers.add(int(match[1]))
+            elif not name.startswith(("mtp.hyper_connection_mixer.", "mtp.norm.")) and name not in {
+                "mtp.fc.weight",
+                "mtp.fc_embedding.weight",
+                "mtp.fc_hidden.weight",
+                "mtp.pre_fc_norm_embedding.weight",
+                "mtp.pre_fc_norm_hidden.weight",
+            }:
+                continue  # Leave unknown keys to the strict conversion planner.
+            schema[name] = {"shape": list(meta.size), "dtype": _dtype_name(meta.properties.dtype)}
+            text["mtp_num_layers"] = depth
+        if mtp_layers:
+            # Bridge consumes physical layers. Turbo can reuse one layer across prediction steps.
+            if max(mtp_layers) + 1 != len(mtp_layers):
+                raise ValueError(f"Non-contiguous FSDPTurbo MTP layers: {sorted(mtp_layers)}")
+            text["mtp_num_hidden_layers"] = len(mtp_layers)
+    return schema
+
+
 def export_checkpoint(
     checkpoint: Path,
     model: Path,
@@ -531,11 +644,15 @@ def export_checkpoint(
     prefetch: bool = True,
     prefetch_batches: int = 1,
     allow_base_fallback: tuple[str, ...] = (),
+    output_dtype: str = "preserve",
     dry_run: bool = False,
 ) -> dict[str, Any]:
     import torch
     from torch.distributed.checkpoint.metadata import TensorStorageMetadata
 
+    if output_dtype not in ("preserve", "bf16"):
+        raise ValueError(f"Invalid output dtype: {output_dtype}")
+    cast_bf16 = output_dtype == "bf16"
     if torch.cuda.is_initialized() or torch.distributed.is_initialized():
         raise RuntimeError("CPU conversion must run without CUDA or a distributed process group")
     preflight_started = time.monotonic()
@@ -556,10 +673,13 @@ def export_checkpoint(
     metadata = reader.read_metadata()
     # Metadata can be large; each partial load reuses this exact snapshot.
     reader.read_metadata = lambda: metadata
+    turbo = any(key.startswith("app.model.model.") for key in metadata.state_dict_metadata)
     tensors = {
         key: value
         for key, value in metadata.state_dict_metadata.items()
-        if isinstance(value, TensorStorageMetadata) and model_key(key) and "_extra_state" not in key
+        if isinstance(value, TensorStorageMetadata)
+        and (key.startswith("app.model.model.") if turbo else model_key(key))
+        and "_extra_state" not in key
     }
     if not tensors:
         raise ValueError("Checkpoint contains no supported model tensors")
@@ -572,7 +692,7 @@ def export_checkpoint(
     ):
         raise ValueError("Quantized source models are supported only as Qwen3.8 FP8 references for full LoRA DCPs")
     for key, value in tensors.items():
-        check_chunks(key, value)
+        check_chunks(key, value, allow_empty_shards=turbo)
     range_records = prepare_range_reads(checkpoint, metadata, tensors)
     if range_records:
         reader = make_reader(checkpoint, read_workers, range_records)
@@ -590,11 +710,13 @@ def export_checkpoint(
         scales = {name + suffix for name in fp8_weights for suffix in ("_scale", "_scale_inv")}
         scales.update(name.rsplit(".shard_", 1)[0] + ".weight_scale" for name in ple_shards)
         schema = {name: entry for name, entry in schema.items() if name not in scales}
-    jobs = (
-        build_lora_conversions(tensors, config, schema, read_lora_args(checkpoint, reader))
-        if has_lora
-        else build_conversions(tensors, config, schema)
-    )
+    if turbo:
+        schema = _turbo_schema(checkpoint, config, schema, tensors)
+        jobs = build_fsdp_turbo_conversions(tensors, schema)
+    elif has_lora:
+        jobs = build_lora_conversions(tensors, config, schema, read_lora_args(checkpoint, reader))
+    else:
+        jobs = build_conversions(tensors, config, schema)
     expected: dict[str, tuple[tuple[int, ...], Any]] = {}
     expected_schema = dict(schema)
     dtype_changes = {}
@@ -639,15 +761,16 @@ def export_checkpoint(
         for name, tensor in converted.items():
             if name in expected or name not in schema or list(tensor.shape) != schema[name]["shape"]:
                 raise ValueError(f"Duplicate/unexpected HF key or shape mismatch: {name}: {tuple(tensor.shape)}")
-            output_dtype = tensor.dtype
-            if name in bf16_targets:
+            target_dtype = tensor.dtype
+            if name in bf16_targets or (cast_bf16 and tensor.is_floating_point()):
                 if tensor.dtype not in (torch.float32, torch.float16, torch.bfloat16):
-                    raise ValueError(f"Expected unquantized DCP values for FP8 reference tensor: {name}")
-                output_dtype = torch.bfloat16
-                if tensor.dtype != output_dtype:
+                    context = "FP8 reference tensor" if name in bf16_targets else "--output-dtype bf16"
+                    raise ValueError(f"{context} requires FP32, FP16 or BF16 input for {name}, got {tensor.dtype}")
+                target_dtype = torch.bfloat16
+                if tensor.dtype != target_dtype:
                     extra_bytes[-1] += 2 * tensor.numel()
-            expected[name] = (tuple(tensor.shape), output_dtype)
-            dtype = _dtype_name(output_dtype)
+            expected[name] = (tuple(tensor.shape), target_dtype)
+            dtype = _dtype_name(target_dtype)
             if name not in fp8_weights and dtype != schema[name]["dtype"]:
                 floating = {"F64", "F32", "F16", "BF16"}
                 if dtype not in floating or schema[name]["dtype"] not in floating:
@@ -687,6 +810,7 @@ def export_checkpoint(
         copy_buffer_bytes,
     )
     report = {
+        "checkpoint_layout": "fsdp_turbo" if turbo else "megatron",
         "checkpoint": str(checkpoint),
         "model": str(model),
         "output": str(output),
@@ -765,7 +889,7 @@ def export_checkpoint(
                     phase_started = time.monotonic()
                     for name in list(converted):
                         tensor = converted.pop(name)
-                        if name in bf16_targets:
+                        if name in bf16_targets or (cast_bf16 and tensor.is_floating_point()):
                             tensor = tensor.to(torch.bfloat16)
                         if (tuple(tensor.shape), tensor.dtype) != expected[name]:
                             raise ValueError(f"Conversion changed after preflight: {name}")
@@ -793,6 +917,8 @@ def export_checkpoint(
         timing["frozen_read"] = writer.copy_read_seconds
         phase_started = time.monotonic()
         _copy_assets(model, staging)
+        if turbo:
+            (staging / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
         if quantization:
             from relax.utils.hf_export import write_bf16_export_config
 
@@ -829,6 +955,12 @@ def export_checkpoint(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--output-dtype",
+        choices=("preserve", "bf16"),
+        default="preserve",
+        help="Precision for mapped floating-point weights. Base fallback tensors are copied unchanged.",
+    )
     parser.add_argument("--input-dir", type=Path, default=os.environ.get("CHECKPOINT_PATH"))
     parser.add_argument("--origin-hf-dir", type=Path, default=os.environ.get("MODEL_PATH"))
     parser.add_argument("--output-dir", type=Path, default=os.environ.get("OUTPUT_DIR"))
@@ -892,6 +1024,7 @@ def main() -> None:
         prefetch_batches=args.prefetch_batches,
         prefetch=not args.no_prefetch,
         allow_base_fallback=tuple(args.allow_base_fallback),
+        output_dtype=args.output_dtype,
         dry_run=args.dry_run,
     )
 
