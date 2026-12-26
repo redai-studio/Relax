@@ -21,13 +21,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
 
-
-torch = pytest.importorskip("torch")
-pytest.importorskip("safetensors")
-
-from relax.backends.megatron import model as model_mod  # noqa: E402
-from relax.utils.quant_cast import fp8_checkpoint as checkpoint_mod  # noqa: E402
+from relax.backends.megatron import model as model_mod
+from relax.utils.quant_cast import fp8_checkpoint as checkpoint_mod
 
 
 class _FakeSource:

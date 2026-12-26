@@ -168,7 +168,7 @@ select = [
     "RUF020",
     "RUF024",
     "RUF026",
-    # "RUF100",
+    "RUF100",
 
     # Flake8-raise
     "RSE",
