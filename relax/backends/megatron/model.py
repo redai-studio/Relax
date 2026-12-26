@@ -753,6 +753,10 @@ def setup_model_and_optimizer(
         _configure_chunked_head_grad_sync(args, model)
     for model_chunk in model:
         disable_frozen_conditional_branch_sync(_unwrap_module(model_chunk))
+    if Envs.RELAX_QWEN38_HC_FUSED_RESIDUAL_ADD or Envs.RELAX_QWEN38_HC_FUSED_COMBINE_NORM:
+        from relax.models.qwen3_8.ops.hc_triton_mix import install_qwen38_hc_fusions
+
+        install_qwen38_hc_fusions(model)
 
     # Some model providers (e.g., Qwen3VLGPTModel) rebuild the decoder in __init__,
     # which causes duplicate RoutingReplay registrations. Rebuild the list from
