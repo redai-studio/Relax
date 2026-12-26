@@ -41,6 +41,15 @@ from relax.engine.rollout import on_policy_distillation as opd
 from relax.engine.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput, request_slots
 from relax.engine.rollout.eval_overlap import eval_progress, overlaps_eval, wait_for_scheduled_eval
 from relax.engine.rollout.partial_genrm import PartialGenRM, PartialGenRMAborted
+from relax.engine.rollout.prefill_stagger import (
+    GroupPrefillCoordinator,
+    PrefillStaggerConfig,
+    StaggerRole,
+    bind_stagger_role,
+    get_active_stagger_role,
+    is_eligible_for_prefill_stagger,
+    reset_stagger_role,
+)
 from relax.engine.rollout.request_permit import GenerationAborted, InferencePermitManager
 from relax.engine.rollout.transfer_tasks import _await_with_transfers, _cancel_after_error, _settle_after_error
 from relax.utils import tracing
@@ -653,6 +662,10 @@ async def _generate(
     elif "consistent_hashing" in routing_policies and sample.session_id:
         headers = {"X-SMG-Routing-Key": sample.session_id}
 
+    stagger_role = get_active_stagger_role()
+    if stagger_role is not None and stagger_role.is_leader:
+        stagger_role.coordinator.mark_leader_dispatched()
+
     _t_generate_start = monotonic()
     output = await _post_generation(args, state, url, payload, headers, evaluation)
     _t_generate = monotonic() - _t_generate_start
@@ -838,7 +851,14 @@ async def _dispatch_generate(
             return await custom_generate_func(args, sample, sampling_params)
 
     # Three-argument custom generators can delegate to generate() without passing evaluation.
+    stagger_role = get_active_stagger_role()
+    if stagger_role is not None and not stagger_role.is_leader:
+        # Follower waits BEFORE acquiring state.semaphore so waiting never holds permits.
+        await stagger_role.coordinator.wait_for_leader()
+
     mode_token = _dispatch_evaluation.set(evaluation)
+    leader_failed = False
+    leader_cancelled = False
     try:
         if manages_permit:
             return await _run()
@@ -849,9 +869,18 @@ async def _dispatch_generate(
             finally:
                 _holding_session_lock.reset(token)
     except GenerationAborted:
+        leader_failed = True
         sample.status = Sample.Status.ABORTED
         return sample
+    except asyncio.CancelledError:
+        leader_cancelled = True
+        raise
+    except BaseException:
+        leader_failed = True
+        raise
     finally:
+        if stagger_role is not None and stagger_role.is_leader:
+            stagger_role.coordinator.mark_leader_finished(failed=leader_failed, cancelled=leader_cancelled)
         _dispatch_evaluation.reset(mode_token)
 
 
@@ -1017,16 +1046,45 @@ async def generate_and_rm_group(
         for sample in group:
             state.opd_manager.response_stats.admit(sample.response_key, sample.metadata["teacher_id"])
 
+    stagger_coordinator = None
+    if not evaluation and getattr(args, "rollout_group_prefill_stagger", False):
+        stagger_cfg = PrefillStaggerConfig.from_args(args)
+        if is_eligible_for_prefill_stagger(
+            stagger_cfg,
+            group,
+            evaluation=evaluation,
+            args=args,
+            routing_policies=router_routing_policies(args),
+            tokenizer=getattr(state, "tokenizer", None),
+        ):
+            stagger_coordinator = GroupPrefillCoordinator(stagger_cfg, abort_check=lambda: state.aborted)
+
     tasks = []
     generate_sample = observe_eval_task(generate_and_rm) if evaluation else generate_and_rm
-    for slot, sample in zip(request_slots(group), group, strict=True):
+    for pos, (slot, sample) in enumerate(zip(request_slots(group), group, strict=True)):
         current_sampling_params = sampling_params.copy()
         if args.sglang_enable_deterministic_inference:
             seed = state.group_sampling_seeds[slot]
             current_sampling_params["sampling_seed"] = seed
-        tasks.append(
-            asyncio.create_task(generate_sample(args, sample, current_sampling_params, evaluation=evaluation))
-        )
+        if stagger_coordinator is not None:
+            role = StaggerRole(coordinator=stagger_coordinator, is_leader=(pos == 0))
+
+            async def _run_with_stagger(
+                _sample: Sample = sample,
+                _params: dict[str, Any] = current_sampling_params,
+                _role: StaggerRole = role,
+            ) -> Sample | list[Sample]:
+                tok = bind_stagger_role(_role)
+                try:
+                    return await generate_sample(args, _sample, _params, evaluation=evaluation)
+                finally:
+                    reset_stagger_role(tok)
+
+            tasks.append(asyncio.create_task(_run_with_stagger()))
+        else:
+            tasks.append(
+                asyncio.create_task(generate_sample(args, sample, current_sampling_params, evaluation=evaluation))
+            )
 
     try:
         results = await asyncio.gather(*tasks)
@@ -1042,8 +1100,12 @@ async def generate_and_rm_group(
                 if len(outputs) > 1 or getattr(source, "_multirow_request", False):
                     row._multirow_request = True
             rows.extend(outputs)
+        if stagger_coordinator is not None and rows:
+            rows[0].metadata["_prefill_stagger"] = stagger_coordinator.summary()
         return await _score_generated_group(args, state, rows, evaluation, teacher_routing_enabled)
     except BaseException as error:
+        if stagger_coordinator is not None:
+            stagger_coordinator.mark_aborted()
         try:
             await _cancel_after_error(error, tasks)
         finally:
