@@ -343,9 +343,11 @@ def test_adapter_publish_with_actor_fwd_advances_once(rollout_backend, monkeypat
     backend.coordinator_url = "http://dcs"
     backend.http_client = SimpleNamespace(post=lambda *a, **kw: SimpleNamespace(raise_for_status=lambda: None))
     timeline, requests = _wire_adapter_publish(backend, monkeypatch, adapter_loaded=True)
-    with patch.object(device_direct.dist, "broadcast"):
-        with patch.object(device_direct.dist, "all_reduce", lambda *a, **kw: None):
-            backend.update_weights_for_rollout(rollout_only=False)
+    with (
+        patch.object(device_direct.dist, "broadcast"),
+        patch.object(device_direct.dist, "all_reduce", lambda *a, **kw: None),
+    ):
+        backend.update_weights_for_rollout(rollout_only=False)
 
     assert requests["/update_weight_version"] == {"new_version": "4", "abort_all_requests": False}
     assert backend.weight_version == 4  # one publish: 3 -> 4, not 3 -> 5
@@ -372,9 +374,11 @@ def test_adapter_publish_with_param_filter_active_stamps_only_once(rollout_backe
     # (the all_reduce inside begin is patched to a no-op, leaving ready=1).
     backend.param_filter.patterns.append(re.compile(r"ngram_embedding\.weight$"))
     backend.param_filter.completed.update(("rollout", "raw"))
-    with patch.object(device_direct.dist, "broadcast"):
-        with patch.object(device_direct.dist, "all_reduce", lambda *a, **kw: None):
-            backend.update_weights_for_rollout(rollout_only=False)
+    with (
+        patch.object(device_direct.dist, "broadcast"),
+        patch.object(device_direct.dist, "all_reduce", lambda *a, **kw: None),
+    ):
+        backend.update_weights_for_rollout(rollout_only=False)
 
     # Exactly one stamp for the publish, inside _broadcast_adapter; the
     # generic explicit-version branch stayed out of the adapter path.
@@ -397,9 +401,11 @@ def test_adapter_stamp_receipt_failure_keeps_generation_paused(rollout_backend, 
     timeline, _ = _wire_adapter_publish(
         backend, monkeypatch, adapter_loaded=False, fail_receipt="/update_weight_version"
     )
-    with patch.object(device_direct.dist, "broadcast"):
-        with pytest.raises(RuntimeError, match="LoRA adapter push to the rollout engines failed"):
-            backend.update_weights_for_rollout(rollout_only=True)
+    with (
+        patch.object(device_direct.dist, "broadcast"),
+        pytest.raises(RuntimeError, match="LoRA adapter push to the rollout engines failed"),
+    ):
+        backend.update_weights_for_rollout(rollout_only=True)
 
     # The load was confirmed, but the stamp receipt raised inside the try
     # block, so the push unwound through the finally: the lock is released
@@ -578,9 +584,22 @@ def test_rollout_health_can_probe_without_generating(monkeypatch, generate):
     engine = cls.__new__(cls)
     engine.base_url = "http://engine"
     request = Mock()
+    request.return_value.json.return_value = {"internal_states": [{"ok": True}]}
     monkeypatch.setattr(device_direct.requests, "get", request)
     assert engine.health(timeout=7, generate=generate)
     request.assert_called_once_with(f"http://engine/{'health_generate' if generate else 'get_server_info'}", timeout=7)
+
+
+def test_rollout_health_rejects_empty_internal_states_from_server_info(monkeypatch):
+    cls = device_direct.RolloutEngine.__ray_metadata__.modified_class
+    engine = cls.__new__(cls)
+    engine.rank = 0
+    engine.base_url = "http://engine"
+    request = Mock()
+    request.return_value.json.return_value = {"internal_states": []}
+    monkeypatch.setattr(device_direct.requests, "get", request)
+    with pytest.raises(RuntimeError, match="empty internal_states"):
+        engine.health(timeout=5, generate=False)
 
 
 @pytest.mark.parametrize(
@@ -651,3 +670,61 @@ def test_dcs_namespace_failure_is_shared_before_weights_or_resume(rollout_backen
         backend.update_weights_for_rollout(rollout_only=True)
     assert "push" not in events
     assert ("/continue_generation", None) not in events
+
+
+def test_steady_reuse_uses_lightweight_healthcheck_and_avoids_duplicate_create(monkeypatch):
+    backend = object.__new__(device_direct.DeviceDirectBackend)
+    backend.args = SimpleNamespace(
+        rollout_num_gpus_per_engine=1,
+        hybrid=False,
+        offload_rollout=False,
+        train_backend="megatron",
+        qwen_ple_skip_frozen_sync=False,
+    )
+    backend._megatron = SimpleNamespace(
+        mpu=SimpleNamespace(
+            get_data_parallel_rank=lambda **_kw: 0,
+            get_tensor_model_parallel_rank=lambda: 0,
+            get_pipeline_model_parallel_rank=lambda: 0,
+        )
+    )
+    backend.param_filter = WeightSyncFilter(backend.args, [])
+    backend.role_info = object()
+    backend.rollout_topology = {}
+    backend.rollout_engines = {}
+    backend._model_update_groups = None
+    backend._rollout_topology_signature = None
+
+    calls = {"create": 0, "health_generate": [], "rebuild": 0}
+    killed = []
+    topo = {"nodes": {"rollout": {"0": {"ip": "127.0.0.1", "port": 8000, "metadata": {"num_gpus_per_engine": 1}}}}}
+    backend._create_rollout_engines = lambda t: (
+        calls.__setitem__("create", calls["create"] + 1),
+        backend.rollout_engines.update({int(k): Mock() for k in t}),
+    )
+    backend._healthcheck_rollout_engines = lambda timeout_seconds=5, *, generate=None: (
+        calls["health_generate"].append(generate) or set()
+    )
+
+    def fake_rebuild():
+        calls["rebuild"] += 1
+        backend._model_update_groups = object()
+        backend._rollout_topology_signature = backend._rollout_topology_signature_of(backend.rollout_topology)
+
+    backend._rebuild_rollout_process_group = fake_rebuild
+    monkeypatch.setattr(device_direct.ray, "kill", lambda actor, **_kw: killed.append(actor))
+    monkeypatch.setattr(device_direct, "get_gloo_group", lambda: object())
+    monkeypatch.setattr(device_direct.dist, "get_rank", lambda *a, **kw: 0)
+    monkeypatch.setattr(device_direct.dist, "get_world_size", lambda *a, **kw: 1)
+    monkeypatch.setattr(device_direct.dist, "all_gather_object", lambda out, val, **kw: out.__setitem__(0, val))
+    monkeypatch.setattr(device_direct.dist, "broadcast_object_list", lambda *a, **kw: None)
+
+    # First sync: cold connect probes generate=None and creates engines once (no duplicate rebuild teardown).
+    backend.init_process_group_for_rollout(topo)
+    assert calls == {"create": 1, "health_generate": [None], "rebuild": 1}
+    assert killed == []
+
+    # Second sync with unchanged topology: lightweight generate=False healthcheck and no rebuild.
+    backend.init_process_group_for_rollout(topo)
+    assert calls == {"create": 1, "health_generate": [None, False], "rebuild": 1}
+    assert killed == []

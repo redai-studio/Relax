@@ -2,6 +2,8 @@
 
 from abc import ABC, abstractmethod
 
+from relax.backends.sglang import should_preload_qwen4_ple
+
 from .param_filter import WeightSyncFilter
 
 
@@ -23,7 +25,7 @@ class HfWeightIteratorBase(ABC):
         self.model = model
         self.model_name = model_name
         self.quantization_config = quantization_config
-        self.param_filter = WeightSyncFilter(args, model)
+        self.param_filter = WeightSyncFilter(args, model, preloaded_ple=should_preload_qwen4_ple(args))
 
     @abstractmethod
     def get_hf_weight_chunks(self, megatron_local_weights):

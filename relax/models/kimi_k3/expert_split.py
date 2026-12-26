@@ -33,7 +33,6 @@ def _forward_per_expert(
     expert_tp_size: int,
 ) -> torch.Tensor:
     """Apply the adapter using the per-expert fallback path."""
-
     linear_in_weight = self.linear_in()
     linear_out_weight = self.linear_out()
     outputs = []
@@ -67,7 +66,6 @@ def _forward_per_expert(
 
 def forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
     """Apply the local expert-specific LoRA update to grouped expert inputs."""
-
     expert_splits = self._extract_expert_splits(args, kwargs)
     total_tokens = sum(expert_splits)
     if total_tokens != x.shape[0]:

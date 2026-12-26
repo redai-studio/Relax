@@ -1026,9 +1026,8 @@ def test_reference_prefetch_returns_ready_layer_and_propagates_later_failure(
 def test_reference_int32_read_rejects_lossy_uint8_destination(published) -> None:
     _, store, body, _, ref, _ = published
     output = np.zeros((1, ref.topk), dtype=np.uint8)
-    with store.reader([ref]) as session:
-        with pytest.raises(ValueError, match="Invalid replay read layout"):
-            session.read_into(0, 0, [0], output, [0])
+    with store.reader([ref]) as session, pytest.raises(ValueError, match="Invalid replay read layout"):
+        session.read_into(0, 0, [0], output, [0])
     assert body.reads == 0
 
 

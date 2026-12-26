@@ -2,7 +2,6 @@
 """Validate installed runtime behavior and image build helper decisions on
 CPU."""
 
-import ast
 import subprocess
 from pathlib import Path
 
@@ -129,38 +128,31 @@ def test_fused_expert_dispatch_preserves_counts_and_gradients(monkeypatch):
         experts.TEGroupedMLP._fused_forward(module, hidden, counts, probs)
 
 
-def test_conv_backward_passes_strides_to_current_fla_kernel():
-    from types import SimpleNamespace
-
+def test_conv_backward_passes_strides_to_current_fla_kernel(monkeypatch):
     import torch
 
-    source = ROOT / "relax/models/qwen3_5/ops/causal_conv_backward.py"
-    fn = next(n for n in ast.parse(source.read_text()).body if isinstance(n, ast.FunctionDef))
+    from relax.models.qwen3_5.ops import causal_conv_backward
+
     launches = []
 
     class Kernel:
         def __getitem__(self, grid):
-            def launch(*, stride_dy_n, stride_dy_t, stride_dy_d, **kwargs):
-                assert (stride_dy_n, stride_dy_t, stride_dy_d) == kwargs["dy"].stride()
-                assert tuple(kwargs[f"stride_dx_{axis}"] for axis in "ntd") == kwargs["dx"].stride()
+            def launch(**kwargs):
+                launches.append(kwargs)
                 kwargs["dx"].copy_(kwargs["dy"])
                 kwargs["dw"].zero_()
-                launches.append(True)
 
             return launch
 
-    scope = {
-        "torch": torch,
-        "triton": SimpleNamespace(
-            next_power_of_2=lambda n: 1 << (n - 1).bit_length(), cdiv=lambda n, d: (n + d - 1) // d
-        ),
-        "causal_conv1d_bwd_kernel": Kernel(),
-    }
-    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(source), "exec"), scope)
+    monkeypatch.setattr(causal_conv_backward, "causal_conv1d_bwd_kernel", Kernel())
     x = torch.randn(1, 7, 10)[..., :4]
     dy = torch.randn(1, 7, 8)[..., ::2]
     dx = torch.empty(1, 7, 12)[..., :4]
-    result = scope["causal_conv1d_bwd"](x, dy, None, weight=torch.randn(4, 3), dx_out=dx)
+    result = causal_conv_backward.causal_conv1d_bwd(x, dy, None, weight=torch.randn(4, 3), dx_out=dx)
+
+    assert len(launches) == 1
+    for name, tensor in (("dy", dy), ("dx", dx)):
+        strides = tuple(launches[0][f"stride_{name}_{axis}"] for axis in "ntd")
+        assert strides == launches[0][name].stride() == tensor.stride()
     assert result[0].data_ptr() == dx.data_ptr()
     torch.testing.assert_close(result[0], dy)
-    assert launches == [True]

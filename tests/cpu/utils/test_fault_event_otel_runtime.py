@@ -363,10 +363,9 @@ def test_deferred_local_completion_keeps_completion_producer_context(make_runtim
     runtime.observe_snapshot(source.snapshot(["advantages"]))
     recovery = runtime.start_recovery("advantages", "local", 7)
     runtime.evidence(recovery, observed=7)
-    with runtime._lock:
-        with tracer.start_as_current_span("completion") as span:
-            origin = span.get_span_context()
-            runtime.complete_local(recovery)
+    with runtime._lock, tracer.start_as_current_span("completion") as span:
+        origin = span.get_span_context()
+        runtime.complete_local(recovery)
     with tracer.start_as_current_span("later-poller"):
         runtime._call(None)
     wait_for(lambda: drained(runtime))

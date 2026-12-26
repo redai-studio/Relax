@@ -117,10 +117,10 @@ def configure_mtp_detach_paths(args: argparse.Namespace, model: torch.nn.Module)
     for module in model.modules():
         config = getattr(module, "config", None)
         if config is not None and id(config) not in seen_configs:
-            setattr(config, "mtp_detach_embedding", "embedding" in detach_paths)
-            setattr(config, "mtp_detach_backbone", "backbone" in detach_paths)
-            setattr(config, "mtp_detach_lm_head", "lm-head" in detach_paths)
-            setattr(config, "mtp_detach_heads", detach_all_paths)
+            config.mtp_detach_embedding = "embedding" in detach_paths
+            config.mtp_detach_backbone = "backbone" in detach_paths
+            config.mtp_detach_lm_head = "lm-head" in detach_paths
+            config.mtp_detach_heads = detach_all_paths
             seen_configs.add(id(config))
 
         if isinstance(module, MultiTokenPredictionBlock):
@@ -902,7 +902,9 @@ def get_model_provider_func(
         Args:
             pre_process (bool, optional): Set to true if you need to compute embedings. Defaults to True.
             post_process (bool, optional): Set to true if you need to want to compute output logits/loss. Defaults to True.
-
+            vp_stage (int, optional): Virtual pipeline stage index of the model chunk to build.
+            config (TransformerConfig, optional): Transformer settings. Defaults to values derived from training args.
+            pg_collection: Optional collection of parallel process groups passed to the model.
 
         Returns:
             Union[GPTModel, megatron.legacy.model.GPTModel]: The returned model

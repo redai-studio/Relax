@@ -31,8 +31,9 @@ stays importable -- and the pure-tensor helpers stay testable -- without it.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any
 
 import torch
 
@@ -173,7 +174,7 @@ def strip_base_layer(name: str) -> str:
     return name.replace(_BASE_LAYER_SEGMENT, ".") if _BASE_LAYER_SEGMENT in name else name
 
 
-def _split_lora_param(name: str, adapter_name: str) -> Optional[tuple[str, str]]:
+def _split_lora_param(name: str, adapter_name: str) -> tuple[str, str] | None:
     """Return ``(module_stem, "lora_A"|"lora_B")`` for an adapter parameter.
 
     PEFT names them ``<stem>.lora_A.<adapter>.weight``. Returns ``None`` for a
@@ -279,7 +280,7 @@ class LoraSyncPlan:
         self,
         name: str,
         param: torch.Tensor,
-        gather_device: Optional[torch.device] = None,
+        gather_device: torch.device | None = None,
     ) -> torch.Tensor:
         """``tensor_source`` hook: full-gather ``param`` and fold its adapter
         in.
@@ -304,7 +305,7 @@ def build_lora_sync_plan(
     model: torch.nn.Module,
     *,
     adapter_name: str = LORA_ADAPTER_NAME,
-    scaling: Optional[float] = None,
+    scaling: float | None = None,
 ) -> LoraSyncPlan:
     """Build the merged-sync view of an injected ``model``.
 
@@ -360,7 +361,7 @@ def engine_adapter_state_dict(
     named_params: Sequence[tuple[str, torch.Tensor]],
     *,
     adapter_name: str = LORA_ADAPTER_NAME,
-    alpha: Optional[int] = None,
+    alpha: int | None = None,
 ) -> dict[str, torch.Tensor]:
     """Rename adapter tensors for SGLang's diffusion LoRA loader.
 

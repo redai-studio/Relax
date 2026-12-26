@@ -10,16 +10,20 @@ from __future__ import annotations
 
 import time
 from argparse import Namespace
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable, List, Optional, Tuple, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from relax.agentic.pipeline import GroupExport
 from relax.agentic.profile import mark_sample_agentic_event, mark_sample_agentic_event_once
 from relax.utils.tracing.decorators import trace_transfer
-from relax.utils.types import Sample
 
 
-TransferBatch = Tuple[int, Tuple[GroupExport, ...], bool]
+if TYPE_CHECKING:
+    from relax.utils.types import Sample
+
+
+TransferBatch = tuple[int, tuple[GroupExport, ...], bool]
 
 
 @trace_transfer(samples_arg="batch_samples", partition_arg="partition_id")
@@ -30,7 +34,7 @@ async def _transfer_batch_to_data_system(
     partition_id: int,
     data_system_client: Any,
     is_last: bool = False,
-    on_put_started: Optional[Callable[[], None]] = None,
+    on_put_started: Callable[[], None] | None = None,
 ) -> None:
     """Convert complete Samples and cross the TQ boundary.
 
@@ -38,7 +42,6 @@ async def _transfer_batch_to_data_system(
     driver step that owns this write: the domain keeps a previous and a current
     partition open at once.
     """
-
     from relax.utils.utils import put_rollout_batch
 
     samples = [sample for group in batch_samples for sample in group]
@@ -64,19 +67,17 @@ class _Partition:
     sealed: bool
     emit_eos: bool
     accepted_groups: int = 0
-    pending_batch: List[GroupExport] = field(default_factory=list)
+    pending_batch: list[GroupExport] = field(default_factory=list)
 
     @property
     def remaining_groups(self) -> int:
         """Derive partition debt from accepted write refs."""
-
         return self.target_groups - self.accepted_groups
 
     @property
     def ready_to_release(self) -> bool:
         """Report whether the sealed partition has no remaining or pending
         Groups."""
-
         return self.sealed and self.remaining_groups == 0 and not self.pending_batch
 
 
@@ -109,13 +110,12 @@ class TransferDomain:
                 else args.rollout_batch_size
             )
         self._fully_async = args.fully_async
-        self._previous_partition: Optional[_Partition] = None
-        self._current_partition: Optional[_Partition] = None
+        self._previous_partition: _Partition | None = None
+        self._current_partition: _Partition | None = None
 
     @property
     def total_debt(self) -> int:
         """Derive total quota debt from the active partition refs."""
-
         return sum(
             partition.remaining_groups
             for partition in (self._previous_partition, self._current_partition)
@@ -125,12 +125,10 @@ class TransferDomain:
     @property
     def previous_debt(self) -> int:
         """Return debt that must be filled before another partition opens."""
-
         return self._previous_partition.remaining_groups if self._previous_partition is not None else 0
 
     def open_partition(self, partition_id: int, target_groups: int, *, accepts_surplus: bool = False) -> None:
         """Open one physical partition with its target Group count."""
-
         previous = self._previous_partition
         current = self._current_partition
         if (previous is not None and previous.partition_id == partition_id) or (
@@ -149,7 +147,6 @@ class TransferDomain:
 
     def accept(self, group: GroupExport) -> None:
         """Accept one Group into its physical FIFO partition."""
-
         previous = self._previous_partition
         current = self._current_partition
         if previous is not None and previous.remaining_groups > 0:
@@ -167,10 +164,9 @@ class TransferDomain:
         partition.pending_batch.append(group)
         partition.accepted_groups += 1
 
-    def detach_ready_batches(self) -> Tuple[TransferBatch, ...]:
+    def detach_ready_batches(self) -> tuple[TransferBatch, ...]:
         """Detach each partition's ready snapshot after it reaches the
         waterline."""
-
         batches = []
         for partition in (self._previous_partition, self._current_partition):
             if partition is None or not partition.pending_batch:
@@ -183,12 +179,11 @@ class TransferDomain:
 
     def finish_current_partition(
         self,
-        surplus: Tuple[GroupExport, ...],
-    ) -> Tuple[TransferBatch, ...]:
+        surplus: tuple[GroupExport, ...],
+    ) -> tuple[TransferBatch, ...]:
         """Append DP-aligned completed refs, then finalize a dynamic
         partition."""
-
-        partition = cast(_Partition, self._current_partition)
+        partition = cast("_Partition", self._current_partition)
         partition.target_groups += len(surplus)
         for group in surplus:
             self.accept(group)
@@ -197,7 +192,6 @@ class TransferDomain:
 
     def _take_batch(self, partition: _Partition) -> TransferBatch:
         """Detach one complete batch from resident partition state."""
-
         batch = tuple(partition.pending_batch)
         partition.pending_batch.clear()
         for group in batch:
@@ -206,9 +200,8 @@ class TransferDomain:
         is_last = partition.emit_eos and partition.sealed and partition.remaining_groups == 0
         return partition.partition_id, batch, is_last
 
-    def flush_batches(self) -> Tuple[TransferBatch, ...]:
+    def flush_batches(self) -> tuple[TransferBatch, ...]:
         """Detach incomplete batches at a step or partition boundary."""
-
         batches = []
         for partition in (self._previous_partition, self._current_partition):
             if partition is None:
@@ -219,7 +212,6 @@ class TransferDomain:
 
     def release_finished_partitions(self) -> None:
         """Release physical partitions after the Pipeline gathers TQ tasks."""
-
         previous = self._previous_partition
         current = self._current_partition
         if previous is not None and previous.ready_to_release:
@@ -227,14 +219,13 @@ class TransferDomain:
         if self._previous_partition is None and current is not None and current.ready_to_release:
             self._current_partition = None
 
-    def pending_groups(self) -> Tuple[GroupExport, ...]:
+    def pending_groups(self) -> tuple[GroupExport, ...]:
         """Report accepted Groups that no batch has detached yet.
 
         Read before ``clear()`` so shutdown can record what it is about to
         discard: these Groups were admitted into a partition but never crossed
         the TQ boundary.
         """
-
         return tuple(
             group
             for partition in (self._previous_partition, self._current_partition)
@@ -244,6 +235,5 @@ class TransferDomain:
 
     def clear(self) -> None:
         """Release resident partition refs during terminal shutdown."""
-
         self._previous_partition = None
         self._current_partition = None

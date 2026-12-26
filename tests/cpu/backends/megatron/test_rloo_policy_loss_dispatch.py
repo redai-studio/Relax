@@ -7,16 +7,14 @@ import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
-
-
-torch = pytest.importorskip("torch")
+import torch
 
 
 def _load_loss_module():
     """Import the production loss module without requiring Megatron in CPU
     CI."""
     try:
-        import megatron.core  # noqa: F401
+        import megatron.core
     except ModuleNotFoundError:
         megatron = ModuleType("megatron")
         core = ModuleType("megatron.core")

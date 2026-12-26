@@ -6,10 +6,11 @@
 
 如果你想参与 Relax，但还没有确定要做什么，可以从以下入口寻找感兴趣的任务：
 
-- [第二期 Hackathon](https://github.com/redai-studio/Relax/issues/321)：查看本期任务、参与规则和认领方式，选择感兴趣的方向，单人或组队参与。
+- [Just Relax 日常开源](https://github.com/redai-studio/Relax/issues/1146)：查看热身文档任务、命题任务和参与规则，适合作为第一次向 Relax 提交贡献的入口。
+- [Just Relax 命题任务](https://github.com/redai-studio/Relax/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22Just%20Relax%3A%20task%22)：浏览当前开放的专题 Issue，从任务表中选择待认领的题目。
 - [Good first issue](https://github.com/redai-studio/Relax/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22)：适合初次参与项目的贡献者，可以从这里寻找入门任务。
 
-动手前，请先阅读任务说明和已有讨论，了解任务要求及当前进展。Hackathon 任务请按活动页面中的规则认领。
+动手前，请先阅读任务说明和已有讨论，了解任务要求及当前进展。Just Relax 命题任务请按对应 Issue 中的规则认领。如果当前有开放中的 Hackathon 期次，请按该活动页面中的规则认领。
 
 :::
 

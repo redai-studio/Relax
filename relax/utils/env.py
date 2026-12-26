@@ -10,7 +10,7 @@ variables at startup instead of letting them silently do nothing.
 """
 
 import os
-from typing import Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Tuple, TypeVar
+from typing import Any, Iterator, Mapping, TypeVar
 
 
 T = TypeVar("T")
@@ -26,7 +26,7 @@ T = TypeVar("T")
 # exports. Namespaces belonging to third-party components the training stack
 # configures (NCCL_, NVTE_, NVSHMEM_, SGLANG_, TQ_, SLURM_, RAY_, CUDA_, ...)
 # are excluded for the same reason: we neither own nor can enumerate them.
-OWNED_ENV_PREFIXES: Tuple[str, ...] = (
+OWNED_ENV_PREFIXES: tuple[str, ...] = (
     "RELAX_",
     "SLIME_",
 )
@@ -35,7 +35,7 @@ OWNED_ENV_PREFIXES: Tuple[str, ...] = (
 # generated at runtime by `utils/external/typer_utils.py::dataclass_cli` from
 # whatever dataclass a launcher script defines, so they cannot be enumerated
 # here even in principle.
-IGNORED_ENV_PREFIXES: Tuple[str, ...] = ("SLIME_SCRIPT_",)
+IGNORED_ENV_PREFIXES: tuple[str, ...] = ("SLIME_SCRIPT_",)
 
 _TRUE_VALUES = frozenset({"1", "t", "true", "y", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "f", "false", "n", "no", "off"})
@@ -46,7 +46,7 @@ _FALSE_VALUES = frozenset({"0", "f", "false", "n", "no", "off"})
 # non-secret (`RELAX_KERNEL_CACHE_KEY` is a cache identifier, not a
 # credential) only costs a line of diagnostic output, while missing a real
 # credential writes it to the log verbatim.
-_SENSITIVE_ENV_MARKERS: Tuple[str, ...] = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "PASSWD", "AUTH")
+_SENSITIVE_ENV_MARKERS: tuple[str, ...] = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "PASSWD", "AUTH")
 
 
 def mask_if_sensitive(env: str, value: Any) -> Any:
@@ -108,7 +108,7 @@ class EnvProperty:
 
     __slots__ = ("_env", "_type", "_default", "propagate")
 
-    def __init__(self, env: str, dtype: type, default: Optional[T] = None, *, propagate: bool = False) -> None:
+    def __init__(self, env: str, dtype: type, default: T | None = None, *, propagate: bool = False) -> None:
         self._env = env
         self._type = dtype
         self._default = default
@@ -119,7 +119,7 @@ class EnvProperty:
         """Name of the backing environment variable."""
         return self._env
 
-    def parse(self, raw: Optional[str]) -> Any:
+    def parse(self, raw: str | None) -> Any:
         """Convert a raw string to the declared type, ``None``/empty meaning
         default."""
         if raw is None or raw.strip() == "":
@@ -151,7 +151,7 @@ def validate_engram_table_mode(mode: str) -> str:
 
 
 class _EngramTableModeProperty(EnvProperty):
-    def parse(self, raw: Optional[str]) -> str:
+    def parse(self, raw: str | None) -> str:
         # An explicit empty value must not silently opt a host into locking the tables.
         return validate_engram_table_mode(self._default if raw is None else raw)
 
@@ -160,7 +160,7 @@ class _QSAFusedAttentionProperty(EnvProperty):
     """Keep the boolean switch compatible while allowing explicit versioned
     backends."""
 
-    def parse(self, raw: Optional[str]) -> Any:
+    def parse(self, raw: str | None) -> Any:
         value = raw.strip().lower() if raw is not None else ""
         if value in ("triton_v2", "triton_v3"):
             return value
@@ -190,6 +190,10 @@ class _EnvsMeta(type):
 class Envs(metaclass=_EnvsMeta):
     # ------------- GenRM -------------
     GENRM_SERVE_MAX_ONGOING_REQUESTS = EnvProperty("GENRM_SERVE_MAX_ONGOING_REQUESTS", int, 256)
+    GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS = EnvProperty(
+        "GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS", int, 2048, propagate=True
+    )
+    GENRM_OFFLOAD_RELEASE_TIMEOUT_S = EnvProperty("GENRM_OFFLOAD_RELEASE_TIMEOUT_S", float, 120.0, propagate=True)
     GENRM_ENGINE_RETRY_ATTEMPTS = EnvProperty("GENRM_ENGINE_RETRY_ATTEMPTS", int, 3)
     GENRM_ENGINE_CACHE_REFRESH_COOLDOWN_S = EnvProperty("GENRM_ENGINE_CACHE_REFRESH_COOLDOWN_S", float, 5.0)
 
@@ -353,6 +357,7 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_SFT_ROPE_FP32 = EnvProperty("RELAX_SFT_ROPE_FP32", bool, True, propagate=True)
     # Match Megatron's FP32 router projection/scores; 0 restores the legacy path.
     RELAX_SFT_ROUTER_FP32 = EnvProperty("RELAX_SFT_ROUTER_FP32", bool, True, propagate=True)
+    RELAX_PARQUET_LAZY_READ = EnvProperty("RELAX_PARQUET_LAZY_READ", bool, False, propagate=True)
     RELAX_JSONL_INDEX_WORKERS = EnvProperty("RELAX_JSONL_INDEX_WORKERS", int, 16, propagate=True)
     RELAX_PROCESSOR_POOL_SIZE = EnvProperty("RELAX_PROCESSOR_POOL_SIZE", int, None)
     TOKENIZERS_PARALLELISM = EnvProperty("TOKENIZERS_PARALLELISM", str, "true", propagate=True)
@@ -621,7 +626,7 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_FP8_BF16_SENDER_PRESERVE_UE8M0_GRID = EnvProperty("RELAX_FP8_BF16_SENDER_PRESERVE_UE8M0_GRID", str, "0")
 
 
-def iter_env_properties() -> Iterator[Tuple[str, EnvProperty]]:
+def iter_env_properties() -> Iterator[tuple[str, EnvProperty]]:
     """Yield every ``(attribute_name, binding)`` declared on
     :class:`Envs`."""
     for name, value in vars(Envs).items():
@@ -638,7 +643,7 @@ def propagated_env_vars() -> dict[str, str]:
     }
 
 
-def known_env_names() -> FrozenSet[str]:
+def known_env_names() -> frozenset[str]:
     """Every environment variable name declared on :class:`Envs`."""
     return frozenset(prop.env for _, prop in iter_env_properties())
 
@@ -660,7 +665,7 @@ def resolve_in(name: str, environment: Mapping[str, str]) -> Any:
 def format_effective_config() -> str:
     """Render the resolved value of every declared variable, for
     diagnostics."""
-    lines: List[str] = []
+    lines: list[str] = []
     for name, prop in sorted(iter_env_properties()):
         origin = "env" if is_env_set(prop.env) else "default"
         try:
@@ -671,7 +676,7 @@ def format_effective_config() -> str:
     return "Relax effective configuration:\n" + "\n".join(lines)
 
 
-def validate_env(extra_env: Optional[Mapping[str, str]] = None) -> None:
+def validate_env(extra_env: Mapping[str, str] | None = None) -> None:
     """Check the environment at startup. Two problems, deliberately handled
     with different severities.
 
@@ -698,13 +703,13 @@ def validate_env(extra_env: Optional[Mapping[str, str]] = None) -> None:
 
     logger = get_logger(__name__)
 
-    environment: Dict[str, str] = dict(os.environ)
+    environment: dict[str, str] = dict(os.environ)
     if extra_env:
         environment.update({str(key): str(value) for key, value in extra_env.items()})
 
     # Parse declared variables first, so that reading the settings below cannot
     # itself raise an unreported error.
-    invalid: List[str] = []
+    invalid: list[str] = []
     for _, prop in sorted(iter_env_properties()):
         try:
             prop.parse(environment.get(prop.env))

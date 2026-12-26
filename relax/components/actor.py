@@ -4,9 +4,8 @@ import asyncio
 import threading
 import time
 from argparse import Namespace
-from concurrent.futures import Future
 from contextlib import suppress
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any
 
 import ray
 from fastapi import FastAPI
@@ -34,11 +33,15 @@ from relax.utils.training.data_fields import build_async_train_data_fields, buil
 from relax.utils.training.intervals import should_save_checkpoint
 
 
+if TYPE_CHECKING:
+    from concurrent.futures import Future
+
+
 app = FastAPI()
 
 
 def _resolve_start_rollout_id(
-    configured_step: Optional[int],
+    configured_step: int | None,
     backend_step: int,
     *,
     explicitly_set: bool,
@@ -122,8 +125,8 @@ class Actor(Base):
 
         # Wired by controller in colocate mode. In fully_async / hybrid both
         # stay ``None`` and every barrier-guarded site short-circuits.
-        self._rollout_barrier: Optional[RolloutOffloadBarrier] = None
-        self._peer_barrier: Optional[PeerStepBarrier] = None
+        self._rollout_barrier: RolloutOffloadBarrier | None = None
+        self._peer_barrier: PeerStepBarrier | None = None
 
     def set_rollout_manager(self, rollout_manager: Any) -> None:
         """Set the rollout manager and initialize weights."""
@@ -159,8 +162,8 @@ class Actor(Base):
     def set_barriers(
         self,
         *,
-        rollout: Optional[RolloutOffloadBarrier] = None,
-        peers: Optional[PeerStepBarrier] = None,
+        rollout: RolloutOffloadBarrier | None = None,
+        peers: PeerStepBarrier | None = None,
     ) -> None:
         self._rollout_barrier = rollout
         self._peer_barrier = peers
@@ -188,7 +191,7 @@ class Actor(Base):
         rollout_only: bool = False,
         actor_fwd_only: bool = False,
         recovery_token: dict | None = None,
-        expected_rollout_actor_ids: Optional[list[str]] = None,
+        expected_rollout_actor_ids: list[str] | None = None,
         sync_step: int = 0,
     ) -> None:
         from relax.utils.fault_events.receipts import emit_receipt
@@ -221,7 +224,6 @@ class Actor(Base):
         This is a near-direct translation of the original run() logic but uses
         thread-safe access to `self.step` and respects a stop event.
         """
-
         try:
             while True:
                 if self._pending_sft_clear is not None and self._pending_sft_clear.done():
@@ -265,7 +267,7 @@ class Actor(Base):
                 self._finish_sft_clear()
             except Exception:
                 self._logger.exception("SFT partition cleanup also failed during shutdown")
-            error_msg = f"Actor training failed at step {self.step}: {type(e).__name__}: {str(e)}"
+            error_msg = f"Actor training failed at step {self.step}: {type(e).__name__}: {e!s}"
             self._logger.exception(error_msg)
             try:
                 # Acknowledge the report before waiting for the supervisor. A failed
@@ -441,7 +443,7 @@ class Actor(Base):
             self.actor_model.save_model(self.step, force_sync=self.step + 1 == self.config.num_rollout)
 
     @tracing.traced(tracing.stages.actor_step, step="step")
-    def train(self, step: int, clear_data: bool = True) -> Dict[str, Any]:
+    def train(self, step: int, clear_data: bool = True) -> dict[str, Any]:
         """Execute a single training step (for external control).
 
         This method is called by ServiceController/RLSP for fine-grained control.

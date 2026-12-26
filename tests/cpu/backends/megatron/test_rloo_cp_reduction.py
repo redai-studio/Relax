@@ -7,9 +7,9 @@ from __future__ import annotations
 from datetime import timedelta
 
 import pytest
-
-
-torch = pytest.importorskip("torch")
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 
 def _response_slices(total_length: int, response_length: int, rank: int, world_size: int) -> list[slice]:
@@ -29,8 +29,6 @@ def _response_slices(total_length: int, response_length: int, rank: int, world_s
 
 
 def _rloo_cp_worker(rank, world_size, init_file):
-    import torch.distributed as dist
-
     from relax.backends.megatron.cp_utils import get_cp_local_num_tokens, get_sum_of_sample_mean
     from relax.utils.training.ppo_utils import compute_rloo_leave_one_out_rewards
 
@@ -133,8 +131,6 @@ def _rloo_cp_worker(rank, world_size, init_file):
 )
 @pytest.mark.parametrize("world_size", [2, 4])
 def test_rloo_cp_production_reducer_matches_unsplit(tmp_path, world_size):
-    import torch.multiprocessing as mp
-
     init_file = tmp_path / f"gloo-{world_size}"
     mp.spawn(
         _rloo_cp_worker,

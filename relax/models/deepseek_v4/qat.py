@@ -14,10 +14,12 @@ import os
 import weakref
 from dataclasses import dataclass
 from types import MethodType
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import torch
 
 
