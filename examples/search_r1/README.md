@@ -249,6 +249,34 @@ The launcher accepts generic run controls through `NUM_ROLLOUT`, `ROLLOUT_BATCH_
 `GLOBAL_BATCH_SIZE`, `EVAL_INTERVAL`, `PROJECT_NAME`, `EXP_NAME`, and `DUMP_DETAILS_DIR`. `SEARCH_R1_MODE`,
 `SEARCH_R1_DATA_ROOT`, and `SEARCH_R1_RETRIEVER_URL` select the application mode and required assets.
 
+## Replay ready turns on one local decoder
+
+To measure how much time decoding together saves when several main or searcher requests are already waiting, put two to eight independent chat histories in `turns.json`. Set `steps` to the number of output tokens to replay for each turn. For example, use a short search and a longer answer.
+
+```json
+[
+  { "prompt": [{ "role": "user", "content": "Find the capital of Canada." }], "steps": 8 },
+  { "prompt": [{ "role": "user", "content": "Which river separates Ottawa from Gatineau?" }], "steps": 16 }
+]
+```
+
+```bash
+python -m examples.search_r1.benchmark_decode --model "$LOCAL_CHECKPOINT" --turns turns.json --device cuda:0
+```
+
+Use a local safetensors checkpoint with a chat template, full causal attention and a Transformers dynamic cache. The command uses FP32 and eager attention. The longest prompt plus the largest step count must fit the context window. Greedy generation runs for the requested steps even if it encounters EOS or an action marker.
+
+| Option             | Control                                | Candidate                                                                                                     |
+| ------------------ | -------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Default            | `serial` finishes each turn separately | `batch` prefills each prompt separately, left-pads KV rows and decodes them together                          |
+| `--compare-prefix` | `batch` as above                       | `shared` prefills an exact common token prefix once, copies its KV rows and prefills padded suffixes together |
+
+Prefix reuse is local to one batch. It leaves at least one token per suffix for the initial logits. If padding would eliminate the savings, the benchmark splits the group at the first differing token and tries each subgroup separately. Unmatched rows use independent prefill. All groups then decode together and drop rows as they finish. Outputs follow the original request order.
+
+The JSON report lists the original row indices and reused prefix length for each sharing group (`shared_groups`). It also reports how many input positions each path processed during prefill (`prefill_positions`), including padding. Fewer input positions do not guarantee lower latency or memory use.
+
+The JSON report excludes loading, tokenization and one warm-up pair. It includes prefill, KV packing, decoding and device synchronization. Timed pairs alternate execution order. Each pair must match token IDs exactly and token log probabilities within 0.001 in absolute value. The speedup is the control median divided by the candidate median. This replay does not run retrieval, managed rollout, training or SGLang.
+
 ## Attribution
 
 The prompt, action loop, answer normalization, EM reward, and retrieval protocol are adapted from
