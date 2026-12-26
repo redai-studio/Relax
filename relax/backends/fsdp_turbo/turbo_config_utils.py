@@ -68,7 +68,7 @@ def load_turbo_config(source: str | None) -> FSDPTurboConfig:
 
     config.relax_performance = PerformanceConfig.from_dict(payload.get("relax_performance"))
     # The inline JSON loader drops model-specific fields outside ModelConfig.
-    for key in ("ple_layer_ids", "long_sequence_chunking_plan"):
+    for key in ("ple_layer_ids", "long_sequence_chunking_plan", "enable_shared_expert_overlap"):
         if key in model_payload:
             setattr(config.model, key, model_payload[key])
     for _flag in (

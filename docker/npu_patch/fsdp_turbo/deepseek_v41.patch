@@ -386,10 +386,10 @@ index c6365df..89b71ba 100644
              selected = query.new_empty((batch, end - begin, 0), dtype=torch.int32)
          else:
 diff --git a/fsdp_turbo/ops/rope/rope_eager.py b/fsdp_turbo/ops/rope/rope_eager.py
-index f7e7996..4b06849 100644
+index 73f6fcc..11308d7 100644
 --- a/fsdp_turbo/ops/rope/rope_eager.py
 +++ b/fsdp_turbo/ops/rope/rope_eager.py
-@@ -34,7 +34,8 @@ def rope(
+@@ -36,7 +36,8 @@ def rope(
      if inverse:
          sin = -sin
      if interleaved:
@@ -400,7 +400,7 @@ index f7e7996..4b06849 100644
          left, right = value.chunk(2, -1)
      real = left * cos - right * sin
 diff --git a/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_eager.py b/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_eager.py
-index 738db77..7e9a3ea 100644
+index e1be88d..f319cad 100644
 --- a/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_eager.py
 +++ b/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_eager.py
 @@ -14,13 +14,22 @@
@@ -507,15 +507,15 @@ index 738db77..7e9a3ea 100644
          attention_scores = attention_scores.masked_fill(~selected_key_mask.unsqueeze(2), -torch.inf)
 
      # Materialize expanded views to avoid invalid NPU addresses on long sequences.
-@@ -193,6 +222,7 @@ def sparse_flash_mla_eager(
-     cu_seqlens_ori_kv: torch.Tensor | None = None,
-     cu_seqlens_cmp_kv: torch.Tensor | None = None,
-     tnd: PackedAttentionMetadata | None = None,
+@@ -327,6 +356,7 @@ def sparse_flash_mla_eager(
+     ori_key_rope: torch.Tensor | None = None,
+     cmp_key_rope: torch.Tensor | None = None,
+     ori_win_right: int = 0,
 +    gather_kv: _GatherKV = _gather_kv_rows,
  ) -> torch.Tensor | tuple[torch.Tensor, ...]:
      """Dispatch portable attention or explicit derivatives using one backend."""
-     if operation == "attention":
-@@ -211,6 +241,7 @@ def sparse_flash_mla_eager(
+     if query_rope is not None:
+@@ -363,6 +393,7 @@ def sparse_flash_mla_eager(
              cu_seqlens=cu_seqlens,
              cu_seqlens_ori_kv=cu_seqlens_ori_kv,
              cu_seqlens_cmp_kv=cu_seqlens_cmp_kv,
@@ -523,7 +523,7 @@ index 738db77..7e9a3ea 100644
          )
      if operation == "backward":
          return sparse_flash_mla_backward_eager(
-@@ -260,6 +291,12 @@ def sparse_flash_mla_eager(
+@@ -412,6 +443,12 @@ def sparse_flash_mla_eager(
      return output, torch.cat((logits, sinks), dim=-1).logsumexp(-1)
 
 

@@ -99,6 +99,8 @@ def log_runtime_config(actor: FSDPTurboTrainRayActor, scheduler_steps: int, warm
             record(f"model.{field}", getattr(text_model, field), f"model.text_config.{field}")
     if not hasattr(text_model, "num_hidden_layers") and hasattr(text_model, "n_layers"):
         record("model.num_hidden_layers", text_model.n_layers, "model.model_args.n_layers")
+    if hasattr(text_model, "enable_shared_expert_overlap"):
+        record("model.enable_shared_expert_overlap", text_model.enable_shared_expert_overlap, "model.model_args")
     if hasattr(text_model, "_attn_implementation"):
         record("model.attn_implementation", text_model._attn_implementation, "text model attention registry key")
     if any(getattr(cfg, "model_type", None) == "qwen4_exp" for cfg in (model, text_model)):

@@ -103,6 +103,7 @@ def build_model(checkpoint: str, tokenizer: Any, config: Any, dtype: torch.dtype
             max_seq_len=math.ceil(config.data.max_seq_length / PAD_MULTIPLE) * PAD_MULTIPLE,
             enable_long_sequence_chunking=True,
             long_sequence_chunking_plan=getattr(config.model, "long_sequence_chunking_plan", {}),
+            enable_shared_expert_overlap=getattr(config.model, "enable_shared_expert_overlap", False),
         ),
         tokenizer=tokenizer,
         engram_storage_backend=config.model.engram_storage_backend,
