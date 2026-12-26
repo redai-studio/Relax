@@ -4445,6 +4445,8 @@ def apply_custom_config_overrides(args) -> None:
     _validate_reinforce_plus_plus_args(args, is_offline=False)
     validate_algorithm_args(args)
     validate_reward_side_kl(args, is_offline=False)
+    if getattr(args, "use_opd", False):
+        validate_opd_args(args, is_offline=False, log=logger)
     validate_update_schedule(args)
     # The derivation, then the validator that reads what it writes. Re-running
     # the validator alone rejected a legitimate config: a YAML switching
