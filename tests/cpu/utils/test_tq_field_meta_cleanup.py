@@ -5,11 +5,10 @@
 import pickle
 
 import torch
+import transfer_queue.controller as module
 
 
 def _partition(shapes):
-    import transfer_queue.controller as module
-
     partition = module.DataPartitionStatus("replay_bodies")
     indexes = list(shapes)
     partition.global_indexes.update(indexes)
@@ -27,8 +26,6 @@ def _partition(shapes):
 
 
 def test_clear_preserves_shape_overwrites_transitions_and_empty_reset():
-    import transfer_queue.controller as module
-
     partition = module.DataPartitionStatus("replay_bodies")
     partition.global_indexes.update(range(4))
 

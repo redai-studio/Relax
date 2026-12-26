@@ -6,12 +6,16 @@ import importlib.util
 import io
 import json
 import os
+import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from ray.dashboard.modules.job import cli
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -20,7 +24,6 @@ WRAPPER = ROOT / "scripts/entrypoint/ray-bin/ray"
 
 @pytest.fixture
 def wrapper(monkeypatch):
-    importlib.import_module("ray.dashboard.modules.job.cli")
     loader = importlib.machinery.SourceFileLoader("ray_status_wrapper", str(WRAPPER))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
@@ -86,8 +89,6 @@ def test_ids_auth_and_entrypoint_arguments(wrapper, monkeypatch, id_args):
 
 @pytest.mark.parametrize("status", ["SUCCEEDED", "STOPPED", "FAILED", "RUNNING", "PENDING"])
 def test_only_successful_terminal_state_passes(wrapper, monkeypatch, status):
-    from ray.dashboard.modules.job import cli
-
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"address": "http://test", "submission_id": "job"})))
     calls = []
 
@@ -146,8 +147,6 @@ def test_path_wrapper_supports_command_subshell_and_stdbuf(tmp_path):
 
 
 def test_cross_checkout_source_keeps_native_ray(tmp_path):
-    import shutil
-
     native = tmp_path / "bin/ray"
     native.parent.mkdir()
     native.write_text("#!/bin/sh\necho native\n")
@@ -175,9 +174,6 @@ def test_cross_checkout_source_keeps_native_ray(tmp_path):
 
 
 def test_sigterm_forwards_and_reaps_native_cli(tmp_path):
-    import signal
-    import time
-
     pidfile = tmp_path / "child.pid"
     child = (
         f"import os,time;from pathlib import Path;Path({str(pidfile)!r}).write_text(str(os.getpid()));time.sleep(60)"
