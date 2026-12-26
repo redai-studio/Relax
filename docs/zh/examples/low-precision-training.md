@@ -258,9 +258,15 @@ pip install -e . --no-build-isolation
 
 ## Qwen4-35B-A3B FP8 在线量化
 
-Qwen4 的 OpenR1MM 配方直接用 BF16 HF checkpoint，`--hf-checkpoint` 和 `--load` 指向同一个目录，无需跑 `convert_hf_to_fp8.py`。脚本在导入 Transformer Engine 前设置 `NVTE_FP8_BLOCK_SCALING_FP32_SCALES=1`，训练侧用 `--fp8-format e4m3 --fp8-recipe blockwise`，权重按 128×128、激活按 1×128 分块。
+Qwen4 的 OpenR1MM 配方（`examples/models/qwen4/scripts/run-qwen4-35B-A3B-openr1mm-fp8-16xh800.sh`）直接使用 BF16 HF checkpoint，将 `--hf-checkpoint` 和 `--load` 指向同一个本地目录，无需提前运行 `convert_hf_to_fp8.py`。训练侧开启 `--fp8-format e4m3 --fp8-recipe blockwise`，权重按 `128×128`、激活按 `1×128` 分块。
 
-Rollout 侧用 `--sglang-quantization fp8`，通过 `--sglang-json-model-override-args` 传入 `quantization_config`。`"routed_experts_only": true` 将 Relax 的在线量化和定向 Refit 限定在主模型路由专家的 gate / up / down 投影，权重和 FP32 的 `weight_scale_inv` 一起发送。还需在 `modules_to_not_convert` 中列出共享专家、attention、视觉塔和 MTP 等模块，让 SGLang 保留它们的原始精度。
+Rollout 侧开启 `--sglang-quantization fp8`，并通过 `--sglang-json-model-override-args` 传入 `quantization_config`。设置 `"routed_experts_only": true` 后，Relax 仅对主干解码器路由专家的 `gate` / `up` / `down` 投影做在线量化和定向 Refit，权重与 FP32 的 `weight_scale_inv` 成对发送；其余模块（共享专家、Attention、视觉塔、PLE、MTP 等）列入 `modules_to_not_convert`，由 SGLang 保留原始精度。
+
+如需参考该配方自行改写脚本，需满足以下三项代码侧强校验条件：
+
+- **FP32 scale 环境变量透传**：必须在导入 Transformer Engine 之前生效 `NVTE_FP8_BLOCK_SCALING_FP32_SCALES=1`，并通过 `RELAX_PROPAGATE_ENV_VARS` 或 `--train-env-vars` 透传到所有 Ray 训练 worker。
+- **训练侧启用 Grouped GEMM**：必须开启 `--moe-grouped-gemm`，否则含主干解码层的 PP stage 无法匹配分组路由专家模块，初始化时会直接报错。
+- **忽略列表不得包含主干路由专家**：`modules_to_not_convert`（或 `ignored_layers`）不能匹配主干解码器的路由专家（例如 `layers.0.mlp.experts`、`mlp.experts` 等），否则训练配置、布局校验与在线量化入口会直接抛 `ValueError`；共享专家（`mlp.shared_expert*`）、路由器（`mlp.gate`）和 `mtp` 可正常列入。
 
 ## Kimi-K2.6 256xGPU INT4 QAT（文本 & 多模态）
 

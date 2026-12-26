@@ -145,8 +145,8 @@
 | 参数 / 配置 | 与 Shard P2P 的关系 | 行为说明 |
 | --- | --- | --- |
 | `--use-direct-gpu-weight-sync` | **互斥（Shard P2P 优先）** | 二者不叠加运行；当 Shard P2P 通过准入时，自动关闭 Actor GPU 权重保留直传（`actor_weight_retention_requested=False`）。 |
-| `--colocate-expert-weight-routing` / 自动 BF16 专家路由 | **互斥（Shard P2P 替代）** | Shard P2P 已统一覆盖普通 TP 与 BF16 路由专家直传；启用时自动抑制原生专家路由路径。 |
-| `--qwen-ple-skip-frozen-sync` | **兼容** | Shard P2P 遵循 `param_filter`；首轮 PLE 大表走原生路径逐分片回退（`iter_ple_shards`），后续步同样跳过。 |
+| `--colocate-expert-weight-routing` / 自动专家路由（BF16 / FP8） | **互斥（Shard P2P 替代）** | Shard P2P 已统一覆盖普通 TP 与 BF16 / Blockwise FP8 路由专家直传；启用时自动抑制原生专家路由路径。 |
+| `--qwen-ple-skip-frozen-sync` | **兼容** | Shard P2P 遵循 `param_filter`；默认首轮 PLE 大表走原生路径逐分片回退（`iter_ple_shards`），后续步跳过。共卡本地同源 Qwen4 下若同时开启 `--sglang-load-format dummy` 与 `--sglang-qwen4-preload-ple`，首轮也会一并跳过。 |
 | `--update-weight-buffer-size` | **仅作用于回退参数** | 仅限制局部回退参数的分桶上限（Colocate 使用 `min(128 MiB, --update-weight-buffer-size)`，Fully Async 使用配置值本身）；主力直传缓冲大小由 `--shard-p2p-staging-buffer-size` 控制。 |
 | `UCX_*` 环境变量 | **一般无需手工设置** | Shard P2P 通过 NIXL 局部 `engine_config` 传入 `RCACHE_ENABLE=n,CUDA_IPC_CACHE=n,TLS=^rc_gda`，不污染全局 `os.environ`，避免 UCX `rc_gda` 在多卡 Colocate 下每卡多占约 `3.5 GiB` 跨卡 CUDA Context。 |
 
@@ -161,7 +161,7 @@
 
 ## 相关文档
 
-- [权重更新流水线优化](./update-weights-pipeline.md) — 原生 Colocate 同步流水线、通信组保留与自动 BF16 专家路由
+- [权重更新流水线优化](./update-weights-pipeline.md) — 原生 Colocate 同步流水线、通信组保留与自动专家路由
 - [全异步训练流水线](./fully-async-training.md) — Fully Async 分离式架构与 DCS 权重分发流程
 - [Hybrid 混合训练模式](./hybrid-training.md) — Hybrid 架构下复用 DCS 与 Shard P2P 同步权重
 - [权重同步参数过滤](./weight-sync-filter.md) — 冻结 Qwen PLE 大表的权重省传配置

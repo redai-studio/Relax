@@ -47,7 +47,7 @@ export QWEN38_PLE_CPU_OFFLOAD=1
 
 CPU offload 仍使用 `QWEN38_PLE_CPU_OFFLOAD`，不是 `QWEN4_PLE_CPU_OFFLOAD`。`--train-env-vars` 将其配置到训练 worker；已有 JSON 字段应合并，避免重复声明覆盖其它配置。模型和数据路径、并行方式及资源分配沿用原 Qwen4 训练配置。现有 Qwen4 SFT 脚本没有 Rollout 接收方，不能用它验证权重同步省传。
 
-Qwen4 OpenR1MM 共卡配方在上述配置下使用 `--sglang-load-format dummy`、`--sglang-ple-offload-embedding` 和 `--sglang-qwen4-preload-ple`。更新 SGLang 补丁后，Rollout 接收方启动或重建时直接从 HF checkpoint 读取冻结的 PLE 分片，因此首次同步和重连后也不发送这张表。raw ActorFwd / Reference 仍需首次全量同步。
+Qwen4 OpenR1MM 共卡配方在上述配置下使用 `--sglang-load-format dummy`、`--sglang-ple-offload-embedding` 和 `--sglang-qwen4-preload-ple`。更新 SGLang 补丁后，Rollout 接收方启动或重建时直接从 HF checkpoint 读取冻结的 PLE 分片，因此首次同步和重连后也不发送这张表。raw ActorFwd / Reference 仍需首次全量同步。该预加载仅在本地同源 checkpoint（`--hf-checkpoint`、`--load` 或回退 `--ref-load` 及 `--sglang-hf-checkpoint` 指向同一本地目录）下生效；S3 路径或异源加载会自动回退首轮同步。
 
 ## 推理端权重卸载
 
