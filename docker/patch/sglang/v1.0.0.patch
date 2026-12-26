@@ -1466,7 +1466,7 @@ index ffc3133..723ff52 100644
 +        **_gdn_gate_flags(a),
      )
 diff --git a/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py b/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py
-index cfbb695..27a2ee7 100644
+index cfbb695..8c19fec 100644
 --- a/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py
 +++ b/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py
 @@ -8,2 +8,6 @@ import triton.language as tl
@@ -1476,12 +1476,14 @@ index cfbb695..27a2ee7 100644
 +    _gdn_log_decay,
 +)
  from sglang.srt.environ import envs
-@@ -253,2 +257,4 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
+@@ -253,3 +257,6 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
      MATCH_CUTEDSL_DECODE: tl.constexpr = False,
 +    GDN_BF16_EXP: tl.constexpr = False,
 +    STABLE_LOG1P: tl.constexpr = False,
      ROUND_STATE_TO_BF16: tl.constexpr = False,
-@@ -409,11 +415,5 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
++    ROUND_BETA_TO_INPUT_DTYPE: tl.constexpr = False,
+ ):
+@@ -409,11 +416,5 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
              else:
 -                # Compute g = -exp(A_log) * softplus(a + dt_bias)
 -                beta_x = softplus_beta * x
@@ -1495,13 +1497,27 @@ index cfbb695..27a2ee7 100644
                  )
 -                b_g = -tl.exp(b_A_log) * softplus_x
 
-@@ -806,2 +806,6 @@ def fused_sigmoid_gating_delta_rule_update(
+@@ -422,2 +423,5 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
+             b_beta = b_b
++        elif ROUND_BETA_TO_INPUT_DTYPE:
++            # Match packed GDN decode: round beta before the FP32 state update.
++            b_beta = tl.sigmoid(b_b).to(b.dtype.element_ty).to(tl.float32)
+         else:
+@@ -635,2 +639,3 @@ def fused_sigmoid_gating_delta_rule_update(
+     match_cutedsl_decode: bool = False,
++    round_beta_to_input_dtype: bool = False,
+ ):
+@@ -806,2 +811,6 @@ def fused_sigmoid_gating_delta_rule_update(
          USE_LOWER_BOUND=lower_bound is not None,
 +        **_gdn_gate_flags(
 +            None if is_kda else a,
 +            stable=T == 1 and not cache_ring and intermediate_states_buffer is None and retrieve_parent_token is None,
 +        ),
          DISABLE_STATE_UPDATE=disable_state_update,
+@@ -826,2 +835,3 @@ def fused_sigmoid_gating_delta_rule_update(
+         ROUND_STATE_TO_BF16=round_state_to_bf16,
++        ROUND_BETA_TO_INPUT_DTYPE=round_beta_to_input_dtype,
+         num_warps=num_warps,
 diff --git a/python/sglang/kernels/ops/attention/triton_gdn_fused_proj.py b/python/sglang/kernels/ops/attention/triton_gdn_fused_proj.py
 index 643cb93..9be4a48 100644
 --- a/python/sglang/kernels/ops/attention/triton_gdn_fused_proj.py
@@ -6350,7 +6366,7 @@ index 5a36598..233b88f 100644
 +        self.ape_converted = True
 
 diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
-index 24fd722..a4e131d 100644
+index 24fd722..557a9f6 100644
 --- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
 +++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
 @@ -1 +1,2 @@
@@ -6366,6 +6382,11 @@ index 24fd722..a4e131d 100644
 +        or os.environ.get("RELAX_GDN_PREFILL_FULLCORE") == "1"
 +        or os.environ.get("RELAX_GDN_PREFILL_BETA_BF16") == "1"
          or get_exec().deterministic.enable_deterministic_inference
+@@ -381,3 +386,3 @@ class GDNKernelDispatcher:
+     ):
+-        triton_kernel = TritonGDNKernel()
++        triton_kernel = TritonGDNKernel(match_packed_decode=decode_backend.is_triton())
+         self.tree_verify_kernel = triton_kernel
 @@ -1350,2 +1355,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
 +    def _use_fp32_snapshots(self, ssm_states: torch.Tensor) -> bool:
@@ -6443,7 +6464,7 @@ index 17bd633..5be2efd 100644
 +        o = self._write(o=o, values=track_chunk_idx)
          o = self._write(o=o, values=track_conv_start)
 diff --git a/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py b/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
-index 90709c9..c521989 100644
+index 90709c9..59efba2 100644
 --- a/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
 +++ b/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
 @@ -46,2 +46,5 @@ class TritonGDNKernel(LinearAttnKernelBase):
@@ -6452,7 +6473,15 @@ index 90709c9..c521989 100644
 +    # checkpoints fall back to the per-chunk states, rounded to the activation dtype.
 +    supports_track_state_snapshot: bool = not is_cpu() and not is_npu() and not is_xpu()
      # The chunk kernel steps slots by the pool's stride(0) in int64.
-@@ -201,2 +204,8 @@ class TritonGDNKernel(LinearAttnKernelBase):
+@@ -49,2 +52,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
+
++    def __init__(self, *, match_packed_decode: bool = False):
++        self._verify_kwargs = {}
++        if match_packed_decode and self.supports_packed_decode and not is_xpu():
++            self._verify_kwargs["round_beta_to_input_dtype"] = True
++
+     def packed_decode(
+@@ -201,2 +209,8 @@ class TritonGDNKernel(LinearAttnKernelBase):
              output_args = {"out": out, "output_indices": output_indices}
 +        track_args = {}
 +        if self.supports_track_state_snapshot:
@@ -6461,10 +6490,14 @@ index 90709c9..c521989 100644
 +                "track_chunk_idx": kwargs.get("track_chunk_idx"),
 +            }
          # Static tables of a CUDA-graph captured prefill (gdn_prefill_graph.py).
-@@ -237,2 +246,3 @@ class TritonGDNKernel(LinearAttnKernelBase):
+@@ -237,2 +251,3 @@ class TritonGDNKernel(LinearAttnKernelBase):
              **inplace_update_args,
 +            **track_args,
              **graph_table_args,
+@@ -281,2 +296,3 @@ class TritonGDNKernel(LinearAttnKernelBase):
+             retrieve_parent_token=retrieve_parent_token,
++            **self._verify_kwargs,
+         )
 diff --git a/python/sglang/srt/layers/attention/qsa/graph_metadata.py b/python/sglang/srt/layers/attention/qsa/graph_metadata.py
 index 3ac793f..96c3ce4 100644
 --- a/python/sglang/srt/layers/attention/qsa/graph_metadata.py
