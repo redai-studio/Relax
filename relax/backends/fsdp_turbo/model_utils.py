@@ -840,7 +840,11 @@ def finalize_consistency_metrics(metrics: dict[str, float]) -> None:
     """Convert accumulated centered sums into step-level ratios in place.
 
     Called after the data-group all-reduce. The centered sums and counts are
-    removed so the step log keeps only interpretable values.
+    removed so the step log keeps only interpretable values. The per-position
+    buckets collapse into one unsuffixed ``train_rollout_{prob,logprob}_abs_diff``
+    (token-count-weighted over every supervised token, same name as the Megatron
+    metric), so runs whose tokens all sit in one bucket (e.g. one-token
+    responses) still report an overall diff.
     """
     count = metrics.pop("train_rollout_prob_count", None)
     if count is None:
@@ -867,6 +871,9 @@ def finalize_consistency_metrics(metrics: dict[str, float]) -> None:
         if any(value is None for value in values):
             continue
         metrics[f"train_rollout_{label}_pearson"] = _pearson_from_sums(n, *values, minimum_n=0.0)
+    total_count = 0.0
+    total_prob_sum = 0.0
+    total_lp_sum = 0.0
     for name in _CONSISTENCY_BUCKET_NAMES:
         bucket_count = metrics.pop(f"train_rollout_bucket_count_{name}", None)
         prob_sum = metrics.pop(f"train_rollout_prob_abs_sum_{name}", None)
@@ -875,8 +882,16 @@ def finalize_consistency_metrics(metrics: dict[str, float]) -> None:
             continue
         if prob_sum is not None:
             metrics[f"train_rollout_prob_abs_diff_{name}"] = prob_sum / bucket_count
+            total_prob_sum += prob_sum
         if lp_sum is not None:
             metrics[f"train_rollout_logprob_abs_diff_{name}"] = lp_sum / bucket_count
+            total_lp_sum += lp_sum
+        total_count += bucket_count
+    if total_count > 0.0:
+        # Token-count-weighted, not a mean of bucket means: the buckets hold
+        # very different token counts (long responses concentrate in "64p").
+        metrics["train_rollout_prob_abs_diff"] = total_prob_sum / total_count
+        metrics["train_rollout_logprob_abs_diff"] = total_lp_sum / total_count
 
 
 def grpo_microbatch_loss(

@@ -2,6 +2,7 @@
 """Step-log naming: the p99 key is a max over per-microbatch p99s."""
 
 import json
+import math
 
 import pytest
 import torch
@@ -33,6 +34,48 @@ def test_p99_key_names_the_max_over_microbatches() -> None:
 def test_micro_metrics_keys_match_the_empty_rank_key_set() -> None:
     # Every data-group rank must contribute the same keys to the step all-reduce.
     assert set(_micro_metrics()) == set(_empty_consistency_metrics())
+
+
+def test_finalize_unsuffixed_diff_weights_buckets_by_token_count() -> None:
+    # Positions 0, 1, 2 land in buckets "0" (1 token) and "1_3" (2 tokens): the
+    # unsuffixed diff is the token-count-weighted mean, not a mean of the two
+    # bucket means (which would give 0.75 instead of 1.0 for the logprob side).
+    train = [torch.tensor([0.0, 0.0, 3.0])]
+    rollout = [torch.tensor([0.0, 0.0, 0.0])]
+    metrics = _consistency_micro_metrics(
+        train, rollout, [torch.tensor([1.0, 1.0, 1.0])], microbatch=[0], rollout_id=None
+    )
+
+    finalize_consistency_metrics(metrics)
+
+    assert metrics["train_rollout_logprob_abs_diff"] == pytest.approx(1.0)  # (0 + 0 + 3) / 3
+    assert metrics["train_rollout_prob_abs_diff"] == pytest.approx((math.e**3 - 1) / 3)
+    assert metrics["train_rollout_logprob_abs_diff_0"] == pytest.approx(0.0)
+    assert metrics["train_rollout_logprob_abs_diff_1_3"] == pytest.approx(1.5)
+
+
+def test_finalize_unsuffixed_diff_survives_single_bucket_tokens() -> None:
+    # One-token responses: every supervised token sits at position 0, so only
+    # bucket "0" is populated and the unsuffixed diff must equal it.
+    train = [torch.tensor([5.0]), torch.tensor([2.0])]
+    rollout = [torch.tensor([4.0]), torch.tensor([2.0])]
+    masks = [torch.tensor([1.0]), torch.tensor([1.0])]
+    metrics = _consistency_micro_metrics(train, rollout, masks, microbatch=[0, 1], rollout_id=None)
+
+    finalize_consistency_metrics(metrics)
+
+    assert metrics["train_rollout_logprob_abs_diff"] == pytest.approx(0.5)  # (1 + 0) / 2
+    assert metrics["train_rollout_logprob_abs_diff_0"] == pytest.approx(0.5)
+    assert "train_rollout_logprob_abs_diff_1_3" not in metrics
+
+
+def test_finalize_emits_no_diff_without_supervised_tokens() -> None:
+    metrics = _empty_consistency_metrics()
+
+    finalize_consistency_metrics(metrics)
+
+    assert "train_rollout_logprob_abs_diff" not in metrics
+    assert "train_rollout_logprob_abs_diff_0" not in metrics
 
 
 def _shared_shifts(logprobs: torch.Tensor) -> dict[str, float]:

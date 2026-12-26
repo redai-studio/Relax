@@ -999,15 +999,22 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             logger.info(
                 f"[fsdp_turbo] rollout={rollout_id}: recomputing old log-probs ({len(microbatches)} microbatches)"
             )
-            rollout_data["log_probs"] = compute_rollout_log_probs(
-                self.turbo,
-                rollout_data,
-                microbatches,
-                device,
-                temperature=self.args.rollout_temperature,
-                routing_replay=self._routing_replay,
-                rollout_id=rollout_id,
-            )
+            # The recompute is forward-only inference, not training: split it out of
+            # actor_train into its own "log_probs" interval (Megatron parity) so
+            # perf/actor_train_tflops/mfu stay compute-only; the full-step "train"
+            # window still covers it, so perf/step_time is unchanged.
+            Timer().end("actor_train")
+            with timer("log_probs"):
+                rollout_data["log_probs"] = compute_rollout_log_probs(
+                    self.turbo,
+                    rollout_data,
+                    microbatches,
+                    device,
+                    temperature=self.args.rollout_temperature,
+                    routing_replay=self._routing_replay,
+                    rollout_id=rollout_id,
+                )
+            Timer().start("actor_train")
             logger.info(f"[fsdp_turbo] rollout={rollout_id}: old log-probs done")
 
         consistency_shifts = None

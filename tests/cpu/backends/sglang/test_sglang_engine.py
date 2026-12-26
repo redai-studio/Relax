@@ -1999,3 +1999,61 @@ def test_frozen_ple_rejects_incompatible_policy_before_launch(sglang_engine_modu
     server_args = {"load_format": "auto", "enable_weights_cpu_backup": True, "model_path": str(tmp_path)}
     with pytest.raises(ValueError, match=error):
         engine._init_normal(server_args | override)
+
+
+@pytest.mark.parametrize("turbo_config", ["present", None])
+def test_debug_rollout_only_applies_turbo_override_only_with_config(
+    monkeypatch, sglang_engine_module, tmp_path, turbo_config
+):
+    # Dropping the launch script's --sglang-json-model-override-args left the
+    # engine's Turbo-config recomputation as the only override source; a
+    # rollout-only debug launch that explicitly passes --turbo-config must
+    # still apply it, while the config-less debug path stays untouched.
+    module = sglang_engine_module
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_exp"}))
+    args = SimpleNamespace(
+        hf_checkpoint=str(tmp_path),
+        teacher_hf_checkpoint=str(tmp_path),
+        sglang_router_ip=None,
+        sglang_router_port=None,
+        rollout_external=False,
+        opd_teacher_delta_dir=None,
+        loss_type="policy_loss",
+        sft_predict_interval=None,
+        debug_rollout_only=True,
+        lora_rank=0,
+        lora_merge_mode=False,
+        train_backend="fsdp_turbo",
+        optimize_routing_replay=False,
+        sglang_external_model_package=None,
+        warm_hf_checkpoint_page_cache=False,
+        turbo_config=str(tmp_path / "turbo.yaml") if turbo_config else None,
+    )
+    server_args = dict(
+        host="localhost", port=1234, node_rank=0, model_path=str(tmp_path), load_format="auto", dp_size=1
+    )
+    engine = module.SGLangEngine(args, rank=0)
+    monkeypatch.setattr(module, "_compute_server_args", lambda *a, **k: (server_args, []))
+    monkeypatch.setattr(engine, "get_pid_and_node_id", lambda: {}, raising=False)
+    monkeypatch.setattr(module, "resolve_s3_model_metadata_to_shm", lambda path, _args: path)
+    captured = {}
+
+    def fake_override(config_path, model_path, existing=None):
+        captured["config"] = config_path
+        return '{"num_hidden_layers": 2}'
+
+    monkeypatch.setattr("relax.backends.fsdp_turbo.turbo_config_utils.get_turbo_sglang_model_override", fake_override)
+    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+    monkeypatch.setattr(module, "ServerArgs", SimpleNamespace)
+    launched = {}
+    monkeypatch.setattr(module, "launch_server_process", lambda server, **kwargs: launched.update(vars(server)))
+    engine.init(
+        "localhost:8000", 8001, 8002, host="localhost", skip_router_registration=True, skip_dcs_registration=True
+    )
+
+    if turbo_config:
+        assert captured["config"] == str(tmp_path / "turbo.yaml")
+        assert launched["json_model_override_args"] == '{"num_hidden_layers": 2}'
+    else:
+        assert not captured
+        assert "json_model_override_args" not in launched
