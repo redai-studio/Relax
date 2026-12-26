@@ -1,19 +1,24 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import argparse
+from importlib import import_module
 from types import SimpleNamespace
 
 import pytest
 import torch
-from megatron.core.optimizer import OptimizerConfig
-from megatron.core.optimizer.optimizer import param_group_identifier_keys
 
-from relax.backends.megatron.model import (
+
+import_module("megatron.training.arguments")
+
+from megatron.core.optimizer import OptimizerConfig  # noqa: E402
+from megatron.core.optimizer.optimizer import param_group_identifier_keys  # noqa: E402
+
+from relax.backends.megatron.model import (  # noqa: E402
     _build_optimizer_config_overrides,
     _is_vit_parameter_name,
     _validate_vit_lr_trainable_params,
 )
-from relax.utils.arguments import get_slime_extra_args_provider
+from relax.utils.arguments import get_slime_extra_args_provider  # noqa: E402
 
 
 def test_vit_lr_argument_is_optional_and_parses_value():

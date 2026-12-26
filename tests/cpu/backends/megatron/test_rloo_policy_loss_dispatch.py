@@ -2,6 +2,7 @@
 
 """Smoke coverage for RLOO dispatch through Megatron's policy loss."""
 
+import importlib
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -27,15 +28,12 @@ def _load_loss_module():
             }
         )
         try:
-            import relax.backends.megatron.loss as loss_module
+            return importlib.import_module("relax.backends.megatron.loss")
         finally:
             sys.modules.pop("megatron.core.mpu", None)
             sys.modules.pop("megatron.core", None)
             sys.modules.pop("megatron", None)
-        return loss_module
-    import relax.backends.megatron.loss as loss_module
-
-    return loss_module
+    return importlib.import_module("relax.backends.megatron.loss")
 
 
 loss_module = _load_loss_module()
