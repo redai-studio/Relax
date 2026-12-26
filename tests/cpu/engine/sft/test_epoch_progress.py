@@ -1,13 +1,13 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-import ast
 import sys
 from argparse import Namespace
-from pathlib import Path
-from types import ModuleType
+from contextlib import nullcontext
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from relax.backends.megatron import model as model_module
 from relax.engine.sft.bootstrap import resolve_sft_num_rollout
 
 
@@ -26,37 +26,89 @@ def sized_dataset(monkeypatch):
     monkeypatch.setitem(sys.modules, module.__name__, module)
 
 
-def _reported_metrics(args: Namespace, step: int, steps_per_rollout: int = 1) -> dict:
-    # Execute the actual metric-emission block without importing CUDA/Megatron.
-    path = Path(__file__).resolve().parents[4] / "relax/backends/megatron/model.py"
-    tree = ast.parse(path.read_text())
-    for node in ast.walk(tree):
-        body = getattr(node, "body", None)
-        if not isinstance(body, list):
-            continue
-        for start, statement in enumerate(body):
-            if not isinstance(statement, ast.Assign):
-                continue
-            if ast.unparse(statement.targets[0]) != "log_dict['train/step']":
-                continue
-            end = next(
-                i
-                for i in range(start + 1, len(body))
-                if isinstance(body[i], ast.Expr)
-                and isinstance(body[i].value, ast.Call)
-                and ast.unparse(body[i].value.func) == "tracking_utils.log"
-            )
-            namespace = {
-                "args": args,
-                "accumulated_step_id": step,
-                "num_steps_per_rollout": steps_per_rollout,
-                "role_tag": "",
-                "log_dict": {},
-            }
-            block = ast.Module(body=body[start:end], type_ignores=[])
-            exec(compile(block, str(path), "exec"), namespace)
-            return namespace["log_dict"]
-    raise AssertionError("Training metric-emission block not found")
+def _reported_metrics(args, step: int, steps_per_rollout: int = 1) -> dict:
+    defaults = dict(
+        overlap_grad_reduce=False,
+        align_grad_reduce=False,
+        align_param_gather=False,
+        overlap_param_gather=False,
+        reset_optimizer_states=False,
+        enable_mtp_training=False,
+        global_batch_size=1,
+        ci_test=False,
+        ci_save_grad_norm=None,
+        ci_load_grad_norm=None,
+        timeline_dump_dir=None,
+        use_megatron_fsdp=False,
+        manual_gc=False,
+        num_rollout=step + 1,
+    )
+    for key, value in defaults.items():
+        if not hasattr(args, key):
+            setattr(args, key, value)
+
+    captured = {}
+
+    class _Iterator:
+        rollout_data = {}
+
+        def reset(self):
+            pass
+
+    def capture_log(_args, log_dict, step_key):
+        captured[log_dict[step_key]] = log_dict
+
+    rollout_id = step // steps_per_rollout
+    with pytest.MonkeyPatch.context() as mp:
+        from relax.utils.agentic_obs import train_hooks
+        from relax.utils.tracing import train as tracing_train
+
+        mp.setattr(train_hooks, "observe_train_step", lambda *a, **k: nullcontext())
+        mp.setattr(tracing_train, "record_update", lambda *a, **k: nullcontext())
+        config = SimpleNamespace(no_sync_func=None, param_sync_func=None)
+        monkeypatch_values = {
+            "get_args": lambda: args,
+            "get_model_config": lambda _: config,
+            "resident_sft_param_overlap_enabled": lambda _: False,
+            "has_conditional_branch_sync": lambda _: False,
+            "finalize_model_grads": lambda *a, **k: None,
+            "should_disable_forward_pre_hook": lambda _: False,
+            "enable_forward_pre_hook": lambda *a, **k: None,
+            "disable_forward_pre_hook": lambda *a, **k: None,
+            "train_one_step": lambda *a, **k: ({}, 0.0),
+            "log_step_peak_memory": lambda *a, **k: nullcontext(),
+            "train_range": lambda *a, **k: nullcontext(),
+            "timer": lambda *a, **k: nullcontext(),
+            "observe_step": lambda *a, **k: nullcontext(),
+            "tracking_utils": SimpleNamespace(log=capture_log, flush_metrics=lambda *a, **k: None),
+            "logger": SimpleNamespace(info=lambda *a, **k: None),
+            "DataIterator": _Iterator,
+            "StreamingTQIterator": type("StreamingTQIterator", (), {}),
+            "ROLLOUT_MINI_GLOBAL_SAMPLE_COUNTS_KEY": "counts",
+            "mpu": SimpleNamespace(
+                get_data_parallel_rank=lambda **k: 0,
+                get_tensor_model_parallel_rank=lambda: 0,
+                get_pipeline_model_parallel_rank=lambda: 0,
+                get_pipeline_model_parallel_world_size=lambda: 1,
+                get_expert_model_parallel_rank=lambda: 0,
+                get_context_parallel_rank=lambda: 0,
+            ),
+            "torch": SimpleNamespace(
+                distributed=SimpleNamespace(get_rank=lambda **k: 0, group=SimpleNamespace(WORLD=object())),
+                Tensor=type("Tensor", (), {}),
+            ),
+        }
+        for name, value in monkeypatch_values.items():
+            mp.setattr(model_module, name, value)
+        model_module.train(
+            rollout_id,
+            [SimpleNamespace(train=lambda: None, role="actor", parameters=lambda: ())],
+            SimpleNamespace(scale_loss=lambda value: value, param_groups=[]),
+            SimpleNamespace(get_lr=lambda _group: 0.0),
+            [_Iterator()],
+            [1] * steps_per_rollout,
+        )
+    return captured[step]
 
 
 @pytest.mark.parametrize("step", [0, 17, 240, 241, 722])
