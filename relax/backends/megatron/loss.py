@@ -876,7 +876,8 @@ def get_values(
         non_loss_data: Unused; kept for signature compatibility.
         max_seq_lens: Padded row widths used to locate samples in BSHD output.
         padded_total_lengths: Physical lengths of padded THD documents used to locate zigzag CP shards.
-        cp_output_is_zigzag: Skip redistribution when the value head already emits zigzag CP shards.
+        cp_output_is_zigzag: Slice the value head output as zigzag CP shards and skip redistribution
+            even when allgather CP is enabled.
 
     Returns:
         Tuple of:

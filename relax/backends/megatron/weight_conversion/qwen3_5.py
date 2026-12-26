@@ -96,6 +96,7 @@ def gdn_mca_to_hf(config, weight):
     a_weight = a.reshape(num_v_heads, hidden_size)
     return qkv_weight, z_weight, b_weight, a_weight
 
+
 def split_qkv_weights(config, qkv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Split Megatron's interleaved QKV tensor into separate Q, K, V matrices.
 
