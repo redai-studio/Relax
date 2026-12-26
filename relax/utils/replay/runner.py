@@ -59,8 +59,14 @@ def replay_bundle(
     *,
     partial_selection: bool = False,
     requested_stages: frozenset[str] | None = None,
+    record_stage_errors: bool = False,
 ) -> ReplayReport:
-    """Replay every declared stage and return the divergence report."""
+    """Replay every declared stage and return the divergence report.
+
+    When record_stage_errors is true, an adapter exception is recorded as a
+    failing StageResult for that stage instead of aborting the report. The
+    default keeps the strict replay behavior.
+    """
     register_all()
     report = ReplayReport(bundle_id=bundle.index.bundle_id)
     config = bundle.index.config
@@ -118,7 +124,17 @@ def replay_bundle(
             continue
 
         adapter = get_adapter(stage)
-        report.add(adapter(bundle, ctx))
+        try:
+            result = adapter(bundle, ctx)
+        except Exception as exc:  # noqa: BLE001 — diagnosis records per-stage replay failures
+            if not record_stage_errors:
+                raise
+            result = StageResult(
+                stage=stage.value,
+                status=StageStatus.FAIL,
+                message=f"{type(exc).__name__}: {exc}",
+            )
+        report.add(result)
 
     return report
 

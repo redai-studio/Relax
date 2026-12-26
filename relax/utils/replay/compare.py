@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import bisect
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -41,6 +42,7 @@ def compare_tensors(
     rtol: float,
     sample_ids: list[str] | None = None,
     response_lengths: list[int] | None = None,
+    sample_counts: dict[str, int] | None = None,
 ) -> tuple[list[FieldDivergence], float, int, int]:
     """Elementwise-compare two 1-D tensors and localize divergences.
 
@@ -73,6 +75,14 @@ def compare_tensors(
                 abs_error=float(diff[token_index].item()),
             )
         )
+    if sample_counts is not None and sample_ids and response_lengths:
+        start = 0
+        for sample_id, length in zip(sample_ids, response_lengths, strict=False):
+            end = start + length
+            count = bisect.bisect_left(mismatched, end) - bisect.bisect_left(mismatched, start)
+            if count:
+                sample_counts[sample_id] = sample_counts.get(sample_id, 0) + count
+            start = end
     return divergences, max_abs_error, len(mismatched), non_finite
 
 
@@ -109,6 +119,10 @@ def report_scalar_list(
                     abs_error=scalar_error(float(exp), float(act)),
                 )
             )
+            result.affected_samples[sample_ids[index]] = result.affected_samples.get(sample_ids[index], 0) + 1
+    result.mismatch_count = len(result.divergences)
+    if result.divergences:
+        result.field_mismatches[field] = result.field_mismatches.get(field, 0) + len(result.divergences)
     if result.status == StageStatus.FAIL:
         result.message = mismatch.format(n=len(result.divergences))
     return result
@@ -137,6 +151,8 @@ def report_scalar_fields(
         if expected_value is None:
             result.status = StageStatus.FAIL
             result.divergences.append(FieldDivergence(field=field, actual=float(actual_value)))
+            result.mismatch_count += 1
+            result.field_mismatches[field] = result.field_mismatches.get(field, 0) + 1
             continue
         if not compare_scalar(float(expected_value), float(actual_value), atol=atol, rtol=rtol):
             result.status = StageStatus.FAIL
@@ -148,6 +164,8 @@ def report_scalar_fields(
                     abs_error=scalar_error(float(expected_value), float(actual_value)),
                 )
             )
+            result.mismatch_count += 1
+            result.field_mismatches[field] = result.field_mismatches.get(field, 0) + 1
     if result.status == StageStatus.FAIL:
         result.message = mismatch.format(fields=[item.field for item in result.divergences])
     return result
@@ -174,6 +192,7 @@ def report_tensor(
         result.status = StageStatus.FAIL
         result.message = missing
         return result
+    sample_counts: dict[str, int] = {}
     divergences, max_err, mismatches, non_finite = compare_tensors(
         expected,
         actual,
@@ -182,11 +201,15 @@ def report_tensor(
         rtol=rtol,
         sample_ids=sample_ids,
         response_lengths=response_lengths,
+        sample_counts=sample_counts,
     )
     result.divergences = divergences
     result.max_abs_error = max_err
     result.mismatch_count = mismatches
     result.non_finite_count = non_finite
+    result.affected_samples = sample_counts
+    if mismatches:
+        result.field_mismatches[field] = mismatches
     if mismatches or non_finite:
         result.status = StageStatus.FAIL
         result.message = mismatch.format(n=mismatches)
