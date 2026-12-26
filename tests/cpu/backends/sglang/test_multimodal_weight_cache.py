@@ -13,15 +13,14 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from sglang.srt.managers import mm_schedule
+from sglang.srt.managers.scheduler import DisaggregationMode, Scheduler
+from sglang.srt.managers.scheduler_components import weight_updater
+from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 
 
 @pytest.fixture
 def lifecycle(monkeypatch):
-    from sglang.srt.managers import mm_schedule
-    from sglang.srt.managers.scheduler import DisaggregationMode, Scheduler
-    from sglang.srt.managers.scheduler_components import weight_updater
-    from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
-
     cache = MultiModalStaticCache(4096)
     monkeypatch.setattr(mm_schedule, "embedding_cache", cache)
     monkeypatch.setattr(torch.distributed, "barrier", lambda **_kwargs: None)
@@ -162,8 +161,6 @@ def test_unpaused_weight_update_invalidates_before_next_request(lifecycle):
 
 
 def test_text_only_weight_update_does_not_require_vision_cache(lifecycle, monkeypatch):
-    from sglang.srt.managers import mm_schedule
-
     monkeypatch.setattr(mm_schedule, "embedding_cache", None)
     lifecycle.set_paused(False)
     lifecycle.update(2)

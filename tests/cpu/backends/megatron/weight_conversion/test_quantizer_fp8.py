@@ -17,6 +17,7 @@ GPU, and test filtering independently of the quantization kernels.
 from __future__ import annotations
 
 import importlib.util
+import json
 import pathlib
 import sys
 from types import SimpleNamespace
@@ -24,6 +25,8 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+
+from relax.utils.quant_cast import resolve_receiver_quantization_config
 
 
 # ---------------------------------------------------------------------------
@@ -538,10 +541,6 @@ class TestReceiverScaleLayout:
             )
 
     def test_receiver_groups_must_agree_on_storage_not_runner(self, monkeypatch, tmp_path):
-        import json
-
-        from relax.utils.quant_cast import resolve_receiver_quantization_config
-
         checkpoint = {"text_config": {"dtype": "float16", "quantization_config": self._CONFIG}}
         (tmp_path / "config.json").write_text(json.dumps(checkpoint))
         args = SimpleNamespace(
