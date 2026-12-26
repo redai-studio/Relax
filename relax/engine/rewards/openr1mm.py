@@ -78,8 +78,8 @@ _ACCURACY_CHINESE_LEAD_IN = (
     r"(?:(?:正确|最终)?答案\s*(?:(?:是|为)\s*[:：]?|[:：])\s*(?:选项\s*[:：]?\s*)?|选项\s*[:：]?\s*)"
 )
 _ACCURACY_BARE_CHOICE_FOLLOW = (
-    r"(?=$|[.:：)）,，、;；&。!！?？]"
-    r"|/(?=\s*[A-Z](?![A-Za-z0-9_]|\s*[=<>+\-*^]))"
+    r"(?=$|[.:：)）,，、;；。!！?？]"
+    r"|\s*[&/](?=\s*(?:(?:\([A-Z]\)|（[A-Z]）)(?!\s*[=<>+\-*^])|[A-Z](?![A-Za-z0-9_]|\s*[=<>+\-*^])))"
     r"|\s*(?:项|或者|或是|以及|和|或|与|及|且)"
     r"|\s+(?:(?i:and/or|and|or)\b|[A-Z](?![A-Za-z0-9_])|\([A-Z]\)|（[A-Z]）))"
 )
@@ -119,33 +119,39 @@ _ACCURACY_CHOICE_LIST_SEP = (
 )
 _ACCURACY_CHOICE_LEADING_JOINER = r"(?:(?i:and/or|and|or)\s+|[,，、;；/&]\s*|(?:或者|或是|以及|和|或|与|及|且)\s*)"
 _ACCURACY_CHOICE_LEADING_LIST_RE = re.compile(
-    rf"{_ACCURACY_CHOICE_LEADING_JOINER}{_ACCURACY_CHOICE_LIST_ITEM}(?![A-Za-z0-9_])"
+    rf"{_ACCURACY_CHOICE_LEADING_JOINER}{_ACCURACY_CHOICE_LIST_ITEM}"
+    r"(?=$|[\s,，、;；:：/&.。!！?？]|或者|或是|以及|和|或|与|及|且|都(?:对|正确|选))"
 )
 _ACCURACY_CHOICE_LIST_PAYLOAD_RE = re.compile(
     rf"{_ACCURACY_CHOICE_LIST_ITEM}(?:{_ACCURACY_CHOICE_LIST_SEP}{_ACCURACY_CHOICE_LIST_ITEM})+"
 )
 
 
-def _count_accuracy_choice_markers(text: str) -> int:
+def _count_accuracy_choice_markers(text: str, *, limit: int = 2) -> int:
     count = 0
+    depth = 0
+    pos = 0
     for match in _ACCURACY_CHOICE_MARKER_RE.finditer(text):
         if match.group("fw_rparen") is not None:
-            depth = 0
-            for ch in text[: match.start("fw_rparen")]:
+            end = match.start("fw_rparen")
+            for ch in text[pos:end]:
                 if ch == "（":
                     depth += 1
                 elif ch == "）" and depth > 0:
                     depth -= 1
+            pos = end
             if depth > 0:
                 continue
         count += 1
+        if count >= limit:
+            break
     return count
 
 
 def _is_accuracy_choice_list_payload(payload: str) -> bool:
     if not payload:
         return False
-    if _count_accuracy_choice_markers(payload) > 0:
+    if _count_accuracy_choice_markers(payload, limit=1) > 0:
         return True
     body = payload.rstrip(".。!！?？").strip()
     if not body:
