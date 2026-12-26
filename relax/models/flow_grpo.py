@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from typing import Optional
 
 import torch
 
@@ -207,7 +206,7 @@ def grpo_clip_loss(
     old_logp: torch.Tensor,
     advantages: torch.Tensor,
     clip_eps: float,
-    clip_eps_high: Optional[float] = None,
+    clip_eps_high: float | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """PPO-style clipped objective (per-sample); reduction is the caller's job.
 
@@ -265,7 +264,7 @@ def normalize_grouped(
         raise ValueError(f"normalize_grouped: std_mode must be one of {ADVANTAGE_STD_MODES}, got {std_mode!r}.")
     advantages = torch.zeros_like(rewards, dtype=torch.float32)
     rewards = rewards.float()
-    batch_std: Optional[torch.Tensor] = None
+    batch_std: torch.Tensor | None = None
     if std_mode == "batch" and rewards.numel() > 1:
         batch_std = rewards.std() + epsilon
     for indices in group_indices:
@@ -306,7 +305,7 @@ def combine_component_advantages(
     missing required component is the caller's fail-fast responsibility (see
     the generative reward manager).
     """
-    total: Optional[torch.Tensor] = None
+    total: torch.Tensor | None = None
     for name, weight in component_weights.items():
         if name not in component_rewards:
             raise ValueError(
