@@ -38,6 +38,7 @@ class _Waiter:
     tokens: int
     enqueued_at: float
     result: asyncio.Future[dict[str, Any]]
+    callers: int = 0
 
 
 def _parse_engine_kv_gauges(text: str) -> dict[str | None, dict[str, float]]:
@@ -243,6 +244,8 @@ class AdmissionCoordinator:
 
         lease = self._state.lease_for_ticket(ticket_id)
         if lease is not None:
+            # A retry can collect the grant before the original RPC resumes.
+            self._waiters.pop(ticket_id, None)
             return _decision(
                 AdmissionAction.ADMIT,
                 AdmissionReason.CAPACITY_AVAILABLE,
@@ -255,7 +258,7 @@ class AdmissionCoordinator:
         if waiter is not None and waiter.tokens != tokens:
             raise RuntimeError(f"admission ticket {ticket_id!r} was retried with a different reservation")
         if waiter is None:
-            if not self._waiters:
+            if not self._waiter_order:
                 immediate = self._state.reserve(ticket_id=ticket_id, tokens=tokens, now=time.monotonic())
                 if immediate.granted or immediate.reason is AdmissionReason.DEGRADED:
                     return self._finish_grant(ticket_id, immediate)
@@ -264,7 +267,19 @@ class AdmissionCoordinator:
             self._waiter_order.append(ticket_id)
             self._increment("wait")
             self._drain_waiters()
-        return await waiter.result
+        # Multiple RPCs can share one ticket. Keep a grant until at least one
+        # caller receives it, or return it if the last caller is cancelled.
+        waiter.callers += 1
+        try:
+            decision = await asyncio.shield(waiter.result)
+        except asyncio.CancelledError:
+            waiter.callers -= 1
+            if not waiter.callers and self._waiters.get(ticket_id) is waiter:
+                await self.cancel(ticket_id)
+            raise
+        if self._waiters.get(ticket_id) is waiter:
+            self._waiters.pop(ticket_id)
+        return decision
 
     async def cancel(self, ticket_id: str) -> None:
         waiter = self._waiters.pop(ticket_id, None)
@@ -272,6 +287,7 @@ class AdmissionCoordinator:
         if waiter is not None:
             self._increment("cancelled")
             if not waiter.result.done():
+                self._waiter_order.remove(ticket_id)
                 waiter.result.set_result(
                     _decision(
                         AdmissionAction.BYPASS,
@@ -309,7 +325,7 @@ class AdmissionCoordinator:
         if decision_total > 0:
             metrics["admission/defer_rate"] = defer / decision_total
             metrics["admission/degraded_rate"] = counters.get("bypass_degraded", 0.0) / decision_total
-        metrics["admission/waiting"] = float(len(self._waiters))
+        metrics["admission/waiting"] = float(len(self._waiter_order))
         if wait_granted:
             metrics["admission/wait_seconds_mean"] = wait_seconds_sum / wait_granted
         ceiling = float(snapshot["capacity"])
@@ -409,7 +425,8 @@ class AdmissionCoordinator:
             if not grant.granted and grant.reason is not AdmissionReason.DEGRADED:
                 break
             self._waiter_order.popleft()
-            self._waiters.pop(ticket_id)
+            if not grant.granted:
+                self._waiters.pop(ticket_id)
             waiter.result.set_result(self._finish_grant(ticket_id, grant, wait_s=waited))
 
     async def _poll_loop(self) -> None:
@@ -492,8 +509,12 @@ class RayAdmissionClient:
                 except asyncio.CancelledError:
                     continue
             raise
-        except Exception:
-            await asyncio.gather(self.handle.cancel.remote(ticket_id), return_exceptions=True)
+        except Exception as error:
+            # A cancelled Ray task either never started or already cleaned up its
+            # caller. Cancelling the whole ticket here would also cancel a retry.
+            cause = error.cause if isinstance(error, ray.exceptions.RayTaskError) else error
+            if not isinstance(cause, ray.exceptions.TaskCancelledError):
+                await asyncio.gather(self.handle.cancel.remote(ticket_id), return_exceptions=True)
             return _decision(
                 AdmissionAction.BYPASS,
                 AdmissionReason.DEGRADED,
