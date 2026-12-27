@@ -10,14 +10,11 @@ import ctypes
 import hashlib
 import json
 import time
-from argparse import Namespace
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
-from types import ModuleType
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
@@ -101,6 +98,10 @@ from relax.utils.types import WeightVersionSpan
 
 
 if TYPE_CHECKING:
+    from argparse import Namespace
+    from collections.abc import AsyncIterator, Awaitable, Callable
+    from types import ModuleType
+
     from relax.engine.lora_versions.identity import VersionIdentity
 
 

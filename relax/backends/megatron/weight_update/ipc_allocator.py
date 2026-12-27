@@ -4,10 +4,14 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+from typing import TYPE_CHECKING
 
 import torch
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Iterator
 
 
 _EXPANDABLE = re.compile(r"(?<![\w])expandable_segments\s*:\s*(True|False|true|false)(?=\s*(?:,|$))")

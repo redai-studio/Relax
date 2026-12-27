@@ -31,14 +31,17 @@ stays importable -- and the pure-tensor helpers stay testable -- without it.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from relax.backends.fsdp.weight_update import strip_transport_wrappers
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
 
 
 logger = get_logger(__name__)
