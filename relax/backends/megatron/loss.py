@@ -151,6 +151,16 @@ def get_responses(
         unconcat_tokens: List of token tensors (prompt+response) per sample.
         total_lengths: Total sequence lengths (prompt+response) per sample.
         response_lengths: Response segment lengths per sample.
+        pre_shifted_labels: Full-sequence SFT targets already aligned with the output rows.
+            Requires a CP size of one.
+        max_seq_lens: Padded row widths used to locate samples in BSHD output.
+        padded_total_lengths: Physical lengths of padded THD documents used to locate zigzag CP shards.
+        cp_output_is_zigzag: Treat the output as zigzag shards even when allgather CP is enabled.
+        apply_temperature: Divide response logits by the rollout temperature here.
+            Chunked SFT defers scaling until after the LM head projection.
+        response_hidden_states: Preserve model precision when slicing hidden states for a deferred LM head.
+        dynamic_cp_size: Size of the CP group selected for this microbatch.
+        dynamic_cp_rank: Rank within that group used to identify local response rows.
 
     Yields:
         Tuple of `(logits_chunk, tokens_chunk)` where `logits_chunk` is shape
@@ -299,6 +309,9 @@ def _allgather_cp_redistribute(
         total_lengths: Total sequence lengths (prompt + response) per sample.
         response_lengths: Response segment lengths per sample.
         max_seq_lens: Optional padded max sequence lengths per sample.
+        padded_total_lengths: Physical lengths of padded THD documents used to locate zigzag CP shards.
+        dynamic_cp_size: Size of the microbatch's CP group for the response all-reduce and slicing.
+        dynamic_cp_rank: Rank in that group determining the source and destination slices.
     """
     cp_size = dynamic_cp_size if dynamic_cp_size is not None else mpu.get_context_parallel_world_size()
     if args.qkv_format == "bshd" and cp_size == 1:
@@ -605,6 +618,7 @@ def get_log_probs_and_entropy(
         unconcat_tokens: List of token tensors per sample.
         total_lengths: Total sequence lengths per sample.
         response_lengths: Response segment lengths per sample.
+        pre_shifted_labels: Full-sequence SFT targets already aligned with the output rows at CP size one.
         with_entropy: If True, include "entropy" key in result.
         with_topk: If True, include per-sample student-side top-K *indices*
             (selected from current logits via ``torch.topk``) in result key
@@ -623,6 +637,12 @@ def get_log_probs_and_entropy(
             rollout candidates. SC also aligns candidate rows to contiguous
             allgather-CP logits before scoring.
         non_loss_data: Unused; kept for API compatibility.
+        max_seq_lens: Padded row widths used to locate samples in BSHD output.
+        padded_total_lengths: Physical lengths of padded THD documents used to locate zigzag CP shards.
+        cp_output_is_zigzag: Treat the output as zigzag CP shards and skip allgather-CP redistribution
+            even when allgather CP is enabled.
+        dynamic_cp_size: Size of the CP group selected for this microbatch.
+        dynamic_cp_rank: Rank within that group used to identify local response rows.
         lm_head_forward: If set, ``logits`` is actually hidden_states; we defer
             the lm_head into this loss path and chunk the matmul at
             ``args.sft_logits_chunk_size`` so the full ``[B, S, V/TP]`` logits
@@ -630,6 +650,12 @@ def get_log_probs_and_entropy(
             ``with_topk=False``. Score centering uses ``args.log_probs_chunk_size``
             and supports entropy plus scoring saved candidate IDs; collecting
             new per-rank top-k indices is unsupported.
+        selective_logit_rows: Per-sample pairs of local response length and row indices
+            to project through the deferred SFT head.
+        use_rollout_sampling_replay: Normalize log-probabilities over the candidates retained during rollout.
+        rollout_sampling_mask_ids: Per-sample 1D CPU integer tensors of allowed token IDs in response order.
+        rollout_sampling_mask_offsets: Per-sample 1D CPU integer CSR offset tensors delimiting each response
+            position's candidates in ``rollout_sampling_mask_ids``, with one final offset past the last ID.
 
     Returns:
         Tuple of:
@@ -848,6 +874,10 @@ def get_values(
         response_lengths: Response segment lengths per sample.
         with_entropy: Unused; kept for signature compatibility.
         non_loss_data: Unused; kept for signature compatibility.
+        max_seq_lens: Padded row widths used to locate samples in BSHD output.
+        padded_total_lengths: Physical lengths of padded THD documents used to locate zigzag CP shards.
+        cp_output_is_zigzag: Slice the value head output as zigzag CP shards and skip redistribution
+            even when allgather CP is enabled.
 
     Returns:
         Tuple of:
@@ -934,6 +964,8 @@ def _compute_advantages_and_returns(
             "rewards", "values", "response_lengths", "loss_masks",
             "total_lengths"). Modified in-place to add "advantages" and
             "returns" keys, each mapping to lists of tensors per sample.
+        inline_log_probs: When policy log-probabilities are computed later and KL is disabled,
+            allow reference or rollout log-probabilities to supply the shape and device for zero KL tensors.
     """
     log_probs: list[torch.Tensor] = rollout_data.get("rollout_log_probs" if args.use_rollout_logprobs else "log_probs")
     ref_log_probs: list[torch.Tensor] = rollout_data.get("ref_log_probs")
@@ -1168,8 +1200,11 @@ def policy_loss_function(
         batch: Mini-batch containing "advantages", "log_probs" (old policy),
             "unconcat_tokens", "response_lengths", "total_lengths", "loss_masks",
             and optionally "ref_log_probs" and "rollout_log_probs".
-        logits: Policy logits with shape `[1, T, V]`.
+        logits: Policy logits with shape `[1, T, V]` or hidden states when the LM head is deferred.
         sum_of_sample_mean: Reduction function that averages per-sample values.
+        reentrant_checkpoint: Skip metric-only entropy during backward recomputation
+            under reentrant activation checkpointing.
+        lm_head_forward: Deferred LM head that projects response hidden states to logits in chunks.
 
     Returns:
         Tuple of `(loss, metrics)` where `loss` is a scalar tensor and `metrics`

@@ -902,7 +902,9 @@ def get_model_provider_func(
         Args:
             pre_process (bool, optional): Set to true if you need to compute embedings. Defaults to True.
             post_process (bool, optional): Set to true if you need to want to compute output logits/loss. Defaults to True.
-
+            vp_stage (int, optional): Virtual pipeline stage index of the model chunk to build.
+            config (TransformerConfig, optional): Transformer settings. Defaults to values derived from training args.
+            pg_collection: Optional collection of parallel process groups passed to the model.
 
         Returns:
             Union[GPTModel, megatron.legacy.model.GPTModel]: The returned model

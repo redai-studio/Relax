@@ -145,7 +145,7 @@ select = [
     "PGH004",
 
     # Flake8-type-checking
-    # "TC001",
+    "TC001",
     "TC002",
     # "TC003",
     "TC004",

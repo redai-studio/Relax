@@ -523,6 +523,12 @@ def get_batch(
         data_iterator: Iterator providing micro-batch data.
         keys: List of keys to fetch from the iterator.
         pad_multiplier: Multiplier for padding size calculation (default: 128).
+        qkv_format: Attention layout, either packed sequences ("thd") or padded batch rows ("bshd").
+        allgather_cp: Give each CP rank a contiguous slice of the packed stream or of each batch row.
+        is_vl_model: Request unsplit inputs for vision-language models even on text-only batches.
+        pack_device: Device on which to prepack the batch. Defaults to the input tokens' device.
+        model_chunk: Pipeline chunk used to identify the output stage for sampling replay
+            and to bind replayed multimodal embeddings.
 
     Returns a dict including:
     - "tokens": torch.LongTensor of shape [1, T_padded] on the current CUDA device
