@@ -12,6 +12,7 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
 from types import ModuleType
+from typing import Any
 
 import imageio.v2 as imageio
 import numpy as np
@@ -379,6 +380,78 @@ def expand_kimi_k25_placeholders(
             f"len(prompt_ids)={len(prompt_ids)}, first_tokens={prompt_ids[:16]}"
         )
     return expanded
+
+
+def extract_processor_input_ids(processor_output: dict[str, Any]) -> list[int]:
+    """Return the first sequence of ``input_ids`` as plain Python ``int``s.
+
+    Processors that require ``return_tensors="pt"`` (such as Kimi K2.x/K3)
+    yield a 1D ``torch.Tensor``; iterating it directly with ``list(...)`` would
+    leak 0-d tensors into downstream rollout/training contracts.
+    """
+    prompt_ids = processor_output["input_ids"][0]
+    if isinstance(prompt_ids, torch.Tensor):
+        return prompt_ids.tolist()
+    return list(prompt_ids)
+
+
+def encode_rollout_prompt(tokenizer: Any, prompt: str, image_count: int = 0) -> list[int]:
+    """Encode a rendered prompt into rollout-engine token IDs without special
+    tokens.
+
+    Shared by single-turn SGLang rollout and the Agentic message compiler so
+    models with distinct rollout placeholder contracts (such as Kimi K3/K3.1)
+    stay aligned across both paths.
+    """
+    from relax.utils.data.kimi_k3 import encode_kimi_k3_rollout_prompt, is_kimi_k3_tokenizer
+
+    if is_kimi_k3_tokenizer(tokenizer):
+        return list(encode_kimi_k3_rollout_prompt(tokenizer, prompt, image_count))
+    return list(tokenizer.encode(prompt, add_special_tokens=False))
+
+
+def order_tool_result_messages(
+    messages: list[dict[str, Any]],
+    previous_message: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Reorder each contiguous ``tool`` block to match the preceding assistant
+    ``tool_calls`` order.
+
+    Returns a new list without mutating ``messages``. A block is reordered only
+    when every preceding call ID and tool-result ``tool_call_id`` is non-empty,
+    unique, and every tool result maps to a preceding call.
+    """
+    ordered: list[dict[str, Any]] = []
+    previous = previous_message
+    idx = 0
+    total = len(messages)
+    while idx < total:
+        message = messages[idx]
+        if not isinstance(message, dict) or message.get("role") != "tool":
+            ordered.append(message)
+            previous = message if isinstance(message, dict) else None
+            idx += 1
+            continue
+        end = idx + 1
+        while end < total and isinstance(messages[end], dict) and messages[end].get("role") == "tool":
+            end += 1
+        block = messages[idx:end]
+        calls = [call.get("id") for call in (previous or {}).get("tool_calls") or () if isinstance(call, dict)]
+        ids = [item.get("tool_call_id") for item in block]
+        if (
+            calls
+            and all(calls)
+            and all(ids)
+            and len(set(calls)) == len(calls)
+            and len(set(ids)) == len(ids)
+            and set(ids) <= set(calls)
+        ):
+            positions = {call_id: pos for pos, call_id in enumerate(calls)}
+            block = sorted(block, key=lambda item: positions[item["tool_call_id"]])
+        ordered.extend(block)
+        previous = block[-1]
+        idx = end
+    return ordered
 
 
 def build_processor_kwargs(multimodal_inputs: dict | None = None) -> dict:

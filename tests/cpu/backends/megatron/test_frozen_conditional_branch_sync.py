@@ -33,7 +33,9 @@ def test_frozen_vision_sync_checks_projection_and_preserves_forward(monkeypatch,
     model = _Model()
     monkeypatch.setattr(_MODULE, "_is_qwen3vl_with_conditional_vision", lambda _: True)
     monkeypatch.setattr(_MODULE, "_rank0_log_info", lambda _: None)
-    _MODULE.install_conditional_branch_sync(SimpleNamespace(overlap_param_gather=True), model)
+    _MODULE.install_conditional_branch_sync(
+        SimpleNamespace(use_megatron_fsdp=False, overlap_param_gather=True, overlap_grad_reduce=False), model
+    )
     wrapper = model.forward
     # Freeze after installation, matching the provider/name-based freeze order.
     for parameter in model.vision_model.parameters():
@@ -59,3 +61,104 @@ def test_frozen_vision_does_not_disable_unknown_adapter():
     model._relax_conditional_branch_sync_specs = ("other_branch",)
     _MODULE.disable_frozen_conditional_branch_sync(model)
     assert model._relax_conditional_branch_sync_active
+
+
+@pytest.mark.parametrize("strategy", ["optim", "optim_grads", "optim_grads_params"])
+@pytest.mark.parametrize("overlap_grad_reduce", [False, True])
+@pytest.mark.parametrize("has_image", [False, True])
+def test_frozen_fsdp_keeps_vision_before_text(monkeypatch, strategy, overlap_grad_reduce, has_image):
+    order = []
+
+    class Model(_Model):
+        def forward(self, input_ids, pixel_values=None):
+            if pixel_values is not None:
+                order.append("vision")
+                self.vision_model["encoder"](pixel_values)
+            order.append("text")
+            return input_ids + 1
+
+    model = Model()
+    args = SimpleNamespace(
+        use_megatron_fsdp=True,
+        data_parallel_sharding_strategy=strategy,
+        overlap_grad_reduce=overlap_grad_reduce,
+        overlap_param_gather=False,
+    )
+    monkeypatch.delenv("RELAX_DISABLE_VISION_BRANCH_SYNC", raising=False)
+    monkeypatch.setattr(_MODULE, "_is_qwen3vl_with_conditional_vision", lambda _: True)
+    monkeypatch.setattr(_MODULE, "_run_dummy_vision", lambda model, device: order.append("dummy") or torch.tensor(1.0))
+    _MODULE.install_conditional_branch_sync(args, model)
+    model.vision_model.requires_grad_(False)
+    _MODULE.disable_frozen_conditional_branch_sync(model)
+
+    inputs = torch.randn(2, 3, requires_grad=True)
+    output = model(inputs, pixel_values=inputs.detach() if has_image else None)
+    assert order == ["vision" if has_image else "dummy", "text"]
+    torch.testing.assert_close(output, inputs + 1)
+    output.sum().backward()
+    torch.testing.assert_close(inputs.grad, torch.ones_like(inputs))
+
+
+def test_frozen_fsdp_skips_dummy_only_during_embedding_replay(monkeypatch):
+    import sys
+
+    from relax.distributed.replay_manager.backend import mm_megatron as mm
+
+    class Vision(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.patch_embed = torch.nn.Module()
+            self.patch_embed.proj = torch.nn.Linear(3, 3)
+
+        def forward(self, hidden_states, grid_thw):
+            return self.patch_embed.proj(hidden_states), []
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.vision_model = Vision()
+            self.config = SimpleNamespace(hidden_size=2048, context_parallel_size=1)
+            self.vision_transformer_config = SimpleNamespace(
+                spatial_merge_size=1, in_channels=3, temporal_patch_size=1, patch_size=1
+            )
+
+        def forward(self, input_ids, pixel_values=None, image_grid_thw=None):
+            if pixel_values is None:
+                return input_ids
+            return self.vision_model(pixel_values, image_grid_thw)[0]
+
+    monkeypatch.setattr(sys.modules[__name__], "reorganize_inputs", lambda *_: None, raising=False)
+    monkeypatch.setattr(_MODULE, "_is_qwen3vl_with_conditional_vision", lambda _: True)
+    monkeypatch.delenv("RELAX_DISABLE_VISION_BRANCH_SYNC", raising=False)
+    args = SimpleNamespace(
+        use_megatron_fsdp=True,
+        data_parallel_sharding_strategy="optim_grads_params",
+        overlap_grad_reduce=False,
+        overlap_param_gather=False,
+    )
+    model = Model()
+    _MODULE.install_conditional_branch_sync(args, model)
+    model.vision_model.requires_grad_(False)
+    _MODULE.disable_frozen_conditional_branch_sync(model)
+    mm.install_vision_replay(model)
+    calls = []
+    model.vision_model.patch_embed.proj.register_forward_pre_hook(lambda *_: calls.append("vision"))
+    tokens = torch.ones(1, 3)
+    image = dict(pixel_values=tokens, image_grid_thw=torch.ones(1, 3))
+    payload = mm.VisionReplayInput(torch.zeros(1, 2048), ())
+    token = mm._active_reader.set(SimpleNamespace(enabled=True))
+    try:
+        assert model(tokens, **image, _relax_mm_embedding_replay=payload) is payload.embeddings
+        torch.testing.assert_close(model(tokens), tokens)
+        assert calls == []
+        with mm.native_vision_forward():
+            assert model(tokens) is tokens
+            assert calls == ["vision"]
+            model(tokens, **image)
+            assert calls == ["vision", "vision"]
+        model(tokens)
+        assert len(calls) == 2
+    finally:
+        mm._active_reader.reset(token)
+    assert model(tokens) is tokens
+    assert len(calls) == 3

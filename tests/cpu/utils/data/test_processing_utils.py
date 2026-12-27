@@ -59,7 +59,7 @@ def processing_utils_module(monkeypatch):
             sys.modules[module_name] = original_module
         if data_module is not None:
             if processing_attr_was_set:
-                setattr(data_module, "processing_utils", original_processing_attr)
+                data_module.processing_utils = original_processing_attr
             elif hasattr(data_module, "processing_utils"):
                 delattr(data_module, "processing_utils")
 

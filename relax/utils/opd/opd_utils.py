@@ -5,9 +5,9 @@ from __future__ import annotations
 import copy
 import json
 import os
-from argparse import Namespace
+from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
@@ -18,6 +18,8 @@ from relax.utils.metrics.rollout_metrics import compute_mopd_metrics  # noqa: F4
 
 
 if TYPE_CHECKING:
+    from argparse import Namespace
+
     from relax.utils.types import RolloutBatch
 
 

@@ -12,12 +12,10 @@ import random
 from types import SimpleNamespace
 
 import pytest
+import torch
 
-
-torch = pytest.importorskip("torch")
-
-from relax.algorithms import get_algorithm  # noqa: E402
-from relax.algorithms.rewards import REWARD_NORMALIZERS  # noqa: E402
+from relax.algorithms import get_algorithm
+from relax.algorithms.rewards import REWARD_NORMALIZERS
 
 
 _LEGACY_GROUP_NORM_ESTIMATORS = ["grpo", "gspo", "sapo", "cispo", "reinforce_plus_plus_baseline"]

@@ -6,15 +6,18 @@ from __future__ import annotations
 
 import inspect
 import os
-from collections.abc import Callable
 from contextvars import ContextVar
 from functools import wraps
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from examples.chunkflow.adapters import prefix
 from examples.chunkflow.runtime import UNIT_ATTR, ChunkflowRuntime
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def validate(module: Any) -> None:

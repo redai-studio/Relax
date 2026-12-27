@@ -13,7 +13,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Set
 
 from relax.distributed.checkpoint_service.config import RoleInfo, TopologyConfig
 
@@ -72,7 +72,7 @@ class TopologyManager:
 
     def __init__(
         self,
-        config: Optional[TopologyConfig] = None,
+        config: TopologyConfig | None = None,
         heartbeat_timeout: float = 30.0,
     ):
         """Initialize the topology manager.
@@ -193,7 +193,7 @@ class TopologyManager:
             node.is_alive = True
             return True
 
-    def get_node(self, role_name: str, rank: int) -> Optional[RoleInfo]:
+    def get_node(self, role_name: str, rank: int) -> RoleInfo | None:
         """Get role info for a specific node."""
         with self._lock:
             if role_name not in self._nodes:
@@ -229,8 +229,8 @@ class TopologyManager:
         self,
         role_name: str,
         rank: int,
-        peer_role: Optional[str] = None,
-    ) -> Optional[RoleInfo]:
+        peer_role: str | None = None,
+    ) -> RoleInfo | None:
         """Get the peer node for a given node.
 
         Uses role mappings from config. If no mapping exists,
@@ -294,7 +294,7 @@ class TopologyManager:
 
         return dead_nodes
 
-    def get_world_size(self, role_name: Optional[str] = None) -> int:
+    def get_world_size(self, role_name: str | None = None) -> int:
         """Get the world size (total number of alive nodes)."""
         with self._lock:
             if role_name:
@@ -319,7 +319,7 @@ class TopologyManager:
                 node.connections.add(peer.node_id)
                 peer.connections.add(node.node_id)
 
-    def _get_node_by_id(self, node_id: str) -> Optional[TopologyNode]:
+    def _get_node_by_id(self, node_id: str) -> TopologyNode | None:
         """Get a node by its ID."""
         parts = node_id.rsplit("_", 1)
         if len(parts) != 2:

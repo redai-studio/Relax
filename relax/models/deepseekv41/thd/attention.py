@@ -59,7 +59,7 @@ def _compressed_inputs(
     cp_rank = torch.distributed.get_rank(cp_group) if cp_group is not None else 0
     owners = tuple(_owned_groups(layout, ratio, rank) for rank in range(cp_size))
     counts = tuple(sum(count for _, _, count in groups) for groups in owners)
-    capacity = max(1, max(counts))
+    capacity = max(1, *counts)
     halo = ratio - 1 if cp_size > 1 else 0
     if halo:
         boundaries = _gather_rows(hidden[-halo:], cp_group)

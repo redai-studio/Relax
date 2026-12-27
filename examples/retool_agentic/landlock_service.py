@@ -7,10 +7,10 @@ import secrets
 import signal
 import tempfile
 import threading
+from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Iterator
 
 from examples.retool_agentic.landlock_sandbox import POLICY, run_isolated
 from relax.utils.logging_utils import get_logger

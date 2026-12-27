@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Patch the DeepEyesV2 RL parquet files for the Relax agentic runtime.
+r"""Patch the DeepEyesV2 RL parquet files for the Relax agentic runtime.
 
 Does two things per row:
 
@@ -30,8 +30,8 @@ Mapping rule (matches ``_SCORER_REGISTRY`` in ``reward_deepeyes_v2.py``):
 
 Usage:
 
-    python examples/deepeyes_v2/convert_tool/rl_data_convert.py \\
-        --input  /path/to/DeepEyesV2_RL \\
+    python examples/deepeyes_v2/convert_tool/rl_data_convert.py \
+        --input  /path/to/DeepEyesV2_RL \
         --output /path/to/DeepEyesV2_RL_with_datasource
 
 Any unexpected condition (missing extra_info column, unknown filename,

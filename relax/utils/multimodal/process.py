@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any
 
 import torch
 from PIL import Image
@@ -15,7 +15,7 @@ from .video_utils import fetch_video
 MODALITY_KEYS = {"image", "image_url", "video", "audio"}
 
 
-def is_multimodal_element(ele: Dict[str, Any]) -> bool:
+def is_multimodal_element(ele: dict[str, Any]) -> bool:
     """Check whether a content element represents a multimodal input.
 
     A multimodal element is identified either by:
@@ -26,14 +26,14 @@ def is_multimodal_element(ele: Dict[str, Any]) -> bool:
 
 
 def extract_vision_info(
-    conversations: Union[List[Dict[str, Any]], List[List[Dict[str, Any]]]],
-) -> List[Dict[str, Any]]:
+    conversations: list[dict[str, Any]] | list[list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
     """Extract all multimodal content elements from conversations.
 
     This function traverses conversations in OpenAI-style format and collects
     all image / video / audio elements from message contents.
     """
-    vision_infos: List[Dict[str, Any]] = []
+    vision_infos: list[dict[str, Any]] = []
 
     # Normalize to batch format
     if isinstance(conversations[0], dict):
@@ -50,14 +50,14 @@ def extract_vision_info(
 
 
 def process_multimodal_info(
-    conversations: Union[List[Dict[str, Any]], List[List[Dict[str, Any]]]],
+    conversations: list[dict[str, Any]] | list[list[dict[str, Any]]],
     image_patch_size: int = 14,
     use_audio_in_video: bool = True,
     config: MultimodalConfig = None,
-) -> Tuple[
-    Optional[List[Image.Image]],
-    Optional[List[Union[torch.Tensor, List[Image.Image]]]],
-    Optional[List[Any]],
+) -> tuple[
+    list[Image.Image] | None,
+    list[torch.Tensor | list[Image.Image]] | None,
+    list[Any] | None,
 ]:
     """Load and preprocess all multimodal inputs from conversations.
 
@@ -68,9 +68,9 @@ def process_multimodal_info(
     """
     vision_infos = extract_vision_info(conversations)
 
-    image_inputs: List[Image.Image] = []
-    video_inputs: List[Union[torch.Tensor, List[Image.Image]]] = []
-    audio_inputs: List[Any] = []
+    image_inputs: list[Image.Image] = []
+    video_inputs: list[torch.Tensor | list[Image.Image]] = []
+    audio_inputs: list[Any] = []
 
     for vision_info in vision_infos:
         if "image" in vision_info or "image_url" in vision_info:

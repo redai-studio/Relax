@@ -52,7 +52,6 @@ async def test_runtime_status_reports_the_ledger_snapshot():
     shares the publications' sortable edge without any cross-process clock
     comparison.
     """
-
     host, manager = host_with_version()
     host._publisher = SimpleNamespace(
         manager=LoRAVersionManager(ENGINES, max_versions=3), reconcile=host._publisher.reconcile

@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Distributed parity test for the context-parallel gather/split utilities
+r"""Distributed parity test for the context-parallel gather/split utilities
 (``reconstruct_tensor_cp`` / ``split_tensor_cp``) added to the candidate MCore
 pin.
 
@@ -17,7 +17,7 @@ The check runs on a 2-process (CP=2, TP=1, sequence-parallel off) gloo/CPU group
 
 Run::
 
-    torchrun --nproc_per_node=2 \\
+    torchrun --nproc_per_node=2 \
         tests/cpu/backends/megatron/test_cp_reconstruct_split.py
 
 Use the unified image or select its MCore checkout through PYTHONPATH.

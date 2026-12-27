@@ -7,8 +7,9 @@ NFT re-noised states or re-evaluate old velocities after the first update.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
+from typing import Any
 
 import torch
 
@@ -21,8 +22,8 @@ def art_update_windows(
     world_size: int = 1,
     seed: int = 42,
     rollout_id: int = 0,
-    order: Optional[Sequence[int]] = None,
-) -> Tuple[Tuple[Tuple[int, ...], ...], ...]:
+    order: Sequence[int] | None = None,
+) -> tuple[tuple[tuple[int, ...], ...], ...]:
     """Plan [two updates][rank][global candidate row] on CPU.
 
     Each prompt instance contributes K/2 candidates to each update. Each
@@ -47,7 +48,7 @@ def art_update_windows(
         rows = list(order)
     if any(type(row) is not int for row in rows) or sorted(rows) != list(range(len(groups))):
         raise ValueError("order must be a permutation of all global candidate rows.")
-    members: Dict[int, list[int]] = {}
+    members: dict[int, list[int]] = {}
     for row in rows:
         members.setdefault(groups[row], []).append(row)
     if any(len(group) % 2 for group in members.values()):
@@ -69,7 +70,7 @@ class ARTTrainingStep:
     ode_velocity_coefficient: torch.Tensor
 
 
-def art_steps_from_batch(batch: Mapping[str, torch.Tensor]) -> Tuple[ARTTrainingStep, ...]:
+def art_steps_from_batch(batch: Mapping[str, torch.Tensor]) -> tuple[ARTTrainingStep, ...]:
     """View a validated packed cache as time-major replay steps, without casts.
 
     Candidate tensors use [B, S, ...]; original scheduler coordinates are
@@ -105,9 +106,9 @@ def art_backward(
     guidance_magnitude: torch.Tensor,
     global_item_count: int,
     data_parallel_world_size: int = 1,
-    sample_valid_mask: Optional[torch.Tensor] = None,
+    sample_valid_mask: torch.Tensor | None = None,
     corrective_mask_enabled: bool = True,
-) -> Dict[str, torch.Tensor]:
+) -> dict[str, torch.Tensor]:
     """Backward cached states, leaving optimizer boundaries to the caller.
 
     ``global_item_count`` includes every candidate/time item in the complete
@@ -173,7 +174,7 @@ def art_replay_update(
     *,
     global_item_count: int,
     data_parallel_world_size: int = 1,
-) -> Dict[str, torch.Tensor]:
+) -> dict[str, torch.Tensor]:
     """Replay one routed microbatch; caller owns both optimizer boundaries.
 
     Prepare the frozen understanding prefix only once. Pass the ORIGINAL

@@ -16,7 +16,7 @@ creates and tears down itself (e.g. a non-colocated OPD teacher). Subclasses
 express this via ``_resolve_placement``.
 """
 
-from typing import Any, Optional
+from typing import Any
 
 import ray
 import requests
@@ -254,7 +254,7 @@ class MultiEngineManager:
                 health_results.append(False)
         return all(health_results)
 
-    def onload(self, tags: Optional[list[str]] = None) -> None:
+    def onload(self, tags: list[str] | None = None) -> None:
         """Load engine weights to GPU.
 
         Also the recovery point for engines that died since the last step: a
@@ -297,7 +297,7 @@ class MultiEngineManager:
         self._onloaded = False
         logger.info(f"{self._log_prefix} engines offload completed (retired {len(dead)} dead)")
 
-    def _fanout(self, method: str, *, skip_ranks: Optional[set] = None, **kwargs) -> list[int]:
+    def _fanout(self, method: str, *, skip_ranks: set | None = None, **kwargs) -> list[int]:
         """Call ``method`` on every live engine; return the ranks that are
         dead.
 

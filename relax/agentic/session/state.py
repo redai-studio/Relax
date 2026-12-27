@@ -542,7 +542,7 @@ class SessionForest:
         label: str | None = None,
         train_metadata: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
-    ) -> "SessionForest":
+    ) -> SessionForest:
         static_metadata = copy.deepcopy(metadata or {})
         forest = cls(
             session_id=session_id,
@@ -833,6 +833,8 @@ class SessionForest:
         }
         if patch.get("response_parser"):
             turn["response_parser"] = patch["response_parser"]
+        if "visible_content_token_spans" in patch:
+            turn["visible_content_token_spans"] = copy.deepcopy(patch["visible_content_token_spans"])
         return turn
 
     def build_sample(

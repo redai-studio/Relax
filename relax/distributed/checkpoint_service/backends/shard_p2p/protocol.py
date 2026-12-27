@@ -11,15 +11,18 @@ import sys
 import zlib
 from array import array
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from .common import IPC_DTYPES, SHARD_P2P_LOADER
 from .layout import TensorRegion
 from .schedule import RectOp, SourceChunkSpec, TargetRegionSpec, TransferSlot
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
 
 
 _CMD_PREFIX = "relax.shard_p2p:"

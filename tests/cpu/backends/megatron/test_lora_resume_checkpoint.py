@@ -141,9 +141,11 @@ def test_lora_model_load_allows_missing_base_but_requires_adapter():
     with checkpoint._validate_lora_model_state_load([model]):
         model.load_state_dict(adapter_state, strict=False)
 
-    with checkpoint._validate_lora_model_state_load([model]):
-        with pytest.raises(RuntimeError, match="missing_adapters"):
-            model.load_state_dict({}, strict=False)
+    with (
+        checkpoint._validate_lora_model_state_load([model]),
+        pytest.raises(RuntimeError, match="missing_adapters"),
+    ):
+        model.load_state_dict({}, strict=False)
 
 
 def test_lora_only_save_keeps_full_model_for_hf_export(monkeypatch, tmp_path):
