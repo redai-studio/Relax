@@ -1998,6 +1998,9 @@ class Controller:
 
         Args:
             role: Service role name to restart.
+            worker: Optional in-flight local inference recovery thread to join via
+                ``_wait_recovery_exit`` before triggering a global restart so old and
+                new deployments do not overlap. Unused for in-place restarts.
         """
         logger.info(f"Restarting service '{role}'...")
         # Must mirror register_all_serve's algo-key resolution. Offline mode is
