@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-import argparse
 import functools
 import os
 import types
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
 
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    import argparse
 
 
 logger = get_logger(__name__)

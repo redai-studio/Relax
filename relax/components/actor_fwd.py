@@ -2,7 +2,7 @@
 
 import threading
 from argparse import Namespace
-from typing import Any, Optional
+from typing import Any
 
 import ray
 from fastapi import FastAPI
@@ -25,7 +25,7 @@ class ActorFwd(Base):
     def __init__(
         self,
         healthy: Any,
-        pgs: Optional[Any],
+        pgs: Any | None,
         num_gpus: int,
         config: Namespace,
         role: str,

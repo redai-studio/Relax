@@ -12,12 +12,15 @@ import os
 import secrets
 import stat
 import time
-from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Iterator
 
 
 logger = get_logger(__name__)
@@ -59,7 +62,7 @@ def _owner_exited(owner: dict[str, Any]) -> bool:
 
 
 class SessionLease:
-    def __init__(self, pool: "SessionPool", index: int, fd: int, owner: dict[str, Any]) -> None:
+    def __init__(self, pool: SessionPool, index: int, fd: int, owner: dict[str, Any]) -> None:
         self.pool = pool
         self.index = index
         self.fd = fd
@@ -139,7 +142,7 @@ class SessionPool:
             pass
 
     @classmethod
-    def from_environment(cls) -> "SessionPool | None":
+    def from_environment(cls) -> SessionPool | None:
         raw = os.environ.get("HARBOR_SESSION_CAPACITY_PER_NODE", "0")
         if not raw.isascii() or not raw.isdecimal():
             raise ValueError("HARBOR_SESSION_CAPACITY_PER_NODE must be a nonnegative integer")

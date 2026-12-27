@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""
-DCS Coordinator Service - Control plane for the Distributed Checkpoint Service.
+"""DCS Coordinator Service - Control plane for the Distributed Checkpoint Service.
 
 Responsibilities:
 - Role registration and discovery
@@ -124,8 +123,7 @@ DCS_SERVE_MAX_ONGOING_REQUESTS = Envs.DCS_SERVE_MAX_ONGOING_REQUESTS
 )
 @serve.ingress(app)
 class DCSCoordinator:
-    """
-    DCS Coordinator - The control plane service.
+    """DCS Coordinator - The control plane service.
 
     Central management service for the Distributed Checkpoint Service:
 

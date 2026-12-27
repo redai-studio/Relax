@@ -2,26 +2,21 @@
 
 """CPU regressions for startup failure propagation and bounded cleanup."""
 
-import ast
 import asyncio
-import concurrent.futures
 import json
-import os
 import signal
 import subprocess
 import sys
 import threading
-from collections.abc import Callable
-from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Optional
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-import yaml
 
-from relax.backends.fsdp_turbo.checkpoint_publication import checkpoint_saving_enabled
+from relax.core import controller as controller_mod
+from relax.core import service as service_mod
+from relax.distributed.ray import rollout as ray_rollout
 from relax.distributed.replay_manager import (
     ReplayConfig,
     ReplayManager,
@@ -30,55 +25,45 @@ from relax.distributed.replay_manager import (
 )
 from relax.distributed.replay_manager.core import ReplayInventory
 from relax.distributed.replay_manager.storage import TQReplayStorage
+from relax.entrypoints import train as train_mod
 from relax.utils.agentic_obs.run_hooks import RunRecorder
 
 
 ROOT = Path(__file__).resolve().parents[3]
+_TRAIN_GLOBAL_STATE = (
+    "_ctrl",
+    "_shutdown_done",
+    "_training_completed",
+    "_kernel_cache_heartbeat",
+    "_fault_runtime",
+    "_run_recorder",
+    "_unhandled_exit_code",
+)
 
 
-def _load_definitions(path, names, namespace):
-    # These orchestration functions only need mocked service APIs. Avoid importing
-    # CUDA/Megatron dependencies just to exercise their actual control flow.
-    namespace.setdefault("Callable", Callable)
-    tree = ast.parse((ROOT / path).read_text())
-    tree.body = [
-        node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names
-    ]
-    exec(compile(tree, str(ROOT / path), "exec"), namespace)
-    return namespace
+@pytest.fixture(autouse=True)
+def _isolate_train_globals(monkeypatch):
+    for attr in _TRAIN_GLOBAL_STATE:
+        monkeypatch.setattr(train_mod, attr, getattr(train_mod, attr))
 
 
-def _train_namespace():
-    namespace = {
-        "asyncio": asyncio,
+def _train_module(monkeypatch):
+    overrides = {
         "configure_training_replay": Mock(),
-        "os": os,
-        "sys": sys,
         "signal": Mock(SIGTERM=signal.SIGTERM, SIGINT=signal.SIGINT, Signals=signal.Signals),
-        "threading": threading,
         "atexit": Mock(),
-        "yaml": yaml,
-        "cur_file_dir": ROOT,
         "logger": Mock(),
         "ray": Mock(),
         "serve": Mock(),
         "Controller": Mock(),
-        "RunRecorder": RunRecorder,
         "post_process_env": lambda args, env: env,
         "init_tracking": Mock(),
         "tracing": SimpleNamespace(initialize_run=Mock(), flush=Mock()),
         "maybe_pin_baseline_to_stable": Mock(),
-        "_ctrl": None,
-        "_shutdown_done": False,
-        "_training_completed": False,
-        "_kernel_cache_heartbeat": None,
-        "_fault_runtime": None,
-        "_run_recorder": None,
-        "_unhandled_exit_code": 0,
-        "_SHUTDOWN_TIMEOUT_SEC": 60,
-        "_NORMAL_SHUTDOWN_TIMEOUT_SEC": 1800,
     }
-    return _load_definitions("relax/entrypoints/train.py", {"main", "_hard_exit", "_graceful_shutdown"}, namespace)
+    for attr, value in overrides.items():
+        monkeypatch.setattr(train_mod, attr, value)
+    return train_mod
 
 
 def _main_args(**overrides):
@@ -147,24 +132,24 @@ def test_train_resolves_r3_delivery_before_ray_workers_start(monkeypatch, settin
     manager.register_storage(
         lambda: TQReplayStorage(manager.config, inventory=ReplayInventory(manager.config, lambda _: None))
     )
-    ns = _train_namespace()
-    ns["configure_training_replay"] = configure_training_replay
-    ns["ray"].is_initialized.return_value = False
+    train_mod = _train_module(monkeypatch)
+    monkeypatch.setattr(train_mod, "configure_training_replay", configure_training_replay)
+    train_mod.ray.is_initialized.return_value = False
 
     def post_process_env(args, env):
         env["env_vars"].update(reference_environment())
         return env
 
-    class Controller:
+    class FakeController:
         def __init__(self, _args, _runtime_env):
             pass
 
         training_loop = Mock()
         shutdown = Mock()
 
-    ns["post_process_env"] = post_process_env
-    ns["Controller"] = Controller
-    ns["_hard_exit"] = Mock(side_effect=SystemExit)
+    monkeypatch.setattr(train_mod, "post_process_env", post_process_env)
+    monkeypatch.setattr(train_mod, "Controller", FakeController)
+    monkeypatch.setattr(train_mod, "_hard_exit", Mock(side_effect=SystemExit))
     args = _main_args(
         train_backend="megatron",
         colocate=True,
@@ -178,9 +163,9 @@ def test_train_resolves_r3_delivery_before_ray_workers_start(monkeypatch, settin
         # Restore the driver's process-wide TQ timeout after this startup.
         monkeypatch.setattr("transfer_queue.controller.TQ_CONTROLLER_GET_METADATA_TIMEOUT", 1)
     with pytest.raises(SystemExit):
-        ns["main"](args)
+        train_mod.main(args)
 
-    env = ns["ray"].init.call_args.kwargs["runtime_env"]["env_vars"]
+    env = train_mod.ray.init.call_args.kwargs["runtime_env"]["env_vars"]
     assert manager.uses_references is expected_reference
     if expected_reference:
         assert env["RELAX_REPLAY_RUN_ID"] == manager.store().run
@@ -188,20 +173,20 @@ def test_train_resolves_r3_delivery_before_ray_workers_start(monkeypatch, settin
     else:
         assert env.get("RELAX_REPLAY_REFERENCES") == setting
         assert "RELAX_REPLAY_RUN_ID" not in env
-    ns["_hard_exit"].assert_called_once_with(0)
+    train_mod._hard_exit.assert_called_once_with(0)
 
 
 @pytest.mark.parametrize("fail_at", ["startup", "training", None])
 def test_train_cleans_up_startup_and_training(fail_at, monkeypatch):
     monkeypatch.delenv("RELAX_KERNEL_CACHE_DIR", raising=False)
-    ns = _train_namespace()
+    train_mod = _train_module(monkeypatch)
     events = []
     controller = Mock()
 
     class FakeController:
         def __init__(self, *args):
-            ns["signal"].signal.assert_any_call(signal.SIGTERM, ns["_graceful_shutdown"])
-            ns["atexit"].register.assert_called_once_with(ns["_graceful_shutdown"])
+            train_mod.signal.signal.assert_any_call(signal.SIGTERM, train_mod._graceful_shutdown)
+            train_mod.atexit.register.assert_called_once_with(train_mod._graceful_shutdown)
             if fail_at == "startup":
                 raise RuntimeError("Gloo connectFullMesh failed")
 
@@ -212,36 +197,36 @@ def test_train_cleans_up_startup_and_training(fail_at, monkeypatch):
         events.append(("exit", code))
         raise SystemExit(code)
 
-    ns["Controller"] = FakeController
-    ns["_hard_exit"] = hard_exit
+    monkeypatch.setattr(train_mod, "Controller", FakeController)
+    monkeypatch.setattr(train_mod, "_hard_exit", hard_exit)
     if fail_at == "training":
         controller.training_loop.side_effect = RuntimeError("training failed")
-    ns["serve"].shutdown.side_effect = lambda: events.append("serve")
-    ns["ray"].shutdown.side_effect = lambda: events.append("ray")
+    train_mod.serve.shutdown.side_effect = lambda: events.append("serve")
+    train_mod.ray.shutdown.side_effect = lambda: events.append("ray")
     with pytest.raises(SystemExit) as exc:
-        ns["main"](_main_args())
+        train_mod.main(_main_args())
     expected = 1 if fail_at else 0
     assert exc.value.code == expected
-    assert ns["_training_completed"] is (fail_at is None)
+    assert train_mod._training_completed is (fail_at is None)
     assert events == ["serve", "ray", ("exit", expected)]
     controller.shutdown.assert_called_once()
 
 
 def test_train_cleans_up_if_tracking_fails_before_controller(monkeypatch):
     monkeypatch.delenv("RELAX_KERNEL_CACHE_DIR", raising=False)
-    ns = _train_namespace()
+    train_mod = _train_module(monkeypatch)
     events = []
 
     def hard_exit(code):
         events.append(("exit", code))
         raise SystemExit(code)
 
-    ns["init_tracking"].side_effect = RuntimeError("tracking failed")
-    ns["_hard_exit"] = hard_exit
-    ns["serve"].shutdown.side_effect = lambda: events.append("serve")
-    ns["ray"].shutdown.side_effect = lambda: events.append("ray")
+    train_mod.init_tracking.side_effect = RuntimeError("tracking failed")
+    monkeypatch.setattr(train_mod, "_hard_exit", hard_exit)
+    train_mod.serve.shutdown.side_effect = lambda: events.append("serve")
+    train_mod.ray.shutdown.side_effect = lambda: events.append("ray")
     with pytest.raises(SystemExit) as exc:
-        ns["main"](_main_args())
+        train_mod.main(_main_args())
 
     assert exc.value.code == 1
     assert events == ["serve", "ray", ("exit", 1)]
@@ -250,7 +235,7 @@ def test_train_cleans_up_if_tracking_fails_before_controller(monkeypatch):
 @pytest.mark.parametrize("failure_stage", [None, "startup", "training", "checkpoint"])
 def test_train_records_run_outcome_before_remote_cleanup(tmp_path, monkeypatch, failure_stage):
     monkeypatch.delenv("RELAX_KERNEL_CACHE_DIR", raising=False)
-    ns = _train_namespace()
+    train_mod = _train_module(monkeypatch)
     path = tmp_path / "run_test/stages/run.jsonl"
     before_cleanup = []
 
@@ -273,11 +258,11 @@ def test_train_records_run_outcome_before_remote_cleanup(tmp_path, monkeypatch, 
     def hard_exit(code):
         raise SystemExit(code)
 
-    ns["Controller"] = FakeController
-    ns["_hard_exit"] = hard_exit
+    monkeypatch.setattr(train_mod, "Controller", FakeController)
+    monkeypatch.setattr(train_mod, "_hard_exit", hard_exit)
     args = _main_args(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test")
     with pytest.raises(SystemExit) as caught:
-        ns["main"](args)
+        train_mod.main(args)
     assert caught.value.code == (1 if failure_stage else 0)
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     assert len(before_cleanup) == 2 and before_cleanup[1]["is_terminal"]
@@ -291,8 +276,8 @@ def test_train_records_run_outcome_before_remote_cleanup(tmp_path, monkeypatch, 
 
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
 @pytest.mark.parametrize("recorded", [None, "failed", "completed"])
-def test_train_signal_preserves_known_run_outcome(tmp_path, sig, recorded):
-    ns = _train_namespace()
+def test_train_signal_preserves_known_run_outcome(tmp_path, monkeypatch, sig, recorded):
+    train_mod = _train_module(monkeypatch)
     recorder = RunRecorder(
         SimpleNamespace(
             dump_agentic_obs=str(tmp_path),
@@ -306,14 +291,14 @@ def test_train_signal_preserves_known_run_outcome(tmp_path, sig, recorded):
     recorder.set_phase("training")
     if recorded is not None:
         recorder.record_outcome(recorded)
-    ns["_run_recorder"] = recorder
+    monkeypatch.setattr(train_mod, "_run_recorder", recorder)
 
     def hard_exit(code):
         raise SystemExit(code)
 
-    ns["_hard_exit"] = hard_exit
+    monkeypatch.setattr(train_mod, "_hard_exit", hard_exit)
     with pytest.raises(SystemExit) as caught:
-        ns["_graceful_shutdown"](sig)
+        train_mod._graceful_shutdown(sig)
     assert caught.value.code == 128 + sig
     path = tmp_path / "run_test/stages/run.jsonl"
     start, end = [json.loads(line) for line in path.read_text().splitlines()]
@@ -323,8 +308,8 @@ def test_train_signal_preserves_known_run_outcome(tmp_path, sig, recorded):
         assert signal.Signals(sig).name in end["reason"]
 
 
-def test_train_atexit_does_not_infer_success_from_process_exit(tmp_path):
-    ns = _train_namespace()
+def test_train_atexit_does_not_infer_success_from_process_exit(tmp_path, monkeypatch):
+    train_mod = _train_module(monkeypatch)
     recorder = RunRecorder(
         SimpleNamespace(
             dump_agentic_obs=str(tmp_path),
@@ -333,8 +318,8 @@ def test_train_atexit_does_not_infer_success_from_process_exit(tmp_path):
         )
     )
     recorder.start()
-    ns["_run_recorder"] = recorder
-    ns["_graceful_shutdown"]()
+    monkeypatch.setattr(train_mod, "_run_recorder", recorder)
+    train_mod._graceful_shutdown()
     path = tmp_path / "run_test/stages/run.jsonl"
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     assert len(rows) == 1 and rows[0]["status"] == "start"
@@ -351,7 +336,7 @@ def test_train_atexit_does_not_infer_success_from_process_exit(tmp_path):
 )
 def test_train_base_exception_records_outcome_without_replacing_error(tmp_path, monkeypatch, error, status):
     monkeypatch.delenv("RELAX_KERNEL_CACHE_DIR", raising=False)
-    ns = _train_namespace()
+    train_mod = _train_module(monkeypatch)
 
     class FakeController:
         def __init__(self, *args):
@@ -360,15 +345,15 @@ def test_train_base_exception_records_outcome_without_replacing_error(tmp_path, 
         def training_loop(self):
             raise error
 
-    ns["Controller"] = FakeController
+    monkeypatch.setattr(train_mod, "Controller", FakeController)
     args = _main_args(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test")
     with pytest.raises(type(error)) as caught:
-        ns["main"](args)
+        train_mod.main(args)
     assert caught.value is error
     path = tmp_path / "run_test/stages/run.jsonl"
     timer = Mock()
-    ns["threading"] = SimpleNamespace(Timer=Mock(return_value=timer))
-    recorder = ns["_run_recorder"]
+    monkeypatch.setattr(train_mod, "threading", SimpleNamespace(Timer=Mock(return_value=timer)))
+    recorder = train_mod._run_recorder
     original_flush = recorder.flush
 
     def guarded_flush():
@@ -377,11 +362,11 @@ def test_train_base_exception_records_outcome_without_replacing_error(tmp_path, 
 
     monkeypatch.setattr(recorder, "flush", guarded_flush)
     # Simulate the registered atexit callback after the original exception.
-    ns["_graceful_shutdown"]()
+    train_mod._graceful_shutdown()
     expected_code = (
         error.code if isinstance(error, SystemExit) else (130 if isinstance(error, KeyboardInterrupt) else 1)
     )
-    assert ns["threading"].Timer.call_args.kwargs["args"] == (expected_code,)
+    assert train_mod.threading.Timer.call_args.kwargs["args"] == (expected_code,)
     start, end = [json.loads(line) for line in path.read_text().splitlines()]
     assert start["status"] == "start"
     assert end["status"] == status and end["operation"] == "training"
@@ -390,19 +375,25 @@ def test_train_base_exception_records_outcome_without_replacing_error(tmp_path, 
 def test_train_sigterm_flushes_run_outcome_before_hard_exit(tmp_path):
     script = f"""
 import os
-import runpy
 import signal
+import sys
+sys.path.insert(0, {str(ROOT)!r})
 from types import SimpleNamespace
+from unittest.mock import Mock
+from relax.entrypoints import train as train_mod
 from relax.utils.agentic_obs.run_hooks import RunRecorder
-ns = runpy.run_path({str(Path(__file__).resolve())!r})['_train_namespace']()
-recorder = RunRecorder(SimpleNamespace(dump_agentic_obs={str(tmp_path)!r}, agentic_obs_run_id='run_test', dump_agentic_obs_media=False, n_samples_per_prompt=1, advantage_estimator='grpo'))
+train_mod.logger = Mock()
+train_mod.ray = Mock()
+train_mod.serve = Mock()
+train_mod.tracing = SimpleNamespace(initialize_run=Mock(), flush=Mock())
+recorder = RunRecorder(SimpleNamespace(dump_agentic_obs={str(tmp_path)!r}, agentic_obs_run_id="run_test", dump_agentic_obs_media=False, n_samples_per_prompt=1, advantage_estimator="grpo"))
 recorder.start()
-recorder.set_phase('training')
-ns['_run_recorder'] = recorder
-signal.signal(signal.SIGTERM, ns['_graceful_shutdown'])
+recorder.set_phase("training")
+train_mod._run_recorder = recorder
+signal.signal(signal.SIGTERM, train_mod._graceful_shutdown)
 os.kill(os.getpid(), signal.SIGTERM)
 """
-    result = subprocess.run([sys.executable, "-c", script], timeout=10, capture_output=True, text=True)
+    result = subprocess.run([sys.executable, "-c", script], cwd=ROOT, timeout=30, capture_output=True, text=True)
     assert result.returncode == 128 + signal.SIGTERM, result.stderr
     path = tmp_path / "run_test/stages/run.jsonl"
     start, end = [json.loads(line) for line in path.read_text().splitlines()]
@@ -414,33 +405,34 @@ os.kill(os.getpid(), signal.SIGTERM)
 @pytest.mark.parametrize("exit_code", [0, 1, 143])
 def test_train_shutdown_deadline_exits_blocked_process(tmp_path, hang_at, exit_code):
     script = f"""
-import runpy
+import sys
 import threading
+sys.path.insert(0, {str(ROOT)!r})
 from types import SimpleNamespace
+from unittest.mock import Mock
+from relax.entrypoints import train as train_mod
 from relax.utils.agentic_obs.run_hooks import RunRecorder
-ns = runpy.run_path({str(Path(__file__).resolve())!r})["_train_namespace"]()
-recorder = RunRecorder(SimpleNamespace(dump_agentic_obs={str(tmp_path)!r}, agentic_obs_run_id='run_test', dump_agentic_obs_media=False, n_samples_per_prompt=1, advantage_estimator='grpo'))
+train_mod.logger = Mock()
+train_mod.ray = Mock()
+train_mod.serve = Mock()
+train_mod.tracing = SimpleNamespace(initialize_run=Mock(), flush=Mock())
+recorder = RunRecorder(SimpleNamespace(dump_agentic_obs={str(tmp_path)!r}, agentic_obs_run_id="run_test", dump_agentic_obs_media=False, n_samples_per_prompt=1, advantage_estimator="grpo"))
 recorder.start()
-recorder.record_outcome('completed' if {exit_code} == 0 else 'failed')
-ns['_run_recorder'] = recorder
-ns["_SHUTDOWN_TIMEOUT_SEC"] = 0.05
-ns["_NORMAL_SHUTDOWN_TIMEOUT_SEC"] = 0.05
+recorder.record_outcome("completed" if {exit_code} == 0 else "failed")
+train_mod._run_recorder = recorder
+train_mod._SHUTDOWN_TIMEOUT_SEC = 0.05
+train_mod._NORMAL_SHUTDOWN_TIMEOUT_SEC = 0.05
 if {hang_at!r} == "controller":
-    ns["_ctrl"] = SimpleNamespace(shutdown=threading.Event().wait)
+    train_mod._ctrl = SimpleNamespace(shutdown=threading.Event().wait)
 else:
-    ns["serve"].shutdown.side_effect = threading.Event().wait
-ns["_graceful_shutdown"](exit_code={exit_code})
+    train_mod.serve.shutdown.side_effect = threading.Event().wait
+train_mod._graceful_shutdown(exit_code={exit_code})
 """
-    result = subprocess.run([sys.executable, "-c", script], timeout=10, capture_output=True, text=True)
+    result = subprocess.run([sys.executable, "-c", script], cwd=ROOT, timeout=30, capture_output=True, text=True)
     assert result.returncode == exit_code, result.stderr
     path = tmp_path / "run_test/stages/run.jsonl"
     start, end = [json.loads(line) for line in path.read_text().splitlines()]
     assert end["is_terminal"] and end["status"] == ("completed" if exit_code == 0 else "failed")
-
-
-class _FakePhase(str, Enum):
-    ALLOCATE_RESOURCES = "allocate resources"
-    DEPLOY = "deploy"
 
 
 class _RecordingRemovePG:
@@ -451,55 +443,36 @@ class _RecordingRemovePG:
         self.calls.append(pg)
 
 
-def _service_phase(fully_async, *, phase=_FakePhase.DEPLOY, serve_dict=None, remove_pg=None):
-    tree = ast.parse((ROOT / "relax/core/controller.py").read_text())
-    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Controller")
-    wanted = {"_run_service_phase", "_abort_service_phase", "_cleanup_aborted_service"}
-    methods = [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name in wanted]
-    namespace = {
-        "concurrent": SimpleNamespace(futures=concurrent.futures),
-        "threading": threading,
-        "logger": Mock(),
-        "serve": Mock(),
-        "ServiceStartupPhase": _FakePhase,
-        "remove_placement_group": remove_pg or (lambda pg: None),
-        "Any": object,
-        "os": os,
-        "Optional": Optional,
-        "Service": object,
-    }
-    exec(compile(ast.Module(body=methods, type_ignores=[]), "controller.py", "exec"), namespace)
-    controller = SimpleNamespace(
-        config=SimpleNamespace(fully_async=fully_async),
-        _startup_abort_event=threading.Event(),
-        _startup_services=[],
-        serve_dict={} if serve_dict is None else serve_dict,
-        _serve=namespace["serve"],
-    )
-    controller._abort_service_phase = lambda phase_, services, failed_services=None: namespace["_abort_service_phase"](
-        controller, phase_, services, failed_services
-    )
-    controller._cleanup_aborted_service = lambda role, service, **kwargs: namespace["_cleanup_aborted_service"](
-        controller, role, service, **kwargs
-    )
+def _service_phase(monkeypatch, fully_async, *, phase_name="DEPLOY", serve_dict=None, remove_pg=None):
+    fake_serve = Mock()
+    monkeypatch.setattr(controller_mod, "serve", fake_serve)
+    monkeypatch.setattr(controller_mod, "logger", Mock())
+    monkeypatch.setattr(controller_mod, "remove_placement_group", remove_pg or (lambda pg: None))
+    phase = getattr(controller_mod.ServiceStartupPhase, phase_name)
+    controller = object.__new__(controller_mod.Controller)
+    controller.config = SimpleNamespace(fully_async=fully_async)
+    controller._startup_abort_event = threading.Event()
+    controller._startup_services = []
+    controller.serve_dict = {} if serve_dict is None else serve_dict
+    controller._serve = fake_serve
     controller._validate_service_close_receipt = lambda receipt: None
-    return controller, lambda task, args: namespace["_run_service_phase"](controller, phase, task, args)
+    return controller, lambda task, args: controller._run_service_phase(phase, task, args)
 
 
-def test_controller_serial_startup_stops_at_first_failure():
+def test_controller_serial_startup_stops_at_first_failure(monkeypatch):
     calls = []
 
     def task(role):
         calls.append(role)
         return role, None, "Gloo failed"
 
-    _, run = _service_phase(False)
+    _, run = _service_phase(monkeypatch, False)
     with pytest.raises(RuntimeError, match="actor: Gloo failed"):
         run(task, [("actor",), ("rollout",)])
     assert calls == ["actor"]
 
 
-def test_controller_parallel_startup_does_not_wait_for_blocked_sibling():
+def test_controller_parallel_startup_does_not_wait_for_blocked_sibling(monkeypatch):
     started = threading.Event()
     release = threading.Event()
     finished = threading.Event()
@@ -513,7 +486,7 @@ def test_controller_parallel_startup_does_not_wait_for_blocked_sibling():
         assert started.wait(2)
         return role, None, "Gloo failed"
 
-    controller, run = _service_phase(True)
+    controller, run = _service_phase(monkeypatch, True)
 
     def run_phase():
         try:
@@ -535,18 +508,18 @@ def test_controller_parallel_startup_does_not_wait_for_blocked_sibling():
 
 
 @pytest.mark.parametrize("fully_async", [False, True])
-def test_controller_startup_returns_successful_services(fully_async):
+def test_controller_startup_returns_successful_services(monkeypatch, fully_async):
     services = {"actor": object(), "rollout": object()}
-    _, run = _service_phase(fully_async)
+    _, run = _service_phase(monkeypatch, fully_async)
     assert run(lambda role: (role, services[role], None), [(r,) for r in services]) == services
 
 
-def test_controller_deploy_phase_failure_keeps_successful_services_for_shutdown():
+def test_controller_deploy_phase_failure_keeps_successful_services_for_shutdown(monkeypatch):
     # DEPLOY successes are alive Serve deployments; shutdown() needs them in
     # serve_dict to dispose SGLang engines and release handles.
     deployed = object()
     remove_pg = _RecordingRemovePG()
-    controller, run = _service_phase(False, phase=_FakePhase.DEPLOY, remove_pg=remove_pg)
+    controller, run = _service_phase(monkeypatch, False, phase_name="DEPLOY", remove_pg=remove_pg)
 
     def task(role):
         if role == "actor":
@@ -559,7 +532,7 @@ def test_controller_deploy_phase_failure_keeps_successful_services_for_shutdown(
     assert remove_pg.calls == []
 
 
-def test_controller_allocate_phase_failure_releases_pgs_without_touching_serve_dict():
+def test_controller_allocate_phase_failure_releases_pgs_without_touching_serve_dict(monkeypatch):
     # ALLOCATE successes have placement groups but no handle. Adding them to
     # serve_dict would make shutdown() AttributeError on .handle; release the
     # PGs here so ray.shutdown() is not the only backstop.
@@ -568,7 +541,7 @@ def test_controller_allocate_phase_failure_releases_pgs_without_touching_serve_d
     remove_pg = _RecordingRemovePG()
     prepared_actor = SimpleNamespace(pgs=(actor_pg, [0], ["gpu-0"]))
     failed_rollout = SimpleNamespace(pgs=(rollout_pg, [0], ["gpu-0"]))
-    controller, run = _service_phase(False, phase=_FakePhase.ALLOCATE_RESOURCES, remove_pg=remove_pg)
+    controller, run = _service_phase(monkeypatch, False, phase_name="ALLOCATE_RESOURCES", remove_pg=remove_pg)
 
     def task(role):
         if role == "actor":
@@ -581,13 +554,13 @@ def test_controller_allocate_phase_failure_releases_pgs_without_touching_serve_d
     assert remove_pg.calls == [actor_pg, rollout_pg]
 
 
-def test_controller_allocate_phase_abort_survives_pg_cleanup_failure():
+def test_controller_allocate_phase_abort_survives_pg_cleanup_failure(monkeypatch):
     # A broken placement group during phase abort must not mask the original
     # startup failure.
     def raiser(_):
         raise RuntimeError("pg gone")
 
-    controller, run = _service_phase(False, phase=_FakePhase.ALLOCATE_RESOURCES, remove_pg=raiser)
+    controller, run = _service_phase(monkeypatch, False, phase_name="ALLOCATE_RESOURCES", remove_pg=raiser)
     prepared_actor = SimpleNamespace(pgs=(object(), [0], ["gpu-0"]))
 
     def task(role):
@@ -601,19 +574,13 @@ def test_controller_allocate_phase_abort_survives_pg_cleanup_failure():
 
 
 @pytest.mark.parametrize("has_data_source", [False, True])
-def test_service_constructor_failure_is_bounded_and_propagated(has_data_source):
-    ns = {
-        "Any": object,
-        "os": os,
-        "Optional": Optional,
-        "Callable": Callable,
-        "Namespace": SimpleNamespace,
-        "logger": Mock(),
-        "with_control_plane_affinity": lambda config, options: options,
-        "serve": Mock(),
-    }
-    service_cls = _load_definitions("relax/core/service.py", {"Service"}, ns)["Service"]
-    service = object.__new__(service_cls)
+def test_service_constructor_failure_is_bounded_and_propagated(monkeypatch, has_data_source):
+    fake_serve = Mock()
+    fake_serve.run.side_effect = RuntimeError("constructor failed")
+    monkeypatch.setattr(service_mod, "serve", fake_serve)
+    monkeypatch.setattr(service_mod, "logger", Mock())
+    monkeypatch.setattr(service_mod, "with_control_plane_affinity", lambda config, options: options)
+    service = object.__new__(service_mod.Service)
     service.cls = Mock()
     service.config = SimpleNamespace()
     service.runtime_env = None
@@ -627,28 +594,21 @@ def test_service_constructor_failure_is_bounded_and_propagated(has_data_source):
     # Lifecycle attributes introduced with the recovery-hardened Service.
     service._heartbeat_thread = None
     service._stop_heartbeat = threading.Event()
-    ns["serve"].run.side_effect = RuntimeError("constructor failed")
     with pytest.raises(RuntimeError, match="constructor failed"):
         service.deploy()
     assert service.cls.options.call_args.kwargs["max_constructor_retry_count"] == 1
     assert service._deployed is False
 
 
-def test_service_deploy_failure_releases_owned_pg():
+def test_service_deploy_failure_releases_owned_pg(monkeypatch):
     remove_pg = Mock()
-    ns = {
-        "Any": object,
-        "os": os,
-        "Optional": Optional,
-        "Callable": Callable,
-        "Namespace": SimpleNamespace,
-        "logger": Mock(),
-        "with_control_plane_affinity": lambda config, options: options,
-        "remove_placement_group": remove_pg,
-        "serve": Mock(),
-    }
-    service_cls = _load_definitions("relax/core/service.py", {"Service"}, ns)["Service"]
-    service = object.__new__(service_cls)
+    fake_serve = Mock()
+    fake_serve.run.side_effect = RuntimeError("deploy failed")
+    monkeypatch.setattr(service_mod, "serve", fake_serve)
+    monkeypatch.setattr(service_mod, "logger", Mock())
+    monkeypatch.setattr(service_mod, "remove_placement_group", remove_pg)
+    monkeypatch.setattr(service_mod, "with_control_plane_affinity", lambda config, options: options)
+    service = object.__new__(service_mod.Service)
     service.cls = Mock()
     service.config = SimpleNamespace()
     service.runtime_env = None
@@ -663,69 +623,60 @@ def test_service_deploy_failure_releases_owned_pg():
     # Lifecycle attributes introduced with the recovery-hardened Service.
     service._heartbeat_thread = None
     service._stop_heartbeat = threading.Event()
-    ns["serve"].run.side_effect = RuntimeError("deploy failed")
 
     with pytest.raises(RuntimeError, match="deploy failed"):
         service.deploy()
 
-    ns["serve"].delete.assert_called_once_with("actor")
+    fake_serve.delete.assert_called_once_with("actor")
     remove_pg.assert_called_once_with(pg)
     assert service.pgs is None
 
 
-def test_train_normal_shutdown_arms_long_watchdog_and_cancels_it():
-    ns = _train_namespace()
+def test_train_normal_shutdown_arms_long_watchdog_and_cancels_it(monkeypatch):
+    train_mod = _train_module(monkeypatch)
     fake_threading = Mock()
     timer = Mock()
     fake_threading.Timer.return_value = timer
-    ns["threading"] = fake_threading
-    ns["_hard_exit"] = Mock()
-    ns["_graceful_shutdown"](exit_code=0)
+    monkeypatch.setattr(train_mod, "threading", fake_threading)
+    monkeypatch.setattr(train_mod, "_hard_exit", Mock())
+    train_mod._graceful_shutdown(exit_code=0)
     # Normal exit still installs a watchdog so a hanging shutdown cannot keep
     # the Ray Job alive forever; the timeout is the larger normal-path budget.
     fake_threading.Timer.assert_called_once()
     call = fake_threading.Timer.call_args
-    assert call.args[0] == ns["_NORMAL_SHUTDOWN_TIMEOUT_SEC"]
-    assert call.args[1] is ns["os"]._exit
+    assert train_mod._NORMAL_SHUTDOWN_TIMEOUT_SEC > train_mod._SHUTDOWN_TIMEOUT_SEC > 0
+    assert call.args[0] == train_mod._NORMAL_SHUTDOWN_TIMEOUT_SEC
+    assert call.args[1] is train_mod.os._exit
     assert call.kwargs["args"] == (0,)
     timer.start.assert_called_once()
     timer.cancel.assert_called_once()
-    ns["_hard_exit"].assert_called_once_with(0)
+    train_mod._hard_exit.assert_called_once_with(0)
 
 
-def test_train_failure_shutdown_uses_short_watchdog_budget():
-    ns = _train_namespace()
+def test_train_failure_shutdown_uses_short_watchdog_budget(monkeypatch):
+    train_mod = _train_module(monkeypatch)
     fake_threading = Mock()
-    ns["threading"] = fake_threading
-    ns["_hard_exit"] = Mock()
-    ns["_graceful_shutdown"](exit_code=1)
+    monkeypatch.setattr(train_mod, "threading", fake_threading)
+    monkeypatch.setattr(train_mod, "_hard_exit", Mock())
+    train_mod._graceful_shutdown(exit_code=1)
     call = fake_threading.Timer.call_args
-    assert call.args[0] == ns["_SHUTDOWN_TIMEOUT_SEC"]
+    assert train_mod._NORMAL_SHUTDOWN_TIMEOUT_SEC > train_mod._SHUTDOWN_TIMEOUT_SEC > 0
+    assert call.args[0] == train_mod._SHUTDOWN_TIMEOUT_SEC
     assert call.kwargs["args"] == (1,)
 
 
 @pytest.mark.parametrize("mode", ["missing_config", "text_sft", "i2i", "i2i_stop_failure"])
 def test_controller_partial_startup_cleans_teacher_and_routers(monkeypatch, mode):
-    tree = ast.parse((ROOT / "relax/core/controller.py").read_text())
-    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Controller")
     stop_routers = Mock(return_value=1)
-    monkeypatch.setitem(
-        sys.modules, "relax.distributed.ray.rollout", SimpleNamespace(stop_launched_routers=stop_routers)
-    )
+    monkeypatch.setattr(ray_rollout, "stop_launched_routers", stop_routers)
     stop_teacher = Mock()
-    ns = {
-        "logger": Mock(),
-        "ROLES": SimpleNamespace(rollout="rollout", sft="sft"),
-        "checkpoint_saving_enabled": checkpoint_saving_enabled,
-        "asyncio": asyncio,
-        "run": asyncio.run,
-        "threading": threading,
-        "require_control_plane_resource": Mock(side_effect=ValueError("startup failed")),
-        "shutdown_managed_opd_teacher": stop_teacher,
-    }
-    module = ast.Module(body=[ast.parse("from __future__ import annotations").body[0], cls], type_ignores=[])
-    exec(compile(module, "controller.py", "exec"), ns)
-    partial_controller = ns["Controller"].__new__(ns["Controller"])
+    monkeypatch.setattr(controller_mod, "run", asyncio.run)
+    monkeypatch.setattr(controller_mod, "logger", Mock())
+    monkeypatch.setattr(
+        controller_mod, "require_control_plane_resource", Mock(side_effect=ValueError("startup failed"))
+    )
+    monkeypatch.setattr(controller_mod, "shutdown_managed_opd_teacher", stop_teacher)
+    partial_controller = controller_mod.Controller.__new__(controller_mod.Controller)
     with pytest.raises(ValueError, match="startup failed"):
         partial_controller.__init__(SimpleNamespace(debug_train_only=False))
     teacher = object()
@@ -758,16 +709,20 @@ def test_controller_partial_startup_cleans_teacher_and_routers(monkeypatch, mode
 
 @pytest.mark.parametrize("health", [False, True])
 @pytest.mark.parametrize("outcome", ["success", "failure", "signal", "atexit"])
-def test_tracking_finishes_only_after_confirmed_training_completion(health, outcome):
-    ns = _train_namespace()
+def test_tracking_finishes_only_after_confirmed_training_completion(monkeypatch, health, outcome):
+    train_mod = _train_module(monkeypatch)
     events = []
-    ns["_ctrl"] = SimpleNamespace(shutdown=Mock(), _metrics_service_enabled=True, _health_check_enabled=health)
-    ns["_training_completed"] = outcome in {"success", "signal"}
-    ns["_hard_exit"] = Mock()
-    finish = ns["serve"].get_app_handle.return_value.finish_tracking.remote
+    monkeypatch.setattr(
+        train_mod,
+        "_ctrl",
+        SimpleNamespace(shutdown=Mock(), _metrics_service_enabled=True, _health_check_enabled=health),
+    )
+    monkeypatch.setattr(train_mod, "_training_completed", outcome in {"success", "signal"})
+    monkeypatch.setattr(train_mod, "_hard_exit", Mock())
+    finish = train_mod.serve.get_app_handle.return_value.finish_tracking.remote
     finish.side_effect = lambda: events.append("finish") or Mock(result=Mock(return_value={"status": "success"}))
-    ns["serve"].shutdown.side_effect = lambda: events.append("shutdown")
-    ns["_graceful_shutdown"](
+    train_mod.serve.shutdown.side_effect = lambda: events.append("shutdown")
+    train_mod._graceful_shutdown(
         sig=signal.SIGTERM if outcome == "signal" else None,
         exit_code={"success": 0, "failure": 1, "signal": 0, "atexit": None}[outcome],
     )
@@ -776,18 +731,8 @@ def test_tracking_finishes_only_after_confirmed_training_completion(health, outc
 
 @pytest.mark.parametrize("manager_fails", [False, True])
 def test_controller_shutdown_cleans_routers_in_both_processes(monkeypatch, manager_fails):
-    tree = ast.parse((ROOT / "relax/core/controller.py").read_text())
-    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Controller")
-    methods = [
-        node
-        for node in cls.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name in {"shutdown", "_shutdown_services", "_dispose_rollout_manager"}
-    ]
     stop_routers = Mock(return_value=1)
-    monkeypatch.setitem(
-        sys.modules, "relax.distributed.ray.rollout", SimpleNamespace(stop_launched_routers=stop_routers)
-    )
+    monkeypatch.setattr(ray_rollout, "stop_launched_routers", stop_routers)
     dispose_ref = object()
     dispose_remote = Mock(return_value=dispose_ref)
     manager = SimpleNamespace(dispose=SimpleNamespace(remote=dispose_remote))
@@ -796,26 +741,18 @@ def test_controller_shutdown_cleans_routers_in_both_processes(monkeypatch, manag
         _stop_heartbeat_thread=Mock(),
     )
     ray_get = Mock(side_effect=RuntimeError("Manager unavailable") if manager_fails else None)
-    ns = {
-        "logger": Mock(),
-        "ROLES": SimpleNamespace(rollout="rollout"),
-        "asyncio": asyncio,
-        "run": asyncio.run,
-        "ray": SimpleNamespace(get=ray_get),
-        "shutdown_managed_opd_teacher": Mock(),
-    }
-    exec(compile(ast.Module(body=methods, type_ignores=[]), "controller.py", "exec"), ns)
-    controller = SimpleNamespace(
-        serve_dict={"rollout": service},
-        _teacher_manager=None,
-        _shutdown_agentic_rollout_services=Mock(),
-        _close_data_system=Mock(),
-        _cleanup_s3_model_weights_after_init=Mock(),
-    )
-    controller._shutdown_services = ns["_shutdown_services"].__get__(controller)
-    controller._dispose_rollout_manager = ns["_dispose_rollout_manager"].__get__(controller)
+    monkeypatch.setattr(controller_mod, "run", asyncio.run)
+    monkeypatch.setattr(controller_mod, "logger", Mock())
+    monkeypatch.setattr(controller_mod, "ray", SimpleNamespace(get=ray_get))
+    monkeypatch.setattr(controller_mod, "shutdown_managed_opd_teacher", Mock())
+    controller = object.__new__(controller_mod.Controller)
+    controller.serve_dict = {"rollout": service}
+    controller._teacher_manager = None
+    controller._shutdown_agentic_rollout_services = Mock()
+    controller._close_data_system = Mock()
+    controller._cleanup_s3_model_weights_after_init = Mock()
 
-    ns["shutdown"](controller)
+    controller.shutdown()
 
     dispose_remote.assert_called_once_with()
     ray_get.assert_called_once_with(dispose_ref, timeout=35.0)

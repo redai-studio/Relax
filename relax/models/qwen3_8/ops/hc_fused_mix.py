@@ -8,14 +8,17 @@ graph; optional inner recomputation bounds the saved HC activations.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
 
 from relax.utils.env import Envs
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def gated_residual_mix(

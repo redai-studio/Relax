@@ -134,7 +134,6 @@ def _obs_args(tmp_path: Path, **overrides: Any) -> Namespace:
 def _two_turn_forest() -> tuple[SessionForest, str]:
     """Build a forest whose export lineage is root -> obs -> resp -> obs ->
     resp."""
-
     forest = SessionForest.create_empty(
         session_id="shard_3.session-abcdef",
         group_index=2,

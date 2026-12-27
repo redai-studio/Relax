@@ -5,6 +5,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from relax.backends.megatron import model as training
 from tests.cpu.backends.megatron.test_score_centering_loss import _args, _backend
 
 
@@ -173,7 +174,6 @@ def test_chunked_grpo_main_head_loss_and_gradients(monkeypatch, cp_size, cp_rank
 
 
 def test_chunked_grpo_main_bypass_preserves_detached_mtp_calls(monkeypatch):
-    training = pytest.importorskip("relax.backends.megatron.model", exc_type=ImportError)
     use_head = training._use_grpo_response_head
     args = _args(
         advantage_estimator="grpo",
@@ -213,8 +213,6 @@ def test_chunked_grpo_main_bypass_preserves_detached_mtp_calls(monkeypatch):
 
 
 def test_supports_fp32_output_inspects_wrapper_stack_and_language_model():
-    training = pytest.importorskip("relax.backends.megatron.model", exc_type=ImportError)
-
     class StrictModel(torch.nn.Module):
         def forward(self, input_ids, position_ids=None, attention_mask=None, labels=None, packed_seq_params=None):
             return input_ids
@@ -258,7 +256,6 @@ def test_supports_fp32_output_inspects_wrapper_stack_and_language_model():
 def test_forward_only_skips_fp32_output_for_models_without_parameter(monkeypatch):
     from types import SimpleNamespace
 
-    training = pytest.importorskip("relax.backends.megatron.model", exc_type=ImportError)
     args = _args(
         advantage_estimator="grpo",
         bf16=True,
@@ -320,7 +317,7 @@ def test_forward_only_skips_fp32_output_for_models_without_parameter(monkeypatch
 
     monkeypatch.setattr(training, "get_log_probs_and_entropy", score)
     monkeypatch.setattr(training, "get_batch", lambda *a, **kw: batch)
-    monkeypatch.setattr(training, "get_model_config", lambda m: SimpleNamespace(timers=None))
+    monkeypatch.setattr(training, "get_model_config", lambda m: SimpleNamespace(timers=None, fp8=None))
     monkeypatch.setattr(training.mpu, "is_pipeline_last_stage", lambda: True)
 
     for model, expected_dtype in [
@@ -346,7 +343,6 @@ def test_forward_only_skips_fp32_output_for_models_without_parameter(monkeypatch
 def test_chunked_mtp_lora_sp_guard_covers_grpo_only_opt_in(monkeypatch):
     from types import SimpleNamespace
 
-    training = pytest.importorskip("relax.backends.megatron.model", exc_type=ImportError)
     head = torch.nn.Module()
     head.to_wrap = SimpleNamespace(sequence_parallel=True)
     chunk = torch.nn.Module()

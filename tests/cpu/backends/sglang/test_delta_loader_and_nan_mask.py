@@ -258,10 +258,12 @@ def test_e2e_gloo_multi_tp_seed_delta_verify_rollback_and_prepare_failure(fail_f
 
         if fail_frame_rank is not None:
             t0 = time.monotonic()
-            with pytest.raises(RuntimeError, match="version mismatch|apply_frame failed"):
-                with exporter.publication(gloo_group):
-                    exporter.synchronize(lambda: state, endpoints=[endpoint], version="2", group=gloo_group)
-                    exporter.finish_delivery()
+            with (
+                pytest.raises(RuntimeError, match="version mismatch|apply_frame failed"),
+                exporter.publication(gloo_group),
+            ):
+                exporter.synchronize(lambda: state, endpoints=[endpoint], version="2", group=gloo_group)
+                exporter.finish_delivery()
             assert (
                 time.monotonic() - t0 < 8.0 and exporter.acknowledged_version == "1" and exporter._force_full is True
             )

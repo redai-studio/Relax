@@ -220,7 +220,7 @@ def test_prefill_success_collects_routes_before_releasing_slots(prefill_env, pro
     assert isinstance(req.finished_reason, FINISH_LENGTH)
     assert req.finished_reason.length == 0
     expected = ["collect"] if return_routes else []
-    assert processor.events == expected + [("release", req), ("output", req)]
+    assert processor.events == [*expected, ("release", req), ("output", req)]
     if return_routes:
         torch.testing.assert_close(req.routed_experts, processor.expected_routes)
     else:

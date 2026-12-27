@@ -30,7 +30,6 @@
 rows."""
 
 import os
-import typing
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
@@ -1321,14 +1320,14 @@ try:
     @dataclass
     class FwdConfig:
         _dedicated_stream: torch.cuda.Stream = field(default_factory=torch.cuda.Stream)
-        _dedicated_events: typing.List[torch.cuda.Event] = field(default_factory=list)
+        _dedicated_events: list[torch.cuda.Event] = field(default_factory=list)
         _initialized: bool = field(default=False)
-        _fwd_mainloop_kernels: typing.Dict[str, cute.kernel] = field(default_factory=dict)
+        _fwd_mainloop_kernels: dict[str, cute.kernel] = field(default_factory=dict)
         _vocab_per_split: int = field(default=int(os.environ.get("LCE_FWD_VOCAB_SPLIT_SIZE", 512 * 6)))
 
     @dataclass
     class BwdConfig:
-        _bwd_kernel: typing.Dict[str, cute.kernel] = field(default_factory=dict)
+        _bwd_kernel: dict[str, cute.kernel] = field(default_factory=dict)
         _vocab_per_split: int = field(default=int(os.environ.get("LCE_BWD_VOCAB_SPLIT_SIZE", 512 * 6)))
 
     @lru_cache(maxsize=1)
@@ -1511,7 +1510,7 @@ try:
         tp_group: dist.ProcessGroup | None = None,
         tp_rank: int = 0,
         tp_world_size: int = 1,
-    ) -> typing.Tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         ignore_index = -100
         in_tp_mode = (tp_group is not None) and (tp_world_size > 1)
 

@@ -1172,46 +1172,9 @@ class MegatronTrainRayActor(TrainRayActor):
             self._switch_model("actor")
 
     def _resolve_push_quantization_config(self) -> dict | None:
-        """Resolve one sender format for all engines receiving this
-        publication."""
-        from relax.utils.quant_cast import resolve_receiver_quantization_config
+        from relax.utils.quant_cast import resolve_push_quantization_config
 
-        args = self.args
-        if args.debug_train_only:
-            return None
-
-        default_path = args.sglang_hf_checkpoint or args.hf_checkpoint
-        global_overrides = getattr(args, "sglang_json_model_override_args", None)
-        global_quantization = getattr(args, "sglang_quantization", None)
-        recipients = [("default", default_path, global_overrides, global_quantization)]
-        engine_overrides = {}
-        if getattr(args, "sglang_config", None) is not None:
-            from relax.distributed.ray.rollout import _resolve_sglang_config
-
-            config = _resolve_sglang_config(args)
-            # Tensor updates target the first model. DCS registers every YAML
-            # model's engines under the shared rollout role.
-            models = config.models if args.fully_async or args.hybrid else config.models[:1]
-            recipients = []
-            for model in models:
-                model.resolve(args)
-                for index, group in enumerate(model.engine_groups):
-                    if group.worker_type == "placeholder":
-                        continue
-                    name = f"{model.name}/{index}:{group.worker_type}"
-                    engine_overrides[name] = group.overrides
-                    recipients.append(
-                        (
-                            name,
-                            group.overrides["model_path"],
-                            group.overrides.get("json_model_override_args", global_overrides),
-                            group.overrides.get("quantization", global_quantization),
-                        )
-                    )
-
-        return resolve_receiver_quantization_config(
-            args, self.hf_config, recipients, engine_overrides=engine_overrides
-        )
+        return resolve_push_quantization_config(self.args, self.hf_config)
 
     def _create_checkpoint_engine_client(self, role, weights_getter=None):
         is_pp_src_rank = (

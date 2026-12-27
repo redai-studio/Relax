@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""
-Checkpoint Engine Client - Data plane client for DCS.
+"""Checkpoint Engine Client - Data plane client for DCS.
 
 Provides:
 - Node registration with the coordinator
@@ -81,7 +80,10 @@ class CheckpointEngineClient:
             model (Optional[Sequence]): Model object reference. Default: None
             model_name (Optional[str]): Model name (e.g., "qwen3-4B"). Default: None
             quantization_config (Optional[Dict]): Quantization configuration. Default: None
-            lock :
+            lock (Any): Optional remote Ray lock actor (exposing ``acquire`` and
+                ``release`` remote methods) forwarded to ``DeviceDirectBackend`` to
+                serialize rollout weight and LoRA broadcasts and avoid concurrent NCCL
+                deadlocks. Default: None
             weights_getter: Optional actor snapshot source; defaults to the live model.
         """
         self.coordinator_url = coordinator_url.rstrip("/")

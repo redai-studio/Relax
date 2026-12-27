@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass, field
-from typing import Any, Tuple
+from typing import Any
 
 import numpy as np
 
@@ -50,10 +50,10 @@ class SessionGroupProgress:
 
     group_id: str
     ready_for_lease: bool
-    takeable_session_ids: Tuple[str, ...]
+    takeable_session_ids: tuple[str, ...]
     interrupted: bool
     protected: bool
-    resource_released_session_ids: Tuple[str, ...] = ()
+    resource_released_session_ids: tuple[str, ...] = ()
     all_first_ir_arrived: bool = False
 
 
@@ -62,7 +62,7 @@ class SessionShardProgress:
     """Incremental progress returned by one Shard event stream."""
 
     revision: int
-    groups: Tuple[SessionGroupProgress, ...]
+    groups: tuple[SessionGroupProgress, ...]
 
 
 @dataclass(frozen=True)
@@ -111,7 +111,7 @@ class SessionExport:
     continues independently as a best-effort fallback for the agent command.
     """
 
-    exports: Tuple[SampleExport, ...]
+    exports: tuple[SampleExport, ...]
 
 
 @dataclass
@@ -185,7 +185,7 @@ class GroupExport:
     """
 
     group_id: str
-    sessions: Tuple[SessionExport, ...]
+    sessions: tuple[SessionExport, ...]
 
     @property
     def samples(self) -> list[Sample]:

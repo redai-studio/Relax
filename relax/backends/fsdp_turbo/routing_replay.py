@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -34,6 +33,8 @@ from relax.utils.logging_utils import get_logger
 
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
     from .packed_sft import DocumentLayout
 
 logger = get_logger(__name__)

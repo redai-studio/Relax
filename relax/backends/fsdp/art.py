@@ -7,13 +7,16 @@ NFT re-noised states or re-evaluate old velocities after the first update.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from relax.models.diffusion_art import diffusion_art_loss
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping, Sequence
 
 
 def art_update_windows(

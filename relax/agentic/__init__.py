@@ -21,7 +21,6 @@ _ANSI_EVENT = "\033[1;38;5;213m"
 
 def format_agentic_event(component: str, event: str, **fields: Any) -> str:
     """Format one compact, colored Agentic lifecycle event."""
-
     tokens = [format_badge(f"AGENTIC {component}"), f"{_ANSI_EVENT}event={event}{_ANSI_RESET}"]
     tokens.extend(f"{key}={value}" for key, value in fields.items() if value is not None)
     return " ".join(tokens)

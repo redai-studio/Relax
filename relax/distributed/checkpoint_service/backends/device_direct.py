@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""
-DeviceDirectBackend - Communication backend using PyTorch distributed (NCCL/GLOO).
+"""DeviceDirectBackend - Communication backend using PyTorch distributed (NCCL/GLOO).
 
 Supports:
 - NCCL: For GPU-to-GPU communication, high efficiency
@@ -2405,7 +2404,6 @@ class DeviceDirectBackend(CommBackend):
         broadcasts. This function blocks until all broadcasts and remote
         updates complete.
         """
-
         lock_acquired = False
         completed = False
         try:

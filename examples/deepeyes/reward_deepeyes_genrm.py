@@ -270,6 +270,10 @@ async def reward_func(args, sample: Sample, **kwargs) -> dict:
     Args:
         args: Argument namespace containing configuration
         sample: Sample object with metadata and response
+        **kwargs: Optional keyword overrides forwarded to ``async_compute_score_genrm``:
+            ``sampling_params`` (dict merged into default GenRM sampling parameters) and
+            ``use_ice`` (bool, defaults to True, whether to include in-context examples
+            in the judge prompt). Unrecognized keyword arguments are ignored
 
     Returns:
         Dictionary with reward score and metrics

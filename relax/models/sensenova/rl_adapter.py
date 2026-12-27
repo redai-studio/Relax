@@ -14,15 +14,18 @@ the trainer reproduce the exact conditioning path with its own model weights.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from relax.models.generative import ArtifactTrack, resolve_sde_indices
 
 from .adapter import LORA_TARGETS
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 
 __all__ = ["SenseNovaU1ImageEditAdapter"]

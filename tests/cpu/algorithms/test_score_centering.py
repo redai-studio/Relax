@@ -6,13 +6,11 @@ reduction."""
 from types import SimpleNamespace
 
 import pytest
+import torch
 
-
-torch = pytest.importorskip("torch")
-
-from relax.algorithms.policy import compute_policy_loss_for  # noqa: E402
-from relax.algorithms.score_centering import compute_score_centering_loss  # noqa: E402
-from relax.algorithms.spec import get_algorithm  # noqa: E402
+from relax.algorithms.policy import compute_policy_loss_for
+from relax.algorithms.score_centering import compute_score_centering_loss
+from relax.algorithms.spec import get_algorithm
 
 
 def _weight(ratio: torch.Tensor, mode: str) -> torch.Tensor:

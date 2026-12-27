@@ -12,9 +12,8 @@ import math
 import os
 import re
 import time
-from argparse import Namespace
 from collections import defaultdict
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import ray
 import torch
@@ -67,6 +66,10 @@ from relax.utils.timer import Timer, timer
 from relax.utils.training.data_fields import build_data_fields
 from relax.utils.training.intervals import should_save_checkpoint
 from relax.utils.utils import get_debug_data, record_batch_perf_metadata
+
+
+if TYPE_CHECKING:
+    from argparse import Namespace
 
 
 logger = get_logger(__name__)
