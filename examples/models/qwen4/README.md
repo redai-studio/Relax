@@ -90,7 +90,7 @@ Miles 正式 FP4 + R3 实验报告 reward 从约 0.48 升至 0.7–0.8（5 步�
 - FLOPs 注册两个原生模型名称，复用按实际尺寸读取 GDN / QSA / MoE / HC / PLE 的公式。BF16 / FP8 导出与 FP8 导入精度保护均识别新名称；这不表示本 recipe 启用了 FP8，也不表示 FLOPs 估算可替代 profiler 或支持 LoRA 的所有冻结策略。
 - SGLang 的 Qwen4 tokenizer / processor 保留原生 token IDs，避免显示文本往返编码丢失信息。多模态 processor 路径的代码接入不等于多模态 RL 已完成实机验收。
 - Miles 的 FP4 KV 要同时接入训练侧 STE 往返量化与 rollout 侧对应实现，并验证 qk-norm / RoPE 后的位置、scale、rounding、重算和梯度。只开启单侧或只改 `kv_cache_dtype` 都不等价。当前镜像没有被证明具备这套联合实现。
-- 冻结 PLE 不等于免同步。现有共卡 Bridge 会在 PP ranks 上临时物化约 19.1 GiB 的 TP 本地表，再逐分片导出；先测发布峰值。跳过后续冻结表同步需要额外覆盖首次导入、engine 重建和恢复，不能全局过滤所有 `requires_grad=False` 参数。
+- 冻结 PLE 不等于免同步。现有共卡 Bridge 会在 PP ranks 上临时物化约 19.1 GiB 的 TP 本地表，再逐分片导出；先测发布峰值。本条针对未开启省传与预加载的 DAPO Math 文本脚本；共卡下跳过冻结 PLE 同步及通过 `--sglang-qwen4-preload-ple` 跳过首轮同步的完整用法，见 [权重同步参数过滤](../../../docs/zh/guide/weight-sync-filter.md) 与下文「OpenR1MM FP8」一节。
 - CPU / streamed PLE、FSDP、MM replay 和多模态 OpenR1MM 不在本次文本 recipe 的实机验收范围。现有 MM replay 的 Qwen4-Exp 校验还固定 H2560，不能直接套到 H2048。新模型名没有据此放开该校验。
 
 本轮复用 main 的 Megatron 模型注册，并修改现有 SGLang 依赖补丁，不升级依赖版本，不修改 Controller、Service、Launcher 或参数解析。原始 parquet 数据路径已完成 CUDA 13 下的 16 卡、5 次更新和 640 条回答验证；loss、梯度与 mismatch 指标均为有限值。这不能证明与旧清洗数据 recipe 的效果等价或性能提升，也不代表复现 Miles 的 FP4 KV 结果。
