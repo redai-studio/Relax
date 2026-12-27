@@ -535,11 +535,12 @@ class RewardExecutor:
             return None
 
         self._ensure_semaphore()
+        evaluation = bool(kwargs.get("evaluation", False))
         async with self._semaphore:
             if route.zero_reward:
                 # Fallback "zero": no dispatch. Reuse the dummy reward so the
                 # 0.0 is reward-key aware and cannot mix dict/scalar shapes.
-                return await _dummy_reward(args)
+                return await _dummy_reward(args, evaluation=evaluation)
 
             rm_type = route.rm_type
             response = sample.response
@@ -550,7 +551,11 @@ class RewardExecutor:
             # --- async rm types: run in event loop -----------------------
             spec = get_reward_spec(rm_type) if rm_type else None
             if spec is not None and spec.mode == "async":
-                return await spec.resolve()(args, sample)
+                function = spec.resolve()
+                async_kwargs = (
+                    _custom_reward_kwargs(function, {"evaluation": evaluation}) if "evaluation" in kwargs else {}
+                )
+                return await function(args, sample, **async_kwargs)
 
             # --- sync rm types: dispatch to worker pool ------------------
             # Default to sync path for any non-empty rm_type not registered
@@ -580,15 +585,22 @@ def _get_reward_executor(args):
     )
 
 
-async def _dummy_reward(args):
+async def _dummy_reward(args, *, evaluation: bool = False):
     # No-op reward. Paired with --custom-reward-post-process-path when real
-    # scoring is deferred to a post-rollout batch pass. Returns a dict when
-    # reward_key is set so downstream sample.reward[reward_key] access does
-    # not KeyError before the post-process step overwrites everything.
-    reward_key = args.reward_key
-    if reward_key:
-        return {reward_key: 0.0}
+    # scoring is deferred to a post-rollout batch pass, and reused by
+    # --rm-type-fallback zero. Returns a dict containing the active reward
+    # key(s) so downstream sample.reward[reward_key] / get_reward_value()
+    # accesses do not KeyError or TypeError before post-process runs.
+    reward_key = getattr(args, "reward_key", None)
+    eval_reward_key = getattr(args, "eval_reward_key", None) if evaluation else None
+    keys = tuple(dict.fromkeys(key for key in (reward_key, eval_reward_key) if key))
+    if keys:
+        return dict.fromkeys(keys, 0.0)
     return 0.0
+
+
+async def _dummy_reward_handler(args, sample: Sample, *, evaluation: bool = False):
+    return await _dummy_reward(args, evaluation=evaluation)
 
 
 async def remote_rm(args, sample: Sample, max_retries: int = 10):
@@ -618,7 +630,7 @@ register_reward("dapo-genrm", async_compute_score_genrm, mode="async")
 # `dummy` returns 0 without any computation. Use it when the real reward is
 # produced elsewhere (e.g., --custom-reward-post-process-path does batched
 # GenRM scoring after all rollout finishes).
-register_reward("dummy", lambda args, sample: _dummy_reward(args), mode="async")
+register_reward("dummy", _dummy_reward_handler, mode="async")
 
 
 @trace_reward(args_arg="args", sample_arg="sample")
