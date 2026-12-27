@@ -99,11 +99,11 @@ def expand_selection(
     """
     records_by_id = {record.sample_id: record for record in index.samples}
 
-    selected_ids: set[str] = set()
-    for sample_id in sample_ids or []:
+    # Keep the first occurrence of each explicit sample ahead of its group members.
+    selected_ids = dict.fromkeys(sample_ids or [])
+    for sample_id in selected_ids:
         if sample_id not in records_by_id:
             raise ClosureError(f"sample {sample_id!r} not found in bundle {index.bundle_id!r}")
-        selected_ids.add(sample_id)
 
     closure_group_ids: set[str] = set(group_ids or [])
     closure_group_ids.update(_sample_to_group(records_by_id[sample_id]) for sample_id in selected_ids)
@@ -115,19 +115,12 @@ def expand_selection(
     if not closure_group_ids:
         closure_group_ids = {_sample_to_group(record) for record in index.samples}
 
-    expanded_ids: list[str] = []
     for group_id in sorted(closure_group_ids):
         for record in group_members(index, group_id):
-            if record.sample_id not in expanded_ids:
-                expanded_ids.append(record.sample_id)
-
-    # Preserve original order for the explicitly selected samples, then append
-    # the remaining closure members in stable group order.
-    ordered = [sample_id for sample_id in (sample_ids or []) if sample_id in expanded_ids]
-    ordered.extend(sample_id for sample_id in expanded_ids if sample_id not in ordered)
+            selected_ids[record.sample_id] = None
 
     return Closure(
-        sample_ids=ordered,
+        sample_ids=list(selected_ids),
         group_ids=closure_group_ids,
     )
 
