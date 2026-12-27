@@ -67,6 +67,17 @@ def load_turbo_config(source: str | None) -> FSDPTurboConfig:
     from .performance_config import PerformanceConfig
 
     config.relax_performance = PerformanceConfig.from_dict(payload.get("relax_performance"))
+    if config.relax_performance.sft_balance_experts:
+        plan = config.distributed
+        if plan.expert_parallel_size < 2:
+            raise ValueError("sft_balance_experts requires expert_parallel_size > 1")
+        if plan.ep_plan.dispatcher != "chunkmoe" or plan.ep_plan.fixed_router:
+            raise ValueError("sft_balance_experts requires ChunkMoE with fixed_router=false")
+        if plan.fsdp_plan.cpu_offload or plan.fsdp_plan.fsdp_implementation != "native":
+            raise ValueError("sft_balance_experts requires native device-resident FSDP")
+        if config.optimizer.optimizer_type.lower() != "adamw":
+            raise ValueError("sft_balance_experts requires AdamW")
+
     # The inline JSON loader drops model-specific fields outside ModelConfig.
     for key in ("ple_layer_ids", "long_sequence_chunking_plan", "enable_shared_expert_overlap"):
         if key in model_payload:

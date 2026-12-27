@@ -156,6 +156,10 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         prepare_model_maybe_update_args(args)
         turbo_config = load_turbo_config(args.turbo_config)
         self.hf_config = load_training_hf_config(args.hf_checkpoint)
+        if turbo_config.relax_performance.sft_balance_experts and (
+            not is_sft_mode(args) or self.hf_config.model_type != "deepseek_v41"
+        ):
+            raise ValueError("sft_balance_experts requires DeepSeek V4.1 SFT")
 
         tq.init(args.tq_config)
         self.data_system_client = tq.get_client()
@@ -295,15 +299,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         if turbo_config.relax_performance.sft_balance_experts:
             from .deepseek_v41.expert_placement import ExpertPlacement
 
-            if not is_sft_mode(args) or self.hf_config.model_type != "deepseek_v41":
-                raise ValueError("sft_balance_experts requires DeepSeek V4.1 SFT")
-            plan = turbo_config.distributed
-            if (
-                plan.ep_plan.dispatcher != "chunkmoe"
-                or plan.fsdp_plan.cpu_offload
-                or plan.fsdp_plan.fsdp_implementation != "native"
-            ):
-                raise ValueError("sft_balance_experts requires native device-resident FSDP and ChunkMoE")
             self._expert_placement = ExpertPlacement(self.turbo.model, self.optimizer, get_gloo_group())
         # A resumed run may have already passed the absolute snapshot boundary.
         first_step = (
