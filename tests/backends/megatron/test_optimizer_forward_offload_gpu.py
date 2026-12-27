@@ -12,7 +12,10 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from megatron.core.optimizer.cpu_offloading import chunked_optimizer_state_offload as offload_module
+from megatron.core.optimizer.optimizer import MegatronOptimizer
 from torch.multiprocessing.reductions import StorageWeakRef
+from transformer_engine.pytorch import optimizers as te
 
 from relax.backends.megatron.compat import patch_te_optimizer_remainder_initialization
 
@@ -21,8 +24,6 @@ from relax.backends.megatron.compat import patch_te_optimizer_remainder_initiali
 def test_checkpoint_initialization_preserves_fp32_masters_with_bf16_remainders(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from transformer_engine.pytorch import optimizers as te
-
     # Restore the process-wide compatibility patch when this test finishes.
     monkeypatch.setattr(te.FusedAdam, "initialize_state", te.FusedAdam.initialize_state)
     patch_te_optimizer_remainder_initialization()
@@ -65,10 +66,8 @@ def test_checkpoint_initialization_preserves_fp32_masters_with_bf16_remainders(
 def test_forward_offload_preserves_adam_updates_and_cpu_residency(
     monkeypatch: pytest.MonkeyPatch, chunk_size_bytes: int
 ) -> None:
-    from megatron.core.optimizer.cpu_offloading import chunked_optimizer_state_offload as offload_module
-    from megatron.core.optimizer.optimizer import MegatronOptimizer
-    from transformer_engine.pytorch import optimizers as te_optimizers
-
+    # Keep lazy: model imports checkpoint, which patches torch
+    # ShardedTensor/EnumerableShardingSpec at import time.
     from relax.backends.megatron import model as module
 
     parameters = [
@@ -89,8 +88,8 @@ def test_forward_offload_preserves_adam_updates_and_cpu_residency(
         store_param_remainders=False,
         use_decoupled_grad=True,
     )
-    inner = te_optimizers.FusedAdam(parameters, **optimizer_options)
-    reference = te_optimizers.FusedAdam(reference_parameters, **optimizer_options)
+    inner = te.FusedAdam(parameters, **optimizer_options)
+    reference = te.FusedAdam(reference_parameters, **optimizer_options)
     offloader = offload_module.ChunkedOptimizerStateOffloader(
         optimizer=inner,
         master_params=[],

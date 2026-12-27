@@ -1,24 +1,23 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """HC fusion parity, checkpoint, parameter-publication and fallback checks."""
 
-import importlib.util
 import inspect
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
+from megatron.core import utils
+from megatron.core.tensor_parallel import random as tp_random
+from megatron.core.transformer import hyper_connection as hc
+from megatron.core.transformer.hyper_connection import GatedResidualOutputMixer
+from megatron.core.transformer.transformer_config import TransformerConfig
 from torch import _dynamo
 from torch.utils.checkpoint import checkpoint
 
+from relax.models.qwen3_8.ops import hc_fused_mix as patch
 
-ROOT = Path(__file__).resolve().parents[3]
-SPEC = importlib.util.spec_from_file_location(
-    "hc_fused_mix_under_test", ROOT / "relax/models/qwen3_8/ops/hc_fused_mix.py"
-)
-patch = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(patch)
+
 gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="HC compilation requires CUDA")
 
 
@@ -35,9 +34,6 @@ def test_helper_import_does_not_replace_methods():
 
 @pytest.fixture
 def runtime(monkeypatch):
-    from megatron.core.transformer import hyper_connection as hc
-    from megatron.core.transformer.transformer_config import TransformerConfig
-
     if not hasattr(hc, "GatedResidualHyperConnection"):
         pytest.skip("Requires the image-built Qwen38 MCore runtime")
     cls = hc.GatedResidualHyperConnection
@@ -126,8 +122,6 @@ def test_hc_fusion_forward_backward_and_outer_checkpoint(runtime, combine, reent
 @pytest.mark.parametrize("triton", [False, True])
 def test_hc_fusion_publishes_params_and_preserves_hooks(runtime, monkeypatch, recompute, triton):
     make, original = runtime
-    from megatron.core import utils
-
     monkeypatch.setenv("RELAX_QWEN38_HC_RECOMPUTE", "1" if recompute else "0")
     monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_MIX", "1" if triton else "0")
     if not hasattr(utils, "ensure_params_ready"):
@@ -176,8 +170,6 @@ def test_hc_fusion_fp32_fallback_and_output_mixer(runtime):
     assert not patch._supported(model, x, None)
     for actual, expected in zip(model._mix(x), original(model, x)):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    from megatron.core.transformer.hyper_connection import GatedResidualOutputMixer
-
     assert GatedResidualOutputMixer._mix is type(model)._mix
 
 
@@ -260,8 +252,6 @@ def test_hc_mixer_cache_limit_preserves_output_and_gradients(runtime):
 def test_hc_inner_recompute_matches_mcore_outer_gradients(
     runtime, monkeypatch, combine, rows, outer, enabled, method, hidden_size, expected_calls
 ):
-    from megatron.core.tensor_parallel import random as tp_random
-
     make, original = runtime
     torch.manual_seed(71)
     model = make(combine, hidden_size=hidden_size, rank=320 if hidden_size == 2560 else 32)
