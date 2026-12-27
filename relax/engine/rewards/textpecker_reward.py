@@ -70,7 +70,7 @@ def parse_json_from_answer(answer_raw: str):
         json_str = processed
 
     if not json_str:
-        assert False, "未提取到任何可能的JSON内容"
+        assert False, "No candidate JSON content extracted"
 
     # Truncate any trailing text after the JSON object/array.
     if "}" in json_str:
@@ -99,10 +99,10 @@ def parse_json_from_answer(answer_raw: str):
         return answer_dict, list(answer_dict.keys())
     except json.JSONDecodeError as second_e:
         error_msg = [
-            f"JSON解析失败（原始内容前50字符: {json_str[:50]}...）",
-            f"第一次错误: {first_e!s}" if first_e else "",
-            f"清理后内容前50字符: {cleaned_str[:50]}...",
-            f"第二次错误: {second_e!s}",
+            f"Failed to parse JSON (first 50 chars of raw content: {json_str[:50]}...)",
+            f"First error: {first_e!s}" if first_e else "",
+            f"First 50 chars of cleaned content: {cleaned_str[:50]}...",
+            f"Second error: {second_e!s}",
         ]
         assert False, "\n".join(filter(None, error_msg))
 
@@ -214,35 +214,34 @@ Output in the following JSON format:
 
 
 def tokenize_text(text: str) -> list[str]:
-    """分词函数 - 为图像模型输出设计
+    """Tokenize text for image model outputs.
 
-    策略：保留所有非空白字符，不丢弃任何信息（包括可能的乱码）
-    这样可以：
-    1. 保留完整的模型输出信息
-    2. 精确捕捉识别偏差和乱码
-    3. 进行更准确的编辑距离计算
+    Strategy: preserve all non-whitespace text tokens without discarding recognition details, so we can:
+    1. Preserve model output content
+    2. Capture recognition deviations accurately
+    3. Compute more accurate edit distances
 
-    分词规则：
-    - 英文单词（包含撇号如 don't）
-    - 中文字符（逐字）
-    - 数字序列（包含小数点）
-    - 其他单个符号和字符（包括潜在乱码）
+    Tokenization rules:
+    - English words (including apostrophes such as don't)
+    - Chinese characters (character by character)
+    - Number sequences (including decimal points)
+    - Other single symbols and characters (including potential garbled text)
 
     Args:
-        text: 输入文本
+        text: Input text.
 
     Returns:
-        token 列表
+        List of tokens.
     """
     if not text:
         return []
 
-    # 只保留文本类 token：英文单词 / 数字 / 中文逐字
-    # 标点、符号、换行、空白等全部丢弃
+    # Keep only text tokens: English words, numbers, and individual Chinese characters.
+    # Discard punctuation, symbols, newlines, and whitespace.
     pattern = re.compile(
-        r"[A-Za-z*]+(?:'[A-Za-z*]+)*"  # 英文单词
-        r"|\d+(?:\.\d+)?"  # 数字
-        r"|[一-鿿]"  # 中文字符（逐个）
+        r"[A-Za-z*]+(?:'[A-Za-z*]+)*"  # English words
+        r"|\d+(?:\.\d+)?"  # Numbers
+        r"|[\u4e00-\u9fff]"  # Chinese characters (character by character)
     )
 
     tokens = pattern.findall(text)
@@ -255,20 +254,24 @@ def normalize_sentence(
     collapse_ws: bool = True,
     strip_punct: bool = True,
 ) -> str:
-    """整句归一化：用于整句比较前的轻量清洗。
+    """Normalize a full sentence with lightweight cleaning before comparison.
 
-    - collapse_ws : 多个空白压成单个空格并 strip（吸收 OCR 的空格抖动）。
-    - strip_punct : 去掉标点/符号(保留字母数字、空格、中日韩字符)。**默认 True**，
-                    即忽略标点 —— 标点差异/错误不计入惩罚（用户要求）。词间空格保留，
-                    故 "Buy One, Get" 与 "Buy One Get"、"Offer." 与 "Offer"、
-                    "don't" 与 "dont" 都视为一致。
-    - case_sensitive: False 时转小写。字形任务默认 True。
+    Args:
+        text: Input sentence text, or None.
+        case_sensitive: Convert to lowercase when False. Defaults to True for glyph tasks.
+        collapse_ws: Collapse consecutive whitespace into single spaces and strip (absorbs OCR whitespace jitter).
+        strip_punct: Remove punctuation/symbols while keeping alphanumeric characters, spaces, and CJK characters.
+            Defaults to True so punctuation differences/errors are not penalized; inter-word spaces are preserved,
+            so "Buy One, Get" and "Buy One Get", "Offer." and "Offer", and "don't" and "dont" match.
+
+    Returns:
+        Normalized sentence string.
     """
     if text is None:
         return ""
     s = str(text)
     if strip_punct:
-        # 仅保留 \w(字母数字下划线)、空白、CJK 统一表意文字
+        # Keep only \w (alphanumeric and underscore), whitespace, and CJK Unified Ideographs.
         s = re.sub(r"[^\w\s\u4e00-\u9fff]", "", s)
     if collapse_ws:
         s = re.sub(r"\s+", " ", s).strip()
@@ -280,11 +283,13 @@ def normalize_sentence(
 
 
 def _best_substring_match(pattern: str, text: str):
-    """在 text 中找与 pattern 最相似的子串（近似子串匹配 / fuzzy substring）。
+    """Find the substring of ``text`` most similar to ``pattern`` (fuzzy substring match).
 
-    返回 (min_edit_distance, matched_substring)。与普通编辑距离唯一的区别： 首行 dp[0][j]=0（空
-    pattern 可在 text 任意位置起匹配，跳过前缀免费）、答案取 min_j dp[m][j]（可在任意位置结束）。即只问"pattern
-    这句话作为一段出现在 text 里 有多准"，**完全忽略 OCR 的断行/合并**。同时跟踪起始列以便回取命中子串(调试用)。
+    Returns ``(min_edit_distance, matched_substring)``. Unlike standard edit distance, the first row
+    uses ``dp[0][j] = 0`` (an empty pattern can match at any position in ``text``, skipping any prefix
+    for free) and the answer is ``min_j dp[m][j]`` (matching can end at any position). This measures
+    how accurately ``pattern`` appears as a contiguous span inside ``text``, completely ignoring OCR
+    line breaks or merges. Start columns are also tracked to recover the matched substring for debugging.
     """
     m, n = len(pattern), len(text)
     if m == 0:
@@ -292,10 +297,10 @@ def _best_substring_match(pattern: str, text: str):
     if n == 0:
         return m, ""
     prev = [0] * (n + 1)  # dp[0][j] = 0
-    prev_st = list(range(n + 1))  # 起始列：空 pattern 起点即当前 j
+    prev_st = list(range(n + 1))  # Start column: empty pattern starts at current j
     for i in range(1, m + 1):
         cur = [i] + [0] * n  # dp[i][0] = i
-        cur_st = [0] * (n + 1)  # dp[i][0]：子串空、起点 0
+        cur_st = [0] * (n + 1)  # dp[i][0]: empty substring starting at column 0
         pc = pattern[i - 1]
         for j in range(1, n + 1):
             cost = 0 if pc == text[j - 1] else 1
@@ -326,15 +331,16 @@ def match_substring(
     collapse_ws: bool = True,
     strip_punct: bool = True,
 ) -> list[dict]:
-    """每个 target 句子在「整段 OCR 文本(所有行拼接)」里找最相似子串（推荐，默认）。
+    """Find the most similar substring for each target sentence in the concatenated OCR text (recommended default).
 
-    彻底忽略 OCR 断行：无论 OCR 把一句拆成多行、还是把多句并成一行，都不影响
-    ——只看每句话作为一段是否准确出现。各 target 相互独立(允许命中重叠子串)，
-    重复渲染由 f_dup 另行处理。sim = 1 - 子串编辑距离 / len(target)。
+    Completely ignores OCR line breaks: whether OCR splits a sentence across multiple lines or merges
+    multiple sentences into one line has no effect; only whether each sentence appears accurately as a
+    contiguous span matters. Targets are matched independently (overlapping substrings are allowed),
+    while duplicate rendering is handled separately by ``f_dup``. ``sim = 1 - edit_distance / len(target)``.
 
-    返回 per-target 列表，每项::
+    Returns a per-target list of dicts, each with::
 
-        {"target": 原句, "pred": 命中的子串, "sim": 子串NED相似度, "exact": 1.0 / 0.0}
+        {"target": original_sentence, "pred": matched_substring, "sim": substring_ned_similarity, "exact": 1.0 / 0.0}
     """
     pred_full = normalize_sentence(" ".join(pred_lines), case_sensitive, collapse_ws, strip_punct)
     results: list[dict] = []
