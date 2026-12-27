@@ -204,13 +204,13 @@ await client.update_weights_for_rollout(rollout_only=True)
 
 ### Network Port Allocation
 
-Services use fixed port ranges to prevent conflicts during distributed process group initialization:
+Services use dedicated port ranges or base ports to prevent conflicts during distributed process group initialization:
 
-| Service | Port Range |
+| Service | Port Allocation |
 |---------|-----------|
 | DCS weight sync (Actor → Rollout) | 11000 - 11999 |
-| Rollout (SGLang engine) | 15000 - 15999 |
-| GenRM (SGLang engine) | 16000 - 16999 |
+| Rollout (SGLang engine) | Single-node engines allocate upward from 15000 (skipping reserved GenRM windows); multi-node engines (`nodes_per_engine > 1`) start from 20000 |
+| GenRM (SGLang engine) | Starts from 16000, reserving 1000 ports per instance (`16000 + index * 1000`) |
 | OS ephemeral (Megatron NCCL) | 32768 - 50000 (recommended) |
 
 See [Distributed Checkpoint - Network Port Allocation](/en/guide/distributed-checkpoint#network-port-allocation) for details.

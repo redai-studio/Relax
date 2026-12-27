@@ -464,14 +464,21 @@ bash scripts/entrypoint/ray-job.sh scripts/training/multimodal/run-qwen35-9B-8xg
 
 #### Ray Connection Failure
 
+First check cluster reachability and your configured addresses (`RAY_ADDRESS`, `RAY_DASHBOARD_ADDRESS` / `RAY_JOBS_ADDRESS`):
+
 ```bash
 # Check Ray status
 ray status
-
-# Restart Ray
-ray stop
-ray start --head
 ```
+
+- **Local single-node self-hosted Ray cluster only**: restart the local Ray head if needed:
+
+  ```bash
+  ray stop
+  ray start --head
+  ```
+
+- **Managed Ray clusters (e.g. KubeRay) and multi-node SPMD clusters**: do **not** run `ray stop` on managed cluster nodes (stopping the Ray daemon resets GCS and disrupts running jobs), and do **not** run `ray start --head` on worker nodes. Recover the cluster through your cluster platform, or reconnect a worker node to the head node with `ray start --address=<head-ip>:6379`.
 
 #### CUDA Out of Memory
 

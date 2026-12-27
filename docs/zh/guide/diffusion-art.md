@@ -1,43 +1,45 @@
 # SenseNova ART 图像编辑 RL
 
-ART 沿用 Relax 中的 SenseNova SFT 模型实现和 FSDP2 Actor。SGLang 负责生成并缓存 ODE 轨迹，Actor 再回放这些轨迹进行训练。
+SenseNova ART 图像编辑强化学习使用 SGLang 生成并缓存 ODE 轨迹，再由 FSDP2 Actor 回放轨迹更新 SenseNova-U1.5 模型。
 
-目前只支持单机 8 卡的同步 Colocate 模式，每张卡运行一个 SGLang 副本。训练时全量微调生成分支，理解分支不参与训练，CFG 固定为 1，并关闭思考模式。GRPO 和图像 SFT 仍使用原来的入口。
+当前支持**单机 8 卡同步 Colocate** 模式（每张卡运行一个 SGLang 推理副本），对生成分支进行全量微调，理解分支保持冻结，固定 `CFG=1` 并关闭思考模式。图像编辑 SFT 和 GRPO 请继续使用各自原有的训练入口。
 
-## 环境与输入
+## 环境与数据准备
 
-### 镜像
+### 运行镜像
 
-请使用由本分支 `docker/Dockerfile.cu13` 构建的 CUDA 13 镜像，其中的 SGLang **v1.0.0** 已包含 SenseNova ART 支持。如果要自行构建镜像，先取出 Dockerfile 中固定版本的干净 SGLang 源码，一次性打上 `docker/patch/sglang/v1.0.0.patch`，再安装软件包。已经在运行的环境需要重新构建镜像并重启引擎，ART 功能才会生效。
+使用基于 `docker/Dockerfile.cu13` 构建的 CUDA 13 镜像（构建方式见 [Docker 构建指南](../../../docker/README.md)，内置含 SenseNova ART 支持的 SGLang v1.0.0）。如需在自定义环境中单独构建 SGLang，请在安装前对对应版本的 SGLang 源码应用 `docker/patch/sglang/v1.0.0.patch`。
 
-ART 补丁提供 SenseNova 的 ODE 轨迹采集、精确回放条件、FP32 速度缓存、轨迹传输和稠密权重校验，同时保留默认的 RoPE 复用优化和原生注意力分发。SenseNova 专用的 LoRA、TP/SP/分布式 CFG 以及可选的 FA3 适配不在这套配置的支持范围内。原有的通用运行时能力不受影响。
+### 奖励服务（TextPecker 示例）
 
-### 奖励服务
+默认脚本使用 TextPecker 作为奖励服务，需要：
 
-可选的 TextPecker 示例还依赖 `openai`、`lpips` 和离线的 AlexNet 权重。权重需放在 `$TORCH_HOME/hub/checkpoints/alexnet-owt-7be5be79.pth`，或 `torch.hub.get_dir()/checkpoints` 下的对应位置。
+- Python 依赖：`openai`、`lpips`
+- 离线 AlexNet 权重：放置于 `$TORCH_HOME/hub/checkpoints/alexnet-owt-7be5be79.pth`（或 `torch.hub.get_dir()/checkpoints` 下的对应路径）
+- 独立部署的 OpenAI 兼容 TextPecker 服务：提供其 `/v1` 接口地址与服务模型名
 
-请另外启动一个兼容 OpenAI 接口的 TextPecker 服务，并提供它的 `/v1` 地址和服务模型名。OCR 由远端服务完成，LPIPS 在训练主机的 CPU 上计算。
+训练时，OCR 识别由远端服务完成，LPIPS 在训练主机的 CPU 上计算。
 
-### 模型与数据
+### 模型与数据集
 
-准备一份所有 worker 都能访问的 SenseNova-U1.5 checkpoint，以及一份 JSONL 格式的 prompt 清单。清单中每行包含以下字段：
+准备所有 worker 节点均可访问的 SenseNova-U1.5 模型目录，以及一份 JSONL 格式的 prompt 清单。清单中的图片路径请使用 worker 可访问的绝对路径，每行包含以下字段：
 
-- `prompt`：编辑指令。
-- `metadata.images`：按顺序排列的条件图路径。
-- `metadata.gt_path`：单独的目标图（真值图）路径，不能与任何一张条件图相同。
-- `metadata.target_texts`：期望 OCR 识别出的文本。
+- `prompt`：图像编辑指令。
+- `metadata.images`：按顺序排列的条件图路径列表。
+- `metadata.gt_path`：目标真值图路径，不能与 `metadata.images` 中的任意图片重复。
+- `metadata.target_texts`：期望 OCR 识别出的目标文本列表。
 
-图片路径请使用 worker 可以访问的绝对路径。
+示例：
 
 ```json
 {"prompt":"Replace the sign text with NEW","metadata":{"images":["/data/source.png"],"gt_path":"/data/target.png","target_texts":["NEW"]}}
 ```
 
-## 启动
+## 启动训练
 
-模型、prompt 清单、奖励服务和输出目录都需要显式指定。输出目录应使用新目录，不要和代码、输入数据或待恢复的 checkpoint 放在一起。两个缓存预算只是上限，不会预先分配内存，请根据实际分辨率和主机内存大小来设置。
+建议使用空闲且独立的 Ray 集群（训练结束时会关闭该集群上的 Ray Serve 应用）。模型目录、数据集、奖励服务地址以及输出目录均需通过环境变量显式指定；`ARTIFACT_ROOT` 和 `SAVE_DIR` 请使用新目录，不要与代码、输入数据或待恢复的 checkpoint 目录混用。
 
-下面的示例使用 1024 像素预算，每轮采样 64 个候选：
+以下示例使用 1024 像素预算，每轮采样 8 条 prompt、每条 8 个候选（共 64 个候选）：
 
 ```bash
 export MODEL_PATH=/models/SenseNova-U1.5
@@ -50,41 +52,43 @@ export N_PROMPTS=8 N_SAMPLES=8 RESOLUTION=1024 STEPS=20
 export NUM_ROLLOUT=100 SAVE_INTERVAL=50
 export ART_TRAIN_STEP_INDICES='[0,10,19]'
 export ART_MAX_CACHE_BYTES=34359738368 ART_MAX_REPLAY_BYTES=68719476736
-# 使用空闲且独立的 Ray 集群，并按实际情况配置地址和运行时环境。
+
+# 配置目标 Ray 集群地址
 export RAY_ADDRESS=ray-head:6379
 export RAY_DASHBOARD_ADDRESS=http://ray-head:8265
+
 RAY_NO_WAIT=1 bash scripts/entrypoint/ray-job.sh \
   scripts/training/diffusion/run-sensenova-i2i-art-full-8xgpu.sh
 ```
 
-这个脚本和 SFT 脚本一样，直接通过 Ray Jobs 提交训练，没有单独的 config、preflight 或 submit 模式。提交前请自行确认输入图片、离线 LPIPS 资源、奖励服务和输出磁盘空间都已就绪，启动器不会再代为检查。算法、轨迹和断点恢复相关的校验仍会在运行时执行。
+常用配置说明：
 
-请使用独立的 Ray 集群，因为训练结束时会关闭集群上的 Serve 应用。如果集群已经准备好，并且希望保留现有 worker，可以在公共入口中设置 `RELAX_SKIP_CLUSTER_CLEANUP=1`。这只是跳过集群清理，并不能保证多个任务安全地共用 Serve 应用。
+- **采样规模**：8 卡训练要求每条 prompt 的候选数 `N_SAMPLES` 为大于等于 2 的偶数，且 `N_PROMPTS * N_SAMPLES` 能被 16 整除。
+- **缓存上限**：`ART_MAX_CACHE_BYTES` 和 `ART_MAX_REPLAY_BYTES` 仅作为内存上限使用，不会预先分配，请结合图像分辨率和主机内存大小调整。
+- **推理配置**：默认使用 `scripts/training/diffusion/configs/sglang-sensenova-art-8xgpu.yaml` 启动 8 个单卡引擎，可通过 `SGLANG_CONFIG_PATH` 替换为自定义配置。
+- **提交与清理**：设置 `RAY_NO_WAIT=1` 在提交任务后立即返回，不设置则持续输出日志。若集群已提前就绪且不希望入口脚本清理已有 worker，可设置 `RELAX_SKIP_CLUSTER_CLEANUP=1`（该选项仅跳过提交前清理，不代表支持多任务共享 Serve 应用）。
+- **追加训练参数**：其余训练参数可直接追加在命令末尾，例如接入监控看板时追加 `--use-clearml --use-metrics-service --tb-project-name <project> --tb-experiment-name <exp>`。
 
-脚本默认读取 `scripts/training/diffusion/configs/sglang-sensenova-art-8xgpu.yaml`，启动 8 个单卡引擎。需要换用其他配置时，设置 `SGLANG_CONFIG_PATH`。设置 `RAY_NO_WAIT=1` 后，脚本提交完任务就返回；否则会一直跟随任务输出。
+提交前请确认输入图片、离线 AlexNet 权重、奖励服务连通性以及输出目录磁盘空间均已准备就绪。
 
-其他训练参数可以直接追加在命令末尾，例如开启看板时追加 `--use-clearml --use-metrics-service`，并配合 `--tb-project-name` 和 `--tb-experiment-name`。
+## 断点续训与评估
 
-### 断点恢复
+### 断点续训
 
-恢复训练时，把 `LOAD_DIR` 指向上一次的 checkpoint 根目录，换用新的输出目录，并将 `NUM_ROLLOUT` 设为大于已恢复轮次的值。只有两个窗口都训练完成的轮次才能恢复。各 rank 的 RNG、优化器和学习率计数器、模型以及数据游标必须来自同一轮。
+从已有 checkpoint 恢复训练时：
 
-保存 checkpoint 时，Actor 先写入本轮的数据游标，再执行 DCP。提交前会一并校验数据游标、训练状态和各 rank 的 RNG，全部通过后才会写入 `COMMITTED`、更新 latest 标记并清理旧的 checkpoint。
+1. 将 `LOAD_DIR` 指向上一次保存的 checkpoint 根目录。
+2. 为 `ARTIFACT_ROOT` 和 `SAVE_DIR` 指定新的输出目录。
+3. 将 `NUM_ROLLOUT` 设为大于已恢复轮次的总轮数。
 
-ART 要求使用 eager 数据源，且 `max_staleness=0`。流式数据或允许数据滞后的配置会在启动时被拒绝。已经提交的轮次不能改写数据游标：内容相同的重试会沿用原游标，内容冲突的保存会被拒绝。
+仅支持从完整保存的 checkpoint 恢复；恢复时会一并加载模型权重、优化器与学习率状态、随机数状态以及数据进度。续训期间请保持 prompt 清单、引用的图片文件及 tokenizer 不变，否则会在校验阶段中止。
 
-恢复训练状态之前，运行时会先检查对应的 eager 数据游标。游标缺失、损坏或不一致时，恢复会中止。直接使用 `train.py --load` 也会执行这项检查。新版数据游标还记录了清单内容及顺序、切片、解析方式以及 shuffle 和 seed 配置。数据指纹只在数据源启动时计算一次，之后保存时直接复用。旧版游标没有指纹，加载时会提示数据身份未经校验。清单引用的图片等媒体文件和 tokenizer 资源必须保持不变。
+### 留出集评估
 
-### 评估
+留出集评估只请求 ODE 最终生成的图像，并按数据集和候选样本固定初始噪声，确保不同轮次的评估结果可直接对比；训练阶段的采样噪声仍会随轮次变化。
 
-留出集评估只请求 ODE 最终生成的图像。SenseNova 和 Qwen-Image 的评估都按数据集和候选固定初始噪声，因此各轮评估使用相同的噪声；实际轮次只用来决定输出目录。训练阶段的噪声仍会随轮次变化。
+## 使用限制
 
-## 算法与调度限制
-
-- 每个条件组的 K 个候选全部完成打分后，才计算终态协方差。加权后的原始标量奖励直接使用，不做 GRPO 归一化。
-- K 必须是偶数。每个 prompt 的候选被平均分到两个互不重叠的窗口，每个窗口 K/2 个。计算全局候选和时间维度的分母时，被 mask 的样本也会计入。
-- Actor 每轮执行两次 AdamW 更新，之后只同步一次最新权重。训练不使用 EMA、重新加噪、旧策略前向，也不使用 log-probability 目标。
-- 回放时沿用原始的 FP32 timestep、sigma、负 Euler 步长和旧速度，FP16/BF16 状态逐比特保留。奖励计算失败时跳过整轮；更新中途失败时，必须从 checkpoint 恢复。
-- 在打过补丁的运行时上，无损 mask 打包、轨迹传输和减少拷贝的优化会自动启用。恢复推理权重之前，所有训练 rank 会先共同确认显存准备就绪。
-
-CPU 测试覆盖了算法计算、流程编排、数据传输以及 DCP/RNG 恢复。GPU 上的端到端效果、显存占用和吞吐，需要在实际部署所用的 checkpoint、运行时镜像和奖励服务上重新验证。
+- **数据源**：仅支持 eager 数据源且要求 `max_staleness=0`，不支持流式数据源或允许数据滞后的异步模式。
+- **异常处理**：奖励打分失败时会跳过当前轮次；训练更新中途失败时，请从最近一次完整保存的 checkpoint 恢复。
+- **暂不支持的特性**：当前配置不支持 SenseNova LoRA、TP/SP/分布式 CFG 以及可选 FA3 适配。

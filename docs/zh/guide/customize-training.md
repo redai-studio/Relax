@@ -459,14 +459,21 @@ bash scripts/entrypoint/ray-job.sh scripts/training/multimodal/run-qwen35-9B-8xg
 
 #### Ray 连接失败
 
+先检查集群连通性以及 `RAY_ADDRESS`、`RAY_DASHBOARD_ADDRESS` / `RAY_JOBS_ADDRESS` 配置：
+
 ```bash
 # 检查 Ray 状态
 ray status
-
-# 重启 Ray
-ray stop
-ray start --head
 ```
+
+- **仅限本地单机自建 Ray 集群**：如需重启本地 Ray Head，可执行：
+
+  ```bash
+  ray stop
+  ray start --head
+  ```
+
+- **托管 Ray 集群（如 KubeRay）与多机 SPMD 集群**：**不要**在托管集群节点上执行 `ray stop`（会中断 GCS 导致集群上现有作业丢失），也**不要**在 Worker 节点上执行 `ray start --head`。请通过集群管理平台恢复集群，或在 Worker 节点上使用 `ray start --address=<head-ip>:6379` 重新加入主节点。
 
 #### CUDA 内存不足
 

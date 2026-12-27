@@ -204,13 +204,13 @@ await client.update_weights_for_rollout(rollout_only=True)
 
 ### 网络端口分配
 
-各服务使用固定端口范围，避免分布式进程组初始化时发生冲突：
+各服务使用独立的端口范围或起始端口，避免分布式进程组初始化时发生冲突：
 
-| 服务 | 端口范围 |
+| 服务 | 端口分配 |
 |---------|-----------|
 | DCS 权重同步 (Actor → Rollout) | 11000 - 11999 |
-| Rollout (SGLang 引擎) | 15000 - 15999 |
-| GenRM (SGLang 引擎) | 16000 - 16999 |
+| Rollout (SGLang 引擎) | 单机引擎从 15000 起动态分配（遇 GenRM 端口段自动跳过）；跨机引擎（`nodes_per_engine > 1`）从 20000 起 |
+| GenRM (SGLang 引擎) | 从 16000 起，每实例占用 1000 个端口（`16000 + index * 1000`） |
 | 操作系统临时端口 (Megatron NCCL) | 32768 - 50000（建议） |
 
 详见 [分布式 Checkpoint - 网络端口分配](./distributed-checkpoint.md#网络端口分配)。
