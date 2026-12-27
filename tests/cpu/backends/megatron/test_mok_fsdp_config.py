@@ -163,7 +163,7 @@ def test_fp8_loss_only_stage_skips_projection_and_mok_work() -> None:
 
 
 @pytest.fixture
-def mixed_mok_model(monkeypatch: pytest.MonkeyPatch) -> torch.nn.Module:
+def mixed_mok_model(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> torch.nn.Module:
     import sys
     from types import ModuleType, SimpleNamespace
 
@@ -171,7 +171,13 @@ def mixed_mok_model(monkeypatch: pytest.MonkeyPatch) -> torch.nn.Module:
     from torch import nn
 
     model = nn.Module()
-    model.config = config = _config(num_layers=2, moe_layer_freq=[0, 1])
+    fsdp = getattr(request, "param", "fsdp") == "fsdp"
+    model.config = config = _config(
+        num_layers=2,
+        moe_layer_freq=[0, 1],
+        gradient_accumulation_fusion=not fsdp,
+        moe_megakernel_backend_config={"fsdp_bf16": fsdp, "shared_expert_mode": "native"},
+    )
     model.decoder = nn.Module()
     dense, routed = nn.Module(), nn.Module()
     model.decoder.layers = nn.ModuleList([dense, routed])
@@ -195,7 +201,8 @@ def mixed_mok_model(monkeypatch: pytest.MonkeyPatch) -> torch.nn.Module:
         # Hopper CI lacks the Blackwell MoK constructor. Expose only the metadata
         # consumed by the binding code, with the same live split parameters.
         class RoutedExperts(nn.Module):
-            fsdp_bf16 = True
+            fsdp_bf16 = fsdp
+            native_single_grouped_weights = False
             ultra_ep = swiglu_limit = situ_beta = _relax_routed_forward = None
             num_local_experts = config.num_moe_experts
             hidden_size = config.hidden_size
@@ -256,6 +263,32 @@ def test_fp8_mok_skips_dense_layers_and_requires_routed_bindings(
     configure_mok(model, args)
     before_step(args, 0, 0, [model], None, None)
     assert callable(backend._relax_routed_forward)
+
+
+@pytest.mark.parametrize("mixed_mok_model", ["ddp"], indirect=True)
+def test_fp8_mok_ddp_provider_binds_only_qwen4_after_freezing(
+    mixed_mok_model: torch.nn.Module, fp8_mok_args: argparse.Namespace
+) -> None:
+    from relax.backends.megatron.model_provider import wrap_model_provider_with_freeze
+
+    model, args = mixed_mok_model, fp8_mok_args
+    args.use_megatron_fsdp = False
+    args.use_distributed_optimizer = True
+    args.gradient_accumulation_fusion = True
+    args.moe_megakernel_backend_config = {"shared_expert_mode": "native"}
+    provider = wrap_model_provider_with_freeze(lambda: model, args)
+    with pytest.raises(ValueError, match="FP8 MoK DDP"):
+        provider(vp_stage=0)
+
+    model.config.hf_text_config = argparse.Namespace(model_type="qwen4_moe_text")
+    args.freeze_params_name_list = ["linear_fc2"]
+    with pytest.raises(ValueError, match="frozen routed expert"):
+        provider(vp_stage=0)
+
+    args.freeze_params_name_list = []
+    args.only_train_params_name_list = [".*"]
+    bound = provider(vp_stage=0)
+    assert callable(bound.decoder.layers[1].mlp.megakernel_experts._relax_routed_forward)
 
 
 @pytest.mark.parametrize("fail", [False, True], ids=["optimizer", "schedule-error"])

@@ -15,6 +15,13 @@ from relax.backends.megatron.fp8.scaling import compute_scales
 
 GDN = (5120, 3072, 24, 24)
 QSA = (3072, 3072, 256, 256)
+Q4_GDN = (8192, 4096, 32, 32)
+# Qwen4 TP1 places two consecutive [Q, gate, K, V] groups in one token row.
+Q4_QSA = (2048, 2048, 256, 256)
+
+
+def group_count(sizes: tuple[int, ...]) -> int:
+    return 2 if sizes == Q4_QSA else 1
 
 
 @triton.jit
@@ -42,7 +49,9 @@ def join_e5m2(parts: tuple[torch.Tensor, ...], quantizer: Any) -> torch.Tensor:
     assert len(parts) == 4
     rows = parts[0].shape[0]
     sizes = tuple(x.shape[1] for x in parts)
-    assert sizes in (GDN, QSA)
+    assert sizes in (GDN, QSA, Q4_GDN, Q4_QSA)
+    groups = group_count(sizes)
+    assert rows % groups == 0
     assert all(
         x.dtype == torch.bfloat16
         and x.is_contiguous()
@@ -56,7 +65,9 @@ def join_e5m2(parts: tuple[torch.Tensor, ...], quantizer: Any) -> torch.Tensor:
     assert rows * sum(sizes) < 2**31
     dev = parts[0].device
     data = torch.empty((rows, 1, sum(sizes)), dtype=torch.float8_e5m2, device=dev)
-    result = quantizer.create_tensor_from_data(data.view(torch.uint8), fake_dtype=torch.bfloat16)
+    # Pack by group, but expose a single TE gradient row per token.
+    logical = data.view(rows // groups, 1, groups * sum(sizes))
+    result = quantizer.create_tensor_from_data(logical.view(torch.uint8), fake_dtype=torch.bfloat16)
     scratch = torch.zeros(1024, device=dev, dtype=torch.float32)
     scale = torch.empty(1, device=dev, dtype=torch.float32)
     for x in parts:

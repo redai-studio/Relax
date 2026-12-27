@@ -13,7 +13,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .fp8_grad_join import GDN, QSA, join_e5m2
+from .fp8_grad_join import GDN, Q4_GDN, Q4_QSA, QSA, group_count, join_e5m2
 
 
 @triton.jit
@@ -30,7 +30,8 @@ class _ProjectionSplit(torch.autograd.Function):
     def forward(
         ctx: Any, mixed: torch.Tensor, sizes: tuple, quantizer: Any, two_planes: bool, stats: Any = None
     ) -> tuple:
-        if mixed.ndim != 3 or mixed.size(1) != 1 or mixed.shape[-1] != sum(sizes):
+        groups = group_count(sizes)
+        if mixed.ndim != 3 or mixed.size(1) != 1 or mixed.shape[-1] != groups * sum(sizes):
             raise RuntimeError("Expected packed single-sample projection")
         if mixed.dtype != torch.bfloat16 or not mixed.is_contiguous() or not mixed.is_cuda:
             raise RuntimeError("Expected contiguous CUDA BF16 projection")
@@ -39,10 +40,11 @@ class _ProjectionSplit(torch.autograd.Function):
         ctx.numel = mixed.numel()
         ctx.sizes = sizes
         ctx.quantizer = quantizer
-        if sizes == GDN:
+        ctx.width = mixed.size(-1)
+        if sizes in (GDN, Q4_GDN):
             packed = mixed.transpose(0, 1)
-        elif sizes == QSA:
-            packed = mixed.view(mixed.size(0), 1, 1, mixed.size(-1))
+        elif sizes in (QSA, Q4_QSA):
+            packed = mixed.view(mixed.size(0), 1, groups, sum(sizes))
         else:
             raise RuntimeError("Incompatible packed split")
         if two_planes:
@@ -58,7 +60,7 @@ class _ProjectionSplit(torch.autograd.Function):
             return first.contiguous(), *tail
         # The FP8 GEMM returns BF16. Keep the tail as views of that buffer.
         prefix = torch.empty_like(first, memory_format=torch.contiguous_format)
-        _copy_prefix[(prefix.numel() // 1024,)](mixed, prefix, mixed.size(-1), sizes[0], 1024, num_warps=2)
+        _copy_prefix[(prefix.numel() // 1024,)](packed, prefix, packed.size(-1), sizes[0], 1024, num_warps=2)
         return prefix, *tail
 
     @staticmethod
@@ -79,7 +81,7 @@ class _ProjectionSplit(torch.autograd.Function):
             t.is_contiguous() and t.dtype == torch.bfloat16 and not t.requires_grad for t in parts
         ):
             # Preserve ordinary autograd when the measured split layout is not available.
-            result = torch.cat(parts, dim=-1).reshape(-1, 1, sum(ctx.sizes))
+            result = torch.cat(parts, dim=-1).reshape(-1, 1, ctx.width)
             return result, *no_grad
         mats = tuple(t.view(-1, w) for t, w in zip(parts, ctx.sizes, strict=True))
         value = join_e5m2(mats, ctx.quantizer)
@@ -88,29 +90,33 @@ class _ProjectionSplit(torch.autograd.Function):
         return value, *no_grad
 
 
-def _validate_split(parent: Any, layer: Any, is_gdn: bool) -> None:
+def _validate_split(parent: Any, layer: Any, layout: tuple[int, ...]) -> None:
     from transformer_engine.pytorch.module.linear import LinearFwdArgs
 
     if not hasattr(layer, "_relax_fp8_projection") or not hasattr(LinearFwdArgs, "all_gather_gemm"):
         raise RuntimeError("Install the matching Relax Blackwell Megatron and TE 2.18.0 projection patches")
     if layer._relax_fp8_projection is not None:
         raise RuntimeError("Projection split already installed")
+    qwen4 = layout in (Q4_GDN, Q4_QSA)
+    is_gdn = layout in (GDN, Q4_GDN)
+    groups = group_count(layout)
+    shape = (groups * sum(layout), 2048 if qwen4 else 2560)
     if (
         layer.parallel_mode != "column"
-        or layer.tp_size != 2
-        or not layer.sequence_parallel
+        or layer.tp_size != (1 if qwen4 else 2)
+        or layer.sequence_parallel != (not qwen4)
         or layer.use_bias
-        or tuple(layer.weight.shape) != (sum(GDN if is_gdn else QSA), 2560)
+        or tuple(layer.weight.shape) != shape
     ):
-        raise ValueError("Expected an ungathered, bias-free Qwen3.8 TP2 column projection")
+        raise ValueError(f"Expected an ungathered, bias-free column projection with shape {shape}")
     if not is_gdn and (
-        parent.world_size != 2
+        parent.world_size != (1 if qwen4 else 2)
         or parent.config.num_query_groups != 2
-        or parent.num_query_groups_per_partition != 1
+        or parent.num_query_groups_per_partition != groups
         or not parent.config.attention_output_gate
         or getattr(parent, "_qwen_qkv_fused", False)
     ):
-        raise ValueError("Expected gated QSA with one KV group per rank and native split")
+        raise ValueError(f"Expected gated QSA with {groups} KV groups per rank and native split")
     if getattr(parent.config, "_relax_qwen35_optimized", False) or (
         is_gdn and getattr(parent.config, "gdn_pre_gated_delta_rule_fusion", False)
     ):
@@ -175,18 +181,20 @@ def _project(
 
     def split(mixed: torch.Tensor, sizes: tuple[int, ...]) -> tuple:
         if tuple(sizes) != layout:
-            raise RuntimeError("Qwen3.8 projection layout changed")
+            raise RuntimeError("Projection layout changed")
         return _ProjectionSplit.apply(mixed, layout, quantizer, two_planes, stats)
 
     # Limit the extra TP2 GEMM launches to the validated 128K training pack.
-    if layer.training and x.shape == (65536, 1, layer.in_features):
+    if layer.tp_size == 2 and layer.training and x.shape == (65536, 1, layer.in_features):
         mixed, _ = layer(x, all_gather_gemm=gemm)
     else:
         mixed, _ = layer(x)
     return mixed, split
 
 
-def install(modules: dict[str, torch.nn.Module], targets: dict[str, torch.nn.Module], *, stats: Any = None) -> None:
+def install(
+    modules: dict[str, torch.nn.Module], targets: dict[str, torch.nn.Module], *, qwen4: bool = False, stats: Any = None
+) -> None:
     """Pair the layout producer and consumer only after checking all
     projections."""
     from transformer_engine.common.recipe import Float8CurrentScaling, Format
@@ -197,15 +205,16 @@ def install(modules: dict[str, torch.nn.Module], targets: dict[str, torch.nn.Mod
     if recipe.use_power_2_scales:
         raise RuntimeError("Qwen3.8 gradient packing requires FP32 current scales")
     quantizer = Float8CurrentScalingQuantizer(get_fp8_te_dtype(recipe, False), device=torch.device("cuda"))
+    gdn, qsa = (Q4_GDN, Q4_QSA) if qwen4 else (GDN, QSA)
     splits = []
     reuse = []
     for name, layer in targets.items():
         parent, key = name.rsplit(".", 1)
         if key in ("in_proj", "linear_qkv"):
-            is_gdn = key == "in_proj"
-            _validate_split(modules[parent], layer, is_gdn)
-            splits.append((layer, GDN if is_gdn else QSA))
-        elif key == "linear_proj":
+            layout = gdn if key == "in_proj" else qsa
+            _validate_split(modules[parent], layer, layout)
+            splits.append((layer, layout))
+        elif key == "linear_proj" and not qwen4:
             if not hasattr(layer, "save_original_input"):
                 raise RuntimeError("QSA output projection requires TE quantized input reuse")
             reuse.append(layer)
