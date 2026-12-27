@@ -727,7 +727,7 @@ These environment variables are for tuning and troubleshooting; all are optional
 
 ### SwanLab
 
-Install the optional `swanlab` SDK (tested with 0.10.7) in the metrics service environment. With `--use-metrics-service --use-swanlab`, the service reports buffered metrics by step and flushes the run when training completes. The default mode is offline. For online tracking, provide `SWANLAB_API_KEY` in the metrics service environment.
+Install the optional `swanlab` SDK in the metrics service environment. With `--use-metrics-service --use-swanlab`, the service reports buffered metrics by step and flushes the run when training completes. The default mode is offline. For online tracking, provide `SWANLAB_API_KEY` in the metrics service environment.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
