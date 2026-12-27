@@ -339,9 +339,46 @@ def test_distributed_post_http_error_strips_transport_encoding_for_compressed_bo
     assert resp.status_code == 502
     assert "content-encoding" not in resp.headers
     assert "transfer-encoding" not in resp.headers
+    assert resp.headers.get("content-length") == str(len(raw_json))
     assert resp.headers.get("x-sglang-pd-cleanup") == "unconfirmed"
     assert resp.headers.get("x-smg-error-code") == "decode_server_error"
     assert resp.json() == {"error": {"code": "decode_server_error"}}
+
+
+@pytest.mark.parametrize("max_retries", [1, 6])
+def test_distributed_post_http_error_preserves_non_ascii_headers_without_resend(monkeypatch, max_retries):
+    from relax.utils import http_utils
+
+    request = httpx.Request("POST", "http://test/generate")
+    upstream = httpx.Response(
+        499,
+        request=request,
+        content=b'{"error":{"message":"Request abc was aborted"}}',
+        headers=[
+            (b"Content-Type", b"application/json"),
+            (b"X-Detail", b"caf\xe9"),
+            (b"X-SGLang-PD-Cleanup", b"unconfirmed"),
+        ],
+    )
+    client = _StubClient([upstream])
+    envelope = asyncio.run(
+        http_utils._post_with_error_envelope(client, "http://test/generate", {}, max_retries=max_retries)
+    )
+    actor = SimpleNamespace(do_post=SimpleNamespace(remote=lambda *args, **kwargs: _ReturningRef(envelope)))
+    local = _StubClient([_response(200, body={"ok": True})])
+    monkeypatch.setattr(http_utils, "_distributed_post_enabled", True)
+    monkeypatch.setattr(http_utils, "_post_actors", [actor])
+    monkeypatch.setattr(http_utils, "_http_client", local)
+
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        asyncio.run(http_utils.post("http://test/generate", {}, max_retries=max_retries))
+
+    resp = exc_info.value.response
+    assert resp.status_code == 499
+    assert is_expected_sglang_499(exc_info.value) is True
+    assert resp.headers.get("x-sglang-pd-cleanup") == "unconfirmed"
+    assert (b"X-Detail", b"caf\xe9") in resp.headers.raw
+    assert local.calls == 0
 
 
 def test_distributed_post_accepts_legacy_two_tuple_error_envelope(monkeypatch):

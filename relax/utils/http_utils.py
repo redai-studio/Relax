@@ -373,7 +373,7 @@ async def _post(client, url, payload, max_retries=MAX_RETRIES, headers=None, fai
     return output
 
 
-_ENVELOPE_STRIPPED_HEADERS = frozenset({"content-encoding", "content-length", "transfer-encoding"})
+_ENVELOPE_STRIPPED_HEADERS = frozenset({b"content-encoding", b"content-length", b"transfer-encoding"})
 
 
 async def _post_with_error_envelope(
@@ -383,13 +383,10 @@ async def _post_with_error_envelope(
     try:
         return 0, await _post(client, url, payload, max_retries, headers, fail_fast_no_workers)
     except httpx.HTTPStatusError as error:
-        raw_headers = (
-            error.response.headers.multi_items()
-            if hasattr(error.response.headers, "multi_items")
-            else error.response.headers.items()
-        )
         response_headers = [
-            (name, value) for name, value in raw_headers if name.lower() not in _ENVELOPE_STRIPPED_HEADERS
+            (name, value)
+            for name, value in error.response.headers.raw
+            if name.lower() not in _ENVELOPE_STRIPPED_HEADERS
         ]
         return error.response.status_code, error.response.content, response_headers
 
@@ -496,7 +493,7 @@ async def post(url, payload, max_retries=MAX_RETRIES, headers=None, fail_fast_no
                 response_headers = envelope[2] if len(envelope) > 2 else None
                 if status_code:
                     request = httpx.Request("POST", url)
-                    body_kwargs = {"content": result} if isinstance(result, (bytes, bytearray)) else {"text": result}
+                    body_kwargs = {"content": result} if isinstance(result, bytes) else {"text": result}
                     response = httpx.Response(status_code, request=request, headers=response_headers, **body_kwargs)
                     response.raise_for_status()
                 return result
