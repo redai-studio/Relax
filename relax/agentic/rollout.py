@@ -1576,6 +1576,7 @@ async def _eval_rollout(
             ],
             "truncated": [sample.status == Sample.Status.TRUNCATED for sample in completed_samples],
             "samples": completed_samples,
+            "group_size": eval_group_size,
         }
     return RolloutFnEvalOutput(data=results, metrics=eval_metrics)
 
