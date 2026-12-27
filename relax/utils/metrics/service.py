@@ -19,6 +19,7 @@ from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.metrics.adapters.apprise import _AppriseAdapter
 from relax.utils.metrics.adapters.clearml import _ClearMLAdapter
+from relax.utils.metrics.adapters.swanlab import _SwanLabAdapter
 from relax.utils.metrics.adapters.tensorboard import _TensorboardAdapter
 from relax.utils.metrics.adapters.wandb import _is_offline_mode
 from relax.utils.metrics.sglang_exporter import SGLangMetricsExporter
@@ -118,7 +119,7 @@ class MetricsService:
 
     Deployed as a Ray Serve endpoint, this service collects metrics from
     training/inference processes and forwards them to configured backends
-    (TensorBoard, W&B, ClearML) at step boundaries.
+    (TensorBoard, W&B, ClearML, SwanLab) at step boundaries.
     """
 
     def __init__(self, healthy: Any, pg: Any | None, config: Namespace, role: str = "metrics") -> None:
@@ -145,6 +146,13 @@ class MetricsService:
                 logger.info("ClearML adapter initialized")
             except Exception as e:
                 logger.error(f"Failed to initialize ClearML adapter: {e}")
+
+        if getattr(config, "use_swanlab", False):
+            try:
+                self._adapters["swanlab"] = _SwanLabAdapter(config)
+                logger.info("SwanLab adapter initialized")
+            except Exception as error:
+                logger.error("Failed to initialize SwanLab adapter (%s)", type(error).__name__)
 
         if getattr(config, "notify_urls", None):
             try:
@@ -325,6 +333,14 @@ class MetricsService:
                         report_results["clearml"] = f"error: {e}"
                         logger.exception(f"Failed to report to ClearML: {e}")
 
+                if "swanlab" in self._adapters:
+                    try:
+                        self._adapters["swanlab"].log(data=metrics_dict, step=step)
+                        report_results["swanlab"] = "success"
+                    except Exception as error:
+                        report_results["swanlab"] = f"error: {type(error).__name__}"
+                        logger.error("Failed to report step %s to SwanLab (%s)", step, type(error).__name__)
+
                 if "apprise" in self._adapters:
                     try:
                         self._adapters["apprise"].log(data=metrics_dict, step=step)
@@ -392,7 +408,7 @@ class MetricsService:
 
             def close_backends() -> dict[str, str]:
                 results = {}
-                for name in ("tensorboard", "clearml"):
+                for name in ("tensorboard", "clearml", "swanlab"):
                     if name not in self._adapters:
                         continue
                     try:

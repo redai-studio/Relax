@@ -2606,6 +2606,23 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
 
             return parser
 
+        def add_swanlab_arguments(parser):
+            parser.add_argument(
+                "--use-swanlab",
+                action="store_true",
+                help="Send buffered metrics to SwanLab from the metrics service. Requires the optional swanlab SDK.",
+            )
+            parser.add_argument("--swanlab-project")
+            parser.add_argument("--swanlab-experiment-name")
+            parser.add_argument("--swanlab-dir", help="Directory for SwanLab run logs.")
+            parser.add_argument(
+                "--swanlab-mode",
+                choices=("offline", "local", "online", "cloud"),
+                default="offline",
+                help="Default: offline. For online runs set SWANLAB_API_KEY in the metrics service environment.",
+            )
+            return parser
+
         # apprise
         def add_apprise_arguments(parser):
             parser.add_argument(
@@ -3236,6 +3253,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
         parser = add_wandb_arguments(parser)
         parser = add_tensorboard_arguments(parser)
         parser = add_clearml_arguments(parser)
+        parser = add_swanlab_arguments(parser)
         parser = add_apprise_arguments(parser)
         parser = add_metrics_service_arguments(parser)
         parser = add_router_arguments(parser)
@@ -4515,6 +4533,9 @@ def _configure_rollout_only_gpus(args: argparse.Namespace) -> None:
 
 
 def relax_validate_args(args):
+    if getattr(args, "use_swanlab", False) and not args.use_metrics_service:
+        raise ValueError("--use-swanlab requires --use-metrics-service")
+
     if getattr(args, "disable_qwen_ple", False):
         if (
             args.train_backend != "megatron"

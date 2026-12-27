@@ -722,6 +722,18 @@ Autoscaler YAML 配置详情请参见 [`relax/utils/autoscaler/autoscaler.yaml`]
 | `--tb-project-name` | str | None | TensorBoard 日志目录。默认使用环境变量 `TENSORBOARD_DIR` |
 | `--tb-experiment-name` | str | None | TensorBoard 实验名称 |
 
+### SwanLab
+
+在指标服务所在的环境中安装可选的 `swanlab` SDK（已用 0.10.7 验证）。启用 `--use-metrics-service --use-swanlab` 后，指标服务按步上报指标，训练正常结束时完成写入。默认离线保存。使用在线模式时，通过指标服务的环境变量 `SWANLAB_API_KEY` 提供凭据。
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `--use-swanlab` | flag | False | 启用 SwanLab |
+| `--swanlab-mode` | str | offline | 可选 offline、local、online 或 cloud（等同 online） |
+| `--swanlab-project` | str | None | 项目名 |
+| `--swanlab-experiment-name` | str | None | 实验名 |
+| `--swanlab-dir` | str | None | 运行日志目录 |
+
 ### ClearML
 
 | 参数 | 类型 | 默认值 | 说明 |
