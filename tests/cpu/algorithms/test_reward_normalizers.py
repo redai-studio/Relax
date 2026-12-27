@@ -134,6 +134,15 @@ def test_equal_fractional_rewards_have_zero_advantage_without_erasing_small_diff
     _assert_bitwise_equal(actual[1::2], _legacy_post_process_rewards(args, samples, raw)[1::2])
 
 
+@pytest.mark.parametrize("use_std", [True, False])
+def test_constant_infinite_rewards_remain_invalid(use_std):
+    args = _args("grpo", n=3, grpo_std_normalization=use_std)
+    # A bad reward must remain visible even if every response has the same infinity.
+    samples = _samples([7, 42] * 3)
+    actual = _new_normalize(args, samples, [float("inf"), float("-inf")] * 3)
+    assert torch.isnan(torch.tensor(actual)).all()
+
+
 def test_missing_group_index_raises():
     args = _args("grpo")
     samples = [SimpleNamespace(group_index=None) for _ in range(4)]
