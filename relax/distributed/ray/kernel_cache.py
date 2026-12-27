@@ -22,13 +22,16 @@ import tarfile
 import threading
 import time
 import uuid
-from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 
 logger = get_logger(__name__)

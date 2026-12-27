@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import time
 from datetime import timedelta
-from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 _DEFAULT_SCENARIOS = ("cp2_cross_rank", "text_cp_padding")
