@@ -16,14 +16,11 @@ from __future__ import annotations
 import json
 
 import pytest
+import safetensors
+import safetensors.torch
 import torch
 
-
-pytest.importorskip("safetensors")
-import safetensors  # noqa: E402
-import safetensors.torch  # noqa: E402
-
-from relax.utils.hf_export import (  # noqa: E402
+from relax.utils.hf_export import (
     reconcile_hf_export_index,
     reference_expects_mtp,
     reference_expects_vision,

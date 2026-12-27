@@ -18,15 +18,12 @@ import json
 import pathlib
 
 import pytest
+import safetensors
+import safetensors.torch
 import torch
 
-
-pytest.importorskip("safetensors")
-import safetensors  # noqa: E402
-import safetensors.torch  # noqa: E402
-
-from relax.utils.quant_cast import fp8 as fp8_mod  # noqa: E402
-from relax.utils.quant_cast import fp8_checkpoint as checkpoint_mod  # noqa: E402
+from relax.utils.quant_cast import fp8 as fp8_mod
+from relax.utils.quant_cast import fp8_checkpoint as checkpoint_mod
 from scripts.tools import convert_hf_to_fp8 as mod
 
 

@@ -12,9 +12,11 @@ from argparse import Namespace
 
 import pytest
 import torch
+from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
 from safetensors.torch import load_file, save_file
 from torch.distributed.checkpoint import save
 
+from relax.backends.megatron.checkpoint import _hf_checkpoint_identity
 from relax.utils.model_assets import load_model_assets
 from scripts.tools import merge_lora_adapter_to_hf as merge_lora
 
@@ -187,10 +189,6 @@ class TestReadAdapterScaling:
 
 @pytest.fixture
 def v41_lora_checkpoint(tmp_path, request):
-    from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
-
-    from relax.backends.megatron.checkpoint import _hf_checkpoint_identity
-
     base = tmp_path / "base"
     base.mkdir()
     assets = load_model_assets("deepseekv41")

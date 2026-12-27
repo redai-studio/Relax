@@ -16,12 +16,9 @@ fake the safetensors I/O to test the pure slicing / naming logic.
 from __future__ import annotations
 
 import pytest
+import safetensors
+import safetensors.torch
 import torch
-
-
-pytest.importorskip("safetensors")
-import safetensors  # noqa: E402
-import safetensors.torch  # noqa: E402
 
 from scripts.tools import convert_hf_to_int4 as mod
 
