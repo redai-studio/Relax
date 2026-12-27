@@ -8,23 +8,22 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from sglang.srt.distributed.parallel_state import (
+    cleanup_dist_env_and_memory,
+    get_tp_group,
+    graph_capture,
+    init_distributed_environment,
+    initialize_model_parallel,
+    set_custom_all_reduce,
+)
+from sglang.srt.environ import envs
+from sglang.srt.layers import dp_attention
+from sglang.srt.layers.moe.utils import should_use_dp_reduce_scatterv
+from sglang.srt.runtime_context import publish
+from sglang.srt.server_args import ServerArgs
 
 
 def _check_reduce_scatterv(rank: int, init_method: str) -> None:
-    from sglang.srt.distributed.parallel_state import (
-        cleanup_dist_env_and_memory,
-        get_tp_group,
-        graph_capture,
-        init_distributed_environment,
-        initialize_model_parallel,
-        set_custom_all_reduce,
-    )
-    from sglang.srt.environ import envs
-    from sglang.srt.layers import dp_attention
-    from sglang.srt.layers.moe.utils import should_use_dp_reduce_scatterv
-    from sglang.srt.runtime_context import publish
-    from sglang.srt.server_args import ServerArgs
-
     torch.set_num_threads(1)
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
