@@ -131,6 +131,7 @@ class MetricsService:
         self._rollout_handle_task: asyncio.Task[Any] | None = None
         self._sglang_exporter = SGLangMetricsExporter(self._discover_sglang_engines)
         self._adapters = {}
+        self._adapter_init_errors: dict[str, str] = {}
         self._tracking_finish_task: asyncio.Task | None = None
 
         if getattr(config, "use_tensorboard", False):
@@ -152,6 +153,7 @@ class MetricsService:
                 self._adapters["swanlab"] = _SwanLabAdapter(config)
                 logger.info("SwanLab adapter initialized")
             except Exception as error:
+                self._adapter_init_errors["swanlab"] = f"error: initialization failed ({type(error).__name__})"
                 logger.error("Failed to initialize SwanLab adapter (%s)", type(error).__name__)
 
         if getattr(config, "notify_urls", None):
@@ -281,7 +283,7 @@ class MetricsService:
             step = request.step
             metrics = self.metrics_buffer.get_metrics_for_step(step)
 
-            report_results = {}
+            report_results = dict(getattr(self, "_adapter_init_errors", {}))
 
             # Handle regular metrics reporting
             if metrics:
@@ -365,7 +367,7 @@ class MetricsService:
             self.metrics_buffer.clear_step(step)
             logger.info(f"Reported {len(metrics)} metrics for step {step}")
             return {
-                "status": "success",
+                "status": "error" if report_results.get("swanlab", "success") != "success" else "success",
                 "message": f"Reported {len(metrics)} metrics for step {step}",
                 "results": report_results,
             }
@@ -407,7 +409,7 @@ class MetricsService:
         if self._tracking_finish_task is None:
 
             def close_backends() -> dict[str, str]:
-                results = {}
+                results = dict(getattr(self, "_adapter_init_errors", {}))
                 for name in ("tensorboard", "clearml", "swanlab"):
                     if name not in self._adapters:
                         continue
@@ -415,8 +417,12 @@ class MetricsService:
                         self._adapters[name].finish()
                         results[name] = "success"
                     except Exception as error:
-                        results[name] = f"error: {error}"
-                        logger.exception(f"Failed to finish tracking backend {name}")
+                        if name == "swanlab":
+                            results[name] = f"error: {type(error).__name__}"
+                            logger.error("Failed to finish SwanLab (%s)", type(error).__name__)
+                        else:
+                            results[name] = f"error: {error}"
+                            logger.exception(f"Failed to finish tracking backend {name}")
                 if self._use_wandb:
                     try:
                         wandb.finish()

@@ -10,6 +10,12 @@ from unittest.mock import Mock
 
 import pytest
 
+from tests.cpu.utils.test_arguments_opd_teacher_colocate import _opd_args
+from tests.cpu.utils.test_arguments_opd_teacher_colocate import arguments_module as _arguments_module_fixture
+
+
+arguments_module = _arguments_module_fixture
+
 
 @pytest.mark.asyncio
 async def test_swanlab_reports_buffered_metrics_and_finishes_once(monkeypatch, tmp_path):
@@ -57,3 +63,39 @@ async def test_swanlab_failure_does_not_block_tensorboard(monkeypatch):
     assert result["results"]["tensorboard"] == "success"
     tensorboard.log.assert_called_once_with(data={"loss": 0.1}, step=1)
     await metrics.finish_tracking()
+
+
+@pytest.mark.parametrize(
+    "enabled,service,override",
+    [(False, False, "use_swanlab: true"), (True, True, "use_metrics_service: false"), (True, False, "")],
+)
+def test_swanlab_requires_final_metrics_service_config(arguments_module, tmp_path, enabled, service, override):
+    args = _opd_args()
+    args.use_swanlab = enabled
+    args.use_metrics_service = service
+    path = tmp_path / "options.yaml"
+    path.write_text(override)
+    args.custom_config_path = str(path)
+    with pytest.raises(ValueError, match="--use-swanlab requires --use-metrics-service"):
+        arguments_module.relax_validate_args(args)
+
+
+@pytest.mark.asyncio
+async def test_swanlab_init_error_is_reported_without_exposing_credentials(monkeypatch):
+    from relax.utils.metrics import service
+
+    sdk = Mock()
+    sdk.init.side_effect = RuntimeError("private credentials")
+    monkeypatch.setitem(sys.modules, "swanlab", sdk)
+    metrics = service.MetricsService.func_or_class.__bases__[0](None, None, Namespace(use_swanlab=True))
+    metrics._adapters["tensorboard"] = Mock()
+    await metrics.log_metrics_batch(service.LogMetricsBatchRequest(step=0, metrics={"loss": 1.0}))
+    report = await metrics.report_step(service.ReportStepRequest(step=0))
+    finished = await metrics.finish_tracking()
+    for result in (report, finished):
+        assert result["status"] == "error"
+        assert result["results"] == {
+            "swanlab": "error: initialization failed (RuntimeError)",
+            "tensorboard": "success",
+        }
+    assert await metrics.finish_tracking() == finished

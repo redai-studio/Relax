@@ -2619,7 +2619,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "--swanlab-mode",
                 choices=("offline", "local", "online", "cloud"),
                 default="offline",
-                help="Default: offline. For online runs set SWANLAB_API_KEY in the metrics service environment.",
+                help="Local mode requires swanlab[dashboard]. Set SWANLAB_API_KEY for online runs.",
             )
             return parser
 
@@ -4533,9 +4533,6 @@ def _configure_rollout_only_gpus(args: argparse.Namespace) -> None:
 
 
 def relax_validate_args(args):
-    if getattr(args, "use_swanlab", False) and not args.use_metrics_service:
-        raise ValueError("--use-swanlab requires --use-metrics-service")
-
     if getattr(args, "disable_qwen_ple", False):
         if (
             args.train_backend != "megatron"
@@ -5307,6 +5304,9 @@ def relax_validate_args(args):
         args.use_routing_replay = True
 
     apply_custom_config_overrides(args)
+    if getattr(args, "use_swanlab", False) and not args.use_metrics_service:
+        raise ValueError("--use-swanlab requires --use-metrics-service")
+
     if getattr(args, "polling_mode", None) is not None:
         logger.warning("--polling-mode is deprecated and will be removed in 0.3.0. Polling is always enabled.")
     args.polling_mode = True
