@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import json
-import pathlib
 import shutil
 import sys
 from argparse import Namespace
@@ -19,9 +18,6 @@ from torch.distributed.checkpoint import save
 from relax.backends.megatron.checkpoint import _hf_checkpoint_identity
 from relax.utils.model_assets import load_model_assets
 from scripts.tools import merge_lora_adapter_to_hf as merge_lora
-
-
-_SCRIPT_PATH = pathlib.Path(__file__).resolve().parents[3] / "scripts/tools/merge_lora_adapter_to_hf.py"
 
 
 class _FakeAdapterFile:
@@ -311,7 +307,7 @@ def _run_native_merge(monkeypatch, base, iteration, output, *extra):
         sys,
         "argv",
         [
-            str(_SCRIPT_PATH),
+            "merge",
             "--base-hf-dir",
             str(base),
             "--adapter-dir",
