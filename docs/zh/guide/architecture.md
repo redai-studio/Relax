@@ -202,6 +202,19 @@ client = CheckpointEngineClient(coordinator_url="http://...", role="actor", ...)
 await client.update_weights_for_rollout(rollout_only=True)
 ```
 
+### 网络端口分配
+
+各服务使用固定端口范围，避免分布式进程组初始化时发生冲突：
+
+| 服务 | 端口范围 |
+|---------|-----------|
+| DCS 权重同步 (Actor → Rollout) | 11000 - 11999 |
+| Rollout (SGLang 引擎) | 15000 - 15999 |
+| GenRM (SGLang 引擎) | 16000 - 16999 |
+| 操作系统临时端口 (Megatron NCCL) | 32768 - 50000（建议） |
+
+详见 [Distributed Checkpoint - 网络端口分配](./distributed-checkpoint.md#网络端口分配)。
+
 ### Controller 编排
 
 Controller 通过 Ray Serve 管理所有组件的生命周期：

@@ -458,6 +458,40 @@ bash scripts/entrypoint/ray-job.sh scripts/training/multimodal/run-qwen35-9B-8xg
 - [Dataset Design](./dataset-design.md) — Learn about data loading
 - [Distributed Checkpoint](./distributed-checkpoint.md) — Checkpoint management
 
+## Troubleshooting
+
+### Common Issues
+
+#### Ray Connection Failure
+
+```bash
+# Check Ray status
+ray status
+
+# Restart Ray
+ray stop
+ray start --head
+```
+
+#### CUDA Out of Memory
+
+Reduce the batch size in the launch script:
+
+```bash
+# Modify in the .sh file:
+--global-batch-size 128  # reduced from 256
+--rollout-batch-size 16  # reduced from 32
+```
+
+#### Service Deployment Failure
+
+Check the service logs:
+
+```bash
+# View Ray logs
+tail -f /tmp/ray/session_latest/logs/serve/*.log
+```
+
 ## Getting Help
 
 - [GitHub Issues](https://github.com/redai-studio/Relax/issues)

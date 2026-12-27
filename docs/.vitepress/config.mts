@@ -434,7 +434,7 @@ const config = withMermaid({
               items: [
                 { text: '架构设计', link: '/zh/guide/architecture' },
                 { text: '数据集设计', link: '/zh/guide/dataset-design' },
-                { text: 'Distributed Checkpoint', link: '/zh/guide/distributed-checkpoint' },
+                { text: '分布式 Checkpoint', link: '/zh/guide/distributed-checkpoint' },
                 { text: '健康检查管理器', link: '/zh/guide/health-check-manager' },
                 { text: '故障事件历史', link: '/zh/guide/fault-events' },
                 { text: '推理服务局部自愈', link: '/zh/guide/inference-recovery' },
@@ -453,7 +453,7 @@ const config = withMermaid({
                 { text: '弹性 Rollout 扩缩容', link: '/zh/guide/elastic-rollout' },
 
                 { text: 'KEDA 弹性扩缩容', link: '/zh/guide/autoscaler-k8s-keda' },
-                { text: 'Dynamic Context Parallelism', link: '/zh/guide/dynamic-context-parallel' },
+                { text: '动态 Context Parallelism', link: '/zh/guide/dynamic-context-parallel' },
                 { text: 'Metrics 服务', link: '/zh/guide/metrics-service-detailed' },
                 { text: '通知系统', link: '/zh/guide/notification-system' },
                 { text: '权重更新流水线优化', link: '/zh/guide/update-weights-pipeline' },
@@ -483,7 +483,7 @@ const config = withMermaid({
                 { text: '如何贡献', link: '/zh/guide/how-to-contribute' },
                 { text: '调试指南', link: '/zh/guide/debugging' },
                 { text: '轨迹重放', link: '/zh/guide/trajectory-replay' },
-                { text: 'Replay Manager', link: '/zh/guide/replay-manager' },
+                { text: 'Replay 管理器', link: '/zh/guide/replay-manager' },
                 { text: 'Rollout 结果可视化', link: '/zh/guide/rollout-result-viewer' },
                 { text: '重复检测与离线诊断', link: '/zh/guide/repetition-diagnostics' },
                 { text: '权重版本滞后审计', link: '/zh/guide/weight-version-audit' },

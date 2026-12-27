@@ -1,43 +1,53 @@
 # SenseNova ART 图像编辑 RL
 
-ART 复用已合入的 SenseNova SFT 模型实现，通过 SGLang 采样 ODE 轨迹，
-再由 Relax FSDP2 回放训练。当前支持单机 8 卡同步 colocate，每卡一个推理
-副本；训练生成分支指定模块的全部参数，理解分支保持冻结，CFG=1、关闭思考。
-SFT 和 GRPO 保持原有入口。
+ART 复用 Relax 的 SenseNova SFT 模型实现和 FSDP2 actor，由 SGLang 生成带缓存的 ODE 轨迹。当前支持的配置是同步 colocate：单机 8 卡、每卡一个 SGLang 副本、生成分支全量微调、CFG=1、关闭思考。这不是对理解分支做全模型微调。GRPO 和图像 SFT 保持原有入口。
 
-环境、数据格式和可复制启动命令见[英文指南](../../en/guide/diffusion-art.md)。
-使用本分支 `docker/Dockerfile.cu13` 构建 SGLang v1.0.0 镜像。
-如需单独构建，请在安装前将含 ART 支持的 `docker/patch/sglang/v1.0.0.patch`
-一次性应用到 Dockerfile 指定的干净 SGLang 源码。
-已有服务需重建镜像并重启以载入 ART 接口。
-ART 补丁保留默认 RoPE 缓存与原生注意力路径，不包含 SenseNova 专属 LoRA、
-TP/SP/分布式 CFG 或可选 FA3 适配。通用补丁中的已有能力保持不变。
-TextPecker 示例需要独立 OpenAI 兼容 OCR 服务、CPU LPIPS 及离线 AlexNet 权重。
-模型、图片、奖励地址和输出路径均由使用者显式提供。
-推理部署默认读取启动脚本旁的 `scripts/training/diffusion/configs/sglang-sensenova-art-8xgpu.yaml`，
-可通过 `SGLANG_CONFIG_PATH` 指定其他配置。
-启动脚本直接提交 Ray Job，不再包含独立 Python recipe 或 `--mode` 预检入口。
-提交前检查图片、离线 LPIPS 权重、奖励服务和磁盘余量；算法、轨迹及恢复校验仍在运行时执行。
-使用独立 Ray 集群，训练退出会关闭其 Serve 应用；`RAY_NO_WAIT=1` 为非阻塞提交。
-看板参数可直接追加 `--use-clearml --use-metrics-service --tb-project-name ... --tb-experiment-name ...`。
+## 环境与输入
 
-每轮使用完整条件组的原始标量奖励计算终态协方差，将每组候选均分成两个不重叠
-窗口，执行两次 AdamW 更新后只发布一次 live 权重，不使用 EMA、重新加噪或旧策略前向。
-回放保留原始 FP32 时间坐标、速度和负 Euler 步长，FP16/BF16 状态保持原比特。
-奖励失败整轮跳过；更新中途失败必须从最近完整轮次恢复。
-保存时由 actor 先落盘同轮数据游标，DCP 提交前再次校验游标及完整训练状态和各 rank RNG；
-通过后才发布 `COMMITTED`、更新 latest 并轮转，失败时保留上一完整恢复点。
-ART 启动时要求 eager 数据源、`max_staleness=0`；已提交轮次的游标不可覆盖，
-相同保存重试复用原游标，冲突保存直接拒绝。
-恢复训练前会校验同轮 eager 数据游标；缺失、损坏或候选计数不一致时终止恢复，
-通用 `train.py --load` 入口也执行此校验。新数据游标绑定有序 manifest 内容、切片、解析及
-shuffle/seed 配置；指纹仅在数据源启动时计算并复用于保存，旧游标会提示身份未经验证。
-引用的媒体及 tokenizer 文件须保持不变。
-评估使用只返回图像的终态 ODE 请求；SenseNova 和 Qwen-Image 均以固定评估数据集和候选身份
-派生初始噪声，真实轮次用于结果归档。训练噪声仍随轮次变化。
+使用由本分支 `docker/Dockerfile.cu13` 构建的 CUDA 13 镜像。该 CUDA 镜像使用带 SenseNova ART 支持的 SGLang **v1.0.0**。如需单独构建镜像，请在安装软件包之前，将 `docker/patch/sglang/v1.0.0.patch` 一次性应用到 Dockerfile 固定的干净 SGLang 版本。重建镜像并重启已有引擎，以载入 ART 支持。
 
-无损 mask 压缩、轨迹传输和减少重复复制由补丁自动启用。保存间隔建议从
-`SAVE_INTERVAL=50` 起，结合恢复成本与磁盘预算调整。
+ART 新增能力包括 SenseNova ODE 采集、精确回放条件、FP32 缓存速度、传输和稠密权重校验。它保留默认 RoPE 复用优化和原生注意力分发。SenseNova 专属 LoRA、TP/SP/分布式 CFG 以及可选 FA3 适配不在本配置范围内；已有的通用运行时能力保持不变。
 
-提交包含 CPU 数学、更新、轨迹和 DCP/RNG 回归；迁移后的 GPU 完整链路、
-业务质量、显存及性能仍需在部署使用的确切镜像、模型和奖励服务上验证。
+可选的 TextPecker 示例还需要 `openai`、`lpips`，以及位于 `$TORCH_HOME/hub/checkpoints/alexnet-owt-7be5be79.pth`（或等价的 `torch.hub.get_dir()/checkpoints`）的离线 AlexNet 权重。请单独启动兼容 OpenAI 的 TextPecker 服务，并提供其 `/v1` 端点和 served model 名称。OCR 在远端执行；LPIPS 在训练主机 CPU 上运行。
+
+请提供每个 worker 都能访问的 SenseNova-U1.5 checkpoint，以及一份 JSONL prompt manifest。每一行包含 `prompt`，以及 `metadata.images`（有序条件图路径）、`metadata.gt_path`（单独的真值图）和 `metadata.target_texts`（显式 OCR 目标）。请使用 worker 可见的绝对路径。真值图不能是条件图之一。
+
+```json
+{"prompt":"Replace the sign text with NEW","metadata":{"images":["/data/source.png"],"gt_path":"/data/target.png","target_texts":["NEW"]}}
+```
+
+## 启动
+
+请显式设置模型、prompt、服务和输出路径。输出目录应新建，并与代码、输入和恢复目录分开。缓存预算是上限，不是预分配；请按实际分辨率和主机内存设置。下面是 1024 像素预算、每次采集 64 个候选的示例：
+
+```bash
+export MODEL_PATH=/models/SenseNova-U1.5
+export PROMPT_SET=/data/train.jsonl
+export REWARD_ENDPOINT=http://reward-host:8848/v1
+export REWARD_MODEL_NAME=TextPecker
+export ARTIFACT_ROOT=/runs/art-example/artifacts
+export SAVE_DIR=/runs/art-example/checkpoints
+export N_PROMPTS=8 N_SAMPLES=8 RESOLUTION=1024 STEPS=20
+export NUM_ROLLOUT=100 SAVE_INTERVAL=50
+export ART_TRAIN_STEP_INDICES='[0,10,19]'
+export ART_MAX_CACHE_BYTES=34359738368 ART_MAX_REPLAY_BYTES=68719476736
+# 使用空闲且隔离的 Ray 集群，并配置其地址和运行时。
+export RAY_ADDRESS=ray-head:6379
+export RAY_DASHBOARD_ADDRESS=http://ray-head:8265
+RAY_NO_WAIT=1 bash scripts/entrypoint/ray-job.sh \
+  scripts/training/diffusion/run-sensenova-i2i-art-full-8xgpu.sh
+```
+
+该脚本与 SFT 脚本一样，直接通过 Ray Jobs 提交；不再提供独立的 config/preflight/submit 模式。提交前请检查输入图片、离线 LPIPS 资源、奖励服务可用性和输出磁盘余量；这些检查不再由自定义启动器执行。算法、轨迹和恢复校验仍在运行时执行。请使用隔离集群：训练退出会关闭其 Serve 应用。若进入已经准备好的集群并希望保留现有 worker，公共入口支持 `RELAX_SKIP_CLUSTER_CLEANUP=1`；这并不能让共享 Serve 应用变得安全。
+
+脚本默认使用 `scripts/training/diffusion/configs/sglang-sensenova-art-8xgpu.yaml` 启动 8 个单卡引擎；可通过 `SGLANG_CONFIG_PATH` 指定其他配置。设置 `RAY_NO_WAIT=1` 可非阻塞提交，否则脚本会跟随该作业。额外训练参数会继续转发，例如 `--use-clearml --use-metrics-service`，以及 `--tb-project-name` 和 `--tb-experiment-name`。恢复训练时，将 `LOAD_DIR` 设为上一份 checkpoint 根目录，选择新的输出目录，并把 `NUM_ROLLOUT` 设为大于已恢复游标的值。只有完整完成的双窗口采集可以恢复。各 rank 的 RNG、optimizer/LR 计数器、模型和数据游标必须属于同一次采集。保存时，actor 会先落盘同一次采集的数据游标，再执行 DCP；提交门禁会同时校验该游标、训练状态和各 rank RNG。只有通过后才会推进 `COMMITTED`、latest 标记和 checkpoint 保留。ART 要求 eager 数据和 `max_staleness=0`；不支持的流式或过期采集会在启动时被拒绝。已提交采集的游标不可变：匹配的重试会复用原游标，冲突保存会被拒绝。运行时会在恢复训练状态前校验匹配的 eager 数据游标；缺失、损坏或不一致的游标会中止恢复，通用 `train.py --load` 入口也会执行该校验。新的数据游标还会绑定有序 manifest 内容、切片、解析以及 shuffle/seed 配置。指纹只在数据源启动时计算一次，并在保存时复用；没有指纹的旧游标会提示身份未经验证。引用的媒体和 tokenizer 资源必须保持不变。留出评估使用只返回图像的终态 ODE 请求。其显式评估身份会为 SenseNova 和 Qwen-Image 按数据集和候选固定各轮初始噪声；实际轮次仍用于选择输出目录。训练噪声继续随轮次变化。
+
+## 算法与调度边界
+
+- 每个完整的 K 候选条件组都会先完成打分，再计算终态协方差。原始加权标量奖励不会做 GRPO 归一化。
+- K 必须为偶数。两个互不重叠的窗口各自包含每个 prompt 的 K/2 个候选；全局候选/时间分母包含被 mask 的行。
+- actor 执行两次 AdamW 更新，并只发布一次 live policy。不使用 EMA、重新加噪、旧策略前向或 log-probability 目标。
+- 回放保留原始 FP32 timestep、sigma、负 Euler 增量和旧速度，同时按原比特保留 FP16/BF16 状态。奖励失败会跳过整次采集。更新部分失败时必须从 checkpoint 恢复。
+- 无损 mask 打包、轨迹传输和减少复制会在打过补丁的运行时上自动启用。恢复推理权重之前，所有训练 rank 会先就内存准备达成一致。
+
+CPU 套件覆盖数学、编排、传输和 DCP/RNG 恢复。GPU 端到端质量、显存和吞吐必须针对部署实际使用的确切 checkpoint、运行时镜像和奖励服务重新验证。

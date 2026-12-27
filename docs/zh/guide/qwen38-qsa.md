@@ -53,6 +53,160 @@ CP 只保留本地 Q 和 attention 输出，汇集完整 K/V 与 indexer 原始 
 
 回到 CP1 Grouped 对照时，设置 `QWEN38_CP_SIZE=1`、`RELAX_QWEN38_QSA_CP=0`、`RELAX_QWEN38_QSA_MIXED_LONG_BACKEND=grouped`，关闭三个 CP 优化开关，并保留 `SELECTOR_BACKEND=torch`。做 CP2/4 消融时，保留 `QSA_CP=1` 和 `MIXED_LONG_BACKEND=cute`，逐项切换 CP 优化开关。不同实验使用独立 checkpoint 目录或实验名；对比吞吐时保持数据、token 预算、batch size、重算和 profiling 配置一致。
 
+本指南覆盖 Megatron 镜像中的训练侧 QSA，源码基线为 `97210aaf5b40db54eb63e80748b5f34b3433fb78`（PR1）。本地 kernel 几何、Relax 适配器准入和已验证训练拓扑是彼此独立的契约。后文 NV 配方只是配置示例，并不保证适用于每一种后端或并行布局。
+
+## 执行分层
+
+selector 选择历史中的**完整块**；attention kernel 消费该选择结果，并补上不完整的因果尾块。TP/SP/CP 围绕这些操作适配投影、token 布局和通信。HybridEP 独立处理 MoE 通信。
+
+```text
+Model projections / TP-SP-CP layout
+  -> selector -> QSASelection -> QSACoreAttention
+       -> all-selected causal shortcut (unless forced sparse / mixed)
+       -> dense_masked -> PyTorch SDPA with an explicit mask
+       -> flex -> optional fused candidate -> Triton / triton_v2 / triton_v3
+               -> otherwise native Flex / optimized BlockMask Flex
+       -> id_sparse -> native selected-ID Triton
+                    -> community=mixed -> Flash / Flex / Grouped
+                                       -> Flash / cuDNN PR1765
+```
+
+融合 attention 替换的是 Flex 计算，不会替换 selector。Mixed 包装 selector，并替换 selected-ID attention 入口。未通过 `supports()` 的融合候选会回到 Flex；mixed NV **不会**回退到 Grouped。原生 all-selected 的 CP1 输入可以使用已配置的 dense core；CP>1 有显式的 gathered causal 路径。Mixed 将 `all_selected=False` 绑定，以保留自己的短文档路线。参见 [native core][native]、[dispatch][dispatch]、[operator integration][integration] 和 [mixed entry][mixed]。
+
+### 选择路线
+
+下面的默认值指框架默认值，发生在模型/配方脚本导出覆盖之前。请让 driver 和训练 Actor 保持一致配置。带补丁的 Megatron 实现由 [Docker 构建][docker] 提供，不能依赖任意已安装的 Megatron checkout。
+
+| 路线 / 分层 | 配置 | 入口与默认值 |
+| --- | --- | --- |
+| 原生 dense 参考 | 清空 `RELAX_QWEN38_QSA_COMMUNITY_BACKEND`；`MCORE_QSA_SPARSE_BACKEND=dense_masked` | `QSACoreAttention._dense_masked_forward`；需显式开启 |
+| 原生 Flex | 清空 community；`MCORE_QSA_SPARSE_BACKEND=flex`；关闭 fused attention | `_flex_forward`；原生后端默认是 `flex` |
+| 优化 BlockMask 构建 | 原生 Flex 加上 `RELAX_QWEN38_QSA_SPARSE_BLOCKMASK=1` | `qsa_block_mask._sparse_flex_forward`；框架默认关闭；会改变 mask 构建 |
+| 融合 attention 实现 | 原生 Flex 加上 `RELAX_QWEN38_QSA_FUSED_ATTENTION=triton`、`triton_v2` 或 `triton_v3` | `qsa_fused.backend`；框架默认关闭；`1`/`true` 也会选择 Triton v1 |
+| 原生 selected-ID kernel | 清空 community；`MCORE_QSA_SPARSE_BACKEND=id_sparse` | `_relax_native_id_sparse_forward`；需显式开启 |
+| Mixed 组合 | `RELAX_QWEN38_QSA_COMMUNITY_BACKEND=mixed`，关闭 fused attention，原生后端为 `id_sparse` | `qsa_community` 和 `qsa_mixed_ops`；非空 community 默认选择 `id_sparse`，并拒绝冲突的显式后端 |
+
+[共享模型脚本][model-script] 默认开启 BlockMask、local-query、replay、fused selector 和 fused attention；这些与 [环境注册表][env] 默认值不同。community 非空时它会关闭 fused selector，但不会同时关闭 fused attention。因此，只把 community 设为 `mixed` 并继承 fused attention `1`，会触发 mixed producer 的显式拒绝。请使用完整 mixed 配方，或在构建模型前显式设置下面这组组合：
+
+```bash
+export RELAX_QWEN38_QSA_COMMUNITY_BACKEND=mixed
+export MCORE_QSA_SPARSE_BACKEND=id_sparse
+export RELAX_QWEN38_QSA_FUSED_ATTENTION=0
+export RELAX_QWEN38_QSA_FUSED_SELECTOR=0
+export RELAX_QWEN38_QSA_MIXED_LONG_BACKEND=grouped
+```
+
+这只选择路线；模型、冻结 indexer、布局和并行前提仍然适用。
+
+### Attention 输入契约
+
+下面的 `Hq/Hkv/D` 描述的是 **attention** 头，不是 selector 自己的投影。原生适配器接收 THD `[T,H,D]` 或 SBHD `[S,B,H,D]`，并转换为各自 kernel 所需格式。改形状前请核对 [native methods][native]、[fused adapter][fused]、[fused kernel][fused-kernel] 和 [mixed entry][mixed]。
+
+| Attention 实现 | 本地几何 / 选择 | 执行约束 |
+| --- | --- | --- |
+| 原生 `dense_masked` | 通过复制 K/V 做 GQA；bitset 选择；没有 Relax 的 12/1/D256 特化 | 显式 `[B,S,S]` 布尔 mask 加 SDPA；mask 内存为二次方。设备和 dtype 取决于所选 PyTorch SDPA 实现；Qwen 配方使用 CUDA BF16 |
+| 原生 Flex / BlockMask Flex | 通过 `enable_gqa` 做 GQA；带文档 ID 和位置的 bitset；没有 Relax 的 12/1 特化 | 需要 PyTorch FlexAttention/Torch 编译支持。优化 BlockMask 要求 CUDA 和非空 R4 bitset，否则回到原生 Flex。小规模（`S<=4096`）Dynamo 编译失败时可回退到 dense-masked |
+| 原生 `id_sparse` Triton | 整数 GQA，`D<=256` 且为 2 的幂；int32 IDs/位置；正 top-k；ratio 能整除 32 且不超过 32 | 连续 CUDA Q/K/V，形状匹配。IDs 必须是互异、可见的完整块，填满 `min(visible,K)` 个槽位，并用 `-1` 填充。该原型没有显式 dtype 白名单；这不等于任意 dtype 的数值验证 |
+| 融合 Triton v1 / v2 / v3 | 共享 `supports`：CUDA、原生 `flex`、单行 selection、非空 R4 bitset、`D` 属于 `{64,128,256}`、整数 GQA | kernel 输入为 THD；非 THD 适配器只接受 batch 1，否则回到 Flex。Plan 携带正反向 128-token tile 和可选全局 `query_ids`。`supports` 没有 dtype 或仅 Blackwell 白名单；编译和数值可移植性需另行验证 |
+| Mixed Flash / Flex / Grouped | R4 原生 IDs，按文档偏移和不完整尾块展开为 token；几何见下文 | CUDA BF16、CP1、冻结 Stage-1 indexer、indexer loss 为 0。Grouped 使用 BF16 乘积和 FP32 K/V atomic 累加；不要把融合确定性反向的结论套用到它 |
+| Mixed Flash / cuDNN | R4 int32 IDs，每个 token 恰好 512 列（2048-token 选择预算）；几何见下文 | CUDA BF16；mixed producer 要求相同。长文档分支导入可选的固定版本软件包；短文档分支仍遵守 NV 适配器几何。见下文运行环境 |
+
+[fused v2][v2]/[v3][v3] 复用基础 `supports()` 和 plan。SM103/BF16/D256 的 tile 选择是特化，不是通用 Blackwell 要求。v3 的 **shared-dS 反向优化** 约束更窄：SM103、BF16、D256、R4、没有本地 `query_ids`、正的 Q/K 长度不超过 131072，以及有界 int32 寻址。其 workspace 策略把共享暂存上限设为 24 GiB；不合格输入或暂存不足时保留常规反向。这些约束并不禁止 v3 的全部 CP 用法。参见 [v3][v3] 中的 `_can_share_ds` 及其 `shared_backward.py`。
+
+### 选择、打包与训练阶段
+
+[QSASelection][native] 保存文档内的 `positions`、`doc_ids`，以及字节 bitset（`selected_bits`）或紧凑完整块 IDs（`selected_ids`）。R4 下 2048 token 预算表示最多 512 个完整块，不是 2048 个块 ID。因果 mask 最多再加入当前不完整块中的三个 token；它不能跨越 packed 文档边界。
+
+| Producer / 适配器 | 配置与要求 | 边界 / 阶段契约 |
+| --- | --- | --- |
+| 原生 selector | `QSAIndexer` 参数来自 provider 的 indexer 配置；按 attention 后端支持 bits 或 IDs | 重建 CP 序列并处理 SP gather。不要从 attention 的全局 24Q/2KV 推断 selector 头数 |
+| 融合 selector 后处理 | `RELAX_QWEN38_QSA_FUSED_SELECTOR=1`（框架默认关闭）；`qsa_select.select_blocks` | CUDA 四头 selector、`bits` 输出、可用 CPU offsets 及其他形状约束；不合格情况走普通 selector。这与 fused attention 相互独立 |
+| Mixed TP selector | `RELAX_QWEN38_QSA_TP_SELECTOR=1`（默认 `0`），mixed 后端；可选 `RELAX_QWEN38_QSA_SELECTOR_COMPILE=1`（默认关闭） | CP1、冻结、IDs、selector **4Q/1KV/D128**、R4、正预算能被 4 整除且不超过 2048；zero-centered RMSNorm、BF16 CUDA `[S,1,hidden]`、RoPE、显式 TP/单例 CP group；汇集后的序列非空且能被 TP 整除。分片查询工作，再 all-gather selected IDs |
+| Mixed packed 元数据 | `qsa_mixed_ops.forward`、`bind_document_bounds` | 精确的 producer CPU 边界（`qsa_physical_layout_cpu` 绑定或 `qsa_select_offsets_cpu`）；复制后的 selection 在 checkpoint replay 期间保留边界。非 packed 行视为独立文档 |
+| Stage-2 indexer loss | 原生 `id_sparse`，正的 `qsa_indexer_loss_coeff` | 独立的有界 KL 路径：汇集后 `S*B<=4096`，attention dropout 为 0，TP>1 时需要显式 TP group；THD 需要真实长度 `qsa_stage2_layout_cpu`。Mixed 拒绝该阶段；冻结 indexer replay 不得 detach 其投影 |
+
+Selector 入口优先级为 mixed wrapper → 若开启则 fused-selector wrapper → replay → TP-selector → CPU-layout/native 阶段。“CPU layout”指元数据处理，不是 CPU attention kernel。这些分支是受门禁控制的函数，不会对每个 batch 全部执行。来源：[dispatch][dispatch]、[selector fusion][select]、[TP selector][tp-selector]、[mixed entry][mixed]、[native loss attachment][native]。
+
+## 并行布局与独立约束
+
+| 维度 | QSA/模型行为 | 限制范围 |
+| --- | --- | --- |
+| TP | 全局 attention 头被切分；当 TP 超过两个 KV 头时，会复制 KV 组，并在每组内收窄 Q/gate 切片 | 这是模型投影布局，不是 attention-kernel 拓扑测试。见 [projection patch][projection] 和 `qsa_routed_qkv.route_table` |
+| CP | 原生 sparse core 重建完整 Q 和可微 K/V，再把输出切回本地切片 | 基线通信路径；每个 CP rank 上仍存在完整 activation。Grouped/cuDNN mixed producer 要求 **CP1**；CuTe 具有上文的可选静态 CP 路径 |
+| CP local-query | `RELAX_QWEN38_QSA_LOCAL_QUERY=1` 保留本地 Q，并汇集 K/V，梯度求和 | 仅适用于 CP>1、THD、CUDA、Flex、非空 R4 bitset、Stage-1/无可微 indexer 张量、合适的稀疏选择。不合格调用回到原生 core；它不会让 Grouped/cuDNN mixed 支持 CP>1 |
+| SP | 开启 sequence parallelism 时，原生/TP selector 从显式 TP group 汇集 hidden states | 与 attention GQA 正交。TP selector 仍要求汇集后长度能被 TP 整除；脚本中的 `--sequence-parallel` 不是仅 kernel 能力 |
+| PP | QSA 在其所属 pipeline 层执行；MTP 可在最后一段再加一层 QSA | attention kernel 没有通用 PP4 约束。层划分、MTP 和重算集成需另行检查 |
+| EP / ETP | MoE 通信独立于 attention 头分组 | 即使本地 QSA 形状通过，所选 dispatcher 仍可能施加物理拓扑和软件包约束 |
+
+对全局 24Q/2KV/D256 模型，投影代码得到：
+
+| TP | 本地 attention Q/KV | KV 放置 |
+| --- | --- | --- |
+| 1 | 24/2 | 两个 KV 组都在本地 |
+| 2 | 12/1 | 每个 rank 一个 KV 组 |
+| 4 | 6/1 | 每个 KV 组由两个 TP rank 共享 |
+| 8 | 3/1 | 每个 KV 组由四个 TP rank 共享 |
+
+当 query 组数少于 TP rank 数时，[projection patch][projection] 会汇集投影分片，按 rank 选择 KV 组，并在该组内切分 Q/gate。可选的 [routed QKV][routed] 路径用显式 TP all-to-all 替换该 gather，并在伴随计算中对共享 KV 梯度求和。它限制为 gated QSA、全局 24/2/D256、TP4/8、CP1、BF16 或 FP32，且非 FP8/FP4/test mode；其他情况使用原始投影。该表描述的是**布局推导**，不是 TP1/2/4/8 训练已经成功。特别是 NV 适配器仍受下文 mixed 几何表限制。
+
+### MoE 拓扑与重算是独立契约
+
+[HybridEP preflight][hybrid] 独立于 QSA 检查 MoE dispatcher。Grouped 和 cuDNN Mixed 路线要求 CP1。开启 QSA CP 后，Mixed CuTe 也允许文档中的[静态 CP2/4 布局](#可选-cute-attention-与静态-cp)和 [32 卡 CP8/16 布局](#长上下文-cp-的运行前提)。HybridEP 要求 ETP1、EP4 或 EP8，以及与所选布局兼容的 world size。EP×ETP 组必须包含同一主机上的不同 rank，且每个成员都能看到预期数量的对端。已安装软件包和已加载模块必须匹配 `RELAX_HYBRID_EP_COMMIT`。
+
+`RELAX_QWEN38_QSA_RECOMPUTE_REPLAY=1` 会在**调用局部**的 checkpoint tape 上缓存冻结的 selection/mask/plan 元数据。可训练 indexer 走普通路径；K/V 保持可微。它不同于 `RELAX_QWEN38_RETAIN_QSA_ATTENTION=1`，后者保留 attention 并 checkpoint MLP。后者的[约束][retain]刻意收得很窄：BF16、full/uniform/one-layer 重算、TP8/PP4/CP1/EP8/ETP1；不允许 FP8/FP4、activation offload、分布式 saved activations、VPP 或 CUDA graphs，并要求已验证的层归属和冻结 indexer。这些是优化约束，不是通用 QSA 上限。
+
+## 证据与验证边界
+
+下表区分源码基线处的实现、测试覆盖和已记录执行。“Cases”表示测试存在，不表示已经运行。仓库审计中没有找到绑定源码版本/硬件/配置的 GPU 数值报告，也没有完整分布式训练验收记录；这些列保持**未确认**。PR1 的会话级 CPU 结果记录在变更说明中，这里不会把它们提升为 GPU 证据。
+
+| 路线 / 能力（已实现） | CPU 契约覆盖 | GPU 数值 / 通信用例 | 已记录 GPU 执行 / 分布式训练 |
+| --- | --- | --- | --- |
+| 原生 dense / Flex | 仅布局和分发契约；没有 CUDA 数值执行证明 | `test_qsa_block_mask_patch.py`、`test_qsa_cp_patch.py` 覆盖 mask/Flex 行为和参考对比；不是完整的原生 dense/Flex 分发或训练覆盖 | 未确认 / 未确认 |
+| 原生 `id_sparse` | community 分发契约 | 本次审计未识别出独立的原生 ID-kernel 数值套件；mixed 测试覆盖的是其替换路径，不是该 kernel | 未确认 / 未确认 |
+| 融合 v1/v2/v3 | 开关、tile 配置、v3 workspace 约束 | `test_qsa_fused_attention.py`：输出/梯度、v1/v2 几何、v3 SM103 shared-dS 和回退用例 | 未确认 / 未确认 |
+| Mixed Grouped | `test_qsa_mixed_{routes,threshold,checkpoint,cudnn}.py`：几何、分流、边界/replay | `test_qsa_mixed.py`：packed 布局、12/1、24/2、6/1、3/1 和稀疏预算 | 未确认 / 未确认 |
+| Mixed NV | `test_qsa_mixed_cudnn.py`：几何拒绝、元数据和 mock 执行梯度 | 同名 GPU 文件：SM100/SM103、固定软件包、12/1/D256/BF16、FP32 输出/QKV 梯度参考 | 未确认 / 未确认 |
+| Selector | 动态 kernel 的 CPU interpreter/离线编译和分发用例 | `test_qsa_select_patch.py`；`test_qsa_tp_selector.py` 包含真实双 rank NCCL TP2/CP1 测试 | 未确认 / 未确认 |
+| CP local-query / replay | replay 和布局契约 | CP query-ID 测试包含**单卡模拟 rank 切片**；这些不能证明多 rank 通信 | 未确认 / 未确认 |
+| Routed QKV / HybridEP | `test_qsa_routed_qkv.py`、`test_qwen38_hybridep.py`：CPU 路由/伴随计算和 mock 传输/preflight | CPU mock 测试不是 NCCL 或物理对端发现的执行记录 | 未确认 / 未确认 |
+
+测试路径位于 [CPU 契约][cpu-tests] 和 [GPU/backend 测试][gpu-tests]。CUDA skip 或缺少软件包导致的 skip 不算通过。后续取证时，请保留源码 commit、镜像/软件包版本、GPU 架构、实际 TP/CP/SP/PP/EP/ETP 布局、后端和选择预算、packed 形状、重算设置、数值/梯度对比以及原始日志。请区分分布式数值测试与完整训练，以及 optimizer/checkpoint 验证。
+
+所提供的性能图描述的是一块 Blackwell GPU、TP2、本地 12Q/1KV/D256/BF16，并明确把 selector/TP 排除在 core timing 之外。这里无法获得其源码 commit 和原始数值/训练日志。它只能描述那次外部基准。`mixed0` 和 `mixed16k` 不是当前 community-backend 取值；不要根据名称推断其确切设置。`pr7553` 和 `TileLang` 是外部基准标签，不是本 checkout 中已启用的实现；community 校验会拒绝旧的 `pr7553`/`tilelang7060` 取值。Flash 是内部短文档 kernel，不是独立的全局 QSA selector。
+
+### 源码对照
+
+这些链接标识仓库实现；上文函数名标识相关约束。约束变化时请同步更新本指南和源码。原生 QSA 来自基础模型补丁加上算子/投影接入，不只来自基础补丁。
+
+- [原生 QSA、selected-ID kernel 和 Stage-2 loss][native]；[构建期算子接入][integration]；[TP/KV 投影补丁][projection]。
+- [环境默认值][env]；[执行分发][dispatch]；[融合适配器][fused]；[基础融合 kernel][fused-kernel]；[v3 特化][v3]。
+- [Mixed 入口与几何][mixed]；[Grouped 组合][mixed-dispatch]；[NV 适配器][nv]；[TP selector][tp-selector]；[selector 后处理][select]。
+- [CP/replay][cp]；[routed QKV][routed]；[attention 保留][retain]；[HybridEP preflight][hybrid]；[共享模型默认值][model-script]。
+
+[native]: https://github.com/redai-studio/Relax/blob/main/docker/patch/megatron/20261118-f78809f6d.patch
+[integration]: https://github.com/redai-studio/Relax/blob/main/docker/patch/megatron/20261118-f78809f6d.patch
+[projection]: https://github.com/redai-studio/Relax/blob/main/docker/patch/megatron/20261118-f78809f6d.patch
+[docker]: https://github.com/redai-studio/Relax/blob/main/docker/Dockerfile.cu13
+[env]: https://github.com/redai-studio/Relax/blob/main/relax/utils/env.py
+[dispatch]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/qsa_dispatch.py
+[fused]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/qsa_fused.py
+[fused-kernel]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/ops/qsa_fused_attention.py
+[geometry]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/ops/qsa_mixed_ops/geometry.py
+[v2]: https://github.com/redai-studio/Relax/tree/main/relax/models/qwen3_8/ops/qsa_triton_v2/
+[v3]: https://github.com/redai-studio/Relax/tree/main/relax/models/qwen3_8/ops/qsa_triton_v3/
+[mixed]: https://github.com/redai-studio/Relax/tree/main/relax/models/qwen3_8/ops/qsa_mixed_ops/
+[mixed-dispatch]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/ops/qsa_mixed_ops/mixed.py
+[nv]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/ops/qsa_mixed_ops/cudnn.py
+[tp-selector]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/ops/qsa_mixed_ops/selector.py
+[select]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/qsa_select.py
+[cp]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/qsa_cp.py
+[routed]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/qsa_routed_qkv.py
+[retain]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/qsa_attention_recompute.py
+[hybrid]: https://github.com/redai-studio/Relax/blob/main/relax/backends/megatron/hybridep_preflight.py
+[model-script]: https://github.com/redai-studio/Relax/blob/main/scripts/models/qwen38-flash-next.sh
+[cpu-tests]: https://github.com/redai-studio/Relax/tree/main/tests/cpu/backends/megatron/
+[gpu-tests]: https://github.com/redai-studio/Relax/tree/main/tests/backends/megatron/
+
 可选的 cuDNN QSA 后端替换 Qwen3.8 mixed QSA 的长文档 Grouped attention 分支，短文档仍使用因果 Flash Attention。原有 selector 及其四 token block ID 保持不变。
 
 适配器支持 CUDA BF16、D256、CP1 和冻结的 Stage-1 indexer。本地 attention 头数支持 TP1 的 24Q/2KV 和 TP2 的 12Q/1KV。Packed 输入必须携带 producer 提供的 CPU 文档边界；每篇文档独立处理 token 位置和不完整的因果尾块。
@@ -291,7 +445,7 @@ cuDNN 路线需要兼容的 CUDA 13 Blackwell 环境，以及额外的 NVIDIA cu
 - Grouped 路线的 Flex 上限范围是 `0..16384`。若显式设置 Flash 上限，必须同时将 Flex 上限设为 `0`；保留 Flex 中间分支时，Flash 上限用 `-1`。
 - 公共模型脚本默认开启 fused attention，Mixed 不能与它同时使用，所以公共配置中的 `FUSED_ATTENTION=0` 必须显式设置。
 
-实现入口：[Mixed 分发](https://github.com/fxsc03/Relax/blob/fit/fengxiaoshi/QSA/relax/models/qwen3_8/ops/qsa_mixed_ops/mixed.py)、[几何检查](https://github.com/fxsc03/Relax/blob/fit/fengxiaoshi/QSA/relax/models/qwen3_8/ops/qsa_mixed_ops/geometry.py)、[cuDNN 适配](https://github.com/fxsc03/Relax/blob/fit/fengxiaoshi/QSA/relax/models/qwen3_8/ops/qsa_mixed_ops/cudnn.py)、[Triton 选择](https://github.com/fxsc03/Relax/blob/fit/fengxiaoshi/QSA/relax/models/qwen3_8/qsa_fused.py)。
+实现入口：[Mixed 分发](https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/ops/qsa_mixed_ops/mixed.py)、[几何检查](https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/ops/qsa_mixed_ops/geometry.py)、[cuDNN 适配](https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/ops/qsa_mixed_ops/cudnn.py)、[Triton 选择](https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/qsa_fused.py)。
 
 ## 长上下文 CP 的运行前提
 
