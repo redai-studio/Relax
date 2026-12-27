@@ -109,7 +109,7 @@ export RELAX_QWEN38_QSA_MIXED_LONG_BACKEND=grouped
 | 原生 `id_sparse` Triton | 整数 GQA，`D<=256` 且为 2 的幂；int32 IDs/位置；正 top-k；ratio 能整除 32 且不超过 32 | 连续 CUDA Q/K/V，形状匹配。IDs 必须是互异、可见的完整块，填满 `min(visible,K)` 个槽位，并用 `-1` 填充。该原型没有显式 dtype 白名单；这不等于任意 dtype 的数值验证 |
 | 融合 Triton v1 / v2 / v3 | 共享 `supports`：CUDA、原生 `flex`、单行 selection、非空 R4 bitset、`D` 属于 `{64,128,256}`、整数 GQA | kernel 输入为 THD；非 THD 适配器只接受 batch 1，否则回到 Flex。Plan 携带正反向 128-token tile 和可选全局 `query_ids`。`supports` 没有 dtype 或仅 Blackwell 白名单；编译和数值可移植性需另行验证 |
 | Mixed Flash / Flex / Grouped | R4 原生 IDs，按文档偏移和不完整尾块展开为 token；几何见下文 | CUDA BF16、CP1、冻结 Stage-1 indexer、indexer loss 为 0。Grouped 使用 BF16 乘积和 FP32 K/V atomic 累加；不要把融合确定性反向的结论套用到它 |
-| Mixed Flash / cuDNN | R4 int32 IDs，每个 token 恰好 512 列（2048-token 选择预算）；几何见下文 | CUDA BF16；mixed producer 要求相同。长文档分支导入可选的固定版本软件包；短文档分支仍遵守 NV 适配器几何。见下文运行环境 |
+| Mixed Flash / cuDNN | R4 int32 IDs，每个 token 恰好 512 列（2048-token 选择预算）；几何见下文 | CUDA BF16；mixed producer 要求相同。长文档分支导入可选的固定版本软件包；短文档分支仍遵守 NV 适配器几何。见下文 NV 运行环境 |
 
 [fused v2][v2]/[v3][v3] 复用基础 `supports()` 和 plan。SM103/BF16/D256 的 tile 选择是特化，不是通用 Blackwell 要求。v3 的 **shared-dS 反向优化** 约束更窄：SM103、BF16、D256、R4、没有本地 `query_ids`、正的 Q/K 长度不超过 131072，以及有界 int32 寻址。其 workspace 策略把共享暂存上限设为 24 GiB；不合格输入或暂存不足时保留常规反向。这些约束并不禁止 v3 的全部 CP 用法。参见 [v3][v3] 中的 `_can_share_ds` 及其 `shared_backward.py`。
 
@@ -157,7 +157,7 @@ Selector 入口优先级为 mixed wrapper → 若开启则 fused-selector wrappe
 
 ## 证据与验证边界
 
-下表区分源码基线处的实现、测试覆盖和已记录执行。“Cases”表示测试存在，不表示已经运行。仓库审计中没有找到绑定源码版本/硬件/配置的 GPU 数值报告，也没有完整分布式训练验收记录；这些列保持**未确认**。PR1 的会话级 CPU 结果记录在变更说明中，这里不会把它们提升为 GPU 证据。
+下表区分源码基线处的实现、测试覆盖和已记录执行。“用例”表示测试存在，不表示已经运行。仓库审计中没有找到绑定源码版本/硬件/配置的 GPU 数值报告，也没有完整分布式训练验收记录；这些列保持**未确认**。PR1 的会话级 CPU 结果记录在变更说明中，这里不会把它们提升为 GPU 证据。
 
 | 路线 / 能力（已实现） | CPU 契约覆盖 | GPU 数值 / 通信用例 | 已记录 GPU 执行 / 分布式训练 |
 | --- | --- | --- | --- |
@@ -166,11 +166,11 @@ Selector 入口优先级为 mixed wrapper → 若开启则 fused-selector wrappe
 | 融合 v1/v2/v3 | 开关、tile 配置、v3 workspace 约束 | `test_qsa_fused_attention.py`：输出/梯度、v1/v2 几何、v3 SM103 shared-dS 和回退用例 | 未确认 / 未确认 |
 | Mixed Grouped | `test_qsa_mixed_{routes,threshold,checkpoint,cudnn}.py`：几何、分流、边界/replay | `test_qsa_mixed.py`：packed 布局、12/1、24/2、6/1、3/1 和稀疏预算 | 未确认 / 未确认 |
 | Mixed NV | `test_qsa_mixed_cudnn.py`：几何拒绝、元数据和 mock 执行梯度 | 同名 GPU 文件：SM100/SM103、固定软件包、12/1/D256/BF16、FP32 输出/QKV 梯度参考 | 未确认 / 未确认 |
-| Selector | 动态 kernel 的 CPU interpreter/离线编译和分发用例 | `test_qsa_select_patch.py`；`test_qsa_tp_selector.py` 包含真实双 rank NCCL TP2/CP1 测试 | 未确认 / 未确认 |
+| Selector | 动态 kernel 的 CPU interpreter/离线编译和分发用例 | `test_qsa_select_patch.py`；`tests/gpux2/backends/megatron/test_qsa_tp_selector.py` 包含真实双 rank NCCL TP2/CP1 测试 | 未确认 / 未确认 |
 | CP local-query / replay | replay 和布局契约 | CP query-ID 测试包含**单卡模拟 rank 切片**；这些不能证明多 rank 通信 | 未确认 / 未确认 |
 | Routed QKV / HybridEP | `test_qsa_routed_qkv.py`、`test_qwen38_hybridep.py`：CPU 路由/伴随计算和 mock 传输/preflight | CPU mock 测试不是 NCCL 或物理对端发现的执行记录 | 未确认 / 未确认 |
 
-测试路径位于 [CPU 契约][cpu-tests] 和 [GPU/backend 测试][gpu-tests]。CUDA skip 或缺少软件包导致的 skip 不算通过。后续取证时，请保留源码 commit、镜像/软件包版本、GPU 架构、实际 TP/CP/SP/PP/EP/ETP 布局、后端和选择预算、packed 形状、重算设置、数值/梯度对比以及原始日志。请区分分布式数值测试与完整训练，以及 optimizer/checkpoint 验证。
+测试路径位于 [CPU 契约][cpu-tests] 和 [GPU/backend 测试][gpu-tests]；双卡 TP selector 测试位于 `tests/gpux2/backends/megatron/test_qsa_tp_selector.py`。CUDA skip 或缺少软件包导致的 skip 不算通过。后续取证时，请保留源码 commit、镜像/软件包版本、GPU 架构、实际 TP/CP/SP/PP/EP/ETP 布局、后端和选择预算、packed 形状、重算设置、数值/梯度对比以及原始日志。请区分分布式数值测试与完整训练，以及 optimizer/checkpoint 验证。
 
 所提供的性能图描述的是一块 Blackwell GPU、TP2、本地 12Q/1KV/D256/BF16，并明确把 selector/TP 排除在 core timing 之外。这里无法获得其源码 commit 和原始数值/训练日志。它只能描述那次外部基准。`mixed0` 和 `mixed16k` 不是当前 community-backend 取值；不要根据名称推断其确切设置。`pr7553` 和 `TileLang` 是外部基准标签，不是本 checkout 中已启用的实现；community 校验会拒绝旧的 `pr7553`/`tilelang7060` 取值。Flash 是内部短文档 kernel，不是独立的全局 QSA selector。
 
@@ -207,11 +207,7 @@ Selector 入口优先级为 mixed wrapper → 若开启则 fused-selector wrappe
 [cpu-tests]: https://github.com/redai-studio/Relax/tree/main/tests/cpu/backends/megatron/
 [gpu-tests]: https://github.com/redai-studio/Relax/tree/main/tests/backends/megatron/
 
-可选的 cuDNN QSA 后端替换 Qwen3.8 mixed QSA 的长文档 Grouped attention 分支，短文档仍使用因果 Flash Attention。原有 selector 及其四 token block ID 保持不变。
-
-适配器支持 CUDA BF16、D256、CP1 和冻结的 Stage-1 indexer。本地 attention 头数支持 TP1 的 24Q/2KV 和 TP2 的 12Q/1KV。Packed 输入必须携带 producer 提供的 CPU 文档边界；每篇文档独立处理 token 位置和不完整的因果尾块。
-
-## 运行环境
+## NV 运行环境
 
 使用兼容的 CUDA 13 Blackwell 训练环境，包含 Megatron/Bridge、HybridEP 和 Flash Attention。可选依赖为 [NVIDIA cuDNN Frontend PR1765](https://github.com/NVIDIA/cudnn-frontend/pull/1765)，固定到 commit **627c23f62e860fe2f76d6b38d2efcc2ee84c70cd**，CuTeDSL 使用 **4.8.1**。
 
