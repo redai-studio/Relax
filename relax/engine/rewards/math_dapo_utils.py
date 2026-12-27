@@ -128,7 +128,7 @@ REMOVED_EXPRESSIONS = [
 
 
 _THOUSANDS_NUMBER_RE = re.compile(r"[+-]?[1-9][0-9]{0,2}(?:,[0-9]{3})+(?:\.[0-9]+)?")
-_INTEGER_STRING_RE = re.compile(r"[+-]?[0-9]+(?:\.0+)?")
+_INTEGER_STRING_RE = re.compile(r"[+-]?\d+(?:\.0+)?")
 
 
 def _normalize_integer_string(value: str) -> str | None:
