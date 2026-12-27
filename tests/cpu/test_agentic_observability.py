@@ -1350,7 +1350,18 @@ def test_eval_rollout_records_dataset_and_eval_reward(tmp_path, rollout_module, 
     assert runtime.shutdown.await_count == 2
 
 
-def test_eval_rollout_groups_passrate_by_dataset_sample_count(tmp_path, rollout_module, monkeypatch):
+@pytest.mark.parametrize(
+    "solved, dropped, expected, num_valid_prompts",
+    [
+        # One of the two prompts is solved, by one of its two responses.
+        (0, None, {"pass@1": 0.25, "pass@2": 0.5}, 2),
+        # The solved prompt lost its other response, so only the unsolved prompt counts.
+        (1, 0, {"pass@1": 0.0, "pass@2": 0.0}, 1),
+    ],
+)
+def test_eval_rollout_groups_passrate_by_dataset_prompt(
+    tmp_path, rollout_module, monkeypatch, solved, dropped, expected, num_valid_prompts
+):
     args = _obs_args(
         tmp_path,
         eval_datasets=[SimpleNamespace(name="math", n_samples_per_eval_prompt=2)],
@@ -1373,14 +1384,14 @@ def test_eval_rollout_groups_passrate_by_dataset_sample_count(tmp_path, rollout_
 
     async def scored_groups(**kwargs):
         for sample in samples:
-            sample.reward = float(sample.index == 0)
-        return (SimpleNamespace(samples=samples),)
+            sample.reward = float(sample.index == solved)
+        return tuple(SimpleNamespace(samples=[sample]) for sample in samples if sample.index != dropped)
 
     monkeypatch.setattr(rollout_module, "_eval_groups", scored_groups)
     result = asyncio.run(rollout_module.eval_rollout(args, 7)).data["math"]
 
-    # One of the two prompts is solved, by one of its two responses.
-    assert compute_pass_rate(result["rewards"], group_size=result["group_size"]) == {"pass@1": 0.25, "pass@2": 0.5}
+    assert compute_pass_rate(result["rewards"], group_size=result["group_size"]) == expected
+    assert (result["num_prompts"], result["num_valid_prompts"]) == (2, num_valid_prompts)
 
 
 def test_update_membership_masks_and_optimizer_skip(tmp_path, fake_mpu):

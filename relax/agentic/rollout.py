@@ -1568,6 +1568,21 @@ async def _eval_rollout(
             finally:
                 progress.close()
         completed_samples = [sample for group in scored_groups for sample in group.samples]
+        # A dropped Session leaves its prompt incomplete. Keep complete prompts only, as the
+        # SGLang eval path does, so that pass@k never mixes responses to different prompts.
+        completed_indices = {sample.index for sample in completed_samples}
+        valid_prompts = [
+            group for group in grouped_samples.values() if all(sample.index in completed_indices for sample in group)
+        ]
+        if len(valid_prompts) != len(grouped_samples):
+            logger.warning(
+                "Agentic eval %s: partial evaluation, retaining %d/%d complete prompts",
+                dataset_cfg.name,
+                len(valid_prompts),
+                len(grouped_samples),
+            )
+        valid_indices = {sample.index for group in valid_prompts for sample in group}
+        completed_samples = [sample for sample in completed_samples if sample.index in valid_indices]
         completed_samples.sort(key=lambda sample: sample.index)
         results[dataset_cfg.name] = {
             "rewards": [
@@ -1577,6 +1592,8 @@ async def _eval_rollout(
             "truncated": [sample.status == Sample.Status.TRUNCATED for sample in completed_samples],
             "samples": completed_samples,
             "group_size": eval_group_size,
+            "num_prompts": len(grouped_samples),
+            "num_valid_prompts": len(valid_prompts),
         }
     return RolloutFnEvalOutput(data=results, metrics=eval_metrics)
 
