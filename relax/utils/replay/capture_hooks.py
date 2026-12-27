@@ -25,6 +25,7 @@ def build_config_from_args(args: Any) -> RecomputeConfig:
         eps_clip=float(args.eps_clip),
         eps_clip_high=float(args.eps_clip_high),
         entropy_coef=float(args.entropy_coef),
+        eps_clip_c=getattr(args, "eps_clip_c", None),
     )
 
 

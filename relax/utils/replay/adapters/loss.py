@@ -55,7 +55,9 @@ def replay_loss_policy(bundle: LoadedBundle, ctx: dict[str, Any]) -> StageResult
     loss_masks = [record.loss_mask for record in bundle.index.samples]
 
     ppo_kl = old_log_probs - log_probs
-    pg_loss, clipfrac = compute_policy_loss(ppo_kl, advantages, config.eps_clip, config.eps_clip_high)
+    pg_loss, clipfrac = compute_policy_loss(
+        ppo_kl, advantages, config.eps_clip, config.eps_clip_high, eps_clip_c=config.eps_clip_c
+    )
 
     pg_loss_scalar = _sum_of_sample_mean(pg_loss, bundle.response_lengths, loss_masks)
     clipfrac_scalar = _sum_of_sample_mean(clipfrac, bundle.response_lengths, loss_masks)

@@ -11,7 +11,9 @@ bundle is replayable by the PR A runner.
 from __future__ import annotations
 
 import json
+import math
 import threading
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -278,6 +280,34 @@ def test_capture_loss_only_roundtrip(tmp_path):
 
     assert replay(bundle_path).passed
     assert replay(bundle_path, batch_ids=["mb-0000"]).passed
+
+
+def test_capture_policy_loss_preserves_dual_clip_for_replay(tmp_path):
+    record = make_capture_record("dual-clip")
+    args = SimpleNamespace(**vars(record.config))
+    args.eps_clip_c = 3.0
+    args.entropy_coef = 0.0
+    # One negative advantage, ratio 8. The dual clip reduces 16 to 6.
+    expected = {"loss": 6.0, "pg_loss": 6.0, "pg_clipfrac": 0.0, "ppo_kl": -math.log(8), "entropy_loss": 0.0}
+    loss_only = CaptureRecord(
+        actor_step_id=record.actor_step_id,
+        identity=record.identity,
+        samples=[],
+        config=capture_hooks.build_config_from_args(args),
+        tensors={
+            "old_log_probs": torch.tensor([-math.log(8)]),
+            "log_probs": torch.zeros(1),
+            "entropy": torch.zeros(1),
+            "advantages": torch.tensor([-2.0]),
+        },
+        expected={StageId.LOSS_POLICY.value: expected},
+        bundle_id="dual-clip",
+        stages={StageId.LOSS_POLICY},
+        response_lengths=[1],
+        total_lengths=[2],
+        loss_masks_tensor=torch.ones(1),
+    )
+    assert replay(build_bundle_from_record(loss_only, tmp_path)).passed
 
 
 def test_capture_rollout_roundtrip_parity(tmp_path):

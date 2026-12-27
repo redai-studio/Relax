@@ -51,6 +51,22 @@ def test_ppo_clip_adapters_pass_mains_arguments(estimator):
     assert metrics == {}
 
 
+def test_ppo_clip_applies_dual_clip_only_to_large_negative_advantage_ratios():
+    # The sampled token had probability 0.1. The four ratios are 8, 2, 8 and 0.5.
+    log_probs = torch.tensor([0.8, 0.2, 0.8, 0.05]).log().requires_grad_()
+    loss, _, _ = compute_policy_loss_for(
+        _args("grpo", eps_clip_c=3.0),
+        log_probs=log_probs,
+        ppo_kl=torch.tensor(0.1).log() - log_probs,
+        advantages=torch.tensor([-2.0, -2.0, 2.0, -2.0]),
+    )
+    # Dual clipping caps the first penalty at 3 * 2. The last two ratios
+    # already take the usual upper and lower PPO bounds respectively.
+    torch.testing.assert_close(loss, torch.tensor([6.0, 4.0, -2.6, 1.7]))
+    (grad,) = torch.autograd.grad(loss.sum(), log_probs)
+    torch.testing.assert_close(grad, torch.tensor([0.0, 4.0, 0.0, 0.0]))
+
+
 @pytest.mark.parametrize("taus", [None, (1.3, 1.7)], ids=["defaults", "explicit"])
 def test_sapo_adapter_preserves_defaults_and_explicit_parameters(taus):
     log_probs, ppo_kl, advantages = _tensors()
