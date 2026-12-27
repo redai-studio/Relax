@@ -643,6 +643,8 @@ reward 可能重新执行：同一样本的 Judge 调用须逐个 await，恢复
 
 开启 `--sglang-enable-metrics` 后，查看 `perf/genrm_replicas/{min,mean,max,last}`、`perf/genrm_replicas/target` 和对应的 `perf/rollout_replicas/mean`。采样在生成阶段进行，轮次之间等待 5 秒。`perf_detail/genrm/engine_<i>/` 下的 `rank`、`requests` 和 `inflight/mean` 可用于对比副本负载。槽位编号每步重置，跨步对照请查看 rank。
 
+`perf/genrm_replicas/coverage` 表示各轮发现的副本中，成功取得至少一项有效负载指标的比例。抓取失败会降低该值，即使请求仍能正常完成。弹性逐样本评分使用新连接发送每次打分请求，只有只读的指标抓取会在连接异常后重试一次。支持调度器排队计时的本地 SGLang 引擎会在排队中止时补报实际等待时间。计时缺失时，样本仍计入排队覆盖率的分母。
+
 ## 文件结构
 
 ```

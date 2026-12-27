@@ -102,7 +102,15 @@ def _p95(values: list[float]) -> float:
 
 
 def _queue_time(meta: dict) -> float | None:
-    value = meta.get("queue_time") if isinstance(meta, dict) else None
+    if not isinstance(meta, dict):
+        return None
+    value = meta.get("queue_time")
+    if value is None:
+        reason = meta.get("finish_reason")
+        if isinstance(reason, dict) and reason.get("type") == "abort":
+            micros = reason.get("relax_queue_us")
+            if type(micros) is int and 0 <= micros < 2**63:
+                return micros / 1_000_000
     return (
         value
         if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < float("inf")

@@ -325,7 +325,7 @@ def test_launch_server_process_only_waits_for_ungated_head(monkeypatch, sglang_e
 
     multiprocessing.set_start_method.assert_called_once_with("spawn", force=True)
     multiprocessing.Process.assert_called_once_with(
-        target=module._launch_server_with_patches, args=(server_args, 123, False, gate)
+        target=module._launch_server_with_patches, args=(server_args, 123, False, gate, False)
     )
     process.start.assert_called_once_with()
     if node_rank == 0 and not gated:
@@ -1029,6 +1029,33 @@ def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engi
     else:
         assert effective.admin_api_key and effective.admin_api_key != "genrm-test-key"
     assert engine._admin_request_kwargs == {"headers": {"Authorization": f"Bearer {effective.admin_api_key}"}}
+
+
+def test_genrm_abort_reports_waiting_time_without_counting_generation(monkeypatch, sglang_engine_module):
+    from relax.utils.genrm_metrics import JudgeRequest
+
+    received = []
+
+    class Scheduler:
+        def send_abort_output(self, abort_req, req):
+            received.append(abort_req.finished_reason)
+
+    def run():
+        for forward in (0, 11):
+            stats = SimpleNamespace(wait_queue_entry_time=10, last_forward_entry_time=forward, queue_duration_s=1)
+            abort = SimpleNamespace(finished_reason=None, abort_message="step ended")
+            Scheduler().send_abort_output(abort, SimpleNamespace(time_stats=stats))
+        Scheduler().send_abort_output(SimpleNamespace(finished_reason={"type": "abort", "status_code": 499}), None)
+
+    scheduler = SimpleNamespace(Scheduler=Scheduler, run_scheduler_process=run)
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.scheduler", scheduler)
+    monkeypatch.setattr(sglang_engine_module, "time", SimpleNamespace(perf_counter=lambda: 12))
+    sglang_engine_module._run_scheduler_with_genrm_queue_time()
+    assert received[-1] == {"type": "abort", "status_code": 499}
+    for reason, expected in zip(received, (3, 1, None), strict=True):
+        request = JudgeRequest("http://judge", start=0)
+        request.finish({"meta_info": {"finish_reason": reason, "e2e_latency": 99}})
+        assert request.queue == expected
 
 
 @pytest.fixture

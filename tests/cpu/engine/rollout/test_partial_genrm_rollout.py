@@ -355,3 +355,68 @@ async def test_named_genrm_managers_and_reused_address(monkeypatch):
         assert data[f"{prefix}/rank"] == rank
         assert data[f"{prefix}/requests"] == int(i % 2 == 0)
         assert data[f"{prefix}/inflight/mean"] == 3
+
+
+@pytest.mark.asyncio
+async def test_elastic_judge_does_not_reuse_a_stale_connection():
+    connections = set()
+
+    async def generate(request):
+        if request.transport in connections:
+            request.transport.abort()
+        connections.add(request.transport)
+        return web.json_response({"meta_info": {"finish_reason": {"type": "stop"}}})
+
+    app = web.Application()
+    app.router.add_post("/generate", generate)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    judge = PartialGenRM(
+        Namespace(genrm_elastic=True, reward_max_concurrency=1), SimpleNamespace(abort_event=asyncio.Event())
+    )
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        port = runner.addresses[0][1]
+        manager = judge.managers["judge"] = Mock()
+        manager.admit_genrm_request.remote = AsyncMock(return_value=("127.0.0.1", port, 0))
+        manager.finish_genrm_request.remote = AsyncMock(return_value=False)
+        for _ in range(2):
+            result = await judge._score("judge", {})
+            assert result["meta_info"]["finish_reason"]["type"] == "stop"
+        assert len(connections) == 2
+        assert [c.args[1] for c in manager.finish_genrm_request.remote.await_args_list] == [False, False]
+    finally:
+        await judge.aclose()
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_genrm_scrape_recovers_one_reset_and_includes_the_last_poll():
+    started, release = asyncio.Event(), asyncio.Event()
+    manager = Mock()
+    manager.describe_genrm.remote = AsyncMock(
+        return_value={"current_replicas": 1, "engines": [{"url": "http://judge", "rank": 0}]}
+    )
+    sampler = ReplicaMetrics(Namespace(sglang_router_ip="router", sglang_router_port=80), manager)
+
+    async def respond(request):
+        if request.url.host == "router":
+            return httpx.Response(200, json={"workers": []})
+        if not started.is_set():
+            started.set()
+            raise httpx.ReadError("stale metrics connection")
+        await release.wait()
+        return httpx.Response(200, text="sglang:num_running_reqs 17")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        poll = asyncio.create_task(sampler.poll(client))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            asyncio.get_running_loop().call_soon(release.set)
+            await sampler.finish()
+            data = sampler.metrics()
+            assert data["perf/genrm_replicas/coverage"] == 1
+            assert data["perf_detail/genrm/engine_0/num_running_reqs/mean"] == 17
+        finally:
+            release.set()
+            await poll

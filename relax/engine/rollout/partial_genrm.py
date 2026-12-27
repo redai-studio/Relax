@@ -167,7 +167,13 @@ class PartialGenRM:
         if self._client is None:
             concurrency = self.args.reward_max_concurrency or 64
             self._client = httpx.AsyncClient(
-                limits=httpx.Limits(max_connections=concurrency, keepalive_expiry=GENRM_KEEPALIVE_EXPIRY),
+                # A stale socket can fence an entire replica. Keep the concurrency
+                # limit, but never reuse an idle connection for a leased POST.
+                limits=httpx.Limits(
+                    max_connections=concurrency,
+                    max_keepalive_connections=0 if self._elastic else None,
+                    keepalive_expiry=GENRM_KEEPALIVE_EXPIRY,
+                ),
                 timeout=None,
                 trust_env=False,
                 event_hooks={"request": [trace_genrm_request]},

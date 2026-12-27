@@ -1694,6 +1694,7 @@ async def _generate_rollout_async(
     if step is not None and replicas is not None:
         step.aborted = sum(s.status == Sample.Status.ABORTED for group in aborted_samples for s in group)
         filter_metrics.update(step.metrics(CURRENT_ROLLOUT_BATCH))
+        await replicas.finish()
         filter_metrics.update(replicas.metrics(step.request_counts()))
     filter_metrics.update(genrm_metrics.metrics())
     if teacher_routing_enabled:

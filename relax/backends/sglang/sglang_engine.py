@@ -39,6 +39,7 @@ except ImportError:
 
 from relax.backends.sglang import model_launch_adapters, should_preload_qwen4_ple
 from relax.backends.sglang.genrm_config import genrm_engine_env_vars, genrm_inherits_rollout_config
+from relax.core.node_group_affinity import genrm_elastic_enabled
 from relax.distributed.checkpoint_service.client.engine import create_client
 from relax.distributed.ray.ray_actor import RayActor
 from relax.utils import device as device_utils
@@ -410,6 +411,44 @@ def _patched_run_scheduler_process(*args, **kwargs):
     return run_scheduler_process(*args, **kwargs)
 
 
+def _run_scheduler_with_genrm_queue_time(
+    *args: Any, scheduler_entrypoint: Callable | None = None, **kwargs: Any
+) -> Any:
+    """Preserve scheduler queue time on the out-of-band SGLang abort path."""
+    from sglang.srt.managers.scheduler import Scheduler, run_scheduler_process
+
+    run = scheduler_entrypoint or run_scheduler_process
+    send = getattr(Scheduler, "send_abort_output", None)
+    if send is None:
+        return run(*args, **kwargs)
+
+    def send_with_time(scheduler: Any, abort_req: Any, req: Any) -> None:
+        # SGLang sends AbortReq without the usual scheduler timing payload.
+        # Its finish reason accepts integer fields and reaches the tokenizer intact.
+        stats = getattr(req, "time_stats", None)
+        entered = getattr(stats, "wait_queue_entry_time", 0)
+        queued = getattr(stats, "queue_duration_s", None)
+        last_forward = getattr(stats, "last_forward_entry_time", None)
+        if entered and queued is not None and last_forward is not None and not abort_req.finished_reason:
+            # Previous queue visits are already accumulated. Only an open
+            # visit (including a retraction) still needs its elapsed time.
+            if not last_forward:
+                queued += time.perf_counter() - entered
+            if 0 <= queued < 2**63 / 1_000_000:
+                abort_req.finished_reason = {
+                    "type": "abort",
+                    "message": getattr(abort_req, "abort_message", None) or "Abort in waiting queue",
+                    "relax_queue_us": round(queued * 1_000_000),
+                }
+        send(scheduler, abort_req, req)
+
+    Scheduler.send_abort_output = send_with_time
+    try:
+        return run(*args, **kwargs)
+    finally:
+        Scheduler.send_abort_output = send
+
+
 def _run_scheduler_with_memory_history(*args, scheduler_entrypoint=None, **kwargs):
     """Record allocator memory history around any scheduler entrypoint.
 
@@ -519,6 +558,7 @@ def _launch_server_with_patches(
     parent_pid: int,
     reference_publication: bool = False,
     launch_gate: Semaphore | None = None,
+    genrm_queue_metrics: bool = False,
 ):
     """Launch the server with the capture hooks configured by its engine.
 
@@ -575,6 +615,11 @@ def _launch_server_with_patches(
         }
     elif Envs.RELAX_OPTIMIZE_ROUTING_REPLAY:
         launch_kwargs["run_scheduler_process_func"] = _patched_run_scheduler_process
+    if genrm_queue_metrics:
+        launch_kwargs["run_scheduler_process_func"] = functools.partial(
+            _run_scheduler_with_genrm_queue_time,
+            scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
+        )
     # Memory history is its own layer so it also wraps the reference-scheduler
     # entry above — which replaces run_scheduler_process_func outright and
     # previously skipped recording silently — as well as the plain entry.
@@ -644,6 +689,7 @@ def launch_server_process(
     *,
     reference_publication: bool = False,
     launch_gate: Semaphore | None = None,
+    genrm_queue_metrics: bool = False,
 ) -> multiprocessing.Process:
     multiprocessing.set_start_method("spawn", force=True)
 
@@ -663,7 +709,7 @@ def launch_server_process(
 
     p = multiprocessing.Process(
         target=_launch_server_with_patches,
-        args=(server_args, os.getpid(), reference_publication, launch_gate),
+        args=(server_args, os.getpid(), reference_publication, launch_gate, genrm_queue_metrics),
     )
     p.start()
     if launch_gate is None:
@@ -1186,9 +1232,14 @@ class SGLangEngine(RayActor):
             server_args.disaggregation_bootstrap_port if self.worker_type == "prefill" else None
         )
         self._router_dp_size = server_args.dp_size
-        self.process = launch_server_process(
-            server_args, reference_publication=reference_publication, launch_gate=launch_gate
-        )
+        launch = launch_server_process
+        if (
+            isinstance(self, GenRMEngine)
+            and getattr(self.args, "sglang_enable_metrics", False)
+            and genrm_elastic_enabled(self.args)
+        ):
+            launch = functools.partial(launch, genrm_queue_metrics=True)
+        self.process = launch(server_args, reference_publication=reference_publication, launch_gate=launch_gate)
 
         bootstrap_port = self._router_bootstrap_port
         # Only register to router if skip_router_registration=False

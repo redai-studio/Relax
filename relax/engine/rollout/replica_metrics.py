@@ -18,6 +18,7 @@ from relax.utils.logging_utils import get_logger
 
 logger = get_logger(__name__)
 _GAUGES = ("num_queue_reqs", "num_running_reqs", "token_usage", "gen_throughput")
+_SCRAPE_TIMEOUT = 5.0
 
 
 def _parse_gauges(text: str) -> dict[str, float]:
@@ -42,6 +43,8 @@ class ReplicaMetrics:
         self.reported: Counter[str] = Counter()
         self.polls = 0
         self.stopped = False
+        self._idle = asyncio.Event()
+        self._idle.set()
 
     async def _discover(self, client: httpx.AsyncClient, role: str) -> list[dict]:
         if role == "rollout":
@@ -69,7 +72,11 @@ class ReplicaMetrics:
             self.details[f"{prefix}/elastic"] = int(engine.get("elastic", False))
         if "inflight" in engine:
             self.gauges[f"{prefix}/inflight"].append(engine["inflight"])
-        response = await client.get(f"{url}/metrics")
+        try:
+            response = await client.get(f"{url}/metrics")
+        except httpx.TransportError:
+            # GET is idempotent. Never repeat the inventory/inflight sample.
+            response = await client.get(f"{url}/metrics")
         response.raise_for_status()
         values = await asyncio.to_thread(_parse_gauges, response.text)
         reported = False
@@ -83,21 +90,40 @@ class ReplicaMetrics:
     async def _sample(self, client: httpx.AsyncClient, role: str) -> None:
         engines = await asyncio.wait_for(self._discover(client, role), timeout=2)
         self.counts[role].append(len(engines))
-        await asyncio.gather(
-            *(asyncio.wait_for(self._scrape(client, role, e), timeout=2) for e in engines), return_exceptions=True
+        results = await asyncio.gather(
+            *(asyncio.wait_for(self._scrape(client, role, e), timeout=_SCRAPE_TIMEOUT) for e in engines),
+            return_exceptions=True,
         )
+        for engine, result in zip(engines, results, strict=True):
+            if isinstance(result, Exception):
+                logger.warning(
+                    "Replica scrape failed role=%s rank=%s error=%s", role, engine.get("rank"), type(result).__name__
+                )
 
     async def poll(self, client: httpx.AsyncClient) -> None:
         self.polls += 1
         roles = ("rollout", "genrm")
-        results = await asyncio.gather(*(self._sample(client, role) for role in roles), return_exceptions=True)
+        self._idle.clear()
+        try:
+            results = await asyncio.gather(*(self._sample(client, role) for role in roles), return_exceptions=True)
+        finally:
+            self._idle.set()
         for role, result in zip(roles, results, strict=True):
             if isinstance(result, BaseException) and self.polls == 1:
                 logger.warning("Replica discovery unavailable for %s: %s", role, result)
 
+    async def finish(self) -> None:
+        """Let the last in-flight scrape settle without waiting for the next poll."""
+        self.stopped = True
+        if not self._idle.is_set():
+            try:
+                await asyncio.wait_for(self._idle.wait(), timeout=1)
+            except asyncio.TimeoutError:
+                logger.warning("Replica sampling still in flight at the end of rollout")
+
     async def run(self) -> None:
         try:
-            async with httpx.AsyncClient(timeout=2.0, trust_env=False) as client:
+            async with httpx.AsyncClient(timeout=_SCRAPE_TIMEOUT, trust_env=False) as client:
                 while not self.stopped:
                     await self.poll(client)
                     await asyncio.sleep(5)

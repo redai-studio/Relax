@@ -644,6 +644,8 @@ Compare `perf/genrm_client_wait/p95` (waiting for a reward concurrency slot) wit
 
 Enable `--sglang-enable-metrics` to see `perf/genrm_replicas/{min,mean,max,last}`, `perf/genrm_replicas/target`, and `perf/rollout_replicas/mean`. Sampling runs during generation with a five-second delay between polls. Compare `rank`, `requests`, and `inflight/mean` under `perf_detail/genrm/engine_<i>/` to check load distribution. Slot numbers reset each step, so check ranks when comparing steps.
 
+`perf/genrm_replicas/coverage` is the fraction of discovered replicas across polls that returned at least one valid load metric. Failed scrapes lower this value even when scoring succeeds. Elastic per-sample scoring uses a fresh connection for each judge request. Only the read-only metrics scrape retries once on transport failure. Local SGLang engines with scheduler timing support report the actual wait on a queue abort. Samples with missing timings still count toward the queue coverage denominator.
+
 ## File Structure
 
 ```
