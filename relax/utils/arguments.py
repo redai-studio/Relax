@@ -299,9 +299,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             )
             parser.add_argument(
                 "--polling-mode",
-                action=argparse.BooleanOptionalAction,
-                default=True,
-                help="Poll TransferQueue for batch metadata.",
+                default=None,
+                help=argparse.SUPPRESS,
             )
             parser.add_argument(
                 "--num-iters-per-train-update",
@@ -5250,6 +5249,10 @@ def relax_validate_args(args):
         args.use_routing_replay = True
 
     apply_custom_config_overrides(args)
+    if getattr(args, "polling_mode", None) is not None:
+        logger.warning("--polling-mode is deprecated and will be removed in 0.3.0. Polling is always enabled.")
+    args.polling_mode = True
+
     if args.sft_dp_balance_strategy not in ("kk", "lpt"):
         raise ValueError("--sft-dp-balance-strategy must be kk or lpt")
     if args.sft_dp_balance_strategy == "lpt" and (

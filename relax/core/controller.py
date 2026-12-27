@@ -472,7 +472,7 @@ class Controller:
 
         controller_config = {
             "sampler": sampler,
-            "polling_mode": self.config.polling_mode,
+            "polling_mode": True,
             "required_node_resource": required_node_resource,
         }
         if (owner_timeout := getattr(self.config, "tq_owner_metadata_timeout", None)) is not None:
