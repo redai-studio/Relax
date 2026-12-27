@@ -1743,6 +1743,7 @@ async def eval_rollout_single_dataset(
             apply_chat_template_kwargs=args.apply_chat_template_kwargs,
             use_audio_in_video=args.use_audio_in_video,
             system_prompt=args.system_prompt,
+            custom_prompt_func=load_function(args.custom_prompt_path) if args.custom_prompt_path else None,
         )
     dataset = EVAL_PROMPT_DATASET[cache_key]
     admission = eval_progress.get()
