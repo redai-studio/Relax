@@ -1252,6 +1252,9 @@ async def _generate_rollout_async(
         rollout_id: int, the id of the rollout, used for deterministic data generation
         data_source: the data source to fetch
         data_system_client: the data system client to use for transferring batches
+        genrm_metrics: per-rollout client-side GenRM metrics collector whose aggregated
+            metrics are merged into the rollout output and logged metrics
+        replicas: Optional collector for per-step replica counts and request distribution.
 
     Returns:
         tuple[RolloutFnTrainOutput, list[list[Sample]]]:
