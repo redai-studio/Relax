@@ -28,6 +28,9 @@ def _metrics(st, key, trial, reference):
 
 
 def validate_peer(run, a, weights, k, y, *, forward):
+    if getattr(run.module, "ddp_nvfp4_compute", False):
+        return y
+
     from mok import ops
 
     from . import fi_peer
@@ -41,7 +44,7 @@ def validate_peer(run, a, weights, k, y, *, forward):
     previous = run._wire_mode
     _fence(w)
     run._wire_mode = "bf16"
-    fi_peer.project(run, a, weights, 2560, k, 3 if forward else 4)
+    fi_peer.project(run, a, weights, run.h, k, 3 if forward else 4)
     _fence(w)
     run._wire_mode = previous
     if forward:
@@ -54,6 +57,8 @@ def validate_peer(run, a, weights, k, y, *, forward):
 
 
 def validate_published(run, dy):
+    if getattr(run.module, "ddp_nvfp4_compute", False):
+        return
     st = run.module._x_replay_stats
     if st["update"] not in (1, 5) or "dy_check" in st:
         return

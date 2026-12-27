@@ -16,7 +16,7 @@ def cast(run, source, width, *, values, column, stochastic):
         source not in (0, 1, 2)
         or not column
         or stochastic != (source != 1)
-        or width != (1280 if source == 0 else 2560)
+        or width != (2 * run.f if source == 0 else run.h)
     ):
         raise ValueError("Expected dual-layout dGU, X or dY for this MoK recipe")
     chunk_rows = min(524288, (2147483647 // width // 256) * 256)
@@ -60,7 +60,7 @@ def cast(run, source, width, *, values, column, stochastic):
         options = {}
         if wire:
             cache = stage_scales(run.w, peers, wire, weighted=source == 2)
-            options = {"Cache": cache, "WIRE": wire, "PREPARED": int(source == 2)}
+            options = {"Cache": cache, "WIRE": wire, "PREPARED": int(source == 2), "TOKENS": run.w.num_local_tokens}
         blocks = 8192 if wire else run.comm * 32
         dispatch_peer = run.s.peer_rank
         tile_rows, tile_columns, warps, stages = 16, 512, 4, 1
@@ -91,7 +91,17 @@ def cast(run, source, width, *, values, column, stochastic):
         )
 
     else:
-        _dg_amax[(run.sm * 8,)](values, run.ends, *maximum, BC=256, num_warps=4, num_stages=1)
+        _dg_amax[(run.sm * 8,)](
+            values,
+            run.ends,
+            *maximum,
+            E=run.e,
+            EPAD=triton.next_power_of_2(run.e),
+            WIDTH=width,
+            BC=256,
+            num_warps=4,
+            num_stages=1,
+        )
     if values is None or values.dtype != torch.bfloat16 or not values.is_contiguous():
         raise ValueError("TE MoK cast requires contiguous BF16 storage")
     quantizers = getattr(run.module, "_nvfp4_te_cast_quantizers", None)

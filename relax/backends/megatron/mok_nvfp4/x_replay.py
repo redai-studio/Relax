@@ -85,7 +85,7 @@ def plan(module: Any, w: Any, top: torch.Tensor, *, recompute: bool) -> Any:
     from .runtime import _fence
 
     tape = module._nvfp4_tape()
-    if tape is None or tape.replay != recompute or w.ep_size != 8 or module.num_local_experts != 64:
+    if tape is None or tape.replay != recompute or w.ep_size != 8:
         raise RuntimeError("NVFP4 X replay needs the native one-layer checkpoint tape on EP8")
     update = module._nvfp4_update
     key = (_key(module), id(w), w.ep_rank, w.group_name, update)
@@ -110,7 +110,7 @@ def plan(module: Any, w: Any, top: torch.Tensor, *, recompute: bool) -> Any:
             for t in (s.peer_rank, s.peer_token_idx, s.num_tokens, s.tokens_per_expert, s.top_experts)
         )
         if update == 1:
-            _save(st, "routes", _dedup(top, w, 64))
+            _save(st, "routes", _dedup(top, w, module.num_local_experts))
         return Frame(key, s, _versions(s), torch.cuda.current_stream(top.device).record_event())
 
     frame = tape.get(("mok_nvfp4_x_plan", id(module)), record)
@@ -194,6 +194,10 @@ def _check_bytes(Old, New, Ends, Flags, E: tl.constexpr, WIDTH: tl.constexpr, BL
 
 
 def quantize_x(run: Any, raw: torch.Tensor) -> Any:
+    if getattr(run.module, "ddp_nvfp4_compute", False):
+        # DDP publishes the recompute input with a fresh schedule and has no owner replay tape.
+        run._wire_x = 128
+        return run.cast(1, run.h, column=True)
     st = run.module._x_replay_stats
     test = st["update"] == 1 and st["planes"] == 0
     ref = None

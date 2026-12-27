@@ -188,8 +188,8 @@ def prepare(workspace, x: torch.Tensor, top: torch.Tensor, process_group, local_
     ):
         raise ValueError("Source maximum must reduce over the workspace EP group")
     slots, width = top.numel(), x.shape[1]
-    if slots % 128 or width % 128:
-        raise ValueError("Source FP4 scratch requires 128-aligned slots and width")
+    if slots % 128 or x.shape[0] % 4 or width % 512:
+        raise ValueError("Source FP4 scratch requires 128-aligned slots and complete 4-by-512 tiles")
     scratch = workspace.d_x_routed_buffer.view(torch.uint8).flatten()
     payload, scales = slots * width // 2, slots * width // 16
     if payload + scales > scratch.numel():

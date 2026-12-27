@@ -1,0 +1,2 @@
+qwen4_nvfp4_mok: true
+custom_megatron_before_train_step_hook_path: relax.models.qwen3_8.mok.ddp.before_step

@@ -78,11 +78,11 @@ def stage_scales(workspace, peers, wire: int, *, weighted: bool):
     """Read all eight contiguous scale arrays once into the unused tail of the
     local FP8 wire."""
     buf = workspace.d_y_buffer if weighted else workspace.x_buffer
-    n = workspace.num_local_tokens
-    if workspace.ep_size != 8 or n != 65536 or wire != (256 if weighted else 128):
+    n, h = workspace.num_local_tokens, workspace.hidden_size
+    if workspace.ep_size != 8 or wire != (256 if weighted else 128) or h % wire or n * h % (wire * 2048):
         raise ValueError("Expected the EP8 FP8 transport geometry")
-    offset = n * (2560 // 2)
-    count = n * (2560 // wire)
+    offset = n * (h // 2)
+    count = n * (h // wire)
     # The published wire uses offset BF16 words for the FP8 payload, then count for scales.
     cache = buf.view(-1)[offset + count : offset + 9 * count]
     if cache.numel() != 8 * count:
@@ -103,6 +103,7 @@ def _dy_amax(
     Rmax,
     Cmax,
     Cache,
+    TOKENS: tl.constexpr,
     E: tl.constexpr,
     EPAD: tl.constexpr,
     TOP: tl.constexpr,
@@ -129,14 +130,12 @@ def _dy_amax(
         rr = tl.arange(0, BR)
         rows = tile * BR + rr
         cols = feature * BC + tl.arange(0, BC)
-        tl.static_assert(
-            ((PREPARED == 1 and WEIGHTED) or not WEIGHTED) and WIDTH == 2560 and TOP == 10 and BC % WIRE == 0
-        )
+        tl.static_assert((PREPARED == 1 or not WEIGHTED) and WIDTH % BC == 0 and BC % WIRE == 0)
         peer = tl.load(Peers + rows)
         token = tl.maximum(tl.load(Slots + rows), 0) // TOP
         base = tl.load(Srcs + tl.maximum(peer, 0))
         raw = tl.multiple_of(base.to(tl.pointer_type(tl.uint8)), 16)
-        scales = Cache + tl.maximum(peer, 0) * (65536 * (WIDTH // WIRE))
+        scales = Cache + tl.maximum(peer, 0) * (TOKENS * (WIDTH // WIRE))
         fp = tl.load(raw[:, None] + token[:, None] * WIDTH + cols[None, :], peer[:, None] >= 0, 0)
         groups = feature * (BC // WIRE) + tl.arange(0, BC // WIRE)
         s = tl.load(
@@ -184,21 +183,22 @@ def publish(w, dy, group):
     import torch
 
     buf = w.d_y_buffer
-    n = w.num_local_tokens
+    n, h = w.num_local_tokens, w.hidden_size
     if (
-        n != 65536
-        or tuple(dy.shape) != (n, 2560)
+        tuple(dy.shape) != (n, h)
+        or h % 512
+        or n * h % 4096
         or dy.stride(1) != 1
-        or dy.stride(0) > 16384
+        or (n - 1) * dy.stride(0) + h > 2**31
         or dy.dtype != torch.bfloat16
         or not buf.is_contiguous()
         or buf.dtype != dy.dtype
-        or buf.numel() != n * 2560
+        or buf.numel() != n * h
         or group != 256
     ):
         raise RuntimeError("Unsupported NVFP4 dY transport geometry")
     _encode_dy[(4096,)](
-        dy, buf.view(torch.uint8), buf, dy.stride(0), N=n, H=2560, G=group, NR=4096 // group, num_warps=4, num_stages=1
+        dy, buf.view(torch.uint8), buf, dy.stride(0), N=n, H=h, G=group, NR=4096 // group, num_warps=4, num_stages=1
     )
 
 
@@ -228,7 +228,9 @@ def publish_x(w, x, mode, *, local=False):
     wire = w.x_buffer
     raw = w.d_y_buffer
     if (
-        x.shape != (65536, 2560)
+        x.shape != (w.num_local_tokens, w.hidden_size)
+        or w.hidden_size % 512
+        or x.numel() % 4096
         or x.dtype != torch.bfloat16
         or not x.is_contiguous()
         or wire.numel() != x.numel()
@@ -246,8 +248,8 @@ def publish_x(w, x, mode, *, local=False):
         wire.view(torch.uint8),
         wire,
         wire,
-        N=65536,
-        H=2560,
+        N=w.num_local_tokens,
+        H=w.hidden_size,
         G=group,
         NR=4096 // group,
         LOCAL=local,
@@ -257,14 +259,15 @@ def publish_x(w, x, mode, *, local=False):
 
 
 @triton.jit
-def _dg_amax(X, Ends, Rmax, Cmax, BC: tl.constexpr):
-    count = tl.load(Ends + 63)
-    for job in range(tl.program_id(0), count // 16 * (1280 // BC), tl.num_programs(0)):
-        start = job // (1280 // BC) * 16
+def _dg_amax(X, Ends, Rmax, Cmax, E: tl.constexpr, EPAD: tl.constexpr, WIDTH: tl.constexpr, BC: tl.constexpr):
+    tl.static_assert(WIDTH % BC == 0)
+    count = tl.load(Ends + E - 1)
+    for job in range(tl.program_id(0), count // 16 * (WIDTH // BC), tl.num_programs(0)):
+        start = job // (WIDTH // BC) * 16
         row = tl.arange(0, 16)
-        col = (job % (1280 // BC)) * BC + tl.arange(0, BC)
-        x = tl.load(X + (start + row)[:, None].to(tl.int64) * 1280 + col[None, :]).to(tl.float32)
-        expert = _expert(Ends, start, 64, 64)
+        col = (job % (WIDTH // BC)) * BC + tl.arange(0, BC)
+        x = tl.load(X + (start + row)[:, None].to(tl.int64) * WIDTH + col[None, :]).to(tl.float32)
+        expert = _expert(Ends, start, E, EPAD)
         tl.atomic_max(Rmax + expert, tl.max(tl.abs(x)), sem="relaxed")
         signs = tl.where(((0xD7E8 >> row) & 1)[:, None] != 0, -x, x)
         peak = (tl.max(_max_h16(tl.trans(signs), BC), 0) * 0.25).to(tl.bfloat16).to(tl.float32)

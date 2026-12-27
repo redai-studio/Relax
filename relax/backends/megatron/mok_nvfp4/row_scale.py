@@ -46,9 +46,9 @@ def _peer_row_scale(
 
 
 def factors(run, sf, alpha, experts, tiles, peer, slot, dst, k, br):
-    assert k in (640, 1280) and br in (16, 32, 64, 128) and run.cap == 2621440
+    assert k in (run.f, 2 * run.f) and br in (16, 32, 64, 128) and run.cap % 256 == 0
     assert sf.numel() == run.cap * (k // 16) and sf.is_contiguous()
-    assert run.w.num_local_tokens == 65536 and run.w.topk == 10 and run.e == 64
+    assert run.w.hidden_size == run.h and run.h % 512 == 0
     factor = torch.empty(run.cap, device=run.device, dtype=torch.float32)
     _peer_row_scale[(run.sm * 8,)](
         sf.view(torch.uint8),
@@ -62,8 +62,8 @@ def factors(run, sf, alpha, experts, tiles, peer, slot, dst, k, br):
         KB=k // 16,
         BR=br,
         BC=triton.next_power_of_2(k // 16),
-        NUM_SLOTS=655360,
-        H=2560,
+        NUM_SLOTS=run.w.num_local_tokens * run.w.topk,
+        H=run.h,
         num_warps=4,
         num_stages=1,
     )
@@ -82,7 +82,7 @@ def _combine_row_gain(
     for k in tl.static_range(TOP):
         row = t * TOP + k
         valid = tl.load(Top + row) >= 0
-        raw = tl.load(Data + row * H + col, valid, 0)
+        raw = tl.load(Data + row.to(tl.int64) * H + col, valid, 0)
         s = tl.load(Inv + row, valid, 0.0)
         # Count E4M3 magnitudes 126 and 127 in four byte lanes at once.
         # Clearing sign and bit 0 before adding 2 prevents carries between lanes.
@@ -112,22 +112,25 @@ def _combine_row_gain(
 
 def combine_row(w, top, *, weighted, tile=512, counters):
     src = w.combine_buffer if weighted else w.d_x_routed_buffer
-    assert src.is_contiguous() and src.dtype == torch.bfloat16 and src.numel() == 655360 * 2560
-    assert tuple(top.shape) == (65536, 10) and tile in (256, 512)
-    scale = src.view(torch.float32).reshape(-1)[655360 * 640 :][:655360]
-    out = torch.empty((65536, 2560), device=src.device, dtype=src.dtype)
+    n, h, topk = w.num_local_tokens, w.hidden_size, w.topk
+    slots = n * topk
+    assert src.is_contiguous() and src.dtype == torch.bfloat16 and src.numel() == slots * h
+    assert tuple(top.shape) == (n, topk) and tile in (256, 512) and h % tile == 0
+    # Peer writes place one FP32 scale per slot after the contiguous FP8 payload.
+    scale = src.view(torch.float32).reshape(-1)[slots * h // 4 :][:slots]
+    out = torch.empty((n, h), device=src.device, dtype=src.dtype)
     key = "fc2_extreme" if weighted else "dx_extreme"
     if key not in counters:
         counters[key] = torch.zeros(1, device=src.device, dtype=torch.int64)
-    _combine_row_gain[(65536 * (2560 // tile),)](
+    _combine_row_gain[(n * (h // tile),)](
         src.view(torch.uint8),
         scale,
         top,
         w.router_weight_buffer,
         out,
         counters[key],
-        H=2560,
-        TOP=10,
+        H=h,
+        TOP=topk,
         B=tile,
         WEIGHTED=weighted,
         num_warps=1,

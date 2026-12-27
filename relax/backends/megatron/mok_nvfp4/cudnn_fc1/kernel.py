@@ -149,7 +149,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         use_tmem_post_rht_amax: bool = False,
         write_gu: bool = True,
     ):
-        # Isolated FC1 probe: canonical G640/U640, row amax only.
+        # Canonical gate and up layout with row amax only.
         if act_func != "swiglu" or enable_bias or use_tmem_post_rht_amax:
             raise ValueError("FC1 prototype only supports SwiGLU without bias or TMEM RHT")
         mma_tile_m = mma_tiler_mn[0]

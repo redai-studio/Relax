@@ -88,8 +88,8 @@ def launch(
 
     if torch.cuda.get_device_capability(run.device) != (10, 3):
         raise ValueError("Peer GEMM requires SM103")
-    if n != 2560 or k not in (640, 1280) or run.cap % 256:
-        raise ValueError("Peer GEMM supports the two Qwen3.8 routed projection shapes only")
+    if (n, k) not in ((2560, 640), (2560, 1280), (2048, 512), (2048, 1024)) or run.cap % 256:
+        raise ValueError("Peer GEMM requires a supported routed projection shape and 256-aligned capacity")
     if peer_rank.dtype != torch.int32 or peer_slot.dtype != torch.int32 or peer_ptrs.dtype != torch.int64:
         raise ValueError("MoK peer metadata must be int32 ranks/slots and int64 pointers")
     if any(t.device != run.device or t.shape != (run.cap,) or not t.is_contiguous() for t in (peer_rank, peer_slot)):

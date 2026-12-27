@@ -38,9 +38,16 @@ def weight_view(parameters, *, column: bool) -> Weights:
     return Weights(tuple(converted), addresses)
 
 
-def _fsdp_main_grad_tables(module):
+def _main_grad_tables(module):
     """Resolve this backward's full communication views; never retain them
     across RS."""
+    if getattr(module, "ddp_nvfp4_compute", False):
+        from megatron.core.transformer.moe.megakernel.parameter_bridge import main_grad_buffer
+
+        return tuple(
+            tuple(main_grad_buffer(p) for p in params)
+            for params in (module.routed_fc1_parameters, module.routed_fc2_parameters)
+        )
     params = module.autograd_routed_parameters
     if not all(getattr(p, "__fsdp_param__", False) for p in params):
         raise RuntimeError("MoK NVFP4 backward must follow the native FSDP backward all-gather")
@@ -62,7 +69,10 @@ def _fsdp_main_grad_tables(module):
 
 
 def _weights(module):
-    if not module.fsdp_nvfp4_compute:
+    ddp = getattr(module, "ddp_nvfp4_compute", False)
+    if ddp and module._routed_weight_view_cache is not None:
+        return module._routed_weight_view_cache
+    if not ddp and not module.fsdp_nvfp4_compute:
         raise RuntimeError("Expected MFSDP expert shard ownership")
     from transformer_engine.pytorch.tensor.nvfp4_tensor import NVFP4Quantizer
 
@@ -78,7 +88,7 @@ def _weights(module):
         return module._routed_weight_view_cache
     if cache_enabled:
         raise RuntimeError("Missing owner cache during training")
-    # Evaluation materializes native BF16 parameters at the reader boundary.
+    # DDP already owns the full BF16 matrices. MFSDP materializes them for evaluation.
     q = NVFP4Quantizer(
         rowwise=True, columnwise=True, with_2d_quantization=True, with_rht=False, stochastic_rounding=False
     )
@@ -90,6 +100,8 @@ def _weights(module):
             raise RuntimeError("NVFP4 compute requires freshly gathered contiguous BF16 weights")
         quantized = tuple(q(p.detach()) for p in params)
         result.extend(weight_view(quantized, column=axis) for axis in (False, True))
+    if ddp and module.training:
+        module._routed_weight_view_cache = tuple(result)
     return tuple(result)
 
 
@@ -161,7 +173,7 @@ class _Routed:
         """Build FC2 rows and, during recomputation, H16 columns for its weight
         gradient."""
         if (
-            self.f != 640
+            self.f not in (512, 640)
             or values.shape != (self.cap, self.f)
             or values.dtype != torch.bfloat16
             or not values.is_contiguous()
@@ -243,8 +255,8 @@ class _Routed:
     def accum(self, a, b, m, n, table, dtype=torch.bfloat16):
         from .te_gemm import accum
 
-        if dtype != torch.bfloat16:
-            raise RuntimeError("MoK gradient accumulation requires native BF16 MFSDP views")
+        if dtype not in (torch.bfloat16, torch.float32):
+            raise RuntimeError("MoK gradient accumulation requires BF16 or FP32 views")
         if self.checks is not None:
             self.checks.calls["fc1_wgrad" if m == 2 * self.f else "fc2_wgrad"] += 1
         return accum(self, a, b, m, n, table)
@@ -258,7 +270,9 @@ class RoutedNVFP4(torch.autograd.Function):
         from transformer_engine.pytorch.distributed import in_fp8_activation_recompute_phase
 
         ep_group = _live_ep_group(module.ep_group)
-        recompute = in_fp8_activation_recompute_phase()
+        ddp = getattr(module, "ddp_nvfp4_compute", False)
+        # In DDP, module precision is local and TE has no global checkpoint context.
+        recompute = params[0] if ddp else in_fp8_activation_recompute_phase()
         w = functional.get_workspace(
             module.mok_config,
             ep_group,
@@ -268,7 +282,7 @@ class RoutedNVFP4(torch.autograd.Function):
             topk=top.shape[1],
         )
         x_plan = module.training and getattr(module, "_fsdp_nvfp4_cache_enabled", False)
-        if x_plan:
+        if x_plan or ddp:
             from .x_replay import plan, quantize_x
 
         if not recompute:
@@ -291,12 +305,15 @@ class RoutedNVFP4(torch.autograd.Function):
                     _metrics(info, "x_check", w.x_buffer, x)
             else:
                 s = functional.build_schedule(w, module.mok_config, top, num_local_experts=module.num_local_experts)
-        elif x_plan:
+        elif x_plan or ddp:
             from .dy_dispatch import publish_x
 
             publish_x(w, x, 128)
             w.router_weight_buffer.copy_(prob)
-            s = plan(module, w, top, recompute=True)
+            if x_plan:
+                s = plan(module, w, top, recompute=True)
+            else:
+                s = functional.build_schedule(w, module.mok_config, top, num_local_experts=module.num_local_experts)
         else:
             raise RuntimeError("Recomputation without a training cache")
         run = _Routed(module, w, s, backward=False)
@@ -350,7 +367,7 @@ class RoutedNVFP4(torch.autograd.Function):
         qdy = run.cast(2, run.h, column=True, stochastic=True)
         dh = run.project(qdy.row, run.w2t, run.f, run.h)
 
-        tables = _fsdp_main_grad_tables(module)
+        tables = _main_grad_tables(module)
         run.accum(qdy.col, hcol, run.h, run.f, tables[1], tables[1][0].dtype)
         module._x_replay_stats["used_column"] += 1
         del qdy, hcol
@@ -408,4 +425,7 @@ class RoutedNVFP4(torch.autograd.Function):
 
         dx = validate_peer(run, qdg.row, run.w1t, 2 * run.f, dx, forward=False)
         dp = w.d_router_weight_buffer.masked_fill(s.top_experts < 0, 0.0)
-        return None, dx, dp, None, *module.finish_routed_weight_gradients()
+        inputs = (None, dx, dp, None)
+        if getattr(module, "ddp_nvfp4_compute", False):
+            inputs += (None,)  # caller's grad mode
+        return *inputs, *module.finish_routed_weight_gradients()

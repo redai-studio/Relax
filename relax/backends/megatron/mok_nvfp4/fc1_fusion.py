@@ -12,23 +12,24 @@ import torch
 from .fc1_metadata import prepare_fc1_metadata
 
 
-# All 32 ranks of the frozen update-1 audit report this capacity. It is four
-# times the balanced active row estimate, not a CPU-read routing count.
+# Four times the balanced route count, independent of the device-side schedule.
 MAX_AUDITED_CAPACITY = 2_621_440
+_CAPACITY_LIMITS = {(2560, 640, 64): MAX_AUDITED_CAPACITY, (2048, 512, 32): 4 * 131_072 * 8}
 
 
 def eligibility_reason(run: Any) -> str | None:
-    if not getattr(run.module, "fsdp_nvfp4_compute", False):
-        return "requires_mfsdp_te_all"
-    if (run.h, run.f, run.e) != (2560, 640, 64):
+    if not (getattr(run.module, "fsdp_nvfp4_compute", False) or getattr(run.module, "ddp_nvfp4_compute", False)):
+        return "requires_nvfp4_compute"
+    capacity_limit = _CAPACITY_LIMITS.get((run.h, run.f, run.e))
+    if capacity_limit is None:
         return "unsupported_h_f_e"
-    if run.cap <= 0 or run.cap % 256 or run.cap > MAX_AUDITED_CAPACITY:
+    if run.cap <= 0 or run.cap % 256 or run.cap > capacity_limit:
         return "capacity_outside_offline_audited_bound"
     # Ends and scheduler row coordinates are int32; linear tensor byte extents
     # are int64/TMA descriptors. Do not reject real cap merely for cap*H > 2^31.
     if run.cap >= 2**31 or run.cap * max(run.h, 2 * run.f) * 2 >= 2**63:
         return "coordinate_or_byte_extent_overflow"
-    if run.ends.dtype != torch.int32 or run.ends.shape != (64,) or not run.ends.is_contiguous():
+    if run.ends.dtype != torch.int32 or run.ends.shape != (run.e,) or not run.ends.is_contiguous():
         return "unsupported_device_offsets"
     props = torch.cuda.get_device_properties(run.device)
     if (props.major, props.minor) != (10, 3):
@@ -59,9 +60,9 @@ def _operand_reason(run: Any, activation: tuple[torch.Tensor, ...]) -> str | Non
         return "unsupported_weight_count"
     for value in run.w1.operands:
         if (
-            value.packed.shape != (1280, 1280)
+            value.packed.shape != (2 * run.f, run.h // 2)
             or value.packed.dtype != torch.uint8
-            or value.block_scales.numel() != 1280 * 160
+            or value.block_scales.numel() != 2 * run.f * (run.h // 16)
             or value.block_scales.dtype != torch.uint8
             or value.amax.numel() != 1
             or value.amax.dtype != torch.float32
@@ -102,11 +103,13 @@ def _weight_address_table(weights: Any, device: torch.device) -> torch.Tensor:
 
 
 @lru_cache(maxsize=8)
-def _compiled(capacity: int, clusters: int, write_gu: bool = True) -> tuple[Any, Any]:
+def _compiled(capacity: int, clusters: int, h: int, f: int, experts: int, write_gu: bool = True) -> tuple[Any, Any]:
     # Cache executable/host descriptors only, never tensors or BF16 gather views.
     from .cudnn_fc1.fc1_adapter import compile_adapter
 
-    return compile_adapter(capacity, 64, clusters, options="--gpu-arch sm_103a --enable-tvm-ffi", write_gu=write_gu)
+    return compile_adapter(
+        capacity, experts, clusters, h=h, f=f, options="--gpu-arch sm_103a --enable-tvm-ffi", write_gu=write_gu
+    )
 
 
 def project(
@@ -122,7 +125,7 @@ def project(
     sf_ptrs = torch.empty_like(b_ptrs)
     alpha = torch.empty(run.e, dtype=torch.float32, device=run.device)
     prepare_fc1_metadata[(1,)](table, activation[2], b_ptrs, sf_ptrs, alpha, E=run.e, num_warps=4, num_stages=1)
-    kernel, fused = _compiled(run.cap, max(run.sm // 2, 1), write_gu=recompute)
+    kernel, fused = _compiled(run.cap, max(run.sm // 2, 1), run.h, run.f, run.e, write_gu=recompute)
     workspace = torch.empty(max(kernel.get_workspace_bytes(), 16), dtype=torch.uint8, device=run.device)
     gu = torch.empty((run.cap, 2 * run.f), dtype=torch.bfloat16, device=run.device) if recompute else None
     hidden = torch.empty((run.cap, run.f), dtype=torch.bfloat16, device=run.device)
