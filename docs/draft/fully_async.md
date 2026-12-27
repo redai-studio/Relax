@@ -717,7 +717,6 @@ ______________________________________________________________________
 | `--num-data-storage-units`     | `1`     | TransferQueue SimpleStorageUnit 的数量（并行度）                            |
 | `--num-iters-per-train-update` | `1`     | 每个 global batch 拆分为多少次训练迭代                                      |
 | `--checkpoint-engine-backend`  | `nccl`  | DCS 通信后端（`nccl` 或 `gloo`）                                            |
-| `--polling-mode`               | `true`  | TransferQueue Controller 使用轮询模式获取元数据                             |
 | `--ref-update-interval`        | `None`  | Reference 模型的更新周期（None=不更新）                                     |
 | `--resource`                   | -       | JSON 格式的各角色资源分配，如 `'{"actor": [1, 2], "rollout": [1, 4], ...}'` |
 | `--ref-actor-config`           | -       | ActorFwd/Reference 的并行配置覆盖                                           |
