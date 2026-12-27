@@ -73,8 +73,9 @@ class ReplicaMetrics:
         if "inflight" in engine:
             self.gauges[f"{prefix}/inflight"].append(engine["inflight"])
         try:
-            response = await client.get(f"{url}/metrics")
-        except httpx.TransportError:
+            # Cap the full first GET at 3s, reserving 2s for a retry within the 5s scrape.
+            response = await asyncio.wait_for(client.get(f"{url}/metrics"), timeout=0.6 * _SCRAPE_TIMEOUT)
+        except (httpx.TransportError, asyncio.TimeoutError):
             # GET is idempotent. Never repeat the inventory/inflight sample.
             response = await client.get(f"{url}/metrics")
         response.raise_for_status()

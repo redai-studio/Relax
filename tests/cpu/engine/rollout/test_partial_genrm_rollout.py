@@ -13,7 +13,7 @@ import pytest
 from aiohttp import web
 
 from relax.engine.rewards import RewardExecutor
-from relax.engine.rollout import partial_genrm, sglang_rollout
+from relax.engine.rollout import partial_genrm, replica_metrics, sglang_rollout
 from relax.engine.rollout.partial_genrm import PartialGenRM
 from relax.engine.rollout.replica_metrics import ReplicaMetrics
 from relax.utils import genrm_metrics, http_utils
@@ -391,11 +391,15 @@ async def test_elastic_judge_does_not_reuse_a_stale_connection():
 
 
 @pytest.mark.asyncio
-async def test_genrm_scrape_recovers_one_reset_and_includes_the_last_poll():
+@pytest.mark.parametrize("failure", ["reset", "stall"])
+async def test_genrm_scrape_retries_once_and_includes_the_last_poll(monkeypatch, failure):
+    # Import the Prometheus parser before applying the short network deadline.
+    await asyncio.to_thread(replica_metrics._parse_gauges, "")
+    monkeypatch.setattr(replica_metrics, "_SCRAPE_TIMEOUT", 0.5)
     started, release = asyncio.Event(), asyncio.Event()
     manager = Mock()
     manager.describe_genrm.remote = AsyncMock(
-        return_value={"current_replicas": 1, "engines": [{"url": "http://judge", "rank": 0}]}
+        return_value={"current_replicas": 1, "engines": [{"url": "http://judge", "rank": 0, "inflight": 4}]}
     )
     sampler = ReplicaMetrics(Namespace(sglang_router_ip="router", sglang_router_port=80), manager)
 
@@ -404,6 +408,8 @@ async def test_genrm_scrape_recovers_one_reset_and_includes_the_last_poll():
             return httpx.Response(200, json={"workers": []})
         if not started.is_set():
             started.set()
+            if failure == "stall":
+                await asyncio.Event().wait()
             raise httpx.ReadError("stale metrics connection")
         await release.wait()
         return httpx.Response(200, text="sglang:num_running_reqs 17")
@@ -417,6 +423,7 @@ async def test_genrm_scrape_recovers_one_reset_and_includes_the_last_poll():
             data = sampler.metrics()
             assert data["perf/genrm_replicas/coverage"] == 1
             assert data["perf_detail/genrm/engine_0/num_running_reqs/mean"] == 17
+            assert sampler.gauges["perf_detail/genrm/engine_0/inflight"] == [4]
         finally:
             release.set()
             await poll
