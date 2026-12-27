@@ -14,6 +14,8 @@ from relax.utils.types import Sample
 
 def validate_sampling_replay_args(args: Namespace) -> None:
     if not getattr(args, "use_rollout_sampling_replay", False):
+        if getattr(args, "sampling_replay_compact_logprobs", False):
+            raise ValueError("--sampling-replay-compact-logprobs requires --use-rollout-sampling-replay")
         return
     if args.train_backend != "megatron" or args.loss_type != "policy_loss":
         raise ValueError("sampling replay requires Megatron policy_loss")

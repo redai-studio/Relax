@@ -633,6 +633,10 @@ def test_sampling_replay_debug_validates_training_without_a_sampler(dump_path, t
     )
     validate_sampling_replay_args(args)
     for override, error in (
+        (
+            {"use_rollout_sampling_replay": False, "sampling_replay_compact_logprobs": True},
+            "requires --use-rollout-sampling-replay",
+        ),
         ({"rollout_temperature": 0.0}, "rollout_temperature"),
         ({"advantage_estimator": "score_centering"}, "Score Centering or OPD"),
         ({"use_opd": True}, "Score Centering or OPD"),

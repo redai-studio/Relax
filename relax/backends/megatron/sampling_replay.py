@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import torch
+import torch.distributed as dist
 
 from .cp_utils import slice_log_prob_with_cp
 
@@ -42,6 +43,51 @@ def sampling_replay_response_indices(
         dynamic_cp_size=cp_size,
         dynamic_cp_rank=cp_rank,
     )
+
+
+def compact_sampling_replay_log_probs(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    ids: torch.Tensor,
+    offsets: torch.Tensor,
+    response_indices: torch.Tensor,
+    *,
+    vocab_start: int,
+    vocab_size: int,
+    tp_group: dist.ProcessGroup | None,
+) -> torch.Tensor | None:
+    """Score replay candidates, returning None for empty shards or wide supports."""
+    lengths = offsets[response_indices + 1] - offsets[response_indices]
+    width = int(lengths.max()) if lengths.numel() else 0
+    # Prefer the dense mask if even the int64 gather indices would cost more.
+    if not width or width * torch.long.itemsize >= logits.size(1):
+        return None
+    if (ids >= vocab_size).any():
+        raise ValueError("rollout sampling support contains an ID outside the actor vocabulary")
+
+    slots = torch.arange(width, device="cpu")
+    positions = offsets[response_indices, None] + slots
+    candidates = ids[positions.clamp_max(ids.numel() - 1)].masked_fill_(slots >= lengths[:, None], -1)
+    candidates = candidates.to(logits.device, dtype=torch.long, non_blocking=True)
+    # Debug dumps can contain duplicates. Match the set semantics of the dense mask.
+    candidates = candidates.sort(dim=1).values
+    candidates[:, :-1].masked_fill_(candidates[:, :-1] == candidates[:, 1:], -1)
+    matches = candidates == targets[:, None]
+    torch._assert_async(
+        ((targets >= 0) & matches.any(dim=1)).all(),
+        "sampled token is absent from rollout sampling support",
+    )
+    local = candidates - vocab_start
+    owned = (local >= 0) & (local < logits.size(1))
+    # Advanced indexing saves only indices for backward, unlike gather which retains FP32 logits.
+    rows = torch.arange(logits.size(0), device=logits.device)[:, None]
+    scores = logits[rows, local.clamp(0, logits.size(1) - 1)].masked_fill_(~owned, 0)
+    if tp_group is not None and tp_group.size() > 1:
+        # Each score has one owner. The replicated loss already supplies its local gradient.
+        with torch.no_grad():
+            dist.all_reduce(scores, op=dist.ReduceOp.SUM, group=tp_group)
+    log_probs = scores.masked_fill_(candidates < 0, -torch.inf).log_softmax(dim=1)
+    return log_probs.masked_fill(~matches, 0).sum(dim=1, keepdim=True)
 
 
 def sampling_replay_keep_mask(

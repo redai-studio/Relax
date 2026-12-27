@@ -69,7 +69,11 @@ from .cp_utils import (
     needs_unsplit_forward,
     slice_log_prob_with_cp,
 )
-from .sampling_replay import sampling_replay_keep_mask, sampling_replay_response_indices
+from .sampling_replay import (
+    compact_sampling_replay_log_probs,
+    sampling_replay_keep_mask,
+    sampling_replay_response_indices,
+)
 from .score_centering import (
     align_score_centering_candidate_ids,
     build_score_centering_context,
@@ -773,8 +777,12 @@ def get_log_probs_and_entropy(
             res["topk_token_ids"] = []
         if gather_topk_token_ids is not None:
             res["topk_log_probs"] = []
+        compact_replay = (
+            use_rollout_sampling_replay and args.sampling_replay_compact_logprobs and not with_entropy_grad
+        )
         for sample_idx, (logits_chunk, tokens_chunk) in enumerate(responses):
             keep_mask = None
+            log_prob = None
             if use_rollout_sampling_replay:
                 indices = sampling_replay_response_indices(
                     sample_index=sample_idx,
@@ -790,24 +798,43 @@ def get_log_probs_and_entropy(
                     padded_total_length=padded_total_lengths[sample_idx] if padded_total_lengths is not None else None,
                 )
                 local_vocab = logits_chunk.size(-1)
-                keep_mask = sampling_replay_keep_mask(
-                    rollout_sampling_mask_ids[sample_idx],
-                    rollout_sampling_mask_offsets[sample_idx],
-                    indices,
+                ids = rollout_sampling_mask_ids[sample_idx]
+                offsets = rollout_sampling_mask_offsets[sample_idx]
+                vocab_start = mpu.get_tensor_model_parallel_rank() * local_vocab
+                if compact_replay and not (0 < args.log_probs_chunk_size < logits_chunk.size(0)):
+                    log_prob = compact_sampling_replay_log_probs(
+                        logits_chunk,
+                        tokens_chunk,
+                        ids,
+                        offsets,
+                        indices,
+                        vocab_start=vocab_start,
+                        vocab_size=args.sampling_replay_vocab_size,
+                        tp_group=tp_group,
+                    )
+                if log_prob is None:
+                    keep_mask = sampling_replay_keep_mask(
+                        ids,
+                        offsets,
+                        indices,
+                        tokens_chunk,
+                        vocab_start=vocab_start,
+                        local_vocab_size=local_vocab,
+                        vocab_size=args.sampling_replay_vocab_size,
+                    )
+            if log_prob is None or with_entropy:
+                # Compact replay still reports full-vocabulary entropy without retaining its graph.
+                dense_log_prob, entropy = calculate_log_probs_and_entropy(
+                    logits_chunk if log_prob is None else logits_chunk.detach(),
                     tokens_chunk,
-                    vocab_start=mpu.get_tensor_model_parallel_rank() * local_vocab,
-                    local_vocab_size=local_vocab,
-                    vocab_size=args.sampling_replay_vocab_size,
+                    tp_group,
+                    with_entropy=with_entropy,
+                    with_entropy_grad=with_entropy_grad,
+                    chunk_size=args.log_probs_chunk_size,
+                    log_prob_keep_mask=keep_mask,
                 )
-            log_prob, entropy = calculate_log_probs_and_entropy(
-                logits_chunk,
-                tokens_chunk,
-                tp_group,
-                with_entropy=with_entropy,
-                with_entropy_grad=with_entropy_grad,
-                chunk_size=args.log_probs_chunk_size,
-                log_prob_keep_mask=keep_mask,
-            )
+                if log_prob is None:
+                    log_prob = dense_log_prob
             res["log_probs"].append(log_prob.squeeze(-1))
             if with_entropy:
                 res["entropy"].append(entropy)
