@@ -11,8 +11,8 @@ complete distributed checkpoint loader.
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -27,6 +27,10 @@ from relax.backends.megatron.compat import (  # noqa: E402
     patch_hybrid_optimizer_native_fp32_checkpoint_load,
     preserve_hdo_dp_reshardable_steps_on_load,
 )
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 HybridDeviceOptimizer = hybrid_module.HybridDeviceOptimizer

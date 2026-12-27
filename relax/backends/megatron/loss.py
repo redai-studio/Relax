@@ -1652,7 +1652,7 @@ def dpo_loss_function(
     args: Namespace,
     batch: RolloutBatch,
     logits: torch.Tensor,
-    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],  # noqa: ARG001
+    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute a pair-summed DPO objective using explicit pair identity."""
     if len(batch["response_lengths"]) % 2 != 0:
@@ -1726,10 +1726,10 @@ def dpo_loss_function(
 
 
 def reward_model_loss_function(
-    args: Namespace,  # noqa: ARG001
+    args: Namespace,
     batch: RolloutBatch,
     logits: torch.Tensor,
-    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],  # noqa: ARG001
+    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute pair-summed Bradley-Terry loss over adjacent chosen/rejected
     branches."""

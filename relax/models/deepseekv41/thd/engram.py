@@ -6,11 +6,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from .layout import ThdLayout
-
 
 if TYPE_CHECKING:
     import torch
+
+    from .layout import ThdLayout
 
 
 def hash_ids_thd(engram: Any, input_ids: torch.Tensor, layout: ThdLayout) -> torch.Tensor:

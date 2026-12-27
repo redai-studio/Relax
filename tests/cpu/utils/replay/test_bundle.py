@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
@@ -20,6 +20,10 @@ from relax.utils.replay.bundle import (
 from relax.utils.replay.schema import ActorStepId, Identity
 from relax.utils.replay.validate import validate_bundle
 from tests.utils.replay.helpers import build_grpo_bundle, resign_metadata_checksums
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _payload_path(bundle: Path, name: str) -> Path:

@@ -210,9 +210,11 @@ def test_fused_replay_skips_autotune_and_resumes_for_real_tokens() -> None:
     cache.buffer.fill_(-1)
     with get_resources().override(experts_capturer=cache):
         # FlashInfer may profile four rows on a three-token dummy forward.
-        with autotune_dummy_run_mode(run_lm_head=False):
-            with capture_fused_routed_experts(config, 0, 3, torch.device("cpu")) as routes:
-                assert routes is None
+        with (
+            autotune_dummy_run_mode(run_lm_head=False),
+            capture_fused_routed_experts(config, 0, 3, torch.device("cpu")) as routes,
+        ):
+            assert routes is None
         assert torch.equal(cache.buffer, torch.full_like(cache.buffer, -1))
 
         expected = torch.tensor([[0, 7], [4, 5], [3, 1]], dtype=torch.int32)

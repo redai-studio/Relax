@@ -34,6 +34,7 @@ from relax.utils.megatron_peft_utils import (
     is_lora_merge_mode,
 )
 from relax.utils.misc import get_hf_config
+from relax.utils.quant_cast.routed_fp8 import is_routed_blockwise_fp8
 from relax.utils.types import ParamInfo
 
 from .bridge_converter import BridgeConverter, _normalize_global_name
@@ -307,9 +308,11 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
     @property
     def _routed_ipc_budget(self) -> int:
         budget = self.args.update_weight_buffer_size
-        # BF16 uses no quantization scratch and each IPC is acknowledged before
-        # advancing. Preserve the conservative existing MXFP4 staging budget.
-        return max(1, budget // 3) if self.quantization_config else budget
+        # FP8 pairs occupy less than the original BF16 source bucket.
+        # Preserve the conservative staging budget for packed MXFP4.
+        if self.quantization_config and not is_routed_blockwise_fp8(self.quantization_config):
+            return max(1, budget // 3)
+        return budget
 
     def weight_sync_process_groups(self) -> list[dist.ProcessGroup]:
         """All collectives used by this iterator, including ordinary TP/ETP."""
@@ -354,7 +357,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                         del tensor
                 raw_bytes = sum(info.size for info in bucket_infos if info.src_rank == router.rank)
                 if sum(t.numel() * t.element_size() for _, t in converted) > raw_bytes:
-                    raise ValueError("Routed MXFP4 tensors exceed their source-byte budget")
+                    raise ValueError("Routed expert tensors exceed their source-byte budget")
             except Exception as exc:
                 error = str(exc)
             convert_seconds += time.monotonic() - start
@@ -835,7 +838,7 @@ def _bucket_experts_by_owner(
             destination_owners.setdefault(destination, set()).add(info.src_rank)
         by_owner.setdefault(info.src_rank, []).append(info)
     fanin = max(len(owners) for owners in destination_owners.values())
-    # MXFP4 packed+scale bytes must not exceed the original BF16 bytes (checked
+    # Quantized data and scales must not exceed the original BF16 bytes (checked
     # during conversion). Each destination receives at most `fanin` such buckets.
     receive_budget = max(1, buffer_size // 3) if receive_budget is None else receive_budget
     budget = min(buffer_size // len(layout.engine_offsets), receive_budget // fanin)

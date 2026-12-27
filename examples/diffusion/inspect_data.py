@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import argparse
 import json
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 
 __all__ = ["check_record", "find_split_leakage", "TASKS"]

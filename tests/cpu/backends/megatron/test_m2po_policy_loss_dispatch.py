@@ -14,7 +14,7 @@ torch = pytest.importorskip("torch")
 
 def _load_loss_module():
     try:
-        import megatron.core  # noqa: F401
+        import megatron.core
     except ModuleNotFoundError:
         megatron = ModuleType("megatron")
         core = ModuleType("megatron.core")

@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
@@ -12,6 +12,10 @@ import torch.multiprocessing as mp
 
 from relax.utils.training import fused_logprob_entropy as fle
 from relax.utils.training import ppo_utils
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 NUM_GPUS = 0

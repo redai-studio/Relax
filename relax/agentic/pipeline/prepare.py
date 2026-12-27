@@ -171,10 +171,10 @@ class PrepareDomain:
             return stream, None, ()
         teacher_id = group_input.samples[0].metadata["teacher_id"]
         response_keys = tuple(sample.response_key for sample in group_input.samples)
-        return stream, teacher_id, cast(tuple[int | str, ...], response_keys)
+        return stream, teacher_id, cast("tuple[int | str, ...]", response_keys)
 
     def _on_prepare_finished(self, task: asyncio.Task[_PreparedGroup | None]) -> None:
         self._warming_prepare_tasks.pop(task)
         if not task.cancelled() and (task.exception() is not None or task.result() is not None):
-            self._ready_prepare_tasks.append(cast(asyncio.Task[_PreparedGroup], task))
+            self._ready_prepare_tasks.append(cast("asyncio.Task[_PreparedGroup]", task))
         self._progress_callback()

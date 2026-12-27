@@ -128,7 +128,7 @@ def test_fp32_response_head_obeys_native_model_forward_signature(monkeypatch):
     iterator = Iterator()
     monkeypatch.setattr(module, "get_log_probs_and_entropy", score)
     monkeypatch.setattr(module, "get_batch", lambda *a, **kw: batch)
-    monkeypatch.setattr(module, "get_model_config", lambda m: SimpleNamespace(timers=None))
+    monkeypatch.setattr(module, "get_model_config", lambda m: SimpleNamespace(timers=None, fp8=None))
     monkeypatch.setattr(module.mpu, "is_pipeline_last_stage", lambda: True)
 
     def cpu_schedule(**kwargs):

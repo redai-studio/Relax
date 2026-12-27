@@ -12,7 +12,6 @@ Features:
 - Async operations with CUDA streams
 """
 
-import asyncio
 import logging
 import re
 import socket
@@ -24,7 +23,7 @@ from contextlib import closing
 from datetime import timedelta
 from functools import lru_cache
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List
 
 import httpx
 import ray
@@ -50,6 +49,10 @@ from relax.utils.megatron_peft_utils import (
     is_lora_enabled,
     is_lora_merge_mode,
 )
+
+
+if TYPE_CHECKING:
+    import asyncio
 
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -159,7 +162,7 @@ class DeviceDirectBackend(CommBackend):
         self,
         args,
         backend_type: BackendType,
-        role_info: Optional[RoleInfo],
+        role_info: RoleInfo | None,
         model: Sequence[torch.nn.Module],
         *,
         model_name: str,
@@ -167,7 +170,7 @@ class DeviceDirectBackend(CommBackend):
         coordinator_url=None,
         lock: Any = None,
         timeout_seconds: int = 300,
-        weights_getter: Optional[Callable[[], Mapping[str, torch.Tensor]]] = None,
+        weights_getter: Callable[[], Mapping[str, torch.Tensor]] | None = None,
     ) -> None:
         """Initialize DeviceDirectBackend.
 
@@ -203,7 +206,7 @@ class DeviceDirectBackend(CommBackend):
         self._weights_getter = weights_getter
         self.device = next(model[0].parameters()).device if model else device_module.current_device()
 
-        self._comm_stream: Optional[Any] = None  # CUDA stream
+        self._comm_stream: Any | None = None  # CUDA stream
         self._thread_pool = ThreadPoolExecutor(max_workers=4)
         self._tensor_fusion = TensorFusion()
 
@@ -214,7 +217,7 @@ class DeviceDirectBackend(CommBackend):
         self._skip_empty_actor_fwd_ref_sync = False
 
         # World size for process group initialization
-        self.world_size: Optional[int] = None
+        self.world_size: int | None = None
 
         # Ray actors for rollout communication
         self.rollout_admin_headers: dict[str, str] | None = None
@@ -223,8 +226,8 @@ class DeviceDirectBackend(CommBackend):
         # group were built for. When unchanged (and engines healthy), the group and
         # proxy actors are reused across weight updates instead of being torn down
         # and rebuilt every step. None forces a (re)build on the next update.
-        self._rollout_topology_signature: Optional[frozenset] = None
-        self._native_group_topology_signature: Optional[frozenset] = None
+        self._rollout_topology_signature: frozenset | None = None
+        self._native_group_topology_signature: frozenset | None = None
         device_module.set_device(self.device)
 
         # Bridge-based HF weight converter (lazy-initialized on first use)
@@ -272,8 +275,8 @@ class DeviceDirectBackend(CommBackend):
 
         # Snapshot names are rank-local; bridge conversion needs global PP/VP names.
         # Track live Parameter names because snapshots are plain Tensors.
-        self._vanilla_to_global_name: Optional[Dict[str, str]] = None
-        self._live_param_global_names: Optional[frozenset] = None
+        self._vanilla_to_global_name: Dict[str, str] | None = None
+        self._live_param_global_names: frozenset | None = None
         self._live_param_tp_attrs: Dict[str, Dict[str, Any]] = {}
         if weights_getter is not None and self._use_bridge:
             vanilla_items = list(
@@ -306,8 +309,8 @@ class DeviceDirectBackend(CommBackend):
         # Shard P2P bounded-staging direct weight sync (actor -> rollout)
         self._use_shard_p2p = False
         self._shard_p2p_driver: Any = None
-        self._shard_p2p_bound_signature: Optional[frozenset] = None
-        self._shard_p2p_active_topology_signature: Optional[frozenset] = None
+        self._shard_p2p_bound_signature: frozenset | None = None
+        self._shard_p2p_active_topology_signature: frozenset | None = None
         self._shard_p2p_direct_megatron_params: frozenset[str] = frozenset()
         self._shard_p2p_quant_recipes: dict[str, Any] = {}
         self._shard_p2p_has_fallback_non_experts: bool = False
@@ -575,7 +578,7 @@ class DeviceDirectBackend(CommBackend):
     def _batch_request(
         self,
         endpoint: str,
-        payload: Optional[Dict] = None,
+        payload: Dict | None = None,
         get_rank: bool = False,
         *,
         timeout: float | None = None,
@@ -769,7 +772,7 @@ class DeviceDirectBackend(CommBackend):
                 continue
         raise RuntimeError(f"No free port available in range [{port_min}, {port_max}]")
 
-    def init_process_group_for_rollout(self, topology_data: Optional[Dict] = None) -> None:
+    def init_process_group_for_rollout(self, topology_data: Dict | None = None) -> None:
         """Agree on healthy recipients before any PP source rebuilds its
         group."""
         group = get_gloo_group()
@@ -1563,7 +1566,7 @@ class DeviceDirectBackend(CommBackend):
                 # advance below never runs on a failed or skipped call.
                 if self._push_lora_adapter_distributed(first_sync=not self._lora_sync.adapter_loaded):
                     self.weight_version += 1
-            except Exception as e:  # noqa: BLE001 - shared with the other ranks below
+            except Exception as e:  # shared with the other ranks below
                 logger.exception("LoRA adapter push failed; keeping generation paused for shutdown")
                 push_error = e
 
@@ -1664,7 +1667,7 @@ class DeviceDirectBackend(CommBackend):
             finish_actor_fwd_sync()
         dist.barrier(group=get_gloo_group())
 
-    def _rollout_control_request(self, endpoint: str, payload: Optional[Dict] = None) -> None:
+    def _rollout_control_request(self, endpoint: str, payload: Dict | None = None) -> None:
         """Await receiver lifecycle operations and share failures with every
         trainer."""
         group = get_gloo_group()
@@ -2401,7 +2404,6 @@ class DeviceDirectBackend(CommBackend):
         broadcasts. This function blocks until all broadcasts and remote
         updates complete.
         """
-
         lock_acquired = False
         completed = False
         try:
@@ -2865,7 +2867,7 @@ class _RolloutHTTPClient:
         response.raise_for_status()
         return response.json()
 
-    def make_request(self, endpoint: str, payload: Optional[Dict] = None, timeout: float | None = None) -> Any:
+    def make_request(self, endpoint: str, payload: Dict | None = None, timeout: float | None = None) -> Any:
         """Send a synchronous HTTP POST to the rollout node and return JSON."""
         url = f"{self.base_url}/{endpoint.lstrip('/')}"
         kwargs = dict(getattr(self, "_admin_request_kwargs", {}))

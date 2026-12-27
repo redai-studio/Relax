@@ -5,8 +5,7 @@
 from __future__ import annotations
 
 import json
-import socket
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 
@@ -23,12 +22,6 @@ from relax.distributed.delta_weight_sync.codec import DeltaWeight, schema_digest
 from relax.distributed.delta_weight_sync.config import DeltaSyncConfig
 from relax.distributed.delta_weight_sync.driver import EngineEndpoint, NativeFullFallback, ShardDeltaExporter
 from relax.distributed.delta_weight_sync.sparse_gather import changed_words
-
-
-def _free_port() -> int:
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def _ok_reply(op: str, replies: list[dict]) -> dict:
@@ -241,11 +234,11 @@ def _receiver_proc(req_q: Any, resp_q: Any) -> None:
         dist.destroy_process_group()
 
 
-def _gloo_auto_select_worker(rank: int, port: int, scenario: str, req_q: Any, resp_q: Any, out_q: Any) -> None:
+def _gloo_auto_select_worker(rank: int, init_method: str, scenario: str, req_q: Any, resp_q: Any, out_q: Any) -> None:
     if rank == 0:
         from sglang.srt.utils import MultiprocessingSerializer  # noqa: F401 - warm before deadline starts
 
-    dist.init_process_group(backend="gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2)
+    dist.init_process_group(backend="gloo", init_method=init_method, rank=rank, world_size=2)
     try:
         group = dist.new_group(ranks=[0, 1], backend="gloo")
         ep = EngineEndpoint("eng-0", "http://127.0.0.1:0", 1)
@@ -357,13 +350,14 @@ def _gloo_auto_select_worker(rank: int, port: int, scenario: str, req_q: Any, re
 
 
 @pytest.mark.parametrize("scenario", ["delta_faster", "full_faster", "tie", "topo_reset", "abort_retry"])
-def test_auto_select_gloo_end_to_end(scenario: str):
+def test_auto_select_gloo_end_to_end(scenario: str, tmp_path):
     ctx = mp.get_context("spawn")
     req_q, resp_q, out_q = ctx.Queue(), ctx.Queue(), ctx.Queue()
     rx = ctx.Process(target=_receiver_proc, args=(req_q, resp_q))
     rx.start()
     try:
-        mp.spawn(_gloo_auto_select_worker, args=(_free_port(), scenario, req_q, resp_q, out_q), nprocs=2, join=True)
+        init_method = (tmp_path / "gloo").as_uri()
+        mp.spawn(_gloo_auto_select_worker, args=(init_method, scenario, req_q, resp_q, out_q), nprocs=2, join=True)
         res = dict(out_q.get(timeout=10) for _ in range(2))
         assert res[0] == res[1]
     finally:
@@ -648,8 +642,8 @@ def test_native_partial_bucket_failure_taints_and_rejects_adopt_native_base():
     delta_loader.control(model, cmd_ok)
 
 
-def _tp2_native_failure_worker(rank: int, port: int, result_q) -> None:
-    dist.init_process_group(backend="gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2)
+def _tp2_native_failure_worker(rank: int, init_method: str, result_q) -> None:
+    dist.init_process_group(backend="gloo", init_method=init_method, rank=rank, world_size=2)
     try:
         tp_group = dist.new_group(ranks=[0, 1], backend="gloo")
         model = _ToyModel()
@@ -716,9 +710,9 @@ def _tp2_native_failure_worker(rank: int, port: int, result_q) -> None:
         dist.destroy_process_group()
 
 
-def test_wrapped_dist_gathers_non_leader_tp_failure_across_ranks():
+def test_wrapped_dist_gathers_non_leader_tp_failure_across_ranks(tmp_path):
     q = mp.get_context("spawn").Queue()
-    mp.spawn(_tp2_native_failure_worker, args=(_free_port(), q), nprocs=2, join=True)
+    mp.spawn(_tp2_native_failure_worker, args=((tmp_path / "gloo").as_uri(), q), nprocs=2, join=True)
     results = {item[0]: item[1:] for item in (q.get(timeout=10), q.get(timeout=10))}
     assert results[0][0] is False and "tp1 bucket failed" in results[0][1] and results[0][2] is True
     assert results[1][0] is False and "tp1 bucket failed" in results[1][1] and results[1][2] is True
@@ -868,10 +862,9 @@ def test_hard_error_retire_invalidates_observed_endpoints_for_retry(monkeypatch)
     monkeypatch.setattr(exp, "_await_rpc", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("begin boom")))
     monkeypatch.setattr(exp, "_retire_receivers_best_effort", lambda eps, **_kw: retired_calls.extend(eps) or ())
 
-    with _single_rank_gloo() as gloo:
-        with pytest.raises(RuntimeError, match="begin boom"):
-            exp.synchronize(
-                lambda: {"w": torch.ones((2, 2), dtype=torch.bfloat16)}, endpoints=[ep], version="1", group=gloo
-            )
+    with _single_rank_gloo() as gloo, pytest.raises(RuntimeError, match="begin boom"):
+        exp.synchronize(
+            lambda: {"w": torch.ones((2, 2), dtype=torch.bfloat16)}, endpoints=[ep], version="1", group=gloo
+        )
     assert retired_calls == [ep]
     assert exp._observed_endpoints == ()

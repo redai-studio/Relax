@@ -18,9 +18,9 @@ differences:
 """
 
 import asyncio
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from typing import AsyncIterator
 
 from relax.utils.logging_utils import get_logger
 
@@ -107,5 +107,5 @@ class SandboxExecutor:
         finally:
             try:
                 await session.close()
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 logger.warning("SandboxExecutor: session.close() raised: %s", exc)

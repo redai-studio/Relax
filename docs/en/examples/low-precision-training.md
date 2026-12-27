@@ -1,14 +1,15 @@
 # Low-Precision Training (FP8 & INT4)
 
-Relax supports low-precision RL post-training along two axes: **FP8 training** (Megatron-LM native, real FP8 forward) and **INT4 fake-QAT** (BF16 master weights with INT4 fake-quant on MoE expert layers). Both modes drive a **real low-precision rollout** in SGLang and synchronize weights via NCCL after every training step.
+Relax supports low-precision RL post-training along two axes: **FP8 training** (Megatron-LM native, real FP8 forward) and **INT4 fake-QAT** (BF16 master weights with INT4 fake-quant on MoE expert layers). Both modes drive a **real low-precision rollout** in SGLang and synchronize weights after every training step.
 
 ## Overview
 
-Two end-to-end recipes are wired up in this repository:
+The repository includes the following end-to-end recipes:
 
 | Mode               | Training side                                                                 | Rollout side                              | Reference launch script                                       |
 | ------------------ | ----------------------------------------------------------------------------- | ----------------------------------------- | ------------------------------------------------------------- |
 | **FP8**            | Megatron-LM native FP8 (`e4m3`, blockwise)                                    | SGLang FP8 inference (real FP8 weights)   | `scripts/training/text/run-qwen3-30B-A3B-fp8-8xgpu.sh`        |
+| **FP8 (Qwen4)** | Blockwise E4M3 for routed experts only | SGLang Triton, online expert quantization | `examples/models/qwen4/scripts/run-qwen4-35B-A3B-openr1mm-fp8-16xh800.sh` |
 | **INT4 fake-QAT**  | BF16 forward + STE INT4 fake-quant on `TEGroupedLinear` (MoE experts only, symmetric) | SGLang W4A16 inference (compressed-tensors, **symmetric**, group_size=128) | `scripts/training/text/run-qwen3-30B-A3B-int4-8xgpu.sh` |
 
 Four offline tools support the workflow:
@@ -32,7 +33,7 @@ Both modes use the standard colocate (`--colocate`) layout: actor and rollout ti
                  │              TEGroupedLinear._get_weight_tensors()   │
                  └────────────────────────┬─────────────────────────────┘
                                           │
-                            per-step weight sync via NCCL
+                            per-step weight sync via IPC/NCCL
                                           │
                                           ▼
                  ┌─────────────────────────────────────────────────────┐
@@ -46,7 +47,7 @@ Both modes use the standard colocate (`--colocate`) layout: actor and rollout ti
                  └─────────────────────────────────────────────────────┘
 ```
 
-The weight-update pipeline (`relax/backends/megatron/weight_update/`) dispatches on `quantization_config.quant_method` read from `--hf-checkpoint/config.json`:
+The weight-update pipeline (`relax/backends/megatron/weight_update/`) dispatches on the receiver's `quantization_config.quant_method`:
 
 - `quant_method == "fp8"` → `quantize_params_fp8` (`weight_conversion/processors/quantizer_fp8.py`)
 - `quant_method == "compressed-tensors"` → `quantize_params_compressed_tensors` (`weight_conversion/processors/quantizer_compressed_tensors.py`)
@@ -256,6 +257,12 @@ The build produces `fake_int4_quant_cuda.cpython-<py>-x86_64-linux-gnu.so` in th
    bash scripts/training/text/run-qwen3-30B-A3B-int4-8xgpu.sh
    ```
 
+
+## Qwen4-35B-A3B Online FP8 Quantization
+
+The OpenR1MM recipe points both `--hf-checkpoint` and `--load` at the same BF16 HF directory. Skip `convert_hf_to_fp8.py`. The script sets `NVTE_FP8_BLOCK_SCALING_FP32_SCALES=1` before importing Transformer Engine and trains with `--fp8-format e4m3 --fp8-recipe blockwise` (128×128 weight blocks, 1×128 activation blocks).
+
+For rollout, the script sets `--sglang-quantization fp8` and passes `quantization_config` through `--sglang-json-model-override-args`. With `"routed_experts_only": true`, Relax limits online quantization and routed refits to the gate, up and down projections of the main decoder's routed experts. Each weight travels with its FP32 `weight_scale_inv`. Also list shared experts, attention, the vision tower and MTP in `modules_to_not_convert` so SGLang keeps them at their original precision.
 
 ## Kimi-K2.6 256xGPU INT4 QAT (Text & Multimodal)
 

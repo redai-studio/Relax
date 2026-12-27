@@ -149,7 +149,7 @@ async def _probe_backend_with_flags(
         if session is not None:
             try:
                 await session.close()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
 
 
@@ -298,7 +298,7 @@ async def _stage2_to_5(sif_path: Path) -> bool:
     finally:
         try:
             await session.close()
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             print(f"  [warn] session.close raised: {e!r}", flush=True)
 
 

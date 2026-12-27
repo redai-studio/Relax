@@ -167,7 +167,6 @@ class Advantages(Base):
         Returns:
             A dict with keys "advantages" and "returns" containing nested tensors.
         """
-
         log_probs: list[torch.Tensor] = rollout_data.get(
             "rollout_log_probs" if self.config.use_rollout_logprobs else "log_probs"
         )

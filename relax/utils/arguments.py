@@ -4061,7 +4061,7 @@ def _declares_non_language_encoder(hf_checkpoint: str) -> bool | None:
 
     try:
         config = get_hf_config(hf_checkpoint)
-    except Exception as e:  # noqa: BLE001 - best-effort probe, never fatal
+    except Exception as e:  # best-effort probe, never fatal
         logger.warning("Could not read HF config at %s to check for a vision tower: %s", hf_checkpoint, e)
         return None
     return any(getattr(config, key, None) is not None for key in ("vision_config", "audio_config"))

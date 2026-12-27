@@ -5,12 +5,15 @@ import logging
 import re
 from copy import deepcopy
 from math import ceil, floor
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from PIL import Image
 
 from examples.deepeyes.base_env import BaseInteractionEnv
-from relax.utils.types import Sample
+
+
+if TYPE_CHECKING:
+    from relax.utils.types import Sample
 
 
 logger = logging.getLogger(__name__)

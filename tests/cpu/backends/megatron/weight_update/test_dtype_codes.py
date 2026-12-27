@@ -47,7 +47,7 @@ sys.modules["megatron.bridge.peft.lora"].LoRAMerge = MagicMock
 try:
     pytest.importorskip("triton")
 
-    from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import (  # noqa: E402
+    from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import (
         _CODE_TO_DTYPE,
         _DTYPE_TO_CODE,
     )

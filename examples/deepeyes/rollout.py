@@ -7,17 +7,20 @@ import inspect
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pybase64
 import torch
 
-from examples.deepeyes.base_env import BaseInteractionEnv
 from relax.engine.rollout.request_permit import GenerationAborted
 from relax.engine.rollout.sglang_rollout import GenerateState
 from relax.utils.data.processing_utils import encode_image_for_rollout_engine, get_encode_executor
 from relax.utils.types import Sample
+
+
+if TYPE_CHECKING:
+    from examples.deepeyes.base_env import BaseInteractionEnv
 
 
 DEFAULT_ENV_MODULE = "examples.deepeyes.env_deepeyes"

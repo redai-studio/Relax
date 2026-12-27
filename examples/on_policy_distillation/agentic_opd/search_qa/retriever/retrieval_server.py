@@ -7,7 +7,6 @@ import asyncio
 import json
 import os
 import warnings
-from typing import Optional
 
 
 os.environ["OPENBLAS_NUM_THREADS"] = os.environ.get("SEARCH_RETRIEVAL_OPENBLAS_THREADS", "1")
@@ -327,7 +326,7 @@ class Config:
 
 class QueryRequest(BaseModel):
     queries: list[str]
-    topk: Optional[int] = None
+    topk: int | None = None
     return_scores: bool = False
 
 

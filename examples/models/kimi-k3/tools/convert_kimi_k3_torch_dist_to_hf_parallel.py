@@ -14,7 +14,6 @@ CPU Gloo; gathered values stay bit-identical.
 
 from __future__ import annotations
 
-import argparse
 import json
 import re
 import sys
@@ -22,10 +21,13 @@ import time
 import uuid
 from datetime import timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 
 
 if TYPE_CHECKING:
+    import argparse
+    from collections.abc import Callable
+
     import torch
 
 

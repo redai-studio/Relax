@@ -106,11 +106,13 @@ def test_otlp_roots_links_resources_and_full_inline_data(run, monkeypatch):
     args, root = run
     monkeypatch.setenv("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", "32")
     monkeypatch.setenv("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "32")
-    with tracing.stage("rl.rollout.generate", step=0) as generation:
-        with tracing.stage(
+    with (
+        tracing.stage("rl.rollout.generate", step=0) as generation,
+        tracing.stage(
             "rl.reward.score", step=0, parent=None, links=[generation.context(), generation.context()]
-        ) as reward:
-            reward.data("rl.reward.results", {"content": "全量" * 100000})
+        ) as reward,
+    ):
+        reward.data("rl.reward.results", {"content": "全量" * 100000})
     records = spans(root)
     assert len(records) == 2
     assert len({s["traceId"] for s in records}) == 2
@@ -1158,9 +1160,11 @@ def test_critic_train_records_only_timing(run, monkeypatch, fails, run_train):
 
         run_train(args, rollout_id, train_body, role="critic")
 
-    with tracing.stages.train_step("critic", step=0) as parent:
-        with pytest.raises(RuntimeError) if fails else nullcontext():
-            execute(SimpleNamespace(args=args, role="critic"), 0, trace_headers=parent.headers())
+    with (
+        tracing.stages.train_step("critic", step=0) as parent,
+        pytest.raises(RuntimeError) if fails else nullcontext(),
+    ):
+        execute(SimpleNamespace(args=args, role="critic"), 0, trace_headers=parent.headers())
     (record,) = spans(root, "rl.critic.train")
     (rank,) = spans(root, "rl.critic.train_rank")
     assert record["parentSpanId"] == rank["spanId"]
@@ -1236,11 +1240,8 @@ def test_checkpoint_failure_preserves_finished_training_without_changing_excepti
         run_train(args, rollout_id, train_body)
         raise original
 
-    with tracing.stage("rl.actor.train_step", step=0) as dispatch:
-        with pytest.raises(OSError) as caught:
-            execute(
-                SimpleNamespace(args=args, role="actor", _rank=0, _world_size=1), 0, trace_headers=dispatch.headers()
-            )
+    with tracing.stage("rl.actor.train_step", step=0) as dispatch, pytest.raises(OSError) as caught:
+        execute(SimpleNamespace(args=args, role="actor", _rank=0, _world_size=1), 0, trace_headers=dispatch.headers())
     assert caught.value is original
     (record,) = spans(root, "rl.actor.train")
     (worker,) = spans(root, "rl.actor.train_rank")
@@ -2684,9 +2685,11 @@ def test_native_megatron_step_inherits_rank_local_training_window(run, monkeypat
             pass
 
         def train_body():
-            with telemetry.observe_step(rollout_id, 0, "actor"):
-                with tracer.start_as_current_span("megatron.microbatch.backward"):
-                    raise RuntimeError("failed backward")
+            with (
+                telemetry.observe_step(rollout_id, 0, "actor"),
+                tracer.start_as_current_span("megatron.microbatch.backward"),
+            ):
+                raise RuntimeError("failed backward")
 
         run_train(args, rollout_id, train_body)
 

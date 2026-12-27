@@ -7,7 +7,8 @@ text. Rendering to a string and tokenizing that string loses this distinction;
 the slow TikToken tokenizer also cannot supply character offset mappings.
 """
 
-from typing import TYPE_CHECKING, Any, Callable
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from relax.utils.chat_template import merge_chat_template_kwargs
 

@@ -1,39 +1,22 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """Exercise the production CPU prefetch functions without a Ray/GPU runtime."""
 
-import ast
-import time
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import nullcontext
-from pathlib import Path
 from threading import Event, current_thread
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
-from relax.utils.training.intervals import should_save_checkpoint
-
-
-def _load_functions(path, names, namespace):
-    tree = ast.parse(Path(path).read_text())
-    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
-    actor = next(
-        (node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MegatronTrainRayActor"), None
-    )
-    if actor is not None:
-        methods = [node for node in actor.body if isinstance(node, ast.FunctionDef) and node.name in names]
-        nodes.append(ast.ClassDef(name="Actor", bases=[], keywords=[], body=methods, decorator_list=[]))
-    module = ast.Module(
-        body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *nodes],
-        type_ignores=[],
-    )
-    exec(compile(ast.fix_missing_locations(module), path, "exec"), namespace)
+from relax.backends.megatron import actor as actor_module
+from relax.backends.megatron.actor import MegatronTrainRayActor, _agree_sft_train_prefetch_result
+from relax.utils.data.stream_dataloader import _prefetch_data_from_transfer_queue
 
 
 @pytest.fixture
-def runtime():
+def runtime(monkeypatch):
     main_thread = current_thread()
     groups = []
 
@@ -48,20 +31,14 @@ def runtime():
         assert current_thread() is main_thread
         groups.append(group)
 
-    namespace = dict(
-        time=time,
-        CancelledError=CancelledError,
-        Event=Event,
-        torch=torch,
+    mocked = dict(
         logger=Mock(),
         timer=lambda _: nullcontext(),
-        Envs=SimpleNamespace(RELAX_EMPTY_POLL_SLEEP_MS=5),
         is_megatron_main_rank=main_only(True),
         sft_partition_id=lambda args, rollout_id: f"sft_{rollout_id}",
         evaluation_step_for_rollout=lambda args, rollout_id: rollout_id + 1,
         should_run_sft_eval=lambda args, rollout_id: getattr(args, "eval_at", None) == rollout_id,
         should_run_sft_predict=lambda args, rollout_id: False,
-        should_save_checkpoint=should_save_checkpoint,
         device_utils=SimpleNamespace(make_current_torch_device=main_only(torch.device("cpu"))),
         mpu=SimpleNamespace(
             get_data_parallel_rank=main_only(3),
@@ -71,37 +48,29 @@ def runtime():
         ),
         dist=SimpleNamespace(all_reduce=all_reduce, ReduceOp=torch.distributed.ReduceOp),
     )
-    _load_functions(
-        "relax/utils/data/stream_dataloader.py",
-        {"fetch_data_from_transfer_queue", "_prefetch_data_from_transfer_queue"},
-        namespace,
-    )
-    _load_functions(
-        "relax/backends/megatron/actor.py",
-        {
-            "_should_pause_sft_lookahead",
-            "_agree_sft_train_prefetch_result",
-            "_start_sft_train_prefetch",
-            "_take_sft_train_prefetch",
-            "_shutdown_sft_train_prefetch",
-        },
-        namespace,
-    )
-    actor = namespace["Actor"]()
+    for name, value in mocked.items():
+        monkeypatch.setattr(actor_module, name, value)
+    actor = SimpleNamespace()
+    for method_name in (
+        "_start_sft_train_prefetch",
+        "_take_sft_train_prefetch",
+        "_shutdown_sft_train_prefetch",
+    ):
+        setattr(actor, method_name, MethodType(getattr(MegatronTrainRayActor, method_name), actor))
     actor.args = SimpleNamespace(num_rollout=100, save=None, rotate_ckpt=False, save_interval=None)
     actor._sft_train_prefetch = None
     actor._sft_train_prefetch_rollout_id = None
     actor._sft_train_prefetch_cancel = None
     actor._sft_train_prefetch_executor = ThreadPoolExecutor(max_workers=1)
     try:
-        yield SimpleNamespace(actor=actor, namespace=namespace, groups=groups)
+        yield SimpleNamespace(actor=actor, namespace=SimpleNamespace(dist=mocked["dist"]), groups=groups)
     finally:
         actor._shutdown_sft_train_prefetch()
 
 
 def _submit(runtime, client, *, cancel=None, timeout=2.0, poll_interval=0.005):
     return runtime.actor._sft_train_prefetch_executor.submit(
-        runtime.namespace["_prefetch_data_from_transfer_queue"],
+        _prefetch_data_from_transfer_queue,
         tq_client=client,
         data_fields=["tokens"],
         batch_size=2,
@@ -251,9 +220,9 @@ def test_peer_error_still_forces_replica_fallback(runtime):
     def peer_error(tensor, **kwargs):
         tensor[1] = 1
 
-    runtime.namespace["dist"].all_reduce = peer_error
+    runtime.namespace.dist.all_reduce = peer_error
     payload = [{"tokens": [1]}, SimpleNamespace(size=1)], 0.1
-    assert runtime.namespace["_agree_sft_train_prefetch_result"](payload, None) is None
+    assert _agree_sft_train_prefetch_result(payload, None) is None
 
 
 def test_stale_running_prefetch_is_cancelled_and_aborts(runtime):

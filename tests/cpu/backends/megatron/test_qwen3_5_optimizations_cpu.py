@@ -207,9 +207,8 @@ def test_static_layer_checkpoint_context_restores_state(masked, fails):
         with module.layer_context(layer, packed):
             assert expert["active"] is masked
             assert gdn.recompute_gdn is not masked
-            with pytest.raises(AssertionError, match="recursive"):
-                with module.layer_context(layer, packed):
-                    pytest.fail("recursive context must be rejected")
+            with pytest.raises(AssertionError, match="recursive"), module.layer_context(layer, packed):
+                pytest.fail("recursive context must be rejected")
             assert expert["active"] is masked
             if fails:
                 raise RuntimeError("layer failed")

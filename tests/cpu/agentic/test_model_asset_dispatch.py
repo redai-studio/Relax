@@ -10,8 +10,8 @@ import io
 import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
@@ -26,6 +26,10 @@ from relax.models.glm53_flash import limit_indexer_workspace
 from relax.utils.data import glm53, kimi_k3, mimo, minimax
 from relax.utils.data.processing_utils import extract_processor_input_ids, order_tool_result_messages
 from relax.utils.model_assets import get_model_assets
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _png_data_url(color: tuple[int, int, int]) -> str:

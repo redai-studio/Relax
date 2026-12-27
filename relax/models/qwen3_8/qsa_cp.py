@@ -9,7 +9,6 @@ differentiable.
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
@@ -27,6 +26,8 @@ from relax.utils.logging_utils import get_logger
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from torch.nn.attention.flex_attention import BlockMask
 
 

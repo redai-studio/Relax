@@ -9,12 +9,15 @@ import math
 import re
 import shutil
 import stat
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from relax.utils.model_assets import load_model_assets
 from scripts.tools.convert_checkpoint_mapping import Conversion, TensorSlice, normalize_key
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 assets = load_model_assets("deepseekv41")

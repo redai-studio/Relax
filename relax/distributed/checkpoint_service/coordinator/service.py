@@ -18,7 +18,7 @@ import asyncio
 import logging
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
@@ -159,8 +159,8 @@ class DCSCoordinator:
 
     def __init__(
         self,
-        config: Optional[DCSConfig] = None,
-        topology_config: Optional[TopologyConfig] = None,
+        config: DCSConfig | None = None,
+        topology_config: TopologyConfig | None = None,
     ):
         """Initialize the coordinator.
 
@@ -180,7 +180,7 @@ class DCSCoordinator:
         self.recv_count = 0
 
         # Background tasks
-        self._health_check_task: Optional[asyncio.Task] = None
+        self._health_check_task: asyncio.Task | None = None
         self._running = False
         self._lock = threading.Lock()
 
@@ -279,7 +279,7 @@ class DCSCoordinator:
         )
 
     @app.get("/topology", response_model=TopologyResponse)
-    async def get_topology(self, role_filter: Optional[str] = None):
+    async def get_topology(self, role_filter: str | None = None):
         """Get the current cluster topology.
 
         Returns all registered nodes organized by role.
@@ -307,7 +307,7 @@ class DCSCoordinator:
         )
 
     @app.get("/peer")
-    async def get_peer(self, role: str, rank: int, peer_role: Optional[str] = None):
+    async def get_peer(self, role: str, rank: int, peer_role: str | None = None):
         """Get the peer node for a given node.
 
         Returns the peer that should receive tensors based on role mappings.
@@ -471,8 +471,8 @@ class DCSCoordinator:
 
 
 def create_dcs_deployment(
-    config: Optional[DCSConfig] = None,
-    ray_actor_options: Optional[Dict[str, Any]] = None,
+    config: DCSConfig | None = None,
+    ray_actor_options: Dict[str, Any] | None = None,
 ):
     """Create a Ray Serve deployment for the coordinator.
 

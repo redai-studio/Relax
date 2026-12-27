@@ -7,8 +7,7 @@ import asyncio
 import inspect
 import json
 import math
-from collections.abc import Coroutine, Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .contracts import (
     EvaluationContext,
@@ -20,7 +19,12 @@ from .contracts import (
     JudgeRequest,
     canonical_json,
 )
-from .providers import GroupPolicy, JudgeProvider
+
+
+if TYPE_CHECKING:
+    from collections.abc import Coroutine, Mapping
+
+    from .providers import GroupPolicy, JudgeProvider
 
 
 class _Incomplete(Exception):

@@ -508,9 +508,9 @@ def test_routed_ipc_exception_drains_all_readers_before_raising(module):
         patch.object(module.dist, "all_reduce"),
         patch.object(module.dist, "get_world_size", return_value=1),
         patch.object(module.dist, "all_gather_object", side_effect=lambda out, local, **kw: out.__setitem__(0, local)),
+        pytest.raises(RuntimeError, match="reader failed"),
     ):
-        with pytest.raises(RuntimeError, match="reader failed"):
-            updater._wait_for_ipc(["failed", "still-reading"])
+        updater._wait_for_ipc(["failed", "still-reading"])
     assert calls == [["failed", "still-reading"], "failed", "still-reading"]
 
 

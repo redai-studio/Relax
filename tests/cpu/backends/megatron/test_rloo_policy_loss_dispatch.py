@@ -16,7 +16,7 @@ def _load_loss_module():
     """Import the production loss module without requiring Megatron in CPU
     CI."""
     try:
-        import megatron.core  # noqa: F401
+        import megatron.core
     except ModuleNotFoundError:
         megatron = ModuleType("megatron")
         core = ModuleType("megatron.core")
