@@ -15,9 +15,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import torch
 
-
-torch = pytest.importorskip("torch")
 
 pytestmark = pytest.mark.usefixtures("sglang_cuda")
 

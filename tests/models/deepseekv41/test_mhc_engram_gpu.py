@@ -12,10 +12,9 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Iterator
 from datetime import timedelta
-from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -34,6 +33,11 @@ from transformers import PreTrainedTokenizerFast  # noqa: E402
 from relax.models.deepseekv41.engram import DeepSeekV41Engram  # noqa: E402
 from relax.models.deepseekv41.model import V41HyperConnection  # noqa: E402
 from relax.models.deepseekv41.runtime import V41Runtime  # noqa: E402
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from pathlib import Path
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires the remote training GPU image")

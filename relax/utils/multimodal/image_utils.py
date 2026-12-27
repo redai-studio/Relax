@@ -6,7 +6,7 @@ import math
 import time
 import urllib.parse
 from io import BytesIO
-from typing import Any, Optional
+from typing import Any
 
 import numpy as np
 import requests
@@ -60,10 +60,10 @@ def resize_qwen_vl_extreme_aspect_ratio(image: Image.Image) -> Image.Image:
 
 
 def get_resize_height_width(
-    max_ratio: Optional[float],
+    max_ratio: float | None,
     height: int,
     width: int,
-    scale_factor: Optional[int],
+    scale_factor: int | None,
     max_pixels: int,
     min_pixels: int,
 ) -> tuple[int, int]:
@@ -117,10 +117,10 @@ def image_smart_resize(
     image: Image.Image,
     height: int,
     width: int,
-    scale_factor: Optional[int] = None,
-    image_min_pixels: Optional[int] = None,
-    image_max_pixels: Optional[int] = None,
-    max_ratio: Optional[float] = None,
+    scale_factor: int | None = None,
+    image_min_pixels: int | None = None,
+    image_max_pixels: int | None = None,
+    max_ratio: float | None = None,
     config: MultimodalConfig = None,
     **kwargs: Any,
 ) -> Image.Image:
@@ -185,7 +185,7 @@ def load_image_from_path(image: str, **kwargs: Any) -> Image.Image:
         # regardless of when this module first got imported.
         attempts = max(1, Envs.ROLLOUT_IMAGE_FETCH_ATTEMPTS)
         backoff = Envs.ROLLOUT_IMAGE_FETCH_BACKOFF_S
-        last_exc: Optional[Exception] = None
+        last_exc: Exception | None = None
         for attempt in range(attempts):
             try:
                 with requests.get(image, stream=True, timeout=Envs.ROLLOUT_IMAGE_FETCH_TIMEOUT_S) as response:

@@ -72,7 +72,7 @@ async def create_with_retry(
     for attempt in range(max_retries):
         try:
             return await factory()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             last_exc = exc
             if attempt == max_retries - 1 or not is_transient_create_error(
                 exc, permanent_exception_names=permanent_exception_names

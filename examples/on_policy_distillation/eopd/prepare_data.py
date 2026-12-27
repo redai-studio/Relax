@@ -15,7 +15,7 @@ import pandas as pd
 
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
-from relax.engine.rewards.math_dapo_utils import last_boxed_only_string, remove_boxed  # noqa: E402
+from relax.engine.rewards.math_dapo_utils import last_boxed_only_string, remove_boxed
 
 
 INSTRUCTION = "Let's think step by step and output the final answer within \\boxed{}."

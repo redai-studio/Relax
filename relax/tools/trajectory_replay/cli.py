@@ -25,13 +25,17 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from relax.utils.logging_utils import get_logger
 from relax.utils.replay.bundle import cohort_expected_ranks
-from relax.utils.replay.report import ReplayReport
 from relax.utils.replay.runner import replay as run_replay
 from relax.utils.replay.schema import index_from_dict, manifest_from_dict
 from relax.utils.replay.validate import validate_bundle
+
+
+if TYPE_CHECKING:
+    from relax.utils.replay.report import ReplayReport
 
 
 logger = get_logger(__name__)
@@ -248,7 +252,7 @@ def _replay(
             batch_ids=batch or None,
             requested_stages=requested_stages,
         )
-    except Exception as exc:  # noqa: BLE001 — surface any replay failure to the user
+    except Exception as exc:  # surface any replay failure to the user
         logger.error("replay failed: %s", exc)
         return 1
 

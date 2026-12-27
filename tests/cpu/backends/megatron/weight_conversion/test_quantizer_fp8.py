@@ -40,7 +40,6 @@ _SOURCE = (
 )
 
 _STUB_PACKAGES = [
-    "relax",
     "relax.backends",
     "relax.backends.megatron",
     "relax.backends.megatron.kernels",
@@ -659,3 +658,152 @@ class TestHybridInnerLayerAllowlist:
         monkeypatch.setattr(qf, "_quantize_param", lambda name, *_a, **_k: [(name, "Q")])
         out = qf.quantize_params_fp8(self._ARGS, megatron_name, [(hf_name, weight)], self._FP8_CONFIG)
         assert out == ([(hf_name, "Q")] if expected_quantized else [(hf_name, weight)])
+
+
+def test_qwen_routed_fp8_matches_native_and_shard_exports(monkeypatch):
+    config = dict(
+        quant_method="fp8",
+        fmt="e4m3",
+        activation_scheme="dynamic",
+        weight_block_size=[128, 128],
+        routed_experts_only=True,
+        modules_to_not_convert=[
+            "re:.*experts",
+            "layers.*.mlp.experts",
+            "*",
+            "visual",
+            "vision_model",
+            "lm_head",
+            "embed_tokens",
+            "self_attn",
+            "linear_attn",
+            "indexer",
+            "ple",
+            "mlp.gate",
+            "mlp.shared_expert",
+            "mlp.shared_expert_gate",
+            "attn_hyper_connection",
+            "mlp_hyper_connection",
+            "hyper_connection_mixer",
+            "mtp",
+            "mtp.layers.0.mlp.experts",
+        ],
+    )
+    weight = torch.ones(128, 128, dtype=torch.bfloat16)
+    scale = torch.full((1, 1), 0.375)
+    cast = MagicMock(return_value=(weight.to(torch.float8_e4m3fn), scale))
+    monkeypatch.setattr(qf, "blockwise_cast_to_fp8_triton", cast)
+    monkeypatch.setattr(qf, "should_deepgemm_weight_requant_ue8m0", lambda **_: True)
+    assert qf.resolve_fp8_block_quant_policy(None, config) == ((128, 128), None)
+    assert qf.resolve_fp8_block_quant_policy(None, config | {"routed_experts_only": False}) is None
+    for layer in range(40):
+        mcore = f"module.module.language_model.decoder.layers.{layer}."
+        hf = f"model.language_model.layers.{layer}."
+        for fc, projections in (("linear_fc1", ("gate", "up")), ("linear_fc2", ("down",))):
+            source = f"{mcore}mlp.experts.{fc}.weight7"
+            inputs = [(f"{hf}mlp.experts.7.{proj}_proj.weight", weight) for proj in projections]
+            exported = dict(qf.quantize_params_fp8(None, source, inputs, config))
+            for name, _ in inputs:
+                assert qf.should_fp8_quantize_param(source, name, config)
+                assert exported[name].dtype == torch.float8_e4m3fn
+                assert exported[name + "_scale_inv"] is scale
+    assert cast.call_count == 120
+
+    for module, hf_module in (
+        ("mlp.shared_experts.linear_fc1", "mlp.shared_expert.gate_proj"),
+        ("mlp.router", "mlp.gate"),
+        ("self_attention.linear_qkv", "self_attn.q_proj"),
+        ("self_attention.in_proj", "linear_attn.in_proj_qkv"),
+        ("per_layer_embedding.ple_embedding.ngram_embedding", "ple.ple_embedding.ngram_embedding"),
+    ):
+        source = f"module.module.language_model.decoder.layers.0.{module}.weight"
+        target = f"model.language_model.layers.0.{hf_module}.weight"
+        assert not qf.should_fp8_quantize_param(source, target, config)
+        assert dict(qf.quantize_params_fp8(None, source, [(target, weight)], config))[target] is weight
+
+
+@pytest.mark.parametrize(
+    "ignored",
+    [
+        "",
+        "layers.0.mlp.experts",
+        "layers.0.mlp.experts_foo",
+        "model.language_model.layers.0.mlp.experts",
+        "model.language_model.layers.0.mlp.experts_foo",
+        "model.layers.0.mlp.experts",
+        "model.layers.19.mlp.experts.7.up_proj",
+        "mlp.experts",
+        "experts",
+        "layers.0.mlp",
+        "layers.0",
+        "mlp",
+        "model",
+        "language_model",
+        "gate_proj",
+        "up_proj",
+        "up_proj.weight",
+        "down_proj",
+        "gate_up_proj",
+        "w13",
+        "w2",
+    ],
+)
+def test_routed_fp8_rejects_ignored_experts(ignored):
+    config = dict(
+        quant_method="fp8",
+        activation_scheme="dynamic",
+        weight_block_size=[128, 128],
+        routed_experts_only=True,
+        modules_to_not_convert=["mlp.gate", "mtp", ignored],
+    )
+    with pytest.raises(ValueError, match="modules_to_not_convert"):
+        qf.resolve_fp8_block_quant_policy(None, config)
+    with pytest.raises(ValueError, match="modules_to_not_convert"):
+        qf.should_fp8_quantize_param(
+            "decoder.layers.0.mlp.experts.linear_fc1.weight7",
+            "model.language_model.layers.0.mlp.experts.7.gate_proj.weight",
+            config,
+        )
+
+
+@pytest.mark.parametrize(
+    ("ignored_layers", "modules", "conflict"),
+    [
+        (None, ["mlp.experts"], "modules_to_not_convert"),
+        (["mtp"], ["mlp.experts"], "modules_to_not_convert"),
+        (["mlp.experts"], ["mtp"], "ignored_layers"),
+    ],
+)
+def test_routed_fp8_checks_both_ignore_lists(ignored_layers, modules, conflict):
+    config = dict(
+        quant_method="fp8",
+        activation_scheme="dynamic",
+        weight_block_size=[128, 128],
+        routed_experts_only=True,
+        ignored_layers=ignored_layers,
+        modules_to_not_convert=modules,
+    )
+    with pytest.raises(ValueError, match=conflict):
+        qf.resolve_fp8_block_quant_policy(None, config)
+
+
+def test_qwen_routed_fp8_rejects_requantization_and_packed_scales(monkeypatch):
+    config = dict(
+        quant_method="fp8", activation_scheme="dynamic", weight_block_size=[128, 128], routed_experts_only=True
+    )
+    source = "module.module.decoder.layers.0.mlp.experts.linear_fc1.to_wrap.weight0"
+    target = "model.layers.0.mlp.experts.0.up_proj.weight"
+    weight = torch.ones(128, 128, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="modules_to_not_convert"):
+        qf.should_fp8_quantize_param(source, target, config | {"modules_to_not_convert": ["up_proj.weight"]})
+    with pytest.raises(ValueError, match="unquantized"):
+        qf.quantize_params_fp8(None, source, [(target, weight.to(torch.float8_e4m3fn))], config)
+    for override in ({"scale_fmt": "ue8m0"}, {"weight_block_size": [64, 128]}):
+        assert qf.resolve_fp8_block_quant_policy(None, config | override) is None
+        with pytest.raises(ValueError, match="continuous FP32"):
+            qf.quantize_params_fp8(None, source, [(target, weight)], config | override)
+    monkeypatch.setattr(qf, "should_deepgemm_weight_requant_ue8m0", lambda **_: True)
+    packed = config | {"_sglang_receivers": [{"moe_runner_backend": "deep_gemm"}]}
+    assert qf.resolve_fp8_block_quant_policy(None, packed) is None
+    with pytest.raises(ValueError, match="packed UE8M0"):
+        qf.quantize_params_fp8(None, source, [(target, weight)], packed)

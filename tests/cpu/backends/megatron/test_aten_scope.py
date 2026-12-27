@@ -51,10 +51,12 @@ def test_aten_scope_opt_in_restores_settings_before_optimizer(monkeypatch, initi
     try:
         _restore(initial)
         if fail:
-            with pytest.raises(ArithmeticError, match="schedule failed"):
-                with _SCOPE.scoped_aten_no_fill():
-                    assert _state() == (True, False, False)
-                    raise ArithmeticError("schedule failed")
+            with (
+                pytest.raises(ArithmeticError, match="schedule failed"),
+                _SCOPE.scoped_aten_no_fill(),
+            ):
+                assert _state() == (True, False, False)
+                raise ArithmeticError("schedule failed")
         else:
             with _SCOPE.scoped_aten_no_fill():
                 assert _state() == (True, False, False)

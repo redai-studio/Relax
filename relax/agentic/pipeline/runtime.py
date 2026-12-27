@@ -10,11 +10,12 @@ import os
 import time
 import uuid
 from argparse import Namespace
+from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import Executor
 from dataclasses import dataclass, field
 from functools import partial
 from io import BytesIO
-from typing import Any, Awaitable, Callable, Dict, List, Literal, Sequence, Tuple, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import httpx
 import numpy as np
@@ -72,7 +73,10 @@ from relax.utils.score_centering import (
     resolve_score_centering_vocab_size,
     score_centering_enabled,
 )
-from relax.utils.types import Sample
+
+
+if TYPE_CHECKING:
+    from relax.utils.types import Sample
 
 
 logger = get_logger(__name__)
@@ -132,7 +136,6 @@ class AgenticCompilerResources:
 
 def load_agentic_compiler_resources(args: Namespace) -> AgenticCompilerResources:
     """Load compiler resources used by one SessionShard."""
-
     from relax.utils.data.processing_utils import configure_encode_executor, load_processor, load_tokenizer
 
     prepare_model_maybe_update_args(args, completeness="metadata")
@@ -1156,7 +1159,7 @@ def _build_session_specs(
     *,
     session_ids: Sequence[str],
     include_input_payload: bool,
-) -> Tuple[SessionSpec, ...]:
+) -> tuple[SessionSpec, ...]:
     shared_messages = _sample_messages(samples[0]) if include_input_payload else []
     session_specs = []
     for sample, session_id in zip(samples, session_ids, strict=True):
@@ -1190,7 +1193,7 @@ class _SessionShardBinding:
     actor_name: str
     handle: Any
     node_id: str = ""
-    group_streams: Dict[str, RuntimeGroupStream] = field(default_factory=dict)
+    group_streams: dict[str, RuntimeGroupStream] = field(default_factory=dict)
     observed_revision: int = 0
     revision_changed: asyncio.Event = field(default_factory=asyncio.Event)
     observer_task: asyncio.Task[None] | None = None
@@ -1230,7 +1233,7 @@ class RuntimeGroupStream:
     group_id: str
     shard: _SessionShardBinding
     first_request_barrier: asyncio.Future[bool]
-    session_results: Tuple[_SessionResultRef, ...]
+    session_results: tuple[_SessionResultRef, ...]
     interrupted: bool = False
     protected: bool = False
     dropping: bool = False
@@ -1244,7 +1247,6 @@ class RuntimeGroupStream:
 
 def agentic_eval_concurrency_from_args(args: Namespace, eval_group_size: int) -> int:
     """Resolve the resident Eval Group capacity for one dataset."""
-
     if args.agentic_eval_concurrency is not None:
         return args.agentic_eval_concurrency
     train_session_capacity = args.agentic_concurrency * args.n_samples_per_prompt
@@ -1258,7 +1260,7 @@ class RuntimeDomain:
         self,
         args: Namespace,
         rollout_mode: Literal["train", "eval"],
-        shards: List[_SessionShardBinding],
+        shards: list[_SessionShardBinding],
         concurrency: int,
         admission_coordinator: Any | None = None,
         *,
@@ -1312,7 +1314,7 @@ class RuntimeDomain:
         )
         # Include Prepare calls that are still building Session specs. Reserve
         # synchronously so concurrent callers cannot all choose an idle node.
-        self._reserved_group_shards: Dict[str, _GroupShardReservation] = {}
+        self._reserved_group_shards: dict[str, _GroupShardReservation] = {}
         self._progress_callback: Callable[[], None] = lambda: None
         self._state_changed = asyncio.Event()
         self._inventory = InventoryRecorder(args, rollout_mode)
@@ -1323,7 +1325,6 @@ class RuntimeDomain:
 
     def set_progress_callback(self, callback: Callable[[], None]) -> None:
         """Connect actor-local changes to the resident control loop."""
-
         self._progress_callback = callback
 
     @classmethod
@@ -1340,7 +1341,6 @@ class RuntimeDomain:
         Frequent control and terminal-data RPCs go directly to their Shard
         owners.
         """
-
         from ray import serve
 
         service = serve.get_app_handle(AGENTIC_CHAT_API_SERVICE_NAME)
@@ -1366,7 +1366,6 @@ class RuntimeDomain:
     @property
     def resident_group_count(self) -> int:
         """Derive Runtime residency from Shard group capabilities."""
-
         return sum(len(shard.group_streams) for shard in self._shards)
 
     @property
@@ -1404,9 +1403,8 @@ class RuntimeDomain:
             )
 
     @property
-    def interrupted_group_ids(self) -> Tuple[str, ...]:
+    def interrupted_group_ids(self) -> tuple[str, ...]:
         """Derive close credit from current handles and Shard tokens."""
-
         return tuple(
             stream.group_id for shard in self._shards for stream in shard.group_streams.values() if stream.interrupted
         )
@@ -1420,7 +1418,6 @@ class RuntimeDomain:
 
         Members may reach their first IR independently after registration.
         """
-
         prepare_started_at = time.monotonic()
         prepare_started_at_utc = utc_now()
         group_id = group_input.group_id
@@ -1603,7 +1600,6 @@ class RuntimeDomain:
     ) -> _GroupShardReservation:
         """Keep one Group owner while balancing pending and resident Groups by
         node."""
-
         self._raise_capacity_cleanup_error()
         while previous := self._reserved_group_shards.get(group_id):
             decision = previous.launch_decision
@@ -1638,8 +1634,8 @@ class RuntimeDomain:
                     if shard.observer_task is not None and shard.observer_task.done():
                         shard.observer_task.result()
                 await self._state_changed.wait()
-        node_load: Dict[str, int] = {}
-        shard_load: Dict[str, int] = {}
+        node_load: dict[str, int] = {}
+        shard_load: dict[str, int] = {}
         for previous in self._reserved_group_shards.values():
             shard = previous.shard
             node_id = getattr(shard, "node_id", "") or shard.actor_name
@@ -1668,7 +1664,7 @@ class RuntimeDomain:
             reservation.released.set()
             self._state_changed.set()
 
-    def _confirm_session_resources(self, stream: RuntimeGroupStream, session_ids: Tuple[str, ...]) -> None:
+    def _confirm_session_resources(self, stream: RuntimeGroupStream, session_ids: tuple[str, ...]) -> None:
         if self._session_capacity is None:
             return
         reservation = self._reserved_group_shards.get(stream.group_id)
@@ -1686,7 +1682,6 @@ class RuntimeDomain:
 
     async def lease_group(self, stream: RuntimeGroupStream, rollout_id: int) -> None:
         """Move one prepared group into Runtime and release its IR gate."""
-
         try:
             if stream.eager_session_generation:
                 if rollout_id != 0 or stream.closing or self._eager_closing or not self._eager_generation_open:
@@ -1705,7 +1700,6 @@ class RuntimeDomain:
 
     async def resume_generation(self, rollout_id: int) -> None:
         """Release the partial-resume gate for the same requests."""
-
         if self._standalone_eager_session_generation:
             if rollout_id != 0 or self._eager_closing:
                 raise RuntimeGroupError("Standalone eager generation cannot change step or reopen after shutdown")
@@ -1721,7 +1715,6 @@ class RuntimeDomain:
     async def pause_generation(self) -> None:
         """Seal train IR admission, abort active attempts, and join
         protection."""
-
         if self._standalone_eager_session_generation:
             raise RuntimeGroupError("Standalone eager generation supports permanent shutdown, not partial pause")
         await self._wait_for_no_protected_groups()
@@ -1731,7 +1724,6 @@ class RuntimeDomain:
 
     def _start_shard_observers(self) -> None:
         """Start the sole progress observer for each Ray Shard."""
-
         for shard in self._shards:
             if shard.observer_task is None:
                 shard.observer_task = asyncio.create_task(
@@ -1777,7 +1769,6 @@ class RuntimeDomain:
 
     def _apply_shard_progress(self, shard: _SessionShardBinding, progress: SessionShardProgress) -> None:
         """Apply control progress and dispatch terminal-data takes."""
-
         shard.observed_revision = progress.revision
         for group_progress in progress.groups:
             stream = shard.group_streams.get(group_progress.group_id)
@@ -1814,7 +1805,6 @@ class RuntimeDomain:
 
     async def _wait_for_no_protected_groups(self) -> None:
         """Join every protected Session around a train gate transition."""
-
         self._start_shard_observers()
         while any(stream.protected for shard in self._shards for stream in shard.group_streams.values()):
             self._state_changed.clear()
@@ -1826,7 +1816,7 @@ class RuntimeDomain:
                     observer_task.result()
             await self._state_changed.wait()
 
-    async def _wait_for_shard_revisions(self, target_revisions: List[int]) -> None:
+    async def _wait_for_shard_revisions(self, target_revisions: list[int]) -> None:
         """Join control RPCs with their event-stream observations."""
 
         async def wait_for_revision(shard: _SessionShardBinding, target_revision: int) -> None:
@@ -1848,7 +1838,6 @@ class RuntimeDomain:
 
     async def _stop_shard_observers(self) -> None:
         """Stop Shard observers during Runtime shutdown."""
-
         tasks = tuple(shard.observer_task for shard in self._shards if shard.observer_task is not None)
         remote_waiters = tuple(
             (shard, shard.state_change_ref)
@@ -1875,7 +1864,6 @@ class RuntimeDomain:
 
         A controlled drop can complete the group early.
         """
-
         try:
             session_export_refs = tuple(result.completion for result in stream.session_results)
             pending = set(session_export_refs)
@@ -2049,7 +2037,6 @@ class RuntimeDomain:
 
     async def trim_memory(self) -> None:
         """Run allocator maintenance on every borrowed SessionShard."""
-
         await asyncio.gather(
             *(shard.handle.trim_memory.remote() for shard in self._shards),
             return_exceptions=True,
@@ -2057,7 +2044,6 @@ class RuntimeDomain:
 
     async def debug_state(self) -> dict[str, Any]:
         """Project Shard refs into one debug dictionary."""
-
         shard_snapshots = tuple(await asyncio.gather(*(shard.handle.debug_state.remote() for shard in self._shards)))
         return {
             "session_capacity": self.session_capacity_snapshot(),
@@ -2120,7 +2106,6 @@ class RuntimeDomain:
 
     async def shutdown(self) -> None:
         """Release local ownership and give remote cleanup a bounded grace."""
-
         metric_shards = tuple(self._shards)
         try:
             await self._shutdown_runtime()
@@ -2162,7 +2147,6 @@ class RuntimeDomain:
 
     async def _release_shard_group(self, stream: RuntimeGroupStream) -> None:
         """Release driver refs after Shard export/drop commits."""
-
         stream.closing = True
         reservation = self._reserved_group_shards.get(stream.group_id)
         if reservation is not None:
@@ -2193,7 +2177,6 @@ class RuntimeDomain:
 
     async def _drop_prepared_group(self, stream: RuntimeGroupStream, task_name: str) -> None:
         """Drop a registered Prepare group and release its local stream."""
-
         if stream.shard.group_streams.get(stream.group_id) is not stream:
             return
         await finish_before_cancellation(self._drop_group_and_release(stream), task_name)
@@ -2201,10 +2184,9 @@ class RuntimeDomain:
 
 async def _take_session_results(
     stream: RuntimeGroupStream,
-    results: Tuple[_SessionResultRef, ...],
+    results: tuple[_SessionResultRef, ...],
 ) -> None:
     """Take one Group's announced results into stable local refs."""
-
     session_ids = tuple(result.session_id for result in results)
     try:
         session_results = await stream.shard.handle.take_session_results.remote(stream.group_id, session_ids)
@@ -2251,7 +2233,6 @@ def _resolve_session_export(
     session_result: SessionExportTransport | RuntimeGroupError | None,
 ) -> None:
     """Resolve one terminal result into its driver-owned ref."""
-
     completion = result.completion
     if completion.done():
         return

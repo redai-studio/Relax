@@ -1,6 +1,6 @@
-# Qwen4 DAPO Math RL
+# Qwen4 RL
 
-基于 GitHub `redai-studio/Relax` 的文本 RL recipe，先在 16 卡上验收，再做效果对照。参考 [Miles #5141](https://github.com/radixark/miles/pull/5141)，固定参考 head `f17b4cfec4f9a33e3dd4f8a362a8cefb71e815c9`。本目录不包含 SFT 或多模态效果验收。
+基于 GitHub `redai-studio/Relax` 的 DAPO Math 文本 RL recipe，先在 16 卡上验收，再做效果对照。参考 [Miles #5141](https://github.com/radixark/miles/pull/5141)，固定参考 head `f17b4cfec4f9a33e3dd4f8a362a8cefb71e815c9`。多模态 FP8 训练见 [OpenR1MM FP8](#openr1mm-fp8)。
 
 当前脚本直接加载官方 `qwen4_moe` checkpoint，训练与 rollout 均使用 **BF16 KV**。它不等价于 Miles 默认的 FP4 KV 训练，不能把 smoke 成功报告为已经复现其 95 步效果。原生接入沿用 [Relax #894](https://github.com/redai-studio/Relax/pull/894) 的模型注册和 tokenizer 适配思路，保留本实验的 BF16 数值路径。
 
@@ -104,3 +104,17 @@ QWEN4_TEST_MODEL_DIR=/path/to/Qwen4-35B-A3B pytest -q \
 ```
 
 这需要包含本 PR 补丁的 Megatron / SGLang 环境。未指定本地模型目录时，依赖真实 tokenizer / processor 文件的用例会明确跳过。
+
+## OpenR1MM FP8
+
+在已有的 2 × 8 H800 Ray 集群 head 上提交。`MODEL_DIR` 指向原始 BF16 HF 目录，需包含 `model.safetensors.index.json` 和 PLE 分片。`PROMPT_SET` 直接指向含 `prompt`、`image` 和 `label` 的 OpenR1MM parquet 文件。
+
+```bash
+export MODEL_DIR=/path/to/Qwen4-35B-A3B
+export PROMPT_SET=/path/to/openr1mm.parquet
+bash examples/models/qwen4/scripts/run-qwen4-35B-A3B-openr1mm-fp8-16xh800.sh
+```
+
+默认跑 2 步 GRPO，每步 128 题 × 8 条，global batch 1024，context 32768。训练使用 TP2 / PP2 / CP4 / EP8 / ETP1，rollout 使用 TP2 / EP2，开启 R3，保留 BF16 KV，关闭 MTP。只有路由专家使用 blockwise FP8，权重同步时在线量化。
+
+使用包含最新 `docker/patch/sglang/v1.0.0.patch` 的镜像。`--sglang-qwen4-preload-ple` 让 Rollout 在 dummy 初始化时从 HF 预加载冻结的 PLE 大表。默认 `VERIFY_REFIT=1`，前两次同步后抽查每层一个本地专家的权重和 scale。设为 `VERIFY_REFIT=0` 时不加载外部模型包，仍预加载 PLE。跑 3 步时设置 `NUM_ROLLOUT=3`。

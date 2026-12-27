@@ -10,7 +10,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any
 from uuid import uuid4
 
 import httpx
@@ -30,7 +30,7 @@ _GENRM_INITIAL_BACKOFF_SEC = 0.5
 logger = get_logger(__name__)
 
 # Module-level singleton to avoid creating a new client per request
-_genrm_client: Optional["GenRMClient"] = None
+_genrm_client: "GenRMClient | None" = None
 
 
 # Expire idle judge connections before SGLang's default five-second timeout.
@@ -156,7 +156,7 @@ class GenRMClient:
     event loop in async rollout contexts.
     """
 
-    def __init__(self, service_url: Optional[str] = None, timeout: float = 1800.0):
+    def __init__(self, service_url: str | None = None, timeout: float = 1800.0):
         """Initialize GenRM client.
 
         Args:
@@ -186,8 +186,8 @@ class GenRMClient:
     async def generate(
         self,
         messages: list[dict],
-        sampling_params: Optional[dict] = None,
-        route_key: Optional[str] = None,
+        sampling_params: dict | None = None,
+        route_key: str | None = None,
     ) -> str:
         """Async generate response for given chat messages.
 
@@ -316,7 +316,7 @@ class GenRMClient:
         self.close()
 
 
-def get_genrm_client(service_url: Optional[str] = None, timeout: float = 1800.0) -> GenRMClient:
+def get_genrm_client(service_url: str | None = None, timeout: float = 1800.0) -> GenRMClient:
     """Get or create a singleton GenRM client.
 
     Uses module-level caching to avoid creating a new HTTP client and

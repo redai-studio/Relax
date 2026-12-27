@@ -143,6 +143,7 @@ def convert_megatron_to_sglang_target_modules(
 
     Args:
         megatron_modules: List of Megatron-style module names.
+        model_type: For ``qwen4_moe``, map ``in_proj`` to both ``in_proj_qkvz`` and ``in_proj_ba``.
 
     Returns:
         List of SGLang-style module names with duplicates removed.
@@ -210,6 +211,7 @@ def repack_gdn_adapter_for_sglang(
 
     Args:
         adapter: HF-named adapter tensors as returned by ``bridge.export_adapter_weights``.
+        model_type: For ``qwen4_moe``, retain the gate weights as ``in_proj_ba``.
 
     Returns:
         The adapter with every GDN ``in_proj`` group replaced by its fused counterpart.
@@ -509,8 +511,10 @@ def write_hf_peft_adapter(
     Args:
         merged: Full (TP-gathered, PP-merged) adapter tensors keyed by HF name.
         adapter_dir: Target directory (created if missing).
-        lora_rank/lora_alpha/target_modules/lora_dropout: PEFT config written to
-            ``adapter_config.json`` (HF-style target module names).
+        lora_rank: Rank of the LoRA adapter matrices.
+        lora_alpha: Scaling parameter for the LoRA update.
+        target_modules: HF-style names of the modules targeted by the adapter.
+        lora_dropout: Dropout probability for the LoRA layers.
         task_type: PEFT task type; ``FEATURE_EXTRACTION`` for diffusion DiTs.
 
     Returns:

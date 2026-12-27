@@ -5,12 +5,10 @@
 from __future__ import annotations
 
 import json
-import socket
 import threading
 import time
 from collections import Counter
 from concurrent.futures import Future
-from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from types import SimpleNamespace
@@ -51,12 +49,6 @@ from relax.distributed.delta_weight_sync.sparse_gather import (
 
 _LOADER = "relax.backends.sglang.delta_weight_sync.delta_loader.control"
 _INFO_OK = {"custom_weight_loader": [_LOADER]}
-
-
-def _free_port() -> int:
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def _ok_reply(op: str, replies: list[dict]) -> dict:
@@ -232,8 +224,8 @@ def test_snapshot_bank_spare_reuse_and_signed_zero():
     assert idx_nan.tolist() == [0] and torch.isnan(vals_nan).all()
 
 
-def _gloo_gather_worker(rank: int, world_size: int, port: int, result_q) -> None:
-    dist.init_process_group(backend="gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world_size)
+def _gloo_gather_worker(rank: int, world_size: int, init_method: str, result_q) -> None:
+    dist.init_process_group(backend="gloo", init_method=init_method, rank=rank, world_size=world_size)
     try:
         group = dist.new_group(ranks=list(range(world_size)), backend="gloo")
         idx = torch.tensor([0, 2] if rank == 0 else [1, 3], dtype=torch.int64)
@@ -253,10 +245,10 @@ def _gloo_gather_worker(rank: int, world_size: int, port: int, result_q) -> None
         dist.destroy_process_group()
 
 
-def _gloo_asymmetric_budget_worker(rank: int, world: int, port: int, result_q) -> None:
+def _gloo_asymmetric_budget_worker(rank: int, world: int, init_method: str, result_q) -> None:
     from relax.backends.megatron.weight_update.delta_weight_sync.source import BridgeShardSource
 
-    dist.init_process_group(backend="gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world)
+    dist.init_process_group(backend="gloo", init_method=init_method, rank=rank, world_size=world)
     try:
         group = dist.new_group(ranks=list(range(world)), backend="gloo")
         src = BridgeShardSource(iterator=SimpleNamespace(), param_filter=None)
@@ -284,9 +276,9 @@ def _gloo_asymmetric_budget_worker(rank: int, world: int, port: int, result_q) -
         dist.destroy_process_group()
 
 
-def test_sparse_gather_gloo_two_ranks():
+def test_sparse_gather_gloo_two_ranks(tmp_path):
     q = mp.get_context("spawn").Queue()
-    mp.spawn(_gloo_gather_worker, args=(2, _free_port(), q), nprocs=2, join=True)
+    mp.spawn(_gloo_gather_worker, args=(2, (tmp_path / "gather").as_uri(), q), nprocs=2, join=True)
     assert q.get(timeout=10) == ([0, 2, 1, 3], [1.0, 2.0, 3.0, 4.0])
 
     # Tiny gather budget must reject empty-local ranks AND non-publisher DP replicas symmetrically.
@@ -303,7 +295,7 @@ def test_sparse_gather_gloo_two_ranks():
         )
 
     q2 = mp.get_context("spawn").Queue()
-    mp.spawn(_gloo_asymmetric_budget_worker, args=(2, _free_port(), q2), nprocs=2, join=True)
+    mp.spawn(_gloo_asymmetric_budget_worker, args=(2, (tmp_path / "budget").as_uri(), q2), nprocs=2, join=True)
     msgs = dict((q2.get(timeout=10), q2.get(timeout=10)))
     assert "Sparse gather budget" in msgs[0] and "Sparse gather budget" in msgs[1]
 
@@ -700,8 +692,8 @@ def test_driver_lifecycle_pool_layout_and_pipelined_error_priority(monkeypatch):
         dist.destroy_process_group()
 
 
-def _mixed_error_consensus_worker(rank: int, port: int, result_q) -> None:
-    dist.init_process_group(backend="gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=3)
+def _mixed_error_consensus_worker(rank: int, init_method: str, result_q) -> None:
+    dist.init_process_group(backend="gloo", init_method=init_method, rank=rank, world_size=3)
     try:
         gloo = dist.new_group(backend="gloo")
         err = NativeFullFallback("budget") if rank == 0 else (RuntimeError("alloc") if rank == 1 else None)
@@ -714,9 +706,9 @@ def _mixed_error_consensus_worker(rank: int, port: int, result_q) -> None:
         dist.destroy_process_group()
 
 
-def test_sync_group_error_mixed_fallback_and_hard_error_raises_hard_uniformly():
+def test_sync_group_error_mixed_fallback_and_hard_error_raises_hard_uniformly(tmp_path):
     q = mp.get_context("spawn").Queue()
-    mp.spawn(_mixed_error_consensus_worker, args=(_free_port(), q), nprocs=3, join=True)
+    mp.spawn(_mixed_error_consensus_worker, args=((tmp_path / "gloo").as_uri(), q), nprocs=3, join=True)
     assert sorted(q.get(timeout=15) for _ in range(3)) == [
         (0, "RuntimeError"),
         (1, "RuntimeError"),
