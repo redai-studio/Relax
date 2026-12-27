@@ -17,6 +17,18 @@ fi
 export RELAX_QWEN38_FLA_CONV_CACHE_REUSE="${RELAX_QWEN38_FLA_CONV_CACHE_REUSE:-1}"
 export RELAX_QWEN38_PLE_STREAMED="${RELAX_QWEN38_PLE_STREAMED:-1}"
 
+# Select both cuBLAS libraries from the same CUDA distribution for the worker process.
+qwen38_cublas_preload() {
+    local lib
+    for lib in libcublasLt.so.13 libcublas.so.13; do
+        [[ -r "${QWEN38_CUBLAS_LIB_DIR}/${lib}" ]] || {
+            echo "Missing ${QWEN38_CUBLAS_LIB_DIR}/${lib}" >&2
+            return 2
+        }
+    done
+    printf '%s' "${QWEN38_CUBLAS_LIB_DIR}/libcublasLt.so.13:${QWEN38_CUBLAS_LIB_DIR}/libcublas.so.13${LD_PRELOAD:+:${LD_PRELOAD}}"
+}
+
 MODEL_ARGS=(
     --num-layers 48
     --hidden-size 2560

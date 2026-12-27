@@ -27,12 +27,15 @@ def _copy_prefix(X, Y, STRIDE: tl.constexpr, WIDTH: tl.constexpr, BLOCK: tl.cons
 
 class _ProjectionSplit(torch.autograd.Function):
     @staticmethod
-    def forward(ctx: Any, mixed: torch.Tensor, sizes: tuple, quantizer: Any, two_planes: bool) -> tuple:
+    def forward(
+        ctx: Any, mixed: torch.Tensor, sizes: tuple, quantizer: Any, two_planes: bool, stats: Any = None
+    ) -> tuple:
         if mixed.ndim != 3 or mixed.size(1) != 1 or mixed.shape[-1] != sum(sizes):
             raise RuntimeError("Expected packed single-sample projection")
         if mixed.dtype != torch.bfloat16 or not mixed.is_contiguous() or not mixed.is_cuda:
             raise RuntimeError("Expected contiguous CUDA BF16 projection")
         ctx.set_materialize_grads(False)
+        ctx.stats = stats
         ctx.numel = mixed.numel()
         ctx.sizes = sizes
         ctx.quantizer = quantizer
@@ -43,6 +46,8 @@ class _ProjectionSplit(torch.autograd.Function):
         else:
             raise RuntimeError("Incompatible packed split")
         if two_planes:
+            if stats is not None:
+                stats.split_gemms["GDN" if sizes == GDN else "QSA"] += 1
             # The paired TE GEMM wrote two contiguous BF16 matrices to this storage.
             rows = mixed.size(0)
             first, rest = mixed.view(-1).split((rows * sizes[0], rows * sum(sizes[1:])))
@@ -58,11 +63,12 @@ class _ProjectionSplit(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, *parts: torch.Tensor | None) -> tuple:
+        no_grad = (None,) * (len(ctx.needs_input_grad) - 1)
         if any(t is None for t in parts):
             # Unused branches still occupy their original columns in the input gradient.
             ref = next((t for t in parts if t is not None), None)
             if ref is None:
-                return None, None, None, None
+                return None, *no_grad
             parts = tuple(
                 t if t is not None else ref.new_zeros((*ref.shape[:-1], width))
                 for t, width in zip(parts, ctx.sizes, strict=True)
@@ -74,10 +80,12 @@ class _ProjectionSplit(torch.autograd.Function):
         ):
             # Preserve ordinary autograd when the measured split layout is not available.
             result = torch.cat(parts, dim=-1).reshape(-1, 1, sum(ctx.sizes))
-            return result, None, None, None
+            return result, *no_grad
         mats = tuple(t.view(-1, w) for t, w in zip(parts, ctx.sizes, strict=True))
         value = join_e5m2(mats, ctx.quantizer)
-        return value, None, None, None
+        if ctx.stats is not None:
+            ctx.stats.completed["GDN" if ctx.sizes == GDN else "QSA"] += 1
+        return value, *no_grad
 
 
 def _validate_split(parent: Any, layer: Any, is_gdn: bool) -> None:
@@ -153,7 +161,7 @@ def _prefix_gemm(
 
 
 def _project(
-    layer: torch.nn.Module, x: torch.Tensor, *, layout: tuple[int, ...], quantizer: Any
+    layer: torch.nn.Module, x: torch.Tensor, *, layout: tuple[int, ...], quantizer: Any, stats: Any = None
 ) -> tuple[torch.Tensor, Callable]:
     """Keep the output layout local to this invocation, including during
     recomputation."""
@@ -168,7 +176,7 @@ def _project(
     def split(mixed: torch.Tensor, sizes: tuple[int, ...]) -> tuple:
         if tuple(sizes) != layout:
             raise RuntimeError("Qwen3.8 projection layout changed")
-        return _ProjectionSplit.apply(mixed, layout, quantizer, two_planes)
+        return _ProjectionSplit.apply(mixed, layout, quantizer, two_planes, stats)
 
     # Limit the extra TP2 GEMM launches to the validated 128K training pack.
     if layer.training and x.shape == (65536, 1, layer.in_features):
@@ -178,7 +186,7 @@ def _project(
     return mixed, split
 
 
-def install(modules: dict[str, torch.nn.Module], targets: dict[str, torch.nn.Module]) -> None:
+def install(modules: dict[str, torch.nn.Module], targets: dict[str, torch.nn.Module], *, stats: Any = None) -> None:
     """Pair the layout producer and consumer only after checking all
     projections."""
     from transformer_engine.common.recipe import Float8CurrentScaling, Format
@@ -202,7 +210,7 @@ def install(modules: dict[str, torch.nn.Module], targets: dict[str, torch.nn.Mod
                 raise RuntimeError("QSA output projection requires TE quantized input reuse")
             reuse.append(layer)
     for layer, layout in splits:
-        layer._relax_fp8_projection = partial(_project, layout=layout, quantizer=quantizer)
+        layer._relax_fp8_projection = partial(_project, layout=layout, quantizer=quantizer, stats=stats)
     for layer in reuse:
         # Retain the E4M3 input from recompute until dW instead of quantizing BF16 again.
         layer.save_original_input = False

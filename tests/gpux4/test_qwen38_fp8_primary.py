@@ -125,7 +125,7 @@ def _check_compact_muon_sync(model, config, args):
     from megatron.core.tensor_parallel.layers import set_defaults_if_not_set_tensor_model_parallel_attributes
     from megatron.training.training import wrap_model_chunks_with_ddp
 
-    from relax.backends.megatron.model import _sync_loaded_mxfp8_params
+    from relax.backends.megatron.model import _sync_loaded_quantized_params
     from relax.models.qwen3_8.precision import configure_fp8
 
     configure_fp8(model, args)
@@ -166,7 +166,7 @@ def _check_compact_muon_sync(model, config, args):
             for group in owner.param_groups:
                 for master in group["params"]:
                     master.fill_(value)
-    _sync_loaded_mxfp8_params(mixed)
+    _sync_loaded_quantized_params(mixed)
     for parameter in model.parameters():
         expected = -0.25 if parameter is model.ple.weight else 0.75
         torch.testing.assert_close(parameter.float(), torch.full_like(parameter.float(), expected), rtol=0, atol=0)

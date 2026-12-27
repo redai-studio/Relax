@@ -223,11 +223,14 @@ PERF_ARGS=(
     --recompute-granularity full
     --recompute-method uniform
     --recompute-num-layers 1
-    --freeze-vision-model
-    --freeze-vision-projection
-    --freeze-params-name-list 'self_attention\.indexer\.' '(^|\.)per_layer_embedding\.'
     --no-rope-fusion
 )
+if [[ "${QWEN38_TRAIN_FULL_MODEL:-0}" != 1 ]]; then
+    PERF_ARGS+=(
+        --freeze-vision-model --freeze-vision-projection
+        --freeze-params-name-list 'self_attention\.indexer\.' '(^|\.)per_layer_embedding\.'
+    )
+fi
 
 GRPO_ARGS=(
     --advantage-estimator grpo
