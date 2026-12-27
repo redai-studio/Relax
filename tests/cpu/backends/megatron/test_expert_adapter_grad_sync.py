@@ -15,14 +15,11 @@ from megatron.bridge.peft.utils import mark_expert_parallel_replicated
 from megatron.core.optimizer.optimizer import MegatronOptimizer, copy_optimizer_param_metadata
 from megatron.core.transformer.transformer_config import TransformerConfig
 
+from relax.backends.megatron import model as training
 from relax.utils.training.lora_grad_sync import exclude_replicated_expert_adapter_grads_from_norm
 
 
 def _expert_adapter_worker(rank: int, rendezvous: str) -> None:
-    # Keep this lazy: model imports checkpoint, which patches torch
-    # ShardedTensor/EnumerableShardingSpec at import time; only spawned workers need it.
-    from relax.backends.megatron import model as training
-
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     try:
