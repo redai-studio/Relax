@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """Keep native Ray submission semantics, but require synchronous success."""
 
@@ -91,11 +90,15 @@ def main() -> int:
         return 1
 
 
-if __name__ == "__main__":
+def cli_main() -> int:
     if sys.argv[1:] == ["--relax-check-status"]:
         check_status()
-    else:
-        try:
-            sys.exit(main())
-        except KeyboardInterrupt:
-            sys.exit(130)
+        return 0
+    try:
+        return main()
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(cli_main())

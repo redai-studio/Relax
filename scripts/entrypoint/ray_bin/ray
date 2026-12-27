@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+"""Executable PATH shim for the Ray CLI wrapper."""
+
+import sys
+
+from ray_wrapper import cli_main
+
+
+if __name__ == "__main__":
+    sys.exit(cli_main())
