@@ -64,17 +64,19 @@ MAX_ANSWER_LEN = 500
 _ANSWER_LINE_RE = re.compile(r"Answer\s*:\s*(.+?)(?:\n|$)", re.IGNORECASE)
 _FEW_SHOT_CONTINUATION_RE = re.compile(r"(?:^|\n)\s*\[Question\]\s*:", re.IGNORECASE)
 _JUDGEMENT_LABEL_RE = re.compile(
-    r"(?:\*{1,2}\bJudg(?:e)?ment(?:\s*:\*{1,2}|\*{1,2}\s*:|\s*:)|\bJudg(?:e)?ment\s*:)\s*",
+    r"(?:\*{1,2})?\bJudg(?:e)?ment(?:\s*:\*{1,2}|\*{1,2}\s*:|\s*:)\s*",
     re.IGNORECASE,
 )
-_WRAPPED_BINARY_TOKEN = r"(?:\\boxed\{([01])\}|\*\*([01])\*\*|\*([01])\*|`([01])`|([01]))"
+_WRAPPED_BINARY_TOKEN = (
+    r"(?:\$(?:\\boxed\{([01])\}|([01]))\$|\\boxed\{([01])\}|\*\*([01])\*\*|\*([01])\*|`([01])`|([01]))"
+)
 _STANDALONE_LINE_VERDICT_RE = re.compile(rf"^{_WRAPPED_BINARY_TOKEN}(?:/1)?(?:\.(?!\d))?(?:<[|｜/][^>\n]*>)?\s*$")
 _LEADING_VERDICT_RE = re.compile(
     rf"^{_WRAPPED_BINARY_TOKEN}"
     r"(?:"
-    r"(?=$|[.,:;!?](?!\d)|<(?=[|｜/])|\*{1,2}(?=$|\s|[.,:;!?](?!\d)))"
-    r"|(?=/1(?=$|\s|[.,:;!?](?!\d)|<(?=[|｜/])))"
-    r"|(?=\n|[^\S\n]+(?!(?:!=|==|[=<>+\-*^]|/(?!1(?=$|\s|[.,:;!?](?!\d)|<(?=[|｜/]))))))"
+    r"(?=$|[.,:;?](?!\d)|!(?![\d=])|<(?=[|｜/])|\*{1,2}(?=$|\s|[.,:;?](?!\d)|!(?![\d=])))"
+    r"|(?=/1(?=$|\s|[.,:;?](?!\d)|!(?![\d=])|<(?=[|｜/])))"
+    r"|(?=\n|[^\S\n]+(?!(?:[^\S\n]|!=|==|[=<>+\-*^]|/(?!1(?=$|\s|[.,:;?](?!\d)|!(?![\d=])|<(?=[|｜/]))))))"
     r")"
 )
 
@@ -96,15 +98,22 @@ def parse_judgement(judge_response: str) -> tuple[float, int, str]:
         return 0.0, 0, ""
 
     text = judge_response.strip()
-    if "</think>" in text:
-        text = text.rsplit("</think>", 1)[1].strip()
-    if "<think>" in text:
-        logger.warning(f"GenRM response format unrecognized: {judge_response!r}")
-        return 0.0, 0, ""
+    if text.startswith("<think>"):
+        while text.startswith("<think>"):
+            if "</think>" not in text:
+                logger.warning(f"GenRM response format unrecognized: {judge_response!r}")
+                return 0.0, 0, ""
+            text = text.split("</think>", 1)[1].strip()
+    elif "</think>" in text:
+        before_close, after_close = text.split("</think>", 1)
+        if "<think>" not in before_close:
+            text = after_close.strip()
 
     # Drop any hallucinated continuation of the few-shot prompt template.
     text = _FEW_SHOT_CONTINUATION_RE.split(text, maxsplit=1)[0].strip()
-    if not text:
+    if "</think>" in text:
+        text = text.rsplit("</think>", 1)[1].strip()
+    if "<think>" in text or not text:
         logger.warning(f"GenRM response format unrecognized: {judge_response!r}")
         return 0.0, 0, ""
 
