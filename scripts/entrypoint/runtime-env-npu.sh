@@ -4,11 +4,12 @@
 # Sourced by the 910C colocated recipes. Keep model and topology choices in the caller.
 setup_910c_env() {
     # Non-interactive SSH can start with the system Python and an empty CANN environment.
-    export PATH="/usr/local/python3.12.15/bin:$PATH"
+    local python_bins=(/usr/local/python3.12.*/bin)
+    export PATH="${python_bins[0]}:$PATH"
     source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null
-    source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh >/dev/null
+    source /usr/local/Ascend/cann/share/info/ascendnpu-ir/bin/set_env.sh >/dev/null
     source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 >/dev/null
-    local qsa_vendor=${QWEN38_FUSED_TRAIN_OPP_PATH:-/usr/local/Ascend/cann-9.2.0/opp/vendors/qwen38_qsa_hc_transformer}
+    local qsa_vendor=${QWEN38_FUSED_TRAIN_OPP_PATH:-$ASCEND_OPP_PATH/vendors/qwen38_qsa_hc_transformer}
     local hm_vendor=/usr/local/hyper-multicore/lib/vendors/hyper_multicore_nn
     export ASCEND_CUSTOM_OPP_PATH="$hm_vendor:$qsa_vendor${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
     local shmem=/usr/local/hyper-multicore/shmem/lib
@@ -38,6 +39,15 @@ print(next((name for name, addrs in psutil.net_if_addrs().items()
     export TP_SOCKET_IFNAME=${TP_SOCKET_IFNAME:-$HCCL_SOCKET_IFNAME}
     export HCCL_CONNECT_TIMEOUT=1200 RAY_DEDUP_LOGS=0
     export ASCEND_COREDUMP_SIGNAL=${ASCEND_COREDUMP_SIGNAL:-none}
+}
+
+enable_910c_fla_ops() {
+    local site_packages fla_vendor
+    site_packages=$(python3 -c 'import sysconfig; print(sysconfig.get_path("platlib"))')
+    fla_vendor="$site_packages/fla_npu/opp/vendors/fla_npu_transformer"
+    if [[ -d $fla_vendor ]]; then
+        export ASCEND_CUSTOM_OPP_PATH="$fla_vendor${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
+    fi
 }
 
 _RELAX_910C_COMMON_ENV=(

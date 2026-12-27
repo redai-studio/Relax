@@ -14,8 +14,7 @@ import os
 import re
 import types
 from argparse import Namespace
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import replace
 from typing import Any
@@ -26,7 +25,8 @@ import torch.nn.functional
 
 from relax.backends.fsdp_turbo.models.glm5_next import build_glm5_next_turbo, glm5_next_token_nll, is_glm5_next
 from relax.backends.fsdp_turbo.router_precision import enable_qwen4_router_fp32
-from relax.backends.fsdp_turbo.sft_options import get_sft_model_options
+from relax.backends.fsdp_turbo.sft_options import SFTModelOptions, get_sft_model_options, set_sft_model_options
+from relax.backends.fsdp_turbo.turbo_config_utils import validate_turbo_config
 from relax.engine.sft.runtime import is_sft_mode
 from relax.utils.device import make_current_torch_device
 from relax.utils.env import Envs
@@ -69,10 +69,13 @@ def _pad_batch(
     tokens: Sequence[torch.Tensor],
     device: torch.device,
     pad_id_token: int | None = None,
+    *,
+    pad_multiple: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Right-pad tokens with ``pad_id_token``, using zero when it is
     omitted."""
     max_len = max(int(t.numel()) for t in tokens)
+    max_len += -max_len % pad_multiple
     input_ids = torch.full(
         (len(tokens), max_len), 0 if pad_id_token is None else pad_id_token, dtype=torch.long, device=device
     )
@@ -1308,6 +1311,15 @@ def sft_microbatch_loss(
     Positive ``mtp_loss_scaling`` adds the CP-aware MTP loss stashed by the
     patched forward.
     """
+    forward_nll = get_sft_model_options(model).native_nll
+    if forward_nll is not None:
+        nll_sums, token_counts = forward_nll(model, rollout_data, microbatch, device)
+        if not per_token_loss and nll_sums.numel() != len(microbatch):
+            raise ValueError("A native batch-mean head needs --calculate-per-token-loss for multi-sample SFT.")
+        return _normalize_sft_loss(
+            model, nll_sums, token_counts, num_local_samples, per_token_loss, step_token_count, None
+        )
+
     performance = getattr(getattr(model, "config", None), "relax_performance", None)
     if len(microbatch) > 1 and getattr(performance, "use_packing", False):
         from .packed_sft import packed_sft_loss
@@ -1342,6 +1354,20 @@ def sft_microbatch_loss(
         token_counts = token_counts.detach()
         dist.all_reduce(token_counts, op=dist.ReduceOp.SUM, group=ulysses_group)
 
+    return _normalize_sft_loss(
+        model, nll_sums, token_counts, num_local_samples, per_token_loss, step_token_count, mtp_loss_scaling
+    )
+
+
+def _normalize_sft_loss(
+    model: torch.nn.Module,
+    nll_sums: torch.Tensor,
+    token_counts: torch.Tensor,
+    num_local_samples: int,
+    per_token_loss: bool,
+    step_token_count: float | None,
+    mtp_loss_scaling: float | None,
+) -> tuple[torch.Tensor, dict[str, float]]:
     if per_token_loss:
         # Normalize the raw token sum by the grad-free whole-step constant.
         if step_token_count is None or float(step_token_count) <= 0:
@@ -1362,7 +1388,7 @@ def sft_microbatch_loss(
     else:
         sample_losses = nll_sums / token_counts.clamp(min=1.0)
         mean_loss = sample_losses.mean()
-        loss = mean_loss * (len(microbatch) / num_local_samples)
+        loss = mean_loss * (len(nll_sums) / num_local_samples)
         metrics = {"loss": float(mean_loss.detach().item())}
 
     mtp_loss = _take_mtp_loss(model) if mtp_loss_scaling else None
@@ -1372,10 +1398,10 @@ def sft_microbatch_loss(
             # by its token share in per-token mode.
             micro_share = float(mb_token_count.item()) / float(step_token_count)
         else:
-            micro_share = len(microbatch) / num_local_samples
+            micro_share = len(nll_sums) / num_local_samples
         loss = loss + mtp_loss_scaling * mtp_loss * micro_share
         metrics["mtp_loss"] = float(mtp_loss.detach().item())
-        metric_weight = float(mb_token_count.item()) if per_token_loss else float(len(microbatch))
+        metric_weight = float(mb_token_count.item()) if per_token_loss else float(len(nll_sums))
         metrics["mtp_numerator"] = metrics["mtp_loss"] * metric_weight
         metrics["mtp_denominator"] = metric_weight
     return loss, metrics
@@ -1393,6 +1419,11 @@ def sft_microbatch_nll_stats(
     PPL is ``exp(sum / count)`` after the DP-wide sum. Ulysses CP statistics
     are already CP-reduced; the actor's later deduplication counts tokens once.
     """
+    forward_nll = get_sft_model_options(model).native_nll
+    if forward_nll is not None:
+        nll_sums, token_counts = forward_nll(model, rollout_data, microbatch, device)
+        return float(nll_sums.sum().item()), int(token_counts.sum().item())
+
     performance = getattr(getattr(model, "config", None), "relax_performance", None)
     if len(microbatch) > 1 and getattr(performance, "use_packing", False):
         from .packed_sft import packed_sft_nll_stats
@@ -2190,6 +2221,11 @@ def _is_deepseek_v4(hf_config) -> bool:
     return False
 
 
+def _is_deepseek_v41(hf_config: Any) -> bool:
+    """V4.1 SFT requires the composite text and vision config."""
+    return hf_config.model_type == "deepseek_v41"
+
+
 def _apply_param_freeze(model: torch.nn.Module, args: Namespace) -> None:
     """Apply parameter freeze regexes to HF names before FSDP2 sharding.
 
@@ -2606,64 +2642,31 @@ def _restore_qwen4_exp_nonpersistent_buffers(model: torch.nn.Module, device: str
     logger.info(f"[qwen4_exp] restored non-persistent rotary buffers on {len(restored)} modules")
 
 
-@contextmanager
-def _qwen4_exp_fsdp_order(model: torch.nn.Module, distributed: Any) -> Iterator[None]:
-    """Shard children first and resolve expert ownership in parent-first
-    order."""
+def _configure_qwen4_forward_prefetch(model: torch.nn.Module, distributed: Any) -> None:
+    """Keep the optional vision tower off Qwen's text prefetch path."""
+    plan = distributed.fsdp_plan
+    if not plan.num_to_forward_prefetch or plan.prefetch_modules is not None:
+        return
+
     from fsdp_turbo.distributed.fully_shard_parallel import fully_shard_parallel as fsp
 
-    get_modules = fsp.get_fsdp_modules
-    dense: dict[torch.nn.Module, dict] = {}
+    # Turbo already shards children first and assigns experts to their nearest layer.
+    # Reuse its grouping after wrapping, leaving backward prefetch and its hooks intact.
+    ignored, _ = fsp.get_ignored_modules(model, plan)
+    modules = fsp.get_fsdp_modules(model, plan, ignored)
+    order = fsp.get_prefetch_order(model, modules, plan)
+    shards = dict.fromkeys(unit for _, unit in fsp._post_order_traverse(model) if unit in modules)
+    units = fsp.get_layer_prefetch_units(model, order, shards, distributed.ep_plan)
 
-    def _post_order(root: torch.nn.Module, fsdp_plan: Any, ignored_modules: set[str]) -> dict:
-        modules = get_modules(root, fsdp_plan, ignored_modules)
-        if root is not model:
-            return modules
-        # Turbo needs the original parent-first order to find each expert's nearest enclosing layer.
-        dense.update(modules)
-        return {unit: modules[unit] for _, unit in fsp._post_order_traverse(root) if unit in modules}
-
-    set_prefetch = fsp.set_modules_to_prefetch
-
-    def _configure(root, modules, plan, experts, moe_blocks):
-        if root is not model:
-            return set_prefetch(root, modules, plan, experts, moe_blocks)
-
-        # Turbo reuses these mappings for backward hooks and forward A2A waits.
-        if distributed.ep_plan is not None and distributed.ep_plan.apply_efsdp_modules:
-            owners, blocks = fsp.get_layer_expert_units(root, distributed.ep_plan, dense)
-            experts.clear()
-            experts.update(owners)
-            moe_blocks.clear()
-            moe_blocks.update(blocks)
-
-        if not plan.num_to_forward_prefetch:
-            return set_prefetch(root, modules, plan, experts, moe_blocks)
-        if plan.num_to_backward_prefetch:
-            set_prefetch(root, modules, replace(plan, num_to_forward_prefetch=0), experts, moe_blocks)
-
-        forward = replace(plan, num_to_backward_prefetch=0)
-        modules.clear()
-        if plan.prefetch_modules is None:
-            # Vision is optional. Only prefetch its blocks once the tower actually runs.
-            visual = getattr(model.model, "visual", None)
-            if visual is not None:
-                vision = {unit: dense.pop(unit) for unit in visual.modules() if unit in dense}
-                if vision:
-                    set_prefetch(root, vision, forward, experts, moe_blocks)
-            for unit in (model.model, model.model.get_input_embeddings()):
-                if unit in dense:
-                    modules[unit] = dense[unit]
-        modules.update(dense)
-        set_prefetch(root, modules, forward, experts, moe_blocks)
-
-    fsp.get_fsdp_modules = _post_order
-    fsp.set_modules_to_prefetch = _configure
-    try:
-        yield
-    finally:
-        fsp.get_fsdp_modules = get_modules
-        fsp.set_modules_to_prefetch = set_prefetch
+    visual = getattr(model.model, "visual", None)
+    vision = set(visual.modules()) if visual is not None else set()
+    # Qwen looks up embeddings before calling the language model. Each tower
+    # starts its own prefetches only when it runs.
+    first = (model.model, model.model.get_input_embeddings())
+    text = list(dict.fromkeys(unit for unit in (*first, *order) if unit in units and unit not in vision))
+    forward = replace(plan, num_to_backward_prefetch=0, backward_prefetch_on_moe_input=False)
+    fsp.set_modules_to_prefetch(forward, [unit for unit in order if unit in vision], [], units)
+    fsp.set_modules_to_prefetch(forward, text, [], units)
 
 
 def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
@@ -2780,11 +2783,9 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
         from fsdp_turbo.models.qwen.modeling_qwen4_exp import materialize_ngram_embedding_on_cpu
 
         materialize_ngram_embedding_on_cpu(model, dtype=torch.bfloat16, hf_dir=model_path, freeze=False)
-    with (
-        attention_recompute_policy(turbo_config, performance_options),
-        _qwen4_exp_fsdp_order(model, turbo_config.distributed),
-    ):
+    with attention_recompute_policy(turbo_config, performance_options):
         turbo = FSDPTurbo(config=turbo_config, model=model)
+    _configure_qwen4_forward_prefetch(turbo.model, turbo_config.distributed)
 
     if performance_options.token_chunk_size:
         from .performance_ops.token_chunks import initialize_token_distribution
@@ -2842,8 +2843,21 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     return turbo
 
 
-def build_turbo_model(args: Namespace, turbo_config, hf_config) -> torch.nn.Module:
+def build_turbo_model(args: Namespace, turbo_config, hf_config, *, tokenizer: Any = None) -> torch.nn.Module:
     """Build the configured model and wrap it with FSDPTurbo."""
+    is_qwen4_exp = _is_qwen4_exp(hf_config)
+    is_deepseek_v41 = _is_deepseek_v41(hf_config)
+    validate_turbo_config(
+        turbo_config, allow_cp=is_sft_mode(args), native_cp=is_qwen4_exp, native_kv_cp=is_deepseek_v41
+    )
+    if (
+        is_deepseek_v41
+        and turbo_config.distributed.kv_allgather_parallel_size > 1
+        and args.eval_interval is not None
+        and (args.eval_size is not None or args.eval_prompt_data)
+    ):
+        raise ValueError("DeepSeek V4.1 KV-AllGather supports training only. Disable --eval-interval or use CP=1.")
+
     # MoonEP's NPU backend still uses this legacy accelerator API.
     if not hasattr(torch.accelerator, "current_device"):
         torch.accelerator.current_device = torch.accelerator.current_device_index
@@ -2862,9 +2876,19 @@ def build_turbo_model(args: Namespace, turbo_config, hf_config) -> torch.nn.Modu
         }
         torch_dtype = dtype_map.get(str(raw_dtype).lower(), torch.bfloat16)
     logger.info(f"[fsdp_turbo] model.torch_dtype={raw_dtype!r} -> master dtype {torch_dtype}")
-    if is_glm5_next(hf_config):
+    if is_deepseek_v41:
+        from .checkpoint import validate_engram_checkpoint
+        from .deepseek_v41 import PAD_MULTIPLE, build_model, forward_nll, load_weights
+
+        model = build_model(args.hf_checkpoint, tokenizer, turbo_config, torch_dtype)
+        _apply_param_freeze(model, args)
+        turbo = FSDPTurbo(config=turbo_config, model=model)
+        validate_engram_checkpoint(args, turbo.model)
+        load_weights(turbo.model, args.hf_checkpoint)
+        set_sft_model_options(turbo.model, SFTModelOptions(native_nll=forward_nll, pad_multiple=PAD_MULTIPLE))
+    elif is_glm5_next(hf_config):
         turbo = build_glm5_next_turbo(args, turbo_config, torch_dtype)
-    elif _is_qwen4_exp(hf_config):
+    elif is_qwen4_exp:
         turbo = _build_qwen4_exp_turbo(args, turbo_config, torch_dtype)
     elif _is_deepseek_v4(hf_config):
         # 5L/256E ≈ 67 GiB BF16 — larger than one 61 GiB NPU — so the full
