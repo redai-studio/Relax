@@ -141,7 +141,8 @@ def length_round_sampler(args, algo_key: str, dp_size: int):
         raise ValueError("sft_length_sorted_rounds does not support i2i SFT")
     distributed = payload.get("distributed") or {}
     unit = int(distributed.get("ulysses_parallel_size") or 1) * int(distributed.get("tensor_parallel_size") or 1)
-    unit *= int(distributed.get("kv_allgather_parallel_size") or 1)
+    kv_size = int(distributed.get("kv_allgather_parallel_size") or 1)
+    unit *= kv_size
     ep = int(distributed.get("expert_parallel_size") or 1)
     if ep <= 0 or (ep % unit and unit % ep):
         raise ValueError("Length rounds require nested EP and CP*TP domains")
@@ -167,6 +168,13 @@ def length_round_sampler(args, algo_key: str, dp_size: int):
             packing_limit=limit,
             cp_size=int(distributed.get("ulysses_parallel_size") or 1),
             compress_ratio=ratio,
+        )
+    elif kv_size > 1 and getattr(args, "max_tokens_per_gpu", None):
+        from .deepseek_v41 import PAD_MULTIPLE
+
+        packing = dict(
+            token_budget=args.max_tokens_per_gpu * kv_size,
+            pad_multiple=PAD_MULTIPLE,
         )
     return LengthSortedRoundSampler(dp_size, args.global_batch_size, max(ep // unit, 1), mbs, **packing)
 

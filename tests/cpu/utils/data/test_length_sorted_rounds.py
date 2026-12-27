@@ -142,6 +142,30 @@ def test_token_budget_splits_synchronously_without_crossing_rounds():
     assert round_microbatches([[25, 30]], 2, 2, 20) == [[0], [1]]
 
 
+def test_kv_rounds_balance_short_and_long_samples_under_one_budget() -> None:
+    # Only one slot can take the longest row, and it must be alone. That slot
+    # needs three short samples to finish in two forwards with the other slot.
+    lengths = [384, 512, 512, 512, 640, 640, 768, 1152]
+    budget = 1536
+    shards = assign_rounds(dict(enumerate(lengths)), 2, 2, 4, token_budget=budget, pad_multiple=128)
+    rows = [[lengths[i] for i in shard] for shard in shards]
+    assert sorted(i for shard in shards for i in shard) == list(range(len(lengths)))
+    for rank, row in enumerate(rows):
+        groups = round_microbatches(rows, 4, 4, budget, rank=rank)
+        assert len(groups) == 2
+        assert [i for group in groups for i in group] == list(range(4))
+        for group in groups:
+            assert len(group) * max(row[i] for i in group) <= budget
+
+
+def test_kv_rounds_fall_back_to_shared_cuts_when_local_counts_differ() -> None:
+    # The first slot can take three rows at once. The second must split both
+    # long rows off. Different forward counts would strand EP collectives.
+    rows = [[2, 3, 4, 5], [3, 4, 6, 9]]
+    plans = [round_microbatches(rows, 4, 4, 12, rank=rank) for rank in range(2)]
+    assert plans[0] == plans[1] == [[0, 1], [2], [3]]
+
+
 def test_multiple_optimizer_batches_do_not_merge_partial_rounds():
     assert round_microbatches([[1] * 10, [2] * 10], 3, 5, None) == [[0, 1, 2], [3, 4], [5, 6, 7], [8, 9]]
     with pytest.raises(ValueError, match="equal complete"):

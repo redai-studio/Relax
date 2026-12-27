@@ -42,7 +42,7 @@ run:
   max_steps: 1000
 data:
   max_seq_length: 32768
-  batch_size: 2
+  batch_size: 4
   is_multimodal: true
 distributed:
   data_parallel_size: 4

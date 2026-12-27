@@ -709,6 +709,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 micro_batch_size,
                 local_batch_size or self.args.global_batch_size // self._dp_size,
                 max_tokens,
+                rank=dist.get_rank(group) if multiple is not None else None,
             )
         elif multiple is not None:
             # Local KV batches process similar widths together to limit expert wait time.
