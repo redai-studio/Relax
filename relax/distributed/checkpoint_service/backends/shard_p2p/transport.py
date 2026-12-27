@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import ipaddress
+import json
 import logging
 import os
 import random
@@ -340,6 +341,8 @@ class HixlTransport(_BaseTransport):
             torch.npu.set_device(device)
         bind_ip = _resolve_hixl_host_ip(host_ip)
         opts = {"EnableUseFabricMem": "1"} if self._use_fabric_mem else {}
+        if channels := os.getenv("RELAX_SHARD_P2P_HIXL_MAX_ACTIVE_CHANNELS"):
+            opts["GlobalResourceConfig"] = json.dumps({"comm_resource_config.max_active_channels": int(channels)})
         engine, engine_name, last_st = None, "", None
         for _ in range(16):
             cand_name, cand_eng = f"{bind_ip}:{_pick_free_tcp_port(bind_ip)}", self._hixl.Hixl()

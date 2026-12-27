@@ -286,6 +286,8 @@ if key_file := env.get("FSDPTURBO_ADMIN_KEY_FILE", os.getenv("FSDPTURBO_ADMIN_KE
 # P2P writes the BF16 expert shards in place and requires contiguous ND storage.
 if "--use-shard-p2p-weight-sync" in sys.argv[1:]:
     workers["SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT"] = "1"
+    # Only actors write remote shards. Rollout keeps a single HIXL channel for the receiver.
+    workers["RELAX_ROLLOUT_EXTRA_ENV_VARS"] += ",RELAX_SHARD_P2P_HIXL_MAX_ACTIVE_CHANNELS=1"
 # Only this recipe opts into the 910C BF16 graph kernels.
 for key in ("SGLANG_NPU_DSV41_FUSE_SINKHORN", "SGLANG_NPU_DSV41_FUSE_DECODE"):
     workers[key] = env.get(key, os.getenv(key, "1"))

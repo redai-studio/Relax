@@ -48,6 +48,12 @@ NUM_STEPS=4 bash "$script" --skip-eval-before-train "${sync_args[@]}" --check-sh
 NUM_STEPS=200 bash "$script" --skip-eval-before-train "${sync_args[@]}"
 ```
 
+To evaluate the original policy and check the first two weight publications in the same run, use the command below instead. Set `NUM_STEPS` to the desired number of updates. Leaving `SAVE_DIR` unset disables checkpointing, so an interrupted run loses training progress.
+
+```bash
+NUM_STEPS=200 bash "$script" "${sync_args[@]}" --check-shard-p2p-weight-consistency
+```
+
 The [GRPO configuration](deepseek_v41_flash_grpo.yaml) samples eight replies per prompt for 64 prompts per update (GBS 512). Each sequence allows 2,048 prompt tokens and 6,144 response tokens. Every ten updates the engines answer each holdout prompt once at temperature zero.
 
 | Phase   | Settings                                                                                                                                                                                                                                                                    |
@@ -61,6 +67,8 @@ The actor uses AscendC compression, sparse attention and mHC. ChunkMoE splits to
 ### Check weight sync and training
 
 Shard P2P needs HIXL. The script sets `SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1` on both sides for contiguous BF16 expert weights in ND format. It keeps the native loader for parameters that need packing or conversion, including mHC, compressor and normalization weights. To use native sync throughout, omit the P2P flags and start fresh engines. Native sync uses shared memory and NZ expert weights.
+
+The script sets `RELAX_SHARD_P2P_HIXL_MAX_ACTIVE_CHANNELS=1` only in rollout workers when Shard P2P is enabled. The engines receive remote writes and broadcast the shards across replicas. Limiting HIXL stream use on the receivers leaves room for decode graphs. Keep the actor setting unset. Each actor can write to multiple peers and needs a transfer slot per peer.
 
 Look for `Shard P2P mode=unified` and `transport=hixl scatter=triton` in the logs. The reported `direct_pct` divides direct bytes by all registered parameter bytes in one replica, including frozen weights. With the consistency check enabled, expect two `consistency_check PASSED` messages with `mismatches=0`. The first compares the initial weights with native loading. The second checks the first updated policy. Exclude both audits and graph capture from steady-state timing.
 
