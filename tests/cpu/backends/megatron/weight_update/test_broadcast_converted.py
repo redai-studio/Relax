@@ -10,41 +10,13 @@ multi-rank scenarios.
 
 from __future__ import annotations
 
-import ast
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
 
+from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
 from relax.utils.types import ParamInfo
-
-
-# Load the actual collective functions without importing the training backend.
-# Global Megatron stubs trigger model/MTP registration in spawned workers and
-# make this CPU/Gloo regression depend on the installed GPU image.
-_SOURCE = Path(__file__).resolve().parents[5] / "relax/backends/megatron/weight_update/hf_weight_iterator_bridge.py"
-_FUNCTIONS = {
-    "_broadcast_converted_bucket",
-    "_broadcast_converted_phase",
-    "_compute_slot_size",
-    "_decode_metadata",
-    "_encode_metadata",
-}
-_CONSTANTS = {"_DTYPE_TO_CODE", "_CODE_TO_DTYPE"}
-_nodes = [
-    node
-    for node in ast.parse(_SOURCE.read_text()).body
-    if (isinstance(node, ast.FunctionDef) and node.name in _FUNCTIONS)
-    or (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in _CONSTANTS for t in node.targets))
-]
-_scope = {"torch": torch, "dist": torch.distributed, "mpu": SimpleNamespace()}
-exec(compile(ast.Module(body=_nodes, type_ignores=[]), str(_SOURCE), "exec"), _scope)
-_broadcast_converted_bucket = _scope["_broadcast_converted_bucket"]
-_broadcast_converted_phase = _scope["_broadcast_converted_phase"]
-_compute_slot_size = _scope["_compute_slot_size"]
-_decode_metadata = _scope["_decode_metadata"]
-_encode_metadata = _scope["_encode_metadata"]
 
 
 # ---------------------------------------------------------------------------
@@ -91,7 +63,7 @@ def _make_phase_mocks(all_converted_per_rank, bucket_infos, group_ranks):
     for r in group_ranks:
         ac = all_converted_per_rank.get(r)
         if ac is not None:
-            all_slot_sizes.append(_compute_slot_size(ac, bucket_infos))
+            all_slot_sizes.append(bridge._compute_slot_size(ac, bucket_infos))
     max_slot_size = max(all_slot_sizes) if all_slot_sizes else 2
 
     # Pre-compute metadata tensors for each rank at max_slot_size
@@ -99,7 +71,7 @@ def _make_phase_mocks(all_converted_per_rank, bucket_infos, group_ranks):
     for r in group_ranks:
         ac = all_converted_per_rank.get(r)
         if ac is not None:
-            meta_cache[r] = _encode_metadata(ac, bucket_infos, group_ranks_set, r, max_slot_size)
+            meta_cache[r] = bridge._encode_metadata(ac, bucket_infos, group_ranks_set, r, max_slot_size)
 
     allreduce_call_count = [0]
 
@@ -132,9 +104,9 @@ class TestMetadataEncodeDecode:
     def test_roundtrip_single(self):
         infos = [_make_param_info("a.experts.0.gate_proj", src_rank=0)]
         converted = _make_converted("a.experts.0.gate_proj", value=1.0)
-        slot_size = _compute_slot_size([converted], infos)
-        meta_t = _encode_metadata([converted], infos, {0}, rank=0, slot_size=slot_size)
-        slots = _decode_metadata(meta_t, slot_size)
+        slot_size = bridge._compute_slot_size([converted], infos)
+        meta_t = bridge._encode_metadata([converted], infos, {0}, rank=0, slot_size=slot_size)
+        slots = bridge._decode_metadata(meta_t, slot_size)
         assert len(slots) == 1
         src, tensors_meta = slots[0]
         assert src == 0
@@ -150,9 +122,9 @@ class TestMetadataEncodeDecode:
             _make_param_info("a.experts.1.gate_proj", src_rank=2),
         ]
         converted = _make_converted("a.experts.0.gate_proj")
-        slot_size = _compute_slot_size([converted, None], infos)
-        meta_t = _encode_metadata([converted, None], infos, {0, 1}, rank=0, slot_size=slot_size)
-        slots = _decode_metadata(meta_t, slot_size)
+        slot_size = bridge._compute_slot_size([converted, None], infos)
+        meta_t = bridge._encode_metadata([converted, None], infos, {0, 1}, rank=0, slot_size=slot_size)
+        slots = bridge._decode_metadata(meta_t, slot_size)
         assert len(slots) == 2
         assert slots[0] is not None
         assert slots[1] is None
@@ -168,15 +140,15 @@ class TestMetadataEncodeDecode:
         c1 = _make_converted("a.experts.1.gate_proj")
 
         slot_size = max(
-            _compute_slot_size([c0, None], infos),
-            _compute_slot_size([None, c1], infos),
+            bridge._compute_slot_size([c0, None], infos),
+            bridge._compute_slot_size([None, c1], infos),
         )
-        meta_r0 = _encode_metadata([c0, None], infos, {0, 1}, rank=0, slot_size=slot_size)
-        meta_r1 = _encode_metadata([None, c1], infos, {0, 1}, rank=1, slot_size=slot_size)
+        meta_r0 = bridge._encode_metadata([c0, None], infos, {0, 1}, rank=0, slot_size=slot_size)
+        meta_r1 = bridge._encode_metadata([None, c1], infos, {0, 1}, rank=1, slot_size=slot_size)
 
         merged = meta_r0 + meta_r1
 
-        slots = _decode_metadata(merged, slot_size)
+        slots = bridge._decode_metadata(merged, slot_size)
         assert len(slots) == 2
         assert slots[0] is not None
         assert slots[1] is not None
@@ -202,7 +174,7 @@ class TestBroadcastQuantizedPhase:
             patch("torch.distributed.all_reduce", side_effect=fake_ar),
             patch("torch.distributed.broadcast", side_effect=fake_bcast),
         ):
-            return _broadcast_converted_phase(
+            return bridge._broadcast_converted_phase(
                 bucket_infos,
                 all_converted_per_rank[current_rank],
                 device="cpu",
@@ -307,14 +279,14 @@ class TestBroadcastQuantizedBucket:
     @staticmethod
     def _run_bucket(bucket_infos, all_converted, pp_size, ep_size):
         mock_dist, mock_mpu = MagicMock(), MagicMock()
-        with patch.dict(_broadcast_converted_bucket.__globals__, dist=mock_dist, mpu=mock_mpu):
+        with patch.multiple(bridge, dist=mock_dist, mpu=mock_mpu):
             mock_dist.get_rank.return_value = 0
             mock_mpu.get_pipeline_model_parallel_world_size.return_value = pp_size
             mock_mpu.get_expert_model_parallel_world_size.return_value = ep_size
             mock_mpu.get_pipeline_model_parallel_group.return_value = MagicMock()
             mock_mpu.get_expert_model_parallel_group.return_value = MagicMock()
 
-            return _broadcast_converted_bucket(bucket_infos, all_converted, device="cpu")
+            return bridge._broadcast_converted_bucket(bucket_infos, all_converted, device="cpu")
 
     def test_no_broadcast_pp1_ep1(self):
         """PP=1, EP=1: just flatten all_converted."""
@@ -377,7 +349,7 @@ class TestBroadcastQuantizedBucket:
             patch("torch.distributed.broadcast_object_list", side_effect=capture_gloo),
             patch("torch.distributed.all_gather_object", side_effect=capture_gloo),
         ):
-            _broadcast_converted_phase(infos, [converted], "cpu", rank=0, group=group)
+            bridge._broadcast_converted_phase(infos, [converted], "cpu", rank=0, group=group)
 
         assert len(allreduce_calls) == 2
         assert len(broadcast_calls) > 0
@@ -434,7 +406,7 @@ class TestPPxEPIntegration:
             patch("torch.distributed.all_reduce", side_effect=fake_ar_pp),
             patch("torch.distributed.broadcast", side_effect=fake_bcast_pp),
         ):
-            all_converted = _broadcast_converted_phase(
+            all_converted = bridge._broadcast_converted_phase(
                 self.BUCKET_INFOS, all_converted, "cpu", rank=rank, group=pp_group_mock
             )
 
@@ -458,7 +430,7 @@ class TestPPxEPIntegration:
             patch("torch.distributed.all_reduce", side_effect=fake_ar_ep),
             patch("torch.distributed.broadcast", side_effect=fake_bcast_ep),
         ):
-            all_converted = _broadcast_converted_phase(
+            all_converted = bridge._broadcast_converted_phase(
                 self.BUCKET_INFOS, all_converted, "cpu", rank=rank, group=ep_group_mock
             )
 
@@ -532,9 +504,10 @@ def _cached_gloo_worker(rank: int, rendezvous: str) -> None:
                 # A local eviction must not desynchronize the collective sequence.
                 caches[0].clear()
             with (
-                patch.dict(
-                    _broadcast_converted_bucket.__globals__,
-                    mpu=SimpleNamespace(
+                patch.object(
+                    bridge,
+                    "mpu",
+                    new=SimpleNamespace(
                         get_pipeline_model_parallel_world_size=lambda: 2,
                         get_expert_model_parallel_world_size=lambda: 2,
                         get_pipeline_model_parallel_group=lambda: pp,
@@ -543,7 +516,7 @@ def _cached_gloo_worker(rank: int, rendezvous: str) -> None:
                 ),
                 patch.object(distributed, "all_reduce", wraps=actual_reduce) as reduce,
             ):
-                result = _broadcast_converted_bucket(infos, local, "cpu", phase_caches=caches)
+                result = bridge._broadcast_converted_bucket(infos, local, "cpu", phase_caches=caches)
                 expected_calls = {0: 4, 1: 2, 2: 3 + (rank >= 2), 3: 2 + (rank < 2), 4: 3 + (rank >= 2)}
                 assert reduce.call_count == expected_calls[step]
             assert [name for name, _ in result] == [name for values in expected for name, _ in values]

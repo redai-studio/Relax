@@ -1,17 +1,16 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Mapping context isolation without importing distributed training
-backends."""
+"""Test mapping collective isolation and state restoration."""
 
-import ast
 import sys
+from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
-from pathlib import Path
 from threading import Event
 from types import MethodType, SimpleNamespace
 
 import pytest
+
+from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter
 
 
 @pytest.fixture
@@ -28,20 +27,8 @@ def mapping_context(monkeypatch):
         "megatron.bridge.models.conversion.param_mapping",
         SimpleNamespace(MegatronParamMapping=Mapping),
     )
-    path = Path(__file__).resolve().parents[5] / "relax/backends/megatron/weight_update/bridge_converter.py"
-    tree = ast.parse(path.read_text())
-    converter = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "BridgeConverter")
-    converter.body = [
-        node
-        for node in converter.body
-        if isinstance(node, ast.FunctionDef) and node.name in {"collect_all_mappings", "_disable_mapping_collectives"}
-    ]
-    noop = next(
-        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_noop_gather_from_ep_ranks"
-    )
-    namespace = {"contextmanager": contextmanager, "MethodType": MethodType}
-    exec(compile(ast.Module(body=[noop, converter], type_ignores=[]), str(path), "exec"), namespace)
-    return Mapping, namespace["BridgeConverter"]()._disable_mapping_collectives
+    converter = BridgeConverter(Namespace(), [], None)
+    return Mapping, converter._disable_mapping_collectives
 
 
 @pytest.mark.parametrize("method_location", ["inherited", "class", "instance"])
