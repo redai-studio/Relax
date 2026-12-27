@@ -20,10 +20,8 @@ from relax.utils.training.ppo_utils import compute_rloo_leave_one_out_rewards
 GROUP_EPS = 1e-6
 """Epsilon added to a group standard deviation before dividing by it.
 
-Matches the value the pre-registry GRPO path used, so GRPO, GSPO, SAPO and
-CISPO keep producing exactly the numbers they produced before the registry
-existed. That parity is what the equivalence tests assert, so this constant is
-not free to move.
+Keep the pre-registry GRPO value for nonconstant groups. Equal finite
+rewards are centered exactly so rounding noise never gets scaled by 1/eps.
 """
 
 
@@ -51,14 +49,25 @@ def _group_normalize(args: Any, samples: list[Any], raw_rewards: list[float], *,
     rewards = torch.tensor(raw_rewards, dtype=torch.float)
     positions_by_group = group_positions(samples, args.n_samples_per_prompt)
 
-    normalized_rewards = torch.empty_like(rewards)
-    for positions in positions_by_group.values():
-        group_rewards = rewards[positions]
-        group_rewards = group_rewards - group_rewards.mean()
-        if use_std:
-            group_rewards = group_rewards / (group_rewards.std() + GROUP_EPS)
-        normalized_rewards[positions] = group_rewards
+    if not positions_by_group:
+        return []
 
+    positions = torch.tensor(list(positions_by_group.values()), dtype=torch.long, device=rewards.device)
+    grouped = rewards[positions]
+    # Keep both reductions per row. Batched reductions can round differently,
+    # even for std on a four-sample group such as [0, 0, 0, 0.85].
+    means = torch.stack([row.mean() for row in grouped.unbind()])
+    centered = grouped - means[:, None]
+    # A float32 mean can differ from every copy of an identical reward (e.g.
+    # three 0.9s). Dividing that residue by GROUP_EPS invents an advantage.
+    constant = (grouped == grouped[:, :1]).all(dim=1) & torch.isfinite(grouped[:, 0])
+    centered.masked_fill_(constant[:, None], 0.0)
+    if use_std:
+        std = torch.stack([row.std() for row in centered.unbind()])
+        centered = centered / (std[:, None] + GROUP_EPS)
+
+    normalized_rewards = torch.empty_like(rewards)
+    normalized_rewards[positions] = centered
     return normalized_rewards.tolist()
 
 
