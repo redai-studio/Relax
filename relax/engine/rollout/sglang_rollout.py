@@ -788,14 +788,7 @@ async def _generate(
     )
 
     if args.use_rollout_indexer_replay and not evaluation:
-        setattr(
-            sample,
-            "rollout_indexer_topk",
-            _decode_rollout_indexer_topk(
-                output["meta_info"],
-                len(sample.tokens) - 1,
-            ),
-        )
+        sample.rollout_indexer_topk = _decode_rollout_indexer_topk(output["meta_info"], len(sample.tokens) - 1)
 
     sample.update_from_meta_info(args, output["meta_info"])
     _t_post_generate = monotonic() - _t_post_generate_start
@@ -1230,6 +1223,8 @@ async def _generate_rollout_async(
         rollout_id: int, the id of the rollout, used for deterministic data generation
         data_source: the data source to fetch
         data_system_client: the data system client to use for transferring batches
+        genrm_metrics: per-rollout client-side GenRM metrics collector whose aggregated
+            metrics are merged into the rollout output and logged metrics
 
     Returns:
         tuple[RolloutFnTrainOutput, list[list[Sample]]]:
@@ -1732,7 +1727,7 @@ async def eval_rollout_single_dataset(
     global EVAL_PROMPT_DATASET
 
     prepare_model_maybe_update_args(args, completeness="metadata")
-    cache_key = dataset_cfg.cache_key + (args.hf_checkpoint, args.apply_chat_template)
+    cache_key = (*dataset_cfg.cache_key, args.hf_checkpoint, args.apply_chat_template)
     if cache_key not in EVAL_PROMPT_DATASET:
         tokenizer = load_tokenizer(args.hf_checkpoint, trust_remote_code=True)
         processor = load_processor(args.hf_checkpoint, trust_remote_code=True)

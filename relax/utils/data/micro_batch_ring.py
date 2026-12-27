@@ -12,9 +12,12 @@ for one H2D wait per micro-batch.
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Hashable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Hashable
 
 
 def _raise_pin_memory_failure(context: str, exc: BaseException) -> None:
@@ -99,7 +102,7 @@ class SFTWindowPrefetcher:
                 with self._condition:
                     self._result = result
                     self._condition.notify_all()
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:
                 with self._condition:
                     self._error = exc
                     self._condition.notify_all()

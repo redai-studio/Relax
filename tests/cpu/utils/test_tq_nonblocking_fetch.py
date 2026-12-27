@@ -32,18 +32,17 @@ def _configure_timeout(monkeypatch, *, references=True, replay=True, fully_async
     return int(runtime_env["env_vars"]["TQ_CONTROLLER_GET_METADATA_TIMEOUT"])
 
 
-def test_reference_replay_polling_configures_nonblocking_controller_timeout(monkeypatch):
+@pytest.mark.parametrize("polling", [True, False])
+def test_reference_replay_polling_configures_nonblocking_controller_timeout(monkeypatch, polling):
     module = pytest.importorskip("transfer_queue.controller")
     monkeypatch.setattr(module, "TQ_CONTROLLER_GET_METADATA_TIMEOUT", 3)
 
-    assert _configure_timeout(monkeypatch) == -1
+    assert _configure_timeout(monkeypatch, polling=polling) == -1
     # Ray exports the already-imported driver's controller class to the worker.
     assert module.TQ_CONTROLLER_GET_METADATA_TIMEOUT == -1
 
 
-@pytest.mark.parametrize(
-    "mode", [{"fully_async": False}, {"hybrid": True}, {"replay": False}, {"references": False}, {"polling": False}]
-)
+@pytest.mark.parametrize("mode", [{"fully_async": False}, {"hybrid": True}, {"replay": False}, {"references": False}])
 def test_other_tq_consumers_keep_their_configured_timeout(monkeypatch, mode):
     assert _configure_timeout(monkeypatch, **mode) == 3
 

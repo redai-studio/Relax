@@ -78,7 +78,7 @@ def test_npu_smoke_cannot_resume_or_replace_production(tmp_path, script, total):
 
 def test_async_needs_producers_and_nonempty_transfers(tmp_path):
     argv = dry_run(tmp_path, ASYNC, True)
-    assert "reference" in check(argv + ["--use-kl-loss"], 16).stderr
+    assert "reference" in check([*argv, "--use-kl-loss"], 16).stderr
     argv[argv.index("--num-iters-per-train-update") + 1] = "1"
     argv[argv.index("--global-batch-size") + 1] = "16"
     assert "actor_fwd" in check(argv, 16).stderr
@@ -89,7 +89,7 @@ def test_async_needs_producers_and_nonempty_transfers(tmp_path):
 def test_reject_invalid_layouts(tmp_path):
     argv = dry_run(tmp_path, RL.format(8), True)
     assert "target=16" in check(argv, 16).stderr
-    assert "actor layout" in check(argv + ["--actor-num-nodes", "2"], 8).stderr
+    assert "actor layout" in check([*argv, "--actor-num-nodes", "2"], 8).stderr
     argv[argv.index("--micro-batch-size") + 1] = "3"
     assert "static global batch" in check(argv, 8).stderr
     sft = dry_run(tmp_path, SFT, True)
@@ -109,9 +109,9 @@ def test_turbo_sft_checks_config_and_data_group():
     argv = ["--train-backend", "fsdp_turbo", "--colocate", "--loss-type", "sft"]
     argv += ["--resource", '{"actor": [1, 8], "sft": [1, 0]}', "--max-tokens-per-gpu", "4096"]
     argv += ["--turbo-config", '{"distributed": {"fully_shard_parallel_size": 8, "ulysses_parallel_size": 2}}']
-    result = check(argv + ["--global-batch-size", "4"], 8, "fsdp_turbo")
+    result = check([*argv, "--global-batch-size", "4"], 8, "fsdp_turbo")
     assert result.returncode == 0, result.stderr
-    assert "data group size 4" in check(argv + ["--global-batch-size", "2"], 8, "fsdp_turbo").stderr
+    assert "data group size 4" in check([*argv, "--global-batch-size", "2"], 8, "fsdp_turbo").stderr
     assert "expected --train-backend" in check(argv, 8).stderr
 
 
@@ -187,17 +187,17 @@ def test_async_backfill_requires_complete_groups_and_valid_reward_variation(tmp_
 
 def test_reject_gpu_only_flags_multinode_sglang_pp_and_runtime_env(tmp_path):
     argv = dry_run(tmp_path, RL.format(8), False)
-    assert "DeepEP" in check(argv + ["--moe-flex-dispatcher-backend", "deepep"], 8).stderr
-    assert "duplicate --moe-token-dispatcher-type" in check(argv + ["--moe-token-dispatcher-type", "flex"], 8).stderr
+    assert "DeepEP" in check([*argv, "--moe-flex-dispatcher-backend", "deepep"], 8).stderr
+    assert "duplicate --moe-token-dispatcher-type" in check([*argv, "--moe-token-dispatcher-type", "flex"], 8).stderr
     flex_only = [arg if arg != "alltoall" else "flex" for arg in argv]
     assert "flex" in check(flex_only, 8).stderr
-    shard_p2p = check(argv + ["--use-shard-p2p-weight-sync"], 8)
+    shard_p2p = check([*argv, "--use-shard-p2p-weight-sync"], 8)
     assert shard_p2p.returncode == 0 and "Warning: Shard P2P" in shard_p2p.stderr
     bad_sglang = [arg if arg != "ascend" else "fa3" for arg in argv]
     assert "ascend" in check(bad_sglang, 8).stderr
-    assert "cluster layout" in check(argv + ["--nnodes", "4", "--num-gpus-per-node", "16"], 8).stderr
-    assert "SGLang PP" in check(argv + ["--sglang-pp-size", "3"], 8).stderr
-    assert "SGLang PP" in check(argv + ["--sglang-pipeline-parallel-size", "3"], 8).stderr
+    assert "cluster layout" in check([*argv, "--nnodes", "4", "--num-gpus-per-node", "16"], 8).stderr
+    assert "SGLang PP" in check([*argv, "--sglang-pp-size", "3"], 8).stderr
+    assert "SGLang PP" in check([*argv, "--sglang-pipeline-parallel-size", "3"], 8).stderr
 
     # Async must include advantages producer.
     async_argv = dry_run(tmp_path, ASYNC, False)
@@ -299,7 +299,7 @@ def test_turbo_packed_rl_and_backend_validation_parity(tmp_path):
     assert ok.returncode == 0, ok.stderr
     assert "data group size: 64" in ok.stdout
     # Shared backend validate_fsdp_turbo_args catches --entropy-coef != 0.
-    assert "entropy-coef" in check(packed_rl + ["--entropy-coef", "0.01"], 256, "fsdp_turbo").stderr
+    assert "entropy-coef" in check([*packed_rl, "--entropy-coef", "0.01"], 256, "fsdp_turbo").stderr
 
     # Unpacked RL with Ulysses=4 is rejected.
     unpacked_cfg = json.dumps({"distributed": {"fully_shard_parallel_size": 16, "ulysses_parallel_size": 4}})
@@ -351,7 +351,7 @@ def test_turbo_packed_rl_and_backend_validation_parity(tmp_path):
     assert "one optimizer batch per rollout" in check(omitted_gbs, 256, "fsdp_turbo").stderr
 
     # Payload runtime_env RELAX_SFT_ROUTER_FP32 overrides host env when validating --use-rollout-routing-replay.
-    replay_rl = packed_rl + ["--use-rollout-routing-replay"]
+    replay_rl = [*packed_rl, "--use-rollout-routing-replay"]
     bad_router = check(replay_rl, 256, "fsdp_turbo", runtime_env={"env_vars": {"RELAX_SFT_ROUTER_FP32": "0"}})
     assert bad_router.returncode != 0 and "RELAX_SFT_ROUTER_FP32=1" in bad_router.stderr
     host_zero = {**os.environ, "RELAX_SFT_ROUTER_FP32": "0"}
@@ -458,7 +458,7 @@ def test_megatron_sft_static_default_actor_derivation_and_hbm_edge_cases(tmp_pat
     assert "exceeds usable" in check(glm_base, 2).stderr
 
     # Parameter freezing avoids false full-gradient OOM on weights-only lower bound.
-    frozen = glm_base + ["--freeze-params-name-list", "experts"]
+    frozen = [*glm_base, "--freeze-params-name-list", "experts"]
     frozen_res = check(frozen, 2)
     assert frozen_res.returncode == 0, frozen_res.stderr
     assert "weights_only=" in frozen_res.stdout
@@ -531,9 +531,9 @@ def test_megatron_sft_static_default_actor_derivation_and_hbm_edge_cases(tmp_pat
     assert "dist_opt=on" in q8_res.stdout
 
     # --optimizer-offload-fraction 0 keeps optimizer state on device and triggers HBM OOM on 8xnpu SFT.
-    sft_no_offload = sft + ["--optimizer-offload-fraction", "0"]
+    sft_no_offload = [*sft, "--optimizer-offload-fraction", "0"]
     assert "exceeds usable" in check(sft_no_offload, 8).stderr
-    assert "[0.0, 1.0]" in check(sft + ["--optimizer-offload-fraction", "1.5"], 8).stderr
+    assert "[0.0, 1.0]" in check([*sft, "--optimizer-offload-fraction", "1.5"], 8).stderr
 
     # Fully-async dynamic batching checks build_rollout_minibatch_plan divisibility.
     async_smoke = dry_run(tmp_path, ASYNC, True)
@@ -544,7 +544,7 @@ def test_megatron_sft_static_default_actor_derivation_and_hbm_edge_cases(tmp_pat
     bad_async[bad_async.index("--num-iters-per-train-update") + 1] = "1"
     bad_async[bad_async.index("--global-batch-size") + 1] = "24"
     assert "divisible by global_batch_size" in check(bad_async, 16).stderr
-    bad_async_steps = list(async_smoke) + ["--num-steps-per-rollout", "2"]
+    bad_async_steps = [*async_smoke, "--num-steps-per-rollout", "2"]
     assert "must match rollout mini size" in check(bad_async_steps, 16).stderr
 
     # Embedding/LM-head stays on stage 0 / PP-1 rather than dividing across all PP stages.
@@ -618,7 +618,7 @@ def test_megatron_sft_static_default_actor_derivation_and_hbm_edge_cases(tmp_pat
     ]
     assert check(rl_attn_dp1, 8).returncode == 0
     assert "SGLang static pool" in check(rl_quant, 8).stderr
-    quant_ok = check(rl_quant + ["--sglang-quantization", "fp8"], 8)
+    quant_ok = check([*rl_quant, "--sglang-quantization", "fp8"], 8)
     assert quant_ok.returncode == 0 and "--sglang-quantization=fp8" in quant_ok.stderr
 
 

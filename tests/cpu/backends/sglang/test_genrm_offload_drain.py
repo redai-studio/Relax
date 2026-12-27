@@ -23,10 +23,7 @@ import pytest
 
 pytest.importorskip("sglang.srt.server_args")
 
-try:
-    import relax.backends.sglang.sglang_engine as m
-except (ImportError, AssertionError) as _exc:
-    pytest.skip(f"relax.backends.sglang.sglang_engine unavailable: {_exc}", allow_module_level=True)
+import relax.backends.sglang.sglang_engine as m
 
 
 class _FakeResp:
@@ -73,7 +70,7 @@ class _FakeRequests:
             return _FakeResp(status)
         return _FakeResp(200)
 
-    def post(self, url, json=None, timeout=None):  # noqa: A002 — mirror requests signature
+    def post(self, url, json=None, timeout=None):
         ep = self._endpoint(url)
         self.calls.append(ep)
         if ep == "release_memory_occupation":

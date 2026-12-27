@@ -30,10 +30,9 @@
 rows."""
 
 import os
-import typing
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Any, Tuple, Type
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -54,12 +53,11 @@ _KERNEL_IMPORT_ERROR: ImportError | None = None
 try:
     import cuda.bindings.driver as cuda
     import cutlass
-    import cutlass.cute as cute
-    import cutlass.pipeline as pipeline
     import cutlass.utils as cutlass_utils
     import cutlass.utils.blackwell_helpers as sm100_utils
     import triton
     import triton.language as tl
+    from cutlass import cute, pipeline
     from cutlass.cute.nvgpu import cpasync, tcgen05
     from cutlass.cute.runtime import from_dlpack
 
@@ -241,7 +239,7 @@ try:
 
     class FwdMainLoop:
         def __init__(self, vocab_per_split: int):
-            self.acc_dtype: Type[cutlass.Numeric] = cutlass.Float32
+            self.acc_dtype: type[cutlass.Numeric] = cutlass.Float32
             self.use_2cta_instrs = False
             # This is the shape covered by tiledMMA, not just single MMA instruction
             self.mma_tiler = (128, 256, 1)
@@ -313,7 +311,7 @@ try:
             a_smem_layout_staged: cute.ComposedLayout,
             b_smem_layout_staged: cute.ComposedLayout,
             cluster_layout_vmnk: cute.Layout,
-            problem_mnk: Tuple[int, int, int],
+            problem_mnk: tuple[int, int, int],
             ignore_index: cutlass.Int64,
             rank: cutlass.Int32,
         ):
@@ -629,11 +627,11 @@ try:
 
         @staticmethod
         def _compute_grid(
-            problem_mnk: Tuple[int, int, int],
-            cluster_shape_mn: Tuple[int, int],
-            cta_tiler: Tuple[int, int, int],
+            problem_mnk: tuple[int, int, int],
+            cluster_shape_mn: tuple[int, int],
+            cta_tiler: tuple[int, int, int],
             num_splits: int,
-        ) -> Tuple[int, int, int]:
+        ) -> tuple[int, int, int]:
 
             cluster_shape = (*cluster_shape_mn, 1)
 
@@ -653,8 +651,8 @@ try:
             rank: cutlass.Int32,
             stream: cuda.CUstream,
         ) -> None:
-            a_dtype: Type[cutlass.Numeric] = hidden.element_type
-            b_dtype: Type[cutlass.Numeric] = weight.element_type
+            a_dtype: type[cutlass.Numeric] = hidden.element_type
+            b_dtype: type[cutlass.Numeric] = weight.element_type
 
             if cutlass.const_expr(hidden.element_type != weight.element_type):
                 raise RuntimeError(f"data type don't match: {hidden.element_type} v.s. {weight.element_type}")
@@ -805,10 +803,10 @@ try:
 
         def _compute_grid(
             self,
-            problem_mnk: Tuple[int, int, int],
-            cluster_shape_mn: Tuple[int, int],
-            cta_tiler: Tuple[int, int, int],
-        ) -> Tuple[int, int, int]:
+            problem_mnk: tuple[int, int, int],
+            cluster_shape_mn: tuple[int, int],
+            cta_tiler: tuple[int, int, int],
+        ) -> tuple[int, int, int]:
             cluster_shape_mnk = (*cluster_shape_mn, 1)
 
             grid = cute.round_up(
@@ -864,7 +862,7 @@ try:
             a_smem_layout_staged: cute.ComposedLayout,
             b_smem_layout_staged: cute.ComposedLayout,
             cluster_layout_vmnk: cute.Layout,
-            problem_mnk: Tuple[int, int, int],
+            problem_mnk: tuple[int, int, int],
             rank: cutlass.Int32,
         ) -> None:
             warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
@@ -1203,8 +1201,8 @@ try:
             rank: cutlass.Int32,
             stream: cuda.CUstream,
         ) -> None:
-            a_dtype: Type[cutlass.Numeric] = hidden.element_type
-            b_dtype: Type[cutlass.Numeric] = weight.element_type
+            a_dtype: type[cutlass.Numeric] = hidden.element_type
+            b_dtype: type[cutlass.Numeric] = weight.element_type
 
             if cutlass.const_expr(hidden.element_type != weight.element_type):
                 raise RuntimeError(f"data type don't match: {hidden.element_type} v.s. {weight.element_type}")
@@ -1322,14 +1320,14 @@ try:
     @dataclass
     class FwdConfig:
         _dedicated_stream: torch.cuda.Stream = field(default_factory=torch.cuda.Stream)
-        _dedicated_events: typing.List[torch.cuda.Event] = field(default_factory=list)
+        _dedicated_events: list[torch.cuda.Event] = field(default_factory=list)
         _initialized: bool = field(default=False)
-        _fwd_mainloop_kernels: typing.Dict[str, cute.kernel] = field(default_factory=dict)
+        _fwd_mainloop_kernels: dict[str, cute.kernel] = field(default_factory=dict)
         _vocab_per_split: int = field(default=int(os.environ.get("LCE_FWD_VOCAB_SPLIT_SIZE", 512 * 6)))
 
     @dataclass
     class BwdConfig:
-        _bwd_kernel: typing.Dict[str, cute.kernel] = field(default_factory=dict)
+        _bwd_kernel: dict[str, cute.kernel] = field(default_factory=dict)
         _vocab_per_split: int = field(default=int(os.environ.get("LCE_BWD_VOCAB_SPLIT_SIZE", 512 * 6)))
 
     @lru_cache(maxsize=1)
@@ -1344,7 +1342,7 @@ try:
         hidden: torch.Tensor,
         weight: torch.Tensor,
         labels: torch.Tensor,
-        tp_group: typing.Optional[torch.distributed.ProcessGroup] = None,
+        tp_group: torch.distributed.ProcessGroup | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
         ignore_index = -100
         tp_rank = 0 if tp_group is None else torch.distributed.get_rank(tp_group)
@@ -1509,10 +1507,10 @@ try:
         labels: torch.Tensor,
         maximum: torch.Tensor,
         accu: torch.Tensor,
-        tp_group: typing.Optional[dist.ProcessGroup] = None,
+        tp_group: dist.ProcessGroup | None = None,
         tp_rank: int = 0,
         tp_world_size: int = 1,
-    ) -> typing.Tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         ignore_index = -100
         in_tp_mode = (tp_group is not None) and (tp_world_size > 1)
 

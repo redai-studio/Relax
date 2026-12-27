@@ -34,9 +34,9 @@ def single_rank_collective(monkeypatch):
 
 
 def make_recovery():
-    rollout = pytest.importorskip("relax.distributed.ray.rollout", exc_type=ModuleNotFoundError)
-    if not HAS_DEPS:
-        pytest.skip("Requires rollout runtime dependencies for shared Ray test helpers")
+    from relax.distributed.ray import rollout
+
+    assert HAS_DEPS, "Shared Ray test helpers failed to import rollout runtime dependencies"
     engine = make_mock_engine(url="http://engine-b:30000")
     engine._actor_id.hex.return_value = "actor-b"
     engine._get_local_state.return_value = ActorTableData.ALIVE
@@ -177,7 +177,8 @@ def test_same_endpoint_replacement_invalidates_weight_group_cache():
 
 @pytest.mark.parametrize("fail,actor_fwd_only", [(False, False), (True, False), (False, True)])
 def test_actor_publishes_only_after_successful_rollout_update(monkeypatch, fail, actor_fwd_only):
-    actor_module = pytest.importorskip("relax.backends.megatron.actor", exc_type=ModuleNotFoundError)
+    from relax.backends.megatron import actor as actor_module
+
     events = []
     actor = object.__new__(actor_module.MegatronTrainRayActor)
     actor.checkpoint_engine_client = make_client(fail=fail)
@@ -201,7 +202,8 @@ def test_actor_publishes_only_after_successful_rollout_update(monkeypatch, fail,
 
 
 def test_dcs_registration_carries_exact_engine_generation(monkeypatch):
-    sglang_engine = pytest.importorskip("relax.backends.sglang.sglang_engine", exc_type=ModuleNotFoundError)
+    from relax.backends.sglang import sglang_engine
+
     engine = object.__new__(sglang_engine.SGLangEngine)
     engine.node_rank = 0
     engine.rank = 4

@@ -75,9 +75,8 @@ def _checkpoint_write_phase():
 
 
 def validate_checkpoint_publisher(args) -> None:
-    with _checkpoint_write_phase():
-        with checkpoint_publication(args.save, args._turbo_checkpoint_generation):
-            pass
+    with _checkpoint_write_phase(), checkpoint_publication(args.save, args._turbo_checkpoint_generation):
+        pass
 
 
 def _get_full_state_dicts(model: torch.nn.Module, optimizer: torch.optim.Optimizer | None):

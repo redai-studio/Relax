@@ -7,7 +7,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any, Optional
+from typing import Any
 
 import ray
 from loguru import logger
@@ -57,7 +57,7 @@ DANGEROUS_PATTERNS = [
 DEFAULT_TIMEOUT = 300
 
 
-def is_command_safe(cmd: str) -> tuple[bool, Optional[str]]:
+def is_command_safe(cmd: str) -> tuple[bool, str | None]:
     """Check if command contains dangerous patterns.
 
     Returns:
@@ -86,7 +86,7 @@ def _terminate_command_group(process: subprocess.Popen) -> None:
 
 
 @ray.remote
-def run_command(cmd: str, expose_gpus: bool = False, timeout: Optional[int] = None) -> dict[str, Any]:
+def run_command(cmd: str, expose_gpus: bool = False, timeout: int | None = None) -> dict[str, Any]:
     """Run command on remote Ray node with timeout."""
     # Get timeout from environment variable
     if timeout is None:
@@ -258,7 +258,7 @@ def list_ray_nodes() -> list[dict[str, Any]]:
     return gpu_nodes
 
 
-def find_node_by_id(nodes: list[dict[str, Any]], node_id: str) -> Optional[dict[str, Any]]:
+def find_node_by_id(nodes: list[dict[str, Any]], node_id: str) -> dict[str, Any] | None:
     """Find a node by NodeID or NodeManagerAddress (IP).
 
     Args:
@@ -454,7 +454,7 @@ def main():
     # Bound scheduling and execution with one deadline while letting healthy
     # nodes finish when another node disappears mid-batch.
     task_to_index = {task: i for i, task in enumerate(tasks)}
-    results: list[Optional[dict[str, Any]]] = [None] * len(tasks)
+    results: list[dict[str, Any] | None] = [None] * len(tasks)
     pending = list(tasks)
     try:
         while pending:

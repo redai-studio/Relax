@@ -264,7 +264,7 @@ def _patch_lora_checkpoint_state_dict(*, metadata: dict | None = None):
     owns trainable parameters, so its state remains resumable while frozen
     base-model tensors are removed afterwards.
     """
-    import megatron.training.checkpointing as checkpointing
+    from megatron.training import checkpointing
 
     original_generate_state_dict = checkpointing.generate_state_dict
 
@@ -1116,25 +1116,27 @@ def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str | None):
     if args.warm_hf_checkpoint_page_cache:
         warm_hf_checkpoint_page_cache(source_path)
 
-    with use_critic_lm_head_for_hf_load(ddp_model):
-        with use_sequence_classification_lm_head_for_hf_load(ddp_model):
-            with megatron_bridge_utils.patch_megatron_model(ddp_model):
-                bridge = AutoBridge.from_hf_pretrained(source_path, trust_remote_code=True)
-                fp8_source = validate_fp8_hf_import(bridge, optimizer)
-                capture_original = optimizer is not None and (
-                    fp8_source
-                    or (
-                        getattr(args, "fp8_param_gather", False)
-                        and not getattr(args, "use_layer_wise_distributed_optimizer", False)
-                        and not getattr(args, "use_megatron_fsdp", False)
-                    )
-                )
-                if capture_original:
-                    # Capture the HF values before copying into quantized model
-                    # parameters; master weights must not start from FP8 rounding.
-                    bridge.export_weight_dtype = "fp8"
-                with _patch_scatter_dtype_cast():
-                    bridge.load_hf_weights(ddp_model)
+    with (
+        use_critic_lm_head_for_hf_load(ddp_model),
+        use_sequence_classification_lm_head_for_hf_load(ddp_model),
+        megatron_bridge_utils.patch_megatron_model(ddp_model),
+    ):
+        bridge = AutoBridge.from_hf_pretrained(source_path, trust_remote_code=True)
+        fp8_source = validate_fp8_hf_import(bridge, optimizer)
+        capture_original = optimizer is not None and (
+            fp8_source
+            or (
+                getattr(args, "fp8_param_gather", False)
+                and not getattr(args, "use_layer_wise_distributed_optimizer", False)
+                and not getattr(args, "use_megatron_fsdp", False)
+            )
+        )
+        if capture_original:
+            # Capture the HF values before copying into quantized model
+            # parameters; master weights must not start from FP8 rounding.
+            bridge.export_weight_dtype = "fp8"
+        with _patch_scatter_dtype_cast():
+            bridge.load_hf_weights(ddp_model)
 
     # Copied from Megatron-core :: load_checkpoint (with simplifications)
     if (args.fp16 or args.bf16) and optimizer is not None:

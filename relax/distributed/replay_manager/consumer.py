@@ -7,10 +7,11 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections import OrderedDict
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from threading import RLock
-from typing import TYPE_CHECKING, Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any
 
 from ._prefetch import _ConsumerReadAhead
 from .ref_data import FIELDS, REFERENCE_FIELD, ReplayRef, validate_sample
@@ -41,7 +42,7 @@ def materialize_debug_routes(sample: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def read_debug_routes(tokens: list[int], manifest: dict[str, Any]) -> "NDArray":
+def read_debug_routes(tokens: list[int], manifest: dict[str, Any]) -> NDArray:
     import numpy as np
 
     from relax.distributed.replay_manager import replay_data_manager
@@ -98,8 +99,8 @@ class ConsumerSampleRowMap:
     """Map one sample's captured rows to this rank's microbatch rows."""
 
     sample_index: int
-    output_rows: "NDArray[np.int64]"
-    source_rows: "NDArray[np.int64]"
+    output_rows: NDArray[np.int64]
+    source_rows: NDArray[np.int64]
 
 
 @dataclass(frozen=True)
@@ -111,14 +112,14 @@ class ConsumerBatchLayout:
 
     size: int
     samples: tuple[ConsumerSampleRowMap, ...]
-    valid: "NDArray[np.bool_]"
-    padding_offsets: "NDArray[np.int64]"
+    valid: NDArray[np.bool_]
+    padding_offsets: NDArray[np.int64]
 
     def __len__(self) -> int:
         return self.size
 
     @classmethod
-    def from_coordinates(cls, coordinates: "NDArray[np.int64]") -> "ConsumerBatchLayout":
+    def from_coordinates(cls, coordinates: NDArray[np.int64]) -> ConsumerBatchLayout:
         import numpy as np
 
         if coordinates.ndim != 2 or coordinates.shape[1] != 2 or np.any(coordinates[:, 0] < -1):
@@ -160,7 +161,7 @@ class Consumer:
     the model consumes a laid-out layer; TrainActor never opens body storage.
     """
 
-    manager: "ReplayManager"
+    manager: ReplayManager
     kinds: frozenset[str]
 
     def fields(self, fields: Sequence[str]) -> list[str]:
@@ -390,7 +391,7 @@ class ConsumerLayerReader(ConsumerSource):
 
     def __init__(
         self,
-        reader: "ConsumerReadSession",
+        reader: ConsumerReadSession,
         batch_layout: ConsumerBatchLayout,
         *,
         layer: int,

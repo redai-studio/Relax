@@ -335,9 +335,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             )
             parser.add_argument(
                 "--polling-mode",
-                type=bool,
-                default=True,
-                help="Use polling for get metadata",
+                default=None,
+                help=argparse.SUPPRESS,
             )
             parser.add_argument(
                 "--num-iters-per-train-update",
@@ -4098,7 +4097,7 @@ def _declares_non_language_encoder(hf_checkpoint: str) -> bool | None:
 
     try:
         config = get_hf_config(hf_checkpoint)
-    except Exception as e:  # noqa: BLE001 - best-effort probe, never fatal
+    except Exception as e:  # best-effort probe, never fatal
         logger.warning("Could not read HF config at %s to check for a vision tower: %s", hf_checkpoint, e)
         return None
     return any(getattr(config, key, None) is not None for key in ("vision_config", "audio_config"))
@@ -5376,6 +5375,11 @@ def relax_validate_args(args):
 
     apply_custom_config_overrides(args)
     _resolve_fp8_targets(args)
+
+    if getattr(args, "polling_mode", None) is not None:
+        logger.warning("--polling-mode is deprecated and will be removed in 0.3.0. Polling is always enabled.")
+    args.polling_mode = True
+
     if args.sft_dp_balance_strategy not in ("kk", "lpt"):
         raise ValueError("--sft-dp-balance-strategy must be kk or lpt")
     if args.sft_dp_balance_strategy == "lpt" and (

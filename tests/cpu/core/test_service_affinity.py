@@ -14,9 +14,9 @@ def test_missing_markers_raise_after_retries():
     with (
         patch("relax.distributed.ray.placement_group.ray.cluster_resources", return_value={"GPU": 8.0, "CPU": 64.0}),
         patch("relax.distributed.ray.placement_group.time.sleep") as mock_sleep,
+        pytest.raises(RuntimeError) as exc,
     ):
-        with pytest.raises(RuntimeError) as exc:
-            _require_node_group_markers("stable", retries=3, retry_delay=0.01)
+        _require_node_group_markers("stable", retries=3, retry_delay=0.01)
 
     msg = str(exc.value)
     assert "stable_gpu" in msg
@@ -340,9 +340,11 @@ def test_sft_data_node_rejects_unschedulable_affinity(monkeypatch, state):
             }
         ]
     )
-    with patch("relax.core.service.ray.nodes", return_value=nodes):
-        with pytest.raises((ValueError, RuntimeError), match="not available|conflicts"):
-            service._deploy(None)
+    with (
+        patch("relax.core.service.ray.nodes", return_value=nodes),
+        pytest.raises((ValueError, RuntimeError), match="not available|conflicts"),
+    ):
+        service._deploy(None)
     service.cls.options.assert_not_called()
 
 

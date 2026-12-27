@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any
 
 import datasets
 import faiss
@@ -25,6 +25,10 @@ import uvicorn
 from fastapi import FastAPI, Request
 from pydantic import BaseModel
 from transformers import AutoModel, AutoTokenizer
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 class E5Encoder:

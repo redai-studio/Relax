@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""
-Checkpoint Engine Client - Data plane client for DCS.
+"""Checkpoint Engine Client - Data plane client for DCS.
 
 Provides:
 - Node registration with the coordinator
@@ -14,7 +13,7 @@ Provides:
 import asyncio
 import time
 from collections.abc import Callable, Mapping
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Dict, Sequence
 
 import httpx
 import torch
@@ -53,17 +52,17 @@ class CheckpointEngineClient:
         coordinator_url: str,
         role: str,
         rank: int,
-        config: Optional[DCSConfig] = None,
+        config: DCSConfig | None = None,
         backend_type: BackendType = BackendType.NCCL,
         device_id: int = 0,
-        ip: Optional[str] = None,
-        port: Optional[int] = None,
-        metadata: Optional[Dict[str, Any]] = None,
-        model: Optional[Sequence] = None,
-        model_name: Optional[str] = None,
-        quantization_config: Optional[Dict[str, int | str | list[str]]] = None,
+        ip: str | None = None,
+        port: int | None = None,
+        metadata: Dict[str, Any] | None = None,
+        model: Sequence | None = None,
+        model_name: str | None = None,
+        quantization_config: Dict[str, int | str | list[str]] | None = None,
         lock: Any = None,
-        weights_getter: Optional[Callable[[], Mapping[str, torch.Tensor]]] = None,
+        weights_getter: Callable[[], Mapping[str, torch.Tensor]] | None = None,
     ):
         """Initialize checkpoint engine client.
 
@@ -81,7 +80,10 @@ class CheckpointEngineClient:
             model (Optional[Sequence]): Model object reference. Default: None
             model_name (Optional[str]): Model name (e.g., "qwen3-4B"). Default: None
             quantization_config (Optional[Dict]): Quantization configuration. Default: None
-            lock :
+            lock (Any): Optional remote Ray lock actor (exposing ``acquire`` and
+                ``release`` remote methods) forwarded to ``DeviceDirectBackend`` to
+                serialize rollout weight and LoRA broadcasts and avoid concurrent NCCL
+                deadlocks. Default: None
             weights_getter: Optional actor snapshot source; defaults to the live model.
         """
         self.coordinator_url = coordinator_url.rstrip("/")
@@ -97,8 +99,8 @@ class CheckpointEngineClient:
         )
         self.args = args
         self.backend_type = backend_type
-        self._backend: Optional[CommBackend] = None
-        self._http_client: Optional[httpx.AsyncClient] = None
+        self._backend: CommBackend | None = None
+        self._http_client: httpx.AsyncClient | None = None
         self.model = model
         self.model_name = model_name
         self.quantization_config = quantization_config
@@ -109,7 +111,7 @@ class CheckpointEngineClient:
         self._registered = False
         self._rank = -1
         self._running = False
-        self._heartbeat_task: Optional[asyncio.Task] = None
+        self._heartbeat_task: asyncio.Task | None = None
         self._topology_cache: Dict[str, Dict[int, RoleInfo]] = {}
         self._last_topology_update: float = 0
 
@@ -466,7 +468,7 @@ async def create_client(
     args,
     coordinator_url: str,
     role: str,
-    rank: Optional[int] = None,
+    rank: int | None = None,
     **kwargs,
 ) -> CheckpointEngineClient:
     """Create and start a checkpoint engine client.

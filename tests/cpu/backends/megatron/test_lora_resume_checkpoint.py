@@ -5,13 +5,17 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
+import megatron.core
 import pytest
+import torch
+from megatron.bridge import AutoBridge
+from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
+from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer.optimizer import ChainedOptimizer
+from megatron.training import checkpointing as mcore_checkpointing
 
-
-torch = pytest.importorskip("torch")
-pytest.importorskip("megatron.training.checkpointing")
-
-from relax.backends.megatron import checkpoint  # noqa: E402
+from relax.backends.megatron import checkpoint
+from relax.backends.megatron import model as model_mod
 
 
 class _AdapterModel(torch.nn.Module):
@@ -96,8 +100,6 @@ def test_lora_checkpoint_accepts_only_trainable_adapters():
 
 
 def test_save_lora_only_filters_model_after_optimizer_state_is_built(monkeypatch):
-    import megatron.training.checkpointing as mcore_checkpointing
-
     seen = {}
 
     def fake_generate_state_dict(*_args, **_kwargs):
@@ -141,17 +143,14 @@ def test_lora_model_load_allows_missing_base_but_requires_adapter():
     with checkpoint._validate_lora_model_state_load([model]):
         model.load_state_dict(adapter_state, strict=False)
 
-    with checkpoint._validate_lora_model_state_load([model]):
-        with pytest.raises(RuntimeError, match="missing_adapters"):
-            model.load_state_dict({}, strict=False)
+    with (
+        checkpoint._validate_lora_model_state_load([model]),
+        pytest.raises(RuntimeError, match="missing_adapters"),
+    ):
+        model.load_state_dict({}, strict=False)
 
 
 def test_lora_only_save_keeps_full_model_for_hf_export(monkeypatch, tmp_path):
-    import megatron.training.checkpointing as mcore_checkpointing
-    from megatron.bridge import AutoBridge
-
-    from relax.backends.megatron import model as model_mod
-
     args = _runtime_args()
     args.save_lora_only = True
     args.save_hf = str(tmp_path / "hf")
@@ -236,8 +235,6 @@ def test_hf_checkpoint_identity_covers_pytorch_bin(tmp_path):
 def test_lightweight_resume_loads_hf_base_before_lora_dcp(
     monkeypatch, tmp_path, tracker, ckpt_step, direct_path, loss_type, directory
 ):
-    import megatron.core
-
     resume_path = tmp_path / "checkpoint"
     checkpoint_dir = resume_path / directory
     checkpoint_dir.mkdir(parents=True)
@@ -305,8 +302,6 @@ def test_lightweight_resume_loads_hf_base_before_lora_dcp(
 
 
 def test_lightweight_resume_preserves_hybrid_optimizer_step(monkeypatch):
-    from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
-
     captured = {}
     parameter = torch.nn.Parameter(torch.zeros(1))
     sub_optimizer = SimpleNamespace(
@@ -346,8 +341,6 @@ def test_lightweight_resume_preserves_hybrid_optimizer_step(monkeypatch):
 
 
 def test_lightweight_save_syncs_hybrid_optimizer_checkpoint_step():
-    from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
-
     optimizer = object.__new__(HybridDeviceOptimizer)
     parameter = torch.nn.Parameter(torch.zeros(1))
     optimizer.state = {parameter: {"step": torch.tensor(7.0)}}
@@ -363,9 +356,6 @@ def test_lightweight_save_syncs_hybrid_optimizer_checkpoint_step():
 
 
 def test_lightweight_save_syncs_all_hybrid_steps_in_chained_optimizer() -> None:
-    from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
-    from megatron.core.optimizer.optimizer import ChainedOptimizer
-
     children = []
     for step in (7, 11):
         parameter = torch.nn.Parameter(torch.zeros(1))
@@ -390,9 +380,6 @@ def test_lightweight_save_syncs_all_hybrid_steps_in_chained_optimizer() -> None:
 
 
 def test_lightweight_resume_restores_step_after_distributed_parameter_load(monkeypatch):
-    from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
-    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
-
     parameter = torch.nn.Parameter(torch.zeros(1))
     sub_optimizer = SimpleNamespace(
         state={parameter: {"step": torch.tensor(1.0)}},

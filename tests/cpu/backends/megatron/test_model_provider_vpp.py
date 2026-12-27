@@ -487,10 +487,9 @@ def test_bridge_reward_model_provider_registers_biasless_scalar_head_and_restore
     assert reward_head.bias is None
     assert list(model.state_dict()) == ["output_layer.weight"]
 
-    with pytest.raises(RuntimeError, match="bridge failed"):
-        with ppo_utils.use_critic_lm_head_for_hf_load([model]):
-            assert model.output_layer.out_features == 8
-            raise RuntimeError("bridge failed")
+    with pytest.raises(RuntimeError, match="bridge failed"), ppo_utils.use_critic_lm_head_for_hf_load([model]):
+        assert model.output_layer.out_features == 8
+        raise RuntimeError("bridge failed")
 
     assert model.output_layer is reward_head
     assert tuple(id(parameter) for parameter in reward_head.parameters()) == parameter_ids
@@ -532,9 +531,8 @@ def test_hf_load_context_restores_value_head_on_error(monkeypatch):
     model = module.get_model_provider_func(_bridge_args(), role="critic")(post_process=True)
     value_head = model.output_layer
 
-    with pytest.raises(RuntimeError, match="bridge failed"):
-        with ppo_utils.use_critic_lm_head_for_hf_load([model]):
-            raise RuntimeError("bridge failed")
+    with pytest.raises(RuntimeError, match="bridge failed"), ppo_utils.use_critic_lm_head_for_hf_load([model]):
+        raise RuntimeError("bridge failed")
 
     assert model.output_layer is value_head
     assert not hasattr(model, ppo_utils._RELAX_HF_OUTPUT_LAYER_ATTR)

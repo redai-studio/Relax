@@ -23,7 +23,7 @@ PP > 1 correctness:
 """
 
 import contextlib
-from typing import Iterator, List, Optional, Union
+from collections.abc import Iterator
 
 import torch
 from megatron.core import parallel_state
@@ -53,15 +53,15 @@ logger = get_logger(__name__)
 def streaming_forward_backward_no_pipelining(
     *,
     forward_step_func,
-    data_iterator: Union[Iterator, List[Iterator]],
-    model: Union[torch.nn.Module, List[torch.nn.Module]],
+    data_iterator: Iterator | list[Iterator],
+    model: torch.nn.Module | list[torch.nn.Module],
     num_microbatches: int,  # ignored — iterator drives the count
     seq_length: int,  # unused
     micro_batch_size: int,  # unused
-    decoder_seq_length: Optional[int] = None,  # unused
+    decoder_seq_length: int | None = None,  # unused
     forward_only: bool = False,
     collect_non_loss_data: bool = False,
-    first_val_step: Optional[bool] = None,
+    first_val_step: bool | None = None,
     **kwargs,
 ):
     """Streaming forward+backward with no pipeline parallelism (PP=1).
@@ -190,19 +190,19 @@ def streaming_forward_backward_no_pipelining(
 def streaming_forward_backward_pipelining_without_interleaving(
     *,
     forward_step_func,
-    data_iterator: Union[Iterator, List[Iterator]],
-    model: Union[torch.nn.Module, List[torch.nn.Module]],
+    data_iterator: Iterator | list[Iterator],
+    model: torch.nn.Module | list[torch.nn.Module],
     num_microbatches: int,  # ignored — iterator drives the count
     seq_length: int,
     micro_batch_size: int,
-    decoder_seq_length: Optional[int] = None,
+    decoder_seq_length: int | None = None,
     forward_only: bool = False,
     collect_non_loss_data: bool = False,
-    first_val_step: Optional[bool] = None,
+    first_val_step: bool | None = None,
     adjust_tensor_shapes_fn=None,
-    p2p_communicator: Optional[P2PCommunicator] = None,
+    p2p_communicator: P2PCommunicator | None = None,
     pg_collection=None,
-    force_all_reduce: Optional[bool] = False,
+    force_all_reduce: bool | None = False,
     **kwargs,
 ):
     """Streaming 1F1B schedule for PP > 1, prefetch-driven, no fixed
@@ -319,8 +319,8 @@ def streaming_forward_backward_pipelining_without_interleaving(
     total_num_tokens = torch.zeros([], dtype=torch.int, device="cuda")
 
     # Storage for in-flight tensors during warmup/steady (needed for backward).
-    input_tensors: List = []
-    output_tensors: List = []
+    input_tensors: list = []
+    output_tensors: list = []
 
     # Warmup depth = standard 1F1B formula.
     max_warmup = p2p_communicator.total_stages - p2p_communicator.current_stage - 1
