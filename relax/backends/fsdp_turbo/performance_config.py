@@ -28,7 +28,6 @@ class PerformanceConfig:
     vision_load_balance: bool = False
     use_packing: bool = False
     sft_length_sorted_rounds: bool = False
-    sft_balance_experts: bool = False
     sft_greedy_packing: bool = False
 
     @property
@@ -67,7 +66,6 @@ class PerformanceConfig:
             "adamw_fused",
             "use_packing",
             "sft_length_sorted_rounds",
-            "sft_balance_experts",
             "sft_greedy_packing",
             "vision_load_balance",
             "gdn_grouped_qk",

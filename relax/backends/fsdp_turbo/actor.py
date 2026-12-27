@@ -14,7 +14,6 @@ import re
 import time
 from argparse import Namespace
 from collections import defaultdict
-from contextlib import nullcontext
 from typing import Any
 
 import ray
@@ -125,8 +124,6 @@ def _concat_rollout_batches(batches: list[dict]) -> dict:
 class FSDPTurboTrainRayActor(TrainRayActor):
     """Synchronous SFT/GRPO trainer over an FSDPTurbo-wrapped HF model."""
 
-    _expert_placement = None
-
     def init(
         self,
         args: Namespace,
@@ -156,10 +153,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         prepare_model_maybe_update_args(args)
         turbo_config = load_turbo_config(args.turbo_config)
         self.hf_config = load_training_hf_config(args.hf_checkpoint)
-        if turbo_config.relax_performance.sft_balance_experts and (
-            not is_sft_mode(args) or self.hf_config.model_type != "deepseek_v41"
-        ):
-            raise ValueError("sft_balance_experts requires DeepSeek V4.1 SFT")
 
         tq.init(args.tq_config)
         self.data_system_client = tq.get_client()
@@ -296,10 +289,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             resumed_rollout_id = load_checkpoint(
                 args, self.turbo, self.optimizer, self.hf_config, self.tokenizer, self.lr_scheduler
             )
-        if turbo_config.relax_performance.sft_balance_experts:
-            from .deepseek_v41.expert_placement import ExpertPlacement
-
-            self._expert_placement = ExpertPlacement(self.turbo.model, self.optimizer, get_gloo_group())
         # A resumed run may have already passed the absolute snapshot boundary.
         first_step = (
             args.start_rollout_id if getattr(args, "_start_rollout_id_explicit", False) else resumed_rollout_id
@@ -840,8 +829,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             dist.all_reduce(finite, op=dist.ReduceOp.MIN, group=get_gloo_group())
             if bool(finite.item()):
                 self.optimizer.step()
-                if self._expert_placement is not None:
-                    self._expert_placement.after_update()
                 if self.lr_scheduler is not None:
                     self.lr_scheduler.step()
             else:
@@ -1650,10 +1637,9 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             return
         if self._model_backup.copies or self._optimizer_backup.copies:
             raise RuntimeError("Save Turbo checkpoints during the training phase, before rollout offload")
-        with self._expert_placement.checkpoint() if self._expert_placement is not None else nullcontext():
-            save_checkpoint(
-                self.args, rollout_id, self.turbo, self.optimizer, self.hf_config, self.tokenizer, self.lr_scheduler
-            )
+        save_checkpoint(
+            self.args, rollout_id, self.turbo, self.optimizer, self.hf_config, self.tokenizer, self.lr_scheduler
+        )
 
     def _offload_optimizer(self) -> None:
         device = get_torch_device_module()
