@@ -7,13 +7,12 @@ atomic fusion groups."""
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Mapping
 from contextlib import closing, contextmanager, nullcontext
 from copy import copy
 from dataclasses import replace
 from math import prod
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
@@ -25,6 +24,10 @@ from relax.distributed.delta_weight_sync.sparse_gather import GatherQueue, shard
 
 from ..fusion import fusion_groups
 from .projection import McoreParamExport, _is_ple_mapping, build_export_index, clear_nan_pool, mcore_hf_delta_entry
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator, Mapping
 
 
 class _SkipNamesFilter:

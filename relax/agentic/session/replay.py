@@ -4,14 +4,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from relax.agentic.session.state import InflightRequest, merge_routed_experts
 from relax.distributed import replay_manager
 from relax.distributed.replay_manager.config import rollout_kinds
 from relax.distributed.replay_manager.producer import PublisherHoldings
 from relax.distributed.replay_manager.ref_data import validate_sample
+
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 
 class ReplayHoldings(PublisherHoldings):

@@ -14,7 +14,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import torch
@@ -25,9 +25,12 @@ from relax.utils.logging_utils import get_logger
 
 from .auto_select import AutoSelectController
 from .codec import DeltaWeight, WireBucket, encode, schema_digest
-from .config import DeltaSyncConfig
 from .snapshot import CudaShardInputs, PinnedShardBank, ShardBackup, preallocate_spare_bank, shard_bank_layout
 from .transport import GpuSyncGroup, remaining_seconds
+
+
+if TYPE_CHECKING:
+    from .config import DeltaSyncConfig
 
 
 logger = get_logger(__name__)

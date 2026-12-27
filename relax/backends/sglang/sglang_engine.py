@@ -16,8 +16,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlsplit
 
 import ray
@@ -56,6 +55,10 @@ from relax.utils.s3_model_loader import (
     resolve_s3_model_metadata_to_shm,
 )
 from relax.utils.scale_utils import PrecheckProbeCategory
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 logger = get_logger(__name__)

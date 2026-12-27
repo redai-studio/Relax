@@ -159,13 +159,6 @@ All images in the documentation support click-to-zoom functionality powered by `
 - Click to enlarge the image
 - Click again or press ESC to close
 
-**Documentation:**
-
-- [Quick Start Guide](QUICK_START_IMAGE_ZOOM.md)
-- [Feature Details](IMAGE_ZOOM_FEATURE.md)
-- [Implementation Summary](IMAGE_ZOOM_IMPLEMENTATION.md)
-- [Testing Guide](TESTING_IMAGE_ZOOM.md)
-
 ## Deployment
 
 The documentation can be deployed to:
