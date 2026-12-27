@@ -52,7 +52,7 @@ Keep `RELAX_DISABLE_VISION_BRANCH_SYNC=0` when vision is trainable. Even an all-
 
 The recipe sets `CUDA_MODULE_LOADING=EAGER` through `--train-env-vars` before train actors import CUDA modules. This avoids the kernel-loading stall observed during the first SwiGLU backward after native checkpoint restore. Only train actors receive this setting, which can increase their initialization time. See [CUDA lazy loading](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-c-programming-guide/index.html#lazy-loading) for the loading behavior.
 
-Use a compatible Megatron/Bridge image containing the Qwen4Exp model, HybridEP, and MCore's TE per-module precision API. The script uses TP2/PP4/CP1/EP8/ETP1, sequence parallelism, and layout `Et*12|t*14|t*14|t*8mL`. Set `QWEN38_PP_LAYOUT` to adjust stage sizes for the PLE table and vision tower. QSA uses the grouped long-document backend. See [Qwen3.8 QSA](./qwen38-qsa.md) for attention details.
+Use a compatible Megatron/Bridge image containing the Qwen4Exp model, HybridEP, and MCore's TE per-module precision API. The script uses TP2/PP4/CP1/EP8/ETP1, sequence parallelism, and layout `Et*12|t*14|t*14|t*8mL`. Set `QWEN38_PP_LAYOUT` to adjust stage sizes for the PLE table and vision tower. QSA uses the grouped long-document backend.
 
 The [Megatron patch in the Relax image](../../../docker/patch/megatron/20260915-4a4de8657.patch) handles the empty extra state TE 2.18 returns when saving MXFP8 grouped layers.
 

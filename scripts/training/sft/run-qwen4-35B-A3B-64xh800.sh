@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 # Qwen4 multimodal SFT on eight eight-GPU Ray workers (TP4/CP2/EP8).
-# See docs/en/guide/qwen38-qsa.md for prerequisites and a one-line launch.
 # Keep SAVE_DIR and EXP_NAME stable to resume only this dataset's native checkpoint.
 set -euo pipefail
 

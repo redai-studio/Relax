@@ -52,7 +52,7 @@ bash scripts/training/sft/run-mimo-v2.6-pro-sft-128k-160xgpu.sh \
 
 脚本通过 `--train-env-vars` 在训练 actor 导入 CUDA 模块前设置 `CUDA_MODULE_LOADING=EAGER`，用于规避原生 checkpoint 恢复后首次 SwiGLU 反向出现的内核加载阻塞。该设置仅作用于训练 actor，可能延长其初始化时间；相关机制见 [CUDA 延迟加载说明](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-c-programming-guide/index.html#lazy-loading)。
 
-环境需要包含 Qwen4Exp 模型、HybridEP 以及 MCore 的 TE 模块精度配置接口。脚本使用 TP2/PP4/CP1/EP8/ETP1、sequence parallelism 和 `Et*12|t*14|t*14|t*8mL` 布局。可通过 `QWEN38_PP_LAYOUT` 调整各阶段层数，为 PLE 表与视觉模型预留显存。QSA 长文档分支使用 grouped 后端，attention 细节见 [Qwen3.8 QSA](./qwen38-qsa.md)。
+环境需要包含 Qwen4Exp 模型、HybridEP 以及 MCore 的 TE 模块精度配置接口。脚本使用 TP2/PP4/CP1/EP8/ETP1、sequence parallelism 和 `Et*12|t*14|t*14|t*8mL` 布局。可通过 `QWEN38_PP_LAYOUT` 调整各阶段层数，为 PLE 表与视觉模型预留显存。QSA 长文档分支使用 grouped 后端。
 
 [Relax 镜像的 Megatron 补丁](../../../docker/patch/megatron/20260915-4a4de8657.patch) 支持保存 MXFP8 分组层时 TE 2.18 返回的空 extra state。
 

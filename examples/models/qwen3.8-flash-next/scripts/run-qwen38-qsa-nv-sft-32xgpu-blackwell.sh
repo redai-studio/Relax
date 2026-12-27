@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 # Multimodal Flash/PR1765 SFT: use the existing 48-layer TP2/PP4 recipe.
-# Requires the pinned cuDNN QSA package; see docs/en/guide/qwen38-qsa.md.
+# Requires the pinned cuDNN QSA package.
 # MODEL_DIR=... DATA_DIR=... SAVE_DIR=... MEGATRON=... bash <this-script>
 # DRY_RUN=1 prints effective configuration without Ray or GPU imports.
 set -eo pipefail
