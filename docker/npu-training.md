@@ -27,7 +27,7 @@
 - 资源类型：`Ascend910 Snt9b23`
 - 驱动版本：`Software Version 25.5.1`
 - 固件版本：`Firmware Version 7.8.0.6.201`
-- 基础镜像：`quay.io/ascend/cann:9.2.0-a3-ubuntu22.04-py3.12`（`docker/Dockerfile.npu` 中 `BASE_IMAGE` 的默认值，可通过 `BASE_IMAGE=` 覆盖）
+- 基础镜像：`quay.io/ascend/cann:9.2.0-a3-ubuntu22.04-py3.12`
 
 ### 环境检查
 
@@ -42,12 +42,8 @@
 `docker/Dockerfile.npu` 采用多阶段构建：
 
 - `base`：系统依赖 + CANN 工具链层；
-- `qwen38_train_ops`：基于 ops-transformer 构建 QSA 与融合 HC 算子（`qwen38_qsa_hc` 的 `.run` 包与 torch extension wheel）；
-- `train`：安装 torch/torch_npu、triton-ascend、Megatron/Megatron-Bridge/MegatronAdaptor/TransformerEngineNPU、MindSpeed 系列（含 `docker/npu_patch` 补丁）与 hyper-multicore；
-- `router_builder`：构建 R3 版 sglang-router wheel；
-- `relax`：安装 sglang-npu、sgl-kernel-npu、flash-linear-attention-npu、router wheel 与 Relax 的 Python 运行时依赖，不复制或安装 Relax 源码。训练任务运行时挂载目标分支代码。
-
-`make docker-ascend` 以 `--target relax` 构建最终镜像。
+- `train`：安装 torch、torch_npu、triton-ascend、Megatron 系列、MindSpeed、hyper-multicore 及融合算子等训练依赖；
+- `relax`：安装 sglang-npu、sgl-kernel-npu、flash-linear-attention-npu、R3 版 sglang-router 与 Relax 的 Python 运行时依赖，不复制或安装 Relax 源码。训练任务运行时挂载目标分支代码。
 
 通过 Makefile 一次构建并推送完整 Ascend 镜像，标签形如 `ascend-dev-YYYYMMDD-<hash8>`：
 
