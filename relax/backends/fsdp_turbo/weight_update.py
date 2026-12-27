@@ -41,8 +41,6 @@ from __future__ import annotations
 
 import os
 import time
-from argparse import Namespace
-from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -63,6 +61,9 @@ from relax.utils.memory_utils import print_memory
 
 
 if TYPE_CHECKING:
+    from argparse import Namespace
+    from collections.abc import Callable, Iterable, Sequence
+
     from ray.actor import ActorHandle
 
 
