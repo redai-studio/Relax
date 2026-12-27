@@ -53,7 +53,7 @@ CP retains only local Q rows and attention output, gathers complete K/V and raw 
 
 For a CP1 Grouped control, restore `QWEN38_CP_SIZE=1`, `RELAX_QWEN38_QSA_CP=0`, and `RELAX_QWEN38_QSA_MIXED_LONG_BACKEND=grouped`; disable the three CP optimization flags and retain `SELECTOR_BACKEND=torch`. For a CP2/4 ablation, keep `QSA_CP=1` and `MIXED_LONG_BACKEND=cute`, then switch each CP optimization flag independently. Always use distinct checkpoint directories or experiment names for comparison arms. Preserve the data, token budget, batch size, recomputation and profiling settings when comparing throughput.
 
-This guide covers training-side QSA in the Megatron image, with source baseline `97210aaf5b40db54eb63e80748b5f34b3433fb78` (PR1). Local kernel geometry, Relax adapter acceptance, and a validated training topology are separate contracts. The NV recipes later in this guide are configuration examples, not a guarantee for every backend or parallel layout.
+This guide covers training-side QSA in the Megatron image. Local kernel geometry, Relax adapter acceptance, and a validated training topology are separate contracts. The NV recipes later in this guide are configuration examples, not a guarantee for every backend or parallel layout.
 
 ## Execution layers
 
@@ -181,34 +181,6 @@ The framework defaults are `MIXED_LONG_BACKEND=grouped`, `MIXED_FLASH_MAX_LEN=-1
 
 These are per-document lengths, not concatenated pack sizes. The Grouped composition rebases selections and restores output order; Flex subsets can be padded to 16384 internally. NV constructs a document-local byte mask from native IDs and includes the partial tail. See [Grouped dispatcher][mixed-dispatch], `flex.attention`, [NV adapter][nv] and `routes.token_routes`. The common QSA training script sets Flex maximum to **0**, so even its Grouped recipe differs from the framework's three-way default. NV wrappers further set Flash maximum to 2051; the table later in this guide lists those recipe values.
 
-## Evidence and validation boundaries
-
-This table distinguishes implementation, test coverage and recorded execution at the source baseline above. “Cases” means tests exist, not that they ran. No source-version/hardware/config-bound GPU numerical report or complete distributed-training acceptance record was located in the repository audit; those columns remain **unconfirmed**. PR1's session-level CPU results are recorded in the change description, not promoted to GPU evidence here.
-
-| Route / capability (implemented) | CPU contract coverage | GPU numerical / communication cases | Recorded GPU execution / distributed training |
-| --- | --- | --- | --- |
-| Native dense / Flex | Layout and dispatch contracts only; no CUDA numerical execution proof | `test_qsa_block_mask_patch.py`, `test_qsa_cp_patch.py` cover mask/Flex behavior and reference comparisons; not complete native dense/Flex dispatch or training coverage | Unconfirmed / unconfirmed |
-| Native `id_sparse` | Community dispatch contracts | No standalone native ID-kernel numerical suite identified in this audit; mixed tests exercise its replacement, not this kernel | Unconfirmed / unconfirmed |
-| Fused v1/v2/v3 | Switches, tile configuration, v3 workspace guards | `test_qsa_fused_attention.py`: outputs/gradients, v1/v2 geometry, v3 SM103 shared-dS and fallback cases | Unconfirmed / unconfirmed |
-| Mixed Grouped | `test_qsa_mixed_{routes,threshold,checkpoint,cudnn}.py`: geometry, routing, boundaries/replay | `test_qsa_mixed.py`: packed layouts, 12/1, 24/2, 6/1, 3/1 and sparse budgets | Unconfirmed / unconfirmed |
-| Mixed NV | `test_qsa_mixed_cudnn.py`: geometry rejection, metadata and mocked execution gradients | GPU file of the same name: SM100/SM103, pinned package, 12/1/D256/BF16, FP32 output/QKV-gradient reference | Unconfirmed / unconfirmed |
-| Selector | Dynamic-kernel CPU interpreter/offline compilation and dispatch cases | `test_qsa_select_patch.py`; `tests/gpux2/backends/megatron/test_qsa_tp_selector.py` includes a real two-rank NCCL TP2/CP1 test | Unconfirmed / unconfirmed |
-| CP local-query / replay | Replay and layout contracts | CP query-ID tests include **single-GPU simulated rank slices**; these do not establish multi-rank communication | Unconfirmed / unconfirmed |
-| Routed QKV / HybridEP | `test_qsa_routed_qkv.py`, `test_qwen38_hybridep.py`: CPU routing/adjoint and mocked transport/preflight | CPU mock tests are not NCCL or physical peer-discovery execution records | Unconfirmed / unconfirmed |
-
-Test paths are under [CPU contracts][cpu-tests] and [GPU/backend tests][gpu-tests]; the two-GPU TP selector test is at `tests/gpux2/backends/megatron/test_qsa_tp_selector.py`. CUDA skips or missing-package skips are not passes. For future evidence, retain the source commit, image/package revisions, GPU architecture, actual TP/CP/SP/PP/EP/ETP layout, backend and selection budget, packed shapes, recomputation settings, numerical/gradient comparisons, and original logs. Distinguish a distributed numerical test from full training and optimizer/checkpoint validation.
-
-The supplied performance chart describes a Blackwell GPU, TP2, local 12Q/1KV/D256/BF16 and explicitly excludes selector/TP from core timing. Its source commit and raw numerical/training logs are unavailable here. It can describe that external benchmark only. `mixed0` and `mixed16k` are not current community-backend values; do not infer their exact settings from their names. `pr7553` and `TileLang` are external benchmark labels, not enabled implementations in this checkout; community validation rejects the old `pr7553`/`tilelang7060` values. Flash is an internal short-document kernel, not an independent global QSA selector.
-
-### Source map
-
-These links identify repository implementations; function names above identify the relevant guards. Update this guide together with the source when a guard changes. Native QSA comes from the base model patch plus operator/projection integration, not from the base patch alone.
-
-- [Native QSA, selected-ID kernel and Stage-2 loss][native]; [build-time operator integration][integration]; [TP/KV projection patch][projection].
-- [Environment defaults][env]; [execution dispatch][dispatch]; [fused adapter][fused]; [base fused kernel][fused-kernel]; [v3 specialization][v3].
-- [Mixed entry and geometry][mixed]; [Grouped composition][mixed-dispatch]; [NV adapter][nv]; [TP selector][tp-selector]; [selector postprocessing][select].
-- [CP/replay][cp]; [routed QKV][routed]; [attention retention][retain]; [HybridEP preflight][hybrid]; [shared model defaults][model-script].
-
 [native]: https://github.com/redai-studio/Relax/blob/main/docker/patch/megatron/20261118-f78809f6d.patch
 [integration]: https://github.com/redai-studio/Relax/blob/main/docker/patch/megatron/20261118-f78809f6d.patch
 [projection]: https://github.com/redai-studio/Relax/blob/main/docker/patch/megatron/20261118-f78809f6d.patch
@@ -225,13 +197,10 @@ These links identify repository implementations; function names above identify t
 [nv]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/ops/qsa_mixed_ops/cudnn.py
 [tp-selector]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/ops/qsa_mixed_ops/selector.py
 [select]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/qsa_select.py
-[cp]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/qsa_cp.py
 [routed]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/qsa_routed_qkv.py
 [retain]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/qsa_attention_recompute.py
 [hybrid]: https://github.com/redai-studio/Relax/blob/main/relax/backends/megatron/hybridep_preflight.py
 [model-script]: https://github.com/redai-studio/Relax/blob/main/scripts/models/qwen38-flash-next.sh
-[cpu-tests]: https://github.com/redai-studio/Relax/tree/main/tests/cpu/backends/megatron/
-[gpu-tests]: https://github.com/redai-studio/Relax/tree/main/tests/backends/megatron/
 
 ## NV runtime requirements
 

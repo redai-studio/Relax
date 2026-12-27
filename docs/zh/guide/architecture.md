@@ -213,7 +213,7 @@ await client.update_weights_for_rollout(rollout_only=True)
 | GenRM (SGLang 引擎) | 16000 - 16999 |
 | 操作系统临时端口 (Megatron NCCL) | 32768 - 50000（建议） |
 
-详见 [Distributed Checkpoint - 网络端口分配](./distributed-checkpoint.md#网络端口分配)。
+详见 [分布式 Checkpoint - 网络端口分配](./distributed-checkpoint.md#网络端口分配)。
 
 ### Controller 编排
 
@@ -267,5 +267,5 @@ python relax/entrypoints/train.py [ARGS...]
 ## 下一步
 
 - [数据集设计](./dataset-design.md) - 了解数据加载
-- [Distributed Checkpoint](./distributed-checkpoint.md) - 理解检查点机制
+- [分布式 Checkpoint](./distributed-checkpoint.md) - 理解检查点机制
 - [配置说明](./configuration.md) - 配置您的部署

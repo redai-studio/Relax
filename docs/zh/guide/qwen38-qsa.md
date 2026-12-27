@@ -53,7 +53,7 @@ CP 只保留本地 Q 和 attention 输出，汇集完整 K/V 与 indexer 原始 
 
 回到 CP1 Grouped 对照时，设置 `QWEN38_CP_SIZE=1`、`RELAX_QWEN38_QSA_CP=0`、`RELAX_QWEN38_QSA_MIXED_LONG_BACKEND=grouped`，关闭三个 CP 优化开关，并保留 `SELECTOR_BACKEND=torch`。做 CP2/4 消融时，保留 `QSA_CP=1` 和 `MIXED_LONG_BACKEND=cute`，逐项切换 CP 优化开关。不同实验使用独立 checkpoint 目录或实验名；对比吞吐时保持数据、token 预算、batch size、重算和 profiling 配置一致。
 
-本指南覆盖 Megatron 镜像中的训练侧 QSA，源码基线为 `97210aaf5b40db54eb63e80748b5f34b3433fb78`（PR1）。本地 kernel 几何、Relax 适配器准入和已验证训练拓扑是彼此独立的契约。后文 NV 配方只是配置示例，并不保证适用于每一种后端或并行布局。
+本指南覆盖 Megatron 镜像中的训练侧 QSA。本地 kernel 几何、Relax 适配器准入和已验证训练拓扑是彼此独立的契约。后文 NV 配方只是配置示例，并不保证适用于每一种后端或并行布局。
 
 ## 执行分层
 
@@ -155,34 +155,6 @@ Selector 入口优先级为 mixed wrapper → 若开启则 fused-selector wrappe
 
 `RELAX_QWEN38_QSA_RECOMPUTE_REPLAY=1` 会在**调用局部**的 checkpoint tape 上缓存冻结的 selection/mask/plan 元数据。可训练 indexer 走普通路径；K/V 保持可微。它不同于 `RELAX_QWEN38_RETAIN_QSA_ATTENTION=1`，后者保留 attention 并 checkpoint MLP。后者的[约束][retain]刻意收得很窄：BF16、full/uniform/one-layer 重算、TP8/PP4/CP1/EP8/ETP1；不允许 FP8/FP4、activation offload、分布式 saved activations、VPP 或 CUDA graphs，并要求已验证的层归属和冻结 indexer。这些是优化约束，不是通用 QSA 上限。
 
-## 证据与验证边界
-
-下表区分源码基线处的实现、测试覆盖和已记录执行。“用例”表示测试存在，不表示已经运行。仓库审计中没有找到绑定源码版本/硬件/配置的 GPU 数值报告，也没有完整分布式训练验收记录；这些列保持**未确认**。PR1 的会话级 CPU 结果记录在变更说明中，这里不会把它们提升为 GPU 证据。
-
-| 路线 / 能力（已实现） | CPU 契约覆盖 | GPU 数值 / 通信用例 | 已记录 GPU 执行 / 分布式训练 |
-| --- | --- | --- | --- |
-| 原生 dense / Flex | 仅布局和分发契约；没有 CUDA 数值执行证明 | `test_qsa_block_mask_patch.py`、`test_qsa_cp_patch.py` 覆盖 mask/Flex 行为和参考对比；不是完整的原生 dense/Flex 分发或训练覆盖 | 未确认 / 未确认 |
-| 原生 `id_sparse` | community 分发契约 | 本次审计未识别出独立的原生 ID-kernel 数值套件；mixed 测试覆盖的是其替换路径，不是该 kernel | 未确认 / 未确认 |
-| 融合 v1/v2/v3 | 开关、tile 配置、v3 workspace 约束 | `test_qsa_fused_attention.py`：输出/梯度、v1/v2 几何、v3 SM103 shared-dS 和回退用例 | 未确认 / 未确认 |
-| Mixed Grouped | `test_qsa_mixed_{routes,threshold,checkpoint,cudnn}.py`：几何、分流、边界/replay | `test_qsa_mixed.py`：packed 布局、12/1、24/2、6/1、3/1 和稀疏预算 | 未确认 / 未确认 |
-| Mixed NV | `test_qsa_mixed_cudnn.py`：几何拒绝、元数据和 mock 执行梯度 | 同名 GPU 文件：SM100/SM103、固定软件包、12/1/D256/BF16、FP32 输出/QKV 梯度参考 | 未确认 / 未确认 |
-| Selector | 动态 kernel 的 CPU interpreter/离线编译和分发用例 | `test_qsa_select_patch.py`；`tests/gpux2/backends/megatron/test_qsa_tp_selector.py` 包含真实双 rank NCCL TP2/CP1 测试 | 未确认 / 未确认 |
-| CP local-query / replay | replay 和布局契约 | CP query-ID 测试包含**单卡模拟 rank 切片**；这些不能证明多 rank 通信 | 未确认 / 未确认 |
-| Routed QKV / HybridEP | `test_qsa_routed_qkv.py`、`test_qwen38_hybridep.py`：CPU 路由/伴随计算和 mock 传输/preflight | CPU mock 测试不是 NCCL 或物理对端发现的执行记录 | 未确认 / 未确认 |
-
-测试路径位于 [CPU 契约][cpu-tests] 和 [GPU/backend 测试][gpu-tests]；双卡 TP selector 测试位于 `tests/gpux2/backends/megatron/test_qsa_tp_selector.py`。CUDA skip 或缺少软件包导致的 skip 不算通过。后续取证时，请保留源码 commit、镜像/软件包版本、GPU 架构、实际 TP/CP/SP/PP/EP/ETP 布局、后端和选择预算、packed 形状、重算设置、数值/梯度对比以及原始日志。请区分分布式数值测试与完整训练，以及 optimizer/checkpoint 验证。
-
-所提供的性能图描述的是一块 Blackwell GPU、TP2、本地 12Q/1KV/D256/BF16，并明确把 selector/TP 排除在 core timing 之外。这里无法获得其源码 commit 和原始数值/训练日志。它只能描述那次外部基准。`mixed0` 和 `mixed16k` 不是当前 community-backend 取值；不要根据名称推断其确切设置。`pr7553` 和 `TileLang` 是外部基准标签，不是本 checkout 中已启用的实现；community 校验会拒绝旧的 `pr7553`/`tilelang7060` 取值。Flash 是内部短文档 kernel，不是独立的全局 QSA selector。
-
-### 源码对照
-
-这些链接标识仓库实现；上文函数名标识相关约束。约束变化时请同步更新本指南和源码。原生 QSA 来自基础模型补丁加上算子/投影接入，不只来自基础补丁。
-
-- [原生 QSA、selected-ID kernel 和 Stage-2 loss][native]；[构建期算子接入][integration]；[TP/KV 投影补丁][projection]。
-- [环境默认值][env]；[执行分发][dispatch]；[融合适配器][fused]；[基础融合 kernel][fused-kernel]；[v3 特化][v3]。
-- [Mixed 入口与几何][mixed]；[Grouped 组合][mixed-dispatch]；[NV 适配器][nv]；[TP selector][tp-selector]；[selector 后处理][select]。
-- [CP/replay][cp]；[routed QKV][routed]；[attention 保留][retain]；[HybridEP preflight][hybrid]；[共享模型默认值][model-script]。
-
 [native]: https://github.com/redai-studio/Relax/blob/main/docker/patch/megatron/20261118-f78809f6d.patch
 [integration]: https://github.com/redai-studio/Relax/blob/main/docker/patch/megatron/20261118-f78809f6d.patch
 [projection]: https://github.com/redai-studio/Relax/blob/main/docker/patch/megatron/20261118-f78809f6d.patch
@@ -191,21 +163,15 @@ Selector 入口优先级为 mixed wrapper → 若开启则 fused-selector wrappe
 [dispatch]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/qsa_dispatch.py
 [fused]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/qsa_fused.py
 [fused-kernel]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/ops/qsa_fused_attention.py
-[geometry]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/ops/qsa_mixed_ops/geometry.py
 [v2]: https://github.com/redai-studio/Relax/tree/main/relax/models/qwen3_8/ops/qsa_triton_v2/
 [v3]: https://github.com/redai-studio/Relax/tree/main/relax/models/qwen3_8/ops/qsa_triton_v3/
 [mixed]: https://github.com/redai-studio/Relax/tree/main/relax/models/qwen3_8/ops/qsa_mixed_ops/
-[mixed-dispatch]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/ops/qsa_mixed_ops/mixed.py
-[nv]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/ops/qsa_mixed_ops/cudnn.py
 [tp-selector]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/ops/qsa_mixed_ops/selector.py
 [select]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/qsa_select.py
-[cp]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/qsa_cp.py
 [routed]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/qsa_routed_qkv.py
 [retain]: https://github.com/redai-studio/Relax/blob/main/relax/models/qwen3_8/qsa_attention_recompute.py
 [hybrid]: https://github.com/redai-studio/Relax/blob/main/relax/backends/megatron/hybridep_preflight.py
 [model-script]: https://github.com/redai-studio/Relax/blob/main/scripts/models/qwen38-flash-next.sh
-[cpu-tests]: https://github.com/redai-studio/Relax/tree/main/tests/cpu/backends/megatron/
-[gpu-tests]: https://github.com/redai-studio/Relax/tree/main/tests/backends/megatron/
 
 ## NV 运行环境
 
