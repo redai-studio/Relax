@@ -15,7 +15,6 @@ part of the adapter instead of raising:
 
 from __future__ import annotations
 
-import re
 import sys
 from types import ModuleType
 
@@ -157,25 +156,6 @@ class _VLModel(nn.Module):
         self.decoder = nn.ModuleDict({"linear_qkv": _Leaf(), "mlp": _Leaf()})
 
 
-@pytest.fixture()
-def _stub_wildcard_match(monkeypatch):
-    """Stand in for ``megatron.bridge.peft.utils.wildcard_match`` (megatron is
-    not installed).
-
-    Mirrors the upstream implementation: the pattern is anchored and ``*`` is
-    the only metacharacter, so a plain name is a pattern that must match the
-    full path exactly.
-    """
-    for name in ("megatron", "megatron.bridge", "megatron.bridge.peft", "megatron.bridge.peft.utils"):
-        monkeypatch.setitem(sys.modules, name, sys.modules.get(name) or ModuleType(name))
-    monkeypatch.setattr(
-        sys.modules["megatron.bridge.peft.utils"],
-        "wildcard_match",
-        lambda pattern, name: re.match("^" + pattern.replace("*", "(.*)") + "$", name) is not None,
-        raising=False,
-    )
-
-
 class TestScopeTargetModulesToRegion:
     def test_all_is_a_passthrough(self):
         """``all`` must not walk the model -- the leaf-name list is used as-
@@ -183,15 +163,15 @@ class TestScopeTargetModulesToRegion:
         targets = ["linear_qkv"]
         assert scope_target_modules_to_region(object(), targets, "all") is targets
 
-    def test_language_scope_excludes_the_vision_tower(self, _stub_wildcard_match):
+    def test_language_scope_excludes_the_vision_tower(self):
         scoped = scope_target_modules_to_region(_VLModel(), ["linear_qkv", "linear_fc1"], "language")
         assert scoped == ["decoder.linear_qkv"]
 
-    def test_vision_scope_selects_only_the_vision_tower(self, _stub_wildcard_match):
+    def test_vision_scope_selects_only_the_vision_tower(self):
         scoped = scope_target_modules_to_region(_VLModel(), ["linear_qkv", "linear_fc1"], "vision")
         assert sorted(scoped) == ["vision_model.linear_fc1", "vision_model.linear_qkv"]
 
-    def test_empty_region_yields_a_non_matching_sentinel(self, _stub_wildcard_match):
+    def test_empty_region_yields_a_non_matching_sentinel(self):
         """A text-only chunk under ``vision`` must wrap nothing, not
         everything."""
         text_only = nn.ModuleDict({"decoder": nn.ModuleDict({"linear_qkv": _Leaf()})})
