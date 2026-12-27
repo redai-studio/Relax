@@ -64,6 +64,8 @@ The [GRPO configuration](deepseek_v41_flash_grpo.yaml) samples eight replies per
 
 The actor uses AscendC compression, sparse attention and mHC. ChunkMoE splits tokens into two chunks, overlaps the shared expert with dispatch and combine, and reuses dispatch splits during layer recomputation. The script sets `SGL_KERNEL_NPU_SKIP_STANDARD_OPP=1` only on training workers. Rollout needs the SGLang operator vendor.
 
+The actor recomputes each layer and keeps its inputs on the NPU with `memory.recompute_plan.swap_inputs: false`. FSDP still offloads shards to the CPU. Its `pin_memory: false` setting applies only to those shards. Enabling input offload can request additional 2 GiB blocks of pinned host memory per rank. Check both host memory and peak NPU memory on long replies before changing this setting.
+
 ### Check weight sync and training
 
 Shard P2P needs HIXL. The script sets `SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1` on both sides for contiguous BF16 expert weights in ND format. It keeps the native loader for parameters that need packing or conversion, including mHC, compressor and normalization weights. To use native sync throughout, omit the P2P flags and start fresh engines. Native sync uses shared memory and NZ expert weights.

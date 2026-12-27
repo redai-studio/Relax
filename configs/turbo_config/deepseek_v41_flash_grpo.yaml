@@ -97,7 +97,8 @@ memory:
     apply_modules:
     - model.layers.{*}
     flatten_inputs: true
-    swap_inputs: true
+    # The colocated actor already offloads FSDP shards. Keep layer inputs on device to avoid pinned host allocations.
+    swap_inputs: false
     early_stop: false
     use_reentrant: false
   swap_plan:
