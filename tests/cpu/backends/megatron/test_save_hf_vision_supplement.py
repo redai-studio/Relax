@@ -11,16 +11,15 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 
-torch = pytest.importorskip("torch")
 pytest.importorskip("safetensors")
-pytest.importorskip("megatron.bridge")
 
-import safetensors  # noqa: E402
-import safetensors.torch  # noqa: E402
+import safetensors
+import safetensors.torch
 
-from relax.backends.megatron import model as model_mod  # noqa: E402
+from relax.backends.megatron import model as model_mod
 
 
 _SHARD = "model-00001-of-00001.safetensors"

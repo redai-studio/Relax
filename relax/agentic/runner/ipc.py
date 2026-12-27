@@ -26,9 +26,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any
 
 from relax.agentic.profile import agentic_trace_events, mark_agentic_event
 from relax.utils.agentic_obs.writers import best_effort, submit_background

@@ -84,7 +84,7 @@ select = [
     "UP034",
     # "UP035",
     "UP036",
-    # "UP037",
+    "UP037",
     "UP039",
     "UP040",
     "UP041",
@@ -145,7 +145,7 @@ select = [
     "PGH004",
 
     # Flake8-type-checking
-    # "TC001",
+    "TC001",
     "TC002",
     # "TC003",
     "TC004",

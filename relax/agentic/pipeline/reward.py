@@ -8,9 +8,10 @@ import asyncio
 import copy
 import time
 from argparse import Namespace
-from contextlib import nullcontext
+from collections.abc import Callable, Iterable
+from contextlib import AbstractAsyncContextManager, nullcontext
 from numbers import Real
-from typing import TYPE_CHECKING, Any, AsyncContextManager, Callable, Iterable, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from relax.agentic import format_agentic_status
 from relax.agentic.pipeline.runtime import RuntimeGroupStream, finish_before_cancellation
@@ -89,7 +90,7 @@ class RewardDomain:
         self,
         stream: RuntimeGroupStream,
         *,
-        observe_reward: Callable[[list[Sample]], AsyncContextManager] | None = None,
+        observe_reward: Callable[[list[Sample]], AbstractAsyncContextManager] | None = None,
     ) -> None:
         """Start ordinary RM as each Session export becomes available.
 
@@ -121,7 +122,7 @@ class RewardDomain:
         self,
         group: GroupExport,
         *,
-        observe_reward: Callable[[list[Sample]], AsyncContextManager] | None = None,
+        observe_reward: Callable[[list[Sample]], AbstractAsyncContextManager] | None = None,
     ) -> None:
         """Run group RM after every Session export in the Group is complete."""
         async with observe_reward(group.samples) if observe_reward else nullcontext():
@@ -222,7 +223,7 @@ class RewardDomain:
         self,
         session_id: str,
         completion: asyncio.Future[SessionExport | None],
-        observe_reward: Callable[[list[Sample]], AsyncContextManager] | None = None,
+        observe_reward: Callable[[list[Sample]], AbstractAsyncContextManager] | None = None,
     ) -> SessionExport | None:
         """Score every JSONL Sample exported by one completed Session."""
         outcome = await asyncio.shield(completion)
@@ -246,7 +247,7 @@ class RewardDomain:
     async def _score_sample(
         self,
         sample: Sample,
-        observe_reward: Callable[[list[Sample]], AsyncContextManager] | None = None,
+        observe_reward: Callable[[list[Sample]], AbstractAsyncContextManager] | None = None,
     ) -> None:
         """Reuse an exported reward or submit one ordinary RM call."""
         async with observe_reward([sample]) if observe_reward else nullcontext():

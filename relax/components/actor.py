@@ -5,7 +5,7 @@ import threading
 import time
 from argparse import Namespace
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any
 
 import ray
 from fastapi import FastAPI
@@ -41,7 +41,7 @@ app = FastAPI()
 
 
 def _resolve_start_rollout_id(
-    configured_step: Optional[int],
+    configured_step: int | None,
     backend_step: int,
     *,
     explicitly_set: bool,
@@ -125,8 +125,8 @@ class Actor(Base):
 
         # Wired by controller in colocate mode. In fully_async / hybrid both
         # stay ``None`` and every barrier-guarded site short-circuits.
-        self._rollout_barrier: Optional[RolloutOffloadBarrier] = None
-        self._peer_barrier: Optional[PeerStepBarrier] = None
+        self._rollout_barrier: RolloutOffloadBarrier | None = None
+        self._peer_barrier: PeerStepBarrier | None = None
 
     def set_rollout_manager(self, rollout_manager: Any) -> None:
         """Set the rollout manager and initialize weights."""
@@ -162,8 +162,8 @@ class Actor(Base):
     def set_barriers(
         self,
         *,
-        rollout: Optional[RolloutOffloadBarrier] = None,
-        peers: Optional[PeerStepBarrier] = None,
+        rollout: RolloutOffloadBarrier | None = None,
+        peers: PeerStepBarrier | None = None,
     ) -> None:
         self._rollout_barrier = rollout
         self._peer_barrier = peers
@@ -191,7 +191,7 @@ class Actor(Base):
         rollout_only: bool = False,
         actor_fwd_only: bool = False,
         recovery_token: dict | None = None,
-        expected_rollout_actor_ids: Optional[list[str]] = None,
+        expected_rollout_actor_ids: list[str] | None = None,
         sync_step: int = 0,
     ) -> None:
         from relax.utils.fault_events.receipts import emit_receipt

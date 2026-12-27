@@ -203,7 +203,7 @@ class ApptainerJupyterBackend(BaseSandbox):
         *,
         metadata: dict | None = None,
         request_timeout: timedelta,
-    ) -> "ApptainerJupyterSession":
+    ) -> ApptainerJupyterSession:
         # Deferred so the package imports without jupyter_client installed.
         from jupyter_client import AsyncKernelClient  # type: ignore[import-not-found]
         from jupyter_client.connect import write_connection_file  # type: ignore[import-not-found]
@@ -261,7 +261,7 @@ class ApptainerJupyterBackend(BaseSandbox):
         AsyncKernelClient: Any,
         write_connection_file: Any,
         request_timeout: timedelta,
-    ) -> "ApptainerJupyterSession":
+    ) -> ApptainerJupyterSession:
         """Single attempt: write_connection_file → spawn → wait_for_ready.
 
         On ZMQ EADDRINUSE the call site retries; everything else propagates.

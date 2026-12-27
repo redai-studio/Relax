@@ -44,7 +44,7 @@ _REPO_ROOT = _HERE.parents[3]  # apptainer_env/ -> deepeyes_v2/ -> examples/ -> 
 sys.path.insert(0, str(_REPO_ROOT))
 
 
-def _print_stage(idx: "int | str", name: str, ok: bool, detail: str = "") -> None:
+def _print_stage(idx: int | str, name: str, ok: bool, detail: str = "") -> None:
     mark = "PASS" if ok else "FAIL"
     line = f"  [{idx}] {mark}  {name}"
     if detail:
@@ -89,7 +89,7 @@ async def _probe_backend_with_flags(
     cleanenv: bool,
     pid_isolation: bool,
     writable_tmpfs: bool,
-    home_dir: "str | None",
+    home_dir: str | None,
 ) -> tuple[bool, str]:
     """Drive the REAL ApptainerJupyterBackend.create_session path with a
     specific flag combo. Same code path as stage 2 — we just isolate one
