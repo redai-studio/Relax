@@ -725,6 +725,27 @@ These environment variables are for tuning and troubleshooting; all are optional
 | `--tb-project-name` | str | None | TensorBoard log directory. Defaults to environment variable `TENSORBOARD_DIR` |
 | `--tb-experiment-name` | str | None | TensorBoard experiment name |
 
+### SwanLab
+
+Choose one installation command for the metrics service environment.
+
+```bash
+# Offline logging (default) or online tracking
+pip install swanlab
+# Local dashboard (--swanlab-mode local)
+pip install 'swanlab[dashboard]'
+```
+
+With `--use-metrics-service --use-swanlab`, the service reports buffered metrics by step and flushes the run when training completes. The default mode is offline. For online tracking, provide `SWANLAB_API_KEY` in the metrics service environment.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `--use-swanlab` | flag | False | Enable SwanLab |
+| `--swanlab-mode` | str | offline | Choose offline, local, online, or cloud (alias for online) |
+| `--swanlab-project` | str | None | Project name |
+| `--swanlab-experiment-name` | str | None | Run name |
+| `--swanlab-dir` | str | None | Run log directory |
+
 ### ClearML
 
 | Parameter | Type | Default | Description |
