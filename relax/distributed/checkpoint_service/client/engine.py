@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""
-Checkpoint Engine Client - Data plane client for DCS.
+"""Checkpoint Engine Client - Data plane client for DCS.
 
 Provides:
 - Node registration with the coordinator

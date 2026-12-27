@@ -11,7 +11,8 @@ class SparseMLA(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, q, kv, indices, scaling):
-        """
+        """Run the fused sparse MLA forward pass.
+
         Args:
             ctx: Autograd context used to save the tensors and the scaling factor required for the backward pass
             q: Query tensor (seq_len, heads, dim_plus_tail_dim)
@@ -37,7 +38,8 @@ class SparseMLA(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output, grad_lse):
-        """
+        """Compute gradients for the fused sparse MLA backward pass.
+
         Args:
             ctx: Autograd context used to retrieve the tensors and the scaling factor required for the backward pass
             grad_output: Gradient of the loss with respect to output
