@@ -1,17 +1,11 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""FP8 compute and parameter storage for Qwen3.8 and Qwen4.
+"""Selective MoE FP8 compute and parameter storage for Qwen3.8 and Qwen4.
 
-Qwen3.8 uses packed FP8 projections, global FP8 expert compute and MXFP8
-parameter storage. Qwen4 selectively applies FP8 compute and parameter
-storage to aligned backbone MoE experts.
-
-The GDN input projection contains small gate sections which make its
-unpacked TP shards incompatible with block-scaled FP8. Except for Qwen3.8's
-packed FP8 projections, attention, vision, PLE and MTP retain their
-original precision.
-
-The global FP8 recipe stays enabled for expert padding and activation
+The GDN input projection contains small gate sections which make its TP shards
+incompatible with block-scaled FP8. Keep attention, vision, PLE and MTP in
+their original precision while quantizing the backbone's aligned expert GEMMs.
+The global recipe stays enabled for expert padding and activation
 recomputation.
 """
 
