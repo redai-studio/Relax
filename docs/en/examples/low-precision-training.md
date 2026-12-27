@@ -266,9 +266,9 @@ For rollout, the script sets `--sglang-quantization fp8` and passes `quantizatio
 
 When adapting this recipe into a custom script, three startup validations must be satisfied:
 
-- **Propagate FP32 scale policy to workers**: Set `NVTE_FP8_BLOCK_SCALING_FP32_SCALES=1` before Transformer Engine is imported, and propagate it to all Ray training workers via `RELAX_PROPAGATE_ENV_VARS` or `--train-env-vars`.
+- **Ensure FP32 scale policy takes effect**: `NVTE_FP8_BLOCK_SCALING_FP32_SCALES=1` must be active before Transformer Engine is imported (`RayTrainGroup` injects `"1"` by default when unset; if your image or cluster environment sets it to `0`, override and propagate it to all Ray training workers via `RELAX_PROPAGATE_ENV_VARS` or `--train-env-vars`).
 - **Enable grouped GEMM on training**: Pass `--moe-grouped-gemm`; otherwise PP stages with decoder layers fail initialization because no grouped routed-expert projections match.
-- **Do not exclude main routed experts**: `modules_to_not_convert` (or `ignored_layers`) must not match the main decoder's routed experts (such as `layers.0.mlp.experts` or `mlp.experts`), or training setup, layout validation, and online quantization will raise a `ValueError`. Shared experts (`mlp.shared_expert*`), routers (`mlp.gate`), and `mtp` remain valid entries.
+- **Do not exclude main routed experts**: `modules_to_not_convert` (or `ignored_layers`) must not match the main decoder's routed experts (such as `layers.0.mlp.experts` or `mlp.experts`), or training setup, layout validation, and online quantization will raise a `ValueError`. Shared experts (`mlp.shared_expert`, `mlp.shared_expert_gate`), routers (`mlp.gate`), and `mtp` remain valid entries.
 
 ## Kimi-K2.6 256xGPU INT4 QAT (Text & Multimodal)
 

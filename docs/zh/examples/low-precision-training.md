@@ -264,9 +264,9 @@ Rollout 侧开启 `--sglang-quantization fp8`，并通过 `--sglang-json-model-o
 
 如需参考该配方自行改写脚本，需满足以下三项代码侧强校验条件：
 
-- **FP32 scale 环境变量透传**：必须在导入 Transformer Engine 之前生效 `NVTE_FP8_BLOCK_SCALING_FP32_SCALES=1`，并通过 `RELAX_PROPAGATE_ENV_VARS` 或 `--train-env-vars` 透传到所有 Ray 训练 worker。
+- **FP32 scale 环境变量生效**：必须在导入 Transformer Engine 之前让 `NVTE_FP8_BLOCK_SCALING_FP32_SCALES=1` 生效（`RayTrainGroup` 未设置时默认注入 `"1"`；若镜像或集群环境将其设为 `0`，需通过 `RELAX_PROPAGATE_ENV_VARS` 或 `--train-env-vars` 透传覆盖到所有 Ray 训练 worker）。
 - **训练侧启用 Grouped GEMM**：必须开启 `--moe-grouped-gemm`，否则含主干解码层的 PP stage 无法匹配分组路由专家模块，初始化时会直接报错。
-- **忽略列表不得包含主干路由专家**：`modules_to_not_convert`（或 `ignored_layers`）不能匹配主干解码器的路由专家（例如 `layers.0.mlp.experts`、`mlp.experts` 等），否则训练配置、布局校验与在线量化入口会直接抛 `ValueError`；共享专家（`mlp.shared_expert*`）、路由器（`mlp.gate`）和 `mtp` 可正常列入。
+- **忽略列表不得包含主干路由专家**：`modules_to_not_convert`（或 `ignored_layers`）不能匹配主干解码器的路由专家（例如 `layers.0.mlp.experts`、`mlp.experts` 等），否则训练配置、布局校验与在线量化入口会直接抛 `ValueError`；共享专家（`mlp.shared_expert`、`mlp.shared_expert_gate`）、路由器（`mlp.gate`）和 `mtp` 可正常列入。
 
 ## Kimi-K2.6 256xGPU INT4 QAT（文本 & 多模态）
 
