@@ -5304,7 +5304,7 @@ def relax_validate_args(args):
         args.use_routing_replay = True
 
     apply_custom_config_overrides(args)
-    if getattr(args, "use_swanlab", False) and not args.use_metrics_service:
+    if args.use_swanlab and not args.use_metrics_service:
         raise ValueError("--use-swanlab requires --use-metrics-service")
 
     if getattr(args, "polling_mode", None) is not None:

@@ -724,7 +724,16 @@ Autoscaler YAML 配置详情请参见 [`relax/utils/autoscaler/autoscaler.yaml`]
 
 ### SwanLab
 
-在指标服务所在的环境中安装可选的 `swanlab` SDK。启用 `--use-metrics-service --use-swanlab` 后，指标服务按步上报指标，训练正常结束时完成写入。默认离线保存。使用在线模式时，通过指标服务的环境变量 `SWANLAB_API_KEY` 提供凭据。使用 `--swanlab-mode local` 时需要安装 `swanlab[dashboard]`。
+在指标服务所在的环境中，根据运行模式选择一条安装命令。
+
+```bash
+# 默认离线记录或在线上报
+pip install swanlab
+# 本地看板模式（--swanlab-mode local）
+pip install 'swanlab[dashboard]'
+```
+
+启用 `--use-metrics-service --use-swanlab` 后，指标服务按步上报指标，训练正常结束时完成写入。默认离线保存。使用在线模式时，通过指标服务的环境变量 `SWANLAB_API_KEY` 提供凭据。
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|

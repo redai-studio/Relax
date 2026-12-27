@@ -99,3 +99,14 @@ async def test_swanlab_init_error_is_reported_without_exposing_credentials(monke
             "tensorboard": "success",
         }
     assert await metrics.finish_tracking() == finished
+
+
+def test_yaml_can_enable_required_metrics_service(arguments_module, tmp_path):
+    args = _opd_args()
+    args.use_swanlab = True
+    args.use_metrics_service = False
+    path = tmp_path / "options.yaml"
+    path.write_text("use_metrics_service: true")
+    args.custom_config_path = str(path)
+    arguments_module.relax_validate_args(args)
+    assert args.use_metrics_service
