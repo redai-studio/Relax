@@ -113,7 +113,12 @@ class DeepeyesEnv(BaseInteractionEnv):
         # This function ensures the bounding box stays within image bounds and meets minimum size requirements.
         # If the box is too small, it will be expanded from the center while staying within image boundaries.
         # Finally, the function validates the dimensions before returning.
-        # Reference: https://github.com/verl-project/verl/blob/main/verl/tools/image_zoom_in_tool.py#L205
+        """Clamp, validate, and resize the bounding box if needed.
+
+        This function ensures the bounding box stays within image bounds and meets minimum size requirements.
+        If the box is too small, it will be expanded from the center while staying within image boundaries.
+        Finally, the function validates the dimensions before returning.
+        Reference: https://github.com/verl-project/verl/blob/main/verl/tools/image_zoom_in_tool.py#L205
 
         Returns:
             A valid bounding box as a list of coordinates, or None if validation fails.
