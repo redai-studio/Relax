@@ -136,6 +136,7 @@ def install_fp8_packing(
         raise TypeError("Qwen3.8 packed FP8 projections require TE Linear")
     install(modules, targets)
 
+
 def _validate_blockwise_recipe(config: Any) -> None:
     """Check the effective TE recipe, including import-time scale defaults."""
     from megatron.core.fp8_utils import get_fp8_recipe
