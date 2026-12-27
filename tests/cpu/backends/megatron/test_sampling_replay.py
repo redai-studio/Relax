@@ -36,20 +36,32 @@ def _check_replay_shard(rank: int, rendezvous: str) -> None:
         keep[0, [88, 110]] = True
         keep[1, 83] = True
         keep[2, [1, 74, 5]] = True
-        for args.entropy_coef in (0.0, 0.1):
+        saved_widths: set[int] = set()
+
+        def pack(tensor: torch.Tensor) -> torch.Tensor:
+            if tensor.ndim >= 2:
+                saved_widths.add(tensor.size(-1))
+            return tensor.detach()
+
+        for args.entropy_coef, ids in ((0.0, mask.ids), (0.0, mask.ids.to(torch.uint8)), (0.1, mask.ids)):
             full = torch.arange(512).reshape(1, 4, 128).float().sin().requires_grad_()
             local = full.detach().chunk(2, dim=-1)[rank].contiguous().requires_grad_()
-            _, result = get_log_probs_and_entropy(
-                local,
-                args=args,
-                unconcat_tokens=[tokens],
-                total_lengths=[4],
-                response_lengths=[3],
-                use_rollout_sampling_replay=True,
-                rollout_sampling_mask_ids=[mask.ids],
-                rollout_sampling_mask_offsets=[mask.offsets],
-                with_entropy=True,
-            )
+            saved_widths.clear()
+            with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+                _, result = get_log_probs_and_entropy(
+                    local,
+                    args=args,
+                    unconcat_tokens=[tokens],
+                    total_lengths=[4],
+                    response_lengths=[3],
+                    use_rollout_sampling_replay=True,
+                    rollout_sampling_mask_ids=[ids],
+                    rollout_sampling_mask_offsets=[mask.offsets],
+                    with_entropy=True,
+                )
+            needs_entropy_grad = args.entropy_coef != 0
+            assert result["entropy"][0].requires_grad == needs_entropy_grad
+            assert (local.size(-1) in saved_widths) == needs_entropy_grad
             logits = full[0, :3] / args.rollout_temperature
             expected = logits.masked_fill(~keep, -torch.inf).log_softmax(-1)[torch.arange(3), tokens[1:]]
             entropy = -(logits.softmax(-1) * logits.log_softmax(-1)).sum(-1)

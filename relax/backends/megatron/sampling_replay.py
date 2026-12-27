@@ -62,6 +62,8 @@ def compact_sampling_replay_log_probs(
     # Prefer the dense mask if even the int64 gather indices would cost more.
     if not width or width * torch.long.itemsize >= logits.size(1):
         return None
+    if not ids.is_signed():
+        ids = ids.long()
     if (ids >= vocab_size).any():
         raise ValueError("rollout sampling support contains an ID outside the actor vocabulary")
 
