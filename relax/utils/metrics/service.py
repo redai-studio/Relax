@@ -98,14 +98,12 @@ class MetricsBuffer:
 
 
 def is_timeline_event(metric_value: Any) -> bool:
-    """Check if a metric value is a timeline event (Chrome Trace Event
+    """Check if a metric value is a timeline event list (Chrome Trace Event
     format)."""
     if not isinstance(metric_value, list):
         return False
-    if not metric_value:
-        return True
-    # Check for Chrome Trace Event required fields
-    return "ph" in metric_value[0] and "ts" in metric_value[0]
+    # Check for Chrome Trace Event required fields on every item
+    return all(isinstance(event, dict) and "ph" in event and "ts" in event for event in metric_value)
 
 
 METRICS_SERVE_MAX_ONGOING_REQUESTS = Envs.METRICS_SERVE_MAX_ONGOING_REQUESTS
@@ -221,8 +219,8 @@ class MetricsService:
         try:
             # Check if this is a timeline event
             if is_timeline_event(request.metric_value):
-                if self._timeline_adapter:
-                    self._timeline_adapter.add_event_dicts([request.metric_value])
+                if request.metric_value and self._timeline_adapter:
+                    self._timeline_adapter.add_event_dicts(request.metric_value)
                 logger.debug(f"Timeline event logged: {request.metric_name}")
             else:
                 self.metrics_buffer.add_metric(request.step, request.metric_name, request.metric_value, request.tags)
