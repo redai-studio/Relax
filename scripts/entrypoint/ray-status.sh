@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 # Source after runtime-env construction: wrap local CLI calls, not Ray workers.
-_RELAX_RAY_BIN="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/ray_bin" && pwd)"
+_RELAX_RAY_BIN="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/ray-bin" && pwd)"
 if [[ "$(type -P ray)" != "$_RELAX_RAY_BIN/ray" ]]; then
     # A parent shell may already use the wrapper from another checkout.
-    if [[ "$(type -P ray)" != */ray-bin/ray ]] \
-        && [[ "$(type -P ray)" != */ray_bin/ray ]]; then
+    if [[ "$(type -P ray)" != */ray-bin/ray ]]; then
         RELAX_REAL_RAY="$(type -P ray)"
-    elif [[ ! -x "${RELAX_REAL_RAY:-}" ]] \
-        || [[ "$RELAX_REAL_RAY" == */ray-bin/ray || "$RELAX_REAL_RAY" == */ray_bin/ray ]]; then
+    elif [[ ! -x "${RELAX_REAL_RAY:-}" || "$RELAX_REAL_RAY" == */ray-bin/ray ]]; then
         echo 'ERROR: existing Ray wrapper has no native executable' >&2
         return 1
     fi

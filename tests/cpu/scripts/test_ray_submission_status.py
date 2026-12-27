@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """Public entrypoint status handling without a cluster or GPU."""
 
+import importlib.machinery
+import importlib.util
 import io
 import json
 import os
@@ -15,18 +17,19 @@ from types import SimpleNamespace
 import pytest
 from ray.dashboard.modules.job import cli
 
-from scripts.entrypoint.ray_bin import ray_wrapper as wrapper_module
-
 
 ROOT = Path(__file__).resolve().parents[3]
-WRAPPER = ROOT / "scripts/entrypoint/ray_bin/ray"
-RAY_WRAPPER_MODULE = WRAPPER.parent / "ray_wrapper.py"
+WRAPPER = ROOT / "scripts/entrypoint/ray-bin/ray"
 
 
 @pytest.fixture
 def wrapper(monkeypatch):
+    loader = importlib.machinery.SourceFileLoader("ray_status_wrapper", str(WRAPPER))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
     monkeypatch.setenv("RELAX_REAL_RAY", "/native/ray")
-    return wrapper_module
+    return module
 
 
 @pytest.mark.parametrize("code", [0, 7, -15])
@@ -151,7 +154,7 @@ def test_cross_checkout_source_keeps_native_ray(tmp_path):
     second = tmp_path / "other"
     second.mkdir()
     shutil.copy(ROOT / "scripts/entrypoint/ray-status.sh", second / "ray-status.sh")
-    shutil.copytree(WRAPPER.parent, second / "ray_bin")
+    shutil.copytree(WRAPPER.parent, second / "ray-bin")
     result = subprocess.run(
         [
             "bash",
@@ -178,7 +181,7 @@ def test_sigterm_forwards_and_reaps_native_cli(tmp_path):
     launcher = (
         "import runpy,sys;ns=runpy.run_path(sys.argv[1]);sys.exit(ns['run_native']([sys.executable,'-c',sys.argv[2]]))"
     )
-    process = subprocess.Popen([sys.executable, "-c", launcher, str(RAY_WRAPPER_MODULE), child])
+    process = subprocess.Popen([sys.executable, "-c", launcher, str(WRAPPER), child])
     try:
         deadline = time.monotonic() + 5
         while not pidfile.exists() and time.monotonic() < deadline:
