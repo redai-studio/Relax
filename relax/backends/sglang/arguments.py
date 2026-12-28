@@ -368,7 +368,7 @@ def validate_args(args):
     if getattr(args, "rollout_elastic_config", None) is not None and args.sglang_config is None:
         if not supports_colocate_replica_width(args, {}):
             raise ValueError(
-                "--rollout-elastic-config requires attn_dp_size=1 and ep_size dividing the replica GPU count"
+                "--rollout-elastic-config requires attn_dp_size=1 and valid ep_size, attn_cp_size and moe_dp_size"
             )
 
     # Compute effective TP size considering PP size

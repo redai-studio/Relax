@@ -52,7 +52,13 @@ def supports_colocate_replica_width(args: Any, template: dict) -> bool:
     overrides = template | config.get("engine_config", {})
     ep = overrides.get("ep_size", getattr(args, "sglang_ep_size", 1))
     attention_dp = overrides.get("attn_dp_size", getattr(args, "sglang_attn_dp_size", 1))
-    return attention_dp == 1 and type(ep) is int and ep > 0 and width % ep == 0
+    cp = overrides.get("attn_cp_size", getattr(args, "sglang_attn_cp_size", 1))
+    moe_dp = overrides.get("moe_dp_size", getattr(args, "sglang_moe_dp_size", 1))
+    if overrides.get("enable_prefill_cp", getattr(args, "sglang_enable_prefill_cp", False)):
+        cp = width  # SGLang resolves prefill CP from TP with attention DP=1.
+    if attention_dp != 1 or any(type(n) is not int or n <= 0 or width % n for n in (ep, cp, moe_dp)):
+        return False
+    return moe_dp == 1 or (cp == moe_dp and (ep == 1 or ep * moe_dp == width))
 
 
 # Scale-out failure classification: producers emit a structured ``ScaleOutFailure``

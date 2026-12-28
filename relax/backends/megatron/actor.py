@@ -3208,11 +3208,8 @@ class MegatronTrainRayActor(TrainRayActor):
         if retired is not None:
             self.disconnect_colocate_weight_group(retired)
         elif new_group is not None:
-            Thread(
-                target=self._wait_for_colocate_retirement,
-                args=(new_group, device_module.current_device()),
-                daemon=True,
-            ).start()
+            args = (new_group, device_module.current_device())
+            Thread(target=self._wait_for_colocate_retirement, args=args, daemon=True).start()
         ray.get(self.rollout_manager.release_colocate_full.remote())
 
     @timer

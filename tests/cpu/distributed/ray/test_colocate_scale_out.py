@@ -40,6 +40,7 @@ async def start_candidate(manager, request, rank):
     engine = make_mock_engine(weight_version="4")
     engine._actor_id.hex.return_value = f"candidate-{rank}"
     group = make_engine_group(args=manager.args, engines=[engine], is_scaled_out=True, rank_offset=rank)
+    group.pg = (SimpleNamespace(id=f"pg-{rank}"), [0, 1], [rank, rank + 1])
     task = asyncio.create_task(manager._colocate.wait_for_full(request, group, manager._rollback_engines))
     await asyncio.sleep(0)
     return group, engine, task
@@ -162,22 +163,33 @@ async def test_colocate_publishes_only_snapshot_members(pool, second_arrives_dur
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["expired", "evicted", "router_rejected"])
-async def test_claimed_candidate_cannot_rollback_before_old_group_is_removed(pool, failure):
+@pytest.mark.parametrize("failure", ["expired", "evicted", "router_rejected", "secondary_died"])
+async def test_claimed_candidate_cannot_rollback_before_old_group_is_removed(pool, failure, monkeypatch):
+    from ray.core.generated.gcs_pb2 import ActorTableData
+
     manager, server, baseline = pool
     request = ScaleOutRequest("scale", ScaleOutStatus.CREATING, num_replicas=1)
     group, engine, waiting = await start_candidate(manager, request, 4)
+    if failure == "secondary_died":
+        worker = make_mock_engine()
+        group.all_engines.append(worker)
+        group.num_gpus_per_engine = 2 * manager.args.num_gpus_per_node
+        group.pg = (SimpleNamespace(id="tp-pg"), [0, 1], [0, 0])
     snapshot, _ = manager.acquire_colocate_full(object())
     if failure == "expired":
         manager._colocate.candidates[4].deadline = time.monotonic() - 1
     elif failure == "evicted":
         group.pg = (object(), [0, 1], [4, 5])
         manager._handle_evictions([("default", group, 0)])
+    elif failure == "secondary_died":
+        worker._get_local_state.return_value = ActorTableData.ActorState.DEAD
+        worker.is_evicted.remote.side_effect = ActorDiedError()
     else:
         engine.register_to_router.remote.return_value = AwaitableValue(False)
 
     name = await manager.publish_colocate_full(4, ["candidate-4"])
     assert name == snapshot["group_name"]
+    assert manager.fence_failed_colocate_receivers(name) == ({"candidate-4"} if failure == "secondary_died" else set())
     assert server.engine_groups == [baseline]
     assert not waiting.done()
     if failure == "router_rejected":
@@ -189,6 +201,18 @@ async def test_claimed_candidate_cannot_rollback_before_old_group_is_removed(poo
     manager.acknowledge_colocate_group_removed(name)
     manager.release_colocate_full()
     assert not (await waiting).success
+    if failure == "secondary_died":
+        from relax.distributed.ray import rollout
+
+        engine.shutdown.options.return_value.remote.return_value = AwaitableValue(None)
+        worker.shutdown.options.return_value.remote.side_effect = ActorDiedError()
+        remove = Mock()
+        monkeypatch.setattr(rollout.ray.util, "remove_placement_group", remove)
+        monkeypatch.setattr(rollout.ray.util, "placement_group_table", lambda pg: {"state": "REMOVED"})
+        await manager._rollback_engines(group)
+        await manager._colocate.confirm_unused_pgs(server, [group.pg[0]], set())
+        engine.shutdown.options.return_value.remote.assert_called_once()
+        remove.assert_called_once_with(group.pg[0])
 
 
 @pytest.mark.asyncio
@@ -212,6 +236,28 @@ async def test_unclaimed_candidate_failure_does_not_block_baseline_full(pool, mo
     assert not manager.training_weight_updating
     assert server.engine_groups == [baseline]
     engine.register_to_router.remote.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_slow_candidate_eviction_probe_does_not_block_healthy_full(pool, monkeypatch):
+    from relax.distributed.ray import rollout
+
+    manager, _, baseline = pool
+    source = object()
+    request = ScaleOutRequest("scale", ScaleOutStatus.CREATING, num_replicas=1)
+    _, engine, waiter = await start_candidate(manager, request, 4)
+    with monkeypatch.context() as patch:
+        patch.setattr(rollout.ray, "wait", lambda refs, **kwargs: ([], refs))
+        snapshot, _ = manager.acquire_colocate_full(source)
+        assert snapshot is not None
+        assert [entry[0] for entry in snapshot["receivers"]] == baseline.engines
+        assert request.status is ScaleOutStatus.WAITING_FOR_WEIGHT_SYNC
+
+    snapshot, _ = manager.acquire_colocate_full(source)
+    assert [entry[0] for entry in snapshot["receivers"]] == [baseline.engines[0], engine]
+    assert await manager.publish_colocate_full(4, ["candidate-4"]) is None
+    manager.release_colocate_full()
+    assert (await waiter).success
 
 
 @pytest.mark.asyncio
@@ -269,6 +315,11 @@ async def test_late_receiver_probe_ack_does_not_interrupt_baseline_full(
     assert [engine for engine, _, _ in snapshot["receivers"]] == baseline.engines
     assert not waiter.done()
     engine.register_to_router.remote.assert_not_called()
+
+    engine.eviction_age.options.return_value.remote.reset_mock()
+    snapshot, _ = manager.acquire_colocate_full(source)
+    assert snapshot["group_name"] is None
+    engine.eviction_age.options.return_value.remote.assert_not_called()
 
     if acknowledged:
         probe.set_result({"success": True, "stopped": True})
@@ -672,6 +723,13 @@ async def test_failed_full_still_releases_unready_pg_in_same_request(pool, monke
         ({"attn_dp_size": 2}, {}, True, "attention DP=1"),
         ({}, {"rollout_elastic_config": {"engine_config": {"attn_dp_size": 2}}}, True, "attention DP=1"),
         ({"ep_size": 8}, {"rollout_elastic_config": {"num_gpus_per_engine": 4}}, True, "EP"),
+        ({"attn_cp_size": 8}, {"rollout_elastic_config": {"num_gpus_per_engine": 4}}, True, "CP"),
+        (
+            {"ep_size": 4, "attn_cp_size": 2, "moe_dp_size": 2},
+            {"rollout_elastic_config": {"num_gpus_per_engine": 4}},
+            True,
+            "EP",
+        ),
         ({"base_gpu_id": 0}, {}, True, "PG-derived placement"),
         ({"host": "127.0.0.1"}, {}, True, "automatically assigned endpoints"),
         ({"port": 32000}, {}, True, "automatically assigned endpoints"),
@@ -757,7 +815,17 @@ async def test_cancelled_colocate_scale_out_keeps_conflict_until_pg_removal_is_c
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("config", "width", "fraction"),
-    [(None, 8, 0.6), ({"num_gpus_per_engine": 4, "engine_config": {"mem_fraction_static": 0.8}}, 4, 0.8)],
+    [
+        (None, 8, 0.6),
+        (
+            {
+                "num_gpus_per_engine": 4,
+                "engine_config": {"mem_fraction_static": 0.8, "attn_cp_size": 2, "moe_dp_size": 2},
+            },
+            4,
+            0.8,
+        ),
+    ],
     ids=["inherit-baseline", "tp4-worker"],
 )
 async def test_colocate_scale_out_launches_configured_replica(
@@ -1083,7 +1151,10 @@ async def test_scale_in_waits_for_actor_admission_within_request_budget(pool, mo
         assert "Timed out disconnecting" in request.error_message
 
 
-def test_colocate_sigterm_between_polls_fences_next_full_and_uses_remaining_drain_time(pool, monkeypatch):
+@pytest.mark.parametrize("old_group_connected", [True, False])
+def test_colocate_sigterm_between_polls_fences_next_full_and_uses_remaining_drain_time(
+    pool, monkeypatch, old_group_connected
+):
     from relax.distributed.ray import rollout
 
     manager, server, baseline = pool
@@ -1098,6 +1169,8 @@ def test_colocate_sigterm_between_polls_fences_next_full_and_uses_remaining_drai
     source = object()
     previous, _ = manager.acquire_colocate_full(source)
     manager.release_colocate_full()
+    if not old_group_connected:
+        manager.acknowledge_colocate_group_removed(previous["group_name"])
 
     # No background poll has run since SIGTERM. The sender can retire the
     # old group during admission but must not start another broadcast.
@@ -1105,15 +1178,80 @@ def test_colocate_sigterm_between_polls_fences_next_full_and_uses_remaining_drai
     with monkeypatch.context() as patch:
         patch.setattr(rollout.ray, "wait", lambda refs, **kwargs: ([], refs))
         assert manager.acquire_colocate_full(source) == (None, None)
-    assert manager.acquire_colocate_full(source) == (None, previous["group_name"])
+    assert manager.acquire_colocate_full(source) == (None, previous["group_name"] if old_group_connected else None)
     remove_pg.assert_not_called()
-    manager.acknowledge_colocate_group_removed(previous["group_name"])
+    if old_group_connected:
+        manager.acknowledge_colocate_group_removed(previous["group_name"])
     manager._check_and_handle_evictions()
 
     assert 0 < engine.flush_cache.remote.call_args.kwargs["timeout_s"] < 13
     engine.unregister_from_router.remote.assert_called_once()
     engine.shutdown.options.return_value.remote.assert_called_once()
     remove_pg.assert_called_once_with(group.pg[0])
+    assert server.engine_groups == [baseline]
+
+
+def test_colocate_late_signal_waits_for_disconnect_ack_before_removal(pool, monkeypatch):
+    from relax.distributed.ray import rollout
+
+    manager, server, baseline = pool
+    group = make_engine_group(args=manager.args, is_scaled_out=True, rank_offset=1)
+    group.pg = (object(), [0, 1], [4, 5])
+    server.engine_groups.append(group)
+    engine = group.engines[0]
+    engine.shutdown.options.return_value.remote.return_value = AwaitableValue(None)
+    remove_pg = Mock()
+    monkeypatch.setattr(rollout.ray.util, "remove_placement_group", remove_pg)
+    source = Mock()
+    snapshot, _ = manager.acquire_colocate_full(source)
+    manager.release_colocate_full()
+
+    def disconnect(name):
+        asyncio.get_running_loop().call_soon(manager.acknowledge_colocate_group_removed, name)
+        return AwaitableValue(None)
+
+    source.disconnect_colocate_weight_group.remote.side_effect = disconnect
+    engine.eviction_age.options.return_value.remote.return_value = AwaitableValue(24.0)
+    manager._check_and_handle_evictions()
+
+    source.disconnect_colocate_weight_group.remote.assert_called_once_with(snapshot["group_name"])
+    remove_pg.assert_called_once_with(group.pg[0])
+    assert server.engine_groups == [baseline]
+
+
+@pytest.mark.asyncio
+async def test_colocate_scale_in_keeps_normal_drain_when_another_pg_is_evicted(pool, monkeypatch):
+    from relax.distributed.ray import colocate_scale_out, rollout
+
+    manager, server, baseline = pool
+    manager.args.scale_in_drain_timeout = 30
+    normal, evicted = [make_engine_group(args=manager.args, is_scaled_out=True, rank_offset=i) for i in (1, 2)]
+    for group in (normal, evicted):
+        group.pg = (object(), [0, 1], [2 * group.rank_offset, 2 * group.rank_offset + 1])
+        group.engines[0].shutdown.options.return_value.remote.return_value = AwaitableValue(None)
+        server.engine_groups.append(group)
+
+    clock = time.monotonic()
+    monkeypatch.setattr(colocate_scale_out, "time", SimpleNamespace(monotonic=lambda: clock))
+    evicted.engines[0].eviction_age.options.return_value.remote.return_value = AwaitableValue(24.0)
+    manager._check_and_handle_evictions(fence_only=True)
+    released = asyncio.Event()
+
+    def remove(pg):
+        if pg is evicted.pg[0]:
+            released.set()
+
+    monkeypatch.setattr(rollout.ray.util, "remove_placement_group", remove)
+    request = ScaleInRequest("shrink", ScaleInStatus.PENDING, num_replicas=1)
+    task = asyncio.create_task(manager._scale_in(request))
+    try:
+        await asyncio.wait_for(released.wait(), timeout=2)
+        assert server.engine_groups == [baseline, normal]
+        normal.engines[0].shutdown.options.assert_not_called()
+    finally:
+        clock += 30
+        await asyncio.wait_for(task, timeout=2)
+    assert request.status is ScaleInStatus.COMPLETED
     assert server.engine_groups == [baseline]
 
 
@@ -1135,6 +1273,7 @@ def test_colocate_full_retires_dead_receiver_before_next_update(pool, monkeypatc
         {"url": "http://worker:15000"}, router_cleanup=rollout.RouterWorkerCleanup("dead")
     )
     live = make_engine_group(args=manager.args, engines=[survivor], is_scaled_out=True, rank_offset=2)
+    live.pg = (object(), [0], [1])
     server.engine_groups.extend([group, live])
     states = ActorTableData.ActorState
     dead._get_local_state.return_value = states.ALIVE
