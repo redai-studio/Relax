@@ -1310,6 +1310,11 @@ async def _generate_rollout_async(
     # slack when over_sampling_batch_size == rollout_batch_size and deadlocks the outer loop
     # on an empty pending set once any group aborts.
     submit_target = target_data_size
+    # A new group starts with a fresh per-sample abort budget. Bound replacements
+    # across groups if a failing Judge prevents any synchronous delivery.
+    partial_judge = None if args.fully_async else getattr(state, "partial_genrm", None)
+    failed_judge_groups = 0
+    failure_limit = 3 * max(1, args.over_sampling_batch_size)
 
     data = []
     do_print = True
@@ -1381,6 +1386,7 @@ async def _generate_rollout_async(
         done, _ = await _await_with_transfers(
             asyncio.wait(all_pendings, return_when=asyncio.FIRST_COMPLETED), transfer_tasks
         )
+        committed_before = total_transfer_samples
         for task in done:
             group: list[Sample] = task.result()
             state.pendings.discard(task)
@@ -1417,6 +1423,8 @@ async def _generate_rollout_async(
                 else (total_transfer_samples < num_old_samples or len(data) < target_data_size)
             )
             if group_aborted:
+                if partial_judge is not None and partial_judge.transport_failed(group):
+                    failed_judge_groups += 1
                 for sample in group:
                     if sample.status == Sample.Status.ABORTED:
                         sample.abort_count += 1
@@ -1441,6 +1449,18 @@ async def _generate_rollout_async(
             if append_to_data:
                 data.append(group)
                 pbar.update(args.n_samples_per_prompt)
+
+        # asyncio.wait returns an unordered set. Account for all completed
+        # groups before judging progress, outside the custom reward fallback.
+        if total_transfer_samples > committed_before:
+            failed_judge_groups = 0
+        elif failed_judge_groups >= failure_limit:
+            pbar.close()
+            timer.end("rollout", keep=False)
+            raise RuntimeError(
+                f"GenRM transport failed for {failed_judge_groups} groups without a complete group "
+                f"in rollout {rollout_id}. Check Judge connectivity."
+            )
 
         # Only spawn a transfer task when there are samples to transfer.
         transfer_batch_size = (

@@ -636,6 +636,8 @@ Reward execution can be replayed: await Judge calls sequentially and keep their 
 
 This opt-in supports inline per-sample async custom rewards with managed local GenRM instances. Group rewards, custom generation functions, deferred post-process rewards, and rewards marked `supports_async_eval` are rejected. Existing rewards without the explicit parameter keep their current behavior. The existing abort-count protection and off-policy masking also remain: protected groups finish naturally, and a Judge-only resumed response can have an entirely masked policy loss. GPU throughput and precision should be validated for your workload.
 
+With elastic GenRM, synchronous partial rollout stops fetching replacements and raises an error after `3 × over_sampling_batch_size` groups are interrupted by scoring transport failures or timeouts without delivering a complete group. The counter resets at the start of each step and on each delivery. Normal truncations and confirmed evictions do not count toward the limit.
+
 ### Identifying generation and scoring bottlenecks
 
 For the per-sample reward path above, start with the samples delivered to training. `perf/rollout_finish_time` and `perf/genrm_finish_time` measure seconds from the start of the step to the last fresh generation and the last completed reward involving a judge request, respectively. `perf/genrm_tail_time` measures how long scoring continued after generation. Generation and scoring overlap, so adding the two finish times would double-count work. Resuming a judge alone does not advance the generation finish time.

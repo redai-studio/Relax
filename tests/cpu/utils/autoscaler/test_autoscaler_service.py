@@ -890,12 +890,16 @@ def test_kv_pressure_tracks_busiest_rank_and_queues_add_up(usage):
 
     data = parse_prometheus_metrics(
         "\n".join(
-            f'sglang:token_usage{{rank="{i}"}} {ratio}\nsglang:num_queue_reqs{{rank="{i}"}} 2'
+            f'sglang:token_usage{{rank="{i}"}} {ratio}\nsglang:num_queue_reqs{{rank="{i}"}} 2\n'
+            f'sglang:num_running_reqs{{priority="",rank="{i}"}} 3\n'
+            f'sglang:num_running_reqs{{priority="1",rank="{i}"}} 3\n'
+            f'sglang:num_queue_reqs{{rank="{i}",priority="2"}} 2'
             for i, ratio in enumerate(usage)
         )
     )
     assert data["sglang:token_usage"] == max(usage)
     assert data["sglang:num_queue_reqs"] == 2 * len(usage)
+    assert data["sglang:num_running_reqs"] == 3 * len(usage)
 
 
 def test_genrm_latency_only_counts_new_observations_from_the_same_engine():

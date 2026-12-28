@@ -152,6 +152,38 @@ def test_shrink_timeout_only_restores_healthy_routes(pool, expanded, evicted):
     assert pool.describe()["current_replicas"] == (1 if evicted else 2)
 
 
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_drain_yields_to_shutdown_without_losing_ownership(pool, expanded, monkeypatch, shutdown):
+    from relax.distributed.ray import genrm
+
+    actor = Mock()
+    backend = object.__new__(genrm._GenRMEnginePool)
+    backend.all_engines, backend.nodes_per_engine = [actor], 1
+    backend._elastic_drained, backend._elastic_replica = False, False
+    backend.eviction_requested = expanded.eviction_requested
+    pool._extra[1].pool = backend
+    monkeypatch.setattr(genrm.ray, "kill", Mock())
+    monkeypatch.setattr(genrm.ray, "get", lambda ref, timeout: ref)
+
+    def drain(**kwargs):
+        assert kwargs["timeout"] <= 3
+        if shutdown:
+            pool.stop_admission()
+        return actor.drain_elastic.remote.call_count == 2
+
+    actor.drain_elastic.remote.side_effect = drain
+    status = scale(pool, 1, direction="in", timeout=300)
+    if shutdown:
+        assert status["status"] == "FAILED" and pool._retiring[1].pool is backend
+        actor.shutdown_elastic.remote.assert_not_called()
+        pool.close(force=True)
+        actor.pause_generation.remote.assert_called_once()
+    else:
+        assert status["status"] == "COMPLETED" and actor.drain_elastic.remote.call_count == 2
+    actor.shutdown_elastic.remote.assert_called_once()
+    assert not pool._retiring
+
+
 def test_failed_scale_in_retains_ownership_until_forced_release(pool, expanded):
     scale(pool, 3)
     expanded.retire_elastic.side_effect = [TimeoutError(), None]
@@ -188,6 +220,23 @@ def test_recovery_during_expansion_stops_redundant_allocation(pool, expanded, ph
     assert attempted == {"before": [], "last": [2, 3]}.get(phase, [2])
     assert result["status"] == "ACTIVE" and not result["failed_engines"]
     assert pool.describe()["current_replicas"] == target and not pool.needs_cleanup()
+
+
+def test_failed_final_check_interrupts_sibling_after_uncertain_finish():
+    pool = GenRMElasticPool(1, {0: BASELINE}, keep_partial=True)
+
+    def recheck(**kwargs):
+        admit_extra(pool, "first")
+        admit_extra(pool, "second")
+        pool.finish("first", uncertain=True)
+        return True
+
+    def load(replica, deadline):
+        start(replica, deadline)
+        replica.pool.eviction_requested.side_effect = lambda **kw: bool(pool._extra) and recheck()
+
+    assert scale(pool, 2, load)["status"] == "FAILED"
+    assert "second" in pool._leases and pool.finish("second")
 
 
 @pytest.mark.parametrize("cancel", [False, True])

@@ -606,8 +606,9 @@ class GenRMElasticPool:
             rejected.extend(surplus)
             if self._keep_partial:
                 for replica in rejected:
-                    if self._extra.pop(replica.rank, None) is not None:
-                        # An already published sibling failed the final health check.
+                    # An uncertain sibling can move a published replica into
+                    # retirement while its final health check is in progress.
+                    if self._extra.pop(replica.rank, None) is replica or self._retiring.get(replica.rank) is replica:
                         self._interrupt_leases({replica.rank})
                     replica.uncertain_ids.clear()
                 if cancelling or self._closed:
@@ -714,6 +715,9 @@ class GenRMElasticPool:
                         continue
             try:
                 self._retire(replica, deadline)
+            except InterruptedError:
+                # Leave the replica and placement in _retiring for close().
+                failed.append(f"engine_{rank}")
             except Exception:
                 logger.exception("GenRM scale-in %s failed to remove engine %s", request.request_id, rank)
                 failed.append(f"engine_{rank}")
@@ -738,10 +742,18 @@ class GenRMElasticPool:
         # Preserve the lease until the caller observes the interrupt and finishes.
         self._interrupted.update(rid for rid, rank in self._leases.items() if rank in ranks)
 
-    def _retire(self, replica: ElasticReplica, deadline: float) -> None:
+    def _check_shutdown(self) -> None:
+        if self._closed:
+            raise InterruptedError("GenRM shutdown will finish retiring this replica")
+
+    def _retire(self, replica: ElasticReplica, deadline: float, *, closing: bool = False) -> None:
         if replica.pool is not None:
             replica.pool.retire_elastic(
-                deadline, drain=replica.endpoint is not None, fence=replica.needs_fence, force=replica.force
+                deadline,
+                drain=replica.endpoint is not None,
+                fence=replica.needs_fence,
+                force=replica.force,
+                poll=None if closing else self._check_shutdown,
             )
             replica.pool = None
         if replica.pg is not None:
@@ -861,7 +873,7 @@ class GenRMElasticPool:
                     timeout=max(0, deadline - time.monotonic()),
                 ):
                     raise TimeoutError(f"GenRM rank={replica.rank} still has requests in flight during shutdown")
-            self._retire(replica, deadline)
+            self._retire(replica, deadline, closing=True)
 
         # Submit all drains before waiting. A stalled engine must not consume a sibling's deadline.
         with ThreadPoolExecutor(max_workers=len(replicas), thread_name_prefix="genrm-close") as executor:

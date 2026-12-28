@@ -247,7 +247,9 @@ class _GenRMEnginePool(MultiEngineManager):
         )
         return recovered is True and not self.eviction_requested(require_response=True)
 
-    def retire_elastic(self, deadline: float, *, drain: bool, fence: bool, force: bool = False) -> None:
+    def retire_elastic(
+        self, deadline: float, *, drain: bool, fence: bool, force: bool = False, poll: Callable[[], None] | None = None
+    ) -> None:
         if drain and not self._elastic_drained:
             head = self.engines[0]
             if head is not None and force:
@@ -260,10 +262,21 @@ class _GenRMEnginePool(MultiEngineManager):
                     logger.warning("Could not pause GenRM before forced retirement", exc_info=True)
             elif head is not None:
                 try:
-                    ray.get(
-                        head.drain_elastic.remote(fence=fence, timeout=remaining(deadline)),
-                        timeout=remaining(deadline),
-                    )
+                    # Bound the RPC on the engine as well as the wait on the
+                    # scale lane. Forced shutdown needs both actors to be free.
+                    while True:
+                        if poll is not None:
+                            poll()
+                        budget = remaining(deadline)
+                        ref = head.drain_elastic.remote(
+                            fence=fence, timeout=min(3.0, budget) if poll else budget, poll=poll is not None
+                        )
+                        if poll is None:
+                            ray.get(ref, timeout=remaining(deadline))
+                            break
+                        if wait_for_replica(ref, timeout=remaining(deadline), poll=poll):
+                            break
+                        fence = False  # The scheduler has already been paused.
                 except ray.exceptions.RayActorError:
                     # A vanished actor's node or server session is verified below.
                     pass

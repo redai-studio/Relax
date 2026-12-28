@@ -51,6 +51,7 @@ class PartialGenRM:
         self.managers: dict[str, Any] = {}
         self.next_engine: dict[str, int] = {}
         self.active: dict[str, str] = {}
+        self._transport_aborts: set[int] = set()
         self._elastic = genrm_elastic_enabled(args)
         self._client: httpx.AsyncClient | None = None
 
@@ -84,6 +85,11 @@ class PartialGenRM:
         self.engine_urls.clear()
         self.managers.clear()
         self.next_engine.clear()
+        self._transport_aborts.clear()
+
+    def transport_failed(self, group: list[Sample]) -> bool:
+        """Only count transport failures from this step, never a replayed checkpoint."""
+        return any(id(sample) in self._transport_aborts for sample in group)
 
     async def aclose(self) -> None:
         client, self._client = self._client, None
@@ -124,6 +130,12 @@ class PartialGenRM:
                 index = cursor
                 cursor += 1
                 return await self._generate(checkpoint["calls"], index, messages, sampling_params, route_key)
+            except PartialGenRMAborted as error:
+                # A confirmed eviction raises GenRMInterrupted, even when the
+                # original failure was a disconnect. Only count direct failures.
+                if isinstance(error.__cause__, (httpx.TransportError, asyncio.TimeoutError)):
+                    self._transport_aborts.add(id(sample))
+                raise
             finally:
                 busy = False
 

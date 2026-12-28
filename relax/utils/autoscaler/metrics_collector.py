@@ -223,6 +223,12 @@ def parse_prometheus_metrics(text: str) -> dict[str, float]:
 
         name = match.group(1)
         labels = match.group(2) or ""
+        # SGLang emits both a total (empty or absent priority) and its
+        # per-priority breakdown. Only sum the totals across ranks.
+        if name in ("sglang:num_queue_reqs", "sglang:num_running_reqs") and re.search(
+            r'[{,]\s*priority="[^"]+"', labels
+        ):
+            continue
         value_str = match.group(3)
 
         try:

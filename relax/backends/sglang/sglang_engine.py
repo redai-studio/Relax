@@ -2498,18 +2498,24 @@ class GenRMEngine(SGLangEngine):
         self.continue_generation(timeout=remaining())
         return self.health_generate(timeout=remaining()) and not self.requires_elastic_retirement()
 
-    def drain_elastic(self, *, fence: bool, timeout: float) -> None:
+    def drain_elastic(self, *, fence: bool, timeout: float, poll: bool = False) -> bool:
         deadline = time.monotonic() + timeout
         if not self.elastic_server_alive():
-            return
+            return True
         if fence:
             try:
                 self.pause_generation(timeout=timeout)
             except requests.exceptions.ConnectionError:
                 if not self.elastic_server_alive():
-                    return
+                    return True
                 raise
-        self.flush_cache(timeout_s=max(0, deadline - time.monotonic()))
+        try:
+            self.flush_cache(timeout_s=max(0, deadline - time.monotonic()))
+        except TimeoutError:
+            if not poll:
+                raise
+            return False
+        return True
 
     def get_elastic_server_info(self, *, timeout: float = 5.0) -> dict[str, int | str]:
         process = self.process

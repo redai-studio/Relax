@@ -158,7 +158,7 @@ def test_recovery_requires_http_drain_and_healthy_generation(patched, idle, heal
 
 
 def test_elastic_drain_bounds_flush_attempts_by_remaining_time(patched):
-    requests, clock = patched(flush_statuses=[400, 400, 400, 200])
+    requests, clock = patched(flush_statuses=[400, 400, 400, 400, 200])
     requests.get = Mock(wraps=requests.get)
     engine = _make_engine()
     engine.elastic_server_alive = Mock(return_value=True)
@@ -168,6 +168,8 @@ def test_elastic_drain_bounds_flush_attempts_by_remaining_time(patched):
         engine.drain_elastic(fence=True, timeout=3)
     assert [call.kwargs["timeout"] for call in requests.get.call_args_list] == [2.5, 1.5, 0.5]
     assert clock.monotonic() - start == 3
+    assert not engine.drain_elastic(fence=False, timeout=0.5, poll=True)
+    assert engine.drain_elastic(fence=False, timeout=1, poll=True)
     requests.get.side_effect = lambda *a, **kw: clock.sleep(kw["timeout"]) or _FakeResp(200)
     with pytest.raises(TimeoutError):
         engine.drain_elastic(fence=True, timeout=3)

@@ -120,6 +120,9 @@ async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(
             assert await sglang_rollout.generate_and_rm(args, sample, {}) is sample
             assert step.metrics([])["perf/genrm_aborted_samples"] == 1
         assert sample.status == Sample.Status.ABORTED
+        assert state.partial_genrm.transport_failed([sample]) == (
+            post.await_count == 2 and disconnect in {"read-first", "protocol-first"}
+        )
         assert sample.reward is None
     with genrm_metrics.collect_step() as step:
         assert await sglang_rollout.generate_and_rm(args, sample, {}) is sample
