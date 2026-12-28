@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -186,6 +187,10 @@ def _distributed(rank: int, init: str) -> None:
             assert torch.count_nonzero(gate) == torch.count_nonzero(down) == 0
         # Equal source lengths permit gather before expansion. Exercise a
         # round trip with skew and another with a completely empty owner.
+
+        def stage(value, stream):
+            return SimpleNamespace(prefetch=lambda: None, restore=lambda: value)
+
         for routes in ([[3, 1], [0, 3], [1, 2]], [[1, 0]] * 3):
             chosen = torch.tensor(routes).roll(rank, dims=0)
             inputs = torch.randn(3, 4, requires_grad=True)
@@ -194,8 +199,8 @@ def _distributed(rank: int, init: str) -> None:
             targets = (inputs, probs, shard.gate_up_proj, shard.down_proj)
             regular = shard(inputs, chosen, probs)
             expected_grad = torch.autograd.grad(regular, targets, upstream)
-            replay = {"gather_ep": True}
-            with torch.no_grad():
+            replay = {"gather_ep": True, "copies": None}
+            with patch("relax.models.hy_v4_flash.offload.StagedTensor", stage), torch.no_grad():
                 first = shard(inputs, chosen, probs, replay)
             recomputed = shard(inputs, chosen, probs, replay)
             torch.testing.assert_close(first, regular)

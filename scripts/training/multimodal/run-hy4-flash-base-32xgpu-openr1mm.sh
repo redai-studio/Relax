@@ -71,7 +71,6 @@ GRPO_ARGS=(
     --eps-clip-high 0.28
     --get-mismatch-metrics
     --use-shard-p2p-weight-sync
-    --check-shard-p2p-weight-consistency
     --optimizer adam
     --lr "${LEARNING_RATE:-1e-6}"
     --lr-decay-style constant

@@ -895,17 +895,15 @@ class FlashEngram(nn.Module):
                 torch.cat([p.bias for p in self.key_projs] + [self.value_proj.bias]),
             )
         kv = _maybe_all_reduce(F.linear(x, *self._fused_kv))
-        if hidden.is_cuda:
-            return hy4_flash_engram_combine(
-                kv,
-                hidden,
-                hashes,
-                self.norm_key,
-                self.norm_query,
-                self.unified_pre_gamma,
-                self.unified_per_hc_scales,
-            )
-        return self._combine_eager(kv, hidden, hashes)
+        return hy4_flash_engram_combine(
+            kv,
+            hidden,
+            hashes,
+            self.norm_key,
+            self.norm_query,
+            self.unified_pre_gamma,
+            self.unified_per_hc_scales,
+        )
 
     def _lookup_eager(self, hashes, dtype):
         rows = self.multi_head_embedding(hashes)
@@ -915,30 +913,6 @@ class FlashEngram(nn.Module):
         x = rows.masked_fill(local.unsqueeze(-1) < 0, 0)
         x = (x * (x.square().mean(-1, keepdim=True) + eps).rsqrt() * self.lookup_gamma.float()).to(dtype)
         return x.flatten(1)
-
-    def _combine_eager(self, kv, hidden, hashes):
-        eps = torch.finfo(torch.float32).eps
-        keys = kv.view(-1, self.hc_mult + 1, self.hidden_size)
-        gates = []
-        for channel in range(self.hc_mult):
-            key = keys[:, channel]
-            key_n = F.rms_norm(key.float(), (self.hidden_size,), self.norm_key[channel].float(), eps)
-            query_n = F.rms_norm(
-                hidden[:, channel].float(),
-                (self.hidden_size,),
-                self.norm_query[channel].float(),
-                eps,
-            )
-            gate = (key_n.to(hidden.dtype).float() * query_n.to(hidden.dtype).float()).sum(-1)
-            gate = gate * self.hidden_size**-0.5
-            gates.append((gate.abs().clamp_min(1e-6).sqrt() * gate.sign()).sigmoid())
-        gate = torch.stack(gates, dim=1)
-        value = keys[:, self.hc_mult].float()
-        signal = self.unified_pre_gamma.float() * value * (value.square().mean(-1, keepdim=True) + eps).rsqrt()
-        result = ((gate.float().unsqueeze(-1) + self.unified_per_hc_scales.float()) * signal.unsqueeze(1)).to(
-            hidden.dtype
-        )
-        return hidden + result.masked_fill((hashes < 0).all(-1)[:, None, None], 0)
 
 
 # ---------------------------------------------------------------------------

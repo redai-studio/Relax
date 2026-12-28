@@ -38,7 +38,6 @@ def test_engram_table_load(monkeypatch, fp8):
 
 def test_engram_gate():
     from relax.models.hy_v4_flash.sglang.engram import hy4_flash_engram_combine
-    from relax.models.hy_v4_flash.sglang.model import FlashEngram
 
     gen = torch.Generator(device="cuda").manual_seed(42)
 
@@ -59,12 +58,6 @@ def test_engram_gate():
     update = _engram_update(norm(kv[:, :-1], nk), norm(hidden, nq), value, scales)
     update[0].zero_()
     expected = hidden + update.to(hidden.dtype)
-    module = SimpleNamespace(
-        hc_mult=hc, hidden_size=h, norm_key=nk, norm_query=nq, unified_pre_gamma=gamma, unified_per_hc_scales=scales
-    )
-    kv = kv.flatten(1)
-    eager = FlashEngram._combine_eager(module, kv, hidden, hashes)
-    fused = hy4_flash_engram_combine(kv, hidden, hashes, nk, nq, gamma, scales)
-    for actual in (eager, fused):
-        assert torch.equal(actual[0], hidden[0])
-        assert (actual.float() - expected.float()).norm() < 0.01 * expected.float().norm()
+    fused = hy4_flash_engram_combine(kv.flatten(1), hidden, hashes, nk, nq, gamma, scales)
+    assert torch.equal(fused[0], hidden[0])
+    assert (fused.float() - expected.float()).norm() < 0.01 * expected.float().norm()

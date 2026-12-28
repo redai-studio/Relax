@@ -223,10 +223,6 @@ def _refined(
     return s, ids
 
 
-def corrected_scores(q, k, w, visible, maxnorm, topk, select):
-    return _refined(q, k, w, visible, maxnorm, topk, select)[0]
-
-
 def select_refined(q, k, w, visible, maxnorm, select):
     scores, first = _refined(q, k, w, visible, maxnorm, 511, select)
     return scores, _compact_second_topk(scores, first, visible, select)

@@ -372,7 +372,7 @@ class Experts(nn.Module):
 
         if gather:
             rows = plan["source_rows"]
-            if torch.is_grad_enabled() and x.is_cuda:
+            if torch.is_grad_enabled():
                 plan["mix"].prefetch()
             tokens = _GatherInput.apply(x, rows, route, inv, inv2, ids.size(-1))
         elif fast:
@@ -384,8 +384,7 @@ class Experts(nn.Module):
 
         out = self._project(tokens, ends, fast)
         if gather and torch.is_grad_enabled():
-            saved = plan.pop("mix")
-            value = saved.restore() if x.is_cuda else saved
+            value = plan.pop("mix").restore()
             return _ReplayMix.apply(out, scores.contiguous(), value, route, inv, inv2, rows)
         if fast:
             values = PermuteAlongDim.apply(out, inv2, order, 0)
@@ -396,5 +395,5 @@ class Experts(nn.Module):
         if gather:
             from .offload import StagedTensor
 
-            plan["mix"] = StagedTensor(result, plan["copies"]) if x.is_cuda else result
+            plan["mix"] = StagedTensor(result, plan["copies"])
         return result
