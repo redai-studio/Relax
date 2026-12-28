@@ -5,7 +5,7 @@ from collections.abc import Iterable
 
 DEFAULT_VALID_LETTERS = list(string.ascii_uppercase[:8])
 _OPTION_PREFIX = r"(?:(?i:option|choice)\s+)?"
-_WRAPPED_LETTER = r"(?:\\boxed\{)?[*_`(\[]*([A-Z])[*_`)\]}]*(?![A-Za-z0-9_])"
+_WRAPPED_LETTER = r"(?:\\boxed\{)?[*_`(\[]*([A-Z])[*_`)\]}]*(?!\w)"
 
 
 def _strip_chain_of_thought(text: str) -> str:
