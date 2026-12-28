@@ -1466,7 +1466,7 @@ index ffc3133..723ff52 100644
 +        **_gdn_gate_flags(a),
      )
 diff --git a/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py b/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py
-index cfbb695..27a2ee7 100644
+index cfbb695..8c19fec 100644
 --- a/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py
 +++ b/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py
 @@ -8,2 +8,6 @@ import triton.language as tl
@@ -1476,12 +1476,14 @@ index cfbb695..27a2ee7 100644
 +    _gdn_log_decay,
 +)
  from sglang.srt.environ import envs
-@@ -253,2 +257,4 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
+@@ -253,3 +257,6 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
      MATCH_CUTEDSL_DECODE: tl.constexpr = False,
 +    GDN_BF16_EXP: tl.constexpr = False,
 +    STABLE_LOG1P: tl.constexpr = False,
      ROUND_STATE_TO_BF16: tl.constexpr = False,
-@@ -409,11 +415,5 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
++    ROUND_BETA_TO_INPUT_DTYPE: tl.constexpr = False,
+ ):
+@@ -409,11 +416,5 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
              else:
 -                # Compute g = -exp(A_log) * softplus(a + dt_bias)
 -                beta_x = softplus_beta * x
@@ -1495,13 +1497,27 @@ index cfbb695..27a2ee7 100644
                  )
 -                b_g = -tl.exp(b_A_log) * softplus_x
 
-@@ -806,2 +806,6 @@ def fused_sigmoid_gating_delta_rule_update(
+@@ -422,2 +423,5 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
+             b_beta = b_b
++        elif ROUND_BETA_TO_INPUT_DTYPE:
++            # Match packed GDN decode: round beta before the FP32 state update.
++            b_beta = tl.sigmoid(b_b).to(b.dtype.element_ty).to(tl.float32)
+         else:
+@@ -635,2 +639,3 @@ def fused_sigmoid_gating_delta_rule_update(
+     match_cutedsl_decode: bool = False,
++    round_beta_to_input_dtype: bool = False,
+ ):
+@@ -806,2 +811,6 @@ def fused_sigmoid_gating_delta_rule_update(
          USE_LOWER_BOUND=lower_bound is not None,
 +        **_gdn_gate_flags(
 +            None if is_kda else a,
 +            stable=T == 1 and not cache_ring and intermediate_states_buffer is None and retrieve_parent_token is None,
 +        ),
          DISABLE_STATE_UPDATE=disable_state_update,
+@@ -826,2 +835,3 @@ def fused_sigmoid_gating_delta_rule_update(
+         ROUND_STATE_TO_BF16=round_state_to_bf16,
++        ROUND_BETA_TO_INPUT_DTYPE=round_beta_to_input_dtype,
+         num_warps=num_warps,
 diff --git a/python/sglang/kernels/ops/attention/triton_gdn_fused_proj.py b/python/sglang/kernels/ops/attention/triton_gdn_fused_proj.py
 index 643cb93..9be4a48 100644
 --- a/python/sglang/kernels/ops/attention/triton_gdn_fused_proj.py
@@ -6350,7 +6366,7 @@ index 5a36598..233b88f 100644
 +        self.ape_converted = True
 
 diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
-index 24fd722..a4e131d 100644
+index 24fd722..557a9f6 100644
 --- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
 +++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
 @@ -1 +1,2 @@
@@ -6366,6 +6382,11 @@ index 24fd722..a4e131d 100644
 +        or os.environ.get("RELAX_GDN_PREFILL_FULLCORE") == "1"
 +        or os.environ.get("RELAX_GDN_PREFILL_BETA_BF16") == "1"
          or get_exec().deterministic.enable_deterministic_inference
+@@ -381,3 +386,3 @@ class GDNKernelDispatcher:
+     ):
+-        triton_kernel = TritonGDNKernel()
++        triton_kernel = TritonGDNKernel(match_packed_decode=decode_backend.is_triton())
+         self.tree_verify_kernel = triton_kernel
 @@ -1350,2 +1355,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
 +    def _use_fp32_snapshots(self, ssm_states: torch.Tensor) -> bool:
@@ -6443,7 +6464,7 @@ index 17bd633..5be2efd 100644
 +        o = self._write(o=o, values=track_chunk_idx)
          o = self._write(o=o, values=track_conv_start)
 diff --git a/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py b/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
-index 90709c9..c521989 100644
+index 90709c9..59efba2 100644
 --- a/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
 +++ b/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
 @@ -46,2 +46,5 @@ class TritonGDNKernel(LinearAttnKernelBase):
@@ -6452,7 +6473,15 @@ index 90709c9..c521989 100644
 +    # checkpoints fall back to the per-chunk states, rounded to the activation dtype.
 +    supports_track_state_snapshot: bool = not is_cpu() and not is_npu() and not is_xpu()
      # The chunk kernel steps slots by the pool's stride(0) in int64.
-@@ -201,2 +204,8 @@ class TritonGDNKernel(LinearAttnKernelBase):
+@@ -49,2 +52,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
+
++    def __init__(self, *, match_packed_decode: bool = False):
++        self._verify_kwargs = {}
++        if match_packed_decode and self.supports_packed_decode and not is_xpu():
++            self._verify_kwargs["round_beta_to_input_dtype"] = True
++
+     def packed_decode(
+@@ -201,2 +209,8 @@ class TritonGDNKernel(LinearAttnKernelBase):
              output_args = {"out": out, "output_indices": output_indices}
 +        track_args = {}
 +        if self.supports_track_state_snapshot:
@@ -6461,10 +6490,14 @@ index 90709c9..c521989 100644
 +                "track_chunk_idx": kwargs.get("track_chunk_idx"),
 +            }
          # Static tables of a CUDA-graph captured prefill (gdn_prefill_graph.py).
-@@ -237,2 +246,3 @@ class TritonGDNKernel(LinearAttnKernelBase):
+@@ -237,2 +251,3 @@ class TritonGDNKernel(LinearAttnKernelBase):
              **inplace_update_args,
 +            **track_args,
              **graph_table_args,
+@@ -281,2 +296,3 @@ class TritonGDNKernel(LinearAttnKernelBase):
+             retrieve_parent_token=retrieve_parent_token,
++            **self._verify_kwargs,
+         )
 diff --git a/python/sglang/srt/layers/attention/qsa/graph_metadata.py b/python/sglang/srt/layers/attention/qsa/graph_metadata.py
 index 3ac793f..96c3ce4 100644
 --- a/python/sglang/srt/layers/attention/qsa/graph_metadata.py
@@ -8695,14 +8728,25 @@ index 2140f3b..772c611 100644
 +                    self.socket_mapping.send_output(ipc_name, broadcast)
          if isinstance(recv_obj, BaseReq):
 diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
-index 0a285fd..8697fb7 100644
+index 0a285fd..3f5b643 100644
 --- a/python/sglang/srt/managers/schedule_batch.py
 +++ b/python/sglang/srt/managers/schedule_batch.py
-@@ -789,2 +789,3 @@ class Req(ReqDllmMixin):
+@@ -727,2 +727,3 @@ class Req(ReqDllmMixin):
+         self.routed_experts_start_len = routed_experts_start_len
++        self.routed_experts_history: tuple[torch.Tensor, ...] = ()
+         self.routed_experts: Optional[torch.Tensor] = (
+@@ -789,2 +790,3 @@ class Req(ReqDllmMixin):
              self.time_stats = SchedulerReqTimeStats.new_from_obj(time_stats)
 +            self.time_stats.disagg_mode = disagg_mode
          else:
-@@ -2596,3 +2597,20 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -1498,2 +1500,6 @@ class Req(ReqDllmMixin):
+
++    @property
++    def next_routed_experts_row(self) -> int:
++        return self.routed_experts_start_len + sum(map(len, self.routed_experts_history))
++
+     def reset_for_retract(self):
+@@ -2596,3 +2602,20 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
              self.top_logprobs_nums = [r.logprob.top_logprobs_num for r in reqs]
 -            self.token_ids_logprobs = [r.logprob.token_ids_logprob for r in reqs]
 +            self.token_ids_logprobs = []
@@ -8724,20 +8768,20 @@ index 0a285fd..8697fb7 100644
 +                    [ids[j * opd_k : (j + 1) * opd_k] for j in range(first, first + rows)]
 +                )
 
-@@ -2956,2 +2974,5 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -2956,2 +2979,5 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
          first_iter = True
 +        num_minimum_reqs = (
 +            0 if get_disagg().disaggregation_mode == "decode" else 1
 +        )
          while first_iter or (
-@@ -2959,4 +2980,4 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -2959,4 +2985,4 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
          ):
 -            if len(sorted_indices) == 1:
 -                # Always keep at least one request
 +            if len(sorted_indices) <= num_minimum_reqs:
 +                # Unified mode keeps one request; decode disaggregation may retract all.
                  break
-@@ -3009,3 +3030,3 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -3009,3 +3035,3 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
 -        if len(sorted_indices) <= 1 and not self.check_decode_mem(
 +        if len(sorted_indices) <= num_minimum_reqs and not self.check_decode_mem(
@@ -9000,13 +9044,26 @@ index 7239a84..437637d 100644
 +        return results[0]
  
 diff --git a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
-index 6e1330e..c335b48 100644
+index 6e1330e..a1cdaff 100644
 --- a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
 +++ b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
 @@ -188,2 +188,3 @@ class SchedulerBatchResultProcessor:
              if req.finished():
 +                self._maybe_collect_routed_experts(req)
                  req.time_stats.set_quick_finish_time()
+@@ -224,3 +225,3 @@ class SchedulerBatchResultProcessor:
+             req_to_token_pool=self.req_to_token_pool,
+-            start_len=start_len,
++            start_len=req.next_routed_experts_row,
+         )
+@@ -228,2 +229,7 @@ class SchedulerBatchResultProcessor:
+         expected_rows = max(0, seqlen - 1 - start_len)
++        if req.routed_experts_history:
++            req.routed_experts = torch.cat(
++                (*req.routed_experts_history, req.routed_experts)
++            )[:expected_rows]
++            req.routed_experts_history = ()
+         if (
 diff --git a/python/sglang/srt/managers/scheduler_components/internal_state.py b/python/sglang/srt/managers/scheduler_components/internal_state.py
 index a9f6b74..4054536 100644
 --- a/python/sglang/srt/managers/scheduler_components/internal_state.py
@@ -9068,6 +9125,44 @@ index 2530c6e..90a6075 100644
 -                    recv_reqs.append(recv_rpc)
 +                        recv_reqs.append(recv_rpc)
              else:
+diff --git a/python/sglang/srt/managers/scheduler_components/request_retirer.py b/python/sglang/srt/managers/scheduler_components/request_retirer.py
+index e9cfe21..62c8ce1 100644
+--- a/python/sglang/srt/managers/scheduler_components/request_retirer.py
++++ b/python/sglang/srt/managers/scheduler_components/request_retirer.py
+@@ -16,2 +16,3 @@ from sglang.srt.mem_cache.common import (
+ from sglang.srt.runtime_context import get_disagg
++from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+
+@@ -127,2 +128,4 @@ class RequestRetirer:
+             resumable = req.resumable_by_rebootstrap
++        if resumable and req.kv.retraction_backup is None:
++            self._save_routed_experts(req)
+         # TODO (csy): for preempted requests, we may want to insert into the tree
+@@ -132,2 +135,24 @@ class RequestRetirer:
+
++    def _save_routed_experts(self, req: Req) -> None:
++        """Preserve the original predictors before re-prefill rewrites their slots."""
++        if not req.return_routed_experts or not req.kv.holds_kv:
++            return
++        # Requests with input embeddings discard their outputs on retraction.
++        if not req.output_ids or req.input_embeds is not None:
++            return
++
++        capturer = get_global_experts_capturer()
++        if capturer is None or not capturer.has_host_cache:
++            return
++
++        start = req.next_routed_experts_row
++        if start < req.seqlen - 1:
++            rows = capturer.get_topk(
++                req_pool_idx=req.kv.req_pool_idx,
++                seqlen=req.seqlen,
++                req_to_token_pool=self.tree_cache.req_to_token_pool,
++                start_len=start,
++            )
++            req.routed_experts_history += (rows,)
++
+     def abort_retracted(self, req: Req, *, reason: FINISH_ABORT) -> None:
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
 index 5338ede..a74ba1e 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py

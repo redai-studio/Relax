@@ -7,9 +7,10 @@ reloaded at runtime without restarting the service.
 
 import importlib
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable
+from typing import Any
 
 from relax.utils.logging_utils import get_logger
 
