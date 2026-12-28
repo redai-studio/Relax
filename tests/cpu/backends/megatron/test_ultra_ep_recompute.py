@@ -5,6 +5,7 @@ from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
+from megatron.core.transformer.moe import ultra_ep
 
 
 class _Completion:
@@ -129,7 +130,6 @@ def _layer(expert_balance, manager, layer_number, weights):
 
 
 def test_flex_shared_expert_overlap_preserves_ultra_ep_restore_backward():
-    ultra_ep = pytest.importorskip("megatron.core.transformer.moe.ultra_ep", exc_type=ImportError)
     from megatron.core.transformer.moe.token_dispatcher import MoEFlexTokenDispatcher
 
     restores = []
@@ -163,7 +163,6 @@ def test_flex_shared_expert_overlap_preserves_ultra_ep_restore_backward():
     ids=["mcore", "partial", "four", "native-vl-bridge"],
 )
 def test_full_recompute_reuses_placements_and_restores_each_layers_replicas(monkeypatch, bridge, group_size):
-    ultra_ep = pytest.importorskip("megatron.core.transformer.moe.ultra_ep", exc_type=ImportError)
     from megatron.core.tensor_parallel import random as tp_random
     from megatron.core.transformer.transformer_block import TransformerBlock
 
@@ -300,7 +299,6 @@ class _SparseReplicas(_ReplicaBuffer):
 def test_mok_sparse_checkpoint_preserves_routes_and_restores_replicas(monkeypatch, mtp):
     import sys
 
-    ultra_ep = pytest.importorskip("megatron.core.transformer.moe.ultra_ep", exc_type=ImportError)
     if not hasattr(ultra_ep, "MoKExpertBalance"):
         pytest.skip("MoK UltraEP requires the Blackwell Megatron patch")
     from megatron.core.transformer.moe.megakernel.mok.runtime import _MoKAutograd
@@ -418,8 +416,6 @@ def _mok_mtp_config(**overrides):
 
 
 def test_mok_ultra_ep_routed_mtp_config():
-    from megatron.core.transformer.moe import ultra_ep
-
     if not hasattr(ultra_ep, "MoKExpertBalance"):
         with pytest.raises(ValueError, match="UltraEP"):
             _mok_mtp_config()
@@ -435,7 +431,6 @@ def test_mok_ultra_ep_routed_mtp_config():
 
 
 def test_ultra_ep_republishes_ddp_addresses_after_selective_reload(monkeypatch: pytest.MonkeyPatch) -> None:
-    ultra_ep = pytest.importorskip("megatron.core.transformer.moe.ultra_ep", exc_type=ImportError)
     from relax.backends.megatron.weight_update import train_offload
 
     monkeypatch.setattr(train_offload, "_PIN_MEMORY", False)

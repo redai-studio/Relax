@@ -19,7 +19,6 @@ def test_main_selection_preserves_weights_and_empty_rows():
 
 
 def test_mtp_plan_respects_document_and_physical_padding():
-    pytest.importorskip("megatron.core")
     from megatron.core.packed_seq_params import PackedSeqParams
 
     from relax.backends.megatron.data import move_tensors_to_device

@@ -7,12 +7,8 @@ from threading import Event
 
 import pytest
 import torch
+from megatron.core.dist_checkpointing.strategies import bounded_staging
 from torch.distributed import checkpoint
-
-
-bounded_staging = pytest.importorskip(
-    "megatron.core.dist_checkpointing.strategies.bounded_staging", exc_type=ImportError
-)
 
 
 def save_checkpoint(state, path, budget=0):

@@ -443,17 +443,8 @@ def _check_bf16_replicas(rank: int, layout: ExpertLayout) -> None:
             assert iterator._unrouted_expert_buckets == iterator._unrouted_expert_broadcast_caches == []
 
 
-def _require_bridge_runtime() -> None:
-    pytest.importorskip("megatron.core", reason="Bridge iterator checks require Megatron Core", exc_type=ImportError)
-    pytest.importorskip(
-        "megatron.bridge", reason="Bridge iterator checks require Megatron Bridge", exc_type=ImportError
-    )
-
-
 @pytest.mark.parametrize("with_bridge", [False, True])
 def test_expert_routing_multirank_values_empty_ranks_and_cache_refresh(tmp_path, with_bridge, monkeypatch):
-    if with_bridge:
-        _require_bridge_runtime()
     # Enable native-crash tracebacks before spawned interpreters import torch.
     monkeypatch.setenv("PYTHONFAULTHANDLER", "1")
     mp.start_processes(
@@ -475,7 +466,6 @@ def test_expert_routing_rejects_model_expert_count_mismatch():
 
 
 def test_expert_routing_parallel_owner_buckets_respect_fanin_and_uneven_owners():
-    _require_bridge_runtime()
     from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import _bucket_experts_by_owner
     from relax.utils.types import ParamInfo
 

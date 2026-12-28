@@ -6,11 +6,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-
-pytest.importorskip("megatron.core", reason="Bridge capability tests require Megatron Core", exc_type=ImportError)
-
+from relax.backends.megatron.weight_update import bridge_converter
 from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter
 from relax.backends.megatron.weight_update.expert_routing import ExpertLayout, bf16_expert_projection
+from relax.models.deepseekv41.bridge import DeepSeekV41Bridge
 
 
 @pytest.mark.parametrize("prefix", ["model.layers.2", "model.language_model.layers.2"])
@@ -40,12 +39,8 @@ def test_bridge_projection_capability_uses_existing_mapping(prefix, packed, tran
 
 @pytest.mark.parametrize("native", [False, True])
 def test_v41_native_bf16_expert_mapping_routes_all_projections_to_the_same_ep_owner(monkeypatch, native) -> None:
-    pytest.importorskip("megatron.bridge.models.deepseek.deepseek_v4_bridge", exc_type=ImportError)
-
     from megatron.bridge import AutoBridge
 
-    from relax.backends.megatron.weight_update import bridge_converter
-    from relax.models.deepseekv41.bridge import DeepSeekV41Bridge
     from relax.utils import megatron_bridge_utils
 
     model_bridge = DeepSeekV41Bridge()
@@ -78,7 +73,6 @@ def test_v41_bf16_bridge_chunks_preserve_gate_up_and_standalone_engram():
     from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
 
     from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import _chunk_with_mla_pairing
-    from relax.models.deepseekv41.bridge import DeepSeekV41Bridge
 
     gate = torch.arange(8, dtype=torch.bfloat16).reshape(2, 4)
     up = gate + 16

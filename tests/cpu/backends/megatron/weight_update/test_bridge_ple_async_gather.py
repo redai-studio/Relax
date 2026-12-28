@@ -27,7 +27,6 @@ from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 def test_bridge_iterator_preserves_ple_shards_with_async_gather(
     monkeypatch, async_mode: bool, layout: tuple[str, ...]
 ) -> None:
-    pytest.importorskip("megatron.bridge", exc_type=ImportError)
     from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as module
 
     infos = [

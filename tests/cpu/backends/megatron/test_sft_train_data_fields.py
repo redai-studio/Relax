@@ -82,7 +82,6 @@ def test_preference_data_fields_keep_pairs_atomic(loss_type):
 
 
 def test_preference_rows_expand_before_generic_rollout_post_processing(monkeypatch):
-    pytest.importorskip("megatron.core")
     from relax.utils.data import stream_dataloader
 
     rollout_data = {

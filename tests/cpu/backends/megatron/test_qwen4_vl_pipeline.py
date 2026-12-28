@@ -5,11 +5,13 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from megatron.core import parallel_state
+from megatron.core.transformer.experimental_attention_variant.qsa import QwenSparseSelfAttention
 
 
 @pytest.fixture
 def provider(monkeypatch):
-    qwen4 = pytest.importorskip("megatron.bridge.models.qwen.qwen4_exp_vl_bridge", exc_type=ImportError)
+    import megatron.bridge.models.qwen.qwen4_exp_vl_bridge as qwen4
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpConfig
 
     config = Qwen4ExpConfig(
@@ -28,8 +30,6 @@ def provider(monkeypatch):
 
 
 def test_qwen4_vl_mtp_only_stage_builds_qsa(provider, monkeypatch):
-    from megatron.core import parallel_state
-    from megatron.core.transformer.experimental_attention_variant.qsa import QwenSparseSelfAttention
     from megatron.core.transformer.pipeline_parallel_layer_layout import PipelineParallelLayerLayout
 
     layout = PipelineParallelLayerLayout("Et*16|t*16|t*16|mL", pipeline_model_parallel_size=4)
@@ -52,8 +52,6 @@ def test_qwen4_vl_mtp_only_stage_builds_qsa(provider, monkeypatch):
 
 
 def test_qwen4_vl_without_mtp_resolves_stage_defaults(provider, monkeypatch):
-    from megatron.core import parallel_state
-
     monkeypatch.setattr(parallel_state, "get_pipeline_model_parallel_rank", lambda: 0)
     provider._pg_collection = SimpleNamespace(pp=None)
     model = provider.provide()
@@ -67,8 +65,6 @@ def test_qwen4_vl_without_mtp_resolves_stage_defaults(provider, monkeypatch):
 
 
 def test_qwen4_vl_pp1_builds_qsa_gated_residual_mtp_spec(provider, monkeypatch):
-    from megatron.core import parallel_state
-    from megatron.core.transformer.experimental_attention_variant.qsa import QwenSparseSelfAttention
     from megatron.core.transformer.hyper_connection import GatedResidualMTPHiddenNorm, GatedResidualOutputMixer
 
     monkeypatch.setattr(parallel_state, "get_pipeline_model_parallel_rank", lambda: 0)

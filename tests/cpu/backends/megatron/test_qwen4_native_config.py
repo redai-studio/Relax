@@ -13,8 +13,9 @@ import pytest
 
 @pytest.fixture
 def native_config_module():
-    pytest.importorskip("megatron.bridge", exc_type=ImportError)
-    return importlib.import_module("relax.models.qwen4.bridge")
+    from relax.models.qwen4 import bridge
+
+    return bridge
 
 
 def test_qwen4_native_config_preserves_checkpoint_names_and_dimensions(native_config_module, tmp_path):

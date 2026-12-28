@@ -9,9 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
-
-pytest.importorskip("megatron.core")
+from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
 from megatron.core.process_groups_config import ProcessGroupCollection
 
 from relax.backends.megatron.weight_update import bridge_converter
@@ -125,7 +123,6 @@ def test_native_full_gemma4_bridge_filters_synthetic_v_and_preserves_bits(tmp_pa
 def test_remote_gemma4_qkv_conversion_uses_owner_layer_geometry(monkeypatch):
     from megatron.bridge import AutoBridge
     from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-    from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
     from megatron.bridge.models.gemma.gemma4_bridge import _Gemma4QKVMapping
 
     local_name = "decoder.layers.0.self_attention.linear_qkv.weight"
@@ -181,7 +178,6 @@ def test_remote_gemma4_qkv_conversion_uses_owner_layer_geometry(monkeypatch):
 
 
 def test_dsv4_quantized_source_bf16_target_consistent_across_delta_off_fallback_and_seed():
-    from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
     from megatron.bridge.models.deepseek.deepseek_v4_bridge import DeepSeekV4Bridge
 
     from relax.backends.megatron.weight_update.delta_weight_sync.factory import create_delta_exporter

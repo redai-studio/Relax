@@ -14,7 +14,6 @@ from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 
 @pytest.fixture
 def backend(monkeypatch):
-    pytest.importorskip("megatron.core")
     from relax.backends.megatron import actor
     from relax.backends.megatron.weight_update import update_weight_from_tensor
 
