@@ -398,8 +398,9 @@ class AdaptiveOffloadRuntime:
         return end
 
     def probe_bandwidth(self) -> None:
-        """Time a single round trip per calibration step while the first
-        decoder layer runs."""
+        """Time local staging and a PCIe round trip during the first decoder
+        layer."""
+        local_size = min((128 << self.step) * MIB, self.pool.capacity // 2)
         size = min(256 * MIB, self.host.nbytes, self.pool.capacity)
         gpu = self.pool.buffer[:size]
         cpu = self.host[:size]
@@ -408,7 +409,7 @@ class AdaptiveOffloadRuntime:
         if self.samples["h2d"]:
             d2h.wait_event(self.samples["h2d"][-1][1])
         with torch.cuda.stream(d2h):
-            gpu.zero_()
+            self.pool.buffer[: max(size, local_size)].zero_()
 
         def copy(tag, stream, dst, src):
             with torch.cuda.stream(stream):
@@ -418,12 +419,19 @@ class AdaptiveOffloadRuntime:
             self.samples[tag].append((start, end))
             return end
 
+        # The ring is idle during calibration. Keep both slices disjoint and
+        # serialize with the PCIe probes so their timings exclude this copy.
+        ring = self.pool.buffer
+        copy(("d2d", local_size / MIB), d2h, ring[local_size : 2 * local_size], ring[:local_size])
         h2d.wait_event(copy("d2h", d2h, cpu, gpu))
         copy("h2d", h2d, gpu, cpu)
         self.probe_mib = size / MIB
 
     def calibrate(self) -> None:
         metrics = {k: median(a.elapsed_time(b) for a, b in pairs) for k, pairs in self.samples.items() if pairs}
+        local_rates = [ms / tag[1] for tag, ms in metrics.items() if isinstance(tag, tuple) and tag[0] == "d2d"]
+        if local_rates:
+            metrics["d2d"] = median(local_rates)
         for key, kind in self.kinds.items():
             if key in self.sizes:
                 metrics["kind", key] = kind
@@ -435,9 +443,10 @@ class AdaptiveOffloadRuntime:
         def common(key):
             return min(m.get(key, 0) for m, _ in peers)
 
-        if any(common(tag) <= 0 for tag in ("d2h", "h2d")):
+        if any(common(tag) <= 0 for tag in ("d2h", "h2d", "d2d")):
             raise RuntimeError("Missing adaptive offload transfer calibration")
         self.speeds = [max(m[tag] for m, _ in peers) for tag in ("d2h", "h2d")]
+        self.d2d_ms_per_mib = max(m["d2d"] for m, _ in peers)
         self.gaps = [common(("gap", g)) for g in range(self.groups)]
         for key in sorted(self.sizes):
             if not all(s.get(key, 0) and m.get(("kind", key)) == self.kinds.get(key) for m, s in peers):
@@ -446,13 +455,14 @@ class AdaptiveOffloadRuntime:
             mib = self.sizes[key] / MIB
             replay = common(key)
             # GroupedLinear has a caller-owned output requiring a second local copy.
-            copies = 4 if self.kinds.get(key) == GROUPED else 2
-            local = resident_gain(mib, replay, copies=copies)
+            copies = 2 if self.kinds.get(key) == GROUPED else 1
+            local = resident_gain(mib, replay, d2d_ms_per_mib=self.d2d_ms_per_mib, copies=copies)
             if local > 0:
                 self.local_gain[key] = local
-                self.measure[key] = net_gain(mib, replay, tuple(self.speeds), copies=copies)
+                self.measure[key] = net_gain(mib, local, tuple(self.speeds))
                 self.slack[key] = common(("slack", key))
                 self.replay_ms[key] = max(m[key] for m, _ in peers)
+        log.info("ADAPTIVE_OFFLOAD_D2D ms_per_mib=%s", self.d2d_ms_per_mib)
         log.info("ADAPTIVE_OFFLOAD_CALIB speeds=%s gaps=%s sizes=%s", self.speeds, self.gaps, self.sizes)
 
     def select(self) -> None:

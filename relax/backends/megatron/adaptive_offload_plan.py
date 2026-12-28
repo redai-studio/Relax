@@ -11,15 +11,13 @@ Key = tuple[int, str]
 MIB = 1 << 20
 
 
-def resident_gain(mib: float, replay_ms: float, *, copies: int = 2) -> float:
-    """Saved compute after device-local staging."""
-    return replay_ms - copies * mib / 2500
+def resident_gain(mib: float, replay_ms: float, *, d2d_ms_per_mib: float, copies: int = 1) -> float:
+    """One timed device copy already includes both the read and the write."""
+    return replay_ms - copies * mib * d2d_ms_per_mib
 
 
-def net_gain(mib: float, replay_ms: float, speeds: tuple[float, float], *, copies: int = 2) -> float:
-    """Use the same measured cost screen in training and offline trace
-    replay."""
-    gain = resident_gain(mib, replay_ms, copies=copies)
+def net_gain(mib: float, gain: float, speeds: tuple[float, float]) -> float:
+    """Apply the PCIe margin to the gain after local staging."""
     return gain if gain > 0.05 * mib * sum(speeds) else 0.0
 
 

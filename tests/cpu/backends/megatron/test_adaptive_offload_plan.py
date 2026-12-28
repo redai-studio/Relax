@@ -182,16 +182,18 @@ def test_bandwidth_probe_reuses_buffers_and_orders_copies(scheduler, monkeypatch
     monkeypatch.setattr(torch.cuda, "Event", lambda **kwargs: object())
     s.manager.d2h, s.manager.h2d = Stream(), Stream()
     s.host = torch.empty(MIB, dtype=torch.uint8)
-    s.pool.buffer = torch.ones(2 * MIB, dtype=torch.uint8)
+    s.pool = runtime.Pool(2 * MIB, torch.device("cpu"))
+    s.pool.buffer.fill_(1)
     s.micro = 0
     s.enter(1, False)
-    assert not s.host.any() and s.pool.buffer[MIB:].all()
+    assert not s.host.any() and not s.pool.buffer[MIB:].any()
     assert s.probe_mib == 1
-    assert s.samples["d2h"] == [(2, 3)] and s.samples["h2d"] == [(5, 6)]
-    assert events == ["producer", "event", "event", "wait", "event", "event"]
+    assert s.samples["d2d", 1] == [(2, 3)]
+    assert s.samples["d2h"] == [(4, 5)] and s.samples["h2d"] == [(7, 8)]
+    assert events == ["producer", "event", "event", "event", "event", "wait", "event", "event"]
     s.micro = 1
     s.enter(1, False)
-    assert len(events) == 6
+    assert len(events) == 8
 
 
 def test_resident_does_not_consume_dma_or_retain_the_source_across_microbatches(copies):
@@ -232,17 +234,22 @@ def test_resident_does_not_consume_dma_or_retain_the_source_across_microbatches(
     torch.testing.assert_close(s.read(local)[0], x)
 
 
-def test_calibration_keeps_local_below_dma_screen_and_rejects_bad_shadow(copies, monkeypatch):
+@pytest.mark.parametrize("d2d_ms", [0.001, 0.002])
+def test_calibration_keeps_local_below_dma_screen_and_rejects_bad_shadow(copies, monkeypatch, d2d_ms):
     s = copies
     key = (1, "experts.linear_fc2")
     s.kinds[key] = ops.GROUPED
     s.sizes[key] = 2 * MIB
     s.probe_mib = 1
-    # 0.006 - 4*2/2500 = 0.0028 ms, positive but below 5% of 0.12 ms.
-    for tag, ms in (("d2h", 0.03), ("h2d", 0.03), (key, 0.006), (("slack", key), 1)):
+    # Two 2 MiB copies cost either 0.004 or 0.008 ms for the same 0.006 ms replay.
+    for tag, ms in (("d2h", 0.03), ("h2d", 0.03), (("d2d", 1), d2d_ms), (key, 0.006), (("slack", key), 1)):
         s.samples[tag].append((SimpleNamespace(elapsed_time=lambda end, value=ms: value), None))
     s.calibrate()
     s.select()
+    if d2d_ms == 0.002:
+        assert key not in s.plan
+        return
+    assert s.local_gain[key] == pytest.approx(0.002)
     assert s.measure[key] == 0 and key in s.resident and not s.used
     s.checks = [(key, torch.tensor(True))]
     monkeypatch.setattr(runtime, "_gather", lambda local: [local, {key}])
@@ -283,7 +290,8 @@ def test_calibration_and_single_microbatch_shadow(scheduler, monkeypatch):
         if isinstance(row, tuple):
             metrics, sizes = row
             assert metrics["d2h"] == 0.02 and metrics["h2d"] == 0.03
-            return [row, (dict(metrics, d2h=0.04, h2d=0.01), {key: sizes[key]})]
+            assert metrics["d2d"] == pytest.approx(0.0005)
+            return [row, (dict(metrics, d2h=0.04, h2d=0.01, d2d=0.001), {key: sizes[key]})]
         return [row]
 
     monkeypatch.setattr(runtime, "_gather", gather)
@@ -296,6 +304,9 @@ def test_calibration_and_single_microbatch_shadow(scheduler, monkeypatch):
         {
             "d2h": [sample(x) for x in (1, 2, 8)],
             "h2d": [sample(3)],
+            ("d2d", 128): [sample(0.064)],
+            ("d2d", 256): [sample(0.1)],
+            ("d2d", 512): [sample(2.0)],
             ("slack", key): [sample(50)],
             ("gap", 4): [sample(60)],
             key: [sample(40)],
@@ -307,6 +318,7 @@ def test_calibration_and_single_microbatch_shadow(scheduler, monkeypatch):
     assert not s.plan
     s.advance(3)
     assert s.speeds == [0.04, 0.03]
+    assert s.measure[key] == pytest.approx(40 - 0.514)
     assert s.plan == {key: 3} and s.checking and not s.hit(key)
     s.checks = [(key, torch.tensor(True))]
     s.micro = 0
@@ -566,7 +578,7 @@ def test_expert_budget_uses_largest_rank_and_oversize_recomputes(copies, monkeyp
     s.kinds[key] = ops.GROUPED
     s.sizes = {key: 2 * MIB}
     s.probe_mib = 1
-    for name, ms in [("d2h", 0.03), ("h2d", 0.04), (key, 1.5), (("fwd", 1), 1), (("bwd", 1), 1)]:
+    for name, ms in [("d2h", 0.03), ("h2d", 0.04), (("d2d", 1), 0.001), (key, 1.5), (("fwd", 1), 1), (("bwd", 1), 1)]:
         s.samples[name].append((SimpleNamespace(elapsed_time=lambda end, value=ms: value), None))
     monkeypatch.setattr(runtime, "_gather", lambda row: [row, (row[0], {key: 4 * MIB})])
     s.calibrate()

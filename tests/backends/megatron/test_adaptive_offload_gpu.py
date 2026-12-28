@@ -49,7 +49,9 @@ def test_three_steps_measure_real_copies(scheduler):
         assert timer is not None
         timer.record()
     assert len(s.samples["d2h"]) == len(s.samples["h2d"]) == 3
+    assert all(len(s.samples["d2d", mib]) == 1 for mib in (128, 256, 512))
     s.advance(3)
+    assert s.d2d_ms_per_mib > 0
     assert s.probe_mib == 16 and all(ms_per_mib > 0 for ms_per_mib in s.speeds)
     assert s.timer(("fwd", 0), True) is None
 
