@@ -12,7 +12,7 @@ DATA_PATH="${DATA_PATH:-${DATA_DIR:?Set DATA_DIR to the directory containing tra
 EXP_NAME="${EXP_NAME:-deepseek-v4.1-flash-sft-fsdp-turbo-256xnpu}"
 now=$(date +%Y%m%d-%H%M%S)
 
-# Each CP group reads a full sequence. Relax takes a per-rank token budget.
+# A microbatch can hold several padded sequences. The 32K limit applies to each sequence.
 read -r KV_CP MBS < <(python3 - "$TURBO_CONFIG" <<'PYCFG'
 import sys
 
@@ -57,13 +57,13 @@ SFT_ARGS=(
     --num-rollout "${NUM_STEPS:-50}"
     --global-batch-size 512
     --micro-batch-size "${MICRO_BATCH_SIZE:-$MBS}"
-    --max-tokens-per-gpu "$((32768 / KV_CP))"
+    --max-tokens-per-gpu "$((36864 / KV_CP))"
     --context-parallel-size "$KV_CP"
     --seq-length 32768
     --rollout-max-context-len 32768
     --calculate-per-token-loss
     --manual-gc
-    --manual-gc-interval 1
+    --manual-gc-interval 4
     --use-dynamic-batch-size
     --balance-data
     --sft-max-in-flight-steps 2
