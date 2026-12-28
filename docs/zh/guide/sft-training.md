@@ -66,7 +66,7 @@ DRY_RUN=1 bash examples/models/qwen3.8-flash-next/scripts/run-qwen38-flash-next-
 
 ## YAML 数据配比与分数据集 loss
 
-Megatron 生成式 SFT/CPT 可将 `--prompt-data` 指向 YAML 配比文件。各数据源使用相同的 `--input-key`、`--label-key` 等样本字段配置，例如：
+Megatron 生成式 SFT/CPT 可将 `--prompt-data` 指向 YAML 配比文件。各数据源默认使用相同的 `--input-key`、`--label-key` 等样本字段配置，例如：
 
 ```yaml
 datasets:
@@ -76,6 +76,14 @@ datasets:
   code:
     path: /data/code.parquet
     weight: 0.3
+```
+
+在生成式 SFT 中混入纯文本文档时，给对应源添加 `format: raw_text`。该源每行读取一篇 `text` 文档，沿用 raw CPT 的分词、EOS 和全文监督规则。其他源继续使用 SFT 的字段、模板和监督设置，可包含图片。使用内置超长处理策略，保持 `--sft-training-mode sft`。使用 `--eval-size` 切分时，纯文本参与验证损失计算，对话生成评测会跳过这些文档。偏好训练不支持 `raw_text` 源。
+
+```yaml
+datasets:
+  chat: {path: messages.jsonl, weight: 1}
+  documents: {path: documents.jsonl, weight: 1, format: raw_text}
 ```
 
 YAML 混合数据自动启用按源训练指标，不需要额外参数。每个 optimizer step 上报：

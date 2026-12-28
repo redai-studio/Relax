@@ -1134,3 +1134,33 @@ def test_qwen_disabled_thinking_starts_loss_at_generation_boundary(native):
         ids, mask = render_with_loss_mask(sample, tokenizer=tokenizer, apply_chat_template_kwargs=kwargs)
         assert "".join(map(chr, ids.tolist())) == prompt + ("A" if native else "\n</think>\n\nA") + "<|im_end|>\n"
         assert _learned_text(ids, mask) == ("A<|im_end|>" if native else "\n</think>\n\nA<|im_end|>\n")
+
+
+def test_mixed_raw_documents_bypass_batched_chat_template(tmp_path, qwen_text_tokenizer, monkeypatch):
+    tokenizer = qwen_text_tokenizer
+    tokenizer.eos_token = "three"
+    turns = [{"role": "user", "content": "Question"}, {"role": "assistant", "content": "Answer"}]
+    (tmp_path / "chat.jsonl").write_text((json.dumps({"input": turns}) + "\n") * 2)
+    (tmp_path / "docs.jsonl").write_text('{"text":"one two"}\n')
+    path = tmp_path / "mix.yaml"
+    path.write_text(
+        "datasets:\n  chat: {path: chat.jsonl, weight: 2}\n  docs: {path: docs.jsonl, weight: 1, format: raw_text}\n"
+    )
+    ds = SFTStreamingDataset(str(path), tokenizer=tokenizer, prefetch_max_cached=0)
+    try:
+        rows = ds.get_batch_in_order(0, 3)
+        calls = []
+        original = tokenizer.apply_chat_template
+
+        def observe(messages, *args, **kwargs):
+            calls.append(len(messages) if isinstance(messages[0], list) else 1)
+            return original(messages, *args, **kwargs)
+
+        monkeypatch.setattr(tokenizer, "apply_chat_template", observe)
+        actual = ds._process_text_batch([0, 2, 1])
+        assert calls == [2]
+        for row, index in zip(actual, [0, 2, 1], strict=True):
+            torch.testing.assert_close(row.tokens, rows[index].tokens)
+            torch.testing.assert_close(row.loss_mask, rows[index].loss_mask)
+    finally:
+        ds.stop()
