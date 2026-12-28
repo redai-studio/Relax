@@ -43,6 +43,31 @@ See [GenRM example](/en/examples/generative-reward-model) for full configuration
 
 A single GenRM deployment can host several independent judge models at once (configured via `--genrm-instances`), selected per request via the `route_key` field in the request body. Omitting `route_key` (or running the legacy single-instance `--genrm-model-path` config) routes to the sole `"__default__"` instance. For the config format, per-instance `/health` / `/metrics` detail, and an agentic module-routing example, see [GenRM Example · Multi-Instance GenRM](/en/examples/generative-reward-model#multi-instance-genrm-multiple-judge-models-behind-one-service).
 
+## Standalone OpenAI routing
+
+For a pool of independently served SGLang judges, `relax.backends.sglang.genrm_router` exposes non-streaming `POST /v1/chat/completions`. It runs separately from Ray Serve and leaves the training service's `/generate` path unchanged. Use the native SGLang Router shipped in the Relax image. All engines in a pool must serve the same model alias and have the same number of routable data-parallel ranks.
+
+Set `GENRM_ROUTER_API_KEY` to the same private value on the gateway and relays. Set a separate `GENRM_CLIENT_API_KEY` on the gateway for clients. If omitted, the gateway uses the router key. A relay can use `GENRM_ENGINE_API_KEY` to authenticate to its own engine. Keep engine and router ports private and use a trusted network for the relays.
+
+Run a relay next to each engine. This example assumes a local engine on port 31018 with 16 attention DP ranks. Set `WORKER_IP` to the address reachable from the gateway.
+
+```bash
+python -m relax.backends.sglang.genrm_router relay \
+  --host "$WORKER_IP" --engine-url http://127.0.0.1:31018 --dp-size 16
+```
+
+On the gateway host, set `MODEL` to the engine's served name and supply the relay URLs. The gateway starts and stops the native router on loopback.
+
+```bash
+python -m relax.backends.sglang.genrm_router serve \
+  --model "$MODEL" --dp-size 16 \
+  --worker-urls "http://$WORKER_IP_1:31020" "http://$WORKER_IP_2:31020"
+```
+
+Wait for `GET http://127.0.0.1:31100/health` to return 200. This checks every expected model and rank in the registry. Send requests to `http://127.0.0.1:31100/v1/chat/completions` with the client key as a bearer token. Set `--host` to make the gateway reachable from other machines.
+
+The native router assigns each new key to a least-loaded replica. Clients can supply `X-SMG-Routing-Key` for affinity. Otherwise each request gets a fresh key by default. For shared text rubrics, `--prefix-chars 4096 --prefix-limit 32768` groups requests with the same first 4096 characters of string message content only when `max_completion_tokens` equals 32768. The router never reuses a score.
+
 ## HTTP Endpoints
 
 <SwaggerUI specUrl="/openapi/genrm.json" />
