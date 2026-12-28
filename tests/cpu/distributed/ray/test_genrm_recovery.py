@@ -19,20 +19,10 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+import ray
 import requests
 
-
-try:
-    import ray
-
-    from relax.distributed.ray.genrm import GenRMManager, _is_engine_dead
-
-    HAS_DEPS = True
-except ImportError:
-    HAS_DEPS = False
-
-
-pytestmark = pytest.mark.skipif(not HAS_DEPS, reason="requires ray + the full relax training deps")
+from relax.distributed.ray.genrm import GenRMManager, _is_engine_dead
 
 
 def _ray_task_error(cause: BaseException) -> BaseException:

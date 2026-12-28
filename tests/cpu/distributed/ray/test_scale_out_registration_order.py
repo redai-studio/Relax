@@ -4,21 +4,9 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, call, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
 
 import pytest
-
-from relax.core.node_group_affinity import maybe_pin_baseline_to_stable, with_control_plane_affinity
-
-
-try:
-    from relax.distributed.ray.rollout import EngineFinalizeResult, ScaleOutRequest, ScaleOutStatus
-    from relax.utils.scale_utils import ScaleOutFailure, ScaleOutFailureCategory
-
-    HAS_DEPS = True
-except ImportError:
-    HAS_DEPS = False
-
 from conftest import (
     AwaitableValue,
     create_test_manager,
@@ -28,8 +16,11 @@ from conftest import (
     make_rollout_server,
 )
 
-
-pytestmark = pytest.mark.skipif(not HAS_DEPS, reason="Missing ray/sglang dependencies")
+from relax.core.node_group_affinity import maybe_pin_baseline_to_stable, with_control_plane_affinity
+from relax.distributed.ray import rollout
+from relax.distributed.ray.rollout import EngineFinalizeResult, ScaleOutRequest, ScaleOutStatus
+from relax.utils.autoscaler.monitor import _categorize_scale_error
+from relax.utils.scale_utils import ScaleOutFailure, ScaleOutFailureCategory
 
 
 @pytest.mark.asyncio
@@ -295,8 +286,6 @@ async def test_finalize_propagates_precheck_root_cause_to_error_message():
     (e.g. NCCL wrong_type) all the way into ScaleOutRequest.error_message +
     failure_categories, so the monitor TUI can categorize it instead of showing
     a generic 'All N replicas failed'."""
-    from relax.utils.autoscaler.monitor import _categorize_scale_error
-
     manager = create_test_manager()
     engine = make_mock_engine()
     server = make_rollout_server()
@@ -339,8 +328,6 @@ async def test_finalize_propagates_precheck_root_cause_to_error_message():
 async def test_final_status_provision_timeout_is_categorizable():
     """A PG provision timeout reason must categorize as elastic node provision
     timeout (not the generic 'All N replicas failed')."""
-    from relax.utils.autoscaler.monitor import _categorize_scale_error
-
     manager = create_test_manager()
     server = make_rollout_server()
     request = ScaleOutRequest(request_id="test", num_replicas=2, status=ScaleOutStatus.CREATING)
@@ -359,8 +346,6 @@ async def test_engine_init_timeout_propagates_as_provision_timeout():
     """A wait_for timeout during engine init carries an empty message; the
     reason must still explicitly say 'timed out' + 'provision' so the monitor
     buckets it as an elastic-node provision timeout instead of 'other'."""
-    from relax.utils.autoscaler.monitor import _categorize_scale_error
-
     manager = create_test_manager()
     server = make_rollout_server()
     request = ScaleOutRequest(request_id="test", num_replicas=1, status=ScaleOutStatus.CREATING)
@@ -409,8 +394,6 @@ async def test_external_outer_catch_does_not_leak_exception_args():
     """The outermost catch-all must surface only the exception *type* (never
     its args, which may carry addresses / secrets) and set a structured
     category."""
-    from unittest.mock import PropertyMock
-
     manager = create_test_manager()
     request = ScaleOutRequest(
         request_id="test", status=ScaleOutStatus.PENDING, model_name="default", engine_urls=["h:1"]
@@ -472,8 +455,6 @@ def test_error_message_is_bounded_and_scrubbed():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("autoscaler_enabled", [False, True])
 async def test_native_scale_out_monitor_only_cleans_registrations_for_elastic_jobs(monkeypatch, autoscaler_enabled):
-    from relax.distributed.ray import rollout
-
     args = make_mock_args(use_fault_tolerance=True, _relax_elastic_rollout_enabled=autoscaler_enabled)
     engine = make_mock_engine()
     group = make_engine_group(args=args, engines=[engine], is_scaled_out=True)

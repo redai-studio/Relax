@@ -5,18 +5,16 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from conftest import HAS_DEPS, create_test_manager, make_mock_engine, mock_ray_get
+from conftest import create_test_manager, make_mock_engine, mock_ray_get
 
-
-pytestmark = pytest.mark.skipif(not HAS_DEPS, reason="Missing ray/sglang dependencies")
+from relax.agentic import rollout as agentic
+from relax.distributed.ray import rollout
+from relax.distributed.ray.rollout import RolloutManager
+from relax.engine.lora_versions import runtime
 
 
 @pytest.fixture
 def wiring(monkeypatch):
-    from relax.agentic import rollout as agentic
-    from relax.distributed.ray import rollout
-    from relax.engine.lora_versions import runtime
-
     events = []
     engine = make_mock_engine()
     server = SimpleNamespace(engines=[engine], engine_groups=[])
@@ -186,8 +184,6 @@ def test_training_configuration_rejects_unsupported_modes(wiring, tmp_path, argu
 
 
 def test_publication_and_disposal_share_a_group_separate_from_generation():
-    from relax.distributed.ray.rollout import RolloutManager
-
     groups = RolloutManager.__ray_metadata__.method_meta.concurrency_group_for_methods
     publication_group = groups["publish_training_lora"]
     assert all(
