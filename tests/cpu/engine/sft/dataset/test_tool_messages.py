@@ -108,7 +108,7 @@ def test_openai_call_only_assistant_may_omit_content(content):
 
 def test_sft_uses_explicit_learn_and_ignores_external_weight():
     raw = [
-        {"role": "assistant", "content": "context", "learn": None},
+        {"role": "assistant", "content": "context", "learn": False},
         {"role": "assistant", "content": "answer", "weight": 0},
     ]
     messages = _canonicalize_messages(raw, require_response=True)

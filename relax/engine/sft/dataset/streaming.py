@@ -888,7 +888,7 @@ class SFTStreamingDataset:
             return build_cpt_sample(row, prompt_key=self.prompt_key, source_name=self.source_name, row_index=idx)
         if self.training_mode == "sft" and self.task_type == "causal_lm" and qwen4_chat_encoder(self.tokenizer):
             row = self._prepare_qwen4_images(row)
-        return _build_canonical_sample_from_row(
+        return build_canonical_sample_from_row(
             row,
             row_index=idx,
             prompt_key=self.prompt_key,
