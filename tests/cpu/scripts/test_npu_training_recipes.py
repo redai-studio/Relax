@@ -146,6 +146,7 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
             "MODEL_DIR": str(tmp_path),
             "DATA_DIR": str(tmp_path),
             "GLOO_SOCKET_IFNAME": "submit0",
+            "ASCEND_CUSTOM_OPP_PATH": f"{tmp_path}/hyper_multicore_nn/{os.pathsep}{tmp_path}/other_vendor",
             "RUNTIME_ENV_JSON": json.dumps({"env_vars": runtime_vars}),
             "PYTORCH_NPU_ALLOC_CONF": allocator,
             **({"RELAX_REAL_RAY": str(ray)} if wrapped else {}),
@@ -165,6 +166,8 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
     checkout = Path(env_vars["FSDP_TURBO_ROOT"])
     assert checkout.is_absolute() and checkout.samefile(tmp_path)
     assert "LD_LIBRARY_PATH" not in env_vars
+    # The image also registers a different mHC tiler. Keep unrelated vendors available to the worker.
+    assert env_vars["ASCEND_CUSTOM_OPP_PATH"] == str(tmp_path / "other_vendor")
 
 
 def test_turbo_kv_cp_counts_shared_samples_only_for_deepseek_v41(tmp_path):
