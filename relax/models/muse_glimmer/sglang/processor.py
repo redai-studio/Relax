@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import math
 import os
-from typing import Dict, List, Optional
+from typing import Optional
 
 import numpy as np
 import sglang.srt.configs.muse_glimmer  # noqa: F401
@@ -503,16 +503,16 @@ class MuseGlimmerMultimodalProcessor(_UpstreamMuseGlimmerMultimodalProcessor):
 
     def _expand_input_ids(
         self,
-        original_ids: List[int],
-        counts: List[int],
+        original_ids: list[int],
+        counts: list[int],
         placeholder_token_id: Optional[int],
-    ) -> List[int]:
+    ) -> list[int]:
         if placeholder_token_id is None:
             raise ValueError("placeholder_token_id is not set for Muse Glimmer")
         num_placeholders = sum(1 for tid in original_ids if tid == placeholder_token_id)
         if num_placeholders != len(counts):
             raise ValueError(f"Muse prompt has {num_placeholders} image placeholder tokens but {len(counts)} images")
-        rebuilt: List[int] = []
+        rebuilt: list[int] = []
         image_idx = 0
         start_id = self.image_start_token_id
         end_id = self.image_end_token_id
@@ -638,7 +638,7 @@ class MuseGlimmerMultimodalProcessor(_UpstreamMuseGlimmerMultimodalProcessor):
 
     async def process_mm_data_async(
         self,
-        image_data: List[str | bytes | Dict],
+        image_data: list[str | bytes | dict],
         input_text,
         request_obj,
         *args,

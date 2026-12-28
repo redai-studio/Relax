@@ -8,7 +8,7 @@ includes native Muse-Glimmer 1.5 support (see package docstring).
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Iterable, Optional
 
 import torch
 from sglang.srt.layers.attention.vision import prepare_vision_attention_metadata
@@ -249,7 +249,7 @@ class _MuseGlimmerWeightRestoreMixin:
                 if isinstance(weight, torch.Tensor):
                     weight.fill_(1.0)
 
-    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         result = super().load_weights(weights)
         self._restore_weightless_norms()
         return result
@@ -306,7 +306,7 @@ class MuseGlimmerForConditionalGeneration(
         )
         self.perception_emb_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps, has_weight=False)
 
-    def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+    def get_video_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
         pixel_values = torch.cat([item.feature for item in items], dim=0)
         video_grid_thw = torch.cat([item.video_grid_thw for item in items], dim=0).cpu()
         assert pixel_values.dim() == 2, pixel_values.dim()
