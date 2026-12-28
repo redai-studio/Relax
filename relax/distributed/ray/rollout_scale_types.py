@@ -6,7 +6,6 @@ import dataclasses
 import enum
 import time
 import uuid
-from typing import Optional
 
 
 class ScaleOutStatus(str, enum.Enum):
@@ -69,8 +68,8 @@ class ScaleOutRequest:
     # Tracking information
     engine_ids: list[str] = dataclasses.field(default_factory=list)  # Created/connected engine IDs
     failed_engines: list[str] = dataclasses.field(default_factory=list)  # Failed engine IDs
-    error_message: Optional[str] = None  # Error details if failed
-    weight_version: Optional[str] = None  # Weight version after sync
+    error_message: str | None = None  # Error details if failed
+    weight_version: str | None = None  # Weight version after sync
     # Deduped category names (e.g. "PROVISION_TIMEOUT") for the monitor to bucket.
     failure_categories: list[str] = dataclasses.field(default_factory=list)
 
@@ -82,7 +81,7 @@ class ScaleOutRequest:
         if self.updated_at == 0.0:
             self.updated_at = self.created_at
 
-    def update_status(self, status: ScaleOutStatus, error_message: Optional[str] = None) -> None:
+    def update_status(self, status: ScaleOutStatus, error_message: str | None = None) -> None:
         """Update the status and timestamp."""
         self.status = status
         self.updated_at = time.time()
@@ -150,7 +149,7 @@ class ScaleInRequest:
     selected_engines: list[str] = dataclasses.field(default_factory=list)
     removed_engines: list[str] = dataclasses.field(default_factory=list)
     failed_engines: list[str] = dataclasses.field(default_factory=list)
-    error_message: Optional[str] = None
+    error_message: str | None = None
 
     def __post_init__(self) -> None:
         if not self.request_id:
@@ -160,7 +159,7 @@ class ScaleInRequest:
         if self.updated_at == 0.0:
             self.updated_at = self.created_at
 
-    def update_status(self, status: ScaleInStatus, error_message: Optional[str] = None) -> None:
+    def update_status(self, status: ScaleInStatus, error_message: str | None = None) -> None:
         self.status = status
         self.updated_at = time.time()
         if error_message:

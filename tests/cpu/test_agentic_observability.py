@@ -134,7 +134,6 @@ def _obs_args(tmp_path: Path, **overrides: Any) -> Namespace:
 def _two_turn_forest() -> tuple[SessionForest, str]:
     """Build a forest whose export lineage is root -> obs -> resp -> obs ->
     resp."""
-
     forest = SessionForest.create_empty(
         session_id="shard_3.session-abcdef",
         group_index=2,
@@ -1291,11 +1290,16 @@ async def test_session_abandoned_retry_closes_the_original_stage(tmp_path, monke
     assert end["export_ids"] == []
 
 
-def test_eval_rollout_records_dataset_and_eval_reward(tmp_path, rollout_module, monkeypatch):
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_eval_rollout_records_dataset_and_eval_reward(tmp_path, rollout_module, monkeypatch, hybrid):
     datasets = [SimpleNamespace(name=name, n_samples_per_eval_prompt=1) for name in ("dataset_a", "dataset_b")]
     args = _obs_args(
         tmp_path,
         eval_datasets=datasets,
+        use_agentic_rollout=True,
+        fully_async=True,
+        hybrid=hybrid,
+        eval_interval=2,
         reward_key="train",
         eval_reward_key="eval",
         group_rm=False,
@@ -1341,6 +1345,7 @@ def test_eval_rollout_records_dataset_and_eval_reward(tmp_path, rollout_module, 
     assert result.data["dataset_b"]["rewards"] == [1.5]
     assert result.metrics["eval/dataset_a/agentic/startup/first_ir_ready_count"] == 1.0
     assert result.metrics["eval/dataset_b/agentic/startup/first_ir_ready_count"] == 2.0
+    assert runtime.collect_agentic_kv_metrics.await_count == (0 if hybrid else 1)
     assert runtime.shutdown.await_count == 2
 
 
@@ -1455,10 +1460,9 @@ def test_update_exception_does_not_run_a_collective_or_commit(tmp_path, fake_mpu
     fake_mpu()
     monkeypatch.setattr(torch.distributed, "all_gather_object", lambda *a, **kw: pytest.fail("unexpected gather"))
     args = _train_args(tmp_path)
-    with pytest.raises(RuntimeError, match="forward failed"):
-        with train_hooks.observe_train_step(args, 1, 0):
-            train_hooks.capture_training_input(_rollout_data([1]))
-            raise RuntimeError("forward failed")
+    with pytest.raises(RuntimeError, match="forward failed"), train_hooks.observe_train_step(args, 1, 0):
+        train_hooks.capture_training_input(_rollout_data([1]))
+        raise RuntimeError("forward failed")
     train_hooks.close_train_appenders()
     close_observation_writers()
     config = resolve_agentic_obs_config(args)
@@ -1606,7 +1610,7 @@ def test_runtime_group_ids_survive_tq_shapes(layout):
     from relax.utils.utils import dict_to_tensordict
 
     groups = ["train:组:1", "eval:dataset:group:2000"]
-    rows = [list(group.encode("utf-8")) + [0] for group in groups]
+    rows = [[*group.encode("utf-8"), 0] for group in groups]
     if layout == "dense":
         values = dict_to_tensordict({"agentic_group_ids": rows}, 2)["agentic_group_ids"]
     else:
@@ -1627,7 +1631,7 @@ def test_transfer_failure_distinguishes_rejection_from_unknown(
         if put_started:
             kwargs["on_put_started"]()
         if cancelled:
-            raise asyncio.CancelledError()
+            raise asyncio.CancelledError
         raise RuntimeError("transfer unavailable")
 
     monkeypatch.setattr(rollout_module, "_transfer_batch_to_data_system", transfer)
@@ -2018,7 +2022,7 @@ def test_streaming_parquet_slice_preserves_prompt_source(tmp_path, row_slice, ex
     assert [snapshot_source(reader[i], metadata_key="metadata", split="train") for i in range(len(reader))] == (
         expected_sources
     )
-    indices = list(reversed(range(len(reader)))) + [0]
+    indices = [*reversed(range(len(reader))), 0]
     batch = list(reader.iter_batch(indices))
     assert [i for i, _ in batch] == indices
     assert [snapshot_source(row, metadata_key="metadata", split="train") for _, row in batch] == [

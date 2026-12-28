@@ -57,5 +57,5 @@ EXP_DIR=/path/to/your/exp_dir bash examples/on_policy_distillation/agentic_opd/a
 ```bash
 conda deactivate
 hf download Qwen/Qwen3.5-35B-A3B --local-dir ${EXP_DIR}/Qwen3.5-35B-A3B
-EXP_DIR=/path/to/your/exp_dir bash examples/on_policy_distillation/agentic_opd/alfworld/run-alfworld-opd-qwen35-35B-A3B-8xgpu-sampled-kl.sh
+EXP_DIR=/path/to/your/exp_dir bash examples/on_policy_distillation/agentic_opd/alfworld/run-alfworld-opd-qwen35-35B-A3B-8xgpu.sh
 ```

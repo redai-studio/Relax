@@ -10,7 +10,7 @@ import torch
 
 pytest.importorskip("megatron.training.arguments")
 
-from relax.backends.megatron.arguments import _validate_qwen38_sft_mok_packing  # noqa: E402
+from relax.backends.megatron.arguments import _validate_qwen38_sft_mok_packing
 
 
 @pytest.mark.parametrize(

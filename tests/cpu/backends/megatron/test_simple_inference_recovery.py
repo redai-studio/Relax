@@ -269,7 +269,7 @@ def test_colocate_cpu_export_preserves_training_state(backend, monkeypatch, mode
         manager.clear_num_new_engines.remote.assert_not_called()
     else:
         backend.MegatronTrainRayActor.recovery_update_weights_colocate(worker, ["new"], "lock", [1], [0])
-        assert events == ["enter", "export"] + teardown
+        assert events == ["enter", "export", *teardown]
         manager.clear_num_new_engines.remote.assert_not_called()
     assert (worker.model, worker.optimizer, worker.opt_param_scheduler) == identities
     assert updater.weights_getter is getter

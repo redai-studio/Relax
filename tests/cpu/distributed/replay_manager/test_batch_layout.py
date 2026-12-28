@@ -66,7 +66,8 @@ def test_consumer_layout_maps_duplicate_records_and_rank_local_padding(ranks, vl
     for ranks.cp_rank, expected_text in enumerate(expected_by_cp):
         full = expected_text.split()
         for sp in (False, True):
-            for ranks.tp_rank in range(ranks.tp if sp else 1):
+            for tp_rank in range(ranks.tp if sp else 1):
+                ranks.tp_rank = tp_rank
                 # With sequence parallelism, each TP rank takes its contiguous half.
                 half = len(full) // 2
                 expected = full[ranks.tp_rank * half : (ranks.tp_rank + 1) * half] if sp else full

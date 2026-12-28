@@ -176,7 +176,7 @@ def _sympy_parse(expr: str):
         py_expr,
         local_dict={},
         global_dict={"__builtins__": {}, **safe_dict},
-        transformations=(sympy_parser.standard_transformations + (sympy_parser.implicit_multiplication_application,)),
+        transformations=(*sympy_parser.standard_transformations, sympy_parser.implicit_multiplication_application),
     )
 
 
@@ -417,7 +417,7 @@ def remove_boxed(s):
 
 
 def extract_boxed_answer(solution: str) -> str:
-    """Extract the answer from inside a LaTeX \\boxed{} command."""
+    r"""Extract the answer from inside a LaTeX \boxed{} command."""
     solution = last_boxed_only_string(solution)
     solution = remove_boxed(solution)
     return solution

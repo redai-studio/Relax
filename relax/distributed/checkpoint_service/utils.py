@@ -32,13 +32,25 @@ def load_weight(args, model, weights: list[tuple[str, torch.Tensor]]) -> None:
 
     for name, loaded_weight in weights:
         name = name.removeprefix("module.")
-        m = re.search(r"weight(\d+)$", name) if args.num_experts and "mlp.experts" in name else None
-        if m is not None:
-            if int(m.group(1)) in local_experts_range:
-                name = name[: m.start()] + f"weight{int(m.group(1)) % num_local_experts}"
+        if args.num_experts and "mlp.experts" in name:
+            m = re.search(r"(weight|bias)(\d+)$", name)
+            if m is not None:
+                if int(m.group(2)) in local_experts_range:
+                    name = name[: m.start()] + f"{m.group(1)}{int(m.group(2)) % num_local_experts}"
+                else:
+                    # not owned by this rank
+                    continue
             else:
-                # not owned by this rank
-                continue
+                local_m = re.search(r"(mlp\.experts\.local_experts\.)(\d+)(\..+)$", name)
+                if local_m is not None:
+                    if int(local_m.group(2)) in local_experts_range:
+                        name = (
+                            name[: local_m.start()]
+                            + f"{local_m.group(1)}{int(local_m.group(2)) % num_local_experts}{local_m.group(3)}"
+                        )
+                    else:
+                        # not owned by this rank
+                        continue
 
         if name not in params_dict:
             logger.warning(f"{name} not in params_dict")
@@ -62,6 +74,9 @@ def chunk_param(
     correct per-rank slicing.
 
     Args:
+        args: Training argument namespace providing ``hf_checkpoint`` to load the
+            Hugging Face text config when slicing Qwen3.5 GDN attention weights
+            (``self_attention.conv1d.weight`` and ``self_attention.in_proj.weight``).
         name: Parameter name (used to detect special cases).
         target_param: The local module parameter describing partitioning.
         full_param: The gathered full tensor to be sliced.

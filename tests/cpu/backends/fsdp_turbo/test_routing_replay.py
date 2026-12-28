@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 import torch
 
+from relax.backends.fsdp_turbo.packed_sft import DocumentLayout
 from relax.backends.fsdp_turbo.router_precision import _qwen4_router_forward_fp32
 from relax.backends.fsdp_turbo.routing_replay import RouterReplayController, _global_rank
 from relax.distributed.replay_manager import ReplayConfig, ReplayManager
@@ -225,3 +226,92 @@ def test_dump_filename_uses_initialized_global_rank(tmp_path, monkeypatch) -> No
     controller._maybe_dump("packed", 7)
 
     assert (tmp_path / "routing_replay_rollout7_packed_rank3.pt").exists()
+
+
+def _recorded_rows(lengths, *, num_layers=3, num_experts=4):
+    """Deterministic per-layer ids in [0, num_experts) shaped [len - 1, layers, 2].
+
+    The rollout capture records one row per input token except the last
+    (the last token has no next-token label), matching _reshape_sample's contract.
+    """
+    rows = []
+    for doc, length in enumerate(lengths):
+        count = length - 1
+        flat = (np.arange(count * num_layers * 2, dtype=np.int64) * 7 + 11 + doc) % num_experts
+        rows.append(flat.astype(np.int32).reshape(count, num_layers, 2))
+    return rows
+
+
+@pytest.mark.parametrize("compress_ratio,expected_local", [(1, (2, 3)), (4, (4, 4))], ids=["ratio1", "ratio4"])
+@pytest.mark.parametrize("rank", [0, 1])
+def test_packed_replay_shards_rows_to_the_ulysses_cp_slice(rank: int, compress_ratio: int, expected_local) -> None:
+    lengths = (4, 5)
+    # compress_ratio 1 pads to cp_size multiples, so the documents become
+    # (4, 6) across the two ranks. Ratio 4 is Qwen3.8's indexer_compress_ratio:
+    # every document pads to a cp_size*4 multiple ((8, 8) here), so the length-4
+    # document hands its placeholder row to rank 0 and fills rank 1 with pure
+    # shard padding while the length-5 document keeps real rows on both ranks.
+    layout = DocumentLayout(lengths, cp_size=2, cp_rank=rank, compress_ratio=compress_ratio)
+    assert layout.local_lengths == expected_local
+    recorded = _recorded_rows(lengths)
+    controller = _strict_controller()
+
+    started = controller.begin_packed(
+        {"rollout_routed_experts": recorded, "total_lengths": list(lengths)},
+        [0, 1],
+        layout.lengths,
+        torch.device("cpu"),
+        cp_size=2,
+        layout=layout,
+    )
+
+    assert started
+    local_rows = sum(layout.local_lengths)
+    layer0 = controller.get(0, local_rows)
+    assert layer0 is not None
+    # Without sharding the controller would expose the global 9 rows; with it
+    # every layer holds exactly this rank's local slice.
+    assert layer0.shape == (local_rows, 2)
+    for layer in range(3):
+        assert controller.get(layer, local_rows).shape == (local_rows, 2)
+
+    for doc, (start, local_length) in enumerate(zip(layout.local_offsets, layout.local_lengths)):
+        for row in range(local_length):
+            # The shard narrows the CP-padded document, so local row r maps to
+            # padded global row rank * local_length + r. Rows beyond the real
+            # length are the shard's pad, and every document's last real row
+            # is the spread placeholder installed before sharding.
+            global_row = rank * local_length + row
+            value = layer0[start + row]
+            if global_row < lengths[doc] - 1:
+                assert torch.equal(value, torch.as_tensor(recorded[doc][global_row, 0, :], dtype=torch.long))
+            else:
+                assert int(value.min()) >= 0 and int(value.max()) < 4
+
+
+def test_packed_replay_cp_without_layout_is_rejected() -> None:
+    controller = _strict_controller()
+
+    with pytest.raises(ValueError, match="requires a document layout"):
+        controller.begin_packed(
+            {"rollout_routed_experts": _recorded_rows((4,)), "total_lengths": [4]},
+            [0],
+            (4,),
+            torch.device("cpu"),
+            cp_size=2,
+        )
+
+
+def test_packed_replay_layout_geometry_mismatch_is_rejected() -> None:
+    layout = DocumentLayout((4, 5), cp_size=2, cp_rank=0, compress_ratio=1)
+    controller = _strict_controller()
+
+    with pytest.raises(ValueError, match="geometry must match"):
+        controller.begin_packed(
+            {"rollout_routed_experts": _recorded_rows((4, 5)), "total_lengths": [4, 5]},
+            [0, 1],
+            (4, 4),
+            torch.device("cpu"),
+            cp_size=2,
+            layout=layout,
+        )

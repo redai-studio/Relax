@@ -4,7 +4,7 @@
 
 import os
 import time
-from typing import Any, Optional
+from typing import Any
 
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
@@ -55,7 +55,7 @@ def maybe_pin_baseline_to_stable(args) -> None:
     setattr(args, _CONTROL_PLANE_NODE_GROUP_ATTR, node_group)
 
 
-def _get_elastic_node_group(args: Any) -> Optional[str]:
+def _get_elastic_node_group(args: Any) -> str | None:
     """Return the baseline node group for an enabled Relax autoscaler job."""
     if args is None or not args.enable_affinity:
         return None
@@ -69,7 +69,7 @@ def _get_elastic_node_group(args: Any) -> Optional[str]:
     return os.environ.get("RELAX_INITIAL_NODE_GROUP", "").strip() or "stable"
 
 
-def get_scale_out_node_group(args: Any) -> Optional[str]:
+def get_scale_out_node_group(args: Any) -> str | None:
     """Resolve the worker group for new scale-out PGs in an elastic job."""
     if not elastic_rollout_enabled(args):
         return None
@@ -82,7 +82,7 @@ def get_scale_out_node_group(args: Any) -> Optional[str]:
     return None
 
 
-def with_control_plane_affinity(args: Any, actor_options: Optional[dict] = None) -> dict:
+def with_control_plane_affinity(args: Any, actor_options: dict | None = None) -> dict:
     """Copy actor options and pin an elastic job's control plane to its stable
     CPU group."""
     options = dict(actor_options or {})

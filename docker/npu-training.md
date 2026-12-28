@@ -140,7 +140,7 @@ bash scripts/training/text/run-qwen3-4B-8xgpu-async-npu.sh
 
   > SGLANG_ARGS，硬件适配：切换device为npu `--sglang-device npu`、attention backend 为 ascend（华为自研加速库）`--sglang-attention-backend ascend`、禁用 radix cache `--sglang-disable-radix-cache`;
 
-  > SGLANG_ARGS，性能优化：开启数据并行（DP）优化 lm_head 和 attention `--sglang-enable-dp-lm-head/--sglang-enable-dp-attention`、配置 CUDA graph 预热 batch sizes `--sglang-cuda-graph-bs 4 8 16 32 64 96 128`
+  > SGLANG_ARGS 使用 `--sglang-attn-dp-size 1` 关闭注意力数据并行，用 `--sglang-cuda-graph-bs 4 8 16 32 64 96 128` 指定解码图的预热批次大小。
 
   > MISC_ARGS，显示启用FlashAttention实现 `--use-flash-attn`
 

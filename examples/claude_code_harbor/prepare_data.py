@@ -56,9 +56,12 @@ def materialize(
                 + "\n"
             )
 
-        with source.open(encoding="utf-8") as rows, (staging / "prompts.jsonl").open("w", encoding="utf-8") as prompts:
-            with ThreadPoolExecutor(max_workers=16) as pool:
-                prompts.writelines(pool.map(write_task, map(json.loads, rows)))
+        with (
+            source.open(encoding="utf-8") as rows,
+            (staging / "prompts.jsonl").open("w", encoding="utf-8") as prompts,
+            ThreadPoolExecutor(max_workers=16) as pool,
+        ):
+            prompts.writelines(pool.map(write_task, map(json.loads, rows)))
         staging.rename(output)
 
 

@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -47,41 +48,63 @@ def _dense_sparse_oracle(q: Tensor, kv: Tensor, indices: Tensor, sink: Tensor) -
     return torch.einsum("bshk,bskd->bshd", weights, keys)
 
 
+@pytest.mark.skipif(cuda_capability != (9, 0), reason="Vision RMSNorm fusion requires SM90")
+def test_vision_rms_norm_matches_eager() -> None:
+    from relax.models.deepseekv41.ops.kernels import vision
+    from relax.models.deepseekv41.vision import VisionRMSNorm
+
+    torch.manual_seed(311)
+    norm = VisionRMSNorm(1024).cuda().bfloat16()
+    x = torch.randn(37, 1024, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad(), patch.object(vision, "rms_norm", wraps=vision.rms_norm) as fused:
+        norm.weight.normal_()
+        actual = norm(x)
+        fused.assert_called_once()
+    # Enabling gradients selects the eager implementation on the same inputs.
+    torch.testing.assert_close(actual, norm(x), atol=0, rtol=0.008)
+
+
 @pytest.mark.skipif(cuda_capability[0] < 8, reason="Requires CUDA BF16")
+@pytest.mark.parametrize("width,heads", [(32, 2), (1024, 16)])
 @torch.no_grad()
-def test_vision_bf16_query_tiles_match_full_attention() -> None:
+def test_vision_bf16_query_tiles_match_full_attention(width: int, heads: int) -> None:
     from relax.models.deepseekv41.vision import VisionAttention, VisionConfig
 
     torch.manual_seed(317)
-    config = VisionConfig(32, 2, 64, 1, 2, 10000.0, 2)
+    config = VisionConfig(width, heads, 64, 1, 2, 10000.0, 2)
     attention = VisionAttention(config).cuda().bfloat16().eval()
     # The last 32 patches must attend to the first 1024 patches and vice versa.
-    x = torch.randn(1056, 32, device="cuda", dtype=torch.bfloat16)
-    cos = torch.ones(len(x), 1, 8, device=x.device)
+    x = torch.randn(1056, width, device="cuda", dtype=torch.bfloat16)
+    cos = torch.ones(len(x), 1, width // heads // 2, device=x.device)
     actual = attention(x, cos, torch.zeros_like(cos))
 
     # Identity rotation lets us use one full, unchunked FP32 SDPA as the oracle.
-    q, k, v = attention.wqkv(x).view(len(x), 3, 2, 16).permute(1, 2, 0, 3).float()
+    q, k, v = attention.wqkv(x).view(len(x), 3, heads, width // heads).permute(1, 2, 0, 3).float()
     full = torch.nn.functional.scaled_dot_product_attention(q, k, v)
     expected = attention.wo(full.transpose(0, 1).reshape_as(x).bfloat16())
     torch.testing.assert_close(actual, expected, atol=1e-3, rtol=1e-2)
 
 
-@pytest.mark.parametrize("backend", ["tilelang", "flash_mla"])
-def test_sparse_attention_matches_dense_formula(backend: str) -> None:
+@pytest.mark.parametrize("backend,heads,topk", [("tilelang", 8, 65), ("flash_mla", 8, 65), ("flash_mla", 64, 640)])
+def test_sparse_attention_matches_dense_formula(backend: str, heads: int, topk: int) -> None:
     from relax.models.deepseekv41.ops.sparse_attention import SparseAttentionConfig, sparse_attention
 
     if backend == "flash_mla" and cuda_capability[0] not in (9, 10):
         pytest.skip("FlashMLA sparse prefill requires SM9x or SM10x")
 
-    seq, topk, batch, heads = 37, 65, 2, 8
+    seq, batch = 37, 2
     torch.manual_seed(271)
     q = (torch.randn(batch, seq, heads, 512, device="cuda") * 0.5).bfloat16().requires_grad_()
-    kv = (torch.randn(batch, seq + 7, 1, 512, device="cuda") * 0.5).bfloat16().requires_grad_()
+    kv = (torch.randn(batch, seq + topk, 1, 512, device="cuda") * 0.5).bfloat16().requires_grad_()
     sink = torch.randn(heads, device="cuda", requires_grad=True)
     positions = torch.arange(seq, device="cuda")[:, None]
-    selected = (positions - topk + 1).clamp_min(0) + torch.arange(topk, device="cuda")
-    selected = torch.where(selected <= positions, selected, -1).int()
+    # Exercise all prefetched tiles, including invalid positions within a tile.
+    if topk == 640:
+        selected = positions + torch.arange(topk, device="cuda")
+        selected = torch.where(selected % 17 != 0, selected, -1).int()
+    else:
+        selected = torch.arange(topk, device="cuda")
+        selected = torch.where(selected <= positions, selected, -1).int()
     indices = selected[None, :, None].expand(batch, -1, 1, -1).contiguous()
     dout = torch.randn_like(q) * 0.03
     leaves = [value.detach().float().requires_grad_() for value in (q, kv, sink)]
@@ -126,6 +149,22 @@ def test_rope_tail_matches_complex_formula(dtype: torch.dtype, inverse: bool) ->
     tolerance = 3e-7 if dtype == torch.float32 else 0.004
     _compare(output, expected, f"rope/seed277/{dtype}/{inverse}/output", tolerance)
     _compare(x.grad, reference.grad, f"rope/seed277/{dtype}/{inverse}/grad", tolerance)
+
+
+@pytest.mark.skipif(cuda_capability[0] < 8, reason="Requires CUDA BF16")
+def test_grouped_output_projection_strided_gradient() -> None:
+    from relax.models.deepseekv41.ops.position import precompute_freqs_cis
+    from relax.models.deepseekv41.thd.attention import _GroupedOutputProjection
+
+    torch.manual_seed(281)
+    x = torch.randn(1, 37, 2, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.randn(2, 32, 512, device="cuda", dtype=x.dtype, requires_grad=True)
+    freqs = precompute_freqs_cis(64, 37, 0, 10000.0, 1.0, 32.0, 1.0, x.device)
+    output = _GroupedOutputProjection.apply(x, weight, freqs)
+    grad = torch.randn(*output.shape, 2, device=x.device, dtype=x.dtype)[..., 0]
+    expected = torch.autograd.grad(output, (x, weight), grad.contiguous(), retain_graph=True)
+    actual = torch.autograd.grad(output, (x, weight), grad)
+    torch.testing.assert_close(actual, expected)
 
 
 @pytest.mark.parametrize("heads", [8, 32])
@@ -234,8 +273,8 @@ def _config(ratios: list[int], cp_size: int, tp_size: int = 1, sequence_parallel
 def test_packed_attention_matches_independent_samples_and_gradients(tmp_path: Path) -> None:
     """Compare packed attention with independent BSHD samples, also under
     torchrun."""
-    rank = int(os.environ.get("LOCAL_RANK", 0))
-    world = int(os.environ.get("WORLD_SIZE", 1))
+    rank = int(os.environ.get("LOCAL_RANK", "0"))
+    world = int(os.environ.get("WORLD_SIZE", "1"))
     init_method = (tmp_path / "rendezvous").as_uri() if world == 1 else "env://"
     _check_packed_attention(rank, world, init_method, (37, 158), 256)
 

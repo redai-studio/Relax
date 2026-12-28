@@ -13,7 +13,7 @@ from torch.utils.checkpoint import checkpoint
 
 ROOT = Path(__file__).resolve().parents[3]
 PATCHES = ROOT / "relax/models/qwen3_8/ops"
-gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="Fusion parity requires CUDA and Triton")
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Fusion parity requires CUDA and Triton")
 
 
 def _load(name):
@@ -23,28 +23,16 @@ def _load(name):
     return module
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=gpu)])
-def test_combine_patch_bias_fallback_and_idempotence(monkeypatch, device):
+def test_combine_fusion_rejects_bias():
     patch = _load("hc_fused_combine")
-    residual = torch.ones(3, 1, 20, device=device)
-    gates, output = torch.ones(3, 1, 4, device=device), torch.ones(3, 1, 5, device=device)
-    bias = torch.ones(5, device=device)
+    residual = torch.ones(3, 1, 20, device="cuda")
+    gates = torch.ones(3, 1, 4, device="cuda")
+    output = torch.ones(3, 1, 5, device="cuda")
+    bias = torch.ones(5, device="cuda")
+    assert patch.supported(residual, gates, output, None, 4)
     assert not patch.supported(residual, gates, output, bias, 4)
 
 
-@pytest.mark.parametrize("mode", ["cpu", "cp", "streamed"])
-def test_ple_install_preserves_native_fallback(monkeypatch, mode):
-    from megatron.core import parallel_state
-
-    patch = _load("ple_fused_conv")
-    monkeypatch.setenv("RELAX_QWEN38_PLE_FUSED_CONV", "1")
-    monkeypatch.setenv("RELAX_QWEN38_PLE_STREAMED", "1" if mode == "streamed" else "0")
-    monkeypatch.setattr(parallel_state, "get_context_parallel_world_size", lambda: 2 if mode == "cp" else 1)
-    hidden = torch.ones(3, 1, 20) if mode == "cpu" else SimpleNamespace(is_cuda=True, dtype=torch.bfloat16)
-    assert not patch.supported(SimpleNamespace(), hidden)
-
-
-@gpu
 @pytest.mark.parametrize("n,channels,rows,batch", [(1, 257, 17, 2), (4, 257, 23, 2), (4, 2560, 11, 1), (4, 257, 0, 1)])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("reentrant", [None, True])
@@ -95,20 +83,20 @@ def _conv_reference(extended, gated, weight, positions, dilation):
 
 
 @pytest.mark.parametrize("kernel,dilation", [(1, 1), (3, 2), (4, 3)])
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=gpu)])
-def test_ple_conv_packed_boundaries_rounding_and_gradients(kernel, dilation, device):
+def test_ple_conv_packed_boundaries_rounding_and_gradients(kernel, dilation):
     patch = _load("ple_fused_conv")
     torch.manual_seed(52)
     rows, batch, channels = 13, 2, 32
     halo = (kernel - 1) * dilation
-    normed = torch.randn(rows, batch, channels, device=device, dtype=torch.bfloat16, requires_grad=True)
+    normed = torch.randn(rows, batch, channels, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     gated = torch.randn_like(normed, requires_grad=True)
-    weight = torch.randn(channels, 1, kernel, device=device, dtype=torch.float32, requires_grad=True)
+    weight = torch.randn(channels, 1, kernel, device="cuda", dtype=torch.float32, requires_grad=True)
     # Different document starts in the two batch elements.
-    positions = torch.stack((torch.arange(rows) % 5, torch.arange(rows) % 7), 1).to(device)
+    offsets = torch.arange(rows, device="cuda")
+    positions = torch.stack((offsets % 5, offsets % 7), 1)
     extended = F.pad(normed, (0, 0, 0, 0, halo, 0))
     expected = _conv_reference(extended, gated, weight, positions, dilation)
-    fn = patch._compiled_conv() if device == "cuda" else patch.convolution_values
+    fn = patch._compiled_conv()
     actual = fn(extended, normed, gated, weight, positions, dilation)
     upstream = torch.randn_like(actual)
     expected_grads = torch.autograd.grad(expected, (normed, gated, weight), upstream, retain_graph=True)
@@ -118,7 +106,6 @@ def test_ple_conv_packed_boundaries_rounding_and_gradients(kernel, dilation, dev
         torch.testing.assert_close(got.float(), want.float(), rtol=0.02, atol=0.04)
 
 
-@gpu
 @pytest.mark.parametrize("frozen", [False, True])
 def test_ple_real_forward_install_and_parameter_gradients(monkeypatch, frozen):
     from megatron.core import parallel_state

@@ -23,6 +23,7 @@ class KimiK31Indexer(nn.Module):
         self.num_heads = config.dsa_indexer_n_heads
         self.head_dim = config.dsa_indexer_head_dim
         self.eps = config.dsa_indexer_k_norm_epsilon
+        self._kpool_gate_score: Tensor | None = None
         device = "cpu" if config.use_cpu_initialization else torch.cuda.current_device()
         kwargs = {"device": device, "dtype": config.params_dtype}
         self.wq_b = nn.Linear(config.q_lora_rank, self.num_heads * self.head_dim, bias=False, **kwargs)
@@ -131,11 +132,11 @@ class KimiK31DSAAttention(KimiK3Attention):
                 torch.cat((kv_latent, key_extra), dim=-1), group=self.tp_group
             ).unsqueeze(-2)
             value = None
-            if self.core_attention.config.dsa_kernel_backend == "tilelang":
-                # Native SparseMLA requires power-of-two head tiles. K3's
-                # 96 heads (or 48/24 with TP) otherwise silently fall back to
-                # quadratic attention. Discard only the added heads below.
-                # TODO(agent): validate fused BF16 forward/backward on multi-node GPUs.
+            if self.core_attention.config.dsa_kernel_backend in ("tilelang", "cudnn"):
+                # Native SparseMLA (TileLang and FlashMLA/cuDNN) requires
+                # power-of-two head tiles. K3's 96 heads (or 48/24 with TP)
+                # otherwise silently fall back to quadratic attention. Discard
+                # only the added heads below.
                 kernel_heads = max(16, 1 << (self.local_num_heads - 1).bit_length())
                 query = F.pad(query, (0, 0, 0, kernel_heads - self.local_num_heads))
                 up_v_weight = F.pad(up_v_weight, (0, 0, 0, 0, 0, kernel_heads - self.local_num_heads))

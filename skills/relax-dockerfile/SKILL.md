@@ -33,9 +33,12 @@ Dockerfile 里的框架运行时 patch 通常改得比工具链和原生依赖�
 
 ## 管理依赖 patch
 
+- 镜像要求的依赖版本由 Dockerfile 统一管理，与源码 patch 分开。多个组件需要同一版本时共用一个 `ARG`。跨阶段使用时，在首个 `FROM` 前给出默认值，在各使用阶段重新声明不带默认值的 `ARG`，兼容经典 Docker 构建器。
+- 上游包锁定的版本与镜像要求不一致时，先确认兼容性。安装前可用 `sed` 等工具定向调整依赖声明。例如 [Dockerfile.npu](../../docker/Dockerfile.npu) 用 `TRANSFORMERS_VERSION` 对齐 MindSpeed-Bridge 的 `requirements.txt`、SGLang 的 `pyproject_npu.toml` 和最终安装版本。
+- 安装后用 `pip check` 和版本断言校验依赖。对可编辑安装的包，将仅影响运行时的 Python patch 放到校验之后的独立步骤，避免改动补丁时重新安装依赖。
 - 尽量不新建 `.patch` 文件。修改前先检查目标依赖的版本、现有 patch 和 Dockerfile 的应用顺序；同一依赖、同一版本的修复优先合入已有 patch，避免按功能不断叠加增量 patch。
 - Megatron 和 SGLang 的相关修复统一收敛到对应版本的主 patch。沿用 `docker/patch/latest/` 的现有软链接并修改其实际目标文件，不另建 CUDA 专用目录或重复副本。升级依赖版本或确实无法共用时才新增 patch，并说明不能合并的原因。
 - 保留历史版本的 Megatron、SGLang patch。区分历史版本 patch 与已合入当前主 patch 的增量文件；仅在确认内容完整迁移、所有引用已更新后，删除被替代的增量文件。
 - 其他依赖也优先按依赖和版本合并 patch；不能为了减少文件数而混合不同依赖或不兼容版本。确有运行配置差异时，优先沿用主 patch 内的分段应用机制，保持各配置原有的生效范围和顺序。
-- patch 代码保留在 `.patch` 文件中，不搬入 Dockerfile 的内联脚本或字符串替换。Dockerfile 尽量小改，只调整必要的复制、应用和构建步骤；现有镜像能力应保留在输出镜像内，不能改为要求用户在容器启动后手动补丁。
+- 源码逻辑修改保留在 `.patch` 文件中，不搬入 Dockerfile 的内联脚本或字符串替换。Dockerfile 只调整必要的依赖声明、复制、应用和构建步骤。现有镜像能力应保留在输出镜像内，不能改为要求用户在容器启动后手动补丁。
 - 合并时列明旧文件内容的新位置，检查 Dockerfile、脚本、测试、文档和校验清单中的引用。对固定版本源码验证 patch 能按实际构建顺序干净应用，并核对各受影响配置合并前后的源码结果；不能仅凭 patch 文本拼接成功判断无冲突。未完成的镜像构建或 GPU 验证须明确说明。

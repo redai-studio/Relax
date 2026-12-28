@@ -11,7 +11,7 @@ import torch
 
 pytest.importorskip("megatron.core.extensions.transformer_engine")
 
-from relax.models.deepseekv41.engram import (  # noqa: E402
+from relax.models.deepseekv41.engram import (
     DeepSeekV41Engram,
 )
 

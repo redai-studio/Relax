@@ -1,14 +1,15 @@
 # 低精度训练 (FP8 & INT4)
 
-Relax 在两条路径上支持低精度 RL 后训练：**FP8 训练**（Megatron-LM 原生 FP8 前向）与 **INT4 fake-QAT**（BF16 主权重 + MoE expert 层 INT4 假量化）。两种模式都驱动 **真实的低精度 rollout**（SGLang 端真实低精度推理），并在每个训练 step 后通过 NCCL 同步权重。
+Relax 在两条路径上支持低精度 RL 后训练：**FP8 训练**（Megatron-LM 原生 FP8 前向）与 **INT4 fake-QAT**（BF16 主权重 + MoE expert 层 INT4 假量化）。两种模式都驱动 **真实的低精度 rollout**（SGLang 端真实低精度推理），并在每个训练 step 后同步权重。
 
 ## 概述
 
-仓库中提供两条端到端配方：
+仓库中提供以下端到端配方：
 
 | 模式               | 训练侧                                                                                  | Rollout 侧                                                              | 参考启动脚本                                                  |
 | ------------------ | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------- |
 | **FP8**            | Megatron-LM 原生 FP8（`e4m3`、blockwise）                                                | SGLang FP8 推理（真实 FP8 权重）                                         | `scripts/training/text/run-qwen3-30B-A3B-fp8-8xgpu.sh`        |
+| **FP8（Qwen4）** | 仅路由专家使用 blockwise E4M3 | SGLang Triton，在线量化路由专家 | `examples/models/qwen4/scripts/run-qwen4-35B-A3B-openr1mm-fp8-16xh800.sh` |
 | **INT4 fake-QAT**  | BF16 前向 + `TEGroupedLinear` 上的 STE INT4 假量化（仅 MoE expert，对称）                  | SGLang W4A16 推理（compressed-tensors，**symmetric**，group_size=128）    | `scripts/training/text/run-qwen3-30B-A3B-int4-8xgpu.sh`       |
 
 配套的离线工具有四个：
@@ -32,7 +33,7 @@ Relax 在两条路径上支持低精度 RL 后训练：**FP8 训练**（Megatron
                  │              TEGroupedLinear._get_weight_tensors()   │
                  └────────────────────────┬─────────────────────────────┘
                                           │
-                            per-step weight sync via NCCL
+                            per-step weight sync via IPC/NCCL
                                           │
                                           ▼
                  ┌─────────────────────────────────────────────────────┐
@@ -46,7 +47,7 @@ Relax 在两条路径上支持低精度 RL 后训练：**FP8 训练**（Megatron
                  └─────────────────────────────────────────────────────┘
 ```
 
-权重更新流水线（`relax/backends/megatron/weight_update/`）根据 `--hf-checkpoint/config.json` 中的 `quantization_config.quant_method` 做分发：
+权重更新流水线（`relax/backends/megatron/weight_update/`）根据接收端的 `quantization_config.quant_method` 做分发：
 
 - `quant_method == "fp8"` → `quantize_params_fp8`（`weight_conversion/processors/quantizer_fp8.py`）
 - `quant_method == "compressed-tensors"` → `quantize_params_compressed_tensors`（`weight_conversion/processors/quantizer_compressed_tensors.py`）
@@ -254,6 +255,18 @@ pip install -e . --no-build-isolation
    ```bash
    bash scripts/training/text/run-qwen3-30B-A3B-int4-8xgpu.sh
    ```
+
+## Qwen4-35B-A3B FP8 在线量化
+
+Qwen4 的 OpenR1MM 配方（`examples/models/qwen4/scripts/run-qwen4-35B-A3B-openr1mm-fp8-16xh800.sh`）直接使用 BF16 HF checkpoint，将 `--hf-checkpoint` 和 `--load` 指向同一个本地目录，无需提前运行 `convert_hf_to_fp8.py`。训练侧开启 `--fp8-format e4m3 --fp8-recipe blockwise`，权重按 `128×128`、激活按 `1×128` 分块。
+
+Rollout 侧开启 `--sglang-quantization fp8`，并通过 `--sglang-json-model-override-args` 传入 `quantization_config`。设置 `"routed_experts_only": true` 后，Relax 仅对主干解码器路由专家的 `gate` / `up` / `down` 投影做在线量化和定向 Refit，权重与 FP32 的 `weight_scale_inv` 成对发送；其余模块（共享专家、Attention、视觉塔、PLE、MTP 等）列入 `modules_to_not_convert`，由 SGLang 保留原始精度。
+
+如需参考该配方自行改写脚本，需满足以下三项代码侧强校验条件：
+
+- **FP32 scale 环境变量生效**：必须在导入 Transformer Engine 之前让 `NVTE_FP8_BLOCK_SCALING_FP32_SCALES=1` 生效（`RayTrainGroup` 未设置时默认注入 `"1"`；若镜像或集群环境将其设为 `0`，需通过 `RELAX_PROPAGATE_ENV_VARS` 或 `--train-env-vars` 透传覆盖到所有 Ray 训练 worker）。
+- **训练侧启用 Grouped GEMM**：必须开启 `--moe-grouped-gemm`，否则含主干解码层的 PP stage 无法匹配分组路由专家模块，初始化时会直接报错。
+- **忽略列表不得包含主干路由专家**：`modules_to_not_convert`（或 `ignored_layers`）不能匹配主干解码器的路由专家（例如 `layers.0.mlp.experts`、`mlp.experts` 等），否则训练配置、布局校验与在线量化入口会直接抛 `ValueError`；共享专家（`mlp.shared_expert`、`mlp.shared_expert_gate`）、路由器（`mlp.gate`）和 `mtp` 可正常列入。
 
 ## Kimi-K2.6 256xGPU INT4 QAT（文本 & 多模态）
 

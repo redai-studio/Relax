@@ -5,9 +5,13 @@ from __future__ import annotations
 
 import math
 from numbers import Real
-from typing import Mapping, Sequence
+from typing import TYPE_CHECKING
 
 import torch
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
 
 
 def scalarize_art_rewards(

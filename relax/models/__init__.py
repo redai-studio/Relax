@@ -14,14 +14,14 @@ _OMNI_NAMES = ("Qwen3OmniMoEBridge", "Qwen3OmniMoeModel", "Qwen3OmniModelProvide
 _OMNI_IMPORT_ERROR: Exception | None = None
 
 try:
-    from relax.models import keye_vl2  # noqa: F401,E402
+    from relax.models import keye_vl2  # noqa: F401
 except ImportError as _e:
     from relax.utils.logging_utils import get_logger
 
     get_logger(__name__).warning("Failed to import relax.models.keye_vl2: %s", _e)
 
 try:
-    from megatron.bridge.models.qwen_omni import (  # type: ignore[attr-defined]  # noqa: F401
+    from megatron.bridge.models.qwen_omni import (  # type: ignore[attr-defined]
         Qwen3OmniModelProvider,
         Qwen3OmniMoEBridge,
         Qwen3OmniMoeModel,
@@ -29,9 +29,9 @@ try:
 except (ImportError, AttributeError):
     # Keep optional Omni import failures from disabling unrelated model paths.
     try:
-        from relax.models.qwen_omni.modeling_qwen3_omni.model import Qwen3OmniMoeModel  # noqa: F401,F811
-        from relax.models.qwen_omni.qwen3_omni_bridge import Qwen3OmniMoEBridge  # noqa: F401,F811
-        from relax.models.qwen_omni.qwen3_omni_provider import Qwen3OmniModelProvider  # noqa: F401,F811
+        from relax.models.qwen_omni.modeling_qwen3_omni.model import Qwen3OmniMoeModel  # noqa: F401
+        from relax.models.qwen_omni.qwen3_omni_bridge import Qwen3OmniMoEBridge  # noqa: F401
+        from relax.models.qwen_omni.qwen3_omni_provider import Qwen3OmniModelProvider  # noqa: F401
     except Exception as _e:
         from relax.utils.logging_utils import get_logger
 

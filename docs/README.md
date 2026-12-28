@@ -59,7 +59,7 @@ docs/
 │   ├── design.md
 │   ├── metrics_service_usage.md
 │   └── ...
-└── index.md                # Root homepage (defaults to Chinese)
+└── index.md                # Root homepage (defaults to English)
 ```
 
 ## Adding New Pages
@@ -158,13 +158,6 @@ All images in the documentation support click-to-zoom functionality powered by `
 - Hover over any image to see the zoom cursor
 - Click to enlarge the image
 - Click again or press ESC to close
-
-**Documentation:**
-
-- [Quick Start Guide](QUICK_START_IMAGE_ZOOM.md)
-- [Feature Details](IMAGE_ZOOM_FEATURE.md)
-- [Implementation Summary](IMAGE_ZOOM_IMPLEMENTATION.md)
-- [Testing Guide](TESTING_IMAGE_ZOOM.md)
 
 ## Deployment
 

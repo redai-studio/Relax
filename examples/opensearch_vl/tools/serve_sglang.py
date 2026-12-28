@@ -21,7 +21,7 @@ def get_control_port() -> int:
 
 
 if __name__ in {"__main__", "__mp_main__"}:
-    import sglang.srt.server_args as server_args
+    from sglang.srt import server_args
 
     # DP workers bind their rendezvous sockets later. bind(0) ports can be
     # claimed by outgoing connections during that gap. Patch spawned workers too.

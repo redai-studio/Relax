@@ -86,7 +86,7 @@ def _resolve_failure_worker(rank: int, rendezvous: str, output_dir: str) -> None
     try:
         actor.resolve_across_ranks(rollout_data, 5, model=actor.model)
         outcome = "returned"
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         outcome = f"{type(exc).__name__}: {exc}"
     finally:
         dist.destroy_process_group()

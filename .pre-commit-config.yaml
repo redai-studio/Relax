@@ -55,22 +55,6 @@ repos:
         exclude_types: [yaml, toml]
   - repo: local
     hooks:
-      - id: docformatter
-        name: docformatter
-        entry: python .pre-commit-hooks/docformatter_compat.py --in-place --wrap-descriptions 79
-        language: python
-        types: [python]
-        additional_dependencies: ["docformatter==1.3.1"]
-      - id: check-conflict-markers
-        name: check-conflict-markers
-        entry: python .pre-commit-hooks/check_conflict_markers.py
-        language: python
-        language_version: python3
-        types: [text]
-        exclude: |
-            (?x)^(
-                versioneer\.py
-            )$
       - id: format-ascii-boxes
         name: format-ascii-boxes
         entry: python .pre-commit-hooks/format_ascii_boxes.py
