@@ -172,7 +172,7 @@ class Advantages(Base):
         )
         ref_log_probs: list[torch.Tensor] = rollout_data.get("ref_log_probs")
         rewards: torch.Tensor = rollout_data.get("rewards")
-        values: None | list[torch.Tensor] = rollout_data.get("values")
+        values: list[torch.Tensor] | None = rollout_data.get("values")
         response_lengths: list[int] = rollout_data.get("response_lengths")
         loss_masks: list[torch.Tensor] = rollout_data.get("loss_masks")
         total_lengths: list[int] = rollout_data.get("total_lengths")
