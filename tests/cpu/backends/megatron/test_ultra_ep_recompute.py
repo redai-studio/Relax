@@ -21,14 +21,17 @@ class _ReplicaBuffer:
     num_local_master_experts = 2
 
     def __init__(self):
-        self.local_replica_fc1_weight_buffer = torch.zeros(1, 1)
-        self.local_replica_fc2_weight_buffer = torch.zeros(1, 1)
+        self.local_replica_weight_buffer = torch.zeros(1, 2)
+        self.local_replica_fc1_weight_buffer, self.local_replica_fc2_weight_buffer = (
+            self.local_replica_weight_buffer.chunk(2, dim=1)
+        )
         self.local_replica_fc1_grad_buffer = torch.zeros(1, 1)
         self.local_replica_fc2_grad_buffer = torch.zeros(1, 1)
         self.masters = {}
         self.next_slot = Counter()
         self.placements = {}
         self.plan_calls = 0
+        self.weight_sync_calls = 0
         self.pending_reduce = False
 
     def construct_local_master_ptr_pool(self, layer, weights1, weights2, grads1, grads2):
@@ -44,6 +47,7 @@ class _ReplicaBuffer:
         self.plan_calls += 1
 
     def weight_sync(self, slot, *, async_finish):
+        self.weight_sync_calls += 1
         weights, _ = self.masters[slot // 2]
         expert = self.placements[slot]
 
@@ -117,6 +121,7 @@ def _layer(expert_balance, manager, layer_number, weights):
         route = torch.stack((hidden[0] >= 0, hidden[0] < 0)).unsqueeze(0)
         probs, _ = balance.reroute(slot, route.float(), route)
         hidden, _ = balance.before_dispatch(slot, hidden, probs)
+        balance.wait_for_weights()
         output = _ReplicaLinear.apply(hidden, linears[0].weight2, linears[1].weight2)
         return balance.finish(slot, output)
 
@@ -152,8 +157,12 @@ def test_flex_shared_expert_overlap_preserves_ultra_ep_restore_backward():
     assert restores == [(7, False)]
 
 
-@pytest.mark.parametrize("bridge", [False, True], ids=["mcore", "native-vl-bridge"])
-def test_full_recompute_reuses_placements_and_restores_each_layers_replicas(monkeypatch, bridge):
+@pytest.mark.parametrize(
+    "bridge,group_size",
+    [(False, 2), (False, 3), (False, 4), (True, 1)],
+    ids=["mcore", "partial", "four", "native-vl-bridge"],
+)
+def test_full_recompute_reuses_placements_and_restores_each_layers_replicas(monkeypatch, bridge, group_size):
     ultra_ep = pytest.importorskip("megatron.core.transformer.moe.ultra_ep", exc_type=ImportError)
     from megatron.core.tensor_parallel import random as tp_random
     from megatron.core.transformer.transformer_block import TransformerBlock
@@ -166,6 +175,10 @@ def test_full_recompute_reuses_placements_and_restores_each_layers_replicas(monk
     weights = (((2, 3), (5, 7)), ((11, 13), (17, 19)))
     first, first_linears = _layer(ultra_ep.ExpertBalance, manager, 1, weights[0])
     second, second_linears = _layer(ultra_ep.ExpertBalance, manager, 2, weights[1])
+    layers = [first, second]
+    if group_size > 2:
+        # Group size three leaves a partial checkpoint after the first shared-buffer overwrite.
+        layers.extend(_layer(ultra_ep.ExpertBalance, manager, i, ((1, 1), (1, 1)))[0] for i in (3, 4))
     block = SimpleNamespace(
         config=SimpleNamespace(
             moe_enable_ultraep=True,
@@ -175,11 +188,12 @@ def test_full_recompute_reuses_placements_and_restores_each_layers_replicas(monk
             distribute_saved_activations=False,
             recompute_granularity="full",
             recompute_method="uniform",
-            recompute_num_layers=1 if bridge else 2,
+            recompute_num_layers=group_size,
+            _relax_moe_reuse=group_size > 2,
         ),
-        layers=[first, second],
+        layers=layers,
         pg_collection=SimpleNamespace(tp=None),
-        num_layers_per_pipeline_rank=2,
+        num_layers_per_pipeline_rank=len(layers),
     )
 
     if bridge:
@@ -226,7 +240,10 @@ def test_full_recompute_reuses_placements_and_restores_each_layers_replicas(monk
         torch.cat((first_output, second_output, third_output)), torch.tensor([1716.0, -33915.0, 3432.0])
     )
     torch.testing.assert_close(torch.cat([value.grad for value in inputs]), torch.tensor([858.0, 11305.0, 858.0]))
-    assert manager.plan_calls == 6
+    assert manager.plan_calls == 3 * len(layers)
+    if group_size > 2:
+        # Only original forwards transfer weights. Replay and backward reuse those snapshots.
+        assert manager.weight_sync_calls == manager.plan_calls
     expected_grads = (((2574, -6783), (1716, -4845)), ((468, -1995), (396, -1785)))
     for linears, expected_layer in zip((first_linears, second_linears), expected_grads, strict=True):
         for linear, expected in zip(linears, expected_layer, strict=True):

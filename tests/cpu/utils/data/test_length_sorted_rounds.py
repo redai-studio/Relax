@@ -8,12 +8,15 @@ from types import SimpleNamespace
 
 import pytest
 
-
-pytest.importorskip("transfer_queue.sampler")
-
 from relax.backends.fsdp_turbo.performance_config import PerformanceConfig
 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size, length_round_sampler
 from relax.utils.data.length_sorted_rounds import LengthSortedRoundSampler, assign_rounds, round_microbatches
+from relax.utils.data.packed_length_rounds import (
+    PLAN_KEY,
+    packed_assignments,
+    packed_microbatches,
+    restore_packed_plans,
+)
 
 
 @pytest.mark.parametrize("dp,rounds,width", [(128, 4, 64), (8, 4, 8), (12, 3, 3), (1, 5, 1)])
@@ -159,8 +162,6 @@ def test_general_mbs_checkpoint_rejects_changed_mbs():
 
 
 def test_cp_packing_caps_uniform_documents_at_single_document_peak():
-    from relax.utils.data.packed_length_rounds import PLAN_KEY, packed_assignments
-
     lengths = dict.fromkeys(range(8), 4095)
     _, metadata = packed_assignments(lengths, 2, 2, 1, 32768, 2, 4, greedy=True)
     headers = [row[PLAN_KEY] for row in metadata.values() if "groups" in row[PLAN_KEY]]
@@ -171,8 +172,6 @@ def test_cp_packing_caps_uniform_documents_at_single_document_peak():
 
 
 def test_greedy_packing_keeps_membership_when_round_sort_changes():
-    from relax.utils.data.packed_length_rounds import packed_assignments, packed_microbatches, restore_packed_plans
-
     lengths = dict(enumerate([10, 9, 8, 6, 4, 4, 4, 1]))
     memberships = []
     for sort_rounds in (True, False):

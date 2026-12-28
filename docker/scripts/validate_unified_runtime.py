@@ -3,8 +3,8 @@
 build."""
 
 import ast
-import importlib.metadata as metadata
 import importlib.util
+from importlib import metadata
 from pathlib import Path
 
 

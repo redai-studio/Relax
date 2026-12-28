@@ -18,7 +18,6 @@ def mtp_tracker_parameters(save_loss: Callable | None) -> frozenset[str]:
 
 def mtp_metric_scales(args: Namespace, num_microbatches: int, *, tracker_helper: type) -> tuple[float, float | None]:
     """Return objective and raw CE scales for each reduced depth."""
-
     # Untagged legacy trackers can already hold weighted values. Only the
     # native and chunked writers that actually emitted raw CE opt into scaling.
     if tracker_helper.tracker.pop("_relax_mtp_unscaled_ce", False):

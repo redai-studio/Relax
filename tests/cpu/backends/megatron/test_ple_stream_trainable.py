@@ -14,10 +14,17 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import megatron.core.transformer.per_layer_embedding as native
 import pytest
 import torch
+from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.transformer_block import Qwen3VLTransformerBlock
+from megatron.core.ssm import mamba_context_parallel as cp
+from megatron.core.tensor_parallel import mappings
+from megatron.core.tensor_parallel import random as tp_random
 from torch import nn
 from torch.utils.checkpoint import checkpoint
+
+from relax.models.qwen3_8.ops import ple_stream as streamed
 
 
 TRAINABLE = {
@@ -32,13 +39,6 @@ TRAINABLE = {
 
 @pytest.fixture
 def setup(monkeypatch):
-    native = pytest.importorskip("megatron.core.transformer.per_layer_embedding")
-    from megatron.core.ssm import mamba_context_parallel as cp
-    from megatron.core.tensor_parallel import mappings
-    from megatron.core.tensor_parallel import random as tp_random
-
-    from relax.models.qwen3_8.ops import ple_stream as streamed
-
     state = SimpleNamespace(cp_size=1, cp_rank=0, tp_rank=0, tp_size=1)
     monkeypatch.setattr(native.parallel_state, "get_context_parallel_world_size", lambda: state.cp_size)
     monkeypatch.setattr(streamed.parallel_state, "get_context_parallel_world_size", lambda: state.cp_size)
@@ -200,8 +200,6 @@ def test_ngram_table_must_remain_frozen(setup, monkeypatch):
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_actual_bridge_checkpoint_restores_two_microbatch_states(setup, monkeypatch, dtype):
-    from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.transformer_block import Qwen3VLTransformerBlock
-
     native, streamed, state, _cp, _random = setup
     torch.manual_seed(919)
     # Cross the convolution channel-block boundary while retaining two packed batches.

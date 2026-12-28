@@ -5,10 +5,12 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from conftest import HAS_DEPS, make_engine_group, make_mock_args, make_mock_engine, mock_ray_get
+import requests
+import sglang_router
+from conftest import make_engine_group, make_mock_args, make_mock_engine, make_rollout_server, mock_ray_get
+from sglang_router.launch_router import RouterArgs
 
-
-pytestmark = pytest.mark.skipif(not HAS_DEPS, reason="Missing ray/sglang dependencies")
+from relax.distributed.ray import rollout
 
 
 def _specs():
@@ -35,8 +37,6 @@ class _Clock:
 
 @pytest.fixture
 def rollout_module(monkeypatch):
-    from relax.distributed.ray import rollout
-
     monkeypatch.setattr(rollout, "_LAUNCHED_ROUTER_PROCESSES", [])
     monkeypatch.setattr(rollout, "time", _Clock())
     return rollout
@@ -63,8 +63,6 @@ def test_static_pd_specs_reject_invalid_topology(rollout_module, invalid):
 
 @pytest.mark.parametrize("invalid", ["duplicate", "extra", "role", "id", "bootstrap"])
 def test_static_pd_registry_rejects_ambiguous_workers(monkeypatch, rollout_module, invalid):
-    import requests
-
     workers = _registry()
     if invalid == "duplicate":
         workers.append(dict(workers[0]))
@@ -92,8 +90,6 @@ def test_static_pd_registry_rejects_ambiguous_workers(monkeypatch, rollout_modul
 
 @pytest.mark.parametrize("unready", ["missing", "unhealthy"])
 def test_static_pd_registry_waits_for_every_healthy_worker(monkeypatch, rollout_module, unready):
-    import requests
-
     workers = _registry()
     pending = workers[:-1] if unready == "missing" else [{**w, "is_healthy": False} for w in workers]
     responses = [pending, workers]
@@ -110,8 +106,6 @@ def test_static_pd_registry_waits_for_every_healthy_worker(monkeypatch, rollout_
 
 
 def test_static_pd_registry_times_out_without_publication(monkeypatch, rollout_module):
-    import requests
-
     monkeypatch.setattr(
         requests,
         "get",
@@ -137,8 +131,6 @@ def _router_args(**changes):
 
 
 def test_r3_router_start_rechecks_worker_build_for_new_model(monkeypatch, rollout_module, tmp_path):
-    import sglang_router
-
     # Driver validation cannot establish what is installed on this Ray worker.
     # A later model still launches locally although args now holds model 0's IP.
     monkeypatch.setattr(sglang_router, "__file__", str(tmp_path / "__init__.py"))
@@ -152,8 +144,6 @@ def test_r3_router_start_rechecks_worker_build_for_new_model(monkeypatch, rollou
 
 
 def test_managed_pd_defers_endpoint_until_owner_starts_router(monkeypatch, rollout_module):
-    from sglang_router.launch_router import RouterArgs
-
     args = _router_args()
     monkeypatch.setattr(rollout_module, "get_host_info", lambda: ("host", "192.0.2.1"))
     monkeypatch.setattr(rollout_module, "Envs", SimpleNamespace(SLIME_HOST_IP=None))
@@ -432,8 +422,6 @@ def test_engine_shutdown_uses_one_deadline_for_all_pd_workers(monkeypatch, rollo
 
 @pytest.mark.parametrize("removed", [False, True])
 def test_pd_recovery_confirms_old_worker_removal_before_recreation(monkeypatch, rollout_module, removed):
-    from conftest import make_rollout_server
-
     group = make_engine_group(engines=[None], worker_type="prefill")
     group.require_router_registration = True
     group.pg = (object(), [0], [0])
@@ -475,8 +463,6 @@ def test_pd_recovery_confirms_old_worker_removal_before_recreation(monkeypatch, 
 
 @pytest.mark.parametrize("nodes_per_engine", [1, 2])
 def test_pd_recovery_rolls_back_failed_replacements_and_retries(monkeypatch, rollout_module, nodes_per_engine):
-    from conftest import make_rollout_server
-
     args = make_mock_args(num_gpus_per_node=1)
     surviving = [make_mock_engine() for _ in range(nodes_per_engine)]
     group = make_engine_group(
@@ -579,8 +565,6 @@ def test_owner_signals_all_monitors_before_bounded_join(monkeypatch, rollout_mod
 
 
 def test_router_process_failure_reports_endpoint_and_exitcode(monkeypatch, rollout_module):
-    from sglang_router.launch_router import RouterArgs
-
     monkeypatch.setattr(rollout_module, "get_host_info", lambda: ("host", "127.0.0.1"))
     monkeypatch.setattr(rollout_module, "Envs", SimpleNamespace(SLIME_HOST_IP=None))
     monkeypatch.setattr(rollout_module, "find_available_port", lambda port: port)

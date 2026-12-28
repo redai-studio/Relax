@@ -6,7 +6,8 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from typing import Any, Callable, Deque, Optional, Tuple, cast
+from collections.abc import Callable
+from typing import Any, cast
 
 from relax.agentic.pipeline import GroupInput
 from relax.agentic.pipeline.runtime import RuntimeDomain, RuntimeGroupStream
@@ -36,12 +37,12 @@ class PrepareDomain:
             else None
         )
         self._next_group_sequence = 0
-        self._prepare_fetch_task: Optional[asyncio.Task[None]] = None
-        self._pending_group_inputs: Deque[GroupInput] = deque()
+        self._prepare_fetch_task: asyncio.Task[None] | None = None
+        self._pending_group_inputs: deque[GroupInput] = deque()
         self._warming_prepare_tasks: dict[
-            asyncio.Task[Optional[_PreparedGroup]], Tuple[GroupInput, asyncio.Future[bool]]
+            asyncio.Task[_PreparedGroup | None], tuple[GroupInput, asyncio.Future[bool]]
         ] = {}
-        self._ready_prepare_tasks: Deque[asyncio.Task[_PreparedGroup]] = deque()
+        self._ready_prepare_tasks: deque[asyncio.Task[_PreparedGroup]] = deque()
         self._progress_callback: Callable[[], None] = lambda: None
 
     @property
@@ -86,7 +87,7 @@ class PrepareDomain:
                 self._ready_prepare_tasks.remove(task)
                 raise error
 
-    def take_ready(self, limit: int) -> Tuple[_PreparedGroup, ...]:
+    def take_ready(self, limit: int) -> tuple[_PreparedGroup, ...]:
         count = min(max(limit, 0), len(self._ready_prepare_tasks))
         return tuple(self._ready_prepare_tasks.popleft().result() for _ in range(count))
 
@@ -171,10 +172,10 @@ class PrepareDomain:
             return stream, None, ()
         teacher_id = group_input.samples[0].metadata["teacher_id"]
         response_keys = tuple(sample.response_key for sample in group_input.samples)
-        return stream, teacher_id, cast(tuple[int | str, ...], response_keys)
+        return stream, teacher_id, cast("tuple[int | str, ...]", response_keys)
 
-    def _on_prepare_finished(self, task: asyncio.Task[Optional[_PreparedGroup]]) -> None:
+    def _on_prepare_finished(self, task: asyncio.Task[_PreparedGroup | None]) -> None:
         self._warming_prepare_tasks.pop(task)
         if not task.cancelled() and (task.exception() is not None or task.result() is not None):
-            self._ready_prepare_tasks.append(cast(asyncio.Task[_PreparedGroup], task))
+            self._ready_prepare_tasks.append(cast("asyncio.Task[_PreparedGroup]", task))
         self._progress_callback()

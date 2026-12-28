@@ -218,4 +218,4 @@ docs/
 - [Markdown 指南](https://vitepress.dev/guide/markdown)
 - [主题配置](https://vitepress.dev/reference/default-theme-config)
 - [部署指南](https://vitepress.dev/guide/deploy)
-- [完整文档指南](./DOCS_GUIDE.md)
+- [完整文档指南](./README.md)

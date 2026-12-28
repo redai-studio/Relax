@@ -2,7 +2,7 @@
 
 import json
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any
 
 import torch
 from PIL import Image
@@ -16,7 +16,7 @@ from relax.utils.types import Sample
 logger = get_logger(__name__)
 
 
-def _decode_tokens_to_chars(tokens: List[int], tokenizer) -> List[str]:
+def _decode_tokens_to_chars(tokens: list[int], tokenizer) -> list[str]:
     """Decode each token to its corresponding string representation."""
     if tokenizer is None or not tokens:
         return []
@@ -41,7 +41,7 @@ def _tensor_to_list(tensor_or_list):
     return tensor_or_list
 
 
-def _reorganize_train_data_by_sample(rollout_data: Dict[str, Any], tokenizer=None) -> List[Dict[str, Any]]:
+def _reorganize_train_data_by_sample(rollout_data: dict[str, Any], tokenizer=None) -> list[dict[str, Any]]:
     """Reorganize train data from field-oriented to sample-oriented format.
 
     Args:

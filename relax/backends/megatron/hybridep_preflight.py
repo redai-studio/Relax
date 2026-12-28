@@ -6,10 +6,10 @@ from relax.utils.memory_saver import unmanaged_tms_allocations
 
 def validate_hybridep_worker_group() -> None:
     import importlib
-    import importlib.metadata as metadata
     import json
     import os
     import socket
+    from importlib import metadata
     from pathlib import Path
 
     import torch.distributed as dist

@@ -19,7 +19,7 @@ UNSUPPORTED_WARNING = (
 )
 
 
-def _text_forward_flops(config: Any, lengths: Sequence[int], head_rows: int | float) -> float:
+def _text_forward_flops(config: Any, lengths: Sequence[int], head_rows: float) -> float:
     layers = config.num_hidden_layers
     pattern = config.hybrid_layer_pattern
     moe = config.moe_layer_freq

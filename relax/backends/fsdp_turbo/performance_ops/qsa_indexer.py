@@ -4,11 +4,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from itertools import accumulate
+from typing import TYPE_CHECKING
 
 import torch
 from cann_ops_transformer.ops import lightning_indexer, lightning_indexer_metadata
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 IS_NPU_AVAILABLE = hasattr(torch, "npu")
@@ -55,6 +59,7 @@ def apply_rotary_pos_emb(q, k=None, cos=None, sin=None, unsqueeze_dim=2):
             k have the shape [batch_size, heads, seq_len, head_dim], then setting unsqueeze_dim=1 makes
             cos[position_ids] and sin[position_ids] broadcastable to the shapes of q and k. Similarly, if q and k have
             the shape [batch_size, seq_len, heads, head_dim], then set unsqueeze_dim=2.
+
     Returns:
         `tuple(torch.Tensor)` comprising of the query and key tensors rotated using the Rotary Position Embedding.
     """

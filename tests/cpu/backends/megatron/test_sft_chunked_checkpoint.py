@@ -8,11 +8,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-
-try:
-    from relax.backends.megatron import loss as loss_module
-except (ImportError, AttributeError) as exc:
-    pytest.skip(f"Requires the pinned Megatron runtime: {exc}", allow_module_level=True)
+from relax.backends.megatron import loss as loss_module
 
 
 class _MainGradLinear(torch.autograd.Function):
@@ -109,7 +105,10 @@ def test_sft_fused_ce_keeps_response_rows_temperature_without_duplicate_recomput
 @pytest.mark.parametrize("chunk_size", [1, 7, 32])
 @pytest.mark.parametrize("temperature", [0.7, 1.0])
 @pytest.mark.parametrize("frozen_hidden", [False, True])
-def test_sft_chunk_checkpoint_loss_and_gradients(monkeypatch, chunk_size, temperature, frozen_hidden, recompute):
+@pytest.mark.parametrize("packed", [False, True])
+def test_sft_chunk_checkpoint_loss_and_gradients(
+    monkeypatch, chunk_size, temperature, frozen_hidden, recompute, packed
+):
     torch.manual_seed(36)
     hidden = torch.randn(17, 9, requires_grad=not frozen_hidden)
     weight = torch.randn(31, 9, requires_grad=True)
@@ -117,6 +116,8 @@ def test_sft_chunk_checkpoint_loss_and_gradients(monkeypatch, chunk_size, temper
     mask = (torch.arange(17) % 3 != 0).float()
     args = _setup(monkeypatch, labels, chunk_size, temperature)
     args.recompute_loss_function = recompute
+    args.loss_type = "sft"
+    args.pack_sft_head = packed
     labels_per_sample = list(labels.split([7, 10]))
     monkeypatch.setattr(
         loss_module,

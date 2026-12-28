@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from argparse import Namespace
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
@@ -14,6 +13,8 @@ from relax.utils.timer import Timer
 
 
 if TYPE_CHECKING:
+    from argparse import Namespace
+
     from relax.utils.training.flops_counter import FlopsCounter
 
 
@@ -68,6 +69,7 @@ def log_perf_data_raw(
                 # Freeze regexes match one backend's parameter names; the
                 # estimator audits them against that backend's spellings only.
                 train_backend=getattr(args, "train_backend", None),
+                megatron_to_hf_mode=getattr(args, "megatron_to_hf_mode", None),
                 freeze_vision_model=args.freeze_vision_model,
                 freeze_vision_projection=args.freeze_vision_projection,
                 freeze_language_model=args.freeze_language_model,
@@ -101,7 +103,7 @@ def log_perf_data_raw(
                 estimate_kwargs.update(dict(resolved_mtp_state))
             estimate_kwargs.update(head_projection_tokens or {})
             estimated_tflops, peak_tflops = flops_counter.estimate(**estimate_kwargs)
-        except Exception as e:  # noqa: BLE001 - perf metrics are advisory
+        except Exception as e:  # perf metrics are advisory
             logger.warning(
                 f"perf {rollout_id}: FLOPS/MFU estimation failed ({type(e).__name__}: {e}); skipping tflops/mfu"
             )
@@ -145,6 +147,11 @@ def log_perf_data_raw(
         total_time = log_dict["perf/train_wait_time"] + log_dict["perf/train_time"]
         if total_time > 0:
             log_dict["perf/step_time"] = total_time
+            if "perf/mfu/actor_train" in log_dict:
+                # Same useful training work, amortized over the entire step including data waits.
+                log_dict["perf/mfu/step"] = (
+                    log_dict["perf/mfu/actor_train"] * log_dict["perf/actor_train_time"] / total_time
+                )
             log_dict["perf/wait_time_ratio"] = log_dict["perf/train_wait_time"] / total_time
             if timer_instance.seq_lens:
                 log_dict["perf/step_token_per_s"] = sum(timer_instance.seq_lens) / total_time

@@ -8,9 +8,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
-
-
-pytest.importorskip("megatron.core.transformer.ple_input_halo_cp", exc_type=ImportError)
+from megatron.core import mpu
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.ple_input_halo_cp import (
     _prepared_lengths,
@@ -19,7 +17,7 @@ from megatron.core.transformer.ple_input_halo_cp import (
     prepare_input_halo_cp,
 )
 
-from relax.backends.megatron.qsa_layout_metadata import bind_physical_layout
+from relax.backends.megatron.qsa_layout_metadata import bind_physical_layout, valid_physical_layout
 
 
 @pytest.mark.parametrize(
@@ -129,10 +127,7 @@ class InputHaloMetadata(unittest.TestCase):
 @pytest.mark.parametrize("vl", [False, True])
 @pytest.mark.parametrize("enabled", ["0", "1"])
 def test_batch_producer_binds_ple_layout_without_qsa_flag(monkeypatch, vl, enabled):
-    from megatron.core import mpu
-
     from relax.backends.megatron import data
-    from relax.backends.megatron.qsa_layout_metadata import valid_physical_layout
 
     args = SimpleNamespace(
         qwen38_sft_mok_packing=False,
@@ -203,8 +198,6 @@ def test_gpt_rejects_dynamic_cp_before_native_prepare(monkeypatch, attribute, va
 
 @pytest.mark.parametrize("vl", [False, True])
 def test_allgather_cp_rejected_before_layout_is_used(monkeypatch, vl):
-    from megatron.core import mpu
-
     from relax.backends.megatron import data
 
     monkeypatch.setattr(data, "get_args", lambda: SimpleNamespace(dynamic_context_parallel=False))
@@ -236,12 +229,14 @@ def test_changed_prepared_inputs_rejected_before_communication(change):
         layer._ngram_ids = torch.zeros(1, 400, 1, dtype=torch.long)
     else:
         hidden = torch.zeros(51, 1, 8)
-    with patch(
-        "megatron.core.parallel_state.get_context_parallel_group",
-        return_value=SimpleNamespace(rank=lambda: 0, size=lambda: 8),
+    with (
+        patch(
+            "megatron.core.parallel_state.get_context_parallel_group",
+            return_value=SimpleNamespace(rank=lambda: 0, size=lambda: 8),
+        ),
+        pytest.raises(RuntimeError, match="metadata|physical layout"),
     ):
-        with pytest.raises(RuntimeError, match="metadata|physical layout"):
-            forward_input_halo(layer, hidden)
+        forward_input_halo(layer, hidden)
 
 
 @pytest.mark.parametrize("case", ["sbhd", "empty_document", "native_prepare_missing"])

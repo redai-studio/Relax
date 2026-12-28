@@ -7,17 +7,16 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 import torch.distributed as dist
+from megatron.core import mpu, tensor_parallel
+from megatron.training import global_vars
+from megatron.training import initialize as native
+from megatron.training.arguments import parse_args, validate_args
+
+from relax.backends.megatron import initialize
 
 
 @pytest.mark.parametrize(("decoder_overlap", "token_rows"), [(False, 48), (True, 96)], ids=["text", "multimodal"])
 def test_init_tp_overlap_sizes_user_buffers_from_training_input(monkeypatch, tmp_path, decoder_overlap, token_rows):
-    native = pytest.importorskip("megatron.training.initialize")
-    from megatron.core import mpu, tensor_parallel
-    from megatron.training import global_vars
-    from megatron.training.arguments import parse_args, validate_args
-
-    from relax.backends.megatron import initialize
-
     overlap_config = tmp_path / "overlap.yaml"
     overlap_config.write_text("qkv_dgrad:\n  method: bulk\n")
     cli = (

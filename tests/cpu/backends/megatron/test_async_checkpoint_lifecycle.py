@@ -20,32 +20,40 @@ import torch.multiprocessing as mp
 from relax.backends.megatron import async_checkpoint as checkpoint
 
 
-def _pool_rank(rank, rendezvous, invalid):
-    os.environ["RELAX_CHECKPOINT_PINNED_POOL_GIB"] = "bad" if invalid and rank else str(rank)
-    os.environ["RELAX_CHECKPOINT_PINNED_WARM_GIB"] = "0"
-    os.environ["RELAX_CHECKPOINT_PINNED_PACK"] = "1"
+def _pool_rank(rank, rendezvous):
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=15))
     try:
-        if invalid:
-            with pytest.raises(ValueError):
-                checkpoint._create_pinned_pool(dist.group.WORLD)
-        else:
-            pool = checkpoint._create_pinned_pool(dist.group.WORLD)
-            if rank == 0:
-                assert pool is None
-            else:
-                # A lazy pool accepts a lease without reserving pinned memory.
-                pool.acquire()
-                pool.release()
-        # Detect a rank returning before its peer's configuration collective.
-        dist.barrier(group=dist.group.WORLD)
+        for invalid in (False, True):
+            os.environ["RELAX_CHECKPOINT_PINNED_POOL_GIB"] = "bad" if invalid and rank else str(rank)
+            os.environ["RELAX_CHECKPOINT_PINNED_WARM_GIB"] = "0"
+            os.environ["RELAX_CHECKPOINT_PINNED_PACK"] = "1"
+            group = dist.new_group(ranks=[0, 1], backend="gloo", timeout=timedelta(seconds=15))
+            barrier_completed = False
+            try:
+                if invalid:
+                    with pytest.raises(ValueError):
+                        checkpoint._create_pinned_pool(group)
+                else:
+                    pool = checkpoint._create_pinned_pool(group)
+                    if rank == 0:
+                        assert pool is None
+                    else:
+                        # A lazy pool accepts a lease without reserving pinned memory.
+                        pool.acquire()
+                        pool.release()
+                        del pool
+                # Detect a rank returning before its peer's configuration collective.
+                dist.barrier(group=group)
+                barrier_completed = True
+            finally:
+                if barrier_completed:
+                    dist.destroy_process_group(group)
     finally:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("invalid", [False, True], ids=["different-budgets", "invalid-peer"])
-def test_checkpoint_pool_initialization_keeps_ranks_in_sync(tmp_path, invalid):
-    mp.spawn(_pool_rank, args=(f"file://{tmp_path / 'rendezvous'}", invalid), nprocs=2, join=True)
+def test_checkpoint_pool_initialization_keeps_ranks_in_sync(tmp_path):
+    mp.spawn(_pool_rank, args=(f"file://{tmp_path / 'rendezvous'}",), nprocs=2, join=True)
 
 
 def _modelopt_rank(rank, rendezvous):
@@ -150,13 +158,15 @@ def _handoff_rank(rank, directory):
             plan = replace(planner.create_local_plan(), storage_data=_StoragePrefix(f"__{rank}_"))
             for _ in range(2):
                 writer = writer_class(directory, thread_count=1)
-                with pytest.raises((OSError, RuntimeError), match="before writer submission"):
-                    with checkpoint.checkpoint_source(SimpleNamespace()):
-                        writer.prepare_write_data(plan, planner)
-                        if rank == 0:
-                            raise OSError("injected failure before writer submission")
-                        fn, preload, args = writer.get_save_function_and_args()
-                        queue.schedule_async_request(AsyncRequest(fn, tuple(args), [], preload_fn=preload))
+                with (
+                    pytest.raises((OSError, RuntimeError), match="before writer submission"),
+                    checkpoint.checkpoint_source(SimpleNamespace()),
+                ):
+                    writer.prepare_write_data(plan, planner)
+                    if rank == 0:
+                        raise OSError("injected failure before writer submission")
+                    fn, preload, args = writer.get_save_function_and_args()
+                    queue.schedule_async_request(AsyncRequest(fn, tuple(args), [], preload_fn=preload))
                 assert queue.get_num_unfinalized_calls() == 0
                 dist.barrier(group=dist.group.WORLD)
     finally:
@@ -283,28 +293,26 @@ def test_checkpoint_save_failure_does_not_cancel_a_submitted_writer():
     try:
         # The save scope rolls back a prepared snapshot if scheduling has not
         # started; after submission, only the writer may release its storage.
-        with pytest.raises(RuntimeError, match="save failed"):
-            with checkpoint.checkpoint_source(optimizer):
-                pool.acquire()
-                snapshot = checkpoint._SnapshotWrite(write, pool, None, buckets, results)
-                checkpoint._checkpoint_source.get().snapshots.append(snapshot)
-                raise error
+        with pytest.raises(RuntimeError, match="save failed"), checkpoint.checkpoint_source(optimizer):
+            pool.acquire()
+            snapshot = checkpoint._SnapshotWrite(write, pool, None, buckets, results)
+            checkpoint._checkpoint_source.get().snapshots.append(snapshot)
+            raise error
         assert results.get_nowait() is error
         pool.acquire()
         snapshot = checkpoint._SnapshotWrite(write, pool, None, buckets, results)
-        with pytest.raises(RuntimeError, match="save failed"):
-            with checkpoint.checkpoint_source(optimizer):
-                checkpoint._checkpoint_source.get().snapshots.append(snapshot)
-                caller.schedule_async_call(
-                    SimpleNamespace(
-                        preload_fn=None,
-                        async_fn=snapshot,
-                        async_fn_args=([], buckets, results),
-                        async_fn_kwargs={},
-                    )
+        with pytest.raises(RuntimeError, match="save failed"), checkpoint.checkpoint_source(optimizer):
+            checkpoint._checkpoint_source.get().snapshots.append(snapshot)
+            caller.schedule_async_call(
+                SimpleNamespace(
+                    preload_fn=None,
+                    async_fn=snapshot,
+                    async_fn_args=([], buckets, results),
+                    async_fn_kwargs={},
                 )
-                assert entered.wait(10)
-                raise error
+            )
+            assert entered.wait(10)
+            raise error
         with pytest.raises(RuntimeError, match="still owns"):
             pool.acquire()
         assert results.empty()

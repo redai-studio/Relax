@@ -106,7 +106,7 @@ def trace_model_train(*, step_arg: str, model_arg: str, get_args: Callable[[], A
                     if train_results is not None:
                         _record_train_results(span, train_results)
 
-        return cast(_F, call)
+        return cast("_F", call)
 
     return decorate
 

@@ -11,16 +11,15 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from megatron.bridge.peft.utils import mark_expert_parallel_replicated
+from megatron.core.optimizer.optimizer import MegatronOptimizer, copy_optimizer_param_metadata
+from megatron.core.transformer.transformer_config import TransformerConfig
+
+from relax.backends.megatron import model as training
+from relax.utils.training.lora_grad_sync import exclude_replicated_expert_adapter_grads_from_norm
 
 
 def _expert_adapter_worker(rank: int, rendezvous: str) -> None:
-    from megatron.bridge.peft.utils import mark_expert_parallel_replicated
-    from megatron.core.optimizer.optimizer import MegatronOptimizer, copy_optimizer_param_metadata
-    from megatron.core.transformer.transformer_config import TransformerConfig
-
-    from relax.backends.megatron import model as training
-    from relax.utils.training.lora_grad_sync import exclude_replicated_expert_adapter_grads_from_norm
-
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     try:
@@ -139,7 +138,6 @@ def _expert_adapter_worker(rank: int, rendezvous: str) -> None:
 
 
 def test_train_finalizer_sums_fused_expert_gradients_once_per_step(tmp_path, monkeypatch):
-    pytest.importorskip("megatron.bridge.peft.utils", exc_type=ImportError)
     if not dist.is_gloo_available():
         pytest.skip("CPU expert-gradient regression requires Gloo")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")

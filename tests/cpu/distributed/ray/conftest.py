@@ -10,36 +10,17 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import ray
+
+from relax.distributed.ray.rollout import (
+    EngineGroup,
+    RolloutServer,
+    _get_engine_actor_states,
+)
 
 
 # Make this directory importable so test files can do ``from conftest import X``
 sys.path.insert(0, os.path.dirname(__file__))
-
-
-# ---------------------------------------------------------------------------
-# Conditional import -- tests are skipped when dependencies are missing.
-# ---------------------------------------------------------------------------
-try:
-    import ray
-
-    from relax.distributed.ray.rollout import (
-        EngineGroup,
-        RolloutServer,
-        _get_engine_actor_states,
-    )
-
-    # Extract the original Python class from the Ray actor wrapper so we can
-    # create lightweight instances without calling the heavy __init__.
-    from relax.distributed.ray.rollout import RolloutManager as _RayRM
-
-    # Ray's ActorClass stores the original Python class at
-    # __ray_metadata__.modified_class (Ray 2.x).
-    _meta = getattr(_RayRM, "__ray_metadata__", None)
-    _OriginalRM = getattr(_meta, "modified_class", None) or _RayRM
-    HAS_DEPS = True
-except ImportError:
-    HAS_DEPS = False
-    _OriginalRM = None
 
 
 # ---------------------------------------------------------------------------
@@ -246,12 +227,17 @@ def create_test_manager(args=None, servers=None):
     Bypasses ``__init__`` entirely and sets up the minimal state needed by the
     scaling methods.
     """
-    if _OriginalRM is None:
-        pytest.skip("Cannot create test manager: dependencies missing")
+    from relax.distributed.ray.rollout import RolloutManager
+
+    # Ray's ActorClass stores the original Python class at
+    # __ray_metadata__.modified_class (Ray 2.x). Keep this import outside the
+    # module-level try/except so runtime import errors propagate directly.
+    meta = getattr(RolloutManager, "__ray_metadata__", None)
+    manager_cls = getattr(meta, "modified_class", None) or RolloutManager
     if args is None:
         args = make_mock_args()
 
-    manager = object.__new__(_OriginalRM)
+    manager = object.__new__(manager_cls)
     manager._weight_sync_port_cursor = None
     manager._weight_sync_port_allocation_lock = asyncio.Lock()
     manager._scale_weight_sync_precheck_port_allocation_lock = asyncio.Lock()

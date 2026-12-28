@@ -11,7 +11,7 @@ import pytest
 # imports `megatron.core` at module level. Skip when megatron is unavailable.
 pytest.importorskip("megatron.core")
 
-from relax.core.registry import ALGOS, ROLES, process_role  # noqa: E402
+from relax.core.registry import ALGOS, ROLES, process_role
 
 
 def _cfg(**kwargs):

@@ -213,9 +213,8 @@ def test_consumer_commit_status_distinguishes_retained_ids_without_writing():
     assert store.status()["latest_sequence"] == 1
     store.append(event(store.run_id))
     assert store.commit_status(draft) == "absent"
-    with store._lock:
-        with pytest.raises(TimeoutError, match="^BUSY$"):
-            store.commit_status(draft)
+    with store._lock, pytest.raises(TimeoutError, match="^BUSY$"):
+        store.commit_status(draft)
     store.invalidate()
     with pytest.raises(RuntimeError, match="^UNAVAILABLE$"):
         store.commit_status(draft)
@@ -367,9 +366,8 @@ def test_clock_is_display_only_and_invalid_clock_does_not_evict(monkeypatch):
 def test_query_lock_timeout_and_corruption_do_not_return_a_false_empty_page():
     store = FaultEventStore(new_id())
     store.append(event(store.run_id))
-    with store._lock:
-        with pytest.raises(TimeoutError, match="^BUSY$"):
-            store.query()
+    with store._lock, pytest.raises(TimeoutError, match="^BUSY$"):
+        store.query()
     store._ids.clear()
     with pytest.raises(RuntimeError, match="^UNAVAILABLE$"):
         store.query()

@@ -29,7 +29,7 @@ def compute_sft_eval_step(
     unconcat_tokens,
     total_lengths,
     response_lengths,
-    with_entropy: bool = False,  # noqa: ARG001 — signature parity with get_log_probs_and_entropy
+    with_entropy: bool = False,  # signature parity with get_log_probs_and_entropy
     max_seq_lens=None,
     padded_total_lengths=None,
     pre_shifted_labels=None,

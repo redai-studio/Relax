@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Numerical regression using the shipped native QSA/PLE source on CPU.
+"""Numerical regression using the installed QSA/PLE modules on CPU.
 
 Only construction, Megatron QKV plumbing and RoPE are small CPU stand-ins.
 Selection, sparse-mask attention, n-gram hashing, PLE gating and convolution
@@ -10,16 +10,9 @@ validation.
 
 from __future__ import annotations
 
-import ast
-import math
-import os
-import sys
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
-from pathlib import Path
 from types import SimpleNamespace
 
-import megatron.core
 import pytest
 import torch
 import torch.nn.functional as F
@@ -30,11 +23,6 @@ from examples.chunkflow.runtime import RECOMPUTE_ATTR, RUNTIME_ATTR, UNIT_ATTR, 
 from examples.chunkflow.scheduler import Chunk, Segment, build_chunks
 from examples.chunkflow.test.cpu.test_integration import restore_rope_patch as restore_rope_patch
 from examples.chunkflow.units import Unit, build_micro_batches, completed_groups, gen_unit_ops
-
-
-MCORE = Path(megatron.core.__file__).parent
-QSA_MODULE = "megatron.core.transformer.experimental_attention_variant.qsa"
-PLE_MODULE = "megatron.core.transformer.per_layer_embedding"
 
 
 class Packed(SimpleNamespace):
@@ -58,13 +46,8 @@ def rotate(x, frequencies, config, cu_seqlens=None, **kwargs):
         positions = torch.cat([torch.arange(b - a) for a, b in zip(cu_seqlens[:-1], cu_seqlens[1:])])
         frequencies = frequencies[positions]
     f = frequencies.reshape(x.shape[0], 1, -1)
-    return x * f.cos() + rotate_half(x, False) * f.sin()
-
-
-def rotate_half(x, interleaved):
-    assert not interleaved
     a, b = x.chunk(2, dim=-1)
-    return torch.cat((-b, a), dim=-1)
+    return x * f.cos() + torch.cat((-b, a), dim=-1) * f.sin()
 
 
 class Projection(torch.nn.Linear):
@@ -72,91 +55,30 @@ class Projection(torch.nn.Linear):
         return super().forward(x), None
 
 
-class TinySelfAttention(torch.nn.Module):
-    def forward(self, hidden_states, attention_mask, *, rotary_pos_emb, packed_seq_params, **kwargs):
-        q, k, v = self.projection(hidden_states).squeeze(1).split([8, 4, 4], dim=-1)
-        q, k = (
-            rotate(x.reshape(-1, heads, 4), rotary_pos_emb, self.config, cu_seqlens=packed_seq_params.cu_seqlens_q)
-            for x, heads in ((q, 2), (k, 1))
-        )
-        out = self.core_attention(q, k, v.reshape(-1, 1, 4), attention_mask, packed_seq_params=packed_seq_params)
-        return self.output(out).unsqueeze(1), self.bias
-
-
-def native_source(relative):
-    path = MCORE / relative.removeprefix("megatron/core/")
-    return ast.parse(path.read_text())
-
-
-def load_native():
-    namespace = dict(
-        torch=torch,
-        Tensor=torch.Tensor,
-        nn=torch.nn,
-        F=F,
-        math=math,
-        os=os,
-        dataclass=dataclass,
-        replace=replace,
-        nullcontext=nullcontext,
-        __name__=__name__,
-        SelfAttention=TinySelfAttention,
-        MegatronModule=torch.nn.Module,
-        get_pg_size=lambda group: 1,
-        _rotate_half=rotate_half,
-        apply_rotary_pos_emb=rotate,
-        parallel_state=SimpleNamespace(get_context_parallel_world_size=lambda: 1),
+def _cpu_attention_forward(self, hidden_states, attention_mask, *, rotary_pos_emb, packed_seq_params, **kwargs):
+    q, k, v = self.projection(hidden_states).squeeze(1).split([8, 4, 4], dim=-1)
+    q, k = (
+        rotate(x.reshape(-1, heads, 4), rotary_pos_emb, self.config, cu_seqlens=packed_seq_params.cu_seqlens_q)
+        for x, heads in ((q, 2), (k, 1))
     )
-    nodes = []
-    classes = {
-        "QSASelection",
-        "QSAIndexer",
-        "QSACoreAttention",
-        "QwenSparseSelfAttention",
-        "NGramEmbedding",
-        "PerLayerEmbedding",
-    }
-    functions = {
-        "_sequence_layout",
-        "_relax_native_sequence_layout",
-        "build_qsa_dense_mask",
-        "ngram_segment_positions",
-        "shift_tokens_in_segment",
-        "gated_residual_group_rmsnorm",
-    }
-    for relative in (
-        QSA_MODULE.replace(".", "/") + ".py",
-        PLE_MODULE.replace(".", "/") + ".py",
-        "megatron/core/transformer/hyper_connection.py",
-    ):
-        for node in native_source(relative).body:
-            if isinstance(node, ast.ClassDef) and node.name in classes:
-                node.body = [n for n in node.body if not isinstance(n, ast.FunctionDef) or n.name != "__init__"]
-                nodes.append(node)
-            elif isinstance(node, ast.FunctionDef) and node.name in functions:
-                nodes.append(node)
-            elif isinstance(node, ast.Assign) and any(
-                isinstance(t, ast.Name) and t.id == "_QSA_SELECT_TILE_BYTES" for t in node.targets
-            ):
-                nodes.append(node)
-    future = ast.parse("from __future__ import annotations").body
-    exec(compile(ast.Module(body=future + nodes, type_ignores=[]), str(MCORE), "exec"), namespace)
-    for name in classes:
-        namespace[name].__module__ = PLE_MODULE if name in {"NGramEmbedding", "PerLayerEmbedding"} else QSA_MODULE
-    return SimpleNamespace(**namespace)
+    out = self.core_attention(q, k, v.reshape(-1, 1, 4), attention_mask, packed_seq_params=packed_seq_params)
+    return self.output(out).unsqueeze(1), self.bias
+
+
+def _cpu_module(cls):
+    # Keep the native type and methods without constructing distributed layers.
+    module = cls.__new__(cls)
+    torch.nn.Module.__init__(module)
+    return module
 
 
 @pytest.fixture
 def native(monkeypatch):
-    monkeypatch.setitem(sys.modules, "megatron.core.packed_seq_params", SimpleNamespace(PackedSeqParams=Packed))
-    monkeypatch.setitem(
-        sys.modules,
-        "megatron.core.ssm.mamba_context_parallel",
-        SimpleNamespace(
-            reconstruct_tensor_cp=lambda value, *args, **kwargs: value,
-            split_tensor_cp=lambda value, *args, **kwargs: value,
-        ),
-    )
+    from megatron.core.transformer import per_layer_embedding
+    from megatron.core.transformer.experimental_attention_variant import qsa as native_qsa
+
+    monkeypatch.setattr(native_qsa.SelfAttention, "forward", _cpu_attention_forward)
+    monkeypatch.setattr(native_qsa, "apply_rotary_pos_emb", rotate)
     for name in (
         "QSA_FUSED_SELECTOR",
         "QSA_FUSED_ATTENTION",
@@ -167,10 +89,12 @@ def native(monkeypatch):
         "PLE_STREAMED",
     ):
         monkeypatch.setenv("RELAX_QWEN38_" + name, "0")
-    return load_native()
+    with torch.random.fork_rng(devices=[]):
+        yield native_qsa, per_layer_embedding
 
 
 def model(native, *, absolute=False):
+    native_qsa, ple = native
     config = SimpleNamespace(
         context_parallel_size=1,
         pipeline_model_parallel_size=1,
@@ -183,25 +107,25 @@ def model(native, *, absolute=False):
         qsa_force_sparse=True,
         ple_layer_ids=[1],
     )
-    attention = native.QwenSparseSelfAttention()
+    attention = _cpu_module(native_qsa.QwenSparseSelfAttention)
     attention.config, attention.layer_number = config, 1
     attention.pg_collection = SimpleNamespace(tp=None, cp=None)
     attention.projection = torch.nn.Linear(8, 16, bias=False)
     attention.output = torch.nn.Linear(8, 8, bias=False)
     attention.bias = torch.nn.Parameter(torch.randn(8) * 0.1)
-    indexer = native.QSAIndexer()
+    indexer = _cpu_module(native_qsa.QSAIndexer)
     indexer.config, indexer.pg_collection = config, attention.pg_collection
     indexer.n_heads, indexer.kv_heads, indexer.head_dim = 2, 1, 4
     indexer.compress_ratio, indexer.block_topk, indexer.rotary_interleaved = 4, 2, False
     indexer.index_qk_proj = Projection(8, 12, bias=False)
     indexer.q_layernorm, indexer.k_layernorm = torch.nn.RMSNorm(4), torch.nn.RMSNorm(4)
     attention.indexer = indexer
-    core = native.QSACoreAttention()
+    core = _cpu_module(native_qsa.QSACoreAttention)
     core.config, core.pg_collection, core.softmax_scale = config, attention.pg_collection, 0.5
     core.sparse_backend = "dense_masked"
     attention.core_attention = core
 
-    layer = native.PerLayerEmbedding()
+    layer = _cpu_module(ple.PerLayerEmbedding)
     layer.config, layer.layer_number = config, 1
     layer.n, layer.hidden_size, layer.norm_eps = 2, 4, 1e-6
     layer.tp_group = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
@@ -213,7 +137,7 @@ def model(native, *, absolute=False):
         norm = torch.nn.Module()
         norm.weight = torch.nn.Parameter(torch.randn(8) * 0.1)
         setattr(layer, name, norm)
-    embedding = native.NGramEmbedding()
+    embedding = _cpu_module(ple.NGramEmbedding)
     embedding.ngram_size, embedding.heads_per_ngram, embedding.eos_token_id = 3, 1, 0
     embedding.layer_multipliers = torch.tensor([3, 5, 7])
     embedding.ngram_heads_vocab_sizes, embedding.ngram_heads_offsets = torch.tensor([17, 19]), torch.tensor([0, 17])
@@ -239,7 +163,7 @@ def model(native, *, absolute=False):
 
 @pytest.mark.parametrize("absolute,keep", [(False, 1), (True, 1), (True, 99)])
 def test_native_qsa_ple_prefix_matches_full_outputs_and_gradients(native, absolute, keep):
-    torch.manual_seed(41)
+    torch.default_generator.manual_seed(41)
     full = model(native, absolute=absolute)
     split = model(native, absolute=absolute)
     split.load_state_dict(full.state_dict())
