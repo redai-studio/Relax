@@ -7,6 +7,8 @@ import socket
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from relax.utils.training.ppo_utils import calculate_log_probs_and_entropy
 
@@ -234,8 +236,6 @@ def _assert_legacy_parity(
 
 @pytest.fixture(scope="module")
 def nccl_process_group():
-    import torch.distributed as dist
-
     if not torch.cuda.is_available():
         pytest.skip("CUDA is required")
     if not dist.is_nccl_available():
@@ -296,8 +296,6 @@ def test_calculate_log_probs_and_entropy_matches_legacy_megatron_cuda(
 
 
 def _tp2_worker(rank: int, world_size: int, master_port: int) -> None:
-    import torch.distributed as dist
-
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(master_port)
     torch.cuda.set_device(rank)
@@ -333,9 +331,6 @@ def _tp2_worker(rank: int, world_size: int, master_port: int) -> None:
 def test_calculate_log_probs_and_entropy_matches_legacy_megatron_cuda_tp2():
     if torch.cuda.device_count() < 2:
         pytest.skip("TP=2 parity requires two CUDA devices")
-
-    import torch.distributed as dist
-    import torch.multiprocessing as mp
 
     if not dist.is_nccl_available():
         pytest.skip("NCCL is required")

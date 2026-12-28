@@ -16,6 +16,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.distributed as dist
+import torch.multiprocessing as mp
+
+from relax.utils.distributed_utils import init_gloo_group
 
 
 def _state(parameter, optimizer, rank):
@@ -62,7 +65,6 @@ def _worker(rank, root):
     from megatron.training import async_utils
 
     from relax.backends.megatron.async_checkpoint import checkpoint_source, install
-    from relax.utils.distributed_utils import init_gloo_group
 
     torch.cuda.set_device(rank)
     dist.init_process_group(
@@ -151,8 +153,6 @@ def _worker(rank, root):
     reason="Requires two CUDA GPUs and NCCL for actual asynchronous checkpoint save/restore",
 )
 def test_async_checkpoint_restores_pre_save_cuda_adam_state(tmp_path, monkeypatch):
-    import torch.multiprocessing as mp
-
     # Exercise packed, reusable pinned buffers without reserving a GiB up front.
     monkeypatch.setenv("RELAX_CHECKPOINT_PINNED_POOL_GIB", "1")
     monkeypatch.setenv("RELAX_CHECKPOINT_PINNED_WARM_GIB", "0")

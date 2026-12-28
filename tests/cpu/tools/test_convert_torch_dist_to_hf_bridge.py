@@ -11,10 +11,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import safetensors.torch
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 from safetensors.torch import load_file
+
+from relax.utils.quant_cast.fp8_checkpoint import StreamingHFWriter
 
 
 _SCRIPT_PATH = Path(__file__).resolve().parents[3] / "scripts/tools/convert_torch_dist_to_hf_bridge.py"
@@ -327,10 +330,6 @@ def test_export_dtype_cast_keeps_ple_shards_lazy_and_integer_buffers_intact():
 
 
 def test_bf16_writer_streams_out_of_order_views_and_filters_reference_keys(tmp_path, monkeypatch):
-    import safetensors.torch
-
-    from relax.utils.quant_cast.fp8_checkpoint import StreamingHFWriter
-
     save_file = safetensors.torch.save_file
     written = []
 
@@ -379,8 +378,6 @@ def test_bf16_writer_streams_out_of_order_views_and_filters_reference_keys(tmp_p
 
 
 def test_bf16_writer_serializes_tied_storage_and_noncontiguous_tensors(tmp_path):
-    from relax.utils.quant_cast.fp8_checkpoint import StreamingHFWriter
-
     weight = torch.arange(12, dtype=torch.bfloat16).reshape(3, 4)
     tensors = {"embedding": weight, "head": weight, "transposed": weight.T}
     writer = StreamingHFWriter(dict.fromkeys(tensors, "source.safetensors"), max_shard_size=1024)
@@ -391,8 +388,6 @@ def test_bf16_writer_serializes_tied_storage_and_noncontiguous_tensors(tmp_path)
 
 
 def test_bf16_writer_rejects_missing_backbone_without_replacing_output(tmp_path):
-    from relax.utils.quant_cast.fp8_checkpoint import StreamingHFWriter
-
     existing = tmp_path / "model.safetensors"
     existing.write_bytes(b"previous export")
     writer = StreamingHFWriter({"a": "source.safetensors", "b": "source.safetensors"}, max_shard_size=8)
