@@ -24,11 +24,10 @@ from torch.utils.checkpoint import checkpoint
 
 dist = torch.distributed
 
-
-def _bridge_layers():
-    if not hasattr(kimi_k3_layers.KimiK3Attention, "_forward_kda_context_parallel"):
-        pytest.skip("Installed Bridge does not include the Kimi K3 CP port.")
-    return kimi_k3_layers
+pytestmark = pytest.mark.skipif(
+    not hasattr(kimi_k3_layers.KimiK3Attention, "_forward_kda_context_parallel"),
+    reason="Installed Bridge does not include the Kimi K3 CP port.",
+)
 
 
 def _cpu_core_all_to_all(monkeypatch):
@@ -288,7 +287,6 @@ def _run_distributed_cases(rank, world_size, rendezvous):
 
 
 def test_kimi_k3_fixed_cp2_matches_cp1_outputs_inputs_and_all_parameter_gradients(tmp_path):
-    _bridge_layers()
     if not dist.is_available() or not dist.is_gloo_available():
         pytest.skip("K3 CP numerical CPU test requires PyTorch Gloo support.")
     torch.multiprocessing.spawn(
@@ -307,8 +305,7 @@ def test_kimi_k3_fixed_cp2_matches_cp1_outputs_inputs_and_all_parameter_gradient
     ],
 )
 def test_kimi_k3_cp_rejects_unsupported_layouts_before_collectives(mode, layout, batch, message):
-    module = _bridge_layers()
-    attention = _attention(module, SimpleNamespace(size=lambda: 2), mode=mode, layout=layout)
+    attention = _attention(kimi_k3_layers, SimpleNamespace(size=lambda: 2), mode=mode, layout=layout)
     with pytest.raises(ValueError, match=message):
         attention._forward_kda(torch.randn(10, batch, 6), None)
 
@@ -324,8 +321,7 @@ def test_kimi_k3_cp_rejects_unsupported_layouts_before_collectives(mode, layout,
     ],
 )
 def test_kimi_k3_cp_rejects_invalid_physical_boundaries_before_collectives(query, key_value, message):
-    module = _bridge_layers()
-    attention = _attention(module, SimpleNamespace(size=lambda: 2), mode="headwise")
+    attention = _attention(kimi_k3_layers, SimpleNamespace(size=lambda: 2), mode="headwise")
     params = SimpleNamespace(
         qkv_format="thd",
         cp_partition_mode="zigzag",
@@ -337,21 +333,18 @@ def test_kimi_k3_cp_rejects_invalid_physical_boundaries_before_collectives(query
 
 
 def test_kimi_k3_chunkwise_cp_rejects_short_convolution_halo_before_collectives():
-    module = _bridge_layers()
-    attention = _attention(module, SimpleNamespace(size=lambda: 2))
+    attention = _attention(kimi_k3_layers, SimpleNamespace(size=lambda: 2))
     with pytest.raises(ValueError, match="convolution kernel size - 1"):
         attention._forward_kda(torch.randn(1, 1, 6), None)
 
 
 def test_kimi_k3_cp_rejects_dynamic_groups_before_collectives():
-    module = _bridge_layers()
-    attention = _attention(module, None)
+    attention = _attention(kimi_k3_layers, None)
     with pytest.raises(ValueError, match="fixed context parallel"):
         attention._forward_kda(torch.randn(10, 1, 6), SimpleNamespace(local_cp_size=2))
 
 
 def test_kimi_k3_kda_kernel_preserves_safe_gate_and_transposed_cp_state(monkeypatch):
-    _bridge_layers()
     captured = {}
     result = torch.empty(1, 8, 4, 2)
 
@@ -387,8 +380,7 @@ def test_kimi_k3_kda_kernel_preserves_safe_gate_and_transposed_cp_state(monkeypa
 
 @pytest.mark.parametrize("as_tensor", [False, True])
 def test_kimi_k3_chunkwise_cp_passes_host_physical_boundaries_to_fla(monkeypatch, as_tensor):
-    module = _bridge_layers()
-    attention = _attention(module, SimpleNamespace(size=lambda: 2), layout="contiguous")
+    attention = _attention(kimi_k3_layers, SimpleNamespace(size=lambda: 2), layout="contiguous")
     physical = torch.tensor([0, 8, 20], dtype=torch.int32)
     params = SimpleNamespace(
         qkv_format="thd",
@@ -407,7 +399,7 @@ def test_kimi_k3_chunkwise_cp_passes_host_physical_boundaries_to_fla(monkeypatch
         # End this boundary-contract test before any CP collective or FLA kernel.
         raise RuntimeError("captured physical host boundaries")
 
-    monkeypatch.setattr(module, "build_cp_context", inspect_context)
+    monkeypatch.setattr(kimi_k3_layers, "build_cp_context", inspect_context)
     with pytest.raises(RuntimeError, match="captured physical host boundaries"):
         attention._forward_kda(torch.randn(10, 1, 6), params)
 
@@ -417,8 +409,7 @@ def test_kimi_k3_chunkwise_cp_passes_host_physical_boundaries_to_fla(monkeypatch
 
 
 def test_kimi_k3_chunkwise_cp_reuses_microbatch_route_built_from_host_boundaries(monkeypatch):
-    module = _bridge_layers()
-    attention = _attention(module, SimpleNamespace(size=lambda: 2, rank=lambda: 0))
+    attention = _attention(kimi_k3_layers, SimpleNamespace(size=lambda: 2, rank=lambda: 0))
     physical = torch.tensor([0, 8, 20], dtype=torch.int32)
     params = SimpleNamespace(
         qkv_format="thd",
@@ -427,7 +418,7 @@ def test_kimi_k3_chunkwise_cp_reuses_microbatch_route_built_from_host_boundaries
         cu_seqlens_kv_padded=physical,
         cu_seqlens_q_cpu=[0, 8, 20],
     )
-    build_route = module.build_thd_cp_partition_route
+    build_route = kimi_k3_layers.build_thd_cp_partition_route
     routes = []
 
     def record_route(boundaries, *args, **kwargs):
@@ -440,8 +431,8 @@ def test_kimi_k3_chunkwise_cp_reuses_microbatch_route_built_from_host_boundaries
         assert kwargs["packed_seq_params"].cp_partition_route is routes[0]
         raise RuntimeError("captured cached host route")
 
-    monkeypatch.setattr(module, "build_thd_cp_partition_route", record_route)
-    monkeypatch.setattr(module, "convert_module_input_tensors_cp_partition_mode", inspect_conversion)
+    monkeypatch.setattr(kimi_k3_layers, "build_thd_cp_partition_route", record_route)
+    monkeypatch.setattr(kimi_k3_layers, "convert_module_input_tensors_cp_partition_mode", inspect_conversion)
     for _ in range(2):
         with pytest.raises(RuntimeError, match="captured cached host route"):
             attention._forward_kda(torch.randn(10, 1, 6), params)

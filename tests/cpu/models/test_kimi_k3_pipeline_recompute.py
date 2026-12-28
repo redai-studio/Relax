@@ -22,7 +22,6 @@ from megatron.core.transformer.transformer_block import TransformerBlock
 
 from tests.cpu.models.test_kimi_k3_context_parallel import (
     _attention,
-    _bridge_layers,
     _cpu_core_all_to_all,
     _partition_indices,
     _reference_conv,
@@ -31,6 +30,11 @@ from tests.cpu.models.test_kimi_k3_context_parallel import (
 
 
 dist = torch.distributed
+
+pytestmark = pytest.mark.skipif(
+    not hasattr(kimi_k3_layers.KimiK3Attention, "_forward_kda_context_parallel"),
+    reason="Installed Bridge does not include the Kimi K3 CP port.",
+)
 
 
 class _MLP(torch.nn.Module):
@@ -243,7 +247,6 @@ def _distributed_pipeline_recompute(rank, world_size, rendezvous, cp_mode):
 
 @pytest.mark.parametrize("cp_mode", ["headwise", "chunkwise"])
 def test_kimi_k3_cp2_pp2_full_uniform_recompute_preserves_two_microbatch_gradients(tmp_path, cp_mode):
-    _bridge_layers()
     if not dist.is_available() or not dist.is_gloo_available():
         pytest.skip("K3 CP/pipeline recompute CPU test requires PyTorch Gloo support.")
     torch.multiprocessing.spawn(
