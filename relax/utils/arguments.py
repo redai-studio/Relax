@@ -2643,6 +2643,23 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
 
             return parser
 
+        def add_swanlab_arguments(parser):
+            parser.add_argument(
+                "--use-swanlab",
+                action="store_true",
+                help="Send buffered metrics to SwanLab from the metrics service. Requires the optional swanlab SDK.",
+            )
+            parser.add_argument("--swanlab-project")
+            parser.add_argument("--swanlab-experiment-name")
+            parser.add_argument("--swanlab-dir", help="Directory for SwanLab run logs.")
+            parser.add_argument(
+                "--swanlab-mode",
+                choices=("offline", "local", "online", "cloud"),
+                default="offline",
+                help="Local mode requires swanlab[dashboard]. Set SWANLAB_API_KEY for online runs.",
+            )
+            return parser
+
         # apprise
         def add_apprise_arguments(parser):
             parser.add_argument(
@@ -3273,6 +3290,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
         parser = add_wandb_arguments(parser)
         parser = add_tensorboard_arguments(parser)
         parser = add_clearml_arguments(parser)
+        parser = add_swanlab_arguments(parser)
         parser = add_apprise_arguments(parser)
         parser = add_metrics_service_arguments(parser)
         parser = add_router_arguments(parser)
@@ -5375,6 +5393,9 @@ def relax_validate_args(args):
 
     apply_custom_config_overrides(args)
     _resolve_fp8_targets(args)
+
+    if args.use_swanlab and not args.use_metrics_service:
+        raise ValueError("--use-swanlab requires --use-metrics-service")
 
     if getattr(args, "polling_mode", None) is not None:
         logger.warning("--polling-mode is deprecated and will be removed in 0.3.0. Polling is always enabled.")

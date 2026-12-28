@@ -4,12 +4,11 @@
 
 import pickle
 
-import pytest
 import torch
+import transfer_queue.controller as module
 
 
 def _partition(shapes):
-    module = pytest.importorskip("transfer_queue.controller")
     partition = module.DataPartitionStatus("replay_bodies")
     indexes = list(shapes)
     partition.global_indexes.update(indexes)
@@ -27,7 +26,6 @@ def _partition(shapes):
 
 
 def test_clear_preserves_shape_overwrites_transitions_and_empty_reset():
-    module = pytest.importorskip("transfer_queue.controller")
     partition = module.DataPartitionStatus("replay_bodies")
     partition.global_indexes.update(range(4))
 
