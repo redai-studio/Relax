@@ -313,7 +313,7 @@ class _GenRMEnginePool(MultiEngineManager):
         return check_server_session_exit(self._placement_hosts[rank], timeout=remaining(deadline))
 
 
-@ray.remote(concurrency_groups={"genrm_scale": 1, "genrm_routing": 1})
+@ray.remote(concurrency_groups={"genrm_scale": 1, "genrm_routing": 1, "prewarm": 1})
 class GenRMManager(_GenRMEnginePool):
     """Run baseline phase changes and elastic operations independently."""
 
@@ -337,6 +337,30 @@ class GenRMManager(_GenRMEnginePool):
         self._maintenance_stop = Event()
         self._maintenance: Thread | None = None
 
+    def begin_deferred_scoring(self):
+        if not getattr(self.args, "_pool_defer_genrm", False):
+            raise RuntimeError("GenRM has not entered the shared pool")
+        super().onload()
+
+    @ray.method(concurrency_group="prewarm")
+    def prewarm_judges(self, pg_id, bundles, target):
+        """Build an isolated prefix.
+
+        Keep get_engine_hosts_ports responsive for existing judges.
+        """
+        from relax.hot_tune.rollout.colocate import prewarm_judges
+
+        prewarm_judges(self, pg_id, bundles, target)
+
+    def resize_offloaded_pool(self, pg_id, bundles, target):
+        """Keep the suffix of the shared PG.
+
+        Surviving judges never change physical GPUs.
+        """
+        from relax.hot_tune.rollout.colocate import resize_offloaded_pool
+
+        return resize_offloaded_pool(self, pg_id, bundles, target)
+
     def get_genrm_engines_and_lock(self):
         return self.engines, self.genrm_engine_lock, self.num_new_engines
 
@@ -348,6 +372,8 @@ class GenRMManager(_GenRMEnginePool):
             self._elastic.publish_baseline(endpoints, offloaded=offloaded, instance_ids=ids)
 
     def onload(self, tags: list[str] | None = None) -> None:
+        if getattr(self.args, "_pool_defer_genrm", False):
+            return
         super().onload(tags)
         self._publish_baseline(offloaded=False)
 

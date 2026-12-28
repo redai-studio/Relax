@@ -3,7 +3,7 @@
 """Safety gates and zero-KL inputs for single-update colocate GRPO."""
 
 from contextlib import nullcontext
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -380,6 +380,7 @@ def test_train_actor_inline_old_log_probs(monkeypatch, flag, overrides, inline):
     else:
         monkeypatch.setenv("RELAX_INLINE_OLD_LOG_PROBS", flag)
     actor = _custom_loss_actor()
+    actor._train_actor_step = MethodType(actor_module.MegatronTrainRayActor._train_actor_step, actor)
     vars(actor.args).update(use_dynamic_batch_size=False, use_rollout_routing_replay=False, **overrides)
     if actor.args.loss_type == "sft":
         del actor.weights_backuper

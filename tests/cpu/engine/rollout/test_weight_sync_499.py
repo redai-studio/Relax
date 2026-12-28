@@ -520,9 +520,14 @@ async def test_final_backfill_replenishes_aborted_groups(monkeypatch):
     ]
 
 
-@pytest.mark.parametrize(("max_staleness", "expected_requests", "expected_deficit"), [(2, 1, 8), (0, 2, 0)])
+@pytest.mark.parametrize(
+    ("max_staleness", "offload", "expected_requests", "expected_deficit"),
+    [(2, False, 1, 8), (0, False, 2, 0), (2, True, 2, 0)],
+)
 @pytest.mark.asyncio
-async def test_old_partition_is_paid_before_current(monkeypatch, max_staleness, expected_requests, expected_deficit):
+async def test_old_partition_is_paid_before_current(
+    monkeypatch, max_staleness, offload, expected_requests, expected_deficit
+):
     state = _RolloutState()
     first = [[Sample(index=i, status=Sample.Status.COMPLETED if i == 0 else Sample.Status.ABORTED)] for i in range(9)]
     second = [[Sample(index=i, status=Sample.Status.COMPLETED)] for i in range(9, 18)]
@@ -539,6 +544,8 @@ async def test_old_partition_is_paid_before_current(monkeypatch, max_staleness, 
     _patch_rollout(monkeypatch, state, transfer)
     args = _rollout_args(
         max_staleness=max_staleness,
+        hybrid=True,
+        offload_rollout=offload,
         num_rollout=3,
         rollout_batch_size=8,
         over_sampling_batch_size=8,
@@ -556,7 +563,7 @@ async def test_old_partition_is_paid_before_current(monkeypatch, max_staleness, 
     )
 
     assert len(requests) == expected_requests
-    assert transfers == ([(0, True, 1)] if max_staleness == 2 else [(0, True, 1), (1, True, 8)])
+    assert transfers == ([(0, True, 1)] if expected_deficit else [(0, True, 1), (1, True, 8)])
     assert state.last_step_current_deficit == expected_deficit
     assert output.partition_complete is (expected_deficit == 0)
 

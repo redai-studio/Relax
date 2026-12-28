@@ -111,9 +111,13 @@ def test_managed_weight_sync_releases_topology_lease_on_all_exit_paths(monkeypat
     assert lock.release.remote.call_count == (0 if failure == "acquire" else 1)
 
 
-def test_rollout_judge_publishes_weights_for_named_policy_model(monkeypatch):
+@pytest.mark.parametrize(
+    ("replace_engine", "recipient"), [(False, "policy-engine"), (True, "replacement"), (False, "stale")]
+)
+def test_rollout_judge_publishes_weights_for_named_policy_model(monkeypatch, tmp_path, replace_engine, recipient):
     from relax.distributed.ray import judge_weight_state
     from relax.distributed.ray.rollout import RolloutManager
+    from relax.hot_tune.rollout import sync
 
     ranks = ThreadRanks(monkeypatch)
     monkeypatch.setattr(actor_module, "get_gloo_group", lambda: ranks)
@@ -138,13 +142,26 @@ def test_rollout_judge_publishes_weights_for_named_policy_model(monkeypatch):
     )
     monkeypatch.setattr(judge_weight_state, "get_judge_weight_state", lambda name: state_handle)
 
+    def replace_policy():
+        assert not state.snapshot()["ready"]
+        manager.servers["actor"].engines = [SimpleNamespace(_actor_id=SimpleNamespace(hex=lambda: "replacement"))]
+        return sync.SyncAction.PUBLISH
+
+    if replace_engine:
+        state.publish(state.begin_update(), "16", {"policy-engine"}, ["policy-engine"])
+        monkeypatch.setattr(sync, "run", asyncio.run)
+        rollout_manager.prepare_rollout_update = SimpleNamespace(remote=replace_policy)
+        rollout_manager.publish_rollout_update = SimpleNamespace(remote=lambda version, ids: sync.SyncAction.COMPLETE)
     actors = []
     for rank in range(2):
         actor = object.__new__(actor_module.MegatronTrainRayActor)
         actor.args = SimpleNamespace(_genrm_rollout_state_name="job", rollout_http_timeout=10)
+        if replace_engine:
+            actor.args._hot_tune = SimpleNamespace(rollout=tmp_path)
         actor.rollout_manager = rollout_manager
         actor.checkpoint_engine_client = SimpleNamespace(
-            update_weights_for_rollout=AsyncMock(return_value=["policy-engine"] if rank == 0 else []),
+            update_weights_for_rollout=AsyncMock(return_value=[recipient] if rank == 0 else []),
+            backend=SimpleNamespace(weight_version="17"),
             rollout_weight_version="17",
         )
         actors.append(actor)
@@ -154,9 +171,53 @@ def test_rollout_judge_publishes_weights_for_named_policy_model(monkeypatch):
             actors[rank], 1, rollout_only=True
         )
     )
-    assert result == [None, None]
     snapshot = state.snapshot()
+    if recipient == "stale":
+        assert_rank_errors(result, "did not reach every policy engine")
+        assert not snapshot["ready"]
+        return
+    assert result == [None, None]
     assert snapshot["ready"] and snapshot["version"] == "17"
+
+
+@pytest.mark.parametrize("restore_succeeds", [True, False])
+def test_rollout_sync_retries_restored_pool_once_on_every_rank(monkeypatch, restore_succeeds):
+    from relax.hot_tune.rollout import sync
+    from relax.hot_tune.rollout.sync import SyncAction
+
+    ranks = ThreadRanks(monkeypatch)
+    monkeypatch.setattr(sync, "get_gloo_group", lambda: ranks)
+    monkeypatch.setattr(sync.ray, "get", lambda result: result)
+    monkeypatch.setattr(sync, "run", asyncio.run)
+    manager = Mock()
+    manager.prepare_rollout_update.remote.return_value = SyncAction.PUBLISH
+    manager.publish_rollout_update.remote.side_effect = [
+        SyncAction.RESYNC_RESTORED,
+        SyncAction.COMPLETE if restore_succeeds else SyncAction.RESYNC_RESTORED,
+    ]
+    clients = [
+        SimpleNamespace(
+            backend=SimpleNamespace(weight_version=3),
+            update_weights_for_rollout=AsyncMock(side_effect=[["new"], ["original"]]),
+        )
+        for _ in range(2)
+    ]
+    results = ranks.run(lambda rank: sync.sync_rollout_update(manager, clients[rank], False))
+    for client in clients:
+        assert [call.args for call in client.update_weights_for_rollout.await_args_list] == [
+            (False, False),
+            (True, False),
+        ]
+    assert [call.args for call in manager.publish_rollout_update.remote.call_args_list] == [
+        ("3", ["new"]),
+        ("3", ["original"]),
+    ]
+    if restore_succeeds:
+        assert results == [["original"], ["original"]]
+        manager.fail_rollout_update.remote.assert_not_called()
+    else:
+        assert_rank_errors(results, "did not complete")
+        manager.fail_rollout_update.remote.assert_called_once()
 
 
 @pytest.mark.parametrize("failure", ["lookup", "group_init"])

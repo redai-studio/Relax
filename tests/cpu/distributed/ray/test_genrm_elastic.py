@@ -52,6 +52,7 @@ def test_degraded_baseline_reserves_original_ranks(count):
     from relax.distributed.ray.genrm import GenRMManager
 
     manager = object.__new__(GenRMManager.__ray_metadata__.modified_class)
+    manager.args = SimpleNamespace()
     manager._log_prefix = "judge"
     manager._onloaded = True
     manager.nodes_per_engine = 1

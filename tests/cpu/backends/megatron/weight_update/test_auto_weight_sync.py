@@ -551,3 +551,33 @@ def test_expert_eligibility_uses_full_buffer_instead_of_per_owner_quota(monkeypa
         None,
     )
     assert (iterator._bf16_expert_buckets is not None) is enabled
+
+
+def test_pool_reconnect_remaps_transferred_node_without_recreating_groups(monkeypatch, tmp_path):
+    from relax.hot_tune.mode import configure_hot_tune
+
+    updater, create = _same_node_updater(monkeypatch, rank=16, world_size=64, engine_gpus=8, colocate=True)
+    updater.args._genrm_instances_resolved = {"judge": {"num_gpus": 48}}
+    updater.args.hot_tune = {"mode": "benchmark", "directory": str(tmp_path), "rollout": {}}
+    configure_hot_tune(updater.args)
+    engines = [Mock() for _ in range(3)]
+    monkeypatch.setattr(sync.ray, "get", lambda refs: [{"node_id": str(i)} for i in range(len(refs))])
+    monkeypatch.setattr(sync.ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "2"))
+
+    def gather(out, local, **kwargs):
+        if isinstance(local, bool):
+            # All ranks use the same Shard P2P setting before exchanging placement.
+            out[:] = [local] * len(out)
+            return
+        out[:] = [(str(i // 8), *local[1:]) for i in range(64)]
+
+    monkeypatch.setattr(sync.dist, "all_gather_object", gather)
+    create.side_effect = lambda ranks, backend: tuple(ranks)
+    for count in (2, 3, 2, 3):
+        updater.connect_rollout_engines(engines[:count], None, [8] * count, list(range(0, count * 8, 8)))
+        assert updater._ipc_engine is (engines[2] if count == 3 else None)
+        assert updater._ipc_gather_group == tuple(range(16, 24))
+        assert updater._ipc_gather_src == 16
+    assert create.call_count == 8
+    with pytest.raises(ValueError, match="dense prefix"):
+        updater.connect_rollout_engines(engines, None, [8] * 3, [0, 8, 24])

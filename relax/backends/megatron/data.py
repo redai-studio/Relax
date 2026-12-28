@@ -1503,6 +1503,8 @@ def get_data_iterator(
     model: torch.nn.Module | Sequence[torch.nn.Module],
     rollout_data: RolloutBatch,
     max_tokens_per_gpu: int | None = None,
+    *,
+    packing_strategy: str | None = None,
 ) -> tuple[list[DataIterator], list[int]]:
     """Create iterators and a micro-batch schedule for a rollout step.
 
@@ -1662,7 +1664,7 @@ def get_data_iterator(
         micro_batch_token_capacity = _get_micro_batch_token_capacity(args, _max_tokens, cp_size)
         # calculate the number of mirobatches for each step
         samples = rollout_data["total_lengths"]
-        packing_strategy = args.sft_packing_strategy
+        packing_strategy = packing_strategy or args.sft_packing_strategy
         assert len(samples) == num_local_samples
         # Bridge pads each THD document before CP splitting, including text-only
         # batches of VL models. Plan with those physical lengths as well.

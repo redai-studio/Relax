@@ -337,6 +337,43 @@ def test_sft_custom_hook_keeps_existing_arguments(monkeypatch, accepts_kwargs):
 
 
 @pytest.mark.asyncio
+async def test_sft_buffer_excludes_paused_time_but_times_out_after_resume(tmp_path, monkeypatch):
+    from relax.components import sft as module
+
+    clock = 0
+    marker = tmp_path / "training-paused"
+    marker.touch()
+
+    async def query():
+        nonlocal clock
+        clock += 1
+        return ["sft_0"]
+
+    async def advance(seconds):
+        nonlocal clock
+        clock += seconds
+        if clock >= 660:
+            marker.unlink(missing_ok=True)
+        assert clock < 730
+
+    loop = SimpleNamespace(time=lambda: clock)
+    monkeypatch.setattr(module, "asyncio", SimpleNamespace(get_event_loop=lambda: loop, sleep=advance))
+    cls = module.SFT.func_or_class
+    producer = cls.__new__(cls)
+    producer.config = _make_args()
+    producer.config.sft_updates = {"directory": str(tmp_path)}
+    producer.config.sft_tq_timeout_minutes = 1
+    producer.step = 1
+    producer._stop_event = MagicMock()
+    producer._stop_event.is_set.return_value = False
+    producer._logger_instance = MagicMock()
+    producer.data_system_client = SimpleNamespace(async_get_partition_list=query)
+    with pytest.raises(TimeoutError, match="buffer stuck"):
+        await producer._wait_for_buffer_capacity()
+    assert 720 <= clock <= 721
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("image_preprocess_on_rank", [False, True])
 async def test_sft_step_pushes_one_batch_to_tq(monkeypatch, image_preprocess_on_rank):
     from relax.components.sft import SFT

@@ -17,6 +17,9 @@ def main() -> None:
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--max-samples-per-split", type=int, default=0, help="0 audits every row (default)")
+    parser.add_argument(
+        "--trust-remote-code", action="store_true", help="Allow custom code in a verified model snapshot"
+    )
     args = parser.parse_args()
     if args.max_samples_per_split < 0:
         parser.error("--max-samples-per-split must be nonnegative")
@@ -26,7 +29,9 @@ def main() -> None:
     from relax.utils.data.processor_pool import ProcessorPool
     from relax.utils.multimodal.config import MultimodalConfig
 
-    processor = load_processor(str(args.model), local_files_only=True)
+    processor = load_processor(str(args.model), local_files_only=True, trust_remote_code=args.trust_remote_code)
+    if processor is None:
+        parser.error("Cannot load the processor. Check the model files and custom code permissions.")
     tokenizer = processor.tokenizer
     pad_token_ids = _resolve_pad_token_ids_from_config(str(args.model)) or frozenset(
         tid for tid in (tokenizer.convert_tokens_to_ids("<|image_pad|>"),) if tid is not None
@@ -35,6 +40,7 @@ def main() -> None:
     pool = ProcessorPool(
         str(args.model),
         pool_size=1,
+        trust_remote_code=args.trust_remote_code,
         multimodal_config=MultimodalConfig(image_min_token_num=1, image_max_token_num=256),
     )
     try:

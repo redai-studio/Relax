@@ -939,6 +939,18 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
         lora_metadata, recovered_pattern = _collective_checkpoint_probe(probe_metadata)
         if recovered_pattern is not None:
             resume_kwargs["checkpoint_hybrid_pattern"] = recovered_pattern
+        elif (
+            getattr(args, "_actor_weight_version", None) is not None
+            and "checkpoint_hybrid_pattern" in native_parameters
+        ):
+            # A private restart checkpoint was written by this same model layout.
+            from megatron.core.utils import unwrap_model
+
+            for chunk in unwrap_model(ddp_model):
+                decoder = getattr(chunk, "language_model", chunk)
+                if pattern := getattr(decoder, "hybrid_layer_pattern", None):
+                    resume_kwargs["checkpoint_hybrid_pattern"] = pattern
+                    break
         try:
             if lora_metadata is None:
                 step_context = (
@@ -1113,7 +1125,7 @@ def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str | None):
         f"Load checkpoint from HuggingFace model into Megatron (requested_path={load_path}, source_path={source_path})"
     )
 
-    if args.warm_hf_checkpoint_page_cache:
+    if getattr(args, "warm_hf_checkpoint_page_cache", False):
         warm_hf_checkpoint_page_cache(source_path)
 
     with (

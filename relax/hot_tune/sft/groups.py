@@ -1,0 +1,159 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+"""Own SFT training groups and switch layouts at completed step boundaries."""
+
+import time
+from argparse import Namespace
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from typing import Any
+
+import ray
+
+from relax.distributed.ray.placement_group import allocate_train_group
+from relax.hot_tune.megatron.state import control_directory
+from relax.utils.logging_utils import get_logger
+
+
+logger = get_logger(__name__)
+
+
+class SFTTrainingGroups:
+    def __init__(
+        self, config: Namespace, num_gpus: int, pgs: Any, runtime_env: dict | None, role: str, stop_event: Event
+    ) -> None:
+        self.config = config
+        self.role = role
+        self._stop_event = stop_event
+        self._standby_executor = None
+        self._standby = None
+        directory = control_directory(config)
+        topology = config.sft_updates["parallel_topology"]
+        if not isinstance(topology, dict):
+            raise ValueError("sft_updates.parallel_topology must be a mapping")
+        from relax.hot_tune.megatron.parallel.topology import validate_topology_session
+        from relax.hot_tune.sft.topology_switch import SFTTopologySwitch
+
+        validate_topology_session(config)
+        self.switch = SFTTopologySwitch(
+            directory,
+            num_gpus,
+            float(topology.get("timeout", 300)),
+            followup_wait=float(topology.get("followup_wait", 0)),
+        )
+        self._topology_allocation = (num_gpus, pgs, runtime_env)
+        self._prestart_workers = bool(topology.get("prestart_workers"))
+        self.active, _ = self._allocate_group(config)
+        self._ensure_standby_started()
+
+    def before_step(self, step: int, finish_data: Callable[[], None]) -> tuple[Namespace, Any]:
+        self.config = self.switch.before_step(
+            self.config,
+            step,
+            finish_data,
+            self.active.terminate,
+            self._start_group,
+        )
+        return self.config, self.active
+
+    def after_step(self, local_step: int, wait: Callable) -> None:
+        topology = self.switch
+        if topology.result is None:
+            return
+        ranks = wait(self.active.async_inference_call("sft_topology_snapshot"))
+        metrics = next((rank["metrics"] for rank in ranks if rank["metrics"] is not None), None)
+        if metrics is not None:
+            metrics["optimizer_updated"] = all(rank["optimizer_updated"] for rank in ranks)
+            metrics["peak_allocated_bytes"] = max(rank["peak_allocated_bytes"] for rank in ranks)
+            metrics["peak_reserved_bytes"] = max(rank["peak_reserved_bytes"] for rank in ranks)
+            ready_ranks = topology.result.get("recovery_ranks", topology.result.get("ranks", ()))
+            ready_compile = {rank["rank"]: rank["torch_compile"] for rank in ready_ranks if "torch_compile" in rank}
+            metrics["torch_compile_by_rank"] = {
+                str(rank["rank"]): {
+                    key: value - ready_compile[rank["rank"]][key] for key, value in rank["torch_compile"].items()
+                }
+                for rank in ranks
+                if rank["rank"] in ready_compile and "torch_compile" in rank
+            }
+        topology.after_step(local_step, metrics)
+
+    def close(self) -> None:
+        if self._standby_executor is not None:
+            self._close_standby()
+
+    def _allocate_group(self, config: Namespace, *, standby: bool = False):
+        num_gpus, placement, runtime_env = self._topology_allocation
+        started = time.monotonic()
+        group = allocate_train_group(
+            config,
+            num_gpus,
+            placement,
+            runtime_env,
+            role=self.role,
+            rendezvous_timeout=self.switch.timeout,
+        )
+        if standby and config.sft_updates["parallel_topology"].get("prewarm_image_workers"):
+            try:
+                ray.get(
+                    group.async_inference_call("prestart_sft_image_workers", config),
+                    timeout=max(0.1, self.switch.timeout - (time.monotonic() - started)),
+                )
+            except Exception:
+                group.terminate()
+                raise
+        return group, time.monotonic() - started
+
+    def _queue_standby(self, config: Namespace) -> None:
+        if self._standby_executor is not None and not self._stop_event.is_set():
+            # The existing 0.4-GPU placement-bundle share also fits one set of
+            # standby workers. Their models and collectives are still uninitialized.
+            self._standby = self._standby_executor.submit(self._allocate_group, config, standby=True)
+
+    def _ensure_standby_started(self) -> None:
+        if self._prestart_workers and self._standby_executor is None:
+            # Start CPU-only preparation while rank initialization or a step is
+            # using the current training group.
+            self._standby_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sft-standby")
+            self._queue_standby(self.config)
+
+    def _close_standby(self) -> None:
+        future, self._standby = self._standby, None
+        self._standby_executor.shutdown(wait=True, cancel_futures=True)
+        self._standby_executor = None
+        if future is not None and not future.cancelled():
+            try:
+                group, _ = future.result()
+                group.terminate()
+            except Exception:
+                logger.exception("SFT standby worker cleanup failed")
+
+    def _start_group(self, config: Namespace, timings: dict) -> list[dict]:
+        from relax.distributed.ray.actor_group import TrainGroupCleanupError
+
+        timeout = self.switch.timeout
+        started = time.monotonic()
+        future, self._standby = self._standby, None
+        group = None
+        if future is not None:
+            try:
+                group, preparation = future.result()
+                timings["standby_prepare"] = preparation
+            except TrainGroupCleanupError:
+                raise
+            except Exception:
+                logger.exception("SFT standby workers failed to start, allocating a fresh group")
+        if group is None:
+            group, _ = self._allocate_group(config)
+        timings["schedule"] = time.monotonic() - started
+        started = time.monotonic()
+        group.init_and_wait(config, self.role, timeout=max(0.0, timeout - timings["schedule"]))
+        timings["initialize"] = time.monotonic() - started
+        try:
+            ranks = ray.get(group.async_inference_call("sft_topology_snapshot"), timeout=30)
+        except Exception:
+            group.terminate()
+            raise
+        self.active = group
+        self._queue_standby(config)
+        return ranks

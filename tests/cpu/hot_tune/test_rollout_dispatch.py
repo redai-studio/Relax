@@ -1,0 +1,252 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+import asyncio
+import threading
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from fastapi import HTTPException
+
+from relax.distributed.ray.rollout import RolloutManager
+from relax.engine.rollout.sglang_rollout import _post_generation
+from relax.hot_tune.control import UpdateControl
+from relax.hot_tune.mode import configure_hot_tune
+from relax.hot_tune.rollout import prepare_rollout_updates
+from relax.hot_tune.rollout.targets import CONCURRENCY_TARGET, REFILL_TARGET, SYNC_TARGET, TP_TARGET
+from relax.utils import http_utils
+from relax.utils.async_utils import run
+
+
+def start(tmp_path, mode="benchmark", rollout=None, **options):
+    args = SimpleNamespace(
+        hybrid=True,
+        fully_async=True,
+        colocate=True,
+        train_backend="megatron",
+        autoscaler_config=None,
+        rollout_num_gpus=2,
+        rollout_num_gpus_per_engine=2,
+        rollout_global_dataset=True,
+        rollout_function_path="relax.engine.rollout.sglang_rollout.generate_rollout",
+        sglang_server_concurrency=3,
+        sglang_speculative_algorithm="EAGLE",
+        sglang_disable_decode_cuda_graph=False,
+        enable_mtp_training=True,
+        lora_rank=0,
+        eval_interval=None,
+        rollout_batch_size=4,
+        over_sampling_batch_size=4,
+        max_staleness=2,
+        num_rollout=10,
+        hot_tune=dict(mode=mode, directory=str(tmp_path), rollout=rollout or {}),
+    )
+    vars(args).update(options)
+    configure_hot_tune(args)
+    directory = prepare_rollout_updates(args, None)
+    manager = object.__new__(RolloutManager.__ray_metadata__.modified_class)
+    manager.args = args
+    manager._engine_lifecycle_lock = threading.RLock()
+    group = SimpleNamespace(gpu_offset=0, num_gpus_per_engine=2, engines=[object()])
+    manager.servers = {"default": SimpleNamespace(engine_groups=[group], engines=group.engines)}
+    manager._initialize_rollout_updates(directory)
+    return manager.rollout_updates, UpdateControl(
+        directory, mode=mode, concurrency_limit=args.sglang_server_concurrency
+    )
+
+
+def plan(session, control, target, **candidate):
+    body = dict(target=target, candidate=candidate, expected_revision=session.snapshot()["active_revision"])
+    identifier = control.plan(body, None)["id"]
+    session.plan(identifier)
+    return control.status(identifier)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "options", "boundary"),
+    [
+        ("runtime", {}, "weight_sync"),
+        ("benchmark", {"hybrid": False, "colocate": False}, "weight_sync"),
+        (
+            "benchmark",
+            # A positive GPU budget does not mean a GenRM was configured.
+            {"hybrid": False, "fully_async": False, "genrm_num_gpus": 1, "_genrm_instances_resolved": {}},
+            "before_generation",
+        ),
+        (
+            "runtime",
+            {"debug_rollout_only": True, "hybrid": False, "fully_async": False, "colocate": False},
+            "before_generation",
+        ),
+        ("benchmark", {"train_backend": "fsdp"}, "before_generation"),
+    ],
+)
+async def test_request_limit_reaches_native_http_and_rolls_back(tmp_path, monkeypatch, mode, options, boundary):
+    session, control = start(tmp_path, mode, **options)
+    assert set(session.targets()) == {CONCURRENCY_TARGET}
+    manager = session.parallelism.manager
+    manager._training_weight_updating = True
+    active = peak = 0
+
+    async def respond(request):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+        return httpx.Response(200, json={"text": "ok", "meta_info": {}})
+
+    async def batch():
+        nonlocal peak
+        peak = 0
+        state = SimpleNamespace(abort_event=asyncio.Event())
+        await asyncio.gather(
+            *(_post_generation(manager.args, state, "http://router/generate", {}, None, False) for _ in range(6))
+        )
+        return peak
+
+    async def generate(step):
+        await session.prepare()
+        return await session.generate(lambda _: run(batch()), step)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(http_utils, "_http_client", client)
+        monkeypatch.setattr(http_utils, "_distributed_post_enabled", False)
+        assert await generate(0) == 3
+        proposal = plan(session, control, CONCURRENCY_TARGET, request_concurrency=1)
+        assert proposal["boundary"] == boundary
+        body = dict(plan_id=proposal["id"], expected_revision=0)
+        update = control.apply(body, "resize")["id"]
+        assert control.apply(body, "resize")["id"] == update
+        assert await generate(1) == 1
+        assert control.status(update)["phase"] == "applied"
+        assert ("first_rollout_id" in control.status(update)) == (boundary == "before_generation")
+        with pytest.raises(HTTPException, match="revision"):
+            control.apply(body, None)
+        rollback = control.rollback(update, dict(expected_revision=1), None)["id"]
+        assert await generate(2) == 3
+        assert control.status(rollback)["phase"] == "rolled_back"
+        assert session.snapshot()["active_revision"] == 2
+
+
+def test_eagle_does_not_offer_engine_replacement(tmp_path):
+    session, control = start(tmp_path)
+    assert set(session.targets()) == {CONCURRENCY_TARGET, REFILL_TARGET, SYNC_TARGET}
+    refusal = plan(session, control, TP_TARGET, tp=1)
+    assert refusal["phase"] == "refused" and "EAGLE" in refusal["error"]
+    with pytest.raises(ValueError, match="EAGLE"):
+        start(tmp_path, rollout={"running_capacity": 16})
+
+
+def test_rollout_only_closes_pending_update_after_last_batch(tmp_path):
+    session, control = start(tmp_path, debug_rollout_only=True)
+    proposal = plan(session, control, CONCURRENCY_TARGET, request_concurrency=1)
+    update = control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)
+    session.close()
+    assert control.status(update["id"])["phase"] == "refused"
+    assert session.snapshot()["active_revision"] == 0
+
+
+@pytest.mark.asyncio
+async def test_hybrid_refill_and_weight_sync_boundaries(tmp_path):
+    session, control = start(tmp_path)
+    manager = session.parallelism.manager
+    manager._training_weight_updating = True
+    manager.data_source = manager.data_system_client = None
+    manager.generate_rollout = lambda args, *a, **kw: list(range(args.over_sampling_batch_size))
+
+    async def batch_size(step):
+        output = await session.generate(manager._generate_batch, step)
+        return len(output.samples)
+
+    assert await batch_size(0) == 4
+    proposal = plan(session, control, REFILL_TARGET, over_sampling_batch_size=6)
+    refill = control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)
+    assert await batch_size(1) == 4
+    await session.prepare()
+    assert await batch_size(2) == 6
+    control.rollback(refill["id"], dict(expected_revision=1), None)
+    await session.prepare()
+    assert await batch_size(3) == 4
+
+    assert plan(session, control, SYNC_TARGET, update_weights_interval=3)["phase"] == "refused"
+    proposal = plan(session, control, SYNC_TARGET, update_weights_interval=2)
+    update = control.apply(dict(plan_id=proposal["id"], expected_revision=2), None)
+    assert session.weight_sync_due(4)
+    assert session.sync_interval == 1
+    session.report_weight_sync(4)
+    assert not session.weight_sync_due(5)
+    assert session.weight_sync_due(6)
+    session.report_weight_sync(8)
+    assert session.weight_sync_due(9)
+    control.rollback(update["id"], dict(expected_revision=3), None)
+    assert session.weight_sync_due(9)
+    session.report_weight_sync(9)
+    assert session.sync_interval == 1
+
+
+def test_hybrid_weight_sync_keeps_scheduled_evaluations(tmp_path):
+    from relax.engine.rollout.eval_overlap import wait_for_scheduled_eval
+
+    session, control = start(
+        tmp_path,
+        eval_interval=2,
+        eval_prompt_data=["math", "data"],
+        eval_rollout_start_ratio=1.0,
+        num_rollout_per_epoch=5,
+    )
+    proposal = plan(session, control, SYNC_TARGET, update_weights_interval=2)
+    control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)
+    assert session.weight_sync_due(0)
+    session.report_weight_sync(0)
+    assert wait_for_scheduled_eval(session.args, 1) and session.weight_sync_due(1)
+    session.report_weight_sync(1)
+    assert not session.weight_sync_due(2)
+    session.report_weight_sync(3)
+    assert wait_for_scheduled_eval(session.args, 4) and session.weight_sync_due(4)
+
+
+@pytest.mark.asyncio
+async def test_hybrid_rollout_offload_keeps_per_step_weight_reload(tmp_path):
+    session, control = start(tmp_path, offload_rollout=True, sglang_speculative_algorithm=None)
+    assert SYNC_TARGET not in session.targets()
+    assert plan(session, control, SYNC_TARGET, update_weights_interval=2)["phase"] == "refused"
+    assert plan(session, control, CONCURRENCY_TARGET, request_concurrency=1)["phase"] == "planned"
+
+    async def prefetch(rollout_id, entered):
+        entered.set()
+        await session.before_generation(rollout_id)
+
+    await session.before_generation(0)
+    for step in range(2):
+        entered = asyncio.Event()
+        pending = asyncio.create_task(prefetch(step + 1, entered))
+        await entered.wait()
+        assert not pending.done()
+        session.report_weight_sync(step)
+        await asyncio.wait_for(pending, timeout=2)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"use_opd": True},
+        {"use_critic": True},
+        {"lora_rank": 8},
+        {"sglang_api_key": "test"},
+        {"eval_interval": 1},
+        {"offload_train": True},
+        {"sglang_enable_dp_attention": True},
+    ],
+)
+def test_engine_constraints_leave_dispatch_available(tmp_path, options):
+    session, control = start(tmp_path, sglang_speculative_algorithm=None, **options)
+    assert TP_TARGET not in session.targets()
+    assert plan(session, control, CONCURRENCY_TARGET, request_concurrency=1)["phase"] == "planned"
+
+
+@pytest.mark.parametrize("option", ["custom_generate_function_path", "use_agentic_rollout", "use_distributed_post"])
+def test_dispatch_requires_native_request_path(tmp_path, option):
+    with pytest.raises(ValueError, match=option):
+        start(tmp_path, **{option: True})

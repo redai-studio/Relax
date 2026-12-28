@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 from ray import serve
 
 from relax.components.base import Base
-from relax.components.recovery import RecoveryGate
+from relax.components.recovery import ROLE_DRAINED, RecoveryGate
 from relax.components.scale_api import (
     CancelAllScaleOutRequestsRequest,
     CancelAllScaleOutRequestsResponse,
@@ -31,6 +31,9 @@ from relax.engine.rollout.eval_overlap import (
     requires_eval_barrier,
     wait_for_scheduled_eval,
 )
+from relax.hot_tune.mode import maintenance_id
+from relax.hot_tune.rollout import update_directory
+from relax.hot_tune.rollout.service import install_rollout_routes, rollout_control
 from relax.utils import tracing
 from relax.utils.env import Envs
 from relax.utils.http_utils import _wrap_ipv6
@@ -39,6 +42,7 @@ from relax.utils.tq.lifecycle import attach_tq_client, training_partition_steps
 
 
 app = FastAPI()
+install_rollout_routes(app)
 
 
 # ===================== Scale-Out API Models =====================
@@ -306,6 +310,11 @@ class Rollout(Base):
             # deployment keeps an explicitly configured router port.
             config.sglang_router_ip = None
             config.sglang_router_port = None
+            if directory := update_directory(config):
+                from relax.hot_tune.rollout import replay_settings
+
+                vars(config).update(replay_settings(directory))
+                config._resume_rollout_updates = True
         self._resume_data_source = False
         self.healthy = healthy
 
@@ -316,6 +325,7 @@ class Rollout(Base):
         self.rollout_manager, self.num_rollout_per_epoch = create_rollout_manager(
             config, pg, data_source=data_source, runtime_env=runtime_env
         )
+        self._rollout_control = rollout_control(config)
         self.step = 0
         self.data_source = data_source
 
@@ -347,10 +357,9 @@ class Rollout(Base):
         self._logger.info(f"Checking whether to evaluate rollout {step}, should_eval: {should_eval}")
         return should_eval
 
-    async def run(self) -> None:
+    async def run(self) -> str | None:
         if self._run_task is not None and not self._run_task.done():
-            await self._run_task
-            return
+            return await self._run_task
         if self.config.rollout_global_dataset and not self._resume_data_source:
             try:
                 await self.rollout_manager.load.remote(self.step - 1)
@@ -362,8 +371,10 @@ class Rollout(Base):
                 ):
                     raise
 
+        if maintenance_id(self.config):
+            await self._recovery_gate.state.rollout_ready.remote(self.config.num_rollout - 1)
         self._run_task = asyncio.ensure_future(self._async_run())
-        await self._run_task
+        return await self._run_task
 
     def resume_data_source(self) -> None:
         self._resume_data_source = True
@@ -431,7 +442,7 @@ class Rollout(Base):
         if self._eval_error is not None:
             raise self._eval_error
 
-    async def _async_run(self) -> None:
+    async def _async_run(self) -> str | None:
         from relax.engine.sft.runtime import is_offline_mode
 
         # Offline training has no RL rollout loop. SFT can use a passive SGLang
@@ -478,6 +489,8 @@ class Rollout(Base):
                         break
 
                 local_step = await asyncio.to_thread(self._recovery_gate.admit, local_step)
+                if local_step is None:
+                    return ROLE_DRAINED
                 self.step = local_step
                 generation = self._recovery_gate.generation
                 with tracing.stages.rollout_step(step=local_step) as span:
