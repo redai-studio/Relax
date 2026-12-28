@@ -1121,6 +1121,9 @@ def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str | None):
         use_sequence_classification_lm_head_for_hf_load(ddp_model),
         megatron_bridge_utils.patch_megatron_model(ddp_model),
     ):
+        from relax.models import ensure_megatron_bridge_for_checkpoint
+
+        ensure_megatron_bridge_for_checkpoint(source_path)
         bridge = AutoBridge.from_hf_pretrained(source_path, trust_remote_code=True)
         fp8_source = validate_fp8_hf_import(bridge, optimizer)
         capture_original = optimizer is not None and (
@@ -1198,6 +1201,9 @@ def _save_lora_to_checkpoint(model, checkpoint_dir: str, args, bridge=None) -> N
         if bridge is None:
             from megatron.bridge import AutoBridge
 
+            from relax.models import ensure_megatron_bridge_for_checkpoint
+
+            ensure_megatron_bridge_for_checkpoint(args.hf_checkpoint)
             bridge = AutoBridge.from_hf_pretrained(args.hf_checkpoint, trust_remote_code=True)
         # Export this rank's owned adapter params (TP already gathered by the bridge);
         # cpu=True so the tensors can travel over the gloo gather below.

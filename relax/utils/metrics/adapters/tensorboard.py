@@ -11,10 +11,20 @@ from relax.utils.metrics.adapters.tensorboard_sync import TensorBoardEventSync
 from relax.utils.misc import SingletonMeta
 
 
-try:
-    from torch.utils.tensorboard import SummaryWriter
-except ImportError:
-    SummaryWriter = None
+SummaryWriter = None
+
+
+def _get_summary_writer_cls():
+    global SummaryWriter
+    if SummaryWriter is None:
+        try:
+            from torch.utils.tensorboard import SummaryWriter as _SummaryWriter
+
+            SummaryWriter = _SummaryWriter
+        except ImportError:
+            SummaryWriter = None
+    return SummaryWriter
+
 
 __all__ = ["_TensorboardAdapter"]
 
@@ -68,7 +78,7 @@ class _TensorboardAdapter(metaclass=SingletonMeta):
         if sync_interval > 0:
             event_sync = TensorBoardEventSync(Path(tensorboard_dir), sync_interval)
             try:
-                self._writer = SummaryWriter(str(event_sync.local_dir), flush_secs=sync_interval)
+                self._writer = _get_summary_writer_cls()(str(event_sync.local_dir), flush_secs=sync_interval)
                 event_sync.start()
             except Exception:
                 try:
@@ -82,7 +92,7 @@ class _TensorboardAdapter(metaclass=SingletonMeta):
             return
         os.makedirs(tensorboard_dir, exist_ok=True)
         logger.info(f"Saving tensorboard log to {tensorboard_dir}.")
-        self._writer = SummaryWriter(tensorboard_dir)
+        self._writer = _get_summary_writer_cls()(tensorboard_dir)
 
     def log(self, data, step):
         """Log data to tensorboard.

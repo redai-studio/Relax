@@ -75,6 +75,9 @@ class LoraAdapterSync:
         if self.bridge is None:
             from megatron.bridge import AutoBridge
 
+            from relax.models import ensure_megatron_bridge_for_checkpoint
+
+            ensure_megatron_bridge_for_checkpoint(self.args.hf_checkpoint)
             self.bridge = AutoBridge.from_hf_pretrained(self.args.hf_checkpoint, trust_remote_code=True)
         return self.bridge
 

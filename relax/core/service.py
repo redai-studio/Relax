@@ -148,13 +148,16 @@ class Service:
                 **ray_actor_options.get("resources", {}),
                 resource: 0.001,
             }
+        from relax.utils.config_serialization import dehydrate_config
+
+        wire_config = dehydrate_config(self.config)
         if self.data_source is not None:
             self.service = self.cls.options(ray_actor_options=ray_actor_options, max_constructor_retry_count=1).bind(
-                self.healthy, pgs, self.config, data_source=self.data_source, runtime_env=self.runtime_env
+                self.healthy, pgs, wire_config, data_source=self.data_source, runtime_env=self.runtime_env
             )
         else:
             self.service = self.cls.options(ray_actor_options=ray_actor_options, max_constructor_retry_count=1).bind(
-                self.healthy, pgs, self.num_gpus, self.config, self.role, runtime_env=self.runtime_env
+                self.healthy, pgs, self.num_gpus, wire_config, self.role, runtime_env=self.runtime_env
             )
         logger.info(f"[{self.role}] Deploying service...")
         self.handle = serve.run(self.service, name=self.role, route_prefix=f"/{self.role}")

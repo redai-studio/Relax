@@ -4,9 +4,11 @@
 # and https://github.com/OpenRLHF/OpenRLHF/blob/10c733694ed9fbb78a0a2ff6a05efc7401584d46/openrlhf/trainer/ppo_utils/experience_maker.py
 
 import contextlib
+import functools
 import math
 import os
 from argparse import Namespace
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +22,31 @@ from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
+
+
+def _lazy_torch_compile(**compile_kwargs: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Defer ``torch.compile`` wrapping until first call.
+
+    Calling ``@torch.compile`` at module import time eagerly imports
+    ``torch._inductor.compile_fx`` (~0.8s idle / ~2.5s under CPU contention)
+    in every process that transitively imports ``ppo_utils`` (driver, Rollout
+    Serve replica, RolloutManager, DataSource), even when none of these loss
+    kernels are ever invoked there.
+    """
+
+    def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        compiled: Callable[..., Any] | None = None
+
+        @functools.wraps(fn)
+        def _wrapper(*args: Any, **kwargs: Any) -> Any:
+            nonlocal compiled
+            if compiled is None:
+                compiled = torch.compile(fn, **compile_kwargs)
+            return compiled(*args, **kwargs)
+
+        return _wrapper
+
+    return _decorator
 
 
 def validate_ppo_config(config: Namespace) -> None:
@@ -102,7 +129,7 @@ def _read_latest_iter(load_path: str | None) -> int | None:
         return None
 
 
-@torch.compile(dynamic=True)
+@_lazy_torch_compile(dynamic=True)
 def compute_approx_kl(
     log_probs: torch.Tensor,
     log_probs_base: torch.Tensor,
@@ -214,7 +241,7 @@ def compute_gspo_kl(
     return ppo_kl
 
 
-@torch.compile(dynamic=True)
+@_lazy_torch_compile(dynamic=True)
 def compute_sapo_loss(
     ppo_kl: torch.Tensor,
     advantages: torch.Tensor,
@@ -275,7 +302,7 @@ def compute_sapo_loss(
     return pg_loss, clipfrac
 
 
-@torch.compile(dynamic=True)
+@_lazy_torch_compile(dynamic=True)
 def compute_cispo_loss(
     log_probs: torch.Tensor,
     ppo_kl: torch.Tensor,
@@ -338,7 +365,7 @@ def compute_cispo_loss(
     return pg_loss, clipfrac
 
 
-@torch.compile(dynamic=True)
+@_lazy_torch_compile(dynamic=True)
 def compute_rloo_loss(
     log_probs: torch.Tensor,
     advantages: torch.Tensor,
@@ -374,7 +401,7 @@ def compute_rloo_loss(
     return pg_loss, clipfrac
 
 
-@torch.compile(dynamic=True)
+@_lazy_torch_compile(dynamic=True)
 def compute_policy_loss(
     ppo_kl: torch.Tensor,
     advantages: torch.Tensor,

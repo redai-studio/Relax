@@ -29,7 +29,6 @@ from relax.distributed.checkpoint_service.config import DCSConfig, RoleInfo, Top
 from relax.distributed.checkpoint_service.coordinator.topology import TopologyManager
 from relax.utils.env import Envs
 from relax.utils.http_utils import _wrap_ipv6
-from relax.utils.utils import get_serve_url
 
 
 logger = logging.getLogger(__name__)
@@ -483,5 +482,7 @@ def create_dcs_deployment(
     if ray_actor_options is not None:
         deployment = deployment.options(ray_actor_options=ray_actor_options)
     coordinator = serve.run(deployment.bind(config=config), name="dcs_coordinator", route_prefix="/dcs_coordinator")
+    from relax.utils.utils import get_serve_url
+
     coordinator_url = get_serve_url("dcs_coordinator")
     return coordinator, coordinator_url
