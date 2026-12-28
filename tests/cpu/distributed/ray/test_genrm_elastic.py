@@ -160,6 +160,7 @@ def test_drain_yields_to_shutdown_without_losing_ownership(pool, expanded, monke
     backend = object.__new__(genrm._GenRMEnginePool)
     backend.all_engines, backend.nodes_per_engine = [actor], 1
     backend._elastic_drained, backend._elastic_replica = False, False
+    backend._shutdown_refs = {}
     backend.eviction_requested = expanded.eviction_requested
     pool._extra[1].pool = backend
     monkeypatch.setattr(genrm.ray, "kill", Mock())
@@ -182,6 +183,53 @@ def test_drain_yields_to_shutdown_without_losing_ownership(pool, expanded, monke
         assert status["status"] == "COMPLETED" and actor.drain_elastic.remote.call_count == 2
         assert len({call.kwargs["drain_id"] for call in actor.drain_elastic.remote.call_args_list}) == 1
     actor.shutdown_elastic.remote.assert_called_once()
+    assert not pool._retiring
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_forced_retirement_hands_pending_shutdown_to_close(pool, expanded, monkeypatch, expired):
+    from relax.distributed.ray import genrm
+
+    scale(pool, 3)
+    actor = Mock()
+    backend = object.__new__(genrm._GenRMEnginePool)
+    backend.all_engines, backend.nodes_per_engine = [actor], 1
+    backend._elastic_drained, backend._elastic_replica = False, False
+    backend._shutdown_refs = {}
+    pool._extra[2].pool = backend
+    kill = Mock()
+    monkeypatch.setattr(genrm.ray, "kill", kill)
+
+    pending = object()
+    actor.shutdown_elastic.remote.side_effect = [pending, object()]
+    waits = []
+    finished = False
+
+    def get(ref, *, timeout):
+        if ref is pending:
+            waits.append(timeout)
+            if not finished:
+                pool.stop_admission()
+                raise genrm.ray.exceptions.GetTimeoutError("exit still in flight")
+            if expired:
+                raise TimeoutError("backend exhausted the scale-in deadline")
+
+    monkeypatch.setattr(genrm.ray, "get", get)
+    assert scale(pool, 1, direction="in", force=True)["status"] == "FAILED"
+    assert len(waits) == 1 and waits[0] <= 1
+    expanded.retire_elastic.assert_not_called()
+    with pytest.raises(genrm.ray.exceptions.GetTimeoutError):
+        pool.close(force=True)
+    kill.assert_not_called()
+    assert pool._retiring[2].pool is backend
+    expanded.retire_elastic.assert_called_once()
+
+    actor.shutdown_elastic.remote.assert_called_once()
+    finished = True
+    pool.close(force=True)
+    assert actor.shutdown_elastic.remote.call_count == (2 if expired else 1)
+    kill.assert_called_once_with(actor)
+    expanded.retire_elastic.assert_called_once()
     assert not pool._retiring
 
 
@@ -402,6 +450,7 @@ def test_retire_during_blocked_startup(monkeypatch, stage):
     backend = object.__new__(genrm._GenRMEnginePool)
     actor = Mock()
     backend.all_engines, backend._placement_hosts, backend._elastic_replica = [actor], None, True
+    backend._shutdown_refs = {}
     backend._init_engines = Mock(side_effect=TimeoutError if stage == "init" else None)
     backend._wait_for_startup = Mock(side_effect=[TimeoutError] if stage == "session" else [[{}], TimeoutError])
     kill, get = Mock(), Mock()

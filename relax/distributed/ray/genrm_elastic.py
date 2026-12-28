@@ -747,6 +747,8 @@ class GenRMElasticPool:
             raise InterruptedError("GenRM shutdown will finish retiring this replica")
 
     def _retire(self, replica: ElasticReplica, deadline: float, *, closing: bool = False) -> None:
+        if not closing:
+            self._check_shutdown()
         if replica.pool is not None:
             replica.pool.retire_elastic(
                 deadline,
