@@ -104,6 +104,7 @@ class _GenRMEnginePool(MultiEngineManager):
         self._placement_hosts = None
         self._placement_nodes: tuple[str, ...] = ()
         self._elastic_drained = False
+        self._shutdown_refs: dict[int, ray.ObjectRef] = {}
         self._wait_for_startup = wait_for_startup or ray.get
 
         super().__init__(
@@ -291,14 +292,38 @@ class _GenRMEnginePool(MultiEngineManager):
                 # A gated child dies with its actor, so don't queue shutdown
                 # behind a blocked cache warmup or session handshake.
                 if not self._elastic_replica or self._placement_hosts is not None:
-                    timeout = remaining(deadline)
-                    ray.get(engine.shutdown_elastic.remote(timeout=timeout), timeout=timeout)
+                    self._shutdown_engine(rank, engine, deadline, poll)
             except ray.exceptions.RayActorError:
                 if not self._confirmed_gone(rank, deadline):
                     raise
             else:
                 ray.kill(engine)
             self.all_engines[rank] = None
+
+    def _shutdown_engine(self, rank: int, engine, deadline: float, poll: Callable[[], None] | None) -> None:
+        # Scale-in and close() share one lane. Keep the RPC across interruptions and local wait timeouts.
+        inherited = rank in self._shutdown_refs
+        while True:
+            if poll is not None:
+                poll()
+            timeout = remaining(deadline)
+            if rank not in self._shutdown_refs:
+                self._shutdown_refs[rank] = engine.shutdown_elastic.remote(timeout=timeout)
+            try:
+                ray.get(self._shutdown_refs[rank], timeout=min(0.05, timeout) if poll is not None else timeout)
+            except ray.exceptions.GetTimeoutError:
+                if poll is None:
+                    raise
+                continue
+            except Exception as exc:
+                del self._shutdown_refs[rank]
+                # Only a completed RPC can be retried with the new owner's deadline.
+                if inherited and isinstance(exc, TimeoutError):
+                    inherited = False
+                    continue
+                raise
+            del self._shutdown_refs[rank]
+            return
 
     def _confirmed_gone(self, rank: int, deadline: float) -> bool:
         from relax.utils.process_utils import check_server_session_exit
