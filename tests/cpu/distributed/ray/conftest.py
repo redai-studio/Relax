@@ -286,20 +286,9 @@ def mock_args():
 
 
 @pytest.fixture
-def patch_ray_get():
-    """Replace ``ray.get`` directly on the module to unwrap
-    :class:`AwaitableValue`.
-
-    Using ``patch("ray.get", ...)`` is unreliable when Ray is initialised
-    because Ray may wrap the function internally.  Directly replacing the
-    attribute on the module object is the safest approach.
-    """
-    _original = ray.get
-    ray.get = mock_ray_get
-    try:
-        yield
-    finally:
-        ray.get = _original
+def patch_ray_get(monkeypatch):
+    """Unwrap AwaitableValue and restore nested ray.get overrides in reverse order."""
+    monkeypatch.setattr(ray, "get", mock_ray_get)
 
 
 @pytest.fixture
