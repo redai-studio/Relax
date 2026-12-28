@@ -159,7 +159,13 @@ class RayTrainGroup:
 
         actor_impl = _resolve_train_actor_class(self.args)
 
-        TrainRayActor = ray.remote(runtime_env={"env_vars": env_vars})(actor_impl)
+        if self.args.train_backend == "fsdp_turbo":
+            from relax.backends.fsdp_turbo.worker import train_worker_runtime_env
+
+            worker_env = train_worker_runtime_env(self.args.turbo_config, env_vars)
+        else:
+            worker_env = {"env_vars": env_vars}
+        TrainRayActor = ray.remote(runtime_env=worker_env)(actor_impl)
         lock = Lock.options(**with_control_plane_affinity(self.args, {"num_cpus": 1, "num_gpus": 0})).remote()
         self._actor_lock = lock
 

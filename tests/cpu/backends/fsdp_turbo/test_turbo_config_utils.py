@@ -1,17 +1,32 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Tests for ``validate_fsdp_turbo_args`` engine-parallelism acceptance.
-
-The validator must accept attention-DP engines (``--sglang-attn-dp-size > 1``)
-and still reject engine-level data and pipeline parallelism.
-"""
+"""FSDPTurbo training worker setup and engine parallelism validation."""
 
 from __future__ import annotations
 
+import os
+import shlex
+import subprocess
 from types import SimpleNamespace
 
 import pytest
 
 from relax.backends.fsdp_turbo.turbo_config_utils import validate_fsdp_turbo_args
+from relax.backends.fsdp_turbo.worker import train_worker_runtime_env
+
+
+def test_ascendc_mhc_filters_only_the_conflicting_worker_vendor(monkeypatch):
+    key = "ASCEND_CUSTOM_OPP_PATH"
+    monkeypatch.setenv(key, "/submit/vendor")
+    runtime = train_worker_runtime_env('{"ops":{"mhc_pre_sinkhorn_premix":"ascendc"}}', {})
+    assert key not in runtime["env_vars"]
+    assert os.environ[key] == "/submit/vendor"
+
+    # The submitter and worker may have different custom operators and search order.
+    monkeypatch.setenv(key, "/worker/qsa:/worker/hyper_multicore_nn/:/other/hyper_multicore_nn_v2")
+    probe = "import os, sys; sys.stdout.write(os.environ[sys.argv[1]])"
+    result = subprocess.check_output([*shlex.split(runtime["py_executable"]), "-c", probe, key], text=True, timeout=15)
+    assert result == "/worker/qsa:/other/hyper_multicore_nn_v2"
+    assert "py_executable" not in train_worker_runtime_env('{"ops":{"mhc_pre_sinkhorn_premix":"eager"}}', {})
 
 
 def _rl_args(**overrides):

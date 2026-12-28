@@ -167,7 +167,6 @@ RUNTIME_ENV_JSON=$(python3 - <<'PY'
 import json
 import os
 import sysconfig
-from pathlib import Path
 
 runtime = json.loads(os.getenv("RUNTIME_ENV_JSON") or "{}")
 overrides = json.loads(os.getenv("_V41_RUNTIME_ENV_JSON") or "{}")
@@ -186,11 +185,10 @@ env["FSDP_TURBO_ROOT"] = os.environ["FSDP_TURBO_ROOT"]
 env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(p for part in paths for p in part.split(os.pathsep) if p))
 # Use CANN's training operators and the libtorch shipped with the active interpreter.
 env.setdefault("SGL_KERNEL_NPU_SKIP_STANDARD_OPP", "1")
-# HyperMulticore registers a different MhcPreSinkhorn tiler for the same CANN operator.
-opp_path = env.get("ASCEND_CUSTOM_OPP_PATH", os.getenv("ASCEND_CUSTOM_OPP_PATH", ""))
-env["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join(
-    path for path in opp_path.split(os.pathsep) if path and Path(path).name != "hyper_multicore_nn"
-)
+# Reused Serve controllers only see explicit overrides. Leave each worker's vendor paths intact by default.
+forwarded = env.get("RELAX_PROPAGATE_ENV_VARS", "").split(",")
+forwarded.extend(key for key in ("SGL_KERNEL_NPU_SKIP_STANDARD_OPP", "ASCEND_CUSTOM_OPP_PATH") if key in env)
+env["RELAX_PROPAGATE_ENV_VARS"] = ",".join(dict.fromkeys(filter(None, forwarded)))
 # Both bundled ray-job launchers install the Ray CLI wrapper and inject generic defaults.
 # A caller can also set ray-job mode directly with its own worker environment.
 ray_launcher = os.environ["RELAX_ENTRYPOINT_MODE"] == "ray-job" and "RELAX_REAL_RAY" in os.environ

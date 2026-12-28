@@ -6,6 +6,8 @@ Use the same Relax revision at `/root/Relax` on every host. If the image bundles
 
 Mount the composite BF16 checkpoint and the OpenSearch-VL SFT file at the same absolute paths on every host. The checkpoint includes the original configuration, indexed safetensors, vision weights, Engram tables, tokenizer and native encoding files. Each JSONL record contains `messages`, `images` and optional `tools`.
 
+With AscendC mHC enabled, each training worker excludes `hyper_multicore_nn` from its own operator search path. To override the worker path, set `ASCEND_CUSTOM_OPP_PATH` in `RUNTIME_ENV_JSON.env_vars` on submission.
+
 Run the [training script](../../scripts/training/sft/run-deepseek-v4.1-flash-sft-fsdp-turbo-256xnpu.sh) once on the Ray head. Set the checkpoint directory, JSONL path and inter-host network interface for your cluster.
 
 ```bash
