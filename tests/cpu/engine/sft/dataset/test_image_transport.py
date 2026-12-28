@@ -104,7 +104,7 @@ def test_image_refs_automatically_keep_pixel_payload_for_inline_rows(tmp_path: P
     with (
         # Force the K3 encoding branch so row 0 is eligible for the descriptor.
         patch("relax.engine.sft.dataset.streaming.is_kimi_k3_tokenizer", return_value=True),
-        patch("relax.engine.sft.dataset.streaming.render_with_loss_mask", return_value=short),
+        patch("relax.engine.sft.dataset.streaming.render_for_training", return_value=(*short, None)),
         patch(
             "relax.engine.sft.dataset.streaming.preprocess_multimodal",
             side_effect=[([1, 2, 3], dict(mm_inputs)), ([1, 2, 3], dict(mm_inputs))],
@@ -153,7 +153,7 @@ def test_image_refs_stamps_hf_kind_for_generic_processor_path(tmp_path: Path):
 
     short = (torch.tensor([1, 2, 3]), torch.tensor([0, 0, 1]))
     with (
-        patch("relax.engine.sft.dataset.streaming.render_with_loss_mask", return_value=short),
+        patch("relax.engine.sft.dataset.streaming.render_for_training", return_value=(*short, None)),
         patch("relax.engine.sft.dataset.streaming.render_to_text", return_value="rendered"),
         patch(
             "relax.engine.sft.dataset.streaming.preprocess_multimodal",
@@ -188,7 +188,7 @@ def test_image_refs_for_native_input_ids(tmp_path: Path, hf_rebuild_supported: b
     pixels = torch.zeros(4, 3)
     grid = torch.tensor([[1, 2, 4]])
     with (
-        patch("relax.engine.sft.dataset.streaming.render_with_loss_mask", return_value=short),
+        patch("relax.engine.sft.dataset.streaming.render_for_training", return_value=(*short, None)),
         patch("relax.engine.sft.dataset.streaming.qwen4_chat_encoder", return_value=MagicMock()),
         patch("relax.engine.sft.dataset.streaming.render_to_text") as render_text,
         patch(

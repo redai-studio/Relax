@@ -2373,12 +2373,22 @@ class DeviceDirectBackend(CommBackend):
         named_tensors.clear()
 
         def _send_expert_bucket() -> None:
-            flattened = [pair for rank_params in all_gathered_params for pair in rank_params]
+            if self._use_bridge:
+                from .shard_p2p.unified_source import iter_bridge_experts
+
+                # Raw receivers also need one global tensor per stacked expert
+                # parameter. Rollout exclusions never apply to ActorFwd/Ref.
+                experts = iter_bridge_experts(
+                    all_gathered_params, self._bridge_converter, skip_rollout_names if rollout_only else frozenset()
+                )
+            else:
+                experts = (pair for rank_params in all_gathered_params for pair in rank_params)
             if not rollout_only:
-                self._update_bucket_weights_from_distributed_for_actor_fwd_ref(flattened)
+                experts = list(experts)
+                self._update_bucket_weights_from_distributed_for_actor_fwd_ref(experts)
             if not actor_fwd_only:
                 converted_hf_tensors = []
-                for name, param in flattened:
+                for name, param in experts:
                     if name in skip_rollout_names:
                         continue
                     if self._use_bridge:
@@ -2390,7 +2400,6 @@ class DeviceDirectBackend(CommBackend):
                 if converted_hf_tensors:
                     self._update_bucket_weights_from_distributed(converted_hf_tensors, pbar)
                     converted_hf_tensors.clear()
-            flattened.clear()
 
         self._sync_pp_src_action(_send_expert_bucket, context="expert bucket weight update")
         all_gathered_params.clear()
