@@ -15,6 +15,10 @@ Because `288` routed experts is not divisible by `128` or `64`, `configs/turbo_c
 - **Frozen visual exclusion**: `model.visual.*` is frozen via `--freeze-params-name-list '^model[.]visual[.]'`, replicated in BF16 on each NPU, and dynamically excluded from FSDP collectives (`_exclude_frozen_visual_from_fsdp`) so image-bearing and text-only microbatches execute independently across ranks.
 - **No MTP draft or auxiliary router loss**: `build_glm5_next_turbo` forces `num_nextn_predict_layers=0`, `index_share_for_mtp_iteration=False`, `output_router_logits=False`, and `router_aux_loss_coef=0.0`, and verifies that no MTP draft parameters (`layers.45.*`) are materialized.
 
+## Context Parallel (Ulysses)
+
+GLM-5.3-Flash SFT supports Ulysses CP through the native forwards in `fsdp_turbo.models.glm5_next`: raise `distributed.ulysses_parallel_size` (it must divide the 64 attention/KDA heads) while keeping `tensor_parallel_size: 1`, `kcp_parallel_size: 1`, `kv_allgather_parallel_size: 1`, and the explicit empty `cp_plan` patch lists from `128die.yaml` (`ulysses_function_patches: []` is required because the CP forwards are built in). The Turbo data group size becomes `world_size / ulysses_parallel_size`, so `--global-batch-size` must be divisible by it.
+
 ## Run from the Relax Root
 
 Start a single externally managed Ray cluster across all 8 hosts (one head on the primary node, seven workers joining the head, each registering 16 NPUs), then submit once from the head node.

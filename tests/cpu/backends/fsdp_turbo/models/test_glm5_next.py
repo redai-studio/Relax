@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import json
+import sys
+import types
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -45,10 +47,109 @@ def test_is_glm5_next_and_layer_type_normalization() -> None:
         normalize_glm5_next_layer_types(["linear_attention", "unknown_attention"])
 
 
+class _FakeSequencePartitionPlan:
+    """Minimal copy of FSDPTurbo's contiguous CP partition plan."""
+
+    def __init__(self, global_length: int, cp_size: int, rank: int, zigzag: bool = False) -> None:
+        assert not zigzag
+        self.global_length = global_length
+        self.cp_size = cp_size
+        self.rank = rank
+        self.padded_length = (global_length + cp_size - 1) // cp_size * cp_size
+        width = self.padded_length // cp_size
+        self._owned_intervals = ((rank * width, (rank + 1) * width),)
+
+    @property
+    def owned_intervals(self) -> tuple[tuple[int, int], ...]:
+        return self._owned_intervals
+
+
+def _fake_pad_tensor_to_length(
+    tensor: torch.Tensor, dim: int, padded_length: int, pad_value: float = 0
+) -> torch.Tensor:
+    pad_size = padded_length - tensor.size(dim)
+    if pad_size < 0:
+        raise ValueError("padded_length must not be shorter than the input axis.")
+    if pad_size == 0:
+        return tensor
+    shape = list(tensor.shape)
+    shape[dim] = padded_length
+    output = torch.full(shape, pad_value, dtype=tensor.dtype, device=tensor.device)
+    output.narrow(dim, 0, tensor.size(dim)).copy_(tensor)
+    return output
+
+
+def _fake_pad_tensor_to_group(tensor: torch.Tensor, group, dim: int, pad_value: float = 0) -> torch.Tensor:
+    world_size = dist.get_world_size(group)
+    padded_length = (tensor.size(dim) + world_size - 1) // world_size * world_size
+    return _fake_pad_tensor_to_length(tensor, dim, padded_length, pad_value)
+
+
+def _fake_split_tensor_to_group(tensor: torch.Tensor, group, dim: int = 1) -> torch.Tensor:
+    world_size = dist.get_world_size(group)
+    rank = dist.get_rank(group)
+    width = tensor.size(dim) // world_size
+    return tensor.narrow(dim, rank * width, width).clone()
+
+
+class _FakeAllReduceForwardBackward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, tensor: torch.Tensor, group) -> torch.Tensor:
+        ctx.group = group
+        output = tensor.clone()
+        dist.all_reduce(output, op=dist.ReduceOp.SUM, group=group)
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        return grad_output * dist.get_world_size(ctx.group), None
+
+
+def _cp_fake_modules() -> dict[str, types.ModuleType]:
+    """Register minimal FSDPTurbo CP helpers when the package is absent."""
+
+    def module(name: str, **attrs: Any) -> types.ModuleType:
+        mod = types.ModuleType(name)
+        mod.__dict__.update(attrs)
+        mod.__path__ = []  # type: ignore[attr-defined]
+        return mod
+
+    root = module("fsdp_turbo")
+    distributed = module("fsdp_turbo.distributed")
+    context_parallel = module("fsdp_turbo.distributed.context_parallel")
+    sequence_partition = module(
+        "fsdp_turbo.distributed.context_parallel.sequence_partition",
+        SequencePartitionPlan=_FakeSequencePartitionPlan,
+        pad_tensor_to_length=_fake_pad_tensor_to_length,
+    )
+    batch = module(
+        "fsdp_turbo.distributed.context_parallel.batch",
+        pad_tensor_to_group=_fake_pad_tensor_to_group,
+        split_tensor_to_group=_fake_split_tensor_to_group,
+    )
+    loss = module(
+        "fsdp_turbo.distributed.context_parallel.loss",
+        cp_all_reduce_forward_backward=lambda tensor, group: _FakeAllReduceForwardBackward.apply(tensor, group),
+    )
+    root.distributed = distributed
+    distributed.context_parallel = context_parallel
+    context_parallel.sequence_partition = sequence_partition
+    context_parallel.batch = batch
+    context_parallel.loss = loss
+    return {
+        root.__name__: root,
+        distributed.__name__: distributed,
+        context_parallel.__name__: context_parallel,
+        sequence_partition.__name__: sequence_partition,
+        batch.__name__: batch,
+        loss.__name__: loss,
+    }
+
+
 class _Glm5NextStub(nn.Module):
     """Minimal FSDPTurbo-like wrapper around a real linear lm_head."""
 
-    def __init__(self, hidden_dim: int = 1, vocab_size: int = 2) -> None:
+    def __init__(self, hidden_dim: int = 1, vocab_size: int = 2, *, cp_size: int = 1, cp_rank: int = 0) -> None:
         super().__init__()
         self.lm_head = nn.Linear(hidden_dim, vocab_size, bias=False)
         if hidden_dim == 1 and vocab_size == 2:
@@ -56,6 +157,8 @@ class _Glm5NextStub(nn.Module):
         self.visual_param = nn.Parameter(torch.ones(1, dtype=torch.bfloat16), requires_grad=False)
         visual = nn.Module()
         visual.register_parameter("proj", self.visual_param)
+        self.cp_size = cp_size
+        self.cp_rank = cp_rank
         self.seen_pixel_dtypes: list[torch.dtype] = []
         self.head_input_shapes: list[tuple[int, ...]] = []
 
@@ -80,6 +183,16 @@ class _Glm5NextStub(nn.Module):
             .expand(bsz, seqlen, hidden_dim)
             .clone()
         )
+        if self.cp_size > 1:
+            from fsdp_turbo.distributed.context_parallel.sequence_partition import (
+                SequencePartitionPlan,
+                pad_tensor_to_length,
+            )
+
+            plan = SequencePartitionPlan(seqlen, self.cp_size, self.cp_rank)
+            hidden = pad_tensor_to_length(hidden, 1, plan.padded_length)
+            start, end = plan.owned_intervals[0]
+            hidden = hidden[:, start:end].contiguous()
         logits = self.lm_head(hidden)
         self.head_input_shapes.append(tuple(logits.shape))
         return SimpleNamespace(logits=logits)
@@ -168,6 +281,183 @@ def test_glm5_next_zero_supervised_tokens_preserves_grad_graph() -> None:
     loss.backward()
     torch.testing.assert_close(model.lm_head.weight.grad, torch.zeros_like(model.lm_head.weight))
     assert model.head_input_shapes[-1] == (1, 1, 2)
+
+
+def test_glm5_next_cp_aligns_local_targets_with_padded_shards(monkeypatch) -> None:
+    for name, module in _cp_fake_modules().items():
+        monkeypatch.setitem(sys.modules, name, module)
+    from relax.backends.fsdp_turbo import model_utils
+
+    torch.manual_seed(5)
+    ref = _Glm5NextStub(hidden_dim=4, vocab_size=11)
+    models = [_Glm5NextStub(hidden_dim=4, vocab_size=11, cp_size=2, cp_rank=rank) for rank in range(2)]
+    for model in models:
+        model.lm_head.weight.data.copy_(ref.lm_head.weight.data)
+    input_ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7]])
+    attention_mask = torch.ones_like(input_ids)
+    targets = torch.full((1, 6), -100, dtype=torch.long)
+    targets[0, [0, 2, 4, 5]] = torch.tensor([2, 4, 6, 7])
+    cpu = torch.device("cpu")
+
+    monkeypatch.setattr(model_utils, "_ulysses_cp_context", lambda: (None, 0, 1))
+    full_nll = glm5_next_adapter.glm5_next_token_nll(ref, input_ids, attention_mask, targets, {}, cpu)
+    assert full_nll.shape == (1, 6)
+    assert ref.head_input_shapes[-1] == (1, 4, 11)
+
+    local_nlls = []
+    for rank, model in enumerate(models):
+        monkeypatch.setattr(model_utils, "_ulysses_cp_context", lambda rank=rank: (None, rank, 2))
+        local_nll = glm5_next_adapter.glm5_next_token_nll(model, input_ids, attention_mask, targets, {}, cpu)
+        assert local_nll.shape == (1, 4)
+        assert model.head_input_shapes[-1] == (1, 2, 11)
+        local_nlls.append(local_nll.detach())
+    # The odd sequence length is padded to the CP multiple on both ranks and
+    # the two local shards reassemble the full-target NLL.
+    combined = torch.cat(local_nlls, dim=1)
+    torch.testing.assert_close(combined, F.pad(full_nll.detach(), (0, 2), value=0.0), atol=1e-5, rtol=1e-5)
+
+
+def test_glm5_next_cp_zero_supervised_rank_returns_local_shape(monkeypatch) -> None:
+    for name, module in _cp_fake_modules().items():
+        monkeypatch.setitem(sys.modules, name, module)
+    from relax.backends.fsdp_turbo import model_utils
+
+    torch.manual_seed(5)
+    ref = _Glm5NextStub(hidden_dim=4, vocab_size=11)
+    models = [_Glm5NextStub(hidden_dim=4, vocab_size=11, cp_size=2, cp_rank=rank) for rank in range(2)]
+    for model in models:
+        model.lm_head.weight.data.copy_(ref.lm_head.weight.data)
+    input_ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7]])
+    attention_mask = torch.ones_like(input_ids)
+    targets = torch.full((1, 6), -100, dtype=torch.long)
+    targets[0, [0, 2]] = torch.tensor([2, 4])
+    cpu = torch.device("cpu")
+
+    monkeypatch.setattr(model_utils, "_ulysses_cp_context", lambda: (None, 0, 1))
+    full_nll = glm5_next_adapter.glm5_next_token_nll(ref, input_ids, attention_mask, targets, {}, cpu)
+
+    monkeypatch.setattr(model_utils, "_ulysses_cp_context", lambda: (None, 0, 2))
+    rank0_nll = glm5_next_adapter.glm5_next_token_nll(models[0], input_ids, attention_mask, targets, {}, cpu)
+    monkeypatch.setattr(model_utils, "_ulysses_cp_context", lambda: (None, 1, 2))
+    rank1_nll = glm5_next_adapter.glm5_next_token_nll(models[1], input_ids, attention_mask, targets, {}, cpu)
+    assert rank1_nll.shape == (1, 4)
+    assert rank1_nll.requires_grad
+    assert models[1].head_input_shapes[-1] == (1, 1, 11)
+    torch.testing.assert_close(rank1_nll, torch.zeros_like(rank1_nll))
+    rank1_nll.sum().backward()
+    torch.testing.assert_close(models[1].lm_head.weight.grad, torch.zeros_like(models[1].lm_head.weight))
+    combined = torch.cat([rank0_nll.detach(), rank1_nll.detach()], dim=1)
+    torch.testing.assert_close(combined, F.pad(full_nll.detach(), (0, 2), value=0.0), atol=1e-5, rtol=1e-5)
+
+
+def _glm5_next_cp_sft_worker(rank: int, world_size: int, store_uri: str) -> None:
+    dist.init_process_group(
+        "gloo", init_method=store_uri, rank=rank, world_size=world_size, timeout=timedelta(seconds=60)
+    )
+    try:
+        sys.modules.update(_cp_fake_modules())
+        from relax.backends.fsdp_turbo import model_utils
+        from relax.backends.fsdp_turbo.sft_options import SFTModelOptions, set_sft_model_options
+
+        group = dist.group.WORLD
+        torch.manual_seed(7)
+        ref_model = _Glm5NextStub(hidden_dim=4, vocab_size=11)
+        cp_model = _Glm5NextStub(hidden_dim=4, vocab_size=11, cp_size=world_size, cp_rank=rank)
+        cp_model.lm_head.weight.data.copy_(ref_model.lm_head.weight.data)
+        options = SFTModelOptions(use_supervised_projection=True, visual_dtype=torch.bfloat16)
+        set_sft_model_options(ref_model.model, options)
+        set_sft_model_options(cp_model.model, options)
+        batch = {
+            "tokens": [
+                torch.tensor([1, 2, 3, 4, 5, 6, 7]),
+                torch.tensor([2, 3, 4, 5, 6]),
+            ],
+            "total_lengths": [7, 5],
+            "loss_masks": [
+                torch.tensor([0, 1, 1, 1, 0, 1, 1], dtype=torch.float32),
+                torch.tensor([0, 0, 1, 1, 1], dtype=torch.float32),
+            ],
+        }
+        cpu = torch.device("cpu")
+        step_tokens = model_utils.sft_step_supervised_tokens(batch)
+        assert step_tokens > 0
+
+        model_utils._ulysses_cp_context = lambda: (None, 0, 1)
+        ref_loss, ref_metrics = sft_microbatch_loss(
+            ref_model, batch, [0, 1], cpu, 2, per_token_loss=True, step_token_count=step_tokens
+        )
+        ref_loss.backward()
+        ref_grad = ref_model.lm_head.weight.grad.detach().clone()
+        ref_nll, ref_count = sft_microbatch_nll_stats(ref_model, batch, [0, 1], cpu)
+
+        model_utils._ulysses_cp_context = lambda: (group, rank, world_size)
+        cp_loss, cp_metrics = sft_microbatch_loss(
+            cp_model, batch, [0, 1], cpu, 2, per_token_loss=True, step_token_count=step_tokens
+        )
+        torch.testing.assert_close(cp_loss.detach(), ref_loss.detach(), atol=1e-5, rtol=1e-5)
+        assert cp_metrics["nll_sum"] == pytest.approx(ref_metrics["nll_sum"])
+        assert cp_metrics["token_count"] == pytest.approx(ref_metrics["token_count"])
+        cp_loss.backward()
+        grad = cp_model.lm_head.weight.grad.detach().clone()
+        # FSDP averages parameter gradients across the CP ranks; sum then
+        # divide by the world size to reconstruct the full-sequence gradient.
+        dist.all_reduce(grad, op=dist.ReduceOp.SUM, group=group)
+        grad /= world_size
+        torch.testing.assert_close(grad, ref_grad, atol=1e-5, rtol=1e-5)
+
+        cp_nll, cp_count = sft_microbatch_nll_stats(cp_model, batch, [0, 1], cpu)
+        assert cp_nll == pytest.approx(ref_nll)
+        assert cp_count == ref_count
+    finally:
+        dist.destroy_process_group()
+
+
+def test_glm5_next_sft_cp_matches_full_loss_and_gradients(tmp_path: Path) -> None:
+    torch.multiprocessing.spawn(
+        _glm5_next_cp_sft_worker,
+        args=(2, (tmp_path / "store").as_uri()),
+        nprocs=2,
+    )
+
+
+def test_glm5_next_config_validation_allows_ulysses_cp() -> None:
+    def _config(*, chunk_loss: bool = False, **distributed_overrides: Any) -> SimpleNamespace:
+        distributed = {
+            "tensor_parallel_size": 1,
+            "ulysses_parallel_size": 2,
+            "expert_parallel_size": 16,
+            "expert_fully_shard_parallel_size": 1,
+        }
+        distributed.update(distributed_overrides)
+        return SimpleNamespace(
+            distributed=SimpleNamespace(**distributed),
+            model=SimpleNamespace(skip_weight_load=False, mtp_num_layers=0),
+            memory=SimpleNamespace(chunk_loss=chunk_loss),
+        )
+
+    args = SimpleNamespace(loss_type="sft")
+    assert glm5_next_adapter._validate_glm5_next_config(args, _config()) == 1
+    with pytest.raises(ValueError, match="requires TP=1"):
+        glm5_next_adapter._validate_glm5_next_config(args, _config(tensor_parallel_size=2))
+    with pytest.raises(ValueError, match="ulysses_parallel_size >= 1"):
+        glm5_next_adapter._validate_glm5_next_config(args, _config(ulysses_parallel_size=0))
+    with pytest.raises(ValueError, match="does not support memory.chunk_loss"):
+        glm5_next_adapter._validate_glm5_next_config(args, _config(chunk_loss=True))
+
+
+def test_validate_turbo_config_accepts_glm5_native_cp() -> None:
+    from relax.backends.fsdp_turbo.turbo_config_utils import validate_turbo_config
+
+    config = SimpleNamespace(
+        distributed=SimpleNamespace(ulysses_parallel_size=2, tensor_parallel_size=1),
+        module_patches=[],
+        model=SimpleNamespace(mtp_num_layers=0),
+        memory=SimpleNamespace(chunk_loss=False),
+        relax_performance=SimpleNamespace(use_packing=False),
+    )
+    with pytest.raises(ValueError, match="module_patches"):
+        validate_turbo_config(config, allow_cp=True, native_cp=False)
+    validate_turbo_config(config, allow_cp=True, native_cp=is_glm5_next(SimpleNamespace(model_type="glm5_next")))
 
 
 def _build_tiny_glm5_model() -> nn.Module:
@@ -706,6 +996,8 @@ def test_glm5_next_128die_config_and_build_guards(monkeypatch, tmp_path: Path) -
                 n_routed_experts=288,
                 moe_intermediate_size=2048,
                 hidden_size=4096,
+                num_attention_heads=64,
+                linear_num_heads=64,
                 layer_types=layer_types,
                 num_nextn_predict_layers=1,
                 index_share_for_mtp_iteration=True,
@@ -743,7 +1035,7 @@ def test_glm5_next_128die_config_and_build_guards(monkeypatch, tmp_path: Path) -
     monkeypatch.setattr(glm5_next_adapter, "ensure_glm5_kda_backend", lambda **_k: "stub")
     monkeypatch.setattr("relax.utils.device.make_current_torch_device", lambda: torch.device("cpu"))
 
-    def _make_cfg(*, num_layers: int = 45, ep: int = 16, efsdp: int = 8, swap_inputs: bool = True):
+    def _make_cfg(*, num_layers: int = 45, ep: int = 16, efsdp: int = 8, swap_inputs: bool = True, cp: int = 1):
         return SimpleNamespace(
             model=SimpleNamespace(
                 num_hidden_layers=num_layers,
@@ -752,7 +1044,7 @@ def test_glm5_next_128die_config_and_build_guards(monkeypatch, tmp_path: Path) -
                 use_fused_clipped_swiglu=False,
             ),
             distributed=SimpleNamespace(
-                ulysses_parallel_size=1,
+                ulysses_parallel_size=cp,
                 tensor_parallel_size=1,
                 expert_parallel_size=ep,
                 expert_fully_shard_parallel_size=efsdp,
@@ -787,6 +1079,9 @@ def test_glm5_next_128die_config_and_build_guards(monkeypatch, tmp_path: Path) -
     with pytest.raises(ValueError, match="layer_types length"):
         build_glm5_next_turbo(args, _make_cfg(num_layers=45, ep=16, efsdp=8, swap_inputs=True), torch.float32)
     state["layer_types"] = None
+
+    with pytest.raises(ValueError, match="ulysses_parallel_size 3 must divide num_attention_heads=64"):
+        build_glm5_next_turbo(args, _make_cfg(cp=3), torch.float32)
 
     state["swap_manager"] = None
     with pytest.raises(RuntimeError, match="turbo.swap_manager with step_end"):

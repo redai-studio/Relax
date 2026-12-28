@@ -302,8 +302,9 @@ def validate_turbo_config(config: FSDPTurboConfig, allow_cp: bool = False, nativ
             raise ValueError(
                 "Ulysses context parallel requires module_patches that shard the fused sequence "
                 "across the ulysses group inside the model forward, or a model built from "
-                "fsdp_turbo's consolidated modeling (qwen4_exp modeling_qwen4_exp) whose forward "
-                "shards natively — Relax feeds whole samples and never splits batches externally."
+                "fsdp_turbo's consolidated modeling (qwen4_exp modeling_qwen4_exp or glm5_next "
+                "modeling_glm5_next) whose forward shards natively — Relax feeds whole samples "
+                "and never splits batches externally."
             )
 
 
