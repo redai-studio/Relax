@@ -19779,10 +19779,18 @@ index 93db9fe..0721e54 100644
          self.layer_transfer_counter = None
 
 diff --git a/python/sglang/srt/models/mimo_v2.py b/python/sglang/srt/models/mimo_v2.py
-index de9bc0b..6f0aead 100644
+index de9bc0b..b48efb9 100644
 --- a/python/sglang/srt/models/mimo_v2.py
 +++ b/python/sglang/srt/models/mimo_v2.py
-@@ -1342,17 +1342,8 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
+@@ -427,6 +427,7 @@ class MiMoV2MoE(nn.Module):
+
+         self.topk = TopK(
+             top_k=config.num_experts_per_tok,
++            layer_id=self.layer_id,
+             renormalize=config.norm_topk_prob,
+             use_grouped_topk=True,
+             num_expert_group=config.n_group,
+@@ -1342,17 +1343,8 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
              "forward() should not be called in encoder_only mode"
          )
 
@@ -19802,7 +19810,7 @@ index de9bc0b..6f0aead 100644
                  input_ids=input_ids,
                  forward_batch=forward_batch,
                  language_model=self.model,
-@@ -1361,7 +1352,7 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
+@@ -1361,7 +1353,7 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
                  pp_proxy_tensors=pp_proxy_tensors,
              )
          else:
@@ -19811,7 +19819,7 @@ index de9bc0b..6f0aead 100644
                  input_ids,
                  positions,
                  forward_batch,
-@@ -1369,17 +1360,24 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
+@@ -1369,17 +1361,24 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
                  pp_proxy_tensors=pp_proxy_tensors,
              )
 

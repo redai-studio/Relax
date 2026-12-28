@@ -44,7 +44,7 @@ from relax.agentic.stage_recorder import (
 from relax.utils.agentic_obs import merge_train_updates, resolve_agentic_obs_config
 from relax.utils.agentic_obs.writers import close_observation_writers
 from relax.utils.training.data_fields import build_data_fields
-from relax.utils.types import Sample
+from relax.utils.types import Sample, WeightVersionSpan
 
 
 class _FakeTokenizer:
@@ -97,11 +97,13 @@ def _obs_args(tmp_path: Path, **overrides: Any) -> Namespace:
         "agentic_obs_run_id": "run_test",
         "agentic_obs_train_generation_id": "generation",
         "dump_agentic_obs_media": False,
+        "agent_env": [],
         "agentic_prelaunch": False,
         "agentic_runtime_groups": None,
         "agentic_native_replay_dir": None,
         "agentic_program_admission": False,
         "num_rollout": 10,
+        "n_samples_per_prompt": 1,
         "rollout_batch_size": None,
         "agentic_custom_advantage_path": None,
         "reward_key": None,
@@ -132,7 +134,6 @@ def _obs_args(tmp_path: Path, **overrides: Any) -> Namespace:
 def _two_turn_forest() -> tuple[SessionForest, str]:
     """Build a forest whose export lineage is root -> obs -> resp -> obs ->
     resp."""
-
     forest = SessionForest.create_empty(
         session_id="shard_3.session-abcdef",
         group_index=2,
@@ -1094,7 +1095,10 @@ def test_shard_export_preserves_rollout_identity(tmp_path, rollout_module, rollo
     from relax.utils.tracing.agentic import SessionTrace
 
     args = _obs_args(tmp_path)
-    forest, _ = _two_turn_forest()
+    forest, leaf_hash = _two_turn_forest()
+    first_response = next(node for node in forest.lineage(leaf_hash) if node.kind == "resp")
+    diagnostics = {"tool_parse_error": "Incomplete tool call", "tool_calls_executed": False}
+    first_response.export_metadata_patch["response_parser"] = diagnostics
     shard_type = AgenticSessionShard.__ray_metadata__.modified_class
     shard = object.__new__(shard_type)
     shard.args = args
@@ -1124,6 +1128,10 @@ def test_shard_export_preserves_rollout_identity(tmp_path, rollout_module, rollo
     assert record["rollout_mode"] == rollout_mode
     assert transport.exports[0]["sample_payload"]["session_id"] == "original-session"
     assert record["sample_export_id"] == str(transport.exports[0]["sample_payload"]["sample_export_id"])
+    first_turn, last_turn = record["agentic_trace"]["turns"]
+    assert first_turn["response_parser"] == diagnostics
+    assert "response_parser" not in last_turn
+    assert "response_parser" not in transport.exports[0]["sample_payload"]["metadata"]
 
 
 def _read_session_pair(args, session_id):
@@ -1282,11 +1290,16 @@ async def test_session_abandoned_retry_closes_the_original_stage(tmp_path, monke
     assert end["export_ids"] == []
 
 
-def test_eval_rollout_records_dataset_and_eval_reward(tmp_path, rollout_module, monkeypatch):
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_eval_rollout_records_dataset_and_eval_reward(tmp_path, rollout_module, monkeypatch, hybrid):
     datasets = [SimpleNamespace(name=name, n_samples_per_eval_prompt=1) for name in ("dataset_a", "dataset_b")]
     args = _obs_args(
         tmp_path,
         eval_datasets=datasets,
+        use_agentic_rollout=True,
+        fully_async=True,
+        hybrid=hybrid,
+        eval_interval=2,
         reward_key="train",
         eval_reward_key="eval",
         group_rm=False,
@@ -1332,6 +1345,7 @@ def test_eval_rollout_records_dataset_and_eval_reward(tmp_path, rollout_module, 
     assert result.data["dataset_b"]["rewards"] == [1.5]
     assert result.metrics["eval/dataset_a/agentic/startup/first_ir_ready_count"] == 1.0
     assert result.metrics["eval/dataset_b/agentic/startup/first_ir_ready_count"] == 2.0
+    assert runtime.collect_agentic_kv_metrics.await_count == (0 if hybrid else 1)
     assert runtime.shutdown.await_count == 2
 
 
@@ -1446,10 +1460,9 @@ def test_update_exception_does_not_run_a_collective_or_commit(tmp_path, fake_mpu
     fake_mpu()
     monkeypatch.setattr(torch.distributed, "all_gather_object", lambda *a, **kw: pytest.fail("unexpected gather"))
     args = _train_args(tmp_path)
-    with pytest.raises(RuntimeError, match="forward failed"):
-        with train_hooks.observe_train_step(args, 1, 0):
-            train_hooks.capture_training_input(_rollout_data([1]))
-            raise RuntimeError("forward failed")
+    with pytest.raises(RuntimeError, match="forward failed"), train_hooks.observe_train_step(args, 1, 0):
+        train_hooks.capture_training_input(_rollout_data([1]))
+        raise RuntimeError("forward failed")
     train_hooks.close_train_appenders()
     close_observation_writers()
     config = resolve_agentic_obs_config(args)
@@ -1597,7 +1610,7 @@ def test_runtime_group_ids_survive_tq_shapes(layout):
     from relax.utils.utils import dict_to_tensordict
 
     groups = ["train:组:1", "eval:dataset:group:2000"]
-    rows = [list(group.encode("utf-8")) + [0] for group in groups]
+    rows = [[*group.encode("utf-8"), 0] for group in groups]
     if layout == "dense":
         values = dict_to_tensordict({"agentic_group_ids": rows}, 2)["agentic_group_ids"]
     else:
@@ -1618,7 +1631,7 @@ def test_transfer_failure_distinguishes_rejection_from_unknown(
         if put_started:
             kwargs["on_put_started"]()
         if cancelled:
-            raise asyncio.CancelledError()
+            raise asyncio.CancelledError
         raise RuntimeError("transfer unavailable")
 
     monkeypatch.setattr(rollout_module, "_transfer_batch_to_data_system", transfer)
@@ -2009,7 +2022,7 @@ def test_streaming_parquet_slice_preserves_prompt_source(tmp_path, row_slice, ex
     assert [snapshot_source(reader[i], metadata_key="metadata", split="train") for i in range(len(reader))] == (
         expected_sources
     )
-    indices = list(reversed(range(len(reader)))) + [0]
+    indices = [*reversed(range(len(reader))), 0]
     batch = list(reader.iter_batch(indices))
     assert [i for i, _ in batch] == indices
     assert [snapshot_source(row, metadata_key="metadata", split="train") for _, row in batch] == [
@@ -2715,6 +2728,15 @@ def test_all_six_streams_join_from_prompt_to_committed_update(tmp_path, rollout_
         shard._trajectory_recorder.next_sample_export_id()  # Exercise a nonzero low bit across the artifact boundary.
         forest, leaf_hash = _two_turn_forest()
         forest.lineage(leaf_hash)[2].weight_version_delta.append("v1")
+        # forest.lineage includes the synthetic root at index 0, so the two resp
+        # nodes sit at forest-side indices 2 and 4. The second span exercises
+        # the unknown-version (None) path through the JSONL boundary.
+        forest.lineage(leaf_hash)[2].weight_version_spans.append(
+            WeightVersionSpan(version="v1", token_start=0, token_end=1, attempt_seq=0)
+        )
+        forest.lineage(leaf_hash)[4].weight_version_spans.append(
+            WeightVersionSpan(version=None, token_start=0, token_end=2, attempt_seq=0)
+        )
         forest.session_id = session.session_id
         session.forest = forest
         inventory.record_group("g", [Sample(prompt="hi", group_index=2, index=5)], ["s"])
@@ -2787,7 +2809,7 @@ def test_all_six_streams_join_from_prompt_to_committed_update(tmp_path, rollout_
     export_id = trajectory["sample_export_id"]
     assert export_id == str(sample.sample_export_id)
     assert int(export_id) >> 56 == 15 and int(export_id) & 1
-    assert trajectory["schema_version"] == "3.0.0" and trajectory["run_id"] == "run_test"
+    assert trajectory["schema_version"] == "3.2.0" and trajectory["run_id"] == "run_test"
     assert trajectory["sample_index"] == 5 and "index" not in trajectory
     assert trajectory["group_index"] == 2 and trajectory["label"] == "gold"
     assert trajectory["export_name"] is None and trajectory["exported_at"].endswith("Z")
@@ -2815,6 +2837,15 @@ def test_all_six_streams_join_from_prompt_to_committed_update(tmp_path, rollout_
     assert committed[0]["status"] == "committed" and committed[0]["group_ids"] == ["g"]
     session_terminal = [event for event in rows["stages"] if event["scope"] == "session" and event["is_terminal"]]
     assert len(session_terminal) == 1 and session_terminal[0]["export_ids"] == [export_id]
+
+    # The resp nodes carry their captured spans (the None version round-trips as
+    # JSON null); obs nodes carry the empty default.
+    assert [node["weight_version_spans"] for node in lineage if node["kind"] == "resp"] == [
+        [{"version": "v1", "token_start": 0, "token_end": 1, "attempt_seq": 0}],
+        [{"version": None, "token_start": 0, "token_end": 2, "attempt_seq": 0}],
+    ]
+    obs_nodes = [node for node in lineage if node["kind"] == "obs"]
+    assert all(node["weight_version_spans"] == [] for node in obs_nodes)
 
 
 def test_inventory_drains_even_when_runtime_cleanup_fails(tmp_path):

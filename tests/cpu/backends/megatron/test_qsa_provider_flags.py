@@ -19,6 +19,7 @@ def test_quad_zigzag_rejects_non_bridge_providers(monkeypatch, overrides):
 def test_quad_zigzag_rejects_sharded_ple(monkeypatch, distributed):
     module, provider = _load_model_provider(monkeypatch)
     provider.qsa_indexer_n_heads = 4
+    provider.mhc_variant = "gated_residual"
     provider.ple_layer_ids = [1]
     monkeypatch.setenv("RELAX_QWEN38_CP_QUAD_ZIGZAG", "1")
     monkeypatch.setenv("RELAX_QWEN38_PLE_SHARDED", "1")
@@ -35,3 +36,31 @@ def test_bridge_forwards_qsa_force_sparse(monkeypatch, force_sparse):
     module.get_model_provider_func(_bridge_args(qsa_force_sparse=force_sparse))
 
     assert provider.qsa_force_sparse is force_sparse
+
+
+def test_disable_qwen_ple_preserves_qwen_provider(monkeypatch):
+    module, provider = _load_model_provider(monkeypatch)
+    provider.qsa_indexer_n_heads = 4
+    provider.mhc_variant = "gated_residual"
+    provider.ple_layer_ids = [2]
+
+    module.get_model_provider_func(_bridge_args(disable_qwen_ple=True))
+
+    assert provider.ple_layer_ids == []
+    assert module._is_qwen38_provider(provider)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"train_backend": "fsdp"},
+        {"train_backend": "fsdp_turbo"},
+        {"train_backend": "megatron", "use_megatron_fsdp": True},
+        {"train_backend": "megatron", "use_torch_fsdp2": True},
+    ],
+)
+def test_disable_qwen_ple_rejects_fsdp(overrides):
+    from relax.utils.arguments import relax_validate_args
+
+    with pytest.raises(ValueError, match="--disable-qwen-ple requires --train-backend megatron without FSDP"):
+        relax_validate_args(_bridge_args(disable_qwen_ple=True, **overrides))

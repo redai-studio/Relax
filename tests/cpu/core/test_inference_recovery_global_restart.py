@@ -9,22 +9,21 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
-
-try:
-    from relax.core import controller as controller_module
-
-    Controller = controller_module.Controller
-except (ImportError, AssertionError) as exc:
-    pytest.skip(f"relax.core.controller requires the full runtime environment: {exc}", allow_module_level=True)
+from relax.core import controller as controller_module
+from relax.core.controller import Controller
 
 
 def _controller_shell():
     controller = object.__new__(Controller)
-    with patch.object(
-        controller_module, "require_control_plane_resource", side_effect=RuntimeError("stop before runtime startup")
+    with (
+        patch.object(
+            controller_module,
+            "require_control_plane_resource",
+            side_effect=RuntimeError("stop before runtime startup"),
+        ),
+        pytest.raises(RuntimeError, match="stop before runtime startup"),
     ):
-        with pytest.raises(RuntimeError, match="stop before runtime startup"):
-            controller.__init__(SimpleNamespace(debug_train_only=False), {})
+        controller.__init__(SimpleNamespace(debug_train_only=False), {})
     controller._restart_done_event = threading.Event()
     controller._restart_lock = threading.Lock()
     controller._training_wait_done = threading.Event()

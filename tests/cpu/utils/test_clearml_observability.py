@@ -42,6 +42,8 @@ def args(tmp_path):
         rollout_batch_size=None,
         agentic_custom_advantage_path=None,
         start_rollout_id=None,
+        n_samples_per_prompt=1,
+        advantage_estimator="grpo",
     )
 
 

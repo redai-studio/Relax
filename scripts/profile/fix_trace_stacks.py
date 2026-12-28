@@ -36,15 +36,17 @@ import math
 import os
 import re
 import tempfile
+from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-from typing import Iterator
 
 
 CHUNK = 1024 * 1024
 DECODER = json.JSONDecoder()
 SEPARATORS = re.compile(r"[\s,]*")
 TRAIN_PROCESS = "MegatronTrainRayActor.train"
+FORWARD_MARKER = re.compile(r"relax/microbatch/fwd/id=\d+")
+RCD_FORWARD_MARKER = re.compile(r"\[RCD\]mb\d+fwd\|PP\d+")
 
 
 def trace_parts(source: Path) -> Iterator:
@@ -104,7 +106,7 @@ def read_layout(source: Path) -> dict:
     return {"processes": selected, "labels": labels, "threads": threads}
 
 
-def fixed_chunks(source: Path, counts: dict, layout: dict = None) -> Iterator[str]:
+def fixed_chunks(source: Path, counts: dict, layout: dict | None = None) -> Iterator[str]:
     if layout is None:
         layout = read_layout(source)
     stacks, last_start = {}, {}
@@ -165,7 +167,7 @@ def write_gzip(output: Path, chunks: Iterator[str]) -> None:
             os.unlink(temporary)
 
 
-def fix(source: Path, output: Path = None) -> Path:
+def fix(source: Path, output: Path | None = None) -> Path:
     suffix = ".trace.json.gz"
     if not source.name.endswith(suffix):
         raise ValueError(f"Expected a {suffix} file: {source}")
@@ -308,21 +310,33 @@ def trim_window(source: Path, options: argparse.Namespace) -> tuple:
             if match:
                 ranks[event.get("tid")] = int(match[1])
         name = event.get("name", "")
-        if event.get("ph") == "X" and (
-            name == "forward_step" or ("schedules.py" in name and name.endswith(": forward_step"))
-        ):
-            markers.setdefault(event.get("tid"), []).append((event["ts"], event["ts"] + event["dur"]))
+        if event.get("ph") != "X" or event.get("cat") == "gpu_user_annotation":
+            continue
+        if event.get("cat") == "user_annotation" and FORWARD_MARKER.fullmatch(name):
+            priority = 0
+        elif event.get("cat") == "user_annotation" and RCD_FORWARD_MARKER.fullmatch(name):
+            priority = 1
+        elif name == "forward_step" or ("schedules.py" in name and name.endswith(": forward_step")):
+            priority = 2
+        else:
+            continue
+        track = (event.get("tid"), event.get("pid"), priority)
+        markers.setdefault(track, []).append((event["ts"], event["ts"] + event["dur"]))
     if first_ts is None:
         raise ValueError("Trace has no timestamped events")
     if options.microbatch_count is not None:
         if source_rank is not None:
-            for tid in markers:
+            for tid, _, _ in markers:
                 ranks.setdefault(tid, int(source_rank))
-        candidates = [tid for tid in markers if tid in ranks]
+        # Keep the first rank, prefer explicit CPU ranges there, and use one worker thread.
+        candidates = [track for track in markers if track[0] in ranks]
         if not candidates:
-            raise ValueError("No forward_step markers on merged CPU rank tracks; use an explicit time window")
-        tid = min(candidates, key=lambda tid: (ranks[tid], -len(markers[tid])))
-        calls = sorted(set(markers[tid]))
+            raise ValueError(
+                "No CPU microbatch forward annotations or forward_step markers; use an explicit time window"
+            )
+        track = min(candidates, key=lambda key: (ranks[key[0]], key[2], -len(markers[key])))
+        tid = track[0]
+        calls = sorted(set(markers[track]))
         # Ignore nested duplicate annotations of the same forward call.
         calls = [call for i, call in enumerate(calls) if i == 0 or call[0] >= calls[i - 1][1]]
         count = options.microbatch_count
@@ -353,7 +367,11 @@ def flow_key(event: dict) -> tuple:
 
 
 def trim_merged(
-    source: Path, output: Path, options: argparse.Namespace, window: tuple = None, origin: Path = None
+    source: Path,
+    output: Path,
+    options: argparse.Namespace,
+    window: tuple | None = None,
+    origin: Path | None = None,
 ) -> None:
     """Stream a cropped copy, preserving linked launches, flows and referenced
     stack frames."""

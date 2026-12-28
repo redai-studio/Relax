@@ -23,11 +23,11 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from relax.backends.megatron.misc_utils import strip_param_name_prefix
 from relax.utils.logging_utils import get_logger
 
 from .common import IPC_DTYPES
 from .layout import TensorRegion
+from .quant_kernels import QuantizedSourceRecipe, format_fp8_quant_mode, make_qsrc_key
 from .schedule import SourceRegionSpec
 
 
@@ -82,6 +82,8 @@ def _gloo_gather_named_tensors(
 
 
 def _normalize_global_name(name: str) -> str:
+    from relax.backends.megatron.misc_utils import strip_param_name_prefix
+
     global_name = strip_param_name_prefix(name)
     if global_name.startswith("vp_stages."):
         parts = global_name.split(".", 2)
@@ -270,6 +272,222 @@ class _FallbackPlanItem:
 _TP_ATTR_NAMES = ("tensor_model_parallel", "partition_dim", "partition_stride", "parallel_mode")
 
 
+def _resolve_quantization_state(
+    args: Any,
+    bridge_converter: Any,
+    quantization_config: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, bool, tuple[tuple[int, int], str | None] | None]:
+    raw_cfg = (
+        quantization_config
+        if quantization_config is not None
+        else getattr(bridge_converter, "_quantization_config", None)
+    )
+    qcfg = dict(raw_cfg) if isinstance(raw_cfg, Mapping) else None
+    if not qcfg:
+        return None, False, None
+    is_mxfp4 = qcfg.get("quant_method") == "compressed-tensors" and qcfg.get("format") == "mxfp4-pack-quantized"
+    fp8_policy: tuple[tuple[int, int], str | None] | None = None
+    if qcfg.get("quant_method") == "fp8":
+        from relax.backends.megatron.weight_conversion.processors.quantizer_fp8 import resolve_fp8_block_quant_policy
+
+        try:
+            fp8_policy = resolve_fp8_block_quant_policy(args, qcfg)
+        except Exception:
+            fp8_policy = None
+    return qcfg, is_mxfp4, fp8_policy
+
+
+def _expand_quantized_items(
+    info_name: str,
+    value: torch.Tensor,
+    items: Sequence[dict[str, Any]],
+    *,
+    is_mxfp4_expert: bool,
+    quantization_config: dict[str, Any] | None,
+    fp8_policy: tuple[tuple[int, int], str | None] | None,
+) -> tuple[list[dict[str, Any]], dict[str, QuantizedSourceRecipe]]:
+    """Expand BF16 region descriptors into virtual ``qsrc::`` ``(weight,
+    scale)`` descriptors + ``QuantizedSourceRecipe``s when quantized sync
+    applies.
+
+    All-or-nothing per ``info_name``: if any quantized region fails block/group
+    alignment, returns ``([], {})`` so native fallback handles the whole
+    parameter atomically.
+    """
+    if is_mxfp4_expert:
+        expanded: list[dict[str, Any]] = []
+        recipes: dict[str, QuantizedSourceRecipe] = {}
+        qmode = "mxfp4_g32"
+        for idx, item in enumerate(items):
+            hf = item["hf"]
+            if (
+                value.dtype != torch.bfloat16
+                or not hf.endswith(".weight")
+                or len(item.get("orig_global_shape", item["global_shape"])) != 2
+            ):
+                return [], {}
+            g_m, g_n = item["global_shape"]
+            off_m, off_n = item["offset"]
+            rows, cols = item["shape"]
+            if g_n % 32 != 0 or cols % 32 != 0 or off_n % 32 != 0 or rows <= 0 or cols <= 0:
+                return [], {}
+            sub_id = str(idx)
+            w_key = make_qsrc_key(qmode, "w", info_name, sub_id)
+            s_key = make_qsrc_key(qmode, "s", info_name, sub_id)
+            recipes[w_key] = QuantizedSourceRecipe(
+                base_param=info_name,
+                quant_mode=qmode,
+                part="w",
+                sub_id=sub_id,
+                src_storage_offset=int(item["storage_offset"]),
+                src_rows=int(rows),
+                src_cols=int(cols),
+                src_stride=int(item["stride"]),
+                block_m=1,
+                block_n=32,
+            )
+            recipes[s_key] = QuantizedSourceRecipe(
+                base_param=info_name,
+                quant_mode=qmode,
+                part="s",
+                sub_id=sub_id,
+                src_storage_offset=int(item["storage_offset"]),
+                src_rows=int(rows),
+                src_cols=int(cols),
+                src_stride=int(item["stride"]),
+                block_m=1,
+                block_n=32,
+            )
+            expanded.append(
+                {
+                    "hf": f"{hf}_packed",
+                    "source": w_key,
+                    "global_shape": [g_m, g_n // 2],
+                    "offset": [off_m, off_n // 2],
+                    "shape": [rows, cols // 2],
+                    "storage_offset": 0,
+                    "stride": cols // 2,
+                    "dtype": str(torch.uint8),
+                    "itemsize": 1,
+                    "quant_mode": qmode,
+                }
+            )
+            expanded.append(
+                {
+                    "hf": f"{hf}_scale",
+                    "source": s_key,
+                    "global_shape": [g_m, g_n // 32],
+                    "offset": [off_m, off_n // 32],
+                    "shape": [rows, cols // 32],
+                    "storage_offset": 0,
+                    "stride": cols // 32,
+                    "dtype": str(torch.uint8),
+                    "itemsize": 1,
+                    "quant_mode": qmode,
+                }
+            )
+        return expanded, recipes
+
+    if fp8_policy is not None and quantization_config is not None:
+        from relax.backends.megatron.weight_conversion.processors.quantizer_fp8 import should_fp8_quantize_param
+
+        (bm, bn), resolved_scale_fmt = fp8_policy
+        qmode = format_fp8_quant_mode(bm, bn, resolved_scale_fmt)
+        expanded = []
+        recipes = {}
+        for idx, item in enumerate(items):
+            hf = item["hf"]
+            ndim = len(item.get("orig_global_shape", item["global_shape"]))
+            if not should_fp8_quantize_param(info_name, hf, quantization_config, ndim=ndim, dtype=value.dtype):
+                expanded.append(item)
+                continue
+            if value.dtype not in (torch.bfloat16, torch.float16, torch.float32) or ndim != 2:
+                return [], {}
+            g_m, g_n = item["global_shape"]
+            off_m, off_n = item["offset"]
+            rows, cols = item["shape"]
+            if (
+                rows <= 0
+                or cols <= 0
+                or off_m % bm != 0
+                or off_n % bn != 0
+                or (rows % bm != 0 and off_m + rows != g_m)
+                or (cols % bn != 0 and off_n + cols != g_n)
+            ):
+                return [], {}
+            s_g_m = (g_m + bm - 1) // bm
+            s_g_n = (g_n + bn - 1) // bn
+            s_rows = (rows + bm - 1) // bm
+            s_cols = (cols + bn - 1) // bn
+            sub_id = str(idx)
+            w_key = make_qsrc_key(qmode, "w", info_name, sub_id)
+            s_key = make_qsrc_key(qmode, "s", info_name, sub_id)
+            recipes[w_key] = QuantizedSourceRecipe(
+                base_param=info_name,
+                quant_mode=qmode,
+                part="w",
+                sub_id=sub_id,
+                src_storage_offset=int(item["storage_offset"]),
+                src_rows=int(rows),
+                src_cols=int(cols),
+                src_stride=int(item["stride"]),
+                block_m=bm,
+                block_n=bn,
+            )
+            recipes[s_key] = QuantizedSourceRecipe(
+                base_param=info_name,
+                quant_mode=qmode,
+                part="s",
+                sub_id=sub_id,
+                src_storage_offset=int(item["storage_offset"]),
+                src_rows=int(rows),
+                src_cols=int(cols),
+                src_stride=int(item["stride"]),
+                block_m=bm,
+                block_n=bn,
+            )
+            expanded.append(
+                {
+                    "hf": hf,
+                    "source": w_key,
+                    "global_shape": [g_m, g_n],
+                    "offset": [off_m, off_n],
+                    "shape": [rows, cols],
+                    "storage_offset": 0,
+                    "stride": cols,
+                    "dtype": str(torch.float8_e4m3fn),
+                    "itemsize": 1,
+                    "quant_mode": qmode,
+                }
+            )
+            expanded.append(
+                {
+                    "hf": hf[: -len(".weight")] + ".weight_scale_inv",
+                    "source": s_key,
+                    "global_shape": [s_g_m, s_g_n],
+                    "offset": [off_m // bm, off_n // bn],
+                    "shape": [s_rows, s_cols],
+                    "storage_offset": 0,
+                    "stride": s_cols,
+                    "dtype": str(torch.float32),
+                    "itemsize": 4,
+                    "quant_mode": qmode,
+                }
+            )
+        return expanded, recipes
+
+    return list(items), {}
+
+
+def _is_mxfp4_expert_mapping(mapping: Any) -> bool:
+    try:
+        from relax.backends.megatron.weight_update.bridge_converter import _is_mxfp4_routed_expert
+
+        return bool(_is_mxfp4_routed_expert(mapping))
+    except Exception:
+        return bool(getattr(mapping, "is_expert", False) and not getattr(mapping, "is_adapter", False))
+
+
 def _collect_direct_sources_core(
     rank: int,
     items_iter: Iterable[tuple[str, torch.Tensor, tuple[int, ...] | None, Mapping[str, Any] | None]],
@@ -277,6 +495,8 @@ def _collect_direct_sources_core(
     bridge_converter: Any,
     args: Any,
     parallel_coords: tuple[int, ...] | None = None,
+    quantization_config: Mapping[str, Any] | None = None,
+    out_quant_recipes: dict[str, QuantizedSourceRecipe] | None = None,
 ) -> tuple[list[SourceRegionSpec], dict[str, set[str]], dict[str, dict[str, Any]], dict[str, torch.Tensor]]:
     """Shared Megatron-to-HF direct source projection core used by both
     Colocate (`UnifiedMegatronSource`) and Fully Async / Hybrid
@@ -289,6 +509,7 @@ def _collect_direct_sources_core(
     vocab_size = getattr(args, "vocab_size", None)
     use_fsdp = bool(getattr(args, "use_megatron_fsdp", False))
     transposes_down = bool(getattr(bridge_converter, "_bridge_expert_transposes_down", False))
+    qcfg, is_mxfp4_model, fp8_policy = _resolve_quantization_state(args, bridge_converter, quantization_config)
 
     source_regions: list[SourceRegionSpec] = []
     megatron_to_logical: dict[str, set[str]] = {}
@@ -298,7 +519,7 @@ def _collect_direct_sources_core(
     if use_fsdp:
         return source_regions, megatron_to_logical, candidate_specs, source_tensors
 
-    from relax.backends.megatron.weight_update.qwen_ple_filter import QWEN_PLE_TABLE_PATTERN
+    from relax.backends.megatron.weight_update.qwen_ple_filter import is_bridge_ple_table
 
     try:
         from relax.backends.megatron.weight_update.tp_shard_source import local_tp_regions
@@ -306,35 +527,57 @@ def _collect_direct_sources_core(
         logger.warning("Shard P2P ordinary TP source disabled due to import error: %s", exc)
         local_tp_regions = None
 
-    def _register_items(info_name: str, tensor: torch.Tensor, items: Sequence[dict[str, Any]]) -> None:
-        valid: list[dict[str, Any]] = []
+    def _register_items(
+        info_name: str,
+        tensor: torch.Tensor,
+        items: Sequence[dict[str, Any]],
+        *,
+        is_mxfp4_expert: bool = False,
+    ) -> None:
+        clipped_list: list[dict[str, Any]] = []
         for raw in items:
             clipped = clip_vocab_region(info_name, raw, vocab_size)
             if clipped is not None:
-                valid.append(clipped)
+                clipped_list.append(clipped)
+        if not clipped_list:
+            return
+        valid, new_recipes = _expand_quantized_items(
+            info_name,
+            tensor,
+            clipped_list,
+            is_mxfp4_expert=is_mxfp4_expert,
+            quantization_config=qcfg,
+            fp8_policy=fp8_policy,
+        )
         if not valid:
             return
+        if out_quant_recipes is not None and new_recipes:
+            out_quant_recipes.update(new_recipes)
         source_tensors[info_name] = tensor
         logicals = megatron_to_logical.setdefault(info_name, set())
         for item in valid:
             hf = item["hf"]
             logicals.add(hf)
-            candidate_specs.setdefault(hf, {"shape": list(item["global_shape"]), "dtype": item["dtype"]})
+            spec_shape = list(item.get("orig_global_shape", item["global_shape"]))
+            candidate_specs.setdefault(hf, {"shape": spec_shape, "dtype": item["dtype"]})
             source_regions.append(
                 SourceRegionSpec(
                     source_rank=rank,
-                    source_param=info_name,
+                    source_param=item["source"],
                     logical_param=hf,
                     region=TensorRegion.from_descriptor(item, itemsize=item["itemsize"]),
                     dtype=item["dtype"],
+                    quant_mode=item.get("quant_mode"),
                 )
             )
 
     for info_name, raw_tensor, expected_shape, extra_attrs in items_iter:
         value = raw_tensor.detach()
-        if value.dtype != torch.bfloat16 or not value.is_contiguous() or value.numel() == 0:
+        if str(value.dtype) not in IPC_DTYPES or not value.is_contiguous() or value.numel() == 0:
             continue
         if ".experts." in info_name:
+            if value.dtype != torch.bfloat16:
+                continue
             _, task = bridge_converter._lookup_task(_normalize_global_name(info_name))
             mapping = (
                 task.mapping
@@ -352,10 +595,15 @@ def _collect_direct_sources_core(
                 transposes_down=transposes_down,
             )
             if items:
-                _register_items(info_name, value, items)
+                _register_items(
+                    info_name,
+                    value,
+                    items,
+                    is_mxfp4_expert=is_mxfp4_model and _is_mxfp4_expert_mapping(mapping),
+                )
             continue
 
-        if re.search(QWEN_PLE_TABLE_PATTERN, info_name):
+        if is_bridge_ple_table(info_name):
             continue
         if expected_shape is not None and tuple(value.shape) != expected_shape:
             continue
@@ -388,6 +636,8 @@ def collect_direct_local_sources(
     bridge_converter: Any,
     args: Any,
     parallel_coords: tuple[int, ...] | None = None,
+    quantization_config: Mapping[str, Any] | None = None,
+    out_quant_recipes: dict[str, QuantizedSourceRecipe] | None = None,
 ) -> tuple[list[SourceRegionSpec], dict[str, set[str]], dict[str, dict[str, Any]], dict[str, torch.Tensor]]:
     """Collect direct-capable `SourceRegionSpec`s directly from `(global_name,
     tensor)` pairs using a `BridgeConverter` (supports live GPU weights in
@@ -398,6 +648,8 @@ def collect_direct_local_sources(
         bridge_converter=bridge_converter,
         args=args,
         parallel_coords=parallel_coords,
+        quantization_config=quantization_config,
+        out_quant_recipes=out_quant_recipes,
     )
 
 
@@ -572,6 +824,7 @@ class UnifiedMegatronSource:
         self._fallback_plan: list[_FallbackPlanItem] = []
         self._expert_fb_phase_caches: list[tuple[dict[str, Any], dict[str, Any]]] = []
         self._direct_megatron_params: frozenset[str] = frozenset()
+        self.quant_recipes: dict[str, QuantizedSourceRecipe] = {}
         self._rank = 0
         self._world_size = 1
 
@@ -579,19 +832,21 @@ class UnifiedMegatronSource:
     def required_fallback_group_kinds(self) -> frozenset[str]:
         """Exact Megatron NCCL group kinds (`tp`, `pp`, `ep`, `etp`) needed by
         `_fallback_plan` under native GPU Bridge export."""
+        from relax.backends.megatron.weight_update.qwen_ple_filter import is_bridge_ple_table, is_mindspeed_ple_table
+
         if not self._fallback_plan:
             return frozenset()
         kinds: set[str] = {"pp"}
         for item in self._fallback_plan:
             name = item.info.name
+            if is_bridge_ple_table(name):
+                kinds.add("ep" if is_mindspeed_ple_table(name) else "tp")
+                continue
             is_expert = ".experts." in name
             is_sharded = bool(
-                (
-                    item.info.attrs.get("tensor_model_parallel")
-                    and item.info.attrs.get("parallel_mode") != "duplicated"
-                    and "expert_bias" not in name
-                )
-                or name.endswith(".per_layer_embedding.ple_embedding.ngram_embedding.weight")
+                item.info.attrs.get("tensor_model_parallel")
+                and item.info.attrs.get("parallel_mode") != "duplicated"
+                and "expert_bias" not in name
             )
             if is_expert:
                 kinds.add("ep")
@@ -676,6 +931,7 @@ class UnifiedMegatronSource:
     ) -> tuple[list[SourceRegionSpec], dict[str, set[str]], dict[str, dict[str, Any]], dict[str, torch.Tensor]]:
         """Collect all direct-capable `SourceRegionSpec`s owned locally by this
         Actor rank."""
+        self.quant_recipes = {}
 
         def _iter_bucket_items() -> Iterator[
             tuple[str, torch.Tensor, tuple[int, ...] | None, Mapping[str, Any] | None]
@@ -697,6 +953,8 @@ class UnifiedMegatronSource:
             bridge_converter=self.iterator._bridge_converter,
             args=self.args,
             parallel_coords=parallel_coords,
+            quantization_config=getattr(self.iterator, "quantization_config", None),
+            out_quant_recipes=self.quant_recipes,
         )
 
     def finalize_fallback_plan(
@@ -932,12 +1190,12 @@ class UnifiedMegatronSource:
 
         from relax.backends.megatron.weight_update.common import all_gather_param, all_gather_params_async
         from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import (
-            _QWEN4EXP_PLE_TABLE_SUFFIX,
             _broadcast_converted_bucket,
             _chunk_with_mla_pairing,
             _load_to_gpu,
             _pp_broadcast,
         )
+        from relax.backends.megatron.weight_update.qwen_ple_filter import is_bridge_ple_table
 
         converter = self.iterator._bridge_converter
         converter.broadcast_and_apply_configs()
@@ -1020,7 +1278,7 @@ class UnifiedMegatronSource:
                 non_ple_pairs = [
                     (info, param)
                     for info, param in zip(cur_infos, params, strict=True)
-                    if not info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX)
+                    if not is_bridge_ple_table(info.name)
                 ]
                 gathered_iter = (
                     iter(all_gather_params_async(non_ple_pairs, gdn_split_sizes=split_sizes_map))
@@ -1028,7 +1286,7 @@ class UnifiedMegatronSource:
                     else iter(())
                 )
                 for info, param in zip(cur_infos, params, strict=True):
-                    if info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX):
+                    if is_bridge_ple_table(info.name):
                         # Mirror native Bridge: assemble one HF PLE shard per TP
                         # collective instead of materializing the full n-gram table.
                         for converted in converter.iter_ple_shards(info.name, param):
@@ -1043,7 +1301,7 @@ class UnifiedMegatronSource:
                 del params, non_ple_pairs, gathered_iter
 
             for info in non_expert_infos:
-                est_bytes = info.size if info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX) else info.size * tp_size
+                est_bytes = info.size if is_bridge_ple_table(info.name) else info.size * tp_size
                 if batch and batch_bytes + est_bytes > chunk_bytes:
                     yield from _flush(batch)
                     batch = []

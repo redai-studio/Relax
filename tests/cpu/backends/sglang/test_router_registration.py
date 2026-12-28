@@ -62,6 +62,7 @@ def sglang_engine_module(monkeypatch):
         RELAX_SCALE_OUT_MAX_REASON_ITEMS=3,
         RELAX_SCALE_OUT_MAX_REASON_ITEM_LEN=120,
         RELAX_SCALE_OUT_MAX_REASON_TOTAL_LEN=512,
+        RELAX_SGLANG_RECORD_MEMORY_HISTORY=False,
     )
     monkeypatch.setitem(sys.modules, "relax.utils.env", env)
 

@@ -422,8 +422,7 @@ SGLANG_ARGS=(
     --sglang-config "${SGLANG_CONFIG}"
     --sglang-served-model-name relax_model
     --sglang-load-format dummy
-    --sglang-enable-dp-attention
-    --sglang-dp-size 2
+    --sglang-attn-dp-size 2
     --sglang-ep-size 8
     --sglang-kv-cache-dtype fp8_e4m3
     --sglang-mem-fraction-static 0.78

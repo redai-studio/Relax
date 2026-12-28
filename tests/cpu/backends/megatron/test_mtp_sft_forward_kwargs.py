@@ -2,26 +2,13 @@
 
 """MTP training forwards must keep labels and loss masks aligned."""
 
-import ast
 from argparse import Namespace
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-
-# This helper only consumes host metadata; execute its actual source without
-# importing optional CUDA extensions from the rest of the training module.
-_source = Path(__file__).resolve().parents[4] / "relax/backends/megatron/model.py"
-_function = next(
-    node
-    for node in ast.parse(_source.read_text()).body
-    if isinstance(node, ast.FunctionDef) and node.name == "_attach_mtp_forward_kwargs"
-)
-_namespace = {"Namespace": Namespace, "torch": torch}
-exec(compile(ast.Module(body=[_function], type_ignores=[]), str(_source), "exec"), _namespace)
-_attach_mtp_forward_kwargs = _namespace["_attach_mtp_forward_kwargs"]
+from relax.backends.megatron.model import _attach_mtp_forward_kwargs
 
 
 def _mk_args(enable_mtp_training: bool) -> Namespace:
@@ -146,6 +133,8 @@ def test_hybrid_sft_keeps_mtp_supervision_separate_from_main_labels(monkeypatch,
 
     args = Namespace(enable_mtp_training=True, sft_chunked_logits=True, sft_logits_chunk_size=2, mtp_num_layers=1)
     monkeypatch.setattr(global_vars, "get_args", lambda: args)
+    # Keep single-depth CE accumulators local to this forward pass.
+    monkeypatch.setattr(native.MTPLossLoggingHelper, "tracker", {})
     monkeypatch.setattr(native.MTPLossLoggingHelper, "should_collect_acceptance", lambda: False)
     monkeypatch.setattr(native.MTPLossAutoScaler, "main_loss_backward_scale", torch.tensor(1.0))
     metric_group = object()

@@ -261,7 +261,7 @@ class WholepackSampler(BaseSampler):
         self.tp_size, self.global_batch_size = tp_size, global_batch_size
         self.base = SeqlenBalancedSampler(n_samples_per_prompt=n_samples_per_prompt, dp_size=dp_size)
         if "assignment_transform" not in inspect.signature(self.base.sample).parameters:
-            raise RuntimeError("wholepack requires the image-built TransferQueue assignment_transform patch")
+            raise RuntimeError("wholepack requires the image-built TransferQueue assignment_transform callback")
         self.capacity, self.pad_size = capacity, pad_size
         self.plan_metadata = {}
 

@@ -23,8 +23,8 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("safetensors")
 pytest.importorskip("megatron.bridge")
 
-import relax.utils.hf_export as hf_export  # noqa: E402
 from relax.backends.megatron import model as model_mod  # noqa: E402
+from relax.utils import hf_export  # noqa: E402
 
 
 class _NullCtx:

@@ -47,11 +47,11 @@ Set `ADAPTER_MODE=0` only when validating merge-mode sync itself.
 
 ## SGLang Patch Layout
 
-Relax uses one SGLang baseline and one combined SGLang patch:
+The CUDA images use SGLang v1.0.0 and one combined patch.
 
-- `docker/Dockerfile` starts from `lmsysorg/sglang:v0.5.17-cu129`.
+- `docker/Dockerfile` defaults to `ghcr.io/redai-studio/relaxrl:sglang-v1.0.0-cu129`. Set `BASE_IMAGE` to override it.
 - `docker/patch/latest/sglang.patch` points to the canonical patch for that image
-  (`docker/patch/sglang/v0.5.17.patch`).
+  (`docker/patch/sglang/v1.0.0.patch`).
 - The same patch carries the standard text-RL SRT changes and the
   `multimodal_gen` diffusion deltas.
 
@@ -69,15 +69,10 @@ The standard Relax image installs the diffusion/LoRA runtime dependencies from
 `soundfile`, and `peft>=0.20.0,<0.21.0`. A fresh node should use this image
 instead of installing these packages locally.
 
-Current combined patch hash:
-
-```text
-v0.5.17.patch  a1826903f452c2ac51243742edd208c28080fe8707be87bea8d976e5eefcf48d
-```
-
-Build the Relax image:
+Check the combined patch hash before building the Relax image.
 
 ```bash
+sha256sum docker/patch/latest/sglang.patch
 docker build -f docker/Dockerfile -t relax:latest .
 ```
 
@@ -88,7 +83,7 @@ export RELAX=/path/to/Relax
 export SGLANG_SRC=/sgl-workspace/sglang
 
 cd "${SGLANG_SRC}"
-git checkout v0.5.17
+git checkout v1.0.0
 git apply "${RELAX}/docker/patch/latest/sglang.patch"
 ```
 
@@ -101,7 +96,7 @@ grep -q "class SetLoraFromTensorReqInput" \
 grep -q 'router.post("/set_lora_from_tensor")' \
   "${SGLANG_DIFFUSION_RUNTIME}/entrypoints/post_training/weights_api.py"
 grep -q "def set_lora_from_tensors" \
-  "${SGLANG_DIFFUSION_RUNTIME}/pipelines_core/lora_pipeline.py"
+  "${SGLANG_DIFFUSION_RUNTIME}/pipelines_core/lora/pipeline.py"
 ```
 
 ## Environment

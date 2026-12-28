@@ -6,12 +6,12 @@ import socket
 from argparse import Namespace
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any
 
 import numpy as np
 import ray
 import torch
-from tensordict import TensorDict, TensorDictBase
+from tensordict import TensorDict
 
 from relax.algorithms import get_algorithm
 from relax.algorithms.rewards import REWARD_NORMALIZERS
@@ -116,27 +116,39 @@ def _extract_audio_seqlens(multimodal_train_inputs) -> list[int]:
 
 
 def record_batch_perf_metadata(
-    rollout_data: RolloutBatch, dp_group: torch.distributed.ProcessGroup, *, include_response_lens: bool
+    rollout_data: RolloutBatch,
+    dp_group: torch.distributed.ProcessGroup,
+    *,
+    include_response_lens: bool,
+    unique_data: bool = True,
 ) -> None:
     """Gather original sample lengths and CPU modality metadata once per DP
-    group."""
-    mm_inputs = rollout_data.get("multimodal_train_inputs") or []
-    response_lens = []
-    if include_response_lens:
-        # SFT already counted supervised tokens on CPU before moving its loss masks.
-        if "learn_lengths" in rollout_data:
-            response_lens = rollout_data["learn_lengths"]
-        else:
-            counts = [torch.as_tensor(mask).sum() for mask in rollout_data["loss_masks"]]
-            if counts:
-                response_lens = torch.stack(counts).to(device="cpu", dtype=torch.long).tolist()
-    local_metadata = (
-        rollout_data["total_lengths"],
-        response_lens,
-        _has_image_inputs(mm_inputs),
-        _extract_image_grids(mm_inputs),
-        _extract_audio_seqlens(mm_inputs),
-    )
+    group.
+
+    ``unique_data=False`` marks TP/CP partners that replay an identical
+    shard: they skip extraction and contribute empty metadata so each sample
+    is counted once while every rank still joins the collective.
+    """
+    if unique_data:
+        mm_inputs = rollout_data.get("multimodal_train_inputs") or []
+        response_lens = []
+        if include_response_lens:
+            # SFT already counted supervised tokens on CPU before moving its loss masks.
+            if "learn_lengths" in rollout_data:
+                response_lens = rollout_data["learn_lengths"]
+            else:
+                counts = [torch.as_tensor(mask).sum() for mask in rollout_data["loss_masks"]]
+                if counts:
+                    response_lens = torch.stack(counts).to(device="cpu", dtype=torch.long).tolist()
+        local_metadata = (
+            rollout_data["total_lengths"],
+            response_lens,
+            _has_image_inputs(mm_inputs),
+            _extract_image_grids(mm_inputs),
+            _extract_audio_seqlens(mm_inputs),
+        )
+    else:
+        local_metadata = ([], [], False, [], [])
     # Text-only ranks also participate when another DP shard contains images.
     gathered = [None] * torch.distributed.get_world_size(dp_group)
     torch.distributed.all_gather_object(gathered, local_metadata, group=dp_group)
@@ -150,27 +162,6 @@ def record_batch_perf_metadata(
     timer.audio_seqlens = [length for shard in audio for length in shard]
 
 
-def _has_multimodal_payload(value: Any) -> bool:
-    if isinstance(value, torch.Tensor):
-        return value.numel() > 0
-    if isinstance(value, np.ndarray):
-        return value.size > 0
-    if isinstance(value, (dict, TensorDictBase)):
-        get_value = value.get_non_tensor if isinstance(value, TensorDictBase) else value.get
-        return any(_has_multimodal_payload(get_value(key)) for key in value.keys())
-    if isinstance(value, (list, tuple)):
-        return any(_has_multimodal_payload(item) for item in value)
-    return bool(value)
-
-
-def _validate_turbo_rollout_payload(args: Any, train_data: Any) -> None:
-    if args.train_backend != "fsdp_turbo" or getattr(args, "loss_type", None) == "sft":
-        return
-    get_field = train_data.get_non_tensor if isinstance(train_data, TensorDictBase) else train_data.get
-    if any(_has_multimodal_payload(get_field(key, None)) for key in ("multimodal_inputs", *MULTIMODAL_PAYLOAD_FIELDS)):
-        raise ValueError("fsdp_turbo supports text GRPO only; multimodal rollout payloads are unsupported")
-
-
 def _flat_sc_tensor(values: np.ndarray) -> torch.Tensor:
     row = values.ravel()
     # from_numpy requires a writable buffer; native rollout arrays already are.
@@ -179,13 +170,6 @@ def _flat_sc_tensor(values: np.ndarray) -> torch.Tensor:
 
 def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[Sample]]):
     """Convert inference generated samples to training data."""
-    if args.train_backend == "fsdp_turbo" and getattr(args, "loss_type", None) != "sft":
-        for item in samples:
-            for sample in item if isinstance(item, list) else [item]:
-                if _has_multimodal_payload(sample.multimodal_inputs) or _has_multimodal_payload(
-                    sample.multimodal_train_inputs
-                ):
-                    raise ValueError("fsdp_turbo supports text GRPO only; multimodal rollout payloads are unsupported")
     # Native generative RL emits a lightweight diffusion TQ row (numeric-only)
     # via a declared hook, so the default token converter below is bypassed
     # (design doc 8.3). When unset the standard token path runs unchanged.
@@ -194,7 +178,6 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
     if custom_convert_path is not None:
         custom_convert_func = load_function(custom_convert_path)
         train_data = custom_convert_func(args, samples)
-        _validate_turbo_rollout_payload(args, train_data)
         if args.advantage_estimator == "score_centering":
             from relax.utils.score_centering import SCORE_CENTERING_FIELDS
 
@@ -385,7 +368,6 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
 
     total_lengths = [len(t) for t in train_data["tokens"]]
     train_data["total_lengths"] = total_lengths
-    _validate_turbo_rollout_payload(args, train_data)
     if args.debug_train_only:
         return train_data
     rollout_batch = dict_to_tensordict(train_data, len(total_lengths))
@@ -446,9 +428,9 @@ def post_process_rewards(args: Any, samples: list[Sample] | list[list[Sample]]):
 
 
 def dict_to_tensordict(
-    data: Dict[str, List],
-    batch_size: Union[int, torch.Size, None] = None,
-    device: Optional[torch.device] = None,
+    data: dict[str, list],
+    batch_size: int | torch.Size | None = None,
+    device: torch.device | None = None,
 ) -> TensorDict:
     """Convert a nested-list / tensor-list dictionary to a TensorDict.
 
@@ -470,7 +452,7 @@ def dict_to_tensordict(
             return 1 + (_nesting_depth(x[0]) if x else 0)
         return 0
 
-    def _scalar_dtype(sample) -> Optional[torch.dtype]:
+    def _scalar_dtype(sample) -> torch.dtype | None:
         """Return an explicit dtype only for bool/float; None lets torch.tensor
         infer."""
         if isinstance(sample, bool):
@@ -698,7 +680,7 @@ def merge_dict_list(dict_list):
     Returns:
         A dict mapping keys to lists of aggregated values.
     """
-    merged: Dict[str, List[Any]] = {}
+    merged: dict[str, list[Any]] = {}
     for d, _ in dict_list:
         for key, value in d.items():
             # ensure target key maps to a list
@@ -712,11 +694,14 @@ def merge_dict_list(dict_list):
     return merged
 
 
-def get_debug_data(args, rollout_id: int, batch_size, dp_rank: int) -> Dict[str, Any]:
+def get_debug_data(
+    args, rollout_id: int, batch_size, dp_rank: int, *, rl_packing=None, dp_size=None
+) -> dict[str, Any]:
     """Fetch debug data for a given rollout_id from the data system.
 
     Parameters:
         rollout_id: The rollout ID for which to fetch debug data.
+
     Returns:
         A dictionary containing the debug data for the specified rollout ID.
     """
@@ -748,6 +733,37 @@ def get_debug_data(args, rollout_id: int, batch_size, dp_rank: int) -> Dict[str,
     for sample in data:
         rows_by_sample_index.setdefault(sample.index, []).append(sample)
     sample_indices = list(rows_by_sample_index)
+    if rl_packing is not None:
+        from relax.utils.data.packed_length_rounds import PLAN_KEY, packed_assignments
+
+        # Preserve the original debug shards for reward conversion. Reorder complete
+        # rows only after rewards and per-identity weights have been computed.
+        shards = []
+        locations = []
+        lengths = {}
+        for rank in range(dp_size):
+            identities = sample_indices[rank * batch_size : (rank + 1) * batch_size]
+            rows = [row for identity in identities for row in rows_by_sample_index[identity]]
+            if rows:
+                shard = convert_samples_to_train_data(args, rows)
+                for j, length in enumerate(shard["total_lengths"]):
+                    lengths[len(locations)] = int(length)
+                    locations.append((len(shards), j))
+                shards.append(shard)
+        assignments, updates = packed_assignments(
+            lengths, dp_size=dp_size, identity_count=batch_size * dp_size, **rl_packing, greedy=True, sort_rounds=True
+        )
+        ids = assignments[dp_rank]
+        columns = set().union(*(shard.keys() for shard in shards))
+        result = {key: [] for key in columns}
+        for i in ids:
+            source, j = locations[i]
+            for key in columns:
+                column = shards[source].get(key)
+                result[key].append(None if column is None else column[j])
+        result[PLAN_KEY] = [{"ids": ids, "metadata": [updates[i] for i in ids]}]
+        return result
+
     selected_sample_indices = sample_indices[dp_rank * batch_size : (dp_rank + 1) * batch_size]
     selected_rows = [
         sample for sample_index in selected_sample_indices for sample in rows_by_sample_index[sample_index]
@@ -803,7 +819,7 @@ async def put_rollout_batch(
 @trace_transfer(samples_arg="batch_samples", partition_arg="rollout_id")
 async def transfer_batch_to_data_system(
     args: Namespace,
-    batch_samples: List,
+    batch_samples: list,
     batch_count: int,
     rollout_id: int,
     data_system_client: Any,
@@ -813,6 +829,7 @@ async def transfer_batch_to_data_system(
     client.
 
     Args:
+        args: Runtime settings for converting samples to training data and handling rollout replay
         batch_samples: List of sample groups
         batch_count: Batch sequence number
         rollout_id: Rollout identifier
@@ -833,7 +850,7 @@ async def transfer_batch_to_data_system(
         )
         # Flatten nested groups of samples into a single list
         while isinstance(batch_samples[0], list):
-            batch_samples = sum(batch_samples, [])
+            batch_samples = [sample for group in batch_samples for sample in group]
         global CURRENT_ROLLOUT_BATCH
         CURRENT_ROLLOUT_BATCH.extend(batch_samples)
         handoff = PendingSampleWrite(replay_data_manager, batch_samples)
@@ -909,7 +926,7 @@ def get_serve_url(route_prefix: str = "") -> str:
     return serve_url
 
 
-def checkpoint_resume_step(path: str, ckpt_step: Optional[int] = None) -> int:
+def checkpoint_resume_step(path: str, ckpt_step: int | None = None) -> int:
     """Return the next rollout ID from the committed native checkpoint
     tracker."""
     root = Path(path)
@@ -922,7 +939,7 @@ def checkpoint_resume_step(path: str, ckpt_step: Optional[int] = None) -> int:
     return iteration + 1
 
 
-def recovery_load_path(args: Namespace) -> Optional[str]:
+def recovery_load_path(args: Namespace) -> str | None:
     """Determine the checkpoint path to load for recovery, if applicable."""
     load_path = None
     if args.save is not None:
@@ -964,7 +981,7 @@ def compute_dp_size(config) -> int:
     return dp_size
 
 
-def get_ray_accelerator_kwargs(num_accelerator: int | float) -> Dict:
+def get_ray_accelerator_kwargs(num_accelerator: float) -> dict:
     accelerator_kwargs = {}
     accelerator_name = get_ray_accelerator_name()
     if accelerator_name == "GPU":

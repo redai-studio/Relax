@@ -54,6 +54,7 @@ if [ -z "${RELAX_ENTRYPOINT_MODE:-}" ]; then
 fi
 
 if [ "${RELAX_ENTRYPOINT_MODE:-}" = "ray-job" ]; then
+{ set +x; } 2>/dev/null
 RUNTIME_ENV_JSON=$(python3 - <<'PYENV'
 import json
 import os
@@ -151,6 +152,7 @@ MISC_ARGS=(
    # --use-health-check
 )
 
+{ set +x; } 2>/dev/null
 ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://${MASTER_ADDR}:8265" \
    ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
    --runtime-env-json="${RUNTIME_ENV_JSON}" \

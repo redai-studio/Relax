@@ -5,13 +5,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.metadata as metadata
 import json
 import os
 import platform
 import subprocess
 import sys
 import tempfile
+from importlib import metadata
 from pathlib import Path
 
 
@@ -55,23 +55,15 @@ def verify_assets(assets: Path, lock: dict) -> None:
     print(f"Verified runtime archive and {len(wheels)} Harbor wheels", flush=True)
 
 
-def verify_training_base(tq_patch: Path) -> None:
+def verify_training_base(tq_commit: str) -> None:
     distribution = metadata.distribution("TransferQueue")
-    build_path = Path(distribution.locate_file("transfer_queue/_relax_build.json"))
-    if not build_path.is_file():
-        raise RuntimeError(
-            "Training image lacks TransferQueue build provenance; rebuild the current CUDA 13 Hopper relax target"
-        )
-    build = json.loads(build_path.read_text())
-    if build.get("patch_sha256") != sha256(tq_patch):
-        raise RuntimeError("Training image TransferQueue patch differs from this checkout; rebuild the training image")
-    if build.get("version") != distribution.version:
-        raise RuntimeError("Installed TransferQueue version differs from its build provenance")
-    for name in ("client.py", "controller.py", "sampler/seqlen_balanced_sampler.py"):
-        source = Path(distribution.locate_file(f"transfer_queue/{name}"))
-        if sha256(source) != build.get("source_files_sha256", {}).get(name):
-            raise RuntimeError(f"Installed TransferQueue source differs from its build provenance: {name}")
-    print(f"Verified TransferQueue {distribution.version} against the current patch", flush=True)
+    source = distribution.read_text("direct_url.json")
+    if not source:
+        raise RuntimeError("TransferQueue has no pip source record. Rebuild the training image from Git.")
+    vcs = json.loads(source).get("vcs_info", {})
+    if vcs.get("vcs") != "git" or vcs.get("commit_id") != tq_commit:
+        raise RuntimeError(f"Expected TransferQueue Git commit {tq_commit}, found {vcs.get('commit_id')}")
+    print(f"Verified TransferQueue {distribution.version} at {tq_commit}", flush=True)
 
 
 def core_versions() -> dict:
@@ -93,7 +85,7 @@ def install(args) -> None:
     if platform.machine() != "x86_64" or sys.version_info[:2] != (3, 12):
         raise RuntimeError("Harbor assets require Linux x86_64 and training Python 3.12")
     lock = json.loads(args.lock.read_text())
-    verify_training_base(args.tq_patch)
+    verify_training_base(args.tq_commit)
     verify_assets(args.assets, lock)
     before = core_versions()
     HOME.mkdir(parents=True)
@@ -135,11 +127,11 @@ def install(args) -> None:
     run(["tar", "-xzf", str(args.assets / lock["runtime"]["file"]), "--strip-components=1", "-C", str(runtime)])
     srt = runtime / "usr/local/lib/node_modules/@anthropic-ai/sandbox-runtime"
     patch = ["patch", "--batch", "--fuzz=0", "-p1", "-i", str(args.patch)]
-    reverse = subprocess.run(patch + ["--reverse", "--dry-run", "--force"], cwd=srt, capture_output=True)
+    reverse = subprocess.run([*patch, "--reverse", "--dry-run", "--force"], cwd=srt, capture_output=True)
     if reverse.returncode:
-        run(patch + ["--forward", "--dry-run"], cwd=srt)
-        run(patch + ["--forward"], cwd=srt)
-    run(patch + ["--reverse", "--dry-run", "--force"], cwd=srt)
+        run([*patch, "--forward", "--dry-run"], cwd=srt)
+        run([*patch, "--forward"], cwd=srt)
+    run([*patch, "--reverse", "--dry-run", "--force"], cwd=srt)
     for package, version in (
         ("claude-code", lock["runtime"]["claude_version"]),
         ("sandbox-runtime", lock["runtime"]["sandbox_runtime_version"]),
@@ -200,7 +192,7 @@ def main() -> None:
         p.add_argument("--lock", type=Path, required=True)
         if command == "install":
             p.add_argument("--patch", type=Path, required=True)
-            p.add_argument("--tq-patch", type=Path, required=True)
+            p.add_argument("--tq-commit", required=True)
     args = parser.parse_args()
     if args.command == "install":
         install(args)

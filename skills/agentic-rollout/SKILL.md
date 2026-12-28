@@ -24,8 +24,8 @@ Start every response with the current stage letter and name, evidence available,
 
 - Inspect the current checkout, diff, and exact source before making claims.
 - Treat model-facing `messages`, `tools`, and `chat_template_kwargs` as the context contract. Python calls and internal agent objects are not substitutes.
-- Treat reasoning and tool-call parsers as part of the model/chat-template contract. A basic text response does not
-  prove parser compatibility.
+- Treat reasoning and tool-call parsers as part of the model/chat-template contract. A basic text response does not prove parser compatibility.
+- Keep `relax/agentic/**` and every external agent harness or toolchain model-agnostic. Never add model-name branches inside `relax/agentic/**`, ship per-model adapters in a harness, or monkey-patch `relax/agentic/**`; place model-specific behavior behind Relax's `model_assets` registry as specified in [model-dispatch.md](references/model-dispatch.md).
 - Distinguish logical prompt Groups, physical Session slots, model requests, exported contexts, and training rows.
   `--agentic-concurrency` counts Groups across Prepare and Runtime. Leased members generate independently when ready;
   external executors own physical task quotas.
@@ -97,8 +97,7 @@ Enter only when the user asks for implementation and Stage A has no unresolved b
    `previous_response_id` as a continuation mechanism.
 6. When canonicalization is needed, ask before changing `developer` semantics, choose a stable nonempty representation
    for empty tool results, and reuse the canonical payload in later turns and explicit export.
-7. Configure `--agentic-reasoning-parser` and `--agentic-tool-call-parser` when required by the verified model/template
-   format. Do not copy parser names from a different model recipe.
+7. Configure `--agentic-reasoning-parser` and `--agentic-tool-call-parser` when required by the verified model/template format. Launchers may optionally read `AGENTIC_DEFAULT_*` metadata via `relax.utils.model_assets.get_local_model_assets` as fallbacks (see [model-dispatch.md](references/model-dispatch.md)), while always letting explicit flags win and verifying parser names against the installed SGLang version. Do not copy parser names from a different model recipe.
 8. Use [agentic-training-contract.md](references/agentic-training-contract.md) for export, advantage, logical identity, and dynamic-batching decisions. Nonlinear history requires explicit export. Custom advantage uses named explicit export records.
    Explicit export remains canonical Chat-shaped `messages`, nested function `tools`, and `chat_template_kwargs`
    regardless of the request protocol.
@@ -111,7 +110,7 @@ Enter only when the user asks for implementation and Stage A has no unresolved b
 10. Resolve Group concurrency, external executor quotas, and Eval demand separately using
     [external-agent-capacity.md](references/external-agent-capacity.md). Do not copy a hardware example's capacity as a
     universal default or assume another recipe is enabled automatically.
-11. Keep the change at the adapter and recipe boundary unless the verified contract requires a core `relax/agentic/**` change.
+11. Keep the change at the adapter and recipe boundary unless the verified contract requires a core `relax/agentic/**` change. When a model requires custom template rendering, tool-result ordering, observation-boundary trimming, SGLang launch hooks, or `visible_content_token_spans`, register a `model_assets` adapter under Relax per [model-dispatch.md](references/model-dispatch.md) instead of branching on `model_type` inside `relax/agentic/**` or the harness.
 
 Start with:
 
@@ -211,6 +210,7 @@ Stay in Agentic diagnosis for context mismatches, external slot exhaustion, firs
 - [external-agent-capacity.md](references/external-agent-capacity.md): logical/physical budgets, Eval overlap, and remote quotas
 - [integration-contract.md](references/integration-contract.md): adapter, request, export, and validation contracts
 - [large-scale-rollout.md](references/large-scale-rollout.md): conditional target-scale readiness
+- [model-dispatch.md](references/model-dispatch.md): `model_assets` ownership, hook signatures, and model-agnostic harness integration
 - [parameter-preflight.md](references/parameter-preflight.md): effective Agentic flags, dependencies, and evidence
 - [resident-lifecycle.md](references/resident-lifecycle.md): resident Group and Session lifecycle
 - [partial-and-async-lifecycle.md](references/partial-and-async-lifecycle.md): cross-step park, resume, protection, and close semantics

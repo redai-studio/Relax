@@ -574,12 +574,9 @@ reward_func.supports_async_eval = True
 共卡且会被 offload 的模型。函数仍应返回最终真实 reward，不要自行提交后台任务后返回任务 ID 或占位分。
 `group_rm` 的完整列表输入和对应列表输出契约保持不变。
 
-Relax 使用与训练评分隔离的 CPU reward 池，待真实分数返回后，按生成时的 eval 轮次记录指标和 dump。普通规则
-reward、未声明支持的 custom reward、托管 `dapo-genrm` 和 native 图像评分保持原流程；训练 reward 也不受此开关
-影响。普通 RM 路径中，Agent 已填入的 reward 继续直接使用，不会重新评分。
+Relax 将后台评分与训练评分隔离，待真实分数返回后，按生成时的 eval 轮次记录指标和 dump。普通规则 reward、未声明支持的 custom reward、托管 `dapo-genrm` 和 native 图像评分保持原流程。训练 reward 也不受此开关影响。普通 RM 路径中，Agent 已填入的 reward 继续直接使用，不会重新评分。
 
-同步 judge 的 eval 池沿用 `--reward-num-workers` 和 `--reward-max-concurrency` 配置，与训练池分别计数；
-需要为新增的评分进程预留 CPU 资源。
+以上面的同步函数 `reward_func` 为例，设置 `--reward-num-workers 192 --async-eval-reward-num-workers 8` 后，训练池使用 192 个 worker，后台评测使用独立的 8 个 worker。省略后台评测的 worker 数量时，评测池沿用训练池的大小。如果函数没有声明 `supports_async_eval = True`，评测会在前台判分，复用训练池。内置 HTTP judge `remote_rm` 和异步自定义 Reward 在后台评测时直接在评分进程内执行。`--reward-max-concurrency` 在各调用方进程内分别计数。
 
 正常训练结束时会等待剩余 judge 完成并记录结果；后台评分失败会写入日志，并在收尾时明确报错。该机制不提供
 训练作业退出后仍可执行的持久任务队列，失败或强制退出时可能中断评分。持续慢于评测产生速度的 judge 会积压
@@ -626,9 +623,11 @@ Train 与 Eval 分开采集，Eval 路径为 `eval/<dataset>/agentic/startup/`�
 Eval 成员在 lease 后也独立生成。Ordinary RM 内部使用 singleton Runtime Group，Group RM 保留采样组大小；
 两者都保留原有完整导出与 reward 语义。
 
-共用 executor 时，如果训练资源在 Eval 前已经退出，应至少预留 `max(L, max(E_d))` 个可用任务槽位；如果 prelaunch、
-partial rollout 或 fully async 让训练资源留存到 Eval，应按 `L + max(E_d)` 预算。独立资源池分别计算训练和 Eval
-预算。这些是逻辑需求估算，后台清理和其他作业可能继续占用额外的外部资源，物理配额由外部服务约束。
+使用 Megatron 后端时，同步 Colocate 和 Hybrid 模式下的首次和定期 Eval 可以与训练采样共用同一版本的推理引擎。Colocate 在卸载引擎前等待 Eval，Hybrid 在发布下一版权重前等待 Eval。评测失败会阻止切换。并行期间，训练侧负责读取会重置的全局 KV 指标。共用 executor 时，按 `L + max(E_d)` 估算并发任务槽位。只有训练资源在 Eval 开始前已释放时，才可按 `max(L, max(E_d))` 估算。
+
+用 `--eval-rollout-start-ratio 0.5` 可等本轮 Eval 完成一半样本后再启动训练采样。若两个评测集分别有 8 和 24 个样本，累计完成 16 个时放行。组内样本一起计数。默认值 `0` 立即并行，`1` 等本轮 Eval 结束。中间值会预先准备所有评测集，以确定过滤后的样本总数。
+
+手动路由启用 DP 感知且配置了每个引擎的最大并发请求数时，调度器可根据上一次请求返回的 `dp_engine_id` 和 `dp_rank` 优先放行有空位的请求。单引擎只需返回 `dp_rank`。多引擎缺少引擎标识时，调度器沿用先到先服务的顺序。全局并发上限和实际路由仍由原有配置决定。
 
 成员独立生成能让已就绪成员在兄弟成员排队时推进，但应用层若依赖同一饱和资源池中尚未启动的工作，仍可能等待。
 KV 控制管理另一类资源，参见 [Agentic KV Scheduling](./agentic-kv-scheduling.md)。
@@ -772,7 +771,7 @@ status、turn count、request timing、abort count 与 weight-version 信息。
 | `prompts/*.jsonl` | 原始数据行、`prompt_id`、数据集来源、原始 `input_payload`、可选引用和文本预览。 |
 | `groups/*.jsonl` | Runtime Group 创建信息、`group_id`、`group_index`、`prompt_id`、预期 Session 数、模式和创建时间。 |
 | `sessions/*.jsonl` | `session_id`、`group_id`、`prompt_id`、sample/replicate 索引、预期 Group 大小及合并后的采样默认值。 |
-| `trajectories/*.jsonl` | 导出的 lineage、`sample_export_id`、`session_id`、runtime `group_id`、`sample_index` 和 `exported_at`。同一 Sample 的多个 export 共享 sample index，各有独立 export ID。 |
+| `trajectories/*.jsonl` | 导出的 lineage、每 resp 节点的 `weight_version_spans`（token 区间 + 生成时版本，未知为 null）、`sample_export_id`、`session_id`、runtime `group_id`、`sample_index` 和 `exported_at`。同一 Sample 的多个 export 共享 sample index，各有独立 export ID。 |
 | `stages/*.jsonl` | 成对的 stage 边界，包含 `stage_id`、`record_id`、`scope`、`event_seq`、`occurred_at` 和 `is_terminal`。trajectory 阶段描述 reward、filter 和 transfer；rollout/update 事件包含 `group_ids` 和 `groups_finalized`。 |
 | `train/*.jsonl` | 每个真实 policy update 的 DP 分片：`update_id`、`train_generation_id`、`stage_id`、`capture_phase=training_input`、`samples[]`、`dp_rank`、`dp_world_size` 和 `input_complete`。 |
 
@@ -780,6 +779,7 @@ status、turn count、request timing、abort count 与 weight-version 信息。
 作用域为 `(run_id, train_generation_id)`；一个 rollout 可以包含多次 update。输入在 micro-batch 被实际消费时、
 packing 和 dynamic CP 切分前采集。Dummy batch 不计入，真实的全零 loss mask 样本仍保留。
 每个样本包含长度、有效 token 数，以及按 mask 计算的 advantage/return 统计。
+训练消费时刻的 actor 权重版本记为每样本 `consumed_weight_version`（未采集为 null）。
 Train schema `4.0.0` 将 `loss_mask.ranges` 保存为 response 空间中从零开始的
 左闭右开区间 `[start, end, value]`。按 `response_length` 还原完整长度，区间外填零。
 例如 `[1, 1, 0, 1]` 写成 `{"ranges": [[0, 2, 1], [3, 4, 1]]}`。
@@ -858,8 +858,9 @@ Daemon 队列同时限制条目数和字节数，正在写入的任务也计入�
 不能据此断言训练仍在等待或已被拒绝。
 Managed 日志在临时目录清理前提取本地最后 1 MiB 快照；`log_ref` 表示后台写入已接纳，
 读取端仍需检查文件是否存在。
-Manifest 使用 `record_format=agentic-observability-full-v3`、schema `3.0.0`。
-`train_schema_version` 标明 train 数据流的版本。读取端通过合并 DP 事实判断 update 结果。
+Manifest 使用 `record_format=agentic-observability-full-v3`、schema `3.2.0`。
+`train_schema_version` 标明 train 数据流的版本。读取端通过合并 DP 事实判断 update 结果，
+不能继续等待生产端写出的全局 commit 事件。
 
 Eager 和 streaming reader 在自定义 prompt 处理、模板渲染、过滤、打乱和复制之前保存来源身份。
 `source_row_id` 是从零开始的 JSONL 物理行号或 Parquet 行号，切片和多文件数据集也保留原行号。
@@ -950,6 +951,16 @@ call，不是 failed call。
 `--dump-agentic-obs-media` 还会保存按内容寻址的媒体字节。关闭时，prompt/trajectory 中的
 data URI 和原始二进制 payload 替换为摘要/大小引用。日志在 agent 临时目录被移除前复制；
 Shard 突然退出仍可能使最终复制无法完成。`tokens.jsonl` 按当前设计继续留到后续。
+
+#### 权重版本滞后审计
+
+对已产出的观测目录离线运行：
+
+```bash
+python -m relax.utils.agentic_obs.version_audit <run_dir> [--session S] [--group G] [--missing-only] [--jsonl]
+```
+
+输出 run 级汇总（各滞后均值/中位数/最大值、三口径缺失率）与样本级明细（session → turn → attempt → token 区间 → 来源版本 → 消费时年龄）。指标口径与容错行为详见[权重版本滞后审计](./weight-version-audit.md)。
 
 ### 常见问题
 

@@ -94,14 +94,13 @@ def test_frozen_image_span_preserves_row_order_and_text_gradients_across_shards(
 def test_vision_replay_captures_actual_text_and_image_experts(monkeypatch):
     vl_routing = pytest.importorskip("sglang.srt.multimodal.dsv41.vl_routing", exc_type=ImportError)
     from sglang.srt.layers.moe import topk
+    from sglang.srt.runtime_context import get_context
 
     # Exercise the actual CPU gate with opposite text and image selection biases.
     monkeypatch.setattr(vl_routing, "is_cuda", lambda: False)
-    config = topk.TopKConfig(top_k=2)
     moe = SimpleNamespace(
         layer_id=3,
         config=SimpleNamespace(image_token_id=99),
-        topk=SimpleNamespace(topk_config=config),
         gate=SimpleNamespace(
             e_score_correction_bias=torch.tensor([4, 3, 2, 1.0]),
             e_score_correction_bias_vl=torch.tensor([1, 2, 3, 4.0]),
@@ -110,14 +109,16 @@ def test_vision_replay_captures_actual_text_and_image_experts(monkeypatch):
     logits, tokens = torch.ones(2, 4), torch.tensor([7, 99])
     captured = {}
     monkeypatch.setattr(topk, "get_global_experts_capturer", lambda: SimpleNamespace(capture=captured.update))
-    actual = vl_routing.vision_topk(moe, logits, tokens)
-    expected = torch.tensor([[0, 1], [3, 2]], dtype=torch.int32)
-    assert captured["layer_id"] == 3
-    torch.testing.assert_close(captured["topk_indices"], expected)
-    torch.testing.assert_close(actual.topk_ids, expected)
-    torch.testing.assert_close(actual.topk_weights, torch.full((2, 2), 0.5))
+    with get_context().override_server_args():
+        moe.topk = topk.TopK(top_k=2, layer_id=moe.layer_id)
+        actual = vl_routing.vision_topk(moe, logits, tokens)
+        expected = torch.tensor([[0, 1], [3, 2]], dtype=torch.int32)
+        assert captured["layer_id"] == 3
+        torch.testing.assert_close(captured["topk_indices"], expected)
+        torch.testing.assert_close(actual.topk_ids, expected)
+        torch.testing.assert_close(actual.topk_weights, torch.full((2, 2), 0.5))
 
-    config.allow_routed_experts_capture = False
-    captured.clear()
-    vl_routing.vision_topk(moe, logits, tokens)
-    assert not captured
+        moe.topk.topk_config.allow_routed_experts_capture = False
+        captured.clear()
+        vl_routing.vision_topk(moe, logits, tokens)
+        assert not captured

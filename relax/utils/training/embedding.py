@@ -21,14 +21,14 @@ def validate_embedding_args(args: Namespace) -> None:
     temperature = float(args.contrastive_temperature)
     if not math.isfinite(temperature) or temperature <= 0:
         raise ValueError("--contrastive-temperature must be finite and positive")
-    global_pairs = int(getattr(args, "global_batch_size", 0) or 0)
+    global_pairs = int(args.global_batch_size or 0)
     if global_pairs <= 0:
         raise ValueError("embedding global_batch_size counts positive query/positive pairs")
     if global_pairs == 1 and not args.custom_loss_function_path:
         raise ValueError("embedding InfoNCE requires at least two pairs per global batch")
     if int(args.n_samples_per_prompt) != 1:
         raise ValueError("embedding requires n_samples_per_prompt=1: each TQ row is already a complete pair")
-    if not args.use_dynamic_batch_size or int(getattr(args, "max_tokens_per_gpu", 0) or 0) <= 0:
+    if not args.use_dynamic_batch_size or int(args.max_tokens_per_gpu or 0) <= 0:
         raise ValueError("embedding requires dynamic batching with a positive --max-tokens-per-gpu")
     if int(args.data_pad_size_multiplier) <= 0:
         raise ValueError("embedding requires a positive data padding multiple")

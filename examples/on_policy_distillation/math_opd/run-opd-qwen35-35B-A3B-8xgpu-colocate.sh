@@ -84,7 +84,8 @@ OPD_ARGS=(
 
    --teacher-sglang-mem-fraction-static 0.5
    --teacher-num-gpus-per-engine 4
-   --teacher-sglang-disable-cuda-graph
+   --teacher-sglang-disable-decode-cuda-graph
+   --teacher-sglang-disable-prefill-cuda-graph
 
    --opd-kl-coef 1.0
    --opd-loss-coef 0.0

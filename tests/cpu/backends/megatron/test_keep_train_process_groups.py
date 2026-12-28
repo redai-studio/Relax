@@ -89,9 +89,57 @@ def test_actor_preserves_groups_across_per_step_offload_and_weight_sync(monkeypa
     actor.weight_updater.update_weights.assert_called_once_with()
     destroy.assert_not_called()
 
+    # UltraEP owns symmetric memory across the initial sleep as well.
+    actor.args.moe_enable_ultraep = True
+    sleep(actor)
+    destroy.assert_not_called()
+    actor.args.moe_enable_ultraep = False
     sleep(actor)
     destroy.assert_called_once_with()
     destroy.reset_mock()
     actor._keep_train_process_groups = False
     update_weights(actor)
     destroy.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    ("role", "overrides", "error"),
+    [
+        ("actor", {}, None),
+        ("actor", {"keep_train_process_groups": False}, "keep-train-process-groups"),
+        ("actor", {"selective_offload": False}, "selective-offload"),
+        ("actor", {"colocate": False}, "colocate"),
+        ("actor", {"fully_async": True}, "synchronous"),
+        ("actor", {"hybrid": True}, "synchronous"),
+        ("critic", {}, "Actor"),
+        ("actor", {"use_megatron_fsdp": True}, "Megatron DDP"),
+    ],
+)
+def test_ultraep_train_offload_admission(monkeypatch, role, overrides, error):
+    pytest.importorskip("megatron.core")
+    from relax.backends.megatron import model
+
+    args = SimpleNamespace(
+        moe_use_upcycling=False,
+        load="checkpoint",
+        moe_enable_ultraep=True,
+        use_megatron_fsdp=False,
+        offload_train=True,
+        colocate=True,
+        selective_offload=True,
+        keep_train_process_groups=True,
+        fully_async=False,
+        hybrid=False,
+    )
+    vars(args).update(overrides)
+
+    # Stop before model construction, which requires a distributed training environment.
+    monkeypatch.setattr(model, "configure_nonfinite_guard", Mock(side_effect=RuntimeError("admitted")))
+    if error:
+        with pytest.raises(ValueError, match=error):
+            model.setup_model_and_optimizer(args, role)
+        model.configure_nonfinite_guard.assert_not_called()
+    else:
+        with pytest.raises(RuntimeError, match="admitted"):
+            model.setup_model_and_optimizer(args, role)
+        assert args.moe_enable_ultraep

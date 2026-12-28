@@ -125,7 +125,8 @@ OPTIMIZER_ARGS=(
 SGLANG_ARGS=(
     --rollout-num-gpus-per-engine 8
     --sglang-mem-fraction-static 0.8
-    --sglang-disable-cuda-graph
+    --sglang-disable-decode-cuda-graph
+    --sglang-disable-prefill-cuda-graph
     --sglang-enable-deterministic-inference
     --sglang-bf16-gemm-backend torch
     --sglang-linear-attn-prefill-backend triton

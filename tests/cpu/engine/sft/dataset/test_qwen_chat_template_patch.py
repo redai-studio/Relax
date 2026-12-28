@@ -307,7 +307,7 @@ class _FakeQwenHistoryTokenizer:
         return_dict=False,
         return_assistant_tokens_mask=False,
         **kwargs,
-    ):  # noqa: ARG002
+    ):
         self.last_template = kwargs.get("chat_template", self.chat_template)
         has_preserve_gate = (
             _QWEN_PRESERVE_HISTORY_GATE in self.last_template or "relax_has_visible_thinking" in self.last_template
@@ -358,7 +358,7 @@ class _FakeQwenHistoryTokenizer:
             return {"input_ids": result_ids}
         return ids
 
-    def __call__(self, text, *, add_special_tokens=False, return_offsets_mapping=False, **kwargs):  # noqa: ARG002
+    def __call__(self, text, *, add_special_tokens=False, return_offsets_mapping=False, **kwargs):
         ids, offsets = self._tokenize(text)
         result = {"input_ids": ids}
         if return_offsets_mapping:
@@ -767,7 +767,7 @@ def test_qwen35_render_to_text_uses_same_patch_dispatcher():
 class _FakeQwen38Tokenizer(_FakeQwenHistoryTokenizer):
     chat_template = _QWEN38_TEMPLATE
 
-    def apply_chat_template(self, messages, *, tools=None, tokenize=True, **kwargs):  # noqa: ARG002
+    def apply_chat_template(self, messages, *, tools=None, tokenize=True, **kwargs):
         self.last_template = kwargs.get("chat_template", self.chat_template)
         last_user = max((i for i, message in enumerate(messages) if message["role"] == "user"), default=-1)
         rendered = ""
@@ -853,7 +853,8 @@ def test_qwen38_compact_thinking_matches_canonical_tokens_and_mask(answer):
         ("<think>\nreason\n</think>\n\nanswer", "reason"),
     ],
 )
-def test_qwen38_native_scaffold_and_loss_are_not_duplicated(content, expected_reason):
+@pytest.mark.parametrize("ignore_empty_think", [False, True])
+def test_qwen38_native_scaffold_and_loss_are_not_duplicated(content, expected_reason, ignore_empty_think):
     tokenizer = _FakeQwen38Tokenizer()
     sample = CanonicalSample(
         messages=[CanonicalMessage("user", "query", False), CanonicalMessage("assistant", content, True)],
@@ -862,14 +863,15 @@ def test_qwen38_native_scaffold_and_loss_are_not_duplicated(content, expected_re
     kwargs = {"enable_thinking": False, "add_non_thinking_prefix": True, "preserve_thinking": False}
     rendered = render_to_text(sample, tokenizer=tokenizer, apply_chat_template_kwargs=kwargs)
     input_ids, loss_mask = render_with_loss_mask(
-        sample, tokenizer=tokenizer, apply_chat_template_kwargs=kwargs, ignore_empty_think=True
+        sample, tokenizer=tokenizer, apply_chat_template_kwargs=kwargs, ignore_empty_think=ignore_empty_think
     )
     learned = _learned_text(input_ids, loss_mask)
 
     assert is_qwen38_chat_template(tokenizer.chat_template)
     assert rendered.count("<think>") == rendered.count("</think>") == 1
     assert f"<think>\n{expected_reason}\n</think>\n\nanswer" in rendered
-    assert learned == (f"<think>\n{expected_reason}\n</think>\n\n" if expected_reason else "") + "answer<|im_end|>\n"
+    expected_prefix = "" if ignore_empty_think and not expected_reason else f"{expected_reason}\n</think>\n\n"
+    assert learned == expected_prefix + "answer<|im_end|>\n"
     assert sample.messages[1].content == content
     assert sample.messages[1].reasoning_content is None
     assert tokenizer.chat_template == _QWEN38_TEMPLATE
@@ -985,7 +987,7 @@ def test_qwen38_real_tokenizer_empty_and_nonempty_think_loss():
     kwargs = {"enable_thinking": False, "add_non_thinking_prefix": True, "preserve_thinking": False}
     for reasoning, answer, expected_learned in [
         ("", "answer", "answer<|im_end|>\n"),
-        ("reason", "answer", "<think>\nreason\n</think>\n\nanswer<|im_end|>\n"),
+        ("reason", "answer", "reason\n</think>\n\nanswer<|im_end|>\n"),
         ("", "The token </think> closes it.", "The token </think> closes it.<|im_end|>\n"),
     ]:
         sample = CanonicalSample(

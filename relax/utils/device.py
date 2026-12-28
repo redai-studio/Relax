@@ -13,7 +13,7 @@ import os
 from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
-from typing import Callable, Optional
+from typing import Callable
 
 import torch
 
@@ -101,7 +101,7 @@ class BackendSpec:
     ray_resource: str  # Ray resource name
     torch_namespace: str  # torch.<ns> module backing this accelerator
     # Subfamily test for the shared "cuda" namespace; None for plain CUDA.
-    cuda_family_probe: Optional[Callable[[], bool]] = None
+    cuda_family_probe: Callable[[], bool] | None = None
     allow_non_blocking_copy: bool = True  # async host<->device copies OK?
     allow_pinned_host_memory: bool = True  # pinned host tensors OK?
 
@@ -180,7 +180,7 @@ def _detect_accelerator() -> AcceleratorType:
     return AcceleratorType.CPU
 
 
-def _detect_accelerator_from_ray_cluster() -> Optional[AcceleratorType]:
+def _detect_accelerator_from_ray_cluster() -> AcceleratorType | None:
     """Infer the accelerator type from Ray cluster resources.
 
     Used as a fallback when the local process has no accelerator (e.g. the Ray
@@ -304,7 +304,7 @@ def get_visible_devices_env_var() -> str:
     return _spec(_current_accelerator()).visible_devices_env
 
 
-def get_visible_devices() -> Optional[str]:
+def get_visible_devices() -> str | None:
     """Return the value of the visible-devices environment variable, or
     None."""
     env_var = get_visible_devices_env_var()
@@ -437,7 +437,7 @@ device_module = DeviceModule()
 # ---------------------------------------------------------------------------
 # Public API — device string helpers
 # ---------------------------------------------------------------------------
-def make_device_string(index: Optional[int] = None) -> str:
+def make_device_string(index: int | None = None) -> str:
     """Build a device string like ``'cuda:0'`` / ``'npu:2'``; ``index=None``
     resolves to the current device."""
     name = get_device_name()

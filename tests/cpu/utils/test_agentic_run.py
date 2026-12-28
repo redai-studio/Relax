@@ -19,6 +19,8 @@ def _args(tmp_path, **kwargs):
         dump_agentic_obs=str(tmp_path),
         agentic_obs_run_id="run_test",
         dump_agentic_obs_media=False,
+        n_samples_per_prompt=1,
+        advantage_estimator="grpo",
         **kwargs,
     )
 

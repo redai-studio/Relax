@@ -14,6 +14,7 @@ import httpx
 import ray
 
 from relax.backends.sglang.admin_auth import get_engine_admin_headers
+from relax.utils.chat_template import encode_generation_ids
 from relax.utils.genrm_metrics import observe_genrm_invocation
 from relax.utils.http_utils import _post, is_expected_sglang_499
 from relax.utils.logging_utils import get_logger
@@ -185,14 +186,9 @@ class PartialGenRM:
         self._check_abort()
         tokenizer = self._get_tokenizer(key, spec)
         if "prompt_ids" not in call:
-            input_ids = await asyncio.to_thread(
-                tokenizer.apply_chat_template,
-                messages,
-                tokenize=True,
-                add_generation_prompt=True,
-                **(config.get("chat_template_kwargs") or {}),
+            call["prompt_ids"] = await asyncio.to_thread(
+                encode_generation_ids, tokenizer, messages, **(config.get("chat_template_kwargs") or {})
             )
-            call["prompt_ids"] = list(input_ids if isinstance(input_ids, list) else input_ids["input_ids"])
         params["max_new_tokens"] = max(0, params["max_new_tokens"] - len(call["output_ids"]))
         if params["max_new_tokens"] == 0:
             call["terminal"] = True

@@ -5,22 +5,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from copy import copy
 from dataclasses import replace
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
     get_transformer_block_with_experimental_attention_variant_spec,
 )
 from megatron.core.models.gpt.gpt_model import GPTModel
-from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.hyper_connection import BroadcastTensorFused, HyperConnectionModule
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_block import TransformerBlock, TransformerBlockSubmodules
-from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import HyperConnectionTransformerLayer
 
 from .engram import DeepSeekV41Engram
@@ -32,6 +29,13 @@ from .runtime import (
     v41_pack_carry,
     v41_unpack_carry,
 )
+
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.transformer.transformer_config import TransformerConfig
 
 
 def _uses_carry(config: TransformerConfig) -> bool:
@@ -90,7 +94,29 @@ class V41HyperConnection(HyperConnectionModule):
         output, bias = layer_output_with_bias
         if bias is not None or dropout_prob != 0 or manager is not None:
             raise NotImplementedError("DeepSeek V4.1 mHC supports no bias, zero hidden dropout and no mHC manager.")
-        s, b, _ = original_residual.shape
+        s, b, width = original_residual.shape
+        # The four-stream kernel keeps the FP32 mappings and V4.1's post-add rounding.
+        if (
+            self.n == 4
+            and self.hidden_size == 5120
+            and width == 4 * self.hidden_size
+            and 0 < original_residual.numel() < 2**31
+            and output.shape == (s, b, self.hidden_size)
+            and h_res.shape == (s, b, 4, 4)
+            and h_post.shape == (s, b, 4)
+            and original_residual.is_cuda
+            and original_residual.device == output.device == h_res.device == h_post.device
+            and original_residual.get_device() == torch.cuda.current_device()
+            and original_residual.dtype == output.dtype == torch.bfloat16
+            and h_res.dtype == h_post.dtype == torch.float32
+            and not torch.is_autocast_enabled()
+            and torch.get_float32_matmul_precision() == "highest"
+        ):
+            from .ops.kernels.mhc import PostMix
+
+            return PostMix.apply(
+                h_res.contiguous(), original_residual.contiguous(), h_post.contiguous(), output.contiguous()
+            )
         residual = original_residual.view(s, b, self.n, self.hidden_size).float()
         mixed = torch.einsum("sbij,sbid->sbjd", h_res.float(), residual)
         output = h_post.float().unsqueeze(-1) * output.float().unsqueeze(2) + mixed
@@ -372,8 +398,16 @@ class DeepSeekV41GPTModel(GPTModel):
                             padding_mask = padding_mask.narrow(
                                 1, self.pg_collection.tp.rank() * decoder_input.shape[0], decoder_input.shape[0]
                             ).contiguous()
+                    vision_group = None
+                    if getattr(self.config, "vision_dp_when_tp", False):
+                        if not self.config.sequence_parallel:
+                            raise ValueError("DeepSeek V4.1 --vision-dp-when-tp requires --sequence-parallel.")
+                        vision_group = getattr(self.pg_collection, "tp_cp", None)
+                        group_size = layout.cp_size * self.pg_collection.tp.size()
+                        if vision_group is None or vision_group.size() != group_size:
+                            raise ValueError("DeepSeek V4.1 vision DP requires the full TP x CP group.")
                     decoder_input = self.v41_frozen_vision.merge(
-                        decoder_input, pixel_values, image_grid_hws, image_spans, global_start
+                        decoder_input, pixel_values, image_grid_hws, image_spans, global_start, group=vision_group
                     )
             return super().forward(
                 input_ids=input_ids,

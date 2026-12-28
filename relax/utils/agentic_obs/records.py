@@ -26,8 +26,10 @@ UNASSIGNED_SAMPLE_EXPORT_ID = -1
 OBSERVATION_DATA_FIELDS = ("sample_export_ids", "agentic_group_ids")
 
 # A major bump covers incompatible field/type changes; a minor bump is additive.
-# Version 2 writes sample_export_id as a JSON string instead of a number.
-SCHEMA_VERSION = "3.0.0"
+# Version 2 writes sample_export_id as a JSON string instead of a number;
+# 3.1 snapshots weight_version_spans into trajectory lineage; 3.2 stamps
+# consumed_weight_version on train samples.
+SCHEMA_VERSION = "3.2.0"
 # The training stream versions its mask encoding independently.
 TRAIN_SCHEMA_VERSION = "4.0.0"
 
@@ -39,7 +41,7 @@ def utc_now() -> str:
 
 def encode_group_ids(groups: list[str]) -> list[list[int]]:
     """Encode UTF-8 identities with a NUL terminator for TransferQueue."""
-    return [list(group.encode("utf-8")) + [0] for group in groups]
+    return [[*group.encode("utf-8"), 0] for group in groups]
 
 
 def group_ids_to_tensor(rows: list[list[int]], *, device: Any = None) -> Any:
@@ -76,7 +78,6 @@ _DATA_URI_RE = re.compile(r"^data:([^;,]*)(;base64)?,", re.IGNORECASE)
 
 def pack_sample_export_id(shard_ordinal: int, counter: int) -> int:
     """Pack a shard-local counter into a globally unique int64."""
-
     if shard_ordinal < 0:
         raise ValueError(f"shard_ordinal must be non-negative, got {shard_ordinal}")
     if counter < 0:
@@ -86,7 +87,6 @@ def pack_sample_export_id(shard_ordinal: int, counter: int) -> int:
 
 def unpack_sample_export_id(sample_export_id: int) -> tuple[int, int]:
     """Split a packed id back into ``(shard_ordinal, counter)``."""
-
     if sample_export_id < 0:
         raise ValueError(f"cannot unpack an unassigned id: {sample_export_id}")
     return sample_export_id >> SHARD_ORDINAL_SHIFT, sample_export_id & ((1 << SHARD_ORDINAL_SHIFT) - 1)
@@ -140,6 +140,7 @@ class LineageNode:
     state_hash: str
     token_count: int
     weight_versions: list[str] = field(default_factory=list)
+    weight_version_spans: list[dict[str, Any]] = field(default_factory=list)
     messages: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:

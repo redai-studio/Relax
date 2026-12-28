@@ -31,6 +31,7 @@ def tokenized_request(monkeypatch):
     )
     manager = SimpleNamespace(
         preferred_sampling_params=None,
+        tokenized_generate_req_type=tokenizer_manager.TokenizedGenerateReqInput,
         sampling_params_class=schedule_batch.SamplingParams,
         tokenizer=None,
         model_config=SimpleNamespace(vocab_size=128),
@@ -38,6 +39,11 @@ def tokenized_request(monkeypatch):
         rid_to_state={request.rid: SimpleNamespace(time_stats=Mock())},
     )
 
+    if hasattr(tokenizer_manager, "_validate_watermark_request"):
+        from sglang.srt.arg_groups.fields.exec_ import ExecFeatures
+
+        execution = SimpleNamespace(features=ExecFeatures())
+        monkeypatch.setattr(tokenizer_manager, "get_exec", lambda: execution)
     if hasattr(tokenizer_manager, "get_disagg"):
         monkeypatch.setattr(tokenizer_manager, "get_disagg", lambda: manager.server_args)
 
@@ -47,14 +53,16 @@ def tokenized_request(monkeypatch):
     return request, create
 
 
-@pytest.mark.parametrize("top_k", [1, 2])
+@pytest.mark.parametrize("top_k", [1, 2, 3])
 def test_opd_query_validation_uses_expanded_prompt_length(tokenized_request, top_k):
     request, create = tokenized_request
+    expected_query = [0, 127] * top_k + [0] * top_k
     request.sampling_params["custom_params"]["relax_opd_token_ids_logprob_k"] = top_k
-    request.token_ids_logprob = [0, 127] * top_k + [0] * top_k
+    request.token_ids_logprob = expected_query[:]
     tokenized = create([1, 99, 99, 99, 2, 10, 11])
     assert list(tokenized.input_ids) == [1, 99, 99, 99, 2, 10, 11]
-    assert tokenized.token_ids_logprob == request.token_ids_logprob
+    assert tokenized.token_ids_logprob == expected_query
+    assert request.token_ids_logprob == expected_query
     assert tokenized.sampling_params.custom_params["relax_opd_token_ids_logprob_k"] == top_k
 
 
@@ -155,8 +163,11 @@ def test_opd_scheduler_slices_queries_across_prefill_chunks(monkeypatch, top_k):
     collected = []
     for start, end, expected_rows in [(0, 3, []), (3, 7, queries[:3]), (7, 10, queries[3:])]:
         for req in batch.reqs:
-            req.prefix_indices = torch.arange(start)
-            req.extend_range = schedule_batch.Range(start, end)
+            if hasattr(req, "extend_end"):
+                req.prefix_len, req.extend_end = start, end
+            else:
+                req.prefix_indices = torch.arange(start)
+                req.set_extend_range(start, end)
         batch.prepare_for_extend()
         assert batch.token_ids_logprobs == [expected_rows, [2, 8], None]
         assert per_position.logprob.token_ids_logprob == flat_queries
@@ -223,7 +234,7 @@ async def test_qwen_uncached_image_prefill_preserves_sampled_ids(
     processor._tokenizer = tokenizer
     processor._processor = SimpleNamespace(tokenizer=tokenizer)
     # __new__ skips the constructor's Qwen4 processor capability detection.
-    processor._qwen4_tokenized_input = qwen4_tokenized_input
+    processor.prefer_tokenized_input = qwen4_tokenized_input
     # Model features are CPU-only in this fixture, including cache cleanup.
     processor._fast_image_processor_device = lambda _: "cpu"
     processor.skip_tokenizer_init = False
@@ -257,7 +268,7 @@ async def test_qwen_uncached_image_prefill_preserves_sampled_ids(
             futures.append(future)
         return futures, [(base_processor.Modality.IMAGE, image, None) for image in images]
 
-    def load_images_simple(data_list, modality, *args):
+    def load_images_simple(data_list, modality, *args, video_decode_device=None):
         if not data_list:
             return []
         loaders_used.append("fast")

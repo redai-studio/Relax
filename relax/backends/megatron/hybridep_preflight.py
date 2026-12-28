@@ -6,10 +6,10 @@ from relax.utils.memory_saver import unmanaged_tms_allocations
 
 def validate_hybridep_worker_group() -> None:
     import importlib
-    import importlib.metadata as metadata
     import json
     import os
     import socket
+    from importlib import metadata
     from pathlib import Path
 
     import torch.distributed as dist
@@ -41,7 +41,7 @@ def validate_hybridep_worker_group() -> None:
     qsa_cp = (
         Envs.RELAX_QWEN38_QSA_CP
         and Envs.RELAX_QWEN38_QSA_COMMUNITY_BACKEND == "mixed"
-        and Envs.RELAX_QWEN38_QSA_MIXED_LONG_BACKEND == "cute"
+        and Envs.RELAX_QWEN38_QSA_MIXED_LONG_BACKEND in ("cute", "grouped_cp")
         and (
             (actual["tp"] == 2 and actual["pp"] == 4 and actual["cp"] in (2, 4))
             or (actual["tp"] == 1 and actual["pp"] == 2 and actual["cp"] in (8, 16))

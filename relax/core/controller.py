@@ -9,7 +9,7 @@ import traceback
 from argparse import Namespace
 from enum import Enum, IntEnum
 from functools import partial
-from typing import Any, Optional
+from typing import Any
 
 import ray
 import transfer_queue as tq
@@ -17,7 +17,6 @@ from omegaconf import OmegaConf
 from ray import serve
 from ray.util.placement_group import remove_placement_group
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy, PlacementGroupSchedulingStrategy
-from transfer_queue import SeqlenBalancedSampler
 
 from relax import utils as relax_utils
 from relax.agentic.session.service import (
@@ -203,7 +202,7 @@ class Controller:
     _fault_rebuild_ready: Any = None
 
     def __init__(
-        self, config: Namespace, runtime_env: dict = None, fault_events: Any = None, fault_recovery: Any = None
+        self, config: Namespace, runtime_env: dict | None = None, fault_events: Any = None, fault_recovery: Any = None
     ) -> None:
         self._fault_events = fault_events
         self._fault_recovery = fault_recovery
@@ -426,7 +425,13 @@ class Controller:
         required_node_resources = with_control_plane_affinity(self.config).get("resources", {})
         required_node_resource = next(iter(required_node_resources), None)
         use_sft_prepack = algo_key == "sft" and getattr(self.config, "sft_async_prepack", False)
-        if (
+        from relax.backends.fsdp_turbo.turbo_config_utils import length_round_sampler
+
+        round_sampler = length_round_sampler(self.config, algo_key, dp_size)
+        if round_sampler is not None:
+            sampler = round_sampler
+            logger.info("Using LengthSortedRoundSampler with dp_size=%s", dp_size)
+        elif (
             getattr(self.config, "fully_async", False)
             and getattr(self.config, "use_dynamic_batch_size", False)
             and not (getattr(self.config, "hybrid", False) and getattr(self.config, "balance_data", False))
@@ -454,11 +459,10 @@ class Controller:
                     global_batch_size=self.config.global_batch_size,
                 )
             else:
-                sampler = SeqlenBalancedSampler(
-                    n_samples_per_prompt=self.config.n_samples_per_prompt,
-                    dp_size=dp_size,
-                )
-            logger.info(f"Using SeqlenBalancedSampler with dp_size={dp_size}")
+                from relax.utils.data.sft_dp_balance import build_sft_sampler
+
+                sampler = build_sft_sampler(self.config, dp_size)
+            logger.info(f"Using {type(sampler).__name__} with dp_size={dp_size}")
         elif getattr(self.config, "balance_data", False):
             sampler = IdentityWindowSampler(dp_size=dp_size, placement="balanced")
             logger.info(f"Using IdentityWindowSampler with balanced row placement, dp_size={dp_size}")
@@ -468,7 +472,7 @@ class Controller:
 
         controller_config = {
             "sampler": sampler,
-            "polling_mode": self.config.polling_mode,
+            "polling_mode": True,
             "required_node_resource": required_node_resource,
         }
         if (owner_timeout := getattr(self.config, "tq_owner_metadata_timeout", None)) is not None:
@@ -806,7 +810,7 @@ class Controller:
                 logger.warning(f"[Global Restart] Failed to cancel {type(ref).__name__} (may already be done): {e!r}")
         logger.info(f"[Global Restart] Cancelled {cancelled}/{len(refs_to_cancel)} pending task ref(s)")
 
-    def _consume_restart_cycle(self) -> tuple[str, Optional[BaseException]]:
+    def _consume_restart_cycle(self) -> tuple[str, BaseException | None]:
         """Snapshot one completed restart before acknowledging its
         generation."""
         with self._restart_lock:
@@ -987,7 +991,7 @@ class Controller:
         self,
         phase: ServiceStartupPhase,
         services: dict[Any, Service],
-        failed_services: Optional[dict[Any, Service]] = None,
+        failed_services: dict[Any, Service] | None = None,
     ) -> None:
         """Roll back partially-successful services when a phase peer failed.
 
@@ -1994,6 +1998,9 @@ class Controller:
 
         Args:
             role: Service role name to restart.
+            worker: Optional in-flight local inference recovery thread to join via
+                ``_wait_recovery_exit`` before triggering a global restart so old and
+                new deployments do not overlap. Unused for in-place restarts.
         """
         logger.info(f"Restarting service '{role}'...")
         # Must mirror register_all_serve's algo-key resolution. Offline mode is
@@ -2301,6 +2308,11 @@ class Controller:
 
                 fence_checkpoint_publishers(config.save)
             recovery_load_path(config)
+
+            # Serve serializes config during initialization. The old Ray job no longer owns any references.
+            from relax.backends.sglang.admin_auth import refresh_rollout_admin_key
+
+            refresh_rollout_admin_key(config)
             self.__init__(config, runtime_env, fault_events=self._fault_events, fault_recovery=self._fault_recovery)
             self._fault_rebuild_ready = self._fault_recovery
             if self._fault_events is not None:

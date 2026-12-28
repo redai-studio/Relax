@@ -9,7 +9,7 @@ import importlib
 import sys
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable
 
 from relax.utils.logging_utils import get_logger
 
@@ -45,7 +45,7 @@ class ReloadableFunction:
     """
 
     name: str
-    attr_name: Optional[str]
+    attr_name: str | None
     config_attr: str
     scope: ReloadScope = ReloadScope.ROLLOUT_MANAGER
     required: bool = False
@@ -55,7 +55,7 @@ class ReloadableFunction:
 # Define the mapping of reloadable functions
 # To add a new -path parameter, simply register it here to automatically support hot-reloading
 
-RELOADABLE_FUNCTIONS: List[ReloadableFunction] = [
+RELOADABLE_FUNCTIONS: list[ReloadableFunction] = [
     # ========== RolloutManager Scope ==========
     # These functions are loaded and stored as members of RolloutManager
     ReloadableFunction(
@@ -221,7 +221,7 @@ RELOADABLE_FUNCTIONS: List[ReloadableFunction] = [
 ]
 
 
-def get_reloadable_by_name(name: str) -> Optional[ReloadableFunction]:
+def get_reloadable_by_name(name: str) -> ReloadableFunction | None:
     """Get the definition of a reloadable function by name."""
     for func_def in RELOADABLE_FUNCTIONS:
         if func_def.name == name:
@@ -229,12 +229,12 @@ def get_reloadable_by_name(name: str) -> Optional[ReloadableFunction]:
     return None
 
 
-def get_reloadable_by_scope(scope: ReloadScope) -> List[ReloadableFunction]:
+def get_reloadable_by_scope(scope: ReloadScope) -> list[ReloadableFunction]:
     """Get a list of reloadable functions by scope."""
     return [f for f in RELOADABLE_FUNCTIONS if f.scope == scope]
 
 
-def reload_function(module_path: str) -> Optional[Callable]:
+def reload_function(module_path: str) -> Callable | None:
     """Reload the function at the specified path.
 
     Args:
@@ -266,7 +266,7 @@ def reload_function(module_path: str) -> Optional[Callable]:
         return None
 
 
-def get_function_path(args: Any, func_def: ReloadableFunction) -> Optional[str]:
+def get_function_path(args: Any, func_def: ReloadableFunction) -> str | None:
     """Get the function path from the configuration object.
 
     Args:
@@ -279,7 +279,7 @@ def get_function_path(args: Any, func_def: ReloadableFunction) -> Optional[str]:
     return getattr(args, func_def.config_attr, None)
 
 
-def get_all_reloadable_paths(args: Any) -> Dict[str, Optional[str]]:
+def get_all_reloadable_paths(args: Any) -> dict[str, str | None]:
     """Get the path mapping of all reloadable functions.
 
     Args:
@@ -312,7 +312,7 @@ class ReloadableMixin:
     def _on_custom_reward_reloaded(self, module_path: str) -> None:
         """Refresh additional reward executors owned by this instance."""
 
-    def reload_function_by_name(self, module_name: str) -> Dict[str, Any]:
+    def reload_function_by_name(self, module_name: str) -> dict[str, Any]:
         """Reload the corresponding function by module name.
 
         Supports two module types:
@@ -401,7 +401,7 @@ class ReloadableMixin:
             "message": message,
         }
 
-    def reload_module(self, module_name: str, module_path: str = None) -> Dict[str, Any]:
+    def reload_module(self, module_name: str, module_path: str | None = None) -> dict[str, Any]:
         """Hot-reload the specified module and update function references.
 
         This is the public interface for reload_function_by_name, supporting:
@@ -418,7 +418,7 @@ class ReloadableMixin:
         """
         return self.reload_function_by_name(module_name)
 
-    def get_loaded_modules(self) -> Dict[str, Optional[str]]:
+    def get_loaded_modules(self) -> dict[str, str | None]:
         """Get information about currently loaded modules.
 
         Returns:
@@ -426,7 +426,7 @@ class ReloadableMixin:
         """
         return get_all_reloadable_paths(self.args)
 
-    def reload_all_functions(self) -> Dict[str, Any]:
+    def reload_all_functions(self) -> dict[str, Any]:
         """Reload all configured reloadable functions.
 
         Returns:
@@ -458,7 +458,7 @@ class ReloadableMixin:
             "message": f"Reloaded {reloaded_count}/{len(results)} modules",
         }
 
-    def get_loaded_functions_info(self) -> Dict[str, Optional[str]]:
+    def get_loaded_functions_info(self) -> dict[str, str | None]:
         """Get information about currently loaded functions.
 
         Returns:

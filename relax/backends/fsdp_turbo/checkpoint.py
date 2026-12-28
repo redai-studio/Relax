@@ -37,6 +37,7 @@ _TURBO_PREFIX = "model."
 try:
     import torch.distributed.checkpoint as dcp
     from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner
+    from torch.distributed.checkpoint.metadata import TensorStorageMetadata
     from torch.distributed.checkpoint.stateful import Stateful
 
     _HAS_DCP = True
@@ -57,10 +58,7 @@ def _write_atomic_latest(root: str, rollout_id: int) -> None:
 
 def _strip_turbo_prefix(state_dict: dict[str, Any]) -> dict[str, Any]:
     """``FSDPTurbo.model.<HF name>`` -> ``<HF name>``."""
-    return {
-        (name[len(_TURBO_PREFIX) :] if name.startswith(_TURBO_PREFIX) else name): tensor
-        for name, tensor in state_dict.items()
-    }
+    return {_strip_param_prefix(name): tensor for name, tensor in state_dict.items()}
 
 
 @contextmanager
@@ -78,9 +76,8 @@ def _checkpoint_write_phase():
 
 
 def validate_checkpoint_publisher(args) -> None:
-    with _checkpoint_write_phase():
-        with checkpoint_publication(args.save, args._turbo_checkpoint_generation):
-            pass
+    with _checkpoint_write_phase(), checkpoint_publication(args.save, args._turbo_checkpoint_generation):
+        pass
 
 
 def _get_full_state_dicts(model: torch.nn.Module, optimizer: torch.optim.Optimizer | None):
@@ -172,7 +169,7 @@ def _to_valid_cpu_tensor(
 
 def _strip_param_prefix(name: str) -> str:
     """``model.language_model...`` -> ``language_model...`` (single key)."""
-    return name[len(_TURBO_PREFIX) :] if name.startswith(_TURBO_PREFIX) else name
+    return name.removeprefix(_TURBO_PREFIX)
 
 
 def _find_vp_table_params(model: torch.nn.Module) -> dict[str, torch.nn.Parameter]:
@@ -250,9 +247,58 @@ def _restore_vp_tables_after_gather(model: torch.nn.Module, optimizer: torch.opt
         module._parameters[attr] = param
 
 
+def _load_empty_optimizer_state(model: torch.nn.Module, optimizer: torch.optim.Optimizer, saved: dict) -> None:
+    """Restore an empty AdamW group after filtering frozen parameters."""
+    groups = saved["param_groups"]
+    if not isinstance(optimizer, torch.optim.AdamW) or len(groups) != 1 or len(optimizer.param_groups) != 1:
+        return optimizer.load_state_dict(saved)
+
+    old, current = groups[0], optimizer.param_groups[0]
+    if "betas" not in old or len(old["params"]) <= len(current["params"]):
+        return optimizer.load_state_dict(saved)
+
+    params = list(model.parameters())
+    trainable = [id(p) for p in params if p.requires_grad]
+    if len(old["params"]) != len(params) or trainable != [id(p) for p in current["params"]]:
+        return optimizer.load_state_dict(saved)
+
+    # Keep AdamWSwap's preallocated buffers and execution flags intact.
+    for key in ("lr", "initial_lr", "betas", "eps", "weight_decay", "maximize"):
+        if key in old:
+            current[key] = old[key]
+
+
 # DCP sharded path (default).
 
 if _HAS_DCP:
+
+    def _uses_local_swap(optimizer) -> bool:
+        return getattr(optimizer, "_backend", False) is None and hasattr(optimizer, "param_to_cpu_states_map")
+
+    @contextmanager
+    def _checkpoint_swap_states(optimizer):
+        """Expose local CPU moments to DCP without replacing live swap buffers."""
+        from torch.distributed.tensor import DTensor
+
+        # The last step may still be copying moments to pinned memory.
+        if torch.accelerator.is_available():
+            torch.accelerator.synchronize()
+        originals = []
+        try:
+            for param, state in optimizer.state.items():
+                for key, host in optimizer.param_to_cpu_states_map.get(param, {}).items():
+                    if host is None:
+                        continue
+                    value = state[key]
+                    originals.append((state, key, value))
+                    # Preserve global shape and sharding even for uneven local shards.
+                    state[key] = (
+                        DTensor(host, value._spec, requires_grad=False) if isinstance(value, DTensor) else host
+                    )
+            yield
+        finally:
+            for state, key, value in originals:
+                state[key] = value
 
     class _AppState(Stateful):
         """Wrap model, optimizer and resume id for one DCP operation.
@@ -277,6 +323,11 @@ if _HAS_DCP:
 
                 model_sd = get_model_state_dict(self.model)
                 optim_sd = self.optimizer.state_dict() if self.optimizer is not None else None
+            elif _uses_local_swap(self.optimizer):
+                with _checkpoint_swap_states(self.optimizer):
+                    model_sd, optim_sd = get_state_dict(self.model, self.optimizer)
+                    # Optimizer.state_dict may return references to live state dictionaries.
+                    optim_sd["state"] = {name: dict(state) for name, state in optim_sd["state"].items()}
             else:
                 model_sd, optim_sd = get_state_dict(self.model, self.optimizer)
             # Frozen replicated tables are rebuilt from HF and need no checkpoint copy.
@@ -287,7 +338,7 @@ if _HAS_DCP:
                 logger.info(
                     f"[fsdp_turbo] save_checkpoint: excluded {len(dropped)} frozen n-gram table(s) from "
                     "the DCP save (e.g. "
-                    f"'{sorted(dropped)[0]}'); they are re-materialized from the HF dir on resume"
+                    f"'{min(dropped)}'); they are re-materialized from the HF dir on resume"
                 )
             state = {"model": model_sd, "rollout_id": self.rollout_id}
             if self.optimizer is not None:
@@ -312,7 +363,7 @@ if _HAS_DCP:
             if not state_dict.get("optim", {}).get("state"):
                 set_model_state_dict(self.model, model_sd, options=StateDictOptions(strict=False))
                 if self.optimizer is not None:
-                    self.optimizer.load_state_dict(state_dict["optim"])
+                    _load_empty_optimizer_state(self.model, self.optimizer, state_dict["optim"])
                 self.rollout_id = int(state_dict.get("rollout_id", 0))
                 return
             # Re-inject skipped frozen tables so strict restore sees a complete mapping.
@@ -337,7 +388,12 @@ if _HAS_DCP:
                     f"signature after the DCP load ({e}); values were already landed in place "
                     "by the DCP reader itself"
                 )
-            if self.optimizer is not None:
+            if _uses_local_swap(self.optimizer):
+                # DCP populated the original host and resident buffers in place. Rebinding
+                # state would disconnect the maps used by the next optimizer step.
+                for group, saved in zip(self.optimizer.param_groups, optim_sd["param_groups"], strict=True):
+                    group.update({key: value for key, value in saved.items() if key != "params"})
+            elif self.optimizer is not None:
                 set_optimizer_state_dict(self.model, self.optimizer, optim_sd, options=StateDictOptions(strict=False))
             self.rollout_id = int(state_dict.get("rollout_id", 0))
 
@@ -408,6 +464,26 @@ if _HAS_DCP:
             path[3] for path in metadata.planner_data.values() if path[:3] == ("app", "optim", "state")
         }
         app.initialize_optimizer = bool(app.saved_optimizer_keys)
+        if _uses_local_swap(optimizer):
+            # The load template cannot see extra checkpoint groups. Check both
+            # directions before DCP writes into live model or optimizer buffers.
+            saved_groups = {
+                path[3] for path in metadata.planner_data.values() if path[:3] == ("app", "optim", "param_groups")
+            }
+            if saved_groups != set(range(len(optimizer.param_groups))):
+                raise ValueError(
+                    f"AdamWSwap parameter group count mismatch: checkpoint has {len(saved_groups)}, "
+                    f"optimizer has {len(optimizer.param_groups)}"
+                )
+            # AdamWSwap creates a group step only on its first update.
+            for index, group in enumerate(optimizer.param_groups):
+                step = metadata.state_dict_metadata.get(f"app.optim.param_groups.{index}.step")
+                if step is not None and "step" not in group:
+                    group["step"] = (
+                        torch.zeros(step.size, dtype=step.properties.dtype)
+                        if isinstance(step, TensorStorageMetadata)
+                        else 0
+                    )
         dcp.load(
             {"app": app},
             checkpoint_id=load_dir,
@@ -895,7 +971,7 @@ def load_checkpoint(
     skeleton = get_model_state_dict(model)
     aligned = {}
     for name, tensor in skeleton.items():
-        stripped = name[len(_TURBO_PREFIX) :] if name.startswith(_TURBO_PREFIX) else name
+        stripped = _strip_param_prefix(name)
         if stripped in model_state:
             value = model_state[stripped]
             if tuple(value.shape) != tuple(tensor.shape):
@@ -913,7 +989,7 @@ def load_checkpoint(
                         entry[key] = _localize_full_tensor(value, skeleton[name])
             set_optimizer_state_dict(model, optimizer, optimizer_state, options=options)
         else:
-            optimizer.load_state_dict(optimizer_state)
+            _load_empty_optimizer_state(model, optimizer, optimizer_state)
     # VP tables bypassed the gather and must be restored from per-rank shards.
     vp_params = _find_vp_table_params(model)
     if vp_params:

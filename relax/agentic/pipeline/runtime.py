@@ -10,11 +10,12 @@ import os
 import time
 import uuid
 from argparse import Namespace
+from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import Executor
 from dataclasses import dataclass, field
 from functools import partial
 from io import BytesIO
-from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Sequence, Tuple, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import httpx
 import numpy as np
@@ -40,7 +41,7 @@ from relax.agentic.pipeline import (
 from relax.agentic.pipeline.chat_template import render_prompt
 from relax.agentic.pipeline.session_capacity import SessionCapacity, SessionReservation
 from relax.agentic.profile import mark_sample_agentic_event
-from relax.agentic.session.state import check_messages
+from relax.agentic.session.state import _multimodal_inputs_from_messages, check_messages
 from relax.agentic.startup_metrics import aggregate_first_request_metrics
 from relax.backends.sglang.admin_auth import admin_request_headers, get_engine_admin_headers
 from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
@@ -52,14 +53,17 @@ from relax.utils.async_utils import finish_before_cancellation
 from relax.utils.http_utils import (
     get,
     init_http_client,
+    is_abort_acknowledged,
     is_expected_sglang_499,
     is_router_no_available_workers,
+    is_router_upstream_failure,
     post,
     router_routing_policies,
+    router_uses_pd_disaggregation,
     router_worker_base_urls,
 )
 from relax.utils.logging_utils import get_logger
-from relax.utils.model_assets import get_local_model_assets
+from relax.utils.model_assets import get_local_model_assets, load_model_assets
 from relax.utils.multimodal.config import MultimodalConfig
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
 from relax.utils.score_centering import (
@@ -69,11 +73,15 @@ from relax.utils.score_centering import (
     resolve_score_centering_vocab_size,
     score_centering_enabled,
 )
-from relax.utils.types import Sample
+
+
+if TYPE_CHECKING:
+    from relax.utils.types import Sample
 
 
 logger = get_logger(__name__)
 _CLEANUP_GRACE_S = 5.0
+_RESAMPLE_ABORT_TIMEOUT_S = 10.0
 _PD_TRANSPORT_CODES = ("prefill_server_error", "decode_server_error")
 
 
@@ -128,7 +136,6 @@ class AgenticCompilerResources:
 
 def load_agentic_compiler_resources(args: Namespace) -> AgenticCompilerResources:
     """Load compiler resources used by one SessionShard."""
-
     from relax.utils.data.processing_utils import configure_encode_executor, load_processor, load_tokenizer
 
     prepare_model_maybe_update_args(args, completeness="metadata")
@@ -215,6 +222,15 @@ class BackendContextLengthExceededError(RuntimeError):
     """The generation backend rejected a request whose context is too long."""
 
 
+class BackendRequestConflictError(RuntimeError):
+    """An earlier generation still owns this backend request ID."""
+
+
+class BackendDuplicateRequestError(httpx.HTTPStatusError):
+    """SGLang rejected this submission because its physical RID was already in
+    use."""
+
+
 class SGLangMessageCompiler:
     """Message compiler used by the Shard-owned SGLang adapter."""
 
@@ -233,14 +249,18 @@ class SGLangMessageCompiler:
         self.tokenizer = tokenizer
         assets, _ = get_local_model_assets(getattr(tokenizer, "name_or_path", None))
         self.template_adapter = getattr(assets, "AGENTIC_CHAT_TEMPLATE", None)
+        tool_parser = getattr(assets, "AGENTIC_TOOL_PARSER", None)
+        self.tool_parser_adapter = load_model_assets(*tool_parser) if tool_parser else None
         self.processor = processor
         self.processor_pool = processor_pool
         self.apply_chat_template_kwargs = apply_chat_template_kwargs or {}
         self.use_audio_in_video = use_audio_in_video
         self.multimodal_config = multimodal_config
         self.cpu_executor = cpu_executor
-        self._capture_generation_prompt = False
-        if reasoning_parser:
+        self._capture_generation_prompt = callable(
+            getattr(self.template_adapter, "visible_content_token_spans", None)
+        ) or callable(getattr(self.template_adapter, "should_force_reasoning", None))
+        if not self._capture_generation_prompt and reasoning_parser:
             from sglang.srt.parser.reasoning_parser import ReasoningParser
 
             self._capture_generation_prompt = hasattr(ReasoningParser, "for_generation")
@@ -253,7 +273,10 @@ class SGLangMessageCompiler:
         observation: bool = False,
         previous_message: dict[str, Any] | None = None,
         previous_token: int | None = None,
+        image_count: int = 0,
     ) -> tuple[str, list[int], int, dict[str, float], str | None]:
+        from relax.utils.data.processing_utils import encode_rollout_prompt
+
         template_started_at = time.monotonic()
         prompt_text, prefix, generation_prompt = render_prompt(
             self.tokenizer,
@@ -269,8 +292,8 @@ class SGLangMessageCompiler:
         template_elapsed_s = time.monotonic() - template_started_at
 
         tokenize_started_at = time.monotonic()
-        trim_length = len(self.tokenizer.encode(prefix, add_special_tokens=False)) if prefix else 0
-        backend_prompt_ids = list(self.tokenizer.encode(prompt_text, add_special_tokens=False))
+        trim_length = len(encode_rollout_prompt(self.tokenizer, prefix, 0)) if prefix else 0
+        backend_prompt_ids = encode_rollout_prompt(self.tokenizer, prompt_text, image_count)
         if trim_length:
             backend_prompt_ids = backend_prompt_ids[trim_length:]
         if observation and generation_prompt:
@@ -320,6 +343,7 @@ class SGLangMessageCompiler:
                 from relax.utils.data.processing_utils import (
                     adapt_processor_kwargs,
                     expand_kimi_k25_placeholders,
+                    extract_processor_input_ids,
                     remap_mm_train_inputs,
                 )
 
@@ -332,7 +356,7 @@ class SGLangMessageCompiler:
                     },
                 )
                 processor_output = self.processor(text=prompt_text, **processor_kwargs)
-                prompt_ids = list(processor_output["input_ids"][0])
+                prompt_ids = extract_processor_input_ids(processor_output)
                 train_inputs = {
                     key: (torch.from_numpy(value) if isinstance(value, np.ndarray) else value)
                     for key, value in processor_output.items()
@@ -418,6 +442,16 @@ class SGLangMessageCompiler:
         previous_token: int | None = None,
     ) -> EncodedMessages:
         total_started_at = time.monotonic()
+        order_fn = getattr(self.template_adapter, "order_messages", None)
+        if callable(order_fn):
+            ordered_messages = order_fn(messages, previous_message if observation else None)
+            if ordered_messages != messages:
+                messages = ordered_messages
+                if multimodal_inputs is not None:
+                    rebuilt = _multimodal_inputs_from_messages(ordered_messages)
+                    if rebuilt is not None:
+                        multimodal_inputs = rebuilt
+        image_count = sum(1 for value in ((multimodal_inputs or {}).get("images") or ()) if value is not None)
         loop = asyncio.get_running_loop()
         prompt_future = loop.run_in_executor(
             self.cpu_executor,
@@ -428,6 +462,7 @@ class SGLangMessageCompiler:
             observation,
             previous_message,
             previous_token,
+            image_count,
         )
         if multimodal_inputs is not None:
             multimodal_future = loop.run_in_executor(
@@ -468,6 +503,15 @@ class SGLangMessageCompiler:
             )
             train_prompt_ids, multimodal_train_inputs, processor_timing = processor_result
             image_data, audio_data, video_data, media_timing = media_result
+
+        trim_fn = getattr(self.template_adapter, "trim_observation_boundary", None)
+        if observation and previous_token is not None and callable(trim_fn):
+            train_prompt_ids, backend_prompt_ids = trim_fn(
+                self.tokenizer,
+                previous_token,
+                train_prompt_ids,
+                backend_prompt_ids,
+            )
 
         timing = {
             key: value
@@ -545,11 +589,25 @@ def _is_context_length_error(error: httpx.HTTPStatusError) -> bool:
     return "maximum context length" in response_text or "Requested token count exceeds" in response_text
 
 
+def _is_duplicate_request(error: httpx.HTTPStatusError, wire_id: str) -> bool:
+    if error.response.status_code != 400:
+        return False
+    try:
+        body = error.response.json()
+    except ValueError:
+        return False
+    detail = body.get("error") if isinstance(body, dict) else None
+    return isinstance(detail, dict) and detail.get("message") == f"Duplicate request ID detected: {wire_id}"
+
+
 @dataclass
 class _BackendAttempt:
     wire_id: str
     targets: set[str]
     send_done: asyncio.Event = field(default_factory=asyncio.Event)
+    abort_requested: bool = False
+    pending_dispatch: bool = False
+    require_abort_ack: bool = False
 
 
 class SGLangBackendAdapter:
@@ -566,7 +624,8 @@ class SGLangBackendAdapter:
         self._resources = load_agentic_compiler_resources(args)
         if score_centering_enabled(args):
             resolve_score_centering_vocab_size(args)
-        self._requests: dict[str, _BackendAttempt] = {}
+        # None reserves a rejected logical ID while its replay cleanup finishes.
+        self._requests: dict[str, _BackendAttempt | None] = {}
         # Worker discovery and cleanup must not queue behind routed generation.
         # Managed generation also uses this client and is already bounded by request permits.
         self._managed_http = httpx.AsyncClient(
@@ -584,6 +643,7 @@ class SGLangBackendAdapter:
             cpu_executor=self._resources.cpu_executor,
         )
         self.template_adapter = self.compiler.template_adapter
+        self.tool_parser_adapter = self.compiler.tool_parser_adapter
 
     @property
     def _router_url(self) -> str:
@@ -606,10 +666,15 @@ class SGLangBackendAdapter:
         fail_fast_no_workers: bool = False,
         lora_path: str | None = None,
         engine_url: str | None = None,
+        can_resample: Callable[[], bool] | None = None,
         headers: dict[str, str] | None = None,
     ) -> BackendGenerateResult:
         if (lora_path is None) != (engine_url is None):
             raise ValueError("managed generation requires both a version and an engine endpoint")
+        # Registration below is synchronous up to the first await. Keep the original
+        # owner until its send or abort has settled, including after a lost response.
+        if request_id in self._requests:
+            raise BackendRequestConflictError(f"Backend request ID is still in use: {request_id}")
         producer = replay_data_manager.register_producer(rollout_kinds(self._args))
         payload = {
             "input_ids": input_ids,
@@ -638,40 +703,123 @@ class SGLangBackendAdapter:
         ):
             headers = {**(headers or {}), "X-SMG-Routing-Key": session_id}
         recorder = getattr(self, "_native_replay", None)
-        capture_seq = (
-            recorder.record_request(
+        send = self._managed_post if engine_url else post
+
+        async def post_once(url: str, payload: dict, **kwargs: Any) -> dict:
+            if recorder is None:
+                return await send(url, payload, **kwargs)
+            # A resample has its own wire RID and terminal response or error.
+            seq = recorder.record_request(
                 payload, session_id=session_id, routing_key=(headers or {}).get("X-SMG-Routing-Key")
             )
-            if recorder is not None
-            else None
-        )
+            sent_at = time.monotonic()
+            try:
+                output = await send(url, payload, **kwargs)
+            except BaseException as error:
+                recorder.record_exception(seq, error, elapsed_s=time.monotonic() - sent_at)
+                raise
+            recorder.record_response(seq, output, elapsed_s=time.monotonic() - sent_at)
+            return output
+
         started = time.monotonic()
         attempt = _BackendAttempt(payload["rid"], {engine_url} if engine_url else set())
         self._requests[request_id] = attempt
+        previous_failure: httpx.HTTPStatusError | None = None
+        upstream_failure: httpx.HTTPStatusError | None
+
+        def resample_allowed() -> bool:
+            return not attempt.abort_requested and (can_resample is None or can_resample())
 
         async def post_to_router(url: str, payload: dict, **kwargs: Any) -> dict:
+            nonlocal upstream_failure
+            # Opening a replay attempt can yield after registering the replacement.
+            if attempt.pending_dispatch:
+                if not resample_allowed():
+                    assert previous_failure is not None
+                    raise previous_failure
+                attempt.pending_dispatch = False
             # A lost response may already have produced tokens on a worker.
             kwargs["max_retries"] = 1
             try:
-                return await post(url, payload, **kwargs)
+                return await post_once(url, payload, **kwargs)
             except httpx.HTTPStatusError as error:
                 if is_router_no_available_workers(error):
                     # Pause can race replay cleanup. The router confirmed there is no worker to abort.
-                    self._requests.pop(request_id, None)
+                    self._requests[request_id] = None
+                    if previous_failure is not None:
+                        # The Session's no-worker recovery would restart the original RID.
+                        raise previous_failure from error
+                elif _is_duplicate_request(error, attempt.wire_id) and not router_uses_pd_disaggregation(self._args):
+                    # This submission owns no work on the worker. A concurrent pause
+                    # must not abort the earlier generation that actually owns the RID.
+                    self._requests[request_id] = None
+                    raise BackendDuplicateRequestError(
+                        f"SGLang rejected /generate: Duplicate request ID detected: {attempt.wire_id}",
+                        request=error.request,
+                        response=error.response,
+                    ) from error
+                elif is_router_upstream_failure(error) and not router_uses_pd_disaggregation(self._args):
+                    upstream_failure = error
                 raise
 
+        max_resamples = getattr(self._args, "agentic_max_resamples", 1)
+        failed_rids: list[str] = []
         try:
-            output = await post_generation_request(
-                replay_data_manager,
-                self._managed_post if engine_url else post_to_router,
-                f"{engine_url or self._router_url}/generate",
-                payload,
-                headers=headers,
-                fail_fast_no_workers=fail_fast_no_workers,
-            )
+            while True:
+                upstream_failure = None
+                try:
+                    output = await post_generation_request(
+                        replay_data_manager,
+                        post_once if engine_url else post_to_router,
+                        f"{engine_url or self._router_url}/generate",
+                        payload,
+                        headers=headers,
+                        fail_fast_no_workers=fail_fast_no_workers,
+                    )
+                    break
+                except httpx.HTTPStatusError as error:
+                    if error is not upstream_failure or not attempt.wire_id or not resample_allowed():
+                        raise
+                    # Replay cleanup preserves the original HTTP failure if its caller
+                    # is cancelled while abandoning the failed generation.
+                    caller = asyncio.current_task()
+                    if caller is not None and caller.cancelling():
+                        raise asyncio.CancelledError from error
+                    if len(failed_rids) >= max_resamples:
+                        raise
+                    # Keep the logical ID reserved until every registered worker ACKs.
+                    attempt.require_abort_ack = True
+                    try:
+                        await asyncio.wait_for(
+                            self._abort_attempt(request_id, attempt, retain_request=True), _RESAMPLE_ABORT_TIMEOUT_S
+                        )
+                    except Exception as cleanup_error:
+                        error.add_note(f"Cannot confirm cleanup of {attempt.wire_id}: {cleanup_error!r}")
+                        raise error from cleanup_error
+                    if self._requests.get(request_id) is not attempt or not resample_allowed():
+                        raise
+                    previous_failure = error
+
+                failed_rids.append(attempt.wire_id)
+                # SGLang aborts by prefix. A late abort must match none of the other attempts.
+                while True:
+                    options = producer.request_options(evaluation=evaluation, request_id=uuid.uuid4().hex)
+                    rid = options["rid"]
+                    if not any(rid.startswith(old) or old.startswith(rid) for old in failed_rids):
+                        break
+                logger.warning(
+                    "Resampling uncommitted generation %s (%d/%d): old RID=%s new RID=%s",
+                    request_id,
+                    len(failed_rids),
+                    max_resamples,
+                    attempt.wire_id,
+                    rid,
+                )
+                payload = {**payload, **options}
+                attempt.send_done.set()
+                attempt = _BackendAttempt(rid, set(), pending_dispatch=True, require_abort_ack=True)
+                self._requests[request_id] = attempt
         except httpx.HTTPStatusError as error:
-            if recorder is not None:
-                recorder.record_exception(capture_seq, error, elapsed_s=time.monotonic() - started)
             aborted = is_expected_sglang_499(error)
             if not aborted:
                 pd_cleanup, backend_code = _http_failure_metadata(error)
@@ -688,6 +836,8 @@ class SGLangBackendAdapter:
                 )
             if aborted or error.response.status_code == 400:
                 self._requests.pop(request_id, None)
+            if isinstance(error, BackendDuplicateRequestError):
+                raise
             if _is_context_length_error(error):
                 raise BackendContextLengthExceededError(error.response.text) from error
             if aborted:
@@ -699,16 +849,12 @@ class SGLangBackendAdapter:
                     elapsed=time.monotonic() - started,
                 )
             raise
-        except BaseException as error:
-            if recorder is not None:
-                recorder.record_exception(capture_seq, error, elapsed_s=time.monotonic() - started)
-            raise
         finally:
             attempt.send_done.set()
+            if self._requests.get(request_id) is None or attempt.pending_dispatch:
+                self._requests.pop(request_id, None)
         self._requests.pop(request_id, None)
         elapsed = time.monotonic() - started
-        if recorder is not None:
-            recorder.record_response(capture_seq, output, elapsed_s=elapsed)
         meta_info = dict(output["meta_info"])
         # A sealed body must survive parsing only if its manifest reaches the Session.
         with producer.response(meta_info, evaluation=evaluation):
@@ -797,10 +943,9 @@ class SGLangBackendAdapter:
         return response.json()
 
     async def _abort_control_headers(self, targets: set[str]) -> dict[str, dict[str, str]]:
+        control_headers = get_engine_admin_headers(self._args)
         if not os.environ.get("RELAX_HICACHE_ADMIN_KEY_FILE"):
-            # Turbo engines reject /abort_request unless it carries the admin key.
-            turbo_headers = get_engine_admin_headers(self._args)
-            return {url: turbo_headers for url in targets} if turbo_headers else {}
+            return {url: control_headers for url in targets} if control_headers else {}
 
         # The admin credential is only for confirmed P control endpoints. The
         # legacy URL-only discovery cannot establish a worker's role.
@@ -823,20 +968,28 @@ class SGLangBackendAdapter:
             raise RuntimeError("Cannot authenticate backend abort for an unknown worker")
 
         prefill_targets = {url for url in targets if roles[url] == "prefill"}
+        result = {url: control_headers for url in targets - prefill_targets} if control_headers else {}
         if not prefill_targets:
-            return {}
+            return result
         headers = getattr(self, "_hicache_abort_headers", None)
         if headers is None:
             from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
 
             headers = admin_request_headers(load_hicache_admin_key())
             self._hicache_abort_headers = headers
-        return {url: headers for url in prefill_targets}
+        return result | {url: headers for url in prefill_targets}
 
     async def abort_request(self, request_id: str, *, retain_request: bool = False) -> None:
         attempt = self._requests.get(request_id)
         if attempt is None:
             return
+        # Latch before discovery or worker I/O so recovery cannot launch a replacement.
+        attempt.abort_requested = True
+        if attempt.pending_dispatch:
+            return
+        await self._abort_attempt(request_id, attempt, retain_request=retain_request)
+
+    async def _abort_attempt(self, request_id: str, attempt: _BackendAttempt, *, retain_request: bool) -> None:
         targets = attempt.targets
         if not targets:
             targets.update(await self._worker_urls())
@@ -850,10 +1003,14 @@ class SGLangBackendAdapter:
             return
 
         async def abort(url: str, *, final: bool) -> None:
+            if self._requests.get(request_id) is not attempt:
+                return
             kwargs: dict[str, Any] = {"client": self._managed_http}
             if url in control_headers:
                 kwargs["headers"] = control_headers[url]
-            await post(f"{url}/abort_request", {"rid": attempt.wire_id}, **kwargs)
+            reply = await post(f"{url}/abort_request", {"rid": attempt.wire_id}, **kwargs)
+            if attempt.require_abort_ack and not is_abort_acknowledged(reply):
+                raise RuntimeError(f"SGLang worker {url} did not acknowledge the abort for {attempt.wire_id}")
             if final:
                 targets.discard(url)
 
@@ -1002,7 +1159,7 @@ def _build_session_specs(
     *,
     session_ids: Sequence[str],
     include_input_payload: bool,
-) -> Tuple[SessionSpec, ...]:
+) -> tuple[SessionSpec, ...]:
     shared_messages = _sample_messages(samples[0]) if include_input_payload else []
     session_specs = []
     for sample, session_id in zip(samples, session_ids, strict=True):
@@ -1036,11 +1193,11 @@ class _SessionShardBinding:
     actor_name: str
     handle: Any
     node_id: str = ""
-    group_streams: Dict[str, "RuntimeGroupStream"] = field(default_factory=dict)
+    group_streams: dict[str, RuntimeGroupStream] = field(default_factory=dict)
     observed_revision: int = 0
     revision_changed: asyncio.Event = field(default_factory=asyncio.Event)
-    observer_task: Optional["asyncio.Task[None]"] = None
-    state_change_ref: Optional[Any] = None
+    observer_task: asyncio.Task[None] | None = None
+    state_change_ref: Any | None = None
     first_request_cursor: dict[str, Any] | None = None
 
 
@@ -1049,8 +1206,8 @@ class _SessionResultRef:
     """Driver-local completion ref addressed by the Session token."""
 
     session_id: str
-    completion: "asyncio.Future[SessionExport | None]"
-    take_task: Optional["asyncio.Task[None]"] = None
+    completion: asyncio.Future[SessionExport | None]
+    take_task: asyncio.Task[None] | None = None
 
 
 @dataclass(eq=False)
@@ -1059,7 +1216,7 @@ class _GroupShardReservation:
     handoff."""
 
     shard: _SessionShardBinding
-    launch_decision: Optional[asyncio.Future[bool]]
+    launch_decision: asyncio.Future[bool] | None
     released: asyncio.Event = field(default_factory=asyncio.Event)
     session_capacity: SessionReservation | None = None
     missing_release_receipt: bool = False
@@ -1075,14 +1232,14 @@ class RuntimeGroupStream:
 
     group_id: str
     shard: _SessionShardBinding
-    first_request_barrier: "asyncio.Future[bool]"
-    session_results: Tuple[_SessionResultRef, ...]
+    first_request_barrier: asyncio.Future[bool]
+    session_results: tuple[_SessionResultRef, ...]
     interrupted: bool = False
     protected: bool = False
     dropping: bool = False
     stop_reason: tuple[str, str, str] | None = None
     eager_session_generation: bool = False
-    preparation_task: Optional["asyncio.Task[None]"] = None
+    preparation_task: asyncio.Task[None] | None = None
     closing: bool = False
     runtime_admitted: bool = False
     recoverable_infra_failed: bool = False
@@ -1090,7 +1247,6 @@ class RuntimeGroupStream:
 
 def agentic_eval_concurrency_from_args(args: Namespace, eval_group_size: int) -> int:
     """Resolve the resident Eval Group capacity for one dataset."""
-
     if args.agentic_eval_concurrency is not None:
         return args.agentic_eval_concurrency
     train_session_capacity = args.agentic_concurrency * args.n_samples_per_prompt
@@ -1104,7 +1260,7 @@ class RuntimeDomain:
         self,
         args: Namespace,
         rollout_mode: Literal["train", "eval"],
-        shards: List[_SessionShardBinding],
+        shards: list[_SessionShardBinding],
         concurrency: int,
         admission_coordinator: Any | None = None,
         *,
@@ -1114,7 +1270,7 @@ class RuntimeDomain:
         # This per-agent release contract is independent of SessionCapacity.
         # Read only explicit command settings, never ambient process environment.
         release_intent = "0"
-        for setting in getattr(args, "agent_env", ()):
+        for setting in args.agent_env:
             key, separator, value = setting.partition("=")
             if key.strip() == "AGENT_REQUIRE_RESOURCE_RELEASE":
                 if not separator or value not in ("0", "1"):
@@ -1140,7 +1296,7 @@ class RuntimeDomain:
         if standalone_eager_session_generation:
             if (
                 rollout_mode != "train"
-                or getattr(args, "n_samples_per_prompt", None) != 16
+                or args.n_samples_per_prompt != 16
                 or per_node not in (64, 68, 72)
                 or incremental is not True
                 or concurrency != 32
@@ -1158,7 +1314,7 @@ class RuntimeDomain:
         )
         # Include Prepare calls that are still building Session specs. Reserve
         # synchronously so concurrent callers cannot all choose an idle node.
-        self._reserved_group_shards: Dict[str, _GroupShardReservation] = {}
+        self._reserved_group_shards: dict[str, _GroupShardReservation] = {}
         self._progress_callback: Callable[[], None] = lambda: None
         self._state_changed = asyncio.Event()
         self._inventory = InventoryRecorder(args, rollout_mode)
@@ -1169,7 +1325,6 @@ class RuntimeDomain:
 
     def set_progress_callback(self, callback: Callable[[], None]) -> None:
         """Connect actor-local changes to the resident control loop."""
-
         self._progress_callback = callback
 
     @classmethod
@@ -1180,13 +1335,12 @@ class RuntimeDomain:
         concurrency: int,
         *,
         standalone_eager_session_generation: bool = False,
-    ) -> "RuntimeDomain":
+    ) -> RuntimeDomain:
         """Borrow Shard handles from the named Ray Serve deployment.
 
         Frequent control and terminal-data RPCs go directly to their Shard
         owners.
         """
-
         from ray import serve
 
         service = serve.get_app_handle(AGENTIC_CHAT_API_SERVICE_NAME)
@@ -1212,7 +1366,6 @@ class RuntimeDomain:
     @property
     def resident_group_count(self) -> int:
         """Derive Runtime residency from Shard group capabilities."""
-
         return sum(len(shard.group_streams) for shard in self._shards)
 
     @property
@@ -1250,9 +1403,8 @@ class RuntimeDomain:
             )
 
     @property
-    def interrupted_group_ids(self) -> Tuple[str, ...]:
+    def interrupted_group_ids(self) -> tuple[str, ...]:
         """Derive close credit from current handles and Shard tokens."""
-
         return tuple(
             stream.group_id for shard in self._shards for stream in shard.group_streams.values() if stream.interrupted
         )
@@ -1260,13 +1412,12 @@ class RuntimeDomain:
     async def prepare_group(
         self,
         group_input: GroupInput,
-        launch_decision: Optional[asyncio.Future[bool]] = None,
-    ) -> Optional[RuntimeGroupStream]:
+        launch_decision: asyncio.Future[bool] | None = None,
+    ) -> RuntimeGroupStream | None:
         """Register every member and return a leaseable Group capability.
 
         Members may reach their first IR independently after registration.
         """
-
         prepare_started_at = time.monotonic()
         prepare_started_at_utc = utc_now()
         group_id = group_input.group_id
@@ -1398,7 +1549,7 @@ class RuntimeDomain:
         preparation."""
         self._inventory.record_group(group_input.group_id, group_input.samples)
 
-    def _session_preparation_done(self, stream: RuntimeGroupStream, task: "asyncio.Task[None]") -> None:
+    def _session_preparation_done(self, stream: RuntimeGroupStream, task: asyncio.Task[None]) -> None:
         if task.cancelled():
             error = None if stream.closing else RuntimeGroupError("Session preparation cancelled without its owner")
         else:
@@ -1445,11 +1596,10 @@ class RuntimeDomain:
                 await self._state_changed.wait()
 
     async def _reserve_group_shard(
-        self, group_id: str, launch_decision: Optional[asyncio.Future[bool]], session_count: int = 0
+        self, group_id: str, launch_decision: asyncio.Future[bool] | None, session_count: int = 0
     ) -> _GroupShardReservation:
         """Keep one Group owner while balancing pending and resident Groups by
         node."""
-
         self._raise_capacity_cleanup_error()
         while previous := self._reserved_group_shards.get(group_id):
             decision = previous.launch_decision
@@ -1484,8 +1634,8 @@ class RuntimeDomain:
                     if shard.observer_task is not None and shard.observer_task.done():
                         shard.observer_task.result()
                 await self._state_changed.wait()
-        node_load: Dict[str, int] = {}
-        shard_load: Dict[str, int] = {}
+        node_load: dict[str, int] = {}
+        shard_load: dict[str, int] = {}
         for previous in self._reserved_group_shards.values():
             shard = previous.shard
             node_id = getattr(shard, "node_id", "") or shard.actor_name
@@ -1514,7 +1664,7 @@ class RuntimeDomain:
             reservation.released.set()
             self._state_changed.set()
 
-    def _confirm_session_resources(self, stream: RuntimeGroupStream, session_ids: Tuple[str, ...]) -> None:
+    def _confirm_session_resources(self, stream: RuntimeGroupStream, session_ids: tuple[str, ...]) -> None:
         if self._session_capacity is None:
             return
         reservation = self._reserved_group_shards.get(stream.group_id)
@@ -1532,7 +1682,6 @@ class RuntimeDomain:
 
     async def lease_group(self, stream: RuntimeGroupStream, rollout_id: int) -> None:
         """Move one prepared group into Runtime and release its IR gate."""
-
         try:
             if stream.eager_session_generation:
                 if rollout_id != 0 or stream.closing or self._eager_closing or not self._eager_generation_open:
@@ -1551,7 +1700,6 @@ class RuntimeDomain:
 
     async def resume_generation(self, rollout_id: int) -> None:
         """Release the partial-resume gate for the same requests."""
-
         if self._standalone_eager_session_generation:
             if rollout_id != 0 or self._eager_closing:
                 raise RuntimeGroupError("Standalone eager generation cannot change step or reopen after shutdown")
@@ -1567,7 +1715,6 @@ class RuntimeDomain:
     async def pause_generation(self) -> None:
         """Seal train IR admission, abort active attempts, and join
         protection."""
-
         if self._standalone_eager_session_generation:
             raise RuntimeGroupError("Standalone eager generation supports permanent shutdown, not partial pause")
         await self._wait_for_no_protected_groups()
@@ -1577,7 +1724,6 @@ class RuntimeDomain:
 
     def _start_shard_observers(self) -> None:
         """Start the sole progress observer for each Ray Shard."""
-
         for shard in self._shards:
             if shard.observer_task is None:
                 shard.observer_task = asyncio.create_task(
@@ -1623,7 +1769,6 @@ class RuntimeDomain:
 
     def _apply_shard_progress(self, shard: _SessionShardBinding, progress: SessionShardProgress) -> None:
         """Apply control progress and dispatch terminal-data takes."""
-
         shard.observed_revision = progress.revision
         for group_progress in progress.groups:
             stream = shard.group_streams.get(group_progress.group_id)
@@ -1660,7 +1805,6 @@ class RuntimeDomain:
 
     async def _wait_for_no_protected_groups(self) -> None:
         """Join every protected Session around a train gate transition."""
-
         self._start_shard_observers()
         while any(stream.protected for shard in self._shards for stream in shard.group_streams.values()):
             self._state_changed.clear()
@@ -1672,7 +1816,7 @@ class RuntimeDomain:
                     observer_task.result()
             await self._state_changed.wait()
 
-    async def _wait_for_shard_revisions(self, target_revisions: List[int]) -> None:
+    async def _wait_for_shard_revisions(self, target_revisions: list[int]) -> None:
         """Join control RPCs with their event-stream observations."""
 
         async def wait_for_revision(shard: _SessionShardBinding, target_revision: int) -> None:
@@ -1694,7 +1838,6 @@ class RuntimeDomain:
 
     async def _stop_shard_observers(self) -> None:
         """Stop Shard observers during Runtime shutdown."""
-
         tasks = tuple(shard.observer_task for shard in self._shards if shard.observer_task is not None)
         remote_waiters = tuple(
             (shard, shard.state_change_ref)
@@ -1716,12 +1859,11 @@ class RuntimeDomain:
             if isinstance(outcome, BaseException) and not isinstance(outcome, asyncio.CancelledError):
                 raise outcome
 
-    async def collect_group(self, stream: RuntimeGroupStream) -> Optional[GroupExport]:
+    async def collect_group(self, stream: RuntimeGroupStream) -> GroupExport | None:
         """Gather original Session exports into one complete Group export.
 
         A controlled drop can complete the group early.
         """
-
         try:
             session_export_refs = tuple(result.completion for result in stream.session_results)
             pending = set(session_export_refs)
@@ -1737,7 +1879,7 @@ class RuntimeDomain:
             group = GroupExport(
                 group_id=stream.group_id,
                 sessions=tuple(
-                    cast(SessionExport, session_export_ref.result()) for session_export_ref in session_export_refs
+                    cast("SessionExport", session_export_ref.result()) for session_export_ref in session_export_refs
                 ),
             )
             try:
@@ -1895,7 +2037,6 @@ class RuntimeDomain:
 
     async def trim_memory(self) -> None:
         """Run allocator maintenance on every borrowed SessionShard."""
-
         await asyncio.gather(
             *(shard.handle.trim_memory.remote() for shard in self._shards),
             return_exceptions=True,
@@ -1903,7 +2044,6 @@ class RuntimeDomain:
 
     async def debug_state(self) -> dict[str, Any]:
         """Project Shard refs into one debug dictionary."""
-
         shard_snapshots = tuple(await asyncio.gather(*(shard.handle.debug_state.remote() for shard in self._shards)))
         return {
             "session_capacity": self.session_capacity_snapshot(),
@@ -1966,7 +2106,6 @@ class RuntimeDomain:
 
     async def shutdown(self) -> None:
         """Release local ownership and give remote cleanup a bounded grace."""
-
         metric_shards = tuple(self._shards)
         try:
             await self._shutdown_runtime()
@@ -2008,7 +2147,6 @@ class RuntimeDomain:
 
     async def _release_shard_group(self, stream: RuntimeGroupStream) -> None:
         """Release driver refs after Shard export/drop commits."""
-
         stream.closing = True
         reservation = self._reserved_group_shards.get(stream.group_id)
         if reservation is not None:
@@ -2039,7 +2177,6 @@ class RuntimeDomain:
 
     async def _drop_prepared_group(self, stream: RuntimeGroupStream, task_name: str) -> None:
         """Drop a registered Prepare group and release its local stream."""
-
         if stream.shard.group_streams.get(stream.group_id) is not stream:
             return
         await finish_before_cancellation(self._drop_group_and_release(stream), task_name)
@@ -2047,10 +2184,9 @@ class RuntimeDomain:
 
 async def _take_session_results(
     stream: RuntimeGroupStream,
-    results: Tuple[_SessionResultRef, ...],
+    results: tuple[_SessionResultRef, ...],
 ) -> None:
     """Take one Group's announced results into stable local refs."""
-
     session_ids = tuple(result.session_id for result in results)
     try:
         session_results = await stream.shard.handle.take_session_results.remote(stream.group_id, session_ids)
@@ -2097,7 +2233,6 @@ def _resolve_session_export(
     session_result: SessionExportTransport | RuntimeGroupError | None,
 ) -> None:
     """Resolve one terminal result into its driver-owned ref."""
-
     completion = result.completion
     if completion.done():
         return

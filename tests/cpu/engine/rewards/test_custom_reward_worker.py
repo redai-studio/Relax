@@ -5,11 +5,16 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from typing import Any, Awaitable, Iterator, TypeVar
-from unittest.mock import AsyncMock, MagicMock
+from typing import TYPE_CHECKING, Any, TypeVar
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
 
 
 try:
@@ -19,6 +24,7 @@ try:
     from relax.engine.rewards import RewardExecutionError, RewardExecutor, async_rm, batched_async_rm
     from relax.utils.reload_utils import ReloadableMixin
     from relax.utils.types import Sample
+    from tests.engine.rewards.custom_reward_fixtures import RewardGate
 except ModuleNotFoundError as exc:
     if exc.name != "ray":
         raise
@@ -73,7 +79,7 @@ def _make_sample(
     *,
     group_index: int | None = None,
     session_id: str | None = None,
-) -> "Sample":
+) -> Sample:
     return Sample(
         response=response,
         label=label,
@@ -113,6 +119,54 @@ async def _ready_workers(args: SimpleNamespace) -> None:
         await _wait(start(), timeout=RAY_WORKER_STARTUP_TIMEOUT)
     except TimeoutError:
         pytest.fail(f"Reward worker startup did not complete within {RAY_WORKER_STARTUP_TIMEOUT}s.")
+
+
+@asynccontextmanager
+async def _blocked_rewards(
+    args: SimpleNamespace,
+    expected_peak: int,
+    call: Callable[..., Coroutine[Any, Any, T]],
+    payloads: list[Any],
+) -> AsyncIterator[list[asyncio.Task[T]]]:
+    gate = RewardGate.remote(expected_peak, RAY_TEST_TIMEOUT)
+    args.reward_gate = gate
+    args.judge_timeout = RAY_TEST_TIMEOUT
+    try:
+        await _ready_workers(args)
+        await _wait(gate.__ray_ready__.remote(), RAY_WORKER_STARTUP_TIMEOUT)
+        ready = asyncio.create_task(_wait(gate.wait_ready.remote()))
+        tasks = [asyncio.create_task(call(args, payload)) for payload in payloads]
+        pending = [ready, *tasks]
+        try:
+            done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            # Surface scorer failures before a missing arrival turns into a gate timeout.
+            for task in done - {ready}:
+                task.result()
+            assert done == {ready}, "A reward call completed before the gate was released."
+            await ready
+            yield tasks
+        finally:
+            for task in pending:
+                task.cancel()
+            await _wait(asyncio.gather(gate.release.remote(), *pending, return_exceptions=True))
+    finally:
+        ray.kill(gate)
+
+
+async def _check_concurrency(
+    args: SimpleNamespace, expected_peak: int, call: Callable[..., Coroutine[Any, Any, T]], payloads: list[Any]
+) -> list[T]:
+    executor = rewards_module._get_reward_executor(args)
+    with patch.object(executor, "_submit_worker_call", wraps=executor._submit_worker_call) as submit:
+        async with _blocked_rewards(args, expected_peak, call, payloads) as tasks:
+            # An extra submission may still be waiting for Ray to schedule its worker.
+            assert submit.await_count <= args.reward_max_concurrency
+            await _wait(args.reward_gate.release.remote())
+            results = await _wait(asyncio.gather(*tasks))
+            assert await _wait(args.reward_gate.counts.remote()) == (0, expected_peak, len(payloads))
+            # A second worker might only start scoring after the gate has opened.
+            assert await _wait(args.reward_gate.worker_count.remote()) == args.reward_num_workers
+            return results
 
 
 @pytest.fixture(autouse=True)
@@ -180,7 +234,9 @@ class TestCustomRewardDispatch:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("reward_kind", ["sync", "async"])
     async def test_custom_reward_receives_evaluation_when_supported(self, reward_kind: str):
-        args = _make_args(reward_num_workers=1)
+        args = _make_args(
+            custom_rm_path=f"{CUSTOM_REWARD_MODULE}.{reward_kind}_evaluation_reward", reward_num_workers=1
+        )
         samples = [_make_sample(index=index) for index in range(3)]
         if reward_kind == "sync":
             await _ready_workers(args)
@@ -285,46 +341,49 @@ class TestRewardExecutorConfiguration:
         assert RewardExecutor._instance._max_concurrency == 64
 
     @pytest.mark.asyncio
-    async def test_reward_max_concurrency_controls_sync_custom_reward(self, tmp_path):
-        counter_path = tmp_path / "counter.txt"
-        counter_path.write_text("0,0", encoding="utf-8")
+    @pytest.mark.parametrize(("num_workers", "expected_peak"), [(4, 2), (1, 1)])
+    async def test_reward_max_concurrency_controls_sync_custom_reward(self, num_workers, expected_peak):
         args = _make_args(
             custom_rm_path=SYNC_CONCURRENCY_REWARD,
-            counter_path=str(counter_path),
-            reward_delay=0.1,
             reward_max_concurrency=2,
-            reward_num_workers=4,
+            reward_num_workers=num_workers,
         )
         samples = [_make_sample(index=index) for index in range(8)]
 
-        await _ready_workers(args)
-
-        await _wait(asyncio.gather(*(async_rm(args, sample) for sample in samples)))
-
-        current, maximum = (int(value) for value in counter_path.read_text(encoding="utf-8").split(","))
-        assert current == 0
-        assert maximum == 2
+        assert await _check_concurrency(args, expected_peak, async_rm, samples) == [1.0] * len(samples)
 
     @pytest.mark.asyncio
-    async def test_reward_max_concurrency_counts_complete_batch_as_one_invocation(self, tmp_path):
-        counter_path = tmp_path / "batch-counter.txt"
-        counter_path.write_text("0,0", encoding="utf-8")
+    async def test_threaded_sync_reward_overlaps_calls_and_preserves_builtin_symbolic_scoring(self):
+        args = _make_args(
+            custom_rm_path=f"{CUSTOM_REWARD_MODULE}.sync_paired_reward",
+            reward_num_workers=1,
+            reward_worker_max_concurrency=2,
+            judge_timeout=RAY_TEST_TIMEOUT,
+        )
+        samples = [_make_sample(index=7), _make_sample(index=14)]
+        results = await _wait(
+            asyncio.gather(*(async_rm(args, sample) for sample in samples)),
+            timeout=RAY_WORKER_STARTUP_TIMEOUT,
+        )
+
+        assert [result["score"] for result in results] == [7, 14]
+        assert results[0]["pid"] == results[1]["pid"] != os.getpid()
+
+        # The built-in symbolic scorer installs a signal handler and needs the main thread.
+        # The distinct answer strings ensure its exact-match fallback cannot pass.
+        fraction = _make_sample(index=2, response=r"\frac{1}{2}", label="0.5")
+        assert await _wait(async_rm(args, fraction, ignore_custom=True), timeout=RAY_WORKER_STARTUP_TIMEOUT) == 1.0
+
+    @pytest.mark.asyncio
+    async def test_reward_max_concurrency_counts_complete_batch_as_one_invocation(self):
         args = _make_args(
             custom_rm_path=SYNC_BATCH_CONCURRENCY_REWARD,
-            counter_path=str(counter_path),
-            reward_delay=0.1,
             reward_max_concurrency=2,
             reward_num_workers=4,
         )
         batches = [[_make_sample(index=batch_index * 3 + offset) for offset in range(3)] for batch_index in range(6)]
 
-        await _ready_workers(args)
-
-        rewards = await _wait(asyncio.gather(*(batched_async_rm(args, samples) for samples in batches)))
-
-        current, maximum = (int(value) for value in counter_path.read_text(encoding="utf-8").split(","))
-        assert current == 0
-        assert maximum == 2
+        rewards = await _check_concurrency(args, 2, batched_async_rm, batches)
         assert all(reward == [1.0, 1.0, 1.0] for reward in rewards)
 
 
@@ -369,7 +428,9 @@ class TestCustomRewardLoading:
         from relax.distributed.ray.rollout import RolloutManager
         from relax.engine.rewards.async_eval import DeferredReward, EvalJudgeWorker
 
-        args = _make_args(reward_num_workers=1, eval_reward_key=None)
+        # A one-worker eval pool must keep scoring in the same PID across reloads,
+        # even when the training pool is larger.
+        args = _make_args(reward_num_workers=2, async_eval_reward_num_workers=1, eval_reward_key=None)
         judge = EvalJudgeWorker.remote(args)
         owner = object.__new__(RolloutManager.__ray_metadata__.modified_class)
         owner.args, owner._eval_judge = args, judge
@@ -524,37 +585,22 @@ class TestCustomRewardErrors:
         assert (await _wait(async_rm(args, _make_sample(index=1))))["index"] == 1
 
     @pytest.mark.asyncio
-    async def test_cancelled_sync_reward_allows_next_call_to_complete(self, tmp_path):
-        counter_path = tmp_path / "cancel-counter.txt"
-        counter_path.write_text("0,0", encoding="utf-8")
+    async def test_cancelled_sync_reward_allows_next_call_to_complete(self):
         args = _make_args(
             custom_rm_path=SYNC_CONCURRENCY_REWARD,
-            counter_path=str(counter_path),
-            reward_delay=0.5,
             reward_max_concurrency=1,
             reward_num_workers=1,
         )
-        await _ready_workers(args)
 
-        cancelled_call = asyncio.create_task(async_rm(args, _make_sample(index=0)))
-        for _ in range(RAY_TEST_TIMEOUT * 50):
-            if cancelled_call.done():
-                await cancelled_call
-            current, _ = (int(value) for value in counter_path.read_text(encoding="utf-8").split(","))
-            if current == 1:
-                break
-            await asyncio.sleep(0.02)
-        else:
-            pytest.fail("Synchronous custom reward did not start in the Ray actor.")
+        async with _blocked_rewards(args, 1, async_rm, [_make_sample(index=0)]) as tasks:
+            (cancelled_call,) = tasks
+            assert cancelled_call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await _wait(cancelled_call)
 
-        cancelled_call.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await cancelled_call
-
-        args.reward_delay = 0
-        assert await _wait(async_rm(args, _make_sample(index=1))) == 1.0
-        current, _ = (int(value) for value in counter_path.read_text(encoding="utf-8").split(","))
-        assert current == 0
+            await _wait(args.reward_gate.release.remote())
+            assert await _wait(async_rm(args, _make_sample(index=1))) == 1.0
+            assert await _wait(args.reward_gate.counts.remote()) == (0, 1, 2)
 
     @pytest.mark.asyncio
     async def test_custom_reward_error_identifies_sample_and_next_call_completes(self):

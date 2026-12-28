@@ -9,10 +9,9 @@ understanding branch. GRPO and image SFT retain their existing entry points.
 ## Environment and inputs
 
 Use a CUDA 13 image built from this branch's `docker/Dockerfile.cu13`.
-SGLang **v0.5.21** and the general Relax patch are already provided by #495;
-this contribution extends `docker/patch/sglang/v0.5.21.patch` with SenseNova ART
-support without upgrading SGLang. If maintaining a separate image, apply this
-combined patch once to the clean pinned v0.5.21 source before installation.
+The CUDA image uses SGLang **v1.0.0** with SenseNova ART support. For a separate
+image, apply `docker/patch/sglang/v1.0.0.patch` once to the clean SGLang
+revision pinned in the Dockerfile before installing the package.
 Rebuild the image and restart existing engines to load the ART support.
 
 The ART additions provide SenseNova ODE capture, exact replay conditions, FP32 cached

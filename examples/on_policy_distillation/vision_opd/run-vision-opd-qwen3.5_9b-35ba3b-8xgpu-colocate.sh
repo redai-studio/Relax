@@ -85,7 +85,8 @@ OPD_ARGS=(
    --teacher-sglang-mem-fraction-static "${TEACHER_MEM_FRACTION:-0.8}"
    --teacher-sglang-chunked-prefill-size "${TEACHER_CHUNKED_PREFILL_SIZE:-4096}"
    --teacher-sglang-max-running-requests "${TEACHER_MAX_RUNNING_REQUESTS:-32}"
-   --teacher-sglang-disable-cuda-graph
+   --teacher-sglang-disable-decode-cuda-graph
+   --teacher-sglang-disable-prefill-cuda-graph
 
    --opd-kl-coef "${OPD_KL_COEF:-1.0}"
    --opd-loss-coef "${OPD_LOSS_COEF:-0.0}"

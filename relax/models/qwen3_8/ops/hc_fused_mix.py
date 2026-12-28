@@ -9,12 +9,16 @@ from __future__ import annotations
 
 import os
 from functools import lru_cache
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
 
 from relax.utils.env import Envs
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def gated_residual_mix(
@@ -215,8 +219,7 @@ def fused_mix(self: Any, hidden_states: torch.Tensor) -> tuple[torch.Tensor, tor
         and weights[0].shape == (width,)
         and weights[1].shape == (rank, width)
         and weights[2].shape == (width, rank)
-        and inject is not None
-        and inject.shape == (self.n, width)
+        and (inject is None or inject.shape == (self.n, width))
     )
     if triton_shape and Envs.RELAX_QWEN38_HC_TRITON_MIX:
         from relax.models.qwen3_8.ops.hc_triton_mix import triton_mix

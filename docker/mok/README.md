@@ -11,7 +11,7 @@ docker build -f docker/Dockerfile.cu13 --build-arg GPU_ARCH=blackwell \
   -t relax:cu13-blackwell .
 ```
 
-构建上下文为仓库根目录。MoK 使用主镜像的 Python 3.12、Torch `2.13.0+cu130`、CUDA 13.0 NVCC 和 TE 2.18；构建不升级这些依赖。Megatron 路径为 `/root/Megatron-LM`，目标架构为 Blackwell `SM103`。Hopper 和 CUDA 12 不构建这个后端。
+构建上下文为仓库根目录。MoK 使用主镜像的 Python 3.12、Torch `2.14.1+cu130`、CUDA 13.0 NVCC 和 TE 2.18。构建不会升级这些依赖。Megatron 路径为 `/root/Megatron-LM`，目标架构为 Blackwell `SM103`。Hopper 和 CUDA 12 不构建这个后端。
 
 Megatron 适配由主补丁 `docker/patch/latest/megatron.patch` 的 Blackwell 段安装。
 

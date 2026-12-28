@@ -2,9 +2,10 @@
 """Static packed PLE routing for token-local projections and depthwise
 convolution."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -119,8 +120,14 @@ def prepare_sharded_ple(
     ):
         from megatron.core import parallel_state
 
-        group = parallel_state.get_tensor_and_context_parallel_group()
-        coords = _group_coordinates(group, parallel_state.get_context_parallel_group(), layer.tp_group, ids.device)
+        cp = parallel_state.get_context_parallel_group()
+        if layer.tp_group.size() > 1 and layer.config.sequence_parallel:
+            group = parallel_state.get_tensor_and_context_parallel_group()
+            coords = _group_coordinates(group, cp, layer.tp_group, ids.device)
+        else:
+            # Without SP, TP ranks hold the same token rows. Only CP peers exchange halos.
+            group = cp
+            coords = tuple((rank, 0) for rank in range(cp.size()))
         cp_rows, taps, send, capacity = _build_route(
             cu_seqlens, coords, group.rank(), layer.conv_kernel_size, layer.conv_dilation
         )

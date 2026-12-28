@@ -28,6 +28,7 @@ async def judge(monkeypatch):
         genrm_model_path="judge",
         genrm_sampling_config={"max_response_len": 5},
         reward_max_concurrency=64,
+        train_backend="megatron",
     )
     state = SimpleNamespace(abort_event=asyncio.Event())
     helper = PartialGenRM(args, state)

@@ -2,6 +2,7 @@
 
 import asyncio
 import pickle
+import secrets
 from collections import defaultdict
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -18,6 +19,7 @@ async def pool(monkeypatch, unused_tcp_port_factory):
     from relax.distributed.ray import teacher_manager
 
     package_dir = "/packages/run:1"
+    teacher_key = secrets.token_urlsafe()
     monkeypatch.setattr(teacher_manager.ray, "kill", lambda actor: None)
     physical = MagicMock()
     identities = {}
@@ -44,6 +46,7 @@ async def pool(monkeypatch, unused_tcp_port_factory):
         )
 
         async def update(request):
+            assert request.headers.get("Authorization") == f"Bearer {teacher_key}"
             body = await request.json()
             assert not state.inflight, "changed the weights under an active score"
             version = body["weight_version"]
@@ -64,6 +67,7 @@ async def pool(monkeypatch, unused_tcp_port_factory):
             return web.json_response({"weight_version": state.current})
 
         async def score(request):
+            assert "Authorization" not in request.headers
             token = (await request.json())["input_ids"][0]
             state.scores.append(token)
             state.inflight.add(token)
@@ -82,7 +86,7 @@ async def pool(monkeypatch, unused_tcp_port_factory):
         app.add_routes(
             [
                 web.post("/update_weights_from_tensor", update),
-                web.get("/get_weight_version", version),
+                web.get("/model_info", version),
                 web.post("/generate", score),
             ]
         )
@@ -99,7 +103,12 @@ async def pool(monkeypatch, unused_tcp_port_factory):
     await start_engine()
     cls = teacher_manager.SharedTeacherManager.__ray_metadata__.modified_class
     owner = cls(
-        SimpleNamespace(opd_teacher_timeout_s=5, opd_teacher_delta_dir=package_dir),
+        SimpleNamespace(
+            opd_teacher_timeout_s=5,
+            opd_teacher_delta_dir=package_dir,
+            teacher_sglang_admin_api_key=teacher_key,
+            sglang_admin_api_key=secrets.token_urlsafe(),
+        ),
         physical,
         list(endpoints),
         initial_teacher="A",

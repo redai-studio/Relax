@@ -12,16 +12,20 @@ from __future__ import annotations
 import asyncio
 import sys
 import uuid
-from collections.abc import Callable, Coroutine, Iterator
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
 import ray
 
 from relax.engine.rollout.base_types import EvalJudgeError
-from relax.utils.types import Sample
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Coroutine, Iterator
+
+    from relax.utils.types import Sample
 
 
 if sys.version_info >= (3, 11):
@@ -210,9 +214,10 @@ class EvalJudgeWorker:
     def __init__(self, args: Any) -> None:
         from relax.engine.rewards import RewardExecutor
 
+        eval_num_workers = getattr(args, "async_eval_reward_num_workers", None)
         self._executor = RewardExecutor(
             max_concurrency=args.reward_max_concurrency or 64,
-            num_workers=args.reward_num_workers,
+            num_workers=args.reward_num_workers if eval_num_workers is None else eval_num_workers,
             worker_name_prefix=f"eval_reward_worker_{uuid.uuid4().hex}",
         )
         self._lock = asyncio.Lock()

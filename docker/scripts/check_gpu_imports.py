@@ -34,12 +34,31 @@ def main() -> None:
 
     assert torch.cuda.is_available(), "GPU/driver unavailable"
     import_module("transformer_engine.pytorch")
+    if torch.version.cuda.startswith("13."):
+        import transformer_engine_torch as tex
+
+        version = tex.get_cublasLt_version()
+        assert version == 130403, f"Unexpected cuBLASLt version: {version}"
+        root = Path(md.distribution("nvidia-cublas").locate_file("nvidia/cu13/lib"))
+        expected = {(root / name).resolve() for name in ("libcublas.so.13", "libcublasLt.so.13")}
+        mapped = {
+            Path(line.split()[-1]).resolve()
+            for line in Path("/proc/self/maps").read_text().splitlines()
+            if "/libcublas" in line
+        }
+        assert mapped == expected, f"Expected cuBLAS libraries {expected}, got {mapped}"
     import_module("sgl_kernel")
     expected_sglang = os.environ.get("RELAX_SGLANG_VERSION")
     if expected_sglang:
         sglang = import_module("sglang")
         assert md.version("sglang") == sglang.__version__ == expected_sglang
         import_module("sglang.srt.server_args")
+        if expected_sglang == "1.0.0":
+            from flash_mla import flash_mla_sparse_fwd
+            from sglang.kernels.ops.attention.flash_mla_interface import flash_mla
+
+            assert callable(flash_mla_sparse_fwd)
+            assert flash_mla.__name__ == "relax_sgl_flash_mla" and flash_mla.has_legacy()
     if os.environ.get("RELAX_GPU_ARCH") in {"blackwell", "hopper"} or os.environ.get("RELAX_HYBRID_EP_COMMIT"):
         deep_ep = import_module("_relax_hybrid_ep")
         import_module("_relax_hybrid_ep.deep_ep_cpp")

@@ -33,7 +33,12 @@ def _run(code: str) -> subprocess.CompletedProcess:
 
 
 def test_checkpoint_service_imports_without_megatron():
-    result = _run("\nimport relax.distributed.checkpoint_service\n")
+    result = _run(
+        """
+import relax.distributed.checkpoint_service
+assert "relax.backends.megatron" not in sys.modules
+"""
+    )
     assert result.returncode == 0, result.stderr
 
 

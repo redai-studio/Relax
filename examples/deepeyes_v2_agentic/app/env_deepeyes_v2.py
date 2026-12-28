@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from io import BytesIO
 from math import ceil
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any
 
 from app.prompt import (
     INITIALIZATION_CODE_TEMPLATE,
@@ -32,9 +32,12 @@ from app.prompt import (
 )
 from app.sandboxes.base import BaseSandboxSession, SandboxCapability
 from app.sandboxes.exceptions import SandboxError
-from app.sandboxes.executor import SandboxExecutor
 from app.search_utils import image_search, search
 from PIL import Image, UnidentifiedImageError
+
+
+if TYPE_CHECKING:
+    from app.sandboxes.executor import SandboxExecutor
 
 
 logger = logging.getLogger(__name__)
@@ -60,18 +63,18 @@ class ToolObs:
     body_text: str
     images: list[Image.Image] = field(default_factory=list)
     done: bool = False
-    error: Optional[str] = None
+    error: str | None = None
 
 
 # ---------------------------------------------------------------------------
 # Pure extractors
 # ---------------------------------------------------------------------------
-def extract_answer(text: str) -> Optional[str]:
+def extract_answer(text: str) -> str | None:
     m = ANSWER_RE.search(text)
     return m.group(1).strip() if m else None
 
 
-def extract_code(text: str) -> Optional[str]:
+def extract_code(text: str) -> str | None:
     block = CODE_BLOCK_RE.search(text)
     if block:
         fence = PYTHON_FENCE_RE.search(block.group(1))
@@ -87,7 +90,7 @@ def extract_code(text: str) -> Optional[str]:
     return None
 
 
-def extract_tool_call(text: str) -> Optional[dict[str, Any]]:
+def extract_tool_call(text: str) -> dict[str, Any] | None:
     """Return ``{"name": str, "arguments": Any | None}`` or ``None``.
 
     Picks the last ``<tool_call>`` block (xide also iterated last-match) and
@@ -150,7 +153,7 @@ def _maybe_resize_image(img: Image.Image) -> Image.Image:
     return img.resize((ceil(w * ratio), ceil(h * ratio)), Image.LANCZOS)
 
 
-def _decode_and_resize_image(raw: bytes) -> Optional[Image.Image]:
+def _decode_and_resize_image(raw: bytes) -> Image.Image | None:
     try:
         img = Image.open(BytesIO(raw)).convert("RGB")
     except (UnidentifiedImageError, OSError) as exc:
@@ -185,7 +188,7 @@ class DeepEyesV2Env:
         *,
         data_index: str,
         sandbox_executor: SandboxExecutor,
-        image: Optional[Image.Image],
+        image: Image.Image | None,
         code_timeout_s: int = 200,
         ensure_sandbox_timeout_s: int = 240,
     ) -> None:
@@ -194,7 +197,7 @@ class DeepEyesV2Env:
         self._origin_image = image
         self._code_timeout_s = code_timeout_s
         self._ensure_sandbox_timeout_s = ensure_sandbox_timeout_s
-        self._session: Optional[BaseSandboxSession] = None
+        self._session: BaseSandboxSession | None = None
         self._session_ctx = None
         self._initialized = False
         self._init_lock = asyncio.Lock()
@@ -229,7 +232,7 @@ class DeepEyesV2Env:
                 done=False,
                 error=f"sandbox_provision_failed:{type(exc).__name__}",
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.exception(f"[deepeyes-v2] {self.data_index} ensure_sandbox raised")
             return ToolObs(
                 body_text="Error: sandbox unavailable; skip tool execution and continue reasoning or answer directly.",
@@ -280,7 +283,7 @@ class DeepEyesV2Env:
             )
         try:
             result = await asyncio.to_thread(self._dispatch_search, name, args)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.warning(f"[deepeyes-v2] {self.data_index} search failed: {exc}")
             return ToolObs(
                 body_text=f"Error: {exc} for {self.data_index}",
@@ -306,7 +309,7 @@ class DeepEyesV2Env:
         self._initialized = False
         try:
             await ctx.__aexit__(None, None, None)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             # Container leak risk: surface as ERROR so SRE dashboards see it.
             logger.error(f"[deepeyes-v2] {self.data_index} session close failed (container may leak): {exc}")
 
@@ -350,7 +353,7 @@ class DeepEyesV2Env:
                 # xide's bootstrap. Logged in close() if the exit itself fails.
                 try:
                     await session_ctx.__aexit__(None, None, None)
-                except Exception as exit_exc:  # noqa: BLE001
+                except Exception as exit_exc:
                     logger.error(
                         f"[deepeyes-v2] {self.data_index} partial-init session exit "
                         f"failed (container may leak): {exit_exc}"
@@ -360,12 +363,12 @@ class DeepEyesV2Env:
             self._session_ctx = session_ctx
             self._initialized = True
 
-    async def _run_code_in_sandbox(self, code: str) -> Optional[dict]:
+    async def _run_code_in_sandbox(self, code: str) -> dict | None:
         session = self._session
         assert session is not None, "_run_code_in_sandbox called before _ensure_sandbox"
         try:
             result = await session.run_code(code, timeout=self._code_timeout_s)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.error(f"[deepeyes-v2] {self.data_index} sandbox.run_code failed: {exc!r}")
             return None
         if result.status == "timeout":

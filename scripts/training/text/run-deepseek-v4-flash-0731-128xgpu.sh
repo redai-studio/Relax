@@ -157,8 +157,7 @@ SGLANG_ARGS=(
    # 16 inference engines with 8 GPUs each, using DP attention and EP.
    --rollout-num-gpus-per-engine 8
    --sglang-mem-fraction-static 0.75
-   --sglang-enable-dp-attention
-   --sglang-dp-size 8
+   --sglang-attn-dp-size 8
    --sglang-ep-size 8
    --sglang-moe-dense-tp-size 1
    --sglang-enable-dp-lm-head
@@ -173,7 +172,6 @@ SGLANG_ARGS=(
    --sglang-chunked-prefill-size 16384
 
    --sglang-watchdog-timeout 3600
-   --sglang-enable-nan-detection
 
    # Colocate uses memory-saver mode, which does not support prefill CUDA graphs.
    --sglang-cuda-graph-backend-prefill disabled
@@ -207,6 +205,7 @@ env_vars.update({
     "TORCH_NCCL_BLOCKING_WAIT": "0",
     "TORCH_NCCL_ASYNC_ERROR_HANDLING": "1",
     "TORCH_DISTRIBUTED_DEFAULT_TIMEOUT": "3600",
+    "SGLANG_ENABLE_NAN_LOGITS_CHECK": "1",
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "256",
     # Dequantize MXFP4 expert weights from the original release in SGLang.
     "SGLANG_DSV4_FP4_DEQUANT": "1",

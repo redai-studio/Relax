@@ -296,7 +296,7 @@ def test_pd_session_affinity_survives_errors_and_changed_prompts(router):
             ) as result:
                 assert result.status == 200
             p, d = (worker.received[-1] for worker in workers)
-            assert d["disagg_prefill_dp_rank"] == p["routed_dp_rank"]
+            assert d["disagg_prefill_dp_rank"] == p["disagg_prefill_dp_rank"] == p["routed_dp_rank"]
             assert p["bootstrap_room"] == d["bootstrap_room"]
             owner = d["routed_dp_rank"]
             if turn == 0:

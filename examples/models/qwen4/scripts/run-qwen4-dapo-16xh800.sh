@@ -130,8 +130,7 @@ GRPO_ARGS=(
     --eps-clip-high 0.28
     --entropy-coef 0.0
     --get-mismatch-metrics
-    --custom-tis-function-path relax.backends.megatron.loss.vanilla_tis_function
-    # The metrics hook multiplies PG loss; unit bounds keep the update unchanged.
+    # Keep the historical unit bounds for tis_clipfrac. Monitoring alone does not reweight the loss.
     --tis-clip 1.0
     --tis-clip-low 1.0
     --use-rollout-routing-replay

@@ -217,8 +217,7 @@ const config = withMermaid({
 
   base,
 
-  // Ignore dead links for source code references and placeholder pages
-  ignoreDeadLinks: true,
+  ignoreDeadLinks: 'localhostLinks',
 
   // Enable LaTeX math rendering and GitHub-style task lists
   markdown: {
@@ -296,6 +295,7 @@ const config = withMermaid({
               text: 'Advanced',
               items: [
                 { text: 'Fully Async Training', link: '/en/guide/fully-async-training' },
+                { text: 'BF16 Delta Weight Sync', link: '/en/guide/bf16-delta-weight-sync' },
                 { text: 'Prefill/Decode Disaggregation', link: '/en/guide/pd-disaggregation' },
                 { text: 'CPU Cache', link: '/en/guide/hierarchical-cache' },
                 { text: 'Agentic Rollout', link: '/en/guide/agentic-rollout' },
@@ -346,6 +346,7 @@ const config = withMermaid({
                 { text: 'Replay Manager', link: '/en/guide/replay-manager' },
                 { text: 'Rollout Result Viewer', link: '/en/guide/rollout-result-viewer' },
                 { text: 'Repetition Diagnostics', link: '/en/guide/repetition-diagnostics' },
+                { text: 'Weight Version Staleness Audit', link: '/en/guide/weight-version-audit' },
               ],
             },
           ],
@@ -443,6 +444,7 @@ const config = withMermaid({
               text: '进阶指南',
               items: [
                 { text: '全异步训练流水线', link: '/zh/guide/fully-async-training' },
+                { text: 'BF16 增量权重同步', link: '/zh/guide/bf16-delta-weight-sync' },
                 { text: 'Prefill/Decode 分离', link: '/zh/guide/pd-disaggregation' },
                 { text: 'CPU 缓存', link: '/zh/guide/hierarchical-cache' },
                 { text: 'Agentic Rollout', link: '/zh/guide/agentic-rollout' },
@@ -484,6 +486,7 @@ const config = withMermaid({
                 { text: 'Replay Manager', link: '/zh/guide/replay-manager' },
                 { text: 'Rollout 结果可视化', link: '/zh/guide/rollout-result-viewer' },
                 { text: '重复检测与离线诊断', link: '/zh/guide/repetition-diagnostics' },
+                { text: '权重版本滞后审计', link: '/zh/guide/weight-version-audit' },
               ],
             },
           ],

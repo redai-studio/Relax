@@ -6,9 +6,9 @@ import pytest
 import torch
 
 
-def test_minimax_loads_vision_qkv_across_weight_updates():
+def test_minimax_loads_vision_qkv_across_weight_updates(monkeypatch):
     model_module = pytest.importorskip("sglang.srt.models.minimax_m3_vl")
-    from sglang.srt.layers.linear import QKVParallelLinear
+    from sglang.srt.layers import linear
 
     cls = model_module.MiniMaxM3SparseForConditionalGeneration
     model = cls.__new__(cls)
@@ -20,7 +20,9 @@ def test_minimax_loads_vision_qkv_across_weight_updates():
         child = torch.nn.Module()
         parent.add_module(part, child)
         parent = child
-    projection = QKVParallelLinear(4, 2, 4, tp_rank=1, tp_size=2, params_dtype=torch.float32)
+    # v1 takes the partition from the construction context.
+    monkeypatch.setattr(linear, "get_parallel", lambda: SimpleNamespace(tp_group=None, tp_rank=1, tp_size=2))
+    projection = linear.QKVParallelLinear(4, 2, 4, params_dtype=torch.float32)
     parent.add_module("qkv_proj", projection)
 
     weights = torch.arange(96, dtype=torch.float32).reshape(3, 8, 4)

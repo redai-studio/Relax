@@ -14,12 +14,11 @@ import copy
 import threading
 import time
 import uuid
-from argparse import Namespace
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from itertools import groupby
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any
 
 from relax.utils.agentic_obs.config import AgenticObsConfig, resolve_agentic_obs_config, write_manifest
 from relax.utils.agentic_obs.records import TRAIN_SCHEMA_VERSION, ExportStageRecord, TrainRecord, decode_group_ids
@@ -32,6 +31,11 @@ from relax.utils.agentic_obs.writers import (
     snapshot_size,
 )
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from argparse import Namespace
+    from collections.abc import Iterator
 
 
 logger = get_logger(__name__)
@@ -78,6 +82,7 @@ class _Update:
     stage: ExportStageRecord | None = None
     reserved: bool = False
     metadata_reserved: bool = False
+    consumed_weight_version: str | None = None
 
 
 _CURRENT: ContextVar[_Update | None] = ContextVar("agentic_obs_update", default=None)
@@ -101,7 +106,13 @@ def _cpu_values(value: Any) -> list:
 
 
 @best_effort
-def _begin_update(args: Namespace, rollout_id: int, step_id: int, role: str) -> _Update | None:
+def _begin_update(
+    args: Namespace,
+    rollout_id: int,
+    step_id: int,
+    role: str,
+    consumed_weight_version: str | None = None,
+) -> _Update | None:
     config = resolve_agentic_obs_config(args)
     if config is None or role != "actor":
         return None
@@ -129,6 +140,7 @@ def _begin_update(args: Namespace, rollout_id: int, step_id: int, role: str) -> 
         cp_size=1 if getattr(args, "dynamic_context_parallel", False) else mpu.get_context_parallel_world_size(),
         train_generation_id=generation,
         update_sequence=sequence,
+        consumed_weight_version=consumed_weight_version,
     )
     write_manifest(args, config)
     start = _stage_record(state, "start")
@@ -179,8 +191,15 @@ def _record_failure(state: _Update, error: BaseException) -> None:
 
 
 @contextmanager
-def observe_train_step(args: Namespace, rollout_id: int, step_id: int, *, role: str = "actor") -> Iterator[None]:
-    state = _begin_update(args, rollout_id, step_id, role)
+def observe_train_step(
+    args: Namespace,
+    rollout_id: int,
+    step_id: int,
+    *,
+    role: str = "actor",
+    consumed_weight_version: str | None = None,
+) -> Iterator[None]:
+    state = _begin_update(args, rollout_id, step_id, role, consumed_weight_version=consumed_weight_version)
     if state is None:
         yield
         return
@@ -206,7 +225,7 @@ def capture_training_input(batch: Any) -> None:
         return
     try:
         _capture(state, batch)
-    except Exception as error:  # noqa: BLE001
+    except Exception as error:
         state.capture_ok = state.membership_ok = False
         logger.warning("agentic_obs: update %s input capture failed: %s", state.update_id, error)
 
@@ -327,6 +346,7 @@ def _write_update(state: _Update) -> None:
                         "advantage_mean": values[3 * index] if snapshot.advantage_available else None,
                         "advantage_absmax": values[3 * index + 1] if snapshot.advantage_available else None,
                         "returns_mean": values[3 * index + 2] if snapshot.returns_available else None,
+                        "consumed_weight_version": state.consumed_weight_version,
                     }
                 )
         path = state.config.train_scalar_path(state.rollout_id, state.dp_rank)
@@ -346,7 +366,7 @@ def _write_update(state: _Update) -> None:
             ).to_dict(schema_version=TRAIN_SCHEMA_VERSION)
         )
         appender.close()
-    except Exception as error:  # noqa: BLE001
+    except Exception as error:
         key = (str(state.config.root), state.dp_rank)
         status = _PRODUCER_STATUS.setdefault(key, {"updates_dropped": 0})
         status["write_errors"] = status.get("write_errors", 0) + 1

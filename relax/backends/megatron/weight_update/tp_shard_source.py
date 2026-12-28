@@ -9,6 +9,7 @@ from math import prod
 
 import torch
 
+from relax.distributed.checkpoint_service.backends.shard_p2p.common import IPC_DTYPES
 from relax.models.gemma4.attention import gemma4_layer_index, gemma4_omits_v_proj
 
 
@@ -286,7 +287,7 @@ def local_tp_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_
     """Express actual Bridge local views in canonical matrix coordinates."""
     mapping = task.mapping
     if (
-        parameter.dtype != torch.bfloat16
+        str(parameter.dtype) not in IPC_DTYPES
         or parameter.ndim < 1
         or not parameter.is_contiguous()
         or getattr(mapping, "is_expert", False)
@@ -295,7 +296,7 @@ def local_tp_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_
         or getattr(mapping, "tp_rank", None) != tp_rank
         or not hasattr(mapping, "local_hf_params")
     ):
-        raise NotImplementedError("ordinary TP requires BF16 layout-preserving Bridge views")
+        raise NotImplementedError("ordinary TP requires IPC-dtype layout-preserving Bridge views")
     gdn = _gdn_regions(name, parameter, task, tp_rank, tp_size)
     if gdn is not None:
         return gdn
@@ -316,13 +317,14 @@ def local_tp_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_
         axis = view.shard_dim
         shape, full = tuple(tensor.shape), tuple(view.global_weight_shape)
         expected = list(shape)
-        replicated = tp_size == 1 and view.shard_group == "replicated" and axis is None
+        replicated = view.shard_group == "replicated" and axis is None
         if replicated:
             axis = 0
-        if type(axis) is not int or not -len(shape) <= axis < len(shape):
-            raise NotImplementedError("Bridge view is replicated or lacks a shard axis")
-        axis %= len(shape)
-        expected[axis] *= tp_size
+        else:
+            if type(axis) is not int or not -len(shape) <= axis < len(shape):
+                raise NotImplementedError("Bridge view is replicated or lacks a shard axis")
+            axis %= len(shape)
+            expected[axis] *= tp_size
         if (
             (view.shard_group != "tp" and not replicated)
             or tuple(expected) != full
@@ -334,20 +336,27 @@ def local_tp_regions(name: str, parameter: torch.Tensor, task, tp_rank: int, tp_
             or tensor.storage_offset() + tensor.numel() > parameter.storage_offset() + parameter.numel()
         ):
             raise NotImplementedError("Bridge local TP view does not preserve complete source storage")
-        if axis not in (0, len(shape) - 1) or axis != 0 and len(shape) != 2:
+        if not replicated and (axis not in (0, len(shape) - 1) or axis != 0 and len(shape) != 2):
             raise NotImplementedError("TP shard cannot be represented as a matrix rectangle")
         rows, columns = shape[0], prod(shape[1:])
-        result.append(
-            dict(
-                hf=view.name,
-                source=name,
-                global_shape=[full[0], prod(full[1:])],
-                offset=[tp_rank * rows, 0] if axis == 0 else [0, tp_rank * columns],
-                shape=[rows, columns],
-                storage_offset=tensor.storage_offset() - parameter.storage_offset(),
-                stride=columns,
-                dtype=str(tensor.dtype),
-                itemsize=tensor.element_size(),
-            )
+        if replicated:
+            offset = [0, 0]
+        elif axis == 0:
+            offset = [tp_rank * rows, 0]
+        else:
+            offset = [0, tp_rank * columns]
+        desc = dict(
+            hf=view.name,
+            source=name,
+            global_shape=[full[0], prod(full[1:])],
+            offset=offset,
+            shape=[rows, columns],
+            storage_offset=tensor.storage_offset() - parameter.storage_offset(),
+            stride=columns,
+            dtype=str(tensor.dtype),
+            itemsize=tensor.element_size(),
         )
+        if len(full) != 2:
+            desc["orig_global_shape"] = list(full)
+        result.append(desc)
     return result

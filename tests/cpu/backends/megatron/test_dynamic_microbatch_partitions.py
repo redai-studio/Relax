@@ -132,3 +132,57 @@ def test_iterator_uses_selected_packing_and_dp_aligned_count(data_module, monkey
     if strategy == "binpack":
         assert expected[:6] == [[9, 11], [3, 5], [0, 7], [1, 8], [2, 6], [4, 10]]
         assert dummy == {6, 7}
+
+
+@pytest.mark.parametrize("lengths,expected_dummy", [([12], {1}), ([2] * 5, set())])
+def test_lpt_shards_share_one_step_despite_unequal_counts(data_module, monkeypatch, lengths, expected_dummy):
+    data_module.mpu.get_context_parallel_world_size = lambda: 2
+    data_module.mpu.get_tensor_model_parallel_world_size = lambda: 1
+    data_module.mpu.get_data_parallel_world_size = lambda **kwargs: 2
+
+    def all_reduce(counts, *, op, group):
+        # CP padding rounds each short sequence to 4 tokens, so the five-row rank needs two packs.
+        assert op == torch.distributed.ReduceOp.MAX
+        counts.fill_(2)
+
+    monkeypatch.setattr(data_module.dist, "all_reduce", all_reduce)
+    args = SimpleNamespace(
+        loss_type="sft",
+        task_type="causal_lm",
+        global_batch_size=6,
+        use_dynamic_batch_size=True,
+        max_tokens_per_gpu=6,
+        sft_packing_strategy="balanced",
+        qkv_format="thd",
+        is_vl_model=True,
+        partial_rollout=True,
+        use_dynamic_global_batch_size=True,
+        sft_dp_balance_strategy="lpt",
+        balance_data=False,
+        allgather_cp=False,
+        qwen38_sft_mok_packing=False,
+    )
+    rollout = {"total_lengths": lengths, data_module.ROLLOUT_MINI_LOCAL_SAMPLE_COUNTS_KEY: [len(lengths)]}
+    iterators, counts = data_module.get_data_iterator(args, [], rollout)
+    assert rollout[data_module.ROLLOUT_MINI_GLOBAL_SAMPLE_COUNTS_KEY] == [6]
+    assert counts == [2]
+    assert iterators[0].dummy_micro_batch_offsets == expected_dummy
+    real = [part for i, part in enumerate(iterators[0].micro_batch_indices) if i not in expected_dummy]
+    assert sorted(idx for part in real for idx in part) == list(range(len(lengths)))
+
+    # Real peers must also use reduced global token counts when a rank pads.
+    args.num_experts = 8
+
+    def reduce_with_min_rows(bounds, *, op, group):
+        assert op == torch.distributed.ReduceOp.MAX
+        assert bounds.tolist() == [1 if len(lengths) == 1 else 2, -len(lengths)]
+        bounds.copy_(torch.tensor([2, -1]))
+
+    monkeypatch.setattr(data_module.dist, "all_reduce", reduce_with_min_rows)
+    iterators, counts = data_module.get_data_iterator(args, [], rollout)
+    assert counts == [2]
+    assert iterators[0].dummy_micro_batch_offsets == expected_dummy
+    first, last = (iterators[0].get_next(["total_lengths"]) for _ in range(2))
+    assert "__lpt_dummy_peer__" not in first
+    assert last.get("__is_dummy__", False) == bool(expected_dummy)
+    assert last.get("__lpt_dummy_peer__", False) == (not expected_dummy)

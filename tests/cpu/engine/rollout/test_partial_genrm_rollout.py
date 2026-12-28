@@ -13,13 +13,10 @@ import pytest
 from aiohttp import web
 
 from relax.engine.rewards import RewardExecutor
-from relax.engine.rollout import partial_genrm
+from relax.engine.rollout import partial_genrm, sglang_rollout
 from relax.engine.rollout.partial_genrm import PartialGenRM
 from relax.utils import http_utils
 from relax.utils.types import Sample
-
-
-sglang_rollout = pytest.importorskip("relax.engine.rollout.sglang_rollout", exc_type=ModuleNotFoundError)
 
 
 @pytest.mark.asyncio
@@ -43,6 +40,7 @@ async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(
     args = Namespace(
         partial_rollout=True,
         mask_offpolicy_in_partial_rollout=True,
+        train_backend="megatron",
         group_rm=False,
         custom_rm_path=f"{module.__name__}.reward",
         genrm_model_path="judge",
@@ -173,6 +171,7 @@ async def test_partial_genrm_abort_does_not_wait_for_generation_transport(monkey
         reward_max_concurrency=1,
         reward_num_workers=4,
         partial_rollout=True,
+        train_backend="megatron",
         sglang_router_ip="127.0.0.1",
         sglang_router_port=port,
         defer_reward_to_post_process=False,

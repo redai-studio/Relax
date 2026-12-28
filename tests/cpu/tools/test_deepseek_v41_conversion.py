@@ -9,16 +9,20 @@ import json
 import shutil
 import stat
 from pathlib import Path
-from types import ModuleType
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
 
+if TYPE_CHECKING:
+    from types import ModuleType
+
+
 @pytest.fixture(scope="module")
 def converter() -> ModuleType:
-    source = Path(__file__).resolve().parents[3] / "examples/models/deepseek-v4.1/tools/convert_to_bf16.py"
+    source = Path(__file__).resolve().parents[3] / "examples/models/deepseek-v41/tools/convert_to_bf16.py"
     spec = importlib.util.spec_from_file_location("deepseek_v41_converter_under_test", source)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)

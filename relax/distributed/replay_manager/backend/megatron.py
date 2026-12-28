@@ -591,13 +591,24 @@ class RoutingReplay:
         buf.copy_(top_indices)
         self.channel.bind(ConsumerRecord("moe", len(self.top_indices_list), buf))
 
+    @staticmethod
+    def _transfer_to_device_long(values: torch.Tensor) -> torch.Tensor:
+        device = device_utils.make_current_torch_device()
+        if values.device != device:
+            non_blocking = device_utils.use_non_blocking_copy() and values.is_pinned()
+            # Keep the H2D transfer in compact storage dtype (e.g. int32) before upcasting on device.
+            values = values.to(device=device, non_blocking=non_blocking)
+        if values.dtype != torch.long:
+            values = values.to(dtype=torch.long)
+        return values
+
     def pop_forward(self):
         values = self.channel.consume("replay_forward")
-        return values.to(device=device_utils.make_current_torch_device(), dtype=torch.long)
+        return self._transfer_to_device_long(values)
 
     def pop_backward(self):
         values = self.channel.consume("replay_backward")
-        return values.to(device=device_utils.make_current_torch_device(), dtype=torch.long)
+        return self._transfer_to_device_long(values)
 
     def clear(self):
         self.channel.clear()

@@ -140,7 +140,7 @@ Add `--use-rollout-sampling-replay` to a GRPO or PPO run that uses Megatron's `p
 
 ### Diagnostics
 
-`train/train_rollout_logprob_abs_diff` measures the absolute difference between the Actor and rollout logprobs for the same sampled token. The OpenR1MM R3 script enables `--use-tis` by default, so the built-in TIS implementation also reports `train/mismatch_k3_kl`. If you explicitly enable `--get-mismatch-metrics`, you must also set `--custom-tis-function-path`.
+`train/train_rollout_logprob_abs_diff` measures the absolute difference between the Actor and rollout logprobs for the same sampled token. The OpenR1MM R3 script enables `--use-tis` by default, so the built-in TIS implementation also reports `train/mismatch_k3_kl`. For diagnostics alone, set only `--get-mismatch-metrics`. Existing recipes that rely on a custom TIS callback to reweight the loss or reject tokens must explicitly enable `--use-tis`.
 
 The normalization differs between methods, which affects how you interpret mismatch metrics. With Sampling Replay, the Actor and rollout engine both normalize over the same sampling mask. With Score Centering, the Actor normalizes over the full vocabulary.
 

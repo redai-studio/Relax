@@ -26,8 +26,9 @@ import multiprocessing
 import os
 import re
 from collections import defaultdict
+from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
-from typing import Any, Callable, Optional
+from typing import Any
 
 import numpy as np
 import tqdm
@@ -38,7 +39,7 @@ try:
 except ImportError:
     pq = None
 
-from relax.utils.chat_template import merge_chat_template_kwargs
+from relax.utils.chat_template import merge_chat_template_kwargs, native_generation_prompt
 from relax.utils.data.qwen4 import qwen4_chat_encoder
 from relax.utils.multimodal.config import MultimodalConfig
 from relax.utils.opd.opd_utils import build_opd_teacher_sample_fields
@@ -167,7 +168,7 @@ def collect_message_multimodal_data(prompt: str | list[Any]) -> dict[str, list[A
     return collected
 
 
-def parse_generalized_path(s: str) -> tuple[str, Optional[slice]]:
+def parse_generalized_path(s: str) -> tuple[str, slice | None]:
     """Parse path with optional slice notation.
 
     Supports format like 'file.jsonl@[0:100]' to specify a subset of rows.
@@ -195,10 +196,10 @@ def parse_generalized_path(s: str) -> tuple[str, Optional[slice]]:
 def build_messages(
     data: dict,
     prompt_key: str,
-    system_prompt: Optional[str],
+    system_prompt: str | None,
     as_conversation: bool,
-    multimodal_keys: Optional[dict] = None,
-    custom_prompt_func: Optional[Callable[[Any, dict], Any]] = None,
+    multimodal_keys: dict | None = None,
+    custom_prompt_func: Callable[[Any, dict], Any] | None = None,
 ) -> Any:
     """Build message format from raw data.
 
@@ -351,18 +352,18 @@ def process_raw_sample(
     processor: Any,
     *,
     prompt_key: str = "text",
-    multimodal_keys: Optional[dict] = None,
-    label_key: Optional[str] = None,
-    tool_key: Optional[str] = None,
+    multimodal_keys: dict | None = None,
+    label_key: str | None = None,
+    tool_key: str | None = None,
     metadata_key: str = "metadata",
-    system_prompt: Optional[str] = None,
+    system_prompt: str | None = None,
     apply_chat_template: bool = False,
-    apply_chat_template_kwargs: Optional[dict] = None,
-    use_audio_in_video: Optional[bool] = False,
+    apply_chat_template_kwargs: dict | None = None,
+    use_audio_in_video: bool | None = False,
     multimodal_config: MultimodalConfig = None,
-    custom_prompt_func: Optional[Callable[[Any, dict], Any]] = None,
-    teacher_prompt_key: Optional[str] = None,
-    teacher_multimodal_keys: Optional[dict] = None,
+    custom_prompt_func: Callable[[Any, dict], Any] | None = None,
+    teacher_prompt_key: str | None = None,
+    teacher_multimodal_keys: dict | None = None,
 ) -> Sample:
     """Process a raw data dictionary into a Sample object.
 
@@ -379,6 +380,10 @@ def process_raw_sample(
         apply_chat_template: Whether to apply chat template
         apply_chat_template_kwargs: Additional kwargs for chat template
         use_audio_in_video: Whether to extract audio from video files for multimodal processing
+        multimodal_config: Settings for processing multimodal inputs
+        custom_prompt_func: Optional ``(prompt, data) -> prompt`` hook applied before formatting messages
+        teacher_prompt_key: Field containing the teacher's prompt
+        teacher_multimodal_keys: Mapping of multimodal types to data fields for the teacher
 
     Returns:
         Processed Sample object
@@ -421,13 +426,18 @@ def process_raw_sample(
         assert isinstance(tools, list), f"tools must be a list, got {type(tools)} instead"
         metadata["tools"] = tools
 
+    native_prompt = None
     if apply_chat_template:
         per_sample_kwargs = metadata.get("apply_chat_template_kwargs") if isinstance(metadata, dict) else None
         merged_chat_template_kwargs = merge_chat_template_kwargs(
             apply_chat_template_kwargs, per_sample_kwargs, tokenizer=tokenizer, tools=tools
         )
+        native_prompt = native_generation_prompt(tokenizer, prompt, tools=tools, **merged_chat_template_kwargs)
     prompt_token_ids = None
-    if (
+    if native_prompt is not None:
+        # Rendering to plain text loses the distinction between literal and template control tokens.
+        output_prompt, prompt_token_ids, image_order = native_prompt
+    elif (
         apply_chat_template
         and qwen4_chat_encoder(tokenizer) is not None
         and not multimodal_keys
@@ -469,6 +479,13 @@ def process_raw_sample(
         multimodal_inputs = process_vision_info(
             prompt, processor, use_audio_in_video=use_audio_in_video, config=multimodal_config
         )
+        if native_prompt is not None:
+            # Parallel tool results may have been reordered by the checkpoint renderer.
+            images = multimodal_inputs.get("images") or []
+            if sorted(image_order) != list(range(len(images))):
+                raise ValueError("Rendered image references do not match the prompt images")
+            if image_order:
+                multimodal_inputs["images"] = [images[i] for i in image_order]
     else:
         multimodal_inputs = None
 
@@ -527,7 +544,7 @@ def check_sample_length(
     processor: Any,
     max_length: int,
     *,
-    apply_chat_template_kwargs: Optional[dict] = None,
+    apply_chat_template_kwargs: dict | None = None,
 ) -> bool:
     """Check if a sample's prompt length is within the allowed limit.
 
@@ -536,6 +553,7 @@ def check_sample_length(
         tokenizer: Tokenizer for encoding
         processor: Processor for multimodal inputs
         max_length: Maximum allowed length
+        apply_chat_template_kwargs: Chat template options merged with per-sample overrides before measuring length
 
     Returns:
         True if sample is valid (not too long), False otherwise
@@ -603,7 +621,7 @@ _worker_apply_chat_template_kwargs = None
 def _init_check_length_worker(
     tokenizer: Any,
     processor: Any,
-    apply_chat_template_kwargs: Optional[dict],
+    apply_chat_template_kwargs: dict | None,
 ) -> None:
     """Initialize worker process with tokenizer and processor."""
     global _worker_tokenizer, _worker_processor
@@ -634,7 +652,7 @@ def filter_long_prompts(
     max_length: int,
     num_workers: int = 0,
     *,
-    apply_chat_template_kwargs: Optional[dict] = None,
+    apply_chat_template_kwargs: dict | None = None,
 ) -> list[Sample]:
     """Filter out samples that exceed the maximum length.
 
@@ -646,6 +664,7 @@ def filter_long_prompts(
         processor: Processor for multimodal inputs
         max_length: Maximum allowed length
         num_workers: Number of CPU workers for parallel processing. Default 0 (auto-detect).
+        apply_chat_template_kwargs: Chat template options passed to each sample's length check
 
     Returns:
         Filtered list of samples
@@ -790,7 +809,7 @@ def _normalize_paths(path: Any) -> list[str]:
     return _as_list(path)
 
 
-def resolve_path_plan(path: Any) -> tuple[list[str], Optional[slice]]:
+def resolve_path_plan(path: Any) -> tuple[list[str], slice | None]:
     """Resolve a dataset path specification into physical file paths and an
     optional outer slice over the concatenated sample stream.
 
@@ -875,6 +894,7 @@ def read_file(path: str, *, with_source: bool = False):
 
     Args:
         path: Path to data file (JSONL or Parquet)
+        with_source: Whether to wrap each row in a ``SourceRow`` with its file path and original row ID
 
     Yields:
         Parsed data dictionaries
@@ -900,22 +920,22 @@ class BaseDataset(abc.ABC):
         self,
         tokenizer: Any,
         processor: Any,
-        max_length: Optional[int],
+        max_length: int | None,
         *,
         prompt_key: str = "text",
-        multimodal_keys: Optional[dict] = None,
-        label_key: Optional[str] = None,
-        tool_key: Optional[str] = None,
+        multimodal_keys: dict | None = None,
+        label_key: str | None = None,
+        tool_key: str | None = None,
         metadata_key: str = "metadata",
-        system_prompt: Optional[str] = None,
+        system_prompt: str | None = None,
         seed: int = 42,
         apply_chat_template: bool = False,
-        apply_chat_template_kwargs: Optional[dict] = None,
+        apply_chat_template_kwargs: dict | None = None,
         use_audio_in_video: bool = False,
         multimodal_config: MultimodalConfig = None,
-        custom_prompt_func: Optional[Callable[[Any, dict], Any]] = None,
-        teacher_prompt_key: Optional[str] = None,
-        teacher_multimodal_keys: Optional[dict] = None,
+        custom_prompt_func: Callable[[Any, dict], Any] | None = None,
+        teacher_prompt_key: str | None = None,
+        teacher_multimodal_keys: dict | None = None,
     ):
         """Initialize base dataset configuration.
 
@@ -933,6 +953,10 @@ class BaseDataset(abc.ABC):
             apply_chat_template: Whether to apply chat template
             apply_chat_template_kwargs: Additional kwargs for chat template
             use_audio_in_video: Whether to extract audio from video files for multimodal processing
+            multimodal_config: Settings for processing multimodal inputs
+            custom_prompt_func: Optional ``(prompt, data) -> prompt`` hook applied before formatting messages
+            teacher_prompt_key: Field containing the teacher's prompt
+            teacher_multimodal_keys: Mapping of multimodal types to data fields for the teacher
         """
         self.tokenizer = tokenizer
         self.processor = processor

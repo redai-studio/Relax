@@ -19,6 +19,7 @@ def adapter(monkeypatch, client: httpx.AsyncClient):
         sglang_router_policy="cache_aware",
         advantage_estimator="grpo",
         prefill_num_servers=None,
+        train_backend="megatron",
     )
     attempt = runtime._BackendAttempt("relax-agentic-r3-mm-exact-wire-id", set())
     attempt.send_done.set()  # The generate response was lost before cleanup began.
@@ -101,9 +102,9 @@ async def test_rejected_generate_400_releases_wire_owner(monkeypatch, context_er
         error_type = runtime.BackendContextLengthExceededError if context_error else httpx.HTTPStatusError
         with pytest.raises(error_type):
             await backend.generate(
-                input_ids=[1], sampling_params={"max_new_tokens": 1}, session_id="session", request_id="request"
+                input_ids=[1], sampling_params={"max_new_tokens": 1}, session_id="session", request_id="rejected"
             )
-        assert not backend._requests
+        assert set(backend._requests) == {"request"}
 
 
 @pytest.mark.asyncio
@@ -153,6 +154,7 @@ async def test_terminal_abort_reaches_worker_while_generate_holds_only_connectio
             apply_chat_template_kwargs={},
             use_audio_in_video=False,
             advantage_estimator="grpo",
+            train_backend="megatron",
         )
         backend = runtime.SGLangBackendAdapter(args)
         task = asyncio.create_task(
@@ -193,13 +195,13 @@ async def test_pd_cancel_diagnostics_preserve_error_and_wire_owner(
         backend = adapter(monkeypatch, client)
         with pytest.raises(httpx.HTTPStatusError) as caught:
             await backend.generate(
-                input_ids=[1], sampling_params={"max_new_tokens": 1}, session_id="session", request_id="request"
+                input_ids=[1], sampling_params={"max_new_tokens": 1}, session_id="session", request_id="pd-request"
             )
         assert caught.value.response.status_code == status
         assert caught.value.response.json() == body
         assert runtime._http_failure_metadata(caught.value) == expected
-        attempt = backend._requests["request"]
-        assert attempt.wire_id == "request"
+        attempt = backend._requests["pd-request"]
+        assert attempt.wire_id == "pd-request"
         assert attempt.send_done.is_set()
     diagnostics = [
         record.getMessage() for record in caplog.records if "Agentic HTTP generation failed" in record.getMessage()

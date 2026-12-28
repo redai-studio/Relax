@@ -9,9 +9,10 @@ conservative scaling behavior.
 """
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Optional
 
 from relax.utils.autoscaler.config import AutoscalerConfig
 from relax.utils.autoscaler.metrics_collector import AggregatedMetrics
@@ -72,10 +73,10 @@ class ScalingDecision:
     delta: int = 0
     reason: str = ""
     confidence: float = 1.0
-    metrics_snapshot: Dict[str, Any] = field(default_factory=dict)
-    triggered_conditions: List[str] = field(default_factory=list)
+    metrics_snapshot: dict[str, Any] = field(default_factory=dict)
+    triggered_conditions: list[str] = field(default_factory=list)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for serialization."""
         return {
             "action": self.action.value,
@@ -117,12 +118,12 @@ class ScalingDecisionEngine:
         self.config = config
 
         self._clock = clock
-        self._condition_state: Dict[tuple, Dict[str, Any]] = {}
+        self._condition_state: dict[tuple, dict[str, Any]] = {}
         # A longer gap represents an unobserved interval and breaks the streak.
         self._max_gap_secs = 2.0 * config.evaluation_interval_secs
 
         # Define scale-out conditions (any one triggers scale-out)
-        self.scale_out_conditions: Dict[str, Callable[[AggregatedMetrics], bool]] = {
+        self.scale_out_conditions: dict[str, Callable[[AggregatedMetrics], bool]] = {
             "token_usage_high": lambda m: m.avg_token_usage > config.scale_out_policy.token_usage_threshold,
             "queue_backlog": lambda m: (
                 m.total_queue_reqs > m.num_engines * config.scale_out_policy.queue_depth_per_engine
@@ -137,7 +138,7 @@ class ScalingDecisionEngine:
         }
 
         # Define scale-in conditions (all must be true)
-        self.scale_in_conditions: Dict[str, Callable[[AggregatedMetrics], bool]] = {
+        self.scale_in_conditions: dict[str, Callable[[AggregatedMetrics], bool]] = {
             "token_usage_low": lambda m: m.avg_token_usage < config.scale_in_policy.token_usage_threshold,
             "no_queue": lambda m: m.total_queue_reqs <= config.scale_in_policy.queue_depth_threshold,
             "throughput_stable": lambda m: (
@@ -151,7 +152,7 @@ class ScalingDecisionEngine:
         current_engines: int,
         last_scale_time: Optional[float],
         last_scale_action: Optional[ScalingAction],
-        pending_requests: List[Dict[str, Any]],
+        pending_requests: list[dict[str, Any]],
     ) -> ScalingDecision:
         """Evaluate current state and return a scaling decision.
 
@@ -294,7 +295,7 @@ class ScalingDecisionEngine:
     def _advance_direction(
         self,
         direction: str,
-        conditions: Dict[str, Callable[[AggregatedMetrics], bool]],
+        conditions: dict[str, Callable[[AggregatedMetrics], bool]],
         metrics: AggregatedMetrics,
         frame_valid: bool,
         now: float,
@@ -349,14 +350,14 @@ class ScalingDecisionEngine:
         required = self.config.scale_in_policy.condition_duration_secs
         return all(self._sustained("scale_in", name, required) for name in self.scale_in_conditions)
 
-    def condition_observation(self) -> Dict[str, Any]:
+    def condition_observation(self) -> dict[str, Any]:
         """Return a read-only snapshot of the debounce trackers."""
-        observation: Dict[str, Any] = {}
+        observation: dict[str, Any] = {}
         for direction, conditions, required in (
             ("scale_out", self.scale_out_conditions, self.config.scale_out_policy.condition_duration_secs),
             ("scale_in", self.scale_in_conditions, self.config.scale_in_policy.condition_duration_secs),
         ):
-            cond_map: Dict[str, Any] = {}
+            cond_map: dict[str, Any] = {}
             last_updated: Optional[float] = None
             for name in conditions:
                 st = self._condition_state.get((direction, name))
@@ -383,7 +384,7 @@ class ScalingDecisionEngine:
             }
         return observation
 
-    def _evaluate_scale_out_conditions(self, metrics: AggregatedMetrics) -> List[str]:
+    def _evaluate_scale_out_conditions(self, metrics: AggregatedMetrics) -> list[str]:
         """Evaluate all scale-out conditions.
 
         Args:
@@ -415,7 +416,7 @@ class ScalingDecisionEngine:
 
         return triggered
 
-    def _evaluate_scale_in_conditions(self, metrics: AggregatedMetrics) -> List[str]:
+    def _evaluate_scale_in_conditions(self, metrics: AggregatedMetrics) -> list[str]:
         """Evaluate all scale-in conditions.
 
         Args:
@@ -520,7 +521,7 @@ class ScalingDecisionEngine:
 
         return 0
 
-    def get_condition_status(self, metrics: AggregatedMetrics) -> Dict[str, Dict[str, Any]]:
+    def get_condition_status(self, metrics: AggregatedMetrics) -> dict[str, dict[str, Any]]:
         """Get the current status of all conditions for observability.
 
         Args:

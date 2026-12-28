@@ -24,8 +24,6 @@ class ReToolAgenticDataSource(DataSource):
             raise ValueError("This recipe requires synchronous complete batches without prelaunch or partial replay")
         if self.hybrid and (args.start_rollout_id or 0) != 0:
             raise ValueError("The hybrid recipe starts fresh; resident agent state is not checkpointed")
-        if getattr(args, "eval_datasets", None):
-            raise ValueError("This initial Agentic recipe supports training only; do not configure Eval datasets")
         if args.dynamic_sampling_filter_path or (
             not self.hybrid and args.over_sampling_batch_size not in (None, args.rollout_batch_size)
         ):

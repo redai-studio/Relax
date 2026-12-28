@@ -14,12 +14,7 @@ bash examples/claude_code_harbor/docker/build.sh \
   /path/to/offline-assets registry.example.com/relax:harbor-cu13-hopper
 ```
 
-将占位地址、tag 和 digest 替换为实际发布的训练镜像。`build.sh` 要求
-`image@sha256:<64位小写十六进制>` 引用，不接受单独的可变 tag，也不再锁死旧的 e528b189 底座。
-安装前会验证底座内 TransferQueue 的 `_relax_build.json`：版本与安装包相符，patch SHA256
-与当前 `docker/patch/transferqueue/9784ad0-assignment-transform.patch` 一致，且已安装源码
-与构建记录相符。缺少记录或 patch 过旧时直接失败，需重建训练镜像。
-当前 TQ 版本为 `0.1.10.dev0+relax.9784ad0.lifecycle.ack.bulkready4.replayack3`，支持稀疏 readiness 扫描、CLEAR_META 增量 shape 清理及 R3 写入 ACK 恢复。
+将占位地址、tag 和 digest 替换为实际发布的训练镜像。`build.sh` 要求 `image@sha256:<64位小写十六进制>` 引用。安装前会读取 pip 写入的 `direct_url.json`，核对 TransferQueue 的 Git 提交与 Harbor Dockerfile 中的 `--tq-commit` 是否一致。缺少记录或提交不一致时需重建训练镜像。
 
 资产目录包含 `harbor-wheelhouse-0.24.0/` 与
 `claude-code-runtime-2.1.308-srt-0.0.77.tar.gz`；文件及 SHA256 由 `assets.lock.json` 固定。
@@ -27,8 +22,7 @@ bash examples/claude_code_harbor/docker/build.sh \
 安装固定 hash 的 Muon wheel、写入 Apptainer 配置，并检查依赖和导入。
 Harbor 版本为 `0.24.0+xhs.20261020.1`，Muon 为 `0.3.0`。
 Muon wheel 需要访问配置的 Python wheel 仓库；可通过标准 HTTP(S)\_PROXY 构建参数访问。
-镜像不内置 Relax 源码或启动脚本。构建上下文仅保留 Dockerfile、安装脚本、依赖锁文件和
-SRT 补丁及用于核对底座的 TQ patch；训练源码、模型、数据、实验 tmp、日志、checkpoint 和凭证不进入镜像。
+镜像不内置 Relax 源码或启动脚本。构建上下文仅保留 Dockerfile、安装脚本、依赖锁文件和 SRT 补丁。训练源码、模型、数据、实验 tmp、日志、checkpoint 和凭证不进入镜像。
 
 ## 部署与启动
 

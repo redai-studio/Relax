@@ -56,7 +56,6 @@ def build_environment() -> dict[str, str]:
 
     site = Path(sysconfig.get_paths()["purelib"])
     nccl = site / "nvidia/nccl"
-    cublas = Path("/opt/relax/cublas13.3/nvidia/cu13/lib")
     kept = [
         p
         for p in os.environ.get("LD_PRELOAD", "").replace(":", " ").split()
@@ -65,17 +64,9 @@ def build_environment() -> dict[str, str]:
     env = {key: os.environ[key] for key in ("PYTHONPATH", "PYTHONDONTWRITEBYTECODE") if key in os.environ}
     env.update(
         {
-            "LD_PRELOAD": ":".join(
-                [
-                    str(cublas / "libcublasLt.so.13"),
-                    str(cublas / "libcublas.so.13"),
-                    str(nccl / "lib/libnccl.so.2"),
-                    *kept,
-                ]
-            ),
+            "LD_PRELOAD": ":".join([str(nccl / "lib/libnccl.so.2"), *kept]),
             "LD_LIBRARY_PATH": ":".join(
                 [
-                    str(cublas),
                     str(nccl / "lib"),
                     str(site / "nvidia/nvshmem/lib"),
                     os.environ.get("LD_LIBRARY_PATH", ""),

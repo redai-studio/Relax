@@ -1,4 +1,3 @@
-# ruff: noqa
 # Adapt from https://github.com/tile-ai/tilelang/blob/4ff81c7d40803d269569e157e847623e84553f78/examples/deepseek_v32/sparse_mla_bwd.py
 # Modified for Relax integration; see NOTICE.
 import tilelang
@@ -243,28 +242,20 @@ def _sparse_attention_bwd_kernel(
                             if bi_i < BS // split_store:
                                 acc_dkv_tail_shared[bi_i, d_i] = acc_dkv_tail[bi_i + s * (BS // split_store), d_i]
 
+                    # Only the read path needs clamped indices. Masked lanes would
+                    # otherwise contend on dKV row zero even for fully padded queries.
                     for bi_i, d_i in T.Parallel(BS // split_store, D // 4):
-                        T.atomic_addx4(
-                            dKV[
-                                by,
-                                KVIndices[by, s_i, bz // NH, i_i * BS + bi_i + s * (BS // split_store)],
-                                bz // NH,
-                                d_i * 4,
-                            ],
-                            acc_dkv_shared[bi_i, d_i * 4],
-                        )
+                        key = Indices[by, s_i, bz // NH, i_i * BS + bi_i + s * (BS // split_store)]
+                        if key != -1:
+                            T.atomic_addx4(dKV[by, key, bz // NH, d_i * 4], acc_dkv_shared[bi_i, d_i * 4])
 
                     if D_tail > 0:
                         for bi_i, d_i in T.Parallel(BS // split_store, D_tail // 4):
-                            T.atomic_addx4(
-                                dKV[
-                                    by,
-                                    KVIndices[by, s_i, bz // NH, i_i * BS + bi_i + s * (BS // split_store)],
-                                    bz // NH,
-                                    D + d_i * 4,
-                                ],
-                                acc_dkv_tail_shared[bi_i, d_i * 4],
-                            )
+                            tail_key = Indices[by, s_i, bz // NH, i_i * BS + bi_i + s * (BS // split_store)]
+                            if tail_key != -1:
+                                T.atomic_addx4(
+                                    dKV[by, tail_key, bz // NH, D + d_i * 4], acc_dkv_tail_shared[bi_i, d_i * 4]
+                                )
 
             T.copy(acc_dq, dQ_shared)
             T.copy(dQ_shared, dQ[by, s_i, bz * block_H : (bz + 1) * block_H, :D])

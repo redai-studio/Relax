@@ -6,8 +6,6 @@ This module implements a reward model using GenRM (Generative Reward Model) for
 DeepEyes multi-turn VLM tool use tasks.
 """
 
-from typing import Dict, List
-
 from relax.utils.genrm_client import get_genrm_client
 from relax.utils.logging_utils import get_logger
 from relax.utils.types import Sample
@@ -71,7 +69,7 @@ def _format_messages(
     ground_truth: str,
     predict_str: str,
     use_ice: bool = True,
-) -> List[dict]:
+) -> list[dict]:
     """Format DeepEyes prompt as OpenAI-style messages.
 
     Args:
@@ -169,7 +167,7 @@ def check_format_errors(predict_str: str) -> tuple[bool, list[str], str | None]:
 async def async_compute_score_genrm(
     args,
     sample: Sample,
-    sampling_params: Dict | None = None,
+    sampling_params: dict | None = None,
     use_ice: bool = True,
 ) -> dict:
     """Compute reward score using GenRM service for DeepEyes (async).
@@ -272,6 +270,10 @@ async def reward_func(args, sample: Sample, **kwargs) -> dict:
     Args:
         args: Argument namespace containing configuration
         sample: Sample object with metadata and response
+        **kwargs: Optional keyword overrides forwarded to ``async_compute_score_genrm``:
+            ``sampling_params`` (dict merged into default GenRM sampling parameters) and
+            ``use_ice`` (bool, defaults to True, whether to include in-context examples
+            in the judge prompt). Unrecognized keyword arguments are ignored
 
     Returns:
         Dictionary with reward score and metrics

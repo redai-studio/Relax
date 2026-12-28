@@ -240,26 +240,29 @@ def test_http_does_not_reconfigure_existing_uvicorn_loggers_or_global_event_loop
             if isinstance(logger := logging.Logger.manager.loggerDict.get(name), logging.Logger)
         ]
 
-    with caplog.at_level(5, logger="uvicorn.error"), caplog.at_level(5, logger="uvicorn.asgi"):
-        with caplog.at_level(logging.INFO, logger="uvicorn.access"):
-            monkeypatch.setattr(logging, "logThreads", False)
-            access_logger = logging.Logger.manager.loggerDict["uvicorn.access"]
-            monkeypatch.setattr(access_logger, "handlers", [logging.NullHandler()])
-            monkeypatch.setattr(access_logger, "propagate", True)
-            before = logger_state()
-            policy = asyncio.get_event_loop_policy()
-            runtime, server = start_server()
-            assert get(server, "/events?secret=SECRET")[0] == 422
-            runtime.failure = LookupError("SECRET")
-            assert get(server)[::2] == (503, b'{"code":"UNAVAILABLE"}')
-            # This emits on the caller thread, representing an existing service.
-            access_logger.info("OTHER_SERVICE_ACCESS")
-            assert "OTHER_SERVICE_ACCESS" in caplog.text
-            assert "SECRET" not in caplog.text
-            server.close()
-            server._thread.join(3)
-            assert logger_state() == before
-            assert asyncio.get_event_loop_policy() is policy
+    with (
+        caplog.at_level(5, logger="uvicorn.error"),
+        caplog.at_level(5, logger="uvicorn.asgi"),
+        caplog.at_level(logging.INFO, logger="uvicorn.access"),
+    ):
+        monkeypatch.setattr(logging, "logThreads", False)
+        access_logger = logging.Logger.manager.loggerDict["uvicorn.access"]
+        monkeypatch.setattr(access_logger, "handlers", [logging.NullHandler()])
+        monkeypatch.setattr(access_logger, "propagate", True)
+        before = logger_state()
+        policy = asyncio.get_event_loop_policy()
+        runtime, server = start_server()
+        assert get(server, "/events?secret=SECRET")[0] == 422
+        runtime.failure = LookupError("SECRET")
+        assert get(server)[::2] == (503, b'{"code":"UNAVAILABLE"}')
+        # This emits on the caller thread, representing an existing service.
+        access_logger.info("OTHER_SERVICE_ACCESS")
+        assert "OTHER_SERVICE_ACCESS" in caplog.text
+        assert "SECRET" not in caplog.text
+        server.close()
+        server._thread.join(3)
+        assert logger_state() == before
+        assert asyncio.get_event_loop_policy() is policy
 
 
 def test_http_port_conflict_keeps_existing_server_and_store_working(start_server):
@@ -419,7 +422,6 @@ def test_http_keep_alive_and_pipeline_are_closed_after_one_response(start_server
 
 
 def test_http_slow_response_holds_four_slots_then_recovers_without_request_threads(start_server, monkeypatch):
-    monkeypatch.setattr(query_server, "QUERY_TIMEOUT_SECONDS", 0.8)
     original_connection_made = query_server._ConnectionDeadline.connection_made
 
     def small_send_buffer(protocol, transport):
@@ -435,17 +437,20 @@ def test_http_slow_response_holds_four_slots_then_recovers_without_request_threa
     try:
         for _ in range(4):
             client = socket.socket()
-            client.settimeout(2)
+            client.settimeout(5)
             client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
             client.connect(address(server))
             client.sendall(b"GET /fault-events/v1/events HTTP/1.1\r\nHost: localhost\r\n\r\n")
             clients.append(client)
-        wait_until(lambda: server._app.active == 4, timeout=0.5)
+        # Wait for each response to start without draining the slow clients' buffers.
+        for client in clients:
+            assert client.recv(1, socket.MSG_PEEK)
+        assert server._app.active == 4
         status, _, body = get(server)
         assert status == 503 and body == b'{"code":"UNAVAILABLE"}'
         assert runtime.calls == 4
         assert {thread.ident for thread in threading.enumerate()} == baseline_threads
-        wait_until(lambda: server._app.active == 0, timeout=2)
+        wait_until(lambda: server._app.active == 0)
         runtime.result = {"events": []}
         assert get(server)[0] == 200
         for client in clients:

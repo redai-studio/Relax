@@ -421,7 +421,7 @@ bash scripts/entrypoint/spmd-multinode.sh scripts/training/multimodal/run-qwen3-
 - 脚本会自动从 Ray 集群中获取 `MASTER_ADDR`
 
 ```bash
-bash scripts/entrypoint/ray-job.sh scripts/training/multimodal/run-qwen35-9B-8xgpu-async.sh
+bash scripts/entrypoint/ray-job.sh scripts/training/multimodal/run-qwen35-9B-8xgpu-openr1mm-async.sh
 ```
 
 #### 两种模式对比

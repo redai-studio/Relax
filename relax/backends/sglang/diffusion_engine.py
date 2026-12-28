@@ -3,7 +3,7 @@
 
 Drives model-specific contracts behind ``POST /rollout/generate``. The legacy
 Qwen route requires Relax's pinned diffusion patch. SenseNova I2I uses the
-v0.5.21 rollout protocol, including sparse pixel trajectories. Weight updates
+ART rollout protocol, including sparse pixel trajectories. Weight updates
 use the existing tensor transport and engine-local version bookkeeping.
 ``RolloutManager`` creates this engine like the text ``SGLangEngine``.
 
@@ -24,8 +24,9 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Mapping
 from dataclasses import fields
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any
 
 from relax.distributed.ray.ray_actor import RayActor
 from relax.utils.logging_utils import get_logger
@@ -40,7 +41,7 @@ __all__ = ["SGLangNativeGenerationEngine"]
 # timeout has to outlast a full multi-step rollout batch.
 _HEALTH_TIMEOUT_S = 1800.0
 _REQUEST_TIMEOUT_S = 3600.0
-_SGLANG_DIFFUSION_PATCH_PATH = "docker/patch/sglang/v0.5.21.patch"
+_SGLANG_DIFFUSION_PATCH_PATH = "docker/patch/sglang/v1.0.0.patch"
 _REQUIRED_DIFFUSION_SAMPLING_FIELDS = frozenset(
     {
         "initial_noise_group_ids",
@@ -84,14 +85,22 @@ def _verify_diffusion_patch_contract(pipeline_config=None) -> None:
         return
 
     try:
-        import sglang.multimodal_gen.configs.pipeline_configs.qwen_image as qwen_image
-        import sglang.multimodal_gen.configs.post_training.rl_rollout as rl_rollout
         import sglang.multimodal_gen.configs.sample.sampling_params as sp_mod
         import sglang.multimodal_gen.runtime.entrypoints.utils as utils_mod
         import sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete as scheduler_mod
         import sglang.multimodal_gen.runtime.pipelines_core.stages.denoising as denoising_mod
         import sglang.multimodal_gen.runtime.pipelines_core.stages.latent_preparation as latent_mod
-        import sglang.multimodal_gen.runtime.post_training.scheduler_rl_mixin as scheduler_rl_mod
+        from sglang.multimodal_gen.configs.pipeline_configs import qwen_image
+        from sglang.multimodal_gen.configs.post_training import rl_rollout
+
+        try:
+            from sglang.multimodal_gen.runtime.post_training.flow_rollout_controller import FlowRolloutController
+        except ModuleNotFoundError as exc:
+            if exc.name != "sglang.multimodal_gen.runtime.post_training.flow_rollout_controller":
+                raise
+            from sglang.multimodal_gen.runtime.post_training.scheduler_rl_mixin import (
+                SchedulerRLMixin as FlowRolloutController,
+            )
     except ImportError as exc:
         raise RuntimeError(
             "SGLang diffusion post-training modules are not importable. "
@@ -113,10 +122,10 @@ def _verify_diffusion_patch_contract(pipeline_config=None) -> None:
     if not hasattr(latent_mod, "_driver_xt_recipe"):
         failures.append("latent preparation stage missing driver x_T support")
 
-    flow_sde_sampling = getattr(scheduler_rl_mod.SchedulerRLMixin, "flow_sde_sampling", None)
+    flow_sde_sampling = getattr(FlowRolloutController, "flow_sde_sampling", None)
     flow_consts = getattr(getattr(flow_sde_sampling, "__code__", None), "co_consts", ())
     if flow_sde_sampling is None or "dance" not in flow_consts:
-        failures.append("SchedulerRLMixin.flow_sde_sampling missing dance SDE support")
+        failures.append("flow_sde_sampling missing dance SDE support")
 
     set_timesteps = getattr(scheduler_mod.FlowMatchEulerDiscreteScheduler, "set_timesteps", None)
     try:
@@ -144,7 +153,7 @@ def _verify_diffusion_patch_contract(pipeline_config=None) -> None:
         )
 
 
-def _launch_diffusion_server(server_args_dict: Dict[str, Any], cuda_visible_devices: Optional[str]) -> None:
+def _launch_diffusion_server(server_args_dict: dict[str, Any], cuda_visible_devices: str | None) -> None:
     """``multiprocessing.Process`` target: run SGLang's own diffusion
     ``launch_server`` in a framework-managed child.
 
@@ -238,7 +247,7 @@ def _sglang_deserializer() -> Any:
             from sglang.multimodal_gen.runtime.entrypoints.post_training.utils import _maybe_deserialize
 
             _SGLANG_DESERIALIZER = _maybe_deserialize
-        except Exception as exc:  # noqa: BLE001 - import machinery, not a decode failure
+        except Exception as exc:  # import machinery, not a decode failure
             logger.info(f"SGLang tensor decoder unavailable ({exc}); using the local base64 decoder.")
             _SGLANG_DESERIALIZER = None
         _SGLANG_DESERIALIZER_RESOLVED = True
@@ -298,14 +307,17 @@ class SGLangNativeGenerationEngine(RayActor):
     """Ray actor driving SGLang's diffusion rollout + weight-update HTTP
     API."""
 
+    # SGLang binds its offline ZMQ broker at the HTTP port plus one.
+    server_port_count = 2
+
     def __init__(
         self,
         args,
         rank,
         worker_type: str = "regular",
-        base_gpu_id: Optional[int] = None,
-        sglang_overrides: Optional[dict] = None,
-        num_gpus_per_engine: Optional[int] = None,
+        base_gpu_id: int | None = None,
+        sglang_overrides: dict | None = None,
+        num_gpus_per_engine: int | None = None,
         register_sigterm_handler: bool = False,
     ) -> None:
         # Signature mirrors SGLangEngine so RolloutManager builds both the same way.
@@ -315,26 +327,25 @@ class SGLangNativeGenerationEngine(RayActor):
         self.base_gpu_id = base_gpu_id
         self.sglang_overrides = sglang_overrides or {}
         self.num_gpus_per_engine = num_gpus_per_engine
-        self._url: Optional[str] = None
-        self.process: Optional[Any] = None  # multiprocessing.Process running launch_server
+        self._url: str | None = None
+        self.process: Any | None = None  # multiprocessing.Process running launch_server
         self._active_version = 0
         self._active_weight_manifest_sha256 = ""
         self._weight_updating = False
 
     # -- lifecycle ------------------------------------------------------------
 
-    def init(self, host: Optional[str] = None, port: Optional[int] = None, **engine_args) -> Dict[str, Any]:
-        """Launch the diffusion HTTP server; wait until healthy.
+    def init(self, host: str | None = None, port: int | None = None, **engine_args) -> dict[str, Any]:
+        """Launch the actor-local diffusion server and wait until healthy.
 
-        ``engine_args`` absorbs the rest of ``RolloutManager``'s uniform init
-        payload (router/DCS registration flags, ``nccl_port``, ...); only
-        ``nccl_port`` is consumed, by ``_compute_server_args``.
+        The manager supplies the node address for placement. Remote callers use
+        this Ray actor, which owns the HTTP client and server.
         """
-        self._url = self._launch_server(host, port, engine_args)
+        self._url = self._launch_server(port, engine_args)
         self._wait_healthy(timeout=_HEALTH_TIMEOUT_S)
         return {"rank": self.rank, "url": self._url, "active_version": self._active_version}
 
-    def get_base_gpu_id(self) -> Optional[int]:
+    def get_base_gpu_id(self) -> int | None:
         """Physical GPU this engine is pinned to (``CUDA_VISIBLE_DEVICES``
         base).
 
@@ -347,7 +358,7 @@ class SGLangNativeGenerationEngine(RayActor):
         """
         return None if self.base_gpu_id is None else int(self.base_gpu_id)
 
-    def _launch_server(self, host: Optional[str], port: Optional[int], engine_args: Mapping[str, Any]) -> str:
+    def _launch_server(self, port: int | None, engine_args: Mapping[str, Any]) -> str:
         """Launch SGLang's diffusion ``launch_server`` in a managed mp.Process.
 
         Mirrors the text ``SGLangEngine._init_normal`` →
@@ -360,9 +371,11 @@ class SGLangNativeGenerationEngine(RayActor):
         """
         import multiprocessing as mp
 
-        host = host or "127.0.0.1"
+        # SGLang derives the scheduler endpoint from the HTTP host. Its client
+        # only materializes the scheduler's CUDA IPC references on loopback.
+        host = "127.0.0.1"
         if port is None:
-            _ip, port = self._get_current_node_ip_and_free_port(start_port=21000)
+            _ip, port = self._get_current_node_ip_and_free_port(start_port=21000, consecutive=self.server_port_count)
         num_gpus = int(self.num_gpus_per_engine or self.args.rollout_num_gpus_per_engine)
 
         server_args_dict = self._compute_server_args(host, int(port), num_gpus, engine_args)
@@ -388,7 +401,7 @@ class SGLangNativeGenerationEngine(RayActor):
                 f"diffusion engine[{self.rank}] cannot pin CUDA_VISIBLE_DEVICES: args.num_gpus_per_node is "
                 f"{self.args.num_gpus_per_node!r}. Set --num-gpus-per-node to this node's GPU count."
             )
-        cuda_visible_devices: Optional[str] = self._cuda_visible_devices(self.base_gpu_id, num_gpus, total_gpus)
+        cuda_visible_devices: str | None = self._cuda_visible_devices(self.base_gpu_id, num_gpus, total_gpus)
 
         logger.info(
             f"SGLangNativeGenerationEngine[{self.rank}] launching diffusion server "
@@ -407,7 +420,7 @@ class SGLangNativeGenerationEngine(RayActor):
         return f"http://{host}:{port}"
 
     @staticmethod
-    def _cuda_visible_devices(base_gpu_id: Optional[int], num_gpus: int, total_gpus: int) -> Optional[str]:
+    def _cuda_visible_devices(base_gpu_id: int | None, num_gpus: int, total_gpus: int) -> str | None:
         """Reordered CUDA_VISIBLE_DEVICES: this engine's physical GPU block
         first, then every other GPU — so ALL GPUs stay visible.
 
@@ -434,7 +447,7 @@ class SGLangNativeGenerationEngine(RayActor):
 
     def _compute_server_args(
         self, host: str, port: int, num_gpus: int, engine_args: Mapping[str, Any]
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Build the diffusion ``ServerArgs`` kwargs (mirrors
         ``_compute_server_args``).
 
@@ -445,7 +458,7 @@ class SGLangNativeGenerationEngine(RayActor):
         (tp/dp/sp/ulysses); raw overrides can be passed via
         ``sglang_overrides``.
         """
-        kwargs: Dict[str, Any] = {
+        kwargs: dict[str, Any] = {
             "model_path": os.path.normpath(self._resolve_model_path()),
             "trust_remote_code": True,
             "host": host,
@@ -502,18 +515,21 @@ class SGLangNativeGenerationEngine(RayActor):
             # same suffixes PEFT used train-side; shortening "attn.to_out.0" to
             # a leaf would lose that target entirely.
             if lora_targets:
-                kwargs["lora_target_modules"] = sorted({str(t) for t in lora_targets})
+                targets = {str(t) for t in lora_targets}
+                # Qwen-Image v1 packs the three text projections. Keep the
+                # split names too for backends that expose separate linears.
+                if {"attn.add_q_proj", "attn.add_k_proj", "attn.add_v_proj"} <= targets:
+                    targets.add("attn.to_added_qkv")
+                kwargs["lora_target_modules"] = sorted(targets)
         # Per-engine raw ServerArgs overrides (dict) — mirrors SGLangEngine's
-        # sglang_overrides so future flags need no code change here. model_path is
-        # resolved above; skip it and any None-valued override so they cannot clobber
-        # a real value.
+        # sglang_overrides. Keep the resolved model and actor-local host.
         for key, value in (self.sglang_overrides or {}).items():
-            if key == "model_path" or value is None:
+            if key in {"model_path", "host"} or value is None:
                 continue
             kwargs[key] = value
         return kwargs
 
-    def _resolve_lora_target_modules(self) -> List[str]:
+    def _resolve_lora_target_modules(self) -> list[str]:
         explicit = self.args.lora_target_modules
         if explicit:
             return [str(t) for t in explicit]
@@ -527,7 +543,7 @@ class SGLangNativeGenerationEngine(RayActor):
 
             adapter_cls = load_function(adapter_path)
             adapter = adapter_cls()
-        except Exception as exc:  # noqa: BLE001 - best-effort server memory hint
+        except Exception as exc:  # best-effort server memory hint
             logger.warning(f"Could not resolve LoRA target modules from adapter {adapter_path!r}: {exc}")
             return []
 
@@ -558,7 +574,7 @@ class SGLangNativeGenerationEngine(RayActor):
         import requests
 
         deadline = time.time() + timeout
-        last_err: Optional[Exception] = None
+        last_err: Exception | None = None
         while time.time() < deadline:
             if self.process is not None and not self.process.is_alive():
                 raise RuntimeError(f"diffusion server exited early (exitcode {self.process.exitcode}).")
@@ -574,7 +590,7 @@ class SGLangNativeGenerationEngine(RayActor):
 
     # -- generation -----------------------------------------------------------
 
-    def generate_batch(self, requests: List[Dict[str, Any]], *, max_batch_size: int = 1) -> List[Dict[str, Any]]:
+    def generate_batch(self, requests: list[dict[str, Any]], *, max_batch_size: int = 1) -> list[dict[str, Any]]:
         """POST each RolloutRequest to /rollout/generate; return mapped
         trajectories.
 
@@ -620,7 +636,7 @@ class SGLangNativeGenerationEngine(RayActor):
             index += len(group)
         return outputs
 
-    def generate_art_batch_transport(self, requests: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def generate_art_batch_transport(self, requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Return ART training trajectories as lossless Ray tensor buffers."""
         from relax.utils.art_tensor_transport import pack
 
@@ -634,7 +650,7 @@ class SGLangNativeGenerationEngine(RayActor):
                 raise ValueError("ART tensor transport requires full ODE training trajectories")
         return pack(self.generate_batch(requests))
 
-    def _map_responses(self, resp: Any, request: Mapping[str, Any]) -> Dict[str, Any]:
+    def _map_responses(self, resp: Any, request: Mapping[str, Any]) -> dict[str, Any]:
         """Map the single RolloutResponse in a server reply to an adapter
         sidecar dict.
 
@@ -656,7 +672,7 @@ class SGLangNativeGenerationEngine(RayActor):
             )
         return self._map_response(entries[0], request)
 
-    def _map_response(self, resp: Mapping[str, Any], request: Mapping[str, Any]) -> Dict[str, Any]:
+    def _map_response(self, resp: Mapping[str, Any], request: Mapping[str, Any]) -> dict[str, Any]:
         """Map one (base64-decoded) RolloutResponse to the adapter sidecar
         dict."""
         resp = _deserialize(dict(resp))
@@ -677,7 +693,7 @@ class SGLangNativeGenerationEngine(RayActor):
             if "log_probs" not in rollout_log_probs:
                 raise ValueError("rollout_log_probs mapping is missing required 'log_probs'.")
             rollout_log_probs = rollout_log_probs["log_probs"]
-        out: Dict[str, Any] = {
+        out: dict[str, Any] = {
             "request_id": resp.get("request_id"),
             "seed": resp.get("seed"),
             "policy_version": self._active_version,
@@ -719,13 +735,13 @@ class SGLangNativeGenerationEngine(RayActor):
 
     # -- weight update --------------------------------------------------------
     #
-    # Colocate hot path: CUDA IPC transport from the legacy Relax patch or
-    # upstream v0.5.21. Module selection is supplied by the model adapter.
+    # Colocated engines receive tensors over CUDA IPC. The model adapter
+    # selects the target modules.
     # The text/Megatron NCCL-broadcast path has no diffusion caller here.
 
     def update_weights_from_tensor(
-        self, serialized_named_tensors: Any, flush_cache: bool = False, target_modules: Optional[List[str]] = None
-    ) -> Dict[str, Any]:
+        self, serialized_named_tensors: Any, flush_cache: bool = False, target_modules: list[str] | None = None
+    ) -> dict[str, Any]:
         """Receive a bucket of full tensors via CUDA IPC (colocated engine).
 
         ``target_modules`` MUST be set to the trainable module (e.g.
@@ -734,23 +750,23 @@ class SGLangNativeGenerationEngine(RayActor):
         module-local names (``transformer_blocks.0.…``) which match no prefix, so
         every tensor is silently dropped and the weight update is a no-op.
         """
-        body: Dict[str, Any] = {"serialized_named_tensors": serialized_named_tensors, "flush_cache": flush_cache}
+        body: dict[str, Any] = {"serialized_named_tensors": serialized_named_tensors, "flush_cache": flush_cache}
         if target_modules is not None:
             body["target_modules"] = target_modules
         return self._post("/update_weights_from_tensor", body)
 
     def set_lora_from_tensors(
         self,
-        named_tensors: Dict[str, Any],
+        named_tensors: dict[str, Any],
         *,
         lora_name: str = "default",
         target: str = "transformer",
         strength: float = 1.0,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Install a freshly-trained LoRA adapter from in-memory tensors.
 
         Requires the combined SGLang patch at
-        ``docker/patch/sglang/v0.5.21.patch``. Stock SGLang's
+        ``docker/patch/sglang/v1.0.0.patch``. Stock SGLang's
         ``/v1/set_lora`` only reads a *file path*, and it short-circuits when the
         path is unchanged (``loaded_adapter_paths[nickname] != path``), so
         rewriting the same directory every step is a complete no-op after step 1.
@@ -780,10 +796,10 @@ class SGLangNativeGenerationEngine(RayActor):
             raise RuntimeError(f"set_lora_from_tensor failed: {result.get('message')}")
         return result
 
-    def get_weights_checksum(self, module_names: Optional[List[str]] = None) -> Dict[str, Any]:
+    def get_weights_checksum(self, module_names: list[str] | None = None) -> dict[str, Any]:
         return self._post("/get_weights_checksum", {"module_names": module_names})
 
-    def commit_weight_version(self, version: int, weight_manifest_sha256: str) -> Dict[str, Any]:
+    def commit_weight_version(self, version: int, weight_manifest_sha256: str) -> dict[str, Any]:
         """Record the active policy version after a successful weight
         update."""
         digest = str(weight_manifest_sha256)
@@ -805,7 +821,7 @@ class SGLangNativeGenerationEngine(RayActor):
 
     # -- memory + health ------------------------------------------------------
 
-    def release_memory_occupation(self, tags=None) -> Dict[str, Any]:
+    def release_memory_occupation(self, tags=None) -> dict[str, Any]:
         """Offload the diffusion pipeline to CPU so the colocated actor can
         train.
 
@@ -818,7 +834,7 @@ class SGLangNativeGenerationEngine(RayActor):
         self._raise_on_failure("release_memory_occupation", result)
         return result
 
-    def resume_memory_occupation(self, tags=None) -> Dict[str, Any]:
+    def resume_memory_occupation(self, tags=None) -> dict[str, Any]:
         """Reload the pipeline to GPU.
 
         ``tags==[WEIGHTS]`` reloads only the DiT (used before the CUDA-IPC
@@ -873,31 +889,31 @@ class SGLangNativeGenerationEngine(RayActor):
     # ones fail loudly with an actionable message. `--autoscaler-config` is
     # additionally rejected at preflight (see fsdp/arguments.py).
 
-    def get_url(self) -> Optional[str]:
+    def get_url(self) -> str | None:
         return self._url
 
     def get_rank(self) -> int:
         return self.rank
 
-    def get_pid_and_node_id(self) -> Dict[str, Any]:
+    def get_pid_and_node_id(self) -> dict[str, Any]:
         import os
 
         import ray
 
         return {"pid": os.getpid(), "node_id": ray.get_runtime_context().get_node_id()}
 
-    def flush_cache(self) -> Dict[str, Any]:
+    def flush_cache(self) -> dict[str, Any]:
         """No-op: the diffusion server has no prefix/KV cache to flush."""
         return {"success": True, "message": "no cache on the diffusion server"}
 
-    def pause_generation(self) -> Dict[str, Any]:
+    def pause_generation(self) -> dict[str, Any]:
         """No-op: generation is driven request-by-request, never streamed."""
         return {"success": True}
 
-    def continue_generation(self) -> Dict[str, Any]:
+    def continue_generation(self) -> dict[str, Any]:
         return {"success": True}
 
-    def set_weight_updating(self, updating: bool) -> Dict[str, Any]:
+    def set_weight_updating(self, updating: bool) -> dict[str, Any]:
         """Record the weight-update flag.
 
         The colocate weight transaction already serializes against generation

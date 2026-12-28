@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import TYPE_CHECKING, Any
 
@@ -238,4 +239,11 @@ def get_openr1mm_kimi_k3_reward(response: str, label: str) -> float:
 
 def reward_func(args: Any, sample: Sample, **kwargs: Any) -> float:
     """Apply the recipe's strict scorer through the custom reward contract."""
+    if (sample.metadata or {}).get("eval_benchmark") in ("mathvista_testmini", "mmmu_validation"):
+        from relax.engine.rewards.openr1mm import get_openr1mm_benchmark_accuracy
+
+        answer = _final_answer(sample.response)
+        if answer is None:
+            return 0.0
+        return get_openr1mm_benchmark_accuracy(answer, json.loads(sample.label))
     return get_openr1mm_kimi_k3_reward(sample.response, sample.label)

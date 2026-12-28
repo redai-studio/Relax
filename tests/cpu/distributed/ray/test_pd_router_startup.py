@@ -266,6 +266,21 @@ def test_startup_publishes_ready_router_or_rolls_back_owned_resources(monkeypatc
         publish.assert_called_once_with("ready-router", 3000)
 
 
+def test_static_pd_rejects_group_only_attention_dp(monkeypatch, rollout_module):
+    args = _router_args(sglang_hf_checkpoint=None)
+    model = rollout_module.ModelConfig(
+        name="actor",
+        engine_groups=[
+            rollout_module.EngineGroupConfig("prefill", 2),
+            rollout_module.EngineGroupConfig("decode", 4, overrides={"attn_dp_size": 2}),
+        ],
+    )
+    monkeypatch.setattr(rollout_module, "_resolve_sglang_config", lambda _: rollout_module.SglangConfig([model]))
+    with pytest.raises(ValueError, match="DP-aware worker identities"):
+        rollout_module._start_rollout_servers_impl(args, None, [])
+    assert not getattr(args, "router_dp_aware", False)
+
+
 @pytest.mark.parametrize("defer_router", [False, True])
 def test_start_rollout_servers_initializes_models_before_publishing_router(monkeypatch, rollout_module, defer_router):
     args = _router_args(use_agentic_rollout=True, sglang_hf_checkpoint=None)
@@ -280,6 +295,8 @@ def test_start_rollout_servers_initializes_models_before_publishing_router(monke
         )
         for name in ("actor", "other")
     ]
+    if not defer_router:
+        models[0].engine_groups[1].overrides["attn_dp_size"] = 2
     monkeypatch.setattr(rollout_module, "_resolve_sglang_config", lambda _: rollout_module.SglangConfig(models))
     events = []
 
@@ -295,6 +312,7 @@ def test_start_rollout_servers_initializes_models_before_publishing_router(monke
 
     def start_router(args, *, force_new, **kwargs):
         name = "other" if force_new else "actor"
+        assert bool(getattr(args, "router_dp_aware", False)) == (not defer_router and name == "actor")
         events.append(f"router-{name}")
         return f"router-{name}", 3001 if force_new else 3000
 

@@ -6,16 +6,21 @@
 from __future__ import annotations
 
 import copy
-from argparse import Namespace
-from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from megatron.bridge.models.gpt_provider import GPTModelProvider
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
-from megatron.core.models.gpt.gpt_model import GPTModel
-from megatron.core.transformer import ModuleSpec
 
 from .attention import MiMoV2SelfAttention, MiMoV2TEDotProductAttention
+
+
+if TYPE_CHECKING:
+    from argparse import Namespace
+    from collections.abc import Callable
+
+    from megatron.core.models.gpt.gpt_model import GPTModel
+    from megatron.core.transformer import ModuleSpec
 
 
 def mimo_v2_layer_spec(config, vp_stage: int | None = None) -> ModuleSpec:
@@ -53,8 +58,8 @@ class MiMoV2ModelProvider(GPTModelProvider):
     def configure_runtime(self, args: Namespace) -> None:
         self.enable_image_inputs = "image" in (getattr(args, "multimodal_keys", None) or {})
         if self.context_parallel_size > 1:
-            if (self.tensor_model_parallel_size, self.context_parallel_size) not in ((2, 2), (2, 4), (8, 4)):
-                raise ValueError("MiMo context parallelism requires TP=2 with CP=2 or CP=4, or TP=8 with CP=4.")
+            if (self.tensor_model_parallel_size, self.context_parallel_size) not in ((2, 2), (2, 4), (2, 8), (8, 4)):
+                raise ValueError("MiMo context parallelism requires TP=2 with CP=2, CP=4 or CP=8, or TP=8 with CP=4.")
             if (
                 args.qkv_format != "thd"
                 or args.allgather_cp

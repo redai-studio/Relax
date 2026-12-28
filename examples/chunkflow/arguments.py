@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from argparse import ArgumentParser, Namespace
+from typing import TYPE_CHECKING
+
+
+if TYPE_CHECKING:
+    from argparse import ArgumentParser, Namespace
 
 
 def add_arguments(parser: ArgumentParser) -> ArgumentParser:
@@ -69,7 +73,7 @@ def validate_args(args: Namespace) -> None:
         raise ValueError(
             "--use-chunkflow requires --num-distributed-optimizer-instances 1 for gradient synchronization"
         )
-    if not getattr(args, "calculate_per_token_loss", False):
+    if not args.calculate_per_token_loss:
         raise ValueError(
             "--use-chunkflow requires --calculate-per-token-loss: sample-mean loss would treat "
             "each chunk as a separate sample and change the training objective."

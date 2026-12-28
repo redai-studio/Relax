@@ -8,9 +8,8 @@ from __future__ import annotations
 import pickle
 from argparse import Namespace
 from copy import deepcopy
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -29,6 +28,10 @@ from relax.models.deepseekv41.configuration import (  # noqa: E402
 from relax.models.deepseekv41.execution_config import validate_execution_config  # noqa: E402
 from relax.models.deepseekv41.provider import DeepSeekV41ModelProvider  # noqa: E402
 from relax.utils.misc import resolve_is_vl_model  # noqa: E402
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 @pytest.fixture
@@ -279,7 +282,7 @@ def test_provider_rejects_expert_parallel_overlap_at_pp1(checkpoint_config: dict
     provider.pipeline_model_parallel_size = 1
     provider.expert_model_parallel_size = 2
     with pytest.raises(ValueError, match="overlap_moe_expert_parallel_comm"):
-        provider.configure_runtime(Namespace(overlap_moe_expert_parallel_comm=True))
+        provider.configure_runtime(Namespace(overlap_moe_expert_parallel_comm=True, mtp_num_layers=None))
 
 
 def test_provider_finalizes_relax_thd_cp_without_core_packing_scheduler() -> None:

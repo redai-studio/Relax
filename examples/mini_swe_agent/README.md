@@ -182,10 +182,7 @@ Both layouts share eight GPUs with the trainer and use the existing Ray driver
 and Mini SWE training settings from `run_mini_swe_agent_pd.sh`; the selected
 YAML determines the actual topology. No storage directory is required.
 
-The supplied YAML targets Qwen3.5-35B-A3B with Unified Full KV and Mamba state
-and the repository's patched SGLang v0.5.17. The default recipes use single-node
-DP1; an additional 1P1D recipe uses attention DP2 × TP2 and EP4. Complete the venv,
-data, and SIF setup above, then set the paths for this run:
+The supplied YAML targets Qwen3.5-35B-A3B with Unified Full KV and Mamba state on Relax's patched SGLang v1.0.0. The default recipes use single-node DP1. The 1P1D recipe uses attention DP2 × TP2 and EP4. Complete the venv, data, and SIF setup above, then set the paths for this run.
 
 ```bash
 cd /path/to/Relax
@@ -219,11 +216,7 @@ HICACHE_DEPLOYMENT=pd NUM_ROLLOUT=3 ROLLOUT_BATCH_SIZE=1 RAY_NO_WAIT=1 \
   examples/mini_swe_agent/run_mini_swe_agent_hicache.sh
 ```
 
-For one prefill and one decode engine, each using attention DP2 × TP2 and EP4,
-first build and expose the [paired router patch](../../docker/patch/sglang-router/README.md).
-The pinned R3 router wheel alone does not implement this PD DP-aware dispatch
-correctly. Keep the router overlay on `PYTHONPATH` for the driver and Ray actors,
-then submit with fresh run and output paths:
+For one prefill and one decode engine, use the [DP-aware router](../../docker/patch/sglang-router/README.md) included in both Relax CUDA images. If you supply your own environment, install the patched router on the driver and Ray workers. Submit with fresh run and output paths.
 
 ```bash
 HICACHE_DEPLOYMENT=pd NUM_ROLLOUT=3 ROLLOUT_BATCH_SIZE=1 RAY_NO_WAIT=1 \
@@ -231,18 +224,10 @@ HICACHE_DEPLOYMENT=pd NUM_ROLLOUT=3 ROLLOUT_BATCH_SIZE=1 RAY_NO_WAIT=1 \
   examples/mini_swe_agent/run_mini_swe_agent_hicache.sh \
   --sglang-config examples/mini_swe_agent/pd-hicache-cpu-1p1d-dp2-tp2-ep4.yaml \
   --rollout-num-gpus-per-engine 4 \
-  --sglang-dp-size 2 --sglang-ep-size 4 --sglang-enable-dp-attention \
   --sglang-router-decode-policy consistent_hashing
 ```
 
-Each physical engine occupies four GPUs. SGLang reports `tp_size=4`, which
-becomes attention TP2 with DP2; expert parallelism spans all four ranks. Global
-DP options also enable the DP-aware router. The recipe uses consistent hashing
-on each side; Relax sends the same routing key for all turns in a session.
-Prefill and decode select their ranks independently, and the decode request must
-carry the selected prefill rank for KV transfer. Each attention-DP rank owns a
-separate CPU cache. Check the actual P/D rank on completed requests, rather than
-inferring cache ownership from the router's virtual worker index.
+Each engine occupies four GPUs. The YAML sets attention DP2 and EP4 on both groups, so SGLang splits TP4 into two attention groups of TP2. Relax enables DP-aware routing from these group settings. Keep the decode policy set to `consistent_hashing` because managed static startup with `power_of_two` does not support DP-aware workers. Relax sends the same routing key for all turns in a session. Prefill and decode select their ranks independently, and the decode request must carry the selected prefill rank for KV transfer. Each attention-DP rank owns a separate CPU cache. Check the actual prefill and decode ranks on completed requests to verify cache ownership.
 
 The Ray driver owns the agent server until training ends, including asynchronous
 submission. Each command runs three training iterations, each with one task

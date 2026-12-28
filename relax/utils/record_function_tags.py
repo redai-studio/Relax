@@ -220,6 +220,8 @@ def _wrap_pipeline_steps(schedules: Any, pp_rank: int) -> None:
         with torch.profiler.record_function(f"[RCD]mb{mb}bwd|PP{pp_rank}"):
             return original_backward(*args, **kwargs)
 
+    forward._relax_rcd_microbatch_range = True
+    backward._relax_rcd_microbatch_range = True
     schedules.forward_step, schedules.backward_step = forward, backward
     schedules._relax_rcd_installed = True
 

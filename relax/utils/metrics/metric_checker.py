@@ -9,7 +9,7 @@ logger = get_logger(__name__)
 class MetricChecker:
     @staticmethod
     def maybe_create(args):
-        if args.ci_test and (args.ci_metric_checker_key is not None):
+        if args.ci_test and getattr(args, "ci_metric_checker_key", None) is not None:
             return MetricChecker(args)
         return None
 

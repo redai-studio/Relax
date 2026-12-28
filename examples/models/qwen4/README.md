@@ -1,10 +1,10 @@
-# Qwen4 DAPO Math RL
+# Qwen4 RL
 
-基于 GitHub `redai-studio/Relax` 的文本 RL recipe，先在 16 卡上验收，再做效果对照。参考 [Miles #5141](https://github.com/radixark/miles/pull/5141)，固定参考 head `f17b4cfec4f9a33e3dd4f8a362a8cefb71e815c9`。本目录不包含 SFT 或多模态效果验收。
+基于 GitHub `redai-studio/Relax` 的 DAPO Math 文本 RL recipe，先在 16 卡上验收，再做效果对照。参考 [Miles #5141](https://github.com/radixark/miles/pull/5141)，固定参考 head `f17b4cfec4f9a33e3dd4f8a362a8cefb71e815c9`。多模态 FP8 训练见 [OpenR1MM FP8](#openr1mm-fp8)。
 
 当前脚本直接加载官方 `qwen4_moe` checkpoint，训练与 rollout 均使用 **BF16 KV**。它不等价于 Miles 默认的 FP4 KV 训练，不能把 smoke 成功报告为已经复现其 95 步效果。原生接入沿用 [Relax #894](https://github.com/redai-studio/Relax/pull/894) 的模型注册和 tokenizer 适配思路，保留本实验的 BF16 数值路径。
 
-Megatron 原生模型注册复用 main 中的 `relax/models/qwen4/bridge.py`（[#892](https://github.com/redai-studio/Relax/pull/892)），本 recipe 不再增加 Megatron 注册补丁。Rollout 仍需要镜像包含本 PR 的 SGLang `v0.5.21.patch` 适配；只更新 Relax Python 代码不足以让旧版 SGLang 识别原生模型。CUDA 12 / CUDA 13 使用同一适配，无需修改源 checkpoint 的 `config.json`。
+Megatron 原生模型注册复用 main 中的 `relax/models/qwen4/bridge.py`（[#892](https://github.com/redai-studio/Relax/pull/892)），本 recipe 不再增加 Megatron 注册补丁。Rollout 仍需要镜像包含本 PR 的 SGLang `v1.0.0.patch` 适配；只更新 Relax Python 代码不足以让旧版 SGLang 识别原生模型。CUDA 12 / CUDA 13 使用同一适配，无需修改源 checkpoint 的 `config.json`。
 
 ## 配置与对照
 
@@ -90,7 +90,7 @@ Miles 正式 FP4 + R3 实验报告 reward 从约 0.48 升至 0.7–0.8（5 步�
 - FLOPs 注册两个原生模型名称，复用按实际尺寸读取 GDN / QSA / MoE / HC / PLE 的公式。BF16 / FP8 导出与 FP8 导入精度保护均识别新名称；这不表示本 recipe 启用了 FP8，也不表示 FLOPs 估算可替代 profiler 或支持 LoRA 的所有冻结策略。
 - SGLang 的 Qwen4 tokenizer / processor 保留原生 token IDs，避免显示文本往返编码丢失信息。多模态 processor 路径的代码接入不等于多模态 RL 已完成实机验收。
 - Miles 的 FP4 KV 要同时接入训练侧 STE 往返量化与 rollout 侧对应实现，并验证 qk-norm / RoPE 后的位置、scale、rounding、重算和梯度。只开启单侧或只改 `kv_cache_dtype` 都不等价。当前镜像没有被证明具备这套联合实现。
-- 冻结 PLE 不等于免同步。现有共卡 Bridge 会在 PP ranks 上临时物化约 19.1 GiB 的 TP 本地表，再逐分片导出；先测发布峰值。跳过后续冻结表同步需要额外覆盖首次导入、engine 重建和恢复，不能全局过滤所有 `requires_grad=False` 参数。
+- 冻结 PLE 不等于免同步。现有共卡 Bridge 会在 PP ranks 上临时物化约 19.1 GiB 的 TP 本地表，再逐分片导出；先测发布峰值。本条针对未开启省传与预加载的 DAPO Math 文本脚本；共卡下跳过冻结 PLE 同步及通过 `--sglang-qwen4-preload-ple` 跳过首轮同步的完整用法，见 [权重同步参数过滤](../../../docs/zh/guide/weight-sync-filter.md) 与下文「OpenR1MM FP8」一节。
 - CPU / streamed PLE、FSDP、MM replay 和多模态 OpenR1MM 不在本次文本 recipe 的实机验收范围。现有 MM replay 的 Qwen4-Exp 校验还固定 H2560，不能直接套到 H2048。新模型名没有据此放开该校验。
 
 本轮复用 main 的 Megatron 模型注册，并修改现有 SGLang 依赖补丁，不升级依赖版本，不修改 Controller、Service、Launcher 或参数解析。原始 parquet 数据路径已完成 CUDA 13 下的 16 卡、5 次更新和 640 条回答验证；loss、梯度与 mismatch 指标均为有限值。这不能证明与旧清洗数据 recipe 的效果等价或性能提升，也不代表复现 Miles 的 FP4 KV 结果。
@@ -104,3 +104,17 @@ QWEN4_TEST_MODEL_DIR=/path/to/Qwen4-35B-A3B pytest -q \
 ```
 
 这需要包含本 PR 补丁的 Megatron / SGLang 环境。未指定本地模型目录时，依赖真实 tokenizer / processor 文件的用例会明确跳过。
+
+## OpenR1MM FP8
+
+在已有的 2 × 8 H800 Ray 集群 head 上提交。`MODEL_DIR` 指向原始 BF16 HF 目录，需包含 `model.safetensors.index.json` 和 PLE 分片。`PROMPT_SET` 直接指向含 `prompt`、`image` 和 `label` 的 OpenR1MM parquet 文件。
+
+```bash
+export MODEL_DIR=/path/to/Qwen4-35B-A3B
+export PROMPT_SET=/path/to/openr1mm.parquet
+bash examples/models/qwen4/scripts/run-qwen4-35B-A3B-openr1mm-fp8-16xh800.sh
+```
+
+默认跑 2 步 GRPO，每步 128 题 × 8 条，global batch 1024，context 32768。训练使用 TP2 / PP2 / CP4 / EP8 / ETP1，rollout 使用 TP2 / EP2，开启 R3，保留 BF16 KV，关闭 MTP。只有路由专家使用 blockwise FP8，权重同步时在线量化。
+
+使用包含最新 `docker/patch/sglang/v1.0.0.patch` 的镜像。`--sglang-qwen4-preload-ple` 让 Rollout 在 dummy 初始化时从 HF 预加载冻结的 PLE 大表。默认 `VERIFY_REFIT=1`，前两次同步后抽查每层一个本地专家的权重和 scale。设为 `VERIFY_REFIT=0` 时不加载外部模型包，仍预加载 PLE。跑 3 步时设置 `NUM_ROLLOUT=3`。

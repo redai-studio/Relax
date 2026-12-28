@@ -74,9 +74,8 @@ def _classify_blocks(
                     mask=valid_queries,
                     other=0,
                 )
-                bit_offsets = (batch * sequence_length + query_indices[:, None]) * bytes_per_row + group_ids[
-                    None, :
-                ] // 8
+                row_offsets = (batch * sequence_length + query_indices[:, None]).to(tl.int64)
+                bit_offsets = row_offsets * bytes_per_row + (group_ids[None, :] // 8).to(tl.int64)
                 bit_bytes = tl.load(
                     selected_bits + bit_offsets,
                     mask=valid_queries[:, None] & valid_groups[None, :],

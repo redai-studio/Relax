@@ -264,6 +264,7 @@ def test_shared_teacher_starts_one_pool_for_three_routes(monkeypatch, tmp_path, 
         opd_teacher_delta_dir=str(tmp_path),
         opd_teacher_routes=json.dumps(routes),
         teacher_num_gpus_per_engine=4,
+        sglang_attn_dp_size=8,
         offload_rollout=True,
     )
     if fail_start:
@@ -278,6 +279,8 @@ def test_shared_teacher_starts_one_pool_for_three_routes(monkeypatch, tmp_path, 
     engine_args, replicas, tp = spawn.call_args.args
     assert (engine_args.teacher_hf_checkpoint, replicas, tp) == (routes["eval"], 2, 4)
     settings = opd_utils.build_teacher_overrides(engine_args, colocate_sync=True)
+    teacher = opd_utils.build_teacher_engine_args(engine_args, settings)
+    assert teacher.sglang_attn_dp_size == 1 and args.sglang_attn_dp_size == 8
     assert (settings["dtype"], settings["custom_weight_loader"]) == ("bfloat16", [LOADER])
     shared.assert_called_once_with(
         args, physical, urls, initial_teacher="eval", teacher_to_adts_id=route_ids, tp_size=4

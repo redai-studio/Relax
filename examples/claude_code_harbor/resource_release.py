@@ -10,7 +10,11 @@ import secrets
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Iterator
+from typing import TYPE_CHECKING
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 class ResourceReleaseGuard:
@@ -40,7 +44,7 @@ class ResourceReleaseGuard:
             self._publish("unknown")
 
     @classmethod
-    def for_environment(cls) -> "ResourceReleaseGuard":
+    def for_environment(cls) -> ResourceReleaseGuard:
         """Claim the entry-point guard before any physical environment
         start."""
         guard = _session_resource_guard.get()

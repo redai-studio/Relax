@@ -278,7 +278,7 @@ The generative rollout replaces four pluggable hooks. Three of them are the fram
 | `sde_type` | `"sde"` | adapter, actor | `"sde"` is the FlowGRPO coefficient `sqrt(sigma / (1 - sigma)) * eta`; `"dance"` is the DanceGRPO constant `eta`. |
 | `driver_sigmas` | `true` | adapter | Send the driver's own FlowMatch sigma schedule with the request instead of letting the server recompute it. |
 | `driver_xt` | `true` | adapter, driver | The driver supplies the initial latent `x_T` recipe (`initial_noise_group_ids` / `initial_noise_latent_shape` / `initial_noise_seed` / `denoise_seeds`). Under `driver_xt` the per-request engine seed stays constant and candidate diversity comes from the per-candidate `sample_id`; with `driver_xt: false` the driver falls back to `generation_seed + group_index * group_size + slot` as the engine seed. |
-| `init_noise_latent_shape` | derived | adapter | Override for the `x_T` latent shape; defaults to `[16, *latent_grid(height, width)]`. |
+| `init_noise_latent_shape` | derived | adapter | Override for the `x_T` latent shape; defaults to `[16, *latent_grid(height, width)]`. The adapter adds the single frame dimension to a three-dimensional shape before sending it to SGLang. |
 | `sample_id_mode` | `"metadata"` | driver | How a candidate's stable id is built. `metadata` uses `prompt:<prompt_id-or-sample_id>:sample:<slot>` (falling back to the group index); `positional` / `group_index` use `prompt:<group_index>:sample:<slot>`. Also settable via `RELAX_NATIVE_GENERATION_SAMPLE_ID_MODE`. |
 
 ::: warning `eta` has two different defaults

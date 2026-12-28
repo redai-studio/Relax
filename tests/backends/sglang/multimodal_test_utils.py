@@ -5,7 +5,6 @@
 import array
 import asyncio
 import gc
-import importlib.util
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -13,10 +12,8 @@ from io import BytesIO
 from typing import Any
 
 import pytest
+import torch
 from PIL import Image
-
-
-torch = pytest.importorskip("torch")
 
 
 def image_bytes(mode: str = "RGB", size: tuple[int, int] = (128, 128)) -> bytes:
@@ -28,7 +25,7 @@ def image_bytes(mode: str = "RGB", size: tuple[int, int] = (128, 128)) -> bytes:
 
 def make_request(manager: Any, pool: Any, rid: str = "ipc", proxy: Any = None) -> tuple[Any, Any, Any]:
     from sglang.srt.managers.io_struct import GenerateReqInput, TokenizedGenerateReqInput
-    from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem, MultimodalProcessorOutput
+    from sglang.srt.managers.req_types import Modality, MultimodalDataItem, MultimodalProcessorOutput
     from sglang.srt.managers.tokenizer_manager import ReqState
     from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
     from sglang.srt.sampling.sampling_params import SamplingParams
@@ -70,8 +67,6 @@ def require_cuda_devices(count: int = 1) -> None:
     """Skip before importing SGLang when the needed CUDA devices are absent."""
     if torch.cuda.device_count() < count:
         pytest.skip(f"requires {count} real CUDA GPU(s)")
-    if importlib.util.find_spec("sglang") is None:
-        pytest.skip("requires the patched SGLang dependency")
 
 
 @contextmanager

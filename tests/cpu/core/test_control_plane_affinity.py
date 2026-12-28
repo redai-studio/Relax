@@ -17,7 +17,7 @@ from tests.cpu.core.controller_test_utils import load_controller_with_stubbed_de
 def _elastic_args(tmp_path, **kwargs):
     config_path = tmp_path / "autoscaler.yaml"
     config_path.write_text("enabled: true\n")
-    values = {"autoscaler_config": str(config_path), "enable_affinity": True}
+    values = {"autoscaler_config": str(config_path), "enable_affinity": True, "train_backend": "megatron"}
     values.update(kwargs)
     return Namespace(**values)
 
@@ -87,10 +87,7 @@ def test_health_status_requests_stable_cpu(monkeypatch, tmp_path):
 
 
 def test_dcs_preserves_base_options_and_stable_cpu(monkeypatch):
-    try:
-        from relax.distributed.checkpoint_service.coordinator import service as dcs_service
-    except ImportError as exc:
-        pytest.skip(f"DCS optional dependencies are unavailable: {exc}")
+    from relax.distributed.checkpoint_service.coordinator import service as dcs_service
 
     fake = type("FakeDCS", (_FakeActorClass,), {"bind": classmethod(lambda cls, **kwargs: "deployment")})
     monkeypatch.setattr(dcs_service, "DCSCoordinator", fake)
@@ -231,6 +228,8 @@ def test_rollout_manager_records_startup_after_resolving_epoch_cap(
         reward_key=None,
         autoscaler_config=None,
         enable_affinity=True,
+        advantage_estimator="grpo",
+        train_backend="megatron",
     )
 
     placement_group_module.create_rollout_manager(args, "pg")
@@ -289,10 +288,7 @@ def test_multi_genrm_managers_have_route_specific_names(monkeypatch, tmp_path):
 
 
 def test_dcs_proxy_requests_stable_cpu(monkeypatch, tmp_path):
-    try:
-        from relax.distributed.checkpoint_service.backends import device_direct
-    except ImportError as exc:
-        pytest.skip(f"DCS optional dependencies are unavailable: {exc}")
+    from relax.distributed.checkpoint_service.backends import device_direct
 
     captured = {}
 

@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""This file is not for the relax framework itself, but as an optional utility
-to easily launch relax jobs and tests."""
+"""Optional utility to easily launch relax jobs and tests, separate from the relax framework itself."""
 
 import datetime
 import json

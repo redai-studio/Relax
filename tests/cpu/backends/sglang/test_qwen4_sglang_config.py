@@ -3,6 +3,7 @@
 """Exercise the installed SGLang parser, including its registry reload pass."""
 
 import copy
+import importlib.util
 import json
 import os
 import subprocess
@@ -18,7 +19,13 @@ def config_module():
 
     names = ("qwen4_moe", "qwen4_moe_text", "qwen4_moe_vision")
     registered = {name: CONFIG_MAPPING[name] for name in names if name in CONFIG_MAPPING}
-    module = pytest.importorskip("sglang.srt.utils.hf_transformers.config", exc_type=ImportError)
+    pytest.importorskip("sglang", exc_type=ImportError)
+    prefix = (
+        "sglang.srt.hf_transformers"
+        if importlib.util.find_spec("sglang.srt.hf_transformers")
+        else "sglang.srt.utils.hf_transformers"
+    )
+    module = pytest.importorskip(f"{prefix}.config", exc_type=ImportError)
     assert {name: CONFIG_MAPPING[name] for name in names if name in CONFIG_MAPPING} == registered
     return module
 
@@ -114,8 +121,9 @@ assert json.loads(original)["model_type"] == "qwen4_moe"
 names = ("qwen4_moe", "qwen4_moe_text", "qwen4_moe_vision")
 registered = {name: CONFIG_MAPPING[name] for name in names if name in CONFIG_MAPPING}
 
-from sglang.srt.utils.hf_transformers.config import get_config
-from sglang.srt.utils.hf_transformers.processor import get_processor
+import importlib
+get_config = importlib.import_module(sys.argv[2] + ".config").get_config
+get_processor = importlib.import_module(sys.argv[2] + ".processor").get_processor
 
 config = get_config(str(model), trust_remote_code=True)
 processor = get_processor(str(model), model_name=str(model), trust_remote_code=True)
@@ -144,9 +152,43 @@ assert {name: CONFIG_MAPPING[name] for name in names if name in CONFIG_MAPPING} 
 assert (model / "config.json").read_bytes() == original
 """,
             model,
+            config_module.__package__,
         ],
         capture_output=True,
         text=True,
         timeout=180,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_no_ple_loader_skips_ple_before_reading_mixed_shard(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from unittest.mock import Mock
+
+    import torch
+    from safetensors.torch import save_file
+    from sglang.srt.configs.load_config import LoadConfig
+
+    from relax.backends.sglang import qwen_ple_loader
+
+    keep = "model.language_model.layers.1.mlp.weight"
+    skip = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
+    save_file({keep: torch.ones(2), skip: torch.zeros(2)}, tmp_path / "model.safetensors")
+    safe_open = qwen_ple_loader.safe_open
+    reader = Mock()
+
+    @contextmanager
+    def checked_shard(*args, **kwargs):
+        with safe_open(*args, **kwargs) as shard:
+            reader.keys = shard.keys
+            reader.get_tensor = Mock(wraps=shard.get_tensor)
+            yield reader
+
+    monkeypatch.setattr(qwen_ple_loader, "safe_open", checked_shard)
+    loader = qwen_ple_loader.QwenNoPLELoader(LoadConfig())
+    monkeypatch.setattr(
+        loader, "_prepare_weights", lambda *a, **kw: (tmp_path, [tmp_path / "model.safetensors"], True)
+    )
+    weights = dict(loader._get_weights_iterator(loader.Source(str(tmp_path), None)))
+    reader.get_tensor.assert_called_once_with(keep)
+    torch.testing.assert_close(weights, {keep: torch.ones(2)})
