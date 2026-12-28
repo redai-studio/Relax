@@ -3,9 +3,12 @@
 """Numeric Qwen3.8 performance oracles retained from the baseline branch."""
 
 from argparse import Namespace
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
+import torch
+import torch.distributed as dist
 
 from relax.utils.training.flops_counter import FlopsCounter
 from relax.utils.training.qwen38_flops import _qwen38_indexer_pairs, _qwen38_selected_pairs
@@ -126,6 +129,14 @@ def test_flops_counter_qwen38_reference_and_mtp_golden(qwen38_config, mtp_on, ex
     assert doubled == pytest.approx(2 * result)  # No attention across packed document boundaries.
 
 
+def _vision_tflops(patch_passes, block_passes, merger_passes):
+    # One forward pass over 256 patches, 27 full-attention blocks and 64 merged tokens.
+    patch = 2 * 256 * 1152 * 3 * 2 * 16**2
+    blocks = 27 * (2 * 256 * (4 * 1152**2 + 2 * 1152 * 4304) + 4 * 256**2 * 1152)
+    merger = 2 * 64 * ((4 * 1152) ** 2 + 4 * 1152 * 2560)
+    return (patch_passes * patch + block_passes * blocks + merger_passes * merger) / 1e12
+
+
 @pytest.mark.parametrize(
     "freeze_vision,freeze_merger,patch_passes,block_passes,merger_passes",
     [
@@ -147,11 +158,7 @@ def test_flops_counter_qwen38_vision_cost(
     policy = {**_QWEN38_POLICY, "freeze_vision_model": freeze_vision, "freeze_vision_projection": freeze_merger}
     baseline, _ = counter.estimate([1024], 1.0, **policy)
     with_image, _ = counter.estimate([1024], 1.0, images_seqlens=[256], **policy)
-    # One forward pass over 256 patches, 27 full-attention blocks and 64 merged tokens.
-    patch = 2 * 256 * 1152 * 3 * 2 * 16**2
-    blocks = 27 * (2 * 256 * (4 * 1152**2 + 2 * 1152 * 4304) + 4 * 256**2 * 1152)
-    merger = 2 * 64 * ((4 * 1152) ** 2 + 4 * 1152 * 2560)
-    expected = (patch_passes * patch + block_passes * blocks + merger_passes * merger) / 1e12
+    expected = _vision_tflops(patch_passes, block_passes, merger_passes)
     assert with_image - baseline == pytest.approx(expected)
 
 
@@ -166,17 +173,13 @@ def test_flops_counter_native_qwen4_uses_sparse_hybrid_formula(qwen38_config, te
     assert result == pytest.approx(233.897266774016 / 2)
 
 
-@pytest.mark.parametrize("indexer_loss", [0.0, 0.1])
-def test_qwen4_mtp_mfu_without_indexer_freeze(qwen38_config, monkeypatch, indexer_loss):
+def _mtp_metrics(monkeypatch, counter, patterns, *, indexer_loss=0.0, images_seqlens=None):
     from relax.utils.training import train_metric_utils
 
-    qwen38_config.model_type = "qwen4_moe"
-    text = qwen38_config.text_config
-    text.mtp_layer_types = ["indexed_attention"]
     args = Namespace(
         **_QWEN38_MTP,
         train_backend="megatron",
-        freeze_params_name_list=[r"per_layer_embedding\.ple_embedding\.ngram_embedding\.weight$"],
+        freeze_params_name_list=patterns,
         freeze_language_model=False,
         freeze_vision_model=False,
         freeze_vision_projection=False,
@@ -185,18 +188,36 @@ def test_qwen4_mtp_mfu_without_indexer_freeze(qwen38_config, monkeypatch, indexe
         qsa_indexer_loss_coeff=indexer_loss,
         wandb_always_use_train_step=False,
     )
-    timer = SimpleNamespace(seq_lens=[512, 1024, 4096], log_dict=lambda: {"actor_train": 2.0}, reset=lambda: None)
+    timer = SimpleNamespace(
+        seq_lens=[512, 1024, 4096],
+        images_seqlens=images_seqlens,
+        log_dict=lambda: {"actor_train": 2.0},
+        reset=lambda: None,
+    )
     metrics = {}
     monkeypatch.setattr(train_metric_utils, "Timer", lambda: timer)
     monkeypatch.setattr(train_metric_utils.tracking_utils, "log", lambda _, values, **kw: metrics.update(values))
     monkeypatch.setattr("relax.utils.training.flops_counter.get_device_peak_flops", lambda unit: 148.0)
-    train_metric_utils.log_perf_data_raw(0, args, True, FlopsCounter(qwen38_config), world_size=32)
+    train_metric_utils.log_perf_data_raw(0, args, True, counter, world_size=32)
+    return metrics
+
+
+def _mtp_frozen_lookup_tflops():
+    # MTP golden above plus the two PLE projections' and convolution's weight gradients.
+    ple_backward = 2 * (2560 * 2560 * 5 + 4 * 2560 * 4) * 5632 / 1e12
+    return 261.24036079616 + ple_backward
+
+
+@pytest.mark.parametrize("indexer_loss", [0.0, 0.1])
+def test_qwen4_mtp_mfu_without_indexer_freeze(qwen38_config, monkeypatch, indexer_loss):
+    qwen38_config.model_type = "qwen4_moe"
+    qwen38_config.text_config.mtp_layer_types = ["indexed_attention"]
+    patterns = [r"per_layer_embedding\.ple_embedding\.ngram_embedding\.weight$"]
+    metrics = _mtp_metrics(monkeypatch, FlopsCounter(qwen38_config), patterns, indexer_loss=indexer_loss)
 
     assert metrics["perf/actor_train_tokens"] == 5632
     if indexer_loss == 0:
-        # MTP golden above plus the two PLE projections' and convolution's weight gradients.
-        ple_backward = 2 * (2560 * 2560 * 5 + 4 * 2560 * 4) * 5632 / 1e12
-        per_gpu = (261.24036079616 + ple_backward) / 2 / 32
+        per_gpu = _mtp_frozen_lookup_tflops() / 2 / 32
         assert metrics["perf/actor_train_tflops"] == pytest.approx(per_gpu)
         assert metrics["perf/mfu/actor_train"] == pytest.approx(per_gpu / 148)
     else:
@@ -504,3 +525,56 @@ def test_qwen38_flops_megatron_visual_regex_skips_without_resolved_state(qwen38_
         [1024], 1.0, images_seqlens=[256], freeze_vision_model=True, freeze_vision_projection=True
     )
     assert with_flags > 0.0
+
+
+def _check_megatron_vision_freeze(rank, rendezvous, config):
+    from relax.backends.megatron.param_scopes import configure_qwen38_flops_counter
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
+    try:
+        chunks = [torch.nn.Linear(2, 2)]
+        counter = FlopsCounter(config)
+        configure_qwen38_flops_counter(counter, chunks, dist.group.WORLD)
+        assert getattr(counter, "vision_freeze_state", None) is None
+
+        # Only the first PP stage owns vision, in a wrapped second VPP chunk.
+        if rank == 0:
+            chunk = torch.nn.Module()
+            chunk.module = torch.nn.Module()
+            vision = chunk.module.vision_model = torch.nn.Module()
+            vision.patch_embed = torch.nn.Linear(2, 2)
+            vision.merger = torch.nn.Linear(2, 2)
+            vision.decoder = torch.nn.Module()
+            vision.decoder.deepstack_merger_list = torch.nn.ModuleList([torch.nn.Linear(2, 2)])
+            vision.requires_grad_(False)
+            chunk.module.ple = torch.nn.Module()
+            chunk.module.ple.ple_embedding = torch.nn.Embedding(4, 2).requires_grad_(False)
+            chunk.module.ple.key_proj = torch.nn.Linear(2, 2)
+            chunks.append(chunk)
+
+        configure_qwen38_flops_counter(counter, chunks, dist.group.WORLD)
+        if rank == 1:
+            # The last stage must report the frozen lookup and forward-only vision cost.
+            patterns = ["visual", "vision_model", "indexer", r"ple[.]ple_embedding[.]weight$"]
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                metrics = _mtp_metrics(monkeypatch, counter, patterns, images_seqlens=[256])
+            per_gpu = (_mtp_frozen_lookup_tflops() + _vision_tflops(1, 1, 1)) / 2 / 32
+            assert metrics["perf/actor_train_tflops"] == pytest.approx(per_gpu)
+            assert metrics["perf/mfu/actor_train"] == pytest.approx(per_gpu / 148)
+
+        if rank == 0:
+            vision.merger.requires_grad_(True)
+        configure_qwen38_flops_counter(counter, chunks, dist.group.WORLD)
+        assert counter.vision_freeze_state == (True, None)
+        if rank == 0:
+            vision.decoder.deepstack_merger_list.requires_grad_(True)
+        configure_qwen38_flops_counter(counter, chunks, dist.group.WORLD)
+        assert counter.vision_freeze_state == (True, False)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_qwen38_flops_megatron_vision_freeze_reaches_last_pipeline_stage(tmp_path, qwen38_config):
+    torch.multiprocessing.spawn(
+        _check_megatron_vision_freeze, args=((tmp_path / "gloo").as_uri(), qwen38_config), nprocs=2
+    )

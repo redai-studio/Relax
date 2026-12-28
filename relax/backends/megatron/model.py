@@ -106,6 +106,7 @@ from .model_provider import (
     validate_mtp_only_trainable_params,
     wrap_model_provider_with_freeze,
 )
+from .param_scopes import vision_parameter_scope
 from .selective_logits import supports_selective_head_rows
 from .train_trace_ranges import microbatch_trace_ranges, train_range
 
@@ -534,23 +535,10 @@ def _build_optimizer_config_kwargs(args: Namespace) -> dict[str, object]:
     return kwargs
 
 
-_VIT_PARAMETER_REGIONS = frozenset({"image_encoder", "vision_model", "vision_tower", "visual", "vit"})
-_VISION_PROJECTION_REGIONS = frozenset({"merger", "multi_modal_projector", "projector", "projection"})
-_VISION_PROJECTION_DESCENDANTS = frozenset({"deepstack_merger_list"})
-
-
 def _is_vit_parameter_name(name: str) -> bool:
     """Return whether ``name`` belongs to the vision encoder rather than its
     projection head."""
-    regions = name.split(".")
-    if any(region in _VISION_PROJECTION_DESCENDANTS for region in regions):
-        return False
-    for index, region in enumerate(regions):
-        if region not in _VIT_PARAMETER_REGIONS:
-            continue
-        next_region = regions[index + 1] if index + 1 < len(regions) else None
-        return next_region not in _VISION_PROJECTION_REGIONS
-    return False
+    return vision_parameter_scope(name) == "tower"
 
 
 def _build_optimizer_config_overrides(args: Namespace, config: OptimizerConfig) -> dict:
