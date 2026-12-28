@@ -110,6 +110,7 @@ class ResidentReset:
         self.initial = InitialState(self.actor, get_cuda_rng_tracker())
         return dict(
             pid=os.getpid(),
+            restore_source="hf_checkpoint",
             cpu_bytes=self.initial.cpu_bytes,
             gpu_bytes=torch.cuda.memory_allocated() - before,
             layout={
@@ -294,7 +295,7 @@ class ResidentReset:
             started = time.monotonic()
             _, reports = session.collect_reports(self._initialize)
             if session.has_failures(reports):
-                raise RuntimeError(f"Cannot snapshot SFT state: {reports}")
+                raise RuntimeError(f"Cannot record initial SFT state: {reports}")
             import ray
 
             job = [str(ray.get_runtime_context().get_job_id()) if session.publisher else None]

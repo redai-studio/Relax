@@ -251,7 +251,7 @@ Rollout 并发更新按实际副本数量计算。切换 TP 时使用[全异步]
 
 ### 同布局 SFT 从初态复验
 
-**重置会丢弃当前训练进度。** 仅用于从固定 HF 权重开始的同步 Megatron SFT benchmark，使用 BF16、Adam、固定并行布局和每个 rollout 一次优化器更新。支持分布式优化器和 CPU 卸载。关闭断点续训、保存、每步清空优化器、参数跨步重叠、异步预打包和动态 CP。不要同时切换并行布局。未配置 `resident_reset` 的作业不会留存快照。
+**重置会丢弃当前训练进度。** 仅用于从固定 HF 权重开始的同步 Megatron SFT benchmark，使用 BF16、Adam、固定并行布局和每个 rollout 一次优化器更新。支持分布式优化器和 CPU 卸载。关闭断点续训、保存、每步清空优化器、参数跨步重叠、异步预打包和动态 CP。不要同时切换并行布局。重放期间须保持原始 HF 权重可读且不变。
 
 ```yaml
 trusted_candidate_dir: candidates
@@ -265,7 +265,7 @@ sft_updates:
     steps: 20
 ```
 
-`steps` 为保留的初始批次数，按复验最长窗口设定。每个 rank 在 CPU 保留权重、持久缓冲区、优化器初态和这些批次，启动前要预留主机内存。只复验原生实现可以省略 `target_factory` 和 `resident_reset.target`。示例工厂要求用 `trusted_candidate_dir` 指定可信候选目录。使用已有工厂时，`target` 填它注册的名字。工厂接收 40 位小写十六进制 BLAKE2b-160 摘要，返回相同身份的可回退实现。
+`steps` 为保留的初始批次数，按复验最长窗口设定。每个 rank 缓存这些批次、少量校验样本、调度器计数和随机数状态。复验时复用原模型、优化器和已有张量存储，从同一 HF 目录原位重载权重、同步主权重并将 Adam 动量和步数归零。主机无需额外常驻一份模型和优化器副本，仍需为缓存批次和加载时的临时分配预留内存。只复验原生实现可以省略 `target_factory` 和 `resident_reset.target`。示例工厂要求用 `trusted_candidate_dir` 指定可信候选目录。使用已有工厂时，`target` 填它注册的名字。工厂接收 40 位小写十六进制 BLAKE2b-160 摘要，返回相同身份的可回退实现。
 
 先回退已有更新。向 `POST /actor/sft/updates/plan` 发送下方请求，替换当前版本号。将 `digest` 设为 `null` 复验原生实现，或填入已就位的候选摘要。预算不能超过已缓存的批次。检查 `plan.supported` 和 `plan.reason` 后，按上文用计划 ID 提交并查询。重试同一次操作时保持请求体和 `Idempotency-Key` 不变。
 
@@ -284,7 +284,7 @@ sft_updates:
 | `rejected`  | 执行证据或输入校验失败，丢弃整段                                                                      |
 | `in_doubt`  | 恢复或回滚失败，检查 `failed_stage` 和 `failed_ranks`，禁止继续测量，需要冷启动                       |
 
-安装和撤销各推进一次 revision。复验期间保留在线批次，预取队列满后生产者等待，复验只消费独立的缓存副本。结束后沿用复验结束时的权重和优化器继续在线热筛。要再次从初态测量，重新提交重置。控制目录中的 `initial.json` 记录初态来源与各 rank 快照大小，`initial-step-<步号>.json` 记录首次在线运行的输入和更新。采集冷启动对照时，先跑满需要对齐的原生步数再热切换。参数摘要仅抽样诊断，首步另核对卸载的主权重。回执 `seconds` 中的 `ready`、`first_valid_result`、`total` 都从请求受理开始计时，不能与各阶段耗时相加。
+安装和撤销各推进一次 revision。复验期间保留在线批次，预取队列满后生产者等待，复验只消费独立的缓存副本。结束后沿用复验结束时的权重和优化器继续在线热筛。要再次从初态测量，重新提交重置。控制目录中的 `initial.json` 记录初态来源与各 rank 校验样本字节数（`cpu_bytes`），`initial-step-<步号>.json` 记录首次在线运行的输入和更新。采集冷启动对照时，先跑满需要对齐的原生步数再热切换。参数摘要仅抽样诊断，首步另核对卸载的主权重。回执 `seconds` 中的 `ready`、`first_valid_result`、`total` 都从请求受理开始计时，不能与各阶段耗时相加。
 
 ### 在 GRPO Actor 和 SFT 中按需采集 Nsight Systems
 

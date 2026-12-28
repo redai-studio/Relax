@@ -35,11 +35,11 @@ def _identity(tensor: torch.Tensor) -> tuple:
 
 
 class InitialState:
-    """Keep the actual masters, including offloaded FP32 shards, rather than
-    rounding through BF16."""
+    """Reuse live training storage and reload the original HF weights for each replay."""
 
     def __init__(self, actor: Any, tracker: Any) -> None:
         self.actor = actor
+        self.source = actor.args.hf_checkpoint
         self.tracker = tracker
         self.random = random.getstate(), np.random.get_state(), torch.get_rng_state()
         self.cuda = torch.cuda.get_rng_state() if torch.cuda.is_initialized() else None
@@ -52,11 +52,15 @@ class InitialState:
         }
         self.model = _model_tensors(actor.model)
         self.storage = {k: _identity(v) for k, v in self.model.items()}
-        self.weights = {p: p.detach().to("cpu", copy=True) for p in set(self.model.values())}
-        self.masters = {}
+        # Keep only bounded update witnesses, never a second model or optimizer.
+        params = [p for p in self.model.values() if p.requires_grad and p.numel() and p.is_contiguous()]
+        self.samples = {
+            p: p.detach().view(-1)[:2048].to("cpu", copy=True) for p in params[:: max(1, len(params) // 16)][:16]
+        }
+        self.cpu_bytes = sum(t.nbytes for t in self.samples.values())
         self.groups = []
-        self.states = []
-        for opt in _optimizers(actor.optimizer):
+        self.optimizers = list(_optimizers(actor.optimizer))
+        for opt in self.optimizers:
             for index, group in enumerate(opt.param_groups):
                 params = list(group["params"])
                 self.groups.append(
@@ -67,26 +71,13 @@ class InitialState:
                         {k: copy.deepcopy(v) for k, v in group.items() if k != "params"},
                     )
                 )
-                for p in params:
-                    if p not in self.weights and p not in self.masters:
-                        self.masters[p] = p.detach().to("cpu", copy=True)
-            # Adam allocates moments lazily. Restore empty entries as empty, and preserve
-            # preallocated state tensors and HDO's master_param aliases in place.
-            initial = {}
-            for param, entry in opt.state.items():
-                initial[param] = dict(entry)
-                for value in entry.values():
-                    if isinstance(value, torch.Tensor) and value not in self.masters and value not in self.weights:
-                        self.masters[value] = value.detach().to("cpu", copy=True)
-            self.states.append((opt, initial))
-        self.cpu_bytes = sum(t.nbytes for t in (*self.weights.values(), *self.masters.values()))
 
     def validate(self) -> None:
         if self.storage != {k: _identity(v) for k, v in _model_tensors(self.actor.model).items()}:
             raise RuntimeError("Model parameters, buffers or shared storage changed")
-        if [id(opt) for opt in _optimizers(self.actor.optimizer)] != [id(opt) for opt, _ in self.states]:
+        if [id(opt) for opt in _optimizers(self.actor.optimizer)] != [id(opt) for opt in self.optimizers]:
             raise RuntimeError("Optimizer identity changed")
-        if sum(len(opt.param_groups) for opt, _ in self.states) != len(self.groups):
+        if sum(len(opt.param_groups) for opt in self.optimizers) != len(self.groups):
             raise RuntimeError("Optimizer parameter groups changed")
         for opt, index, identities, _ in self.groups:
             group = opt.param_groups[index]
@@ -95,9 +86,15 @@ class InitialState:
 
     @torch.no_grad()
     def restore_weights(self) -> None:
+        from relax.backends.megatron.checkpoint import _load_checkpoint_hf
+
         self.validate()
-        for param, saved in self.weights.items():
-            param.copy_(saved)
+        # Use the same Bridge import and master-weight refresh as a fresh HF start.
+        _load_checkpoint_hf(self.actor.model, self.actor.optimizer, self.actor.args, self.source)
+        self.validate()
+        for param, sample in self.samples.items():
+            if not torch.equal(param.view(-1)[: sample.numel()].cpu(), sample):
+                raise RuntimeError("Reloaded HF weights differ from the initial training weights")
 
     @torch.no_grad()
     def restore_optimizer(self) -> None:
@@ -105,16 +102,30 @@ class InitialState:
             if hasattr(chunk, "zero_grad_buffer"):
                 chunk.zero_grad_buffer()
         self.actor.optimizer.zero_grad()
-        for opt, initial in self.states:
-            opt.state.clear()
-            opt.state.update({p: dict(entry) for p, entry in initial.items()})
+        for opt in self.optimizers:
+            # HDO shares its state entries with its children. Reset them only once.
+            if getattr(opt, "sub_optimizers", None):
+                continue
+            for param, state in opt.state.items():
+                for name in ("step", "exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+                    if name in state:
+                        if isinstance(state[name], torch.Tensor):
+                            state[name].zero_()
+                        else:
+                            state[name] = 0
+                # Precision-aware Adam can own a master directly, including BF16
+                # trailing bits. HDO aliases already point at the refreshed parameter.
+                master = state.get("master_param")
+                if master is not None and master is not param:
+                    if master.dtype == torch.int16:
+                        master.zero_()
+                    else:
+                        master.copy_(param)
         for opt, index, _, metadata in self.groups:
             group = opt.param_groups[index]
             params = group["params"]
             group.clear()
             group.update(copy.deepcopy(metadata), params=params)
-        for param, saved in self.masters.items():
-            param.copy_(saved)
         scheduler = self.actor.opt_param_scheduler
         scheduler.num_steps = self.steps
         scheduler.step(0)
@@ -134,20 +145,19 @@ class InitialState:
     def update_sample(self) -> dict:
         """Small deterministic BF16 samples across layers for independent
         trajectory comparisons."""
-        params = [p for p in self.model.values() if p.requires_grad and p.numel() and p.is_contiguous()]
         digest = hashlib.blake2b(digest_size=20)
         changed = total = 0
-        for param in params[:: max(1, len(params) // 16)][:16]:
+        for param, sample in self.samples.items():
             value = param.view(-1)[:2048].cpu()
             digest.update(value.view(torch.uint8).numpy())
-            changed += int((value != self.weights[param].view(-1)[:2048]).sum())
+            changed += int((value != sample).sum())
             total += value.numel()
         return dict(digest=digest.hexdigest(), changed=changed, elements=total)
 
     @torch.no_grad()
     def check_masters(self) -> int:
         checked = 0
-        for opt, _ in self.states:
+        for opt in self.optimizers:
             for shard, master in getattr(opt, "param_to_inner_param", {}).items():
                 if master is not shard:
                     if not torch.equal(shard, master.to(device=shard.device, dtype=shard.dtype)):

@@ -172,7 +172,7 @@ def test_digest_capture_compares_inputs_and_loss_separately(job):
 
 
 @pytest.fixture
-def replay_job(job):
+def replay_job(job, tmp_path, monkeypatch):
     from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
     from megatron.core.tensor_parallel.random import CudaRNGStatesTracker
 
@@ -180,7 +180,7 @@ def replay_job(job):
     from relax.hot_tune.megatron.resident_reset import TARGET, ResidentReset
 
     args, model, session, control = job
-    args.hf_checkpoint = args.load = "initial"
+    args.hf_checkpoint = args.load = str(tmp_path / "initial.pt")
     args.optimizer = "adam"
     args.bf16 = True
     args.save = None
@@ -188,6 +188,12 @@ def replay_job(job):
     args.consumed_train_samples = 0
     model[0] = torch.nn.Linear(1, 1, bias=False)
     model[0].register_buffer("count", torch.zeros(1))
+    torch.save(model[0].state_dict(), args.hf_checkpoint)
+
+    def load_hf(ddp_model, optimizer, args, load_path):
+        ddp_model[0].load_state_dict(torch.load(load_path, weights_only=True))
+
+    monkeypatch.setattr("relax.backends.megatron.checkpoint._load_checkpoint_hf", load_hf)
     optimizer = torch.optim.Adam(model[0].parameters())
     scheduler = OptimizerParamScheduler(
         optimizer,
@@ -269,6 +275,8 @@ def test_resident_reset_repeats_adam_update_and_preserves_live_batch(replay_job)
 
     reset.recording = True
     train(0, data)
+    moments = actor.optimizer.state[layer.weight]
+    storage = {key: tensor.data_ptr() for key, tensor in moments.items()}
     for rev in (0, 2):
         plan = control.plan(
             dict(target="sft.resident_reset", expected_revision=rev, candidate=dict(steps=1, digest=None)), None
@@ -277,8 +285,18 @@ def test_resident_reset_repeats_adam_update_and_preserves_live_batch(replay_job)
         receipt = control.status(request["id"])
         assert receipt["phase"] == "completed" and receipt["active_revision"] == rev + 2
         assert observed[-2] == observed[0]
+        assert {key: t.data_ptr() for key, t in actor.optimizer.state[layer.weight].items()} == storage
         assert observed[-1][0] == 5.0
         assert layer.count == actor.args.consumed_train_samples == actor.opt_param_scheduler.num_steps == 2
+
+
+def test_resident_reset_rejects_missing_weight_source(replay_job):
+    from pathlib import Path
+
+    reset, _ = replay_job
+    Path(reset.actor.args.hf_checkpoint).unlink()
+    with pytest.raises(FileNotFoundError):
+        reset.initial.restore_weights()
 
 
 def test_resident_reset_cancellation_reverts_candidate_before_live_step(replay_job):
