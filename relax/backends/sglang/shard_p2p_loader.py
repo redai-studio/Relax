@@ -1636,9 +1636,22 @@ def _resolve_target_and_draft_models(manager: Any) -> tuple[tuple[Any, ...], tup
         else []
     )
     draft_worker = getattr(manager, "draft_worker", None)
-    drafts = (
-        [draft_worker.model_runner.model] if draft_worker is not None and hasattr(draft_worker, "model_runner") else []
-    )
+    drafts: list[Any] = []
+    if draft_worker is not None:
+        inner = getattr(draft_worker, "_draft_worker", None)
+        runners: list[Any] = []
+        for owner in (draft_worker, inner):
+            if owner is None:
+                continue
+            runners.extend(getattr(owner, "draft_runners", None) or ())
+            for attr in ("model_runner", "draft_model_runner", "draft_runner"):
+                if (runner := getattr(owner, attr, None)) is not None:
+                    runners.append(runner)
+        seen: set[int] = set()
+        for runner in runners:
+            if (model := getattr(runner, "model", None)) is not None and id(model) not in seen:
+                seen.add(id(model))
+                drafts.append(model)
     return tuple(targets), tuple(drafts)
 
 

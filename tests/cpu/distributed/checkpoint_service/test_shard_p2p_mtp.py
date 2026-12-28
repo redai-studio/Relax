@@ -240,8 +240,18 @@ def test_multilayer_draft_audit_and_per_engine_zero_draft(monkeypatch: pytest.Mo
 
     from relax.backends.fsdp_turbo.weight_update import FSDPTurboUpdateWeight
 
+    # Legacy SGLang (<0.5.21) fallback without _select_runners resolves draft runners & deduplicates.
+    legacy_mgr = NS(
+        tp_worker=NS(model_runner=NS(model=tgt)),
+        draft_worker=NS(
+            draft_model_runner=NS(model=d0),
+            _draft_worker=NS(draft_runners=[NS(model=d0), NS(model=d1)], draft_runner=NS(model=d1)),
+        ),
+    )
+    assert ldr._resolve_target_and_draft_models(legacy_mgr) == ((tgt,), (d0, d1))
+
     ft = object.__new__(FSDPTurboUpdateWeight)
-    ft.args, ft.rollout_engines = NS(enable_mtp_training=False), ["e0", "e1"]
+    ft.args, ft.rollout_engines = NS(enable_mtp_training=True), ["e0", "e1"]
     ft._engine_layouts = [
         {"model_path": "/c", "speculative_draft_model_path": "/c/"},
         {"model_path": "/c", "speculative_draft_model_path": "/other"},

@@ -1135,7 +1135,7 @@ class UpdateWeightFromTensor:
                 if cur_device.type == "cuda":
                     clear_memory()
 
-            layouts = getattr(self, "_shard_p2p_receiver_layouts", ())
+            layouts = self._shard_p2p_receiver_layouts
             zero_draft: bool | list[bool] = (
                 [layout_uses_target_checkpoint_for_draft(layout) for layout in layouts]
                 if getattr(self.args, "enable_mtp_training", False) and len(layouts) == len(all_engines)

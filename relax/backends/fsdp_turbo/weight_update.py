@@ -1066,11 +1066,12 @@ class FSDPTurboUpdateWeight:
         )
         from relax.distributed.checkpoint_service.backends.shard_p2p.common import is_mtp_param_name
 
-        sync_mtp = bool(getattr(self.args, "enable_mtp_training", False)) or any(
-            is_mtp_param_name(_strip_turbo_param_prefix(rn)) for rn, _ in self._named_weights()
+        sync_mtp = any(is_mtp_param_name(_strip_turbo_param_prefix(rn)) for rn, _ in self._named_weights())
+        layouts = (
+            self._engine_layouts
+            if len(self._engine_layouts) == len(self.rollout_engines)
+            else self._engine_server_infos
         )
-        engine_layouts = getattr(self, "_engine_layouts", ())
-        layouts = engine_layouts if len(engine_layouts) == len(self.rollout_engines) else self._engine_server_infos
         if not sync_mtp or len(layouts) != len(self.rollout_engines):
             return False
         return [layout_uses_target_checkpoint_for_draft(cfg) for cfg in layouts]
