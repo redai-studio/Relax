@@ -25,7 +25,12 @@ async def test_chat_preserves_image_and_effort_and_delivers_only_the_assigned_ra
         seen.append((request.headers, await request.json()))
         return web.json_response(completion)
 
+    async def model_info(request):
+        assert request.headers["Authorization"] == f"Bearer {engine_key}"
+        return web.json_response({"served_model_name": MODEL})
+
     backend = web.Application()
+    backend.router.add_get("/model_info", model_info)
     backend.router.add_post(CHAT, engine)
     async with TestServer(backend) as server:
         relay = create_relay(str(server.make_url("/")), dp_size=2, api_key=router_key, engine_key=engine_key)
@@ -89,6 +94,7 @@ async def test_relay_filters_discovery_and_rejects_invalid_rank_before_forwardin
 
     backend = web.Application()
     backend.router.add_get("/server_info", discover)
+    backend.router.add_get("/model_info", discover)
     backend.router.add_post(CHAT, engine)
     async with TestServer(backend) as server:
         relay = create_relay(str(server.make_url("/")), dp_size=2, api_key=key)
@@ -159,3 +165,108 @@ async def test_gateway_requires_complete_registry_and_only_groups_opted_in_reque
     assert len(keys) == 4
     assert keys[0] == keys[1] and "score" not in keys[0]
     assert keys[2] != keys[3]
+
+
+async def test_relay_rechecks_served_model_when_engine_echoes_the_requested_alias():
+    key = secrets.token_hex()
+    actual = {"model_path": MODEL}
+    forwarded = []
+
+    async def model_info(request):
+        return web.json_response(actual)
+
+    async def echo(request):
+        data = await request.json()
+        forwarded.append(data["model"])
+        return web.json_response({"model": data["model"], "choices": [{"message": {"content": "ok"}}]})
+
+    backend = web.Application()
+    backend.router.add_get("/model_info", model_info)
+    backend.router.add_post(CHAT, echo)
+    async with TestServer(backend) as server:
+        relay = create_relay(str(server.make_url("/")), dp_size=1, api_key=key)
+        async with TestClient(TestServer(relay)) as worker:
+            data = {**REQUEST, "data_parallel_rank": 0}
+            headers = {"api-key": key}
+            assert (await worker.post(CHAT, json=data, headers=headers)).status == 200
+            # A replaced engine echoes the request's model even while serving another model.
+            actual["served_model_name"] = "other"
+            assert (await worker.post(CHAT, json=data, headers=headers)).status == 503
+            actual.clear()
+            assert (await worker.post(CHAT, json=data, headers=headers)).status == 503
+    assert forwarded == [MODEL]
+
+
+@pytest.mark.parametrize(
+    ("widths", "status"),
+    [
+        ({"dp_size": 2}, 200),
+        ({"dp_size": 1, "attn_dp_size": 2}, 200),
+        ({"dp_size": 1, "attn_dp_size": 4}, 503),
+        ({"dp_size": 2, "attn_dp_size": 2}, 503),
+        ({"dp_size": 2, "attn_dp_size": True}, 503),
+        ({"dp_size": 0}, 503),
+        ({}, 503),
+    ],
+)
+async def test_relay_rejects_inconsistent_dp_width_at_registration(widths, status):
+    async def server_info(request):
+        return web.json_response({**widths, "model_path": MODEL})
+
+    backend = web.Application()
+    backend.router.add_get("/server_info", server_info)
+    key = secrets.token_hex()
+    async with TestServer(backend) as server:
+        relay = create_relay(str(server.make_url("/")), dp_size=2, api_key=key)
+        async with TestClient(TestServer(relay)) as worker:
+            response = await worker.get("/server_info", headers={"api-key": key})
+            assert response.status == status
+            if status == 200:
+                assert await response.json() == {**widths, "model_path": MODEL}
+
+
+async def test_generate_converts_legacy_rank_without_dropping_request_fields():
+    key = secrets.token_hex()
+    seen = []
+    actual = {"served_model_name": MODEL}
+
+    async def model_info(request):
+        return web.json_response(actual)
+
+    async def generate(request):
+        seen.append(await request.json())
+        return web.json_response({"text": "ok"})
+
+    backend = web.Application()
+    backend.router.add_get("/model_info", model_info)
+    backend.router.add_post("/generate", generate)
+    async with TestServer(backend) as server:
+        relay = create_relay(str(server.make_url("/")), dp_size=2, api_key=key, managed_model=MODEL)
+        async with TestClient(TestServer(relay)) as worker:
+            headers = {"api-key": key}
+            base = {
+                "rid": "chunk",
+                "input_ids": [11, 12],
+                "sampling_params": {"top_k": -1},
+                "return_logprob": True,
+                "extension": [2],
+            }
+            for ranks in (
+                {"data_parallel_rank": 1},
+                {"routed_dp_rank": 1},
+                {"routed_dp_rank": 1, "data_parallel_rank": 1},
+            ):
+                assert (await worker.post("/generate", json={**base, **ranks}, headers=headers)).status == 200
+            for ranks in (
+                {},
+                {"data_parallel_rank": True},
+                {"routed_dp_rank": 2},
+                {"routed_dp_rank": -1},
+                {"routed_dp_rank": 0, "data_parallel_rank": 1},
+            ):
+                assert (await worker.post("/generate", json={**base, **ranks}, headers=headers)).status == 400
+            actual["served_model_name"] = "other"
+            assert (
+                await worker.post("/generate", json={**base, "data_parallel_rank": 1}, headers=headers)
+            ).status == 503
+    assert seen == [{**base, "routed_dp_rank": 1}] * 3

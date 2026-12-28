@@ -17,8 +17,11 @@ builtin ``ConnectionError``, so it has to be listed explicitly.
 from __future__ import annotations
 
 import asyncio
+import socket
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -304,7 +307,7 @@ async def test_native_router_rebuilds_from_live_heads(monkeypatch):
             path, data, headers = received.pop()
             assert path == "/generate" and data["input_ids"] == [5, 6] and data["return_logprob"]
             assert data["rid"] == "chunk1"
-            assert data.get("data_parallel_rank", data.get("routed_dp_rank")) in (0, 1)
+            assert data["routed_dp_rank"] in (0, 1) and "data_parallel_rank" not in data
             assert headers["Authorization"] == "Bearer engine-test"
 
             await asyncio.to_thread(manager._retire_engines, [3])
@@ -338,3 +341,124 @@ async def test_native_router_rebuilds_from_live_heads(monkeypatch):
         finally:
             await asyncio.to_thread(manager.shutdown)
         assert not manager._router.running and manager._router.route is None
+
+
+@pytest.mark.asyncio
+async def test_cached_route_isolated_on_offload_and_recovers_after_port_reuse(monkeypatch):
+    from fastapi import HTTPException
+
+    from relax.components.genrm import GenRM, _RouteCache
+
+    manager = _local_manager(monkeypatch)
+    manager.nodes_per_engine = 1
+    generated = []
+
+    async def info(request):
+        return web.json_response(
+            {"model_path": "judge", "served_model_name": "judge", "dp_size": 1, "tp_size": 1, "is_generation": True}
+        )
+
+    async def generate(request):
+        data = await request.json()
+        generated.append(data["input_ids"])
+        return web.json_response({"text": "ok"})
+
+    app = web.Application()
+    app.router.add_get("/{info}", info)
+    app.router.add_post("/generate", generate)
+    async with TestServer(app) as server, httpx.AsyncClient(trust_env=False, timeout=5) as client:
+        head = object.__new__(GenRMEngine)
+        head.args = SimpleNamespace(rollout_external=True)
+        head.node_rank = 0
+        head.server_host, head.server_port = server.host, server.port
+        head._judge_model, head._judge_dp, head._judge_api_key = "judge", 1, None
+        events = []
+
+        def release():
+            events.append(("release", manager._router.running))
+
+        manager.all_engines = [
+            SimpleNamespace(
+                get_genrm_worker=SimpleNamespace(remote=head.get_genrm_worker),
+                shutdown=SimpleNamespace(remote=head.shutdown),
+                release_memory_occupation=SimpleNamespace(remote=release),
+                resume_memory_occupation=SimpleNamespace(
+                    remote=lambda **kwargs: events.append(("resume", manager._router.running))
+                ),
+            )
+        ]
+        judge = object.__new__(GenRM.func_or_class.__mro__[1])
+        judge._routes = {"judge": _RouteCache()}
+        judge.genrm_managers = {
+            "judge": SimpleNamespace(
+                get_genrm_route=SimpleNamespace(remote=AsyncMock(side_effect=manager.get_genrm_route))
+            )
+        }
+        judge._http_client = client
+
+        async def score():
+            return await judge._post_generation(
+                "judge", "/generate", {"input_ids": [7], "sampling_params": {"max_new_tokens": 1}}
+            )
+
+        try:
+            route = await asyncio.to_thread(manager.get_genrm_route)
+            assert await score() == {"text": "ok"}
+            await asyncio.to_thread(manager.offload)
+            assert events == [("release", False)]
+            assert not manager._router.running
+            with pytest.raises(HTTPException) as error:
+                await score()
+            assert error.value.status_code == 503
+            assert generated == [[7]]
+            with socket.socket() as occupied:
+                occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                occupied.bind(("127.0.0.1", urlsplit(route.url).port))
+                occupied.listen()
+                await asyncio.to_thread(manager.onload)
+                assert manager.get_genrm_route().url != route.url
+                assert await score() == {"text": "ok"}
+            assert generated == [[7], [7]]
+            assert events == [("release", False), ("resume", False)]
+        finally:
+            await asyncio.to_thread(manager.shutdown)
+
+
+@pytest.mark.asyncio
+async def test_native_router_serves_a_valid_request_after_repeated_bad_inputs(monkeypatch):
+    manager = _local_manager(monkeypatch)
+    router = manager._router
+
+    async def info(request):
+        return web.json_response(
+            {"served_model_name": "judge", "model_path": "judge", "dp_size": 1, "tp_size": 1, "is_generation": True}
+        )
+
+    async def generate(request):
+        if (await request.json())["input_ids"] == [0]:
+            return web.json_response({"error": "too long"}, status=400)
+        return web.json_response({"text": "ok"})
+
+    app = web.Application()
+    app.router.add_get("/{info}", info)
+    app.router.add_post("/generate", generate)
+    async with TestServer(app) as server, httpx.AsyncClient(trust_env=False, timeout=5) as client:
+        url = str(server.make_url("/")).rstrip("/")
+        relay, worker = await genrm_router.start_managed_relay(
+            "127.0.0.1", url, dp_size=1, api_key=router.api_key, engine_key=None, model="judge"
+        )
+        try:
+            route = await asyncio.to_thread(
+                router.start, [worker], model="judge", dp_size=1, engine_urls=(url,), timeout=25
+            )
+            for token, expected in [(0, 400)] * 11 + [(1, 200)]:
+                response = await client.post(
+                    route.url + "/generate",
+                    json={"input_ids": [token], "sampling_params": {"max_new_tokens": 1}},
+                    headers=route.headers(),
+                )
+                assert response.status_code == expected
+            assert response.json()["text"] == "ok"
+        finally:
+            await asyncio.to_thread(router.stop)
+            await relay.cleanup()

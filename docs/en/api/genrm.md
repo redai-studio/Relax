@@ -20,7 +20,7 @@ For a fixed pool of judges, the GenRM Serve deployment selects an instance by th
 
 - `POST /generate` retains its request and response formats. Serve templates and tokenizes text. The engine handles image inputs.
 - `POST /v1/chat/completions` accepts non-streaming OpenAI chat requests. Omit `model` or use the selected instance's served name. Use `X-SMG-Routing-Key` for replica affinity.
-- Each engine runs one relay on its HTTP head. The native router assigns new keys to a least-loaded engine and attention DP rank. The relay translates the rank into a header for chat. After recovery the manager registers the current heads and tries to reuse the router port.
+- Each engine runs one relay on its HTTP head. The native router assigns new keys to a least-loaded engine and attention DP rank. The relay translates the rank into a header for chat. Text generation uses `routed_dp_rank`. The manager stops the router before offload and registers the current heads on recovery. It picks another port if the previous one is busy.
 - Partial GenRM generates through the same router. Each head receives aborts for the pending request IDs only, so other requests in the pool can continue. The `--genrm-backend rollout` option keeps using the policy service.
 
 ### Colocated Mode
@@ -75,6 +75,8 @@ The example publishes status, conditions, and scale history at `/autoscaler-genr
 ## Standalone OpenAI routing
 
 For a pool of independently served SGLang judges, `relax.backends.sglang.genrm_router` exposes non-streaming `POST /v1/chat/completions`. This deployment runs separately from Ray Serve. Use the native SGLang Router shipped in the Relax image. All engines in a pool must serve the same model alias and have the same number of routable data-parallel ranks.
+
+Relays verify the DP width in `/server_info` during registration. Before forwarding each request, the relay checks the current `served_model_name` from the local engine’s `/model_info`, falling back to `model_path`. Missing metadata or a mismatched model blocks the request. Use distinct served names for different checkpoints. The router keeps health checks enabled and disables the circuit breaker that counts client 4xx responses as worker failures.
 
 Set `GENRM_ROUTER_API_KEY` to the same private value on the gateway and relays. Set a separate `GENRM_CLIENT_API_KEY` on the gateway for clients. If omitted, the gateway uses the router key. A relay can use `GENRM_ENGINE_API_KEY` to authenticate to its own engine. Keep engine and router ports private and use a trusted network for the relays.
 

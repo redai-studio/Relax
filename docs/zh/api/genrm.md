@@ -20,7 +20,7 @@ GenRM（生成式奖励模型）服务提供基于 LLM 的响应评估。它以 
 
 - `POST /generate` 保留原有输入和返回格式。纯文本请求由服务套用聊天模板并分词，图文请求由引擎处理视觉输入。
 - `POST /v1/chat/completions` 支持非流式 OpenAI 聊天请求。可省略 `model`，如填写则需与所选实例的服务模型名一致。可通过 `X-SMG-Routing-Key` 让相关请求优先使用同一副本。
-- 每个引擎只在提供 HTTP 服务的主节点启动一个转发进程。原生 Router 按负载为新键分配引擎和注意力 DP 副本，转发进程将聊天请求的 DP 编号转换为引擎请求头。引擎重建后，管理器按当前可用的主节点重新注册，优先复用原入口端口。
+- 每个引擎只在提供 HTTP 服务的主节点启动一个转发进程。原生 Router 按负载为新键分配引擎和注意力 DP 副本，转发进程将聊天请求的 DP 编号转换为引擎请求头。文本请求使用 `routed_dp_rank`。管理器在卸载显存前停止 Router，恢复时重新注册可用主节点。若原端口已被占用，管理器会分配新端口。
 - 断点续判使用同一 Router 生成，中止时将未完成请求的 ID 发给该实例的各主节点，避免中止同一组引擎上的其他请求。`--genrm-backend rollout` 仍使用策略模型的推理服务。
 
 ### 共置模式
@@ -75,6 +75,8 @@ genrm_autoscalers:
 ## 独立部署的 OpenAI 路由
 
 如果已经单独部署了多台 SGLang 评分引擎，可以通过 `relax.backends.sglang.genrm_router` 提供非流式 `POST /v1/chat/completions`。这种部署方式独立于 Ray Serve。请使用 Relax 镜像自带的原生 SGLang Router。同一组引擎需要使用相同的服务模型名和相同的可路由 DP 数。
+
+注册时，转发进程会核对 `/server_info` 中的 DP 宽度。转发每个请求前，它通过本机引擎的 `/model_info` 核对当前 `served_model_name`，缺省时使用 `model_path`。模型名不符或无法取得元数据时，请求会失败。不同权重请使用不同的服务名。Router 保留健康检查，并关闭会把客户端 4xx 计入副本故障的熔断器。
 
 在网关和各转发进程上配置相同的私密环境变量 `GENRM_ROUTER_API_KEY`。建议在网关另设 `GENRM_CLIENT_API_KEY` 供客户端使用，省略时沿用路由密钥。引擎开启鉴权时，在它所在的机器设置 `GENRM_ENGINE_API_KEY`。请保持引擎和原生路由端口私有，并在可信网络中部署转发进程。
 

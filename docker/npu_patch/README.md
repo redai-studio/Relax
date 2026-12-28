@@ -50,7 +50,7 @@ The [launcher](../../examples/models/deepseek-v41/scripts/start-genrm-910c.sh) s
 
 The launcher uses TP16, EP16 and attention DP16. AscendOps routes image tokens with the vision-specific expert bias. Prefill quantizes the activations to INT8 before AllGather and carries their scales alongside them. Decode uses low-latency dispatch.
 
-On 910C, `SGLANG_NPU_DSV41_FASTPATH=1` also fuses the final mHC multiply, add and BF16 conversion after FP32 batched matrix multiplication. Large INT8 Engram lookups read only rows owned by the local shard. Unsupported layouts retain the existing implementations.
+On 910C, `SGLANG_NPU_DSV41_FASTPATH=1` also fuses the final mHC multiply, add and BF16 conversion after FP32 batched matrix multiplication. Large INT8 Engram lookups read only rows owned by the local shard. On NPU, Engram uses `torch.where` for image token IDs and local row indices to avoid INT64 `MaskedFill` during graph capture. Unsupported layouts retain the existing implementations.
 
 ### Engine settings
 

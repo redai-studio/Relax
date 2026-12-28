@@ -165,6 +165,9 @@ class _RouteCache:
                 raise RuntimeError("GenRM router discovery is cooling down")
             try:
                 self._route = await manager.get_genrm_route.remote()
+            except GenRMUnavailable:
+                # A normal offload window must not delay the first request after onload.
+                raise
             except Exception:
                 self._retry_after = time.monotonic() + Envs.GENRM_ENGINE_CACHE_REFRESH_COOLDOWN_S
                 raise

@@ -7,6 +7,7 @@ router. Only the native router assigns workers and data-parallel ranks.
 
 import argparse
 import asyncio
+import errno
 import hashlib
 import hmac
 import json
@@ -89,6 +90,9 @@ def router_args(
         max_idle_secs=600,
         api_key=api_key,
         disable_retries=True,
+        # Router 0.3.2 counts invalid client prompts (4xx) as worker failures.
+        # Keep periodic health checks enabled to remove unhealthy engines.
+        disable_circuit_breaker=True,
         history_backend="none",
         log_level="warn",
         worker_startup_check_interval=3,
@@ -118,7 +122,7 @@ def _registered(workers: list[dict], expected: set[str], model: str) -> bool:
 
 
 class ManagedGenRMRouter:
-    """Owned by one GenRMManager. Keep the endpoint stable across engine rebuilds."""
+    """Owned by one GenRMManager. Prefer the same endpoint across engine rebuilds."""
 
     def __init__(self) -> None:
         self.api_key = secrets.token_urlsafe(32)
@@ -146,11 +150,15 @@ class ManagedGenRMRouter:
         host = get_host_info()[1].strip("[]")
         # Avoid fixed port collisions when several GenRM instances start together.
         family = socket.AF_INET6 if ":" in host else socket.AF_INET
-        with (
-            socket.create_server((host, self._port), family=family) as sock,
-            socket.create_server(("127.0.0.1", 0)) as metrics,
-        ):
-            self._port = sock.getsockname()[1]
+        try:
+            listener = socket.create_server((host, self._port), family=family)
+        except OSError as error:
+            if not self._port or error.errno != errno.EADDRINUSE:
+                raise
+            logger.info("GenRM router port %d is in use after restart, allocating a new port", self._port)
+            listener = socket.create_server((host, 0), family=family)
+        with listener, socket.create_server(("127.0.0.1", 0)) as metrics:
+            self._port = listener.getsockname()[1]
             metrics_port = metrics.getsockname()[1]
         config = router_args(
             workers, api_key=self.api_key, port=self._port, prometheus_port=metrics_port, timeout=1800
@@ -252,13 +260,13 @@ def prepare_chat_request(data: dict[str, Any], model: str) -> dict[str, Any]:
     return payload
 
 
-async def _payload(request: web.Request) -> dict[str, Any]:
+async def _payload(request: web.Request, *, chat: bool = True) -> dict[str, Any]:
     try:
         data = await request.json()
     except ValueError:
         raise web.HTTPBadRequest(text="Invalid JSON") from None
-    if not isinstance(data, dict) or not data.get("model") or data.get("stream"):
-        raise web.HTTPBadRequest(text="Expected a non-streaming chat request with a model")
+    if not isinstance(data, dict) or data.get("stream") or (chat and not data.get("model")):
+        raise web.HTTPBadRequest(text="Invalid non-streaming GenRM request")
     return data
 
 
@@ -284,7 +292,7 @@ def create_relay(
     api_key: str,
     engine_key: str | None = None,
     timeout: int = 3600,
-    allow_generate: bool = False,
+    managed_model: str | None = None,
 ) -> web.Application:
     """Translate native router DP assignments to the SGLang chat API."""
     engine_url = _base_url(engine_url)
@@ -292,24 +300,59 @@ def create_relay(
         raise ValueError("DP size must be positive")
     app = _proxy(api_key, engine_key, timeout)
 
-    async def info(request: web.Request) -> web.Response:
-        async with request.app[_CLIENT].get(engine_url + request.path, timeout=20, allow_redirects=False) as response:
-            if request.path == "/health" or response.status != 200:
-                return web.Response(status=response.status)
+    async def metadata(request: web.Request, path: str) -> dict[str, Any]:
+        async with request.app[_CLIENT].get(engine_url + path, timeout=20, allow_redirects=False) as response:
+            if response.status != 200:
+                raise web.HTTPServiceUnavailable(text="GenRM metadata unavailable")
             try:
                 data = await response.json()
             except ValueError:
                 raise web.HTTPBadGateway from None
-            if not isinstance(data, dict):
-                raise web.HTTPBadGateway
-            # Never register engine credentials or its full launch configuration.
-            return web.json_response({k: data[k] for k in _DISCOVERY_FIELDS if k in data})
+        if not isinstance(data, dict):
+            raise web.HTTPBadGateway
+        return data
 
-    async def chat(request: web.Request) -> web.Response:
-        data = await _payload(request)
+    async def info(request: web.Request) -> web.Response:
+        if request.path == "/health":
+            async with request.app[_CLIENT].get(
+                engine_url + request.path, timeout=20, allow_redirects=False
+            ) as response:
+                return web.Response(status=response.status)
+        data = await metadata(request, request.path)
+        if request.path == "/server_info":
+            # Match discover_dp.rs for both legacy DP and split attention DP.
+            replicas, attention = data.get("dp_size"), data.get("attn_dp_size", 1)
+            if (
+                type(replicas) is not int
+                or type(attention) is not int
+                or (replicas, attention) not in ((1, dp_size), (dp_size, 1))
+            ):
+                raise web.HTTPServiceUnavailable(text="Inconsistent GenRM DP width")
+        # Never register engine credentials or its full launch configuration.
+        return web.json_response({k: data[k] for k in _DISCOVERY_FIELDS if k in data})
+
+    async def check_model(request: web.Request, expected: str) -> None:
+        # SGLang echoes the client's model in chat responses. /model_info reads
+        # the live identity, including weight swaps, without polling schedulers.
+        current = await metadata(request, "/model_info")
+        actual = current.get("served_model_name") or current.get("model_path")
+        if (
+            not isinstance(actual, str)
+            or not actual
+            or actual != expected
+            or (managed_model and actual != managed_model)
+        ):
+            raise web.HTTPServiceUnavailable(text="Unexpected GenRM engine model")
+
+    def pop_rank(data: dict[str, Any]) -> int:
         ranks = [data.pop(k) for k in ("routed_dp_rank", "data_parallel_rank") if k in data]
         if not ranks or any(type(r) is not int or not 0 <= r < dp_size or r != ranks[0] for r in ranks):
             raise web.HTTPBadRequest(text="Missing or invalid DP rank")
+        return ranks[0]
+
+    async def chat(request: web.Request) -> web.Response:
+        data = await _payload(request)
+        rank = pop_rank(data)
         effort = data.get("reasoning_effort")
         if isinstance(effort, str):
             try:
@@ -320,20 +363,23 @@ def create_relay(
                 if not math.isfinite(numeric):
                     raise web.HTTPBadRequest(text="Invalid reasoning effort")
                 data["reasoning_effort"] = numeric
-        return await _forward(request, engine_url, data, {"X-Data-Parallel-Rank": str(ranks[0])})
+        await check_model(request, data["model"])
+        return await _forward(request, engine_url, data, {"X-Data-Parallel-Rank": str(rank)})
 
-    async def generate(request: web.Request) -> web.Response:
-        # The paired SGLang /generate parser accepts data_parallel_rank.
-        # Keep token IDs, logprobs and extension fields intact on the wire.
-        async with request.app[_CLIENT].post(
-            engine_url + "/generate",
-            data=await request.read(),
-            headers={"Content-Type": "application/json"},
-            allow_redirects=False,
-        ) as response:
-            return web.Response(status=response.status, body=await response.read(), content_type="application/json")
+    if managed_model:
 
-    if allow_generate:
+        async def generate(request: web.Request) -> web.Response:
+            data = await _payload(request, chat=False)
+            # The native router emits the old key. Turbo accepts only the canonical one.
+            data["routed_dp_rank"] = pop_rank(data)
+            await check_model(request, managed_model)
+            async with request.app[_CLIENT].post(
+                engine_url + "/generate", **aiohttp_json_post_kwargs(data), allow_redirects=False
+            ) as response:
+                return web.Response(
+                    status=response.status, body=await response.read(), content_type="application/json"
+                )
+
         app.router.add_post("/generate", generate)
     for path in ("/health", "/model_info", "/server_info"):
         app.router.add_get(path, info)
@@ -348,9 +394,10 @@ async def start_managed_relay(
     dp_size: int,
     api_key: str,
     engine_key: str | None,
+    model: str,
 ) -> tuple[web.AppRunner, str]:
     """Run one adapter on the existing engine actor's background loop."""
-    app = create_relay(engine_url, dp_size=dp_size, api_key=api_key, engine_key=engine_key, allow_generate=True)
+    app = create_relay(engine_url, dp_size=dp_size, api_key=api_key, engine_key=engine_key, managed_model=model)
     runner = web.AppRunner(app, access_log=None, handler_cancellation=True, shutdown_timeout=2)
     await runner.setup()
     try:

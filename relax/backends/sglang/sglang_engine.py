@@ -2650,6 +2650,7 @@ class GenRMEngine(SGLangEngine):
                     dp_size=self._judge_dp,
                     api_key=router_key,
                     engine_key=self._judge_api_key,
+                    model=self._judge_model,
                 )
             )
         return self._relay_url, engine_url, self._judge_model, self._judge_dp

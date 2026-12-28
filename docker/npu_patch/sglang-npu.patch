@@ -1345,7 +1345,7 @@ index d13e31e..d722d93 100644
 
          forward_batch.dp_local_start_pos = local_start_pos
 diff --git a/python/sglang/srt/layers/engram.py b/python/sglang/srt/layers/engram.py
-index aa59ce4f22..5a26739f10 100644
+index aa59ce4f22..5b770503f3 100644
 --- a/python/sglang/srt/layers/engram.py
 +++ b/python/sglang/srt/layers/engram.py
 @@ -24,6 +24,7 @@ import numpy as np
@@ -1356,7 +1356,25 @@ index aa59ce4f22..5a26739f10 100644
  from sglang.kernels.ops.communication.engram_gather_peer import engram_gather_peer
  from sglang.kernels.ops.embeddings.engram_gate import fused_engram_gate
  from sglang.kernels.ops.embeddings.engram_gather import (
-@@ -1571,6 +1572,18 @@ class EngramEmbedding(nn.Module):
+@@ -570,9 +571,14 @@ class EngramHasher(nn.Module):
+         with multimodal pad ids read as the image token."""
+         if self.image_token_id is not None:
+             # Scheduler-provided history still carries the multimodal pad ids.
+-            tokens = tokens.masked_fill(
+-                tokens >= MM_PAD_SHIFT_VALUE, self.image_token_id
+-            )
++            # INT64 MaskedFill dispatches to AI CPU during graph capture on A3.
++            is_image = tokens >= MM_PAD_SHIFT_VALUE
++            if tokens.device.type == "npu":
++                tokens = torch.where(
++                    is_image, torch.full_like(tokens, self.image_token_id), tokens
++                )
++            else:
++                tokens = tokens.masked_fill(is_image, self.image_token_id)
+             # Once a lookback hits an image, every older predecessor is PAD.
+             blocked = (
+                 (blocked | (tokens == self.image_token_id))
+@@ -1571,15 +1577,42 @@ class EngramEmbedding(nn.Module):
          if self.rows == 0:
              return self.new_rows(indices).zero_()
          if self.host_table is None and not _cuda_kernels(indices):
@@ -1374,8 +1392,12 @@ index aa59ce4f22..5a26739f10 100644
 +                    return out
              local = indices - self.row_start
              owned = (local >= 0) & (local < self.rows)
-             local = local.masked_fill(~owned, 0)
-@@ -1578,8 +1591,20 @@ class EngramEmbedding(nn.Module):
+-            local = local.masked_fill(~owned, 0)
++            if local.device.type == "npu":
++                local = torch.where(owned, local, torch.zeros_like(local))
++            else:
++                local = local.masked_fill(~owned, 0)
+             weight, scale = self.weight, self.scale
              if weight.dtype == torch.int8:
                  # Only the requested rows are dequantized, using graph-safe
                  # INT8/UINT8 gathers and FP32 arithmetic (no FP8 casts on A3).

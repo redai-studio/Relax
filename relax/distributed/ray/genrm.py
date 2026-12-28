@@ -37,6 +37,7 @@ from relax.distributed.ray.genrm_elastic import (
 from relax.distributed.ray.multi_engine_manager import MultiEngineManager, _is_engine_dead  # noqa: F401
 from relax.distributed.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, Lock
 from relax.utils.env import Envs
+from relax.utils.genrm_client import GenRMUnavailable
 from relax.utils.http_utils import init_http_client
 from relax.utils.logging_utils import get_logger
 from relax.utils.utils import get_ray_accelerator_kwargs
@@ -348,7 +349,7 @@ class GenRMManager(_GenRMEnginePool):
         if self._router is None:
             raise RuntimeError("Elastic GenRM requests must use an engine lease")
         if not self._onloaded:
-            raise RuntimeError("GenRM engines are offloaded")
+            raise GenRMUnavailable("GenRM engines are offloaded")
         if self._router.running and self._router.route is not None:
             return self._router.route
         heads = [engine for engine in self.engines if engine is not None]
@@ -392,7 +393,10 @@ class GenRMManager(_GenRMEnginePool):
         self._publish_baseline(offloaded=False)
 
     def offload(self) -> None:
-        # Stop routing first, then exclude any engines retired during release.
+        # Serve replicas cache the endpoint. Stop accepting requests before
+        # any head releases memory, including when all engines are healthy.
+        if self._router is not None:
+            self._router.stop()
         self._publish_baseline(offloaded=True)
         super().offload()
         self._publish_baseline(offloaded=True)
