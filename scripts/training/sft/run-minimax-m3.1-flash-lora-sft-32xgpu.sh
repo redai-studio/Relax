@@ -115,7 +115,7 @@ MISC_ARGS=(
    --sft-chunked-logits
    --recompute-loss-function
    --empty-unused-memory-level 1
-   --sft-logits-chunk-size 256
+   --log-probs-chunk-size 256
 )
 
 RUNTIME_ENV_JSON=$(jq -c '.env_vars.PYTORCH_ALLOC_CONF = "expandable_segments:True"' <<< "$RUNTIME_ENV_JSON")

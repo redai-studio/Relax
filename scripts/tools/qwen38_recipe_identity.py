@@ -51,7 +51,7 @@ def build_profile_identity(train_env: dict[str, str], argv: list[str]) -> dict[s
         key: value
         for key, value in train_env.items()
         if key.startswith(("RELAX_QWEN38_", "RELAX_SFT_", "QWEN38_PLE_", "QWEN38_DOSA_"))
-        or key in {"RELAX_QSA_EXACT_FRESH_MODE", "MCORE_QSA_SPARSE_BACKEND"}
+        or key in {"RELAX_SELECTIVE_LOGITS", "RELAX_QSA_EXACT_FRESH_MODE", "MCORE_QSA_SPARSE_BACKEND"}
     }
     return {"backend_profile": "mok-fsdp-bf16", "argv": semantic, "features": features}
 
@@ -98,9 +98,18 @@ def validate_recipe_identity(
         saved_identity = json.loads(manifest.read_text())
         if identity.get("profile") and saved_identity.get("profile"):
             saved_identity["extra_args"] = _without_save_interval(saved_identity.get("extra_args", []))
-            if saved_identity["profile"].get("backend_profile") == "mok-bf16-ddp":
+            # Normalize names in saved manifests only. Leave the source checkpoint untouched.
+            profile = saved_identity["profile"]
+            features = profile["features"]
+            if "RELAX_SFT_SELECTIVE_LOGITS" in features:
+                features["RELAX_SELECTIVE_LOGITS"] = features.pop("RELAX_SFT_SELECTIVE_LOGITS")
+            for argv in (profile["argv"], saved_identity["extra_args"]):
+                for i, arg in enumerate(argv):
+                    if arg.partition("=")[0] == "--sft-logits-chunk-size":
+                        argv[i] = arg.replace("--sft-logits-chunk-size", "--log-probs-chunk-size", 1)
+            if profile.get("backend_profile") == "mok-bf16-ddp":
                 # Earlier DDP recipes recorded an unused LCE environment variable.
-                saved_identity["profile"].get("features", {}).pop("RELAX_SFT_FUSED_LCE_CHUNK_SIZE", None)
+                features.pop("RELAX_SFT_FUSED_LCE_CHUNK_SIZE", None)
         if saved_identity != identity:
             raise ValueError(
                 "Resume recipe differs from the saved configuration; keep context length, data and training settings unchanged"

@@ -106,7 +106,7 @@ ENV_ARGS=(
     "RELAX_QWEN38_RETAIN_QSA_ATTENTION=${RELAX_QWEN38_RETAIN_QSA_ATTENTION:-1}"
     "RELAX_QWEN38_QSA_RETENTION_POLICY=${RELAX_QWEN38_QSA_RETENTION_POLICY:-last_stage_l48}"
     RELAX_SFT_FUSED_LINEAR_CE=0
-    RELAX_SFT_SELECTIVE_LOGITS=1
+    RELAX_SELECTIVE_LOGITS=1
     RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS=1
     RELAX_SFT_ASSISTANT_MEDIA_TAGS_AS_TEXT=1
     RELAX_LOGPROB_CE_IMPL=te
@@ -204,7 +204,7 @@ PARALLEL_ARGS=(
     --colocate
     --no-offload-train
     --sft-chunked-logits
-    --sft-logits-chunk-size 3072
+    --log-probs-chunk-size 3072
     --recompute-granularity full
     --recompute-method uniform
     --recompute-num-layers 1

@@ -362,14 +362,14 @@ def _grpo_chunked_mtp_enabled(args=None) -> bool:
 
 
 def _resolve_chunk_size() -> int:
-    """MTP head chunk size = --sft-logits-chunk-size (default 1024)."""
+    """MTP head chunk size = --log-probs-chunk-size (default 1024)."""
     try:
         from megatron.training.global_vars import get_args
 
         args = get_args()
     except Exception:
         args = None
-    cs = int(args.sft_logits_chunk_size or 1024) if args is not None else 1024
+    cs = int(args.log_probs_chunk_size or 1024) if args is not None else 1024
     return cs if cs > 0 else 1024
 
 
@@ -525,7 +525,7 @@ def process_mtp_loss(
     # Keep the runtime layer mask for loss weighting and acceptance counts.
     selected_rows_by_depth = None
     if (
-        Envs.RELAX_SFT_SELECTIVE_LOGITS
+        Envs.RELAX_SELECTIVE_LOGITS
         and not derived_labels_from_input_ids
         and is_training
         and labels.ndim == 2

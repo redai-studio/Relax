@@ -6,7 +6,7 @@ from argparse import Namespace
 
 import pytest
 
-from relax.backends.megatron.model import _use_score_centering_response_head
+from relax.backends.megatron.model import _use_grpo_response_head, _use_score_centering_response_head
 
 
 def _args(**overrides):
@@ -29,30 +29,31 @@ def _args(**overrides):
     ],
 )
 def test_sc_response_head_rejects_incompatible_schedule(monkeypatch, option):
-    monkeypatch.setenv("RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", "1")
+    monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", "1")
     with pytest.raises(ValueError, match=option):
         _use_score_centering_response_head(_args(**{option: True}))
 
 
 @pytest.mark.parametrize("option", ["recompute_loss_function", "recompute_loss_function_use_reentrant"])
 def test_sc_response_head_requires_reentrant_checkpoint(monkeypatch, option):
-    monkeypatch.setenv("RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", "1")
+    monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", "1")
     with pytest.raises(ValueError, match="reentrant loss recomputation"):
         _use_score_centering_response_head(_args(**{option: False}))
 
 
 def test_sc_response_head_is_opt_in_and_leaves_other_algorithms_unchanged(monkeypatch):
-    monkeypatch.setenv("RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", "0")
+    monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", "0")
     assert not _use_score_centering_response_head(_args(overlap_grad_reduce=True))
-    monkeypatch.setenv("RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", "1")
+    monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", "1")
     assert _use_score_centering_response_head(_args())
+    assert not _use_grpo_response_head(_args(loss_type="policy_loss"))
     assert not _use_score_centering_response_head(_args(advantage_estimator="grpo", overlap_grad_reduce=True))
 
 
 def test_combined_schedule_is_rejected_at_train_entry_before_mutation(monkeypatch):
     from relax.backends.megatron import model as module
 
-    monkeypatch.setenv("RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", "1")
+    monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", "1")
     args = _args(overlap_moe_expert_parallel_comm=True)
     monkeypatch.setattr(module, "get_args", lambda: args)
 
@@ -71,7 +72,7 @@ def test_fp32_response_head_obeys_native_model_forward_signature(monkeypatch):
 
     from relax.backends.megatron import model as module
 
-    monkeypatch.setenv("RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", "1")
+    monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", "1")
     args = _args(
         bf16=False,
         fp16=False,

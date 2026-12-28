@@ -1178,7 +1178,7 @@ def _restore_micro_batch_output_order(values: list, micro_batch_indices: list[li
 
 
 def _use_score_centering_response_head(args: Namespace) -> bool:
-    if not Envs.RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD or args.advantage_estimator != "score_centering":
+    if not Envs.RELAX_SELECTIVE_LOGITS or args.advantage_estimator != "score_centering":
         return False
     for option in (
         "overlap_grad_reduce",
@@ -1196,7 +1196,11 @@ def _use_score_centering_response_head(args: Namespace) -> bool:
 
 
 def _use_grpo_response_head(args: Namespace) -> bool:
-    if not Envs.RELAX_GRPO_CHUNKED_LM_HEAD or getattr(args, "loss_type", None) != "policy_loss":
+    if (
+        not Envs.RELAX_SELECTIVE_LOGITS
+        or getattr(args, "loss_type", None) != "policy_loss"
+        or args.advantage_estimator != "grpo"
+    ):
         return False
     if not use_response_only_fp32_logits(args) or getattr(args, "qkv_format", None) != "thd":
         raise ValueError("Chunked GRPO head requires packed GRPO with response-only FP32 logits")

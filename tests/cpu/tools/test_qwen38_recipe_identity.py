@@ -110,7 +110,7 @@ def test_resume_accepts_legacy_save_interval_extras(tmp_path, extra):
 
 def test_profile_allows_output_and_logging_changes_but_keeps_training_features(tmp_path):
     settings = {"model": "/weights", "data": "/data"}
-    env = {"RELAX_SFT_SELECTIVE_LOGITS": "1", "CLEARML_CACHE_DIR": "/old"}
+    env = {"RELAX_SELECTIVE_LOGITS": "1", "CLEARML_CACHE_DIR": "/old"}
     argv = ["--num-rollout", "200", "--save", "/old", "--save-interval", "100", "--tb-experiment-name", "old"]
     source = saved(tmp_path, build_recipe_identity(settings, [], build_profile_identity(env, argv)))
     changed_env = dict(env, CLEARML_CACHE_DIR="/new")
@@ -124,10 +124,22 @@ def test_profile_allows_output_and_logging_changes_but_keeps_training_features(t
     ]
     value = build_recipe_identity(settings, [], build_profile_identity(changed_env, changed_argv))
     validate_recipe_identity(tmp_path / "target", source, value, resume=True, dry_run=True)
-    changed_env["RELAX_SFT_SELECTIVE_LOGITS"] = "0"
+    changed_env["RELAX_SELECTIVE_LOGITS"] = "0"
     value = build_recipe_identity(settings, [], build_profile_identity(changed_env, changed_argv))
     with pytest.raises(ValueError, match="differs from the saved"):
         validate_recipe_identity(tmp_path / "target", source, value, resume=True, dry_run=True)
+
+
+def test_resume_preserves_chunk_size_across_logits_rename(tmp_path):
+    previous = identity(extra=("--sft-logits-chunk-size", "512"))
+    previous["profile"]["features"]["RELAX_SFT_SELECTIVE_LOGITS"] = "1"
+    source = saved(tmp_path, previous)
+    current = identity(extra=("--log-probs-chunk-size", "512"))
+    current["profile"]["features"]["RELAX_SELECTIVE_LOGITS"] = "1"
+    validate_recipe_identity(source, source, current, resume=True, dry_run=True)
+    current["profile"]["argv"][-1] = "1024"
+    with pytest.raises(ValueError, match="differs from the saved"):
+        validate_recipe_identity(source, source, current, resume=True, dry_run=True)
 
 
 def test_resume_requires_both_files_and_rejects_occupied_output(tmp_path):

@@ -459,7 +459,7 @@ def _chunked_grpo_log_probs(
 ) -> dict[str, list[torch.Tensor]]:
     """Recompute the projection and score together without saving any vocab
     buffers."""
-    chunk_size = getattr(args, "sft_logits_chunk_size", 1024) or 1024
+    chunk_size = getattr(args, "log_probs_chunk_size", 1024) or 1024
     if chunk_size <= 0:
         chunk_size = 1024
     if (
@@ -530,14 +530,14 @@ def _score_sft_responses(
             raise ValueError("Chunked SFT recomputation requires deferred head-bucket sync for gradient overlap")
         if getattr(args, "defer_embedding_wgrad_compute", False):
             raise ValueError("Chunked SFT recomputation requires deferred embedding wgrad off")
-    sft_chunk_size = args.sft_logits_chunk_size
+    sft_chunk_size = args.log_probs_chunk_size
     if sft_chunk_size <= 0:
         sft_chunk_size = 1024
 
     res = {"log_probs": []}
     if gather_topk_token_ids is not None:
         res["topk_log_probs"] = []
-    if not Envs.RELAX_SFT_SELECTIVE_LOGITS:
+    if not Envs.RELAX_SELECTIVE_LOGITS:
         selective_logit_rows = None
     for sample_idx, (hidden, tokens) in enumerate(responses):
         full_rows = hidden.size(0)
@@ -645,11 +645,10 @@ def get_log_probs_and_entropy(
         dynamic_cp_rank: Rank within that group used to identify local response rows.
         lm_head_forward: If set, ``logits`` is actually hidden_states; we defer
             the lm_head into this loss path and chunk the matmul at
-            ``args.sft_logits_chunk_size`` so the full ``[B, S, V/TP]`` logits
+            ``args.log_probs_chunk_size`` so the full ``[B, S, V/TP]`` logits
             never materialize. SFT requires ``with_entropy=False`` and
-            ``with_topk=False``. Score centering uses ``args.log_probs_chunk_size``
-            and supports entropy plus scoring saved candidate IDs; collecting
-            new per-rank top-k indices is unsupported.
+            ``with_topk=False``. Score centering supports entropy and saved
+            candidate IDs but cannot collect new per-rank top-k indices.
         selective_logit_rows: Per-sample pairs of local response length and row indices
             to project through the deferred SFT head.
         use_rollout_sampling_replay: Normalize log-probabilities over the candidates retained during rollout.

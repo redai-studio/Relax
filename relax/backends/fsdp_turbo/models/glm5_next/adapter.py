@@ -23,20 +23,16 @@ _KNOWN_GLM5_LAYER_TYPES = frozenset(
 
 
 def resolve_glm5_ce_chunk_rows(args: Any) -> int:
-    """Return supervised-token FP32 CE chunk size, keeping 4096 unless opted
-    in.
-
-    Note: ``--sft-logits-chunk-size`` defaults to 1024 in the argument parser even
-    when omitted, so we honor it only when ``--sft-chunked-logits`` is explicitly
-    enabled.
-    """
+    """Keep 4096 rows unless chunked SFT opts into the shared projection budget."""
     if bool(getattr(args, "sft_chunked_logits", False)):
-        raw = getattr(args, "sft_logits_chunk_size", None)
+        raw = getattr(args, "log_probs_chunk_size", None)
         if raw is not None:
             chunk_rows = int(raw)
+            if chunk_rows == -1:
+                return 1024
             if chunk_rows <= 0:
                 raise ValueError(
-                    f"GLM-5.3-Flash --sft-logits-chunk-size must be positive when --sft-chunked-logits is set, got {raw}"
+                    f"GLM-5.3-Flash --log-probs-chunk-size must be positive when --sft-chunked-logits is set, got {raw}"
                 )
             return chunk_rows
     return _CE_CHUNK_ROWS

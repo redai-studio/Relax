@@ -110,7 +110,7 @@ def test_chunked_mtp_process_uses_rolled_supervision_and_head_gradient_policy(mo
         task_type="causal_lm",
         enable_mtp_training=True,
         sft_chunked_logits=not is_grpo,
-        sft_logits_chunk_size=2,
+        log_probs_chunk_size=2,
         mtp_detach_paths=["lm-head"] if is_grpo else [],
     )
     config = SimpleNamespace(
@@ -206,7 +206,7 @@ def test_process_mtp_loss_records_multi_depth_gated_residual_ce_in_order(monkeyp
         task_type="causal_lm",
         enable_mtp_training=True,
         sft_chunked_logits=not is_grpo,
-        sft_logits_chunk_size=2,
+        log_probs_chunk_size=2,
         mtp_detach_paths=["lm-head"] if is_grpo else [],
     )
     config = SimpleNamespace(

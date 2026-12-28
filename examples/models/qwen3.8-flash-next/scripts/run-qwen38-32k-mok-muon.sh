@@ -102,7 +102,7 @@ ENV_ARGS=(
     TORCHINDUCTOR_AUTOTUNE_LOCAL_CACHE=1
     "RELAX_AUTOTUNE_LOG_DIR=${RELAX_AUTOTUNE_LOG_DIR-${SAVE_DIR}/autotune}"
     RELAX_QWEN38_HC_FUSED_MIX=1
-    RELAX_SFT_SELECTIVE_LOGITS=1
+    RELAX_SELECTIVE_LOGITS=1
     RELAX_QWEN38_QSA_TP_SELECTOR=1
     RELAX_QWEN38_QSA_FUSED_SELECTOR=0
     RELAX_QWEN38_QSA_GROUPED_BACKWARD_WARPS=4
@@ -163,7 +163,7 @@ PARALLEL_ARGS=(
     --colocate
     --no-rope-fusion
     --sft-chunked-logits
-    --sft-logits-chunk-size 2048
+    --log-probs-chunk-size 2048
     --recompute-granularity full
     --recompute-method uniform
     --recompute-num-layers 2

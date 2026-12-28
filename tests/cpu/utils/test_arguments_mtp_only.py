@@ -113,7 +113,7 @@ def _args(arguments_module, **overrides) -> SimpleNamespace:
         "qwen38_sft_mok_packing": False,
         "sft_async_prepack": False,
         "sft_train_data_prefetch": False,
-        "sft_logits_chunk_size": 1024,
+        "log_probs_chunk_size": 1024,
         "overlap_moe_expert_parallel_comm": False,
         "fully_async": False,
         "hybrid": False,
