@@ -208,14 +208,13 @@ def should_bypass_main_output_layer(args: Namespace) -> bool:
 
 
 def should_use_sft_chunked(args: Namespace) -> bool:
-    """Return whether regular SFT explicitly enabled chunked language-model
-    logits."""
+    """Return whether SFT projects the LM head in chunks."""
     return is_sft_mode(args) and args.sft_chunked_logits
 
 
 def should_use_sft_selective_logits(args: Namespace, qkv_format: str) -> bool:
     """Enable supervised-row projection for chunked THD SFT."""
-    return Envs.RELAX_SFT_SELECTIVE_LOGITS and qkv_format == "thd" and should_use_sft_chunked(args)
+    return Envs.RELAX_SELECTIVE_LOGITS and qkv_format == "thd" and should_use_sft_chunked(args)
 
 
 def sft_partition_prefix(args: Namespace) -> str:

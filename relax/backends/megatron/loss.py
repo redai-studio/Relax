@@ -394,7 +394,7 @@ def _chunked_log_probs(
                 chunk_logits[:, 0], targets, [(0, targets.size(0))], tp_group, args=args, with_entropy=with_entropy
             )
             return values, entropy
-        if allow_fused_ce and ce_implementation("LOGPROB") == "te":
+        if allow_fused_ce and ce_implementation() == "te":
             if args.rollout_temperature != 1.0:
                 raise ValueError("TE logprob CE requires rollout_temperature=1")
             return -te_cross_entropy(chunk_logits, targets.unsqueeze(1), tp_group).squeeze(1), None
@@ -543,7 +543,7 @@ def _score_sft_responses(
     res = {"log_probs": []}
     if gather_topk_token_ids is not None:
         res["topk_log_probs"] = []
-    if not Envs.RELAX_SFT_SELECTIVE_LOGITS:
+    if not Envs.RELAX_SELECTIVE_LOGITS:
         selective_logit_rows = None
     for sample_idx, (hidden, tokens) in enumerate(responses):
         full_rows = hidden.size(0)

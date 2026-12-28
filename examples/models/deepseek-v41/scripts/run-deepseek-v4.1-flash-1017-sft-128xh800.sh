@@ -157,7 +157,7 @@ for key, default in (("RELAX_DSV41_ENGRAM_TABLE_MODE", "mlock"),
                      ("MEGATRON_SYNC_SAVE_BOUNDED_STAGING", "1"), ("MEGATRON_SYNC_SAVE_STAGE_BYTES", "0")):
     env[key] = os.environ.get(key, env.get(key, default))
 # Forward both switches to detached Serve actors as well as the training workers.
-selective = ("RELAX_SFT_SELECTIVE_LOGITS", "RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS")
+selective = ("RELAX_SELECTIVE_LOGITS", "RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS")
 for key in selective:
     env[key] = os.environ.get(key, env.get(key, "1"))
 forward = os.environ.get("RELAX_PROPAGATE_ENV_VARS", "").split(",") + env.get("RELAX_PROPAGATE_ENV_VARS", "").split(",")

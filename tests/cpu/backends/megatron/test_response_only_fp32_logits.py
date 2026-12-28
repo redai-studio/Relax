@@ -182,9 +182,9 @@ def test_chunked_grpo_main_bypass_preserves_detached_mtp_calls(monkeypatch):
         mtp_detach_paths=("lm-head",),
         untie_embeddings_and_output_weights=True,
     )
-    monkeypatch.delenv("RELAX_RL_SELECTIVE_LOGITS", raising=False)
+    monkeypatch.delenv("RELAX_SELECTIVE_LOGITS", raising=False)
     assert not use_head(args)
-    monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", "1")
+    monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", "1")
     assert use_head(args)
     with pytest.raises(ValueError, match="detach"):
         use_head(_args(**(vars(args) | {"mtp_detach_paths": ()})))
@@ -374,7 +374,7 @@ def test_chunked_mtp_lora_sp_guard_covers_grpo_only_opt_in(monkeypatch):
         mtp_only_training=False,
         cross_entropy_loss_fusion=False,
     )
-    monkeypatch.delenv("RELAX_RL_SELECTIVE_LOGITS", raising=False)
+    monkeypatch.delenv("RELAX_SELECTIVE_LOGITS", raising=False)
     monkeypatch.delenv("RELAX_GRPO_CHUNKED_MTP_LOSS", raising=False)
     training._validate_chunked_mtp_lora_head(args, [chunk])
 

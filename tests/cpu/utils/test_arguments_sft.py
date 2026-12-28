@@ -229,6 +229,26 @@ def static_bshd_sft_args():
     return args
 
 
+@pytest.mark.parametrize("driver,worker,enabled", [("1", None, True), ("0", "1", True), ("1", "0", False)])
+def test_selective_sft_defers_the_head_in_the_training_env(
+    arguments_module, static_bshd_sft_args, monkeypatch, driver, worker, enabled
+):
+    from relax.engine.sft.runtime import should_bypass_main_output_layer, should_use_sft_selective_logits
+
+    args = static_bshd_sft_args
+    args.qkv_format = "thd"
+    args.use_dynamic_batch_size = True
+    monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", driver)
+    if worker is not None:
+        args.train_env_vars["RELAX_SELECTIVE_LOGITS"] = worker
+    arguments_module.relax_validate_args(args)
+
+    if worker is not None:
+        monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", worker)
+    assert should_bypass_main_output_layer(args) is enabled
+    assert should_use_sft_selective_logits(args, args.qkv_format) is enabled
+
+
 def test_static_bshd_sft_requires_bounded_samples(arguments_module, static_bshd_sft_args):
     arguments_module.relax_validate_args(static_bshd_sft_args)
     static_bshd_sft_args.sft_oversize_strategy = "keep"

@@ -55,7 +55,7 @@ SFT_ARGS=(
     --sft-oversize-strategy skip
     --sft-invalid-multimodal-strategy skip
     --sft-chunked-logits
-    --train-env-vars '{"RELAX_LOGPROB_CE_IMPL":"te","RELAX_SFT_SELECTIVE_LOGITS":"0","RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS":"0"}'
+    --train-env-vars '{"RELAX_CE_IMPL":"te","RELAX_SELECTIVE_LOGITS":"0","RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS":"0"}'
     --sft-prefetch-num-workers 16
     --qkv-format thd
     --use-dynamic-batch-size

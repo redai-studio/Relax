@@ -67,7 +67,7 @@ def test_chunked_log_probs_matches_dense_values_and_gradients(
 def test_chunked_log_probs_entropy_avoids_cross_entropy_only_backends(monkeypatch):
     backend, _ = _backend(monkeypatch)
     monkeypatch.setenv("RELAX_SFT_FUSED_LINEAR_CE", "1")
-    monkeypatch.setattr(backend, "ce_implementation", lambda _: "te")
+    monkeypatch.setenv("RELAX_CE_IMPL", "te")
 
     def unexpected_ce(*_):
         raise AssertionError("A cross-entropy-only backend cannot supply entropy")

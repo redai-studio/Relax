@@ -94,5 +94,5 @@ def _cold_mtp_worker(rank: int, rendezvous: str) -> None:
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires two GPUs for a sharded output head")
 def test_native_chunked_mtp_gathers_cold_untied_head(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "1")
-    monkeypatch.setenv("RELAX_MTP_CE_IMPL", "native")
+    monkeypatch.setenv("RELAX_CE_IMPL", "native")
     mp.spawn(_cold_mtp_worker, args=(f"file://{tmp_path / 'cold-mtp'}",), nprocs=2, join=True)

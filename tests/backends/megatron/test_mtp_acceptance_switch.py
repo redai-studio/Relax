@@ -16,7 +16,7 @@ def test_acceptance_switch_preserves_loss_and_gradients(monkeypatch, fused_ce, a
     from relax.backends.megatron import fused_linear_ce as fused
 
     torch.manual_seed(38)
-    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "1")
+    monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", "1")
     monkeypatch.setattr(patch, "_chunked_mtp_enabled", lambda: True)
     monkeypatch.setattr(patch, "_main_update_token_normalization_enabled", lambda: False)
     monkeypatch.setattr(patch, "_resolve_chunk_size", lambda: 3)

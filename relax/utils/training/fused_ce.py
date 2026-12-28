@@ -22,10 +22,10 @@ def logits_chunk_size(args: Namespace | None) -> int:
     return rows if rows > 0 else 1024
 
 
-def ce_implementation(branch: str) -> str:
-    value = getattr(Envs, f"RELAX_{branch}_CE_IMPL", "native")
+def ce_implementation() -> str:
+    value = Envs.RELAX_CE_IMPL
     if value not in ("native", "te"):
-        raise ValueError(f"Unsupported RELAX_{branch}_CE_IMPL={value!r}")
+        raise ValueError(f"Unsupported RELAX_CE_IMPL={value!r}")
     return value
 
 

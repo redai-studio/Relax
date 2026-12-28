@@ -118,7 +118,7 @@ def test_chunked_mtp_process_uses_rolled_supervision_and_head_gradient_policy(mo
     )
     monkeypatch.setattr(global_vars, "get_args", lambda: args)
     monkeypatch.setenv("RELAX_GRPO_CHUNKED_MTP_LOSS", "1")
-    monkeypatch.setattr(mtp, "ce_implementation", lambda _: "native")
+    monkeypatch.setenv("RELAX_CE_IMPL", "native")
     auxiliary_losses = []
     projected_rows = []
     monkeypatch.setattr(mtp.MTPLossAutoScaler, "apply", lambda hidden, loss: auxiliary_losses.append(loss) or hidden)
@@ -221,7 +221,7 @@ def test_process_mtp_loss_records_multi_depth_gated_residual_ce_in_order(monkeyp
     )
     monkeypatch.setattr(global_vars, "get_args", lambda: args)
     monkeypatch.setenv("RELAX_GRPO_CHUNKED_MTP_LOSS", "1" if is_grpo else "0")
-    monkeypatch.setattr(mtp, "ce_implementation", lambda _: "native")
+    monkeypatch.setenv("RELAX_CE_IMPL", "native")
     monkeypatch.setattr(mtp, "_COMPUTE_MTP_ACCEPTANCE_COUNTS", None)
     monkeypatch.setattr(mtp.MTPLossAutoScaler, "apply", lambda hidden, _loss: hidden)
     monkeypatch.setattr(mtp.parallel_state, "get_context_parallel_world_size", lambda: 1)
