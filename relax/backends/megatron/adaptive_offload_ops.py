@@ -35,6 +35,10 @@ def operator(module: torch.nn.Module, path: str) -> tuple[str, str] | None:
             if name in {"Linear", "LayerNormLinear"}:
                 return LINEAR, "te_linear"
         if name == "QSACoreAttention":
+            from relax.utils.env import Envs
+
+            if Envs.RELAX_QWEN38_QSA_MIXED_LONG_BACKEND == "grouped_cp":
+                return CORE, "grouped_cp"
             return CORE, "qsa"
         if cls is torch.nn.Linear or (
             cls.__module__.startswith("megatron.core.tensor_parallel")
@@ -157,14 +161,21 @@ def _grouped_gemm(fn: Callable) -> Callable:
     return gemm
 
 
-def _cute_fwd(fn: Callable) -> Callable:
+def _qsa_fwd(fn: Callable, backend: str) -> Callable:
+    """Reuse only local attention results. CP collectives and autograd setup run on both passes."""
+
     @wraps(fn)
     def call(*args: Any, **kwargs: Any) -> Any:
         scope = _ACTIVE.get()
         if scope is None or scope[3] != CORE:
             return fn(*args, **kwargs)
         runtime, key, replay, _ = scope
-        return runtime.kernel(key, replay, ("cute", _signature(args[:3])), lambda: fn(*args, **kwargs))
+        if backend == "grouped_cp":
+            # Index shape and kernel parameters can differ even when Q/K/V shapes match.
+            signature = (backend, _signature(args[:4]), tuple(args[4].items()), tuple(args[5].items()))
+        else:
+            signature = ("cute", _signature(args[:3]))
+        return runtime.kernel(key, replay, signature, lambda: fn(*args, **kwargs))
 
     return call
 
@@ -210,11 +221,15 @@ def install_backend(backend: str) -> None:
         from transformer_engine.pytorch.module import grouped_linear
 
         grouped_linear.general_grouped_gemm = _grouped_gemm(grouped_linear.general_grouped_gemm)
+    elif backend == "grouped_cp":
+        from relax.models.qwen3_8.ops.qsa_mixed_ops import grouped
+
+        grouped._grouped_forward = _qsa_fwd(grouped._grouped_forward, backend)
     elif backend == "qsa":
         from relax.models.qwen3_8.ops import qsa_triton_v2
         from relax.models.qwen3_8.ops.qsa_cute import cute_qsa_attn
 
-        cute_qsa_attn.qsa_cute_fwd = _cute_fwd(cute_qsa_attn.qsa_cute_fwd)
+        cute_qsa_attn.qsa_cute_fwd = _qsa_fwd(cute_qsa_attn.qsa_cute_fwd, backend)
         qsa_triton_v2._Attention.forward = staticmethod(_triton_fwd(qsa_triton_v2))
 
 

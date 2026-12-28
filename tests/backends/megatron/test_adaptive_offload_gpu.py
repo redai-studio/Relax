@@ -187,6 +187,49 @@ def test_tp1_cute_reuses_output_and_lse_with_native_backward(scheduler):
         torch.testing.assert_close(new, old, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("bf16_products", [True, False])
+def test_grouped_cp_reuses_local_fp32_output_and_lse(scheduler, monkeypatch, bf16_products):
+    from relax.models.qwen3_8.ops.qsa_mixed_ops import grouped
+
+    monkeypatch.setenv("RELAX_QWEN38_QSA_MIXED_LONG_BACKEND", "grouped_cp")
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CSR_BACKWARD", "1")
+    fn = grouped.attention_bf16 if bf16_products else grouped.attention
+
+    class QSACoreAttention(torch.nn.Module):
+        def forward(self, q, k, v, indices):
+            return fn(q, k, v, indices, 256**-0.5)
+
+    # Local queries attend to disjoint slices of the gathered KV sequence.
+    q, k, v = [
+        torch.randn(rows, heads, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        for rows, heads in ((16, 16), (512, 2), (512, 2))
+    ]
+    indices = torch.arange(512, dtype=torch.int32, device="cuda").view(16, 32)
+    core = QSACoreAttention()
+    expected = core(q, k, v, indices)
+    grad = torch.randn_like(expected)
+    expected_grads = torch.autograd.grad(expected, (q, k, v), grad)
+
+    s = scheduler
+    key = (4, "core_attention")
+    s.start_micro()
+    s.step = 4
+    s.plan, s.offsets, s.sizes = {key: 1}, {1: 0}, {key: 2 << 20}
+    s.layout()
+    s.active_layer = 4
+    kind, backend = ops.operator(core, key[1])
+    cached = ops.wrap_operator(s, key, kind, backend, core.forward)
+    with torch.no_grad():
+        cached(q, k, v, indices)
+    s.transfer(1)
+    actual = cached(q, k, v, indices)
+    assert s.count["read", key[1]] == 1
+    assert [(t.shape, t.dtype) for t in s.spec[key]] == [(q.shape, torch.float32), (q.shape[:2], torch.float32)]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for got, ref in zip(torch.autograd.grad(actual, (q, k, v), grad), expected_grads, strict=True):
+        torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+
 def test_packed_gdn_shadow_matches_native_training_and_backward(scheduler):
     if torch.cuda.get_device_capability()[0] not in (9, 10):
         pytest.skip("FlashQLA requires SM90 or SM10x")
