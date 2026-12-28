@@ -99,8 +99,10 @@ RUN --mount=type=bind,source=docker/npu_patch/fsdp_turbo/sgl-kernel-npu.patch,ta
     CMAKE_BUILD_PARALLEL_LEVEL="${NATIVE_BUILD_JOBS}" MAX_JOBS="${NATIVE_BUILD_JOBS}" bash build.sh -a deepep ${SOC_VERSION_FOR_DEEPEP_BUILD}
 
 FROM op_build AS fla_builder
-# Under QEMU, the system CMake 3.22 can return an empty glob for FLA's
-# generated kernel scripts. Use the newer CMake only while building FLA.
+# Under QEMU, stale errno in KWSys can make CMake 3.22 miss FLA kernel scripts.
+# CMake 4.5.1 passed our reproducer but predates the fix (Kitware/CMake@38268020cc).
+# Drop the pin once the base CMake includes the fix and a clean ARM64 build
+# under QEMU packages the generated kernels in the FLA wheel.
 ARG FLA_NPU_COMMIT=56a21dc
 RUN git clone https://github.com/flashserve/flash-linear-attention-npu.git /root/flash-linear-attention-npu && \
     cd /root/flash-linear-attention-npu && git checkout ${FLA_NPU_COMMIT} && \
