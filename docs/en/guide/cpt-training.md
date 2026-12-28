@@ -1,6 +1,6 @@
 # Continued Pretraining (CPT)
 
-Relax provides a text-only CPT mode through the existing SFT pipeline, primarily for Qwen3.5 Dense and MoE models on the Megatron backend. It reuses the existing model configuration and checkpoint conversion flow without introducing a separate training service.
+Relax provides CPT for text documents and multimodal conversations through the existing SFT pipeline. It reuses the existing model configuration and checkpoint conversion flow without introducing a separate training service.
 
 ```bash
 --loss-type sft \
@@ -26,7 +26,7 @@ bash scripts/training/cpt/run-qwen3.5-35B-A3B-cpt-8xgpu.sh
 
 For a two-node, 16-GPU run, use `run-qwen3.5-35B-A3B-cpt-16xgpu.sh` from the same directory and provide the existing Ray cluster's `RAY_ADDRESS` and the rank-0 GPU node's `MASTER_ADDR`. The delivery image loads Megatron from `/root/Megatron-LM` by default and checks the expert grad norm fix before launch; no additional runtime patch mount is required.
 
-## Data and Supervision Semantics
+## Text Documents and Supervision
 
 Each row represents one document. Existing JSONL and Parquet readers are supported. For example:
 
@@ -51,6 +51,28 @@ If `--input-key` is omitted and the row does not contain the default `input` fie
 
 Text-only CPT does not accept images, video, audio, tool calls, multi-turn conversations, classification labels, custom dataset classes, or selective-loss settings. Empty text, a tokenizer without EOS, an invalid column name, and similar invalid input cause an error. `--sft-predict-interval` is intended for conversational generation evaluation and is not supported in this mode; use loss and PPL evaluation instead.
 
+## Multimodal Conversations and Tools
+
+`--sft-cpt-template multimodal` keeps the conversation template, tool definitions and processor-expanded images. By default, all text roles and their chat delimiters contribute to loss; media tokens and padding do not. Tool calls are historical targets: preprocessing does not execute tools or interact with an environment.
+
+Use `--input-key messages --tool-key tools --multimodal-keys '{"image":"images"}'` for rows such as:
+
+```json
+{
+  "messages": [
+    {"role":"system","content":"Use the available evidence."},
+    {"role":"user","content":"Describe <image> and check the record."},
+    {"role":"tool_call","content":"{\"name\":\"lookup\",\"arguments\":{}}"},
+    {"role":"tool_response","content":"The record is available."},
+    {"role":"assistant","content":"Here is the result."}
+  ],
+  "tools": [{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{}}}}],
+  "images": ["/path/to/image.png"]
+}
+```
+
+The existing reader also accepts `tools` as a JSON string and canonical assistant `tool_calls` / `tool` messages. Qwen4 uses its checkpoint-native encoder and passes token IDs directly to its processor, preserving literal control-token strings in ordinary text.
+
 ## Relationship to the ms-swift Baseline
 
 The implementation follows `PretrainArguments` and the generation template in the adjacent ms-swift repository: CPT disables the chat template. Qwen3.5 argument initialization also changes `all` to `all+ignore_empty_think` automatically. Select the `qwen3_5` template to match this default behavior. The Relax training runtime does not require ms-swift to be installed.
@@ -65,10 +87,10 @@ Current implementation boundaries:
 | Oversized documents | Supports the existing `keep`, `skip`, `truncate_left`, and `truncate_right` strategies |
 | ms-swift `truncation_strategy=split` | Not implemented; split long documents offline, with one segment per row |
 | ms-swift `cached_dataset` export format | Not read directly; use JSONL or Parquet supported by Relax |
-| Multimodal CPT | Not implemented |
+| Multimodal CPT | Chat/processor layout with full-text supervision |
 
 `capacity = max_tokens_per_gpu × context_parallel_size`. The example uses right truncation, so an oversized document loses its tail and may also lose its final EOS. To preserve the complete corpus, split documents offline and reserve space for EOS. `keep` can exceed dynamic-batching capacity; `skip` changes the number of rows actually consumed and may cause some data to be reread or skipped after checkpoint recovery. For stable continued training, use pre-split data with one training sample per row.
 
-An explicit single-message `loss_scale=1` overrides empty-think masking according to ms-swift semantics; other non-unit weights remain unsupported. Qwen3.5 truncation preserves native image and video pad tokens and resets the first label after truncation. This is encoding-boundary compatibility only and does not mean multimodal CPT is supported.
+An explicit single-message `loss_scale=1` overrides empty-think masking according to ms-swift semantics; other non-unit weights remain unsupported. Qwen3.5 truncation preserves native image and video pad tokens and resets the first label after truncation. This is encoding-boundary compatibility only and does not enable media input for the `qwen3_5` template; use `multimodal` for conversations with media.
 
 Use the Qwen3.5 template only with the corresponding models. Do not apply Gemma's thinking scaffold or SFT's assistant-only mask directly to CPT. The current compatibility implementation also preserves ms-swift's boundary behavior: text before `<think>` may be dropped during normalization, and consecutive empty think blocks may also mask the following answer. These behaviors result from splitting on the first closing tag and matching the regular-expression segments a second time; check for them during data preparation.
