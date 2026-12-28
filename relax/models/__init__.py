@@ -107,6 +107,14 @@ except Exception as _e:
 
 
 try:
+    from relax.models.muse_glimmer import bridge as muse_glimmer_bridge  # noqa: F401
+except ImportError as _e:
+    from relax.utils.logging_utils import get_logger
+
+    get_logger(__name__).debug("Muse Glimmer Megatron bridge unavailable: %s", _e)
+
+
+try:
     from relax.models.qwen4 import bridge as qwen4_bridge  # noqa: F401
 except ImportError as _e:
     from relax.utils.logging_utils import get_logger
