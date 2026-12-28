@@ -54,10 +54,12 @@ def supports_colocate_replica_width(args: Any, template: dict) -> bool:
     attention_dp = overrides.get("attn_dp_size", getattr(args, "sglang_attn_dp_size", 1))
     cp = overrides.get("attn_cp_size", getattr(args, "sglang_attn_cp_size", 1))
     moe_dp = overrides.get("moe_dp_size", getattr(args, "sglang_moe_dp_size", 1))
-    if overrides.get("enable_prefill_cp", getattr(args, "sglang_enable_prefill_cp", False)):
-        cp = width  # SGLang resolves prefill CP from TP with attention DP=1.
     if attention_dp != 1 or any(type(n) is not int or n <= 0 or width % n for n in (ep, cp, moe_dp)):
         return False
+    if overrides.get("enable_prefill_cp", getattr(args, "sglang_enable_prefill_cp", False)):
+        if overrides.get("cp_strategy", getattr(args, "sglang_cp_strategy", None)) not in ("zigzag", "interleave"):
+            return False
+        cp = width if cp == 1 else cp  # Some model hooks infer the default CP from TP.
     return moe_dp == 1 or (cp == moe_dp and (ep == 1 or ep * moe_dp == width))
 
 

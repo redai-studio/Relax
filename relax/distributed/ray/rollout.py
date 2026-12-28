@@ -491,6 +491,7 @@ class EngineGroup:
                 isinstance(worker_url, str)
                 and bool(worker_url)
                 and remove_dead_router_worker(f"http://{self.router_ip}:{self.router_port}", worker_url, cleanup)
+                and not (is_sync_colocate(self.args) and record.pending_router_registration and not cleanup.worker_id)
             )
         except Exception as error:
             logger.warning("Cannot read dead engine init metadata for cleanup (%s)", type(error).__name__)
@@ -5169,15 +5170,11 @@ class RolloutManager(ReloadableMixin):
     async def _finish_removal(
         self, srv, engine_infos: list, drain_timeout: float, shutdown_timeout: float, force: bool
     ) -> tuple[list[str], list[str]]:
-        colocate = is_sync_colocate(self.args)
         unregistered_engine_infos, router_failed = await self._drain_engines(
             engine_infos,
             timeout=drain_timeout,
-            force=force or colocate,
+            force=force,
         )
-        if colocate and not force and unregistered_engine_infos:
-            group, _ = unregistered_engine_infos[0]
-            await self._colocate.drain_after_removal(group, drain_timeout)
 
         removal_targets = [
             (
@@ -5330,6 +5327,10 @@ class RolloutManager(ReloadableMixin):
         # Step 2: Single drain wait for engines that are safe to remove.
         drain_time = timeout if not force else 0
         if drain_time > 0 and unregistered_engine_infos:
+            if is_sync_colocate(self.args):
+                drains = (self._colocate.drain_after_removal(g, drain_time) for g, _ in unregistered_engine_infos)
+                await asyncio.gather(*drains)
+                return unregistered_engine_infos, failed_engine_ids
             engine_ids = [f"group_{g.rank_offset}_engine_{idx}" for g, idx in unregistered_engine_infos]
             logger.info(
                 f"[ScaleIn] Draining {len(unregistered_engine_infos)} engines "

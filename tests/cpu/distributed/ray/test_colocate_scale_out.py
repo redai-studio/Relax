@@ -163,7 +163,9 @@ async def test_colocate_publishes_only_snapshot_members(pool, second_arrives_dur
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["expired", "evicted", "router_rejected", "secondary_died", "primary_died"])
+@pytest.mark.parametrize(
+    "failure", ["expired", "evicted", "router_rejected", "secondary_died", "primary_died", "registration_queued"]
+)
 async def test_claimed_candidate_cannot_rollback_before_old_group_is_removed(pool, failure, monkeypatch):
     from ray.core.generated.gcs_pb2 import ActorTableData
 
@@ -186,23 +188,47 @@ async def test_claimed_candidate_cannot_rollback_before_old_group_is_removed(poo
     elif failure == "secondary_died":
         worker._get_local_state.return_value = ActorTableData.ActorState.DEAD
         worker.is_evicted.remote.side_effect = ActorDiedError()
-    elif failure == "primary_died":
+    elif failure in ("primary_died", "registration_queued"):
+        from relax.backends.sglang import sglang_engine
+
+        url = "http://worker:15000"
         group.engine_init_records[0] = rollout._EngineInitRecord(
-            {"url": "http://worker:15000"}, router_cleanup=rollout.RouterWorkerCleanup("candidate-4")
+            {"url": url}, pending_router_registration=True, router_cleanup=rollout.RouterWorkerCleanup("candidate-4")
         )
-        cleanup = Mock(return_value=True)
-        monkeypatch.setattr(rollout, "remove_dead_router_worker", cleanup)
+        worker = {"id": "registered", "url": url, "metadata": {"relax_actor_id": "candidate-4"}}
+        response = Mock()
+        response.json.side_effect = (
+            [{"workers": []}] if failure == "registration_queued" else [{"workers": [worker]}, {}, {"workers": []}]
+        )
+        monkeypatch.setattr(sglang_engine.requests, "get", Mock(return_value=response))
+        delete = Mock(return_value=Mock(status_code=202))
+        monkeypatch.setattr(sglang_engine.requests, "delete", delete)
         monkeypatch.setattr(group, "unregister_elastic_dcs", Mock())
 
         def registered(**kwargs):
             engine._get_local_state.return_value = ActorTableData.ActorState.DEAD
             engine.is_evicted.remote.side_effect = ActorDiedError()
             engine.unregister_from_router.remote.side_effect = ActorDiedError()
+            if failure == "registration_queued":
+                raise ActorDiedError
             return AwaitableValue(True)
 
         engine.register_to_router.remote.side_effect = registered
     else:
         engine.register_to_router.remote.return_value = AwaitableValue(False)
+
+    if failure == "registration_queued":
+        try:
+            with pytest.raises(RuntimeError, match="Could not confirm removal"):
+                await manager.publish_colocate_full(4, ["candidate-4"])
+            assert not group.engine_init_records[0].router_removed
+            assert server.engine_groups == [baseline] and not waiting.done()
+            assert manager._colocate.remote_group[0] == snapshot["group_name"]
+            delete.assert_not_called()
+        finally:
+            waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+        return
 
     name = await manager.publish_colocate_full(4, ["candidate-4"])
     assert name == snapshot["group_name"]
@@ -213,7 +239,7 @@ async def test_claimed_candidate_cannot_rollback_before_old_group_is_removed(poo
     if failure == "router_rejected":
         engine.unregister_from_router.remote.assert_called_once()
     elif failure == "primary_died":
-        assert cleanup.call_args.args[2].actor_id == "candidate-4"
+        assert delete.call_args.args[0].endswith("/workers/registered")
         group.unregister_elastic_dcs.assert_not_called()
     else:
         engine.register_to_router.remote.assert_not_called()
@@ -762,6 +788,8 @@ async def test_failed_full_still_releases_unready_pg_in_same_request(pool, monke
         ({}, {"rollout_elastic_config": {"engine_config": {"attn_dp_size": 2}}}, True, "attention DP=1"),
         ({"ep_size": 8}, {"rollout_elastic_config": {"num_gpus_per_engine": 4}}, True, "EP"),
         ({"attn_cp_size": 8}, {"rollout_elastic_config": {"num_gpus_per_engine": 4}}, True, "CP"),
+        ({"enable_prefill_cp": True}, {}, True, "CP"),
+        ({"enable_prefill_cp": True, "cp_strategy": "interleave", "attn_cp_size": 3}, {}, True, "CP"),
         (
             {"ep_size": 4, "attn_cp_size": 2, "moe_dp_size": 2},
             {"rollout_elastic_config": {"num_gpus_per_engine": 4}},
@@ -858,13 +886,27 @@ async def test_cancelled_colocate_scale_out_keeps_conflict_until_pg_removal_is_c
         (
             {
                 "num_gpus_per_engine": 4,
-                "engine_config": {"mem_fraction_static": 0.8, "attn_cp_size": 2, "moe_dp_size": 2},
+                "engine_config": {
+                    "mem_fraction_static": 0.8,
+                    "enable_prefill_cp": True,
+                    "cp_strategy": "zigzag",
+                    "attn_cp_size": 2,
+                    "moe_dp_size": 2,
+                },
             },
             4,
             0.8,
         ),
+        (
+            {
+                "num_gpus_per_engine": 4,
+                "engine_config": {"enable_prefill_cp": True, "cp_strategy": "interleave", "moe_dp_size": 4},
+            },
+            4,
+            0.6,
+        ),
     ],
-    ids=["inherit-baseline", "tp4-worker"],
+    ids=["inherit-baseline", "tp4-worker", "model-inferred-cp"],
 )
 async def test_colocate_scale_out_launches_configured_replica(
     pool, patch_ray_get, monkeypatch, config, width, fraction
@@ -926,7 +968,9 @@ async def test_colocate_scale_out_launches_configured_replica(
         return await wait_for_full(request, group, rollback)
 
     monkeypatch.setattr(manager._colocate, "wait_for_full", notify_waiting)
-    request_id = manager.create_scale_out_request(num_replicas=3)["request_id"]
+    request = manager.create_scale_out_request(num_replicas=3)
+    assert request["status"] == "PENDING"
+    request_id = request["request_id"]
     scale_out = asyncio.create_task(manager.execute_scale_out(request_id))
     try:
         await asyncio.wait_for(waiting.wait(), 3)

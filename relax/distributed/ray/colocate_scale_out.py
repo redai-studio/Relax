@@ -666,9 +666,8 @@ class ColocateScaleOut:
             return [
                 candidate.group
                 for candidate in self.candidates.values()
-                if candidate.request.model_name == model_name
-                and candidate.result is None
-                and (candidate.claimed or candidate.eligible())
+                if candidate.request.model_name == model_name and candidate.result is None
+                if candidate.claimed or candidate.eligible()
             ]
 
     def reject_evicted_candidate(self, group: "EngineGroup") -> bool:

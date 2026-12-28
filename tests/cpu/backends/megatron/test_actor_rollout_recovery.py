@@ -198,6 +198,12 @@ def test_colocate_retirement_requires_ack_only_from_intact_replicas(monkeypatch,
     monkeypatch.setattr(actor_module.time, "sleep", Mock())
 
     if success:
+        actor.rollout_manager.fence_failed_colocate_receivers.remote.side_effect = [RuntimeError("probe"), {"primary"}]
+        with pytest.raises(RuntimeError, match="probe"):
+            actor.disconnect_colocate_weight_group("retired")
+        actor_module.dist.destroy_process_group.assert_not_called()
+        actor.rollout_manager.acknowledge_colocate_group_removed.remote.assert_not_called()
+
         device = SimpleNamespace(set_device=Mock())
         monkeypatch.setattr(actor_module, "device_module", device)
         actor.rollout_manager.wait_for_colocate_retirement.remote.return_value = True
