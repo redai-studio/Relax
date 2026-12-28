@@ -438,8 +438,9 @@ import sys
 runtime = json.loads(sys.argv[1])
 runtime.setdefault("env_vars", {}).pop("NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN", None)
 runtime["env_vars"].update(json.loads(sys.argv[2]))
-if "RELAX_SFT_DATA_NODE_IP" in os.environ:
-    runtime["env_vars"]["RELAX_SFT_DATA_NODE_IP"] = os.environ["RELAX_SFT_DATA_NODE_IP"]
+for key in ("RELAX_SFT_DATA_NODE_IP", "RELAX_PROCESSOR_POOL_SIZE"):
+    if key in os.environ:
+        runtime["env_vars"][key] = os.environ[key]
 if os.environ["QWEN38_BACKEND_PROFILE"] == "mok-bf16-ddp":
     # Training actors receive their connection count through --train-env-vars.
     runtime["env_vars"]["CUDA_DEVICE_MAX_CONNECTIONS"] = "1"

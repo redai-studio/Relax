@@ -359,7 +359,7 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_SFT_ROUTER_FP32 = EnvProperty("RELAX_SFT_ROUTER_FP32", bool, True, propagate=True)
     RELAX_PARQUET_LAZY_READ = EnvProperty("RELAX_PARQUET_LAZY_READ", bool, False, propagate=True)
     RELAX_JSONL_INDEX_WORKERS = EnvProperty("RELAX_JSONL_INDEX_WORKERS", int, 16, propagate=True)
-    RELAX_PROCESSOR_POOL_SIZE = EnvProperty("RELAX_PROCESSOR_POOL_SIZE", int, None)
+    RELAX_PROCESSOR_POOL_SIZE = EnvProperty("RELAX_PROCESSOR_POOL_SIZE", int, None, propagate=True)
     TOKENIZERS_PARALLELISM = EnvProperty("TOKENIZERS_PARALLELISM", str, "true", propagate=True)
     RELAX_LORA_A_INIT_METHOD = EnvProperty("RELAX_LORA_A_INIT_METHOD", str, "")
     RELAX_LORA_EXCLUDE_FROZEN_MODULES = EnvProperty("RELAX_LORA_EXCLUDE_FROZEN_MODULES", bool, False)

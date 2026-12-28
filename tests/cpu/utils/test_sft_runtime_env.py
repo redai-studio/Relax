@@ -225,6 +225,17 @@ def test_post_process_env_preserves_jsonl_index_settings(monkeypatch):
     assert all(runtime_env["env_vars"][key] == value for key, value in configured.items())
 
 
+@pytest.mark.parametrize("configured,expected", [({}, "170"), ({"RELAX_PROCESSOR_POOL_SIZE": "48"}, "48")])
+def test_post_process_env_forwards_processor_pool_size(monkeypatch, configured, expected):
+    monkeypatch.setenv("RELAX_PROCESSOR_POOL_SIZE", "170")
+    monkeypatch.setenv("RELAX_PROPAGATE_ENV_VARS", "OMP_NUM_THREADS")
+    monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
+
+    env = post_process_env(_make_args(), {"env_vars": configured.copy()})["env_vars"]
+
+    assert env["RELAX_PROCESSOR_POOL_SIZE"] == expected
+
+
 @pytest.mark.parametrize("configured,expected", [({}, "false"), ({"TOKENIZERS_PARALLELISM": "true"}, "true")])
 def test_post_process_env_tokenizer_passthrough(monkeypatch, configured, expected):
     monkeypatch.setenv("RELAX_PROPAGATE_ENV_VARS", "TOKENIZERS_PARALLELISM,OMP_NUM_THREADS,RELAX_PROCESSOR_POOL_SIZE")
