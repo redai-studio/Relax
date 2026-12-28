@@ -34,6 +34,7 @@ from relax.utils.megatron_peft_utils import (
     is_lora_merge_mode,
 )
 from relax.utils.misc import get_hf_config
+from relax.utils.quant_cast.routed_fp8 import is_routed_blockwise_fp8
 from relax.utils.types import ParamInfo
 
 from .bridge_converter import BridgeConverter, _normalize_global_name
@@ -128,6 +129,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             and mpu.get_expert_tensor_parallel_world_size() == 1
             and mpu.get_expert_model_parallel_world_size() > 1
             and self._expert_buckets
+            and not any(i.attrs.get("stacked_expert_shards") for b in self._expert_buckets for i in b)
             and all(info.dtype == torch.bfloat16 for bucket in self._expert_buckets for info in bucket)
         ):
             infos = [info for bucket in self._expert_buckets for info in bucket]
@@ -307,9 +309,11 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
     @property
     def _routed_ipc_budget(self) -> int:
         budget = self.args.update_weight_buffer_size
-        # BF16 uses no quantization scratch and each IPC is acknowledged before
-        # advancing. Preserve the conservative existing MXFP4 staging budget.
-        return max(1, budget // 3) if self.quantization_config else budget
+        # FP8 pairs occupy less than the original BF16 source bucket.
+        # Preserve the conservative staging budget for packed MXFP4.
+        if self.quantization_config and not is_routed_blockwise_fp8(self.quantization_config):
+            return max(1, budget // 3)
+        return budget
 
     def weight_sync_process_groups(self) -> list[dist.ProcessGroup]:
         """All collectives used by this iterator, including ordinary TP/ETP."""
@@ -354,7 +358,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                         del tensor
                 raw_bytes = sum(info.size for info in bucket_infos if info.src_rank == router.rank)
                 if sum(t.numel() * t.element_size() for _, t in converted) > raw_bytes:
-                    raise ValueError("Routed MXFP4 tensors exceed their source-byte budget")
+                    raise ValueError("Routed expert tensors exceed their source-byte budget")
             except Exception as exc:
                 error = str(exc)
             convert_seconds += time.monotonic() - start
@@ -772,11 +776,13 @@ def _build_param_info_buckets(args, model, buffer_is_mapped: Callable[[str], boo
             size=wire_shape.numel() * v_param.element_size(),
             src_rank=rank,
         )
+        if hasattr(v_param, "stacked_expert_shards"):
+            local_infos[g_name].attrs["stacked_expert_shards"] = v_param.stacked_expert_shards
         vanilla_key_map[g_name] = v_name
 
     # Exchange across PP so every rank has all PP stages' param infos.
     if pp_size > 1:
-        pp_infos_list: list[None | tuple[int, dict]] = [None] * pp_size
+        pp_infos_list: list[tuple[int, dict] | None] = [None] * pp_size
         dist.all_gather_object(
             obj=(rank, local_infos),
             object_list=pp_infos_list,
@@ -796,7 +802,7 @@ def _build_param_info_buckets(args, model, buffer_is_mapped: Callable[[str], boo
     # Only expert params need src_rank update — non-expert params are
     # replicated across EP and already have the correct PP-local src_rank.
     if ep_size > 1:
-        ep_infos_list: list[None | tuple[int, dict]] = [None] * ep_size
+        ep_infos_list: list[tuple[int, dict] | None] = [None] * ep_size
         dist.all_gather_object(
             obj=(rank, local_infos),
             object_list=ep_infos_list,
@@ -835,7 +841,7 @@ def _bucket_experts_by_owner(
             destination_owners.setdefault(destination, set()).add(info.src_rank)
         by_owner.setdefault(info.src_rank, []).append(info)
     fanin = max(len(owners) for owners in destination_owners.values())
-    # MXFP4 packed+scale bytes must not exceed the original BF16 bytes (checked
+    # Quantized data and scales must not exceed the original BF16 bytes (checked
     # during conversion). Each destination receives at most `fanin` such buckets.
     receive_budget = max(1, buffer_size // 3) if receive_budget is None else receive_budget
     budget = min(buffer_size // len(layout.engine_offsets), receive_budget // fanin)
@@ -869,7 +875,7 @@ def _bucket_by_size(infos, args, *, buffer_size: int | None = None):
             tp_size = mpu.get_expert_tensor_parallel_world_size()
         else:
             tp_size = mpu.get_tensor_model_parallel_world_size()
-        param_size = info.size * tp_size
+        param_size = info.size * tp_size * info.attrs.get("stacked_expert_shards", 1)
 
         if bucket_bytes + param_size > buffer_size and buckets[-1]:
             buckets.append([])
@@ -888,7 +894,21 @@ def _load_to_gpu(bucket_infos, megatron_local_weights, vanilla_key_map, device, 
     """
     params = []
     for info in bucket_infos:
-        if rank == info.src_rank:
+        shards = info.attrs.get("stacked_expert_shards", 1)
+        if shards > 1 and info.name in vanilla_key_map:
+            # PP-local experts have one common name across EP ranks. Bridge
+            # conversion runs on a single owner with mapping collectives disabled,
+            # so assemble the complete first dimension before selecting that owner.
+            group = mpu.get_expert_model_parallel_group()
+            source = megatron_local_weights[vanilla_key_map[info.name]]
+            if dist.get_world_size(group) != shards or source.ndim != 3:
+                raise ValueError(f"Invalid stacked expert layout for {info.name}")
+            local = source.to(device=device, non_blocking=_NON_BLOCKING).contiguous()
+            full = local.new_empty((shards * local.size(0), *local.shape[1:]))
+            dist.all_gather_into_tensor(full, local, group=group)
+            param = torch.nn.Parameter(full if rank == info.src_rank else local, requires_grad=False)
+            del full, local
+        elif rank == info.src_rank:
             source = megatron_local_weights[vanilla_key_map[info.name]]
             param = torch.nn.Parameter(source.to(device=device, non_blocking=_NON_BLOCKING), requires_grad=False)
         else:

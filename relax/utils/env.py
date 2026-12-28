@@ -10,7 +10,8 @@ variables at startup instead of letting them silently do nothing.
 """
 
 import os
-from typing import Any, Iterator, Mapping, Optional, TypeVar
+from collections.abc import Iterator, Mapping
+from typing import Any, TypeVar
 
 
 T = TypeVar("T")
@@ -108,7 +109,7 @@ class EnvProperty:
 
     __slots__ = ("_env", "_type", "_default", "propagate")
 
-    def __init__(self, env: str, dtype: type, default: Optional[T] = None, *, propagate: bool = False) -> None:
+    def __init__(self, env: str, dtype: type, default: T | None = None, *, propagate: bool = False) -> None:
         self._env = env
         self._type = dtype
         self._default = default
@@ -119,7 +120,7 @@ class EnvProperty:
         """Name of the backing environment variable."""
         return self._env
 
-    def parse(self, raw: Optional[str]) -> Any:
+    def parse(self, raw: str | None) -> Any:
         """Convert a raw string to the declared type, ``None``/empty meaning
         default."""
         if raw is None or raw.strip() == "":
@@ -151,7 +152,7 @@ def validate_engram_table_mode(mode: str) -> str:
 
 
 class _EngramTableModeProperty(EnvProperty):
-    def parse(self, raw: Optional[str]) -> str:
+    def parse(self, raw: str | None) -> str:
         # An explicit empty value must not silently opt a host into locking the tables.
         return validate_engram_table_mode(self._default if raw is None else raw)
 
@@ -160,7 +161,7 @@ class _QSAFusedAttentionProperty(EnvProperty):
     """Keep the boolean switch compatible while allowing explicit versioned
     backends."""
 
-    def parse(self, raw: Optional[str]) -> Any:
+    def parse(self, raw: str | None) -> Any:
         value = raw.strip().lower() if raw is not None else ""
         if value in ("triton_v2", "triton_v3"):
             return value
@@ -326,6 +327,7 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_QWEN38_QSA_ROUTED_QKV = EnvProperty("RELAX_QWEN38_QSA_ROUTED_QKV", bool, False)
     RELAX_QWEN38_QSA_TP_SELECTOR = EnvProperty("RELAX_QWEN38_QSA_TP_SELECTOR", bool, False)
     RELAX_QWEN38_QSA_SPARSE_BLOCKMASK = EnvProperty("RELAX_QWEN38_QSA_SPARSE_BLOCKMASK", bool, False)
+    RELAX_HY4_CACHE_DISPATCH = EnvProperty("RELAX_HY4_CACHE_DISPATCH", bool, True, propagate=True)
     RELAX_SFT_SELECTIVE_LOGITS = EnvProperty("RELAX_SFT_SELECTIVE_LOGITS", bool, False)
     RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS = EnvProperty("RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS", bool, False)
     RELAX_SFT_ASSISTANT_MEDIA_TAGS_AS_TEXT = EnvProperty("RELAX_SFT_ASSISTANT_MEDIA_TAGS_AS_TEXT", bool, False)
@@ -676,7 +678,7 @@ def format_effective_config() -> str:
     return "Relax effective configuration:\n" + "\n".join(lines)
 
 
-def validate_env(extra_env: Optional[Mapping[str, str]] = None) -> None:
+def validate_env(extra_env: Mapping[str, str] | None = None) -> None:
     """Check the environment at startup. Two problems, deliberately handled
     with different severities.
 

@@ -8,14 +8,17 @@ from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch.nn import functional as F
 
 from examples.chunkflow.metadata import int32_metadata
 from examples.chunkflow.runtime import RECOMPUTE_ATTR, UNIT_ATTR, ChunkflowRuntime
-from examples.chunkflow.state_store import ChunkState
+
+
+if TYPE_CHECKING:
+    from examples.chunkflow.state_store import ChunkState
 
 
 _CONVOLUTIONS: dict[Any, tuple[Callable, int]] = {}

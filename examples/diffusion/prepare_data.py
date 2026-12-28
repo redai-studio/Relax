@@ -19,7 +19,7 @@ import argparse
 import json
 import os
 from collections.abc import Iterable
-from typing import Any, Optional
+from typing import Any
 
 
 __all__ = ["normalize_record", "write_jsonl", "CONVERTERS", "TASKS"]
@@ -34,9 +34,9 @@ def normalize_record(
     task: str,
     sample_id: str,
     *,
-    images: Optional[list[str]] = None,
-    videos: Optional[list[str]] = None,
-    extra_metadata: Optional[dict[str, Any]] = None,
+    images: list[str] | None = None,
+    videos: list[str] | None = None,
+    extra_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build one unified JSONL record; rejects unsupported tasks."""
     if task not in TASKS:

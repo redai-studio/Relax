@@ -2,75 +2,32 @@
 """CPU seams for full production orchestration and real local Ray/Serve.
 
 Model construction, datasets, placement and external managers are substituted.
-The Controller/Service bodies, health actor/checker, training scheduler, task
-cancellation, component completion methods and RayTrainGroup wait methods run.
+The real Controller/Service classes, health actor/checker, training scheduler,
+task cancellation, component completion methods and RayTrainGroup wait methods
+run directly.
 """
 
-import ast
 import asyncio
-import concurrent.futures
-import copy
-import os
-import threading
 import time
-import traceback
 from argparse import Namespace
-from enum import Enum, IntEnum
-from functools import partial
-from pathlib import Path
 from types import SimpleNamespace
 
 import ray
 from ray import serve
 
-from relax.backends.fsdp_turbo.checkpoint_publication import checkpoint_saving_enabled
+from relax.components.actor import Actor
+from relax.components.actor_fwd import ActorFwd
 from relax.components.recovery import RecoveryGate
+from relax.core import controller as controller_module
+from relax.core import service as service_module
 from relax.distributed.ray.actor_group import RayTrainGroup
 from relax.utils.async_utils import run as training_run
 from relax.utils.async_utils import shutdown_async_loop
-from relax.utils.env import Envs
-from relax.utils.fault_events import recovery
-from relax.utils.fault_events.models import RecoveryEvidence
 from relax.utils.health_system import HealthChecker, HealthManager
-from relax.utils.logging_utils import get_logger
 
 
-ROOT = Path(__file__).resolve().parents[3]
-ROLES = SimpleNamespace(
-    actor="actor",
-    actor_fwd="actor_fwd",
-    reference="reference",
-    rollout="rollout",
-    critic="critic",
-    advantages="advantages",
-)
-
-
-def load_definitions(path, namespace, selected=None):
-    tree = ast.parse((ROOT / path).read_text())
-    nodes = [
-        n
-        for n in tree.body
-        if isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-        and (selected is None or n.name in selected)
-    ]
-    module = ast.Module(body=ast.parse("from __future__ import annotations").body + nodes, type_ignores=[])
-    exec(compile(ast.fix_missing_locations(module), str(ROOT / path), "exec"), namespace)
-    return namespace
-
-
-def production_method(path, cls, method):
-    tree = ast.parse((ROOT / path).read_text())
-    node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == cls)
-    function = next(n for n in node.body if isinstance(n, ast.FunctionDef) and n.name == method)
-    module = ast.Module(body=[*ast.parse("from __future__ import annotations").body, function], type_ignores=[])
-    ns = {"ray": ray}
-    exec(compile(ast.fix_missing_locations(module), str(ROOT / path), "exec"), ns)
-    return ns[method]
-
-
-SEND = production_method("relax/components/actor.py", "Actor", "update_weights_fully_async")
-RECV = production_method("relax/components/actor_fwd.py", "ActorFwd", "recv_weight_fully_async")
+SEND = Actor.func_or_class.__mro__[1].update_weights_fully_async
+RECV = ActorFwd.func_or_class.__mro__[1].recv_weight_fully_async
 
 
 @ray.remote(num_cpus=0)
@@ -153,96 +110,89 @@ class ControlledHealthManager(HealthManager):
         )
 
 
-def cpu_controller_class(ray_adapter, serve_adapter, *, native=False):
+def cpu_controller_class(ray_adapter, serve_adapter, *, native=False, monkeypatch):
     async def noop(*args, **kwargs):
         return None
 
-    namespace = dict(globals())
-    namespace.update(
-        checkpoint_saving_enabled=checkpoint_saving_enabled,
-        GlobalStartup=recovery.GlobalStartup,
-        RecoveryEvidence=RecoveryEvidence,
-        concurrent=concurrent,
-        copy=copy,
-        os=os,
-        threading=threading,
-        traceback=traceback,
-        Enum=Enum,
-        IntEnum=IntEnum,
-        Envs=Envs,
-        partial=partial,
-        ray=ray_adapter,
-        serve=serve_adapter,
-        HealthManager=HealthManager if native else ControlledHealthManager,
-        logger=get_logger("fault-cpu-controller"),
-        GENRM_ROLE="genrm",
-        ACTOR_ROLLOUT_PG_ROLES=[],
-        _S3_MODEL_CLEANUP_SAFE_LOAD_FORMATS={"dummy"},
-        require_control_plane_resource=lambda _: None,
-        with_control_plane_affinity=lambda *args: {},
-        resolve_sft_num_rollout=lambda _: None,
-        create_dcs_deployment=lambda **kwargs: (None, "unused"),
-        shutdown_async_loop=shutdown_async_loop if native else lambda: None,
-        tq=SimpleNamespace(close=lambda: None),
-        close_tq_owner=lambda _owner: None,  # Data-system initialization is also replaced below.
-        recovery_load_path=lambda _: None,
-        time=SimpleNamespace(sleep=lambda _: None, monotonic=time.monotonic),
-        resolve_sft_algo_key=lambda _: "cpu",
-        ALGOS={"cpu": {role: CPUReplica for role in ("actor", "actor_fwd", "reference", "advantages")}},
-        register_extra_roles=lambda *args: None,
-        run=training_run if native else asyncio.run,
-        set_managed_opd_teacher_on_actor_service=noop,
-    )
-    cls = load_definitions("relax/core/controller.py", namespace)["Controller"]
-    # These cases isolate global recovery; local admission has its own runtime tests.
-    cls._create_inference_recovery_state = lambda self: None
-    cls._initialize_data_system = lambda self: None
-    cls._shutdown_agentic_rollout_services = lambda self: None
-    cls._cleanup_s3_model_weights_after_init = lambda *args, **kwargs: None
-    cls._report_error_to_metrics_service = lambda *args, **kwargs: None
-    service_namespace = dict(globals())
-    service_namespace.update(
-        RecoveryEvidence=RecoveryEvidence,
-        observe_recovery=recovery.observe_recovery,
-        logger=get_logger("fault-cpu-service"),
-        recovery_load_path=lambda _: None,
-        time=SimpleNamespace(sleep=lambda _: None),
-    )
-    Service = load_definitions("relax/core/service.py", service_namespace)["Service"]
+    patch = monkeypatch.setattr
+    controller_bindings = {
+        "ray": ray_adapter,
+        "serve": serve_adapter,
+        "HealthManager": HealthManager if native else ControlledHealthManager,
+        "require_control_plane_resource": lambda _: None,
+        "with_control_plane_affinity": lambda *args: {},
+        "resolve_sft_num_rollout": lambda _: None,
+        "create_dcs_deployment": lambda **kwargs: (None, "unused"),
+        "shutdown_async_loop": shutdown_async_loop if native else (lambda: None),
+        "tq": SimpleNamespace(close=lambda: None),
+        "close_tq_owner": lambda _owner: None,  # Data-system initialization is also replaced below.
+        "recovery_load_path": lambda _: None,
+        "time": SimpleNamespace(sleep=lambda _: None, monotonic=time.monotonic),
+        "resolve_sft_algo_key": lambda _: "cpu",
+        "ALGOS": {"cpu": {role: CPUReplica for role in ("actor", "actor_fwd", "reference", "advantages")}},
+        "register_extra_roles": lambda *args: None,
+        "run": training_run if native else asyncio.run,
+        "set_managed_opd_teacher_on_actor_service": noop,
+    }
+    for attr, value in controller_bindings.items():
+        patch(controller_module, attr, value)
 
-    def register(self):
-        self._cpu_gate = WeightGate.remote() if getattr(self.config, "hold_weights", False) else None
-        for role in self.config.cpu_roles:
-            self._health_manager.mark_healthy(role)
-            svc = object.__new__(Service)
-            svc.role, svc.healthy, svc.config = role, self._health_manager.status, self.config
-            svc._start_heartbeat = lambda: None
-            svc._stop_heartbeat_thread = lambda: None
-            svc._ensure_placement_group = lambda: None
-            svc._task_ref = None
+    service_bindings = {
+        "recovery_load_path": lambda _: None,
+        "time": SimpleNamespace(sleep=lambda _: None),
+    }
+    for attr, value in service_bindings.items():
+        patch(service_module, attr, value)
 
-            def deploy(pgs=None, svc=svc):
-                svc.handle = serve.run(
-                    CPUReplica.bind(
-                        svc.healthy, svc.role, getattr(self.config, "fail_weights", False), self._cpu_gate
-                    ),
-                    name=svc.role,
-                    route_prefix=None,
-                )
+    class _CPUController(controller_module.Controller):
+        # These cases isolate global recovery; local admission has its own runtime tests.
+        def _create_inference_recovery_state(self):
+            return None
 
-            def http(role, path, svc=svc, **kwargs):
-                if path == "/get_step":
-                    return {"step": 0}
-                if path == "/set_step" and getattr(svc.config, "fail_step", False):
-                    raise RuntimeError("injected step restore failure")
-                return {"status": "ok"}
+        def _initialize_data_system(self):
+            return None
 
-            svc._deploy, svc._http_call = deploy, http
-            svc._deploy()
-            self.serve_dict[role] = svc
+        def _shutdown_agentic_rollout_services(self):
+            return None
 
-    cls.register_all_serve = register
-    return cls
+        def _cleanup_s3_model_weights_after_init(self, *args, **kwargs):
+            return None
+
+        def _report_error_to_metrics_service(self, *args, **kwargs):
+            return None
+
+        def register_all_serve(self):
+            self._cpu_gate = WeightGate.remote() if getattr(self.config, "hold_weights", False) else None
+            for role in self.config.cpu_roles:
+                self._health_manager.mark_healthy(role)
+                svc = object.__new__(service_module.Service)
+                svc.role, svc.healthy, svc.config = role, self._health_manager.status, self.config
+                svc._start_heartbeat = lambda: None
+                svc._stop_heartbeat_thread = lambda: None
+                svc._ensure_placement_group = lambda: None
+                svc._task_ref = None
+
+                def deploy(pgs=None, svc=svc):
+                    svc.handle = serve.run(
+                        CPUReplica.bind(
+                            svc.healthy, svc.role, getattr(self.config, "fail_weights", False), self._cpu_gate
+                        ),
+                        name=svc.role,
+                        route_prefix=None,
+                    )
+
+                def http(role, path, svc=svc, **kwargs):
+                    if path == "/get_step":
+                        return {"step": 0}
+                    if path == "/set_step" and getattr(svc.config, "fail_step", False):
+                        raise RuntimeError("injected step restore failure")
+                    return {"status": "ok"}
+
+                svc._deploy, svc._http_call = deploy, http
+                svc._deploy()
+                self.serve_dict[role] = svc
+
+    return _CPUController
 
 
 def config(**kwargs):

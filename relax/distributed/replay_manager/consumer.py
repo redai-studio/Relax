@@ -10,13 +10,15 @@ from collections import OrderedDict
 from contextlib import nullcontext
 from dataclasses import dataclass
 from threading import RLock
-from typing import TYPE_CHECKING, Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any
 
 from ._prefetch import _ConsumerReadAhead
 from .ref_data import FIELDS, REFERENCE_FIELD, ReplayRef, validate_sample
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
     import numpy as np
     import torch
     from numpy.typing import NDArray

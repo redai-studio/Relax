@@ -12,9 +12,8 @@ import math
 import os
 import re
 import time
-from argparse import Namespace
 from collections import defaultdict
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import ray
 import torch
@@ -67,6 +66,10 @@ from relax.utils.timer import Timer, timer
 from relax.utils.training.data_fields import build_data_fields
 from relax.utils.training.intervals import should_save_checkpoint
 from relax.utils.utils import get_debug_data, record_batch_perf_metadata
+
+
+if TYPE_CHECKING:
+    from argparse import Namespace
 
 
 logger = get_logger(__name__)
@@ -1074,7 +1077,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 try:
                     summary = _summarize_chrome_trace(trace_path)
                     logger.info(f"[fsdp_turbo] NPU kernel top summary (rollout={rollout_id} mb={mb_idx}):\n{summary}")
-                except Exception as e:  # noqa: BLE001 - summary is best-effort
+                except Exception as e:  # summary is best-effort
                     logger.warning(f"[fsdp_turbo] kernel summary unavailable: {e}")
                 try:
                     import gzip
@@ -1084,7 +1087,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                         shutil.copyfileobj(f_in, f_out)
                     os.remove(trace_path)
                     trace_path += ".gz"
-                except Exception as e:  # noqa: BLE001 - compression is best-effort
+                except Exception as e:  # compression is best-effort
                     logger.warning(f"[fsdp_turbo] trace gzip failed, kept raw json: {e}")
                 logger.info(f"[fsdp_turbo] NPU op-level profile exported to {trace_path}")
             if log_micro_metrics and profile_is_primary:

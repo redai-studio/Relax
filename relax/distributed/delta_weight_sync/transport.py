@@ -25,7 +25,9 @@ class GpuSyncGroup:
     """Dedicated broadcast process group connecting Actor rank 0 to all SGLang
     TP workers."""
 
-    def __init__(self, connection: dict[str, Any], *, rank: int, device: Any, timeout_s: float) -> None:
+    def __init__(
+        self, connection: dict[str, Any], *, rank: int, device: Any, timeout_s: float, store: dist.Store | None = None
+    ) -> None:
         self.device = torch.device(device)
         self.rank = rank
         self.transport = str(connection["transport"])
@@ -39,13 +41,19 @@ class GpuSyncGroup:
             options = dist.ProcessGroupNCCL.Options()
             options.config.net_name = "Socket"
 
+        timeout = timedelta(seconds=timeout_s)
+        # Match the prefix applied by init_process_group to receivers using the rendezvous URL.
+        if store is not None:
+            store.set_timeout(timeout)
+            store = dist.PrefixStore(self._group_name, store)
         self.group = init_process_group(
             backend=backend,
-            init_method=str(connection["init_method"]),
+            init_method=str(connection["init_method"]) if store is None else None,
+            store=store,
             world_size=int(connection["world_size"]),
             rank=rank,
             group_name=self._group_name,
-            timeout=timedelta(seconds=timeout_s),
+            timeout=timeout,
             pg_options=options,
         )
         # Warmup broadcast validates every member joined cleanly before payload delivery.

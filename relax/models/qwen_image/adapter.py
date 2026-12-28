@@ -20,12 +20,16 @@ from __future__ import annotations
 
 import math
 from functools import lru_cache
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from relax.models.generative import ArtifactTrack, resolve_sde_indices
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 
 logger = get_logger(__name__)

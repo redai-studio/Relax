@@ -12,7 +12,8 @@ of Relax only ``core`` is imported here.
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Any
 
 from relax.utils.straggler.core.modules import ModuleSpec, ModuleTimers, module_names
 from relax.utils.straggler.core.stats import FIELD_INDEX

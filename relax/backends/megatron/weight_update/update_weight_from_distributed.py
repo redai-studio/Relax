@@ -182,8 +182,7 @@ class UpdateWeightFromDistributed:
         buffer_size: int,
         pbar: tqdm | None = None,
     ) -> int | None:
-        """
-        Non-expert: gather TP → rm pad → HF → buffer (flush if full). All gather, PP source buffers.
+        """Non-expert: gather TP → rm pad → HF → buffer (flush if full). All gather, PP source buffers.
         Returns updated bytes on source, None on non-source.
         """
         param = all_gather_param(self.args, name, param)
@@ -206,9 +205,7 @@ class UpdateWeightFromDistributed:
         buffer_size: int,
         pbar: tqdm | None = None,
     ) -> int:
-        """
-        Expert: gather TP → rm pad → buffer. EP gather + HF deferred. Threshold × EP size.
-        """
+        """Expert: gather TP → rm pad → buffer. EP gather + HF deferred. Threshold × EP size."""
         param = all_gather_param(self.args, name, param)
 
         param_size = param.numel() * param.element_size()

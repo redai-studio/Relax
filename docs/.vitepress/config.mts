@@ -217,8 +217,7 @@ const config = withMermaid({
 
   base,
 
-  // Ignore dead links for source code references and placeholder pages
-  ignoreDeadLinks: true,
+  ignoreDeadLinks: 'localhostLinks',
 
   // Enable LaTeX math rendering and GitHub-style task lists
   markdown: {

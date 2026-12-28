@@ -8,16 +8,13 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from conftest import HAS_DEPS
 
-
-pytestmark = pytest.mark.skipif(not HAS_DEPS, reason="Missing ray/sglang dependencies")
+from relax.agentic import rollout as agentic
+from relax.distributed.ray import rollout
 
 
 @pytest.mark.parametrize("shutdown_fails", [False, True])
 def test_rollout_manager_dispose_stops_owned_router_even_if_engine_shutdown_fails(monkeypatch, shutdown_fails):
-    from relax.distributed.ray import rollout
-
     process = multiprocessing.Process(target=time.sleep, args=(30,))
     process.daemon = True
     process.start()
@@ -52,9 +49,6 @@ def test_rollout_manager_dispose_stops_owned_router_even_if_engine_shutdown_fail
 
 @pytest.mark.parametrize("entry", ["_EVAL_ENTRY_LOCK", "_RESIDENT_ENTRY_LOCK"])
 def test_dispose_releases_engines_transport_and_routers_during_active_rollout(monkeypatch, entry):
-    from relax.agentic import rollout as agentic
-    from relax.distributed.ray import rollout
-
     events = []
     finished = threading.Event()
     shutdown = agentic.shutdown_agentic_resident_pipeline
@@ -83,9 +77,6 @@ def test_dispose_releases_engines_transport_and_routers_during_active_rollout(mo
 
 
 def test_dispose_propagates_resident_cleanup_failure(monkeypatch):
-    from relax.agentic import rollout as agentic
-    from relax.distributed.ray import rollout
-
     monkeypatch.setattr(
         agentic, "shutdown_agentic_resident_pipeline", Mock(side_effect=RuntimeError("missing receipt"))
     )

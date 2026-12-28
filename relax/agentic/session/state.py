@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 import copy
 import hashlib
 import json
 import math
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import torch
@@ -17,6 +16,10 @@ import torch
 from relax.agentic.profile import TRACE_KEY, merge_agentic_trace
 from relax.distributed.replay_manager.ref_data import MoERouteSpan, merge_route_spans, moe_route_manifest
 from relax.utils.types import Sample, WeightVersionSpan
+
+
+if TYPE_CHECKING:
+    import asyncio
 
 
 MsgKind = Literal["obs", "resp"]

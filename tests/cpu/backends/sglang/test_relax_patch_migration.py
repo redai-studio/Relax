@@ -3,16 +3,12 @@
 """Behavioral checks for Relax's private patch on the official SGLang
 release."""
 
-import ast
-import os
 from importlib import metadata
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from packaging.version import Version
-
-from tests.backends.sglang.source_utils import sglang_source_path
 
 
 torch = pytest.importorskip("torch")
@@ -22,27 +18,10 @@ SGLANG_V1 = SGLANG_VERSION >= Version("1.0.0")
 pytestmark = pytest.mark.skipif(SGLANG_VERSION < Version("0.5.21"), reason="SGLang 0.5.21")
 
 
-def _load(path, class_name, name, **namespace):
-    source = sglang_source_path(path)
-    tree = ast.parse(source.read_text())
-    body = tree.body
-    if class_name is not None:
-        body = next(node for node in body if isinstance(node, ast.ClassDef) and node.name == class_name).body
-    node = next(node for node in body if isinstance(node, ast.FunctionDef) and node.name == name)
-    node.decorator_list = []
-    module = ast.Module(
-        body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), node],
-        type_ignores=[],
-    )
-    exec(compile(ast.fix_missing_locations(module), str(source), "exec"), namespace)
-    return namespace[name]
-
-
 @pytest.mark.parametrize("kernel_heads", [12])
 def test_deepseek_sink_refresh_keeps_existing_views(kernel_heads):
-    path = "srt/models/deepseek_v4.py"
-    local = _load(path, "MqaAttentionBase", "_local_attn_sink")
-    refresh = _load(path, "MqaAttentionBase", "refresh_attn_sink_cache")
+    from sglang.srt.models.deepseek_v4 import MqaAttentionBase
+
     attention = SimpleNamespace(
         attn_tp_size=4,
         attn_tp_rank=1,
@@ -51,12 +30,12 @@ def test_deepseek_sink_refresh_keeps_existing_views(kernel_heads):
         attn_sink=torch.arange(48, dtype=torch.float32),
         _attn_sink_local=None,
     )
-    view = local(attention, kernel_heads)
+    view = MqaAttentionBase._local_attn_sink(attention, kernel_heads)
     cached = attention._attn_sink_local
     pointer = cached.data_ptr()
     for delta in (100, 200):
         attention.attn_sink.add_(delta)
-        refresh(attention)
+        MqaAttentionBase.refresh_attn_sink_cache(attention)
         assert attention._attn_sink_local is cached and cached.data_ptr() == pointer
         torch.testing.assert_close(view[:12], attention.attn_sink[12:24])
         assert torch.count_nonzero(cached[12:]) == 0
@@ -241,9 +220,9 @@ def test_real_tree_final_short_tail_uses_backend_neutral_identity_and_clears_onc
         return
 
     from sglang.srt.managers.schedule_batch import FINISH_ABORT
-    from sglang.srt.mem_cache.base_prefix_cache import InsertParams, InsertResult
-    from sglang.srt.mem_cache.radix_cache import RadixKey
+    from sglang.srt.mem_cache.base_prefix_cache import InsertResult
     from sglang.srt.mem_cache.unified_cache.cache_action import BackupKV
+    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
     core = _deferred_tree(backend)
     core.write_through_threshold = 1
@@ -298,22 +277,13 @@ def test_real_tree_final_short_tail_uses_backend_neutral_identity_and_clears_onc
         insert=lambda params: InsertResult(prefix_len=0, last_device_node=core.root_node_handle("adapter")),
         _apply_cache_actions=apply_actions,
     )
-    operation = _load(
-        "srt/mem_cache/unified_radix_cache.py",
-        "UnifiedRadixCache",
-        "insert_req",
-        RadixKey=RadixKey,
-        InsertParams=InsertParams,
-        BASE_COMPONENT_TYPE="full",
-        torch=torch,
-    )
     try:
-        operation(cache, request, up_to=257)
+        UnifiedRadixCache.insert_req(cache, request, up_to=257)
         assert request._hicache_deferred_chunked_backup is None
         assert len(actions) == (1 if condition == "finished" else 0)
         if actions:
             assert isinstance(actions[0], BackupKV) and actions[0].node_ids == [node]
-        operation(cache, request, up_to=257)
+        UnifiedRadixCache.insert_req(cache, request, up_to=257)
         assert len(actions) == (1 if condition == "finished" else 0)
         assert events == ["cleanup", "cleanup"]
     finally:
@@ -370,81 +340,38 @@ def test_relax_weight_payloads_use_native_safe_pickle_types(monkeypatch, record_
         torch.testing.assert_close(actual, original_tensor, rtol=0, atol=0)
 
 
-def _run_gc_startup(*, skip, elastic=False, warmup_ok=True, wait_weights=False, with_callback=True):
-    calls = []
-    state = SimpleNamespace(ready=False, tokenizer_manager=SimpleNamespace(server_status="Initial"))
-
-    class RequestException(Exception):
-        pass
-
-    def post(url, **kwargs):
-        calls.append(("freeze_gc", url, kwargs))
-        if not state.ready:
-            raise RequestException("HTTP listener is not bound during skipped warmup")
-        return SimpleNamespace(raise_for_status=lambda: calls.append("HTTP200"))
-
-    def warmup(server_args):
-        calls.append("warmup")
-        state.ready = warmup_ok
-        if warmup_ok:
-            state.tokenizer_manager.server_status = "Up"
-        return warmup_ok
-
-    namespace = {
-        "get_serving": lambda: SimpleNamespace(skip_server_warmup=skip, admin_api_key="test-admin", api_key=None),
-        "get_model": lambda: SimpleNamespace(
-            checkpoint_engine_wait_weights_before_ready=wait_weights, delete_ckpt_after_loading=False
-        ),
-        "get_exec": lambda: SimpleNamespace(moe=SimpleNamespace(is_ep_scale_joiner=elastic, ep_join_mode="joiner")),
-        "get_observability": lambda: SimpleNamespace(debug_tensor_dump_input_file=False),
-        "_global_state": state,
-        "ServerStatus": SimpleNamespace(Up="Up"),
-        "_execute_server_warmup": warmup,
-        "_wait_weights_ready": lambda: calls.append("wait_weights"),
-        "requests": SimpleNamespace(post=post, exceptions=SimpleNamespace(RequestException=RequestException)),
-        "ssl_verify_of": lambda _: True,
-        "logger": SimpleNamespace(
-            warning=lambda *args, **kwargs: calls.append("GC_warning"),
-            info=lambda *args, **kwargs: calls.append("ready"),
-            debug=lambda *args, **kwargs: None,
-        ),
-    }
-    path = "srt/entrypoints/http_server.py"
-    namespace["_freeze_gc_after_server_warmup"] = _load(path, None, "_freeze_gc_after_server_warmup", **namespace)
-    operation = _load(path, None, "_wait_and_warmup", **namespace)
-    callback = (lambda: calls.append("callback")) if with_callback else None
-    operation(SimpleNamespace(url=lambda: "http://server.invalid"), callback, warmup)
-    return calls, state.tokenizer_manager.server_status
-
-
 @pytest.mark.parametrize("elastic", [False])
-def test_skip_server_warmup_never_freezes_gc_before_http_bind(elastic):
-    assert _run_gc_startup(skip=True, elastic=elastic) == (["ready", "callback"], "Up")
+def test_skip_server_warmup_never_freezes_gc_before_http_bind(monkeypatch, elastic):
+    from sglang.srt.entrypoints import http_server
+    from sglang.srt.runtime_context import get_context
+
+    manager = SimpleNamespace(server_status=None)
+    monkeypatch.setattr(http_server, "_global_state", SimpleNamespace(tokenizer_manager=manager))
+    post = Mock()
+    warmup = Mock()
+    calls = []
+    monkeypatch.setattr(http_server.requests, "post", post)
+    monkeypatch.setattr(http_server.logger, "info", lambda *args, **kwargs: calls.append("ready"))
+    with get_context().override_server_args(skip_server_warmup=True) as args:
+        assert http_server.get_exec().moe.is_ep_scale_joiner is elastic
+        http_server._wait_and_warmup(args, lambda: calls.append("callback"), warmup)
+    warmup.assert_not_called()
+    post.assert_not_called()
+    assert calls == ["ready", "callback"]
+    assert manager.server_status == http_server.ServerStatus.Up
 
 
 @pytest.fixture
-def legacy_load_service():
+def legacy_load_service(monkeypatch):
     fastapi = pytest.importorskip("fastapi")
-    if "SGLANG_TEST_SOURCE_ROOT" not in os.environ:
-        try:
-            version = metadata.version("sglang")
-        except metadata.PackageNotFoundError:
-            pytest.skip("Requires installed SGLang or SGLANG_TEST_SOURCE_ROOT")
-        if Version(version) < Version("0.5.21"):
-            pytest.skip("SGLang 0.5.21 migration")
-    source = sglang_source_path("srt/entrypoints/http_server.py")
-    tree = ast.parse(source.read_text())
-    node = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "get_load")
-    app = fastapi.FastAPI()
+    from sglang.srt.entrypoints import http_server
+
     manager = SimpleNamespace(get_loads=AsyncMock(return_value=[]))
     clock = Mock(return_value=123.5)
-    namespace = {
-        "app": app,
-        "_global_state": SimpleNamespace(tokenizer_manager=manager),
-        "time": SimpleNamespace(perf_counter=clock),
-    }
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), namespace)
-    return app, manager, clock
+    monkeypatch.setattr(http_server, "_global_state", SimpleNamespace(tokenizer_manager=manager))
+    monkeypatch.setattr(http_server, "time", SimpleNamespace(perf_counter=clock))
+    # Keep the registered routes without starting the server or its middleware.
+    return fastapi.FastAPI(routes=http_server.app.routes), manager, clock
 
 
 def _snapshot(rank, running, waiting, total, used):
@@ -494,6 +421,7 @@ def test_legacy_load_does_not_report_fake_idle_on_backend_error(legacy_load_serv
     manager.get_loads.side_effect = RuntimeError("load snapshots unavailable")
     with TestClient(app, raise_server_exceptions=False) as client:
         response = client.get("/get_load")
+    manager.get_loads.assert_awaited_once_with(include=["core"])
     assert response.status_code == 500
     assert response.text == "Internal Server Error"
 

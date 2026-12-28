@@ -86,6 +86,7 @@ def test_global_restart_disposes_owner_before_deleting_deployments(monkeypatch, 
     controller.runtime_env = {}
     controller._health_manager = SimpleNamespace(_checker=None, stop=Mock())
     controller.serve_dict = {controller_module.ROLES.rollout: SimpleNamespace(_stop_heartbeat_thread=Mock())}
+    controller._autoscaler_apps = []
     events = []
     controller._cancel_pending_tasks = lambda: events.append("cancel")
     controller._dispose_rollout_manager = lambda: events.append("dispose")

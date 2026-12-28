@@ -7,14 +7,17 @@ from __future__ import annotations
 import itertools
 import math
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
 
 from examples.chunkflow.metadata import int32_metadata
 from examples.chunkflow.runtime import RECOMPUTE_ATTR, UNIT_ATTR, ChunkflowRuntime
-from examples.chunkflow.state_store import ChunkState
+
+
+if TYPE_CHECKING:
+    from examples.chunkflow.state_store import ChunkState
 
 
 TOKENS_ATTR = "chunkflow_prefix_tokens"
