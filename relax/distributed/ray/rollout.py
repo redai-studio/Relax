@@ -5439,12 +5439,27 @@ def _allocate_rollout_engine_addr_and_ports_normal(
             if candidate + consecutive - 1 > 65535:
                 raise RuntimeError(exhausted)
             try:
-                proposed = [
-                    ray.get(
-                        engine._get_current_node_ip_and_free_port.remote(start_port=candidate, consecutive=consecutive)
-                    )[1]
-                    for _, engine, _ in group
-                ]
+                if all(isinstance(engine, ray.actor.ActorHandle) for _, engine, _ in group):
+                    proposed = [
+                        pair[1]
+                        for pair in ray.get(
+                            [
+                                engine._get_current_node_ip_and_free_port.remote(
+                                    start_port=candidate, consecutive=consecutive
+                                )
+                                for _, engine, _ in group
+                            ]
+                        )
+                    ]
+                else:
+                    proposed = [
+                        ray.get(
+                            engine._get_current_node_ip_and_free_port.remote(
+                                start_port=candidate, consecutive=consecutive
+                            )
+                        )[1]
+                        for _, engine, _ in group
+                    ]
             except (PortRangeExhausted, ray.exceptions.RayTaskError) as exc:
                 if not isinstance(getattr(exc, "cause", exc), PortRangeExhausted):
                     raise
@@ -5457,33 +5472,100 @@ def _allocate_rollout_engine_addr_and_ports_normal(
                 return candidate
             candidate = skip_genrm_window(max(next_candidate, candidate + 1), consecutive)
 
+    sorted_engines = sorted(rollout_engines, key=lambda item: item[0])
     groups: dict[int, list[tuple[int, Any]]] = {}
-    for rank, engine in sorted(rollout_engines, key=lambda item: item[0]):
+    for rank, engine in sorted_engines:
         head_rank = rank - (rank - rank_offset) % nodes_per_engine
         groups.setdefault(head_rank, []).append((rank, engine))
 
-    for head_rank, members in groups.items():
-        resolved: list[tuple[int, Any, str]] = []
-        for rank, engine in members:
-            host, _ = ray.get(engine._get_current_node_ip_and_free_port.remote())
-            ports = dict(
-                host=host, port=allocate_port(engine, host, server_ports), nccl_port=allocate_port(engine, host)
-            )
-            if worker_type == "prefill":
-                ports["disaggregation_bootstrap_port"] = allocate_port(engine, host)
-            addr_and_ports[rank] = ports
-            resolved.append((rank, engine, host))
+    use_batched_rpc = bool(sorted_engines) and all(
+        isinstance(engine, ray.actor.ActorHandle) for _, engine in sorted_engines
+    )
 
-        head_host = addr_and_ports[head_rank]["host"]
-        dist_port = (
-            allocate_port(resolved[0][1], head_host, dist_ports)
-            if len(resolved) == 1
-            else allocate_shared_port(resolved, dist_ports)
-        )
-        dist_init_addr = f"{head_host}:{dist_port}"
-        for rank, _, _ in resolved:
-            addr_and_ports[rank]["dist_init_addr"] = dist_init_addr
-            logger.info(f"Ports for engine {rank}: {addr_and_ports[rank]}")
+    if use_batched_rpc:
+        # 1. Fetch all engine host IPs in parallel (1 round-trip instead of N serial calls).
+        hosts = ray.get([engine._get_current_node_ip.remote() for _, engine in sorted_engines])
+        rank_to_host = {rank: host for (rank, _), host in zip(sorted_engines, hosts, strict=True)}
+
+        # 2. Batch all per-host port allocations into 1 parallel RPC per host.
+        host_rep_engine: dict[str, Any] = {}
+        host_requests: dict[str, list[tuple[int, str, int]]] = {}
+        for head_rank, members in groups.items():
+            for rank, engine in members:
+                host = rank_to_host[rank]
+                host_rep_engine.setdefault(host, engine)
+                reqs = host_requests.setdefault(host, [])
+                reqs.append((rank, "port", server_ports))
+                reqs.append((rank, "nccl_port", 1))
+                if worker_type == "prefill":
+                    reqs.append((rank, "disaggregation_bootstrap_port", 1))
+            if len(members) == 1:
+                host = rank_to_host[head_rank]
+                host_requests[host].append((head_rank, "dist_init_port", dist_ports))
+
+        alloc_refs = {
+            host: host_rep_engine[host]._allocate_port_batches.remote(
+                node_port_cursor.get(host, base_port),
+                [c for _, _, c in reqs],
+                genrm_ports,
+            )
+            for host, reqs in host_requests.items()
+        }
+        alloc_results = dict(zip(alloc_refs.keys(), ray.get(list(alloc_refs.values())), strict=True))
+
+        assigned: dict[int, dict[str, int]] = {}
+        for host, reqs in host_requests.items():
+            ports_list, next_cursor = alloc_results[host]
+            node_port_cursor[host] = next_cursor
+            for (rank, field, _), port_val in zip(reqs, ports_list, strict=True):
+                assigned.setdefault(rank, {})[field] = port_val
+
+        for head_rank, members in groups.items():
+            resolved: list[tuple[int, Any, str]] = []
+            for rank, engine in members:
+                host = rank_to_host[rank]
+                rank_ports = assigned[rank]
+                ports: dict[str, Any] = dict(host=host, port=rank_ports["port"], nccl_port=rank_ports["nccl_port"])
+                if worker_type == "prefill":
+                    ports["disaggregation_bootstrap_port"] = rank_ports["disaggregation_bootstrap_port"]
+                addr_and_ports[rank] = ports
+                resolved.append((rank, engine, host))
+
+            head_host = addr_and_ports[head_rank]["host"]
+            dist_port = (
+                assigned[head_rank]["dist_init_port"]
+                if len(resolved) == 1
+                else allocate_shared_port(resolved, dist_ports)
+            )
+            dist_init_addr = f"{head_host}:{dist_port}"
+            for rank, _, _ in resolved:
+                addr_and_ports[rank]["dist_init_addr"] = dist_init_addr
+                logger.info(f"Ports for engine {rank}: {addr_and_ports[rank]}")
+    else:
+        for head_rank, members in groups.items():
+            resolved = []
+            for rank, engine in members:
+                host, _ = ray.get(engine._get_current_node_ip_and_free_port.remote())
+                ports = dict(
+                    host=host,
+                    port=allocate_port(engine, host, server_ports),
+                    nccl_port=allocate_port(engine, host),
+                )
+                if worker_type == "prefill":
+                    ports["disaggregation_bootstrap_port"] = allocate_port(engine, host)
+                addr_and_ports[rank] = ports
+                resolved.append((rank, engine, host))
+
+            head_host = addr_and_ports[head_rank]["host"]
+            dist_port = (
+                allocate_port(resolved[0][1], head_host, dist_ports)
+                if len(resolved) == 1
+                else allocate_shared_port(resolved, dist_ports)
+            )
+            dist_init_addr = f"{head_host}:{dist_port}"
+            for rank, _, _ in resolved:
+                addr_and_ports[rank]["dist_init_addr"] = dist_init_addr
+                logger.info(f"Ports for engine {rank}: {addr_and_ports[rank]}")
 
     return addr_and_ports, node_port_cursor
 
@@ -5589,7 +5671,21 @@ def _start_router(
     process.daemon = True
     process.start()
     _LAUNCHED_ROUTER_PROCESSES.append(process)
-    time.sleep(3)
+    # Poll TCP readiness instead of a hardcoded 3s sleep; sglang-router binds
+    # within ~100ms, saving ~2.8s on the critical path while still catching
+    # immediate startup failures.
+    import socket
+
+    probe_host = router_ip.strip("[]")
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if not process.is_alive():
+            break
+        try:
+            with socket.create_connection((probe_host, int(router_port)), timeout=0.1):
+                break
+        except OSError:
+            time.sleep(0.05)
     if not process.is_alive():
         process.join()
         _LAUNCHED_ROUTER_PROCESSES.remove(process)
