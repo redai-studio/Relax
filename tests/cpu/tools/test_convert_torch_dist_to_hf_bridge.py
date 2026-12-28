@@ -14,9 +14,6 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
-from megatron.bridge.training import model_load_save
-from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
-from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedTensor
 from safetensors.torch import load_file
 
 
@@ -139,6 +136,10 @@ def test_optimizer_moments_are_excluded_from_adapter_reconstruction(tmp_path):
 
 
 def test_lightweight_dcp_restores_adapters_and_preserves_frozen_weights(tmp_path, monkeypatch):
+    from megatron.bridge.training import model_load_save
+    from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
+    from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedTensor
+
     # Importing relax.backends.megatron applies package-level adaptor and checkpoint patches.
     from relax.backends.megatron.checkpoint import _hf_checkpoint_identity
 
