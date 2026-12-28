@@ -140,6 +140,9 @@ def _gate_for_training(
     from torch.utils.checkpoint import checkpoint
 
     weights = (key_weight.float(), query_weight.float(), conv_weight.float())
+    # Keep the channel dimension static as in the original forward.
+    for weight in weights:
+        torch._dynamo.mark_static(weight, 0)
     outputs = [
         checkpoint(gate, k, q, v, *weights, streams, eps, use_reentrant=False, preserve_rng_state=False)
         for k, q, v in zip(key_raw.split(chunk_rows), hidden.split(chunk_rows), value.split(chunk_rows), strict=True)
