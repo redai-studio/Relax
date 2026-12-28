@@ -90,6 +90,31 @@ def get_checkpoint_exporter(config: dict[str, Any], checkpoint: Path | None = No
     return load_model_assets(*exporter) if exporter else None
 
 
+def build_fsdp_turbo_conversions(tensors: dict[str, Any], reference: dict[str, dict[str, Any]]) -> list[Conversion]:
+    """Use HF parameter names under the DCP application and Turbo wrappers."""
+    jobs = []
+    for key, metadata in tensors.items():
+        name = key.removeprefix("app.model.model.")
+        shape = tuple(metadata.size)
+        if name in reference:
+            jobs.append(Conversion((TensorSlice(key, shape, (0,) * len(shape)),), (name,)))
+            continue
+        if not name.endswith(".ngram_embedding.weight"):
+            raise ValueError(f"Unexpected FSDPTurbo model tensor: {key}")
+        pattern = re.compile(re.escape(name.removesuffix(".weight")) + r"\.shard_(\d+)\.weight")
+        parts = sorted((int(match[1]), target) for target in reference if (match := pattern.fullmatch(target)))
+        offset = 0
+        for index, (number, target) in enumerate(parts):
+            part_shape = tuple(reference[target]["shape"])
+            if not part_shape or part_shape[0] <= 0 or number != index or part_shape[1:] != shape[1:]:
+                raise ValueError(f"Invalid HF n-gram shard layout: {target}")
+            jobs.append(Conversion((TensorSlice(key, part_shape, (offset,) + (0,) * (len(shape) - 1)),), (target,)))
+            offset += part_shape[0]
+        if not parts or offset != shape[0]:
+            raise ValueError(f"HF n-gram shards do not cover {key}")
+    return jobs
+
+
 def build_conversions(
     tensors: dict[str, Any], config: dict[str, Any], reference: dict[str, dict[str, Any]]
 ) -> list[Conversion]:
