@@ -17,12 +17,15 @@ offsets) and the offload-on-start behavior shared by every manager type.
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import ray
 
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 logger = get_logger(__name__)

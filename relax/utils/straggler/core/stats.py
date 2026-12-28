@@ -11,11 +11,14 @@ gather is a single small collective regardless of model or parallelism.
 from __future__ import annotations
 
 from array import array
-from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from relax.utils.straggler.core.health import HEALTH_DISABLE
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 
 # Compute-stream time (ms, summed over the window) per coarse segment. The
