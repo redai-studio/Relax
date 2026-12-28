@@ -23,7 +23,6 @@ from relax.engine.sft.dataset.chat_template import (
     render_text_chat_batch,
     render_text_with_postprocessor,
     render_to_text,
-    render_with_loss_mask,
     supports_text_chat_batching,
 )
 from relax.engine.sft.dataset.chat_template_patch import TemplatePostprocessor
@@ -1393,7 +1392,7 @@ class SFTStreamingDataset:
             sample,
             metadata={**sample.metadata, "apply_chat_template_kwargs": {**per_sample, "truncation": False}},
         )
-        full_ids, _ = render_with_loss_mask(
+        full_ids, _, _ = render_for_training(
             untruncated,
             tokenizer=self.tokenizer,
             apply_chat_template_kwargs=self.apply_chat_template_kwargs,

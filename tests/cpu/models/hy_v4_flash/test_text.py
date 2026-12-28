@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -823,3 +824,187 @@ def test_hy4_policy_requires_frozen_assets(tmp_path):
     with pytest.raises(ValueError, match="cpu-backup"):
         adapter.configure_policy(None, {"enable_memory_saver": True})
     adapter.configure_policy(None, {"enable_memory_saver": True, "enable_weights_cpu_backup": True})
+
+
+def test_opensearch_predict_and_preference_omit_temporary_boundaries(tmp_path):
+    from relax.engine.sft.dataset.chat_template import render_with_loss_mask
+    from relax.engine.sft.dataset.preference import PreferenceStreamingDataset
+    from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
+    from relax.engine.sft.predict.loop import render_eval_prompts
+
+    marker = "<｜hy_Assistant:opensource｜>"
+    template = (
+        "{%- set no_user_assistant_token = true %}{%- set no_think_token = true %}"
+        "{%- set HYTK = ':opensource' %}{%- set assistant_token = '' if no_user_assistant_token else '<｜hy_Assistant{}｜>'.format(HYTK) %}"
+        "{%- if tools %}{{- 'For function call returns,' }}{%- endif %}{%- set prev_ns = namespace(is_tool=false) %}"
+        "{%- for message in messages %}{%- if message['role'] == 'tool' %}{{- message['content'] }}{%- endif %}"
+        "{%- if loop.last and message['role'] == 'assistant' %}{%- endif %}"
+        "{%- if message['role'] == 'user' %}{{- 'U:' + message['content'] }}"
+        "{%- elif message['role'] == 'assistant' %}{%- set content = message['content'] %}"
+        "{{- assistant_token }}{{- content + eos_token }}{%- set prev_ns.is_tool = false %}{%- endif %}{%- endfor %}"
+    )
+
+    class Tokenizer:
+        chat_template = template
+        eos_token = "<｜hy_eos:opensource｜>"
+
+        def convert_tokens_to_ids(self, token):
+            return 9 if token == marker else 0
+
+        def apply_chat_template(self, messages, *, tokenize=True, chat_template=None, **kwargs):
+            from jinja2 import Template
+
+            tpl = (
+                (chat_template or self.chat_template)
+                .replace("{%- generation -%}", "")
+                .replace("{%- endgeneration -%}", "")
+            )
+            rendered = Template(tpl).render(messages=messages, eos_token=self.eos_token, **kwargs)
+            if not tokenize:
+                return rendered
+            # Split into token IDs preserving marker and assistant reply tokens.
+            parts = rendered.replace(marker, f" {marker} ").replace(self.eos_token, f" {self.eos_token} ").split()
+            if kwargs.get("return_assistant_tokens_mask"):
+                assert kwargs["hy4_opensearch_vl"] is True
+                ids, mask = [], []
+                learn_flags = kwargs.get("_relax_hy4_learn", [])
+                turn = -1
+                for tok in parts:
+                    if tok == marker:
+                        turn += 1
+                        ids.append(9)
+                        mask.append(0)
+                    else:
+                        tok_id = 8 if tok == self.eos_token else (100 + sum(ord(c) for c in tok))
+                        ids.append(tok_id)
+                        mask.append(1 if (0 <= turn < len(learn_flags) and learn_flags[turn]) else 0)
+                return {"input_ids": torch.tensor(ids), "assistant_masks": torch.tensor(mask)}
+            return [
+                9 if tok == marker else (8 if tok == self.eos_token else 100 + sum(ord(c) for c in tok))
+                for tok in parts
+            ]
+
+    tok = Tokenizer()
+    # 1) Prediction on a 2-turn conversation must NOT insert temporary marker before historical assistant turn.
+    eval_path = tmp_path / "eval.jsonl"
+    eval_path.write_text(
+        json.dumps(
+            {
+                "messages": [
+                    {"role": "user", "content": "Q1"},
+                    {"role": "assistant", "content": "A1"},
+                    {"role": "user", "content": "Q2"},
+                    {"role": "assistant", "content": "A2"},
+                ]
+            }
+        )
+        + "\n"
+    )
+    cfg = SimpleNamespace(
+        eval_prompt_data=[str(eval_path)],
+        eval_size=None,
+        prompt_data=None,
+        hf_checkpoint=str(tmp_path),
+        input_key="messages",
+        label_key=None,
+        multimodal_keys=None,
+        metadata_key=None,
+        tool_key=None,
+        system_prompt=None,
+        max_tokens_per_gpu=4096,
+        context_parallel_size=1,
+        apply_chat_template_kwargs={"hy4_opensearch_vl": True},
+        sft_loss_last_turn_only=False,
+        seed=42,
+    )
+    with (
+        patch("relax.engine.sft.predict.loop.prepare_model_maybe_update_args"),
+        patch("transformers.AutoTokenizer.from_pretrained", return_value=tok),
+    ):
+        prompts = render_eval_prompts(cfg)
+    assert len(prompts) == 1
+    assert marker not in prompts[0][0]
+    assert "A1" in prompts[0][0]
+
+    # 2) Pure-text render_with_loss_mask and PreferenceStreamingDataset must strip temporary markers.
+    sample = CanonicalSample(
+        [
+            CanonicalMessage("user", "Q1", False),
+            CanonicalMessage("assistant", "A1", False),
+            CanonicalMessage("user", "Q2", False),
+            CanonicalMessage("assistant", "A2", True),
+        ],
+        {"source_dataset": "fixture", "row_index": 0},
+    )
+    ids, mask = render_with_loss_mask(sample, tokenizer=tok, apply_chat_template_kwargs={"hy4_opensearch_vl": True})
+    assert 9 not in ids.tolist()
+    assert mask.sum().item() > 0
+
+    pref_path = tmp_path / "pref.jsonl"
+    pref_path.write_text(
+        json.dumps(
+            {
+                "prompt": [
+                    {"role": "user", "content": "Q1"},
+                    {"role": "assistant", "content": "A1"},
+                    {"role": "user", "content": "Q2"},
+                ],
+                "chosen": {"role": "assistant", "content": "GOOD"},
+                "rejected": {"role": "assistant", "content": "BAD"},
+            }
+        )
+        + "\n"
+    )
+    pref_ds = PreferenceStreamingDataset(
+        str(pref_path),
+        tokenizer=tok,
+        prefetch_max_cached=0,
+        apply_chat_template_kwargs={"hy4_opensearch_vl": True},
+    )
+    pair = pref_ds.get_processed_pair(0)
+    assert pair is not None
+    assert 9 not in pair.chosen_tokens.tolist()
+    assert 9 not in pair.rejected_tokens.tolist()
+    assert pair.chosen_prompt_length == pair.rejected_prompt_length
+
+
+def test_load_vision_maps_native_vit_keys(tmp_path):
+    from safetensors.torch import save_file
+
+    from relax.models.hy_v4_flash.vision import VisionTower
+    from relax.models.hy_v4_flash.weights import Weights
+
+    vcfg = SimpleNamespace(
+        hidden_size=8,
+        intermediate_size=16,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        patch_size=2,
+        max_image_size=4,
+        rms_norm_eps=1e-6,
+        out_hidden_size=12,
+        interpolate_mode="bicubic",
+    )
+    tower = VisionTower(vcfg)
+    native = {}
+    for idx, (key, tensor) in enumerate(tower.state_dict().items()):
+        vit_key = "vit." + key.removeprefix("encoder.").replace(".layer_norm1.", ".input_layernorm.").replace(
+            ".layer_norm2.", ".post_attention_layernorm."
+        ).replace(".out_proj.", ".o_proj.").replace(".fc1.", ".dense_h_to_4h.").replace(".fc2.", ".dense_4h_to_h.")
+        native[vit_key] = torch.full_like(tensor, float(idx + 1))
+    save_file(native, tmp_path / "vision.safetensors")
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(native, "vision.safetensors")})
+    )
+    Weights(tmp_path).load_vision(tower)
+    for idx, tensor in enumerate(tower.state_dict().values()):
+        assert torch.equal(tensor, torch.full_like(tensor, float(idx + 1)))
+
+
+def test_image_metric_inputs_fallback_without_spans():
+    from relax.utils.multimodal.stats import get_image_metric_inputs, get_multimodal_token_counts
+
+    grids, exact = get_image_metric_inputs({"image_grid_hws": [[4, 4]]})
+    assert grids == [(1, 4, 4)]
+    assert exact is None
+    assert get_multimodal_token_counts({"image_grid_hws": [[4, 4]]})["image"] == 4

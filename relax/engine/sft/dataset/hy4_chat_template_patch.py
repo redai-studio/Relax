@@ -67,9 +67,9 @@ def try_patch_hy4_chat_template(
             if terminal in content.removesuffix(terminal):
                 raise ValueError("Unexpected HY4 EOS inside an OpenSearch-VL reply")
         # Retain the native base prompt. Insert an assistant boundary only
-        # during tokenization to prevent a BPE merge into the first target.
+        # during loss-mask tokenization to prevent a BPE merge into the first target.
         template = template.replace("set no_user_assistant_token = false", roles)
-        header_token = "{{- '<｜hy_Assistant{}｜>'.format(HYTK) }}"
+        header_token = header if kwargs.get("add_generation_prompt") else "{{- '<｜hy_Assistant{}｜>'.format(HYTK) }}"
         start = "{{- 'For function call returns,"
         stop = "{%- set prev_ns = namespace("
         pre, mark, body = template.partition(start)
@@ -123,9 +123,10 @@ def try_patch_hy4_chat_template(
         "{%- else -%}{{ hy4_reply }}{%- endif -%}{%- set hy4_turn.i = hy4_turn.i + 1 -%}" + close + rest
     )
     learn = [m.learn for m in sample.messages if m.role == "assistant"]
+    insert_boundaries = bool(kwargs.get("hy4_opensearch_vl")) and not kwargs.get("add_generation_prompt")
     return TemplatePatchResult(
         patched,
         {**kwargs, "is_training": True, "raw_last_assistant": False, HY4_LEARN: learn},
         "hy4_base",
-        postprocessor=_AssistantBoundaries(len(learn)) if kwargs.get("hy4_opensearch_vl") else None,
+        postprocessor=_AssistantBoundaries(len(learn)) if insert_boundaries else None,
     )

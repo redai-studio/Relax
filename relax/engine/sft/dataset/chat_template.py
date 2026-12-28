@@ -1444,9 +1444,12 @@ def _resolve_sft_template_kwargs(
     *,
     tokenizer,
     apply_chat_template_kwargs: dict | None,
+    add_generation_prompt: bool = False,
 ) -> TemplatePatchResult:
     """Merge template kwargs and apply the unique matching model adapter."""
     merged = _merge_per_sample_kwargs(sample, apply_chat_template_kwargs, tokenizer)
+    if add_generation_prompt:
+        merged = {**merged, "add_generation_prompt": True}
     effective_template = merged.get("chat_template") or getattr(tokenizer, "chat_template", None)
     return apply_chat_template_patchers(
         sample,
@@ -1599,7 +1602,7 @@ def render_with_loss_mask(
     ``RELAX_SFT_RAW_TEXT_CONCAT=1`` bypasses chat templates for upstream
     raw-text comparison recipes.
     """
-    ids, mask, _ = render_for_training(
+    ids, mask, postprocessor = render_for_training(
         sample,
         tokenizer=tokenizer,
         apply_chat_template_kwargs=apply_chat_template_kwargs,
@@ -1607,6 +1610,8 @@ def render_with_loss_mask(
         ignore_empty_think=ignore_empty_think,
         mask_reasoning=mask_reasoning,
     )
+    if postprocessor is not None:
+        ids, mask, _ = postprocessor.finalize(ids, mask, None, tokenizer)
     return ids, mask
 
 
@@ -1727,12 +1732,14 @@ def _prepare_sft_chat(
     tokenizer: Any,
     apply_chat_template_kwargs: dict | None,
     last_turn_only: bool,
+    add_generation_prompt: bool = False,
 ) -> tuple[list[dict[str, Any]], dict, TemplatePostprocessor | None]:
     """Prepare SFT history and template options for training or prediction."""
     patch_result = _resolve_sft_template_kwargs(
         sample,
         tokenizer=tokenizer,
         apply_chat_template_kwargs=apply_chat_template_kwargs,
+        add_generation_prompt=add_generation_prompt,
     )
     messages, kwargs = _prepare_chat_messages(
         sample,

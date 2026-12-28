@@ -43,7 +43,7 @@ def get_image_metric_inputs(mm_input: dict[str, Any]) -> tuple[Any, list[int] | 
         # HY4 and DeepSeek V4.1 image spans include delimiters and row breaks.
         grids = [(1, int(h), int(w)) for h, w in _to_list(mm_input["image_grid_hws"])]
         spans = _to_list(mm_input.get("image_spans"))
-        return grids, [int(length) for _, length in spans or ()]
+        return grids, None if spans is None else [int(length) for _, length in spans]
     return grid, None
 
 
