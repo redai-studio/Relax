@@ -195,6 +195,28 @@ async def test_interrupted_commit_never_reports_an_uncommitted_revision(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_rollout_close_preserves_commit_that_wins_the_lock(tmp_path, monkeypatch):
+    session, control = start(tmp_path, "runtime")
+    session.parallelism.manager._training_weight_updating = True
+    proposal = plan(session, control, CONCURRENCY_TARGET, request_concurrency=1)
+    update = control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)
+    session._admit()
+    await session.parallelism.resize_dispatch(1)
+    locked = session.state.locked
+
+    def commit_first():
+        monkeypatch.setattr(session.state, "locked", locked)
+        session._finish("applied")
+        return locked()
+
+    monkeypatch.setattr(session.state, "locked", commit_first)
+    session.close()
+    receipt = control.status(update["id"])
+    assert receipt["phase"] == "applied" and receipt["candidate"] == {"request_concurrency": 1}
+    assert session.snapshot()["closed"] and session.snapshot()["active_revision"] == 1
+
+
+@pytest.mark.asyncio
 async def test_eval_shares_dispatch_budget_but_ignores_training_abort(tmp_path, monkeypatch):
     session, control = start(tmp_path, "runtime")
     manager = session.parallelism.manager

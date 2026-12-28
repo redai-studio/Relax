@@ -122,6 +122,48 @@ def test_topology_update_commits_revision_only_after_start_or_recovery(tmp_path:
         assert control.status(rollback["id"])["phase"] == "rolled_back"
 
 
+@pytest.mark.parametrize("rebuild", [True, False])
+def test_training_abort_after_interrupted_receipt_publication(tmp_path, monkeypatch, rebuild):
+    import torch.distributed as dist
+
+    from relax.hot_tune.megatron.session import SFTUpdateSession
+    from relax.hot_tune.state import JobUpdateState
+
+    state = JobUpdateState(tmp_path)
+    state.initialize()
+    control = SFTControl(tmp_path, mode="benchmark")
+    switch = SFTTopologySwitch(tmp_path, world_size=8, timeout=3)
+    args = Namespace(tensor_model_parallel_size=2, data_parallel_size=4, global_batch_size=32, micro_batch_size=1)
+    plan = control.plan(dict(target=TOPOLOGY_TARGET, candidate={"tp": 4}, expected_revision=0), None)
+    switch.plan(args, 1, plan["id"])
+    update = control.apply(dict(plan_id=plan["id"], expected_revision=0), None)
+    replace = Path.replace
+
+    def interrupt(path, destination):
+        if path == state.staged_receipt:
+            monkeypatch.setattr(Path, "replace", replace)
+            raise OSError("publication interrupted")
+        return replace(path, destination)
+
+    monkeypatch.setattr(Path, "replace", interrupt)
+    if rebuild:
+        with pytest.raises(OSError, match="publication interrupted") as exc:
+            switch.before_step(args, 2, lambda: None, lambda: None, lambda *_: [])
+        switch.abort_step(exc.value)
+    else:
+        dist.init_process_group("gloo", init_method=(tmp_path / "meet").as_uri(), rank=0, world_size=1)
+        try:
+            session = SFTUpdateSession(tmp_path, dist.group.WORLD, {}, 1, join_revision=0)
+            with pytest.raises(RuntimeError, match="publication interrupted"):
+                session.commit_revision(dict(update), "awaiting_execution")
+            session.close()
+        finally:
+            dist.destroy_process_group()
+    receipt = control.status(update["id"])
+    assert receipt["phase"] == "failed" and receipt["active_revision"] == 1
+    assert state.read()["closed"]
+
+
 @pytest.mark.asyncio
 async def test_sft_role_reconfigure_restores_settings_with_and_without_a_layout_change(tmp_path, monkeypatch):
     from unittest.mock import AsyncMock

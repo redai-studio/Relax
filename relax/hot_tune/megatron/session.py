@@ -109,6 +109,10 @@ class MegatronUpdateSession:
 
         _, reports = self.collect_reports(publish)
         if self.has_failures(reports):
+            # The state may already be committed even though publishing its receipt failed.
+            if self.publisher and receipt.get("active_revision") == self.revision + 1:
+                failure = dict(receipt, error=reports[0]["error"]) if phase == "awaiting_execution" else None
+                self.job_state.close(self.revision + 1, failure=failure)
             raise RuntimeError(f"Could not publish the Megatron update revision: {reports}")
         self.revision = reports[0]["value"]
         self.plans.clear()

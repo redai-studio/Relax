@@ -221,8 +221,9 @@ class SFTTopologySwitch:
         return target
 
     def _failed(self, state: dict, receipt: dict, error: Exception) -> None:
-        self._write(dict(receipt, phase="failed", error=str(error)))
-        self.job_state.close(state["active_revision"], switching=bool(state.get("switching")))
+        self.job_state.close(
+            state["active_revision"], switching=bool(state.get("switching")), failure=dict(receipt, error=str(error))
+        )
 
     def abort_step(self, error: Exception) -> None:
         if self.result is not None:

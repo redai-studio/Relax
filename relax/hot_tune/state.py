@@ -122,22 +122,35 @@ class JobUpdateState:
             self.staged_receipt.replace(destination)
             return state["active_revision"]
 
-    def close(self, revision: int, *, switching: bool = False) -> None:
+    def close(self, revision: int | None = None, *, switching: bool = False, failure: dict | None = None) -> None:
+        """Rollout owns the whole session. Training workers only own a specific revision."""
         with self.locked():
             state = self.read()
-            if state["active_revision"] != revision or bool(state.get("switching")) != switching:
+            if revision is not None and (
+                state["active_revision"] != revision or bool(state.get("switching")) != switching
+            ):
                 return
-            publish_json(self.path, dict(state, closed=True, switching=False))
+            if failure and "id" in failure:
+                publish_json(
+                    request_file(self.directory, failure["id"], "receipt"),
+                    dict(failure, phase="failed", active_revision=state["active_revision"]),
+                )
             pending = read_json(self.directory / "pending.json")
             if pending:
                 path = request_file(self.directory, pending["id"], "receipt")
-                if read_json(path) is None:
+                if revision is None and failure and state.get("switching"):
+                    publish_json(
+                        path,
+                        dict(failure, id=pending["id"], phase="failed", active_revision=state["active_revision"]),
+                    )
+                elif read_json(path) is None:
                     publish_json(
                         path,
                         {
                             "id": pending["id"],
                             "phase": "refused",
-                            "active_revision": revision,
+                            "active_revision": state["active_revision"],
                             "error": "The update session is closed",
                         },
                     )
+            publish_json(self.path, dict(state, closed=True, switching=False))
