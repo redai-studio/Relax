@@ -8975,7 +8975,7 @@ index 0a285fd..3f5b643 100644
 +        if len(sorted_indices) <= num_minimum_reqs and not self.check_decode_mem(
              selected_indices=sorted_indices
 diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
-index 7239a84..437637d 100644
+index 7239a84..1d7dc4e 100644
 --- a/python/sglang/srt/managers/scheduler.py
 +++ b/python/sglang/srt/managers/scheduler.py
 @@ -92,2 +92,3 @@ from sglang.srt.configs.model_config import (
@@ -9006,28 +9006,33 @@ index 7239a84..437637d 100644
 +                    )
 +                    if s is not None
                  ],
-@@ -2032,2 +2040,6 @@ class Scheduler(
+@@ -999,2 +1008,4 @@ class Scheduler(
+                 register_token_space_models()
++                if mm_process_pkg := envs.SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE.get():
++                    import_processors(mm_process_pkg, overwrite=True)
+                 self._mm_processor = get_mm_processor(
+@@ -2032,2 +2042,6 @@ class Scheduler(
                  ),
 +                (
 +                    PostProcessWeightsReqInput,
 +                    self.weight_updater.post_process_weights,
 +                ),
                  (
-@@ -2066,2 +2078,6 @@ class Scheduler(
+@@ -2066,2 +2080,6 @@ class Scheduler(
                  ),
 +                (
 +                    UpdateLoRAFromDistributedReqInput,
 +                    self.update_lora_from_distributed,
 +                ),
                  (UnloadLoRAAdapterReqInput, self.unload_lora_adapter),
-@@ -2327,3 +2343,5 @@ class Scheduler(
+@@ -2327,3 +2345,5 @@ class Scheduler(
  
 -    def ingest_requests(self, stop_at_pause: bool = False) -> List:
 +    def ingest_requests(
 +        self, stop_at_pause: bool = False, *, defer_pp_controls: Optional[List] = None
 +    ) -> List:
          """Receive and broadcast input, then dispatch queued requests in order.
-@@ -2361,7 +2379,43 @@ class Scheduler(
+@@ -2361,7 +2381,43 @@ class Scheduler(
              self.metrics_reporter.record_scheduler_active(recv_start_ns)
 -        self.process_input_requests(recv_reqs)
 +        # Relay newly received inputs, but dispatch only what PauseState released.
@@ -9073,7 +9078,7 @@ index 7239a84..437637d 100644
 -    def process_input_requests(self, recv_reqs: List):
 +    def process_input_requests(self, recv_reqs: List, *, sync_pp_controls: bool = False):
          now = time.monotonic()
-@@ -2401,2 +2455,10 @@ class Scheduler(
+@@ -2401,2 +2457,10 @@ class Scheduler(
                          sock_send(self.ipc_channels.recv_from_rpc, output)
 +                elif sync_pp_controls and (
 +                    self._is_pp_weight_control(recv_req)
@@ -9084,12 +9089,12 @@ index 7239a84..437637d 100644
 +                    self._sync_pp_weight_control(output)
 +                    self.send_control_output(output, recv_req)
                  elif get_parallel().pp_size > 1 and isinstance(
-@@ -6104,2 +6166,4 @@ class Scheduler(
+@@ -6104,2 +6168,4 @@ class Scheduler(
      def _record_scheduler_state_for_paused_engine(self) -> None:
 +        if self.enable_hierarchical_cache:
 +            self.tree_cache.check_hicache_events()
          if self.deferred_responses.has_pending():
-@@ -6301,3 +6365,7 @@ class Scheduler(
+@@ -6301,3 +6367,7 @@ class Scheduler(
      def flush_cache(self, empty_cache: bool = True):
 -        """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
 +        """Flush memory pools and optionally empty the device allocator cache."""
@@ -9098,7 +9103,7 @@ index 7239a84..437637d 100644
 +            logger.info("Cache flush skipped: KV memory is already released.")
 +            return True
          if self.is_fully_idle(ignore_waiting=self.pause_state.paused):
-@@ -6720,22 +6788,69 @@ class Scheduler(
+@@ -6720,22 +6790,69 @@ class Scheduler(
      def continue_generation(self, recv_req: ContinueGenerationReqInput):
 -        if recv_req.torch_empty_cache:
 -            before_mb = torch.cuda.memory_reserved() / (1024 * 1024)
@@ -9188,7 +9193,7 @@ index 7239a84..437637d 100644
 +        _resume_generation()
 +        return ContinueGenerationReqOutput(success=True, pause_seq=pause_seq)
 
-@@ -6851,3 +6921,6 @@ class Scheduler(
+@@ -6851,3 +6923,6 @@ class Scheduler(
  
 -        result = self.tp_worker.load_lora_adapter_from_tensors(recv_req)
 +        if recv_req.relax_attempt_id is not None:
@@ -9196,7 +9201,7 @@ index 7239a84..437637d 100644
 +        else:
 +            result = self.tp_worker.load_lora_adapter_from_tensors(recv_req)
          if result.success:
-@@ -6858,2 +6931,10 @@ class Scheduler(
+@@ -6858,2 +6933,10 @@ class Scheduler(
  
 +    def update_lora_from_distributed(
 +        self, recv_req: UpdateLoRAFromDistributedReqInput
@@ -9207,7 +9212,7 @@ index 7239a84..437637d 100644
 +        return result
 +
      def unload_lora_adapter(
-@@ -6867,4 +6948,21 @@ class Scheduler(
+@@ -6867,4 +6950,21 @@ class Scheduler(
              self.schedule_stream.wait_stream(self.forward_stream)
 -        result = self.tp_worker.unload_lora_adapter(recv_req)
 -        return result
