@@ -9,17 +9,16 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from relax.backends.megatron import actor
-from relax.backends.megatron.weight_update import update_weight_from_tensor
 from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
-from relax.distributed.ray import inference_sync
-from relax.distributed.ray.actor_group import RayTrainGroup
 from relax.utils import timer as timing
 from relax.utils.training import train_metric_utils
 
 
 @pytest.fixture
 def backend(monkeypatch):
+    from relax.backends.megatron import actor
+    from relax.backends.megatron.weight_update import update_weight_from_tensor
+
     monkeypatch.setattr(actor, "dist", Mock(get_rank=Mock(return_value=0)))
     monkeypatch.setattr(update_weight_from_tensor, "dist", actor.dist)
     monkeypatch.setattr(actor, "get_gloo_group", lambda: "gloo")
@@ -85,6 +84,9 @@ def test_checkpoint_save_is_excluded_from_next_step_wait(backend, monkeypatch, s
 
 @pytest.mark.parametrize("failed_updates", [0, 2], ids=["successful_sync", "retry_failed_sync"])
 def test_train_async_metrics_include_the_component_owned_tail(backend, monkeypatch, failed_updates, step_clock):
+    from relax.distributed.ray import inference_sync
+    from relax.distributed.ray.actor_group import RayTrainGroup
+
     timing_state, advance = step_clock
 
     def update_weights(step, **kwargs):

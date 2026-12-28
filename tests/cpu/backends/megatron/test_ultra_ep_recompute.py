@@ -13,8 +13,6 @@ from megatron.core.transformer.multi_token_prediction import MultiTokenPredictio
 from megatron.core.transformer.transformer_block import TransformerBlock
 from megatron.core.transformer.transformer_config import TransformerConfig
 
-from relax.backends.megatron.weight_update import train_offload
-
 
 class _Completion:
     def __init__(self, complete):
@@ -425,6 +423,8 @@ def test_mok_ultra_ep_routed_mtp_config():
 
 
 def test_ultra_ep_republishes_ddp_addresses_after_selective_reload(monkeypatch: pytest.MonkeyPatch) -> None:
+    from relax.backends.megatron.weight_update import train_offload
+
     monkeypatch.setattr(train_offload, "_PIN_MEMORY", False)
     monkeypatch.setattr(train_offload, "_NON_BLOCKING", False)
     monkeypatch.setattr(train_offload.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
