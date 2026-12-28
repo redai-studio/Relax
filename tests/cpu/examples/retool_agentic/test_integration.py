@@ -22,9 +22,11 @@ from examples.retool_agentic.protocol import CHAT_TEMPLATE, PREFIX, VERSION, obs
 from examples.retool_agentic.reward import reward_func
 from relax.agentic.inventory import InventoryRecorder
 from relax.agentic.pipeline.runtime import SGLangMessageCompiler
+from relax.agentic.rollout import _build_eval_samples
 from relax.agentic.runner.ipc import SessionOutput
 from relax.agentic.session.service import AgenticSessionShard, _normalized_chat_request
 from relax.agentic.session.state import SessionForest, check_messages
+from relax.utils.training.eval_config import build_eval_dataset_configs
 from relax.utils.types import Sample
 from tests.cpu.examples.retool_agentic.native_reference import run_episode as native_episode
 
@@ -317,6 +319,7 @@ def test_chunked_draws_and_checkpoint_resume_match_original(tokenizer, tmp_path)
     args = SimpleNamespace(
         policy_vocab_size=len(tokenizer),
         prompt_data=str(data),
+        eval_datasets=[SimpleNamespace(name="aime2025")],
         hf_checkpoint=str(model),
         rollout_max_prompt_len=2048,
         rollout_seed=123,
@@ -431,6 +434,61 @@ def test_chunked_draws_and_checkpoint_resume_match_original(tokenizer, tmp_path)
 
 def test_model_client_preserves_relax_route_prefix():
     assert ModelClient("http://host/agentic/", "sid").url == "http://host/agentic/v1/chat/completions"
+
+
+def test_retool_eval_tool_episode(tokenizer, tmp_path, monkeypatch):
+    from omegaconf import OmegaConf
+
+    from relax.agentic import rollout
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    config = OmegaConf.to_container(OmegaConf.load(ROOT / "examples/retool_agentic/eval.yaml"), resolve=True)["eval"]
+    args = SimpleNamespace(
+        custom_prompt_path=None,
+        eval_max_prompt_len=2048,
+        multimodal_keys=None,
+        input_key="prompt",
+        label_key="label",
+        metadata_key="metadata",
+        apply_chat_template=False,
+        apply_chat_template_kwargs=None,
+        use_audio_in_video=False,
+        system_prompt=None,
+        rollout_stop=None,
+        rollout_stop_token_ids=None,
+        rollout_skip_special_tokens=False,
+        sglang_enable_deterministic_inference=False,
+        hybrid=False,
+        start_rollout_id=0,
+    )
+    resources = SimpleNamespace(tokenizer=tokenizer, processor=None, shutdown=lambda: None)
+    monkeypatch.setattr(rollout, "load_agentic_compiler_resources", lambda _: resources)
+    dataset = build_eval_dataset_configs(args, config["datasets"], config["defaults"])[0]
+    messages = input_payload()["messages"]
+    Path(dataset.path).parent.mkdir()
+    Path(dataset.path).write_text(json.dumps(dict(prompt=messages, label="2", metadata={"benchmark": dataset.name})))
+    sample = _build_eval_samples(args, dataset)[0]
+    backend = ForestBackend(tokenizer, [(CODE, "stop"), (FINAL, "stop")])
+    sandbox = Sandbox()
+    output = asyncio.run(
+        run_episode(
+            {"messages": sample.prompt, "metadata": sample.metadata},
+            count_tokens=lambda text: len(tokenizer.encode(text, add_special_tokens=False)),
+            complete=backend.complete,
+            client=sandbox,
+        )
+    )
+    assert backend.requests[0]["messages"] == messages
+    assert len(sandbox.calls) == 1
+    exported = backend.export(output)
+    exported.label = sample.label
+    # Periodic eval uses the step that triggered it, after publishing new weights.
+    exported.weight_versions = ["2", "2"]
+    assert asyncio.run(reward_func(args, exported, evaluation=True))["acc"]
+    exported.weight_versions = ["2", "3"]
+    args.hybrid = True
+    with pytest.raises(RuntimeError, match="policy version"):
+        asyncio.run(reward_func(args, exported, evaluation=True))
 
 
 def test_reward_checks_resumed_policy_version():

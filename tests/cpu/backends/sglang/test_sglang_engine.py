@@ -17,9 +17,62 @@ import pytest
 
 from relax.distributed.replay_manager.backend.sglang import run_reference_detokenizer, run_reference_scheduler
 from relax.utils.opd.opd_utils import build_teacher_engine_args, build_teacher_overrides
+from tests.cpu.backends.sglang.test_router_registration import sglang_engine_module as sglang_engine_module
 
 
-pytest_plugins = ["tests.cpu.backends.sglang.test_router_registration"]
+@pytest.mark.parametrize(
+    ("policy", "overrides", "error"),
+    [
+        (True, {}, None),
+        (False, {}, None),
+        (True, {"load_format": "auto"}, "dummy initialization"),
+        (True, {"model_path": "other"}, "model_path"),
+    ],
+)
+def test_qwen4_ple_preload_is_scoped_to_policy_engines(
+    monkeypatch, sglang_engine_module, tmp_path, policy, overrides, error
+):
+    module = sglang_engine_module
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+    args = SimpleNamespace(
+        hf_checkpoint=str(tmp_path),
+        sglang_router_ip=None,
+        sglang_router_port=None,
+        rollout_external=False,
+        train_backend="megatron",
+        optimize_routing_replay=False,
+        sglang_external_model_package=None,
+        warm_hf_checkpoint_page_cache=False,
+        sglang_qwen4_preload_ple=True,
+        qwen_ple_skip_frozen_sync=True,
+        sglang_load_format="dummy",
+        _fsdp_turbo_policy_engine=policy,
+    )
+    engine = module.SGLangEngine(args, rank=0)
+    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+    monkeypatch.setattr(module, "ServerArgs", SimpleNamespace)
+    launch = Mock()
+    monkeypatch.setattr(module, "launch_server_process", launch)
+    server = dict(
+        host="localhost",
+        port=8001,
+        node_rank=0,
+        model_path=f"{tmp_path}/.",
+        load_format="dummy",
+        dp_size=1,
+        qwen4_preload_ple=True,
+    )
+    server.update(overrides)
+    monkeypatch.setattr(module, "_compute_server_args", lambda *a, **kw: (server, []))
+    monkeypatch.setattr(engine, "get_pid_and_node_id", lambda: {}, raising=False)
+    options = dict(skip_router_registration=True, skip_dcs_registration=True)
+    if error:
+        with pytest.raises(ValueError, match=error):
+            engine.init("localhost:8000", 8001, 8002, **options)
+        launch.assert_not_called()
+        return
+    engine.init("localhost:8000", 8001, 8002, **options)
+    assert vars(launch.call_args.args[0]).get("qwen4_preload_ple", False) is policy
 
 
 @pytest.mark.parametrize(
@@ -284,6 +337,26 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
     else:
         assert events == ["start"]
         wait.assert_not_called()
+
+
+def test_launch_server_process_uses_env_admin_key_for_health_flush(monkeypatch, sglang_engine_module):
+    module = sglang_engine_module
+    process = Mock()
+    process.start = Mock()
+    process.is_alive.return_value = True
+    multiprocessing = SimpleNamespace(set_start_method=Mock(), Process=Mock(return_value=process))
+    wait = Mock()
+    monkeypatch.setattr(module, "multiprocessing", multiprocessing)
+    monkeypatch.setattr(module, "_wait_server_healthy", wait)
+    monkeypatch.setattr(module.os, "getpid", lambda: 123)
+    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
+    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+    monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "env-admin-key")
+    server_args = SimpleNamespace(node_rank=0, url=lambda: "http://worker:8000", api_key="api-key")
+
+    module.launch_server_process(server_args)
+
+    assert wait.call_args.kwargs["api_key"] == "env-admin-key"
 
 
 @pytest.mark.parametrize(
@@ -852,6 +925,36 @@ def test_auxiliary_engine_uses_its_own_checkpoint(monkeypatch, sglang_engine_mod
     assert "SGLANG_DSV4_FP4_EXPERTS" not in os.environ
 
 
+@pytest.mark.parametrize("server_key,env_key", [("genrm-admin", None), (None, "genrm-env")])
+def test_genrm_engine_configures_admin_requests(monkeypatch, sglang_engine_module, server_key, env_key):
+    module = sglang_engine_module
+    server_args = {"node_rank": 0, "host": "127.0.0.1", "port": 5000}
+    if server_key is not None:
+        server_args["admin_api_key"] = server_key
+    if env_key is not None:
+        monkeypatch.setenv("SGLANG_ADMIN_API_KEY", env_key)
+    else:
+        monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
+    monkeypatch.setattr(module, "_compute_genrm_server_args", lambda *_args, **_kwargs: (server_args, []))
+    engine = module.GenRMEngine(
+        SimpleNamespace(
+            train_backend="megatron",
+            rollout_external=False,
+            genrm_engine_config={},
+            optimize_routing_replay=False,
+            sglang_external_model_package=None,
+            warm_hf_checkpoint_page_cache=False,
+        ),
+        rank=0,
+    )
+    engine._init_normal = Mock()
+    engine.init("127.0.0.1:6000", 5000, 6001, host="127.0.0.1")
+    expected_key = server_key or env_key
+    assert engine._admin_request_kwargs.get("headers") == (
+        {"Authorization": f"Bearer {expected_key}"} if expected_key else None
+    )
+
+
 @pytest.mark.parametrize("admin_auth", [False, True])
 def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engine_module, tmp_path, admin_auth):
     module = sglang_engine_module
@@ -1250,6 +1353,7 @@ def test_expert_sync_version_commit_does_not_abort_again(monkeypatch, sglang_eng
     ("runtime", "accelerator", "local_engine", "expected_backend"),
     [
         ({}, "cuda", True, "triton"),
+        ({"quantization": "fp8"}, "cuda", True, "auto"),
         ({"moe_runner_backend": "triton"}, "cuda", True, "triton"),
         ({"moe_runner_backend": "flashinfer_trtllm"}, "cuda", True, "flashinfer_trtllm"),
         ({"moe_runner_backend": "triton_kernel"}, "cuda", True, "triton_kernel"),
@@ -1775,6 +1879,35 @@ def test_external_engine_diagnostics_do_not_disclose_credentials(monkeypatch, sg
         )
 
 
+@pytest.mark.parametrize(
+    "explicit_key,turbo_key,env_key,expected",
+    [
+        (None, None, None, None),
+        (None, None, "env-admin", "env-admin"),
+        ("explicit-admin", None, "env-admin", "explicit-admin"),
+        (None, "turbo-admin", "env-admin", "turbo-admin"),
+        ("explicit-admin", "turbo-admin", "env-admin", "explicit-admin"),
+    ],
+)
+def test_engine_admin_headers_resolve_configured_credentials(
+    monkeypatch, tmp_path, explicit_key, turbo_key, env_key, expected
+):
+    from relax.backends.sglang.admin_auth import get_engine_admin_headers
+
+    monkeypatch.delenv("FSDPTURBO_ADMIN_KEY_FILE", raising=False)
+    monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
+    if env_key:
+        monkeypatch.setenv("SGLANG_ADMIN_API_KEY", env_key)
+    if turbo_key:
+        key_file = tmp_path / "admin.key"
+        key_file.write_text(turbo_key)
+        key_file.chmod(0o600)
+        monkeypatch.setenv("FSDPTURBO_ADMIN_KEY_FILE", str(key_file))
+    args = SimpleNamespace(train_backend="fsdp_turbo" if turbo_key else "megatron", sglang_admin_api_key=explicit_key)
+    expected_headers = {"Authorization": f"Bearer {expected}"} if expected else None
+    assert get_engine_admin_headers(args) == expected_headers
+
+
 @pytest.mark.parametrize("colocate", [True, False])
 def test_rollout_and_engine_share_the_launch_key_for_admin_requests(monkeypatch, sglang_engine_module, colocate):
     import copy
@@ -1865,3 +1998,60 @@ def test_file_hicache_config_enables_versioned_weight_control(
     assert module.requests.get.call_args.kwargs.get("headers") == (
         {"Authorization": "Bearer shared-test-admin"} if enabled else None
     )
+
+
+@pytest.mark.parametrize(
+    "admin_key,env_key",
+    [(None, None), ("normal-admin-key", None), (None, "env-admin-key")],
+)
+def test_normal_engine_reuses_server_admin_key_for_control_requests(
+    monkeypatch, sglang_engine_module, admin_key, env_key
+):
+    module = sglang_engine_module
+    server_args = {"node_rank": 0, "host": "worker", "port": 8000}
+    if admin_key is not None:
+        server_args["admin_api_key"] = admin_key
+    if env_key is not None:
+        monkeypatch.setenv("SGLANG_ADMIN_API_KEY", env_key)
+    else:
+        monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
+    monkeypatch.setattr(module, "_compute_server_args", lambda *_args, **_kwargs: (server_args, []))
+    args = SimpleNamespace(
+        train_backend="megatron",
+        fully_async=True,
+        rollout_external=True,
+        sglang_router_ip="router",
+        sglang_router_port=30000,
+    )
+    engine = module.SGLangEngine(args, 0)
+    engine._init_external = Mock()
+    engine.get_pid_and_node_id = lambda: {}
+    engine.init("worker:8001", 8000, 8002, host="worker", skip_dcs_registration=True)
+
+    expected_key = admin_key or env_key
+    expected_headers = {"Authorization": f"Bearer {expected_key}"} if expected_key else None
+    assert engine._admin_request_kwargs.get("headers") == expected_headers
+
+    response = Mock()
+    post = Mock(return_value=response)
+    monkeypatch.setattr(module.requests, "post", post)
+    engine._make_request("begin_weight_update", {})
+    assert post.call_args.kwargs.get("headers") == expected_headers
+
+
+@pytest.mark.parametrize(
+    ("override", "error"),
+    [
+        ({"load_format": "dummy"}, "auto loading"),
+        ({"enable_weights_cpu_backup": False}, "CPU backup"),
+        ({"model_path": "other"}, "policy engine"),
+    ],
+)
+def test_frozen_ple_rejects_incompatible_policy_before_launch(sglang_engine_module, tmp_path, override, error):
+    engine = object.__new__(sglang_engine_module.SGLangEngine)
+    engine._is_scaled_out = False
+    engine.is_policy_engine = True
+    engine.args = SimpleNamespace(rollout_load_frozen_ple_from_hf=True, hf_checkpoint=str(tmp_path))
+    server_args = {"load_format": "auto", "enable_weights_cpu_backup": True, "model_path": str(tmp_path)}
+    with pytest.raises(ValueError, match=error):
+        engine._init_normal(server_args | override)

@@ -12,14 +12,14 @@ try:
 except Exception as exc:
     pytest.skip(f"requires a Qwen3.5-compatible SGLang >= 0.5.12 image: {exc}", allow_module_level=True)
 
-from examples.seq_cls_sft.models.sglang.model import (  # noqa: E402
+from examples.seq_cls_sft.models.sglang.model import (
     EntryClass,
     Qwen3_5ForSequenceClassification,
     Qwen3_5MoeForSequenceClassification,
     Qwen3VLForSequenceClassification,
     Qwen3VLSequenceClassificationProcessor,
 )
-from examples.seq_cls_sft.tools.launch_sglang_text_classification import (  # noqa: E402
+from examples.seq_cls_sft.tools.launch_sglang_text_classification import (
     _is_multimodal_sequence_classifier,
 )
 

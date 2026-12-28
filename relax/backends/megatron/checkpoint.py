@@ -264,7 +264,7 @@ def _patch_lora_checkpoint_state_dict(*, metadata: dict | None = None):
     owns trainable parameters, so its state remains resumable while frozen
     base-model tensors are removed afterwards.
     """
-    import megatron.training.checkpointing as checkpointing
+    from megatron.training import checkpointing
 
     original_generate_state_dict = checkpointing.generate_state_dict
 
@@ -816,6 +816,32 @@ def _checkpoint_load_state(load_path: str, args: Namespace, load_optimizer: bool
     }
 
 
+def _refill_frozen_ple_tables(model) -> None:
+    """Refill a frozen PLE table that the distributed checkpoint does not
+    carry.
+
+    A Megatron resume loads the DCP and skips the HF conversion, which is the
+    only other path that fills the qwen4_exp n-gram table. With
+    ``QWEN4_EXP_PLE_TABLE_IN_DCP=0`` the table is not in the DCP; a frozen
+    table is constant, so refilling it from its own ``ple_table_dir`` restores
+    the state the run had. A trainable table is left unloaded on purpose: its
+    first forward raises instead of silently training against the original HF
+    table.
+    """
+    chunks = model if isinstance(model, (list, tuple)) else [model]
+    for chunk in chunks:
+        for module in chunk.modules():
+            load_table = getattr(module, "load_table", None)
+            if load_table is None or getattr(module, "_table_loaded", True):
+                continue
+            weight = getattr(module, "weight", None)
+            table_path = getattr(module, "table_path", None)
+            if weight is None or table_path is None or weight.requires_grad:
+                continue
+            logger.info(f"Resuming: refilling the frozen PLE table from {table_path}")
+            load_table()
+
+
 def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_context, skip_load_to_model_and_opt):
     # ref: how megatron `load_checkpoint` gets directory
     args = get_args()
@@ -924,7 +950,7 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
                     else nullcontext()
                 )
                 with step_context:
-                    return _load_checkpoint_megatron(
+                    result = _load_checkpoint_megatron(
                         ddp_model=ddp_model,
                         optimizer=optimizer,
                         opt_param_scheduler=opt_param_scheduler,
@@ -932,6 +958,9 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
                         skip_load_to_model_and_opt=skip_load_to_model_and_opt,
                         **resume_kwargs,
                     )
+                    if not skip_load_to_model_and_opt:
+                        _refill_frozen_ple_tables(ddp_model)
+                    return result
 
             _validate_lora_checkpoint_metadata(args, ddp_model, lora_metadata)
             if not skip_load_to_model_and_opt:
@@ -947,7 +976,7 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
                 _preserve_hybrid_optimizer_steps_on_load(),
                 _validate_lora_model_state_load(ddp_model),
             ):
-                return _load_checkpoint_megatron(
+                result = _load_checkpoint_megatron(
                     ddp_model=ddp_model,
                     optimizer=optimizer,
                     opt_param_scheduler=opt_param_scheduler,
@@ -956,6 +985,9 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
                     strict=True,
                     **resume_kwargs,
                 )
+                if not skip_load_to_model_and_opt:
+                    _refill_frozen_ple_tables(ddp_model)
+                return result
         except AssertionError as e:
             if "OptimizerParamScheduler" in str(e):
                 raise RuntimeError(_format_opt_param_scheduler_error(args, e)) from e
@@ -1084,25 +1116,27 @@ def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str | None):
     if args.warm_hf_checkpoint_page_cache:
         warm_hf_checkpoint_page_cache(source_path)
 
-    with use_critic_lm_head_for_hf_load(ddp_model):
-        with use_sequence_classification_lm_head_for_hf_load(ddp_model):
-            with megatron_bridge_utils.patch_megatron_model(ddp_model):
-                bridge = AutoBridge.from_hf_pretrained(source_path, trust_remote_code=True)
-                fp8_source = validate_fp8_hf_import(bridge, optimizer)
-                capture_original = optimizer is not None and (
-                    fp8_source
-                    or (
-                        getattr(args, "fp8_param_gather", False)
-                        and not getattr(args, "use_layer_wise_distributed_optimizer", False)
-                        and not getattr(args, "use_megatron_fsdp", False)
-                    )
-                )
-                if capture_original:
-                    # Capture the HF values before copying into quantized model
-                    # parameters; master weights must not start from FP8 rounding.
-                    bridge.export_weight_dtype = "fp8"
-                with _patch_scatter_dtype_cast():
-                    bridge.load_hf_weights(ddp_model)
+    with (
+        use_critic_lm_head_for_hf_load(ddp_model),
+        use_sequence_classification_lm_head_for_hf_load(ddp_model),
+        megatron_bridge_utils.patch_megatron_model(ddp_model),
+    ):
+        bridge = AutoBridge.from_hf_pretrained(source_path, trust_remote_code=True)
+        fp8_source = validate_fp8_hf_import(bridge, optimizer)
+        capture_original = optimizer is not None and (
+            fp8_source
+            or (
+                getattr(args, "fp8_param_gather", False)
+                and not getattr(args, "use_layer_wise_distributed_optimizer", False)
+                and not getattr(args, "use_megatron_fsdp", False)
+            )
+        )
+        if capture_original:
+            # Capture the HF values before copying into quantized model
+            # parameters; master weights must not start from FP8 rounding.
+            bridge.export_weight_dtype = "fp8"
+        with _patch_scatter_dtype_cast():
+            bridge.load_hf_weights(ddp_model)
 
     # Copied from Megatron-core :: load_checkpoint (with simplifications)
     if (args.fp16 or args.bf16) and optimizer is not None:
@@ -1152,7 +1186,6 @@ def _save_lora_to_checkpoint(model, checkpoint_dir: str, args, bridge=None) -> N
         bridge: Optional pre-built ``AutoBridge`` (reused by ``save_hf_model``); built
             from ``args.hf_checkpoint`` when not supplied.
     """
-
     import torch.distributed as dist
 
     from relax.utils.megatron_peft_utils import convert_megatron_to_hf_target_modules, write_hf_peft_adapter

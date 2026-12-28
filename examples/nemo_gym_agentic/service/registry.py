@@ -12,15 +12,18 @@ import json
 import logging
 import secrets
 import time
-from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..app.protocol import PROTOCOL_VERSION, TrialRequest, TrialStatus
 from .config import EnvironmentSpec, GatewayConfigError, GatewaySettings, validate_callback_url
 from .run_adapter import AdapterResult, CleanupResult, RunAdapter, RunHandle, TrialRunContext
+
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
 
 
 logger = logging.getLogger("uvicorn.error")

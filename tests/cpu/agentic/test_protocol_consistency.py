@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -20,6 +20,10 @@ from relax.agentic.session.service import (
 )
 from relax.agentic.session.state import SessionForest, check_messages, normalize_template_kwargs, normalize_tools
 from relax.utils.data.minimax import IMAGE_TOKEN
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"

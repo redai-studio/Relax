@@ -881,3 +881,31 @@ RAY_NO_WAIT=1 CKPT=/path/to/gemma4 PROMPT_DATA=/path/to/image-messages.jsonl \
 Visual features are inserted before a single sequence-parallel scatter. Processor-added image delimiters and expanded image tokens remain outside the loss. Attention follows [Transformers 5.16 Gemma4 masks](https://github.com/huggingface/transformers/blob/v5.16.0/src/transformers/models/gemma4/modeling_gemma4.py): global layers remain causal; sliding layers use `(causal OR same image) AND sliding window` when `use_bidirectional_attention="vision"`. Packed samples never share attention.
 
 This adapter supports images with CP1 and PP1; audio, video and MoE VL integration are outside this profile. Use the default oversize policy `skip` to retain matching image features and tokens. Full-model CUDA numerical parity, TP8 image training, 64K memory/stability and trained vision-weight export must be validated on the target runtime; CPU adapter tests establish interface and gradient flow only.
+
+### FSDPTurbo Profiling
+
+The FSDPTurbo training backend reads `run.profile` from the YAML file passed to `--turbo-config`. This example profiles only the fifth training step on global rank 0.
+
+```yaml
+run:
+  profile:
+    enabled: true
+    ranks: [0]
+    wait_steps: 0
+    warmup_steps: 0
+    active_steps: 1
+    repeat: 1
+    skip_first: 4
+    output_dir: ./profile
+    record_shapes: false
+    profile_memory: false
+    with_stack: false
+```
+
+The profiler advances once per completed actor training step, even when a step spans several microbatches. Set `ranks: null` to profile all global ranks or `ranks: []` to profile none. A relative `output_dir` resolves from the training process's working directory. An absolute path must be writable by every selected rank. Enabling `run.profile.enabled` selects the Turbo schedule and disables the legacy `RELAX_PROFILE_MB` microbatch debugging path.
+
+Memory snapshots use the zero-based `rollout_id`. The snapshot window covers training microbatches, the optimizer update, synchronous checkpoint saves and weight synchronization. It ends before evaluation. Errors from background writes after the step returns fall outside this window.
+
+With `--record-memory-history` enabled and `train_overall` in `--profile-target`, the Torch process recorder takes precedence on ranks selected for recording. It disables the Turbo snapshot window on those ranks for the rest of the run. With `--memory-snapshot-num-steps N`, the recorder saves a snapshot at the end of `rollout_id=N-1`. If training resumes past that step, the process recorder stays off and the configured Turbo window still applies. A normal early exit closes the recorder without a scheduled dump. On a training exception, including a DCP save error, the recorder attempts to save a snapshot. If the CUDA OOM callback has already saved one, the recorder keeps it.
+
+For AdamWSwap, set `prefetch_states_at_backward` to a unique module name. If multiple modules match, the actor logs a warning and uses the first match in traversal order. A module that runs late in backward leaves less time for prefetch to overlap with computation.

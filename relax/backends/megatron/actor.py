@@ -11,20 +11,12 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from functools import partial
 from threading import Event
-from typing import Any, List
+from typing import Any
 
 import ray
 import torch
 import torch.distributed as dist
 from megatron.core import mpu
-
-
-try:
-    # NPU patch
-    from mindspeed.megatron_adaptor import repatch
-except ImportError:
-    repatch = None
-
 from tensordict import TensorDict
 from transformers import AutoTokenizer
 
@@ -107,7 +99,10 @@ from relax.utils.tracing.train import trace_log_probs, trace_train_rank
 from relax.utils.tracking_utils import init_tracking
 from relax.utils.training import train_dump_utils
 from relax.utils.training.data_fields import base_rollout_fields, build_async_train_data_fields, build_data_fields
-from relax.utils.training.inline_log_probs import can_reuse_colocate_log_probs
+from relax.utils.training.inline_log_probs import (
+    can_reuse_colocate_log_probs,
+    colocate_custom_loss_inline_log_probs_blockers,
+)
 from relax.utils.training.intervals import should_save_checkpoint
 from relax.utils.types import RolloutBatch
 from relax.utils.utils import (
@@ -120,7 +115,7 @@ from relax.utils.utils import (
 from ...utils.profile_utils import TrainProfiler
 from ...utils.straggler import install_straggler_profiler
 from ...utils.training.tensor_backuper import TensorBackuper
-from . import telemetry, tracing_utils
+from . import legacy_repatch, telemetry, tracing_utils
 from .async_checkpoint import is_installed as checkpoint_snapshot_installed
 from .checkpoint import _checkpoint_iteration_dir, is_megatron_checkpoint, load_checkpoint
 from .collective_utils import _agree_drained
@@ -488,8 +483,8 @@ class MegatronTrainRayActor(TrainRayActor):
 
         self.genrm_manager = None
 
-        if repatch is not None:
-            repatch(args)
+        if legacy_repatch is not None:
+            legacy_repatch(args)
         init(args)
         try:
             if tracing.enabled():
@@ -1021,7 +1016,9 @@ class MegatronTrainRayActor(TrainRayActor):
                 for module in model_chunk.modules():
                     if isinstance(module, MoKMegakernel):
                         module.invalidate_storage_cache()
-        if not keep_process_groups:
+        # UltraEP's symmetric replica buffers belong to the original EP group,
+        # including across the initial sleep before the first rollout.
+        if not keep_process_groups and not getattr(self.args, "moe_enable_ultraep", False):
             if getattr(getattr(self, "weight_updater", None), "_use_shard_p2p", False):
                 destroy_process_groups(defer_delay=True)
             else:
@@ -1175,46 +1172,9 @@ class MegatronTrainRayActor(TrainRayActor):
             self._switch_model("actor")
 
     def _resolve_push_quantization_config(self) -> dict | None:
-        """Resolve one sender format for all engines receiving this
-        publication."""
-        from relax.utils.quant_cast import resolve_receiver_quantization_config
+        from relax.utils.quant_cast import resolve_push_quantization_config
 
-        args = self.args
-        if args.debug_train_only:
-            return None
-
-        default_path = args.sglang_hf_checkpoint or args.hf_checkpoint
-        global_overrides = getattr(args, "sglang_json_model_override_args", None)
-        global_quantization = getattr(args, "sglang_quantization", None)
-        recipients = [("default", default_path, global_overrides, global_quantization)]
-        engine_overrides = {}
-        if getattr(args, "sglang_config", None) is not None:
-            from relax.distributed.ray.rollout import _resolve_sglang_config
-
-            config = _resolve_sglang_config(args)
-            # Tensor updates target the first model. DCS registers every YAML
-            # model's engines under the shared rollout role.
-            models = config.models if args.fully_async or args.hybrid else config.models[:1]
-            recipients = []
-            for model in models:
-                model.resolve(args)
-                for index, group in enumerate(model.engine_groups):
-                    if group.worker_type == "placeholder":
-                        continue
-                    name = f"{model.name}/{index}:{group.worker_type}"
-                    engine_overrides[name] = group.overrides
-                    recipients.append(
-                        (
-                            name,
-                            group.overrides["model_path"],
-                            group.overrides.get("json_model_override_args", global_overrides),
-                            group.overrides.get("quantization", global_quantization),
-                        )
-                    )
-
-        return resolve_receiver_quantization_config(
-            args, self.hf_config, recipients, engine_overrides=engine_overrides
-        )
+        return resolve_push_quantization_config(self.args, self.hf_config)
 
     def _create_checkpoint_engine_client(self, role, weights_getter=None):
         is_pp_src_rank = (
@@ -1706,7 +1666,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 window = self._sft_window_prefetcher.get(rollout_id)
             except _SFTPrefetchMiss:
                 window = None
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:
                 local_error = exc
 
         # TP=1 has no intra-TP agreement to perform. Fold shape and readiness
@@ -1800,7 +1760,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     first_ready_event = device_module.Event()
                     first_ready_event.record(self._sft_copy_stream)
                 first_device_micro_batch = (first_device_batch, first_meta)
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:
                 repack_error = exc
         if not (fast_ready and same_microbatch_count):
             _raise_if_sft_peer_error(
@@ -2082,7 +2042,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 time.sleep(retry_sleep_s)
                 try:
                     window = self._fetch_sft_prepack_window_once(task_name, rollout_id, data_fields)
-                except BaseException as exc:  # noqa: BLE001
+                except BaseException as exc:
                     recovery_error = exc
 
         recovery_error_flag = torch.tensor([1 if recovery_error is not None else 0], dtype=torch.int, device=device)
@@ -2202,6 +2162,23 @@ class MegatronTrainRayActor(TrainRayActor):
             backup_tags=self.weights_backuper.backup_tags,
             rollout_data_postprocess=self.rollout_data_postprocess,
         )
+        if not is_offline_mode(self.args) and not inline_old_log_probs and Envs.RELAX_INLINE_OLD_LOG_PROBS:
+            inline_blockers = (
+                colocate_custom_loss_inline_log_probs_blockers(
+                    self.args,
+                    num_microbatches,
+                    backup_tags=self.weights_backuper.backup_tags,
+                    rollout_data_postprocess=self.rollout_data_postprocess,
+                )
+                if hasattr(self, "weights_backuper")
+                else ["missing_weights_backuper"]
+            )
+            inline_old_log_probs = not inline_blockers
+            if rollout_id == 0 and is_megatron_main_rank():
+                logger.info(
+                    f"RELAX_INLINE_OLD_LOG_PROBS=1 -> inline_old_log_probs={inline_old_log_probs} "
+                    f"blockers={inline_blockers}"
+                )
         # Create a separate iterator with a larger token budget for ref/teacher log-probs
         if (
             not is_offline_mode(self.args)
@@ -2522,7 +2499,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 sub_batch.update(self.compute_log_prob(data_iterator, num_microbatches, store_prefix=""))
 
     @staticmethod
-    def _split_rollout_batch(rollout_data: RolloutBatch, sample_counts: list[int]) -> List[RolloutBatch]:
+    def _split_rollout_batch(rollout_data: RolloutBatch, sample_counts: list[int]) -> list[RolloutBatch]:
         """Split a merged rollout batch along explicit sample boundaries.
 
         Keys whose value is not a per-sample list are copied into every chunk
@@ -2530,7 +2507,7 @@ class MegatronTrainRayActor(TrainRayActor):
         sub-batch forward loop (one global batch per chunk).
         """
         num_samples = len(rollout_data["tokens"])
-        chunks: List[RolloutBatch] = []
+        chunks: list[RolloutBatch] = []
         start = 0
         for sample_count in sample_counts:
             end = start + sample_count
@@ -2915,6 +2892,8 @@ class MegatronTrainRayActor(TrainRayActor):
     def record_inference_wait(self, elapsed_seconds: float) -> None:
         Timer().add("wait update_weights_fully_async", elapsed_seconds)
 
+    # The next step is already timing its wait. Keep checkpoint time separate.
+    @inverse_timer("train_wait")
     @timer
     @annotate_failure_stage("checkpoint")
     def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
@@ -2985,7 +2964,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
             save_hf_model(self.args, rollout_id, self.model, force_sync=force_sync)
 
-        if self.args.offload_train and self._per_step_rollout:
+        if self.args.offload_train and self._per_step_rollout and not getattr(self.args, "moe_enable_ultraep", False):
             destroy_process_groups()
 
     def _advance_keep_old_actor_queue(self) -> None:
@@ -3046,7 +3025,8 @@ class MegatronTrainRayActor(TrainRayActor):
                 finally:
                     clear_memory()
         finally:
-            destroy_process_groups()
+            if not getattr(self.args, "moe_enable_ultraep", False):
+                destroy_process_groups()
 
     @timer
     @tracing.traced(tracing.stages.weight_sync, step="trace_step", parent_headers="trace_headers")
@@ -3202,6 +3182,14 @@ class MegatronTrainRayActor(TrainRayActor):
             self._training_state_parked = True
 
         if self.args.offload_rollout:
+            # Weight-update scratch buffers stay in the training allocator's cache
+            # after update_weights(). SGLang's resume_memory_occupation remaps its
+            # whole KV pool with aclrtMallocPhysical, so cached blocks can leave it
+            # just short at high --sglang-mem-fraction-static. On NPU the TMS
+            # update pool can leave scratch blocks cached as well. CUDA
+            # already clears in print_memory(clear_before_print=...).
+            if device_utils.is_npu_available:
+                clear_memory()
             # Wait for every trainer to release update buffers before restoring KV/GenRM.
             dist.barrier(group=get_gloo_group())
 
@@ -3315,44 +3303,53 @@ class MegatronTrainRayActor(TrainRayActor):
                     return epoch
 
                 judge_epoch = run_on_training_rank_zero(begin_judge_publication, phase="Rollout Judge pause")
-            if not rollout_only:
-                run(self.checkpoint_engine_client.init_process_groups_for_actor_fwd_ref(rollout_id))
-            sync_options = {}
-            if expected_rollout_actor_ids is not None:
-                sync_options["expected_rollout_actor_ids"] = expected_rollout_actor_ids
-            synced_actor_ids = run(
-                self.checkpoint_engine_client.update_weights_for_rollout(rollout_only, actor_fwd_only, **sync_options)
+            delta_exporter = (
+                None
+                if actor_fwd_only
+                else getattr(getattr(self.checkpoint_engine_client, "backend", None), "delta_exporter", None)
             )
-            if (
-                judge_epoch is None
-                and not actor_fwd_only
-                and dist.get_rank(group=get_gloo_group()) == 0
-                and synced_actor_ids
-            ):
+
+            def _confirm_recovered_registration(synced_ids: list[str], *, suppress_errors: bool) -> None:
+                if not synced_ids:
+                    return
                 try:
-                    ray.get(
-                        self.rollout_manager.register_recovered_engines.remote(synced_actor_ids),
+                    registered = ray.get(
+                        self.rollout_manager.register_recovered_engines.remote(synced_ids),
                         timeout=self.args.rollout_http_timeout,
                     )
+                    if registered is False and delta_exporter is not None:
+                        delta_exporter.mark_recipients_unconfirmed()
                 except Exception:
-                    # Publication is unconfirmed; retry after the next successful
-                    # sync without stranding other ranks at their barrier.
+                    if not suppress_errors:
+                        raise
+                    if delta_exporter is not None:
+                        delta_exporter.mark_recipients_unconfirmed()
                     logger.exception("Recovered engine Router publication failed; will retry after weight sync")
-            if judge_epoch is not None:
 
-                def finish_judge_publication() -> None:
-                    timeout = self.args.rollout_http_timeout
-                    if synced_actor_ids:
-                        ray.get(
-                            self.rollout_manager.register_recovered_engines.remote(synced_actor_ids), timeout=timeout
-                        )
-                    version = self.checkpoint_engine_client.rollout_weight_version
-                    ray.get(
-                        judge_state.publish.remote(judge_epoch, version, judge_recipients, synced_actor_ids),
-                        timeout=timeout,
+            with delta_exporter.publication(get_gloo_group()) if delta_exporter is not None else nullcontext():
+                if not rollout_only:
+                    run(self.checkpoint_engine_client.init_process_groups_for_actor_fwd_ref(rollout_id))
+                sync_options = {}
+                if expected_rollout_actor_ids is not None:
+                    sync_options["expected_rollout_actor_ids"] = expected_rollout_actor_ids
+                synced_actor_ids = run(
+                    self.checkpoint_engine_client.update_weights_for_rollout(
+                        rollout_only, actor_fwd_only, **sync_options
                     )
+                )
+                if judge_epoch is None and not actor_fwd_only and dist.get_rank(group=get_gloo_group()) == 0:
+                    _confirm_recovered_registration(synced_actor_ids, suppress_errors=True)
+                if judge_epoch is not None:
 
-                run_on_training_rank_zero(finish_judge_publication, phase="Rollout Judge weight publication")
+                    def finish_judge_publication() -> None:
+                        _confirm_recovered_registration(synced_actor_ids, suppress_errors=False)
+                        version = self.checkpoint_engine_client.rollout_weight_version
+                        ray.get(
+                            judge_state.publish.remote(judge_epoch, version, judge_recipients, synced_actor_ids),
+                            timeout=self.args.rollout_http_timeout,
+                        )
+
+                    run_on_training_rank_zero(finish_judge_publication, phase="Rollout Judge weight publication")
         finally:
             if managed:
 
@@ -3583,7 +3580,7 @@ class MegatronTrainRayActor(TrainRayActor):
             "task_name": task_name,
         }
 
-        mbs: List[tuple] = []
+        mbs: list[tuple] = []
         batch_index = 0
         empty_streak = 0
         while not self.all_consumed(task_name, rollout_id, partition_id=partition_id, streaming=True):
@@ -3734,7 +3731,7 @@ class MegatronTrainRayActor(TrainRayActor):
             if future.done():
                 try:
                     future.result()
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     logger.warning("Discarded SFT train-data prefetch also failed: %s", exc)
                 if getattr(self, "_sft_image_prefetch", None) is not None:
                     self._sft_image_prefetch.discard(prefetched_rollout_id)
@@ -3748,7 +3745,7 @@ class MegatronTrainRayActor(TrainRayActor):
             with timer("sft_train_prefetch_wait"):
                 try:
                     prefetched_fetch = future.result()
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     local_error = exc
 
         agreed_fetch = _agree_sft_train_prefetch_result(prefetched_fetch, local_error, fatal=fatal)
@@ -3894,7 +3891,7 @@ class MegatronTrainRayActor(TrainRayActor):
             # forward_only already restored these responses in their original sample order.
             token_fields -= {"log_probs", "ref_log_probs"}
         fields_to_gather = [
-            key for key, value in output_dict.items() if key in token_fields and isinstance(value, List)
+            key for key, value in output_dict.items() if key in token_fields and isinstance(value, list)
         ]
         if mpu.get_context_parallel_world_size() == 1 or not fields_to_gather:
             return output_dict
@@ -3950,7 +3947,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 return
             output_dict = {
                 key: value.cpu()
-                if not isinstance(value, List)
+                if not isinstance(value, list)
                 else torch.nested.as_nested_tensor([item.cpu() for item in value], layout=torch.jagged)
                 for key, value in output_dict.items()
             }

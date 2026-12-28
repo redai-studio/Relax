@@ -5,9 +5,9 @@ from __future__ import annotations
 import copy
 import json
 import os
-from argparse import Namespace
+from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
@@ -18,6 +18,8 @@ from relax.utils.metrics.rollout_metrics import compute_mopd_metrics  # noqa: F4
 
 
 if TYPE_CHECKING:
+    from argparse import Namespace
+
     from relax.utils.types import RolloutBatch
 
 
@@ -115,7 +117,16 @@ def _mirror_teacher_sglang_server_args(parser: Any) -> None:
                 final_kwargs["dest"] = f"{TEACHER_SGLANG_PREFIX}{original_dest}"
         final_kwargs["default"] = argparse.SUPPRESS
 
-        old_add_argument(*final_name_or_flags, **final_kwargs)
+        try:
+            old_add_argument(*final_name_or_flags, **final_kwargs)
+        except TypeError as exc:
+            # SGLang's deprecated-action classes set their own
+            # default=SUPPRESS inside __init__; forwarding another default
+            # raises "multiple values for keyword argument 'default'".
+            if "multiple values for keyword argument 'default'" not in str(exc):
+                raise
+            final_kwargs.pop("default", None)
+            old_add_argument(*final_name_or_flags, **final_kwargs)
 
     parser.add_argument = new_add_argument_wrapper
     try:

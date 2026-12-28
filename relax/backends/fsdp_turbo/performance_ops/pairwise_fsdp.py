@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """Optional two-stage collectives for dense FSDP groups on dual-die NPUs."""
 
+from weakref import WeakKeyDictionary
+
 import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
@@ -8,10 +10,12 @@ from torch.distributed.fsdp import FSDPModule
 from torch.distributed.fsdp._fully_shard._fsdp_collectives import DefaultAllGather, DefaultReduceScatter
 
 
+# Keep second-stage inputs alive as long as FSDP holds the asynchronous Work.
 class _PairwiseGather(DefaultAllGather):
     def __init__(self, side: dist.ProcessGroup, pair: dist.ProcessGroup) -> None:
         self.side = side
         self.pair = pair
+        self._buffers: WeakKeyDictionary[dist.Work, torch.Tensor] = WeakKeyDictionary()
 
     def __call__(
         self, output_tensor: torch.Tensor, input_tensor: torch.Tensor, group: dist.ProcessGroup, async_op: bool = False
@@ -21,13 +25,17 @@ class _PairwiseGather(DefaultAllGather):
         # A row-major device mesh preserves global rank order after the second gather.
         buf = input_tensor.new_empty(2 * input_tensor.numel())
         dist.all_gather_single(buf, input_tensor.view(-1), group=self.pair)
-        return dist.all_gather_single(output_tensor.view(-1), buf, group=self.side, async_op=async_op)
+        work = dist.all_gather_single(output_tensor.view(-1), buf, group=self.side, async_op=async_op)
+        if work is not None:
+            self._buffers[work] = buf
+        return work
 
 
 class _PairwiseScatter(DefaultReduceScatter):
     def __init__(self, side: dist.ProcessGroup, pair: dist.ProcessGroup) -> None:
         self.side = side
         self.pair = pair
+        self._buffers: WeakKeyDictionary[dist.Work, torch.Tensor] = WeakKeyDictionary()
 
     def __call__(
         self,
@@ -37,11 +45,15 @@ class _PairwiseScatter(DefaultReduceScatter):
         op: dist.ReduceOp,
         async_op: bool = False,
     ) -> dist.Work | None:
-        if group.size() != self.side.size() * self.pair.size():
+        # A scaled reduction such as PREMUL_SUM must apply its scale only once.
+        if op not in (dist.ReduceOp.SUM, dist.ReduceOp.AVG) or group.size() != self.side.size() * self.pair.size():
             return super().__call__(output_tensor, input_tensor, group, op, async_op)
         buf = output_tensor.new_empty(2 * output_tensor.numel())
         dist.reduce_scatter_single(buf, input_tensor.view(-1), group=self.side, op=op)
-        return dist.reduce_scatter_single(output_tensor.view(-1), buf, group=self.pair, op=op, async_op=async_op)
+        work = dist.reduce_scatter_single(output_tensor.view(-1), buf, group=self.pair, op=op, async_op=async_op)
+        if work is not None:
+            self._buffers[work] = buf
+        return work
 
 
 def configure_pairwise_fsdp(turbo: torch.nn.Module, world_size: int, device_type: str) -> None:

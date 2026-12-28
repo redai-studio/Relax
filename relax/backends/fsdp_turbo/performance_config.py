@@ -28,6 +28,13 @@ class PerformanceConfig:
     token_chunk_size: int = 0
     vision_frame_chunk_size: int = 0
     vision_load_balance: bool = False
+    use_packing: bool = False
+    sft_length_sorted_rounds: bool = False
+    sft_greedy_packing: bool = False
+
+    @property
+    def uses_global_sft_plan(self) -> bool:
+        return self.sft_length_sorted_rounds or self.sft_greedy_packing
 
     @classmethod
     def from_dict(cls, payload):
@@ -44,12 +51,12 @@ class PerformanceConfig:
             "moe_implementation": ("native", "megamoe"),
             "rmsnormgated_implementation": ("native", "triton"),
             "grouped_rmsnorm_implementation": ("native", "triton"),
-            "qhc_implementation": ("native", "triton"),
+            "qhc_implementation": ("native", "triton", "ascendc"),
             "gdn_implementation": ("auto", "triton", "ascendc"),
             "causal_conv1d_implementation": ("auto", "triton", "ascendc"),
             "qsa_indexer_implementation": ("triton", "ascendc"),
             "qsa_id2mask_implementation": ("eager", "triton"),
-            "attention_implementation": ("native", "npu"),
+            "attention_implementation": ("native", "npu", "ascendc_grouped"),
         }
         for name, values in choices.items():
             if getattr(options, name) not in values:
@@ -60,6 +67,9 @@ class PerformanceConfig:
             "qsa_triton_validate_prefix_mask",
             "adamw_fused",
             "kimi_pairwise_fsdp",
+            "use_packing",
+            "sft_length_sorted_rounds",
+            "sft_greedy_packing",
             "vision_load_balance",
             "gdn_grouped_qk",
         ):
@@ -83,10 +93,15 @@ class PerformanceConfig:
             raise ValueError("AdamW fused and foreach cannot both be enabled")
         if options.gdn_grouped_qk and options.gdn_implementation != "ascendc":
             raise ValueError("gdn_grouped_qk requires gdn_implementation=ascendc")
-        if options.qhc_implementation == "triton" and options.grouped_rmsnorm_implementation == "triton":
+        if options.qhc_implementation in ("triton", "ascendc") and options.grouped_rmsnorm_implementation == "triton":
             raise ValueError(
-                "Triton QHC already includes grouped RMSNorm; select either QHC or standalone grouped RMSNorm"
+                "The selected QHC implementation includes grouped RMSNorm; select either QHC or standalone grouped RMSNorm"
             )
+        if options.attention_implementation == "ascendc_grouped":
+            if options.qsa_indexer_implementation != "ascendc" or options.skip_flash_attn_recompute:
+                raise ValueError("Grouped QSA requires AscendC indexer and normal attention recomputation")
+        if options.sft_greedy_packing and not options.use_packing:
+            raise ValueError("sft_greedy_packing requires use_packing")
         return options
 
 

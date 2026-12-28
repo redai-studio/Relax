@@ -16,16 +16,23 @@ import json
 import os
 
 env = {"CPU_AFFINITY_CONF": "1", "MULTI_STREAM_MEMORY_REUSE": "2", "TASK_QUEUE_ENABLE": "1"}
-if "FSDP_TURBO_D2H_WINDOW" in os.environ:
+if os.getenv("FSDP_TURBO_D2H_WINDOW") not in (None, "", "0"):
     env["FSDP_TURBO_D2H_WINDOW"] = os.environ["FSDP_TURBO_D2H_WINDOW"]
 print(json.dumps(env))
 ENV
 )
-args=(
+RESOURCE_ARGS=(
     --resource '{"sft":[1,0],"actor":[1,1024]}'
     --nnodes 64 --num-gpus-per-node 16 --colocate
+)
+BACKEND_ARGS=(
+    --train-env-vars "$TRAIN_ENV"
     --train-backend fsdp_turbo --turbo-config "$TURBO_CONFIG"
+)
+CKPT_ARGS=(
     --hf-checkpoint "$HF_CHECKPOINT"
+)
+SFT_ARGS=(
     --loss-type sft --num-rollout "${NUM_STEPS:-8}"
     --global-batch-size "256" --micro-batch-size 1
     --max-tokens-per-gpu 32768 --seq-length 32768 --rollout-max-context-len 32768
@@ -37,8 +44,14 @@ args=(
     --sft-invalid-multimodal-strategy error --sft-oversize-strategy skip
     --rollout-shuffle --seed 1234 --balance-data
     --sft-prefetch-num-workers 16 --sft-prefetch-buffer-size 512 --sft-tq-timeout-minutes 60
-    --distributed-timeout-minutes 90 --train-env-vars "$TRAIN_ENV"
     --freeze-params-name-list '^vision_tower[.]' '[.]self_attn[.]indexer[.]'
+)
+MISC_ARGS=(
+    --distributed-timeout-minutes 90
+)
+args=(
+    "${RESOURCE_ARGS[@]}" "${BACKEND_ARGS[@]}" "${CKPT_ARGS[@]}"
+    "${SFT_ARGS[@]}" "${MISC_ARGS[@]}"
 )
 if [[ "${DRY_RUN:-0}" == 1 ]]; then
     printf '%q ' python3 -P -m relax.entrypoints.train "${args[@]}"
@@ -67,8 +80,10 @@ fi
 # Never fall back to process cleanup when an existing Ray cluster is unavailable.
 case "${START_LOCAL_RAY:-0}" in
     0)
-        if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" && -n "${POD_NAME:-}" &&
-              "$MASTER_ADDR" != "$POD_NAME" && "$MASTER_ADDR" != "${HOST_IP:-}" ]]; then
+        # A pod name alone cannot identify the head when MASTER_ADDR is an IP.
+        if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" && -n "${POD_NAME:-}" && "$MASTER_ADDR" != "$POD_NAME" &&
+              "$MASTER_ADDR" != "${HOST_IP:-}" &&
+              ( -n "${HOST_IP:-}" || ! "$MASTER_ADDR" =~ ^[0-9]+(\.[0-9]+){3}$ ) ]]; then
             echo "Submit on the Ray head only" >&2
             exit 1
         fi
@@ -118,6 +133,9 @@ for key in ("HCCL_NPU_SOCKET_PORT_RANGE", "HCCL_HOST_SOCKET_PORT_RANGE", "HCCL_C
 print(json.dumps(runtime))
 ENV
 )
+LOG_DIR="${LOG_DIR:-$RELAX_ROOT/log}"
+mkdir -p "$LOG_DIR"
+LOG_PATH="$LOG_DIR/kimi-k3.1-pro-sft-$(date +%Y%m%d-%H%M%S).log"
 ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_DASHBOARD_ADDRESS:-http://${MASTER_ADDR}:8265}" \
     --runtime-env-json="$RUNTIME_ENV_JSON" \
-    -- python3 -P -m relax.entrypoints.train "${args[@]}"
+    -- python3 -P -m relax.entrypoints.train "${args[@]}" 2>&1 | tee "$LOG_PATH"

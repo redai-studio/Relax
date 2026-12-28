@@ -4,13 +4,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
 import torch
 
 from relax.utils.agentic_obs.records import UNASSIGNED_SAMPLE_EXPORT_ID
 from relax.utils.sampling_mask import RolloutSamplingMask
+
+
+if TYPE_CHECKING:
+    import numpy as np
 
 
 _SPEC_TOKEN_COUNT_KEYS = (

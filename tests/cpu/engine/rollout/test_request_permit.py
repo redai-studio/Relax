@@ -76,26 +76,43 @@ def test_capacity_must_be_positive() -> None:
 
 
 async def test_permit_bounds_concurrency() -> None:
-    """V3: peak in-flight requests never exceed the configured capacity."""
+    """V3: four requests can run together, but a fifth must wait for a release."""
     mgr = InferencePermitManager(capacity=4)
-    in_flight = 0
-    peak = 0
+    entered = [asyncio.Event() for _ in range(4)]
+    release_one = asyncio.Event()
+    release_rest = asyncio.Event()
+    fifth_attempted = asyncio.Event()
+    fifth_entered = asyncio.Event()
 
-    async def one_turn() -> None:
-        nonlocal in_flight, peak
+    async def holder(index: int) -> None:
         async with mgr.permit():
-            in_flight += 1
-            peak = max(peak, in_flight)
-            await asyncio.sleep(0.005)
-            in_flight -= 1
+            entered[index].set()
+            await (release_one if index == 0 else release_rest).wait()
 
-    async def session() -> None:
-        for _ in range(3):
-            await one_turn()
+    async def fifth_request() -> None:
+        fifth_attempted.set()
+        async with mgr.permit():
+            fifth_entered.set()
 
-    await asyncio.gather(*[session() for _ in range(16)])
-    assert peak <= 4
-    assert in_flight == 0
+    tasks = [asyncio.create_task(holder(i)) for i in range(4)]
+    try:
+        await asyncio.wait_for(asyncio.gather(*(event.wait() for event in entered)), timeout=5.0)
+        fifth = asyncio.create_task(fifth_request())
+        tasks.append(fifth)
+        await asyncio.wait_for(fifth_attempted.wait(), timeout=5.0)
+        assert not fifth_entered.is_set()
+
+        release_one.set()
+        await asyncio.wait_for(fifth, timeout=5.0)
+        assert fifth_entered.is_set()
+
+        release_rest.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=5.0)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
     assert not mgr.semaphore.locked()
 
 
@@ -274,6 +291,26 @@ async def test_dispatch_optin_vs_legacy_lock_scope(monkeypatch) -> None:
     assert not optin_state.semaphore.locked()
 
 
+async def test_custom_eval_permit_ignores_training_abort_until_reset(monkeypatch) -> None:
+    state = object.__new__(sglang_rollout.GenerateState)
+    state.permit_manager = InferencePermitManager(1)
+    state.aborted = True
+    state.dp_counts = [0]
+
+    async def generate(args, sample, sampling_params):
+        async with state.inference_permit():
+            sample.status = Sample.Status.COMPLETED
+        return sample
+
+    generate.manages_inference_permit = True
+    monkeypatch.setattr(sglang_rollout, "load_function", lambda path: generate)
+    sample = await _dispatch_generate(state, _StubArgs("custom"), _StubSample(), {}, evaluation=True)
+    assert sample.status == Sample.Status.COMPLETED
+    with pytest.raises(GenerationAborted):
+        async with state.inference_permit():
+            pytest.fail("training was admitted during abort")
+
+
 async def test_uncaught_abort_contained_in_dispatch(monkeypatch) -> None:
     """V4/compat: GenerationAborted raised inside an opt-in function (and NOT
     caught by it) is contained by _dispatch_generate, which returns an ABORTED
@@ -281,7 +318,7 @@ async def test_uncaught_abort_contained_in_dispatch(monkeypatch) -> None:
     state = _StubState(capacity=1)
 
     async def optin_func(args, sample, sampling_params):
-        raise GenerationAborted()  # simulates post_generate detecting abort, uncaught
+        raise GenerationAborted  # simulates post_generate detecting abort, uncaught
 
     optin_func.manages_inference_permit = True
     monkeypatch.setattr(sglang_rollout, "load_function", lambda path: optin_func)

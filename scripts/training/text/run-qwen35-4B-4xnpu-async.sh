@@ -57,12 +57,12 @@ ROLLOUT_ARGS=(
    --sglang-mem-fraction-static 0.8
    --sglang-device npu
    --sglang-attention-backend ascend
+   --sglang-mamba-ssm-dtype bfloat16
    --sglang-disable-radix-cache
    --sglang-chunked-prefill-size 8192
    --sglang-max-prefill-tokens 8192
    --sglang-cuda-graph-bs 4 8 16 32 64 96 128
-   --sglang-enable-dp-attention
-   --sglang-enable-dp-lm-head
+   --sglang-attn-dp-size 1
 )
 
 TRAIN_ARGS=(
@@ -121,6 +121,7 @@ METRICS_ARGS=(
 
 # CI exercises rollout and weight sync without writing training checkpoints.
 mkdir -p "${SCRIPT_DIR}/log"
+{ set +x; } 2>/dev/null
 ray job submit ${RAY_NO_WAIT:+--no-wait} \
    --address="http://127.0.0.1:8265" \
    ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \

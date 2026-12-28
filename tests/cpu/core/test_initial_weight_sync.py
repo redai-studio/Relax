@@ -3,44 +3,15 @@
 """CPU-only regression for the fully async startup weight synchronization
 gate."""
 
-import ast
 import asyncio
-import copy
 import threading
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
-from relax.engine.rewards.async_eval import EvalJudgeError
-from relax.engine.rollout.base_types import DatasetStateMismatchError
-from relax.utils.fault_events.recovery import GlobalStartup
-
-
-ROOT = Path(__file__).resolve().parents[3]
-
-
-def restart_required_type():
-    tree = ast.parse((ROOT / "relax/core/controller.py").read_text())
-    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "GlobalRestartRequired")
-    namespace = {"Any": object}
-    exec(compile(ast.Module(body=[cls], type_ignores=[]), "controller.py", "exec"), namespace)
-    return namespace["GlobalRestartRequired"]
-
-
-GlobalRestartRequired = restart_required_type()
-
-
-def extract_method(relative_path, class_name, name, namespace):
-    tree = ast.parse((ROOT / relative_path).read_text())
-    owner = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name)
-    method = next(
-        node for node in owner.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name
-    )
-    method = copy.deepcopy(method)
-    method.decorator_list = []
-    exec(compile(ast.Module(body=[method], type_ignores=[]), relative_path, "exec"), namespace)
-    return namespace[name]
+from relax.core import controller as controller_mod
+from relax.core.controller import Controller
+from relax.core.service import Service
 
 
 class FakeDeploymentResponse:
@@ -56,14 +27,7 @@ class FakeDeploymentResponse:
 
 
 class InitialWeightSyncTests(unittest.TestCase):
-    def setUp(self):
-        self.update = extract_method("relax/core/service.py", "Service", "update_weights_fully_async", {})
-        self.receive = extract_method("relax/core/service.py", "Service", "recv_weight_fully_async", {})
-
     def _startup(self, fail_role=None, receivers=("actor_fwd", "reference"), **config):
-        roles = SimpleNamespace(
-            actor="actor", rollout="rollout", actor_fwd="actor_fwd", reference="reference", critic="critic"
-        )
         started, completed, cancelled, responses = [], [], [], {}
         sender_started, receivers_started = asyncio.Event(), asyncio.Event()
         required_receivers = set(receivers)
@@ -94,24 +58,42 @@ class InitialWeightSyncTests(unittest.TestCase):
             await asyncio.wait_for(receivers_started.wait(), timeout=0.5)
             await finish(role)
 
+        controller_config = SimpleNamespace(
+            debug_train_only=False,
+            debug_rollout_only=False,
+            fully_async=True,
+            hybrid=False,
+        )
+        for key, value in config.items():
+            setattr(controller_config, key, value)
+
         services = {}
         for role in ["actor", "rollout", *sorted(required_receivers)]:
-            service = SimpleNamespace(role=role, run=MagicMock(return_value=None), set_step=AsyncMock())
+            service = Service(
+                cls=object,
+                role=role,
+                healthy=None,
+                config=controller_config,
+                num_gpus=0,
+                defer_deploy=True,
+            )
+            service.run = MagicMock(return_value=None)
+            service.set_step = AsyncMock()
             if role == "actor":
                 response = FakeDeploymentResponse(sender)
                 service.handle = SimpleNamespace(
-                    update_weights_fully_async=SimpleNamespace(remote=MagicMock(return_value=response))
+                    update_weights_fully_async=SimpleNamespace(remote=MagicMock(return_value=response)),
+                    set_barriers=SimpleNamespace(remote=AsyncMock()),
                 )
-                service.update_weights_fully_async = lambda service=service, **kwargs: self.update(service, **kwargs)
+                service.set_rollout_manager = AsyncMock()
                 service.get_step = AsyncMock(return_value=0)
                 responses[role] = response
+            elif role == "rollout":
+                service.get_rollout_manager = AsyncMock(return_value=None)
             elif role in required_receivers:
                 response = FakeDeploymentResponse(lambda role=role: receiver(role))
                 service.handle = SimpleNamespace(
                     recv_weight_fully_async=SimpleNamespace(remote=lambda response=response, **_kwargs: response)
-                )
-                service.recv_weight_fully_async = lambda service=service, recovery_token=None: self.receive(
-                    service, recovery_token=recovery_token
                 )
                 responses[role] = response
             services[role] = service
@@ -124,43 +106,25 @@ class InitialWeightSyncTests(unittest.TestCase):
                     # Check before asyncio.run's shutdown cancels leftover tasks.
                     self.assertEqual(set(cancelled), {"actor", *required_receivers} - {fail_role})
 
-        namespace = {
-            "asyncio": asyncio,
-            "GlobalStartup": GlobalStartup,
-            "GlobalRestartRequired": GlobalRestartRequired,
-            "DatasetStateMismatchError": DatasetStateMismatchError,
-            "EvalJudgeError": EvalJudgeError,
-            "ROLES": roles,
-            "GENRM_ROLE": "genrm",
-            "logger": MagicMock(),
-            "run": lambda coro: asyncio.run(run_bounded(coro)),
-            "set_managed_opd_teacher_on_actor_service": AsyncMock(),
-            "_needs_rollout_manager_setup": lambda _: False,
-        }
-        training_loop = extract_method("relax/core/controller.py", "Controller", "training_loop", namespace)
-        controller = SimpleNamespace(
-            config=SimpleNamespace(debug_train_only=False, debug_rollout_only=False, fully_async=True, hybrid=False),
-            serve_dict=services,
-            _teacher_manager=None,
-            _fault_events=None,
-            _fault_recovery=None,
-            _restarting=False,
-            _inference_recovery=None,
-            _terminal_eval_error=None,
-            _restart_lock=threading.RLock(),
-            _training_wait_done=threading.Event(),
-            _cleanup_s3_model_weights_after_init=MagicMock(),
-            _report_error_to_metrics_service=MagicMock(),
-            _pending_task_refs_lock=threading.Lock(),
-            _pending_task_refs=[],
-        )
-        for key, value in config.items():
-            setattr(controller.config, key, value)
+        controller = Controller.__new__(Controller)
+        controller.config = controller_config
+        controller.serve_dict = services
+        controller._teacher_manager = None
+        controller._restarting = False
+        controller._inference_recovery = None
+        controller._terminal_eval_error = None
+        controller._restart_lock = threading.RLock()
+        controller._training_wait_done = threading.Event()
+        controller._cleanup_s3_model_weights_after_init = MagicMock()
+        controller._report_error_to_metrics_service = MagicMock()
+        controller._pending_task_refs_lock = threading.Lock()
+        controller._pending_task_refs = []
         error = None
-        try:
-            training_loop(controller)
-        except RuntimeError as exc:
-            error = exc
+        with patch.object(controller_mod, "run", lambda coro: asyncio.run(run_bounded(coro))):
+            try:
+                controller.training_loop()
+            except RuntimeError as exc:
+                error = exc
         return controller, services, started, completed, responses, error
 
     def test_sender_and_all_receivers_start_concurrently_and_are_awaited(self):

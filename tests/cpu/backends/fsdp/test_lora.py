@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-import torch.nn as nn
+from torch import nn
 
 from relax.backends.fsdp.lora import (
     build_lora_sync_plan,

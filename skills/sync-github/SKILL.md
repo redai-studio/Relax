@@ -11,10 +11,8 @@ description: Use when syncing Relax code between internal GitLab and external Gi
 
 每次完整同步必须分成两个独立人工闸门阶段，不能一次跑完：
 
-1. **Prompt A：GitHub -> GitLab dev**  
-   扫描 `gitlab/dev` 最近提交里所有 `(cherry picked from commit <sha>)` 尾巴以及 Prompt A 替身 commit 里显式提到的 github SHA，得到「已进 dev 的 github commit 集合」；在 `github/main` first-parent 链上落到该集合的最新一条即 `github_anchor`，之后的 PR commit 就是本次要 cherry-pick 的外部 commit。落到 GitLab CR 分支后必须停止，等待云效 CR 合入。
-2. **Prompt B：GitLab dev -> GitLab/GitHub main**  
-   只能在用户明确说“内部 CR 已合入，继续同步”后执行。扫描 `gitlab/main` 顶端最近提交的 `(cherry picked from commit <sha>)` 尾巴，第一条尾巴指向的 dev SHA 就是本次的 `BASE`；`BASE..gitlab/dev` 按顺序去掉 sync 合并、Prompt A 替身、纯内部 merge 节点后线性 `cherry-pick -x` 到本地 `main`，再直接推送到 `gitlab/main`、走 GitHub push 门禁推到 `github/main`。不要创建 `sync/dev-to-main`。
+1. **Prompt A：GitHub -> GitLab dev** 扫描 `gitlab/dev` 最近提交里所有 `(cherry picked from commit <sha>)` 尾巴以及 Prompt A 替身 commit 里显式提到的 github SHA，得到「已进 dev 的 github commit 集合」；在 `github/main` first-parent 链上落到该集合的最新一条即 `github_anchor`，之后的 PR commit 就是本次要 cherry-pick 的外部 commit。落到 GitLab CR 分支后必须停止，等待云效 CR 合入。
+2. **Prompt B：GitLab dev -> GitLab/GitHub main** 只能在用户明确说“内部 CR 已合入，继续同步”后执行。扫描 `gitlab/main` 顶端最近提交的 `(cherry picked from commit <sha>)` 尾巴，第一条尾巴指向的 dev SHA 就是本次的 `BASE`；`BASE..gitlab/dev` 按顺序去掉 sync 合并、Prompt A 替身、纯内部 merge 节点后线性 `cherry-pick -x` 到本地 `main`，再直接推送到 `gitlab/main`、走 GitHub push 门禁推到 `github/main`。不要创建 `sync/dev-to-main`。
 
 禁止在 Prompt A 中 push GitHub。禁止跳过 Prompt A 直接做 `dev -> main`。
 Prompt A 禁止通过 merge 把 `github/main` 纳入 `gitlab/dev`；必须走 commitA + external PR commit cherry-pick 流程。

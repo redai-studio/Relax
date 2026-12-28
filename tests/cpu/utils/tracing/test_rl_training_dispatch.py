@@ -96,17 +96,19 @@ def test_ray_dispatch_exports_one_child_per_worker_process(tmp_path, monkeypatch
             expected = (
                 pytest.raises(ray.exceptions.RayTaskError, match="failed on rank 1") if step == 3 else nullcontext()
             )
-            with expected:
-                with stages.train_step(
+            with (
+                expected,
+                stages.train_step(
                     "actor",
                     step=step,
                     role="actor_service",
                     group="actor",
                     backend_name="megatron",
-                ) as span:
-                    refs = dispatch(step, trace_headers=span.headers())
-                    pids = ray.get(refs)
-                    assert len(set(pids)) == 2 and os.getpid() not in pids
+                ) as span,
+            ):
+                refs = dispatch(step, trace_headers=span.headers())
+                pids = ray.get(refs)
+                assert len(set(pids)) == 2 and os.getpid() not in pids
             deadline = time.monotonic() + 10
             while True:
                 rows = [(s, r) for s, r in read() if attributes(s["attributes"])["rl.step.id"] == str(step)]

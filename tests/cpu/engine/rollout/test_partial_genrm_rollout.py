@@ -13,13 +13,10 @@ import pytest
 from aiohttp import web
 
 from relax.engine.rewards import RewardExecutor
-from relax.engine.rollout import partial_genrm
+from relax.engine.rollout import partial_genrm, sglang_rollout
 from relax.engine.rollout.partial_genrm import PartialGenRM
 from relax.utils import http_utils
 from relax.utils.types import Sample
-
-
-sglang_rollout = pytest.importorskip("relax.engine.rollout.sglang_rollout", exc_type=ModuleNotFoundError)
 
 
 @pytest.mark.asyncio

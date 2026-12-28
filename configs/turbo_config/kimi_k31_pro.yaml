@@ -3,7 +3,6 @@
 relax_performance:
   kimi_offload_expert_layers: 0
   kimi_pairwise_fsdp: true
-  adamw_fused: true
 model:
   torch_dtype: fp32
   skip_weight_load: false

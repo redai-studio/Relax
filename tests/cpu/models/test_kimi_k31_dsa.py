@@ -158,6 +158,39 @@ def test_kimi_k31_absorbed_matches_expanded_sparse_attention_and_gradients(dsa_m
     assert attention.core_attention.config.dsa_kernel_backend == "tilelang"
 
 
+def test_kimi_k31_dsa_cudnn_backend_pads_heads_to_power_of_two(dsa_module, monkeypatch):
+    torch.manual_seed(427)
+    config = _config(topk=2)
+    config.dsa_kernel_backend = "cudnn"
+    attention = dsa_module.KimiK31DSAAttention.__new__(dsa_module.KimiK31DSAAttention)
+    torch.nn.Module.__init__(attention)
+    attention.config = config
+    attention.layer_idx = 1
+    attention.tp_group = torch.distributed.group.WORLD
+    attention.pg_collection = SimpleNamespace(tp=attention.tp_group, cp=None)
+    attention._init_mla(config)
+    assert attention.core_attention.config.dsa_kernel_backend == "cudnn"
+
+    reference = _attention(dsa_module, topk=2)
+    reference.load_state_dict(attention.state_dict())
+
+    seen_heads = []
+    orig_forward = attention.core_attention.forward
+
+    def spy_forward(query, key, value, *args, **kwargs):
+        seen_heads.append((query.shape[2], kwargs["up_v_weight"].shape[0]))
+        return orig_forward(query, key, value, *args, **kwargs)
+
+    monkeypatch.setattr(attention.core_attention, "forward", spy_forward)
+
+    hidden = torch.randn(5, 1, 6, requires_grad=True)
+    ref_hidden = hidden.detach().clone().requires_grad_()
+    actual = attention._forward_mla(hidden, None)
+    expected = _reference(reference, ref_hidden, [0, 5], 2)
+    assert seen_heads == [(16, 16)]
+    torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
+
+
 def test_kimi_k31_indexer_bf16_rounding_and_fp32_layernorm(dsa_module):
     torch.manual_seed(17)
     attention = _attention(dsa_module)
@@ -179,6 +212,7 @@ def test_kimi_k31_indexer_bf16_rounding_and_fp32_layernorm(dsa_module):
     torch.testing.assert_close(key, expected_key, atol=0, rtol=0)
     torch.testing.assert_close(query, F.linear(qr, indexer.wq_b.weight).unflatten(-1, (3, 4)), atol=0, rtol=0)
     assert all(not parameter.requires_grad for parameter in indexer.parameters())
+    assert indexer._kpool_gate_score is None
 
 
 def test_kimi_k31_absorbed_weight_accumulates_into_core_main_grad(dsa_module):

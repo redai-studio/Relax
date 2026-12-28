@@ -28,8 +28,20 @@ def wait_for(predicate, timeout=8):
 @pytest.mark.parametrize("outcome", ["success", "unreadable_pid", "nonzero", "truncated", "cancel", "cancel_pipe"])
 def test_release_joins_detached_descendants_and_preserves_graceful_stop(tmp_path, outcome):
     cli = tmp_path / "apptainer"
+    stopping, allow_stop = tmp_path / "stopping", tmp_path / "allow-stop"
     cli.write_text(
-        f"#!{sys.executable}\nimport sys,time\nif 'stop' in sys.argv: time.sleep(0.4)\nelse: print('INSTANCE PID')\n"
+        f"""#!{sys.executable}
+import sys, time
+from pathlib import Path
+
+if "stop" in sys.argv:
+    Path({str(stopping)!r}).touch()
+    gate = Path({str(allow_stop)!r})
+    while not gate.exists():
+        time.sleep(0.01)
+else:
+    print("INSTANCE PID")
+"""
     )
     cli.chmod(0o755)
     spec, report, child_pid = tmp_path / "spec.json", tmp_path / "report.json", tmp_path / "child.pid"
@@ -54,7 +66,7 @@ def test_release_joins_detached_descendants_and_preserves_graceful_stop(tmp_path
         + (
             "time.sleep(60)"
             if outcome in {"cancel", "cancel_pipe"}
-            else f"time.sleep(0.05);sys.exit({7 if outcome == 'nonzero' else 0})"
+            else f"sys.exit({7 if outcome == 'nonzero' else 0})"
         )
     )
     read_fd, write_fd = os.pipe()
@@ -79,16 +91,19 @@ _pslinux.open_binary = open_binary
     proc = subprocess.Popen([sys.executable, "-c", runner], pass_fds=(read_fd,))
     os.close(read_fd)
     try:
-        wait_for(child_pid.exists)
-        pid = int(child_pid.read_text())
-        assert not report.exists()
-        if outcome == "cancel":
-            proc.send_signal(signal.SIGTERM)
-        elif outcome == "cancel_pipe":
-            descriptor, write_fd = write_fd, None
-            os.close(descriptor)
-        time.sleep(0.1)
-        assert not report.exists()  # Even an empty instance list is not a child-release proof.
+        try:
+            wait_for(report.with_suffix(".worker.json").exists)
+            pid = int(child_pid.read_text())
+            assert not report.exists()
+            if outcome == "cancel":
+                proc.send_signal(signal.SIGTERM)
+            elif outcome == "cancel_pipe":
+                descriptor, write_fd = write_fd, None
+                os.close(descriptor)
+            wait_for(stopping.exists)
+            assert not report.exists()  # The supervisor is still waiting for instance stop.
+        finally:
+            allow_stop.touch()
         assert proc.wait(timeout=8) == 0
         result = json.loads(report.read_text())
         assert result["resources_released"] is True
@@ -323,7 +338,7 @@ def test_client_fails_closed_on_unconfirmed_cleanup(tmp_path):
             pass
 
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     try:
         result = subprocess.run(
@@ -343,6 +358,7 @@ def test_client_fails_closed_on_unconfirmed_cleanup(tmp_path):
         assert result.returncode == 1
     finally:
         httpd.shutdown()
+        thread.join()
         httpd.server_close()
 
 

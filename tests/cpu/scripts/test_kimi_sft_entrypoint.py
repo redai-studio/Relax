@@ -32,9 +32,9 @@ def launch(tmp_path):
     def run(**settings):
         stub = r"""
             export HF_CHECKPOINT=$PWD FSDPTURBO_ROOT=$PWD DATA_PATH=$PWD/train.jsonl
-            export POD_NAME=${POD_NAME:-head} MASTER_ADDR=${MASTER_ADDR:-head} HOST_IP=127.0.0.1 WORLD_SIZE=${WORLD_SIZE:-64}
+            export POD_NAME=${POD_NAME:-head} MASTER_ADDR=${MASTER_ADDR:-head} WORLD_SIZE=${WORLD_SIZE:-64}
             ulimit() { :; }
-            ray() { printf '%s\n' "$@"; }
+            ray() { printf '%s\n' "$@"; return "${RAY_EXIT:-0}"; }
             source "$1"
         """
         cmd = ["bash", "-c", stub, "test", str(script)]
@@ -45,11 +45,15 @@ def launch(tmp_path):
 
 
 def test_only_ray_head_submits(launch):
-    existing = launch(MASTER_ADDR="127.0.0.1")
+    existing = launch(MASTER_ADDR="127.0.0.1", FSDP_TURBO_D2H_WINDOW="")
     assert existing.returncode == 0 and existing.stdout.startswith("job\nsubmit\n")
-    worker = launch(START_LOCAL_RAY="1", POD_NAME="worker")
+    train_env = json.loads(existing.stdout.split("--train-env-vars\n")[1].splitlines()[0])
+    assert "FSDP_TURBO_D2H_WINDOW" not in train_env
+    worker = launch(MASTER_ADDR="127.0.0.1", HOST_IP="127.0.0.2", POD_NAME="worker")
+    assert worker.returncode != 0 and not worker.stdout
+    worker = launch(START_LOCAL_RAY="1", POD_NAME="worker", HOST_IP="127.0.0.2")
     assert worker.returncode == 0 and worker.stdout == "bootstrap\n"
-    head = launch(START_LOCAL_RAY="1")
+    head = launch(START_LOCAL_RAY="1", HOST_IP="127.0.0.1")
     assert head.returncode == 0 and head.stdout.startswith("bootstrap\njob\nsubmit\n")
     env = json.loads(head.stdout.split("--runtime-env-json=")[1].splitlines()[0])["env_vars"]
     assert env["MASTER_ADDR"] == "127.0.0.1" and env["EXISTING"] == "1"
@@ -57,6 +61,13 @@ def test_only_ray_head_submits(launch):
 
 @pytest.mark.parametrize("key", ["RAY_ADDRESS", "RAY_DASHBOARD_ADDRESS", "RELAX_ENTRYPOINT_MODE", "WORLD_SIZE"])
 def test_reject_unsafe_bootstrap_before_sourcing(launch, key):
-    result = launch(START_LOCAL_RAY="1", **{key: "2" if key == "WORLD_SIZE" else "external"})
+    result = launch(START_LOCAL_RAY="1", HOST_IP="127.0.0.1", **{key: "2" if key == "WORLD_SIZE" else "external"})
     assert result.returncode != 0 and not result.stdout
     assert ("WORLD_SIZE" if key == "WORLD_SIZE" else "externally managed") in result.stderr
+
+
+def test_submission_log_preserves_ray_failure(launch, tmp_path):
+    result = launch(LOG_DIR="output", RAY_EXIT="17")
+    assert result.returncode == 17
+    (log,) = (tmp_path / "output").glob("*.log")
+    assert log.read_text() == result.stdout

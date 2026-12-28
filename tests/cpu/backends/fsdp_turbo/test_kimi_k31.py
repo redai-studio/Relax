@@ -14,6 +14,7 @@ from torch.nn import functional as F
 
 from relax.backends.fsdp_turbo import model_utils as mu
 from relax.backends.fsdp_turbo.performance_config import PerformanceConfig
+from relax.backends.fsdp_turbo.sft_options import set_sft_model_options
 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size
 
 
@@ -22,6 +23,16 @@ def test_kimi_performance_options() -> None:
     assert PerformanceConfig.from_dict({"kimi_pairwise_fsdp": True}).kimi_pairwise_fsdp
     with pytest.raises(ValueError, match="nonnegative"):
         PerformanceConfig.from_dict({"kimi_offload_expert_layers": -1})
+
+
+@pytest.mark.parametrize("option", ["use_packing", "sft_length_sorted_rounds"])
+def test_kimi_rejects_incompatible_sft_scheduling(option) -> None:
+    args = SimpleNamespace(loss_type="sft", micro_batch_size=1)
+    config = SimpleNamespace(
+        distributed=SimpleNamespace(), relax_performance=PerformanceConfig.from_dict({option: True})
+    )
+    with pytest.raises(ValueError, match="packing or global SFT scheduling"):
+        mu._build_kimi_k31_turbo(args, config, torch.bfloat16)
 
 
 def test_cp_replicas_share_input_batches():
@@ -76,6 +87,8 @@ class _ImageModel(nn.Module):
         config = SimpleNamespace(media_placeholder_token_id=9, vision_config=SimpleNamespace(merge_kernel_size=(2, 2)))
         self.model = SimpleNamespace(config=config, language_model=self.language_model, _relax_kimi_sft=True)
 
+        set_sft_model_options(self.model, mu._kimi_sft_options("AdamWSwap"))
+
     def forward(self, input_ids, attention_mask, pixel_values, grid_thws, **kwargs):
         torch.testing.assert_close(input_ids, self.expected_ids)
         torch.testing.assert_close(grid_thws, torch.tensor([[1, 2, 4]]))
@@ -93,7 +106,8 @@ def _image_batch(tokens, mask):
     }
 
 
-def test_kimi_sft_projects_preceding_expanded_hidden_state() -> None:
+def test_kimi_sft_projects_preceding_expanded_hidden_state(monkeypatch) -> None:
+    monkeypatch.setattr(mu, "_ulysses_cp_context", lambda: (object(), 0, 1))
     model = _ImageModel(torch.arange(5.0).reshape(1, 5, 1), vocab=2, expected_ids=[0, 9, 1, 0])
     head = model.language_model.lm_head
     with torch.no_grad():
@@ -111,6 +125,34 @@ def test_kimi_sft_projects_preceding_expanded_hidden_state() -> None:
     assert nll == pytest.approx(float(expected))
     assert count == 1
     assert head(torch.ones(1, 5, 1)).shape == (1, 5, 2)
+
+
+def test_kimi_chunked_ce_matches_full_loss_and_gradients(monkeypatch) -> None:
+    monkeypatch.setattr(mu, "_NLL_CHUNK_ROWS", 2)
+    model = _ImageModel(torch.randn(1, 6, 3), vocab=3, expected_ids=[0, 9, 1, 0, 2])
+    data = _image_batch([0, 9, 9, 1, 0, 2], [0, 0, 0, 1, 1, 1])
+    logits = model.language_model.lm_head(model.hidden[0, 2:5])
+    expected = F.cross_entropy(logits, torch.tensor([1, 0, 2]))
+    actual, _ = mu.sft_microbatch_loss(model, data, [0], torch.device("cpu"), 1)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, tuple(model.parameters())),
+        torch.autograd.grad(expected, tuple(model.parameters())),
+    )
+
+
+def test_kimi_empty_supervision_participates_in_backward() -> None:
+    model = _ImageModel(torch.arange(5.0).reshape(1, 5, 1), vocab=2, expected_ids=[0, 9, 1, 0])
+    batch = _image_batch([0, 9, 9, 1, 0], [0] * 5)
+    head = model.language_model.lm_head
+    projected = []
+    head.register_forward_hook(lambda _, inputs, output: projected.append(output.size(1)))
+    loss, _ = mu.sft_microbatch_loss(
+        model, batch, [0], torch.device("cpu"), 1, per_token_loss=True, step_token_count=2
+    )
+    loss.backward()
+    assert projected == [1] and loss.item() == 0
+    torch.testing.assert_close(head.weight.grad, torch.zeros_like(head.weight))
 
 
 def test_mxfp4_uses_low_nibble_first_and_block_scales() -> None:
@@ -134,11 +176,14 @@ def test_kimi_loads_mixed_expert_shards_and_zero_padded_decay(tmp_path) -> None:
     model.moe.experts.gate_up_proj = nn.Parameter(torch.empty(1, 32, 4))
     model.moe.experts.down_proj = nn.Parameter(torch.empty(1, 2, 32))
     model.moe.A_log = nn.Parameter(torch.empty(96))
+    model.moe.register_buffer("bias", torch.empty(2))
+    model.moe.register_buffer("time_weight", torch.ones(2), persistent=False)
     weights = {
         "moe.experts.0.w1.weight_packed": torch.full((2, 16), 0x21, dtype=torch.uint8),
         "moe.experts.0.w1.weight_scale": torch.full((2, 1), 127, dtype=torch.uint8),
         "moe.experts.0.w3.weight": torch.arange(64, dtype=torch.bfloat16).reshape(2, 32),
         "moe.experts.0.w2.weight": torch.arange(64, dtype=torch.bfloat16).reshape(32, 2),
+        "moe.bias": torch.tensor([2.0, 3.0]),
         "moe.A_log": torch.cat((torch.arange(96.0), torch.zeros(32))),
     }
     _save_checkpoint(tmp_path, weights)
@@ -148,6 +193,8 @@ def test_kimi_loads_mixed_expert_shards_and_zero_padded_decay(tmp_path) -> None:
     torch.testing.assert_close(up, weights["moe.experts.0.w3.weight"].float().T)
     torch.testing.assert_close(model.moe.experts.down_proj[0], weights["moe.experts.0.w2.weight"].float().T)
     torch.testing.assert_close(model.moe.A_log, torch.arange(96.0))
+    torch.testing.assert_close(model.moe.bias, weights["moe.bias"])
+    torch.testing.assert_close(model.moe.time_weight, torch.ones(2))
 
 
 def _gloo_worker(rank, root, check):
@@ -265,6 +312,10 @@ def _check_collectives(rank, _root):
         y = torch.empty_like(x)
         scatter(y, actual + rank, pg, dist.ReduceOp.SUM, async_op=True).wait()
         torch.testing.assert_close(y, x * pg.size() + sum(dist.get_process_group_ranks(pg)))
+
+    product = torch.empty(1)
+    scatter(product, torch.full((4,), rank + 1.0), group, dist.ReduceOp.PRODUCT, async_op=True).wait()
+    torch.testing.assert_close(product, torch.tensor([24.0]))
 
     # Check that native FSDP uses the callbacks and still averages gradients exactly once.
     torch.manual_seed(42)

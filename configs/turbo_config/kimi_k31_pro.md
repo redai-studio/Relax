@@ -23,7 +23,7 @@ git -C "$KIMI_TURBO_ROOT" checkout --detach 68754b2259ffab2364120bf496bb11bce37c
 git -C "$KIMI_TURBO_ROOT" apply "$PWD/docker/npu_patch/fsdp_turbo/kimi_k31_pro.patch"
 ```
 
-The patch uses the image's FLA package, defers private FSDP imports and runs 96-head DSA as three 32-head groups with shared KV and indices. The recipe uses [PR #991](https://github.com/redai-studio/Relax/pull/991) for fused AdamW and simultaneous token and sample limits. Keep Qwen-specific performance switches disabled.
+The patch uses the image's FLA package, defers private FSDP imports and runs 96-head DSA as three 32-head groups with shared KV and indices. The recipe uses [PR #991](https://github.com/redai-studio/Relax/pull/991) for simultaneous token and sample limits. FSDPTurbo’s configured AdamWSwap factory selects the optimizer kernel. Keep Qwen-specific performance switches disabled.
 
 ## Full-depth SFT on 64 hosts
 
@@ -34,7 +34,7 @@ Set `MASTER_ADDR` to the Ray head IP. Mount the source trees, checkpoint and dat
 - Set `HF_CHECKPOINT` to the indexed 93-layer Hugging Face checkpoint directory with its tokenizer and image processor. The loader accepts BF16 weights and MXFP4 routed experts.
 - Set `DATA_PATH` to an OpenSearch-VL JSONL or Parquet file with `messages`, `images` and optional `tools`. Use at least one readable image per sample to keep the sharded vision forwards aligned across ranks.
 
-The default invocation submits to an existing Ray cluster. It never starts or stops Ray.
+The default invocation submits to an existing Ray cluster. It never starts or stops Ray. The launcher also saves the submission output in `LOG_DIR` (default `log/` under the Relax root).
 
 ```bash
 export MASTER_ADDR HF_CHECKPOINT DATA_PATH

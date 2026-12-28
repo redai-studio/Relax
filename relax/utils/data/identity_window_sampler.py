@@ -97,10 +97,13 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
         super().__init__(n_samples_per_prompt=1, balance_unit_multiplier=balance_unit_multiplier)
         self.dp_size = dp_size
         self.placement = placement
+        self._packed_windows: dict[tuple[str, str, int], dict] = {}
         self._partition_task_states: dict[tuple[str, str], _PartitionTaskState] = {}
         self._cache_window_by_key: dict[tuple[str, str, int, int], int] = {}
         self._window_buckets: dict[tuple[str, str, int], dict[int, list[int]]] = {}
         self._window_resolved_lengths: dict[tuple[str, str, int], dict[int, int]] = {}
+        self._dispatched: dict[tuple[str, str], dict[int, int]] = {}
+        self._dummy_rounds: dict[tuple[str, str], set[tuple[int, int]]] = {}
 
     def _cached_result(
         self,
@@ -168,6 +171,10 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
 
         cached = self._cached_result(partition_id, task_name, dp_rank, batch_index)
         if cached is not None:
+            updates = self._packed_windows.get((partition_id, task_name, batch_index))
+            if updates is not None:
+                current = partition.get_custom_meta(cached[0])
+                partition.set_custom_meta({i: {**current[i], **updates[i]} for i in cached[0]})
             self._mark_cache_served(partition_id, task_name, dp_rank, batch_index, cached[0])
             return cached
 
@@ -179,7 +186,8 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
             task_state,
         )
 
-        if self.placement != "balanced":
+        packing = kwargs.get("rl_train_packing") if task_name == "train" else None
+        if self.placement != "balanced" and packing is None:
             if any(
                 window_id < batch_index and not window.admission_closed
                 for window_id, window in task_state.windows.items()
@@ -208,12 +216,25 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
 
         window = self._window(task_state, batch_index, target_identity_count)
         selected_identities = identity_order[:target_identity_count]
-        self._admit_identities(task_state, window, selected_identities, rows_by_identity)
-        window.admission_closed = True
-
         selected_rows = [index for identity in selected_identities for index in rows_by_identity[identity]]
         lengths = {index: int(custom_meta[index]["total_lengths"]) for index in selected_rows}
-        rank_rows = _BalancedRowPlacement.place(selected_rows, lengths, self.dp_size)
+        if packing is None:
+            rank_rows = _BalancedRowPlacement.place(selected_rows, lengths, self.dp_size)
+        else:
+            from relax.utils.data.packed_length_rounds import packed_assignments
+
+            rank_rows, updates = packed_assignments(
+                lengths,
+                dp_size=self.dp_size,
+                identity_count=target_identity_count,
+                **packing,
+                greedy=True,
+                sort_rounds=True,
+            )
+            partition.set_custom_meta({i: {**custom_meta[i], **plan} for i, plan in updates.items()})
+            self._packed_windows[(partition_id, task_name, batch_index)] = updates
+        self._admit_identities(task_state, window, selected_identities, rows_by_identity)
+        window.admission_closed = True
 
         for rank, rows in enumerate(rank_rows):
             self._cache_result(partition_id, task_name, rank, batch_index, (rows, rows.copy()))
@@ -488,6 +509,7 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
             {
                 "partition_task_states": self._partition_task_states,
                 "cache_window_by_key": self._cache_window_by_key,
+                "packed_windows": self._packed_windows,
                 "window_buckets": self._window_buckets,
                 "window_resolved_lengths": self._window_resolved_lengths,
                 "assigned_global": self._assigned_global,
@@ -502,6 +524,7 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
         super().load_checkpoint(state)
         self._partition_task_states = state["partition_task_states"]
         self._cache_window_by_key = state["cache_window_by_key"]
+        self._packed_windows = state.get("packed_windows", {})
         self._window_buckets = state["window_buckets"]
         self._window_resolved_lengths = state["window_resolved_lengths"]
         self._assigned_global = state["assigned_global"]
@@ -517,6 +540,7 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
             self._partition_task_states,
             self._window_buckets,
             self._window_resolved_lengths,
+            self._packed_windows,
         ):
             for key in [key for key in mapping if key[0] == partition_id]:
                 del mapping[key]
