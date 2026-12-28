@@ -6,6 +6,7 @@ Exchange sequence for heads only inside attention.
 
 from collections.abc import Callable
 from functools import lru_cache
+from itertools import accumulate
 from typing import Any
 
 import torch
@@ -13,7 +14,7 @@ import torch.distributed as dist
 from torch import Tensor
 
 from .attention import PACKED_TOKEN_LIMIT, Attention, Indexer, join_rows, rotate
-from .routing import _Exchange
+from .routing import exchange
 
 
 def _spans(n: int, cp: dist.ProcessGroup) -> tuple[tuple[int, int], tuple[int, int]]:
@@ -25,12 +26,13 @@ def _spans(n: int, cp: dist.ProcessGroup) -> tuple[tuple[int, int], tuple[int, i
 
 
 def local_rows(lengths: tuple[int, ...], cp: dist.ProcessGroup, device: torch.device) -> Tensor:
-    base, rows = 0, []
-    for n in lengths:
-        for lo, hi in _spans(n, cp):
-            rows.append(torch.arange(base + lo, base + hi, device=device))
-        base += n
-    return torch.cat(rows)
+    from megatron.core.transformer.experimental_attention_variant.dsa_layout import (
+        build_packed_allgather_cp_local_positions_from_host,
+    )
+
+    return build_packed_allgather_cp_local_positions_from_host(
+        list(accumulate(lengths, initial=0)), cp.size(), cp.rank(), device
+    )
 
 
 def local_image_features(
@@ -73,14 +75,14 @@ def to_heads(t: Tensor, cp: dist.ProcessGroup) -> Tensor:
     c = cp.size()
     # Equal all-to-all. The backward is its exact transpose.
     v = t.unflatten(1, (c, -1)).transpose(0, 1).contiguous()
-    return restore_order(_Exchange.apply(v, [1] * c, [1] * c, cp))
+    return restore_order(exchange(v, [1] * c, [1] * c, cp))
 
 
 def to_rows(t: Tensor, cp: dist.ProcessGroup) -> Tensor:
     c = cp.size()
     a, b = t.unflatten(0, (2 * c, -1)).chunk(2, 0)
     v = torch.cat((a, b.flip(0)), dim=1)
-    return _Exchange.apply(v, [1] * c, [1] * c, cp).transpose(0, 1).flatten(1, 2)
+    return exchange(v, [1] * c, [1] * c, cp).transpose(0, 1).flatten(1, 2)
 
 
 @torch.no_grad()
@@ -258,7 +260,7 @@ def window_attention(
         tails.append(tail(slice(-width, None)))
     if r < c - 1:
         tails.append(tail(slice(half - width, half)))
-    recv = _Exchange.apply(torch.stack(tails), sizes, sizes, cp)
+    recv = exchange(torch.stack(tails), sizes, sizes, cp)
     left = recv[0].split((k.size(-1), v.size(-1)), dim=-1) if r else None
     right = recv[-1] if r < c - 1 else tail(slice(half - width, half))
     right = right.split((k.size(-1), v.size(-1)), dim=-1)

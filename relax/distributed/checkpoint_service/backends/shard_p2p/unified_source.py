@@ -137,6 +137,15 @@ def _expert_mapping(bridge_converter, name: str):
     return task.mapping if task is not None else bridge_converter._lookup_mapping(global_name)[1]
 
 
+def _is_stacked_expert(mapping, ep_size: int) -> bool:
+    shards = getattr(mapping, "stacked_expert_shards", None)
+    if shards is None:
+        return False
+    if shards != ep_size:
+        raise ValueError(f"Stacked expert layout expects {shards} EP shards, got {ep_size}")
+    return True
+
+
 def iter_bridge_experts(
     rank_buckets: list[list[tuple[str, torch.Tensor]]],
     bridge_converter,
@@ -147,8 +156,8 @@ def iter_bridge_experts(
         for index, (name, param) in enumerate(bucket):
             if name in skip_names:
                 continue
-            if len(rank_buckets) == 1 or not getattr(
-                _expert_mapping(bridge_converter, name), "stacked_experts_by_ep", False
+            if len(rank_buckets) == 1 or not _is_stacked_expert(
+                _expert_mapping(bridge_converter, name), len(rank_buckets)
             ):
                 yield name, param
             elif rank == 0:
@@ -652,7 +661,7 @@ def _collect_direct_sources_core(
             mapping = _expert_mapping(bridge_converter, info_name)
             if mapping is None:
                 continue
-            if getattr(mapping, "stacked_experts_by_ep", False):
+            if _is_stacked_expert(mapping, getattr(args, "expert_model_parallel_size", 1)):
                 if etp_size == 1 and not qcfg and not transposes_down:
                     items = _stacked_expert_regions(
                         info_name, value, mapping.hf_param, ep_rank, args.expert_model_parallel_size, args.num_experts

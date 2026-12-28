@@ -24,6 +24,7 @@ import torch
 from relax.engine.sft.dataset.chat_template_patch import (
     HAS_GENERATION_MARKER,
     TemplatePatchResult,
+    TemplatePostprocessor,
     apply_chat_template_patchers,
 )
 from relax.engine.sft.dataset.deepseek_chat_template_patch import (
@@ -1598,10 +1599,31 @@ def render_with_loss_mask(
     ``RELAX_SFT_RAW_TEXT_CONCAT=1`` bypasses chat templates for upstream
     raw-text comparison recipes.
     """
+    ids, mask, _ = render_for_training(
+        sample,
+        tokenizer=tokenizer,
+        apply_chat_template_kwargs=apply_chat_template_kwargs,
+        last_turn_only=last_turn_only,
+        ignore_empty_think=ignore_empty_think,
+        mask_reasoning=mask_reasoning,
+    )
+    return ids, mask
+
+
+def render_for_training(
+    sample: CanonicalSample,
+    *,
+    tokenizer,
+    apply_chat_template_kwargs: dict | None = None,
+    last_turn_only: bool = False,
+    ignore_empty_think: bool = False,
+    mask_reasoning: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, TemplatePostprocessor | None]:
+    """Return the mask and any deferred cleanup from the same resolved template."""
     if raw_text_concat_enabled():
         if mask_reasoning:
             raise ValueError("Reasoning masking is unsupported with raw-text concatenation")
-        return _render_raw_text_concat(sample, tokenizer=tokenizer)
+        return (*_render_raw_text_concat(sample, tokenizer=tokenizer), None)
     if qwen4_chat_encoder(tokenizer) is not None:
         kwargs = _merge_per_sample_kwargs(
             sample, apply_chat_template_kwargs, tokenizer, thinking_key="enable_thinking"
@@ -1623,7 +1645,7 @@ def render_with_loss_mask(
             mask_reasoning=mask_reasoning,
             ignore_empty_think=ignore_empty_think,
         )
-        return torch.tensor(ids, dtype=torch.long), torch.tensor(mask, dtype=torch.long)
+        return torch.tensor(ids, dtype=torch.long), torch.tensor(mask, dtype=torch.long), None
     if is_kimi_k3_tokenizer(tokenizer):
         if mask_reasoning:
             raise ValueError("Reasoning masking is not implemented for the Kimi K3 encoder")
@@ -1634,7 +1656,7 @@ def render_with_loss_mask(
             ignore_empty_think=ignore_empty_think,
         )
         ids, mask = encode_kimi_k3_sft(tokenizer, request)
-        return torch.tensor(ids, dtype=torch.long), torch.tensor(mask, dtype=torch.long)
+        return torch.tensor(ids, dtype=torch.long), torch.tensor(mask, dtype=torch.long), None
     patch_result = _resolve_sft_template_kwargs(
         sample,
         tokenizer=tokenizer,
@@ -1664,7 +1686,7 @@ def render_with_loss_mask(
                 "preserving its assistant-mask path."
             )
             _EMPTY_THINK_UNSUPPORTED_WARNED.add(tok_id)
-        return _render_with_assistant_mask(
+        ids, mask = _render_with_assistant_mask(
             sample,
             tokenizer=tokenizer,
             apply_chat_template_kwargs=merged,
@@ -1675,6 +1697,7 @@ def render_with_loss_mask(
             mask_reasoning=mask_reasoning,
             ignore_empty_think=ignore_empty_think,
         )
+        return ids, mask, patch_result.postprocessor
 
     if has_generation_marker:
         logger.debug("Using per-message SFT loss_mask to exclude empty thinking while preserving input boundaries.")
@@ -1686,7 +1709,7 @@ def render_with_loss_mask(
             "(This warning is shown once per tokenizer instance.)"
         )
         _FALLBACK_WARNED.add(tok_id)
-    return _render_per_message_fallback(
+    ids, mask = _render_per_message_fallback(
         sample,
         tokenizer=tokenizer,
         apply_chat_template_kwargs=merged,
@@ -1695,6 +1718,7 @@ def render_with_loss_mask(
         ignore_empty_think=ignore_empty_think,
         mask_reasoning=mask_reasoning,
     )
+    return ids, mask, patch_result.postprocessor
 
 
 def _prepare_sft_chat(

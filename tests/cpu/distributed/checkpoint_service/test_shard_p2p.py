@@ -629,7 +629,7 @@ def test_stacked_experts_shard_p2p_ep_to_tp(projection, monkeypatch):
     base = "model.layers.21.mlp.experts"
     hf = f"{base}.{projection}"
     name = f"module.stage.{hf}"
-    mapping = SimpleNamespace(hf_param=hf, stacked_experts_by_ep=True)
+    mapping = SimpleNamespace(hf_param=hf, stacked_expert_shards=8)
     bridge = SimpleNamespace(init_tasks=lambda: None, _lookup_task=lambda key: (key, SimpleNamespace(mapping=mapping)))
     args = SimpleNamespace(num_experts=16, expert_model_parallel_size=8)
     gate_up = projection == "gate_up_proj"
@@ -671,7 +671,10 @@ def test_stacked_experts_shard_p2p_ep_to_tp(projection, monkeypatch):
     for invalid in [packed.float(), packed.transpose(1, 2), packed[:1]]:
         assert not collect(0, invalid)[0]
     assert not collect(0, packed, etp=2)[0]
-    mapping.stacked_experts_by_ep = False
+    mapping.stacked_expert_shards = 4
+    with pytest.raises(ValueError, match="expects 4 EP shards"):
+        collect(0, packed)
+    mapping.stacked_expert_shards = None
     assert not collect(0, packed)[0]
 
 
@@ -2984,7 +2987,7 @@ def test_async_bridge_experts_merge_only_stacked_ep_shards(monkeypatch):
     converter = SimpleNamespace(
         _lookup_task=lambda name: (
             name,
-            SimpleNamespace(mapping=SimpleNamespace(stacked_experts_by_ep=name == "stack")),
+            SimpleNamespace(mapping=SimpleNamespace(stacked_expert_shards=8 if name == "stack" else None)),
         )
     )
     buckets = [[("stack", torch.full((64, 2, 3), rank)), (f"expert{rank}", torch.tensor(rank))] for rank in range(8)]
@@ -3072,7 +3075,7 @@ def test_raw_stacked_expert_broadcast_reshards_for_actor_fwd_ref(monkeypatch, re
     backend._bridge_converter = Mock()
     backend._bridge_converter._lookup_task.return_value = (
         name,
-        SimpleNamespace(mapping=SimpleNamespace(stacked_experts_by_ep=True)),
+        SimpleNamespace(mapping=SimpleNamespace(stacked_expert_shards=2)),
     )
     backend._megatron = Mock()
     backend._megatron.mpu.get_expert_model_parallel_world_size.return_value = 2

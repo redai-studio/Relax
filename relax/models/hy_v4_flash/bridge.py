@@ -22,7 +22,7 @@ from torch import Tensor
 from .assets import check_base
 from .model import LatentMoE, Stage
 from .vision import VisionTower
-from .weights import Weights, gather_hf_weight
+from .weights import Weights, gather_hf_weight, stacked_expert_shards
 
 
 class Hy4Model(MegatronModule):
@@ -65,8 +65,8 @@ class Hy4Model(MegatronModule):
                 if dtype == torch.float32:
                     mark_keep_in_fp32(value)
                 value.allreduce = getattr(param, "allreduce", True)
-                if path.endswith(".mlp.experts"):
-                    value.stacked_expert_shards = self.ep.size()
+                if shards := stacked_expert_shards(f"{path}.{name}", self.ep.size()):
+                    value.stacked_expert_shards = shards
                 setattr(module, name, value)
             for name, buf in list(module.named_buffers(recurse=False)):
                 if name == "e_score_correction_bias":
@@ -136,7 +136,7 @@ class Hy4Model(MegatronModule):
     def sharded_state_dict(self, prefix: str = "", sharded_offsets: tuple = (), metadata: dict | None = None) -> dict:
         result = {}
         for key, tensor in self.state_dict(keep_vars=True).items():
-            expert = ".mlp.experts." in key
+            expert = stacked_expert_shards(key, self.ep.size()) is not None
             offsets = ((0, self.ep.rank(), self.ep.size()),) if expert else ()
             replica = self.edp.rank() if expert else self.dp.rank()
             result[prefix + key] = ShardedTensor.from_rank_offsets(
@@ -218,8 +218,9 @@ class _Hy4Mapping(ReplicatedMapping):
     Only experts are EP-sharded.
     """
 
-    # EP rank r owns a contiguous block of experts with gate rows before up rows.
-    stacked_experts_by_ep = True
+    @property
+    def stacked_expert_shards(self) -> int | None:
+        return stacked_expert_shards(str(self.hf_param), self.ep_size)
 
     def megatron_to_hf(self, megatron_weights, megatron_module):
         name = str(self.hf_param)

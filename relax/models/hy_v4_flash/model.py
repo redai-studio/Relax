@@ -16,7 +16,7 @@ from torch.utils.checkpoint import checkpoint
 from .attention import PACKED_TOKEN_LIMIT, Attention, Norm, SequencePacking
 from .images import image_positions
 from .offload import StagedTensor
-from .routing import Engram, Experts
+from .routing import Engram, Experts, route_experts
 
 
 class HyperConnection(nn.Module):
@@ -126,17 +126,16 @@ class LatentMoE(nn.Module):
                 replay["router"] = logits
         else:
             logits = F.linear(x.float(), weight.float())
-        scores = logits.sigmoid()
-        if replay is not None and "ids" in replay:
-            chosen = replay["ids"]
-        else:
-            chosen = (
-                (scores + self.gate.e_score_correction_bias).topk(self.cfg.num_experts_per_tok, sorted=False).indices
-            )
-            if replay is not None:
-                replay["ids"] = chosen
-        weights = scores.gather(1, chosen)
-        weights = weights / (weights.sum(-1, keepdim=True) + 1e-20) * self.cfg.routed_scaling_factor
+        chosen = replay.get("ids") if replay is not None else None
+        weights, chosen = route_experts(
+            logits,
+            self.gate.e_score_correction_bias,
+            self.cfg.num_experts_per_tok,
+            self.cfg.routed_scaling_factor,
+            chosen,
+        )
+        if replay is not None:
+            replay["ids"] = chosen
         out = self.experts(self.routed_expert_down_proj(x), chosen, weights, replay)
         return self.routed_expert_up_proj(out)
 
@@ -357,12 +356,15 @@ class Stage(nn.Module):
             if owner_tokens is not None and restore.max_tokens <= PACKED_TOKEN_LIMIT:
                 from megatron.core.transformer.moe.fused_a2a import get_elastic_buffer
 
+                from relax.utils.env import Envs
+
                 sms = self.dispatch_sms
                 if sms and (
                     sms < 4 or sms % 2 or sms > torch.cuda.get_device_properties(x.device).multi_processor_count
                 ):
                     raise ValueError("Invalid HY4 DeepEP SM count")
                 buffer = get_elastic_buffer(self.ep, PACKED_TOKEN_LIMIT, 1536, 16)
+                cache_dispatch = Envs.RELAX_HY4_CACHE_DISPATCH
         profile = self.record_routes if self.training else None
         routes = {}
         # Equal-length mirrored spans within one CP group are the only
@@ -395,7 +397,11 @@ class Stage(nn.Module):
                 if owner_tokens is not None and hasattr(layer, "engram_layer"):
                     replay["owner_tokens"] = owner_tokens
                 if buffer is not None:
-                    replay.update(ep_buffer=buffer, cache_dispatch=checkpoint_layer and not profile, ep_sms=sms)
+                    replay.update(
+                        ep_buffer=buffer,
+                        cache_dispatch=checkpoint_layer and not profile and cache_dispatch,
+                        ep_sms=sms,
+                    )
                 if gather_ep:
                     replay.update(gather_ep=True, copies=copies)
             if checkpoint_layer:

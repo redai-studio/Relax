@@ -25,34 +25,6 @@ def _scale(X, Weight, Y, DY, DW, BACK: tl.constexpr):
         tl.store(DW + row, tl.sum(total, 0))
 
 
-class Dispatch(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x, scores, ids, buffer, replay):
-        handle = replay.get("ep_handle")
-        if handle is None:
-            tokens, _, prob, handle, _ = buffer.dispatch(
-                x, topk_idx=ids, topk_weights=scores, num_experts=512, do_expand=True, num_sms=replay.get("ep_sms", 0)
-            )
-            replay["ep_handle"] = handle
-            # All peers must skip this collective together. Never make a
-            # local decision based on the number of rows received.
-            if replay.get("cache_dispatch"):
-                replay["dispatched"] = tokens, prob
-        elif "dispatched" in replay:
-            tokens, prob = replay.pop("dispatched")
-        else:
-            tokens, _, prob, _, _ = buffer.dispatch(
-                x, topk_weights=scores, handle=handle, do_expand=True, num_sms=handle.num_sms
-            )
-        ctx.handle, ctx.buffer = handle, buffer
-        return tokens, prob
-
-    @staticmethod
-    def backward(ctx, dy, dw):
-        dx, ds, _ = ctx.buffer.combine(dy.contiguous(), ctx.handle, topk_weights=dw.contiguous())
-        return dx, ds, None, None, None
-
-
 class Combine(torch.autograd.Function):
     """Weight expanded rows locally before the BF16 transport reduction."""
 

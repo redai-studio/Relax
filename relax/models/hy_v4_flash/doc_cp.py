@@ -10,7 +10,7 @@ import torch.distributed as dist
 from relax.utils.data.seqlen_balancing import lpt_partitions
 
 from .attention import PACKED_TOKEN_LIMIT
-from .routing import _Exchange
+from .routing import exchange
 
 
 class ContextPlan(NamedTuple):
@@ -57,7 +57,7 @@ def zigzag(x, lengths, bins, cp):
     block = torch.cat(parts, dim=1)
     send = torch.cat((block[:size], block[size:].flip(0)), dim=1).flatten(0, 1)
     recv = [sum(lengths[j] for j in group) // size for group in bins]
-    result = _Exchange.apply(send, [recv[rank]] * size, recv, cp)
+    result = exchange(send, [recv[rank]] * size, recv, cp)
     chunks = [None] * len(lengths)
     for by_src, group in zip(result.split(recv), bins, strict=True):
         widths = [lengths[j] // (2 * size) for j in group]

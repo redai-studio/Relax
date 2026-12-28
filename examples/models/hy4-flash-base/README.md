@@ -77,6 +77,8 @@ bash scripts/entrypoint/ray-job.sh "$SCRIPT" peak
 
 EP 组位于同一 CP 组内且所有分片不超过 17,408 个位置时可使用 DeepEP。CP16、EP8 等长镜像切分时，每卡 17,409～65,536 个位置的全层重算配方可以先汇集未展开的专家输入，再按路由选行。超过 40,960 个位置时异步卸载残差，需预留宿主机锁页内存。跨 CP 组或不等长的长分片保留普通交换路径。
 
+DeepEP 全层重算默认缓存展开后的专家输入。每卡 16,384 个 token、Top‑K 16、通道数 1536、BF16 且负载均衡时，仅输入张量每层每卡约 768 MiB。可在所有 rank 统一设置 `RELAX_HY4_CACHE_DISPATCH=0`，重算时复用通信句柄重新分发。对比时固定数据与并行配置，同时记录步耗时和峰值显存。
+
 以下示例分别测试机内 CP8、共享专家双流和选择性重算。用独立实验名分开比较。CP8 对应 DP2，每卡上限 32,768，要求偶数 GBS。选择性重算只重算注意力，可能提高显存峰值。
 
 ```bash
@@ -112,6 +114,7 @@ datasets:
 
 SFT 和 RL 共用 `scripts/models/hy4-flash-base.sh`。RL 使用原生 SGLang 图文采样和 Megatron Actor，四台机器各起一个 TP8 采样引擎。启动脚本通过 `--sglang-external-model-package relax.models.hy_v4_flash.sglang` 加载 [HY4 Flash 模型、图文处理器和专用算子](../../../relax/models/hy_v4_flash/sglang)，实现移植自 [SGLang ccb8d9cc](https://github.com/sgl-project/sglang/commit/ccb8d9ccaa309f71dda42e37517a7b0ee6afae8d)。所有节点使用同一份 Relax 代码和本分支默认 Docker 镜像。`v1.0.0` 的 [镜像补丁](../../../docker/patch/latest/sglang.patch) 只补充引擎侧的配置发现、架构识别、DSA 和在线权重更新支持。带注意力 sink 的 HY4 需要 `flashmla_sparse` 解码。冻结的 ViT 和 Engram 大表从 HF 基座加载，切换训练与采样时通过 CPU 备份保留，请预留主机内存。
 
+<!--
 **升级到 SGLang v1.0.1 或更高版本时清理兼容代码**
 
 [v1.0.1 已内置模型](https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/models/hunyuan_v4_flash.py)和[图文处理器](https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/multimodal/processors/hy_v4_vl.py)。迁移时按以下顺序验证。
@@ -119,6 +122,8 @@ SFT 和 RL 共用 `scripts/models/hy4-flash-base.sh`。RL 使用原生 SGLang �
 1. 去掉启动脚本的 `--sglang-external-model-package`，用上游实现核对图文 token、分层 RoPE、DSA sink 和 BF16 Engram 数值。将相关测试的导入切到上游模块。
 2. 在 CUDA Graph 回放下连续执行两轮 Shard P2P 更新，检查 IndexPool、Engram 和 iHC 派生权重，比较更新前后的 logprob 与 Actor 输出。上游 `load_weights` 会刷新部分派生权重，直接写入参数时仍需验证刷新路径。
 3. 通过后删除 `relax/models/hy_v4_flash/sglang/` 和外部包注册测试，移除镜像补丁中已被上游覆盖的适配。独立保留仍需要的 Shard P2P 更新逻辑及数值回归测试。
+
+-->
 
 默认读取 `DATA_DIR` 下的 `multimodal-open-r1-8k-verified/data/train-00000-of-00001_converted_noextract.parquet`，使用 `prompt`、`image` 和 `label` 三列。复用前面的 Ray 和目录配置，清除 SFT 文件名和保存间隔。
 

@@ -10,7 +10,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from .routing import _Exchange
+from .routing import exchange
 
 
 @triton.jit
@@ -190,7 +190,7 @@ def _exchange_windows(
     send = k.new_empty(len(starts), _HALO, k.size(1), 512)
     for block, start in zip(send, starts, strict=True):
         torch.cat((k[start : start + _HALO], v[start : start + _HALO]), dim=-1, out=block)
-    received = _Exchange.apply(send, sizes, sizes, cp)
+    received = exchange(send, sizes, sizes, cp)
     # The innermost rank connects its two runs locally.
     if last:
         start = first if reverse else first - _HALO

@@ -674,3 +674,117 @@ def test_vision_processor_identity_and_legacy_records(tmp_path):
     processor.write_text("{}")
     check_base(ckpt, base)
     assert json.loads(record.read_text()) == legacy
+
+
+@pytest.mark.parametrize("topk", [1, 2, 16])
+@pytest.mark.parametrize("replay", [False, True])
+def test_mcore_router_matches_hy4_selection_and_gradient(topk, replay):
+    from relax.models.hy_v4_flash.routing import route_experts
+
+    gen = torch.Generator().manual_seed(42)
+    logits = torch.randn(11, 32, generator=gen)
+    logits[0].zero_()
+    logits.requires_grad_()
+    bias = torch.arange(32) % 2 * 0.1
+    scores = logits.sigmoid()
+    ids = (scores + bias).topk(topk, sorted=False).indices
+    if replay:
+        ids = ids.roll(1, 0)
+    expected = scores.gather(1, ids)
+    expected = expected / (expected.sum(-1, keepdim=True) + 1e-20) * 3.998
+    actual, chosen = route_experts(logits, bias, topk, 3.998, ids if replay else None)
+    assert torch.equal(chosen, ids)
+    assert torch.equal(actual, expected)
+    dy = torch.randn(actual.shape, generator=gen)
+    assert torch.equal(torch.autograd.grad(actual, logits, dy)[0], torch.autograd.grad(expected, logits, dy)[0])
+
+
+@pytest.mark.parametrize("section", [None, [12, 10, 10], [14, 8, 10]])
+def test_interleaved_mrope_matches_mcore(section):
+    from megatron.core.models.common.embeddings.rotary_pos_embedding import MultimodalRotaryEmbedding
+
+    from relax.models.hy_v4_flash.attention import Attention
+
+    cfg = config()
+    cfg.qk_rope_head_dim = 64
+    cfg.mrope_section = section
+    layer = Attention(cfg, 1)
+    coords = torch.arange(21).reshape(7, 3)
+    angles = layer._latent(torch.randn(7, 8), coords[:, 0], coords)[-1]
+    planes = coords.T[:, None, :, None] * layer._inv_freq
+    expected = MultimodalRotaryEmbedding._apply_interleaved_mrope(planes, section or [12, 10, 10])
+    assert torch.equal(angles, expected[0])
+
+
+@pytest.mark.parametrize("size", [1, 2, 4])
+def test_local_rows_keep_packed_zigzag_order(size):
+    from relax.models.hy_v4_flash.sequence_cp import local_rows
+
+    for rank in range(size):
+        cp = SimpleNamespace(rank=lambda rank=rank: rank, size=lambda: size)
+        expected = []
+        for doc in torch.arange(40).split([16, 24]):
+            parts = doc.chunk(2 * size)
+            expected.extend([parts[rank], parts[-1 - rank]])
+        assert torch.equal(local_rows((16, 24), cp, torch.device("cpu")), torch.cat(expected))
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_opensearch_per_sample_boundaries(tmp_path, enabled):
+    from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
+    from relax.engine.sft.dataset.streaming import SFTStreamingDataset
+
+    class Tokenizer:
+        chat_template = """{%- set no_user_assistant_token = true %}{%- set no_think_token = true %}
+            {%- set assistant_token = '<｜hy_Assistant{}｜>' %}
+            {{- 'For function call returns,' }}{%- set prev_ns = namespace(is_tool=false) %}
+            {%- if message['role'] == 'tool' %}{%- if loop.last and message['role'] == 'assistant' %}
+            {{- assistant_token }}{{- content + eos_token }}{%- set prev_ns.is_tool = false %}"""
+
+        def convert_tokens_to_ids(self, token):
+            return 9 if token == "<｜hy_Assistant:opensource｜>" else 0
+
+        def apply_chat_template(self, messages, **kwargs):
+            assert kwargs["hy4_opensearch_vl"] is enabled
+            return {"input_ids": torch.tensor([1, 9, 2, 3]), "assistant_masks": torch.tensor([0, 0, 1, 0])}
+
+    path = tmp_path / "rows.jsonl"
+    path.write_text('{"messages": []}\n')
+    sample = CanonicalSample(
+        [CanonicalMessage("user", "Q", False), CanonicalMessage("assistant", "A", True)],
+        {"source_dataset": "fixture", "row_index": 0, "apply_chat_template_kwargs": {"hy4_opensearch_vl": enabled}},
+    )
+    ds = SFTStreamingDataset(
+        str(path),
+        tokenizer=Tokenizer(),
+        prompt_key="messages",
+        prefetch_max_cached=0,
+        capacity=3 if enabled else 4,
+        oversize_strategy="skip",
+        apply_chat_template_kwargs={"hy4_opensearch_vl": not enabled},
+    )
+    rendered = ds._render_sample(0, {}, sample)
+    assert rendered.total_length == ds.capacity
+    spans = torch.tensor([[3, 1]])
+    row = ds._build_processed(rendered, None, {"image_spans": spans})
+    assert row.tokens.tolist() == ([1, 2, 3] if enabled else [1, 9, 2, 3])
+    assert row.tokens[row.loss_mask.bool()].tolist() == [2]
+    assert row.multimodal_train_inputs["image_spans"].tolist() == [[2 if enabled else 3, 1]]
+    assert spans.tolist() == [[3, 1]]
+    if enabled:
+        rendered.short_ids[0] = 9
+        with pytest.raises(ValueError, match="Ambiguous HY4"):
+            ds._build_processed(rendered, None, None)
+
+
+def test_whole_document_cp_with_separate_vision_packer():
+    from argparse import Namespace
+
+    from relax.utils.data.packing import needs_unsplit_forward
+
+    args = Namespace(multimodal_input_packer_path="relax.models.hy_v4_flash.images.pack_images")
+    assert not needs_unsplit_forward(args, has_mm_inputs=True)
+    args.uses_unsplit_forward = True
+    assert not needs_unsplit_forward(args, has_mm_inputs=True)
+    args.global_packed_thd_cp = True
+    assert needs_unsplit_forward(args, has_mm_inputs=True)

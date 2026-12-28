@@ -4,6 +4,7 @@
 boundary."""
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from relax.engine.sft.dataset.chat_template_patch import HAS_GENERATION_MARKER, TemplatePatchResult
@@ -11,6 +12,28 @@ from relax.engine.sft.dataset.sample import CanonicalSample
 
 
 HY4_LEARN = "_relax_hy4_learn"
+
+
+@dataclass(frozen=True)
+class _AssistantBoundaries:
+    removed_tokens: int
+
+    def finalize(self, tokens, loss_mask, mm_inputs, tokenizer):
+        marker = tokenizer.convert_tokens_to_ids("<｜hy_Assistant:opensource｜>")
+        separators = tokens == marker
+        expected = self.removed_tokens
+        if int(separators.sum()) != expected or loss_mask[separators].any():
+            raise ValueError("Ambiguous HY4 assistant boundaries in OpenSearch-VL")
+        if mm_inputs is not None and "image_spans" in mm_inputs:
+            # Bounds are relative to the expanded sequence before stripping the
+            # temporary assistant markers. Do not mutate cached processor output.
+            bounds = mm_inputs["image_spans"].clone()
+            starts = bounds[:, 0]
+            starts.sub_(separators.long().cumsum(0).index_select(0, starts))
+            mm_inputs = {**mm_inputs, "image_spans": bounds}
+        tokens = tokens[~separators]
+        loss_mask = loss_mask[~separators]
+        return tokens, loss_mask, mm_inputs
 
 
 def try_patch_hy4_chat_template(
@@ -101,5 +124,8 @@ def try_patch_hy4_chat_template(
     )
     learn = [m.learn for m in sample.messages if m.role == "assistant"]
     return TemplatePatchResult(
-        patched, {**kwargs, "is_training": True, "raw_last_assistant": False, HY4_LEARN: learn}, "hy4_base"
+        patched,
+        {**kwargs, "is_training": True, "raw_last_assistant": False, HY4_LEARN: learn},
+        "hy4_base",
+        postprocessor=_AssistantBoundaries(len(learn)) if kwargs.get("hy4_opensearch_vl") else None,
     )

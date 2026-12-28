@@ -1767,10 +1767,11 @@ def test_gemma4_dataset_aligns_image_wrappers_and_disables_row_token_types(tmp_p
     )
     monkeypatch.setattr(
         streaming_module,
-        "render_with_loss_mask",
+        "render_for_training",
         lambda *args, **kwargs: (
             torch.tensor([1, 99, 2, 99, 3]),
             torch.tensor([0, 0, 1, 0, 1]),
+            None,
         ),
     )
     monkeypatch.setattr(streaming_module, "render_to_text", lambda *args, **kwargs: "rendered")
@@ -1844,8 +1845,8 @@ def test_minimax_dataset_masks_wrapped_images(tmp_path, monkeypatch, prefix, res
     )
     monkeypatch.setattr(
         streaming_module,
-        "render_with_loss_mask",
-        lambda *args, **kwargs: (short_ids, mask),
+        "render_for_training",
+        lambda *args, **kwargs: (short_ids, mask, None),
     )
     monkeypatch.setattr(streaming_module, "render_to_text", lambda *args, **kwargs: short_text)
     expanded = tokenizer(expanded_text, add_special_tokens=False)["input_ids"]
@@ -1995,8 +1996,8 @@ def test_qwen4_checks_next_token_targets_after_oversize_policy(tmp_path, monkeyp
     monkeypatch.setattr(streaming_module, "qwen4_chat_encoder", lambda tokenizer: _FakeTokenizer)
     monkeypatch.setattr(
         streaming_module,
-        "render_with_loss_mask",
-        lambda *args, **kwargs: (torch.arange(len(mask)), torch.tensor(mask)),
+        "render_for_training",
+        lambda *args, **kwargs: (torch.arange(len(mask)), torch.tensor(mask), None),
     )
     dataset = SFTStreamingDataset(
         str(path), tokenizer=_FakeTokenizer(), capacity=4, oversize_strategy=strategy, prefetch_max_cached=0

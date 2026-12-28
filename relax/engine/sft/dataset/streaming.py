@@ -19,11 +19,13 @@ from relax.engine.sft.dataset.chat_template import (
     _merge_per_sample_kwargs,
     align_glm_sft_media,
     qwen4_chat_messages,
+    render_for_training,
     render_text_chat_batch,
     render_to_text,
     render_with_loss_mask,
     supports_text_chat_batching,
 )
+from relax.engine.sft.dataset.chat_template_patch import TemplatePostprocessor
 from relax.engine.sft.dataset.completion_stop import SFTCompletionStop
 from relax.engine.sft.dataset.cpt import build_cpt_sample, mask_cpt_media_tokens, render_cpt, truncate_qwen3_5_cpt
 from relax.engine.sft.dataset.glm_chat_template_patch import is_glm_chat_template
@@ -1203,6 +1205,7 @@ class SFTStreamingDataset:
         collect_metric_groups: bool = True,
     ) -> "_RenderedSample | None":
         cpt_rendered_text = None
+        postprocessor = None
         sft_processor_text = None
         raw_text = self.is_raw_text(idx)
         if raw_text:
@@ -1237,7 +1240,7 @@ class SFTStreamingDataset:
                 mask_reasoning=self.loss_mask_reasoning,
             )
         else:
-            short_ids, short_mask = render_with_loss_mask(
+            short_ids, short_mask, postprocessor = render_for_training(
                 sample,
                 tokenizer=self.tokenizer,
                 apply_chat_template_kwargs=self.apply_chat_template_kwargs,
@@ -1247,10 +1250,8 @@ class SFTStreamingDataset:
             )
         n = int(short_ids.shape[0])
         effective_n = n + 1 if self.task_type == "seq_cls" else n
-        if not raw_text and (self.apply_chat_template_kwargs or {}).get("hy4_opensearch_vl"):
-            # Temporary assistant separators are removed after media expansion.
-            # The final length check in _build_processed still uses the exact IDs.
-            effective_n -= sum(m.role == "assistant" for m in sample.messages)
+        if postprocessor is not None:
+            effective_n -= postprocessor.removed_tokens
         if self.capacity is not None and effective_n > self.capacity and self._oversize_strategy == "skip":
             logger.warning(
                 f"SFTStreamingDataset[oversize=skip]: sample idx={idx} length {effective_n} "
@@ -1326,6 +1327,7 @@ class SFTStreamingDataset:
             short_mask=short_mask,
             rendered_text=rendered_text,
             total_length=effective_n,
+            postprocessor=postprocessor,
             classification_label=self.get_classification_label(idx, row=row),
             processor_kwargs=processor_kwargs,
             image_refs=image_refs,
@@ -1452,23 +1454,10 @@ class SFTStreamingDataset:
                 tokens, loss_mask = self._glm_completion_stop.ensure_supervised(
                     rendered.sample, tokens, loss_mask, self.tokenizer
                 )
-        if not raw_text and (self.apply_chat_template_kwargs or {}).get("hy4_opensearch_vl"):
-            # Remove only the temporary boundaries after media expansion.
-            # Reject ambiguous control characters instead of deleting user text.
-            marker = self.tokenizer.convert_tokens_to_ids("<｜hy_Assistant:opensource｜>")
-            separators = tokens == marker
-            expected = sum(m.role == "assistant" for m in rendered.sample.messages)
-            if int(separators.sum()) != expected or loss_mask[separators].any():
-                raise ValueError("Ambiguous HY4 assistant boundaries in OpenSearch-VL")
-            if mm_inputs is not None and "image_spans" in mm_inputs:
-                # Bounds are relative to the expanded sequence before stripping the
-                # temporary assistant markers. Do not mutate cached processor output.
-                bounds = mm_inputs["image_spans"].clone()
-                starts = bounds[:, 0]
-                starts.sub_(separators.long().cumsum(0).index_select(0, starts))
-                mm_inputs = {**mm_inputs, "image_spans": bounds}
-            tokens = tokens[~separators]
-            loss_mask = loss_mask[~separators]
+        if rendered.postprocessor is not None:
+            tokens, loss_mask, mm_inputs = rendered.postprocessor.finalize(
+                tokens, loss_mask, mm_inputs, self.tokenizer
+            )
         untruncated_tokens = tokens
         prompt_capacity = self.capacity
         if self.task_type == "seq_cls":
@@ -1592,6 +1581,7 @@ class _RenderedSample:
     rendered_text: str | None
     total_length: int
     classification_label: torch.Tensor | None
+    postprocessor: TemplatePostprocessor | None = None
     processor_kwargs: dict[str, Any] | None = None
     image_refs: list[str] | None = None
     # Inline payload could not be expressed as file references and the

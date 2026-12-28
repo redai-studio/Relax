@@ -17,17 +17,41 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 
-class _Exchange(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx: Any, x: Tensor, send: list[int], recv: list[int], group: dist.ProcessGroup) -> Tensor:
-        ctx.reverse = (recv, send, group)
-        out = x.new_empty((sum(recv), *x.shape[1:]))
-        dist.all_to_all_single(out, x.contiguous(), recv, send, group=group)
-        return out
+def exchange(x: Tensor, send: list[int], recv: list[int], group: dist.ProcessGroup) -> Tensor:
+    if x.is_cuda:
+        from megatron.core.tensor_parallel.mappings import all_to_all
+
+        return all_to_all(group, x, recv, send)
+    # MCore allocates variable-split outputs on the current CUDA device.
+    from torch.distributed.nn.functional import all_to_all_single
+
+    return all_to_all_single(x.new_empty((sum(recv), *x.shape[1:])), x.contiguous(), recv, send, group)
+
+
+class _UnsortedTopK:
+    """Keep HY4's reduction order in both checkpoint passes."""
 
     @staticmethod
-    def backward(ctx: Any, grad: Tensor) -> tuple:
-        return _Exchange.apply(grad, *ctx.reverse), None, None, None
+    def get_replay_topk(scores, topk, num_groups, group_topk, default_compute_topk):
+        return scores.topk(topk, dim=1, sorted=False)
+
+
+def route_experts(logits, bias, topk, scale, indices):
+    from megatron.core.transformer.moe.moe_utils import topk_routing_with_score_function
+
+    weights, chosen = topk_routing_with_score_function(
+        logits,
+        topk,
+        score_function="sigmoid",
+        expert_bias=bias,
+        dense_output=True,
+        router_replay=_UnsortedTopK,
+        precomputed_indices=indices,
+    )
+    # MCore skips normalization for a single selected expert.
+    if topk == 1:
+        weights = weights / (weights.sum(-1, keepdim=True) + 1e-20)
+    return weights * scale, chosen
 
 
 class Dispatch:
@@ -52,16 +76,16 @@ class Dispatch:
             if ready is not None:
                 ready.synchronize()
             self.send, self.recv = splits.tolist()
-            local = _Exchange.apply(local, self.send, self.recv, group)
+            local = exchange(local, self.send, self.recv, group)
         self.local = local
 
     def dispatch(self, x: Tensor) -> Tensor:
         x = x[self.order]
-        return _Exchange.apply(x, self.send, self.recv, self.group) if hasattr(self, "send") else x
+        return exchange(x, self.send, self.recv, self.group) if hasattr(self, "send") else x
 
     def combine(self, x: Tensor) -> Tensor:
         if hasattr(self, "send"):
-            x = _Exchange.apply(x, self.recv, self.send, self.group)
+            x = exchange(x, self.recv, self.send, self.group)
         return torch.empty_like(x).index_copy_(0, self.order, x)
 
 
@@ -90,7 +114,7 @@ class _GatherInput(torch.autograd.Function):
     def backward(ctx, grad):
         inv, inv2 = ctx.saved_tensors
         route = ctx.route
-        sent = _Exchange.apply(grad.index_select(0, inv2), route.recv, route.send, route.group)
+        sent = exchange(grad.index_select(0, inv2), route.recv, route.send, route.group)
         dx = sent.index_select(0, inv).view(-1, ctx.k, grad.size(1)).sum(1)
         return dx, None, None, None, None, None
 
@@ -120,7 +144,7 @@ class _ReplayMix(torch.autograd.Function):
             dout = (weights.flatten()[rows, None] * dy).to(out.dtype)
             dp = (out.float() * dy.float()).sum(-1)
         # Empty owners must also return one scalar per incoming assignment.
-        sent = _Exchange.apply(dp.index_select(0, inv2), route.recv, route.send, route.group)
+        sent = exchange(dp.index_select(0, inv2), route.recv, route.send, route.group)
         ds = sent.index_select(0, inv).view_as(scores)
         return dout, ds, None, None, None, None, None
 
@@ -218,10 +242,10 @@ class Engram(nn.Module):
         rank = self.group.rank()
         recv = [n * widths[rank] for n in lengths]
         requests = torch.cat([rows[:, s].T.flatten() for s in self.head_slices])
-        local = _Exchange.apply(requests, send, recv, self.group) - rank * self.block
+        local = exchange(requests, send, recv, self.group) - rank * self.block
         # The duplicate from a boundary head can be outside the local table.
         values = self.table[local.clamp_(0, len(self.table) - 1)]
-        values = _Exchange.apply(values, recv, send, self.group)
+        values = exchange(values, recv, send, self.group)
         # Select the true owner on device. No reduction or capacity truncation.
         index = self.head_offsets[rows // self.block] + torch.arange(rows.size(1), device=rows.device)
         return values[index * len(rows) + torch.arange(len(rows), device=rows.device)[:, None]]
@@ -294,14 +318,16 @@ class Experts(nn.Module):
         )
         buffer = replay.get("ep_buffer") if replay is not None else None
         if buffer is not None:
+            from relax.models.common.deepep_expanded import ExpandedDispatch
+
             from .deepep import Combine
-            from .deepep import Dispatch as ExpandedDispatch
             from .mix import Swi
 
             if not fast or n * self.group.size() != 512:
                 raise ValueError("HY4 DeepEP requires the BF16 fused MoE layout")
-            tokens, prob = ExpandedDispatch.apply(x, scores.contiguous(), ids, buffer, replay)
-            handle = replay["ep_handle"]
+            tokens, prob, handle = ExpandedDispatch.apply(
+                buffer, x, ids, scores.contiguous(), 512, replay.get("ep_sms", 0), replay, None
+            )
             ends = handle.psum_num_recv_tokens_per_expert
         else:
             # The replay belongs to this layer and this microbatch only. Reuse integer
@@ -331,7 +357,7 @@ class Experts(nn.Module):
             if gather:
                 if "source_rows" not in replay:
                     rows = route.order.int() + self.group.rank() * ids.numel()
-                    received = _Exchange.apply(rows, route.send, route.recv, route.group)
+                    received = exchange(rows, route.send, route.recv, route.group)
                     replay["source_rows"] = received.index_select(0, order)
                 rows = replay["source_rows"]
                 if torch.is_grad_enabled() and x.is_cuda:
@@ -340,7 +366,7 @@ class Experts(nn.Module):
             else:
                 routed = Expand.apply(x, route.order, inv, ids.size(-1))
                 if hasattr(route, "send"):
-                    routed = _Exchange.apply(routed, route.send, route.recv, route.group)
+                    routed = exchange(routed, route.send, route.recv, route.group)
                 tokens = Permute.apply(routed, order, inv2)
         elif buffer is None:
             tokens = route.dispatch(x.repeat_interleave(ids.size(-1), 0))[order]
@@ -370,7 +396,7 @@ class Experts(nn.Module):
         if fast:
             values = Permute.apply(out, inv2, order)
             if hasattr(route, "send"):
-                values = _Exchange.apply(values, route.recv, route.send, route.group)
+                values = exchange(values, route.recv, route.send, route.group)
             result = Mix.apply(values, scores.contiguous(), inv)
         else:
             values = route.combine(torch.empty_like(out).index_copy_(0, order, out)).view(*ids.shape, x.size(-1))

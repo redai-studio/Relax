@@ -149,6 +149,17 @@ class Attention(nn.Module):
         with torch.device("cpu"):
             exponent = torch.arange(0, self.rope, 2, dtype=torch.float32) / self.rope
             self._inv_freq = 1.0 / (self.theta**exponent)
+            # Precompute the interleaved T/H/W gather once. Unlike materializing
+            # all three frequency planes this costs only one index per pair.
+            section = (
+                rope[kind].get("mrope_section") or rope.get("mrope_section") or getattr(cfg, "mrope_section", None)
+            )
+            if section is not None and (len(section) != 3 or 2 * sum(section) != self.rope):
+                raise ValueError("mrope_section must cover the HY4 rotary dimension")
+            self._axes = torch.zeros(len(exponent), dtype=torch.long)
+            for axis in (1, 2):
+                count = section[axis] if section is not None else len(exponent) // 3
+                self._axes[axis : 3 * count : 3] = axis
         self.v = cfg.swa_v_head_dim if windowed else cfg.v_head_dim
         h, q, kv = cfg.hidden_size, cfg.q_lora_rank, cfg.kv_lora_rank
         self.q_a_proj = nn.Linear(h, q, bias=False)
@@ -174,14 +185,12 @@ class Attention(nn.Module):
         length = x.size(0)
         if self._inv_freq.device != x.device:
             self._inv_freq = self._inv_freq.to(x.device)
+            self._axes = self._axes.to(x.device)
         freq = self._inv_freq
         if coordinates is None:
             angles = pos[:, None] * freq
         else:
-            # HY4 interleaves height and width pairs into the temporal frequencies.
-            columns = torch.arange(len(freq), device=x.device)
-            axes = torch.where(columns < 30, columns % 3, 0)
-            angles = coordinates[:, axes] * freq
+            angles = coordinates[:, self._axes] * freq
         latent_q = self.q_a_layernorm(self.q_a_proj(x))
         query = self.q_b_proj(latent_q).view(length, self.heads, -1)
         kv = self.kv_a_proj_with_mqa(x)

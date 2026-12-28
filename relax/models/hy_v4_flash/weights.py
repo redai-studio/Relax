@@ -17,10 +17,15 @@ from .model import Stage
 from .routing import Engram
 
 
+def stacked_expert_shards(name: str, ep_size: int) -> int | None:
+    """Each rank owns a contiguous slice of the leading expert dimension."""
+    return ep_size if ".mlp.experts." in name else None
+
+
 def gather_hf_weight(name: str, weight: torch.Tensor, ep: dist.ProcessGroup | None) -> torch.Tensor:
     """Restore contiguous expert rows when exporting actor weights to
     rollout."""
-    if ".mlp.experts." not in name or ep is None or ep.size() == 1:
+    if ep is None or ep.size() == 1 or stacked_expert_shards(name, ep.size()) is None:
         return weight
     merged = weight.new_empty(ep.size() * weight.size(0), *weight.shape[1:])
     dist.all_gather_into_tensor(merged, weight.contiguous(), group=ep)
@@ -100,7 +105,7 @@ class Weights:
                 orders[f"model.layers.{key}.mlp"] = torch.tensor(order, dtype=torch.long, device="cpu")
         for name, dest in stage.state_dict(keep_vars=True).items():
             order = orders.get(name.rsplit(".", 2)[0])
-            if ".mlp.experts." in name:
+            if stacked_expert_shards(name, ep_size) is not None:
                 width = dest.size(0)
                 lo, hi = ep_rank * width, (ep_rank + 1) * width
                 if order is None:
