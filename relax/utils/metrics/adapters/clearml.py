@@ -80,15 +80,21 @@ class _ClearMLAdapter(metaclass=SingletonMeta):
 
         import clearml
 
+        resume_task_id = args.clearml_resume_task_id.strip() if args.clearml_resume_task_id else None
         self._task: clearml.Task = clearml.Task.init(
             project_name=self.project_name,
             task_name=self.experiment_name,
             tags=self.tags,
-            continue_last_task=False,
+            reuse_last_task_id=resume_task_id or False,
+            # Relax reports absolute steps. Integer 0 (unlike False) keeps history and zeros the offset before fork.
+            continue_last_task=0 if resume_task_id else False,
             output_uri=False,
-            reuse_last_task_id=False,
             auto_connect_frameworks={"tensorboard": False, "pytorch": False},
         )
+        if resume_task_id and self._task.id != resume_task_id:
+            logger.warning(
+                "ClearML task ID mismatch on resume (requested=%s, actual=%s)", resume_task_id, self._task.id
+            )
         with tracing.stage("relax.clearml.task") as span:
             span.freeze_end(span.start_time)
             span.set("clearml.project.name", self.project_name)

@@ -2641,6 +2641,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             # TODO(yuetian): Reuse tb-experiment-name --tb-project-name as the ClearML experiment name currently.
             # Need to refactor the experiment management part later.
             parser.add_argument("--use-clearml", action=argparse.BooleanOptionalAction, default=False)
+            parser.add_argument(
+                "--clearml-resume-task-id",
+                type=str,
+                default=None,
+                help="Existing ClearML task ID to resume using Relax's absolute step numbers.",
+            )
 
             return parser
 
