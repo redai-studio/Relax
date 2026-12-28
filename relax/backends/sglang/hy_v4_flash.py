@@ -2,6 +2,9 @@
 
 """HY4 policy engines must restore frozen weights from the base checkpoint."""
 
+POLICY_ENV_VARS = ()
+MODEL_CONFIG_FIELDS = ()
+
 
 def configure_policy(args, kwargs: dict) -> None:
     if kwargs.get("load_format") == "dummy":
