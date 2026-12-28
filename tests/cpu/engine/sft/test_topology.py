@@ -219,6 +219,10 @@ def test_topology_resolves_dense_and_expert_axes_independently() -> None:
         assert config.data_parallel_size == dp
         assert config.sequence_parallel == (tp == 2)
 
+    dense_config = Namespace(**(vars(config) | {"expert_tensor_parallel_size": None}))
+    dense = resolve_sft_topology(dense_config, {"tp": 1, "cp": 1, "pp": 8}, 8)
+    assert dense.expert_tensor_parallel_size == 1
+
     config.num_experts = 256
     config.moe_ffn_hidden_size = 512
     target = resolve_sft_topology(config, {"tp": 1, "cp": 2, "ep": 8, "etp": 1}, 8)

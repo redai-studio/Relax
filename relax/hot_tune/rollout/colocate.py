@@ -142,7 +142,6 @@ class ColocatePool:
     """The two managers, training ranks, data source and shared placement group
     stay alive."""
 
-    router_canary = None
     dispatch = None
 
     def __init__(self, manager):

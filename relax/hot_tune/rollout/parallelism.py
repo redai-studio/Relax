@@ -22,17 +22,16 @@ from relax.distributed.settlement import UnsafeInferenceError, wait_all
 from relax.engine.rollout.dispatch import RolloutDispatchGate
 from relax.hot_tune import operators
 from relax.utils.async_utils import get_async_loop
-from relax.utils.http_utils import _wrap_ipv6, router_routing_policies
+from relax.utils.http_utils import _wrap_ipv6
 from relax.utils.logging_utils import get_logger
 
 from . import engine_group_size, shares_rollout_gpus, uses_weight_sync
 from .sync import SyncAction
-from .targets import ENGINE_FIELDS, GDN_TARGET, ROUTER_TARGET, effective_engine_value
+from .targets import ENGINE_FIELDS, GDN_TARGET, effective_engine_value
 
 
 if TYPE_CHECKING:
     from relax.distributed.ray.rollout import EngineGroup, RolloutManager
-    from relax.engine.rollout.router_canary import RouterCanary
 
 logger = get_logger(__name__)
 _MAX_PROBE_PROBABILITY_DELTA = 0.03
@@ -72,7 +71,7 @@ def validate_parallelism(args: Any, pg: tuple) -> str | None:
             )
 
     reason = _engine_update_blocker(args)
-    if reason and (settings.scheduler_updates or settings.rollout_target):
+    if reason and settings.scheduler_updates:
         raise ValueError(f"Requested Rollout engine updates are unavailable: {reason}")
     return reason
 
@@ -117,15 +116,13 @@ def _engine_update_blocker(args: Any) -> str | None:
         if args.sglang_cuda_graph_backend_prefill != "disabled":
             raise ValueError("Rollout method updates require fixed engines with eager prefill")
         return None
-    if settings.running_capacity and (not 0 < (args.sglang_max_running_requests or 0) <= settings.running_capacity):
-        raise ValueError("Preallocated running limits require a positive initial limit")
-    if settings.rollout_target == ROUTER_TARGET and (
-        args.hybrid
-        or router_routing_policies(args) != ("cache_aware",)
-        or args.rollout_num_gpus // args.rollout_num_gpus_per_engine < 2
-        or args.partial_rollout
-    ):
-        raise ValueError("Router canary requires fully async cache_aware rollout with at least two fixed replicas")
+    if settings.running_capacity:
+        limit = args.sglang_max_running_requests or 0
+        # A committed engine rebuild may have grown the pool beyond the original reservation.
+        if limit <= 0 or (limit > settings.running_capacity and not getattr(args, "_resume_rollout_updates", False)):
+            raise ValueError(
+                f"Expected a positive initial limit within running_capacity={settings.running_capacity}, got {limit}"
+            )
     if settings.rollout_target == GDN_TARGET:
         if args.sglang_cuda_graph_backend_prefill != "disabled" or args.sglang_disable_decode_cuda_graph:
             raise ValueError("Rollout GDN updates require eager prefill and decode CUDA Graphs")
@@ -231,7 +228,6 @@ class RolloutParallelism:
         self.pending_routes: set[str] = set()
 
         self.drain_timeout = 300.0
-        self.router_canary: RouterCanary | None = None
         settings = manager.args._hot_tune
         self.running_capacity = settings.running_capacity
         self.directory = settings.rollout

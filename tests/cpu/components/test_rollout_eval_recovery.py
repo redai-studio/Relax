@@ -400,7 +400,10 @@ async def test_hybrid_eval_uses_interval_when_dataset_is_smaller_than_batch():
 
 
 @pytest.mark.asyncio
-async def test_hybrid_serial_rollout_waits_for_actor_to_schedule_and_finish_eval():
+@pytest.mark.parametrize("maintenance", [False, True])
+async def test_hybrid_serial_rollout_waits_for_actor_to_schedule_and_finish_eval(maintenance):
+    from relax.components.recovery import ROLE_DRAINED
+
     first_batch = asyncio.Event()
     eval_started = asyncio.Event()
     eval_release = asyncio.Event()
@@ -438,10 +441,32 @@ async def test_hybrid_serial_rollout_waits_for_actor_to_schedule_and_finish_eval
     rollout.healthy = Mock()
     rollout.data_system_client = SimpleNamespace(async_get_partition_list=AsyncMock(return_value=[]))
     rollout.rollout_manager.generate = SimpleNamespace(remote=generate)
+    if maintenance:
+        # Maintenance starts after the last staleness check but before Actor publishes.
+        draining = False
+
+        async def partitions():
+            nonlocal draining
+            draining = True
+            return []
+
+        async def snapshot():
+            return {"paused": draining, "generation": 0}
+
+        rollout._recovery_gate = Mock(
+            state=SimpleNamespace(snapshot=SimpleNamespace(remote=snapshot)),
+            generation=0,
+            admit=lambda step: None if draining else step,
+        )
+        rollout.data_system_client.async_get_partition_list = partitions
     task = asyncio.create_task(rollout._async_run())
     try:
         async with asyncio.timeout(5):
             await first_batch.wait()
+            if maintenance:
+                assert await task == ROLE_DRAINED
+                assert calls == [("train", 0)]
+                return
             await rollout.evaluate(0)
             await eval_started.wait()
             done, _ = await asyncio.wait([task], timeout=0.1)

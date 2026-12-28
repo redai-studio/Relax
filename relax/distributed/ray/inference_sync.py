@@ -13,6 +13,7 @@ import requests
 from relax.distributed.settlement import wait_all
 from relax.engine.rollout.eval_overlap import requires_eval_barrier
 from relax.engine.sft.runtime import is_offline_mode, overlaps_sft_step_tail
+from relax.hot_tune.rollout import requires_weight_reload
 from relax.utils import tracing
 from relax.utils.logging_utils import get_logger
 from relax.utils.utils import get_serve_url
@@ -65,7 +66,7 @@ def check_services_health(args: Namespace, *, managed: bool = False) -> tuple[bo
             else:
                 time.sleep(1)
     except Exception as e:
-        if component_recovery or requires_eval_barrier(args):
+        if component_recovery or requires_eval_barrier(args) or requires_weight_reload(args):
             raise
         logger.warning(
             f"Error checking rollout service: {e}, maybe caused by rollout server failure. "

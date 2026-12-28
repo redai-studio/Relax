@@ -7,7 +7,6 @@ TP_TARGET = "sglang.parallel_topology"
 ENGINE_TARGET = "sglang.engine"
 CONCURRENCY_TARGET = "rollout.request_concurrency"
 GDN_TARGET = "sglang.gdn_decode"
-ROUTER_TARGET = "sglang.router_canary"
 REFILL_TARGET = "rollout.refill"
 SYNC_TARGET = "rollout.weight_sync"
 ENGINE_FIELDS = (
@@ -65,10 +64,6 @@ def validate_candidate(target: str, candidate: Any) -> None:
         digest = candidate.get("operator_digest")
         if set(candidate) != {"operator_digest"} or not isinstance(digest, str) or digest not in IMPLEMENTATIONS:
             raise ValueError("Candidate requires a registered GDN operator_digest")
-    elif target == ROUTER_TARGET:
-        percent = candidate.get("percent")
-        if set(candidate) != {"percent"} or type(percent) is not int or not 0 <= percent <= 100:
-            raise ValueError("Candidate requires an integer router canary percent from 0 to 100")
     elif target in (REFILL_TARGET, SYNC_TARGET):
         field = "over_sampling_batch_size" if target == REFILL_TARGET else "update_weights_interval"
         if set(candidate) != {field} or not positive_int(candidate[field]):

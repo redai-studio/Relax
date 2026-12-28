@@ -32,6 +32,16 @@ def uses_weight_sync(args: Namespace) -> bool:
     )
 
 
+def requires_weight_reload(args: Namespace) -> bool:
+    """Hybrid offload blocks the next batch until the Actor publishes weights."""
+    return (
+        getattr(args, "hybrid", False)
+        and getattr(args, "offload_rollout", False)
+        and update_directory(args) is not None
+        and uses_weight_sync(args)
+    )
+
+
 def uses_colocate_pool(args: Namespace) -> bool:
     return (
         shares_rollout_gpus(args)
@@ -58,7 +68,6 @@ def replay_settings(directory: Path) -> dict:
         ENGINE_TARGET,
         GDN_TARGET,
         REFILL_TARGET,
-        ROUTER_TARGET,
         SYNC_TARGET,
         TP_TARGET,
     )
@@ -82,8 +91,6 @@ def replay_settings(directory: Path) -> dict:
             settings.setdefault("over_sampling_batch_size", candidate["over_sampling_batch_size"])
         elif target == SYNC_TARGET:
             settings.setdefault("_restart_sync_interval", candidate["update_weights_interval"])
-        elif target == ROUTER_TARGET:
-            settings.setdefault("_restart_router_percent", candidate["percent"])
         elif target == GDN_TARGET:
             raise RuntimeError("Roll back the active GDN operator before stopping Rollout")
         elif target.startswith(("method.", "kernel.")):
@@ -120,7 +127,7 @@ def prepare_rollout_updates(args: Namespace, pg: tuple) -> Path | None:
             settings = args._hot_tune
             if args._rollout_engine_blocker:
                 args._rollout_tp_widths = ()
-            elif not settings.scheduler_updates and not settings.rollout_target:
+            elif not settings.scheduler_updates:
                 from .parallelism import placement_widths
 
                 args._rollout_tp_widths = placement_widths(pg, args.rollout_num_gpus, args.num_gpus_per_node)

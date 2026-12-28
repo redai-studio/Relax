@@ -574,18 +574,20 @@ class Rollout(Base):
                             wait_count += 1
                             await asyncio.sleep(1)
                             continue
-                        else:
-                            if wait_count > 0:
-                                self._logger.info(f"Rollout {local_step}: data system caught up after {wait_count}s")
-                            break
+                        if wait_for_scheduled_eval(self.config, local_step):
+                            # Maintenance can pause the Actor before it schedules /evaluate.
+                            # Recheck admission and stop requests while waiting for publication.
+                            try:
+                                await asyncio.wait_for(self._scheduled_eval.wait(), timeout=1)
+                            except asyncio.TimeoutError:
+                                continue
+                            self._scheduled_eval.clear()
+                        if wait_count > 0:
+                            self._logger.info(f"Rollout {local_step}: data system caught up after {wait_count}s")
+                        break
 
                     if restart_window:
                         continue
-                    if wait_for_scheduled_eval(self.config, local_step):
-                        # Hybrid can finish production ahead of the Actor. Wait for
-                        # /evaluate to install the gate for the newly published policy.
-                        await self._scheduled_eval.wait()
-                        self._scheduled_eval.clear()
                     await self._maybe_save_data(local_step)
                     self.step += 1
                     if is_final_backfill_step:

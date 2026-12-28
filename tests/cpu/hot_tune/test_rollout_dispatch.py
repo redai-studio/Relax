@@ -3,6 +3,7 @@
 import asyncio
 import threading
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -12,7 +13,7 @@ from relax.distributed.ray.rollout import RolloutManager
 from relax.engine.rollout.sglang_rollout import _post_generation
 from relax.hot_tune.control import UpdateControl
 from relax.hot_tune.mode import configure_hot_tune
-from relax.hot_tune.rollout import prepare_rollout_updates
+from relax.hot_tune.rollout import prepare_rollout_updates, scheduler_options
 from relax.hot_tune.rollout.targets import CONCURRENCY_TARGET, REFILL_TARGET, SYNC_TARGET, TP_TARGET
 from relax.utils import http_utils
 from relax.utils.async_utils import run
@@ -128,6 +129,71 @@ async def test_request_limit_reaches_native_http_and_rolls_back(tmp_path, monkey
         assert await generate(2) == 3
         assert control.status(rollback)["phase"] == "rolled_back"
         assert session.snapshot()["active_revision"] == 2
+
+
+@pytest.mark.asyncio
+async def test_eval_shares_dispatch_budget_but_ignores_training_abort(tmp_path, monkeypatch):
+    session, control = start(tmp_path, "runtime")
+    manager = session.parallelism.manager
+    manager._training_weight_updating = True
+    manager.args.eval_function_path = manager.args.rollout_function_path
+    manager.args.disable_eval_async_judge = True
+    manager.data_source = manager.data_system_client = None
+    manager._begin_generation = AsyncMock()
+    manager.health_monitoring_resume = Mock()
+    manager.submit_eval_result = AsyncMock()
+    proposal = plan(session, control, CONCURRENCY_TARGET, request_concurrency=1)
+    control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)
+    await session.prepare()
+    gate = session.parallelism.dispatch
+    assert gate.capacity == 1
+    sent = []
+
+    async def respond(request):
+        sent.append(request.url.path)
+        return httpx.Response(200, json={"text": "ok", "meta_info": {}})
+
+    async def evaluate():
+        abort = asyncio.Event()
+        assert await gate.acquire(abort)
+        abort.set()
+        state = SimpleNamespace(abort_event=abort)
+        started = asyncio.Event()
+
+        async def request():
+            started.set()
+            await _post_generation(manager.args, state, "http://router/generate", {}, None, True)
+
+        task = asyncio.create_task(request())
+        try:
+            await started.wait()
+            assert not sent and not task.done()
+        finally:
+            gate.release()
+            await asyncio.wait_for(task, timeout=2)
+        return {}
+
+    manager.eval_generate_rollout = lambda *args, **kwargs: run(evaluate())
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(http_utils, "_http_client", client)
+        monkeypatch.setattr(http_utils, "_distributed_post_enabled", False)
+        await manager.eval(0)
+    assert sent == ["/generate"]
+
+
+def test_replaying_rebuilt_engine_can_exceed_original_reservation(tmp_path):
+    session, _ = start(tmp_path)
+    args = session.args
+    args.sglang_speculative_algorithm = None
+    args.hot_tune["rollout"]["running_capacity"] = 16
+    args.sglang_max_running_requests = 24
+    configure_hot_tune(args)
+    with pytest.raises(ValueError, match="initial limit"):
+        prepare_rollout_updates(args, None)
+    args._resume_rollout_updates = True
+    prepare_rollout_updates(args, None)
+    server_args = {"max_running_requests": args.sglang_max_running_requests}
+    assert scheduler_options(args, server_args)["running_limit"] == server_args["max_running_requests"] == 24
 
 
 def test_eagle_does_not_offer_engine_replacement(tmp_path):

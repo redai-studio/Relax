@@ -10,7 +10,7 @@ from pathlib import Path
 from relax.utils.logging_utils import get_logger
 
 from .megatron.state import artifact_inbox, control_directory
-from .rollout.targets import GDN_TARGET, ROUTER_TARGET
+from .rollout.targets import GDN_TARGET
 
 
 logger = get_logger(__name__)
@@ -95,7 +95,7 @@ def configure_hot_tune(config: Namespace) -> None:
         raise ValueError("hot_tune.rollout accepts target or running_capacity")
     target = rollout.get("target")
     capacity = rollout.get("running_capacity", 0)
-    if target not in (None, GDN_TARGET, ROUTER_TARGET) or type(capacity) is not int or capacity < 0:
+    if target not in (None, GDN_TARGET) or type(capacity) is not int or capacity < 0:
         raise ValueError("Invalid hot_tune.rollout target or running_capacity")
     if sum((bool(target), bool(capacity), "rollout" in roles)) > 1:
         raise ValueError("Choose one rollout operator, router policy or preallocated request pool")

@@ -139,7 +139,7 @@ Hybrid 和全异步要求 Actor 常驻。仅重建训练组，Rollout 保留，�
 | Colocate GRPO    | 选择 `actor`。在训练状态加载后验证，卸载前完成全组表决。可同时启用 `rollout`，使用固定引擎布局，关闭 GenRM 副本调配。                                                                                                                                                    | `$CONTROL/operators/actor/artifacts` |
 | Hybrid GRPO      | 选择 `actor`。策略前向和训练共享实现，参考、教师和旧策略模型沿用原方法。                                                                                                                                                                                                 | `$CONTROL/operators/actor/artifacts` |
 | Fully Async GRPO | 选择 `actor`，只提交一次。独立 ActorFwd 在权重同步边界共同验证和回退。                                                                                                                                                                                                   | `$CONTROL/operators/actor/artifacts` |
-| SGLang           | 选择 `rollout`，按 [Rollout 示例](./quickstart.md#grpo)启用更新，保持当前引擎的 TP 不变。设置 `--sglang-cuda-graph-backend-prefill disabled`。decode 可启用 CUDA Graph，要求支持重捕获和回放观测的 SGLang 版本。单独使用此模式，关闭请求池预留、GDN 专项更新和路由灰度。 | `$CONTROL/rollout/artifacts`         |
+| SGLang           | 选择 `rollout`，按 [Rollout 示例](./quickstart.md#grpo)启用更新，保持当前引擎的 TP 不变。设置 `--sglang-cuda-graph-backend-prefill disabled`。decode 可启用 CUDA Graph，要求支持重捕获和回放观测的 SGLang 版本。单独使用此模式，关闭请求池预留和 GDN decode 算子热更新。 | `$CONTROL/rollout/artifacts`         |
 
 GRPO 训练端要求 Megatron、固定并行组和即时执行。使用流水线并行时，算子目录汇总各级的调用点，只有持有目标算子的级执行替换和验收。所有级共同确认更新或回退。共卡允许训练卸载，Hybrid 和全异步要求训练常驻。配置 `hot_tune.directory` 和算子角色即可启动统一 HTTP 服务。每次启动使用新目录，各节点必须看到同一份文件。
 
@@ -226,15 +226,13 @@ Rollout 并发更新按实际副本数量计算。切换 TP 时使用[全异步]
 | `rollout.request_concurrency` | 1      | `{"request_concurrency":8}` 按每个推理副本 8 个请求计算客户端分发的总并发上限。四个副本共用的分发上限为 32。此更新不改各引擎的 `max_running_requests`。                                                                                                                                                                                                                                                                                                                                                  |
 | `sglang.engine`               | 1 或 3 | 可修改 `max_running_requests`、`chunked_prefill_size`、`prefill_max_requests`、`schedule_policy`（`fcfs` 或 `lpm`）、`mem_fraction_static`（大于 0 且小于 1）或 `cuda_graph_max_bs_decode`。其中四个整数字段均须为正整数。每次修改一个字段，只有 `max_running_requests` 和 `chunked_prefill_size` 允许同时修改。仅单独调整 `max_running_requests` 且新值落在预留容量内时可原地更新（Tier 1）。调整 `chunked_prefill_size` 时，即使 TP 不变，也要重建受影响的副本（Tier 3）。其他引擎字段同样走重建流程。 |
 | `sglang.gdn_decode`           | 2      | 在 Gated DeltaNet（GDN）解码模式下，从快照中选取已登记的 `operator_digest`。调度器切换算子并重新捕获解码用的 CUDA Graph。                                                                                                                                                                                                                                                                                                                                                                                |
-| `sglang.router_canary`        | 1      | 启用路由灰度后，`{"percent":25}` 将约 25% 的提示词组分配给 `power_of_two` 路由器。取值为 0–100 的整数。                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `rollout.refill`              | 1      | 仅适用于 Hybrid。`{"over_sampling_batch_size":48}` 调整新采样窗口一次补入的样本批量，至少须覆盖一个 rollout batch。                                                                                                                                                                                                                                                                                                                                                                                      |
 | `rollout.weight_sync`         | 1      | 仅适用于关闭 Rollout 卸载的 Hybrid 作业。评估步和最后一步始终推权。`{"update_weights_interval":2}` 在一次实际权重同步后启用新间隔。取值范围是 1 到 `max(1, max_staleness)`。                                                                                                                                                                                                                                                                                                                             |
 
-以下三种启动模式均保持推理池布局固定，同一作业最多选一种。
+以下两种启动模式均保持推理池布局固定，同一作业最多选一种。
 
 - **预留请求池容量。** 使用支持调度器容量更新的 SGLang，例如设置 `running_capacity: 64` 并用 `--sglang-max-running-requests` 给出不超过该容量的正整数初值。如果只改 `max_running_requests`，且候选值落在预留容量内，执行器会先排空副本，再原地修改调度器。其他引擎配置变更走副本重建流程。
 - **GDN decode。** 设置 `target: sglang.gdn_decode`，要求 SGLang 提供兼容的 Qwen3.5 GDN 投影算子、eager prefill，并启用 decode CUDA Graph。TP 切换示例所用的 Qwen3-4B 不满足模型条件。
-- **Router 灰度。** 设置 `target: sglang.router_canary`，要求 Fully Async rollout、`cache_aware` 主路由策略和至少两个固定副本，并关闭 partial rollout。
 
 ## SFT 工件、性能分析与输入采集
 

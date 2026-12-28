@@ -1208,13 +1208,6 @@ class RolloutManager(ReloadableMixin):
 
         self.rollout_updates = RolloutUpdateSession.create(self, directory)
 
-    def start_shadow_router(self, urls: list[str]) -> str:
-        candidate_args = copy.copy(self.args)
-        candidate_args.sglang_router_policy = "power_of_two"
-        ip, port = _start_router(candidate_args, force_new=True, initial_worker_urls=urls)
-        self._recovery_router_processes.append(_get_launched_router_processes()[-1])
-        return f"http://{ip}:{port}"
-
     # A slow judge may finish before reload can proceed. Keep these synchronous
     # RPCs serialized without blocking the generation/health event loop.
     @ray.method(concurrency_group="reload")
@@ -1817,10 +1810,13 @@ class RolloutManager(ReloadableMixin):
         self._eval_progress = EvalProgress(self.args.eval_rollout_start_ratio, len(self.args.eval_datasets))
 
     async def eval(self, rollout_id):
+        from relax.engine.rollout.dispatch import rollout_dispatch_gate
         from relax.engine.rollout.eval_overlap import eval_progress
 
         progress = getattr(self, "_eval_progress", None)
         token = eval_progress.set(progress)
+        updates = getattr(self, "rollout_updates", None)
+        dispatch_token = rollout_dispatch_gate.set(updates.parallelism.dispatch if updates is not None else None)
         try:
             await self._begin_generation()
             self.health_monitoring_resume()
@@ -1842,6 +1838,7 @@ class RolloutManager(ReloadableMixin):
                 self._eval_judge_errors.append(f"rollout {rollout_id}: {exc}")
             raise
         finally:
+            rollout_dispatch_gate.reset(dispatch_token)
             eval_progress.reset(token)
             if progress is not None:
                 progress.ready.set()  # Also release waiters on empty datasets or failure.

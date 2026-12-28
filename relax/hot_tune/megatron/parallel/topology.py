@@ -5,7 +5,7 @@ from copy import copy
 from math import prod
 
 from relax.engine.sft.runtime import is_sft_mode
-from relax.utils.data.wholepack import enabled as wholepack_enabled
+from relax.utils.data.wholepack_policy import enabled as wholepack_enabled
 
 
 def validate_topology_session(args: Namespace) -> None:
@@ -65,6 +65,9 @@ def resolve_parallel_layout(args: Namespace, candidate: object, world_size: int)
         raise ValueError("Parallel sizes must be positive integers")
     target = current | candidate
     tp, cp, pp = target["tp"], target["cp"], target["pp"]
+    experts = getattr(args, "num_experts", None)
+    if not experts and tp != current["tp"] and "etp" not in candidate:
+        target["etp"] = tp
     ep, etp = target["ep"], target["etp"]
     dense_size, expert_size = tp * cp * pp, ep * etp * pp
     if world_size % dense_size or world_size % expert_size:
@@ -85,7 +88,6 @@ def resolve_parallel_layout(args: Namespace, candidate: object, world_size: int)
     hierarchy = getattr(args, "hierarchical_context_parallel_sizes", None)
     if hierarchy and prod(hierarchy) != cp:
         raise ValueError("CP must match the configured hierarchical CP sizes")
-    experts = getattr(args, "num_experts", None)
     if (ep > 1 and not experts) or (experts and experts % ep):
         raise ValueError("EP must divide the number of routed experts")
     if pp > 1 and getattr(args, "use_tp_pp_dp_mapping", False) and expert_dp != dp:

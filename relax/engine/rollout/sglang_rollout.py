@@ -44,7 +44,6 @@ from relax.engine.rollout.eval_overlap import eval_progress, overlaps_eval, wait
 from relax.engine.rollout.partial_genrm import PartialGenRM, PartialGenRMAborted
 from relax.engine.rollout.replica_metrics import ReplicaMetrics
 from relax.engine.rollout.request_permit import GenerationAborted, InferencePermitManager
-from relax.engine.rollout.router_canary import rollout_group_router, rollout_router_canary
 from relax.engine.rollout.transfer_tasks import _await_with_transfers, _cancel_after_error, _settle_after_error
 from relax.utils import tracing
 from relax.utils.async_utils import run
@@ -256,20 +255,15 @@ class GenerateState(metaclass=SingletonMeta):
 
     def submit_generate_tasks(self, samples: list[list[Sample]]) -> None:
         max_aborted_count = self.args.partial_rollout_max_aborted_count
-        canary = rollout_router_canary.get()
         for group in samples:
-            token = rollout_group_router.set(canary.select(group[0].group_index) if canary else None)
-            try:
-                task = asyncio.create_task(
-                    generate_and_rm_group(
-                        self.args,
-                        group,
-                        sampling_params=self.sampling_params.copy(),
-                        evaluation=False,
-                    )
+            task = asyncio.create_task(
+                generate_and_rm_group(
+                    self.args,
+                    group,
+                    sampling_params=self.sampling_params.copy(),
+                    evaluation=False,
                 )
-            finally:
-                rollout_group_router.reset(token)
+            )
             # If any sample in the group has been aborted >= partial_rollout_max_aborted_count,
             # mark this task as protected so it won't be aborted again.
             if max_aborted_count is not None and any(sample.abort_count >= max_aborted_count for sample in group):
@@ -454,7 +448,7 @@ async def _post_generation(
 
     while True:
         try:
-            if gate is not None and not await gate.acquire(state.abort_event):
+            if gate is not None and not await gate.acquire(None if evaluation else state.abort_event):
                 raise GenerationAborted
             try:
                 return await post_generation_request(
@@ -614,9 +608,7 @@ async def _generate(
         raise ValueError("sampling replay does not support Partial GenRM token rewriting")
     prefix = sampling_replay_prefix(sample) if sr_enabled else None
     opd_enabled = opd.is_opd_enabled(args, evaluation=evaluation)
-
-    router = rollout_group_router.get() or f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
-    url = f"{router}/generate"
+    url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}/generate"
 
     assert sample.status == Sample.Status.PENDING or sample.status == Sample.Status.ABORTED, (
         f"Sample status is {sample.status}"

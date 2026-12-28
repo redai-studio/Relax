@@ -10,7 +10,7 @@ from relax.hot_tune import operators
 from relax.hot_tune.rollout.sync import SyncAction
 from relax.hot_tune.state import JobUpdateState, publish_json, read_json, request_file
 
-from . import shares_rollout_gpus, uses_weight_sync
+from . import requires_weight_reload, shares_rollout_gpus, uses_weight_sync
 from .colocate import POOL_TARGET, ColocatePool, UnconfirmedShutdown
 from .parallelism import RolloutParallelism
 from .targets import (
@@ -19,7 +19,6 @@ from .targets import (
     ENGINE_TARGET,
     GDN_TARGET,
     REFILL_TARGET,
-    ROUTER_TARGET,
     SYNC_TARGET,
     TP_TARGET,
     validate_candidate,
@@ -31,8 +30,6 @@ class RolloutUpdateSession:
 
     @classmethod
     def create(cls, manager: Any, directory: Path) -> "RolloutUpdateSession":
-        import ray
-
         from relax.utils.data.processing_utils import load_tokenizer
 
         from . import uses_colocate_pool
@@ -44,31 +41,20 @@ class RolloutUpdateSession:
         if manager.args._hot_tune.mode == "benchmark" and not getattr(manager.args, "_rollout_engine_blocker", None):
             tokenizer = load_tokenizer(manager.args.hf_checkpoint, trust_remote_code=True)
             shadow = tokenizer.encode("What is two plus two? The answer is", add_special_tokens=False)
-        parallelism = RolloutParallelism(manager, shadow)
-        if manager.args._hot_tune.rollout_target == ROUTER_TARGET:
-            from relax.engine.rollout.router_canary import RouterCanary
-            from relax.utils.async_utils import run
-
-            urls = ray.get([engine.get_url.remote() for engine in parallelism.server.engines], timeout=30)
-            parallelism.router_canary = RouterCanary(manager.start_shadow_router(urls), urls)
-            run(parallelism.router_canary.validate(parallelism.router_url))
-        return cls(directory, parallelism)
+        return cls(directory, RolloutParallelism(manager, shadow))
 
     async def generate(self, generate_batch: Callable, rollout_id: int) -> Any:
         from relax.engine.rollout.dispatch import rollout_dispatch_gate
-        from relax.engine.rollout.router_canary import rollout_router_canary
 
         await self.before_generation(rollout_id)
         parallelism = self.parallelism
         dispatch_token = rollout_dispatch_gate.set(parallelism.dispatch)
-        routing_token = rollout_router_canary.set(parallelism.router_canary)
         try:
             if getattr(parallelism, "handoff", None) is not None:
                 return await parallelism.generate_during_handoff(generate_batch, rollout_id)
             else:
                 return await asyncio.to_thread(generate_batch, rollout_id)
         finally:
-            rollout_router_canary.reset(routing_token)
             rollout_dispatch_gate.reset(dispatch_token)
 
     def __init__(self, directory: Path, parallelism: RolloutParallelism | ColocatePool) -> None:
@@ -84,18 +70,12 @@ class RolloutUpdateSession:
         self.sync_interval = getattr(self.args, "_restart_sync_interval", 1)
         self.last_synced_step: int | None = None
         self.reload_ready: asyncio.Event | None = None
-        if (
-            getattr(self.args, "hybrid", False)
-            and getattr(self.args, "offload_rollout", False)
-            and not self.before_generate
-        ):
+        if requires_weight_reload(self.args):
             # The initial weights are resident. Each subsequent batch needs a fresh Actor publication.
             self.reload_ready = asyncio.Event()
             self.reload_ready.set()
         if getattr(self.args, "_resume_rollout_updates", False):
             self.parallelism.revision = self.state.read()["active_revision"]
-            if self.parallelism.router_canary is not None:
-                self.parallelism.router_canary.percent = getattr(self.args, "_restart_router_percent", 0)
         else:
             self.state.initialize()
 
@@ -116,9 +96,7 @@ class RolloutUpdateSession:
                 targets[SYNC_TARGET] = {"update_weights_interval": self.sync_interval}
         if getattr(self.args, "_rollout_engine_blocker", None):
             return targets
-        if self.parallelism.router_canary is not None:
-            targets[ROUTER_TARGET] = {"policy": "power_of_two", "percent": self.parallelism.router_canary.percent}
-        elif operators.enabled(self.args, "rollout"):
+        if operators.enabled(self.args, "rollout"):
             targets.update(catalog(self.directory))
         elif self.parallelism.operator_digest is not None:
             from .sglang_gdn import IMPLEMENTATIONS
@@ -166,7 +144,7 @@ class RolloutUpdateSession:
                 target = request["target"]
                 targets = self.targets()
                 if target not in targets:
-                    if target in (TP_TARGET, ENGINE_TARGET, ROUTER_TARGET, GDN_TARGET):
+                    if target in (TP_TARGET, ENGINE_TARGET, GDN_TARGET):
                         if reason := getattr(self.args, "_rollout_engine_blocker", None):
                             raise ValueError(f"Rollout target {target} is unavailable: {reason}")
                     raise ValueError(f"Rollout target {target} is unavailable for this job")
@@ -196,8 +174,6 @@ class RolloutUpdateSession:
                         raise ValueError(f"{reason}: SGLang scheduler TP ranks")
                     receipt["impact"] = {k: site[k] for k in ("paths", "cache", "recapture", "buffers") if k in site}
                     previous = {"artifact_id": "native"}
-                elif target == ROUTER_TARGET:
-                    previous = {"percent": self.parallelism.router_canary.percent}
                 elif target == REFILL_TARGET:
                     if candidate["over_sampling_batch_size"] < self.args.rollout_batch_size:
                         raise ValueError("Refill size must cover one rollout batch")
@@ -363,18 +339,6 @@ class RolloutUpdateSession:
                 self._finish("applied", receipts=receipts)
             else:
                 self._finish("recovered", receipts=receipts, error=error)
-            return SyncAction.COMPLETE
-        if target == ROUTER_TARGET:
-            canary = self.parallelism.router_canary
-            percent = self.decision["candidate"]["percent"]
-            try:
-                if percent:
-                    await canary.validate(self.parallelism.router_url, timeout=5)
-            except TimeoutError as error:
-                self._finish("refused", error=str(error))
-            else:
-                canary.percent = percent
-                self._finish("applied", policy="power_of_two")
             return SyncAction.COMPLETE
         if target == REFILL_TARGET:
             self.refill = self.decision["candidate"]["over_sampling_batch_size"]

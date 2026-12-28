@@ -42,6 +42,8 @@ def configurable_fields(args: Namespace, role: str, *, sft: bool = False) -> lis
     if role == "actor":
         if sft or supports_layout(args):
             fields.extend(PARALLEL_FIELDS)
+            if not getattr(args, "num_experts", None):
+                fields.remove("expert_tensor_parallel_size")
         fields.extend((*RECOMPUTE, *OVERLAP))
         if (
             getattr(args, "use_precision_aware_optimizer", False)
@@ -116,11 +118,13 @@ def resolve(args: Namespace, role: str, target: str, candidate: dict, previous: 
     if axes:
         if role != "actor" or not supports_layout(args):
             raise ValueError("Actor topology changes are unavailable")
-        current = parallel_layout(Namespace(**(vars(args) | previous)))
+        effective = Namespace(**(vars(args) | previous))
+        current = parallel_layout(effective)
         if not args.num_experts and axes.get("etp", current["etp"]) != current["etp"]:
             raise ValueError("ETP changes require routed experts")
-        requested = {k: v for k, v in current.items() if k != "dp"} | axes
-        resolved = resolve_parallel_layout(args, requested, args.world_size)
+        # A previous TP=1 trial may have temporarily disabled sequence parallelism.
+        effective.sequence_parallel = getattr(args, "sequence_parallel", False)
+        resolved = resolve_parallel_layout(effective, axes, args.world_size)
         layout = parallel_layout(resolved)
         if (
             any(layout[k] != current[k] for k in ("tp", "pp", "ep", "etp"))

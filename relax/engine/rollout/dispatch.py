@@ -27,8 +27,13 @@ class RolloutDispatchGate:
         else:
             self._ready.clear()
 
-    async def acquire(self, aborted: asyncio.Event) -> bool:
-        while not self._ready.is_set() and not aborted.is_set():
+    async def acquire(self, aborted: asyncio.Event | None) -> bool:
+        while not self._ready.is_set():
+            if aborted is None:
+                await self._ready.wait()
+                continue
+            if aborted.is_set():
+                return False
             waits = [asyncio.create_task(event.wait()) for event in (self._ready, aborted)]
             try:
                 await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
@@ -36,7 +41,7 @@ class RolloutDispatchGate:
                 for task in waits:
                     task.cancel()
                 await asyncio.gather(*waits, return_exceptions=True)
-        if aborted.is_set():
+        if aborted is not None and aborted.is_set():
             return False
         self._in_flight += 1
         self._idle.clear()

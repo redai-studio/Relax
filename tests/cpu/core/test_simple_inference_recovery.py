@@ -377,6 +377,25 @@ def test_role_reconfigure_restarts_actor_with_pp_and_restores_previous_settings(
     assert request("actor", "status", rollback)["phase"] == "rolled_back"
 
 
+def test_dense_actor_reconfigure_tracks_tp_when_repartitioning_pipeline():
+    config = _maintenance_config("hybrid")
+    config.expert_tensor_parallel_size = None
+    config.dist_ckpt_optim_fully_reshardable = True
+    state = _source()["InferenceRecoveryState"](False)
+    state.enable_maintenance(["actor"], actor_config=config)
+    state.rollout_ready(10)
+    request = state.lifecycle_request
+    body = dict(
+        target="role.reconfigure",
+        candidate={"tensor_model_parallel_size": 1, "pipeline_model_parallel_size": 8},
+        expected_revision=0,
+    )
+    plan = request("actor", "plan", body)
+    layout = request("actor", "status", plan)["plan"]["layout"]
+    assert layout["tp"] == layout["etp"] == layout["dp"] == 1
+    assert "expert_tensor_parallel_size" not in request("actor", "snapshot", {})["reconfigure_fields"]
+
+
 def test_actor_offload_rejects_incompatible_checkpoint_before_stopping():
     config = _maintenance_config("hybrid")
     config.optimizer = "adam"
