@@ -1,6 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-import inspect
 from argparse import Namespace
 from unittest.mock import patch
 
@@ -16,11 +15,6 @@ def test_lpt_balances_by_length_and_breaks_ties_by_offset():
 
 @pytest.fixture
 def sampler_module():
-    import transfer_queue
-
-    base = getattr(transfer_queue, "SeqlenBalancedSampler", None)
-    if base is None or "partition_fn" not in inspect.signature(base.sample).parameters:
-        pytest.skip("Requires the image-built TransferQueue partition_fn callback")
     from transfer_queue.sampler import seqlen_balanced_sampler
 
     return seqlen_balanced_sampler

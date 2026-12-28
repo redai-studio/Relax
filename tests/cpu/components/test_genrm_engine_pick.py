@@ -24,16 +24,8 @@ from types import SimpleNamespace
 
 import pytest
 
+import relax.components.genrm as genrm_module
 
-try:
-    import relax.components.genrm as genrm_module
-
-    HAS_DEPS = True
-except ImportError:
-    HAS_DEPS = False
-
-
-pytestmark = pytest.mark.skipif(not HAS_DEPS, reason="requires ray[serve] + relax deps")
 
 COOLDOWN_S = 5.0
 

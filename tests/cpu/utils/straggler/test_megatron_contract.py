@@ -22,12 +22,9 @@ from relax.utils.straggler import megatron_adapter as adapter
 from relax.utils.straggler.core.stats import DP_REDUCTION_PHASE
 
 
-try:
-    _SPEC = importlib.util.find_spec("megatron.core")
-except ModuleNotFoundError:
-    _SPEC = None
+_SPEC = importlib.util.find_spec("megatron.core")
 if _SPEC is None or not _SPEC.submodule_search_locations:
-    pytest.skip("Megatron is not installed", allow_module_level=True)
+    raise ImportError("Megatron is not installed")
 _ROOT = Path(next(iter(_SPEC.submodule_search_locations)))
 
 _TIMED = frozenset(adapter.MEGATRON_TIMER_SEGMENTS) | adapter.IGNORED_TIMER_NAMES

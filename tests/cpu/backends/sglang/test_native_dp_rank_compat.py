@@ -2,19 +2,12 @@
 
 """Native generate requests must honor the DP rank sent by older routers."""
 
-import importlib
-import importlib.util
 import json
 import warnings
 
 import pytest
 from pydantic import TypeAdapter
-
-
-if importlib.util.find_spec("sglang") is None:
-    pytest.skip("Requires the SGLang package installed in the training image", allow_module_level=True)
-
-GenerateReqInput = importlib.import_module("sglang.srt.managers.io_struct").GenerateReqInput
+from sglang.srt.managers.io_struct import GenerateReqInput
 
 
 @pytest.mark.parametrize("transport", ["python", "json"])

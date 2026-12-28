@@ -14,17 +14,10 @@ import httpx
 import pytest
 
 from relax.engine.filters.dynamic_sampling_filters import check_reward_nonzero_std
+from relax.engine.rollout import sglang_rollout
 from relax.utils import genrm_client, genrm_metrics
 from relax.utils.genrm_client import GenRMClient
 from relax.utils.types import Sample
-
-
-try:
-    from relax.engine.rollout import sglang_rollout
-except ModuleNotFoundError as exc:
-    if exc.name.split(".")[0] not in {"ray", "sglang", "sglang_router", "pybase64"}:
-        raise
-    pytest.skip(f"Missing inference dependency: {exc.name}", allow_module_level=True)
 
 
 Group = list[Sample]

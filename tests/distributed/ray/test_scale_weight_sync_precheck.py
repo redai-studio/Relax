@@ -11,15 +11,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-
-try:
-    from relax.backends.sglang.sglang_engine import SGLangEngine
-    from relax.utils.scale_utils import _scale_weight_sync_precheck_fingerprints_match
-
-    HAS_DEPS = True
-except ImportError:
-    HAS_DEPS = False
-
+from relax.backends.sglang.sglang_engine import SGLangEngine
+from relax.utils.scale_utils import _scale_weight_sync_precheck_fingerprints_match
 from tests.cpu.distributed.ray.conftest import (
     AwaitableValue,
     create_test_manager,
@@ -28,9 +21,6 @@ from tests.cpu.distributed.ray.conftest import (
     make_rollout_server,
 )
 from tests.cpu.distributed.ray.conftest import patch_async_helpers as patch_async_helpers
-
-
-pytestmark = pytest.mark.skipif(not HAS_DEPS, reason="Missing ray/sglang dependencies")
 
 
 def _fingerprint(*, ib_disable="1", ifname="eth0", hca=None, gid=None):

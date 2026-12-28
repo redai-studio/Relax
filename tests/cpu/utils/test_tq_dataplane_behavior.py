@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import faulthandler
-import importlib.util
 import os
 import sys
 import tempfile
@@ -14,7 +13,14 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, TextIO
 
 import pytest
+import ray
 import torch
+import transfer_queue as tq
+from omegaconf import OmegaConf
+from ray._raylet import PlacementGroupID
+from ray.util.placement_group import PlacementGroup
+from tensordict import TensorDict
+from transfer_queue import GRPOGroupNSampler
 
 from relax.utils.tq.correctness import diff_digests, leaf_digests, payload_rows
 
@@ -23,17 +29,6 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 
-def _has_real_submodule(dotted: str) -> bool:
-    try:
-        return importlib.util.find_spec(dotted) is not None
-    except (ImportError, ValueError, TypeError):
-        return False
-
-
-pytestmark = pytest.mark.skipif(
-    not (_has_real_submodule("transfer_queue.storage") and importlib.util.find_spec("ray")),
-    reason="requires real TransferQueue, Ray, and a startable local CPU cluster",
-)
 _TQ_ACTOR = "TransferQueueController"
 _TQ_NS = "transfer_queue"
 _PG_REAP_TIMEOUT_SECONDS = 15.0
@@ -44,8 +39,6 @@ _STACK_DUMP_NAME = "hung_thread_stacks.log"
 
 
 def _wait_controller_gone(timeout: float = 20.0) -> bool:
-    import ray
-
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
@@ -57,8 +50,6 @@ def _wait_controller_gone(timeout: float = 20.0) -> bool:
 
 
 def _force_kill_controller() -> None:
-    import ray
-
     try:
         ray.kill(ray.get_actor(_TQ_ACTOR, namespace=_TQ_NS))
     except ValueError:
@@ -66,8 +57,6 @@ def _force_kill_controller() -> None:
 
 
 def _placement_group_states() -> dict[str, str]:
-    import ray
-
     return {pg_id: str(info.get("state")) for pg_id, info in ray.util.placement_group_table().items()}
 
 
@@ -82,10 +71,6 @@ def _reap_placement_groups(pg_ids: set[str]) -> None:
     SimpleStorage's normal ``tq.close()`` path does not remove these groups.
     Reclaim them before reinitializing TQ to avoid exhausting cluster CPUs.
     """
-    import ray
-    from ray._raylet import PlacementGroupID
-    from ray.util.placement_group import PlacementGroup
-
     for pg_id in sorted(pg_ids):
         ray.util.remove_placement_group(PlacementGroup(PlacementGroupID.from_hex(pg_id)))
 
@@ -135,8 +120,6 @@ def _real_ray_wait_deadline(request: pytest.FixtureRequest) -> Iterator[None]:
 
 
 def _payload(samples: int, fields: list[str], columns: int, seed: int = 0) -> Any:
-    from tensordict import TensorDict
-
     generator = torch.Generator().manual_seed(seed)
     return TensorDict(
         {field: torch.randn(samples, columns, generator=generator) for field in fields},
@@ -173,8 +156,6 @@ def _get(client: Any, partition: str, fields: list[str], size: int) -> Any:
 
 @pytest.fixture(scope="module")
 def _ray_cluster(request: pytest.FixtureRequest) -> Iterator[None]:
-    import ray
-
     if ray.is_initialized():
         pytest.fail("TransferQueue tests must not reuse or shut down another test's Ray runtime")
     # Module setup/teardown run outside the per-test watchdog. Arm separate
@@ -199,10 +180,6 @@ def _ray_cluster(request: pytest.FixtureRequest) -> Iterator[None]:
 
 @pytest.fixture
 def tq_factory(_ray_cluster):
-    import transfer_queue as tq
-    from omegaconf import OmegaConf
-    from transfer_queue import GRPOGroupNSampler
-
     leaked: set[str] = set()
 
     def reinit(capacity: int | None = 1024, storage_units: int = 1):
@@ -340,9 +317,6 @@ def test_clear_partition_and_reinit_are_isolated(tq_factory) -> None:
 def test_advantages_advances_after_actor_retires_final_batch(tq_factory, streaming: bool) -> None:
     """Real final-output publication may retire a partition before its put
     returns."""
-    import ray
-    from tensordict import TensorDict
-
     client = tq_factory()
     batch = TensorDict(
         {
@@ -463,7 +437,6 @@ def test_replay_parallel_transport_roundtrip_and_private_partition_cleanup(tq_fa
     from uuid import uuid4
 
     import numpy as np
-    import ray
     from transfer_queue.storage.managers.simple_storage_manager import AsyncSimpleStorageManager
 
     from relax.distributed.replay_manager.config import ReplayConfig

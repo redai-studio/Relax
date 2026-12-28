@@ -9,16 +9,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import transfer_queue
 
 from tests.cpu.core.controller_test_utils import load_controller_with_stubbed_dependencies
 
-
-if not hasattr(transfer_queue, "StreamingTokenBudgetSampler"):
-    pytest.skip(
-        "controller cleanup tests require a TransferQueue build with StreamingTokenBudgetSampler",
-        allow_module_level=True,
-    )
 
 controller = load_controller_with_stubbed_dependencies("_test_controller_s3_model_cleanup_controller")
 ROLES = controller.ROLES

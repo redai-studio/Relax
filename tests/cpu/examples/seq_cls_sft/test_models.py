@@ -2,15 +2,9 @@
 
 import pytest
 import torch
-
-
-try:
-    import sglang.srt.models.qwen3_5  # noqa: F401
-    from sglang.srt.layers.pooler import EmbeddingPoolerOutput, score_and_pool  # noqa: F401
-    from sglang.srt.managers.multimodal_processor import PROCESSOR_MAPPING, import_processors
-    from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
-except Exception as exc:
-    pytest.skip(f"requires a Qwen3.5-compatible SGLang >= 0.5.12 image: {exc}", allow_module_level=True)
+from sglang.srt.layers.pooler import EmbeddingPoolerOutput
+from sglang.srt.managers.multimodal_processor import PROCESSOR_MAPPING, import_processors
+from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 
 from examples.seq_cls_sft.models.sglang.model import (
     EntryClass,
