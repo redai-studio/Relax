@@ -13,6 +13,9 @@ from relax.utils.training.flops_counter import FlopsCounter
 from relax.utils.training.kimi_k3_flops import _dsa_forward_flops, _vision_flops
 
 
+K31_SFT_FREEZE = ["^vision_tower[.]", "[.]self_attn[.]indexer[.]"]
+
+
 def k3_config():
     # moonshotai/Kimi-K3 revision f831ab66814297da540d832a5235f8e904f29d06.
     return SimpleNamespace(
@@ -281,6 +284,8 @@ def test_k3_metric_pipeline_reports_per_gpu_rates_and_separate_forward_work(monk
     [
         dict(lora_rank=8),
         dict(freeze_params_name_list=["linear_fc1"]),
+        dict(freeze_params_name_list=K31_SFT_FREEZE),
+        dict(train_backend="fsdp_turbo", freeze_params_name_list=[*K31_SFT_FREEZE, "lm_head"]),
         dict(only_train_params_name_list=["linear_fc2"]),
     ],
 )
@@ -311,13 +316,22 @@ def test_legacy_models_keep_train_and_forward_metric_values(monkeypatch):
     assert logs["perf/log_probs_tflops"] == pytest.approx(train / 3 / 128)
 
 
-def test_k31_reports_train_and_inference_mfu_with_frozen_indexer(monkeypatch):
+@pytest.mark.parametrize(
+    "opts,freeze_projector",
+    [
+        (dict(freeze_vision_model=True, freeze_vision_projection=True), True),
+        (dict(train_backend="fsdp_turbo", freeze_params_name_list=K31_SFT_FREEZE), False),
+    ],
+)
+def test_k31_reports_train_and_inference_mfu_with_frozen_indexer(monkeypatch, opts, freeze_projector):
     config = k31_config()
-    opts = dict(freeze_vision_model=True, freeze_vision_projection=True)
     logs = _logged_metrics(monkeypatch, FlopsCounter(config), **opts)
-    train = flops(config, [8192], image_grid_thw=[(3, 4, 6)], **opts)
+    train = flops(
+        config, [8192], image_grid_thw=[(3, 4, 6)], freeze_vision_model=True, freeze_vision_projection=freeze_projector
+    )
     forward = flops(config, [8192], image_grid_thw=[(3, 4, 6)], forward_only=True)
-    assert logs["perf/actor_train_tflops"] == pytest.approx(train / 1e12 / 128 / 2)
+    # The projector's gradient cost on this small grid is below the default relative tolerance.
+    assert logs["perf/actor_train_tflops"] == pytest.approx(train / 1e12 / 128 / 2, rel=1e-12)
     assert logs["perf/mfu/actor_train"] == pytest.approx(train / 1e12 / 128 / 2 / 2250)
     assert logs["perf/mfu/actor_infer"] == pytest.approx(forward / 1e12 / 128 / 2250)
     assert logs["perf/mfu/ref_infer"] == logs["perf/mfu/actor_infer"]

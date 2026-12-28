@@ -620,6 +620,16 @@ class FlopsCounter:
         func = _ESTIMATE_FUNC.get(model_type, _estimate_fallback_flops)
         forward_only = kwargs.pop("forward_only", False)
         if func is estimate_kimi_k3_flops:
+            # K3.1 FSDP-Turbo SFT freezes the tower and keeps mm_projector trainable.
+            # The estimator already counts the frozen DSA indexer as forward-only.
+            if (
+                model_type == "kimi_k31"
+                and kwargs.get("train_backend") == "fsdp_turbo"
+                and set(kwargs.get("freeze_params_name_list") or ())
+                == {"^vision_tower[.]", "[.]self_attn[.]indexer[.]"}
+            ):
+                kwargs["freeze_vision_model"] = True
+                kwargs.pop("freeze_params_name_list")
             if (
                 kwargs.get("lora_rank", 0) > 0
                 or kwargs.get("freeze_params_name_list")
