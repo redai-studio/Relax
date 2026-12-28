@@ -58,6 +58,12 @@ Apply these checks to every review and to all suggested fixes:
 
 Load [development checks](references/development-checklist.md) first to establish necessity and user contracts, then the separate, unchanged [SOLID checklist](references/solid-checklist.md) for architecture prompts. A proposed refactor needs a concrete benefit and a minimal safe change; use an incremental plan when needed.
 
+### Cognitive Load
+
+Trace one affected task as an experienced engineer new to Relax. Can they tell where to change the behavior, who owns the state, and which assumptions must hold? Look for inconsistent names, layers that obscure decisions, or ordering rules that callers must piece together across files.
+
+For each concern, show what a maintainer could reasonably miss and suggest the smallest simplification that preserves the contract. For example, if `step` means a rollout in one module and an optimizer update in another, show where a caller could use the wrong counter and suggest naming the units at that boundary. Keep indirection that isolates a real backend difference.
+
 ### Framework Architecture
 
 For framework architecture, cross-layer changes, or responsibility refactoring, fully read the current workspace's `.codex/agents/arch-expert.md` and apply that expert's guidance. Verify the file was actually read; its presence or a table entry does not establish loading. Follow any loading verification required by `AGENTS.md`.
