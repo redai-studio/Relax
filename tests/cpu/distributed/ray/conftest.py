@@ -85,6 +85,7 @@ def make_mock_engine(
     engine.continue_generation.remote.return_value = AwaitableValue(None)
     engine.flush_cache.remote.return_value = AwaitableValue(None)
     engine.is_evicted.remote.return_value = AwaitableValue(evicted)
+    engine.eviction_age.options.return_value.remote.return_value = AwaitableValue(0.0 if evicted else None)
     engine.set_weight_updating.remote.return_value = AwaitableValue(None)
     engine.get_pid_and_node_id.remote.return_value = AwaitableValue({"pid": 123, "node_id": "node1"})
     engine.init_weights_send_group_for_remote_instance.remote.return_value = AwaitableValue({"success": True})

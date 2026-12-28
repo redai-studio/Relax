@@ -245,6 +245,8 @@ curl -X POST http://<rollout-host>/rollout/scale_out_cancel \
 
 In synchronous colocate, baseline engines share the Actor's GPUs and receive weights over CUDA IPC. Each new engine uses its own placement group and receives a FULL update from the Actor over NCCL. The Router admits the engine after the load acknowledgment and registration are confirmed.
 
+The platform must forward `SIGTERM` to the dynamic engine’s Ray actor. `RELAX_COLOCATE_EVICTION_GRACE_SECS` sets the exit budget from signal receipt and defaults to 30 seconds. The manager excludes the engine from the next FULL update. An update already in progress must finish loading and receive acknowledgments before the old group disconnects. After Router removal, the manager uses the remaining budget to drain requests and reserves time for process shutdown. If the current FULL update and group teardown exceed the platform window, the platform may still terminate the engine forcibly. Ordinary manual scale-in and NCCL timeouts keep their respective settings.
+
 For example, the following launch options keep the baseline at TP8. Each added replica requests a separate four-GPU placement group and starts SGLang at TP4. The job applies the same configuration to every added replica. Omitted settings inherit the baseline values. Set TP through `num_gpus_per_engine` and keep the model and weight format common to both pools.
 
 ```bash

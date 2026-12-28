@@ -244,6 +244,8 @@ curl -X POST http://<rollout-host>/rollout/scale_out_cancel \
 
 在同步 colocate 中，基线引擎与 Actor 共享 GPU，经 CUDA IPC 接收权重。每个新增引擎使用独立 placement group，在 Actor 的正常更新中经 NCCL 接收全量权重。加载和注册均确认后，Router 才为该引擎分发请求。
 
+平台需将 `SIGTERM` 转发给动态引擎的 Ray Actor。`RELAX_COLOCATE_EVICTION_GRACE_SECS` 设置从收到信号起算的退出预算，默认 30 秒。收到通知的引擎会被排除在下一轮 FULL 之外。已经开始的 FULL 需先确认权重加载完成，再断开旧通信组。Router 摘流后，系统在剩余预算内等待请求排空，并为关停进程预留时间。如果当前 FULL 和断组用时超过平台窗口，引擎仍可能被强制终止。普通手动缩容和 NCCL 超时仍由各自的配置控制。
+
 以下启动参数让基线引擎使用 TP8，每个新增副本独立申请 4 卡 placement group，以 TP4 启动 SGLang。整个作业的新增副本共用这份配置，省略的参数沿用基线设置。通过 `num_gpus_per_engine` 指定 TP，两个池使用相同的模型和权重格式。
 
 ```bash

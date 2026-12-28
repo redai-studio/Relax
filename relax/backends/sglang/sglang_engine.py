@@ -916,13 +916,19 @@ class SGLangEngine(RayActor):
         self._original_sigterm_handler = signal.getsignal(signal.SIGTERM)
 
         def _handle_sigterm(_signum, _frame):
-            self._evicted.set()
+            if not self._evicted.is_set():
+                self._evicted_at = time.monotonic()
+                self._evicted.set()
 
         signal.signal(signal.SIGTERM, _handle_sigterm)
 
     def is_evicted(self) -> bool:
         """Check whether this engine has received a SIGTERM eviction signal."""
         return self._evicted.is_set()
+
+    def eviction_age(self) -> float | None:
+        """Report elapsed time without comparing clocks across Ray nodes."""
+        return time.monotonic() - self._evicted_at if self.is_evicted() else None
 
     def _configure_admin_auth(self, server_args: dict[str, Any], *, external: bool) -> None:
         """Keep management credentials separate from ordinary metadata

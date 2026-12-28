@@ -21,10 +21,11 @@ from relax.distributed.ray.rollout_scale_types import ScaleInRequest, ScaleInSta
 
 
 @pytest.fixture
-def pool(monkeypatch):
+def pool(monkeypatch, patch_ray_get):
     from relax.distributed.ray import rollout
 
     monkeypatch.setattr(rollout.sglang_router, "__version__", "0.3.0")
+    monkeypatch.setattr(rollout.ray, "wait", lambda refs, **kwargs: (refs, []))
     args = make_mock_args(colocate=True, fully_async=False, scale_in_drain_timeout=0, scale_weight_sync_precheck=False)
     baseline = make_engine_group(args=args)
     server = make_rollout_server(engine_groups=[baseline])
@@ -1072,6 +1073,40 @@ async def test_scale_in_waits_for_actor_admission_within_request_budget(pool, mo
     if train_duration > 600:
         assert manager._colocate.retiring == "old-group"
         assert "Timed out disconnecting" in request.error_message
+
+
+def test_colocate_sigterm_between_polls_fences_next_full_and_uses_remaining_drain_time(pool, monkeypatch):
+    from relax.distributed.ray import rollout
+
+    manager, server, baseline = pool
+    manager.args.scale_in_drain_timeout = 30
+    group = make_engine_group(args=manager.args, is_scaled_out=True, rank_offset=1)
+    group.pg = (object(), [0, 1], [4, 5])
+    server.engine_groups.append(group)
+    engine = group.engines[0]
+    engine.shutdown.options.return_value.remote.return_value = AwaitableValue(None)
+    remove_pg = Mock()
+    monkeypatch.setattr(rollout.ray.util, "remove_placement_group", remove_pg)
+    source = object()
+    previous, _ = manager.acquire_colocate_full(source)
+    manager.release_colocate_full()
+
+    # No background poll has run since SIGTERM. The sender can retire the
+    # old group during admission but must not start another broadcast.
+    engine.eviction_age.options.return_value.remote.return_value = AwaitableValue(17.0)
+    with monkeypatch.context() as patch:
+        patch.setattr(rollout.ray, "wait", lambda refs, **kwargs: ([], refs))
+        assert manager.acquire_colocate_full(source) == (None, None)
+    assert manager.acquire_colocate_full(source) == (None, previous["group_name"])
+    remove_pg.assert_not_called()
+    manager.acknowledge_colocate_group_removed(previous["group_name"])
+    manager._check_and_handle_evictions()
+
+    assert 0 < engine.flush_cache.remote.call_args.kwargs["timeout_s"] < 13
+    engine.unregister_from_router.remote.assert_called_once()
+    engine.shutdown.options.return_value.remote.assert_called_once()
+    remove_pg.assert_called_once_with(group.pg[0])
+    assert server.engine_groups == [baseline]
 
 
 def test_colocate_full_retires_dead_receiver_before_next_update(pool, monkeypatch):

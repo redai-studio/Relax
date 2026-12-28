@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 from contextlib import nullcontext
+from threading import Event, Lock
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -144,6 +145,9 @@ def test_mixed_full_failure_is_reported_only_before_release(monkeypatch, failing
     monkeypatch.setattr(actor_module.random, "choice", lambda engines: engines[-1])
     actor.rollout_manager.publish_colocate_full = Mock()
     actor.rollout_manager.publish_colocate_full.remote.return_value = None
+    actor.rollout_manager.wait_for_colocate_retirement = Mock()
+    actor.rollout_manager.wait_for_colocate_retirement.remote.return_value = False
+    monkeypatch.setattr(actor_module, "device_module", SimpleNamespace(current_device=lambda: 0))
     actor.rollout_manager.release_colocate_full = Mock()
     actor._advance_keep_old_actor_queue = Mock()
     operation = (
@@ -174,6 +178,7 @@ def test_mixed_full_failure_is_reported_only_before_release(monkeypatch, failing
 @pytest.mark.parametrize("success", [True, False])
 def test_colocate_retirement_requires_ack_only_from_intact_replicas(monkeypatch, success):
     actor = object.__new__(actor_module.MegatronTrainRayActor)
+    actor._colocate_disconnect_lock = Lock()
     updater = actor.weight_updater = object.__new__(actor_module.UpdateWeightFromTensor)
     updater.args = SimpleNamespace()
     updater._model_update_groups = object()
@@ -190,7 +195,17 @@ def test_colocate_retirement_requires_ack_only_from_intact_replicas(monkeypatch,
     monkeypatch.setattr(actor_module.time, "sleep", Mock())
 
     if success:
-        actor.disconnect_colocate_weight_group("retired")
+        # The sender must service retirement without a subsequent training RPC.
+        acknowledged = Event()
+        device = SimpleNamespace(current_device=lambda: 3, set_device=Mock())
+        monkeypatch.setattr(actor_module, "device_module", device)
+        updater.weight_version = 1
+        actor.rollout_manager.publish_colocate_full.remote.return_value = None
+        actor.rollout_manager.wait_for_colocate_retirement.remote.return_value = True
+        actor.rollout_manager.acknowledge_colocate_group_removed.remote.side_effect = lambda name: acknowledged.set()
+        actor._publish_colocate_full([broken, healthy], "retired")
+        assert acknowledged.wait(timeout=5)
+        device.set_device.assert_called_once_with(3)
         actor.rollout_manager.acknowledge_colocate_group_removed.remote.assert_called_once_with("retired")
         actor.rollout_manager.fail_colocate_full.remote.assert_not_called()
     else:

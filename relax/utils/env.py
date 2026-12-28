@@ -538,6 +538,8 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_WEIGHT_SYNC_MAX_INIT_ATTEMPTS = EnvProperty("RELAX_WEIGHT_SYNC_MAX_INIT_ATTEMPTS", int, 4)
     # NCCL group initialization and broadcasts for independent colocate engines.
     RELAX_COLOCATE_NCCL_TIMEOUT_SECS = _PositiveFloatEnvProperty("RELAX_COLOCATE_NCCL_TIMEOUT_SECS", float, 30.0)
+    # Platform grace from SIGTERM, independent of manual scale-in and NCCL timeouts.
+    RELAX_COLOCATE_EVICTION_GRACE_SECS = _PositiveFloatEnvProperty("RELAX_COLOCATE_EVICTION_GRACE_SECS", float, 30.0)
     # Independent rendezvous window for the precheck subprocesses; must not
     # overlap the real direct-sync window above.
     RELAX_SCALE_WEIGHT_SYNC_PRECHECK_PORT_BASE = EnvProperty("RELAX_SCALE_WEIGHT_SYNC_PRECHECK_PORT_BASE", int, 18000)

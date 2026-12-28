@@ -10,7 +10,7 @@ from argparse import Namespace
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from functools import partial
-from threading import Event
+from threading import Event, Lock, Thread
 from typing import Any
 
 import ray
@@ -417,6 +417,7 @@ class MegatronTrainRayActor(TrainRayActor):
             and ray.get(rollout_manager.supports_colocate_scale_out.remote())
         )
         self._colocate_group_name: str | None = None
+        self._colocate_disconnect_lock = Lock()
         config = ray.get(rollout_manager.get_lora_training_config.remote())
         self._managed_lora_publication = config is not None
         if config is not None:
@@ -3147,6 +3148,11 @@ class MegatronTrainRayActor(TrainRayActor):
                 destroy_process_groups()
 
     def disconnect_colocate_weight_group(self, name: str) -> None:
+        # Admission must wait for receiver ACKs, even after local destroy.
+        with self._colocate_disconnect_lock:
+            self._disconnect_colocate_group(name)
+
+    def _disconnect_colocate_group(self, name: str) -> None:
         try:
             failed = ray.get(self.rollout_manager.fence_failed_colocate_receivers.remote(name))
             self.weight_updater.disconnect_distributed_group(name, failed_receiver_ids=failed)
@@ -3155,6 +3161,15 @@ class MegatronTrainRayActor(TrainRayActor):
             raise
         ray.get(self.rollout_manager.acknowledge_colocate_group_removed.remote(name))
 
+    def _wait_for_colocate_retirement(self, name: str, device: int) -> None:
+        # The normal retirement RPC may be queued behind a long train().
+        try:
+            if ray.get(self.rollout_manager.wait_for_colocate_retirement.remote(name)):
+                device_module.set_device(device)
+                self.disconnect_colocate_weight_group(name)
+        except Exception:
+            logger.exception("[Colocate FULL] Failed to retire %s while training", name)
+
     def _report_failed_colocate_full(self, name: str) -> None:
         try:
             ray.get(self.rollout_manager.fail_colocate_full.remote(name), timeout=5)
@@ -3162,7 +3177,8 @@ class MegatronTrainRayActor(TrainRayActor):
             logger.exception("[Colocate FULL] Could not report failure of %s", name)
 
     def abort_colocate_weight_group(self, name: str) -> None:
-        self.weight_updater.abort_colocate_group(name)
+        with self._colocate_disconnect_lock:
+            self.weight_updater.abort_colocate_group(name)
 
     def _acquire_colocate_full(self) -> dict:
         source = ray.get_runtime_context().current_actor
@@ -3183,7 +3199,7 @@ class MegatronTrainRayActor(TrainRayActor):
             else:
                 time.sleep(0.2)
 
-    def _publish_colocate_full(self, engines: list) -> None:
+    def _publish_colocate_full(self, engines: list, new_group: str | None) -> None:
         retired = ray.get(
             self.rollout_manager.publish_colocate_full.remote(
                 self.weight_updater.weight_version, [engine._actor_id.hex() for engine in engines]
@@ -3191,6 +3207,12 @@ class MegatronTrainRayActor(TrainRayActor):
         )
         if retired is not None:
             self.disconnect_colocate_weight_group(retired)
+        elif new_group is not None:
+            Thread(
+                target=self._wait_for_colocate_retirement,
+                args=(new_group, device_module.current_device()),
+                daemon=True,
+            ).start()
         ray.get(self.rollout_manager.release_colocate_full.remote())
 
     @timer
@@ -3376,7 +3398,8 @@ class MegatronTrainRayActor(TrainRayActor):
 
             if elastic_full:
                 run_on_training_rank_zero(
-                    lambda: self._publish_colocate_full(rollout_engines), phase="Colocate FULL publication"
+                    lambda: self._publish_colocate_full(rollout_engines, group_name if group_changed else None),
+                    phase="Colocate FULL publication",
                 )
                 # Release succeeded. Later failures must not invalidate this FULL.
                 snapshot["group_name"] = None

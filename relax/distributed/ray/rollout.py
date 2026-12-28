@@ -401,6 +401,7 @@ class EngineGroup:
     skip_router_registration: bool = False  # Skip router registration until weight sync completes
     lifecycle_status: EngineGroupLifecycle = EngineGroupLifecycle.ACTIVE
     eviction_requested: bool = False
+    eviction_deadline: float | None = None
     require_router_registration: bool = False  # Verify managed PD registration before publication
     engine_init_records: dict[int, _EngineInitRecord] = dataclasses.field(default_factory=dict)
     router_dp_aware: bool = False  # Per-model Router mode, including group-only YAML overrides.
@@ -1210,7 +1211,9 @@ class RolloutManager(ReloadableMixin):
         # Eviction monitoring: periodically check if any engine received SIGTERM
         self._eviction_monitor_stop = threading.Event()
         self._eviction_monitor_thread = None
-        self._eviction_check_interval = getattr(args, "eviction_check_interval", 10.0)
+        self._eviction_check_interval = getattr(
+            args, "eviction_check_interval", 1.0 if is_sync_colocate(args) else 10.0
+        )
         if not self.args.debug_train_only:
             self._start_eviction_monitor()
 
@@ -1744,12 +1747,28 @@ class RolloutManager(ReloadableMixin):
     def acquire_colocate_full(
         self, source: Any, probe_result: tuple[int, bool, bool, tuple[ray.ObjectRef, ...]] | None = None
     ) -> tuple[dict | None, str | None]:
+        # Fence signals received between polls before admitting the next FULL.
+        ready = True
+        if self._colocate.remote_group or self._colocate.candidates:
+            ready = self._check_and_handle_evictions(fence_only=True)
         with self._engine_lifecycle_lock:
             # A receiver can die after the last eviction poll, without ever reporting SIGTERM.
             self._fence_dead_colocate_receivers(self.server)
             return self._colocate.acquire_full(
-                source, probe_result, self.server, self.get_rollout_engines_and_lock, self.rollout_engine_lock
+                source, probe_result, self.server, self.get_rollout_engines_and_lock, self.rollout_engine_lock, ready
             )
+
+    @ray.method(concurrency_group="scale_in")
+    async def wait_for_colocate_retirement(self, group_name: str) -> bool:
+        """Notify the sender once removal owns the group outside a FULL."""
+        while True:
+            with self._engine_lifecycle_lock:
+                current = self._colocate.remote_group
+                if self._colocate.disposing or self._colocate.failure or not current or current[0] != group_name:
+                    return False
+                if self._colocate.retiring == group_name:
+                    return True
+            await asyncio.sleep(0.2)
 
     @ray.method(concurrency_group="scale_in")
     def fence_failed_colocate_receivers(self, group_name: str) -> set[str]:
@@ -5209,11 +5228,6 @@ class RolloutManager(ReloadableMixin):
         """Remove all engines from the router, then wait once for the drain
         period.
 
-        Previous implementation waited ``timeout`` seconds per engine (serial),
-        causing total drain time of ``N * timeout``. Now we remove all engines
-        from routing concurrently and then do a single ``asyncio.sleep(timeout)``
-        so total drain time is always just ``timeout`` regardless of engine count.
-
         Returns the engine infos confirmed absent from the router and the IDs
         of engines that must remain alive.
         """
@@ -5246,6 +5260,8 @@ class RolloutManager(ReloadableMixin):
                     return
 
             router_removal_timeout = max(5.0, min(timeout, 30.0))
+            if group.eviction_deadline is not None:
+                router_removal_timeout = max(1.0, self._colocate.eviction_budget(group, 5.0))
             removed = await asyncio.wait_for(
                 engine.unregister_from_router.remote(
                     wait_for_removal=True,
@@ -5294,7 +5310,10 @@ class RolloutManager(ReloadableMixin):
                 f"[ScaleIn] Draining {len(unregistered_engine_infos)} engines "
                 f"for {drain_time}s (force={force}): {engine_ids}"
             )
-            await asyncio.sleep(drain_time)
+            if is_sync_colocate(self.args):
+                await self._colocate.drain_after_removal(unregistered_engine_infos, drain_time)
+            else:
+                await asyncio.sleep(drain_time)
 
         return unregistered_engine_infos, failed_engine_ids
 
@@ -5523,14 +5542,17 @@ class RolloutManager(ReloadableMixin):
             except Exception:
                 logger.exception("[Eviction] Unhandled error in eviction monitor loop")
 
-    def _check_and_handle_evictions(self):
+    def _check_and_handle_evictions(self, *, fence_only: bool = False) -> bool:
         """Collect eviction requests and confirmed receiver deaths."""
+        colocate = is_sync_colocate(self.args)
+        started = time.monotonic()
+        complete = True
         pending = []
         evicted_engine_infos = []
         handled = set()
         with self._engine_lifecycle_lock:
             for server_name, srv in self.servers.items():
-                if is_sync_colocate(self.args):
+                if colocate:
                     self._fence_dead_colocate_receivers(srv)
                 candidates = self._colocate.pending_groups(server_name)
                 for group in [*srv.engine_groups, *candidates]:
@@ -5558,32 +5580,42 @@ class RolloutManager(ReloadableMixin):
                         try:
                             pending.append(
                                 (
-                                    engine.is_evicted.remote(),
+                                    engine.eviction_age.options(concurrency_group="colocate_shutdown").remote()
+                                    if colocate
+                                    else engine.is_evicted.remote(),
                                     server_name,
                                     group,
                                     node0_idx,
                                 )
                             )
                         except Exception as e:
+                            complete = False
                             logger.debug("[Eviction] Failed to submit graceful probe: %s", e)
 
         refs = [item[0] for item in pending]
-        ready_set = set(ray.wait(refs, num_returns=len(refs), timeout=5)[0]) if refs else set()
+        ready_set = set(ray.wait(refs, num_returns=len(refs), timeout=1 if colocate else 5)[0]) if refs else set()
         for ref, server_name, group, node0_idx in pending:
             if ref not in ready_set or (id(group), node0_idx) in handled:
                 continue
             try:
-                if ray.get(ref):
+                age = ray.get(ref)
+                if age or (colocate and age is not None):
+                    if colocate:
+                        group.eviction_deadline = started - age + Envs.RELAX_COLOCATE_EVICTION_GRACE_SECS
                     handled.add((id(group), node0_idx))
                     evicted_engine_infos.append((server_name, group, node0_idx))
             except Exception as e:
                 # A failed probe alone does not establish actor death.
+                complete = False
                 logger.debug("[Eviction] Graceful probe failed: %s", e)
 
         if evicted_engine_infos:
-            self._handle_evictions(evicted_engine_infos)
+            self._handle_evictions(evicted_engine_infos, fence_only=fence_only)
+        return complete and len(ready_set) == len(refs)
 
-    def _handle_evictions(self, eviction_infos: list[tuple[str, EngineGroup, int]]) -> None:
+    def _handle_evictions(
+        self, eviction_infos: list[tuple[str, EngineGroup, int]], *, fence_only: bool = False
+    ) -> None:
         """Fence a ready eviction batch before performing one live removal."""
         claimed = []
         with self._engine_lifecycle_lock:
@@ -5613,7 +5645,7 @@ class RolloutManager(ReloadableMixin):
                 group.lifecycle_status = EngineGroupLifecycle.DRAINING
                 claimed.append((srv_name, srv, group, node0_idx))
 
-            if not claimed:
+            if not claimed or fence_only:
                 return
 
             # Signal-first fence: every ready intent is DRAINING before any
@@ -5660,6 +5692,7 @@ class RolloutManager(ReloadableMixin):
                             drain_timeout=self.args.scale_in_drain_timeout,
                             shutdown_timeout=self.args.scale_in_shutdown_timeout,
                             force=False,
+                            disconnect_timeout=min(self._colocate.eviction_budget(g, wait_timeout) for g, _ in infos),
                         )
                         for _, (srv, infos) in batch_items
                     ],

@@ -235,6 +235,7 @@ class ColocateScaleOut:
         server: "RolloutServer",
         get_baseline: Callable,
         engine_lock: Any,
+        probes_ready: bool,
     ) -> tuple[dict | None, str | None]:
         """Claim one immutable set of receivers or report the old group to
         clear."""
@@ -251,6 +252,9 @@ class ColocateScaleOut:
                     raise RuntimeError("Could not confirm exit of the colocate NCCL sender probe")
             if self.disposing or self.failure or self.weight_updating():
                 raise RuntimeError("Colocate FULL ownership is unavailable")
+            # Consume the precheck result before retrying a slow eviction probe.
+            if not probes_ready:
+                return None, None
             groups = tuple(server.engine_groups)
             candidates = [
                 candidate for candidate in self.candidates.values() if not candidate.claimed and candidate.eligible()
@@ -465,9 +469,41 @@ class ColocateScaleOut:
         if failed:
             raise RuntimeError("Could not confirm removal of a rejected colocate candidate")
 
-        deadline = time.monotonic() + drain_time
+        await self.drain_after_removal([(group, idx) for idx in range(num_engines)], drain_time)
+
+    @staticmethod
+    def eviction_budget(group: "EngineGroup", timeout: float) -> float:
+        """Reserve time for server exit after the FULL and Router fences."""
+        if group.eviction_deadline is None:
+            return timeout
+        return min(timeout, max(0.0, group.eviction_deadline - time.monotonic() - _COLOCATE_SHUTDOWN_RESERVE))
+
+    async def drain_after_removal(self, engine_infos: list, timeout: float) -> None:
+        # SIGTERM can also arrive during an ordinary scale-in or rollback.
+        deadline = time.monotonic() + timeout
         while not self.disposing and (remaining := deadline - time.monotonic()) > 0:
+            if any(group.eviction_deadline is not None for group, _ in engine_infos):
+                break
             await asyncio.sleep(min(0.2, remaining))
+        else:
+            return
+        # SGLang rejects flush_cache while requests are running or queued.
+        # After Router removal, a successful flush lets an idle replica exit immediately.
+        budget = min(self.eviction_budget(group, remaining) for group, _ in engine_infos)
+        if budget <= 0:
+            return
+        refs = [
+            engine.flush_cache.remote(timeout_s=budget)
+            for group, idx in engine_infos
+            if (engine := group.engines[idx]) is not None
+        ]
+        try:
+            results = await asyncio.wait_for(asyncio.gather(*refs, return_exceptions=True), timeout=budget)
+            for result in results:
+                if isinstance(result, BaseException):
+                    logger.warning("[Eviction] Drain failed: %s", result)
+        except asyncio.TimeoutError:
+            logger.warning("[Eviction] Drain budget expired, proceeding to shutdown")
 
     def release_full(self) -> None:
         with self.lock:
@@ -612,8 +648,7 @@ class ColocateScaleOut:
                 return
             name, source = current[0], self.source
             self.retiring = name
-        # A worker inside train() services the same generation at update admission
-        # before the queued RPC can run. Both paths use this acknowledgment.
+        # Admission and the sender's retirement thread can also provide this ACK.
         ref = source.disconnect_colocate_weight_group.remote(name)
         deadline = time.monotonic() + timeout
         while True:
