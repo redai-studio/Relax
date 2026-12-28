@@ -918,7 +918,7 @@ class SGLangEngine(RayActor):
         def _handle_sigterm(_signum, _frame):
             if not self._evicted.is_set():
                 self._evicted_at = time.monotonic()
-                self._evicted.set()
+            self._evicted.set()
 
         signal.signal(signal.SIGTERM, _handle_sigterm)
 

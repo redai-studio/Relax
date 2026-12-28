@@ -1664,6 +1664,8 @@ class RolloutManager(ReloadableMixin):
             try:
                 shutdown = engine.shutdown
                 if pg_id is not None:
+                    if _read_local_actor_state(engine, self._engine_actor_states)[0] == "DEAD":
+                        continue
                     shutdown = shutdown.options(concurrency_group="colocate_shutdown")
                 kwargs = {"wait_for_exit": min(5.0, timeout)} if confirm_exit or pg_id is not None else {}
                 ref = shutdown.remote(**kwargs)
@@ -1782,13 +1784,13 @@ class RolloutManager(ReloadableMixin):
         # Older Routers do not retain actor IDs for safe removal after a crash.
         if parse(sglang_router.__version__) < parse("0.3.0"):
             return failed
-        claimed = [c.group for c in self._colocate.candidates.values() if c.claimed and c.result is None]
-        for group in [*server.engine_groups, *claimed]:
+        for group in [*server.engine_groups, *self._colocate.pending_groups(server.model_name)]:
             if not group.is_scaled_out or group.pg is None:
                 continue
             for slot, engine in enumerate(group.all_engines):
                 if engine is None or _read_local_actor_state(engine, self._engine_actor_states)[0] != "DEAD":
                     continue
+                self._colocate.reject_evicted_candidate(group)
                 group.eviction_requested = True
                 group.lifecycle_status = EngineGroupLifecycle.DRAINING
                 # The primary cannot broadcast a destroy request through an incomplete TP group.
@@ -4408,7 +4410,7 @@ class RolloutManager(ReloadableMixin):
             engines = engines_or_group.all_engines
             if engines_or_group.is_scaled_out and is_sync_colocate(self.args):
                 for slot, worker in self._get_live_engine_actors(engines_or_group, 0):
-                    if slot and _read_local_actor_state(worker, self._engine_actor_states)[0] == "DEAD":
+                    if _read_local_actor_state(worker, self._engine_actor_states)[0] == "DEAD":
                         engines[slot] = None
                 await self._colocate.rollback_group(engines_or_group)
                 return
@@ -5257,6 +5259,11 @@ class RolloutManager(ReloadableMixin):
             slot = node0_idx * group.nodes_per_engine
             record = group.engine_init_records.get(slot)
             tracked = group.uses_elastic_registry_cleanup()
+            if allow_already_absent and _read_local_actor_state(engine, self._engine_actor_states)[0] == "DEAD":
+                if not record or not record.router_cleanup or record.router_cleanup.actor_id != engine._actor_id.hex():
+                    raise RuntimeError(f"Missing registration for {engine_id}")
+                record.router_cleanup.actor_confirmed_dead = record.dcs_unregistered = True
+                engine = None  # Keep the group's original handle until the sender disconnects.
             if engine is None:
                 if tracked and (record is None or record.router_cleanup is None):
                     raise RuntimeError(f"Missing registration for {engine_id}")

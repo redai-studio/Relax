@@ -3199,7 +3199,7 @@ class MegatronTrainRayActor(TrainRayActor):
             else:
                 time.sleep(0.2)
 
-    def _publish_colocate_full(self, engines: list, new_group: str | None) -> None:
+    def _publish_colocate_full(self, engines: list) -> None:
         retired = ray.get(
             self.rollout_manager.publish_colocate_full.remote(
                 self.weight_updater.weight_version, [engine._actor_id.hex() for engine in engines]
@@ -3207,9 +3207,6 @@ class MegatronTrainRayActor(TrainRayActor):
         )
         if retired is not None:
             self.disconnect_colocate_weight_group(retired)
-        elif new_group is not None:
-            args = (new_group, device_module.current_device())
-            Thread(target=self._wait_for_colocate_retirement, args=args, daemon=True).start()
         ray.get(self.rollout_manager.release_colocate_full.remote())
 
     @timer
@@ -3395,11 +3392,13 @@ class MegatronTrainRayActor(TrainRayActor):
 
             if elastic_full:
                 run_on_training_rank_zero(
-                    lambda: self._publish_colocate_full(rollout_engines, group_name if group_changed else None),
-                    phase="Colocate FULL publication",
+                    lambda: self._publish_colocate_full(rollout_engines), phase="Colocate FULL publication"
                 )
                 # Release succeeded. Later failures must not invalidate this FULL.
                 snapshot["group_name"] = None
+                if group_changed and dist.get_rank(get_gloo_group()) == 0:
+                    args = (group_name, device_module.current_device())
+                    Thread(target=self._wait_for_colocate_retirement, args=args, daemon=True).start()
             if self.args.ci_test and len(rollout_engines) > 0:
                 # Publication can already have released rejected candidates for rollback.
                 engine = random.choice(

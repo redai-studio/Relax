@@ -163,9 +163,11 @@ async def test_colocate_publishes_only_snapshot_members(pool, second_arrives_dur
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["expired", "evicted", "router_rejected", "secondary_died"])
+@pytest.mark.parametrize("failure", ["expired", "evicted", "router_rejected", "secondary_died", "primary_died"])
 async def test_claimed_candidate_cannot_rollback_before_old_group_is_removed(pool, failure, monkeypatch):
     from ray.core.generated.gcs_pb2 import ActorTableData
+
+    from relax.distributed.ray import rollout
 
     manager, server, baseline = pool
     request = ScaleOutRequest("scale", ScaleOutStatus.CREATING, num_replicas=1)
@@ -184,16 +186,35 @@ async def test_claimed_candidate_cannot_rollback_before_old_group_is_removed(poo
     elif failure == "secondary_died":
         worker._get_local_state.return_value = ActorTableData.ActorState.DEAD
         worker.is_evicted.remote.side_effect = ActorDiedError()
+    elif failure == "primary_died":
+        group.engine_init_records[0] = rollout._EngineInitRecord(
+            {"url": "http://worker:15000"}, router_cleanup=rollout.RouterWorkerCleanup("candidate-4")
+        )
+        cleanup = Mock(return_value=True)
+        monkeypatch.setattr(rollout, "remove_dead_router_worker", cleanup)
+        monkeypatch.setattr(group, "unregister_elastic_dcs", Mock())
+
+        def registered(**kwargs):
+            engine._get_local_state.return_value = ActorTableData.ActorState.DEAD
+            engine.is_evicted.remote.side_effect = ActorDiedError()
+            engine.unregister_from_router.remote.side_effect = ActorDiedError()
+            return AwaitableValue(True)
+
+        engine.register_to_router.remote.side_effect = registered
     else:
         engine.register_to_router.remote.return_value = AwaitableValue(False)
 
     name = await manager.publish_colocate_full(4, ["candidate-4"])
     assert name == snapshot["group_name"]
-    assert manager.fence_failed_colocate_receivers(name) == ({"candidate-4"} if failure == "secondary_died" else set())
+    died = failure in ("primary_died", "secondary_died")
+    assert manager.fence_failed_colocate_receivers(name) == ({"candidate-4"} if died else set())
     assert server.engine_groups == [baseline]
     assert not waiting.done()
     if failure == "router_rejected":
         engine.unregister_from_router.remote.assert_called_once()
+    elif failure == "primary_died":
+        assert cleanup.call_args.args[2].actor_id == "candidate-4"
+        group.unregister_elastic_dcs.assert_not_called()
     else:
         engine.register_to_router.remote.assert_not_called()
     with pytest.raises(RuntimeError, match="before disconnecting"):
@@ -201,22 +222,24 @@ async def test_claimed_candidate_cannot_rollback_before_old_group_is_removed(poo
     manager.acknowledge_colocate_group_removed(name)
     manager.release_colocate_full()
     assert not (await waiting).success
-    if failure == "secondary_died":
-        from relax.distributed.ray import rollout
-
-        engine.shutdown.options.return_value.remote.return_value = AwaitableValue(None)
-        worker.shutdown.options.return_value.remote.side_effect = ActorDiedError()
+    if died:
+        if failure == "secondary_died":
+            engine.shutdown.options.return_value.remote.return_value = AwaitableValue(None)
+            worker.shutdown.options.return_value.remote.side_effect = ActorDiedError()
+        else:
+            engine.shutdown.options.return_value.remote.side_effect = ActorDiedError()
         remove = Mock()
         monkeypatch.setattr(rollout.ray.util, "remove_placement_group", remove)
         monkeypatch.setattr(rollout.ray.util, "placement_group_table", lambda pg: {"state": "REMOVED"})
         await manager._rollback_engines(group)
         await manager._colocate.confirm_unused_pgs(server, [group.pg[0]], set())
-        engine.shutdown.options.return_value.remote.assert_called_once()
+        if failure == "secondary_died":
+            engine.shutdown.options.return_value.remote.assert_called_once()
         remove.assert_called_once_with(group.pg[0])
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["timeout", "actor_died"])
+@pytest.mark.parametrize("failure", ["timeout", "actor_died", "died_after_probe"])
 async def test_unclaimed_candidate_failure_does_not_block_baseline_full(pool, monkeypatch, failure):
     from relax.distributed.ray import rollout
 
@@ -225,6 +248,14 @@ async def test_unclaimed_candidate_failure_does_not_block_baseline_full(pool, mo
     group, engine, waiting = await start_candidate(manager, request, 4)
     if failure == "timeout":
         manager._colocate.candidates[4].deadline = time.monotonic() - 1
+    elif failure == "died_after_probe":
+        from ray.core.generated.gcs_pb2 import ActorTableData
+
+        def successful_probe(ref):
+            engine._get_local_state.return_value = ActorTableData.ActorState.DEAD
+            return None
+
+        monkeypatch.setattr(rollout.ray, "get", successful_probe)
     else:
         group.pg = (object(), [0, 1], [4, 5])
         monkeypatch.setattr(rollout.ray, "get", Mock(side_effect=ActorDiedError()))
@@ -528,6 +559,8 @@ def test_pure_baseline_full_does_not_fence_shutdown(pool, patch_ray_get):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("confirmed", [True, False])
 async def test_dispose_shuts_down_published_and_pending_replicas(pool, patch_ray_get, monkeypatch, confirmed):
+    from ray.core.generated.gcs_pb2 import ActorTableData
+
     from relax.distributed.ray import rollout
 
     manager, server, baseline = pool
@@ -551,6 +584,11 @@ async def test_dispose_shuts_down_published_and_pending_replicas(pool, patch_ray
         remove_pg.assert_called_once_with(published.pg[0])
         return
 
+    worker = make_mock_engine()
+    worker._get_local_state.return_value = ActorTableData.ActorState.DEAD
+    worker.shutdown.options.return_value.remote.side_effect = ActorDiedError()
+    published.all_engines.append(worker)
+    published.num_gpus_per_engine = 2 * manager.args.num_gpus_per_node
     manager.dispose()
     baseline.engines[0].shutdown.remote.assert_called_once_with()
     for engine in (published.engines[0], pending_engine):
