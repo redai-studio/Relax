@@ -6,12 +6,15 @@ import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from relax.utils.chat_template import merge_chat_template_kwargs
 from relax.utils.data import data_utils
 from relax.utils.data.data import Dataset
 from relax.utils.data.data_utils import build_messages, collect_message_multimodal_data
+from relax.utils.data.streaming_dataset import StreamingDataset
 from relax.utils.types import Sample
 
 
@@ -161,8 +164,6 @@ def test_dataset_loads_preencoded_text_with_multimodal_processor(tmp_path):
 def test_dataset_loads_raw_nested_labels_and_native_template_ids(tmp_path, monkeypatch, streaming, prompt):
     """The tokenizer boundary returns IDs that cannot be recovered from display
     text."""
-    pa = pytest.importorskip("pyarrow")
-    pq = pytest.importorskip("pyarrow.parquet")
 
     class NativeTokenizer:
         def apply_chat_template(self, messages, *, tokenize, add_generation_prompt, tools, enable_thinking):
@@ -198,8 +199,6 @@ def test_dataset_loads_raw_nested_labels_and_native_template_ids(tmp_path, monke
         apply_chat_template_kwargs={"enable_thinking": True},
     )
     if streaming:
-        from relax.utils.data.streaming_dataset import StreamingDataset
-
         dataset = StreamingDataset(str(path), **kwargs)
         samples, _ = dataset.get_batch(3)
     else:

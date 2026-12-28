@@ -6,6 +6,8 @@ writers."""
 from types import SimpleNamespace
 
 import pytest
+import torch
+import transfer_queue.controller as module
 
 from relax.distributed.replay_manager import core
 from relax.distributed.replay_manager.config import ReplayConfig
@@ -34,7 +36,6 @@ def _configure_timeout(monkeypatch, *, references=True, replay=True, fully_async
 
 @pytest.mark.parametrize("polling", [True, False])
 def test_reference_replay_polling_configures_nonblocking_controller_timeout(monkeypatch, polling):
-    module = pytest.importorskip("transfer_queue.controller")
     monkeypatch.setattr(module, "TQ_CONTROLLER_GET_METADATA_TIMEOUT", 3)
 
     assert _configure_timeout(monkeypatch, polling=polling) == -1
@@ -49,7 +50,6 @@ def test_other_tq_consumers_keep_their_configured_timeout(monkeypatch, mode):
 
 @pytest.mark.parametrize("state", ["missing", "pending", "dummy", "drained", "window_drained"])
 def test_token_budget_empty_fetch_returns_without_blocking_request_thread(monkeypatch, state):
-    module = pytest.importorskip("transfer_queue.controller")
     # Polling must return before the timeout even without the replay startup override.
     monkeypatch.setattr(module, "TQ_CONTROLLER_GET_METADATA_TIMEOUT", 3)
     controller_type = module.TransferQueueController.__ray_metadata__.modified_class
@@ -58,8 +58,6 @@ def test_token_budget_empty_fetch_returns_without_blocking_request_thread(monkey
     partition = module.DataPartitionStatus("train_0")
     partition.production_completed = state == "drained"
     if state == "drained":
-        import torch
-
         partition.actual_sample_count = 1
         partition.global_indexes.add(0)
         partition.consumption_status["train"] = torch.ones(1, dtype=torch.int8)
