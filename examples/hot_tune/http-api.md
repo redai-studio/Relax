@@ -60,7 +60,7 @@ plan=$(curl -fsS -H "$AUTH" -H 'Content-Type: application/json' \
 curl -fsS -H "$AUTH" "$U/$plan"
 ```
 
-计划、提交和回退都可携带 `Idempotency-Key`。若响应丢失，可以用相同的键重发完全相同的操作和请求体。下一次操作应换新键。遇到 HTTP 409，先核对进行中的请求、当前版本和计划。401 表示令牌无效，404 可能表示功能未开启或 ID 不存在，422 表示输入不合法，503 可能表示执行器还在初始化。
+计划、提交和回退都可携带 `Idempotency-Key`。若响应丢失，可以用相同的键重发完全相同的操作和请求体。已投递或已有回执时返回原 ID。若只写入了请求文件，重试会重新检查版本、计划和在途请求，通过后补投。下一次操作应换新键。遇到 HTTP 409，先核对进行中的请求、当前版本和计划。401 表示令牌无效，404 可能表示功能未开启或 ID 不存在，422 表示输入不合法，503 可能表示执行器还在初始化。
 
 ## 完整停止和重启角色
 
@@ -114,6 +114,8 @@ curl -fsS -H "$AUTH" "$U" | jq '{phase,active_revision,targets,stop_id,generatio
 **SFT 每次重建都会丢弃当前训练进度**，包括只切换优化器设备、回退和启动失败后恢复原配置。每次从同一份 HF 权重初始化模型和优化器，无需为迁移检查点指定 `--no-store-param-remainders` 或 `--dist-ckpt-optim-fully-reshardable`。例如 `candidate` 可用 `{"optimizer_cpu_offload":true}`，也可以同时指定 `pipeline_model_parallel_size`。应用时不传 `trial`。等首个训练步确认优化器已更新且损失和梯度范数有限后，再按 `verified`、`rolled_back` 或 `recovered` 判断结果。
 
 **GRPO** 确认计划中的 `rebuild`、`settings` 和可选的 `layout`，向 `POST U` 提交 `plan_id` 和原版本，轮询 `GET U/{apply-id}`。重建和重新接入完成后返回 `applied`，后续重启沿用生效的配置。评估候选前还需确认下一步实际完成了优化器更新，且损失与梯度范数均为有限值。快照中的 `settings` 只列出相对启动配置的非布局覆盖项。用 `POST U/{apply-id}/rollback` 和最新 `expected_revision` 恢复上一次配置。若新部署启动失败，系统尝试重新部署上一次配置，恢复成功返回 `recovered`。常规启停和源码修改仍按上节操作。
+
+GRPO 角色快照的 `active_config_id` 标识当前生效的重配置，启动配置对应 `null`。例如应用配置 A 后版本为 1，执行一次停止和启动后版本为 3，仍可向 `POST U/{A的apply-id}/rollback` 提交 `{"expected_revision":3}`。若配置 B 已经生效，需要先回退 B 才能回退 A。普通启停和候选启动失败后恢复原配置都不会替换当前配置 ID。
 
 ### GRPO 的训练布局切换（实验中）
 

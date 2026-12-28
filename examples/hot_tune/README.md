@@ -1,6 +1,6 @@
 # 热调优（Hot-Tuning）示例
 
-[快速开始](./quickstart.md) · [SFT 配置](./sft-operator-updates/benchmark.yaml) · [GRPO 配置](./rollout-updates/benchmark.yaml) · [HTTP API](./http-api.md)
+[快速开始](./quickstart.md) · [SFT 配置](./sft-operator-updates/benchmark.yaml) · [GRPO 配置](./rollout-updates/benchmark.yaml) · [HTTP API](./http-api.md) · [扩展 Tier 1、2、3](./extending.md)
 
 启动前在 YAML 里选定 `hot_tune.mode`。下面的能力矩阵列出 `benchmark` 可用的试验。该模式仅用于测量性能，训练结果和检查点可能不正确，选定参数后请从头启动正式训练。
 
@@ -32,7 +32,7 @@
 | Torch、Straggler 与输入采集                        | —                                                                                                   | 三种模式的 Actor 训练进程                                                                     | 支持                                                            |
 | Nsight Systems 按需采集                            | —                                                                                                   | 三种模式仅 Actor，独立 ActorFwd 不参与                                                        | 支持                                                            |
 
-Hybrid 关闭 Rollout 卸载时可调整权重同步间隔，评估步和最后一步始终同步权重。开启 Rollout 卸载时，每批先补齐训练样本，等 Actor 推权恢复引擎后再生成下一批。此时仍可调整请求并发和补样量。
+Hybrid 关闭 Rollout 卸载时可调整权重同步间隔，评估步和最后一步始终同步权重。启用 Rollout 热调优并卸载引擎时，Megatron 每批先补齐训练样本，等 Actor 推权恢复引擎后再生成下一批。此时仍可调整请求并发和补样量。
 
 共卡和 Hybrid 的策略前向与训练共享 Actor。全异步按需部署独立 ActorFwd，独立部署的 Advantages 也支持[完整启停](./http-api.md#完整停止和重启角色)。角色重启须满足[恢复条件](../../docs/zh/guide/inference-recovery.md#role-restart)。RL 切换布局时只重建 Actor，从检查点恢复进度，Rollout 保留。改变 TP、PP、EP 或 ETP 需要在启动时设置 `--dist-ckpt-optim-fully-reshardable`。SFT 整组布局试验从固定初始权重开始。
 

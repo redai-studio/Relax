@@ -132,6 +132,69 @@ async def test_request_limit_reaches_native_http_and_rolls_back(tmp_path, monkey
 
 
 @pytest.mark.asyncio
+async def test_retry_redelivers_interrupted_apply(tmp_path, monkeypatch):
+    from relax.hot_tune import control as inbox
+
+    session, control = start(tmp_path, "runtime")
+    session.parallelism.manager._training_weight_updating = True
+    proposal = plan(session, control, CONCURRENCY_TARGET, request_concurrency=1)
+    body = dict(plan_id=proposal["id"], expected_revision=0)
+    publish = inbox.publish_json
+
+    def interrupt(path, value):
+        if path.name == "pending.json":
+            raise OSError("delivery failed")
+        publish(path, value)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(inbox, "publish_json", interrupt)
+        with pytest.raises(OSError, match="delivery failed"):
+            control.apply(body, "resize")
+    update = control.apply(body, "resize")["id"]
+    await session.prepare()
+    assert control.status(update)["phase"] == "applied"
+    assert session.parallelism.concurrency == 1
+    assert control.apply(body, "resize")["id"] == update
+    await session.prepare()
+    assert session.snapshot()["active_revision"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_write", ["state", "receipt"])
+async def test_interrupted_commit_never_reports_an_uncommitted_revision(tmp_path, monkeypatch, failed_write):
+    from relax.hot_tune import state
+
+    session, control = start(tmp_path, "runtime")
+    session.parallelism.manager._training_weight_updating = True
+    proposal = plan(session, control, CONCURRENCY_TARGET, request_concurrency=1)
+    update = control.apply(dict(plan_id=proposal["id"], expected_revision=0), "resize")["id"]
+    target = (
+        session.state.path if failed_write == "state" else state.request_file(control.directory, update, "receipt")
+    )
+    replace = state.os.replace
+
+    def interrupt(source, destination):
+        if destination == target and state.read_json(source).get("active_revision") == 1:
+            raise OSError("commit interrupted")
+        replace(source, destination)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(state.os, "replace", interrupt)
+        with pytest.raises(OSError, match="commit interrupted"):
+            await session.prepare()
+    if failed_write == "state":
+        assert control.status(update)["phase"] != "applied"
+    session.close()
+    receipt = control.status(update)
+    if failed_write == "state":
+        assert receipt["phase"] == "failed"
+        assert session.snapshot()["active_revision"] == 0
+    else:
+        assert receipt["phase"] == "applied"
+        assert receipt["active_revision"] == session.snapshot()["active_revision"] == 1
+
+
+@pytest.mark.asyncio
 async def test_eval_shares_dispatch_budget_but_ignores_training_abort(tmp_path, monkeypatch):
     session, control = start(tmp_path, "runtime")
     manager = session.parallelism.manager

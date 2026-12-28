@@ -400,7 +400,7 @@ async def test_hybrid_eval_uses_interval_when_dataset_is_smaller_than_batch():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("maintenance", [False, True])
+@pytest.mark.parametrize("maintenance", [None, "before_eval", "after_eval"])
 async def test_hybrid_serial_rollout_waits_for_actor_to_schedule_and_finish_eval(maintenance):
     from relax.components.recovery import ROLE_DRAINED
 
@@ -442,7 +442,6 @@ async def test_hybrid_serial_rollout_waits_for_actor_to_schedule_and_finish_eval
     rollout.data_system_client = SimpleNamespace(async_get_partition_list=AsyncMock(return_value=[]))
     rollout.rollout_manager.generate = SimpleNamespace(remote=generate)
     if maintenance:
-        # Maintenance starts after the last staleness check but before Actor publishes.
         draining = False
 
         async def partitions():
@@ -451,6 +450,10 @@ async def test_hybrid_serial_rollout_waits_for_actor_to_schedule_and_finish_eval
             return []
 
         async def snapshot():
+            if draining and maintenance == "after_eval":
+                eval_release.set()
+                await rollout.evaluate(0)
+                await rollout._wait_for_evaluations()
             return {"paused": draining, "generation": 0}
 
         rollout._recovery_gate = Mock(
@@ -465,7 +468,8 @@ async def test_hybrid_serial_rollout_waits_for_actor_to_schedule_and_finish_eval
             await first_batch.wait()
             if maintenance:
                 assert await task == ROLE_DRAINED
-                assert calls == [("train", 0)]
+                assert calls == ([("train", 0), ("eval", 0)] if maintenance == "after_eval" else [("train", 0)])
+                assert not rollout._scheduled_eval.is_set()
                 return
             await rollout.evaluate(0)
             await eval_started.wait()

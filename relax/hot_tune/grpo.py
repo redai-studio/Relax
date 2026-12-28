@@ -302,12 +302,22 @@ class ActorUpdateSession(MegatronUpdateSession):
         finally:
             delivery.unlink()
 
+    def _broadcast_from_leader(self, read: Callable[[], Any]) -> Any:
+        message = [None, None]
+        if self.rank == 0:
+            try:
+                message[0] = read()
+            except Exception as exc:
+                message[1] = f"{type(exc).__name__}: {exc}"
+        dist.broadcast_object_list(message, src=dist.get_global_rank(self.group, 0), group=self.group)
+        if message[1] is not None:
+            raise RuntimeError(message[1])
+        return message[0]
+
     def finish_transfer(self, step: int) -> None:
         if not self.paired:
             return
-        message = [self._take_transfer() if self.rank == 0 else None]
-        dist.broadcast_object_list(message, src=dist.get_global_rank(self.group, 0), group=self.group)
-        command = message[0]
+        command = self._broadcast_from_leader(self._take_transfer)
         if command["maintenance"]:
             return
         if self.revision != command["revision"]:
@@ -350,9 +360,7 @@ class ActorUpdateSession(MegatronUpdateSession):
         result, reports = super().collect_reports(function)
         if self.transfer_id is None:
             return result, reports
-        combined = [self._exchange_reports(reports) if self.rank == 0 else None]
-        dist.broadcast_object_list(combined, src=dist.get_global_rank(self.group, 0), group=self.group)
-        return result, combined[0]
+        return result, self._broadcast_from_leader(lambda: self._exchange_reports(reports))
 
 
 def create_session(actor: Any, group: Any) -> ActorUpdateSession:

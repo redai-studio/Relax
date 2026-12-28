@@ -418,7 +418,8 @@ class RolloutUpdateSession:
         self.close(error)
 
     def close(self, error: str = "Job ended before the rollout update completed") -> None:
-        if self.request is not None:
+        state = self.state.read()
+        if self.request is not None and self.request["expected_revision"] == state["active_revision"]:
             self._write(
                 {
                     "id": self.request["id"],
@@ -428,5 +429,4 @@ class RolloutUpdateSession:
                     "timings": self.parallelism.timings,
                 }
             )
-        state = self.state.read()
         self.state.close(state["active_revision"], switching=bool(state.get("switching")))

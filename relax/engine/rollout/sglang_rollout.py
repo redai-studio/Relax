@@ -45,6 +45,7 @@ from relax.engine.rollout.partial_genrm import PartialGenRM, PartialGenRMAborted
 from relax.engine.rollout.replica_metrics import ReplicaMetrics
 from relax.engine.rollout.request_permit import GenerationAborted, InferencePermitManager
 from relax.engine.rollout.transfer_tasks import _await_with_transfers, _cancel_after_error, _settle_after_error
+from relax.hot_tune.rollout import requires_weight_reload
 from relax.utils import tracing
 from relax.utils.async_utils import run
 from relax.utils.data.data import Dataset
@@ -1405,9 +1406,7 @@ async def _generate_rollout_async(
     is_final_backfill = args.fully_async and rollout_id >= args.num_rollout
     # Evaluation and Hybrid engine reload both need the Actor to finish this batch before the next rollout.
     strict_fill_current = args.fully_async and (
-        args.max_staleness == 0
-        or (getattr(args, "hybrid", False) and getattr(args, "offload_rollout", False))
-        or wait_for_scheduled_eval(args, rollout_id)
+        args.max_staleness == 0 or requires_weight_reload(args) or wait_for_scheduled_eval(args, rollout_id)
     )
 
     # target_data_size = how many groups this step COMMITS to the transfer queue:

@@ -42,6 +42,7 @@ class JobUpdateState:
     def __init__(self, directory: Path) -> None:
         self.directory = directory
         self.path = directory / "state.json"
+        self.staged_receipt = directory / "committing.json"
 
     def read(self) -> dict[str, Any] | None:
         return read_json(self.path)
@@ -50,6 +51,13 @@ class JobUpdateState:
     def locked(self) -> Iterator[None]:
         with (self.directory / "http.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            # state.json is the commit point. Finish an interrupted rename before accepting another revision.
+            receipt = read_json(self.staged_receipt)
+            if receipt is not None:
+                if receipt["active_revision"] == self.read()["active_revision"]:
+                    self.staged_receipt.replace(request_file(self.directory, receipt["id"], "receipt"))
+                else:
+                    self.staged_receipt.unlink()
             yield
 
     def initialize(self) -> None:
@@ -108,8 +116,10 @@ class JobUpdateState:
                 )
             state.update(active_revision=revision + 1, switching=False)
             receipt["active_revision"] = state["active_revision"]
-            publish_json(request_file(self.directory, receipt["id"], "receipt"), receipt)
+            destination = request_file(self.directory, receipt["id"], "receipt")
+            publish_json(self.staged_receipt, receipt)
             publish_json(self.path, state)
+            self.staged_receipt.replace(destination)
             return state["active_revision"]
 
     def close(self, revision: int, *, switching: bool = False) -> None:

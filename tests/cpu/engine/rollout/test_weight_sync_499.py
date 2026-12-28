@@ -521,12 +521,12 @@ async def test_final_backfill_replenishes_aborted_groups(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("max_staleness", "offload", "expected_requests", "expected_deficit"),
-    [(2, False, 1, 8), (0, False, 2, 0), (2, True, 2, 0)],
+    ("max_staleness", "offload", "hot_tune", "expected_requests", "expected_deficit"),
+    [(2, False, False, 1, 8), (0, False, False, 2, 0), (2, True, False, 1, 8), (2, True, True, 2, 0)],
 )
 @pytest.mark.asyncio
 async def test_old_partition_is_paid_before_current(
-    monkeypatch, max_staleness, offload, expected_requests, expected_deficit
+    monkeypatch, tmp_path, max_staleness, offload, hot_tune, expected_requests, expected_deficit
 ):
     state = _RolloutState()
     first = [[Sample(index=i, status=Sample.Status.COMPLETED if i == 0 else Sample.Status.ABORTED)] for i in range(9)]
@@ -546,6 +546,8 @@ async def test_old_partition_is_paid_before_current(
         max_staleness=max_staleness,
         hybrid=True,
         offload_rollout=offload,
+        train_backend="megatron",
+        _hot_tune=SimpleNamespace(rollout=tmp_path) if hot_tune else None,
         num_rollout=3,
         rollout_batch_size=8,
         over_sampling_batch_size=8,

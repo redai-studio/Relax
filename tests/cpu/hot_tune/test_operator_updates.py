@@ -6,6 +6,7 @@ import sys
 import time
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -309,6 +310,8 @@ def invoke(original, layer, args, kwargs):
 
 
 def _paired_policy(rank, root):
+    from relax.hot_tune import grpo
+
     dist.init_process_group(
         "gloo", init_method=(root / "rendezvous").as_uri(), rank=rank, world_size=2, timeout=timedelta(seconds=30)
     )
@@ -379,6 +382,20 @@ def _paired_policy(rank, root):
         assert session.revision == revision + 2
         if rank == 0:
             assert control.status(plan["id"])["phase"] == "planned"
+
+        # Reuse both processes as ranks of one role with a missing peer.
+        session = grpo.ActorUpdateSession(root, dist.group.WORLD, {}, 1, role="actor", paired=True, join_revision=0)
+        session.transfer_id = "e" * 32
+        session.vote = 0
+        with (
+            patch.object(grpo, "time", SimpleNamespace(monotonic=iter([0, 121]).__next__)),
+            pytest.raises(RuntimeError, match="Missing actor_fwd vote"),
+        ):
+            session.collect_reports(lambda: rank)
+        session.publisher = False
+        with pytest.raises(RuntimeError, match="FileNotFoundError"):
+            session.finish_transfer(7)
+        dist.barrier(group=dist.group.WORLD)
     finally:
         dist.destroy_process_group()
 

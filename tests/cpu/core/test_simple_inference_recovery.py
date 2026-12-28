@@ -368,17 +368,36 @@ def test_role_reconfigure_restarts_actor_with_pp_and_restores_previous_settings(
     state.resume(1)
     receipt = request("actor", "status", update)
     assert receipt["phase"] == "applied" and not receipt["restore_rng"]
-    rollback = request("actor", "rollback", dict(update, expected_revision=1))
+    state.control("actor", "stop")
+    state.mark_stopped("actor")
+    assert state.control("actor", "start")["overrides"] == start["overrides"]
+    state.resume(1)
+    with pytest.raises(RuntimeError, match="revision"):
+        request("actor", "rollback", dict(update, expected_revision=1))
+    rollback = request("actor", "rollback", dict(update, expected_revision=3))
     state.mark_stopped("actor")
     start = state.control("actor")
     restored = deployment_config(config, start["overrides"])
     assert (restored.pipeline_model_parallel_size, restored.max_tokens_per_gpu) == (1, 4096)
     state.resume(2)
     assert request("actor", "status", rollback)["phase"] == "rolled_back"
+    assert request("actor", "snapshot", {})["active_config_id"] is None
 
 
-def test_dense_actor_reconfigure_tracks_tp_when_repartitioning_pipeline():
+@pytest.mark.parametrize(
+    ("pp_first", "candidate", "expected_etp", "expected_dp"),
+    [
+        (False, {"tensor_model_parallel_size": 1, "pipeline_model_parallel_size": 8}, 1, 1),
+        (True, {"tensor_model_parallel_size": 1, "context_parallel_size": 2}, 2, 2),
+    ],
+)
+def test_dense_actor_reconfigure_tracks_tp_when_repartitioning_pipeline(
+    pp_first, candidate, expected_etp, expected_dp
+):
     config = _maintenance_config("hybrid")
+    config.use_tp_pp_dp_mapping = pp_first
+    if pp_first:
+        config.pipeline_model_parallel_size = config.data_parallel_size = 2
     config.expert_tensor_parallel_size = None
     config.dist_ckpt_optim_fully_reshardable = True
     state = _source()["InferenceRecoveryState"](False)
@@ -387,12 +406,12 @@ def test_dense_actor_reconfigure_tracks_tp_when_repartitioning_pipeline():
     request = state.lifecycle_request
     body = dict(
         target="role.reconfigure",
-        candidate={"tensor_model_parallel_size": 1, "pipeline_model_parallel_size": 8},
+        candidate=candidate,
         expected_revision=0,
     )
     plan = request("actor", "plan", body)
     layout = request("actor", "status", plan)["plan"]["layout"]
-    assert layout["tp"] == layout["etp"] == layout["dp"] == 1
+    assert (layout["tp"], layout["etp"], layout["dp"]) == (1, expected_etp, expected_dp)
     assert "expert_tensor_parallel_size" not in request("actor", "snapshot", {})["reconfigure_fields"]
 
 
@@ -472,6 +491,8 @@ def test_role_reconfigure_isolates_overrides_and_recovers_without_losing_last_go
         proposal = dict(body, expected_revision=rev, candidate={"log_probs_max_tokens_per_gpu": budget})
         plan = request("actor_fwd", "plan", proposal)
         update = request("actor_fwd", "apply", dict(plan_id=plan["id"], expected_revision=rev))
+        if rev == 0:
+            first = update
         state.mark_stopped("actor_fwd")
         assert state.control("actor_fwd")["overrides"] == proposal["candidate"]
         if rev:
@@ -483,6 +504,11 @@ def test_role_reconfigure_isolates_overrides_and_recovers_without_losing_last_go
     state.control("actor_fwd", "stop")
     state.mark_stopped("actor_fwd")
     assert state.control("actor_fwd", "start")["overrides"] == body["candidate"]
+    state.resume(2)
+    assert request("actor_fwd", "snapshot", {})["active_config_id"] == first["id"]
+    request("actor_fwd", "rollback", dict(first, expected_revision=4))
+    state.mark_stopped("actor_fwd")
+    assert state.control("actor_fwd")["overrides"] == {}
 
 
 @pytest.mark.parametrize("mode", ["colocate", "hybrid", "fully_async"])

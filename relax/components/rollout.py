@@ -587,6 +587,8 @@ class Rollout(Base):
                         break
 
                     if restart_window:
+                        # A surviving Rollout must not consume the old Actor's signal on the next step.
+                        self._scheduled_eval.clear()
                         continue
                     await self._maybe_save_data(local_step)
                     self.step += 1

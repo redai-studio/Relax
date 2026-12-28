@@ -112,10 +112,14 @@ class UpdateControl:
         request["id"] = identifier
         with self.job_state.locked():
             previous = self.read(identifier, "request")
+            pending = read_json(self.directory / "pending.json")
             if previous is not None:
                 if {name: value for name, value in previous.items() if name != "submitted_ns"} != request:
                     raise HTTPException(409, "Idempotency key already used for another request")
-                return {"id": identifier}
+                if (pending and pending["id"] == identifier) or self.read(identifier, "receipt") is not None:
+                    return {"id": identifier}
+                # Interrupted between request and pending publication. Recheck admission before redelivery.
+                request = previous
             state = self.job_state.read()
             if state is None:
                 raise HTTPException(503, "The executor has not initialized the update session")
@@ -127,7 +131,6 @@ class UpdateControl:
                 raise HTTPException(409, "The update session is closed")
             if state["active_revision"] != revision:
                 raise HTTPException(409, "Active revision changed")
-            pending = read_json(self.directory / "pending.json")
             if pending is not None:
                 receipt = self.read(pending["id"], "receipt")
                 if (
@@ -147,8 +150,9 @@ class UpdateControl:
                 raise HTTPException(409, "Only an active update with a retained rollback can be rolled back")
             if action == "rollback" and self.mode == HotTuneMode.RUNTIME:
                 self._admit(self.read(fields["update_id"], "receipt") or {}, rollback=True)
-            request["submitted_ns"] = time.time_ns()
-            publish_json(request_file(self.directory, identifier, "request"), request)
+            if previous is None:
+                request["submitted_ns"] = time.time_ns()
+                publish_json(request_file(self.directory, identifier, "request"), request)
             publish_json(self.directory / "pending.json", request)
         return {"id": identifier}
 
@@ -171,9 +175,10 @@ class UpdateControl:
         return self.enqueue("apply", body, idempotency_key)
 
     def status(self, identifier: str) -> dict[str, Any]:
-        if self.read(identifier, "request") is None:
-            raise HTTPException(404, "Unknown update")
-        return self.read(identifier, "receipt") or {"id": identifier, "phase": "queued"}
+        with self.job_state.locked():
+            if self.read(identifier, "request") is None:
+                raise HTTPException(404, "Unknown update")
+            return self.read(identifier, "receipt") or {"id": identifier, "phase": "queued"}
 
     def rollback(
         self, identifier: str, body: dict[str, Any], idempotency_key: str | None = Header(None)

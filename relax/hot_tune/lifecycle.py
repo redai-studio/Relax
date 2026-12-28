@@ -40,6 +40,7 @@ class RoleLifecycle:
         self.pending: str | None = None
         self.config: Namespace | None = None
         self.overrides: dict[str, dict] = {}
+        self.active_config_ids: dict[str, str | None] = {}
 
     def enable(self, roles: list[str], rollout_directory: str | None, actor_config: Namespace | None) -> None:
         if rollout_directory and not self.rollout:
@@ -51,7 +52,10 @@ class RoleLifecycle:
         self.config = actor_config
 
     def snapshot(self, role: str) -> dict:
-        return snapshot(self.config, role, self.overrides.get(role, {}))
+        return dict(
+            snapshot(self.config, role, self.overrides.get(role, {})),
+            active_config_id=self.active_config_ids.get(role),
+        )
 
     def start_config(self, role: str) -> dict:
         receipt = self.receipts.get(self.pending, {})
@@ -140,11 +144,17 @@ class RoleLifecycle:
                 publish_json(session.path, state)
         receipt = self.receipts[self.pending]
         result = phase
-        if phase == "running" and "rebuild" in receipt:
+        if phase == "running" and error is None and "rebuild" in receipt:
             self.overrides[role] = receipt["overrides"]
-            result = "rolled_back" if receipt["rollback"] else "applied"
             if "start_error" in receipt:
                 result = "recovered"
+            elif receipt["rollback"]:
+                self.active_config_ids[role] = receipt["restore_config_id"]
+                result = "rolled_back"
+            else:
+                receipt["previous_config_id"] = self.active_config_ids.get(role)
+                self.active_config_ids[role] = self.pending
+                result = "applied"
         receipt.update(
             phase="failed" if error else result, active_revision=revision, error=error, stop_id=self.stop_id
         )
@@ -220,7 +230,7 @@ class RoleLifecycle:
                 not applied
                 or applied["role"] != role
                 or applied.get("phase") != "applied"
-                or applied.get("active_revision") != revision
+                or applied["id"] != self.active_config_ids.get(role)
                 or set(body) != {"id", "expected_revision"}
             ):
                 raise RuntimeError("Expected the current role configuration update")
@@ -228,6 +238,7 @@ class RoleLifecycle:
                 target=applied["target"],
                 rebuild=[role],
                 rollback=True,
+                restore_config_id=applied["previous_config_id"],
                 overrides=applied["previous_overrides"],
                 previous_overrides=applied["overrides"],
             )

@@ -66,8 +66,10 @@ def resolve_parallel_layout(args: Namespace, candidate: object, world_size: int)
     target = current | candidate
     tp, cp, pp = target["tp"], target["cp"], target["pp"]
     experts = getattr(args, "num_experts", None)
-    if not experts and tp != current["tp"] and "etp" not in candidate:
-        target["etp"] = tp
+    pp_before_dp = pp > 1 and getattr(args, "use_tp_pp_dp_mapping", False)
+    if not experts and "etp" not in candidate and (tp != current["tp"] or pp_before_dp):
+        # Dense models have EP=1. With PP before DP, both rank generators must produce the same DP.
+        target["etp"] = tp * cp if pp_before_dp else tp
     ep, etp = target["ep"], target["etp"]
     dense_size, expert_size = tp * cp * pp, ep * etp * pp
     if world_size % dense_size or world_size % expert_size:
@@ -90,7 +92,7 @@ def resolve_parallel_layout(args: Namespace, candidate: object, world_size: int)
         raise ValueError("CP must match the configured hierarchical CP sizes")
     if (ep > 1 and not experts) or (experts and experts % ep):
         raise ValueError("EP must divide the number of routed experts")
-    if pp > 1 and getattr(args, "use_tp_pp_dp_mapping", False) and expert_dp != dp:
+    if pp_before_dp and expert_dp != dp:
         raise ValueError("The configured pipeline rank ordering requires equal dense and expert DP sizes")
     for name in ("hidden_size", "num_attention_heads"):
         size = getattr(args, name, None)
