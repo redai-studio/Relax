@@ -189,7 +189,7 @@ CPT_ARGS=(
     --sft-prefetch-num-workers 16
     --sft-tq-timeout-minutes 60
     --sft-chunked-logits
-    --sft-logits-chunk-size 1024
+    --log-probs-chunk-size 1024
     --eval-size 0.01
     --eval-interval 0
     --per-rank-fetch
@@ -279,7 +279,6 @@ MISC_ARGS=(
     --resource '{"sft":[1,0],"actor":[1,64]}'
     --max-staleness 0
     --num-data-storage-units 8
-    --log-probs-chunk-size 2048
     --min-lr "${MIN_LR}"
     --seed 42
     --attention-dropout 0.0

@@ -84,7 +84,6 @@ def test_vl_cp_sft_loss_gradients_and_eval_match_unpartitioned(
         sft_chunked_logits=chunked,
         enable_mtp_training=False,
         recompute_loss_function=recompute,
-        sft_logits_chunk_size=3,
         log_probs_chunk_size=3,
     )
     actual = hidden.sum() * 0
@@ -210,7 +209,7 @@ def test_cp_chunked_sft_projects_only_supported_row_shapes(monkeypatch, mxfp8):
         rollout_temperature=1.0,
         sft_chunked_logits=True,
         recompute_loss_function=False,
-        sft_logits_chunk_size=64,
+        log_probs_chunk_size=64,
         enable_mtp_training=False,
     )
     ref = F.cross_entropy(F.linear(hidden[1:96], head.weight), tokens[2:], reduction="sum")
@@ -284,7 +283,7 @@ def test_glm_packed_batch_matches_unsplit_next_token_loss(monkeypatch, cp_size, 
         sft_chunked_logits=True,
         linear_cp_mode=linear_cp_mode,
         recompute_loss_function=False,
-        sft_logits_chunk_size=1024,
+        log_probs_chunk_size=1024,
         opd_log_prob_top_k=0,
     )
     monkeypatch.setattr(data, "get_args", lambda: args)

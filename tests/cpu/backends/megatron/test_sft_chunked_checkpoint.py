@@ -34,7 +34,7 @@ def _setup(monkeypatch, labels, chunk_size, temperature):
     return Namespace(
         recompute_loss_function_use_reentrant=True,
         opd_log_prob_top_k=0,
-        sft_logits_chunk_size=chunk_size,
+        log_probs_chunk_size=chunk_size,
         rollout_temperature=temperature,
         entropy_coef=0,
         advantage_estimator=None,

@@ -100,7 +100,7 @@ SFT_ARGS=(
     --sft-tq-timeout-minutes 90
     --per-rank-fetch
     --sft-chunked-logits
-    --sft-logits-chunk-size "${SFT_LOGITS_CHUNK_SIZE:-1024}"
+    --log-probs-chunk-size "${LOG_PROBS_CHUNK_SIZE:-1024}"
     --cross-entropy-loss-fusion
     --balance-data
 )

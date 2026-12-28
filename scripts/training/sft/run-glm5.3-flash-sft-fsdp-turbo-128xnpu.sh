@@ -20,7 +20,7 @@ MINDSPEED="${MINDSPEED:-/root/MindSpeed}"
 
 GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-128}"
 OPENSEARCH_TOOL_TEMPLATE="${OPENSEARCH_TOOL_TEMPLATE:-0}"
-SFT_LOGITS_CHUNK_SIZE="${SFT_LOGITS_CHUNK_SIZE-1024}"
+LOG_PROBS_CHUNK_SIZE="${LOG_PROBS_CHUNK_SIZE-1024}"
 DATA_PAD_SIZE_MULTIPLIER="${DATA_PAD_SIZE_MULTIPLIER-2048}"
 
 if [[ -n "${CHAT_KWARGS_FILE:-}" ]]; then
@@ -91,10 +91,10 @@ TRAIN_ARGS=(
 if [[ -n "${NUM_STEPS:-}" ]]; then
     TRAIN_ARGS+=(--num-rollout "$NUM_STEPS")
 fi
-if [[ -n "${SFT_LOGITS_CHUNK_SIZE:-}" ]]; then
+if [[ -n "${LOG_PROBS_CHUNK_SIZE:-}" ]]; then
     TRAIN_ARGS+=(
         --sft-chunked-logits
-        --sft-logits-chunk-size "$SFT_LOGITS_CHUNK_SIZE"
+        --log-probs-chunk-size "$LOG_PROBS_CHUNK_SIZE"
     )
 fi
 

@@ -55,6 +55,7 @@ SFT_ARGS=(
     --global-batch-size 128
     --sft-oversize-strategy skip
     --sft-chunked-logits
+    --log-probs-chunk-size 1024
     --calculate-per-token-loss
 )
 
@@ -77,7 +78,6 @@ PERF_ARGS=(
     --recompute-method uniform
     --recompute-num-layers 1
     --recompute-loss-function
-    --log-probs-chunk-size 4096
     --moe-token-dispatcher-type flex
     --moe-flex-dispatcher-backend deepep
     --moe-enable-ultraep

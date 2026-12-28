@@ -10,6 +10,8 @@ import torch
 import torch.distributed as dist
 from megatron.core import mpu
 
+from relax.utils.training.fused_ce import logits_chunk_size
+
 from .cp_utils import all_gather_with_cp, slice_log_prob_with_cp
 
 
@@ -210,7 +212,7 @@ def score_centering_logits(
         ids,
         spans,
         process_group,
-        args.log_probs_chunk_size if args.log_probs_chunk_size > 0 else 1024,
+        logits_chunk_size(args),
         vocab_size,
         args.rollout_temperature,
         with_entropy,

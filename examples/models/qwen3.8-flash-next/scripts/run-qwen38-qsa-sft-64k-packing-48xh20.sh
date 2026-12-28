@@ -195,7 +195,7 @@ PERF_ARGS=(
     --moe-grouped-gemm
     --no-rope-fusion
     --sft-chunked-logits
-    --sft-logits-chunk-size 2048
+    --log-probs-chunk-size 2048
     --recompute-granularity full
     --recompute-method uniform
     --no-offload-train

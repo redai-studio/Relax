@@ -193,7 +193,7 @@ SFT_ARGS=(
     --sft-prefetch-num-workers 96
     --sft-tq-timeout-minutes 60
     --sft-chunked-logits
-    --sft-logits-chunk-size 1024
+    --log-probs-chunk-size 1024
     --eval-size 0.01
     --eval-interval 0
     --per-rank-fetch
@@ -290,7 +290,6 @@ MISC_ARGS=(
     --resource '{"sft":[1,0],"actor":[1,32]}'
     --max-staleness 0
     --num-data-storage-units 8
-    --log-probs-chunk-size 2048
     --min-lr 1e-6
     --seed 42
     --attention-dropout 0.0

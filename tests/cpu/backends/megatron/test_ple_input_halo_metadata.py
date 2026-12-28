@@ -138,7 +138,7 @@ def test_batch_producer_binds_ple_layout_without_qsa_flag(monkeypatch, vl, enabl
         qwen38_sft_mok_packing=False,
         sft_async_prepack=False,
         sft_train_data_prefetch=False,
-        sft_logits_chunk_size=1024,
+        log_probs_chunk_size=1024,
         dynamic_context_parallel=False,
         enable_mtp_training=False,
         train_mode="sft",

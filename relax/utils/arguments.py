@@ -619,16 +619,9 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "--log-probs-chunk-size",
                 type=int,
                 default=-1,
-                help="Rows per log-probability chunk. With RELAX_RL_SELECTIVE_LOGITS, this also bounds "
-                "each LM head projection (1024 rows for non-positive values).",
-            )
-            parser.add_argument(
-                "--sft-logits-chunk-size",
-                type=int,
-                default=1024,
-                help="SFT only: chunk size for the lm_head + CE matmul under "
-                "sft_loss_function_chunked (avoids materializing full [B,S,V/TP] logits). "
-                "Independent from --log-probs-chunk-size.",
+                help="Rows per log-probability chunk and per chunked LM head projection (SFT, RL and MTP). "
+                "Non-positive values leave ordinary log-probs unchunked and use 1024 rows for chunked heads "
+                "and Score Centering.",
             )
             parser.add_argument(
                 "--sft-chunked-logits",

@@ -54,7 +54,7 @@ def test_checkpointed_head_disables_fusion_and_restores_state(monkeypatch, fail)
         task_type="causal_lm",
         advantage_estimator=None,
         sft_chunked_logits=True,
-        sft_logits_chunk_size=2,
+        log_probs_chunk_size=2,
         recompute_loss_function=True,
         recompute_loss_function_use_reentrant=True,
         enable_mtp_training=False,

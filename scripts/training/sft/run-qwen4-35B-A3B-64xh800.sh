@@ -109,8 +109,7 @@ PARALLEL_ARGS=(
     --colocate
     --no-offload-train
     --sft-chunked-logits
-    --sft-logits-chunk-size 1024
-    # Periodic PPL materializes logits; also bound its normalization workspace.
+    # Bound both LM head projection and periodic PPL normalization.
     --log-probs-chunk-size 1024
     # Recompute bounded head/CE chunks instead of retaining their logits
     # while decoder recomputation reaches the full-width PLE branch.

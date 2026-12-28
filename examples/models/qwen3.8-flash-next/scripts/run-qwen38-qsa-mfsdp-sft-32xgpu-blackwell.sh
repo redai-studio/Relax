@@ -153,7 +153,7 @@ PARALLEL_ARGS=(
     --colocate
     --no-rope-fusion
     --sft-chunked-logits
-    --sft-logits-chunk-size 8192
+    --log-probs-chunk-size 8192
     --recompute-granularity full
     --recompute-method uniform
     --recompute-num-layers 2
