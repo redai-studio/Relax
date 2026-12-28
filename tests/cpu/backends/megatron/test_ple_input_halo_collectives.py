@@ -16,8 +16,17 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.transformer_block import Qwen3VLTransformerBlock
+from megatron.core import parallel_state
+from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.transformer.per_layer_embedding import PerLayerEmbedding
+from megatron.core.transformer.ple_input_halo_cp import _gather_input_halo, prepare_input_halo_cp
+from megatron.core.transformer.transformer_block import TransformerBlock
 from torch import nn
 from torch.utils.checkpoint import checkpoint
+
+from relax.backends.megatron.qsa_layout_metadata import bind_physical_layout
+from relax.models.qwen3_8.qsa_bridge_recompute import qsa_bridge_checkpointed_forward
 
 
 class Lookup(nn.Module):
@@ -30,8 +39,6 @@ class Lookup(nn.Module):
 
 
 def _model(lengths):
-    from megatron.core.transformer.per_layer_embedding import PerLayerEmbedding
-
     model = PerLayerEmbedding.__new__(PerLayerEmbedding)
     nn.Module.__init__(model)
     model.config = SimpleNamespace(sequence_parallel=False)
@@ -54,12 +61,6 @@ def _model(lengths):
 
 
 def _worker(rank, rendezvous):
-    from megatron.core import parallel_state
-    from megatron.core.packed_seq_params import PackedSeqParams
-    from megatron.core.transformer.ple_input_halo_cp import _gather_input_halo, prepare_input_halo_cp
-
-    from relax.backends.megatron.qsa_layout_metadata import bind_physical_layout
-
     torch.set_num_threads(1)
     for flag in ("RELAX_QWEN38_PLE_STREAMED", "RELAX_QWEN38_PLE_FUSED_CONV", "RELAX_QWEN38_PLE_CP_FUSED_CONV"):
         os.environ[flag] = "0"
@@ -159,14 +160,6 @@ def _check_block_interleaving(rank, *, implementation):
     checkpoint. Microbatches share one PLE instance and backpropagate in
     reverse order, including equal layouts with different n-gram IDs.
     """
-    from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.transformer_block import Qwen3VLTransformerBlock
-    from megatron.core import parallel_state
-    from megatron.core.packed_seq_params import PackedSeqParams
-    from megatron.core.transformer.ple_input_halo_cp import prepare_input_halo_cp
-    from megatron.core.transformer.transformer_block import TransformerBlock
-
-    from relax.backends.megatron.qsa_layout_metadata import bind_physical_layout
-
     torch.manual_seed(71)
     model = _model((16,))
     layer = PLELayer(model)
@@ -226,8 +219,6 @@ def _check_block_interleaving(rank, *, implementation):
                     block, local, None, None, None, None, None, packed, False
                 )
             elif implementation.startswith("qsa"):
-                from relax.models.qwen3_8.qsa_bridge_recompute import qsa_bridge_checkpointed_forward
-
                 output = qsa_bridge_checkpointed_forward(
                     block, local, None, None, None, None, None, packed, None, False
                 )
@@ -267,8 +258,6 @@ def _check_block_interleaving(rank, *, implementation):
 
 
 def test_native_checkpoint_without_ple():
-    from megatron.core.transformer.transformer_block import TransformerBlock
-
     class Layer(nn.Module):
         def forward(self, hidden_states, context=None, **kwargs):
             return hidden_states.square(), context
@@ -300,7 +289,6 @@ def test_native_checkpoint_without_ple():
 
 
 def test_two_rank_ple_outputs_gradients_and_checkpoint(tmp_path):
-    pytest.importorskip("megatron.core.transformer.ple_input_halo_cp", exc_type=ImportError)
     if not dist.is_gloo_available():
         pytest.skip("Requires PyTorch Gloo")
     context = mp.spawn(_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2, join=False)

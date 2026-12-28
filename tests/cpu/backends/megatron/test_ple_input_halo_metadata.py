@@ -8,9 +8,6 @@ from unittest.mock import patch
 
 import pytest
 import torch
-
-
-pytest.importorskip("megatron.core.transformer.ple_input_halo_cp", exc_type=ImportError)
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.ple_input_halo_cp import (
     _prepared_lengths,

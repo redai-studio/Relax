@@ -4,15 +4,15 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from megatron.core.transformer import module
+from megatron.core.transformer.moe.router import TopKRouter
+
+from relax.backends.megatron.model_provider import configure_model_fp32
 
 
 def test_model_precision_declarations_survive_megatron_bf16_wrapping():
-    module = pytest.importorskip("megatron.core.transformer.module")
     if not hasattr(module, "mark_keep_in_fp32"):
         pytest.skip("Megatron Core does not support FP32 tensor marking")
-    from megatron.core.transformer.moe.router import TopKRouter
-
-    from relax.backends.megatron.model_provider import configure_model_fp32
 
     # Use Core's bias-maintenance method without its CUDA-only constructor.
     router = TopKRouter.__new__(TopKRouter)
