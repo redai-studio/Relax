@@ -102,7 +102,29 @@ def glm5_next_token_nll(
         else:
             forward_kwargs[key] = value.to(device=device)
 
-    flat_targets = targets.reshape(-1)
+    # Under Ulysses CP the model shards the fused sequence after the vision
+    # tower and returns local hidden states. Align the next-token targets to
+    # the same contiguous shard; the model pads the global sequence to a
+    # cp_size multiple via SequencePartitionPlan.
+    from relax.backends.fsdp_turbo.model_utils import _ulysses_cp_context
+
+    _cp_group, cp_rank, cp_size = _ulysses_cp_context()
+    if cp_size > 1:
+        from fsdp_turbo.distributed.context_parallel.sequence_partition import (
+            SequencePartitionPlan,
+            pad_tensor_to_length,
+        )
+
+        plan = SequencePartitionPlan(input_ids.size(1), cp_size, cp_rank)
+        targets = pad_tensor_to_length(targets, 1, plan.padded_length, -100)
+        intervals = plan.owned_intervals
+        local_targets = torch.cat([targets[:, start:end] for start, end in intervals], dim=1).contiguous()
+        expected_shape = (input_ids.size(0), local_targets.size(1))
+    else:
+        local_targets = targets
+        expected_shape = tuple(input_ids.shape)
+
+    flat_targets = local_targets.reshape(-1)
     flat_positions = torch.nonzero(flat_targets != -100, as_tuple=False).squeeze(-1)
     has_supervised = flat_positions.numel() > 0
     if has_supervised:
@@ -114,7 +136,6 @@ def glm5_next_token_nll(
         select_positions = None
         expected_projected = 1
 
-    expected_shape = tuple(input_ids.shape)
     hook_calls = 0
 
     def select_hidden(_module: torch.nn.Module, inputs: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor]:
@@ -123,12 +144,12 @@ def glm5_next_token_nll(
         hidden = inputs[0]
         if tuple(hidden.shape[:2]) != expected_shape:
             raise ValueError(
-                f"GLM-5.3-Flash hidden shape {tuple(hidden.shape[:2])} does not match input_ids shape {expected_shape}"
+                f"GLM-5.3-Flash hidden shape {tuple(hidden.shape[:2])} does not match expected shape {expected_shape}"
             )
         if not has_supervised:
             # Keep one token flowing through lm_head so FSDP2 hooks stay synchronized across ranks.
             return (hidden[:1, :1, :],)
-        shift_hidden = hidden[:, :-1, :].reshape(-1, hidden.shape[-1])
+        shift_hidden = hidden[:, : local_targets.size(1), :].reshape(-1, hidden.shape[-1])
         return (shift_hidden.index_select(0, select_positions).unsqueeze(0),)
 
     handle = inner.lm_head.register_forward_pre_hook(select_hidden)
@@ -146,7 +167,7 @@ def glm5_next_token_nll(
         )
 
     if not has_supervised:
-        return (logits.float().sum() * 0.0).expand(targets.shape)
+        return (logits.float().sum() * 0.0).expand(local_targets.shape)
 
     from relax.backends.fsdp_turbo.model_utils import _fp32_token_cross_entropy
 
@@ -166,7 +187,7 @@ def glm5_next_token_nll(
         ]
         losses = torch.cat(chunks, dim=0)
     flat_nll = losses.new_zeros(flat_targets.shape).index_copy(0, select_positions, losses)
-    return flat_nll.reshape(targets.shape)
+    return flat_nll.reshape(local_targets.shape)
 
 
 def _validate_glm5_next_config(args: Namespace, config: Any) -> int:
@@ -175,8 +196,15 @@ def _validate_glm5_next_config(args: Namespace, config: Any) -> int:
     parallel = config.distributed
     if not is_sft_mode(args):
         raise ValueError("GLM-5.3-Flash on FSDPTurbo currently supports SFT only")
-    if parallel.ulysses_parallel_size != 1 or parallel.tensor_parallel_size != 1:
-        raise ValueError("GLM-5.3-Flash on FSDPTurbo requires CP=TP=1")
+    if parallel.tensor_parallel_size != 1:
+        raise ValueError("GLM-5.3-Flash on FSDPTurbo requires TP=1")
+    if parallel.ulysses_parallel_size < 1:
+        raise ValueError("GLM-5.3-Flash on FSDPTurbo requires ulysses_parallel_size >= 1")
+    if getattr(getattr(config, "memory", None), "chunk_loss", False):
+        raise ValueError(
+            "GLM-5.3-Flash on FSDPTurbo does not support memory.chunk_loss; "
+            "Relax uses supervised-position projection with --sft-chunked-logits instead"
+        )
     options = config.model
     if options.skip_weight_load or getattr(options, "mtp_num_layers", 0):
         raise ValueError("GLM-5.3-Flash SFT requires pretrained weights and MTP disabled")
@@ -214,6 +242,12 @@ def _configure_glm5_next_architecture(architecture: Any, config: Any, efsdp: int
             f"GLM-5.3-Flash layer_types length ({len(text.layer_types)}) "
             f"does not match num_hidden_layers ({text.num_hidden_layers})"
         )
+    cp_size = int(parallel.ulysses_parallel_size)
+    if cp_size > 1:
+        for field in ("num_attention_heads", "linear_num_heads"):
+            heads = getattr(text, field, None)
+            if heads is not None and heads % cp_size:
+                raise ValueError(f"GLM-5.3-Flash ulysses_parallel_size {cp_size} must divide {field}={heads}")
     # Disable MTP draft layers and auxiliary router loss for SFT (no draft, aux_loss=0).
     text.num_nextn_predict_layers = 0
     text.index_share_for_mtp_iteration = False

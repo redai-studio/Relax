@@ -37,6 +37,7 @@ from relax.backends.fsdp_turbo.model_utils import (
     sft_microbatch_nll_stats,
     sft_step_supervised_tokens,
 )
+from relax.backends.fsdp_turbo.models.glm5_next import is_glm5_next
 from relax.backends.fsdp_turbo.optimizer import build_megatron_decay_param_groups
 from relax.backends.fsdp_turbo.sft_options import get_sft_model_options
 from relax.backends.fsdp_turbo.train_offload import HostBackups, model_storages, optimizer_storages
@@ -155,8 +156,10 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         prepare_model_maybe_update_args(args)
         turbo_config = load_turbo_config(args.turbo_config)
         self.hf_config = AutoConfig.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
-        # Qwen4-Exp supports Ulysses CP for SFT and packed GRPO.
-        validate_turbo_config(turbo_config, allow_cp=is_sft_mode(args), native_cp=_is_qwen4_exp(self.hf_config))
+        # Qwen4-Exp (SFT and packed GRPO) and GLM-5.3-Flash (SFT) support Ulysses
+        # CP through native sequence sharding inside FSDPTurbo modeling.
+        native_cp = _is_qwen4_exp(self.hf_config) or is_glm5_next(self.hf_config)
+        validate_turbo_config(turbo_config, allow_cp=is_sft_mode(args), native_cp=native_cp)
 
         tq.init(args.tq_config)
         self.data_system_client = tq.get_client()
