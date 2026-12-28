@@ -125,10 +125,13 @@ WANDB_ARGS=(
 )
 
 # Rollout: 4 x TP=2 SGLang engines (30B weights ~30GB/GPU in BF16 at TP=2).
+# Temporary SGLang v1.0.0 override; drop --sglang-external-model-package once upstream SGLang ships Muse-Glimmer 1.5.
+SGLANG_EXTERNAL_MODEL_PACKAGE="${SGLANG_EXTERNAL_MODEL_PACKAGE:-relax.models.muse_glimmer.sglang}"
 SGLANG_ARGS=(
    --rollout-num-gpus-per-engine 2
    --sglang-mem-fraction-static 0.75
    --sglang-context-length 8192
+   --sglang-external-model-package "${SGLANG_EXTERNAL_MODEL_PACKAGE}"
 )
 
 MISC_ARGS=(

@@ -1047,3 +1047,193 @@ def test_opensearch_vl_benchmark_muse_http_runner_multiturn_and_tool_calls():
     with pytest.raises(ValueError, match="finish_reason"):
         bad_runner.infer([{"role": "user", "parts": [{"text": "hi"}]}], system_instruction=sys_prompt)
     assert bad_runner.error == "server_finish_error"
+
+
+def test_muse_glimmer_external_sglang_package_overrides_and_adapter(monkeypatch):
+    """Temporary relax.models.muse_glimmer.sglang overrides work with SGLang v1.0.0 and Shard P2P adapters."""
+    import importlib
+    import sys
+    from types import ModuleType
+
+    from relax.backends.sglang import tp_shard_adapters
+
+    # Stub minimal upstream sglang modules so this test runs cleanly without GPU sglang installed.
+    customized_processors: dict[str, type] = {}
+
+    class _FakeRMSNorm(torch.nn.Module):
+        def __init__(self, hidden_size, eps=1e-5, has_weight=True):
+            super().__init__()
+            self.has_weight = has_weight
+            self.weight = torch.nn.Parameter(torch.ones(hidden_size), requires_grad=has_weight)
+
+        def forward(self, x):
+            return x * self.weight
+
+    class _FakeUpstreamVisionModel(torch.nn.Module):
+        def __init__(self, config, quant_config=None, prefix=""):
+            super().__init__()
+            self.config = config
+
+    class _FakeUpstreamVisionAdapter(torch.nn.Module):
+        def __init__(self, config, quant_config=None, prefix=""):
+            super().__init__()
+            self.config = config
+
+    class _FakeUpstreamCausalLM(torch.nn.Module):
+        def __init__(self, config, quant_config=None, prefix=""):
+            super().__init__()
+            self.embed_norm = _FakeRMSNorm(4, has_weight=False)
+            self.affine_norm = _FakeRMSNorm(4, has_weight=True)
+            self.loaded = []
+
+        def load_weights(self, weights):
+            self.loaded.extend(weights)
+
+    class _FakeUpstreamConditional(_FakeUpstreamCausalLM):
+        pass
+
+    class _FakeUpstreamImgProc:
+        def rescale_and_normalize(self, x, *args, **kwargs):
+            return x
+
+    class _FakeUpstreamProc:
+        def __init__(self, image_processor=None, tokenizer=None, chat_template=None):
+            self.image_processor = image_processor
+            self.tokenizer = tokenizer
+            self.chat_template = chat_template
+            self.image_token = "<|patch|>"
+            self.image_token_id = 200080
+
+    class _FakeUpstreamMMProc:
+        def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
+            self._processor = _processor
+
+    class _FakeMMTokens:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def build(self, _proc):
+            return self
+
+    fake_modules = {
+        "sglang": ModuleType("sglang"),
+        "sglang.srt": ModuleType("sglang.srt"),
+        "sglang.srt.layers": ModuleType("sglang.srt.layers"),
+        "sglang.srt.layers.attention": ModuleType("sglang.srt.layers.attention"),
+        "sglang.srt.layers.attention.vision": ModuleType("sglang.srt.layers.attention.vision"),
+        "sglang.srt.layers.layernorm": ModuleType("sglang.srt.layers.layernorm"),
+        "sglang.srt.layers.linear": ModuleType("sglang.srt.layers.linear"),
+        "sglang.srt.layers.utils": ModuleType("sglang.srt.layers.utils"),
+        "sglang.srt.layers.utils.common": ModuleType("sglang.srt.layers.utils.common"),
+        "sglang.srt.managers": ModuleType("sglang.srt.managers"),
+        "sglang.srt.managers.mm_utils": ModuleType("sglang.srt.managers.mm_utils"),
+        "sglang.srt.managers.req_types": ModuleType("sglang.srt.managers.req_types"),
+        "sglang.srt.models": ModuleType("sglang.srt.models"),
+        "sglang.srt.models.muse_glimmer": ModuleType("sglang.srt.models.muse_glimmer"),
+        "sglang.srt.runtime_context": ModuleType("sglang.srt.runtime_context"),
+        "sglang.srt.configs": ModuleType("sglang.srt.configs"),
+        "sglang.srt.configs.muse_glimmer_processing": ModuleType("sglang.srt.configs.muse_glimmer_processing"),
+        "sglang.srt.multimodal": ModuleType("sglang.srt.multimodal"),
+        "sglang.srt.multimodal.customized_mm_processor_utils": ModuleType(
+            "sglang.srt.multimodal.customized_mm_processor_utils"
+        ),
+        "sglang.srt.multimodal.modality": ModuleType("sglang.srt.multimodal.modality"),
+        "sglang.srt.multimodal.processors": ModuleType("sglang.srt.multimodal.processors"),
+        "sglang.srt.multimodal.processors.base_processor": ModuleType(
+            "sglang.srt.multimodal.processors.base_processor"
+        ),
+        "sglang.srt.multimodal.processors.muse_glimmer": ModuleType("sglang.srt.multimodal.processors.muse_glimmer"),
+        "transformers.vision_utils": ModuleType("transformers.vision_utils"),
+    }
+    fake_modules["sglang.srt.layers.attention.vision"].prepare_vision_attention_metadata = lambda *a, **kw: kw
+    fake_modules["sglang.srt.layers.layernorm"].RMSNorm = _FakeRMSNorm
+    fake_modules["sglang.srt.layers.linear"].ReplicatedLinear = torch.nn.Linear
+    fake_modules["sglang.srt.layers.utils.common"].add_prefix = lambda a, b="": f"{b}.{a}" if b else a
+    fake_modules["sglang.srt.managers.mm_utils"].general_mm_embed_routine = lambda **kw: kw
+    fake_modules["sglang.srt.managers.req_types"].MultimodalDataItem = SimpleNamespace
+    fake_modules["sglang.srt.managers.req_types"].MultimodalProcessorOutput = SimpleNamespace
+    fake_modules["sglang.srt.models.muse_glimmer"].MuseGlimmerForCausalLM = _FakeUpstreamCausalLM
+    fake_modules["sglang.srt.models.muse_glimmer"].MuseGlimmerForConditionalGeneration = _FakeUpstreamConditional
+    fake_modules["sglang.srt.models.muse_glimmer"].MuseGlimmerVisionAdapter = _FakeUpstreamVisionAdapter
+    fake_modules["sglang.srt.models.muse_glimmer"].MuseGlimmerVisionModel = _FakeUpstreamVisionModel
+    fake_modules["sglang.srt.runtime_context"].get_parallel = lambda: SimpleNamespace(tp_size=2)
+    fake_modules["sglang.srt.configs.muse_glimmer_processing"].PROCESSOR_CONFIG_NAME = "processor_config.json"
+    fake_modules["sglang.srt.configs.muse_glimmer_processing"]._load_image_processor_kwargs = lambda *a, **kw: {}
+    fake_modules["sglang.srt.configs.muse_glimmer_processing"].get_aspect_ratio_preserving_size = lambda **kw: (28, 28)
+    fake_modules["sglang.srt.configs.muse_glimmer_processing"].MuseGlimmerImageProcessor = _FakeUpstreamImgProc
+    fake_modules["sglang.srt.configs.muse_glimmer_processing"].MuseGlimmerProcessor = _FakeUpstreamProc
+    fake_modules[
+        "sglang.srt.multimodal.customized_mm_processor_utils"
+    ]._CUSTOMIZED_MM_PROCESSOR = customized_processors
+    fake_modules["sglang.srt.multimodal.modality"].Modality = SimpleNamespace(IMAGE="image", VIDEO="video")
+    fake_modules["sglang.srt.multimodal.processors.base_processor"].MultimodalSpecialTokens = _FakeMMTokens
+    fake_modules["sglang.srt.multimodal.processors.muse_glimmer"].MuseGlimmerMultimodalProcessor = _FakeUpstreamMMProc
+    fake_modules["transformers.vision_utils"].get_vision_cu_seqlens = lambda g: torch.tensor([0, int(g.prod())])
+    fake_modules["transformers.vision_utils"].get_vision_position_ids = lambda g, **kw: torch.zeros(int(g.prod()), 2)
+    fake_modules["transformers.vision_utils"].get_vision_window_index = lambda g, **kw: (
+        torch.arange(int(g.prod())),
+        torch.tensor([0, int(g.prod())]),
+    )
+
+    for name, mod in fake_modules.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    for mod_name in ("relax.models.muse_glimmer.sglang.model", "relax.models.muse_glimmer.sglang.processor"):
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+    sglang_model = importlib.import_module("relax.models.muse_glimmer.sglang.model")
+    sglang_proc = importlib.import_module("relax.models.muse_glimmer.sglang.processor")
+
+    # 1. EntryClass & customized processor registration
+    assert sglang_model.EntryClass == [
+        sglang_model.MuseGlimmerForConditionalGeneration,
+        sglang_model.MuseGlimmerForCausalLM,
+    ]
+    assert customized_processors["muse_glimmer"] is sglang_proc.MuseGlimmerProcessor
+    assert sglang_proc.MuseGlimmerMultimodalProcessor.models == [sglang_model.MuseGlimmerForConditionalGeneration]
+
+    # 2. 1.5 ij vs 1.0 xy bilinear position lookup on non-square grid
+    grid = torch.tensor([[1, 4, 8]])
+    idx_ij, _ = sglang_model._muse_glimmer_bilinear_pos_embed_lookup(grid, 32, use_ij_pos_encoding=True)
+    idx_xy, _ = sglang_model._muse_glimmer_bilinear_pos_embed_lookup(grid, 32, use_ij_pos_encoding=False)
+    assert not torch.equal(idx_ij, idx_xy)
+
+    # 3. _restore_weightless_norms restores has_weight=False norms to 1.0 without touching affine norms
+    lm = sglang_model.MuseGlimmerForCausalLM(SimpleNamespace())
+    lm.embed_norm.weight.data.zero_()
+    lm.affine_norm.weight.data.fill_(2.5)
+    lm.load_weights([])
+    assert torch.equal(lm.embed_norm.weight, torch.ones(4))
+    assert torch.equal(lm.affine_norm.weight, torch.full((4,), 2.5))
+
+    # 4. _MuseGlimmerEmbedRoutineLM applies embed_norm to text before scatter and skips second norm on input_embeds
+    embed_norm_calls = []
+
+    def _counting_norm(x):
+        embed_norm_calls.append(x.shape)
+        return x * 2.0
+
+    embed_tokens = torch.nn.Embedding(16, 4)
+    torch.nn.init.ones_(embed_tokens.weight)
+    fake_inner = SimpleNamespace(
+        embed_tokens=embed_tokens,
+        embed_norm=_counting_norm,
+        layers=[lambda pos, h, fb: h + 1.0],
+        norm=lambda h: h,
+        layers_to_capture=(),
+    )
+    lm_view = sglang_model._MuseGlimmerEmbedRoutineLM(fake_inner)
+    text_embeds = lm_view.get_input_embeddings()(torch.tensor([1, 2]))
+    assert torch.equal(text_embeds, torch.full((2, 4), 2.0))
+    out = lm_view(None, None, None, input_embeds=text_embeds)
+    assert len(embed_norm_calls) == 1
+    assert torch.equal(out, torch.full((2, 4), 3.0))
+
+    # 5. _expand_input_ids preserves <|image_start|> and <|image_end|> wrappers
+    mm_proc = sglang_proc.MuseGlimmerMultimodalProcessor.__new__(sglang_proc.MuseGlimmerMultimodalProcessor)
+    mm_proc.image_start_token_id = 200084
+    mm_proc.image_end_token_id = 200085
+    expanded = mm_proc._expand_input_ids([1, 200080, 2, 200080, 3], [2, 3], 200080)
+    assert expanded == [1, 200084, 200080, 200080, 200085, 2, 200084, 200080, 200080, 200080, 200085, 3]
+
+    # 6. Shard P2P adapter recognizes external relax.models.muse_glimmer.sglang.model class
+    assert tp_shard_adapters.needs_native_refresh(lm) is True

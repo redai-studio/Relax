@@ -456,7 +456,7 @@ def needs_native_refresh(model) -> bool:
         "KimiK3LinearForCausalLM",
     ):
         return True
-    if mod.startswith("sglang.srt.models.muse_glimmer") and name in (
+    if "muse_glimmer" in mod and name in (
         "MuseGlimmerForCausalLM",
         "MuseGlimmerForConditionalGeneration",
     ):
