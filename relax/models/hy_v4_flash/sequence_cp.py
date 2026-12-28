@@ -14,6 +14,7 @@ import torch.distributed as dist
 from torch import Tensor
 
 from .attention import PACKED_TOKEN_LIMIT, Attention, Indexer, attend, join_rows, rotate
+from .images import image_token_count
 from .routing import exchange, gather_rows
 
 
@@ -45,7 +46,7 @@ def local_image_features(
     for n, images in zip(lengths, layout, strict=False):
         spans = _spans(n, cp)
         for start, h, w in images:
-            size = h // 2 * (w // 2 + 1)
+            size = image_token_count(h, w)
             for half, (lo, hi) in enumerate(spans):
                 a, b = max(start, lo), min(start + size, hi)
                 if a < b:
@@ -405,7 +406,7 @@ def absorbed_attention(
             logits = torch.einsum("qhd,kd->hqk", q[s], keys) * scale
             mask = (ids[:, :, None] == torch.arange(len(keys), device=keys.device)[None, None]).any(1)
             logits.masked_fill_(~mask, -torch.inf)
-            probs = torch.cat((logits, sink[:, None, None].expand(-1, n, 1)), -1).softmax(-1)[..., :-1]
+            probs = torch.cat((logits, sink[:, None, None].expand(-1, n, 1)), -1).softmax(-1)[..., :-1].to(keys.dtype)
             ctx = torch.einsum("hqk,kd->qhd", probs, keys[:, : latent.size(-1)])
         outputs.append(torch.bmm(ctx.transpose(0, 1), wv.transpose(1, 2)).transpose(0, 1))
     return layer._gated_output(x, join_rows(outputs).flatten(1), None)
@@ -453,7 +454,9 @@ def sequence_attention(
                 Flash4.apply(q, k, v, layer.learnable_sink_param, cu, half + halo, layer.window, None, cache, j)
             )
         return layer._gated_output(x, join_rows(chunks).flatten(1), None)
-    q, k, v, _, _ = layer._project(x, positions, coords, packed=x.is_cuda)
+    q, k, v, _, _ = layer._project(
+        x, positions, coords, packed=x.is_cuda and (layer.nope, layer.rope, layer.v) == (192, 64, 256)
+    )
     sink = layer.learnable_sink_param.chunk(c)[cp.rank()]
     chunks = []
     spans = zip(q.split(lengths), k.split(lengths), v.split(lengths), strict=True)

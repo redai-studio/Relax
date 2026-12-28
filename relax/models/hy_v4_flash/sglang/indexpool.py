@@ -20,9 +20,6 @@ from sglang.srt.layers.attention.dsa.kpool_fp8_index import _hadamard128
 
 
 INDEX_DIM = 128
-ROPE_DIM = 64
-FP8_MAX = 448.0
-TOKENS_PER_PAGE = 64
 
 
 @triton.jit

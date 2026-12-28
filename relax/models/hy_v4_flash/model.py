@@ -118,6 +118,7 @@ class LatentMoE(nn.Module):
             logits = router_gating_linear(x, weight, None, torch.float32)
             if (
                 replay is not None
+                and replay.get("recompute", True)
                 and x.is_cuda
                 and x.dtype == weight.dtype == torch.bfloat16
                 and len(x) <= PACKED_TOKEN_LIMIT
@@ -130,7 +131,7 @@ class LatentMoE(nn.Module):
             self.cfg.routed_scaling_factor,
             replay.get("ids") if replay is not None else None,
         )
-        if replay is not None:
+        if replay is not None and (replay.get("recompute", True) or replay.get("record_routes")):
             replay["ids"] = chosen
         out = self.experts(self.routed_expert_down_proj(x), chosen, weights, replay)
         return self.routed_expert_up_proj(out)
@@ -181,7 +182,8 @@ class Block(nn.Module):
                 preserve_rng_state=False,
             )
         else:
-            a = self.self_attn(a, lengths, coordinates, packing, replay)
+            attn_replay = replay if replay is not None and replay.get("recompute", True) else None
+            a = self.self_attn(a, lengths, coordinates, packing, attn_replay)
         x = self.hc_attn_layer.residual(x, a, post)
         b, post = self.hc_mlp_layer(x)
         b = self.post_attention_layernorm(b)
@@ -389,7 +391,9 @@ class Stage(nn.Module):
             if (checkpoint_layer and restore is not None and x.requires_grad) or (
                 not checkpoint_layer and owner_tokens is not None
             ):
-                replay = {}
+                replay = {"recompute": checkpoint_layer}
+                if profile:
+                    replay["record_routes"] = True
                 if owner_tokens is not None and hasattr(layer, "engram_layer"):
                     replay["owner_tokens"] = owner_tokens
                 if buffer is not None:
@@ -421,10 +425,12 @@ class Stage(nn.Module):
                     )
                 if previous is not None:
                     torch.cuda.current_stream(x.device).wait_event(previous.written)
-                if profile and replay is not None and "ids" in replay:
-                    routes[key] = replay["ids"]
             else:
                 x = layer(x, ids, pos, lengths, coordinates, packing, replay)
+            if profile and replay is not None and "ids" in replay:
+                routes[key] = replay["ids"]
+            if not checkpoint_layer and replay is not None:
+                replay.clear()
         if profile:
             from .route_profile import write_counts
 

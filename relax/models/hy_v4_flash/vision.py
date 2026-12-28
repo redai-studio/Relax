@@ -13,6 +13,8 @@ from transformers.models.siglip.modeling_siglip import SiglipEncoder, SiglipVisi
 
 from relax.utils.data.seqlen_balancing import lpt_partitions
 
+from .images import image_token_count
+
 
 class VisionTower(nn.Module):
     def __init__(self, cfg: Any):
@@ -47,8 +49,7 @@ class VisionTower(nn.Module):
         """Batch equal grids without allowing attention across images."""
         p = self.cfg.patch_size
         conv = self.embeddings.patch_embedding
-        positions = torch.arange(1, self.edge**2 + 1, device=conv.weight.device)
-        grid = self.embeddings.position_embedding(positions).reshape(1, self.edge, self.edge, -1)
+        grid = self.embeddings.position_embedding.weight[1:].reshape(1, self.edge, self.edge, -1)
         grid = grid.permute(0, 3, 1, 2).float()
         groups = {}
         for i in indices:
@@ -84,7 +85,7 @@ class VisionTower(nn.Module):
         bins = lpt_partitions(sizes, min(len(shapes), cp.size()))
         bins.extend([] for _ in range(cp.size() - len(bins)))
         # Include a newline per merged row. Empty ranks still join the gather.
-        lengths = [h // 2 * (w // 2 + 1) for h, w in shapes]
+        lengths = [image_token_count(h, w) for h, w in shapes]
         counts = [sum(lengths[i] for i in group) for group in bins]
         local = self.perceive.image_newline.new_zeros(max(counts), self.cfg.out_hidden_size)
         rank = cp.rank()

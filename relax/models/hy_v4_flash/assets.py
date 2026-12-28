@@ -72,7 +72,11 @@ def check_base(directory: Path, base: Path, *, record: bool = False) -> None:
     elif record:
         directory.mkdir(parents=True, exist_ok=True)
         tmp = directory / f".{RECORD}.{uuid4().hex}"
-        tmp.write_text(json.dumps(identity, sort_keys=True))
-        tmp.replace(path_record)
+        try:
+            tmp.write_text(json.dumps(identity, sort_keys=True))
+            tmp.replace(path_record)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
     else:
         raise ValueError("Missing Hy4 frozen base identity")

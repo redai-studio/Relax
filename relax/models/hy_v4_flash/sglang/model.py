@@ -13,7 +13,6 @@ adds:
 * latent routed experts and sandwich norms after every attention and FFN block.
 """
 
-import logging
 from copy import copy
 from typing import Iterable, Optional
 
@@ -90,10 +89,7 @@ from relax.models.hy_v4_flash.sglang.hy4_ihc import (
 from relax.models.hy_v4_flash.sglang.vision import HYV4VisionTransformer
 
 
-logger = logging.getLogger(__name__)
-
 INDEX_DIM = 128
-FP8_MAX = 448.0
 
 
 def _maybe_all_reduce(x: torch.Tensor) -> torch.Tensor:
@@ -633,7 +629,6 @@ class FlashEngramHasher(EngramHasher):
         self.pad_id = 0
         self.history: Optional[torch.Tensor] = None
         self.pad_row = 0
-        self.image_token_id = None
         self.visual_token_ids: tuple[int, ...] = ()
         self._cpu_hash_params = None
         self._loaded = False
@@ -746,10 +741,11 @@ class FlashEngramHasher(EngramHasher):
             rolling = torch.bitwise_xor(rolling, products[..., i])
             hashes.append(rolling[..., None] % self.primes[None, :, i - 1])
         hash_ids = torch.cat(hashes, -1) + self.offsets[None]
-        no_hash = input_ids == self.pad_token_id
+        current = tokens[:, 0]
+        no_hash = current == self.pad_token_id
         if self.visual_token_ids:
             for token_id in self.visual_token_ids:
-                no_hash |= input_ids == token_id
+                no_hash |= current == token_id
         hash_ids = hash_ids.masked_fill(no_hash[:, None, None], -1)
         if commit_rows is not None and num_tokens:
             last = tokens[commit_last]
@@ -1024,7 +1020,6 @@ class HYV4FlashMoE(nn.Module):
         self.layer_id = layer_id
         self.routed_scaling_factor = config.routed_scaling_factor
         latent = config.routed_expert_hidden_size or config.hidden_size
-        self.latent = latent
         # The checkpoint router is bf16: a bf16 x bf16 -> fp32 GEMM gives the
         # reference's fp32 logits up to summation order, without upcasting x.
         gate_config = copy(config)
@@ -1369,6 +1364,8 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
                 token_id = video_id if item.modality == Modality.VIDEO else image_id
                 for pad in item.padding_values():
                     token_of_pad.setdefault(pad, token_id)
+        if not token_of_pad:
+            return None
         return (
             torch.tensor(list(token_of_pad), dtype=torch.int64, device=device),
             torch.tensor(list(token_of_pad.values()), dtype=torch.int64, device=device),

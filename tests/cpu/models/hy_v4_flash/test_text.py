@@ -1008,3 +1008,67 @@ def test_image_metric_inputs_fallback_without_spans():
     assert grids == [(1, 4, 4)]
     assert exact is None
     assert get_multimodal_token_counts({"image_grid_hws": [[4, 4]]})["image"] == 4
+
+
+def test_sglang_engram_hasher_masks_restored_visual_tokens():
+    from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
+
+    from relax.models.hy_v4_flash.sglang.model import FlashEngramHasher, HYV4FlashForConditionalGeneration
+
+    cfg = SimpleNamespace(
+        engram_layer_ids=[1],
+        engram_max_ngram_size=2,
+        engram_layer_head_vocab_sizes={"1": [[17]]},
+        engram_pad_id=0,
+        engram_seed=0,
+        vocab_size=32,
+    )
+    hasher = FlashEngramHasher(cfg)
+    hasher.visual_token_ids = (12, 13)
+    hasher.load_lookup(torch.arange(32, dtype=torch.int64))
+    hasher.init_history(4, torch.device("cpu"))
+    pad_val = MM_PAD_SHIFT_VALUE + 7
+    input_ids = torch.tensor([3, pad_val, 5], dtype=torch.int64)
+    mode = SimpleNamespace(is_decode_or_idle=lambda: False, is_target_verify=lambda: False)
+    batch = SimpleNamespace(
+        forward_mode=mode,
+        req_pool_indices=torch.tensor([1], dtype=torch.int64),
+        extend_seq_lens=torch.tensor([3], dtype=torch.int64),
+        positions=torch.tensor([0, 1, 2], dtype=torch.int64),
+        engram_history=None,
+        out_cache_loc=None,
+    )
+    mm_pad_ids = (torch.tensor([pad_val], dtype=torch.int64), torch.tensor([12], dtype=torch.int64))
+    hashes = hasher(input_ids, batch, mm_pad_ids=mm_pad_ids)
+    assert (hashes[1] == -1).all()
+    assert (hashes[0] >= 0).all() and (hashes[2] >= 0).all()
+
+    stub = SimpleNamespace(visual_token_ids=(12, 13))
+    empty_batch = SimpleNamespace(
+        forward_mode=SimpleNamespace(is_decode=lambda: False),
+        contains_mm_inputs=lambda: True,
+        mm_inputs=[SimpleNamespace(mm_items=[])],
+    )
+    assert HYV4FlashForConditionalGeneration._mm_pad_ids(stub, empty_batch, torch.device("cpu")) is None
+
+
+def test_selective_replay_does_not_leak_caches_and_permute_common():
+    from relax.models.common.permute import PermuteAlongDim
+    from relax.models.hy_v4_flash.model import LatentMoE
+    from relax.models.hy_v4_flash.sglang.processing import adaptive_resize
+    from relax.models.qwen3_8.ops.gdn_cp_ops import PermuteAlongDim as QwenPermute
+
+    assert PermuteAlongDim is QwenPermute
+    assert adaptive_resize(8, 8, 2) == (32, 32)
+
+    cfg = config()
+    moe = LatentMoE(cfg, None)
+    engram = Engram(cfg, cfg.engram_layer_ids[0], None)
+    engram.bind(torch.arange(cfg.vocab_size), torch.randn(36, 2))
+    x = torch.randn(4, cfg.hidden_size)
+    replay = {"recompute": False}
+    _ = moe(x, replay)
+    assert "router" not in replay and "ids" not in replay
+    streams = torch.randn(4, cfg.hc_mult, cfg.hidden_size)
+    _ = engram(streams, torch.tensor([1, 2, 3, 4]), torch.arange(4), replay)
+    assert "engram" not in replay

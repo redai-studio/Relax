@@ -16,6 +16,34 @@ import torch
 from PIL import Image
 
 
+MAX_ASPECT_RATIO = 200
+
+
+def image_token_count(h: int, w: int) -> int:
+    """Merged vision tokens for a patch grid, including one newline per row."""
+    return h // 2 * (w // 2 + 1)
+
+
+def smart_resize(height: int, width: int, factor: int = 32, min_pixels: int = 4096, max_pixels: int = 4194304):
+    if min(height, width, factor, min_pixels) <= 0 or max_pixels < min_pixels:
+        raise ValueError("Image dimensions and pixel limits must be positive and ordered")
+    if max(height, width) / min(height, width) > MAX_ASPECT_RATIO:
+        raise ValueError(f"Image aspect ratio must not exceed {MAX_ASPECT_RATIO}")
+    h, w = round(height / factor) * factor, round(width / factor) * factor
+    if h * w > max_pixels:
+        scale = math.sqrt(height * width / max_pixels)
+        h = max(factor, math.floor(height / scale / factor) * factor)
+        w = max(factor, math.floor(width / scale / factor) * factor)
+    elif h * w < min_pixels:
+        scale = math.sqrt(min_pixels / (height * width))
+        h = math.ceil(height * scale / factor) * factor
+        w = math.ceil(width * scale / factor) * factor
+    h, w = max(h, factor), max(w, factor)
+    if h * w > max_pixels:
+        raise ValueError("Image aspect ratio and patch rounding exceed max_pixels")
+    return h, w
+
+
 def load_tokenizer(name_or_path: str, config: dict, **kwargs: Any) -> Any:
     from transformers import AutoTokenizer
 
@@ -41,17 +69,8 @@ class ImageProcessor:
     def _patches(self, image: Image.Image) -> tuple[torch.Tensor, int, int]:
         spec = self.image_processor
         p = spec.patch_size
-        f = p * spec.merge_size
         w, h = image.size
-        if min(w, h) <= 0 or max(w, h) > min(w, h) * 200:
-            raise ValueError("Invalid HY4 image aspect ratio")
-        height, width = max(1, round(h / f)) * f, max(1, round(w / f)) * f
-        if height * width > spec.max_pixels:
-            scale = math.sqrt(spec.max_pixels / (h * w))
-            height, width = max(1, math.floor(h * scale / f)) * f, max(1, math.floor(w * scale / f)) * f
-        elif height * width < spec.min_pixels:
-            scale = math.sqrt(spec.min_pixels / (h * w))
-            height, width = math.ceil(h * scale / f) * f, math.ceil(w * scale / f) * f
+        height, width = smart_resize(h, w, p * spec.merge_size, spec.min_pixels, spec.max_pixels)
         rgb = image.convert("RGB").resize((width, height), resample=spec.resample)
         x = torch.from_numpy(np.array(rgb)).float().div_(255)
         x = (x - torch.tensor(spec.image_mean)) / torch.tensor(spec.image_std)
@@ -72,7 +91,7 @@ class ImageProcessor:
                 expanded.append(token)
                 continue
             patches, h, w = self._patches(images[len(grids)])
-            size = h // 2 * (w // 2 + 1)
+            size = image_token_count(h, w)
             spans.append((len(expanded), size))
             grids.append((h, w))
             pixels.append(patches)
@@ -101,7 +120,7 @@ def pack_images(samples, lengths, *, qkv_format: str, is_pipeline_first_stage: b
                     min(h, w) < 2
                     or h % 2
                     or w % 2
-                    or size != h // 2 * (w // 2 + 1)
+                    or size != image_token_count(h, w)
                     or start < last
                     or start + size > length
                 ):

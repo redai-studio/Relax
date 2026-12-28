@@ -5,6 +5,7 @@
 The launcher only needs Python.
 """
 
+import fcntl
 import json
 import os
 import sys
@@ -22,8 +23,14 @@ def write_counts(root: str, routes: dict, cp, width: int) -> None:
     counts.scatter_add_(1, ids, torch.ones_like(ids))
     dist.all_reduce(counts, group=cp)
     if cp.rank() == 0:
-        with (Path(root) / f"stage-{min(map(int, routes))}.jsonl").open("a") as out:
-            print(json.dumps(dict(zip(routes, counts.tolist(), strict=True))), file=out)
+        path = Path(root)
+        path.mkdir(parents=True, exist_ok=True)
+        with (path / f"stage-{min(map(int, routes))}.jsonl").open("a") as out:
+            fcntl.flock(out.fileno(), fcntl.LOCK_EX)
+            try:
+                print(json.dumps(dict(zip(routes, counts.tolist(), strict=True))), file=out, flush=True)
+            finally:
+                fcntl.flock(out.fileno(), fcntl.LOCK_UN)
 
 
 def aggregate(root: Path, max_tokens: int = 262144) -> dict[str, list[int]]:

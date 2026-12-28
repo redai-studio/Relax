@@ -40,7 +40,8 @@ class Combine(torch.autograd.Function):
         if len(x):
             _scale[(len(x),)](x, weights, scaled, None, None, False)
         result = buffer.combine(scaled, handle)[0]
-        replay["combined"] = result
+        if replay.get("recompute", True):
+            replay["combined"] = result
         return result
 
     @staticmethod

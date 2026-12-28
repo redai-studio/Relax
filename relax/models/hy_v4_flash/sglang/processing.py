@@ -44,28 +44,7 @@ from transformers.processing_utils import (
 from transformers.video_processing_utils import BaseVideoProcessor
 from transformers.video_utils import VideoMetadata, make_batched_videos
 
-
-MAX_ASPECT_RATIO = 200
-
-
-def smart_resize(height, width, factor=32, min_pixels=4096, max_pixels=4194304):
-    if min(height, width, factor, min_pixels) <= 0 or max_pixels < min_pixels:
-        raise ValueError("Image dimensions and pixel limits must be positive and ordered")
-    if max(height, width) / min(height, width) > MAX_ASPECT_RATIO:
-        raise ValueError(f"Image aspect ratio must not exceed {MAX_ASPECT_RATIO}")
-    h, w = round(height / factor) * factor, round(width / factor) * factor
-    if h * w > max_pixels:
-        scale = math.sqrt(height * width / max_pixels)
-        h = max(factor, math.floor(height / scale / factor) * factor)
-        w = max(factor, math.floor(width / scale / factor) * factor)
-    elif h * w < min_pixels:
-        scale = math.sqrt(min_pixels / (height * width))
-        h = math.ceil(height * scale / factor) * factor
-        w = math.ceil(width * scale / factor) * factor
-    h, w = max(h, factor), max(w, factor)
-    if h * w > max_pixels:
-        raise ValueError("Image aspect ratio and patch rounding exceed max_pixels")
-    return h, w
+from relax.models.hy_v4_flash.images import smart_resize
 
 
 def patchify(frames: torch.Tensor, patch_size: int) -> torch.Tensor:
@@ -200,7 +179,7 @@ def adaptive_resize(
     factor = patch_size * merge_size
     if min(height, width, num_frames, factor, max_pixels) <= 0:
         raise ValueError("Video dimensions, frame count and pixel budget must be positive")
-    frame_tokens = height * width // factor**2 + max(height, width) // factor
+    frame_tokens = max(1, height * width // factor**2 + max(height, width) // factor)
     budget = max(
         1,
         max_pixels // factor**2 - timestamp_token_reserve - timestamp_token_per_frame * num_frames,

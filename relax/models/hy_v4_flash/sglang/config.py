@@ -466,7 +466,8 @@ class HYV4FlashConfig(PretrainedConfig):
             text_config.pop("architectures", None)
             self.text_config = HYV4FlashTextConfig(**text_config)
         elif text_config is None:
-            top_level = {k: v for k, v in kwargs.items() if k in HYV4FlashTextConfig().__dict__}
+            text_fields = set(HYV4FlashTextConfig().__dict__)
+            top_level = {k: v for k, v in kwargs.items() if k in text_fields}
             self.text_config = HYV4FlashTextConfig(**top_level)
         else:
             self.text_config = text_config

@@ -266,7 +266,7 @@ class Engram(nn.Module):
             emb = replay.pop("engram")
         else:
             emb = self._lookup(ids, pos, streams.dtype, replay.get("owner_tokens") if replay is not None else None)
-            if replay is not None:
+            if replay is not None and replay.get("recompute", True):
                 replay["engram"] = emb
         x = self.norm(emb, self.lookup_per_head_norms).flatten(-2)
         key = self.norm(torch.stack([p(x) for p in self.key_projs], 1), self.norm_key)
@@ -366,7 +366,7 @@ class Experts(nn.Module):
         if fast or gather:
             inv, inv2 = plan["permutations"]
         if fast:
-            from relax.models.qwen3_8.ops.gdn_cp_ops import PermuteAlongDim
+            from relax.models.common.permute import PermuteAlongDim
 
             from .mix import Expand, Mix
 

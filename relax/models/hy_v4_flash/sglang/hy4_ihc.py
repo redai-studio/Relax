@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import weakref
+
 import torch
 import triton
 import triton.language as tl
@@ -254,6 +256,7 @@ def _split_hc_fn(hc_fn: torch.Tensor) -> torch.Tensor:
         fn3 = torch.zeros((3, k, 16), dtype=torch.bfloat16, device=hc_fn.device)
         _write_hc_fn(hc_fn, fn3)
         _fn3_cache[key] = fn3
+        weakref.finalize(hc_fn, _fn3_cache.pop, key, None)
     return fn3
 
 
@@ -312,10 +315,13 @@ def hy4_ihc_post_pre_norm(
     token_blocked = T >= _IHC_TOKEN_BLOCKED_MIN_T
     if out_norm_weight is not None and (output is None or token_blocked):
         raise ValueError("the output RMSNorm is fused only into a small-batch post")
-    use_dot = T >= _IHC_DOT_MIN_T and 2 * hc_mult <= 16 and residual.dtype == torch.bfloat16
+    dot_block_k = _IHC_DOT_POST_CONFIG[1] if output is not None else _IHC_DOT_BLOCK_K
+    use_dot = (
+        T >= _IHC_DOT_MIN_T and 2 * hc_mult <= 16 and residual.dtype == torch.bfloat16 and k_total % dot_block_k == 0
+    )
     fn3 = _split_hc_fn(hc_fn) if use_dot else None
     if use_dot:
-        block_k = _IHC_DOT_POST_CONFIG[1] if output is not None else _IHC_DOT_BLOCK_K
+        block_k = dot_block_k
     else:
         block_k = _IHC_TOKEN_BLOCK_K if token_blocked else 1024
     hc_pow2 = triton.next_power_of_2(hc_mult)
