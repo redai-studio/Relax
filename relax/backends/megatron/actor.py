@@ -148,7 +148,6 @@ from .fsdp_pp_patch import check_fsdp_pp_checkpoint_support
 from .initialize import init, is_megatron_main_rank
 from .loss import compute_advantages_and_returns, get_log_probs_and_entropy, get_values
 from .model import flush_resident_sft_param_sync, forward_only, initialize_model_and_optimizer, save, train
-from .param_scopes import configure_qwen38_flops_counter
 from .reference_integrity import (
     DPOReferenceIdentity,
     canonical_tensor_sha256,
@@ -572,7 +571,6 @@ class MegatronTrainRayActor(TrainRayActor):
         if role == "actor":
             from relax.utils.record_function_tags import install_record_function_tags
 
-            configure_qwen38_flops_counter(self.flops_counter, self.model, get_gloo_group())
             install_record_function_tags(args, self.model)
             if Envs.RELAX_QWEN38_RETAIN_QSA_ATTENTION:
                 from relax.models.qwen3_8.qsa_attention_recompute import configure as configure_qsa_attention_retention
