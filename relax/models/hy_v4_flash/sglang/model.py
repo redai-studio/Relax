@@ -15,7 +15,7 @@ adds:
 
 import logging
 from copy import copy
-from typing import Iterable, Optional, Tuple
+from typing import Iterable, Optional
 
 import numpy as np
 import torch
@@ -1443,7 +1443,7 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
             elif isinstance(module, HYV4HCLayer):
                 refresh_hc_fn(module.hc_pre.hc_fn.weight)
 
-    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         model = self.model
 
         vision_weights = []

@@ -2,7 +2,7 @@
 
 import asyncio
 import re
-from typing import List, Optional
+from typing import Optional
 
 import torch
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
@@ -31,9 +31,9 @@ PARTIAL_PLACEHOLDER_ERROR = "HYV4 VL prompt has a partial or already-expanded me
 
 
 def get_hy_v4_vl_mrope_positions(
-    input_ids: List[int],
-    image_grid_thw: List[List[int]],
-    video_grid_thw: List[List[int]],
+    input_ids: list[int],
+    image_grid_thw: list[list[int]],
+    video_grid_thw: list[list[int]],
     hf_config: HYV4FlashConfig,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     tokens = torch.tensor(input_ids, dtype=torch.long)
@@ -104,7 +104,7 @@ def get_hy_v4_vl_mrope_positions(
     return positions, torch.tensor([[delta]], dtype=torch.long)
 
 
-def _collect_grids(mm_items: List[MultimodalDataItem], modality: Modality, key: str) -> List[List[int]]:
+def _collect_grids(mm_items: list[MultimodalDataItem], modality: Modality, key: str) -> list[list[int]]:
     grids = []
     for item in mm_items:
         if item.modality != modality:
@@ -176,7 +176,7 @@ class HYV4VLMultimodalProcessor(SGLangBaseProcessor):
                 parts.append(part)
         return "".join(parts), counts
 
-    def _normalize_id_prompt(self, input_ids: List[int], rid) -> tuple[str, list, dict]:
+    def _normalize_id_prompt(self, input_ids: list[int], rid) -> tuple[str, list, dict]:
         counts = {Modality.IMAGE: 0, Modality.VIDEO: 0}
         canonical_ids, parts, text_run = [], [], []
         index = 0
@@ -200,13 +200,13 @@ class HYV4VLMultimodalProcessor(SGLangBaseProcessor):
         parts.append(self._decode_text_run(text_run))
         return "".join(parts), canonical_ids, counts
 
-    def _decode_text_run(self, token_ids: List[int]) -> str:
+    def _decode_text_run(self, token_ids: list[int]) -> str:
         # Decoded per run: special tokens decoded together can gain separators.
         return self._tokenizer.decode(token_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
 
     def _canonicalize_prompt(
         self, input_text, num_images: int, num_videos: int, rid
-    ) -> tuple[str, Optional[List[int]]]:
+    ) -> tuple[str, Optional[list[int]]]:
         canonical_ids = None
         if isinstance(input_text, list):
             text, canonical_ids, counts = self._normalize_id_prompt(input_ids=input_text, rid=rid)
@@ -246,7 +246,7 @@ class HYV4VLMultimodalProcessor(SGLangBaseProcessor):
             )
         )
 
-    def resolve_image_token_counts(self, images: List) -> List[int]:
+    def resolve_image_token_counts(self, images: list) -> list[int]:
         counts = []
         for image in images:
             height, width = tuple(image.shape[-2:]) if isinstance(image, torch.Tensor) else (image.height, image.width)
@@ -256,7 +256,7 @@ class HYV4VLMultimodalProcessor(SGLangBaseProcessor):
             counts.append(vision_token_count((1, grid_h, grid_w), self.hf_config.vision_config, "image"))
         return counts
 
-    def _restore_hashed_pads(self, input_ids: List[int], mm_items: List[MultimodalDataItem]) -> List[int]:
+    def _restore_hashed_pads(self, input_ids: list[int], mm_items: list[MultimodalDataItem]) -> list[int]:
         # The scheduler fallback sees ids whose visual spans hold per-item pad values.
         input_ids = list(input_ids)
         for item in mm_items:
@@ -280,7 +280,7 @@ class HYV4VLMultimodalProcessor(SGLangBaseProcessor):
 
     async def process_mm_data_async(
         self,
-        image_data: List[str | bytes],
+        image_data: list[str | bytes],
         input_text,
         request_obj,
         *args,
