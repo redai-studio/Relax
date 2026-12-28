@@ -10,7 +10,9 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
+import torch
 
+from relax.utils import device
 from relax.utils.straggler import megatron_adapter
 from relax.utils.straggler import relax_integration as integration
 from relax.utils.straggler.analysis.detector import WindowReport
@@ -121,8 +123,6 @@ class _FakeBackend:
 
 
 def _use_backend(monkeypatch, backend, available=True):
-    from relax.utils import device
-
     monkeypatch.setattr(device, "device_module", backend)
     monkeypatch.setattr(device, "is_available", lambda: available)
     monkeypatch.setattr(device, "get_device_name", lambda: "npu")
@@ -136,9 +136,6 @@ def test_timing_events_come_from_the_active_accelerator(monkeypatch):
 
 
 def test_timing_events_on_cuda_are_device_generic_events(monkeypatch):
-    torch = pytest.importorskip("torch")
-    from relax.utils import device
-
     built = []
     monkeypatch.setattr(device, "get_device_name", lambda: "cuda")
     monkeypatch.setattr(torch, "Event", lambda **kwargs: built.append(kwargs))
@@ -373,7 +370,7 @@ def test_the_calls_of_one_forward_only_number_their_micro_batches_in_order(monke
     monkeypatch.setattr(integration, "_PROFILER", profiler)
     integration.straggler_timers("forward_only", _vpp_model(), [4, 2])
     _, table, _ = profiler.collector.recorder._schedule
-    assert list(table) == _TABLE_4 + [(4, 0), (5, 0), (4, 1), (5, 1)]
+    assert list(table) == [*_TABLE_4, (4, 0), (5, 0), (4, 1), (5, 1)]
 
 
 def test_without_a_count_no_schedule_is_noted(monkeypatch):

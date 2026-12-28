@@ -4,15 +4,13 @@ timed, and the forward / backward brackets they record, with and without
 activation recompute."""
 
 import pytest
+import torch
+from torch import nn
+from torch.utils.checkpoint import checkpoint
 
-
-torch = pytest.importorskip("torch")
-from torch import nn  # noqa: E402
-from torch.utils.checkpoint import checkpoint  # noqa: E402
-
-from relax.utils.straggler.core.modules import module_block  # noqa: E402
-from relax.utils.straggler.megatron_adapter import MODULE_NAMES  # noqa: E402
-from relax.utils.straggler.megatron_adapter import module_timers as ModuleTimers  # noqa: E402
+from relax.utils.straggler.core.modules import module_block
+from relax.utils.straggler.megatron_adapter import MODULE_NAMES
+from relax.utils.straggler.megatron_adapter import module_timers as ModuleTimers
 
 
 class _Sink:

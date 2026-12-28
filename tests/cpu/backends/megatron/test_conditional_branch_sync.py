@@ -60,7 +60,9 @@ def test_mixed_vision_forward_preserves_output_and_backward(
 
     monkeypatch.setattr(sync, "_run_dummy_vision", dummy)
     monkeypatch.setenv("RELAX_DISABLE_VISION_BRANCH_SYNC", "0")
-    sync.install_conditional_branch_sync(Namespace(overlap_grad_reduce=overlap_grad, overlap_param_gather=True), model)
+    sync.install_conditional_branch_sync(
+        Namespace(use_megatron_fsdp=False, overlap_grad_reduce=overlap_grad, overlap_param_gather=True), model
+    )
     inputs = torch.tensor([[1.0, 2.0]], requires_grad=True)
     kwargs = {"image_grid_thw": torch.ones(1, 3)} if local_images else {}
     result = model(inputs, **kwargs)
@@ -93,5 +95,7 @@ def test_text_only_opt_out_does_not_wrap_forward(monkeypatch):
     monkeypatch.setenv("RELAX_DISABLE_VISION_BRANCH_SYNC", "1")
     monkeypatch.setattr(sync, "_is_qwen3vl_with_conditional_vision", lambda _: True)
     monkeypatch.setattr(sync, "_rank0_log_info", lambda _: None)
-    sync.install_conditional_branch_sync(Namespace(overlap_grad_reduce=True), model)
+    sync.install_conditional_branch_sync(
+        Namespace(use_megatron_fsdp=False, overlap_grad_reduce=True, overlap_param_gather=False), model
+    )
     assert model.forward == original

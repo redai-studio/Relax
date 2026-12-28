@@ -192,12 +192,12 @@ npm run docs:build
 ## 📚 参考资源
 
 - [VitePress 官方文档](https://vitepress.dev/)
-- [完整部署指南](./DOCS_GUIDE.md)
+- [部署指南](./README.md#deployment)
 - [Markdown 编写指南](https://vitepress.dev/guide/markdown)
 
 ## 🤝 贡献
 
-欢迎贡献文档！请参考 [DOCS_GUIDE.md](../DOCS_GUIDE.md) 了解如何添加和修改文档。
+欢迎贡献文档！请参考 [文档指南](./README.md#adding-new-pages) 了解如何添加和修改文档。
 
 ## 📄 许可证
 

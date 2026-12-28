@@ -15,7 +15,7 @@ import asyncio
 import time
 from argparse import Namespace
 from itertools import cycle
-from typing import Any, List, Optional, Union
+from typing import Any
 
 import httpx
 import ray
@@ -87,9 +87,9 @@ class GenerateRequest(BaseModel):
     sampling_params.
     """
 
-    messages: Union[List[Message], List[dict]]
-    sampling_params: Optional[dict] = None
-    route_key: Optional[str] = None
+    messages: list[Message] | list[dict]
+    sampling_params: dict | None = None
+    route_key: str | None = None
 
 
 class GenerateResponse(BaseModel):
@@ -111,8 +111,8 @@ class _EngineCacheState:
     """
 
     def __init__(self) -> None:
-        self.hosts_ports: Optional[list] = None
-        self.cycle: Optional[Any] = None
+        self.hosts_ports: list | None = None
+        self.cycle: Any | None = None
         self.refreshed_at: float = 0.0
 
     def invalidate(self) -> None:
@@ -158,11 +158,11 @@ class GenRM(Base):
     def __init__(
         self,
         healthy: Any,
-        pg: Optional[Any],
+        pg: Any | None,
         num_gpus: int,
         config: Namespace,
         role: str,
-        runtime_env: Optional[dict] = None,
+        runtime_env: dict | None = None,
     ) -> None:
         """Initialize GenRM service.
 
@@ -185,6 +185,12 @@ class GenRM(Base):
         self.healthy = healthy
         self.role = role
 
+        # Large idle pools can stall the Serve loop during HTTP/1.1 connection assignment.
+        max_idle = Envs.GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS
+        if not 0 <= max_idle <= _GENRM_HTTP_MAX_CONNECTIONS:
+            raise ValueError(f"GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS must be in [0, {_GENRM_HTTP_MAX_CONNECTIONS}]")
+        self._logger.info("GenRM HTTP max idle connections = %d", max_idle)
+
         # Shared HTTP client for engine calls (avoids per-request connection overhead).
         # Raise pool limits well above httpx's default 100 so one replica can fan out
         # many concurrent engine requests; keepalive_expiry >> the default 5s so
@@ -194,7 +200,7 @@ class GenRM(Base):
             trust_env=False,
             limits=httpx.Limits(
                 max_connections=_GENRM_HTTP_MAX_CONNECTIONS,
-                max_keepalive_connections=_GENRM_HTTP_MAX_CONNECTIONS,
+                max_keepalive_connections=max_idle,
                 keepalive_expiry=600,
             ),
         )
@@ -304,7 +310,7 @@ class GenRM(Base):
             raise HTTPException(status_code=400, detail="Invalid rollout Judge request") from error
         return await self._rollout_chat(payload)
 
-    def _resolve_instance_key(self, route_key: Optional[str]) -> str:
+    def _resolve_instance_key(self, route_key: str | None) -> str:
         if route_key is None and len(self.genrm_managers) == 1:
             return next(iter(self.genrm_managers))
         key = route_key or _DEFAULT_INSTANCE_KEY
@@ -314,7 +320,7 @@ class GenRM(Base):
             )
         return key
 
-    def _pick_engine(self, route_key: Optional[str]) -> tuple[str, int, str, int]:
+    def _pick_engine(self, route_key: str | None) -> tuple[str, int, str, int]:
         """Round-robin one live engine of the instance selected by
         ``route_key``, refreshing that instance's cache if it was dropped."""
         key = self._resolve_instance_key(route_key)
@@ -339,7 +345,7 @@ class GenRM(Base):
         return await asyncio.to_thread(encode_generation_ids, self.tokenizers[key], messages, **chat_template_kwargs)
 
     async def _call_engine(
-        self, route_key: Optional[str], messages: list[dict], sampling_params: Optional[dict] = None
+        self, route_key: str | None, messages: list[dict], sampling_params: dict | None = None
     ) -> str:
         """Generate judge text on an engine of the selected instance."""
         key, _, host, port = self._pick_engine(route_key)
@@ -453,7 +459,7 @@ class GenRM(Base):
             return {"service": "genrm", **instances[_DEFAULT_INSTANCE_KEY]}
         return {"service": "genrm", "instances": instances}
 
-    def get_genrm_manager(self, route_key: Optional[str] = None) -> Any:
+    def get_genrm_manager(self, route_key: str | None = None) -> Any:
         """Get one GenRM manager by route key.
 
         Omitting ``route_key`` remains supported when exactly one instance is

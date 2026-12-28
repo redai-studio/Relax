@@ -502,9 +502,8 @@ def test_reference_tq_topology_cache_preserves_thread_restore_and_fallback(monke
     for module in (client, storage):
         with module.limit_pytorch_auto_parallel_threads(8):
             pass
-    with pytest.raises(RuntimeError, match="body failed"):
-        with client.limit_pytorch_auto_parallel_threads(8):
-            raise RuntimeError("body failed")
+    with pytest.raises(RuntimeError, match="body failed"), client.limit_pytorch_auto_parallel_threads(8):
+        raise RuntimeError("body failed")
     for target in (None, 32):
         with client.limit_pytorch_auto_parallel_threads(target, info="fallback"):
             pass

@@ -74,7 +74,6 @@ def _drained(runtime):
 
 def check_local_ray_otel(collector, monkeypatch):
     """Run the real source/driver check in the isolated child process."""
-
     if ray.is_initialized():
         pytest.fail("This test must own an isolated local Ray cluster; an existing cluster was left unchanged")
     for name in tuple(os.environ):
@@ -169,7 +168,6 @@ def check_local_ray_otel(collector, monkeypatch):
 
 def test_real_ray_source_context_reaches_driver_runtime_and_otlp_once():
     """Preserve Ray clusters initialized by other modules during collection."""
-
     was_initialized = ray.is_initialized()
     child_env = os.environ.copy()
     child_env.pop("RAY_ADDRESS", None)

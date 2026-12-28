@@ -76,7 +76,9 @@ def _worker(rank: int, root: str) -> None:
     reference.load_state_dict(model.state_dict())
     # Only model recognition is isolated; dummy vision, autograd and DDP are real.
     sync._is_qwen3vl_with_conditional_vision = lambda module: isinstance(module, Model)
-    sync.install_conditional_branch_sync(Namespace(overlap_grad_reduce=True), model)
+    sync.install_conditional_branch_sync(
+        Namespace(use_megatron_fsdp=False, overlap_grad_reduce=True, overlap_param_gather=False), model
+    )
     for parameter in model.parameters():
         set_defaults_if_not_set_tensor_model_parallel_attributes(parameter)
     ddp = DistributedDataParallel(

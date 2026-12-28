@@ -344,41 +344,41 @@ class NativeReplayRecorder:
 
     def _writer_loop(self) -> None:
         try:
-            with (self.stream_dir / "events.jsonl").open("xb") as self._journal:
-                with (self.stream_dir / "input-deltas.bin").open("xb") as self._tokens:
-                    while True:
+            with (
+                (self.stream_dir / "events.jsonl").open("xb") as self._journal,
+                (self.stream_dir / "input-deltas.bin").open("xb") as self._tokens,
+            ):
+                while True:
+                    with self._condition:
+                        self._condition.wait_for(lambda: self._queue or self._closing or self._status_dirty)
+                        dirty, self._status_dirty = self._status_dirty, False
+                        item = self._queue.popleft() if self._queue else None
+                        done = self._closing and item is None
+                    if dirty:
+                        self._write_incomplete("recording gap or capture error")
+                    if done:
+                        break
+                    if item is None:
+                        continue
+                    record, size = item
+                    try:
+                        if not self._failed:
+                            self._write_record(record)
+                            self._stats["written_records"] += 1
+                        else:
+                            self._stats["dropped_records"] += 1
+                    except Exception as error:
+                        self._failed = True
+                        self._stats["io_errors" if isinstance(error, OSError) else "capture_errors"] += 1
+                        logger.error("Native replay writer failed (%s); stream stays INCOMPLETE", type(error).__name__)
+                    finally:
                         with self._condition:
-                            self._condition.wait_for(lambda: self._queue or self._closing or self._status_dirty)
-                            dirty, self._status_dirty = self._status_dirty, False
-                            item = self._queue.popleft() if self._queue else None
-                            done = self._closing and item is None
-                        if dirty:
-                            self._write_incomplete("recording gap or capture error")
-                        if done:
-                            break
-                        if item is None:
-                            continue
-                        record, size = item
-                        try:
-                            if not self._failed:
-                                self._write_record(record)
-                                self._stats["written_records"] += 1
-                            else:
-                                self._stats["dropped_records"] += 1
-                        except Exception as error:
-                            self._failed = True
-                            self._stats["io_errors" if isinstance(error, OSError) else "capture_errors"] += 1
-                            logger.error(
-                                "Native replay writer failed (%s); stream stays INCOMPLETE", type(error).__name__
-                            )
-                        finally:
-                            with self._condition:
-                                self._queued_bytes -= size
-                                self._condition.notify_all()
-                    self._journal.flush()
-                    self._tokens.flush()
-                    os.fsync(self._journal.fileno())
-                    os.fsync(self._tokens.fileno())
+                            self._queued_bytes -= size
+                            self._condition.notify_all()
+                self._journal.flush()
+                self._tokens.flush()
+                os.fsync(self._journal.fileno())
+                os.fsync(self._tokens.fileno())
             with self._condition:
                 eligible = self._can_complete_locked()
             if eligible:
@@ -470,54 +470,49 @@ def iter_native_replay_events(stream_dir: str | Path, *, require_complete: bool 
     previous: dict[str, tuple[int, array]] = {}
     open_requests: set[int] = set()
     last_seq = -1
-    with (root / "input-deltas.bin").open("rb") as tokens_file:
-        with (root / "events.jsonl").open("rb") as journal:
-            for line in journal:
-                if not line.endswith(b"\n"):
-                    raise NativeReplayError("truncated native replay journal")
-                record = json.loads(line)
-                if not isinstance(record.get("seq"), int) or record["seq"] <= last_seq:
-                    raise NativeReplayError("native replay sequence is not increasing")
-                last_seq = record["seq"]
-                if record["type"] == "request":
-                    delta = record["input_delta"]
-                    base = previous.get(record["session_id"])
-                    if delta["base_seq"] is None:
-                        if delta["base_length"] != 0:
-                            raise NativeReplayError("native replay root has a nonempty base")
-                        prefix = []
-                    else:
-                        if (
-                            base is None
-                            or base[0] != delta["base_seq"]
-                            or not 0 <= delta["base_length"] <= len(base[1])
-                        ):
-                            raise NativeReplayError("missing or invalid native replay prefix base")
-                        prefix = base[1][: delta["base_length"]].tolist()
-                    if delta["suffix_offset"] < 0 or delta["suffix_count"] < 0:
-                        raise NativeReplayError("invalid native replay suffix range")
-                    tokens_file.seek(delta["suffix_offset"])
-                    raw = tokens_file.read(delta["suffix_count"] * 4)
-                    if len(raw) != delta["suffix_count"] * 4:
-                        raise NativeReplayError("truncated native replay input delta")
-                    suffix = array("i")
-                    suffix.frombytes(raw)
-                    if sys.byteorder != "little":
-                        suffix.byteswap()
-                    tokens = prefix + suffix.tolist()
-                    input_hash = hashlib.sha256(_token_bytes(array("i", tokens))).hexdigest()
-                    if len(tokens) != delta["input_count"] or input_hash != delta["input_sha256"]:
-                        raise NativeReplayError("reconstructed native replay input checksum mismatch")
-                    record["payload"] = {**record["payload"], "input_ids": tokens}
-                    if record["session_id"] is not None:
-                        previous[record["session_id"]] = (record["seq"], array("i", tokens))
-                    open_requests.add(record["seq"])
-                elif record["type"] in ("response", "exception"):
-                    if record["request_seq"] not in open_requests:
-                        raise NativeReplayError("duplicate or unknown native replay request terminal")
-                    open_requests.remove(record["request_seq"])
-                elif record["type"] == "session":
-                    previous.pop(record["session_id"], None)
-                yield record
+    with (root / "input-deltas.bin").open("rb") as tokens_file, (root / "events.jsonl").open("rb") as journal:
+        for line in journal:
+            if not line.endswith(b"\n"):
+                raise NativeReplayError("truncated native replay journal")
+            record = json.loads(line)
+            if not isinstance(record.get("seq"), int) or record["seq"] <= last_seq:
+                raise NativeReplayError("native replay sequence is not increasing")
+            last_seq = record["seq"]
+            if record["type"] == "request":
+                delta = record["input_delta"]
+                base = previous.get(record["session_id"])
+                if delta["base_seq"] is None:
+                    if delta["base_length"] != 0:
+                        raise NativeReplayError("native replay root has a nonempty base")
+                    prefix = []
+                else:
+                    if base is None or base[0] != delta["base_seq"] or not 0 <= delta["base_length"] <= len(base[1]):
+                        raise NativeReplayError("missing or invalid native replay prefix base")
+                    prefix = base[1][: delta["base_length"]].tolist()
+                if delta["suffix_offset"] < 0 or delta["suffix_count"] < 0:
+                    raise NativeReplayError("invalid native replay suffix range")
+                tokens_file.seek(delta["suffix_offset"])
+                raw = tokens_file.read(delta["suffix_count"] * 4)
+                if len(raw) != delta["suffix_count"] * 4:
+                    raise NativeReplayError("truncated native replay input delta")
+                suffix = array("i")
+                suffix.frombytes(raw)
+                if sys.byteorder != "little":
+                    suffix.byteswap()
+                tokens = prefix + suffix.tolist()
+                input_hash = hashlib.sha256(_token_bytes(array("i", tokens))).hexdigest()
+                if len(tokens) != delta["input_count"] or input_hash != delta["input_sha256"]:
+                    raise NativeReplayError("reconstructed native replay input checksum mismatch")
+                record["payload"] = {**record["payload"], "input_ids": tokens}
+                if record["session_id"] is not None:
+                    previous[record["session_id"]] = (record["seq"], array("i", tokens))
+                open_requests.add(record["seq"])
+            elif record["type"] in ("response", "exception"):
+                if record["request_seq"] not in open_requests:
+                    raise NativeReplayError("duplicate or unknown native replay request terminal")
+                open_requests.remove(record["request_seq"])
+            elif record["type"] == "session":
+                previous.pop(record["session_id"], None)
+            yield record
     if require_complete and (open_requests or last_seq + 1 != final["stats"]["written_records"]):
         raise NativeReplayError("finalized native replay stream has missing records or terminals")

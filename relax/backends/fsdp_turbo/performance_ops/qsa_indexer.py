@@ -4,11 +4,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from itertools import accumulate
+from typing import TYPE_CHECKING
 
 import torch
 from cann_ops_transformer.ops import lightning_indexer, lightning_indexer_metadata
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 IS_NPU_AVAILABLE = hasattr(torch, "npu")

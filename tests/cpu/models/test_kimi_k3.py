@@ -106,6 +106,8 @@ def k3_modules(monkeypatch):
         sequence_parallel: bool = False
         params_dtype: object = torch.float32
         kimi_kda_layers: tuple = (1,)
+        fp8: str | None = None
+        fp8_recipe: object = None
 
         def provide(self, pre_process=None, post_process=None, vp_stage=None):
             model = _LanguageModel(
@@ -827,3 +829,44 @@ def test_kimi_k3_local_embedding_handles_empty_visual_output_without_gather(monk
     output.sum().backward()
     assert features.grad is not None
     assert output.shape == (4, 1, 3)
+
+
+def test_kimi_k3_declares_fp8_unsplit_token_alignment(monkeypatch, k3_modules):
+    from argparse import Namespace
+    from enum import Enum
+
+    from relax.utils.data.packing import vl_cp_document_alignment
+
+    class _FakeFP8Recipe(Enum):
+        mxfp8 = "mxfp8"
+        delayed = "delayed"
+
+    cases = [
+        # fp8 disabled must stay unaligned even if fp8_recipe defaults to mxfp8.
+        ({"fp8": None, "fp8_recipe": "mxfp8", "tensor_model_parallel_size": 1}, 1, 8),
+        ({"fp8": "e4m3", "fp8_recipe": _FakeFP8Recipe.delayed, "tensor_model_parallel_size": 1}, 16, 64),
+        ({"fp8": "e4m3", "fp8_recipe": "mxfp8", "tensor_model_parallel_size": 1}, 32, 128),
+        (
+            {
+                "fp8": "e4m3",
+                "fp8_recipe": _FakeFP8Recipe.mxfp8,
+                "tensor_model_parallel_size": 2,
+                "sequence_parallel": True,
+            },
+            64,
+            256,
+        ),
+    ]
+    for overrides, expected_unsplit, expected_cp4_alignment in cases:
+        model, _, _ = _model(monkeypatch, k3_modules, **overrides)
+        assert model.uses_unsplit_forward is True
+        assert model.unsplit_token_alignment == expected_unsplit
+        args = Namespace(
+            qwen38_sft_mok_packing=False,
+            uses_unsplit_forward=model.uses_unsplit_forward,
+            unsplit_token_alignment=model.unsplit_token_alignment,
+        )
+        assert (
+            vl_cp_document_alignment(args, tp_size=overrides["tensor_model_parallel_size"], cp_size=4)
+            == expected_cp4_alignment
+        )

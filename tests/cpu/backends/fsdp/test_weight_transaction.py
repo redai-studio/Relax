@@ -6,11 +6,9 @@ from __future__ import annotations
 import faulthandler
 import multiprocessing as mp
 import time
-from collections.abc import Callable
 from datetime import timedelta
-from multiprocessing.queues import Queue
-from multiprocessing.synchronize import Event
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
@@ -23,6 +21,12 @@ from relax.backends.fsdp.actor import (
     _raise_weight_sync_errors,
 )
 from relax.models.generative import FullWeightManifest
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from multiprocessing.queues import Queue
+    from multiprocessing.synchronize import Event
 
 
 class _Ref:

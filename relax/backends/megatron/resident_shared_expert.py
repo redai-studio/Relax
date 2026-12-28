@@ -6,11 +6,14 @@ gathers."""
 from __future__ import annotations
 
 import os
-from argparse import Namespace
-from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from relax.utils.env import Envs
+
+
+if TYPE_CHECKING:
+    from argparse import Namespace
+    from collections.abc import Sequence
 
 
 def _verify_runtime_config(config: Any) -> None:

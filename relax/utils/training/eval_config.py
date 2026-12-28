@@ -1,8 +1,11 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 
 _MISSING = object()
@@ -192,7 +195,6 @@ def build_named_prompt_data_configs(
     values: Any, *, flag_name: str = "--eval-prompt-data"
 ) -> list[NamedPromptDataConfig]:
     """Normalize Relax prompt-data CLI values into name/path pairs."""
-
     if not values:
         return []
     items = list(values) if isinstance(values, (list, tuple)) else [values]

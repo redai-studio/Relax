@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import Future
-from typing import Any, Optional
+from typing import Any
 
 import ray
 import requests
@@ -37,7 +37,7 @@ from relax.distributed.ray.engine_env import finalize_engine_env
 from relax.distributed.ray.rollout_scale_types import (
     ScaleInRequest,
     ScaleInStatus,
-    ScaleOutMode,  # noqa: F401 - keep the existing import path
+    ScaleOutMode,  # keep the existing import path
     ScaleOutRequest,
     ScaleOutStatus,
 )
@@ -71,7 +71,7 @@ from relax.utils.metrics.rollout_metrics import (
     compute_mopd_metrics,  # noqa: F401 - keep the existing import path
     compute_perf_metrics_from_samples,
 )
-from relax.utils.misc import load_function
+from relax.utils.misc import PortRangeExhausted, load_function
 from relax.utils.reload_utils import ReloadableMixin
 from relax.utils.s3_model_loader import (
     build_runai_streamer_env_for_load,
@@ -667,7 +667,19 @@ class EngineGroup:
         else:
             # Compute base_port from the maximum cursor across all nodes that
             # this group's engines may land on (conservative: just use global max).
-            base_port = max(port_cursors.values()) if port_cursors else find_available_port(15000)
+            # Multi-node engines start at 20000 to avoid Ray's default worker range
+            # (10002-19999) and GenRM's 16000+ window while staying below Linux's
+            # default ephemeral port range (32768-65535).
+            default_base_port = (
+                _DEFAULT_MULTI_NODE_ROLLOUT_BASE_PORT
+                if self.nodes_per_engine > 1
+                else _DEFAULT_SINGLE_NODE_ROLLOUT_BASE_PORT
+            )
+            base_port = (
+                max(*port_cursors.values(), default_base_port)
+                if port_cursors
+                else find_available_port(default_base_port)
+            )
             addr_and_ports, port_cursors = _allocate_rollout_engine_addr_and_ports_normal(
                 args=self.args,
                 rollout_engines=rollout_engines,
@@ -2096,13 +2108,15 @@ class RolloutManager(ReloadableMixin):
         )
 
     @ray.method(concurrency_group="recover_rollout_engines")
-    def register_recovered_engines(self, synced_actor_ids: list[str]) -> None:
+    def register_recovered_engines(self, synced_actor_ids: list[str]) -> bool:
         """Publish only current recovered generations that completed weight
-        sync."""
+        sync.
+
+        Returns True when no synced engine remains pending registration.
+        """
         synced = set(synced_actor_ids)
         with self._engine_lifecycle_lock:
-            if not self._training_weight_updating:
-                return
+            pending_targets = []
             for srv in self.servers.values():
                 for group in srv.engine_groups:
                     if (
@@ -2120,30 +2134,39 @@ class RolloutManager(ReloadableMixin):
                             or not record.pending_router_registration
                         ):
                             continue
-                        metadata, _, issue = _read_engine_metadata(
-                            group, slot, engine, record, self._engine_actor_states
-                        )
-                        if issue is not None or metadata is None or metadata["url"] is None:
-                            continue
-                        try:
-                            if ray.get(engine.is_evicted.remote(), timeout=5):
-                                continue
-                            if ray.get(engine.register_to_router.remote(), timeout=35) is not True:
-                                raise RuntimeError("Router rejected recovered engine")
-                        except Exception:
-                            logger.warning(
-                                "[Recovery] Router publication failed for actor=%s; retry after next weight sync",
-                                engine._actor_id.hex(),
-                                exc_info=True,
-                            )
-                            continue
-                        record.pending_router_registration = False
-                        logger.info(
-                            "[Recovery] Registered weight-synced engine rank=%s actor=%s url=%s to Router",
-                            group.rank_offset + slot,
-                            engine._actor_id.hex(),
-                            metadata["url"],
-                        )
+                        pending_targets.append((group, slot, engine, record))
+            if not pending_targets:
+                return True
+            if not self._training_weight_updating:
+                return False
+            all_registered = True
+            for group, slot, engine, record in pending_targets:
+                metadata, _, issue = _read_engine_metadata(group, slot, engine, record, self._engine_actor_states)
+                if issue is not None or metadata is None or metadata["url"] is None:
+                    all_registered = False
+                    continue
+                try:
+                    if ray.get(engine.is_evicted.remote(), timeout=5):
+                        all_registered = False
+                        continue
+                    if ray.get(engine.register_to_router.remote(), timeout=35) is not True:
+                        raise RuntimeError("Router rejected recovered engine")
+                except Exception:
+                    all_registered = False
+                    logger.warning(
+                        "[Recovery] Router publication failed for actor=%s; retry after next weight sync",
+                        engine._actor_id.hex(),
+                        exc_info=True,
+                    )
+                    continue
+                record.pending_router_registration = False
+                logger.info(
+                    "[Recovery] Registered weight-synced engine rank=%s actor=%s url=%s to Router",
+                    group.rank_offset + slot,
+                    engine._actor_id.hex(),
+                    metadata["url"],
+                )
+        return all_registered
 
     def clear_num_new_engines(self, model_name: str | None = None):
         # when fault tolerance is not enabled, we need to manually clear num_new_engines after update_weights
@@ -2322,7 +2345,7 @@ class RolloutManager(ReloadableMixin):
                 addrs.update(self._normalize_engine_addr(u) for u in r.engine_urls)
         return addrs
 
-    def _find_active_scale_request(self) -> Optional[dict]:
+    def _find_active_scale_request(self) -> dict | None:
         """Return info about any active (non-terminal) scale-out or scale-in
         request or claimed graceful eviction.
 
@@ -2357,8 +2380,8 @@ class RolloutManager(ReloadableMixin):
         self,
         model_name: str = "default",
         num_replicas: int = 0,
-        engine_urls: Optional[list[str]] = None,
-        timeout_secs: Optional[float] = None,
+        engine_urls: list[str] | None = None,
+        timeout_secs: float | None = None,
     ) -> dict:
         """Create and validate a scale-out request with idempotency guarantees.
 
@@ -4113,7 +4136,7 @@ class RolloutManager(ReloadableMixin):
                     logger.warning(f"Failed to kill engine actor during rollback: {e}")
 
     @ray.method(concurrency_group="scale_out")
-    def get_scale_out_status(self, request_id: str) -> Optional[dict]:
+    def get_scale_out_status(self, request_id: str) -> dict | None:
         """Get the status of a scale-out request.
 
         Args:
@@ -4126,7 +4149,7 @@ class RolloutManager(ReloadableMixin):
         return request.to_dict() if request else None
 
     @ray.method(concurrency_group="scale_out")
-    def cancel_scale_out(self, request_id: str) -> Optional[dict]:
+    def cancel_scale_out(self, request_id: str) -> dict | None:
         """Cancel a scale-out request.
 
         Supports cancellation in both PENDING and CREATING states.
@@ -4157,7 +4180,7 @@ class RolloutManager(ReloadableMixin):
         return {"router_ip": srv.router_ip, "router_port": srv.router_port}
 
     @ray.method(concurrency_group="scale_out")
-    def get_engines_info(self, model_name: Optional[str] = None) -> dict:
+    def get_engines_info(self, model_name: str | None = None) -> dict:
         """Get information about all engines.
 
         Args:
@@ -4219,7 +4242,7 @@ class RolloutManager(ReloadableMixin):
 
     @ray.method(concurrency_group="scale_out")
     def list_all_scale_out_requests(
-        self, model_name: Optional[str] = None, status_filter: Optional[str] = None
+        self, model_name: str | None = None, status_filter: str | None = None
     ) -> list[dict]:
         """List all scale-out requests with optional filtering.
 
@@ -4286,7 +4309,7 @@ class RolloutManager(ReloadableMixin):
 
     @ray.method(concurrency_group="scale_out")
     async def cancel_all_scale_out_requests(
-        self, model_name: Optional[str] = None, status_filter: Optional[str] = None, dry_run: bool = False
+        self, model_name: str | None = None, status_filter: str | None = None, dry_run: bool = False
     ) -> dict:
         """Cancel all scale-out requests matching criteria.
 
@@ -4505,8 +4528,8 @@ class RolloutManager(ReloadableMixin):
         self,
         model_name: str = "default",
         num_replicas: int = 0,
-        engine_urls: Optional[list] = None,
-        timeout_secs: Optional[float] = None,
+        engine_urls: list | None = None,
+        timeout_secs: float | None = None,
         force: bool = False,
         dry_run: bool = False,
     ) -> dict:
@@ -5047,13 +5070,13 @@ class RolloutManager(ReloadableMixin):
             logger.info(f"[ScaleIn] Cleaned up {len(groups_to_remove)} empty engine groups")
 
     @ray.method(concurrency_group="scale_in")
-    def get_scale_in_status(self, request_id: str) -> Optional[dict]:
+    def get_scale_in_status(self, request_id: str) -> dict | None:
         request = self._scale_in_requests.get(request_id)
         return request.to_dict() if request else None
 
     @ray.method(concurrency_group="scale_in")
     def list_all_scale_in_requests(
-        self, model_name: Optional[str] = None, status_filter: Optional[str] = None
+        self, model_name: str | None = None, status_filter: str | None = None
     ) -> list[dict]:
         """List all scale-in requests with optional filtering.
 
@@ -5342,6 +5365,10 @@ def _allocate_rollout_engine_addr_and_ports_external(args, rollout_engines):
     return addr_and_ports
 
 
+_DEFAULT_SINGLE_NODE_ROLLOUT_BASE_PORT = 15000
+_DEFAULT_MULTI_NODE_ROLLOUT_BASE_PORT = 20000
+
+
 def _allocate_rollout_engine_addr_and_ports_normal(
     *,
     args,
@@ -5349,7 +5376,7 @@ def _allocate_rollout_engine_addr_and_ports_normal(
     worker_type="regular",
     num_gpus_per_engine=None,
     rank_offset=0,
-    base_port=15000,
+    base_port: int | None = None,
     sglang_overrides=None,
 ):
     # Reserve one derived scheduler port per attention-DP rank inside the TP group.
@@ -5362,6 +5389,10 @@ def _allocate_rollout_engine_addr_and_ports_normal(
         server_ports = getattr(_resolve_rollout_engine_class(args), "server_port_count", 1)
     gpus_per_engine = num_gpus_per_engine or args.rollout_num_gpus_per_engine
     nodes_per_engine = max(1, gpus_per_engine // args.num_gpus_per_node)
+    if base_port is None:
+        base_port = (
+            _DEFAULT_MULTI_NODE_ROLLOUT_BASE_PORT if nodes_per_engine > 1 else _DEFAULT_SINGLE_NODE_ROLLOUT_BASE_PORT
+        )
     addr_and_ports: dict[int, dict] = {}
 
     genrm_instances = getattr(args, "_genrm_instances_resolved", None)
@@ -5376,33 +5407,83 @@ def _allocate_rollout_engine_addr_and_ports_normal(
 
     node_port_cursor: dict[str, int] = {}
 
-    def allocate_port(engine, host: str, consecutive: int = 1) -> int:
-        start = node_port_cursor.get(host, base_port)
+    def skip_genrm_window(port: int, consecutive: int) -> int:
+        # GenRM can reserve a window before it binds any of its ports.
+        if genrm_ports and port < genrm_ports[1] and port + consecutive > genrm_ports[0]:
+            return genrm_ports[1]
+        return port
+
+    def allocate_port(engine: Any, host: str, consecutive: int = 1) -> int:
+        start = skip_genrm_window(node_port_cursor.get(host, base_port), consecutive)
         while True:
             _, port = ray.get(
                 engine._get_current_node_ip_and_free_port.remote(start_port=start, consecutive=consecutive)
             )
-            # GenRM can reserve a window before it binds any of its ports.
-            if genrm_ports and port < genrm_ports[1] and port + consecutive > genrm_ports[0]:
-                start = genrm_ports[1]
+            next_start = skip_genrm_window(port, consecutive)
+            if next_start != port:
+                start = next_start
                 continue
             node_port_cursor[host] = port + consecutive
             return port
 
-    for rank, engine in sorted(rollout_engines, key=lambda item: item[0]):
-        host, _ = ray.get(engine._get_current_node_ip_and_free_port.remote())
-        ports = dict(host=host, port=allocate_port(engine, host, server_ports), nccl_port=allocate_port(engine, host))
-        if worker_type == "prefill":
-            ports["disaggregation_bootstrap_port"] = allocate_port(engine, host)
+    def allocate_shared_port(group: list[tuple[int, Any, str]], consecutive: int) -> int:
+        # Every node in a multi-node SGLang engine derives local ports from dist_init_addr,
+        # so the consecutive block must be simultaneously free on all participating nodes.
+        candidate = skip_genrm_window(max(node_port_cursor.get(host, base_port) for _, _, host in group), consecutive)
+        ranks = [rank for rank, _, _ in group]
+        exhausted = (
+            f"No common free block of {consecutive} consecutive port(s) starting at {base_port} "
+            f"across multi-node rollout ranks {ranks}"
+        )
+        while True:
+            if candidate + consecutive - 1 > 65535:
+                raise RuntimeError(exhausted)
+            try:
+                proposed = [
+                    ray.get(
+                        engine._get_current_node_ip_and_free_port.remote(start_port=candidate, consecutive=consecutive)
+                    )[1]
+                    for _, engine, _ in group
+                ]
+            except (PortRangeExhausted, ray.exceptions.RayTaskError) as exc:
+                if not isinstance(getattr(exc, "cause", exc), PortRangeExhausted):
+                    raise
+                raise RuntimeError(exhausted) from exc
+            highest = max(proposed)
+            next_candidate = skip_genrm_window(highest, consecutive)
+            if next_candidate == candidate and all(port == candidate for port in proposed):
+                for _, _, host in group:
+                    node_port_cursor[host] = max(node_port_cursor.get(host, base_port), candidate + consecutive)
+                return candidate
+            candidate = skip_genrm_window(max(next_candidate, candidate + 1), consecutive)
 
-        # Only the distributed rendezvous belongs to the TP group's head.
+    groups: dict[int, list[tuple[int, Any]]] = {}
+    for rank, engine in sorted(rollout_engines, key=lambda item: item[0]):
         head_rank = rank - (rank - rank_offset) % nodes_per_engine
-        if rank == head_rank:
-            ports["dist_init_addr"] = f"{host}:{allocate_port(engine, host, dist_ports)}"
-        else:
-            ports["dist_init_addr"] = addr_and_ports[head_rank]["dist_init_addr"]
-        addr_and_ports[rank] = ports
-        logger.info(f"Ports for engine {rank}: {ports}")
+        groups.setdefault(head_rank, []).append((rank, engine))
+
+    for head_rank, members in groups.items():
+        resolved: list[tuple[int, Any, str]] = []
+        for rank, engine in members:
+            host, _ = ray.get(engine._get_current_node_ip_and_free_port.remote())
+            ports = dict(
+                host=host, port=allocate_port(engine, host, server_ports), nccl_port=allocate_port(engine, host)
+            )
+            if worker_type == "prefill":
+                ports["disaggregation_bootstrap_port"] = allocate_port(engine, host)
+            addr_and_ports[rank] = ports
+            resolved.append((rank, engine, host))
+
+        head_host = addr_and_ports[head_rank]["host"]
+        dist_port = (
+            allocate_port(resolved[0][1], head_host, dist_ports)
+            if len(resolved) == 1
+            else allocate_shared_port(resolved, dist_ports)
+        )
+        dist_init_addr = f"{head_host}:{dist_port}"
+        for rank, _, _ in resolved:
+            addr_and_ports[rank]["dist_init_addr"] = dist_init_addr
+            logger.info(f"Ports for engine {rank}: {addr_and_ports[rank]}")
 
     return addr_and_ports, node_port_cursor
 
@@ -5712,7 +5793,7 @@ def _wait_engine_init_with_progress(
         if time.monotonic() >= next_log and pending:
             ready = total - len(pending)
             slow = sorted(pending.values())
-            preview = slow if len(slow) <= 10 else slow[:10] + ["..."]
+            preview = slow if len(slow) <= 10 else [*slow[:10], "..."]
             logger.info(f"[engine-init-barrier:{model_name}] ready {ready}/{total}, still-waiting ranks={preview}")
             next_log = time.monotonic() + log_interval
 

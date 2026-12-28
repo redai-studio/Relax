@@ -19,18 +19,23 @@ from __future__ import annotations
 import hashlib
 import os
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from relax.distributed.ray.train_actor import TrainRayActor
 from relax.engine.sft.runtime import is_i2i_sft
 from relax.models import flow_grpo
-from relax.models.generative import GenerativeModelAdapter
-from relax.models.generative_sft import GenerativeSFTAdapter
 from relax.utils.logging_utils import get_logger
 from relax.utils.tq.lifecycle import attach_tq_client, detach_tq_client
 from relax.utils.utils import load_function
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    from relax.models.generative import GenerativeModelAdapter
+    from relax.models.generative_sft import GenerativeSFTAdapter
 
 
 logger = get_logger(__name__)
@@ -38,14 +43,14 @@ logger = get_logger(__name__)
 __all__ = ["FSDPTrainRayActor", "flow_grpo_update", "WeightSyncError", "lr_at_step"]
 
 
-def _adamw_kwargs(args) -> Dict[str, Any]:
+def _adamw_kwargs(args) -> dict[str, Any]:
     """AdamW hyperparameters from the shared optimizer flags.
 
     Without this the backend silently fell back to torch's defaults
     (``weight_decay=0.01``, ``betas=(0.9, 0.999)``) and ``--weight-decay`` /
     ``--adam-beta1`` / ``--adam-beta2`` / ``--adam-eps`` were no-ops.
     """
-    kwargs: Dict[str, Any] = {"lr": float(args.lr)}
+    kwargs: dict[str, Any] = {"lr": float(args.lr)}
     weight_decay = args.weight_decay
     if weight_decay is not None:
         kwargs["weight_decay"] = float(weight_decay)
@@ -106,7 +111,7 @@ class WeightSyncError(RuntimeError):
         self.version = int(version)
 
 
-def _collect_weight_sync_errors(local_error: Optional[str]) -> List[Tuple[int, str]]:
+def _collect_weight_sync_errors(local_error: str | None) -> list[tuple[int, str]]:
     """Collect a rank-local weight-sync failure over the global Gloo world."""
     import torch.distributed as dist
 
@@ -117,12 +122,12 @@ def _collect_weight_sync_errors(local_error: Optional[str]) -> List[Tuple[int, s
     from relax.utils.distributed_utils import get_gloo_group
 
     group = get_gloo_group()
-    errors: List[Optional[str]] = [None] * dist.get_world_size(group)
+    errors: list[str | None] = [None] * dist.get_world_size(group)
     dist.all_gather_object(errors, local_error, group=group)
     return [(rank, error) for rank, error in enumerate(errors) if error is not None]
 
 
-def _collect_rank_objects(value: Any) -> List[Any]:
+def _collect_rank_objects(value: Any) -> list[Any]:
     """All-gather a small control-plane value over the global Gloo world."""
     import torch.distributed as dist
 
@@ -133,12 +138,12 @@ def _collect_rank_objects(value: Any) -> List[Any]:
     from relax.utils.distributed_utils import get_gloo_group
 
     group = get_gloo_group()
-    values: List[Any] = [None] * dist.get_world_size(group)
+    values: list[Any] = [None] * dist.get_world_size(group)
     dist.all_gather_object(values, value, group=group)
     return values
 
 
-def _raise_weight_sync_errors(version: int, phase: str, errors: List[Tuple[int, str]]) -> None:
+def _raise_weight_sync_errors(version: int, phase: str, errors: list[tuple[int, str]]) -> None:
     if errors:
         detail = "; ".join(f"rank {rank}: {error}" for rank, error in errors)
         raise WeightSyncError(version, f"{phase} failed ({detail})")
@@ -153,7 +158,7 @@ def _replay_logp(
     model: torch.nn.Module,
     adapter: GenerativeModelAdapter,
     batch: Mapping[str, Any],
-    step_indices: List[int],
+    step_indices: list[int],
     eta: float,
     sigma_max: float,
     sde_type: str = "sde",
@@ -174,7 +179,7 @@ def _replay_logp(
     :func:`grpo_clip_loss` do the same.
     """
     sigmas = batch["sigmas"]
-    per_step: List[torch.Tensor] = []
+    per_step: list[torch.Tensor] = []
     slots = _slot_map(batch)
     for step_index in step_indices:
         noise_pred = adapter.replay_transition(model, batch, step_index)
@@ -195,7 +200,7 @@ def _replay_logp(
     return torch.stack(per_step, dim=1)
 
 
-def _slot_map(batch: Mapping[str, Any]) -> Dict[int, int]:
+def _slot_map(batch: Mapping[str, Any]) -> dict[int, int]:
     """``step_index -> dense storage slot``, built once per micro-batch.
 
     ``sde_indices`` is a CPU tensor; materializing it once per replay instead
@@ -211,15 +216,15 @@ def flow_grpo_update(
     batch: Mapping[str, Any],
     *,
     advantages: torch.Tensor,
-    old_logp: Optional[torch.Tensor],
-    step_indices: List[int],
+    old_logp: torch.Tensor | None,
+    step_indices: list[int],
     eta: float = 1.0,
     sigma_max: float = 0.99,
     sde_type: str = "sde",
     clip_eps: float = 0.2,
-    clip_eps_high: Optional[float] = None,
+    clip_eps_high: float | None = None,
     loss_scale: float = 1.0,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """One FlowGRPO micro-batch: replay -> clipped loss -> backward.
 
     ``old_logp`` is the frozen pi_old anchor, shaped ``[B, S]`` (one column per
@@ -260,7 +265,7 @@ def _micro_batch_num_samples(mb: Mapping[str, Any]) -> int:
     return int(advantages.numel())
 
 
-def _plan_micro_batch_updates(micro_batches: List[Mapping[str, Any]], num_updates: int) -> List[List[int]]:
+def _plan_micro_batch_updates(micro_batches: list[Mapping[str, Any]], num_updates: int) -> list[list[int]]:
     """Partition micro-batches into disjoint optimizer updates.
 
     CountPlanner-style: ``num_updates_per_batch`` splits the local
@@ -286,8 +291,8 @@ def _plan_micro_batch_updates(micro_batches: List[Mapping[str, Any]], num_update
         )
 
     target = total // n_updates
-    updates: List[List[int]] = []
-    current: List[int] = []
+    updates: list[list[int]] = []
+    current: list[int] = []
     current_count = 0
     for idx, size in enumerate(sizes):
         if size <= 0:
@@ -320,7 +325,7 @@ def _plan_micro_batch_updates(micro_batches: List[Mapping[str, Any]], num_update
 class FSDPTrainRayActor(TrainRayActor):
     """Full-FT FSDP2 actor driving FlowGRPO over a generative model adapter."""
 
-    def init(self, args, role, with_ref=False, with_opd_teacher=False) -> Optional[int]:
+    def init(self, args, role, with_ref=False, with_opd_teacher=False) -> int | None:
         super().init(args, role, with_ref=with_ref, with_opd_teacher=with_opd_teacher)
         self.device = torch.device(f"cuda:{int(os.environ.get('LOCAL_RANK', 0))}")
         # Full-FT diffusion training peaks near the card limit; expandable segments
@@ -357,7 +362,7 @@ class FSDPTrainRayActor(TrainRayActor):
         # parameter is a DTensor and PEFT's nn.Linear surgery no longer applies)
         # and before the optimizer, which snapshots the trainable parameter list.
         self._trainable_mode = args.fsdp_trainable_mode
-        self._lora_target_modules: List[str] = []
+        self._lora_target_modules: list[str] = []
         self._lora_plan = None
         if self._trainable_mode == "lora":
             from relax.backends.fsdp.lora import inject_lora_adapter
@@ -494,7 +499,7 @@ class FSDPTrainRayActor(TrainRayActor):
         from relax.utils.distributed_utils import get_gloo_group
 
         group = get_gloo_group() if dist.is_initialized() and dist.get_world_size(dist.group.WORLD) > 1 else None
-        outcome: List[Optional[str]] = [None]
+        outcome: list[str | None] = [None]
         if group is None or dist.get_rank(group) == 0:
             try:
                 work()
@@ -552,7 +557,7 @@ class FSDPTrainRayActor(TrainRayActor):
                 raise RuntimeError(f"Waved model load failed ({detail})")
         return bundle
 
-    def _resolve_lora_target_modules(self, args) -> List[str]:
+    def _resolve_lora_target_modules(self, args) -> list[str]:
         """CLI list, else the model adapter's own default, else raise.
 
         The target names are diffusers module-name suffixes and are irreducibly
@@ -647,7 +652,7 @@ class FSDPTrainRayActor(TrainRayActor):
 
     # -- TrainRayActor contract ----------------------------------------------
 
-    def _get_parallel_config(self) -> Dict[str, Any]:
+    def _get_parallel_config(self) -> dict[str, Any]:
         world_size = int(os.environ.get("WORLD_SIZE", 1))
         self.train_parallel_config = {
             "train_backend": "fsdp",
@@ -941,7 +946,7 @@ class FSDPTrainRayActor(TrainRayActor):
         # reduction + host sync); gate it so it does not run every step in prod.
         debug_fp = self._rank == 0 and self.args.fsdp_debug_fingerprint
         fp_before = self._trainable_fp() if debug_fp else 0.0
-        agg: Dict[str, List[float]] = {
+        agg: dict[str, list[float]] = {
             k: []
             for k in (
                 "loss",
@@ -985,7 +990,7 @@ class FSDPTrainRayActor(TrainRayActor):
         explicit_anchor = bool(self.args.fsdp_debug_fingerprint)
         with timer("actor_train"):
             update_plans = _plan_micro_batch_updates(micro_batches, num_updates)
-            old_logps: Dict[int, torch.Tensor] = {}
+            old_logps: dict[int, torch.Tensor] = {}
 
             # For disjoint multi-update mode, later updates run AFTER the
             # first optimizer step, so their π_old anchors must be frozen
@@ -1453,7 +1458,7 @@ class FSDPTrainRayActor(TrainRayActor):
         return total
 
     def _log_train_metrics(
-        self, rollout_id: int, agg: Dict[str, List[float]], skips: int, num_microbatches: int
+        self, rollout_id: int, agg: dict[str, list[float]], skips: int, num_microbatches: int
     ) -> None:
         """Emit FlowGRPO train metrics + per-stage perf times (design doc
         11.2).
@@ -1519,7 +1524,7 @@ class FSDPTrainRayActor(TrainRayActor):
             if not is_primary:
                 return
 
-            def _mean(xs: List[float]) -> float:
+            def _mean(xs: list[float]) -> float:
                 return sum(xs) / len(xs) if xs else 0.0
 
             metrics = {
@@ -1617,7 +1622,7 @@ class FSDPTrainRayActor(TrainRayActor):
         # Attribute it instead of guessing.
         import time as _time
 
-        _phase: Dict[str, float] = {}
+        _phase: dict[str, float] = {}
         _t0 = _time.time()
 
         def _lap(tag: str) -> None:
@@ -1737,7 +1742,7 @@ class FSDPTrainRayActor(TrainRayActor):
         )
 
     def _finish_weight_sync_memory_state(
-        self, offload_engine: bool, phase_lap: Optional[Callable[[str], None]] = None
+        self, offload_engine: bool, phase_lap: Callable[[str], None] | None = None
     ) -> None:
         """Vacate actor GPU memory and restore rollout engines after weight
         sync."""
@@ -1954,7 +1959,7 @@ class FSDPTrainRayActor(TrainRayActor):
         group = get_gloo_group()
         manifest = self._build_manifest()
         local = (manifest.tensor_count, manifest.ordered_name_shape_hash)
-        gathered: List[Any] = [None] * dist.get_world_size(group)
+        gathered: list[Any] = [None] * dist.get_world_size(group)
         dist.all_gather_object(gathered, local, group=group)
         mismatched = {i: got for i, got in enumerate(gathered) if got != gathered[0]}
         if mismatched:
@@ -2005,7 +2010,7 @@ class FSDPTrainRayActor(TrainRayActor):
         world = dist.get_world_size(device_group)
         my_rank = dist.get_rank(device_group)
         my_uuid = str(torch.cuda.get_device_properties(self.device).uuid)
-        all_uuids: List[Optional[str]] = [None] * world
+        all_uuids: list[str | None] = [None] * world
         dist.all_gather_object(all_uuids, my_uuid, group=get_gloo_group())
         uuid_to_rank = {u: r for r, u in enumerate(all_uuids) if u is not None}
 
@@ -2022,14 +2027,14 @@ class FSDPTrainRayActor(TrainRayActor):
         )
         assert base_gpu_ids is not None
 
-        block_plans: List[Tuple[Any, int, List[int]]] = []
+        block_plans: list[tuple[Any, int, list[int]]] = []
         local_error = None
         try:
             for e, (engine, base) in enumerate(zip(engines, base_gpu_ids)):
                 if base is None:
                     raise WeightSyncError(self.policy_version, f"engine {e} has no base_gpu_id")
                 tp = int(gpu_counts[e])
-                block_ranks: List[int] = []
+                block_ranks: list[int] = []
                 for offset in range(tp):
                     gpu = int(base) + offset
                     u = str(torch.cuda.get_device_properties(gpu).uuid)
@@ -2150,9 +2155,9 @@ class FSDPTrainRayActor(TrainRayActor):
             # until the engine has actually opened the handles -- that lifetime
             # requirement is why the global drain agreement exists, and it is
             # what makes this a hold-a-reference change rather than fire-and-forget.
-            pending: Optional[Tuple[Any, Any, Any]] = None
+            pending: tuple[Any, Any, Any] | None = None
 
-            def _drain(p) -> List[Tuple[int, str]]:
+            def _drain(p) -> list[tuple[int, str]]:
                 if p is None:
                     return _collect_weight_sync_errors(None)
                 ref, _named, _blob = p
@@ -2222,13 +2227,13 @@ class FSDPTrainRayActor(TrainRayActor):
                 # Gather (block_offset, blob) so the src can order blobs by engine
                 # worker index regardless of the Gloo group's rank ordering: worker
                 # i needs the IPC handle for the tensor on physical GPU base+i.
-                gathered: Optional[List[Any]] = [None] * tp if my_rank == src else None
+                gathered: list[Any] | None = [None] * tp if my_rank == src else None
                 dist.gather_object((offset, blob), gathered, dst=src, group=group)
                 ref = None
                 launch_error = None
                 if my_rank == src:
                     try:
-                        ordered: List[Optional[str]] = [None] * tp
+                        ordered: list[str | None] = [None] * tp
                         for off, b in gathered:  # type: ignore[union-attr]
                             ordered[off] = b
                         if any(b is None for b in ordered):
@@ -2450,7 +2455,7 @@ class FSDPTrainRayActor(TrainRayActor):
                 self._data_system_client = attach_tq_client(conf, role="fsdp_actor")
         return self._data_system_client
 
-    def _load_train_batches(self, rollout_id: int, rollout_data_ref) -> List[Dict[str, Any]]:
+    def _load_train_batches(self, rollout_id: int, rollout_data_ref) -> list[dict[str, Any]]:
         """Materialize micro-batches from the numeric TQ rows + sidecars.
 
         The rollout driver writes numeric rows (advantages, group index,
@@ -2507,7 +2512,7 @@ class FSDPTrainRayActor(TrainRayActor):
                 raise RuntimeError(f"TransferQueue read failed on rank 0: {read_error}")
         if rows is None:
             return []
-        micro_batches: List[Dict[str, Any]] = []
+        micro_batches: list[dict[str, Any]] = []
         hydrate_error = None
         try:
             micro_batches = hydrate_micro_batches(
@@ -2573,7 +2578,7 @@ class FSDPTrainRayActor(TrainRayActor):
         logger.warning(f"[rollout {rollout_id}] train partition {partition_id!r} never became ready; skipping.")
         return None
 
-    def _lora_contract(self) -> Optional[Dict[str, Any]]:
+    def _lora_contract(self) -> dict[str, Any] | None:
         """The LoRA block of ``adapter_contract.json``; ``None`` under full
         FT."""
         if self._trainable_mode != "lora":
@@ -2588,7 +2593,7 @@ class FSDPTrainRayActor(TrainRayActor):
             task_type=self._lora_task_type(),
         )
 
-    def _adapter_contract(self) -> Dict[str, Any]:
+    def _adapter_contract(self) -> dict[str, Any]:
         contract = {
             "family": self.adapter.family,
             "tasks": list(self.adapter.supported_tasks),
@@ -2653,7 +2658,7 @@ class FSDPTrainRayActor(TrainRayActor):
         with open(path, encoding="utf-8") as f:
             recorded = json.load(f)
 
-        problems: List[str] = []
+        problems: list[str] = []
         want_mode = recorded.get("trainable_mode", "full")
         if want_mode != self._trainable_mode:
             problems.append(f"trainable_mode: checkpoint={want_mode!r} != current={self._trainable_mode!r}")
@@ -2674,7 +2679,7 @@ class FSDPTrainRayActor(TrainRayActor):
             )
 
     @staticmethod
-    def _art_resume_contract(contract: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    def _art_resume_contract(contract: dict[str, Any] | None) -> dict[str, Any] | None:
         if contract is None:
             return None
         # These bounded scheduling choices change neither samples nor the

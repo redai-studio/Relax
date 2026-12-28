@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -16,6 +16,10 @@ from relax.agentic.session.service import (
     _normalized_responses_request,
 )
 from relax.agentic.session.state import check_messages
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def _raises_with_path(fn: Callable[[], Any], *, path: str) -> None:
