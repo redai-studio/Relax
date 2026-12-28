@@ -327,7 +327,7 @@ class FSDPTrainRayActor(TrainRayActor):
 
     def init(self, args, role, with_ref=False, with_opd_teacher=False) -> int | None:
         super().init(args, role, with_ref=with_ref, with_opd_teacher=with_opd_teacher)
-        self.device = torch.device(f"cuda:{int(os.environ.get('LOCAL_RANK', 0))}")
+        self.device = torch.device(f"cuda:{int(os.environ.get('LOCAL_RANK', '0'))}")
         # Full-FT diffusion training peaks near the card limit; expandable segments
         # reclaims the "reserved but unallocated" fragmentation (the megatron actor
         # does the same) so the group-forward + AdamW-state allocation fits.
@@ -653,7 +653,7 @@ class FSDPTrainRayActor(TrainRayActor):
     # -- TrainRayActor contract ----------------------------------------------
 
     def _get_parallel_config(self) -> dict[str, Any]:
-        world_size = int(os.environ.get("WORLD_SIZE", 1))
+        world_size = int(os.environ.get("WORLD_SIZE", "1"))
         self.train_parallel_config = {
             "train_backend": "fsdp",
             "dp_size": world_size,
@@ -1814,7 +1814,7 @@ class FSDPTrainRayActor(TrainRayActor):
             weight_sync_manifest=self._build_manifest().to_dict(),
             adapter_contract=self._adapter_contract(),
             adapter_only=(self._trainable_mode == "lora"),
-            is_rank0=(int(os.environ.get("RANK", 0)) == 0),
+            is_rank0=(int(os.environ.get("RANK", "0")) == 0),
             require_rng_state=self._sampling_cfg().get("algorithm") == "art",
         )
 

@@ -56,7 +56,7 @@ select = [
     "UP003",
     "UP004",
     "UP005",
-    # "UP006",
+    "UP006",
     "UP007",
     "UP008",
     "UP009",
@@ -135,6 +135,7 @@ select = [
     "PLR0402",
     # "PLR1711",
     "PLR1722",
+    "PLW1508",
     "PLW3301",
 
     # Flake8-simplify
@@ -168,6 +169,7 @@ select = [
     "RUF020",
     "RUF024",
     "RUF026",
+    "RUF036",
     "RUF100",
 
     # Flake8-raise

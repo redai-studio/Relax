@@ -4,8 +4,8 @@
 Relax."""
 
 import re
+from collections.abc import Iterable
 from fnmatch import fnmatchcase
-from typing import Iterable
 
 import torch
 

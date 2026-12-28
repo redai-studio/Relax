@@ -779,7 +779,7 @@ def _build_param_info_buckets(args, model, buffer_is_mapped: Callable[[str], boo
 
     # Exchange across PP so every rank has all PP stages' param infos.
     if pp_size > 1:
-        pp_infos_list: list[None | tuple[int, dict]] = [None] * pp_size
+        pp_infos_list: list[tuple[int, dict] | None] = [None] * pp_size
         dist.all_gather_object(
             obj=(rank, local_infos),
             object_list=pp_infos_list,
@@ -799,7 +799,7 @@ def _build_param_info_buckets(args, model, buffer_is_mapped: Callable[[str], boo
     # Only expert params need src_rank update — non-expert params are
     # replicated across EP and already have the correct PP-local src_rank.
     if ep_size > 1:
-        ep_infos_list: list[None | tuple[int, dict]] = [None] * ep_size
+        ep_infos_list: list[tuple[int, dict] | None] = [None] * ep_size
         dist.all_gather_object(
             obj=(rank, local_infos),
             object_list=ep_infos_list,
