@@ -20,10 +20,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-
 # backup() imports megatron's TP-attribute helpers lazily on every call.
-pytest.importorskip("megatron.core")
-
 from relax.utils import device as device_utils
 from relax.utils.training.tensor_backuper import TensorBackuper, _TensorBackuperNoop
 

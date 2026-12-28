@@ -153,8 +153,6 @@ def _worker(rank, root):
 def test_async_checkpoint_restores_pre_save_cuda_adam_state(tmp_path, monkeypatch):
     import torch.multiprocessing as mp
 
-    pytest.importorskip("megatron.core.dist_checkpointing")
-    pytest.importorskip("nvidia_resiliency_ext.checkpointing.async_ckpt.core")
     # Exercise packed, reusable pinned buffers without reserving a GiB up front.
     monkeypatch.setenv("RELAX_CHECKPOINT_PINNED_POOL_GIB", "1")
     monkeypatch.setenv("RELAX_CHECKPOINT_PINNED_WARM_GIB", "0")

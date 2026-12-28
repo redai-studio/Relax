@@ -12,6 +12,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
+from megatron.bridge.training import model_load_save
+from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
+from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedTensor
 from safetensors.torch import load_file
 
 
@@ -124,8 +129,6 @@ def test_build_lora_checkpoint_spec_rejects_incompatible_expert_factors(out_shap
 
 
 def test_optimizer_moments_are_excluded_from_adapter_reconstruction(tmp_path):
-    import torch.distributed.checkpoint as dcp
-
     prefix = "decoder.layers.0.linear.adapter."
     adapters = {prefix + "linear_in.weight": torch.ones(2, 4), prefix + "linear_out.weight": torch.ones(4, 2)}
     moments = {"chained_0.optimizer.state.exp_avg." + key: torch.zeros_like(value) for key, value in adapters.items()}
@@ -136,13 +139,7 @@ def test_optimizer_moments_are_excluded_from_adapter_reconstruction(tmp_path):
 
 
 def test_lightweight_dcp_restores_adapters_and_preserves_frozen_weights(tmp_path, monkeypatch):
-    pytest.importorskip("megatron.bridge.training.checkpointing")
-    import torch.distributed as dist
-    import torch.distributed.checkpoint as dcp
-    from megatron.bridge.training import model_load_save
-    from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
-    from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedTensor
-
+    # Importing relax.backends.megatron applies package-level adaptor and checkpoint patches.
     from relax.backends.megatron.checkpoint import _hf_checkpoint_identity
 
     class Layer(torch.nn.Module):

@@ -6,6 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from megatron.core.dist_checkpointing.mapping import ShardedTensor
+from megatron.core.transformer.mlp import apply_swiglu_sharded_factory
 
 
 _SPEC = importlib.util.spec_from_file_location(
@@ -51,10 +53,6 @@ def test_merge_selects_expert_up_projection_and_accumulates_fp32() -> None:
 
 
 def test_dense_fc1_dcp_is_canonical_not_tp_interleaved() -> None:
-    pytest.importorskip("megatron.core.transformer.mlp")
-    from megatron.core.dist_checkpointing.mapping import ShardedTensor
-    from megatron.core.transformer.mlp import apply_swiglu_sharded_factory
-
     # Model live TP shards: [gate_rank, up_rank]. DCP offsets assemble all gates
     # first, then all ups, so full-DCP readers must not perform TP reordering.
     assembled = torch.empty(16, 2)

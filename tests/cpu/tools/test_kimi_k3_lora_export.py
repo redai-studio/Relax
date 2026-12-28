@@ -8,6 +8,12 @@ from typing import Any
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
+from megatron.core import dist_checkpointing
+from megatron.core.dist_checkpointing import mapping
+from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
+from megatron.core.dist_checkpointing.mapping import ShardedObject
 
 
 _SPEC = importlib.util.spec_from_file_location(
@@ -18,12 +24,10 @@ _SPEC.loader.exec_module(export)
 
 
 def tensor(key: str, value: torch.Tensor | None = None) -> Any:
-    mapping = pytest.importorskip("megatron.core.dist_checkpointing.mapping")
     return mapping.ShardedTensor.from_rank_offsets(key, torch.ones(2, 2) if value is None else value)
 
 
 def test_overlay_preserves_base_and_resolves_wrapped_prefix() -> None:
-    mapping = pytest.importorskip("megatron.core.dist_checkpointing.mapping")
     base = torch.full((2, 2), 17.0)
     adapter = "decoder.layers.0.linear.adapter.linear_in.weight"
     saved = "language_model." + adapter
@@ -48,7 +52,6 @@ def test_overlay_rejects_unmatched_adapter_and_unexpected_saved_weight() -> None
 
 
 def test_factory_expansion_keeps_merge_and_preserves_missing_base() -> None:
-    mapping = pytest.importorskip("megatron.core.dist_checkpointing.mapping")
     data = torch.arange(8.0).reshape(4, 2)
 
     def build(key, weight, replica, flattened):
@@ -93,13 +96,6 @@ def test_vision_adapter_is_explicitly_rejected() -> None:
 
 
 def test_real_dcp_overlay_keeps_base_under_strict_model_load(tmp_path: Path) -> None:
-    pytest.importorskip("megatron.core.dist_checkpointing")
-    import torch.distributed as dist
-    import torch.distributed.checkpoint as dcp
-    from megatron.core import dist_checkpointing
-    from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
-    from megatron.core.dist_checkpointing.mapping import ShardedObject
-
     owned_group = not dist.is_initialized()
     if owned_group:
         dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'rendezvous'}", rank=0, world_size=1)
@@ -144,8 +140,6 @@ def test_unknown_saved_tensor_namespace_is_rejected() -> None:
 
 @pytest.mark.parametrize("optimizer_prefix", [None, "optimizer", "chained_0.optimizer", "chained_1.optimizer"])
 def test_lora_spec_ignores_optimizer_tensors_in_real_dcp(tmp_path: Path, optimizer_prefix: str | None) -> None:
-    import torch.distributed.checkpoint as dcp
-
     path = Path(__file__).resolve().parents[3] / "scripts/tools/convert_torch_dist_to_hf_bridge.py"
     spec = importlib.util.spec_from_file_location("lora_checkpoint_reader", path)
     patch = importlib.util.module_from_spec(spec)
