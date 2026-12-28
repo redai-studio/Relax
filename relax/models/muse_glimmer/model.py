@@ -41,8 +41,12 @@ from megatron.core.tensor_parallel.mappings import scatter_to_sequence_parallel_
 from torch import Tensor
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
+from .pos_embed import bilinear_indices_and_weights
+
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from megatron.core.inference.contexts import BaseInferenceContext
     from megatron.core.packed_seq_params import PackedSeqParams
     from megatron.core.process_groups_config import ProcessGroupCollection
@@ -82,65 +86,6 @@ def _resolve_vision_flash_attn(device: torch.device) -> tuple[Any, bool]:
         return None, False
 
 
-def bilinear_indices_and_weights(
-    grid_thw: Tensor,
-    side: int,
-    *,
-    use_ij_pos_encoding: bool = False,
-) -> tuple[Tensor, Tensor]:
-    """Bilinear resample of the vision position table.
-
-    Muse Glimmer 1.0 samples the learned grid with ``indexing="xy"`` (height and
-    width swapped); Muse Glimmer 1.5 sets ``use_ij_pos_encoding=True`` and uses
-    ``indexing="ij"`` (canonical height, width order).
-    """
-    index_parts: list[list[Tensor]] = [[] for _ in range(4)]
-    weight_parts: list[list[Tensor]] = [[] for _ in range(4)]
-    device = grid_thw.device
-    for temporal, height, width in grid_thw.tolist():
-        if use_ij_pos_encoding:
-            t, h, w = int(temporal), int(height), int(width)
-        else:
-            t, h, w = int(temporal), int(width), int(height)
-        h_grid = (torch.arange(h, device=device).float() + 0.5) * (side / h) - 0.5
-        w_grid = (torch.arange(w, device=device).float() + 0.5) * (side / w) - 0.5
-        h_floor = torch.floor(h_grid).long()
-        w_floor = torch.floor(w_grid).long()
-        h_ceil = h_floor + 1
-        w_ceil = w_floor + 1
-        h_frac = h_grid - h_floor.float()
-        w_frac = w_grid - w_floor.float()
-        h_floor_valid = (h_floor >= 0) & (h_floor < side)
-        h_ceil_valid = (h_ceil >= 0) & (h_ceil < side)
-        w_floor_valid = (w_floor >= 0) & (w_floor < side)
-        w_ceil_valid = (w_ceil >= 0) & (w_ceil < side)
-        h_floor = h_floor.clamp(0, side - 1)
-        h_ceil = h_ceil.clamp(0, side - 1)
-        w_floor = w_floor.clamp(0, side - 1)
-        w_ceil = w_ceil.clamp(0, side - 1)
-        corner_indices = [
-            (h_floor[:, None] * side + w_floor[None, :]).flatten(),
-            (h_floor[:, None] * side + w_ceil[None, :]).flatten(),
-            (h_ceil[:, None] * side + w_floor[None, :]).flatten(),
-            (h_ceil[:, None] * side + w_ceil[None, :]).flatten(),
-        ]
-        corner_weights = [
-            (
-                (1 - h_frac)[:, None] * (1 - w_frac)[None, :] * (h_floor_valid[:, None] & w_floor_valid[None, :])
-            ).flatten(),
-            ((1 - h_frac)[:, None] * w_frac[None, :] * (h_floor_valid[:, None] & w_ceil_valid[None, :])).flatten(),
-            (h_frac[:, None] * (1 - w_frac)[None, :] * (h_ceil_valid[:, None] & w_floor_valid[None, :])).flatten(),
-            (h_frac[:, None] * w_frac[None, :] * (h_ceil_valid[:, None] & w_ceil_valid[None, :])).flatten(),
-        ]
-        for corner in range(4):
-            index_parts[corner].append(corner_indices[corner].repeat(t))
-            weight_parts[corner].append(corner_weights[corner].repeat(t))
-    return (
-        torch.stack([torch.cat(part) for part in index_parts]),
-        torch.stack([torch.cat(part) for part in weight_parts]),
-    )
-
-
 class MuseGlimmerVisionPatchEmbedder(_BaseMuseGlimmerVisionPatchEmbedder):
     """Patch embedder honoring ``use_ij_pos_encoding`` for Muse Glimmer 1.0/1.5."""
 
@@ -148,7 +93,7 @@ class MuseGlimmerVisionPatchEmbedder(_BaseMuseGlimmerVisionPatchEmbedder):
         super().__init__(config)
         self.use_ij_pos_encoding = bool(getattr(config, "use_ij_pos_encoding", False))
 
-    def forward(self, pixel_values: Tensor, grid_thw: Tensor) -> Tensor:
+    def forward(self, pixel_values: Tensor, grid_thw: Tensor | Sequence[Sequence[int]]) -> Tensor:
         embeddings = self.patch_embedding(pixel_values.to(self.patch_embedding.weight.dtype)).reshape(
             pixel_values.shape[0], -1
         )
@@ -156,10 +101,11 @@ class MuseGlimmerVisionPatchEmbedder(_BaseMuseGlimmerVisionPatchEmbedder):
             grid_thw,
             self.num_grid_per_side,
             use_ij_pos_encoding=self.use_ij_pos_encoding,
+            device=embeddings.device,
         )
-        indices = indices.to(embeddings.device)
-        weights = weights.to(device=embeddings.device, dtype=torch.float32)
-        position_embeddings = (self.position_embedding_table(indices).float() * weights[:, :, None]).sum(dim=0)
+        position_embeddings = (
+            self.position_embedding_table(indices).float() * weights.to(dtype=torch.float32)[:, :, None]
+        ).sum(dim=0)
         return embeddings + position_embeddings.to(embeddings.dtype)
 
 
@@ -276,6 +222,33 @@ class MuseGlimmerVisionEncoderLayer(_BaseMuseGlimmerVisionEncoderLayer):
         return hidden_states + self.mlp(self.norm2(hidden_states))
 
 
+def _adapt_vision_encoder_layers(layers: torch.nn.ModuleList, config: MuseGlimmerVisionConfig) -> None:
+    """Adapt upstream Megatron-Bridge vision layers to zero-sync FlashAttention.
+
+    Megatron-Bridge's ``MuseGlimmerVisionModel.__init__`` currently hardcodes its
+    encoder layer and attention classes with no constructor hook. Centralize the
+    adaptation here and fail fast on unexpected upstream layer types or layouts.
+    """
+    expected = len(config.layer_types)
+    if len(layers) != expected:
+        raise ValueError(f"Expected {expected} Muse vision encoder layers, got {len(layers)}.")
+    for idx, layer in enumerate(layers):
+        if isinstance(layer, MuseGlimmerVisionEncoderLayer) and isinstance(layer.attn, MuseGlimmerVisionAttention):
+            continue
+        if not isinstance(layer, _BaseMuseGlimmerVisionEncoderLayer):
+            raise TypeError(
+                f"Unsupported upstream Muse vision encoder layer at index {idx}: {type(layer).__name__} "
+                f"(expected {_BaseMuseGlimmerVisionEncoderLayer.__name__})."
+            )
+        missing = [attr for attr in ("norm1", "norm2", "mlp") if not hasattr(layer, attr)]
+        if missing:
+            raise TypeError(
+                f"Upstream Muse vision encoder layer at index {idx} is missing expected attribute(s): {missing}."
+            )
+        layer.__class__ = MuseGlimmerVisionEncoderLayer
+        layer.attn = MuseGlimmerVisionAttention(config)
+
+
 class MuseGlimmerVisionModel(_BaseMuseGlimmerVisionModel):
     """Muse vision tower with 1.5 ij-pos, FP32 RoPE, and zero-sync FlashAttention."""
 
@@ -289,10 +262,7 @@ class MuseGlimmerVisionModel(_BaseMuseGlimmerVisionModel):
         super().__init__(config, transformer_config, recompute_layers=recompute_layers)
         self.patch_embedder = MuseGlimmerVisionPatchEmbedder(config)
         self.rotary_emb = MuseGlimmerVisionRotaryEmbedding(config)
-        for idx, layer in enumerate(self.layers):
-            if isinstance(layer, _BaseMuseGlimmerVisionEncoderLayer):
-                layer.__class__ = MuseGlimmerVisionEncoderLayer
-                layer.attn = MuseGlimmerVisionAttention(config)
+        _adapt_vision_encoder_layers(self.layers, config)
 
     def _forward_chunk(
         self,
@@ -308,7 +278,7 @@ class MuseGlimmerVisionModel(_BaseMuseGlimmerVisionModel):
         full_max_seqlen = int((full_cu_seqlens_cpu[1:] - full_cu_seqlens_cpu[:-1]).max().item())
         window_max_seqlen = int((window_cu_seqlens_cpu[1:] - window_cu_seqlens_cpu[:-1]).max().item())
 
-        hidden_states = self.ln_pre(self.patch_embedder(pixel_values, grid_thw))
+        hidden_states = self.ln_pre(self.patch_embedder(pixel_values, grid_thw_cpu))
         window_index_dev = window_index.to(device=hidden_states.device)
         full_cu_seqlens = full_cu_seqlens_cpu.to(device=hidden_states.device, dtype=torch.int32)
         window_cu_seqlens = window_cu_seqlens_cpu.to(device=hidden_states.device, dtype=torch.int32)

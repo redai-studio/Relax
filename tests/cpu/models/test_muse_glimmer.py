@@ -140,6 +140,8 @@ def test_provider_bridge_and_runtime_guards():
 
 
 def test_bilinear_pos_encoding_ij_vs_xy():
+    import torch.nn.functional as F
+
     grid_thw = torch.tensor([[1, 4, 8]], dtype=torch.long)
     idx_ij, w_ij = bilinear_indices_and_weights(grid_thw, 32, use_ij_pos_encoding=True)
     idx_xy, w_xy = bilinear_indices_and_weights(grid_thw, 32, use_ij_pos_encoding=False)
@@ -149,6 +151,32 @@ def test_bilinear_pos_encoding_ij_vs_xy():
     # ij top-left = 3 * 32 + 1 = 97; xy top-left = 1 * 32 + 3 = 35.
     assert idx_ij[0, 0].item() == 97
     assert idx_xy[0, 0].item() == 35
+
+    # Non-square grid exceeding table size (16x64 on 32x32) must match F.grid_sample zero-padding.
+    # For an all-ones table, h_grid[0]=0.5 (in-bounds) and w_grid[0]=-0.25 (zero-padded left),
+    # yielding exact weight sum 0.75 at patch 0 (not 1.0 as border padding would give).
+    ones_table = torch.ones((32 * 32, 4), dtype=torch.float32)
+    oversize_grid = torch.tensor([[1, 16, 64]], dtype=torch.long)
+    idx_os, w_os = bilinear_indices_and_weights(oversize_grid, 32, use_ij_pos_encoding=True, device="cpu")
+    out = (ones_table[idx_os] * w_os[:, :, None]).sum(dim=0)
+    assert torch.allclose(out[0], torch.full((4,), 0.75))
+
+    # Independent cross-check against torch.nn.functional.grid_sample(padding_mode="zeros")
+    rand_table = torch.randn((32 * 32, 6), dtype=torch.float32)
+    table_4d = rand_table.view(32, 32, 6).permute(2, 0, 1).unsqueeze(0)
+    h_coords = torch.linspace(-1 + 1 / 16, 1 - 1 / 16, 16)
+    w_coords = torch.linspace(-1 + 1 / 64, 1 - 1 / 64, 64)
+    yy, xx = torch.meshgrid(h_coords, w_coords, indexing="ij")
+    sample_grid = torch.stack([xx, yy], dim=-1).unsqueeze(0)
+    ref = F.grid_sample(table_4d, sample_grid, mode="bilinear", padding_mode="zeros", align_corners=False)
+    ref = ref.squeeze(0).permute(1, 2, 0).reshape(-1, 6)
+    got = (rand_table[idx_os] * w_os[:, :, None]).sum(dim=0)
+    assert torch.allclose(got, ref, atol=1e-5)
+
+    # Passing Python sequence grid metadata with explicit device avoids Tensor.tolist() on GPU tensors
+    idx_seq, w_seq = bilinear_indices_and_weights([[1, 16, 64]], 32, use_ij_pos_encoding=True, device="cpu")
+    assert torch.equal(idx_seq, idx_os)
+    assert torch.allclose(w_seq, w_os)
     # Non-square grid must differ between 1.5 (ij) and 1.0 (xy) order.
     assert not torch.equal(idx_ij, idx_xy)
     # Swapping H and W on xy reproduces ij identically.
@@ -334,7 +362,7 @@ def test_muse_glimmer_video_alignment_with_timestamps():
 
 
 def test_flops_counter_independent_of_megatron_bridge():
-    """FlopsCounter must import cleanly without Megatron-Bridge installed."""
+    """FlopsCounter must auto-register Muse FLOPs via assets.py without Megatron-Bridge installed."""
     import subprocess
     import sys
 
@@ -342,9 +370,11 @@ def test_flops_counter_independent_of_megatron_bridge():
         "import sys; "
         "sys.modules['megatron'] = None; "
         "sys.modules['megatron.bridge'] = None; "
-        "from relax.utils.training.flops_counter import FlopsCounter; "
-        "from relax.utils.training.muse_glimmer_flops import estimate_muse_glimmer_flops; "
-        "assert FlopsCounter is not None and callable(estimate_muse_glimmer_flops)"
+        "from relax.utils.training.flops_counter import _ESTIMATE_FUNC, FlopsCounter; "
+        "from relax.models.muse_glimmer.flops import estimate_flops, estimate_muse_glimmer_flops; "
+        "assert FlopsCounter is not None and callable(estimate_muse_glimmer_flops); "
+        "assert _ESTIMATE_FUNC['muse_glimmer'].__name__ == estimate_flops.__name__; "
+        "assert _ESTIMATE_FUNC['muse_glimmer_text'].__name__ == estimate_flops.__name__"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"stderr: {proc.stderr}"
@@ -522,7 +552,7 @@ def test_muse_glimmer_flops_accounts_for_vision_and_frozen_decoder_backward():
     """Exact hand-calculated FLOPs checks for 2D-windowed ViT, multi-frame video, and frozen-decoder backward."""
     from types import SimpleNamespace
 
-    from relax.utils.training.muse_glimmer_flops import estimate_muse_glimmer_flops
+    from relax.models.muse_glimmer.flops import estimate_muse_glimmer_flops
 
     cfg = SimpleNamespace(
         text_config=SimpleNamespace(
@@ -739,6 +769,106 @@ def test_sglang_rollout_sanitizes_processor_media_tokens():
     tokens_multi = [10, 200092, 30]
     _sanitize_response_media_tokens(tokens_multi, multi_eos_tok, proc)
     assert tokens_multi == [10, 200001, 30]
+
+
+def test_sglang_rollout_aborts_training_on_sampled_media_token_to_preserve_logprobs(monkeypatch):
+    """Training rollout must abort on sampled processor media tokens instead of mutating tokens with stale logprobs."""
+    import asyncio
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+
+    from relax.engine.rollout import sglang_rollout
+    from relax.utils.types import Sample
+
+    tok = SimpleNamespace(
+        pad_token_id=200018,
+        eos_token_id=200001,
+        unk_token_id=0,
+        encode=lambda text, add_special_tokens=False: [1, 2],
+        convert_tokens_to_ids=lambda token: 200092 if token == "<|patch|>" else 0,
+    )
+    proc = SimpleNamespace(image_token="<|patch|>", image_token_id=200092, video_token_id=200091, tokenizer=tok)
+
+    fake_state = SimpleNamespace(
+        tokenizer=tok,
+        processor=proc,
+        opd_manager=None,
+        partial_genrm=None,
+    )
+    fake_output = {
+        "text": "oops<|patch|>end",
+        "meta_info": {
+            "output_token_logprobs": [(-0.1, 10), (-0.5, 200092), (-0.2, 20)],
+            "finish_reason": {"type": "stop"},
+        },
+    }
+
+    async def _fake_post(*_args, **_kwargs):
+        return fake_output
+
+    monkeypatch.setattr(sglang_rollout, "GenerateState", lambda _args: fake_state)
+    monkeypatch.setattr(sglang_rollout, "_post_generation", _fake_post)
+    monkeypatch.setattr(sglang_rollout, "router_routing_policies", lambda _args: set())
+
+    args = SimpleNamespace(
+        ci_test=False,
+        advantage_estimator="grpo",
+        sglang_router_ip="127.0.0.1",
+        sglang_router_port=30000,
+        partial_rollout=False,
+        mask_offpolicy_in_partial_rollout=False,
+        use_rollout_indexer_replay=False,
+        use_rollout_routing_replay=False,
+        use_rollout_sampling_replay=False,
+        use_opd=False,
+        opd_type=None,
+        score_centering=False,
+        multimodal_keys=None,
+        lora_adapter_mode=None,
+        lora_rank=0,
+        rollout_top_k=0,
+        rollout_top_logprobs_num=0,
+        sglang_speculative_algorithm=None,
+        use_tis=True,
+        rollout_stop_token_ids=None,
+        rollout_max_response_len=16,
+        rollout_max_context_len=128,
+    )
+
+    # 1. Training rollout aborts cleanly without appending corrupted tokens or misaligned logprobs
+    train_sample = Sample(prompt="hello", prompt_token_ids=[1, 2], tokens=[1, 2], rollout_tokens=[1, 2])
+    with ExitStack() as scope:
+        res_train = asyncio.run(
+            sglang_rollout._generate(
+                args, train_sample, {"max_new_tokens": 16}, evaluation=False, response_scope=scope
+            )
+        )
+    assert res_train.status == Sample.Status.ABORTED
+    assert res_train.tokens == [1, 2]
+    assert res_train.rollout_log_probs is None
+    assert res_train.response_length == 0
+
+    # 2. Evaluation rollout still sanitizes stray media placeholder safely
+    eval_sample = Sample(prompt="hello", prompt_token_ids=[1, 2], tokens=[1, 2], rollout_tokens=[1, 2])
+    with ExitStack() as scope:
+        res_eval = asyncio.run(
+            sglang_rollout._generate(args, eval_sample, {"max_new_tokens": 16}, evaluation=True, response_scope=scope)
+        )
+    assert res_eval.status == Sample.Status.COMPLETED
+    assert res_eval.tokens == [1, 2, 10, 200018, 20]
+
+
+def test_adapt_vision_encoder_layers_fail_fast():
+    """Vision layer adaptation must fail fast on unknown upstream layer types or count mismatch."""
+    from types import SimpleNamespace
+
+    from relax.models.muse_glimmer.model import _adapt_vision_encoder_layers
+
+    cfg = SimpleNamespace(layer_types=["full_attention", "window_attention"])
+    with pytest.raises(ValueError, match="Expected 2"):
+        _adapt_vision_encoder_layers(torch.nn.ModuleList([torch.nn.Identity()]), cfg)
+    with pytest.raises(TypeError, match="Unsupported upstream Muse vision encoder layer"):
+        _adapt_vision_encoder_layers(torch.nn.ModuleList([torch.nn.Identity(), torch.nn.Identity()]), cfg)
 
 
 def test_openr1mm_reward_extracts_muse_user_channel():
@@ -1127,17 +1257,31 @@ def test_muse_glimmer_external_sglang_package_overrides_and_adapter(monkeypatch,
         fps: float
         num_frames: int
 
+    load_video_calls: list[dict] = []
+
     def _fake_make_batched_videos(videos):
-        if not videos:
-            return []
+        # Match transformers==5.23.0 where make_batched_videos([]) accesses videos[0] and raises IndexError.
+        if isinstance(videos, (list, tuple)):
+            first = videos[0]
+            if isinstance(first, (list, tuple)):
+                return [item for group in videos for item in group]
+            return list(videos)
         if isinstance(videos, (str, os.PathLike, np.ndarray, torch.Tensor)):
             return [videos]
         return list(videos)
 
-    def _fake_load_video(path):
+    def _fake_load_video(path, sample_indices_fn=None, **_kwargs):
         loaded_video_paths.append(path)
-        frames = np.zeros((4, 28, 28, 3), dtype=np.uint8)
-        return frames, {"fps": 4.0, "frames_indices": [0, 1, 2, 3]}
+        load_video_calls.append({"path": path, "has_sampler": sample_indices_fn is not None})
+        total = 240
+        src_fps = 24.0
+        if sample_indices_fn is not None:
+            meta = SimpleNamespace(total_num_frames=total, fps=src_fps)
+            indices = [int(i) for i in sample_indices_fn(meta)]
+        else:
+            indices = list(range(4))
+        frames = np.zeros((len(indices), 28, 28, 3), dtype=np.uint8)
+        return frames, {"fps": src_fps, "frames_indices": indices, "total_num_frames": total}
 
     fake_modules = {
         "sglang": ModuleType("sglang"),
@@ -1226,6 +1370,11 @@ def test_muse_glimmer_external_sglang_package_overrides_and_adapter(monkeypatch,
     saved_modules = {name: sys.modules.get(name) for name in target_names}
     saved_attrs = {attr: getattr(parent_pkg, attr, None) for attr in ("model", "processor")}
     had_attrs = {attr: hasattr(parent_pkg, attr) for attr in ("model", "processor")}
+    saved_env = {
+        key: os.environ.get(key)
+        for key in ("SGLANG_EXTERNAL_MODEL_PACKAGE", "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE", "PYTHONPATH")
+    }
+    saved_sys_path = list(sys.path)
     for name in target_names:
         sys.modules.pop(name, None)
 
@@ -1241,12 +1390,16 @@ def test_muse_glimmer_external_sglang_package_overrides_and_adapter(monkeypatch,
         assert customized_processors["muse_glimmer"] is sglang_proc.MuseGlimmerProcessor
         assert sglang_proc.MuseGlimmerMultimodalProcessor.models == [sglang_model.MuseGlimmerForConditionalGeneration]
 
-        # 2. Exact hand-calculated indices for 1.5 ij vs 1.0 xy bilinear lookup on non-square grid [1, 4, 8], side=32
+        # 2. Exact hand-calculated indices + shared zero-padding parity with training side on oversize 16x64 grid
         grid = torch.tensor([[1, 4, 8]])
         idx_ij, _ = sglang_model._muse_glimmer_bilinear_pos_embed_lookup(grid, 32, use_ij_pos_encoding=True)
         idx_xy, _ = sglang_model._muse_glimmer_bilinear_pos_embed_lookup(grid, 32, use_ij_pos_encoding=False)
         assert idx_ij[0, 0].item() == 97
         assert idx_xy[0, 0].item() == 35
+        _, w_os = sglang_model._muse_glimmer_bilinear_pos_embed_lookup(
+            torch.tensor([[1, 16, 64]], dtype=torch.long), 32, use_ij_pos_encoding=True
+        )
+        assert torch.isclose(w_os[:, 0].sum(), torch.tensor(0.75))
 
         # 3. _MuseGlimmerVisionAdapter guards non-CPU unaligned TP while allowing CPU unaligned TP
         unaligned_cfg = SimpleNamespace(projector_hidden_size=4095)
@@ -1330,27 +1483,43 @@ def test_muse_glimmer_external_sglang_package_overrides_and_adapter(monkeypatch,
             convert_ids_to_tokens=lambda ids: ["<|vid_start|>", "<|vid_end|>", "<|vid_frame_separator|>"],
         )
         proc = sglang_proc.MuseGlimmerProcessor(image_processor=_FakeUpstreamImgProc(), tokenizer=fake_tok)
+        # Empty list must be guarded BEFORE make_batched_videos (which raises IndexError on [])
         assert proc._process_videos([]) == ({}, [])
-        processed, replacements = proc._process_videos(
-            "/tmp/fake.mp4",
-            do_sample_frames=False,
-        )
-        assert loaded_video_paths == ["/tmp/fake.mp4"]
-        assert "Time: 0.0s" in replacements[0] and "Time: 0.5s" in replacements[0]
+
+        # Path input defaults to pushed-down sampling (240 frames @ 24fps -> 20 frames / 10 groups @ 2fps)
+        default_path_proc, _ = proc._process_videos("/tmp/default_sampled.mp4")
+        assert load_video_calls[-1] == {"path": "/tmp/default_sampled.mp4", "has_sampler": True}
+        assert default_path_proc["video_grid_thw"].tolist() == [[10, 2, 2]]
+
+        # Explicit do_sample_frames=False skips sampling callback on path input
+        processed, replacements = proc._process_videos("/tmp/fake.mp4", do_sample_frames=False)
+        assert load_video_calls[-1] == {"path": "/tmp/fake.mp4", "has_sampler": False}
+        assert "Time: 0.0s" in replacements[0]
         assert processed["video_grid_thw"].tolist() == [[2, 2, 2]]
-        sampled_proc, sampled_repl = proc._process_videos(
-            [np.zeros((4, 28, 28, 3), dtype=np.uint8)],
-            video_metadata={"fps": 4.0, "frames_indices": [0, 1, 2, 3]},
-            do_sample_frames=True,
-            num_frames=2,
-        )
-        assert sampled_proc["video_grid_thw"].tolist() == [[1, 2, 2]]
-        assert "Time: 0.0s" in sampled_repl[0]
+
+        # Pre-decoded video with no metadata falls back to 24.0 fps (HF processing_muse_glimmer.py parity)
+        nometa_proc, nometa_repl = proc._process_videos([np.zeros((24, 28, 28, 3), dtype=np.uint8)])
+        assert nometa_proc["video_grid_thw"].tolist() == [[12, 2, 2]]
+        # Frame 2 at 24fps is 2/24 = 0.083s -> 0.1s (NOT 2/2.0 = 1.0s)
+        assert "Time: 0.1s" in nometa_repl[0]
+
+        # Nested batched videos + nested video_metadata flatten in lockstep; mismatch raises ValueError
+        v = np.zeros((4, 28, 28, 3), dtype=np.uint8)
+        m1 = {"fps": 4.0, "frames_indices": [0, 1, 2, 3]}
+        m2 = {"fps": 2.0, "frames_indices": [0, 1, 2, 3]}
+        m3 = {"fps": 1.0, "frames_indices": [0, 1, 2, 3]}
+        nested_proc, nested_repl = proc._process_videos([[v, v], [v]], video_metadata=[[m1, m2], [m3]])
+        assert nested_proc["video_grid_thw"].shape == (3, 3)
+        assert "Time: 0.5s" in nested_repl[0]
+        assert "Time: 1.0s" in nested_repl[1]
+        assert "Time: 2.0s" in nested_repl[2]
+        with pytest.raises(ValueError, match="video_metadata"):
+            proc._process_videos([[v, v], [v]], video_metadata=[m1, m2])
 
         # 8. Shard P2P adapter recognizes external relax.models.muse_glimmer.sglang.model class
         assert tp_shard_adapters.needs_native_refresh(lm) is True
 
-        # 9. serve_sglang auto-injects external package env vars for muse_glimmer checkpoints only
+        # 9. serve_sglang auto-injects external package env vars (--model-path, --model, empty env vars, HF cache)
         import importlib.util
 
         serve_path = Path(__file__).resolve().parents[3] / "examples/opensearch_vl/tools/serve_sglang.py"
@@ -1364,11 +1533,16 @@ def test_muse_glimmer_external_sglang_package_overrides_and_adapter(monkeypatch,
         qwen_dir = tmp_path / "qwen"
         qwen_dir.mkdir()
         (qwen_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_vl"}))
-        monkeypatch.delenv("SGLANG_EXTERNAL_MODEL_PACKAGE", raising=False)
-        monkeypatch.delenv("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE", raising=False)
+
+        os.environ.pop("SGLANG_EXTERNAL_MODEL_PACKAGE", None)
+        os.environ.pop("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE", None)
         serve_mod._configure_external_sglang_package(["--model-path", str(qwen_dir)])
         assert "SGLANG_EXTERNAL_MODEL_PACKAGE" not in os.environ
-        serve_mod._configure_external_sglang_package(["--model-path", str(muse_dir)])
+
+        # Empty-string env vars must be overwritten, and --model alias must be recognized
+        os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] = ""
+        os.environ["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] = "  "
+        serve_mod._configure_external_sglang_package(["--model", str(muse_dir)])
         assert os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] == "relax.models.muse_glimmer.sglang"
         assert os.environ["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] == "relax.models.muse_glimmer.sglang"
     finally:
@@ -1382,3 +1556,9 @@ def test_muse_glimmer_external_sglang_package_overrides_and_adapter(monkeypatch,
                 setattr(parent_pkg, attr, saved_attrs[attr])
             elif hasattr(parent_pkg, attr):
                 delattr(parent_pkg, attr)
+        for key, old_val in saved_env.items():
+            if old_val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old_val
+        sys.path[:] = saved_sys_path

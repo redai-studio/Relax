@@ -550,6 +550,25 @@ def _collect_media_token_ids(processor: Any, tokenizer: Any) -> dict[str, set[in
     return collected
 
 
+def _find_response_media_tokens(
+    new_response_tokens: list[int], tokenizer: Any, processor: Any
+) -> list[tuple[str, str, int]]:
+    """Return stray sampled media placeholder tokens present in ``new_response_tokens``."""
+    if not new_response_tokens:
+        return []
+    pad_token_id = _resolve_pad_token_id(tokenizer)
+    response_token_set = set(new_response_tokens)
+    media_by_attr = _collect_media_token_ids(processor, tokenizer)
+    found: list[tuple[str, str, int]] = []
+    for media_label, attr in (("Image", "image_token_id"), ("Audio", "audio_token_id"), ("Video", "video_token_id")):
+        for media_token_id in sorted(media_by_attr.get(attr, ())):
+            if media_token_id == pad_token_id:
+                continue
+            if media_token_id in response_token_set:
+                found.append((media_label, attr, media_token_id))
+    return found
+
+
 def _sanitize_response_media_tokens(new_response_tokens: list[int], tokenizer: Any, processor: Any) -> None:
     """Replace stray sampled media placeholder tokens (tokenizer or processor IDs) with pad_token_id."""
     if not new_response_tokens:
@@ -557,18 +576,14 @@ def _sanitize_response_media_tokens(new_response_tokens: list[int], tokenizer: A
     pad_token_id = _resolve_pad_token_id(tokenizer)
     if pad_token_id is None:
         return
-    media_by_attr = _collect_media_token_ids(processor, tokenizer)
-    for media_label, attr in (("Image", "image_token_id"), ("Audio", "audio_token_id"), ("Video", "video_token_id")):
-        for media_token_id in sorted(media_by_attr.get(attr, ())):
-            if media_token_id == pad_token_id:
-                continue
-            while media_token_id in new_response_tokens:
-                index = new_response_tokens.index(media_token_id)
-                new_response_tokens[index] = pad_token_id
-                logger.warning(
-                    f"{media_label} token found in output tokens, replaced with pad_token_id. "
-                    f"Consider updating the model's stop condition to stop at {attr} if you want to avoid this."
-                )
+    for media_label, attr, media_token_id in _find_response_media_tokens(new_response_tokens, tokenizer, processor):
+        while media_token_id in new_response_tokens:
+            index = new_response_tokens.index(media_token_id)
+            new_response_tokens[index] = pad_token_id
+            logger.warning(
+                f"{media_label} token found in output tokens, replaced with pad_token_id. "
+                f"Consider updating the model's stop condition to stop at {attr} if you want to avoid this."
+            )
 
 
 async def _generate(
@@ -775,7 +790,27 @@ async def _generate(
         sample.tokens, new_response_tokens, state.tokenizer, state.processor, evaluation=evaluation
     )
 
-    _sanitize_response_media_tokens(new_response_tokens, state.tokenizer, state.processor)
+    found_media_tokens = _find_response_media_tokens(new_response_tokens, state.tokenizer, state.processor)
+    if found_media_tokens:
+        if evaluation:
+            _sanitize_response_media_tokens(new_response_tokens, state.tokenizer, state.processor)
+        elif sc_result is not None:
+            raise ValueError(
+                "Score Centering requires unchanged generated token IDs to preserve behavior probabilities"
+            )
+        elif sr_enabled:
+            raise ValueError("sampling replay requires unchanged generated token IDs")
+        else:
+            # Mutating sampled media tokens to pad_token_id in-place would leave rollout_log_probs
+            # attached to a different token (breaking TIS / importance ratios). Abort for resampling.
+            labels = ", ".join(f"{label}({attr}={tid})" for label, attr, tid in found_media_tokens)
+            logger.warning(
+                f"Sampled media placeholder token(s) [{labels}] in training rollout output; "
+                "aborting sample for resampling to preserve token/logprob alignment. "
+                "Consider configuring stop_token_ids for these media tokens."
+            )
+            sample.status = Sample.Status.ABORTED
+            return sample
 
     # K2.x tokenizers don't expose image_token_id but reserve <|media_pad|>
     # for vision input slots. A hallucinated <|media_pad|> in the response

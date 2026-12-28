@@ -36,6 +36,8 @@ from transformers.vision_utils import (
     get_vision_window_index,
 )
 
+from relax.models.muse_glimmer.pos_embed import bilinear_indices_and_weights
+
 
 if TYPE_CHECKING:
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -44,54 +46,7 @@ if TYPE_CHECKING:
     from torch import nn
 
 
-def _muse_glimmer_bilinear_pos_embed_lookup(
-    grid_thw: torch.Tensor,
-    num_grid_per_side: int,
-    use_ij_pos_encoding: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Bilinear resample of the position-embedding grid; returns ``(indices, weights)``."""
-    side = num_grid_per_side
-    device = grid_thw.device
-    idx_parts: List[List[torch.Tensor]] = [[] for _ in range(4)]
-    weight_parts: List[List[torch.Tensor]] = [[] for _ in range(4)]
-
-    for t, h, w in grid_thw.tolist():
-        # 1.0 samples with `indexing="xy"` (H/W swapped); 1.5 (`use_ij_pos_encoding=True`) uses `"ij"`.
-        if use_ij_pos_encoding:
-            t, h, w = int(t), int(h), int(w)
-        else:
-            t, h, w = int(t), int(w), int(h)
-        h_grid = (torch.arange(h, device=device).float() + 0.5) * (side / h) - 0.5
-        w_grid = (torch.arange(w, device=device).float() + 0.5) * (side / w) - 0.5
-
-        h_floor = torch.floor(h_grid).long().clamp(0, side - 1)
-        w_floor = torch.floor(w_grid).long().clamp(0, side - 1)
-        h_ceil = (h_floor + 1).clamp(max=side - 1)
-        w_ceil = (w_floor + 1).clamp(max=side - 1)
-
-        dh = (h_grid - h_floor.float()).clamp(0.0, 1.0)
-        dw = (w_grid - w_floor.float()).clamp(0.0, 1.0)
-
-        h0 = h_floor[:, None] * side
-        h1 = h_ceil[:, None] * side
-        w0 = w_floor[None, :]
-        w1 = w_ceil[None, :]
-        dh_col = dh[:, None]
-        dw_row = dw[None, :]
-
-        corners = (
-            (h0 + w0, (1.0 - dh_col) * (1.0 - dw_row)),
-            (h0 + w1, (1.0 - dh_col) * dw_row),
-            (h1 + w0, dh_col * (1.0 - dw_row)),
-            (h1 + w1, dh_col * dw_row),
-        )
-        for slot, (idx_2d, weight_2d) in enumerate(corners):
-            idx_parts[slot].append(idx_2d.reshape(-1).repeat(t))
-            weight_parts[slot].append(weight_2d.reshape(-1).repeat(t))
-
-    indices = torch.stack([torch.cat(part) for part in idx_parts], dim=0)
-    weights = torch.stack([torch.cat(part) for part in weight_parts], dim=0)
-    return indices, weights
+_muse_glimmer_bilinear_pos_embed_lookup = bilinear_indices_and_weights
 
 
 def _invert_permutation(perm: torch.Tensor) -> torch.Tensor:
@@ -114,19 +69,21 @@ class _MuseGlimmerVisionModel(_UpstreamMuseGlimmerVisionModel):
 
     def _embed_patches(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
         embeddings, _ = self.patch_embedder.patch_embedding(pixel_values)
-        indices, weights = _muse_glimmer_bilinear_pos_embed_lookup(
+        indices, weights = bilinear_indices_and_weights(
             grid_thw,
             self.patch_embedder.num_grid_per_side,
             use_ij_pos_encoding=self.use_ij_pos_encoding,
+            device=embeddings.device,
         )
-        indices = indices.to(embeddings.device)
-        weights = weights.to(device=embeddings.device, dtype=torch.float32)
-        pos_embeds = (self.patch_embedder.position_embedding_table(indices).float() * weights[:, :, None]).sum(0)
+        pos_embeds = (
+            self.patch_embedder.position_embedding_table(indices).float() * weights.to(dtype=torch.float32)[:, :, None]
+        ).sum(0)
         return embeddings + pos_embeds.to(embeddings.dtype)
 
     def _forward_chunk(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
         pixel_values = pixel_values.to(device=self.device, dtype=self.dtype)
-        hidden_states = self._embed_patches(pixel_values, grid_thw)
+        grid_thw_cpu = grid_thw.detach().cpu() if grid_thw.is_cuda else grid_thw
+        hidden_states = self._embed_patches(pixel_values, grid_thw_cpu)
         hidden_states = self.ln_pre(hidden_states)
 
         cu_seqlens_cpu = get_vision_cu_seqlens(grid_thw)

@@ -68,6 +68,28 @@ def _meta_get(metadata, key: str, default=None):
     return getattr(metadata, key, default)
 
 
+def _flatten_video_metadata(video_metadata, expected_count: int) -> list:
+    """Flatten nested video_metadata lists to match ``make_batched_videos`` output."""
+    if video_metadata is None:
+        return [None] * expected_count
+
+    flat: list = []
+
+    def _collect(item) -> None:
+        if isinstance(item, (list, tuple)):
+            for elem in item:
+                _collect(elem)
+        else:
+            flat.append(item)
+
+    _collect(video_metadata)
+    if len(flat) != expected_count:
+        raise ValueError(
+            f"Expected {expected_count} video_metadata entry(ies) matching flattened videos, got {len(flat)}."
+        )
+    return flat
+
+
 class MuseGlimmerVideoProcessor:
     """Video preprocessor matching Muse Glimmer 1.0 (vcr=1) and 1.5 (vcr=4/16)."""
 
@@ -82,6 +104,7 @@ class MuseGlimmerVideoProcessor:
         max_video_frame_tokens: int = 144,
         num_frames: int = 96,
         fps: float = 2.0,
+        do_sample_frames: bool = True,
         do_resize: bool = True,
         do_rescale: bool = True,
         rescale_factor: float = 1 / 255,
@@ -104,6 +127,7 @@ class MuseGlimmerVideoProcessor:
         self.max_video_frame_tokens = int(max_video_frame_tokens)
         self.num_frames = int(num_frames)
         self.fps = float(fps)
+        self.do_sample_frames = bool(do_sample_frames)
         self.do_resize = bool(do_resize)
         self.do_rescale = bool(do_rescale)
         self.rescale_factor = float(rescale_factor)
@@ -152,10 +176,28 @@ class MuseGlimmerVideoProcessor:
         max_tokens = self.max_video_frame_tokens if max_video_frame_tokens is None else int(max_video_frame_tokens)
         sampling_fps = float(fps if fps is not None else self.fps)
 
+        already_sampled = False
         if isinstance(video, (str, os.PathLike)):
             from transformers.video_utils import load_video
 
-            loaded_video, loaded_meta = load_video(str(video))
+            should_sample_path = self.do_sample_frames if do_sample_frames is None else bool(do_sample_frames)
+            if should_sample_path:
+
+                def _sample_indices_fn(metadata, **_kwargs):
+                    total = int(_meta_get(metadata, "total_num_frames") or 0)
+                    avg_fps = _meta_get(metadata, "fps")
+                    indices, _ = self.sample_frame_indices(
+                        total_frames=total,
+                        avg_fps=avg_fps,
+                        num_frames=num_frames,
+                        fps=sampling_fps,
+                    )
+                    return np.asarray(indices, dtype=np.int64)
+
+                loaded_video, loaded_meta = load_video(str(video), sample_indices_fn=_sample_indices_fn)
+            else:
+                loaded_video, loaded_meta = load_video(str(video))
+            already_sampled = True
             video = loaded_video
             if video_metadata is None:
                 video_metadata = loaded_meta
@@ -214,9 +256,7 @@ class MuseGlimmerVideoProcessor:
                 raise ValueError("Video must contain at least one frame.")
 
             meta_fps = _meta_get(video_metadata, "fps")
-            src_fps = (
-                float(meta_fps) if meta_fps and float(meta_fps) > 0 else (sampling_fps if sampling_fps > 0 else 2.0)
-            )
+            src_fps = float(meta_fps) if meta_fps and float(meta_fps) > 0 else 24.0
             raw_indices = _meta_get(video_metadata, "frames_indices")
             if raw_indices is not None and len(raw_indices) == len(pil_frames):
                 frame_indices = [int(i) for i in raw_indices]
@@ -224,9 +264,13 @@ class MuseGlimmerVideoProcessor:
                 frame_indices = list(range(len(pil_frames)))
 
             should_sample = (
-                bool(do_sample_frames)
-                if do_sample_frames is not None
-                else (num_frames is not None or (fps is not None and meta_fps is not None))
+                False
+                if already_sampled
+                else (
+                    bool(do_sample_frames)
+                    if do_sample_frames is not None
+                    else (num_frames is not None or (fps is not None and meta_fps is not None))
+                )
             )
             if should_sample:
                 sampled_pos, _ = self.sample_frame_indices(
@@ -375,16 +419,13 @@ class MuseGlimmerProcessor(_UpstreamMuseGlimmerProcessor):
         fps = kwargs.pop("fps", None)
         vcr = kwargs.pop("video_compression_ratio", None)
 
+        if videos is None or (isinstance(videos, (list, tuple)) and not videos):
+            return {}, []
         batched = make_batched_videos(videos)
         if not batched:
             return {}, []
 
-        if isinstance(video_metadata, (list, tuple)):
-            metadata_list = list(video_metadata)
-        elif video_metadata is not None:
-            metadata_list = [video_metadata] * len(batched)
-        else:
-            metadata_list = [None] * len(batched)
+        metadata_list = _flatten_video_metadata(video_metadata, len(batched))
 
         vid_start_str, vid_end_str, vid_sep_str = self.tokenizer.convert_ids_to_tokens(
             [self.vid_start_token_id, self.vid_end_token_id, self.vid_frame_separator_token_id]
