@@ -5,7 +5,7 @@ and engine info queries."""
 
 import asyncio
 import threading
-from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -333,7 +333,6 @@ class TestHandleEvictions:
             drain_timeout=30.0,
             shutdown_timeout=30.0,
             force=False,
-            disconnect_timeout=ANY,
         )
 
     def test_batch_dcs_failure_does_not_block_cleanup(self, patch_ray_get):
