@@ -25,8 +25,9 @@ from relax.utils.timer import Timer
     "processor,supported",
     [
         (SimpleNamespace(media_processor=object()), False),
-        (SimpleNamespace(image_processor=object()), True),
-        (SimpleNamespace(image_processor=object(), media_processor=object()), False),
+        (SimpleNamespace(image_processor=lambda **kwargs: {}), True),
+        (SimpleNamespace(image_processor=SimpleNamespace(patch_size=16)), False),
+        (SimpleNamespace(image_processor=lambda **kwargs: {}, media_processor=object()), False),
         (SimpleNamespace(), False),
     ],
 )
