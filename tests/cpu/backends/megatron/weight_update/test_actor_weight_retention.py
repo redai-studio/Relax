@@ -170,6 +170,7 @@ def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure
     )
     actor.weight_updater = SimpleNamespace(
         actor_weight_retention_enabled=True,
+        connect_rollout_engines=Mock(),
         update_weights=send,
         resume_generation_after_sync=lambda: events.append("resume"),
     )
@@ -208,6 +209,7 @@ def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure
         assert "release" not in events and "resume" not in events
     else:
         module.MegatronTrainRayActor.update_weights.__wrapped__(actor)
+        actor.weight_updater.connect_rollout_engines.assert_called_once()
         assert events == ["backup", "onload", "ack", "release", "kv", "resume"]
         assert destroy_groups.call_count == (0 if keep_process_groups else 1)
         assert actor.weights_backuper.get("actor") is snapshot

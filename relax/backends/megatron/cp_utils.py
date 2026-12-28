@@ -5,6 +5,7 @@ from collections.abc import Callable
 
 import torch
 import torch.distributed as dist
+import torch.distributed.nn as dist_nn
 import torch.nn.functional as F
 
 
@@ -482,7 +483,7 @@ def all_gather_with_cp(
     parts.extend((tensor[:0], tensor.new_zeros((total_length - 1 - cursor, *tensor.shape[1:]))))
     full_tensor = torch.cat(parts)
     assert full_tensor.shape[0] == response_length, f"Expected {response_length}, got {full_tensor.shape}"
-    full_tensor = dist.nn.all_reduce(full_tensor, group=cp_group)
+    full_tensor = dist_nn.all_reduce(full_tensor, group=cp_group)
     return full_tensor
 
 

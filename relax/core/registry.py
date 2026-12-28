@@ -143,41 +143,11 @@ class _LazyRoleMap(Mapping[ROLES, Any]):
         return {role: _load_role_class(role) for role in self._roles}
 
 
-class _LazyAlgoRegistry(Mapping[str, Mapping[ROLES, Any]]):
-    """Mapping of algorithm names to role->component dicts without eager imports."""
-
-    def __init__(self) -> None:
-        self._specs: dict[str, tuple[ROLES, ...]] = {
-            name: _rl_role_names(needs_critic=spec.needs_critic) for name, spec in ALGORITHM_SPECS.items()
-        }
-        self._specs["sft"] = (ROLES.sft, ROLES.actor)
-        self._overrides: dict[str, Any] = {}
-
-    def __getitem__(self, key: str) -> Any:
-        if key in self._overrides:
-            return self._overrides[key]
-        if key not in self._specs:
-            raise KeyError(key)
-        return _LazyRoleMap(self._specs[key])
-
-    def __setitem__(self, key: str, value: Any) -> None:
-        self._overrides[key] = value
-
-    def __iter__(self) -> Iterator[str]:
-        keys = list(self._specs.keys())
-        for k in self._overrides:
-            if k not in self._specs:
-                keys.append(k)
-        return iter(keys)
-
-    def __len__(self) -> int:
-        return len(set(self._specs) | set(self._overrides))
-
-
 # NOTE(dev): `ALGOS` keys live in a different namespace from AlgorithmSpec names.
 # "sft" is the shared offline role key selected by `loss_type`, not by
 # `--advantage-estimator`, so it stays separate from the algorithm registry.
-ALGOS: Mapping[str, Any] = _LazyAlgoRegistry()
+ALGOS = {name: _LazyRoleMap(_rl_role_names(needs_critic=spec.needs_critic)) for name, spec in ALGORITHM_SPECS.items()}
+ALGOS["sft"] = _LazyRoleMap((ROLES.sft, ROLES.actor))
 
 
 def process_role(config):
