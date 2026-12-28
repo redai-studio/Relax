@@ -1595,7 +1595,13 @@ class SGLangEngine(RayActor):
         except Exception as e:  # best-effort, keep offloading
             logger.info(f"abort_requests failed (continuing to flush): {e}")
 
-    def flush_cache(self, timeout_s: float = 120.0, max_connect_errors: int = _MAX_CONSECUTIVE_CONNECT_ERRORS):
+    def flush_cache(
+        self,
+        timeout_s: float = 120.0,
+        max_connect_errors: int = _MAX_CONSECUTIVE_CONNECT_ERRORS,
+        *,
+        stop_event: threading.Event | None = None,
+    ):
         """Flush the cache of the server."""
         if self.node_rank != 0:
             return
@@ -1603,6 +1609,8 @@ class SGLangEngine(RayActor):
         connect_errors = 0
         # flush cache will not return status_code 200 when there are pending requests
         while (budget := deadline - time.monotonic()) > 0:
+            if stop_event is not None and stop_event.is_set():
+                raise InterruptedError("GenRM drain superseded")
             try:
                 response = requests.get(
                     f"http://{self.server_host}:{self.server_port}/flush_cache",
@@ -2376,6 +2384,14 @@ class SGLangEngine(RayActor):
             run(self.checkpoint_engine_client.unregister())
 
 
+@dataclasses.dataclass
+class _ElasticDrain:
+    owner: str
+    fence: bool
+    stop: threading.Event
+    future: concurrent.futures.Future[bool]
+
+
 class GenRMEngine(SGLangEngine):
     """GenRM Engine for Generative Reward Model.
 
@@ -2507,26 +2523,29 @@ class GenRMEngine(SGLangEngine):
             if drain_id is None:
                 return self._drain_elastic(fence, deadline)
             executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="genrm-drain")
-            future = executor.submit(self._drain_elastic, fence, deadline)
-            pending = self._elastic_drain = (drain_id, fence, future)
+            stop = threading.Event()
+            future = executor.submit(self._drain_elastic, fence, deadline, stop)
+            pending = self._elastic_drain = _ElasticDrain(drain_id, fence, stop, future)
             executor.shutdown(wait=False)
 
-        owner, prior_fence, future = pending
+        if (pending.owner, pending.fence) != (drain_id, fence):
+            # A busy scheduler may never become idle until the new owner pauses it.
+            pending.stop.set()
         wait = min(1.0, timeout) if drain_id is not None else timeout
-        if not concurrent.futures.wait([future], timeout=wait).done:
+        if not concurrent.futures.wait([pending.future], timeout=wait).done:
             if drain_id is None:
                 raise TimeoutError("GenRM drain still in progress")
             return False
         del self._elastic_drain
-        if (owner, prior_fence) == (drain_id, fence):
-            return future.result()
+        if not pending.stop.is_set():
+            return pending.future.result()
         # Serialize with abandoned work, but never inherit its result. A new
         # poll starts fresh on the next RPC. Close uses its remaining budget.
         if drain_id is not None:
             return False
         return self._drain_elastic(fence, deadline)
 
-    def _drain_elastic(self, fence: bool, deadline: float) -> bool:
+    def _drain_elastic(self, fence: bool, deadline: float, stop: threading.Event | None = None) -> bool:
         timeout = deadline - time.monotonic()
         if timeout <= 0:
             raise TimeoutError("GenRM drain deadline exceeded")
@@ -2539,7 +2558,7 @@ class GenRMEngine(SGLangEngine):
                 if not self.elastic_server_alive():
                     return True
                 raise
-        self.flush_cache(timeout_s=max(0, deadline - time.monotonic()))
+        self.flush_cache(timeout_s=max(0, deadline - time.monotonic()), stop_event=stop)
         return True
 
     def get_elastic_server_info(self, *, timeout: float = 5.0) -> dict[str, int | str]:
@@ -2561,6 +2580,8 @@ class GenRMEngine(SGLangEngine):
 
         from relax.utils.process_utils import process_is_live, server_session_exited
 
+        if pending := getattr(self, "_elastic_drain", None):
+            pending.stop.set()  # Forced shutdown bypasses graceful drain handoff.
         deadline = time.monotonic() + timeout
         process = getattr(self, "process", None)
         if process is None or getattr(self, "_elastic_exit_confirmed", False):

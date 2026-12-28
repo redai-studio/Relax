@@ -220,6 +220,27 @@ def test_drain_handoff_uses_new_budget_and_fence(patched, monkeypatch, owner, fe
     assert [c.kwargs["timeout_s"] for c in engine.flush_cache.call_args_list] == [4, 60]
 
 
+def test_graceful_shutdown_can_pause_while_previous_drain_is_busy(monkeypatch):
+    from threading import Event
+
+    busy, paused = Event(), Event()
+    engine = _make_engine()
+    engine.elastic_server_alive = lambda: True
+    engine.pause_generation = lambda **kw: paused.set()
+
+    def flush(*args, **kwargs):
+        busy.set()
+        return _FakeResp(200 if paused.is_set() else 400)
+
+    monkeypatch.setattr(m.requests, "get", flush)
+    try:
+        assert not engine.drain_elastic(fence=False, timeout=300, drain_id="old")
+        assert busy.wait(3) and not paused.is_set()
+        assert engine.drain_elastic(fence=True, timeout=5) and paused.is_set()
+    finally:
+        paused.set()
+
+
 def test_release_retries_flush_until_ready_then_releases(patched):
     # 400 (pending) twice, then 200 -> drain converges and release runs once.
     fake_requests, _ = patched(flush_statuses=[400, 400, 200])
