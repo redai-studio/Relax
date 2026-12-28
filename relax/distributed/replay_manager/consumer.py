@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from threading import RLock
@@ -18,6 +17,8 @@ from .ref_data import FIELDS, REFERENCE_FIELD, ReplayRef, validate_sample
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
     import numpy as np
     import torch
     from numpy.typing import NDArray

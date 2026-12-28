@@ -10,10 +10,14 @@ import hashlib
 import json
 import math
 from collections import Counter
-from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
 
 
 WIRE_ALIGNMENT = 8
