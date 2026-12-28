@@ -73,6 +73,10 @@ class ResidentReset:
             return "Requires synchronous Megatron DDP"
         if args.optimizer != "adam" or not args.bf16 or args.reset_optimizer_states:
             return "Requires BF16 Adam without per-step optimizer reset"
+        if getattr(args, "fp8_param_gather", False) or getattr(args, "reuse_grad_buf_for_mxfp8_param_ag", False):
+            return "Resident replay cannot restore FP8 parameter storage and its quantization metadata"
+        if any(getattr(args, key, None) == torch.uint8 for key in ("exp_avg_dtype", "exp_avg_sq_dtype")):
+            return "Resident replay cannot restore FP8 Adam moment quantizers"
         if (
             args.sft_async_prepack
             or getattr(args, "dynamic_context_parallel", False)
@@ -110,7 +114,8 @@ class ResidentReset:
         self.initial = InitialState(self.actor, get_cuda_rng_tracker())
         return dict(
             pid=os.getpid(),
-            restore_source="hf_checkpoint",
+            restore_source="rank_local_snapshot",
+            disk_bytes=self.initial.disk_bytes,
             cpu_bytes=self.initial.cpu_bytes,
             gpu_bytes=torch.cuda.memory_allocated() - before,
             layout={
@@ -295,6 +300,7 @@ class ResidentReset:
             started = time.monotonic()
             _, reports = session.collect_reports(self._initialize)
             if session.has_failures(reports):
+                session.close()
                 raise RuntimeError(f"Cannot record initial SFT state: {reports}")
             import ray
 

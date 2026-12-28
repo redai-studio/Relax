@@ -390,6 +390,8 @@ class MegatronUpdateSession:
         if self.trial is not None:
             self.reject_trial("Job ended before trial acceptance")
         self.closed = True
+        if self.resident_reset is not None and self.resident_reset.initial is not None:
+            self.resident_reset.initial.close()
         if self.publisher:
             self.job_state.close(self.revision)
 

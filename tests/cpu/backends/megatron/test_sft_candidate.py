@@ -5,6 +5,7 @@ import os
 import time
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 
 import pytest
 import torch
@@ -172,15 +173,21 @@ def test_digest_capture_compares_inputs_and_loss_separately(job):
 
 
 @pytest.fixture
-def replay_job(job, tmp_path, monkeypatch):
+def replay_job(job):
+    args, model, session, control = job
+    reset = _replay_session(args, model, session)
+    yield reset, control
+    session.close()
+
+
+def _replay_session(args, model, session):
     from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
     from megatron.core.tensor_parallel.random import CudaRNGStatesTracker
 
     from relax.hot_tune.megatron.initial_state import InitialState
     from relax.hot_tune.megatron.resident_reset import TARGET, ResidentReset
 
-    args, model, session, control = job
-    args.hf_checkpoint = args.load = str(tmp_path / "initial.pt")
+    args.hf_checkpoint = args.load = "initial"
     args.optimizer = "adam"
     args.bf16 = True
     args.save = None
@@ -188,12 +195,6 @@ def replay_job(job, tmp_path, monkeypatch):
     args.consumed_train_samples = 0
     model[0] = torch.nn.Linear(1, 1, bias=False)
     model[0].register_buffer("count", torch.zeros(1))
-    torch.save(model[0].state_dict(), args.hf_checkpoint)
-
-    def load_hf(ddp_model, optimizer, args, load_path):
-        ddp_model[0].load_state_dict(torch.load(load_path, weights_only=True))
-
-    monkeypatch.setattr("relax.backends.megatron.checkpoint._load_checkpoint_hf", load_hf)
     optimizer = torch.optim.Adam(model[0].parameters())
     scheduler = OptimizerParamScheduler(
         optimizer,
@@ -214,7 +215,7 @@ def replay_job(job, tmp_path, monkeypatch):
     reset.initial = InitialState(actor, CudaRNGStatesTracker())
     reset.initial_id = "cold"
     reset.job_id = "job"
-    return reset, control
+    return reset
 
 
 def _apply_at_boundary(control, plan, revision, boundary):
@@ -290,13 +291,79 @@ def test_resident_reset_repeats_adam_update_and_preserves_live_batch(replay_job)
         assert layer.count == actor.args.consumed_train_samples == actor.opt_param_scheduler.num_steps == 2
 
 
-def test_resident_reset_rejects_missing_weight_source(replay_job):
-    from pathlib import Path
+def _failed_replay(rank, directory):
+    dist.init_process_group(
+        "gloo", init_method=(directory / "init").as_uri(), rank=rank, world_size=2, timeout=timedelta(seconds=30)
+    )
+    try:
+        session = MegatronUpdateSession(directory, dist.group.WORLD, {}, 1)
+        reset = _replay_session(Namespace(sft_updates={}), [None], session)
+        if rank == 1:
+            reset.initial.snapshot.truncate(0)
+        with pytest.raises(RuntimeError, match="Incomplete rank-local SFT snapshot"):
+            reset.start({"id": "a" * 32, "step": 1}, {"submitted_ns": time.time_ns()}, {"digest": None, "steps": 1})
+        assert session.closed and reset.initial.snapshot.closed
+    finally:
+        dist.destroy_process_group()
+
+
+def test_resident_reset_one_rank_read_failure_closes_all_ranks(tmp_path):
+    from relax.hot_tune.state import read_json, request_file
+
+    torch.multiprocessing.spawn(_failed_replay, args=(tmp_path,), nprocs=2)
+    receipt = read_json(request_file(tmp_path, "a" * 32, "receipt"))
+    assert receipt["phase"] == "in_doubt" and receipt["failed_stage"] == "weights"
+    assert [r["rank"] for r in receipt["failed_ranks"] if r["error"]] == [1]
+    assert read_json(tmp_path / "state.json")["closed"]
+
+
+def test_resident_reset_restores_non_hf_state_and_exact_masters(replay_job):
+    from relax.hot_tune.megatron.initial_state import InitialState
 
     reset, _ = replay_job
-    Path(reset.actor.args.hf_checkpoint).unlink()
-    with pytest.raises(FileNotFoundError):
-        reset.initial.restore_weights()
+    actor = reset.actor
+    layer = actor.model[0]
+    layer.adapter = torch.nn.Parameter(torch.tensor([3.0], dtype=torch.bfloat16))
+    layer.head = torch.nn.Linear(1, 2)
+    layer.register_buffer("expert_bias", torch.arange(6.0).reshape(2, 3).T)
+    layer.register_buffer("running_stat", torch.arange(1.0, 5.0)[::4])
+    actor.optimizer.add_param_group({"params": [layer.adapter, *layer.head.parameters()]})
+    master = torch.tensor([3.00001])
+    scaled = torch.tensor([[1024.0]], dtype=torch.float16)
+    scale = torch.tensor([0.0005])
+    actor.optimizer.state[layer.adapter]["master_param"] = master
+    actor.optimizer.state[layer.weight]["master_param"] = scaled
+    actor.optimizer._scales = {layer.weight: {"master_param": scale}}
+    reset.initial.close()
+    reset.initial = InitialState(actor, reset.initial.tracker)
+    tensors = [
+        layer.adapter,
+        layer.head.weight,
+        layer.head.bias,
+        layer.expert_bias,
+        layer.running_stat,
+        master,
+        scaled,
+        scale,
+    ]
+    expected = [tensor.detach().clone() for tensor in tensors]
+    with torch.no_grad():
+        for tensor in tensors:
+            tensor.zero_()
+    reset.initial.restore_weights()
+    reset.initial.restore_optimizer()
+    for tensor, original in zip(tensors, expected, strict=True):
+        torch.testing.assert_close(tensor, original, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("option", ["fp8_param_gather", "reuse_grad_buf_for_mxfp8_param_ag"])
+def test_resident_reset_refuses_quantized_parameter_storage(replay_job, option):
+    from relax.hot_tune.megatron.resident_reset import ResidentReset
+
+    reset, _ = replay_job
+    setattr(reset.actor.args, option, True)
+    plan = ResidentReset(reset.actor, reset.session, {"steps": 1}).plan({"digest": None, "steps": 1})
+    assert not plan.supported and "FP8" in plan.reason
 
 
 def test_resident_reset_cancellation_reverts_candidate_before_live_step(replay_job):
