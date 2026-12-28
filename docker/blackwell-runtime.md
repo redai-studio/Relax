@@ -32,7 +32,7 @@ this does not establish binary or numerical compatibility across GPU families.
 | CUDA 12.9 / Hopper       | Included                         | Not enabled; no CUDA 13 libraries installed         | Existing SGLang 0.5.17 retained; not equivalent to the Qwen3.8 CUDA 13 rollout |
 
 FlashQLA and DeepEP upstream support Hopper, but the delivered Relax recipe
-checks CUDA 13 library paths, cuBLAS 13.3 and a specific TP4 topology. Installing
+checks CUDA 13 library paths, cuBLAS 13.4.3 and a specific TP4 topology. Installing
 their CUDA 12 packages alone does not port that recipe. CUDA 12 / Blackwell is outside the requested scope. Qwen3.8 27B uses the
 Qwen3.5 architecture; the newer Flash-Next/QSA rollout path is the part requiring
 the unified SGLang stack. The CUDA 12 image keeps
@@ -176,7 +176,7 @@ The same final 280G Blackwell image also builds these recipe dependencies:
 | DeepEP 2.1.0 | `099d5f2bad488b9c534ea785062b12f2e91d1d41`         | `relax-deep-ep-v2` / `_relax_deep_ep_v2`; canonical DeepEP/HybridEP retained |
 | FA4          | `56e48e3cc3557cfb9f45ec4763c5f971e17cbcbc`         | `_relax_fa4_pr2968.cute`; FA2 retained                                       |
 | CUTLASS DSL  | `4.6.2`, CUDA 13 extra                             | 280G Blackwell image dependency; no worker-side alias mutation               |
-| cuBLAS       | `nvidia-cublas==13.3.0.5`                          | Libraries in `/opt/relax/cublas13.3`; preloaded only by the optimized recipe |
+| cuBLAS       | `nvidia-cublas==13.4.3.11`                         | Shared with Hopper via the default CUDA 13 wheel. No cuBLAS preload.         |
 | FlashQLA     | v0.1.3, `5538c35f0df33ef804eacd90c77d9d9087c1d4e4` | KKT TMA lowering disabled by static patch for TileLang 0.1.12                |
 
 FlashQLA's exact revision comes from the received provenance manifest; its source
@@ -238,8 +238,8 @@ dependency branch and also needs its normal smoke/regression run.
 
 The two remote branch heads above were fetched again and are unchanged. The ZIP
 installer and activation/preflight scripts match the Qwen3.5 reference branch.
-FA4 upstream source hashes, isolated Python AST hashes, FlashQLA source files,
-and both cuBLAS library hashes match the delivery. CuTe 4.6.2, DeepEP 2.1.0,
+FA4 upstream source hashes, isolated Python AST hashes and FlashQLA source files
+matched the original delivery at the time of the audit. CuTe 4.6.2, DeepEP 2.1.0,
 NCCL 2.30.7, NVSHMEM 3.4.5 and TE 2.18.0 are accounted for.
 
 The unified image uses TileLang 0.1.12, Quack 0.6.4 and FLA 0.5.2, whereas the

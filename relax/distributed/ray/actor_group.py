@@ -4,7 +4,7 @@ import os
 import re
 import time
 from copy import copy
-from typing import Any, Optional
+from typing import Any
 
 import ray
 from ray.util.placement_group import PlacementGroup
@@ -73,7 +73,7 @@ class RayTrainGroup:
         pg: tuple[PlacementGroup, list[int], list[int]],
         num_gpus_per_actor: float = 1,
         role: str = "actor",
-        runtime_env: dict = None,
+        runtime_env: dict | None = None,
         *,
         rendezvous_timeout: float | None = None,
     ) -> None:
@@ -322,7 +322,7 @@ class RayTrainGroup:
                 pass
             self._actor_lock = None
 
-    def async_train(self, rollout_id: int, *, trace_headers: Optional[dict[str, str]] = None) -> list:
+    def async_train(self, rollout_id: int, *, trace_headers: dict[str, str] | None = None) -> list:
         """Do one rollout training."""
         kwargs = {"trace_headers": trace_headers} if trace_headers else {}
         return [actor.train.remote(rollout_id, **kwargs) for actor in self._actor_handlers]
@@ -347,12 +347,12 @@ class RayTrainGroup:
         """Compute actor log prob for routing replay."""
         return [actor.compute_actor_log_prob.remote(rollout_id) for actor in self._actor_handlers]
 
-    def train_fully_async(self, rollout_id: int, *, trace_headers: Optional[dict[str, str]] = None) -> list:
+    def train_fully_async(self, rollout_id: int, *, trace_headers: dict[str, str] | None = None) -> list:
         """Do one rollout training without ref log prob computation."""
         kwargs = {"trace_headers": trace_headers} if trace_headers else {}
         return [actor.train_async.remote(rollout_id, **kwargs) for actor in self._actor_handlers]
 
-    def train_hybrid(self, rollout_id: int, *, trace_headers: Optional[dict[str, str]] = None) -> list:
+    def train_hybrid(self, rollout_id: int, *, trace_headers: dict[str, str] | None = None) -> list:
         """Hybrid mode: actor handles ref/actor_fwd/adv internally."""
         kwargs = {"trace_headers": trace_headers} if trace_headers else {}
         return [actor.train_hybrid.remote(rollout_id, **kwargs) for actor in self._actor_handlers]

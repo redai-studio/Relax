@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import hmac
 from pathlib import Path
-from typing import Any
-
-import httpx
+from typing import TYPE_CHECKING, Any
 
 from relax.hot_tune.rollout import read_update_token
+
+
+if TYPE_CHECKING:
+    import httpx
 
 
 def _signature(token: str, limit: int) -> str:

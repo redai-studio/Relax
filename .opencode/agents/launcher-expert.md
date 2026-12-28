@@ -1,7 +1,7 @@
 ---
 description: Ray orchestration & service deployment expert. Fire when working on
-  Ray Serve deployment, placement groups, service lifecycle, rollout engine 
-  management, health monitoring, or troubleshooting job launch and GPU 
+  Ray Serve deployment, placement groups, service lifecycle, rollout engine
+  management, health monitoring, or troubleshooting job launch and GPU
   allocation issues.
 mode: subagent
 temperature: 0.1
@@ -75,7 +75,8 @@ RolloutDataSource → RolloutManager → SGLang → 奖励计算
     → TransferQueueClient → TrainRayActor
 ```
 
-存储后端: `ray_storage_client` (默认) · `mooncake_client` · `yuanrong_client`  
+存储后端: `ray_storage_client` (默认) · `mooncake_client` · `yuanrong_client`
+
 采样器: `grpo_group_n_sampler` · `rank_aware_sampler` · `sequential_sampler`
 
 ## 故障排除

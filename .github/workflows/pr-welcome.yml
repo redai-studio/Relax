@@ -14,6 +14,10 @@ permissions:
 
 jobs:
   resolve:
+    permissions:
+      contents: read
+      pull-requests: write
+      statuses: write
     # Reject non-PR upstream runs before allocating a runner or checking out code.
     if: >-
       github.event_name == 'pull_request_target' ||
@@ -34,10 +38,23 @@ jobs:
           script: |
             const { pullRequestNumbers } = await import(`${process.env.GITHUB_WORKSPACE}/.github/actions/pr-welcome/index.mjs`);
             return await pullRequestNumbers({ github, context });
+      - name: Classify PR contributor
+        if: >-
+          github.repository == 'redai-studio/Relax' &&
+          github.event_name == 'pull_request_target' &&
+          contains(fromJSON('["opened", "reopened", "synchronize"]'), github.event.action)
+        uses: actions/github-script@v8
+        env:
+          CI_CONTRIBUTORS: ${{ vars.CI_CONTRIBUTORS }}
+        with:
+          script: |
+            const { classifyPullRequest } = await import(`${process.env.GITHUB_WORKSPACE}/.github/ci/contributors.mjs`);
+            await classifyPullRequest({ github, context, roster: process.env.CI_CONTRIBUTORS });
 
   welcome:
     needs: resolve
-    if: needs.resolve.outputs.numbers != '[]'
+    # Keep publishing the welcome comment if contributor classification fails.
+    if: ${{ !cancelled() && needs.resolve.outputs.numbers && needs.resolve.outputs.numbers != '[]' }}
     strategy:
       matrix:
         number: ${{ fromJSON(needs.resolve.outputs.numbers) }}

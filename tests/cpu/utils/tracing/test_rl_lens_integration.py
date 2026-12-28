@@ -384,7 +384,7 @@ def test_component_owned_weight_sync_forwards_step_and_parent(monkeypatch, fully
     monkeypatch.setenv("RL_LENS_ENABLED", "true")
     monkeypatch.setenv("RL_LENS_EXPORTER", "file")
     tracing.initialize_run(Namespace())
-    monkeypatch.setattr(inference_sync, "wait_for_previous_eval", lambda: None)
+    monkeypatch.setattr(inference_sync, "wait_for_previous_eval", lambda max_wait_seconds: None)
     monkeypatch.setattr(inference_sync, "check_services_health", lambda *args, **kwargs: (True, False))
     monkeypatch.setattr(inference_sync, "_evaluate_rollout", lambda *args, **kwargs: None)
     calls = []

@@ -2,7 +2,7 @@
 description: Megatron 后端使用和集成专家。在处理管道并行训练、Megatron 配置、超深模型训练、MoE 吞吐调优、EP 通信重叠或训练侧 CUDA graphs 时调用。
 mode: subagent
 temperature: 0.1
-tools: 
+tools:
   write: false
   edit: false
 ---

@@ -194,11 +194,10 @@ def assert_mooncake_rdma_configured() -> None:
     proof that bytes traversed an HCA or that a native transport fallback is
     impossible.  Wire-level proof remains the benchmark's counter check.
 
-    Raises
-    ------
-    RuntimeError
-        When the storage manager is not MooncakeStore, when no storage client
-        is present, or when the client's configured protocol is not ``rdma``.
+    Raises:
+        RuntimeError: When the storage manager is not MooncakeStore, when no
+            storage client is present, or when the client's configured protocol
+            is not ``rdma``.
     """
     manager = tq.get_client().storage_manager
     if type(manager).__name__ != "MooncakeStorageManager":

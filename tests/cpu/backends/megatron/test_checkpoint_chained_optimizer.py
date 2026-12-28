@@ -35,7 +35,7 @@ from relax.backends.megatron import checkpoint, checkpoint_metadata
 
 @pytest.fixture(autouse=True)
 def _skip_ple_refill(monkeypatch):
-    """This test uses Namespace placeholders, not PLE model chunks."""
+    """Skip PLE table refill because this test uses Namespace placeholders, not PLE model chunks."""
     monkeypatch.setattr(checkpoint, "_refill_frozen_ple_tables", lambda model: None)
 
 

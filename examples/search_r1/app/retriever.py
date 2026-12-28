@@ -4,7 +4,13 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import httpx
+
+
+if TYPE_CHECKING:
+    from typing_extensions import Self
 
 
 class RetrieverClient:
@@ -19,7 +25,7 @@ class RetrieverClient:
         self.topk = topk
         self.client = httpx.AsyncClient(timeout=timeout_s)
 
-    async def __aenter__(self) -> RetrieverClient:
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(self, exc_type, exc_value, traceback) -> None:

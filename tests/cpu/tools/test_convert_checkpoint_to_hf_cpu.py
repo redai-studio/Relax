@@ -32,6 +32,12 @@ from scripts.tools.convert_checkpoint_to_hf_cpu import (
 )
 
 
+if sys.version_info >= (3, 11):
+    from typing import Self
+else:
+    from typing_extensions import Self
+
+
 def _cpu_only(test: Callable[..., None]) -> Callable[..., None]:
     @wraps(test)
     def run(*args: Any, **kwargs: Any) -> None:
@@ -986,10 +992,10 @@ def test_cpu_export_streams_frozen_payloads_without_materializing(
         def __init__(self, handle: Any) -> None:
             self.handle = handle
 
-        def __enter__(self) -> "TrackedSource":
+        def __enter__(self) -> Self:
             return self
 
-        def __exit__(self, *args: Any) -> Any:
+        def __exit__(self, *args: object) -> Any:
             return self.handle.__exit__(*args)
 
         def __getattr__(self, name: str) -> Any:
@@ -1025,11 +1031,11 @@ def test_cpu_export_streams_frozen_payloads_without_materializing(
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             self.handle = safe_open(*args, **kwargs)
 
-        def __enter__(self) -> "MetadataOnly":
+        def __enter__(self) -> Self:
             self.handle.__enter__()
             return self
 
-        def __exit__(self, *args: Any) -> Any:
+        def __exit__(self, *args: object) -> Any:
             return self.handle.__exit__(*args)
 
         def get_tensor(self, name: str) -> torch.Tensor:

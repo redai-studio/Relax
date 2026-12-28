@@ -164,7 +164,6 @@ def get_host_info():
 
         Strategy: UDP Probe (Preferred) -> Hostname Resolution (Fallback) -> None
         """
-
         # Strategy 1: UDP Connect Probe (Most accurate, relies on routing table)
         # Useful when the machine has a default gateway or internet access.
         try:

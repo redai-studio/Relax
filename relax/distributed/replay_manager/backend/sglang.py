@@ -1067,14 +1067,15 @@ def install_scheduler_patch(
                     elif not req.finished() and not req.is_retracted and not native_request(self, req):
                         if pd_prefill and prefill_slots is None:
                             continue  # Older capture APIs keep terminal publication.
-                        # Only the already accepted prefix is stable. A verify
-                        # batch may also contain speculative tokens not accepted yet.
+                        # Before result processing, output_ids excludes unverified drafts.
+                        # Speculative decode can omit CPU lengths. Chunked prefill still needs the cap.
                         accepted = len(req.origin_input_ids) + len(req.output_ids)
-                        target = min(int(batch.seq_lens_cpu[i]), accepted) - 1
+                        if batch.seq_lens_cpu is not None:
+                            accepted = min(accepted, int(batch.seq_lens_cpu[i]))
                         _advance_publication(
                             self,
                             req,
-                            max(0, target),
+                            max(0, accepted - 1),
                             capturers,
                             final=False,
                             engine_publisher=engine_publisher,

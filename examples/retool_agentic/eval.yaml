@@ -1,0 +1,18 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+eval:
+  defaults:
+    n_samples_per_eval_prompt: 1
+    max_response_len: 8192
+  datasets:
+    - name: aime2025
+      path: ${oc.env:DATA_DIR}/benchmarks/aime2025.jsonl
+      metadata_overrides: &retool
+        retool_agentic:
+          max_turns: 16
+          response_budget: 8192
+          context_budget: 10240
+          max_consecutive_timeouts: 3
+          tool_wall_time_budget_seconds: 90
+    - name: aime2026
+      path: ${oc.env:DATA_DIR}/benchmarks/aime2026.jsonl
+      metadata_overrides: *retool

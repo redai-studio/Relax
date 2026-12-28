@@ -1,29 +1,8 @@
-diff --git a/examples/qwen3_8/config.yaml b/examples/qwen3_8/config.yaml
-index a47495e..6f9b154 100644
---- a/examples/qwen3_8/config.yaml
-+++ b/examples/qwen3_8/config.yaml
-@@ -134,7 +134,7 @@ distributed:
-         {}
-       mtp.layers.{*}:
-         {}
--      mtp.layers.{*}.linear_attn:
-+      mtp.layers.{*}.self_attn:
-         {}
-       mtp.layers.{*}.mlp.experts:
-         {}
 diff --git a/fsdp_turbo/distributed/context_parallel/ulysses/ulysses_attention.py b/fsdp_turbo/distributed/context_parallel/ulysses/ulysses_attention.py
-index 2693a37..2897836 100644
+index 7badc8e..a46fffa 100644
 --- a/fsdp_turbo/distributed/context_parallel/ulysses/ulysses_attention.py
 +++ b/fsdp_turbo/distributed/context_parallel/ulysses/ulysses_attention.py
-@@ -348,6 +348,7 @@ def get_qwen4_exp_ulysses_forward(original: Callable, group: dist.ProcessGroup)
-         kv_group, kv_rank, kv_size = get_kv_allgather_context()
-         cp_group, _cp_rank, cp_size = get_flattened_cp_context()
-         ulysses_size = dist.get_world_size(group)
-+        sparse_gather = bool(getattr(self.config, "qsa_sparse_gather", False))
-         if cp_size == 1:
-             return original(self, hidden_states, position_embeddings, attention_mask, past_key_values, **kwargs)
-         if kv_size * ulysses_size != cp_size:
-@@ -356,10 +357,15 @@ def get_qwen4_exp_ulysses_forward(original: Callable, group: dist.ProcessGroup)
+@@ -356,6 +356,11 @@ def get_qwen4_exp_ulysses_forward(original: Callable, group: dist.ProcessGroup)
              )
          if past_key_values is not None:
              raise ValueError("Qwen4 QSA CP supports training without a KV cache only.")
@@ -35,21 +14,111 @@ index 2693a37..2897836 100644
          if self.config._attn_implementation != "sdpa":
              raise ValueError("Qwen4 QSA CP requires SDPA.")
          batch, local_length, _ = hidden_states.shape
--        if batch != 1:
-+        if batch != 1 and sparse_gather:
-             raise ValueError("Qwen4 QSA CP currently requires batch size 1.")
-         full_length = local_length * cp_size
-         if attention_mask is None or attention_mask.shape != (batch, full_length):
-@@ -377,7 +383,6 @@ def get_qwen4_exp_ulysses_forward(original: Callable, group: dist.ProcessGroup)
-         chunk_size = getattr(self.config, "qsa_cp_query_chunk_size", 128) or 128
-         if not isinstance(chunk_size, int) or chunk_size <= 0:
-             raise ValueError("qsa_cp_query_chunk_size must be a positive integer.")
--        sparse_gather = bool(getattr(self.config, "qsa_sparse_gather", True))
-         indexer = self.indexer
-         if indexer.index_kv_heads != 1:
-             raise ValueError("Qwen4 QSA CP currently requires one indexer KV head.")
+diff --git a/fsdp_turbo/distributed/fine_grained_fully_shard/fully_shard.py b/fsdp_turbo/distributed/fine_grained_fully_shard/fully_shard.py
+index f772b19..7000ad0 100644
+--- a/fsdp_turbo/distributed/fine_grained_fully_shard/fully_shard.py
++++ b/fsdp_turbo/distributed/fine_grained_fully_shard/fully_shard.py
+@@ -123,7 +123,7 @@ def fully_shard(
+
+     _move_states_to_device(params, buffers, device)
+     if params:
+-        state._fsdp_param_group = FSDPParamGroup(
++        fsdp_param_group = FSDPParamGroup(
+             params,
+             modules,
+             mesh_info,
+@@ -133,6 +133,12 @@ def fully_shard(
+             mp_policy,
+             offload_policy,
+         )
++        # Newer torch derives the singular `_fsdp_param_group` property from
++        # the plural list and provides no setter, so fall back to the list.
++        try:
++            state._fsdp_param_group = fsdp_param_group
++        except AttributeError:
++            state._fsdp_param_groups = [fsdp_param_group]
+
+     # For Dynamo
+     for managed_module in managed_modules:
+diff --git a/fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py b/fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py
+index 59893a8..6acd8d5 100644
+--- a/fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py
++++ b/fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py
+@@ -155,7 +155,16 @@ class FSDPParamGroup(PyTorchFSDPParamGroup):
+                 with torch.no_grad():
+                     unsharded_param = src.to(self.device, non_blocking=True)
+                 if fsdp_param.is_dtensor:
+-                    unsharded_param = _from_local_no_grad(unsharded_param, fsdp_param._tp_spec)
++                    # torch >= 2.13: FSDPParam dropped `_tp_spec`; the DTensor
++                    # spec for `_from_local_no_grad` is derived via
++                    # `_get_unsharded_dtensor_spec` (mirrors core's
++                    # to_unsharded path in _fsdp_param.py), which also fixes up
++                    # the tensor_meta dtype when the unsharded buffer dtype
++                    # differs from the sharded one.
++                    unsharded_param = _from_local_no_grad(
++                        unsharded_param,
++                        fsdp_param._get_unsharded_dtensor_spec(unsharded_param),
++                    )
+                 fsdp_param._unsharded_param = unsharded_param
+             self._to_unsharded()
+             self._all_gather_result = None
+diff --git a/fsdp_turbo/distributed/fine_grained_fully_shard/state.py b/fsdp_turbo/distributed/fine_grained_fully_shard/state.py
+index eefd317..1be03a9 100644
+--- a/fsdp_turbo/distributed/fine_grained_fully_shard/state.py
++++ b/fsdp_turbo/distributed/fine_grained_fully_shard/state.py
+@@ -149,6 +149,13 @@ class FSDPState(PyTorchFSDPState):
+
+         for comm_ctx in self.global_comm_ctx:
+             comm_ctx.all_reduce_state = None
++            # torch >= 2.13 drops the singular reduce_scatter_state slot from
++            # lazy_init; FSDPTurbo reads/writes this slot in post_backward,
++            # so pin it to None here whenever the context lacks it.
++            if not hasattr(comm_ctx, "reduce_scatter_state"):
++                comm_ctx.reduce_scatter_state = None
++            if not hasattr(comm_ctx, "_last_post_reduce_events"):
++                comm_ctx._last_post_reduce_events = {}
+
+         # Assign the correct comm_ctx to each state based on its index
+         for state in self._state_ctx.all_states:
+@@ -223,7 +230,17 @@ class FSDPState(PyTorchFSDPState):
+                 if fsdp_param_group:
+                     fsdp_param_group._training_state = TrainingState.IDLE
+                 if self._state_ctx.is_last_backward:
+-                    state._finalize_backward()
++                    finalize_backward = getattr(state, "_finalize_backward", None)
++                    if finalize_backward is not None:
++                        finalize_backward()
++                    else:
++                        for param_group in state._fsdp_param_groups:
++                            # Custom post_backward keeps its completion event outside
++                            # torch 2.13's per-stream map. Wait before finalize clears it.
++                            event = param_group._post_reduce_event
++                            if event is not None:
++                                self._device_handle.current_stream().wait_event(event)
++                            param_group.finalize_backward()
+             if self._state_ctx.is_last_backward:
+                 self._comm_ctx.post_forward_order.clear()
+                 if self._comm_ctx.reduce_scatter_state is not None:
+diff --git a/fsdp_turbo/distributed/fine_grained_fully_shard/utils.py b/fsdp_turbo/distributed/fine_grained_fully_shard/utils.py
+index 902a035..f6717f5 100644
+--- a/fsdp_turbo/distributed/fine_grained_fully_shard/utils.py
++++ b/fsdp_turbo/distributed/fine_grained_fully_shard/utils.py
+@@ -32,7 +32,12 @@ def copy_fsdp_comm_ctx(new_comm_ctx: FSDPCommContext, comm_ctx: FSDPCommContext)
+
+     # Copy state placeholders
+     new_comm_ctx.all_gather_state = comm_ctx.all_gather_state
+-    new_comm_ctx.reduce_scatter_state = comm_ctx.reduce_scatter_state
++    # torch >= 2.13: FSDPCommContext.lazy_init no longer creates a singular
++    # "reduce_scatter_state" slot (core moved to the "reduce_scatter_states"
++    # list). FSDPTurbo keeps its own per-context single slot (holding the
++    # fork's 3-field ReduceScatterState with hook_module); tolerate it being
++    # absent on a freshly lazy_init-ed context instead of raising.
++    new_comm_ctx.reduce_scatter_state = getattr(comm_ctx, "reduce_scatter_state", None)
+     new_comm_ctx.post_forward_order = comm_ctx.post_forward_order
+
+     return new_comm_ctx
 diff --git a/fsdp_turbo/distributed/fully_shard_parallel/fully_shard_parallel.py b/fsdp_turbo/distributed/fully_shard_parallel/fully_shard_parallel.py
-index 72eb352..f235a37 100644
+index 5c7a9ce..86a9a22 100644
 --- a/fsdp_turbo/distributed/fully_shard_parallel/fully_shard_parallel.py
 +++ b/fsdp_turbo/distributed/fully_shard_parallel/fully_shard_parallel.py
 @@ -13,6 +13,7 @@
@@ -60,7 +129,7 @@ index 72eb352..f235a37 100644
  from typing import Set, List, Any, Optional
  
  import torch
-@@ -32,6 +33,13 @@ from fsdp_turbo.utils.dtype import get_dtype
+@@ -33,6 +34,13 @@ from fsdp_turbo.utils.dtype import get_dtype
  logger = logging.getLogger(__name__)
  
  
@@ -74,7 +143,7 @@ index 72eb352..f235a37 100644
  def fully_shard_parallel_modules(
      model: torch.nn.Module, fsdp_mesh: DeviceMesh, fsdp_plan: FSDPPlanConfig, ep_plan: EPPlanConfig = None
  ) -> torch.nn.Module:
-@@ -64,8 +72,10 @@ def fully_shard_parallel_modules(
+@@ -65,8 +73,10 @@ def fully_shard_parallel_modules(
                  output_dtype=None,
                  cast_forward_inputs=policy.cast_forward_inputs,
              )
@@ -86,10 +155,10 @@ index 72eb352..f235a37 100644
      if ignored_modules and fsdp_mesh.device_type != "cpu":
          device = torch.device(f"{fsdp_mesh.device_type}:{torch.accelerator.current_device_index()}")
 diff --git a/fsdp_turbo/distributed/vocab_parallel/vocab_parallel.py b/fsdp_turbo/distributed/vocab_parallel/vocab_parallel.py
-index 4da0623..87861c4 100644
+index 97bf035..b111929 100644
 --- a/fsdp_turbo/distributed/vocab_parallel/vocab_parallel.py
 +++ b/fsdp_turbo/distributed/vocab_parallel/vocab_parallel.py
-@@ -122,6 +122,7 @@ def vocab_parallelize_modules(
+@@ -172,7 +172,8 @@ def vocab_parallelize_modules(
          print_rank(
              logger.info,
              f"[Vocabulary Parallel]: rank={vp_rank}/{vp_size}, local weight shape={local_shape}, "
@@ -98,22 +167,23 @@ index 4da0623..87861c4 100644
 +            f"weight device={module.weight.device}, local device={module.weight.to_local().device}",
          )
      return model
+
 diff --git a/fsdp_turbo/distributed/vocab_parallel/vp_dispatcher.py b/fsdp_turbo/distributed/vocab_parallel/vp_dispatcher.py
-index 596b9d6..a40ae58 100644
+index 6a807c2..812c80a 100644
 --- a/fsdp_turbo/distributed/vocab_parallel/vp_dispatcher.py
 +++ b/fsdp_turbo/distributed/vocab_parallel/vp_dispatcher.py
-@@ -46,6 +46,10 @@ def vocab_parallel_embedding_forward(
+@@ -65,6 +65,10 @@ def _prepare_lookup(
+
      vp_size = 1 if vp_group is None else dist.get_world_size(vp_group)
-     vp_rank = 0 if vp_group is None else dist.get_rank(vp_group)
-     local_vocab_size = module.num_embeddings // vp_size
+     chunk_rows = (module.num_embeddings + vp_size - 1) // vp_size
 +    local_weight = _local_tensor(module.weight)
-+    # DTensor metadata may disagree with the shard device required by collectives.
-+    if input_ids.device != local_weight.device:
++    # Host-backed VP keeps routing on the input device until host_row_lookup.
++    if plan is None and input_ids.device != local_weight.device:
 +        input_ids = input_ids.to(local_weight.device)
      flat_ids = input_ids.reshape(-1).long()
-     owners = torch.div(flat_ids, local_vocab_size, rounding_mode="floor")
+     owners = torch.div(flat_ids, chunk_rows, rounding_mode="floor")
  
-@@ -69,7 +73,6 @@ def vocab_parallel_embedding_forward(
+@@ -88,7 +92,6 @@ def _prepare_lookup(
      recv_counts = recv_counts_tensor.cpu().tolist()
  
      received_ids = alltoallv(sorted_local_ids, vp_group, send_counts, recv_counts)
@@ -122,10 +192,10 @@ index 596b9d6..a40ae58 100644
      local_padding_idx = None
      if module.padding_idx is not None:
 diff --git a/fsdp_turbo/fsdp_turbo_config.py b/fsdp_turbo/fsdp_turbo_config.py
-index b5b2a56..22c3c33 100644
+index 23767c0..654a993 100644
 --- a/fsdp_turbo/fsdp_turbo_config.py
 +++ b/fsdp_turbo/fsdp_turbo_config.py
-@@ -211,6 +211,12 @@ class TrainRunConfig:
+@@ -330,6 +330,12 @@ class TrainRunConfig:
      profile: ProfileConfig = field(default_factory=ProfileConfig)
      memory_snapshot: MemorySnapshotConfig = field(default_factory=MemorySnapshotConfig)
  
@@ -138,7 +208,7 @@ index b5b2a56..22c3c33 100644
  
  @dataclass
  class CheckpointConfig:
-@@ -674,7 +680,7 @@ class FSDPTurboConfig:
+@@ -812,7 +818,7 @@ class FSDPTurboConfig:
          if any(
              module_name_match(pattern, name)
              for pattern in [*recompute_patterns, *swap_patterns]
@@ -232,8 +302,116 @@ index 0000000..bdeb790
 +                loss = chunk_nll(hidden, weight, labels)
 +            losses.append(loss)
 +        return torch.cat(losses).reshape_as(targets)
+diff --git a/fsdp_turbo/memory/swap_activation/tensor_swap_manager.py b/fsdp_turbo/memory/swap_activation/tensor_swap_manager.py
+index e75489d..6de5eba 100644
+--- a/fsdp_turbo/memory/swap_activation/tensor_swap_manager.py
++++ b/fsdp_turbo/memory/swap_activation/tensor_swap_manager.py
+@@ -283,13 +283,13 @@ class AsyncSwapHandler(metaclass=SingletonMeta):
+     def __init__(self, custom_check_fn: Optional[Callable] = None, backend=None):
+         self.key_to_swap_tensor = getattr(self, "key_to_swap_tensor", {})
+         self.tensor_key_to_ = getattr(self, "tensor_key_to_", {})
+-        self._key_manager = getattr(self, "_key_manager", None) or TensorKeyManager()
++        self._key_managers = defaultdict(TensorKeyManager)
+         self._d2h_stream: Optional[torch.Stream] = getattr(self, "_d2h_stream", None)
+         self._h2d_stream: Optional[torch.Stream] = getattr(self, "_h2d_stream", None)
+         self.custom_check_fn = custom_check_fn
+
+         self._backend = backend
+-        self._last_packed_layer = getattr(self, "_last_packed_layer", None)
++        self._last_packed_layers: Dict[str, int] = {}
+         if self._backend is not None:
+             self._backend.set_streams(self.d2h_stream, self.h2d_stream)
+
+@@ -301,20 +301,22 @@ class AsyncSwapHandler(metaclass=SingletonMeta):
+         """
+         self.custom_check_fn = fn
+
+-    def swap_out_cur_and_release_prev(self, tensor: torch.Tensor, layer_idx: int, layer_nums: int):
++    def swap_out_cur_and_release_prev(
++        self, tensor: torch.Tensor, layer_idx: int, layer_nums: int, *, module_tag: str = "default"
++    ):
+         """async swap out current layer and release previous layer"""
+         if self._backend is not None and layer_idx == 0:
+             self._backend.drain_loads()
+
+-        prev_layer = self._last_packed_layer
++        prev_layer = self._last_packed_layers.get(module_tag)
+         if prev_layer is not None and layer_idx > prev_layer:
+-            self.release_device_tensor(prev_layer)
+-        self._last_packed_layer = layer_idx
++            self.release_device_tensor(module_tag, prev_layer)
++        self._last_packed_layers[module_tag] = layer_idx
+
+         if not is_valid_for_swap(tensor, self.custom_check_fn):
+             return tensor
+
+-        tensor_key, _ = self.get_swap_key(layer_idx)
++        tensor_key = self.get_swap_key(module_tag, layer_idx)
+         swap_tensor = SwapTensor(tensor, tensor_key, self._backend)
+
+         # The last layer does not need to swap because it will be used in backward soon.
+@@ -343,8 +345,8 @@ class AsyncSwapHandler(metaclass=SingletonMeta):
+                 self.key_to_swap_tensor.pop(tensor.key)
+
+             if prefetch:
+-                tensor_layer_idx, tensor_idx = tensor.key
+-                self.prefetch_tensors(tensor_layer_idx, tensor_idx, h2d_stream, d2h_stream)
++                module_tag, tensor_layer_idx, tensor_idx = tensor.key
++                self.prefetch_tensors(module_tag, tensor_layer_idx, tensor_idx, h2d_stream, d2h_stream)
+         else:
+             result = tensor
+
+@@ -352,28 +354,30 @@ class AsyncSwapHandler(metaclass=SingletonMeta):
+             self._backend.drain_loads()
+         return result
+
+-    def get_swap_key(self, layer_idx):
+-        return self._key_manager.get_key(layer_idx)
++    def get_swap_key(self, module_tag, layer_idx):
++        key, _ = self._key_managers[module_tag].get_key(layer_idx)
++        return (module_tag, *key)
+
+     def exist(self, key):
+         return key in self.key_to_swap_tensor
+
+-    def release_device_tensor(self, layer_idx):
++    def release_device_tensor(self, module_tag, layer_idx):
+         for tensor_key, swap_tensor in self.key_to_swap_tensor.items():
+-            if tensor_key[0] == layer_idx:
++            if tensor_key[:2] == (module_tag, layer_idx):
+                 swap_tensor.wait_d2h_finished(self.d2h_stream, True)
+
+-    def prefetch_tensors(self, layer_idx, tensor_idx, h2d_stream, d2h_stream):
++    def prefetch_tensors(self, module_tag, layer_idx, tensor_idx, h2d_stream, d2h_stream):
+         """Prefetch tensors to device memory.
+
+         Args:
++            module_tag: Module family that owns the saved tensors.
+             layer_idx: Current layer index.
+             tensor_idx: Current tensor index.
+             h2d_stream: Stream for host-to-device transfers.
+             d2h_stream: Stream for device-to-host transfers.
+         """
+-        prefetch_keys = self._key_manager.get_prefetch_keys(layer_idx, tensor_idx)
+-        for prefetch_key in prefetch_keys:
++        for key in self._key_managers[module_tag].get_prefetch_keys(layer_idx, tensor_idx):
++            prefetch_key = (module_tag, *key)
+             if self.exist(prefetch_key):
+                 swap_tensor = self.key_to_swap_tensor.pop(prefetch_key)
+                 if self._backend is None:
+@@ -451,7 +455,9 @@ class TensorSwapContext:
+         """Enter the context and set up swap hooks."""
+
+         def _on_save_for_backward(tensor):
+-            swap_tensor = self.swap_handler.swap_out_cur_and_release_prev(tensor, self.layer_idx, self.layer_nums)
++            swap_tensor = self.swap_handler.swap_out_cur_and_release_prev(
++                tensor, self.layer_idx, self.layer_nums, module_tag=self.module_tag
++            )
+             return swap_tensor
+
+         def _on_get_saved_tensor(tensor) -> torch.Tensor:
 diff --git a/fsdp_turbo/models/qwen/modeling_qwen4_exp.py b/fsdp_turbo/models/qwen/modeling_qwen4_exp.py
-index 5d34e59..21b6be3 100644
+index 3a9387e..1d85050 100644
 --- a/fsdp_turbo/models/qwen/modeling_qwen4_exp.py
 +++ b/fsdp_turbo/models/qwen/modeling_qwen4_exp.py
 @@ -46,6 +46,7 @@ Overrides, by concern:
@@ -253,7 +431,7 @@ index 5d34e59..21b6be3 100644
  from transformers import AutoModel
  from transformers.cache_utils import Cache
  from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
-@@ -370,11 +373,19 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
+@@ -365,11 +368,19 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
                  "gdn_implementation='eager' does not support skip_gdn_recompute; "
                  "use gdn_implementation='triton' or disable skip_gdn_recompute."
              )
@@ -274,7 +452,7 @@ index 5d34e59..21b6be3 100644
          )
          self.norm = Qwen4ExpTextRMSNormGated(
              self.head_v_dim, eps=self.layer_norm_epsilon, activation=config.output_gate_type or config.hidden_act
-@@ -443,6 +454,7 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
+@@ -440,6 +451,7 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
                      bias=self.conv1d.bias,
                      activation=self.activation,
                      cu_seqlens=cu_seqlens,
@@ -282,7 +460,7 @@ index 5d34e59..21b6be3 100644
                  )
              elif conv_impl == "triton_with_transpose":
                  # Triton-with-transpose path (no contiguous transpose of weight);
-@@ -453,6 +465,7 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
+@@ -450,6 +462,7 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
                      bias=self.conv1d.bias,
                      activation=self.activation,
                      cu_seqlens=cu_seqlens,
@@ -290,7 +468,7 @@ index 5d34e59..21b6be3 100644
                  )
              else:
                  mixed_qkv = mixed_qkv.transpose(1, 2)
-@@ -486,7 +499,8 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
+@@ -483,7 +496,8 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
  
          beta = b.sigmoid()
          g = -self.A_log.float().exp() * torch.nn.functional.softplus(a.float() + self.dt_bias)
@@ -300,7 +478,7 @@ index 5d34e59..21b6be3 100644
              if conv_impl in ("triton_with_transpose", "ascendc"):
                  query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=1)
                  key = key.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=1)
-@@ -593,7 +607,7 @@ class Qwen4ExpTextNGramEmbeddingCpu(Qwen4ExpTextNGramEmbedding):
+@@ -590,7 +604,7 @@ class Qwen4ExpTextNGramEmbeddingCpu(Qwen4ExpTextNGramEmbedding):
          self._ngram_hf_dir = getattr(config, "_ngram_hf_dir", None)
          if ple_on_cpu:
              _save_ngram_dims(self, config)
@@ -309,7 +487,7 @@ index 5d34e59..21b6be3 100644
          # Stash the config-derived head vocab sizes/offsets as plain Python
          # lists: from_pretrained loads the checkpoint's buffer copies, which
          # may reflect a different ngram_vocab_size_base
-@@ -613,22 +627,28 @@ class Qwen4ExpTextPLELayer(HFQwen4ExpTextPLELayer):
+@@ -610,22 +624,28 @@ class Qwen4ExpTextPLELayer(HFQwen4ExpTextPLELayer):
      def __init__(self, config: Qwen4ExpTextConfig, layer_idx: int, ple_layer_index: int):
          super().__init__(config, layer_idx, ple_layer_index)
          self.ple_embedding = Qwen4ExpTextNGramEmbeddingCpu(config, config.ple_embed_dim, layer_idx, ple_layer_index)
@@ -341,7 +519,7 @@ index 5d34e59..21b6be3 100644
          self.ple = Qwen4ExpTextPLELayer(config, layer_idx, ple_layer_index) if ple_layer_index is not None else None
          self.attn_hyper_connection = Qwen4ExpTextGatedResidual(config)
          self.mlp_hyper_connection = Qwen4ExpTextGatedResidual(config)
-@@ -652,13 +672,68 @@ class Qwen4ExpTextModel(HFQwen4ExpTextModel):
+@@ -649,13 +669,68 @@ class Qwen4ExpTextModel(HFQwen4ExpTextModel):
  
  
  class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
@@ -411,7 +589,7 @@ index 5d34e59..21b6be3 100644
          attention_mask: torch.Tensor | None = None,
          position_ids: torch.LongTensor | None = None,
          past_key_values: Cache | None = None,
-@@ -672,7 +747,14 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -669,7 +744,14 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
          logits_to_keep: int | torch.Tensor = 0,
          **kwargs: Unpack[TransformersKwargs],
      ) -> list[torch.Tensor] | None:
@@ -427,7 +605,7 @@ index 5d34e59..21b6be3 100644
          if input_ids is None or labels is None:
              return None
          if not self.layers:
-@@ -684,7 +766,7 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -681,7 +763,7 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
              avg_per_step_token_num = getattr(loss_function, "avg_per_step_token_num", None)
              if avg_per_step_token_num is None:
                  raise KeyError("per_token_loss must use PrefetchGradAccDataLoader")
@@ -436,7 +614,7 @@ index 5d34e59..21b6be3 100644
              global_avg_num_tokens = avg_per_step_token_num.detach().clone()
              torch.distributed.all_reduce(global_avg_num_tokens, op=torch.distributed.ReduceOp.AVG)
  
-@@ -693,8 +775,6 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -690,8 +772,6 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
          cp_group = ps.get_cp_group() if cp_enabled else None
          cp_size = ps.get_cp_group_size() if cp_enabled else 1
          use_cp = cp_size > 1
@@ -445,7 +623,7 @@ index 5d34e59..21b6be3 100644
          compress_ratio = int(getattr(self.config, "indexer_compress_ratio", 1) or 1)
          pad_multiple = cp_size * compress_ratio
          use_packing = "cu_seqlens" in kwargs and kwargs["cu_seqlens"] is not None
-@@ -710,36 +790,44 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -707,36 +787,44 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
  
          original_length = input_ids.size(1)
          original_position_ids = position_ids
@@ -506,7 +684,7 @@ index 5d34e59..21b6be3 100644
              position_ids, text_position_ids, cache_position = self._prepare_position_ids(
                  position_ids, input_ids, past_key_values, cache_position
              )
-@@ -761,19 +849,18 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -758,19 +846,18 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
                          position_ids = F.pad(position_ids, (0, _pad_len), value=0)
                      if labels is not None:
                          labels = F.pad(labels, (0, _pad_len), value=-100)
@@ -532,7 +710,7 @@ index 5d34e59..21b6be3 100644
                  if attention_mask is None:
                      attention_mask = (
                          torch.arange(_mtp_pre_pad_len + _pad_len, device=input_ids.device)[None, :] < _mtp_pre_pad_len
-@@ -794,25 +881,23 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -791,25 +878,23 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
                      generated = _generate_ulysses_cu_seqlen_params(text_position_ids)
                      if generated is not None:
                          kwargs["cu_seqlens"] = generated.squeeze(0).to(device=input_ids.device, dtype=torch.long)
@@ -562,7 +740,7 @@ index 5d34e59..21b6be3 100644
                      inputs_embeds = (
                          _split_forward_gather_backward(
                              inputs_embeds.transpose(0, 1).contiguous(), cp_group, dim=0, split_sizes=split_sizes
-@@ -821,19 +906,26 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -818,19 +903,26 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
                          .contiguous()
                      )
  
@@ -600,7 +778,7 @@ index 5d34e59..21b6be3 100644
  
              hidden_states = decoder_layer(
                  hidden_states,
-@@ -846,32 +938,50 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -843,32 +935,50 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
                  **kwargs,
              )
  
@@ -666,7 +844,7 @@ index 5d34e59..21b6be3 100644
                  mtp_labels = shift_tensor(labels, shifts=-1, dims=-1, fill_value=-100)
                  mtp_num_tokens = (mtp_labels > -1).sum().clamp(min=1)
                  mtp_loss = _MTPPerTokenLoss.apply(
-@@ -880,16 +990,39 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -877,16 +987,39 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
                      mtp_num_tokens,
                      global_avg_num_tokens.clamp(min=1),
                  )
@@ -710,7 +888,7 @@ index 5d34e59..21b6be3 100644
  class Qwen4ExpModel(HFQwen4ExpModel):
      """Multimodal wrapper with the post-fusion block-aligned CP forward and fused language model.
  
-@@ -975,6 +1108,13 @@ class Qwen4ExpModel(HFQwen4ExpModel):
+@@ -972,6 +1105,13 @@ class Qwen4ExpModel(HFQwen4ExpModel):
                  mm_token_type_ids=mm_token_type_ids,
              )
  
@@ -724,7 +902,7 @@ index 5d34e59..21b6be3 100644
          if cp_size > 1:
              if not any(
                  getattr(module.forward, "_qwen4_qsa_ulysses", False) for module in self.language_model.modules()
-@@ -983,6 +1123,7 @@ class Qwen4ExpModel(HFQwen4ExpModel):
+@@ -980,6 +1120,7 @@ class Qwen4ExpModel(HFQwen4ExpModel):
              # Keep the global validity mask lightweight. The dedicated QSA forward
              # gathers only compressed block keys and the selected-token KV; passing
              # a mapping also prevents Transformers from constructing a local S^2 mask.
@@ -732,7 +910,7 @@ index 5d34e59..21b6be3 100644
              full_validity = attention_mask
              if full_validity is None:
                  full_validity = torch.ones(inputs_embeds.shape[:2], dtype=torch.bool, device=inputs_embeds.device)
-@@ -1003,6 +1144,7 @@ class Qwen4ExpModel(HFQwen4ExpModel):
+@@ -1000,6 +1141,7 @@ class Qwen4ExpModel(HFQwen4ExpModel):
                  group=cp_group,
              )
              attention_mask = {
@@ -740,7 +918,7 @@ index 5d34e59..21b6be3 100644
                  "full_attention": full_validity,
                  "linear_attention": attention_mask,
              }
-@@ -1062,6 +1204,9 @@ class Qwen4ExpChunkedLMHead(nn.Linear):
+@@ -1059,6 +1201,9 @@ class Qwen4ExpChunkedLMHead(nn.Linear):
      """
  
      _fsdp_turbo_chunk_loss_head = True
@@ -750,7 +928,7 @@ index 5d34e59..21b6be3 100644
  
      def __init__(self, hidden_size: int, vocab_size: int, kernel: Callable, loss_forward: Callable) -> None:
          super().__init__(hidden_size, vocab_size, bias=False)
-@@ -1076,6 +1221,7 @@ class Qwen4ExpChunkedLMHead(nn.Linear):
+@@ -1073,6 +1218,7 @@ class Qwen4ExpChunkedLMHead(nn.Linear):
          *,
          chunk_loss_labels: torch.Tensor | None = None,
          chunk_loss_size: int = 512,
@@ -758,7 +936,7 @@ index 5d34e59..21b6be3 100644
      ) -> torch.Tensor:
          """Return logits, a local main-loss sum, or a globally normalized MTP loss."""
          group = None
-@@ -1100,12 +1246,37 @@ class Qwen4ExpChunkedLMHead(nn.Linear):
+@@ -1097,12 +1243,37 @@ class Qwen4ExpChunkedLMHead(nn.Linear):
              {"shift_labels": label_chunk, "alpha": alpha, "reduction": "sum", "ignore_index": -100}
              for label_chunk in torch.split(aligned_labels, chunk_loss_size, dim=1)
          ]
@@ -797,7 +975,7 @@ index 5d34e59..21b6be3 100644
  @register_model("qwen4_exp")
  class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
      """Qwen4ExpForConditionalGeneration with fused modules and MTP support.
-@@ -1128,7 +1299,14 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1125,7 +1296,14 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
          self.model = Qwen4ExpModel(config)
          text_config = config.text_config
          self.enable_chunk_loss = getattr(text_config, "enable_chunk_loss", False)
@@ -813,7 +991,7 @@ index 5d34e59..21b6be3 100644
              # Do not pass Python callables through ``from_pretrained``.  Newer
              # Transformers versions forward unknown kwargs while constructing
              # the generation config, where a function cannot be JSON encoded.
-@@ -1144,7 +1322,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1141,7 +1319,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
                  text_config.hidden_size, text_config.vocab_size, chunk_loss_kernel, chunk_loss_forward
              )
          else:
@@ -822,7 +1000,7 @@ index 5d34e59..21b6be3 100644
          self.post_init()
  
          text_config = getattr(config, "text_config", config)
-@@ -1266,6 +1444,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1263,6 +1441,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
          past_key_values: Cache | None = None,
          inputs_embeds: torch.Tensor | None = None,
          labels: torch.LongTensor | None = None,
@@ -830,7 +1008,7 @@ index 5d34e59..21b6be3 100644
          pixel_values: torch.Tensor | None = None,
          pixel_values_videos: torch.Tensor | None = None,
          image_grid_thw: torch.LongTensor | None = None,
-@@ -1275,13 +1454,16 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1272,13 +1451,16 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
          **kwargs: Unpack[TransformersKwargs],
      ) -> Qwen4ExpCausalLMOutputWithPast | tuple:
          """Compute the main LM loss and optional MTP losses from one backbone pass."""
@@ -848,7 +1026,7 @@ index 5d34e59..21b6be3 100644
              pixel_values=pixel_values,
              pixel_values_videos=pixel_values_videos,
              image_grid_thw=image_grid_thw,
-@@ -1290,61 +1472,57 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1287,61 +1469,57 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
              logits_to_keep=logits_to_keep,
          )
          self._last_mtp_loss = None
@@ -950,7 +1128,7 @@ index 5d34e59..21b6be3 100644
              attention_mask=kwargs.get("attention_mask"),
              position_ids=kwargs.get("position_ids"),
              past_key_values=output.past_key_values,
-@@ -1365,12 +1543,14 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1362,12 +1540,14 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
                  )
              },
          )
@@ -966,7 +1144,7 @@ index 5d34e59..21b6be3 100644
          return output
  
      @torch.no_grad()
-@@ -1589,18 +1769,23 @@ def _share_ngram_table(module, group=None) -> None:
+@@ -1586,18 +1766,23 @@ def _share_ngram_table(module, group=None) -> None:
              print_rank(logger.warning, f"_share_ngram_table /dev/shm failed ({e})")
              shm_path_list = [None]
  
@@ -995,59 +1173,40 @@ index 5d34e59..21b6be3 100644
                  _weight=shared_weight,
              )
 diff --git a/fsdp_turbo/modules/gated_delta_net.py b/fsdp_turbo/modules/gated_delta_net.py
-index 0e7da27..fe91c49 100644
+index 319b111..291b23b 100644
 --- a/fsdp_turbo/modules/gated_delta_net.py
 +++ b/fsdp_turbo/modules/gated_delta_net.py
-@@ -22,6 +22,8 @@ import torch.distributed as dist
- import torch.nn.functional as F
- from torch import nn
- 
-+from fsdp_turbo.ops import get_op
-+
- from fsdp_turbo.distributed.context_parallel.batch import split_tensor_to_group
- from fsdp_turbo.distributed.context_parallel.kv_allgather.conv_tail import conv_tail_exchange
- from fsdp_turbo.distributed.context_parallel.kv_allgather.utils import get_kv_allgather_context
-@@ -351,7 +353,7 @@ class GatedDeltaNet(nn.Module):
-         else:
+@@ -371,7 +371,7 @@ class GatedDeltaNet(nn.Module):
              g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
  
--        if local_num_v_heads // local_num_k_heads > 1:
-+        if local_num_v_heads // local_num_k_heads > 1 and not getattr(self, "gdn_grouped_qk", False):
-             query = query.repeat_interleave(local_num_v_heads // local_num_k_heads, dim=2)
-             key = key.repeat_interleave(local_num_v_heads // local_num_k_heads, dim=2)
- 
-@@ -389,12 +391,7 @@ class GatedDeltaNet(nn.Module):
-                 use_qk_l2norm_in_kernel=True,
-             )
-         else:
--            chunk_gated_delta_rule = _resolve_gdn_func(self, "chunk_gated_delta_rule", "torch_chunk_gated_delta_rule")
--            if chunk_gated_delta_rule is None:
--                raise RuntimeError(
--                    f"Could not resolve chunk_gated_delta_rule for {type(self).__name__}; "
--                    "no module in its MRO defines 'torch_chunk_gated_delta_rule'."
--                )
-+            chunk_gated_delta_rule = get_op("chunk_gated_delta_rule")
-             core_attn_out, last_recurrent_state = chunk_gated_delta_rule(
-                 query,
-                 key,
-diff --git a/fsdp_turbo/ops/cuda/gdn.py b/fsdp_turbo/ops/cuda/gdn.py
-index 95670ee..66466b9 100644
---- a/fsdp_turbo/ops/cuda/gdn.py
-+++ b/fsdp_turbo/ops/cuda/gdn.py
-@@ -20,9 +20,11 @@ from fsdp_turbo.ops.registry import register_op
- @register_op("chunk_gated_delta_rule", "cuda")
- def chunk_gdn_cuda(*args: object, **kwargs: object) -> tuple[torch.Tensor | None, ...]:
-     """Call FLA chunk GDN through the active FLA backend."""
--    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+         head_repeats = local_num_v_heads // local_num_k_heads
+-        if head_repeats > 1:
++        if head_repeats > 1 and not getattr(self, "gdn_grouped_qk", False):
+             query = expand_gdn_heads(query, head_repeats)
+             key = expand_gdn_heads(key, head_repeats)
+
+diff --git a/fsdp_turbo/ops/chunk_gated_delta_rule/chunk_gated_delta_rule_triton.py b/fsdp_turbo/ops/chunk_gated_delta_rule/chunk_gated_delta_rule_triton.py
+index 5d20320..61afaad 100644
+--- a/fsdp_turbo/ops/chunk_gated_delta_rule/chunk_gated_delta_rule_triton.py
++++ b/fsdp_turbo/ops/chunk_gated_delta_rule/chunk_gated_delta_rule_triton.py
+@@ -24,13 +24,12 @@ def chunk_gated_delta_rule_triton(
+     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Tensor, beta: torch.Tensor, **kwargs: object
+ ) -> tuple[torch.Tensor, torch.Tensor | None]:
+     """Call FLA chunk GDN through the active accelerator backend."""
+-    try:
+-        from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+-    except ImportError as error:
+-        raise ModuleNotFoundError("Triton GDN requires fla.ops.gated_delta_rule.chunk_gated_delta_rule.") from error
 +    from fsdp_turbo.ops.fla_compat import drop_unsupported_kwargs, stock_chunk_gated_delta_rule
  
--    return chunk_gated_delta_rule(*args, **kwargs)
+     head_first = kwargs.pop("head_first", False)
+     if head_first:
+         q, k, v, g, beta = (tensor.transpose(1, 2) for tensor in (q, k, v, g, beta))
+-    output, state = chunk_gated_delta_rule(q, k, v, g, beta, **kwargs)
 +    kernel = stock_chunk_gated_delta_rule()
 +    drop_unsupported_kwargs(kernel, kwargs)
-+    return kernel(*args, **kwargs)
- 
- 
- @register_op("fused_recurrent_gated_delta_rule", "cuda")
++    output, state = kernel(q, k, v, g, beta, **kwargs)
+     return (output.transpose(1, 2) if head_first else output), state
 diff --git a/fsdp_turbo/ops/fla_compat.py b/fsdp_turbo/ops/fla_compat.py
 new file mode 100644
 index 0000000..6c049e8
@@ -1115,37 +1274,6 @@ index 0000000..6c049e8
 +    from mindspeed_ops.api.triton.chunk_gated_delta_rule import chunk_gated_delta_rule
 +
 +    return chunk_gated_delta_rule
-diff --git a/fsdp_turbo/ops/npu/gdn.py b/fsdp_turbo/ops/npu/gdn.py
-index 09b8cda..bc59a90 100644
---- a/fsdp_turbo/ops/npu/gdn.py
-+++ b/fsdp_turbo/ops/npu/gdn.py
-@@ -33,15 +33,21 @@ def chunk_gdn_npu(
- ) -> tuple[torch.Tensor, torch.Tensor | None]:
-     """Use AscendC with fla_npu and MindSpeed Ops, otherwise delegate to FLA."""
-     if IS_FLA_NPU_AVAILABLE and IS_MINDSPEED_OPS_AVAILABLE:
--        from fsdp_turbo.ops.npu.chunk_gdn_ascendc import chunk_gdn_ascendc
--
--        return chunk_gdn_ascendc(*args, **kwargs)
-+        try:
-+            from fsdp_turbo.ops.npu.chunk_gdn_ascendc import chunk_gdn_ascendc
-+        except ImportError:
-+            if implementation == 'ascendc':
-+                raise
-+        else:
-+            return chunk_gdn_ascendc(*args, **kwargs)
-     if implementation == 'ascendc':
-         raise RuntimeError('AscendC GDN requires fla_npu and mindspeed_ops.')
-     log_warning_once(logger, 'AscendC GDN is unavailable; attempting FLA fallback.')
--    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
-+    from fsdp_turbo.ops.fla_compat import drop_unsupported_kwargs, stock_chunk_gated_delta_rule
- 
--    return chunk_gated_delta_rule(*args, **kwargs)
-+    kernel = stock_chunk_gated_delta_rule()
-+    drop_unsupported_kwargs(kernel, kwargs)
-+    return kernel(*args, **kwargs)
- 
- 
- @register_op('fused_recurrent_gated_delta_rule', 'npu')
 diff --git a/fsdp_turbo/ops/triton/qsa_indexer.py b/fsdp_turbo/ops/triton/qsa_indexer.py
 index 2dc4746..d1318b9 100644
 --- a/fsdp_turbo/ops/triton/qsa_indexer.py
@@ -1270,184 +1398,6 @@ index 2dc4746..d1318b9 100644
          block_budget: tl.constexpr,
          compress_ratio: tl.constexpr,
          BLOCK_T: tl.constexpr,
-diff --git a/fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py b/fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py
-index 7baf659..e4ca30a 100644
---- a/fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py
-+++ b/fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py
-@@ -24,7 +24,6 @@ import torch
- from torch.profiler import record_function
- from torch.distributed.fsdp._fully_shard._fsdp_common import (
-     TrainingState,
--    compiled_autograd_enabled,
-     _from_local_no_grad,
- )
- from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
-@@ -38,6 +37,7 @@ from torch.distributed.fsdp._fully_shard._fsdp_param_group import (
-     logger,
- )
- 
-+from fsdp_turbo.distributed.fine_grained_fully_shard.utils import compiled_autograd_enabled
- from fsdp_turbo.distributed.fine_grained_fully_shard.state import (
-     AllGatherState,
-     ReduceScatterState,
-@@ -127,7 +127,16 @@ class FSDPParamGroup(PyTorchFSDPParamGroup):
-                 with torch.no_grad():
-                     unsharded_param = src.to(self.device, non_blocking=True)
-                 if fsdp_param.is_dtensor:
--                    unsharded_param = _from_local_no_grad(unsharded_param, fsdp_param._tp_spec)
-+                    # torch >= 2.13: FSDPParam dropped `_tp_spec`; the DTensor
-+                    # spec for `_from_local_no_grad` is derived via
-+                    # `_get_unsharded_dtensor_spec` (mirrors core's
-+                    # to_unsharded path in _fsdp_param.py), which also fixes up
-+                    # the tensor_meta dtype when the unsharded buffer dtype
-+                    # differs from the sharded one.
-+                    unsharded_param = _from_local_no_grad(
-+                        unsharded_param,
-+                        fsdp_param._get_unsharded_dtensor_spec(unsharded_param),
-+                    )
-                 fsdp_param._unsharded_param = unsharded_param
-             self._to_unsharded()
-             self._all_gather_result = None
-diff --git a/fsdp_turbo/distributed/fine_grained_fully_shard/state.py b/fsdp_turbo/distributed/fine_grained_fully_shard/state.py
-index 30b641abd8c3de70be3a6a2d8fdba7df10984d34..4aa0081d1fabc1e9bf5076983507b9dbeff601ee 100644
---- a/fsdp_turbo/distributed/fine_grained_fully_shard/state.py
-+++ b/fsdp_turbo/distributed/fine_grained_fully_shard/state.py
-@@ -22,13 +22,11 @@ from torch.distributed._composable_state import _insert_module_state
- from torch.distributed.device_mesh import _get_device_handle
- from torch.distributed.fsdp._fully_shard._fsdp_common import (
-     TrainingState,
--    compiled_autograd_enabled,
-     _cast_fp_tensor,
- )
- from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPCommContext
- from torch.distributed.fsdp._fully_shard._fsdp_state import (
-     FSDPState as PyTorchFSDPState,
--    disable_if_config_true,
-     logger,
-     _register_group_forward_hooks,
- )
-@@ -36,7 +34,11 @@ from torch.distributed.fsdp._fully_shard._fsdp_api import MixedPrecisionPolicy
- from torch.distributed.fsdp._fully_shard._fsdp_collectives import AllGatherResult
- from torch.utils._pytree import tree_map
- 
--from fsdp_turbo.distributed.fine_grained_fully_shard.utils import copy_fsdp_comm_ctx
-+from fsdp_turbo.distributed.fine_grained_fully_shard.utils import (
-+    compiled_autograd_enabled,
-+    copy_fsdp_comm_ctx,
-+    disable_if_config_true,
-+)
- 
- 
- class AllGatherState(NamedTuple):
-@@ -135,6 +137,13 @@ class FSDPState(PyTorchFSDPState):
- 
-         for comm_ctx in self.global_comm_ctx:
-             comm_ctx.all_reduce_state = None
-+            # torch >= 2.13 drops the singular reduce_scatter_state slot from
-+            # lazy_init; FSDPTurbo reads/writes this slot in post_backward,
-+            # so pin it to None here whenever the context lacks it.
-+            if not hasattr(comm_ctx, "reduce_scatter_state"):
-+                comm_ctx.reduce_scatter_state = None
-+            if not hasattr(comm_ctx, "_last_post_reduce_events"):
-+                comm_ctx._last_post_reduce_events = {}
- 
-         # Assign the correct comm_ctx to each state based on its index
-         for state in self._state_ctx.all_states:
-@@ -209,7 +218,17 @@ class FSDPState(PyTorchFSDPState):
-                 if fsdp_param_group:
-                     fsdp_param_group._training_state = TrainingState.IDLE
-                 if self._state_ctx.is_last_backward:
--                    state._finalize_backward()
-+                    finalize_backward = getattr(state, "_finalize_backward", None)
-+                    if finalize_backward is not None:
-+                        finalize_backward()
-+                    else:
-+                        for param_group in state._fsdp_param_groups:
-+                            # Custom post_backward keeps its completion event outside
-+                            # torch 2.13's per-stream map. Wait before finalize clears it.
-+                            event = param_group._post_reduce_event
-+                            if event is not None:
-+                                self._device_handle.current_stream().wait_event(event)
-+                            param_group.finalize_backward()
-             if self._state_ctx.is_last_backward:
-                 self._comm_ctx.post_forward_order.clear()
-                 if self._comm_ctx.reduce_scatter_state is not None:
-diff --git a/fsdp_turbo/distributed/fine_grained_fully_shard/utils.py b/fsdp_turbo/distributed/fine_grained_fully_shard/utils.py
-index 902a035..410d018 100644
---- a/fsdp_turbo/distributed/fine_grained_fully_shard/utils.py
-+++ b/fsdp_turbo/distributed/fine_grained_fully_shard/utils.py
-@@ -13,8 +13,31 @@
- # limitations under the License.
- # Copyright (c) 2001-2004 Idiap Research Institute Ronan Collobert Samy Bengio Johnny Mariethoz.
- 
-+from typing import Callable
-+
- from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPCommContext
- 
-+try:
-+    from torch.distributed.fsdp._fully_shard._fsdp_common import compiled_autograd_enabled
-+except ImportError:
-+    # Upstream torch keeps this flag in torch._dynamo.compiled_autograd instead
-+    # of _fsdp_common; read the module attribute so runtime toggles are honored.
-+    from torch._dynamo import compiled_autograd as _compiled_autograd
-+
-+    def compiled_autograd_enabled() -> bool:
-+        """Whether compiled autograd is enabled in the current process."""
-+        return _compiled_autograd.compiled_autograd_enabled
-+
-+
-+try:
-+    from torch.distributed.fsdp._fully_shard._fsdp_state import disable_if_config_true
-+except ImportError:
-+    # Upstream removed this decorator once FSDP hooks stopped being traced
-+    # under dynamo; passthrough preserves the decorated hook unchanged.
-+    def disable_if_config_true(func: Callable) -> Callable:
-+        """Pass-through decorator matching torch's removed hook wrapper."""
-+        return func
-+
- 
- def copy_fsdp_comm_ctx(new_comm_ctx: FSDPCommContext, comm_ctx: FSDPCommContext) -> FSDPCommContext:
-     """
-@@ -32,7 +55,12 @@ def copy_fsdp_comm_ctx(new_comm_ctx: FSDPCommContext, comm_ctx: FSDPCommContext)
- 
-     # Copy state placeholders
-     new_comm_ctx.all_gather_state = comm_ctx.all_gather_state
--    new_comm_ctx.reduce_scatter_state = comm_ctx.reduce_scatter_state
-+    # torch >= 2.13: FSDPCommContext.lazy_init no longer creates a singular
-+    # "reduce_scatter_state" slot (core moved to the "reduce_scatter_states"
-+    # list). FSDPTurbo keeps its own per-context single slot (holding the
-+    # fork's 3-field ReduceScatterState with hook_module); tolerate it being
-+    # absent on a freshly lazy_init-ed context instead of raising.
-+    new_comm_ctx.reduce_scatter_state = getattr(comm_ctx, "reduce_scatter_state", None)
-     new_comm_ctx.post_forward_order = comm_ctx.post_forward_order
- 
-     return new_comm_ctx
-diff --git a/fsdp_turbo/distributed/fine_grained_fully_shard/fully_shard.py b/fsdp_turbo/distributed/fine_grained_fully_shard/fully_shard.py
-index f772b19..7000ad0 100644
---- a/fsdp_turbo/distributed/fine_grained_fully_shard/fully_shard.py
-+++ b/fsdp_turbo/distributed/fine_grained_fully_shard/fully_shard.py
-@@ -123,7 +123,7 @@ def fully_shard(
- 
-     _move_states_to_device(params, buffers, device)
-     if params:
--        state._fsdp_param_group = FSDPParamGroup(
-+        fsdp_param_group = FSDPParamGroup(
-             params,
-             modules,
-             mesh_info,
-@@ -133,6 +133,12 @@ def fully_shard(
-             mp_policy,
-             offload_policy,
-         )
-+        # Newer torch derives the singular `_fsdp_param_group` property from
-+        # the plural list and provides no setter, so fall back to the list.
-+        try:
-+            state._fsdp_param_group = fsdp_param_group
-+        except AttributeError:
-+            state._fsdp_param_groups = [fsdp_param_group]
- 
-     # For Dynamo
-     for managed_module in managed_modules:
 diff --git a/fsdp_turbo/training/manual_gc.py b/fsdp_turbo/training/manual_gc.py
 new file mode 100644
 index 0000000..645e7f6
@@ -1499,7 +1449,7 @@ index 0000000..645e7f6
 +            gc.enable()
 +        self._active = False
 diff --git a/fsdp_turbo/training/trainer.py b/fsdp_turbo/training/trainer.py
-index 47f26d6..f5abe84 100644
+index 55a763c..2958eb2 100644
 --- a/fsdp_turbo/training/trainer.py
 +++ b/fsdp_turbo/training/trainer.py
 @@ -15,7 +15,7 @@
@@ -1511,15 +1461,15 @@ index 47f26d6..f5abe84 100644
  from typing import Optional
  
  import torch
-@@ -27,6 +27,7 @@ from fsdp_turbo.ops.indexer_kl_metric import collect_indexer_kl_metrics
- from fsdp_turbo.utils.dtype import get_dtype
+@@ -28,6 +28,7 @@ from fsdp_turbo.utils.dtype import get_dtype
  from fsdp_turbo.utils.log import set_log_level, print_rank
- from fsdp_turbo.training.checkpoint import Checkpointer
+ from fsdp_turbo.training.checkpoint import Checkpointer, dataset_fingerprint, length_balanced_sampler_fingerprint
+ from fsdp_turbo.training.dataset.length_balanced_sampler import LengthBalancedDistributedSampler
 +from fsdp_turbo.training.manual_gc import ManualGarbageCollection
  from fsdp_turbo.training.monitor import Monitor
  
  logger = logging.getLogger(__name__)
-@@ -207,7 +208,11 @@ class BaseTrainer:
+@@ -209,7 +210,11 @@ class BaseTrainer:
          print_rank(logger.info, f"  Max steps = {max_steps}")
          print_rank(logger.info, f"  Gradient accumulation steps = {self.config.run.gradient_accumulation_steps}")
  
@@ -1530,499 +1480,12 @@ index 47f26d6..f5abe84 100644
 +            stack.callback(manual_gc.close)
 +            manual_gc.start()
              # Compute start epoch and skip batches from consumed_samples.
-             dataset_size = len(self.dataloader.dataset) if self.dataloader is not None else 0
-             samples_per_epoch = dataset_size if dataset_size > 0 else 0
-@@ -288,6 +293,7 @@ class BaseTrainer:
+             sampler = getattr(self.dataloader, "sampler", None)
+             length_balanced = isinstance(sampler, LengthBalancedDistributedSampler)
+@@ -294,5 +299,6 @@ class BaseTrainer:
                          self._global_step += 1
                          self._on_log_step(loss, grad_norm, aux_loss, indexer_kl=synced.get("indexer_kl"))
                          self._on_checkpoint_step()
 +                        manual_gc.step(self._global_step)
                          if prof is not None:
                              prof.step()
- 
-diff --git a/fsdp_turbo/distributed/expert_parallel/dispatcher_chunkmoe.py b/fsdp_turbo/distributed/expert_parallel/dispatcher_chunkmoe.py
---- a/fsdp_turbo/distributed/expert_parallel/dispatcher_chunkmoe.py
-+++ b/fsdp_turbo/distributed/expert_parallel/dispatcher_chunkmoe.py
-@@ -12,14 +12,21 @@
- # See the License for the specific language governing permissions and
- # limitations under the License.
-
-+from collections import defaultdict, deque
-+from contextlib import AbstractContextManager
-+from contextvars import ContextVar
-+from dataclasses import dataclass
- from typing import Callable, List, Optional
--
--from dataclasses import dataclass
-+from weakref import ref
-+
- import torch
- import torch.distributed as dist
- from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
-
--from fsdp_turbo.distributed.expert_parallel.utils import get_num_global_tokens_per_local_expert
-+from fsdp_turbo.distributed.expert_parallel.utils import (
-+    get_num_global_tokens_per_local_expert,
-+    is_dispatch_split_reuse_enabled,
-+)
- from fsdp_turbo.distributed.expert_parallel.dispatcher import experts_computation, apply_activation
- from fsdp_turbo.fsdp_turbo_config import EPPlanConfig
- from fsdp_turbo.ops.moe import grouped_matmul, permute, unpermute
-@@ -120,6 +127,68 @@
-     output_splits: list[int]
-     tokens_per_rank: torch.Tensor
-     tokens_per_expert: torch.Tensor
-+
-+
-+@dataclass
-+class _DispatchRecord:
-+    module_id: int
-+    metadata: Optional[list[_ChunkMetadata]]
-+
-+
-+_dispatch_context = ContextVar("chunkmoe_dispatch_context", default=None)
-+
-+
-+class _DispatchContext:
-+    def __init__(self, records, pending=None):
-+        self.records = records
-+        self.pending = pending
-+
-+    def __enter__(self):
-+        self.cursor = iter(self.records)
-+        self.token = _dispatch_context.set(self)
-+
-+    def __exit__(self, *exc_info):
-+        _dispatch_context.reset(self.token)
-+
-+    def metadata(self, module, indices, num_experts, group):
-+        if self.pending is None:
-+            record = next(self.cursor, None)
-+            if record is None or record.module_id != id(module):
-+                raise RuntimeError("ChunkMoE dispatch order changed during checkpoint replay")
-+            if record.metadata is None:
-+                return batched_pre_dispatch_metadata(indices, num_experts, group)
-+            if len(indices) != len(record.metadata) or any(
-+                chunk.numel() != sum(meta.input_splits) for chunk, meta in zip(indices, record.metadata)
-+            ):
-+                raise RuntimeError("ChunkMoE chunk sizes changed during checkpoint replay")
-+            return record.metadata
-+
-+        metadata = batched_pre_dispatch_metadata(indices, num_experts, group)
-+        record = _DispatchRecord(id(module), metadata)
-+        self.records.append(record)
-+        # Evict by forward sequence only, independent of rank-local graph lifetime.
-+        queue = self.pending[id(module)]
-+        if len(queue) == queue.maxlen:
-+            oldest = queue[0]()
-+            if oldest is not None:
-+                oldest.metadata = None
-+        queue.append(ref(record))
-+        return metadata
-+
-+
-+def build_chunkmoe_context_fn(cache_cap: int) -> Callable[[], tuple[AbstractContextManager, AbstractContextManager]]:
-+    """Pair each Turbo checkpoint with its own ordered ChunkMoE dispatch records.
-+
-+    All EP ranks must replay the same routing decisions and module sequence.
-+    Only the last cache_cap forwards per expert module remain eligible for reuse.
-+    """
-+    pending = defaultdict(lambda: deque(maxlen=cache_cap))
-+
-+    def contexts():
-+        records = []
-+        return _DispatchContext(records, pending), _DispatchContext(records)
-+
-+    return contexts
-
-
- def batched_pre_dispatch_metadata(chunk_indices, num_global_experts, ep_group=None):
-@@ -226,6 +295,7 @@
-
-     Chunk count must agree across ranks even when their token counts differ.
-     All-empty batches still execute one chunk to preserve the autograd graph.
-+    Turbo checkpoints can reuse dispatch counts when replay routing is deterministic.
-     """
-
-     num_tokens = hidden_states.shape[0]
-@@ -246,7 +316,11 @@
-         ]
-
-     chunks_hs, chunks_index, chunks_weights = map(split, (hidden_states, top_k_index, top_k_weights))
--    metadata = batched_pre_dispatch_metadata(chunks_index, num_global_experts, ep_group)
-+    context = _dispatch_context.get()
-+    if context is not None and torch.is_grad_enabled() and is_dispatch_split_reuse_enabled(expert_module):
-+        metadata = context.metadata(expert_module, chunks_index, num_global_experts, ep_group)
-+    else:
-+        metadata = batched_pre_dispatch_metadata(chunks_index, num_global_experts, ep_group)
-
-     def forward_pair(*args):
-         # Tensor arguments are explicit checkpoint inputs. The final argument
-@@ -276,7 +350,9 @@
-                 meta.output_splits,
-                 meta.input_splits,
-             )
--            local_ids = torch.repeat_interleave(expert_ids_per_ep_rank, meta.tokens_per_rank.reshape(-1))
-+            local_ids = torch.repeat_interleave(
-+                expert_ids_per_ep_rank, meta.tokens_per_rank.reshape(-1), output_size=received.shape[0]
-+            )
-             local, inverse = permute(received, local_ids, use_eager=not modes[offset])
-             local = experts_computation(
-                 local,
-diff --git a/fsdp_turbo/fsdp_turbo.py b/fsdp_turbo/fsdp_turbo.py
---- a/fsdp_turbo/fsdp_turbo.py
-+++ b/fsdp_turbo/fsdp_turbo.py
-@@ -289,8 +289,17 @@
-
-             input_context = partial(ActStashHooks, self._get_swap_manager().get_cache("act_stash"))
-
-+        ep_plan = self.config.distributed.ep_plan
-+        chunk_context = None
-+        if ep_plan.dispatcher == "chunkmoe" and ep_plan.reuse_dispatch_splits:
-+            from fsdp_turbo.distributed.expert_parallel.dispatcher_chunkmoe import build_chunkmoe_context_fn
-+
-+            chunk_context = build_chunkmoe_context_fn(ep_plan.dispatch_split_cache_cap)
-+
-         def mxfp8_context_factory(module):
-             contexts = [] if replay_context is None else [replay_context]
-+            if chunk_context is not None:
-+                contexts.append(chunk_context)
-             if module is not None and quant_config is not None:
-                 quant_config.recompute_mark_fn(module)
-                 contexts.append(lambda: (nullcontext(), quant_config.recompute_context_fn(module)))
-diff --git a/docs/zh/features/expert_parallel.md b/docs/zh/features/expert_parallel.md
---- a/docs/zh/features/expert_parallel.md
-+++ b/docs/zh/features/expert_parallel.md
-@@ -35,6 +35,8 @@
- | `ep_plan.moe_chunk_size` | 使能chunkmoe时，token所需要chunk成的size大小，和moe_num_chunks二选一 |
- | `ep_plan.moe_num_chunks` | 使能chunkmoe时，token所需要chunk成的份数，和moe_chunk_size二选一 |
- | `ep_plan.chunk_moe_recompute` | 使能chunkmoe时，是否使能experts部分的重计算 |
-+| `ep_plan.reuse_dispatch_splits` | 重算时复用前向路由计数，默认`false` |
-+| `ep_plan.dispatch_split_cache_cap` | 每个专家模块的缓存容量，默认`8`，最小为`1` |
- | `ep_plan.enable_ep_balance` | 是否使能EP负载均衡，当前只适用于all2all和allgather dispatcher |
- | `ep_plan.max_dup_experts_num` | 使能EP负载均衡时，每个ep rank上的冗余专家数 |
-
-@@ -128,7 +130,7 @@
- - **并行度组合约束**：`expert_parallel_size`需能整除每层专家总数，且`expert_parallel_size × expert_fully_shard_parallel_size ≤ 总设备数`。
- - **专家负载均衡**：训练中可观察路由分布（top-k选择的专家频率），若出现严重不均，可考虑调整模型侧路由温度，或使用`fixed_router`（调试手段：以固定均匀路由替代实际路由，避免负载不均带来的性能与精度问题，仅在`expert_parallel_size > 1`时生效）。
- - **EFSDP**：当专家参数量较大时，开启`apply_efsdp_modules`对专家参数进一步做FSDP2全分片，降低单卡显存占用。
--- **a2a同步点缓存**：`all2all`与`mc2` dispatcher在前向缓存a2a split sizes。激活重计算的重放路径直接复用缓存（跳过计数、EP all-gather与D2H同步），`mc2`的backward权重梯度GMM复用device侧每专家token总数作为`group_list`（免去host求和与pageable H2D同步）。由`distributed.ep_plan.reuse_dispatch_splits`控制（默认关闭），详见[激活重计算](recompute.md)。`ep_balance`开启时`all2all`路径的preprocess走负载均衡接口，不经过该缓存。
-+- **a2a同步点缓存**：`all2all`、`mc2`和`chunkmoe`可在重算时复用前向路由计数。`all2all`开启`ep_balance`时走负载均衡接口，绕过缓存。`chunkmoe`要求Turbo外层重算覆盖专家调度，且重放时路由一致。详见[激活重计算](recompute.md#moe-a2a同步点缓存)。
-
- ## 负载均衡接口
-
-diff --git a/docs/zh/features/recompute.md b/docs/zh/features/recompute.md
---- a/docs/zh/features/recompute.md
-+++ b/docs/zh/features/recompute.md
-@@ -21,7 +21,7 @@
- | `recompute` | 激活重计算总开关 |
- | `recompute_plan` | 重计算作用模块列表或结构化配置，支持`model.layers.{*}`层级通配符，可只对部分层开启以平衡显存与耗时 |
- | `distributed.ep_plan.reuse_dispatch_splits` | MoE a2a同步点缓存开关，默认`false`；详见[MoE a2a同步点缓存](#moe-a2a同步点缓存) |
--| `distributed.ep_plan.dispatch_split_cache_cap` | 缓存栈每模块深度上限，默认`8`；梯度累积步数大于该值时建议调大以保持缓存全命中 |
-+| `distributed.ep_plan.dispatch_split_cache_cap` | 每个专家模块的缓存容量，默认`8`，最小为`1` |
-
- YAML的`recompute_plan`可以沿用模块匹配列表，也可以使用以下字段配置。
- Python调用方可直接传入`RecomputePlanConfig`，并通过`MemoryConfig.op_replay_scopes`配置算子重放。
-@@ -90,24 +90,13 @@
-
- ## MoE a2a同步点缓存
-
--重计算会整段重跑MoE forward，`dispatch_preprocess`中的专家计数、EP
--all-gather与D2H拷贝（`tolist` / `.to("cpu")`）会全部重新执行，
--其中D2H是host阻塞同步点。重算重跑router与前向同输入同算子，
--split计数必然相同，因此前向侧缓存、重算侧直接复用：
-+启用`distributed.ep_plan.reuse_dispatch_splits`前，请确保同一EP组的配置和模块调用顺序一致，且每个rank重算时的专家分配与自身前向一致。不同rank的token数可以不同。若路由含无法复现的噪声或状态更新，请保持默认关闭。同形状的路由变化无法通过尺寸检查发现。
-
--- **重算复用**：正常前向把a2a split sizes缓存在专家模块上
--  （按模块配对的栈，深度上限默认8、由`dispatch_split_cache_cap`控制，
--  兜底未backward的前向残留）；重算路径命中缓存后直接跳过计数、
--  EP all-gather与D2H同步，device侧indices由缓存的EP级专家计数重建。
--  所有EP rank对称跳过集合通信，无死锁风险。
--- **反向wgrad复用**（`mc2` dispatcher）：backward权重梯度GMM的`group_list`直接复用前向算好的
--  device侧每专家token总数（`[E_local]` int64，KB级），免去host求和
--  与pageable H2D同步；该优化不依赖重计算，每步backward均生效。
--- **重算检测**：与FSDP2 `_fsdp_common.is_bw`同源，
--  使用`torch._C._current_graph_task_id() != -1`判断当前forward是否运行在backward
--  graph task内（checkpoint重算的forward在saved-tensor unpack中执行）。
--- **开关**：`distributed.ep_plan.reuse_dispatch_splits`默认关闭；设为`true`后重算与反向均走缓存优化，
--  关闭时回退原有路径，语义不变。
-+- `all2all`与`mc2`按模块入栈保存切分大小，反向重算时从栈中取出。`mc2`还可在权重梯度GMM中复用设备侧每专家token总数作为`group_list`，这项优化不依赖重算。
-+- `chunkmoe`按Turbo外层checkpoint实例及调用顺序保存各分块的收发切分和设备侧专家计数。每个模块仅保留最近`dispatch_split_cache_cap`次前向的记录，超出容量的记录在重算时重新计算。容量按模块调用次数计算，与分块数无关。
-+- `chunkmoe`命中时跳过该次重算的专家计数、计数AllGather和切分信息回传CPU。动态分块的MAX归约、token分发与合并的AllToAllV及完成等待仍会执行。生成本地专家编号时始终使用已知接收行数指定`output_size`。
-+
-+已有`chunkmoe`配置只需在`distributed.ep_plan`下设置`reuse_dispatch_splits: true`。确保`memory.recompute_plan`覆盖专家调度。仅开启`chunk_moe_recompute`时，分块内部重算不包含路由计数，因此不会额外命中缓存。
-
- ## 注意事项
-
-diff --git a/docs/zh/training/user_guide.md b/docs/zh/training/user_guide.md
---- a/docs/zh/training/user_guide.md
-+++ b/docs/zh/training/user_guide.md
-@@ -66,6 +66,8 @@
- `use_fused_ops` 控制（默认 `true`）。
- 无效 dispatcher 在配置初始化时直接报错，详细用法见 [专家并行](../features/expert_parallel.md)。
-
-+使用`chunkmoe`且Turbo重算覆盖专家调度时，可设置`distributed.ep_plan.reuse_dispatch_splits: true`。启用前请确认重算路由可复现，详见[重算缓存](../features/recompute.md#moe-a2a同步点缓存)。
-+
- DeepSeek-V4.1的Engram后端通过 `model.engram_gate_impl` 选择：`eager`（默认）、
- `pypto` 或 `tilekernels`，配置初始化时拒绝其他取值。该参数替代
- `model.use_fused_engram` 和 `model.tilekernels.engram_gate`，三种实现互斥。
-diff --git a/tests/unit_tests/distributed/expert_parallel/test_chunkmoe_reuse.py b/tests/unit_tests/distributed/expert_parallel/test_chunkmoe_reuse.py
-new file mode 100644
---- /dev/null
-+++ b/tests/unit_tests/distributed/expert_parallel/test_chunkmoe_reuse.py
-@@ -0,0 +1,148 @@
-+# Copyright 2026 Huawei Technologies Co., Ltd.
-+# SPDX-License-Identifier: Apache-2.0
-+"""ChunkMoE split reuse with real checkpoint replay and uneven EP routes."""
-+
-+from concurrent.futures import ThreadPoolExecutor
-+from types import SimpleNamespace
-+from unittest.mock import patch
-+
-+import pytest
-+import torch
-+import torch.distributed as dist
-+
-+from fsdp_turbo.distributed.expert_parallel import dispatcher_chunkmoe as chunkmoe
-+from fsdp_turbo.distributed.expert_parallel import utils
-+from fsdp_turbo.distributed.expert_parallel.expert_parallel import get_experts_forward_fn
-+from fsdp_turbo.fsdp_turbo import FSDPTurbo
-+from fsdp_turbo.fsdp_turbo_config import EPPlanConfig, MemoryConfig, QuantizeConfig
-+
-+
-+def _make_layer(plan, group, recompute=True, generator=None):
-+    layer = torch.nn.Module()
-+    layer.num_global_experts = 4
-+    local = 4 if group is None else 2
-+    layer.expert_ids_per_ep_rank = torch.arange(4, dtype=torch.int32) % local
-+    layer.gate_up_proj = torch.nn.Parameter(torch.randn(local, 6, 3, generator=generator))
-+    layer.down_proj = torch.nn.Parameter(torch.randn(local, 3, 3, generator=generator))
-+    policy = utils.DispatchSplitPolicy(plan.reuse_dispatch_splits, plan.dispatch_split_cache_cap)
-+    setattr(layer, utils.DISPATCH_SPLIT_POLICY_ATTR, policy)
-+    dispatch = get_experts_forward_fn(group, plan, dispatcher="chunkmoe", module=layer)
-+    layer.forward = lambda *args: dispatch(layer, *args)
-+    config = SimpleNamespace(
-+        memory=MemoryConfig(recompute=recompute, recompute_plan=["layer"]),
-+        quantization=SimpleNamespace(quantization_plan=QuantizeConfig()),
-+        distributed=SimpleNamespace(ep_plan=plan),
-+    )
-+    model = torch.nn.Module()
-+    model.layer = layer
-+    FSDPTurbo.apply_recompute_modules(SimpleNamespace(model=model, config=config))
-+    return layer
-+
-+
-+@pytest.mark.parametrize("reuse,cap,calls", [(False, 8, 4), (True, 8, 2), (True, 1, 3)])
-+def test_checkpoint_identity_and_eviction(reuse, cap, calls, monkeypatch):
-+    monkeypatch.setattr(utils, "EP_BINCOUNT_DISPATCH", True)
-+    plan = EPPlanConfig(
-+        dispatcher="chunkmoe",
-+        moe_num_chunks=2,
-+        use_fused_ops=False,
-+        reuse_dispatch_splits=reuse,
-+        dispatch_split_cache_cap=cap,
-+    )
-+    layer = _make_layer(plan, None)
-+    baseline = _make_layer(plan, None, recompute=False)
-+    baseline.load_state_dict(layer.state_dict())
-+    routes = [torch.tensor([[0], [1], [0]]), torch.tensor([[3], [2], [2]])]
-+    hidden = torch.randn(3, 3, requires_grad=True)
-+    scores = torch.rand(3, 1, requires_grad=True)
-+    with patch.object(chunkmoe, "batched_pre_dispatch_metadata", wraps=chunkmoe.batched_pre_dispatch_metadata) as count:
-+        outputs = [layer(hidden, route, scores) for route in routes]
-+        # Replay in forward order, which would swap the two equal-shaped batches on a stack.
-+        for output in outputs:
-+            output.sum().backward()
-+        assert count.call_count == calls
-+    for route in routes:
-+        baseline(hidden.detach(), route, scores.detach()).sum().backward()
-+    for weight, reference in zip(layer.parameters(), baseline.parameters()):
-+        torch.testing.assert_close(weight.grad, reference.grad)
-+
-+
-+def test_known_output_size_without_cache(monkeypatch):
-+    monkeypatch.setattr(utils, "EP_BINCOUNT_DISPATCH", True)
-+    plan = EPPlanConfig(dispatcher="chunkmoe", moe_num_chunks=2, use_fused_ops=False)
-+    layer = _make_layer(plan, None, recompute=False)
-+    with patch.object(torch, "repeat_interleave", wraps=torch.repeat_interleave) as repeat:
-+        layer(torch.ones(1, 3), torch.tensor([[0, 1]]), torch.ones(1, 2))
-+    assert [call.kwargs["output_size"] for call in repeat.call_args_list] == [2, 0]
-+
-+
-+def test_replay_reentry_and_context_cleanup(monkeypatch):
-+    monkeypatch.setattr(utils, "EP_BINCOUNT_DISPATCH", True)
-+    plan = EPPlanConfig(dispatcher="chunkmoe", moe_num_chunks=2, use_fused_ops=False, reuse_dispatch_splits=True)
-+    layer = _make_layer(plan, None)
-+    hidden = torch.randn(3, 3, requires_grad=True)
-+    routes = torch.tensor([[0], [2], [1]])
-+    scores = torch.rand(3, 1)
-+    with patch.object(chunkmoe, "batched_pre_dispatch_metadata", wraps=chunkmoe.batched_pre_dispatch_metadata) as count:
-+        with torch.no_grad():
-+            layer(hidden, routes, scores)
-+        loss = layer(hidden, routes, scores).sum()
-+        first = torch.autograd.grad(loss, hidden, retain_graph=True)
-+        second = torch.autograd.grad(loss, hidden)
-+        torch.testing.assert_close(first, second)
-+        assert count.call_count == 2
-+        assert chunkmoe._dispatch_context.get() is None
-+    forward, _ = chunkmoe.build_chunkmoe_context_fn(1)()
-+    with pytest.raises(RuntimeError, match="interrupted"), forward:
-+        raise RuntimeError("interrupted")
-+    assert chunkmoe._dispatch_context.get() is None
-+
-+
-+def test_chunkmoe_uneven_and_empty_chunks(monkeypatch, tmp_path):
-+    threaded = pytest.importorskip("torch.testing._internal.distributed.multi_threaded_pg")
-+    monkeypatch.setattr(utils, "EP_BINCOUNT_DISPATCH", True)
-+    store = dist.FileStore(str(tmp_path / "store"), 2)
-+    calls = [0, 0]
-+    gather = dist.all_gather_into_tensor
-+
-+    def counted_gather(*args, **kwargs):
-+        calls[dist.get_rank()] += 1
-+        return gather(*args, **kwargs)
-+
-+    def worker(rank):
-+        try:
-+            dist.init_process_group("threaded", rank=rank, world_size=2, store=store)
-+            routes = torch.tensor([[0, 1]]) if rank else torch.tensor([[0, 1], [1, 0], [2, 0], [1, 3], [0, 1]])
-+            for chunks, inner in [(2, False), (3, True), (0, False)]:
-+                results = []
-+                for reuse in (False, True):
-+                    generator = torch.Generator().manual_seed(800 + rank)
-+                    plan = EPPlanConfig(
-+                        dispatcher="chunkmoe", moe_num_chunks=chunks, moe_chunk_size=0 if chunks else 2,
-+                        chunk_moe_recompute=inner, use_fused_ops=False, reuse_dispatch_splits=reuse,
-+                    )
-+                    layer = _make_layer(plan, dist.group.WORLD, generator=generator)
-+                    hidden = torch.randn(len(routes), 3, generator=generator, requires_grad=True)
-+                    scores = torch.rand(len(routes), 2, generator=generator, requires_grad=True)
-+                    calls[rank] = 0
-+                    output = layer(hidden, routes, scores)
-+                    output.square().sum().backward()
-+                    assert calls[rank] == (1 if reuse else 2)
-+                    results.append((output.detach(), hidden.grad, scores.grad, *(w.grad for w in layer.parameters())))
-+                for actual, expected in zip(*results):
-+                    assert actual is not None and expected is not None
-+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-+        except BaseException as error:
-+            threaded.ProcessLocalGroup.exception_handle(error)
-+            raise
-+
-+    monkeypatch.setattr(dist, "all_gather_into_tensor", counted_gather)
-+    torch._C._distributed_c10d._set_thread_isolation_mode(True)
-+    threaded._install_threaded_pg()
-+    try:
-+        # Nested checkpoint early-stop is process-wide, including both test ranks.
-+        with torch.utils.checkpoint.set_checkpoint_early_stop(False), ThreadPoolExecutor(2) as pool:
-+            list(pool.map(worker, range(2)))
-+    finally:
-+        threaded._uninstall_threaded_pg()
-+        torch._C._distributed_c10d._set_thread_isolation_mode(False)
-diff --git a/fsdp_turbo/memory/swap_activation/tensor_swap_manager.py b/fsdp_turbo/memory/swap_activation/tensor_swap_manager.py
---- a/fsdp_turbo/memory/swap_activation/tensor_swap_manager.py
-+++ b/fsdp_turbo/memory/swap_activation/tensor_swap_manager.py
-@@ -283,13 +283,13 @@
-     def __init__(self, custom_check_fn: Optional[Callable] = None, backend=None):
-         self.key_to_swap_tensor = getattr(self, "key_to_swap_tensor", {})
-         self.tensor_key_to_ = getattr(self, "tensor_key_to_", {})
--        self._key_manager = getattr(self, "_key_manager", None) or TensorKeyManager()
-+        self._key_managers = defaultdict(TensorKeyManager)
-         self._d2h_stream: Optional[torch.Stream] = getattr(self, "_d2h_stream", None)
-         self._h2d_stream: Optional[torch.Stream] = getattr(self, "_h2d_stream", None)
-         self.custom_check_fn = custom_check_fn
-
-         self._backend = backend
--        self._last_packed_layer = getattr(self, "_last_packed_layer", None)
-+        self._last_packed_layers: Dict[str, int] = {}
-         if self._backend is not None:
-             self._backend.set_streams(self.d2h_stream, self.h2d_stream)
-
-@@ -301,20 +301,22 @@
-         """
-         self.custom_check_fn = fn
-
--    def swap_out_cur_and_release_prev(self, tensor: torch.Tensor, layer_idx: int, layer_nums: int):
-+    def swap_out_cur_and_release_prev(
-+        self, tensor: torch.Tensor, layer_idx: int, layer_nums: int, *, module_tag: str = "default"
-+    ):
-         """async swap out current layer and release previous layer"""
-         if self._backend is not None and layer_idx == 0:
-             self._backend.drain_loads()
-
--        prev_layer = self._last_packed_layer
-+        prev_layer = self._last_packed_layers.get(module_tag)
-         if prev_layer is not None and layer_idx > prev_layer:
--            self.release_device_tensor(prev_layer)
--        self._last_packed_layer = layer_idx
-+            self.release_device_tensor(module_tag, prev_layer)
-+        self._last_packed_layers[module_tag] = layer_idx
-
-         if not is_valid_for_swap(tensor, self.custom_check_fn):
-             return tensor
-
--        tensor_key, _ = self.get_swap_key(layer_idx)
-+        tensor_key = self.get_swap_key(module_tag, layer_idx)
-         swap_tensor = SwapTensor(tensor, tensor_key, self._backend)
-
-         # The last layer does not need to swap because it will be used in backward soon.
-@@ -343,8 +345,8 @@
-                 self.key_to_swap_tensor.pop(tensor.key)
-
-             if prefetch:
--                tensor_layer_idx, tensor_idx = tensor.key
--                self.prefetch_tensors(tensor_layer_idx, tensor_idx, h2d_stream, d2h_stream)
-+                module_tag, tensor_layer_idx, tensor_idx = tensor.key
-+                self.prefetch_tensors(module_tag, tensor_layer_idx, tensor_idx, h2d_stream, d2h_stream)
-         else:
-             result = tensor
-
-@@ -352,28 +354,30 @@
-             self._backend.drain_loads()
-         return result
-
--    def get_swap_key(self, layer_idx):
--        return self._key_manager.get_key(layer_idx)
-+    def get_swap_key(self, module_tag, layer_idx):
-+        key, _ = self._key_managers[module_tag].get_key(layer_idx)
-+        return (module_tag, *key)
-
-     def exist(self, key):
-         return key in self.key_to_swap_tensor
-
--    def release_device_tensor(self, layer_idx):
-+    def release_device_tensor(self, module_tag, layer_idx):
-         for tensor_key, swap_tensor in self.key_to_swap_tensor.items():
--            if tensor_key[0] == layer_idx:
-+            if tensor_key[:2] == (module_tag, layer_idx):
-                 swap_tensor.wait_d2h_finished(self.d2h_stream, True)
-
--    def prefetch_tensors(self, layer_idx, tensor_idx, h2d_stream, d2h_stream):
-+    def prefetch_tensors(self, module_tag, layer_idx, tensor_idx, h2d_stream, d2h_stream):
-         """Prefetch tensors to device memory.
-
-         Args:
-+            module_tag: Module family that owns the saved tensors.
-             layer_idx: Current layer index.
-             tensor_idx: Current tensor index.
-             h2d_stream: Stream for host-to-device transfers.
-             d2h_stream: Stream for device-to-host transfers.
-         """
--        prefetch_keys = self._key_manager.get_prefetch_keys(layer_idx, tensor_idx)
--        for prefetch_key in prefetch_keys:
-+        for key in self._key_managers[module_tag].get_prefetch_keys(layer_idx, tensor_idx):
-+            prefetch_key = (module_tag, *key)
-             if self.exist(prefetch_key):
-                 swap_tensor = self.key_to_swap_tensor.pop(prefetch_key)
-                 if self._backend is None:
-@@ -451,7 +455,9 @@
-         """Enter the context and set up swap hooks."""
-
-         def _on_save_for_backward(tensor):
--            swap_tensor = self.swap_handler.swap_out_cur_and_release_prev(tensor, self.layer_idx, self.layer_nums)
-+            swap_tensor = self.swap_handler.swap_out_cur_and_release_prev(
-+                tensor, self.layer_idx, self.layer_nums, module_tag=self.module_tag
-+            )
-             return swap_tensor
-
-         def _on_get_saved_tensor(tensor) -> torch.Tensor:

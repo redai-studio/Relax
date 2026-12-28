@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""save-hf post-hooks: async push of HF checkpoints to a model registry.
+r"""save-hf post-hooks: async push of HF checkpoints to a model registry.
 
 Two backends live here, both conforming to the framework hook contract in
 ``relax.backends.megatron.model.save_hf_model``:
@@ -17,7 +17,7 @@ return immediately, so training is never blocked by upload.
 
 Wire up via CLI:
 
-    --save-hf /path/hf_output/iter_{rollout_id} \\
+    --save-hf /path/hf_output/iter_{rollout_id} \
     --save-hf-post-hook-path scripts.tools.model_upload_hook.push_to_quicksilver
     # or:
     --save-hf-post-hook-path scripts.tools.model_upload_hook.push_to_huggingface

@@ -259,24 +259,24 @@ async def test_supervisor_spawn_eagain_retries_once_and_retires_the_group(tmp_pa
     spawn = AsyncMock(side_effect=BlockingIOError(errno.EAGAIN, "supervisor spawn unavailable"))
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setattr(service_module, "_RESOURCE_CLEANUP_TIMEOUT_S", 1.0)
-    async with await asyncio.start_unix_server(ipc._handle_launcher_client, path="launcher.sock"):
-        async with harness(
-            fully_async=True, n_samples_per_prompt=1, agent_env=["AGENT_REQUIRE_RESOURCE_RELEASE=1"]
-        ) as h:
-            h.shard._closed = False
-            h.shard._lora_runtime = None
-            h.shard._resource_release_receipts = {}
-            h.shard._agent_launcher = ipc.ManagedAgentLauncher(
-                ipc.ManagedCommandAppSpec(command="unused", cwd=str(tmp_path)), base_url=""
-            )
-            stream = await h.runtime.prepare_group(GroupInput("g", [Sample(prompt="p", index=0)]))
-            group = h.shard._groups[stream.group_id]
-            assert group.requires_resource_release
-            assert await asyncio.wait_for(h.runtime.collect_group(stream), 3) is None
-            await eventually(lambda: stream.group_id not in h.shard._groups)
-            assert spawn.await_count == 2
-            assert group.resource_released_session_ids == {stream.session_results[0].session_id}
-            assert h.runtime.collect_infra_failure_metrics()["agentic/recovery/infra_failed_groups"] == 1
+    async with (
+        await asyncio.start_unix_server(ipc._handle_launcher_client, path="launcher.sock"),
+        harness(fully_async=True, n_samples_per_prompt=1, agent_env=["AGENT_REQUIRE_RESOURCE_RELEASE=1"]) as h,
+    ):
+        h.shard._closed = False
+        h.shard._lora_runtime = None
+        h.shard._resource_release_receipts = {}
+        h.shard._agent_launcher = ipc.ManagedAgentLauncher(
+            ipc.ManagedCommandAppSpec(command="unused", cwd=str(tmp_path)), base_url=""
+        )
+        stream = await h.runtime.prepare_group(GroupInput("g", [Sample(prompt="p", index=0)]))
+        group = h.shard._groups[stream.group_id]
+        assert group.requires_resource_release
+        assert await asyncio.wait_for(h.runtime.collect_group(stream), 3) is None
+        await eventually(lambda: stream.group_id not in h.shard._groups)
+        assert spawn.await_count == 2
+        assert group.resource_released_session_ids == {stream.session_results[0].session_id}
+        assert h.runtime.collect_infra_failure_metrics()["agentic/recovery/infra_failed_groups"] == 1
 
 
 async def test_unconfirmed_routing_release_keeps_owner_and_retries_without_blocking_exports(monkeypatch):
@@ -657,3 +657,40 @@ async def test_total_first_ir_deadline_also_bounds_a_pending_stage_waiter(monkey
         metrics = await h.runtime.collect_first_request_metrics()
         assert metrics["agentic/startup/first_ir_timeout_count"] >= 1
         assert metrics["agentic/startup/first_ir_waiting_count"] == 0
+
+
+@pytest.mark.parametrize(
+    "gpus,engine,expected",
+    [(2, None, ("single", 0)), (4, None, None), (4, "worker-a", ("worker-a", 0))],
+)
+async def test_session_reports_last_backend_rank_only_for_its_own_next_call(gpus, engine, expected):
+    async with harness(mode="train", rollout_num_gpus=gpus, rollout_num_gpus_per_engine=2) as h:
+        stream = await h.prepare()
+        first, second = h.shard._groups[stream.group_id].sessions
+        await h.runtime.resume_generation(7)
+        await h.runtime.lease_group(stream, 7)
+        hints = []
+        limiter = h.shard._sglang_request_limiter
+        acquire = limiter.acquire_request_permit.remote
+
+        def record(permit_id, hint=None):
+            hints.append(hint)
+            return acquire(permit_id)
+
+        limiter.acquire_request_permit.remote = record
+        backend = h.shard._generation_backend
+        generate = backend.generate
+
+        async def with_rank(**kwargs):
+            result = await generate(**kwargs)
+            result.meta_info["dp_rank"] = 0
+            if engine is not None:
+                result.meta_info["dp_engine_id"] = engine
+            return result
+
+        backend.generate = with_rank
+        await h.chat(first)
+        await h.chat(second)
+        await h.chat(first)
+        assert hints == [None, None, expected]
+        assert not h.held_permits

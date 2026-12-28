@@ -18,7 +18,7 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as multiprocessing
+from torch import multiprocessing
 
 from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.backends.megatron.weight_update.qwen_ple_filter import frozen_qwen_ple_skip_pattern

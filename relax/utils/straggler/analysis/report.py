@@ -15,14 +15,18 @@ integration's business (``relax_integration``).
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from time import perf_counter, time
-from typing import Any, Callable, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from relax.utils.straggler.analysis.detector import DetectorConfig, DetectorState, WindowReport, analyze_window
 from relax.utils.straggler.analysis.trace import TIMELINE_PID_BASE
-from relax.utils.straggler.core.collector import ClosedWindow
 from relax.utils.straggler.core.health import HEALTH_DISABLE
 from relax.utils.straggler.core.stats import FIELD_INDEX, GPU_SEGMENTS, RankMeta, RankTrace
+
+
+if TYPE_CHECKING:
+    from relax.utils.straggler.core.collector import ClosedWindow
 
 
 logger = logging.getLogger(__name__)
@@ -170,7 +174,7 @@ def _format_table(report: WindowReport) -> str:
         cells = []
         for column in _TABLE_COLUMNS:
             value = row[column]
-            cells.append(f"{value:>11.1f}" if isinstance(value, float) else f"{str(value):>11}")
+            cells.append(f"{value:>11.1f}" if isinstance(value, float) else f"{value!s:>11}")
         lines.append(" | ".join(cells) + f" | {row['reason']} | {row.get('uncertain', '')}")
     return "\n".join(lines)
 

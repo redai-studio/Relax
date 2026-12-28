@@ -4,20 +4,16 @@ import argparse
 from types import SimpleNamespace
 
 import pytest
+import torch
+from megatron.core.optimizer import OptimizerConfig
+from megatron.core.optimizer.optimizer import param_group_identifier_keys
 
-
-torch = pytest.importorskip("torch")
-pytest.importorskip("megatron.training.arguments")
-
-from megatron.core.optimizer import OptimizerConfig  # noqa: E402
-from megatron.core.optimizer.optimizer import param_group_identifier_keys  # noqa: E402
-
-from relax.backends.megatron.model import (  # noqa: E402
+from relax.backends.megatron.model import (
     _build_optimizer_config_overrides,
     _is_vit_parameter_name,
     _validate_vit_lr_trainable_params,
 )
-from relax.utils.arguments import get_slime_extra_args_provider  # noqa: E402
+from relax.utils.arguments import get_slime_extra_args_provider
 
 
 def test_vit_lr_argument_is_optional_and_parses_value():

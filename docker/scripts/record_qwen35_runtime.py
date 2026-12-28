@@ -71,10 +71,6 @@ def main() -> None:
     assert python_ast_hashes(sources / "fa4-isolated") == expected["fa4-isolated-python-ast"]
     assert hashes(site / "_relax_fa4_pr2968/cute") == fa4["fa4-isolated"]
     validate_source_dependencies(sources / "fa4-upstream/pyproject.toml")
-    cublas = Path("/opt/relax/cublas13.3/nvidia/cu13/lib")
-    cublas_pins = json.loads(Path("/tmp/cublas-library-pins.json").read_text())
-    for name, digest in cublas_pins.items():
-        assert hashlib.sha256((cublas / name).read_bytes()).hexdigest() == digest, name
     versions = {
         "relax-deep-ep-v2": "2.1.0",
         "nvidia-cutlass-dsl": "4.8.0",
@@ -128,8 +124,7 @@ def main() -> None:
             name: hashlib.sha256((Path("/root/Megatron-LM") / name).read_bytes()).hexdigest()
             for name in protected_sources
         },
-        "cublas_library_root": str(cublas),
-        "cublas_library_sha256": cublas_pins,
+        "cublas_library_root": str(site / "nvidia/cu13/lib"),
         "packages": versions,
         "deep_ep_extension_sha256": {
             path.name: hashlib.sha256(path.read_bytes()).hexdigest()

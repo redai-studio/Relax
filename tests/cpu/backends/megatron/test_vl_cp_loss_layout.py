@@ -10,16 +10,11 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from relax.backends.megatron import cp_utils, data
+from relax.backends.megatron import loss as loss_module
 from relax.backends.megatron.selective_logits import prepare_selective_logits_zigzag
-
-
-try:
-    from relax.backends.megatron import cp_utils, data
-    from relax.backends.megatron import loss as loss_module
-    from relax.engine.sft.eval.ppl import compute_sft_eval_step
-    from relax.utils.sft_utils import align_loss_mask_for_sft
-except (ImportError, AttributeError) as exc:
-    pytest.skip(f"Requires the pinned Megatron runtime: {exc}", allow_module_level=True)
+from relax.engine.sft.eval.ppl import compute_sft_eval_step
+from relax.utils.sft_utils import align_loss_mask_for_sft
 
 
 def _local_hidden(hidden, lengths, padded, cp_size, rank):
@@ -135,7 +130,7 @@ def test_vl_cp_sft_loss_gradients_and_eval_match_unpartitioned(
                 return h @ weight.T, None
 
             if selective:
-                prepare_selective_logits_zigzag(batch, args, cp_size, rank, masks_aligned=True)
+                prepare_selective_logits_zigzag(batch, args, cp_size, rank, packed_on_cpu=True)
             value, _ = loss_module.sft_loss_function_chunked(
                 args, batch, local_hidden, reducer, lm_head_forward=project
             )
@@ -227,7 +222,7 @@ def test_cp_chunked_sft_projects_only_supported_row_shapes(monkeypatch, mxfp8):
         batch = dict(
             unconcat_tokens=[tokens], packed_seq_params=Namespace(qsa_select_offsets_cpu=(0, 128)), **metadata
         )
-        prepare_selective_logits_zigzag(batch, args, 2, rank, masks_aligned=True)
+        prepare_selective_logits_zigzag(batch, args, 2, rank, packed_on_cpu=True)
         reducer = cp_utils.get_sum_of_sample_mean(**metadata, calculate_per_token_loss=True)
         with _bypass_output_layer(model) as lm_head_forward:
             local_hidden, _ = head(_local_hidden(hidden, [97], [128], 2, rank))

@@ -5,8 +5,9 @@
 import argparse
 import json
 import random
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 
 DATASETS = {

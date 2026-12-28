@@ -10,12 +10,14 @@ import json
 import os
 from functools import wraps
 from pathlib import Path
-from typing import Any
-
-import httpx
+from typing import TYPE_CHECKING, Any
 
 from relax.hot_tune.rollout import read_update_token
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    import httpx
 
 
 logger = get_logger(__name__)

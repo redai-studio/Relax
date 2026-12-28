@@ -112,7 +112,6 @@ def _probe(function: Any, args: tuple, kwargs: dict, *, triton: bool) -> tuple:
 
     Never run two launches on live KV storage.
     """
-
     copies = {}
 
     def clone(x: Any) -> Any:

@@ -49,7 +49,7 @@ def test_generation_preserves_literal_ids_for_rollout_and_judge(monkeypatch: pyt
 
     def tokenize_prompt(rendered: str, tokenizer: PreTrainedTokenizerFast) -> list[int]:
         assert rendered is prompt
-        return literal.encode("<x>").ids + [tokenizer.convert_tokens_to_ids("<x>")]
+        return [*literal.encode("<x>").ids, tokenizer.convert_tokens_to_ids("<x>")]
 
     reference.tokenize_prompt = tokenize_prompt
     assert encode_generation_ids(tokenizer, messages, chat_template="{{ messages[0].content }}") == [control]

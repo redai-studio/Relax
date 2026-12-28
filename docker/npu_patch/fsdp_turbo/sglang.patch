@@ -112,6 +112,11 @@
 # comm tag degrades to a log line and release/resume falls back to the
 # memory-saver-only behavior. Set SGLANG_NPU_SLEEP_COMM=1 before rollout
 # startup to enable the comm tag.
+# SGLANG_ENABLE_SMG_GROUP_DP_ROUTING=1 pins numeric X-SMG-Routing-Key
+# values to local attention DP ranks for single-prompt generation on
+# static engines. Explicit routed_dp_rank values take precedence.
+# DeepSeek V4.1 on Ascend 910C uses AscendOps for vision routing, byte
+# lookups for FP8 Engram rows and graph-compatible RoPE and mHC kernels.
 # Apply from the repository root with git apply -p1.
 diff --git a/python/sglang/srt/distributed/parallel_state.py b/python/sglang/srt/distributed/parallel_state.py
 index a824c25..9b52fbb 100644
@@ -159,6 +164,19 @@ diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/en
      freeze_key = get_serving().admin_api_key or get_serving().api_key
      freeze_headers = {}
      if freeze_key:
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 26906fe..e0ecd3a 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -399,6 +399,8 @@ class Envs:
+     SGLANG_ENABLE_REQUEST_DECOMPRESSION = EnvBool(False)
+     # Override parsed request fields from headers.
+     SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES = EnvBool(False)
++    # Trust numeric X-SMG-Routing-Key headers as rollout group IDs.
++    SGLANG_ENABLE_SMG_GROUP_DP_ROUTING = EnvBool(False)
+     # Name prefix of the usage accounting response headers on the kimi_k3 chat
+     # surface (<prefix>-Prompt-Tokens, <prefix>-Cached-Tokens). Empty: not sent.
+     SGLANG_USAGE_HEADER_PREFIX = EnvStr("")
 diff --git a/python/sglang/srt/hardware_backend/npu/attention/ascend_hybrid_linear_attn_backend.py b/python/sglang/srt/hardware_backend/npu/attention/ascend_hybrid_linear_attn_backend.py
 index bcb3d6cf..b0b305df 100644
 --- a/python/sglang/srt/hardware_backend/npu/attention/ascend_hybrid_linear_attn_backend.py
@@ -1446,6 +1464,64 @@ index 75602c090e..6b207cdea9 100644
  
      def check_weights(self, recv_req: CheckWeightsReqInput):
          try:
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index bae4a98..655918a 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -1116,6 +1116,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                 "--enable-strict-thinking"
+             )
+
++        if envs.SGLANG_ENABLE_SMG_GROUP_DP_ROUTING.get():
++            self._maybe_route_smg_group(obj, request)
+         self._validate_routed_dp_rank(obj)
+
+         self._init_req_state(obj, request)
+@@ -2303,6 +2305,44 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                         except InactivePoolLeaseError:
+                             continue
+
++    def _maybe_route_smg_group(
++        self,
++        obj: Union[GenerateReqInput, EmbeddingReqInput],
++        request: Optional[fastapi.Request],
++    ) -> None:
++        """Pin a single prompt to one local attention DP rank behind legacy SMG."""
++        if (
++            request is None
++            or not isinstance(obj, GenerateReqInput)
++            or obj.routed_dp_rank is not None
++            or obj.batch_size != 1
++            or self.disaggregation_mode != DisaggregationMode.NULL
++        ):
++            return
++
++        # Relax sends a decimal group_index, or a session ID for other traffic.
++        key = request.headers.get("x-smg-routing-key")
++        if not (
++            isinstance(key, str)
++            and 1 <= len(key) <= 20
++            and key.isascii()
++            and key.isdecimal()
++        ):
++            return
++
++        parallel = get_parallel()
++        if (
++            parallel.dp_size != 1
++            or parallel.attn_dp_size <= 1
++            or parallel.elastic_ep_initial_size is not None
++            or get_exec().moe.elastic_ep_backend is not None
++            or self.elastic_worker_count != parallel.attn_dp_size
++        ):
++            return
++
++        # Use the raw group ID to avoid reusing the host hash's low bits.
++        obj.routed_dp_rank = int(key) % parallel.attn_dp_size
++
+     def _validate_routed_dp_rank(self, obj) -> None:
+         """Check an explicit DP pin against the width that is live right now."""
+         if not isinstance(obj, GenerateReqInput) or obj.routed_dp_rank is None:
 diff --git a/python/sglang/srt/mem_cache/memory_pool.py b/python/sglang/srt/mem_cache/memory_pool.py
 index 0346c15a..63d96ecf 100644
 --- a/python/sglang/srt/mem_cache/memory_pool.py
@@ -1977,3 +2053,243 @@ index 8460964..f287db3 100644
  
      def end_weight_update(self: WeightUpdater, *, run_post_load: bool) -> Optional[str]:
          """Finish the session; return why the update is incomplete, or None."""
+diff --git a/python/sglang/srt/hardware_backend/npu/allocator_npu.py b/python/sglang/srt/hardware_backend/npu/allocator_npu.py
+index a0bfdee..94d89ab 100644
+--- a/python/sglang/srt/hardware_backend/npu/allocator_npu.py
++++ b/python/sglang/srt/hardware_backend/npu/allocator_npu.py
+@@ -118,13 +118,12 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
+         if num_new_pages > len(self.free_pages):
+             return None
+
+-        need_new_pages = (seq_lens % self.page_size == 1).int()
+-        end_new_pages = torch.cumsum(need_new_pages, 0)
+-        start_new_pages = end_new_pages - need_new_pages
+         if num_new_pages == 0:
+             out_indices = last_loc + 1
+         else:
+-            start_new_pages = start_new_pages.clamp(max=num_new_pages - 1)
++            need_new_pages = (seq_lens % self.page_size == 1).int()
++            end_new_pages = torch.cumsum(need_new_pages, 0, dtype=torch.int32).long()
++            start_new_pages = (end_new_pages - need_new_pages).clamp(max=num_new_pages - 1)
+             out_indices = (last_loc + 1) * (1 - need_new_pages) + self.free_pages[
+                 start_new_pages
+             ] * self.page_size * need_new_pages
+diff --git a/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py b/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
+index f94fce7..22fd07e 100644
+--- a/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
++++ b/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
+@@ -2351,8 +2351,7 @@ class LowRatioCompressAscendBackendMixin:
+         if ratio == 1:
+             # Ratio 1 has no fused compressor: row i is token i, so mask in
+             # place instead of compacting to keep the row order.
+-            pos_row = pos_values.clone()
+-            pos_row.masked_fill_(~keep, 0)
++            pos_row = torch.where(keep, pos_values, torch.zeros_like(pos_values))
+             slot_row = slot_values.to(torch.int32)
+             slot_row.masked_fill_(~keep, self._DSV41_SLOT_SKIP)
+         else:
+@@ -3585,7 +3584,10 @@ class DeepseekV4AscendAttnBackend(
+                 dst.fill_(fill)
+             return
+
+-        ranks = torch.cumsum(keep.to(torch.int64), dim=0) - 1
++        # Each entry is a boolean and this vector spans at most one
++        # scheduling batch. Accumulate counts on AI Core, then widen the
++        # result to retain int64 scatter indices on 910C.
++        ranks = torch.cumsum(keep.to(torch.int32), dim=0, dtype=torch.int32).long() - 1
+         in_bounds = keep & (ranks < dst.numel())
+         safe_ranks = ranks.clamp(min=0, max=dst.numel() - 1)
+         compact_values = torch.where(
+@@ -3599,7 +3601,7 @@ class DeepseekV4AscendAttnBackend(
+             # on device.
+             kept = in_bounds.to(torch.int64).sum()
+             tail = torch.arange(dst.numel(), device=dst.device) >= kept
+-            dst.masked_fill_(tail, fill)
++            dst.copy_(torch.where(tail, torch.full_like(dst, fill), dst))
+
+     def _build_dsv4_graph_replay_ctx(self, forward_batch: ForwardBatch):
+         graph_mode = forward_batch.forward_mode
+diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_rope.py b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_rope.py
+index 15bf0c7..103705e 100644
+--- a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_rope.py
++++ b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_rope.py
+@@ -161,11 +161,16 @@ class Dsv4NpuRoPE:
+         # bf16 muls in bf16 while the kernel uses fp32; drift compounds and flips argmax.
+         rope_dim = cos4.shape[-1]
+         from sgl_kernel_npu.operators.rope import inplace_partial_rotary_mul
++        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
++
++        # The CANN 9.2 implementation requires arch35.
++        impl = "auto" if is_npu_arch35() else "torch_native"
+
+         inplace_partial_rotary_mul(
+             q_rope.unsqueeze(1),
+             cos4,
+             sin4,
++            impl=impl,
+             rotary_mode="interleave",
+             partial_slice=[qk_nope_dim, qk_nope_dim + rope_dim],
+         )
+@@ -178,6 +183,7 @@ class Dsv4NpuRoPE:
+                 kv_view,
+                 cos4,
+                 sin4,
++                impl=impl,
+                 rotary_mode="interleave",
+                 partial_slice=[qk_nope_dim, qk_nope_dim + rope_dim],
+             )
+diff --git a/python/sglang/srt/layers/engram.py b/python/sglang/srt/layers/engram.py
+index aa59ce4..309a8fe 100644
+--- a/python/sglang/srt/layers/engram.py
++++ b/python/sglang/srt/layers/engram.py
+@@ -570,9 +570,14 @@ class EngramHasher(nn.Module):
+         with multimodal pad ids read as the image token."""
+         if self.image_token_id is not None:
+             # Scheduler-provided history still carries the multimodal pad ids.
+-            tokens = tokens.masked_fill(
+-                tokens >= MM_PAD_SHIFT_VALUE, self.image_token_id
+-            )
++            # INT64 MaskedFill dispatches to AI CPU during graph capture on A3.
++            is_image = tokens >= MM_PAD_SHIFT_VALUE
++            if tokens.device.type == "npu":
++                tokens = torch.where(
++                    is_image, torch.full_like(tokens, self.image_token_id), tokens
++                )
++            else:
++                tokens = tokens.masked_fill(is_image, self.image_token_id)
+             # Once a lookback hits an image, every older predecessor is PAD.
+             blocked = (
+                 (blocked | (tokens == self.image_token_id))
+@@ -1396,6 +1401,22 @@ class EngramEmbedding(nn.Module):
+             )
+         self.weight.weight_loader = self._load_rows
+         self.scale.weight_loader = self._load_rows
++        if (
++            is_npu()
++            and not _needs_fp8_byte_view()
++            and self.host_table is None
++            and self.weight.dtype == torch.float8_e4m3fn
++            and self.scale.dtype == torch.float8_e8m0fnu
++        ):
++            # A3 can copy the original table but cannot index or cast FP8.
++            # Decode the selected bytes with the exact host conversion.
++            codes = torch.arange(256, device="cpu", dtype=torch.uint8)
++            for label, table in (("weight", self.weight), ("scale", self.scale)):
++                self.register_buffer(
++                    f"_{label}_lut",
++                    codes.view(table.dtype).float().to(table.device),
++                    persistent=False,
++                )
+
+     def _init_host_table(
+         self, num_embeddings: int, dim: int, layer_id: int, replication: str
+@@ -1573,13 +1594,19 @@ class EngramEmbedding(nn.Module):
+         if self.host_table is None and not _cuda_kernels(indices):
+             local = indices - self.row_start
+             owned = (local >= 0) & (local < self.rows)
+-            local = local.masked_fill(~owned, 0)
++            if local.device.type == "npu":
++                local = torch.where(owned, local, torch.zeros_like(local))
++            else:
++                local = local.masked_fill(~owned, 0)
+             weight, scale = self.weight, self.scale
+             if weight.dtype == torch.int8:
+                 # Only the requested rows are dequantized, using graph-safe
+                 # INT8/UINT8 gathers and FP32 arithmetic (no FP8 casts on A3).
+                 weight = weight[local]
+                 scale = _e8m0_to_float(scale[local])
++            elif hasattr(self, "_weight_lut"):
++                weight = self._weight_lut[weight.view(torch.uint8)[local].int()]
++                scale = self._scale_lut[scale.view(torch.uint8)[local].int()]
+             elif _needs_fp8_byte_view():
+                 # A5 has neither an fp8 index nor an e8m0 cast, so both tables are
+                 # read as bytes and the scale's float bits are built directly.
+diff --git a/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py b/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
+index 75cb780..9ba28b9 100644
+--- a/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
++++ b/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
+@@ -477,9 +477,14 @@ def dist_barrier_after_load(
+     else:
+         # Handle the case where some ranks do not finish loading.
+         try:
++            timeout_s = UNBALANCED_MODEL_LOADING_TIMEOUT_S
++            if _is_npu:
++                # Large host-backed tables can leave other TP ranks waiting
++                # during startup. Respect a longer configured NPU timeout.
++                timeout_s = max(timeout_s, get_parallel().dist_timeout or 0)
+             dist.monitored_barrier(
+                 group=get_parallel().tp_group.cpu_group,
+-                timeout=datetime.timedelta(seconds=UNBALANCED_MODEL_LOADING_TIMEOUT_S),
++                timeout=datetime.timedelta(seconds=timeout_s),
+                 wait_all_ranks=True,
+             )
+         except RuntimeError:
+diff --git a/python/sglang/srt/models/deepseek_v2.py b/python/sglang/srt/models/deepseek_v2.py
+index c74961f..763f55e 100644
+--- a/python/sglang/srt/models/deepseek_v2.py
++++ b/python/sglang/srt/models/deepseek_v2.py
+@@ -1634,11 +1634,20 @@ class DeepseekV2MoE(nn.Module):
+                 if getattr(self, "is_hash", False)
+                 else {}
+             )
+-            topk_output = self.topk(
+-                hidden_states,
+-                router_logits,
+-                **topk_kwargs,
+-            )
++            if (
++                _is_npu
++                and get_moe_a2a_backend().is_ascend_ops()
++                and self.gate.e_score_correction_bias_vl is not None
++                and not self.is_hash
++            ):
++                # Route EP rows using the normalized image IDs before dispatch.
++                topk_output = vision_topk(self, router_logits, input_ids_global)
++            else:
++                topk_output = self.topk(
++                    hidden_states,
++                    router_logits,
++                    **topk_kwargs,
++                )
+         else:
+             topk_output = self.topk.empty_topk_output(
+                 hidden_states.device,
+diff --git a/python/sglang/srt/models/deepseek_v4.py b/python/sglang/srt/models/deepseek_v4.py
+index 1f665d6..ac9b4ac 100644
+--- a/python/sglang/srt/models/deepseek_v4.py
++++ b/python/sglang/srt/models/deepseek_v4.py
+@@ -4845,7 +4845,11 @@ def _is_quark_checkpoint(config: DeepSeekV4Config) -> bool:
+
+ def _v41_vision_a2a_supported() -> bool:
+     backend = get_moe_a2a_backend()
+-    return backend.is_none() or (_is_cuda and backend.is_megamoe())
++    return (
++        backend.is_none()
++        or (_is_cuda and backend.is_megamoe())
++        or (_is_npu and backend.is_ascend_ops())
++    )
+
+
+ class DeepseekV4ForCausalLM(
+@@ -4907,7 +4911,7 @@ class DeepseekV4ForCausalLM(
+             ):
+                 raise ValueError(
+                     "V4.1 vision supports TP/EP/DP and prefill CP without PP; "
+-                    "MoE A2A requires CUDA MegaMoE"
++                    "MoE A2A requires CUDA MegaMoE or NPU AscendOps"
+                 )
+
+             args = SimpleNamespace(**vars(config), dim=config.hidden_size)
+diff --git a/python/sglang/srt/models/deepseek_v4_mhc.py b/python/sglang/srt/models/deepseek_v4_mhc.py
+index 65d945a..a647a29 100644
+--- a/python/sglang/srt/models/deepseek_v4_mhc.py
++++ b/python/sglang/srt/models/deepseek_v4_mhc.py
+@@ -578,6 +578,8 @@ def _npu_combine_premix(
+         cfg.sinkhorn_iters,
+         cfg.eps,
+         cfg.rms_eps,
++        # The CANN 9.2 pre-mix kernel requires ARCH35, unavailable on 910C.
++        impl="auto" if is_npu_arch35() else "torch_native",
+         pre_mix=apply_pre,
+         return_pre=True,
+     )

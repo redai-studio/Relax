@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Convert flattened tool-call jsonl to Qwen3.5-compatible chat format.
+r"""Convert flattened tool-call jsonl to Qwen3.5-compatible chat format.
 
 Input format (per line):
     {
@@ -31,8 +31,8 @@ Rules:
   * ``system`` / ``user`` / ``assistant`` pass through unchanged.
 
 Usage:
-    python scripts/tools/process_tool_chat.py \\
-        --input  test_data.jsonl \\
+    python scripts/tools/process_tool_chat.py \
+        --input  test_data.jsonl \
         --output test_data_converted.jsonl
 """
 

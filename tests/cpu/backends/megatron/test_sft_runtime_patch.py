@@ -290,7 +290,7 @@ def test_registered_ce_artifact_runs_chunked_loss(tmp_path):
 
     import torch.distributed as dist
 
-    from relax.backends.megatron.loss import _chunked_sft_log_probs
+    from relax.backends.megatron.loss import _chunked_log_probs
     from relax.backends.megatron.model import _bypass_output_layer
     from relax.hot_tune.megatron.operators.ce import RuntimeCrossEntropy
     from relax.hot_tune.sft.service import SFTControl
@@ -351,13 +351,14 @@ def test_registered_ce_artifact_runs_chunked_loss(tmp_path):
     torch.save(args, io.BytesIO())
     with _bypass_output_layer(model) as project:
         hidden_for_loss, _ = model.output_layer(hidden)
-        actual = _chunked_sft_log_probs(
+        actual, _ = _chunked_log_probs(
             hidden_for_loss,
             labels,
             args=args,
             lm_head_forward=project,
             tp_group=None,
             chunk_size=1,
+            recompute=args.recompute_loss_function,
             unfused_wgrad=True,
         )
     expected = 2 * hidden.log_softmax(-1)[torch.arange(2), labels]

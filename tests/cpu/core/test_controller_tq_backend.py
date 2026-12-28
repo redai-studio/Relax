@@ -222,6 +222,7 @@ def test_initialized_data_system_preserves_storage_and_affinity(
     instance._initialize_data_system()
 
     for conf in configs:
+        assert conf.controller.polling_mode is True
         assert conf.controller.required_node_resource == required_node_resource
         if "SimpleStorage" in conf.backend:
             assert conf.backend.SimpleStorage.required_node_resource == required_node_resource

@@ -15,10 +15,9 @@
 # Adapted from https://github.com/EleutherAI/lm-evaluation-harness/blob/main/lm_eval/tasks/hendrycks_math/utils.py
 
 import re
-from typing import Optional
 
 
-def last_boxed_only_string(string: str) -> Optional[str]:
+def last_boxed_only_string(string: str) -> str | None:
     """Extract the last LaTeX boxed expression from a string.
 
     Args:
@@ -49,10 +48,10 @@ def last_boxed_only_string(string: str) -> Optional[str]:
 
 
 def remove_boxed(s: str) -> str:
-    """Remove the LaTeX boxed command from a string.
+    r"""Remove the LaTeX boxed command from a string.
 
     Args:
-        s: String with format "\\boxed{content}"
+        s: String with format "\boxed{content}"
 
     Returns:
         The content inside the boxed command
@@ -191,9 +190,7 @@ def is_correct_minerva(
     return (pred == gt), pred
 
 
-def is_correct_strict_box(
-    pred: str, gt: str, pause_tokens_index: Optional[list[int]] = None
-) -> tuple[int, Optional[str]]:
+def is_correct_strict_box(pred: str, gt: str, pause_tokens_index: list[int] | None = None) -> tuple[int, str | None]:
     """Check if the prediction is correct using strict boxed answer criteria.
 
     Args:
@@ -219,7 +216,7 @@ def is_correct_strict_box(
 
 
 def verify(
-    solution_str: str, answer: str, strict_box_verify: bool = False, pause_tokens_index: Optional[list[int]] = None
+    solution_str: str, answer: str, strict_box_verify: bool = False, pause_tokens_index: list[int] | None = None
 ) -> bool:
     """Verify if the solution is correct.
 
@@ -251,7 +248,7 @@ def compute_score(
     solution_str: str,
     ground_truth: str,
     strict_box_verify: bool = False,
-    pause_tokens_index: Optional[list[int]] = None,
+    pause_tokens_index: list[int] | None = None,
 ) -> float:
     """Compute the reward score for a solution.
 

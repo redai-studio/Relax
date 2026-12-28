@@ -7,14 +7,15 @@ import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
+import torch
 
-
-torch = pytest.importorskip("torch")
+from relax.algorithms import get_algorithm
+from relax.utils.training.ppo_utils import compute_m2po_loss
 
 
 def _load_loss_module():
     try:
-        import megatron.core  # noqa: F401
+        import megatron.core
     except ModuleNotFoundError:
         megatron = ModuleType("megatron")
         core = ModuleType("megatron.core")
@@ -95,9 +96,6 @@ def _batch(old_log_probs, advantages):
 @pytest.mark.parametrize("calculate_per_token_loss", [False, True])
 def test_m2po_scalar_metrics_preserve_legacy_denominator_and_mask_semantics(monkeypatch, calculate_per_token_loss):
     """Masks reduce losses, while the legacy M2 budget includes every token."""
-    from relax.algorithms import get_algorithm
-    from relax.utils.training.ppo_utils import compute_m2po_loss
-
     ppo_kl = torch.tensor([-0.4, -0.1, 0.2, -5.0, 0.7])
     old_log_probs = torch.full_like(ppo_kl, -6.0)
     log_probs = old_log_probs - ppo_kl

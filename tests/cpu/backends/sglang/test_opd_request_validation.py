@@ -53,14 +53,16 @@ def tokenized_request(monkeypatch):
     return request, create
 
 
-@pytest.mark.parametrize("top_k", [1, 2])
+@pytest.mark.parametrize("top_k", [1, 2, 3])
 def test_opd_query_validation_uses_expanded_prompt_length(tokenized_request, top_k):
     request, create = tokenized_request
+    expected_query = [0, 127] * top_k + [0] * top_k
     request.sampling_params["custom_params"]["relax_opd_token_ids_logprob_k"] = top_k
-    request.token_ids_logprob = [0, 127] * top_k + [0] * top_k
+    request.token_ids_logprob = expected_query[:]
     tokenized = create([1, 99, 99, 99, 2, 10, 11])
     assert list(tokenized.input_ids) == [1, 99, 99, 99, 2, 10, 11]
-    assert tokenized.token_ids_logprob == request.token_ids_logprob
+    assert tokenized.token_ids_logprob == expected_query
+    assert request.token_ids_logprob == expected_query
     assert tokenized.sampling_params.custom_params["relax_opd_token_ids_logprob_k"] == top_k
 
 

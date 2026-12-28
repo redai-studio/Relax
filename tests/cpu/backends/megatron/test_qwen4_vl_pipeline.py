@@ -64,3 +64,16 @@ def test_qwen4_vl_without_mtp_resolves_stage_defaults(provider, monkeypatch):
 
     model = provider.provide(post_process=False)
     assert (model.pre_process, model.post_process) == (True, False)
+
+
+def test_qwen4_vl_pp1_builds_qsa_gated_residual_mtp_spec(provider, monkeypatch):
+    from megatron.core import parallel_state
+    from megatron.core.transformer.experimental_attention_variant.qsa import QwenSparseSelfAttention
+    from megatron.core.transformer.hyper_connection import GatedResidualMTPHiddenNorm, GatedResidualOutputMixer
+
+    monkeypatch.setattr(parallel_state, "get_pipeline_model_parallel_rank", lambda: 0)
+    provider.mtp_num_layers = 1
+    (layer,) = provider.build_mtp_spec().layer_specs
+    assert layer.submodules.mtp_model_layer.submodules.self_attention.module is QwenSparseSelfAttention
+    assert layer.submodules.hnorm is GatedResidualMTPHiddenNorm
+    assert layer.submodules.layer_norm is GatedResidualOutputMixer

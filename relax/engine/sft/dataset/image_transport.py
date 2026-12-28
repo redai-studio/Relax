@@ -71,7 +71,9 @@ class ImageReferenceTransport:
             # descriptor nobody can rebuild.
             if rendered.processor_kwargs and KIMI_K3_SFT_REQUEST in rendered.processor_kwargs:
                 descriptor_kind = KIMI_K3_SFT_IMAGE_DESCRIPTOR_KIND
-            elif rendered.rendered_text is not None and hf_rebuild_supported:
+            elif hf_rebuild_supported and (
+                rendered.rendered_text is not None or "input_ids" in (rendered.processor_kwargs or {})
+            ):
                 descriptor_kind = HF_PROCESSOR_IMAGE_DESCRIPTOR_KIND
             else:
                 return mm_inputs, None

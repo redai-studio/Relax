@@ -202,7 +202,7 @@ class RolloutParallelism:
         self.timings: list[dict] = []
         self.dispatch_closed_at: float | None = None
         self.sync_started_at: float | None = None
-        self.staged: list["EngineGroup"] = []
+        self.staged: list[EngineGroup] = []
         self.port_cursors: dict[str, int] = {}
         self.pending_routes: set[str] = set()
         self.restoring = False
