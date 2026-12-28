@@ -37,6 +37,23 @@ Qwen4 custom operators are built from `ops-transformer feature/qwen4_exp` (`9024
 
 Use the matching Relax checkout on every node. Enable the DeepSeek V4.1 Flash ModelSlim W4A8 optimizations only for supported Ascend 910C engines. The Qwen4Exp vision encoder automatically transfers its own image and video shards with this image.
 
+### Standalone multimodal GenRM
+
+Build `docker/Dockerfile.npu` from this checkout so the installed SGLang includes the vision routing changes. Inside the image, use one 910C node with 16 visible logical devices and a DeepSeek V4.1 Flash ModelSlim W4A8 checkpoint that includes the vision tower and processor.
+
+```bash
+export GENRM_DIR=/path/to/DeepSeek-V4.1-Flash-W4A8
+bash examples/models/deepseek-v41/scripts/start-genrm-910c.sh
+```
+
+The [launcher](../../examples/models/deepseek-v41/scripts/start-genrm-910c.sh) serves `http://127.0.0.1:31018/v1` with the default API alias `deepseek-v4.1-flash-1017`. Set `GENRM_MODEL_NAME`, `GENRM_HOST` or `GENRM_PORT` to override these defaults. On hosts with multiple interfaces, set `HOST_IP` and `HCCL_SOCKET_IFNAME` together. Pass `--dry-run` to inspect the command without loading the model.
+
+The launcher uses TP16, EP16 and attention DP16. AscendOps routes image tokens with the vision-specific expert bias. Prefill quantizes the activations to INT8 before AllGather and carries their scales alongside them. Decode uses low-latency dispatch.
+
+On 910C, `SGLANG_NPU_DSV41_FASTPATH=1` also fuses the final mHC multiply, add and BF16 conversion after FP32 batched matrix multiplication. Large INT8 Engram lookups read only rows owned by the local shard. Unsupported layouts retain the existing implementations.
+
+### Engine settings
+
 | Feature       | Engine settings                                                                                                                                                                                               |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | DeepSeek V4.1 | `SGLANG_NPU_DSV41_FASTPATH` enables A3 model kernels, `SGLANG_NPU_DECODE_FASTPATH` handles decode metadata and `SGLANG_NPU_OFFLOAD_STATIC_BUFFERS` moves static buffers to host memory during offload.        |
