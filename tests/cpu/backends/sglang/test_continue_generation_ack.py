@@ -7,23 +7,26 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+import sglang
 import torch
 import torch.distributed as dist
+from packaging.version import Version
 from sglang.srt.managers import io_struct
 
 from relax.distributed.checkpoint_service.backends import device_direct
 
 
-# Keep v1-only imports conditional so the DCS test still runs on SGLang 0.5.21.
-if hasattr(io_struct, "ContinueGenerationReqOutput"):
+_SGLANG_V1 = Version(sglang.__version__) >= Version("1.0.0")
+
+if _SGLANG_V1:
     from sglang.srt.disaggregation.mode import DisaggregationMode
     from sglang.srt.managers.scheduler_components.pause_state import PauseState
     from sglang.srt.runtime_context import get_parallel
 
 
-def _require_v1_continue_ack():
-    if not hasattr(io_struct, "ContinueGenerationReqOutput"):
-        pytest.skip("Requires SGLang v1.0.0 ContinueGenerationReqOutput patch")
+def _require_v1_sglang():
+    if not _SGLANG_V1:
+        pytest.skip("Requires SGLang v1.0.0")
     return io_struct
 
 
@@ -45,7 +48,7 @@ def _make_scheduler(pause_state, finalize_fn, *, tp_cpu_group=None, dp_tp_cpu_gr
 
 
 def test_scheduler_continue_generation_opt_in_ack_and_native_passthrough():
-    io_struct = _require_v1_continue_ack()
+    io_struct = _require_v1_sglang()
     pause_state = PauseState()
     pause_state.pause()
     attempts = {"n": 0}
@@ -86,7 +89,7 @@ def test_scheduler_continue_generation_opt_in_ack_and_native_passthrough():
 
 
 def test_scheduler_continue_generation_uses_full_tp_cpu_group(monkeypatch):
-    io_struct = _require_v1_continue_ack()
+    io_struct = _require_v1_sglang()
     pause_state = PauseState()
     pause_state.pause()
     full_tp_group = object()
@@ -128,7 +131,7 @@ def test_scheduler_continue_generation_uses_full_tp_cpu_group(monkeypatch):
 
 @pytest.mark.parametrize("multi_tokenizer", [False, True])
 def test_tokenizer_manager_opt_in_continue_waits_for_ack_and_guards_stale_pause(multi_tokenizer):
-    io_struct = _require_v1_continue_ack()
+    io_struct = _require_v1_sglang()
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
     events = []
@@ -218,7 +221,7 @@ def test_tokenizer_manager_opt_in_continue_waits_for_ack_and_guards_stale_pause(
 
 
 def test_multi_tokenizer_router_opt_in_continue_stale_ack_and_concurrent_pause():
-    io_struct = _require_v1_continue_ack()
+    io_struct = _require_v1_sglang()
     from sglang.srt.managers.multi_tokenizer_mixin import MultiTokenizerRouter
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
@@ -274,7 +277,7 @@ def test_multi_tokenizer_router_opt_in_continue_stale_ack_and_concurrent_pause()
 
 
 def test_dsv4_compressor_ape_reload_preserves_untouched_words(monkeypatch):
-    _require_v1_continue_ack()
+    _require_v1_sglang()
     import sglang.srt.layers.attention.dsv4.compressor as compressor_mod
 
     monkeypatch.setattr(compressor_mod, "_is_npu", False)
