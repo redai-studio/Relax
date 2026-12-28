@@ -13,6 +13,7 @@ import time
 from collections.abc import Callable
 from functools import partial
 from threading import Event, Thread
+from uuid import uuid4
 
 import ray
 
@@ -262,13 +263,12 @@ class _GenRMEnginePool(MultiEngineManager):
                     logger.warning("Could not pause GenRM before forced retirement", exc_info=True)
             elif head is not None:
                 try:
-                    # Poll the same backend drain so neither actor blocks shutdown.
+                    # Share a backend drain only within this retirement attempt.
+                    drain_id = uuid4().hex if poll is not None else None
                     while True:
                         if poll is not None:
                             poll()
-                        ref = head.drain_elastic.remote(
-                            fence=fence, timeout=remaining(deadline), poll=poll is not None
-                        )
+                        ref = head.drain_elastic.remote(fence=fence, timeout=remaining(deadline), drain_id=drain_id)
                         if poll is None:
                             ray.get(ref, timeout=remaining(deadline))
                             break

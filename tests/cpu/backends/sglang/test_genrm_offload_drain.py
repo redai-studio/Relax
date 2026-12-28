@@ -193,14 +193,31 @@ def test_retiring_drain_preserves_slow_pause_and_flush_errors_across_polls(patch
     with monkeypatch.context() as mp:
         mp.setattr(m.concurrent.futures, "wait", lambda *a, **kw: Mock(done=set()))
         try:
-            assert not engine.drain_elastic(fence=True, timeout=30, poll=True)
+            assert not engine.drain_elastic(fence=True, timeout=30, drain_id="in")
             requests.get.assert_not_called()
         finally:
             resume.set()
     with pytest.raises(ConnectionError, match="3 consecutive"):
-        engine.drain_elastic(fence=True, timeout=25, poll=True)
+        engine.drain_elastic(fence=True, timeout=25, drain_id="in")
     engine.pause_generation.assert_called_once()
     assert requests.get.call_count == 6
+
+
+@pytest.mark.parametrize("owner,fence", [(None, False), ("retry", False), ("retry", True)])
+def test_drain_handoff_uses_new_budget_and_fence(patched, monkeypatch, owner, fence):
+    patched()
+    engine = _make_engine()
+    engine.elastic_server_alive = lambda: True
+    engine.pause_generation = Mock()
+    engine.flush_cache = Mock(side_effect=[None if fence else TimeoutError("old drain"), None])
+    with monkeypatch.context() as mp:
+        mp.setattr(m.concurrent.futures, "wait", lambda *a, **kw: Mock(done=set()))
+        assert not engine.drain_elastic(fence=False, timeout=4, drain_id="old")
+    if owner is not None:
+        assert not engine.drain_elastic(fence=fence, timeout=60, drain_id=owner)
+    assert engine.drain_elastic(fence=fence, timeout=60, drain_id=owner)
+    assert engine.pause_generation.call_count == int(fence)
+    assert [c.kwargs["timeout_s"] for c in engine.flush_cache.call_args_list] == [4, 60]
 
 
 def test_release_retries_flush_until_ready_then_releases(patched):

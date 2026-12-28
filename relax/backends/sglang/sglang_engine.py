@@ -2498,25 +2498,38 @@ class GenRMEngine(SGLangEngine):
         self.continue_generation(timeout=remaining())
         return self.health_generate(timeout=remaining()) and not self.requires_elastic_retirement()
 
-    def drain_elastic(self, *, fence: bool, timeout: float, poll: bool = False) -> bool:
-        # A single drain owns the pause, the deadline and the consecutive
-        # connection-error count. Only bound the actor's wait for that work.
+    def drain_elastic(self, *, fence: bool, timeout: float, drain_id: str | None = None) -> bool:
+        # A single drain owns the pause, deadline and connection-error count.
+        # Retirement polls share an ID. Recovery and graceful close wait inline.
+        deadline = time.monotonic() + timeout
         pending = getattr(self, "_elastic_drain", None)
         if pending is None:
-            if not poll:
-                return self._drain_elastic(fence=fence, timeout=timeout)
+            if drain_id is None:
+                return self._drain_elastic(fence, deadline)
             executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="genrm-drain")
-            pending = self._elastic_drain = executor.submit(self._drain_elastic, fence=fence, timeout=timeout)
+            future = executor.submit(self._drain_elastic, fence, deadline)
+            pending = self._elastic_drain = (drain_id, fence, future)
             executor.shutdown(wait=False)
-        if not concurrent.futures.wait([pending], timeout=min(1.0, timeout) if poll else timeout).done:
-            if poll:
-                return False
-            raise TimeoutError("GenRM drain still in progress")
-        del self._elastic_drain
-        return pending.result()
 
-    def _drain_elastic(self, *, fence: bool, timeout: float) -> bool:
-        deadline = time.monotonic() + timeout
+        owner, prior_fence, future = pending
+        wait = min(1.0, timeout) if drain_id is not None else timeout
+        if not concurrent.futures.wait([future], timeout=wait).done:
+            if drain_id is None:
+                raise TimeoutError("GenRM drain still in progress")
+            return False
+        del self._elastic_drain
+        if (owner, prior_fence) == (drain_id, fence):
+            return future.result()
+        # Serialize with abandoned work, but never inherit its result. A new
+        # poll starts fresh on the next RPC. Close uses its remaining budget.
+        if drain_id is not None:
+            return False
+        return self._drain_elastic(fence, deadline)
+
+    def _drain_elastic(self, fence: bool, deadline: float) -> bool:
+        timeout = deadline - time.monotonic()
+        if timeout <= 0:
+            raise TimeoutError("GenRM drain deadline exceeded")
         if not self.elastic_server_alive():
             return True
         if fence:
