@@ -82,8 +82,6 @@ PERF_ARGS=(
     --moe-flex-dispatcher-backend deepep
     --moe-enable-ultraep
     --moe-num-redundant-experts-per-rank 2
-    # Reuse the routed BF16 output during full layer recomputation.
-    --v41-reuse-deepep-combine
     --moe-shared-expert-overlap
     --moe-permute-fusion
     --overlap-grad-reduce

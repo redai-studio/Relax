@@ -8,8 +8,8 @@ Use original document lengths, excluding padding, recompute, communication,
 replicated TP/CP work, lookups, quantization, norms and elementwise operations.
 These are model FLOPs, not a count of the hardware instructions executed.
 
-The router normally computes dX and dW. With --v41-freeze-router it only
-computes dX. The retrieval indexer and Engram lookup tables are frozen.
+The router computes dX and, unless its weights are frozen, dW.
+The retrieval indexer and Engram lookup tables are frozen.
 Engram projections need dW but no dX.
 The vision encoder and its aligner both run under no_grad.
 Consequently training is NOT uniformly three times the forward estimate.
@@ -193,17 +193,20 @@ def estimate_flops(
     delta_time: float,
     *,
     forward_only: bool = False,
-    v41_freeze_router: bool = False,
+    freeze_params_name_list: Sequence[str] | None = None,
     image_grid_thw: Sequence[Sequence[int]] | None = None,
     images_seqlens: Sequence[int] | None = None,
     **kwargs: Any,
 ) -> float:
     """Global TFLOPS/s for the text backbone and optional frozen vision
     tower."""
+    # Only the documented all-layer router mask has a known dW discount.
+    # Other masks may match additional parameters or just a subset of layers.
+    freeze_router = tuple(freeze_params_name_list or ()) == (r"\.mlp\.router\.weight$",)
     if (
         kwargs.get("lora_rank", 0)
         or kwargs.get("freeze_language_model", False)
-        or kwargs.get("freeze_params_name_list")
+        or (freeze_params_name_list and not freeze_router)
         or kwargs.get("only_train_params_name_list")
         or kwargs.get("enable_mtp_training", False)
         or kwargs.get("mtp_num_layers")
@@ -231,7 +234,7 @@ def estimate_flops(
         return float("nan")
     try:
         trainable, partial, frozen = _text_forward_flops(
-            config, batch_seqlens, int(head_tokens), freeze_router=v41_freeze_router
+            config, batch_seqlens, int(head_tokens), freeze_router=freeze_router
         )
         if image_grid_thw is not None and len(image_grid_thw) > 0:
             frozen += _vision_forward_flops(config, image_grid_thw, images_seqlens)

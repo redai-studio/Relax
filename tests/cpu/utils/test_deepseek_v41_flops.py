@@ -58,7 +58,13 @@ def test_v41_counts_concrete_gemm_shapes_and_router_gradients(forward_only, expe
     # Router [8, 4] @ [4, 3] adds 192 FLOPs each for forward, dX and (unless frozen) dW.
     cfg = config()
     assert flops(cfg, forward_only=forward_only) == pytest.approx(expected)
-    assert flops(cfg, forward_only=forward_only, v41_freeze_router=True) == pytest.approx(frozen)
+    assert flops(cfg, forward_only=forward_only, freeze_params_name_list=[r"\.mlp\.router\.weight$"]) == pytest.approx(
+        frozen
+    )
+
+
+def test_v41_does_not_estimate_partial_router_freeze():
+    assert math.isnan(flops(config(), freeze_params_name_list=[r"\.layers\.0\.mlp\.router\.weight$"]))
 
 
 def test_v41_selective_logits_only_discount_head_gemms():
@@ -134,11 +140,10 @@ def test_v41_image_batch_logs_frozen_vision_flops_and_mfu(monkeypatch, vision_co
         SimpleNamespace(
             wandb_always_use_train_step=False,
             freeze_language_model=False,
-            v41_freeze_router=freeze_router,
             freeze_vision_model=False,
             freeze_vision_projection=False,
             lora_rank=0,
-            freeze_params_name_list=None,
+            freeze_params_name_list=[r"\.mlp\.router\.weight$"] if freeze_router else None,
             only_train_params_name_list=None,
         ),
         True,

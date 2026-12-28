@@ -67,6 +67,7 @@ def _can_fuse_vision(x: torch.Tensor) -> bool:
     return (
         not torch.is_grad_enabled()
         and x.is_cuda
+        and x.device.index == torch.cuda.current_device()
         and x.dtype == torch.bfloat16
         and x.ndim == 2
         and 16 <= len(x) <= 65536
@@ -81,7 +82,12 @@ class VisionRMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(width))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if x.size(-1) == 1024 and self.weight.is_contiguous() and _can_fuse_vision(x):
+        if (
+            x.size(-1) == 1024
+            and self.weight.device == x.device
+            and self.weight.is_contiguous()
+            and _can_fuse_vision(x)
+        ):
             from .ops.kernels.vision import rms_norm
 
             return rms_norm(x, self.weight)
@@ -117,6 +123,7 @@ class VisionAttention(nn.Module):
             and len(x) > 512
             and qkv.shape == (len(x), 3072)
             and cos.shape == sin.shape == (len(x), 1, 32)
+            and cos.device == sin.device == qkv.device
             and cos.dtype == sin.dtype == torch.float32
             and cos.is_contiguous()
             and sin.is_contiguous()

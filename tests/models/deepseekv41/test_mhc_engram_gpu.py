@@ -229,6 +229,38 @@ def test_mhc_checkpoint_projection_replays_each_microbatch_with_exact_gradients(
         )
 
 
+def test_mhc_sm90_backward_kernels_across_sm_counts() -> None:
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("These mHC kernels target SM90")
+
+    from relax.models.deepseekv41.ops.kernels import mhc
+
+    # Exercise the specialized kernels even when production dispatch selects cuBLAS.
+    # Integer inputs keep all GEMM partial sums <= 5120 * 4 < 2**24, so different
+    # split-K and reduction orders must still agree exactly in FP32.
+    rows, width = 4096, 20480
+    x = torch.randint(-2, 3, (rows, width), device="cuda", dtype=torch.bfloat16)
+    grad = torch.randint(-2, 3, (rows, 24), device="cuda", dtype=torch.float32)
+    partial = grad.new_empty((7, 24, width))
+    dw = grad.new_empty((24, width))
+    mhc._projection_dw_kernel[(width // 128, 7)](x, grad, partial, rows)
+    mhc._projection_dw_reduce[(dw.numel() // 512,)](partial, dw)
+    _close(dw, grad.t() @ x.float(), "mhc/projection_dw", atol=0, rtol=0)
+
+    # dX and the mixing matrix gradient are independent per row.
+    x, grad = x[:128], grad[:128]
+    weight = torch.randint_like(dw, -2, 3)
+    l2 = x.float().norm(dim=-1, keepdim=True)
+    dx = torch.empty_like(x)
+    mhc._projection_dx_kernel[(width // 64, 2)](x, l2, torch.ones_like(l2), grad, weight, dx, enable_fp_fusion=False)
+    _close(dx, (grad @ weight + x.float() / l2).bfloat16(), "mhc/projection_dx", atol=0, rtol=0)
+
+    dy, residual = x.view(128, 4, 5120).chunk(2)
+    product = grad.new_empty((64, 4, 4))
+    mhc._mix_matrix_grad_kernel[(128,)](dy, residual, product, num_warps=1, enable_fp_fusion=False)
+    _close(product, torch.bmm(dy.float(), residual.float().transpose(1, 2)), "mhc/mix_matrix", atol=0, rtol=0)
+
+
 def test_engram_gate_preserves_chunked_weight_gradients() -> None:
     from relax.models.deepseekv41.engram import _engram_gate, engram_gate
 

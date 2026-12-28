@@ -72,7 +72,6 @@ class StageCarry:
         self.streams = streams
         self.frozen: dict[int, _FrozenState] = {}
         self.mhc_projections: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-        self.combined: dict[int, torch.Tensor] = {}
         self.tail_topk: dict[int, torch.Tensor] = {}
 
     def remember_topk(self, layer_id: int, topk: torch.Tensor) -> None:

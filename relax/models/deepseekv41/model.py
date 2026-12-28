@@ -17,7 +17,6 @@ from megatron.core.models.gpt.experimental_attention_variant_module_specs import
 )
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.transformer.hyper_connection import BroadcastTensorFused, HyperConnectionModule
-from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_block import TransformerBlock, TransformerBlockSubmodules
 from megatron.core.transformer.transformer_layer import HyperConnectionTransformerLayer
@@ -157,56 +156,6 @@ class V41HyperConnection(HyperConnectionModule):
         return output.view(s, b, self.n * self.hidden_size).to(original_residual.dtype)
 
 
-class _ReplayCombine(torch.autograd.Function):
-    """Use the original routed output but differentiate the current expert
-    computation."""
-
-    @staticmethod
-    def forward(ctx: Any, output, saved, group, handle):
-        ctx.group, ctx.handle = group, handle
-        ctx.async_finish = ctx.allocate_on_comm_stream = True
-        return saved
-
-    @staticmethod
-    def backward(ctx: Any, grad):
-        from megatron.core.transformer.moe.fused_a2a import FusedCombine
-
-        return FusedCombine.backward(ctx, grad)[0], None, None, None
-
-
-class V41MoELayer(MoELayer):
-    """Skip only the redundant DeepEP combine during single-layer THD
-    recomputation."""
-
-    def __init__(self, *args: Any, runtime: V41Runtime, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        from megatron.core.transformer.moe.token_dispatcher import _DeepepManager
-
-        if type(self.token_dispatcher._comm_manager) is not _DeepepManager:
-            raise ValueError("V4.1 combine replay requires the original DeepEP dispatcher.")
-        self.v41_runtime = runtime
-
-    def combine(self, output: torch.Tensor) -> torch.Tensor:
-        stage = self.v41_runtime.stage
-        # A checkpoint wrapper can keep eager activations without a no-grad pass.
-        if stage is None or (torch.is_grad_enabled() and id(self) not in stage.combined):
-            return super().combine(output)
-        if not torch.is_grad_enabled():
-            result = super().combine(output)
-            stage.combined[id(self)] = result.detach().clone()
-            return result
-
-        # Match MoEFlexTokenDispatcher.token_combine and _DeepepManager.combine.
-        # Dispatch is recomputed, so backward must consume its fresh handle.
-        dispatcher = self.token_dispatcher
-        if dispatcher.shared_experts is not None:
-            dispatcher.shared_experts.wait_current_stream()
-        manager = dispatcher._comm_manager
-        result = _ReplayCombine.apply(output, stage.combined.pop(id(self)), manager.group, manager.handle)
-        manager.handle = manager.dispatched_indices = manager.dispatched_probs = None
-        return result
-
-
 def _finish_ultraep(finish_ref: WeakMethod, slot: int, output: torch.Tensor) -> torch.Tensor:
     """Avoid a second replica sync between single-layer replay and its
     backward."""
@@ -251,7 +200,6 @@ class V41TransformerLayer(HyperConnectionTransformerLayer):
             and config.recompute_num_layers == 1
             and getattr(config, "v41_qkv_format", None) == "thd"
         ):
-            # Scope the optimization to this layer, independently of combine replay.
             balance.finish = partial(_finish_ultraep, WeakMethod(balance.finish))
         layer_id = self.layer_number - 1
         self.v41_engram = None
@@ -375,11 +323,6 @@ def get_v41_spec(
             mlp = layer_spec.submodules.mlp
             submodules = replace(mlp.keywords["submodules"], router=V41VisionRouter)
             layer_spec.submodules.mlp = partial(mlp, submodules=submodules)
-        if getattr(config, "v41_reuse_deepep_combine", False):
-            mlp = layer_spec.submodules.mlp
-            if not isinstance(mlp, partial) or mlp.func is not MoELayer:
-                raise ValueError("V4.1 combine replay requires a Megatron MoE layer.")
-            layer_spec.submodules.mlp = partial(V41MoELayer, *mlp.args, runtime=runtime, **mlp.keywords)
         layer_spec.module = V41TransformerLayer
         layer_spec.params = {**layer_spec.params, "runtime": runtime}
         layer_spec.submodules.self_attention = ModuleSpec(
@@ -392,18 +335,6 @@ def get_v41_spec(
         )
         layer_spec.submodules.mlp_hyper_connection = ModuleSpec(module=V41HyperConnection, params={"runtime": runtime})
     return block_spec
-
-
-def _freeze_routers(model: GPTModel) -> None:
-    """Freeze routing weights while preserving gradients through routing
-    inputs."""
-    for layer in model.decoder.layers:
-        router = getattr(layer.mlp, "router", None)
-        if router is not None:
-            for name in ("weight", "expert_bias"):
-                value = getattr(router, name, None)
-                if isinstance(value, torch.Tensor):
-                    value.requires_grad_(False)
 
 
 class DeepSeekV41GPTModel(GPTModel):
@@ -455,8 +386,6 @@ class DeepSeekV41GPTModel(GPTModel):
             self.v41_frozen_vision = FrozenVisionInput(
                 config.v41_hf_checkpoint, config.v41_hf_config["vision_config"], config.hidden_size
             )
-        if getattr(config, "v41_freeze_router", False):
-            _freeze_routers(self)
 
     def _get_transformer_block_class(self) -> type[TransformerBlock]:
         return V41TransformerBlock

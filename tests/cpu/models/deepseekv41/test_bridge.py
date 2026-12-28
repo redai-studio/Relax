@@ -280,24 +280,37 @@ def test_quantized_export_restores_source_geometry_and_round_trips(
 def test_provider_router_freeze_preserves_input_gradients(
     checkpoint_config: dict[str, Any], monkeypatch: pytest.MonkeyPatch, freeze_router: bool
 ) -> None:
+    from relax.backends.megatron.model_provider import freeze_model_params
     from relax.models.deepseekv41 import model
 
     config = DeepSeekV41Config(**checkpoint_config)
     provider = AutoBridge.from_hf_config(config).to_megatron_provider(load_weights=False)
-    provider.configure_runtime(Namespace(mtp_num_layers=None, v41_freeze_router=freeze_router))
+    provider.configure_runtime(Namespace(mtp_num_layers=None))
 
-    # Substitute only the distributed decoder construction. The real V4.1 constructor applies the policy.
+    # Preserve Megatron parameter names for the generic freeze policy.
     router = torch.nn.Linear(2, 1, bias=False)
     torch.nn.init.ones_(router.weight)
 
     def init_decoder(self: torch.nn.Module, **kwargs: Any) -> None:
         torch.nn.Module.__init__(self)
-        self.decoder = SimpleNamespace(layers=[SimpleNamespace(mlp=SimpleNamespace(router=router))])
+        self.decoder = torch.nn.Module()
+        layer = torch.nn.Module()
+        layer.mlp = torch.nn.Module()
+        layer.mlp.router = router
+        self.decoder.layers = torch.nn.ModuleList([layer])
 
     monkeypatch.setattr(model, "get_v41_spec", lambda *args, **kwargs: None)
     monkeypatch.setattr(model.GPTModel, "__init__", init_decoder)
-    model.DeepSeekV41GPTModel(
+    gpt = model.DeepSeekV41GPTModel(
         provider, vocab_size=128, max_sequence_length=8, pre_process=False, pg_collection=SimpleNamespace()
+    )
+    freeze_model_params(
+        gpt,
+        Namespace(
+            task_type="causal_lm",
+            only_train_params_name_list=None,
+            freeze_params_name_list=[r"\.mlp\.router\.weight$"] if freeze_router else None,
+        ),
     )
 
     x = torch.tensor([[2.0, 3.0]], requires_grad=True)

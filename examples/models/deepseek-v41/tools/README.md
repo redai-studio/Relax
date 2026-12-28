@@ -37,6 +37,8 @@ convert=(python "$TOOLS/convert_to_bf16.py" --model-dir "$SOURCE_1017" --save-di
 
 OpenR1 GRPO 默认采用 Low Thinking、2,048 个提示词 token、6,144 个回答 token 和 CP2。[判分函数](../rewards/openr1mm.py) 只比较 `</think>` 后唯一一对非空 `<answer>...</answer>` 中的答案。默认每 50 步保存一次训练状态到 `${SAVE_DIR}/${EXP_NAME}/checkpoints/`，保留最近两份。
 
+新实验默认训练 MoE Router 权重。续训曾冻结 Router 的 SFT 或 GRPO checkpoint 时，在启动命令末尾追加 `--freeze-params-name-list '\.mlp\.router\.weight$'`，保持可训练参数和优化器状态与原实验一致。1017 和 1214 均适用。
+
 两个脚本都使用固定的实验目录。保持 `SAVE_DIR` 和 `EXP_NAME` 不变即可从已有的训练 checkpoint 续训。开始新实验时，请更换其中一个值。每次启动会为 ClearML 任务名和日志文件名加上时间戳，日志保存在 `${SAVE_DIR}/${EXP_NAME}/logs/submit-<时间戳>.log`。
 
 默认提交后会跟随日志，直到任务结束。若需提交后立即返回，设置 `RAY_NO_WAIT=1`。此时日志文件只记录提交过程。恢复阻塞模式时请取消设置或将其置空，`0` 也是非空值。

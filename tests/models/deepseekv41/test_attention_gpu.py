@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -45,6 +46,22 @@ def _dense_sparse_oracle(q: Tensor, kv: Tensor, indices: Tensor, sink: Tensor) -
     logits = torch.cat((logits, sink.view(1, 1, heads, 1).expand(batch, seq, -1, -1)), dim=-1)
     weights = logits.softmax(-1)[..., :-1]
     return torch.einsum("bshk,bskd->bshd", weights, keys)
+
+
+@pytest.mark.skipif(cuda_capability != (9, 0), reason="Vision RMSNorm fusion requires SM90")
+def test_vision_rms_norm_matches_eager() -> None:
+    from relax.models.deepseekv41.ops.kernels import vision
+    from relax.models.deepseekv41.vision import VisionRMSNorm
+
+    torch.manual_seed(311)
+    norm = VisionRMSNorm(1024).cuda().bfloat16()
+    x = torch.randn(37, 1024, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad(), patch.object(vision, "rms_norm", wraps=vision.rms_norm) as fused:
+        norm.weight.normal_()
+        actual = norm(x)
+        fused.assert_called_once()
+    # Enabling gradients selects the eager implementation on the same inputs.
+    torch.testing.assert_close(actual, norm(x), atol=0, rtol=0.008)
 
 
 @pytest.mark.skipif(cuda_capability[0] < 8, reason="Requires CUDA BF16")
@@ -132,6 +149,22 @@ def test_rope_tail_matches_complex_formula(dtype: torch.dtype, inverse: bool) ->
     tolerance = 3e-7 if dtype == torch.float32 else 0.004
     _compare(output, expected, f"rope/seed277/{dtype}/{inverse}/output", tolerance)
     _compare(x.grad, reference.grad, f"rope/seed277/{dtype}/{inverse}/grad", tolerance)
+
+
+@pytest.mark.skipif(cuda_capability[0] < 8, reason="Requires CUDA BF16")
+def test_grouped_output_projection_strided_gradient() -> None:
+    from relax.models.deepseekv41.ops.position import precompute_freqs_cis
+    from relax.models.deepseekv41.thd.attention import _GroupedOutputProjection
+
+    torch.manual_seed(281)
+    x = torch.randn(1, 37, 2, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.randn(2, 32, 512, device="cuda", dtype=x.dtype, requires_grad=True)
+    freqs = precompute_freqs_cis(64, 37, 0, 10000.0, 1.0, 32.0, 1.0, x.device)
+    output = _GroupedOutputProjection.apply(x, weight, freqs)
+    grad = torch.randn(*output.shape, 2, device=x.device, dtype=x.dtype)[..., 0]
+    expected = torch.autograd.grad(output, (x, weight), grad.contiguous(), retain_graph=True)
+    actual = torch.autograd.grad(output, (x, weight), grad)
+    torch.testing.assert_close(actual, expected)
 
 
 @pytest.mark.parametrize("heads", [8, 32])

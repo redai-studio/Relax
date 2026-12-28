@@ -37,6 +37,8 @@ Run the appropriate command from the repository root on the head node with `MODE
 
 OpenR1 GRPO uses low reasoning effort, a 2,048-token prompt limit, a 6,144-token response limit and CP2. The [reward function](../rewards/openr1mm.py) scores only the single nonempty `<answer>...</answer>` block after `</think>`. By default, it saves a training checkpoint every 50 steps in `${SAVE_DIR}/${EXP_NAME}/checkpoints/` and keeps the two most recent checkpoints.
 
+New runs train the MoE router weights by default. To resume an SFT or GRPO checkpoint trained with frozen routers, append `--freeze-params-name-list '\.mlp\.router\.weight$'` to the launch command so the trainable parameters match the saved optimizer state. This applies to both 1017 and 1214.
+
 Both scripts reuse the experiment directory. Keep `SAVE_DIR` and `EXP_NAME` unchanged to resume from an existing training checkpoint. Change either value to start a new experiment. Each launch adds a timestamp to the ClearML task name and writes logs to `${SAVE_DIR}/${EXP_NAME}/logs/submit-<timestamp>.log`.
 
 By default, both scripts follow the logs until the job finishes. Set `RAY_NO_WAIT=1` to return immediately after submission. In this mode, the log file contains only the submission output. Unset the variable or leave it empty to restore blocking mode. Any nonempty value, including `0`, enables nonblocking submission.

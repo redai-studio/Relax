@@ -56,7 +56,7 @@ class V41VisionRouter(TopKRouter):
             and not torch.is_autocast_enabled()
             and not Envs.RELAX_QWEN38_ROUTER_SORTED_REPLAY
         ):
-            logits = torch.mm(input.view(-1, input.size(-1)).float(), self.weight.float().t())
+            logits = torch.mm(input.reshape(-1, input.size(-1)).float(), self.weight.float().t())
             return logits.view(*input.shape[:-1], self.weight.size(0))
         return super().gating(input)
 
