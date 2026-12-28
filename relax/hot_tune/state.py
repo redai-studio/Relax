@@ -67,10 +67,11 @@ class JobUpdateState:
                 raise ValueError("Online updates require a fresh job directory")
             publish_json(self.path, {"active_revision": 0, "active_update": None, "closed": False})
 
-    def begin_switch(self, state: dict) -> None:
-        """Called under the admission lock after validating a topology
-        request."""
-        publish_json(self.path, dict(state, switching=True))
+    def begin_switch(self, state: dict) -> dict:
+        """Publish and return the state owned by the switching executor under the admission lock."""
+        switching = dict(state, switching=True)
+        publish_json(self.path, switching)
+        return switching
 
     def commit(
         self,

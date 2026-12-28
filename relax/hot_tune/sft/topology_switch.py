@@ -164,7 +164,7 @@ class SFTTopologySwitch:
                 self._write(dict(receipt, phase="refused", error="A profile is in flight"))
                 return args
             self._write(dict(receipt, phase="switching"))
-            self.job_state.begin_switch(state)
+            state = self.job_state.begin_switch(state)
 
         started = time.monotonic()
         submitted_ns = request["submitted_ns"]
@@ -191,10 +191,10 @@ class SFTTopologySwitch:
             raise
         except Exception as exc:
             recovery_at = time.monotonic()
-            recovered = resolve_sft_topology(args, receipt["previous_layout"], self.world_size)
-            recovered._sft_join_revision = revision + 1
-            recovered._sft_executor_generation = uuid.uuid4().hex
             try:
+                recovered = resolve_sft_topology(args, receipt["previous_layout"], self.world_size)
+                recovered._sft_join_revision = revision + 1
+                recovered._sft_executor_generation = uuid.uuid4().hex
                 receipt["recovery_ranks"] = start_group(recovered, {})
             except Exception as recovery_error:
                 self._failed(state, receipt, recovery_error)

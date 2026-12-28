@@ -122,8 +122,41 @@ def test_topology_update_commits_revision_only_after_start_or_recovery(tmp_path:
         assert control.status(rollback["id"])["phase"] == "rolled_back"
 
 
-@pytest.mark.parametrize("rebuild", [True, False])
-def test_training_abort_after_interrupted_receipt_publication(tmp_path, monkeypatch, rebuild):
+@pytest.mark.parametrize("failure", ["drain", "stop", "cleanup", "recovery"])
+def test_topology_failure_before_commit_closes_switch(tmp_path, failure):
+    from relax.distributed.ray.actor_group import TrainGroupCleanupError
+
+    control = SFTControl(tmp_path, mode="benchmark")
+    switch = SFTTopologySwitch(tmp_path, world_size=8, timeout=3)
+    switch.job_state.initialize()
+    args = Namespace(tensor_model_parallel_size=2, data_parallel_size=4, global_batch_size=32, micro_batch_size=1)
+    plan = control.plan(dict(target=TOPOLOGY_TARGET, candidate={"tp": 4}, expected_revision=0), None)
+    switch.plan(args, 1, plan["id"])
+    update = control.apply(dict(plan_id=plan["id"], expected_revision=0), None)
+
+    def fail_at(stage):
+        if stage == failure:
+            raise RuntimeError(stage)
+
+    def start(config, _timings):
+        if config.tensor_model_parallel_size == 4:
+            if failure == "cleanup":
+                raise TrainGroupCleanupError("cleanup")
+            raise RuntimeError("candidate startup")
+        fail_at("recovery")
+
+    with pytest.raises(RuntimeError, match=failure):
+        switch.before_step(args, 2, lambda: fail_at("drain"), lambda: fail_at("stop"), start)
+    receipt = control.status(update["id"])
+    assert receipt["phase"] == "failed" and receipt["error"] == failure
+    state = switch.job_state.read()
+    assert state["closed"] and not state["switching"]
+    assert state["active_revision"] == receipt["active_revision"] == 0
+    assert state["active_update"] is None
+
+
+@pytest.mark.parametrize("operation", ["rebuild", "awaiting_execution", "ready"])
+def test_training_abort_after_interrupted_receipt_publication(tmp_path, monkeypatch, operation):
     import torch.distributed as dist
 
     from relax.hot_tune.megatron.session import SFTUpdateSession
@@ -146,7 +179,7 @@ def test_training_abort_after_interrupted_receipt_publication(tmp_path, monkeypa
         return replace(path, destination)
 
     monkeypatch.setattr(Path, "replace", interrupt)
-    if rebuild:
+    if operation == "rebuild":
         with pytest.raises(OSError, match="publication interrupted") as exc:
             switch.before_step(args, 2, lambda: None, lambda: None, lambda *_: [])
         switch.abort_step(exc.value)
@@ -155,7 +188,7 @@ def test_training_abort_after_interrupted_receipt_publication(tmp_path, monkeypa
         try:
             session = SFTUpdateSession(tmp_path, dist.group.WORLD, {}, 1, join_revision=0)
             with pytest.raises(RuntimeError, match="publication interrupted"):
-                session.commit_revision(dict(update), "awaiting_execution")
+                session.commit_revision(dict(update), operation)
             session.close()
         finally:
             dist.destroy_process_group()
