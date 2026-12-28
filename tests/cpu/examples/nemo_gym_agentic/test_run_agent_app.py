@@ -7,13 +7,16 @@ import os
 import signal
 import subprocess
 import threading
-from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 SCRIPT = Path(__file__).resolve().parents[4] / "examples" / "nemo_gym_agentic" / "scripts" / "run_agent_app.sh"

@@ -6,10 +6,10 @@ identity."""
 import numpy as np
 import pytest
 import torch
+import transfer_queue.controller as module
 
 
 def _controller(status):
-    module = pytest.importorskip("transfer_queue.controller")
     kind = module.TransferQueueController.__ray_metadata__.modified_class
     controller = object.__new__(kind)
     controller.controller_id = "isolated-readiness-test"

@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
@@ -20,6 +19,7 @@ from relax.utils.timer import Timer
 
 if TYPE_CHECKING:
     from argparse import Namespace
+    from collections.abc import Callable
     from threading import Event
 
     from relax.utils.data.processor_pool import ProcessorPool

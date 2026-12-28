@@ -234,8 +234,8 @@ def _config(ratios: list[int], cp_size: int, tp_size: int = 1, sequence_parallel
 def test_packed_attention_matches_independent_samples_and_gradients(tmp_path: Path) -> None:
     """Compare packed attention with independent BSHD samples, also under
     torchrun."""
-    rank = int(os.environ.get("LOCAL_RANK", 0))
-    world = int(os.environ.get("WORLD_SIZE", 1))
+    rank = int(os.environ.get("LOCAL_RANK", "0"))
+    world = int(os.environ.get("WORLD_SIZE", "1"))
     init_method = (tmp_path / "rendezvous").as_uri() if world == 1 else "env://"
     _check_packed_attention(rank, world, init_method, (37, 158), 256)
 

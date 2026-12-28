@@ -2,7 +2,7 @@
 
 """Shared HTTP request and response models for elastic inference services."""
 
-from typing import List, Optional
+from typing import Optional
 
 from pydantic import BaseModel, Field
 
@@ -26,8 +26,8 @@ class CancelAllScaleOutRequestsRequest(BaseModel):
 class CancelAllScaleOutRequestsResponse(BaseModel):
     """Response model for cancel all scale-out requests."""
 
-    succeeded: List[str] = Field(..., description="List of cancelled request IDs")
-    skipped: List[dict] = Field(  # pyright: ignore[reportMissingTypeArgument]
+    succeeded: list[str] = Field(..., description="List of cancelled request IDs")
+    skipped: list[dict] = Field(  # pyright: ignore[reportMissingTypeArgument]
         ..., description="List of requests that couldn't be cancelled, with reasons"
     )
     total_count: int = Field(..., description="Total requests matching filters")
@@ -44,7 +44,7 @@ class ScaleInAPIRequest(BaseModel):
         ge=0,
         description="Target number of remaining replicas after scale-in. If > 0, takes priority over engine_urls.",
     )
-    engine_urls: List[str] = Field(
+    engine_urls: list[str] = Field(
         default_factory=list,
         description="Engine URLs to remove (e.g., ['http://localhost:30000', 'http://localhost:30001'])",
     )
