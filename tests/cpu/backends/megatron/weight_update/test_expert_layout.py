@@ -85,9 +85,10 @@ def test_direct_shards_preserve_expert_and_gate_up_order(tp, ep, dp, ranks, back
 @pytest.mark.parametrize("backend", ["triton", "deep_gemm", "flashinfer_cutlass"])
 def test_direct_matches_installed_sglang_fused_moe_loader(monkeypatch, tp, ep, dp, ranks, backend):
     """Use the receiver's real per-expert loaders as the independent oracle."""
-    layer_module = pytest.importorskip("sglang.srt.layers.moe.fused_moe_triton.layer", exc_type=ImportError)
-    unquant = pytest.importorskip("sglang.srt.layers.quantization.unquant", exc_type=ImportError)
-    moe = pytest.importorskip("sglang.srt.layers.moe.utils", exc_type=ImportError)
+    from sglang.srt.layers.moe import utils as moe
+    from sglang.srt.layers.moe.fused_moe_triton import layer as layer_module
+    from sglang.srt.layers.quantization import unquant
+
     monkeypatch.setattr(unquant, "get_moe_runner_backend", lambda: moe.MoeRunnerBackend(backend))
     quant_method = unquant.UnquantizedFusedMoEMethod(use_deep_gemm=backend == "deep_gemm")
     e, h, i = 4, 6, 8
