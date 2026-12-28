@@ -4,8 +4,10 @@
 
 import asyncio
 import json
+import os
 import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -155,9 +157,7 @@ def test_actor_probe_default_memory_floor_is_512mib():
         patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": "0,1"}, clear=False),
     ):
         # ensure no lingering override from the environment
-        import os as _os
-
-        _os.environ.pop("RELAX_SCALE_WEIGHT_SYNC_PRECHECK_MIN_FREE_BYTES", None)
+        os.environ.pop("RELAX_SCALE_WEIGHT_SYNC_PRECHECK_MIN_FREE_BYTES", None)
         result = engine.run_scale_weight_sync_precheck("10.0.0.1", "18000,18001", 0, "mem-floor", 2, 10)
 
     assert result["success"] is True
@@ -193,9 +193,7 @@ def test_actor_probe_reaps_and_cleans_up_on_unexpected_exception():
             raise RuntimeError("injected collection failure")
         return real_open(path, *args, **kwargs)
 
-    import tempfile as _tempfile
-
-    real_tmpdir = _tempfile.TemporaryDirectory
+    real_tmpdir = tempfile.TemporaryDirectory
 
     def _spy_tmpdir(*args, **kwargs):
         directory = real_tmpdir(*args, **kwargs)

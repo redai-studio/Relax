@@ -9,7 +9,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import PreTrainedTokenizerFast
 
+from relax.utils import s3_model_loader
+from relax.utils.data.processing_utils import load_tokenizer
+from relax.utils.model_source import ModelSource
 from tests.cpu.core.controller_test_utils import load_controller_with_stubbed_dependencies
 
 
@@ -498,14 +504,6 @@ async def _async_noop():
 
 @pytest.mark.parametrize("use_agentic_rollout", [False, True])
 def test_controller_startup_preserves_tokenizer_caches(monkeypatch, tmp_path, use_agentic_rollout):
-    from tokenizers import Tokenizer
-    from tokenizers.models import WordLevel
-    from transformers import PreTrainedTokenizerFast
-
-    from relax.utils import s3_model_loader
-    from relax.utils.data.processing_utils import load_tokenizer
-    from relax.utils.model_source import ModelSource
-
     # Keep real cache publication, cleanup and tokenizer loading. Only the S3
     # transport and Ray scheduling/service boundaries are replaced.
     source = tmp_path / "source"

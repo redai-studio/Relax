@@ -11,7 +11,9 @@ import tempfile
 import time
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, TextIO
+from uuid import uuid4
 
+import numpy as np
 import pytest
 import ray
 import torch
@@ -21,8 +23,16 @@ from ray._raylet import PlacementGroupID
 from ray.util.placement_group import PlacementGroup
 from tensordict import TensorDict
 from transfer_queue import GRPOGroupNSampler
+from transfer_queue.storage.managers.simple_storage_manager import AsyncSimpleStorageManager
 
+from relax.components.sft import _prepare_sft_tq_payload
+from relax.distributed.replay_manager.config import ReplayConfig
+from relax.distributed.replay_manager.mm_embedding import MMPublisher, read_mm_embedding, release_media_entries
+from relax.distributed.replay_manager.storage import TQReplayStorage
+from relax.engine.sft.dataset.streaming import ProcessedSample
+from relax.utils.async_utils import run
 from relax.utils.tq.correctness import diff_digests, leaf_digests, payload_rows
+from relax.utils.utils import dict_to_tensordict
 
 
 if TYPE_CHECKING:
@@ -241,10 +251,6 @@ def test_dense_round_trip_is_byte_exact(tq_factory, fields: list[str], columns: 
 
 
 def test_compact_sft_transport_restores_original_text_rows(tq_factory) -> None:
-    from relax.components.sft import _prepare_sft_tq_payload
-    from relax.engine.sft.dataset.streaming import ProcessedSample
-    from relax.utils.async_utils import run
-
     rows = [
         ProcessedSample(
             tokens=torch.arange(length) + index * 100,
@@ -406,8 +412,6 @@ def test_advantages_advances_after_actor_retires_final_batch(tq_factory, streami
 
 
 def test_multimodal_non_tensor_full_link_is_byte_exact(tq_factory, record_property) -> None:
-    from relax.utils.utils import dict_to_tensordict
-
     samples = 4
     source = _multimodal_payload(samples)
     expected_mm = [leaf_digests(row) for row in source["multimodal_train_inputs"]]
@@ -434,15 +438,6 @@ def test_replay_parallel_transport_roundtrip_and_private_partition_cleanup(tq_fa
     split across storage units, or generic TQ repacking on the receive path.
     Reuse this module's bounded CPU Ray cluster instead of adding a new one.
     """
-    from uuid import uuid4
-
-    import numpy as np
-    from transfer_queue.storage.managers.simple_storage_manager import AsyncSimpleStorageManager
-
-    from relax.distributed.replay_manager.config import ReplayConfig
-    from relax.distributed.replay_manager.mm_embedding import MMPublisher, read_mm_embedding, release_media_entries
-    from relax.distributed.replay_manager.storage import TQReplayStorage
-
     client = tq_factory(storage_units=2)
     connection = ray.get(ray.get_actor(_TQ_ACTOR, namespace=_TQ_NS).get_config.remote())
     store = TQReplayStorage(ReplayConfig(delivery="reference", run_id=uuid4().hex, chunk_rows=2))
