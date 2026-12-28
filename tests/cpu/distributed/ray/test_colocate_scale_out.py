@@ -15,7 +15,7 @@ from conftest import (
     make_mock_engine,
     make_rollout_server,
 )
-from ray.exceptions import RaySystemError
+from ray.exceptions import ActorDiedError, RaySystemError
 
 from relax.distributed.ray.rollout_scale_types import ScaleInRequest, ScaleInStatus, ScaleOutRequest, ScaleOutStatus
 
@@ -192,12 +192,20 @@ async def test_claimed_candidate_cannot_rollback_before_old_group_is_removed(poo
 
 
 @pytest.mark.asyncio
-async def test_unclaimed_timeout_cannot_join_later_full(pool):
+@pytest.mark.parametrize("failure", ["timeout", "actor_died"])
+async def test_unclaimed_candidate_failure_does_not_block_baseline_full(pool, monkeypatch, failure):
+    from relax.distributed.ray import rollout
+
     manager, server, baseline = pool
     request = ScaleOutRequest("scale", ScaleOutStatus.CREATING, num_replicas=1)
-    _, engine, waiting = await start_candidate(manager, request, 4)
-    manager._colocate.candidates[4].deadline = time.monotonic() - 1
+    group, engine, waiting = await start_candidate(manager, request, 4)
+    if failure == "timeout":
+        manager._colocate.candidates[4].deadline = time.monotonic() - 1
+    else:
+        group.pg = (object(), [0, 1], [4, 5])
+        monkeypatch.setattr(rollout.ray, "get", Mock(side_effect=ActorDiedError()))
     snapshot, _ = manager.acquire_colocate_full(object())
+    assert snapshot is not None
     assert snapshot["group_name"] is None
     assert [entry[0] for entry in snapshot["receivers"]] == baseline.engines
     assert not (await waiting).success
@@ -1043,7 +1051,7 @@ async def test_scale_in_waits_for_actor_admission_within_request_budget(pool, mo
     server.engine_groups.append(dynamic)
     dynamic.engines[0].shutdown.options.return_value.remote.return_value = AwaitableValue(None)
     manager._colocate.remote_group = ("old-group", (dynamic.engines[0]._actor_id.hex(),))
-    manager._colocate.source = Mock()
+    source = manager._colocate.source = Mock()
     manager._training_weight_updating = True
     request = ScaleInRequest("scale-in", ScaleInStatus.PENDING, num_replicas=1, timeout_secs=600)
     now = 0.0
@@ -1071,7 +1079,7 @@ async def test_scale_in_waits_for_actor_admission_within_request_budget(pool, mo
         assert snapshot["group_name"] is None
     assert now < 601
     if train_duration > 600:
-        assert manager._colocate.retiring == "old-group"
+        assert manager.acquire_colocate_full(source) == (None, "old-group")
         assert "Timed out disconnecting" in request.error_message
 
 

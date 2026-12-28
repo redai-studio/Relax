@@ -5605,7 +5605,8 @@ class RolloutManager(ReloadableMixin):
                     handled.add((id(group), node0_idx))
                     evicted_engine_infos.append((server_name, group, node0_idx))
             except Exception as e:
-                # A failed probe alone does not establish actor death.
+                if isinstance(e, ray.exceptions.ActorDiedError) and self._colocate.reject_evicted_candidate(group):
+                    continue
                 complete = False
                 logger.debug("[Eviction] Graceful probe failed: %s", e)
 

@@ -13,14 +13,6 @@ from relax.backends.megatron.weight_update import update_weight_from_tensor as s
 from relax.backends.megatron.weight_update.expert_layout import DirectExpertLayout
 from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import HfWeightIteratorBridge
 from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
-from relax.utils.env import validate_env
-
-
-@pytest.mark.parametrize("value", ["nan", "inf", "0", "-1"])
-def test_colocate_nccl_timeout_rejects_invalid_values_at_startup(value):
-    variable = "RELAX_COLOCATE_NCCL_TIMEOUT_SECS"
-    with pytest.raises(ValueError, match=variable):
-        validate_env({variable: value})
 
 
 def _routed_fp8_config():

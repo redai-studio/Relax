@@ -488,7 +488,6 @@ class ColocateScaleOut:
         else:
             return
         # SGLang rejects flush_cache while requests are running or queued.
-        # After Router removal, a successful flush lets an idle replica exit immediately.
         budget = min(self.eviction_budget(group, remaining) for group, _ in engine_infos)
         if budget <= 0:
             return
@@ -648,7 +647,8 @@ class ColocateScaleOut:
                 return
             name, source = current[0], self.source
             self.retiring = name
-        # Admission and the sender's retirement thread can also provide this ACK.
+        # A worker inside train() services the same generation at update admission
+        # or on the retirement thread before the queued RPC can run.
         ref = source.disconnect_colocate_weight_group.remote(name)
         deadline = time.monotonic() + timeout
         while True:
@@ -690,7 +690,7 @@ class ColocateScaleOut:
             if candidate is None or candidate.group is not group or candidate.result is not None:
                 return False
             candidate.failure = ScaleOutFailure(
-                ScaleOutFailureCategory.ENGINE_INIT_FAILED, "replica received an eviction notice"
+                ScaleOutFailureCategory.ENGINE_INIT_FAILED, "replica evicted or stopped before publication"
             )
             return True
 

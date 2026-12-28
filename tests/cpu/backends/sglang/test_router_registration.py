@@ -879,9 +879,11 @@ def test_colocate_registration_confirms_or_reconciles_queued_worker(monkeypatch,
         assert delete.call_args.args[0].endswith("/workers/elastic-worker")
     elif registration == "unconfirmed":
         assert not engine.unregister_from_router(wait_for_removal=True, timeout=1, allow_already_absent=True)
-        assert engine._router_registration_pending
-        get.assert_called()
         delete.assert_not_called()
+        get.side_effect = [_Response(200, {"workers": [worker]}), _Response(200, {"workers": []})]
+        assert engine.unregister_from_router(wait_for_removal=True, allow_already_absent=True)
+        delete.assert_called_once()
+        assert delete.call_args.args[0].endswith("/workers/elastic-worker")
     else:
         assert engine.unregister_from_router(wait_for_removal=True, allow_already_absent=True)
         engine.shutdown()
