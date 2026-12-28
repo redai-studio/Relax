@@ -29,7 +29,7 @@ def test_backward_launch_override_preserves_forward(monkeypatch, bf16_products, 
 
     monkeypatch.setattr(grouped, "_forward", Kernel("forward"))
     monkeypatch.setattr(grouped, "_backward", Kernel("backward"))
-    for key, value in (("BLOCK_K", "32"), ("WARPS", "4"), ("STAGES", "3")):
+    for key, value in (("BLOCK_K", "32"), ("STAGES", "3")):
         key = "RELAX_QWEN38_QSA_GROUPED_BACKWARD_" + key
         if override:
             monkeypatch.setenv(key, value)
@@ -38,9 +38,9 @@ def test_backward_launch_override_preserves_forward(monkeypatch, bf16_products, 
     q = torch.zeros(7, 12, 256, dtype=torch.bfloat16)
     kv = torch.zeros(7, 1, 256, dtype=torch.bfloat16)
     indices = torch.full((7, 2052), -1, dtype=torch.int32)
-    ctx = SimpleNamespace(needs_input_grad=(True, True, True, False, False, False, False, False))
+    ctx = SimpleNamespace(needs_input_grad=(True, True, True, False, False, False, False))
     ctx.save_for_backward = lambda *values: setattr(ctx, "saved_tensors", values)
-    out = grouped._Grouped.forward(ctx, q, kv, kv, indices, 0.0625, bf16_products, 64, None)
+    out = grouped._Grouped.forward(ctx, q, kv, kv, indices, 0.0625, bf16_products, 64)
     grads = grouped._Grouped.backward(ctx, torch.ones_like(out))
     forward, backward = calls
     assert forward[0] == "forward" and backward[0] == "backward"

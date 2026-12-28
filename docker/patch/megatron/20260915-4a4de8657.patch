@@ -6809,8 +6809,8 @@ index 000000000..282b065bc
 +        output_format: str = "bits",
 +    ) -> QSASelection:
 +        from relax.utils.env import Envs
-+        import os
-+        if Envs.RELAX_QWEN38_QSA_CPU_LAYOUT or Envs.RELAX_QWEN38_QSA_RECOMPUTE_REPLAY or Envs.RELAX_QWEN38_QSA_FUSED_SELECTOR or Envs.RELAX_QWEN38_QSA_COMMUNITY_BACKEND == "mixed" or os.environ.get("RELAX_QWEN38_QSA_TP_SELECTOR", "0") == "1":
++        if (Envs.RELAX_QWEN38_QSA_CPU_LAYOUT or Envs.RELAX_QWEN38_QSA_RECOMPUTE_REPLAY or Envs.RELAX_QWEN38_QSA_FUSED_SELECTOR
++                or Envs.RELAX_QWEN38_QSA_COMMUNITY_BACKEND == "mixed" or Envs.RELAX_QWEN38_QSA_TP_SELECTOR):
 +            from relax.models.qwen3_8.qsa_dispatch import indexer_forward
 +
 +            return indexer_forward(self, hidden_states, rotary_pos_emb, packed_seq_params, output_format)
@@ -8396,7 +8396,7 @@ diff --git a/megatron/core/transformer/hyper_connection.py b/megatron/core/trans
 index 9b23915..eca4c33 100644
 --- a/megatron/core/transformer/hyper_connection.py
 +++ b/megatron/core/transformer/hyper_connection.py
-@@ -904,6 +904,266 @@ class HyperConnectionModule(MegatronModule):
+@@ -904,6 +904,264 @@ class HyperConnectionModule(MegatronModule):
          return output
  
  
@@ -8568,12 +8568,10 @@ index 9b23915..eca4c33 100644
 +    def _inject(
 +        residual: Tensor, inject: Tensor, x: Tensor, bias: Optional[Tensor], n: int
 +    ) -> Tensor:
-+        from relax.utils.env import Envs
-+        if Envs.RELAX_QWEN38_HC_FUSED_COMBINE:
-+            from relax.models.qwen3_8.ops.hc_fused_combine import supported
-+            if supported(residual, inject, x, bias, n):
-+                from relax.models.qwen3_8.ops.hc_combine import combine
-+                return combine(residual, x, inject, n)
++        from relax.models.qwen3_8.ops.hc_fused_combine import supported
++        if supported(residual, inject, x, bias, n):
++            from relax.models.qwen3_8.ops.hc_combine import combine
++            return combine(residual, x, inject, n)
 +        s, b, nC = residual.shape
 +        out = x.float()
 +        if bias is not None:

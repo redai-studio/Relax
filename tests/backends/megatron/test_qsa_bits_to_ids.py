@@ -45,7 +45,6 @@ def test_preserved_bits_checkpoint_replays_each_microbatch(checkpoint_modules, m
         "TP_SELECTOR": "0",
         "MIXED_PRESERVE_BITS_SELECTOR": "1",
         "MIXED_FLASH_MAX_LEN": "0",
-        "MIXED_FLEX_MAX_LEN": "0",
     }.items():
         monkeypatch.setenv("RELAX_QWEN38_QSA_" + name, value)
     monkeypatch.setitem(

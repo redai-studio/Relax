@@ -226,8 +226,6 @@ def test_grouped_backward_dispatches_to_csr_when_enabled(monkeypatch: pytest.Mon
     monkeypatch.setattr(csr_bwd, "csr_grouped_backward", fake_csr_backward)
     monkeypatch.setattr(grouped, "_backward", forbidden_atomic_backward)
     monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CSR_BACKWARD", "1")
-    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CSR_SPLIT_THRESHOLD", "512")
-    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CSR_NUM_SPLITS", "4")
 
     q = torch.zeros(4, 16, 256, dtype=torch.bfloat16)
     kv = torch.zeros(32, 2, 256, dtype=torch.bfloat16)
@@ -236,16 +234,13 @@ def test_grouped_backward_dispatches_to_csr_when_enabled(monkeypatch: pytest.Mon
     lse = torch.full((4, 16), float("-inf"), dtype=torch.float32)
     ctx = SimpleNamespace(
         saved_tensors=(q, kv, kv, indices, out, lse),
-        gradient_group=None,
         params={"SCALE": 0.0625, "BF16_PRODUCTS": True, "BK": 64},
         backward_launch={"num_warps": 4, "num_stages": 2},
-        needs_input_grad=(True, True, True, False, False, False, False, False),
+        needs_input_grad=(True, True, True, False, False, False, False),
     )
 
     dq, dk, dv = grouped._Grouped.backward(ctx, torch.ones_like(q))[:3]
     assert len(seen) == 1
-    assert seen[0]["split_threshold"] == 512
-    assert seen[0]["num_splits"] == 4
     assert seen[0]["bf16_products"] is True
     assert (dq.shape, dk.shape, dv.shape) == (q.shape, kv.shape, kv.shape)
     assert (dq.dtype, dk.dtype, dv.dtype) == (torch.bfloat16, torch.bfloat16, torch.bfloat16)

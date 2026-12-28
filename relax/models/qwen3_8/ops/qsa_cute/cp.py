@@ -254,7 +254,7 @@ def core_forward(self: Any, query: Tensor, key: Tensor, value: Tensor, selection
         with profile_range("attention/grouped_cp"):
             # The differentiable KV gather already sums and scatters gradients.
             if Envs.RELAX_QWEN38_QSA_GROUPED_CP_BF16:
-                output = grouped_bf16(q[0], k, v, indices[0], self.softmax_scale, block_k=64, gradient_group=None)
+                output = grouped_bf16(q[0], k, v, indices[0], self.softmax_scale)
             else:
                 output = grouped_tf32(q[0], k, v, indices[0], self.softmax_scale)
     else:

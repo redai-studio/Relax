@@ -100,8 +100,8 @@ diff --git a/fla/modules/conv/triton/conv_policy.py b/fla/modules/conv/triton/co
 +import os
 +
 +
-+def _bool_env(name):
-+    value = os.environ.get(name, "0").strip().lower()
++def _bool_env(name, default):
++    value = os.environ.get(name, "").strip().lower() or default
 +    if value in {"1", "t", "true", "y", "yes", "on"}:
 +        return True
 +    if value in {"0", "f", "false", "n", "no", "off"}:
@@ -120,7 +120,7 @@ diff --git a/fla/modules/conv/triton/conv_policy.py b/fla/modules/conv/triton/co
 +
 +CONV_NB_MODE = _select_mode()
 +# Preserve the Qwen3.8 original-entry cache policy, frozen with the mode.
-+_CACHE_REUSE = _bool_env("RELAX_QWEN38_FLA_CONV_CACHE_REUSE") if CONV_NB_MODE == "original" else False
++_CACHE_REUSE = _bool_env("RELAX_QWEN38_FLA_CONV_CACHE_REUSE", "1") if CONV_NB_MODE == "original" else False
 +
 +
 +def conv_nb_kwargs(batch, length):

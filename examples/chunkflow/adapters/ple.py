@@ -5,13 +5,13 @@
 from __future__ import annotations
 
 import inspect
-import os
 from contextvars import ContextVar
 from functools import wraps
 from typing import TYPE_CHECKING, Any
 
 from examples.chunkflow.adapters import prefix
 from examples.chunkflow.runtime import UNIT_ATTR, ChunkflowRuntime
+from relax.utils.env import Envs
 
 
 if TYPE_CHECKING:
@@ -28,7 +28,7 @@ def validate(module: Any) -> None:
         "megatron.core.transformer.per_layer_embedding.PerLayerEmbedding"
     ):
         raise NotImplementedError("ChunkFlow PLE requires the exact native PerLayerEmbedding class")
-    if os.environ.get("RELAX_QWEN38_PLE_STREAMED", "0") not in ("", "0"):
+    if Envs.RELAX_QWEN38_PLE_STREAMED:
         raise NotImplementedError("ChunkFlow PLE requires RELAX_QWEN38_PLE_STREAMED=0 with CP=1")
     if "forward" in module.__dict__ or "prepare" in module.__dict__:
         raise NotImplementedError("Patched PLE methods require a separate adapter")

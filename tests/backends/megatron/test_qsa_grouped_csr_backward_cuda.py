@@ -4,6 +4,8 @@ backward."""
 
 from __future__ import annotations
 
+from functools import partial
+
 import pytest
 import torch
 
@@ -103,8 +105,10 @@ def _assert_matches_atomic(
     k2 = k.detach().clone().requires_grad_()
     v2 = v.detach().clone().requires_grad_()
     monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CSR_BACKWARD", "1")
-    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CSR_SPLIT_THRESHOLD", str(split_threshold))
-    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CSR_NUM_SPLITS", "4")
+    # Exercise split tiles with a small input while running the real CSR kernels.
+    monkeypatch.setattr(
+        csr_bwd, "csr_grouped_backward", partial(csr_bwd.csr_grouped_backward, split_threshold=split_threshold)
+    )
     out_csr = fn(q2, k2, v2, indices, scale)
     out_csr.backward(grad_out)
 

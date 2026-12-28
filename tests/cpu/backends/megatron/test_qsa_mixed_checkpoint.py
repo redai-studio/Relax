@@ -144,9 +144,8 @@ def test_mixed_producer_returns_replace_safe_selection(checkpoint_modules, monke
     monkeypatch.setitem(
         sys.modules, "relax.models.qwen3_8.qsa_dispatch", SimpleNamespace(selector_forward=lambda *args: original)
     )
-    monkeypatch.setitem(
-        sys.modules, "relax.utils.env", SimpleNamespace(Envs=SimpleNamespace(RELAX_QWEN38_QSA_FUSED_ATTENTION=False))
-    )
+    monkeypatch.setenv("RELAX_QWEN38_QSA_FUSED_ATTENTION", "0")
+    monkeypatch.setenv("RELAX_QWEN38_QSA_MIXED_PRESERVE_BITS_SELECTOR", "0")
     owner = SimpleNamespace(
         config=SimpleNamespace(context_parallel_size=1, qsa_indexer_loss_coeff=0), parameters=lambda: []
     )
