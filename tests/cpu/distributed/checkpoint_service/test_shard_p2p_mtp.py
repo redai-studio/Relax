@@ -263,3 +263,66 @@ def test_multilayer_draft_audit_and_per_engine_zero_draft(monkeypatch: pytest.Mo
     assert ft._shard_p2p_audit_zero_draft() == [True, False]
     ft._engine_layouts = []
     assert ft._shard_p2p_audit_zero_draft() is False
+
+
+def test_async_mtp_same_checkpoint_eagle_syncs_and_audits_draft(monkeypatch) -> None:
+    """Explicit EAGLE with `--enable-mtp-training` and matching checkpoint/revision
+    must pass `selector="all"` on DCS fallback, set `zero_draft=True` in audit,
+    and update draft parameters while keeping separate frozen drafts untouched."""
+    from unittest.mock import Mock
+
+    from relax.backends.sglang.sglang_engine import _should_sync_speculative_draft
+    from relax.distributed.checkpoint_service.backends import device_direct as dd
+
+    same_cfg = {"model_path": "/policy", "speculative_algorithm": "EAGLE", "speculative_draft_model_path": "/policy/"}
+    sep_cfg = {"model_path": "/policy", "speculative_algorithm": "EAGLE", "speculative_draft_model_path": "/other"}
+    assert _should_sync_speculative_draft(NS(enable_mtp_training=True), same_cfg) is True
+    assert _should_sync_speculative_draft(NS(enable_mtp_training=False), same_cfg) is False
+    assert _should_sync_speculative_draft(NS(enable_mtp_training=True), sep_cfg) is False
+
+    be = object.__new__(dd.DeviceDirectBackend)
+    be.args = NS(enable_mtp_training=True)
+    be._group_name, be._model_update_groups, be.weight_version = "pp0", object(), 1
+    be.lock = NS(acquire=NS(remote=lambda: True), release=NS(remote=lambda: None))
+    be.rollout_topology = {
+        "0": {"metadata": {"sync_nextn_draft": _should_sync_speculative_draft(be.args, same_cfg)}},
+        "1": {"metadata": {"sync_nextn_draft": _should_sync_speculative_draft(be.args, sep_cfg)}},
+    }
+
+    trained_mtp = torch.full((2, 2), 5.0)
+    models = {
+        0: (torch.nn.Linear(2, 2, bias=False), torch.nn.Linear(2, 2, bias=False)),
+        1: (torch.nn.Linear(2, 2, bias=False), torch.nn.Linear(2, 2, bias=False)),
+    }
+    with torch.no_grad():
+        models[0][1].weight.fill_(1.0)
+        models[1][1].weight.fill_(9.0)
+    for tgt_m, draft_m in models.values():
+        tgt_m._relax_shard_p2p_draft_models = (draft_m,)
+
+    payloads: dict[int, dict] = {}
+
+    def _make_eng(rank: int):
+        def _req(endpoint: str, payload: dict, **_k):
+            assert endpoint == "/update_weights_from_distributed"
+            payloads[rank] = payload
+            if payload.get("selector") == "all":
+                with torch.no_grad():
+                    models[rank][1].weight.copy_(trained_mtp)
+            return {"success": True}
+
+        return NS(make_request=NS(remote=_req))
+
+    be.rollout_engines = {0: _make_eng(0), 1: _make_eng(1)}
+    monkeypatch.setattr(dd.ray, "get", lambda v: v)
+    monkeypatch.setattr(dd.dist, "broadcast", Mock())
+
+    zero_draft = be._shard_p2p_audit_zero_draft()
+    assert zero_draft == [True, False]
+    for r, zd in enumerate(zero_draft):
+        ldr._handle_zero_params(models[r][0], 0, zero_draft=zd)
+    assert torch.count_nonzero(models[0][1].weight) == 0 and models[1][1].weight[0, 0] == 9.0
+
+    be._update_bucket_weights_from_distributed([("mtp.layers.0.fc.weight", trained_mtp)])
+    assert payloads[0].get("selector") == "all" and "selector" not in payloads[1]
+    assert torch.equal(models[0][1].weight, trained_mtp) and models[1][1].weight[0, 0] == 9.0

@@ -1320,26 +1320,40 @@ def test_expert_sync_layout_uses_sglang_config(monkeypatch, expert_sync_engine_m
 
 
 @pytest.mark.parametrize(
-    ("algorithm", "draft_model_path", "draft_revision", "external_draft", "selector"),
+    ("enable_mtp_training", "algorithm", "draft_model_path", "draft_revision", "external_draft", "selector"),
     [
-        ("NEXTN", None, None, None, "all"),
-        ("NEXTN", "/policy", None, None, "all"),
-        ("NEXTN", "/policy", "other-revision", None, None),
-        ("NEXTN", "/separate-draft", None, None, None),
-        ("NEXTN", None, None, "/policy", "all"),
-        ("NEXTN", None, None, "/separate-draft", None),
-        ("EAGLE", None, None, None, None),
-        (None, None, None, None, None),
+        (False, "NEXTN", None, None, None, "all"),
+        (False, "NEXTN", "/policy", None, None, "all"),
+        (False, "NEXTN", "/policy", "other-revision", None, None),
+        (False, "NEXTN", "/separate-draft", None, None, None),
+        (False, "NEXTN", None, None, "/policy", "all"),
+        (False, "NEXTN", None, None, "/separate-draft", None),
+        (False, "EAGLE", None, None, None, None),
+        (True, "EAGLE", None, None, None, "all"),
+        (True, "EAGLE", "/policy/", None, None, "all"),
+        (True, "EAGLE", None, "other-revision", None, None),
+        (True, "EAGLE", "/policy", "other-revision", None, None),
+        (True, "EAGLE", "/separate-draft", None, None, None),
+        (True, "EAGLE", None, None, "/policy", "all"),
+        (True, "EAGLE", None, None, "/separate-draft", None),
+        (False, None, None, None, None, None),
     ],
 )
 def test_distributed_update_selects_same_checkpoint_nextn_runners(
-    monkeypatch, sglang_engine_module, algorithm, draft_model_path, draft_revision, external_draft, selector
+    monkeypatch,
+    sglang_engine_module,
+    enable_mtp_training,
+    algorithm,
+    draft_model_path,
+    draft_revision,
+    external_draft,
+    selector,
 ):
     module = sglang_engine_module
     args = SimpleNamespace(
         custom_megatron_init_path=None,
         use_rollout_indexer_replay=False,
-        enable_mtp_training=False,
+        enable_mtp_training=enable_mtp_training,
         rollout_external=external_draft is not None,
         sglang_router_ip=None,
         sglang_router_port=None,

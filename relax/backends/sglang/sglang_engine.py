@@ -1013,9 +1013,7 @@ class SGLangEngine(RayActor):
                 init_external_kwargs = {"external_engine_need_check_fields": external_engine_need_check_fields}
             self._init_external(server_args_dict, **init_external_kwargs)
         else:
-            self._sync_nextn_draft = server_args_dict.get(
-                "speculative_algorithm"
-            ) == "NEXTN" and _uses_target_checkpoint_for_draft(server_args_dict)
+            self._sync_nextn_draft = _should_sync_speculative_draft(self.args, server_args_dict)
             self._init_normal(server_args_dict, reference_publication=reference_publication)
 
         # Register to DCS coordinator only if not skipped (e.g., for scaled-out engines)
@@ -1081,13 +1079,7 @@ class SGLangEngine(RayActor):
         actual_server_args = self._get_engine_info("get_server_info")
         _sanity_check_server_args(actual_server_args, expect_server_args)
         # SGLang may report NEXTN as EAGLE after resolving the server args.
-        self._sync_nextn_draft = (
-            expect_server_args.get("speculative_algorithm") == "NEXTN"
-            and actual_server_args.get("speculative_algorithm") in ("NEXTN", "EAGLE")
-            and "model_path" in actual_server_args
-            and "speculative_draft_model_path" in actual_server_args
-            and _uses_target_checkpoint_for_draft(actual_server_args)
-        )
+        self._sync_nextn_draft = _should_sync_speculative_draft(self.args, expect_server_args, actual_server_args)
 
         if not self._skip_router_registration:
             self.register_to_router()
@@ -2748,10 +2740,39 @@ class GenRMEngine(SGLangEngine):
 
 
 def _uses_target_checkpoint_for_draft(server_args: dict) -> bool:
+    model_path = server_args.get("model_path")
+    if not isinstance(model_path, str) or not model_path:
+        return False
     draft_path = server_args.get("speculative_draft_model_path")
     draft_revision = server_args.get("speculative_draft_model_revision") or "main"
     target_revision = server_args.get("revision") or "main"
-    return draft_path is None or (draft_path == server_args["model_path"] and draft_revision == target_revision)
+    if draft_path is None:
+        return not server_args.get("speculative_draft_model_revision") or draft_revision == target_revision
+    if not isinstance(draft_path, str) or not draft_path:
+        return False
+    norm_model = model_path.rstrip("/") if "://" in model_path else os.path.normpath(model_path)
+    norm_draft = draft_path.rstrip("/") if "://" in draft_path else os.path.normpath(draft_path)
+    return norm_draft == norm_model and draft_revision == target_revision
+
+
+def _should_sync_speculative_draft(
+    args: Any,
+    expect_server_args: dict,
+    actual_server_args: dict | None = None,
+) -> bool:
+    """Return True when distributed weight updates should pass `selector="all"`
+    so same-checkpoint NEXTN or MTP-trained EAGLE draft weights stay in sync."""
+    allowed = ("NEXTN", "EAGLE") if getattr(args, "enable_mtp_training", False) else ("NEXTN",)
+    if expect_server_args.get("speculative_algorithm") not in allowed:
+        return False
+    if actual_server_args is None:
+        return _uses_target_checkpoint_for_draft(expect_server_args)
+    return (
+        actual_server_args.get("speculative_algorithm") in ("NEXTN", "EAGLE")
+        and "model_path" in actual_server_args
+        and "speculative_draft_model_path" in actual_server_args
+        and _uses_target_checkpoint_for_draft(actual_server_args)
+    )
 
 
 def _enable_draft_weights_cpu_backup(args, sglang_overrides: dict | None = None) -> bool:
