@@ -85,6 +85,26 @@ def test_reasoning_mask_preserves_legacy_resume_but_rejects_policy_changes(tmp_p
         restore_data_state(args, dataset(), 1, 13)
 
 
+def test_sft_resume_distinguishes_only_tighter_skip_limits(tmp_path):
+    args, original = config(tmp_path), dataset()
+    args.loss_type = "sft"
+    args.train_backend = "fsdp_turbo"
+    args.max_tokens_per_gpu = 12
+    args.context_parallel_size = 2
+    args.sft_oversize_strategy = "skip"
+    samples, _ = original.get_batch(4)
+    save_data_state(args, original, 1, 13, samples)
+    args.rollout_max_context_len = 24
+    restore_data_state(args, dataset(), 1, 13)
+    args.rollout_max_context_len = 16
+    with pytest.raises(ValueError, match="configuration"):
+        restore_data_state(args, dataset(), 1, 13)
+    save_data_state(args, original, 1, 13, samples)
+    args.rollout_max_context_len = 15
+    with pytest.raises(ValueError, match="configuration"):
+        restore_data_state(args, dataset(), 1, 13)
+
+
 @pytest.mark.parametrize("key,value", [("position", 14), ("epoch", -1), ("next_step", 9), ("version", 0)])
 def test_corrupt_cursor_is_not_silently_replayed(tmp_path, key, value):
     args, original = config(tmp_path), dataset()
