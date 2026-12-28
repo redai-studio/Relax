@@ -4,13 +4,15 @@
 from __future__ import annotations
 
 import inspect
+import json
 import math
 import os
-import re
+import subprocess
 from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -18,6 +20,9 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 from torch.utils._python_dispatch import TorchDispatchMode
+
+from relax.utils.env import Envs, known_env_names, validate_env
+from relax.utils.utils import post_process_env
 
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -41,31 +46,119 @@ def _require_npu_megatron_patch():
     return packed_mod.PackedSeqParams, gdn, mcp
 
 
-def test_runtime_env_npu_forwards_gdn_cp_flags():
-    script = (REPO_ROOT / "scripts/entrypoint/runtime-env-npu.sh").read_text()
-    match = re.search(r"_RELAX_910C_COMMON_ENV=\((.*?)\)", script, re.DOTALL)
-    assert match is not None
-    allowlist = set(match.group(1).split())
-    assert "RELAX_GDN_A2A_ALIGN_BYTES" in allowlist
-    assert "RELAX_GDN_LOCAL_GATE" in allowlist
+def test_env_registers_and_propagates_gdn_cp_flags(monkeypatch):
+    monkeypatch.delenv("RELAX_GDN_A2A_ALIGN_BYTES", raising=False)
+    monkeypatch.delenv("RELAX_GDN_LOCAL_GATE", raising=False)
+    assert {"RELAX_GDN_A2A_ALIGN_BYTES", "RELAX_GDN_LOCAL_GATE"} <= known_env_names()
+    assert Envs.RELAX_GDN_A2A_ALIGN_BYTES == 512
+    assert Envs.RELAX_GDN_LOCAL_GATE is True
 
+    monkeypatch.setenv("RELAX_STRICT_ENV", "1")
+    monkeypatch.setenv("RELAX_GDN_A2A_ALIGN_BYTES", "0")
+    monkeypatch.setenv("RELAX_GDN_LOCAL_GATE", "0")
+    validate_env()
+    assert Envs.RELAX_GDN_A2A_ALIGN_BYTES == 0
+    assert Envs.RELAX_GDN_LOCAL_GATE is False
 
-def test_megatron_npu_patch_contains_gdn_cp_comm_hunks():
-    patch_text = (REPO_ROOT / "docker/npu_patch/megatron.patch").read_text()
-    assert "diff --git a/megatron/core/ssm/gated_delta_net.py b/megatron/core/ssm/gated_delta_net.py" in patch_text
-    assert (
-        "diff --git a/megatron/core/ssm/mamba_context_parallel.py b/megatron/core/ssm/mamba_context_parallel.py"
-        in patch_text
+    monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
+    args = SimpleNamespace(
+        fully_async=False,
+        use_dynamic_batch_size=False,
+        rollout_batch_size=1,
+        n_samples_per_prompt=1,
+        partial_rollout=False,
+        use_dynamic_global_batch_size=False,
+        over_sampling_batch_size=1,
     )
-    assert "RELAX_GDN_LOCAL_GATE" in patch_text
-    assert "RELAX_GDN_A2A_ALIGN_BYTES" in patch_text
-    assert "_PermuteAlongDim" in patch_text
-    assert "_PermuteLastDim" not in patch_text
+    runtime_env = post_process_env(args, {"env_vars": {}})["env_vars"]
+    assert runtime_env["RELAX_GDN_A2A_ALIGN_BYTES"] == "0"
+    assert runtime_env["RELAX_GDN_LOCAL_GATE"] == "0"
+
+    monkeypatch.setenv("RELAX_GDN_A2A_ALIGN_BYTES", "not-an-int")
+    with pytest.raises(ValueError, match="RELAX_GDN_A2A_ALIGN_BYTES"):
+        validate_env()
+
+    monkeypatch.setenv("RELAX_GDN_A2A_ALIGN_BYTES", "512")
+    monkeypatch.setenv("RELAX_GDN_LOCAL_GATE", "maybe")
+    with pytest.raises(ValueError, match="RELAX_GDN_LOCAL_GATE"):
+        validate_env()
+
+
+def test_runtime_env_npu_forwards_gdn_cp_flags():
+    script = REPO_ROOT / "scripts/entrypoint/runtime-env-npu.sh"
+    build_res = subprocess.run(
+        [
+            "bash",
+            "-c",
+            (
+                f'source "{script}"; '
+                'export RELAX_GDN_A2A_ALIGN_BYTES="0" RELAX_GDN_LOCAL_GATE="0"; '
+                "build_910c_runtime_env <<< '{\"env_vars\":{}}'"
+            ),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    built = json.loads(build_res.stdout)["env_vars"]
+    assert built["RELAX_GDN_A2A_ALIGN_BYTES"] == "0"
+    assert built["RELAX_GDN_LOCAL_GATE"] == "0"
+    propagated = set(built["RELAX_PROPAGATE_ENV_VARS"].split(","))
+    assert {"RELAX_GDN_A2A_ALIGN_BYTES", "RELAX_GDN_LOCAL_GATE"} <= propagated
+
+    merge_res = subprocess.run(
+        [
+            "bash",
+            "-c",
+            (
+                f'source "{script}"; '
+                'export RELAX_GDN_A2A_ALIGN_BYTES="256" RELAX_GDN_LOCAL_GATE="0"; '
+                "merge_910c_recipe_runtime_env 0"
+            ),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    merged = json.loads(merge_res.stdout)["env_vars"]
+    assert merged["RELAX_GDN_A2A_ALIGN_BYTES"] == "256"
+    assert merged["RELAX_GDN_LOCAL_GATE"] == "0"
+    merged_propagated = set(merged["RELAX_PROPAGATE_ENV_VARS"].split(","))
+    assert {"RELAX_GDN_A2A_ALIGN_BYTES", "RELAX_GDN_LOCAL_GATE"} <= merged_propagated
 
 
 def test_dcp_gdn_forward_tolerates_missing_linear_cp_mode():
-    model_src = (REPO_ROOT / "relax/backends/megatron/model.py").read_text()
-    assert 'if cp_size == 1 or getattr(self.config, "linear_cp_mode", None) != "all_gather":' in model_src
+    pytest.importorskip("megatron.core.ssm.gated_delta_net")
+    from relax.backends.megatron import model as gdn_model
+
+    calls = []
+
+    def spy_orig(self, hidden_states, attention_mask, inference_context=None, packed_seq_params=None, *args, **kwargs):
+        calls.append((hidden_states, attention_mask, inference_context, packed_seq_params, args, kwargs))
+        return ("orig", hidden_states)
+
+    fake_gdn_cls = type("FakeGatedDeltaNet", (), {"forward": spy_orig})
+    with patch("megatron.core.ssm.gated_delta_net.GatedDeltaNet", fake_gdn_cls):
+        gdn_model._patch_gdn_for_dynamic_cp(None)
+
+    class _FakeGroup:
+        def size(self):
+            return 4
+
+        def rank(self):
+            return 1
+
+    module = SimpleNamespace(
+        pg_collection=SimpleNamespace(cp=_FakeGroup()),
+        cp_size=4,
+        config=SimpleNamespace(),
+    )
+    packed = SimpleNamespace(cp_group=_FakeGroup(), local_cp_size=4, qkv_format="thd")
+    out = fake_gdn_cls.forward(module, "hs", "mask", None, packed, extra=1)
+    assert out == ("orig", "hs")
+    assert calls == [("hs", "mask", None, packed, (), {"extra": 1})]
 
 
 @contextmanager
@@ -456,9 +549,61 @@ def _compare_gdn_runs(actual, expected, group, exact):
         torch.testing.assert_close(actual_grad.float(), expected_grad.float(), rtol=rtol, atol=atol)
 
 
-def _padded_width(row_bytes, width):
-    alignment = 512 // math.gcd(row_bytes, 512)
-    return (width + alignment - 1) // alignment * alignment
+def _padded_width_elems(row_bytes, width_elems):
+    align_elems = 512 // math.gcd(row_bytes, 512)
+    return (width_elems + align_elems - 1) // align_elems * align_elems
+
+
+def test_cu_seqlens_cache_bypasses_inference_tensors():
+    _, gdn, _ = _require_npu_megatron_patch()
+    packed = SimpleNamespace()
+    with torch.inference_mode():
+        cu_q = torch.tensor([0, 4, 8], dtype=torch.int32)
+        cu_kv = torch.tensor([0, 4, 8], dtype=torch.int32)
+        assert gdn._packed_cu_seqlens_equal(packed, cu_q, cu_kv) is True
+        assert not hasattr(packed, "_gdn_cu_seqlens_equal_cache")
+        cu_kv[1] = 6
+        assert gdn._packed_cu_seqlens_equal(packed, cu_q, cu_kv) is False
+
+        cu_perm = torch.tensor([0, 4, 12], dtype=torch.int32)
+        idx_a, _ = gdn._get_thd_cp_a2a_perm(packed, cu_perm, cp_size=2, t_global=12)
+        assert not hasattr(packed, "_gdn_thd_cp_a2a_perm_cache")
+        cu_perm[1] = 8
+        idx_b, _ = gdn._get_thd_cp_a2a_perm(packed, cu_perm, cp_size=2, t_global=12)
+        assert not torch.equal(idx_a, idx_b)
+
+
+def _affine_free_out_norm_worker(rank, store):
+    from megatron.core.ssm import gated_delta_net as gdn
+
+    torch.set_num_threads(1)
+    gdn.causal_conv1d = _reference_causal_conv1d
+    gdn.l2norm = lambda x, *args, **kwargs: F.normalize(x.float(), p=2, dim=-1, eps=1e-6).to(x.dtype)
+    dist.init_process_group("gloo", init_method=store, rank=rank, world_size=2, timeout=timedelta(seconds=120))
+    try:
+        group = dist.group.WORLD
+        module = _build_gdn(gdn, group, torch.bfloat16)
+        module.out_norm = nn.RMSNorm(module.value_head_dim, eps=1e-6, elementwise_affine=False)
+        assert hasattr(module.out_norm, "weight") and module.out_norm.weight is None
+        hidden = torch.randn(20, 1, 16, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(7 + rank))
+        with _environment(RELAX_GDN_LOCAL_GATE=1, RELAX_GDN_A2A_ALIGN_BYTES=512), _a2a_spy() as records:
+            output, _ = module(hidden, attention_mask=None, packed_seq_params=None)
+        assert output.shape == hidden.shape
+        row_bytes = hidden.shape[0] * 2
+        expected_full_elems = _padded_width_elems(row_bytes, 4120 // 2)
+        assert records[0]["width"] == expected_full_elems
+    finally:
+        dist.destroy_process_group()
+
+
+def test_gdn_affine_free_out_norm_falls_back_from_local_gate(tmp_path):
+    _require_npu_megatron_patch()
+    torch.multiprocessing.spawn(
+        _affine_free_out_norm_worker,
+        args=((tmp_path / "gloo_affine_free").as_uri(),),
+        nprocs=2,
+        join=True,
+    )
 
 
 def _local_gate_worker(rank, store, cp_size, packed):
@@ -498,13 +643,13 @@ def _local_gate_worker(rank, store, cp_size, packed):
                 assert len(records) == 4
                 assert all(record["contiguous"] for record in records)
                 assert all(record["bytes_per_peer"] % 512 == 0 for record in records)
-            full_width = 4120 // cp_size
-            local_width = 2584 // cp_size
+            full_width_elems = 4120 // cp_size
+            local_width_elems = 2584 // cp_size
             row_bytes = hidden.shape[0] * 2
-            expected_full = _padded_width(row_bytes, full_width)
-            expected_local = _padded_width(row_bytes, local_width)
-            assert baseline[3][0]["width"] == baseline[3][-1]["width"] == expected_full
-            assert local[3][0]["width"] == local[3][-1]["width"] == expected_local
+            expected_full_elems = _padded_width_elems(row_bytes, full_width_elems)
+            expected_local_elems = _padded_width_elems(row_bytes, local_width_elems)
+            assert baseline[3][0]["width"] == baseline[3][-1]["width"] == expected_full_elems
+            assert local[3][0]["width"] == local[3][-1]["width"] == expected_local_elems
             reduction = 1 - local[3][0]["bytes_per_peer"] / baseline[3][0]["bytes_per_peer"]
             assert 0.30 < reduction < 0.40
             assert baseline_unpadded[3][0]["bytes_per_peer"] % 512 != 0
