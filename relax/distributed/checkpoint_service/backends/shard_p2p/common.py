@@ -22,7 +22,7 @@ def ipc_namespace_id() -> str:
 
 
 def validate_worker_identity(endpoint: dict) -> None:
-    """Require an actual CUDA worker incarnation, not its Ray parent."""
+    """Require an actual accelerator worker incarnation, not its Ray parent."""
     required = {"boot_id", "hostname", "pid", "gpu_uuid", "device_index", "generation"}
     allowed = required | {"ipc_ns"}
     if (
@@ -38,25 +38,39 @@ def validate_worker_identity(endpoint: dict) -> None:
         or type(endpoint["device_index"]) is not int
         or endpoint["device_index"] < 0
     ):
-        raise ValueError("Invalid CUDA worker identity")
+        raise ValueError("Invalid accelerator worker identity")
     try:
         UUID(endpoint["boot_id"])
     except ValueError as error:
-        raise ValueError("CUDA worker requires a physical host boot identity") from error
+        raise ValueError("Accelerator worker requires a physical host boot identity") from error
+
+
+def _device_module_for_type(device_type: str):
+    if device_type == "cuda":
+        return torch.cuda
+    if device_type == "npu":
+        mod = getattr(torch, "npu", None)
+        if mod is None:
+            raise RuntimeError("torch.npu is unavailable for NPU worker identity")
+        return mod
+    raise ValueError(f"Unsupported accelerator device type: {device_type!r}")
 
 
 def worker_identity(generation: str, device: torch.device) -> dict:
-    """Capture cold identity in the process owning the CUDA allocation.
+    """Capture cold identity in the process owning the CUDA/NPU allocation.
 
-    CUDA ordinals and container hostnames are not physical placement evidence.
+    Device ordinals and container hostnames are not physical placement evidence.
     Linux boot identity distinguishes hosts, while UUID binds the device even
-    when CUDA_VISIBLE_DEVICES renumbers it. Do not cache this across restarts.
+    when visible-device env vars renumber it. Do not cache this across restarts.
     """
-    if device.type != "cuda" or device.index is None or device.index != torch.cuda.current_device():
-        raise ValueError("Worker identity requires its current CUDA device")
-    uuid = getattr(torch.cuda.get_device_properties(device), "uuid", None)
+    if device.type not in ("cuda", "npu") or device.index is None:
+        raise ValueError("Worker identity requires its current CUDA or NPU device")
+    dev_mod = _device_module_for_type(device.type)
+    if device.index != dev_mod.current_device():
+        raise ValueError("Worker identity requires its current CUDA or NPU device")
+    uuid = getattr(dev_mod.get_device_properties(device), "uuid", None)
     if uuid is None:
-        raise RuntimeError("CUDA device properties do not expose a device UUID")
+        raise RuntimeError(f"{device.type.upper()} device properties do not expose a device UUID")
     result = dict(
         boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
         hostname=socket.gethostname(),
@@ -91,9 +105,9 @@ def host_boot_id() -> str:
 
 
 def endpoint_identity_dict(device: torch.device, generation: str = "shard-p2p") -> dict:
-    """Return physical worker identity for CUDA workers, or deterministic host
-    identity on CPU."""
-    if device.type == "cuda":
+    """Return physical worker identity for CUDA/NPU workers, or deterministic
+    host identity on CPU."""
+    if device.type in ("cuda", "npu"):
         return worker_identity(generation, device)
     result = {
         "boot_id": host_boot_id(),
@@ -109,7 +123,19 @@ def endpoint_identity_dict(device: torch.device, generation: str = "shard-p2p") 
 
 
 IPC_DTYPES = {
-    str(dtype): dtype for dtype in (torch.bfloat16, torch.float16, torch.uint8, torch.float8_e4m3fn, torch.float32)
+    str(dtype): dtype
+    for dtype in (
+        torch.bfloat16,
+        torch.float32,
+        torch.float16,
+        torch.float8_e4m3fn,
+        torch.uint8,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.bool,
+    )
 }
 
 
@@ -144,37 +170,48 @@ def shard_p2p_admission_reason(
     rejection reason."""
     if not args.use_shard_p2p_weight_sync:
         return "disabled"
-    if args.train_backend != "megatron":
-        return f"unsupported train_backend={args.train_backend!r}"
+    backend = args.train_backend
+    if backend not in ("megatron", "fsdp_turbo"):
+        return f"unsupported train_backend={backend!r}"
     if accelerator_type is None:
         from relax.utils import device as device_utils
 
         accelerator_type = device_utils.get_accelerator_type()
     accel_val = getattr(accelerator_type, "value", str(accelerator_type))
-    if accel_val != "cuda":
-        return f"non-CUDA accelerator ({accel_val})"
-    if not (getattr(args, "colocate", False) or getattr(args, "fully_async", False) or getattr(args, "hybrid", False)):
-        return "non-colocate/non-async mode"
+    if backend == "megatron":
+        if accel_val != "cuda":
+            return f"non-CUDA accelerator ({accel_val})"
+        if not (
+            getattr(args, "colocate", False) or getattr(args, "fully_async", False) or getattr(args, "hybrid", False)
+        ):
+            return "non-colocate/non-async mode"
+        mode = getattr(args, "megatron_to_hf_mode", None)
+        if mode != "bridge":
+            return f"megatron_to_hf_mode={mode!r}"
+        if getattr(args, "use_megatron_fsdp", False):
+            return "Megatron FSDP enabled"
+    else:
+        if accel_val not in ("cuda", "npu"):
+            return f"unsupported accelerator ({accel_val}) for fsdp_turbo Shard P2P"
+        if not getattr(args, "colocate", False):
+            return "fsdp_turbo Shard P2P requires colocate mode"
     if getattr(args, "rollout_external", False):
         return "rollout_external enabled"
-    mode = getattr(args, "megatron_to_hf_mode", None)
-    if mode != "bridge":
-        return f"megatron_to_hf_mode={mode!r}"
     if lora_enabled is None:
         lora_enabled = bool((getattr(args, "lora_rank", 0) or 0) > 0)
     if lora_enabled:
         return "LoRA enabled"
     if quantization_config is None:
         quantization_config = getattr(args, "quantization_config", None)
-    if quantization_config and not shard_p2p_quantization_supported(args, quantization_config):
+    if quantization_config and (
+        backend != "megatron" or not shard_p2p_quantization_supported(args, quantization_config)
+    ):
         qmethod = (
             quantization_config.get("quant_method")
             if isinstance(quantization_config, dict)
             else type(quantization_config).__name__
         )
         return f"unsupported quantized weight sync ({qmethod!r})"
-    if getattr(args, "use_megatron_fsdp", False):
-        return "Megatron FSDP enabled"
     if getattr(args, "sglang_speculative_algorithm", None):
         return "speculative decoding enabled"
     sglang_dp = max(

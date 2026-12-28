@@ -25,11 +25,13 @@ import zlib
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import timedelta
 from functools import wraps
 from typing import Any
 
 import torch
 import torch.distributed as dist
+from torch.distributed import PrefixStore
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from relax.distributed.checkpoint_service.backends.shard_p2p.common import (
@@ -38,7 +40,9 @@ from relax.distributed.checkpoint_service.backends.shard_p2p.common import (
     endpoint_identity_dict,
 )
 from relax.distributed.checkpoint_service.backends.shard_p2p.protocol import (
+    collective_steps_digest,
     compare_weight_fingerprints,
+    decode_collective_steps_binary,
     decode_command,
     decode_dst_scatters_binary,
     deserialize_target_regions,
@@ -50,20 +54,38 @@ from relax.distributed.checkpoint_service.backends.shard_p2p.protocol import (
 )
 from relax.distributed.checkpoint_service.backends.shard_p2p.schedule import (
     DEFAULT_SLOT_BYTES,
+    RectOp,
+    ReplicaCollectiveStep,
     TransferSlot,
 )
 from relax.distributed.checkpoint_service.backends.shard_p2p.staging import (
+    _QUARANTINED_RESOURCES,
     LocalIpcSignalChannel,
     MultiplexedIpcSignalChannel,
+    ParamCap,
+    ReplicaCollectiveCommError,
     StagingPool,
+    _accel_module,
+    _invert_collective_rects,
+    _is_accel_device,
+    _tms_disable_ctx,
     make_shm_name,
+    resolve_hixl_fabric_mem,
+    resolve_scatter_backend,
+    resolve_transport_kind,
     run_receiver_slots_gpu,
+    run_replica_collective_gpu,
+    validate_collective_param_caps,
+    validate_collective_rects_against_params,
+    validate_param_caps,
+    validate_slot_rects_against_params,
 )
+from relax.utils.distributed_utils import init_process_group
 from relax.utils.logging_utils import get_logger
 
 from .native_expert_layout import expert_location_fingerprint, is_eplb_dynamic, static_expert_layout
 from .tp_shard_adapters import needs_native_refresh, target_parameter
-from .tp_shard_layout import _linear_module, _target_regions
+from .tp_shard_layout import _linear_module, _target_regions, is_npu_fractal_nz
 
 
 logger = get_logger(__name__)
@@ -92,6 +114,23 @@ __all__ = [
 
 
 @dataclass
+class _ReplicaCollective:
+    pg: Any
+    store: Any
+    group_name: str
+    digest: str
+    group_rank: int
+    world_size: int
+    bucket_bytes: int
+    bufs: tuple[torch.Tensor, torch.Tensor]
+    steps: tuple[ReplicaCollectiveStep, ...]
+    pack_rects: tuple[tuple[RectOp, ...], ...]
+    param_caps: dict[str, ParamCap] = field(default_factory=dict)
+    streams: tuple[Any, Any] | None = None
+    events: tuple[Any, ...] | None = None
+
+
+@dataclass
 class _ShardP2PReceiverState:
     pool: StagingPool
     rollout_rank: int
@@ -104,12 +143,36 @@ class _ShardP2PReceiverState:
     eplb_dynamic: bool = False
     bound_eplb_fingerprint: str = ""
     slots: tuple[TransferSlot, ...] = ()
+    slot_dst_keys: tuple[str, ...] = ()
+    slot_param_caps: dict[str, ParamCap] = field(default_factory=dict)
+    scatter_stream: Any = None
     allgather_group: Any = None
     allgather_leader_rank: int = -1
     allgather_params: tuple[str, ...] = ()
     local_channels: dict[int, LocalIpcSignalChannel] = field(default_factory=dict)
     relay_out_channels: dict[int, MultiplexedIpcSignalChannel] = field(default_factory=dict)
     relay_in_channels: dict[int, MultiplexedIpcSignalChannel] = field(default_factory=dict)
+    transport_kind: str = "nixl"
+    scatter_backend: str = "auto"
+    collective_poisoned: bool = False
+    coll: _ReplicaCollective | None = None
+
+    def close_replica_collective(self, *, poison_on_error: bool = False, raise_on_error: bool = False) -> None:
+        coll, self.coll = self.coll, None
+        if coll is None or coll.pg is None:
+            return
+        if poison_on_error:
+            self.collective_poisoned = True
+            _QUARANTINED_RESOURCES.append((coll.pg, tuple(coll.bufs)))
+            return
+        try:
+            dist.destroy_process_group(coll.pg)
+        except Exception as exc:
+            self.collective_poisoned = True
+            _QUARANTINED_RESOURCES.append((coll.pg, tuple(coll.bufs)))
+            logger.error("destroy_process_group failed on rollout_rank=%d: %s", self.rollout_rank, exc)
+            if raise_on_error:
+                raise
 
 
 _encode_target_regions_blob = encode_target_regions_blob
@@ -203,6 +266,53 @@ def _find_aliased_params(
         if len(selected) == 1 and selected[0][1] is None:
             aliased.discard(selected[0][0])
     return aliased
+
+
+def _supports_native_nz_reload(mod: torch.nn.Module, param: torch.Tensor) -> bool:
+    """Return True when SGLang's native FusedMoE loader safely hot-reloads
+    this NPU ``FRACTAL_NZ`` weight in place without corrupting its layout."""
+    method = getattr(mod, "quant_method", None)
+    if getattr(method, "supports_nz_weight_reload", False):
+        return True
+    # Relax's patched SGLang Turbo image stamps `_sglang_npu_fractal_nz` and
+    # unpacks/repacks BF16, gated, non-padded, non-presharded, moe_tp_size=1
+    # UnquantizedFusedMoEMethod experts in place during native hot-reload.
+    return (
+        bool(getattr(param, "_sglang_npu_fractal_nz", False))
+        and type(method).__name__ == "UnquantizedFusedMoEMethod"
+        and getattr(param, "dtype", None) == torch.bfloat16
+        and getattr(param, "ndim", None) == 3
+        and getattr(getattr(mod, "moe_runner_config", None), "is_gated", False) is True
+        and not getattr(mod, "use_padded_loading", False)
+        and not getattr(mod, "use_presharded_weights", False)
+        and getattr(mod, "moe_tp_size", None) == 1
+    )
+
+
+def inspect_unsafe_npu_format_params(model: torch.nn.Module) -> list[str]:
+    """Return any NPU `FusedMoE` weight parameters in non-ND / `FRACTAL_NZ`
+    format whose native loader does not support safe NZ hot-reload."""
+    params = dict(model.named_parameters(remove_duplicate=False))
+    if not any(param.device.type == "npu" for param in params.values()):
+        return []
+    unsafe: list[str] = []
+    modules = dict(model.named_modules(remove_duplicate=False))
+    layout = static_expert_layout()
+    fused_moe_cls = layout[0] if layout is not None else None
+    for mod_name, mod in modules.items():
+        if not (isinstance(mod, fused_moe_cls) if fused_moe_cls is not None else ("FusedMoE" in type(mod).__name__)):
+            continue
+        for suffix in ("w13_weight", "w2_weight"):
+            pname = f"{mod_name}.{suffix}" if mod_name else suffix
+            param = params.get(pname)
+            if (
+                param is not None
+                and param.device.type == "npu"
+                and is_npu_fractal_nz(param)
+                and not _supports_native_nz_reload(mod, param)
+            ):
+                unsafe.append(pname)
+    return sorted(unsafe)
 
 
 def _fused_moe_targets(
@@ -378,7 +488,7 @@ def _fused_moe_targets(
         param = params.get(param_name)
         if (
             param is None
-            or (require_cuda and param.device.type != "cuda")
+            or (require_cuda and not _is_accel_device(param.device))
             or param.dtype != expected_dtype
             or param.ndim != 3
             or not param.is_contiguous()
@@ -387,6 +497,7 @@ def _fused_moe_targets(
             or getattr(param, "format_ue8m0", False)
             or getattr(param, "weight_padded", False)
             or getattr(param, "_sglang_require_global_experts", False)
+            or is_npu_fractal_nz(param)
         ):
             res = (False, "", "", False, None)
             param_info_cache[key] = res
@@ -497,7 +608,7 @@ def describe_target_regions_with_rejections(
         valid_tp_pairs = _valid_tp_pairs_for_worker(tp_rank)
     params = dict(model.named_parameters(remove_duplicate=False))
     modules = dict(model.named_modules(remove_duplicate=False))
-    has_cuda = any(p.device.type == "cuda" for p in params.values())
+    has_accel = any(_is_accel_device(p.device) for p in params.values())
     aliased = _find_aliased_params(model, params, modules, candidate_specs)
 
     results: list[dict[str, Any]] = []
@@ -537,7 +648,7 @@ def describe_target_regions_with_rejections(
         if name in aliased:
             rejected.add(hf)
             continue
-        kind = _linear_module(module, param, tp_rank, valid_tp_pairs=valid_tp_pairs, require_cuda=has_cuda)
+        kind = _linear_module(module, param, tp_rank, valid_tp_pairs=valid_tp_pairs, require_cuda=has_accel)
         if kind is None:
             rejected.add(hf)
             continue
@@ -556,7 +667,7 @@ def describe_target_regions_with_rejections(
 
     # 2. BF16 / FP8 / MXFP4 FusedMoE (with EPLB redundant-slot support)
     results.extend(
-        _fused_moe_targets(model, candidate_specs, modules, params, aliased, rejected=rejected, require_cuda=has_cuda)
+        _fused_moe_targets(model, candidate_specs, modules, params, aliased, rejected=rejected, require_cuda=has_accel)
     )
 
     return results, sorted(rejected)
@@ -656,22 +767,31 @@ def _get_worker_context() -> tuple[int, int, int, Any | None]:
         return 0, 0, 0, None
 
 
-def _handle_init_endpoint(
-    model: torch.nn.Module, cmd: Mapping[str, Any], tp_rank: int, pp_rank: int, local_rank: int
-) -> dict[str, Any]:
-    slot_bytes = int(cmd.get("slot_bytes", DEFAULT_SLOT_BYTES))
-    allocate_rx = bool(cmd.get("allocate_rx", True))
-    candidate_specs_blob = cmd.get("candidate_specs_blob")
-    if candidate_specs_blob:
-        candidate_specs = json.loads(zlib.decompress(base64.b64decode(candidate_specs_blob)).decode("utf-8"))
-    else:
-        candidate_specs = cmd.get("candidate_specs") or {}
+def _primary_model_device(model: torch.nn.Module) -> torch.device:
     model_params = list(model.parameters())
-    device = next((p.device for p in model_params if p.device.type == "cuda"), model_params[0].device)
+    return next((p.device for p in model_params if _is_accel_device(p.device)), model_params[0].device)
+
+
+def _ensure_receiver_state(
+    model: torch.nn.Module,
+    *,
+    slot_bytes: int,
+    allocate_rx: bool,
+    allocate_static_meta: bool,
+    rollout_rank: int,
+    tp_rank: int,
+    pp_rank: int,
+    replica_id: int,
+    transport_kind: str | None = None,
+) -> _ShardP2PReceiverState:
+    device = _primary_model_device(model)
+    eff_transport = resolve_transport_kind(device, transport_kind)
     state: _ShardP2PReceiverState | None = getattr(model, "_relax_shard_p2p_state", None)
-    rollout_rank = int(cmd.get("base_rollout_rank", 0)) + local_rank
-    if state is None or state.pool.slot_bytes != slot_bytes:
+    if state is not None and (state.pool.poisoned or state.collective_poisoned):
+        raise RuntimeError(f"Rollout rank={state.rollout_rank} StagingPool is poisoned; worker restart required")
+    if state is None or state.pool.slot_bytes != slot_bytes or state.transport_kind != eff_transport:
         if state is not None:
+            state.close_replica_collective(raise_on_error=True)
             state.pool.close()
         pool = StagingPool(
             device,
@@ -679,28 +799,57 @@ def _handle_init_endpoint(
             allocate_h2d=False,
             allocate_tx=False,
             allocate_rx=allocate_rx,
-            allocate_static_meta=True,
+            allocate_static_meta=allocate_static_meta,
             agent_prefix=f"rollout-sp2p-p{pp_rank}-t{tp_rank}",
+            transport_kind=eff_transport,
         )
-        ident = endpoint_identity_dict(device)
         state = _ShardP2PReceiverState(
             pool=pool,
             rollout_rank=rollout_rank,
             tp_rank=tp_rank,
             pp_rank=pp_rank,
-            replica_id=int(cmd.get("replica_id", 0)),
-            identity=ident,
+            replica_id=replica_id,
+            identity=endpoint_identity_dict(device),
             needs_native_refresh=needs_native_refresh(model),
+            transport_kind=eff_transport,
         )
         model._relax_shard_p2p_state = state
     else:
         state.rollout_rank = rollout_rank
         state.tp_rank = tp_rank
         state.pp_rank = pp_rank
-        state.replica_id = int(cmd.get("replica_id", 0))
+        state.replica_id = replica_id
         state.needs_native_refresh = needs_native_refresh(model)
         if allocate_rx:
-            state.pool.ensure_rx_allocated(agent_prefix=f"rollout-sp2p-p{pp_rank}-t{tp_rank}")
+            state.pool.ensure_rx_allocated(
+                agent_prefix=f"rollout-sp2p-p{pp_rank}-t{tp_rank}", transport_kind=eff_transport
+            )
+    return state
+
+
+def _handle_init_endpoint(
+    model: torch.nn.Module, cmd: Mapping[str, Any], tp_rank: int, pp_rank: int, local_rank: int
+) -> dict[str, Any]:
+    slot_bytes = int(cmd.get("slot_bytes", DEFAULT_SLOT_BYTES))
+    allocate_rx = bool(cmd.get("allocate_rx", True))
+    transport_kind = cmd.get("transport_kind")
+    candidate_specs_blob = cmd.get("candidate_specs_blob")
+    if candidate_specs_blob:
+        candidate_specs = json.loads(zlib.decompress(base64.b64decode(candidate_specs_blob)).decode("utf-8"))
+    else:
+        candidate_specs = cmd.get("candidate_specs") or {}
+    rollout_rank = int(cmd.get("base_rollout_rank", 0)) + local_rank
+    state = _ensure_receiver_state(
+        model,
+        slot_bytes=slot_bytes,
+        allocate_rx=allocate_rx,
+        allocate_static_meta=True,
+        rollout_rank=rollout_rank,
+        tp_rank=tp_rank,
+        pp_rank=pp_rank,
+        replica_id=int(cmd.get("replica_id", 0)),
+        transport_kind=str(transport_kind) if transport_kind else None,
+    )
 
     eplb_dyn = is_eplb_dynamic()
     eplb_fp = expert_location_fingerprint()
@@ -709,6 +858,7 @@ def _handle_init_endpoint(
     target_regions, rejected_logical_params = (
         describe_target_regions_with_rejections(model, tp_rank, candidate_specs) if candidate_specs else ([], [])
     )
+    dev = state.pool.device
     reply: dict[str, Any] = {
         "rollout_rank": state.rollout_rank,
         "tp_rank": state.tp_rank,
@@ -718,9 +868,16 @@ def _handle_init_endpoint(
         "endpoint": state.pool.endpoint_metadata(),
         "params": _describe_model_params(model),
         "rejected_logical_params": rejected_logical_params,
+        "unsafe_npu_format_params": inspect_unsafe_npu_format_params(model),
         "needs_native_refresh": state.needs_native_refresh,
         "eplb_dynamic": eplb_dyn,
         "eplb_fingerprint": eplb_fp,
+        "capabilities": {
+            "device_ipc": _is_accel_device(dev),
+            "hixl_fabric_mem": resolve_hixl_fabric_mem(dev) if state.transport_kind == "hixl" else False,
+            "scatter_backend": resolve_scatter_backend(dev),
+            "replica_collective_version": 1,
+        },
     }
     if len(target_regions) >= 256:
         reply["target_regions_blob"] = _encode_target_regions_blob(target_regions)
@@ -730,15 +887,16 @@ def _handle_init_endpoint(
 
 
 def _handle_prepare_rx_and_relay(model: torch.nn.Module, cmd: Mapping[str, Any]) -> dict[str, Any]:
-    """Lazily allocate `rx_buf` + NIXL agent ONLY on ranks that receive cross-
-    host RDMA writes, create POSIX SHM signal rings, and export fresh per-
-    follower CUDA IPC handles for relay leaders (0 extra VRAM)."""
     state: _ShardP2PReceiverState = model._relax_shard_p2p_state
     my_key = str(state.rollout_rank)
     ensure_rx_ranks = {int(r) for r in cmd.get("ensure_rx_ranks", ())}
     reqs = cmd.get("relay_requests_by_rank", {}).get(my_key, [])
+    transport_kind = cmd.get("transport_kind")
     if state.rollout_rank in ensure_rx_ranks or reqs:
-        state.pool.ensure_rx_allocated(agent_prefix=f"rollout-sp2p-p{state.pp_rank}-t{state.tp_rank}")
+        state.pool.ensure_rx_allocated(
+            agent_prefix=f"rollout-sp2p-p{state.pp_rank}-t{state.tp_rank}",
+            transport_kind=str(transport_kind) if transport_kind else state.transport_kind,
+        )
 
     if "relay_requests_by_rank" in cmd:
         for ch in state.relay_out_channels.values():
@@ -762,7 +920,7 @@ def _handle_prepare_rx_and_relay(model: torch.nn.Module, cmd: Mapping[str, Any])
         unique_followers.add(follower_r)
 
     exports: dict[str, Any] = {}
-    if state.pool.device.type == "cuda" and unique_followers:
+    if _is_accel_device(state.pool.device) and unique_followers:
         for follower_r in sorted(unique_followers):
             exports[str(follower_r)] = state.pool.export_rx_ipc()
     return {
@@ -773,69 +931,258 @@ def _handle_prepare_rx_and_relay(model: torch.nn.Module, cmd: Mapping[str, Any])
     }
 
 
+def _sync_collective_peer_status(
+    coll_store: Any,
+    key_prefix: str,
+    group_rank: int,
+    world_size: int,
+    local_err: str | None,
+    *,
+    timeout_s: float = 120.0,
+) -> str | None:
+    """Atomic shared-decision barrier via TCPStore before HCCL/NCCL collectives.
+
+    Transitions ``<key_prefix>:decision`` exactly once from empty to either
+    ``commit`` (when all ``world_size`` healthy members arrive before any abort)
+    or ``abort:<reason>`` (when any member fails locally or times out). Every
+    member — including a latecomer arriving after a peer timed out — observes
+    the same final decision and never enters a blocking collective alone.
+    """
+    if coll_store is None or world_size <= 1:
+        return local_err
+    dec_key = f"{key_prefix}:decision"
+    ready_key = f"{key_prefix}:ready"
+
+    def _decode(raw: Any) -> str:
+        return raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+
+    if local_err is not None:
+        try:
+            coll_store.compare_set(dec_key, "", f"abort:rank={group_rank}: {local_err[:200]}")
+        except Exception:
+            pass
+        return local_err
+    cnt = int(coll_store.add(ready_key, 1))
+    if cnt >= world_size:
+        dec = _decode(coll_store.compare_set(dec_key, "", "commit"))
+    else:
+        try:
+            coll_store.wait([dec_key], timedelta(seconds=max(0.05, float(timeout_s))))
+            dec = _decode(coll_store.get(dec_key))
+        except Exception:
+            dec = _decode(
+                coll_store.compare_set(
+                    dec_key, "", f"abort:rank={group_rank} timed out waiting for peers ({timeout_s:.1f}s)"
+                )
+            )
+    if dec == "commit":
+        return None
+    return f"replica collective aborted: {dec.removeprefix('abort:')}"
+
+
 def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_rank: int) -> dict[str, Any]:
     state: _ShardP2PReceiverState = model._relax_shard_p2p_state
     my_key = str(state.rollout_rank)
-    ipc_handles = cmd.get("ipc_handles_by_dst", {}).get(my_key, {})
-    active_ipc_srcs = {int(s) for s in ipc_handles}
-    for stale_src in sorted(set(state.pool.imported_ipc_bufs) - active_ipc_srcs):
-        state.pool.release_source_ipc(stale_src)
-    for src_rank_str, ipc_payload in ipc_handles.items():
-        state.pool.import_source_ipc(int(src_rank_str), ipc_payload)
-    for ch in state.local_channels.values():
-        ch.close()
-    state.local_channels.clear()
-    for src_rank_str, shm_name in cmd.get("ipc_signal_names_by_dst", {}).get(my_key, {}).items():
-        state.local_channels[int(src_rank_str)] = LocalIpcSignalChannel(str(shm_name), create=False)
-
-    active_relay_leaders = cmd.get("active_relay_leaders")
-    should_clear_relay_out = bool(cmd.get("clear_relay_out", False)) or (
-        active_relay_leaders is not None and state.rollout_rank not in {int(r) for r in active_relay_leaders}
-    )
-    if should_clear_relay_out:
-        for ch in state.relay_out_channels.values():
+    coll_cfg = (cmd.get("replica_collective_by_dst") or {}).get(my_key)
+    prep_err: str | None = None
+    coll_steps: tuple[Any, ...] = ()
+    param_caps: dict[str, ParamCap] = {}
+    pack_rects: tuple[Any, ...] = ()
+    coll_digest = ""
+    buf0: torch.Tensor | None = None
+    buf1: torch.Tensor | None = None
+    coll_streams: tuple[Any, Any] | None = None
+    coll_events: tuple[Any, ...] | None = None
+    try:
+        if state.pool.poisoned or state.collective_poisoned:
+            raise RuntimeError(f"Rollout rank={state.rollout_rank} StagingPool is poisoned; worker restart required")
+        state.close_replica_collective(raise_on_error=True)
+        ipc_handles = cmd.get("ipc_handles_by_dst", {}).get(my_key, {})
+        active_ipc_srcs = {int(s) for s in ipc_handles}
+        for stale_src in sorted(set(state.pool.imported_ipc_bufs) - active_ipc_srcs):
+            state.pool.release_source_ipc(stale_src)
+        for src_rank_str, ipc_payload in ipc_handles.items():
+            state.pool.import_source_ipc(int(src_rank_str), ipc_payload)
+        for ch in state.local_channels.values():
             ch.close()
-        state.relay_out_channels.clear()
-    relay_ipc_handles = cmd.get("relay_ipc_handles_by_dst", {}).get(my_key, {})
-    active_relay_srcs = {int(r) for r in relay_ipc_handles}
-    for stale_relay in sorted(set(state.pool.imported_relay_ipc_bufs) - active_relay_srcs):
-        state.pool.release_relay_ipc(stale_relay)
-    for relay_rank_str, ipc_payload in relay_ipc_handles.items():
-        state.pool.import_relay_ipc(int(relay_rank_str), ipc_payload)
-    for ch in state.relay_in_channels.values():
-        ch.close()
-    state.relay_in_channels.clear()
-    for item in cmd.get("relay_in_signals_by_dst", {}).get(my_key, ()):
-        relay_r = int(item["relay_rank"])
-        raw_srcs = item.get("src_ranks")
-        src_ranks = [int(s) for s in raw_srcs] if raw_srcs is not None else [int(item["src_rank"])]
-        state.relay_in_channels[relay_r] = MultiplexedIpcSignalChannel(
-            str(item["shm_name"]), create=False, src_ranks=src_ranks
+        state.local_channels.clear()
+        for src_rank_str, shm_name in cmd.get("ipc_signal_names_by_dst", {}).get(my_key, {}).items():
+            state.local_channels[int(src_rank_str)] = LocalIpcSignalChannel(str(shm_name), create=False)
+
+        active_relay_leaders = cmd.get("active_relay_leaders")
+        should_clear_relay_out = bool(cmd.get("clear_relay_out", False)) or (
+            active_relay_leaders is not None and state.rollout_rank not in {int(r) for r in active_relay_leaders}
+        )
+        if should_clear_relay_out:
+            for ch in state.relay_out_channels.values():
+                ch.close()
+            state.relay_out_channels.clear()
+        relay_ipc_handles = cmd.get("relay_ipc_handles_by_dst", {}).get(my_key, {})
+        active_relay_srcs = {int(r) for r in relay_ipc_handles}
+        for stale_relay in sorted(set(state.pool.imported_relay_ipc_bufs) - active_relay_srcs):
+            state.pool.release_relay_ipc(stale_relay)
+        for relay_rank_str, ipc_payload in relay_ipc_handles.items():
+            state.pool.import_relay_ipc(int(relay_rank_str), ipc_payload)
+        for ch in state.relay_in_channels.values():
+            ch.close()
+        state.relay_in_channels.clear()
+        for item in cmd.get("relay_in_signals_by_dst", {}).get(my_key, ()):
+            relay_r = int(item["relay_rank"])
+            raw_srcs = item.get("src_ranks")
+            src_ranks = [int(s) for s in raw_srcs] if raw_srcs is not None else [int(item["src_rank"])]
+            state.relay_in_channels[relay_r] = MultiplexedIpcSignalChannel(
+                str(item["shm_name"]), create=False, src_ranks=src_ranks
+            )
+
+        actor_endpoints = cmd.get("actor_endpoints", {})
+        remote_srcs_by_dst = cmd.get("remote_srcs_by_dst")
+        if remote_srcs_by_dst is not None:
+            needed_srcs = {str(s) for s in remote_srcs_by_dst.get(my_key, ())}
+            actor_endpoints = {k: v for k, v in actor_endpoints.items() if k in needed_srcs}
+        peer_map = {int(src_rank_str): peer_meta for src_rank_str, peer_meta in actor_endpoints.items()}
+        sorted_peers = sorted(peer_map)
+        rot = state.rollout_rank % len(sorted_peers) if len(sorted_peers) > 1 else 0
+        state.pool.sync_peers(peer_map, peer_order=sorted_peers[rot:] + sorted_peers[:rot])
+        state.pool.clear_live_pack_cache()
+        slots_bin_by_dst = cmd.get("slots_bin_by_dst") or {}
+        param_table = cmd.get("param_table") or ()
+        state.slots = decode_dst_scatters_binary(slots_bin_by_dst.get(my_key, ""), state.rollout_rank, param_table)
+        state.slot_dst_keys = tuple(
+            dict.fromkeys(
+                op.dst_key
+                for s in state.slots
+                for rects in (
+                    s.local_ipc_scatters.get(state.rollout_rank, ()),
+                    s.remote_scatters.get(state.rollout_rank, ()),
+                )
+                for op in rects
+            )
+        )
+        if _is_accel_device(state.pool.device) and state.scatter_stream is None:
+            with _tms_disable_ctx():
+                _accel_module(state.pool.device).set_device(state.pool.device)
+                state.scatter_stream = _accel_module(state.pool.device).Stream(device=state.pool.device)
+        state.scatter_backend = resolve_scatter_backend(state.pool.device, cmd.get("scatter_backend"))
+        state.topology_fingerprint = str(cmd.get("topology_fingerprint", ""))
+        state.eplb_dynamic = bool(cmd.get("eplb_dynamic", False)) or is_eplb_dynamic()
+        eplb_fps_map = cmd.get("eplb_fingerprints_by_dst")
+        if isinstance(eplb_fps_map, Mapping) and my_key in eplb_fps_map:
+            state.bound_eplb_fingerprint = str(eplb_fps_map[my_key])
+        else:
+            state.bound_eplb_fingerprint = expert_location_fingerprint()
+        if state.eplb_dynamic and not state.bound_eplb_fingerprint:
+            raise RuntimeError("Dynamic EPLB bind_schedule requires a non-empty expert_location_fingerprint")
+        state.allgather_leader_rank = int(cmd.get("rank_to_leader", {}).get(my_key, state.rollout_rank))
+        state.allgather_params = tuple(cmd.get("allgather_params", ()))
+        live_params = {n: p.detach() for n, p in model.named_parameters(remove_duplicate=False)}
+        state.slot_param_caps = {}
+        if state.slots:
+            validate_slot_rects_against_params(
+                state.slots,
+                state.rollout_rank,
+                live_params,
+                expected_device=state.pool.device,
+                param_caps_out=state.slot_param_caps,
+            )
+        if coll_cfg:
+            gname = str(coll_cfg["group_name"])
+            grank = int(coll_cfg["group_rank"])
+            wsize = int(coll_cfg["world_size"])
+            bbytes = int(coll_cfg["bucket_bytes"])
+            device = state.pool.device
+            coll_steps = decode_collective_steps_binary(
+                str(coll_cfg.get("steps_bin", "")),
+                param_table,
+                bucket_bytes=bbytes,
+                world_size=wsize,
+                require_non_empty=True,
+            )
+            validate_collective_rects_against_params(
+                coll_steps,
+                live_params,
+                bucket_bytes=bbytes,
+                expected_device=device,
+                param_caps_out=param_caps,
+            )
+            pack_rects = tuple(
+                _invert_collective_rects(s.unpack_rects) if s.owner_group_rank == grank else () for s in coll_steps
+            )
+            coll_digest = collective_steps_digest(gname, grank, wsize, bbytes, coll_steps)
+            with _tms_disable_ctx():
+                if _is_accel_device(device):
+                    dev_mod = _accel_module(device)
+                    dev_mod.set_device(device)
+                    coll_streams = (dev_mod.Stream(device=device), dev_mod.Stream(device=device))
+                    coll_events = tuple(dev_mod.Event() for _ in range(5))
+                    cur_s = dev_mod.current_stream(device)
+                    for ev in coll_events:
+                        ev.record(cur_s)
+                buf0, buf1 = (
+                    torch.zeros(bbytes, dtype=torch.uint8, device=device),
+                    torch.zeros(bbytes, dtype=torch.uint8, device=device),
+                )
+    except Exception as exc:
+        if not coll_cfg:
+            raise
+        prep_err = str(exc) or type(exc).__name__
+
+    if coll_cfg:
+        mip = str(coll_cfg["master_ip"])
+        mport = int(coll_cfg["master_port"])
+        gname = str(coll_cfg["group_name"])
+        grank = int(coll_cfg["group_rank"])
+        wsize = int(coll_cfg["world_size"])
+        bbytes = int(coll_cfg["bucket_bytes"])
+        device = state.pool.device
+        coll_backend = "hccl" if device.type == "npu" else ("nccl" if device.type == "cuda" else "gloo")
+        coll_pg = None
+        try:
+            coll_store = dist.TCPStore(
+                host_name=mip, port=mport, is_master=False, wait_for_workers=False, timeout=timedelta(seconds=120)
+            )
+            gate_err = _sync_collective_peer_status(coll_store, f"{gname}:bind", grank, wsize, prep_err)
+            if gate_err is not None:
+                raise RuntimeError(gate_err)
+            assert buf0 is not None and buf1 is not None
+            with _tms_disable_ctx():
+                coll_pg = init_process_group(
+                    backend=coll_backend,
+                    store=PrefixStore(gname, coll_store),
+                    world_size=wsize,
+                    rank=grank,
+                    group_name=gname,
+                    timeout=timedelta(seconds=120),
+                )
+                dist.broadcast(buf0[:1], src=0, group=coll_pg)
+                if _is_accel_device(device):
+                    _accel_module(device).current_stream(device).synchronize()
+        except Exception:
+            if coll_pg is not None:
+                state.collective_poisoned = True
+                _QUARANTINED_RESOURCES.append((coll_pg, tuple(b for b in (buf0, buf1) if b is not None)))
+            raise
+        state.coll = _ReplicaCollective(
+            coll_pg,
+            coll_store,
+            gname,
+            coll_digest,
+            grank,
+            wsize,
+            bbytes,
+            (buf0, buf1),
+            coll_steps,
+            pack_rects,
+            param_caps=param_caps,
+            streams=coll_streams,
+            events=coll_events,
         )
 
-    actor_endpoints = cmd.get("actor_endpoints", {})
-    remote_srcs_by_dst = cmd.get("remote_srcs_by_dst")
-    if remote_srcs_by_dst is not None:
-        needed_srcs = {str(s) for s in remote_srcs_by_dst.get(my_key, ())}
-        actor_endpoints = {k: v for k, v in actor_endpoints.items() if k in needed_srcs}
-    state.pool.sync_peers({int(src_rank_str): peer_meta for src_rank_str, peer_meta in actor_endpoints.items()})
-    slots_bin_by_dst = cmd.get("slots_bin_by_dst") or {}
-    param_table = cmd.get("param_table") or ()
-    state.slots = decode_dst_scatters_binary(slots_bin_by_dst.get(my_key, ""), state.rollout_rank, param_table)
-    state.topology_fingerprint = str(cmd.get("topology_fingerprint", ""))
-    state.eplb_dynamic = bool(cmd.get("eplb_dynamic", False)) or is_eplb_dynamic()
-    eplb_fps_map = cmd.get("eplb_fingerprints_by_dst")
-    if isinstance(eplb_fps_map, Mapping) and my_key in eplb_fps_map:
-        state.bound_eplb_fingerprint = str(eplb_fps_map[my_key])
-    else:
-        state.bound_eplb_fingerprint = expert_location_fingerprint()
-    if state.eplb_dynamic and not state.bound_eplb_fingerprint:
-        raise RuntimeError("Dynamic EPLB bind_schedule requires a non-empty expert_location_fingerprint")
-    state.allgather_leader_rank = int(cmd.get("rank_to_leader", {}).get(my_key, state.rollout_rank))
-    state.allgather_params = tuple(cmd.get("allgather_params", ()))
     return {
         "rollout_rank": state.rollout_rank,
         "bound_slots": len(state.slots),
+        "replica_collective_group": state.coll.group_name if state.coll is not None else "",
+        "collective_steps": len(state.coll.steps) if state.coll is not None else 0,
+        "collective_digest": state.coll.digest if state.coll is not None else "",
         "topology_fingerprint": state.topology_fingerprint,
         "eplb_fingerprint": state.bound_eplb_fingerprint,
     }
@@ -854,76 +1201,167 @@ def _handle_check_eplb_layout(model: torch.nn.Module) -> dict[str, Any]:
     }
 
 
+def _run_native_post_load_refresh(model: torch.nn.Module) -> None:
+    """Refresh derived SGLang weight caches (MLA `w_kc`/`w_vc` via
+    `post_load_weights()`, Qwen3.5/etc. via `load_weights([])`)."""
+    lang = getattr(model, "language_model", model)
+    if getattr(lang, "_relax_defer_post_load", False):
+        return
+    post_load = getattr(model, "post_load_weights", None)
+    has_post_load = callable(post_load)
+    if has_post_load:
+        post_load()
+    if hasattr(model, "load_weights"):
+        mod = type(model).__module__
+        if not has_post_load or mod.startswith(
+            (
+                "sglang.srt.models.qwen3_5",
+                "sglang.srt.models.qwen4_exp",
+                "sglang.srt.models.deepseek_v4",
+                "sglang.srt.models.kimi_k3",
+            )
+        ):
+            model.load_weights([])
+
+
 def _handle_execute_sync(model: torch.nn.Module, cmd: Mapping[str, Any]) -> dict[str, Any]:
     state: _ShardP2PReceiverState = model._relax_shard_p2p_state
-    if state.eplb_dynamic or state.bound_eplb_fingerprint:
-        live_eplb_fp = expert_location_fingerprint()
-        if not state.bound_eplb_fingerprint or not live_eplb_fp or live_eplb_fp != state.bound_eplb_fingerprint:
-            raise RuntimeError(
-                f"EPLB expert layout changed or unavailable after bind_schedule "
-                f"(bound={state.bound_eplb_fingerprint[:12]}, live={live_eplb_fp[:12]}); rebind required"
-            )
     version = int(cmd["version"])
     timeout_s = float(cmd.get("timeout_s", 120.0))
     verify = bool(cmd.get("verify", False))
     t_recv0 = time.monotonic()
-    # Refresh live parameter data_ptr() ONCE (~0.01 ms, 0 ibv_reg_mr, 0 dynamic GPU allocs!)
-    live_params = {name: p.detach() for name, p in model.named_parameters(remove_duplicate=False)}
-    if state.slots:
-        local_channels = state.local_channels
-        relay_out = state.relay_out_channels
-        relay_in = state.relay_in_channels
+    recv_profile: dict[str, Any] = {}
+    has_coll = bool(state.coll is not None and state.coll.steps and state.coll.pg is not None)
+    live_params: dict[str, torch.Tensor] = {}
+    coll_param_ptrs: dict[str, int] | None = None
+    coll_buf_ptrs: list[int] | None = None
+    stage1_err: str | None = None
+    try:
+        if state.pool.poisoned or state.collective_poisoned:
+            raise RuntimeError(f"Rollout rank={state.rollout_rank} StagingPool is poisoned; worker restart required")
+        if state.eplb_dynamic or state.bound_eplb_fingerprint:
+            live_eplb_fp = expert_location_fingerprint()
+            if not state.bound_eplb_fingerprint or not live_eplb_fp or live_eplb_fp != state.bound_eplb_fingerprint:
+                raise RuntimeError(
+                    f"EPLB expert layout changed or unavailable after bind_schedule "
+                    f"(bound={state.bound_eplb_fingerprint[:12]}, live={live_eplb_fp[:12]}); rebind required"
+                )
+        live_params = {name: p.detach() for name, p in model.named_parameters(remove_duplicate=False)}
+        if state.slot_param_caps:
+            validate_param_caps(state.slot_param_caps, live_params, expected_device=state.pool.device)
+        if state.coll is not None and state.coll.steps and state.coll.param_caps:
+            coll_param_ptrs, coll_buf_ptrs = validate_collective_param_caps(
+                state.coll.param_caps,
+                live_params,
+                bucket_bytes=state.coll.bucket_bytes,
+                coll_bufs=state.coll.bufs,
+                expected_device=state.pool.device,
+            )
+        if state.slots:
+            local_channels = state.local_channels
+            relay_out = state.relay_out_channels
+            relay_in = state.relay_in_channels
 
-        def poll_local_signals() -> list[tuple[int, int, int]]:
-            return [(src_r, ver, sid) for src_r, ch in local_channels.items() for ver, sid in ch.poll_ready()]
+            def poll_local_signals() -> list[tuple[int, int, int]]:
+                return [(src_r, ver, sid) for src_r, ch in local_channels.items() for ver, sid in ch.poll_ready()]
 
-        def send_local_ack(src_r: int, _dst_r: int, ver: int, slot_id: int) -> None:
-            local_channels[src_r].signal_ack(ver, slot_id)
+            def send_local_ack(src_r: int, _dst_r: int, ver: int, slot_id: int) -> None:
+                local_channels[src_r].signal_ack(ver, slot_id)
 
-        def send_relay_signal(src_r: int, ver: int, slot_id: int, followers: Sequence[int]) -> None:
-            for follower_r in followers:
-                relay_out[follower_r].signal_ready(src_r, ver, slot_id)
+            def send_relay_signal(src_r: int, ver: int, slot_id: int, followers: Sequence[int]) -> None:
+                for follower_r in followers:
+                    relay_out[follower_r].signal_ready(src_r, ver, slot_id)
 
-        def poll_relay_acks() -> list[tuple[int, int, int, int]]:
-            return [
-                (src_r, follower_r, ver, sid)
-                for follower_r, ch in relay_out.items()
-                for src_r, ver, sid in ch.poll_ack()
-            ]
+            def poll_relay_acks() -> list[tuple[int, int, int, int]]:
+                return [
+                    (src_r, follower_r, ver, sid)
+                    for follower_r, ch in relay_out.items()
+                    for src_r, ver, sid in ch.poll_ack()
+                ]
 
-        def poll_relay_in_signals() -> list[tuple[int, int, int, int]]:
-            return [
-                (src_r, relay_r, ver, sid) for relay_r, ch in relay_in.items() for src_r, ver, sid in ch.poll_ready()
-            ]
+            def poll_relay_in_signals() -> list[tuple[int, int, int, int]]:
+                return [
+                    (src_r, relay_r, ver, sid)
+                    for relay_r, ch in relay_in.items()
+                    for src_r, ver, sid in ch.poll_ready()
+                ]
 
-        def send_relay_in_ack(src_r: int, relay_r: int, ver: int, slot_id: int) -> None:
-            relay_in[relay_r].signal_ack(src_r, ver, slot_id)
+            def send_relay_in_ack(src_r: int, relay_r: int, ver: int, slot_id: int) -> None:
+                relay_in[relay_r].signal_ack(src_r, ver, slot_id)
 
-        run_receiver_slots_gpu(
-            state.pool,
-            state.slots,
-            state.rollout_rank,
-            live_params,
-            version=version,
-            local_signal_poll=poll_local_signals if local_channels else None,
-            local_ack_send=send_local_ack if local_channels else None,
-            relay_signal_send=send_relay_signal if relay_out else None,
-            relay_ack_poll=poll_relay_acks if relay_out else None,
-            relay_in_signal_poll=poll_relay_in_signals if relay_in else None,
-            relay_in_ack_send=send_relay_in_ack if relay_in else None,
-            timeout_s=timeout_s,
-            verify=verify,
+            run_receiver_slots_gpu(
+                state.pool,
+                state.slots,
+                state.rollout_rank,
+                live_params,
+                version=version,
+                local_signal_poll=poll_local_signals if local_channels else None,
+                local_ack_send=send_local_ack if local_channels else None,
+                relay_signal_send=send_relay_signal if relay_out else None,
+                relay_ack_poll=poll_relay_acks if relay_out else None,
+                relay_in_signal_poll=poll_relay_in_signals if relay_in else None,
+                relay_in_ack_send=send_relay_in_ack if relay_in else None,
+                scatter_backend=state.scatter_backend,
+                timeout_s=timeout_s,
+                verify=verify,
+                profile_out=recv_profile,
+                scatter_stream=state.scatter_stream,
+                referenced_dst_keys=state.slot_dst_keys or None,
+            )
+    except Exception as exc:
+        if not has_coll:
+            raise
+        stage1_err = str(exc) or type(exc).__name__
+
+    if has_coll:
+        assert state.coll is not None and state.coll.pg is not None
+        gate_err = _sync_collective_peer_status(
+            state.coll.store,
+            f"{state.coll.group_name}:v{version}",
+            state.coll.group_rank,
+            state.coll.world_size,
+            stage1_err,
+            timeout_s=max(120.0, float(timeout_s)),
         )
-    if state.needs_native_refresh and hasattr(model, "load_weights"):
-        lang = getattr(model, "language_model", model)
-        if not getattr(lang, "_relax_defer_post_load", False):
-            model.load_weights([])
+        if gate_err is not None:
+            raise RuntimeError(gate_err)
+        try:
+            run_replica_collective_gpu(
+                state.pool,
+                state.coll.steps,
+                state.coll.group_rank,
+                state.coll.pg,
+                state.coll.bufs,
+                live_params,
+                pack_rects_by_step=state.coll.pack_rects,
+                scatter_backend=state.scatter_backend,
+                verify=verify,
+                profile_out=recv_profile,
+                copy_stream=state.coll.streams[0] if state.coll.streams is not None else None,
+                comm_stream=state.coll.streams[1] if state.coll.streams is not None else None,
+                events=state.coll.events,
+                param_ptrs=coll_param_ptrs,
+                buf_ptrs=coll_buf_ptrs,
+            )
+        except ReplicaCollectiveCommError:
+            state.close_replica_collective(poison_on_error=True)
+            raise
+    if state.needs_native_refresh:
+        _run_native_post_load_refresh(model)
+    if state.pool.device.type == "npu":
+        try:
+            from relax.backends.sglang.npu_linear_attn_patch import refresh_npu_linear_attn_conv_cache
+
+            refresh_npu_linear_attn_conv_cache(model)
+        except Exception:
+            logger.debug("Optional NPU linear-attn conv cache refresh skipped", exc_info=True)
     return {
         "rollout_rank": state.rollout_rank,
         "version": version,
         "slots_applied": len(state.slots),
         "verified": verify,
         "recv_s": round(time.monotonic() - t_recv0, 3),
+        "recv_profile": recv_profile,
     }
 
 
@@ -969,35 +1407,37 @@ def tensor_bitwise_fingerprint(tensor: torch.Tensor) -> list[int]:
 
 
 def _handle_fingerprints(model: torch.nn.Module, tp_rank: int) -> dict[str, Any]:
-    """Return fast GPU-native bitwise fingerprints for all CUDA parameters
-    (~0.15s, 0 CPU copies).
+    """Return fast device-native bitwise fingerprints for all CUDA/NPU
+    parameters (~0.15s, 0 CPU copies).
 
     CPU-offloaded host tables (e.g., Qwen4ExpPinnedHostEmbedding) are never
-    touched by Shard P2P and are skipped when CUDA parameters are present so
-    audit RPCs do not block hashing tens of GB in host memory.
+    touched by Shard P2P and are skipped when accelerator parameters are present
+    so audit RPCs do not block hashing tens of GB in host memory.
     """
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
     params = list(model.named_parameters())
-    has_cuda = any(p.device.type == "cuda" for _, p in params)
+    accel_types = {p.device.type for _, p in params if _is_accel_device(p.device)}
+    for dev_type in accel_types:
+        _accel_module(dev_type).synchronize()
+    has_accel = bool(accel_types)
     fps: dict[str, list[int]] = {}
     for name, param in params:
-        if has_cuda and param.device.type != "cuda":
+        if has_accel and not _is_accel_device(param.device):
             continue
         fps[name] = tensor_bitwise_fingerprint(param)
     return {"tp_rank": tp_rank, "fingerprints": fps}
 
 
 def _handle_zero_params(model: torch.nn.Module, tp_rank: int) -> dict[str, Any]:
-    """Zero all CUDA model parameters in-place before Shard P2P consistency-
+    """Zero all CUDA/NPU model parameters in-place before Shard P2P consistency-
     check pass (preserving CPU-offloaded host tables untouched by Shard P2P and
     restoring MXFP4 pristine synthetic biases / `_UE8M0_ONE` scale padding that
     native loading does not overwrite)."""
     params = list(model.named_parameters())
-    has_cuda = any(p.device.type == "cuda" for _, p in params)
+    accel_types = {p.device.type for _, p in params if _is_accel_device(p.device)}
+    has_accel = bool(accel_types)
     count = 0
     for _, param in params:
-        if has_cuda and param.device.type != "cuda":
+        if has_accel and not _is_accel_device(param.device):
             continue
         param.detach().zero_()
         count += 1
@@ -1010,10 +1450,10 @@ def _handle_zero_params(model: torch.nn.Module, tp_rank: int) -> dict[str, Any]:
         elif type(method).__name__ == "Mxfp4MoEMethod":
             for sname in ("w13_weight_scale", "w2_weight_scale"):
                 sparam = getattr(mod, sname, None)
-                if isinstance(sparam, torch.nn.Parameter) and (not has_cuda or sparam.device.type == "cuda"):
+                if isinstance(sparam, torch.nn.Parameter) and (not has_accel or _is_accel_device(sparam.device)):
                     sparam.detach().fill_(_UE8M0_ONE)
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+    for dev_type in accel_types:
+        _accel_module(dev_type).synchronize()
     return {"tp_rank": tp_rank, "zeroed": count}
 
 
@@ -1042,13 +1482,20 @@ def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]])
         elif op == "zero_params":
             reply = _handle_zero_params(model, tp_rank)
         elif op == "retire":
-            state = model.__dict__.pop("_relax_shard_p2p_state", None)
+            state = getattr(model, "_relax_shard_p2p_state", None)
             if state is not None:
+                was_poisoned = bool(state.pool.poisoned or state.collective_poisoned)
+                state.close_replica_collective(raise_on_error=True)
                 for ch_map in (state.local_channels, state.relay_out_channels, state.relay_in_channels):
                     for ch in ch_map.values():
                         ch.close()
                     ch_map.clear()
                 state.pool.close()
+                if was_poisoned or state.pool.poisoned or state.collective_poisoned:
+                    raise RuntimeError(
+                        f"Rollout rank={state.rollout_rank} Shard P2P state is poisoned after close; worker restart required"
+                    )
+                model.__dict__.pop("_relax_shard_p2p_state", None)
             reply = {"rollout_rank": local_rank, "retired": True}
         else:
             raise ValueError(f"Unsupported Shard P2P control op: {op}")
