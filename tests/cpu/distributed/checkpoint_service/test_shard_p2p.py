@@ -2854,10 +2854,10 @@ def test_perf_nic_affinity_routing_multicast_and_relay(monkeypatch, tmp_path) ->
 
 
 def test_hy4_shard_p2p_audit_preserves_only_base_assets_and_refreshes_graph_buffers():
-    from sglang.srt.models.hunyuan_v4_flash import FlashEngram, FlashIndexPool, HYV4FlashForConditionalGeneration
     from torch import nn
 
     from relax.backends.sglang.shard_p2p_loader import _handle_fingerprints, _handle_zero_params
+    from relax.models.hy_v4_flash.sglang.model import FlashEngram, FlashIndexPool, HYV4FlashForConditionalGeneration
 
     def bare(cls):
         module = cls.__new__(cls)
@@ -3043,7 +3043,7 @@ def test_shard_control_retire_does_not_block_explicit_reconnect(monkeypatch):
 
 
 def test_hy4_prefill_refresh_retains_graph_address(monkeypatch):
-    from sglang.kernels.ops.layernorm import hy4_ihc
+    from relax.models.hy_v4_flash.sglang import hy4_ihc
 
     monkeypatch.setattr(hy4_ihc, "_fn3_cache", {})
     weight = torch.randn(8, 64)

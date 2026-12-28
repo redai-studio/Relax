@@ -49,6 +49,7 @@ ROLLOUT_ARGS=(
 
 # HY4 attention sinks require the sparse decode kernel. Load frozen tables from HF.
 SGLANG_ARGS=(
+    --sglang-external-model-package relax.models.hy_v4_flash.sglang
     --rollout-num-gpus-per-engine 8
     --sglang-mem-fraction-static 0.68
     --sglang-enable-weights-cpu-backup

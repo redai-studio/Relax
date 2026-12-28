@@ -16,7 +16,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires 
 
 @pytest.mark.parametrize("fp8", [True, False])
 def test_engram_table_load(monkeypatch, fp8):
-    from sglang.srt.models import hunyuan_v4_flash as sg
+    from relax.models.hy_v4_flash.sglang import model as sg
 
     monkeypatch.setattr(sg, "get_tensor_model_parallel_world_size", lambda: 2)
     monkeypatch.setattr(sg, "get_tensor_model_parallel_rank", lambda: 1)
@@ -37,8 +37,8 @@ def test_engram_table_load(monkeypatch, fp8):
 
 
 def test_engram_gate():
-    from sglang.kernels.ops.embeddings.hy4_flash_engram import hy4_flash_engram_combine
-    from sglang.srt.models.hunyuan_v4_flash import FlashEngram
+    from relax.models.hy_v4_flash.sglang.engram import hy4_flash_engram_combine
+    from relax.models.hy_v4_flash.sglang.model import FlashEngram
 
     gen = torch.Generator(device="cuda").manual_seed(42)
 

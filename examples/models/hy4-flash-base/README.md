@@ -110,7 +110,15 @@ datasets:
 
 ## OpenR1-MM 多模态 GRPO（实验）
 
-SFT 和 RL 共用 `scripts/models/hy4-flash-base.sh`。RL 使用原生 SGLang 图文采样和 Megatron Actor，四台机器各起一个 TP8 采样引擎。使用本分支默认 Dockerfile 构建的 Relax 镜像已通过 [SGLang 补丁](../../../docker/patch/latest/sglang.patch) 集成 [上游 HY4 Flash 模型和图文处理器](https://github.com/sgl-project/sglang/commit/ccb8d9ccaa309f71dda42e37517a7b0ee6afae8d)，并保留 Relax 在线权重更新接口。所有节点请使用同一版本的镜像，直接使用镜像内的 SGLang。带注意力 sink 的 HY4 需要 `flashmla_sparse` 解码。冻结的 ViT 和 Engram 大表从 HF 基座加载，切换训练与采样时通过 CPU 备份保留，请预留主机内存。
+SFT 和 RL 共用 `scripts/models/hy4-flash-base.sh`。RL 使用原生 SGLang 图文采样和 Megatron Actor，四台机器各起一个 TP8 采样引擎。启动脚本通过 `--sglang-external-model-package relax.models.hy_v4_flash.sglang` 加载 [HY4 Flash 模型、图文处理器和专用算子](../../../relax/models/hy_v4_flash/sglang)，实现移植自 [SGLang ccb8d9cc](https://github.com/sgl-project/sglang/commit/ccb8d9ccaa309f71dda42e37517a7b0ee6afae8d)。所有节点使用同一份 Relax 代码和本分支默认 Docker 镜像。`v1.0.0` 的 [镜像补丁](../../../docker/patch/latest/sglang.patch) 只补充引擎侧的配置发现、架构识别、DSA 和在线权重更新支持。带注意力 sink 的 HY4 需要 `flashmla_sparse` 解码。冻结的 ViT 和 Engram 大表从 HF 基座加载，切换训练与采样时通过 CPU 备份保留，请预留主机内存。
+
+**升级到 SGLang v1.0.1 或更高版本时清理兼容代码**
+
+[v1.0.1 已内置模型](https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/models/hunyuan_v4_flash.py)和[图文处理器](https://github.com/sgl-project/sglang/blob/v1.0.1/python/sglang/srt/multimodal/processors/hy_v4_vl.py)。迁移时按以下顺序验证。
+
+1. 去掉启动脚本的 `--sglang-external-model-package`，用上游实现核对图文 token、分层 RoPE、DSA sink 和 BF16 Engram 数值。将相关测试的导入切到上游模块。
+2. 在 CUDA Graph 回放下连续执行两轮 Shard P2P 更新，检查 IndexPool、Engram 和 iHC 派生权重，比较更新前后的 logprob 与 Actor 输出。上游 `load_weights` 会刷新部分派生权重，直接写入参数时仍需验证刷新路径。
+3. 通过后删除 `relax/models/hy_v4_flash/sglang/` 和外部包注册测试，移除镜像补丁中已被上游覆盖的适配。独立保留仍需要的 Shard P2P 更新逻辑及数值回归测试。
 
 默认读取 `DATA_DIR` 下的 `multimodal-open-r1-8k-verified/data/train-00000-of-00001_converted_noextract.parquet`，使用 `prompt`、`image` 和 `label` 三列。复用前面的 Ray 和目录配置，清除 SFT 文件名和保存间隔。
 
