@@ -1013,7 +1013,7 @@ class SGLangEngine(RayActor):
                 init_external_kwargs = {"external_engine_need_check_fields": external_engine_need_check_fields}
             self._init_external(server_args_dict, **init_external_kwargs)
         else:
-            self._sync_nextn_draft = _should_sync_speculative_draft(self.args, server_args_dict)
+            self._sync_nextn_draft = _should_sync_speculative_draft(getattr(self, "args", None), server_args_dict)
             self._init_normal(server_args_dict, reference_publication=reference_publication)
 
         # Register to DCS coordinator only if not skipped (e.g., for scaled-out engines)
@@ -1079,7 +1079,9 @@ class SGLangEngine(RayActor):
         actual_server_args = self._get_engine_info("get_server_info")
         _sanity_check_server_args(actual_server_args, expect_server_args)
         # SGLang may report NEXTN as EAGLE after resolving the server args.
-        self._sync_nextn_draft = _should_sync_speculative_draft(self.args, expect_server_args, actual_server_args)
+        self._sync_nextn_draft = _should_sync_speculative_draft(
+            getattr(self, "args", None), expect_server_args, actual_server_args
+        )
 
         if not self._skip_router_registration:
             self.register_to_router()
