@@ -20,7 +20,7 @@
 | 训练侧存在私有融合或改名（如合并 `qkv_proj` / `gate_up_proj`、自定义子模块名、非标准 3D 专家），或有参数必须保持 FP32 同步 | **是（约 20–40 行）** | 提供 `export_descriptor`（及可选 `preserve_fp32_predicate`）接入 `UnifiedFSDPTurboSource` |
 
 > [!NOTE]
-> 不满足直传条件的单个参数（如 0D 标量、融合 `conv1d`、非连续局部片或被 SGLang 接收端拒绝的参数）会交由原生权重同步流发送。需注意当前原生 `_iter_weight_chunks` 不消费 `export_descriptor` 或 `preserve_fp32_predicate`，只会剥去外层 `model.` 前缀并将浮点张量统一 cast 到 `target_dtype` 后按原名发送；因此私有融合拆分、改名与保 FP32 必须先在原生同步路径完成兼容，否则回退参数会以未拆分原名或目标精度送达接收端。适配的目标是在原生路径正确的基础上，让占权重体积 >95% 的大矩阵和 MoE 专家全部命中直传。
+> 不满足直传条件的单个参数（如 0D 标量、MTP/NextN 层、未共享存储的 draft `embed_tokens`/`lm_head`、融合 `conv1d`、非连续局部片或被 SGLang 接收端拒绝的参数）会交由原生权重同步流发送。需注意当前原生 `_iter_weight_chunks` 不消费 `export_descriptor` 或 `preserve_fp32_predicate`，只会剥去外层 `model.` 前缀并将浮点张量统一 cast 到 `target_dtype` 后按原名发送；因此私有融合拆分、改名与保 FP32 必须先在原生同步路径完成兼容，否则回退参数会以未拆分原名或目标精度送达接收端。适配的目标是在原生路径正确的基础上，让占权重体积 >95% 的大矩阵和 MoE 专家全部命中直传。
 
 ## 2. 核心接口与不变量
 

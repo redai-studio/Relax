@@ -12,7 +12,7 @@ from typing import Any, NamedTuple
 import torch
 import torch.distributed as dist
 
-from .common import IPC_DTYPES
+from .common import IPC_DTYPES, is_mtp_param_name
 from .layout import TensorRegion
 from .schedule import SlotSchedule, SourceRegionSpec
 
@@ -69,6 +69,8 @@ def default_fsdp_turbo_export_spec(name: str, global_shape: tuple[int, ...]) -> 
     """
     shape = tuple(int(d) for d in global_shape)
     full_slices = tuple(slice(0, d) for d in shape)
+    if is_mtp_param_name(name):
+        return FSDPTurboExportSpec(name, (FSDPTurboExportPart(name, shape, full_slices),), fallback_only=True)
     if "mtp" not in name and _has_suffix(name, "mlp.experts.gate_up_proj"):
         if len(shape) != 3 or shape[1] % 2 != 0:
             raise ValueError(f"Expected [E, 2I, H] fused expert tensor for {name}, got shape {shape}")
@@ -315,8 +317,11 @@ class UnifiedFSDPTurboSource:
                 atomic_acc[f"raw:{raw_name}"].update(children)
             if spec.atomic_pair_key is not None:
                 atomic_acc[spec.atomic_pair_key].update(children)
-            if spec.fallback_only or not gshape:
-                local_rej[raw_name] = "fallback_only or 0D scalar"
+            is_mtp = is_mtp_param_name(raw_name) or any(is_mtp_param_name(c) for c in children)
+            if spec.fallback_only or not gshape or is_mtp:
+                local_rej[raw_name] = (
+                    "MTP/NextN parameter (native fallback)" if is_mtp else "fallback_only or 0D scalar"
+                )
                 continue
             uw, reason = validate_and_unwrap_dtensor(param)
             if uw is None:

@@ -25,7 +25,7 @@ import torch.distributed as dist
 
 from relax.utils.logging_utils import get_logger
 
-from .common import IPC_DTYPES
+from .common import IPC_DTYPES, is_mtp_param_name
 from .layout import TensorRegion
 from .quant_kernels import QuantizedSourceRecipe, format_fp8_quant_mode, make_qsrc_key
 from .schedule import SourceRegionSpec
@@ -95,7 +95,6 @@ def _normalize_global_name(name: str) -> str:
 logger = get_logger(__name__)
 
 _EXPERT_WEIGHT_RE = re.compile(r"\.experts\.linear_fc([12])\.weight(\d+)$")
-_MTP_RE = re.compile(r"(?:^|\.)(?:mtp\w*|nextn\w*|multi_token_prediction)(?:\.|$)")
 _VOCAB_PARAM_NAMES = frozenset(
     {
         "embedding.word_embeddings.weight",
@@ -224,7 +223,7 @@ def extract_bf16_expert_regions(
     regions."""
     global_name = _normalize_global_name(info_name)
     match = _EXPERT_WEIGHT_RE.search(global_name)
-    if match is None or _MTP_RE.search(global_name) is not None:
+    if match is None or is_mtp_param_name(global_name):
         return []
     if (
         parameter.dtype != torch.bfloat16
@@ -652,6 +651,8 @@ def _collect_direct_sources_core(
             )
 
     for info_name, raw_tensor, expected_shape, extra_attrs in items_iter:
+        if is_mtp_param_name(_normalize_global_name(info_name)):
+            continue
         value = raw_tensor.detach()
         if str(value.dtype) not in IPC_DTYPES or not value.is_contiguous() or value.numel() == 0:
             continue

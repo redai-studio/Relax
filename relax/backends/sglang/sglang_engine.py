@@ -1013,9 +1013,7 @@ class SGLangEngine(RayActor):
                 init_external_kwargs = {"external_engine_need_check_fields": external_engine_need_check_fields}
             self._init_external(server_args_dict, **init_external_kwargs)
         else:
-            self._sync_nextn_draft = server_args_dict.get(
-                "speculative_algorithm"
-            ) == "NEXTN" and _uses_target_checkpoint_for_draft(server_args_dict)
+            self._sync_nextn_draft = _should_sync_speculative_draft(getattr(self, "args", None), server_args_dict)
             self._init_normal(server_args_dict, reference_publication=reference_publication)
 
         # Register to DCS coordinator only if not skipped (e.g., for scaled-out engines)
@@ -1081,12 +1079,8 @@ class SGLangEngine(RayActor):
         actual_server_args = self._get_engine_info("get_server_info")
         _sanity_check_server_args(actual_server_args, expect_server_args)
         # SGLang may report NEXTN as EAGLE after resolving the server args.
-        self._sync_nextn_draft = (
-            expect_server_args.get("speculative_algorithm") == "NEXTN"
-            and actual_server_args.get("speculative_algorithm") in ("NEXTN", "EAGLE")
-            and "model_path" in actual_server_args
-            and "speculative_draft_model_path" in actual_server_args
-            and _uses_target_checkpoint_for_draft(actual_server_args)
+        self._sync_nextn_draft = _should_sync_speculative_draft(
+            getattr(self, "args", None), expect_server_args, actual_server_args
         )
 
         if not self._skip_router_registration:
@@ -1316,6 +1310,8 @@ class SGLangEngine(RayActor):
         load_format: str | None = None,
         flush_cache: bool = False,
         weight_version: str | None = None,
+        selector: str | None = None,
+        disable_draft_model: bool | None = None,
     ):
         """Update model weights from tensor data. The HTTP server will only
         post meta data, and the real weights will be copied directly from GPUs.
@@ -1330,6 +1326,10 @@ class SGLangEngine(RayActor):
         }
         if weight_version is not None:
             payload["weight_version"] = weight_version
+        if selector is not None:
+            payload["selector"] = selector
+        if disable_draft_model is not None:
+            payload["disable_draft_model"] = disable_draft_model
         return self._make_request(
             "update_weights_from_tensor",
             payload,
@@ -1364,6 +1364,7 @@ class SGLangEngine(RayActor):
                 break
         keys = (
             "model_path",
+            "revision",
             "device",
             "tp_size",
             "ep_size",
@@ -1377,6 +1378,7 @@ class SGLangEngine(RayActor):
             "elastic_ep_backend",
             "speculative_algorithm",
             "speculative_draft_model_path",
+            "speculative_draft_model_revision",
             "moe_runner_backend",
             "moe_a2a_backend",
             "json_model_override_args",
@@ -2740,10 +2742,39 @@ class GenRMEngine(SGLangEngine):
 
 
 def _uses_target_checkpoint_for_draft(server_args: dict) -> bool:
+    model_path = server_args.get("model_path")
+    if not isinstance(model_path, str) or not model_path:
+        return False
     draft_path = server_args.get("speculative_draft_model_path")
     draft_revision = server_args.get("speculative_draft_model_revision") or "main"
     target_revision = server_args.get("revision") or "main"
-    return draft_path is None or (draft_path == server_args["model_path"] and draft_revision == target_revision)
+    if draft_path is None:
+        return not server_args.get("speculative_draft_model_revision") or draft_revision == target_revision
+    if not isinstance(draft_path, str) or not draft_path:
+        return False
+    norm_model = model_path.rstrip("/") if "://" in model_path else os.path.normpath(model_path)
+    norm_draft = draft_path.rstrip("/") if "://" in draft_path else os.path.normpath(draft_path)
+    return norm_draft == norm_model and draft_revision == target_revision
+
+
+def _should_sync_speculative_draft(
+    args: Any,
+    expect_server_args: dict,
+    actual_server_args: dict | None = None,
+) -> bool:
+    """Return True when distributed weight updates should pass `selector="all"`
+    so same-checkpoint NEXTN or MTP-trained EAGLE draft weights stay in sync."""
+    allowed = ("NEXTN", "EAGLE") if getattr(args, "enable_mtp_training", False) else ("NEXTN",)
+    if expect_server_args.get("speculative_algorithm") not in allowed:
+        return False
+    if actual_server_args is None:
+        return _uses_target_checkpoint_for_draft(expect_server_args)
+    return (
+        actual_server_args.get("speculative_algorithm") in ("NEXTN", "EAGLE")
+        and "model_path" in actual_server_args
+        and "speculative_draft_model_path" in actual_server_args
+        and _uses_target_checkpoint_for_draft(actual_server_args)
+    )
 
 
 def _enable_draft_weights_cpu_backup(args, sglang_overrides: dict | None = None) -> bool:
