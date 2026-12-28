@@ -99,7 +99,6 @@ for _name in ["torch", "numpy"]:
 # -- relax heavy sub-packages (shimmed to avoid importing training backends) --
 for _name in [
     "relax.backends.sglang.genrm_router",
-    "relax.distributed.ray",
     "relax.distributed.ray.inference_sync",
     "relax.distributed.ray.placement_group",
     "relax.engine.sft.runtime",
@@ -208,8 +207,8 @@ SERVICES: list[tuple[str, str, str, str]] = [
             "Uses SGLang engines to perform preference evaluation by comparing model "
             "responses against ground truth or quality standards.  The service accepts "
             "OpenAI-style chat messages and returns raw model judgements.\n\n"
-            "Use /generate for judge text or /v1/chat/completions for non-streaming OpenAI chat. "
-            "Each dedicated judge instance uses its own managed SGLang Router."
+            "Fixed pools use SGLang Router for /generate and non-streaming /v1/chat/completions. "
+            "Elastic deployments expose engine discovery and scale operations for each model."
         ),
     ),
     (

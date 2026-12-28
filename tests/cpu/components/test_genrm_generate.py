@@ -35,7 +35,7 @@ async def test_genrm_generate_forwards_image_messages_to_judge():
             ],
         },
     ]
-    replica = object.__new__(GenRM.func_or_class)
+    replica = object.__new__(GenRM.func_or_class.__mro__[1])
     _set_vision_router(replica)
     replica.instance_specs = {
         "vision": {
@@ -68,7 +68,7 @@ async def test_genrm_generate_forwards_image_messages_to_judge():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", [400, 422])
 async def test_invalid_image_reaches_client_without_retry(status: int):
-    replica = object.__new__(GenRM.func_or_class)
+    replica = object.__new__(GenRM.func_or_class.__mro__[1])
     Base.__init__(replica)
     _set_vision_router(replica)
     replica.instance_specs = {"vision": {"sampling_config": {}}}
@@ -95,7 +95,7 @@ async def test_invalid_image_reaches_client_without_retry(status: int):
     [(None, 200), ("__default__", 200), ("quality", 422), ("safety", 422)],
 )
 async def test_rollout_genrm_generate_accepts_only_the_default_route(route_key: str | None, status: int):
-    replica = object.__new__(GenRM.func_or_class)
+    replica = object.__new__(GenRM.func_or_class.__mro__[1])
     Base.__init__(replica)
     backend = Mock(spec=RolloutJudgeBackend)
     replica.rollout_backend = backend

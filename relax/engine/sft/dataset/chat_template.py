@@ -24,6 +24,7 @@ import torch
 from relax.engine.sft.dataset.chat_template_patch import (
     HAS_GENERATION_MARKER,
     TemplatePatchResult,
+    TemplatePostprocessor,
     apply_chat_template_patchers,
 )
 from relax.engine.sft.dataset.deepseek_chat_template_patch import (
@@ -42,6 +43,7 @@ from relax.engine.sft.dataset.glm_chat_template_patch import (
     is_glm_chat_template,
     try_patch_glm53_chat_template,
 )
+from relax.engine.sft.dataset.hy4_chat_template_patch import HY4_LEARN, try_patch_hy4_chat_template
 from relax.engine.sft.dataset.minimax_chat_template_patch import _ASSISTANT_LEARN, try_patch_minimax_chat_template
 from relax.engine.sft.dataset.qwen_chat_template_patch import (
     is_qwen38_chat_template,
@@ -53,6 +55,7 @@ from relax.engine.sft.dataset.raw_text import _render_raw_text_concat, raw_text_
 from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
 from relax.utils.chat_template import THINKING_KEYS, merge_chat_template_kwargs
 from relax.utils.data.kimi_k3 import encode_kimi_k3_sft, is_kimi_k3_tokenizer, make_kimi_k3_sft_request
+from relax.utils.data.muse_glimmer import is_muse_glimmer_chat_template, normalize_muse_glimmer_messages
 from relax.utils.data.qwen4 import encode_qwen4_sft, qwen4_chat_encoder
 from relax.utils.logging_utils import get_logger
 
@@ -64,6 +67,7 @@ _CHAT_TEMPLATE_PATCHERS = (
     try_patch_gemma4_thinking,
     try_patch_glm53_chat_template,
     try_patch_minimax_chat_template,
+    try_patch_hy4_chat_template,
 )
 _FALLBACK_WARNED: set[int] = set()  # tokenizer id → warned once
 _EMPTY_THINK_UNSUPPORTED_WARNED: set[int] = set()  # tokenizer id → warned once
@@ -250,6 +254,7 @@ def _render_with_assistant_mask(
         normalize_deepseek_reasoning=normalize_deepseek_reasoning,
         normalize_qwen38_reasoning=normalize_qwen38_reasoning,
         normalize_mimo_reasoning=_is_mimo_chat_template(effective_template),
+        normalize_muse_glimmer=is_muse_glimmer_chat_template(effective_template),
         mask_reasoning=mask_reasoning,
     )
     result = tokenizer.apply_chat_template(
@@ -273,9 +278,13 @@ def _render_with_assistant_mask(
     last_user_index = max((i for i, msg in enumerate(sample.messages) if msg.role == "user"), default=-1)
     # Last-turn masking already excludes all earlier rounds. Only exclusions
     # inside the retained round need additional per-message span projection.
-    needs_message_exclusions = _ASSISTANT_LEARN not in template_kwargs and any(
-        not msg.learn and msg.role in _ASSISTANT_MASKED_ROLES and (not last_turn_only or i > last_user_index)
-        for i, msg in enumerate(sample.messages)
+    needs_message_exclusions = (
+        _ASSISTANT_LEARN not in template_kwargs
+        and HY4_LEARN not in template_kwargs
+        and any(
+            not msg.learn and msg.role in _ASSISTANT_MASKED_ROLES and (not last_turn_only or i > last_user_index)
+            for i, msg in enumerate(sample.messages)
+        )
     )
     if needs_message_exclusions or mask_reasoning:
         # Keep HF's exact generation boundaries, intersecting with message
@@ -717,10 +726,76 @@ class _GLMDialect:
         return _MsgSpan(start, learn_end, end)
 
 
+class _MuseGlimmerDialect:
+    """Muse Glimmer ATEM turn boundaries: ``<|start|>{role}...<|eot|>`` / ``<|eom|>``."""
+
+    name = "muse_glimmer"
+    _START = "<|start|>"
+    _MESSAGE = "<|message|>"
+    _EOT = "<|eot|>"
+    _EOM = "<|eom|>"
+
+    def matches(self, template: str | None) -> bool:
+        return isinstance(template, str) and "<|start|>assistant to=" in template
+
+    def _find_role_header(self, text: str, cursor: int, role: str) -> int:
+        marker = f"{self._START}{role}"
+        pos = cursor
+        while True:
+            found = text.find(marker, pos)
+            if found < 0:
+                return -1
+            after = found + len(marker)
+            if after >= len(text) or text[after] in (" ", "\n", "\t", "<"):
+                return found
+            pos = found + 1
+
+    def locate(self, text: str, cursor: int, msg: CanonicalMessage) -> _MsgSpan:
+        role = "assistant" if msg.role == "function_call" else msg.role
+        start = self._find_role_header(text, cursor, role)
+        if start < 0:
+            raise RuntimeError(
+                f"could not locate {msg.role!r} message (header {self._START + role!r}) "
+                f"in Muse Glimmer rendered chat starting at char {cursor}"
+            )
+        header_end = start + len(self._START) + len(role)
+        msg_tag = text.find(self._MESSAGE, header_end)
+        next_start = text.find(self._START, header_end)
+        if msg_tag >= 0 and (next_start < 0 or msg_tag < next_start):
+            learn_start = msg_tag + len(self._MESSAGE)
+        else:
+            learn_start = header_end + (1 if text[header_end : header_end + 1] == "\n" else 0)
+
+        scan = learn_start
+        while True:
+            eot = text.find(self._EOT, scan)
+            eom = text.find(self._EOM, scan)
+            candidates = [p for p in (eot, eom) if p >= 0]
+            if not candidates:
+                end = len(text)
+                return _MsgSpan(learn_start, end, end)
+            stop = min(candidates)
+            is_eom = stop == eom
+            end = stop + len(self._EOM if is_eom else self._EOT)
+            if role == "assistant" and is_eom:
+                # One assistant turn can chain multiple channels (to=self -> to=user / to=tool_call).
+                ws_end = end
+                while ws_end < len(text) and text[ws_end] in (" ", "\n", "\t"):
+                    ws_end += 1
+                if text.startswith(f"{self._START}assistant", ws_end):
+                    scan = ws_end + len(f"{self._START}assistant")
+                    continue
+            return _MsgSpan(learn_start, end, end)
+
+
 # ChatML is the implicit default: unknown non-ChatML templates degrade to it
 # rather than mis-parsing. Non-default dialects are sniffed from the effective
 # template first.
-_NON_DEFAULT_DIALECTS: tuple[_ChatTemplateDialect, ...] = (_DeepSeekV4Dialect(), _GLMDialect())
+_NON_DEFAULT_DIALECTS: tuple[_ChatTemplateDialect, ...] = (
+    _DeepSeekV4Dialect(),
+    _GLMDialect(),
+    _MuseGlimmerDialect(),
+)
 _DEFAULT_DIALECT: _ChatTemplateDialect = _ChatMLDialect()
 
 
@@ -796,6 +871,7 @@ def _prepare_chat_messages(
     normalize_deepseek_reasoning: bool = False,
     normalize_qwen38_reasoning: bool = False,
     normalize_mimo_reasoning: bool = False,
+    normalize_muse_glimmer: bool = False,
     mask_reasoning: bool = False,
 ) -> tuple[list[dict[str, Any]], dict]:
     """Prepare template input, including the ms-swift non-thinking prefix.
@@ -817,6 +893,8 @@ def _prepare_chat_messages(
         normalize_mimo_reasoning=normalize_mimo_reasoning,
         mask_reasoning=mask_reasoning,
     )
+    if normalize_muse_glimmer:
+        messages = normalize_muse_glimmer_messages(messages)
     if _ASSISTANT_LEARN in template_kwargs:
         # MiniMax renders only assistant turns, including legacy function calls.
         for message in messages:
@@ -940,6 +1018,7 @@ def _render_per_message_fallback(
         ),
         normalize_qwen38_reasoning=qwen38_template,
         normalize_mimo_reasoning=mimo_template,
+        normalize_muse_glimmer=deepseek_dialect.name == "muse_glimmer",
         mask_reasoning=mask_reasoning,
     )
     rendered_text = tokenizer.apply_chat_template(msgs, tools=sample.tools, tokenize=False, **extra_kwargs)
@@ -996,8 +1075,8 @@ def _render_per_message_fallback(
     if mask_reasoning:
         if dialect.name.startswith("gemma4"):
             dialect = _GEMMA4
-        elif deepseek_dialect.name != "deepseek_v4" and "<|im_start|>" not in rendered_text:
-            raise ValueError("Reasoning masking requires a ChatML, DeepSeek-V4, or Gemma4 chat template")
+        elif deepseek_dialect.name not in ("deepseek_v4", "muse_glimmer") and "<|im_start|>" not in rendered_text:
+            raise ValueError("Reasoning masking requires a ChatML, DeepSeek-V4, Gemma4, or Muse Glimmer chat template")
     if (
         not message_selection_only
         and dialect.name.startswith("gemma4")
@@ -1029,11 +1108,17 @@ def _render_per_message_fallback(
                     char_mask[span.learn_start : span.span_end] = b"\x01" * (span.span_end - span.learn_start)
                 cursor = max(cursor, span.next_cursor)
             continue
-        if deepseek_dialect.name in ("deepseek_v4", "glm"):
+        if deepseek_dialect.name in ("deepseek_v4", "glm", "muse_glimmer"):
             span = deepseek_dialect.locate(boundary_text, cursor, msg)
             if msg.learn and (not last_turn_only or msg_idx in last_round_learn_indices):
                 mask_start = cursor if message_selection_only else span.learn_start
-                if msg.role == "assistant" and (mask_reasoning or skip_glm_empty_think):
+                if deepseek_dialect.name == "muse_glimmer" and msg.role == "assistant" and mask_reasoning:
+                    turn_slice = rendered_text[cursor : span.span_end]
+                    self_marker = "to=self<|message|>"
+                    if self_marker in turn_slice:
+                        eom_rel = turn_slice.find("<|eom|>", turn_slice.find(self_marker))
+                        mask_start = cursor + eom_rel + len("<|eom|>") if eom_rel >= 0 else span.span_end
+                elif msg.role == "assistant" and (mask_reasoning or skip_glm_empty_think):
                     # The dialect skips the opener by default; recover its
                     # start to locate the complete leading reasoning block.
                     reasoning = msgs[msg_idx].get("reasoning_content")
@@ -1359,9 +1444,12 @@ def _resolve_sft_template_kwargs(
     *,
     tokenizer,
     apply_chat_template_kwargs: dict | None,
+    add_generation_prompt: bool = False,
 ) -> TemplatePatchResult:
     """Merge template kwargs and apply the unique matching model adapter."""
     merged = _merge_per_sample_kwargs(sample, apply_chat_template_kwargs, tokenizer)
+    if add_generation_prompt:
+        merged = {**merged, "add_generation_prompt": True}
     effective_template = merged.get("chat_template") or getattr(tokenizer, "chat_template", None)
     return apply_chat_template_patchers(
         sample,
@@ -1514,10 +1602,33 @@ def render_with_loss_mask(
     ``RELAX_SFT_RAW_TEXT_CONCAT=1`` bypasses chat templates for upstream
     raw-text comparison recipes.
     """
+    ids, mask, postprocessor = render_for_training(
+        sample,
+        tokenizer=tokenizer,
+        apply_chat_template_kwargs=apply_chat_template_kwargs,
+        last_turn_only=last_turn_only,
+        ignore_empty_think=ignore_empty_think,
+        mask_reasoning=mask_reasoning,
+    )
+    if postprocessor is not None:
+        ids, mask, _ = postprocessor.finalize(ids, mask, None, tokenizer)
+    return ids, mask
+
+
+def render_for_training(
+    sample: CanonicalSample,
+    *,
+    tokenizer,
+    apply_chat_template_kwargs: dict | None = None,
+    last_turn_only: bool = False,
+    ignore_empty_think: bool = False,
+    mask_reasoning: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, TemplatePostprocessor | None]:
+    """Return the mask and any deferred cleanup from the same resolved template."""
     if raw_text_concat_enabled():
         if mask_reasoning:
             raise ValueError("Reasoning masking is unsupported with raw-text concatenation")
-        return _render_raw_text_concat(sample, tokenizer=tokenizer)
+        return (*_render_raw_text_concat(sample, tokenizer=tokenizer), None)
     if qwen4_chat_encoder(tokenizer) is not None:
         kwargs = _merge_per_sample_kwargs(
             sample, apply_chat_template_kwargs, tokenizer, thinking_key="enable_thinking"
@@ -1539,7 +1650,7 @@ def render_with_loss_mask(
             mask_reasoning=mask_reasoning,
             ignore_empty_think=ignore_empty_think,
         )
-        return torch.tensor(ids, dtype=torch.long), torch.tensor(mask, dtype=torch.long)
+        return torch.tensor(ids, dtype=torch.long), torch.tensor(mask, dtype=torch.long), None
     if is_kimi_k3_tokenizer(tokenizer):
         if mask_reasoning:
             raise ValueError("Reasoning masking is not implemented for the Kimi K3 encoder")
@@ -1550,12 +1661,14 @@ def render_with_loss_mask(
             ignore_empty_think=ignore_empty_think,
         )
         ids, mask = encode_kimi_k3_sft(tokenizer, request)
-        return torch.tensor(ids, dtype=torch.long), torch.tensor(mask, dtype=torch.long)
+        return torch.tensor(ids, dtype=torch.long), torch.tensor(mask, dtype=torch.long), None
     patch_result = _resolve_sft_template_kwargs(
         sample,
         tokenizer=tokenizer,
         apply_chat_template_kwargs=apply_chat_template_kwargs,
     )
+    if mask_reasoning and patch_result.patch_name == "hy4_base":
+        raise ValueError("HY4 does not support masking reasoning separately")
     merged = patch_result.kwargs
     effective_template = patch_result.template
     # Effective template is the override if provided, else the tokenizer's
@@ -1578,7 +1691,7 @@ def render_with_loss_mask(
                 "preserving its assistant-mask path."
             )
             _EMPTY_THINK_UNSUPPORTED_WARNED.add(tok_id)
-        return _render_with_assistant_mask(
+        ids, mask = _render_with_assistant_mask(
             sample,
             tokenizer=tokenizer,
             apply_chat_template_kwargs=merged,
@@ -1589,6 +1702,7 @@ def render_with_loss_mask(
             mask_reasoning=mask_reasoning,
             ignore_empty_think=ignore_empty_think,
         )
+        return ids, mask, patch_result.postprocessor
 
     if has_generation_marker:
         logger.debug("Using per-message SFT loss_mask to exclude empty thinking while preserving input boundaries.")
@@ -1600,7 +1714,7 @@ def render_with_loss_mask(
             "(This warning is shown once per tokenizer instance.)"
         )
         _FALLBACK_WARNED.add(tok_id)
-    return _render_per_message_fallback(
+    ids, mask = _render_per_message_fallback(
         sample,
         tokenizer=tokenizer,
         apply_chat_template_kwargs=merged,
@@ -1609,6 +1723,7 @@ def render_with_loss_mask(
         ignore_empty_think=ignore_empty_think,
         mask_reasoning=mask_reasoning,
     )
+    return ids, mask, patch_result.postprocessor
 
 
 def _prepare_sft_chat(
@@ -1617,21 +1732,25 @@ def _prepare_sft_chat(
     tokenizer: Any,
     apply_chat_template_kwargs: dict | None,
     last_turn_only: bool,
-) -> tuple[list[dict[str, Any]], dict]:
+    add_generation_prompt: bool = False,
+) -> tuple[list[dict[str, Any]], dict, TemplatePostprocessor | None]:
     """Prepare SFT history and template options for training or prediction."""
     patch_result = _resolve_sft_template_kwargs(
         sample,
         tokenizer=tokenizer,
         apply_chat_template_kwargs=apply_chat_template_kwargs,
+        add_generation_prompt=add_generation_prompt,
     )
-    return _prepare_chat_messages(
+    messages, kwargs = _prepare_chat_messages(
         sample,
         patch_result.kwargs,
         last_turn_only=last_turn_only,
         normalize_deepseek_reasoning=_EMBEDDED_THINK_INDICES_KEY in patch_result.kwargs,
         normalize_qwen38_reasoning=is_qwen38_chat_template(patch_result.template),
         normalize_mimo_reasoning=_is_mimo_chat_template(patch_result.template),
+        normalize_muse_glimmer=is_muse_glimmer_chat_template(patch_result.template),
     )
+    return messages, kwargs, patch_result.postprocessor
 
 
 def render_to_text(
@@ -1648,12 +1767,28 @@ def render_to_text(
     expands those placeholders to per-image-grid token runs and produces the
     ``input_ids`` the model actually consumes.
     """
+    return render_text_with_postprocessor(
+        sample,
+        tokenizer=tokenizer,
+        apply_chat_template_kwargs=apply_chat_template_kwargs,
+        last_turn_only=last_turn_only,
+    )[0]
+
+
+def render_text_with_postprocessor(
+    sample: CanonicalSample,
+    *,
+    tokenizer,
+    apply_chat_template_kwargs: dict | None = None,
+    last_turn_only: bool = False,
+) -> tuple[str, TemplatePostprocessor | None]:
+    """Keep processor text and deferred token cleanup from the same template."""
     if is_kimi_k3_tokenizer(tokenizer):
         request = make_kimi_k3_sft_request(sample, apply_chat_template_kwargs, last_turn_only=last_turn_only)
         return tokenizer.apply_chat_template(
             request["messages"], tools=request["tools"], tokenize=False, **request["kwargs"]
-        )
-    messages, template_kwargs = _prepare_sft_chat(
+        ), None
+    messages, template_kwargs, postprocessor = _prepare_sft_chat(
         sample,
         tokenizer=tokenizer,
         apply_chat_template_kwargs=apply_chat_template_kwargs,
@@ -1664,7 +1799,7 @@ def render_to_text(
         tools=sample.tools,
         tokenize=False,
         **template_kwargs,
-    )
+    ), postprocessor
 
 
 def align_glm_sft_media(
@@ -1677,7 +1812,7 @@ def align_glm_sft_media(
 ) -> CanonicalSample:
     if not has_reorderable_tool_media(sample):
         return sample
-    messages, template_kwargs = _prepare_sft_chat(
+    messages, template_kwargs, _ = _prepare_sft_chat(
         sample,
         tokenizer=tokenizer,
         apply_chat_template_kwargs=apply_chat_template_kwargs,

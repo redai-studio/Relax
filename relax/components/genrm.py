@@ -19,17 +19,27 @@ from typing import Any
 import httpx
 import ray
 from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, model_validator
 from ray import serve
 from ray.serve.schema import LoggingConfig
 
 from relax.backends.sglang.genrm_router import GenRMRoute, prepare_chat_request
 from relax.components.base import Base
 from relax.components.rollout_judge_backend import JudgeGenerationError, RolloutJudgeBackend
+from relax.components.scale_api import (
+    CancelAllScaleOutRequestsRequest,
+    CancelAllScaleOutRequestsResponse,
+    CancelResponse,
+    ScaleInAPIRequest,
+)
+from relax.core.node_group_affinity import genrm_elastic_enabled
 from relax.distributed.ray.placement_group import create_genrm_managers
+from relax.distributed.ray.rollout_scale_types import ScaleInStatus, ScaleOutStatus, is_scale_request_terminal
 from relax.utils.chat_template import encode_generation_ids
 from relax.utils.data.processing_utils import load_tokenizer
 from relax.utils.env import Envs
+from relax.utils.genrm_client import GENRM_KEEPALIVE_EXPIRY, GenRMUnavailable, genrm_request_lease, trace_genrm_request
 from relax.utils.logging_utils import get_logger
 
 
@@ -42,6 +52,23 @@ logger = get_logger(__name__)
 # on its event loop. Keep admission bounded instead of queueing inside that pool.
 GENRM_SERVE_MAX_ONGOING_REQUESTS = Envs.GENRM_SERVE_MAX_ONGOING_REQUESTS
 _GENRM_HTTP_MAX_CONNECTIONS = 2048
+
+
+async def _wait_for_scale_rpc(ref, timeout: float | None) -> dict | None:
+    if timeout is None:
+        return await ref
+    # wait_for can return a value from an RPC that suppressed cancellation.
+    # Decide the timeout before cancelling, even if the event loop timer fired early.
+    task = asyncio.ensure_future(ref)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+        if not done:
+            raise asyncio.TimeoutError
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        task.cancel()
+        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        raise
+    return task.result()
 
 
 def _validate_genrm_concurrency(max_ongoing_requests: int) -> None:
@@ -103,6 +130,25 @@ class GenerateResponse(BaseModel):
     weight_epoch: int | None = None
 
 
+class GenRMScaleRequest(BaseModel):
+    model_name: str | None = None
+    num_replicas: int = Field(ge=1, strict=True)
+    timeout_secs: float = Field(default=300, gt=0, allow_inf_nan=False)
+    wait: bool = True
+
+
+class GenRMScaleInRequest(GenRMScaleRequest, ScaleInAPIRequest):
+    """Scale in by target count or by elastic engine URL."""
+
+    num_replicas: int = Field(default=0, ge=0, strict=True)
+
+    @model_validator(mode="after")
+    def require_target(self) -> "GenRMScaleInRequest":
+        if not self.num_replicas and not self.engine_urls:
+            raise ValueError("Specify a positive num_replicas or engine_urls")
+        return self
+
+
 class _RouteCache:
     """Resolve one manager-owned endpoint per instance without blocking Serve."""
 
@@ -147,6 +193,7 @@ class GenRM(Base):
     """
 
     rollout_backend: RolloutJudgeBackend | None = None
+    _elastic = False
 
     def __init__(
         self,
@@ -175,6 +222,7 @@ class GenRM(Base):
             _GENRM_HTTP_MAX_CONNECTIONS,
         )
         self.config = config
+        self._elastic = genrm_elastic_enabled(config)
         self.healthy = healthy
         self.role = role
 
@@ -186,15 +234,15 @@ class GenRM(Base):
 
         # Shared HTTP client for engine calls (avoids per-request connection overhead).
         # Raise pool limits well above httpx's default 100 so one replica can fan out
-        # many concurrent engine requests; keepalive_expiry >> the default 5s so
-        # idle-then-reused connections aren't reaped mid-burst (avoids ReadError/500).
+        # many concurrent engine requests.
         self._http_client = httpx.AsyncClient(
             timeout=1800,
+            event_hooks={"request": [trace_genrm_request]},
             trust_env=False,
             limits=httpx.Limits(
                 max_connections=_GENRM_HTTP_MAX_CONNECTIONS,
                 max_keepalive_connections=max_idle,
-                keepalive_expiry=600,
+                keepalive_expiry=GENRM_KEEPALIVE_EXPIRY,
             ),
         )
 
@@ -236,7 +284,11 @@ class GenRM(Base):
         """
         return None
 
-    @app.post("/generate", response_model_exclude_none=True)
+    @app.post(
+        "/generate",
+        response_model_exclude_none=True,
+        responses={503: {"description": "GenRM is temporarily unavailable. Retry the request."}},
+    )
     async def generate(self, request: GenerateRequest) -> GenerateResponse:
         """Generate response for given chat messages.
 
@@ -273,6 +325,8 @@ class GenRM(Base):
             text = await self._call_engine(request.route_key, messages, request.sampling_params)
             return GenerateResponse(response=text.strip())
 
+        except HTTPException:
+            raise
         except Exception as e:
             self._logger.error(f"GenRM generation failed (route_key={request.route_key}): {e}")
             raise
@@ -304,6 +358,8 @@ class GenRM(Base):
             raise HTTPException(status_code=400, detail="Invalid Judge request") from error
         if self.rollout_backend is not None:
             return await self._rollout_chat(payload)
+        if self._elastic:
+            raise HTTPException(status_code=404, detail="Use /generate for elastic GenRM")
         if not isinstance(payload, dict):
             raise HTTPException(status_code=400, detail="Expected a chat request")
         route_key = payload.pop("route_key", None)
@@ -313,7 +369,7 @@ class GenRM(Base):
             key = self._resolve_instance_key(route_key)
         except RuntimeError as error:
             raise HTTPException(status_code=422, detail="Unknown GenRM route_key") from error
-        return await self._post_to_router(
+        return await self._post_generation(
             key, "/v1/chat/completions", payload, routing_key=request.headers.get("X-SMG-Routing-Key")
         )
 
@@ -367,30 +423,22 @@ class GenRM(Base):
             input_ids = await self._encode_text_messages(key, messages, chat_template_kwargs)
             payload = {"input_ids": input_ids, "sampling_params": sampling}
 
-        output = await self._post_to_router(key, path, payload)
+        output = await self._post_generation(key, path, payload)
         if has_image:
             return output["choices"][0]["message"]["content"] or ""
         return output.get("text", "")
 
-    async def _post_to_router(
+    async def _post_generation(
         self, key: str, path: str, payload: dict[str, Any], *, routing_key: str | None = None
     ) -> dict[str, Any]:
-        cache = self._routes[key]
         attempts = max(1, Envs.GENRM_ENGINE_RETRY_ATTEMPTS)
         for attempt in range(1, attempts + 1):
-            route = await cache.get(self.genrm_managers[key])
-            data = payload
-            if path == "/v1/chat/completions":
-                try:
-                    data = prepare_chat_request(payload, route.model)
-                except ValueError as error:
-                    raise HTTPException(status_code=400, detail=str(error)) from error
             try:
-                response = await self._http_client.post(
-                    route.url + path, json=data, headers=route.headers(routing_key)
-                )
-                response.raise_for_status()
-                return response.json()
+                if self._elastic:
+                    return await self._post_leased(key, path, payload)
+                return await self._post_to_router(key, path, payload, routing_key)
+            except GenRMUnavailable as error:
+                raise HTTPException(status_code=503, detail=str(error), headers={"Retry-After": "1"}) from error
             except httpx.HTTPStatusError as error:
                 status = error.response.status_code
                 if 400 <= status < 500:
@@ -399,12 +447,203 @@ class GenRM(Base):
                 if status < 500 or attempt == attempts:
                     raise
             except httpx.TransportError:
-                cache.invalidate(route)
                 if attempt == attempts:
                     raise
-            # The router has retries disabled. Re-enter its load balancer once per attempt.
             await asyncio.sleep(0.3 * attempt)
         raise RuntimeError("GenRM retry budget exhausted")
+
+    async def _post_to_router(
+        self, key: str, path: str, payload: dict[str, Any], routing_key: str | None
+    ) -> dict[str, Any]:
+        cache = self._routes[key]
+        route = await cache.get(self.genrm_managers[key])
+        if path == "/v1/chat/completions":
+            try:
+                payload = prepare_chat_request(payload, route.model)
+            except ValueError as error:
+                raise HTTPException(status_code=400, detail=str(error)) from error
+        try:
+            response = await self._http_client.post(route.url + path, json=payload, headers=route.headers(routing_key))
+        except httpx.TransportError:
+            cache.invalidate(route)
+            raise
+        response.raise_for_status()
+        return response.json()
+
+    async def _post_leased(self, key: str, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        # Elastic scale-in must be able to fence the exact replica that accepted a request.
+        async with genrm_request_lease(self.genrm_managers[key]) as lease:
+            lease.dispatched = True
+            try:
+                resp = await self._http_client.post(
+                    f"{lease.url}{path}",
+                    json={**payload, "rid": lease.request_id},
+                    headers={"x-relax-genrm-rid": lease.request_id},
+                )
+                resp.raise_for_status()
+            except httpx.HTTPStatusError as error:
+                if not lease.observe_error(error):
+                    raise
+            else:
+                output = resp.json()
+                if lease.observe_response(output) != "abort":
+                    return output
+        raise HTTPException(status_code=503, detail="GenRM generation was interrupted", headers={"Retry-After": "1"})
+
+    def _scale_manager(self, model_name: str | None) -> tuple[str, Any]:
+        try:
+            key = self._resolve_instance_key(model_name)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return key, self.genrm_managers[key]
+
+    def _scale_managers(self, model_name: str | None) -> dict[str, Any]:
+        if model_name is None:
+            return self.genrm_managers
+        key, manager = self._scale_manager(model_name)
+        return {key: manager}
+
+    @app.get("/engines")
+    async def engines(self, model_name: str | None = None) -> dict:
+        managers = self._scale_managers(model_name)
+        refs = [manager.describe_genrm.remote() for manager in managers.values()]
+        results = await asyncio.gather(*refs, return_exceptions=True)
+        models = {}
+        issues = []
+        for key, capacity in zip(managers, results, strict=True):
+            if isinstance(capacity, BaseException):
+                issues.append({"scope": key, "reason": "discovery_error"})
+                continue
+            engine_rows = capacity.pop("engines")
+            models[key] = {**capacity, "engine_groups": [{"engines": engine_rows}]}
+        return {"role": "genrm", "models": models, "observation": {"complete": not issues, "issues": issues}}
+
+    async def _scale(self, direction: str, request: GenRMScaleRequest) -> Any:
+        key, manager = self._scale_manager(request.model_name)
+        options = {}
+        if isinstance(request, GenRMScaleInRequest):
+            options = {"engine_urls": tuple(request.engine_urls), "force": request.force, "dry_run": request.dry_run}
+        deadline = time.monotonic() + request.timeout_secs
+        request_id = None
+
+        def remaining() -> float:
+            budget = deadline - time.monotonic()
+            if budget <= 0:
+                raise asyncio.TimeoutError
+            return budget
+
+        try:
+            timeout = remaining() if request.wait else None
+            receipt = manager.request_scale.remote(direction, request.num_replicas, request.timeout_secs, **options)
+            result = await _wait_for_scale_rpc(receipt, timeout)
+            request_id = result.get("request_id")
+            if request.wait:
+                remaining()
+            if result["status"] == "INVALID":
+                raise HTTPException(status_code=400, detail=result["error_message"])
+            if result["status"] == "CONFLICT":
+                raise HTTPException(status_code=409, detail=result["error_message"])
+            if request.wait and result["status"] != "NOOP":
+                interval = min(0.25, request.timeout_secs / 4)
+                while not is_scale_request_terminal(f"scale_{direction}", result["status"]):
+                    await asyncio.sleep(min(interval, remaining()))
+                    timeout = remaining()
+                    result = await _wait_for_scale_rpc(manager.get_scale_status.remote(direction, request_id), timeout)
+                    remaining()  # A late terminal result must not beat the timeout callback.
+                    if result is None:
+                        raise HTTPException(status_code=404, detail=f"Unknown GenRM operation {request_id}")
+        except asyncio.TimeoutError as exc:
+            if not request.wait:
+                raise
+            raise HTTPException(status_code=504, detail={"request_id": request_id, "model_name": key}) from exc
+        result["model_name"] = key
+        if result["status"] == "FAILED":
+            return JSONResponse(result, status_code=503)
+        return result
+
+    @app.post("/scale_out")
+    async def scale_out(self, request: GenRMScaleRequest) -> Any:
+        return await self._scale("out", request)
+
+    @app.post("/scale_in")
+    async def scale_in(self, request: GenRMScaleInRequest) -> Any:
+        return await self._scale("in", request)
+
+    @staticmethod
+    def _validate_scale_filter(direction: str, status: str | None) -> None:
+        statuses = ScaleOutStatus if direction == "out" else ScaleInStatus
+        if status is not None and status not in {state.value for state in statuses}:
+            raise HTTPException(status_code=400, detail=f"Invalid scale-{direction} status: {status!r}")
+
+    async def _list_scale_requests(self, direction: str, model_name: str | None, status: str | None) -> dict:
+        self._validate_scale_filter(direction, status)
+        managers = self._scale_managers(model_name)
+        replies = await asyncio.gather(
+            *(manager.list_genrm_scale_requests.remote(direction, status) for manager in managers.values())
+        )
+        operations = [{**row, "model_name": key} for key, rows in zip(managers, replies, strict=True) for row in rows]
+        operations.sort(key=lambda row: row["created_at"], reverse=True)
+        return {
+            "requests": operations,
+            "total_count": len(operations),
+            "model_name": model_name,
+            "status_filter": status,
+        }
+
+    @app.get("/scale_out")
+    async def list_scale_out_requests(self, model_name: str | None = None, status: str | None = None) -> dict:
+        return await self._list_scale_requests("out", model_name, status)
+
+    @app.get("/scale_in")
+    async def list_scale_in_requests(self, model_name: str | None = None, status: str | None = None) -> dict:
+        return await self._list_scale_requests("in", model_name, status)
+
+    async def _scale_status(self, direction: str, request_id: str, model_name: str | None) -> dict:
+        for key, manager in self._scale_managers(model_name).items():
+            result = await manager.get_scale_status.remote(direction, request_id)
+            if result is not None:
+                return {**result, "model_name": key}
+        raise HTTPException(status_code=404, detail=f"Unknown GenRM operation {request_id}")
+
+    @app.get("/scale_out/{request_id}")
+    async def scale_out_status(self, request_id: str, model_name: str | None = None) -> dict:
+        return await self._scale_status("out", request_id, model_name)
+
+    @app.get("/scale_in/{request_id}")
+    async def scale_in_status(self, request_id: str, model_name: str | None = None) -> dict:
+        return await self._scale_status("in", request_id, model_name)
+
+    @app.post("/scale_out/{request_id}/cancel")
+    async def cancel_scale_out(self, request_id: str, model_name: str | None = None) -> CancelResponse:
+        for manager in self._scale_managers(model_name).values():
+            result = await manager.cancel_genrm_scale_out.remote(request_id)
+            if result is not None:
+                if "error" in result:
+                    raise HTTPException(status_code=400, detail=result["error"])
+                return CancelResponse(request_id=request_id, status=result["status"], message="Cancellation accepted")
+        raise HTTPException(status_code=404, detail=f"Unknown GenRM operation {request_id}")
+
+    @app.post("/scale_out_cancel")
+    async def cancel_all_scale_out_requests(
+        self, request: CancelAllScaleOutRequestsRequest
+    ) -> CancelAllScaleOutRequestsResponse:
+        self._validate_scale_filter("out", request.status_filter)
+        managers = self._scale_managers(request.model_name)
+        replies = await asyncio.gather(
+            *(
+                manager.cancel_genrm_scale_out_requests.remote(request.status_filter, request.dry_run)
+                for manager in managers.values()
+            )
+        )
+        succeeded = [request_id for result in replies for request_id in result["succeeded"]]
+        skipped = [row for result in replies for row in result["skipped"]]
+        return CancelAllScaleOutRequestsResponse(
+            succeeded=succeeded,
+            skipped=skipped,
+            total_count=len(succeeded) + len(skipped),
+            dry_run=request.dry_run,
+            filters={"model_name": request.model_name, "status_filter": request.status_filter},
+        )
 
     @app.get("/health")
     async def health(self) -> dict:
@@ -415,7 +654,7 @@ class GenRM(Base):
         instances = {}
         for key, manager in self.genrm_managers.items():
             try:
-                is_healthy = ray.get(manager.health_check.remote())
+                is_healthy = await manager.health_check.remote()
                 instances[key] = {"status": "healthy" if is_healthy else "unhealthy"}
             except Exception as e:
                 self._logger.error(f"GenRM health check failed for instance '{key}': {e}")
@@ -468,6 +707,29 @@ class GenRM(Base):
         """Offload genRM model weights from GPU, for every instance."""
         self._logger.info("GenRM offload requested")
         ray.get([m.offload.remote() for m in self.genrm_managers.values()])
+
+    async def dispose_genrm(self, *, force: bool = False) -> None:
+        results = []
+
+        async def dispose(manager):
+            # Stay within the controller's 70s limit, including the 60s replica drain.
+            try:
+                await asyncio.wait_for(manager.stop_genrm_admission.remote(), timeout=5)
+            except Exception as exc:
+                results.append(exc)
+            await asyncio.wait_for(manager.shutdown.remote(force=force), timeout=62)
+
+        try:
+            calls = (dispose(manager) for manager in self.genrm_managers.values())
+            results.extend(await asyncio.gather(*calls, return_exceptions=True))
+        finally:
+            try:
+                await self._http_client.aclose()
+            except Exception as exc:
+                results.append(exc)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
 
 # ── Compatibility wrapper for old imports ─────────────────────────────────

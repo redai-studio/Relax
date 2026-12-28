@@ -13,16 +13,7 @@ import httpx
 import pytest
 from fastapi import HTTPException
 
-
-try:
-    import relax.components.genrm as genrm_module
-
-    HAS_DEPS = True
-except ImportError:
-    HAS_DEPS = False
-
-
-pytestmark = pytest.mark.skipif(not HAS_DEPS, reason="requires ray[serve] + relax deps")
+import relax.components.genrm as genrm_module
 
 
 def _route(name, port=8000):
@@ -32,7 +23,7 @@ def _route(name, port=8000):
 
 
 def _replica(**routes):
-    replica = object.__new__(genrm_module.GenRM.func_or_class)
+    replica = object.__new__(genrm_module.GenRM.func_or_class.__mro__[1])
     replica.genrm_managers = {
         key: SimpleNamespace(get_genrm_route=SimpleNamespace(remote=AsyncMock(return_value=route)))
         for key, route in routes.items()
@@ -153,7 +144,7 @@ async def test_retryable_status_reenters_load_balancer_without_rediscovery(monke
 
 class TestManagerLookup:
     def test_selects_manager_by_route_key(self):
-        cls = genrm_module.GenRM.func_or_class
+        cls = genrm_module.GenRM.func_or_class.__mro__[1]
         replica = object.__new__(cls)
         quality_manager = object()
         safety_manager = object()
@@ -163,7 +154,7 @@ class TestManagerLookup:
         assert replica.get_genrm_manager("safety") is safety_manager
 
     def test_omitted_route_key_requires_exactly_one_instance(self):
-        cls = genrm_module.GenRM.func_or_class
+        cls = genrm_module.GenRM.func_or_class.__mro__[1]
         replica = object.__new__(cls)
         manager = object()
         replica.genrm_managers = {"quality": manager}

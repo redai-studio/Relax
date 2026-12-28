@@ -17,29 +17,20 @@ builtin ``ConnectionError``, so it has to be listed explicitly.
 from __future__ import annotations
 
 import asyncio
+from threading import Event
 from types import SimpleNamespace
 
 import httpx
 import pytest
+import ray
 import requests
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-
-try:
-    import ray
-
-    from relax.backends.sglang import genrm_router
-    from relax.backends.sglang.sglang_engine import GenRMEngine
-    from relax.distributed.ray.genrm import GenRMManager, _is_engine_dead
-    from relax.distributed.ray.multi_engine_manager import MultiEngineManager
-
-    HAS_DEPS = True
-except ImportError:
-    HAS_DEPS = False
-
-
-pytestmark = pytest.mark.skipif(not HAS_DEPS, reason="requires ray + the full relax training deps")
+from relax.backends.sglang import genrm_router
+from relax.backends.sglang.sglang_engine import GenRMEngine
+from relax.distributed.ray.genrm import GenRMManager, _is_engine_dead
+from relax.distributed.ray.multi_engine_manager import MultiEngineManager
 
 
 def _ray_task_error(cause: BaseException) -> BaseException:
@@ -218,6 +209,8 @@ def _local_manager(monkeypatch):
     MultiEngineManager.__init__(
         manager, None, num_slots=4, nodes_per_engine=2, engine_actor_cls=GenRMEngine, skip_init=True
     )
+    manager._elastic = None
+    manager._maintenance_stop = Event()
     manager._router = genrm_router.ManagedGenRMRouter()
     monkeypatch.setattr(genrm_router, "get_host_info", lambda: ("localhost", "127.0.0.1"))
     monkeypatch.setattr(ray, "get", lambda value, **kwargs: value)
