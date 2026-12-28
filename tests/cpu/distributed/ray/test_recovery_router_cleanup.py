@@ -388,6 +388,45 @@ def test_recovery_cleans_actor_dying_after_snapshot_before_next_rebuild(monkeypa
     assert group.all_engines[1] is not None
 
 
+def test_recovery_retires_unscheduled_elastic_replica_and_keeps_baseline(monkeypatch):
+    from relax.distributed.ray import rollout
+
+    args = make_mock_args(_relax_elastic_rollout_enabled=True)
+    baseline = make_engine_group(args=args)
+    baseline.pg = (object(), [0, 1], [0, 1])
+    group = make_engine_group(args=args, engines=[None], is_scaled_out=True, rank_offset=1)
+    group.pg = (object(), [0, 1], [0, 1])
+    group.skip_router_registration = True
+    group.engine_init_records[0] = rollout._EngineInitRecord(
+        {"url": "http://worker:15000"},
+        router_cleanup=rollout.RouterWorkerCleanup("dead-actor", actor_confirmed_dead=True),
+        dcs_unregistered=True,
+    )
+    server = make_rollout_server(engine_groups=[baseline, group])
+    manager = create_test_manager(args=args, servers={"default": server})
+    manager.rollout_id = 1
+    manager.rollout_engine_lock = object()
+    monitor = MagicMock()
+    monitor._engine_group = group
+    manager._health_monitors.append(monitor)
+    remove_pg = MagicMock()
+    monkeypatch.setattr(rollout.ray.util, "placement_group_table", lambda pg: {"state": "RESCHEDULING"})
+    monkeypatch.setattr(rollout.ray.util, "remove_placement_group", remove_pg)
+    monkeypatch.setattr(rollout, "remove_dead_router_worker", MagicMock(side_effect=[False, True]))
+    monkeypatch.setattr(group, "start_engines", MagicMock(side_effect=AssertionError("waiting on lost placement")))
+
+    manager.recover_rollout_engines()
+    remove_pg.assert_not_called()
+    assert server.engine_groups == [baseline, group]
+
+    engines, _, num_new, counts, offsets = manager.recover_rollout_engines()
+
+    assert (engines, num_new, counts, offsets) == (baseline.engines, 0, [2], [0])
+    assert server.engine_groups == [baseline]
+    monitor.stop.assert_called_once()
+    remove_pg.assert_called_once_with(group.pg[0])
+
+
 def test_recovery_waits_for_all_nodes_of_elastic_engine(monkeypatch):
     args = make_mock_args(rollout_num_gpus=16, rollout_num_gpus_per_engine=16, _relax_elastic_rollout_enabled=True)
     peer = make_mock_engine()
@@ -413,6 +452,7 @@ def test_recovery_waits_for_all_nodes_of_elastic_engine(monkeypatch):
     actor_class = MagicMock()
     create_actor = actor_class.options.return_value.remote
     create_actor.side_effect = lambda *_, rank, **__: replacements[rank]
+    monkeypatch.setattr(rollout.ray.util, "placement_group_table", lambda pg: {"state": "CREATED"})
     monkeypatch.setattr(rollout, "remove_dead_router_worker", finish_retiring_peer)
     monkeypatch.setattr(rollout, "find_available_port", lambda _: 15000)
     monkeypatch.setattr(rollout.ray, "remote", lambda _: actor_class)

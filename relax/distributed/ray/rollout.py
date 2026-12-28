@@ -879,8 +879,8 @@ class RolloutServer:
             raise ValueError(f"Heterogeneous nodes_per_engine across groups: {values}")
         return values.pop()
 
-    def recover(self):
-        """Recover dead engines across all active groups, overlapping init."""
+    def recover(self) -> list[EngineGroup]:
+        """Recover dead engines and return unscheduled elastic groups for retirement."""
         groups = list(self.engine_groups)
         dead_per_group = [[i for i, engine in enumerate(g.all_engines) if engine is None] for g in groups]
 
@@ -923,8 +923,9 @@ class RolloutServer:
                     logger.warning(
                         "[Recovery] Deferred recreation until dead engine cleanup: rank=%s", group.rank_offset + slot
                     )
-                    return
+                    return []
 
+        unscheduled = []
         all_handles = []
         port_cursors: dict[str, int] = {}
         groups_to_remove = []
@@ -961,6 +962,16 @@ class RolloutServer:
                         if dead_slots.issuperset(engine_slots):
                             dead_indices.extend(engine_slots)
                     dead_per_group[g_idx] = dead_indices
+                # Each scale-out replica owns its PG. A lost node leaves it rescheduling,
+                # so even the first port probe would block the entire weight update.
+                if dead_indices and len(dead_indices) == len(g.all_engines):
+                    state = ray.util.placement_group_table(g.pg[0]).get("state")
+                    if state != "CREATED":
+                        logger.warning("Retiring elastic replica at rank %s with PG state %s", g.rank_offset, state)
+                        unscheduled.append(g)
+                        dead_per_group[g_idx] = []
+                        g.num_new_engines = 0
+                        continue
                 handles, port_cursors = g.start_engines(port_cursors, slots=dead_indices)
             else:
                 handles, port_cursors = g.start_engines(port_cursors)
@@ -1005,6 +1016,8 @@ class RolloutServer:
             ray.get(
                 [engine.resume_memory_occupation.remote(tags=[GPU_MEMORY_TYPE_WEIGHTS]) for engine in new_engines_all]
             )
+
+        return unscheduled
 
     def offload(self):
         """Release memory occupation across all groups (concurrent)."""
@@ -2332,7 +2345,8 @@ class RolloutManager(ReloadableMixin):
             gpu_offsets = srv.engine_gpu_offsets if srv else []
             return engines, self.rollout_engine_lock, (srv.num_new_engines if srv else 0), gpu_counts, gpu_offsets
 
-        srv.recover()
+        for group in srv.recover():
+            self._cleanup_engine_groups(srv, target=group)
         return (
             srv.engines,
             self.rollout_engine_lock,
@@ -5421,12 +5435,13 @@ class RolloutManager(ReloadableMixin):
             logger.warning(f"[ScaleIn] Failed to unregister DCS for engine {engine_id}: {e}")
         await self._shutdown_engine_actors(group, engine_id, live_actors, shutdown_timeout)
 
-    def _cleanup_engine_groups(self, srv) -> None:
+    def _cleanup_engine_groups(self, srv, *, target: EngineGroup | None = None) -> None:
         with self._engine_lifecycle_lock:
             groups_to_remove = [
                 group
                 for group in srv.engine_groups
-                if group.lifecycle_status in (EngineGroupLifecycle.ACTIVE, EngineGroupLifecycle.DRAINING)
+                if (target is None or group is target)
+                and group.lifecycle_status in (EngineGroupLifecycle.ACTIVE, EngineGroupLifecycle.DRAINING)
                 and all(engine is None for engine in group.all_engines)
                 and not any(record.cleanup_pending for record in group.engine_init_records.values())
             ]
