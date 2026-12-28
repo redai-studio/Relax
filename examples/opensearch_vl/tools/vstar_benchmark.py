@@ -77,7 +77,7 @@ def prepare(data: Path) -> dict:
                 raise ValueError("V*Bench cache differs from its pinned manifest")
             return result
         response = requests.get(
-            f"https://huggingface.co/api/datasets/{DATASET}/tree/{REVISION}?recursive=true&expand=false",
+            f"{os.environ.get('HF_ENDPOINT', 'https://huggingface.co').rstrip('/')}/api/datasets/{DATASET}/tree/{REVISION}?recursive=true&expand=false",
             timeout=120,
         )
         response.raise_for_status()
@@ -101,7 +101,8 @@ def prepare(data: Path) -> dict:
 
             if not path.exists() or not valid(path.read_bytes()):
                 response = requests.get(
-                    f"https://huggingface.co/datasets/{DATASET}/resolve/{REVISION}/{name}", timeout=120
+                    f"{os.environ.get('HF_ENDPOINT', 'https://huggingface.co').rstrip('/')}/datasets/{DATASET}/resolve/{REVISION}/{name}",
+                    timeout=120,
                 )
                 response.raise_for_status()
                 if not valid(response.content):

@@ -53,6 +53,7 @@ from relax.engine.sft.dataset.raw_text import _render_raw_text_concat, raw_text_
 from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
 from relax.utils.chat_template import THINKING_KEYS, merge_chat_template_kwargs
 from relax.utils.data.kimi_k3 import encode_kimi_k3_sft, is_kimi_k3_tokenizer, make_kimi_k3_sft_request
+from relax.utils.data.muse_glimmer import is_muse_glimmer_chat_template, normalize_muse_glimmer_messages
 from relax.utils.data.qwen4 import encode_qwen4_sft, qwen4_chat_encoder
 from relax.utils.logging_utils import get_logger
 
@@ -250,6 +251,7 @@ def _render_with_assistant_mask(
         normalize_deepseek_reasoning=normalize_deepseek_reasoning,
         normalize_qwen38_reasoning=normalize_qwen38_reasoning,
         normalize_mimo_reasoning=_is_mimo_chat_template(effective_template),
+        normalize_muse_glimmer=is_muse_glimmer_chat_template(effective_template),
         mask_reasoning=mask_reasoning,
     )
     result = tokenizer.apply_chat_template(
@@ -717,10 +719,76 @@ class _GLMDialect:
         return _MsgSpan(start, learn_end, end)
 
 
+class _MuseGlimmerDialect:
+    """Muse Glimmer ATEM turn boundaries: ``<|start|>{role}...<|eot|>`` / ``<|eom|>``."""
+
+    name = "muse_glimmer"
+    _START = "<|start|>"
+    _MESSAGE = "<|message|>"
+    _EOT = "<|eot|>"
+    _EOM = "<|eom|>"
+
+    def matches(self, template: str | None) -> bool:
+        return isinstance(template, str) and "<|start|>assistant to=" in template
+
+    def _find_role_header(self, text: str, cursor: int, role: str) -> int:
+        marker = f"{self._START}{role}"
+        pos = cursor
+        while True:
+            found = text.find(marker, pos)
+            if found < 0:
+                return -1
+            after = found + len(marker)
+            if after >= len(text) or text[after] in (" ", "\n", "\t", "<"):
+                return found
+            pos = found + 1
+
+    def locate(self, text: str, cursor: int, msg: CanonicalMessage) -> _MsgSpan:
+        role = "assistant" if msg.role == "function_call" else msg.role
+        start = self._find_role_header(text, cursor, role)
+        if start < 0:
+            raise RuntimeError(
+                f"could not locate {msg.role!r} message (header {self._START + role!r}) "
+                f"in Muse Glimmer rendered chat starting at char {cursor}"
+            )
+        header_end = start + len(self._START) + len(role)
+        msg_tag = text.find(self._MESSAGE, header_end)
+        next_start = text.find(self._START, header_end)
+        if msg_tag >= 0 and (next_start < 0 or msg_tag < next_start):
+            learn_start = msg_tag + len(self._MESSAGE)
+        else:
+            learn_start = header_end + (1 if text[header_end : header_end + 1] == "\n" else 0)
+
+        scan = learn_start
+        while True:
+            eot = text.find(self._EOT, scan)
+            eom = text.find(self._EOM, scan)
+            candidates = [p for p in (eot, eom) if p >= 0]
+            if not candidates:
+                end = len(text)
+                return _MsgSpan(learn_start, end, end)
+            stop = min(candidates)
+            is_eom = stop == eom
+            end = stop + len(self._EOM if is_eom else self._EOT)
+            if role == "assistant" and is_eom:
+                # One assistant turn can chain multiple channels (to=self -> to=user / to=tool_call).
+                ws_end = end
+                while ws_end < len(text) and text[ws_end] in (" ", "\n", "\t"):
+                    ws_end += 1
+                if text.startswith(f"{self._START}assistant", ws_end):
+                    scan = ws_end + len(f"{self._START}assistant")
+                    continue
+            return _MsgSpan(learn_start, end, end)
+
+
 # ChatML is the implicit default: unknown non-ChatML templates degrade to it
 # rather than mis-parsing. Non-default dialects are sniffed from the effective
 # template first.
-_NON_DEFAULT_DIALECTS: tuple[_ChatTemplateDialect, ...] = (_DeepSeekV4Dialect(), _GLMDialect())
+_NON_DEFAULT_DIALECTS: tuple[_ChatTemplateDialect, ...] = (
+    _DeepSeekV4Dialect(),
+    _GLMDialect(),
+    _MuseGlimmerDialect(),
+)
 _DEFAULT_DIALECT: _ChatTemplateDialect = _ChatMLDialect()
 
 
@@ -796,6 +864,7 @@ def _prepare_chat_messages(
     normalize_deepseek_reasoning: bool = False,
     normalize_qwen38_reasoning: bool = False,
     normalize_mimo_reasoning: bool = False,
+    normalize_muse_glimmer: bool = False,
     mask_reasoning: bool = False,
 ) -> tuple[list[dict[str, Any]], dict]:
     """Prepare template input, including the ms-swift non-thinking prefix.
@@ -817,6 +886,8 @@ def _prepare_chat_messages(
         normalize_mimo_reasoning=normalize_mimo_reasoning,
         mask_reasoning=mask_reasoning,
     )
+    if normalize_muse_glimmer:
+        messages = normalize_muse_glimmer_messages(messages)
     if _ASSISTANT_LEARN in template_kwargs:
         # MiniMax renders only assistant turns, including legacy function calls.
         for message in messages:
@@ -940,6 +1011,7 @@ def _render_per_message_fallback(
         ),
         normalize_qwen38_reasoning=qwen38_template,
         normalize_mimo_reasoning=mimo_template,
+        normalize_muse_glimmer=deepseek_dialect.name == "muse_glimmer",
         mask_reasoning=mask_reasoning,
     )
     rendered_text = tokenizer.apply_chat_template(msgs, tools=sample.tools, tokenize=False, **extra_kwargs)
@@ -996,8 +1068,8 @@ def _render_per_message_fallback(
     if mask_reasoning:
         if dialect.name.startswith("gemma4"):
             dialect = _GEMMA4
-        elif deepseek_dialect.name != "deepseek_v4" and "<|im_start|>" not in rendered_text:
-            raise ValueError("Reasoning masking requires a ChatML, DeepSeek-V4, or Gemma4 chat template")
+        elif deepseek_dialect.name not in ("deepseek_v4", "muse_glimmer") and "<|im_start|>" not in rendered_text:
+            raise ValueError("Reasoning masking requires a ChatML, DeepSeek-V4, Gemma4, or Muse Glimmer chat template")
     if (
         not message_selection_only
         and dialect.name.startswith("gemma4")
@@ -1029,11 +1101,17 @@ def _render_per_message_fallback(
                     char_mask[span.learn_start : span.span_end] = b"\x01" * (span.span_end - span.learn_start)
                 cursor = max(cursor, span.next_cursor)
             continue
-        if deepseek_dialect.name in ("deepseek_v4", "glm"):
+        if deepseek_dialect.name in ("deepseek_v4", "glm", "muse_glimmer"):
             span = deepseek_dialect.locate(boundary_text, cursor, msg)
             if msg.learn and (not last_turn_only or msg_idx in last_round_learn_indices):
                 mask_start = cursor if message_selection_only else span.learn_start
-                if msg.role == "assistant" and (mask_reasoning or skip_glm_empty_think):
+                if deepseek_dialect.name == "muse_glimmer" and msg.role == "assistant" and mask_reasoning:
+                    turn_slice = rendered_text[cursor : span.span_end]
+                    self_marker = "to=self<|message|>"
+                    if self_marker in turn_slice:
+                        eom_rel = turn_slice.find("<|eom|>", turn_slice.find(self_marker))
+                        mask_start = cursor + eom_rel + len("<|eom|>") if eom_rel >= 0 else span.span_end
+                elif msg.role == "assistant" and (mask_reasoning or skip_glm_empty_think):
                     # The dialect skips the opener by default; recover its
                     # start to locate the complete leading reasoning block.
                     reasoning = msgs[msg_idx].get("reasoning_content")
@@ -1631,6 +1709,7 @@ def _prepare_sft_chat(
         normalize_deepseek_reasoning=_EMBEDDED_THINK_INDICES_KEY in patch_result.kwargs,
         normalize_qwen38_reasoning=is_qwen38_chat_template(patch_result.template),
         normalize_mimo_reasoning=_is_mimo_chat_template(patch_result.template),
+        normalize_muse_glimmer=is_muse_glimmer_chat_template(patch_result.template),
     )
 
 

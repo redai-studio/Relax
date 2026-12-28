@@ -10,7 +10,7 @@ recomputation.
 """
 
 from argparse import Namespace
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -107,6 +107,36 @@ def _store_mxfp8_weights(module: torch.nn.Module) -> None:
         module.register_parameter(name, quantized)
 
 
+def install_fp8_packing(
+    args: Namespace,
+    layers: Sequence[torch.nn.Module],
+    modules: dict[str, torch.nn.Module],
+    targets: dict[str, torch.nn.Module],
+) -> None:
+    """Validate Qwen3.8's GDN/QSA layout before installing the packed
+    operators."""
+    if (
+        not args.sequence_parallel
+        or args.tensor_model_parallel_size != 2
+        or args.context_parallel_size != 1
+        or args.micro_batch_size != 1
+        or args.hidden_size != 2560
+    ):
+        raise ValueError("Qwen3.8 packed FP8 projections require BF16, TP2 with sequence parallelism, CP1 and MBS 1")
+    if any(hasattr(layer.self_attention, "in_proj") != (layer.layer_number % 4 != 0) for layer in layers):
+        raise ValueError("Qwen3.8 packed FP8 requires QSA every fourth decoder layer")
+    if not targets:
+        return
+
+    from transformer_engine import pytorch as te
+
+    from .ops.projection_join import install
+
+    if not all(isinstance(layer, te.Linear) for layer in targets.values()):
+        raise TypeError("Qwen3.8 packed FP8 projections require TE Linear")
+    install(modules, targets)
+
+
 def _validate_blockwise_recipe(config: Any) -> None:
     """Check the effective TE recipe, including import-time scale defaults."""
     from megatron.core.fp8_utils import get_fp8_recipe
@@ -124,7 +154,7 @@ def _validate_blockwise_recipe(config: Any) -> None:
 
 
 def configure_fp8(model: torch.nn.Module, args: Namespace) -> dict[str, str]:
-    """Configure TE layers before DDP; optionally replace expert weight
+    """Configure TE layers before DDP and optionally replace expert weight
     storage."""
     if not getattr(args, "fp8", None):
         return {}

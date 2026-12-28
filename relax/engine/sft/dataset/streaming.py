@@ -50,6 +50,7 @@ from relax.utils.data.kimi_k3 import (
     make_kimi_k3_sft_request,
 )
 from relax.utils.data.minimax import minimax_image_token_wrappers
+from relax.utils.data.muse_glimmer import muse_glimmer_media_token_wrappers
 from relax.utils.data.qwen4 import qwen4_chat_encoder
 from relax.utils.data.streaming_dataset import CompositeStreamingReader, IndexManager, PrefetchBuffer, StreamingReader
 from relax.utils.env import Envs
@@ -1287,6 +1288,13 @@ class SFTStreamingDataset:
                         "return_tensors": "pt",
                         "add_special_tokens": False,
                     }
+                elif muse_glimmer_media_token_wrappers(self.tokenizer, self._pad_token_ids):
+                    # Muse Glimmer's chat template already emits BOS; suppress duplicate
+                    # special tokens when expanding <|patch|> inside the processor.
+                    processor_kwargs = {
+                        "return_tensors": "pt",
+                        "add_special_tokens": False,
+                    }
         image_refs, image_fallback = self._image_transport.capture(sample.images, idx, self.source_name)
         return _RenderedSample(
             idx=idx,
@@ -1402,7 +1410,8 @@ class SFTStreamingDataset:
                 expanded_ids=tokens,
                 pad_token_ids=self._pad_token_ids,
                 media_token_wrappers=self._minimax_image_wrappers
-                or _gemma4_media_token_wrappers(self.tokenizer, self._pad_token_ids),
+                or _gemma4_media_token_wrappers(self.tokenizer, self._pad_token_ids)
+                or muse_glimmer_media_token_wrappers(self.tokenizer, self._pad_token_ids),
                 require_media_wrappers=bool(self._minimax_image_wrappers),
             )
         if self.require_response and self.task_type == "causal_lm" and not raw_text_concat_enabled():
@@ -1581,7 +1590,7 @@ def _expand_loss_mask_via_alignment(
     short_mask: torch.Tensor,
     expanded_ids: torch.Tensor,
     pad_token_ids: frozenset[int],
-    media_token_wrappers: dict[int, tuple[int, int]] | None = None,
+    media_token_wrappers: dict[int, tuple[int, int] | tuple[int, int, bool]] | None = None,
     require_media_wrappers: bool = False,
 ) -> torch.Tensor:
     if short_ids.dim() != 1 or short_mask.dim() != 1 or expanded_ids.dim() != 1:
@@ -1601,12 +1610,22 @@ def _expand_loss_mask_via_alignment(
         e_tok = e[j]
         wrapper = (media_token_wrappers or {}).get(s_tok)
         if wrapper is not None and e_tok == wrapper[0]:
+            allow_interleaved = len(wrapper) >= 3 and bool(wrapper[2])
             j += 1
-            media_start = j
-            while j < n_long and e[j] == s_tok:
-                j += 1
-            if j == media_start or j >= n_long or e[j] != wrapper[1]:
-                raise ValueError("SFT media alignment requires a nonempty image run and matching end token")
+            if allow_interleaved:
+                saw_media_tok = False
+                while j < n_long and e[j] != wrapper[1]:
+                    if e[j] == s_tok:
+                        saw_media_tok = True
+                    j += 1
+                if not saw_media_tok or j >= n_long or e[j] != wrapper[1]:
+                    raise ValueError("SFT media alignment requires a nonempty media run and matching end token")
+            else:
+                run_start = j
+                while j < n_long and e[j] == s_tok:
+                    j += 1
+                if j == run_start or j >= n_long or e[j] != wrapper[1]:
+                    raise ValueError("SFT media alignment requires a nonempty image run and matching end token")
             j += 1
             i += 1
             continue

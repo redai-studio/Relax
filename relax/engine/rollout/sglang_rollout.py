@@ -510,6 +510,83 @@ async def generate(
         return await _generate(args, sample, sampling_params, evaluation or _dispatch_evaluation.get(), response_scope)
 
 
+def _is_valid_token_id(value: Any, unk_token_id: Any = None) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value != unk_token_id
+
+
+def _resolve_pad_token_id(tokenizer: Any) -> int | None:
+    pad = getattr(tokenizer, "pad_token_id", None)
+    if isinstance(pad, int) and not isinstance(pad, bool):
+        return pad
+    eos = getattr(tokenizer, "eos_token_id", None)
+    if isinstance(eos, int) and not isinstance(eos, bool):
+        return eos
+    if isinstance(eos, (list, tuple)):
+        for item in eos:
+            if isinstance(item, int) and not isinstance(item, bool):
+                return item
+    return None
+
+
+def _collect_media_token_ids(processor: Any, tokenizer: Any) -> dict[str, set[int]]:
+    """Collect valid per-modality placeholder token IDs without raising on text-only models."""
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    collected: dict[str, set[int]] = {}
+    for attr in ("image_token_id", "audio_token_id", "video_token_id"):
+        ids: set[int] = set()
+        for src in (tokenizer, processor):
+            if src is None:
+                continue
+            tok_id = getattr(src, attr, None)
+            if _is_valid_token_id(tok_id, unk_id):
+                ids.add(tok_id)
+        if attr == "image_token_id" and processor is not None:
+            image_token = getattr(processor, "image_token", None)
+            convert_fn = getattr(tokenizer, "convert_tokens_to_ids", None)
+            if isinstance(image_token, str) and callable(convert_fn):
+                mapped = convert_fn(image_token)
+                if _is_valid_token_id(mapped, unk_id):
+                    ids.add(mapped)
+        collected[attr] = ids
+    return collected
+
+
+def _find_response_media_tokens(
+    new_response_tokens: list[int], tokenizer: Any, processor: Any
+) -> list[tuple[str, str, int]]:
+    """Return stray sampled media placeholder tokens present in ``new_response_tokens``."""
+    if not new_response_tokens:
+        return []
+    pad_token_id = _resolve_pad_token_id(tokenizer)
+    response_token_set = set(new_response_tokens)
+    media_by_attr = _collect_media_token_ids(processor, tokenizer)
+    found: list[tuple[str, str, int]] = []
+    for media_label, attr in (("Image", "image_token_id"), ("Audio", "audio_token_id"), ("Video", "video_token_id")):
+        for media_token_id in sorted(media_by_attr.get(attr, ())):
+            if media_token_id == pad_token_id:
+                continue
+            if media_token_id in response_token_set:
+                found.append((media_label, attr, media_token_id))
+    return found
+
+
+def _sanitize_response_media_tokens(new_response_tokens: list[int], tokenizer: Any, processor: Any) -> None:
+    """Replace stray sampled media placeholder tokens (tokenizer or processor IDs) with pad_token_id."""
+    if not new_response_tokens:
+        return
+    pad_token_id = _resolve_pad_token_id(tokenizer)
+    if pad_token_id is None:
+        return
+    for media_label, attr, media_token_id in _find_response_media_tokens(new_response_tokens, tokenizer, processor):
+        while media_token_id in new_response_tokens:
+            index = new_response_tokens.index(media_token_id)
+            new_response_tokens[index] = pad_token_id
+            logger.warning(
+                f"{media_label} token found in output tokens, replaced with pad_token_id. "
+                f"Consider updating the model's stop condition to stop at {attr} if you want to avoid this."
+            )
+
+
 async def _generate(
     args: Namespace, sample: Sample, sampling_params: dict[str, Any], evaluation: bool, response_scope: ExitStack
 ) -> Sample:
@@ -706,9 +783,8 @@ async def _generate(
         sc_tokens_before_sanitization = list(new_response_tokens)
 
     if verify_image_prefix:
-        media_token_ids = {
-            getattr(state.tokenizer, name, None) for name in ("image_token_id", "audio_token_id", "video_token_id")
-        }
+        media_by_attr = _collect_media_token_ids(state.processor, state.tokenizer)
+        media_token_ids = set().union(*media_by_attr.values())
         media_token_ids.add(get_image_token_id(state.processor, state.tokenizer))
         if any(token in media_token_ids for token in new_response_tokens):
             raise ValueError("Image rollout cannot replace sampled media tokens; configure a stop token.")
@@ -717,26 +793,29 @@ async def _generate(
         sample.tokens, new_response_tokens, state.tokenizer, state.processor, evaluation=evaluation
     )
 
-    while hasattr(state.tokenizer, "image_token_id") and state.tokenizer.image_token_id in new_response_tokens:
-        index = new_response_tokens.index(state.tokenizer.image_token_id)
-        new_response_tokens[index] = state.tokenizer.pad_token_id
-        logger.warning(
-            "Image token found in output tokens, replaced with pad_token_id. Consider updating the model's stop condition to stop at image_token_id if you want to avoid this."
-        )
-
-    while hasattr(state.tokenizer, "audio_token_id") and state.tokenizer.audio_token_id in new_response_tokens:
-        index = new_response_tokens.index(state.tokenizer.audio_token_id)
-        new_response_tokens[index] = state.tokenizer.pad_token_id
-        logger.warning(
-            "Audio token found in output tokens, replaced with pad_token_id. Consider updating the model's stop condition to stop at audio_token_id if you want to avoid this."
-        )
-
-    while hasattr(state.tokenizer, "video_token_id") and state.tokenizer.video_token_id in new_response_tokens:
-        index = new_response_tokens.index(state.tokenizer.video_token_id)
-        new_response_tokens[index] = state.tokenizer.pad_token_id
-        logger.warning(
-            "Video token found in output tokens, replaced with pad_token_id. Consider updating the model's stop condition to stop at video_token_id if you want to avoid this."
-        )
+    found_media_tokens = _find_response_media_tokens(new_response_tokens, state.tokenizer, state.processor)
+    if found_media_tokens:
+        if evaluation:
+            _sanitize_response_media_tokens(new_response_tokens, state.tokenizer, state.processor)
+        elif sc_result is not None:
+            raise ValueError(
+                "Score Centering requires unchanged generated token IDs to preserve behavior probabilities"
+            )
+        elif sr_enabled:
+            raise ValueError("sampling replay requires unchanged generated token IDs")
+        else:
+            # Mutating sampled media tokens to pad_token_id in-place would leave rollout_log_probs
+            # attached to a different token (breaking TIS / importance ratios). Abort for resampling.
+            labels = ", ".join(f"{label}({attr}={tid})" for label, attr, tid in found_media_tokens)
+            logger.warning(
+                f"Sampled media placeholder token(s) [{labels}] in training rollout output; "
+                "aborting sample for resampling to preserve token/logprob alignment. "
+                "Consider configuring stop_token_ids for these media tokens."
+            )
+            replay_producer.discard_response(meta_info, evaluation=evaluation)
+            sample.metadata["_media_token_abort_labels"] = labels
+            sample.status = Sample.Status.ABORTED
+            return sample
 
     # K2.x tokenizers don't expose image_token_id but reserve <|media_pad|>
     # for vision input slots. A hallucinated <|media_pad|> in the response
@@ -1359,6 +1438,12 @@ async def _generate_rollout_async(
             return total_transfer_samples >= target_data_size
         return len(data) >= target_data_size and total_transfer_samples >= num_old_samples
 
+    consecutive_media_aborts = 0
+    max_consecutive_media_aborts = max(
+        1,
+        int(getattr(args, "rollout_max_media_token_aborts", 0) or max(4, min(16, args.rollout_batch_size * 2))),
+    )
+
     # Outer loop stops once we've COMMITTED target_data_size groups; inner loop tops up
     # submissions whenever in-flight admitted groups drop below the commit target, each
     # round admitting a full over_sampling_batch_size so the surplus absorbs aborts.
@@ -1387,6 +1472,9 @@ async def _generate_rollout_async(
             asyncio.wait(all_pendings, return_when=asyncio.FIRST_COMPLETED), transfer_tasks
         )
         committed_before = total_transfer_samples
+        batch_media_abort_labels: list[str] = []
+        batch_had_non_media = False
+        batch_media_aborts = 0
         for task in done:
             group: list[Sample] = task.result()
             state.pendings.discard(task)
@@ -1407,6 +1495,7 @@ async def _generate_rollout_async(
             # plain synchronous mode replaces them within the current step.
             group_aborted = any(sample.status == Sample.Status.ABORTED for sample in group)
             if not group_aborted:
+                batch_had_non_media = True
                 dynamic_filter_output = call_dynamic_filter(dynamic_filter, args, group)
                 if not dynamic_filter_output.keep:
                     await replay_data_manager.discard_async(group)
@@ -1425,6 +1514,12 @@ async def _generate_rollout_async(
             if group_aborted:
                 if partial_judge is not None and partial_judge.transport_failed(group):
                     failed_judge_groups += 1
+                media_abort_labels = [
+                    sample.metadata.pop("_media_token_abort_labels", None)
+                    for sample in group
+                    if sample.status == Sample.Status.ABORTED
+                ]
+                media_abort_labels = [lbl for lbl in media_abort_labels if lbl]
                 for sample in group:
                     if sample.status == Sample.Status.ABORTED:
                         sample.abort_count += 1
@@ -1435,6 +1530,11 @@ async def _generate_rollout_async(
                 else:
                     await replay_data_manager.discard_async(group)
                 state.remaining_batch_size -= 1
+                if media_abort_labels:
+                    batch_media_aborts += 1
+                    batch_media_abort_labels.extend(media_abort_labels)
+                else:
+                    batch_had_non_media = True
             elif should_commit:
                 batch_to_transfer.append(group)
                 total_transfer_samples += 1
@@ -1461,6 +1561,23 @@ async def _generate_rollout_async(
                 f"GenRM transport failed for {failed_judge_groups} groups without a complete group "
                 f"in rollout {rollout_id}. Check Judge connectivity."
             )
+
+        if batch_had_non_media:
+            consecutive_media_aborts = 0
+        elif batch_media_aborts > 0:
+            consecutive_media_aborts += batch_media_aborts
+            if not target_reached() and consecutive_media_aborts >= max_consecutive_media_aborts:
+                for buffered in (*aborted_samples, *oversample_surplus, *batch_to_transfer):
+                    await replay_data_manager.discard_async(buffered)
+                aborted_samples.clear()
+                oversample_surplus.clear()
+                batch_to_transfer.clear()
+                unique_labels = ", ".join(dict.fromkeys(batch_media_abort_labels))
+                raise RuntimeError(
+                    f"Rollout step {rollout_id} aborted {consecutive_media_aborts} consecutive groups due to "
+                    f"sampled media placeholder token(s) [{unique_labels}]. "
+                    "Configure stop_token_ids for these media tokens or verify the model/chat template."
+                )
 
         # Only spawn a transfer task when there are samples to transfer.
         transfer_batch_size = (
