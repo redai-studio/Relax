@@ -1311,8 +1311,8 @@ async def _generate_rollout_async(
     # on an empty pending set once any group aborts.
     submit_target = target_data_size
     # A new group starts with a fresh per-sample abort budget. Bound replacements
-    # across groups if a failing Judge prevents any synchronous delivery.
-    partial_judge = None if args.fully_async else getattr(state, "partial_genrm", None)
+    # when a failing Judge prevents delivery, including fully async backfill.
+    partial_judge = getattr(state, "partial_genrm", None)
     failed_judge_groups = 0
     failure_limit = 3 * max(1, args.over_sampling_batch_size)
 
@@ -1454,7 +1454,7 @@ async def _generate_rollout_async(
         # groups before judging progress, outside the custom reward fallback.
         if total_transfer_samples > committed_before:
             failed_judge_groups = 0
-        elif failed_judge_groups >= failure_limit:
+        elif failed_judge_groups >= failure_limit and not target_reached():
             pbar.close()
             timer.end("rollout", keep=False)
             raise RuntimeError(

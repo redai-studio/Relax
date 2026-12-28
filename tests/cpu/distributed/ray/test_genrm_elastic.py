@@ -166,7 +166,7 @@ def test_drain_yields_to_shutdown_without_losing_ownership(pool, expanded, monke
     monkeypatch.setattr(genrm.ray, "get", lambda ref, timeout: ref)
 
     def drain(**kwargs):
-        assert kwargs["timeout"] <= 3
+        assert kwargs["poll"] and 3 < kwargs["timeout"] <= 300
         if shutdown:
             pool.stop_admission()
         return actor.drain_elastic.remote.call_count == 2

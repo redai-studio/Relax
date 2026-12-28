@@ -262,21 +262,18 @@ class _GenRMEnginePool(MultiEngineManager):
                     logger.warning("Could not pause GenRM before forced retirement", exc_info=True)
             elif head is not None:
                 try:
-                    # Bound the RPC on the engine as well as the wait on the
-                    # scale lane. Forced shutdown needs both actors to be free.
+                    # Poll the same backend drain so neither actor blocks shutdown.
                     while True:
                         if poll is not None:
                             poll()
-                        budget = remaining(deadline)
                         ref = head.drain_elastic.remote(
-                            fence=fence, timeout=min(3.0, budget) if poll else budget, poll=poll is not None
+                            fence=fence, timeout=remaining(deadline), poll=poll is not None
                         )
                         if poll is None:
                             ray.get(ref, timeout=remaining(deadline))
                             break
                         if wait_for_replica(ref, timeout=remaining(deadline), poll=poll):
                             break
-                        fence = False  # The scheduler has already been paused.
                 except ray.exceptions.RayActorError:
                     # A vanished actor's node or server session is verified below.
                     pass

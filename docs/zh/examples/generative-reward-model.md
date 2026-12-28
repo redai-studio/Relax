@@ -635,7 +635,7 @@ reward 可能重新执行：同一样本的 Judge 调用须逐个 await，恢复
 
 当前支持由 Relax 管理的本地 GenRM，以及 inline、逐样本、异步 custom reward。不支持 group reward、自定义 generation、post-process 延迟评分或标记了 `supports_async_eval` 的 reward，配置冲突会直接报错。未声明此参数的 reward 保持原有行为。原有中断次数保护和 off-policy mask 规则继续生效：受保护的组会等到评分完成，仅 Judge 续跑的样本也可能全部 policy token 被 mask。实际吞吐和精度需用业务配置验证。
 
-同步 Partial Rollout 启用弹性 GenRM 后，如果本步自上次交付完整组以来有 `3 × over_sampling_batch_size` 个组因评分连接失败或超时而中断，rollout 会报错并停止补组。每交付一个完整组就重新计数。正常截断和已确认的副本驱逐不计入该上限。
+Partial Rollout 启用弹性 GenRM 后，如果本步仍需补组（包括 Fully Async 的欠账回补和必须填满的步骤），且自上次交付完整组以来有 `3 × over_sampling_batch_size` 个组因评分连接失败或超时而中断，rollout 会报错并停止补组。每交付一个完整组就重新计数。正常截断和已确认的副本驱逐不计入该上限。
 
 ### 如何判断生成和评分的瓶颈
 

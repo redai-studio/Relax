@@ -168,11 +168,39 @@ def test_elastic_drain_bounds_flush_attempts_by_remaining_time(patched):
         engine.drain_elastic(fence=True, timeout=3)
     assert [call.kwargs["timeout"] for call in requests.get.call_args_list] == [2.5, 1.5, 0.5]
     assert clock.monotonic() - start == 3
-    assert not engine.drain_elastic(fence=False, timeout=0.5, poll=True)
-    assert engine.drain_elastic(fence=False, timeout=1, poll=True)
+    assert engine.drain_elastic(fence=False, timeout=2)
     requests.get.side_effect = lambda *a, **kw: clock.sleep(kw["timeout"]) or _FakeResp(200)
     with pytest.raises(TimeoutError):
         engine.drain_elastic(fence=True, timeout=3)
+
+
+def test_retiring_drain_preserves_slow_pause_and_flush_errors_across_polls(patched, monkeypatch):
+    from threading import Event
+
+    requests, clock = patched()
+    engine = _make_engine()
+    engine.elastic_server_alive = lambda: True
+    resume = Event()
+
+    def pause(*, timeout):
+        assert timeout > 4 and resume.wait(5)
+        clock.sleep(4)
+
+    engine.pause_generation = Mock(side_effect=pause)
+    # Two failed attempts, a busy response to reset the streak, then three more.
+    failure = requests.exceptions.ConnectTimeout()
+    requests.get = Mock(side_effect=[failure, failure, _FakeResp(400), failure, failure, failure])
+    with monkeypatch.context() as mp:
+        mp.setattr(m.concurrent.futures, "wait", lambda *a, **kw: Mock(done=set()))
+        try:
+            assert not engine.drain_elastic(fence=True, timeout=30, poll=True)
+            requests.get.assert_not_called()
+        finally:
+            resume.set()
+    with pytest.raises(ConnectionError, match="3 consecutive"):
+        engine.drain_elastic(fence=True, timeout=25, poll=True)
+    engine.pause_generation.assert_called_once()
+    assert requests.get.call_count == 6
 
 
 def test_release_retries_flush_until_ready_then_releases(patched):

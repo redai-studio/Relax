@@ -2499,6 +2499,23 @@ class GenRMEngine(SGLangEngine):
         return self.health_generate(timeout=remaining()) and not self.requires_elastic_retirement()
 
     def drain_elastic(self, *, fence: bool, timeout: float, poll: bool = False) -> bool:
+        # A single drain owns the pause, the deadline and the consecutive
+        # connection-error count. Only bound the actor's wait for that work.
+        pending = getattr(self, "_elastic_drain", None)
+        if pending is None:
+            if not poll:
+                return self._drain_elastic(fence=fence, timeout=timeout)
+            executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="genrm-drain")
+            pending = self._elastic_drain = executor.submit(self._drain_elastic, fence=fence, timeout=timeout)
+            executor.shutdown(wait=False)
+        if not concurrent.futures.wait([pending], timeout=min(1.0, timeout) if poll else timeout).done:
+            if poll:
+                return False
+            raise TimeoutError("GenRM drain still in progress")
+        del self._elastic_drain
+        return pending.result()
+
+    def _drain_elastic(self, *, fence: bool, timeout: float) -> bool:
         deadline = time.monotonic() + timeout
         if not self.elastic_server_alive():
             return True
@@ -2509,12 +2526,7 @@ class GenRMEngine(SGLangEngine):
                 if not self.elastic_server_alive():
                     return True
                 raise
-        try:
-            self.flush_cache(timeout_s=max(0, deadline - time.monotonic()))
-        except TimeoutError:
-            if not poll:
-                raise
-            return False
+        self.flush_cache(timeout_s=max(0, deadline - time.monotonic()))
         return True
 
     def get_elastic_server_info(self, *, timeout: float = 5.0) -> dict[str, int | str]:

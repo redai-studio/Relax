@@ -337,19 +337,25 @@ async def test_sglang_rollout_defers_drain_filter_without_dynamic_batch_size(run
     assert [call.args[1] for call in filter_fn.call_args_list] == [accepted]
 
 
-async def test_sync_partial_judge_bounds_replacements_and_resets_on_delivery(run_rollout: Callable) -> None:
+@pytest.mark.parametrize("fully_async", [False, True])
+async def test_partial_judge_bounds_replacements_and_resets_on_delivery(
+    run_rollout: Callable, fully_async: bool
+) -> None:
     judge = SimpleNamespace(transport_failed=lambda group: group[0].group_index != 0, aclose=AsyncMock())
 
     def failed(i):
         return _group(i, (None, 1.0), status=Sample.Status.ABORTED)
 
     with pytest.raises(RuntimeError, match="GenRM transport failed for 3 groups"):
-        await run_rollout([[failed(i)] for i in range(4)], partial_rollout=True, partial_genrm=judge)
+        await run_rollout(
+            [[failed(i)] for i in range(4)], fully_async=fully_async, partial_rollout=True, partial_genrm=judge
+        )
     # Two failed batches on either side of a successful delivery are safe.
     result = await run_rollout(
         [[failed(i)] for i in range(1, 5)] + [[_group(5)]] + [[failed(i)] for i in range(6, 10)] + [[_group(10)]],
         partial_rollout=True,
         partial_genrm=judge,
+        fully_async=fully_async,
         rollout_batch_size=2,
     )
     assert _group_ids(result.transferred) == {5, 10}

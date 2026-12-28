@@ -133,7 +133,7 @@ class PartialGenRM:
             except PartialGenRMAborted as error:
                 # A confirmed eviction raises GenRMInterrupted, even when the
                 # original failure was a disconnect. Only count direct failures.
-                if isinstance(error.__cause__, (httpx.TransportError, asyncio.TimeoutError)):
+                if isinstance(error.__cause__, httpx.TransportError):
                     self._transport_aborts.add(id(sample))
                 raise
             finally:
@@ -214,10 +214,10 @@ class PartialGenRM:
                 try:
                     result = await asyncio.wait_for(post, timeout=_SCORE_TIMEOUT)
                 except asyncio.TimeoutError as error:
-                    # Uncertain delivery still fences this lease. Preserve the last
-                    # completed prefix instead of forwarding a timeout as a score.
+                    # Let lease release classify confirmed evictions before the
+                    # scoring timeout becomes a resumable transport failure.
                     logger.warning("Partial GenRM request timed out rid=%s", request_id)
-                    raise PartialGenRMAborted from error
+                    raise httpx.TimeoutException("GenRM scoring request timed out") from error
                 lease.observe_response(result)
             return result
         except httpx.HTTPStatusError as error:

@@ -21,7 +21,9 @@ from relax.utils.types import Sample
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("disconnect", [None, "force", "eviction", "read-first", "protocol-first"])
+@pytest.mark.parametrize(
+    "disconnect", [None, "force", "eviction", "read-first", "protocol-first", "timeout-first", "timeout-eviction"]
+)
 async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(monkeypatch, disconnect):
     reward_calls = []
     module = ModuleType("partial_genrm_test_reward")
@@ -91,7 +93,7 @@ async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(
                 if disconnect == "force":
                     pool.execute(pool.reserve("in", 1, 10, force=True)[1], load)
                 else:
-                    early = disconnect != "eviction"
+                    early = not disconnect.endswith("eviction")
                     if early:
                         assert not pool.finish(rid, uncertain=True)
                     backend.eviction_requested.return_value = True
@@ -105,6 +107,8 @@ async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(
     dispatch = AsyncMock(side_effect=policy)
     monkeypatch.setattr(sglang_rollout, "_dispatch_generate", dispatch)
     error = httpx.RemoteProtocolError if disconnect == "protocol-first" else httpx.ReadError
+    if disconnect and disconnect.startswith("timeout"):
+        error = asyncio.TimeoutError
     post = AsyncMock(
         side_effect=[
             {"text": "pre", "output_ids": [1], "meta_info": {"finish_reason": {"type": "abort"}}},
@@ -121,7 +125,7 @@ async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(
             assert step.metrics([])["perf/genrm_aborted_samples"] == 1
         assert sample.status == Sample.Status.ABORTED
         assert state.partial_genrm.transport_failed([sample]) == (
-            post.await_count == 2 and disconnect in {"read-first", "protocol-first"}
+            post.await_count == 2 and disconnect.endswith("-first")
         )
         assert sample.reward is None
     with genrm_metrics.collect_step() as step:
