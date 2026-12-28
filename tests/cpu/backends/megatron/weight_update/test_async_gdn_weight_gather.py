@@ -145,10 +145,8 @@ def test_non_sharded_gdn_named_tensor_needs_no_gdn_config(monkeypatch, kind):
     ],
 )
 def test_restore_fc1_tp_row_order(name, expected_rows):
-    from relax.backends.megatron.weight_update.common import _restore_tp_weight
-
     shards = [torch.tensor([[0], [1]]), torch.tensor([[2], [3]])]
-    actual = _restore_tp_weight(name, shards, partition_dim=0)
+    actual = common._restore_tp_weight(name, shards, partition_dim=0)
     torch.testing.assert_close(actual, torch.tensor(expected_rows).unsqueeze(1))
 
 

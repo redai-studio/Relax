@@ -7,11 +7,11 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from relax.backends.megatron.weight_update import train_offload
+
 
 def test_selective_offload_keeps_chunked_optimizer_state_owned_by_megatron(monkeypatch):
     import megatron.core.optimizer as optimizer_module
-
-    from relax.backends.megatron.weight_update import train_offload
 
     managed, resident, legacy = [torch.nn.Parameter(torch.ones(3)) for _ in range(3)]
     flat = torch.arange(3, dtype=torch.float32)
@@ -65,17 +65,15 @@ def test_selective_offload_keeps_chunked_optimizer_state_owned_by_megatron(monke
 
 @pytest.mark.parametrize("kind", ["frozen_ple", "trainable_ple", "other_cpu_weight"])
 def test_retained_weight_backup_borrows_only_frozen_host_ple(monkeypatch, kind):
-    from relax.backends.megatron.weight_update import train_offload as module
-
     name = "decoder.layers.0.per_layer_embedding.ple_embedding.ngram_embedding.weight"
     if kind == "other_cpu_weight":
         name = "decoder.layers.0.weight"
     table = torch.ones(2, 2, requires_grad=kind == "trainable_ple")
-    strategy = module._SelectiveOffloadStrategy([], None, SimpleNamespace())
+    strategy = train_offload._SelectiveOffloadStrategy([], None, SimpleNamespace())
     monkeypatch.setattr(strategy, "validate_optimizer_storage_aliases", lambda: None)
     monkeypatch.setattr(strategy, "_clear_moe_dispatcher_caches", lambda: None)
     monkeypatch.setattr(strategy, "_offload_training_state", lambda **kwargs: None)
-    monkeypatch.setattr(module.device_module, "empty_cache", lambda: None)
+    monkeypatch.setattr(train_offload.device_module, "empty_cache", lambda: None)
     # Exercise the CPU-only host-buffer branch; no CUDA tensor or allocation.
     monkeypatch.setattr(torch.cuda, "Stream", Mock())
     monkeypatch.setattr(torch.cuda, "current_stream", Mock())

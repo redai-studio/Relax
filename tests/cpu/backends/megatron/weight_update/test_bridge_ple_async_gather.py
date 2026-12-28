@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as module
 from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 
 
@@ -27,8 +28,6 @@ from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 def test_bridge_iterator_preserves_ple_shards_with_async_gather(
     monkeypatch, async_mode: bool, layout: tuple[str, ...]
 ) -> None:
-    from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as module
-
     infos = [
         SimpleNamespace(
             name=f"decoder.layers.{index}."

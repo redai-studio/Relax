@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import json
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -422,8 +423,6 @@ def test_ordinary_wait_drains_all_readers_without_adding_collectives(monkeypatch
 
 @pytest.mark.parametrize("failure", ["conversion", "previous_ack", "dispatch"])
 def test_pipeline_retains_both_chunks_until_submitted_readers_finish(monkeypatch, failure):
-    import weakref
-
     class Storage:
         pass
 

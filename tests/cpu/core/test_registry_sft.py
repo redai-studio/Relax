@@ -6,6 +6,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from relax.components.actor import Actor
+from relax.components.image_sft import ImageSFT
+from relax.components.sft import SFT
 from relax.core import registry
 
 
@@ -46,21 +49,14 @@ def test_roles_main_enum_includes_sft():
 
 
 def test_algos_sft_has_sft_class_wired():
-    from relax.components.sft import SFT
-
     assert registry.ALGOS["sft"][registry.ROLES.sft] is SFT
 
 
 def test_algos_sft_actor_class_unchanged():
-    from relax.components.actor import Actor
-
     assert registry.ALGOS["sft"][registry.ROLES.actor] is Actor
 
 
 def test_image_sft_selects_producer_without_mutating_text_registry():
-    from relax.components.image_sft import ImageSFT
-    from relax.components.sft import SFT
-
     image = registry.resolve_algorithm(_cfg(loss_type="sft", generation_task="i2i"))
     text = registry.resolve_algorithm(_cfg(loss_type="sft"))
     assert image[registry.ROLES.sft] is ImageSFT

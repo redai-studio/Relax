@@ -9,8 +9,12 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from megatron.bridge import AutoBridge
+from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
+from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource, StateDict
 from megatron.core.process_groups_config import ProcessGroupCollection
+from safetensors.torch import save_file
 
 from relax.backends.megatron.weight_update import bridge_converter
 
@@ -91,9 +95,6 @@ def test_config_broadcast_failure_does_not_mark_complete(monkeypatch):
 
 
 def test_native_full_gemma4_bridge_filters_synthetic_v_and_preserves_bits(tmp_path):
-    from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource, StateDict
-    from safetensors.torch import save_file
-
     from relax.models.gemma4.gemma4_bridge import Gemma4DenseBridge
 
     names = [f"model.language_model.layers.5.self_attn.{projection}_proj.weight" for projection in "qkv"]
@@ -121,8 +122,6 @@ def test_native_full_gemma4_bridge_filters_synthetic_v_and_preserves_bits(tmp_pa
 
 
 def test_remote_gemma4_qkv_conversion_uses_owner_layer_geometry(monkeypatch):
-    from megatron.bridge import AutoBridge
-    from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
     from megatron.bridge.models.gemma.gemma4_bridge import _Gemma4QKVMapping
 
     local_name = "decoder.layers.0.self_attention.linear_qkv.weight"

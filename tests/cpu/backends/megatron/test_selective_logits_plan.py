@@ -1,11 +1,16 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 from argparse import Namespace
+from copy import copy
 
 import pytest
 import torch
 
-from relax.backends.megatron.selective_logits import prepare_selective_logits, prepare_selective_logits_zigzag
+from relax.backends.megatron.selective_logits import (
+    prepare_selective_logits,
+    prepare_selective_logits_contiguous,
+    prepare_selective_logits_zigzag,
+)
 
 
 def test_main_selection_preserves_weights_and_empty_rows():
@@ -178,8 +183,6 @@ def test_ordinary_pp_iterator_preserves_selection_plans(monkeypatch, allgather_c
     microbatch deliberately reorders samples and has odd document lengths/tail
     padding, which exposes off-by-one and global-roll mistakes.
     """
-    from copy import copy
-
     from megatron.core.transformer.multi_token_prediction import roll_tensor
 
     from relax.backends.megatron import data
@@ -304,7 +307,6 @@ def test_ordinary_pp_iterator_preserves_selection_plans(monkeypatch, allgather_c
 def test_contiguous_selection_tracks_predictors_across_cp_and_document_boundaries(monkeypatch):
     from relax.backends.megatron import data
     from relax.backends.megatron.loss import get_responses
-    from relax.backends.megatron.selective_logits import prepare_selective_logits_contiguous
 
     args = Namespace(
         loss_type="sft",

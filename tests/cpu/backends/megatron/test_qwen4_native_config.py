@@ -9,18 +9,13 @@ from argparse import Namespace
 from pathlib import Path
 
 import pytest
+from transformers import AutoConfig, PretrainedConfig
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+from relax.models.qwen4 import bridge
 
 
-@pytest.fixture
-def native_config_module():
-    from relax.models.qwen4 import bridge
-
-    return bridge
-
-
-def test_qwen4_native_config_preserves_checkpoint_names_and_dimensions(native_config_module, tmp_path):
-    from transformers import AutoConfig
-
+def test_qwen4_native_config_preserves_checkpoint_names_and_dimensions(tmp_path):
     text = {
         "model_type": "qwen4_moe_text",
         "num_hidden_layers": 40,
@@ -53,22 +48,19 @@ def test_qwen4_native_config_preserves_checkpoint_names_and_dimensions(native_co
     assert (tmp_path / "config.json").read_text() == original
 
 
-def test_qwen4_registration_preserves_an_existing_native_implementation(native_config_module, monkeypatch):
-    from transformers import AutoConfig, PretrainedConfig
-    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
-
+def test_qwen4_registration_preserves_an_existing_native_implementation(monkeypatch):
     class ExistingNativeConfig(PretrainedConfig):
         model_type = "qwen4_moe"
 
     monkeypatch.setattr(CONFIG_MAPPING, "_extra_content", dict(CONFIG_MAPPING._extra_content))
     AutoConfig.register("qwen4_moe", ExistingNativeConfig, exist_ok=True)
-    importlib.reload(native_config_module)
+    importlib.reload(bridge)
     config = AutoConfig.for_model("qwen4_moe", hidden_size=1024)
     assert isinstance(config, ExistingNativeConfig)
     assert config.hidden_size == 1024
 
 
-def test_qwen4_native_megatron_tokenizer_builder_preserves_token_ids(native_config_module):
+def test_qwen4_native_megatron_tokenizer_builder_preserves_token_ids():
     model = os.environ.get("QWEN4_TEST_MODEL_DIR")
     if not model:
         pytest.skip("Set QWEN4_TEST_MODEL_DIR to local native Qwen4 checkpoint/tokenizer files")

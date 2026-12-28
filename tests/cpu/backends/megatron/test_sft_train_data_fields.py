@@ -8,6 +8,9 @@ from argparse import Namespace
 import pytest
 import torch
 
+from relax.engine.sft.runtime import sft_partition_id, sft_task_name
+from relax.utils.data.image_refs import SFT_IMAGE_REFS_FIELD
+
 
 def _mk_actor_args(loss_type: str):
     return Namespace(
@@ -169,8 +172,6 @@ def test_score_centering_requests_rollout_head_fields(algorithm):
 def test_sft_partition_naming_uses_sft_prefix():
     """SFT mode → 'sft_{step}' / 'sft_train'; RL mode → 'train_{step}' /
     'train'."""
-    from relax.engine.sft.runtime import sft_partition_id, sft_task_name
-
     args = _mk_actor_args(loss_type="sft")
     assert sft_partition_id(args, 7) == "sft_7"
     assert sft_task_name(args, component="backend") == "sft_train"
@@ -182,7 +183,6 @@ def test_sft_partition_naming_uses_sft_prefix():
 
 def test_image_preprocess_on_rank_requests_descriptor_field():
     """--sft-image-preprocess-on-rank swaps the pixel payload for image refs."""
-    from relax.utils.data.image_refs import SFT_IMAGE_REFS_FIELD
     from relax.utils.training.data_fields import build_data_fields
 
     args = _mk_actor_args(loss_type="sft")
