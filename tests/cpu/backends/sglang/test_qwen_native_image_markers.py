@@ -7,9 +7,6 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-
-
-pytest.importorskip("sglang")
 from PIL import Image
 from sglang.srt.multimodal.processors import base_processor
 from sglang.srt.multimodal.processors.base_processor import MultimodalSpecialTokens

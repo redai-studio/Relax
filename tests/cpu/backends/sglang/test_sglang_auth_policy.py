@@ -3,9 +3,7 @@
 """SGLang admin-auth policy used by managed engine control requests."""
 
 import pytest
-
-
-auth = pytest.importorskip("sglang.srt.utils.auth")
+from sglang.srt.utils import auth
 
 
 @pytest.mark.parametrize(

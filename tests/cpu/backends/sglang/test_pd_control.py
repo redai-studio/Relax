@@ -12,12 +12,12 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
+import sglang
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from packaging.version import Version
 
 
-sglang = pytest.importorskip("sglang")
 if Version(sglang.__version__) < Version("1.0.0"):
     pytest.skip("Requires the SGLang v1 patch", allow_module_level=True)
 else:

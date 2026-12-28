@@ -8,9 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-
-
-executor_module = pytest.importorskip("sglang.srt.multimodal.processors.executor")
+import sglang.srt.multimodal.processors.executor as executor_module
 
 
 def test_tokenizer_cancel_during_media_load_does_not_start_preprocessing() -> None:

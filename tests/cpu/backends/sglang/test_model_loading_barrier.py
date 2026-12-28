@@ -97,7 +97,6 @@ def _scheduler_barrier_child(entrypoint, rank, rendezvous, entered, release, res
 
 @pytest.mark.parametrize("references", [False, True], ids=["ordinary", "reference-publication"])
 def test_scheduler_loading_timeout_reaches_straggler_barrier(monkeypatch, tmp_path, references):
-    pytest.importorskip("sglang.srt.model_executor.model_runner_components.load_model_utils", exc_type=ImportError)
     from relax.backends.sglang import sglang_engine
 
     monkeypatch.setenv("RELAX_MODEL_LOADING_TIMEOUT_S", "5")

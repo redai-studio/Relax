@@ -7,11 +7,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import sglang
 import torch
 from packaging.version import Version
 
 
-sglang = pytest.importorskip("sglang")
 if Version(sglang.__version__) < Version("1.0.0"):
     pytest.skip("Requires SGLang v1", allow_module_level=True)
 else:

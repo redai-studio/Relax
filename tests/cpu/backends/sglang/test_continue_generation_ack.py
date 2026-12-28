@@ -3,19 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-import importlib
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
 import torch.distributed as dist
+from sglang.srt.managers import io_struct
 
 from relax.distributed.checkpoint_service.backends import device_direct
 
 
 def _require_v1_continue_ack():
-    io_struct = pytest.importorskip("sglang.srt.managers.io_struct")
     if not hasattr(io_struct, "ContinueGenerationReqOutput"):
         pytest.skip("Requires SGLang v1.0.0 ContinueGenerationReqOutput patch")
     return io_struct
@@ -276,7 +275,8 @@ def test_multi_tokenizer_router_opt_in_continue_stale_ack_and_concurrent_pause()
 
 def test_dsv4_compressor_ape_reload_preserves_untouched_words(monkeypatch):
     _require_v1_continue_ack()
-    compressor_mod = importlib.import_module("sglang.srt.layers.attention.dsv4.compressor")
+    import sglang.srt.layers.attention.dsv4.compressor as compressor_mod
+
     monkeypatch.setattr(compressor_mod, "_is_npu", False)
 
     comp = compressor_mod.Compressor.__new__(compressor_mod.Compressor)

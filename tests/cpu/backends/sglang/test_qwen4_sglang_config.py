@@ -14,18 +14,14 @@ import pytest
 
 @pytest.fixture(scope="module")
 def config_module():
-    pytest.importorskip("transformers", exc_type=ImportError)
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
     names = ("qwen4_moe", "qwen4_moe_text", "qwen4_moe_vision")
     registered = {name: CONFIG_MAPPING[name] for name in names if name in CONFIG_MAPPING}
-    pytest.importorskip("sglang", exc_type=ImportError)
-    prefix = (
-        "sglang.srt.hf_transformers"
-        if importlib.util.find_spec("sglang.srt.hf_transformers")
-        else "sglang.srt.utils.hf_transformers"
-    )
-    module = pytest.importorskip(f"{prefix}.config", exc_type=ImportError)
+    if importlib.util.find_spec("sglang.srt.hf_transformers"):
+        from sglang.srt.hf_transformers import config as module
+    else:
+        from sglang.srt.utils.hf_transformers import config as module
     assert {name: CONFIG_MAPPING[name] for name in names if name in CONFIG_MAPPING} == registered
     return module
 
