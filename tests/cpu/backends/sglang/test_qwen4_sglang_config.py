@@ -8,14 +8,19 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
+from unittest.mock import Mock
 
 import pytest
+import torch
+from safetensors.torch import save_file
+from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.configs.qwen4_exp import Qwen4MoeConfig, Qwen4MoeTextConfig
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 
 @pytest.fixture(scope="module")
 def config_module():
-    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
-
     names = ("qwen4_moe", "qwen4_moe_text", "qwen4_moe_vision")
     registered = {name: CONFIG_MAPPING[name] for name in names if name in CONFIG_MAPPING}
     if importlib.util.find_spec("sglang.srt.hf_transformers"):
@@ -88,8 +93,6 @@ def test_sglang_native_qwen4_loads_without_rewriting_checkpoint(
     assert (tmp_path / "config.json").read_text() == original
 
     # Direct conversion must not modify the caller's nested config dictionaries.
-    from sglang.srt.configs.qwen4_exp import Qwen4MoeConfig, Qwen4MoeTextConfig
-
     reference = copy.deepcopy(raw)
     adapter = Qwen4MoeTextConfig if text_only else Qwen4MoeConfig
     adapter.from_dict(raw)
@@ -158,13 +161,6 @@ assert (model / "config.json").read_bytes() == original
 
 
 def test_no_ple_loader_skips_ple_before_reading_mixed_shard(tmp_path, monkeypatch):
-    from contextlib import contextmanager
-    from unittest.mock import Mock
-
-    import torch
-    from safetensors.torch import save_file
-    from sglang.srt.configs.load_config import LoadConfig
-
     from relax.backends.sglang import qwen_ple_loader
 
     keep = "model.language_model.layers.1.mlp.weight"

@@ -10,6 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+import sglang.srt.configs.qwen4_exp as config_mod
 
 from relax.utils.quant_cast.fp8 import build_quantization_config
 
@@ -17,7 +18,6 @@ from relax.utils.quant_cast.fp8 import build_quantization_config
 @pytest.fixture
 def ple_precision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[type, type, Callable]:
     monkeypatch.setenv("FLASHINFER_WORKSPACE_BASE", str(tmp_path))
-    import sglang.srt.configs.qwen4_exp as config_mod
     import sglang.srt.layers.quantization.fp8 as fp8_mod
     import sglang.srt.models.qwen4_exp as model_mod
 

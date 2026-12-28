@@ -14,6 +14,13 @@ from sglang.srt.managers import io_struct
 from relax.distributed.checkpoint_service.backends import device_direct
 
 
+# Keep v1-only imports conditional so the DCS test still runs on SGLang 0.5.21.
+if hasattr(io_struct, "ContinueGenerationReqOutput"):
+    from sglang.srt.disaggregation.mode import DisaggregationMode
+    from sglang.srt.managers.scheduler_components.pause_state import PauseState
+    from sglang.srt.runtime_context import get_parallel
+
+
 def _require_v1_continue_ack():
     if not hasattr(io_struct, "ContinueGenerationReqOutput"):
         pytest.skip("Requires SGLang v1.0.0 ContinueGenerationReqOutput patch")
@@ -39,8 +46,6 @@ def _make_scheduler(pause_state, finalize_fn, *, tp_cpu_group=None, dp_tp_cpu_gr
 
 def test_scheduler_continue_generation_opt_in_ack_and_native_passthrough():
     io_struct = _require_v1_continue_ack()
-    from sglang.srt.managers.scheduler_components.pause_state import PauseState
-
     pause_state = PauseState()
     pause_state.pause()
     attempts = {"n": 0}
@@ -82,9 +87,6 @@ def test_scheduler_continue_generation_opt_in_ack_and_native_passthrough():
 
 def test_scheduler_continue_generation_uses_full_tp_cpu_group(monkeypatch):
     io_struct = _require_v1_continue_ack()
-    from sglang.srt.disaggregation.mode import DisaggregationMode
-    from sglang.srt.managers.scheduler_components.pause_state import PauseState
-
     pause_state = PauseState()
     pause_state.pause()
     full_tp_group = object()
@@ -173,8 +175,6 @@ def test_tokenizer_manager_opt_in_continue_waits_for_ack_and_guards_stale_pause(
     with pytest.raises(ValueError, match="pp_size == 1"):
         asyncio.run(tm.continue_generation(sync_req))
     tm.server_args = SimpleNamespace(pp_size=1, dp_size=1, attn_dp_size=1)
-
-    from sglang.srt.runtime_context import get_parallel
 
     with (
         get_parallel().override(pp_size=1, dp_size=1, attn_dp_size=2),

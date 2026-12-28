@@ -9,13 +9,13 @@ from typing import Any
 
 import pytest
 import sglang.srt.multimodal.processors.executor as executor_module
+from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.server_args import ServerArgs
 
 
 def test_tokenizer_cancel_during_media_load_does_not_start_preprocessing() -> None:
-    from sglang.srt.managers.io_struct import GenerateReqInput
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
-    from sglang.srt.runtime_context import publish, reset_context
-    from sglang.srt.server_args import ServerArgs
 
     publish(ServerArgs(model_path="dummy"), role="tokenizer")
     executor = executor_module.MultimodalProcessorExecutor(SimpleNamespace, max_workers=1)
