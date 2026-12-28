@@ -13,6 +13,10 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
+from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.tensor_parallel import random as core_random
+from megatron.core.transformer.spec_utils import ModuleSpec
+from megatron.core.transformer.transformer_block import TransformerBlock
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from torch import nn
 from torch.nn import functional as F
@@ -156,8 +160,6 @@ def attention_runtime(glm_modules, monkeypatch):
 
 
 def _packed():
-    from megatron.core.packed_seq_params import PackedSeqParams
-
     cu = torch.tensor([0, 2, 5], dtype=torch.int32)
     return PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu, cu_seqlens_kv=cu)
 
@@ -188,8 +190,6 @@ def test_glm_shared_layers_omit_indexer_parameters_and_skip_computation(attentio
 
 
 def test_glm_spec_validates_real_core_pipeline_split_and_transforms_mtp(attention_runtime, monkeypatch):
-    from megatron.core.transformer.spec_utils import ModuleSpec
-
     module, build, _ = attention_runtime
     config = build(3).config
     config.num_layers = 78
@@ -221,9 +221,6 @@ def test_glm_spec_validates_real_core_pipeline_split_and_transforms_mtp(attentio
 
 
 def test_glm_full_recompute_preserves_two_microbatch_outputs_and_gradients(attention_runtime, monkeypatch):
-    from megatron.core.tensor_parallel import random as core_random
-    from megatron.core.transformer.transformer_block import TransformerBlock
-
     # Only CUDA RNG access is substituted; use the real Core checkpoint loop
     # and CheckpointFunction, including their packed-metadata closure.
     monkeypatch.setattr(core_random, "_get_all_rng_states", lambda: (torch.get_rng_state(),))

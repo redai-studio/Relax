@@ -6,22 +6,21 @@ import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from megatron.core import mpu
+
+from relax.backends.megatron import cp_utils, data
+from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
+from relax.utils.data import processor_pool
+from relax.utils.data.kimi_k3 import KIMI_K3_SFT_LOSS_MASK, KIMI_K3_SFT_REQUEST, make_kimi_k3_sft_request
+from tests.cpu.utils.data.test_kimi_k3 import _SegmentTokenizer
 
 
 @pytest.mark.parametrize("vision_mode", ["trainable", "frozen", "tp_frozen", "other_model"])
 @pytest.mark.parametrize("prepack", [False, True])
 def test_kimi_k3_processor_batch_model_keeps_only_k3_grid_on_cpu(monkeypatch, vision_mode, prepack):
-    import numpy as np
-
-    from relax.backends.megatron import data
-    from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
-    from relax.utils.data import processor_pool
-    from relax.utils.data.kimi_k3 import KIMI_K3_SFT_LOSS_MASK, KIMI_K3_SFT_REQUEST, make_kimi_k3_sft_request
-    from tests.cpu.utils.data.test_kimi_k3 import _SegmentTokenizer
-
     class Processor:
         tokenizer = _SegmentTokenizer()
         media_proc_cfg = {"merge_kernel_size": 2}
@@ -155,8 +154,6 @@ def test_kimi_k3_processor_batch_model_keeps_only_k3_grid_on_cpu(monkeypatch, vi
 
 
 def test_kimi_k3_grid_stays_on_host_when_prefetch_moves_pixels_to_device():
-    from relax.backends.megatron import data
-
     grid = torch.tensor([[1, 4, 4]])
     source = {"multimodal_train_inputs": {"grid_thws": grid, "pixel_values": torch.ones(16, 3, 14, 14)}}
     result = data.move_tensors_to_device(source, torch.device("meta"))
@@ -168,8 +165,6 @@ def test_kimi_k3_grid_stays_on_host_when_prefetch_moves_pixels_to_device():
 
 @pytest.mark.parametrize("cp_rank", [0, 1])
 def test_kimi_k3_cp_layout_consumes_real_prepacked_batch_and_loss_coordinates(monkeypatch, cp_rank):
-    from relax.backends.megatron import cp_utils, data
-
     for name, value in (
         ("get_context_parallel_world_size", 2),
         ("get_context_parallel_rank", cp_rank),

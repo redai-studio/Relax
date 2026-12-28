@@ -25,7 +25,10 @@ import torch
 import torch.distributed as dist
 
 from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
+from relax.distributed.checkpoint_service.backends import device_direct
 from relax.distributed.checkpoint_service.backends.device_direct import DeviceDirectBackend
+from relax.distributed.checkpoint_service.client import engine as engine_mod
+from relax.distributed.checkpoint_service.config import BackendType
 
 
 def _bare_backend(*, weights_getter, device, use_bridge=False) -> DeviceDirectBackend:
@@ -79,9 +82,6 @@ def test_skipped_snapshot_is_not_staged_to_gpu():
 
 
 def test_bridge_snapshot_names_are_initialized_before_first_sync(monkeypatch):
-    from relax.distributed.checkpoint_service.backends import device_direct
-    from relax.distributed.checkpoint_service.config import BackendType
-
     model = torch.nn.Linear(2, 2, bias=False)
     snapshot = model.weight.detach().clone()
 
@@ -125,8 +125,6 @@ def test_bridge_snapshot_names_are_initialized_before_first_sync(monkeypatch):
 
 
 def test_engine_client_threads_weights_getter(monkeypatch):
-    from relax.distributed.checkpoint_service.client import engine as engine_mod
-
     def weights_getter():
         return {"w": torch.randn(2)}
 

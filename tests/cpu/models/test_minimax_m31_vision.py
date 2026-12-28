@@ -5,6 +5,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 from megatron.bridge.models.minimax_m3 import modeling_minimax_m3_vl as bridge_vision
+from megatron.bridge.models.minimax_m3.minimax_m3_bridge import MiniMaxM3VLModelProvider
+from megatron.core.transformer.module import Float16Module
+from megatron.core.transformer.moe.router import TopKRouter
 
 from relax.models.minimax_m31.bridge import MiniMaxM31Bridge, MiniMaxM31ModelProvider
 from relax.models.minimax_m31.vlm import MiniMaxM31VLModel
@@ -15,10 +18,6 @@ from relax.models.minimax_m31.vlm import MiniMaxM31VLModel
     [(False, False, torch.float32), (False, True, torch.float32), (True, False, torch.bfloat16)],
 )
 def test_minimax_router_precision_survives_bridge_pre_wrap(monkeypatch, sparse, legacy_factory, gate_dtype):
-    from megatron.bridge.models.minimax_m3.minimax_m3_bridge import MiniMaxM3VLModelProvider
-    from megatron.core.transformer.module import Float16Module
-    from megatron.core.transformer.moe.router import TopKRouter
-
     from relax.backends.megatron.model_provider import configure_model_fp32
 
     text = SimpleNamespace(

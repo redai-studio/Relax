@@ -5,13 +5,12 @@ available."""
 
 import pickle
 
+from relax.distributed.ray import rollout as runtime
 from relax.distributed.ray import rollout_scale_types
 from relax.utils.metrics import rollout_metrics
 
 
 def test_rollout_legacy_exports_and_pickle_globals_resolve_to_moved_definitions():
-    from relax.distributed.ray import rollout as runtime
-
     for name in ("ScaleOutStatus", "ScaleOutMode", "ScaleOutRequest", "ScaleInStatus", "ScaleInRequest"):
         expected = getattr(rollout_scale_types, name)
         assert getattr(runtime, name) is expected

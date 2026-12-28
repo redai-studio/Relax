@@ -6,8 +6,10 @@ Only Bridge's GPU projection construction is replaced with CPU linears. The
 indexer, Core DSA masking/top-k, absorption, and autograd paths remain real.
 """
 
+import gc
 import importlib.util
 import sys
+import weakref
 from datetime import timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -15,7 +17,10 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from megatron.core.distributed.distributed_data_parallel import DistributedDataParallel
+from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.experimental_attention_variant import dsa as native
+from torch.utils.checkpoint import checkpoint
 
 
 class _Linear(torch.nn.Linear):
@@ -128,8 +133,6 @@ def _reference(attention, hidden, boundaries, topk):
 
 @pytest.mark.parametrize("topk", [2, 4, 16])
 def test_kimi_k31_absorbed_matches_expanded_sparse_attention_and_gradients(dsa_module, topk):
-    from megatron.core.packed_seq_params import PackedSeqParams
-
     torch.manual_seed(421)
     attention = _attention(dsa_module, topk)
     reference = _attention(dsa_module, topk)
@@ -216,8 +219,6 @@ def test_kimi_k31_indexer_bf16_rounding_and_fp32_layernorm(dsa_module):
 
 
 def test_kimi_k31_absorbed_weight_accumulates_into_core_main_grad(dsa_module):
-    from megatron.core.distributed.distributed_data_parallel import DistributedDataParallel
-
     torch.manual_seed(73)
     attention = _attention(dsa_module)
     reference = _attention(dsa_module)
@@ -288,11 +289,6 @@ def recompute_module(monkeypatch):
 
 
 def test_kimi_k31_selection_reuse_isolates_inflight_microbatches_and_repeated_backward(dsa_module, recompute_module):
-    import weakref
-
-    from megatron.core.packed_seq_params import PackedSeqParams
-    from torch.utils.checkpoint import checkpoint
-
     class Block:
         config = SimpleNamespace(
             recompute_granularity="full", recompute_method="uniform", recompute_num_layers=1, megatron_to_hf_mode="raw"
@@ -352,12 +348,6 @@ def test_kimi_k31_selection_reuse_isolates_inflight_microbatches_and_repeated_ba
 
 
 def test_kimi_k31_selection_reuse_releases_abandoned_graph(dsa_module, recompute_module):
-    import gc
-    import weakref
-
-    from megatron.core.packed_seq_params import PackedSeqParams
-    from torch.utils.checkpoint import checkpoint
-
     attention = _attention(dsa_module, 2)
     recompute_module.configure_indexer_recompute_reuse(attention.core_attention)
     owners = []
@@ -386,9 +376,6 @@ def test_kimi_k31_selection_reuse_releases_abandoned_graph(dsa_module, recompute
 
 
 def test_kimi_k31_selection_scope_clears_partial_forward_on_error(dsa_module, recompute_module):
-    from megatron.core.packed_seq_params import PackedSeqParams
-    from torch.utils.checkpoint import checkpoint
-
     attention = _attention(dsa_module, 2)
     recompute_module.configure_indexer_recompute_reuse(attention.core_attention)
     scopes = []
