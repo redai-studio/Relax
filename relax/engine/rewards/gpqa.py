@@ -4,6 +4,8 @@ from collections.abc import Iterable
 
 
 DEFAULT_VALID_LETTERS = list(string.ascii_uppercase[:8])
+_OPTION_PREFIX = r"(?:(?i:option|choice)\s+)?"
+_WRAPPED_LETTER = r"(?:\\boxed\{)?[*_`(\[]*([A-Z])[*_`)\]}]*(?![A-Za-z0-9_])"
 
 
 def _strip_chain_of_thought(text: str) -> str:
@@ -27,18 +29,22 @@ def _extract_letter_from_response(response: str, valid_letters: Iterable[str]) -
         return None
 
     text = _strip_chain_of_thought(response)
-    patterns = [
-        r"(?i:\bfinal\s+(?:answer|option|choice))\s*(?i:is\b|:)?\s*(?:\\boxed\{)?[*_`(\[]*([A-Z])\b",
-        r"(?<![A-Za-z0-9])[*_`(\[]*([A-Z])[*_`\])]*\s+(?i:is\s+(?:the\s+)?correct\b)",
-        r"(?i:\b(?:answer|option|choice))\s*(?i:is\b|:)\s*(?:\\boxed\{)?[*_`(\[]*([A-Z])\b",
-    ]
+    pattern_tiers = (
+        (rf"(?i:\bfinal\s+(?:answer|option|choice))\s*(?i:is\b|:)?\s*{_OPTION_PREFIX}{_WRAPPED_LETTER}",),
+        (
+            rf"(?i:\b(?:answer|option|choice))\s*(?i:is\b|:)\s*{_OPTION_PREFIX}{_WRAPPED_LETTER}",
+            r"(?<![A-Za-z0-9_])[*_`(\[]*([A-Z])[*_`)\]]*\s+(?i:is\s+(?:the\s+)?correct\b)",
+        ),
+        (rf"(?i:\b(?:choose|select|pick))\s+{_OPTION_PREFIX}{_WRAPPED_LETTER}",),
+    )
 
     valid_letters = {letter.upper() for letter in valid_letters}
-    for pattern in patterns:
-        for match in reversed(list(re.finditer(pattern, text))):
-            letter = match.group(1)
-            if letter in valid_letters:
-                return letter
+    for tier in pattern_tiers:
+        matches = [
+            match for pattern in tier for match in re.finditer(pattern, text) if match.group(1) in valid_letters
+        ]
+        if matches:
+            return max(matches, key=lambda match: match.end()).group(1)
 
     # Fallback: last standalone capital letter that is valid.
     candidates = re.findall(r"\b([A-Z])\b", text)
@@ -87,13 +93,11 @@ def compute_gpqa_reward(response: str, label, metadata: dict | None = None) -> f
         if 0 <= idx < len(valid_letters):
             correct_letter = valid_letters[idx]
 
-    inferred_correct_answer = None
     if not correct_letter and choices and label_text:
         normalized_label = _normalize_text(label_text)
         for idx, choice in enumerate(choices):
             if idx < len(valid_letters) and _normalize_text(str(choice)) == normalized_label:
                 correct_letter = valid_letters[idx]
-                inferred_correct_answer = choice
                 break
 
     extracted_letter = _extract_letter_from_response(response, valid_letters)
@@ -113,10 +117,8 @@ def compute_gpqa_reward(response: str, label, metadata: dict | None = None) -> f
         value = metadata.get(key)
         if value:
             candidate_answers.append(str(value))
-    if inferred_correct_answer and not metadata.get("correct_answer"):
-        candidate_answers.append(str(inferred_correct_answer))
 
-    if label_text:
+    if label_text and not (len(label_text) == 1 and label_text.upper() in valid_letters):
         candidate_answers.append(label_text)
 
     normalized_targets = {_normalize_text(text) for text in candidate_answers if text}
