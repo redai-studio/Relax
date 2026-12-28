@@ -18,9 +18,10 @@ import json
 import os
 import shutil
 import sys
+from collections.abc import Iterable
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable
+from typing import TYPE_CHECKING, Any
 
 import safetensors.torch as safetensors_torch
 from safetensors import safe_open
@@ -131,7 +132,7 @@ def _install_classification_and_lora(model: list[torch.nn.Module], checkpoint_ar
 
 @contextmanager
 def _bridge_export_overrides(provider):
-    import megatron.bridge.training.model_load_save as model_load_save
+    from megatron.bridge.training import model_load_save
 
     original_load_model_config = model_load_save.load_model_config
     original_save_file = safetensors_torch.save_file

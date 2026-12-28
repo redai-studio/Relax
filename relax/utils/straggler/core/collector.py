@@ -20,9 +20,10 @@ from __future__ import annotations
 import logging
 import math
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from time import perf_counter, time
-from typing import Any, Callable
+from typing import Any
 
 from relax.utils.straggler.core.health import HEALTH_DISABLE, HealthConfig, ProfilerHealth
 from relax.utils.straggler.core.recorder import CpuEventsFn, EventRecorder

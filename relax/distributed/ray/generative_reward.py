@@ -26,7 +26,7 @@ it.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any
 
 from relax.utils.logging_utils import get_logger
 
@@ -59,7 +59,7 @@ class LocalGenerativeRewardManager:
             self._scorer = _load_scorer(self.args)
         return self._scorer
 
-    def score(self, requests: List[Dict[str, Any]]) -> Dict[str, List[float]]:
+    def score(self, requests: list[dict[str, Any]]) -> dict[str, list[float]]:
         scorer = self._ensure()
         scorer.onload()
         try:
@@ -84,7 +84,7 @@ class GenerativeRewardManager:
         import for both scoring modes)."""
         return LocalGenerativeRewardManager(args)
 
-    def score(self, requests: List[Dict[str, Any]]) -> Dict[str, List[float]]:
+    def score(self, requests: list[dict[str, Any]]) -> dict[str, list[float]]:
         import requests as http
 
         endpoint = self.args.reward_endpoint

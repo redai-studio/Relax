@@ -4,13 +4,16 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from relax.utils.replay.bundle import LoadedBundle
 from relax.utils.replay.identity import sample_integrity_problems
 from relax.utils.replay.report import FieldDivergence, StageResult, StageStatus
 from relax.utils.replay.schema import StageId
 from relax.utils.replay.stages import register_adapter
+
+
+if TYPE_CHECKING:
+    from relax.utils.replay.bundle import LoadedBundle
 
 
 @register_adapter(StageId.SAMPLE)

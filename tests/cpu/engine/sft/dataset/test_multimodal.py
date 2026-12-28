@@ -211,7 +211,7 @@ async def test_preprocess_multimodal_async_dispatches_to_executor():
 
     pool = _FakePool()
 
-    def _fake_worker(text, mm_inputs_ipc, kwargs):  # noqa: ARG001
+    def _fake_worker(text, mm_inputs_ipc, kwargs):
         pool.calls += 1
         return expected_prompt_ids, expected_inputs
 

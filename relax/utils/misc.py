@@ -7,14 +7,14 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any
 
 import torch
 
 from relax.utils.http_utils import is_port_available
 
 
-def create_namespace(args_dict: Dict[str, Any]) -> Namespace:
+def create_namespace(args_dict: dict[str, Any]) -> Namespace:
     """Create an argparse.Namespace object from a dictionary.
 
     Args:
@@ -119,6 +119,7 @@ def should_run_periodic_action(
         rollout_id: The current rollout index (0-based).
         interval: Desired cadence; disables checks when None.
         num_rollout_per_epoch: Optional epoch boundary to treat as a trigger.
+        num_rollout: Total rollout count used to trigger the action on the final rollout when enabled.
     """
     if interval is None:
         return False

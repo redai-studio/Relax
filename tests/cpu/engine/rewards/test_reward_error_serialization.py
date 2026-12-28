@@ -3,13 +3,13 @@
 import pickle
 
 import pytest
+import ray
+
+from relax.engine.rewards import RewardExecutionError
 
 
 @pytest.mark.parametrize("serializer", ["pickle", "cloudpickle"])
 def test_reward_error_serialization_preserves_context_cause_and_notes(serializer):
-    ray = pytest.importorskip("ray")
-    from relax.engine.rewards import RewardExecutionError
-
     codec = pickle if serializer == "pickle" else ray.cloudpickle
     cause = ValueError("invalid reward result")
     error = RewardExecutionError(

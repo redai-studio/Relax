@@ -6,9 +6,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -25,6 +24,10 @@ from .registry import (
 )
 from .run_adapter import HttpNemoGymRunAdapter, RunAdapter
 from .verbose_logging import log_verbose_payload
+
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
 
 
 def create_app(

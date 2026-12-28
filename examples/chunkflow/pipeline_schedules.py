@@ -6,8 +6,8 @@ from __future__ import annotations
 import contextlib
 import copy
 import os
+from collections.abc import Iterator
 from dataclasses import replace
-from typing import Iterator, List
 
 import torch
 from megatron.core import parallel_state
@@ -57,8 +57,8 @@ def _check_tensor_shapes(tensors, expected) -> None:
 def chunkflow_forward_backward_pipelining_without_interleaving(
     *,
     forward_step_func,
-    data_iterator: Iterator | List[Iterator],
-    model: torch.nn.Module | List[torch.nn.Module],
+    data_iterator: Iterator | list[Iterator],
+    model: torch.nn.Module | list[torch.nn.Module],
     num_microbatches: int,
     seq_length: int,
     micro_batch_size: int,

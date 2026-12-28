@@ -57,8 +57,8 @@ def convert_row(row: dict[str, Any], subset: str, index: int) -> dict[str, Any]:
 
 def prepare(output_dir: Path, cache_dir: Path | None = None) -> None:
     """Download train shards and stream every row to train.jsonl."""
-    import pyarrow.parquet as parquet
     from huggingface_hub import snapshot_download
+    from pyarrow import parquet
 
     source = Path(
         snapshot_download(

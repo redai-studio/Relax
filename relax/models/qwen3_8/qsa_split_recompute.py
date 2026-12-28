@@ -37,12 +37,26 @@ def qsa_split_checkpointed_forward(
     """Forward method with activation checkpointing.
 
     Args:
+        self: Megatron module containing layers, recomputation configuration and parallel process groups.
+        hidden_states: Input activations for the first layer in this module.
+        attention_mask: Mask forwarded to each layer for self-attention; sparse QSA layers derive visibility from
+            block selection and causal positions on sparse paths rather than applying this mask.
+        context: Optional hidden states that supply keys and values for cross-attention.
+        context_mask: Optional mask controlling which context positions are visible in cross-attention.
+        rotary_pos_emb: Rotary position embeddings, either a single tensor or a pair for local and global attention.
+        attention_bias: Optional additive attention bias forwarded only to ``TransformerLayer``; must be ``None``
+            on sparse QSA paths and is omitted for hybrid or narrow layers.
+        packed_seq_params: Sequence boundaries and layout metadata for packed inputs.
+        use_inner_quantization_context: Whether to enter a separate FP8 or FP4 context for each layer
+            when the corresponding precision is enabled.
+        padding_mask: Optional mask identifying padding tokens in the input.
         extract_layer_indices (Set[int], optional): Global layer
             indices (across all pipeline stages) from which to
             extract features.
         layer_offset (int): The global layer offset for the current
             pipeline stage. Used to convert local layer indices to
             global indices when checking extract_layer_indices.
+        input_ids: Optional token IDs used by layers that support token-based MoE routing.
 
     Returns:
         If extract_layer_indices is empty: hidden_states tensor

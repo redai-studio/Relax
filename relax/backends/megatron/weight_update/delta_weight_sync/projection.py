@@ -7,16 +7,19 @@ projection."""
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from relax.distributed.delta_weight_sync.driver import NativeFullFallback
 from relax.distributed.delta_weight_sync.sparse_gather import shard_delta_indices
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
 
 
 logger = get_logger(__name__)

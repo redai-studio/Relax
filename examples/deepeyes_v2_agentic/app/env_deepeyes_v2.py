@@ -232,7 +232,7 @@ class DeepEyesV2Env:
                 done=False,
                 error=f"sandbox_provision_failed:{type(exc).__name__}",
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.exception(f"[deepeyes-v2] {self.data_index} ensure_sandbox raised")
             return ToolObs(
                 body_text="Error: sandbox unavailable; skip tool execution and continue reasoning or answer directly.",
@@ -283,7 +283,7 @@ class DeepEyesV2Env:
             )
         try:
             result = await asyncio.to_thread(self._dispatch_search, name, args)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.warning(f"[deepeyes-v2] {self.data_index} search failed: {exc}")
             return ToolObs(
                 body_text=f"Error: {exc} for {self.data_index}",
@@ -309,7 +309,7 @@ class DeepEyesV2Env:
         self._initialized = False
         try:
             await ctx.__aexit__(None, None, None)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             # Container leak risk: surface as ERROR so SRE dashboards see it.
             logger.error(f"[deepeyes-v2] {self.data_index} session close failed (container may leak): {exc}")
 
@@ -353,7 +353,7 @@ class DeepEyesV2Env:
                 # xide's bootstrap. Logged in close() if the exit itself fails.
                 try:
                     await session_ctx.__aexit__(None, None, None)
-                except Exception as exit_exc:  # noqa: BLE001
+                except Exception as exit_exc:
                     logger.error(
                         f"[deepeyes-v2] {self.data_index} partial-init session exit "
                         f"failed (container may leak): {exit_exc}"
@@ -368,7 +368,7 @@ class DeepEyesV2Env:
         assert session is not None, "_run_code_in_sandbox called before _ensure_sandbox"
         try:
             result = await session.run_code(code, timeout=self._code_timeout_s)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.error(f"[deepeyes-v2] {self.data_index} sandbox.run_code failed: {exc!r}")
             return None
         if result.status == "timeout":

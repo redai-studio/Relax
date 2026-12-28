@@ -15,7 +15,11 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 _BASELINE_CHECK = ("diff", "--quiet", "HEAD", "--")

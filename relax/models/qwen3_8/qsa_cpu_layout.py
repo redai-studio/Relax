@@ -60,8 +60,11 @@ def _pool_keys(
     document.
 
     Args:
+        self: QSAIndexer instance that provides the compression ratio.
         raw_keys: [T, D] key of every token (flattened batch).
-        doc_ids / positions: [T] int32.
+        doc_ids: [T] int32 document ID for each token.
+        positions: [T] int32 position of each token within its document.
+        max_doc_len: Maximum document length in the batch.
 
     Returns:
         ``(pooled [n_docs, n_blocks_max, D], block_positions [n_docs, n_blocks_max],
@@ -87,10 +90,12 @@ def _select_blocks(
     """Top-k complete blocks per query.
 
     Args:
+        self: QSAIndexer instance that provides the compression ratio and the number of blocks to select per query.
         q: [T, H, D] normalized + rotated indexer queries.
         pooled_keys: [n_docs, n_blocks_max, D] normalized + rotated block keys.
         block_valid: [n_docs, n_blocks_max].
-        doc_ids / positions: [T] int32.
+        doc_ids: [T] int32 document ID for each query.
+        positions: [T] int32 position within its document, used to determine visible blocks.
         uniform_doc_len: Length of each document in the non-THD batch layout.
         output_format: ``bits`` retains the existing Flex mask contract;
             ``ids`` retains ``top.indices`` without building a bitset.

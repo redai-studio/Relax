@@ -70,7 +70,7 @@ class _FakeRequests:
             return _FakeResp(status)
         return _FakeResp(200)
 
-    def post(self, url, json=None, timeout=None):  # noqa: A002 — mirror requests signature
+    def post(self, url, json=None, timeout=None):
         ep = self._endpoint(url)
         self.calls.append(ep)
         if ep == "release_memory_occupation":

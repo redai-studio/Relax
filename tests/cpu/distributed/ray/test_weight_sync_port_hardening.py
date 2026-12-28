@@ -422,9 +422,8 @@ class TestBoundedPortWindow:
     def test_get_free_port_raises_when_all_busy(self):
         """All ports busy -> RuntimeError, never scans past max into
         ephemeral."""
-        with patch.object(misc, "is_port_available", return_value=False):
-            with pytest.raises(RuntimeError):
-                misc.get_free_port(start_port=20000, consecutive=2, max_port=31999)
+        with patch.object(misc, "is_port_available", return_value=False), pytest.raises(RuntimeError):
+            misc.get_free_port(start_port=20000, consecutive=2, max_port=31999)
 
     def test_get_free_port_returns_below_max_when_low_ports_busy(self):
         """Low ports busy -> scan upward, return first free block still <
@@ -447,20 +446,20 @@ class TestBoundedPortWindow:
         def avail(p):
             return p >= 40000  # only ephemeral ports free
 
-        with patch.object(misc, "is_port_available", side_effect=avail):
-            with pytest.raises(RuntimeError):
-                misc.get_free_port(start_port=20000, consecutive=2, max_port=31999)
+        with patch.object(misc, "is_port_available", side_effect=avail), pytest.raises(RuntimeError):
+            misc.get_free_port(start_port=20000, consecutive=2, max_port=31999)
 
     def test_get_free_port_start_beyond_max_raises(self):
-        with patch.object(misc, "is_port_available", return_value=True):
-            with pytest.raises(RuntimeError):
-                misc.get_free_port(start_port=31999, consecutive=4, max_port=31999)
+        with patch.object(misc, "is_port_available", return_value=True), pytest.raises(RuntimeError):
+            misc.get_free_port(start_port=31999, consecutive=4, max_port=31999)
 
     @pytest.mark.parametrize("limit", [None, 70000])
     def test_get_free_port_rejects_overflow_before_probing(self, limit):
-        with patch.object(misc, "is_port_available", side_effect=AssertionError):
-            with pytest.raises(RuntimeError, match="65535"):
-                misc.get_free_port(start_port=65520, consecutive=31, max_port=limit)
+        with (
+            patch.object(misc, "is_port_available", side_effect=AssertionError),
+            pytest.raises(RuntimeError, match="65535"),
+        ):
+            misc.get_free_port(start_port=65520, consecutive=31, max_port=limit)
 
     def test_get_free_port_default_skips_busy_ports(self):
         busy = set(range(10000, 10005))

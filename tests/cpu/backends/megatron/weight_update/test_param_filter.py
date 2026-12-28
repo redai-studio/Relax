@@ -1,11 +1,13 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import json
 from argparse import ArgumentParser, Namespace
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from relax.backends.megatron.weight_update.hf_weight_iterator_base import HfWeightIteratorBase
 from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.backends.megatron.weight_update.qwen_ple_filter import frozen_qwen_ple_skip_pattern
 from relax.utils.utils import recovery_load_path
@@ -78,6 +80,58 @@ def test_param_filter_bootstraps_each_consumer(arguments_module, monkeypatch, wr
     policy.reset()
     policy.begin(("rollout", "raw"), object())
     assert not policy.should_skip(name)
+
+
+@pytest.mark.parametrize(
+    ("model_type", "load_format", "preload", "skip_sync", "expected"),
+    [
+        ("qwen4_moe", "dummy", True, True, True),
+        ("qwen4_moe_text", "dummy", True, True, True),
+        ("qwen4_moe", "dummy", False, True, False),
+        ("qwen4_moe", "dummy", True, False, False),
+        ("qwen4_moe", "auto", True, True, False),
+        ("qwen4_exp", "dummy", True, True, False),
+        ("qwen4_moe", None, None, True, False),
+    ],
+)
+def test_iterator_skips_first_ple_sync_only_for_preloaded_qwen4(
+    tmp_path, monkeypatch, model_type, load_format, preload, skip_sync, expected
+):
+    class Iterator(HfWeightIteratorBase):
+        def get_hf_weight_chunks(self, megatron_local_weights):
+            raise NotImplementedError
+
+    monkeypatch.setenv("QWEN38_PLE_CPU_OFFLOAD", "1")
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
+    args = Namespace(train_backend="megatron", qwen_ple_skip_frozen_sync=skip_sync, hf_checkpoint=str(tmp_path))
+    if load_format is not None:
+        args.sglang_load_format = load_format
+        args.sglang_qwen4_preload_ple = preload
+        args.rollout_external = False
+    policy = Iterator(args, [_table_model(buffer=True)], model_type, None).param_filter
+    policy.begin(("rollout",), object())
+    assert policy.should_skip("decoder.layers.3.per_layer_embedding.ple_embedding.ngram_embedding.weight") is expected
+
+
+def test_preloaded_ple_skips_first_rollout_and_replacement_but_not_raw_consumers(monkeypatch):
+    monkeypatch.setenv("QWEN38_PLE_CPU_OFFLOAD", "1")
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
+    args = Namespace(train_backend="megatron", qwen_ple_skip_frozen_sync=True)
+    policy = WeightSyncFilter(args, [_table_model(buffer=True)], preloaded_ple=True)
+    key = "decoder.layers.3.per_layer_embedding.ple_embedding.ngram_embedding.weight"
+    policy.begin(("rollout",), object())
+    assert policy.should_skip(key)
+    assert not policy.should_skip("decoder.layers.3.per_layer_embedding.projection.weight")
+    policy.reset()
+    policy.begin(("rollout",), object())
+    assert policy.should_skip(key)
+    policy.begin(("rollout", "raw"), object())
+    assert not policy.should_skip(key)
+
+    trainable = WeightSyncFilter(args, [_table_model(buffer=False, frozen=False)], preloaded_ple=True)
+    with pytest.raises(ValueError, match="frozen CPU"):
+        trainable.begin(("rollout",), object())
 
 
 def test_fsdp_turbo_skips_only_initialized_frozen_ple_tables(monkeypatch):
