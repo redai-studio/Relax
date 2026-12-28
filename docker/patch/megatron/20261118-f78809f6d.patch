@@ -8788,10 +8788,10 @@ index 20a5f4e..7e7f70c 100644
 
  def init_hybrid_ep_buffer(
 diff --git a/megatron/core/transformer/moe/moe_utils.py b/megatron/core/transformer/moe/moe_utils.py
-index eae1da2..6d61de8 100644
+index eae1da2..deddbaa 100644
 --- a/megatron/core/transformer/moe/moe_utils.py
 +++ b/megatron/core/transformer/moe/moe_utils.py
-@@ -967,12 +967,12 @@ def topk_routing_with_score_function(
+@@ -967,12 +967,16 @@ def topk_routing_with_score_function(
              )
          else:
              # Sorting top-k turned off during inference
@@ -8801,8 +8801,12 @@ index eae1da2..6d61de8 100644
 -                dim=1,
 -                sorted=torch.is_grad_enabled() or is_batch_invariant_mode_enabled(),
 -            )
++            from megatron.core.tensor_parallel.random import is_checkpointing
 +            from relax.utils.env import Envs
-+            sort_topk = torch.is_grad_enabled() or is_batch_invariant_mode_enabled()
++
++            # Recompute Top8 in the no-grad forward's order to preserve the softmax reduction.
++            replay_top8 = topk == 8 and score_function == "softmax" and not use_pre_softmax and is_checkpointing()
++            sort_topk = is_batch_invariant_mode_enabled() or (torch.is_grad_enabled() and not replay_top8)
 +            if Envs.RELAX_QWEN38_ROUTER_SORTED_REPLAY:
 +                from relax.models.qwen3_8.ops.router_sorted_replay import use_sorted_topk
 +                sort_topk = sort_topk or use_sorted_topk(logits, topk, use_pre_softmax, num_groups, group_topk, scaling_factor, score_function, expert_bias, fused, router_replay, dense_output, qb_histogram, qb_bin_bounds, topk_indices)
@@ -8810,7 +8814,7 @@ index eae1da2..6d61de8 100644
  
      def compute_topk(scores, topk, num_groups=None, group_topk=None):
          # Default behavior if no replay is active
-@@ -984,6 +984,9 @@ def topk_routing_with_score_function(
+@@ -984,6 +988,9 @@ def topk_routing_with_score_function(
                  scores, topk, num_groups, group_topk, _compute_topk
              )
  
@@ -8820,7 +8824,7 @@ index eae1da2..6d61de8 100644
      # Precision notes:
      # - Logits are converted to fp32 for score functions.
      # - All the intermediate calculations are in fp32.
-@@ -1632,7 +1635,16 @@ class RouterGatingLinearFunction(torch.autograd.Function):
+@@ -1632,7 +1639,16 @@ class RouterGatingLinearFunction(torch.autograd.Function):
          inp_shape = inp.shape
          inp = inp.view(-1, inp_shape[-1])
  
@@ -8838,7 +8842,7 @@ index eae1da2..6d61de8 100644
              # cuBLASLt's non-FP8 bias epilogue expects bias and output to have the same
              # dtype. Router parameters may be BF16 while router logits are FP32, so cast the
              # small bias vector before passing it to TE.
-@@ -1671,7 +1683,16 @@ class RouterGatingLinearFunction(torch.autograd.Function):
+@@ -1671,7 +1687,16 @@ class RouterGatingLinearFunction(torch.autograd.Function):
          inp = inp.view(-1, inp_shape[-1])
          grad_output = grad_output.view(-1, grad_shape[-1])
  
@@ -15886,7 +15890,7 @@ index eccf722..a3d23f0 100644
          nvtx_range_pop(suffix="prepare_input_for_gated_delta_rule")
  
 diff --git a/megatron/core/transformer/moe/moe_utils.py b/megatron/core/transformer/moe/moe_utils.py
-index 6d61de8..6326e0e 100644
+index deddbaa..2aabf3d 100644
 --- a/megatron/core/transformer/moe/moe_utils.py
 +++ b/megatron/core/transformer/moe/moe_utils.py
 @@ -1,6 +1,7 @@
@@ -15897,7 +15901,7 @@ index 6d61de8..6326e0e 100644
  from dataclasses import dataclass
  from typing import List, Optional, Sequence, Tuple, Union
  
-@@ -1743,6 +1744,15 @@ def get_align_size_for_quantization(config: TransformerConfig) -> int:
+@@ -1747,6 +1748,15 @@ def get_align_size_for_quantization(config: TransformerConfig) -> int:
      if config.use_transformer_engine_op_fuser or config.moe_use_grouped_tensor:
          return TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT
      if config.fp8:
