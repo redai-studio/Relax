@@ -41,8 +41,6 @@ from megatron.core.tensor_parallel.mappings import scatter_to_sequence_parallel_
 from torch import Tensor
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
-from .config import MuseGlimmerModelConfig, MuseGlimmerVisionConfig
-
 
 if TYPE_CHECKING:
     from megatron.core.inference.contexts import BaseInferenceContext
@@ -50,6 +48,8 @@ if TYPE_CHECKING:
     from megatron.core.process_groups_config import ProcessGroupCollection
     from megatron.core.transformer.spec_utils import ModuleSpec
     from megatron.core.transformer.transformer_config import TransformerConfig
+
+    from .config import MuseGlimmerModelConfig, MuseGlimmerVisionConfig
 
 _VISION_FA_CACHE: dict[tuple[int, int], tuple[Any, bool]] = {}
 

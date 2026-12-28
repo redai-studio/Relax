@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import math
 import os
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional
 
 import numpy as np
 import torch
@@ -353,7 +353,7 @@ class MuseGlimmerProcessor(_UpstreamMuseGlimmerProcessor):
 
     @property
     def model_input_names(self) -> list:
-        return list(super().model_input_names) + ["pixel_values_videos", "video_grid_thw"]
+        return [*super().model_input_names, "pixel_values_videos", "video_grid_thw"]
 
     def replace_image_token(self, image_inputs: dict, image_idx: int, **kwargs) -> str:
         merge_length = self.image_processor.merge_size**2
@@ -525,7 +525,7 @@ class MuseGlimmerMultimodalProcessor(_UpstreamMuseGlimmerMultimodalProcessor):
 
     async def process_mm_data_async(
         self,
-        image_data: List[Union[str, bytes, Dict]],
+        image_data: List[str | bytes | Dict],
         input_text,
         request_obj,
         *args,

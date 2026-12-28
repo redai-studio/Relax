@@ -141,7 +141,7 @@ class MuseGlimmerModelProvider(ModelProviderMixin[MuseGlimmerModel], MuseGlimmer
         return self.vision
 
     @classmethod
-    def from_model_config(cls, model_config: MuseGlimmerModelConfig) -> "MuseGlimmerModelProvider":
+    def from_model_config(cls, model_config: MuseGlimmerModelConfig) -> MuseGlimmerModelProvider:
         transformer_fields = {f.name for f in dataclasses.fields(MuseGlimmerTransformerConfig) if f.init}
         kwargs: dict[str, Any] = {
             name: getattr(model_config.transformer, name)
