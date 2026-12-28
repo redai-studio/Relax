@@ -177,6 +177,8 @@ class MuseGlimmerVideoProcessor:
         sampling_fps = float(fps if fps is not None else self.fps)
 
         already_sampled = False
+        loaded_meta = None
+        sampled_path_indices: list[int] | None = None
         if isinstance(video, (str, os.PathLike)):
             from transformers.video_utils import load_video
 
@@ -184,14 +186,16 @@ class MuseGlimmerVideoProcessor:
             if should_sample_path:
 
                 def _sample_indices_fn(metadata, **_kwargs):
+                    nonlocal sampled_path_indices
                     total = int(_meta_get(metadata, "total_num_frames") or 0)
-                    avg_fps = _meta_get(metadata, "fps")
+                    avg_fps = _meta_get(video_metadata, "fps") or _meta_get(metadata, "fps")
                     indices, _ = self.sample_frame_indices(
                         total_frames=total,
                         avg_fps=avg_fps,
                         num_frames=num_frames,
                         fps=sampling_fps,
                     )
+                    sampled_path_indices = [int(i) for i in indices]
                     return np.asarray(indices, dtype=np.int64)
 
                 loaded_video, loaded_meta = load_video(str(video), sample_indices_fn=_sample_indices_fn)
@@ -199,8 +203,6 @@ class MuseGlimmerVideoProcessor:
                 loaded_video, loaded_meta = load_video(str(video))
             already_sampled = True
             video = loaded_video
-            if video_metadata is None:
-                video_metadata = loaded_meta
 
         already_resized = False
         if hasattr(video, "get_frames_at") and hasattr(video, "avg_fps"):
@@ -256,9 +258,22 @@ class MuseGlimmerVideoProcessor:
                 raise ValueError("Video must contain at least one frame.")
 
             meta_fps = _meta_get(video_metadata, "fps")
+            if not (meta_fps and float(meta_fps) > 0):
+                meta_fps = _meta_get(loaded_meta, "fps")
             src_fps = float(meta_fps) if meta_fps and float(meta_fps) > 0 else 24.0
             raw_indices = _meta_get(video_metadata, "frames_indices")
-            if raw_indices is not None and len(raw_indices) == len(pil_frames):
+            loaded_indices = (
+                sampled_path_indices if sampled_path_indices is not None else _meta_get(loaded_meta, "frames_indices")
+            )
+            if already_sampled and loaded_indices is not None and len(loaded_indices) == len(pil_frames):
+                loaded_pos = [int(i) for i in loaded_indices]
+                if raw_indices is not None and len(raw_indices) == len(pil_frames):
+                    frame_indices = [int(i) for i in raw_indices]
+                elif raw_indices is not None and all(0 <= pos < len(raw_indices) for pos in loaded_pos):
+                    frame_indices = [int(raw_indices[pos]) for pos in loaded_pos]
+                else:
+                    frame_indices = loaded_pos
+            elif raw_indices is not None and len(raw_indices) == len(pil_frames):
                 frame_indices = [int(i) for i in raw_indices]
             else:
                 frame_indices = list(range(len(pil_frames)))

@@ -373,8 +373,10 @@ def test_flops_counter_independent_of_megatron_bridge():
         "from relax.utils.training.flops_counter import _ESTIMATE_FUNC, FlopsCounter; "
         "from relax.models.muse_glimmer.flops import estimate_flops, estimate_muse_glimmer_flops; "
         "assert FlopsCounter is not None and callable(estimate_muse_glimmer_flops); "
+        "from relax.utils.model_assets import get_model_assets; "
         "assert _ESTIMATE_FUNC['muse_glimmer'].__name__ == estimate_flops.__name__; "
-        "assert _ESTIMATE_FUNC['muse_glimmer_text'].__name__ == estimate_flops.__name__"
+        "assert _ESTIMATE_FUNC['muse_glimmer_text'].__name__ == estimate_flops.__name__; "
+        "assert get_model_assets('muse_glimmer').REQUIRES_BRIDGE_WEIGHT_SYNC is True"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"stderr: {proc.stderr}"
@@ -806,9 +808,27 @@ def test_sglang_rollout_aborts_training_on_sampled_media_token_to_preserve_logpr
     async def _fake_post(*_args, **_kwargs):
         return fake_output
 
+    discarded_calls: list[tuple[dict, bool]] = []
+    orig_register = sglang_rollout.replay_data_manager.register_producer
+
+    class _SpyProducer:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def discard_response(self, meta, *, evaluation=False):
+            discarded_calls.append((meta, evaluation))
+            return self._inner.discard_response(meta, evaluation=evaluation)
+
+    def _spy_register(kinds):
+        return _SpyProducer(orig_register(kinds))
+
     monkeypatch.setattr(sglang_rollout, "GenerateState", lambda _args: fake_state)
     monkeypatch.setattr(sglang_rollout, "_post_generation", _fake_post)
     monkeypatch.setattr(sglang_rollout, "router_routing_policies", lambda _args: set())
+    monkeypatch.setattr(sglang_rollout.replay_data_manager, "register_producer", _spy_register)
 
     args = SimpleNamespace(
         ci_test=False,
@@ -847,6 +867,8 @@ def test_sglang_rollout_aborts_training_on_sampled_media_token_to_preserve_logpr
     assert res_train.tokens == [1, 2]
     assert res_train.rollout_log_probs is None
     assert res_train.response_length == 0
+    assert not res_train.rollout_replay_refs
+    assert discarded_calls == [(fake_output["meta_info"], False)]
 
     # 2. Evaluation rollout still sanitizes stray media placeholder safely
     eval_sample = Sample(prompt="hello", prompt_token_ids=[1, 2], tokens=[1, 2], rollout_tokens=[1, 2])
@@ -1490,6 +1512,22 @@ def test_muse_glimmer_external_sglang_package_overrides_and_adapter(monkeypatch,
         default_path_proc, _ = proc._process_videos("/tmp/default_sampled.mp4")
         assert load_video_calls[-1] == {"path": "/tmp/default_sampled.mp4", "has_sampler": True}
         assert default_path_proc["video_grid_thw"].tolist() == [[10, 2, 2]]
+
+        # Path input with external video_metadata (fps-only or full frames_indices) preserves sampled source indices
+        ext_fps_proc, ext_fps_repl = proc._process_videos(
+            "/tmp/default_sampled.mp4",
+            video_metadata={"fps": 24.0},
+        )
+        assert ext_fps_proc["video_grid_thw"].tolist() == [[10, 2, 2]]
+        # Group 1 starts at sampled frame index 25 (25 / 24.0 = 1.04s -> Time: 1.0s, NOT 0.1s)
+        assert "Time: 1.0s" in ext_fps_repl[0]
+        ext_full_proc, ext_full_repl = proc._process_videos(
+            "/tmp/default_sampled.mp4",
+            video_metadata={"fps": 24.0, "frames_indices": [240 + i for i in range(240)]},
+        )
+        assert ext_full_proc["video_grid_thw"].tolist() == [[10, 2, 2]]
+        # Offset by +240 frames (+10.0s): group 0 starts at 10.0s, group 1 starts at 11.0s
+        assert "Time: 10.0s" in ext_full_repl[0] and "Time: 11.0s" in ext_full_repl[0]
 
         # Explicit do_sample_frames=False skips sampling callback on path input
         processed, replacements = proc._process_videos("/tmp/fake.mp4", do_sample_frames=False)

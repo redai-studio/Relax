@@ -809,6 +809,7 @@ async def _generate(
                 "aborting sample for resampling to preserve token/logprob alignment. "
                 "Consider configuring stop_token_ids for these media tokens."
             )
+            replay_producer.discard_response(meta_info, evaluation=evaluation)
             sample.status = Sample.Status.ABORTED
             return sample
 
