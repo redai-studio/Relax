@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 import hashlib
 import os
+import re
 import socket
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,12 @@ import torch
 
 
 SHARD_P2P_LOADER = "relax.backends.sglang.shard_p2p_loader.control"
+_MTP_PARAM_RE = re.compile(r"(?:^|\.)(?:mtp\w*|nextn\w*|multi_token_prediction)(?:\.|$)", re.IGNORECASE)
+
+
+def is_mtp_param_name(name: str) -> bool:
+    """Return True when ``name`` belongs to an MTP/NextN draft module."""
+    return _MTP_PARAM_RE.search(name) is not None
 
 
 def ipc_namespace_id() -> str:
@@ -212,8 +219,6 @@ def shard_p2p_admission_reason(
             else type(quantization_config).__name__
         )
         return f"unsupported quantized weight sync ({qmethod!r})"
-    if getattr(args, "sglang_speculative_algorithm", None):
-        return "speculative decoding enabled"
     sglang_dp = max(
         int(getattr(args, "sglang_dp_size", 1) or 1),
         int(getattr(args, "sglang_data_parallel_size", 1) or 1),
@@ -232,6 +237,4 @@ def shard_p2p_admission_reason(
     )
     if enable_dp_attn and sglang_pp > 1:
         return f"DP attention with pipeline parallelism enabled (pp_size={sglang_pp})"
-    if getattr(args, "enable_mtp_training", False):
-        return "MTP training enabled"
     return None
