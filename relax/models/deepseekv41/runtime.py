@@ -48,9 +48,14 @@ def v41_aggregate(hidden: torch.Tensor, pre: torch.Tensor | None, n: int) -> tor
     """Consume the previous sublayer's pre coefficients, as required by V4.1
     single-pass mHC."""
     s, b, width = hidden.shape
-    streams = hidden.view(s, b, n, width // n)
     if pre is None:
-        return streams[:, :, 0].to(hidden.dtype)
+        return hidden.view(s, b, n, width // n)[:, :, 0].to(hidden.dtype)
+    if n == 4 and hidden.is_cuda:
+        from .ops.kernels.pre_aggregate import fused_pre_aggregate, is_fused_pre_aggregate_supported
+
+        if is_fused_pre_aggregate_supported(hidden, pre, n):
+            return fused_pre_aggregate(hidden, pre)
+    streams = hidden.view(s, b, n, width // n)
     return (pre.float().unsqueeze(-1) * streams.float()).sum(dim=2).to(hidden.dtype)
 
 
