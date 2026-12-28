@@ -6,8 +6,6 @@ import pytest
 import torch
 from torch import nn
 
-
-pytest.importorskip("megatron.bridge")
 from relax.models.mimo_v2.vision import MiMoV2ImageModel
 
 

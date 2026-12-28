@@ -13,6 +13,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
+from megatron.core.transformer.transformer_config import MLATransformerConfig
 from torch import nn
 from torch.nn import functional as F
 
@@ -73,9 +74,6 @@ def _sparse_attention(q, kv, indices, scale):
 
 @pytest.fixture
 def attention_runtime(glm_modules, monkeypatch):
-    pytest.importorskip("megatron.core", reason="Requires the Dockerfile-pinned MCore source")
-    from megatron.core.transformer.transformer_config import MLATransformerConfig
-
     module = glm_modules("dsa_attention")
     monkeypatch.setattr(module, "TELinear", _Linear)
     monkeypatch.setattr(module, "RotaryEmbedding", _Rotary)

@@ -825,7 +825,6 @@ def test_unified_source_tp_fallback_under_ep_gt_1_and_fail_loud(monkeypatch: pyt
 
     # Restore full 8-rank plan on the elected converter rank and execute the real
     # fallback iterator + production _restore_tp_weight with fixed global-rank -> shard data.
-    pytest.importorskip("megatron.core", reason="TP fallback restoration requires Megatron Core", exc_type=ImportError)
     monkeypatch.setattr(dist, "all_gather_object", fake_all_gather)
     exec_rank = owners[0]
     src.finalize_fallback_plan(
@@ -1372,10 +1371,6 @@ def test_shard_p2p_send_hf_chunk_stream_partial_colocate_mopd(monkeypatch: pytes
     must scope pack_error_group to _ipc_gather_group (not world gloo_group),
     keep empty chunks in lockstep, and propagate pack failures via
     _wait_for_ipc."""
-    pytest.importorskip("megatron.core", reason="tensor weight updates require Megatron Core", exc_type=ImportError)
-    pytest.importorskip(
-        "sglang.srt.utils", reason="tensor weight updates require SGLang serialization", exc_type=ImportError
-    )
     from relax.backends.megatron.weight_update.update_weight_from_tensor import UpdateWeightFromTensor
 
     gather_group = object()
@@ -1588,10 +1583,6 @@ def test_expert_fallback_uses_native_gpu_export_and_retains_expert_pgs_on_demand
 
     # 2. On Megatron+SGLang environments, verify native GPU export runs without CPU Gloo
     #    and on-demand PG retention picks only the exact requested destroyed groups.
-    pytest.importorskip("megatron.core", reason="native GPU fallback requires Megatron Core", exc_type=ImportError)
-    pytest.importorskip(
-        "sglang.srt.utils", reason="tensor weight updates require SGLang serialization", exc_type=ImportError
-    )
     from megatron.core import mpu
 
     from relax.backends.megatron.weight_update import update_weight_from_tensor as uw
@@ -2034,18 +2025,12 @@ def _gloo_pp_control_worker(rank: int, rendezvous: str) -> None:
 
 
 def test_shard_p2p_forwards_request_before_pp_collective(tmp_path) -> None:
-    from importlib.util import find_spec
-
     import torch.multiprocessing as mp
-
-    if find_spec("sglang") is None:
-        pytest.skip("SGLang is required for the PP scheduler")
 
     mp.spawn(_gloo_pp_control_worker, args=((tmp_path / "gloo").as_uri(),), nprocs=2)
 
 
 def test_deserialize_own_rank_selects_pp_major_or_tp_only_payload(monkeypatch) -> None:
-    pytest.importorskip("sglang")
     from sglang.srt.managers import tp_worker
     from sglang.srt.utils import MultiprocessingSerializer
 
@@ -2241,10 +2226,6 @@ def test_connect_rollout_engines_admits_dp_attention_and_rejects_spec_layout(mon
     """`connect_rollout_engines` keeps Shard P2P enabled when a receiver
     reports `enable_dp_attention=True`, and disables it when speculative
     decoding is active."""
-    pytest.importorskip("megatron.core", reason="tensor weight updates require Megatron Core", exc_type=ImportError)
-    pytest.importorskip(
-        "sglang.srt.utils", reason="tensor weight updates require SGLang serialization", exc_type=ImportError
-    )
     from relax.backends.megatron.weight_update import update_weight_from_tensor as uw
 
     for layout, expected_enabled in (
@@ -2263,10 +2244,6 @@ def test_connect_rollout_engines_admits_dp_attention_and_rejects_spec_layout(mon
 def test_init_shard_p2p_admission_consensus_aligns_derived_flags(monkeypatch) -> None:
     """When any Actor rank rejects Shard P2P locally during `__init__`, all
     ranks must agree before deriving retention and expert-routing flags."""
-    pytest.importorskip("megatron.core", reason="tensor weight updates require Megatron Core", exc_type=ImportError)
-    pytest.importorskip(
-        "sglang.srt.utils", reason="tensor weight updates require SGLang serialization", exc_type=ImportError
-    )
     from relax.backends.megatron.weight_update import update_weight_from_tensor as uw
     from relax.distributed.checkpoint_service.backends.shard_p2p import common as sp2p_common
 
@@ -2306,10 +2283,6 @@ def test_connect_rollout_engines_restores_native_sync_groups_on_reconnect_fallba
     later reconnect fails layout query, `connect_rollout_engines` must release
     the Shard P2P group restriction, reload destroyed Megatron PGs, and install
     native Bridge's full PP/EP/TP communicator closure."""
-    pytest.importorskip("megatron.core", reason="tensor weight updates require Megatron Core", exc_type=ImportError)
-    pytest.importorskip(
-        "sglang.srt.utils", reason="tensor weight updates require SGLang serialization", exc_type=ImportError
-    )
     from relax.backends.megatron.weight_update import update_weight_from_tensor as uw
 
     class _FakePG:

@@ -3,27 +3,14 @@
 """Legacy runtime exports; run where the deployment dependencies are
 available."""
 
-import importlib
 import pickle
-
-import pytest
 
 from relax.distributed.ray import rollout_scale_types
 from relax.utils.metrics import rollout_metrics
 
 
 def test_rollout_legacy_exports_and_pickle_globals_resolve_to_moved_definitions():
-    for dependency in ("ray", "sglang", "sglang_router", "transfer_queue"):
-        pytest.importorskip(dependency)
-    # Top-level sglang can import even when its installed torchao/torch pair
-    # cannot load ServerArgs. Check that external prerequisite separately so
-    # errors in Relax's actual re-exports are never treated as a skip.
-    try:
-        importlib.import_module("sglang.srt.server_args")
-    except ImportError as exc:
-        pytest.skip(f"SGLang server dependencies are unavailable: {exc}")
-    pytest.importorskip("megatron.core")
-    runtime = importlib.import_module("relax.distributed.ray.rollout")
+    from relax.distributed.ray import rollout as runtime
 
     for name in ("ScaleOutStatus", "ScaleOutMode", "ScaleOutRequest", "ScaleInStatus", "ScaleInRequest"):
         expected = getattr(rollout_scale_types, name)

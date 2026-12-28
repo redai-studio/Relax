@@ -8,14 +8,13 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from megatron.core import mpu
 
 
 @pytest.mark.parametrize("vision_mode", ["trainable", "frozen", "tp_frozen", "other_model"])
 @pytest.mark.parametrize("prepack", [False, True])
 def test_kimi_k3_processor_batch_model_keeps_only_k3_grid_on_cpu(monkeypatch, vision_mode, prepack):
-    pytest.importorskip("megatron.core.transformer.module")
     import numpy as np
-    from megatron.core import mpu
 
     from relax.backends.megatron import data
     from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
@@ -156,7 +155,6 @@ def test_kimi_k3_processor_batch_model_keeps_only_k3_grid_on_cpu(monkeypatch, vi
 
 
 def test_kimi_k3_grid_stays_on_host_when_prefetch_moves_pixels_to_device():
-    pytest.importorskip("megatron.core.transformer.module")
     from relax.backends.megatron import data
 
     grid = torch.tensor([[1, 4, 4]])
@@ -170,9 +168,6 @@ def test_kimi_k3_grid_stays_on_host_when_prefetch_moves_pixels_to_device():
 
 @pytest.mark.parametrize("cp_rank", [0, 1])
 def test_kimi_k3_cp_layout_consumes_real_prepacked_batch_and_loss_coordinates(monkeypatch, cp_rank):
-    pytest.importorskip("megatron.core.transformer.module")
-    from megatron.core import mpu
-
     from relax.backends.megatron import cp_utils, data
 
     for name, value in (

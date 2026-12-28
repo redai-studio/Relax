@@ -21,7 +21,6 @@ from argparse import Namespace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import pytest
 import torch
 import torch.distributed as dist
 
@@ -184,7 +183,6 @@ def _import_actor_module():
 
 
 def test_rollout_only_skips_actor_fwd_group_init(monkeypatch):
-    pytest.importorskip("megatron.core")
     actor_mod = _import_actor_module()
 
     actor = actor_mod.MegatronTrainRayActor.__new__(actor_mod.MegatronTrainRayActor)

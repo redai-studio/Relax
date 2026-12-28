@@ -4,12 +4,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from megatron.bridge.models.minimax_m3 import modeling_minimax_m3_vl as bridge_vision
 
-
-bridge_vision = pytest.importorskip("megatron.bridge.models.minimax_m3.modeling_minimax_m3_vl")
-
-from relax.models.minimax_m31.bridge import MiniMaxM31Bridge, MiniMaxM31ModelProvider  # noqa: E402
-from relax.models.minimax_m31.vlm import MiniMaxM31VLModel  # noqa: E402
+from relax.models.minimax_m31.bridge import MiniMaxM31Bridge, MiniMaxM31ModelProvider
+from relax.models.minimax_m31.vlm import MiniMaxM31VLModel
 
 
 @pytest.mark.parametrize(

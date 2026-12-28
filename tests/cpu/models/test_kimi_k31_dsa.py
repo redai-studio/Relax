@@ -15,6 +15,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from megatron.core.transformer.experimental_attention_variant import dsa as native
 
 
 class _Linear(torch.nn.Linear):
@@ -45,7 +46,6 @@ class _CPUAttention(torch.nn.Module):
 
 @pytest.fixture
 def dsa_module(monkeypatch, tmp_path):
-    native = pytest.importorskip("megatron.core.transformer.experimental_attention_variant.dsa")
     if not hasattr(native.DSAttention, "consumes_absorbed_v_up_projection"):
         pytest.skip("Installed Megatron Core lacks the pinned absorbed DSA implementation.")
     upstream = ModuleType("megatron.bridge.models.kimi.kimi_k3_layers")

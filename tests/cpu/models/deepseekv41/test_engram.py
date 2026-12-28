@@ -8,9 +8,6 @@ from typing import Any
 import pytest
 import torch
 
-
-pytest.importorskip("megatron.core.extensions.transformer_engine")
-
 from relax.models.deepseekv41.engram import (
     DeepSeekV41Engram,
 )

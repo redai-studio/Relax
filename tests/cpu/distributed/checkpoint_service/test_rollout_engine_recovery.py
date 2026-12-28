@@ -33,10 +33,6 @@ from unittest.mock import Mock
 
 import pytest
 
-
-# The recovery fixture uses the Megatron weight filter.
-pytest.importorskip("megatron.core")
-
 from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.distributed.checkpoint_service.backends import device_direct
 from relax.distributed.checkpoint_service.backends.device_direct import DeviceDirectBackend
