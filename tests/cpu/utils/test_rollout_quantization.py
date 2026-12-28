@@ -3,9 +3,11 @@
 import json
 import struct
 from argparse import Namespace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from relax.utils.quant_cast import resolve_receiver_quantization_config
 
@@ -165,13 +167,11 @@ def test_rollout_quantization_preserves_explicit_null(quantization_args, overrid
 def test_rollout_quantization_matches_receiver_text_config(
     quantization_args, overrides, root_null, requested_quantization, keeps_fp8
 ):
-    from pathlib import Path
-
+    from sglang.srt.configs.load_config import LoadConfig
+    from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.model_loader.weight_utils import get_quant_config
     from transformers import Qwen3VLConfig
 
-    ModelConfig = pytest.importorskip("sglang.srt.configs.model_config").ModelConfig
-    LoadConfig = pytest.importorskip("sglang.srt.configs.load_config").LoadConfig
-    get_quant_config = pytest.importorskip("sglang.srt.model_loader.weight_utils").get_quant_config
     expected = {"quant_method": "fp8", "activation_scheme": "dynamic", "weight_block_size": [128, 128]}
     path = Path(quantization_args.hf_checkpoint)
     config = Qwen3VLConfig(text_config={"quantization_config": expected})
@@ -216,7 +216,6 @@ def test_receiver_reuses_shard_headers_without_reusing_group_overrides(
     assert open_header.call_count == 1
     # A later resolution must read the checkpoint again, rather than retain a
     # process-global snapshot after new shards appear.
-    import torch
     from safetensors.torch import save_file
 
     save_file({"new_namespace.weight": torch.ones(1)}, path / "new.safetensors")
@@ -229,11 +228,9 @@ def test_receiver_reuses_shard_headers_without_reusing_group_overrides(
 
 @pytest.mark.parametrize("method", ["FP8", "modelopt_fp4"])
 def test_receiver_mode_names_preserve_dense_block_fp8_layout(quantization_args, method):
-    from pathlib import Path
-
+    from sglang.srt.configs.model_config import ModelConfig
     from transformers import Qwen3Config
 
-    ModelConfig = pytest.importorskip("sglang.srt.configs.model_config").ModelConfig
     if method == "modelopt_fp4":
         from importlib.metadata import version
 
@@ -244,10 +241,11 @@ def test_receiver_mode_names_preserve_dense_block_fp8_layout(quantization_args, 
             pytest.skip("modelopt_fp4 is not supported by SGLang on ROCm")
         if Version(version("sglang")) < Version("0.5.21"):
             pytest.skip("Loading serialized FP8 with modelopt_fp4 requires SGLang >= 0.5.21")
-    LoadConfig = pytest.importorskip("sglang.srt.configs.load_config").LoadConfig
-    get_quant_config = pytest.importorskip("sglang.srt.model_loader.weight_utils").get_quant_config
-    LinearBase = pytest.importorskip("sglang.srt.layers.linear").LinearBase
-    Fp8LinearMethod = pytest.importorskip("sglang.srt.layers.quantization.fp8").Fp8LinearMethod
+    from sglang.srt.configs.load_config import LoadConfig
+    from sglang.srt.layers.linear import LinearBase
+    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+    from sglang.srt.model_loader.weight_utils import get_quant_config
+
     expected = {"quant_method": "fp8", "activation_scheme": "dynamic", "weight_block_size": [128, 128]}
     path = Path(quantization_args.hf_checkpoint)
     config = Qwen3Config(quantization_config=expected)
@@ -277,9 +275,6 @@ def test_receiver_mode_names_preserve_dense_block_fp8_layout(quantization_args, 
     ],
 )
 def test_fp8_receiver_dtype_selects_scale_layout(quantization_args, monkeypatch, config, fp16, group, packed):
-    import torch
-
-    pytest.importorskip("sglang.srt.configs.model_config")
     from relax.backends.megatron.weight_conversion.processors import quantizer_fp8 as qf
 
     args = quantization_args

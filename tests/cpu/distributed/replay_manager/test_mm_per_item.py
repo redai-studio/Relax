@@ -23,8 +23,9 @@ from tests.cpu.distributed.replay_manager.test_mm_sglang import capture, finish 
     [("cold-tensor", False), ("cold-list", False), ("cache-hit", False), ("eviction", False), ("eviction", True)],
 )
 def test_per_item_capture_publishes_complete_embeddings_before_chunking(monkeypatch, capture, case, batched):  # noqa: F811
-    schedule = pytest.importorskip("sglang.srt.managers.mm_schedule")
-    context = pytest.importorskip("sglang.srt.runtime_context")
+    from sglang.srt import runtime_context as context
+    from sglang.srt.managers import mm_schedule as schedule
+
     runtime, store, _ = capture
     # Restore every native function that install_capture_patch replaces.
     for name in (

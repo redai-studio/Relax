@@ -244,7 +244,7 @@ def test_async_checkpoint_write_failure_releases_pool_and_reports_error():
 
 @pytest.mark.parametrize("gc_enabled", [True, False], ids=["gc-enabled", "gc-disabled"])
 def test_async_checkpoint_cpu_writer_preserves_gc_and_compacts_views(tmp_path, monkeypatch, gc_enabled):
-    filesystem_async = pytest.importorskip("nvidia_resiliency_ext.checkpointing.async_ckpt.filesystem_async")
+    from nvidia_resiliency_ext.checkpointing.async_ckpt import filesystem_async
     from torch.distributed.checkpoint import FileSystemWriter, load
     from torch.distributed.checkpoint.default_planner import DefaultSavePlanner
     from torch.distributed.checkpoint.filesystem import DEFAULT_SUFFIX

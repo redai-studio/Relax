@@ -2798,7 +2798,6 @@ async def test_score_centering_reserved_tokens_survive_partial_resume_and_export
 async def _run_reasoning_request(
     parser, template, normalized, chunks, *, defaults=None, sample_kwargs=None, tool_parser=None, model_path=None
 ):
-    pytest.importorskip("sglang.srt.parser.reasoning_parser")
     from jinja2 import Template
 
     from tests.cpu.agentic.test_eager_session_generation import harness

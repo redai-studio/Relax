@@ -324,8 +324,9 @@ def test_glm53_kpool_workspace_cap(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_glm53_vision_checkpointing_preserves_gradients() -> None:
-    cfg_mod = pytest.importorskip("transformers.models.glm5_next.configuration_glm5_next")
-    mod = pytest.importorskip("transformers.models.glm5_next.modeling_glm5_next")
+    from transformers.models.glm5_next import configuration_glm5_next as cfg_mod
+    from transformers.models.glm5_next import modeling_glm5_next as mod
+
     from relax.models.glm53_flash import enable_vision_gradient_checkpointing
 
     torch.manual_seed(53)

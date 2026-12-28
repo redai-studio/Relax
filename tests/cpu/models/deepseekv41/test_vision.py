@@ -92,8 +92,8 @@ def test_frozen_image_span_preserves_row_order_and_text_gradients_across_shards(
 
 
 def test_vision_replay_captures_actual_text_and_image_experts(monkeypatch):
-    vl_routing = pytest.importorskip("sglang.srt.multimodal.dsv41.vl_routing", exc_type=ImportError)
     from sglang.srt.layers.moe import topk
+    from sglang.srt.multimodal.dsv41 import vl_routing
     from sglang.srt.runtime_context import get_context
 
     # Exercise the actual CPU gate with opposite text and image selection biases.

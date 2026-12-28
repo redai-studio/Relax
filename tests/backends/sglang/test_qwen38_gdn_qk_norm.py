@@ -7,8 +7,9 @@ import torch.nn.functional as F
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a CUDA GPU")
 def test_qwen38_decode_matches_materialized_bf16_qk(monkeypatch: pytest.MonkeyPatch) -> None:
-    l2norm = pytest.importorskip("fla.modules.l2norm").l2norm
-    module = pytest.importorskip("sglang.kernels.ops.attention.fla.fused_recurrent")
+    from fla.modules.l2norm import l2norm
+    from sglang.kernels.ops.attention.fla import fused_recurrent as module
+
     decode = module.fused_recurrent_gated_delta_rule_packed_decode
 
     batch, heads, value_heads, key_dim, value_dim = 8, 2, 4, 128, 128
