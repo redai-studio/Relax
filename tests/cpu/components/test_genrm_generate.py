@@ -1,16 +1,25 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import json
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 from fastapi import FastAPI
 
+from relax.backends.sglang.genrm_router import GenRMRoute
 from relax.components.base import Base
-from relax.components.genrm import GenerateRequest, GenRM
+from relax.components.genrm import GenerateRequest, GenRM, _RouteCache
 from relax.components.rollout_judge_backend import RolloutJudgeBackend
 from relax.utils.genrm_client import GenRMClient
+
+
+def _set_vision_router(replica):
+    route = GenRMRoute("http://router.example.org", "image-judge", ("http://judge.example.org",), "test")
+    manager = Mock()
+    manager.get_genrm_route.remote = AsyncMock(return_value=route)
+    replica.genrm_managers = {"vision": manager}
+    replica._routes = {"vision": _RouteCache()}
 
 
 @pytest.mark.asyncio
@@ -27,7 +36,7 @@ async def test_genrm_generate_forwards_image_messages_to_judge():
         },
     ]
     replica = object.__new__(GenRM.func_or_class)
-    replica._pick_engine = lambda key: (key, 0, "judge.example.org", 80)
+    _set_vision_router(replica)
     replica.instance_specs = {
         "vision": {
             "sampling_config": {"max_response_len": 128, "chat_template_kwargs": {"enable_thinking": False}},
@@ -46,8 +55,10 @@ async def test_genrm_generate_forwards_image_messages_to_judge():
         )
 
     (sent,) = requests
-    assert sent.url.path == "/v1/chat/completions"
+    assert str(sent.url) == "http://router.example.org/v1/chat/completions"
+    assert sent.headers["X-SMG-Routing-Key"]
     payload = json.loads(sent.content)
+    assert payload["model"] == "image-judge"
     assert payload["messages"] == messages
     assert payload["chat_template_kwargs"] == {"enable_thinking": False}
     assert payload.get("max_completion_tokens", payload.get("max_tokens")) == 17
@@ -59,7 +70,7 @@ async def test_genrm_generate_forwards_image_messages_to_judge():
 async def test_invalid_image_reaches_client_without_retry(status: int):
     replica = object.__new__(GenRM.func_or_class)
     Base.__init__(replica)
-    replica._pick_engine = lambda key: (key, 0, "judge.example.org", 80)
+    _set_vision_router(replica)
     replica.instance_specs = {"vision": {"sampling_config": {}}}
     app = FastAPI()
     app.post("/generate")(replica.generate)

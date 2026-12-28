@@ -16,14 +16,12 @@ GenRM（生成式奖励模型）服务提供基于 LLM 的响应评估。它以 
 
 ### 架构
 
-与 Actor 和 Rollout 不同，GenRM 是一个**被动 HTTP 服务** — 它不运行后台循环，仅响应传入的 `/generate` 请求。
+使用独立判分模型时，Ray Serve 的 GenRM 服务根据请求体的 `route_key` 选择实例。每个实例的 `GenRMManager` 负责引擎启动、显存卸载与恢复、故障重建和关闭，并自动管理一个独立的 SGLang Router。使用 Relax 镜像和原有的 `--genrm-model-path` 或 `--genrm-instances` 配置即可，无需手动启动下文的 `relay` 和 `serve`。
 
-服务使用 SGLang 引擎执行偏好评估：
-
-1. 通过 `/generate` 接收 OpenAI 格式的聊天消息
-2. 应用聊天模板并进行分词
-3. 发送到 SGLang 引擎，使用可配置的采样参数
-4. 返回原始模型响应文本
+- `POST /generate` 保留原有输入和返回格式。纯文本请求由服务套用聊天模板并分词，图文请求由引擎处理视觉输入。
+- `POST /v1/chat/completions` 支持非流式 OpenAI 聊天请求。可省略 `model`，如填写则需与所选实例的服务模型名一致。可通过 `X-SMG-Routing-Key` 让相关请求优先使用同一副本。
+- 每个引擎只在提供 HTTP 服务的主节点启动一个转发进程。原生 Router 按负载为新键分配引擎和注意力 DP 副本，转发进程将聊天请求的 DP 编号转换为引擎请求头。引擎重建后，管理器按当前可用的主节点重新注册，入口地址保持不变。
+- 断点续判使用同一 Router 生成，中止时将未完成请求的 ID 发给该实例的各主节点，避免中止同一组引擎上的其他请求。`--genrm-backend rollout` 仍使用策略模型的推理服务。
 
 ### 共置模式
 
@@ -41,11 +39,11 @@ GenRM（生成式奖励模型）服务提供基于 LLM 的响应评估。它以 
 
 ### 多实例（`route_key`）
 
-一次 GenRM 部署可以同时托管多个独立的评判模型（用 `--genrm-instances` 配置），由请求体里的 `route_key` 字段选择具体调用哪一个。不传 `route_key`（或服务仍使用旧的 `--genrm-model-path` 单实例配置）时，请求会落到唯一的 `"__default__"` 实例。配置格式、`/health` 与 `/metrics` 的按实例明细，以及 agentic 场景下按模块路由的写法，参见 [GenRM 示例 · 多实例 GenRM](/zh/examples/generative-reward-model#多实例-genrm一个服务托管多个评判模型)。
+一次 GenRM 部署可以同时托管多个独立的评判模型（用 `--genrm-instances` 配置），由请求体里的 `route_key` 字段选择具体调用哪一个。只有一个实例时可以省略 `route_key`，多个实例时需显式指定。配置格式、`/health` 与 `/metrics` 的按实例明细，以及 agentic 场景下按模块路由的写法，参见 [GenRM 示例 · 多实例 GenRM](/zh/examples/generative-reward-model#多实例-genrm一个服务托管多个评判模型)。
 
 ## 独立部署的 OpenAI 路由
 
-如果已经单独部署了多台 SGLang 评分引擎，可以通过 `relax.backends.sglang.genrm_router` 提供非流式 `POST /v1/chat/completions`。它独立于 Ray Serve 运行，训练服务原有的 `/generate` 路径保持不变。请使用 Relax 镜像自带的原生 SGLang Router。同一组引擎需要使用相同的服务模型名和相同的可路由 DP 数。
+如果已经单独部署了多台 SGLang 评分引擎，可以通过 `relax.backends.sglang.genrm_router` 提供非流式 `POST /v1/chat/completions`。这种部署方式独立于 Ray Serve。请使用 Relax 镜像自带的原生 SGLang Router。同一组引擎需要使用相同的服务模型名和相同的可路由 DP 数。
 
 在网关和各转发进程上配置相同的私密环境变量 `GENRM_ROUTER_API_KEY`。建议在网关另设 `GENRM_CLIENT_API_KEY` 供客户端使用，省略时沿用路由密钥。引擎开启鉴权时，在它所在的机器设置 `GENRM_ENGINE_API_KEY`。请保持引擎和原生路由端口私有，并在可信网络中部署转发进程。
 

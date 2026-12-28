@@ -12,6 +12,7 @@ import logging
 import ray
 
 from relax.backends.sglang.genrm_config import genrm_engine_env_vars, genrm_inherits_rollout_config
+from relax.backends.sglang.genrm_router import GenRMRoute, ManagedGenRMRouter
 from relax.backends.sglang.sglang_engine import GenRMEngine
 from relax.core.node_group_affinity import with_control_plane_affinity
 from relax.distributed.ray.engine_env import finalize_engine_env
@@ -54,6 +55,7 @@ class GenRMManager(MultiEngineManager):
         self.num_gpu_per_engine = num_gpu_per_engine
         self.bundle_offset = bundle_offset
         self.port_window_index = port_window_index
+        self._router = ManagedGenRMRouter()
 
         super().__init__(
             args,
@@ -72,11 +74,48 @@ class GenRMManager(MultiEngineManager):
     def get_genrm_engines_and_lock(self):
         return self.engines, self.genrm_engine_lock, self.num_new_engines
 
+    def get_genrm_route(self) -> GenRMRoute:
+        """Resolve one stable router per instance, including after onload recovery."""
+        if not self._onloaded:
+            raise RuntimeError("GenRM engines are offloaded")
+        if self._router.running and self._router.route is not None:
+            return self._router.route
+        heads = [engine for engine in self.engines if engine is not None]
+        if not heads:
+            raise RuntimeError("No GenRM engines available")
+        workers = ray.get([head.get_genrm_worker.remote(self._router.api_key) for head in heads], timeout=60)
+        relays, engines, models, widths = zip(*workers, strict=True)
+        if len(set(models)) != 1 or len(set(widths)) != 1:
+            raise RuntimeError("GenRM workers must agree on served model and attention DP size")
+        return self._router.start(list(relays), model=models[0], dp_size=widths[0], engine_urls=engines, timeout=120)
+
+    def _retire_engines(self, ranks: list[int]) -> None:
+        # A rebuilt head can move to another port. Never leave its old relay registered.
+        if ranks:
+            self._router.stop()
+        super()._retire_engines(ranks)
+
+    def recover(self) -> set:
+        rebuilt = super().recover()
+        # A degraded pool may already be routing to the surviving heads.
+        if rebuilt:
+            self._router.stop()
+        return rebuilt
+
+    def onload(self, tags: list[str] | None = None) -> None:
+        super().onload(tags=tags)
+        if any(head is not None for head in self.engines):
+            self.get_genrm_route()
+
+    def health_check(self) -> bool:
+        if self._router.route is not None and not self._router.running:
+            return False
+        return super().health_check()
+
     def get_engine_hosts_ports(self):
         """Return a list of (host, port) tuples for each live genRM engine.
 
-        This is used by the GenRM service to send HTTP generation requests
-        directly to the underlying SGLang servers.
+        Control calls use physical endpoints. Generation goes through get_genrm_route.
 
         The host/port information is captured during engine initialization
         from the addr_and_ports dict passed to ``_allocate_engine_addr_and_ports``.
@@ -88,8 +127,7 @@ class GenRMManager(MultiEngineManager):
         and answer /generate with 404 -- so stride the same way the
         ``engines`` property does and return head nodes only.
 
-        The list is also compacted over dead engines, so callers must swap it
-        and any derived round-robin state together.
+        The list is compacted over dead engines.
         """
         results = []
         for rank in range(0, len(self.all_engines), self.nodes_per_engine):

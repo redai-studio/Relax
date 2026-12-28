@@ -12,6 +12,7 @@ import httpx
 import pytest
 from aiohttp import web
 
+from relax.backends.sglang.genrm_router import GenRMRoute
 from relax.engine.rewards import RewardExecutor
 from relax.engine.rollout import partial_genrm, sglang_rollout
 from relax.engine.rollout.partial_genrm import PartialGenRM
@@ -58,7 +59,11 @@ async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(
         decode=lambda ids, **kwargs: "".join({1: "pre", 2: "fix"}[i] for i in ids),
         custom_rm_path=None,
     )
-    monkeypatch.setattr(state.partial_genrm, "_get_engine_urls", AsyncMock(return_value=["http://judge"]))
+    monkeypatch.setattr(
+        state.partial_genrm,
+        "_get_route",
+        AsyncMock(return_value=GenRMRoute("http://router", "judge", ("http://judge",), "test")),
+    )
     monkeypatch.setattr(sglang_rollout, "GenerateState", lambda args: state)
     monkeypatch.setattr(sglang_rollout.opd, "is_teacher_routing_enabled", lambda *args, **kwargs: False)
     monkeypatch.setattr(sglang_rollout.opd, "is_opd_enabled", lambda *args, **kwargs: False)
@@ -128,12 +133,14 @@ async def test_partial_genrm_closes_transport_without_hiding_rollout_failure(mon
 @pytest.mark.parametrize("distributed", [False, True])
 async def test_partial_genrm_abort_does_not_wait_for_generation_transport(monkeypatch, distributed):
     entered = asyncio.Event()
-    requests = set()
+    unrelated = asyncio.Event()
+    requests = {"unrelated": unrelated}
     control_requests = []
 
     async def generate(request):
         released = asyncio.Event()
-        requests.add(released)
+        rid = (await request.json())["rid"]
+        requests[rid] = released
         entered.set()
         try:
             await released.wait()
@@ -141,13 +148,17 @@ async def test_partial_genrm_abort_does_not_wait_for_generation_transport(monkey
                 {"text": "pre", "output_ids": [1], "meta_info": {"finish_reason": {"type": "abort"}}}
             )
         finally:
-            requests.discard(released)
+            del requests[rid]
 
     async def abort_request(request):
         control_requests.append(request.path)
         if request.path == "/abort_request":
-            for released in requests:
-                released.set()
+            body = await request.json()
+            if body.get("abort_all"):
+                for released in requests.values():
+                    released.set()
+            elif body["rid"] in requests:
+                requests[body["rid"]].set()
         return web.json_response({})
 
     async def workers(request):
@@ -180,7 +191,7 @@ async def test_partial_genrm_abort_does_not_wait_for_generation_transport(monkey
         abort_event=asyncio.Event(), aborted=False, evaluating=0, protected_pendings=set(), pendings=set()
     )
     helper = PartialGenRM(args, state)
-    helper.engine_urls["__default__"] = [base]
+    helper.routes["__default__"] = GenRMRoute(base, "judge", (base,), "test")
     helper.tokenizers["__default__"] = SimpleNamespace(
         apply_chat_template=lambda *args, **kwargs: [10], eos_token_id=99
     )
@@ -217,13 +228,14 @@ async def test_partial_genrm_abort_does_not_wait_for_generation_transport(monkey
         state.pendings.update(tasks)
         try:
             await asyncio.wait_for(entered.wait(), timeout=3)
-            assert helper.active[base] == 2
+            assert len(helper.active[base]) == 2
             carried, protected = await asyncio.wait_for(sglang_rollout.abort(args, 1), timeout=3)
             assert len(carried) == 2 and not protected
             assert all(sample.status == Sample.Status.ABORTED and sample.abort_count == 1 for sample in samples)
             assert "/abort_request" in control_requests and "/policy/abort_request" in control_requests
+            assert not unrelated.is_set()
         finally:
-            for released in requests:
+            for released in requests.values():
                 released.set()
             for task in tasks:
                 task.cancel()

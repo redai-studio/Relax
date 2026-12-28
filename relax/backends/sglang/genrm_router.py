@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""DP-aware routing for independently served OpenAI GenRM engines.
+"""DP-aware SGLang routing for managed and standalone GenRM engines.
 
 Run one relay next to each engine and one gateway with the native SGLang
 router. Only the native router assigns workers and data-parallel ranks.
@@ -13,14 +13,26 @@ import json
 import math
 import multiprocessing
 import os
+import secrets
+import socket
+import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+import httpx
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, TCPConnector, web
 
-from relax.utils.http_utils import aiohttp_json_post_kwargs, is_port_available, run_router, terminate_process
+from relax.utils.http_utils import (
+    _wrap_ipv6,
+    aiohttp_json_post_kwargs,
+    get_host_info,
+    is_port_available,
+    run_router,
+    terminate_process,
+)
 from relax.utils.logging_utils import get_logger
 
 
@@ -86,6 +98,92 @@ def router_args(
     )
 
 
+@dataclass(frozen=True)
+class GenRMRoute:
+    """One instance's generation endpoint and physical heads for aborts."""
+
+    url: str
+    model: str
+    engine_urls: tuple[str, ...]
+    api_key: str = field(repr=False)
+
+    def headers(self, routing_key: str | None = None) -> dict[str, str]:
+        # Manual policy picks a random replica when the key is missing.
+        return {"Authorization": f"Bearer {self.api_key}", "X-SMG-Routing-Key": routing_key or uuid.uuid4().hex}
+
+
+def _registered(workers: list[dict], expected: set[str], model: str) -> bool:
+    healthy = {w["url"] for w in workers if w["is_healthy"] and w["model_id"] == model}
+    return len(workers) == len(expected) and healthy == expected
+
+
+class ManagedGenRMRouter:
+    """Owned by one GenRMManager. Keep the endpoint stable across engine rebuilds."""
+
+    def __init__(self) -> None:
+        self.api_key = secrets.token_urlsafe(32)
+        self._process: multiprocessing.Process | None = None
+        self.route: GenRMRoute | None = None
+        self._port = 0
+
+    @property
+    def running(self) -> bool:
+        return self._process is not None and self._process.is_alive()
+
+    def stop(self) -> None:
+        self.route = None
+        if self._process is not None:
+            terminate_process(self._process, timeout=6)
+            self._process = None
+
+    def start(
+        self, workers: list[str], *, model: str, dp_size: int, engine_urls: tuple[str, ...], timeout: float
+    ) -> GenRMRoute:
+        """Publish the route only after every head and attention rank is healthy."""
+        if not workers or len(set(workers)) != len(workers) or len(workers) != len(engine_urls):
+            raise RuntimeError("Expected one distinct relay per live GenRM engine")
+        self.stop()
+        host = get_host_info()[1].strip("[]")
+        # Avoid fixed port collisions when several GenRM instances start together.
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        with (
+            socket.create_server((host, self._port), family=family) as sock,
+            socket.create_server(("127.0.0.1", 0)) as metrics,
+        ):
+            self._port = sock.getsockname()[1]
+            metrics_port = metrics.getsockname()[1]
+        config = router_args(
+            workers, api_key=self.api_key, port=self._port, prometheus_port=metrics_port, timeout=1800
+        )
+        config.host = _wrap_ipv6(host)
+        url = f"http://{config.host}:{self._port}"
+        process = multiprocessing.get_context("spawn").Process(target=run_router, args=(config,), daemon=True)
+        process.start()
+        self._process = process
+        expected = {f"{worker}@{rank}" for worker in workers for rank in range(dp_size)}
+        try:
+            deadline = time.monotonic() + timeout
+            with httpx.Client(
+                trust_env=False, timeout=3, headers={"Authorization": f"Bearer {self.api_key}"}
+            ) as client:
+                while process.is_alive():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"GenRM router at {url} did not register {len(expected)} ranks")
+                    try:
+                        response = client.get(url + "/workers")
+                        response.raise_for_status()
+                        if _registered(response.json()["workers"], expected, model):
+                            self.route = GenRMRoute(url, model, engine_urls, self.api_key)
+                            return self.route
+                    except httpx.TransportError:
+                        pass  # The router may still be binding its port.
+                    time.sleep(0.2)
+            raise RuntimeError(f"GenRM router at {url} exited during startup")
+        except BaseException:
+            self.stop()
+            raise
+
+
 def _routing_key(payload: dict[str, Any], prefix_chars: int, prefix_limit: int | None) -> str:
     # A fresh key gets a least-loaded assignment. Prefix affinity is opt-in.
     if prefix_chars and (prefix_limit is None or payload.get("max_completion_tokens") == prefix_limit):
@@ -132,19 +230,35 @@ def _proxy(api_key: str, upstream_key: str | None, timeout: int) -> web.Applicat
     return app
 
 
-async def _payload(request: web.Request) -> dict[str, Any]:
-    try:
-        data = await request.json()
-    except ValueError:
-        raise web.HTTPBadRequest(text="Invalid JSON") from None
+def prepare_chat_request(data: dict[str, Any], model: str) -> dict[str, Any]:
+    """Validate client data before it reaches the native router's typed chat schema."""
     if (
         not isinstance(data, dict)
         or not isinstance(data.get("messages"), list)
         or not all(isinstance(message, dict) for message in data["messages"])
     ):
-        raise web.HTTPBadRequest(text="Expected chat messages")
+        raise ValueError("Expected chat messages")
     if data.get("stream"):
-        raise web.HTTPBadRequest(text="GenRM requires non-streaming completions")
+        raise ValueError("GenRM requires non-streaming completions")
+    if data.get("model", model) != model or data.get("lora_path"):
+        raise ValueError("Expected the configured GenRM model")
+    if "data_parallel_rank" in data or "routed_dp_rank" in data:
+        raise ValueError("Only the router can assign DP ranks")
+    payload = {**data, "model": model}
+    # Router 0.3.2 accepts string effort only. The relay restores numeric values.
+    effort = data.get("reasoning_effort")
+    if isinstance(effort, (int, float)) and not isinstance(effort, bool):
+        payload["reasoning_effort"] = str(effort)
+    return payload
+
+
+async def _payload(request: web.Request) -> dict[str, Any]:
+    try:
+        data = await request.json()
+    except ValueError:
+        raise web.HTTPBadRequest(text="Invalid JSON") from None
+    if not isinstance(data, dict) or not data.get("model") or data.get("stream"):
+        raise web.HTTPBadRequest(text="Expected a non-streaming chat request with a model")
     return data
 
 
@@ -164,7 +278,13 @@ async def _forward(request: web.Request, url: str, payload: dict[str, Any], head
 
 
 def create_relay(
-    engine_url: str, *, dp_size: int, api_key: str, engine_key: str | None = None, timeout: int = 3600
+    engine_url: str,
+    *,
+    dp_size: int,
+    api_key: str,
+    engine_key: str | None = None,
+    timeout: int = 3600,
+    allow_generate: bool = False,
 ) -> web.Application:
     """Translate native router DP assignments to the SGLang chat API."""
     engine_url = _base_url(engine_url)
@@ -202,10 +322,43 @@ def create_relay(
                 data["reasoning_effort"] = numeric
         return await _forward(request, engine_url, data, {"X-Data-Parallel-Rank": str(ranks[0])})
 
+    async def generate(request: web.Request) -> web.Response:
+        # The paired SGLang /generate parser accepts data_parallel_rank.
+        # Keep token IDs, logprobs and extension fields intact on the wire.
+        async with request.app[_CLIENT].post(
+            engine_url + "/generate",
+            data=await request.read(),
+            headers={"Content-Type": "application/json"},
+            allow_redirects=False,
+        ) as response:
+            return web.Response(status=response.status, body=await response.read(), content_type="application/json")
+
+    if allow_generate:
+        app.router.add_post("/generate", generate)
     for path in ("/health", "/model_info", "/server_info"):
         app.router.add_get(path, info)
     app.router.add_post(_CHAT, chat)
     return app
+
+
+async def start_managed_relay(
+    host: str,
+    engine_url: str,
+    *,
+    dp_size: int,
+    api_key: str,
+    engine_key: str | None,
+) -> tuple[web.AppRunner, str]:
+    """Run one adapter on the existing engine actor's background loop."""
+    app = create_relay(engine_url, dp_size=dp_size, api_key=api_key, engine_key=engine_key, allow_generate=True)
+    runner = web.AppRunner(app, access_log=None, handler_cancellation=True, shutdown_timeout=2)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, host.strip("[]"), 0).start()
+        return runner, f"http://{_wrap_ipv6(host)}:{runner.addresses[0][1]}"
+    except BaseException:
+        await runner.cleanup()
+        raise
 
 
 def create_gateway(
@@ -238,23 +391,18 @@ def create_gateway(
                 if response.status != 200:
                     raise web.HTTPServiceUnavailable
                 registered = (await response.json())["workers"]
-            healthy = {w["url"] for w in registered if w["is_healthy"] and w["model_id"] == model}
+            ready = _registered(registered, expected, model)
         except (ClientError, asyncio.TimeoutError, KeyError, TypeError, ValueError):
             raise web.HTTPServiceUnavailable from None
-        if len(registered) != len(expected) or healthy != expected:
+        if not ready:
             raise web.HTTPServiceUnavailable
         return web.Response()
 
     async def chat(request: web.Request) -> web.Response:
-        data = await _payload(request)
-        if data.get("model") != model:
-            raise web.HTTPBadRequest(text="Expected the configured GenRM model")
-        if "data_parallel_rank" in data or "routed_dp_rank" in data:
-            raise web.HTTPBadRequest(text="Only the router can assign DP ranks")
-        # Router 0.3.2 accepts string effort only. Restore numeric values at the relay.
-        effort = data.get("reasoning_effort")
-        if isinstance(effort, (int, float)) and not isinstance(effort, bool):
-            data["reasoning_effort"] = str(effort)
+        try:
+            data = prepare_chat_request(await _payload(request), model)
+        except ValueError as error:
+            raise web.HTTPBadRequest(text=str(error)) from error
         key = request.headers.get("X-SMG-Routing-Key") or _routing_key(data, prefix_chars, prefix_limit)
         return await _forward(request, router_url, data, {"X-SMG-Routing-Key": key})
 

@@ -16,14 +16,12 @@ The GenRM (Generative Reward Model) service provides LLM-based response evaluati
 
 ### Architecture
 
-Unlike Actor and Rollout, GenRM is a **passive HTTP service** — it does not run a background loop. It only responds to incoming `/generate` requests.
+For a dedicated judge, the GenRM Serve deployment selects an instance by the request body's `route_key`. Each `GenRMManager` owns its engines, memory offload and onload, recovery, shutdown and one SGLang Router. Use the Relax image with the existing `--genrm-model-path` or `--genrm-instances` configuration. The manager starts routing automatically. You can skip the standalone `relay` and `serve` commands below.
 
-The service uses SGLang engines to perform preference evaluation:
-
-1. Receives OpenAI-format chat messages via `/generate`
-2. Applies chat template and tokenizes the prompt
-3. Sends to SGLang engine with configurable sampling parameters
-4. Returns raw model response text
+- `POST /generate` retains its request and response formats. Serve templates and tokenizes text. The engine handles image inputs.
+- `POST /v1/chat/completions` accepts non-streaming OpenAI chat requests. Omit `model` or use the selected instance's served name. Use `X-SMG-Routing-Key` for replica affinity.
+- Each engine runs one relay on its HTTP head. The native router assigns new keys to a least-loaded engine and attention DP rank. The relay translates the rank into a header for chat. After recovery the manager registers the current heads at the same router address.
+- Partial GenRM generates through the same router. Each head receives aborts for the pending request IDs only, so other requests in the pool can continue. The `--genrm-backend rollout` option keeps using the policy service.
 
 ### Colocated Mode
 
@@ -41,11 +39,11 @@ See [GenRM example](/en/examples/generative-reward-model) for full configuration
 
 ### Multiple Instances (`route_key`)
 
-A single GenRM deployment can host several independent judge models at once (configured via `--genrm-instances`), selected per request via the `route_key` field in the request body. Omitting `route_key` (or running the legacy single-instance `--genrm-model-path` config) routes to the sole `"__default__"` instance. For the config format, per-instance `/health` / `/metrics` detail, and an agentic module-routing example, see [GenRM Example · Multi-Instance GenRM](/en/examples/generative-reward-model#multi-instance-genrm-multiple-judge-models-behind-one-service).
+A single GenRM deployment can host several independent judge models at once (configured via `--genrm-instances`), selected per request via the `route_key` field in the request body. Omit `route_key` only when a single instance is configured. For the config format, per-instance `/health` / `/metrics` detail, and an agentic module-routing example, see [GenRM Example · Multi-Instance GenRM](/en/examples/generative-reward-model#multi-instance-genrm-multiple-judge-models-behind-one-service).
 
 ## Standalone OpenAI routing
 
-For a pool of independently served SGLang judges, `relax.backends.sglang.genrm_router` exposes non-streaming `POST /v1/chat/completions`. It runs separately from Ray Serve and leaves the training service's `/generate` path unchanged. Use the native SGLang Router shipped in the Relax image. All engines in a pool must serve the same model alias and have the same number of routable data-parallel ranks.
+For a pool of independently served SGLang judges, `relax.backends.sglang.genrm_router` exposes non-streaming `POST /v1/chat/completions`. This deployment runs separately from Ray Serve. Use the native SGLang Router shipped in the Relax image. All engines in a pool must serve the same model alias and have the same number of routable data-parallel ranks.
 
 Set `GENRM_ROUTER_API_KEY` to the same private value on the gateway and relays. Set a separate `GENRM_CLIENT_API_KEY` on the gateway for clients. If omitted, the gateway uses the router key. A relay can use `GENRM_ENGINE_API_KEY` to authenticate to its own engine. Keep engine and router ports private and use a trusted network for the relays.
 

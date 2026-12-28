@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "GenRM Service",
-    "description": "Generative Reward Model (GenRM) service for LLM-based response evaluation.\n\nUses SGLang engines to perform preference evaluation by comparing model responses against ground truth or quality standards.  The service accepts OpenAI-style chat messages and returns raw model judgements.\n\nGenRM is a passive HTTP service — unlike Actor or Rollout it does not run a background loop.  It only responds to incoming ``/generate`` requests.",
+    "description": "Generative Reward Model (GenRM) service for LLM-based response evaluation.\n\nUses SGLang engines to perform preference evaluation by comparing model responses against ground truth or quality standards.  The service accepts OpenAI-style chat messages and returns raw model judgements.\n\nUse /generate for judge text or /v1/chat/completions for non-streaming OpenAI chat. Each dedicated judge instance uses its own managed SGLang Router.",
     "version": "1.0.0"
   },
   "paths": {
@@ -38,6 +38,27 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/chat/completions": {
+      "post": {
+        "summary": "Chat Completions",
+        "description": "Forward non-streaming OpenAI chat. For dedicated judges, select the instance\nwith route_key and optionally provide X-SMG-Routing-Key for replica affinity.",
+        "operationId": "chat_completions_v1_chat_completions_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Chat Completions V1 Chat Completions Post"
                 }
               }
             }
@@ -137,13 +158,35 @@
         "type": "object",
         "required": ["messages"],
         "title": "GenerateRequest",
-        "description": "Request model for genRM generation (OpenAI chat format).\n\nAccepts a list of messages in OpenAI format with optional sampling params."
+        "description": "Request model for genRM generation (OpenAI chat format).\n\nImage inputs use OpenAI `image_url` parts in message content. Image\nrequests accept temperature, top_p, top_k, and max_new_tokens in\nsampling_params."
       },
       "GenerateResponse": {
         "properties": {
           "response": {
             "type": "string",
             "title": "Response"
+          },
+          "weight_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Weight Version"
+          },
+          "weight_epoch": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Weight Epoch"
           }
         },
         "type": "object",
