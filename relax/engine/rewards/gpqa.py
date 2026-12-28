@@ -33,9 +33,9 @@ def _extract_letter_from_response(response: str, valid_letters: Iterable[str]) -
         (rf"(?i:\bfinal\s+(?:answer|option|choice))\s*(?i:is\b|:)?\s*{_OPTION_PREFIX}{_WRAPPED_LETTER}",),
         (
             rf"(?i:\b(?:answer|option|choice))\s*(?i:is\b|:)\s*{_OPTION_PREFIX}{_WRAPPED_LETTER}",
-            r"(?<![A-Za-z0-9_])[*_`(\[]*([A-Z])[*_`)\]]*\s+(?i:is\s+(?:the\s+)?correct\b)",
+            r"(?<!\w)[*_`(\[]*([A-Z])[*_`)\]]*\s+(?i:is\s+(?:the\s+)?correct\b)",
         ),
-        (rf"(?i:\b(?:choose|select|pick))\s+{_OPTION_PREFIX}{_WRAPPED_LETTER}",),
+        (rf"(?i:(?<!not\s)(?<!n't\s)(?<!\bnever\s)\b(?:choose|select|pick))\s+{_OPTION_PREFIX}{_WRAPPED_LETTER}",),
     )
 
     valid_letters = {letter.upper() for letter in valid_letters}

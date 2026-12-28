@@ -32,8 +32,10 @@ _ABCD = {"valid_letters": ["A", "B", "C", "D"]}
         # Word-prefix, lowercase article/variable, and compound-token handling
         ("The answer is definitely B", "B", "D"),
         ("The answer is clearly B", "B", "C"),
-        ("The answer is a good match, so the answer is B.", "B", "A"),
-        ("The answer is c = 3e8, so the answer is B.", "B", "C"),
+        ("The answer is a good match, so B.", "B", "A"),
+        ("The answer is c = 3e8, so B.", "B", "C"),
+        ("The answer is Cα-Cβ cleavage (option B).", "B", "C"),
+        ("αA is correct, so the answer is B.", "B", "A"),
         # Specificity tiers and rightmost tie-breaking
         ("Option A looks tempting, but after checking, final answer is B.", "B", "A"),
         ("Final answer: Option B, not A.", "B", "A"),
@@ -44,6 +46,9 @@ _ABCD = {"valid_letters": ["A", "B", "C", "D"]}
         ("First I thought the answer is A, actually the answer is C.", "C", "A"),
         ("The answer is B, not the answer is X.", "B", "A"),
         ("I choose option B, not option A.", "B", "A"),
+        (r"Do not choose A. Therefore, \boxed{B}.", "B", "A"),
+        (r"Don't choose option A. \boxed{B}", "B", "A"),
+        (r"Never pick option A; \boxed{B}.", "B", "A"),
         ("AB is correct, so the answer is C.", "C", "B"),
         # Formatting wrappers with trailing distractors so fallback cannot mask them
         ("The answer is **B**, not A.", "B", "A"),
@@ -69,6 +74,10 @@ def test_gpqa_reward_scores_extracted_choice(response: str, gold: str, wrong: st
         ("The answer is C_p", "A"),
         ("The answer is B_0", "B"),
         ("The answer is B_0", "A"),
+        ("The answer is D₂O.", "D"),
+        ("The answer is D₂O.", "A"),
+        ("The answer is a good match.", "A"),
+        ("The answer is c = 3e8.", "C"),
         ("I have no idea.", "A"),
         ("I have no idea.", "D"),
         ("The answer is definitely wrong.", "D"),
@@ -102,3 +111,10 @@ def test_gpqa_choices_longer_than_valid_letters_does_not_raise() -> None:
 
     assert compute_gpqa_reward("The value corresponds to Beta.", "Beta", metadata) == 1.0
     assert compute_gpqa_reward("The value corresponds to Alpha.", "Beta", metadata) == 0.0
+
+
+def test_gpqa_unicode_chemical_formula_does_not_override_choice_text() -> None:
+    metadata = {"choices": ["Methane", "Benzene", "Water", "Oxygen"]}
+
+    assert compute_gpqa_reward("The answer is C₆H₆ (benzene).", "B", metadata) == 1.0
+    assert compute_gpqa_reward("The answer is C₆H₆ (benzene).", "C", metadata) == 0.0
