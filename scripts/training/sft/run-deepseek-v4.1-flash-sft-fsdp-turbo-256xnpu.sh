@@ -185,10 +185,6 @@ env["FSDP_TURBO_ROOT"] = os.environ["FSDP_TURBO_ROOT"]
 env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(p for part in paths for p in part.split(os.pathsep) if p))
 # Use CANN's training operators and the libtorch shipped with the active interpreter.
 env.setdefault("SGL_KERNEL_NPU_SKIP_STANDARD_OPP", "1")
-# Reused Serve controllers only see explicit overrides. Leave each worker's vendor paths intact by default.
-forwarded = env.get("RELAX_PROPAGATE_ENV_VARS", "").split(",")
-forwarded.extend(key for key in ("SGL_KERNEL_NPU_SKIP_STANDARD_OPP", "ASCEND_CUSTOM_OPP_PATH") if key in env)
-env["RELAX_PROPAGATE_ENV_VARS"] = ",".join(dict.fromkeys(filter(None, forwarded)))
 # Both bundled ray-job launchers install the Ray CLI wrapper and inject generic defaults.
 # A caller can also set ray-job mode directly with its own worker environment.
 ray_launcher = os.environ["RELAX_ENTRYPOINT_MODE"] == "ray-job" and "RELAX_REAL_RAY" in os.environ
@@ -202,13 +198,22 @@ else:
     env.pop("LD_LIBRARY_PATH", None)
 env["RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES"] = "1"
 env["RAY_OVERRIDE_JOB_RUNTIME_ENV"] = "1"
-for key in (
+network = (
     "GLOO_SOCKET_IFNAME", "HCCL_SOCKET_IFNAME", "TP_SOCKET_IFNAME", "HCCL_NPU_SOCKET_PORT_RANGE",
     "HCCL_CONNECT_TIMEOUT", "HCCL_EXEC_TIMEOUT",
-):
+)
+tuning = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "PYTORCH_NPU_ALLOC_CONF")
+for key in network:
     env.setdefault(key, os.environ[key])
-for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "PYTORCH_NPU_ALLOC_CONF"):
+for key in tuning:
     env[key] = worker_overrides.get(key, os.environ[key])
+# Reused Serve controllers only see explicit overrides. Leave each worker's vendor paths intact by default.
+forwarded = env.get("RELAX_PROPAGATE_ENV_VARS", "").split(",")
+worker_keys = (
+    *network, *tuning, "FSDP_TURBO_ROOT", "SGL_KERNEL_NPU_SKIP_STANDARD_OPP", "ASCEND_CUSTOM_OPP_PATH", "LD_LIBRARY_PATH",
+)
+forwarded.extend(key for key in worker_keys if key in env)
+env["RELAX_PROPAGATE_ENV_VARS"] = ",".join(dict.fromkeys(filter(None, forwarded)))
 print(json.dumps(runtime))
 PY
 )

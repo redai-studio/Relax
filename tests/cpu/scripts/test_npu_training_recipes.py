@@ -135,7 +135,7 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
     # Ray entrypoints supply generic defaults. External runtimes supply intentional worker settings.
     runtime_vars = {**worker, "OMP_NUM_THREADS": "24", "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"}
     if wrapped:
-        runtime_vars["RELAX_PROPAGATE_ENV_VARS"] = "GLOO_SOCKET_IFNAME"
+        runtime_vars["RELAX_PROPAGATE_ENV_VARS"] = "MASTER_ADDR"
         runtime_vars["LD_LIBRARY_PATH"] = "/launcher/torch/lib"
     allocator = "expandable_segments:False"
     result = subprocess.run(
@@ -171,9 +171,9 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
     assert "LD_LIBRARY_PATH" not in env_vars
     # Reusing a detached Serve controller requires explicit forwarding of job overrides.
     forwarded = env_vars["RELAX_PROPAGATE_ENV_VARS"].split(",")
-    assert "SGL_KERNEL_NPU_SKIP_STANDARD_OPP" in forwarded
+    assert {"GLOO_SOCKET_IFNAME", "PYTORCH_NPU_ALLOC_CONF", "SGL_KERNEL_NPU_SKIP_STANDARD_OPP"} <= set(forwarded)
     if wrapped:
-        assert "GLOO_SOCKET_IFNAME" in forwarded
+        assert "MASTER_ADDR" in forwarded
     if "ASCEND_CUSTOM_OPP_PATH" in worker:
         assert "ASCEND_CUSTOM_OPP_PATH" in forwarded
     else:
