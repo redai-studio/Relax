@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
-from megatron.core.transformer.moe import experts
 from torch.utils.checkpoint import checkpoint
 
 
@@ -147,6 +146,8 @@ def test_selected_main_head_matches_dense_masked_loss_and_gradients(rows):
 
 @pytest.mark.parametrize("full_layer", [False, True])
 def test_expert_static_forward_preserves_checkpoint_gradients(full_layer):
+    from megatron.core.transformer.moe import experts
+
     hidden = torch.randn(3, 4, requires_grad=True)
     probs = torch.randn(3, 1, requires_grad=True)
     counts = torch.tensor([3])

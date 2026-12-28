@@ -2,26 +2,28 @@
 
 import math
 
-import megatron.core.transformer.hyper_connection as hc
 import pytest
 import torch
 import torch.nn.functional as F
-from megatron.core.ssm import mamba_context_parallel
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 
 @pytest.fixture(autouse=True)
 def _require_qwen38_mcore():
+    import megatron.core.transformer.hyper_connection as hc
+
     if not hasattr(hc, "gated_residual_group_rmsnorm"):
         pytest.skip("Requires the image-built Qwen38 MCore runtime")
 
 
 def _reference_ple(ple, hidden, key_raw, value, positions):
+    from megatron.core.transformer.hyper_connection import gated_residual_group_rmsnorm
+
     sequence_length, batch_size, _ = hidden.shape
     streams, channels = ple.n, ple.hidden_size
-    key = hc.gated_residual_group_rmsnorm(key_raw, ple.norm_key.weight, streams, ple.norm_eps)
-    query = hc.gated_residual_group_rmsnorm(hidden, ple.norm_query.weight, streams, ple.norm_eps)
+    key = gated_residual_group_rmsnorm(key_raw, ple.norm_key.weight, streams, ple.norm_eps)
+    query = gated_residual_group_rmsnorm(hidden, ple.norm_query.weight, streams, ple.norm_eps)
     gate = (
         key.float().view(sequence_length, batch_size, streams, channels)
         * query.float().view(sequence_length, batch_size, streams, channels)
@@ -29,7 +31,7 @@ def _reference_ple(ple, hidden, key_raw, value, positions):
     gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
     gated_value = (torch.sigmoid(gate) * value.float().unsqueeze(-2)).to(hidden.dtype)
     gated_value = gated_value.view(sequence_length, batch_size, streams * channels)
-    normed = hc.gated_residual_group_rmsnorm(gated_value, ple.norm_conv.weight, streams, ple.norm_eps)
+    normed = gated_residual_group_rmsnorm(gated_value, ple.norm_conv.weight, streams, ple.norm_eps)
     padded = F.pad(normed, (0, 0, 0, 0, ple.halo, 0))
     weight = ple.conv1d.weight.squeeze(1).to(hidden.dtype)
     conv = torch.zeros_like(normed, dtype=torch.float32)
@@ -98,6 +100,8 @@ def test_ple_stream_patch_matches_reference_forward_and_hidden_gradient(dtype, k
 @pytest.mark.parametrize("chunk_rows", [3, 8192])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_ple_stream_patch_full_forward_inside_outer_checkpoint(monkeypatch, outer_reentrant, chunk_rows, dtype):
+    from megatron.core.ssm import mamba_context_parallel
+
     from relax.models.qwen3_8.ops import ple_stream as ple_stream_patch
 
     monkeypatch.setattr(ple_stream_patch, "_STREAM_CHUNK_ROWS", chunk_rows)

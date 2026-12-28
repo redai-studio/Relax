@@ -6,8 +6,6 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from megatron.core.pipeline_parallel import schedules
-from megatron.training import arguments, training
 
 from relax.utils.misc import resolve_is_vl_model
 from relax.utils.training import ppo_utils
@@ -1045,6 +1043,8 @@ def test_bridge_provider_preserves_native_offload_policy(monkeypatch, distribute
 
 
 def test_bridge_distributed_model_uses_megatron_fsdp(monkeypatch):
+    from megatron.training import arguments, training
+
     monkeypatch.setattr(
         sys,
         "argv",
@@ -1148,6 +1148,8 @@ def test_bridge_distributed_model_requires_mok_packing_support_on_every_chunk(mo
 
 
 def test_bridge_distributed_model_keeps_pipeline_output_deallocation(monkeypatch):
+    from megatron.core.pipeline_parallel import schedules
+
     first, last = torch.nn.Identity(), torch.nn.Identity()
     first.post_process, last.post_process = False, True
     module, provider = _load_model_provider(monkeypatch, _FakeProvider([first, last]))
