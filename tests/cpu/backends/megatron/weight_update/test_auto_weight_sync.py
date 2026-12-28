@@ -1,17 +1,14 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import json
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
-
-pytest.importorskip("megatron.core", reason="Weight sync tests require Megatron Core", exc_type=ImportError)
-pytest.importorskip("megatron.bridge", reason="Weight sync tests require Megatron Bridge", exc_type=ImportError)
-pytest.importorskip("sglang.srt.utils", reason="Weight sync tests require SGLang serialization", exc_type=ImportError)
-
+from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
 from relax.backends.megatron.weight_update import update_weight_from_tensor as sync
 from relax.backends.megatron.weight_update.expert_layout import DirectExpertLayout
 from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import HfWeightIteratorBridge
@@ -139,8 +136,6 @@ def test_native_routing_negotiates_before_enabling_and_restores_fallback(monkeyp
 
 
 def test_bridge_sync_collective_closure_includes_tp_and_etp(monkeypatch):
-    from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
-
     expected = []
     for dimension in ("pipeline_model", "expert_model", "tensor_model", "expert_tensor"):
         group = object()
@@ -364,8 +359,6 @@ def test_reconnect_creates_groups_once_including_placeholder_ranks(monkeypatch, 
 @pytest.mark.parametrize("slices", [False, True])
 @pytest.mark.parametrize("ep", [8, 16, 32])
 def test_packed_projection_memory_budget_uses_metadata_only(monkeypatch, geometry, slices, ep):
-    from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
-
     e, h, i = geometry
     iterator = HfWeightIteratorBridge.__new__(HfWeightIteratorBridge)
     iterator.args = SimpleNamespace(num_experts=e, update_weight_buffer_size=512 * 1024**2)
@@ -430,8 +423,6 @@ def test_ordinary_wait_drains_all_readers_without_adding_collectives(monkeypatch
 
 @pytest.mark.parametrize("failure", ["conversion", "previous_ack", "dispatch"])
 def test_pipeline_retains_both_chunks_until_submitted_readers_finish(monkeypatch, failure):
-    import weakref
-
     class Storage:
         pass
 
@@ -493,8 +484,6 @@ def test_pipeline_retains_both_chunks_until_submitted_readers_finish(monkeypatch
 
 @pytest.mark.parametrize("kind", ["replicated", "duplicated", "buffer", "sharded"])
 def test_auto_async_plan_reads_gdn_config_only_for_sharded_parameters(monkeypatch, kind):
-    from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
-
     attrs = dict(
         tensor_model_parallel=kind in ("duplicated", "sharded"),
         parallel_mode="duplicated" if kind == "duplicated" else None,
@@ -529,8 +518,6 @@ def test_auto_async_plan_reads_gdn_config_only_for_sharded_parameters(monkeypatc
 
 @pytest.mark.parametrize("size,enabled", [(56 * 1024**2, True), (513 * 1024**2, False)])
 def test_expert_eligibility_uses_full_buffer_instead_of_per_owner_quota(monkeypatch, size, enabled):
-    from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
-
     converter = SimpleNamespace(init_tasks=Mock(), can_convert=Mock())
     info = SimpleNamespace(name="expert", src_rank=0, size=size, dtype=torch.bfloat16, attrs={})
     monkeypatch.setattr(bridge, "BridgeConverter", lambda **kwargs: converter)

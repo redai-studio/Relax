@@ -7,12 +7,11 @@ from threading import Event
 
 import pytest
 import torch
+from megatron.core.dist_checkpointing.mapping import ShardedTensor
+from megatron.core.dist_checkpointing.strategies import bounded_staging
+from megatron.core.dist_checkpointing.strategies.torch import TorchDistSaveShardedStrategy
 from torch.distributed import checkpoint
-
-
-bounded_staging = pytest.importorskip(
-    "megatron.core.dist_checkpointing.strategies.bounded_staging", exc_type=ImportError
-)
+from torch.distributed.checkpoint.default_planner import DefaultSavePlanner
 
 
 def save_checkpoint(state, path, budget=0):
@@ -194,9 +193,6 @@ def test_sync_optimizer_resume_and_next_update(tmp_path):
     ],
 )
 def test_sync_strategy_uses_the_configured_budget(tmp_path, monkeypatch, setting, budget, expected):
-    from megatron.core.dist_checkpointing.mapping import ShardedTensor
-    from megatron.core.dist_checkpointing.strategies.torch import TorchDistSaveShardedStrategy
-
     for key, value in (
         ("MEGATRON_SYNC_SAVE_BOUNDED_STAGING", setting),
         ("MEGATRON_SYNC_SAVE_STAGE_BYTES", budget),
@@ -237,8 +233,6 @@ def test_sync_strategy_uses_the_configured_budget(tmp_path, monkeypatch, setting
 def test_sync_window_resolves_items_lazily_and_releases_resolved_tensors(tmp_path):
     """Planners that allocate on resolve_data (e.g. MXFP8 dequantize) must stay
     bounded to one live resolved tensor instead of materializing all items."""
-    from torch.distributed.checkpoint.default_planner import DefaultSavePlanner
-
     live_refs = []
     max_live = 0
 

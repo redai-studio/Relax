@@ -112,7 +112,6 @@ def _checkpoint_partition_worker(rank: int, root: str) -> None:
 
 
 def test_checkpoint_rejects_rank_local_qwen_pipeline_partition_changes(tmp_path):
-    pytest.importorskip("megatron.training.state")
     if not dist.is_gloo_available():
         pytest.skip("Requires Gloo for a two-rank CPU checkpoint")
     torch.multiprocessing.spawn(_checkpoint_partition_worker, args=(str(tmp_path),), nprocs=2, join=True)
