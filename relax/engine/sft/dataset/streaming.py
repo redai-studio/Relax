@@ -21,6 +21,7 @@ from relax.engine.sft.dataset.chat_template import (
     qwen4_chat_messages,
     render_for_training,
     render_text_chat_batch,
+    render_text_with_postprocessor,
     render_to_text,
     render_with_loss_mask,
     supports_text_chat_batching,
@@ -1221,7 +1222,7 @@ class SFTStreamingDataset:
             if effective_kwargs.get("add_generation_prompt") or effective_kwargs.get("add_non_thinking_prefix"):
                 raise ValueError("Multimodal CPT cannot append generation prompts")
             # Use exactly the processor's rendered text, including user turns.
-            text = render_to_text(
+            text, postprocessor = render_text_with_postprocessor(
                 sample, tokenizer=self.tokenizer, apply_chat_template_kwargs=self.apply_chat_template_kwargs
             )
             cpt_rendered_text = text
@@ -1415,12 +1416,14 @@ class SFTStreamingDataset:
             precomputed_mask = mm_inputs.pop(KIMI_K3_SFT_LOSS_MASK)
             mm_inputs = mm_inputs or None
         tokens = rendered.short_ids if prompt_ids is None else _to_long_tensor(prompt_ids)
+        multimodal_cpt = (
+            self.training_mode == "cpt" and self.cpt_template == "multimodal" and self.task_type != "seq_cls"
+        )
         if self.task_type == "seq_cls":
             loss_mask = torch.zeros_like(tokens)
-        elif self.training_mode == "cpt" and self.cpt_template == "multimodal":
-            # Video processors may insert timestamps and delimiters, so CPT must
-            # mask the expanded sequence directly without SFT span alignment.
-            loss_mask = mask_cpt_media_tokens(tokens, self.tokenizer, self._pad_token_ids)
+        elif multimodal_cpt:
+            # Defer supervision until template-only separators have been removed.
+            loss_mask = torch.zeros_like(tokens) if rendered.postprocessor is not None else None
         elif prompt_ids is None:
             loss_mask = rendered.short_mask
         elif self._sft_adapter is not None and self._sft_adapter.has_image_offsets(mm_inputs):
@@ -1458,6 +1461,10 @@ class SFTStreamingDataset:
             tokens, loss_mask, mm_inputs = rendered.postprocessor.finalize(
                 tokens, loss_mask, mm_inputs, self.tokenizer
             )
+        if multimodal_cpt:
+            # Processors can insert timestamps or delimiters. Mask the final
+            # sequence directly, without SFT span alignment.
+            loss_mask = mask_cpt_media_tokens(tokens, self.tokenizer, self._pad_token_ids)
         untruncated_tokens = tokens
         prompt_capacity = self.capacity
         if self.task_type == "seq_cls":

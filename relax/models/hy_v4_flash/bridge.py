@@ -17,6 +17,8 @@ from megatron.core import parallel_state as ps
 from megatron.core.dist_checkpointing.mapping import ShardedTensor
 from megatron.core.enums import ModelType
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
+from megatron.core.transformer.transformer_block import get_num_layers_to_build
+from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
 from torch import Tensor
 
 from .assets import check_base
@@ -205,11 +207,17 @@ class Hy4Provider(GPTModelProvider):
         if self.num_layers_in_first_pipeline_stage or self.num_layers_in_last_pipeline_stage:
             raise ValueError("Hy4 requires evenly distributed decoder layers")
         pp = self.pipeline_model_parallel_size
-        if vp_stage is not None or self.num_layers % pp or self.pipeline_model_parallel_layout is not None:
+        if (
+            vp_stage is not None
+            or self.virtual_pipeline_model_parallel_size is not None
+            or self.num_layers % pp
+            or self.pipeline_model_parallel_layout is not None
+        ):
             raise ValueError("Hy4 requires uniform pipeline stages without interleaving")
-        step = self.num_layers // pp
-        start = ps.get_pipeline_model_parallel_rank() * step
-        return Hy4Model(self, start, start + step)
+        if self.account_for_embedding_in_pipeline_split or self.account_for_loss_in_pipeline_split:
+            raise ValueError("Hy4 requires decoder-only pipeline partitions")
+        start = get_transformer_layer_offset(self)
+        return Hy4Model(self, start, start + get_num_layers_to_build(self))
 
 
 class _Hy4Mapping(ReplicatedMapping):

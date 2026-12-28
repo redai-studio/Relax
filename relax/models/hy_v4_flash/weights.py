@@ -14,7 +14,7 @@ from safetensors import safe_open
 from torch import Tensor
 
 from .model import Stage
-from .routing import Engram
+from .routing import Engram, gather_rows
 
 
 def stacked_expert_shards(name: str, ep_size: int) -> int | None:
@@ -27,9 +27,7 @@ def gather_hf_weight(name: str, weight: torch.Tensor, ep: dist.ProcessGroup | No
     rollout."""
     if ep is None or ep.size() == 1 or stacked_expert_shards(name, ep.size()) is None:
         return weight
-    merged = weight.new_empty(ep.size() * weight.size(0), *weight.shape[1:])
-    dist.all_gather_into_tensor(merged, weight.contiguous(), group=ep)
-    return merged
+    return gather_rows(weight, ep)
 
 
 def expert_order(loads: list[int], size: int) -> list[int]:
@@ -80,7 +78,17 @@ class Weights:
 
     @torch.no_grad()
     def load_vision(self, tower: torch.nn.Module) -> None:
-        tensors = tower.state_dict()
+        # Only the frozen encoder uses SigLIP names. The checkpoint and
+        # exported vision weights keep their original HY4 names.
+        tensors = {
+            key.removeprefix("encoder.")
+            .replace(".layer_norm1.", ".input_layernorm.")
+            .replace(".layer_norm2.", ".post_attention_layernorm.")
+            .replace(".out_proj.", ".o_proj.")
+            .replace(".fc1.", ".dense_h_to_4h.")
+            .replace(".fc2.", ".dense_4h_to_h."): value
+            for key, value in tower.state_dict().items()
+        }
         if {"vit." + name for name in tensors} != {k for k in self.index if k.startswith("vit.")}:
             raise ValueError("HY4 vision checkpoint keys do not match tower")
         for name, dest in tensors.items():

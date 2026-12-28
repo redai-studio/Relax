@@ -181,7 +181,7 @@ def render_eval_prompts(config, *, samples: list["Sample"] | None = None) -> lis
                 continue
             sample, reference = _split_eval_sample(sample)
             try:
-                prompt_msgs, template_kwargs = _prepare_sft_chat(
+                prompt_msgs, template_kwargs, _ = _prepare_sft_chat(
                     sample,
                     tokenizer=tokenizer,
                     apply_chat_template_kwargs=apply_chat_template_kwargs,

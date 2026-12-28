@@ -12,6 +12,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
+from transformers.models.hy_v4.modeling_hy_v4 import HYV4MLP
 
 from .attention import PACKED_TOKEN_LIMIT, Attention, Norm, SequencePacking
 from .images import image_positions
@@ -68,18 +69,15 @@ class HyperConnection(nn.Module):
         return (x.float() + branch[:, None].float() * post[..., None]).to(x.dtype)
 
 
-class Dense(nn.Module):
-    def __init__(self, cfg: Any, shared: bool = False, *, packed: bool = False) -> None:
-        super().__init__()
-        h = cfg.hidden_size
-        m = cfg.moe_intermediate_size * cfg.n_shared_experts if shared else cfg.intermediate_size
-        self.gate_proj = nn.Linear(h, m, bias=False)
-        self.up_proj = nn.Linear(h, m, bias=False)
-        self.down_proj = nn.Linear(m, h, bias=False)
-        self.post_fc2_norm = nn.Identity() if shared else Norm(h, cfg.rms_norm_eps, packed)
+class Dense(HYV4MLP):
+    """Flash normalizes the dense branch after the native HY4 projections."""
+
+    def __init__(self, cfg: Any, *, packed: bool = False) -> None:
+        super().__init__(cfg)
+        self.post_fc2_norm = Norm(cfg.hidden_size, cfg.rms_norm_eps, packed)
 
     def forward(self, x: Tensor) -> Tensor:
-        return self.post_fc2_norm(self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x)))
+        return self.post_fc2_norm(super().forward(x))
 
 
 class LatentMoE(nn.Module):
@@ -89,7 +87,7 @@ class LatentMoE(nn.Module):
         h, d = cfg.hidden_size, cfg.routed_expert_hidden_size
         self.gate = nn.Linear(h, cfg.n_routed_experts, bias=False)
         self.gate.register_buffer("e_score_correction_bias", torch.zeros(cfg.n_routed_experts, dtype=torch.float32))
-        self.shared_experts = Dense(cfg, shared=True)
+        self.shared_experts = HYV4MLP(cfg, cfg.moe_intermediate_size * cfg.n_shared_experts)
         self.shared_stream: torch.cuda.Stream | None = None
         self.routed_expert_down_proj = nn.Linear(h, d, bias=False)
         self.routed_expert_up_proj = nn.Linear(d, h, bias=False)
@@ -111,28 +109,26 @@ class LatentMoE(nn.Module):
         return self.combine_output_norm(routed + shared)
 
     def _routed(self, x: Tensor, replay: dict | None) -> Tensor:
+        from megatron.core.transformer.moe.moe_utils import router_gating_linear
+
         weight = self.gate.weight
-        if (
-            replay is not None
-            and x.is_cuda
-            and x.dtype == weight.dtype == torch.bfloat16
-            and len(x) <= PACKED_TOKEN_LIMIT
-        ):
-            # Preserve the FP32 decision boundary, including tied scores.
-            if "router" in replay:
-                logits = _CachedRouter.apply(x, weight, replay.pop("router"))
-            else:
-                logits = F.linear(x.float(), weight.float())
-                replay["router"] = logits
+        if replay is not None and "router" in replay:
+            logits = _CachedRouter.apply(x, weight, replay.pop("router"))
         else:
-            logits = F.linear(x.float(), weight.float())
-        chosen = replay.get("ids") if replay is not None else None
+            logits = router_gating_linear(x, weight, None, torch.float32)
+            if (
+                replay is not None
+                and x.is_cuda
+                and x.dtype == weight.dtype == torch.bfloat16
+                and len(x) <= PACKED_TOKEN_LIMIT
+            ):
+                replay["router"] = logits
         weights, chosen = route_experts(
             logits,
             self.gate.e_score_correction_bias,
             self.cfg.num_experts_per_tok,
             self.cfg.routed_scaling_factor,
-            chosen,
+            replay.get("ids") if replay is not None else None,
         )
         if replay is not None:
             replay["ids"] = chosen

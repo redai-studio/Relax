@@ -15,6 +15,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.nn.utils.rnn import invert_permutation
 
 
 def exchange(x: Tensor, send: list[int], recv: list[int], group: dist.ProcessGroup) -> Tensor:
@@ -80,22 +81,17 @@ class Dispatch:
         self.local = local
 
     def dispatch(self, x: Tensor) -> Tensor:
-        x = x[self.order]
         return exchange(x, self.send, self.recv, self.group) if hasattr(self, "send") else x
 
+    def reverse(self, x: Tensor) -> Tensor:
+        return exchange(x, self.recv, self.send, self.group) if hasattr(self, "send") else x
+
     def combine(self, x: Tensor) -> Tensor:
-        if hasattr(self, "send"):
-            x = exchange(x, self.recv, self.send, self.group)
+        x = self.reverse(x)
         return torch.empty_like(x).index_copy_(0, self.order, x)
 
 
-def inverse(order):
-    return torch.empty_like(order).scatter_(
-        0, order, torch.arange(order.numel(), device=order.device, dtype=order.dtype)
-    )
-
-
-def _gather(x, group):
+def gather_rows(x, group):
     result = x.new_empty(group.size() * len(x), *x.shape[1:])
     dist.all_gather_into_tensor(result, x.contiguous(), group=group)
     return result
@@ -108,13 +104,13 @@ class _GatherInput(torch.autograd.Function):
     def forward(ctx, x, rows, route, inv, inv2, k):
         ctx.route, ctx.k = route, k
         ctx.save_for_backward(inv, inv2)
-        return _gather(x, route.group).index_select(0, rows // k)
+        return gather_rows(x, route.group).index_select(0, rows // k)
 
     @staticmethod
     def backward(ctx, grad):
         inv, inv2 = ctx.saved_tensors
         route = ctx.route
-        sent = exchange(grad.index_select(0, inv2), route.recv, route.send, route.group)
+        sent = route.reverse(grad.index_select(0, inv2))
         dx = sent.index_select(0, inv).view(-1, ctx.k, grad.size(1)).sum(1)
         return dx, None, None, None, None, None
 
@@ -133,8 +129,8 @@ class _ReplayMix(torch.autograd.Function):
     def backward(ctx, grad):
         out, scores, inv, inv2, rows = ctx.saved_tensors
         route = ctx.route
-        gathered = _gather(grad, route.group)
-        weights = _gather(scores, route.group)
+        gathered = gather_rows(grad, route.group)
+        weights = gather_rows(scores, route.group)
         if out.is_cuda:
             from .mix import combine_grads
 
@@ -144,7 +140,7 @@ class _ReplayMix(torch.autograd.Function):
             dout = (weights.flatten()[rows, None] * dy).to(out.dtype)
             dp = (out.float() * dy.float()).sum(-1)
         # Empty owners must also return one scalar per incoming assignment.
-        sent = exchange(dp.index_select(0, inv2), route.recv, route.send, route.group)
+        sent = route.reverse(dp.index_select(0, inv2))
         ds = sent.index_select(0, inv).view_as(scores)
         return dout, ds, None, None, None, None, None
 
@@ -303,9 +299,31 @@ class Experts(nn.Module):
         for param in self.parameters():
             param.allreduce = False
 
+    def _project(self, tokens, ends, fast):
+        if tokens.size(0) == 0:
+            # Keep both parameter gradient hooks live on an empty owner.
+            anchor = (self.gate_up_proj[0, 0, 0] + self.down_proj[0, 0, 0]) * 0.0
+            return tokens + anchor
+
+        def linear(data, weights):
+            if data.is_cuda:
+                return F.grouped_mm(data, weights.transpose(1, 2), offs=ends)
+            counts = ends.diff(prepend=ends.new_zeros(1)).tolist()
+            return torch.cat([F.linear(chunk, w) for chunk, w in zip(data.split(counts), weights, strict=True)])
+
+        pair = linear(tokens, self.gate_up_proj)
+        if fast:
+            from .mix import Swi
+
+            hidden = Swi.apply(pair, self.limit)
+        else:
+            # The Flash checkpoint rounds SiLU to the activation dtype before multiplication.
+            gate, up = pair.chunk(2, -1)
+            hidden = F.silu(gate.clamp(max=self.limit)) * up.clamp(-self.limit, self.limit)
+        return linear(hidden, self.down_proj)
+
     def forward(self, x: Tensor, ids: Tensor, scores: Tensor, replay: dict | None = None) -> Tensor:
         n = self.down_proj.size(0)
-
         fast = (
             replay is not None
             and x.is_cuda
@@ -321,88 +339,62 @@ class Experts(nn.Module):
             from relax.models.common.deepep_expanded import ExpandedDispatch
 
             from .deepep import Combine
-            from .mix import Swi
 
             if not fast or n * self.group.size() != 512:
                 raise ValueError("HY4 DeepEP requires the BF16 fused MoE layout")
             tokens, prob, handle = ExpandedDispatch.apply(
                 buffer, x, ids, scores.contiguous(), 512, replay.get("ep_sms", 0), replay, None
             )
-            ends = handle.psum_num_recv_tokens_per_expert
-        else:
-            # The replay belongs to this layer and this microbatch only. Reuse integer
-            # routing metadata during recomputation, never activations or scores.
-            if replay is not None and "expert" in replay:
-                route, order, ends, counts = replay["expert"]
-            else:
-                route = Dispatch(ids.flatten(), n, self.group)
-                order = route.local.argsort()
-                counts = torch.zeros(n, dtype=torch.int32, device=x.device)
-                counts.scatter_add_(0, route.local, torch.ones_like(route.local, dtype=torch.int32))
-                ends = counts.cumsum(0, dtype=torch.int32)
-
-                if replay is not None:
-                    replay["expert"] = route, order, ends, counts
-        gather = replay is not None and replay.get("gather_ep", False)
-        if (fast or gather) and buffer is None:
-            if fast:
-                from .mix import Expand, Mix, Permute, Swi
-
-            if replay is not None and "permutations" in replay:
-                inv, inv2 = replay["permutations"]
-            else:
-                inv, inv2 = inverse(route.order), inverse(order)
-                if replay is not None:
-                    replay["permutations"] = inv, inv2
-            if gather:
-                if "source_rows" not in replay:
-                    rows = route.order.int() + self.group.rank() * ids.numel()
-                    received = exchange(rows, route.send, route.recv, route.group)
-                    replay["source_rows"] = received.index_select(0, order)
-                rows = replay["source_rows"]
-                if torch.is_grad_enabled() and x.is_cuda:
-                    replay["mix"].prefetch()
-                tokens = _GatherInput.apply(x, rows, route, inv, inv2, ids.size(-1))
-            else:
-                routed = Expand.apply(x, route.order, inv, ids.size(-1))
-                if hasattr(route, "send"):
-                    routed = exchange(routed, route.send, route.recv, route.group)
-                tokens = Permute.apply(routed, order, inv2)
-        elif buffer is None:
-            tokens = route.dispatch(x.repeat_interleave(ids.size(-1), 0))[order]
-
-        def project(data: Tensor, weights: Tensor) -> Tensor:
-            if data.is_cuda:
-                return F.grouped_mm(data, weights.transpose(1, 2), offs=ends)
-            return torch.cat(
-                [F.linear(chunk, w) for chunk, w in zip(data.split(counts.tolist()), weights, strict=True)]
-            )
-
-        if tokens.size(0) == 0:
-            # Keep both all-to-alls and both parameter gradient hooks live on an empty owner.
-            anchor = (self.gate_up_proj[0, 0, 0] + self.down_proj[0, 0, 0]) * 0.0
-            out = tokens + anchor
-        elif fast:
-            out = project(Swi.apply(project(tokens, self.gate_up_proj), self.limit), self.down_proj)
-        else:
-            gate, up = project(tokens, self.gate_up_proj).chunk(2, -1)
-            out = project(F.silu(gate.clamp(max=self.limit)) * up.clamp(-self.limit, self.limit), self.down_proj)
-        if buffer is not None:
+            out = self._project(tokens, handle.psum_num_recv_tokens_per_expert, fast)
             return Combine.apply(out, prob, buffer, handle, replay)
+
+        # Only this layer's two checkpoint passes share the permutation plan.
+        plan = replay if replay is not None else {}
+        gather = plan.get("gather_ep", False)
+        if "expert" not in plan:
+            route = Dispatch(ids.flatten(), n, self.group)
+            order = route.local.argsort()
+            counts = x.new_zeros(n, dtype=torch.int32)
+            counts.scatter_add_(0, route.local, torch.ones_like(route.local, dtype=torch.int32))
+            plan["expert"] = route, order, counts.cumsum(0, dtype=torch.int32)
+            if fast or gather:
+                plan["permutations"] = invert_permutation(route.order), invert_permutation(order)
+            if gather:
+                rows = route.order.int() + self.group.rank() * ids.numel()
+                plan["source_rows"] = route.dispatch(rows).index_select(0, order)
+        route, order, ends = plan["expert"]
+        if fast or gather:
+            inv, inv2 = plan["permutations"]
+        if fast:
+            from relax.models.qwen3_8.ops.gdn_cp_ops import PermuteAlongDim
+
+            from .mix import Expand, Mix
+
+        if gather:
+            rows = plan["source_rows"]
+            if torch.is_grad_enabled() and x.is_cuda:
+                plan["mix"].prefetch()
+            tokens = _GatherInput.apply(x, rows, route, inv, inv2, ids.size(-1))
+        elif fast:
+            routed = Expand.apply(x, route.order, inv, ids.size(-1))
+            tokens = PermuteAlongDim.apply(route.dispatch(routed), order, inv2, 0)
+        else:
+            routed = x.repeat_interleave(ids.size(-1), 0)[route.order]
+            tokens = route.dispatch(routed)[order]
+
+        out = self._project(tokens, ends, fast)
         if gather and torch.is_grad_enabled():
-            saved = replay.pop("mix")
+            saved = plan.pop("mix")
             value = saved.restore() if x.is_cuda else saved
             return _ReplayMix.apply(out, scores.contiguous(), value, route, inv, inv2, rows)
         if fast:
-            values = Permute.apply(out, inv2, order)
-            if hasattr(route, "send"):
-                values = exchange(values, route.recv, route.send, route.group)
-            result = Mix.apply(values, scores.contiguous(), inv)
+            values = PermuteAlongDim.apply(out, inv2, order, 0)
+            result = Mix.apply(route.reverse(values), scores.contiguous(), inv)
         else:
             values = route.combine(torch.empty_like(out).index_copy_(0, order, out)).view(*ids.shape, x.size(-1))
             result = (values.float() * scores[..., None]).sum(1).to(x.dtype)
         if gather:
             from .offload import StagedTensor
 
-            replay["mix"] = StagedTensor(result, replay["copies"]) if x.is_cuda else result
+            plan["mix"] = StagedTensor(result, plan["copies"]) if x.is_cuda else result
         return result

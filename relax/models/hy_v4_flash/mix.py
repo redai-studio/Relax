@@ -61,18 +61,6 @@ class Expand(torch.autograd.Function):
         return g.index_select(0, inv).view(-1, ctx.k, g.size(1)).sum(1), None, None, None
 
 
-class Permute(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x, order, inv):
-        ctx.save_for_backward(inv)
-        return x.index_select(0, order)
-
-    @staticmethod
-    def backward(ctx, g):
-        (inv,) = ctx.saved_tensors
-        return g.index_select(0, inv), None, None
-
-
 @triton.jit
 def _swi(X, Y, DY, DX, C: tl.constexpr, B: tl.constexpr, W: tl.constexpr, BACK: tl.constexpr):
     # The concatenated gate/up matrix crosses 2**31 elements when an

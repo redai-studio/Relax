@@ -17,6 +17,7 @@ from relax.models.hy_v4_flash.weights import Weights, gather_hf_weight
 def config() -> SimpleNamespace:
     return SimpleNamespace(
         hidden_size=8,
+        hidden_act="silu",
         vocab_size=21,
         hc_mult=4,
         hc_magnitude=2,
@@ -395,7 +396,7 @@ def _check_sharded_vision(rank):
         layout = ((), *(((1, h, w),) for h, w in grids))
         torch.testing.assert_close(tower(torch.cat(pixels), layout), serial)
         batches = []
-        hook = tower.layers[0].register_forward_pre_hook(lambda _, args: batches.append(len(args[0])))
+        hook = tower.encoder.layers[0].register_forward_pre_hook(lambda _, args: batches.append(len(args[0])))
         actual = tower(torch.cat(pixels), layout, dist.group.WORLD)
         hook.remove()
         torch.testing.assert_close(actual, serial)
@@ -730,7 +731,9 @@ def test_local_rows_keep_packed_zigzag_order(size):
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_opensearch_per_sample_boundaries(tmp_path, enabled):
+@pytest.mark.parametrize("mode", ["sft", "cpt"])
+@pytest.mark.parametrize("override", [False, True])
+def test_opensearch_per_sample_boundaries(tmp_path, enabled, mode, override):
     from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
     from relax.engine.sft.dataset.streaming import SFTStreamingDataset
 
@@ -746,13 +749,24 @@ def test_opensearch_per_sample_boundaries(tmp_path, enabled):
 
         def apply_chat_template(self, messages, **kwargs):
             assert kwargs["hy4_opensearch_vl"] is enabled
+            if mode == "cpt":
+                assert kwargs["tokenize"] is False
+                return "rendered"
             return {"input_ids": torch.tensor([1, 9, 2, 3]), "assistant_masks": torch.tensor([0, 0, 1, 0])}
+
+        def encode(self, text, add_special_tokens):
+            assert text == "rendered" and not add_special_tokens
+            return [1, 9, 2, 3]
 
     path = tmp_path / "rows.jsonl"
     path.write_text('{"messages": []}\n')
     sample = CanonicalSample(
         [CanonicalMessage("user", "Q", False), CanonicalMessage("assistant", "A", True)],
-        {"source_dataset": "fixture", "row_index": 0, "apply_chat_template_kwargs": {"hy4_opensearch_vl": enabled}},
+        {
+            "source_dataset": "fixture",
+            "row_index": 0,
+            "apply_chat_template_kwargs": {"hy4_opensearch_vl": enabled} if override else {},
+        },
     )
     ds = SFTStreamingDataset(
         str(path),
@@ -761,14 +775,16 @@ def test_opensearch_per_sample_boundaries(tmp_path, enabled):
         prefetch_max_cached=0,
         capacity=3 if enabled else 4,
         oversize_strategy="skip",
-        apply_chat_template_kwargs={"hy4_opensearch_vl": not enabled},
+        training_mode=mode,
+        cpt_template="multimodal" if mode == "cpt" else "raw",
+        apply_chat_template_kwargs={"hy4_opensearch_vl": not enabled if override else enabled},
     )
     rendered = ds._render_sample(0, {}, sample)
     assert rendered.total_length == ds.capacity
     spans = torch.tensor([[3, 1]])
     row = ds._build_processed(rendered, None, {"image_spans": spans})
     assert row.tokens.tolist() == ([1, 2, 3] if enabled else [1, 9, 2, 3])
-    assert row.tokens[row.loss_mask.bool()].tolist() == [2]
+    assert row.tokens[row.loss_mask.bool()].tolist() == ([2] if mode == "sft" else row.tokens.tolist())
     assert row.multimodal_train_inputs["image_spans"].tolist() == [[2 if enabled else 3, 1]]
     assert spans.tolist() == [[3, 1]]
     if enabled:
@@ -788,3 +804,17 @@ def test_whole_document_cp_with_separate_vision_packer():
     assert not needs_unsplit_forward(args, has_mm_inputs=True)
     args.global_packed_thd_cp = True
     assert needs_unsplit_forward(args, has_mm_inputs=True)
+
+
+def test_hy4_policy_requires_frozen_assets(tmp_path):
+    from relax.backends.sglang import model_launch_adapters
+    from relax.utils.model_assets import get_model_assets
+
+    (tmp_path / "config.json").write_text('{"model_type":"hy_v4_flash"}')
+    assert get_model_assets("hy_v4_flash").REQUIRES_BRIDGE_WEIGHT_SYNC
+    (adapter,) = model_launch_adapters(str(tmp_path), hook="configure_policy")
+    with pytest.raises(ValueError, match="dummy"):
+        adapter.configure_policy(None, {"load_format": "dummy"})
+    with pytest.raises(ValueError, match="cpu-backup"):
+        adapter.configure_policy(None, {"enable_memory_saver": True})
+    adapter.configure_policy(None, {"enable_memory_saver": True, "enable_weights_cpu_backup": True})

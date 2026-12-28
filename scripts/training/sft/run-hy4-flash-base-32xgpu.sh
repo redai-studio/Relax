@@ -38,6 +38,7 @@ in_flight=4
 keep=2
 EVAL_ARGS=()
 PACKED_ARGS=()
+template_kwargs='{"preserve_thinking":true}'
 
 case "$recipe" in
     text)
@@ -45,6 +46,7 @@ case "$recipe" in
         GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-64}"
         ;;
     opensearch)
+        template_kwargs='{"preserve_thinking":true,"hy4_opensearch_vl":true}'
         if [[ ! -s "$DATA_DIR/val.jsonl" ]]; then
             echo "Missing OpenSearch-VL validation split" >&2
             exit 1
@@ -196,7 +198,7 @@ PY
         --sft-chunked-logits
         --sft-logits-chunk-size "$chunk"
         --recompute-loss-function
-        --apply-chat-template-kwargs '{"preserve_thinking":true,"hy4_opensearch_vl":true}'
+        --apply-chat-template-kwargs "$template_kwargs"
         --seed 42
         --multimodal-keys '{"image":"images"}'
         --image-max-token-num "$image_budget"

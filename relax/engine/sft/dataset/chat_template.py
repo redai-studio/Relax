@@ -1727,14 +1727,14 @@ def _prepare_sft_chat(
     tokenizer: Any,
     apply_chat_template_kwargs: dict | None,
     last_turn_only: bool,
-) -> tuple[list[dict[str, Any]], dict]:
+) -> tuple[list[dict[str, Any]], dict, TemplatePostprocessor | None]:
     """Prepare SFT history and template options for training or prediction."""
     patch_result = _resolve_sft_template_kwargs(
         sample,
         tokenizer=tokenizer,
         apply_chat_template_kwargs=apply_chat_template_kwargs,
     )
-    return _prepare_chat_messages(
+    messages, kwargs = _prepare_chat_messages(
         sample,
         patch_result.kwargs,
         last_turn_only=last_turn_only,
@@ -1743,6 +1743,7 @@ def _prepare_sft_chat(
         normalize_mimo_reasoning=_is_mimo_chat_template(patch_result.template),
         normalize_muse_glimmer=is_muse_glimmer_chat_template(patch_result.template),
     )
+    return messages, kwargs, patch_result.postprocessor
 
 
 def render_to_text(
@@ -1759,12 +1760,28 @@ def render_to_text(
     expands those placeholders to per-image-grid token runs and produces the
     ``input_ids`` the model actually consumes.
     """
+    return render_text_with_postprocessor(
+        sample,
+        tokenizer=tokenizer,
+        apply_chat_template_kwargs=apply_chat_template_kwargs,
+        last_turn_only=last_turn_only,
+    )[0]
+
+
+def render_text_with_postprocessor(
+    sample: CanonicalSample,
+    *,
+    tokenizer,
+    apply_chat_template_kwargs: dict | None = None,
+    last_turn_only: bool = False,
+) -> tuple[str, TemplatePostprocessor | None]:
+    """Keep processor text and deferred token cleanup from the same template."""
     if is_kimi_k3_tokenizer(tokenizer):
         request = make_kimi_k3_sft_request(sample, apply_chat_template_kwargs, last_turn_only=last_turn_only)
         return tokenizer.apply_chat_template(
             request["messages"], tools=request["tools"], tokenize=False, **request["kwargs"]
-        )
-    messages, template_kwargs = _prepare_sft_chat(
+        ), None
+    messages, template_kwargs, postprocessor = _prepare_sft_chat(
         sample,
         tokenizer=tokenizer,
         apply_chat_template_kwargs=apply_chat_template_kwargs,
@@ -1775,7 +1792,7 @@ def render_to_text(
         tools=sample.tools,
         tokenize=False,
         **template_kwargs,
-    )
+    ), postprocessor
 
 
 def align_glm_sft_media(
@@ -1788,7 +1805,7 @@ def align_glm_sft_media(
 ) -> CanonicalSample:
     if not has_reorderable_tool_media(sample):
         return sample
-    messages, template_kwargs = _prepare_sft_chat(
+    messages, template_kwargs, _ = _prepare_sft_chat(
         sample,
         tokenizer=tokenizer,
         apply_chat_template_kwargs=apply_chat_template_kwargs,

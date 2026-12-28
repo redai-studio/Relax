@@ -13,16 +13,16 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
-from .attention import PACKED_TOKEN_LIMIT, Attention, Indexer, join_rows, rotate
-from .routing import exchange
+from .attention import PACKED_TOKEN_LIMIT, Attention, Indexer, attend, join_rows, rotate
+from .routing import exchange, gather_rows
 
 
 def _spans(n: int, cp: dist.ProcessGroup) -> tuple[tuple[int, int], tuple[int, int]]:
     if n % (2 * cp.size()):
         raise ValueError("Unaligned HY4 CP input")
-    w = n // (2 * cp.size())
-    a = w * cp.rank()
-    return (a, a + w), (n - a - w, n - a)
+    from relax.backends.megatron.cp_utils import zigzag_cp_bounds
+
+    return zigzag_cp_bounds(n, cp.size(), cp.rank())[1:]
 
 
 def local_rows(lengths: tuple[int, ...], cp: dist.ProcessGroup, device: torch.device) -> Tensor:
@@ -66,8 +66,7 @@ def restore_order(shards: Tensor) -> Tensor:
 
 
 def gather(t: Tensor, cp: dist.ProcessGroup) -> Tensor:
-    result = t.new_empty((len(t) * cp.size(), *t.shape[1:]))
-    dist.all_gather_into_tensor(result, t.contiguous(), group=cp)
+    result = gather_rows(t, cp)
     return restore_order(result.unflatten(0, (cp.size(), -1)))
 
 
@@ -78,10 +77,14 @@ def to_heads(t: Tensor, cp: dist.ProcessGroup) -> Tensor:
     return restore_order(exchange(v, [1] * c, [1] * c, cp))
 
 
+def _zigzag_shards(t: Tensor, size: int) -> Tensor:
+    a, b = t.unflatten(0, (2 * size, -1)).chunk(2, 0)
+    return torch.cat((a, b.flip(0)), dim=1)
+
+
 def to_rows(t: Tensor, cp: dist.ProcessGroup) -> Tensor:
     c = cp.size()
-    a, b = t.unflatten(0, (2 * c, -1)).chunk(2, 0)
-    v = torch.cat((a, b.flip(0)), dim=1)
+    v = _zigzag_shards(t, c)
     return exchange(v, [1] * c, [1] * c, cp).transpose(0, 1).flatten(1, 2)
 
 
@@ -218,10 +221,7 @@ def reference(q: Tensor, k: Tensor, v: Tensor, sink: Tensor, window: int) -> Ten
     keep = distance >= 0
     if window:
         keep &= distance < window
-    scores = (q.transpose(0, 1) @ k.permute(1, 2, 0)).float() * q.size(-1) ** -0.5
-    scores.masked_fill_(~keep, -torch.inf)
-    prob = torch.cat((scores, sink[:, None, None].expand(-1, n, 1)), -1).softmax(-1)[..., :-1]
-    return (prob.to(v.dtype) @ v.transpose(0, 1)).transpose(0, 1)
+    return attend(q, k, v, keep, sink)
 
 
 @lru_cache(maxsize=512)
@@ -304,8 +304,7 @@ class _GatherLatent(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, grad: Tensor) -> tuple:
         cp = ctx.cp
-        a, b = grad.unflatten(0, (2 * cp.size(), -1)).chunk(2, 0)
-        shards = torch.cat((a, b.flip(0)), 1)
+        shards = _zigzag_shards(grad, cp.size())
         local = torch.empty_like(shards[0])
         dist.reduce_scatter_tensor(local, shards.flatten(0, 1), group=cp)
         return local, None, None, None

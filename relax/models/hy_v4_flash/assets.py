@@ -10,6 +10,8 @@ from uuid import uuid4
 
 
 MODEL_TYPES = ("hy_v4_flash",)
+REQUIRES_BRIDGE_WEIGHT_SYNC = True
+SGLANG_LAUNCH_ADAPTER = "relax.backends.sglang.hy_v4_flash"
 FLOPS_ESTIMATOR = ("hy_v4_flash", "flops")
 DATA_ADAPTER_MODULE = "relax.models.hy_v4_flash.images"
 RECORD = "hy4_frozen_base.json"

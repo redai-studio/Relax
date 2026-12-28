@@ -11,6 +11,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
+from transformers.models.hy_v4.modeling_hy_v4 import HYV4RMSNorm
 
 
 PACKED_TOKEN_LIMIT = 17408
@@ -27,19 +28,24 @@ class SequencePacking(NamedTuple):
     history: Tensor | None
 
 
-class Norm(nn.Module):
+class Norm(HYV4RMSNorm):
     def __init__(self, size: int, eps: float, packed: bool = False) -> None:
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(size))
-        self.eps = eps
+        super().__init__(size, eps)
         self.packed = packed
 
     def forward(self, x: Tensor) -> Tensor:
         if self.packed and x.is_cuda and x.dtype == torch.bfloat16:
             # Keep the BF16 rounding point before the learned scale.
-            return torch.nn.functional.rms_norm(x, (x.size(-1),), eps=self.eps) * self.weight
-        x32 = x.float()
-        return (x32 * torch.rsqrt(x32.square().mean(-1, keepdim=True) + self.eps)).to(x.dtype) * self.weight
+            return torch.nn.functional.rms_norm(x, (x.size(-1),), eps=self.variance_epsilon) * self.weight
+        return super().forward(x)
+
+
+def attend(q: Tensor, k: Tensor, v: Tensor, keep: Tensor, sink: Tensor) -> Tensor:
+    logits = (q.transpose(0, 1) @ k.permute(1, 2, 0)).float() * q.size(-1) ** -0.5
+    logits.masked_fill_(~keep, -torch.inf)
+    sink = sink[:, None, None].expand(-1, len(q), 1)
+    probs = torch.cat((logits, sink), -1).softmax(-1)[..., :-1].to(v.dtype)
+    return (probs @ v.transpose(0, 1)).transpose(0, 1)
 
 
 def rotate(x: Tensor, angles: Tensor) -> Tensor:
@@ -156,10 +162,10 @@ class Attention(nn.Module):
             )
             if section is not None and (len(section) != 3 or 2 * sum(section) != self.rope):
                 raise ValueError("mrope_section must cover the HY4 rotary dimension")
-            self._axes = torch.zeros(len(exponent), dtype=torch.long)
-            for axis in (1, 2):
-                count = section[axis] if section is not None else len(exponent) // 3
-                self._axes[axis : 3 * count : 3] = axis
+            from megatron.core.models.common.embeddings.rotary_pos_embedding import MultimodalRotaryEmbedding
+
+            axes = torch.arange(3)[:, None].expand(3, len(exponent))
+            self._axes = MultimodalRotaryEmbedding._apply_interleaved_mrope(axes, section or [len(exponent) // 3] * 3)
         self.v = cfg.swa_v_head_dim if windowed else cfg.v_head_dim
         h, q, kv = cfg.hidden_size, cfg.q_lora_rank, cfg.kv_lora_rank
         self.q_a_proj = nn.Linear(h, q, bias=False)
@@ -173,13 +179,6 @@ class Attention(nn.Module):
         self.post_proj_norm = Norm(h, cfg.rms_norm_eps, packed)
         self.learnable_sink_param = nn.Parameter(torch.zeros(self.heads, dtype=torch.float32))
         self.compressed_indexer = None if windowed else Indexer(cfg, packed)
-
-    def attend(self, q: Tensor, k: Tensor, v: Tensor, keep: Tensor) -> Tensor:
-        logits = (q.transpose(0, 1) @ k.permute(1, 2, 0)).float() * q.size(-1) ** -0.5
-        logits.masked_fill_(~keep, -torch.inf)
-        sink = self.learnable_sink_param[:, None, None].expand(-1, len(q), 1)
-        probs = torch.cat((logits, sink), -1).softmax(-1)[..., :-1].to(v.dtype)
-        return (probs @ v.transpose(0, 1)).transpose(0, 1)
 
     def _latent(self, x: Tensor, pos: Tensor, coordinates: Tensor | None):
         length = x.size(0)
@@ -227,13 +226,13 @@ class Attention(nn.Module):
                 keep &= diff < self.window
             if mask is not None:
                 keep &= mask[i:end, pos[start:end] // self.compressed_indexer.group]
-            args = (q[i:end], k[start:end], v[start:end], keep)
+            args = (q[i:end], k[start:end], v[start:end], keep, self.learnable_sink_param)
             if not self.window and length > 2048 and torch.is_grad_enabled():
                 # During outer layer recomputation, bound the saved probability matrices
                 # to one query tile. Pass views instead of closing over mutable indices.
-                chunks.append(checkpoint(self.attend, *args, use_reentrant=False, preserve_rng_state=False))
+                chunks.append(checkpoint(attend, *args, use_reentrant=False, preserve_rng_state=False))
             else:
-                chunks.append(self.attend(*args))
+                chunks.append(attend(*args))
         return self._gated_output(x, join_rows(chunks).flatten(1), None)
 
     def _flash(self, q, k, v, cu, longest, cache):

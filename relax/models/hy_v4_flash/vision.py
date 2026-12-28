@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Frozen HY4 vision tower and patch merger, using the native checkpoint
-names."""
+"""Frozen HY4 vision tower and patch merger, with grid-aware batching."""
 
 from typing import Any
 
@@ -9,31 +8,10 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor, nn
+from transformers.models.hy_v4.modeling_hy_v4 import HYV4RMSNorm
+from transformers.models.siglip.modeling_siglip import SiglipEncoder, SiglipVisionConfig
 
 from relax.utils.data.seqlen_balancing import lpt_partitions
-
-
-class VisionBlock(nn.Module):
-    def __init__(self, cfg: Any):
-        super().__init__()
-        d = cfg.hidden_size
-        self.heads = cfg.num_attention_heads
-        self.input_layernorm = nn.LayerNorm(d, eps=cfg.rms_norm_eps)
-        self.post_attention_layernorm = nn.LayerNorm(d, eps=cfg.rms_norm_eps)
-        self.self_attn = nn.Module()
-        for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
-            setattr(self.self_attn, name, nn.Linear(d, d))
-        self.mlp = nn.Module()
-        self.mlp.dense_h_to_4h = nn.Linear(d, cfg.intermediate_size)
-        self.mlp.dense_4h_to_h = nn.Linear(cfg.intermediate_size, d)
-
-    def forward(self, x: Tensor) -> Tensor:
-        a = self.self_attn
-        y = self.input_layernorm(x)
-        q, k, v = (proj(y).unflatten(-1, (self.heads, -1)).transpose(1, 2) for proj in (a.q_proj, a.k_proj, a.v_proj))
-        y = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).flatten(-2)
-        x = x + a.o_proj(y)
-        return x + self.mlp.dense_4h_to_h(F.gelu(self.mlp.dense_h_to_4h(self.post_attention_layernorm(x))))
 
 
 class VisionTower(nn.Module):
@@ -45,9 +23,20 @@ class VisionTower(nn.Module):
         self.embeddings = nn.Module()
         self.embeddings.patch_embedding = nn.Conv2d(3, d, p, stride=p)
         self.embeddings.position_embedding = nn.Embedding(self.edge**2 + 1, d)
-        self.layers = nn.ModuleList(VisionBlock(cfg) for _ in range(cfg.num_hidden_layers))
+        # The encoder is pre-LN SigLIP with exact GELU and non-causal SDPA.
+        self.encoder = SiglipEncoder(
+            SiglipVisionConfig(
+                hidden_size=d,
+                intermediate_size=cfg.intermediate_size,
+                num_hidden_layers=cfg.num_hidden_layers,
+                num_attention_heads=cfg.num_attention_heads,
+                hidden_act="gelu",
+                layer_norm_eps=cfg.rms_norm_eps,
+                attn_implementation="sdpa",
+            )
+        )
         self.perceive = nn.Module()
-        self.perceive.norm = nn.RMSNorm(d, eps=cfg.rms_norm_eps)
+        self.perceive.norm = HYV4RMSNorm(d, eps=cfg.rms_norm_eps)
         self.perceive.proj = nn.Sequential(
             nn.Conv2d(d, d * 4, 2, stride=2), nn.GELU(), nn.Conv2d(d * 4, cfg.out_hidden_size, 1)
         )
@@ -75,12 +64,7 @@ class VisionTower(nn.Module):
                 ids = group[start : start + batch]
                 patches = torch.cat([pixels[i] for i in ids]).to(conv.weight)
                 x = conv(patches.reshape(-1, 3, p, p)).reshape(len(ids), h * w, -1) + pos
-                for block in self.layers:
-                    x = block(x)
-                dtype = x.dtype
-                x = x.float()
-                x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + self.cfg.rms_norm_eps)
-                x = self.perceive.norm.weight * x.to(dtype)
+                x = self.perceive.norm(self.encoder(x).last_hidden_state)
                 merged = self.perceive.proj(x.reshape(-1, h, w, x.shape[-1]).permute(0, 3, 1, 2))
                 newline = self.perceive.image_newline[None, :, None, None].expand(len(ids), -1, h // 2, 1)
                 features = torch.cat((merged, newline), -1).flatten(2).transpose(1, 2)
