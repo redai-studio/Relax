@@ -156,7 +156,27 @@ class Service:
                 self.healthy, pgs, self.num_gpus, self.config, self.role, runtime_env=self.runtime_env
             )
         logger.info(f"[{self.role}] Deploying service...")
-        self.handle = serve.run(self.service, name=self.role, route_prefix=f"/{self.role}")
+        actor_ready = getattr(self.config, "_actor_ready", None)
+        if actor_ready is None or self._deployed:
+            self.handle = serve.run(self.service, name=self.role, route_prefix=f"/{self.role}")
+            return
+
+        # A blocking serve.run() can outlive a deleted application and attach to its retry.
+        target = serve.RunTarget(self.service, name=self.role, route_prefix=f"/{self.role}")
+        (self.handle,) = serve.run_many(
+            [target], wait_for_ingress_deployment_creation=False, wait_for_applications_running=False
+        )
+        del self.config._actor_ready
+        ray.get(actor_ready)
+        while True:
+            app = serve.status().applications.get(self.role)
+            if app is None:
+                raise RuntimeError(f"Application {self.role} disappeared during startup")
+            if app.status == "RUNNING":
+                return
+            if app.status != "DEPLOYING":
+                raise RuntimeError(f"Deploying application {self.role} failed: {app.message or app.status}")
+            time.sleep(0.1)
 
     def _start_heartbeat(self) -> None:
         """Start background heartbeat thread to report health status."""

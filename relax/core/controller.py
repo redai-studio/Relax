@@ -37,7 +37,7 @@ from relax.core.optional_roles import GENRM_ROLE, register_extra_roles
 from relax.core.registry import ALGOS, ROLES, process_role
 from relax.core.service import Service, create_placement_group
 from relax.distributed.checkpoint_service.coordinator.service import create_dcs_deployment
-from relax.distributed.coordination import PeerStepBarrier, RolloutOffloadBarrier
+from relax.distributed.coordination import ActorStartupGate, PeerStepBarrier, RolloutOffloadBarrier
 from relax.engine.rollout.base_types import DatasetStateMismatchError, EvalJudgeError
 from relax.engine.sft.bootstrap import resolve_sft_algo_key, resolve_sft_num_rollout, validate_sft_resource
 from relax.utils import device as device_utils
@@ -123,6 +123,15 @@ class ServiceStartupPhase(str, Enum):
 def _uses_s3_model_prefetch(config: Namespace) -> bool:
     source = getattr(config, "model_source", None)
     return source is not None and is_s3_uri(source.uri)
+
+
+def _can_overlap_rollout_startup(config: Namespace) -> bool:
+    """Only offloaded Megatron and native, fixed-size rollout engines support the startup gate."""
+    if config.train_backend != "megatron" or not config.offload_train:
+        return False
+    if config.rollout_external or config.rollout_engine_class_path:
+        return False
+    return not elastic_rollout_enabled(config)
 
 
 def _build_train_start_config(config: Namespace) -> Namespace:
@@ -1036,23 +1045,56 @@ class Controller:
         except Exception as e:
             logger.warning(f"[{role}] Failed to release placement group during phase abort: {e}")
 
+    def _deploy_colocated(self, actor: Service, rollout: Service) -> dict[str, Service]:
+        """Let rollout prepare on CPU, but publish the actor result before engine init."""
+        gate = ActorStartupGate.remote()
+        rollout.config = copy.copy(rollout.config)
+        rollout.config._actor_ready = gate.wait.remote()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            actor_error = "Actor deployment interrupted"
+            try:
+                rollout_future = executor.submit(self._deploy_service_task, rollout.role, rollout)
+                # Observe actor first even if rollout preparation fails early.
+                actor_result = self._deploy_service_task(actor.role, actor)
+                _, _, actor_error = actor_result
+            finally:
+                # Release rollout before the executor joins its thread, even on interruption.
+                if actor_error is not None:
+                    self._startup_abort_event.set()
+                gate.finish.remote(actor_error)
+
+        if actor_error is not None:
+            self._abort_service_phase(ServiceStartupPhase.DEPLOY, {}, actor_result, {rollout_future: rollout.role})
+        rollout_result = rollout_future.result()
+        if rollout_result[2] is not None:
+            self._abort_service_phase(ServiceStartupPhase.DEPLOY, {actor.role: actor}, rollout_result)
+        return {actor.role: actor, rollout.role: rollout}
+
     def _start_services(
         self, roles: list[tuple], shared_pg: tuple | None = None, shared_roles: Sequence[str] = ()
     ) -> list[Any]:
-        """S3 prefetch requires the final placement groups before deployment."""
+        """Prepare placement groups up front only for S3 prefetch or colocated startup."""
         create = self._create_service_task
         if shared_pg is not None:
             create = partial(create, shared_pgs=dict.fromkeys(shared_roles, shared_pg))
 
         prefetch_refs = []
+        prepare = partial(create, defer_deploy=True)
         if _uses_s3_model_prefetch(self.config):
-            prepared = self._run_service_phase(
-                ServiceStartupPhase.ALLOCATE_RESOURCES, partial(create, defer_deploy=True), roles
-            )
+            prepared = self._run_service_phase(ServiceStartupPhase.ALLOCATE_RESOURCES, prepare, roles)
             prefetch_refs = self._start_model_prefetch({role: service.pgs for role, service in prepared.items()})
             services = self._run_service_phase(
                 ServiceStartupPhase.DEPLOY, self._deploy_service_task, list(prepared.items())
             )
+        elif (
+            shared_pg is not None
+            and not self.config.fully_async
+            and [role for role, *_ in roles] == ["actor", "rollout"]
+            and _can_overlap_rollout_startup(self.config)
+        ):
+            prepared = self._run_service_phase(ServiceStartupPhase.ALLOCATE_RESOURCES, prepare, roles)
+            services = self._deploy_colocated(prepared["actor"], prepared["rollout"])
         else:
             services = self._run_service_phase(ServiceStartupPhase.DEPLOY, create, roles)
 
