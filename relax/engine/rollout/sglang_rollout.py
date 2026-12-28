@@ -21,7 +21,7 @@ import torch
 from tqdm import tqdm
 
 from relax.backends.sglang.admin_auth import get_engine_admin_headers
-from relax.distributed.ray.rollout import _log_rollout_data
+from relax.distributed.ray.rollout import _log_rollout_data, get_local_rollout_manager
 from relax.distributed.replay_manager import references_enabled, replay_data_manager, rollout_kinds
 from relax.distributed.replay_manager.backend.sglang import (
     discard_failed_generation,
@@ -68,6 +68,7 @@ from relax.utils.data.processing_utils import (
 from relax.utils.data.processor_pool import ProcessorPool, prepare_mm_inputs_for_ipc, process_sample_in_worker
 from relax.utils.genrm_metrics import GenRMMetrics, collect_genrm_metrics, collect_step, current_step, observe_reward
 from relax.utils.http_utils import (
+    get,
     get_router_worker_urls,
     is_abort_acknowledged,
     is_expected_sglang_499,
@@ -76,6 +77,7 @@ from relax.utils.http_utils import (
     post,
     router_routing_policies,
     router_uses_pd_disaggregation,
+    router_worker_base_urls,
 )
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import SingletonMeta, load_function
@@ -398,10 +400,13 @@ class _RetryableNetworkError(Enum):
 _RETRYABLE_NETWORK_ERRORS = tuple(error.value for error in _RetryableNetworkError)
 
 
-async def _abort_for_resample(args: Namespace, url: str, rid: str) -> None:
+async def _abort_for_resample(
+    args: Namespace, router: str, rid: str, *, allow_elastic_recovery: bool
+) -> dict[str, str]:
     # Use a separate control connection even when all generation slots are busy.
     async with httpx.AsyncClient(trust_env=False) as client:
-        workers = await get_router_worker_urls(url.removesuffix("/generate"), client=client)
+        rows = (await get(f"{router}/workers", client=client))["workers"]
+        workers = router_worker_base_urls(row["url"] for row in rows)
         if not workers:
             raise RuntimeError(f"No SGLang workers to confirm abort for {rid}")
         # Resolving a shared admin key may block on ray.get or file I/O.
@@ -413,11 +418,41 @@ async def _abort_for_resample(args: Namespace, url: str, rid: str) -> None:
             ),
             return_exceptions=True,
         )
+        disconnected = {}
         for worker, reply in zip(workers, replies, strict=True):
+            if isinstance(reply, httpx.ConnectError) and allow_elastic_recovery:
+                # Keep the identity from the same Router snapshot as the abort targets.
+                matches = [row for row in rows if row["url"] == worker]
+                if len(matches) == 1 and (actor_id := matches[0].get("metadata", {}).get("relax_actor_id")):
+                    disconnected[worker] = actor_id
+                    continue
             if isinstance(reply, BaseException):
                 raise reply
             if not is_abort_acknowledged(reply):
                 raise RuntimeError(f"SGLang worker {worker} did not acknowledge the abort for {rid}")
+        return disconnected
+
+
+async def _wait_for_dead_elastic_workers(
+    router: str, disconnected: dict[str, str], abort_event: asyncio.Event | None
+) -> None:
+    # A connection failure alone does not establish that the old RID has stopped.
+    # Retain this generation's records even if recovery subsequently replaces them.
+    records = {}
+    for server in get_local_rollout_manager().servers.values():
+        for group in list(server.engine_groups):
+            if router != f"http://{group.router_ip}:{group.router_port}" or not group.uses_elastic_registry_cleanup():
+                continue
+            for record in list(group.engine_init_records.values()):
+                cleanup = record.router_cleanup
+                if cleanup is not None and disconnected.get(record.router_url) == cleanup.actor_id:
+                    records[record.router_url] = record
+    if records.keys() != disconnected.keys():
+        raise RuntimeError("Cannot identify disconnected elastic workers")
+    while not all(record.actor_confirmed_dead and record.router_removed for record in records.values()):
+        if abort_event is not None and abort_event.is_set():
+            return  # The caller checks cancellation before opening another attempt.
+        await asyncio.sleep(0.1)
 
 
 async def _post_generation(
@@ -477,9 +512,24 @@ async def _post_generation(
                     raise
                 check_cancelled()
                 try:
+                    router = url.removesuffix("/generate")
+                    allow_elastic_recovery = (
+                        router_recovery_enabled
+                        and getattr(args, "use_fault_tolerance", False)
+                        and not getattr(args, "inference_recovery", False)
+                    )
                     async with gate.worker_abort_lock if gate is not None else nullcontext():
                         check_cancelled()
-                        await asyncio.wait_for(_abort_for_resample(args, url, rid), timeout=10.0)
+                        disconnected = await asyncio.wait_for(
+                            _abort_for_resample(args, router, rid, allow_elastic_recovery=allow_elastic_recovery),
+                            timeout=10.0,
+                        )
+                    if disconnected:
+                        # Allow one health check interval plus the Router cleanup budget.
+                        await asyncio.wait_for(
+                            _wait_for_dead_elastic_workers(router, disconnected, abort_event),
+                            timeout=args.rollout_health_check_interval + 10.0,
+                        )
                 except Exception as cleanup:
                     if hasattr(error, "add_note"):
                         error.add_note(f"Cannot confirm SGLang abort for {rid}: {cleanup!r}")

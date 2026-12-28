@@ -222,3 +222,83 @@ async def test_resample_fails_closed(monkeypatch, case):
             await rollout._post_generation(args, state, "http://router/generate", {}, None, False)
     assert len(sent) == (2 if case == "exhausted" else 1)
     assert aborted == (sent[:1] if case in {"missing-ack", "cancelled", "exhausted"} else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["retired", "different", "cancelled"])
+async def test_resample_after_elastic_actor_death_requires_matching_registration(monkeypatch, case):
+    from relax.distributed.ray import rollout as ray_rollout
+    from relax.engine.rollout import sglang_rollout as rollout
+
+    args = Namespace(
+        fully_async=True,
+        use_fault_tolerance=True,
+        _relax_elastic_rollout_enabled=True,
+        sglang_dp_size=1,
+        sglang_admin_api_key="test",
+        rollout_health_check_interval=30,
+    )
+    state = SimpleNamespace(abort_event=asyncio.Event())
+    router_actor = "different" if case == "different" else "lost"
+    group = ray_rollout.EngineGroup(
+        args,
+        (object(), [0], [0]),
+        [None],
+        1,
+        0,
+        router_ip="router",
+        router_port=80,
+        is_scaled_out=True,
+        skip_router_registration=True,
+    )
+    record = ray_rollout._EngineInitRecord(
+        {}, router_url="http://lost:80", router_cleanup=ray_rollout.RouterWorkerCleanup("lost")
+    )
+    group.engine_init_records[0] = record
+    manager = SimpleNamespace(servers={"default": ray_rollout.RolloutServer([group])})
+    monkeypatch.setattr(ray_rollout, "_LOCAL_ROLLOUT_MANAGER", manager)
+    sent, aborted = [], []
+
+    async def transport(request):
+        if request.url.path == "/workers":
+            return httpx.Response(
+                200,
+                json={
+                    "workers": [
+                        {"url": "http://lost:80", "metadata": {"relax_actor_id": router_actor}},
+                        {"url": "http://healthy:80"},
+                    ]
+                },
+            )
+        rid = json.loads(request.content)["rid"]
+        if request.url.path == "/abort_request":
+            if request.url.host == "lost":
+                raise httpx.ConnectError("node lost", request=request)
+            aborted.append(rid)
+            return httpx.Response(200)
+        sent.append(rid)
+        if len(sent) == 1:
+            return httpx.Response(500, json=_UPSTREAM_ERROR)
+        assert record.actor_confirmed_dead and record.router_removed
+        return httpx.Response(200, json={"text": "resampled"})
+
+    async def retire(_):
+        if not record.actor_confirmed_dead:
+            record.router_cleanup.actor_confirmed_dead = True
+            if case == "cancelled":
+                state.abort_event.set()
+        else:
+            assert case == "retired" and not record.router_removed
+            record.router_removed = True
+
+    monkeypatch.setattr(asyncio, "sleep", retire)
+    async with _mock_router(monkeypatch, transport):
+        result = rollout._post_generation(args, state, "http://router:80/generate", {}, None, False)
+        if case != "retired":
+            with pytest.raises(rollout.GenerationAborted if case == "cancelled" else httpx.HTTPStatusError):
+                await result
+            assert len(sent) == 1
+        else:
+            assert await result == {"text": "resampled"}
+            assert len(sent) == 2 and sent[0] != sent[1]
+    assert aborted == sent[:1]
