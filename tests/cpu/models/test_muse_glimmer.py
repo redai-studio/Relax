@@ -1412,16 +1412,38 @@ def test_muse_glimmer_external_sglang_package_overrides_and_adapter(monkeypatch,
         assert customized_processors["muse_glimmer"] is sglang_proc.MuseGlimmerProcessor
         assert sglang_proc.MuseGlimmerMultimodalProcessor.models == [sglang_model.MuseGlimmerForConditionalGeneration]
 
-        # 2. Exact hand-calculated indices + shared zero-padding parity with training side on oversize 16x64 grid
-        grid = torch.tensor([[1, 4, 8]])
-        idx_ij, _ = sglang_model._muse_glimmer_bilinear_pos_embed_lookup(grid, 32, use_ij_pos_encoding=True)
-        idx_xy, _ = sglang_model._muse_glimmer_bilinear_pos_embed_lookup(grid, 32, use_ij_pos_encoding=False)
-        assert idx_ij[0, 0].item() == 97
-        assert idx_xy[0, 0].item() == 35
-        _, w_os = sglang_model._muse_glimmer_bilinear_pos_embed_lookup(
-            torch.tensor([[1, 16, 64]], dtype=torch.long), 32, use_ij_pos_encoding=True
+        # 2. _MuseGlimmerVisionModel._embed_patches honors use_ij_pos_encoding & zero-padding on non-square grids
+        assert not hasattr(sglang_model, "_muse_glimmer_bilinear_pos_embed_lookup")
+        pos_table = torch.nn.Embedding(32 * 32, 4)
+        with torch.no_grad():
+            pos_table.weight.copy_(torch.arange(32 * 32, dtype=torch.float32)[:, None].expand(-1, 4))
+        fake_patch_embedder = SimpleNamespace(
+            num_grid_per_side=32,
+            patch_embedding=lambda px: (torch.zeros((px.shape[0], 4), dtype=torch.float32), None),
+            position_embedding_table=pos_table,
         )
-        assert torch.isclose(w_os[:, 0].sum(), torch.tensor(0.75))
+        vm_ij = sglang_model._MuseGlimmerVisionModel(SimpleNamespace(use_ij_pos_encoding=True))
+        vm_ij.patch_embedder = fake_patch_embedder
+        vm_xy = sglang_model._MuseGlimmerVisionModel(SimpleNamespace(use_ij_pos_encoding=False))
+        vm_xy.patch_embedder = fake_patch_embedder
+        out_ij = vm_ij._embed_patches(torch.zeros((32, 8)), torch.tensor([[1, 4, 8]]))
+        out_xy = vm_xy._embed_patches(torch.zeros((32, 8)), torch.tensor([[1, 4, 8]]))
+        # Hand-calculated first patch on side=32 (h_grid[0]=3.5, w_grid[0]=1.5):
+        # ij corners: {97, 98, 129, 130} avg = 113.5; xy corners: {35, 36, 67, 68} avg = 51.5.
+        assert torch.allclose(out_ij[0], torch.full((4,), 113.5))
+        assert torch.allclose(out_xy[0], torch.full((4,), 51.5))
+
+        # Oversize 16x64 grid on all-ones table verifies zero-padding (0.75, not 1.0)
+        ones_table = torch.nn.Embedding(32 * 32, 4)
+        with torch.no_grad():
+            ones_table.weight.fill_(1.0)
+        vm_ij.patch_embedder = SimpleNamespace(
+            num_grid_per_side=32,
+            patch_embedding=lambda px: (torch.zeros((px.shape[0], 4), dtype=torch.float32), None),
+            position_embedding_table=ones_table,
+        )
+        out_os = vm_ij._embed_patches(torch.zeros((16 * 64, 8)), torch.tensor([[1, 16, 64]]))
+        assert torch.allclose(out_os[0], torch.full((4,), 0.75))
 
         # 3. _MuseGlimmerVisionAdapter guards non-CPU unaligned TP while allowing CPU unaligned TP
         unaligned_cfg = SimpleNamespace(projector_hidden_size=4095)
@@ -1529,6 +1551,61 @@ def test_muse_glimmer_external_sglang_package_overrides_and_adapter(monkeypatch,
         # Offset by +240 frames (+10.0s): group 0 starts at 10.0s, group 1 starts at 11.0s
         assert "Time: 10.0s" in ext_full_repl[0] and "Time: 11.0s" in ext_full_repl[0]
 
+        # Invalid external fps (-1, NaN) falls back consistently to loaded_meta (24.0), and numeric string "24" works
+        neg_fps_proc, neg_fps_repl = proc._process_videos("/tmp/default_sampled.mp4", video_metadata={"fps": -1})
+        assert neg_fps_proc["video_grid_thw"].tolist() == [[10, 2, 2]]
+        assert "Time: 1.0s" in neg_fps_repl[0]
+        nan_fps_proc, _ = proc._process_videos("/tmp/default_sampled.mp4", video_metadata={"fps": float("nan")})
+        assert nan_fps_proc["video_grid_thw"].tolist() == [[10, 2, 2]]
+        str_fps_proc, str_fps_repl = proc._process_videos("/tmp/default_sampled.mp4", video_metadata={"fps": "24"})
+        assert str_fps_proc["video_grid_thw"].tolist() == [[10, 2, 2]]
+        assert "Time: 1.0s" in str_fps_repl[0]
+
+        # Mixed image+video path must NOT double-wrap pre-wrapped <|image_start|><|patch|><|image_end|>
+        import asyncio
+
+        from PIL import Image as _PILImage
+
+        fake_tok.bos_token = None
+        fake_tok.encode = lambda s, add_special_tokens=False: [999]
+        mm_mixed = sglang_proc.MuseGlimmerMultimodalProcessor(
+            hf_config=SimpleNamespace(vision_config=SimpleNamespace(merge_size=2, video_compression_ratio=4)),
+            server_args=SimpleNamespace(),
+            _processor=proc,
+        )
+        mm_mixed.image_token_id = 200080
+        mm_mixed.image_start_token_id = 200084
+        mm_mixed.image_end_token_id = 200085
+        mm_mixed.video_token_id = 200091
+        mm_mixed.vid_start_token_id = 200082
+        mm_mixed.vid_end_token_id = 200083
+        mm_mixed.vid_frame_separator_token_id = 200086
+
+        async def _fake_load_mm_data(**_kw):
+            return SimpleNamespace(
+                input_ids=[1, 200084, 200080, 200085, 2, 200091, 3],
+                input_text="",
+                images=[_PILImage.new("RGB", (28, 28))],
+                videos=[np.zeros((4, 28, 28, 3), dtype=np.uint8)],
+            )
+
+        mm_mixed.load_mm_data = _fake_load_mm_data
+        mm_mixed.mm_processor_executor = None
+        proc.image_processor = lambda images, return_tensors=None: {
+            "pixel_values": torch.zeros((4, 12)),
+            "image_grid_thw": torch.tensor([[1, 2, 2]], dtype=torch.long),
+        }
+        mixed_res = asyncio.run(
+            mm_mixed.process_mm_data_async(
+                image_data=["img"],
+                input_text="",
+                request_obj=SimpleNamespace(video_data=["vid"], audio_data=None),
+            )
+        )
+        # Exactly one pair of image_start/image_end around the expanded image token (no duplicate wrapper)
+        assert mixed_res.input_ids.count(200084) == 1
+        assert mixed_res.input_ids.count(200085) == 1
+
         # Explicit do_sample_frames=False skips sampling callback on path input
         processed, replacements = proc._process_videos("/tmp/fake.mp4", do_sample_frames=False)
         assert load_video_calls[-1] == {"path": "/tmp/fake.mp4", "has_sampler": False}
@@ -1600,3 +1677,221 @@ def test_muse_glimmer_external_sglang_package_overrides_and_adapter(monkeypatch,
             else:
                 os.environ[key] = old_val
         sys.path[:] = saved_sys_path
+
+
+def test_conditional_branch_sync_supports_muse_glimmer_mixed_batches():
+    """Muse-Glimmer text-only microbatches trigger dummy vision sync under overlap_grad_reduce until fully frozen."""
+    from types import SimpleNamespace
+
+    from relax.backends.megatron.conditional_branch_sync import (
+        disable_frozen_conditional_branch_sync,
+        install_conditional_branch_sync,
+    )
+
+    class MuseGlimmerModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.pre_process = True
+            self.pg_collection = SimpleNamespace(dp=None)
+            self.model_config = SimpleNamespace(
+                freeze_vision_model=True,
+                vision=SimpleNamespace(merge_size=2),
+            )
+            self.vision_tower = torch.nn.Module()
+            self.vision_tower.patch_embedder = torch.nn.Module()
+            self.vision_tower.patch_embedder.patch_embedding = torch.nn.Linear(12, 8, bias=False)
+            self.vision_adapter = torch.nn.Linear(8, 8, bias=False)
+            self.vision_projection = torch.nn.Linear(8, 4, bias=False)
+            self.decoder = torch.nn.Linear(4, 4, bias=False)
+            self.vision_calls = 0
+
+        def _vision_features(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
+            self.vision_calls += 1
+            if self.model_config.freeze_vision_model:
+                with torch.no_grad():
+                    feat = self.vision_tower.patch_embedder.patch_embedding(pixel_values)
+            else:
+                feat = self.vision_tower.patch_embedder.patch_embedding(pixel_values)
+            return self.vision_projection(self.vision_adapter(feat))
+
+        def forward(
+            self,
+            input_ids=None,
+            position_ids=None,
+            attention_mask=None,
+            inputs_embeds=None,
+            pixel_values=None,
+            image_grid_thw=None,
+            pixel_values_videos=None,
+            video_grid_thw=None,
+            **_kwargs,
+        ):
+            if pixel_values is not None:
+                self._vision_features(pixel_values, image_grid_thw)
+            return self.decoder(inputs_embeds)
+
+    model = MuseGlimmerModel()
+    for p in model.vision_tower.parameters():
+        p.requires_grad = False
+    args = SimpleNamespace(
+        use_megatron_fsdp=False,
+        data_parallel_sharding_strategy="no_shard",
+        overlap_param_gather=False,
+        overlap_grad_reduce=True,
+    )
+    install_conditional_branch_sync(args, model)
+    assert model._relax_conditional_branch_sync_specs == ("muse_glimmer_vision",)
+
+    # ViT is frozen, but adapter/projection are trainable -> must stay active!
+    disable_frozen_conditional_branch_sync(model)
+    assert model._relax_conditional_branch_sync_active is True
+
+    # Text-only microbatch must run dummy vision so adapter/projection receive zero-valued gradients
+    out = model(inputs_embeds=torch.randn(2, 4, requires_grad=True))
+    assert model.vision_calls == 1
+    out.sum().backward()
+    assert model.vision_adapter.weight.grad is not None
+    assert model.vision_projection.weight.grad is not None
+    assert torch.all(model.vision_adapter.weight.grad == 0)
+    assert torch.all(model.vision_projection.weight.grad == 0)
+
+    # Once adapter and projection are also frozen, conditional sync disables cleanly
+    for p in list(model.vision_adapter.parameters()) + list(model.vision_projection.parameters()):
+        p.requires_grad = False
+    disable_frozen_conditional_branch_sync(model)
+    assert model._relax_conditional_branch_sync_active is False
+
+
+def test_muse_glimmer_chat_template_multiturn_learn_false():
+    """Multi-turn Muse SFT with learn=False on an earlier assistant turn must not fall back to ChatML headers."""
+    from relax.engine.sft.dataset.chat_template import render_with_loss_mask
+    from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
+
+    muse_template = (
+        "{% for msg in messages %}"
+        "{% if msg['role'] == 'user' %}<|start|>user<|message|>{{ msg['content'] }}<|eot|>"
+        "{% elif msg['role'] == 'assistant' %}<|start|>assistant to=user<|message|>{% generation %}{{ msg['content'] }}<|eot|>{% endgeneration %}"
+        "{% endif %}{% endfor %}"
+    )
+
+    class _CharFastTokenizer:
+        chat_template = muse_template
+
+        def _render(self, messages):
+            parts = []
+            gen_spans = []
+            pos = 0
+            for m in messages:
+                if m["role"] == "user":
+                    seg = f"<|start|>user<|message|>{m['content']}<|eot|>"
+                    parts.append(seg)
+                    pos += len(seg)
+                elif m["role"] == "assistant":
+                    prefix = "<|start|>assistant to=user<|message|>"
+                    body = f"{m['content']}<|eot|>"
+                    parts.append(prefix)
+                    pos += len(prefix)
+                    gen_spans.append((pos, pos + len(body)))
+                    parts.append(body)
+                    pos += len(body)
+            return "".join(parts), gen_spans
+
+        def __call__(self, text, return_offsets_mapping=False, **_kwargs):
+            ids = [ord(ch) for ch in text]
+            out = {"input_ids": ids}
+            if return_offsets_mapping:
+                out["offset_mapping"] = [(i, i + 1) for i in range(len(text))]
+            return out
+
+        def apply_chat_template(
+            self,
+            messages,
+            tokenize=True,
+            return_dict=False,
+            return_assistant_tokens_mask=False,
+            return_tensors=None,
+            **_kwargs,
+        ):
+            text, gen_spans = self._render(messages)
+            if not tokenize:
+                return text
+            ids = [ord(ch) for ch in text]
+            mask = [0] * len(ids)
+            for s, e in gen_spans:
+                for i in range(s, e):
+                    mask[i] = 1
+            if return_dict:
+                res = {"input_ids": torch.tensor([ids]) if return_tensors == "pt" else ids}
+                if return_assistant_tokens_mask:
+                    res["assistant_masks"] = torch.tensor([mask]) if return_tensors == "pt" else mask
+                return res
+            return ids
+
+    sample = CanonicalSample(
+        messages=[
+            CanonicalMessage(role="user", content="Q1", learn=False),
+            CanonicalMessage(role="assistant", content="A1", learn=False),
+            CanonicalMessage(role="user", content="Q2", learn=False),
+            CanonicalMessage(role="assistant", content="A2", learn=True),
+        ],
+        metadata={"source_dataset": "test", "row_index": 0},
+    )
+    tok = _CharFastTokenizer()
+    input_ids, loss_mask = render_with_loss_mask(sample, tokenizer=tok, last_turn_only=False)
+    decoded = "".join(chr(i) for i in input_ids.tolist())
+    learned = "".join(chr(i) for i, m in zip(input_ids.tolist(), loss_mask.tolist(), strict=True) if m == 1)
+    assert "A1" in decoded and "A2" in decoded
+    assert "A1" not in learned
+    assert learned == "A2<|eot|>"
+
+
+def test_muse_glimmer_training_scripts_guard_cluster_and_forward_args():
+    """Verify RL script does not source local.sh, forwards $@, and SFT script forwards NIC env even when SELECTIVE_LOGITS=0."""
+    import json
+    import os
+    import subprocess
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[3]
+    rl_script = repo / "scripts/training/multimodal/run-muse-glimmer-1.5-30B-8xgpu-openr1mm-colocate.sh"
+    sft_script = repo / "scripts/training/sft/run-muse-glimmer-1.5-30B-sft-8xgpu.sh"
+
+    # Both scripts must pass bash syntax check
+    for script in (rl_script, sft_script):
+        res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, check=False)
+        assert res.returncode == 0, res.stderr
+
+    rl_text = rl_script.read_text()
+    assert "entrypoint/local.sh" not in rl_text
+    assert '"${MISC_ARGS[@]}" "$@"' in rl_text
+
+    # RL script must reject RELAX_ENTRYPOINT_MODE=local instead of killing processes
+    env_local = {**os.environ, "RELAX_ENTRYPOINT_MODE": "local"}
+    res_local = subprocess.run(["bash", str(rl_script)], env=env_local, capture_output=True, text=True, check=False)
+    assert res_local.returncode != 0
+    assert "RELAX_ENTRYPOINT_MODE=local" in res_local.stderr
+
+    # SFT script's runtime env block must inject NIC & allocator env vars even with SELECTIVE_LOGITS=0
+    sft_text = sft_script.read_text()
+    start = sft_text.index("export RUNTIME_ENV_JSON=")
+    end = sft_text.index("\nMISC_ARGS=", start)
+    snippet = sft_text[start:end]
+    probe_env = {
+        **os.environ,
+        "SELECTIVE_LOGITS": "0",
+        "RUNTIME_ENV_JSON": json.dumps({"env_vars": {}}),
+        "GLOO_SOCKET_IFNAME": "eth0",
+        "NCCL_SOCKET_IFNAME": "eth0",
+    }
+    probe = subprocess.run(
+        ["bash", "-c", f'{snippet}\necho "$RUNTIME_ENV_JSON"'],
+        env=probe_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    parsed = json.loads(probe.stdout.strip())
+    assert parsed["env_vars"]["GLOO_SOCKET_IFNAME"] == "eth0"
+    assert parsed["env_vars"]["NCCL_SOCKET_IFNAME"] == "eth0"
+    assert parsed["env_vars"]["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+    assert "RELAX_SFT_SELECTIVE_LOGITS" not in parsed["env_vars"]

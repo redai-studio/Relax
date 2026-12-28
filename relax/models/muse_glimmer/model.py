@@ -33,10 +33,7 @@ from megatron.bridge.models.muse_glimmer.modeling_muse_glimmer import (
     _vision_window_index,
     get_muse_glimmer_hybrid_stack_spec,
 )
-from megatron.bridge.utils.common_utils import (
-    hook_hf_module_setattr_for_tp_grad_sync,
-    slice_batch_for_context_parallel,
-)
+from megatron.bridge.utils.common_utils import slice_batch_for_context_parallel
 from megatron.core.tensor_parallel.mappings import scatter_to_sequence_parallel_region
 from torch import Tensor
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
@@ -240,13 +237,62 @@ def _adapt_vision_encoder_layers(layers: torch.nn.ModuleList, config: MuseGlimme
                 f"Unsupported upstream Muse vision encoder layer at index {idx}: {type(layer).__name__} "
                 f"(expected {_BaseMuseGlimmerVisionEncoderLayer.__name__})."
             )
-        missing = [attr for attr in ("norm1", "norm2", "mlp") if not hasattr(layer, attr)]
+        missing = [attr for attr in ("norm1", "norm2", "mlp", "attn") if not hasattr(layer, attr)]
         if missing:
             raise TypeError(
                 f"Upstream Muse vision encoder layer at index {idx} is missing expected attribute(s): {missing}."
             )
+        if not isinstance(layer.attn, _BaseMuseGlimmerVisionAttention):
+            raise TypeError(
+                f"Unsupported upstream Muse vision attention at index {idx}: {type(layer.attn).__name__} "
+                f"(expected {_BaseMuseGlimmerVisionAttention.__name__})."
+            )
+        missing_attn = [
+            attr for attr in ("qkv", "proj", "num_heads", "head_dim", "scaling") if not hasattr(layer.attn, attr)
+        ]
+        if missing_attn:
+            raise TypeError(
+                f"Upstream Muse vision attention at index {idx} is missing expected attribute(s): {missing_attn}."
+            )
         layer.__class__ = MuseGlimmerVisionEncoderLayer
-        layer.attn = MuseGlimmerVisionAttention(config)
+        layer.attn.__class__ = MuseGlimmerVisionAttention
+
+
+def _adapt_vision_tower(
+    vision_tower: _BaseMuseGlimmerVisionModel,
+    config: MuseGlimmerVisionConfig,
+    *,
+    recompute_layers: bool,
+) -> MuseGlimmerVisionModel:
+    """Adapt an existing upstream vision tower in-place without rebuilding weights."""
+    if not isinstance(vision_tower, _BaseMuseGlimmerVisionModel):
+        raise TypeError(
+            f"Unsupported upstream Muse vision tower: {type(vision_tower).__name__} "
+            f"(expected {_BaseMuseGlimmerVisionModel.__name__})."
+        )
+    if not isinstance(vision_tower.patch_embedder, _BaseMuseGlimmerVisionPatchEmbedder):
+        raise TypeError(f"Unsupported upstream Muse patch embedder: {type(vision_tower.patch_embedder).__name__}.")
+    if not isinstance(vision_tower.rotary_emb, _BaseMuseGlimmerVisionRotaryEmbedding):
+        raise TypeError(f"Unsupported upstream Muse rotary embedding: {type(vision_tower.rotary_emb).__name__}.")
+
+    vision_tower.__class__ = MuseGlimmerVisionModel
+    vision_tower.recompute_layers = recompute_layers
+
+    vision_tower.patch_embedder.__class__ = MuseGlimmerVisionPatchEmbedder
+    vision_tower.patch_embedder.use_ij_pos_encoding = bool(getattr(config, "use_ij_pos_encoding", False))
+
+    vision_tower.rotary_emb.__class__ = MuseGlimmerVisionRotaryEmbedding
+    vision_tower.rotary_emb._rotary_base = float(config.rotary_base)
+    vision_tower.rotary_emb._spatial_dim = (config.hidden_size // config.num_attention_heads) // 2
+    if vision_tower.rotary_emb.inv_freq.is_meta:
+        vision_tower.rotary_emb.inv_freq = vision_tower.rotary_emb.inv_freq.float()
+    else:
+        vision_tower.rotary_emb.inv_freq = vision_tower.rotary_emb._recompute_inv_freq(
+            vision_tower.rotary_emb.inv_freq.device
+        )
+
+    _adapt_vision_encoder_layers(vision_tower.layers, config)
+    return vision_tower
 
 
 class MuseGlimmerVisionModel(_BaseMuseGlimmerVisionModel):
@@ -260,9 +306,7 @@ class MuseGlimmerVisionModel(_BaseMuseGlimmerVisionModel):
         recompute_layers: bool = False,
     ) -> None:
         super().__init__(config, transformer_config, recompute_layers=recompute_layers)
-        self.patch_embedder = MuseGlimmerVisionPatchEmbedder(config)
-        self.rotary_emb = MuseGlimmerVisionRotaryEmbedding(config)
-        _adapt_vision_encoder_layers(self.layers, config)
+        _adapt_vision_tower(self, config, recompute_layers=recompute_layers)
 
     def _forward_chunk(
         self,
@@ -346,21 +390,12 @@ class MuseGlimmerModel(_BaseMuseGlimmerModel):
         )
         # Expose vision_config on self.config so save_hf_model recognizes the built-in vision tower.
         self.config.vision_config = config.vision
-        if pre_process:
-            self.vision_tower = MuseGlimmerVisionModel(
+        if pre_process and getattr(self, "vision_tower", None) is not None:
+            # Reuse the vision tower already built, dtype-cast, hooked, and frozen by super().__init__.
+            _adapt_vision_tower(
+                self.vision_tower,
                 config.vision,
-                config.transformer,
                 recompute_layers=config.recompute_vision_layers,
-            )
-            self.vision_tower.to(dtype=config.transformer.params_dtype)
-            # Keep RoPE inv_freq in FP32 after BF16 cast.
-            if self.vision_tower.rotary_emb.inv_freq.dtype != torch.float32:
-                self.vision_tower.rotary_emb.inv_freq = self.vision_tower.rotary_emb.inv_freq.float()
-            hook_hf_module_setattr_for_tp_grad_sync(self.vision_tower)
-            self.freeze(
-                freeze_language_model=config.freeze_language_model,
-                freeze_vision_model=config.freeze_vision_model,
-                freeze_vision_projection=config.freeze_vision_projection,
             )
 
     def _vision_features(

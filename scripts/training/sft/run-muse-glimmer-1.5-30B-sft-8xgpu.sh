@@ -238,14 +238,15 @@ WANDB_ARGS=(
     --tb-experiment-name "${EXP_NAME}-relax-${now}"
 )
 
-# Inject RELAX_SFT_SELECTIVE_LOGITS into Ray runtime_env_json so workers skip LM head on loss_mask=0 tokens.
+# Always forward allocator & multi-node NIC env vars to Ray workers; gate only RELAX_SFT_SELECTIVE_LOGITS.
 set +x
-if [[ "${SELECTIVE_LOGITS}" == 1 ]]; then
-    export RUNTIME_ENV_JSON="$(python3 - <<'PY'
+export SELECTIVE_LOGITS
+export RUNTIME_ENV_JSON="$(python3 - <<'PY'
 import json, os
 runtime = json.loads(os.environ["RUNTIME_ENV_JSON"])
 env_vars = runtime.setdefault("env_vars", {})
-env_vars["RELAX_SFT_SELECTIVE_LOGITS"] = "1"
+if os.environ.get("SELECTIVE_LOGITS") == "1":
+    env_vars["RELAX_SFT_SELECTIVE_LOGITS"] = "1"
 env_vars.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 for k in ("GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME", "NCCL_IB_HCA", "NCCL_IB_GID_INDEX", "NCCL_IB_TC"):
     if os.environ.get(k):
@@ -253,7 +254,6 @@ for k in ("GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME", "NCCL_IB_HCA", "NCCL_IB_GI
 print(json.dumps(runtime))
 PY
 )"
-fi
 
 MISC_ARGS=(
     --seed "${SEED:-42}"

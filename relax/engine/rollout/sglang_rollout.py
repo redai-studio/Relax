@@ -810,6 +810,7 @@ async def _generate(
                 "Consider configuring stop_token_ids for these media tokens."
             )
             replay_producer.discard_response(meta_info, evaluation=evaluation)
+            sample.metadata["_media_token_abort_labels"] = labels
             sample.status = Sample.Status.ABORTED
             return sample
 
@@ -1401,6 +1402,12 @@ async def _generate_rollout_async(
             return total_transfer_samples >= target_data_size
         return len(data) >= target_data_size and total_transfer_samples >= num_old_samples
 
+    consecutive_media_aborts = 0
+    max_consecutive_media_aborts = max(
+        1,
+        int(getattr(args, "rollout_max_media_token_aborts", 0) or max(4, min(16, args.rollout_batch_size * 2))),
+    )
+
     # Outer loop stops once we've COMMITTED target_data_size groups; inner loop tops up
     # submissions whenever in-flight admitted groups drop below the commit target, each
     # round admitting a full over_sampling_batch_size so the surplus absorbs aborts.
@@ -1461,6 +1468,12 @@ async def _generate_rollout_async(
                 else (total_transfer_samples < num_old_samples or len(data) < target_data_size)
             )
             if group_aborted:
+                media_abort_labels = [
+                    sample.metadata.pop("_media_token_abort_labels", None)
+                    for sample in group
+                    if sample.status == Sample.Status.ABORTED
+                ]
+                media_abort_labels = [lbl for lbl in media_abort_labels if lbl]
                 for sample in group:
                     if sample.status == Sample.Status.ABORTED:
                         sample.abort_count += 1
@@ -1471,7 +1484,17 @@ async def _generate_rollout_async(
                 else:
                     await replay_data_manager.discard_async(group)
                 state.remaining_batch_size -= 1
+                if media_abort_labels:
+                    consecutive_media_aborts += 1
+                    if consecutive_media_aborts >= max_consecutive_media_aborts:
+                        unique_labels = ", ".join(dict.fromkeys(media_abort_labels))
+                        raise RuntimeError(
+                            f"Rollout step {rollout_id} aborted {consecutive_media_aborts} consecutive groups due to "
+                            f"sampled media placeholder token(s) [{unique_labels}]. "
+                            "Configure stop_token_ids for these media tokens or verify the model/chat template."
+                        )
             elif should_commit:
+                consecutive_media_aborts = 0
                 batch_to_transfer.append(group)
                 total_transfer_samples += 1
             else:

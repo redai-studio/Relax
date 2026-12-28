@@ -68,6 +68,17 @@ def _meta_get(metadata, key: str, default=None):
     return getattr(metadata, key, default)
 
 
+def _positive_fps(value) -> float | None:
+    """Return a finite positive float FPS, or ``None`` if absent/invalid."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        fps = float(value)
+    except (TypeError, ValueError):
+        return None
+    return fps if math.isfinite(fps) and fps > 0 else None
+
+
 def _flatten_video_metadata(video_metadata, expected_count: int) -> list:
     """Flatten nested video_metadata lists to match ``make_batched_videos`` output."""
     if video_metadata is None:
@@ -146,7 +157,7 @@ class MuseGlimmerVideoProcessor:
         sampling_fps = float(fps if fps is not None else self.fps)
         max_frames = int(num_frames if num_frames is not None else self.num_frames)
         pt = self.temporal_patch_size
-        src_fps = float(avg_fps) if avg_fps and avg_fps > 0 else 24.0
+        src_fps = _positive_fps(avg_fps) or 24.0
         n = int(total_frames * sampling_fps / src_fps)
         n = min(max(pt, n), max_frames, total_frames)
         n = max(pt, (n // pt) * pt)
@@ -188,7 +199,9 @@ class MuseGlimmerVideoProcessor:
                 def _sample_indices_fn(metadata, **_kwargs):
                     nonlocal sampled_path_indices
                     total = int(_meta_get(metadata, "total_num_frames") or 0)
-                    avg_fps = _meta_get(video_metadata, "fps") or _meta_get(metadata, "fps")
+                    avg_fps = _positive_fps(_meta_get(video_metadata, "fps")) or _positive_fps(
+                        _meta_get(metadata, "fps")
+                    )
                     indices, _ = self.sample_frame_indices(
                         total_frames=total,
                         avg_fps=avg_fps,
@@ -257,10 +270,10 @@ class MuseGlimmerVideoProcessor:
             if not pil_frames:
                 raise ValueError("Video must contain at least one frame.")
 
-            meta_fps = _meta_get(video_metadata, "fps")
-            if not (meta_fps and float(meta_fps) > 0):
-                meta_fps = _meta_get(loaded_meta, "fps")
-            src_fps = float(meta_fps) if meta_fps and float(meta_fps) > 0 else 24.0
+            meta_fps = _positive_fps(_meta_get(video_metadata, "fps"))
+            if meta_fps is None:
+                meta_fps = _positive_fps(_meta_get(loaded_meta, "fps"))
+            src_fps = meta_fps or 24.0
             raw_indices = _meta_get(video_metadata, "frames_indices")
             loaded_indices = (
                 sampled_path_indices if sampled_path_indices is not None else _meta_get(loaded_meta, "frames_indices")
@@ -605,14 +618,16 @@ class MuseGlimmerMultimodalProcessor(_UpstreamMuseGlimmerMultimodalProcessor):
         mm_items: list[MultimodalDataItem] = []
         img_idx = 0
         vid_idx = 0
-        for tok in prompt_ids:
+        for pos, tok in enumerate(prompt_ids):
             if tok == self.image_token_id and img_idx < len(image_items):
                 n_toks = image_token_counts[img_idx]
-                if self.image_start_token_id is not None:
+                prev_tok = prompt_ids[pos - 1] if pos > 0 else None
+                next_tok = prompt_ids[pos + 1] if pos + 1 < len(prompt_ids) else None
+                if self.image_start_token_id is not None and prev_tok != self.image_start_token_id:
                     input_ids.append(self.image_start_token_id)
                 start = len(input_ids)
                 input_ids.extend([self.image_token_id] * n_toks)
-                if self.image_end_token_id is not None:
+                if self.image_end_token_id is not None and next_tok != self.image_end_token_id:
                     input_ids.append(self.image_end_token_id)
                 item = image_items[img_idx]
                 item.offsets = [(start, start + n_toks - 1)]

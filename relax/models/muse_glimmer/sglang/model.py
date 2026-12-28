@@ -46,9 +46,6 @@ if TYPE_CHECKING:
     from torch import nn
 
 
-_muse_glimmer_bilinear_pos_embed_lookup = bilinear_indices_and_weights
-
-
 def _invert_permutation(perm: torch.Tensor) -> torch.Tensor:
     inv = torch.empty_like(perm)
     inv[perm] = torch.arange(perm.numel(), device=perm.device, dtype=perm.dtype)

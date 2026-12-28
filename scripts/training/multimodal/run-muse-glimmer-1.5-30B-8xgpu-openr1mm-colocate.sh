@@ -19,9 +19,20 @@ now=$(date "+%Y-%m-%d-%H:%M:%S")
 echo "Start time: $now"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
-if [ -z "${RELAX_ENTRYPOINT_MODE:-}" ]; then
-    source "${SCRIPT_DIR}/../../entrypoint/local.sh"
+RELAX_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." &>/dev/null && pwd)"
+if [[ "${RELAX_ENTRYPOINT_MODE:-}" == local ]]; then
+    echo "ERROR: This script assumes an externally managed Ray cluster and cannot run under RELAX_ENTRYPOINT_MODE=local (which kills running Ray/Python processes)." >&2
+    exit 1
 fi
+if [ -z "${RELAX_ENTRYPOINT_MODE:-}" ]; then
+    if ! timeout 5 ray status ${RAY_ADDRESS:+--address="${RAY_ADDRESS}"} >/dev/null 2>&1; then
+        echo "ERROR: No running Ray cluster detected. Start or connect to an externally managed Ray cluster (optionally set RAY_ADDRESS) or launch via scripts/entrypoint/ray-job.sh." >&2
+        exit 1
+    fi
+    export RELAX_SKIP_CLUSTER_CLEANUP="${RELAX_SKIP_CLUSTER_CLEANUP:-1}"
+    exec bash "${RELAX_ROOT}/scripts/entrypoint/ray-job.sh" "${SCRIPT_DIR}/$(basename -- "${BASH_SOURCE[0]}")" "$@"
+fi
+MODEL_CONFIG_DIR="${MODEL_CONFIG_DIR:-${RELAX_ROOT}/scripts/models}"
 source "${MODEL_CONFIG_DIR}/muse-glimmer-1.5-30B.sh"
 
 PROJECT_NAME="${PROJECT_NAME:=Relax/dev/colocate_openr1mm}"
@@ -143,7 +154,7 @@ MISC_ARGS=(
 )
 
 mkdir -p log
-ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://127.0.0.1:8265" \
+ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_API_SERVER_ADDRESS:-http://127.0.0.1:8265}" \
      --runtime-env-json="${RUNTIME_ENV_JSON}" \
      -- python3 -m relax.entrypoints.train \
      --resource "{\"actor\": [1, 8], \"rollout\": [1, 8]}" \
@@ -161,4 +172,4 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://127.0.0.1:8265" \
      "${WANDB_ARGS[@]}" \
      "${PERF_ARGS[@]}" \
      "${SGLANG_ARGS[@]}" \
-     "${MISC_ARGS[@]}" 2>&1 | tee "log/muse-glimmer-1.5-30b-GRPO-gpu8-colocate-${now}.log"
+     "${MISC_ARGS[@]}" "$@" 2>&1 | tee "log/muse-glimmer-1.5-30b-GRPO-gpu8-colocate-${now}.log"

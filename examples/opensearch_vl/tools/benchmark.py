@@ -74,6 +74,38 @@ _MUSE_TO_TOOL_CALL_BLOCK_RE = re.compile(
 )
 _MUSE_CHANNEL_TAG_RE = re.compile(_MUSE_CHANNEL_HEADER_PREFIX)
 _MUSE_CONTROL_TOKEN_RE = re.compile(r"(?:<\|eom\|>|<\|eot\|>|<\|end\|>)")
+_MUSE_RAW_CHANNEL_SPLIT_RE = re.compile(r"(?:^|<\|start\|>assistant)\s*to=([a-z_]+)<\|message\|>")
+
+
+def _split_muse_raw_channels(raw_text: str) -> tuple[str | None, str]:
+    """Split raw Muse channel output into ``(self_reasoning, visible_text)``.
+
+    Keeps ``to=self`` out of final answer text (converted to reasoning), preserves
+    ``to=tool_call`` blocks for ATEM/tool extraction, and exposes only ``to=user``
+    as answer text. Returns ``(None, raw_text)`` if no raw channel markers exist.
+    """
+    matches = list(_MUSE_RAW_CHANNEL_SPLIT_RE.finditer(raw_text))
+    if not matches:
+        return None, raw_text
+
+    reasoning_parts: list[str] = []
+    visible_parts: list[str] = []
+    for idx, match in enumerate(matches):
+        channel = match.group(1)
+        body_start = match.end()
+        body_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw_text)
+        body = _MUSE_CONTROL_TOKEN_RE.sub("", raw_text[body_start:body_end]).strip()
+        if not body:
+            continue
+        if channel == "self":
+            reasoning_parts.append(body)
+        elif channel == "tool_call":
+            visible_parts.append(f"to=tool_call<|message|>{body}")
+        elif channel == "user":
+            visible_parts.append(body)
+    reasoning = "\n".join(reasoning_parts) if reasoning_parts else None
+    visible = "\n".join(visible_parts)
+    return reasoning, visible
 
 
 def _format_atem_tool_calls(tool_calls) -> str:
@@ -300,16 +332,20 @@ class HTTPRunner:
                 "Local and server prompt token counts differ; verify the shared template and image processing"
             )
         choice = response.choices[0]
-        text = choice.message.content or ""
+        raw_content = choice.message.content or ""
         raw_tool_calls = getattr(choice.message, "tool_calls", None) or []
-        if raw_tool_calls:
-            formatted_calls = _format_atem_tool_calls(raw_tool_calls)
-            if formatted_calls:
-                text = f"{text}\n{formatted_calls}" if text else formatted_calls
         reasoning = getattr(choice.message, "reasoning_content", None)
-        if reasoning:
-            text = "<think>" + reasoning + "</think>" + text
-        self.last_response = text
+        if is_muse:
+            channel_reasoning, text = _split_muse_raw_channels(raw_content)
+            if not reasoning and channel_reasoning:
+                reasoning = channel_reasoning
+        else:
+            text = raw_content
+
+        def _assemble_text(body: str) -> str:
+            return f"<think>{reasoning}</think>{body}" if reasoning else body
+
+        self.last_response = _assemble_text(text)
         self.requests.append(
             {
                 "input_tokens": tokens,
@@ -326,6 +362,16 @@ class HTTPRunner:
         ):
             self.error = "server_finish_error"
             raise ValueError(f"Model server ended the response with finish_reason={choice.finish_reason!r}")
+        if raw_tool_calls:
+            try:
+                formatted_calls = _format_atem_tool_calls(raw_tool_calls)
+            except (json.JSONDecodeError, ValueError, TypeError) as exc:
+                self.error = "invalid_tool_call"
+                raise ValueError(f"Malformed structured tool_calls payload: {exc}") from exc
+            if formatted_calls:
+                text = f"{text}\n{formatted_calls}" if text else formatted_calls
+        text = _assemble_text(text)
+        self.last_response = text
         return {
             "candidates": [{"content": {"role": "model", "parts": [{"text": text}]}, "finishReason": "STOP"}],
             "modelVersion": response.model,
