@@ -1432,6 +1432,9 @@ async def _generate_rollout_async(
         done, _ = await _await_with_transfers(
             asyncio.wait(all_pendings, return_when=asyncio.FIRST_COMPLETED), transfer_tasks
         )
+        batch_media_abort_labels: list[str] = []
+        batch_had_non_media = False
+        batch_media_aborts = 0
         for task in done:
             group: list[Sample] = task.result()
             state.pendings.discard(task)
@@ -1452,6 +1455,7 @@ async def _generate_rollout_async(
             # plain synchronous mode replaces them within the current step.
             group_aborted = any(sample.status == Sample.Status.ABORTED for sample in group)
             if not group_aborted:
+                batch_had_non_media = True
                 dynamic_filter_output = call_dynamic_filter(dynamic_filter, args, group)
                 if not dynamic_filter_output.keep:
                     await replay_data_manager.discard_async(group)
@@ -1485,16 +1489,11 @@ async def _generate_rollout_async(
                     await replay_data_manager.discard_async(group)
                 state.remaining_batch_size -= 1
                 if media_abort_labels:
-                    consecutive_media_aborts += 1
-                    if consecutive_media_aborts >= max_consecutive_media_aborts:
-                        unique_labels = ", ".join(dict.fromkeys(media_abort_labels))
-                        raise RuntimeError(
-                            f"Rollout step {rollout_id} aborted {consecutive_media_aborts} consecutive groups due to "
-                            f"sampled media placeholder token(s) [{unique_labels}]. "
-                            "Configure stop_token_ids for these media tokens or verify the model/chat template."
-                        )
+                    batch_media_aborts += 1
+                    batch_media_abort_labels.extend(media_abort_labels)
+                else:
+                    batch_had_non_media = True
             elif should_commit:
-                consecutive_media_aborts = 0
                 batch_to_transfer.append(group)
                 total_transfer_samples += 1
             else:
@@ -1508,6 +1507,23 @@ async def _generate_rollout_async(
             if append_to_data:
                 data.append(group)
                 pbar.update(args.n_samples_per_prompt)
+
+        if batch_had_non_media:
+            consecutive_media_aborts = 0
+        elif batch_media_aborts > 0:
+            consecutive_media_aborts += batch_media_aborts
+            if not target_reached() and consecutive_media_aborts >= max_consecutive_media_aborts:
+                for buffered in (*aborted_samples, *oversample_surplus, *batch_to_transfer):
+                    await replay_data_manager.discard_async(buffered)
+                aborted_samples.clear()
+                oversample_surplus.clear()
+                batch_to_transfer.clear()
+                unique_labels = ", ".join(dict.fromkeys(batch_media_abort_labels))
+                raise RuntimeError(
+                    f"Rollout step {rollout_id} aborted {consecutive_media_aborts} consecutive groups due to "
+                    f"sampled media placeholder token(s) [{unique_labels}]. "
+                    "Configure stop_token_ids for these media tokens or verify the model/chat template."
+                )
 
         # Only spawn a transfer task when there are samples to transfer.
         transfer_batch_size = (

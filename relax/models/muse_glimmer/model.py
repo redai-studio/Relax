@@ -248,7 +248,9 @@ def _adapt_vision_encoder_layers(layers: torch.nn.ModuleList, config: MuseGlimme
                 f"(expected {_BaseMuseGlimmerVisionAttention.__name__})."
             )
         missing_attn = [
-            attr for attr in ("qkv", "proj", "num_heads", "head_dim", "scaling") if not hasattr(layer.attn, attr)
+            attr
+            for attr in ("q_proj", "k_proj", "v_proj", "proj", "num_heads", "head_dim", "scaling")
+            if not hasattr(layer.attn, attr)
         ]
         if missing_attn:
             raise TypeError(

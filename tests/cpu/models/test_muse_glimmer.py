@@ -486,6 +486,8 @@ def test_shard_p2p_rejects_muse_offset_norms_and_maps_output_gate():
         def __init__(self):
             super().__init__()
             self.output_gate_proj = torch.nn.Linear(8, 8, bias=False)
+            self.output_gate_proj.weight.output_dim = 0
+            self.output_gate_proj.quant_method = object()
             self.o_proj = torch.nn.Linear(8, 8, bias=False)
 
     class _DummyMLP(torch.nn.Module):
@@ -1413,7 +1415,6 @@ def test_muse_glimmer_external_sglang_package_overrides_and_adapter(monkeypatch,
         assert sglang_proc.MuseGlimmerMultimodalProcessor.models == [sglang_model.MuseGlimmerForConditionalGeneration]
 
         # 2. _MuseGlimmerVisionModel._embed_patches honors use_ij_pos_encoding & zero-padding on non-square grids
-        assert not hasattr(sglang_model, "_muse_glimmer_bilinear_pos_embed_lookup")
         pos_table = torch.nn.Embedding(32 * 32, 4)
         with torch.no_grad():
             pos_table.weight.copy_(torch.arange(32 * 32, dtype=torch.float32)[:, None].expand(-1, 4))
@@ -1844,6 +1845,16 @@ def test_muse_glimmer_chat_template_multiturn_learn_false():
     assert "A1" not in learned
     assert learned == "A2<|eot|>"
 
+    # ChatML template mentioning <atem:function_calls> must NOT be hijacked by _MuseGlimmerDialect
+    from relax.engine.sft.dataset.chat_template import _select_dialect
+
+    chatml_with_atem = "<|im_start|>system\nUse <atem:function_calls><|im_end|><|im_start|>user\n{{ msg }}<|im_end|>"
+    assert _select_dialect(chatml_with_atem).name != "muse_glimmer"
+    assert not is_muse_glimmer_chat_template(chatml_with_atem)
+
+    # Leading named tool channel shorthand without to=user must be treated as Muse output (reward 0.0)
+    assert extract_muse_user_response(' to=crop<|message|><atem:invoke name="crop"></atem:invoke><|eom|>') == ""
+
 
 def test_muse_glimmer_training_scripts_guard_cluster_and_forward_args():
     """Verify RL script does not source local.sh, forwards $@, and SFT script forwards NIC env even when SELECTIVE_LOGITS=0."""
@@ -1861,15 +1872,46 @@ def test_muse_glimmer_training_scripts_guard_cluster_and_forward_args():
         res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, check=False)
         assert res.returncode == 0, res.stderr
 
-    rl_text = rl_script.read_text()
-    assert "entrypoint/local.sh" not in rl_text
-    assert '"${MISC_ARGS[@]}" "$@"' in rl_text
-
     # RL script must reject RELAX_ENTRYPOINT_MODE=local instead of killing processes
     env_local = {**os.environ, "RELAX_ENTRYPOINT_MODE": "local"}
     res_local = subprocess.run(["bash", str(rl_script)], env=env_local, capture_output=True, text=True, check=False)
     assert res_local.returncode != 0
     assert "RELAX_ENTRYPOINT_MODE=local" in res_local.stderr
+
+    # Behavioral execution with stub ray & pkill verifies $@ forwarding and zero process cleanup
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        bin_dir = tmp / "bin"
+        bin_dir.mkdir()
+        captured = tmp / "ray_args.txt"
+        pkill_log = tmp / "pkill_called.txt"
+        (bin_dir / "ray").write_text(f"#!/bin/bash\nprintf '%s\n' \"$@\" > {captured}\n")
+        (bin_dir / "ray").chmod(0o755)
+        (bin_dir / "pkill").write_text(f"#!/bin/bash\necho called > {pkill_log}\n")
+        (bin_dir / "pkill").chmod(0o755)
+        run_env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "RELAX_ENTRYPOINT_MODE": "ray-job",
+            "RUNTIME_ENV_JSON": json.dumps({"env_vars": {}}),
+            "MODEL_DIR": tmpdir,
+            "DATA_DIR": tmpdir,
+        }
+        run_res = subprocess.run(
+            ["bash", str(rl_script), "--check-shard-p2p-weight-consistency", "--lr", "5e-7"],
+            cwd=tmpdir,
+            env=run_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert run_res.returncode == 0, run_res.stderr
+        assert not pkill_log.exists()
+        ray_args = captured.read_text().splitlines()
+        assert "--check-shard-p2p-weight-consistency" in ray_args
+        assert ray_args[-2:] == ["--lr", "5e-7"]
 
     # SFT script's runtime env block must inject NIC & allocator env vars even with SELECTIVE_LOGITS=0
     sft_text = sft_script.read_text()

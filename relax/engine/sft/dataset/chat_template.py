@@ -729,7 +729,7 @@ class _MuseGlimmerDialect:
     _EOM = "<|eom|>"
 
     def matches(self, template: str | None) -> bool:
-        return is_muse_glimmer_chat_template(template)
+        return isinstance(template, str) and "<|start|>assistant to=" in template
 
     def _find_role_header(self, text: str, cursor: int, role: str) -> int:
         marker = f"{self._START}{role}"
@@ -1011,7 +1011,7 @@ def _render_per_message_fallback(
         ),
         normalize_qwen38_reasoning=qwen38_template,
         normalize_mimo_reasoning=mimo_template,
-        normalize_muse_glimmer=is_muse_glimmer_chat_template(effective_template),
+        normalize_muse_glimmer=deepseek_dialect.name == "muse_glimmer",
         mask_reasoning=mask_reasoning,
     )
     rendered_text = tokenizer.apply_chat_template(msgs, tools=sample.tools, tokenize=False, **extra_kwargs)

@@ -23,13 +23,15 @@ _MUSE_CHANNEL_PREFIXES = (
     " to=commentary<|message|>",
     "<|start|>assistant to=",
 )
-_MUSE_CHANNEL_HEADER_RE = re.compile(r"(?:^|<\|start\|>assistant) to=([a-z_]+)<\|message\|>")
+_MUSE_CHANNEL_HEADER_RE = re.compile(r"(?:^|<\|start\|>assistant)\s*to=([^\s<]+)<\|message\|>")
 
 
 def is_muse_glimmer_chat_template(template: str | None) -> bool:
     if not isinstance(template, str):
         return False
-    return "<|start|>assistant to=" in template or "<atem:function_calls>" in template
+    if "<|start|>assistant to=" in template:
+        return True
+    return "<atem:function_calls>" in template and "<|im_start|>" not in template
 
 
 def _split_leading_think(text: str) -> tuple[str | None, str]:
@@ -196,7 +198,7 @@ def extract_muse_user_response(response: str) -> str | None:
     or ``""`` when a Muse-formatted output is missing ``to=user`` or emits multiple
     ``to=user`` channels (which must be rejected with reward 0.0).
     """
-    if not response.startswith(_MUSE_CHANNEL_PREFIXES):
+    if not response.startswith(_MUSE_CHANNEL_PREFIXES) and _MUSE_CHANNEL_HEADER_RE.match(response) is None:
         return None
     matches = list(_MUSE_CHANNEL_HEADER_RE.finditer(response))
     if not matches:

@@ -74,15 +74,16 @@ _MUSE_TO_TOOL_CALL_BLOCK_RE = re.compile(
 )
 _MUSE_CHANNEL_TAG_RE = re.compile(_MUSE_CHANNEL_HEADER_PREFIX)
 _MUSE_CONTROL_TOKEN_RE = re.compile(r"(?:<\|eom\|>|<\|eot\|>|<\|end\|>)")
-_MUSE_RAW_CHANNEL_SPLIT_RE = re.compile(r"(?:^|<\|start\|>assistant)\s*to=([a-z_]+)<\|message\|>")
+_MUSE_RAW_CHANNEL_SPLIT_RE = re.compile(r"(?:^|<\|start\|>assistant)\s*to=([^\s<]+)<\|message\|>")
 
 
 def _split_muse_raw_channels(raw_text: str) -> tuple[str | None, str]:
     """Split raw Muse channel output into ``(self_reasoning, visible_text)``.
 
     Keeps ``to=self`` out of final answer text (converted to reasoning), preserves
-    ``to=tool_call`` blocks for ATEM/tool extraction, and exposes only ``to=user``
-    as answer text. Returns ``(None, raw_text)`` if no raw channel markers exist.
+    ``to=tool_call`` and named tool channels containing ATEM/tool blocks for
+    ``common.extract_calls``, and exposes only ``to=user`` as answer text.
+    Returns ``(None, raw_text)`` if no raw channel markers exist.
     """
     matches = list(_MUSE_RAW_CHANNEL_SPLIT_RE.finditer(raw_text))
     if not matches:
@@ -97,11 +98,17 @@ def _split_muse_raw_channels(raw_text: str) -> tuple[str | None, str]:
         body = _MUSE_CONTROL_TOKEN_RE.sub("", raw_text[body_start:body_end]).strip()
         if not body:
             continue
+        has_tool_markup = "<atem:function_calls>" in body or "<atem:invoke" in body or "<tool_call>" in body
         if channel == "self":
             reasoning_parts.append(body)
-        elif channel == "tool_call":
-            visible_parts.append(f"to=tool_call<|message|>{body}")
         elif channel == "user":
+            visible_parts.append(body)
+        elif channel == "tool_call":
+            if has_tool_markup:
+                visible_parts.append(body)
+            else:
+                visible_parts.append(f"<|start|>assistant to=tool_call<|message|>{body}<|eom|>")
+        elif channel != "commentary" and has_tool_markup:
             visible_parts.append(body)
     reasoning = "\n".join(reasoning_parts) if reasoning_parts else None
     visible = "\n".join(visible_parts)

@@ -470,7 +470,7 @@ def target_parameter(
             # MuseGlimmerForCausalLM.load_weights folds a +1.0 offset into these
             # four per-layer RMSNorm weights; keep them on the native fallback path.
             return None
-        if ".self_attn.gate_proj." in name:
+        if ".self_attn.gate_proj." in hf_name or ".self_attn.output_gate_proj." in name:
             return (resolved, None) if _has_parameter(model, resolved) else None
     qwen = (
         model_name.startswith("Qwen3")

@@ -339,6 +339,55 @@ def test_muse_http_runner_splits_raw_channels_and_handles_truncated_or_malformed
     assert text == "<think><response>B</response></think><response>A</response>"
     assert text.rsplit("</think>", 1)[-1] == "<response>A</response>"
 
+    # 3b. Named tool channel (to=crop) and raw JSON tool channel (to=tool_call) round-trip through common.extract_calls
+    from common import extract_calls
+
+    resp_named_tool = SimpleNamespace(
+        model="muse",
+        usage=SimpleNamespace(prompt_tokens=4, model_dump=lambda: {"prompt_tokens": 4}),
+        choices=[
+            SimpleNamespace(
+                finish_reason="stop",
+                message=SimpleNamespace(
+                    content=(
+                        " to=self<|message|>zoom in<|eom|>"
+                        "<|start|>assistant to=crop<|message|>"
+                        '<atem:invoke name="crop"><atem:parameter name="image">0</atem:parameter></atem:invoke><|eom|>'
+                    ),
+                    tool_calls=None,
+                    reasoning_content=None,
+                ),
+            )
+        ],
+    )
+    out_named = _make_runner(resp_named_tool).infer(
+        [{"role": "user", "parts": [{"text": "Q"}]}],
+        system_instruction="sys",
+    )
+    named_action = out_named["candidates"][0]["content"]["parts"][0]["text"].rsplit("</think>", 1)[-1]
+    assert extract_calls(named_action) == [{"name": "crop", "arguments": {"image": 0}}]
+
+    resp_json_tool = SimpleNamespace(
+        model="muse",
+        usage=SimpleNamespace(prompt_tokens=4, model_dump=lambda: {"prompt_tokens": 4}),
+        choices=[
+            SimpleNamespace(
+                finish_reason="stop",
+                message=SimpleNamespace(
+                    content='<|start|>assistant to=tool_call<|message|>{"name":"crop","arguments":{"image":0}}<|eot|>',
+                    tool_calls=None,
+                    reasoning_content=None,
+                ),
+            )
+        ],
+    )
+    out_json = _make_runner(resp_json_tool).infer(
+        [{"role": "user", "parts": [{"text": "Q"}]}],
+        system_instruction="sys",
+    )
+    json_action = out_json["candidates"][0]["content"]["parts"][0]["text"].rsplit("</think>", 1)[-1]
+    assert extract_calls(json_action) == [{"name": "crop", "arguments": {"image": 0}}]
+
     # 4. finish_reason="length" with truncated tool_calls JSON must record request and set context_limit
     resp_trunc = SimpleNamespace(
         model="muse",
