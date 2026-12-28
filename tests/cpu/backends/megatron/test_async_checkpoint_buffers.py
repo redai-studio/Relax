@@ -11,7 +11,12 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch.distributed.checkpoint import FileSystemWriter, load
+from torch.distributed.checkpoint.default_planner import DefaultSavePlanner
+from torch.distributed.checkpoint.filesystem import DEFAULT_SUFFIX
+from torch.distributed.checkpoint.planner import WriteItemType
 
+from relax.backends.megatron import async_checkpoint
 from relax.backends.megatron.async_checkpoint import (
     _DeferredCopy,
     _PinnedBufferPool,
@@ -71,7 +76,6 @@ def test_checkpoint_pool_packs_aligned_views_and_reuses_storage(monkeypatch, bud
 
 @pytest.mark.parametrize("copy_error", [None, "checkpoint transfer failed"])
 def test_checkpoint_pending_copy_fences_training_optimizer_update(monkeypatch, copy_error):
-    from relax.backends.megatron import async_checkpoint
     from relax.backends.megatron import model as trainer
 
     entered_wait, started_update = Event(), Event()
@@ -245,10 +249,6 @@ def test_async_checkpoint_write_failure_releases_pool_and_reports_error():
 @pytest.mark.parametrize("gc_enabled", [True, False], ids=["gc-enabled", "gc-disabled"])
 def test_async_checkpoint_cpu_writer_preserves_gc_and_compacts_views(tmp_path, monkeypatch, gc_enabled):
     from nvidia_resiliency_ext.checkpointing.async_ckpt import filesystem_async
-    from torch.distributed.checkpoint import FileSystemWriter, load
-    from torch.distributed.checkpoint.default_planner import DefaultSavePlanner
-    from torch.distributed.checkpoint.filesystem import DEFAULT_SUFFIX
-    from torch.distributed.checkpoint.planner import WriteItemType
 
     backing = torch.arange(1_000_000, dtype=torch.float32)
     state = {

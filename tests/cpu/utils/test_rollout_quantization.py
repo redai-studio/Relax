@@ -3,12 +3,17 @@
 import json
 import struct
 from argparse import Namespace
+from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
+from packaging.version import Version
 
+from relax.utils import quant_cast
+from relax.utils.model_source import ModelSource
 from relax.utils.quant_cast import resolve_receiver_quantization_config
 
 
@@ -75,8 +80,6 @@ def compressed_checkpoint(tmp_path):
 
 @pytest.mark.parametrize("alias", ["source", "original"])
 def test_receiver_s3_alias_uses_local_metadata_and_shards(quantization_args, compressed_checkpoint, alias):
-    from relax.utils.model_source import ModelSource
-
     path, _ = compressed_checkpoint
     args = quantization_args
     args.hf_checkpoint = str(path)
@@ -100,8 +103,6 @@ def test_receiver_s3_alias_uses_local_metadata_and_shards(quantization_args, com
 def test_receiver_overrides_apply_before_compression_fallback(
     quantization_args, tmp_path, monkeypatch, overrides, expected
 ):
-    from relax.utils import quant_cast
-
     path = tmp_path / "receiver_config"
     path.mkdir()
     (path / "config.json").write_text(json.dumps({"compression_config": {"quant_method": "compressed-tensors"}}))
@@ -200,8 +201,6 @@ def test_rollout_quantization_matches_receiver_text_config(
 def test_receiver_reuses_shard_headers_without_reusing_group_overrides(
     quantization_args, compressed_checkpoint, monkeypatch
 ):
-    from unittest.mock import Mock
-
     import safetensors
 
     path, config = compressed_checkpoint
@@ -232,9 +231,6 @@ def test_receiver_mode_names_preserve_dense_block_fp8_layout(quantization_args, 
     from transformers import Qwen3Config
 
     if method == "modelopt_fp4":
-        from importlib.metadata import version
-
-        from packaging.version import Version
         from sglang.srt.utils import is_hip
 
         if is_hip():

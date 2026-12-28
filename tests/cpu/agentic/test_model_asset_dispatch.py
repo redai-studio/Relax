@@ -16,13 +16,13 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 from PIL import Image
-from tokenizers import Tokenizer, models
+from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
 from relax.agentic.pipeline.runtime import SGLangMessageCompiler
 from relax.agentic.session.service import _decode_response_payload
 from relax.agentic.session.state import SessionForest, _multimodal_inputs_from_messages
-from relax.models.glm53_flash import limit_indexer_workspace
+from relax.models.glm53_flash import enable_vision_gradient_checkpointing, limit_indexer_workspace
 from relax.utils.data import glm53, kimi_k3, mimo, minimax
 from relax.utils.data.processing_utils import extract_processor_input_ids, order_tool_result_messages
 from relax.utils.model_assets import get_model_assets
@@ -327,8 +327,6 @@ def test_glm53_vision_checkpointing_preserves_gradients() -> None:
     from transformers.models.glm5_next import configuration_glm5_next as cfg_mod
     from transformers.models.glm5_next import modeling_glm5_next as mod
 
-    from relax.models.glm53_flash import enable_vision_gradient_checkpointing
-
     torch.manual_seed(53)
     config = cfg_mod.Glm5NextVisionConfig(
         depth=2,
@@ -615,8 +613,6 @@ def test_compiler_captures_generation_prompt_without_reasoning_parser(tmp_path: 
     """SGLangMessageCompiler captures generation_prompt for template adapters
     providing visible_content_token_spans even when reasoning_parser is
     unset."""
-    from tokenizers import pre_tokenizers
-
     model_dir = tmp_path / "mimo"
     model_dir.mkdir()
     (model_dir / "config.json").write_text(json.dumps({"model_type": "mimo_v2"}))
