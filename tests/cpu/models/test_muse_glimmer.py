@@ -1607,6 +1607,44 @@ def test_muse_glimmer_external_sglang_package_overrides_and_adapter(monkeypatch,
         assert mixed_res.input_ids.count(200084) == 1
         assert mixed_res.input_ids.count(200085) == 1
 
+        # Pre-wrapped video tokens must not be double-wrapped, and extra placeholders must raise ValueError
+        async def _fake_load_wrapped_vid(**_kw):
+            return SimpleNamespace(
+                input_ids=[1, 200082, 200091, 200083, 2],
+                input_text="",
+                images=[],
+                videos=[np.zeros((4, 28, 28, 3), dtype=np.uint8)],
+            )
+
+        mm_mixed.load_mm_data = _fake_load_wrapped_vid
+        wrapped_vid_res = asyncio.run(
+            mm_mixed.process_mm_data_async(
+                image_data=[],
+                input_text="",
+                request_obj=SimpleNamespace(video_data=["vid"], audio_data=None),
+            )
+        )
+        assert wrapped_vid_res.input_ids.count(200082) == 1
+        assert wrapped_vid_res.input_ids.count(200083) == 1
+
+        async def _fake_load_extra_placeholder(**_kw):
+            return SimpleNamespace(
+                input_ids=[1, 200091, 200091, 2],
+                input_text="",
+                images=[],
+                videos=[np.zeros((4, 28, 28, 3), dtype=np.uint8)],
+            )
+
+        mm_mixed.load_mm_data = _fake_load_extra_placeholder
+        with pytest.raises(ValueError, match="media placeholders do not match"):
+            asyncio.run(
+                mm_mixed.process_mm_data_async(
+                    image_data=[],
+                    input_text="",
+                    request_obj=SimpleNamespace(video_data=["vid"], audio_data=None),
+                )
+            )
+
         # Explicit do_sample_frames=False skips sampling callback on path input
         processed, replacements = proc._process_videos("/tmp/fake.mp4", do_sample_frames=False)
         assert load_video_calls[-1] == {"path": "/tmp/fake.mp4", "has_sampler": False}
@@ -1852,8 +1890,20 @@ def test_muse_glimmer_chat_template_multiturn_learn_false():
     assert _select_dialect(chatml_with_atem).name != "muse_glimmer"
     assert not is_muse_glimmer_chat_template(chatml_with_atem)
 
-    # Leading named tool channel shorthand without to=user must be treated as Muse output (reward 0.0)
+    # Leading named tool channel shorthand and leading-whitespace full headers must be recognized
     assert extract_muse_user_response(' to=crop<|message|><atem:invoke name="crop"></atem:invoke><|eom|>') == ""
+    assert extract_muse_user_response("\n<|start|>assistant to=self<|message|><answer>blue</answer><|eom|>") == ""
+    assert extract_muse_user_response("\n<|start|>assistant to=user<|message|>42<|eot|>") == "42"
+    assert (
+        muse_openr1mm_reward_func(
+            SimpleNamespace(),
+            SimpleNamespace(
+                response="\n<|start|>assistant to=self<|message|><answer>blue</answer><|eom|>",
+                label="blue",
+            ),
+        )
+        == 0.0
+    )
 
 
 def test_muse_glimmer_training_scripts_guard_cluster_and_forward_args():

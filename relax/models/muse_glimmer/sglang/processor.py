@@ -614,12 +614,21 @@ class MuseGlimmerMultimodalProcessor(_UpstreamMuseGlimmerMultimodalProcessor):
         elif isinstance(prompt_ids, torch.Tensor):
             prompt_ids = prompt_ids.tolist()
 
+        num_img_placeholders = sum(1 for tok in prompt_ids if tok == self.image_token_id)
+        num_vid_placeholders = sum(1 for tok in prompt_ids if tok == self.video_token_id)
+        if num_img_placeholders != len(image_items) or num_vid_placeholders != len(video_items):
+            raise ValueError(
+                "MuseGlimmer prompt media placeholders do not match provided media: "
+                f"images {num_img_placeholders}/{len(image_items)}, "
+                f"videos {num_vid_placeholders}/{len(video_items)}."
+            )
+
         input_ids: list[int] = []
         mm_items: list[MultimodalDataItem] = []
         img_idx = 0
         vid_idx = 0
         for pos, tok in enumerate(prompt_ids):
-            if tok == self.image_token_id and img_idx < len(image_items):
+            if tok == self.image_token_id:
                 n_toks = image_token_counts[img_idx]
                 prev_tok = prompt_ids[pos - 1] if pos > 0 else None
                 next_tok = prompt_ids[pos + 1] if pos + 1 < len(prompt_ids) else None
@@ -633,31 +642,29 @@ class MuseGlimmerMultimodalProcessor(_UpstreamMuseGlimmerMultimodalProcessor):
                 item.offsets = [(start, start + n_toks - 1)]
                 mm_items.append(item)
                 img_idx += 1
-            elif tok == self.video_token_id and vid_idx < len(video_items):
+            elif tok == self.video_token_id:
                 num_groups, tokens_per_group, group_ts = video_meta[vid_idx]
+                prev_tok = prompt_ids[pos - 1] if pos > 0 else None
+                next_tok = prompt_ids[pos + 1] if pos + 1 < len(prompt_ids) else None
                 group_offsets: list[tuple[int, int]] = []
-                input_ids.append(self.vid_start_token_id)
+                if self.vid_start_token_id is not None and prev_tok != self.vid_start_token_id:
+                    input_ids.append(self.vid_start_token_id)
                 for g in range(num_groups):
                     ts_text = f"Time: {float(group_ts[g]):.1f}s"
                     input_ids.extend(tokenizer.encode(ts_text, add_special_tokens=False))
                     start = len(input_ids)
                     input_ids.extend([self.video_token_id] * tokens_per_group)
                     group_offsets.append((start, start + tokens_per_group - 1))
-                    input_ids.append(
-                        self.vid_frame_separator_token_id if g < num_groups - 1 else self.vid_end_token_id
-                    )
+                    if g < num_groups - 1:
+                        input_ids.append(self.vid_frame_separator_token_id)
+                    elif self.vid_end_token_id is not None and next_tok != self.vid_end_token_id:
+                        input_ids.append(self.vid_end_token_id)
                 item = video_items[vid_idx]
                 item.offsets = group_offsets
                 mm_items.append(item)
                 vid_idx += 1
             else:
                 input_ids.append(tok)
-
-        if img_idx != len(image_items) or vid_idx != len(video_items):
-            raise ValueError(
-                "MuseGlimmer prompt media placeholders do not match provided media: "
-                f"images {img_idx}/{len(image_items)}, videos {vid_idx}/{len(video_items)}."
-            )
 
         return MultimodalProcessorOutput(
             input_ids=input_ids,

@@ -16,13 +16,6 @@ from typing import Any
 _THINK_OPEN_TAG = "<think>"
 _THINK_CLOSE_TAG = "</think>"
 
-_MUSE_CHANNEL_PREFIXES = (
-    " to=self<|message|>",
-    " to=user<|message|>",
-    " to=tool_call<|message|>",
-    " to=commentary<|message|>",
-    "<|start|>assistant to=",
-)
 _MUSE_CHANNEL_HEADER_RE = re.compile(r"(?:^|<\|start\|>assistant)\s*to=([^\s<]+)<\|message\|>")
 
 
@@ -198,9 +191,10 @@ def extract_muse_user_response(response: str) -> str | None:
     or ``""`` when a Muse-formatted output is missing ``to=user`` or emits multiple
     ``to=user`` channels (which must be rejected with reward 0.0).
     """
-    if not response.startswith(_MUSE_CHANNEL_PREFIXES) and _MUSE_CHANNEL_HEADER_RE.match(response) is None:
+    stripped = response.lstrip()
+    if not stripped.startswith("<|start|>assistant to=") and _MUSE_CHANNEL_HEADER_RE.match(stripped) is None:
         return None
-    matches = list(_MUSE_CHANNEL_HEADER_RE.finditer(response))
+    matches = list(_MUSE_CHANNEL_HEADER_RE.finditer(stripped))
     if not matches:
         return ""
     user_messages: list[str] = []
@@ -209,8 +203,8 @@ def extract_muse_user_response(response: str) -> str | None:
         if recipient != "user":
             continue
         body_start = match.end()
-        body_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(response)
-        body = response[body_start:body_end]
+        body_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(stripped)
+        body = stripped[body_start:body_end]
         for end_tok in ("<|eot|>", "<|eom|>", "<|end|>"):
             if end_tok in body:
                 body = body.split(end_tok, 1)[0]
