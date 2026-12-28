@@ -24,7 +24,7 @@ from relax.utils import megatron_bridge_utils
 from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.hf_page_cache import warm_hf_checkpoint_page_cache
 from relax.utils.logging_utils import get_logger
-from relax.utils.model_source import is_model_source_alias
+from relax.utils.model_source import _is_hf_checkpoint, _select_hf_load_source, is_megatron_checkpoint
 from relax.utils.training.ppo_utils import (
     update_task_head_master_weights,
     use_critic_lm_head_for_hf_load,
@@ -1038,28 +1038,6 @@ def _format_opt_param_scheduler_error(args, original: AssertionError) -> str:
     )
 
 
-def is_megatron_checkpoint(path: str | Path) -> bool:
-    path = Path(path)
-    if (path / "latest_checkpointed_iteration.txt").is_file():
-        return True
-    if not re.fullmatch(r"iter_\d{7}", path.name):
-        return False
-
-    # HF exports use the same iteration names. Native format evidence takes
-    # precedence over HF config files, including for incomplete checkpoints:
-    # let the native loader report corruption instead of falling back to HF.
-    if (path / "metadata.json").is_file() or (path / ".metadata").is_file():
-        return True
-    if any(candidate.is_file() for candidate in path.glob("mp_rank_*/model_optim_rng.pt")):
-        return True
-    # Preserve the legacy route/error behavior for unknown iteration contents.
-    return not _is_hf_checkpoint(path)
-
-
-def _is_hf_checkpoint(path: str | Path) -> bool:
-    return (Path(path) / "config.json").is_file()
-
-
 @contextmanager
 def _patch_scatter_dtype_cast():
     """Temporarily patch torch.distributed.scatter to auto-cast scatter_list
@@ -1087,19 +1065,6 @@ def _patch_scatter_dtype_cast():
         yield
     finally:
         dist.scatter = original_scatter
-
-
-def _select_hf_load_source(args: Namespace, load_path: str | None) -> str:
-    """Choose an HF source after Megatron resume has been ruled out."""
-    # Prefer ref_load (if it's an HF dir) over hf_checkpoint on fallback. INT4 QAT
-    # runs set --hf-checkpoint to a compressed-tensors packed dir that the bridge
-    # cannot read; --ref-load points at the BF16 HF dir that it can. Mirrors the
-    # `args.load = args.ref_load or args.hf_checkpoint` remap in arguments.py.
-    if load_path is not None:
-        return args.hf_checkpoint if is_model_source_alias(args, load_path) else load_path
-    if args.ref_load and _is_hf_checkpoint(args.ref_load):
-        return args.ref_load
-    return args.hf_checkpoint
 
 
 def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str | None):

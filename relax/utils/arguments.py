@@ -21,7 +21,7 @@ from relax.engine.sft.runtime import is_dpo_mode, is_offline_mode, is_sft_mode
 from relax.utils import device as device_utils
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
-from relax.utils.model_source import is_model_source_alias, is_model_uri
+from relax.utils.model_source import is_model_source_alias, is_model_uri, resolve_actor_hf_source
 from relax.utils.opd.opd_utils import (
     add_opd_arguments,
     is_managed_opd_teacher_colocate,
@@ -3512,14 +3512,8 @@ def _validate_rollout_ple_from_hf(args: argparse.Namespace) -> None:
         if str(train_env.get(key, os.getenv(key, "0"))).strip().lower() not in {"0", "false", "no", "off"}:
             raise ValueError(f"{option} requires {key}=0")
 
-    from relax.backends.megatron.checkpoint import _is_hf_checkpoint, _select_hf_load_source, is_megatron_checkpoint
-
-    # An explicit Megatron step does not require a latest-iteration tracker.
-    if getattr(args, "ckpt_step", None) or (args.load and is_megatron_checkpoint(args.load)):
-        return
-    load_path = args.load if args.load and _is_hf_checkpoint(args.load) else None
-    actor_source = _select_hf_load_source(args, load_path)
-    if os.path.realpath(actor_source) != os.path.realpath(args.hf_checkpoint):
+    actor_source = resolve_actor_hf_source(args)
+    if actor_source is not None and os.path.realpath(actor_source) != os.path.realpath(args.hf_checkpoint):
         raise ValueError(f"{option} requires the actor to load --hf-checkpoint")
 
 
