@@ -318,7 +318,7 @@ def _unpack_u64(value: int) -> tuple[int, int]:
 _ATOMIC_ACQUIRE = 2
 _ATOMIC_RELEASE = 3
 _UNPROBED_ATOMICS = object()
-_SHM_ATOMIC_U64_OPS: tuple[Any, Any] | None | object = _UNPROBED_ATOMICS
+_SHM_ATOMIC_U64_OPS: tuple[Any, Any] | object | None = _UNPROBED_ATOMICS
 
 
 def _probe_shm_atomic_u64_ops() -> tuple[Any, Any] | None:
