@@ -349,7 +349,7 @@ class Stage(nn.Module):
             cu = torch.tensor(list(accumulate(lengths, initial=0)), dtype=torch.int32, device=x.device)
             packing = pos, cu, max(lengths)
         buffer = owner_tokens = None
-        if packing is not None and recompute and self.training:
+        if packing is not None and self.training:
             # Decide on *all* CP lengths before switching collectives. In
             # particular, a single oversized rank must fall back with its peers.
             if x.is_cuda and self.dispatch_sms is not None:
@@ -368,7 +368,8 @@ class Stage(nn.Module):
         # Equal-length mirrored spans within one CP group are the only
         # shards for which input all-gather has a uniform row layout.
         gather_ep = (
-            split
+            recompute
+            and split
             and owner_tokens is not None
             and len(owner_tokens) == 8
             and cp.size() == 16
@@ -383,20 +384,22 @@ class Stage(nn.Module):
             copies = self._copy_stream
         previous = None
         for key, layer in self.model.layers.items():
-            if recompute and self.training:
-                # Reentrant checkpointing keeps the first pass free of autograd
-                # hooks. It requires a differentiable input and backward().
-                # EP and Engram groups may span CP packs with different layouts.
-                # All peers must replay the same collectives during backward.
-                replay = {} if restore is not None and x.requires_grad else None
-                if owner_tokens is not None and replay is not None and hasattr(layer, "engram_layer"):
+            # A selective checkpoint replays only attention. Give MoE and
+            # Engram the same device routing plan for their single pass.
+            checkpoint_layer = recompute and self.training
+            replay = None
+            if (checkpoint_layer and restore is not None and x.requires_grad) or (
+                not checkpoint_layer and owner_tokens is not None
+            ):
+                replay = {}
+                if owner_tokens is not None and hasattr(layer, "engram_layer"):
                     replay["owner_tokens"] = owner_tokens
-                if buffer is not None and replay is not None:
-                    replay["ep_buffer"] = buffer
-                    replay["cache_dispatch"] = not profile
-                    replay["ep_sms"] = sms
-                if gather_ep and replay is not None:
+                if buffer is not None:
+                    replay.update(ep_buffer=buffer, cache_dispatch=checkpoint_layer and not profile, ep_sms=sms)
+                if gather_ep:
                     replay.update(gather_ep=True, copies=copies)
+            if checkpoint_layer:
+                # All peers must replay the same collectives during backward.
                 hooks = nullcontext()
                 if spill and copies is not None:
                     previous = StagedTensor(x, copies, previous)
@@ -419,7 +422,7 @@ class Stage(nn.Module):
                 if profile and replay is not None and "ids" in replay:
                     routes[key] = replay["ids"]
             else:
-                x = layer(x, ids, pos, lengths, coordinates, packing)
+                x = layer(x, ids, pos, lengths, coordinates, packing, replay)
         if profile:
             from .route_profile import write_counts
 

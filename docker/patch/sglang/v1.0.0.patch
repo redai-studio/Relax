@@ -6366,7 +6366,7 @@ index b3706b1..9bfa961 100644
 +        weights = weights.repeat_interleave(q_scale.shape[1] // weights.shape[1], dim=1)
 +    return weights
 diff --git a/python/sglang/srt/layers/attention/dsa_backend.py b/python/sglang/srt/layers/attention/dsa_backend.py
-index 152a104..63fff1a 100644
+index 152a104..dec961a 100644
 --- a/python/sglang/srt/layers/attention/dsa_backend.py
 +++ b/python/sglang/srt/layers/attention/dsa_backend.py
 @@ -3000,5 +3000,5 @@ class DeepseekSparseAttnBackend(
@@ -6488,7 +6488,7 @@ index 152a104..63fff1a 100644
 
 +    # Decode rows x selection width up to which the Triton split-K kernel beats
 +    # FlashMLA's head-padded sparse kernel for sink models with few local heads
-+    # (B300: 4 heads x 2048 at bs 32 is 20.4 vs 32.3 us; 8 x 512 at bs 64 is
++    # (SM103: 4 heads x 2048 at bs 32 is 20.4 vs 32.3 us; 8 x 512 at bs 64 is
 +    # 13.7 vs 16.9 us; 4 x 2048 at bs 64 is 42.1 vs 40.5 us).
 +    _TRITON_SINK_DECODE_MAX_WORK = 64 * 1024
 +

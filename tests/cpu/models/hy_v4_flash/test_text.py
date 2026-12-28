@@ -392,7 +392,7 @@ def _check_sharded_vision(rank):
     for grids in ([(2, 4), (4, 4), (2, 4)], [(2, 2)] * 13 + [(4, 2)]):
         pixels = [torch.randn(h * w, 768) for h, w in grids]
         serial = torch.cat([tower(x, (((1, h, w),),)) for x, (h, w) in zip(pixels, grids, strict=True)])
-        layout = ((),) + tuple(((1, h, w),) for h, w in grids)
+        layout = ((), *(((1, h, w),) for h, w in grids))
         torch.testing.assert_close(tower(torch.cat(pixels), layout), serial)
         batches = []
         hook = tower.layers[0].register_forward_pre_hook(lambda _, args: batches.append(len(args[0])))

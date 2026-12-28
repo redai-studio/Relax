@@ -280,7 +280,7 @@ class Attention(nn.Module):
                 return torch.cat([t[start : start + n] for j, start, n in short])
 
             small = [n for j, start, n in short]
-            cum = torch.tensor([0] + small, device=x.device, dtype=torch.int32).cumsum(0, dtype=torch.int32)
+            cum = torch.tensor([0, *small], device=x.device, dtype=torch.int32).cumsum(0, dtype=torch.int32)
             vals = self._flash(select(q), select(k), select(v), cum, max(small), cache)
             for (j, _, _), block in zip(short, vals.split(small), strict=True):
                 blocks[j] = block

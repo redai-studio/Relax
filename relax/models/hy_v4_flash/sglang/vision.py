@@ -20,7 +20,6 @@ from typing import Iterable, Optional
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 from sglang.srt.layers.attention.vision import (
     VisionAttention,
@@ -34,6 +33,7 @@ from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import get_parallel
+from torch import nn
 from transformers.activations import ACT2FN
 
 from relax.models.hy_v4_flash.sglang.config import HYV4VLVisionConfig

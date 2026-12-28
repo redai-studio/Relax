@@ -3054,3 +3054,55 @@ def test_hy4_prefill_refresh_retains_graph_address(monkeypatch):
     hy4_ihc.refresh_hc_fn(weight)
     assert split is hy4_ihc._split_hc_fn(weight)
     torch.testing.assert_close(split.float().sum(0)[:, :8].t(), weight)
+
+
+@pytest.mark.parametrize("receiver_ep", [1, 2, 4])
+@pytest.mark.parametrize("actor_fwd_only", [True, False])
+def test_raw_stacked_expert_broadcast_reshards_for_actor_fwd_ref(monkeypatch, receiver_ep, actor_fwd_only):
+    from unittest.mock import Mock
+
+    from relax.distributed.checkpoint_service import utils
+    from relax.distributed.checkpoint_service.backends import device_direct
+
+    name = "module.stage.model.layers.1.mlp.experts.gate_up_proj"
+    full = torch.arange(24, dtype=torch.float32).view(4, 3, 2)
+    backend = object.__new__(device_direct.DeviceDirectBackend)
+    backend.device = "cpu"
+    backend._use_bridge = True
+    backend._bridge_converter = Mock()
+    backend._bridge_converter._lookup_task.return_value = (
+        name,
+        SimpleNamespace(mapping=SimpleNamespace(stacked_experts_by_ep=True)),
+    )
+    backend._megatron = Mock()
+    backend._megatron.mpu.get_expert_model_parallel_world_size.return_value = 2
+    backend._sync_pp_src_action = lambda send, **kwargs: send()
+    backend._update_bucket_weights_from_distributed_for_actor_fwd_ref = Mock()
+    backend._update_bucket_weights_from_distributed = Mock()
+
+    def gather_names(output, names, **kwargs):
+        output[:] = [names, names]
+
+    def gather(output, local, **kwargs):
+        output[0].copy_(local)
+        output[1].copy_(full[2:])
+        return Mock()
+
+    monkeypatch.setattr(device_direct.dist, "all_gather_object", gather_names)
+    monkeypatch.setattr(device_direct.dist, "all_gather", gather)
+    backend._update_expert_bucket_weights_from_distributed(
+        [(name, full[:2])], actor_fwd_only=actor_fwd_only, skip_rollout_names=frozenset({name})
+    )
+    backend._bridge_converter.convert.assert_not_called()
+    (weights,) = backend._update_bucket_weights_from_distributed_for_actor_fwd_ref.call_args.args
+    assert [key for key, _ in weights] == [name]
+    args = SimpleNamespace(num_experts=4, expert_model_parallel_size=receiver_ep)
+    target = torch.nn.Parameter(torch.empty(4 // receiver_ep, 3, 2))
+    target.stacked_expert_shards = receiver_ep
+    model = SimpleNamespace(
+        named_parameters=lambda: [(name.removeprefix("module."), target)], named_buffers=lambda: []
+    )
+    for rank, expected in enumerate(full.chunk(receiver_ep)):
+        monkeypatch.setattr(utils.mpu, "get_expert_model_parallel_rank", lambda rank=rank: rank)
+        utils.load_weight(args, [model], weights)
+        torch.testing.assert_close(target, expected)

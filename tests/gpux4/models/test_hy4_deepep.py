@@ -59,15 +59,22 @@ def _worker(rank: int, path: str) -> None:
             # Unequal lengths and one entirely empty owner in the second pass.
             ids = torch.rand(n, active, device="cuda").topk(16, sorted=False).indices
 
-            def run(replay):
+            def run(replay, *, recompute=True):
                 layer.zero_grad(set_to_none=True)
                 x.grad = scores.grad = None
-                y = checkpoint(layer, x, ids, scores, replay, use_reentrant=True, preserve_rng_state=False)
+                if recompute:
+                    y = checkpoint(layer, x, ids, scores, replay, use_reentrant=True, preserve_rng_state=False)
+                else:
+                    y = layer(x, ids, scores, replay)
                 y.backward(grad)
                 return (y.detach(), x.grad, scores.grad, *(p.grad for p in layer.parameters()))
 
             expected = run({})
             actual = run({"ep_buffer": buffer})
+            single_pass = run({"ep_buffer": buffer}, recompute=False)
+            for a, ref in zip(single_pass, actual, strict=True):
+                torch.testing.assert_close(a, ref, rtol=0, atol=0)
+            del single_pass
             observed = Mock(wraps=buffer)
             replay = {"ep_buffer": observed, "cache_dispatch": True, "ep_sms": 96}
             cached = run(replay)

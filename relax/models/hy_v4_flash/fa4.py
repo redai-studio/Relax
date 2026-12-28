@@ -3,13 +3,13 @@
 """Optional SM10x kernels from the pinned Relax FA4 image."""
 
 import cutlass
-import cutlass.cute as cute
 import torch
 import triton
 import triton.language as tl
 from _relax_fa4_pr2968.cute import utils
 from _relax_fa4_pr2968.cute.block_sparsity import BlockSparseTensorsTorch
 from _relax_fa4_pr2968.cute.interface import _flash_attn_bwd, _flash_attn_fwd
+from cutlass import cute
 
 
 @cute.jit

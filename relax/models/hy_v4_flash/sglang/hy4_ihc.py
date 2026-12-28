@@ -234,8 +234,8 @@ def _hy4_ihc_pre_stage2_norm(
     )
 
 
-# From this many tokens, stage 1 runs its hc_fn dot products on tensor cores
-# (B300, 8192 tokens: 153 -> 72 us); decode-sized batches keep the reductions.
+# Use tensor cores for stage 1 hc_fn dot products on large batches.
+# Keep the reductions for smaller decode batches.
 _IHC_DOT_MIN_T = 128
 _IHC_DOT_BLOCK_T = 128
 _IHC_DOT_BLOCK_K = 128
