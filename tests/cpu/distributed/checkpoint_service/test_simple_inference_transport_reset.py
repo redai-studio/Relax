@@ -4,6 +4,7 @@
 state."""
 
 import asyncio
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -196,6 +197,22 @@ def test_rollout_adapter_mode_rejects_recovery_without_losing_sync_cache():
     with pytest.raises(NotImplementedError, match="LoRA adapter"):
         backend.reset_inference_transport("rollout")
     assert vars(backend) == before
+
+
+def test_actor_restart_waits_for_local_rollout_teardown(monkeypatch):
+    backend = _backend()
+    backend._group_name = "actor"
+    engine = Mock()
+    backend.rollout_engines = {0: engine}
+    response = Future()
+    response.set_exception(RuntimeError("receiver teardown failed"))
+    engine.make_request.remote.return_value = response
+    monkeypatch.setattr(device_direct.dist, "destroy_process_group", Mock())
+
+    with pytest.raises(RuntimeError, match="receiver teardown failed"):
+        backend.disconnect_actor()
+    engine.make_request.remote.assert_called_once_with("/destroy_weights_update_group", {"group_name": "actor"})
+    assert backend._model_update_groups is None
 
 
 def test_actor_restart_detaches_all_forward_receiver_groups(monkeypatch):

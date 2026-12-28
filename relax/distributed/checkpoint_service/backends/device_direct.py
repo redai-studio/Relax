@@ -450,7 +450,7 @@ class DeviceDirectBackend(CommBackend):
             requests = self._batch_request("/destroy_weights_update_group", {"group_name": self._group_name})
             dist.destroy_process_group(self._model_update_groups)
             self._model_update_groups = None
-            ray.get(requests, timeout=60)
+            _await_rollout_futures(requests, timeout=60)
         self.reset_inference_transport("rollout")
 
     def _close_shard_p2p(self) -> None:
@@ -611,7 +611,7 @@ class DeviceDirectBackend(CommBackend):
             timeout: Optional per-request HTTP timeout in seconds.
 
         Returns:
-            list of Ray futures for the remote calls.
+            Ray object references or local HTTP request futures.
         """
         if not self.rollout_engines:
             logger.warning("No rollout engines available for batch request")
