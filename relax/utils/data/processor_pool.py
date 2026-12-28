@@ -237,9 +237,9 @@ def process_sample_from_paths_in_worker(
     prompt_ids, train_inputs = process_sample_in_worker(text, media, processor_kwargs)
     if train_inputs is not None:
         processor = get_worker_processor()
-        train_inputs[SFT_HF_IMAGE_REBUILD_SUPPORTED] = getattr(
-            processor, "image_processor", None
-        ) is not None and not hasattr(processor, "media_processor")
+        train_inputs[SFT_HF_IMAGE_REBUILD_SUPPORTED] = callable(
+            getattr(processor, "image_processor", None)
+        ) and not hasattr(processor, "media_processor")
     return prompt_ids, train_inputs
 
 

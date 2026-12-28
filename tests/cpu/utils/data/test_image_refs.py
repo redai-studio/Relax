@@ -2,6 +2,8 @@
 
 """Image-ref descriptor contract for ``--sft-image-preprocess-on-rank``."""
 
+import base64
+
 import numpy as np
 import pytest
 import torch
@@ -35,8 +37,8 @@ def test_extract_stable_image_refs_accepts_none_and_empty():
     assert extract_stable_image_refs([], idx=0, source_name="unit") == []
 
 
-@pytest.mark.parametrize("payload", ["data:image/png;base64,AAAA", {"path": "data:image/png;base64,AAAA"}])
-def test_extract_stable_image_refs_rejects_inline_payloads(payload):
+@pytest.mark.parametrize("payload", ["data:image/png;base64,", {"path": "data:text/plain;base64,AAAA"}, "data:,x"])
+def test_extract_stable_image_refs_rejects_unsupported_data_uris(payload):
     with pytest.raises(ValueError, match="file-path image sources"):
         extract_stable_image_refs([payload], idx=1, source_name="unit")
 
@@ -221,7 +223,8 @@ def test_hf_kind_rebuild_uses_image_processor_only(monkeypatch):
 
 
 @pytest.mark.parametrize("size", [(35, 21), (500, 1)])
-def test_producer_and_rebuild_preserve_pixel_values(monkeypatch, tmp_path, size):
+@pytest.mark.parametrize("inline", [False, True])
+def test_producer_and_rebuild_preserve_pixel_values(monkeypatch, tmp_path, size, inline):
     from relax.utils.data import processor_pool
     from relax.utils.multimodal.config import MultimodalConfig
 
@@ -251,11 +254,16 @@ def test_producer_and_rebuild_preserve_pixel_values(monkeypatch, tmp_path, size)
     monkeypatch.setattr(processor_pool, "_worker_multimodal_config", MultimodalConfig(image_max_token_num=4))
     monkeypatch.setattr(image_rebuild, "_worker_threads_limited", True)
 
+    sources = [str(path)]
+    if inline:
+        uri = "data:image/png;base64," + base64.b64encode(path.read_bytes()).decode("ascii")
+        sources.extend([uri, {"path": uri}])
+    refs = extract_stable_image_refs(sources, idx=0, source_name="unit")
     tokens, produced = processor_pool.process_sample_from_paths_in_worker(
-        "prompt", {"image": [str(path)]}, {"return_tensors": "pt"}
+        "prompt", {"image": sources}, {"return_tensors": "pt"}
     )
     descriptor = build_image_ref_descriptor(
-        [str(path)], produced["pixel_values"], produced["image_grid_thw"], HF_PROCESSOR_IMAGE_DESCRIPTOR_KIND
+        refs, produced["pixel_values"], produced["image_grid_thw"], HF_PROCESSOR_IMAGE_DESCRIPTOR_KIND
     )
     rebuilt, _ = image_rebuild.build_image_features_in_worker(descriptor)
 

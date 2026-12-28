@@ -35,7 +35,7 @@ class ImageReferenceTransport:
         image_fallback = False
         if self.enabled and images:
             # Captured before any decode: the references must keep the sample's
-            # placeholder order; inline payloads keep the existing pixel path.
+            # placeholder order. Unsupported sources keep the pixel path.
             try:
                 image_refs = extract_stable_image_refs(images, idx=idx, source_name=source_name)
             except ValueError as exc:
@@ -46,7 +46,7 @@ class ImageReferenceTransport:
                 if self._fallback_count == 1 or self._fallback_count % self._FALLBACK_LOG_INTERVAL == 0:
                     logger.info(
                         "SFTStreamingDataset[image-preprocess-on-rank fallback]: "
-                        f"{self._fallback_count} samples have used pixel payloads instead of file references. "
+                        f"{self._fallback_count} samples have used pixel payloads instead of image references. "
                         f"Latest sample idx={idx} in {source_name!r}: {exc}"
                     )
                 image_fallback = True
@@ -76,6 +76,13 @@ class ImageReferenceTransport:
             ):
                 descriptor_kind = HF_PROCESSOR_IMAGE_DESCRIPTOR_KIND
             else:
+                return mm_inputs, None
+            # Inline references travel in full. Keep pixels when rescaling has made them cheaper.
+            inline_bytes = sum(len(ref) for ref in rendered.image_refs if ref.startswith("data:"))
+            if inline_bytes and (
+                descriptor_kind != HF_PROCESSOR_IMAGE_DESCRIPTOR_KIND
+                or inline_bytes >= mm_inputs["pixel_values"].nbytes
+            ):
                 return mm_inputs, None
             mm_inputs, image_refs_descriptor = split_pixel_values_from_mm_inputs(
                 mm_inputs,

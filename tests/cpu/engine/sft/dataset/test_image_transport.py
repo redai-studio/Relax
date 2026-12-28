@@ -222,3 +222,31 @@ def test_image_refs_for_native_input_ids(tmp_path: Path, hf_rebuild_supported: b
             assert sample.image_refs_descriptor is None
             assert torch.equal(sample.multimodal_train_inputs["pixel_values"], pixels)
     ds.stop()
+
+
+@pytest.mark.parametrize("pixel_rows, use_refs", [(4, False), (1024, True)])
+def test_native_inline_image_transport_uses_smaller_payload(pixel_rows: int, use_refs: bool):
+    from types import SimpleNamespace
+
+    from relax.engine.sft.dataset.image_transport import ImageReferenceTransport
+    from relax.utils.data.image_refs import SFT_HF_IMAGE_REBUILD_SUPPORTED
+
+    transport = ImageReferenceTransport(True)
+    uri = "data:image/jpeg;base64," + "AQID" * 64
+    refs, fallback = transport.capture(["first.jpg", {"path": uri}, uri], 2, "test")
+    assert not fallback
+    assert refs == ["first.jpg", uri, uri]
+    rendered = SimpleNamespace(
+        idx=2, processor_kwargs={"input_ids": [1]}, rendered_text=None, image_refs=refs, image_fallback=fallback
+    )
+    grid = torch.tensor([[1, 1, 1], [1, 1, 1], [1, 1, pixel_rows - 2]])
+    pixels = torch.zeros(pixel_rows, 3, dtype=torch.bfloat16)
+    inputs = {"pixel_values": pixels, "image_grid_thw": grid, SFT_HF_IMAGE_REBUILD_SUPPORTED: True}
+    result, descriptor = transport.split(inputs, rendered, "test")
+    assert result["image_grid_thw"] is grid
+    if use_refs:
+        assert descriptor["image_refs"] == ["first.jpg", uri, uri]
+        assert "pixel_values" not in result
+    else:
+        assert descriptor is None
+        assert result["pixel_values"] is pixels
