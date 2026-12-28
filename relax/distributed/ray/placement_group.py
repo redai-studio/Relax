@@ -65,6 +65,14 @@ class InfoActor:
         return ray.util.get_node_ip_address(), ray_get_device_ids()[0]
 
 
+_DEFAULT_INFO_ACTOR = InfoActor
+
+
+@ray.remote(num_cpus=0)
+def _probe_ip_and_gpu_id():
+    return ray.util.get_node_ip_address(), ray_get_device_ids()[0]
+
+
 def sort_key(x):
     index, node_identifier, gpu_id = x
     # Sort by node IP number and then by GPU ID
@@ -136,17 +144,31 @@ def create_placement_group(
         # Submit the real resource demand before waiting for elastic workers.
         ray.get(pg.ready(), timeout=timeout)
         accelerator_kwargs = {"num_gpus": 1} if detected_accel == "CPU" else get_ray_accelerator_kwargs(1)
-        for i in range(num_bundles):
-            info_actors.append(
-                InfoActor.options(
+        if InfoActor is _DEFAULT_INFO_ACTOR:
+            # Fast path: stateless tasks avoid spawning & killing N InfoActor processes.
+            probe_refs = [
+                _probe_ip_and_gpu_id.options(
                     scheduling_strategy=PlacementGroupSchedulingStrategy(
                         placement_group=pg,
                         placement_group_bundle_index=i,
                     ),
                     **accelerator_kwargs,
                 ).remote()
-            )
-        gpu_ids = ray.get([actor.get_ip_and_gpu_id.remote() for actor in info_actors], timeout=timeout)
+                for i in range(num_bundles)
+            ]
+            gpu_ids = ray.get(probe_refs, timeout=timeout)
+        else:
+            for i in range(num_bundles):
+                info_actors.append(
+                    InfoActor.options(
+                        scheduling_strategy=PlacementGroupSchedulingStrategy(
+                            placement_group=pg,
+                            placement_group_bundle_index=i,
+                        ),
+                        **accelerator_kwargs,
+                    ).remote()
+                )
+            gpu_ids = ray.get([actor.get_ip_and_gpu_id.remote() for actor in info_actors], timeout=timeout)
     except BaseException:
         try:
             remove_placement_group(pg)
@@ -202,6 +224,8 @@ def create_rollout_manager(args, pg, data_source=None, runtime_env=None):
         for node in ray.nodes()
     )
 
+    from relax.utils.config_serialization import dehydrate_config
+
     rollout_manager = RolloutManager.options(
         **with_control_plane_affinity(
             args,
@@ -215,7 +239,7 @@ def create_rollout_manager(args, pg, data_source=None, runtime_env=None):
                 ),
             },
         )
-    ).remote(args, pg, data_source=data_source)
+    ).remote(dehydrate_config(args), pg, data_source=data_source)
 
     # Add timeout protection to prevent indefinite blocking during initialization
     # The timeout is set to 120 seconds to allow sufficient time for:
@@ -261,8 +285,16 @@ def create_rollout_manager(args, pg, data_source=None, runtime_env=None):
         ray.get(rollout_manager.check_weights.remote(action="snapshot"))
         ray.get(rollout_manager.check_weights.remote(action="reset_tensors"))
 
+    from relax.utils.config_serialization import can_skip_initial_colocate_weight_sync
+
     if args.offload_rollout:
-        ray.get(rollout_manager.offload.remote())
+        if can_skip_initial_colocate_weight_sync(args):
+            logger.info(
+                "Skipping initial Rollout offload after startup (colocate step 0 shares identical HF weights "
+                "and proceeds directly to rollout)."
+            )
+        else:
+            ray.get(rollout_manager.offload.remote())
 
     return rollout_manager, num_rollout_per_epoch
 

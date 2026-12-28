@@ -79,9 +79,39 @@ from relax.utils.training.ppo_utils import validate_ppo_config
 from relax.utils.utils import compute_dp_size, recovery_load_path
 
 
+@ray.remote(num_cpus=0, num_gpus=0)
+class _ColocateStartupGate:
+    """Lightweight async barrier coordinating GPU phases during colocate startup.
+
+    Allows Rollout to run its entire CPU preparation (Serve replica,
+    RolloutManager, router launch, SGLangEngine actor scheduling, port
+    allocation, and SGLang subprocess imports) concurrently with Actor
+    initialization, blocking only immediately before SGLang allocates GPU memory
+    until Actor finishes offloading.
+    """
+
+    def __init__(self) -> None:
+        self._event = asyncio.Event()
+        self._error: str | None = None
+
+    def open(self) -> None:
+        self._event.set()
+
+    def fail(self, error: str) -> None:
+        self._error = error
+        self._event.set()
+
+    async def wait(self) -> None:
+        await self._event.wait()
+        if self._error is not None:
+            raise RuntimeError(f"Colocate GPU startup aborted because actor failed: {self._error}")
+
+
 def create_data_source_actor(config: Namespace, data_source_cls: Any) -> Any:
+    from relax.utils.config_serialization import dehydrate_config
+
     actor_cls = ray.remote(num_cpus=1)(data_source_cls)
-    return actor_cls.options(**with_control_plane_affinity(config)).remote(config)
+    return actor_cls.options(**with_control_plane_affinity(config)).remote(dehydrate_config(config))
 
 
 def _needs_rollout_manager_setup(serve_dict: dict) -> bool:
@@ -275,6 +305,7 @@ class Controller:
         # SFT: fill in num_rollout / num_rollout_per_epoch before any actor
         # is launched (RL is resolved later in placement_group.py).
         self._sft_line_offsets_cache = resolve_sft_num_rollout(self.config)
+        self._precreated_shared_pg = None
 
         try:
             if state_name := getattr(config, "_genrm_rollout_state_name", None):
@@ -293,15 +324,54 @@ class Controller:
 
             self.requires_clean_shutdown = replay_data_manager.uses_references
             replay_data_manager.start_run()
-            self._initialize_data_system()
-            self._inference_recovery = self._create_inference_recovery_state()
-            self.dcs, self.config.coordinator_url = create_dcs_deployment(
-                ray_actor_options=with_control_plane_affinity(config, {"num_cpus": 1})
-            )
+            # Initialize independent control-plane services (TransferQueue, DCSCoordinator,
+            # MetricsService) and colocate GPU placement group in parallel to hide cold-start latency.
+            from relax.engine.sft.runtime import is_offline_mode
 
             self._metrics_service_enabled = getattr(config, "use_metrics_service", False)
-            if self._metrics_service_enabled:
-                self._deploy_metrics_service()
+            dcs_options = with_control_plane_affinity(config, {"num_cpus": 1})
+            can_precreate_shared_pg = (
+                getattr(config, "colocate", False)
+                and not getattr(config, "hybrid", False)
+                and not getattr(config, "debug_train_only", False)
+                and not getattr(config, "debug_rollout_only", False)
+                and not is_offline_mode(config)
+                and not getattr(config, "opd_teacher_model_path", None)
+                and not getattr(config, "opd_teacher_load", None)
+                and isinstance(getattr(config, "resource", None), dict)
+                and "actor" in config.resource
+                and "rollout" in config.resource
+            )
+            if can_precreate_shared_pg:
+                actor_gpus = config.resource["actor"][1]
+                accel_resource = device_utils.get_ray_accelerator_name()
+                if accel_resource == "CPU":
+                    accel_resource = "GPU"
+                avail_gpus = int(ray.cluster_resources().get(accel_resource, 0))
+                if actor_gpus > avail_gpus and not elastic_rollout_enabled(config):
+                    can_precreate_shared_pg = False
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ctrl_pool:
+                tq_fut = ctrl_pool.submit(self._initialize_data_system)
+                dcs_fut = ctrl_pool.submit(create_dcs_deployment, ray_actor_options=dcs_options)
+                metrics_fut = ctrl_pool.submit(self._deploy_metrics_service) if self._metrics_service_enabled else None
+                pg_fut = None
+                if can_precreate_shared_pg:
+                    from relax.distributed.ray.placement_group import ELASTIC_PLACEMENT_TIMEOUT_S
+
+                    pg_fut = ctrl_pool.submit(
+                        create_placement_group,
+                        num_gpus=config.resource["actor"][1],
+                        node_group_affinity=config.enable_affinity,
+                        timeout=ELASTIC_PLACEMENT_TIMEOUT_S if elastic_rollout_enabled(config) else None,
+                    )
+                tq_fut.result()
+                self._inference_recovery = self._create_inference_recovery_state()
+                self.dcs, self.config.coordinator_url = dcs_fut.result()
+                if metrics_fut is not None:
+                    metrics_fut.result()
+                if pg_fut is not None:
+                    self._precreated_shared_pg = pg_fut.result()
 
             if self.config.use_agentic_rollout and not self.config.debug_train_only:
                 deploy_agentic_chat_api_services(
@@ -334,6 +404,12 @@ class Controller:
             else:
                 logger.info("Global health check system disabled (use --use-health-check to enable)")
         except BaseException:
+            if self._precreated_shared_pg is not None:
+                try:
+                    remove_placement_group(self._precreated_shared_pg[0])
+                except Exception:
+                    pass
+                self._precreated_shared_pg = None
             if self._driver_owns_shutdown:
                 # The entrypoint cleans up this instance under its shutdown watchdog.
                 raise
@@ -727,6 +803,7 @@ class Controller:
         to configured backends (TensorBoard, W&B, ClearML). It must be deployed
         before other services so they can connect to it during initialization.
         """
+        from relax.utils.config_serialization import dehydrate_config
         from relax.utils.metrics.service import MetricsService
 
         deployment = MetricsService.options(
@@ -734,7 +811,7 @@ class Controller:
         ).bind(
             healthy=self._health_manager.status,
             pg=None,
-            config=self.config,
+            config=dehydrate_config(self.config, strip_torch=True),
             role="metrics",
         )
         serve.run(deployment, name="metrics", route_prefix="/metrics")
@@ -875,6 +952,11 @@ class Controller:
                 # Only rollout workers need this live Ray handle.
                 service_config = copy.copy(self.config)
                 service_config._opd_shared_teacher_manager = self._teacher_manager[0]
+            colocate_gate = getattr(self, "_colocate_gpu_gate", None)
+            if colocate_gate is not None and str(role) in ("actor", "rollout"):
+                if service_config is self.config:
+                    service_config = copy.copy(self.config)
+                service_config._colocate_gpu_gate = colocate_gate
             service = Service(
                 cls,
                 role=role,
@@ -931,7 +1013,38 @@ class Controller:
         self._startup_abort_event.clear()
         executor = None
         try:
-            if self.config.fully_async:
+            role_names = [str(args[0]) for args in task_args]
+            can_pipeline_colocate = (
+                not self.config.fully_async
+                and phase == ServiceStartupPhase.DEPLOY
+                and len(task_args) == 2
+                and set(role_names) == {"actor", "rollout"}
+                and getattr(self.config, "colocate", False)
+                and not getattr(self.config, "hybrid", False)
+            )
+            colocate_gate = None
+            if can_pipeline_colocate:
+                colocate_gate = _ColocateStartupGate.options(
+                    **with_control_plane_affinity(self.config, {"num_cpus": 0, "num_gpus": 0})
+                ).remote()
+                self._colocate_gpu_gate = colocate_gate
+                logger.info(
+                    "Using two-phase pipelined colocate deploy (Actor + Rollout CPU startup in parallel, "
+                    "GPU launch gated on Actor offload)"
+                )
+
+                def _gated_task(*args):
+                    role, service, error = task(*args)
+                    if str(role) == "actor" and colocate_gate is not None:
+                        if error is None:
+                            colocate_gate.open.remote()
+                        else:
+                            colocate_gate.fail.remote(str(error))
+                    return role, service, error
+
+                executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(task_args))
+                futures = {executor.submit(_gated_task, *args): args[0] for args in task_args}
+            elif self.config.fully_async:
                 logger.info(f"Using parallel service {phase.value} mode with {len(task_args)} services")
                 executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(task_args))
                 futures = {executor.submit(task, *args): args[0] for args in task_args}
@@ -982,6 +1095,14 @@ class Controller:
             self._startup_abort_event.clear()
             return services
         finally:
+            gate = getattr(self, "_colocate_gpu_gate", None)
+            if gate is not None:
+                self._colocate_gpu_gate = None
+                try:
+                    gate.fail.remote("startup phase ended")
+                    ray.kill(gate)
+                except Exception:
+                    pass
             if executor is not None:
                 # A sibling may still be blocked in serve.run(). Let the driver
                 # handle the failure and tear down Serve instead of joining it.
@@ -1317,13 +1438,17 @@ class Controller:
         if teacher_pg is not None:
             shared_pg = teacher_pg
         elif actor_rollout_colocate and not self.config.hybrid:
-            from relax.distributed.ray.placement_group import ELASTIC_PLACEMENT_TIMEOUT_S
+            if self._precreated_shared_pg is not None:
+                shared_pg = self._precreated_shared_pg
+                self._precreated_shared_pg = None
+            else:
+                from relax.distributed.ray.placement_group import ELASTIC_PLACEMENT_TIMEOUT_S
 
-            shared_pg = create_placement_group(
-                num_gpus=self.config.resource[ROLES.actor][1],
-                node_group_affinity=self.config.enable_affinity,
-                timeout=ELASTIC_PLACEMENT_TIMEOUT_S if elastic_rollout_enabled(self.config) else None,
-            )
+                shared_pg = create_placement_group(
+                    num_gpus=self.config.resource[ROLES.actor][1],
+                    node_group_affinity=self.config.enable_affinity,
+                    timeout=ELASTIC_PLACEMENT_TIMEOUT_S if elastic_rollout_enabled(self.config) else None,
+                )
         else:
             shared_pg = None
 

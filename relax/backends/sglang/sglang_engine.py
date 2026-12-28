@@ -512,6 +512,46 @@ def _run_scheduler_with_reply_forwarder(
     return scheduler_entrypoint(*args, **kwargs)
 
 
+def _run_scheduler_with_colocate_gate(
+    *args: Any,
+    scheduler_entrypoint: Callable[..., Any] | None = None,
+    gate_prefix: str = "",
+    **kwargs: Any,
+) -> Any:
+    """Import SGLang scheduler eagerly (CPU-only) and wait on the local gate file
+    right before entering ``run_scheduler_process`` (which allocates GPU memory).
+    """
+    if scheduler_entrypoint is None:
+        from sglang.srt.managers.scheduler import run_scheduler_process
+
+        scheduler_entrypoint = run_scheduler_process
+    # Pre-import model_runner while waiting on CPU so GPU handoff starts immediately.
+    try:
+        import sglang.srt.model_executor.model_runner  # noqa: F401
+    except Exception:
+        pass
+
+    if gate_prefix:
+        ready_path = f"{gate_prefix}.ready"
+        err_path = f"{gate_prefix}.err"
+        t_wait = time.monotonic()
+        while not os.path.exists(ready_path):
+            if os.path.exists(err_path):
+                err_msg = ""
+                try:
+                    with open(err_path, encoding="utf-8") as f:
+                        err_msg = f.read().strip()
+                except OSError:
+                    pass
+                raise RuntimeError(f"Colocate GPU startup aborted while waiting for Actor offload: {err_msg}")
+            time.sleep(0.05)
+        waited = time.monotonic() - t_wait
+        if waited > 0.1:
+            logger.info("Colocate GPU gate opened after %.2fs wait in scheduler; proceeding to GPU init", waited)
+
+    return scheduler_entrypoint(*args, **kwargs)
+
+
 def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, reference_publication: bool = False):
     """Launch the server with the capture hooks configured by its engine.
 
@@ -581,6 +621,13 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
                     forwarder_module=mod_name,
                     scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
                 )
+    colocate_gate_prefix = os.environ.get("RELAX_COLOCATE_GPU_GATE_FILE", "")
+    if colocate_gate_prefix:
+        launch_kwargs["run_scheduler_process_func"] = functools.partial(
+            _run_scheduler_with_colocate_gate,
+            scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
+            gate_prefix=colocate_gate_prefix,
+        )
     endpoint = os.environ.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
     if endpoint and getattr(server_args, "enable_trace", False):
         server_args.otlp_traces_endpoint = endpoint
@@ -687,6 +734,7 @@ def _wait_server_healthy(base_url, api_key, is_process_alive, timeout=None):
             )
 
     with requests.Session() as session:
+        attempt = 0
         while True:
             _check_deadline("health_generate")
             try:
@@ -699,9 +747,11 @@ def _wait_server_healthy(base_url, api_key, is_process_alive, timeout=None):
             if not is_process_alive():
                 raise Exception("Server process terminated unexpectedly.")
 
-            time.sleep(2)
+            time.sleep(min(0.5, 0.15 + 0.05 * attempt))
+            attempt += 1
 
         # use flush_cache to make sure the working queue is empty, so that we can do offload
+        attempt = 0
         while True:
             _check_deadline("flush_cache")
             try:
@@ -714,7 +764,8 @@ def _wait_server_healthy(base_url, api_key, is_process_alive, timeout=None):
             if not is_process_alive():
                 raise Exception("Server process terminated unexpectedly.")
 
-            time.sleep(2)
+            time.sleep(min(0.5, 0.15 + 0.05 * attempt))
+            attempt += 1
 
 
 class SGLangEngine(RayActor):
@@ -1155,8 +1206,76 @@ class SGLangEngine(RayActor):
             server_args.disaggregation_bootstrap_port if self.worker_type == "prefill" else None
         )
         self._router_dp_size = server_args.dp_size
-        self.process = launch_server_process(server_args, reference_publication=reference_publication)
+        gpu_gate = getattr(self.args, "_colocate_gpu_gate", None)
+        gate_prefix: str | None = None
+        if gpu_gate is not None:
+            # When CUDA IPC multimodal transport is active, SGLang's TokenizerManager
+            # allocates a GPU IPC pool before launching the scheduler, so wait on
+            # the gate before spawning the server process. For text-only models
+            # (no CUDA IPC pool), spawn all CPU processes concurrently and gate
+            # strictly inside the scheduler right before GPU allocation.
+            if getattr(server_args, "mm_feature_transport", None) == "cuda_ipc":
+                logger.info(
+                    "Waiting for colocate GPU startup gate before launching SGLang server "
+                    "(mm_feature_transport=cuda_ipc allocates GPU memory in TokenizerManager)..."
+                )
+                ray.get(gpu_gate.wait.remote())
+            else:
+                gate_prefix = f"/tmp/relax_colocate_gpu_gate_{os.getpid()}_{self.rank}_{int(time.time() * 1000)}"
+                for suffix in (".ready", ".err"):
+                    try:
+                        os.remove(f"{gate_prefix}{suffix}")
+                    except OSError:
+                        pass
+                os.environ["RELAX_COLOCATE_GPU_GATE_FILE"] = gate_prefix
 
+                def _bridge_colocate_gate(gate_handle: Any, prefix: str) -> None:
+                    try:
+                        ray.get(gate_handle.wait.remote())
+                        tmp = f"{prefix}.ready.tmp"
+                        with open(tmp, "w", encoding="utf-8") as f:
+                            f.write("ok")
+                        os.replace(tmp, f"{prefix}.ready")
+                    except Exception as exc:
+                        tmp = f"{prefix}.err.tmp"
+                        try:
+                            with open(tmp, "w", encoding="utf-8") as f:
+                                f.write(str(exc))
+                            os.replace(tmp, f"{prefix}.err")
+                        except OSError:
+                            pass
+
+                threading.Thread(
+                    target=_bridge_colocate_gate,
+                    args=(gpu_gate, gate_prefix),
+                    daemon=True,
+                    name=f"colocate-gate-rank-{self.rank}",
+                ).start()
+                logger.info(
+                    "Launching SGLang CPU server concurrently; GPU init gated on Actor offload (%s)", gate_prefix
+                )
+
+        # Strip Megatron-LM from SGLang subprocess PYTHONPATH to avoid accidental
+        # Megatron-FSDP / TransformerEngine / JAX imports inside inference workers.
+        orig_pythonpath = os.environ.get("PYTHONPATH")
+        if orig_pythonpath:
+            filtered_pp = os.pathsep.join(p for p in orig_pythonpath.split(os.pathsep) if p and "Megatron-LM" not in p)
+            os.environ["PYTHONPATH"] = filtered_pp
+        try:
+            self.process = launch_server_process(server_args, reference_publication=reference_publication)
+        finally:
+            if orig_pythonpath is not None:
+                os.environ["PYTHONPATH"] = orig_pythonpath
+            if gate_prefix is not None:
+                os.environ.pop("RELAX_COLOCATE_GPU_GATE_FILE", None)
+                for suffix in (".ready", ".err", ".ready.tmp", ".err.tmp"):
+                    try:
+                        os.remove(f"{gate_prefix}{suffix}")
+                    except OSError:
+                        pass
+
+        if hasattr(self.args, "_colocate_gpu_gate"):
+            self.args._colocate_gpu_gate = None
         bootstrap_port = self._router_bootstrap_port
         # Only register to router if skip_router_registration=False
         if not self._skip_router_registration:
@@ -2799,6 +2918,14 @@ def _compute_server_args(
     # Use CUDA IPC only for engines confined to one node; multi-node engines
     # retain SGLang's auto policy, including CUDA VMM where supported. SGLang
     # rejects CUDA IPC on ROCm, so ROCm engines always keep the auto policy.
+    # For real on-disk text-only checkpoints, skip CUDA IPC to avoid reserving
+    # a 1024 MiB multimodal IPC GPU pool inside TokenizerManager.
+    model_path = kwargs.get("model_path")
+    is_known_text_only = False
+    if isinstance(model_path, str) and os.path.isdir(model_path):
+        from relax.utils.misc import resolve_is_vl_model
+
+        is_known_text_only = not resolve_is_vl_model(None, model_path)
     if (
         "mm_feature_transport" in server_arg_fields
         and "mm_feature_transport" not in (sglang_overrides or {})
@@ -2806,6 +2933,7 @@ def _compute_server_args(
         and kwargs["nnodes"] == 1
         and not device_utils.is_rocm
         and (kwargs.get("device") or ("npu" if device_utils.is_npu_available else "cuda")) == "cuda"
+        and not is_known_text_only
     ):
         kwargs["mm_feature_transport"] = "cuda_ipc"
 
@@ -2858,6 +2986,62 @@ def _compute_server_args(
     ):
         # Breakable is SGLang's default prefill backend on CUDA, but it is incompatible with memory saver mode.
         kwargs["cuda_graph_backend_prefill"] = "disabled"
+
+    # Auto-bound decode CUDA graph capture max batch size when the user did not
+    # specify --sglang-cuda-graph-max-bs(-decode) explicitly. Capturing 36 graphs
+    # up to bs=256 takes ~10-30s on small models even when each engine only ever
+    # serves a small number of concurrent rollout/eval requests.
+    cg_max_bs_field = (
+        "cuda_graph_max_bs_decode"
+        if "cuda_graph_max_bs_decode" in server_arg_fields
+        else ("cuda_graph_max_bs" if "cuda_graph_max_bs" in server_arg_fields else None)
+    )
+    if (
+        is_policy_engine
+        and cg_max_bs_field is not None
+        and kwargs.get(cg_max_bs_field) is None
+        and kwargs.get("cuda_graph_bs_decode") is None
+        and kwargs.get("cuda_graph_bs") is None
+        and kwargs.get("cuda_graph_config") is None
+        and not kwargs.get("disable_cuda_graph", False)
+        and not kwargs.get("disable_decode_cuda_graph", False)
+        and not getattr(args, "use_agentic_rollout", False)
+        and not getattr(args, "partial_rollout", False)
+        and not getattr(args, "rollout_external", False)
+        and getattr(args, "sglang_config", None) is None
+        and os.environ.get("RELAX_AUTO_CUDA_GRAPH_MAX_BS", "1") != "0"
+    ):
+        import math
+
+        rollout_bs = getattr(args, "rollout_batch_size", None)
+        n_samples = getattr(args, "n_samples_per_prompt", 1) or 1
+        total_rollout_gpus = getattr(args, "rollout_num_gpus", None)
+        if not total_rollout_gpus and isinstance(getattr(args, "resource", None), dict):
+            rollout_res = args.resource.get("rollout")
+            if isinstance(rollout_res, (list, tuple)) and len(rollout_res) >= 2:
+                total_rollout_gpus = rollout_res[1]
+        gpus_per_eng = num_gpus_per_engine or getattr(args, "rollout_num_gpus_per_engine", 1) or 1
+        if rollout_bs and total_rollout_gpus:
+            num_engines = max(1, int(total_rollout_gpus) // int(gpus_per_eng))
+            peak_reqs = int(rollout_bs) * int(n_samples)
+            if getattr(args, "eval_prompt_data", None):
+                eval_bs = getattr(args, "eval_batch_size", None) or rollout_bs
+                eval_n = getattr(args, "n_samples_per_eval_prompt", 1) or 1
+                peak_reqs = max(peak_reqs, int(eval_bs) * int(eval_n))
+            per_engine_peak = math.ceil(peak_reqs / num_engines)
+            # 2x load-imbalance headroom, rounded up to a multiple of 8, clamped to [16, 256].
+            auto_max_bs = min(256, max(16, ((per_engine_peak * 2 + 7) // 8) * 8))
+            if auto_max_bs < 256:
+                kwargs[cg_max_bs_field] = auto_max_bs
+                if rank == 0:
+                    logger.info(
+                        "Auto-tuned sglang %s=%d (peak_reqs=%d across %d engines; set --sglang-%s to override)",
+                        cg_max_bs_field,
+                        auto_max_bs,
+                        peak_reqs,
+                        num_engines,
+                        cg_max_bs_field.replace("_", "-"),
+                    )
 
     # for compatibility with old args
     if len(unused_keys) > 0:

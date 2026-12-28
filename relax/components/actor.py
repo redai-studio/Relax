@@ -76,6 +76,9 @@ class Actor(Base):
         super().__init__()
 
         self.config = config
+        self._colocate_gpu_gate = getattr(config, "_colocate_gpu_gate", None)
+        if hasattr(config, "_colocate_gpu_gate"):
+            config._colocate_gpu_gate = None
         self._lock = threading.RLock()
         self.healthy = healthy
         self.role = role
@@ -107,6 +110,15 @@ class Actor(Base):
             with_opd_teacher=self.config.opd_teacher_load,
         )
 
+        # In pipelined colocate startup, Actor GPU workers have now finished
+        # offloading (`sleep()`). Open the GPU gate immediately so Rollout
+        # engines start GPU init while Ray Serve finalizes Actor's HTTP route.
+        colocate_gate = self._colocate_gpu_gate
+        if colocate_gate is not None:
+            self._colocate_gpu_gate = None
+            with suppress(Exception):
+                colocate_gate.open.remote()
+
         assert len(set(self.steps)) == 1
         configured_step = self.config.start_rollout_id
         self.config.start_rollout_id = _resolve_start_rollout_id(
@@ -137,7 +149,15 @@ class Actor(Base):
 
         # The backend owns sync and offload lifecycles. SFT syncs before predict.
         if (not self.config.fully_async or self.config.hybrid) and not is_offline_mode(self.config):
-            self.actor_model.update_weights()
+            from relax.utils.config_serialization import can_skip_initial_colocate_weight_sync
+
+            if can_skip_initial_colocate_weight_sync(self.config, starting_step=self.step):
+                self._logger.info(
+                    "Skipping redundant initial colocate weight sync at step 0 "
+                    "(SGLang already loaded identical HF checkpoint weights)."
+                )
+            else:
+                self.actor_model.update_weights()
 
     def rebind_rollout_manager(self, rollout_manager: Any) -> None:
         """Replace the inference target while the original training workers are
