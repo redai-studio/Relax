@@ -76,6 +76,7 @@ skill when they disagree.
 - Protected Sessions bypass later partial aborts while their active process timeout continues; step close waits for
   protected Groups to finalize.
 - A progress bar at 100% proves target finalized Sessions, not complete resident cleanup.
+- `relax/agentic/**` and external agent harnesses must stay model-agnostic. Reject model-name conditionals in `relax/agentic/**`, per-model adapters duplicated in a harness, and monkey-patches of `SessionShard` or runtime; model-specific encoding, parsing, SGLang launch, and visible-content span behavior belongs in Relax's `model_assets` registry (`skills/agentic-rollout/references/model-dispatch.md`).
 
 ## Failure Routing
 
@@ -118,4 +119,5 @@ scale or failure.
 - `relax/agentic/session/state.py`
 - `relax/agentic/runner/ipc.py`
 - `relax/utils/arguments.py`
+- `relax/utils/model_assets.py`
 - `docs/en/guide/agentic-rollout.md`

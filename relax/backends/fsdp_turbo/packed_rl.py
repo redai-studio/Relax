@@ -103,8 +103,8 @@ def packed_response_log_probs(
         [data["tokens"][i][:length].reshape(1, -1) for i, length in zip(indices, layout.lengths)], dim=1
     ).to(device=device, dtype=torch.long)
     if routing_replay is not None:
-        # Rows follow the same document order as ``ids``; the controller raises
-        # for CP>1 until CP sharding is implemented.
+        # Rows follow the same document order as ``ids``; the layout shards
+        # them to this rank's Ulysses CP slice.
         routing_replay.begin_packed(
             data,
             indices,
@@ -112,6 +112,7 @@ def packed_response_log_probs(
             device,
             rollout_id=rollout_id,
             cp_size=size,
+            layout=layout,
         )
     targets = torch.full_like(ids, -100)
     mtp_mask = torch.zeros_like(ids, dtype=torch.bool)

@@ -43,7 +43,7 @@ COOLDOWN_S = 5.0
 LIVE_SIX = [(f"192.0.2.{i}", 16001) for i in range(6)]
 LIVE_FIVE = LIVE_SIX[:5]  # one engine retired; the manager compacts the list
 REBUILT = ("192.0.2.5", 16007)  # rank 5 back after recovery, on a fresh port
-REBUILT_ON_NEW_PORT = LIVE_FIVE + [REBUILT]
+REBUILT_ON_NEW_PORT = [*LIVE_FIVE, REBUILT]
 
 
 class _Replica:

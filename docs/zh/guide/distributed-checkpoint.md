@@ -356,7 +356,7 @@ asyncio.run(main())
 辅助函数：
 
 ```python
-from relax.distributed.checkpoint_service.client import create_client
+from relax.distributed.checkpoint_service.client.engine import create_client
 
 # 创建并启动客户端
 client = await create_client(

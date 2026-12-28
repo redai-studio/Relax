@@ -21,6 +21,61 @@ from tests.cpu.backends.sglang.test_router_registration import sglang_engine_mod
 
 
 @pytest.mark.parametrize(
+    ("policy", "overrides", "error"),
+    [
+        (True, {}, None),
+        (False, {}, None),
+        (True, {"load_format": "auto"}, "dummy initialization"),
+        (True, {"model_path": "other"}, "model_path"),
+    ],
+)
+def test_qwen4_ple_preload_is_scoped_to_policy_engines(
+    monkeypatch, sglang_engine_module, tmp_path, policy, overrides, error
+):
+    module = sglang_engine_module
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+    args = SimpleNamespace(
+        hf_checkpoint=str(tmp_path),
+        sglang_router_ip=None,
+        sglang_router_port=None,
+        rollout_external=False,
+        train_backend="megatron",
+        optimize_routing_replay=False,
+        sglang_external_model_package=None,
+        warm_hf_checkpoint_page_cache=False,
+        sglang_qwen4_preload_ple=True,
+        qwen_ple_skip_frozen_sync=True,
+        sglang_load_format="dummy",
+        _fsdp_turbo_policy_engine=policy,
+    )
+    engine = module.SGLangEngine(args, rank=0)
+    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+    monkeypatch.setattr(module, "ServerArgs", SimpleNamespace)
+    launch = Mock()
+    monkeypatch.setattr(module, "launch_server_process", launch)
+    server = dict(
+        host="localhost",
+        port=8001,
+        node_rank=0,
+        model_path=f"{tmp_path}/.",
+        load_format="dummy",
+        dp_size=1,
+        qwen4_preload_ple=True,
+    )
+    server.update(overrides)
+    monkeypatch.setattr(module, "_compute_server_args", lambda *a, **kw: (server, []))
+    monkeypatch.setattr(engine, "get_pid_and_node_id", lambda: {}, raising=False)
+    options = dict(skip_router_registration=True, skip_dcs_registration=True)
+    if error:
+        with pytest.raises(ValueError, match=error):
+            engine.init("localhost:8000", 8001, 8002, **options)
+        launch.assert_not_called()
+        return
+    engine.init("localhost:8000", 8001, 8002, **options)
+    assert vars(launch.call_args.args[0]).get("qwen4_preload_ple", False) is policy
+
+
+@pytest.mark.parametrize(
     ("role", "loss_type", "lora_rank", "merged", "expected"),
     [
         ("other_model", "policy_loss", 0, False, "1"),
@@ -1298,6 +1353,7 @@ def test_expert_sync_version_commit_does_not_abort_again(monkeypatch, sglang_eng
     ("runtime", "accelerator", "local_engine", "expected_backend"),
     [
         ({}, "cuda", True, "triton"),
+        ({"quantization": "fp8"}, "cuda", True, "auto"),
         ({"moe_runner_backend": "triton"}, "cuda", True, "triton"),
         ({"moe_runner_backend": "flashinfer_trtllm"}, "cuda", True, "flashinfer_trtllm"),
         ({"moe_runner_backend": "triton_kernel"}, "cuda", True, "triton_kernel"),
@@ -1981,3 +2037,21 @@ def test_normal_engine_reuses_server_admin_key_for_control_requests(
     monkeypatch.setattr(module.requests, "post", post)
     engine._make_request("begin_weight_update", {})
     assert post.call_args.kwargs.get("headers") == expected_headers
+
+
+@pytest.mark.parametrize(
+    ("override", "error"),
+    [
+        ({"load_format": "dummy"}, "auto loading"),
+        ({"enable_weights_cpu_backup": False}, "CPU backup"),
+        ({"model_path": "other"}, "policy engine"),
+    ],
+)
+def test_frozen_ple_rejects_incompatible_policy_before_launch(sglang_engine_module, tmp_path, override, error):
+    engine = object.__new__(sglang_engine_module.SGLangEngine)
+    engine._is_scaled_out = False
+    engine.is_policy_engine = True
+    engine.args = SimpleNamespace(rollout_load_frozen_ple_from_hf=True, hf_checkpoint=str(tmp_path))
+    server_args = {"load_format": "auto", "enable_weights_cpu_backup": True, "model_path": str(tmp_path)}
+    with pytest.raises(ValueError, match=error):
+        engine._init_normal(server_args | override)

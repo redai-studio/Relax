@@ -18,11 +18,34 @@ PROMPT_DATA="${PROMPT_DATA:-${DATA_DIR}/${TRAIN_FILE:-train.parquet}}"
 PROJECT_NAME="${PROJECT_NAME:-Relax/sft/kimi-k3.1-pro}"
 EXP_NAME="${EXP_NAME:-kimi-k3.1-pro-sft}"
 NUM_STEPS="${NUM_ROLLOUT-${NUM_STEPS-1000}}"
-MAX_TOKENS_PER_GPU="${MAX_TOKENS_PER_GPU:-1024}"
+MAX_TOKENS_PER_GPU="${MAX_TOKENS_PER_GPU:-8192}"
 FREEZE_VISION_TOWER="${FREEZE_VISION_TOWER:-1}"
 EVAL_INTERVAL="${EVAL_INTERVAL:-0}"
 export RAW_TEXT="${RAW_TEXT:-0}"
 NUM_GPUS="${NUM_GPUS:-128}"
+TP_SIZE="${TP_SIZE:-2}"
+PP_SIZE="${PP_SIZE:-4}"
+CP_SIZE="${CP_SIZE:-4}"
+ETP_SIZE="${ETP_SIZE:-1}"
+EP_SIZE="${EP_SIZE:-$((NUM_GPUS / (PP_SIZE * ETP_SIZE)))}"
+if (( NUM_GPUS % (TP_SIZE * PP_SIZE * CP_SIZE) != 0 )); then
+    echo "Invalid parallelism: NUM_GPUS=${NUM_GPUS} must be divisible by TP*PP*CP=$((TP_SIZE * PP_SIZE * CP_SIZE))" >&2
+    exit 1
+fi
+if (( EP_SIZE < 1 || NUM_GPUS % (ETP_SIZE * EP_SIZE * PP_SIZE) != 0 )); then
+    echo "Invalid expert parallelism: NUM_GPUS=${NUM_GPUS} must be divisible by ETP*EP*PP=$((ETP_SIZE * EP_SIZE * PP_SIZE))" >&2
+    exit 1
+fi
+# Preserve recipe/caller setting before ray-job.sh forces CUDA_DEVICE_MAX_CONNECTIONS=1.
+DEFAULT_CUDA_DEVICE_MAX_CONNECTIONS="$( [ "${TP_SIZE}" = 1 ] && echo 8 || echo 1 )"
+if [ -n "${KIMI_CUDA_DEVICE_MAX_CONNECTIONS:-}" ]; then
+    TARGET_CUDA_DEVICE_MAX_CONNECTIONS="${KIMI_CUDA_DEVICE_MAX_CONNECTIONS}"
+elif [ -z "${RELAX_ENTRYPOINT_MODE:-}" ] && [ -n "${CUDA_DEVICE_MAX_CONNECTIONS:-}" ]; then
+    TARGET_CUDA_DEVICE_MAX_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS}"
+else
+    TARGET_CUDA_DEVICE_MAX_CONNECTIONS="${DEFAULT_CUDA_DEVICE_MAX_CONNECTIONS}"
+fi
+export KIMI_CUDA_DEVICE_MAX_CONNECTIONS="${TARGET_CUDA_DEVICE_MAX_CONNECTIONS}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export MKL_NUM_THREADS="${MKL_NUM_THREADS:-4}"
 export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-4}"
@@ -73,9 +96,10 @@ SFT_ARGS=(
     --sft-oversize-strategy skip
     --sft-invalid-multimodal-strategy "${INVALID_MULTIMODAL_STRATEGY:-error}"
     --balance-data
+    --sft-packing-strategy "${SFT_PACKING_STRATEGY:-binpack}"
     --per-rank-fetch
     --sft-prefetch-num-workers 16
-    --sft-prefetch-buffer-size 256
+    --sft-prefetch-buffer-size "${SFT_PREFETCH_BUFFER_SIZE:-512}"
     --sft-tq-timeout-minutes 60
 )
 
@@ -135,37 +159,87 @@ if [ "${FREEZE_VISION_PROJECTION:-${RAW_TEXT}}" = 1 ]; then
     VISION_ARGS+=(--freeze-vision-projection)
 fi
 
+# Optimizer offload: full SFT defaults to chunked GPU-AdamW offload with bit-exact
+# FP32 param remainders to keep peak VRAM below the allocator retry cliff while leaving
+# ~1 TiB host RAM free; LoRA and RELAX_SKIP_NONFINITE_GRAD=1 runs fall back to CPU offload.
+SKIP_NONFINITE_ENABLED=$(python3 - <<'PYSKIP'
+import json, os
+env_map = json.loads(os.environ.get("TRAIN_ENV_VARS") or "{}")
+val = str(env_map.get("RELAX_SKIP_NONFINITE_GRAD", os.environ.get("RELAX_SKIP_NONFINITE_GRAD", "0")))
+print("1" if val == "1" else "0")
+PYSKIP
+)
+if [ -z "${OPTIMIZER_OFFLOAD_MODE:-}" ]; then
+    if [ "${KIMI_LORA:-0}" = 1 ] || [ "${SKIP_NONFINITE_ENABLED}" = 1 ]; then
+        OPTIMIZER_OFFLOAD_MODE="cpu"
+    else
+        OPTIMIZER_OFFLOAD_MODE="chunked"
+    fi
+fi
+if [ "${OPTIMIZER_OFFLOAD_MODE}" = "chunked" ]; then
+    OFFLOAD_ARGS=(
+        --chunked-optimizer-state-offload
+        --optimizer-state-offload-fraction "${OPTIMIZER_STATE_OFFLOAD_FRACTION:-${OPTIMIZER_OFFLOAD_FRACTION:-0.65}}"
+        --optimizer-state-offload-chunk-size-mb "${OPTIMIZER_STATE_OFFLOAD_CHUNK_SIZE_MB:-2048}"
+        --use-precision-aware-optimizer
+        --store-param-remainders
+        --main-grads-dtype "${MAIN_GRADS_DTYPE:-bf16}"
+        --empty-unused-memory-level "${EMPTY_UNUSED_MEMORY_LEVEL:-0}"
+    )
+elif [ "${OPTIMIZER_OFFLOAD_MODE}" = "cpu" ]; then
+    OFFLOAD_ARGS=(
+        --optimizer-cpu-offload
+        --overlap-cpu-optimizer-d2h-h2d
+        --use-precision-aware-optimizer
+        --main-grads-dtype "${MAIN_GRADS_DTYPE:-bf16}"
+        --optimizer-offload-fraction "${OPTIMIZER_OFFLOAD_FRACTION:-0.8}"
+    )
+else
+    echo "Unsupported OPTIMIZER_OFFLOAD_MODE=${OPTIMIZER_OFFLOAD_MODE} (expected chunked or cpu)" >&2
+    exit 1
+fi
+
+OVERLAP_ARGS=()
+if [ "${ENABLE_COMM_OVERLAP:-$([ "${KIMI_LORA:-0}" = 1 ] && echo 0 || echo 1)}" = 1 ]; then
+    OVERLAP_ARGS=(
+        --overlap-grad-reduce
+        --overlap-param-gather
+        --overlap-dispatch-backward-with-experts-wgrad
+    )
+    if [ "${ENABLE_MOE_ROUTER_FUSION:-1}" = 1 ]; then
+        OVERLAP_ARGS+=(--moe-router-fusion)
+    fi
+fi
+
 PERF_ARGS=(
-    --tensor-model-parallel-size "${TP_SIZE:-4}"
+    --tensor-model-parallel-size "${TP_SIZE}"
     --sequence-parallel
     "${VISION_ARGS[@]}"
-    --pipeline-model-parallel-size "${PP_SIZE:-4}"
-    --decoder-first-pipeline-num-layers "${PP_FIRST_LAYERS:-21}"
-    --decoder-last-pipeline-num-layers "${PP_LAST_LAYERS:-24}"
-    # Reuse the K3 128-GPU layout; validate K3.1 DSA on the target cluster.
-    --context-parallel-size "${CP_SIZE:-8}"
+    --pipeline-model-parallel-size "${PP_SIZE}"
+    --decoder-first-pipeline-num-layers "${PP_FIRST_LAYERS:-23}"
+    --decoder-last-pipeline-num-layers "${PP_LAST_LAYERS:-22}"
+    # Keep TP*CP=8 intra-node NVLink (TP2*CP4 on 128 GPUs -> DP4, EP32).
+    --context-parallel-size "${CP_SIZE}"
     --linear-cp-mode headwise
     --cp-partition-mode zigzag
     --data-pad-size-multiplier 128
     --calculate-per-token-loss
-    # 32 GPUs per PP stage (TP4*CP8*DP1) -> EP32, 896/32 = 28 experts/rank.
-    --expert-model-parallel-size "${EP_SIZE:-32}"
-    --expert-tensor-parallel-size "${ETP_SIZE:-1}"
+    # 32 GPUs per PP stage (TP2*CP4*DP4) -> EP32, 896/32 = 28 experts/rank.
+    --expert-model-parallel-size "${EP_SIZE}"
+    --expert-tensor-parallel-size "${ETP_SIZE}"
+
+    "${OVERLAP_ARGS[@]}"
 
     --recompute-granularity full
     --recompute-method uniform
     --recompute-num-layers 1
 
-    --optimizer-cpu-offload
-    --overlap-cpu-optimizer-d2h-h2d
-    --use-precision-aware-optimizer
-    --main-grads-dtype "${MAIN_GRADS_DTYPE:-bf16}"
-    --optimizer-offload-fraction "${OPTIMIZER_OFFLOAD_FRACTION:-0.8}"
+    "${OFFLOAD_ARGS[@]}"
 
     --disable-weights-backuper
     --cross-entropy-loss-fusion
     --sft-chunked-logits
-    --sft-logits-chunk-size "${SFT_LOGITS_CHUNK_SIZE:-256}"
+    --sft-logits-chunk-size "${SFT_LOGITS_CHUNK_SIZE:-2048}"
 
     "${DISPATCHER_ARGS[@]}"
 )
@@ -194,27 +268,40 @@ METRICS_ARGS=(
     --tb-experiment-name "${EXP_NAME}-${now}"
 )
 
+DSA_KERNEL_BACKEND="${DSA_KERNEL_BACKEND:-tilelang}"
 MISC_ARGS=(
     --attention-dropout 0.0
     --hidden-dropout 0.0
     --attention-backend "${ATTENTION_BACKEND:-flash}"
-    --dsa-kernel-backend tilelang
+    --dsa-kernel-backend "${DSA_KERNEL_BACKEND}"
     # rng.seed: 1234 in the recipe.
     --seed "${SEED:-1234}"
 )
 
 # Merge recipe defaults without discarding caller-provided worker settings.
 export TRAIN_ENV_VARS
-TRAIN_ENV_VARS=$(python3 - <<'PYENV'
+TRAIN_ENV_VARS=$(DSA_KERNEL_BACKEND="${DSA_KERNEL_BACKEND}" python3 - <<'PYENV'
 import json, os
+use_tilelang = os.environ.get("DSA_KERNEL_BACKEND", "tilelang") == "tilelang"
 values = {
+    "FLA_CACHE_RESULTS": "1",
     "FLA_TILELANG": "0", "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     "RELAX_KIMI_K31_EXPANDED_DSA_BACKEND": "core", "MEGATRON_SYNC_SAVE_BOUNDED_STAGING": "1",
+    "MEGATRON_SYNC_SAVE_STAGE_BYTES": "1073741824",
+    "TORCHINDUCTOR_COMPILE_THREADS": "1",
+    "TORCH_NCCL_AVOID_RECORD_STREAMS": "1",
+    "NVTE_FWD_LAYERNORM_SM_MARGIN": "16", "NVTE_BWD_LAYERNORM_SM_MARGIN": "16",
+    "RELAX_SFT_SELECTIVE_LOGITS": "1",
     "RELAX_KIMI_K3_FUSED_SITU": "1", "RELAX_KIMI_K3_FUSED_ATTN_RES": "1",
-    "RELAX_KIMI_K31_DSA_SELECTION_REUSE": "0", "RELAX_KIMI_K31_DSA_FUSED_INDEXER": "0",
+    "RELAX_KIMI_K31_DSA_SELECTION_REUSE": "1" if use_tilelang else "0",
+    # Fused indexer is validated on Blackwell (SM10) only; keep opt-in on this generic entrypoint.
+    "RELAX_KIMI_K31_DSA_FUSED_INDEXER": "0",
     "RELAX_KIMI_K31_DSA_QUERY_CHUNK_SIZE": "8192", "RELAX_KIMI_K3_EXPERT_SPLIT": "1",
 }
 values = {key: os.environ.get(key, default) for key, default in values.items()}
+values["CUDA_DEVICE_MAX_CONNECTIONS"] = os.environ["KIMI_CUDA_DEVICE_MAX_CONNECTIONS"]
+if "RELAX_SKIP_NONFINITE_GRAD" in os.environ:
+    values["RELAX_SKIP_NONFINITE_GRAD"] = os.environ["RELAX_SKIP_NONFINITE_GRAD"]
 values.update(json.loads(os.environ.get("TRAIN_ENV_VARS") or "{}"))
 if os.environ.get("KIMI_LORA") == "1":
     values["RELAX_LORA_SHARE_EXPERT_ADAPTERS"] = "false"
@@ -225,8 +312,8 @@ PYENV
 TRAIN_ARGS=(
     --train-env-vars "${TRAIN_ENV_VARS}"
     --resource "{\"sft\": [1, 0], \"actor\": [1, ${NUM_GPUS}]}"
-    --sft-max-in-flight-steps 1
-    --num-data-storage-units 16
+    --sft-max-in-flight-steps "${SFT_MAX_IN_FLIGHT_STEPS:-2}"
+    --num-data-storage-units "${NUM_DATA_STORAGE_UNITS:-32}"
     "${MODEL_ARGS[@]}"
     "${CKPT_ARGS[@]}"
     "${LORA_ARGS[@]}"
@@ -267,16 +354,25 @@ else:
     env.pop("RELAX_SFT_RAW_TEXT_CONCAT", None)
 if os.environ.get("KIMI_LORA") == "1":
     env["RELAX_LORA_SHARE_EXPERT_ADAPTERS"] = "false"
-worker_vars = (
-    "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "CLEARML_CONFIG_FILE", "RELAX_SFT_RAW_TEXT_CONCAT", "RELAX_LORA_SHARE_EXPERT_ADAPTERS"
+env["CUDA_DEVICE_MAX_CONNECTIONS"] = os.environ["KIMI_CUDA_DEVICE_MAX_CONNECTIONS"]
+env["NVIDIA_TF32_OVERRIDE"] = os.environ.get("NVIDIA_TF32_OVERRIDE", "1")
+passthrough_vars = (
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "CLEARML_CONFIG_FILE",
+    "NVIDIA_TF32_OVERRIDE",
+    "RELAX_SFT_RAW_TEXT_CONCAT",
+    "RELAX_LORA_SHARE_EXPERT_ADAPTERS",
 )
-for name in worker_vars:
+for name in passthrough_vars:
     if name in os.environ:
         env[name] = os.environ[name]
+propagate_vars = ("CUDA_DEVICE_MAX_CONNECTIONS", *passthrough_vars)
 propagate = env.get("RELAX_PROPAGATE_ENV_VARS", "").split(",")
 env["RELAX_PROPAGATE_ENV_VARS"] = ",".join(
     dict.fromkeys(
-        name for name in [*propagate, *worker_vars] if name and (name != "RELAX_SFT_RAW_TEXT_CONCAT" or os.environ.get("RAW_TEXT") == "1")
+        name for name in [*propagate, *propagate_vars] if name and (name != "RELAX_SFT_RAW_TEXT_CONCAT" or os.environ.get("RAW_TEXT") == "1")
     )
 )
 print(json.dumps(runtime))

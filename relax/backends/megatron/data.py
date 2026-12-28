@@ -523,6 +523,12 @@ def get_batch(
         data_iterator: Iterator providing micro-batch data.
         keys: List of keys to fetch from the iterator.
         pad_multiplier: Multiplier for padding size calculation (default: 128).
+        qkv_format: Attention layout, either packed sequences ("thd") or padded batch rows ("bshd").
+        allgather_cp: Give each CP rank a contiguous slice of the packed stream or of each batch row.
+        is_vl_model: Request unsplit inputs for vision-language models even on text-only batches.
+        pack_device: Device on which to prepack the batch. Defaults to the input tokens' device.
+        model_chunk: Pipeline chunk used to identify the output stage for sampling replay
+            and to bind replayed multimodal embeddings.
 
     Returns a dict including:
     - "tokens": torch.LongTensor of shape [1, T_padded] on the current CUDA device
@@ -530,7 +536,6 @@ def get_batch(
     - "packed_seq_params": PackedSeqParams with T-H-D settings (cu_seqlens on CUDA, dtype=int)
     Plus any other requested keys forwarded from the iterator.
     """
-
     assert "tokens" in keys
     sampling_reference = False
     if "rollout_sampling_mask_ids" in keys and get_args().use_rollout_sampling_replay:
@@ -1222,7 +1227,6 @@ def gather_log_data(
     step derived from `rollout_id` and batch sizes. Returns the reduced dict on
     the DP source rank; returns None on others.
     """
-
     if mpu.get_data_parallel_rank(with_context_parallel=True) == 0:
         dp_size = mpu.get_data_parallel_world_size(with_context_parallel=True)
 

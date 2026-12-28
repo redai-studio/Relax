@@ -545,7 +545,6 @@ def test_host_ipc_relay_4x_rdma_dedup_and_channels() -> None:
 def test_vision_and_gemma4_qkv_direct_bit_exact_sim(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify Qwen3.5 Vision `ConcatenatedQKVMapping` and Gemma-4
     `attention_k_eq_v` QKV direct sync bit-exactly."""
-
     try:
         from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter
     except ModuleNotFoundError:

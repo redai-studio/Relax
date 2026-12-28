@@ -8,8 +8,9 @@ Use original document lengths, excluding padding, recompute, communication,
 replicated TP/CP work, lookups, quantization, norms and elementwise operations.
 These are model FLOPs, not a count of the hardware instructions executed.
 
-The model freezes router weights (but propagates dX), the retrieval indexer
-(no_grad), and Engram lookup tables. Engram projections need dW but no dX.
+The router computes dX and, unless its weights are frozen, dW.
+The retrieval indexer and Engram lookup tables are frozen.
+Engram projections need dW but no dX.
 The vision encoder and its aligner both run under no_grad.
 Consequently training is NOT uniformly three times the forward estimate.
 Compressed KV and retrieval scores are only built at their source layers;
@@ -43,7 +44,9 @@ def _key_pairs(length: int, ratio: int, cap: int | None = None) -> int:
     return pairs + (length - end) * cap if cap is not None else pairs
 
 
-def _text_forward_flops(config: Any, lengths: Sequence[int], head_tokens: int) -> tuple[float, float, float]:
+def _text_forward_flops(
+    config: Any, lengths: Sequence[int], head_tokens: int, *, freeze_router: bool
+) -> tuple[float, float, float]:
     """Return (trainable fwd+dX+dW, fwd+one backward, no_grad) forward work."""
     text = _get(config, "text_config") or config
     fields = (
@@ -121,7 +124,12 @@ def _text_forward_flops(config: Any, lengths: Sequence[int], head_tokens: int) -
     # and elementwise pre/post gates follow the exclusions above.
     trainable += 4 * tokens * layers * streams * streams * hidden
     trainable += 4 * heads * dim * layers * sum(_key_pairs(length, 1, window) for length in lengths)
-    partial = 2 * tokens * layers * hidden * experts  # frozen router: fwd+dX
+    router = 2 * tokens * layers * hidden * experts
+    partial = 0
+    if freeze_router:
+        partial += router
+    else:
+        trainable += router
     frozen = 0.0
 
     for layer, ratio in enumerate(ratios):
@@ -185,16 +193,20 @@ def estimate_flops(
     delta_time: float,
     *,
     forward_only: bool = False,
+    freeze_params_name_list: Sequence[str] | None = None,
     image_grid_thw: Sequence[Sequence[int]] | None = None,
     images_seqlens: Sequence[int] | None = None,
     **kwargs: Any,
 ) -> float:
     """Global TFLOPS/s for the text backbone and optional frozen vision
     tower."""
+    # Only the documented all-layer router mask has a known dW discount.
+    # Other masks may match additional parameters or just a subset of layers.
+    freeze_router = tuple(freeze_params_name_list or ()) == (r"\.mlp\.router\.weight$",)
     if (
         kwargs.get("lora_rank", 0)
         or kwargs.get("freeze_language_model", False)
-        or kwargs.get("freeze_params_name_list")
+        or (freeze_params_name_list and not freeze_router)
         or kwargs.get("only_train_params_name_list")
         or kwargs.get("enable_mtp_training", False)
         or kwargs.get("mtp_num_layers")
@@ -221,7 +233,9 @@ def estimate_flops(
     ):
         return float("nan")
     try:
-        trainable, partial, frozen = _text_forward_flops(config, batch_seqlens, int(head_tokens))
+        trainable, partial, frozen = _text_forward_flops(
+            config, batch_seqlens, int(head_tokens), freeze_router=freeze_router
+        )
         if image_grid_thw is not None and len(image_grid_thw) > 0:
             frozen += _vision_forward_flops(config, image_grid_thw, images_seqlens)
         elif kwargs.get("has_image_inputs") or (images_seqlens is not None and len(images_seqlens) > 0):

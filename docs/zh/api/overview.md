@@ -21,6 +21,7 @@ controller.training_loop()
 Service 类封装了每个 RL 组件的 Ray Serve 部署。
 
 ```python
+from relax.components.actor import Actor
 from relax.core.service import Service
 
 service = Service(cls=Actor, role="actor", healthy=health_handle, config=config, num_gpus=2)
@@ -51,7 +52,12 @@ Distributed Checkpoint 管理。
 ```python
 from relax.distributed.checkpoint_service.client.engine import CheckpointEngineClient
 
-engine = CheckpointEngineClient(config)
+client = CheckpointEngineClient(
+    args=args,
+    coordinator_url="http://localhost:8000/dcs_coordinator",
+    role="actor",
+    rank=0,
+)
 ```
 
 ### Metrics Service（Metrics 服务）
@@ -92,18 +98,6 @@ sample = Sample(
 )
 ```
 
-### Episode（回合）
-
-```python
-from relax.utils.types import Episode
-
-episode = Episode(
-    samples=[sample1, sample2, sample3],
-    total_reward=2.5,
-    length=3
-)
-```
-
 ## 配置
 
 ### 配置
@@ -120,49 +114,32 @@ args = parse_args()
 
 ## 快速参考
 
-| 模块                      | 描述           | 文档                                        |
-| ------------------------- | -------------- | ------------------------------------------- |
-| `relax.core`                           | 实验协调       | [Controller API](./controller.md)           |
-| `relax.components.actor`               | 策略模型训练   | [Actor API](./actor.md)                     |
-| `relax.components.rollout`             | 样本生成       | [Rollout API](./rollout.md)                 |
-| `relax.components.genrm`              | 生成式奖励模型 | [GenRM API](./genrm.md)                     |
-| `relax.components.actor_fwd`          | log-prob 计算  | [ActorFwd API](./actor-fwd.md)              |
-| `relax.distributed.checkpoint_service` | 检查点管理     | [Checkpoint API](./checkpoint.md)           |
-| `relax.utils.metrics`                 | 指标收集       | [Metrics API](./metrics.md)                 |
-| `relax.utils`                          | 工具函数       | [Utils API](./utils.md)                     |
+| 模块                                   | 描述           | 文档                                                                                      |
+| -------------------------------------- | -------------- | ----------------------------------------------------------------------------------------- |
+| `relax.core`                           | 实验协调       | [架构设计](../guide/architecture.md)                                                      |
+| `relax.components.actor`               | 策略模型训练   | [Actor API](./actor.md)                                                                   |
+| `relax.components.rollout`             | 样本生成       | [Rollout API](./rollout.md)                                                               |
+| `relax.components.genrm`               | 生成式奖励模型 | [GenRM API](./genrm.md)                                                                   |
+| `relax.components.actor_fwd`           | log-prob 计算  | [ActorFwd API](./actor-fwd.md)                                                            |
+| `relax.distributed.checkpoint_service` | 检查点管理     | [分布式检查点](../guide/distributed-checkpoint.md)                                        |
+| `relax.utils.metrics`                  | 指标收集       | [Metrics Service 指南](../guide/metrics-service-detailed.md)                              |
+| `relax.utils`                          | 工具函数       | [配置指南](../guide/configuration.md)、[健康检查管理器](../guide/health-check-manager.md) |
 
 ## 类型提示
 
 Relax 在整个代码库中使用类型提示：
 
 ```python
-from typing import Dict, List, Optional
-from relax.components import Actor
+from relax.core.service import Service
+from relax.utils.types import Sample
 
 def train_actor(
-    actor: Actor,
-    episodes: List[Episode],
-    learning_rate: float = 1e-5
-) -> Dict[str, float]:
-    """在 episodes 上训练 actor。"""
+    actor: Service,
+    samples: list[Sample],
+    learning_rate: float = 1e-5,
+) -> dict[str, float]:
+    """在 samples 上训练 actor。"""
     ...
-```
-
-## 错误处理
-
-常见异常：
-
-```python
-from relax.exceptions import (
-    ConfigurationError,
-    ServiceDeploymentError,
-    CheckpointError
-)
-
-try:
-    controller.deploy_services()
-except ServiceDeploymentError as e:
-    logger.error(f"部署服务失败: {e}")
 ```
 
 ## 下一步

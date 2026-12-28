@@ -6,10 +6,11 @@ Thank you for your interest in Relax! This guide walks you through the contribut
 
 If you would like to contribute to Relax but have not decided what to work on, explore these starting points:
 
-- [Hackathon 2nd Edition](https://github.com/redai-studio/Relax/issues/321): Browse this round's tasks, participation rules, and claim instructions. Choose an area that interests you and participate individually or as a team.
+- [Just Relax](https://github.com/redai-studio/Relax/issues/1146): Start with the daily contribution program. It lists warm-up documentation tasks, curated prompts, and participation rules, and is suitable for a first pull request.
+- [Just Relax curated tasks](https://github.com/redai-studio/Relax/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22Just%20Relax%3A%20task%22): Browse open topic tracks and pick an unclaimed task from the task table.
 - [Good first issue](https://github.com/redai-studio/Relax/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22): Find introductory tasks suitable for first-time contributors to the project.
 
-Before starting, read the task description and existing discussion to understand the requirements and current progress. Claim Hackathon tasks according to the rules on the event page.
+Before starting, read the task description and existing discussion to understand the requirements and current progress. Claim curated Just Relax tasks according to the rules on the corresponding issue. If a Hackathon round is open, follow the claim rules on that event page.
 
 :::
 

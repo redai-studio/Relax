@@ -4,18 +4,20 @@
 
 ## Kimi K3.1 training entrypoints
 
-K3.1 uses two entrypoints: `scripts/run-kimi-k3.1-pro-sft.sh` for full SFT and `scripts/run-kimi-k3.1-pro-lora.sh` for LoRA. Both support text and multimodal data. Submit through `scripts/entrypoint/ray-job.sh`; submission blocks by default. `DRY_RUN=1` only prints arguments.
+K3.1 provides three SFT entrypoints: `scripts/run-kimi-k3.1-pro-sft.sh` for full BF16 SFT, `scripts/run-kimi-k3.1-pro-sft-mxfp8.sh` as an experimental reference recipe for MXFP8 + MoK + cuDNN DSA SFT on 128× Blackwell GPUs, and `scripts/run-kimi-k3.1-pro-lora.sh` for LoRA. All support text and multimodal data. Submit through `scripts/entrypoint/ray-job.sh`; submission blocks by default. `DRY_RUN=1` only prints arguments.
 
 Set `MODEL_DIR` to the original HF base, `DATA_DIR` to the dataset, and `SAVE_DIR` to a persistent checkpoint root. `EXP_NAME` identifies the experiment; save and resume share `${SAVE_DIR}/${EXP_NAME}`. `LOAD_DIR` can select another training checkpoint directory. Use a new save directory or experiment name for a new experiment.
 
-| Variable                                                   | Full SFT             | LoRA                |
-| ---------------------------------------------------------- | -------------------- | ------------------- |
-| `NUM_GPUS` / `TP_SIZE` / `PP_SIZE` / `CP_SIZE` / `EP_SIZE` | 128 / 4 / 4 / 8 / 32 | 64 / 4 / 4 / 4 / 16 |
-| `NUM_ROLLOUT`                                              | 1000                 | 200                 |
-| `GLOBAL_BATCH_SIZE`                                        | 512                  | 128                 |
-| `TRAIN_FILE` / `RAW_TEXT`                                  | train.parquet / 0    | train.parquet / 0   |
-| `SAVE_INTERVAL` / `SAVE_OPTIMIZER`                         | 100 / 1              | 10 / 1              |
-| `EVAL_INTERVAL`                                            | 0                    | 0                   |
+| Variable                                                   | Full SFT (BF16)      | Full SFT (MXFP8)     | LoRA                |
+| ---------------------------------------------------------- | -------------------- | -------------------- | ------------------- |
+| `NUM_GPUS` / `TP_SIZE` / `PP_SIZE` / `CP_SIZE` / `EP_SIZE` | 128 / 2 / 4 / 4 / 32 | 128 / 1 / 16 / 4 / 8 | 64 / 4 / 4 / 4 / 16 |
+| `PP_FIRST_LAYERS` / `PP_LAST_LAYERS`                       | 23 / 22              | 5 / 4                | 23 / 22             |
+| `MAX_TOKENS_PER_GPU`                                       | 8192                 | 8192                 | 1024                |
+| `NUM_ROLLOUT`                                              | 1000                 | 1000                 | 200                 |
+| `GLOBAL_BATCH_SIZE`                                        | 512                  | 256                  | 128                 |
+| `TRAIN_FILE` / `RAW_TEXT`                                  | train.parquet / 0    | train.parquet / 0    | train.parquet / 0   |
+| `SAVE_INTERVAL` / `SAVE_OPTIMIZER`                         | 100 / 1              | 100 / 0              | 10 / 1              |
+| `EVAL_INTERVAL`                                            | 0                    | 0                    | 0                   |
 
 `PROMPT_DATA` overrides the training path. For evaluation, set `EVAL_INTERVAL` and `EVAL_FILE` relative to `DATA_DIR`. `NUM_ROLLOUT` maps to `--num-rollout`. Override learning rate, schedule length, token limit, adapter rank/alpha and first/last PP layers with `LR`, `LR_DECAY_STEPS`, `MAX_TOKENS_PER_GPU`, `LORA_RANK`/`LORA_ALPHA` and `PP_FIRST_LAYERS`/`PP_LAST_LAYERS`. Additional CLI arguments pass through to training.
 
@@ -23,11 +25,12 @@ Set `MODEL_DIR` to the original HF base, `DATA_DIR` to the dataset, and `SAVE_DI
 # Set MODEL_DIR, DATA_DIR, SAVE_DIR and Ray addresses before submitting.
 TRAIN_FILE=train.jsonl RAW_TEXT=1 GLOBAL_BATCH_SIZE=256 NUM_ROLLOUT=100 EXP_NAME=k31-text bash scripts/entrypoint/ray-job.sh examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-sft.sh
 TRAIN_FILE=train.parquet NUM_ROLLOUT=336 EXP_NAME=k31-multimodal bash scripts/entrypoint/ray-job.sh examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-sft.sh
+TRAIN_FILE=train.jsonl GLOBAL_BATCH_SIZE=256 NUM_ROLLOUT=100 EXP_NAME=k31-mxfp8 bash scripts/entrypoint/ray-job.sh examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-sft-mxfp8.sh
 TRAIN_FILE=train.parquet NUM_ROLLOUT=1000 LR_DECAY_STEPS=1000 EXP_NAME=k31-lora bash scripts/entrypoint/ray-job.sh examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-lora.sh
 TRAIN_FILE=train.absolute-images.jsonl GLOBAL_BATCH_SIZE=128 MAX_TOKENS_PER_GPU=16384 NUM_ROLLOUT=241 LR_DECAY_STEPS=241 EXP_NAME=k31-aim bash scripts/entrypoint/ray-job.sh examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-sft.sh
 ```
 
-DSA selection reuse and fused indexer are opt-in experiments: `RELAX_KIMI_K31_DSA_SELECTION_REUSE=1` and `RELAX_KIMI_K31_DSA_FUSED_INDEXER=1`, both off by default. Strict full-training numerical equivalence remains unverified. Model-only checkpoints (`SAVE_OPTIMIZER=0`) cannot restore Adam state exactly.
+Full BF16 SFT defaults to `TP2/PP4[23,24,24,22]/CP4/EP32` (keeping `TP*CP=8` intra-node NVLink), `MAX_TOKENS_PER_GPU=8192`, `--balance-data` with `binpack` (`SFT_PACKING_STRATEGY=binpack`), chunked GPU-AdamW optimizer offload (`OPTIMIZER_OFFLOAD_MODE=chunked`, fraction `0.65`, `--store-param-remainders`, `--empty-unused-memory-level 0`), overlapped grad-reduce / param-gather / experts-wgrad, `--sft-chunked-logits` with `RELAX_SFT_SELECTIVE_LOGITS=1`, `FLA_CACHE_RESULTS=1`, `NVIDIA_TF32_OVERRIDE=1`, and configurable `DSA_KERNEL_BACKEND` (`tilelang` by default with `RELAX_KIMI_K31_DSA_SELECTION_REUSE=1` and `RELAX_KIMI_K31_DSA_FUSED_INDEXER=0`; `run-kimi-k3.1-pro-lora.sh` inherits these DSA settings via `exec`). On Blackwell (SM10), you may opt into `RELAX_KIMI_K31_DSA_FUSED_INDEXER=1` under TileLang or set `DSA_KERNEL_BACKEND=cudnn` for native FlashMLA/cuDNN DSA; when overriding quantization or non-default recomputation flags, set `RELAX_KIMI_K31_DSA_SELECTION_REUSE=0`, and set **both** DSA flags to `0` to restore baseline TileLang DSA behavior. For BF16 full SFT / LoRA only, when `RELAX_SKIP_NONFINITE_GRAD=1` is set and `OPTIMIZER_OFFLOAD_MODE` is unset, `run-kimi-k3.1-pro-sft.sh` automatically falls back to `OPTIMIZER_OFFLOAD_MODE=cpu` (also set `OPTIMIZER_OFFLOAD_MODE=cpu` explicitly when enabling `--async-save`, or for legacy CPU offload as used by LoRA). Full MXFP8 SFT (`run-kimi-k3.1-pro-sft-mxfp8.sh`) defaults to `PP16[5,6×14,4]/TP1/CP4/DP2/EP8` + MoK (`fixed_num_local_tokens=8192`) + `--dsa-kernel-backend cudnn` + native MXFP8 (`--fp8-format e4m3 --fp8-recipe mxfp8 --fp8-param-gather --reuse-grad-buf-for-mxfp8-param-ag`) + `chunked` offload `1.0` (`chunk=1024 MB`; `OPTIMIZER_OFFLOAD_MODE=cpu` is unsupported with `--fp8-param-gather` and rejected) + `KIMI_CUDA_DEVICE_MAX_CONNECTIONS=8` (also configurable on both SFT scripts so `ray-job.sh` does not override it back to `1`). Because MXFP8 SFT defaults to `SAVE_OPTIMIZER=0` (`--no-save-optim`), re-running with the same `EXP_NAME` and unset `LOAD_DIR` automatically adds `--no-load-optim` to restore model weights only; set `SAVE_OPTIMIZER=1` to save and resume Adam optimizer state.
 
 ## Overview
 
@@ -127,7 +130,23 @@ Use the official `moonshotai/Kimi-K3.1-Pro` checkpoint with `--trust-remote-code
 
 K3.1 keeps the 93-layer backbone, KDA, latent MoE, AttnRes and image processor. Its 24 MLA layers add a NoPE DSA indexer with 32 heads of dimension 128 and top-2048 key selection. The bridge maps the five new indexer tensors per MLA layer. Indexer weights remain frozen during SFT/RL: hard top-k selection has no language-loss gradient, and this integration does not add an indexer distillation objective. K3.1 uses local trainable MoonViT and projector modules because its HF repository omits the modeling files loaded by K3. FLOPs/MFU are omitted for K3.1 until the estimator accounts for sparse attention and the frozen indexer; throughput and timing are still reported.
 
-The training path uses Core's TileLang sparse attention, padding head tiles when needed for K3's 96 attention heads. If LoRA wraps `kv_b_proj`, the expanded attention path preserves adapter gradients and dropout but uses more memory at long context lengths. KDA fixed context parallelism relies on Relax's Megatron patch, applied by both training Dockerfiles: it removes upstream Bridge's CP rejection and adds headwise/chunkwise CP. Use the patched training image; the unpatched pinned Bridge does not support KDA CP. K3.1 DSA delegates CP key gathering and packed zigzag permutations to Core. The full recipe retains CP8, but end-to-end K3.1 CP numerics and multi-node training still require validation. The other K3 parallelism limits below still apply.
+The training path supports Core's TileLang (`--dsa-kernel-backend tilelang`) and native FlashMLA/cuDNN (`--dsa-kernel-backend cudnn`) sparse attention backends, padding head tiles to the next power of two (`96 → 128`) for K3's 96 attention heads so neither backend falls back to quadratic attention. If LoRA wraps `kv_b_proj`, the expanded attention path preserves adapter gradients and dropout but uses more memory at long context lengths. KDA fixed context parallelism relies on Relax's Megatron patch, applied by both training Dockerfiles: it removes upstream Bridge's CP rejection and adds headwise/chunkwise CP. Use the patched training image; the unpatched pinned Bridge does not support KDA CP. K3.1 DSA delegates CP key gathering and packed zigzag permutations to Core. The other K3 parallelism limits below still apply.
+
+### 128-GPU Blackwell SFT Tuning Notes
+
+Controlled 128×280G Blackwell multimodal SFT experiments (`GBS=256`, `seq_length=32768`, frozen vision tower) established the following proven progression and engineering guardrails:
+
+| Recipe / Configuration                                                                                                              | Precision    |      Steady-State Step Time      | Throughput (`tok/s/GPU`) | Peak MFU (`2250 TF` ref) |           Peak VRAM            | Key Takeaways                                                                                                                                                                      |
+| ----------------------------------------------------------------------------------------------------------------------------------- | ------------ | :------------------------------: | :----------------------: | :----------------------: | :----------------------------: | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TP2×PP4[23,24,24,22]×CP4×EP32` + `binpack` + chunked offload `0.65` (`run-kimi-k3.1-pro-sft.sh`)                                   | Pure BF16    |            `~80–84 s`            |        `218–238`         |          `6.8%`          |         `193–211 GiB`          | Eliminates `expandable_segments` allocator retry storms via `offload` headroom + `--empty-unused-memory-level 0`; 100-step verified baseline.                                      |
+| `PP8[11,12×6,10]×TP1×CP8×DP2×EP8` + MoK (`4096`) + `offload=0.80`                                                                   | Pure BF16    |            `~65–68 s`            |        `276–293`         |          `8.6%`          |         `209–238 GiB`          | Moves MoE all-to-all (`~40–50%` of step time under `EP32`) inside 8-GPU NVLink islands via MoK; requires the `token_dispatcher is not None` guard in `KimiK3MoELayer.postprocess`. |
+| `PP16[5,6×14,4]×TP1×CP4×DP2×EP8` + MoK (`8192`) + `cuDNN` DSA + `full uniform 1` + `offload=1.0` (`run-kimi-k3.1-pro-sft-mxfp8.sh`) | Native MXFP8 | `~43–45 s` (pure `~40.6–42.4 s`) |        `430–468`         |         `13.2%`          | `167–237 GiB` (`~31 GiB` free) | Nearly 2× pure BF16 throughput with `~31 GiB` long-run safety margin and tight loss tracking against BF16 reference.                                                               |
+
+- **Switch DSA to `--dsa-kernel-backend cudnn` on Blackwell**: Profiler traces showed TileLang `sparse_mla_bwd` taking `~19 s/step` on K3.1's 24 DSA layers. Padding K3.1's 96 heads to 128 unlocks native FlashMLA forward + cuDNN sparse backward (`~8×/token` faster at `8192` local tokens), removing the single largest compute bottleneck.
+- **Prefer `8192` over `4096` local tokens/GPU under `PP16×EP8` + MoK + cuDNN**: Even though `PP16×CP4×DP2` (`8192 tok/GPU`) has a larger pipeline bubble than `PP16×CP8×DP1` (`4096 tok/GPU`), doubling the local token batch improves cuDNN sparse backward and MoK GEMM efficiency enough to win by `~10%` end-to-end.
+- **MXFP8 stability and memory rules (experimental recipe)**: Enable `--use-distributed-optimizer --fp8-param-gather --reuse-grad-buf-for-mxfp8-param-ag` with zero-copy FP32 `main_grad` and BF16 Adam states (`--exp-avg-dtype bf16 --exp-avg-sq-dtype bf16`), align packed VL documents to 32 local rows, offload chunked optimizer masters immediately after checkpoint load before Step 0 forward, keep `--overlap-param-gather` disabled (so FP32 masters offload cleanly between steps), and disable `--moe-router-fusion` under MXFP8 (observed gradient spikes and loss drift when combined with MXFP8). Note that most of the end-to-end speedup over the BF16 baseline comes from `EP8 + MoK + cuDNN DSA` (all usable in pure BF16): under `full uniform 1` recomputation and `offload=1.0`, MXFP8 itself currently gives no per-layer VRAM reduction (dual-layout FP8 buffers plus FP32 `main_grad` require `PP16` vs `PP8` for BF16), adds only modest incremental GEMM speedup, and exhibits slightly wider loss drift than pure BF16.
+- **Stream concurrency and TF32**: When `TP=1`, override `CUDA_DEVICE_MAX_CONNECTIONS=8` (the default `1` serializes streams unnecessarily) and set `NVIDIA_TF32_OVERRIDE=1` to avoid SIMT FP32 router GEMM overhead.
+- **Architectural guardrails**: Block AttnRes (`wide_residual`) currently disallows VPP and `--overlap-moe-expert-parallel-comm`. Under `PP16` (15 in-flight microbatches), keep `--recompute-granularity full --recompute-method uniform --recompute-num-layers 1` with `offload=1.0` to retain `~31 GiB` headroom; `selective` recomputation exceeds 268 GiB on early PP stages because AttnRes snapshots and non-MoE projections remain resident across 15 microbatches.
 
 The pinned Megatron-Bridge already supplies the reusable K3 backbone. Neither Bridge `v0.7.0` nor main at `20874c8db` includes K3.1; upgrading Bridge alone does not enable it. This integration keeps the existing dependency pins. See the [official model config](https://huggingface.co/moonshotai/Kimi-K3.1-Pro/blob/main/config.json) and [Bridge comparison](https://github.com/NVIDIA-NeMo/Megatron-Bridge/compare/6862ee170a2569607e8ebc5dde91f119779093ca...20874c8dbf87af6eafa8c93c0f44586ddc47fe5a).
 
@@ -223,23 +242,32 @@ Kimi K3 supports colocated GRPO with native MXFP4 rollout weights. Training keep
 
 The SGLang v1.0.0 patch shipped in this repository must be installed on **every rollout node**. Its reload hooks preserve captured runtime storage while refreshing MXFP4 repacks, fused decode buffers, MLA projections and AttnRes caches. The router supports worker removal and re-registration without applying stale requests or health checks to a replacement worker. PP weight conversion broadcasts cleaned configuration copies and avoids repeating TP/EP collectives after weights have already been gathered.
 
-| Recipe                                                                       | Layout                                             | Purpose                                                              |
-| ---------------------------------------------------------------------------- | -------------------------------------------------- | -------------------------------------------------------------------- |
-| `scripts/training/text/run-kimi-k3-5l-8xgpu-grpo.sh`                         | Training TP2/EP4/ETP1, rollout TP8; 8 GPUs         | Reduced 5-layer/128-expert checkpoint, text-only DAPO math smoke run |
-| `examples/models/kimi-k3/scripts/run-kimi-k3-openr1mm-128xblackwell-grpo.sh` | Training TP4/PP4/CP2/EP32/ETP1; 128×280G Blackwell | Full-parameter multimodal OpenR1-MM GRPO, including vision           |
+| Recipe                                                                             | Layout                                                             | Purpose                                                                     |
+| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------- |
+| `scripts/training/text/run-kimi-k3-5l-8xgpu-grpo.sh`                               | Training TP2/EP4/ETP1, rollout TP8; 8 GPUs                         | Reduced 5-layer/128-expert checkpoint, text-only DAPO math smoke run        |
+| `examples/models/kimi-k3/scripts/run-kimi-k3-openr1mm-128xblackwell-grpo.sh`       | Training TP4/PP4/CP2/EP32/ETP1; 128×280G Blackwell                 | Full-parameter multimodal OpenR1-MM GRPO, including vision                  |
+| `examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-openr1mm-128xblackwell-grpo.sh` | Training TP2/PP4\[23,24,24,22\]/CP4/EP32(128G) or EP64(256G); ETP1 | Full-parameter Kimi K3.1 Pro GRPO with TileLang DSA reuse and fused indexer |
 
-The full recipe uses PP layer counts 21/24/24/24, eight 16-GPU rollout engines with attention TP8/DP2 and MoE EP16, CPU optimizer offload (default fraction 0.9), dummy rollout initialization followed by a full weight push, and no reference model. It clears inherited allocator settings, limits compiler threads and keeps Ray Serve probes responsive during weight synchronization. Defaults are 200 training rollouts and a model-only save every 200 rollouts, retaining one checkpoint. It initializes from HF unless `LOAD_DIR` is set. Model-only checkpoints do **not** restore optimizer state.
+The Kimi K3 full recipe uses PP layer counts 21/24/24/24, eight 16-GPU rollout engines with attention TP8/DP2 and MoE EP16, CPU optimizer offload (default fraction 0.9), dummy rollout initialization followed by a full weight push, and no reference model. It clears inherited allocator settings, limits compiler threads and keeps Ray Serve probes responsive during weight synchronization. Defaults are 200 training rollouts and a model-only save every 200 rollouts, retaining one checkpoint. It initializes from HF unless `LOAD_DIR` is set. Model-only checkpoints do **not** restore optimizer state.
+
+The standalone Kimi K3.1 Pro GRPO recipe (`run-kimi-k3.1-pro-openr1mm-128xblackwell-grpo.sh`) scales cleanly across 128 GPUs (`EP32`, 8 rollout engines) and 256 GPUs (`NUM_GPUS=256`, auto `EP64`, 16 rollout engines) with balanced PP layers `23/24/24/22`, `TP2/CP4` (`TP*CP=8` intra-node NVLink), CPU optimizer offload (`OPTIMIZER_OFFLOAD_MODE=cpu` by default for colocated `--selective-offload` compatibility; `OPTIMIZER_OFFLOAD_MODE=chunked` is opt-in), overlapped grad-reduce / param-gather / experts-wgrad with `--moe-router-fusion`, `--keep-train-process-groups`, fast logprob normalization (`RELAX_LOGPROB_FAST_PATH=1`), and TileLang DSA selection reuse + fused indexer (Blackwell). Set `RELAX_INLINE_OLD_LOG_PROBS=1` only when pairing with `--loss-type custom_loss --custom-loss-function-path ...`, set `USE_KL_LOSS=1` to load a reference model for KL regularization (automatically keeping the weights backuper enabled), and set `ROLLOUT_MAX_CONTEXT_LEN=131072` with target `MAX_RESPONSE_LEN` and `MAX_TOKENS_PER_GPU=32768` for 128K long-context RL (when `MAX_PROMPT_LEN` is unset or empty, the script derives `--rollout-max-prompt-len` as `ROLLOUT_MAX_CONTEXT_LEN - MAX_RESPONSE_LEN` and requires the budget to be positive).
 
 ```bash
-export MODEL_DIR=/shared/models/Kimi-K3
+export MODEL_DIR=/shared/models/Kimi-K3.1-Pro
 export DATA_DIR=/shared/data/openr1mm
 export SAVE_DIR=/shared/checkpoints
-export EXP_NAME=kimi-k3-openr1mm-grpo
 export HF_CHECKPOINT="${MODEL_DIR}"
 export PROMPT_SET="${DATA_DIR}/train.parquet"
-DRY_RUN=1 bash examples/models/kimi-k3/scripts/run-kimi-k3-openr1mm-128xblackwell-grpo.sh
+
+# Kimi K3.1 Pro 128-GPU (EP32, 8 rollout engines):
+DRY_RUN=1 bash examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-openr1mm-128xblackwell-grpo.sh
 bash scripts/entrypoint/ray-job.sh \
-  examples/models/kimi-k3/scripts/run-kimi-k3-openr1mm-128xblackwell-grpo.sh
+  examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-openr1mm-128xblackwell-grpo.sh
+
+# Kimi K3.1 Pro 256-GPU long-context KL-regularized RL (EP64, 16 rollout engines):
+NUM_GPUS=256 USE_KL_LOSS=1 ROLLOUT_MAX_CONTEXT_LEN=131072 MAX_RESPONSE_LEN=32768 MAX_TOKENS_PER_GPU=32768 \
+  bash scripts/entrypoint/ray-job.sh \
+  examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-openr1mm-128xblackwell-grpo.sh
 ```
 
 The full recipe defaults to `${MODEL_DIR}/Kimi-K3` for model weights and `${DATA_DIR}/multimodal-open-r1-8k-verified/data/train-00000-of-00001_converted_noextract.parquet` for data with `prompt`, `label` and `image` fields. The example above sets `HF_CHECKPOINT` and `PROMPT_SET` explicitly to reuse the SFT directory layout. The reduced recipe expects `dapo-math-17k.jsonl` under `DATA_DIR` and the reduced checkpoint directly under `MODEL_DIR`. Its entropy coefficient 0.01 keeps gradients nonzero when the unretrained smoke checkpoint receives zero rewards; it is not a quality baseline. Optional `SAVE_DIR` enables full-state saves and resume for this reduced recipe. Experiment names and checkpoint paths are stable; timestamps appear only in log/task names. ClearML uses existing runtime configuration.

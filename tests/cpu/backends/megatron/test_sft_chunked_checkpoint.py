@@ -8,11 +8,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-
-try:
-    from relax.backends.megatron import loss as loss_module
-except (ImportError, AttributeError) as exc:
-    pytest.skip(f"Requires the pinned Megatron runtime: {exc}", allow_module_level=True)
+from relax.backends.megatron import loss as loss_module
 
 
 class _MainGradLinear(torch.autograd.Function):

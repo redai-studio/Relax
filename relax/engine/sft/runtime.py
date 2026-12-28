@@ -17,7 +17,7 @@ from relax.utils.env import Envs, resolve_in
 from relax.utils.training.intervals import interval_is_due
 
 
-def resolve_sft_eval_split(total_size: int, eval_size: float | int | None) -> tuple[int, int]:
+def resolve_sft_eval_split(total_size: int, eval_size: float | None) -> tuple[int, int]:
     """Return ``(train_size, eval_size)`` for an SFT split."""
     if eval_size is None:
         return total_size, 0
@@ -30,7 +30,7 @@ def resolve_sft_eval_split(total_size: int, eval_size: float | int | None) -> tu
 
 
 def resolve_sft_split_indices(
-    total_size: int, eval_size: float | int | None, seed: int
+    total_size: int, eval_size: float | None, seed: int
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """Return deterministic, disjoint train/eval row IDs in ms-swift order.
 

@@ -278,7 +278,7 @@ def _micro_batch_id_for(record: CaptureRecord) -> str | None:
     if record.actor_step_id is None:
         return None
     if record.captured_micro_batch_ids:
-        return sorted(record.captured_micro_batch_ids)[0]
+        return min(record.captured_micro_batch_ids)
     return format_micro_batch_id(0)
 
 
@@ -461,7 +461,7 @@ class CaptureManager:
                 if record is None:  # shutdown sentinel
                     return
                 build_bundle_from_record(record, self._config.output_dir)
-            except Exception as exc:  # noqa: BLE001 — writer failure must never crash training
+            except Exception as exc:  # writer failure must never crash training
                 self._error_count += 1
                 logger.error("replay capture failed for %s: %s", record.anchor, exc)
             finally:

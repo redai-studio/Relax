@@ -1,14 +1,33 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+"""Tests for the openr1mm reward functions.
+
+Loads openr1mm.py directly from its file path so these pure-function tests do
+not import the reward package entrypoint and its Ray/torch dependencies.
+"""
+
+import importlib.util
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from relax.engine.rewards import openr1mm as _module
-from relax.engine.rewards.openr1mm import get_openr1mm_benchmark_accuracy as score
-from relax.engine.rewards.openr1mm import get_openr1mm_benchmark_reward as reward
-from relax.engine.rewards.openr1mm import get_openr1mm_rule_based_reward
+
+def _load_openr1mm():
+    module_path = Path(__file__).resolve().parents[4] / "relax" / "engine" / "rewards" / "openr1mm.py"
+    spec = importlib.util.spec_from_file_location("openr1mm_under_test", module_path)
+    assert spec is not None, f"failed to create module spec for {module_path}"
+    assert spec.loader is not None, f"failed to create module loader for {module_path}"
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_module = _load_openr1mm()
+score = _module.get_openr1mm_benchmark_accuracy
+reward = _module.get_openr1mm_benchmark_reward
+get_openr1mm_rule_based_reward = _module.get_openr1mm_rule_based_reward
 
 
 @pytest.mark.parametrize(
@@ -40,6 +59,20 @@ from relax.engine.rewards.openr1mm import get_openr1mm_rule_based_reward
         ("<answer>36</answer></answer><|im_end|>", "36", 0.0),
         ("<answer>$(1,2)$</answer><|im_end|>", "<answer>$1 < x < 2$</answer>", 1.0),
         ("<answer>$1 < x < 2$</answer><|im_end|>", "<answer>$(1,2)$</answer>", 0.0),
+        (r"The answer is \boxed{7}", "7", 1.0),
+        (r"\boxed{7}", "7", 1.0),
+        (r"The answer is \boxed{8}", "7", 0.0),
+        (r"\boxed{8}", "7", 0.0),
+        ("-3", "-3", 1.0),
+        ("-3", "3", 0.0),
+        (
+            "<think>Let me think step by step. "
+            "First, we compute 2+2=4. Then 4*3=12. "
+            "Therefore the answer is 12.</think>\n"
+            "The final answer is \\boxed{12}.",
+            "12",
+            1.0,
+        ),
     ],
 )
 def test_openr1mm_preserves_original_scoring(response: str, label: str, expected: float) -> None:

@@ -4,7 +4,7 @@
 import importlib
 import inspect
 from contextlib import contextmanager
-from functools import wraps
+from dataclasses import replace
 from types import MethodType
 
 from relax.utils.logging_utils import get_logger
@@ -146,6 +146,11 @@ def configure_model(config, text_config):
         if quantization_plan is not None and (quantization_plan.converters or quantization_plan.quant_recipe):
             raise ValueError("MegaMoE does not support the quantization plan")
         distributed.ep_plan.dispatcher = "custom_megamoe_forward"
+    cp_plan = getattr(distributed, "cp_plan", None)
+    for name in ("qsa_sparse_gather", "qsa_cp_query_chunk_size"):
+        value = getattr(cp_plan, name, None)
+        if value is not None:
+            setattr(text_config, name, value)
     text_config.skip_gdn_recompute = options.skip_gdn_recompute
     if options.attention_implementation in ("npu", "ascendc_grouped"):
         import torch_npu  # noqa: F401
@@ -165,10 +170,14 @@ def configure_model(config, text_config):
             raise RuntimeError("AscendC causal_conv1d is not available in this runtime")
         text_config.causal_conv1d_implementation = "triton"
     if options.gdn_implementation != "auto":
-        from fsdp_turbo.ops.registry import register_op
+        from fsdp_turbo.ops.config import OpsConfig
+        from fsdp_turbo.ops.registry import get_ops_backend_config, set_ops_backend_config
 
         if options.gdn_implementation == "ascendc":
-            from fsdp_turbo.ops.npu.chunk_gdn_ascendc import chunk_gdn_ascendc as implementation
+            # Fail fast when the AscendC backend is unavailable in this runtime.
+            implementation = importlib.import_module(
+                "fsdp_turbo.ops.chunk_gated_delta_rule.chunk_gated_delta_rule_ascendc"
+            ).chunk_gated_delta_rule_ascendc
         else:
             from fsdp_turbo.ops.fla_compat import stock_chunk_gated_delta_rule
 
@@ -177,15 +186,10 @@ def configure_model(config, text_config):
         if "skip_recompute" not in parameters and options.skip_gdn_recompute:
             raise ValueError("Selected GDN does not explicitly support skip_recompute; disable skip_gdn_recompute")
 
-        @wraps(implementation)
-        def explicit_gdn(*args, **kwargs):
-            if "skip_recompute" not in parameters:
-                # A false option requests no special cache policy; do not pass
-                # it to a backend that has no such argument.
-                kwargs.pop("skip_recompute", None)
-            return implementation(*args, **kwargs)
-
-        register_op("chunk_gated_delta_rule", "npu")(explicit_gdn)
+        # Turbo replaces the process-wide configuration on each call. Keep
+        # any other operator selections when pinning the GDN backend.
+        ops = get_ops_backend_config() or OpsConfig()
+        set_ops_backend_config(replace(ops, chunk_gated_delta_rule=options.gdn_implementation))
     return options
 
 

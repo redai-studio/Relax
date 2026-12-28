@@ -436,7 +436,7 @@ class BundleReader:
         path = self._path / _PAYLOAD_DIR / f"{spec.name}.pt"
         try:
             tensor = torch.load(path, weights_only=True)
-        except Exception as exc:  # noqa: BLE001 — reject any unsafe/unpicklable payload as incomplete
+        except Exception as exc:  # reject any unsafe/unpicklable payload as incomplete
             raise IncompleteBundleError(f"payload {spec.name!r} could not be loaded safely: {exc}") from exc
         if not isinstance(tensor, torch.Tensor):
             raise IncompleteBundleError(f"payload {spec.name!r} is not a tensor (weights_only loader rejected it)")

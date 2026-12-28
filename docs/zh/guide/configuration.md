@@ -33,7 +33,6 @@
 | `--num-data-storage-units` | int | 1 | TransferQueue SimpleStorageUnit Actor 数量 |
 | `--per-rank-fetch`（RL 兼容选项；SFT 自动选择） | flag | RL: False / Megatron SFT: True | 让每个 TP/PP rank 都并行地各自从 TransferQueue 拉一份数据，省掉 rank-0 pickle + TP/PP broadcast。跨 rank 一致性依赖 TQ sampler 的 `(partition_id, task_name, dp_rank, batch_index)` 缓存（PP/TP 不变量）。当 `rollout_routed_experts` 出现在 `data_fields` 时自动禁用（jagged NestedTensor broadcast 路径不兼容）。多卡训练推荐配合 `--num-data-storage-units >= TP world size` 使用。在 pickle 主导 `tgd_bcast_tp_time` 时有收益。 |
 | `--max-staleness` | int | 0 | TransferQueue 数据系统的最大陈旧度（0=on-policy） |
-| `--polling-mode` | bool | True | 获取 metadata 时是否使用轮询模式 |
 | `--num-iters-per-train-update` | int | 1 | 全异步流水线中每个 global batch 的迭代次数 |
 
 ---
@@ -570,6 +569,7 @@ SFT 还会用到通用的[数据配置](#数据配置)参数，特别是 `--inpu
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
 | `--eval-interval` | int | None | 在线 RL 按 rollout 轮数计算评估间隔，离线训练按已完成的优化器 step 数计算。 |
+| `--eval-rollout-start-ratio` | float [0, 1] | None | Megatron Colocate / Hybrid 的内置普通 RL 和 Agentic 采样。普通 RL 默认 1，支持并行的 Agentic 默认 0。0 立即并行，1 等评测结束。设为 0.5 时，本轮所有评测集共计完成至少一半样本才开始训练采样。按过滤后的样本数计入重复采样，按组返回时整组计数，不等待后台打分。显式设置正数时，Hybrid 不跨评测轮提前启动下一批。 |
 | `--eval-prompt-data` | str (列表) | None | 评估数据集，格式：`dataset_name /path/to/data.jsonl`，可指定多对 |
 | `--eval-config` | str | None | 在线 RL 的 OmegaConf YAML/JSON 评估配置，设置时覆盖 `--eval-prompt-data`。离线训练使用 `--eval-prompt-data` 或 `--eval-size`。 |
 | `--eval-function-path` | str | None | 评估生成函数路径。None 时使用 `--rollout-function-path` |
@@ -721,6 +721,27 @@ Autoscaler YAML 配置详情请参见 [`relax/utils/autoscaler/autoscaler.yaml`]
 | `--use-tensorboard` | flag | False | 启用 TensorBoard 日志 |
 | `--tb-project-name` | str | None | TensorBoard 日志目录。默认使用环境变量 `TENSORBOARD_DIR` |
 | `--tb-experiment-name` | str | None | TensorBoard 实验名称 |
+
+### SwanLab
+
+在指标服务所在的环境中，根据运行模式选择一条安装命令。
+
+```bash
+# 默认离线记录或在线上报
+pip install swanlab
+# 本地看板模式（--swanlab-mode local）
+pip install 'swanlab[dashboard]'
+```
+
+启用 `--use-metrics-service --use-swanlab` 后，指标服务按步上报指标，训练正常结束时完成写入。默认离线保存。使用在线模式时，通过指标服务的环境变量 `SWANLAB_API_KEY` 提供凭据。
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `--use-swanlab` | flag | False | 启用 SwanLab |
+| `--swanlab-mode` | str | offline | 可选 offline、local、online 或 cloud（等同 online） |
+| `--swanlab-project` | str | None | 项目名 |
+| `--swanlab-experiment-name` | str | None | 实验名 |
+| `--swanlab-dir` | str | None | 运行日志目录 |
 
 ### ClearML
 
