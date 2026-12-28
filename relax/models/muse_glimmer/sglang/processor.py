@@ -14,6 +14,7 @@ import os
 from typing import Dict, List, Optional
 
 import numpy as np
+import sglang.srt.configs.muse_glimmer  # noqa: F401
 import torch
 from PIL import Image as PILImage
 from sglang.srt.configs.muse_glimmer_processing import (
@@ -35,6 +36,7 @@ from sglang.srt.multimodal.processors.muse_glimmer import (
     MuseGlimmerMultimodalProcessor as _UpstreamMuseGlimmerMultimodalProcessor,
 )
 from transformers import AutoTokenizer
+from transformers.processing_utils import VideosKwargs
 from transformers.utils.constants import IMAGENET_STANDARD_MEAN, IMAGENET_STANDARD_STD
 from transformers.utils.hub import cached_file
 
@@ -48,8 +50,28 @@ class MuseGlimmerImageProcessor(_UpstreamMuseGlimmerImageProcessor):
         return super().rescale_and_normalize(*args, **kwargs).contiguous()
 
 
+class MuseGlimmerVideoProcessorKwargs(VideosKwargs, total=False):
+    patch_size: int
+    temporal_patch_size: int
+    merge_size: int
+    max_video_frame_tokens: int
+    video_compression_ratio: int
+    num_frames: int
+    fps: float
+
+
+def _meta_get(metadata, key: str, default=None):
+    if metadata is None:
+        return default
+    if isinstance(metadata, dict):
+        return metadata.get(key, default)
+    return getattr(metadata, key, default)
+
+
 class MuseGlimmerVideoProcessor:
     """Video preprocessor matching Muse Glimmer 1.0 (vcr=1) and 1.5 (vcr=4/16)."""
+
+    valid_kwargs = MuseGlimmerVideoProcessorKwargs
 
     def __init__(
         self,
@@ -115,8 +137,10 @@ class MuseGlimmerVideoProcessor:
         fps: Optional[float] = None,
         max_video_frame_tokens: Optional[int] = None,
         video_compression_ratio: Optional[int] = None,
+        video_metadata=None,
+        do_sample_frames: Optional[bool] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, list[float]]:
-        """Decode (if wrapper), resize, normalize, and temporally patchify one video.
+        """Decode (if wrapper/path), resize, normalize, and temporally patchify one video.
 
         Returns ``(pixel_values_videos, video_grid_thw, group_timestamps)``.
         """
@@ -127,6 +151,14 @@ class MuseGlimmerVideoProcessor:
         pt = self.temporal_patch_size
         max_tokens = self.max_video_frame_tokens if max_video_frame_tokens is None else int(max_video_frame_tokens)
         sampling_fps = float(fps if fps is not None else self.fps)
+
+        if isinstance(video, (str, os.PathLike)):
+            from transformers.video_utils import load_video
+
+            loaded_video, loaded_meta = load_video(str(video))
+            video = loaded_video
+            if video_metadata is None:
+                video_metadata = loaded_meta
 
         already_resized = False
         if hasattr(video, "get_frames_at") and hasattr(video, "avg_fps"):
@@ -165,20 +197,48 @@ class MuseGlimmerVideoProcessor:
                     if already_resized:
                         img = img.resize((resized_w, resized_h), PILImage.Resampling.LANCZOS)
                     pil_frames.append(img)
-        elif isinstance(video, (np.ndarray, torch.Tensor)):
-            arr = video.cpu().numpy() if isinstance(video, torch.Tensor) else video
-            if arr.ndim == 4 and arr.shape[1] in (1, 3, 4) and arr.shape[-1] not in (1, 3, 4):
-                arr = np.transpose(arr, (0, 2, 3, 1))
-            pil_frames = [PILImage.fromarray(f.astype(np.uint8, copy=False)).convert("RGB") for f in arr]
-            frame_timestamps = [float(i) / (sampling_fps if sampling_fps > 0 else 2.0) for i in range(len(pil_frames))]
         else:
-            pil_frames = [
-                f.convert("RGB")
-                if isinstance(f, PILImage.Image)
-                else PILImage.fromarray(np.asarray(f, dtype=np.uint8)).convert("RGB")
-                for f in video
-            ]
-            frame_timestamps = [float(i) / (sampling_fps if sampling_fps > 0 else 2.0) for i in range(len(pil_frames))]
+            if isinstance(video, (np.ndarray, torch.Tensor)):
+                arr = video.cpu().numpy() if isinstance(video, torch.Tensor) else video
+                if arr.ndim == 4 and arr.shape[1] in (1, 3, 4) and arr.shape[-1] not in (1, 3, 4):
+                    arr = np.transpose(arr, (0, 2, 3, 1))
+                pil_frames = [PILImage.fromarray(f.astype(np.uint8, copy=False)).convert("RGB") for f in arr]
+            else:
+                pil_frames = [
+                    f.convert("RGB")
+                    if isinstance(f, PILImage.Image)
+                    else PILImage.fromarray(np.asarray(f, dtype=np.uint8)).convert("RGB")
+                    for f in video
+                ]
+            if not pil_frames:
+                raise ValueError("Video must contain at least one frame.")
+
+            meta_fps = _meta_get(video_metadata, "fps")
+            src_fps = (
+                float(meta_fps) if meta_fps and float(meta_fps) > 0 else (sampling_fps if sampling_fps > 0 else 2.0)
+            )
+            raw_indices = _meta_get(video_metadata, "frames_indices")
+            if raw_indices is not None and len(raw_indices) == len(pil_frames):
+                frame_indices = [int(i) for i in raw_indices]
+            else:
+                frame_indices = list(range(len(pil_frames)))
+
+            should_sample = (
+                bool(do_sample_frames)
+                if do_sample_frames is not None
+                else (num_frames is not None or (fps is not None and meta_fps is not None))
+            )
+            if should_sample:
+                sampled_pos, _ = self.sample_frame_indices(
+                    total_frames=len(pil_frames),
+                    avg_fps=src_fps,
+                    num_frames=num_frames,
+                    fps=sampling_fps,
+                )
+                pil_frames = [pil_frames[pos] for pos in sampled_pos]
+                frame_indices = [frame_indices[pos] for pos in sampled_pos]
+
+            frame_timestamps = [float(idx) / src_fps for idx in frame_indices]
 
         if not pil_frames:
             raise ValueError("Video must contain at least one frame.")
@@ -306,14 +366,9 @@ class MuseGlimmerProcessor(_UpstreamMuseGlimmerProcessor):
     def _process_videos(self, videos, **kwargs):
         from transformers.video_utils import make_batched_videos
 
-        for key in (
-            "video_metadata",
-            "return_metadata",
-            "do_sample_frames",
-            "resample",
-            "do_convert_rgb",
-            "return_tensors",
-        ):
+        video_metadata = kwargs.pop("video_metadata", None)
+        do_sample_frames = kwargs.pop("do_sample_frames", None)
+        for key in ("return_metadata", "resample", "do_convert_rgb", "return_tensors"):
             kwargs.pop(key, None)
         max_tokens = kwargs.pop("max_video_frame_tokens", None)
         num_frames = kwargs.pop("num_frames", None)
@@ -321,18 +376,31 @@ class MuseGlimmerProcessor(_UpstreamMuseGlimmerProcessor):
         vcr = kwargs.pop("video_compression_ratio", None)
 
         batched = make_batched_videos(videos)
+        if not batched:
+            return {}, []
+
+        if isinstance(video_metadata, (list, tuple)):
+            metadata_list = list(video_metadata)
+        elif video_metadata is not None:
+            metadata_list = [video_metadata] * len(batched)
+        else:
+            metadata_list = [None] * len(batched)
+
         vid_start_str, vid_end_str, vid_sep_str = self.tokenizer.convert_ids_to_tokens(
             [self.vid_start_token_id, self.vid_end_token_id, self.vid_frame_separator_token_id]
         )
         pixels_list, grids_list, replacements = [], [], []
         merge_length = self.video_processor.merge_size**2
-        for video in batched:
+        for idx, video in enumerate(batched):
+            meta = metadata_list[idx] if idx < len(metadata_list) else None
             pv, grid, group_ts = self.video_processor.preprocess_video(
                 video,
                 num_frames=num_frames,
                 fps=fps,
                 max_video_frame_tokens=max_tokens,
                 video_compression_ratio=vcr,
+                video_metadata=meta,
+                do_sample_frames=do_sample_frames,
             )
             pixels_list.append(pv)
             grids_list.append(grid)
@@ -361,7 +429,8 @@ class MuseGlimmerProcessor(_UpstreamMuseGlimmerProcessor):
         return self.image_start_token + self.image_token * num_image_tokens + self.image_end_token
 
 
-# Override upstream SGLang v1.0.0 customized processor before TokenizerManager calls get_processor_wrapper().
+# Upstream sglang.srt.configs.muse_glimmer is imported above so its
+# @register_customized_processor runs first and cannot later clobber our override.
 _CUSTOMIZED_MM_PROCESSOR["muse_glimmer"] = MuseGlimmerProcessor
 
 
@@ -406,14 +475,17 @@ class MuseGlimmerMultimodalProcessor(_UpstreamMuseGlimmerMultimodalProcessor):
         image_idx = 0
         start_id = self.image_start_token_id
         end_id = self.image_end_token_id
-        for token_id in original_ids:
+        total_len = len(original_ids)
+        for idx, token_id in enumerate(original_ids):
             if token_id != placeholder_token_id:
                 rebuilt.append(token_id)
                 continue
-            if start_id is not None:
+            has_start = start_id is not None and idx > 0 and original_ids[idx - 1] == start_id
+            has_end = end_id is not None and idx + 1 < total_len and original_ids[idx + 1] == end_id
+            if start_id is not None and not has_start:
                 rebuilt.append(start_id)
             rebuilt.extend([placeholder_token_id] * counts[image_idx])
-            if end_id is not None:
+            if end_id is not None and not has_end:
                 rebuilt.append(end_id)
             image_idx += 1
         return rebuilt

@@ -29,6 +29,7 @@ from sglang.srt.models.muse_glimmer import (
     MuseGlimmerVisionModel as _UpstreamMuseGlimmerVisionModel,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import is_cpu
 from transformers.vision_utils import (
     get_vision_cu_seqlens,
     get_vision_position_ids,
@@ -215,7 +216,7 @@ class _MuseGlimmerVisionAdapter(_UpstreamMuseGlimmerVisionAdapter):
         prefix: str = "",
     ) -> None:
         tp_size = get_parallel().tp_size
-        if quant_config is None and config.projector_hidden_size % tp_size != 0:
+        if not is_cpu() and quant_config is None and config.projector_hidden_size % tp_size != 0:
             raise ValueError(
                 f"MuseGlimmerVisionAdapter requires projector_hidden_size "
                 f"({config.projector_hidden_size}) to be divisible by tp_size "

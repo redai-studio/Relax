@@ -18,4 +18,15 @@ REMOVAL NOTE (safe to delete upon SGLang upgrade):
        RMSNorm unit scales after ``torch_memory_saver`` resume.
     5. ``MuseGlimmerMultimodalProcessor._expand_input_ids`` wrapper preservation
        and multiprocess-safe video preprocessing.
+
+Usage outside Relax's RL launcher (e.g., standalone ``sglang.launch_server``
+or external rollout workers on SGLang v1.0.0):
+
+    PYTHONPATH=/path/to/Relax \
+    SGLANG_EXTERNAL_MODEL_PACKAGE=relax.models.muse_glimmer.sglang \
+    SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE=relax.models.muse_glimmer.sglang \
+    python3 -m sglang.launch_server ...
+
+``examples/opensearch_vl/tools/serve_sglang.py`` sets these automatically when
+``--model-path`` has ``model_type == "muse_glimmer"``.
 """

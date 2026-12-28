@@ -97,14 +97,7 @@ def _format_atem_tool_calls(tool_calls) -> str:
             raise ValueError("Structured tool_call arguments must decode to a JSON object")
         lines = [f'<atem:function_calls>\n<atem:invoke name="{html.escape(name, quote=True)}">']
         for key, value in args.items():
-            if isinstance(value, bool):
-                rendered = "true" if value else "false"
-            elif value is None:
-                rendered = "null"
-            elif isinstance(value, (dict, list)):
-                rendered = json.dumps(value, ensure_ascii=False)
-            else:
-                rendered = str(value)
+            rendered = json.dumps(value, ensure_ascii=False)
             lines.append(
                 f'<atem:parameter name="{html.escape(str(key), quote=True)}">'
                 f"{html.escape(rendered, quote=False)}</atem:parameter>"

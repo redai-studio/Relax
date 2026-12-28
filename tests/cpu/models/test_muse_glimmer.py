@@ -994,7 +994,7 @@ def test_opensearch_vl_benchmark_muse_http_runner_multiturn_and_tool_calls():
             SimpleNamespace(
                 id="call_srv_1",
                 type="function",
-                function=SimpleNamespace(name="crop", arguments='{"image": "img_3", "x": 5}'),
+                function=SimpleNamespace(name="crop", arguments='{"image": "img_3", "x": 5, "y": "10"}'),
             )
         ],
     )
@@ -1036,9 +1036,10 @@ def test_opensearch_vl_benchmark_muse_http_runner_multiturn_and_tool_calls():
     # Verify structured tool_calls response is converted into ATEM text parseable by common.extract_calls
     out_text = result["candidates"][0]["content"]["parts"][0]["text"]
     assert out_text.startswith("<think>Need one more crop.</think>")
-    assert common.extract_calls(out_text.rsplit("</think>", 1)[-1]) == [
-        {"name": "crop", "arguments": {"image": "img_3", "x": 5}}
-    ]
+    parsed = common.extract_calls(out_text.rsplit("</think>", 1)[-1])
+    assert parsed == [{"name": "crop", "arguments": {"image": "img_3", "x": 5, "y": "10"}}]
+    assert type(parsed[0]["arguments"]["x"]) is int
+    assert type(parsed[0]["arguments"]["y"]) is str
 
     # Empty tool_calls with finish_reason="tool_calls" must still fail as server_finish_error
     bad_runner = _make_runner(
@@ -1049,16 +1050,23 @@ def test_opensearch_vl_benchmark_muse_http_runner_multiturn_and_tool_calls():
     assert bad_runner.error == "server_finish_error"
 
 
-def test_muse_glimmer_external_sglang_package_overrides_and_adapter(monkeypatch):
-    """Temporary relax.models.muse_glimmer.sglang overrides work with SGLang v1.0.0 and Shard P2P adapters."""
+def test_muse_glimmer_external_sglang_package_overrides_and_adapter(monkeypatch, tmp_path):
+    """Temporary relax.models.muse_glimmer.sglang overrides work cleanly without leaking stub state."""
     import importlib
+    import json
+    import os
     import sys
+    from pathlib import Path
     from types import ModuleType
+    from typing import TypedDict
+
+    import numpy as np
 
     from relax.backends.sglang import tp_shard_adapters
 
-    # Stub minimal upstream sglang modules so this test runs cleanly without GPU sglang installed.
     customized_processors: dict[str, type] = {}
+    is_cpu_flag = [False]
+    loaded_video_paths: list[str] = []
 
     class _FakeRMSNorm(torch.nn.Module):
         def __init__(self, hidden_size, eps=1e-5, has_weight=True):
@@ -1115,6 +1123,22 @@ def test_muse_glimmer_external_sglang_package_overrides_and_adapter(monkeypatch)
         def build(self, _proc):
             return self
 
+    class _FakeVideosKwargs(TypedDict, total=False):
+        fps: float
+        num_frames: int
+
+    def _fake_make_batched_videos(videos):
+        if not videos:
+            return []
+        if isinstance(videos, (str, os.PathLike, np.ndarray, torch.Tensor)):
+            return [videos]
+        return list(videos)
+
+    def _fake_load_video(path):
+        loaded_video_paths.append(path)
+        frames = np.zeros((4, 28, 28, 3), dtype=np.uint8)
+        return frames, {"fps": 4.0, "frames_indices": [0, 1, 2, 3]}
+
     fake_modules = {
         "sglang": ModuleType("sglang"),
         "sglang.srt": ModuleType("sglang.srt"),
@@ -1131,7 +1155,9 @@ def test_muse_glimmer_external_sglang_package_overrides_and_adapter(monkeypatch)
         "sglang.srt.models": ModuleType("sglang.srt.models"),
         "sglang.srt.models.muse_glimmer": ModuleType("sglang.srt.models.muse_glimmer"),
         "sglang.srt.runtime_context": ModuleType("sglang.srt.runtime_context"),
+        "sglang.srt.utils": ModuleType("sglang.srt.utils"),
         "sglang.srt.configs": ModuleType("sglang.srt.configs"),
+        "sglang.srt.configs.muse_glimmer": ModuleType("sglang.srt.configs.muse_glimmer"),
         "sglang.srt.configs.muse_glimmer_processing": ModuleType("sglang.srt.configs.muse_glimmer_processing"),
         "sglang.srt.multimodal": ModuleType("sglang.srt.multimodal"),
         "sglang.srt.multimodal.customized_mm_processor_utils": ModuleType(
@@ -1144,6 +1170,12 @@ def test_muse_glimmer_external_sglang_package_overrides_and_adapter(monkeypatch)
         ),
         "sglang.srt.multimodal.processors.muse_glimmer": ModuleType("sglang.srt.multimodal.processors.muse_glimmer"),
         "transformers.vision_utils": ModuleType("transformers.vision_utils"),
+        "transformers.video_utils": ModuleType("transformers.video_utils"),
+        "transformers.processing_utils": ModuleType("transformers.processing_utils"),
+        "transformers.utils": ModuleType("transformers.utils"),
+        "transformers.utils.constants": ModuleType("transformers.utils.constants"),
+        "transformers.utils.hub": ModuleType("transformers.utils.hub"),
+        "transformers": ModuleType("transformers"),
     }
     fake_modules["sglang.srt.layers.attention.vision"].prepare_vision_attention_metadata = lambda *a, **kw: kw
     fake_modules["sglang.srt.layers.layernorm"].RMSNorm = _FakeRMSNorm
@@ -1157,6 +1189,7 @@ def test_muse_glimmer_external_sglang_package_overrides_and_adapter(monkeypatch)
     fake_modules["sglang.srt.models.muse_glimmer"].MuseGlimmerVisionAdapter = _FakeUpstreamVisionAdapter
     fake_modules["sglang.srt.models.muse_glimmer"].MuseGlimmerVisionModel = _FakeUpstreamVisionModel
     fake_modules["sglang.srt.runtime_context"].get_parallel = lambda: SimpleNamespace(tp_size=2)
+    fake_modules["sglang.srt.utils"].is_cpu = lambda: is_cpu_flag[0]
     fake_modules["sglang.srt.configs.muse_glimmer_processing"].PROCESSOR_CONFIG_NAME = "processor_config.json"
     fake_modules["sglang.srt.configs.muse_glimmer_processing"]._load_image_processor_kwargs = lambda *a, **kw: {}
     fake_modules["sglang.srt.configs.muse_glimmer_processing"].get_aspect_ratio_preserving_size = lambda **kw: (28, 28)
@@ -1168,72 +1201,184 @@ def test_muse_glimmer_external_sglang_package_overrides_and_adapter(monkeypatch)
     fake_modules["sglang.srt.multimodal.modality"].Modality = SimpleNamespace(IMAGE="image", VIDEO="video")
     fake_modules["sglang.srt.multimodal.processors.base_processor"].MultimodalSpecialTokens = _FakeMMTokens
     fake_modules["sglang.srt.multimodal.processors.muse_glimmer"].MuseGlimmerMultimodalProcessor = _FakeUpstreamMMProc
+    fake_modules["transformers"].AutoTokenizer = SimpleNamespace()
+    fake_modules["transformers.processing_utils"].VideosKwargs = _FakeVideosKwargs
+    fake_modules["transformers.utils.constants"].IMAGENET_STANDARD_MEAN = [0.5, 0.5, 0.5]
+    fake_modules["transformers.utils.constants"].IMAGENET_STANDARD_STD = [0.5, 0.5, 0.5]
+    fake_modules["transformers.utils.hub"].cached_file = lambda *a, **kw: ""
     fake_modules["transformers.vision_utils"].get_vision_cu_seqlens = lambda g: torch.tensor([0, int(g.prod())])
     fake_modules["transformers.vision_utils"].get_vision_position_ids = lambda g, **kw: torch.zeros(int(g.prod()), 2)
     fake_modules["transformers.vision_utils"].get_vision_window_index = lambda g, **kw: (
         torch.arange(int(g.prod())),
         torch.tensor([0, int(g.prod())]),
     )
+    fake_modules["transformers.video_utils"].make_batched_videos = _fake_make_batched_videos
+    fake_modules["transformers.video_utils"].load_video = _fake_load_video
 
+    always_override = {"transformers.vision_utils", "transformers.video_utils"}
     for name, mod in fake_modules.items():
+        if name.startswith("transformers") and name not in always_override and name in sys.modules:
+            continue
         monkeypatch.setitem(sys.modules, name, mod)
-    for mod_name in ("relax.models.muse_glimmer.sglang.model", "relax.models.muse_glimmer.sglang.processor"):
-        monkeypatch.delitem(sys.modules, mod_name, raising=False)
 
-    sglang_model = importlib.import_module("relax.models.muse_glimmer.sglang.model")
-    sglang_proc = importlib.import_module("relax.models.muse_glimmer.sglang.processor")
+    parent_pkg = importlib.import_module("relax.models.muse_glimmer.sglang")
+    target_names = ("relax.models.muse_glimmer.sglang.model", "relax.models.muse_glimmer.sglang.processor")
+    saved_modules = {name: sys.modules.get(name) for name in target_names}
+    saved_attrs = {attr: getattr(parent_pkg, attr, None) for attr in ("model", "processor")}
+    had_attrs = {attr: hasattr(parent_pkg, attr) for attr in ("model", "processor")}
+    for name in target_names:
+        sys.modules.pop(name, None)
 
-    # 1. EntryClass & customized processor registration
-    assert sglang_model.EntryClass == [
-        sglang_model.MuseGlimmerForConditionalGeneration,
-        sglang_model.MuseGlimmerForCausalLM,
-    ]
-    assert customized_processors["muse_glimmer"] is sglang_proc.MuseGlimmerProcessor
-    assert sglang_proc.MuseGlimmerMultimodalProcessor.models == [sglang_model.MuseGlimmerForConditionalGeneration]
+    try:
+        sglang_model = importlib.import_module("relax.models.muse_glimmer.sglang.model")
+        sglang_proc = importlib.import_module("relax.models.muse_glimmer.sglang.processor")
 
-    # 2. 1.5 ij vs 1.0 xy bilinear position lookup on non-square grid
-    grid = torch.tensor([[1, 4, 8]])
-    idx_ij, _ = sglang_model._muse_glimmer_bilinear_pos_embed_lookup(grid, 32, use_ij_pos_encoding=True)
-    idx_xy, _ = sglang_model._muse_glimmer_bilinear_pos_embed_lookup(grid, 32, use_ij_pos_encoding=False)
-    assert not torch.equal(idx_ij, idx_xy)
+        # 1. EntryClass & customized processor registration (after importing upstream configs.muse_glimmer)
+        assert sglang_model.EntryClass == [
+            sglang_model.MuseGlimmerForConditionalGeneration,
+            sglang_model.MuseGlimmerForCausalLM,
+        ]
+        assert customized_processors["muse_glimmer"] is sglang_proc.MuseGlimmerProcessor
+        assert sglang_proc.MuseGlimmerMultimodalProcessor.models == [sglang_model.MuseGlimmerForConditionalGeneration]
 
-    # 3. _restore_weightless_norms restores has_weight=False norms to 1.0 without touching affine norms
-    lm = sglang_model.MuseGlimmerForCausalLM(SimpleNamespace())
-    lm.embed_norm.weight.data.zero_()
-    lm.affine_norm.weight.data.fill_(2.5)
-    lm.load_weights([])
-    assert torch.equal(lm.embed_norm.weight, torch.ones(4))
-    assert torch.equal(lm.affine_norm.weight, torch.full((4,), 2.5))
+        # 2. Exact hand-calculated indices for 1.5 ij vs 1.0 xy bilinear lookup on non-square grid [1, 4, 8], side=32
+        grid = torch.tensor([[1, 4, 8]])
+        idx_ij, _ = sglang_model._muse_glimmer_bilinear_pos_embed_lookup(grid, 32, use_ij_pos_encoding=True)
+        idx_xy, _ = sglang_model._muse_glimmer_bilinear_pos_embed_lookup(grid, 32, use_ij_pos_encoding=False)
+        assert idx_ij[0, 0].item() == 97
+        assert idx_xy[0, 0].item() == 35
 
-    # 4. _MuseGlimmerEmbedRoutineLM applies embed_norm to text before scatter and skips second norm on input_embeds
-    embed_norm_calls = []
+        # 3. _MuseGlimmerVisionAdapter guards non-CPU unaligned TP while allowing CPU unaligned TP
+        unaligned_cfg = SimpleNamespace(projector_hidden_size=4095)
+        is_cpu_flag[0] = False
+        with pytest.raises(ValueError, match="divisible by tp_size"):
+            sglang_model._MuseGlimmerVisionAdapter(unaligned_cfg, quant_config=None)
+        is_cpu_flag[0] = True
+        assert sglang_model._MuseGlimmerVisionAdapter(unaligned_cfg, quant_config=None).config is unaligned_cfg
+        is_cpu_flag[0] = False
 
-    def _counting_norm(x):
-        embed_norm_calls.append(x.shape)
-        return x * 2.0
+        # 4. _restore_weightless_norms restores has_weight=False norms to 1.0 without touching affine norms
+        lm = sglang_model.MuseGlimmerForCausalLM(SimpleNamespace())
+        lm.embed_norm.weight.data.zero_()
+        lm.affine_norm.weight.data.fill_(2.5)
+        lm.load_weights([])
+        assert torch.equal(lm.embed_norm.weight, torch.ones(4))
+        assert torch.equal(lm.affine_norm.weight, torch.full((4,), 2.5))
 
-    embed_tokens = torch.nn.Embedding(16, 4)
-    torch.nn.init.ones_(embed_tokens.weight)
-    fake_inner = SimpleNamespace(
-        embed_tokens=embed_tokens,
-        embed_norm=_counting_norm,
-        layers=[lambda pos, h, fb: h + 1.0],
-        norm=lambda h: h,
-        layers_to_capture=(),
-    )
-    lm_view = sglang_model._MuseGlimmerEmbedRoutineLM(fake_inner)
-    text_embeds = lm_view.get_input_embeddings()(torch.tensor([1, 2]))
-    assert torch.equal(text_embeds, torch.full((2, 4), 2.0))
-    out = lm_view(None, None, None, input_embeds=text_embeds)
-    assert len(embed_norm_calls) == 1
-    assert torch.equal(out, torch.full((2, 4), 3.0))
+        # 5. _MuseGlimmerEmbedRoutineLM applies embed_norm to text before scatter and skips second norm on input_embeds
+        embed_norm_calls = []
 
-    # 5. _expand_input_ids preserves <|image_start|> and <|image_end|> wrappers
-    mm_proc = sglang_proc.MuseGlimmerMultimodalProcessor.__new__(sglang_proc.MuseGlimmerMultimodalProcessor)
-    mm_proc.image_start_token_id = 200084
-    mm_proc.image_end_token_id = 200085
-    expanded = mm_proc._expand_input_ids([1, 200080, 2, 200080, 3], [2, 3], 200080)
-    assert expanded == [1, 200084, 200080, 200080, 200085, 2, 200084, 200080, 200080, 200080, 200085, 3]
+        def _counting_norm(x):
+            embed_norm_calls.append(x.shape)
+            return x * 2.0
 
-    # 6. Shard P2P adapter recognizes external relax.models.muse_glimmer.sglang.model class
-    assert tp_shard_adapters.needs_native_refresh(lm) is True
+        embed_tokens = torch.nn.Embedding(16, 4)
+        torch.nn.init.ones_(embed_tokens.weight)
+        fake_inner = SimpleNamespace(
+            embed_tokens=embed_tokens,
+            embed_norm=_counting_norm,
+            layers=[lambda pos, h, fb: h + 1.0],
+            norm=lambda h: h,
+            layers_to_capture=(),
+        )
+        lm_view = sglang_model._MuseGlimmerEmbedRoutineLM(fake_inner)
+        text_embeds = lm_view.get_input_embeddings()(torch.tensor([1, 2]))
+        assert torch.equal(text_embeds, torch.full((2, 4), 2.0))
+        out = lm_view(None, None, None, input_embeds=text_embeds)
+        assert len(embed_norm_calls) == 1
+        assert torch.equal(out, torch.full((2, 4), 3.0))
+
+        # 6. _expand_input_ids preserves wrappers for bare placeholders and avoids double-wrapping pre-wrapped inputs
+        mm_proc = sglang_proc.MuseGlimmerMultimodalProcessor.__new__(sglang_proc.MuseGlimmerMultimodalProcessor)
+        mm_proc.image_start_token_id = 200084
+        mm_proc.image_end_token_id = 200085
+        assert mm_proc._expand_input_ids([1, 200080, 2, 200080, 3], [2, 3], 200080) == [
+            1,
+            200084,
+            200080,
+            200080,
+            200085,
+            2,
+            200084,
+            200080,
+            200080,
+            200080,
+            200085,
+            3,
+        ]
+        assert mm_proc._expand_input_ids([1, 200084, 200080, 200085, 2], [2], 200080) == [
+            1,
+            200084,
+            200080,
+            200080,
+            200085,
+            2,
+        ]
+
+        # 7. MuseGlimmerVideoProcessor valid_kwargs + _process_videos empty/string/metadata/do_sample_frames handling
+        assert "max_video_frame_tokens" in sglang_proc.MuseGlimmerVideoProcessor.valid_kwargs.__annotations__
+        assert "video_compression_ratio" in sglang_proc.MuseGlimmerVideoProcessor.valid_kwargs.__annotations__
+        fake_tok = SimpleNamespace(
+            convert_tokens_to_ids=lambda t: {
+                "<|image_start|>": 200084,
+                "<|image_end|>": 200085,
+                "<|video|>": 200091,
+                "<|vid_start|>": 200082,
+                "<|vid_end|>": 200083,
+                "<|vid_frame_separator|>": 200086,
+            }[t],
+            convert_ids_to_tokens=lambda ids: ["<|vid_start|>", "<|vid_end|>", "<|vid_frame_separator|>"],
+        )
+        proc = sglang_proc.MuseGlimmerProcessor(image_processor=_FakeUpstreamImgProc(), tokenizer=fake_tok)
+        assert proc._process_videos([]) == ({}, [])
+        processed, replacements = proc._process_videos(
+            "/tmp/fake.mp4",
+            do_sample_frames=False,
+        )
+        assert loaded_video_paths == ["/tmp/fake.mp4"]
+        assert "Time: 0.0s" in replacements[0] and "Time: 0.5s" in replacements[0]
+        assert processed["video_grid_thw"].tolist() == [[2, 2, 2]]
+        sampled_proc, sampled_repl = proc._process_videos(
+            [np.zeros((4, 28, 28, 3), dtype=np.uint8)],
+            video_metadata={"fps": 4.0, "frames_indices": [0, 1, 2, 3]},
+            do_sample_frames=True,
+            num_frames=2,
+        )
+        assert sampled_proc["video_grid_thw"].tolist() == [[1, 2, 2]]
+        assert "Time: 0.0s" in sampled_repl[0]
+
+        # 8. Shard P2P adapter recognizes external relax.models.muse_glimmer.sglang.model class
+        assert tp_shard_adapters.needs_native_refresh(lm) is True
+
+        # 9. serve_sglang auto-injects external package env vars for muse_glimmer checkpoints only
+        import importlib.util
+
+        serve_path = Path(__file__).resolve().parents[3] / "examples/opensearch_vl/tools/serve_sglang.py"
+        spec = importlib.util.spec_from_file_location("opensearch_serve_sglang_test", serve_path)
+        serve_mod = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(serve_mod)
+        muse_dir = tmp_path / "muse"
+        muse_dir.mkdir()
+        (muse_dir / "config.json").write_text(json.dumps({"model_type": "muse_glimmer"}))
+        qwen_dir = tmp_path / "qwen"
+        qwen_dir.mkdir()
+        (qwen_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_vl"}))
+        monkeypatch.delenv("SGLANG_EXTERNAL_MODEL_PACKAGE", raising=False)
+        monkeypatch.delenv("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE", raising=False)
+        serve_mod._configure_external_sglang_package(["--model-path", str(qwen_dir)])
+        assert "SGLANG_EXTERNAL_MODEL_PACKAGE" not in os.environ
+        serve_mod._configure_external_sglang_package(["--model-path", str(muse_dir)])
+        assert os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] == "relax.models.muse_glimmer.sglang"
+        assert os.environ["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] == "relax.models.muse_glimmer.sglang"
+    finally:
+        for name, old_mod in saved_modules.items():
+            if old_mod is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = old_mod
+        for attr in ("model", "processor"):
+            if had_attrs[attr]:
+                setattr(parent_pkg, attr, saved_attrs[attr])
+            elif hasattr(parent_pkg, attr):
+                delattr(parent_pkg, attr)

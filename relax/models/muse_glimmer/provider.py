@@ -266,18 +266,18 @@ class MuseGlimmerModelProvider(ModelProviderMixin[MuseGlimmerModel], MuseGlimmer
         if getattr(args, "dynamic_context_parallel", False):
             raise ValueError("Muse Glimmer requires static context parallelism (disable --dynamic-context-parallel).")
         if self.context_parallel_size > 1:
-            if getattr(args, "qkv_format", "thd") != "thd":
+            if args.qkv_format != "thd":
                 raise ValueError("Muse Glimmer context parallelism requires --qkv-format thd.")
-            if getattr(args, "allgather_cp", False):
+            if args.allgather_cp:
                 raise ValueError(
                     "Muse Glimmer context parallelism requires zigzag THD packing (incompatible with --allgather-cp)."
                 )
-            if getattr(args, "cp_partition_mode", "zigzag") != "zigzag":
+            if args.cp_partition_mode != "zigzag":
                 raise ValueError("Muse Glimmer context parallelism requires per-document zigzag context parallelism.")
-            if getattr(args, "enable_mtp_training", False):
+            if args.enable_mtp_training:
                 raise ValueError("Muse Glimmer context parallelism requires training without MTP.")
             if self.window_size is not None:
-                cp_comm = getattr(self, "cp_comm_type", None)
+                cp_comm = self.cp_comm_type
                 comm_types = list(cp_comm) if isinstance(cp_comm, (list, tuple)) else [cp_comm or "p2p"]
                 if any(ct not in ("all_gather", "a2a") for ct in comm_types):
                     raise ValueError(
