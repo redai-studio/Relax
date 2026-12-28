@@ -13,7 +13,7 @@ import httpx
 import pytest
 import torch
 
-from examples.specforge.config import AgentSparkConfig
+from examples.specforge.config import AgentSparkConfig, ServerConfig
 from examples.specforge.data.capture import driver as capture
 from examples.specforge.data.capture.feature_store import feature_metadata
 from examples.specforge.data.capture.preflight import validate_preformatted
@@ -21,7 +21,7 @@ from examples.specforge.data.pipeline import prepare_features
 from examples.specforge.data.regen import runner
 from examples.specforge.data.regen.adapter import ModelAdapter
 from examples.specforge.data.regen.config import GenerationConfig, RejectedCompletion
-from examples.specforge.data.regen.managed import GenerationServerError, ServerConfig
+from examples.specforge.data.regen.managed import GenerationServerError
 from examples.specforge.prepare_data import main as prepare_cli
 
 

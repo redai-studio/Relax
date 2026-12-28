@@ -18,7 +18,7 @@ from argparse import Namespace
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, Deque, List, Optional, Tuple, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from tqdm import tqdm
 
@@ -62,13 +62,16 @@ from relax.utils.profile_utils import (
 )
 from relax.utils.tq.lifecycle import clear_training_partition, training_partition_steps
 from relax.utils.tracing.decorators import trace_filter_function
-from relax.utils.training.eval_config import EvalDatasetConfig
 from relax.utils.training.train_dump_utils import save_debug_rollout_data
 from relax.utils.types import Sample
 from relax.utils.utils import compute_dp_size
 
 
-_RESIDENT_PIPELINE: Optional["AgenticResidentPipeline"] = None
+if TYPE_CHECKING:
+    from relax.utils.training.eval_config import EvalDatasetConfig
+
+
+_RESIDENT_PIPELINE: AgenticResidentPipeline | None = None
 _RESIDENT_ENTRY_LOCK = threading.Lock()
 _EVAL_ENTRY_LOCK = threading.Lock()
 _RESIDENT_ASYNC_LOCK = threading.Lock()
@@ -85,7 +88,7 @@ class _StepContext:
 
     rollout_id: int
     final_backfill: bool
-    output_groups: List[List[Sample]] = field(default_factory=list)
+    output_groups: list[list[Sample]] = field(default_factory=list)
     # Each task owns its groups once it starts; until then the step owns them.
     tq_put_tasks: dict[asyncio.Task[None], list[GroupExport]] = field(default_factory=dict)
     tq_group_counts: dict[asyncio.Task[None], int] = field(default_factory=dict)
@@ -111,10 +114,10 @@ async def _run_group(
     reward_domain: RewardDomain,
     stream: RuntimeGroupStream,
     opd_manager: opd.OpdManager | None = None,
-    stage_recorder: Optional[StageRecorder] = None,
+    stage_recorder: StageRecorder | None = None,
     rollout_id: int = -1,
-    observation: Optional[_GroupObservation] = None,
-) -> Optional[GroupExport]:
+    observation: _GroupObservation | None = None,
+) -> GroupExport | None:
     """Run one Group through Runtime and the configured Reward barrier.
 
     ``stage_recorder`` is the only place the two reward-side drops are visible
@@ -300,10 +303,10 @@ class AgenticResidentPipeline:
         self.prepare_domain.set_progress_callback(self._changed.set)
         self.runtime_domain.set_progress_callback(self._changed.set)
         self.reward_domain.set_progress_callback(self._changed.set)
-        self._active_group_tasks: List[asyncio.Task[Optional[GroupExport]]] = []
-        self._group_observations: dict[asyncio.Task[Optional[GroupExport]], _GroupObservation] = {}
-        self._finalized_groups: Deque[GroupExport] = deque()
-        self._active_step: Optional[_StepContext] = None
+        self._active_group_tasks: list[asyncio.Task[GroupExport | None]] = []
+        self._group_observations: dict[asyncio.Task[GroupExport | None], _GroupObservation] = {}
+        self._finalized_groups: deque[GroupExport] = deque()
+        self._active_step: _StepContext | None = None
         self._boundary_pause_reason: str | None = None
         self._refill_block_reason = "none"
         self._stage_recorder = StageRecorder(args)
@@ -311,7 +314,6 @@ class AgenticResidentPipeline:
     def snapshot(self) -> dict[str, object]:
         """Project debug state from owned refs without feeding it into
         control."""
-
         context = self._active_step
         warming, ready = self.prepare_domain.counts
         runtime_reward = len(self._active_group_tasks)
@@ -336,7 +338,6 @@ class AgenticResidentPipeline:
     async def run_step(self, rollout_id: int) -> RolloutFnTrainOutput:
         """Generate one rollout step while resident Group refs may cross
         steps."""
-
         started_at = time.monotonic()
         await start_sglang_profile(self.args, rollout_id)
         profile_stopped = False
@@ -469,7 +470,7 @@ class AgenticResidentPipeline:
         *,
         status: str = "start",
         groups_finalized: bool = False,
-        reason: Optional[str] = None,
+        reason: str | None = None,
     ) -> None:
         if status == "start" and context.event_seq > 0:
             return
@@ -493,13 +494,11 @@ class AgenticResidentPipeline:
     async def shutdown(self) -> None:
         """Permanently release all resident work and borrowed Runtime
         resources."""
-
         await finish_before_cancellation(self._shutdown(), "agentic-pipeline-shutdown")
 
     async def _run_rollout_step(self, context: _StepContext) -> RolloutFnTrainOutput:
         """Express rollout control as collect -> close -> lease -> fill ->
         wait."""
-
         self._boundary_pause_reason = None
         if not context.final_backfill:
             self.transfer_domain.open_partition(
@@ -563,7 +562,6 @@ class AgenticResidentPipeline:
 
     def _collect_step_progress(self, context: _StepContext) -> None:
         """Move completed Prepare, Group, and finalized refs forward."""
-
         for task in tuple(context.tq_put_tasks):
             if task.done():
                 task.result()
@@ -613,7 +611,6 @@ class AgenticResidentPipeline:
 
     def _submit_tq_batch(self, context: _StepContext, batch: TransferBatch) -> None:
         """Create one TQ transfer call owned by the active step."""
-
         partition_id, groups, is_last = batch
         if collect_agentic_observations(self.args):
             context.observed_group_ids.update(group.group_id for group in groups)
@@ -637,7 +634,7 @@ class AgenticResidentPipeline:
         self,
         context: _StepContext,
         partition_id: int,
-        groups: Tuple[GroupExport, ...],
+        groups: tuple[GroupExport, ...],
         is_last: bool,
     ) -> None:
         """Cross the TQ boundary, then record the samples that made it.
@@ -649,7 +646,6 @@ class AgenticResidentPipeline:
         previous and a current partition open, so one step can write into two
         of them.
         """
-
         samples = [sample for group in groups for sample in group.samples]
         handoff = PendingSampleWrite(replay_data_manager, samples)
 
@@ -705,7 +701,6 @@ class AgenticResidentPipeline:
 
     async def _await_tq_puts(self, context: _StepContext) -> None:
         """Cross the TQ durability barrier for batches owned by this step."""
-
         if context.tq_put_tasks:
             await asyncio.gather(*context.tq_put_tasks)
             context.tq_put_tasks.clear()
@@ -713,7 +708,6 @@ class AgenticResidentPipeline:
 
     def _collect_finalized_groups(self) -> None:
         """Move completed Group task results into the finalized FIFO."""
-
         for task in tuple(self._active_group_tasks):
             if not task.done():
                 continue
@@ -726,7 +720,6 @@ class AgenticResidentPipeline:
     def _step_can_close(self, context: _StepContext) -> bool:
         """Read close eligibility from physical debt and resident Group
         refs."""
-
         debt = self.transfer_domain.total_debt
         if debt == 0:
             return True
@@ -753,7 +746,6 @@ class AgenticResidentPipeline:
     async def _close_rollout_step(self, context: _StepContext) -> RolloutFnTrainOutput:
         """Seal one step, await its TQ tasks, and apply resident-tail
         policy."""
-
         self.prepare_domain.close_step()
         dynamic_close = self.args.use_dynamic_global_batch_size
         # Normal partitions are already sealed, so their partial batch can be
@@ -825,7 +817,6 @@ class AgenticResidentPipeline:
 
     async def _seal_dynamic_partition(self, context: _StepContext) -> None:
         """Seal with the DP-aligned FIFO prefix of completed Group tasks."""
-
         self._collect_finalized_groups()
 
         data_parallel_size = compute_dp_size(self.args)
@@ -850,10 +841,9 @@ class AgenticResidentPipeline:
         Each ready task owns a fully registered Group. Leasing opens ready
         members' generation gates; siblings may reach their first IR later.
         """
-
         for stream, teacher_id, response_keys in self.prepare_domain.take_ready(self._runtime_group_gap(context)):
             for key in response_keys:
-                self._opd_manager.response_stats.admit(key, cast(str, teacher_id))
+                self._opd_manager.response_stats.admit(key, cast("str", teacher_id))
             await self.runtime_domain.lease_group(stream, context.rollout_id)
             observation = (
                 _GroupObservation(stream, observed_rollout_id=context.rollout_id)
@@ -1023,11 +1013,10 @@ class AgenticResidentPipeline:
 
     async def _shutdown(self) -> None:
         """Cancel and join active-step TQ writes, then release every owner."""
-
         # Preserve accepted but not yet detached groups until their producers
         # have stopped; the cancellation helper records all successful results.
         self._finalized_groups.extend(self.transfer_domain.pending_groups())
-        first_error: Optional[BaseException] = None
+        first_error: BaseException | None = None
         tq_put_tasks = self._active_step.tq_put_tasks if self._active_step is not None else {}
         tasks = tuple(tq_put_tasks)
         for task in tasks:
@@ -1059,13 +1048,12 @@ class AgenticResidentPipeline:
     async def _cancel_active_group_tasks(
         self,
         *,
-        rollout_id: Optional[int] = None,
+        rollout_id: int | None = None,
         stage: str = STAGE_SHUTDOWN,
         reason: str = "pipeline shut down before the samples were written",
     ) -> None:
         """Drop resident Runtime/Reward tasks when the mode cannot retain
         them."""
-
         tasks = tuple(self._active_group_tasks)
         self._active_group_tasks.clear()
         for task in tasks:
@@ -1110,7 +1098,6 @@ async def _init_agentic_resident_pipeline_async(
     RM/custom loading; the composition root binds the stable metrics-aware
     filter.
     """
-
     global _RESIDENT_PIPELINE
     filter_path = args.dynamic_sampling_filter_path
     if filter_path is None:
@@ -1151,7 +1138,6 @@ async def _init_agentic_resident_pipeline_async(
 
 async def _shutdown_agentic_resident_pipeline_async() -> None:
     """Release one initialized RolloutManager-local resident Pipeline."""
-
     global _RESIDENT_PIPELINE
     pipeline = _RESIDENT_PIPELINE
     _RESIDENT_PIPELINE = None
@@ -1162,19 +1148,18 @@ async def _shutdown_agentic_resident_pipeline_async() -> None:
 async def _eval_groups(
     eval_id: int,
     scope_id: str,
-    groups: Tuple[Tuple[Sample, ...], ...],
+    groups: tuple[tuple[Sample, ...], ...],
     runtime_domain: RuntimeDomain,
     reward_domain: RewardDomain,
     progress: Any,
-    stage_recorder: Optional[StageRecorder] = None,
+    stage_recorder: StageRecorder | None = None,
     observed_group_ids: set[str] | None = None,
-) -> Tuple[GroupExport, ...]:
+) -> tuple[GroupExport, ...]:
     """Evaluate finite source Groups through the shared Runtime/Reward core."""
-
     if not groups:
         return ()
 
-    async def run_eval_group(group_input: GroupInput) -> Optional[GroupExport]:
+    async def run_eval_group(group_input: GroupInput) -> GroupExport | None:
         stream = await runtime_domain.prepare_group(group_input)
         if stream is None:
             return None
@@ -1222,7 +1207,7 @@ async def _eval_groups(
             task.cancel()
         await asyncio.gather(*group_tasks, return_exceptions=True)
 
-    def note_completed(task: asyncio.Task[Optional[GroupExport]], sample_count: int) -> None:
+    def note_completed(task: asyncio.Task[GroupExport | None], sample_count: int) -> None:
         nonlocal first_sample_logged
         if task.cancelled() or task.exception() is not None:
             return
@@ -1253,7 +1238,6 @@ async def _eval_groups(
 
 def _agentic_eval_runtime_concurrency(args: Namespace, eval_group_size: int) -> int:
     """Translate logical Eval Group concurrency into Runtime permits."""
-
     eval_group_concurrency = agentic_eval_concurrency_from_args(args, eval_group_size)
     return eval_group_concurrency if args.group_rm else eval_group_concurrency * eval_group_size
 
@@ -1265,7 +1249,6 @@ def _run_on_resident_async_loop(coro):
     that may outlive one step. The dedicated thread keeps their event loop
     alive between calls instead of recreating it with asyncio.run().
     """
-
     global _RESIDENT_ASYNC_LOOP, _RESIDENT_ASYNC_THREAD
     with _RESIDENT_ASYNC_LOCK:
         loop = _RESIDENT_ASYNC_LOOP
@@ -1320,7 +1303,6 @@ def get_agentic_resident_pipeline() -> AgenticResidentPipeline:
 
 def init_agentic_resident_pipeline(args, data_source, data_system_client) -> None:
     """Preserve the synchronous RolloutManager composition boundary."""
-
     with _RESIDENT_ENTRY_LOCK:
         if _RESIDENT_PIPELINE is not None:
             return
@@ -1340,7 +1322,6 @@ def init_agentic_resident_pipeline(args, data_source, data_system_client) -> Non
 
 def shutdown_agentic_resident_pipeline() -> None:
     """Idempotently release the resident Pipeline and its event loop."""
-
     with _RESIDENT_ENTRY_LOCK, _EVAL_ENTRY_LOCK:
         try:
             _run_on_resident_async_loop(_shutdown_agentic_resident_pipeline_async())
@@ -1546,7 +1527,7 @@ async def _eval_rollout(
         progress = tqdm(total=len(samples), desc=f"Eval {dataset_cfg.name}", unit="sample")
         grouped_samples: dict[int, list[Sample]] = {}
         for sample in samples:
-            grouped_samples.setdefault(cast(int, sample.group_index), []).append(sample)
+            grouped_samples.setdefault(cast("int", sample.group_index), []).append(sample)
         eval_group_size = dataset_cfg.n_samples_per_eval_prompt
         eval_concurrency = _agentic_eval_runtime_concurrency(args, eval_group_size)
         runtime_domain = await RuntimeDomain.connect(args, "eval", eval_concurrency)
@@ -1601,7 +1582,6 @@ async def _eval_rollout(
 
 def generate_rollout(args, rollout_id, data_source, data_system_client=None, evaluation=False):
     """Run one rollout through the synchronous rollout function contract."""
-
     if evaluation:
         # Serial and concurrent eval both share loop-bound reward permits
         # and HTTP clients with training. Only the entry lock differs.

@@ -240,26 +240,29 @@ def test_http_does_not_reconfigure_existing_uvicorn_loggers_or_global_event_loop
             if isinstance(logger := logging.Logger.manager.loggerDict.get(name), logging.Logger)
         ]
 
-    with caplog.at_level(5, logger="uvicorn.error"), caplog.at_level(5, logger="uvicorn.asgi"):
-        with caplog.at_level(logging.INFO, logger="uvicorn.access"):
-            monkeypatch.setattr(logging, "logThreads", False)
-            access_logger = logging.Logger.manager.loggerDict["uvicorn.access"]
-            monkeypatch.setattr(access_logger, "handlers", [logging.NullHandler()])
-            monkeypatch.setattr(access_logger, "propagate", True)
-            before = logger_state()
-            policy = asyncio.get_event_loop_policy()
-            runtime, server = start_server()
-            assert get(server, "/events?secret=SECRET")[0] == 422
-            runtime.failure = LookupError("SECRET")
-            assert get(server)[::2] == (503, b'{"code":"UNAVAILABLE"}')
-            # This emits on the caller thread, representing an existing service.
-            access_logger.info("OTHER_SERVICE_ACCESS")
-            assert "OTHER_SERVICE_ACCESS" in caplog.text
-            assert "SECRET" not in caplog.text
-            server.close()
-            server._thread.join(3)
-            assert logger_state() == before
-            assert asyncio.get_event_loop_policy() is policy
+    with (
+        caplog.at_level(5, logger="uvicorn.error"),
+        caplog.at_level(5, logger="uvicorn.asgi"),
+        caplog.at_level(logging.INFO, logger="uvicorn.access"),
+    ):
+        monkeypatch.setattr(logging, "logThreads", False)
+        access_logger = logging.Logger.manager.loggerDict["uvicorn.access"]
+        monkeypatch.setattr(access_logger, "handlers", [logging.NullHandler()])
+        monkeypatch.setattr(access_logger, "propagate", True)
+        before = logger_state()
+        policy = asyncio.get_event_loop_policy()
+        runtime, server = start_server()
+        assert get(server, "/events?secret=SECRET")[0] == 422
+        runtime.failure = LookupError("SECRET")
+        assert get(server)[::2] == (503, b'{"code":"UNAVAILABLE"}')
+        # This emits on the caller thread, representing an existing service.
+        access_logger.info("OTHER_SERVICE_ACCESS")
+        assert "OTHER_SERVICE_ACCESS" in caplog.text
+        assert "SECRET" not in caplog.text
+        server.close()
+        server._thread.join(3)
+        assert logger_state() == before
+        assert asyncio.get_event_loop_policy() is policy
 
 
 def test_http_port_conflict_keeps_existing_server_and_store_working(start_server):

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-import torch.nn as nn
+from torch import nn
 
 from relax.backends.fsdp_turbo.model_utils import _qwen4_exp_fsdp_order
 

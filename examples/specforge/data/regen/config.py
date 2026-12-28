@@ -6,8 +6,11 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass
+from typing import TYPE_CHECKING
 
-from examples.specforge.config import AgentSparkConfig
+
+if TYPE_CHECKING:
+    from examples.specforge.config import AgentSparkConfig
 
 
 class RejectedCompletion(ValueError):

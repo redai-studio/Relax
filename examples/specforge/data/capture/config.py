@@ -2,7 +2,7 @@
 
 """Dedicated capture engine options, with DeepSeek-V4-specific KV budgets."""
 
-from typing import Any, Dict
+from typing import Any
 
 
 DSV4_MAX_PREFILL_TOKENS = 65535
@@ -15,7 +15,7 @@ CONTEXT_MARGIN = 8
 
 def capture_engine_options(
     max_length: int, max_requests: int, prefill_tokens: int, *, algorithm: str = "dspark"
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Keep the forward budget independent of the full request length."""
     if max_length < 1 or max_requests < 1:
         raise ValueError("max_length and max_requests must be positive")
@@ -48,7 +48,7 @@ def capture_engine_options(
     return options
 
 
-def validate_capture_server(info: Dict[str, Any], max_length: int, *, algorithm: str = "dspark") -> None:
+def validate_capture_server(info: dict[str, Any], max_length: int, *, algorithm: str = "dspark") -> None:
     """Reject incompatible existing HTTP servers before sending long inputs."""
     chunk = info.get("chunked_prefill_size", 0)
     capture_engine_options(max_length, 1, chunk, algorithm=algorithm)

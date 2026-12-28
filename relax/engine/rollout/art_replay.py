@@ -9,9 +9,13 @@ here.
 from __future__ import annotations
 
 from functools import partial
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
 import torch
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping, Sequence
 
 
 def tensor_payload_bytes(batch: Mapping[str, torch.Tensor]) -> int:
@@ -276,7 +280,6 @@ def _load_art_candidate(
     magnitude: torch.Tensor,
 ) -> dict[str, torch.Tensor]:
     """Lease one B1 copy; immutable Ray ownership remains with the producer."""
-
     batch = load_group(group, positions)
     if tensor_payload_bytes(batch) != int(rows["art_cache_bytes"][positions[0]]):
         raise ValueError("ART lazy cache size changed after planning.")

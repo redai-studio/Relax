@@ -12,9 +12,13 @@ from __future__ import annotations
 
 from array import array
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any
 
 from relax.utils.straggler.core.health import HEALTH_DISABLE
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 
 # Compute-stream time (ms, summed over the window) per coarse segment. The

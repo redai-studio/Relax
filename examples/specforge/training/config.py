@@ -7,7 +7,7 @@ under ``training``. Draft architecture and initialization are described by the
 HF-style draft config file, rather than additional run-config fields.
 """
 
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 from examples.specforge.config import SpecforgeWorkflowConfig
 
@@ -23,7 +23,7 @@ class OfflineConfigBuilder:
         # runtime and therefore cannot come from the user's config.
         self.draft_checkpoint_override = draft_checkpoint_override
 
-    def build(self) -> Dict[str, Any]:
+    def build(self) -> dict[str, Any]:
         c = self.config
         resolved = {
             "run_id": c.run.id,
@@ -40,7 +40,7 @@ class OfflineConfigBuilder:
             resolved["tracking"] = {"report_to": "jsonl", **c.tracking.model_dump()}
         return resolved
 
-    def _build_trainer(self) -> Dict[str, Any]:
+    def _build_trainer(self) -> dict[str, Any]:
         c = self.config
         return {
             "nnodes": c.topology.nnodes,
@@ -50,9 +50,9 @@ class OfflineConfigBuilder:
             "master_port": c.topology.master_port,
         }
 
-    def _build_model(self) -> Dict[str, Any]:
+    def _build_model(self) -> dict[str, Any]:
         c = self.config
-        model: Dict[str, Any] = {
+        model: dict[str, Any] = {
             "target_model_path": c.target.model_path,
             "draft_model_config": c.draft.config_path,
             "torch_dtype": c.target.dtype,
@@ -74,9 +74,9 @@ class OfflineConfigBuilder:
             model["draft_checkpoint_path"] = draft_checkpoint
         return model
 
-    def _build_data(self) -> Dict[str, Any]:
+    def _build_data(self) -> dict[str, Any]:
         c = self.config
-        data: Dict[str, Any] = {
+        data: dict[str, Any] = {
             "hidden_states_path": c.data.hidden_states_path,
             "max_length": c.data.max_length,
             "chat_template": c.data.chat_template,
@@ -85,9 +85,9 @@ class OfflineConfigBuilder:
         }
         return data
 
-    def _build_training(self) -> Dict[str, Any]:
+    def _build_training(self) -> dict[str, Any]:
         c = self.config
-        training: Dict[str, Any] = {
+        training: dict[str, Any] = {
             "strategy": c.training.strategy,
             "batch_size": c.training.batch_size,
             "objective_chunk_blocks": c.training.objective_chunk_blocks,

@@ -6,11 +6,15 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Iterator
+from typing import TYPE_CHECKING
 
 from examples.specforge.data.io import fingerprint
-from examples.specforge.data.regen.config import GenerationConfig
 from examples.specforge.relax_adapter.corpus import validate_canonical_row
 from examples.specforge.relax_adapter.rendering import validate_supervision
+
+
+if TYPE_CHECKING:
+    from examples.specforge.data.regen.config import GenerationConfig
 
 
 def source_identity(row: dict) -> str:

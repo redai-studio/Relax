@@ -74,6 +74,9 @@ def chunk_param(
     correct per-rank slicing.
 
     Args:
+        args: Training argument namespace providing ``hf_checkpoint`` to load the
+            Hugging Face text config when slicing Qwen3.5 GDN attention weights
+            (``self_attention.conv1d.weight`` and ``self_attention.in_proj.weight``).
         name: Parameter name (used to detect special cases).
         target_param: The local module parameter describing partitioning.
         full_param: The gathered full tensor to be sliced.
@@ -98,6 +101,15 @@ def chunk_param(
         return full_param.chunk(mpu.get_tensor_model_parallel_world_size(), dim=0)[
             mpu.get_tensor_model_parallel_rank()
         ]
+
+    # Stacked expert rows arrive in global EP order, even when the
+    # receiving model uses a different EP size from the actor.
+    shards = getattr(target_param, "stacked_expert_shards", 1)
+    if shards > 1:
+        rows = target_param.size(0)
+        if full_param.size(0) != rows * shards:
+            raise ValueError(f"Expected {rows * shards} global expert rows for {name}, got {full_param.size(0)}")
+        full_param = full_param.narrow(0, mpu.get_expert_model_parallel_rank() * rows, rows)
 
     # 2. If the parameter is not tensor-parallel, return full tensor
     if (

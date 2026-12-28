@@ -17,7 +17,8 @@ express this via ``_resolve_placement``.
 """
 
 import time
-from typing import Any, Optional
+from collections.abc import Callable
+from typing import Any
 
 import ray
 import requests
@@ -167,7 +168,15 @@ class MultiEngineManager:
     # Engine bring-up.
     # ------------------------------------------------------------------
 
-    def _init_engines(self, ranks: list[int], *, timeout_s: float = _ENGINE_REBUILD_TIMEOUT_S) -> int:
+    def _init_engines(
+        self,
+        ranks: list[int],
+        *,
+        timeout_s: float = _ENGINE_REBUILD_TIMEOUT_S,
+        deadline: float | None = None,
+        cleanup_on_failure: bool = True,
+        wait_for_init: Callable | None = None,
+    ) -> int:
         """Create actors for uninitialized or retired slot ranks, fire
         init.remote() for all of them, then await everything in one ray.get so
         a large engine doesn't pay N x cold-load latency.
@@ -216,7 +225,10 @@ class MultiEngineManager:
 
             if not new_engines:
                 return 0
-            addr_and_ports = self._allocate_engine_addr_and_ports(new_engines=new_engines)
+            if deadline is None:
+                addr_and_ports = self._allocate_engine_addr_and_ports(new_engines=new_engines)
+            else:
+                addr_and_ports = self._allocate_engine_addr_and_ports(new_engines=new_engines, deadline=deadline)
             for rank, _ in new_engines:
                 self._engine_addr_and_ports[rank] = addr_and_ports[rank]
 
@@ -224,16 +236,15 @@ class MultiEngineManager:
                 engine.init.remote(**self._build_engine_init_kwargs(rank, addr_and_ports[rank]))
                 for rank, engine in new_engines
             ]
-            self._wait_for_initialization(init_handles, timeout_s)
+            # Bounded: a bundle on a dead node never schedules, and an unbounded
+            # ray.get would block the training step forever.
+            timeout = timeout_s if deadline is None else max(0.0, deadline - time.monotonic())
+            (wait_for_init or ray.get)(init_handles, timeout=timeout)
         except BaseException:
-            self._shutdown_slots(acquired_ranks)
+            if cleanup_on_failure:
+                self._shutdown_slots(acquired_ranks)
             raise
         return len(new_engines)
-
-    def _wait_for_initialization(self, handles: list[Any], timeout_s: float) -> None:
-        """Bound initialization; standalone callers may also support
-        cancellation."""
-        ray.get(handles, timeout=timeout_s)
 
     def _shutdown_slots(self, ranks: list[int]) -> list[Exception]:
         """Keep per-slot timeouts unless the caller supplies a whole-pool
@@ -276,7 +287,7 @@ class MultiEngineManager:
                 errors.append(error)
         return errors
 
-    def _remove_owned_pg(self, rank: int) -> Optional[Exception]:
+    def _remove_owned_pg(self, rank: int) -> Exception | None:
         placement = self._engine_placements.pop(rank, None)
         if placement is None:
             return None
@@ -310,7 +321,7 @@ class MultiEngineManager:
                 health_results.append(False)
         return all(health_results)
 
-    def onload(self, tags: Optional[list[str]] = None) -> None:
+    def onload(self, tags: list[str] | None = None) -> None:
         """Load engine weights to GPU.
 
         Also the recovery point for engines that died since the last step: a
@@ -353,7 +364,7 @@ class MultiEngineManager:
         self._onloaded = False
         logger.info(f"{self._log_prefix} engines offload completed (retired {len(dead)} dead)")
 
-    def _fanout(self, method: str, *, skip_ranks: Optional[set] = None, **kwargs) -> list[int]:
+    def _fanout(self, method: str, *, skip_ranks: set | None = None, **kwargs) -> list[int]:
         """Call ``method`` on every live engine; return the ranks that are
         dead.
 

@@ -11,14 +11,19 @@ import random
 import time
 from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import httpx
 
-from examples.specforge.data.regen.adapter import ModelAdapter
 from examples.specforge.data.regen.async_state import AsyncRunState
 from examples.specforge.data.regen.config import GenerationConfig, RejectedCompletion
-from examples.specforge.data.regen.managed import GenerationServerError, ManagedGeneration, ServerConfig
+from examples.specforge.data.regen.managed import GenerationServerError, ManagedGeneration
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from examples.specforge.config import ServerConfig
+    from examples.specforge.data.regen.adapter import ModelAdapter
 
 
 logger = get_logger(__name__)

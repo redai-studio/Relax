@@ -4,24 +4,10 @@
 and cleanup."""
 
 import asyncio
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
-
-try:
-    from relax.distributed.ray.rollout import (
-        EngineGroupLifecycle,
-        ScaleInRequest,
-        ScaleInStatus,
-        ScaleOutRequest,
-        ScaleOutStatus,
-    )
-
-    HAS_DEPS = True
-except ImportError:
-    HAS_DEPS = False
-
 from conftest import (
     AwaitableValue,
     create_test_manager,
@@ -31,8 +17,13 @@ from conftest import (
     mock_ray_get,
 )
 
-
-pytestmark = pytest.mark.skipif(not HAS_DEPS, reason="Missing ray/sglang dependencies")
+from relax.distributed.ray.rollout import (
+    EngineGroupLifecycle,
+    ScaleInRequest,
+    ScaleInStatus,
+    ScaleOutRequest,
+    ScaleOutStatus,
+)
 
 
 # ==================== create_scale_in_request ==============================
@@ -414,8 +405,6 @@ class TestDrainEngines:
         e1 = make_mock_engine()
         g = make_engine_group(engines=[e1], is_scaled_out=True)
         manager = create_test_manager(servers={"default": make_rollout_server(engine_groups=[g])})
-
-        import time
 
         start = time.monotonic()
         await manager._drain_engines([(g, 0)], timeout=100, force=True)

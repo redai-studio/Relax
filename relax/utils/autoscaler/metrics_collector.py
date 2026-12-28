@@ -11,8 +11,9 @@ import asyncio
 import re
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 from relax.utils.logging_utils import get_logger
 
@@ -89,7 +90,11 @@ class EngineMetrics:
     num_decode_prealloc_queue_reqs: int = 0
     num_decode_transfer_queue_reqs: int = 0
 
-    def to_dict(self) -> Dict[str, Any]:
+    # Retained only for the next GenRM scrape. Never exported in service responses.
+    latency_counters: dict[str, float] = field(default_factory=dict, repr=False)
+    instance_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for serialization."""
         return {
             "engine_url": self.engine_url,
@@ -161,7 +166,7 @@ class AggregatedMetrics:
     coverage: float = 1.0
     timestamp: float = field(default_factory=time.time)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for serialization."""
         return {
             "num_engines": self.num_engines,
@@ -182,13 +187,14 @@ class AggregatedMetrics:
         }
 
 
-def parse_prometheus_metrics(text: str) -> Dict[str, float]:
+def parse_prometheus_metrics(text: str) -> dict[str, float]:
     """Parse Prometheus text format into a metric dictionary.
 
     This function parses the Prometheus exposition format and extracts
     metric values into a flat dictionary. For most metrics with the same name
     but different labels (e.g., from different tp_rank/pp_rank), values are
     aggregated by summing (appropriate for gauges like num_running_reqs).
+    KV pressure is the busiest rank's ratio, independent of rank count.
 
     Histogram bucket boundaries are preserved while equal boundaries across
     ranks are summed.
@@ -200,9 +206,9 @@ def parse_prometheus_metrics(text: str) -> Dict[str, float]:
         Dictionary mapping metric keys to aggregated values. Bucket keys carry
         the ``le`` label (``name{le="..."}``); all other keys are the bare name.
     """
-    metrics: Dict[str, float] = {}
+    metrics: dict[str, float] = {}
     # Track metrics that appear multiple times (different labels)
-    metric_counts: Dict[str, int] = {}
+    metric_counts: dict[str, int] = {}
 
     for line in text.strip().split("\n"):
         line = line.strip()
@@ -217,6 +223,12 @@ def parse_prometheus_metrics(text: str) -> Dict[str, float]:
 
         name = match.group(1)
         labels = match.group(2) or ""
+        # SGLang emits both a total (empty or absent priority) and its
+        # per-priority breakdown. Only sum the totals across ranks.
+        if name in ("sglang:num_queue_reqs", "sglang:num_running_reqs") and re.search(
+            r'[{,]\s*priority="[^"]+"', labels
+        ):
+            continue
         value_str = match.group(3)
 
         try:
@@ -231,7 +243,7 @@ def parse_prometheus_metrics(text: str) -> Dict[str, float]:
             key = name
 
         if key in metrics:
-            metrics[key] += value
+            metrics[key] = max(metrics[key], value) if key == "sglang:token_usage" else metrics[key] + value
             metric_counts[key] += 1
         else:
             metrics[key] = value
@@ -246,7 +258,7 @@ def parse_prometheus_metrics(text: str) -> Dict[str, float]:
 
 
 def extract_histogram_quantile(
-    metrics: Dict[str, float],
+    metrics: dict[str, float],
     metric_name: str,
     quantile: float,
     count_key: str,
@@ -273,7 +285,7 @@ def extract_histogram_quantile(
     if total_count == 0:
         return HistogramQuantile(0.0, False)
 
-    finite_buckets: List[tuple] = []
+    finite_buckets: list[tuple] = []
     bucket_prefix = f"{metric_name}_bucket"
     le_pattern = re.compile(r'le="([^"]+)"')
 
@@ -388,16 +400,34 @@ class MetricsCollector:
             self._session = None
         logger.info("MetricsCollector stopped")
 
+    def _genrm_latency_delta(
+        self, engine_id: str, engine_url: str, instance_id: str | None, counters: dict[str, float]
+    ) -> dict[str, float]:
+        """Treat a new engine, a missed scrape or a reset as a new baseline."""
+        if not self._history:
+            return {}
+        previous = self._history[-1]["metrics"].get(engine_id)
+        if previous is None or previous.engine_url != engine_url or previous.instance_id != instance_id:
+            return {}
+        if time.time() - previous.timestamp > 2 * self.config.evaluation_interval_secs:
+            return {}
+        before = previous.latency_counters
+        if counters.keys() != before.keys() or any(v < before[k] for k, v in counters.items()):
+            return {}
+        return {k: v - before[k] for k, v in counters.items()}
+
     async def collect_from_engine(
         self,
         engine_url: str,
         engine_id: str,
+        instance_id: str | None = None,
     ) -> Optional[EngineMetrics]:
         """Fetch and parse metrics from a single engine.
 
         Args:
             engine_url: Base URL of the engine.
             engine_id: Unique identifier for the engine.
+            instance_id: Identity of the process serving this endpoint, if known.
 
         Returns:
             EngineMetrics snapshot, or None if collection failed.
@@ -427,15 +457,28 @@ class MetricsCollector:
                     else "token_usage=N/A"
                 )
 
+                # Prometheus buckets are cumulative. Re-reading an old burst must
+                # not keep the GenRM scale-out debounce satisfied indefinitely.
+                latency_metrics = raw_metrics
+                counters = {}
+                if self.config.genrm_model is not None:
+                    counters = {
+                        k: v
+                        for k, v in raw_metrics.items()
+                        if k.startswith(("sglang:queue_time_seconds_", "sglang:time_to_first_token_seconds_"))
+                        and ("_bucket{" in k or k.endswith("_count"))
+                    }
+                    latency_metrics = self._genrm_latency_delta(engine_id, engine_url, instance_id, counters)
+
                 # Extract histogram quantiles (structured: value + overflow flag)
                 queue_time_q = extract_histogram_quantile(
-                    raw_metrics,
+                    latency_metrics,
                     "sglang:queue_time_seconds",
                     0.95,
                     "sglang:queue_time_seconds_count",
                 )
                 ttft_q = extract_histogram_quantile(
-                    raw_metrics,
+                    latency_metrics,
                     "sglang:time_to_first_token_seconds",
                     0.95,
                     "sglang:time_to_first_token_seconds_count",
@@ -456,6 +499,7 @@ class MetricsCollector:
                 return EngineMetrics(
                     engine_url=engine_url,
                     engine_id=engine_id,
+                    instance_id=instance_id,
                     timestamp=time.time(),
                     token_usage=raw_metrics.get("sglang:token_usage", 0.0),
                     num_queue_reqs=int(raw_metrics.get("sglang:num_queue_reqs", 0)),
@@ -463,6 +507,7 @@ class MetricsCollector:
                     gen_throughput=raw_metrics.get("sglang:gen_throughput", 0.0),
                     max_total_num_tokens=int(raw_metrics.get("sglang:max_total_num_tokens", 0)),
                     num_used_tokens=int(raw_metrics.get("sglang:num_used_tokens", 0)),
+                    latency_counters=counters,
                     queue_time_p95=queue_time_q.value,
                     ttft_p95=ttft_q.value,
                     itl_p95=itl_q.value,
@@ -486,8 +531,8 @@ class MetricsCollector:
 
     async def collect_all(
         self,
-        engines: List[Dict[str, str]],
-    ) -> Dict[str, EngineMetrics]:
+        engines: list[dict[str, str]],
+    ) -> dict[str, EngineMetrics]:
         """Collect metrics from all engines concurrently.
 
         Args:
@@ -503,11 +548,13 @@ class MetricsCollector:
         # coverage denominator reflects active candidates (not reporting count).
         self._last_num_candidates = len(engines)
 
-        tasks = [self.collect_from_engine(engine["url"], engine["id"]) for engine in engines]
+        tasks = [
+            self.collect_from_engine(engine["url"], engine["id"], engine.get("instance_id")) for engine in engines
+        ]
 
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
-        metrics_dict: Dict[str, EngineMetrics] = {}
+        metrics_dict: dict[str, EngineMetrics] = {}
         for engine, result in zip(engines, results):
             if isinstance(result, BaseException):
                 logger.warning(f"Exception collecting from {engine['id']}: {result}")
@@ -516,7 +563,7 @@ class MetricsCollector:
 
         return metrics_dict
 
-    def add_snapshot(self, snapshot: Dict[str, EngineMetrics], num_candidates: Optional[int] = None) -> None:
+    def add_snapshot(self, snapshot: dict[str, EngineMetrics], num_candidates: Optional[int] = None) -> None:
         """Add a metrics snapshot to history.
 
         Args:
@@ -608,7 +655,7 @@ class MetricsCollector:
             timestamp=time.time(),
         )
 
-    def get_history(self) -> List[Dict[str, Any]]:
+    def get_history(self) -> list[dict[str, Any]]:
         """Get the metrics history for debugging/observability.
 
         Returns:
@@ -623,7 +670,7 @@ class MetricsCollector:
     def get_condition_duration(
         self,
         condition_name: str,
-        check_fn: Callable[[Dict[str, EngineMetrics]], bool],
+        check_fn: Callable[[dict[str, EngineMetrics]], bool],
     ) -> float:
         """Check how long a condition has been continuously true.
 

@@ -23,22 +23,21 @@ import tempfile
 import threading
 import time
 import traceback
+from collections.abc import Callable
 from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
-
-
-# The recovery fixture uses the Megatron weight filter.
-pytest.importorskip("megatron.core")
+import torch.distributed as dist
 
 from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.distributed.checkpoint_service.backends import device_direct
 from relax.distributed.checkpoint_service.backends.device_direct import DeviceDirectBackend
+from relax.utils.distributed_utils import get_gloo_group, init_gloo_group
 
 
 def _make_backend(engines: dict, health_fn: Callable[..., set[int]]) -> DeviceDirectBackend:
@@ -235,10 +234,6 @@ class _ServingTransportGroup:
 
 
 def _gloo_recovery_worker(rank: int, world_size: int, rendezvous: str, topology: dict, case: str, queue: Any) -> None:
-    import torch.distributed as dist
-
-    from relax.utils.distributed_utils import get_gloo_group, init_gloo_group
-
     module = device_direct
     actor_cls = module.RolloutEngine.__ray_metadata__.modified_class
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=8)

@@ -565,6 +565,7 @@ def test_pd_init_requires_successful_router_registration(monkeypatch, sglang_eng
     launch.assert_called_once()
     assert launch.call_args.args == (SimpleNamespace(**server_args),)
     assert launch.call_args.kwargs["reference_publication"] is False
+    assert launch.call_args.kwargs["launch_gate"] is None
     engine.register_to_router.assert_called_once_with(bootstrap_port=9000)
 
 

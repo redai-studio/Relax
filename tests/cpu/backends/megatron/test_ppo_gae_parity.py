@@ -3,7 +3,9 @@
 import sys
 from types import ModuleType
 
-import pytest
+import torch
+
+from relax.utils.training.ppo_utils import chunked_gae, get_advantages_and_returns_batch, vanilla_gae
 
 
 def _install_fake_megatron(monkeypatch):
@@ -19,10 +21,7 @@ def _install_fake_megatron(monkeypatch):
 
 
 def test_chunked_gae_matches_vanilla_gae(monkeypatch):
-    torch = pytest.importorskip("torch")
     _install_fake_megatron(monkeypatch)
-
-    from relax.utils.training.ppo_utils import chunked_gae, vanilla_gae
 
     torch.manual_seed(0)
     rewards = torch.randn(3, 257, dtype=torch.float32)
@@ -36,10 +35,7 @@ def test_chunked_gae_matches_vanilla_gae(monkeypatch):
 
 
 def test_get_advantages_and_returns_batch_shapes(monkeypatch):
-    torch = pytest.importorskip("torch")
     _install_fake_megatron(monkeypatch)
-
-    from relax.utils.training.ppo_utils import get_advantages_and_returns_batch
 
     values = [torch.tensor([0.1, 0.2, 0.3]), torch.tensor([0.4, 0.5])]
     rewards = [torch.tensor([1.0, 0.0, 0.5]), torch.tensor([0.25, 0.75])]

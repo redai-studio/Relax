@@ -29,7 +29,7 @@ from copy import copy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Iterator
 
 from relax.utils.agentic_obs import (
     AgenticObsConfig,
@@ -184,14 +184,13 @@ def resolve_shard_ordinal(default: int = 0) -> int:
     unique across the fleet. Reading it back avoids threading a new constructor
     argument through the Service layer.
     """
-
     try:
         import ray
 
         if not ray.is_initialized():
             return default
         actor_name = ray.get_runtime_context().get_actor_name()
-    except Exception:  # noqa: BLE001 — driver-side tests run outside an actor
+    except Exception:  # driver-side tests run outside an actor
         return default
     if not actor_name:
         return default
@@ -206,13 +205,13 @@ class ShardTrajectoryRecorder:
     """Allocate export IDs for one shard and queue explicitly requested
     dumps."""
 
-    def __init__(self, args: Namespace, *, shard_ordinal: Optional[int] = None) -> None:
-        self._config: Optional[AgenticObsConfig] = resolve_agentic_obs_config(args)
+    def __init__(self, args: Namespace, *, shard_ordinal: int | None = None) -> None:
+        self._config: AgenticObsConfig | None = resolve_agentic_obs_config(args)
         self._shard_ordinal = resolve_shard_ordinal() if shard_ordinal is None else shard_ordinal
         # Every export receives an ID even when dumping is disabled.
         self._counter: Iterator[int] = itertools.count()
-        self._writer: Optional[AsyncJsonlAppender] = None
-        self._stage_writer: Optional[AsyncJsonlAppender] = None
+        self._writer: AsyncJsonlAppender | None = None
+        self._stage_writer: AsyncJsonlAppender | None = None
         if collect_agentic_observations(args):
             generation = getattr(args, "agentic_obs_shard_generation", None)
             if generation is None:
@@ -233,7 +232,6 @@ class ShardTrajectoryRecorder:
 
     def next_sample_export_id(self) -> int:
         """Allocate the next globally unique export id for this shard."""
-
         return pack_sample_export_id(self._shard_ordinal, next(self._counter))
 
     def session_log_path(self, session_id: str) -> Path | None:
@@ -329,14 +327,14 @@ class ShardTrajectoryRecorder:
     def record(
         self,
         *,
-        forest: "SessionForest",
+        forest: SessionForest,
         state_hash: str,
         sample_export_id: int,
         metadata: dict[str, Any],
-        export_name: Optional[str],
+        export_name: str | None,
         result_session_id: str | None = None,
-        group_id: Optional[str] = None,
-        rollout_mode: Optional[str] = None,
+        group_id: str | None = None,
+        rollout_mode: str | None = None,
     ) -> None:
         """Queue one trajectory record. Never blocks, never raises.
 
@@ -345,7 +343,6 @@ class ShardTrajectoryRecorder:
         the ``finalize_end_at`` / ``sample_export_ready_at`` marks land
         afterwards. Snapshotting earlier silently loses them.
         """
-
         if self._config is None or self._writer is None:
             return
         try:
@@ -363,7 +360,7 @@ class ShardTrajectoryRecorder:
                 rollout_mode=rollout_mode,
             )
             self._writer.submit(record, media=media)
-        except Exception as error:  # noqa: BLE001 — observability must not fail an export
+        except Exception as error:  # observability must not fail an export
             logger.warning("agentic_obs: failed to build trajectory for %s: %s", forest.session_id, error)
             return
 
@@ -410,7 +407,6 @@ class ShardTrajectoryRecorder:
         Shards set ``max_restarts=0``; without this the tail of the run is lost
         on shutdown.
         """
-
         deadline = time.monotonic() + CLOSE_TIMEOUT
         if self._writer is not None:
             await self._writer.aclose(timeout=max(0.0, deadline - time.monotonic()))
@@ -423,19 +419,18 @@ class ShardTrajectoryRecorder:
 
 def build_trajectory_record(
     *,
-    forest: "SessionForest",
+    forest: SessionForest,
     state_hash: str,
     sample_export_id: int,
     metadata: dict[str, Any],
-    export_name: Optional[str],
+    export_name: str | None,
     config: AgenticObsConfig,
     result_session_id: str | None = None,
-    media_sink: Optional[dict[str, str]] = None,
-    group_id: Optional[str] = None,
-    rollout_mode: Optional[str] = None,
+    media_sink: dict[str, str] | None = None,
+    group_id: str | None = None,
+    rollout_mode: str | None = None,
 ) -> ExportTrajectoryRecord:
     """Snapshot an exported lineage and optional media without file I/O."""
-
     from relax.agentic.profile import TRACE_KEY
 
     collect_media = config.dump_media
@@ -488,15 +483,14 @@ def build_trajectory_record(
 
 
 def sample_reward_fields(
-    args: Namespace, sample: "Sample", *, rollout_mode: str = "train"
-) -> tuple[Optional[float], Optional[dict[str, Any]]]:
+    args: Namespace, sample: Sample, *, rollout_mode: str = "train"
+) -> tuple[float | None, dict[str, Any] | None]:
     """Split ``Sample.reward`` into the trained scalar and the raw detail.
 
     ``Sample.reward`` is ``float | dict | None``. With ``--reward-key`` set it
     is a dict and only one key reaches training, so keep both: the projection
     for sorting, the dict for seeing where the reward models disagreed.
     """
-
     reward = sample.reward
     if reward is None:
         return None, None

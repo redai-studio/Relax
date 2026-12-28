@@ -10,12 +10,15 @@ import json
 import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from examples.specforge.data.io import atomic_jsonl, fingerprint, serialize
-from examples.specforge.data.regen.config import GenerationConfig
 from examples.specforge.data.regen.events import generation_events, source_identity
 from examples.specforge.relax_adapter.corpus import iter_rows
+
+
+if TYPE_CHECKING:
+    from examples.specforge.data.regen.config import GenerationConfig
 
 
 OUTPUT_LAYOUT_VERSION = 3

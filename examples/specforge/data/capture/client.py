@@ -10,7 +10,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Optional
 
 import torch
 
@@ -51,7 +51,7 @@ def _wait_for_server(server_url: str, timeout: float = 3600.0, http=None) -> Non
     raise RuntimeError(f"capture server at {server_url} not ready within {timeout}s")
 
 
-def load_draft_capture_layers(draft_config_path: str) -> List[int]:
+def load_draft_capture_layers(draft_config_path: str) -> list[int]:
     with open(draft_config_path) as f:
         config = json.load(f)
     layer_ids = (config.get("dflash_config") or {}).get("target_layer_ids")
@@ -87,7 +87,7 @@ def iter_preformatted_rows(data_path: str, limit):
     yield from iter_rows(data_path, limit)
 
 
-def load_preformatted_metadata(data_path: str, limit) -> List[Dict]:
+def load_preformatted_metadata(data_path: str, limit) -> list[dict]:
     """Scan declared lengths without retaining the multi-gigabyte text rows."""
     return [{"tokens": row.get("tokens")} for _, row in iter_preformatted_rows(data_path, limit)]
 
@@ -162,7 +162,7 @@ def compact_tensor_ranges(tensor: torch.Tensor, keep_ranges: list) -> torch.Tens
 
 
 def _tokenize_preformatted_batch(
-    indexed_rows: List[tuple],
+    indexed_rows: list[tuple],
     tokenizer,
     max_length: int,
     sliding_window: Optional[int],

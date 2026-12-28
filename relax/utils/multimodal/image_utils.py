@@ -6,7 +6,7 @@ import math
 import time
 import urllib.parse
 from io import BytesIO
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any
 
 import numpy as np
 import requests
@@ -32,13 +32,7 @@ _LOCAL_IMAGE_RETRY_ERRNOS = {errno.EAGAIN, errno.EIO, errno.ESTALE, errno.ETIMED
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 
-ImageInput = Union[
-    Image.Image,
-    np.ndarray,
-    bytes,
-    bytearray,
-    str,
-]
+ImageInput = Image.Image | np.ndarray | bytes | bytearray | str
 
 
 def resize_qwen_vl_extreme_aspect_ratio(image: Image.Image) -> Image.Image:
@@ -66,13 +60,13 @@ def resize_qwen_vl_extreme_aspect_ratio(image: Image.Image) -> Image.Image:
 
 
 def get_resize_height_width(
-    max_ratio: Optional[float],
+    max_ratio: float | None,
     height: int,
     width: int,
-    scale_factor: Optional[int],
+    scale_factor: int | None,
     max_pixels: int,
     min_pixels: int,
-) -> Tuple[int, int]:
+) -> tuple[int, int]:
     """Compute a resized height and width that respects pixel and aspect
     constraints.
 
@@ -123,10 +117,10 @@ def image_smart_resize(
     image: Image.Image,
     height: int,
     width: int,
-    scale_factor: Optional[int] = None,
-    image_min_pixels: Optional[int] = None,
-    image_max_pixels: Optional[int] = None,
-    max_ratio: Optional[float] = None,
+    scale_factor: int | None = None,
+    image_min_pixels: int | None = None,
+    image_max_pixels: int | None = None,
+    max_ratio: float | None = None,
     config: MultimodalConfig = None,
     **kwargs: Any,
 ) -> Image.Image:
@@ -191,7 +185,7 @@ def load_image_from_path(image: str, **kwargs: Any) -> Image.Image:
         # regardless of when this module first got imported.
         attempts = max(1, Envs.ROLLOUT_IMAGE_FETCH_ATTEMPTS)
         backoff = Envs.ROLLOUT_IMAGE_FETCH_BACKOFF_S
-        last_exc: Optional[Exception] = None
+        last_exc: Exception | None = None
         for attempt in range(attempts):
             try:
                 with requests.get(image, stream=True, timeout=Envs.ROLLOUT_IMAGE_FETCH_TIMEOUT_S) as response:
@@ -311,7 +305,7 @@ def load_image(image: ImageInput, **kwargs: Any) -> Image.Image:
 
 
 def fetch_image(
-    info: Dict[str, Union[str, Image.Image]], image_patch_size: int = 14, config: MultimodalConfig = None
+    info: dict[str, str | Image.Image], image_patch_size: int = 14, config: MultimodalConfig = None
 ) -> Image.Image:
     """Extract, load and resize an image according to `info` metadata.
 

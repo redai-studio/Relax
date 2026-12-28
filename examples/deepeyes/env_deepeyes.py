@@ -5,12 +5,15 @@ import logging
 import re
 from copy import deepcopy
 from math import ceil, floor
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any
 
 from PIL import Image
 
 from examples.deepeyes.base_env import BaseInteractionEnv
-from relax.utils.types import Sample
+
+
+if TYPE_CHECKING:
+    from relax.utils.types import Sample
 
 
 logger = logging.getLogger(__name__)
@@ -104,14 +107,13 @@ class DeepeyesEnv(BaseInteractionEnv):
             logger.warning("BBox validation failed: %s", exc)
             return False
 
-    def _maybe_resize_bbox(self, bbox_2d: list[float]) -> Optional[list[float]]:
-        """
-        # Clamp, validate, and resize the bounding box if needed.
-        #
-        # This function ensures the bounding box stays within image bounds and meets minimum size requirements.
-        # If the box is too small, it will be expanded from the center while staying within image boundaries.
-        # Finally, the function validates the dimensions before returning.
-        # Reference: https://github.com/verl-project/verl/blob/main/verl/tools/image_zoom_in_tool.py#L205
+    def _maybe_resize_bbox(self, bbox_2d: list[float]) -> list[float] | None:
+        """Clamp, validate, and resize the bounding box if needed.
+
+        This function ensures the bounding box stays within image bounds and meets minimum size requirements.
+        If the box is too small, it will be expanded from the center while staying within image boundaries.
+        Finally, the function validates the dimensions before returning.
+        Reference: https://github.com/verl-project/verl/blob/main/verl/tools/image_zoom_in_tool.py#L205
 
         Returns:
             A valid bounding box as a list of coordinates, or None if validation fails.

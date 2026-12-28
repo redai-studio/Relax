@@ -16,7 +16,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Optional, Sequence
 
 from relax.utils.logging_utils import get_logger
 
@@ -41,7 +41,7 @@ def attempt_path(root: str, rid: str) -> Path:
     return Path(root) / f"{rid}.chunks"
 
 
-def _normalize_keep_ranges(length: int, keep_ranges: Optional[Sequence[Tuple[int, int]]]) -> list:
+def _normalize_keep_ranges(length: int, keep_ranges: Optional[Sequence[tuple[int, int]]]) -> list:
     if keep_ranges is None:
         return [[0, length]]
     normalized = []
@@ -65,7 +65,7 @@ def _normalize_keep_ranges(length: int, keep_ranges: Optional[Sequence[Tuple[int
 def register(
     root: str,
     length: int,
-    keep_ranges: Optional[Sequence[Tuple[int, int]]] = None,
+    keep_ranges: Optional[Sequence[tuple[int, int]]] = None,
     *,
     sliding_window: Optional[int] = None,
     aux_layer_ids: Optional[Sequence[int]] = None,
@@ -111,7 +111,7 @@ def validate_capture_identity(root: str, rid: str, layer_ids: Optional[list], mo
         raise RuntimeError("capture server model type differs from the requested target")
 
 
-def _manifest(directory: Path, rid: str) -> Dict[str, Any]:
+def _manifest(directory: Path, rid: str) -> dict[str, Any]:
     manifest = json.loads((directory / "request.json").read_text())
     if manifest.get("rid") != rid or manifest.get("attempt_id") != rid:
         raise RuntimeError("capture attempt identity mismatch")
@@ -187,7 +187,7 @@ def validate_original_length(root: str, rid: str, original_length: int) -> None:
         )
 
 
-def _compact_interval(manifest: Dict[str, Any], source_start: int, source_end: int) -> Tuple[int, int]:
+def _compact_interval(manifest: dict[str, Any], source_start: int, source_end: int) -> tuple[int, int]:
     compact_cursor = 0
     for keep_start, keep_end in manifest["capture_ranges"]:
         if keep_start <= source_start < source_end <= keep_end:
@@ -197,7 +197,7 @@ def _compact_interval(manifest: Dict[str, Any], source_start: int, source_end: i
     raise RuntimeError(f"capture interval [{source_start}, {source_end}) is outside retained source ranges")
 
 
-def _source_interval(manifest: Dict[str, Any], compact_start: int, compact_end: int) -> Tuple[int, int]:
+def _source_interval(manifest: dict[str, Any], compact_start: int, compact_end: int) -> tuple[int, int]:
     compact_cursor = 0
     for keep_start, keep_end in manifest["capture_ranges"]:
         range_length = keep_end - keep_start
@@ -208,7 +208,7 @@ def _source_interval(manifest: Dict[str, Any], compact_start: int, compact_end: 
     raise RuntimeError(f"compact interval [{compact_start}, {compact_end}) crosses a retained-range boundary")
 
 
-def write_chunk(root: str, rid: str, source_start: int, payload: Dict[str, Any]) -> None:
+def write_chunk(root: str, rid: str, source_start: int, payload: dict[str, Any]) -> None:
     """Publish one retained source interval from TP rank zero."""
     import torch
 
@@ -259,7 +259,7 @@ def _complete_paths(directory: Path, expected: int) -> Optional[list]:
     return intervals if intervals and not gap and cursor == expected else None
 
 
-def collect(root: str, rid: str, timeout_s: float, stats: CaptureStats) -> Dict[str, Any]:
+def collect(root: str, rid: str, timeout_s: float, stats: CaptureStats) -> dict[str, Any]:
     """Assemble one sample with one output allocation plus one chunk in
     memory."""
     import torch
@@ -285,7 +285,7 @@ def collect(root: str, rid: str, timeout_s: float, stats: CaptureStats) -> Dict[
         time.sleep(0.05)
 
     stats.chunk_wait_s += time.monotonic() - started
-    assembled: Dict[str, Any] = {}
+    assembled: dict[str, Any] = {}
     for start, end, path in intervals:
         started = time.monotonic()
         with path.open("rb") as stream:

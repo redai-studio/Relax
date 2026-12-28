@@ -9,13 +9,16 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
-from typing_extensions import Self
-
-from examples.specforge.data.regen.config import GenerationConfig
 from examples.specforge.data.regen.state import RunState
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from typing_extensions import Self
+
+    from examples.specforge.data.regen.config import GenerationConfig
 
 
 logger = get_logger(__name__)

@@ -9,15 +9,19 @@ import asyncio
 import json
 import secrets
 from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING
 
 import httpx
 from aiohttp import web
 
 from examples.specforge.config import GenerationServerError
 from examples.specforge.data.io import fingerprint
-from examples.specforge.data.regen.adapter import ModelAdapter
 from examples.specforge.data.regen.config import RejectedCompletion
 from examples.specforge.relax_adapter.corpus import validate_canonical_row
+
+
+if TYPE_CHECKING:
+    from examples.specforge.data.regen.adapter import ModelAdapter
 
 
 _SEND = "/diandian/chat/sse-send-protocol"

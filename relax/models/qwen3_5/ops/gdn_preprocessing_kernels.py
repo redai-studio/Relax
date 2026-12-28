@@ -8,7 +8,7 @@ entry point and backward orchestration live in ``gdn_preprocessing.py``.
 """
 
 from contextlib import nullcontext
-from typing import Optional, Tuple
+from typing import Optional
 
 import torch
 import triton
@@ -418,7 +418,7 @@ def _triton_pre_gated_delta_rule_forward(
     cp_group=None,
     cp_size: int = 1,
     compute_g_beta: bool = True,
-) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None, int, int]:
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None, int, int]:
     """Packed THD/CP1 projection; G/Beta activation is handled by GDN."""
     assert cu_seqlens is not None and cp_group is None and (cp_size == 1) and (not compute_g_beta)
     seq_len, batch, total_channels = qkvzba.shape

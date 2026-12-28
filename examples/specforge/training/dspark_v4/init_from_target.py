@@ -88,7 +88,8 @@ def build_target_init_state(
 ) -> dict:
     torch.manual_seed(seed)
     n_stages = len(layer_ids)
-    prefixes = tuple(f"layers.{lid}." for lid in layer_ids) + (
+    prefixes = (
+        *(f"layers.{lid}." for lid in layer_ids),
         "norm.weight",
         "hc_head_fn",
         "hc_head_base",

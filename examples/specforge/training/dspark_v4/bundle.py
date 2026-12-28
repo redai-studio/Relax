@@ -8,7 +8,6 @@ import errno
 import json
 import os
 import shutil
-from typing import Dict
 
 import torch
 
@@ -67,11 +66,11 @@ def quant_fp4_packed(weight: torch.Tensor):
     return packed, scale.to(torch.float8_e8m0fnu)
 
 
-def _official_headers(snapshot: str) -> Dict[str, dict]:
+def _official_headers(snapshot: str) -> dict[str, dict]:
     index = json.load(open(os.path.join(snapshot, "model.safetensors.index.json")))
     weight_map = index["weight_map"]
     shards = sorted({v for k, v in weight_map.items() if k.startswith("mtp.")})
-    headers: Dict[str, dict] = {}
+    headers: dict[str, dict] = {}
     for shard in shards:
         path = os.path.join(snapshot, shard)
         header = _read_safetensors_header(path)
@@ -81,9 +80,9 @@ def _official_headers(snapshot: str) -> Dict[str, dict]:
     return headers
 
 
-def quantize_state(state: Dict[str, torch.Tensor], headers: Dict[str, dict]) -> Dict[str, torch.Tensor]:
+def quantize_state(state: dict[str, torch.Tensor], headers: dict[str, dict]) -> dict[str, torch.Tensor]:
     """Quantize a bf16 mtp state dict to the official per-tensor dtypes."""
-    out: Dict[str, torch.Tensor] = {}
+    out: dict[str, torch.Tensor] = {}
     for key, meta in headers.items():
         if key.endswith(".scale"):
             continue
@@ -110,7 +109,7 @@ def quantize_state(state: Dict[str, torch.Tensor], headers: Dict[str, dict]) -> 
     return out
 
 
-def verify_against_official(bundle: Dict[str, torch.Tensor], headers) -> None:
+def verify_against_official(bundle: dict[str, torch.Tensor], headers) -> None:
     dtype_names = {
         torch.float8_e4m3fn: "F8_E4M3",
         torch.float8_e8m0fnu: "F8_E8M0",
@@ -128,7 +127,7 @@ def verify_against_official(bundle: Dict[str, torch.Tensor], headers) -> None:
         assert tuple(got.shape) == tuple(meta["shape"]), (key, got.shape, meta["shape"])
 
 
-def load_draft_state(source: str) -> Dict[str, torch.Tensor]:
+def load_draft_state(source: str) -> dict[str, torch.Tensor]:
     """mtp.* bf16 state from an HF export dir or a training checkpoint."""
     if os.path.isdir(source):
         candidates = [name for name in os.listdir(source) if name.endswith(".safetensors")]
@@ -147,7 +146,7 @@ def load_draft_state(source: str) -> Dict[str, torch.Tensor]:
     return dict(state["draft_state_dict"])
 
 
-def _normalize_head_keys(state: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+def _normalize_head_keys(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     """Accept module-tree head naming (warm-start dirs) alongside official."""
     stages = {int(k.split(".")[1]) for k in state if k.startswith("mtp.")}
     last = max(stages)

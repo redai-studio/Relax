@@ -6,14 +6,18 @@ from __future__ import annotations
 
 import asyncio
 import threading
-
-from typing_extensions import Self
+from typing import TYPE_CHECKING
 
 from examples.specforge.config import GenerationServerError as GenerationServerError
-from examples.specforge.config import ServerConfig
 from examples.specforge.data.regen.async_state import finish_operation
-from examples.specforge.data.regen.config import GenerationConfig
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from typing_extensions import Self
+
+    from examples.specforge.config import ServerConfig
+    from examples.specforge.data.regen.config import GenerationConfig
 
 
 logger = get_logger(__name__)

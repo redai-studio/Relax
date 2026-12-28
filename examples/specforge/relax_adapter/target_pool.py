@@ -112,8 +112,10 @@ class TargetEnginePool(MultiEngineManager):
         if time.monotonic() >= deadline:
             raise GenerationServerError("Target startup timed out; check Ray resources and SGLang worker logs")
 
-    def _wait(self, handles: list[Any], *, deadline: float | None = None) -> list[Any]:
+    def _wait(self, handles: list[Any], *, deadline: float | None = None, timeout: float | None = None) -> list[Any]:
         deadline = self._deadline if deadline is None else deadline
+        if timeout is not None:
+            deadline = min(deadline, time.monotonic() + timeout)
         pending = list(handles)
         while pending:
             self._check_startup(deadline)
@@ -153,7 +155,7 @@ class TargetEnginePool(MultiEngineManager):
                 strategy = "STRICT_SPREAD" if self.config.nnodes > 1 else "STRICT_PACK"
             self.pg = placement_group(bundles, strategy=strategy)
             self._wait([self.pg.ready()])
-            self._init_engines(list(range(len(self.all_engines))))
+            self._init_engines(list(range(len(self.all_engines))), deadline=self._deadline, wait_for_init=self._wait)
             self.urls = self._wait([engine.get_url.remote() for engine in self.engines])
             logger.info(
                 f"Target pool ready: replicas={self.config.num_replicas}, TP={self.config.tp_size}, "
@@ -219,7 +221,9 @@ class TargetEnginePool(MultiEngineManager):
             "scheduler_entrypoint": self.scheduler_entrypoint,
         }
 
-    def _allocate_engine_addr_and_ports(self, *, new_engines: list[tuple]) -> dict[int, dict]:
+    def _allocate_engine_addr_and_ports(
+        self, *, new_engines: list[tuple], deadline: float | None = None
+    ) -> dict[int, dict]:
         # Independent jobs can reach allocation before either server binds.
         # Spread probes over bounded windows instead of all starting at 20000.
         # Each replica has a disjoint port window. Its followers are on different
@@ -234,7 +238,7 @@ class TargetEnginePool(MultiEngineManager):
             )
             for rank, engine in new_engines
         ]
-        addresses = self._wait(handles)
+        addresses = self._wait(handles, deadline=deadline)
         heads = {}
         for (rank, _), (host, port) in zip(new_engines, addresses, strict=True):
             if rank % self.config.nnodes == 0:
@@ -259,10 +263,6 @@ class TargetEnginePool(MultiEngineManager):
             "skip_router_registration": True,
             "skip_dcs_registration": True,
         }
-
-    def _wait_for_initialization(self, handles: list[Any], _timeout_s: float) -> None:
-        # The pool deadline already includes placement and actor startup.
-        self._wait(handles)
 
     def check_health(self) -> None:
         try:

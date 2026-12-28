@@ -10,22 +10,6 @@
 """
 
 import pytest
-
-from relax.utils.model_source import ModelSource
-
-
-try:
-    from relax.distributed.ray.rollout import (
-        EngineGroupLifecycle,
-        RolloutManager,
-        ScaleOutRequest,
-        ScaleOutStatus,
-    )
-
-    HAS_DEPS = True
-except ImportError:
-    HAS_DEPS = False
-
 from conftest import (
     create_test_manager,
     make_engine_group,
@@ -34,13 +18,17 @@ from conftest import (
     make_rollout_server,
 )
 
-
-pytestmark = pytest.mark.skipif(not HAS_DEPS, reason="Missing ray/sglang dependencies")
+from relax.distributed.ray import rollout
+from relax.distributed.ray.rollout import (
+    EngineGroupLifecycle,
+    RolloutManager,
+    ScaleOutRequest,
+    ScaleOutStatus,
+)
+from relax.utils.model_source import ModelSource
 
 
 def _capture_engine_runtime_env(monkeypatch, args, sglang_overrides):
-    from relax.distributed.ray import rollout
-
     captured = {}
     engine = make_mock_engine()
 
@@ -51,7 +39,7 @@ def _capture_engine_runtime_env(monkeypatch, args, sglang_overrides):
             return cls
 
         @classmethod
-        def remote(cls, *args, **kwargs):  # noqa: ARG003
+        def remote(cls, *args, **kwargs):
             return engine
 
     monkeypatch.setattr(rollout.ray, "remote", lambda cls: FakeRolloutRayActor)

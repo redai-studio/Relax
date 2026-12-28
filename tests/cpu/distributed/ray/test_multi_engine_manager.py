@@ -18,18 +18,8 @@ from types import SimpleNamespace
 
 import pytest
 
-
-try:
-    import ray  # noqa: F401
-
-    from relax.distributed.ray.multi_engine_manager import MultiEngineManager
-
-    HAS_DEPS = True
-except ImportError:
-    HAS_DEPS = False
-
-
-pytestmark = pytest.mark.skipif(not HAS_DEPS, reason="requires ray")
+from relax.distributed.ray import multi_engine_manager as mem
+from relax.distributed.ray.multi_engine_manager import MultiEngineManager
 
 
 class _RemoteCall:
@@ -37,7 +27,7 @@ class _RemoteCall:
     ``ray.get`` resolves to whatever the engine was configured to return (or
     raises, for a dead engine)."""
 
-    def __init__(self, engine: "_FakeEngine", method: str):
+    def __init__(self, engine: _FakeEngine, method: str):
         self._engine = engine
         self._method = method
 
@@ -99,8 +89,6 @@ def _patch_ray(monkeypatch):
     our fake class into something whose ``.options().remote()`` returns a
     _FakeEngine; ``ray.get`` resolves _RemoteCall tokens; ``ray.kill`` is a no-
     op recorder."""
-    import relax.distributed.ray.multi_engine_manager as mem
-
     created: list[_FakeEngine] = []
     killed: list[_FakeEngine] = []
     state = SimpleNamespace(created=created, killed=killed, fail_create_rank=None, init_timeouts=[])
@@ -177,8 +165,6 @@ def test_fanout_isolates_one_dead_engine_from_the_rest(_patch_ray):
 
 
 def test_fanout_reraises_non_dead_exceptions(_patch_ray, monkeypatch):
-    import relax.distributed.ray.multi_engine_manager as mem
-
     manager = _FakeManager(num_slots=1)
 
     def raise_value_error(handle_or_list, timeout=None):
@@ -244,8 +230,6 @@ def test_recover_rebuilds_only_the_dead_slot(_patch_ray):
 
 
 def test_recover_raises_on_total_wipeout(_patch_ray, monkeypatch):
-    import relax.distributed.ray.multi_engine_manager as mem
-
     manager = _FakeManager(num_slots=1)
     manager._retire_engines([0])
 
@@ -346,8 +330,6 @@ def test_multinode_shutdown_stops_followers_before_removing_owned_group(_patch_r
 
 @pytest.mark.parametrize("failure", ["actor_creation", "address", "init"])
 def test_multinode_recovery_failure_cleans_group_and_preserves_healthy_engine(_patch_ray, monkeypatch, failure):
-    import relax.distributed.ray.multi_engine_manager as mem
-
     manager = _FakeManager(num_slots=4, nodes_per_engine=2)
     healthy_engines = manager.all_engines[2:]
     manager.all_engines[0].dead_methods = frozenset({"release_memory_occupation"})
@@ -421,7 +403,11 @@ def test_initialization_rolls_back_every_acquired_slot(_patch_ray, monkeypatch, 
             raise RuntimeError("injected")
         return addresses
 
-    def wait(self, handles, timeout_s):
+    original_get = mem.ray.get
+
+    def wait(handles, timeout=None):
+        if not isinstance(handles, list):
+            return original_get(handles, timeout=timeout)
         if stage == "interrupt":
             raise KeyboardInterrupt("injected")
         raise TimeoutError("injected")
@@ -430,7 +416,7 @@ def test_initialization_rolls_back_every_acquired_slot(_patch_ray, monkeypatch, 
     monkeypatch.setattr(_FakeManager, "_ray_resource_kwargs", resources)
     monkeypatch.setattr(_FakeManager, "_allocate_engine_addr_and_ports", ports)
     monkeypatch.setattr(_FakeManager, "_build_engine_init_kwargs", init_kwargs)
-    monkeypatch.setattr(_FakeManager, "_wait_for_initialization", wait)
+    monkeypatch.setattr(mem.ray, "get", wait)
     with pytest.raises((RuntimeError, TimeoutError, KeyboardInterrupt), match="injected"):
         manager.__init__(2, owns_pg=True)
     assert manager.all_engines == [None, None]

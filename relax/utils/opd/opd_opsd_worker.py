@@ -15,12 +15,12 @@ class OpsdWorker:
         self.is_opsd = is_opsd
 
     @classmethod
-    def from_args(cls, args) -> "OpsdWorker":
+    def from_args(cls, args) -> OpsdWorker:
         teacher_prompt_key = args.opd_teacher_prompt_key
         teacher_image_key = args.opd_teacher_image_key
         return cls(is_opsd=teacher_prompt_key is not None or teacher_image_key is not None)
 
-    async def build_teacher_inputs(self, args, sample: "Sample") -> None:
+    async def build_teacher_inputs(self, args, sample: Sample) -> None:
         """Process only the teacher prompt; append the original sampled IDs.
 
         Keep collapsed IDs for the native SGLang request and expanded IDs for
@@ -69,12 +69,12 @@ class OpsdWorker:
         sample.teacher_rollout_tokens = teacher_rollout_tokens
         sample.teacher_prompt_length = len(expanded_prompt_ids)
 
-    def teacher_input_ids(self, sample: "Sample", response_length: int) -> list[int]:
+    def teacher_input_ids(self, sample: Sample, response_length: int) -> list[int]:
         if sample.teacher_rollout_tokens is not None:
             return sample.teacher_rollout_tokens
         return sample.rollout_tokens or sample.tokens
 
-    def teacher_prompt_len(self, sample: "Sample", response_length: int) -> int:
+    def teacher_prompt_len(self, sample: Sample, response_length: int) -> int:
         if sample.teacher_prompt_length is not None:
             return sample.teacher_prompt_length
         teacher_tokens = sample.teacher_tokens if sample.teacher_tokens is not None else sample.tokens

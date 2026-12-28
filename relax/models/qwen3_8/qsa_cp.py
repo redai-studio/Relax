@@ -9,11 +9,10 @@ differentiable.
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from megatron.core.ssm.mamba_context_parallel import _thd_partitioned_indices, _undo_attention_load_balancing
@@ -21,10 +20,15 @@ from megatron.core.tensor_parallel import random as tp_random
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.transformer.experimental_attention_variant import qsa
 from torch import Tensor
-from torch.nn.attention.flex_attention import BlockMask
 
 from relax.models.qwen3_8 import qsa_block_mask, qsa_dispatch
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from torch.nn.attention.flex_attention import BlockMask
 
 
 logger = get_logger(__name__)

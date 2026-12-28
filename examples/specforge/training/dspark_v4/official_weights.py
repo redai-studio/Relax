@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import os
 import struct
-from typing import Dict, Iterable, Optional
+from typing import Iterable, Optional
 
 import torch
 
@@ -78,7 +78,7 @@ def iter_official_tensors(snapshot_dir: str, prefix: str = "mtp.") -> Iterable[t
     from safetensors.torch import safe_open
 
     index = json.load(open(os.path.join(snapshot_dir, "model.safetensors.index.json")))
-    weight_map: Dict[str, str] = index["weight_map"]
+    weight_map: dict[str, str] = index["weight_map"]
     shards = sorted({v for k, v in weight_map.items() if k.startswith(prefix)})
     for shard in shards:
         with safe_open(os.path.join(snapshot_dir, shard), framework="pt", device="cpu") as handle:
@@ -90,7 +90,7 @@ def iter_official_tensors(snapshot_dir: str, prefix: str = "mtp.") -> Iterable[t
 def load_official_mtp_state(
     snapshot_dir: Optional[str] = None,
     dtype: torch.dtype = torch.bfloat16,
-) -> Dict[str, torch.Tensor]:
+) -> dict[str, torch.Tensor]:
     """Dequantized ``mtp.*`` state dict in the official tensor naming."""
     snapshot_dir = snapshot_dir or os.environ.get("DSPARK_OFFICIAL_SNAPSHOT", DEFAULT_SNAPSHOT)
     # RELAX CHANGE: upstream fell through to a hardcoded cluster path; with
@@ -100,8 +100,8 @@ def load_official_mtp_state(
             "no official snapshot given: pass snapshot_dir, or set "
             "DSPARK_OFFICIAL_SNAPSHOT to the DeepSeek-V4-Flash-0731 snapshot dir"
         )
-    raw: Dict[str, torch.Tensor] = dict(iter_official_tensors(snapshot_dir))
-    state: Dict[str, torch.Tensor] = {}
+    raw: dict[str, torch.Tensor] = dict(iter_official_tensors(snapshot_dir))
+    state: dict[str, torch.Tensor] = {}
     for name, tensor in raw.items():
         if name.endswith(".scale"):
             continue

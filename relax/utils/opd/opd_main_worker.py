@@ -195,7 +195,7 @@ class SampledTokenWorker:
     TRANSFER_STUDENT_LOG_PROBS = "rollout_log_probs"
 
     @classmethod
-    def from_args(cls, args) -> "SampledTokenWorker":
+    def from_args(cls, args) -> SampledTokenWorker:
         return cls()
 
     def sampled_transfer_fields(self) -> list[str]:
@@ -231,7 +231,7 @@ class TopkWorker:
         self._student_prefill_tpl: dict = {} if self.spec.student_at_teacher else {}
 
     @classmethod
-    def from_args(cls, args) -> "TopkWorker":
+    def from_args(cls, args) -> TopkWorker:
         return cls(
             args.opd_token_selection,
             args.opd_log_prob_top_k,

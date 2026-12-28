@@ -8,6 +8,7 @@ import uuid
 from argparse import Namespace
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager, ExitStack, contextmanager
+from enum import Enum
 from itertools import groupby
 from time import monotonic
 from typing import Any
@@ -40,6 +41,7 @@ from relax.engine.rollout import on_policy_distillation as opd
 from relax.engine.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput, request_slots
 from relax.engine.rollout.eval_overlap import eval_progress, overlaps_eval, wait_for_scheduled_eval
 from relax.engine.rollout.partial_genrm import PartialGenRM, PartialGenRMAborted
+from relax.engine.rollout.replica_metrics import ReplicaMetrics
 from relax.engine.rollout.request_permit import GenerationAborted, InferencePermitManager
 from relax.engine.rollout.transfer_tasks import _await_with_transfers, _cancel_after_error, _settle_after_error
 from relax.utils import tracing
@@ -62,7 +64,7 @@ from relax.utils.data.processing_utils import (
     load_tokenizer,
 )
 from relax.utils.data.processor_pool import ProcessorPool, prepare_mm_inputs_for_ipc, process_sample_in_worker
-from relax.utils.genrm_metrics import GenRMMetrics, collect_genrm_metrics
+from relax.utils.genrm_metrics import GenRMMetrics, collect_genrm_metrics, collect_step, current_step, observe_reward
 from relax.utils.http_utils import (
     get_router_worker_urls,
     is_abort_acknowledged,
@@ -385,6 +387,16 @@ def _decode_rollout_indexer_topk(meta_info: dict[str, Any], num_rows: int) -> np
     return values.reshape(num_rows, values.size // num_rows)
 
 
+class _RetryableNetworkError(Enum):
+    """Response failures that require aborting the old RID before resampling."""
+
+    READ = httpx.ReadError
+    REMOTE_PROTOCOL = httpx.RemoteProtocolError
+
+
+_RETRYABLE_NETWORK_ERRORS = tuple(error.value for error in _RetryableNetworkError)
+
+
 async def _abort_for_resample(args: Namespace, url: str, rid: str) -> None:
     # Use a separate control connection even when all generation slots are busy.
     async with httpx.AsyncClient(trust_env=False) as client:
@@ -442,10 +454,10 @@ async def _post_generation(
                 headers=headers,
                 fail_fast_no_workers=router_recovery_enabled,
             )
-        except httpx.HTTPStatusError as error:
-            if not evaluation and is_expected_sglang_499(error):
+        except (httpx.HTTPStatusError, *_RETRYABLE_NETWORK_ERRORS) as error:
+            if isinstance(error, httpx.HTTPStatusError) and not evaluation and is_expected_sglang_499(error):
                 raise GenerationAborted from error
-            if is_router_upstream_failure(error):
+            if isinstance(error, _RETRYABLE_NETWORK_ERRORS) or is_router_upstream_failure(error):
                 rid = payload["rid"]
                 if (
                     resamples >= max_resamples
@@ -466,7 +478,8 @@ async def _post_generation(
                 payload = generation_retry_payload(payload, after_no_workers=False)
                 resamples += 1
                 logger.warning(
-                    "SGLang upstream send failed, resampling %d/%d after abort: %s -> %s",
+                    "SGLang generation failed (%s), resampling %d/%d after abort: %s -> %s",
+                    type(error).__name__,
                     resamples,
                     max_resamples,
                     rid,
@@ -495,6 +508,83 @@ async def generate(
     """Generate using traditional SGLang router with token-based workflow."""
     with ExitStack() as response_scope:
         return await _generate(args, sample, sampling_params, evaluation or _dispatch_evaluation.get(), response_scope)
+
+
+def _is_valid_token_id(value: Any, unk_token_id: Any = None) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value != unk_token_id
+
+
+def _resolve_pad_token_id(tokenizer: Any) -> int | None:
+    pad = getattr(tokenizer, "pad_token_id", None)
+    if isinstance(pad, int) and not isinstance(pad, bool):
+        return pad
+    eos = getattr(tokenizer, "eos_token_id", None)
+    if isinstance(eos, int) and not isinstance(eos, bool):
+        return eos
+    if isinstance(eos, (list, tuple)):
+        for item in eos:
+            if isinstance(item, int) and not isinstance(item, bool):
+                return item
+    return None
+
+
+def _collect_media_token_ids(processor: Any, tokenizer: Any) -> dict[str, set[int]]:
+    """Collect valid per-modality placeholder token IDs without raising on text-only models."""
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    collected: dict[str, set[int]] = {}
+    for attr in ("image_token_id", "audio_token_id", "video_token_id"):
+        ids: set[int] = set()
+        for src in (tokenizer, processor):
+            if src is None:
+                continue
+            tok_id = getattr(src, attr, None)
+            if _is_valid_token_id(tok_id, unk_id):
+                ids.add(tok_id)
+        if attr == "image_token_id" and processor is not None:
+            image_token = getattr(processor, "image_token", None)
+            convert_fn = getattr(tokenizer, "convert_tokens_to_ids", None)
+            if isinstance(image_token, str) and callable(convert_fn):
+                mapped = convert_fn(image_token)
+                if _is_valid_token_id(mapped, unk_id):
+                    ids.add(mapped)
+        collected[attr] = ids
+    return collected
+
+
+def _find_response_media_tokens(
+    new_response_tokens: list[int], tokenizer: Any, processor: Any
+) -> list[tuple[str, str, int]]:
+    """Return stray sampled media placeholder tokens present in ``new_response_tokens``."""
+    if not new_response_tokens:
+        return []
+    pad_token_id = _resolve_pad_token_id(tokenizer)
+    response_token_set = set(new_response_tokens)
+    media_by_attr = _collect_media_token_ids(processor, tokenizer)
+    found: list[tuple[str, str, int]] = []
+    for media_label, attr in (("Image", "image_token_id"), ("Audio", "audio_token_id"), ("Video", "video_token_id")):
+        for media_token_id in sorted(media_by_attr.get(attr, ())):
+            if media_token_id == pad_token_id:
+                continue
+            if media_token_id in response_token_set:
+                found.append((media_label, attr, media_token_id))
+    return found
+
+
+def _sanitize_response_media_tokens(new_response_tokens: list[int], tokenizer: Any, processor: Any) -> None:
+    """Replace stray sampled media placeholder tokens (tokenizer or processor IDs) with pad_token_id."""
+    if not new_response_tokens:
+        return
+    pad_token_id = _resolve_pad_token_id(tokenizer)
+    if pad_token_id is None:
+        return
+    for media_label, attr, media_token_id in _find_response_media_tokens(new_response_tokens, tokenizer, processor):
+        while media_token_id in new_response_tokens:
+            index = new_response_tokens.index(media_token_id)
+            new_response_tokens[index] = pad_token_id
+            logger.warning(
+                f"{media_label} token found in output tokens, replaced with pad_token_id. "
+                f"Consider updating the model's stop condition to stop at {attr} if you want to avoid this."
+            )
 
 
 async def _generate(
@@ -646,6 +736,8 @@ async def _generate(
     _t_generate = monotonic() - _t_generate_start
 
     meta_info = output["meta_info"]
+    if not evaluation and (step := current_step.get()) is not None:
+        step.record_policy(meta_info)
     # An interrupted request can lack replay data and complete logprobs.
     # Reuse the 499 path so the current prompt can be generated again.
     if not evaluation and replay_producer.kinds and meta_info.get("finish_reason", {}).get("type") == "abort":
@@ -691,9 +783,8 @@ async def _generate(
         sc_tokens_before_sanitization = list(new_response_tokens)
 
     if verify_image_prefix:
-        media_token_ids = {
-            getattr(state.tokenizer, name, None) for name in ("image_token_id", "audio_token_id", "video_token_id")
-        }
+        media_by_attr = _collect_media_token_ids(state.processor, state.tokenizer)
+        media_token_ids = set().union(*media_by_attr.values())
         media_token_ids.add(get_image_token_id(state.processor, state.tokenizer))
         if any(token in media_token_ids for token in new_response_tokens):
             raise ValueError("Image rollout cannot replace sampled media tokens; configure a stop token.")
@@ -702,26 +793,29 @@ async def _generate(
         sample.tokens, new_response_tokens, state.tokenizer, state.processor, evaluation=evaluation
     )
 
-    while hasattr(state.tokenizer, "image_token_id") and state.tokenizer.image_token_id in new_response_tokens:
-        index = new_response_tokens.index(state.tokenizer.image_token_id)
-        new_response_tokens[index] = state.tokenizer.pad_token_id
-        logger.warning(
-            "Image token found in output tokens, replaced with pad_token_id. Consider updating the model's stop condition to stop at image_token_id if you want to avoid this."
-        )
-
-    while hasattr(state.tokenizer, "audio_token_id") and state.tokenizer.audio_token_id in new_response_tokens:
-        index = new_response_tokens.index(state.tokenizer.audio_token_id)
-        new_response_tokens[index] = state.tokenizer.pad_token_id
-        logger.warning(
-            "Audio token found in output tokens, replaced with pad_token_id. Consider updating the model's stop condition to stop at audio_token_id if you want to avoid this."
-        )
-
-    while hasattr(state.tokenizer, "video_token_id") and state.tokenizer.video_token_id in new_response_tokens:
-        index = new_response_tokens.index(state.tokenizer.video_token_id)
-        new_response_tokens[index] = state.tokenizer.pad_token_id
-        logger.warning(
-            "Video token found in output tokens, replaced with pad_token_id. Consider updating the model's stop condition to stop at video_token_id if you want to avoid this."
-        )
+    found_media_tokens = _find_response_media_tokens(new_response_tokens, state.tokenizer, state.processor)
+    if found_media_tokens:
+        if evaluation:
+            _sanitize_response_media_tokens(new_response_tokens, state.tokenizer, state.processor)
+        elif sc_result is not None:
+            raise ValueError(
+                "Score Centering requires unchanged generated token IDs to preserve behavior probabilities"
+            )
+        elif sr_enabled:
+            raise ValueError("sampling replay requires unchanged generated token IDs")
+        else:
+            # Mutating sampled media tokens to pad_token_id in-place would leave rollout_log_probs
+            # attached to a different token (breaking TIS / importance ratios). Abort for resampling.
+            labels = ", ".join(f"{label}({attr}={tid})" for label, attr, tid in found_media_tokens)
+            logger.warning(
+                f"Sampled media placeholder token(s) [{labels}] in training rollout output; "
+                "aborting sample for resampling to preserve token/logprob alignment. "
+                "Consider configuring stop_token_ids for these media tokens."
+            )
+            replay_producer.discard_response(meta_info, evaluation=evaluation)
+            sample.metadata["_media_token_abort_labels"] = labels
+            sample.status = Sample.Status.ABORTED
+            return sample
 
     # K2.x tokenizers don't expose image_token_id but reserve <|media_pad|>
     # for vision input slots. A hallucinated <|media_pad|> in the response
@@ -776,14 +870,7 @@ async def _generate(
     )
 
     if args.use_rollout_indexer_replay and not evaluation:
-        setattr(
-            sample,
-            "rollout_indexer_topk",
-            _decode_rollout_indexer_topk(
-                output["meta_info"],
-                len(sample.tokens) - 1,
-            ),
-        )
+        sample.rollout_indexer_topk = _decode_rollout_indexer_topk(output["meta_info"], len(sample.tokens) - 1)
 
     sample.update_from_meta_info(args, output["meta_info"])
     _t_post_generate = monotonic() - _t_post_generate_start
@@ -837,7 +924,10 @@ async def _dispatch_generate(
     try:
         if manages_permit:
             return await _run()
+        waiting = monotonic()
         async with state.semaphore:
+            if not evaluation and (step := current_step.get()) is not None:
+                step.policy_waits.append(monotonic() - waiting)
             token = _holding_session_lock.set(True)
             try:
                 return await _run()
@@ -866,6 +956,8 @@ async def generate_and_rm(
     partial_genrm = getattr(state, "partial_genrm", None)
     resume_judge_only = partial_genrm is not None and not evaluation and partial_genrm.restore(sample)
     if sample.status in (Sample.Status.COMPLETED, Sample.Status.TRUNCATED) and not resume_judge_only:
+        if not evaluation and (step := current_step.get()) is not None:
+            step.reused += 1
         assert sample.response is not None
         if not args.group_rm:
             assert sample.reward is not None
@@ -904,7 +996,8 @@ async def generate_and_rm(
         if partial_genrm is not None and not evaluation:
             reward_kwargs["genrm_generate"] = partial_genrm.bind(generated)
         try:
-            generated.reward = await async_rm(args, generated, **reward_kwargs)
+            with observe_reward(generated, resume_judge_only):
+                generated.reward = await async_rm(args, generated, **reward_kwargs)
         except PartialGenRMAborted:
             generated.status = Sample.Status.ABORTED
             if teacher_routing_enabled:
@@ -933,6 +1026,9 @@ def _collect_timing_from_samples(samples: list[Sample]) -> dict[str, list[float]
 
 
 def _aggregate_rollout_timing(all_samples: list[Sample], get_samples_times: list[float]) -> dict[str, float]:
+    if (step := current_step.get()) is not None:
+        # Previous steps' generation timings survive on carried samples.
+        all_samples = [s for s in all_samples if step.generated_here(s)]
     timing_data = _collect_timing_from_samples(all_samples)
     metrics: dict[str, float] = {}
 
@@ -942,6 +1038,8 @@ def _aggregate_rollout_timing(all_samples: list[Sample], get_samples_times: list
             continue
         metrics[f"perf_detail/rollout/{phase}_time/mean"] = sum(values) / len(values)
         metrics[f"perf_detail/rollout/{phase}_time/max"] = max(values)
+        if phase == "generate" and step is not None:
+            metrics["perf_detail/rollout/generate_time/p95"] = float(np.percentile(values, 95))
 
     if get_samples_times:
         metrics["perf_detail/rollout/get_samples_time/total"] = sum(get_samples_times)
@@ -1186,7 +1284,21 @@ async def generate_rollout_async(
     state.recovery_transfers = []
     try:
         with collect_genrm_metrics() as genrm_metrics:
-            return await _generate_rollout_async(args, rollout_id, data_source, data_system_client, genrm_metrics)
+            if getattr(state, "partial_genrm", None) is None:
+                return await _generate_rollout_async(args, rollout_id, data_source, data_system_client, genrm_metrics)
+            with collect_step():
+                replicas = ReplicaMetrics(args)
+                sampler = (
+                    asyncio.create_task(replicas.run()) if getattr(args, "sglang_enable_metrics", False) else None
+                )
+                try:
+                    return await _generate_rollout_async(
+                        args, rollout_id, data_source, data_system_client, genrm_metrics, replicas
+                    )
+                finally:
+                    if sampler is not None:
+                        sampler.cancel()
+                        await asyncio.gather(sampler, return_exceptions=True)
     except BaseException as error:
         state.aborted = True
         state.abort_event.set()
@@ -1209,6 +1321,7 @@ async def _generate_rollout_async(
     data_source: Callable[[int], list[list[Sample]]],
     data_system_client: Any,
     genrm_metrics: GenRMMetrics,
+    replicas: ReplicaMetrics | None = None,
 ) -> tuple[RolloutFnTrainOutput, list[list[Sample]]]:
     """An example to implement the generate_rollout function for an rule based
     rm rollout generation.
@@ -1218,6 +1331,9 @@ async def _generate_rollout_async(
         rollout_id: int, the id of the rollout, used for deterministic data generation
         data_source: the data source to fetch
         data_system_client: the data system client to use for transferring batches
+        genrm_metrics: per-rollout client-side GenRM metrics collector whose aggregated
+            metrics are merged into the rollout output and logged metrics
+        replicas: Optional collector for per-step replica counts and request distribution.
 
     Returns:
         tuple[RolloutFnTrainOutput, list[list[Sample]]]:
@@ -1226,6 +1342,7 @@ async def _generate_rollout_async(
     """
     timer = Timer()
     timer.start("rollout")
+    step = current_step.get()
     assert args.rollout_global_dataset
 
     state = GenerateState(args)
@@ -1272,6 +1389,11 @@ async def _generate_rollout_async(
     # slack when over_sampling_batch_size == rollout_batch_size and deadlocks the outer loop
     # on an empty pending set once any group aborts.
     submit_target = target_data_size
+    # A new group starts with a fresh per-sample abort budget. Bound replacements
+    # when a failing Judge prevents delivery, including fully async backfill.
+    partial_judge = getattr(state, "partial_genrm", None)
+    failed_judge_groups = 0
+    failure_limit = 3 * max(1, args.over_sampling_batch_size)
 
     data = []
     do_print = True
@@ -1316,6 +1438,12 @@ async def _generate_rollout_async(
             return total_transfer_samples >= target_data_size
         return len(data) >= target_data_size and total_transfer_samples >= num_old_samples
 
+    consecutive_media_aborts = 0
+    max_consecutive_media_aborts = max(
+        1,
+        int(getattr(args, "rollout_max_media_token_aborts", 0) or max(4, min(16, args.rollout_batch_size * 2))),
+    )
+
     # Outer loop stops once we've COMMITTED target_data_size groups; inner loop tops up
     # submissions whenever in-flight admitted groups drop below the commit target, each
     # round admitting a full over_sampling_batch_size so the surplus absorbs aborts.
@@ -1334,12 +1462,19 @@ async def _generate_rollout_async(
             replay_data_manager.receive_buffered_routes(samples)
 
             get_samples_times.append(monotonic() - _t_get_samples)
+            if step is not None:
+                step.groups += len(samples)
+                step.submitted += sum(len(g) for g in samples)
             state.submit_generate_tasks(samples)
         # wait for the generation to finish (from both normal and protected pending sets)
         all_pendings = state.pendings | state.protected_pendings
         done, _ = await _await_with_transfers(
             asyncio.wait(all_pendings, return_when=asyncio.FIRST_COMPLETED), transfer_tasks
         )
+        committed_before = total_transfer_samples
+        batch_media_abort_labels: list[str] = []
+        batch_had_non_media = False
+        batch_media_aborts = 0
         for task in done:
             group: list[Sample] = task.result()
             state.pendings.discard(task)
@@ -1360,6 +1495,7 @@ async def _generate_rollout_async(
             # plain synchronous mode replaces them within the current step.
             group_aborted = any(sample.status == Sample.Status.ABORTED for sample in group)
             if not group_aborted:
+                batch_had_non_media = True
                 dynamic_filter_output = call_dynamic_filter(dynamic_filter, args, group)
                 if not dynamic_filter_output.keep:
                     await replay_data_manager.discard_async(group)
@@ -1376,6 +1512,14 @@ async def _generate_rollout_async(
                 else (total_transfer_samples < num_old_samples or len(data) < target_data_size)
             )
             if group_aborted:
+                if partial_judge is not None and partial_judge.transport_failed(group):
+                    failed_judge_groups += 1
+                media_abort_labels = [
+                    sample.metadata.pop("_media_token_abort_labels", None)
+                    for sample in group
+                    if sample.status == Sample.Status.ABORTED
+                ]
+                media_abort_labels = [lbl for lbl in media_abort_labels if lbl]
                 for sample in group:
                     if sample.status == Sample.Status.ABORTED:
                         sample.abort_count += 1
@@ -1386,6 +1530,11 @@ async def _generate_rollout_async(
                 else:
                     await replay_data_manager.discard_async(group)
                 state.remaining_batch_size -= 1
+                if media_abort_labels:
+                    batch_media_aborts += 1
+                    batch_media_abort_labels.extend(media_abort_labels)
+                else:
+                    batch_had_non_media = True
             elif should_commit:
                 batch_to_transfer.append(group)
                 total_transfer_samples += 1
@@ -1400,6 +1549,35 @@ async def _generate_rollout_async(
             if append_to_data:
                 data.append(group)
                 pbar.update(args.n_samples_per_prompt)
+
+        # asyncio.wait returns an unordered set. Account for all completed
+        # groups before judging progress, outside the custom reward fallback.
+        if total_transfer_samples > committed_before:
+            failed_judge_groups = 0
+        elif failed_judge_groups >= failure_limit and not target_reached():
+            pbar.close()
+            timer.end("rollout", keep=False)
+            raise RuntimeError(
+                f"GenRM transport failed for {failed_judge_groups} groups without a complete group "
+                f"in rollout {rollout_id}. Check Judge connectivity."
+            )
+
+        if batch_had_non_media:
+            consecutive_media_aborts = 0
+        elif batch_media_aborts > 0:
+            consecutive_media_aborts += batch_media_aborts
+            if not target_reached() and consecutive_media_aborts >= max_consecutive_media_aborts:
+                for buffered in (*aborted_samples, *oversample_surplus, *batch_to_transfer):
+                    await replay_data_manager.discard_async(buffered)
+                aborted_samples.clear()
+                oversample_surplus.clear()
+                batch_to_transfer.clear()
+                unique_labels = ", ".join(dict.fromkeys(batch_media_abort_labels))
+                raise RuntimeError(
+                    f"Rollout step {rollout_id} aborted {consecutive_media_aborts} consecutive groups due to "
+                    f"sampled media placeholder token(s) [{unique_labels}]. "
+                    "Configure stop_token_ids for these media tokens or verify the model/chat template."
+                )
 
         # Only spawn a transfer task when there are samples to transfer.
         transfer_batch_size = (
@@ -1547,6 +1725,9 @@ async def _generate_rollout_async(
     )
 
     rollout_time = timer.end("rollout")
+    if replicas is not None and step is not None:
+        step.cutoff = monotonic()
+        replicas.stopped = True
 
     all_samples = [sample for group in data for sample in (group if isinstance(group, list) else [group])]
     timing_metrics = _aggregate_rollout_timing(all_samples, get_samples_times)
@@ -1647,6 +1828,11 @@ async def _generate_rollout_async(
     global CURRENT_ROLLOUT_BATCH
     filter_metrics = metric_gatherer.collect()
     filter_metrics["rollout/groups_delivered"] = delivered_groups
+    if step is not None and replicas is not None:
+        step.aborted = sum(s.status == Sample.Status.ABORTED for group in aborted_samples for s in group)
+        filter_metrics.update(step.metrics(CURRENT_ROLLOUT_BATCH))
+        await replicas.finish()
+        filter_metrics.update(replicas.metrics(step.request_counts()))
     filter_metrics.update(genrm_metrics.metrics())
     if teacher_routing_enabled:
         filter_metrics.update(state.opd_manager.response_stats.metrics())
@@ -1720,7 +1906,7 @@ async def eval_rollout_single_dataset(
     global EVAL_PROMPT_DATASET
 
     prepare_model_maybe_update_args(args, completeness="metadata")
-    cache_key = dataset_cfg.cache_key + (args.hf_checkpoint, args.apply_chat_template)
+    cache_key = (*dataset_cfg.cache_key, args.hf_checkpoint, args.apply_chat_template)
     if cache_key not in EVAL_PROMPT_DATASET:
         tokenizer = load_tokenizer(args.hf_checkpoint, trust_remote_code=True)
         processor = load_processor(args.hf_checkpoint, trust_remote_code=True)

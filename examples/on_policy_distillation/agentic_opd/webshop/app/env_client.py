@@ -54,7 +54,7 @@ class WebshopClient:
         connection."""
         try:
             self._post("/close", {"instance_id": self.instance_id})
-        except Exception:  # noqa: BLE001 - close is best-effort (server may be gone)
+        except Exception:
             pass
         finally:
             self._http.close()

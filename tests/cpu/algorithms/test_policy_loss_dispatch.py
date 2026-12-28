@@ -8,13 +8,11 @@ import math
 from types import SimpleNamespace
 
 import pytest
+import torch
 
-
-torch = pytest.importorskip("torch")
-
-from relax.algorithms.policy import POLICY_LOSS_FNS, compute_policy_loss_for  # noqa: E402
-from relax.algorithms.spec import ALGORITHM_SPECS, get_algorithm  # noqa: E402
-from relax.utils.training.ppo_utils import (  # noqa: E402
+from relax.algorithms.policy import POLICY_LOSS_FNS, compute_policy_loss_for
+from relax.algorithms.spec import ALGORITHM_SPECS, get_algorithm
+from relax.utils.training.ppo_utils import (
     compute_cispo_loss,
     compute_policy_loss,
     compute_rloo_loss,

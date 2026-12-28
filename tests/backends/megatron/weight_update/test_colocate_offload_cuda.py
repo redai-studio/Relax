@@ -69,6 +69,59 @@ def test_gpu_adam_state_restores_across_serial_and_overlapped_transitions(monkey
             assert torch.equal(optimizer.state[master][name], expected_optimizer.state[control][name])
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA transfers and FusedAdam")
+@pytest.mark.parametrize("optimizer_owns_master", [True, False])
+def test_chunked_adam_preserves_partial_offload_across_rollouts(optimizer_owns_master):
+    chunked = pytest.importorskip(
+        "megatron.core.optimizer.cpu_offloading.chunked_optimizer_state_offload", exc_type=ImportError
+    )
+    te = pytest.importorskip("transformer_engine.pytorch.optimizers", exc_type=ImportError)
+    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+
+    dtype = torch.bfloat16 if optimizer_owns_master else torch.float32
+    params = [torch.nn.Parameter(torch.linspace(-1, 1, 256, dtype=dtype, device="cuda")) for _ in range(2)]
+    controls = [torch.nn.Parameter(p.detach().clone()) for p in params]
+    options = dict(master_weights=optimizer_owns_master, store_param_remainders=False, use_decoupled_grad=True)
+    inner, reference = te.FusedAdam(params, **options), te.FusedAdam(controls, **options)
+    masters = [] if optimizer_owns_master else params
+    manager = chunked.ChunkedOptimizerStateOffloader(
+        optimizer=inner,
+        master_params=masters,
+        chunk_size_bytes=4096,
+        offload_fraction=0.5,
+        state_dtypes=(torch.float32, torch.float32),
+    )
+    wrapped = object.__new__(DistributedOptimizer)
+    wrapped.optimizer = inner
+    wrapped.shard_fp32_from_float16_groups = [masters]
+    wrapped._optimizer_state_offloader = manager
+    strategy = _SelectiveOffloadStrategy(None, wrapped, SimpleNamespace())
+    selected, resident = params
+    assert manager.is_param_offloaded(selected) and not manager.is_param_offloaded(resident)
+    keys = ("exp_avg", "exp_avg_sq", "master_param") if optimizer_owns_master else ("exp_avg", "exp_avg_sq")
+
+    for step in range(2):
+        manager.prefetch_master_for_step()
+        for i, (param, control) in enumerate(zip(params, controls, strict=True)):
+            param.decoupled_grad = torch.full_like(control, step + 0.25 * (i + 1), dtype=torch.float32)
+            control.decoupled_grad = param.decoupled_grad.clone()
+        manager.step()
+        reference.step()
+        strategy.offload()
+        assert all(inner.state[p][key].device.type == "cpu" for p in params for key in keys)
+        assert all(master.device.type == "cpu" for master in masters)
+        pinned = {key: inner.state[selected][key] for key in keys}
+        strategy.reload()
+        assert all(t.is_pinned() and inner.state[selected][key] is t for key, t in pinned.items())
+        assert all(inner.state[resident][key].is_cuda for key in keys)
+        if masters:
+            assert selected.is_pinned() and resident.is_cuda
+        for param, control in zip(params, controls, strict=True):
+            assert torch.equal(param.cpu(), control.cpu())
+            for key in keys:
+                assert torch.equal(inner.state[param][key].cpu(), reference.state[control][key].cpu())
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA D2H from a frozen pipeline stage")
 def test_frozen_stage_backs_up_weights_without_ddp_buffers():
     expected = torch.arange(8, dtype=torch.bfloat16)

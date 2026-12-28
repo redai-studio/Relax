@@ -24,7 +24,7 @@ def test_custom_scheduler_uses_the_loading_timeout_and_rejects_conflicting_hooks
     monkeypatch.setitem(sys.modules, "sglang.srt.entrypoints.http_server", SimpleNamespace(launch_server=server))
     monkeypatch.setenv("RELAX_OPTIMIZE_ROUTING_REPLAY", "0")
     monkeypatch.setenv("RELAX_MODEL_LOADING_TIMEOUT_S", "17")
-    module._launch_server_with_patches(SimpleNamespace(), None, scheduler_entrypoint=scheduler)
+    module._launch_server_with_patches(SimpleNamespace(nnodes=1), None, scheduler_entrypoint=scheduler)
     wrapped = server.call_args.kwargs["run_scheduler_process_func"]
     from sglang.srt.model_executor.model_runner_components import load_model_utils
 
@@ -33,10 +33,10 @@ def test_custom_scheduler_uses_the_loading_timeout_and_rejects_conflicting_hooks
     scheduler.assert_called_once_with("request")
     assert load_model_utils.UNBALANCED_MODEL_LOADING_TIMEOUT_S == 17
     with pytest.raises(ValueError, match="conflicts"):
-        module._launch_server_with_patches(SimpleNamespace(), None, True, scheduler)
+        module._launch_server_with_patches(SimpleNamespace(nnodes=1), None, True, scheduler_entrypoint=scheduler)
     monkeypatch.setenv("RELAX_OPTIMIZE_ROUTING_REPLAY", "1")
     with pytest.raises(ValueError, match="conflicts"):
-        module._launch_server_with_patches(SimpleNamespace(), None, scheduler_entrypoint=scheduler)
+        module._launch_server_with_patches(SimpleNamespace(nnodes=1), None, scheduler_entrypoint=scheduler)
 
 
 @pytest.mark.parametrize("startup_timeout", [None, 900.0, 1200.0])
@@ -209,7 +209,8 @@ def test_health_uses_admin_key_only_for_flush(monkeypatch, api_key):
     monkeypatch.setattr(module.requests, "Session", lambda: session)
     module._wait_server_healthy("http://test", api_key, lambda: True, timeout=5, admin_api_key="admin")
     expected = [("get_model_info", "Bearer inference"), ("get_model_info", None)] if api_key else []
-    assert calls == expected + [
+    assert calls == [
+        *expected,
         ("health_generate", "Bearer inference" if api_key else None),
         ("flush_cache", "Bearer admin"),
     ]

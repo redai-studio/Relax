@@ -191,7 +191,7 @@ def _load_media_for_worker(
                     )
                 else:
                     items.append(loader(source))
-            except Exception as exc:  # noqa: BLE001 - re-raised with position context
+            except Exception as exc:  # re-raised with position context
                 raise MediaLoadError(f"failed to load {kind} position={position}: {source!r}") from exc
         loaded["audio" if kind == "audio" else f"{kind}s"] = items
     return loaded

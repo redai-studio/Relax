@@ -9,10 +9,9 @@ from argparse import Namespace
 from collections import deque
 from contextlib import asynccontextmanager
 from functools import partial
-from pathlib import Path
 from threading import Event
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -64,6 +63,10 @@ from tests.cpu.engine.lora_versions.test_manager import publish
 from tests.cpu.engine.lora_versions.test_runtime import host_with_version, remote
 
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
 # ``relax.agentic.rollout`` only needs this logging helper at import time. Keep
 # the agentic unit tests collectible in environments without the optional
 # SGLang backend, while avoiding a process-wide stub after this import.
@@ -75,7 +78,7 @@ if _existing_rollout_module is None:
     _rollout_module_stub.get_local_rollout_manager = lambda: SimpleNamespace(training_weight_updating=False)
     sys.modules[_rollout_module_name] = _rollout_module_stub
 try:
-    from relax.agentic.rollout import AgenticResidentPipeline, _StepContext  # noqa: E402
+    from relax.agentic.rollout import AgenticResidentPipeline, _StepContext
 finally:
     if _existing_rollout_module is None:
         sys.modules.pop(_rollout_module_name, None)
@@ -519,7 +522,7 @@ class _RecordingTransferQueue:
 def _submit_batches(
     sink: _RecordingTransferQueue,
     *batches: TransferBatch,
-) -> list["asyncio.Task[None]"]:
+) -> list[asyncio.Task[None]]:
     return [
         asyncio.create_task(sink.async_put(data=groups, partition_id=partition_id, is_last=is_last))
         for partition_id, groups, is_last in batches
@@ -3710,7 +3713,7 @@ async def test_agentic_router_503_waits_once_without_losing_prefix(monkeypatch, 
     await task
 
     assert len(calls) == 2 and calls[0]["request_id"] == calls[1]["request_id"]
-    assert calls[0]["input_ids"] == calls[1]["input_ids"] == history + [300]
+    assert calls[0]["input_ids"] == calls[1]["input_ids"] == [*history, 300]
     assert calls[0]["sampling_params"] == calls[1]["sampling_params"] == {"max_new_tokens": 7}
     assert sleeps == [2.0]
     assert ir.pending_token_delta == [300, 7]

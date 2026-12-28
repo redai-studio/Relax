@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import inspect
+import os
 import re
 from argparse import Namespace
 from collections.abc import Iterator, Mapping, Sequence
@@ -11,11 +12,15 @@ from megatron.core import mpu
 from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
 
 from relax.backends.megatron.misc_utils import strip_param_name_prefix
-from relax.backends.megatron.weight_update.qwen_ple_filter import is_mindspeed_ple_table
+from relax.backends.megatron.weight_update.qwen_ple_filter import is_mindspeed_ple_table, is_qwen_ple_table
 from relax.backends.megatron.weight_update.train_offload import torch_memory_saver_preloaded
 from relax.utils.device import is_npu_available, make_current_torch_device
 from relax.utils.misc import get_hf_config
 from relax.utils.types import ParamInfo
+
+
+def is_host_ple_table(name: str) -> bool:
+    return os.environ.get("QWEN38_PLE_CPU_OFFLOAD") == "1" and is_qwen_ple_table(name)
 
 
 def _allgather_dim0_uneven(local: torch.Tensor, group) -> torch.Tensor:
@@ -225,7 +230,17 @@ def _gather_tp_weights(named_params, *, split_sizes, async_op):
             partition_dim, stride = 0, 1
         else:
             if not hasattr(param, "tensor_model_parallel"):
-                multimodal = any(part in name for part in (".audio_model.", ".vision_model.", ".video_model."))
+                multimodal = any(
+                    part in name
+                    for part in (
+                        ".audio_model.",
+                        ".vision_model.",
+                        ".video_model.",
+                        ".vision_tower.",
+                        ".vision_adapter.",
+                        ".vision_projection.",
+                    )
+                )
                 assert multimodal or not isinstance(param, torch.nn.Parameter), f"{name} lacks TP metadata"
                 tasks.append((name, param, None, None))
                 continue

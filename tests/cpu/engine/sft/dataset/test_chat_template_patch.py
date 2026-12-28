@@ -18,7 +18,7 @@ def _sample() -> CanonicalSample:
 def test_chat_template_patchers_unknown_template_is_noop_without_mutation():
     kwargs = {"enable_thinking": True}
 
-    def no_match(sample, template, patch_kwargs):  # noqa: ARG001
+    def no_match(sample, template, patch_kwargs):
         patch_kwargs["mutated"] = True
         return None
 
@@ -28,7 +28,7 @@ def test_chat_template_patchers_unknown_template_is_noop_without_mutation():
 
 
 def test_chat_template_patchers_returns_unique_match():
-    def match(sample, template, patch_kwargs):  # noqa: ARG001
+    def match(sample, template, patch_kwargs):
         return TemplatePatchResult(
             template=f"{template}-patched",
             kwargs={**patch_kwargs, "flag": True},
@@ -44,10 +44,10 @@ def test_chat_template_patchers_returns_unique_match():
 
 
 def test_chat_template_patchers_rejects_multiple_matches():
-    def match_one(sample, template, patch_kwargs):  # noqa: ARG001
+    def match_one(sample, template, patch_kwargs):
         return TemplatePatchResult(template=template, kwargs=dict(patch_kwargs), patch_name="one")
 
-    def match_two(sample, template, patch_kwargs):  # noqa: ARG001
+    def match_two(sample, template, patch_kwargs):
         return TemplatePatchResult(template=template, kwargs=dict(patch_kwargs), patch_name="two")
 
     with pytest.raises(RuntimeError, match="one.*two"):
@@ -55,7 +55,7 @@ def test_chat_template_patchers_rejects_multiple_matches():
 
 
 def test_chat_template_patchers_rejects_inconsistent_unchanged_result():
-    def inconsistent(sample, template, patch_kwargs):  # noqa: ARG001
+    def inconsistent(sample, template, patch_kwargs):
         return TemplatePatchResult(
             template=template,
             kwargs={**patch_kwargs, "chat_template": "other"},

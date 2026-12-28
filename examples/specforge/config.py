@@ -14,7 +14,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, List, Literal, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
@@ -112,7 +112,7 @@ class DataPreparation(StrictModel):
 class RunConfig(StrictModel):
     id: str
     output_dir: str
-    stages: List[Literal["init", "train", "export"]] = Field(default=["init", "train", "export"], min_length=1)
+    stages: list[Literal["init", "train", "export"]] = Field(default=["init", "train", "export"], min_length=1)
 
 
 class TopologyConfig(StrictModel):
@@ -254,9 +254,9 @@ class TrainingConfig(StrictModel):
 class CaptureConfig(StrictModel):
     """Capture settings recorded with the offline training recipe."""
 
-    aux_layer_ids: List[int]
+    aux_layer_ids: list[int]
     context_length: Optional[int] = Field(default=None, gt=0)
-    server_urls: Optional[List[str]] = None
+    server_urls: Optional[list[str]] = None
     tp_size: int = Field(default=8, gt=0)
     batch_size: int = Field(default=1, gt=0)
     num_replicas: int = Field(default=1, ge=1, le=3333)
