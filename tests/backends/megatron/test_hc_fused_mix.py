@@ -10,7 +10,6 @@ import torch
 from megatron.core import utils
 from megatron.core.tensor_parallel import random as tp_random
 from megatron.core.transformer import hyper_connection as hc
-from megatron.core.transformer.hyper_connection import GatedResidualOutputMixer
 from megatron.core.transformer.transformer_config import TransformerConfig
 from torch import _dynamo
 from torch.utils.checkpoint import checkpoint
@@ -170,7 +169,7 @@ def test_hc_fusion_fp32_fallback_and_output_mixer(runtime):
     assert not patch._supported(model, x, None)
     for actual, expected in zip(model._mix(x), original(model, x)):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    assert GatedResidualOutputMixer._mix is type(model)._mix
+    assert hc.GatedResidualOutputMixer._mix is type(model)._mix
 
 
 @gpu

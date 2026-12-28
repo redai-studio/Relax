@@ -13,20 +13,11 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from megatron.core.pipeline_parallel.schedules import backward_step
-from megatron.core.transformer.moe.moe_utils import MoEAuxLossAutoScaler
-from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.training import global_vars
 
-from examples.chunkflow import pipeline_schedules as executor
-from examples.chunkflow import schedules
 from examples.chunkflow.runtime import UNIT_ATTR, ChunkflowRuntime
 from examples.chunkflow.scheduler import build_chunks
-from examples.chunkflow.schedules import _next_parent, _plan
 from examples.chunkflow.unit_batch import slice_parent_batch
 from examples.chunkflow.units import build_micro_batches, make_model_plan, validate_schedule
-from relax.backends.megatron.data import DataIterator, PrepackedBatch
-from relax.utils import distributed_utils
 
 
 def _channel(stage, action):
@@ -178,6 +169,8 @@ def test_pipeline_plan_is_complete_dependency_valid_and_deadlock_free(lengths, p
 
 @pytest.mark.parametrize("padding", [0, 180])
 def test_plan_preserves_real_samples_and_excludes_alignment_padding(padding):
+    from examples.chunkflow.schedules import _plan
+
     cu = [0, 1100, 1612]
     if padding:
         cu.append(cu[-1] + padding)
@@ -212,6 +205,12 @@ def test_plan_preserves_real_samples_and_excludes_alignment_padding(padding):
 @pytest.mark.parametrize("stage", range(4))
 @pytest.mark.parametrize("keep_last_k", [0, 1])
 def test_executor_routes_planned_shapes_for_ragged_units(monkeypatch, stage, keep_last_k, parent_window):
+    from megatron.training import global_vars
+
+    from examples.chunkflow import pipeline_schedules as executor
+    from examples.chunkflow.schedules import _plan
+    from relax.backends.megatron.data import PrepackedBatch
+
     if parent_window is None:
         monkeypatch.delenv("RELAX_CHUNKFLOW_PARENT_WINDOW", raising=False)
     else:
@@ -385,6 +384,14 @@ def test_executor_routes_planned_shapes_for_ragged_units(monkeypatch, stage, kee
 @pytest.mark.parametrize("keep_last_k", [0, 1])
 @pytest.mark.parametrize("loss_scale", [1.0, 8.0])
 def test_single_stage_prepacked_step_preserves_scaled_gradients(monkeypatch, keep_last_k, loss_scale):
+    from megatron.core.pipeline_parallel.schedules import backward_step
+    from megatron.core.transformer.moe.moe_utils import MoEAuxLossAutoScaler
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    from megatron.training import global_vars
+
+    from examples.chunkflow import schedules
+    from relax.backends.megatron.data import PrepackedBatch
+
     args = SimpleNamespace(
         chunkflow_chunk_size=128,
         chunkflow_keep_last_k=keep_last_k,
@@ -444,6 +451,9 @@ def test_single_stage_prepacked_step_preserves_scaled_gradients(monkeypatch, kee
 
 
 def test_parent_reader_rejects_multimodal_data_iterator_before_packing():
+    from examples.chunkflow.schedules import _next_parent
+    from relax.backends.megatron.data import DataIterator
+
     iterator = DataIterator(
         {"tokens": [torch.arange(4)], "multimodal_train_inputs": [{"pixel_values": torch.ones(1)}]},
         micro_batch_size=1,
@@ -454,6 +464,9 @@ def test_parent_reader_rejects_multimodal_data_iterator_before_packing():
 
 @pytest.mark.parametrize("layout", [False, True])
 def test_expert_wrapper_rejects_non_nested_tensor_parallel_plans(monkeypatch, layout):
+    from examples.chunkflow import schedules
+    from relax.utils import distributed_utils
+
     generator = schedules.parallel_state.RankGenerator
     common = dict(ep=1, pp=1, cp=1, order="tp-cp-ep-dp-pp")
     dense = generator(tp=3, dp=2, **common).get_ranks("tp")

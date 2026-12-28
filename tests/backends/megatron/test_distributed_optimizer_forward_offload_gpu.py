@@ -28,7 +28,6 @@ from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
 from transformer_engine.pytorch.optimizers import FusedAdam
 
-from relax.backends.megatron.weight_update.train_offload import _SelectiveOffloadStrategy
 from relax.utils.training.nonfinite_grad import configure_nonfinite_guard, install_nonfinite_guard
 
 
@@ -37,9 +36,11 @@ from relax.utils.training.nonfinite_grad import configure_nonfinite_guard, insta
 def test_distributed_optimizer_forward_offload_matches_resident_master(
     monkeypatch: pytest.MonkeyPatch, tmp_path, record_property, overlap: bool
 ) -> None:
-    # Keep lazy: model imports checkpoint, which patches torch
+    # Keep lazy: importing relax.backends.megatron runs package initialization
+    # side effects; model also imports checkpoint, which patches torch
     # ShardedTensor/EnumerableShardingSpec at import time.
     from relax.backends.megatron import model as module
+    from relax.backends.megatron.weight_update.train_offload import _SelectiveOffloadStrategy
 
     assert not dist.is_initialized(), "Run this regression in a dedicated pytest process"
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
