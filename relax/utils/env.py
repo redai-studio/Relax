@@ -10,7 +10,8 @@ variables at startup instead of letting them silently do nothing.
 """
 
 import os
-from typing import Any, Iterator, Mapping, TypeVar
+from collections.abc import Iterator, Mapping
+from typing import Any, TypeVar
 
 
 T = TypeVar("T")
