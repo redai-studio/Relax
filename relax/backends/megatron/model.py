@@ -907,7 +907,7 @@ def _patch_gdn_for_dynamic_cp(linear_cp_mode: str | None = None) -> None:
         from .cp_utils import gdn_cp_slice
 
         cp_size, cp_group, cp_rank = _resolve_gdn_cp(self, packed_seq_params, kwargs.get("pg_collection"))
-        if cp_size == 1 or self.config.linear_cp_mode != "all_gather":
+        if cp_size == 1 or getattr(self.config, "linear_cp_mode", None) != "all_gather":
             return _orig_forward(
                 self, hidden_states, attention_mask, inference_context, packed_seq_params, *args, **kwargs
             )

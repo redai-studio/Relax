@@ -15,6 +15,8 @@ Target versions and commit pins are the `ARG *_COMMIT` values in `Dockerfile.npu
 
 The Megatron patch supports `nvidia-resiliency-ext` 0.4.1 builds without `__version__`. Remove the NVRx fallback once all supported builds expose that attribute.
 
+For Megatron GDN context parallelism, `RELAX_GDN_A2A_ALIGN_BYTES` pads each all-to-all peer payload to the requested byte boundary (default `512`; `0` disables padding), and section packing fuses the projection-channel collectives. `RELAX_GDN_LOCAL_GATE=1` (the default) keeps the output gate on its CP sequence shard and applies the head-shared norm and gate after HP-to-CP; set it to `0` to exchange the gate with the other projection channels. THD sequence permutations use inverse-index gathers in backward. These changes are no-ops at CP=1, and local gating falls back to the full exchange when `out_norm` is not head-shared.
+
 The NPU image installs `megatron-energon==7.2.2` and `multi-storage-client==0.25.0` with MindSpeed-Bridge. These releases support `psutil==6.0.0` and `filelock==3.32.7` without changes to package metadata.
 
 The image applies one patch to [SGLang at 9b4f4d02](https://github.com/fishAndShrimp/sglang/tree/9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8) after installing the editable package and one patch to [sgl-kernel-npu at 2415c348](https://github.com/sgl-project/sgl-kernel-npu/tree/2415c348f5b1dbbd603acc07a42e19c150e2175b) before initializing its submodules.
