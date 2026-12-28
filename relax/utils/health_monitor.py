@@ -238,7 +238,10 @@ class RolloutHealthMonitor:
                 logger.info(f"Shutting down and killing engine at index {i}")
                 try:
                     ray.get(engine.shutdown.remote())
-                    ray.get(engine.unregister_dcs.remote())
+                    # The manager must confirm Router removal before releasing an external registration.
+                    group = self._engine_group
+                    if not (getattr(group, "external_proxies", False) and group.args.fully_async):
+                        ray.get(engine.unregister_dcs.remote())
                     ray.kill(engine)
                     logger.info(f"Successfully killed engine at index {i}")
                 except Exception as e:

@@ -156,7 +156,10 @@ class ScaleInAPIRequest(BaseModel):
         default_factory=list,
         description="Engine URLs to remove (e.g., ['http://localhost:30000', 'http://localhost:30001'])",
     )
-    force: bool = Field(default=False, description="Force removal without waiting for drain")
+    force: bool = Field(
+        default=False,
+        description="Skip drain. For explicit URLs, also clear an unknown registration after confirming Router absence.",
+    )
     timeout_secs: float | None = Field(default=None, gt=0, description="Total timeout for the operation")
     dry_run: bool = Field(default=False, description="Preview which engines would be removed without removing them")
 
