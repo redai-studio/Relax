@@ -264,6 +264,11 @@ def engram_gate(
     clamp_value: float,
     chunk: int = 4096,
 ) -> torch.Tensor:
+    if x.is_cuda and x.ndim == 4 and x.shape[2] == 4:
+        from .ops.kernels.engram import fused_engram_gate, is_fused_engram_gate_supported
+
+        if is_fused_engram_gate_supported(x, kv, q_weight, k_weight):
+            return fused_engram_gate(x, kv, q_weight, k_weight, eps, clamp_value)
     if chunk <= 0 or x.shape[0] <= chunk:
         return _engram_gate(x, kv, q_weight, k_weight, eps, clamp_value)
     if not torch.is_grad_enabled():
