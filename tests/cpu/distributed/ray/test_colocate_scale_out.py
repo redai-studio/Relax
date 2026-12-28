@@ -786,7 +786,7 @@ async def test_colocate_scale_out_launches_configured_replica(
     )
     monkeypatch.setattr(rollout.ray.util, "placement_group", allocate)
     probe = Mock()
-    probe.get_ip_and_gpu_id.remote.side_effect = [AwaitableValue(("10.0.0.1", i)) for i in range(width)] * 2
+    probe.get_gpu_placement.remote.side_effect = [AwaitableValue(("10.0.0.1", i, "node")) for i in range(width)] * 2
     info_actor = Mock()
     info_actor.options.return_value.remote.return_value = probe
     monkeypatch.setattr(placement_group, "InfoActor", info_actor)
@@ -880,9 +880,9 @@ async def test_cancel_colocate_replica_during_startup(pool, patch_ray_get, monke
         await asyncio.Future()
 
     probe = Mock()
-    probe.get_ip_and_gpu_id.remote.side_effect = [
-        stall() if stage in ("topology", "timeout") else AwaitableValue(("worker", 0)),
-        AwaitableValue(("worker", 1)),
+    probe.get_gpu_placement.remote.side_effect = [
+        stall() if stage in ("topology", "timeout") else AwaitableValue(("worker", 0, "node")),
+        AwaitableValue(("worker", 1, "node")),
     ]
     info_actor = Mock()
     info_actor.options.return_value.remote.return_value = probe
@@ -1012,21 +1012,20 @@ def test_scale_in_retries_unconfirmed_colocate_shutdown_before_freeing_pg(pool, 
 
 @pytest.mark.asyncio
 async def test_noncontiguous_pg_cannot_start_an_engine(pool, monkeypatch):
-    from relax.distributed.ray import rollout
+    from relax.distributed.ray import placement_group, rollout
 
     manager, server, _ = pool
     request = ScaleOutRequest("scale", ScaleOutStatus.CREATING, num_replicas=1)
     probe = Mock()
-    probe.get_ip_and_gpu_id.remote.side_effect = [AwaitableValue(("10.0.0.1", 4)), AwaitableValue(("10.0.0.1", 6))]
+    probe.get_gpu_placement.remote.side_effect = [AwaitableValue(("10.0.0.1", i, "node")) for i in (4, 6)]
     probe_class = Mock()
     probe_class.options.return_value.remote.return_value = probe
+    monkeypatch.setattr(placement_group, "InfoActor", probe_class)
     create_group = Mock()
     monkeypatch.setattr(rollout, "EngineGroup", create_group)
     monkeypatch.setattr(rollout.ray, "kill", Mock())
 
-    result = await manager._bring_up_single_replica(
-        request, server, object(), 0, 2, 2, 4, lambda bundle: bundle[2], probe_class
-    )
+    result = await manager._bring_up_single_replica(request, server, object(), 0, 2, 4)
 
     assert not result.success
     create_group.assert_not_called()

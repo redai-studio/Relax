@@ -2901,7 +2901,6 @@ class RolloutManager(ReloadableMixin):
             # We poll all pending PGs and process each one as soon as it is ready.
             # This ensures that if only some resources are available, we scale
             # those replicas without blocking on the rest.
-
             start_time = time.monotonic()
             if colocate:
                 start_time -= time.time() - request.created_at
@@ -3087,6 +3086,7 @@ class RolloutManager(ReloadableMixin):
             replica_idx: Index of this replica within the scale-out request (for logging).
             gpus_per_engine: GPUs per engine.
             engine_offset: Rank offset for the new engine.
+            engine_config: Optional SGLang overrides for the independent replica.
 
         Returns:
             ``ScaleResult(True)`` if the replica was successfully brought up and

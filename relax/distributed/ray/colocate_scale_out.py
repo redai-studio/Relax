@@ -61,7 +61,7 @@ class ColocateScaleOut:
         self.failure: str | None = None
         self.shutdown_pgs: set[ray.PlacementGroupID] = set()
         self.retained_pgs: set[ray.PlacementGroupID] = set()
-        self.rollbacks: dict[ray.PlacementGroupID, tuple["EngineGroup", asyncio.Task]] = {}
+        self.rollbacks: dict[ray.PlacementGroupID, tuple[EngineGroup, asyncio.Task]] = {}
         self.pending_pgs: dict[ray.PlacementGroupID, Any] = {}
         self.initializing_pgs: set[ray.PlacementGroupID] = set()
 

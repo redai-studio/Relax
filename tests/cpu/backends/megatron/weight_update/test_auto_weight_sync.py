@@ -657,6 +657,7 @@ def test_failed_nccl_dispatch_drains_ipc_reader_and_propagates_error(monkeypatch
     updater._route_experts = updater.lora_enabled = updater.lora_merge_mode = False
     updater.use_distribute = updater._is_distributed_src_rank = True
     updater._colocate_remote_full = independent_pg
+    updater._colocate_ipc_reclaim = False
     updater.weight_version = 0
     updater._ipc_allocator_version = 1
     updater._ipc_bucket_allocator = updater._ipc_gather_src = updater._ipc_gather_group = None

@@ -159,7 +159,7 @@ class _EngramTableModeProperty(EnvProperty):
 
 
 class _PositiveFloatEnvProperty(EnvProperty):
-    def parse(self, raw: Optional[str]) -> float:
+    def parse(self, raw: str | None) -> float:
         seconds = super().parse(raw)
         if not math.isfinite(seconds) or seconds <= 0:
             raise ValueError(f"{self.env} must be a finite positive number")
