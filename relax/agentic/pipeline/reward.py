@@ -8,12 +8,12 @@ import asyncio
 import copy
 import time
 from argparse import Namespace
-from contextlib import nullcontext
+from collections.abc import Callable, Iterable
+from contextlib import AbstractAsyncContextManager, nullcontext
 from numbers import Real
-from typing import Any, AsyncContextManager, Callable, Iterable, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from relax.agentic import format_agentic_status
-from relax.agentic.pipeline import GroupExport, SessionExport
 from relax.agentic.pipeline.runtime import RuntimeGroupStream, finish_before_cancellation
 from relax.agentic.profile import mark_sample_agentic_event
 from relax.engine.filters.base_types import MetricGatherer, call_dynamic_filter
@@ -21,7 +21,11 @@ from relax.engine.rewards import async_rm, batched_async_rm
 from relax.utils import tracing
 from relax.utils.logging_utils import get_logger
 from relax.utils.tracing.advantage import record_custom_advantage_results
-from relax.utils.types import Sample
+
+
+if TYPE_CHECKING:
+    from relax.agentic.pipeline import GroupExport, SessionExport
+    from relax.utils.types import Sample
 
 
 logger = get_logger(__name__)
@@ -86,7 +90,7 @@ class RewardDomain:
         self,
         stream: RuntimeGroupStream,
         *,
-        observe_reward: Callable[[list[Sample]], AsyncContextManager] | None = None,
+        observe_reward: Callable[[list[Sample]], AbstractAsyncContextManager] | None = None,
     ) -> None:
         """Start ordinary RM as each Session export becomes available.
 
@@ -118,7 +122,7 @@ class RewardDomain:
         self,
         group: GroupExport,
         *,
-        observe_reward: Callable[[list[Sample]], AsyncContextManager] | None = None,
+        observe_reward: Callable[[list[Sample]], AbstractAsyncContextManager] | None = None,
     ) -> None:
         """Run group RM after every Session export in the Group is complete."""
         async with observe_reward(group.samples) if observe_reward else nullcontext():
@@ -219,7 +223,7 @@ class RewardDomain:
         self,
         session_id: str,
         completion: asyncio.Future[SessionExport | None],
-        observe_reward: Callable[[list[Sample]], AsyncContextManager] | None = None,
+        observe_reward: Callable[[list[Sample]], AbstractAsyncContextManager] | None = None,
     ) -> SessionExport | None:
         """Score every JSONL Sample exported by one completed Session."""
         outcome = await asyncio.shield(completion)
@@ -243,7 +247,7 @@ class RewardDomain:
     async def _score_sample(
         self,
         sample: Sample,
-        observe_reward: Callable[[list[Sample]], AsyncContextManager] | None = None,
+        observe_reward: Callable[[list[Sample]], AbstractAsyncContextManager] | None = None,
     ) -> None:
         """Reuse an exported reward or submit one ordinary RM call."""
         async with observe_reward([sample]) if observe_reward else nullcontext():

@@ -1466,7 +1466,7 @@ index ffc3133..723ff52 100644
 +        **_gdn_gate_flags(a),
      )
 diff --git a/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py b/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py
-index cfbb695..27a2ee7 100644
+index cfbb695..8c19fec 100644
 --- a/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py
 +++ b/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py
 @@ -8,2 +8,6 @@ import triton.language as tl
@@ -1476,12 +1476,14 @@ index cfbb695..27a2ee7 100644
 +    _gdn_log_decay,
 +)
  from sglang.srt.environ import envs
-@@ -253,2 +257,4 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
+@@ -253,3 +257,6 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
      MATCH_CUTEDSL_DECODE: tl.constexpr = False,
 +    GDN_BF16_EXP: tl.constexpr = False,
 +    STABLE_LOG1P: tl.constexpr = False,
      ROUND_STATE_TO_BF16: tl.constexpr = False,
-@@ -409,11 +415,5 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
++    ROUND_BETA_TO_INPUT_DTYPE: tl.constexpr = False,
+ ):
+@@ -409,11 +416,5 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
              else:
 -                # Compute g = -exp(A_log) * softplus(a + dt_bias)
 -                beta_x = softplus_beta * x
@@ -1495,13 +1497,27 @@ index cfbb695..27a2ee7 100644
                  )
 -                b_g = -tl.exp(b_A_log) * softplus_x
 
-@@ -806,2 +806,6 @@ def fused_sigmoid_gating_delta_rule_update(
+@@ -422,2 +423,5 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
+             b_beta = b_b
++        elif ROUND_BETA_TO_INPUT_DTYPE:
++            # Match packed GDN decode: round beta before the FP32 state update.
++            b_beta = tl.sigmoid(b_b).to(b.dtype.element_ty).to(tl.float32)
+         else:
+@@ -635,2 +639,3 @@ def fused_sigmoid_gating_delta_rule_update(
+     match_cutedsl_decode: bool = False,
++    round_beta_to_input_dtype: bool = False,
+ ):
+@@ -806,2 +811,6 @@ def fused_sigmoid_gating_delta_rule_update(
          USE_LOWER_BOUND=lower_bound is not None,
 +        **_gdn_gate_flags(
 +            None if is_kda else a,
 +            stable=T == 1 and not cache_ring and intermediate_states_buffer is None and retrieve_parent_token is None,
 +        ),
          DISABLE_STATE_UPDATE=disable_state_update,
+@@ -826,2 +835,3 @@ def fused_sigmoid_gating_delta_rule_update(
+         ROUND_STATE_TO_BF16=round_state_to_bf16,
++        ROUND_BETA_TO_INPUT_DTYPE=round_beta_to_input_dtype,
+         num_warps=num_warps,
 diff --git a/python/sglang/kernels/ops/attention/triton_gdn_fused_proj.py b/python/sglang/kernels/ops/attention/triton_gdn_fused_proj.py
 index 643cb93..9be4a48 100644
 --- a/python/sglang/kernels/ops/attention/triton_gdn_fused_proj.py
@@ -4804,6 +4820,16 @@ index b0ba46a..154ebae 100644
 +            aliases=["--piecewise-cuda-graph-tokens"],
 +        ),
      ] = None
+diff --git a/python/sglang/srt/arg_groups/fields/model.py b/python/sglang/srt/arg_groups/fields/model.py
+index 16156a4..726f45a 100644
+--- a/python/sglang/srt/arg_groups/fields/model.py
++++ b/python/sglang/srt/arg_groups/fields/model.py
+@@ -96,2 +96,5 @@ class Model(msgspec.Struct):
+     ] = "auto"
++    qwen4_preload_ple: A[
++        bool, "Load frozen Qwen4 PLE shards from the HF checkpoint during dummy initialization."
++    ] = False
+     model_loader_extra_config: A[
 diff --git a/python/sglang/srt/configs/model_config.py b/python/sglang/srt/configs/model_config.py
 index 8327540..8c5e81e 100644
 --- a/python/sglang/srt/configs/model_config.py
@@ -6340,7 +6366,7 @@ index 5a36598..233b88f 100644
 +        self.ape_converted = True
 
 diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
-index 24fd722..a4e131d 100644
+index 24fd722..557a9f6 100644
 --- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
 +++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
 @@ -1 +1,2 @@
@@ -6356,6 +6382,11 @@ index 24fd722..a4e131d 100644
 +        or os.environ.get("RELAX_GDN_PREFILL_FULLCORE") == "1"
 +        or os.environ.get("RELAX_GDN_PREFILL_BETA_BF16") == "1"
          or get_exec().deterministic.enable_deterministic_inference
+@@ -381,3 +386,3 @@ class GDNKernelDispatcher:
+     ):
+-        triton_kernel = TritonGDNKernel()
++        triton_kernel = TritonGDNKernel(match_packed_decode=decode_backend.is_triton())
+         self.tree_verify_kernel = triton_kernel
 @@ -1350,2 +1355,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
 +    def _use_fp32_snapshots(self, ssm_states: torch.Tensor) -> bool:
@@ -6433,7 +6464,7 @@ index 17bd633..5be2efd 100644
 +        o = self._write(o=o, values=track_chunk_idx)
          o = self._write(o=o, values=track_conv_start)
 diff --git a/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py b/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
-index 90709c9..c521989 100644
+index 90709c9..59efba2 100644
 --- a/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
 +++ b/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
 @@ -46,2 +46,5 @@ class TritonGDNKernel(LinearAttnKernelBase):
@@ -6442,7 +6473,15 @@ index 90709c9..c521989 100644
 +    # checkpoints fall back to the per-chunk states, rounded to the activation dtype.
 +    supports_track_state_snapshot: bool = not is_cpu() and not is_npu() and not is_xpu()
      # The chunk kernel steps slots by the pool's stride(0) in int64.
-@@ -201,2 +204,8 @@ class TritonGDNKernel(LinearAttnKernelBase):
+@@ -49,2 +52,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
+
++    def __init__(self, *, match_packed_decode: bool = False):
++        self._verify_kwargs = {}
++        if match_packed_decode and self.supports_packed_decode and not is_xpu():
++            self._verify_kwargs["round_beta_to_input_dtype"] = True
++
+     def packed_decode(
+@@ -201,2 +209,8 @@ class TritonGDNKernel(LinearAttnKernelBase):
              output_args = {"out": out, "output_indices": output_indices}
 +        track_args = {}
 +        if self.supports_track_state_snapshot:
@@ -6451,10 +6490,14 @@ index 90709c9..c521989 100644
 +                "track_chunk_idx": kwargs.get("track_chunk_idx"),
 +            }
          # Static tables of a CUDA-graph captured prefill (gdn_prefill_graph.py).
-@@ -237,2 +246,3 @@ class TritonGDNKernel(LinearAttnKernelBase):
+@@ -237,2 +251,3 @@ class TritonGDNKernel(LinearAttnKernelBase):
              **inplace_update_args,
 +            **track_args,
              **graph_table_args,
+@@ -281,2 +296,3 @@ class TritonGDNKernel(LinearAttnKernelBase):
+             retrieve_parent_token=retrieve_parent_token,
++            **self._verify_kwargs,
+         )
 diff --git a/python/sglang/srt/layers/attention/qsa/graph_metadata.py b/python/sglang/srt/layers/attention/qsa/graph_metadata.py
 index 3ac793f..96c3ce4 100644
 --- a/python/sglang/srt/layers/attention/qsa/graph_metadata.py
@@ -8685,14 +8728,25 @@ index 2140f3b..772c611 100644
 +                    self.socket_mapping.send_output(ipc_name, broadcast)
          if isinstance(recv_obj, BaseReq):
 diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
-index 0a285fd..8697fb7 100644
+index 0a285fd..3f5b643 100644
 --- a/python/sglang/srt/managers/schedule_batch.py
 +++ b/python/sglang/srt/managers/schedule_batch.py
-@@ -789,2 +789,3 @@ class Req(ReqDllmMixin):
+@@ -727,2 +727,3 @@ class Req(ReqDllmMixin):
+         self.routed_experts_start_len = routed_experts_start_len
++        self.routed_experts_history: tuple[torch.Tensor, ...] = ()
+         self.routed_experts: Optional[torch.Tensor] = (
+@@ -789,2 +790,3 @@ class Req(ReqDllmMixin):
              self.time_stats = SchedulerReqTimeStats.new_from_obj(time_stats)
 +            self.time_stats.disagg_mode = disagg_mode
          else:
-@@ -2596,3 +2597,20 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -1498,2 +1500,6 @@ class Req(ReqDllmMixin):
+
++    @property
++    def next_routed_experts_row(self) -> int:
++        return self.routed_experts_start_len + sum(map(len, self.routed_experts_history))
++
+     def reset_for_retract(self):
+@@ -2596,3 +2602,20 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
              self.top_logprobs_nums = [r.logprob.top_logprobs_num for r in reqs]
 -            self.token_ids_logprobs = [r.logprob.token_ids_logprob for r in reqs]
 +            self.token_ids_logprobs = []
@@ -8714,20 +8768,20 @@ index 0a285fd..8697fb7 100644
 +                    [ids[j * opd_k : (j + 1) * opd_k] for j in range(first, first + rows)]
 +                )
 
-@@ -2956,2 +2974,5 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -2956,2 +2979,5 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
          first_iter = True
 +        num_minimum_reqs = (
 +            0 if get_disagg().disaggregation_mode == "decode" else 1
 +        )
          while first_iter or (
-@@ -2959,4 +2980,4 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -2959,4 +2985,4 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
          ):
 -            if len(sorted_indices) == 1:
 -                # Always keep at least one request
 +            if len(sorted_indices) <= num_minimum_reqs:
 +                # Unified mode keeps one request; decode disaggregation may retract all.
                  break
-@@ -3009,3 +3030,3 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -3009,3 +3035,3 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
 -        if len(sorted_indices) <= 1 and not self.check_decode_mem(
 +        if len(sorted_indices) <= num_minimum_reqs and not self.check_decode_mem(
@@ -8990,13 +9044,26 @@ index 7239a84..437637d 100644
 +        return results[0]
  
 diff --git a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
-index 6e1330e..c335b48 100644
+index 6e1330e..a1cdaff 100644
 --- a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
 +++ b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
 @@ -188,2 +188,3 @@ class SchedulerBatchResultProcessor:
              if req.finished():
 +                self._maybe_collect_routed_experts(req)
                  req.time_stats.set_quick_finish_time()
+@@ -224,3 +225,3 @@ class SchedulerBatchResultProcessor:
+             req_to_token_pool=self.req_to_token_pool,
+-            start_len=start_len,
++            start_len=req.next_routed_experts_row,
+         )
+@@ -228,2 +229,7 @@ class SchedulerBatchResultProcessor:
+         expected_rows = max(0, seqlen - 1 - start_len)
++        if req.routed_experts_history:
++            req.routed_experts = torch.cat(
++                (*req.routed_experts_history, req.routed_experts)
++            )[:expected_rows]
++            req.routed_experts_history = ()
+         if (
 diff --git a/python/sglang/srt/managers/scheduler_components/internal_state.py b/python/sglang/srt/managers/scheduler_components/internal_state.py
 index a9f6b74..4054536 100644
 --- a/python/sglang/srt/managers/scheduler_components/internal_state.py
@@ -9058,6 +9125,44 @@ index 2530c6e..90a6075 100644
 -                    recv_reqs.append(recv_rpc)
 +                        recv_reqs.append(recv_rpc)
              else:
+diff --git a/python/sglang/srt/managers/scheduler_components/request_retirer.py b/python/sglang/srt/managers/scheduler_components/request_retirer.py
+index e9cfe21..62c8ce1 100644
+--- a/python/sglang/srt/managers/scheduler_components/request_retirer.py
++++ b/python/sglang/srt/managers/scheduler_components/request_retirer.py
+@@ -16,2 +16,3 @@ from sglang.srt.mem_cache.common import (
+ from sglang.srt.runtime_context import get_disagg
++from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+
+@@ -127,2 +128,4 @@ class RequestRetirer:
+             resumable = req.resumable_by_rebootstrap
++        if resumable and req.kv.retraction_backup is None:
++            self._save_routed_experts(req)
+         # TODO (csy): for preempted requests, we may want to insert into the tree
+@@ -132,2 +135,24 @@ class RequestRetirer:
+
++    def _save_routed_experts(self, req: Req) -> None:
++        """Preserve the original predictors before re-prefill rewrites their slots."""
++        if not req.return_routed_experts or not req.kv.holds_kv:
++            return
++        # Requests with input embeddings discard their outputs on retraction.
++        if not req.output_ids or req.input_embeds is not None:
++            return
++
++        capturer = get_global_experts_capturer()
++        if capturer is None or not capturer.has_host_cache:
++            return
++
++        start = req.next_routed_experts_row
++        if start < req.seqlen - 1:
++            rows = capturer.get_topk(
++                req_pool_idx=req.kv.req_pool_idx,
++                seqlen=req.seqlen,
++                req_to_token_pool=self.tree_cache.req_to_token_pool,
++                start_len=start,
++            )
++            req.routed_experts_history += (rows,)
++
+     def abort_retracted(self, req: Req, *, reason: FINISH_ABORT) -> None:
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
 index 5338ede..a74ba1e 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
@@ -11916,23 +12021,38 @@ index 409f932..c28991c 100644
 +        ).last_hidden_state
 
 diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
-index 2439a1d..d32d77e 100644
+index 2439a1d..e955d88 100644
 --- a/python/sglang/srt/models/qwen4_exp.py
 +++ b/python/sglang/srt/models/qwen4_exp.py
-@@ -66,2 +66,3 @@ from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecision
+@@ -2,4 +2,6 @@
+
++import json
+ import math
+ import os
++from collections import defaultdict
+ from contextlib import contextmanager, nullcontext
+@@ -7,2 +9,3 @@ from dataclasses import dataclass
+ from functools import partial
++from pathlib import Path
+ from typing import Any, Iterable, Optional, Set, Tuple, Union
+@@ -15,2 +18,3 @@ import triton
+ import triton.language as tl
++from safetensors import safe_open
+ from torch import nn
+@@ -66,2 +70,3 @@ from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecision
  from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 +from sglang.srt.layers.quantization.utils import is_layer_skipped
  from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
-@@ -107,2 +108,3 @@ from sglang.srt.runtime_context import (
+@@ -107,2 +112,3 @@ from sglang.srt.runtime_context import (
      get_forward,
 +    get_model,
      get_parallel,
-@@ -136,3 +138,3 @@ def _ple_table_is_fp8(
+@@ -136,3 +142,3 @@ def _ple_table_is_fp8(
      if quant_config.get_name() == "fp8":
 -        return True
 +        return not is_layer_skipped(prefix, quant_config.ignored_layers)
      if isinstance(quant_config, ModelOptMixedPrecisionConfig):
-@@ -1567,3 +1569,11 @@ class Qwen4ExpPLELayer(nn.Module):
+@@ -1567,3 +1573,11 @@ class Qwen4ExpPLELayer(nn.Module):
          )
 -        if fused_gate_reduce:
 +        if get_bool_env_var("RELAX_QWEN38_PLE_MCORE_GATE"):
@@ -11945,13 +12065,13 @@ index 2439a1d..d32d77e 100644
 +            ).to(hidden_states.dtype)
 +        elif fused_gate_reduce:
              gated_value = fused_qwen4_gate_reduce(key_normed, query_normed, value)
-@@ -1750,2 +1760,5 @@ def _prepare_decode_moe_comm(mlp):
+@@ -1750,2 +1764,5 @@ def _prepare_decode_moe_comm(mlp):
          return None
 +    if get_bool_env_var("RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT"):
 +        # The decode-only fused gate bypasses the training rounding path.
 +        return None
      from sglang.srt.layers.moe.qwen4_decode import prepare_qwen4_decode_comm
-@@ -2221,3 +2234,6 @@ class Qwen4ExpAttentionDecoderLayer(
+@@ -2221,3 +2238,6 @@ class Qwen4ExpAttentionDecoderLayer(
                  # gate reshape copy disappears along with the sigmoid + mul.
 -                attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)
 +                attn_output = fused_sigmoid_mul(
@@ -11959,7 +12079,29 @@ index 2439a1d..d32d77e 100644
 +                    round_sigmoid=os.environ.get("RELAX_QSA_MATCH_TRAINING_OUTPUT_GATE") == "1",
 +                )
              else:
-@@ -2508,2 +2524,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+@@ -2505,5 +2525,31 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
+
++def _ple_shards(root: Path) -> Iterable[Tuple[str, torch.Tensor]]:
++    index = json.loads((root / "model.safetensors.index.json").read_text())
++    files = defaultdict(list)
++    has_shard = False
++    for name, filename in index["weight_map"].items():
++        if ".ple.ple_embedding.ngram_embedding.shard_" in name:
++            has_shard = True
++        elif not name.endswith(".ple.ple_embedding.ngram_embedding.weight_scale"):
++            continue
++        files[filename].append(name)
++    if not has_shard:
++        raise ValueError("Missing Qwen4 n-gram table")
++    for filename, names in files.items():
++        with safe_open(root / filename, framework="pt", device="cpu") as shard:
++            for name in names:
++                yield name, shard.get_tensor(name)
++
++
+ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
++    _ple_loaded = False
+     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
      hf_to_sglang_mapper = None
 +    supported_lora_modules = [*Qwen3_5ForCausalLM.supported_lora_modules, "in_proj_ba"]
 +
@@ -11969,7 +12111,7 @@ index 2439a1d..d32d77e 100644
 +            return config.hidden_size, 2 * config.linear_num_value_heads
 +        return self.model.get_hidden_dim(module_name, layer_idx)
 
-@@ -2681,7 +2704,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+@@ -2681,7 +2727,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                  n_rows = ov_end - ov_start
 -                emb.weight.data[local_start : local_start + n_rows].copy_(
 -                    loaded_weight[src_start : src_start + n_rows].to(
@@ -11984,7 +12126,7 @@ index 2439a1d..d32d77e 100644
 +                else:
 +                    target.copy_(source.to(device=target.device, dtype=target.dtype))
 
-@@ -2960,2 +2985,23 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+@@ -2960,2 +3008,33 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
 +        self._finalize_fused_in_proj()
 +        return loaded_params
@@ -11994,21 +12136,31 @@ index 2439a1d..d32d77e 100644
 +        # The BF16 PLE table exported by training is already dequantized and has
 +        # no scale to reload, so preserve the constructor's identity scale.
 +        # Other loaders may have loaded a genuine non-unit FP8 checkpoint scale.
-+        if get_model().load_format == "dummy":
++        model = get_model()
++        init_ple = model.load_format == "dummy" and not self._ple_loaded
++        if init_ple:
 +            for module in self.modules():
 +                if isinstance(module, Qwen4ExpNGramEmbedding):
 +                    module.ngram_embedding.weight_scale.fill_(1)
 +        for module in self.modules():
 +            if isinstance(module, GatedResidual):
 +                module.finalize_mix_weights()
-+        self._finalize_fused_in_proj()
++        if init_ple and model.qwen4_preload_ple:
++            # Startup shards must bypass any online refit hooks in subclasses.
++            Qwen4ExpForConditionalGeneration.load_weights(
++                self, _ple_shards(Path(model.model_path))
++            )
++            self._ple_loaded = True
++            logger.info("Loaded frozen Qwen4 PLE shards directly from HF")
++        else:
++            self._finalize_fused_in_proj()
 +
 +    def _finalize_fused_in_proj(self) -> None:
 +        # Dummy and other loaders that bypass load_weights invoke this hook too.
 +        # Establish the fused projection storage before CUDA graph capture and
 +        # memory-saver enrollment; later reloads must update the same storage.
          for module in self.modules():
-@@ -2964,4 +3010,2 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+@@ -2964,4 +3043,2 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
 -        return loaded_params
 -

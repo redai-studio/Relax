@@ -40,7 +40,7 @@ def _autoregister_builtins() -> None:
     for mod_name in ("nexsandbox_backend", "apptainer_jupyter_backend"):
         try:
             importlib.import_module(f".{mod_name}", __name__)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.debug("sandbox backend %s skipped (%s): %s", mod_name, type(exc).__name__, exc)
 
 

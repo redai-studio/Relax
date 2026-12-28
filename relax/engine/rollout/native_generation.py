@@ -29,7 +29,7 @@ import hashlib
 import json
 import os
 from collections.abc import Mapping
-from typing import Any, Optional
+from typing import Any
 
 import torch
 
@@ -222,7 +222,7 @@ def _publish_group_trajectory(
     common: Mapping[str, torch.Tensor],
     conditions: Mapping[str, torch.Tensor],
     tracks: Mapping[str, torch.Tensor],
-) -> tuple[Optional[bytes], str]:
+) -> tuple[bytes | None, str]:
     """Opt-in durable transport for memory-constrained rollout heads."""
     storage = sampling.get("trajectory_storage", "ray")
     if storage == "sidecar":
@@ -302,7 +302,7 @@ def _candidate_image_array(image: Any):
 
 def cache_candidate_image(
     image: Any, task: str, rollout_id: int, group_index: int, slot: int
-) -> tuple[str, Optional[int], Optional[int], str]:
+) -> tuple[str, int | None, int | None, str]:
     """Keep a training image in the rollout process until reward scoring."""
     arr = _candidate_image_array(image)
     if arr is None:
@@ -326,7 +326,7 @@ def get_cached_candidate_image(uri: str, *, remove: bool = False):
 
 def save_candidate_image(
     image: Any, artifact_root: str, task: str, rollout_id: int, group_index: int, slot: int
-) -> tuple[str, Optional[int], Optional[int], str]:
+) -> tuple[str, int | None, int | None, str]:
     """Persist an eval/debug image to PNG; training uses
     :func:`cache_candidate_image`."""
     arr = _candidate_image_array(image)
@@ -462,7 +462,7 @@ def _prepare_generated_group(
     fp: str,
     group: list[Sample],
     responses: list[dict[str, Any]],
-    art_budget: Optional[dict[str, list[int]]] = None,
+    art_budget: dict[str, list[int]] | None = None,
 ) -> list[Sample]:
     group_index = group[0].group_index
     if sampling.get("algorithm") == "art" and (int(rollout_id), int(group_index)) in _TRAJECTORY_REF_CACHE:
@@ -893,7 +893,7 @@ def _sample_metadata(sample: Sample) -> Mapping[str, Any]:
     return metadata
 
 
-def _sample_id_mode(sampling: Optional[Mapping[str, Any]] = None) -> str:
+def _sample_id_mode(sampling: Mapping[str, Any] | None = None) -> str:
     if sampling and sampling.get("sample_id_mode") is not None:
         return str(sampling["sample_id_mode"]).strip().lower()
     return os.environ.get("RELAX_NATIVE_GENERATION_SAMPLE_ID_MODE", "metadata").strip().lower()
@@ -901,9 +901,9 @@ def _sample_id_mode(sampling: Optional[Mapping[str, Any]] = None) -> str:
 
 def _native_generation_sample_id(
     sample: Sample,
-    group_index: Optional[int],
+    group_index: int | None,
     slot: int,
-    sampling: Optional[Mapping[str, Any]] = None,
+    sampling: Mapping[str, Any] | None = None,
 ) -> str:
     if _sample_id_mode(sampling) in {"positional", "group_index"}:
         return f"prompt:{int(group_index or 0)}:sample:{int(slot)}"
@@ -1542,7 +1542,7 @@ def _dispatch_groups(
         refs.append(generate.remote([flat[i] for i in idxs]))
         order.append(idxs)
 
-    out: list[Optional[dict[str, Any]]] = [None] * len(flat)
+    out: list[dict[str, Any] | None] = [None] * len(flat)
     shard_results = ray.get(refs)
     if use_art_transport:
         from relax.utils.art_tensor_transport import unpack_shards

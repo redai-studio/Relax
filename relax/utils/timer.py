@@ -113,9 +113,17 @@ class Timer(metaclass=SingletonMeta):
         }
 
     def end(self, name, keep: bool = True, *, record_as: str | None = None, **kwargs):
-        """
-        - keep: wheather to keep this metric and report to WANDB. if False, only record event without reporting.
-        - record_as: optional name for the completed interval in both metrics and the timeline.
+        """Stop a named timer, record its timeline event, and return the elapsed time.
+
+        Args:
+            name: Name of the started timer to stop.
+            keep: Whether to keep this metric and report it to WANDB. If False, only record the
+                timeline event without reporting.
+            record_as: Optional name for the completed interval in both metrics and the timeline.
+            **kwargs: Additional unused keyword arguments.
+
+        Returns:
+            Elapsed time in seconds.
         """
         assert name in self.start_time, f"Timer {name} not started."
         elapsed_time = time() - self.start_time[name]

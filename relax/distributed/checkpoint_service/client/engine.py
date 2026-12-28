@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""
-Checkpoint Engine Client - Data plane client for DCS.
+"""Checkpoint Engine Client - Data plane client for DCS.
 
 Provides:
 - Node registration with the coordinator
@@ -13,8 +12,8 @@ Provides:
 
 import asyncio
 import time
-from collections.abc import Callable, Mapping
-from typing import Any, Dict, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
 import httpx
 import torch
@@ -58,10 +57,10 @@ class CheckpointEngineClient:
         device_id: int = 0,
         ip: str | None = None,
         port: int | None = None,
-        metadata: Dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
         model: Sequence | None = None,
         model_name: str | None = None,
-        quantization_config: Dict[str, int | str | list[str]] | None = None,
+        quantization_config: dict[str, int | str | list[str]] | None = None,
         lock: Any = None,
         weights_getter: Callable[[], Mapping[str, torch.Tensor]] | None = None,
     ):
@@ -77,11 +76,14 @@ class CheckpointEngineClient:
             device_id (int): GPU/device ID. Default: 0
             ip (Optional[str]): Node IP address. If None, auto-detected. Default: None
             port (Optional[int]): Communication port. If None, auto-assigned. Default: None
-            metadata (Optional[Dict]): Additional node metadata. Default: None
+            metadata (Optional[dict]): Additional node metadata. Default: None
             model (Optional[Sequence]): Model object reference. Default: None
             model_name (Optional[str]): Model name (e.g., "qwen3-4B"). Default: None
-            quantization_config (Optional[Dict]): Quantization configuration. Default: None
-            lock :
+            quantization_config (Optional[dict]): Quantization configuration. Default: None
+            lock (Any): Optional remote Ray lock actor (exposing ``acquire`` and
+                ``release`` remote methods) forwarded to ``DeviceDirectBackend`` to
+                serialize rollout weight and LoRA broadcasts and avoid concurrent NCCL
+                deadlocks. Default: None
             weights_getter: Optional actor snapshot source; defaults to the live model.
         """
         self.coordinator_url = coordinator_url.rstrip("/")
@@ -110,7 +112,7 @@ class CheckpointEngineClient:
         self._rank = -1
         self._running = False
         self._heartbeat_task: asyncio.Task | None = None
-        self._topology_cache: Dict[str, Dict[int, RoleInfo]] = {}
+        self._topology_cache: dict[str, dict[int, RoleInfo]] = {}
         self._last_topology_update: float = 0
 
         # Metrics

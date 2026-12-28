@@ -147,7 +147,8 @@ def test_mhc_gpu_previous_pre_sinkhorn_and_gradients(dtype: torch.dtype, scale: 
         _close(result, reference_grad, "mhc/residual_gradient", atol=2e-6, rtol=2e-5)
 
 
-def test_four_stream_post_mix_matches_fp32_equation_and_gradients() -> None:
+@pytest.mark.parametrize("length", [7, 37])
+def test_four_stream_post_mix_matches_fp32_equation_and_gradients(length: int) -> None:
     """The small module fixture uses the eager fallback.
 
     Exercise the BF16 kernel with a strided gradient.
@@ -155,13 +156,13 @@ def test_four_stream_post_mix_matches_fp32_equation_and_gradients() -> None:
     from relax.models.deepseekv41.ops.kernels.mhc import PostMix
 
     width = 5120
-    matrix = torch.randn(7, 2, 4, 4, device="cuda").softmax(-1).requires_grad_()
-    weights = torch.rand(7, 2, 4, device="cuda", requires_grad=True)
-    residual = torch.randn(7, 2, 4 * width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    branch = torch.randn(7, 2, width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    matrix = torch.randn(length, 2, 4, 4, device="cuda").softmax(-1).requires_grad_()
+    weights = torch.rand(length, 2, 4, device="cuda", requires_grad=True)
+    residual = torch.randn(length, 2, 4 * width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    branch = torch.randn(length, 2, width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     inputs = matrix, residual, weights, branch
     result = PostMix.apply(*inputs)
-    grad = torch.randn(7, 2, 4 * width + 32, device="cuda", dtype=torch.bfloat16)[..., : 4 * width]
+    grad = torch.randn(length, 2, 4 * width + 32, device="cuda", dtype=torch.bfloat16)[..., : 4 * width]
 
     def reference(values: tuple[torch.Tensor, ...], dy: torch.Tensor) -> tuple[torch.Tensor, ...]:
         # Keep the independent eager equation and its gradients in FP32 until comparison.
@@ -194,6 +195,107 @@ def test_four_stream_post_mix_matches_fp32_equation_and_gradients() -> None:
                 f"First at {index}: actual={value[index].item()}, "
                 f"interval=[{lower[index].item()}, {upper[index].item()}], fp32_target={target[index].item()}"
             )
+
+
+def test_mhc_checkpoint_projection_replays_each_microbatch_with_exact_gradients() -> None:
+    from megatron.core.transformer.hyper_connection import _proj_rms_impl
+
+    from relax.models.deepseekv41.ops.kernels.mhc import checkpoint_projection
+
+    torch.manual_seed(41)
+    weight = torch.randn(24, 20480, device="cuda", requires_grad=True)
+    # In-flight microbatches share the module, but each has its own checkpoint closure.
+    pending = []
+    for rows in (37, 4096):
+        x = torch.randn(rows, 20480, device="cuda", dtype=torch.bfloat16)
+        x[0].zero_()
+        cache = {}
+        with torch.no_grad():
+            saved = checkpoint_projection(x, weight, 1e-6, cache, 0)
+        pending.append((x.requires_grad_(), saved, cache))
+
+    for x, saved, cache in reversed(pending):
+        expected = _proj_rms_impl(x, weight, 1e-6)
+        replay = checkpoint_projection(x, weight, 1e-6, cache, 0)
+        assert not cache
+        grads = tuple(torch.randn_like(t) for t in expected)
+        torch.testing.assert_close(saved, expected, atol=0, rtol=0)
+        torch.testing.assert_close(replay, expected, atol=0, rtol=0)
+        torch.testing.assert_close(
+            torch.autograd.grad(replay, (x, weight), grads),
+            torch.autograd.grad(expected, (x, weight), grads),
+            atol=0,
+            rtol=0,
+        )
+
+
+def test_mhc_sm90_backward_kernels_across_sm_counts() -> None:
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("These mHC kernels target SM90")
+
+    from relax.models.deepseekv41.ops.kernels import mhc
+
+    # Exercise the specialized kernels even when production dispatch selects cuBLAS.
+    # Integer inputs keep all GEMM partial sums <= 5120 * 4 < 2**24, so different
+    # split-K and reduction orders must still agree exactly in FP32.
+    rows, width = 4096, 20480
+    x = torch.randint(-2, 3, (rows, width), device="cuda", dtype=torch.bfloat16)
+    grad = torch.randint(-2, 3, (rows, 24), device="cuda", dtype=torch.float32)
+    partial = grad.new_empty((7, 24, width))
+    dw = grad.new_empty((24, width))
+    mhc._projection_dw_kernel[(width // 128, 7)](x, grad, partial, rows)
+    mhc._projection_dw_reduce[(dw.numel() // 512,)](partial, dw)
+    _close(dw, grad.t() @ x.float(), "mhc/projection_dw", atol=0, rtol=0)
+
+    # dX and the mixing matrix gradient are independent per row.
+    x, grad = x[:128], grad[:128]
+    weight = torch.randint_like(dw, -2, 3)
+    l2 = x.float().norm(dim=-1, keepdim=True)
+    dx = torch.empty_like(x)
+    mhc._projection_dx_kernel[(width // 64, 2)](x, l2, torch.ones_like(l2), grad, weight, dx, enable_fp_fusion=False)
+    _close(dx, (grad @ weight + x.float() / l2).bfloat16(), "mhc/projection_dx", atol=0, rtol=0)
+
+    dy, residual = x.view(128, 4, 5120).chunk(2)
+    product = grad.new_empty((64, 4, 4))
+    mhc._mix_matrix_grad_kernel[(128,)](dy, residual, product, num_warps=1, enable_fp_fusion=False)
+    _close(product, torch.bmm(dy.float(), residual.float().transpose(1, 2)), "mhc/mix_matrix", atol=0, rtol=0)
+
+
+def test_engram_gate_preserves_chunked_weight_gradients() -> None:
+    from relax.models.deepseekv41.engram import _engram_gate, engram_gate
+
+    torch.manual_seed(42)
+    x = torch.randn(4097, 1, 4, 5120, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    kv = torch.randn(4097, 1, 25600, dtype=x.dtype, device=x.device)
+    kv[::9] = 0
+    kv.requires_grad_()
+    q, k = (torch.randn(4, 5120, device=x.device, requires_grad=True) for _ in range(2))
+    expected = torch.cat([_engram_gate(a, b, q, k, 1e-6, 1e-6) for a, b in zip(x.split(4096), kv.split(4096))])
+    actual = engram_gate(x, kv, q, k, 1e-6, 1e-6)
+    assert torch.equal(expected, actual)
+    grad = torch.randn_like(actual)
+    ref = torch.autograd.grad(expected, (x, kv, q, k), grad)
+    got = torch.autograd.grad(actual, (x, kv, q, k), grad)
+    for a, b in zip(ref, got):
+        assert torch.equal(a, b)
+
+
+def test_mhc_pre_mix_matches_four_stream_aggregation_and_gradients() -> None:
+    from relax.models.deepseekv41.runtime import v41_aggregate
+
+    torch.manual_seed(41)
+    hidden = torch.randn(37, 1, 4 * 5120, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    pre = torch.randn(37, 1, 4, device="cuda", requires_grad=True)
+    actual = v41_aggregate(hidden, pre, 4)
+    expected = (hidden.float().view(37, 1, 4, 5120) * pre.unsqueeze(-1)).sum(2).bfloat16()
+    grad = torch.randn_like(actual)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, (hidden, pre), grad),
+        torch.autograd.grad(expected, (hidden, pre), grad),
+        atol=0,
+        rtol=0,
+    )
 
 
 def _gate_reference(x: torch.Tensor, kv: torch.Tensor, q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:

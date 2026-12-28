@@ -22,11 +22,14 @@ import stat
 import traceback
 import uuid
 import warnings
-from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 MAX_FILE_BYTES = 1024 * 1024

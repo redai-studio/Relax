@@ -74,6 +74,9 @@ def chunk_param(
     correct per-rank slicing.
 
     Args:
+        args: Training argument namespace providing ``hf_checkpoint`` to load the
+            Hugging Face text config when slicing Qwen3.5 GDN attention weights
+            (``self_attention.conv1d.weight`` and ``self_attention.in_proj.weight``).
         name: Parameter name (used to detect special cases).
         target_param: The local module parameter describing partitioning.
         full_param: The gathered full tensor to be sliced.

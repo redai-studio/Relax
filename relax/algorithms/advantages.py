@@ -14,7 +14,8 @@ Any group-wise reward standardisation happens earlier, on the rollout side
 ``rewards`` holds one processed scalar or token-aligned tensor per sample.
 """
 
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 import torch
 

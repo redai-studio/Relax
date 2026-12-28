@@ -203,7 +203,7 @@ class ApptainerJupyterBackend(BaseSandbox):
         *,
         metadata: dict | None = None,
         request_timeout: timedelta,
-    ) -> "ApptainerJupyterSession":
+    ) -> ApptainerJupyterSession:
         # Deferred so the package imports without jupyter_client installed.
         from jupyter_client import AsyncKernelClient  # type: ignore[import-not-found]
         from jupyter_client.connect import write_connection_file  # type: ignore[import-not-found]
@@ -261,7 +261,7 @@ class ApptainerJupyterBackend(BaseSandbox):
         AsyncKernelClient: Any,
         write_connection_file: Any,
         request_timeout: timedelta,
-    ) -> "ApptainerJupyterSession":
+    ) -> ApptainerJupyterSession:
         """Single attempt: write_connection_file → spawn → wait_for_ready.
 
         On ZMQ EADDRINUSE the call site retries; everything else propagates.
@@ -512,7 +512,7 @@ class ApptainerJupyterSession(BaseSandboxSession):
             await asyncio.wait_for(self._kernel_client.wait_for_ready(), timeout=ready_deadline)
         except SandboxError:
             raise
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             stderr_tail = await self._read_stderr_tail()
             logger.warning(
                 "apptainer_jupyter: wait_for_ready failed; argv=%s stderr_tail=%r",
@@ -539,7 +539,7 @@ class ApptainerJupyterSession(BaseSandboxSession):
                 return ExecutionResult(status="timeout", stderr="Execution timed out.")
             except SandboxError:
                 raise
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 # If the kernel died mid-call, surface that explicitly.
                 proc = self._process
                 rc = proc.returncode if proc is not None else "N/A"
@@ -709,7 +709,7 @@ class ApptainerJupyterSession(BaseSandboxSession):
             if kernel_client is not None:
                 try:
                     await asyncio.to_thread(kernel_client.stop_channels)
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     logger.warning("apptainer_jupyter: stop_channels failed: %s", exc)
             if process is not None and process.returncode is None:
                 try:
@@ -730,7 +730,7 @@ class ApptainerJupyterSession(BaseSandboxSession):
             if session_tmp is not None and session_tmp.exists():
                 try:
                     await asyncio.to_thread(shutil.rmtree, str(session_tmp), True)
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     logger.debug("apptainer_jupyter: rmtree session_tmp failed: %s", exc)
 
         if loop is not None and not loop.is_closed():
@@ -750,7 +750,7 @@ class ApptainerJupyterSession(BaseSandboxSession):
         def _run() -> None:
             try:
                 asyncio.run(asyncio.wait_for(_cleanup(), timeout=15))
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 logger.warning("apptainer_jupyter: cleanup thread aborted: %s", exc)
 
         threading.Thread(target=_run, daemon=True).start()
@@ -832,7 +832,7 @@ async def _teardown_partial(
     if kernel_client is not None:
         try:
             await asyncio.to_thread(kernel_client.stop_channels)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.debug("apptainer_jupyter: teardown stop_channels failed: %s", exc)
     if proc is not None and proc.returncode is None:
         try:
@@ -853,7 +853,7 @@ async def _teardown_partial(
     if session_tmp is not None and session_tmp.exists():
         try:
             await asyncio.to_thread(shutil.rmtree, str(session_tmp), True)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.debug("apptainer_jupyter: teardown rmtree failed: %s", exc)
 
 
@@ -874,7 +874,7 @@ def _sweep_leaked_session_tmpdirs() -> None:
     for path in glob.glob(pattern):
         try:
             shutil.rmtree(path, ignore_errors=True)
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
 

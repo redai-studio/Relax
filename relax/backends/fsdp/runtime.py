@@ -10,11 +10,15 @@ sidecar write order (5.3).
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 import torch
 
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 
 logger = get_logger(__name__)

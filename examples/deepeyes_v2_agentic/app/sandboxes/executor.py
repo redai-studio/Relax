@@ -107,5 +107,5 @@ class SandboxExecutor:
         finally:
             try:
                 await session.close()
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 logger.warning("SandboxExecutor: session.close() raised: %s", exc)
