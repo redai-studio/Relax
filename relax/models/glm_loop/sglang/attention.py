@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Eager BF16 MLA with distinct prefix and recurrent KV banks."""
+"""BF16 MLA with distinct prefix and recurrent KV banks."""
 
 import torch
 from torch import Tensor
@@ -11,14 +11,40 @@ def rotate(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
     return torch.cat((even * cos - odd * sin, odd * cos + even * sin), dim=-1).to(x.dtype)
 
 
+def _topk(query: Tensor, key: Tensor, weights: Tensor, valid: Tensor, topk: int) -> Tensor:
+    scores = (query.float() @ key.transpose(-2, -1)).relu_()
+    scores = (weights.unsqueeze(1) @ scores).squeeze(1)
+    return scores.masked_fill_(~valid, -torch.inf).topk(topk, dim=-1).indices
+
+
 def select_prefix(query: Tensor, key: Tensor, weights: Tensor, causal: Tensor, topk: int) -> Tensor:
-    """Apply the learned indexer only when the visible prefix can exceed top-k."""
+    """Bound the FP32 [queries, index heads, keys] prefill scores to 512 MiB per block."""
     if key.size(0) <= topk:
         return causal
-    scores = (query.float() @ key.float().T).relu_()
-    scores = (weights.unsqueeze(1) @ scores).squeeze(1)
-    indices = scores.masked_fill_(~causal, -torch.inf).topk(topk, dim=-1).indices
-    return torch.zeros_like(causal).scatter_(1, indices, True) & causal
+    rows = max(1, (512 << 20) // (4 * query.size(1) * key.size(0)))
+    key = key.float()
+    selected = torch.zeros_like(causal)
+    for start in range(0, query.size(0), rows):
+        block = slice(start, start + rows)
+        indices = _topk(query[block], key, weights[block], causal[block], topk)
+        selected[block].scatter_(1, indices, True)
+    return selected & causal
+
+
+def decode_slots(slots: Tensor, lengths: Tensor, window: int) -> tuple[Tensor, Tensor]:
+    """Mask unused request slots before sharing the slot tables across all layers."""
+    positions = torch.arange(slots.size(1), device=slots.device)
+    prefix = slots.masked_fill(positions >= lengths[:, None], -1)
+    recent = lengths[:, None] - torch.arange(window, 0, -1, device=slots.device)
+    return prefix, slots.gather(1, recent.clamp_min(0)).masked_fill_(recent < 0, -1)
+
+
+def select_slots(query: Tensor, keys: Tensor, weights: Tensor, slots: Tensor, topk: int) -> Tensor:
+    """Decode one query per request and keep physical indices instead of a dense mask."""
+    if slots.size(1) <= topk:
+        return slots
+    indices = _topk(query, keys[slots].float(), weights, slots >= 0, topk)
+    return slots.gather(1, indices)
 
 
 def attend(

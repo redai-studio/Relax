@@ -23,7 +23,9 @@ from torch import Tensor, nn
 
 from relax.models.glm_loop.config import GlmLoopConfig, GlmLoopTextConfig
 from relax.models.glm_loop.loop import mrope_axes, run_loop
-from relax.models.glm_loop.sglang.attention import attend, rotate, select_prefix
+from relax.models.glm_loop.sglang.attention import attend, decode_slots, rotate, select_prefix, select_slots
+from relax.models.glm_loop.sglang.cache import register_loop_pool
+from relax.models.glm_loop.sglang.decode import sparse_decode
 
 
 class Indexer(nn.Module):
@@ -72,9 +74,10 @@ class LoopAttention(nn.Module):
         batch: ForwardBatch,
         rope: tuple[Tensor, Tensor],
         requests: list[tuple[slice, Tensor, Tensor]],
-        selected: list[Tensor],
+        decode: tuple[Tensor, Tensor] | None,
+        selected: list[Tensor] | Tensor,
         recurrent: bool,
-    ) -> tuple[Tensor, list[Tensor]]:
+    ) -> tuple[Tensor, list[Tensor] | Tensor]:
         c = self.config
         low = self.q_a_layernorm(self.q_a_proj(x))
         q = self.q_b_proj(low)[0].view(x.size(0), -1, c.qk_head_dim)
@@ -83,8 +86,7 @@ class LoopAttention(nn.Module):
         latent, rot = self.kv_a_proj_with_mqa(x).split((c.kv_lora_rank, c.qk_rope_head_dim), dim=-1)
         kv = torch.cat((self.kv_a_layernorm(latent), rotate(rot[:, None, :], *rope).squeeze(1)), dim=-1)
 
-        # Each SGLang MHA slot has two independent BF16 buffers. Store one compressed
-        # MLA bank per buffer, with the first pass's index key after its latent.
+        # The first pass stores its index key after the compressed MLA row.
         first, second = get_token_to_kv_pool().get_kv_buffer(self.layer_id)
         first, second = first.flatten(1), second.flatten(1)
         width = kv.size(-1)
@@ -95,22 +97,26 @@ class LoopAttention(nn.Module):
             first[slots, :width] = kv
             if self.indexer is not None:
                 iq, ik, weights = self.indexer(x, low, rope)
-                first[slots, width : width + c.index_head_dim] = ik
-                selected = [
-                    select_prefix(
-                        iq[rows], first[ids, width : width + c.index_head_dim], weights[rows], causal, c.index_topk
-                    )
-                    for rows, ids, causal in requests
-                ]
+                first[slots, width:] = ik
+                if decode is not None:
+                    selected = select_slots(iq, first[:, width:], weights, decode[0], c.index_topk)
+                else:
+                    selected = [
+                        select_prefix(iq[rows], first[ids, width:], weights[rows], causal, c.index_topk)
+                        for rows, ids, causal in requests
+                    ]
 
-        outputs = []
-        for (rows, ids, _), mask in zip(requests, selected, strict=True):
-            q = query[:, rows]
-            recent = second[ids[1 - c.loop_swa_window - q.size(1) :], :width] if recurrent else None
-            outputs.append(
-                attend(q, first[ids, :width], mask, recent, c.loop_swa_window, c.kv_lora_rank, c.qk_head_dim**-0.5)
-            )
-        output = torch.bmm(torch.cat(outputs, dim=1), self.w_vc).transpose(0, 1).flatten(1)
+        scale = c.qk_head_dim**-0.5
+        if decode is not None:
+            latent = sparse_decode(query, first, selected, second, decode[1] if recurrent else None, scale)
+        else:
+            outputs = []
+            for (rows, ids, _), mask in zip(requests, selected, strict=True):
+                q = query[:, rows]
+                recent = second[ids[1 - c.loop_swa_window - q.size(1) :]] if recurrent else None
+                outputs.append(attend(q, first[ids, :width], mask, recent, c.loop_swa_window, c.kv_lora_rank, scale))
+            latent = torch.cat(outputs, dim=1)
+        output = torch.bmm(latent, self.w_vc).transpose(0, 1).flatten(1)
         return self.o_proj(output)[0], selected
 
 
@@ -130,6 +136,7 @@ class LoopModel(nn.Module):
     def __init__(self, c: GlmLoopTextConfig, gates: tuple[nn.Linear, nn.Linear], prefix: str) -> None:
         super().__init__()
         self.gates = gates
+        self.window = c.loop_swa_window
         self.start_layer, self.end_layer = 0, c.num_hidden_layers
         self.start = c.loop_prelude_layers
         self.end = self.start + c.loop_layers
@@ -158,19 +165,25 @@ class LoopModel(nn.Module):
         freqs = positions.T.index_select(1, self.axes).float()[:, None, :] * self.inv_freq
         rope = freqs.cos(), freqs.sin()
         lengths = forward_batch.seq_lens_cpu
-        counts = forward_batch.extend_seq_lens_cpu or [1] * len(lengths)
         slots = get_req_to_token_pool().req_to_token[forward_batch.req_pool_indices, : int(lengths.max())]
         requests = []
-        offset = 0
-        for row, count, length in zip(slots, counts, lengths, strict=True):
-            n = int(length)
-            causal = torch.ones((count, n), device=hidden.device, dtype=torch.bool).tril_(n - count)
-            requests.append((slice(offset, offset + count), row[:n], causal))
-            offset += count
+        decode = None
+        if forward_batch.forward_mode.is_decode():
+            decode = decode_slots(slots, forward_batch.seq_lens, self.window)
+        else:
+            counts = forward_batch.extend_seq_lens_cpu or [1] * len(lengths)
+            offset = 0
+            for row, count, length in zip(slots, counts, lengths, strict=True):
+                n = int(length)
+                causal = torch.ones((count, n), device=hidden.device, dtype=torch.bool).tril_(n - count)
+                requests.append((slice(offset, offset + count), row[:n], causal))
+                offset += count
 
-        selected = []
+        selected: list[Tensor] | Tensor = []
 
-        def block(i: int, x: Tensor, prefix: list[Tensor] | None = None) -> Tensor | tuple[Tensor, list[Tensor]]:
+        def block(
+            i: int, x: Tensor, prefix: list[Tensor] | Tensor | None = None
+        ) -> Tensor | tuple[Tensor, list[Tensor] | Tensor]:
             nonlocal selected
             layer = self.layers[i]
             attn, selected = layer.self_attn(
@@ -178,6 +191,7 @@ class LoopModel(nn.Module):
                 forward_batch,
                 rope,
                 requests,
+                decode,
                 selected if prefix is None else prefix,
                 prefix is not None,
             )
@@ -207,6 +221,7 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration):
         self.quant_config = quant_config
         if quant_config is not None or self.pp_group.world_size != 1 or c.loop_cycles != 2:
             raise ValueError("GLM-5.4 rollouts require unquantized weights, PP=1 and two cycles")
+        register_loop_pool()
         self.encoder_only = self.language_only = self.capture_aux_hidden_states = False
         self.is_mrope_enabled = True
         self.fuse_qkv_a_proj = False

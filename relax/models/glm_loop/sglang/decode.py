@@ -1,0 +1,113 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+# Copyright 2023-2024 SGLang Team. Licensed under the Apache License, Version 2.0.
+# Adapted from sgl-project/sglang@53036c3e64738a4efd81b5632c13607357876a2d
+# python/sglang/kernels/ops/attention/glm_loop_sparse_decode.py.
+# BF16 only, one 64-key tile per split, with unpadded physical slot lists.
+
+"""Split-K MLA decode over the selected first pass and the current pass's window."""
+
+import torch
+import triton
+import triton.language as tl
+from torch import Tensor
+
+
+@triton.jit
+def _split(
+    Q,
+    First,
+    Second,
+    Prefix,
+    Window,
+    Partial,
+    Lse,
+    stride_h,
+    stride_first,
+    stride_second,
+    prefix_len,
+    prefix_blocks,
+    scale,
+    HEADS: tl.constexpr,
+    WINDOW: tl.constexpr,
+):
+    row, group, block = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    heads = group * 16 + tl.arange(0, 16)
+    cols = tl.arange(0, 64)
+    if block < prefix_blocks:
+        idx = block * 64 + cols
+        slots = tl.load(Prefix + row * prefix_len + idx, mask=idx < prefix_len, other=-1)
+        bank = First
+        stride = stride_first
+    else:
+        idx = (block - prefix_blocks) * 64 + cols
+        slots = tl.load(Window + row * WINDOW + idx, mask=idx < WINDOW, other=-1)
+        bank = Second
+        stride = stride_second
+
+    valid = slots >= 0
+    kv = bank + slots.to(tl.int64)[:, None] * stride
+    q = Q + heads[:, None] * stride_h + row * 576
+    d = tl.arange(0, 512)
+    latent = tl.load(kv + d[None, :], mask=valid[:, None], other=0.0)
+    query = tl.load(q + d[None, :], mask=heads[:, None] < HEADS, other=0.0)
+    scores = tl.dot(query, tl.trans(latent))
+    rope = tl.load(q + 512 + cols[None, :], mask=heads[:, None] < HEADS, other=0.0)
+    key_rope = tl.load(kv + 512 + cols[None, :], mask=valid[:, None], other=0.0)
+    scores += tl.dot(rope, tl.trans(key_rope))
+    scores = tl.where(valid[None, :], scores * scale, -float("inf"))
+    # A mixed batch can have entire splits containing only padding.
+    peak = tl.max(scores, axis=1)
+    p = tl.exp2(scores - tl.where(peak == -float("inf"), 0.0, peak)[:, None])
+    mass = tl.sum(p, axis=1)
+    acc = tl.dot(p.to(tl.bfloat16), latent)
+    out = (row * tl.num_programs(2) + block) * HEADS + heads
+    tl.store(Lse + out, peak + tl.log2(mass), mask=heads < HEADS)
+    acc *= (1.0 / tl.where(mass > 0, mass, 1.0))[:, None]
+    tl.store(Partial + out[:, None] * 512 + d[None, :], acc, mask=heads[:, None] < HEADS)
+
+
+@triton.jit
+def _reduce(Partial, Lse, Out, blocks, HEADS: tl.constexpr, TILE: tl.constexpr):
+    row, head, chunk = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    splits = tl.arange(0, TILE)
+    idx = (row * blocks + splits) * HEADS + head
+    d = chunk * 128 + tl.arange(0, 128)
+    lse = tl.load(Lse + idx, mask=splits < blocks, other=-float("inf"))
+    partial = tl.load(Partial + idx[:, None] * 512 + d[None, :], mask=splits[:, None] < blocks, other=0.0)
+    # Normalize once across both banks, including distinct keys at the same position.
+    weights = tl.exp2(lse - tl.max(lse, axis=0))
+    result = tl.sum(partial * weights[:, None], axis=0) / tl.sum(weights, axis=0)
+    tl.store(Out + (head * tl.num_programs(0) + row) * 512 + d, result)
+
+
+def sparse_decode(
+    query: Tensor, first: Tensor, prefix: Tensor, second: Tensor, window: Tensor | None, scale: float
+) -> Tensor:
+    """Read physical slots directly. Query is [heads, batch, 512 + 64], padded slots are -1."""
+    heads, rows, _ = query.shape
+    width = window.size(1) if window is not None else 0
+    prefix_blocks = triton.cdiv(prefix.size(1), 64)
+    blocks = prefix_blocks + triton.cdiv(width, 64)
+    lse = torch.empty((rows, blocks, heads), dtype=torch.float32, device=query.device)
+    partial = lse.new_empty((*lse.shape, 512))
+    out = query.new_empty((heads, rows, 512))
+    _split[(rows, triton.cdiv(heads, 16), blocks)](
+        query,
+        first,
+        second if width else first,
+        prefix,
+        window if width else prefix,
+        partial,
+        lse,
+        query.stride(0),
+        first.stride(0),
+        second.stride(0) if width else first.stride(0),
+        prefix.size(1),
+        prefix_blocks,
+        scale * 1.4426950408889634,
+        heads,
+        width,
+        num_stages=1,
+    )
+    _reduce[(rows, heads, 4)](partial, lse, out, blocks, heads, triton.next_power_of_2(blocks))
+    return out

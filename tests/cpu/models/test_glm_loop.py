@@ -57,3 +57,15 @@ def test_glm_loop_cached_queries_normalize_over_selected_prefix_and_window():
     visible = torch.stack((torch.stack((keys[1], recent[0], recent[1])), torch.stack((keys[3], recent[1], recent[2]))))
     expected = nn.functional.scaled_dot_product_attention(query.transpose(0, 1), visible, visible[:, :, :1], scale=0.5)
     torch.testing.assert_close(actual, expected.transpose(0, 1))
+
+
+def test_glm_loop_decode_selection_preserves_physical_slots_in_a_mixed_batch() -> None:
+    from relax.models.glm_loop.sglang.attention import decode_slots, select_slots
+
+    # The first request has one valid slot. Its unused entries point at the largest key.
+    slots = torch.tensor([[3, 7, 7, 7], [6, 1, 7, 2]], dtype=torch.int32)
+    prefix, window = decode_slots(slots, torch.tensor([1, 4], dtype=torch.int32), window=2)
+    keys = torch.arange(8).float().view(8, 1)
+    selected = select_slots(torch.ones(2, 1, 1), keys, torch.ones(2, 1), prefix, topk=2)
+    assert selected.tolist() == [[3, -1], [7, 6]]
+    assert window.tolist() == [[-1, 3], [7, 2]]
