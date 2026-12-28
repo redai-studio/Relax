@@ -19,7 +19,7 @@ from torch.utils.checkpoint import checkpoint
 from relax.models.common.mtp_metrics import mtp_tracker_parameters
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
-from relax.utils.training.fused_ce import ce_implementation, logits_chunk_size, te_cross_entropy
+from relax.utils.training.fused_ce import ce_implementation, te_cross_entropy
 from relax.utils.training.packing_metrics import record_head_rows
 
 
@@ -174,7 +174,7 @@ def _chunked_head_ce(
             # level. Checkpointed callers pass detached weights through the
             # module's native forward, including its SP collectives.
             head_forward = output_layer if recompute else partial(type(output_layer).forward, output_layer)
-            use_te = not recompute and ce_implementation() == "te"
+            use_te = not recompute and ce_implementation("MTP") == "te"
             collect_acceptance = _COMPUTE_MTP_ACCEPTANCE_COUNTS is not None and loss_mask is not None
 
             def score_chunk(
@@ -368,8 +368,9 @@ def _resolve_chunk_size() -> int:
 
         args = get_args()
     except (ImportError, AssertionError):
-        args = None
-    return logits_chunk_size(args)
+        return 1024
+    rows = args.sft_logits_chunk_size if args.sft_chunked_logits else args.log_probs_chunk_size
+    return rows if rows > 0 else 1024
 
 
 def _chunked_mtp_enabled(args=None) -> bool:
@@ -524,7 +525,7 @@ def process_mtp_loss(
     # Keep the runtime layer mask for loss weighting and acceptance counts.
     selected_rows_by_depth = None
     if (
-        Envs.RELAX_SELECTIVE_LOGITS
+        Envs.RELAX_SFT_SELECTIVE_LOGITS
         and not derived_labels_from_input_ids
         and is_training
         and labels.ndim == 2

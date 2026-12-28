@@ -77,7 +77,7 @@ SFT_ARGS=(
    --balance-data
    --sft-max-in-flight-steps 1
    --sft-chunked-logits
-   --log-probs-chunk-size 2048
+   --sft-logits-chunk-size 2048
 )
 
 PERF_ARGS=(

@@ -118,7 +118,7 @@ PERF_ARGS=(
     --accumulate-allreduce-grads-in-fp32
     --attention-softmax-in-fp32
     --sft-chunked-logits
-    --log-probs-chunk-size 1024
+    --sft-logits-chunk-size 1024
 )
 
 OPTIMIZER_ARGS=(

@@ -3,7 +3,6 @@
 """Opt-in CE experiments; preserve native heads and their main_grad
 protocol."""
 
-from argparse import Namespace
 from functools import lru_cache
 
 import torch
@@ -16,16 +15,10 @@ from relax.utils.logging_utils import get_logger
 logger = get_logger(__name__)
 
 
-def logits_chunk_size(args: Namespace | None) -> int:
-    """Bound projection and CE work even when ordinary log-probs are unchunked."""
-    rows = getattr(args, "log_probs_chunk_size", -1)
-    return rows if rows > 0 else 1024
-
-
-def ce_implementation() -> str:
-    value = Envs.RELAX_CE_IMPL
+def ce_implementation(branch: str) -> str:
+    value = getattr(Envs, f"RELAX_{branch}_CE_IMPL", "native")
     if value not in ("native", "te"):
-        raise ValueError(f"Unsupported RELAX_CE_IMPL={value!r}")
+        raise ValueError(f"Unsupported RELAX_{branch}_CE_IMPL={value!r}")
     return value
 
 

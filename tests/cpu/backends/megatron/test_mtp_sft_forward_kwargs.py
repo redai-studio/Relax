@@ -131,7 +131,7 @@ def test_hybrid_sft_keeps_mtp_supervision_separate_from_main_labels(monkeypatch,
 
     from relax.backends.megatron.model import _bypass_output_layer, _native_mtp_output_calls
 
-    args = Namespace(enable_mtp_training=True, sft_chunked_logits=True, log_probs_chunk_size=2, mtp_num_layers=1)
+    args = Namespace(enable_mtp_training=True, sft_chunked_logits=True, sft_logits_chunk_size=2, mtp_num_layers=1)
     monkeypatch.setattr(global_vars, "get_args", lambda: args)
     # Keep single-depth CE accumulators local to this forward pass.
     monkeypatch.setattr(native.MTPLossLoggingHelper, "tracker", {})

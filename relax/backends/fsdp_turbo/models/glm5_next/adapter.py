@@ -10,7 +10,6 @@ import torch
 
 from relax.backends.fsdp_turbo.sft_options import SFTModelOptions, get_sft_model_options, set_sft_model_options
 from relax.utils.logging_utils import get_logger
-from relax.utils.training.fused_ce import logits_chunk_size
 
 from .kda import ensure_glm5_kda_backend
 
@@ -24,8 +23,23 @@ _KNOWN_GLM5_LAYER_TYPES = frozenset(
 
 
 def resolve_glm5_ce_chunk_rows(args: Any) -> int:
-    """Keep GLM's 4096-row CE default unless chunked logits are enabled."""
-    return logits_chunk_size(args) if getattr(args, "sft_chunked_logits", False) else _CE_CHUNK_ROWS
+    """Return supervised-token FP32 CE chunk size, keeping 4096 unless opted
+    in.
+
+    Note: ``--sft-logits-chunk-size`` defaults to 1024 in the argument parser even
+    when omitted, so we honor it only when ``--sft-chunked-logits`` is explicitly
+    enabled.
+    """
+    if bool(getattr(args, "sft_chunked_logits", False)):
+        raw = getattr(args, "sft_logits_chunk_size", None)
+        if raw is not None:
+            chunk_rows = int(raw)
+            if chunk_rows <= 0:
+                raise ValueError(
+                    f"GLM-5.3-Flash --sft-logits-chunk-size must be positive when --sft-chunked-logits is set, got {raw}"
+                )
+            return chunk_rows
+    return _CE_CHUNK_ROWS
 
 
 def is_glm5_next(config: Any) -> bool:

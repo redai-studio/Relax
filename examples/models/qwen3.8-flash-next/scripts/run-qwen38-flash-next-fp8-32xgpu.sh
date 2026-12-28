@@ -179,7 +179,7 @@ SFT_ARGS=(
     --sft-prefetch-num-workers 4
     --sft-train-data-prefetch
     --sft-chunked-logits
-    --log-probs-chunk-size 1024
+    --sft-logits-chunk-size 1024
     --freeze-params-name-list 'self_attention\.indexer\.'
     --enable-mtp-training
     --mtp-num-layers 1

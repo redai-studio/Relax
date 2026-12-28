@@ -169,7 +169,7 @@ SFT_ARGS=(
    # lm_head+CE 延迟进 loss 并按 chunk 计算, 不再一次性生成整块 logits。
    # 要求 untie-embeddings (已满足), 且与 --overlap-moe-expert-parallel-comm 互斥 (未启用)。
    --sft-chunked-logits
-   --log-probs-chunk-size ${LOG_PROBS_CHUNK_SIZE:-1024}
+   --sft-logits-chunk-size ${SFT_LOGITS_CHUNK_SIZE:-1024}
 )
 
 # MTP intentionally disabled: MS 0625 v5 has mtp_num_layers=null and no MTP objective/metrics.
@@ -197,6 +197,7 @@ PERF_ARGS=(
    --decoder-first-pipeline-num-layers ${DECODER_FIRST:-2}
    --decoder-last-pipeline-num-layers ${DECODER_LAST:-18}
 
+   --log-probs-chunk-size 2048
    --recompute-loss-function
 
    # recompute: full/uniform/1 = 每层整层重算 (显存最省, 算力最贵)。ms v12 用 selective (只重算

@@ -120,7 +120,7 @@ def before_step(args: Any, rollout_id: int, step_id: int, model: list, optimizer
     assert args.qkv_format == "thd" and not getattr(args, "dynamic_context_parallel", False)
     assert not getattr(args, "overlap_moe_expert_parallel_comm", False)
     assert args.mtp_num_layers == 1 and args.cross_entropy_fusion_impl == "linear"
-    assert Envs.RELAX_SELECTIVE_LOGITS
+    assert Envs.RELAX_SFT_SELECTIVE_LOGITS
     assert not any(chunk.ddp_config.check_for_nan_in_grad for chunk in model)
     args._selective_loss_head = args._qwen_fused_head = True
     prime_expert_communicators(args, model)

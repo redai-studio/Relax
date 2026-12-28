@@ -98,7 +98,7 @@ MISC_ARGS=(
     --recompute-method uniform
     --recompute-num-layers 1
     --sft-chunked-logits
-    --log-probs-chunk-size 256
+    --sft-logits-chunk-size 256
     --recompute-loss-function
     --empty-unused-memory-level 0
     --use-health-check

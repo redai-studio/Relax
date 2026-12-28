@@ -104,7 +104,7 @@ PERF_ARGS=(
       "NVTE_USE_CUTLASS_GROUPED_GEMM": "1",
       "NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK": "0",
       "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-      "RELAX_SELECTIVE_LOGITS": "1",
+      "RELAX_SFT_SELECTIVE_LOGITS": "1",
       "RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS": "1"
    }'
 
@@ -112,7 +112,7 @@ PERF_ARGS=(
 
    --cross-entropy-loss-fusion
    --sft-chunked-logits
-   --log-probs-chunk-size "${LOG_PROBS_CHUNK_SIZE:-1024}"
+   --sft-logits-chunk-size "${SFT_LOGITS_CHUNK_SIZE:-1024}"
    --recompute-loss-function
 )
 

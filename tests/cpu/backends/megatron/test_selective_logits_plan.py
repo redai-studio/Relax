@@ -76,7 +76,7 @@ def test_zigzag_selection_keeps_supervision_across_rank_boundaries(rank, bridge,
         qwen38_sft_mok_packing=False,
         sft_async_prepack=False,
         sft_train_data_prefetch=False,
-        log_probs_chunk_size=1024,
+        sft_logits_chunk_size=1024,
         enable_mtp_training=True,
         mtp_num_layers=2,
         qkv_format="thd",
@@ -142,7 +142,7 @@ def test_zigzag_batch_with_multimodal_slots(monkeypatch, has_image):
         mtp_num_layers=1,
         qwen38_sft_mok_packing=False,
     )
-    monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", "1")
+    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "1")
     monkeypatch.setattr(data, "get_args", lambda: args)
     monkeypatch.setattr(data.mpu, "get_context_parallel_world_size", lambda: 2)
     monkeypatch.setattr(data.mpu, "get_context_parallel_rank", lambda: 0)
@@ -186,13 +186,13 @@ def test_ordinary_pp_iterator_preserves_selection_plans(monkeypatch, allgather_c
     from relax.backends.megatron import data
     from relax.utils.data import stream_dataloader
 
-    monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", "1")
+    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "1")
     monkeypatch.setenv("RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS", "1" if case == "vl_with_images" else "0")
     args = Namespace(
         qwen38_sft_mok_packing=False,
         sft_async_prepack=False,
         sft_train_data_prefetch=False,
-        log_probs_chunk_size=1024,
+        sft_logits_chunk_size=1024,
         loss_type="sft",
         task_type="causal_lm",
         qkv_format="thd",
@@ -317,7 +317,7 @@ def test_contiguous_selection_tracks_predictors_across_cp_and_document_boundarie
         advantage_estimator=None,
         multimodal_input_packer_path="relax.models.deepseekv41.thd.images.pack_image_inputs",
     )
-    monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", "1")
+    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "1")
     monkeypatch.setenv("RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS", "1")
     monkeypatch.setattr(data, "get_args", lambda: args)
     monkeypatch.setattr(data.mpu, "get_context_parallel_world_size", lambda: 4)

@@ -72,7 +72,7 @@ SFT_ARGS=(
     --seq-length 40960
     --sft-oversize-strategy skip
     --sft-chunked-logits
-    --log-probs-chunk-size 1024
+    --sft-logits-chunk-size 1024
     # Chunking alone retains all chunks' vocabulary activations until backward.
     --recompute-loss-function
     --cross-entropy-loss-fusion
@@ -104,6 +104,7 @@ PERF_ARGS=(
     --use-dynamic-batch-size
     --max-tokens-per-gpu 10240
     --data-pad-size-multiplier 256
+    --log-probs-chunk-size 1024
     --moe-flex-dispatcher-backend deepep
     --moe-token-dispatcher-type flex
     --calculate-per-token-loss

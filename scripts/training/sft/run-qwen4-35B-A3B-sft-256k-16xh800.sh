@@ -109,7 +109,7 @@ PERF_ARGS=(
     --recompute-num-layers 1
     --recompute-loss-function
     --sft-chunked-logits
-    --log-probs-chunk-size 2048
+    --sft-logits-chunk-size 2048
 )
 
 OPTIMIZER_ARGS=(

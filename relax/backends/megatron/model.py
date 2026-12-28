@@ -1179,7 +1179,7 @@ def _restore_micro_batch_output_order(values: list, micro_batch_indices: list[li
 
 def _use_rl_selective_logits(args: Namespace) -> bool:
     """Check the selective head before scheduling the model forward."""
-    if not Envs.RELAX_SELECTIVE_LOGITS or args.loss_type != "policy_loss":
+    if not Envs.RELAX_RL_SELECTIVE_LOGITS or args.loss_type != "policy_loss":
         return False
     algorithm = args.advantage_estimator
     if algorithm not in ("grpo", "score_centering"):

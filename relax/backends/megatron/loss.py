@@ -33,7 +33,7 @@ from relax.utils.opd.opd_utils import (
 from relax.utils.replay import capture_hooks
 from relax.utils.tracing.advantage import record_deferred_advantage_results
 from relax.utils.training.dataset_metrics import dataset_loss_sums, finalize_dataset_loss_metrics
-from relax.utils.training.fused_ce import ce_implementation, logits_chunk_size, te_cross_entropy
+from relax.utils.training.fused_ce import ce_implementation, te_cross_entropy
 from relax.utils.training.metadata_metrics import (
     METADATA_GROUP_FIELD,
     finalize_metadata_loss_metrics,
@@ -394,7 +394,7 @@ def _chunked_log_probs(
                 chunk_logits[:, 0], targets, [(0, targets.size(0))], tp_group, args=args, with_entropy=with_entropy
             )
             return values, entropy
-        if allow_fused_ce and ce_implementation() == "te":
+        if allow_fused_ce and ce_implementation("LOGPROB") == "te":
             if args.rollout_temperature != 1.0:
                 raise ValueError("TE logprob CE requires rollout_temperature=1")
             return -te_cross_entropy(chunk_logits, targets.unsqueeze(1), tp_group).squeeze(1), None
@@ -483,7 +483,7 @@ def _score_policy_responses(
         args=args,
         lm_head_forward=lm_head_forward,
         tp_group=tp_group,
-        chunk_size=logits_chunk_size(args),
+        chunk_size=args.log_probs_chunk_size if args.log_probs_chunk_size > 0 else 1024,
         recompute=True,
         with_entropy=with_entropy,
         with_entropy_grad=with_entropy_grad,
@@ -538,12 +538,14 @@ def _score_sft_responses(
             raise ValueError("Chunked SFT recomputation requires deferred head-bucket sync for gradient overlap")
         if getattr(args, "defer_embedding_wgrad_compute", False):
             raise ValueError("Chunked SFT recomputation requires deferred embedding wgrad off")
-    chunk_size = logits_chunk_size(args)
+    sft_chunk_size = args.sft_logits_chunk_size
+    if sft_chunk_size <= 0:
+        sft_chunk_size = 1024
 
     res = {"log_probs": []}
     if gather_topk_token_ids is not None:
         res["topk_log_probs"] = []
-    if not Envs.RELAX_SELECTIVE_LOGITS:
+    if not Envs.RELAX_SFT_SELECTIVE_LOGITS:
         selective_logit_rows = None
     for sample_idx, (hidden, tokens) in enumerate(responses):
         full_rows = hidden.size(0)
@@ -569,7 +571,7 @@ def _score_sft_responses(
             args=args,
             lm_head_forward=lm_head_forward,
             tp_group=tp_group,
-            chunk_size=chunk_size,
+            chunk_size=sft_chunk_size,
             recompute=args.recompute_loss_function,
             unfused_wgrad=unfused_wgrad,
         )
@@ -649,9 +651,10 @@ def get_log_probs_and_entropy(
             even when allgather CP is enabled.
         dynamic_cp_size: Size of the CP group selected for this microbatch.
         dynamic_cp_rank: Rank within that group used to identify local response rows.
-        lm_head_forward: If set, ``logits`` contains hidden states. Project the selected
-            rows in blocks of ``args.log_probs_chunk_size``. Score Centering can also
-            score saved candidate IDs. SFT skips entropy and top-k collection.
+        lm_head_forward: If set, ``logits`` contains hidden states. RL projects
+            response rows in blocks of ``args.log_probs_chunk_size``. Score
+            Centering can also score saved candidate IDs. SFT uses
+            ``args.sft_logits_chunk_size`` without entropy or top-k collection.
         selective_logit_rows: Per-sample pairs of local response length and row indices
             to project through the deferred SFT head.
         use_rollout_sampling_replay: Normalize log-probabilities over the candidates retained during rollout.

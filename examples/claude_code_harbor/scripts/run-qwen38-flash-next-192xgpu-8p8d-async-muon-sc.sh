@@ -171,7 +171,7 @@ fi
 # weights trainable. The ngram table remains frozen for CPU offload.
 export RELAX_QWEN38_PLE_STREAMED=1
 # Project only response rows and checkpoint bounded SC vocabulary blocks.
-export RELAX_SELECTIVE_LOGITS=1
+export RELAX_RL_SELECTIVE_LOGITS=1
 export QWEN38_PLE_CPU_OFFLOAD=1
 export MCORE_QSA_SPARSE_BACKEND=flex
 export RELAX_QWEN38_QSA_FUSED_ATTENTION=triton_v2
@@ -224,7 +224,7 @@ env.pop("RELAX_HICACHE_ADMIN_KEY_FILE", None)
 if not os.environ.get("MOONCAKE_L3_CONFIG"):
     env.pop("MOONCAKE_L3_CONFIG", None)
 env.update(
-    # Disable Ray task-state telemetry only for new processes in this run.
+    # Disable Ray task-state telemetry only for this experiment's new processes.
     RAY_task_events_report_interval_ms="0",
     MOONCAKE_PROTOCOL="rdma",
     PYTORCH_ALLOC_CONF="expandable_segments:False",
@@ -232,7 +232,7 @@ env.update(
 )
 for name in (
     "RELAX", "PYTHONPATH", "PATH", "MCORE_QSA_SPARSE_BACKEND",
-    "RELAX_SELECTIVE_LOGITS",
+    "RELAX_RL_SELECTIVE_LOGITS",
     "RELAX_REPLAY_CAPACITY_MB",
     "QWEN38_PLE_CPU_OFFLOAD", "NVTE_FLASH_ATTN_V2", "NVTE_FLASH_ATTN_V3",
     "NVTE_FLASH_ATTN_V4", "EP_DISABLE_GIN", "NVSHMEM_DISABLE_NCCL",

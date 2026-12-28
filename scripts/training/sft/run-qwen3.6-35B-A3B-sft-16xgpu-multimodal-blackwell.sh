@@ -40,7 +40,7 @@ RUN_TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
 TRAIN_STEPS="${TRAIN_STEPS:-100}"
 [[ "$TRAIN_STEPS" =~ ^[1-9][0-9]*$ ]] || { echo 'TRAIN_STEPS must be positive' >&2; exit 2; }
 GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-1600}"
-export RELAX_CE_IMPL=native RELAX_LOGPROB_FAST_PATH=0
+export RELAX_LOGPROB_CE_IMPL=native RELAX_MTP_CE_IMPL=native RELAX_LOGPROB_FAST_PATH=0
 export TRAIN_CUDA_CONNECTIONS=1
 RECOMPUTE_METHOD=block
 RECOMPUTE_NUM_LAYERS=20
@@ -122,13 +122,14 @@ PERF_ARGS=(
     --balance-data
     --data-pad-size-multiplier "${DATA_PAD_SIZE_MULTIPLIER:-1024}"
     --sft-chunked-logits
-    --log-probs-chunk-size "${LOG_PROBS_CHUNK_SIZE:-1024}"
+    --sft-logits-chunk-size "${SFT_LOGITS_CHUNK_SIZE:-1024}"
     --tensor-model-parallel-size "$TP_SIZE"
     --pipeline-model-parallel-size "$PP_SIZE"
     --context-parallel-size "$CP_SIZE"
     --expert-model-parallel-size "$EP_SIZE"
     --expert-tensor-parallel-size "$ETP_SIZE"
     --linear-cp-mode headwise
+    --log-probs-chunk-size 2048
     --recompute-loss-function
     --recompute-granularity full
     --recompute-method "$RECOMPUTE_METHOD"
@@ -236,7 +237,7 @@ env.update({'CUDA_DEVICE_MAX_CONNECTIONS':'1','NCCL_NVLS_ENABLE':'0',
  'NCCL_IGNORE_CPU_AFFINITY':'1','NCCL_GRAPH_REGISTER':'0','NVTE_USE_CUTLASS_GROUPED_GEMM':'1',
  'TORCH_DIST_INIT_BARRIER':'1','TORCH_NCCL_BLOCKING_WAIT':'0','TORCH_NCCL_ASYNC_ERROR_HANDLING':'1',
  'TORCH_DISTRIBUTED_DEFAULT_TIMEOUT':'3600','SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK':'256'})
-for key in ('RELAX_CE_IMPL','RELAX_LOGPROB_FAST_PATH','RELAX_DISABLE_VISION_BRANCH_SYNC',
+for key in ('RELAX_LOGPROB_CE_IMPL','RELAX_MTP_CE_IMPL','RELAX_LOGPROB_FAST_PATH','RELAX_DISABLE_VISION_BRANCH_SYNC',
  'TRITON_PTXAS_PATH','PYTORCH_ALLOC_CONF','NCCL_SOCKET_IFNAME','NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME',
  'RELAX_SFT_DATA_NODE_IP','CUDA_HOME','CPATH','TORCHINDUCTOR_COMPILE_THREADS','TRITON_CACHE_DIR','HYBRID_EP_CACHE_DIR'):
  if key in os.environ: env[key]=os.environ[key]

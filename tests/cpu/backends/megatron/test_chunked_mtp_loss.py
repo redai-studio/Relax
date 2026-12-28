@@ -504,7 +504,7 @@ def test_chunked_mtp_acceptance_survives_inplace_ce(monkeypatch, implementation,
     expected_counts = counts(expected_logits, labels, mask)
     expected_gradients = torch.autograd.grad((expected_loss * mask).sum(), (hidden, head.weight))
 
-    monkeypatch.setenv("RELAX_CE_IMPL", implementation)
+    monkeypatch.setenv("RELAX_MTP_CE_IMPL", implementation)
     monkeypatch.setattr(_patch, "te_cross_entropy", lambda logits, labels, group: InplaceCE.apply(logits, labels))
     monkeypatch.setattr(_patch, "_COMPUTE_MTP_ACCEPTANCE_COUNTS", counts)
     loss, correct, total = _patch._chunked_head_ce(

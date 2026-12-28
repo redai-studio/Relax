@@ -33,13 +33,13 @@ def _args(**overrides):
     ],
 )
 def test_sc_response_head_rejects_incompatible_schedule(monkeypatch, option):
-    monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", "1")
+    monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", "1")
     with pytest.raises(ValueError, match=option):
         _use_rl_selective_logits(_args(**{option: True}))
 
 
 def test_rl_selective_logits_leaves_other_algorithms_unchanged(monkeypatch):
-    monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", "1")
+    monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", "1")
     assert not _use_rl_selective_logits(_args(advantage_estimator="gspo"))
     assert not _use_rl_selective_logits(_args(loss_type="sft"))
 
@@ -47,7 +47,7 @@ def test_rl_selective_logits_leaves_other_algorithms_unchanged(monkeypatch):
 def test_combined_schedule_is_rejected_at_train_entry_before_mutation(monkeypatch):
     from relax.backends.megatron import model as module
 
-    monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", "1")
+    monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", "1")
     args = _args(overlap_moe_expert_parallel_comm=True)
     monkeypatch.setattr(module, "get_args", lambda: args)
 
@@ -69,9 +69,9 @@ def test_forward_only_projects_with_native_or_deferred_head(monkeypatch, algorit
     from relax.backends.megatron import model as module
 
     if switch is None:
-        monkeypatch.delenv("RELAX_SELECTIVE_LOGITS", raising=False)
+        monkeypatch.delenv("RELAX_RL_SELECTIVE_LOGITS", raising=False)
     else:
-        monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", switch)
+        monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", switch)
     args = _args(
         advantage_estimator=algorithm,
         task_type="causal_lm",

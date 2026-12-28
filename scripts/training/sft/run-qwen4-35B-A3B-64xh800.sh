@@ -109,7 +109,8 @@ PARALLEL_ARGS=(
     --colocate
     --no-offload-train
     --sft-chunked-logits
-    # Bound both LM head projection and periodic PPL normalization.
+    --sft-logits-chunk-size 1024
+    # Periodic PPL materializes logits; also bound its normalization workspace.
     --log-probs-chunk-size 1024
     # Recompute bounded head/CE chunks instead of retaining their logits
     # while decoder recomputation reaches the full-width PLE branch.
@@ -175,10 +176,11 @@ TRAINING_ENV=(
     RELAX_QWEN38_QSA_RECOMPUTE_REPLAY=1
     RELAX_QWEN38_RETAIN_QSA_ATTENTION=0
     RELAX_SFT_FUSED_LINEAR_CE=0
-    RELAX_SELECTIVE_LOGITS=1
+    RELAX_SFT_SELECTIVE_LOGITS=1
     RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS=1
     RELAX_SFT_ASSISTANT_MEDIA_TAGS_AS_TEXT=1
-    RELAX_CE_IMPL=te
+    RELAX_LOGPROB_CE_IMPL=te
+    RELAX_MTP_CE_IMPL=te
     # The backend scopes strict ATen and disabled memory fill to F/B; no explicit MoE warmup.
     RELAX_MEGATRON_SCOPED_ATEN_NO_FILL=1
     NCCL_ALGO=Ring

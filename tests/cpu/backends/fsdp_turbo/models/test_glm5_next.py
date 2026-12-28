@@ -577,11 +577,12 @@ def test_actor_init_optimizer_only_groups_glm5_next(monkeypatch) -> None:
 def test_glm5_next_ce_chunk_size_matches_full_ce(monkeypatch) -> None:
     from relax.backends.fsdp_turbo import model_utils
 
-    args = SimpleNamespace(sft_chunked_logits=False, log_probs_chunk_size=3)
-    assert resolve_glm5_ce_chunk_rows(args) == 4096
-    args.sft_chunked_logits = True
-    for rows in (-1, 0):
-        assert resolve_glm5_ce_chunk_rows(SimpleNamespace(sft_chunked_logits=True, log_probs_chunk_size=rows)) == 1024
+    # Parser defaults sft_logits_chunk_size=1024 even when omitted; keep 4096 unless opted in.
+    assert resolve_glm5_ce_chunk_rows(SimpleNamespace(sft_chunked_logits=False, sft_logits_chunk_size=1024)) == 4096
+    assert resolve_glm5_ce_chunk_rows(SimpleNamespace(sft_chunked_logits=True, sft_logits_chunk_size=1024)) == 1024
+    for bad in (0, -4):
+        with pytest.raises(ValueError, match="must be positive"):
+            resolve_glm5_ce_chunk_rows(SimpleNamespace(sft_chunked_logits=True, sft_logits_chunk_size=bad))
 
     torch.manual_seed(7)
     stub_full = _Glm5NextStub(hidden_dim=4, vocab_size=11)
@@ -593,9 +594,7 @@ def test_glm5_next_ce_chunk_size_matches_full_ce(monkeypatch) -> None:
     )
     set_sft_model_options(
         stub_chunk.model,
-        SFTModelOptions(
-            use_supervised_projection=True, ce_chunk_rows=resolve_glm5_ce_chunk_rows(args), visual_dtype=torch.bfloat16
-        ),
+        SFTModelOptions(use_supervised_projection=True, ce_chunk_rows=3, visual_dtype=torch.bfloat16),
     )
 
     real_ce = model_utils._fp32_token_cross_entropy
@@ -770,7 +769,7 @@ def test_glm5_next_128die_config_and_build_guards(monkeypatch, tmp_path: Path) -
         only_train_params_name_list=None,
         freeze_params_name_list=[r"^model[.]visual[.]"],
         sft_chunked_logits=True,
-        log_probs_chunk_size=1024,
+        sft_logits_chunk_size=1024,
     )
 
     state["ckpt_layers"] = 16

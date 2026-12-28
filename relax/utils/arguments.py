@@ -8,7 +8,6 @@ import sys
 import time
 import uuid
 import warnings
-from collections import ChainMap
 from typing import Any
 
 import yaml
@@ -20,7 +19,7 @@ from relax.backends.sglang.arguments import validate_args as sglang_validate_arg
 from relax.engine.sft.data_pipeline_config import configure_sft_data_pipeline
 from relax.engine.sft.runtime import is_dpo_mode, is_offline_mode, is_sft_mode
 from relax.utils import device as device_utils
-from relax.utils.env import Envs, resolve_in
+from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.model_source import is_model_source_alias, is_model_uri
 from relax.utils.opd.opd_utils import (
@@ -620,9 +619,16 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "--log-probs-chunk-size",
                 type=int,
                 default=-1,
-                help="Rows per log-probability chunk and per chunked LM head projection (SFT, RL and MTP). "
-                "Non-positive values leave ordinary log-probs unchunked and use 1024 rows for chunked heads "
-                "and Score Centering.",
+                help="Rows per log-probability chunk. With RELAX_RL_SELECTIVE_LOGITS, this also bounds "
+                "each LM head projection (1024 rows for non-positive values).",
+            )
+            parser.add_argument(
+                "--sft-logits-chunk-size",
+                type=int,
+                default=1024,
+                help="SFT only: chunk size for the lm_head + CE matmul under "
+                "sft_loss_function_chunked (avoids materializing full [B,S,V/TP] logits). "
+                "Independent from --log-probs-chunk-size.",
             )
             parser.add_argument(
                 "--sft-chunked-logits",
@@ -631,8 +637,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="SFT only: defer lm_head into the loss and chunk the lm_head + CE "
                 "matmul (sft_loss_function_chunked) to avoid materializing full [B,S,V/TP] "
                 "logits. Default off — legacy external-loss SFT path materializes full logits "
-                "and runs CE externally. RELAX_SELECTIVE_LOGITS=1 enables chunking for Megatron THD SFT. "
-                "MTP head calls continue to use the real output_layer before the main head is deferred. "
+                "and runs CE externally. Set --sft-chunked-logits to opt in. MTP head calls "
+                "continue to use the real output_layer before the main head is deferred. "
                 "Tied embeddings reuse the explicit shared weight passed to the main output layer. "
                 "Chunked recomputation with tied embeddings does not support overlapping "
                 "gradient reduction.",
@@ -4560,18 +4566,6 @@ def relax_validate_args(args):
             stacklevel=2,
         )
         args.loss_type = "sft"
-
-    # Selective SFT needs the deferred head. Match the training worker's env precedence.
-    if (
-        is_sft_mode(args)
-        and args.train_backend == "megatron"
-        and args.task_type == "causal_lm"
-        and args.qkv_format == "thd"
-        and not args.mtp_only_training
-        and not is_i2i_sft(args)
-        and resolve_in("RELAX_SELECTIVE_LOGITS", ChainMap(args.train_env_vars, os.environ))
-    ):
-        args.sft_chunked_logits = True
 
     is_offline = is_offline_mode(args)
     if is_offline:
