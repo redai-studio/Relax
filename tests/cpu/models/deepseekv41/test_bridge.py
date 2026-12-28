@@ -12,22 +12,21 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
+import torch
+import transformers
+from megatron.bridge.models.conversion.auto_bridge import AutoBridge
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
-
-torch = pytest.importorskip("torch")
-transformers = pytest.importorskip("transformers")
-pytest.importorskip("megatron.bridge.models.conversion.model_bridge")
-
-from megatron.bridge.models.conversion.auto_bridge import AutoBridge  # noqa: E402
-
-from relax.models.deepseekv41.bridge import DeepSeekV41Bridge  # noqa: E402
-from relax.models.deepseekv41.configuration import (  # noqa: E402
+from relax.models import load_training_hf_config
+from relax.models.deepseekv41 import configuration
+from relax.models.deepseekv41.bridge import DeepSeekV41Bridge
+from relax.models.deepseekv41.configuration import (
     DeepSeekV41Config,
     register_hf_config,
 )
-from relax.models.deepseekv41.execution_config import validate_execution_config  # noqa: E402
-from relax.models.deepseekv41.provider import DeepSeekV41ModelProvider  # noqa: E402
-from relax.utils.misc import resolve_is_vl_model  # noqa: E402
+from relax.models.deepseekv41.execution_config import validate_execution_config
+from relax.models.deepseekv41.provider import DeepSeekV41ModelProvider
+from relax.utils.misc import resolve_is_vl_model
 
 
 if TYPE_CHECKING:
@@ -129,11 +128,6 @@ def bridge(checkpoint_config: dict[str, Any]) -> DeepSeekV41Bridge:
 def test_training_registration_restores_rollout_override_without_rebinding_config(
     monkeypatch: pytest.MonkeyPatch, checkpoint_config: dict[str, Any], tmp_path: Path
 ) -> None:
-    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
-
-    from relax.models import load_training_hf_config
-    from relax.models.deepseekv41 import configuration
-
     class RolloutOnlyConfig(transformers.PretrainedConfig):
         model_type = "deepseek_v41"
 

@@ -8,25 +8,22 @@ from math import prod
 from types import SimpleNamespace
 
 import pytest
+import torch
 import torch.nn.functional as F
+import torch.utils.checkpoint
+from megatron.core.transformer.transformer_layer import HyperConnectionTransformerLayer
 
-
-torch = pytest.importorskip("torch")
-pytest.importorskip("megatron.bridge.models.conversion.model_bridge")
-
-from megatron.core.transformer.transformer_layer import HyperConnectionTransformerLayer  # noqa: E402
-
-from relax.models.deepseekv41.model import V41TransformerLayer  # noqa: E402
-from relax.models.deepseekv41.ops import compressor  # noqa: E402
-from relax.models.deepseekv41.runtime import (  # noqa: E402
+from relax.models.deepseekv41.model import V41TransformerLayer
+from relax.models.deepseekv41.ops import compressor
+from relax.models.deepseekv41.runtime import (
     V41CarryPlan,
     V41IdsOnlyPlan,
     V41Runtime,
     v41_pack_carry,
     v41_unpack_carry,
 )
-from relax.models.deepseekv41.thd.layout import ThdLayout  # noqa: E402
-from relax.models.deepseekv41.thd.runtime import StageCarry  # noqa: E402
+from relax.models.deepseekv41.thd.layout import ThdLayout
+from relax.models.deepseekv41.thd.runtime import StageCarry
 
 
 @pytest.fixture
@@ -245,8 +242,6 @@ def test_ultraep_skips_restore_only_for_a_single_matching_replay_slot() -> None:
 
 @pytest.mark.parametrize("qkv_format", ["bshd", "thd"])
 def test_model_layer_recompute_restores_state_after_another_microbatch(model_config, monkeypatch, qkv_format) -> None:
-    import torch.utils.checkpoint
-
     monkeypatch.setattr(HyperConnectionTransformerLayer, "__init__", _fake_layer_init)
     monkeypatch.setattr(HyperConnectionTransformerLayer, "forward", _fake_layer_forward)
     model_config.recompute_granularity = "full"
@@ -325,7 +320,6 @@ def test_cp_layout_keeps_real_sample_boundaries_separate_from_physical_tail() ->
 
 
 def test_padding_only_segments_do_not_own_positions_keys_or_candidates() -> None:
-    torch = pytest.importorskip("torch")
     params = _params(
         cu_seqlens_q_cpu=[0, 8],
         valid_seqlens_q_cpu=[0],
