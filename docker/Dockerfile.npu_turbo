@@ -287,6 +287,13 @@ RUN --mount=type=bind,from=router_builder,source=/opt/router-wheels,target=/tmp/
 RUN pip cache purge && \
     rm -rf /tmp/*
 
+# Generate SSH host keys per container with ssh-keygen -A before starting sshd.
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-server && \
+    rm -rf /var/lib/apt/lists/* && \
+    rm -f /etc/ssh/ssh_host_*_key* && \
+    mkdir -p /run/sshd
+
 # These patches only change Python sources in the editable checkouts.
 RUN --mount=type=bind,source=docker/npu_patch/fsdp_turbo/mindspeed.patch,target=/tmp/mindspeed.patch \
     --mount=type=bind,source=docker/npu_patch/fsdp_turbo/megatron-bridge.patch,target=/tmp/megatron-bridge.patch \

@@ -336,6 +336,13 @@ RUN pip install -r /tmp/requirements.txt --no-cache-dir --constraint /tmp/constr
         assert version('xgrammar') == '0.2.9' and version('sgl-deepseek-recipe') == '0.2.1'; \
         assert find_spec('deep_ep_cpp') is not None"
 
+# Generate SSH host keys per container with ssh-keygen -A before starting sshd.
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-server && \
+    rm -rf /var/lib/apt/lists/* && \
+    rm -f /etc/ssh/ssh_host_*_key* && \
+    mkdir -p /run/sshd
+
 # Apply the Python-only patches after installing the editable packages.
 COPY docker/npu_patch/megatron-bridge.patch docker/npu_patch/megatron.patch \
     docker/npu_patch/mindspeed-ops.patch docker/npu_patch/megatron-adaptor.patch \
