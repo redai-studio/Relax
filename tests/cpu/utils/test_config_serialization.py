@@ -92,6 +92,8 @@ def _base_colocate_config(**overrides) -> Namespace:
         opd_teacher_load=None,
         opd_teacher_model_path=None,
         train_backend="megatron",
+        hf_checkpoint="/models/base",
+        ref_load=None,
         load=None,
     )
     defaults.update(overrides)
@@ -125,11 +127,38 @@ def test_can_skip_initial_colocate_weight_sync_fresh_run(monkeypatch: pytest.Mon
         {"genrm_model_path": "/genrm"},
         {"opd_teacher_load": "/teacher"},
         {"train_backend": "fsdp_turbo"},
+        {"hf_checkpoint": None},
+        {"ckpt_step": 10},
+        {"start_rollout_id": 3},
+        {"rollout_external": True},
     ],
 )
 def test_can_skip_initial_colocate_weight_sync_guards(monkeypatch: pytest.MonkeyPatch, overrides: dict) -> None:
     monkeypatch.delenv("RELAX_FORCE_INITIAL_WEIGHT_SYNC", raising=False)
     assert can_skip_initial_colocate_weight_sync(_base_colocate_config(**overrides)) is False
+
+
+def test_colocate_sync_uses_actor_checkpoint(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    monkeypatch.delenv("RELAX_FORCE_INITIAL_WEIGHT_SYNC", raising=False)
+    base = tmp_path / "base"
+    other = tmp_path / "iter_0000001"
+    for path in (base, other):
+        path.mkdir()
+        (path / "config.json").write_text("{}")
+
+    cfg = _base_colocate_config(hf_checkpoint=str(base), load=str(tmp_path / "worker_only"))
+    assert not can_skip_initial_colocate_weight_sync(cfg)
+    cfg.load = str(other)
+    assert not can_skip_initial_colocate_weight_sync(cfg)
+    cfg.load, cfg.ref_load = None, str(other)
+    assert not can_skip_initial_colocate_weight_sync(cfg)
+    cfg.load = str(base)
+    assert can_skip_initial_colocate_weight_sync(cfg)
+
+    cfg.hf_checkpoint = cfg.load = str(other)
+    assert can_skip_initial_colocate_weight_sync(cfg)
+    (other / ".metadata").touch()
+    assert not can_skip_initial_colocate_weight_sync(cfg)
 
 
 def test_can_skip_initial_colocate_weight_sync_env_step_and_ckpt(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:

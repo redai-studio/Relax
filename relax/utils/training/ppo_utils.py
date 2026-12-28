@@ -44,6 +44,8 @@ def _lazy_torch_compile(**compile_kwargs: Any) -> Callable[[Callable[..., Any]],
                 compiled = torch.compile(fn, **compile_kwargs)
             return compiled(*args, **kwargs)
 
+        # FSDP Turbo uses torch.compile's eager entry point on NPU.
+        _wrapper._torchdynamo_orig_callable = fn
         return _wrapper
 
     return _decorator

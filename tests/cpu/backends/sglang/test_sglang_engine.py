@@ -302,6 +302,24 @@ def test_sglang_engine_shutdown_for_recovery_counts_only_running_processes(sglan
         process.close()
 
 
+def test_non_head_gate_failure_prevents_server_launch(monkeypatch, sglang_engine_module):
+    from tests.cpu.backends.sglang.test_router_registration import _make_engine
+
+    module = sglang_engine_module
+    engine = _make_engine(module)
+    engine.rank = engine.node_rank = 1
+    engine.args._colocate_gpu_gate = Mock()
+    engine._skip_router_registration = True
+    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+    monkeypatch.setattr(module, "ServerArgs", SimpleNamespace)
+    monkeypatch.setattr(module.ray, "get", Mock(side_effect=RuntimeError("offload failed")), raising=False)
+    monkeypatch.setattr(module, "launch_server_process", Mock())
+
+    with pytest.raises(RuntimeError, match="offload failed"):
+        engine._init_normal({"host": "worker", "node_rank": 1, "dp_size": 1}, apply_policy_load_plan=False)
+    module.launch_server_process.assert_not_called()
+
+
 @pytest.mark.parametrize("node_rank", [0, 1])
 def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeypatch, sglang_engine_module, node_rank):
     module = sglang_engine_module

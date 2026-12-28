@@ -151,7 +151,7 @@ class Actor(Base):
         if (not self.config.fully_async or self.config.hybrid) and not is_offline_mode(self.config):
             from relax.utils.config_serialization import can_skip_initial_colocate_weight_sync
 
-            if can_skip_initial_colocate_weight_sync(self.config, starting_step=self.step):
+            if can_skip_initial_colocate_weight_sync(self.config, starting_step=getattr(self, "step", None)):
                 self._logger.info(
                     "Skipping redundant initial colocate weight sync at step 0 "
                     "(SGLang already loaded identical HF checkpoint weights)."

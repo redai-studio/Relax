@@ -10,6 +10,8 @@ import os
 from argparse import Namespace
 from typing import Any
 
+from relax.utils.model_source import resolve_actor_hf_source
+
 
 @dataclasses.dataclass(frozen=True)
 class _DeferredEnum:
@@ -87,7 +89,7 @@ def rehydrate_config(config: Namespace) -> Namespace:
     return config
 
 
-def can_skip_initial_colocate_weight_sync(config: Namespace | None, *, starting_step: int = 0) -> bool:
+def can_skip_initial_colocate_weight_sync(config: Namespace | None, *, starting_step: int | None = 0) -> bool:
     """Return True when colocate startup can safely skip the redundant step-0 sync.
 
     In fresh colocate RL runs (step 0, no Megatron checkpoint resume, no LoRA or
@@ -101,7 +103,7 @@ def can_skip_initial_colocate_weight_sync(config: Namespace | None, *, starting_
         return False
     if os.environ.get("RELAX_FORCE_INITIAL_WEIGHT_SYNC", "0") == "1":
         return False
-    if starting_step != 0:
+    if starting_step != 0 or getattr(config, "start_rollout_id", 0):
         return False
     if not getattr(config, "colocate", False):
         return False
@@ -113,7 +115,7 @@ def can_skip_initial_colocate_weight_sync(config: Namespace | None, *, starting_
         return False
     if getattr(config, "check_weight_update_equal", False):
         return False
-    if getattr(config, "sglang_config", None) is not None:
+    if getattr(config, "rollout_external", False) or getattr(config, "sglang_config", None) is not None:
         return False
     if getattr(config, "sglang_hf_checkpoint", None) is not None:
         return False
@@ -133,8 +135,12 @@ def can_skip_initial_colocate_weight_sync(config: Namespace | None, *, starting_
         return False
     if getattr(config, "train_backend", "megatron") != "megatron":
         return False
-    # If --load points to an existing Megatron checkpoint, Actor weights diverge from HF.
-    load_dir = getattr(config, "load", None)
-    if load_dir and os.path.exists(os.path.join(os.fspath(load_dir), "latest_checkpointed_iteration.txt")):
+    hf_checkpoint = getattr(config, "hf_checkpoint", None)
+    if not hf_checkpoint:
         return False
-    return True
+    # A checkpoint visible only to training workers can look like a missing --load here.
+    load = config.load or config.ref_load
+    if load and not os.path.isdir(load):
+        return False
+    actor_source = resolve_actor_hf_source(config)
+    return actor_source is not None and os.path.realpath(actor_source) == os.path.realpath(hf_checkpoint)

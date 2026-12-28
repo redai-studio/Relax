@@ -1209,16 +1209,10 @@ class SGLangEngine(RayActor):
         gpu_gate = getattr(self.args, "_colocate_gpu_gate", None)
         gate_prefix: str | None = None
         if gpu_gate is not None:
-            # When CUDA IPC multimodal transport is active, SGLang's TokenizerManager
-            # allocates a GPU IPC pool before launching the scheduler, so wait on
-            # the gate before spawning the server process. For text-only models
-            # (no CUDA IPC pool), spawn all CPU processes concurrently and gate
-            # strictly inside the scheduler right before GPU allocation.
-            if getattr(server_args, "mm_feature_transport", None) == "cuda_ipc":
-                logger.info(
-                    "Waiting for colocate GPU startup gate before launching SGLang server "
-                    "(mm_feature_transport=cuda_ipc allocates GPU memory in TokenizerManager)..."
-                )
+            # Non-head launch returns before schedulers read the gate file, so cleanup can race them.
+            # CUDA IPC also needs the gate before TokenizerManager allocates its GPU pool.
+            if server_args.node_rank != 0 or getattr(server_args, "mm_feature_transport", None) == "cuda_ipc":
+                logger.info("Waiting for Actor offload before launching SGLang on node %s", server_args.node_rank)
                 ray.get(gpu_gate.wait.remote())
             else:
                 gate_prefix = f"/tmp/relax_colocate_gpu_gate_{os.getpid()}_{self.rank}_{int(time.time() * 1000)}"
