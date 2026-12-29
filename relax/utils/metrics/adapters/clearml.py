@@ -80,7 +80,7 @@ class _ClearMLAdapter(metaclass=SingletonMeta):
 
         import clearml
 
-        resume_task_id = args.clearml_resume_task_id.strip() if args.clearml_resume_task_id else None
+        resume_task_id = (getattr(args, "clearml_resume_task_id", None) or "").strip() or None
         self._task: clearml.Task = clearml.Task.init(
             project_name=self.project_name,
             task_name=self.experiment_name,
