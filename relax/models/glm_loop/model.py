@@ -11,9 +11,16 @@ from megatron.bridge.models.glm5next.glm53flash_bridge import GLM53FlashModel
 from megatron.bridge.models.glm_moe_dsa.glm5_hybrid import GLMHybridStack
 from megatron.core import tensor_parallel
 from megatron.core.tensor_parallel.mappings import all_to_all_hp2sp, all_to_all_sp2hp
-from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention, dsa_layout
+from megatron.core.transformer.experimental_attention_variant.dsa import (
+    DSAIndexerLossAutoScaler,
+    DSAttention,
+    dsa_layout,
+)
+from megatron.core.transformer.experimental_attention_variant.dsa_logging import DSAIndexerLossLoggingHelper
 from megatron.core.transformer.experimental_attention_variant.ops.tilelang_dsa import (
     run_fused_absorbed_sparse_attention,
+    run_fused_qk_topk,
+    run_fused_qk_topk_with_loss,
 )
 from megatron.core.utils import WrappedTensor, make_viewless_tensor
 from torch import Tensor, nn
@@ -37,29 +44,75 @@ class PackedRotaryEmbedding(nn.Module):
 class LoopAttention(DSAttention):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self.query_group = self.pg_collection.tp if Envs.RELAX_GLM54_DSA_QUERY_SPLIT else None
+        split = Envs.RELAX_GLM54_DSA_QUERY_SPLIT and self.config.dsa_indexer_use_sparse_loss
+        self.query_group = self.pg_collection.tp if split else None
+
+    def _select_rows(
+        self, query: Tensor, key: Tensor, packed: Any, x: Tensor, qr: Tensor
+    ) -> tuple[Tensor, Tensor | None]:
+        group = self.query_group
+        count = query.size(0) // group.size()
+        start = group.rank() * count
+        rows = slice(start, start + count)
+        q, k, weights = self.indexer.forward_before_topk(x.detach(), qr.detach(), packed)
+        coeff = self.config.dsa_indexer_loss_coeff
+        block_size = getattr(self, "fused_indexer_block_size", 8192)
+        if not self.training or not torch.is_grad_enabled() or not coeff:
+            indices = run_fused_qk_topk(
+                q[rows],
+                k,
+                weights[rows],
+                self.index_topk,
+                packed.glm_starts[rows],
+                packed.glm_ends[rows],
+                block_size,
+                use_relu=self.config.dsa_indexer_scoring_relu,
+            )
+            return indices, None
+
+        # Preserve the indexer's original dK accumulation blocks and TP teacher reduction.
+        indices, loss = run_fused_qk_topk_with_loss(
+            q,
+            k,
+            weights,
+            self.index_topk,
+            packed.glm_starts,
+            packed.glm_ends,
+            block_size,
+            query=query.detach(),
+            key=key.detach(),
+            softmax_scale=self.softmax_scale,
+            loss_coeff=coeff,
+            pg_collection=self.pg_collection,
+            query_valid_rows=packed.real_token_mask_q,
+            calculate_per_token_loss=self.config.calculate_per_token_loss,
+            use_relu=self.config.dsa_indexer_scoring_relu,
+        )
+        DSAIndexerLossLoggingHelper.save_loss_to_tracker(
+            loss=loss, raw_loss=loss / coeff, layer_number=self.layer_number, num_layers=self.config.num_layers
+        )
+        return indices[:, rows].clone(), loss
 
     def forward(self, query: Tensor, key: Tensor, *, packed_seq_params: Any, **kwargs: Any) -> Tensor:
         packed = packed_seq_params
         group = self.query_group
-        holder = self._get_index_share_topk_holder(packed)
         if packed.prefix_kv is None:
             packed.first_kv = key
-            # The independent indexer needs all query rows for its auxiliary loss.
-            if not self.skip_topk or group is None:
-                output = super().forward(query, key, packed_seq_params=packed, **kwargs)
-                if group is not None:
-                    # A view would keep the full selection alive across both passes.
-                    holder[self.layer_number] = holder[self.layer_number].chunk(group.size(), 1)[group.rank()].clone()
-                return output
+            if group is None:
+                return super().forward(query, key, packed_seq_params=packed, **kwargs)
+        else:
+            key = torch.cat((packed.prefix_kv, key))
 
+        query, _ = dsa_layout.ensure_sbhd(query, "query")
+        key, _ = dsa_layout.ensure_sbhd(key, "key")
+        holder = self._get_index_share_topk_holder(packed)
+        loss = None
+        if packed.prefix_kv is None and not self.skip_topk:
+            holder[self.layer_number], loss = self._select_rows(query, key, packed, kwargs["x"], kwargs["qr"])
         indices = holder[self.source_layer]
         if packed.prefix_kv is not None:
             row_start = group.rank() * indices.size(1) if group is not None else 0
             indices = two_bank_indices(indices, packed.glm_starts, packed.glm_window, row_start)
-            key = torch.cat((packed.prefix_kv, key))
-        query, _ = dsa_layout.ensure_sbhd(query, "query")
-        key, _ = dsa_layout.ensure_sbhd(key, "key")
         if group is None:
             latent = run_fused_absorbed_sparse_attention(
                 query, key, indices, self.softmax_scale, self.config.kv_lora_rank
@@ -81,6 +134,8 @@ class LoopAttention(DSAttention):
             )
             latent = all_to_all_sp2hp(latent.flatten(2).squeeze(0), group).view(rows, 1, heads, -1)
         out = torch.einsum("sbhc,hdc->sbhd", latent, kwargs["up_v_weight"]).flatten(2)
+        if loss is not None:
+            out = DSAIndexerLossAutoScaler.apply(out, loss)
         return out.squeeze(1) if kwargs["x"].ndim == 2 else out
 
 
@@ -172,6 +227,7 @@ class GlmLoopModel(GLM53FlashModel):
         # Indexer KL has its own backward path, independent of the SFT label mask.
         packed.real_token_mask_q = rows < (0 if packed.is_dummy else packed.num_valid_tokens)
         packed.glm_starts = cu[torch.bucketize(rows, cu[1:], right=True).clamp_max(cu.numel() - 2)]
+        packed.glm_ends = rows + 1
         packed.glm_window = self.config.loop_swa_window
         positions = packed_positions(
             input_ids, packed.glm_starts, image_grid_thw, self.config.image_token_id, self.config.spatial_merge_size
