@@ -424,12 +424,20 @@ PY
     exit 0
 fi
 
+cd "${RELAX}"
 if [[ "${1:-}" == --check ]]; then
     env "${ENV_ARGS[@]}" python -B - <<'PY'
+from importlib.machinery import PathFinder
 from importlib.util import find_spec
 
-required = ("megatron.core", "megatron.bridge", "transformer_engine", "mok")
+required = ("megatron.core", "megatron.bridge", "transformer_engine")
 missing = [name for name in required if find_spec(name) is None]
+# Check the training modules without importing MoK's CUDA extension.
+mok = find_spec("mok")
+paths = mok.submodule_search_locations if mok else None
+for name in ("mok.functional", "mok.ops"):
+    if not paths or PathFinder.find_spec(name, paths) is None:
+        missing.append(name)
 if missing:
     raise SystemExit("Missing local training packages: " + ", ".join(missing))
 PY
@@ -437,7 +445,6 @@ PY
     exit 0
 fi
 
-cd "${RELAX}"
 mkdir -p "${SAVE_DIR}/${EXP_NAME}"
 mkdir "$run_dir"
 echo "Run directory: $run_dir"
