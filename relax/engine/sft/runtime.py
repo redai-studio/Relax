@@ -68,24 +68,22 @@ def is_sft_mode(args: Namespace) -> bool:
 
 def sft_token_budget(args: Namespace) -> int:
     """Return the full microbatch budget before context parallel sharding."""
-    return args.max_tokens_per_gpu * max(1, getattr(args, "context_parallel_size", 1) or 1)
+    return args.max_tokens_per_gpu * args.context_parallel_size
 
 
 def sft_skip_context_limit(args: Namespace) -> int | None:
     """Return the explicit context limit only when it tightens built-in Turbo SFT filtering."""
-    limit = getattr(args, "rollout_max_context_len", None)
+    if not is_sft_mode(args) or args.train_backend != "fsdp_turbo":
+        return None
     if (
-        limit is not None
-        and getattr(args, "sft_oversize_strategy", "keep") == "skip"
-        and getattr(args, "train_backend", None) == "fsdp_turbo"
-        and is_sft_mode(args)
-        and getattr(args, "sft_training_mode", "sft") == "sft"
-        and getattr(args, "task_type", "causal_lm") == "causal_lm"
-        and not getattr(args, "custom_dataset_class_path", None)
-        and 0 < limit < sft_token_budget(args)
+        args.sft_oversize_strategy != "skip"
+        or args.sft_training_mode != "sft"
+        or args.task_type != "causal_lm"
+        or args.custom_dataset_class_path
     ):
-        return limit
-    return None
+        return None
+    limit = args.rollout_max_context_len
+    return limit if limit is not None and 0 < limit < sft_token_budget(args) else None
 
 
 def is_embedding_task(args: Namespace) -> bool:

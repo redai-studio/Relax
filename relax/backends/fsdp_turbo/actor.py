@@ -215,9 +215,9 @@ class FSDPTurboTrainRayActor(TrainRayActor):
 
         self._turbo_profiler = TurboTrainProfiler(turbo_config.run.profile)
         self._manual_gc = None
-        interval = getattr(turbo_config.run, "manual_gc_interval", 0)
+        interval = turbo_config.run.manual_gc_interval
         # Explicit Relax GC already controls collection and restoration for the whole rollout.
-        if interval and not getattr(args, "manual_gc", False):
+        if interval and not args.manual_gc:
             from fsdp_turbo.training.manual_gc import ManualGarbageCollection
 
             self._manual_gc = ManualGarbageCollection(interval)
