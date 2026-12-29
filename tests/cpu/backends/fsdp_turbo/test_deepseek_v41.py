@@ -234,7 +234,7 @@ def _resume_cached_engram(rank: int, root: Path) -> None:
         # Mounted copies also have independent mtimes, including when migrating from an S3 checkpoint.
         del args.model_source
         args.load = None
-        checkpoint.validate_engram_checkpoint(args, model)
+        load_local_rows()
         args.load = save
         model.weight.detach().zero_()
         assert checkpoint.load_checkpoint(args, model, None, None, None) == 5
@@ -269,8 +269,9 @@ def test_deepseek_v41_dcp_validates_every_engram_cache_before_cleanup(tmp_path: 
 def test_deepseek_v41_rejects_trainable_host_engram_even_without_a_checkpoint(load: str | None) -> None:
     model = torch.nn.Embedding(2, 2)
     model.weight._engram_host_offload = True
-    with pytest.raises(ValueError, match="freeze-params"):
-        checkpoint.validate_engram_checkpoint(SimpleNamespace(load=load, save=None), model)
+    args = SimpleNamespace(load=load, save=None)
+    with pytest.raises(ValueError, match="freeze-params"), checkpoint.capture_engram_checkpoint(args, model):
+        pytest.fail("A trainable host table must be rejected before loading weights")
 
 
 class _NativeHead(torch.nn.Module):

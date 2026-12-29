@@ -291,30 +291,21 @@ def _snapshot_engram_base(args: Namespace, blocks: dict[tuple[str, int], bytes] 
     return base
 
 
-def _needs_engram_snapshot(args: Namespace, model: torch.nn.Module) -> bool:
-    saving = checkpoint_saving_enabled(args)
-    if saving and (not _HAS_DCP or not Envs.RELAX_FSDPTURBO_CKPT_DCP or Envs.RELAX_FSDPTURBO_CKPT_EXPORT_HF):
-        raise ValueError("DeepSeek V4.1 requires DCP checkpoints with HF export disabled.")
-    return bool(_frozen_host_engram_params(model)) and (saving or args.load is not None)
-
-
 @contextmanager
 def capture_engram_checkpoint(
     args: Namespace, model: torch.nn.Module
 ) -> Iterator[dict[tuple[str, int], bytes] | None]:
     """Capture raw Engram block digests as the HF loader copies the owner-local rows."""
-    if not _needs_engram_snapshot(args, model):
+    saving = checkpoint_saving_enabled(args)
+    if saving and (not _HAS_DCP or not Envs.RELAX_FSDPTURBO_CKPT_DCP or Envs.RELAX_FSDPTURBO_CKPT_EXPORT_HF):
+        raise ValueError("DeepSeek V4.1 requires DCP checkpoints with HF export disabled.")
+    if not _frozen_host_engram_params(model) or not (saving or args.load is not None):
         yield None
         return
     blocks = {}
     with _checkpoint_phase("base load"):
         yield blocks
     args._turbo_engram_base = _snapshot_engram_base(args, blocks)
-
-
-def validate_engram_checkpoint(args: Namespace, model: torch.nn.Module) -> None:
-    if _needs_engram_snapshot(args, model):
-        args._turbo_engram_base = _snapshot_engram_base(args)
 
 
 def _engram_base(args: Namespace, model: torch.nn.Module) -> dict[str, Any] | None:
