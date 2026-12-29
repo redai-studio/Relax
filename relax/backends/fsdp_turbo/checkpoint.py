@@ -255,8 +255,8 @@ def _frozen_host_engram_params(model: torch.nn.Module) -> dict[str, torch.nn.Par
 
 
 def _snapshot_engram_base(args: Namespace) -> dict[str, Any]:
-    """Verify one content snapshot per local copy before any cache cleanup."""
-    from relax.models.deepseekv41.assets import snapshot_frozen_base
+    """Verify one frozen shard layout per local copy before any cache cleanup."""
+    from relax.models.deepseekv41.assets import snapshot_engram_base
 
     group = get_gloo_group()
     world_size = dist.get_world_size(group)
@@ -270,7 +270,7 @@ def _snapshot_engram_base(args: Namespace) -> dict[str, Any]:
     identity = None
     try:
         if reader:
-            identity = snapshot_frozen_base(root, content=True)
+            identity = snapshot_engram_base(root)
     except Exception as exc:
         # Every rank must complete this collective even if a local shard is missing.
         identity = f"{type(exc).__name__}: {exc}"
