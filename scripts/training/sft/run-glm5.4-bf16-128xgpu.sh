@@ -148,6 +148,20 @@ OPTIMIZER_ARGS=(
     --accumulate-allreduce-grads-in-fp32
 )
 
+# Ray workers otherwise inherit their local socket interfaces, even when the
+# submitter selected a common network for all nodes.
+RUNTIME_ENV_JSON=$(python3 - <<'PYENV'
+import json
+import os
+
+runtime = json.loads(os.environ["RUNTIME_ENV_JSON"])
+for name in ("GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME", "NCCL_SOCKET_FAMILY"):
+    if os.environ.get(name):
+        runtime["env_vars"][name] = os.environ[name]
+print(json.dumps(runtime))
+PYENV
+)
+
 ray job submit ${RAY_NO_WAIT:+--no-wait} \
     --address="${RAY_JOBS_ADDRESS}" \
     ${RAY_SUBMISSION_ID:+--submission-id "${RAY_SUBMISSION_ID}"} \
