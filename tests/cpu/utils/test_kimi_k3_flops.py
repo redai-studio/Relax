@@ -286,6 +286,8 @@ def test_k3_metric_pipeline_reports_per_gpu_rates_and_separate_forward_work(monk
         dict(freeze_params_name_list=["linear_fc1"]),
         dict(freeze_params_name_list=K31_SFT_FREEZE),
         dict(train_backend="fsdp_turbo", freeze_params_name_list=[*K31_SFT_FREEZE, "lm_head"]),
+        dict(train_backend="fsdp_turbo", freeze_params_name_list=K31_SFT_FREEZE, freeze_language_model=True),
+        dict(train_backend="fsdp_turbo", freeze_params_name_list=K31_SFT_FREEZE, freeze_vision_projection=True),
         dict(only_train_params_name_list=["linear_fc2"]),
     ],
 )

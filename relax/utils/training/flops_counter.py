@@ -625,6 +625,8 @@ class FlopsCounter:
             if (
                 model_type == "kimi_k31"
                 and kwargs.get("train_backend") == "fsdp_turbo"
+                and not kwargs.get("freeze_language_model")
+                and not kwargs.get("freeze_vision_projection")
                 and set(kwargs.get("freeze_params_name_list") or ())
                 == {"^vision_tower[.]", "[.]self_attn[.]indexer[.]"}
             ):
