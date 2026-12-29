@@ -40,8 +40,9 @@ def test_forward_only_does_not_merge_dynamic_cp_aggregate_outputs(
     monkeypatch, memory_level, recipe, dropout, prefix, wrapper, training
 ):
     """Per-microbatch aggregates must not enter per-sample CP collectives."""
-    model_module = pytest.importorskip("relax.backends.megatron.model")
-    cp_utils = pytest.importorskip("relax.backends.megatron.cp_utils")
+    from relax.backends.megatron import cp_utils
+    from relax.backends.megatron import model as model_module
+
     events = []
     monkeypatch.setattr(
         model_module,
@@ -54,6 +55,8 @@ def test_forward_only_does_not_merge_dynamic_cp_aggregate_outputs(
         allgather_cp=False,
         advantage_estimator="grpo",
         lora_dropout=0.0,
+        use_rollout_sampling_replay=wrapper == "replay",
+        rl_selective_logits=False,
         custom_megatron_before_log_prob_hook_path=None,
         data_pad_size_multiplier=1,
         dynamic_context_parallel=True,
@@ -115,7 +118,6 @@ def test_forward_only_does_not_merge_dynamic_cp_aggregate_outputs(
             "num_tokens": [torch.tensor([2])],
         }
 
-    monkeypatch.setattr(model_module, "get_log_probs_and_entropy", aggregate_callback)
     callback = aggregate_callback
     if wrapper == "replay":
         callback = partial(callback, use_rollout_sampling_replay=True)
@@ -130,6 +132,7 @@ def test_forward_only_does_not_merge_dynamic_cp_aggregate_outputs(
         [1],
         store_prefix=prefix,
         per_sample_output=False,
+        policy_log_probs=True,
     )
 
     assert result[prefix + "sum_neg_log_prob"][0].item() == 5.0
@@ -140,7 +143,8 @@ def test_forward_only_does_not_merge_dynamic_cp_aggregate_outputs(
 
 
 def test_forward_only_restores_recompute_on_error():
-    model = pytest.importorskip("relax.backends.megatron.model")
+    from relax.backends.megatron import model
+
     chunk = torch.nn.Sequential(torch.nn.Module(), torch.nn.Module())
     chunk.config = SimpleNamespace(recompute_granularity="full")
     chunk[0].config = chunk[1].config = SimpleNamespace(recompute_granularity="selective")
@@ -168,6 +172,7 @@ def test_old_logprob_does_not_queue_te_recompute_state(monkeypatch):
     from transformer_engine.pytorch import quantization
 
     from relax.backends.megatron import model
+    from relax.backends.megatron.loss import get_log_probs_and_entropy
 
     monkeypatch.setattr(quantization, "get_default_fp8_recipe", Float8BlockScaling)
     monkeypatch.setattr(te, "_get_cuda_rng_state", lambda **_: torch.get_rng_state())
@@ -178,7 +183,12 @@ def test_old_logprob_does_not_queue_te_recompute_state(monkeypatch):
         fp8="e4m3", fp8_recipe="blockwise", hidden_dropout=0.0, attention_dropout=0.0, recompute_granularity="full"
     )
     args = Namespace(
-        lora_dropout=0.0, custom_megatron_before_log_prob_hook_path=None, seq_length=1, micro_batch_size=1
+        lora_dropout=0.0,
+        custom_megatron_before_log_prob_hook_path=None,
+        seq_length=1,
+        micro_batch_size=1,
+        use_rollout_sampling_replay=False,
+        rl_selective_logits=False,
     )
     x = torch.ones(1, requires_grad=True)
 
@@ -195,7 +205,9 @@ def test_old_logprob_does_not_queue_te_recompute_state(monkeypatch):
     monkeypatch.setattr(model, "get_forward_backward_func", lambda: run_microbatch)
     monkeypatch.setattr(model.mpu, "is_pipeline_last_stage", lambda: False)
     for _ in range(3):
-        model.forward_only(model.get_log_probs_and_entropy, args, [chunk], [_FakeIterator()], [1] * 20)
+        model.forward_only(
+            get_log_probs_and_entropy, args, [chunk], [_FakeIterator()], [1] * 20, policy_log_probs=True
+        )
         assert chunk.config.recompute_granularity == "full"
         loss = forward()
         assert len(te.activation_recompute_forward._is_first_fp8_module) == 1

@@ -102,6 +102,15 @@ def chunk_param(
             mpu.get_tensor_model_parallel_rank()
         ]
 
+    # Stacked expert rows arrive in global EP order, even when the
+    # receiving model uses a different EP size from the actor.
+    shards = getattr(target_param, "stacked_expert_shards", 1)
+    if shards > 1:
+        rows = target_param.size(0)
+        if full_param.size(0) != rows * shards:
+            raise ValueError(f"Expected {rows * shards} global expert rows for {name}, got {full_param.size(0)}")
+        full_param = full_param.narrow(0, mpu.get_expert_model_parallel_rank() * rows, rows)
+
     # 2. If the parameter is not tensor-parallel, return full tensor
     if (
         not getattr(target_param, "tensor_model_parallel", False)

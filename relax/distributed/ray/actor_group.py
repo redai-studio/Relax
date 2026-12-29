@@ -2,7 +2,9 @@
 
 import os
 import re
+import time
 from copy import copy
+from functools import cache
 from typing import Any
 
 import ray
@@ -11,6 +13,7 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from relax.core.node_group_affinity import with_control_plane_affinity
 from relax.distributed.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, Lock
+from relax.hot_tune.megatron.nsys import launch_options
 from relax.utils.agentic_obs.config import train_generation_args
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
@@ -33,6 +36,8 @@ _LAZY_ACTOR_FORWARD_METHODS: tuple[str, ...] = (
     "train_hybrid",
     "train_critic",
     "train_actor",
+    "fill_routing_replay",
+    "fill_indexer_replay",
     "compute_log_prob",
     "compute_ref_log_prob",
     "compute_actor_log_prob",
@@ -40,6 +45,9 @@ _LAZY_ACTOR_FORWARD_METHODS: tuple[str, ...] = (
     "finish_training_after_skipped_sync",
     "finish_training_metrics",
     "record_inference_wait",
+    "sft_topology_snapshot",
+    "save_for_restart",
+    "disconnect_actor",
     "save_model",
     "evaluate_after_training",
     "reset_inference_transport",
@@ -58,14 +66,14 @@ _LAZY_ACTOR_FORWARD_METHODS: tuple[str, ...] = (
     "set_genrm_manager",
     "set_teacher_manager",
     "get_master_addr_and_port",
+    "set_group_rendezvous",
     "termination_probe",
     "close",
     "sampling_fingerprint",
 )
 
-_LAZY_TRAIN_ACTOR_CACHE: dict[str, type] = {}
 
-
+@cache
 def _make_lazy_train_actor_class(backend: str) -> type:
     """Build a lightweight Ray actor shell that imports the training backend
     inside the GPU worker process instead of the CPU Serve orchestrator.
@@ -73,10 +81,6 @@ def _make_lazy_train_actor_class(backend: str) -> type:
     Preserves the backend class name (e.g. ``MegatronTrainRayActor``) so Ray
     process titles, logs, and ``kill_for_ray.sh`` whitelisting remain identical.
     """
-    cached = _LAZY_TRAIN_ACTOR_CACHE.get(backend)
-    if cached is not None:
-        return cached
-
     mod_name, cls_name = _BACKEND_ACTOR_SPECS.get(backend, _BACKEND_ACTOR_SPECS["megatron"])
 
     def _init(self, world_size, rank, master_addr, master_port, lock):
@@ -88,46 +92,21 @@ def _make_lazy_train_actor_class(backend: str) -> type:
     def _invoke(self, method: str, *args: Any, **kwargs: Any) -> Any:
         return getattr(self._impl, method)(*args, **kwargs)
 
-    attrs: dict[str, Any] = {
-        "__module__": __name__,
-        "__init__": _init,
-        "_invoke": _invoke,
-    }
-    for method_name in _LAZY_ACTOR_FORWARD_METHODS:
+    def _make_forwarder(name: str):
+        def _forward(self, *args: Any, **kwargs: Any) -> Any:
+            return _invoke(self, name, *args, **kwargs)
 
-        def _make_forwarder(name: str):
-            def _forward(self, *args: Any, **kwargs: Any) -> Any:
-                return getattr(self._impl, name)(*args, **kwargs)
+        _forward.__name__ = name
+        return _forward
 
-            _forward.__name__ = name
-            return _forward
-
-        attrs[method_name] = _make_forwarder(method_name)
-
-    cls = type(cls_name, (), attrs)
-    _LAZY_TRAIN_ACTOR_CACHE[backend] = cls
-    return cls
+    attrs: dict[str, Any] = {name: _make_forwarder(name) for name in _LAZY_ACTOR_FORWARD_METHODS}
+    attrs.update(__module__=__name__, __init__=_init, _invoke=_invoke)
+    return type(cls_name, (), attrs)
 
 
-def _resolve_train_actor_class(args):
-    """Return the train actor class for the configured ``--train-backend``.
-
-    Defaults to Megatron so existing token-RL runs are unaffected; ``fsdp``
-    selects the FSDP2 actor used by native generative RL (design doc 8.3);
-    ``fsdp_turbo`` selects the FSDPTurbo actor for colocate synchronous GRPO.
-    """
-    backend = args.train_backend
-    if backend == "fsdp":
-        from relax.backends.fsdp.actor import FSDPTrainRayActor
-
-        return FSDPTrainRayActor
-    if backend == "fsdp_turbo":
-        from relax.backends.fsdp_turbo.actor import FSDPTurboTrainRayActor
-
-        return FSDPTurboTrainRayActor
-    from relax.backends.megatron.actor import MegatronTrainRayActor
-
-    return MegatronTrainRayActor
+class TrainGroupCleanupError(RuntimeError):
+    """A replacement group cannot start until all old workers are confirmed
+    dead."""
 
 
 class RayTrainGroup:
@@ -156,15 +135,23 @@ class RayTrainGroup:
         num_gpus_per_actor: float = 1,
         role: str = "actor",
         runtime_env: dict | None = None,
+        *,
+        rendezvous_timeout: float | None = None,
     ) -> None:
         self.args = args
         self._num_gpus = num_gpus
         self.role = role
         self.runtime_env = runtime_env
         # Allocate the GPUs for actors w/o instantiating them
-        self._allocate_gpus_for_actor(pg, num_gpus_per_actor)
+        self._actor_handlers = []
+        self._actor_lock = None
+        try:
+            self._allocate_gpus_for_actor(pg, num_gpus_per_actor, rendezvous_timeout)
+        except Exception:
+            self.terminate()
+            raise
 
-    def _allocate_gpus_for_actor(self, pg, num_gpus_per_actor):
+    def _allocate_gpus_for_actor(self, pg, num_gpus_per_actor, rendezvous_timeout):
         world_size = self._num_gpus
 
         # Use placement group to lock resources for models of same type
@@ -246,33 +233,15 @@ class RayTrainGroup:
         ):
             env_vars["ENABLE_ROUTING_REPLAY"] = "1"
 
-        actor_impl = _make_lazy_train_actor_class(getattr(self.args, "train_backend", "megatron"))
+        actor_impl = _make_lazy_train_actor_class(self.args.train_backend)
 
         TrainRayActor = ray.remote(runtime_env={"env_vars": env_vars})(actor_impl)
         lock = Lock.options(**with_control_plane_affinity(self.args, {"num_cpus": 1, "num_gpus": 0})).remote()
         self._actor_lock = lock
 
-        # Probe (master_addr, master_port) on rank 0's bundle via a lightweight 0-GPU task
-        # so all ranks can be launched in parallel instead of waiting for rank 0 cold-import first.
-        @ray.remote(num_cpus=0, num_gpus=0)
-        def _probe_master_addr_and_port():
-            import random
-
-            from relax.utils.misc import get_current_node_ip, get_free_port
-
-            return get_current_node_ip(), get_free_port(start_port=random.randint(20000, 21000))
-
-        master_addr, master_port = ray.get(
-            _probe_master_addr_and_port.options(
-                scheduling_strategy=PlacementGroupSchedulingStrategy(
-                    placement_group=pg,
-                    placement_group_bundle_index=reordered_bundle_indices[0],
-                ),
-            ).remote()
-        )
-
-        # Create all worker actors concurrently
-        self._actor_handlers = []
+        # Import all ranks in parallel, then share rank zero's rendezvous before init.
+        profiles = launch_options(self.args, world_size, env_vars) if self.role == "actor" else {}
+        started = time.monotonic()
         accelerator_kwargs = get_ray_accelerator_kwargs(num_gpus_per_actor)
         for rank in range(world_size):
             actor = TrainRayActor.options(
@@ -282,8 +251,14 @@ class RayTrainGroup:
                     placement_group_bundle_index=reordered_bundle_indices[rank],
                 ),
                 **accelerator_kwargs,
-            ).remote(world_size, rank, master_addr, master_port, lock)
+                **profiles.get(rank, {}),
+            ).remote(world_size, rank, None, None, lock)
             self._actor_handlers.append(actor)
+
+        master = ray.get(self._actor_handlers[0].get_master_addr_and_port.remote(), timeout=rendezvous_timeout)
+        updates = [actor.set_group_rendezvous.remote(*master) for actor in self._actor_handlers[1:]]
+        remaining = None if rendezvous_timeout is None else max(0.0, rendezvous_timeout - (time.monotonic() - started))
+        ray.get(updates, timeout=remaining)
 
     def async_init(self, args, role, with_ref=False, with_opd_teacher=False):
         """Allocate GPU resourced and initialize model, optimzier, local ckpt,
@@ -306,6 +281,8 @@ class RayTrainGroup:
         role: str,
         with_ref: bool = False,
         with_opd_teacher: bool = False,
+        *,
+        timeout: float | None = None,
     ) -> list[Any]:
         """Initialize every train actor, destroying the group on any failure.
 
@@ -316,6 +293,7 @@ class RayTrainGroup:
         safely, so all actor processes are force-killed and confirmed terminal
         before the initialization error is propagated.
         """
+        deadline = None if timeout is None else time.monotonic() + timeout
         try:
             # Submission itself can fail after one or more actor calls were
             # already queued.  Keep it inside the same cleanup boundary as
@@ -328,19 +306,20 @@ class RayTrainGroup:
             # failure. A rank blocked in native initialization would then
             # prevent cleanup forever, so consume whichever ref finishes first.
             while pending:
-                ready, pending = ray.wait(pending, num_returns=1)
+                remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                ready, pending = ray.wait(pending, num_returns=1, timeout=remaining)
                 if not ready:
-                    raise RuntimeError("Ray returned no completed train-actor initialization task")
+                    raise TimeoutError("Timed out waiting for train actor initialization")
                 ref = ready[0]
                 results[ref] = ray.get(ref)
             return [results[ref] for ref in refs]
         except Exception:
-            self._terminate_failed_init()
+            self.terminate()
             raise
 
-    def _terminate_failed_init(self, timeout: float = 10.0) -> None:
-        """Force-kill a failed train group and confirm its actor tasks
-        ended."""
+    def terminate(self, timeout: float = 10.0) -> None:
+        """Stop the group and confirm worker exit while retaining its
+        placement."""
         probe_refs = []
         control_errors: list[str] = []
 
@@ -391,9 +370,15 @@ class RayTrainGroup:
             if pending:
                 detail = f"{detail}, " if detail else ""
                 detail += f"{len(pending)} task(s) remained pending"
-            raise RuntimeError(f"Failed to confirm train actor cleanup after initialization error: {detail}") from None
+            raise TrainGroupCleanupError(f"Failed to confirm train actor cleanup: {detail}") from None
 
-        self._actor_handlers = []
+        self._actor_handlers.clear()
+        if self._actor_lock is not None:
+            try:
+                ray.kill(self._actor_lock, no_restart=True)
+            except ray.exceptions.RayActorError:
+                pass
+            self._actor_lock = None
 
     def async_train(self, rollout_id: int, *, trace_headers: dict[str, str] | None = None) -> list:
         """Do one rollout training."""

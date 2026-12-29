@@ -446,7 +446,7 @@ def test_forward_recovery_falls_back_before_clearing_a_final_rollout(
     monkeypatch.setattr(controller_module, "_needs_rollout_manager_setup", lambda services: False)
     monkeypatch.setattr(controller_module.ray, "get", lambda result, **kwargs: result)
     state = controller._inference_recovery = SimpleNamespace(
-        request_recovery=SimpleNamespace(remote=Mock(return_value=1)),
+        request_recovery=SimpleNamespace(remote=Mock(return_value=(False, 1))),
         snapshot=SimpleNamespace(
             remote=Mock(
                 return_value=dict(paused=True, unsafe=False, sync=False, failures={"actor_fwd": "error"}, active={})
@@ -614,6 +614,7 @@ def test_rollout_snapshot_and_eval_drain_share_one_recovery_deadline(monkeypatch
             raise EvalJudgeError("scoring failed before the controller resumed")
 
     state = controller._inference_recovery = Mock()
+    state.request_recovery.remote.return_value = (False, 1)
     state.snapshot.remote.side_effect = snapshot
     rollout = Mock()
     rollout.handle.drain_eval_judges.remote = AsyncMock(side_effect=finish_eval)

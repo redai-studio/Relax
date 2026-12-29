@@ -1307,7 +1307,9 @@ def get_data_from_transfer_queue(
             for sample in rollout_data["multimodal_train_inputs"]
         ]
 
-    if task_name == "sft_train" and getattr(args, "sft_dp_balance_strategy", "kk") == "lpt":
+    if getattr(args, "sft_dp_balance_strategy", "kk") == "lpt" and (
+        task_name == "sft_train" or task_name.startswith("sft_train:executor")
+    ):
         # The request is GBS / DP, but the sampler owns the actual local row count.
         rows = batch_meta.size
         if rows <= 0 or any(len(rollout_data[key]) != rows for key in ("tokens", "loss_masks", "total_lengths")):

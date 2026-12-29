@@ -17,22 +17,11 @@ import logging
 from types import SimpleNamespace
 
 import pytest
+import ray
 
-
-_HAS_FULL_PIPELINE = False
-
-try:
-    import ray
-
-    from relax.engine.rewards import RewardExecutor, async_rm, batched_async_rm
-    from relax.engine.rewards import registry as reward_registry
-    from relax.utils.types import Sample
-
-    _HAS_FULL_PIPELINE = True
-except ImportError:
-    pass
-
-pytestmark = pytest.mark.skipif(not _HAS_FULL_PIPELINE, reason="Full pipeline requires Ray + relax imports")
+from relax.engine.rewards import RewardExecutor, async_rm, batched_async_rm
+from relax.engine.rewards import registry as reward_registry
+from relax.utils.types import Sample
 
 
 def _make_args(**overrides) -> SimpleNamespace:

@@ -8,6 +8,7 @@ and gradients.
 """
 
 import os
+import time
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -300,13 +301,10 @@ def test_native_checkpoint_without_ple():
 
 
 def test_two_rank_ple_outputs_gradients_and_checkpoint(tmp_path):
-    pytest.importorskip("megatron.core.transformer.ple_input_halo_cp", exc_type=ImportError)
     if not dist.is_gloo_available():
         pytest.skip("Requires PyTorch Gloo")
     context = mp.spawn(_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2, join=False)
     try:
-        import time
-
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
             if context.join(timeout=1):

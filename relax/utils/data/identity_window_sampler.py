@@ -29,6 +29,7 @@ class _WindowState:
     admission_closed: bool = False
     terminal_batch_by_dp: dict[int, int] = field(default_factory=dict)
     finalized_dps: set[int] = field(default_factory=set)
+    dp_size: int | None = None
 
     @property
     def admitted_count(self) -> int:
@@ -179,7 +180,10 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
             return cached
 
         task_state = self._task_state(partition_id, task_name)
-        target_identity_count = batch_size * self.dp_size
+        # The queue outlives the training group. Count windows use the current
+        # logical DP width, including for cached reads by TP/CP partners.
+        dp_size = kwargs.get("training_dp_size", self.dp_size)
+        target_identity_count = batch_size * dp_size
         rows_by_identity, identity_order, custom_meta = self._ready_identities(
             ready_indexes,
             partition,
@@ -197,6 +201,7 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
                 return [], []
 
             window = self._window(task_state, batch_index, target_identity_count)
+            window.dp_size = dp_size
             selected_identities = identity_order[:batch_size]
             self._admit_identities(task_state, window, selected_identities, rows_by_identity)
             if window.admitted_count >= target_identity_count:
@@ -215,17 +220,18 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
             return [], []
 
         window = self._window(task_state, batch_index, target_identity_count)
+        window.dp_size = dp_size
         selected_identities = identity_order[:target_identity_count]
         selected_rows = [index for identity in selected_identities for index in rows_by_identity[identity]]
         lengths = {index: int(custom_meta[index]["total_lengths"]) for index in selected_rows}
         if packing is None:
-            rank_rows = _BalancedRowPlacement.place(selected_rows, lengths, self.dp_size)
+            rank_rows = _BalancedRowPlacement.place(selected_rows, lengths, dp_size)
         else:
             from relax.utils.data.packed_length_rounds import packed_assignments
 
             rank_rows, updates = packed_assignments(
                 lengths,
-                dp_size=self.dp_size,
+                dp_size=dp_size,
                 identity_count=target_identity_count,
                 **packing,
                 greedy=True,
@@ -268,6 +274,7 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
         resolved_window_id = 0 if window_id is None else window_id
         task_state = self._task_state(partition_id, task_name)
         window = self._window(task_state, resolved_window_id, window_quota)
+        window.dp_size = dp_size
         # A lagging DP may still need a dummy for an earlier uncached round.
         # Only indexes beyond the established terminal are guaranteed to be done.
         if len(window.terminal_batch_by_dp) == dp_size and batch_index > max(window.terminal_batch_by_dp.values()):
@@ -501,7 +508,7 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
         window = task_state.windows[window_id]
         if window.admission_closed and window.admitted_count == 0:
             return True
-        return window.can_close(self.dp_size)
+        return window.can_close(window.dp_size or self.dp_size)
 
     def save_checkpoint(self) -> dict:
         state = super().save_checkpoint()

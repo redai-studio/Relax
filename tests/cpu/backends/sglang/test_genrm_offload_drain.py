@@ -18,6 +18,8 @@ control flow is observable.
 
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import pytest
 
 
@@ -116,6 +118,127 @@ def patched(monkeypatch):
         return fake_requests, fake_clock
 
     return _install
+
+
+def test_genrm_shutdown_requires_session_exit_within_deadline(patched, monkeypatch):
+    _, clock = patched()
+    engine = _make_engine()
+    engine.process = Mock(pid=123, exitcode=None)
+    start = clock.monotonic()
+    process = Mock()
+    process.children.return_value = []
+    process.is_running.side_effect = lambda: clock.monotonic() - start < 35
+    monkeypatch.setattr("psutil.Process", lambda pid: process)
+    confirm = Mock(side_effect=[False, True])
+    monkeypatch.setattr("relax.utils.process_utils.server_session_exited", confirm)
+    with pytest.raises(TimeoutError):
+        engine.shutdown_elastic(timeout=5)
+    assert clock.monotonic() - start == pytest.approx(5)
+    confirm.assert_not_called()
+    with pytest.raises(TimeoutError):
+        engine.shutdown_elastic(timeout=60)
+    confirm.assert_called_once_with(123, timeout=pytest.approx(30, abs=0.2))
+    engine.shutdown_elastic(timeout=5)
+    assert engine._elastic_exit_confirmed and process.kill.called
+
+
+@pytest.mark.parametrize("idle,healthy", [(True, True), (True, False), (False, True)])
+def test_recovery_requires_http_drain_and_healthy_generation(patched, idle, healthy):
+    requests, _ = patched()
+    engine = _make_engine()
+    engine.requires_elastic_retirement = Mock(return_value=False)
+    engine.elastic_server_alive = Mock(return_value=True)
+    engine._make_request = Mock(side_effect=[{"sealed": True}, {"sealed": True, "idle": idle}])
+    engine.pause_generation = Mock()
+    engine.continue_generation = Mock()
+    engine.health_generate = Mock(return_value=healthy)
+    assert engine.recover_elastic(["lost"], timeout=10) == (idle and healthy)
+    assert engine.pause_generation.called and requests.calls == ["flush_cache"]
+    assert engine.continue_generation.called == engine.health_generate.called == idle
+
+
+def test_elastic_drain_bounds_flush_attempts_by_remaining_time(patched):
+    requests, clock = patched(flush_statuses=[400, 400, 400, 400, 200])
+    requests.get = Mock(wraps=requests.get)
+    engine = _make_engine()
+    engine.elastic_server_alive = Mock(return_value=True)
+    engine.pause_generation = Mock(side_effect=lambda **_: clock.sleep(0.5))
+    start = clock.monotonic()
+    with pytest.raises(TimeoutError):
+        engine.drain_elastic(fence=True, timeout=3)
+    assert [call.kwargs["timeout"] for call in requests.get.call_args_list] == [2.5, 1.5, 0.5]
+    assert clock.monotonic() - start == 3
+    assert engine.drain_elastic(fence=False, timeout=2)
+    requests.get.side_effect = lambda *a, **kw: clock.sleep(kw["timeout"]) or _FakeResp(200)
+    with pytest.raises(TimeoutError):
+        engine.drain_elastic(fence=True, timeout=3)
+
+
+def test_retiring_drain_preserves_slow_pause_and_flush_errors_across_polls(patched, monkeypatch):
+    from threading import Event
+
+    requests, clock = patched()
+    engine = _make_engine()
+    engine.elastic_server_alive = lambda: True
+    resume = Event()
+
+    def pause(*, timeout):
+        assert timeout > 4 and resume.wait(5)
+        clock.sleep(4)
+
+    engine.pause_generation = Mock(side_effect=pause)
+    # Two failed attempts, a busy response to reset the streak, then three more.
+    failure = requests.exceptions.ConnectTimeout()
+    requests.get = Mock(side_effect=[failure, failure, _FakeResp(400), failure, failure, failure])
+    with monkeypatch.context() as mp:
+        mp.setattr(m.concurrent.futures, "wait", lambda *a, **kw: Mock(done=set()))
+        try:
+            assert not engine.drain_elastic(fence=True, timeout=30, drain_id="in")
+            requests.get.assert_not_called()
+        finally:
+            resume.set()
+    with pytest.raises(ConnectionError, match="3 consecutive"):
+        engine.drain_elastic(fence=True, timeout=25, drain_id="in")
+    engine.pause_generation.assert_called_once()
+    assert requests.get.call_count == 6
+
+
+@pytest.mark.parametrize("owner,fence", [(None, False), ("retry", False), ("retry", True)])
+def test_drain_handoff_uses_new_budget_and_fence(patched, monkeypatch, owner, fence):
+    patched()
+    engine = _make_engine()
+    engine.elastic_server_alive = lambda: True
+    engine.pause_generation = Mock()
+    engine.flush_cache = Mock(side_effect=[None if fence else TimeoutError("old drain"), None])
+    with monkeypatch.context() as mp:
+        mp.setattr(m.concurrent.futures, "wait", lambda *a, **kw: Mock(done=set()))
+        assert not engine.drain_elastic(fence=False, timeout=4, drain_id="old")
+    if owner is not None:
+        assert not engine.drain_elastic(fence=fence, timeout=60, drain_id=owner)
+    assert engine.drain_elastic(fence=fence, timeout=60, drain_id=owner)
+    assert engine.pause_generation.call_count == int(fence)
+    assert [c.kwargs["timeout_s"] for c in engine.flush_cache.call_args_list] == [4, 60]
+
+
+def test_graceful_shutdown_can_pause_while_previous_drain_is_busy(monkeypatch):
+    from threading import Event
+
+    busy, paused = Event(), Event()
+    engine = _make_engine()
+    engine.elastic_server_alive = lambda: True
+    engine.pause_generation = lambda **kw: paused.set()
+
+    def flush(*args, **kwargs):
+        busy.set()
+        return _FakeResp(200 if paused.is_set() else 400)
+
+    monkeypatch.setattr(m.requests, "get", flush)
+    try:
+        assert not engine.drain_elastic(fence=False, timeout=300, drain_id="old")
+        assert busy.wait(3) and not paused.is_set()
+        assert engine.drain_elastic(fence=True, timeout=5) and paused.is_set()
+    finally:
+        paused.set()
 
 
 def test_release_retries_flush_until_ready_then_releases(patched):

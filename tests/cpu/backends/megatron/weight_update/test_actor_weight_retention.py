@@ -9,7 +9,8 @@ import torch
 
 
 def test_selective_offload_keeps_chunked_optimizer_state_owned_by_megatron(monkeypatch):
-    optimizer_module = pytest.importorskip("megatron.core.optimizer", exc_type=ImportError)
+    import megatron.core.optimizer as optimizer_module
+
     from relax.backends.megatron.weight_update import train_offload
 
     managed, resident, legacy = [torch.nn.Parameter(torch.ones(3)) for _ in range(3)]
@@ -99,7 +100,6 @@ def test_retained_weight_backup_borrows_only_frozen_host_ple(monkeypatch, kind):
     [(None, False), (None, True), ("receiver", False), ("backup", False), ("skipped", False)],
 )
 def test_actor_retains_weights_until_sync_and_backup_finish(monkeypatch, failure, keep_process_groups):
-    pytest.importorskip("megatron.core", exc_type=ImportError)
     from relax.backends.megatron import actor as module
     from relax.backends.megatron.weight_update.common import named_params_and_buffers
     from relax.utils.training.tensor_backuper import _TensorBackuperNormal

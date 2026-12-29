@@ -49,7 +49,6 @@ def test_train_group_policy_agrees_before_offload(tmp_path: Path) -> None:
 
 
 def test_actor_preserves_groups_across_per_step_offload_and_weight_sync(monkeypatch: pytest.MonkeyPatch) -> None:
-    pytest.importorskip("megatron.core")
     from relax.backends.megatron import actor as module
 
     actor = object.__new__(module.MegatronTrainRayActor)
@@ -117,7 +116,6 @@ def test_actor_preserves_groups_across_per_step_offload_and_weight_sync(monkeypa
     ],
 )
 def test_ultraep_train_offload_admission(monkeypatch, role, overrides, error):
-    pytest.importorskip("megatron.core")
     from relax.backends.megatron import model
 
     args = SimpleNamespace(

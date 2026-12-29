@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch.distributed.checkpoint.metadata import MetadataIndex
 
 
 _SPEC = importlib.util.spec_from_file_location(
@@ -51,7 +52,6 @@ def test_merge_selects_expert_up_projection_and_accumulates_fp32() -> None:
 
 
 def test_dense_fc1_dcp_is_canonical_not_tp_interleaved() -> None:
-    pytest.importorskip("megatron.core.transformer.mlp")
     from megatron.core.dist_checkpointing.mapping import ShardedTensor
     from megatron.core.transformer.mlp import apply_swiglu_sharded_factory
 
@@ -88,7 +88,6 @@ def test_common_state_singleton_list_reads_only_requested_record(tmp_path: Path)
         torch.save([{"args": args, "iteration": 0}], handle)
         length = handle.tell() - offset
         handle.write(b"unrelated optimizer payload")
-    from torch.distributed.checkpoint.metadata import MetadataIndex
 
     metadata = SimpleNamespace(
         storage_data={

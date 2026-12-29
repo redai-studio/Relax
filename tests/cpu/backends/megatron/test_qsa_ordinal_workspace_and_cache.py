@@ -12,7 +12,6 @@ import pytest
 
 @pytest.mark.parametrize("blocks", [32767, 32768, 32769, 1 << 18])
 def test_long_document_batches_bound_score_and_overflow_workspace(blocks):
-    pytest.importorskip("triton")
     from relax.models.qwen3_8.ops.qsa_cute.cp_ordinal import _batches
 
     # CP0's last zigzag segment sees the full document. Both buffers live
@@ -31,7 +30,6 @@ def test_long_document_batches_bound_score_and_overflow_workspace(blocks):
 
 
 def test_ordinal_shared_library_respects_build_fingerprint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    pytest.importorskip("triton")
     nvcc = Path(os.environ.get("CUDA_HOME") or "/usr/local/cuda") / "bin/nvcc"
     if not os.access(nvcc, os.X_OK):
         pytest.skip("nvcc is required to build the ordinal ranker")

@@ -7,9 +7,10 @@ import threading
 import time
 import traceback
 from argparse import Namespace
+from collections.abc import Sequence
 from enum import Enum, IntEnum
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import ray
 import transfer_queue as tq
@@ -25,9 +26,16 @@ from relax.agentic.session.service import (
 )
 from relax.algorithms import algorithm_needs_critic
 from relax.backends.fsdp_turbo.checkpoint_publication import checkpoint_saving_enabled
-from relax.components.recovery import InferenceRecoveryState, inference_recovery_enabled
+from relax.components.recovery import (
+    MAINTENANCE_NAMESPACE,
+    ROLE_DRAINED,
+    InferenceRecoveryState,
+    inference_recovery_enabled,
+    supports_inference_recovery,
+)
 from relax.core.node_group_affinity import (
     elastic_rollout_enabled,
+    genrm_elastic_enabled,
     require_control_plane_resource,
     with_control_plane_affinity,
 )
@@ -35,9 +43,10 @@ from relax.core.optional_roles import GENRM_ROLE, register_extra_roles
 from relax.core.registry import ALGOS, ROLES, process_role
 from relax.core.service import Service, create_placement_group
 from relax.distributed.checkpoint_service.coordinator.service import create_dcs_deployment
-from relax.distributed.coordination import PeerStepBarrier, RolloutOffloadBarrier
+from relax.distributed.coordination import ActorStartupGate, PeerStepBarrier, RolloutOffloadBarrier
 from relax.engine.rollout.base_types import DatasetStateMismatchError, EvalJudgeError
 from relax.engine.sft.bootstrap import resolve_sft_algo_key, resolve_sft_num_rollout, validate_sft_resource
+from relax.hot_tune.mode import configure_hot_tune, maintenance_id
 from relax.utils import device as device_utils
 from relax.utils.async_utils import run, shutdown_async_loop
 from relax.utils.data.identity_window_sampler import IdentityWindowSampler
@@ -79,32 +88,8 @@ from relax.utils.training.ppo_utils import validate_ppo_config
 from relax.utils.utils import compute_dp_size, recovery_load_path
 
 
-@ray.remote(num_cpus=0, num_gpus=0)
-class _ColocateStartupGate:
-    """Lightweight async barrier coordinating GPU phases during colocate startup.
-
-    Allows Rollout to run its entire CPU preparation (Serve replica,
-    RolloutManager, router launch, SGLangEngine actor scheduling, port
-    allocation, and SGLang subprocess imports) concurrently with Actor
-    initialization, blocking only immediately before SGLang allocates GPU memory
-    until Actor finishes offloading.
-    """
-
-    def __init__(self) -> None:
-        self._event = asyncio.Event()
-        self._error: str | None = None
-
-    def open(self) -> None:
-        self._event.set()
-
-    def fail(self, error: str) -> None:
-        self._error = error
-        self._event.set()
-
-    async def wait(self) -> None:
-        await self._event.wait()
-        if self._error is not None:
-            raise RuntimeError(f"Colocate GPU startup aborted because actor failed: {self._error}")
+if TYPE_CHECKING:
+    from relax.utils.autoscaler.config import AutoscalerConfig
 
 
 def create_data_source_actor(config: Namespace, data_source_cls: Any) -> Any:
@@ -147,6 +132,15 @@ class ServiceStartupPhase(str, Enum):
 def _uses_s3_model_prefetch(config: Namespace) -> bool:
     source = getattr(config, "model_source", None)
     return source is not None and is_s3_uri(source.uri)
+
+
+def _can_overlap_rollout_startup(config: Namespace) -> bool:
+    """Only offloaded Megatron and native, fixed-size rollout engines support the startup gate."""
+    if config.train_backend != "megatron" or not config.offload_train:
+        return False
+    if config.rollout_external or config.rollout_engine_class_path:
+        return False
+    return not elastic_rollout_enabled(config)
 
 
 def _build_train_start_config(config: Namespace) -> Namespace:
@@ -224,6 +218,7 @@ class GlobalRestartRequired(RuntimeError):
 
 class Controller:
     _driver_owns_shutdown: bool = False
+    _precreated_shared_pg: tuple | None = None
 
     # Fault observation is optional; class defaults also cover controllers
     # built with ``__new__``.
@@ -237,6 +232,7 @@ class Controller:
         self._fault_events = fault_events
         self._fault_recovery = fault_recovery
         self.config = config
+        configure_hot_tune(config)
         if getattr(config, "train_backend", None) == "fsdp_turbo":
             from relax.backends.fsdp_turbo.checkpoint_metadata import remember_initial_load_policy
 
@@ -296,16 +292,12 @@ class Controller:
             self._global_restart_count = 0
         self._tq_owner = None
         self._tq_legacy_init = False
-        if not hasattr(self, "_startup_abort_event"):
-            self._startup_abort_event = threading.Event()
-        self._startup_abort_event.clear()
         self._model_cache_node_bindings: dict[str, tuple[Any, int]] = {}
         self._model_cache_node_ids: set[str] = set()
 
         # SFT: fill in num_rollout / num_rollout_per_epoch before any actor
         # is launched (RL is resolved later in placement_group.py).
         self._sft_line_offsets_cache = resolve_sft_num_rollout(self.config)
-        self._precreated_shared_pg = None
 
         try:
             if state_name := getattr(config, "_genrm_rollout_state_name", None):
@@ -351,34 +343,30 @@ class Controller:
                 if actor_gpus > avail_gpus and not elastic_rollout_enabled(config):
                     can_precreate_shared_pg = False
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ctrl_pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ctrl_pool:
                 tq_fut = ctrl_pool.submit(self._initialize_data_system)
                 dcs_fut = ctrl_pool.submit(create_dcs_deployment, ray_actor_options=dcs_options)
                 metrics_fut = ctrl_pool.submit(self._deploy_metrics_service) if self._metrics_service_enabled else None
-                pg_fut = None
                 if can_precreate_shared_pg:
-                    from relax.distributed.ray.placement_group import ELASTIC_PLACEMENT_TIMEOUT_S
+                    from relax.distributed.ray.placement_group import baseline_placement_timeout
 
-                    pg_fut = ctrl_pool.submit(
-                        create_placement_group,
+                    self._precreated_shared_pg = create_placement_group(
                         num_gpus=config.resource["actor"][1],
                         node_group_affinity=config.enable_affinity,
-                        timeout=ELASTIC_PLACEMENT_TIMEOUT_S if elastic_rollout_enabled(config) else None,
+                        timeout=baseline_placement_timeout(config),
                     )
                 tq_fut.result()
                 self._inference_recovery = self._create_inference_recovery_state()
                 self.dcs, self.config.coordinator_url = dcs_fut.result()
                 if metrics_fut is not None:
                     metrics_fut.result()
-                if pg_fut is not None:
-                    self._precreated_shared_pg = pg_fut.result()
 
             if self.config.use_agentic_rollout and not self.config.debug_train_only:
                 deploy_agentic_chat_api_services(
                     config=self.config,
                     runtime_env=self.runtime_env,
                 )
-            self._autoscaler_config = None
+            self._autoscaler_apps: list[str] = []
             try:
                 self.register_all_serve()
             except Exception as e:
@@ -391,8 +379,13 @@ class Controller:
                 from relax.utils.utils import get_serve_url
 
                 rollout_service_url = get_serve_url("/rollout")
-                self._autoscaler_config = AutoscalerConfig.from_yaml(autoscaler_config_path, rollout_service_url)
-                self._deploy_autoscaler_service()
+                policies = AutoscalerConfig.deployments_from_yaml(autoscaler_config_path, rollout_service_url)
+                for name, policy in policies.items():
+                    if policy.enabled and policy.genrm_model is not None:
+                        models = config._genrm_instances_resolved
+                        if policy.genrm_model not in models:
+                            raise ValueError(f"Autoscaler '{name}' targets unknown GenRM model '{policy.genrm_model}'")
+                    self._deploy_autoscaler_service(name, policy)
 
             # Start health management with service restart callback
             if self._health_check_enabled:
@@ -817,13 +810,8 @@ class Controller:
         serve.run(deployment, name="metrics", route_prefix="/metrics")
         logger.info("MetricsService deployed at /metrics")
 
-    def _deploy_autoscaler_service(self):
-        """Deploy the AutoscalerService as a lightweight Ray Serve deployment.
-
-        The autoscaler service runs on CPU only, monitoring engine metrics and
-        triggering scale-out/scale-in operations through the Rollout service
-        API. It must be deployed after Rollout service is available.
-        """
+    def _deploy_autoscaler_service(self, name: str, policy: "AutoscalerConfig") -> None:
+        """Start a policy after its inference service is available."""
         from relax.utils.autoscaler.autoscaler_service import AutoscalerService
 
         deployment = AutoscalerService.options(
@@ -831,11 +819,12 @@ class Controller:
         ).bind(
             healthy=self._health_manager.status,
             pg=None,
-            autoscaler_config=self._autoscaler_config,
+            autoscaler_config=policy,
             role="autoscaler",
         )
-        handle = serve.run(deployment, name="autoscaler", route_prefix="/autoscaler")
-        logger.info("AutoscalerService deployed at /autoscaler")
+        handle = serve.run(deployment, name=name, route_prefix=f"/{name}")
+        self._autoscaler_apps.append(name)
+        logger.info("AutoscalerService deployed at /%s", name)
 
         try:
             handle.start.remote()
@@ -927,22 +916,15 @@ class Controller:
 
     def _create_service_task(
         self,
-        role,
-        cls,
-        num_gpus,
-        data_source,
-        actor_rollout_pgs,
-        actor_rollout_pg_roles=None,
-        defer_deploy=False,
-    ):
-        """Create a single service.
-
-        Returns (role, service, error).
-        """
-        if actor_rollout_pg_roles is None:
-            actor_rollout_pg_roles = ACTOR_ROLLOUT_PG_ROLES
-        if not hasattr(self, "_startup_abort_event"):
-            self._startup_abort_event = threading.Event()
+        role: str,
+        cls: Any,
+        num_gpus: int,
+        data_source: Any,
+        shared_pgs: dict[str, tuple] | None = None,
+        *,
+        defer_deploy: bool = False,
+    ) -> tuple[str, Service | None, str | None]:
+        """Allocate a service and optionally deploy it in the same task."""
         try:
             service_config = self.config
             if role == "sft" and getattr(self, "_sft_line_offsets_cache", None) is not None:
@@ -952,11 +934,6 @@ class Controller:
                 # Only rollout workers need this live Ray handle.
                 service_config = copy.copy(self.config)
                 service_config._opd_shared_teacher_manager = self._teacher_manager[0]
-            colocate_gate = getattr(self, "_colocate_gpu_gate", None)
-            if colocate_gate is not None and str(role) in ("actor", "rollout"):
-                if service_config is self.config:
-                    service_config = copy.copy(self.config)
-                service_config._colocate_gpu_gate = colocate_gate
             service = Service(
                 cls,
                 role=role,
@@ -964,27 +941,24 @@ class Controller:
                 config=service_config,
                 num_gpus=num_gpus,
                 data_source=data_source,
-                actor_rollout_pgs=actor_rollout_pgs if actor_rollout_pgs and role in actor_rollout_pg_roles else None,
+                actor_rollout_pgs=shared_pgs.get(role) if shared_pgs else None,
                 defer_deploy=True,
                 runtime_env=self.runtime_env,
             )
-            if self._startup_abort_event.is_set():
-                self._cleanup_aborted_service(role, service, deploy=False)
-                return (role, None, "startup phase aborted")
-            if not defer_deploy:
-                service.deploy()
-            if self._startup_abort_event.is_set():
-                self._cleanup_aborted_service(role, service, deploy=not defer_deploy)
-                return (role, None, "startup phase aborted")
-            logger.info(f"Service {role} has been created successfully")
-            return (role, service, None)
         except Exception as e:
             logger.exception(f"Failed to create service {role}: {e}")
-            return (role, locals().get("service"), str(e))
+            return role, None, str(e)
 
-    def _deploy_service_task(self, role, service):
-        if not hasattr(self, "_startup_abort_event"):
-            self._startup_abort_event = threading.Event()
+        if not defer_deploy:
+            return self._deploy_service_task(role, service)
+
+        abort = getattr(self, "_startup_abort_event", None)
+        if abort is not None and abort.is_set():
+            self._cleanup_aborted_service(role, service, deploy=False)
+            return role, None, "startup phase aborted"
+        return role, service, None
+
+    def _deploy_service_task(self, role: str, service: Service) -> tuple[str, Service | None, str | None]:
         try:
             if self._startup_abort_event.is_set():
                 self._cleanup_aborted_service(role, service, deploy=False)
@@ -1004,128 +978,78 @@ class Controller:
         task: Any,
         task_args: list[tuple],
     ) -> dict[Any, Service]:
-        """Run one prepare/deploy phase with the existing startup
-        concurrency."""
+        """Run tasks in order, or consume parallel results as they finish."""
         if not task_args:
             return {}
         if not hasattr(self, "_startup_abort_event"):
             self._startup_abort_event = threading.Event()
         self._startup_abort_event.clear()
-        executor = None
-        try:
-            role_names = [str(args[0]) for args in task_args]
-            can_pipeline_colocate = (
-                not self.config.fully_async
-                and phase == ServiceStartupPhase.DEPLOY
-                and len(task_args) == 2
-                and set(role_names) == {"actor", "rollout"}
-                and getattr(self.config, "colocate", False)
-                and not getattr(self.config, "hybrid", False)
-            )
-            colocate_gate = None
-            if can_pipeline_colocate:
-                colocate_gate = _ColocateStartupGate.options(
-                    **with_control_plane_affinity(self.config, {"num_cpus": 0, "num_gpus": 0})
-                ).remote()
-                self._colocate_gpu_gate = colocate_gate
-                logger.info(
-                    "Using two-phase pipelined colocate deploy (Actor + Rollout CPU startup in parallel, "
-                    "GPU launch gated on Actor offload)"
-                )
-
-                def _gated_task(*args):
-                    role, service, error = task(*args)
-                    if str(role) == "actor" and colocate_gate is not None:
-                        if error is None:
-                            colocate_gate.open.remote()
-                        else:
-                            colocate_gate.fail.remote(str(error))
-                    return role, service, error
-
-                executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(task_args))
-                futures = {executor.submit(_gated_task, *args): args[0] for args in task_args}
-            elif self.config.fully_async:
-                logger.info(f"Using parallel service {phase.value} mode with {len(task_args)} services")
-                executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(task_args))
-                futures = {executor.submit(task, *args): args[0] for args in task_args}
-            else:
-                logger.info(f"Using serial service {phase.value} mode (fully_async=False)")
-                futures = {}
-
-            services: dict[Any, Service] = {}
-            result_futures = concurrent.futures.as_completed(futures) if futures else (None for _ in task_args)
-            for future in result_futures:
-                if future is None:
-                    role, service, error = task(*task_args[len(services)])
-                else:
-                    try:
-                        role, service, error = future.result()
-                    except Exception as exc:
-                        role = futures[future]
-                        service = None
-                        error = str(exc)
+        services = {}
+        if not self.config.fully_async:
+            logger.info(f"Using serial service {phase.value} mode (fully_async=False)")
+            for args in task_args:
+                role, service, error = task(*args)
                 if error is not None:
-                    self._startup_abort_event.set()
-                    failed_services = {role: service} if service is not None else {}
-                    for pending_future, pending_role in futures.items():
-                        if pending_future is future:
-                            continue
-                        if pending_future.done():
-                            try:
-                                done_role, done_service, done_error = pending_future.result()
-                            except Exception:
-                                continue
-                            if done_service is not None:
-                                if done_error is None:
-                                    services[done_role] = done_service
-                                else:
-                                    failed_services[done_role] = done_service
-                        else:
-                            pending_future.cancel()
-                            if phase == ServiceStartupPhase.DEPLOY:
-                                try:
-                                    serve.delete(pending_role)
-                                except Exception as exc:
-                                    logger.warning(
-                                        f"[{pending_role}] Failed to cancel deployment during phase abort: {exc}"
-                                    )
-                    self._abort_service_phase(phase, services, failed_services)
-                    raise RuntimeError(f"Failed to {phase.value} service {role}: {error}")
+                    self._abort_service_phase(phase, services, (role, service, error))
                 services[role] = service
-            self._startup_abort_event.clear()
+            return services
+
+        logger.info(f"Using parallel service {phase.value} mode with {len(task_args)} services")
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(task_args))
+        try:
+            pending = {executor.submit(task, *args): args[0] for args in task_args}
+            for future in concurrent.futures.as_completed(pending):
+                role = pending.pop(future)
+                try:
+                    role, service, error = future.result()
+                except Exception as exc:
+                    service, error = None, str(exc)
+                if error is not None:
+                    self._abort_service_phase(phase, services, (role, service, error), pending)
+                services[role] = service
             return services
         finally:
-            gate = getattr(self, "_colocate_gpu_gate", None)
-            if gate is not None:
-                self._colocate_gpu_gate = None
-                try:
-                    gate.fail.remote("startup phase ended")
-                    ray.kill(gate)
-                except Exception:
-                    pass
-            if executor is not None:
-                # A sibling may still be blocked in serve.run(). Let the driver
-                # handle the failure and tear down Serve instead of joining it.
-                executor.shutdown(wait=False, cancel_futures=True)
+            # A sibling may still be blocked in serve.run() during teardown.
+            executor.shutdown(wait=False, cancel_futures=True)
 
     def _abort_service_phase(
         self,
         phase: ServiceStartupPhase,
-        services: dict[Any, Service],
-        failed_services: dict[Any, Service] | None = None,
-    ) -> None:
-        """Roll back partially-successful services when a phase peer failed.
+        services: dict[str, Service],
+        failure: tuple[str, Service | None, str | None],
+        pending: dict[concurrent.futures.Future, str] | None = None,
+    ) -> NoReturn:
+        """Cancel outstanding work and roll back every completed service."""
+        self._startup_abort_event.set()
+        role, service, error = failure
+        failed_services = {role: service} if service is not None else {}
+        for future, sibling in (pending or {}).items():
+            if not future.done():
+                future.cancel()
+                if phase == ServiceStartupPhase.DEPLOY:
+                    try:
+                        serve.delete(sibling)
+                    except Exception as exc:
+                        logger.warning(f"[{sibling}] Failed to cancel deployment during phase abort: {exc}")
+                continue
+            try:
+                name, peer, peer_error = future.result()
+            except Exception:
+                continue
+            if peer is None:
+                continue
+            if peer_error is None:
+                services[name] = peer
+            else:
+                failed_services[name] = peer
 
-        DEPLOY successes are alive Ray Serve deployments; hand them to
-        ``self.serve_dict`` so ``Controller.shutdown()`` can dispose SGLang
-        engines and detach handles. ALLOCATE_RESOURCES successes only hold
-        placement groups and have no ``handle`` yet — putting them in
-        ``serve_dict`` would make shutdown ``AttributeError`` on ``handle``, so
-        release their PGs directly here.
-        """
-        failed_services = failed_services or {}
-        if not services and not failed_services:
-            return
+        self._rollback_services(phase, services, failed_services)
+        raise RuntimeError(f"Failed to {phase.value} service {role}: {error}")
+
+    def _rollback_services(
+        self, phase: ServiceStartupPhase, services: dict[str, Service], failed_services: dict[str, Service]
+    ) -> None:
+        # Only deployed services have handles that shutdown() can dispose.
         if phase == ServiceStartupPhase.DEPLOY:
             self.serve_dict.update(services)
             for role, service in failed_services.items():
@@ -1174,32 +1098,61 @@ class Controller:
         except Exception as e:
             logger.warning(f"[{role}] Failed to release placement group during phase abort: {e}")
 
-    def _start_services(self, service_args: list[tuple]) -> list[Any]:
-        """Start services, staging deployment only when S3 prefetch needs
-        placement groups."""
-        if not _uses_s3_model_prefetch(self.config):
-            services = self._run_service_phase(
-                ServiceStartupPhase.DEPLOY,
-                self._create_service_task,
-                service_args,
-            )
-            self.serve_dict.update(services)
-            return []
+    def _deploy_colocated(self, actor: Service, rollout: Service) -> dict[str, Service]:
+        """Let rollout prepare on CPU, but publish the actor result before engine init."""
+        gate = ActorStartupGate.remote()
+        rollout.config = copy.copy(rollout.config)
+        rollout.config._actor_ready = gate.wait.remote()
 
-        prepared_services = self._run_service_phase(
-            ServiceStartupPhase.ALLOCATE_RESOURCES,
-            partial(self._create_service_task, defer_deploy=True),
-            service_args,
-        )
-        service_pgs = {role: service.pgs for role, service in prepared_services.items()}
-        model_prefetch_refs = self._start_model_prefetch(service_pgs)
-        services = self._run_service_phase(
-            ServiceStartupPhase.DEPLOY,
-            self._deploy_service_task,
-            list(prepared_services.items()),
-        )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            actor_error = "Actor deployment interrupted"
+            try:
+                rollout_future = executor.submit(self._deploy_service_task, rollout.role, rollout)
+                # Observe actor first even if rollout preparation fails early.
+                actor_result = self._deploy_service_task(actor.role, actor)
+                _, _, actor_error = actor_result
+            finally:
+                # Release rollout before the executor joins its thread, even on interruption.
+                if actor_error is not None:
+                    self._startup_abort_event.set()
+                gate.finish.remote(actor_error)
+
+        if actor_error is not None:
+            self._abort_service_phase(ServiceStartupPhase.DEPLOY, {}, actor_result, {rollout_future: rollout.role})
+        rollout_result = rollout_future.result()
+        if rollout_result[2] is not None:
+            self._abort_service_phase(ServiceStartupPhase.DEPLOY, {actor.role: actor}, rollout_result)
+        return {actor.role: actor, rollout.role: rollout}
+
+    def _start_services(
+        self, roles: list[tuple], shared_pg: tuple | None = None, shared_roles: Sequence[str] = ()
+    ) -> list[Any]:
+        """Prepare placement groups up front only for S3 prefetch or colocated startup."""
+        create = self._create_service_task
+        if shared_pg is not None:
+            create = partial(create, shared_pgs=dict.fromkeys(shared_roles, shared_pg))
+
+        prefetch_refs = []
+        prepare = partial(create, defer_deploy=True)
+        if _uses_s3_model_prefetch(self.config):
+            prepared = self._run_service_phase(ServiceStartupPhase.ALLOCATE_RESOURCES, prepare, roles)
+            prefetch_refs = self._start_model_prefetch({role: service.pgs for role, service in prepared.items()})
+            services = self._run_service_phase(
+                ServiceStartupPhase.DEPLOY, self._deploy_service_task, list(prepared.items())
+            )
+        elif (
+            shared_pg is not None
+            and not self.config.fully_async
+            and [role for role, *_ in roles] == ["actor", "rollout"]
+            and _can_overlap_rollout_startup(self.config)
+        ):
+            prepared = self._run_service_phase(ServiceStartupPhase.ALLOCATE_RESOURCES, prepare, roles)
+            services = self._deploy_colocated(prepared["actor"], prepared["rollout"])
+        else:
+            services = self._run_service_phase(ServiceStartupPhase.DEPLOY, create, roles)
+
         self.serve_dict.update(services)
-        return model_prefetch_refs
+        return prefetch_refs
 
     @staticmethod
     def _policy_model_completeness(
@@ -1437,37 +1390,21 @@ class Controller:
 
         if teacher_pg is not None:
             shared_pg = teacher_pg
+        elif self._precreated_shared_pg is not None:
+            shared_pg = self._precreated_shared_pg
+            self._precreated_shared_pg = None
         elif actor_rollout_colocate and not self.config.hybrid:
-            if self._precreated_shared_pg is not None:
-                shared_pg = self._precreated_shared_pg
-                self._precreated_shared_pg = None
-            else:
-                from relax.distributed.ray.placement_group import ELASTIC_PLACEMENT_TIMEOUT_S
+            from relax.distributed.ray.placement_group import baseline_placement_timeout
 
-                shared_pg = create_placement_group(
-                    num_gpus=self.config.resource[ROLES.actor][1],
-                    node_group_affinity=self.config.enable_affinity,
-                    timeout=ELASTIC_PLACEMENT_TIMEOUT_S if elastic_rollout_enabled(self.config) else None,
-                )
+            shared_pg = create_placement_group(
+                num_gpus=self.config.resource[ROLES.actor][1],
+                node_group_affinity=self.config.enable_affinity,
+                timeout=baseline_placement_timeout(self.config),
+            )
         else:
             shared_pg = None
 
-        service_args = [
-            (
-                role,
-                cls,
-                num_gpus,
-                data_source,
-                shared_pg,
-                actor_rollout_pg_roles,
-            )
-            for role, cls, num_gpus, data_source in roles_to_create
-        ]
-        # S3 prefetch needs the final placement groups before Ray Serve starts
-        # the consumers. Other model sources preserve constructor-immediate
-        # deployment inside Service.
-        model_prefetch_refs = self._start_services(service_args)
-
+        model_prefetch_refs = self._start_services(roles_to_create, shared_pg, actor_rollout_pg_roles)
         if model_prefetch_refs:
             ray.get(model_prefetch_refs)
             logger.info(f"S3 model prefetch completed on {len(model_prefetch_refs)} consumer nodes")
@@ -1514,16 +1451,26 @@ class Controller:
         """Create this Controller generation's component admission state."""
         config = self.config
         state = None
-        if inference_recovery_enabled(config) and not uses_mooncake(config.tq_config):
-            max_attempts = Envs.RELAX_INFERENCE_RECOVERY_MAX_ATTEMPTS
+        tuning = getattr(config, "_hot_tune", None)
+        maintenance = tuning and tuning.maintenance_id
+        if (
+            inference_recovery_enabled(config) or (maintenance and supports_inference_recovery(config))
+        ) and not uses_mooncake(config.tq_config):
+            max_attempts = 0 if maintenance else Envs.RELAX_INFERENCE_RECOVERY_MAX_ATTEMPTS
             if max_attempts < 0:
                 raise ValueError("RELAX_INFERENCE_RECOVERY_MAX_ATTEMPTS must be a non-negative integer")
-            state = InferenceRecoveryState.options(**with_control_plane_affinity(config)).remote(
+            options = with_control_plane_affinity(config)
+            if maintenance:
+                options.update(name=maintenance, namespace=MAINTENANCE_NAMESPACE)
+            state = InferenceRecoveryState.options(**options).remote(
                 config.fully_async
                 and not getattr(config, "hybrid", False)
                 and not getattr(config, "true_on_policy_mode", False),
                 max_attempts=max_attempts,
+                hot_tune_mode=tuning.mode if tuning else None,
             )
+        elif maintenance:
+            raise ValueError("Role maintenance requires an eligible SimpleStorage GRPO job")
         config.inference_recovery_state = state
         config.inference_recovery = state is not None
         return state
@@ -1537,7 +1484,8 @@ class Controller:
     def _recover_inference(self, role: str, state: Any) -> Any:
         """Run on the tracked recovery worker, including the entire rebuild."""
         self._check_inference_recovery(state)
-        attempt = ray.get(state.request_recovery.remote(str(role)))
+        planned, attempt = ray.get(state.request_recovery.remote(str(role)))
+        expected_failures = set() if planned else {str(role)}
         started = time.monotonic()
         deadline = started + self._inference_recovery_timeout
         actor = self.serve_dict["actor"]
@@ -1547,12 +1495,12 @@ class Controller:
             if remaining <= 0:
                 raise TimeoutError("Old operations did not finish; require global restart")
             status = ray.get(state.snapshot.remote(), timeout=remaining)
-            if status["unsafe"] or status["sync"] or set(status["failures"]) != {str(role)}:
+            if status["unsafe"] or status["sync"] or set(status["failures"]) != expected_failures:
                 raise RuntimeError("Training or inference state changed during recovery")
             if not status["active"]:
                 break
             # Release a healthy Fwd already waiting for the original Actor's weights.
-            if "actor" not in status["active"] and status["fwd_ready"] and str(role) == "rollout":
+            if "actor" not in status["active"] and status["fwd_ready"] and str(role) != "actor_fwd":
                 if not ray.get(state.begin_sync.remote(maintenance=True), timeout=remaining):
                     raise RuntimeError("Cannot release the healthy forward receiver")
                 remaining = max(0, deadline - time.monotonic())
@@ -1560,7 +1508,9 @@ class Controller:
                 remaining = max(0, deadline - time.monotonic())
                 run(
                     asyncio.wait_for(
-                        actor.handle.update_weights_fully_async.remote(actor_fwd_only=True, sync_step=sync_step),
+                        actor.handle.update_weights_fully_async.remote(
+                            actor_fwd_only=True, sync_step=sync_step, maintenance=True
+                        ),
                         remaining,
                     )
                 )
@@ -1573,9 +1523,22 @@ class Controller:
             # A new router may be reachable before the replacement receives weights.
             ray.get(judge_state.begin_update.remote(), timeout=max(0, deadline - time.monotonic()))
         # Cancellation of the waiter must not detach an untracked rebuild thread.
-        self.serve_dict[role].rebuild_for_recovery(lambda: self._check_inference_recovery(state))
+        if planned:
+            from relax.hot_tune.maintenance import maintain_role
+
+            maintain_role(
+                self.config,
+                self.serve_dict,
+                str(role),
+                state,
+                step,
+                _is_colocate(self.config),
+                lambda: self._check_inference_recovery(state),
+            )
+        else:
+            self.serve_dict[role].rebuild_for_recovery(lambda: self._check_inference_recovery(state))
         self._check_inference_recovery(state)
-        generation = run(self._synchronize_inference_recovery(role, state, step))
+        generation = run(self._synchronize_inference_recovery(role, state, step, planned=planned))
         response = run(self._activate_inference_recovery(role, state))
         logger.info(
             f"Local recovery completed role={role} attempt={attempt} generation={generation} "
@@ -1589,7 +1552,7 @@ class Controller:
         if str(role) == "actor_fwd" and await rollout.get_step() >= self.config.num_rollout - 1:
             raise RuntimeError("Rollout reached its final generation; require global restart")
         step = await self.serve_dict["actor"].get_step()
-        if str(role) == "rollout" and self.config.fully_async:
+        if str(role) != "actor_fwd" and self.config.fully_async:
             # After the Actor clears its last partition, a fresh Rollout sees it as missing
             # and attempts a final backfill with no pending samples.
             if step >= self.config.num_rollout:
@@ -1634,33 +1597,39 @@ class Controller:
         await self.serve_dict["rollout"].handle.discard_recovery_window.remote()
         return step
 
-    async def _synchronize_inference_recovery(self, role: str, state: Any, step: int) -> int:
+    async def _synchronize_inference_recovery(self, role: str, state: Any, step: int, *, planned: bool = False) -> int:
         self._check_inference_recovery(state)
         actor = self.serve_dict["actor"]
         rollout = self.serve_dict["rollout"]
-        failed = self.serve_dict[role]
         for component_role in ("rollout", "actor_fwd", "advantages"):
             if component_role in self.serve_dict:
                 await self.serve_dict[component_role].set_step(step)
-        if str(role) == "rollout":
+        if str(role) in ("rollout", "actor"):
             manager = await rollout.get_rollout_manager()
             await actor.handle.rebind_rollout_manager.remote(manager)
-            await rollout.handle.resume_data_source.remote()
+            if str(role) == "rollout":
+                await rollout.handle.resume_data_source.remote()
             if not getattr(self.config, "fully_async", False) and not getattr(self.config, "hybrid", False):
                 await actor.set_barriers(rollout=RolloutOffloadBarrier(manager, logger=logger))
         if not ray.get(state.begin_sync.remote(maintenance=True)):
             raise RuntimeError("Cannot reserve replacement weight synchronization")
         if self.config.fully_async or getattr(self.config, "hybrid", False):
-            sync_options = dict(rollout_only=str(role) == "rollout", actor_fwd_only=str(role) == "actor_fwd")
-            if str(role) == "rollout":
+            # A pause can interrupt the Actor's publication after it committed
+            # a step. Refresh both live receivers when replacing a consumer.
+            send_to_fwd = str(role) != "rollout" and "actor_fwd" in self.serve_dict
+            sync_options = dict(rollout_only=not send_to_fwd, actor_fwd_only=str(role) == "actor_fwd" and not planned)
+            if str(role) in ("rollout", "actor"):
                 engines, *_ = await manager.get_rollout_engines_and_lock.remote()
                 if not engines or any(engine is None for engine in engines):
                     raise RuntimeError("Replacement Rollout engines are incomplete; require global restart")
                 sync_options["expected_rollout_actor_ids"] = [engine._actor_id.hex() for engine in engines]
-            await actor.handle.reset_inference_transport.remote(str(role))
+            if str(role) in ("rollout", "actor_fwd"):
+                await actor.handle.reset_inference_transport.remote(str(role))
+            if planned and send_to_fwd:
+                sync_options["maintenance"] = True
             sends = [actor.handle.update_weights_fully_async.remote(**sync_options, sync_step=step)]
-            if str(role) == "actor_fwd":
-                sends.append(failed.handle.recv_weight_fully_async.remote(sync_step=step))
+            if send_to_fwd:
+                sends.append(self.serve_dict["actor_fwd"].handle.recv_weight_fully_async.remote(sync_step=step))
             await asyncio.gather(*sends)
         else:
             # Service lifecycle belongs here, not to the training rank or tensor updater.
@@ -1707,42 +1676,45 @@ class Controller:
         state = self._inference_recovery
         while True:
             try:
-                await response
-                return
+                if await response != ROLE_DRAINED:
+                    return
             except DatasetStateMismatchError:
                 raise
             except EvalJudgeError as exc:
                 self._record_terminal_eval_error(state, exc)
                 raise
             except Exception:
-                async with lock:
-                    with self._restart_lock:
-                        self._check_inference_recovery(state)
-                        if self._local_recovery_thread is not None and self._local_recovery_thread.is_alive():
-                            raise GlobalRestartRequired(role, state)
-                        result = concurrent.futures.Future()
-                        worker = threading.Thread(
-                            target=self._run_inference_recovery, args=(role, state, result), daemon=True
-                        )
-                        self._local_recovery_role, self._local_recovery_thread = role, worker
-                        worker.start()
-                    try:
-                        replacement = await asyncio.shield(asyncio.wrap_future(result))
-                    except EvalJudgeError:
-                        raise
-                    except Exception as exc:
-                        raise GlobalRestartRequired(role, state) from exc
-                    finally:
-                        if result.done():
-                            worker.join()
-                            with self._restart_lock:
-                                if self._local_recovery_thread is worker:
-                                    self._local_recovery_role, self._local_recovery_thread = None, None
-                    with self._restart_lock:
-                        self._check_inference_recovery(state)
-                        with self._pending_task_refs_lock:
-                            self._pending_task_refs = [ref for ref in self._pending_task_refs if ref is not response]
-                        response = replacement
+                # A failed training/advantages response is never a planned stop.
+                if getattr(self.config, "_hot_tune", None) or str(role) not in ("rollout", "actor_fwd"):
+                    raise
+            async with lock:
+                with self._restart_lock:
+                    self._check_inference_recovery(state)
+                    if self._local_recovery_thread is not None and self._local_recovery_thread.is_alive():
+                        raise GlobalRestartRequired(role, state)
+                    result = concurrent.futures.Future()
+                    worker = threading.Thread(
+                        target=self._run_inference_recovery, args=(role, state, result), daemon=True
+                    )
+                    self._local_recovery_role, self._local_recovery_thread = role, worker
+                    worker.start()
+                try:
+                    replacement = await asyncio.shield(asyncio.wrap_future(result))
+                except EvalJudgeError:
+                    raise
+                except Exception as exc:
+                    raise GlobalRestartRequired(role, state) from exc
+                finally:
+                    if result.done():
+                        worker.join()
+                        with self._restart_lock:
+                            if self._local_recovery_thread is worker:
+                                self._local_recovery_role, self._local_recovery_thread = None, None
+                with self._restart_lock:
+                    self._check_inference_recovery(state)
+                    with self._pending_task_refs_lock:
+                        self._pending_task_refs = [ref for ref in self._pending_task_refs if ref is not response]
+                    response = replacement
 
     def training_loop(self):
         # Start all services in parallel without blocking on their completion
@@ -1849,11 +1821,24 @@ class Controller:
             recovery_lock = asyncio.Lock()
             recovery_state = self._inference_recovery
             service_names = []
+            maintenance = recovery_state is not None and maintenance_id(self.config)
+            if maintenance:
+                from relax.hot_tune.maintenance import maintenance_roles
+
+                roles = maintenance_roles(self.config, self.serve_dict, _is_colocate(self.config))
+                await recovery_state.enable_maintenance.remote(roles, self.config._hot_tune.rollout, self.config)
+            if not resume_existing and getattr(self.config, "_hot_tune", None):
+                from relax.hot_tune.api import deploy_hot_tune
+
+                await asyncio.to_thread(deploy_hot_tune, self.config, roles if maintenance else [], recovery_state)
+                self._hot_tune_deployed = True
             for role, service in self.serve_dict.items():
                 task_ref = service._task_ref if resume_existing else service.run()
                 if task_ref is not None:
                     task_refs.append(task_ref)
-                    if recovery_state is not None and str(role) in {"rollout", "actor_fwd"}:
+                    if recovery_state is not None and (
+                        str(role) in {"rollout", "actor_fwd"} or (maintenance and str(role) in {"actor", "advantages"})
+                    ):
                         supervised.append(self._supervise_inference(role, task_ref, recovery_lock))
                     else:
                         supervised.append(task_ref)
@@ -1922,7 +1907,7 @@ class Controller:
                 logger.info("All services running successfully")
                 return  # Normal completion, exit
             except Exception as e:
-                if isinstance(e, GlobalRestartRequired):
+                if isinstance(e, GlobalRestartRequired) and not getattr(self.config, "_hot_tune", None):
                     self.restart_serve(e.role, expected_state=e.state)
                 startup.fail(self._restarting, self._fault_recovery)
                 if self._restarting:
@@ -1999,7 +1984,39 @@ class Controller:
                 logger.warning(f"Failed to tear down data system during controller shutdown: {e}")
         logger.info("Controller shutdown complete.")
 
+    def _dispose_elastic_genrm(self, *, force: bool = False) -> Exception | None:
+        service = self.serve_dict.get(GENRM_ROLE)
+        if service is None or not genrm_elastic_enabled(self.config):
+            return None
+
+        async def dispose() -> None:
+            await asyncio.wait_for(service.handle.dispose_genrm.remote(force=force), timeout=70)
+
+        try:
+            run(dispose())
+        except Exception as error:
+            logger.warning("GenRM disposal did not complete; resource cleanup is unverified", exc_info=True)
+            return error
+        return None
+
+    def _delete_autoscaler_apps(self) -> None:
+        for name in self._autoscaler_apps:
+            try:
+                serve.delete(name)
+            except Exception as e:
+                logger.warning("Failed to delete autoscaler deployment '%s': %s", name, e)
+        self._autoscaler_apps = []
+
+    def _delete_hot_tune(self) -> None:
+        if getattr(self, "_hot_tune_deployed", False):
+            try:
+                serve.delete("hot_tune")
+                self._hot_tune_deployed = False
+            except Exception:
+                logger.exception("Failed to delete hot_tune deployment")
+
     def _shutdown_services(self) -> None:
+        self._delete_hot_tune()
         if hasattr(self, "_health_manager"):
             self.stop_health_check()
 
@@ -2021,6 +2038,11 @@ class Controller:
                 logger.warning(f"Image SFT producer shutdown failed: {exc}")
 
         self._dispose_rollout_manager()
+        if getattr(self, "_autoscaler_apps", ()):
+            self._delete_autoscaler_apps()
+        genrm_dispose_error = None
+        if getattr(getattr(self, "config", None), "_relax_elastic_genrm_enabled", False):
+            genrm_dispose_error = self._dispose_elastic_genrm()
 
         shutdown_managed_opd_teacher(self._teacher_manager)
 
@@ -2041,6 +2063,9 @@ class Controller:
             self._cleanup_s3_model_weights_after_init(force=True)
         except Exception as e:
             logger.warning(f"Failed to clean S3 model SHM cache during shutdown: {e}")
+
+        if genrm_dispose_error is not None:
+            raise genrm_dispose_error
 
     def add_serve(self, role: str) -> None:
         """Placeholder for future dynamic service addition."""
@@ -2304,6 +2329,11 @@ class Controller:
 
         # The rollout actor owns router subprocesses; dispose before deleting its handle.
         self._dispose_rollout_manager()
+        if self._autoscaler_apps:
+            self._delete_autoscaler_apps()
+        # Training has already been cancelled. A stale scoring lease must not
+        # keep an elastic replica alive during a full restart.
+        genrm_dispose_error = self._dispose_elastic_genrm(force=True)
 
         # --- 1.3 Tear down all service deployments ---
         for svc_role, service in self.serve_dict.items():
@@ -2348,13 +2378,7 @@ class Controller:
             self.config.sglang_router_port = None
             logger.info(f"[Global Restart] Terminated {driver_stopped_routers} driver-owned Router(s), endpoint reset")
 
-        # --- 1.5 Tear down autoscaler deployment ---
-        if self._autoscaler_config is not None:
-            try:
-                serve.delete("autoscaler")
-                logger.info("[Global Restart] Deleted autoscaler deployment")
-            except Exception as e:
-                logger.warning(f"[Global Restart] Failed to delete autoscaler deployment: {e}")
+        self._delete_hot_tune()
 
         # --- 1.6 Tear down DCS coordinator ---
         try:
@@ -2401,6 +2425,11 @@ class Controller:
             logger.info("[Global Restart] Ray shutdown completed")
         except Exception as e:
             logger.warning(f"[Global Restart] Failed to shutdown Ray: {e}")
+
+        if genrm_dispose_error is not None:
+            raise RuntimeError(
+                "Cannot rebuild services without confirming elastic GenRM cleanup"
+            ) from genrm_dispose_error
 
         # Wait for all processes to fully terminate
         time.sleep(5)

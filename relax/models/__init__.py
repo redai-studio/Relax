@@ -119,6 +119,18 @@ def _register_mimo_v2() -> None:
         get_logger(__name__).warning("Failed to import relax.models.mimo_v2: %s", _e)
 
 
+def _register_hy_v4_flash() -> None:
+    try:
+        from relax.models.hy_v4_flash.configuration import register_hy4
+
+        register_hy4()
+        import_module("relax.models.hy_v4_flash.bridge")
+    except ImportError as _e:
+        from relax.utils.logging_utils import get_logger
+
+        get_logger(__name__).debug("Hy4 Megatron bridge unavailable: %s", _e)
+
+
 def _register_deepseekv41() -> None:
     try:
         from relax.models.deepseekv41 import register_hf_config
@@ -129,6 +141,15 @@ def _register_deepseekv41() -> None:
         from relax.utils.logging_utils import get_logger
 
         get_logger(__name__).warning("Failed to import relax.models.deepseekv41: %s", _e)
+
+
+def _register_muse_glimmer() -> None:
+    try:
+        import_module("relax.models.muse_glimmer.bridge")
+    except ImportError as _e:
+        from relax.utils.logging_utils import get_logger
+
+        get_logger(__name__).debug("Muse Glimmer Megatron bridge unavailable: %s", _e)
 
 
 def _register_qwen4() -> None:
@@ -149,7 +170,9 @@ _BRIDGE_REGISTRARS = {
     "kimi_k3": _register_kimi_k3,
     "minimax_m31": _register_minimax_m31,
     "mimo_v2": _register_mimo_v2,
+    "hy_v4_flash": _register_hy_v4_flash,
     "deepseekv41": _register_deepseekv41,
+    "muse_glimmer": _register_muse_glimmer,
     "qwen4": _register_qwen4,
 }
 
@@ -172,7 +195,9 @@ _MODEL_TYPE_TO_BRIDGE_KEY = {
     "minimax_m3": "minimax_m31",
     "mimo_v2": "mimo_v2",
     "mimo_v2_flash": "mimo_v2",
+    "hy_v4_flash": "hy_v4_flash",
     "deepseek_v41": "deepseekv41",
+    "muse_glimmer": "muse_glimmer",
     "qwen4": "qwen4",
     "qwen4_moe": "qwen4",
     "qwen4_moe_text": "qwen4",
@@ -188,6 +213,14 @@ def register_hf_configs() -> None:
     with _BRIDGE_LOCK:
         if _HF_CONFIGS_REGISTERED:
             return
+        try:
+            from relax.models.hy_v4_flash.configuration import register_hy4
+
+            register_hy4()
+        except ImportError as _e:
+            from relax.utils.logging_utils import get_logger
+
+            get_logger(__name__).debug("Hy4 HF config unavailable: %s", _e)
         try:
             from relax.models.deepseekv41.configuration import register_hf_config
 

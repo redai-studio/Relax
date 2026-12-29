@@ -8,6 +8,26 @@ from pathlib import Path
 import pytest
 import torch
 import torch.distributed as dist
+from megatron.core import dist_checkpointing, parallel_state, rerun_state_machine
+from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
+from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
+from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.optimizer.optimizer import FP32Optimizer, MegatronOptimizer
+from megatron.core.optimizer.optimizer_config import OptimizerConfig
+from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
+from megatron.core.ssm.mlp_layer import MLPLayer
+from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.spec_utils import ModuleSpec
+from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.transformer_layer import TransformerLayerSubmodules
+from megatron.training import checkpointing as native
+from megatron.training import global_vars
+from megatron.training import state as state_module
+from megatron.training.argument_utils import pretrain_cfg_container_from_args
+from megatron.training.arguments import parse_args, validate_args
+
+from relax.utils import distributed_utils
 
 
 class _Model(torch.nn.Linear):
@@ -17,15 +37,6 @@ class _Model(torch.nn.Linear):
 
 @contextmanager
 def _native_checkpoint_runtime(tmp_path, monkeypatch, *, num_layers, hidden_size, options, pp_size=1, rank=0):
-    pytest.importorskip("megatron.training.state")
-    from megatron.core import parallel_state, rerun_state_machine
-    from megatron.training import checkpointing as native
-    from megatron.training import global_vars
-    from megatron.training.argument_utils import pretrain_cfg_container_from_args
-    from megatron.training.arguments import parse_args, validate_args
-
-    from relax.utils import distributed_utils
-
     cli = (
         f"--num-layers {num_layers} --hidden-size {hidden_size} --num-attention-heads 1 "
         f"--pipeline-model-parallel-size {pp_size} "
@@ -67,11 +78,6 @@ def _native_checkpoint_runtime(tmp_path, monkeypatch, *, num_layers, hidden_size
 
 
 def test_checkpoint_restores_scheduler_samples_independently_of_iteration(tmp_path, monkeypatch):
-    state_module = pytest.importorskip("megatron.training.state")
-    from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
-    from megatron.training import checkpointing as native
-    from megatron.training import global_vars
-
     from relax.backends.megatron import checkpoint
 
     def optimizer_and_scheduler(model, *, override):
@@ -155,19 +161,6 @@ def test_checkpoint_restores_scheduler_samples_independently_of_iteration(tmp_pa
 
 @pytest.mark.parametrize("pattern", ["G-*-", "*-*-"])
 def test_checkpoint_restores_qwen35_hybrid_decoder_with_or_without_architecture_marker(tmp_path, monkeypatch, pattern):
-    pytest.importorskip("megatron.training.state")
-    from megatron.core import dist_checkpointing
-    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
-    from megatron.core.models.gpt.gpt_model import GPTModel
-    from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
-    from megatron.core.models.hybrid.hybrid_model import HybridModel
-    from megatron.core.ssm.mlp_layer import MLPLayer
-    from megatron.core.transformer.identity_op import IdentityOp
-    from megatron.core.transformer.spec_utils import ModuleSpec
-    from megatron.core.transformer.transformer_config import TransformerConfig
-    from megatron.core.transformer.transformer_layer import TransformerLayerSubmodules
-    from megatron.training import checkpointing as native
-
     from relax.backends.megatron import checkpoint
 
     def make_model():
@@ -264,18 +257,6 @@ def test_checkpoint_restores_qwen35_hybrid_decoder_with_or_without_architecture_
 def test_checkpoint_validates_rank_local_qwen_decoder_before_loading(
     tmp_path, monkeypatch, source_layout, split_pattern
 ):
-    pytest.importorskip("megatron.training.state")
-    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
-    from megatron.core.models.gpt.gpt_model import GPTModel
-    from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
-    from megatron.core.models.hybrid.hybrid_model import HybridModel
-    from megatron.core.ssm.mlp_layer import MLPLayer
-    from megatron.core.transformer.identity_op import IdentityOp
-    from megatron.core.transformer.spec_utils import ModuleSpec
-    from megatron.core.transformer.transformer_config import TransformerConfig
-    from megatron.core.transformer.transformer_layer import TransformerLayerSubmodules
-    from megatron.training import checkpointing as native
-
     from relax.backends.megatron import checkpoint
 
     def make_config(num_layers):
@@ -349,21 +330,6 @@ def test_checkpoint_validates_rank_local_qwen_decoder_before_loading(
 
 
 def test_checkpoint_gpt_to_hybrid_finetune_reapplies_runtime_lr_before_optimizer_step(tmp_path, monkeypatch):
-    pytest.importorskip("megatron.training.state")
-    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
-    from megatron.core.models.gpt.gpt_model import GPTModel
-    from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
-    from megatron.core.models.hybrid.hybrid_model import HybridModel
-    from megatron.core.optimizer.optimizer import FP32Optimizer, MegatronOptimizer
-    from megatron.core.optimizer.optimizer_config import OptimizerConfig
-    from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
-    from megatron.core.ssm.mlp_layer import MLPLayer
-    from megatron.core.transformer.identity_op import IdentityOp
-    from megatron.core.transformer.spec_utils import ModuleSpec
-    from megatron.core.transformer.transformer_config import TransformerConfig
-    from megatron.core.transformer.transformer_layer import TransformerLayerSubmodules
-    from megatron.training import checkpointing as native
-
     def make_config(num_layers):
         return TransformerConfig(
             num_layers=num_layers, hidden_size=8, num_attention_heads=1, use_cpu_initialization=True

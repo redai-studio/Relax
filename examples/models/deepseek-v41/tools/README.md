@@ -1,10 +1,14 @@
-# DeepSeek V4.1 Flash-1017 多模态权重转换
+# DeepSeek V4.1 Flash 多模态权重转换（1017 和 1214）
 
 [English](./README.en.md)
 
-DeepSeek-V4.1-Flash-1017 的视觉头（包括视觉编码器 ViT 和对齐层 aligner）在 Relax 中默认冻结，目前不支持训练视觉头。
+**Relax 已支持 DeepSeek-V4.1-Flash-1214。** 1214 与 1017 的权重转换流程、训练启动方式以及 SFT 和 OpenR1 GRPO 训练配置均一致。
 
-两个 128 卡示例均在 Hopper / CUDA 13 上使用完整的 1017 多模态模型进行 BF16 训练，OpenR1 GRPO 的 rollout 也使用 BF16。若单独部署官方 1017 作为 GenRM，可将 judge 的 `model_path` 指向原始混合精度 HF 快照。[Hopper 镜像](../../../../docker/README.md) · [SFT](../scripts/run-deepseek-v4.1-flash-1017-sft-128xh800.sh) · [OpenR1 GRPO](../scripts/run-deepseek-v4.1-flash-1017-openr1mm-128xh800.sh)
+下文以 1017 为例。使用 1214 时，将模型目录名中的 `1017` 替换为 `1214`，启动训练前设置 `export HF_CKPT="$MODEL_DIR/DeepSeek-V4.1-Flash-1214-bf16-vision"`。两个启动脚本的文件名仍保留 `1017`。切换版本时，请使用新的 `EXP_NAME` 或 `SAVE_DIR`，避免从旧版本的 checkpoint 续训。
+
+两个版本的视觉头（包括视觉编码器 ViT 和对齐层 aligner）在 Relax 中默认冻结，目前不支持训练视觉头。
+
+两个 128 卡示例均在 Hopper / CUDA 13 上使用完整的多模态模型进行 BF16 训练，OpenR1 GRPO 的 rollout 也使用 BF16。若单独部署官方 1017 作为 GenRM，可将 judge 的 `model_path` 指向原始混合精度 HF 快照。[Hopper 镜像](../../../../docker/README.md) · [SFT](../scripts/run-deepseek-v4.1-flash-1017-sft-128xh800.sh) · [OpenR1 GRPO](../scripts/run-deepseek-v4.1-flash-1017-openr1mm-128xh800.sh)
 
 SFT 的 `PROMPT_DATA` 和可选的 `VAL_DATA` 指向多模态 JSONL，使用 `messages` 和 `images` 字段，工具定义放在可选的 `tools` 中。OpenR1 原始数据先转换为含 `prompt`、`image`、`label` 的 Parquet，再拆成互不重叠的训练集和验证集，分别传给 `PROMPT_DATA` 和 `EVAL_DATA`。[OpenSearch-VL 数据准备](../../../opensearch_vl/data-preparation.md) · [OpenR1 格式转换](../../../../scripts/tools/process_openr1.py)
 
@@ -32,6 +36,8 @@ convert=(python "$TOOLS/convert_to_bf16.py" --model-dir "$SOURCE_1017" --save-di
 在 head 节点的仓库根目录执行对应的命令，沿用上面的 `MODEL_DIR`。SFT 默认读取 `DATA_DIR/train.jsonl`，如存在 `val.jsonl` 则启用验证。续训已有 SFT 实验时，将 `EXP_NAME` 设为原 checkpoint 目录名。
 
 OpenR1 GRPO 默认采用 Low Thinking、2,048 个提示词 token、6,144 个回答 token 和 CP2。[判分函数](../rewards/openr1mm.py) 只比较 `</think>` 后唯一一对非空 `<answer>...</answer>` 中的答案。默认每 50 步保存一次训练状态到 `${SAVE_DIR}/${EXP_NAME}/checkpoints/`，保留最近两份。
+
+新实验默认训练 MoE Router 权重。续训曾冻结 Router 的 SFT 或 GRPO checkpoint 时，在启动命令末尾追加 `--freeze-params-name-list '\.mlp\.router\.weight$'`，保持可训练参数和优化器状态与原实验一致。1017 和 1214 均适用。
 
 两个脚本都使用固定的实验目录。保持 `SAVE_DIR` 和 `EXP_NAME` 不变即可从已有的训练 checkpoint 续训。开始新实验时，请更换其中一个值。每次启动会为 ClearML 任务名和日志文件名加上时间戳，日志保存在 `${SAVE_DIR}/${EXP_NAME}/logs/submit-<时间戳>.log`。
 
