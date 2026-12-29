@@ -359,3 +359,21 @@ def test_cp1_dosa_fallback_bounds_radix_queries(monkeypatch):
     visible = (torch.arange(rows, device=hidden.device) + 1) // 4
     expected = torch.where(ids < visible[:, None], ids, -1)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_grouped_cp_routes_keep_document_offsets_and_incomplete_tails():
+    from relax.models.qwen3_8.ops.qsa_mixed_ops.routes import token_routes
+
+    # Each row contains two complete, out-of-order blocks and 510 empty slots.
+    ids = torch.full((4, 512), -1, dtype=torch.int32, device="cuda")
+    ids[:, 0] = 2
+    ids[:, -1] = 0
+    positions = torch.arange(11, 15, dtype=torch.int32, device="cuda")
+    selection = SimpleNamespace(selected_ids=ids, positions=positions[None], compress_ratio=4)
+    physical = positions.long() + 16
+    actual = token_routes(selection, 1, 4, query_positions=physical)
+    expected = torch.full((1, 4, 2051), -1, dtype=torch.int32)
+    for row in range(4):
+        expected[0, row, -11:-3] = torch.tensor([16, 17, 18, 19, 24, 25, 26, 27])
+        expected[0, row, -3:] = torch.tensor([28 + i if i < row else -1 for i in range(3)])
+    torch.testing.assert_close(actual.cpu(), expected)

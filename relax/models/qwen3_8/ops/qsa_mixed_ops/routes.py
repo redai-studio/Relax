@@ -17,9 +17,13 @@ def token_routes(selection: Any, batch: int, sequence_length: int, *, query_posi
     else:
         if query_positions.shape != (sequence_length,) or batch != 1:
             raise ValueError("Local-Q token routes require one packed row and one physical index per local query")
-        physical = query_positions.to(torch.int32).view(1, -1)
         # DoSA boundary and rank-ordered radix are equivalent as sets only.
         # Canonicalize both before Grouped so the kernel sees the same reduction order.
+        if ids.is_cuda and ids.dtype == torch.int32 and ids.shape[-1] == 512 and selection.compress_ratio == 4:
+            from relax.models.qwen3_8.ops.qsa_cute.triton_qsa_select import expand_cp_rows
+
+            return expand_cp_rows(ids, positions, query_positions)
+        physical = query_positions.to(torch.int32).view(1, -1)
         ids = ids.sort(dim=-1).values
     document_start = physical - positions
     offsets = torch.arange(selection.compress_ratio, device=ids.device, dtype=torch.int32)
