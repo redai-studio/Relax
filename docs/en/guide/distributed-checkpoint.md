@@ -799,13 +799,13 @@ ______________________________________________________________________
 
 ## Network Port Allocation
 
-Each service reserves a dedicated port range to avoid conflicts during process group initialization (TCPStore). The full allocation map:
+Each service uses a dedicated port range or base port to avoid conflicts during process group initialization (TCPStore) and engine binding. The full allocation map:
 
-| Service | Port Range | Usage |
+| Service | Port Allocation | Usage |
 |---------|-----------|-------|
 | DCS weight sync (Actor → Rollout) | 11000 - 11999 | `DeviceDirectBackend` TCPStore for NCCL/GLOO broadcast |
-| Rollout (SGLang engine) | 15000 - 15999 | SGLang inference engine HTTP server |
-| GenRM (SGLang engine) | 16000 - 16999 | GenRM inference engine HTTP server |
+| Rollout (SGLang engine) | Single-node from 15000 upward (skipping GenRM windows); multi-node (`nodes_per_engine > 1`) from 20000 upward | SGLang inference engine HTTP server and distributed ports |
+| GenRM (SGLang engine) | From 16000 upward, 1000 ports per instance (`16000 + index * 1000`) | GenRM inference engine HTTP server and distributed ports |
 
 **Megatron NCCL port range**: Megatron-LM's internal NCCL communication uses the OS ephemeral port range. To avoid collisions with the service ports above, it is recommended to shrink the ephemeral range:
 

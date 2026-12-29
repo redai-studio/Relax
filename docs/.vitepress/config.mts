@@ -329,7 +329,6 @@ const config = withMermaid({
               text: 'Best Practices',
               items: [
                 { text: 'Performance Tuning', link: '/en/guide/performance-tuning' },
-                { text: 'Qwen3.8 QSA Backends', link: '/en/guide/qwen38-qsa' },
                 { text: 'Compiler Cache Reuse', link: '/en/guide/compiler-cache' },
                 { text: 'Asynchronous Checkpoint Saving', link: '/en/guide/async-checkpoint' },
                 { text: 'Accelerated S3 Model Loading', link: '/en/guide/s3-model-loading' },
@@ -439,7 +438,7 @@ const config = withMermaid({
               items: [
                 { text: '架构设计', link: '/zh/guide/architecture' },
                 { text: '数据集设计', link: '/zh/guide/dataset-design' },
-                { text: 'Distributed Checkpoint', link: '/zh/guide/distributed-checkpoint' },
+                { text: '分布式 Checkpoint', link: '/zh/guide/distributed-checkpoint' },
                 { text: '健康检查管理器', link: '/zh/guide/health-check-manager' },
                 { text: '故障事件历史', link: '/zh/guide/fault-events' },
                 { text: '推理服务局部自愈', link: '/zh/guide/inference-recovery' },
@@ -458,7 +457,7 @@ const config = withMermaid({
                 { text: '弹性 Rollout 扩缩容', link: '/zh/guide/elastic-rollout' },
 
                 { text: 'KEDA 弹性扩缩容', link: '/zh/guide/autoscaler-k8s-keda' },
-                { text: 'Dynamic Context Parallelism', link: '/zh/guide/dynamic-context-parallel' },
+                { text: '动态 Context Parallelism', link: '/zh/guide/dynamic-context-parallel' },
                 { text: 'Metrics 服务', link: '/zh/guide/metrics-service-detailed' },
                 { text: '通知系统', link: '/zh/guide/notification-system' },
                 { text: '权重更新流水线优化', link: '/zh/guide/update-weights-pipeline' },
@@ -473,7 +472,6 @@ const config = withMermaid({
               text: '最佳实践',
               items: [
                 { text: '性能调优', link: '/zh/guide/performance-tuning' },
-                { text: 'Qwen3.8 QSA 后端', link: '/zh/guide/qwen38-qsa' },
                 { text: '编译缓存复用', link: '/zh/guide/compiler-cache' },
                 { text: '异步 Checkpoint 保存', link: '/zh/guide/async-checkpoint' },
                 { text: 'S3 模型加载加速', link: '/zh/guide/s3-model-loading' },
@@ -488,7 +486,7 @@ const config = withMermaid({
                 { text: '如何贡献', link: '/zh/guide/how-to-contribute' },
                 { text: '调试指南', link: '/zh/guide/debugging' },
                 { text: '轨迹重放', link: '/zh/guide/trajectory-replay' },
-                { text: 'Replay Manager', link: '/zh/guide/replay-manager' },
+                { text: 'Replay 管理器', link: '/zh/guide/replay-manager' },
                 { text: 'Rollout 结果可视化', link: '/zh/guide/rollout-result-viewer' },
                 { text: '重复检测与离线诊断', link: '/zh/guide/repetition-diagnostics' },
                 { text: '权重版本滞后审计', link: '/zh/guide/weight-version-audit' },

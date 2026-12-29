@@ -458,6 +458,47 @@ bash scripts/entrypoint/ray-job.sh scripts/training/multimodal/run-qwen35-9B-8xg
 - [Dataset Design](./dataset-design.md) — Learn about data loading
 - [Distributed Checkpoint](./distributed-checkpoint.md) — Checkpoint management
 
+## Troubleshooting
+
+### Common Issues
+
+#### Ray Connection Failure
+
+First check cluster reachability and your configured addresses (`RAY_ADDRESS`, `RAY_DASHBOARD_ADDRESS` / `RAY_JOBS_ADDRESS`):
+
+```bash
+# Check Ray status
+ray status
+```
+
+- **Local single-node self-hosted Ray cluster only**: restart the local Ray head if needed:
+
+  ```bash
+  ray stop
+  ray start --head
+  ```
+
+- **Managed Ray clusters (e.g. KubeRay) and multi-node SPMD clusters**: do **not** run `ray stop` on managed cluster nodes (stopping the Ray daemon resets GCS and disrupts running jobs), and do **not** run `ray start --head` on worker nodes. Recover the cluster through your cluster platform, or reconnect a worker node to the head node with `ray start --address=<head-ip>:6379`.
+
+#### CUDA Out of Memory
+
+Reduce the batch size in the launch script:
+
+```bash
+# Modify in the .sh file:
+--global-batch-size 128  # reduced from 256
+--rollout-batch-size 16  # reduced from 32
+```
+
+#### Service Deployment Failure
+
+Check the service logs:
+
+```bash
+# View Ray logs
+tail -f /tmp/ray/session_latest/logs/serve/*.log
+```
+
 ## Getting Help
 
 - [GitHub Issues](https://github.com/redai-studio/Relax/issues)

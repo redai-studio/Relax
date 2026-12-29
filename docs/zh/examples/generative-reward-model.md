@@ -328,7 +328,7 @@ python3 relax/entrypoints/train.py \
 
 ### 示例：两个评判模型，拆分 bundle
 
-以下配置对应 [`run-qwen3-4B-8xgpu-dual-genrm-split.sh`](https://github.com/xhs-tech/Relax/blob/main/examples/generate_reward_model/run-qwen3-4B-8xgpu-dual-genrm-split.sh)：一个 8 卡 Split 布局，rollout 占 4 卡，两个 GenRM 实例共用剩下 4 卡（各占 2 卡）：
+以下配置对应 [`run-qwen3-4B-8xgpu-dual-genrm-split.sh`](https://github.com/redai-studio/Relax/blob/main/examples/generate_reward_model/run-qwen3-4B-8xgpu-dual-genrm-split.sh)：一个 8 卡 Split 布局，rollout 占 4 卡，两个 GenRM 实例共用剩下 4 卡（各占 2 卡）：
 
 ```bash
 python3 relax/entrypoints/train.py \

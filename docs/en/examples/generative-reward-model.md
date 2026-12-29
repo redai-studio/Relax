@@ -329,7 +329,7 @@ The legacy `--genrm-model-path` config still works unchanged — internally it i
 
 ### Example: Two Judges, Split Bundles
 
-The following mirrors [`run-qwen3-4B-8xgpu-dual-genrm-split.sh`](https://github.com/xhs-tech/Relax/blob/main/examples/generate_reward_model/run-qwen3-4B-8xgpu-dual-genrm-split.sh): an 8-GPU Split layout where rollout gets 4 GPU and two GenRM instances share the other 4 GPU (2 GPU each):
+The following mirrors [`run-qwen3-4B-8xgpu-dual-genrm-split.sh`](https://github.com/redai-studio/Relax/blob/main/examples/generate_reward_model/run-qwen3-4B-8xgpu-dual-genrm-split.sh): an 8-GPU Split layout where rollout gets 4 GPU and two GenRM instances share the other 4 GPU (2 GPU each):
 
 ```bash
 python3 relax/entrypoints/train.py \

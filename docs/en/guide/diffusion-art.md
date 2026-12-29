@@ -1,36 +1,31 @@
-# SenseNova image-edit RL with ART
+# SenseNova Image-Edit RL with ART
 
-ART reuses Relax's SenseNova SFT model implementation and the FSDP2 actor, with
-SGLang generating cached ODE trajectories. The supported profile is synchronous
-colocation: one node, eight GPUs, one SGLang replica per GPU, generation-branch
-full tuning, CFG=1 and no thinking. It is not full-model tuning of the
-understanding branch. GRPO and image SFT retain their existing entry points.
+SenseNova ART image-edit reinforcement learning uses SGLang to generate and cache ODE trajectories, and an FSDP2 actor to replay those trajectories and update the SenseNova-U1.5 model.
 
-## Environment and inputs
+The supported configuration is **single-node, 8-GPU synchronous colocation** (one SGLang replica per GPU) with full-parameter tuning of the generation branch, a frozen understanding branch, `CFG=1`, and thinking disabled. Image-edit SFT and GRPO continue to use their own entry points.
 
-Use a CUDA 13 image built from this branch's `docker/Dockerfile.cu13`.
-The CUDA image uses SGLang **v1.0.0** with SenseNova ART support. For a separate
-image, apply `docker/patch/sglang/v1.0.0.patch` once to the clean SGLang
-revision pinned in the Dockerfile before installing the package.
-Rebuild the image and restart existing engines to load the ART support.
+## Prerequisites and Data
 
-The ART additions provide SenseNova ODE capture, exact replay conditions, FP32 cached
-velocities, transport and dense weight validation. It retains the default RoPE
-reuse optimization and native attention dispatch. SenseNova-specific LoRA,
-TP/SP/distributed CFG and optional FA3 adapters are outside this profile;
-existing generic runtime capabilities are preserved.
+### Reward Service (TextPecker Example)
 
-The optional TextPecker example additionally needs `openai`, `lpips` and offline
-AlexNet weights at `$TORCH_HOME/hub/checkpoints/alexnet-owt-7be5be79.pth`
-(or the equivalent `torch.hub.get_dir()/checkpoints` location). Start an
-OpenAI-compatible TextPecker service separately and supply its `/v1` endpoint
-and served model name. OCR runs remotely; LPIPS runs on the training host CPU.
+The default launch script uses TextPecker as the reward scorer, which requires:
 
-Supply a SenseNova-U1.5 checkpoint visible to every worker and a JSONL prompt
-manifest. Each row has `prompt` plus `metadata.images` (ordered condition image
-paths), `metadata.gt_path` (a separate ground-truth image) and
-`metadata.target_texts` (explicit OCR targets). Use absolute worker-visible
-paths. Ground truth must not be one of the condition images.
+- Python packages: `openai` and `lpips`
+- Offline AlexNet weights at `$TORCH_HOME/hub/checkpoints/alexnet-owt-7be5be79.pth` (or the equivalent path under `torch.hub.get_dir()/checkpoints`)
+- A separately running OpenAI-compatible TextPecker service with its `/v1` endpoint and served model name
+
+During training, OCR runs on the remote TextPecker service and LPIPS runs on the training host CPU.
+
+### Model and Dataset
+
+Provide a SenseNova-U1.5 checkpoint accessible to all workers and a JSONL prompt manifest. Use worker-accessible absolute paths for all images. Each JSONL line contains:
+
+- `prompt`: the image-editing instruction.
+- `metadata.images`: ordered list of conditioning image paths.
+- `metadata.gt_path`: ground-truth target image path (must not duplicate any path in `metadata.images`).
+- `metadata.target_texts`: expected OCR target strings.
+
+Example:
 
 ```json
 {"prompt":"Replace the sign text with NEW","metadata":{"images":["/data/source.png"],"gt_path":"/data/target.png","target_texts":["NEW"]}}
@@ -38,10 +33,9 @@ paths. Ground truth must not be one of the condition images.
 
 ## Launch
 
-Set your model, prompt, service and output paths explicitly. Output directories
-should be new and separate from the code, input and resume directories. Cache budgets
-are limits, not preallocations; size them for the actual resolution and host RAM.
-The following is a 1024-pixel-budget example with 64 candidates per acquisition:
+Use an idle, dedicated Ray cluster (training shuts down Ray Serve applications on the cluster when it exits). Specify the model, dataset, reward service, and output paths explicitly via environment variables. Use fresh `ARTIFACT_ROOT` and `SAVE_DIR` directories separate from code, input data, and resume checkpoints.
+
+The following example uses a 1024-pixel budget with 8 prompts and 8 candidates per prompt (64 candidates per rollout):
 
 ```bash
 export MODEL_PATH=/models/SenseNova-U1.5
@@ -54,64 +48,43 @@ export N_PROMPTS=8 N_SAMPLES=8 RESOLUTION=1024 STEPS=20
 export NUM_ROLLOUT=100 SAVE_INTERVAL=50
 export ART_TRAIN_STEP_INDICES='[0,10,19]'
 export ART_MAX_CACHE_BYTES=34359738368 ART_MAX_REPLAY_BYTES=68719476736
-# Use an otherwise idle, isolated Ray cluster; configure its addresses/runtime.
+
+# Point to your target Ray cluster
 export RAY_ADDRESS=ray-head:6379
 export RAY_DASHBOARD_ADDRESS=http://ray-head:8265
+
 RAY_NO_WAIT=1 bash scripts/entrypoint/ray-job.sh \
   scripts/training/diffusion/run-sensenova-i2i-art-full-8xgpu.sh
 ```
 
-The shell submits directly through Ray Jobs, like the SFT scripts; there are no
-separate config/preflight/submit modes. Inspect input images, offline LPIPS assets,
-reward service availability and output-disk headroom before submitting; these
-checks are no longer performed by a custom launcher. Algorithm, trajectory and
-resume validation remains in the runtime. Use an isolated cluster: training exit
-shuts down its Serve applications. To preserve existing workers when entering an
-already prepared cluster, the common entrypoint supports `RELAX_SKIP_CLUSTER_CLEANUP=1`;
-this does not make shared Serve applications safe.
+Key options:
 
-The script uses `scripts/training/diffusion/configs/sglang-sensenova-art-8xgpu.yaml`
-for eight single-GPU engines; set `SGLANG_CONFIG_PATH` to use another config.
-Set `RAY_NO_WAIT=1` for nonblocking submission; otherwise the script follows the job.
-Extra training flags are forwarded, for example `--use-clearml --use-metrics-service`
-with `--tb-project-name` and `--tb-experiment-name`.
-For resume, set `LOAD_DIR` to the previous checkpoint root, choose fresh output
-directories and set `NUM_ROLLOUT` above the restored cursor. Only completed
-two-window acquisitions are resumable. Per-rank RNG, optimizer/LR counters,
-model and dataset cursor must belong to the same acquisition.
-On save, the actor persists the same-acquisition dataset cursor before DCP;
-the commit gate validates it alongside the training state and per-rank RNG.
-Only then are `COMMITTED`, latest markers and checkpoint retention advanced.
-ART requires eager data and `max_staleness=0`; unsupported streaming or stale
-acquisitions are rejected at startup. An already committed acquisition's cursor
-is immutable: a matching retry reuses it, and a conflicting save is rejected.
-The runtime checks the matching eager-dataset cursor before restoring training
-state; missing, corrupt or inconsistent cursors abort resume, including through
-the generic `train.py --load` entry point. New data cursors also bind the ordered
-manifest contents, slices, parsing and shuffle/seed configuration. Fingerprints
-are computed once at data-source startup and reused for saves; legacy cursors
-without a fingerprint warn that identity is unverified. Referenced media and
-tokenizer assets must remain immutable.
-Held-out evaluation uses image-only terminal ODE requests. Its explicit evaluation
-identity fixes initial noise per dataset and candidate across rounds for both
-SenseNova and Qwen-Image; the actual round still selects the output directory.
-Training noise continues to vary with the round.
+- **Batch geometry**: On 8 GPUs, `N_SAMPLES` must be an even integer (`>= 2`) and `N_PROMPTS * N_SAMPLES` must be divisible by 16.
+- **Cache limits**: `ART_MAX_CACHE_BYTES` and `ART_MAX_REPLAY_BYTES` act as upper bounds rather than preallocations; size them according to image resolution and host RAM.
+- **Inference config**: Defaults to `scripts/training/diffusion/configs/sglang-sensenova-art-8xgpu.yaml` (eight single-GPU engines). Set `SGLANG_CONFIG_PATH` to use another config.
+- **Submission and cleanup**: Set `RAY_NO_WAIT=1` to return immediately after submission, or omit it to follow logs. To skip pre-submission worker cleanup on an already prepared cluster, set `RELAX_SKIP_CLUSTER_CLEANUP=1` (this does not make sharing Serve applications across concurrent jobs safe).
+- **Extra training flags**: Additional training flags can be appended directly to the command, for example `--use-clearml --use-metrics-service --tb-project-name <project> --tb-experiment-name <exp>`.
 
-## Algorithm and scheduling boundaries
+Before submitting, make sure input images, offline AlexNet weights, the reward service, and sufficient output disk space are all ready.
 
-- Every complete K-candidate condition group is scored before computing terminal
-  covariance. Raw weighted scalar rewards are not GRPO-normalized.
-- K must be even. Two disjoint windows each contain K/2 candidates per prompt;
-  the global candidate/time denominator includes masked rows.
-- The actor makes two AdamW updates and publishes the live policy once. There is
-  no EMA, re-noising, old-policy forward or log-probability objective.
-- Original FP32 timesteps, sigmas, negative Euler increments and old velocities
-  are replayed alongside bit-preserved FP16/BF16 states. A failed reward skips
-  the whole acquisition. A partially failed update requires checkpoint recovery.
-- Lossless mask packing, trajectory transport and copy reductions are automatic
-  on the patched runtime. Memory preparation is agreed across all training ranks
-  before restoring inference weights.
+## Resume and Evaluation
 
-The CPU suite covers mathematics, orchestration, transport and DCP/RNG recovery.
-GPU end-to-end quality, memory and throughput must be revalidated for the exact
-checkpoint, runtime image and reward service used in a deployment.
+### Resuming from a Checkpoint
+
+To resume training from an existing checkpoint:
+
+1. Point `LOAD_DIR` to the previous checkpoint root directory.
+2. Choose fresh `ARTIFACT_ROOT` and `SAVE_DIR` directories.
+3. Set `NUM_ROLLOUT` higher than the restored rollout count.
+
+Only fully committed checkpoints can be resumed. Resuming restores model weights, optimizer and LR state, RNG state, and dataset progress together. The runtime automatically validates the prompt manifest contents, order, and dataset configuration when a cursor fingerprint is present (mismatches abort resume, while legacy cursors without a fingerprint only log a warning); referenced image files and tokenizer contents are not hashed automatically and must still be kept unchanged across resume.
+
+### Held-Out Evaluation
+
+Held-out evaluation requests only the final ODE output images and uses deterministic initial noise per dataset and candidate across rounds, keeping evaluation rounds comparable while training noise continues to vary per round.
+
+## Limitations
+
+- **Dataset**: ART requires an eager data source with `max_staleness=0`; streaming data sources and stale async rollouts are not supported.
+- **Failure handling**: A reward scoring failure skips the current rollout; a failure partway through a training update requires resuming from the latest committed checkpoint.
+- **Unsupported features**: SenseNova-specific LoRA, TP/SP/distributed CFG, and optional FA3 adapters are not supported in this profile.

@@ -76,7 +76,7 @@ Deploy a router wheel whose `_relax_build.json` declares `pd_replay_manifest_v1`
 
 ### Extension point for QSA and DSA indexer replay
 
-The dotted edges show where a future indexer would capture its decisions and bind them to the consuming model. Register a `ReplayKind` with `ReplayManager.register_kind` before installing engine hooks. The definition names the replay field, producer and consumer adapters, and optional engine patch hooks. An indexer implementation must supply its capture format, token/layout validation and model-specific read and binding logic. **QSA and DSA indexer reference replay are unimplemented in this PR.** The separate draft explores the Qwen3.8 QSA and Keye DSA layouts. [Draft PR #730](https://github.com/redai-studio/Relax/pull/730)
+The dotted edges show where a future indexer would capture its decisions and bind them to the consuming model. Register a `ReplayKind` with `ReplayManager.register_kind` before installing engine hooks. The definition names the replay field, producer and consumer adapters, and optional engine patch hooks. An indexer implementation must supply its capture format, token/layout validation and model-specific read and binding logic. **QSA and DSA indexer reference replay are not yet implemented.** The separate draft explores the Qwen3.8 QSA and Keye DSA layouts. [Draft PR #730](https://github.com/redai-studio/Relax/pull/730)
 
 ## Enable R3 and MM replay
 

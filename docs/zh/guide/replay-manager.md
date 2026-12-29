@@ -76,7 +76,7 @@ scheduler 子进程通过带认证的元数据连接访问已有 replay registry
 
 ### QSA / DSA indexer replay 的扩展位置
 
-图中虚线标出了未来 indexer 的决策采集和模型绑定位置。各参与进程在安装引擎 hook 前，通过 `ReplayManager.register_kind` 注册 `ReplayKind`，指定 replay 字段、生产端和消费端适配器，以及可选的引擎 patch hook。接入方还需实现 indexer 的采集格式、token 与布局校验、面向具体模型的读取和绑定逻辑。**本 PR 未实现 QSA 或 DSA 的 indexer 引用回放。** Qwen3.8 QSA 和 Keye DSA 的布局设计见独立的 [Draft PR #730](https://github.com/redai-studio/Relax/pull/730)。
+图中虚线标出了未来 indexer 的决策采集和模型绑定位置。各参与进程在安装引擎 hook 前，通过 `ReplayManager.register_kind` 注册 `ReplayKind`，指定 replay 字段、生产端和消费端适配器，以及可选的引擎 patch hook。接入方还需实现 indexer 的采集格式、token 与布局校验、面向具体模型的读取和绑定逻辑。**当前尚未实现 QSA 或 DSA 的 indexer 引用回放。** Qwen3.8 QSA 和 Keye DSA 的布局设计见独立的 [Draft PR #730](https://github.com/redai-studio/Relax/pull/730)。
 
 ## 开启 R3 与 MM replay
 
