@@ -264,6 +264,24 @@ async def test_claimed_candidate_cannot_rollback_before_old_group_is_removed(poo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("registered", [False, True])
+async def test_colocate_eviction_probe_timeout_reports_health_failure(pool, registered):
+    manager, server, _ = pool
+    request = ScaleOutRequest("scale", ScaleOutStatus.CREATING, num_replicas=1)
+    _, engine, waiting = await start_candidate(manager, request)
+    manager.acquire_colocate_full(object())
+    engine.is_evicted.remote.side_effect = [AwaitableValue(False), TimeoutError()] if registered else [TimeoutError()]
+
+    name = await manager.publish_colocate_full(4, ["candidate-4"])
+    manager.acknowledge_colocate_group_removed(name)
+    manager.release_colocate_full()
+    result = await waiting
+    manager._update_scale_out_final_status(request, server, [], ["replica_4"], [result.reason])
+    assert request.failure_categories == ["HEALTH_CHECK_FAILED"]
+    assert engine.unregister_from_router.remote.call_count == int(registered)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["timeout", "actor_died", "died_after_probe"])
 async def test_unclaimed_candidate_failure_does_not_block_baseline_full(pool, monkeypatch, failure):
     manager, server, baseline = pool

@@ -368,6 +368,7 @@ class ColocateScaleOut:
             group = candidate.group
             engines = group.engines
             attempted_registration = False
+            category = ScaleOutFailureCategory.WEIGHT_SYNC_FAILED
             try:
                 with self.lock:
                     eligible = candidate.eligible() and not self.disposing
@@ -384,6 +385,7 @@ class ColocateScaleOut:
                     with self.lock:
                         eligible = candidate.eligible() and not self.disposing
                     if eligible:
+                        category = ScaleOutFailureCategory.HEALTH_CHECK_FAILED
                         evictions = await self._wait_for_publication(
                             asyncio.gather(*(engine.is_evicted.remote() for engine in group.all_engines)),
                             "Candidate eviction status",
@@ -392,6 +394,7 @@ class ColocateScaleOut:
                         with self.lock:
                             eligible = candidate.eligible() and not self.disposing and not any(evictions)
                 if eligible:
+                    category = ScaleOutFailureCategory.ROUTER_REGISTRATION_FAILED
                     attempted_registration = True
                     registered = await self._wait_for_publication(
                         asyncio.gather(*(engine.register_to_router.remote(confirm=True) for engine in engines)),
@@ -402,11 +405,13 @@ class ColocateScaleOut:
                         raise RuntimeError("Router rejected a candidate")
                     evictions = []
                     if not self.disposing:
+                        category = ScaleOutFailureCategory.HEALTH_CHECK_FAILED
                         evictions = await self._wait_for_publication(
                             asyncio.gather(*(engine.is_evicted.remote() for engine in group.all_engines)),
                             "Candidate eviction status",
                             timeout=5,
                         )
+                        category = ScaleOutFailureCategory.ROUTER_REGISTRATION_FAILED
                     with self.lock:
                         if candidate.eligible() and not self.disposing and not any(evictions):
                             srv = get_server(candidate.request.model_name)
@@ -425,11 +430,6 @@ class ColocateScaleOut:
                     if self.failure:
                         raise
                     if candidate.failure is None:
-                        category = (
-                            ScaleOutFailureCategory.ROUTER_REGISTRATION_FAILED
-                            if attempted_registration
-                            else ScaleOutFailureCategory.WEIGHT_SYNC_FAILED
-                        )
                         candidate.failure = ScaleOutFailure(category)
 
             if candidate.result is not None:
