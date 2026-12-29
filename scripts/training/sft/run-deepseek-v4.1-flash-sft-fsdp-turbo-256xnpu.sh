@@ -202,11 +202,12 @@ network = (
     "GLOO_SOCKET_IFNAME", "HCCL_SOCKET_IFNAME", "TP_SOCKET_IFNAME", "HCCL_NPU_SOCKET_PORT_RANGE",
     "HCCL_CONNECT_TIMEOUT", "HCCL_EXEC_TIMEOUT",
 )
-tuning = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "PYTORCH_NPU_ALLOC_CONF")
+tuning = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "PYTORCH_NPU_ALLOC_CONF", "HCCL_BUFFSIZE")
 for key in network:
     env.setdefault(key, os.environ[key])
 for key in tuning:
-    env[key] = worker_overrides.get(key, os.environ[key])
+    if key in worker_overrides or key in os.environ:
+        env[key] = worker_overrides.get(key, os.getenv(key))
 # Reused Serve controllers only see explicit overrides. Leave each worker's vendor paths intact by default.
 forwarded = env.get("RELAX_PROPAGATE_ENV_VARS", "").split(",")
 worker_keys = (
