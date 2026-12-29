@@ -4,31 +4,50 @@
 from __future__ import annotations
 
 import os
+import runpy
 import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
 
+from relax.models.qwen3_8.ops.moe_deepep_v2_expanded import (
+    derive_deepep_v2_max_tokens_per_rank,
+    install_deepep_v2_expanded,
+)
+
 
 class _FakeGroup:
-    def __init__(self, world_size: int = 8):
+    def __init__(self, world_size: int = 1):
         self._size = world_size
 
     def size(self) -> int:
         return self._size
 
+    def rank(self) -> int:
+        return 0
+
 
 class _FakeElasticBuffer:
-    def __init__(self, num_max_tokens_per_rank: int, physical_domain: tuple[int, int] = (1, 8)):
-        self.num_max_tokens_per_rank = num_max_tokens_per_rank
+    """Emulate expert-major transport within one rank and record the shared buffer's mode."""
+
+    def __init__(self, capacity: int, physical_domain: tuple[int, int]):
+        self.num_max_tokens_per_rank = capacity
         self.deterministic = True
         self._physical_domain = physical_domain
-        self.dispatch_calls: list[dict] = []
-        self.combine_calls: list[dict] = []
+        self.calls: list[tuple[str, bool]] = []
+        self.fail_on = None
 
     def get_physical_domain_size(self) -> tuple[int, int]:
         return self._physical_domain
+
+    def get_logical_domain_size(self) -> tuple[int, int]:
+        return self._physical_domain
+
+    def _record(self, operation: str) -> None:
+        self.calls.append((operation, self.deterministic))
+        if self.fail_on == operation:
+            raise RuntimeError("transport failure")
 
     def dispatch(
         self,
@@ -40,65 +59,89 @@ class _FakeElasticBuffer:
         num_experts=None,
         num_max_tokens_per_rank=None,
         do_expand=False,
+        expert_alignment=None,
         num_sms=None,
         **kwargs,
     ):
-        self.dispatch_calls.append(
-            {
-                "do_expand": do_expand,
-                "num_max_tokens_per_rank": num_max_tokens_per_rank,
-                "num_sms": num_sms,
-                "handle": handle,
-            }
-        )
+        if not do_expand:
+            self._record("standard dispatch")
+            return x, topk_idx, topk_weights, SimpleNamespace(do_expand=False), None
         if handle is not None:
-            # Combine backward calls buffer.dispatch(grad, handle=..., do_expand=True)
-            return x * 2.0, None, None, None, None
-        out_handle = SimpleNamespace(
+            self._record("combine backward")
+            assert num_sms == handle.num_sms
+            return x[handle.rows], None, None, None, None
+
+        self._record("dispatch")
+        assert expert_alignment == 1 and num_max_tokens_per_rank == self.num_max_tokens_per_rank
+        experts = topk_idx.flatten()
+        order = experts.argsort(stable=True)
+        handle = SimpleNamespace(
             num_sms=num_sms,
-            num_recv_tokens_per_expert_list=[x.shape[0], 0],
-            do_expand=do_expand,
+            num_recv_tokens_per_expert_list=torch.bincount(experts, minlength=num_experts).tolist(),
+            do_expand=True,
+            topk_idx=topk_idx,
+            num_max_tokens_per_rank=num_max_tokens_per_rank,
+            rows=order // topk_idx.shape[1],
+            order=order,
         )
-        out_probs = topk_weights.reshape(-1) if topk_weights is not None else None
-        return x * 3.0, None, out_probs, out_handle, None
+        return x[handle.rows], None, topk_weights.flatten()[order], handle, None
 
     def combine(self, x, handle, *, topk_weights=None, num_sms=None, **kwargs):
-        self.combine_calls.append({"num_sms": num_sms, "has_weights": topk_weights is not None})
+        if not handle.do_expand:
+            self._record("standard combine")
+            return x, None, None
+        self._record("combine" if topk_weights is None else "dispatch backward")
+        assert num_sms == handle.num_sms
+        out = x.new_zeros((handle.topk_idx.shape[0], x.shape[1]))
+        out.index_add_(0, handle.rows, x)
+        dp = None
         if topk_weights is not None:
-            # Dispatch backward calls buffer.combine(dx, handle, topk_weights=dp)
-            return x * 3.0, topk_weights.reshape(x.shape[0], -1), None
-        return x * 2.0, None, None
+            assert topk_weights.ndim == 1 and topk_weights.dtype == torch.float32
+            dp = torch.empty_like(topk_weights)
+            dp[handle.order] = topk_weights
+            dp = dp.view_as(handle.topk_idx)
+        return out, dp, None
 
 
 def _install_fake_megatron(monkeypatch, *, physical_domain: tuple[int, int] = (1, 8)):
     base_calls: list[str] = []
-    created_buffers: list[_FakeElasticBuffer] = []
+    cached_group = None
+    cached_buffer = None
+
+    def get_elastic_buffer(group, num_max_tokens_per_rank, hidden, num_topk):
+        nonlocal cached_group, cached_buffer
+        if group is not cached_group or cached_buffer.num_max_tokens_per_rank < num_max_tokens_per_rank:
+            cached_group = group
+            cached_buffer = _FakeElasticBuffer(num_max_tokens_per_rank, physical_domain)
+        return cached_buffer
 
     class _BaseDeepepV2Manager:
         def __init__(self, group, num_local_experts, router_topk, num_experts, config):
             self.group = group
             self.num_local_experts = num_local_experts
-            self.router_topk = router_topk
             self.num_experts = num_experts
             self.config = config
-            self.num_sms = getattr(config, "moe_flex_dispatcher_num_sms", 64)
+            self.num_sms = config.moe_flex_dispatcher_num_sms
             configured = os.getenv("DEEPEP_V2_MAX_TOKENS_PER_RANK")
             self.max_tokens_per_rank = int(configured) if configured else None
-            if self.max_tokens_per_rank is not None and self.max_tokens_per_rank <= 0:
-                raise ValueError("DEEPEP_V2_MAX_TOKENS_PER_RANK must be positive")
             self.buffer = None
-            self.handle = None
-            self.token_indices = None
-            self.token_probs = None
-            self.tokens_per_expert = None
 
         def _get_buffer(self, hidden_states):
-            base_calls.append("_get_buffer")
+            self.buffer = get_elastic_buffer(
+                self.group,
+                self.max_tokens_per_rank or len(hidden_states),
+                hidden_states.shape[1],
+                self.token_indices.shape[1],
+            )
             return self.buffer
 
         def dispatch(self, hidden_states, async_finish=False, allocate_on_comm_stream=False):
             base_calls.append("dispatch")
-            return hidden_states + 1.0
+            buffer = self._get_buffer(hidden_states)
+            out, _, _, self.handle, _ = buffer.dispatch(
+                hidden_states, topk_idx=self.token_indices, topk_weights=self.token_probs
+            )
+            return out
 
         def get_permuted_hidden_states_by_experts(self, hidden_states):
             base_calls.append("permute")
@@ -110,42 +153,25 @@ def _install_fake_megatron(monkeypatch, *, physical_domain: tuple[int, int] = (1
 
         def combine(self, hidden_states, async_finish=False, allocate_on_comm_stream=False):
             base_calls.append("combine")
-            return hidden_states - 1.0
+            return self.buffer.combine(hidden_states, self.handle)[0]
 
-    def _get_elastic_buffer(group, num_max_tokens_per_rank, hidden, num_topk):
-        buf = _FakeElasticBuffer(num_max_tokens_per_rank, physical_domain=physical_domain)
-        created_buffers.append(buf)
-        return buf
+    moe = ModuleType("megatron.core.transformer.moe")
+    moe.fused_a2a = SimpleNamespace(HAVE_DEEP_EP_V2=True, get_elastic_buffer=get_elastic_buffer)
+    td = moe.token_dispatcher = SimpleNamespace(_DeepepV2Manager=_BaseDeepepV2Manager)
+    monkeypatch.setitem(sys.modules, moe.__name__, moe)
+    assert install_deepep_v2_expanded()
+    return td, _BaseDeepepV2Manager, base_calls
 
-    fa_mod = ModuleType("megatron.core.transformer.moe.fused_a2a")
-    fa_mod.HAVE_DEEP_EP_V2 = True
-    fa_mod.get_elastic_buffer = _get_elastic_buffer
 
-    td_mod = ModuleType("megatron.core.transformer.moe.token_dispatcher")
-    td_mod._DeepepV2Manager = _BaseDeepepV2Manager
+@pytest.fixture(autouse=True)
+def _dispatch_environment(monkeypatch):
+    monkeypatch.setenv("EP_DISABLE_GIN", "1")
+    monkeypatch.delenv("DEEPEP_V2_MAX_TOKENS_PER_RANK", raising=False)
 
-    moe_pkg = ModuleType("megatron.core.transformer.moe")
-    moe_pkg.fused_a2a = fa_mod
-    moe_pkg.token_dispatcher = td_mod
+    def forbid_reduce(*args, **kwargs):
+        pytest.fail("Dispatch capacity must not require a per-step collective")
 
-    transformer_pkg = ModuleType("megatron.core.transformer")
-    transformer_pkg.moe = moe_pkg
-    core_pkg = ModuleType("megatron.core")
-    core_pkg.transformer = transformer_pkg
-    megatron_pkg = ModuleType("megatron")
-    megatron_pkg.core = core_pkg
-
-    for name, mod in (
-        ("megatron", megatron_pkg),
-        ("megatron.core", core_pkg),
-        ("megatron.core.transformer", transformer_pkg),
-        ("megatron.core.transformer.moe", moe_pkg),
-        ("megatron.core.transformer.moe.fused_a2a", fa_mod),
-        ("megatron.core.transformer.moe.token_dispatcher", td_mod),
-    ):
-        monkeypatch.setitem(sys.modules, name, mod)
-
-    return td_mod, _BaseDeepepV2Manager, created_buffers, base_calls
+    monkeypatch.setattr(torch.distributed, "all_reduce", forbid_reduce)
 
 
 def _make_config(**overrides):
@@ -164,231 +190,209 @@ def _make_config(**overrides):
     return SimpleNamespace(**defaults)
 
 
-def test_deepep_v2_expanded_default_off_and_no_global_gin_mutation(monkeypatch):
-    from relax.models.qwen3_8.ops.moe_deepep_v2_expanded import install_deepep_v2_expanded
-
-    td_mod, base_cls, _, _ = _install_fake_megatron(monkeypatch)
-    monkeypatch.delenv("RELAX_QWEN38_DEEPEP_V2_EXPANDED", raising=False)
-    monkeypatch.delenv("EP_DISABLE_GIN", raising=False)
-
-    assert install_deepep_v2_expanded() is False
-    assert td_mod._DeepepV2Manager is base_cls
-    assert "EP_DISABLE_GIN" not in os.environ
-
-    monkeypatch.setenv("RELAX_QWEN38_DEEPEP_V2_EXPANDED", "1")
-    monkeypatch.setenv("DEEPEP_V2_MAX_TOKENS_PER_RANK", "")
-    assert install_deepep_v2_expanded() is True
-    assert td_mod._DeepepV2Manager is not base_cls
-    assert "EP_DISABLE_GIN" not in os.environ
+def _manager(td, group, *, expanded=True, **kwargs):
+    config = _make_config(**kwargs)
+    if expanded:
+        config._relax_deepep_v2_expanded = True
+    mgr = td._DeepepV2Manager(group, 4, 2, 4 * group.size(), config)
+    mgr.token_indices = torch.tensor([[2, 0], [3, 2], [0, 2], [2, 3], [0, 2]])
+    mgr.token_probs = (torch.arange(1, 11).float().view(5, 2) / 16).requires_grad_()
+    return mgr
 
 
-@pytest.mark.parametrize(
-    ("env_det", "cfg_det", "expected_det"),
-    [
-        (None, False, False),
-        ("0", False, False),
-        ("1", False, True),
-        (None, True, True),
-        ("0", True, True),
-    ],
-)
-def test_deepep_v2_expanded_manager_dispatch_combine_and_determinism(
-    monkeypatch, env_det: str | None, cfg_det: bool, expected_det: bool
-):
-    from relax.models.qwen3_8.ops import moe_deepep_v2_expanded as mod
-
-    td_mod, _, created_buffers, base_calls = _install_fake_megatron(monkeypatch)
-    monkeypatch.setenv("RELAX_QWEN38_DEEPEP_V2_EXPANDED", "1")
-    monkeypatch.setenv("DEEPEP_V2_MAX_TOKENS_PER_RANK", "16")
-    if env_det is None:
-        monkeypatch.delenv("RELAX_QWEN38_DEEPEP_V2_DETERMINISTIC", raising=False)
-    else:
-        monkeypatch.setenv("RELAX_QWEN38_DEEPEP_V2_DETERMINISTIC", env_det)
-
-    def _forbid_all_reduce(*_args, **_kwargs):
-        pytest.fail("Configured DEEPEP_V2_MAX_TOKENS_PER_RANK must not trigger per-step all_reduce")
-
-    monkeypatch.setattr(mod.dist, "all_reduce", _forbid_all_reduce)
-    assert mod.install_deepep_v2_expanded() is True
-
-    mgr = td_mod._DeepepV2Manager(
-        _FakeGroup(8),
-        num_local_experts=2,
-        router_topk=2,
-        num_experts=16,
-        config=_make_config(deterministic_mode=cfg_det),
-    )
-    x = torch.randn(4, 8, dtype=torch.bfloat16, requires_grad=True)
-    probs = torch.rand(4, 2, dtype=torch.float32, requires_grad=True)
-    mgr.token_indices = torch.zeros(4, 2, dtype=torch.int64)
-    mgr.token_probs = probs
-
+def _expanded_forward(mgr, x):
     dispatched = mgr.dispatch(x)
-    permuted, permuted_probs = mgr.get_permuted_hidden_states_by_experts(dispatched)
-    restored = mgr.get_restored_hidden_states_by_experts(permuted)
-    combined = mgr.combine(restored)
+    out, out_probs = mgr.get_permuted_hidden_states_by_experts(dispatched)
+    counts = mgr.tokens_per_expert.tolist()
+    assert counts == [3, 0, 5, 2]
+    assert out is dispatched and out_probs.ndim == 1
+    assert out.shape[0] == out_probs.numel() == sum(counts)
+    chunks = [chunk.float() * (i + 1) for i, chunk in enumerate(out.split(counts))]
+    weighted = (torch.cat(chunks) * out_probs[:, None]).to(x.dtype)
+    restored = mgr.get_restored_hidden_states_by_experts(weighted)
+    assert restored is weighted
+    return mgr.combine(restored)
 
+
+def test_deepep_v2_expanded_nonuniform_routing_and_gradients(monkeypatch):
+    td, _, base_calls = _install_fake_megatron(monkeypatch)
+    mgr = _manager(td, _FakeGroup())
+    x = torch.arange(15, dtype=torch.bfloat16).view(5, 3).requires_grad_()
+    ref_x = x.detach().clone().requires_grad_()
+    ref_probs = mgr.token_probs.detach().clone().requires_grad_()
+
+    # Standard permute by expert, then unpermute into token/top-k slots before reducing.
+    slots = torch.zeros(5, 2, 3, dtype=x.dtype)
+    for expert in range(4):
+        rows, choices = torch.where(mgr.token_indices == expert)
+        values = ref_x[rows].float() * (expert + 1)
+        slots[rows, choices] = (values * ref_probs[rows, choices, None]).to(x.dtype)
+    expected = slots.sum(dim=1)
+    actual = _expanded_forward(mgr, x)
     assert not base_calls
-    assert len(created_buffers) == 1
-    buf = created_buffers[0]
-    assert buf.num_max_tokens_per_rank == 16
-    assert buf.deterministic is expected_det
-    assert buf.dispatch_calls == [{"do_expand": True, "num_max_tokens_per_rank": 16, "num_sms": 64, "handle": None}]
-    assert buf.combine_calls == [{"num_sms": 64, "has_weights": False}]
-    assert permuted is dispatched
-    assert permuted_probs.ndim == 1
-    assert restored is permuted
-    assert mgr.tokens_per_expert.tolist() == [4, 0]
-    torch.testing.assert_close(combined, x * 6.0, rtol=0.0, atol=0.0)
-
-    (combined.float().sum() + permuted_probs.sum()).backward()
-    assert x.grad is not None and probs.grad is not None
-    torch.testing.assert_close(x.grad, torch.full_like(x, 6.0), rtol=0.0, atol=0.0)
-    torch.testing.assert_close(probs.grad, torch.ones_like(probs), rtol=0.0, atol=0.0)
-    assert len(buf.dispatch_calls) == 2 and buf.dispatch_calls[1]["do_expand"] is True
-    assert len(buf.combine_calls) == 2 and buf.combine_calls[1]["has_weights"] is True
+    grad = torch.arange(1, 16, dtype=x.dtype).view_as(x)
+    actual.backward(grad)
+    expected.backward(grad)
+    for result, reference in ((actual, expected), (x.grad, ref_x.grad), (mgr.token_probs.grad, ref_probs.grad)):
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
 
 
-def test_deepep_v2_expanded_unset_capacity_syncs_across_ep_without_131072_cap(monkeypatch):
-    from relax.models.qwen3_8.ops import moe_deepep_v2_expanded as mod
+def test_deepep_v2_expanded_shared_buffer_isolated_across_managers(monkeypatch):
+    td, base_cls, _ = _install_fake_megatron(monkeypatch)
+    group = _FakeGroup()
+    x = torch.ones(5, 3, dtype=torch.bfloat16, requires_grad=True)
+    calls = ["dispatch", "combine", "combine backward", "dispatch backward"]
+    mgr = _manager(td, group, deterministic_mode=False)
+    out = _expanded_forward(mgr, x)
+    buf = mgr.buffer
+    assert buf.deterministic is True
+    out.sum().backward()
+    assert buf.calls == [(op, False) for op in calls]
+    assert buf.deterministic is True
 
-    td_mod, _, created_buffers, _ = _install_fake_megatron(monkeypatch)
-    monkeypatch.setenv("RELAX_QWEN38_DEEPEP_V2_EXPANDED", "1")
-    monkeypatch.setenv("DEEPEP_V2_MAX_TOKENS_PER_RANK", "")
+    standard = _manager(td, group, expanded=False)
+    assert type(standard) is base_cls
+    standard.combine(standard.dispatch(x))
+    assert standard.buffer is buf
+    assert buf.calls[-2:] == [("standard dispatch", True), ("standard combine", True)]
 
-    peer_max = 150000
-    all_reduce_calls = 0
+    deterministic = _manager(td, group, deterministic_mode=True)
+    _expanded_forward(deterministic, x).sum().backward()
+    assert deterministic.buffer is buf
+    assert buf.calls[-4:] == [(op, True) for op in calls]
+    assert buf.deterministic is True
 
-    def _fake_all_reduce(tensor, op=None, group=None):
-        nonlocal all_reduce_calls
-        all_reduce_calls += 1
-        assert op == mod.dist.ReduceOp.MAX
-        tensor.fill_(max(int(tensor.item()), peer_max))
-
-    monkeypatch.setattr(mod.dist, "all_reduce", _fake_all_reduce)
-    assert mod.install_deepep_v2_expanded() is True
-
-    mgr = td_mod._DeepepV2Manager(
-        _FakeGroup(8), num_local_experts=2, router_topk=2, num_experts=16, config=_make_config()
-    )
-    x = torch.randn(4, 8, dtype=torch.bfloat16)
-    mgr.token_indices = torch.zeros(4, 2, dtype=torch.int64)
-    mgr.token_probs = torch.rand(4, 2, dtype=torch.float32)
-
-    mgr.dispatch(x)
-    assert all_reduce_calls == 1
-    assert created_buffers[0].num_max_tokens_per_rank == 150000
-    assert created_buffers[0].dispatch_calls[0]["num_max_tokens_per_rank"] == 150000
+    # A different buffer default must also survive a deterministic manager.
+    buf.deterministic = False
+    _expanded_forward(deterministic, x).sum().backward()
+    assert buf.calls[-4:] == [(op, True) for op in calls]
+    assert buf.deterministic is False
 
 
-def test_deepep_v2_expanded_configured_capacity_rejects_overflow(monkeypatch):
-    from relax.models.qwen3_8.ops import moe_deepep_v2_expanded as mod
+@pytest.mark.parametrize("operation", ["dispatch", "combine", "combine backward", "dispatch backward"])
+def test_deepep_v2_expanded_restores_after_failure(monkeypatch, operation):
+    td, _, _ = _install_fake_megatron(monkeypatch)
+    mgr = _manager(td, _FakeGroup())
+    x = torch.ones(5, 3, dtype=torch.bfloat16, requires_grad=True)
+    buf = mgr._get_buffer(x)
+    buf.fail_on = operation
+    with pytest.raises(RuntimeError, match="transport failure"):
+        _expanded_forward(mgr, x).sum().backward()
+    assert buf.calls[-1] == (operation, False)
+    assert buf.deterministic is True
 
-    td_mod, _, _, _ = _install_fake_megatron(monkeypatch)
-    monkeypatch.setenv("RELAX_QWEN38_DEEPEP_V2_EXPANDED", "1")
-    monkeypatch.setenv("DEEPEP_V2_MAX_TOKENS_PER_RANK", "2")
-    assert mod.install_deepep_v2_expanded() is True
 
-    mgr = td_mod._DeepepV2Manager(
-        _FakeGroup(8), num_local_experts=2, router_topk=2, num_experts=16, config=_make_config()
-    )
-    mgr.token_indices = torch.zeros(4, 2, dtype=torch.int64)
-    mgr.token_probs = torch.rand(4, 2, dtype=torch.float32)
-    with pytest.raises(ValueError, match="DEEPEP_V2_MAX_TOKENS_PER_RANK=2"):
-        mgr.dispatch(torch.randn(4, 8, dtype=torch.bfloat16))
+@pytest.mark.parametrize("gin", [None, "0", "1"])
+def test_deepep_v2_expanded_requires_disabled_gin(monkeypatch, gin):
+    if gin is None:
+        monkeypatch.delenv("EP_DISABLE_GIN")
+    else:
+        monkeypatch.setenv("EP_DISABLE_GIN", gin)
+    td, _, _ = _install_fake_megatron(monkeypatch)
+    mgr = _manager(td, _FakeGroup())
+    mgr.dispatch(torch.ones(5, 3, dtype=torch.bfloat16))
+    assert os.getenv("EP_DISABLE_GIN") == gin
+    assert mgr.buffer.calls == ([("dispatch", False)] if gin == "1" else [("standard dispatch", True)])
 
 
 @pytest.mark.parametrize(
-    ("ep_size", "physical_domain", "dtype"),
+    ("batch", "parallel", "expected"),
     [
-        (16, (2, 8), torch.bfloat16),
-        (8, (2, 4), torch.bfloat16),
-        (8, (1, 8), torch.float32),
+        (
+            dict(
+                use_dynamic_batch_size=True,
+                loss_type="sft",
+                sft_oversize_strategy="drop",
+                max_tokens_per_gpu=17,
+                data_pad_size_multiplier=4,
+            ),
+            dict(tensor_model_parallel_size=2, context_parallel_size=4),
+            24,
+        ),
+        (dict(use_dynamic_batch_size=True, loss_type="sft", max_tokens_per_gpu=64), {}, None),
+        (
+            dict(use_dynamic_batch_size=True, max_tokens_per_gpu=17, data_pad_size_multiplier=4),
+            dict(tensor_model_parallel_size=2, sequence_parallel=True),
+            12,
+        ),
+        (dict(use_dynamic_batch_size=True, max_tokens_per_gpu=8, log_probs_max_tokens_per_gpu=20), {}, 20),
+        (dict(use_dynamic_batch_size=True), {}, None),
+        (dict(micro_batch_size=3, seq_length=11), dict(context_parallel_size=4), 9),
+        (
+            dict(micro_batch_size=3, seq_length=11),
+            dict(context_parallel_size=4, tensor_model_parallel_size=2, sequence_parallel=True),
+            5,
+        ),
+        (dict(micro_batch_size=2), {}, None),
     ],
-    ids=["ep16_multinode", "cross_node_ep8", "non_bf16"],
 )
-def test_deepep_v2_expanded_falls_back_cleanly(monkeypatch, ep_size: int, physical_domain: tuple[int, int], dtype):
-    from relax.models.qwen3_8.ops import moe_deepep_v2_expanded as mod
+def test_deepep_v2_expanded_derive_capacity(batch, parallel, expected):
+    assert derive_deepep_v2_max_tokens_per_rank(SimpleNamespace(**batch), SimpleNamespace(**parallel)) == expected
 
-    td_mod, _, created_buffers, base_calls = _install_fake_megatron(monkeypatch, physical_domain=physical_domain)
-    monkeypatch.setenv("RELAX_QWEN38_DEEPEP_V2_EXPANDED", "1")
-    monkeypatch.setenv("DEEPEP_V2_MAX_TOKENS_PER_RANK", "16")
-    assert mod.install_deepep_v2_expanded() is True
 
-    mgr = td_mod._DeepepV2Manager(
-        _FakeGroup(ep_size),
-        num_local_experts=2,
-        router_topk=2,
-        num_experts=ep_size * 2,
-        config=_make_config(),
-    )
-    mgr.token_indices = torch.zeros(4, 2, dtype=torch.int64)
-    mgr.token_probs = torch.rand(4, 2, dtype=torch.float32)
-    x = torch.randn(4, 8, dtype=dtype)
+@pytest.mark.parametrize(("env_cap", "derived", "expected"), [("", 12, 12), ("16", 12, 16), ("16", None, 16)])
+def test_deepep_v2_expanded_static_capacity(monkeypatch, env_cap, derived, expected):
+    monkeypatch.setenv("DEEPEP_V2_MAX_TOKENS_PER_RANK", env_cap)
+    td, _, base_calls = _install_fake_megatron(monkeypatch)
+    mgr = _manager(td, _FakeGroup(2), _relax_deepep_v2_max_tokens_per_rank=derived)
+    mgr.dispatch(torch.ones(5, 3, dtype=torch.bfloat16))
+    assert not base_calls
+    assert mgr.buffer.num_max_tokens_per_rank == expected
+    with pytest.raises(ValueError, match=f"exceeding capacity {expected}"):
+        mgr.dispatch(torch.ones(expected + 1, 3, dtype=torch.bfloat16))
 
-    h = mgr.dispatch(x)
+
+def test_deepep_v2_expanded_unbounded_ep_uses_standard_on_all_ranks(monkeypatch):
+    td, _, _ = _install_fake_megatron(monkeypatch)
+    for local_tokens in (2, 5):
+        mgr = _manager(td, _FakeGroup(2))
+        mgr.token_indices = mgr.token_indices[:local_tokens]
+        mgr.token_probs = mgr.token_probs[:local_tokens]
+        mgr.dispatch(torch.ones(local_tokens, 3, dtype=torch.bfloat16))
+        assert mgr.buffer.calls == [("standard dispatch", True)]
+
+
+@pytest.mark.parametrize(
+    ("ep_size", "physical_domain", "dtype", "config"),
+    [
+        (16, (2, 8), torch.bfloat16, {}),
+        (8, (2, 4), torch.bfloat16, {}),
+        (8, (1, 8), torch.float32, {}),
+        (8, (1, 8), torch.bfloat16, {"expert_tensor_parallel_size": 2}),
+        (8, (1, 8), torch.bfloat16, {"moe_apply_probs_on_input": True}),
+        (8, (1, 8), torch.bfloat16, {"fp8": "hybrid"}),
+    ],
+)
+def test_deepep_v2_expanded_falls_back_cleanly(monkeypatch, ep_size, physical_domain, dtype, config):
+    td, _, base_calls = _install_fake_megatron(monkeypatch, physical_domain=physical_domain)
+    mgr = _manager(td, _FakeGroup(ep_size), _relax_deepep_v2_max_tokens_per_rank=16, **config)
+    h = mgr.dispatch(torch.ones(5, 3, dtype=dtype))
     p, _ = mgr.get_permuted_hidden_states_by_experts(h)
-    r = mgr.get_restored_hidden_states_by_experts(p)
-    mgr.combine(r)
-
+    mgr.combine(mgr.get_restored_hidden_states_by_experts(p))
     assert base_calls == ["dispatch", "permute", "unpermute", "combine"]
-    for buf in created_buffers:
-        assert buf.dispatch_calls == []
-        assert buf.deterministic is True
+    assert mgr.buffer.calls == [("standard dispatch", True), ("standard combine", True)]
+    assert mgr.buffer.deterministic is True
 
 
-def test_deepep_v2_expanded_combine_replay_works_without_qsa_cp_and_isolates_inplace_add(monkeypatch):
-    """Verify `_Qwen38ExpandedCombine` replays when QSA_CP=0 and clones cached
-    output so downstream in-place `+= shared_output` cannot corrupt replay."""
-    from relax.models.qwen3_8 import qsa_cp
-    from relax.models.qwen3_8.ops.moe_deepep_v2_expanded import _Qwen38ExpandedCombine
-
-    calls: list[str] = []
-
-    class _FakeBuffer:
-        def combine(self, x, handle, num_sms=None, **kwargs):
-            calls.append("combine")
-            return x * 2.0, None, None
-
-        def dispatch(self, grad, handle=None, do_expand=True, num_sms=None, **kwargs):
-            calls.append("dispatch_bwd")
-            return grad * 2.0, None, None, None, None
-
-    handle = SimpleNamespace(num_sms=64)
-    buf = _FakeBuffer()
-
-    # 1. Without replay enabled, combine executes directly every call.
-    monkeypatch.setenv("RELAX_QWEN38_QSA_CP", "0")
-    monkeypatch.setenv("RELAX_QWEN38_QSA_RECOMPUTE_REPLAY", "0")
-    x = torch.randn(4, 8, requires_grad=True)
-    y = _Qwen38ExpandedCombine.apply(buf, x, handle, False, False)
-    torch.testing.assert_close(y, x * 2.0, rtol=0.0, atol=0.0)
-    assert calls == ["combine"]
-    y.sum().backward()
-    torch.testing.assert_close(x.grad, torch.full_like(x, 2.0), rtol=0.0, atol=0.0)
-    assert calls == ["combine", "dispatch_bwd"]
-
-    # 2. With QSA_CP=0 and RECOMPUTE_REPLAY=1, replay still engages and
-    #    in-place mutation on the first output must not pollute the replay output.
-    cached: dict[str, tuple[torch.Tensor]] = {}
-
-    def _fake_replay_output(kind, owner, build):
-        if kind not in cached:
-            cached[kind] = build()
-        return cached[kind]
-
-    monkeypatch.setenv("RELAX_QWEN38_QSA_CP", "0")
-    monkeypatch.setenv("RELAX_QWEN38_QSA_RECOMPUTE_REPLAY", "1")
-    monkeypatch.setattr(qsa_cp, "replay_output", _fake_replay_output, raising=False)
-    calls.clear()
-    x1 = torch.ones(4, 8, requires_grad=True)
-    y1 = _Qwen38ExpandedCombine.apply(buf, x1, handle, False, False)
-    # Simulate MoEFlexTokenDispatcher.combine_postprocess: hidden_states += shared_output
-    with torch.no_grad():
-        y1.add_(10.0)
-    y2 = _Qwen38ExpandedCombine.apply(buf, x1, handle, False, False)
-    torch.testing.assert_close(y2, torch.full_like(x1, 2.0), rtol=0.0, atol=0.0)
-    assert calls == ["combine"]
-    y2.sum().backward()
-    torch.testing.assert_close(x1.grad, torch.full_like(x1, 2.0), rtol=0.0, atol=0.0)
-    assert calls == ["combine", "dispatch_bwd"]
+def test_deepep_v2_expanded_qwen35_contract_after_install(monkeypatch):
+    _install_fake_megatron(monkeypatch)
+    # Load against the patched dispatcher without caching the fake base class in sys.modules.
+    q35 = runpy.run_module("relax.models.qwen3_5.deepep_expanded")
+    config = _make_config(use_transformer_engine_op_fuser=False, deterministic_mode=True)
+    mgr = q35["ExpandedManager"](_FakeGroup(8), 32, 8, 256, config)
+    assert type(mgr) is q35["ExpandedManager"]
+    mgr.token_indices = torch.arange(8).view(1, 8)
+    mgr.token_probs = torch.full((1, 8), 0.125, requires_grad=True)
+    x = torch.ones(1, 2048, dtype=torch.bfloat16, requires_grad=True)
+    with pytest.raises(AssertionError):
+        mgr.dispatch(x[:, :8])
+    buf = mgr._get_buffer(x)
+    buf.deterministic = False
+    out, probs = mgr.get_permuted_hidden_states_by_experts(mgr.dispatch(x))
+    assert mgr.handle.num_max_tokens_per_rank == q35["CAPACITY"] == 131072
+    combined = mgr.combine((out * probs[:, None]).to(x.dtype))
+    combined.sum().backward()
+    torch.testing.assert_close(combined, x)
+    torch.testing.assert_close(x.grad, torch.ones_like(x))
+    torch.testing.assert_close(mgr.token_probs.grad, torch.full_like(mgr.token_probs, 2048))
+    assert buf.calls == [(op, False) for op in ("dispatch", "combine", "combine backward", "dispatch backward")]

@@ -412,6 +412,12 @@ unset NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN
 if [[ -n "${RELAX_QWEN38_CP_QUAD_ZIGZAG:-}" ]]; then
     ENV_ARGS+=("RELAX_QWEN38_CP_QUAD_ZIGZAG=${RELAX_QWEN38_CP_QUAD_ZIGZAG}")
 fi
+# Explicit shell settings take precedence over the profile defaults above.
+for name in EP_DISABLE_GIN DEEPEP_V2_MAX_TOKENS_PER_RANK NCCL_NVLS_ENABLE NCCL_CUMEM_ENABLE; do
+    if [[ -n "${!name:-}" ]]; then
+        ENV_ARGS+=("${name}=${!name}")
+    fi
+done
 export "${ENV_ARGS[@]}"
 BASE_RUNTIME_ENV_JSON="${RUNTIME_ENV_JSON:-"{}"}"
 TRAIN_ENV_JSON=$(python3 - "${BASE_RUNTIME_ENV_JSON}" "${ENV_ARGS[@]}" <<'PYENV'

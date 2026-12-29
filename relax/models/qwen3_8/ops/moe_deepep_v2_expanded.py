@@ -1,33 +1,60 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Expanded DeepEP v2 manager for Qwen3.8 / Qwen4 BF16 MoE without
-permute/unpermute.
-
-When DeepEP v2 (`--moe-flex-dispatcher-backend deepepv2`) is selected on an
-intra-node NVLink EP domain (recipes set `EP_DISABLE_GIN=1`),
-`buffer.dispatch(..., do_expand=True)` directly outputs expert-permuted tokens
-and 1D aligned probabilities, eliminating `_indices_to_multihot`, `permute`, and
-`unpermute` while remaining strictly computation-equivalent. Sets
-`buffer.deterministic` from
-`RELAX_QWEN38_DEEPEP_V2_DETERMINISTIC or config.deterministic_mode` (default
-`False`, matching DeepEP v1's non-sorted receive semantics) to avoid Megatron's
-extra bucketize + stable sort + double-copy overhead.
-"""
+"""Per-config expanded DeepEP v2 dispatch for Qwen3.8 / Qwen4 BF16 MoE."""
 
 from __future__ import annotations
 
 import os
+from functools import cache
 from typing import Any
 
 import torch
-import torch.distributed as dist
 
-from relax.utils.env import Envs
+from relax.models.common.deepep_expanded import ExpandedCombine, ExpandedDispatch
 from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
 
 _EXPANDED_LOGGED = False
+
+
+def derive_deepep_v2_max_tokens_per_rank(args: Any, provider: Any) -> int | None:
+    """Derive a uniform dispatch bound before seeing any rank's packed tokens."""
+    tp_size = int(getattr(provider, "tensor_model_parallel_size", getattr(args, "tensor_model_parallel_size", 1)) or 1)
+    if getattr(args, "use_dynamic_batch_size", False):
+        if getattr(args, "loss_type", None) == "sft" and getattr(args, "sft_oversize_strategy", "keep") == "keep":
+            return None
+        budget = max(
+            int(getattr(args, "max_tokens_per_gpu", 0) or 0),
+            int(getattr(args, "log_probs_max_tokens_per_gpu", 0) or 0),
+        )
+        if budget <= 0:
+            return None
+        pad_unit = tp_size * max(1, int(getattr(args, "data_pad_size_multiplier", 1) or 1))
+        per_cp_cap = (budget + pad_unit - 1) // pad_unit * pad_unit
+    else:
+        batch = int(getattr(args, "micro_batch_size", 0) or 0)
+        length = int(getattr(args, "seq_length", 0) or 0)
+        if batch <= 0 or length <= 0:
+            return None
+        cp_size = int(getattr(provider, "context_parallel_size", getattr(args, "context_parallel_size", 1)) or 1)
+        per_cp_cap = (batch * length + cp_size - 1) // cp_size
+    if tp_size > 1 and getattr(provider, "sequence_parallel", getattr(args, "sequence_parallel", False)):
+        return (per_cp_cap + tp_size - 1) // tp_size
+    return per_cp_cap
+
+
+@cache
+def _log_gin_fallback() -> None:
+    logger.info("Expanded DeepEP v2 requires EP_DISABLE_GIN=1. Using standard DeepEP v2.")
+
+
+@cache
+def _log_capacity_fallback() -> None:
+    logger.warning(
+        "Using standard DeepEP v2 for unbounded batches. Set DEEPEP_V2_MAX_TOKENS_PER_RANK "
+        "to a uniform upper bound across the EP group to enable expanded dispatch."
+    )
 
 
 def _parse_optional_capacity(raw: str | None) -> int | None:
@@ -44,113 +71,13 @@ def _parse_optional_capacity(raw: str | None) -> int | None:
     return value
 
 
-def _event_args(buffer: Any, asynchronous: bool, allocate: bool) -> dict[str, Any]:
-    return {
-        "previous_event": buffer.capture() if asynchronous and allocate else None,
-        "async_with_compute_stream": asynchronous,
-        "allocate_on_comm_stream": allocate,
-    }
-
-
-class _Qwen38ExpandedDispatch(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, buffer, x, indices, probs, experts, capacity, sms, asynchronous, allocate):
-        out, _, out_probs, handle, event = buffer.dispatch(
-            x.contiguous(),
-            topk_idx=indices,
-            topk_weights=probs,
-            num_experts=experts,
-            num_max_tokens_per_rank=capacity,
-            expert_alignment=1,
-            num_sms=sms,
-            do_expand=True,
-            do_cpu_sync=True,
-            **_event_args(buffer, asynchronous, allocate),
-        )
-        if asynchronous:
-            event.current_stream_wait()
-        counts = tuple(handle.num_recv_tokens_per_expert_list)
-        ctx.buffer = buffer
-        ctx.handle = handle
-        ctx.asynchronous = asynchronous
-        ctx.allocate = allocate
-        ctx.set_materialize_grads(False)
-        return out, out_probs, handle, counts
-
-    @staticmethod
-    def backward(ctx, dx, dp, _handle, _counts):
-        if dx is None or dp is None:
-            raise RuntimeError("Qwen38ExpandedDispatch.backward requires both dx and dp")
-        gx, gp, event = ctx.buffer.combine(
-            dx.contiguous(),
-            ctx.handle,
-            topk_weights=dp.float().contiguous(),
-            num_sms=ctx.handle.num_sms,
-            **_event_args(ctx.buffer, ctx.asynchronous, ctx.allocate),
-        )
-        if ctx.asynchronous:
-            event.current_stream_wait()
-        return None, gx, None, gp, None, None, None, None, None
-
-
-class _Qwen38ExpandedCombine(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, buffer, x, handle, asynchronous, allocate):
-        def _run_combine() -> tuple[torch.Tensor]:
-            combined_out, _, event = buffer.combine(
-                x.contiguous(),
-                handle,
-                num_sms=handle.num_sms,
-                **_event_args(buffer, asynchronous, allocate),
-            )
-            if asynchronous:
-                event.current_stream_wait()
-            return (combined_out.detach(),)
-
-        replay_fn = None
-        if Envs.RELAX_QWEN38_QSA_RECOMPUTE_REPLAY:
-            from relax.models.qwen3_8 import qsa_cp
-
-            # Forward-compatibility guard while `qsa_cp.replay_output` is not
-            # yet on main; switch to a direct call once that PR merges.
-            replay_fn = getattr(qsa_cp, "replay_output", None)
-        if replay_fn is not None:
-            (out,) = replay_fn("moe_combine", _Qwen38ExpandedCombine, _run_combine)
-            # Clone to isolate the replay cache from downstream in-place
-            # `hidden_states += shared_output` (same contract as PR #1168).
-            out = out.detach().clone()
-        else:
-            (out,) = _run_combine()
-        ctx.buffer = buffer
-        ctx.handle = handle
-        ctx.asynchronous = asynchronous
-        ctx.allocate = allocate
-        return out
-
-    @staticmethod
-    def backward(ctx, grad):
-        out, _, _, _, event = ctx.buffer.dispatch(
-            grad.contiguous(),
-            handle=ctx.handle,
-            do_expand=True,
-            num_sms=ctx.handle.num_sms,
-            **_event_args(ctx.buffer, ctx.asynchronous, ctx.allocate),
-        )
-        if ctx.asynchronous:
-            event.current_stream_wait()
-        return None, out, None, None, None
-
-
 def install_deepep_v2_expanded() -> bool:
-    """Install Qwen3.8/Qwen4 expanded DeepEP v2 manager on Megatron's
-    `_DeepepV2Manager` when `RELAX_QWEN38_DEEPEP_V2_EXPANDED=1`."""
-    if not Envs.RELAX_QWEN38_DEEPEP_V2_EXPANDED:
-        return False
+    """Select expanded dispatch only for providers that opted in on their config."""
     from megatron.core.transformer.moe import fused_a2a as fa
     from megatron.core.transformer.moe import token_dispatcher as mcore_td
 
     if not getattr(fa, "HAVE_DEEP_EP_V2", False) or not callable(getattr(fa, "get_elastic_buffer", None)):
-        logger.warning("RELAX_QWEN38_DEEPEP_V2_EXPANDED requested, but DeepEP v2 is unavailable.")
+        logger.warning("Expanded dispatch requested, but DeepEP v2 is unavailable.")
         return False
 
     orig_cls = getattr(mcore_td, "_DeepepV2Manager", None)
@@ -162,10 +89,22 @@ def install_deepep_v2_expanded() -> bool:
     class Qwen38ExpandedDeepepV2Manager(orig_cls):
         _relax_qwen38_expanded = True
 
+        def __new__(cls, group, num_local_experts, router_topk, num_experts, config):
+            # Preserve subclasses such as Qwen3.5's lazily imported ExpandedManager.
+            if cls is Qwen38ExpandedDeepepV2Manager and not getattr(config, "_relax_deepep_v2_expanded", False):
+                return orig_cls(group, num_local_experts, router_topk, num_experts, config)
+            return super().__new__(cls)
+
         def __init__(self, group, num_local_experts, router_topk, num_experts, config):
             super().__init__(group, num_local_experts, router_topk, num_experts, config)
+            requested = bool(getattr(config, "_relax_deepep_v2_expanded", False))
+            gin_disabled = os.environ.get("EP_DISABLE_GIN") == "1"
+            if requested and not gin_disabled:
+                _log_gin_fallback()
+            self._qwen38_deterministic = bool(getattr(config, "deterministic_mode", False))
             self._qwen38_expand_enabled = (
-                Envs.RELAX_QWEN38_DEEPEP_V2_EXPANDED
+                requested
+                and gin_disabled
                 and not getattr(config, "fp8", None)
                 and not getattr(config, "fp4", None)
                 and not getattr(config, "moe_router_padding_for_quantization", False)
@@ -174,46 +113,32 @@ def install_deepep_v2_expanded() -> bool:
                 and getattr(config, "moe_expert_capacity_factor", None) is None
                 and getattr(config, "moe_router_dtype", None) == "fp32"
                 and group.size() <= 8
+                and getattr(config, "expert_tensor_parallel_size", 1) == 1
                 and num_experts == group.size() * num_local_experts
             )
             if hasattr(self, "max_tokens_per_rank"):
-                self._qwen38_configured_capacity = self.max_tokens_per_rank
+                static_capacity = self.max_tokens_per_rank
             else:
-                self._qwen38_configured_capacity = _parse_optional_capacity(
-                    os.environ.get("DEEPEP_V2_MAX_TOKENS_PER_RANK")
-                )
-            self._qwen38_dynamic_capacity = 0
-            self._qwen38_active_capacity = self._qwen38_configured_capacity or 0
+                static_capacity = _parse_optional_capacity(os.environ.get("DEEPEP_V2_MAX_TOKENS_PER_RANK"))
+            if static_capacity is None:
+                static_capacity = getattr(config, "_relax_deepep_v2_max_tokens_per_rank", None)
+            if self._qwen38_expand_enabled and group.size() > 1 and static_capacity is None:
+                self._qwen38_expand_enabled = False
+                _log_capacity_fallback()
+            self._qwen38_static_capacity = static_capacity
             self._qwen38_step_expanded = False
             self.dispatched_probs = None
 
-        def _resolve_capacity(self, hidden_states: torch.Tensor) -> int:
-            local_tokens = int(hidden_states.shape[0])
-            configured = self._qwen38_configured_capacity
-            if configured is not None:
-                if local_tokens > configured:
-                    raise ValueError(
-                        f"Qwen38ExpandedDeepepV2Manager input has {local_tokens} rows > "
-                        f"DEEPEP_V2_MAX_TOKENS_PER_RANK={configured}"
-                    )
-                return configured
-            # When DEEPEP_V2_MAX_TOKENS_PER_RANK is unset, agree on a shared
-            # high-water capacity across the EP group so packed ranks never
-            # diverge or hit a silent hardcoded cap.
-            local_target = max(local_tokens, self._qwen38_dynamic_capacity, 1)
-            if self.group is not None and self.group.size() > 1:
-                cap_tensor = torch.tensor([local_target], dtype=torch.int64, device=hidden_states.device)
-                dist.all_reduce(cap_tensor, op=dist.ReduceOp.MAX, group=self.group)
-                cap = int(cap_tensor.item())
-            else:
-                cap = local_target
-            self._qwen38_dynamic_capacity = cap
-            return cap
-
         def _get_buffer(self, hidden_states: torch.Tensor):
-            if not self._qwen38_expand_enabled:
+            if not self._qwen38_expand_enabled or hidden_states.dtype != torch.bfloat16:
                 return super()._get_buffer(hidden_states)
-            cap = self._resolve_capacity(hidden_states)
+            local_tokens = hidden_states.shape[0]
+            cap = self._qwen38_static_capacity or max(local_tokens, 1)
+            if local_tokens > cap:
+                raise ValueError(
+                    f"Expanded DeepEP v2 input has {local_tokens} rows, exceeding capacity {cap}. "
+                    "Increase DEEPEP_V2_MAX_TOKENS_PER_RANK."
+                )
             self.buffer = fa.get_elastic_buffer(
                 self.group,
                 num_max_tokens_per_rank=cap,
@@ -231,10 +156,6 @@ def install_deepep_v2_expanded() -> bool:
                     )
                     self._qwen38_expand_enabled = False
                     return self.buffer
-            if hasattr(self.buffer, "deterministic"):
-                self.buffer.deterministic = bool(
-                    Envs.RELAX_QWEN38_DEEPEP_V2_DETERMINISTIC or getattr(self.config, "deterministic_mode", False)
-                )
             buf_cap = getattr(self.buffer, "num_max_tokens_per_rank", None)
             self._qwen38_active_capacity = int(buf_cap) if isinstance(buf_cap, int) and buf_cap > 0 else cap
             return self.buffer
@@ -270,21 +191,21 @@ def install_deepep_v2_expanded() -> bool:
                     self.group.size(),
                     self.num_local_experts,
                     self.num_sms,
-                    getattr(buf, "deterministic", None),
+                    self._qwen38_deterministic,
                 )
-            hidden, self.dispatched_probs, self.handle, counts = _Qwen38ExpandedDispatch.apply(
+            hidden, self.dispatched_probs, self.handle = ExpandedDispatch.apply(
                 buf,
                 hidden_states,
                 self.token_indices,
                 probs,
                 self.num_experts,
-                cap,
                 self.num_sms,
-                async_finish,
-                allocate_on_comm_stream,
+                None,
+                (cap, async_finish, allocate_on_comm_stream),
+                self._qwen38_deterministic,
             )
             self._qwen38_step_expanded = True
-            self.tokens_per_expert = torch.tensor(counts, dtype=torch.long)
+            self.tokens_per_expert = torch.tensor(self.handle.num_recv_tokens_per_expert_list, dtype=torch.long)
             return hidden
 
         def get_permuted_hidden_states_by_experts(self, hidden_states: torch.Tensor):
@@ -309,12 +230,13 @@ def install_deepep_v2_expanded() -> bool:
                     async_finish=async_finish,
                     allocate_on_comm_stream=allocate_on_comm_stream,
                 )
-            out = _Qwen38ExpandedCombine.apply(
+            out = ExpandedCombine.apply(
                 self.buffer,
                 hidden_states,
                 self.handle,
                 async_finish,
                 allocate_on_comm_stream,
+                self._qwen38_deterministic,
             )
             self._qwen38_step_expanded = False
             self.handle = None

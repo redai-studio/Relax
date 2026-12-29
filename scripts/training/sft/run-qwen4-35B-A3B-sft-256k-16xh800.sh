@@ -169,7 +169,15 @@ env = {
     "CUBLASLT_HEURISTICS_CACHE_CAPACITY": "32768",
     "PYTORCH_ALLOC_CONF": "expandable_segments:True",
 }
-for name in ("NCCL_IB_DISABLE", "NCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME"):
+for name in (
+    "NCCL_IB_DISABLE",
+    "NCCL_SOCKET_IFNAME",
+    "GLOO_SOCKET_IFNAME",
+    "EP_DISABLE_GIN",
+    "DEEPEP_V2_MAX_TOKENS_PER_RANK",
+    "NCCL_NVLS_ENABLE",
+    "NCCL_CUMEM_ENABLE",
+):
     if name in os.environ:
         env[name] = os.environ[name]
 print(json.dumps(env))

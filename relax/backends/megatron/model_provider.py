@@ -536,9 +536,14 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
             or getattr(args, "dynamic_context_parallel", False)
         ):
             raise ValueError("Quad zigzag requires a Qwen packed THD provider with static per-document CP")
-    if _is_qwen38_provider(provider) and Envs.RELAX_QWEN38_DEEPEP_V2_EXPANDED:
-        from relax.models.qwen3_8.ops.moe_deepep_v2_expanded import install_deepep_v2_expanded
+    if _is_qwen38_provider(provider) and getattr(provider, "moe_flex_dispatcher_backend", None) == "deepepv2":
+        from relax.models.qwen3_8.ops.moe_deepep_v2_expanded import (
+            derive_deepep_v2_max_tokens_per_rank,
+            install_deepep_v2_expanded,
+        )
 
+        provider._relax_deepep_v2_expanded = True
+        provider._relax_deepep_v2_max_tokens_per_rank = derive_deepep_v2_max_tokens_per_rank(args, provider)
         install_deepep_v2_expanded()
     if _is_qwen38_provider(provider) and provider.context_parallel_size > 1:
         from relax.models.qwen3_8.gdn_cp import install as install_gdn_cp
