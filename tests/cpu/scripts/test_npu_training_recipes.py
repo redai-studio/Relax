@@ -125,8 +125,6 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
     script.parent.mkdir(parents=True)
     script.write_bytes((ROOT / recipe).read_bytes())
     (tmp_path / "scripts/entrypoint").symlink_to(ROOT / "scripts/entrypoint", target_is_directory=True)
-    (tmp_path / "fsdp_turbo").mkdir()
-    (tmp_path / "fsdp_turbo/__init__.py").touch()
     (tmp_path / "model.safetensors.index.json").touch()
     # A directory of shards is one valid SFT input. Leave expansion to the reader.
     shards = tmp_path / "shards"
@@ -138,6 +136,7 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
     ray.chmod(0o755)
     worker = {"GLOO_SOCKET_IFNAME": "worker0", "HCCL_CONNECT_TIMEOUT": "1800", "HCCL_BUFFSIZE": "192"}
     if mode == "external":
+        worker["ASCEND_OPP_PATH"] = str(tmp_path / "worker_opp")
         worker["ASCEND_CUSTOM_OPP_PATH"] = str(tmp_path / "worker_vendor")
         worker["HCCL_SOCKET_IFNAME"] = "rdma0"
     # Ray entrypoints supply generic defaults. External runtimes supply intentional worker settings.
@@ -145,7 +144,7 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
     if wrapped:
         runtime_vars.pop("HCCL_BUFFSIZE")
         runtime_vars["RELAX_PROPAGATE_ENV_VARS"] = "MASTER_ADDR"
-        runtime_vars["LD_LIBRARY_PATH"] = "/launcher/torch/lib"
+        runtime_vars.update(PATH="/launcher/bin", PYTHONPATH="/launcher/python", LD_LIBRARY_PATH="/launcher/torch/lib")
     allocator = "expandable_segments:False"
     result = subprocess.run(
         ["bash", script],
@@ -153,7 +152,14 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
             "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
             "RELAX_ENTRYPOINT_MODE": mode,
             "RAY_JOBS_ADDRESS": "unused",
-            "FSDP_TURBO_ROOT": os.path.relpath(tmp_path),
+            "FSDP_TURBO_ROOT": "/submit/checkout",
+            "PYTHONPATH": "/submit/checkout",
+            "LD_LIBRARY_PATH": "/submit/lib",
+            "ASCEND_OPP_PATH": "/submit/opp",
+            "ASCEND_HOME_PATH": "/submit/cann",
+            "ATB_HOME_PATH": "/submit/atb",
+            "HCCL_SOCKET_IFNAME": "",
+            "TP_SOCKET_IFNAME": "",
             "TURBO_CONFIG": str(ROOT / "configs/turbo_config/deepseek_v41_flash.yaml"),
             "MODEL_DIR": str(tmp_path),
             "DATA_PATH": str(shards),
@@ -178,9 +184,8 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
     assert env_vars["HCCL_SOCKET_IFNAME"] == ("rdma0" if mode == "external" else "worker0")
     assert env_vars["TP_SOCKET_IFNAME"] == "worker0"
     # Workers run in a different directory and inherit the CANN paths from their own Ray service.
-    checkout = Path(env_vars["FSDP_TURBO_ROOT"])
-    assert checkout.is_absolute() and checkout.samefile(tmp_path)
-    assert "LD_LIBRARY_PATH" not in env_vars
+    assert not {"FSDP_TURBO_ROOT", "PATH", "LD_LIBRARY_PATH", "ASCEND_HOME_PATH", "ATB_HOME_PATH"} & env_vars.keys()
+    assert "/submit/" not in env_vars["PYTHONPATH"] and "/launcher/" not in env_vars["PYTHONPATH"]
     # Reusing a detached Serve controller requires explicit forwarding of job overrides.
     forwarded = env_vars["RELAX_PROPAGATE_ENV_VARS"].split(",")
     assert {
@@ -191,11 +196,9 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
     } <= set(forwarded)
     if wrapped:
         assert "MASTER_ADDR" in forwarded
-    if "ASCEND_CUSTOM_OPP_PATH" in worker:
-        assert "ASCEND_CUSTOM_OPP_PATH" in forwarded
-    else:
-        assert "ASCEND_CUSTOM_OPP_PATH" not in env_vars
-        assert "ASCEND_CUSTOM_OPP_PATH" not in forwarded
+    for name in ("ASCEND_OPP_PATH", "ASCEND_CUSTOM_OPP_PATH"):
+        assert (name in forwarded) == (name in worker)
+        assert env_vars.get(name) == worker.get(name)
 
 
 def test_turbo_kv_cp_counts_shared_samples_only_for_deepseek_v41(tmp_path):
