@@ -133,6 +133,11 @@ if [[ ! -d "$data" && "$data" =~ \.(jsonl|parquet|ya?ml)$ && ! -s "$data" ]]; th
     echo "Missing training data: $data" >&2
     exit 1
 fi
+# Publishing into a DCP step would overwrite its completion marker.
+if [[ -n "$save" && -f "$save/.metadata" ]]; then
+    echo "--save points to a checkpoint step ($save). Use the experiment root or a new directory." >&2
+    exit 1
+fi
 # Rewinding into a populated run can overwrite its data cursors before the next model save fails.
 if [[ -e "$save" && ! "$save" -ef "$load" ]]; then
     first=$(find -H "$save" -mindepth 1 -print -quit)
