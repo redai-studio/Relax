@@ -64,6 +64,74 @@ index 66aea29..be36a31 100644
      ] = None
      cuda_graph_bs_prefill: A[
          Optional[List[int]],
+diff --git a/python/sglang/srt/configs/qwen4_exp.py b/python/sglang/srt/configs/qwen4_exp.py
+index fc956fc86f..54862756fa 100644
+--- a/python/sglang/srt/configs/qwen4_exp.py
++++ b/python/sglang/srt/configs/qwen4_exp.py
+@@ -1,3 +1,5 @@
++from copy import deepcopy
++
+ from transformers import PretrainedConfig
+
+ from sglang.srt.configs.qwen3_next import Qwen3NextConfig
+@@ -170,3 +172,57 @@ class Qwen4ExpConfig(PretrainedConfig):
+             self.text_config, "rope_parameters", {}
+         )
+         super().__init__(**kwargs, tie_word_embeddings=tie_word_embeddings)
++
++
++class Qwen4MoeConfig(Qwen4ExpConfig):
++    """Load published Qwen4 names into the existing BF16 runtime in memory.
++
++    Preserve source identity, but normalize runtime dispatch so PLE, GDN,
++    CUDA Graphs and weight loading use the same implementation as Qwen4-Exp.
++    This does not introduce FP4 K/V fake quantization.
++    """
++
++    model_type = "qwen4_moe"
++
++    @classmethod
++    def from_dict(cls, config_dict, **kwargs):
++        normalized = deepcopy(config_dict)
++        normalized.update(
++            model_type=Qwen4ExpConfig.model_type,
++            architectures=["Qwen4ExpForConditionalGeneration"],
++            source_model_type=cls.model_type,
++        )
++        for key, config_class in (
++            ("text_config", Qwen4ExpTextConfig),
++            ("vision_config", Qwen4ExpVisionConfig),
++        ):
++            nested = normalized.get(key)
++            if not isinstance(nested, dict):
++                raise ValueError(f"Qwen4 checkpoint requires a {key} dictionary")
++            nested["source_model_type"] = nested.get("model_type")
++            nested["model_type"] = config_class.model_type
++        return Qwen4ExpConfig.from_dict(normalized, **kwargs)
++
++
++class Qwen4MoeTextConfig(Qwen4ExpTextConfig):
++    model_type = "qwen4_moe_text"
++
++    @classmethod
++    def from_dict(cls, config_dict, **kwargs):
++        text_config = deepcopy(config_dict)
++        text_config.update(
++            model_type=Qwen4ExpTextConfig.model_type,
++            source_model_type=cls.model_type,
++        )
++        return Qwen4ExpConfig.from_dict(
++            {
++                "model_type": Qwen4ExpConfig.model_type,
++                "source_model_type": cls.model_type,
++                "architectures": ["Qwen4ExpForConditionalGeneration"],
++                "language_model_only": True,
++                # The runtime copies the outer setting back to the text config.
++                "tie_word_embeddings": text_config.get("tie_word_embeddings", False),
++                "text_config": text_config,
++            },
++            **kwargs,
++        )
 diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
 index 4537806..89cafc9 100644
 --- a/python/sglang/srt/entrypoints/http_server.py
@@ -1305,6 +1373,50 @@ index f0159d5..8156570 100644
 
          if weight_prefix == "w13":
              self._set_moe_dispatch_dtype(layer, "bf16")
+diff --git a/python/sglang/srt/hf_transformers/config.py b/python/sglang/srt/hf_transformers/config.py
+index 04a8876e97..6fc966dd11 100644
+--- a/python/sglang/srt/hf_transformers/config.py
++++ b/python/sglang/srt/hf_transformers/config.py
+@@ -173,6 +173,18 @@ def _try_load_speculators_qwen3_dense_config(model, config_dict, unused_kwargs):
+     return config
+
+
++def _qwen4_from_dict(config_dict, unused_kwargs):
++    # Keep runtime aliases local. The training process can also import
++    # Megatron, which must see the original HF model names.
++    model_type = config_dict.get("model_type")
++    if model_type not in ("qwen4_moe", "qwen4_moe_text"):
++        return None
++    from sglang.srt.configs.qwen4_exp import Qwen4MoeConfig, Qwen4MoeTextConfig
++
++    config_class = Qwen4MoeConfig if model_type == "qwen4_moe" else Qwen4MoeTextConfig
++    return config_class.from_dict(config_dict, **unused_kwargs)
++
++
+ def _try_load_longcat_config(
+     model, revision: Optional[str], config_dict: dict, **kwargs
+ ):
+@@ -241,6 +253,8 @@ class HfModelConfigParser(ModelConfigParserBase):
+         config = _try_load_speculators_qwen3_dense_config(
+             model, config_dict, unused_kwargs
+         )
++        if config is None:
++            config = _qwen4_from_dict(config_dict, unused_kwargs)
+         if config is None:
+             config = _try_load_longcat_config(
+                 model, revision, config_dict=config_dict, **kwargs
+@@ -296,7 +310,10 @@ class HfModelConfigParser(ModelConfigParserBase):
+         if is_ocr2:
+             config = DeepseekVLV2Config.from_pretrained(model, revision=revision)
+             _apply_deepseek_ocr_overrides(config, model)
+-        elif isinstance(config, DeepseekV41Config):
++        elif isinstance(config, DeepseekV41Config) or getattr(
++            config, "source_model_type", None
++        ) in ("qwen4_moe", "qwen4_moe_text"):
++            # A registry reload would discard the normalized runtime names.
+             config._name_or_path = model
+         elif config.model_type in ("lfm3", "lfm3_vl", "lfm3_audio", "lfm3_omni"):
+             from sglang.srt.configs.lfm3 import Lfm3Config
 diff --git a/python/sglang/srt/layers/dp_attention.py b/python/sglang/srt/layers/dp_attention.py
 index d13e31e..d722d93 100644
 --- a/python/sglang/srt/layers/dp_attention.py
@@ -1420,6 +1532,82 @@ index aa59ce4f22..5b770503f3 100644
              elif _needs_fp8_byte_view():
                  # A5 has neither an fp8 index nor an e8m0 cast, so both tables are
                  # read as bytes and the scale's float bits are built directly.
+diff --git a/python/sglang/srt/layers/hyperconnection.py b/python/sglang/srt/layers/hyperconnection.py
+index 864d554b76..a39ed11334 100644
+--- a/python/sglang/srt/layers/hyperconnection.py
++++ b/python/sglang/srt/layers/hyperconnection.py
+@@ -70,8 +70,10 @@ class GroupedGemmaRMSNorm(nn.Module):
+                 return grouped_gemma_rmsnorm(
+                     x, self.weight, self.group_size, self.variance_epsilon
+                 )
++        # The NPU compatibility layer can also report is_cuda.
+         if (
+-            self._jit_group_size is not None
++            not _is_npu
++            and self._jit_group_size is not None
+             and x.is_cuda
+             and x.dtype in (torch.bfloat16, torch.float16)
+         ):
+@@ -123,6 +125,13 @@ class GatedResidual(nn.Module):
+             self.hc_count = self.hc_count + 1
+         self.hidden_size = config.hidden_size
+         self.params_dtype = config.params_dtype
++        # The fused NPU kernels only implement the 4 x 2560, rank-320 layout.
++        # Qwen4-35B uses 4 x 2048, rank 256; keep its native path in BF16.
++        self._npu_hc_ok = (
++            _is_npu
++            and (self.hc_count, self.hidden_size, config.hc_lowrank) == (4, 2560, 320)
++            and config.params_dtype == torch.bfloat16
++        )
+
+         norm_dim = (
+             self.config.hidden_size * self.hc_count
+@@ -145,7 +154,7 @@ class GatedResidual(nn.Module):
+             )
+             # NPU HC mix uses an FP32 up weight. Store it in FP32 at load time
+             # so each decode step can reuse it without converting the whole matrix.
+-            resident_up = _is_npu and config.params_dtype == torch.bfloat16
++            resident_up = self._npu_hc_ok
+             self.input_mix_weight_up = nn.Linear(
+                 self.config.hc_lowrank,
+                 self.hc_count * self.hidden_size,
+@@ -202,7 +211,8 @@ class GatedResidual(nn.Module):
+             )
+             # hc_combine rejects other shapes; device and dtype are checked per call.
+             self._jit_combine_ok = (
+-                self.hidden_size % 8 == 0
++                not _is_npu
++                and self.hidden_size % 8 == 0
+                 and (self.hc_count * self.hidden_size) % 2048 == 0
+             )
+             vecs = self.hc_count * self.hidden_size // 8
+@@ -356,7 +366,7 @@ class GatedResidual(nn.Module):
+             hyper_input_normed = self.hc_norm(
+                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
+             ).flatten(-2)
+-        if _is_npu:
++        if self._npu_hc_ok:
+             from sgl_kernel_npu.operators.hyper_conn import hc_mix
+
+             mixed_input = hc_mix(
+@@ -400,7 +410,7 @@ class GatedResidual(nn.Module):
+             mixed_input = hc_mix(hyper_input_normed, *self._mix_flydsl_weights).to(
+                 self.params_dtype
+             )
+-        elif fused_hc_mix_supported(
++        elif not _is_npu and fused_hc_mix_supported(
+             hyper_input_normed,
+             self.input_mix_weight_down.weight,
+             self.input_mix_weight_up.weight,
+@@ -510,7 +520,7 @@ class GatedResidual(nn.Module):
+         if block_output.shape[0] == 0:
+             return hyper_input.to(self.params_dtype)
+
+-        if _is_npu:
++        if self._npu_hc_ok:
+             from sgl_kernel_npu.operators.hyper_conn import hc_combine
+
+             return hc_combine(
 diff --git a/python/sglang/srt/layers/moe/token_dispatcher/ascend_ops.py b/python/sglang/srt/layers/moe/token_dispatcher/ascend_ops.py
 index aa09b24b74..802c2c3a2a 100644
 --- a/python/sglang/srt/layers/moe/token_dispatcher/ascend_ops.py
@@ -1885,6 +2073,24 @@ index 75cb780..8d07cde 100644
 
 
  def reserve_rope_cache_for_long_sequences(model, model_config):
+diff --git a/python/sglang/srt/model_loader/weight_utils.py b/python/sglang/srt/model_loader/weight_utils.py
+index e0fa600d04..0d768825df 100644
+--- a/python/sglang/srt/model_loader/weight_utils.py
++++ b/python/sglang/srt/model_loader/weight_utils.py
+@@ -2027,8 +2027,11 @@ def initialize_dummy_weights(
+             param.fill_(127)
+             continue
+         if torch.is_floating_point(param):
+-            # Neutral FP4 global scales keep fused gate/up projections compatible.
+-            if name.endswith(("weight_scale_inv", "weight_scale_2")):
++            # BF16 Qwen4 refits omit the PLE scale. Keep its identity value
++            # during dummy initialization, alongside the neutral FP4 scales.
++            if name.endswith(
++                ("weight_scale_inv", "weight_scale_2", ".ple.ple_embedding.ngram_embedding.weight_scale")
++            ):
+                 param.fill_(1.0)
+                 continue
+             generator = torch.Generator(device=param.data.device)
 diff --git a/python/sglang/srt/models/deepseek_v2.py b/python/sglang/srt/models/deepseek_v2.py
 index c74961feb2..763f55efba 100644
 --- a/python/sglang/srt/models/deepseek_v2.py
@@ -2051,6 +2257,30 @@ index 5fc2b6d..469d0c8 100644
 
          return loaded_params
 
+diff --git a/python/sglang/srt/multimodal/processors/base_processor.py b/python/sglang/srt/multimodal/processors/base_processor.py
+index d6d0331432..31d9ef72da 100644
+--- a/python/sglang/srt/multimodal/processors/base_processor.py
++++ b/python/sglang/srt/multimodal/processors/base_processor.py
+@@ -1434,7 +1434,18 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
+                     f"expected list[int] input_ids, got {type(base_output.input_ids)}"
+                 )
+                 try:
+-                    counts = self.resolve_image_token_counts(raw_images)
++                    if (
++                        getattr(self, "model_type", None) == "qwen4_exp"
++                        and ret.get("image_grid_thw") is not None
++                    ):
++                        # Qwen4VLProcessor has no _get_num_multimodal_tokens.
++                        # Reuse its actual resized grid and keep the agent's text IDs.
++                        merge = self._processor.image_processor.merge_size
++                        counts = (
++                            ret["image_grid_thw"].prod(-1) // (merge * merge)
++                        ).tolist()
++                    else:
++                        counts = self.resolve_image_token_counts(raw_images)
+                     image_placeholder_token_id = mm_tokens.image_token_id
+                     if image_placeholder_token_id is None:
+                         raise ValueError(
 diff --git a/python/sglang/srt/observability/metrics_collector.py b/python/sglang/srt/observability/metrics_collector.py
 index 01e7aba..3f43369 100644
 --- a/python/sglang/srt/observability/metrics_collector.py
