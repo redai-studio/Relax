@@ -3283,14 +3283,14 @@ def build_turbo_model(args: Namespace, turbo_config, hf_config, *, tokenizer: An
         torch_dtype = dtype_map.get(str(raw_dtype).lower(), torch.bfloat16)
     logger.info(f"[fsdp_turbo] model.torch_dtype={raw_dtype!r} -> master dtype {torch_dtype}")
     if is_deepseek_v41:
-        from .checkpoint import validate_engram_checkpoint
+        from .checkpoint import capture_engram_checkpoint
         from .deepseek_v41 import PAD_MULTIPLE, build_model, forward_nll, load_weights
 
         model = build_model(args.hf_checkpoint, tokenizer, turbo_config, torch_dtype)
         _apply_param_freeze(model, args)
         turbo = FSDPTurbo(config=turbo_config, model=model)
-        validate_engram_checkpoint(args, turbo.model)
-        load_weights(turbo.model, args.hf_checkpoint)
+        with capture_engram_checkpoint(args, turbo.model) as digests:
+            load_weights(turbo.model, args.hf_checkpoint, engram_digests=digests)
         set_sft_model_options(turbo.model, SFTModelOptions(native_nll=forward_nll, pad_multiple=PAD_MULTIPLE))
     elif _is_kimi_k31(hf_config):
         turbo = _build_kimi_k31_turbo(args, turbo_config, torch_dtype)

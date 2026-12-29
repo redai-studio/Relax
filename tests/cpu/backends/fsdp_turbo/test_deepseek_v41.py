@@ -23,6 +23,8 @@ from relax.models.deepseekv41.assets import (
     FROZEN_BASE_RECORD,
     NATIVE_VISION_FILES,
     check_frozen_base,
+    engram_digest,
+    read_engram_digest,
     snapshot_frozen_base,
 )
 
@@ -85,8 +87,8 @@ def _write_engram_base(root: Path, tables: torch.nn.ModuleList, offset: int) -> 
         f"layers.{i}.engram.embed.weight": torch.cat([table.weight, torch.full_like(table.weight, 7 + i)]) + offset
         for i, table in enumerate(tables)
     }
-    # Different producer revisions can have identical file sizes, tensor shapes and mtimes.
-    save_file(weights, root / "tables.safetensors", metadata={"revision": str(offset)})
+    # The header, file size and mtime stay constant when only the table values change.
+    save_file(weights, root / "tables.safetensors")
     os.utime(root / "tables.safetensors", (100, 100))
     index = {"weight_map": dict.fromkeys(weights, "tables.safetensors")}
     (root / "model.safetensors.index.json").write_text(json.dumps(index))
@@ -203,7 +205,14 @@ def _resume_cached_engram(rank: int, root: Path) -> None:
         model.tables = torch.nn.ModuleList([torch.nn.Embedding.from_pretrained(torch.ones(2, 2))])
         model.tables[0].weight._engram_host_offload = True
         _write_engram_base(base, model.tables, offset=0)
-        checkpoint.validate_engram_checkpoint(args, model)
+
+        def load_local_rows() -> None:
+            with checkpoint.capture_engram_checkpoint(args, model) as blocks, Checkpoint(base) as reader:
+                reader.copy_rows(
+                    "layers.0.engram.embed.weight", model.tables[0].weight, 4, rank * 2, engram_digests=blocks
+                )
+
+        load_local_rows()
         shard = base / "tables.safetensors"
         payload = shard.read_bytes()
         shard.unlink()
@@ -218,7 +227,7 @@ def _resume_cached_engram(rank: int, root: Path) -> None:
         os.utime(shard, (200, 200 + rank))
         args.load = save
         model.weight.detach().zero_()
-        checkpoint.validate_engram_checkpoint(args, model)
+        load_local_rows()
         assert checkpoint.load_checkpoint(args, model, None, None, None) == 5
         torch.testing.assert_close(model.weight, expected)
 
@@ -231,21 +240,23 @@ def _resume_cached_engram(rank: int, root: Path) -> None:
         assert checkpoint.load_checkpoint(args, model, None, None, None) == 5
         torch.testing.assert_close(model.weight, expected)
 
-        # Only rank 1 sees a different header. All ranks must fail before DCP restores the projection.
+        # Only rank 1 sees different table values. All ranks must fail before DCP restores the projection.
         if rank:
-            _write_engram_base(base, model.tables, offset=1)
+            changed = bytearray(payload)
+            changed[-1] ^= 1
+            shard.write_bytes(changed)
         os.utime(shard, (200, 200))
         model.weight.detach().zero_()
         with pytest.raises(ValueError, match="base differs"):
-            checkpoint.validate_engram_checkpoint(args, model)
+            load_local_rows()
             checkpoint.load_checkpoint(args, model, None, None, None)
         assert not model.weight.count_nonzero()
 
         # A local read error must reach peers waiting for their collective.
         if rank:
             shard.unlink()
-        with pytest.raises(ValueError, match="rank 1.*FileNotFoundError"):
-            checkpoint.validate_engram_checkpoint(args, model)
+        with pytest.raises(RuntimeError, match="FileNotFoundError"):
+            load_local_rows()
     finally:
         dist.destroy_process_group()
 
@@ -399,6 +410,33 @@ def test_deepseek_v41_unsigned_fp4_experts_and_fp8_engram(tmp_path: Path) -> Non
         checkpoint.copy_rows("layers.1.engram.embed.weight", table, rows=2, start=1)
     torch.testing.assert_close(dest, torch.tensor([2.0, -3.0] * 16).reshape(1, 1, 32))
     torch.testing.assert_close(table, torch.full((1, 32), -1.25))
+
+
+def test_engram_digest_survives_repartitioning_and_detects_scale_edits(tmp_path: Path) -> None:
+    name = "layers.1.engram.embed.weight"
+    scale = "layers.1.engram.embed.scale"
+    rows = 16416
+    weights = {
+        name: torch.full((rows, 32), 0xB2, dtype=torch.uint8),
+        scale: torch.full((rows // 32, 1), 127, dtype=torch.uint8),
+    }
+    shard = tmp_path / "table.safetensors"
+    save_file(weights, shard)
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(weights, shard.name)})
+    )
+    # An unaligned split puts the same scale block on two different owners.
+    left, right = {}, {}
+    dest = torch.empty(rows, 32)
+    with Checkpoint(tmp_path) as reader:
+        reader.copy_rows(name, dest[:16383], rows, engram_digests=left)
+        reader.copy_rows(name, dest[16383:], rows, 16383, engram_digests=right)
+    torch.testing.assert_close(dest, torch.full_like(dest, -0.625))
+    original = read_engram_digest(tmp_path)
+    assert engram_digest([right, left]) == original
+    weights[scale][-1] = 128
+    save_file(weights, shard)
+    assert read_engram_digest(tmp_path) != original
 
 
 def test_deepseek_v41_shard_crossing_fp8_scale_boundary(tmp_path: Path) -> None:
