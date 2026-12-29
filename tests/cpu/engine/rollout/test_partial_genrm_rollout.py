@@ -12,6 +12,7 @@ import httpx
 import pytest
 from aiohttp import web
 
+from relax.backends.sglang.genrm_router import GenRMRoute
 from relax.engine.rewards import RewardExecutor
 from relax.engine.rollout import partial_genrm, replica_metrics, sglang_rollout
 from relax.engine.rollout.partial_genrm import PartialGenRM
@@ -63,7 +64,11 @@ async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(
         decode=lambda ids, **kwargs: "".join({1: "pre", 2: "fix"}[i] for i in ids),
         custom_rm_path=None,
     )
-    monkeypatch.setattr(state.partial_genrm, "_get_engine_urls", AsyncMock(return_value=["http://judge"]))
+    monkeypatch.setattr(
+        state.partial_genrm,
+        "_get_route",
+        AsyncMock(return_value=GenRMRoute("http://router", "judge", ("http://judge",), "test")),
+    )
     monkeypatch.setattr(sglang_rollout, "GenerateState", lambda args: state)
     monkeypatch.setattr(sglang_rollout.opd, "is_teacher_routing_enabled", lambda *args, **kwargs: False)
     monkeypatch.setattr(sglang_rollout.opd, "is_opd_enabled", lambda *args, **kwargs: False)
@@ -248,7 +253,7 @@ async def test_partial_genrm_abort_does_not_wait_for_generation_transport(monkey
         abort_event=asyncio.Event(), aborted=False, evaluating=0, protected_pendings=set(), pendings=set()
     )
     helper = PartialGenRM(args, state)
-    helper.engine_urls["__default__"] = [base]
+    helper.routes["__default__"] = GenRMRoute(base, "judge", (base,), "test")
     helper.tokenizers["__default__"] = SimpleNamespace(
         apply_chat_template=lambda *args, **kwargs: [10], eos_token_id=99
     )
@@ -320,6 +325,40 @@ def test_genrm_tail_only_counts_delivered_samples(monkeypatch):
     assert data["perf/genrm_calls/sum"] == 3
     assert data["perf/genrm_queue_time/coverage"] == pytest.approx(2 / 3)
     assert data["perf/genrm_queue_time/p95"] == pytest.approx(4.8)
+
+
+@pytest.mark.asyncio
+async def test_partial_genrm_counts_routed_requests_separately_from_engine_gauges(monkeypatch):
+    args = Namespace(genrm_elastic=False, reward_max_concurrency=4, sglang_router_ip="policy", sglang_router_port=80)
+    heads = ("http://first:8000", "http://second:8000")
+    manager = Mock()
+    manager.describe_genrm.remote = AsyncMock(
+        return_value={"current_replicas": 2, "engines": [{"url": url, "rank": i} for i, url in enumerate(heads)]}
+    )
+    manager.get_genrm_route.remote = AsyncMock(return_value=GenRMRoute("http://judge-router", "judge", heads, "test"))
+    sampler = ReplicaMetrics(args, manager)
+    judge = PartialGenRM(args, SimpleNamespace(abort_event=asyncio.Event()))
+    judge.managers["judge"] = manager
+    monkeypatch.setattr(partial_genrm, "_post", AsyncMock(return_value={"text": "ok"}))
+
+    def scrape(request):
+        if request.url.host == "policy":
+            return httpx.Response(200, json={"workers": []})
+        return httpx.Response(200, text=f"sglang:num_running_reqs {1 if request.url.host == 'first' else 3}")
+
+    try:
+        with genrm_metrics.collect_step() as step, genrm_metrics.observe_reward(Sample(index=1), resumed=False):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(scrape)) as client:
+                await sampler.poll(client)
+            await judge._score("judge", {})
+            await judge._score("judge", {})
+            data = sampler.metrics(step.request_counts())
+    finally:
+        await judge.aclose()
+    assert data["perf_detail/genrm/engine_0/num_running_reqs/mean"] == 1
+    assert data["perf_detail/genrm/engine_1/num_running_reqs/mean"] == 3
+    assert not any(k.startswith("perf_detail/genrm/engine_") and k.endswith("/requests") for k in data)
+    assert data["perf_detail/genrm/router/requests"] == 2
 
 
 @pytest.mark.asyncio

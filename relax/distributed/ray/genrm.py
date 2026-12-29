@@ -9,6 +9,7 @@ onload/offload) with GenRM-specific placement and engine wiring.
 
 import copy
 import logging
+import secrets
 import time
 from collections.abc import Callable
 from functools import partial
@@ -18,6 +19,7 @@ from uuid import uuid4
 import ray
 
 from relax.backends.sglang.genrm_config import genrm_engine_env_vars, genrm_inherits_rollout_config
+from relax.backends.sglang.genrm_router import GenRMRoute, ManagedGenRMRouter
 from relax.backends.sglang.sglang_engine import GenRMEngine
 from relax.core.node_group_affinity import (
     genrm_elastic_enabled,
@@ -36,6 +38,7 @@ from relax.distributed.ray.genrm_elastic import (
 from relax.distributed.ray.multi_engine_manager import MultiEngineManager, _is_engine_dead  # noqa: F401
 from relax.distributed.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, Lock
 from relax.utils.env import Envs
+from relax.utils.genrm_client import GenRMUnavailable
 from relax.utils.http_utils import init_http_client
 from relax.utils.logging_utils import get_logger
 from relax.utils.utils import get_ray_accelerator_kwargs
@@ -120,8 +123,7 @@ class _GenRMEnginePool(MultiEngineManager):
     def get_engine_hosts_ports(self):
         """Return a list of (host, port) tuples for each live genRM engine.
 
-        This is used by the GenRM service to send HTTP generation requests
-        directly to the underlying SGLang servers.
+        Elastic leases use physical endpoints. The fixed pool uses get_genrm_route.
 
         The host/port information is captured during engine initialization
         from the addr_and_ports dict passed to ``_allocate_engine_addr_and_ports``.
@@ -133,8 +135,7 @@ class _GenRMEnginePool(MultiEngineManager):
         and answer /generate with 404 -- so stride the same way the
         ``engines`` property does and return head nodes only.
 
-        The list is also compacted over dead engines, so callers must swap it
-        and any derived round-robin state together.
+        Dead engines are omitted.
         """
         return list(self._baseline_endpoints().values())
 
@@ -342,6 +343,8 @@ class _GenRMEnginePool(MultiEngineManager):
 class GenRMManager(_GenRMEnginePool):
     """Run baseline phase changes and elastic operations independently."""
 
+    _router: ManagedGenRMRouter | None = None
+
     def __init__(self, args, pg, bundle_offset: int = 0, port_window_index: int = 0):
         baseline_ports = _baseline_port_budget(args) if genrm_elastic_enabled(args) else None
         super().__init__(args, pg, bundle_offset, port_window_index, baseline_ports=baseline_ports)
@@ -358,12 +361,52 @@ class GenRMManager(_GenRMEnginePool):
             if genrm_elastic_enabled(args)
             else None
         )
+        if self._elastic is None:
+            self._router = ManagedGenRMRouter()
         self._publish_baseline(offloaded=False)
         self._maintenance_stop = Event()
         self._maintenance: Thread | None = None
 
     def get_genrm_engines_and_lock(self):
         return self.engines, self.genrm_engine_lock, self.num_new_engines
+
+    def get_genrm_route(self) -> GenRMRoute:
+        """Resolve one stable router per instance, including after onload recovery."""
+        if self._router is None:
+            raise RuntimeError("Elastic GenRM requests must use an engine lease")
+        if not self._onloaded:
+            raise GenRMUnavailable("GenRM engines are offloaded")
+        if self._router.running and self._router.route is not None:
+            return self._router.route
+        heads = [engine for engine in self.engines if engine is not None]
+        if not heads:
+            raise RuntimeError("No GenRM engines available")
+        worker_key = secrets.token_urlsafe(32)
+        workers = ray.get([head.get_genrm_worker.remote(worker_key) for head in heads], timeout=60)
+        relays, engines, models, widths = zip(*workers, strict=True)
+        if len(set(models)) != 1 or len(set(widths)) != 1:
+            raise RuntimeError("GenRM workers must agree on served model and attention DP size")
+        return self._router.start(
+            list(relays), worker_key=worker_key, model=models[0], dp_size=widths[0], engine_urls=engines, timeout=120
+        )
+
+    def _retire_engines(self, ranks: list[int]) -> None:
+        # A rebuilt head can move to another port. Never leave its old relay registered.
+        if ranks and self._router is not None:
+            self._router.pause()
+        super()._retire_engines(ranks)
+
+    def recover(self) -> set:
+        rebuilt = super().recover()
+        # A degraded pool may already be routing to the surviving heads.
+        if rebuilt and self._router is not None:
+            self._router.pause()
+        return rebuilt
+
+    def health_check(self) -> bool:
+        if self._router is not None and self._router.route is not None and not self._router.running:
+            return False
+        return super().health_check()
 
     def _publish_baseline(self, *, offloaded: bool) -> None:
         if self._elastic is not None:
@@ -374,10 +417,15 @@ class GenRMManager(_GenRMEnginePool):
 
     def onload(self, tags: list[str] | None = None) -> None:
         super().onload(tags)
+        if self._router is not None and any(head is not None for head in self.engines):
+            self.get_genrm_route()
         self._publish_baseline(offloaded=False)
 
     def offload(self) -> None:
-        # Stop routing first, then exclude any engines retired during release.
+        # Serve replicas cache the endpoint. Stop accepting requests before
+        # any head releases memory, including when all engines are healthy.
+        if self._router is not None:
+            self._router.pause()
         self._publish_baseline(offloaded=True)
         super().offload()
         self._publish_baseline(offloaded=True)
@@ -527,6 +575,8 @@ class GenRMManager(_GenRMEnginePool):
         self.stop_genrm_admission()
         closing = None
         try:
+            if self._router is not None:
+                self._router.stop()
             if self._elastic is not None:
                 manager = ray.get_runtime_context().current_actor
                 closing = manager.shutdown_elastic_replicas.remote(time.monotonic() + 60, force=force)

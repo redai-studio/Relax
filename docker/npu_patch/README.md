@@ -7,10 +7,10 @@ Target versions and commit pins are the `ARG *_COMMIT` values in `Dockerfile.npu
 | `megatron.patch`                   | Megatron-LM core_v0.18.0                  | TorchMemorySaver, optimizer step restore, local L2 norm, training argument fallback, MTP routing, NVRx compatibility and GDN THD context parallelism. Also handles optional routing replay, CPU parameter pinning and FP32 optimizer refresh on reload. |
 | `megatron-bridge.patch`            | Megatron-Bridge v0.5.0                    | OmegaConf/remove_non_pickleables fix + allow existing qwen3_asr registrations in Transformers + Qwen3VL `mtp_kwargs` pass-through to `_postprocess`                                                                                                     |
 | `megatron-adaptor.patch`           | MegatronAdaptor 26.2.0_core_r0.18.0       | profile argparse duplicate-registration guard                                                                                                                                                                                                           |
-| `transformer-engine-npu.patch`     | TransformerEngineNPU 26.2.0_release_v2.17 | ring-attention write-back fast path and THD Ulysses a2a shape/order handling                                                                                                                                                                            |
+| `transformer-engine-npu.patch`     | TransformerEngineNPU 26.2.0_release_v2.17 | ring-attention write-back, THD Ulysses a2a shape/order handling and a 256-split MoE row map                                                                                                                                                             |
 | `mindspeed-ops.patch`              | MindSpeed-Ops 26.2.0                      | GDN chunk-index cache and NT de-specialization                                                                                                                                                                                                          |
 | `sglang-npu.patch`                 | SGLang `9b4f4d02`                         | Adapt graph execution, DP routing, health checks, distributed weight updates, KV offload, BF16 MoE layout and PLE verification. Include GPT-OSS, DeepSeek V4.1, runtime I/O and Qwen4Exp vision support.                                                |
-| `sgl-kernel-npu.patch`             | sgl-kernel-npu `2415c348`                 | Forward graph arguments, handle paused TorchMemorySaver allocations, isolate the standard operator vendor for training and build DeepEP for Ascend910_9392.                                                                                             |
+| `sgl-kernel-npu.patch`             | sgl-kernel-npu `2415c348`                 | Forward graph arguments, handle paused TorchMemorySaver allocations, isolate the standard operator vendor for training, build DeepEP for Ascend910_9392 and support PLE widths of 8192 and 10240.                                                       |
 | `hyper-multicore-ready-init.patch` | hyper-multicore `1065f23`                 | ready-state initialization race fix                                                                                                                                                                                                                     |
 
 The Megatron patch supports `nvidia-resiliency-ext` 0.4.1 builds without `__version__`. Remove the NVRx fallback once all supported builds expose that attribute.
@@ -33,9 +33,25 @@ Qwen4 custom operators are built from `ops-transformer feature/qwen4_exp` (`9024
 
 `Dockerfile.npu` sets the Transformers version once through `TRANSFORMERS_VERSION`. It uses that version in MindSpeed-Bridge's `requirements.txt`, SGLang's `pyproject_npu.toml` and the final installation so `pip check` sees consistent metadata. The final image also pins `diffusers==0.43.0` and `tokenizers==0.23.3`. Runtime patches apply after dependency installation.
 
+## Qwen4 training and rollout on Ascend 910C
+
+SGLang loads `qwen4_moe` and `qwen4_moe_text` checkpoints through its Qwen4Exp parser. The mapping is local to SGLang so Megatron still sees the original model type. For pre-tokenized image prompts with `SGLANG_MM_AVOID_RETOKENIZE=1`, SGLang expands the placeholders from the processed image grid and preserves the original text token IDs.
+
+Qwen4-35B uses the native BF16 hyperconnection path (hidden size 2048, rank 256) and skips CUDA JIT normalization on NPU. The fused NPU mix and combine kernels still handle the 4 × 2560 BF16 layout with rank 320. Dummy initialization keeps the n-gram embedding scale at one because BF16 weight updates omit the scale. The PLE short convolution accepts 8192 or 10240 channels with dilation 3 and four taps.
+
+TransformerEngineNPU builds the MoE row map one source chunk at a time for 256 contiguous splits on NPU. Other layouts use the original kernel.
+
 ## DeepSeek V4.1 Flash GenRM on Ascend 910C
 
 Use the matching Relax checkout on every node. Enable the DeepSeek V4.1 Flash ModelSlim W4A8 optimizations only for supported Ascend 910C engines. The Qwen4Exp vision encoder automatically transfers its own image and video shards with this image.
+
+### Multimodal inference
+
+Build `docker/Dockerfile.npu` from this checkout and use a DeepSeek V4.1 Flash ModelSlim W4A8 checkpoint that includes the vision tower and processor. Use `--moe-a2a-backend ascend_ops` and omit `--language-model-only` for image inputs. AscendOps routes image tokens with the vision-specific expert bias. Prefill quantizes activations to INT8 before AllGather. A single local route preserves row order and sends the scale of each row for reuse during global routing. Decode uses low-latency dispatch.
+
+On 910C, `SGLANG_NPU_DSV41_FASTPATH=1` also fuses the final mHC multiply, add and BF16 conversion after FP32 batched matrix multiplication for the 4 × 5120 mHC residual. Large INT8 Engram lookups use 64-bit offsets and read only rows owned by the local shard. On NPU, Engram uses `torch.where` for image token IDs and local row indices to avoid INT64 `MaskedFill` during graph capture. Unsupported layouts retain the existing implementations.
+
+### Engine settings
 
 | Feature       | Engine settings                                                                                                                                                                                               |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

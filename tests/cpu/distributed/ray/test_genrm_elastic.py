@@ -541,19 +541,23 @@ def test_invalid_elastic_topology_fails_before_manager_creation(engine, rollout,
 async def test_genrm_generate_response_and_lease(monkeypatch, case, reply):
     from fastapi import HTTPException
 
-    from relax.components.genrm import GenerateRequest, GenRM
+    from relax.backends.sglang.genrm_router import GenRMRoute
+    from relax.components.genrm import GenerateRequest, GenRM, _RouteCache
 
     monkeypatch.setenv("GENRM_ENGINE_RETRY_ATTEMPTS", "2")
     # Use the component directly. Ray Serve owns the async ingress lifecycle.
     judge = object.__new__(GenRM.func_or_class.__mro__[1])
     judge._elastic = case != "fixed-malformed"
     judge._logger_instance = Mock()
-    judge._pick_engine = Mock(return_value=("judge", 0, *EXTRA))
+    judge._routes = {"judge": _RouteCache()}
     judge.instance_specs = {"judge": {"sampling_config": {}}}
     judge.tokenizers = {"judge": Mock(apply_chat_template=Mock(return_value=[1]))}
     manager = Mock()
     manager.admit_genrm_request.remote = AsyncMock(return_value=EXTRA)
     manager.finish_genrm_request.remote = AsyncMock(return_value=case == "forced")
+    manager.get_genrm_route.remote = AsyncMock(
+        return_value=GenRMRoute("http://router", "judge", ("http://head",), "test")
+    )
     judge.genrm_managers = {"judge": manager}
     content = [{"type": "image_url", "image_url": {}}] if case.startswith("image") else "score"
     request = GenerateRequest(messages=[{"role": "user", "content": content}], route_key="judge")
@@ -573,7 +577,11 @@ async def test_genrm_generate_response_and_lease(monkeypatch, case, reply):
             else:
                 assert error.value.status_code == 503 and error.value.headers["Retry-After"] == "1"
     assert engine.call_count == 1
-    if judge._elastic:
+    if not judge._elastic:
+        assert engine.call_args.args[0].url.host == "router"
+        manager.admit_genrm_request.remote.assert_not_awaited()
+    else:
+        manager.get_genrm_route.remote.assert_not_awaited()
         sent = engine.call_args.args[0]
         rid = sent.headers["x-relax-genrm-rid"]
         assert json.loads(sent.content)["rid"] == rid
