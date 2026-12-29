@@ -66,8 +66,10 @@ def test_deepseek_v41_decode_refreshes_captured_smla_tables() -> None:
 
 @pytest.mark.skipif(not hasattr(torch, "npu") or not torch.npu.is_available(), reason="Requires one Ascend 910C NPU")
 @torch.inference_mode()
-def test_deepseek_v41_decode_compacts_pairs_without_overwriting_live_rows() -> None:
-    from sglang.srt.hardware_backend.npu.dsv4.dsv41_decode import write_replay_rows
+def test_deepseek_v41_decode_compacts_pairs_without_overwriting_live_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sglang.srt.environ import envs
+    from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import DeepseekV4AscendAttnBackend
+    from sglang.srt.hardware_backend.npu.dsv4 import dsv41_decode
 
     # A padded replay has one fewer cache location than sequence lengths. The first row is idle and
     # slot 127 belongs to the reserved page. The two complete pairs must survive in request order.
@@ -82,7 +84,7 @@ def test_deepseek_v41_decode_compacts_pairs_without_overwriting_live_rows() -> N
         c2_loc=torch.empty_like(lengths),
     )
     ctx = SimpleNamespace(bs=8, live_seq_lens=lengths, fm=fm, forward_batch=SimpleNamespace(out_cache_loc=loc))
-    assert write_replay_rows(ctx, page_size=128)
+    assert dsv41_decode.write_replay_rows(ctx, page_size=128)
     assert fm.start_pos.tolist() == [0, 0, 1, 2, 3, 4, 5, 7]
     assert fm.seqused.tolist() == [0, 1, 1, 1, 1, 1, 1, 1]
     assert fm.positions_cmp_padding_c1.tolist() == [0, 0, 1, 2, 0, 4, 5, 0]
@@ -90,9 +92,25 @@ def test_deepseek_v41_decode_compacts_pairs_without_overwriting_live_rows() -> N
     assert fm.positions_cmp_padding_c2.tolist() == [0, 4, 0, 0, 0, 0, 0, 0]
     assert fm.c2_loc.tolist() == [66, 130, -1, -1, -1, -1, -1, -1]
 
+    # Disabling Sinkhorn must bypass the replay kernel even if decode remains enabled.
+    backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
+    backend._dsv4_has_low_ratio = True
+    backend._dsv4_unique_compress_ratios = [0, 1, 2]
+    backend.page_size = 128
+    ctx.has_compress = False
+    fm.c2_loc.fill_(-1)
+    with (
+        monkeypatch.context() as patch,
+        envs.SGLANG_NPU_DSV41_FUSE_SINKHORN.override(False),
+        envs.SGLANG_NPU_DSV41_FUSE_DECODE.override(True),
+    ):
+        patch.setattr(dsv41_decode, "write_replay_rows", lambda *_: pytest.fail("fused replay disabled"))
+        backend._refresh_graph_decode_rows(ctx)
+    assert fm.c2_loc.tolist() == [66, 130, -1, -1, -1, -1, -1, -1]
+
     # Reusing the captured buffers on an idle rank must clear both earlier writes.
     lengths.zero_()
-    assert write_replay_rows(ctx, page_size=128)
+    assert dsv41_decode.write_replay_rows(ctx, page_size=128)
     assert fm.c2_loc.tolist() == [-1] * 8
     assert fm.positions_cmp_padding_c2.tolist() == [0] * 8
 

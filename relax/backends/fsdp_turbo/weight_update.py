@@ -735,6 +735,7 @@ class FSDPTurboUpdateWeight:
     def __init__(self, args: Namespace, model: torch.nn.Module) -> None:
         self.args = args
         self.model = model
+        self._native_v41 = getattr(model, "forward_policy_log_probs", None) is not None
         self.weight_version = 0
         self.param_filter = WeightSyncFilter(args, [model])
         self._ple_tables_initialized = False
@@ -922,13 +923,12 @@ class FSDPTurboUpdateWeight:
 
     def _named_weights(self) -> Iterable[tuple[str, torch.Tensor]]:
         """Yield (name, tensor) pairs the rollout sync is allowed to send."""
-        native_policy = getattr(self.model, "forward_policy_log_probs", None) is not None
-        if native_policy and not _engine_retains_weights_across_offload(self.args):
+        if self._native_v41 and not _engine_retains_weights_across_offload(self.args):
             raise ValueError("DeepSeek V4.1 rollout offload requires --sglang-enable-weights-cpu-backup")
         for name, tensor in self.model.named_parameters():
             if self.param_filter.should_skip(name):
                 continue
-            if native_policy:
+            if self._native_v41:
                 # The HF checkpoint seeds both sides. The host Engram table is
                 # a local shard and cannot be materialized in the dense stream.
                 if not tensor.requires_grad:
@@ -937,6 +937,26 @@ class FSDPTurboUpdateWeight:
                 # the FSDPTurbo prefix and split packed experts by global id.
                 name = name.removeprefix("model.").replace(".ffn.experts.", ".mlp.experts.")
             yield name, tensor
+
+    def _dense_chunks(
+        self,
+        buffer_size_bytes: int,
+        device: torch.device,
+        *,
+        skip_experts: bool,
+        skip_raw_params: frozenset[str] | None,
+    ) -> Iterable[list[tuple[str, torch.Tensor]]]:
+        return _iter_weight_chunks(
+            self._named_weights,
+            buffer_size_bytes,
+            device,
+            # V4.1 retains FP32 mHC and attention sinks even in BF16 engines.
+            # Leave the cast to its loader for both native sync and P2P fallbacks.
+            None if self._native_v41 else _sglang_param_dtype(self.args),
+            skip_frozen=self._skip_frozen_params(),
+            skip_experts=skip_experts,
+            skip_raw_params=skip_raw_params,
+        )
 
     def _skip_frozen_params(self) -> bool:
         """Whether the steady-state dense/expert streams may omit frozen
@@ -1446,7 +1466,7 @@ class FSDPTurboUpdateWeight:
         # after pause/begin would strand them inside an open session.
         expert_stream = self._resolve_expert_sync_mode()
         device = make_current_torch_device()
-        v41_npu = device.type == "npu" and getattr(self.model, "forward_policy_log_probs", None) is not None
+        v41_npu = device.type == "npu" and self._native_v41
         whole_projection = expert_stream and v41_npu
         if whole_projection and (not _SYNC_CPU_SHM or self._expert_partition is not None):
             raise ValueError("V4.1 NPU expert sync requires matching EP groups and FSDPTURBO_SYNC_CPU_SHM=1")
@@ -1508,14 +1528,8 @@ class FSDPTurboUpdateWeight:
             settle_confirmed = bool(settled)
             with _wsync_stage(timings, "dense_stream_s"):
                 try:
-                    dense_iter = _iter_weight_chunks(
-                        self._named_weights,
-                        dense_bucket_bytes,
-                        device,
-                        _sglang_param_dtype(self.args),
-                        skip_frozen=self._skip_frozen_params(),
-                        skip_experts=expert_stream,
-                        skip_raw_params=skip_raw,
+                    dense_iter = self._dense_chunks(
+                        dense_bucket_bytes, device, skip_experts=expert_stream, skip_raw_params=skip_raw
                     )
                     for chunk in dense_iter:
                         # Materialize, serialize and gather the next window while the

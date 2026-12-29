@@ -2166,7 +2166,7 @@ index a0bfdee..94d89ab 100644
                  start_new_pages
              ] * self.page_size * need_new_pages
 diff --git a/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py b/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
-index f94fce7..e5f7c18 100644
+index f94fce7..2a7afec 100644
 --- a/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
 +++ b/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
 @@ -2134,6 +2134,7 @@ def _forward_low_ratio_attention(
@@ -2291,7 +2291,7 @@ index f94fce7..e5f7c18 100644
 
      def _build_dsv4_graph_replay_ctx(self, forward_batch: ForwardBatch):
          graph_mode = forward_batch.forward_mode
-@@ -3853,6 +3880,20 @@ def _refresh_graph_decode_rows(self, ctx) -> None:
+@@ -3853,6 +3880,21 @@ def _refresh_graph_decode_rows(self, ctx) -> None:
          paddings. Idle replays feed zero-length rows through the same
          formulas; the draft worker (empty ratio list) skips both halves.
          """
@@ -2301,6 +2301,7 @@ index f94fce7..e5f7c18 100644
 +            and 1 in self._dsv4_unique_compress_ratios
 +            and 2 in self._dsv4_unique_compress_ratios
 +            and not is_npu_arch35()
++            and envs.SGLANG_NPU_DSV41_FUSE_SINKHORN.get()
 +            and envs.SGLANG_NPU_DSV41_FUSE_DECODE.get()
 +        ):
 +            from sglang.srt.hardware_backend.npu.dsv4.dsv41_decode import (
@@ -2312,7 +2313,7 @@ index f94fce7..e5f7c18 100644
          fm = ctx.fm
          valid = ctx.live_seq_lens > 0
          positions_last = torch.clamp(ctx.live_seq_lens - 1, min=0)
-@@ -4623,6 +4664,7 @@ def forward(
+@@ -4623,6 +4665,7 @@ def forward(
          compress_ratio: int = 0,
          attn_sink: Optional[torch.Tensor] = None,
          save_kv_cache: bool = True,
@@ -2320,7 +2321,7 @@ index f94fce7..e5f7c18 100644
      ) -> torch.Tensor:
          # Generation-exclusive: V4.1 declares compress_ratios in (0, 1, 2),
          # V4 in (0, 4, 128); mixing them would route a ratio to an operator
-@@ -4646,7 +4688,7 @@ def forward(
+@@ -4646,7 +4689,7 @@ def forward(
              # V4.1 uses ds41.mixed_quant_sparse_flash_mla_dsl for every ratio:
              # both sides are explicit sparse indices, so ratio 0 included.
              return self._forward_low_ratio_attention(

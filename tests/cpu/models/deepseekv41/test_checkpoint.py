@@ -4,6 +4,8 @@
 dependencies."""
 
 import json
+import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -13,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from relax.models.deepseekv41.assets import NATIVE_VISION_FILES, vision_tensor_shapes
+from relax.models.deepseekv41.assets import NATIVE_VISION_FILES, read_safetensors_header, vision_tensor_shapes
 from relax.models.deepseekv41.checkpoint import validate_bf16_checkpoint
 
 
@@ -119,6 +121,27 @@ def test_rollout_offload_preserves_frozen_engram(tmp_path: Path, monkeypatch: py
         configure_policy(args, kwargs)
     kwargs["enable_weights_cpu_backup"] = True
     configure_policy(args, kwargs)
+
+
+def test_turbo_policy_checks_frozen_base_after_model_path_override(tmp_path: Path) -> None:
+    from relax.backends.sglang.deepseekv41.launch import configure_policy
+
+    actor = _checkpoint(tmp_path / "actor", vision=True)
+    replica = shutil.copytree(actor, tmp_path / "replica")
+    args = SimpleNamespace(hf_checkpoint=str(actor), train_backend="fsdp_turbo", debug_rollout_only=False)
+    configure_policy(args, {"model_path": str(replica)})
+
+    # Both checkpoints pass BF16 validation, but the frozen patch projection is never synchronized.
+    other = shutil.copytree(actor, tmp_path / "other")
+    shard = other / "model.safetensors"
+    header, offset = read_safetensors_header(shard)
+    with shard.open("r+b") as stream:
+        stream.seek(offset + header["vision.patch_embed.proj.weight"]["data_offsets"][0])
+        stream.write(struct.pack("<H", 0x3F80))
+    os.utime(shard, (1, 1))
+    assert validate_bf16_checkpoint(str(other))
+    with pytest.raises(ValueError, match="frozen base"):
+        configure_policy(args, {"model_path": str(other)})
 
 
 def test_cpu_engram_alone_cannot_preserve_offloaded_vision_policy(tmp_path: Path) -> None:

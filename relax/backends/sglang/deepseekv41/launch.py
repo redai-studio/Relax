@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 from collections.abc import MutableMapping
+from pathlib import Path
 
 from relax.utils.model_assets import get_local_model_assets, load_model_assets
 
@@ -81,7 +82,13 @@ def configure_policy(args: argparse.Namespace, kwargs: dict) -> None:
 
     is_v41 = validate_bf16_checkpoint(args.hf_checkpoint)
     if kwargs["model_path"] != args.hf_checkpoint:
-        is_v41 = validate_bf16_checkpoint(kwargs["model_path"], require_v41=is_v41)
+        policy_is_v41 = validate_bf16_checkpoint(kwargs["model_path"], require_v41=is_v41)
+        # Turbo never sends frozen vision or Engram weights, even on the first update.
+        if is_v41 and getattr(args, "train_backend", None) == "fsdp_turbo" and not args.debug_rollout_only:
+            identity = load_model_assets("deepseekv41").frozen_base_identity
+            if identity(Path(args.hf_checkpoint).resolve()) != identity(Path(kwargs["model_path"]).resolve()):
+                raise ValueError("DeepSeek V4.1 rollout must use the same frozen base as the FSDPTurbo actor.")
+        is_v41 = policy_is_v41
     if not is_v41:
         return
 

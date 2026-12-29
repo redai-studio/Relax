@@ -302,11 +302,23 @@ def _updater(overrides) -> wu.FSDPTurboUpdateWeight:
 
 
 def _dense_round(updater) -> list:
-    return list(
-        wu._iter_weight_chunks(
-            updater._named_weights, 1024, torch.device("cpu"), skip_frozen=updater._skip_frozen_params()
-        )
-    )
+    return list(updater._dense_chunks(1024, torch.device("cpu"), skip_experts=False, skip_raw_params=None))
+
+
+def test_v41_bf16_rollout_preserves_fp32_dense_weights() -> None:
+    model = torch.nn.Module()
+    model.forward_policy_log_probs = torch.nn.Identity()
+    model.model = torch.nn.Module()
+    model.model.hc_head_scale = torch.nn.Parameter(torch.tensor([1.001]))
+    model.model.attn = torch.nn.Module()
+    model.model.attn.attn_sink = torch.nn.Parameter(torch.tensor([-3.003]))
+    args = _retention_args(train_backend="fsdp_turbo", sglang_dtype="bfloat16")
+    updater = wu.FSDPTurboUpdateWeight(args, model)
+
+    received = dict(pair for chunk in _dense_round(updater) for pair in chunk)
+
+    torch.testing.assert_close(received["hc_head_scale"], model.model.hc_head_scale, rtol=0, atol=0)
+    torch.testing.assert_close(received["attn.attn_sink"], model.model.attn.attn_sink, rtol=0, atol=0)
 
 
 def test_v41_sync_requires_restorable_frozen_tables_and_maps_trainable_experts() -> None:
