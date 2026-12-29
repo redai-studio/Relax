@@ -8,7 +8,6 @@ from functools import partial
 from typing import Any
 
 from relax.hot_tune.megatron.nsys import NsysCapture, valid_options
-from relax.hot_tune.megatron.session import run_on_leader
 from relax.hot_tune.state import publish_json, request_file
 from relax.utils.logging_utils import get_logger
 
@@ -74,6 +73,10 @@ class TrainingProfile:
     def __init__(
         self, session: Any, end_step: int, capabilities: list[str], nsys_ranks: list[int] | None = None
     ) -> None:
+        # The HTTP control plane imports profile_specs without a training runtime.
+        from relax.hot_tune.megatron.session import run_on_leader
+
+        self._on_leader = partial(run_on_leader, session.group)
         self.nsys_index = 0
         self.session = session
         self.end_step = end_step
@@ -90,7 +93,7 @@ class TrainingProfile:
             self.directory.mkdir(mode=0o700, exist_ok=True)
             publish_json(self.directory / "capabilities.json", self.capabilities)
 
-        run_on_leader(session.group, initialize)
+        self._on_leader(initialize)
 
     def prepare(self, command: dict | None, step: int) -> None:
         if command is None:
@@ -112,7 +115,7 @@ class TrainingProfile:
 
     def write(self, receipt: dict) -> None:
         if "segment_step" not in receipt:
-            run_on_leader(self.session.group, lambda: self._publish(receipt))
+            self._on_leader(partial(self._publish, receipt))
 
     def _publish(self, receipt: dict) -> None:
         publish_json(request_file(self.directory, receipt["id"], "receipt"), receipt)
