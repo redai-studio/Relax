@@ -55,6 +55,11 @@ class JobUpdateState:
             receipt = read_json(self.staged_receipt)
             if receipt is not None:
                 state = self.read()
+                # Closing is terminal. If the owner exited before replacing
+                # state.json, complete its decision only for the exact old state.
+                if receipt.get("closing") and state == receipt.get("closing_from"):
+                    state = dict(state, closed=True, switching=False)
+                    publish_json(self.path, state)
                 if receipt["active_revision"] == state["active_revision"] and (
                     not receipt.get("closing") or state.get("closed")
                 ):
@@ -72,16 +77,16 @@ class JobUpdateState:
             publish_json(request_file(self.directory, item["id"], "receipt"), item)
         self.staged_receipt.unlink()
 
-    def _commit_state(self, state: dict, receipts: list[dict]) -> None:
-        if not receipts:
-            publish_json(self.path, state)
-            return
-        closing = state.get("closed", False)
-        staged = (
-            receipts[0]
-            if len(receipts) == 1 and not closing
-            else dict(active_revision=state["active_revision"], closing=closing, receipts=receipts)
-        )
+    def _commit_state(self, state: dict, receipts: list[dict], *, closing: bool = False) -> None:
+        if closing:
+            staged = dict(
+                active_revision=state["active_revision"], closing=True, closing_from=state, receipts=receipts
+            )
+            state = dict(state, closed=True, switching=False)
+        elif len(receipts) == 1:
+            staged = receipts[0]
+        else:
+            staged = dict(active_revision=state["active_revision"], receipts=receipts)
         publish_json(self.staged_receipt, staged)
         publish_json(self.path, state)
         self._publish_staged(staged)
@@ -178,4 +183,4 @@ class JobUpdateState:
                             "error": "The update session is closed",
                         },
                     )
-            self._commit_state(dict(state, closed=True, switching=False), receipts)
+            self._commit_state(state, receipts, closing=True)

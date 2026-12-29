@@ -122,9 +122,8 @@ def test_unused_candidate_rolled_back(job):
     assert model[0](3) == 3
 
 
-def test_failed_restore_stops_session(job, monkeypatch):
-    from unittest.mock import Mock
-
+@pytest.mark.parametrize("interrupt_close", [False, True])
+def test_failed_restore_stops_session(job, monkeypatch, interrupt_close):
     from relax.hot_tune.megatron.profile import TrainingProfile
     from relax.hot_tune.state import read_json
 
@@ -135,6 +134,16 @@ def test_failed_restore_stops_session(job, monkeypatch):
     session.profile.prepare(dict(id="a" * 32, profiler="torch", ranks=None, options={}, num_steps=1), 1)
     handle = Mock()
     monkeypatch.setattr(torch.profiler, "profile", lambda **kwargs: handle)
+    if interrupt_close:
+        replace = os.replace
+
+        def interrupt_once(source, destination):
+            if destination == session.job_state.path:
+                monkeypatch.setattr(os, "replace", replace)
+                raise OSError("interrupted close")
+            return replace(source, destination)
+
+        monkeypatch.setattr(os, "replace", interrupt_once)
     gather = dist.all_gather_object
     admission = []
 
@@ -146,12 +155,18 @@ def test_failed_restore_stops_session(job, monkeypatch):
         return gather(*args, **kwargs)
 
     monkeypatch.setattr(dist, "all_gather_object", check_admission)
-    with pytest.raises(RuntimeError, match="rollback failed"), session.profile.capture(1):
+    with (
+        pytest.raises(RuntimeError, match="interrupted close" if interrupt_close else "rollback failed"),
+        session.profile.capture(1),
+    ):
         session.after_step()
     assert admission == [409]
     assert read_json(session.directory / "pending.json")["id"] == identifier
     handle.stop.assert_called_once()
     assert control.status(identifier)["phase"] == "in_doubt"
+    with pytest.raises(HTTPException) as error:
+        control.rollback(identifier, {"expected_revision": 1}, None)
+    assert error.value.status_code == 409
     assert session.closed
 
 
