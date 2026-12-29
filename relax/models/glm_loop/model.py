@@ -10,6 +10,7 @@ import torch
 from megatron.bridge.models.glm5next.glm53flash_bridge import GLM53FlashModel
 from megatron.bridge.models.glm_moe_dsa.glm5_hybrid import GLMHybridStack
 from megatron.core import tensor_parallel
+from megatron.core.tensor_parallel.mappings import all_to_all_hp2sp, all_to_all_sp2hp
 from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention, dsa_layout
 from megatron.core.transformer.experimental_attention_variant.ops.tilelang_dsa import (
     run_fused_absorbed_sparse_attention,
@@ -33,22 +34,36 @@ class PackedRotaryEmbedding(nn.Module):
 
 
 class LoopAttention(DSAttention):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.query_group = self.pg_collection.tp if Envs.RELAX_GLM54_DSA_QUERY_SPLIT else None
+
     def forward(self, query: Tensor, key: Tensor, *, packed_seq_params: Any, **kwargs: Any) -> Tensor:
         packed = packed_seq_params
         if packed.prefix_kv is None:
             packed.first_kv = key
-            return super().forward(query, key, packed_seq_params=packed, **kwargs)
+            # The independent indexer needs all query rows for its auxiliary loss.
+            if not self.skip_topk or self.query_group is None:
+                return super().forward(query, key, packed_seq_params=packed, **kwargs)
 
-        # A shared layer reads its group's indices but always its own first-pass KV.
-        topk = self._get_index_share_topk_holder(packed)[self.source_layer]
-        indices = two_bank_indices(topk, packed.glm_starts, packed.glm_window)
+        indices = self._get_index_share_topk_holder(packed)[self.source_layer]
+        if packed.prefix_kv is not None:
+            indices = two_bank_indices(indices, packed.glm_starts, packed.glm_window)
+            key = torch.cat((packed.prefix_kv, key))
         query, _ = dsa_layout.ensure_sbhd(query, "query")
-        banks, _ = dsa_layout.ensure_sbhd(torch.cat((packed.prefix_kv, key)), "key")
-        latent = run_fused_absorbed_sparse_attention(
-            query, banks, indices, self.softmax_scale, self.config.kv_lora_rank
-        )
+        key, _ = dsa_layout.ensure_sbhd(key, "key")
+        group = self.query_group
+        rows, _, heads, dim = query.shape
+        if group is not None:
+            # Trade head shards for THD query rows. KV already spans the full sequence
+            # and its sequence-parallel gather reduces dKV across TP in backward.
+            query = all_to_all_hp2sp(query.flatten(1), group).view(rows // group.size(), 1, -1, dim)
+            indices = indices.chunk(group.size(), dim=1)[group.rank()]
+        latent = run_fused_absorbed_sparse_attention(query, key, indices, self.softmax_scale, self.config.kv_lora_rank)
         if latent is None:
-            raise RuntimeError("GLM-5.4 requires TileLang absorbed sparse attention for the second pass")
+            raise RuntimeError("GLM-5.4 requires TileLang absorbed sparse attention")
+        if group is not None:
+            latent = all_to_all_sp2hp(latent.flatten(1), group).view(rows, 1, heads, -1)
         out = torch.einsum("sbhc,hdc->sbhd", latent, kwargs["up_v_weight"]).flatten(2)
         return out.squeeze(1) if kwargs["x"].ndim == 2 else out
 
