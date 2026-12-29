@@ -411,7 +411,7 @@ index e75489d..6de5eba 100644
  
          def _on_get_saved_tensor(tensor) -> torch.Tensor:
 diff --git a/fsdp_turbo/models/qwen/modeling_qwen4_exp.py b/fsdp_turbo/models/qwen/modeling_qwen4_exp.py
-index 3a9387e..baac4e9 100644
+index 3a9387e..018ef07 100644
 --- a/fsdp_turbo/models/qwen/modeling_qwen4_exp.py
 +++ b/fsdp_turbo/models/qwen/modeling_qwen4_exp.py
 @@ -46,6 +46,7 @@ Overrides, by concern:
@@ -982,7 +982,7 @@ index 3a9387e..baac4e9 100644
          if (input_ids is None) ^ (inputs_embeds is not None):
              raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
  
-@@ -968,10 +1119,17 @@ class Qwen4ExpModel(HFQwen4ExpModel):
+@@ -968,10 +1119,39 @@ class Qwen4ExpModel(HFQwen4ExpModel):
                  video_grid_thw=video_grid_thw,
                  inputs_embeds=inputs_embeds,
                  attention_mask=attention_mask,
@@ -998,10 +998,32 @@ index 3a9387e..baac4e9 100644
 +                .expand(inputs_embeds.size(0), -1)
 +            )
 +
++        if (
++            cp_size == 1
++            and not isinstance(attention_mask, dict)
++            and str(getattr(text_config, "qsa_implementation", "eager")).lower().strip() == "triton"
++        ):
++            # Local QSA needs a dense causal mask instead of the HF indexer's prefix counts.
++            attention_mask = {
++                "indexed_attention": create_causal_mask(
++                    config=text_config,
++                    inputs_embeds=inputs_embeds,
++                    attention_mask=attention_mask,
++                    cache=past_key_values,
++                    position_ids=position_ids[0] if position_ids.ndim == 3 else position_ids,
++                    allow_is_causal_skip=False,
++                ),
++                "linear_attention": (
++                    attention_mask[:, -inputs_embeds.shape[1] :]
++                    if attention_mask is not None and attention_mask.ndim == 2
++                    else None
++                ),
++            }
++
          if cp_size > 1:
              if not any(
                  getattr(module.forward, "_qwen4_qsa_ulysses", False) for module in self.language_model.modules()
-@@ -980,6 +1138,7 @@ class Qwen4ExpModel(HFQwen4ExpModel):
+@@ -980,6 +1160,7 @@ class Qwen4ExpModel(HFQwen4ExpModel):
              # Keep the global validity mask lightweight. The dedicated QSA forward
              # gathers only compressed block keys and the selected-token KV; passing
              # a mapping also prevents Transformers from constructing a local S^2 mask.
@@ -1009,7 +1031,7 @@ index 3a9387e..baac4e9 100644
              full_validity = attention_mask
              if full_validity is None:
                  full_validity = torch.ones(inputs_embeds.shape[:2], dtype=torch.bool, device=inputs_embeds.device)
-@@ -1000,6 +1159,7 @@ class Qwen4ExpModel(HFQwen4ExpModel):
+@@ -1000,6 +1181,7 @@ class Qwen4ExpModel(HFQwen4ExpModel):
                  group=cp_group,
              )
              attention_mask = {
@@ -1017,7 +1039,7 @@ index 3a9387e..baac4e9 100644
                  "full_attention": full_validity,
                  "linear_attention": attention_mask,
              }
-@@ -1018,14 +1178,14 @@ class Qwen4ExpModel(HFQwen4ExpModel):
+@@ -1018,14 +1200,14 @@ class Qwen4ExpModel(HFQwen4ExpModel):
              input_ids=None,
              position_ids=position_ids,
              attention_mask=attention_mask,
@@ -1034,7 +1056,7 @@ index 3a9387e..baac4e9 100644
  
  
  def _shift_and_align_labels(labels, hidden_states, group, ignore_index=-100):
-@@ -1059,6 +1219,9 @@ class Qwen4ExpChunkedLMHead(nn.Linear):
+@@ -1059,6 +1241,9 @@ class Qwen4ExpChunkedLMHead(nn.Linear):
      """
  
      _fsdp_turbo_chunk_loss_head = True
@@ -1044,7 +1066,7 @@ index 3a9387e..baac4e9 100644
  
      def __init__(self, hidden_size: int, vocab_size: int, kernel: Callable, loss_forward: Callable) -> None:
          super().__init__(hidden_size, vocab_size, bias=False)
-@@ -1073,6 +1236,7 @@ class Qwen4ExpChunkedLMHead(nn.Linear):
+@@ -1073,6 +1258,7 @@ class Qwen4ExpChunkedLMHead(nn.Linear):
          *,
          chunk_loss_labels: torch.Tensor | None = None,
          chunk_loss_size: int = 512,
@@ -1052,7 +1074,7 @@ index 3a9387e..baac4e9 100644
      ) -> torch.Tensor:
          """Return logits, a local main-loss sum, or a globally normalized MTP loss."""
          group = None
-@@ -1097,12 +1261,37 @@ class Qwen4ExpChunkedLMHead(nn.Linear):
+@@ -1097,12 +1283,37 @@ class Qwen4ExpChunkedLMHead(nn.Linear):
              {"shift_labels": label_chunk, "alpha": alpha, "reduction": "sum", "ignore_index": -100}
              for label_chunk in torch.split(aligned_labels, chunk_loss_size, dim=1)
          ]
@@ -1091,7 +1113,7 @@ index 3a9387e..baac4e9 100644
  @register_model("qwen4_exp")
  class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
      """Qwen4ExpForConditionalGeneration with fused modules and MTP support.
-@@ -1125,7 +1314,14 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1125,7 +1336,14 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
          self.model = Qwen4ExpModel(config)
          text_config = config.text_config
          self.enable_chunk_loss = getattr(text_config, "enable_chunk_loss", False)
@@ -1107,7 +1129,7 @@ index 3a9387e..baac4e9 100644
              # Do not pass Python callables through ``from_pretrained``.  Newer
              # Transformers versions forward unknown kwargs while constructing
              # the generation config, where a function cannot be JSON encoded.
-@@ -1141,7 +1337,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1141,7 +1359,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
                  text_config.hidden_size, text_config.vocab_size, chunk_loss_kernel, chunk_loss_forward
              )
          else:
@@ -1116,7 +1138,7 @@ index 3a9387e..baac4e9 100644
          self.post_init()
  
          text_config = getattr(config, "text_config", config)
-@@ -1247,10 +1443,9 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1247,10 +1465,9 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
              loss=loss,
              aux_loss=aux_loss,
              logits=None,
@@ -1128,7 +1150,7 @@ index 3a9387e..baac4e9 100644
              router_logits=outputs.router_logits,
          )
  
-@@ -1263,6 +1458,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1263,6 +1480,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
          past_key_values: Cache | None = None,
          inputs_embeds: torch.Tensor | None = None,
          labels: torch.LongTensor | None = None,
@@ -1136,7 +1158,7 @@ index 3a9387e..baac4e9 100644
          pixel_values: torch.Tensor | None = None,
          pixel_values_videos: torch.Tensor | None = None,
          image_grid_thw: torch.LongTensor | None = None,
-@@ -1272,13 +1468,17 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1272,13 +1490,17 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
          **kwargs: Unpack[TransformersKwargs],
      ) -> Qwen4ExpCausalLMOutputWithPast | tuple:
          """Compute the main LM loss and optional MTP losses from one backbone pass."""
@@ -1155,7 +1177,7 @@ index 3a9387e..baac4e9 100644
              pixel_values=pixel_values,
              pixel_values_videos=pixel_values_videos,
              image_grid_thw=image_grid_thw,
-@@ -1287,64 +1487,60 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1287,64 +1509,60 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
              logits_to_keep=logits_to_keep,
          )
          self._last_mtp_loss = None
@@ -1261,7 +1283,7 @@ index 3a9387e..baac4e9 100644
              cache_position=kwargs.get("cache_position"),
              logits_to_keep=kwargs.get("logits_to_keep", 0),
              **{
-@@ -1362,12 +1558,14 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1362,12 +1580,14 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
                  )
              },
          )
@@ -1277,7 +1299,7 @@ index 3a9387e..baac4e9 100644
          return output
  
      @torch.no_grad()
-@@ -1586,18 +1784,23 @@ def _share_ngram_table(module, group=None) -> None:
+@@ -1586,18 +1806,23 @@ def _share_ngram_table(module, group=None) -> None:
              print_rank(logger.warning, f"_share_ngram_table /dev/shm failed ({e})")
              shm_path_list = [None]
  

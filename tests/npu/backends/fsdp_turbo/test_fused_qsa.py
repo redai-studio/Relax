@@ -112,3 +112,64 @@ def test_shared_grouped_qsa(lengths):
     torch.npu.synchronize()
     for got, want in zip((out_no_grad, out, *actual), (expected, expected, *grads), strict=True):
         torch.testing.assert_close(got.detach().cpu().float(), want, atol=0.08, rtol=0.08)
+
+
+@pytest.mark.parametrize("attention", ["sdpa", "eager"])
+def test_qwen4_cp1_single_document_qsa_mask(monkeypatch: pytest.MonkeyPatch, attention: str) -> None:
+    from types import SimpleNamespace
+
+    from fsdp_turbo.models.qwen import modeling_qwen4_exp as qwen4
+
+    # The default parallel state would initialize a distributed process group.
+    monkeypatch.setattr(qwen4, "get_parallel_state", lambda: SimpleNamespace(is_group_enable=lambda _: False))
+    config = qwen4.Qwen4ExpConfig(
+        text_config={
+            "vocab_size": 32,
+            "hidden_size": 16,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 8,
+            "layer_types": ["indexed_attention"],
+            "moe_intermediate_size": 16,
+            "shared_expert_intermediate_size": 16,
+            "num_experts": 2,
+            "num_experts_per_tok": 1,
+            "hc_count": 2,
+            "hc_lowrank": 4,
+            "ple_layer_ids": [],
+            "indexer_n_heads": 2,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 8,
+            "indexer_budget": 4,
+            "indexer_compress_ratio": 2,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0, "mrope_section": [1, 1, 2]},
+        },
+        vision_config={
+            "depth": 1,
+            "hidden_size": 16,
+            "intermediate_size": 16,
+            "num_heads": 2,
+            "out_hidden_size": 16,
+            "num_position_embeddings": 16,
+        },
+    )
+    config.text_config.qsa_implementation = "triton"
+    config.text_config._attn_implementation = attention
+    with torch.random.fork_rng(devices=[]), torch.no_grad():
+        torch.manual_seed(41)
+        model = qwen4.Qwen4ExpModel(config).eval()
+        tokens = torch.tensor([[1, 2, 3, 4]])
+        positions = torch.arange(4).view(1, 1, 4).expand(3, 1, 4)
+        validity = torch.ones_like(tokens)
+        inputs = {"input_ids": tokens, "position_ids": positions, "use_cache": False}
+        actual = model(**inputs, attention_mask=validity).last_hidden_state
+
+        # A prebuilt mask bypasses the HF compression path for the reference forward.
+        causal = torch.ones(4, 4, dtype=torch.bool).tril()[None, None]
+        if attention == "eager":
+            causal = torch.zeros(1, 1, 4, 4).masked_fill(~causal, torch.finfo(torch.float32).min)
+        masks = {"indexed_attention": causal, "linear_attention": validity}
+        expected = model(**inputs, attention_mask=masks).last_hidden_state
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
