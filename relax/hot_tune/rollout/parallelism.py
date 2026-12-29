@@ -432,79 +432,79 @@ class RolloutParallelism:
                 return read_operator(response.json())
 
             try:
+                replicas = [(group, engine) for group in self.server.engine_groups for engine in group.engines]
                 if batch and batch.promote:
-                    engines = self.server.engines
                     for rank in batch.ranks:
-                        endpoint = await asyncio.wait_for(engines[rank].get_url.remote(), 5)
+                        _, engine = replicas[rank]
+                        endpoint = await asyncio.wait_for(engine.get_url.remote(), 5)
                         current = await read(endpoint)
                         if current["digest"] != digest:
                             raise UnsafeInferenceError(f"DP {rank} no longer has the canary operator")
                         if methods and (current["output_check_failed"] or not current["executed"]):
-                            raise ValueError(f"DP {rank} failed canary execution checks")
-                offset = 0
-                for group in self.server.engine_groups:
-                    for rank, engine in enumerate(group.engines, offset):
-                        if batch and not batch.selects(rank):
-                            continue
-                        weight = str(await asyncio.wait_for(engine.get_weight_version.remote(), 5))
-                        started = time.monotonic()
-                        endpoint, baseline = await self._probe(client, engine, group, weight)
-                        baseline_seconds = time.monotonic() - started
-                        prior = await read(endpoint)
-                        if prior["digest"] != (batch.previous if batch else self.operator_digest):
-                            raise UnsafeInferenceError("Scheduler drifted from the active rollout revision")
-                        batches = prior.get("decode_graph_batches", []) if methods else []
-                        reference = {
-                            size: await self._generate_probe(client, endpoint, weight, size)
-                            for size in batches
-                            if size > 1
-                        }
-                        touched.append((endpoint, prior))
-                        await set_operator(
-                            client,
-                            endpoint,
-                            digest,
-                            directory=self.directory,
-                            headers=get_engine_admin_headers(self.manager.args),
-                        )
+                            raise UnsafeInferenceError(
+                                f"DP {rank} failed canary execution checks. Keep rollout paused"
+                            )
+                for rank, (group, engine) in enumerate(replicas):
+                    if batch and not batch.selects(rank):
+                        continue
+                    weight = str(await asyncio.wait_for(engine.get_weight_version.remote(), 5))
+                    started = time.monotonic()
+                    endpoint, baseline = await self._probe(client, engine, group, weight)
+                    baseline_seconds = time.monotonic() - started
+                    prior = await read(endpoint)
+                    if prior["digest"] != (batch.previous if batch else self.operator_digest):
+                        raise UnsafeInferenceError("Scheduler drifted from the active rollout revision")
+                    batches = prior.get("decode_graph_batches", []) if methods else []
+                    reference = {
+                        size: await self._generate_probe(client, endpoint, weight, size)
+                        for size in batches
+                        if size > 1
+                    }
+                    touched.append((endpoint, prior))
+                    await set_operator(
+                        client,
+                        endpoint,
+                        digest,
+                        directory=self.directory,
+                        headers=get_engine_admin_headers(self.manager.args),
+                    )
+                    current = await read(endpoint)
+                    if (
+                        current["digest"] != digest
+                        or current["pid"] != prior["pid"]
+                        or current.get("tp_pids") != prior.get("tp_pids")
+                        or current["epoch"] != prior["epoch"] + 1
+                        or current["decode_graph_batches"] != prior["decode_graph_batches"]
+                    ):
+                        raise ValueError("Scheduler operator or captured graph coverage changed unexpectedly")
+                    started = time.monotonic()
+                    _, candidate = await self._probe(client, engine, group, weight)
+                    delta = compare_probes(baseline, candidate)
+                    for size, before in reference.items():
+                        after = await self._generate_probe(client, endpoint, weight, size)
+                        for left, right in zip(before, after, strict=True):
+                            delta = max(delta, compare_probes(left, right))
+                    candidate_seconds = time.monotonic() - started
+                    if methods:
                         current = await read(endpoint)
-                        if (
-                            current["digest"] != digest
-                            or current["pid"] != prior["pid"]
-                            or current.get("tp_pids") != prior.get("tp_pids")
-                            or current["epoch"] != prior["epoch"] + 1
-                            or current["decode_graph_batches"] != prior["decode_graph_batches"]
-                        ):
-                            raise ValueError("Scheduler operator or captured graph coverage changed unexpectedly")
-                        started = time.monotonic()
-                        _, candidate = await self._probe(client, engine, group, weight)
-                        delta = compare_probes(baseline, candidate)
-                        for size, before in reference.items():
-                            after = await self._generate_probe(client, endpoint, weight, size)
-                            for left, right in zip(before, after, strict=True):
-                                delta = max(delta, compare_probes(left, right))
-                        candidate_seconds = time.monotonic() - started
-                        if methods:
-                            current = await read(endpoint)
-                            if any(rank["replayed_batches"] != sorted(batches) for rank in current["tp_ranks"]):
-                                raise ValueError("Not every captured decode batch was replayed on all TP ranks")
-                        if methods and digest != "native":
-                            if current["output_check_failed"]:
-                                raise ValueError("Operator outputs diverged or candidate execution failed")
-                            if not current.get("executed") or current["digest"] != digest:
-                                raise ValueError("The probe did not exercise all updated methods")
-                        evidence.append(
-                            {
-                                "dp_rank": rank,
-                                "weight": weight,
-                                "before": prior,
-                                "after": current,
-                                "delta": delta,
-                                "baseline_seconds": baseline_seconds,
-                                "candidate_seconds": candidate_seconds,
-                            }
-                        )
-                    offset += len(group.engines)
+                        if any(rank["replayed_batches"] != sorted(batches) for rank in current["tp_ranks"]):
+                            raise ValueError("Not every captured decode batch was replayed on all TP ranks")
+                    if methods and digest != "native":
+                        if current["output_check_failed"]:
+                            raise ValueError("Operator outputs diverged or candidate execution failed")
+                        if not current.get("executed") or current["digest"] != digest:
+                            raise ValueError("The probe did not exercise all updated methods")
+                    evidence.append(
+                        {
+                            "dp_rank": rank,
+                            "weight": weight,
+                            "before": prior,
+                            "after": current,
+                            "delta": delta,
+                            "baseline_seconds": baseline_seconds,
+                            "candidate_seconds": candidate_seconds,
+                        }
+                    )
             except UnsafeInferenceError:
                 raise
             except Exception as error:

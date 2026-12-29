@@ -1,6 +1,6 @@
 # 热调优（Hot-Tuning）HTTP API
 
-向运行中的作业提交变更或查看回执时，可以在这里查请求字段和状态。第一次运行请先看 [监督微调（SFT）算子试验](./quickstart.md#sft)或 [Rollout 张量并行（TP）切换](./quickstart.md#grpo)。
+在 [Swagger UI](https://redai-studio.github.io/Relax/zh/api/hot-tuning.html) 按路径浏览接口和请求示例，或下载 [OpenAPI JSON](../../docs/public/openapi/hot_tune.json)。本页说明各目标的启用条件、执行边界和回执。第一次运行请先看 [监督微调（SFT）算子试验](./quickstart.md#sft)或 [Rollout 张量并行（TP）切换](./quickstart.md#grpo)。
 
 ## 作业模式
 
@@ -83,7 +83,7 @@ curl -fsS -H "$AUTH" "$U/$plan"
 
 1. 假设当前版本为 0，有两个副本且已预留足够容量。向 `POST U/plan` 提交 `{"target":"sglang.engine","candidate":{"max_running_requests":7},"dp_ranks":[1],"expected_revision":0}`。`dp_ranks` 须非空、无重复且保留至少一个原副本。省略该字段仍更新整组。
 2. 按常规流程提交 `plan_id`。回执为 `applied` 后，核对 `receipts[].dp_rank` 和 `GET U` 的 `canary`。灰度期间先完成推全或回退，再规划其他更新或重启 Rollout。
-3. 确认效果符合预期后，向 `POST U` 提交 `{"promote_id":"<灰度 apply ID>","expected_revision":1}`。执行器复核灰度副本，只切换其余副本。若回执为 `recovered`，本次尝试已撤销，原灰度仍生效。重新查询版本后可重试或回退。
+3. 确认效果符合预期后，向 `POST U` 提交 `{"promote_id":"<灰度 apply ID>","expected_revision":1}`。执行器复核灰度副本，只切换其余副本。若回执为 `recovered`，本次尝试已撤销，原灰度仍生效。重新查询版本后可重试或回退。若复核发现灰度算子输出校验失败或无法确认执行，推全会抛出 `UnsafeInferenceError` 并保持停流。此时需先排查故障，不能按 `recovered` 处理。
 4. 灰度期间用灰度 apply ID 调用 `POST U/{id}/rollback`，仅恢复灰度副本。推全成功后改用推全操作的 ID，一次恢复整组到灰度前的配置。每次均传最新的 `expected_revision`。
 
 ## 完整停止和重启角色

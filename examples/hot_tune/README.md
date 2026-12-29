@@ -1,6 +1,6 @@
 # 热调优（Hot-Tuning）示例
 
-[快速开始](./quickstart.md) · [SFT 配置](./sft-operator-updates/benchmark.yaml) · [GRPO 配置](./rollout-updates/benchmark.yaml) · [HTTP API](./http-api.md) · [扩展 Tier 1、2、3](./extending.md)
+[快速开始](./quickstart.md) · [SFT 配置](./sft-operator-updates/benchmark.yaml) · [GRPO 配置](./rollout-updates/benchmark.yaml) · [Swagger UI](https://redai-studio.github.io/Relax/zh/api/hot-tuning.html) · [HTTP API](./http-api.md) · [扩展 Tier 1、2、3](./extending.md)
 
 启动前在 YAML 里选定 `hot_tune.mode`。正式训练选 `runtime`。用 `benchmark` 筛选配置后，请从头启动正式训练。
 
@@ -22,7 +22,7 @@
 | Rollout · `rollout.request_concurrency` | 每副本请求并发            | 不超过启动上限，支持共卡、全异步、Hybrid 和 Rollout-only                 |
 | Hybrid · `rollout.refill`               | 每次补样量                | 新采样窗口生效，至少覆盖一个 Rollout batch，训练批量不变                 |
 | Hybrid · `rollout.weight_sync`          | 推权间隔                  | 仅限未卸载 Rollout 的作业，不超过 `max(1, max_staleness)`                |
-| SGLang · `sglang.engine`                | `max_running_requests`    | 只改这一项且在预留容量内。排空请求后原地调整                             |
+| SGLang · `sglang.engine`                | `max_running_requests`    | 仅在预留池内原地调整，支持按 DP 副本灰度、推全和回退                     |
 
 ## 热调优能力总表
 
@@ -33,6 +33,7 @@
 | 能力                                                                     | SGLang Rollout                                                                                      | RL Actor（含 ActorFwd）                                                                       | Megatron SFT                                                                                                                        |
 | ------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
 | 控制与回退                                                               | 统一 HTTP、版本检查、幂等提交、可逆更新回退                                                         | 同左，独立 ActorFwd 与 Actor 一起切换和回退算子                                               | 同左，支持按试验结果自动回退                                                                                                        |
+| [按 DP 副本灰度、推全和回退](./http-api.md#按-rollout-dp-副本灰度和推全) | 固定池内按完整 TP 组切换预留请求上限、GDN、模块方法或内核。推全只切剩余副本，可一次回退整组         | —                                                                                             | —                                                                                                                                   |
 | 完整启停与重新接入                                                       | 三种模式均可重启整个引擎，恢复路由和权重。共卡要求无 GenRM                                          | 三种模式均可重启训练组，恢复模型、优化器和权重同步。独立 ActorFwd 分开启停                    | —                                                                                                                                   |
 | 自动发现、登记和替换模块方法                                             | 三种模式，固定 TP 组，支持 eager 和 decode CUDA Graph 重捕获                                        | 三种模式，按 PP 阶段发现，固定布局、eager                                                     | 支持                                                                                                                                |
 | CUDA 扩展、自定义算子、Triton JIT                                        | 可重绑定的 Python 入口                                                                              | 可重绑定的 Python 入口                                                                        | 可重绑定的 Python 入口                                                                                                              |
@@ -51,6 +52,8 @@
 | 同布局重置与重放                                                         | —                                                                                                   | —                                                                                             | 原位重载 HF 权重，复用模型和优化器，按缓存批次重放，不写全量初态快照                                                                |
 | Torch、Straggler 与输入采集                                              | —                                                                                                   | 三种模式的 Actor 训练进程                                                                     | 支持                                                                                                                                |
 | Nsight Systems 按需采集                                                  | —                                                                                                   | 三种模式仅 Actor，独立 ActorFwd 不参与                                                        | 支持                                                                                                                                |
+
+**灰度验证**。在至少两个独立副本上，指定 `dp_ranks` 后检查 `canary` 和 `receipts[].dp_rank`。先直接回退一次，再重新灰度，用 `promote_id` 推全。确认灰度副本未重复切换，最后用推全 ID 回退，核对所有副本恢复原值。引擎内部 DP Attention、全局并发和重建类更新不适用。
 
 提交后请查询[执行回执](./http-api.md#如何解读回执)。末轮若未向独立 ActorFwd 推权，尚未执行的配对请求标记为 `refused`，已切换但无法完成双端验证的更新标记为 `in_doubt`。SFT 重建后若末步验收异常，回执标记为 `failed`。仅凭版本号递增不能判断更新成功。
 

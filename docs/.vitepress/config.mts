@@ -365,6 +365,7 @@ const config = withMermaid({
               items: [
                 { text: 'Actor', link: '/en/api/actor' },
                 { text: 'Rollout', link: '/en/api/rollout' },
+                { text: 'Hot-Tuning', link: '/en/api/hot-tuning' },
                 { text: 'GenRM', link: '/en/api/genrm' },
                 { text: 'ActorFwd', link: '/en/api/actor-fwd' },
               ],
@@ -507,6 +508,7 @@ const config = withMermaid({
               items: [
                 { text: 'Actor', link: '/zh/api/actor' },
                 { text: 'Rollout', link: '/zh/api/rollout' },
+                { text: '热调优', link: '/zh/api/hot-tuning' },
                 { text: 'GenRM', link: '/zh/api/genrm' },
                 { text: 'ActorFwd', link: '/zh/api/actor-fwd' },
               ],

@@ -1,0 +1,2382 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Relax Hot-Tuning",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/hot-tune/roles": {
+      "get": {
+        "tags": ["Job"],
+        "summary": "List Roles",
+        "operationId": "list_roles_hot_tune_roles_get",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Roles Hot Tune Roles Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      }
+    },
+    "/hot-tune/roles/{role}/updates": {
+      "get": {
+        "tags": ["Job"],
+        "summary": "Inspect available targets and the active revision",
+        "operationId": "snapshot_hot_tune_roles__role__updates_get",
+        "parameters": [
+          {
+            "name": "role",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Role"
+            },
+            "description": "Choose a role returned by GET /hot-tune/roles. Use rollout for DP canaries.",
+            "example": "rollout"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Snapshot Hot Tune Roles  Role  Updates Get"
+                },
+                "example": {
+                  "active_revision": 1,
+                  "active_update": "<canary-apply-id>",
+                  "layout": [
+                    {
+                      "gpu_offset": 0,
+                      "tp": 1,
+                      "replicas": 2
+                    }
+                  ],
+                  "targets": {
+                    "sglang.engine": ["max_running_requests"]
+                  },
+                  "canary": {
+                    "id": "<canary-apply-id>",
+                    "target": "sglang.engine",
+                    "dp_ranks": [1],
+                    "candidate": {
+                      "max_running_requests": 7
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      },
+      "post": {
+        "tags": ["Job"],
+        "summary": "Apply a plan or promote a Rollout canary",
+        "operationId": "apply_hot_tune_roles__role__updates_post",
+        "parameters": [
+          {
+            "name": "role",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Role"
+            },
+            "description": "Choose a role returned by GET /hot-tune/roles. Use rollout for DP canaries.",
+            "example": "rollout"
+          },
+          {
+            "name": "idempotency-key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/TrainingApply"
+                  },
+                  {
+                    "$ref": "#/components/schemas/Promote"
+                  }
+                ]
+              },
+              "examples": {
+                "Apply plan": {
+                  "value": {
+                    "plan_id": "<plan-id>",
+                    "expected_revision": 0
+                  }
+                },
+                "Promote Rollout canary": {
+                  "value": {
+                    "promote_id": "<canary-apply-id>",
+                    "expected_revision": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Poll the returned id for the decision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Apply Hot Tune Roles  Role  Updates Post"
+                },
+                "example": {
+                  "id": "<request-id>"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          },
+          "409": {
+            "description": "Check the mode, active revision and pending requests."
+          }
+        },
+        "description": "Promotion takes the active canary apply ID and changes only the remaining replicas."
+      }
+    },
+    "/hot-tune/roles/{role}": {
+      "get": {
+        "tags": ["Job"],
+        "summary": "Snapshot",
+        "operationId": "snapshot_hot_tune_roles__role__get",
+        "parameters": [
+          {
+            "name": "role",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Role"
+            },
+            "description": "Choose a role returned by GET /hot-tune/roles. Use rollout for DP canaries.",
+            "example": "rollout"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Snapshot Hot Tune Roles  Role  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      }
+    },
+    "/hot-tune/roles/actor/profiles": {
+      "post": {
+        "tags": ["Job"],
+        "summary": "Profile",
+        "operationId": "profile_hot_tune_roles_actor_profiles_post",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Profile"
+              },
+              "examples": {
+                "torch": {
+                  "value": {
+                    "profiler": "torch",
+                    "num_steps": 1,
+                    "ranks": [0]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Profile Hot Tune Roles Actor Profiles Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      }
+    },
+    "/hot-tune/roles/actor/profiles/{identifier}": {
+      "get": {
+        "tags": ["Job"],
+        "summary": "Profile Status",
+        "operationId": "profile_status_hot_tune_roles_actor_profiles__identifier__get",
+        "parameters": [
+          {
+            "name": "identifier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Identifier"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Profile Status Hot Tune Roles Actor Profiles  Identifier  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      },
+      "delete": {
+        "tags": ["Job"],
+        "summary": "Cancel Profile",
+        "operationId": "cancel_profile_hot_tune_roles_actor_profiles__identifier__delete",
+        "parameters": [
+          {
+            "name": "identifier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Identifier"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Cancel Profile Hot Tune Roles Actor Profiles  Identifier  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      }
+    },
+    "/hot-tune/roles/actor/captures": {
+      "post": {
+        "tags": ["Job"],
+        "summary": "Capture",
+        "operationId": "capture_hot_tune_roles_actor_captures_post",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Capture"
+              },
+              "examples": {
+                "capture": {
+                  "value": {
+                    "step": 10,
+                    "ranks": [0],
+                    "digest_only": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Capture Hot Tune Roles Actor Captures Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      }
+    },
+    "/hot-tune/roles/actor/captures/{identifier}": {
+      "get": {
+        "tags": ["Job"],
+        "summary": "Capture Status",
+        "operationId": "capture_status_hot_tune_roles_actor_captures__identifier__get",
+        "parameters": [
+          {
+            "name": "identifier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Identifier"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Capture Status Hot Tune Roles Actor Captures  Identifier  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      }
+    },
+    "/hot-tune/roles/actor/captures/{identifier}/ranks/{rank}": {
+      "get": {
+        "tags": ["Job"],
+        "summary": "Capture File",
+        "operationId": "capture_file_hot_tune_roles_actor_captures__identifier__ranks__rank__get",
+        "parameters": [
+          {
+            "name": "identifier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Identifier"
+            }
+          },
+          {
+            "name": "rank",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Rank"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      }
+    },
+    "/hot-tune/roles/{role}/operators/artifacts": {
+      "post": {
+        "tags": ["Job"],
+        "summary": "Register Operator",
+        "operationId": "register_operator_hot_tune_roles__role__operators_artifacts_post",
+        "parameters": [
+          {
+            "name": "role",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Role"
+            },
+            "description": "Choose a role returned by GET /hot-tune/roles. Use rollout for DP canaries.",
+            "example": "rollout"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Artifact"
+              },
+              "examples": {
+                "artifact": {
+                  "value": {
+                    "call_site": "<call-site>",
+                    "abi": "<abi>",
+                    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Register Operator Hot Tune Roles  Role  Operators Artifacts Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      }
+    },
+    "/hot-tune/roles/{role}/updates/plan": {
+      "post": {
+        "tags": ["Job"],
+        "summary": "Validate a candidate at the current revision",
+        "operationId": "plan_hot_tune_roles__role__updates_plan_post",
+        "parameters": [
+          {
+            "name": "role",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Role"
+            },
+            "description": "Choose a role returned by GET /hot-tune/roles. Use rollout for DP canaries.",
+            "example": "rollout"
+          },
+          {
+            "name": "idempotency-key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RolloutPlan"
+              },
+              "examples": {
+                "Rollout canary": {
+                  "value": {
+                    "target": "sglang.engine",
+                    "candidate": {
+                      "max_running_requests": 7
+                    },
+                    "dp_ranks": [1],
+                    "expected_revision": 0
+                  }
+                },
+                "Rollout concurrency": {
+                  "value": {
+                    "target": "rollout.request_concurrency",
+                    "candidate": {
+                      "request_concurrency": 4
+                    },
+                    "expected_revision": 0
+                  }
+                },
+                "SFT packing": {
+                  "value": {
+                    "target": "sft.packing",
+                    "candidate": {
+                      "max_tokens_per_gpu": 4096
+                    },
+                    "expected_revision": 0
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Poll the returned id for the decision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Plan Hot Tune Roles  Role  Updates Plan Post"
+                },
+                "example": {
+                  "id": "<request-id>"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          },
+          "409": {
+            "description": "Check the mode, active revision and pending requests."
+          }
+        }
+      }
+    },
+    "/hot-tune/roles/{role}/updates/{identifier}": {
+      "get": {
+        "tags": ["Job"],
+        "summary": "Read the receipt for a request ID",
+        "operationId": "status_hot_tune_roles__role__updates__identifier__get",
+        "parameters": [
+          {
+            "name": "role",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Role"
+            },
+            "description": "Choose a role returned by GET /hot-tune/roles. Use rollout for DP canaries.",
+            "example": "rollout"
+          },
+          {
+            "name": "identifier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Identifier"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Status Hot Tune Roles  Role  Updates  Identifier  Get"
+                },
+                "example": {
+                  "id": "<promotion-id>",
+                  "phase": "applied",
+                  "active_revision": 2,
+                  "promoted_from": "<canary-apply-id>",
+                  "canary_ranks": [1],
+                  "receipts": [
+                    {
+                      "dp_rank": 0,
+                      "limit": 7
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      }
+    },
+    "/hot-tune/roles/{role}/updates/{identifier}/rollback": {
+      "post": {
+        "tags": ["Job"],
+        "summary": "Roll back the active update by ID",
+        "operationId": "rollback_hot_tune_roles__role__updates__identifier__rollback_post",
+        "parameters": [
+          {
+            "name": "role",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Role"
+            },
+            "description": "Choose a role returned by GET /hot-tune/roles. Use rollout for DP canaries.",
+            "example": "rollout"
+          },
+          {
+            "name": "identifier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Identifier"
+            }
+          },
+          {
+            "name": "idempotency-key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Rollback"
+              },
+              "examples": {
+                "rollback": {
+                  "value": {
+                    "expected_revision": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Poll the returned id for the decision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Rollback Hot Tune Roles  Role  Updates  Identifier  Rollback Post"
+                },
+                "example": {
+                  "id": "<request-id>"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          },
+          "409": {
+            "description": "Check the mode, active revision and pending requests."
+          }
+        }
+      }
+    },
+    "/rollout/updates": {
+      "get": {
+        "tags": ["Rollout"],
+        "summary": "Inspect available targets and the active revision",
+        "operationId": "http_rollout_updates_rollout_updates_get",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Http Rollout Updates Rollout Updates Get"
+                },
+                "example": {
+                  "active_revision": 1,
+                  "active_update": "<canary-apply-id>",
+                  "layout": [
+                    {
+                      "gpu_offset": 0,
+                      "tp": 1,
+                      "replicas": 2
+                    }
+                  ],
+                  "targets": {
+                    "sglang.engine": ["max_running_requests"]
+                  },
+                  "canary": {
+                    "id": "<canary-apply-id>",
+                    "target": "sglang.engine",
+                    "dp_ranks": [1],
+                    "candidate": {
+                      "max_running_requests": 7
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      },
+      "post": {
+        "tags": ["Rollout"],
+        "summary": "Apply a plan or promote a Rollout canary",
+        "operationId": "http_rollout_apply_rollout_updates_post",
+        "parameters": [
+          {
+            "name": "idempotency-key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/Apply"
+                  },
+                  {
+                    "$ref": "#/components/schemas/Promote"
+                  }
+                ]
+              },
+              "examples": {
+                "Apply plan": {
+                  "value": {
+                    "plan_id": "<plan-id>",
+                    "expected_revision": 0
+                  }
+                },
+                "Promote Rollout canary": {
+                  "value": {
+                    "promote_id": "<canary-apply-id>",
+                    "expected_revision": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Poll the returned id for the decision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Http Rollout Apply Rollout Updates Post"
+                },
+                "example": {
+                  "id": "<request-id>"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          },
+          "409": {
+            "description": "Check the mode, active revision and pending requests."
+          }
+        },
+        "description": "Promotion takes the active canary apply ID and changes only the remaining replicas."
+      }
+    },
+    "/rollout/updates/plan": {
+      "post": {
+        "tags": ["Rollout"],
+        "summary": "Validate a candidate at the current revision",
+        "operationId": "http_rollout_plan_rollout_updates_plan_post",
+        "parameters": [
+          {
+            "name": "idempotency-key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RolloutPlan"
+              },
+              "examples": {
+                "Rollout canary": {
+                  "value": {
+                    "target": "sglang.engine",
+                    "candidate": {
+                      "max_running_requests": 7
+                    },
+                    "dp_ranks": [1],
+                    "expected_revision": 0
+                  }
+                },
+                "Rollout concurrency": {
+                  "value": {
+                    "target": "rollout.request_concurrency",
+                    "candidate": {
+                      "request_concurrency": 4
+                    },
+                    "expected_revision": 0
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Poll the returned id for the decision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Http Rollout Plan Rollout Updates Plan Post"
+                },
+                "example": {
+                  "id": "<request-id>"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          },
+          "409": {
+            "description": "Check the mode, active revision and pending requests."
+          }
+        }
+      }
+    },
+    "/rollout/updates/{identifier}": {
+      "get": {
+        "tags": ["Rollout"],
+        "summary": "Read the receipt for a request ID",
+        "operationId": "http_rollout_status_rollout_updates__identifier__get",
+        "parameters": [
+          {
+            "name": "identifier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Identifier"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Http Rollout Status Rollout Updates  Identifier  Get"
+                },
+                "example": {
+                  "id": "<promotion-id>",
+                  "phase": "applied",
+                  "active_revision": 2,
+                  "promoted_from": "<canary-apply-id>",
+                  "canary_ranks": [1],
+                  "receipts": [
+                    {
+                      "dp_rank": 0,
+                      "limit": 7
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      }
+    },
+    "/rollout/updates/{identifier}/rollback": {
+      "post": {
+        "tags": ["Rollout"],
+        "summary": "Roll back the active update by ID",
+        "operationId": "http_rollout_rollback_rollout_updates__identifier__rollback_post",
+        "parameters": [
+          {
+            "name": "identifier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Identifier"
+            }
+          },
+          {
+            "name": "idempotency-key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Rollback"
+              },
+              "examples": {
+                "rollback": {
+                  "value": {
+                    "expected_revision": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Poll the returned id for the decision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Http Rollout Rollback Rollout Updates  Identifier  Rollback Post"
+                },
+                "example": {
+                  "id": "<request-id>"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          },
+          "409": {
+            "description": "Check the mode, active revision and pending requests."
+          }
+        }
+      }
+    },
+    "/actor/sft/training": {
+      "get": {
+        "tags": ["SFT"],
+        "summary": "Http Sft Training",
+        "operationId": "http_sft_training_actor_sft_training_get",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Http Sft Training Actor Sft Training Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      }
+    },
+    "/actor/sft/training/pause": {
+      "post": {
+        "tags": ["SFT"],
+        "summary": "Http Sft Pause",
+        "operationId": "http_sft_pause_actor_sft_training_pause_post",
+        "parameters": [],
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Http Sft Pause Actor Sft Training Pause Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      }
+    },
+    "/actor/sft/training/resume": {
+      "post": {
+        "tags": ["SFT"],
+        "summary": "Http Sft Resume",
+        "operationId": "http_sft_resume_actor_sft_training_resume_post",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Http Sft Resume Actor Sft Training Resume Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      }
+    },
+    "/actor/sft/updates/plan": {
+      "post": {
+        "tags": ["SFT"],
+        "summary": "Validate a candidate at the current revision",
+        "operationId": "http_sft_plan_actor_sft_updates_plan_post",
+        "parameters": [
+          {
+            "name": "idempotency-key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Plan"
+              },
+              "examples": {
+                "SFT packing": {
+                  "value": {
+                    "target": "sft.packing",
+                    "candidate": {
+                      "max_tokens_per_gpu": 4096
+                    },
+                    "expected_revision": 0
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Poll the returned id for the decision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Http Sft Plan Actor Sft Updates Plan Post"
+                },
+                "example": {
+                  "id": "<request-id>"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          },
+          "409": {
+            "description": "Check the mode, active revision and pending requests."
+          }
+        }
+      }
+    },
+    "/actor/sft/updates": {
+      "post": {
+        "tags": ["SFT"],
+        "summary": "Http Sft Apply",
+        "operationId": "http_sft_apply_actor_sft_updates_post",
+        "parameters": [
+          {
+            "name": "idempotency-key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrainingApply"
+              },
+              "examples": {
+                "Apply plan": {
+                  "value": {
+                    "plan_id": "<plan-id>",
+                    "expected_revision": 0
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Poll the returned id for the decision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Http Sft Apply Actor Sft Updates Post"
+                },
+                "example": {
+                  "id": "<request-id>"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          },
+          "409": {
+            "description": "Check the mode, active revision and pending requests."
+          }
+        }
+      }
+    },
+    "/actor/sft/updates/{identifier}": {
+      "get": {
+        "tags": ["SFT"],
+        "summary": "Read the receipt for a request ID",
+        "operationId": "http_sft_status_actor_sft_updates__identifier__get",
+        "parameters": [
+          {
+            "name": "identifier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Identifier"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Http Sft Status Actor Sft Updates  Identifier  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      }
+    },
+    "/actor/sft/updates/{identifier}/rollback": {
+      "post": {
+        "tags": ["SFT"],
+        "summary": "Roll back the active update by ID",
+        "operationId": "http_sft_rollback_actor_sft_updates__identifier__rollback_post",
+        "parameters": [
+          {
+            "name": "identifier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Identifier"
+            }
+          },
+          {
+            "name": "idempotency-key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Rollback"
+              },
+              "examples": {
+                "rollback": {
+                  "value": {
+                    "expected_revision": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Poll the returned id for the decision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Http Sft Rollback Actor Sft Updates  Identifier  Rollback Post"
+                },
+                "example": {
+                  "id": "<request-id>"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          },
+          "409": {
+            "description": "Check the mode, active revision and pending requests."
+          }
+        }
+      }
+    },
+    "/actor/sft/profiles": {
+      "post": {
+        "tags": ["SFT"],
+        "summary": "Http Sft Profile",
+        "operationId": "http_sft_profile_actor_sft_profiles_post",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Profile"
+              },
+              "examples": {
+                "torch": {
+                  "value": {
+                    "profiler": "torch",
+                    "num_steps": 1,
+                    "ranks": [0]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Http Sft Profile Actor Sft Profiles Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      }
+    },
+    "/actor/sft/profiles/{identifier}": {
+      "get": {
+        "tags": ["SFT"],
+        "summary": "Http Sft Profile Status",
+        "operationId": "http_sft_profile_status_actor_sft_profiles__identifier__get",
+        "parameters": [
+          {
+            "name": "identifier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Identifier"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Http Sft Profile Status Actor Sft Profiles  Identifier  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      },
+      "delete": {
+        "tags": ["SFT"],
+        "summary": "Http Sft Profile Cancel",
+        "operationId": "http_sft_profile_cancel_actor_sft_profiles__identifier__delete",
+        "parameters": [
+          {
+            "name": "identifier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Identifier"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Http Sft Profile Cancel Actor Sft Profiles  Identifier  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      }
+    },
+    "/actor/sft/captures": {
+      "post": {
+        "tags": ["SFT"],
+        "summary": "Http Sft Capture",
+        "operationId": "http_sft_capture_actor_sft_captures_post",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Capture"
+              },
+              "examples": {
+                "capture": {
+                  "value": {
+                    "step": 10,
+                    "ranks": [0],
+                    "digest_only": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Http Sft Capture Actor Sft Captures Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      }
+    },
+    "/actor/sft/captures/{identifier}": {
+      "get": {
+        "tags": ["SFT"],
+        "summary": "Http Sft Capture Status",
+        "operationId": "http_sft_capture_status_actor_sft_captures__identifier__get",
+        "parameters": [
+          {
+            "name": "identifier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Identifier"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Http Sft Capture Status Actor Sft Captures  Identifier  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      }
+    },
+    "/actor/sft/captures/{identifier}/ranks/{rank}": {
+      "get": {
+        "tags": ["SFT"],
+        "summary": "Http Sft Capture File",
+        "operationId": "http_sft_capture_file_actor_sft_captures__identifier__ranks__rank__get",
+        "parameters": [
+          {
+            "name": "identifier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Identifier"
+            }
+          },
+          {
+            "name": "rank",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Rank"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      }
+    },
+    "/actor/sft/call-sites": {
+      "get": {
+        "tags": ["SFT"],
+        "summary": "Http Sft Call Sites",
+        "operationId": "http_sft_call_sites_actor_sft_call_sites_get",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Http Sft Call Sites Actor Sft Call Sites Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      }
+    },
+    "/actor/sft/artifacts": {
+      "post": {
+        "tags": ["SFT"],
+        "summary": "Http Sft Register Artifact",
+        "operationId": "http_sft_register_artifact_actor_sft_artifacts_post",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Artifact"
+              },
+              "examples": {
+                "artifact": {
+                  "value": {
+                    "call_site": "<call-site>",
+                    "abi": "<abi>",
+                    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Http Sft Register Artifact Actor Sft Artifacts Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      }
+    },
+    "/actor/sft/artifacts/{identifier}": {
+      "get": {
+        "tags": ["SFT"],
+        "summary": "Http Sft Artifact Status",
+        "operationId": "http_sft_artifact_status_actor_sft_artifacts__identifier__get",
+        "parameters": [
+          {
+            "name": "identifier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Identifier"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Http Sft Artifact Status Actor Sft Artifacts  Identifier  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token for this endpoint."
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "msg": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
+          }
+        },
+        "type": "object",
+        "required": ["loc", "msg", "type"],
+        "title": "ValidationError"
+      },
+      "Plan": {
+        "type": "object",
+        "required": ["target", "candidate", "expected_revision"],
+        "properties": {
+          "target": {
+            "type": "string"
+          },
+          "candidate": {
+            "type": "object"
+          },
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Use the current active_revision."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RolloutPlan": {
+        "type": "object",
+        "required": ["target", "candidate", "expected_revision"],
+        "properties": {
+          "target": {
+            "type": "string"
+          },
+          "candidate": {
+            "type": "object"
+          },
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Use the current active_revision."
+          },
+          "dp_ranks": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "minItems": 1,
+            "uniqueItems": true,
+            "description": "Rollout only. Select a proper subset of independent replicas. Omit for the full pool."
+          }
+        },
+        "additionalProperties": false
+      },
+      "Apply": {
+        "type": "object",
+        "required": ["plan_id", "expected_revision"],
+        "properties": {
+          "plan_id": {
+            "type": "string"
+          },
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Use the current active_revision."
+          }
+        },
+        "additionalProperties": false
+      },
+      "TrainingApply": {
+        "type": "object",
+        "required": ["plan_id", "expected_revision"],
+        "properties": {
+          "plan_id": {
+            "type": "string"
+          },
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Use the current active_revision."
+          },
+          "trial": {
+            "type": "object",
+            "description": "Training trials only, when required by the plan."
+          }
+        },
+        "additionalProperties": false
+      },
+      "Promote": {
+        "type": "object",
+        "required": ["promote_id", "expected_revision"],
+        "properties": {
+          "promote_id": {
+            "type": "string",
+            "description": "Active Rollout canary apply ID."
+          },
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Use the current active_revision."
+          }
+        },
+        "additionalProperties": false
+      },
+      "Rollback": {
+        "type": "object",
+        "required": ["expected_revision"],
+        "properties": {
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Use the current active_revision."
+          }
+        },
+        "additionalProperties": false
+      },
+      "Artifact": {
+        "type": "object",
+        "required": ["call_site", "abi", "sha256"],
+        "properties": {
+          "call_site": {
+            "type": "string"
+          },
+          "abi": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Capture": {
+        "type": "object",
+        "required": ["step"],
+        "properties": {
+          "step": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "ranks": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "minItems": 1,
+            "uniqueItems": true
+          },
+          "max_microbatches": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "digest_only": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Profile": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": ["num_steps", "profiler"],
+            "properties": {
+              "num_steps": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "start_step": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "profiler": {
+                "type": "string"
+              },
+              "ranks": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "minItems": 1,
+                "uniqueItems": true
+              },
+              "options": {
+                "type": "object"
+              },
+              "output_subdir": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": ["num_steps", "profiles"],
+            "properties": {
+              "num_steps": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "start_step": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "profiles": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "required": ["profiler"],
+                  "properties": {
+                    "profiler": {
+                      "type": "string"
+                    },
+                    "ranks": {
+                      "type": "array",
+                      "items": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "minItems": 1,
+                      "uniqueItems": true
+                    },
+                    "options": {
+                      "type": "object"
+                    },
+                    "output_subdir": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        ]
+      }
+    },
+    "securitySchemes": {
+      "Bearer": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    }
+  },
+  "security": [
+    {
+      "Bearer": []
+    }
+  ]
+}

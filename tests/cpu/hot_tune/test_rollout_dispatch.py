@@ -20,7 +20,7 @@ from relax.utils import http_utils
 from relax.utils.async_utils import run
 
 
-def start(tmp_path, mode="benchmark", rollout=None, **options):
+def start(tmp_path, mode="benchmark", rollout=None, operator_roles=None, **options):
     args = SimpleNamespace(
         hybrid=True,
         fully_async=True,
@@ -41,7 +41,7 @@ def start(tmp_path, mode="benchmark", rollout=None, **options):
         over_sampling_batch_size=4,
         max_staleness=2,
         num_rollout=10,
-        hot_tune=dict(mode=mode, directory=str(tmp_path), rollout=rollout or {}),
+        hot_tune=dict(mode=mode, directory=str(tmp_path), rollout=rollout or {}, operator_roles=operator_roles or []),
     )
     vars(args).update(options)
     configure_hot_tune(args)
@@ -513,6 +513,44 @@ async def test_rollout_operator_canary_undo_uses_selected_replica_across_groups(
     assert control.status(undo)["phase"] == "rolled_back"
     assert switches == [FUSED_DIGEST, BASELINE_DIGEST]
     assert session.snapshot()["active_update"] is None
+
+
+@pytest.mark.asyncio
+async def test_rollout_promotion_keeps_dispatch_paused_after_late_output_failure(tmp_path, monkeypatch):
+    from relax.distributed.settlement import UnsafeInferenceError
+    from relax.hot_tune.rollout.parallelism import CanaryBatch
+    from relax.utils.data import processing_utils
+
+    monkeypatch.setattr(processing_utils, "load_tokenizer", Mock(return_value=Mock(encode=lambda *a, **kw: [1, 2])))
+    session, _ = start(
+        tmp_path,
+        operator_roles=["rollout"],
+        rollout_num_gpus=4,
+        hf_checkpoint=str(tmp_path),
+        sglang_speculative_algorithm=None,
+        sglang_cuda_graph_backend_prefill="disabled",
+    )
+    pool = session.parallelism
+    other = SimpleNamespace(get_weight_version=SimpleNamespace(remote=AsyncMock()))
+    canary = SimpleNamespace(get_url=SimpleNamespace(remote=AsyncMock(return_value="http://canary")))
+    pool.server.engines[:] = [other, canary]
+    state = dict(digest="candidate", tp_ranks=[{}, {}], executed=True, output_check_failed=True)
+    info = dict(tp_size=2, internal_states=[{"relax_method": state}])
+    client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=info))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=transport, **kw))
+
+    with pytest.raises(UnsafeInferenceError, match="DP 1"):
+        await pool.update_operator("candidate", CanaryBatch([1], "native", promote=True))
+    other.get_weight_version.remote.assert_not_awaited()
+
+    async def try_dispatch():
+        abort = asyncio.Event()
+        asyncio.get_running_loop().call_soon(abort.set)
+        return await pool.dispatch.acquire(abort)
+
+    admitted = asyncio.run_coroutine_threadsafe(try_dispatch(), pool.generation_loop)
+    assert not await asyncio.wait_for(asyncio.wrap_future(admitted), 2)
 
 
 def test_replaying_rebuilt_engine_can_exceed_original_reservation(tmp_path):

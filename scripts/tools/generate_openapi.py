@@ -4,7 +4,7 @@
 """Offline OpenAPI JSON generator for Relax Ray Serve services.
 
 This script **dynamically imports** the FastAPI app objects defined in
-``relax/components/`` and calls ``app.openapi()`` to produce the specification.
+``relax/components/`` and ``relax/hot_tune/`` and calls ``app.openapi()``.
 Heavy runtime dependencies (Ray, PyTorch, etc.) are shimmed so that only
 FastAPI, Pydantic, and the standard library are required.
 
@@ -88,6 +88,8 @@ sys.modules.update(
     {
         "ray": _ray,
         "ray.serve": _ray_serve,
+        "ray.exceptions": _make_module("ray.exceptions", RayError=Exception),
+        "ray.serve.exceptions": _make_module("ray.serve.exceptions", RayServeException=Exception),
         "ray.serve.schema": _ray_serve_schema,
     }
 )
@@ -249,7 +251,13 @@ def main() -> None:
             json.dump(spec, f, indent=2, ensure_ascii=False)
         print(f"  ✓ {out.relative_to(ROOT)}")
 
-    print(f"\nGenerated {len(SERVICES)} OpenAPI specs in {DOCS_PUBLIC.relative_to(ROOT)}/")
+    from scripts.tools.hot_tune_openapi import hot_tune_spec
+
+    out = DOCS_PUBLIC / "hot_tune.json"
+    out.write_text(json.dumps(hot_tune_spec(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"  ✓ {out.relative_to(ROOT)}")
+
+    print(f"\nGenerated {len(SERVICES) + 1} OpenAPI specs in {DOCS_PUBLIC.relative_to(ROOT)}/")
 
 
 if __name__ == "__main__":
