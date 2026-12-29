@@ -2583,7 +2583,7 @@ index 3ed47ce..ca2786a 100644
      vision_tokens = sample_input_ids[vision_start_indices + 1]
      image_nums = int((vision_tokens == image_token_id).sum().item())
 diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
-index e9a5b93..bb74ab8 100644
+index e9a5b93..d5ef2a6 100644
 --- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
 +++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
 @@ -18,7 +18,7 @@ Copied from https://github.com/Thaurun/mbridge/blob/4462d1e284626d2ed9d3e3e
@@ -2595,7 +2595,15 @@ index e9a5b93..bb74ab8 100644
  from typing import Any, Callable, Literal, Optional
  
  import torch
-@@ -49,11 +49,12 @@ def _get_mtp_packed_seq_params(packed_seq_params: PackedSeqParams | None) -> Pac
+@@ -28,7 +28,6 @@ from megatron.core.inference.contexts import BaseInferenceContext
+ from megatron.core.models.gpt.gpt_model import GPTModel
+ from megatron.core.packed_seq_params import PackedSeqParams
+ from megatron.core.process_groups_config import ProcessGroupCollection
+-from megatron.core.quantization.utils import get_quant_config_or_none
+ from megatron.core.transformer.spec_utils import ModuleSpec
+ from megatron.core.utils import deprecate_inference_params
+ from torch import Tensor
+@@ -49,11 +48,12 @@ def _get_mtp_packed_seq_params(packed_seq_params: PackedSeqParams | None) -> Pac
      cu_seqlens_kv = packed_seq_params.cu_seqlens_kv_padded
      if cu_seqlens_kv is None:
          cu_seqlens_kv = cu_seqlens_q
@@ -2613,7 +2621,7 @@ index e9a5b93..bb74ab8 100644
  
  
  class Qwen3VLGPTModel(GPTModel):
-@@ -79,6 +80,8 @@ class Qwen3VLGPTModel(GPTModel):
+@@ -79,6 +79,8 @@ class Qwen3VLGPTModel(GPTModel):
          scatter_embedding_sequence_parallel: bool = True,
          seq_len_interpolation_factor: Optional[float] = None,
          mtp_block_spec: Optional[ModuleSpec] = None,
@@ -2622,7 +2630,7 @@ index e9a5b93..bb74ab8 100644
          vp_stage: Optional[int] = None,
          pg_collection: ProcessGroupCollection = None,
      ) -> None:
-@@ -101,6 +104,8 @@ class Qwen3VLGPTModel(GPTModel):
+@@ -101,6 +103,8 @@ class Qwen3VLGPTModel(GPTModel):
              scatter_embedding_sequence_parallel=scatter_embedding_sequence_parallel,
              seq_len_interpolation_factor=seq_len_interpolation_factor,
              mtp_block_spec=mtp_block_spec,
@@ -2631,7 +2639,29 @@ index e9a5b93..bb74ab8 100644
              vp_stage=vp_stage,
              pg_collection=pg_collection,
          )
-@@ -168,6 +173,7 @@ class Qwen3VLGPTModel(GPTModel):
+@@ -119,19 +123,8 @@ class Qwen3VLGPTModel(GPTModel):
+             "mrope require mrope_section setting, but we got None from TransformerConfig"
+         )
+
+-        # rebuild the transformer block
+-        self.decoder = Qwen3VLTransformerBlock(
+-            config=self.config,
+-            spec=transformer_layer_spec,
+-            pre_process=self.pre_process,
+-            post_process=self.post_process,
+-            vp_stage=vp_stage,
+-            pg_collection=pg_collection,
+-        )
+-        for name, module in self.decoder.named_modules(prefix="decoder"):
+-            if hasattr(module, "finish_init"):
+-                quant_config = get_quant_config_or_none(name, self.config.quant_recipe)
+-                module.finish_init(quant_config)
++    def _get_transformer_block_class(self) -> type[Qwen3VLTransformerBlock]:
++        return Qwen3VLTransformerBlock
+
+     def tie_embeddings_and_output_weights_state_dict(
+         self,
+@@ -168,6 +161,7 @@ class Qwen3VLGPTModel(GPTModel):
          loss_mask: Optional[Tensor] = None,
          mtp_input_mask: Optional[Tensor] = None,
          padding_mask: Optional[Tensor] = None,
@@ -2639,7 +2669,7 @@ index e9a5b93..bb74ab8 100644
          # args for deepstack
          visual_pos_masks: Optional[torch.Tensor] = None,
          deepstack_visual_embeds: Optional[list[torch.Tensor]] = None,
-@@ -195,7 +201,6 @@ class Qwen3VLGPTModel(GPTModel):
+@@ -195,7 +189,6 @@ class Qwen3VLGPTModel(GPTModel):
          """
  
          inference_context = deprecate_inference_params(inference_context, inference_params)
@@ -2647,7 +2677,7 @@ index e9a5b93..bb74ab8 100644
          # `_preprocess` can optionally return an extra fused cos/sin buffer (for
          # flash decode). Match the upstream GPTModel handling to avoid unpack
          # errors when six values are returned.
-@@ -218,6 +223,11 @@ class Qwen3VLGPTModel(GPTModel):
+@@ -218,6 +211,11 @@ class Qwen3VLGPTModel(GPTModel):
          if len(preproc_output) > 5:
              padding_mask = preproc_output[5]
  
@@ -2659,7 +2689,7 @@ index e9a5b93..bb74ab8 100644
          # Run decoder.
          hidden_states = self.decoder(
              hidden_states=decoder_input,
-@@ -256,6 +266,9 @@ class Qwen3VLGPTModel(GPTModel):
+@@ -256,6 +254,9 @@ class Qwen3VLGPTModel(GPTModel):
          postprocess_packed_seq_params = (
              _get_mtp_packed_seq_params(packed_seq_params) if self.mtp_process else packed_seq_params
          )
@@ -2669,7 +2699,7 @@ index e9a5b93..bb74ab8 100644
          result = self._postprocess(
              hidden_states=hidden_states,
              input_ids=input_ids,
-@@ -278,6 +291,8 @@ class Qwen3VLGPTModel(GPTModel):
+@@ -278,6 +279,8 @@ class Qwen3VLGPTModel(GPTModel):
              inference_context=inference_context,
              output_processor=output_processor,
              output_processor_context=output_processor_context,
@@ -2679,7 +2709,7 @@ index e9a5b93..bb74ab8 100644
  
          if _shadow_embedding:
 diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
-index 7ecba79..b7e0c27 100644
+index 7ecba79..73c8e5c 100644
 --- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
 +++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
 @@ -30,6 +30,7 @@ from megatron.core.fp8_utils import get_fp8_context
@@ -2704,7 +2734,23 @@ index 7ecba79..b7e0c27 100644
          if self.config.sequence_parallel:
              rng_context = tensor_parallel.get_cuda_rng_tracker().fork()
          else:
-@@ -510,10 +518,46 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+@@ -479,6 +487,7 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+         post_process: bool = True,
+         vp_stage: Optional[int] = None,
+         pg_collection: Optional[ProcessGroupCollection] = None,
++        name: str | None = None,
+     ):
+         super().__init__(
+             config=config,
+@@ -488,6 +497,7 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+             post_process=post_process,
+             vp_stage=vp_stage,
+             pg_collection=pg_collection,
++            name=name,
+         )
+         if pg_collection is None:
+             pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+@@ -510,10 +520,46 @@ class Qwen3VLTransformerBlock(TransformerBlock):
          # args for deepstack
          visual_pos_masks: Optional[torch.Tensor] = None,
          deepstack_visual_embeds: Optional[list[torch.Tensor]] = None,
@@ -2751,7 +2797,7 @@ index 7ecba79..b7e0c27 100644
              def custom_forward(
                  hidden_states,
                  attention_mask,
-@@ -527,39 +571,47 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+@@ -527,39 +573,47 @@ class Qwen3VLTransformerBlock(TransformerBlock):
                  deepstack_visual_embeds = list(deepstack_visual_embeds_args) if deepstack_visual_embeds_args else None
                  for index in range(start, end):
                      layer = self._get_layer(index)
@@ -2820,7 +2866,7 @@ index 7ecba79..b7e0c27 100644
              """Determines whether to use the `te_checkpoint` or `tensor_parallel.checkpoint`"""
              if self.config.fp8:
                  return te_checkpoint(
-@@ -590,6 +642,21 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+@@ -590,6 +644,21 @@ class Qwen3VLTransformerBlock(TransformerBlock):
                      *deepstack_visual_embeds_tuple,
                  )
 
@@ -2842,7 +2888,7 @@ index 7ecba79..b7e0c27 100644
          if self.config.recompute_method == "uniform":
              # Uniformly divide the total number of Transformer layers and checkpoint
              # the input activation of each divided chunk.
-@@ -613,7 +680,9 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+@@ -613,7 +682,9 @@ class Qwen3VLTransformerBlock(TransformerBlock):
                  if self.config.fp8 and not hidden_states.requires_grad:
                      recompute_skip_num_layers += 1
                  if (
@@ -2853,7 +2899,7 @@ index 7ecba79..b7e0c27 100644
                      and layer_idx < self.config.recompute_num_layers + recompute_skip_num_layers
                  ):
                      hidden_states, context = checkpoint_handler(custom(layer_idx, layer_idx + 1))
-@@ -714,6 +783,13 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+@@ -714,6 +785,13 @@ class Qwen3VLTransformerBlock(TransformerBlock):
          #   is called here to be future-proof and corner-case-proof.
          hidden_states = make_viewless_tensor(inp=hidden_states, requires_grad=True, keep_graph=True)
 
@@ -2867,7 +2913,7 @@ index 7ecba79..b7e0c27 100644
          if self.config.sequence_parallel:
              rng_context = tensor_parallel.get_cuda_rng_tracker().fork()
          else:
-@@ -786,6 +862,11 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+@@ -786,6 +864,11 @@ class Qwen3VLTransformerBlock(TransformerBlock):
                      ):
                          hidden_states = self.group_prefetch_offload_commit_async(hidden_states)
 
