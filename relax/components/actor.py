@@ -515,10 +515,10 @@ class Actor(Base):
         if self.config.train_backend == "megatron":
 
             def synchronize_inference() -> None:
-                from relax.hot_tune.rollout import update_directory
+                from relax.hot_tune.rollout import requires_weight_publication
 
                 has_rollout = self.rollout_manager is not None
-                manages_cadence = self.config.hybrid and has_rollout and update_directory(self.config) is not None
+                manages_cadence = has_rollout and requires_weight_publication(self.config)
                 if manages_cadence and not ray.get(self.rollout_manager.rollout_weight_sync_due.remote(self.step)):
                     self._recovery.wait(self.actor_model.async_inference_call("finish_training_metrics", self.step))
                     return
@@ -530,7 +530,9 @@ class Actor(Base):
                     managed=self._managed_lora_publication,
                     settle=self._recovery.wait,
                 )
-                if manages_cadence and published:
+                if manages_cadence:
+                    if not published:
+                        raise RuntimeError(f"Missing required Hybrid weight publication at step {self.step}")
                     ray.get(self.rollout_manager.report_rollout_weight_sync.remote(self.step))
 
             synchronized = self._recovery.synchronize(synchronize_inference)

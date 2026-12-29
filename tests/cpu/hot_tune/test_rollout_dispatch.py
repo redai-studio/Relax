@@ -488,6 +488,19 @@ async def test_hybrid_refill_and_weight_sync_boundaries(tmp_path, mode):
     assert session.sync_interval == 1
 
 
+def test_hybrid_failed_cadence_commit_does_not_release_prefetch(tmp_path, monkeypatch):
+    session, control = start(tmp_path, "runtime")
+    session.report_weight_sync(0)
+    proposal = plan(session, control, SYNC_TARGET, update_weights_interval=2)
+    control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)
+    assert session.weight_sync_due(1)
+    monkeypatch.setattr(session.state, "commit", Mock(side_effect=OSError("write failed")))
+    with pytest.raises(OSError, match="write failed"):
+        session.report_weight_sync(1)
+    assert session.sync_interval == 1
+    assert not session.generation_ready(4)
+
+
 def test_hybrid_weight_sync_keeps_scheduled_evaluations(tmp_path):
     from relax.engine.rollout.eval_overlap import wait_for_scheduled_eval
 

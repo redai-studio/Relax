@@ -543,10 +543,19 @@ def test_component_owns_sync_after_all_training_ranks_settle(monkeypatch, mode, 
 
 
 @pytest.mark.parametrize(
-    "failure", ["can_do_update_weight_for_async", "get_step", "end_update_weight", "pending_rank"]
+    "failure,hybrid_offload",
+    [
+        ("can_do_update_weight_for_async", None),
+        ("get_step", None),
+        ("end_update_weight", None),
+        ("pending_rank", None),
+        ("can_do_update_weight_for_async", False),
+        ("end_update_weight", False),
+        ("end_update_weight", True),
+    ],
 )
-def test_failed_weight_sync_does_not_commit_training_step(monkeypatch, failure):
-    from requests.exceptions import ConnectionError
+def test_failed_weight_sync_does_not_commit_training_step(monkeypatch, tmp_path, failure, hybrid_offload):
+    from requests.exceptions import ConnectionError, Timeout
 
     from relax.components import actor as actor_module
     from relax.components import recovery
@@ -571,6 +580,14 @@ def test_failed_weight_sync_does_not_commit_training_step(monkeypatch, failure):
         inference_recovery_state=SimpleNamespace(begin_sync=remote(state.begin_sync), end_sync=remote(state.end_sync)),
     )
     actor._managed_lora_publication = False
+    if hybrid_offload is not None:
+        actor.config.hybrid = True
+        actor.config.offload_rollout = hybrid_offload
+        actor.config._hot_tune = SimpleNamespace(rollout=tmp_path)
+        actor.config.inference_recovery = False
+        actor.config.inference_recovery_state = None
+        actor.rollout_manager.rollout_weight_sync_due.remote.return_value = True
+    http_error = Timeout if actor.config.hybrid else ConnectionError
     actor._recovery = recovery.RecoveryGate(actor.config, "actor")
     actor_cls = actor_module.Actor.func_or_class
     actor._execute_training = lambda: actor_cls._execute_training(actor)
@@ -587,20 +604,27 @@ def test_failed_weight_sync_does_not_commit_training_step(monkeypatch, failure):
     actor.actor_model._actor_handlers = [Mock(), Mock()]
     monkeypatch.setattr(recovery.ray, "wait", wait)
 
+    timeouts = {}
+
     def request(url, **kwargs):
+        timeouts[url.rsplit("/", 1)[-1]] = kwargs.get("timeout")
         if url.endswith("/" + failure):
-            raise ConnectionError(failure)
+            raise http_error(failure)
         return Mock(json=Mock(return_value=True))
 
     monkeypatch.setattr(inference_sync.requests, "get", request)
     monkeypatch.setattr(inference_sync, "wait_for_previous_eval", Mock())
     error, message = (
-        (recovery.UnsafeInferenceError, "still running") if failure == "pending_rank" else (ConnectionError, failure)
+        (recovery.UnsafeInferenceError, "still running") if failure == "pending_rank" else (http_error, failure)
     )
     with pytest.raises(error, match=message):
         actor_cls._run_training_step(actor, 4)
     assert actor.step == 4
     actor.data_system_client.async_clear_partition.assert_not_awaited()
+    if actor.config.hybrid:
+        actor.rollout_manager.report_rollout_weight_sync.remote.assert_not_called()
+        assert set(timeouts.values()) == {actor.config.rollout_http_timeout}
+        return
     assert state.snapshot()["sync"]
     with pytest.raises(RuntimeError, match="requires global restart"):
         state.request_recovery("actor_fwd")

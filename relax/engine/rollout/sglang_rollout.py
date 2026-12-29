@@ -138,7 +138,6 @@ class GenerateState(metaclass=SingletonMeta):
 
     def __init__(self, args: Namespace) -> None:
         # persistent state for the generation process
-        self.args = args
         prepare_model_maybe_update_args(args, completeness="metadata")
         self.tokenizer = load_tokenizer(args.hf_checkpoint, trust_remote_code=True)
         self.processor = load_processor(args.hf_checkpoint, trust_remote_code=True)
@@ -254,12 +253,12 @@ class GenerateState(metaclass=SingletonMeta):
         if not hasattr(self, "last_step_current_deficit"):
             self.last_step_current_deficit = 0
 
-    def submit_generate_tasks(self, samples: list[list[Sample]]) -> None:
-        max_aborted_count = self.args.partial_rollout_max_aborted_count
+    def submit_generate_tasks(self, args: Namespace, samples: list[list[Sample]]) -> None:
+        max_aborted_count = args.partial_rollout_max_aborted_count
         for group in samples:
             task = asyncio.create_task(
                 generate_and_rm_group(
-                    self.args,
+                    args,
                     group,
                     sampling_params=self.sampling_params.copy(),
                     evaluation=False,
@@ -1168,7 +1167,12 @@ async def _score_deferred_pool(args, state, groups):
     await asyncio.to_thread(manager._offload_local)
     await manager._pool_genrm.begin_deferred_scoring.remote()
     logger.info("Deferred GenRM handoff completed in %.2fs for %d groups", monotonic() - started, len(groups))
-    await asyncio.gather(*(_score_generated_group(args, state, group, False, False) for group in groups))
+    tasks = [asyncio.create_task(_score_generated_group(args, state, group, False, False)) for group in groups]
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException as error:
+        await _cancel_after_error(error, tasks)
+        raise
     logger.info("Deferred GenRM scoring and handoff completed in %.2fs", monotonic() - started)
 
 
@@ -1507,7 +1511,7 @@ async def _generate_rollout_async(
             if step is not None:
                 step.groups += len(samples)
                 step.submitted += sum(len(g) for g in samples)
-            state.submit_generate_tasks(samples)
+            state.submit_generate_tasks(args, samples)
         # wait for the generation to finish (from both normal and protected pending sets)
         all_pendings = state.pendings | state.protected_pendings
         deferred = getattr(args, "_pool_defer_genrm", False)

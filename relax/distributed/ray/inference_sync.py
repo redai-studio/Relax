@@ -13,13 +13,19 @@ import requests
 from relax.distributed.settlement import wait_all
 from relax.engine.rollout.eval_overlap import requires_eval_barrier
 from relax.engine.sft.runtime import is_offline_mode, overlaps_sft_step_tail
-from relax.hot_tune.rollout import requires_weight_reload
+from relax.hot_tune.rollout import requires_weight_publication
 from relax.utils import tracing
 from relax.utils.logging_utils import get_logger
 from relax.utils.utils import get_serve_url
 
 
 logger = get_logger(__name__)
+
+
+def _requires_rollout_ack(args: Namespace) -> bool:
+    return (
+        getattr(args, "inference_recovery", False) or requires_eval_barrier(args) or requires_weight_publication(args)
+    )
 
 
 def check_services_health(args: Namespace, *, managed: bool = False) -> tuple[bool, bool]:
@@ -66,7 +72,7 @@ def check_services_health(args: Namespace, *, managed: bool = False) -> tuple[bo
             else:
                 time.sleep(1)
     except Exception as e:
-        if component_recovery or requires_eval_barrier(args) or requires_weight_reload(args):
+        if _requires_rollout_ack(args):
             raise
         logger.warning(
             f"Error checking rollout service: {e}, maybe caused by rollout server failure. "
@@ -134,7 +140,7 @@ def _end_rollout_update(config: Namespace, step: int, *, managed: bool) -> None:
         response = requests.get(f"{get_serve_url('rollout')}/end_update_weight", timeout=config.rollout_http_timeout)
         response.raise_for_status()
     except Exception as exc:
-        if getattr(config, "inference_recovery", False) or requires_eval_barrier(config):
+        if _requires_rollout_ack(config):
             raise
         logger.warning(f"Error ending update weight for rollout_id {step}: {exc}")
 
@@ -143,8 +149,9 @@ def _evaluate_rollout(config: Namespace, step: int, *, asynchronous: bool, manag
     try:
         rollout_url = get_serve_url("rollout")
         try:
-            # Generation can take much longer than a health probe.
-            response = requests.get(f"{rollout_url}/evaluate", params={"train_step": step})
+            # Hybrid only schedules evaluation here. A stuck HTTP call would also block publication.
+            options = {"timeout": config.rollout_http_timeout} if requires_weight_publication(config) else {}
+            response = requests.get(f"{rollout_url}/evaluate", params={"train_step": step}, **options)
             response.raise_for_status()
         except Exception as exc:
             if requires_eval_barrier(config):

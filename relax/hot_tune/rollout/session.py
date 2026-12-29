@@ -10,7 +10,7 @@ from relax.hot_tune import operators
 from relax.hot_tune.rollout.sync import SyncAction
 from relax.hot_tune.state import JobUpdateState, publish_json, read_json, request_file
 
-from . import requires_weight_reload, shares_rollout_gpus, uses_weight_sync
+from . import requires_weight_publication, requires_weight_reload, shares_rollout_gpus, uses_weight_sync
 from .colocate import POOL_TARGET, ColocatePool, UnconfirmedShutdown
 from .parallelism import RolloutParallelism
 from .targets import (
@@ -323,7 +323,7 @@ class RolloutUpdateSession:
             self.reload_ready.set()
 
     async def before_generation(self, rollout_id: int) -> None:
-        if not self.before_generate and getattr(self.args, "hybrid", False) and self.initial_version is None:
+        if self.initial_version is None and requires_weight_publication(self.args):
             self.initial_version = rollout_id
         while not self.generation_ready(rollout_id):
             self.weight_published.clear()
@@ -399,13 +399,14 @@ class RolloutUpdateSession:
         )
 
     def report_weight_sync(self, step: int) -> None:
+        if self.decision is not None and self.decision["target"] == SYNC_TARGET:
+            interval = self.decision["candidate"]["update_weights_interval"]
+            self._finish("applied", weight_sync_step=step)
+            self.sync_interval = interval
         self.last_synced_step = step
         self.weight_published.set()
         if self.reload_ready is not None:
             self.reload_ready.set()
-        if self.decision is not None and self.decision["target"] == SYNC_TARGET:
-            self.sync_interval = self.decision["candidate"]["update_weights_interval"]
-            self._finish("applied", weight_sync_step=step)
 
     async def publish(self, weight: str, recipients: list[str]) -> SyncAction:
         action = await self.parallelism.publish(weight, recipients)

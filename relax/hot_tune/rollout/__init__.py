@@ -32,14 +32,13 @@ def uses_weight_sync(args: Namespace) -> bool:
     )
 
 
+def requires_weight_publication(args: Namespace) -> bool:
+    """Hybrid admission depends on Actor publication, even when the engines stay resident."""
+    return getattr(args, "hybrid", False) and update_directory(args) is not None and uses_weight_sync(args)
+
+
 def requires_weight_reload(args: Namespace) -> bool:
-    """Hybrid offload blocks the next batch until the Actor publishes weights."""
-    return (
-        getattr(args, "hybrid", False)
-        and getattr(args, "offload_rollout", False)
-        and update_directory(args) is not None
-        and uses_weight_sync(args)
-    )
+    return getattr(args, "offload_rollout", False) and requires_weight_publication(args)
 
 
 def uses_colocate_pool(args: Namespace) -> bool:

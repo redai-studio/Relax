@@ -103,7 +103,7 @@ async def test_sft_profile_remains_queryable_if_actor_notification_fails(tmp_pat
     from ray.serve.exceptions import RayServeException
 
     from relax.hot_tune.api import HotTuneControl
-    from relax.hot_tune.megatron.profile import TrainingProfile
+    from relax.hot_tune.state import publish_json
 
     def unavailable(name):
         raise RayServeException("unavailable")
@@ -115,7 +115,8 @@ async def test_sft_profile_remains_queryable_if_actor_notification_fails(tmp_pat
     )
     configure_hot_tune(config)
     JobUpdateState(tmp_path).initialize()
-    TrainingProfile(SimpleNamespace(directory=tmp_path, world_size=1, rank=0), 5, ["torch"])
+    (tmp_path / "profiles").mkdir()
+    publish_json(tmp_path / "profiles" / "capabilities.json", {"profilers": ["torch"], "world_size": 1})
     api = HotTuneControl.func_or_class.__mro__[1](config._hot_tune, [], None)
     auth = f"Bearer {load_or_create_token(tmp_path, 'benchmark')}"
     response = await api.profile(dict(profiler="torch", num_steps=1), auth)

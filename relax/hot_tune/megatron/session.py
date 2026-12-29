@@ -18,6 +18,22 @@ from .state import topology_source
 from .trial_step import MeasuredStep, collect_measurement
 
 
+def run_on_leader(group: dist.ProcessGroup, operation: Callable[[], Any]) -> Any:
+    """All ranks enter together. Propagate leader I/O failures before the next collective."""
+    if dist.get_world_size(group) == 1:
+        return operation()
+    message = [None, None]
+    if dist.get_rank(group) == 0:
+        try:
+            message[0] = operation()
+        except Exception as exc:
+            message[1] = f"{type(exc).__name__}: {exc}"
+    dist.broadcast_object_list(message, src=dist.get_global_rank(group, 0), group=group)
+    if message[1] is not None:
+        raise RuntimeError(message[1])
+    return message[0]
+
+
 class MegatronUpdateSession:
     """Run all update transactions on the resident training thread."""
 
@@ -66,8 +82,8 @@ class MegatronUpdateSession:
         self.window_end: int | None = None
         self.verifying: tuple[dict[str, Any], PreparedUpdate] | None = None
         self.publisher = publisher and self.rank == 0
-        if self.publisher and join_revision is None:
-            self.job_state.initialize()
+        if publisher and join_revision is None:
+            run_on_leader(group, self.job_state.initialize)
 
     @property
     def resident_reset_enabled(self) -> bool:
@@ -354,9 +370,7 @@ class MegatronUpdateSession:
     ) -> None:
         _, reports = self.collect_reports(undo)
         if self.has_failures(reports):
-            self.trial = None
-            self.close()
-            self.write_receipt(receipt, "in_doubt", rollback_ranks=reports)
+            self._close_in_doubt(receipt, reports)
             raise RuntimeError("Megatron update rollback could not be confirmed on all ranks")
         self.write_receipt(receipt, restored_phase, rollback_ranks=reports)
 
@@ -395,15 +409,24 @@ class MegatronUpdateSession:
             torch.cuda.synchronize()
 
     def close(self) -> None:
-        if self.profile is not None and self.profile.active is not None:
-            self.profile.finish("failed", error="Job ended before capture completed")
         if self.trial is not None:
             self.reject_trial("Job ended before trial acceptance")
         self.closed = True
         if self.resident_reset is not None and self.resident_reset.initial is not None:
             self.resident_reset.initial.close()
-        if self.publisher:
-            self.job_state.close(self.revision)
+        try:
+            if self.profile is not None and self.profile.active is not None:
+                self.profile.fail_local("Job ended before capture completed")
+        finally:
+            if self.publisher:
+                self.job_state.close(self.revision)
+
+    def _close_in_doubt(self, receipt: dict, reports: list[dict]) -> None:
+        self.trial = None
+        try:
+            self.write_receipt(receipt, "in_doubt", rollback_ranks=reports)
+        finally:
+            self.close()
 
     def reject_trial(self, reason: str) -> None:
         self._reject_verification(reason)
@@ -412,9 +435,7 @@ class MegatronUpdateSession:
         receipt, prepared = self.verifying
         _, reports = self.collect_reports(prepared.rollback_checked)
         if self.has_failures(reports):
-            self.trial = None
-            self.close()
-            self.write_receipt(receipt, "in_doubt", rollback_ranks=reports)
+            self._close_in_doubt(receipt, reports)
             raise RuntimeError("Verification rollback failed")
         self.history.pop()
         self.baseline.clear()

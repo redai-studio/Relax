@@ -13,6 +13,7 @@ import torch
 import torch.distributed as dist
 from megatron.core.packed_seq_params import PackedSeqParams
 
+from relax.hot_tune.megatron.session import run_on_leader
 from relax.hot_tune.state import publish_json, read_json, request_file
 from relax.utils.logging_utils import get_logger
 
@@ -78,10 +79,13 @@ class TrainingInputCapture:
         self.request: dict | None = None
         self.batches: list[dict] = []
         self.error: str | None = None
-        if self.rank == 0:
+
+        def initialize() -> None:
             self.directory.mkdir(mode=0o700, exist_ok=True)
             if not (self.directory / "progress.json").exists():
                 self._write_progress(-1)
+
+        run_on_leader(group, initialize)
 
     def _write_progress(self, step: int) -> None:
         publish_json(

@@ -10,7 +10,7 @@ import torch
 import torch.distributed as dist
 
 from relax.engine.sft.runtime import is_sft_mode, resident_sft_param_overlap_enabled
-from relax.hot_tune.megatron.session import MegatronUpdateSession
+from relax.hot_tune.megatron.session import MegatronUpdateSession, run_on_leader
 from relax.hot_tune.megatron.state import artifact_inbox, control_directory
 from relax.hot_tune.operators import describe_methods, discover_methods, enabled
 from relax.hot_tune.protocol import RECONFIGURE_TARGET, Target
@@ -62,9 +62,8 @@ def build_sft_session(
     session.packing = packing
     inbox = artifact_inbox(args)
     if packing.runtime:
-        if session.publisher:
-            sites = {"sft.packing": packing.describe()} if packing.supported else {}
-            publish_json(directory / "call-sites.json", sites)
+        sites = {"sft.packing": packing.describe()} if packing.supported else {}
+        run_on_leader(group, lambda: publish_json(directory / "call-sites.json", sites))
         return session
     call_sites = {}
 
@@ -221,8 +220,7 @@ def build_sft_session(
         from relax.hot_tune.megatron.resident_reset import TARGET as reset_target
 
         call_sites[reset_target] = {"level": 1, "rebuilds_training_state": True, **reset}
-    if call_sites and session.rank == 0:
-        publish_json(directory / "call-sites.json", call_sites)
+    run_on_leader(group, lambda: publish_json(directory / "call-sites.json", call_sites) if call_sites else None)
     if settings.get("capture_model_inputs", False):
         from relax.hot_tune.megatron.input_capture import TrainingInputCapture
 

@@ -13,11 +13,10 @@ from dataclasses import fields, replace
 from typing import Any, Callable
 
 import torch
-import torch.distributed as dist
 from torch.utils._pytree import tree_flatten, tree_map
 
 from relax.hot_tune.megatron.operators.bindings import RuntimeMethodPatch
-from relax.hot_tune.megatron.session import MegatronUpdateSession
+from relax.hot_tune.megatron.session import MegatronUpdateSession, run_on_leader
 from relax.hot_tune.megatron.targets import PackingTarget, outer_artifact_level
 from relax.hot_tune.operators import describe_methods, discover_methods, hybrid_trials_enabled
 from relax.hot_tune.protocol import PreparedUpdate, UpdatePlan
@@ -278,8 +277,10 @@ class ActorUpdateSession(MegatronUpdateSession):
 
     def begin_transfer(self, *, maintenance: bool) -> None:
         # Publish before sending weights. The receiver can only observe this transfer after DCS returns.
-        if not self.publisher or not self.paired:
-            return
+        if self.paired and self.role == "actor":
+            run_on_leader(self.group, lambda: self._publish_transfer(maintenance))
+
+    def _publish_transfer(self, maintenance: bool) -> None:
         state = self.job_state.read()
         pending = None if maintenance else read_json(self.directory / "pending.json")
         if pending and (
@@ -309,22 +310,10 @@ class ActorUpdateSession(MegatronUpdateSession):
         finally:
             delivery.unlink()
 
-    def _broadcast_from_leader(self, read: Callable[[], Any]) -> Any:
-        message = [None, None]
-        if self.rank == 0:
-            try:
-                message[0] = read()
-            except Exception as exc:
-                message[1] = f"{type(exc).__name__}: {exc}"
-        dist.broadcast_object_list(message, src=dist.get_global_rank(self.group, 0), group=self.group)
-        if message[1] is not None:
-            raise RuntimeError(message[1])
-        return message[0]
-
     def finish_transfer(self, step: int) -> None:
         if not self.paired:
             return
-        command = self._broadcast_from_leader(self._take_transfer)
+        command = run_on_leader(self.group, self._take_transfer)
         if command["maintenance"]:
             return
         if self.revision != command["revision"]:
@@ -367,7 +356,7 @@ class ActorUpdateSession(MegatronUpdateSession):
         result, reports = super().collect_reports(function)
         if self.transfer_id is None:
             return result, reports
-        return result, self._broadcast_from_leader(lambda: self._exchange_reports(reports))
+        return result, run_on_leader(self.group, lambda: self._exchange_reports(reports))
 
 
 def create_session(actor: Any, group: Any) -> ActorUpdateSession:
@@ -397,7 +386,7 @@ def create_session(actor: Any, group: Any) -> ActorUpdateSession:
             targets[key] = patch
         else:
             targets[key] = CheckedMethod(patch, role, is_policy)
-    state = read_json(directory / "state.json")
+    state = run_on_leader(group, lambda: read_json(directory / "state.json"))
     joining = state is not None and state.get("maintenance") == role
     session = ActorUpdateSession(
         directory,
@@ -409,7 +398,7 @@ def create_session(actor: Any, group: Any) -> ActorUpdateSession:
         join_revision=state["active_revision"] + 1 if joining else None,
     )
     if joining:
-        session.seen = (read_json(directory / "pending.json") or {}).get("id")
+        session.seen = run_on_leader(group, lambda: (read_json(directory / "pending.json") or {}).get("id"))
     if role == "actor" and args._hot_tune.diagnostics:
         from .megatron.input_capture import TrainingInputCapture
         from .megatron.profile import TrainingProfile
@@ -454,6 +443,6 @@ def create_session(actor: Any, group: Any) -> ActorUpdateSession:
         from megatron.core import mpu
 
         sites = session.pipeline_sites(sites, mpu.get_pipeline_model_parallel_rank())
-    if session.publisher:
-        publish_json(directory / "call-sites.json", sites)
+    if role == "actor":
+        run_on_leader(group, lambda: publish_json(directory / "call-sites.json", sites))
     return session

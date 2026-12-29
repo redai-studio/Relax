@@ -18,6 +18,7 @@ from relax.utils.logging_utils import get_logger
 
 from .initial_state import InitialState
 from .profile import profile_specs
+from .session import run_on_leader
 
 
 logger = get_logger(__name__)
@@ -304,21 +305,22 @@ class ResidentReset:
                 raise RuntimeError(f"Cannot record initial SFT state: {reports}")
             import ray
 
-            job = [str(ray.get_runtime_context().get_job_id()) if session.publisher else None]
-            torch.distributed.broadcast_object_list(job, src=0, group=session.group)
-            self.job_id = job[0]
-            self.initial_id = hashlib.sha256(f"{self.job_id}:{session.directory}".encode()).hexdigest()[:32]
-            if session.publisher:
+            def publish_initial() -> tuple[str, str]:
+                job_id = str(ray.get_runtime_context().get_job_id())
+                initial_id = hashlib.sha256(f"{job_id}:{session.directory}".encode()).hexdigest()[:32]
                 publish_json(
                     session.directory / "initial.json",
                     dict(
-                        job_id=self.job_id,
-                        initial_id=self.initial_id,
+                        job_id=job_id,
+                        initial_id=initial_id,
                         source=self.actor.args.hf_checkpoint,
                         ranks=reports,
                         seconds=time.monotonic() - started,
                     ),
                 )
+                return job_id, initial_id
+
+            self.job_id, self.initial_id = run_on_leader(session.group, publish_initial)
         session.before_step(step)
         while self.active and not self._poll_stop():
             batch = self.first if self.index == 0 else self._stage("load_batch", self.prefix[self.index].load)
@@ -405,8 +407,9 @@ class ResidentReset:
         )
         if not self.active:
             self.digests.append(result["inputs"])
-            if self.session.publisher:
-                publish_json(self.session.directory / f"initial-step-{local}.json", row)
+            run_on_leader(
+                self.session.group, lambda: publish_json(self.session.directory / f"initial-step-{local}.json", row)
+            )
             return
         profile = self.receipt.get("profile")
         profiled = profile is not None and profile["segment_step"] == local

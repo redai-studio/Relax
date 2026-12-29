@@ -32,7 +32,7 @@ from relax.engine.rollout.eval_overlap import (
     wait_for_scheduled_eval,
 )
 from relax.hot_tune.mode import maintenance_id
-from relax.hot_tune.rollout import update_directory
+from relax.hot_tune.rollout import requires_weight_publication, update_directory
 from relax.hot_tune.rollout.service import install_rollout_routes, rollout_control
 from relax.utils import tracing
 from relax.utils.env import Envs
@@ -578,8 +578,7 @@ class Rollout(Base):
                         if (
                             not rollout_done
                             and maintenance_id(self.config)
-                            and update_directory(self.config)
-                            and self.config.hybrid
+                            and requires_weight_publication(self.config)
                             and not await self.rollout_manager.rollout_generation_ready.remote(local_step + 1)
                         ):
                             await asyncio.sleep(0.05)

@@ -521,6 +521,11 @@ def _paired_policy(rank, root):
 
         # Reuse both processes as ranks of one role with a missing peer.
         session = grpo.ActorUpdateSession(root, dist.group.WORLD, {}, 1, role="actor", paired=True, join_revision=0)
+        with (
+            patch.object(grpo, "publish_json", side_effect=OSError("transfer write failed")),
+            pytest.raises(RuntimeError, match="transfer write failed"),
+        ):
+            session.begin_transfer(maintenance=False)
         session.transfer_id = "e" * 32
         session.vote = 0
         with (

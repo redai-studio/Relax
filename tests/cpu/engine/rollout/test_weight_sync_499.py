@@ -440,7 +440,7 @@ class _RolloutState:
         self.pendings = set()
         self.protected_pendings = set()
 
-    def submit_generate_tasks(self, samples):
+    def submit_generate_tasks(self, args, samples):
         self.remaining_batch_size += len(samples)
         self.pendings.update(asyncio.create_task(asyncio.sleep(0, result=group)) for group in samples)
 

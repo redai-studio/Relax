@@ -8,6 +8,7 @@ from functools import partial
 from typing import Any
 
 from relax.hot_tune.megatron.nsys import NsysCapture, valid_options
+from relax.hot_tune.megatron.session import run_on_leader
 from relax.hot_tune.state import publish_json, request_file
 from relax.utils.logging_utils import get_logger
 
@@ -84,9 +85,12 @@ class TrainingProfile:
         self.capabilities = {"profilers": capabilities, "world_size": session.world_size}
         if nsys_ranks:
             self.capabilities.update(profilers=[*capabilities, "nsys"], nsys_ranks=nsys_ranks)
-        if session.rank == 0:
+
+        def initialize() -> None:
             self.directory.mkdir(mode=0o700, exist_ok=True)
             publish_json(self.directory / "capabilities.json", self.capabilities)
+
+        run_on_leader(session.group, initialize)
 
     def prepare(self, command: dict | None, step: int) -> None:
         if command is None:
@@ -107,13 +111,22 @@ class TrainingProfile:
             self.finish("failed", error="Capture window is outside the remaining training steps")
 
     def write(self, receipt: dict) -> None:
-        if self.session.rank == 0 and "segment_step" not in receipt:
-            publish_json(request_file(self.directory, receipt["id"], "receipt"), receipt)
+        if "segment_step" not in receipt:
+            run_on_leader(self.session.group, lambda: self._publish(receipt))
+
+    def _publish(self, receipt: dict) -> None:
+        publish_json(request_file(self.directory, receipt["id"], "receipt"), receipt)
+
+    def fail_local(self, error: str) -> None:
+        """Training failure and teardown may reach only one rank."""
+        active, self.active = self.active, None
+        if self.session.rank == 0 and "segment_step" not in active:
+            self._publish(dict(active, phase="failed", error=error))
 
     def finish(self, phase: str, **fields: Any) -> None:
-        self.active.update(fields, phase=phase)
-        self.write(self.active)
-        self.active = None
+        active, self.active = self.active, None
+        active.update(fields, phase=phase)
+        self.write(active)
 
     @contextmanager
     def capture(self, step: int):
@@ -143,7 +156,7 @@ class TrainingProfile:
                 except Exception:
                     logger.exception("Failed to stop the local profiler")
                 try:
-                    self.finish("failed", error="Training failed")
+                    self.fail_local("Training failed")
                 except Exception:
                     logger.exception("Failed to record profile failure")
             raise

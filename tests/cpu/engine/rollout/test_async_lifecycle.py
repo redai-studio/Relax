@@ -49,11 +49,11 @@ def harness(monkeypatch):
         pendings=set(),
         protected_pendings=set(),
         tokenizer=None,
-        reset=Mock(),
         aborted=False,
         abort_event=asyncio.Event(),
         partial_genrm=None,
     )
+    state.reset = MethodType(state_class.reset, state)
     state.submit_generate_tasks = MethodType(state_class.submit_generate_tasks, state)
     groups = [[Sample(index=i, group_index=i, response="ok", status=Sample.Status.COMPLETED)] for i in range(2)]
     source = SimpleNamespace(get_samples=SimpleNamespace(remote=Mock(return_value=groups)))
@@ -101,6 +101,60 @@ def harness(monkeypatch):
         log=log,
         current_batch=current_batch,
     )
+
+
+@pytest.fixture
+def judge_events(monkeypatch):
+    events = []
+
+    async def wake():
+        events.append("wake")
+
+    manager = SimpleNamespace(
+        _offload_local=lambda: events.append("park"),
+        _pool_genrm=SimpleNamespace(begin_deferred_scoring=SimpleNamespace(remote=wake)),
+    )
+    monkeypatch.setattr("relax.distributed.ray.rollout.get_local_rollout_manager", lambda: manager)
+    return events
+
+
+async def test_genrm_handoff_follows_current_batch_across_layout_changes(harness, monkeypatch, judge_events):
+    async def score(args, group, evaluation=False):
+        judge_events.append(group[0].index)
+        return [1.0]
+
+    monkeypatch.setattr(rollout, "batched_async_rm", score)
+    for step, defer in enumerate((False, True, False)):
+        judge_events.clear()
+        args = Namespace(**vars(harness.args))
+        args.fully_async = False
+        args._pool_defer_genrm = defer
+        await asyncio.wait_for(rollout.generate_rollout_async(args, step, harness.source, None), 3)
+        assert judge_events[:-2] == (["park", "wake"] if defer else [])
+        assert sorted(judge_events[-2:]) == [0, 1]
+
+
+async def test_deferred_reward_failure_drains_other_judge_calls(harness, monkeypatch, judge_events):
+    started, released, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def score(args, group, evaluation=False):
+        if group[0].index == 0:
+            await started.wait()
+            raise ValueError("judge failed")
+        try:
+            started.set()
+            await released.wait()
+        finally:
+            closed.set()
+        return [1.0]
+
+    monkeypatch.setattr(rollout, "batched_async_rm", score)
+    try:
+        with pytest.raises(ValueError, match="judge failed"):
+            await asyncio.wait_for(rollout._score_deferred_pool(harness.args, harness.state, harness.groups), 3)
+        assert closed.is_set()
+    finally:
+        released.set()
 
 
 @pytest.mark.parametrize("evaluation", [False, True])

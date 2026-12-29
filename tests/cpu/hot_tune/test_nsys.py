@@ -145,6 +145,26 @@ def _mixed_profile(rank, directory):
             with pytest.raises(RuntimeError, match="verification write failed"), session.profile.capture(4):
                 session.after_step(step=4, captured=True)
             assert session.profile.handle is None
+
+        for step, phase in enumerate(("running", "completed", "cancelled"), start=5):
+
+            def fail_profile(path, receipt):
+                if receipt["phase"] == phase:
+                    raise OSError(f"{phase} write failed")
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr("relax.hot_tune.megatron.profile.publish_json", fail_profile)
+                command = dict(
+                    id=str(step) * 32, num_steps=1, profiler="torch", ranks=[1], options={}, output_subdir="torch"
+                )
+                session.profile.prepare(command, step)
+                with pytest.raises(RuntimeError, match=f"{phase} write failed"):
+                    if phase == "cancelled":
+                        session.profile.prepare({**command, "cancel": True}, step)
+                    else:
+                        with session.profile.capture(step):
+                            pass
+                assert session.profile.handle is None
     finally:
         dist.destroy_process_group()
 
