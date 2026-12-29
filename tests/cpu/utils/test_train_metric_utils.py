@@ -2,6 +2,7 @@
 
 import math
 from argparse import Namespace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 from relax.utils.training import train_metric_utils
@@ -113,6 +114,20 @@ def test_log_perf_data_raw_reports_baseline_per_card_throughput(monkeypatch):
     assert logged_metrics["perf/actor_train_tok_per_s_per_card"] == 75.0
     assert logged_metrics["perf/step_token_per_s_per_card"] == 50.0
     assert logged_metrics["perf/step_resp_token_per_s_per_card"] == 25.0
+
+
+def test_dual_die_910c_uses_physical_cards_for_throughput_and_logical_peaks_for_mfu(monkeypatch):
+    from relax.utils import device
+
+    monkeypatch.setattr(device, "get_device_name", lambda: "npu")
+    monkeypatch.setattr(device.device_module, "get_device_properties", lambda: SimpleNamespace(name="Ascend910_9392"))
+    metrics = _collect_perf_metrics(monkeypatch, 354.0)
+    # Two logical ranks on one card. Training takes 2 s, the whole step takes 3 s.
+    assert metrics["perf/actor_train_tok_per_s_per_card"] == 150
+    assert metrics["perf/step_token_per_s_per_card"] == 100
+    assert metrics["perf/step_resp_token_per_s_per_card"] == 50
+    assert metrics["perf/actor_train_tflops"] == 75
+    assert metrics["perf/mfu/actor_train"] == 75 / 354
 
 
 def test_projection_counts_are_training_only_and_consumed_once(monkeypatch):

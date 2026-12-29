@@ -2,8 +2,13 @@
 
 """Small, independently counted V4.1 GEMM/causal-pair regressions; no GPU."""
 
+import argparse
+import json
 import math
+import os
+import subprocess
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -61,6 +66,27 @@ def test_v41_counts_concrete_gemm_shapes_and_router_gradients(forward_only, expe
     assert flops(cfg, forward_only=forward_only, freeze_params_name_list=[r"\.mlp\.router\.weight$"]) == pytest.approx(
         frozen
     )
+
+
+def test_v41_turbo_recipe_counts_router_input_gradient(tmp_path):
+    # Exercise the recipe's real masks against the independent eight-token GEMM counts above.
+    script = (
+        Path(__file__).resolve().parents[3] / "scripts/training/sft/run-deepseek-v4.1-flash-sft-fsdp-turbo-256xnpu.sh"
+    )
+    command = subprocess.check_output(
+        ["bash", script],
+        env={"PATH": os.environ["PATH"], "DRY_RUN": "1", "MODEL_DIR": str(tmp_path), "DATA_DIR": str(tmp_path)},
+        text=True,
+        timeout=15,
+    )
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--train-backend")
+    parser.add_argument("--freeze-params-name-list", nargs="+")
+    args, _ = parser.parse_known_args(json.loads(command)["argv"])
+    assert flops(config(), **vars(args)) == pytest.approx(15_456)
+    assert math.isnan(flops(config(), freeze_params_name_list=args.freeze_params_name_list, train_backend="megatron"))
+    args.freeze_params_name_list.append(r"\.layers\.0\.attn\.wq_a\.weight$")
+    assert math.isnan(flops(config(), **vars(args)))
 
 
 def test_v41_does_not_estimate_partial_router_freeze():

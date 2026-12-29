@@ -129,12 +129,13 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
     ray = tmp_path / "ray"
     ray.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
     ray.chmod(0o755)
-    worker = {"GLOO_SOCKET_IFNAME": "worker0", "HCCL_CONNECT_TIMEOUT": "1800"}
+    worker = {"GLOO_SOCKET_IFNAME": "worker0", "HCCL_CONNECT_TIMEOUT": "1800", "HCCL_BUFFSIZE": "192"}
     if mode == "external":
         worker["ASCEND_CUSTOM_OPP_PATH"] = str(tmp_path / "worker_vendor")
     # Ray entrypoints supply generic defaults. External runtimes supply intentional worker settings.
     runtime_vars = {**worker, "OMP_NUM_THREADS": "24", "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"}
     if wrapped:
+        runtime_vars.pop("HCCL_BUFFSIZE")
         runtime_vars["RELAX_PROPAGATE_ENV_VARS"] = "MASTER_ADDR"
         runtime_vars["LD_LIBRARY_PATH"] = "/launcher/torch/lib"
     allocator = "expandable_segments:False"
@@ -149,6 +150,7 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
             "MODEL_DIR": str(tmp_path),
             "DATA_DIR": str(tmp_path),
             "GLOO_SOCKET_IFNAME": "submit0",
+            "HCCL_BUFFSIZE": "192" if wrapped else "96",
             **({"ASCEND_CUSTOM_OPP_PATH": str(tmp_path / "submit_vendor")} if wrapped else {}),
             "RUNTIME_ENV_JSON": json.dumps({"env_vars": runtime_vars}),
             "PYTORCH_NPU_ALLOC_CONF": allocator,
@@ -171,7 +173,12 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
     assert "LD_LIBRARY_PATH" not in env_vars
     # Reusing a detached Serve controller requires explicit forwarding of job overrides.
     forwarded = env_vars["RELAX_PROPAGATE_ENV_VARS"].split(",")
-    assert {"GLOO_SOCKET_IFNAME", "PYTORCH_NPU_ALLOC_CONF", "SGL_KERNEL_NPU_SKIP_STANDARD_OPP"} <= set(forwarded)
+    assert {
+        "GLOO_SOCKET_IFNAME",
+        "HCCL_BUFFSIZE",
+        "PYTORCH_NPU_ALLOC_CONF",
+        "SGL_KERNEL_NPU_SKIP_STANDARD_OPP",
+    } <= set(forwarded)
     if wrapped:
         assert "MASTER_ADDR" in forwarded
     if "ASCEND_CUSTOM_OPP_PATH" in worker:

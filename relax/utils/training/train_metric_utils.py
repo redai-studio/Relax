@@ -21,6 +21,19 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
+def _physical_card_count(world_size: int) -> int:
+    """Ascend A3 exposes two logical NPUs per card. Keep single-device jobs intact."""
+    from relax.utils.device import device_module, get_device_name
+
+    if world_size % 2 or get_device_name() != "npu":
+        return world_size
+    try:
+        name = device_module.get_device_properties().name
+    except (AttributeError, ImportError, RuntimeError):
+        return world_size
+    return world_size // 2 if name.startswith("Ascend910_93") else world_size
+
+
 def log_perf_data_raw(
     rollout_id: int,
     args: Namespace,
@@ -159,9 +172,11 @@ def log_perf_data_raw(
             if response_lens:
                 log_dict["perf/step_resp_token_per_s"] = sum(response_lens) / total_time
 
+    # TFLOPS and the peak above are per logical device. Only token rates use physical cards.
+    cards = _physical_card_count(world_size)
     for name in ("actor_train_tok_per_s", "step_token_per_s", "step_resp_token_per_s"):
         if f"perf/{name}" in log_dict:
-            log_dict[f"perf/{name}_per_card"] = log_dict[f"perf/{name}"] / world_size
+            log_dict[f"perf/{name}_per_card"] = log_dict[f"perf/{name}"] / cards
 
     if extra_metrics:
         # Same call on purpose: with --use-metrics-service every tracking_utils.log is a synchronous
