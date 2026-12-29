@@ -61,30 +61,25 @@ def _v1_tree(backend):
     return cache
 
 
-def _deferred_tree(backend):
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_real_deferred_checkpoint_respects_namespace_and_cache_salt(backend):
+    from array import array
+
+    from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+    from sglang.srt.mem_cache.radix_cache import RadixKey
     from sglang.srt.runtime_context import get_context
 
     with get_context().override_server_args(hybrid_cache_checkpoints_level=2, mamba_max_states_per_path=-1):
         core = _v1_tree(backend).tree_core
         core.write_through_threshold = 2
-        return core
-
-
-def _chunked_checkpoint(core, length=256, *, prefix_len=0, tokens=None, mamba_slot=None, value_offset=1000):
-    from array import array
-
-    from sglang.srt.mem_cache.base_prefix_cache import InsertParams
-    from sglang.srt.mem_cache.radix_cache import RadixKey
-
-    key = RadixKey(array("q", range(length) if tokens is None else tokens), extra_key="adapter", cache_salt="tenant")
-    progress = {"inserted_len": prefix_len}
+    key = RadixKey(array("q", range(256)), extra_key="adapter", cache_salt="tenant")
     step = core.begin_insert(
         InsertParams(
             key=key,
-            value=torch.arange(value_offset, value_offset + length, dtype=torch.int64),
-            mamba_value=torch.tensor([length if mamba_slot is None else mamba_slot], dtype=torch.int64),
-            prev_prefix_len=prefix_len,
-            **progress,
+            value=torch.arange(1000, 1256, dtype=torch.int64),
+            mamba_value=torch.tensor([256], dtype=torch.int64),
+            prev_prefix_len=0,
+            inserted_len=0,
         )
     )
     actions = list(step.actions)
@@ -93,17 +88,7 @@ def _chunked_checkpoint(core, length=256, *, prefix_len=0, tokens=None, mamba_sl
         actions.extend(step.actions)
     actions.extend(core.end_insert())
     assert actions == []
-    return core.match_full_device_prefix(key)[1]
-
-
-@pytest.mark.parametrize("backend", ["python", "rust"])
-def test_real_deferred_checkpoint_respects_namespace_and_cache_salt(backend):
-    from array import array
-
-    from sglang.srt.mem_cache.radix_cache import RadixKey
-
-    core = _deferred_tree(backend)
-    node = _chunked_checkpoint(core)
+    node = core.match_full_device_prefix(key)[1]
     assert not core.is_root(node)
     for extra_key, cache_salt, expected in [
         ("adapter", "tenant", 256),
