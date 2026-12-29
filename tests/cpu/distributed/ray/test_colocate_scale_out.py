@@ -293,7 +293,7 @@ async def test_unclaimed_candidate_failure_does_not_block_baseline_full(pool, mo
 
 @pytest.mark.asyncio
 async def test_colocate_full_waits_for_eviction_probe_only_after_publication(pool, monkeypatch):
-    manager, _, baseline = pool
+    manager, server, baseline = pool
     source = object()
     request = ScaleOutRequest("scale", ScaleOutStatus.CREATING, num_replicas=1)
     _, engine, waiter = await start_candidate(manager, request, 4)
@@ -321,9 +321,14 @@ async def test_colocate_full_waits_for_eviction_probe_only_after_publication(poo
     assert resumed["group_name"] == snapshot["group_name"]
     manager.release_colocate_full()
 
-    monkeypatch.setattr(rollout.ray, "wait", lambda refs, **kwargs: ([], refs))
+    # Alternating misses still prevent a complete round of probes.
+    second = make_engine_group(args=manager.args, is_scaled_out=True, rank_offset=6)
+    second.pg = (SimpleNamespace(id="pg-6"), [0, 1], [6, 7])
+    server.engine_groups.append(second)
+    monkeypatch.setattr(rollout.ray, "wait", lambda refs, **kwargs: (refs[:1], refs[1:]))
     assert manager.acquire_colocate_full(source) == (None, None)
     now += manager.args.rollout_health_check_timeout
+    monkeypatch.setattr(rollout.ray, "wait", lambda refs, **kwargs: (refs[1:], refs[:1]))
     with pytest.raises(TimeoutError, match="replica 4"):
         manager.acquire_colocate_full(source)
     assert not manager.training_weight_updating

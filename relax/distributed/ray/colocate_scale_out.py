@@ -57,7 +57,7 @@ class ColocateScaleOut:
         self.source = None
         self.remote_group: tuple[str, tuple[str, ...]] | None = None
         self.retiring: str | None = None
-        self._probe_wait_since: dict[int, float] = {}
+        self._probe_wait_since: float | None = None
         self.dispose_deadline: float | None = None
         self.failure: str | None = None
         self.shutdown_pgs: set[ray.PlacementGroupID] = set()
@@ -262,25 +262,24 @@ class ColocateScaleOut:
             old = self.remote_group
             if old is not None and self.source != source:
                 raise RuntimeError("Colocate FULL source changed while a remote group is connected")
-            previous_waits = self._probe_wait_since
-            self._probe_wait_since = {}
+            since = self._probe_wait_since
+            self._probe_wait_since = None
             if self.retiring is not None:
                 return None, self.retiring
             if any(group.lifecycle_status is EngineGroupLifecycle.DRAINING for group in dynamic):
                 return None, old[0] if old else None
-            # Published replicas still serve traffic. Never advance the policy without them.
+            # All published replicas must respond in one round, even if different replicas miss each probe.
             for group in dynamic:
                 if id(group) in ready_groups:
                     continue
-                rank = group.rank_offset
                 now = time.monotonic()
-                since = previous_waits.get(rank, now)
-                self._probe_wait_since[rank] = since
-                if now - since >= self.args.rollout_health_check_timeout:
+                self._probe_wait_since = now if since is None else since
+                waited = now - self._probe_wait_since
+                if waited >= self.args.rollout_health_check_timeout:
                     raise TimeoutError(
-                        f"Colocate FULL admission waited {now - since:.1f}s for the eviction probe on replica {rank}"
+                        f"Colocate FULL admission waited {waited:.1f}s for eviction probes, "
+                        f"replica {group.rank_offset} did not respond"
                     )
-            if self._probe_wait_since:
                 return None, None
             candidates = [c for c in candidates if id(c.group) in ready_groups]
 

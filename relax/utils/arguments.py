@@ -1394,7 +1394,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 type=float,
                 default=30.0,
                 help="Timeout in seconds for /health_generate before killing a rollout engine. Also sets the timeout "
-                "for consecutive missed eviction probes on a published elastic replica before a colocate FULL update.",
+                "for all published elastic replicas to respond in one probe round before a colocate FULL update.",
             )
             parser.add_argument(
                 "--rollout-http-timeout",
@@ -3627,6 +3627,8 @@ def _validate_rollout_elastic_config(args: argparse.Namespace) -> None:
         "disaggregation_mode",
         "enable_lora",
     }
+    if getattr(args, "use_rollout_sampling_replay", False):
+        protected.update({"sampling_mask_max_tokens", "sampling_backend", "speculative_algorithm"})
     if reserved := overrides.keys() & protected:
         raise ValueError(f"{name}.engine_config cannot override {', '.join(sorted(reserved))}")
     if overrides.get("pp_size", 1) != 1 or overrides.get("dp_size", 1) != 1:

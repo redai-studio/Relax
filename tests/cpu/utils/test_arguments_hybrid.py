@@ -54,6 +54,20 @@ def test_rollout_elastic_config_rejects_incompatible_launch(mode, config, messag
         _validate_rollout_args(mode, "--num-gpus-per-node", "8", "--rollout-elastic-config", json.dumps(config))
 
 
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("sampling_mask_max_tokens", 32), ("sampling_backend", "flashinfer"), ("speculative_algorithm", "EAGLE")],
+)
+def test_rollout_elastic_config_preserves_sampling_replay(key, value):
+    from relax.utils.arguments import _validate_rollout_elastic_config
+
+    config = json.dumps({"engine_config": {key: value}})
+    args = _validate_rollout_args("--colocate", "--rollout-elastic-config", config)
+    args.use_rollout_sampling_replay = True
+    with pytest.raises(ValueError, match=key):
+        _validate_rollout_elastic_config(args)
+
+
 def test_rollout_elastic_config_validates_final_yaml_overrides(tmp_path):
     path = tmp_path / "rollout.yaml"
     flags = ["--colocate", "--rollout-elastic-config", '{"num_gpus_per_engine":8}', "--custom-config-path", str(path)]
