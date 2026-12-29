@@ -23,6 +23,7 @@ ARG NO_PROXY
 # Legacy Docker needs an ARG declaration in each stage that reads the value.
 ARG SOC_VERSION_FOR_SGL_BUILD="Ascend910_9392"
 ARG TRANSFORMERS_VERSION=5.26.0
+ARG PIP_INDEX_URL="https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple"
 ARG BASE_IMAGE=quay.io/ascend/cann:9.2.0-a3-ubuntu22.04-py3.12
 FROM ${BASE_IMAGE} AS base
 SHELL ["/bin/bash", "-c"]
@@ -69,7 +70,7 @@ RUN ARCH=$(uname -m) && \
     source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && \
     source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh
 # Configure pip and git.
-ARG PIP_INDEX_URL="https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple"
+ARG PIP_INDEX_URL
 RUN pip config set global.index-url ${PIP_INDEX_URL} && \
     git config --global http.postBuffer 2147483648 && \
     git config --global user.email "temp@example.com" && \
@@ -112,7 +113,7 @@ ENV CUDA_DEVICE_MAX_CONNECTIONS=1
 
 # Install torch & torch_npu by pip (no local torch_npu build).
 WORKDIR /root
-ARG NATIVE_BUILD_JOBS=24
+ARG PIP_INDEX_URL
 RUN pip install --upgrade packaging setuptools==80.10.2 && \
     pip install --index-url https://download.pytorch.org/whl/cpu \
         --extra-index-url "${PIP_INDEX_URL}" \
@@ -134,6 +135,7 @@ RUN pip install --no-cache-dir build pybind11 decorator attrs psutil pyyaml prot
 FROM op_build AS sgl_kernel_builder
 ARG SGL_KERNEL_NPU_COMMIT=2415c348f5b1dbbd603acc07a42e19c150e2175b
 ARG SOC_VERSION_FOR_SGL_BUILD
+ARG NATIVE_BUILD_JOBS=24
 COPY docker/npu_patch/sgl-kernel-npu.patch /tmp/sgl-kernel-npu.patch
 # Build the Ascend 910C (A3) kernel wheels for architecture 2201.
 RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
@@ -260,7 +262,6 @@ RUN git clone https://gitcode.com/Ascend/MegatronAdaptor.git /root/MegatronAdapt
     git clone https://gitcode.com/hw-pbclouds/MindSpeed-Bridge.git /root/MindSpeed-Bridge && \
     git clone https://github.com/NVIDIA-NeMo/Megatron-Bridge.git /root/Megatron-Bridge
 
-COPY docker/npu_patch/mindspeed-ops.patch docker/npu_patch/mindspeed-shared-jit.patch /tmp/npu-patches/
 RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && \
@@ -269,8 +270,8 @@ RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org
     cd /root/Megatron-Bridge && git checkout ${MEGATRON_BRIDGE_COMMIT} && \
     cd /root/MegatronAdaptor && git checkout ${MEGATRON_ADAPTOR_COMMIT} && pip install -e . && \
     cd /root/TransformerEngineNPU && git checkout ${TRANSFORMER_ENGINE_NPU_COMMIT} && pip install -e . --no-build-isolation && \
-    cd /root/MindSpeed && git checkout ${MINDSPEED_COMMIT} && git apply /tmp/npu-patches/mindspeed-shared-jit.patch && \
-    cd /root/MindSpeed-Ops && git checkout ${MINDSPEED_OPS_COMMIT} && git apply /tmp/npu-patches/mindspeed-ops.patch && pip_install regex && pip_install -e . --no-build-isolation --no-deps && \
+    cd /root/MindSpeed && git checkout ${MINDSPEED_COMMIT} && \
+    cd /root/MindSpeed-Ops && git checkout ${MINDSPEED_OPS_COMMIT} && pip_install regex && pip_install -e . --no-build-isolation --no-deps && \
     cd /root/MindSpeed-Bridge && git checkout ${MINDSPEED_BRIDGE_COMMIT}
 
 # The editable distributions constrain Transformers independently.
@@ -375,10 +376,13 @@ RUN apt-get update && \
 COPY docker/npu_patch/megatron-bridge.patch docker/npu_patch/megatron.patch \
     docker/npu_patch/megatron-adaptor.patch docker/npu_patch/fsdpturbo.patch \
     docker/npu_patch/transformer-engine-npu.patch docker/npu_patch/sglang-npu.patch \
+    docker/npu_patch/mindspeed-shared-jit.patch docker/npu_patch/mindspeed-ops.patch \
     docker/npu_patch/mindspeed-bridge-qwen3-vl-gdn-backend.patch /tmp/npu-patches/
 RUN git -C /root/FSDPTurbo apply /tmp/npu-patches/fsdpturbo.patch && \
     git -C /root/sglang apply /tmp/npu-patches/sglang-npu.patch && \
     git -C /root/sglang add . && git -C /root/sglang commit -m "install info" && \
+    git -C /root/MindSpeed apply /tmp/npu-patches/mindspeed-shared-jit.patch && \
+    git -C /root/MindSpeed-Ops apply /tmp/npu-patches/mindspeed-ops.patch && \
     git -C /root/MindSpeed-Bridge apply /tmp/npu-patches/mindspeed-bridge-qwen3-vl-gdn-backend.patch && \
     cd /root/Megatron-Bridge && \
     patch -p1 < /tmp/npu-patches/megatron-bridge.patch && \
