@@ -10,7 +10,7 @@ import torch.multiprocessing as mp
 
 
 def _check_rank_agreement(rank, rendezvous):
-    from relax.backends.megatron.model_provider import _maybe_mark_unsplit_forward, synchronize_unsplit_forward
+    from relax.backends.megatron.model_provider import _maybe_mark_unsplit_forward, synchronize_model_setup
     from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import (
         _chunk_with_mla_pairing,
         _synchronize_fusion_groups,
@@ -29,7 +29,7 @@ def _check_rank_agreement(rank, rendezvous):
             model.uses_unsplit_forward = True
             model.unsplit_token_alignment = 16
         _maybe_mark_unsplit_forward(args, model)
-        synchronize_unsplit_forward(args)
+        synchronize_model_setup(args)
         assert args.uses_unsplit_forward
         assert args.unsplit_token_alignment == 16
         alignment = vl_cp_document_alignment(args, tp_size=1, cp_size=2)
@@ -37,7 +37,7 @@ def _check_rank_agreement(rank, rendezvous):
         assert get_binpack_partitions(lengths, max_tokens_per_gpu=32) == [[0], [1]]
 
         args = Namespace(uses_unsplit_forward=True, unsplit_token_alignment=16 if rank == 0 else 24)
-        synchronize_unsplit_forward(args)
+        synchronize_model_setup(args)
         assert args.unsplit_token_alignment == 48
 
         declaration = (".q_a_proj.", ".kv_a_proj_with_mqa.", ".gate_proj.")
