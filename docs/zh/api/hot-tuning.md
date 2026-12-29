@@ -10,7 +10,7 @@
 | Rollout | `/rollout/updates` 直接查询或更新推理池 | `hot_tune.directory/rollout` |
 | SFT | `/actor/sft` 查询调用点、提交训练更新、采集或暂停训练 | `sft_updates.directory` |
 
-各入口读取对应目录下 `http-token.json` 的 `token` 字段。相同角色的两个入口共享版本和回执。HTTP 202 表示请求已受理，需按返回的 `id` 查询结果。
+各入口读取对应目录下 `http-token.json` 的 `token` 字段。相同角色的两个入口共享版本和回执。HTTP 202 表示请求已受理。响应包含 `id` 时，按该 ID 查询结果。SFT 暂停请求不返回 ID，请轮询 `GET /actor/sft/training`，直到 `status` 为 `paused`。
 
 ## 验证 Rollout 灰度
 

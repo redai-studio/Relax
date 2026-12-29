@@ -90,6 +90,7 @@ def _updates(paths: dict, root: str, *, rollout: bool, training: bool) -> None:
         snapshot["responses"]["200"]["content"]["application/json"]["example"] = {
             "active_revision": 1,
             "active_update": "<canary-apply-id>",
+            "running_capacity": 8,
             "layout": [{"gpu_offset": 0, "tp": 1, "replicas": 2}],
             "targets": {"sglang.engine": ["max_running_requests"]},
             "canary": {

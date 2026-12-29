@@ -86,8 +86,8 @@ def _engine_update_blocker(args: Any) -> str | None:
     if colocated:
         if getattr(args, "debug_rollout_only", False) or args.train_backend != "megatron":
             return "colocated method updates require a Megatron training actor"
-        if not fixed_methods:
-            return "colocated engines only support fixed method updates before generation"
+        if not (fixed_methods or settings.running_capacity):
+            return "colocated engines require fixed methods or a reserved scheduler pool before generation"
     elif not uses_weight_sync(args) or (getattr(args, "colocate", False) and not args.hybrid):
         return "engine replacement requires a dedicated Megatron rollout weight-sync boundary"
     if (
@@ -96,7 +96,9 @@ def _engine_update_blocker(args: Any) -> str | None:
         or args.rollout_num_gpus % args.rollout_num_gpus_per_engine
     ):
         return "engine updates require a whole number of GPU replicas"
-    if algorithm := getattr(args, "sglang_speculative_algorithm", None):
+    algorithm = getattr(args, "sglang_speculative_algorithm", None)
+    # One scheduler controls admission upstream of both EAGLE workers. Keep their pools and graphs fixed.
+    if algorithm and not (algorithm == "EAGLE" and settings.running_capacity):
         return f"sglang_speculative_algorithm={algorithm} requires coordinated draft and target engine updates"
     incompatible = ("use_opd", "use_critic", "router_dp_aware", "sglang_api_key")
     incompatible += ("_genrm_instances_resolved",) if colocated else ("offload_rollout", "offload_train")
@@ -120,7 +122,8 @@ def _engine_update_blocker(args: Any) -> str | None:
     if settings.running_capacity:
         limit = args.sglang_max_running_requests or 0
         # A committed engine rebuild may have grown the pool beyond the original reservation.
-        if limit <= 0 or (limit > settings.running_capacity and not getattr(args, "_resume_rollout_updates", False)):
+        replay_rebuild = not (colocated or algorithm) and getattr(args, "_resume_rollout_updates", False)
+        if limit <= 0 or (limit > settings.running_capacity and not replay_rebuild):
             raise ValueError(
                 f"Expected a positive initial limit within running_capacity={settings.running_capacity}, got {limit}"
             )
@@ -194,6 +197,17 @@ def compare_probes(reference: dict, candidate: dict) -> float:
             f"Decode probe diverged at position {position} ({old_id}/{new_id}, logp {before:.4f}/{after:.4f})"
         )
     return max(fixed_deltas)
+
+
+@contextmanager
+def _recheck_canary(rank: int) -> Iterator[None]:
+    """An unreadable active replica cannot be treated as a recovered promotion."""
+    try:
+        yield
+    except UnsafeInferenceError:
+        raise
+    except Exception as error:
+        raise UnsafeInferenceError(f"Cannot verify DP {rank} canary. Keep rollout paused") from error
 
 
 @dataclass(frozen=True)
@@ -362,9 +376,10 @@ class RolloutParallelism:
                 engines = self.server.engines
                 if batch and batch.promote:
                     for rank in batch.ranks:
-                        endpoint = await asyncio.wait_for(engines[rank].get_url.remote(), 5)
-                        if (await read(endpoint))["limit"] != limit:
-                            raise UnsafeInferenceError(f"DP {rank} no longer has the canary limit")
+                        with _recheck_canary(rank):
+                            endpoint = await asyncio.wait_for(engines[rank].get_url.remote(), 5)
+                            if (await read(endpoint))["limit"] != limit:
+                                raise UnsafeInferenceError(f"DP {rank} no longer has the canary limit")
                 for rank, engine in enumerate(engines):
                     if batch and not batch.selects(rank):
                         continue
@@ -435,15 +450,16 @@ class RolloutParallelism:
                 replicas = [(group, engine) for group in self.server.engine_groups for engine in group.engines]
                 if batch and batch.promote:
                     for rank in batch.ranks:
-                        _, engine = replicas[rank]
-                        endpoint = await asyncio.wait_for(engine.get_url.remote(), 5)
-                        current = await read(endpoint)
-                        if current["digest"] != digest:
-                            raise UnsafeInferenceError(f"DP {rank} no longer has the canary operator")
-                        if methods and (current["output_check_failed"] or not current["executed"]):
-                            raise UnsafeInferenceError(
-                                f"DP {rank} failed canary execution checks. Keep rollout paused"
-                            )
+                        with _recheck_canary(rank):
+                            _, engine = replicas[rank]
+                            endpoint = await asyncio.wait_for(engine.get_url.remote(), 5)
+                            current = await read(endpoint)
+                            if current["digest"] != digest:
+                                raise UnsafeInferenceError(f"DP {rank} no longer has the canary operator")
+                            if methods and (current["output_check_failed"] or not current["executed"]):
+                                raise UnsafeInferenceError(
+                                    f"DP {rank} failed canary execution checks. Keep rollout paused"
+                                )
                 for rank, (group, engine) in enumerate(replicas):
                     if batch and not batch.selects(rank):
                         continue

@@ -25,6 +25,15 @@ from .targets import (
 )
 
 
+def _limit_only(args: Any) -> bool:
+    """These pools can change scheduler admission but cannot replace engines."""
+    return (
+        args._hot_tune.mode == "runtime"
+        or shares_rollout_gpus(args)
+        or bool(getattr(args, "sglang_speculative_algorithm", None))
+    )
+
+
 class RolloutUpdateSession:
     """Consume decisions at weight sync or before generation."""
 
@@ -38,7 +47,10 @@ class RolloutUpdateSession:
             return cls(directory, ColocatePool(manager))
 
         shadow = []
-        if manager.args._hot_tune.mode == "benchmark" and not getattr(manager.args, "_rollout_engine_blocker", None):
+        args = manager.args
+        if not getattr(args, "_rollout_engine_blocker", None) and (
+            not _limit_only(args) or operators.enabled(args, "rollout")
+        ):
             tokenizer = load_tokenizer(manager.args.hf_checkpoint, trust_remote_code=True)
             shadow = tokenizer.encode("What is two plus two? The answer is", add_special_tokens=False)
         return cls(directory, RolloutParallelism(manager, shadow))
@@ -90,6 +102,8 @@ class RolloutUpdateSession:
             return catalog(self.directory)
         targets = {CONCURRENCY_TARGET: {"request_concurrency": self.parallelism.concurrency}}
         if self.before_generate:
+            if self.args._hot_tune.running_capacity:
+                targets[ENGINE_TARGET] = ["max_running_requests"]
             return targets
         if self.args.hybrid:
             targets[REFILL_TARGET] = {"over_sampling_batch_size": self.refill}
@@ -98,7 +112,7 @@ class RolloutUpdateSession:
                 targets[SYNC_TARGET] = {"update_weights_interval": self.sync_interval}
         if getattr(self.args, "_rollout_engine_blocker", None):
             return targets
-        if self.args._hot_tune.mode == "runtime":
+        if _limit_only(self.args):
             if self.parallelism.running_capacity:
                 targets[ENGINE_TARGET] = ["max_running_requests"]
             return targets
@@ -138,6 +152,8 @@ class RolloutUpdateSession:
         with self.state.locked():
             state = self.state.read()
             snapshot = {**state, "targets": self.targets(), "layout": self.parallelism.layout()}
+            if self.args._hot_tune.running_capacity:
+                snapshot["running_capacity"] = self.args._hot_tune.running_capacity
             if canary := self._active_canary(state):
                 snapshot["canary"] = {key: canary[key] for key in ("id", "target", "candidate", "dp_ranks")}
             return snapshot
@@ -202,10 +218,8 @@ class RolloutUpdateSession:
                 else:
                     if not candidate.keys() <= set(targets[target]):
                         raise ValueError("This placement cannot rebuild the requested engines")
-                    if self.args._hot_tune.mode == "runtime" and not self.parallelism.can_update_running_limit(
-                        candidate
-                    ):
-                        raise ValueError("Runtime cannot rebuild engines beyond the reserved request capacity")
+                    if _limit_only(self.args) and not self.parallelism.can_update_running_limit(candidate):
+                        raise ValueError("Cannot rebuild engines beyond the reserved request capacity")
                     previous = self.parallelism.engine_settings(candidate)
                 if "dp_ranks" in request:
                     if not (
@@ -280,8 +294,8 @@ class RolloutUpdateSession:
             if target == TP_TARGET:
                 self.parallelism.schedule(candidate["tp"], revision=next_revision)
             elif target == ENGINE_TARGET and not self.parallelism.can_update_running_limit(candidate):
-                if self.args._hot_tune.mode == "runtime":
-                    self._write(dict(id=request["id"], phase="refused", error="Runtime cannot rebuild engines"))
+                if _limit_only(self.args):
+                    self._write(dict(id=request["id"], phase="refused", error="This pool cannot rebuild engines"))
                     return
                 self.parallelism.schedule(self.parallelism.source, revision=next_revision, engine_settings=candidate)
             self.decision = {"target": target, "candidate": candidate, "previous": previous}
@@ -376,6 +390,10 @@ class RolloutUpdateSession:
             return
         if self.colocated_methods:
             await self._update_operator()
+        elif self.decision["target"] == ENGINE_TARGET:
+            await self._update_scheduler(
+                self.parallelism.update_running_limit, "max_running_requests", first_rollout_id=rollout_id
+            )
         else:
             await self.parallelism.resize_dispatch(self.decision["candidate"]["request_concurrency"])
             self._finish("applied", first_rollout_id=rollout_id)
@@ -384,7 +402,7 @@ class RolloutUpdateSession:
         key = "operator_digest" if self.decision["target"] == GDN_TARGET else "artifact_id"
         await self._update_scheduler(self.parallelism.update_operator, key)
 
-    async def _update_scheduler(self, update: Callable, key: str) -> None:
+    async def _update_scheduler(self, update: Callable, key: str, **evidence: Any) -> None:
         decision = self.decision
         value = decision["candidate"][key]
         ranks = decision.get("dp_ranks") or decision.get("canary_ranks")
@@ -394,7 +412,7 @@ class RolloutUpdateSession:
         else:
             receipts, error = await update(value)
         if error is None:
-            self._finish("applied", receipts=receipts)
+            self._finish("applied", receipts=receipts, **evidence)
         else:
             self._finish("recovered", receipts=receipts, error=error)
 

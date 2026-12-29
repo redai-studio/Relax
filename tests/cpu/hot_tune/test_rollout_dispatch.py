@@ -380,19 +380,36 @@ async def test_runtime_scheduler_changes_only_reserved_limit_without_replacing_e
 
 
 @pytest.mark.asyncio
-async def test_rollout_dp_promotion_recovers_only_the_failed_batch(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("mode", "algorithm", "colocated"),
+    [
+        ("runtime", None, False),
+        ("benchmark", "EAGLE", False),
+        ("benchmark", "EAGLE", True),
+    ],
+)
+async def test_rollout_dp_promotion_recovers_only_the_failed_batch(tmp_path, monkeypatch, mode, algorithm, colocated):
     from relax.hot_tune.rollout import replay_settings
 
     session, control = start(
         tmp_path,
-        "runtime",
+        mode,
+        hybrid=not colocated,
+        fully_async=False,
         rollout={"running_capacity": 8},
-        sglang_speculative_algorithm=None,
+        sglang_speculative_algorithm=algorithm,
         sglang_max_running_requests=4,
         rollout_num_gpus=6,
     )
     pool = session.parallelism
     pool.manager._training_weight_updating = True
+
+    async def advance():
+        if colocated:
+            await session.before_generation(session.snapshot()["active_revision"])
+        else:
+            await session.prepare()
+
     limits = {"first": 4, "second": 4, "third": 4}
     pool.server.engines[:] = [
         SimpleNamespace(get_url=SimpleNamespace(remote=AsyncMock(return_value=f"http://{host}"))) for host in limits
@@ -420,10 +437,17 @@ async def test_rollout_dp_promotion_recovers_only_the_failed_batch(tmp_path, mon
         assert plan(session, control, ENGINE_TARGET, dp_ranks=ranks, max_running_requests=7)["phase"] == "refused"
     assert plan(session, control, CONCURRENCY_TARGET, dp_ranks=[1], request_concurrency=1)["phase"] == "refused"
 
+    assert session.snapshot()["running_capacity"] == 8
+    if mode == "benchmark":
+        assert plan(session, control, ENGINE_TARGET, max_running_requests=9)["phase"] == "refused"
+        assert plan(session, control, ENGINE_TARGET, chunked_prefill_size=4096)["phase"] == "refused"
+    assert TP_TARGET not in session.targets()
     proposal = plan(session, control, ENGINE_TARGET, dp_ranks=[1], max_running_requests=7)
     canary = control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)["id"]
-    await session.prepare()
+    await advance()
     assert list(limits.values()) == [4, 7, 4]
+    if colocated:
+        assert control.status(canary)["first_rollout_id"] == 0
     assert session.snapshot()["canary"]["dp_ranks"] == [1]
     assert plan(session, control, ENGINE_TARGET, max_running_requests=6)["phase"] == "refused"
     with pytest.raises(RuntimeError, match="canary"):
@@ -433,21 +457,21 @@ async def test_rollout_dp_promotion_recovers_only_the_failed_batch(tmp_path, mon
     assert exc.value.status_code == 409
 
     failed = control.apply(dict(promote_id=canary, expected_revision=1), None)["id"]
-    await session.prepare()
+    await advance()
     assert control.status(failed)["phase"] == "recovered"
     assert list(limits.values()) == [4, 7, 4]
     assert session.snapshot()["active_update"] == canary
 
     body = dict(promote_id=canary, expected_revision=2)
     promoted = control.apply(body, "promote")["id"]
-    await session.prepare()
+    await advance()
     assert control.apply(body, "promote")["id"] == promoted
     assert writes.count("second") == 1
     assert list(limits.values()) == [7, 7, 7]
     assert [row["dp_rank"] for row in control.status(promoted)["receipts"]] == [0, 2]
     assert replay_settings(session.directory)["_rollout_engine_overrides"]["max_running_requests"] == 7
     undo = control.rollback(promoted, dict(expected_revision=3), None)["id"]
-    await session.prepare()
+    await advance()
     assert control.status(undo)["phase"] == "rolled_back"
     assert list(limits.values()) == [4, 4, 4]
     assert session.snapshot()["active_update"] is None
@@ -516,7 +540,8 @@ async def test_rollout_operator_canary_undo_uses_selected_replica_across_groups(
 
 
 @pytest.mark.asyncio
-async def test_rollout_promotion_keeps_dispatch_paused_after_late_output_failure(tmp_path, monkeypatch):
+@pytest.mark.parametrize("incomplete", [False, True])
+async def test_rollout_promotion_keeps_dispatch_paused_after_failed_recheck(tmp_path, monkeypatch, incomplete):
     from relax.distributed.settlement import UnsafeInferenceError
     from relax.hot_tune.rollout.parallelism import CanaryBatch
     from relax.utils.data import processing_utils
@@ -534,7 +559,12 @@ async def test_rollout_promotion_keeps_dispatch_paused_after_late_output_failure
     other = SimpleNamespace(get_weight_version=SimpleNamespace(remote=AsyncMock()))
     canary = SimpleNamespace(get_url=SimpleNamespace(remote=AsyncMock(return_value="http://canary")))
     pool.server.engines[:] = [other, canary]
-    state = dict(digest="candidate", tp_ranks=[{}, {}], executed=True, output_check_failed=True)
+    state = dict(
+        digest="candidate",
+        tp_ranks=[{}] if incomplete else [{}, {}],
+        executed=True,
+        output_check_failed=not incomplete,
+    )
     info = dict(tp_size=2, internal_states=[{"relax_method": state}])
     client = httpx.AsyncClient
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json=info))
@@ -593,7 +623,7 @@ def test_eagle_does_not_offer_engine_replacement(tmp_path):
     refusal = plan(session, control, TP_TARGET, tp=1)
     assert refusal["phase"] == "refused" and "EAGLE" in refusal["error"]
     with pytest.raises(ValueError, match="EAGLE"):
-        start(tmp_path, rollout={"running_capacity": 16})
+        start(tmp_path, operator_roles=["rollout"])
 
 
 def test_rollout_only_closes_pending_update_after_last_batch(tmp_path):

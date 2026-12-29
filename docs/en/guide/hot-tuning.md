@@ -11,7 +11,7 @@ When enabling Hot-Tuning, set `hot_tune.mode` in the top-level YAML passed to `-
 
 With native SGLang generation and a fixed managed pool, set `hot_tune.rollout: {}` to adjust client request concurrency while keeping EAGLE, training MTP and decode CUDA Graphs enabled. Megatron Hybrid and Fully Async jobs apply the change during weight-sync preparation. Synchronous colocated jobs, rollout-only jobs and backends without that callback apply it before the next generation batch. Lowering the limit lets in-flight requests finish.
 
-With EAGLE enabled, the standard pool does not offer TP changes, engine replacement, scheduler reservations, rollout operator swaps or changes to speculative steps. Hybrid jobs in both modes also support refill changes. With Rollout offloading disabled, you can change the weight-sync interval. Scheduled evaluation steps always synchronize weights. Check `targets` in `GET /rollout/updates` for the current job.
+Fixed EAGLE engines can reserve request slots with `hot_tune.rollout.running_capacity`. Change only `max_running_requests` within that capacity, optionally staging the change on independent DP replicas before promotion. Synchronous colocated jobs apply the change before generation. Hybrid and Fully Async jobs apply it during weight-sync preparation. This path excludes TP changes, engine replacement, rollout operator swaps and changes to speculative steps. Hybrid jobs in both modes also support refill changes. With Rollout offloading disabled, you can change the weight-sync interval. Scheduled evaluation steps always synchronize weights. Check `targets` in `GET /rollout/updates` for the current job.
 
 ## Three residency tiers
 

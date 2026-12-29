@@ -22,7 +22,7 @@
 | Rollout · `rollout.request_concurrency` | 每副本请求并发            | 不超过启动上限，支持共卡、全异步、Hybrid 和 Rollout-only                 |
 | Hybrid · `rollout.refill`               | 每次补样量                | 新采样窗口生效，至少覆盖一个 Rollout batch，训练批量不变                 |
 | Hybrid · `rollout.weight_sync`          | 推权间隔                  | 仅限未卸载 Rollout 的作业，不超过 `max(1, max_staleness)`                |
-| SGLang · `sglang.engine`                | `max_running_requests`    | 仅在预留池内原地调整，支持按 DP 副本灰度、推全和回退                     |
+| SGLang · `sglang.engine`                | `max_running_requests`    | 预留池内原地调整，支持 EAGLE 和按 DP 副本灰度、推全、回退                |
 
 ## 热调优能力总表
 

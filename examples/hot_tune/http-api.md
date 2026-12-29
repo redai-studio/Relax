@@ -257,7 +257,7 @@ Rollout 并发更新按实际副本数量计算。切换 TP 时使用[全异步]
 
 以下两种启动模式均保持推理池布局固定，同一作业最多选一种。`runtime` 仅支持预留请求池。
 
-- **预留请求池容量。** 使用支持调度器容量更新的 SGLang，例如设置 `running_capacity: 64` 并用 `--sglang-max-running-requests` 给出不超过该容量的正整数初值。如果只改 `max_running_requests`，且候选值落在预留容量内，执行器会先排空副本，再原地修改调度器。其他引擎配置变更仅在 `benchmark` 下走副本重建流程。
+- **预留请求池容量。** 使用支持调度器容量更新的 SGLang，例如设置 `running_capacity: 64` 并用 `--sglang-max-running-requests` 给出不超过该容量的正整数初值。如果只改 `max_running_requests`，且候选值落在预留容量内，执行器会先排空副本，再原地修改调度器。快照中的 `running_capacity` 为预留上限。固定的 EAGLE 引擎池和同步共卡预留池只支持原地调限，不允许越界重建或更改推测参数。同步共卡在生成前生效，Hybrid 和全异步在推权准备时生效。其他支持重建的引擎配置仅可在 `benchmark` 下重建。
 - **GDN decode。** 设置 `target: sglang.gdn_decode`，要求 SGLang 提供兼容的 Qwen3.5 GDN 投影算子、eager prefill，并启用 decode CUDA Graph。TP 切换示例所用的 Qwen3-4B 不满足模型条件。
 
 ## SFT 工件、性能分析与输入采集

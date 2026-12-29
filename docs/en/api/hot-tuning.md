@@ -10,7 +10,7 @@ Expand an operation and select a request under **Examples**. This page is for re
 | Rollout | `/rollout/updates` reads and updates the inference pool directly. | `hot_tune.directory/rollout` |
 | SFT | `/actor/sft` lists call sites, updates training, collects diagnostics and controls training pauses. | `sft_updates.directory` |
 
-Read the `token` field in each directory’s `http-token.json`. Both endpoints for a role share revisions and receipts. HTTP 202 means the request was accepted. Poll the returned `id` for the outcome.
+Read the `token` field in each directory’s `http-token.json`. Both endpoints for a role share revisions and receipts. HTTP 202 means the request was accepted. If the response includes an `id`, use it to poll for the outcome. An SFT pause request returns no ID. Poll `GET /actor/sft/training` until `status` is `paused`.
 
 ## Verify a Rollout canary
 

@@ -71,6 +71,7 @@
                 "example": {
                   "active_revision": 1,
                   "active_update": "<canary-apply-id>",
+                  "running_capacity": 8,
                   "layout": [
                     {
                       "gpu_offset": 0,
@@ -907,6 +908,7 @@
                 "example": {
                   "active_revision": 1,
                   "active_update": "<canary-apply-id>",
+                  "running_capacity": 8,
                   "layout": [
                     {
                       "gpu_offset": 0,
