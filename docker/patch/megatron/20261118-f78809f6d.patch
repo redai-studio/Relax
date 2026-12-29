@@ -5108,7 +5108,7 @@ index 38531a0..66dee14 100644
              cu_seqlens_q = None
 
 diff --git a/megatron/core/ssm/gated_delta_net/gdn.py b/megatron/core/ssm/gated_delta_net/gdn.py
-index 6c66153..56fcc77 100644
+index 6c66153..2a0127b 100644
 --- a/megatron/core/ssm/gated_delta_net/gdn.py
 +++ b/megatron/core/ssm/gated_delta_net/gdn.py
 @@ -32,6 +32,7 @@ from megatron.core.ssm.gated_delta_net.common import (
@@ -5126,7 +5126,7 @@ index 6c66153..56fcc77 100644
 +        from relax.utils.env import Envs
 +
 +        self._gdn_bf16_exp_enabled = Envs.RELAX_QWEN38_GDN_BF16_EXP
-+        self._dual_cp = Envs.RELAX_QWEN38_GDN_DUAL_CP
++        self._dual_cp = Envs.RELAX_QWEN38_GDN_DUAL_CP and not Envs.RELAX_QWEN38_CP_QUAD_ZIGZAG
          self.gdn_pre_gated_delta_rule_fusion = self.config.gdn_pre_gated_delta_rule_fusion
          if self.config.deterministic_mode and self.gdn_pre_gated_delta_rule_fusion:
              raise ValueError(

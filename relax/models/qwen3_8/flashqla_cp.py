@@ -35,8 +35,7 @@ def build_dual_cp(
 ) -> tuple[torch.Tensor, FlashQLACPContext]:
     from flash_qla.ops.gated_delta_rule.chunk.cp import build_cp_context
 
-    # The two local segments cover 1/CP of the padded document. Construct both
-    # copies from the shape so that metadata construction never reads GPU offsets.
+    # Derive global boundaries from the shape without reading the original packed offsets.
     cpu = torch.tensor([0, length * group.size()], dtype=torch.int32, device="cpu")
     cu = cpu.to(device, non_blocking=True)
     context = build_cp_context(cu, group=group, cu_seqlens_cpu=cpu, num_v_heads=heads, zigzag=True, is_train=True)
