@@ -243,7 +243,14 @@ def _patch_actor_rpc_and_dist(monkeypatch, actor, calls, rank=0):
     monkeypatch.setattr(actor, "get_gloo_group", lambda: None)
     # The CPU-only torch build has no torch.cpu.empty_cache (update_weights
     # flushes the caching allocator through the active device module).
-    monkeypatch.setattr(actor, "get_torch_device_module", lambda: SimpleNamespace(empty_cache=lambda: None))
+    monkeypatch.setattr(
+        actor,
+        "get_torch_device_module",
+        lambda: SimpleNamespace(
+            synchronize=lambda: calls.append("synchronize"),
+            empty_cache=lambda: calls.append("empty_cache"),
+        ),
+    )
     monkeypatch.setattr(actor.dist, "get_rank", lambda: rank)
     monkeypatch.setattr(actor.dist, "get_world_size", lambda: 1)
     monkeypatch.setattr(actor.dist, "all_gather_object", lambda counts, count, group: counts.__setitem__(0, count))
@@ -384,13 +391,18 @@ def test_update_weights_onloads_genrm_with_rollout_kv(monkeypatch):
     _patch_actor_rpc_and_dist(monkeypatch, actor, calls)
 
     trainer.update_weights()
-    # Fixed prefix: wake the engines, broadcast the recovery outcome, sync on
-    # the barrier, discover the engines, then the weight update — the tail is
-    # rank 0's onload batch. The KV onload registers the background drain
-    # (fire-and-forget since #1055) and GenRM must be fully back before the
-    # response returns, so their submission order is unconstrained — but the
-    # broadcast that releases the ranks must come after both RPCs completed.
-    assert calls[:7] == [
+    # Fixed prefix: colocate cache-flush (synchronize + empty_cache + barrier
+    # on every rank) before rank 0 wakes the engines, broadcasts the recovery
+    # outcome, syncs on the barrier, discovers the engines, then runs the
+    # weight update — the tail is rank 0's onload batch. The KV onload
+    # registers the background drain (fire-and-forget since #1055) and GenRM
+    # must be fully back before the response returns, so their submission order
+    # is unconstrained — but the broadcast that releases the ranks must come
+    # after both RPCs completed.
+    assert calls[:10] == [
+        "synchronize",
+        "empty_cache",
+        "barrier",
         "onload_weights",
         "get:onload_weights",
         "broadcast",
@@ -399,7 +411,7 @@ def test_update_weights_onloads_genrm_with_rollout_kv(monkeypatch):
         "get:engines",
         "weight_update",
     ]
-    assert set(calls[7:-1]) == {"start_kv_onload", "get:start_kv_onload", "genrm_onload", "get:genrm_onload"}
+    assert set(calls[10:-1]) == {"start_kv_onload", "get:start_kv_onload", "genrm_onload", "get:genrm_onload"}
     assert calls[-1] == "broadcast"
 
 

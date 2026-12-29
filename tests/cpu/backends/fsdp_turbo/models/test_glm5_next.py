@@ -807,6 +807,7 @@ def test_glm5_next_128die_config_and_build_guards(monkeypatch, tmp_path: Path) -
         use_supervised_projection=True,
         ce_chunk_rows=1024,
         visual_dtype=torch.bfloat16,
+        force_micro_batch_size_in_rl=True,
     )
     assert "model.visual" in valid_cfg.distributed.fsdp_plan.ignored_modules
     assert not turbo.model.model.visual.proj.weight.requires_grad
@@ -1023,6 +1024,7 @@ def test_actor_train_step_calls_swap_manager_step_end(monkeypatch) -> None:
 
 
 def test_glm5_next_kda_backend_idempotent_fallback_and_arg_forwarding(monkeypatch) -> None:
+    import importlib
     import importlib.util
     import sys
     import types
@@ -1032,12 +1034,14 @@ def test_glm5_next_kda_backend_idempotent_fallback_and_arg_forwarding(monkeypatc
     def _make_kernel(name: str):
         def _kernel(q, k, v, g, beta, scale=None, **kwargs):
             calls.append((name, (q, k, v, g, beta, scale), dict(kwargs)))
+            if isinstance(q, torch.Tensor) and isinstance(k, torch.Tensor):
+                return q.sum() + k.sum()
             return (name, scale, kwargs)
 
         return _kernel
 
     for mod_name in list(sys.modules):
-        if mod_name.startswith(("triton_ascend_kernels", "fsdp_turbo.ops.npu", "fla", "fla_npu")):
+        if mod_name.startswith(("triton_ascend_kernels", "fsdp_turbo.ops", "fla", "fla_npu")):
             monkeypatch.delitem(sys.modules, mod_name, raising=False)
 
     def _clear_synthetic_aliases() -> None:
@@ -1063,32 +1067,44 @@ def test_glm5_next_kda_backend_idempotent_fallback_and_arg_forwarding(monkeypatc
             "fla.ops.utils",
             "fsdp_turbo",
             "fsdp_turbo.ops",
-            "fsdp_turbo.ops.npu",
+            "fsdp_turbo.ops.kda",
         ):
             monkeypatch.setitem(sys.modules, pkg_name, types.ModuleType(pkg_name))
         sys.modules["fla.ops.kda"].chunk_kda = _make_kernel("fla")
 
-        npu_kda_mod = types.ModuleType("fsdp_turbo.ops.npu.chunk_kda")
-        npu_kda_mod._chunk_kda_impl = None
-        npu_kda_mod._CHUNK_KDA_BACKEND = None
-        ascendc_mod = types.ModuleType("fsdp_turbo.ops.npu.chunk_kda_ascendc")
+        registry_mod = types.ModuleType("fsdp_turbo.ops.registry")
+        registry_mod._BACKEND_REGISTRY = {}
+
+        def _register_op(op_name: str, backend_name: str, *, devices: tuple[str, ...]):
+            def _decorator(fn):
+                for dev in devices:
+                    registry_mod._BACKEND_REGISTRY.setdefault(op_name, {}).setdefault(backend_name, {})[dev] = fn
+                return fn
+
+            return _decorator
+
+        registry_mod.register_op = _register_op
+        monkeypatch.setitem(sys.modules, "fsdp_turbo.ops.registry", registry_mod)
+
+        kda_entry_mod = types.ModuleType("fsdp_turbo.ops.kda.chunk_kda")
+        ascendc_mod = types.ModuleType("fsdp_turbo.ops.kda.chunk_kda_ascendc")
         ascendc_mod.chunk_kda_ascendc = _make_kernel("ascendc")
-        monkeypatch.setitem(sys.modules, "fsdp_turbo.ops.npu.chunk_kda", npu_kda_mod)
-        monkeypatch.setitem(sys.modules, "fsdp_turbo.ops.npu.chunk_kda_ascendc", ascendc_mod)
+        monkeypatch.setitem(sys.modules, "fsdp_turbo.ops.kda.chunk_kda", kda_entry_mod)
+        monkeypatch.setitem(sys.modules, "fsdp_turbo.ops.kda.chunk_kda_ascendc", ascendc_mod)
         monkeypatch.setitem(sys.modules, "fla_npu", types.ModuleType("fla_npu"))
 
         # Repeated calls must be idempotent, wire parent attributes, and set valid ModuleSpec.
         assert ensure_glm5_kda_backend(prefer_ascendc=True) == "ascendc"
-        ascendc_wrapper = npu_kda_mod._chunk_kda_impl
+        ascendc_wrapper = registry_mod._BACKEND_REGISTRY["chunk_kda"]["ascendc"]["npu"]
         assert ensure_glm5_kda_backend(prefer_ascendc=True) == "ascendc"
-        assert npu_kda_mod._chunk_kda_impl is ascendc_wrapper
+        assert registry_mod._BACKEND_REGISTRY["chunk_kda"]["ascendc"]["npu"] is ascendc_wrapper
         root_alias = sys.modules["triton_ascend_kernels"]
         assert root_alias.__spec__ is not None
         assert root_alias.attention.fla.kda.chunk is sys.modules["fla.ops.kda.chunk"]
         assert root_alias.attention.fla.kda.cumsum_kda is sys.modules["fla.ops.utils"]
 
-        # Forwarding a 6th positional arg and bf16 A_log/dt_bias + skip_recompute must work cleanly.
-        res = npu_kda_mod._chunk_kda_impl(
+        # Forwarding a 6th positional arg, bf16 A_log/dt_bias, skip_recompute, and in-kernel Q/K L2Norm.
+        res = ascendc_wrapper(
             "q",
             "k",
             "v",
@@ -1096,17 +1112,31 @@ def test_glm5_next_kda_backend_idempotent_fallback_and_arg_forwarding(monkeypatc
             "beta",
             0.5,
             skip_recompute=True,
+            use_qk_l2norm_in_kernel=True,
             A_log=torch.ones(2, dtype=torch.bfloat16),
             dt_bias=torch.ones(2, dtype=torch.bfloat16),
         )
         assert res[0] == "ascendc" and res[1] == 0.5
         assert res[2]["disable_recompute"] is True
+        assert res[2]["use_qk_l2norm_in_kernel"] is True
         assert res[2]["A_log"].dtype == torch.float32
         assert res[2]["dt_bias"].dtype == torch.float32
 
+        # Tensor Q/K inputs pass straight through without external L2Norm rewrite.
+        q_raw = torch.tensor([[[3.0, 4.0]]], dtype=torch.bfloat16)
+        k_raw = torch.tensor([[[0.0, 2.0]]], dtype=torch.bfloat16)
+        ascendc_wrapper(q_raw, k_raw, None, None, None, use_qk_l2norm_in_kernel=True, chunk_size=64)
+        assert calls[-1][2]["use_qk_l2norm_in_kernel"] is True
+        assert calls[-1][1][0] is q_raw and calls[-1][1][1] is k_raw
+
+        # Explicit prefer_ascendc=False switches registry to Triton and clears ascendc entry.
+        assert ensure_glm5_kda_backend(prefer_ascendc=False) == "fla_triton_ascend"
+        assert "npu" not in registry_mod._BACKEND_REGISTRY["chunk_kda"]["ascendc"]
+        assert "npu" in registry_mod._BACKEND_REGISTRY["chunk_kda"]["triton"]
+
         # Missing fla_npu falls back to FLA Triton and repeated calls with the same preference stay idempotent.
         monkeypatch.delitem(sys.modules, "fla_npu", raising=False)
-        monkeypatch.setattr(npu_kda_mod, "_relax_glm5_kda_backend", None, raising=False)
+        monkeypatch.setattr(kda_entry_mod, "_relax_glm5_kda_backend", None, raising=False)
         orig_import = importlib.import_module
         fla_npu_attempts = 0
 
@@ -1119,13 +1149,11 @@ def test_glm5_next_kda_backend_idempotent_fallback_and_arg_forwarding(monkeypatc
 
         monkeypatch.setattr(importlib, "import_module", _missing_fla_npu)
         assert ensure_glm5_kda_backend(prefer_ascendc=True) == "fla_triton_ascend"
-        fallback_wrapper = npu_kda_mod._chunk_kda_impl
+        fallback_wrapper = registry_mod._BACKEND_REGISTRY["chunk_kda"]["triton"]["npu"]
         assert ensure_glm5_kda_backend(prefer_ascendc=True) == "fla_triton_ascend"
         assert fla_npu_attempts == 1
-        assert npu_kda_mod._chunk_kda_impl is fallback_wrapper
-        fla_res = npu_kda_mod._chunk_kda_impl(
-            "q", "k", "v", "g", "beta", 0.25, disable_recompute=True, skip_recompute=True
-        )
+        assert registry_mod._BACKEND_REGISTRY["chunk_kda"]["triton"]["npu"] is fallback_wrapper
+        fla_res = fallback_wrapper("q", "k", "v", "g", "beta", 0.25, disable_recompute=True, skip_recompute=True)
         assert fla_res[0] == "fla" and fla_res[1] == 0.25 and fla_res[2]["disable_recompute"] is True
 
         # Extension ABI ImportError, unrelated ModuleNotFoundError, and RuntimeError must propagate
@@ -1140,7 +1168,7 @@ def test_glm5_next_kda_backend_idempotent_fallback_and_arg_forwarding(monkeypatc
             (lambda: RuntimeError("broken ABI"), RuntimeError, "broken ABI"),
         ):
             _clear_synthetic_aliases()
-            monkeypatch.setattr(npu_kda_mod, "_relax_glm5_kda_backend", None, raising=False)
+            monkeypatch.setattr(kda_entry_mod, "_relax_glm5_kda_backend", None, raising=False)
 
             def _failing_import(name: str, *a, _factory=exc_factory, **k):
                 if name == "fla_npu":

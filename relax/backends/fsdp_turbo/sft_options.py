@@ -18,6 +18,7 @@ class SFTModelOptions:
     use_supervised_projection: bool = False
     ce_chunk_rows: int | None = None
     visual_dtype: torch.dtype | None = None
+    force_micro_batch_size_in_rl: bool = False
     requires_visual_alignment: bool = False
     post_process: bool = True
     configured_swap: bool = False
