@@ -40,25 +40,30 @@ class LoopAttention(DSAttention):
 
     def forward(self, query: Tensor, key: Tensor, *, packed_seq_params: Any, **kwargs: Any) -> Tensor:
         packed = packed_seq_params
+        group = self.query_group
+        holder = self._get_index_share_topk_holder(packed)
         if packed.prefix_kv is None:
             packed.first_kv = key
             # The independent indexer needs all query rows for its auxiliary loss.
-            if not self.skip_topk or self.query_group is None:
-                return super().forward(query, key, packed_seq_params=packed, **kwargs)
+            if not self.skip_topk or group is None:
+                output = super().forward(query, key, packed_seq_params=packed, **kwargs)
+                if group is not None:
+                    # A view would keep the full selection alive across both passes.
+                    holder[self.layer_number] = holder[self.layer_number].chunk(group.size(), 1)[group.rank()].clone()
+                return output
 
-        indices = self._get_index_share_topk_holder(packed)[self.source_layer]
+        indices = holder[self.source_layer]
         if packed.prefix_kv is not None:
-            indices = two_bank_indices(indices, packed.glm_starts, packed.glm_window)
+            row_start = group.rank() * indices.size(1) if group is not None else 0
+            indices = two_bank_indices(indices, packed.glm_starts, packed.glm_window, row_start)
             key = torch.cat((packed.prefix_kv, key))
         query, _ = dsa_layout.ensure_sbhd(query, "query")
         key, _ = dsa_layout.ensure_sbhd(key, "key")
-        group = self.query_group
         rows, _, heads, dim = query.shape
         if group is not None:
             # Trade head shards for THD query rows. KV already spans the full sequence
             # and its sequence-parallel gather reduces dKV across TP in backward.
             query = all_to_all_hp2sp(query.flatten(1), group).view(rows // group.size(), 1, -1, dim)
-            indices = indices.chunk(group.size(), dim=1)[group.rank()]
         latent = run_fused_absorbed_sparse_attention(query, key, indices, self.softmax_scale, self.config.kv_lora_rank)
         if latent is None:
             raise RuntimeError("GLM-5.4 requires TileLang absorbed sparse attention")

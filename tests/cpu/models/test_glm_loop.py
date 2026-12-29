@@ -11,6 +11,8 @@ def test_glm_loop_window_keeps_overlapping_keys_and_resets_per_document():
     topk = torch.tensor([[[0], [0], [2], [3], [3]]], dtype=torch.int32)
     indices = two_bank_indices(topk, starts, window=2)
     assert indices.tolist() == [[[0, -1, 5], [0, 5, 6], [2, 6, 7], [3, -1, 8], [3, 8, 9]]]
+    shard = two_bank_indices(topk[:, 2:4], starts, window=2, row_start=2)
+    assert shard.tolist() == [[[2, 6, 7], [3, -1, 8]]]
 
 
 def test_glm_loop_mrope_advances_by_merged_grid_and_resets_after_image():

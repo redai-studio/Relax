@@ -40,12 +40,12 @@ def mrope_axes(sections: Sequence[int]) -> list[int]:
     return axes
 
 
-def two_bank_indices(topk: Tensor, starts: Tensor, window: int) -> Tensor:
+def two_bank_indices(topk: Tensor, starts: Tensor, window: int, row_start: int = 0) -> Tensor:
     """Keep the sparse prefix and the current window distinct, including overlapping positions."""
-    length = starts.numel()
-    rows = torch.arange(length, device=starts.device, dtype=torch.int32)
+    row_end = row_start + topk.size(1)
+    rows = torch.arange(row_start, row_end, device=starts.device, dtype=torch.int32)
     recent = rows[:, None] + torch.arange(1 - window, 1, device=starts.device, dtype=torch.int32)
-    recent = torch.where(recent >= starts[:, None], recent + length, -1)
+    recent = torch.where(recent >= starts[row_start:row_end, None], recent + starts.numel(), -1)
     return torch.cat((topk, recent.unsqueeze(0)), dim=-1)
 
 
