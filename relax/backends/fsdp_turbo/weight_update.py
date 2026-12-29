@@ -1471,8 +1471,23 @@ class FSDPTurboUpdateWeight:
         # on every rank, and the engines below stay paused-free — failing
         # after pause/begin would strand them inside an open session.
         expert_stream = self._resolve_expert_sync_mode()
-        self.param_filter.begin(("rollout",), get_gloo_group())
         sp2p_mode = self._select_shard_p2p_mode()
+        inner_model = getattr(self.model, "model", self.model)
+        hf_config = getattr(inner_model, "config", None)
+        is_glm5 = getattr(hf_config, "model_type", None) == "glm5_next"
+        if is_glm5 and expert_stream and self._expert_partition is not None:
+            if sp2p_mode != "unified":
+                raise ValueError(
+                    "GLM-5.3-Flash TP-only/non-EP-aligned rollout topologies require Unified Shard P2P "
+                    "(--use-shard-p2p-weight-sync) for routed experts because native full-coverage sync "
+                    "materializes an entire expert layer via full_tensor() on every rank"
+                )
+            if getattr(self.args, "check_shard_p2p_weight_consistency", False) and self.weight_version == 1:
+                raise ValueError(
+                    "--check-shard-p2p-weight-consistency is unsupported on GLM-5.3-Flash TP-only/non-EP-aligned "
+                    "rollout topologies because its native baseline calls full_tensor() on every expert layer"
+                )
+        self.param_filter.begin(("rollout",), get_gloo_group())
         rank = dist.get_rank()
         timings: dict[str, float] | None = {} if _WSYNC_TIMING else None
 
@@ -1503,11 +1518,8 @@ class FSDPTurboUpdateWeight:
                 f"[fsdp_turbo] dense sync bucket capped to {dense_bucket_bytes >> 20}MB "
                 f"(update_weight_buffer_size={buffer_size_bytes >> 20}MB)"
             )
-        inner_model = getattr(self.model, "model", self.model)
-        hf_config = getattr(inner_model, "config", None)
         text_config = getattr(hf_config, "text_config", hf_config)
         num_ple_shards = int(getattr(text_config, "split_ngram_parts", getattr(hf_config, "split_ngram_parts", 512)))
-        is_glm5 = getattr(hf_config, "model_type", None) == "glm5_next"
         build_weight_converter = None
         export_descriptor = None
         preserve_fp32_predicate = None
@@ -1638,6 +1650,12 @@ class FSDPTurboUpdateWeight:
                 and skip_raw
                 and not getattr(self, "_shard_p2p_unified_has_fallback_experts", True)
             ):
+                if is_glm5 and self._expert_partition is not None:
+                    raise RuntimeError(
+                        "GLM-5.3-Flash TP-only/non-EP-aligned rollout topologies cannot fall back to native "
+                        "full-coverage expert sync (full_tensor() OOM); ensure all fused experts transfer via "
+                        "Unified Shard P2P"
+                    )
                 # Dense-stream collectives (full_tensor over the whole mesh) must
                 # finish on every rank before the expert stream issues its EFS-dim
                 # or full-tensor expert gathers, or a rank still unsharding a

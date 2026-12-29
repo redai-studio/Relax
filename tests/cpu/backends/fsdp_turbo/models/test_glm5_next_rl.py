@@ -100,10 +100,26 @@ def _build_asymmetric_glm5_model() -> nn.Module:
     l1.mlp.gate.register_parameter("weight", nn.Parameter(torch.arange(8, dtype=bf16).reshape(2, 4)))
     l1.mlp.gate.register_buffer("e_score_correction_bias", torch.tensor([0.25, -0.25], dtype=fp32))
     l1.mlp.shared_experts = nn.Module()
-    l1.mlp.shared_experts.gate_up_proj = nn.Linear(4, 6, bias=False).to(bf16)
+    l1.mlp.shared_experts.gate_up_proj = nn.Module()
+    l1.mlp.shared_experts.gate_up_proj.register_parameter(
+        "weight", nn.Parameter(torch.cat([torch.full((3, 4), 13.0), torch.full((3, 4), 14.0)]).to(bf16))
+    )
     l1.mlp.experts = nn.Module()
-    l1.mlp.experts.register_parameter("gate_up_proj", nn.Parameter(torch.full((2, 6, 4), 20.0, dtype=bf16)))
-    l1.mlp.experts.register_parameter("down_proj", nn.Parameter(torch.full((2, 4, 3), 22.0, dtype=bf16)))
+    l1.mlp.experts.register_parameter(
+        "gate_up_proj",
+        nn.Parameter(
+            torch.stack(
+                [
+                    torch.cat([torch.full((3, 4), 20.0), torch.full((3, 4), 21.0)]),
+                    torch.cat([torch.full((3, 4), 30.0), torch.full((3, 4), 31.0)]),
+                ]
+            ).to(bf16)
+        ),
+    )
+    l1.mlp.experts.register_parameter(
+        "down_proj",
+        nn.Parameter(torch.stack([torch.full((4, 3), 22.0), torch.full((4, 3), 32.0)]).to(bf16)),
+    )
 
     model.model.language_model.layers = nn.ModuleList([l0, l1])
     return model
@@ -146,11 +162,26 @@ def test_glm5_next_weight_export_and_unified_shard_p2p() -> None:
     q_a_key, kv_a_key = p1 + "self_attn.q_a_proj.weight", p1 + "self_attn.kv_a_proj_with_mqa.weight"
     pair_chunks = [ns for ns in chunks_seen if q_a_key in ns or kv_a_key in ns]
     assert len(pair_chunks) == 1 and {q_a_key, kv_a_key} <= set(pair_chunks[0])
-    torch.testing.assert_close(exported[p0 + "self_attn.v_proj.weight"], torch.full((6, 4), 3.0, dtype=torch.bfloat16))
-    torch.testing.assert_close(
-        exported[p0 + "self_attn.v_conv1d.weight"], torch.full((6, 1, 2), 6.0, dtype=torch.bfloat16)
-    )
-    torch.testing.assert_close(exported[p0 + "mlp.up_proj.weight"], torch.full((3, 4), 8.0, dtype=torch.bfloat16))
+    expected_slices = {
+        p0 + "self_attn.q_proj.weight": torch.full((4, 4), 1.0, dtype=torch.bfloat16),
+        p0 + "self_attn.k_proj.weight": torch.full((4, 4), 2.0, dtype=torch.bfloat16),
+        p0 + "self_attn.v_proj.weight": torch.full((6, 4), 3.0, dtype=torch.bfloat16),
+        p0 + "self_attn.q_conv1d.weight": torch.full((4, 1, 2), 4.0, dtype=torch.bfloat16),
+        p0 + "self_attn.k_conv1d.weight": torch.full((4, 1, 2), 5.0, dtype=torch.bfloat16),
+        p0 + "self_attn.v_conv1d.weight": torch.full((6, 1, 2), 6.0, dtype=torch.bfloat16),
+        p0 + "mlp.gate_proj.weight": torch.full((3, 4), 7.0, dtype=torch.bfloat16),
+        p0 + "mlp.up_proj.weight": torch.full((3, 4), 8.0, dtype=torch.bfloat16),
+        p1 + "mlp.shared_experts.gate_proj.weight": torch.full((3, 4), 13.0, dtype=torch.bfloat16),
+        p1 + "mlp.shared_experts.up_proj.weight": torch.full((3, 4), 14.0, dtype=torch.bfloat16),
+        p1 + "mlp.experts.0.gate_proj.weight": torch.full((3, 4), 20.0, dtype=torch.bfloat16),
+        p1 + "mlp.experts.0.up_proj.weight": torch.full((3, 4), 21.0, dtype=torch.bfloat16),
+        p1 + "mlp.experts.0.down_proj.weight": torch.full((4, 3), 22.0, dtype=torch.bfloat16),
+        p1 + "mlp.experts.1.gate_proj.weight": torch.full((3, 4), 30.0, dtype=torch.bfloat16),
+        p1 + "mlp.experts.1.up_proj.weight": torch.full((3, 4), 31.0, dtype=torch.bfloat16),
+        p1 + "mlp.experts.1.down_proj.weight": torch.full((4, 3), 32.0, dtype=torch.bfloat16),
+    }
+    for k, expected_t in expected_slices.items():
+        torch.testing.assert_close(exported[k], expected_t)
     for fp32_key in (
         p0 + "self_attn.A_log",
         p0 + "self_attn.dt_bias",
@@ -162,7 +193,6 @@ def test_glm5_next_weight_export_and_unified_shard_p2p() -> None:
     ):
         assert exported[fp32_key].dtype == torch.float32, fp32_key
     assert exported[p0 + "hc_attn_fn"].dtype == torch.bfloat16
-    assert exported[p1 + "mlp.experts.1.down_proj.weight"].shape == (4, 3)
 
     # skip_frozen=True skips frozen visual while keeping trainable params + router bias buffer.
     exported_r2 = {
@@ -226,8 +256,30 @@ def test_glm5_next_weight_export_and_unified_shard_p2p() -> None:
     ):
         assert bres.candidate_specs[fp32_key]["dtype"] == "torch.float32", fp32_key
     assert any({q_a_key, kv_a_key} <= g for g in bres.atomic_source_groups.values())
-    assert bres.candidate_specs[p1 + "mlp.experts.0.gate_proj.weight"]["shape"] == [3, 4]
-    assert bres.candidate_specs[p1 + "mlp.experts.1.down_proj.weight"]["shape"] == [4, 3]
+    regions_by_key = {r.logical_param: r for r in bres.source_regions}
+    for k, expected_t in expected_slices.items():
+        if "conv1d" not in k:
+            r = regions_by_key[k]
+            flat = bres.source_tensors[r.source_param].reshape(-1)
+            actual = flat[r.region.storage_offset : r.region.storage_offset + expected_t.numel()].reshape(
+                expected_t.shape
+            )
+            torch.testing.assert_close(actual, expected_t)
+
+    # TP-only/non-EP-aligned GLM-5.3 topologies reject native full-coverage expert sync and
+    # consistency-audit baselines up front before pausing or opening engine weight sessions.
+    engine_calls: list[str] = []
+    updater._call_engines = lambda method, *_a, **_k: engine_calls.append(method)
+    updater._resolve_expert_sync_mode = lambda: setattr(updater, "_expert_partition", (0, 1)) or True
+    updater._select_shard_p2p_mode = lambda: "native"
+    with pytest.raises(ValueError, match="Unified Shard P2P"):
+        updater.update_weights()
+    updater.weight_version = 0
+    updater.args.check_shard_p2p_weight_consistency = True
+    updater._select_shard_p2p_mode = lambda: "unified"
+    with pytest.raises(ValueError, match="check-shard-p2p-weight-consistency"):
+        updater.update_weights()
+    assert engine_calls == []
 
 
 def test_glm5_next_multimodal_grpo_log_probs_loss_parity_and_visual_eval() -> None:
