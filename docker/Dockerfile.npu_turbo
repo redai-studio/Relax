@@ -1,7 +1,7 @@
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
 ARG NO_PROXY
-ARG BASE_IMAGE=quay.io/ascend/cann:9.2.0-a3-ubuntu22.04-py3.12
+ARG BASE_IMAGE=quay.io/ascend/cann:9.3.0-beta.2-a3-ubuntu22.04-py3.12@sha256:5526863fbdb93d697b6d49df847f25c3c84094f8d9ff518fc392e47635aae80e
 FROM ${BASE_IMAGE} AS base
 
 ARG HTTP_PROXY
@@ -41,7 +41,7 @@ RUN ARCH=$(uname -m) && \
     export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/${ARCH}-linux/devlib/linux/${ARCH}:${LD_LIBRARY_PATH}" && \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh && \
-    source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh
+    source /usr/local/Ascend/cann/share/info/ascendnpu-ir/bin/set_env.sh
 ARG PIP_INDEX_URL="https://pypi.org/simple"
 RUN pip config set global.index-url ${PIP_INDEX_URL} && \
     git config --global http.postBuffer 2147483648 && \
@@ -75,22 +75,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends gawk && \
 
 FROM op_build AS sgl_kernel_builder
 
-# Patch base: 2415c348f5b1dbbd603acc07a42e19c150e2175b (fishAndShrimp PR #1076 head,
-# per benchmark/qwen38_flash_next repro README; bundles the A3 kernels for
-# Qwen3.8-Flash-Next). Kernels build via the repo-root setup.py with
-# --arch-version 2201 (A3) + the ops_transformer third-party profile, per the
-# README: this base folds the QSA GBSA operators into ops_transformer's
-# sgl_ops_transformer_qsa additional build and serves grouped matmul via
-# torch.ops.npu, so the old optional ops_transformer_gmm93 profile is gone;
-# memory-saver and deepep still come from build.sh. The commit is not
-# on sgl-project main, so fetch it by sha before checkout.
+# The upstream 9.3 profile handles prerelease SDK metadata and routes QSA
+# through the CANN operators shipped with the base image.
+ARG SGL_KERNEL_NPU_COMMIT=afe6078c2fcc3b3edaa649504f00b6ec407110d5
+# SGLang's Qwen3.8 model still imports four fused PLE and HC operators from
+# the original integration. Keep their Python modules and license alongside
+# the new public APIs. The patch below merges their package exports.
+ARG SGL_QWEN_OPS_COMMIT=2415c348f5b1dbbd603acc07a42e19c150e2175b
 RUN --mount=type=bind,source=docker/npu_patch/fsdp_turbo/sgl-kernel-npu.patch,target=/tmp/sgl-kernel-npu.patch \
     git config --global --add url.https://gitcode.com/cann/.insteadOf git@atomgit.com:cann/ && \
     git config --global --add url.https://gitcode.com/cann/.insteadOf https://atomgit.com/cann/ && \
     git clone https://github.com/sgl-project/sgl-kernel-npu /root/sgl-kernel-npu && \
     cd /root/sgl-kernel-npu && \
-    git fetch --depth 1 origin 2415c348f5b1dbbd603acc07a42e19c150e2175b && \
-    git checkout 2415c348f5b1dbbd603acc07a42e19c150e2175b && \
+    git checkout --detach "${SGL_KERNEL_NPU_COMMIT}" && \
+    git submodule update --init --recursive && \
+    git fetch --depth 2 origin "${SGL_QWEN_OPS_COMMIT}" && \
+    git diff --diff-filter=A "${SGL_QWEN_OPS_COMMIT}^!" -- python/sgl_kernel_npu/sgl_kernel_npu | git apply && \
     git apply --check /tmp/sgl-kernel-npu.patch && \
     git apply /tmp/sgl-kernel-npu.patch && \
     source /usr/local/Ascend/cann/set_env.sh && \
@@ -177,7 +177,7 @@ RUN git clone https://gitcode.com/ascend/MindSpeed.git /root/MindSpeed && \
 
 RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh && \
-    source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh && \
+    source /usr/local/Ascend/cann/share/info/ascendnpu-ir/bin/set_env.sh && \
     cd /root/MindSpeed && git checkout e4772499 && \
     pip install pybind11 ninja wheel six regex decorator attrs psutil pyyaml protobuf \
         einops scipy sentencepiece pytest pytest-mock 'transformers>=4.43.2' \
@@ -314,5 +314,5 @@ RUN --mount=type=bind,source=docker/npu_patch/fsdp_turbo/mindspeed.patch,target=
     git -C /root/FSDPTurbo apply /tmp/fsdpturbo.patch && \
     git -C /root/sglang apply /tmp/sglang.patch
 
-ENTRYPOINT ["/bin/bash", "-c", "set -e; source /usr/local/Ascend/ascend-toolkit/set_env.sh; source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh; source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=${ATB_CXX_ABI:-1}; source \"$(command -v hyper_multicore_set_env.bash)\"; source /opt/fused-ops/env.sh; exec \"$@\"", "--"]
+ENTRYPOINT ["/bin/bash", "-c", "set -e; source /usr/local/Ascend/ascend-toolkit/set_env.sh; source /usr/local/Ascend/cann/share/info/ascendnpu-ir/bin/set_env.sh; source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=${ATB_CXX_ABI:-1}; source \"$(command -v hyper_multicore_set_env.bash)\"; source /opt/fused-ops/env.sh; exec \"$@\"", "--"]
 CMD ["/bin/bash"]
