@@ -216,6 +216,26 @@ index bcb3d6cf..b0b305df 100644
  
      def update_verify_buffers_to_fill_after_draft(
          self, spec_info: SpecInput, cuda_graph_bs: Optional[int]
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/activation.py b/python/sglang/srt/hardware_backend/npu/moe/activation.py
+index 7743d2d..8ed47eb 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/activation.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/activation.py
+@@ -24,7 +24,15 @@ class BaseActivation(ABC):
+ # Concrete activation implementations
+ # =============================================================================
+ class NPUSwiglu(BaseActivation):
++    def __init__(self, swiglu_limit: Optional[float] = None):
++        self.swiglu_limit = swiglu_limit
++
+     def _apply_activation(self, hidden_states: torch.Tensor):
++        if self.swiglu_limit is not None:
++            # Match the shared expert: clip the gate and up projections before SiLU.
++            return torch.ops.npu.npu_clipped_swiglu(
++                hidden_states, alpha=1, limit=self.swiglu_limit, bias=0, interleaved=False
++            ), None
+         return torch.ops.npu.npu_swiglu(hidden_states), None
+
+
 diff --git a/python/sglang/srt/hardware_backend/npu/quantization/moe_methods.py b/python/sglang/srt/hardware_backend/npu/quantization/moe_methods.py
 index f0159d5d..afd4b9e2 100644
 --- a/python/sglang/srt/hardware_backend/npu/quantization/moe_methods.py
@@ -1078,6 +1098,60 @@ index 4d019af9..cda97d6a 100644
      def _load_w2(
          self,
          expert_data: torch.Tensor,
+diff --git a/python/sglang/srt/layers/moe/moe_runner/ascend.py b/python/sglang/srt/layers/moe/moe_runner/ascend.py
+index a44f05d..d7c76d2 100644
+--- a/python/sglang/srt/layers/moe/moe_runner/ascend.py
++++ b/python/sglang/srt/layers/moe/moe_runner/ascend.py
+@@ -33,6 +33,7 @@ from sglang.srt.hardware_backend.npu.moe.routing import (
+ )
+ from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+     NPUMXFP8MoEMethod,
++    NPUUnquantMoEMethod,
+     NPUW4A8Int8MoEMethod,
+     NPUW4A8MXFP4MoEMethod,
+     NPUW8A8Int8MoEMethod,
+@@ -146,12 +147,20 @@ class AscendRunnerCore(MoeRunnerCore):
+         super().__init__(config)
+
+         kernel = config.layer.w2_kernel
+-        # A3 W4A8/W8A8 checkpoints retain DSV4's clip-before-SiLU semantics.
+-        # Leave the A5 MX and existing unclipped activation paths unchanged.
++        # A3 DSV4 uses clip-before-SiLU for BF16 as well as W4A8/W8A8.
++        # gemm1_clamp_limit selects a different activation and takes precedence.
++        bf16_swiglu = (
++            isinstance(kernel, NPUUnquantMoEMethod)
++            and config.params_dtype == torch.bfloat16
++            and config.gemm1_clamp_limit is None
++        )
+         swiglu_limit = (
+             config.swiglu_limit
+             if not is_npu_arch35()
+-            and isinstance(kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod))
++            and (
++                bf16_swiglu
++                or isinstance(kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod))
++            )
+             and config.activation == "silu"
+             and config.swiglu_limit is not None
+             and config.swiglu_limit > 0
+@@ -206,6 +215,8 @@ class AscendRunnerCore(MoeRunnerCore):
+                         beta=beta,
+                         linear_beta=config.gemm1_clamp_limit,
+                     )
++            elif bf16_swiglu and swiglu_limit is not None:
++                self.activation = NPUSwiglu(swiglu_limit)
+             else:
+                 self.activation = NPUSwigluDeepEPKernel(
+                     need_quant=is_quant_kernel,
+@@ -238,7 +249,7 @@ class AscendRunnerCore(MoeRunnerCore):
+                             clamp_limit=config.gemm1_clamp_limit
+                         )
+                     else:
+-                        inner = NPUSwiglu()
++                        inner = NPUSwiglu(swiglu_limit)
+                 else:
+                     inner = NPUGeluAndMul()
+
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
 index 75602c090e..6b207cdea9 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py

@@ -1027,7 +1027,7 @@ index 0000000..3297d3b
 +def offload_static_buffers() -> bool:
 +    return _buffers and _arch22()
 diff --git a/python/sglang/srt/hardware_backend/npu/moe/activation.py b/python/sglang/srt/hardware_backend/npu/moe/activation.py
-index 7743d2d..9eb0a9f 100644
+index 7743d2d..ba64ffe 100644
 --- a/python/sglang/srt/hardware_backend/npu/moe/activation.py
 +++ b/python/sglang/srt/hardware_backend/npu/moe/activation.py
 @@ -4,6 +4,7 @@ from typing import Any, Optional, Tuple
@@ -1038,7 +1038,23 @@ index 7743d2d..9eb0a9f 100644
  from sglang.srt.distributed.communication_op import (
      tensor_model_parallel_all_gather,
  )
-@@ -48,6 +49,36 @@ def _clipped_swiglu_quant(
+@@ -24,7 +25,15 @@ class BaseActivation(ABC):
+ # Concrete activation implementations
+ # =============================================================================
+ class NPUSwiglu(BaseActivation):
++    def __init__(self, swiglu_limit: Optional[float] = None):
++        self.swiglu_limit = swiglu_limit
++
+     def _apply_activation(self, hidden_states: torch.Tensor):
++        if self.swiglu_limit is not None:
++            # Match the shared expert: clip the gate and up projections before SiLU.
++            return torch.ops.npu.npu_clipped_swiglu(
++                hidden_states, alpha=1, limit=self.swiglu_limit, bias=0, interleaved=False
++            ), None
+         return torch.ops.npu.npu_swiglu(hidden_states), None
+
+
+@@ -48,6 +57,36 @@ def _clipped_swiglu_quant(
      group_list_type: int = 1,
  ):
      """A3 DSV4 W8A8: clip before SiLU, then quantize each row for GMM2."""
@@ -1253,6 +1269,60 @@ index aa59ce4..2eabc60 100644
              elif _needs_fp8_byte_view():
                  # A5 has neither an fp8 index nor an e8m0 cast, so both tables are
                  # read as bytes and the scale's float bits are built directly.
+diff --git a/python/sglang/srt/layers/moe/moe_runner/ascend.py b/python/sglang/srt/layers/moe/moe_runner/ascend.py
+index a44f05d..d7c76d2 100644
+--- a/python/sglang/srt/layers/moe/moe_runner/ascend.py
++++ b/python/sglang/srt/layers/moe/moe_runner/ascend.py
+@@ -33,6 +33,7 @@ from sglang.srt.hardware_backend.npu.moe.routing import (
+ )
+ from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+     NPUMXFP8MoEMethod,
++    NPUUnquantMoEMethod,
+     NPUW4A8Int8MoEMethod,
+     NPUW4A8MXFP4MoEMethod,
+     NPUW8A8Int8MoEMethod,
+@@ -146,12 +147,20 @@ class AscendRunnerCore(MoeRunnerCore):
+         super().__init__(config)
+
+         kernel = config.layer.w2_kernel
+-        # A3 W4A8/W8A8 checkpoints retain DSV4's clip-before-SiLU semantics.
+-        # Leave the A5 MX and existing unclipped activation paths unchanged.
++        # A3 DSV4 uses clip-before-SiLU for BF16 as well as W4A8/W8A8.
++        # gemm1_clamp_limit selects a different activation and takes precedence.
++        bf16_swiglu = (
++            isinstance(kernel, NPUUnquantMoEMethod)
++            and config.params_dtype == torch.bfloat16
++            and config.gemm1_clamp_limit is None
++        )
+         swiglu_limit = (
+             config.swiglu_limit
+             if not is_npu_arch35()
+-            and isinstance(kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod))
++            and (
++                bf16_swiglu
++                or isinstance(kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod))
++            )
+             and config.activation == "silu"
+             and config.swiglu_limit is not None
+             and config.swiglu_limit > 0
+@@ -206,6 +215,8 @@ class AscendRunnerCore(MoeRunnerCore):
+                         beta=beta,
+                         linear_beta=config.gemm1_clamp_limit,
+                     )
++            elif bf16_swiglu and swiglu_limit is not None:
++                self.activation = NPUSwiglu(swiglu_limit)
+             else:
+                 self.activation = NPUSwigluDeepEPKernel(
+                     need_quant=is_quant_kernel,
+@@ -238,7 +249,7 @@ class AscendRunnerCore(MoeRunnerCore):
+                             clamp_limit=config.gemm1_clamp_limit
+                         )
+                     else:
+-                        inner = NPUSwiglu()
++                        inner = NPUSwiglu(swiglu_limit)
+                 else:
+                     inner = NPUGeluAndMul()
+
 diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
 index 9bf7b02..4d9dc50 100644
 --- a/python/sglang/srt/managers/io_struct.py
