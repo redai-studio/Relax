@@ -220,7 +220,8 @@ class ResidentReset:
             # Peers may be inside Bridge TP/PP collectives. Report directly to
             # the driver instead of waiting for a second collective on Gloo.
             self.session.closed = True
-            failure = dict(receipt, phase="in_doubt", failed_stage="weights", rank=self.session.rank, error=str(exc))
+            report = dict(rank=self.session.rank, error=f"{type(exc).__name__}: {exc}")
+            failure = dict(receipt, phase="in_doubt", failed_stage="weights", failed_ranks=[report], **report)
             self.session.job_state.close(self.session.revision, failure=failure)
             raise RuntimeError("SFT HF reload failed. Cold start required") from exc
         finally:
@@ -282,13 +283,17 @@ class ResidentReset:
             profile["phase"] = "cancelled"
         self.receipt.update(reason=reason, completed_steps=self.index)
         self.receipt["seconds"]["total"] = (time.time_ns() - self.receipt["submitted_ns"]) / 1e9
-        self.session.commit_revision(
-            self.receipt, "completed" if reason == "budget" else reason, rollback_of=self.receipt["id"]
-        )
+        cancellation = None
         if request:
-            self.session.write_receipt(
-                {"id": request["id"], "segment_id": self.receipt["id"]}, "rolled_back", completed_steps=self.index
+            cancellation = dict(
+                id=request["id"], segment_id=self.receipt["id"], phase="rolled_back", completed_steps=self.index
             )
+        self.session.commit_revision(
+            self.receipt,
+            "completed" if reason == "budget" else reason,
+            rollback_of=self.receipt["id"],
+            paired_receipt=cancellation,
+        )
         logger.info("SFT reset segment %s ended after %d steps (%s)", self.receipt["id"], self.index, reason)
 
     def _poll_stop(self) -> bool:

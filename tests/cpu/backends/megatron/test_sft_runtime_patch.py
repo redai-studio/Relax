@@ -211,7 +211,7 @@ def test_region_binding_preserves_chunk_metadata_and_custom_execution_evidence()
     assert owner.kernel is previous
 
 
-@pytest.mark.parametrize("interrupt", [None, "state", "apply_receipt"])
+@pytest.mark.parametrize("interrupt", [None, "state", "apply_receipt", "read_apply"])
 def test_measure_only_reports_resident_cutover_and_rolls_back(tmp_path, monkeypatch, interrupt):
     import torch.distributed as dist
 
@@ -288,14 +288,25 @@ def test_measure_only_reports_resident_cutover_and_rolls_back(tmp_path, monkeypa
                             raise OSError("rollback interrupted")
                         replace(src, dst)
 
-                    monkeypatch.setattr(state.os, "replace", fail_once)
+                    if interrupt == "read_apply":
+                        read = state.read_json
+
+                        def fail_read(path):
+                            if path == target:
+                                monkeypatch.setattr(state, "read_json", read)
+                                raise OSError("rollback interrupted")
+                            return read(path)
+
+                        monkeypatch.setattr(state, "read_json", fail_read)
+                    else:
+                        monkeypatch.setattr(state.os, "replace", fail_once)
                     with pytest.raises(RuntimeError, match="rollback interrupted"):
                         session.before_step(8)
                     applied = api.status(update["id"])
                     undone = api.status(rollback["id"])
                     current = api.job_state.read()
                     assert current["closed"]
-                    if interrupt == "state":
+                    if interrupt in ("state", "read_apply"):
                         assert current["active_revision"] == 1 and current["active_update"] == update["id"]
                         assert applied["phase"] == "in_doubt" and "restored_revision" not in applied
                         assert undone["phase"] == "refused"

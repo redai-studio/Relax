@@ -115,7 +115,7 @@ class MegatronUpdateSession:
         *,
         rollback_of: str | None = None,
         recovered: bool = False,
-        interrupted_apply: dict | None = None,
+        paired_receipt: dict | None = None,
     ) -> None:
         receipt["phase"] = phase
 
@@ -125,7 +125,7 @@ class MegatronUpdateSession:
                     self.revision,
                     receipt,
                     rollback_of=rollback_of,
-                    interrupted_apply=interrupted_apply,
+                    paired_receipt=paired_receipt,
                     recovered=recovered,
                     retained_undo=self.history[-1][0] if self.history else None,
                 )
@@ -133,11 +133,12 @@ class MegatronUpdateSession:
         _, reports = self.collect_reports(publish)
         if self.has_failures(reports):
             # The state may already be committed even though publishing its receipt failed.
-            if self.publisher and receipt.get("active_revision") == self.revision + 1:
+            if self.publisher:
                 if self.job_state.read()["active_revision"] == self.revision:
-                    failure = dict(interrupted_apply or receipt, phase="in_doubt", error=reports[0]["error"])
-                    self.job_state.close(self.revision, failure=failure)
-                else:
+                    original = paired_receipt if paired_receipt and paired_receipt["id"] == rollback_of else receipt
+                    failure = dict(original, phase="in_doubt", error=reports[0]["error"])
+                    self.job_state.close(self.revision, failure=failure, expected_update=rollback_of)
+                elif receipt.get("active_revision") == self.revision + 1:
                     failure = (
                         dict(receipt, error=reports[0]["error"]) if phase in ("awaiting_execution", "ready") else None
                     )
@@ -407,7 +408,7 @@ class MegatronUpdateSession:
             self.verifying = None
         self.history.pop()
         self.baseline.clear()
-        self.commit_revision(receipt, "rolled_back", rollback_of=identifier, interrupted_apply=interrupted)
+        self.commit_revision(receipt, "rolled_back", rollback_of=identifier, paired_receipt=interrupted)
 
     @staticmethod
     def drain_device() -> None:

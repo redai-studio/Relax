@@ -113,7 +113,7 @@ class JobUpdateState:
         replayable: bool = False,
         topology: bool = False,
         rollback_of: str | None = None,
-        interrupted_apply: dict | None = None,
+        paired_receipt: dict | None = None,
         retained_undo: str | None = None,
         recovered: bool = False,
     ) -> int:
@@ -150,15 +150,28 @@ class JobUpdateState:
             state.update(active_revision=revision + 1, switching=False)
             receipt["active_revision"] = state["active_revision"]
             receipts = [receipt]
-            if interrupted_apply is not None:
-                receipts.append(dict(interrupted_apply, restored_revision=revision + 1))
+            if paired_receipt is not None:
+                if paired_receipt["id"] == rollback_of:
+                    receipts.append(dict(paired_receipt, restored_revision=revision + 1))
+                else:
+                    receipts.append(dict(paired_receipt, active_revision=revision + 1))
             self._commit_state(state, receipts)
             return state["active_revision"]
 
-    def close(self, revision: int | None = None, *, switching: bool = False, failure: dict | None = None) -> None:
+    def close(
+        self,
+        revision: int | None = None,
+        *,
+        switching: bool = False,
+        failure: dict | None = None,
+        expected_update: str | None = None,
+    ) -> None:
         """Rollout owns the whole session. Training workers only own a specific revision."""
         with self.locked():
             state = self.read()
+            # A later rank's timeout must not replace the original failure.
+            if state.get("closed") or (expected_update is not None and state.get("active_update") != expected_update):
+                return
             if revision is not None and (
                 state["active_revision"] != revision or bool(state.get("switching")) != switching
             ):

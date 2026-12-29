@@ -397,7 +397,11 @@ def test_resident_reset_bridge_failure_closes_without_waiting_for_peers(replay_j
         reset.start({"id": identifier, "step": 1}, {"submitted_ns": time.time_ns()}, {"digest": None, "steps": 1})
     assert isinstance(exc.value.__cause__, OSError)
     assert session.job_state.read()["closed"]
-    assert control.read(identifier, "receipt")["phase"] == "in_doubt"
+    first = control.read(identifier, "receipt")
+    assert first["phase"] == "in_doubt"
+    assert first["failed_ranks"] == [{"rank": 0, "error": "OSError: HF shard read failed"}]
+    session.job_state.close(session.revision, failure=dict(first, rank=1, error="scatter timeout"))
+    assert control.read(identifier, "receipt") == first
 
 
 def test_resident_reset_restores_non_hf_state_and_exact_masters(replay_job):
@@ -458,7 +462,8 @@ def test_resident_reset_refuses_quantized_parameter_storage(replay_job, option):
     assert not plan.supported and "FP8" in plan.reason
 
 
-def test_resident_reset_cancellation_reverts_candidate_before_live_step(replay_job):
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_resident_reset_cancellation_reverts_candidate_before_live_step(replay_job, monkeypatch, interrupt):
     reset, control = replay_job
     actor = reset.actor
     reset._cache({"tokens": torch.ones(1)})
@@ -477,9 +482,27 @@ def test_resident_reset_cancellation_reverts_candidate_before_live_step(replay_j
         control.plan(dict(target="sft.packing", candidate={}, expected_revision=1), None)
     assert error.value.status_code == 409
     undo = control.rollback(request["id"], dict(expected_revision=1), None)
-    assert reset._poll_stop()
-    assert control.status(undo["id"])["phase"] == "rolled_back"
-    assert control.status(request["id"])["completed_steps"] == 0
+    if interrupt:
+        from relax.hot_tune.state import request_file
+
+        target = request_file(control.directory, undo["id"], "receipt")
+        replace = os.replace
+
+        def fail_once(src, dst):
+            if dst == target:
+                monkeypatch.setattr(os, "replace", replace)
+                raise OSError("cancel receipt interrupted")
+            replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", fail_once)
+        with pytest.raises(RuntimeError, match="cancel receipt interrupted"):
+            reset._poll_stop()
+    else:
+        assert reset._poll_stop()
+    applied, undone = control.status(request["id"]), control.status(undo["id"])
+    assert applied["phase"] == "cancelled" and applied["completed_steps"] == 0
+    assert undone["phase"] == "rolled_back"
+    assert applied["active_revision"] == undone["active_revision"] == control.job_state.read()["active_revision"] == 2
     assert actor.model[0](value) == actor.model[0].weight
 
 
