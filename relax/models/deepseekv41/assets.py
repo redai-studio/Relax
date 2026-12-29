@@ -114,34 +114,67 @@ FROZEN_BASE_RECORD = "v41-frozen-base.json"
 CHECKPOINT_BASE_REQUIREMENTS = {FROZEN_BASE_RECORD: "the original composite DeepSeek V4.1 BF16 base"}
 
 
-@lru_cache(maxsize=4)
-def frozen_base_identity(root: Path) -> dict[str, Any]:
-    """Fingerprint immutable base metadata and shard stats once per process,
-    without reading TBs."""
+def _shard_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(8 * 1024**2), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def snapshot_frozen_base(root: Path, *, content: bool = False) -> dict[str, Any]:
+    """Snapshot the current HF payload before the node-local cache can be removed."""
     validate_vision_files(root)
     index = root / "model.safetensors.index.json"
     shards = sorted(set(json.loads(index.read_text())["weight_map"].values()))
-    stats = []
-    for name in shards:
-        stat = (root / name).stat()
-        stats.append((name, stat.st_size, stat.st_mtime_ns))
+    if content:
+        # S3 materializations have new mtimes on every download. Read each
+        # node-local shard once, in parallel, without materializing tensors.
+        from concurrent.futures import ThreadPoolExecutor
+
+        if any(Path(name).name != name for name in shards):
+            raise ValueError("Unexpected shard path in DeepSeek V4.1 index")
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            fingerprints = list(zip(shards, pool.map(_shard_digest, (root / name for name in shards)), strict=True))
+        field = "shard_content_sha256"
+    else:
+        fingerprints = []
+        for name in shards:
+            stat = (root / name).stat()
+            fingerprints.append((name, stat.st_size, stat.st_mtime_ns))
+        field = "shard_stats_sha256"
     files = ["config.json", index.name, "tokenizer.json", "tokenizer_config.json", *NATIVE_VISION_FILES]
     for name in ("chat_template.jinja", "conversion.json"):
         if (root / name).is_file():
             files.append(name)
     return {
         "files_sha256": {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in files},
-        "shard_stats_sha256": hashlib.sha256(json.dumps(stats).encode()).hexdigest(),
+        field: hashlib.sha256(json.dumps(fingerprints).encode()).hexdigest(),
     }
 
 
-def check_frozen_base(directory: Path, base: Path, *, record: bool = False) -> None:
-    """Bind a DCP iteration to the exact immutable composite base used to train
-    it."""
+@lru_cache(maxsize=4)
+def frozen_base_identity(root: Path) -> dict[str, Any]:
+    """Cache immutable mounted bases across repeated checkpoint operations."""
+    return snapshot_frozen_base(root)
+
+
+def check_frozen_base(directory: Path, base: Path | dict[str, Any], *, record: bool = False) -> None:
+    """Check a mounted base or the snapshot captured by Turbo during initialization."""
     path = directory / FROZEN_BASE_RECORD
-    expected = frozen_base_identity(base.resolve())
+    saved = None
     if path.is_file():
-        if json.loads(path.read_text()) != expected:
+        saved = json.loads(path.read_text())
+        if not isinstance(saved, dict):
+            raise ValueError(f"Invalid training base identity in {path}")
+    if isinstance(base, dict):
+        expected = base
+    elif saved is not None and "shard_content_sha256" in saved:
+        expected = snapshot_frozen_base(base, content=True)
+    else:
+        expected = frozen_base_identity(base.resolve())
+    if saved is not None:
+        if saved != expected:
             raise ValueError(f"Frozen vision/Engram base differs from the training record in {path}")
         return
     if not record:

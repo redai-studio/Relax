@@ -120,10 +120,11 @@ def test_turbo_sft_checks_config_and_data_group():
 @pytest.mark.parametrize(("mode", "wrapped"), [("external", False), ("ray-job", False), ("ray-job", True)])
 def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_path, mode, wrapped):
     # The submit host and workers may use different interfaces. Dry runs exit before the recipe builds the Ray request.
-    script = tmp_path / "run.sh"
-    sft = ROOT / "scripts/training/sft"
-    script.write_bytes((sft / "run-deepseek-v4.1-flash-sft-fsdp-turbo-256xnpu.sh").read_bytes())
-    (tmp_path / "turbo_sft.py").symlink_to(sft / "turbo_sft.py")
+    recipe = Path("scripts/training/sft/run-deepseek-v4.1-flash-sft-fsdp-turbo-256xnpu.sh")
+    script = tmp_path / recipe
+    script.parent.mkdir(parents=True)
+    script.write_bytes((ROOT / recipe).read_bytes())
+    (tmp_path / "scripts/entrypoint").symlink_to(ROOT / "scripts/entrypoint", target_is_directory=True)
     (tmp_path / "fsdp_turbo").mkdir()
     (tmp_path / "fsdp_turbo/__init__.py").touch()
     (tmp_path / "model.safetensors.index.json").touch()

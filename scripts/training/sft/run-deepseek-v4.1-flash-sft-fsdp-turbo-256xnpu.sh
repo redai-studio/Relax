@@ -12,7 +12,16 @@ DATA_PATH="${DATA_PATH:-${DATA_DIR:?Set DATA_DIR to the directory containing tra
 EXP_NAME="${EXP_NAME:-deepseek-v4.1-flash-sft-fsdp-turbo-256xnpu}"
 now=$(date +%Y%m%d-%H%M%S)
 
-read -r KV_CP MBS < <(python3 "$SCRIPT_DIR/turbo_sft.py" batch "$TURBO_CONFIG")
+# Keep the SFT producer's token budget in sync with the Turbo actor.
+read -r KV_CP MBS < <(python3 -c '
+import sys, yaml
+cfg = yaml.safe_load(sys.stdin)
+cp = cfg.get("distributed", {}).get("kv_allgather_parallel_size", 1)
+mbs = cfg.get("data", {}).get("batch_size", 1)
+if any(type(n) is not int or n <= 0 for n in (cp, mbs)):
+    sys.exit("kv_allgather_parallel_size and batch_size must be positive integers")
+print(cp, mbs)
+' < "$TURBO_CONFIG")
 
 RESOURCE_ARGS=(
     --resource '{"sft":[1,0],"actor":[1,256]}'
@@ -107,14 +116,76 @@ export RAY_JOBS_ADDRESS="${RAY_JOBS_ADDRESS:-${RAY_JOB_ADDRESS:?Set the Ray dash
 export RELAX="$RELAX_ROOT"
 export FSDP_TURBO_ROOT="${FSDP_TURBO_ROOT:-/root/FSDPTurbo}"
 
-if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
-    export RELAX_SKIP_CLUSTER_CLEANUP=1
-    export _SFT_RUNTIME_ENV="${RUNTIME_ENV_JSON:-}"
-    source "$RELAX_ROOT/scripts/entrypoint/ray-job.sh"
-    set +x
+# Check the final paths, including trailing --flag=value overrides.
+save="" load=""
+for ((i=0; i<${#TRAIN_ARGS[@]}; i++)); do
+    arg=${TRAIN_ARGS[i]}
+    value=${TRAIN_ARGS[i+1]:-}
+    if [[ $arg == *=* ]]; then value=${arg#*=}; fi
+    case ${arg%%=*} in
+        --hf-checkpoint) checkpoint=$value ;;
+        --prompt-data) data=$value ;;
+        --save) save=$value ;;
+        --load) load=$value ;;
+    esac
+done
+FSDP_TURBO_ROOT=$(cd "$FSDP_TURBO_ROOT" && pwd -P)
+[[ -f "$FSDP_TURBO_ROOT/fsdp_turbo/__init__.py" ]] || { echo "Missing FSDPTurbo in $FSDP_TURBO_ROOT" >&2; exit 1; }
+[[ -f "$checkpoint/model.safetensors.index.json" ]] || { echo "Missing checkpoint index in $checkpoint" >&2; exit 1; }
+if [[ ! -d "$data" && "$data" =~ \.(jsonl|parquet|ya?ml)$ && ! -s "$data" ]]; then
+    echo "Missing training data: $data" >&2
+    exit 1
+fi
+# SFT writes a cursor before the first model save. Only resume in place.
+if [[ -e "$save" && ! "$save" -ef "$load" ]]; then
+    first=$(find -H "$save" -mindepth 1 -print -quit)
+    if [[ ! -d "$save" || -n "$first" ]]; then
+        echo "Refusing to reuse non-empty checkpoint directory $save. Choose a new EXP_NAME or resume." >&2
+        exit 1
+    fi
 fi
 
-RUNTIME_ENV_JSON=$(python3 "$SCRIPT_DIR/turbo_sft.py" runtime "${TRAIN_ARGS[@]}")
+if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
+    export RELAX_SKIP_CLUSTER_CLEANUP=1
+    # ray-job.sh can re-exec this recipe after preparing a fresh runtime.
+    export _SFT_RUNTIME_ENV="${RUNTIME_ENV_JSON:-}"
+    source "$RELAX/scripts/entrypoint/ray-job.sh"
+    set +x
+fi
+# Let workers inherit CANN libraries instead of the GPU launcher's library path.
+export RUNTIME_ENV_JSON=${RUNTIME_ENV_JSON:-'{}'}
+if [[ $RELAX_ENTRYPOINT_MODE == ray-job && -n ${RELAX_REAL_RAY:-} ]]; then
+    overrides=${_SFT_RUNTIME_ENV:-'{}'}
+    RUNTIME_ENV_JSON=$(jq -cs '
+        (.[0] | del(.env_vars | .OMP_NUM_THREADS, .MKL_NUM_THREADS, .OPENBLAS_NUM_THREADS,
+                    .PYTORCH_NPU_ALLOC_CONF, .LD_LIBRARY_PATH)) * .[1]
+    ' <<< "$RUNTIME_ENV_JSON $overrides")
+fi
+source "$RELAX/scripts/entrypoint/runtime-env-npu.sh"
+nic=$(jq -r '.env_vars.GLOO_SOCKET_IFNAME // env.GLOO_SOCKET_IFNAME' <<< "$RUNTIME_ENV_JSON")
+deps="${MEGATRON_BRIDGE_SRC:-/root/Megatron-Bridge/src}:${MINDSPEED:-/root/MindSpeed}:${MEGATRON:-/root/Megatron-LM}"
+torch_lib=$(python3 -c 'import sysconfig; print(sysconfig.get_path("platlib") + "/torch/lib")')
+RUNTIME_ENV_JSON=$(
+    # The submit host may use a different PATH and operator installation.
+    export -n PATH
+    unset ASCEND_CUSTOM_OPP_PATH SGLANG_ADMIN_API_KEY
+    if [[ -z ${LD_LIBRARY_PATH:-} ]]; then unset LD_LIBRARY_PATH; fi
+    merge_910c_recipe_runtime_env 0 \
+        OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 \
+        PYTORCH_NPU_ALLOC_CONF=expandable_segments:True SGL_KERNEL_NPU_SKIP_STANDARD_OPP=1 \
+        HCCL_SOCKET_IFNAME="$nic" TP_SOCKET_IFNAME="$nic" HCCL_NPU_SOCKET_PORT_RANGE=auto \
+        HCCL_CONNECT_TIMEOUT=900 HCCL_EXEC_TIMEOUT=900 ${HCCL_BUFFSIZE:+HCCL_BUFFSIZE="$HCCL_BUFFSIZE"} \
+        RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1 RAY_OVERRIDE_JOB_RUNTIME_ENV=1 \
+        FSDP_TURBO_ROOT="$FSDP_TURBO_ROOT" |
+        jq -c --arg deps "$deps" --arg lib "$torch_lib" --arg base "${_SFT_RUNTIME_ENV:+$PYTHONPATH}" '
+            def search_path: join(":") | split(":") | map(select(length > 0)) | INDEX(.) | keys_unsorted | join(":");
+            .env_vars |= (
+                .FSDP_TURBO_ROOT = env.FSDP_TURBO_ROOT
+                | .PYTHONPATH = ([.FSDP_TURBO_ROOT, env.RELAX, $deps, .PYTHONPATH, $base] | search_path)
+                | if (.LD_LIBRARY_PATH // "") == "" then del(.LD_LIBRARY_PATH)
+                  else .LD_LIBRARY_PATH = ([.LD_LIBRARY_PATH, $lib] | search_path) end
+            )'
+)
 mkdir -p "$SCRIPT_DIR/log"
 ray job submit ${RAY_NO_WAIT:+--no-wait} \
     --address="$RAY_JOBS_ADDRESS" \
