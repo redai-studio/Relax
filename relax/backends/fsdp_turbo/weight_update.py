@@ -71,6 +71,13 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+
+class _PreWriteExpertCoverageError(RuntimeError):
+    """Raised before any weights are written when TP-only GLM-5.3 lacks full
+    direct expert coverage, allowing the caller to cleanly close the opened
+    engine session and resume generation."""
+
+
 # FSDPTurbo prefixes HF parameter names with ``model.``; SGLang expects plain HF names.
 _TURBO_PARAM_PREFIX = "model."
 _PLE_TABLE_SUFFIX = ".ple.ple_embedding.ngram_embedding.weight"
@@ -1198,6 +1205,20 @@ class FSDPTurboUpdateWeight:
             logger.info("[fsdp_turbo] Shard P2P mode=%s%s", chosen, f" ({note})" if note else "")
         return chosen
 
+    def _unified_plan_has_fallback_experts(self, source: Any, world_group: Any) -> bool:
+        rem = int(
+            any(
+                _strip_turbo_param_prefix(rn) not in source.direct_raw_params
+                for rn, p in self._named_weights()
+                if _is_fused_expert_param(_strip_turbo_param_prefix(rn)) and isinstance(p.detach(), DTensor)
+            )
+        )
+        if dist.is_initialized():
+            rf = torch.tensor([rem], dtype=torch.int32, device="cpu")
+            dist.all_reduce(rf, op=dist.ReduceOp.MAX, group=world_group)
+            rem = int(rf.item())
+        return bool(rem)
+
     def _run_unified_shard_p2p_direct(
         self,
         *,
@@ -1206,6 +1227,7 @@ class FSDPTurboUpdateWeight:
         timings: dict[str, float] | None = None,
         export_descriptor: Callable[[str, tuple[int, ...]], Any] | None = None,
         preserve_fp32_predicate: Callable[[str], bool] | None = None,
+        require_all_experts_direct: bool = False,
     ) -> frozenset[str]:
         from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import ShardP2PDriver
         from relax.distributed.checkpoint_service.backends.shard_p2p.fsdp_turbo_source import UnifiedFSDPTurboSource
@@ -1288,18 +1310,19 @@ class FSDPTurboUpdateWeight:
                     raise
             source.bind_direct_schedule(sched)
             self._shard_p2p_unified_source = source
-            rem = int(
-                any(
-                    _strip_turbo_param_prefix(rn) not in source.direct_raw_params
-                    for rn, p in self._named_weights()
-                    if _is_fused_expert_param(_strip_turbo_param_prefix(rn)) and isinstance(p.detach(), DTensor)
-                )
+            self._shard_p2p_unified_has_fallback_experts = self._unified_plan_has_fallback_experts(source, world_group)
+        elif require_all_experts_direct:
+            self._shard_p2p_unified_has_fallback_experts = self._unified_plan_has_fallback_experts(
+                self._shard_p2p_unified_source, world_group
             )
-            if dist.is_initialized():
-                rf = torch.tensor([rem], dtype=torch.int32, device="cpu")
-                dist.all_reduce(rf, op=dist.ReduceOp.MAX, group=world_group)
-                rem = int(rf.item())
-            self._shard_p2p_unified_has_fallback_experts = bool(rem)
+        if require_all_experts_direct and self._shard_p2p_unified_has_fallback_experts:
+            if self._shard_p2p_unified_driver is not None:
+                self._shard_p2p_unified_driver.schedule = None
+            raise _PreWriteExpertCoverageError(
+                "GLM-5.3-Flash TP-only/non-EP-aligned rollout topologies require every fused routed expert "
+                "to transfer via Unified Shard P2P (native full-coverage fallback would materialize full "
+                "expert layers via full_tensor())"
+            )
         src_tensors: dict[str, torch.Tensor] = {}
         refresh_err: str | None = None
         try:
@@ -1475,14 +1498,17 @@ class FSDPTurboUpdateWeight:
         inner_model = getattr(self.model, "model", self.model)
         hf_config = getattr(inner_model, "config", None)
         is_glm5 = getattr(hf_config, "model_type", None) == "glm5_next"
-        if is_glm5 and expert_stream and self._expert_partition is not None:
+        require_all_experts_direct = is_glm5 and expert_stream and self._expert_partition is not None
+        if require_all_experts_direct:
             if sp2p_mode != "unified":
+                self.weight_version -= 1
                 raise ValueError(
                     "GLM-5.3-Flash TP-only/non-EP-aligned rollout topologies require Unified Shard P2P "
                     "(--use-shard-p2p-weight-sync) for routed experts because native full-coverage sync "
                     "materializes an entire expert layer via full_tensor() on every rank"
                 )
             if getattr(self.args, "check_shard_p2p_weight_consistency", False) and self.weight_version == 1:
+                self.weight_version -= 1
                 raise ValueError(
                     "--check-shard-p2p-weight-consistency is unsupported on GLM-5.3-Flash TP-only/non-EP-aligned "
                     "rollout topologies because its native baseline calls full_tensor() on every expert layer"
@@ -1711,13 +1737,25 @@ class FSDPTurboUpdateWeight:
                     return None
 
             free_before, t_direct0 = (_probe_free() if settle_probe else None), time.monotonic()
-            direct_raw_params = self._run_unified_shard_p2p_direct(
-                device=device,
-                audit=audit,
-                timings=timings,
-                export_descriptor=export_descriptor,
-                preserve_fp32_predicate=preserve_fp32_predicate,
-            )
+            try:
+                direct_raw_params = self._run_unified_shard_p2p_direct(
+                    device=device,
+                    audit=audit,
+                    timings=timings,
+                    export_descriptor=export_descriptor,
+                    preserve_fp32_predicate=preserve_fp32_predicate,
+                    require_all_experts_direct=require_all_experts_direct,
+                )
+            except _PreWriteExpertCoverageError:
+                # Zero weights have been written; close the opened update
+                # session and resume generation before propagating the error.
+                self.weight_version -= 1
+                try:
+                    self._call_engines("end_weight_update")
+                    self._call_engines("continue_generation")
+                finally:
+                    self.param_filter.complete(("rollout",))
+                raise
             with _wsync_stage(timings, "stream_barrier_s"):
                 dist.barrier(group=get_gloo_group())
             free_after = _probe_free() if (settle_probe and direct_raw_params and free_before is not None) else None

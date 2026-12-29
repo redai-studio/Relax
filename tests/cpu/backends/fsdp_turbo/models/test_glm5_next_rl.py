@@ -274,12 +274,123 @@ def test_glm5_next_weight_export_and_unified_shard_p2p() -> None:
     updater._select_shard_p2p_mode = lambda: "native"
     with pytest.raises(ValueError, match="Unified Shard P2P"):
         updater.update_weights()
-    updater.weight_version = 0
+    assert updater.weight_version == 0
     updater.args.check_shard_p2p_weight_consistency = True
     updater._select_shard_p2p_mode = lambda: "unified"
     with pytest.raises(ValueError, match="check-shard-p2p-weight-consistency"):
         updater.update_weights()
-    assert engine_calls == []
+    assert engine_calls == [] and updater.weight_version == 0
+
+
+def test_glm5_tp_only_dense_only_plan_rejects_pre_write_and_closes_session(monkeypatch) -> None:
+    """Both freshly bound and reused dense-only plans reject before any direct/native write,
+    leave weight_version unpublished, and close the opened engine update session."""
+    from relax.distributed.checkpoint_service.backends.shard_p2p import colocate_driver, fsdp_turbo_source
+
+    wu = _load_weight_update_module()
+    model = _build_asymmetric_glm5_model()
+    dt_cls = type("_FakeDTensor", (torch.Tensor,), {})
+    monkeypatch.setattr(wu, "DTensor", dt_cls)
+    experts = model.model.language_model.layers[1].mlp.experts
+    for attr in ("gate_up_proj", "down_proj"):
+        experts.register_parameter(attr, nn.Parameter(getattr(experts, attr).detach().as_subclass(dt_cls)))
+    assert isinstance(experts.gate_up_proj.detach(), dt_cls)
+
+    wrapper = nn.Module()
+    wrapper.model = model
+    args = SimpleNamespace(
+        train_backend="fsdp_turbo",
+        qwen_ple_skip_frozen_sync=False,
+        sglang_dtype="bfloat16",
+        offload_rollout=False,
+        update_weight_buffer_size=1 << 20,
+        use_shard_p2p_weight_sync=True,
+        check_shard_p2p_weight_consistency=False,
+    )
+    updater = wu.FSDPTurboUpdateWeight(args, wrapper)
+    updater.rollout_engines = [object()]
+    updater._engine_gpu_counts = [1]
+    engine_calls, direct_writes, native_writes = [], [], []
+    updater._call_engines = lambda method, *_a, **_k: engine_calls.append(method)
+    updater._resolve_expert_sync_mode = lambda: setattr(updater, "_expert_partition", (0, 1)) or True
+    updater._select_shard_p2p_mode = lambda: "unified"
+    updater._submit_chunk_to_engine = lambda pkts: native_writes.append(pkts) or []
+    monkeypatch.setattr(wu, "get_gloo_group", lambda: None)
+    monkeypatch.setattr(wu, "make_current_torch_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(wu.dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(wu.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(wu.dist, "get_world_size", lambda group=None: 1)
+
+    class _FakeSource:
+        direct_raw_params = frozenset({"lm_head.weight"})
+        cast_specs: dict = {}
+
+        def __init__(self, *_a, **_k) -> None:
+            pass
+
+        def build(self, **_k):
+            return SimpleNamespace(
+                source_regions=(),
+                all_logical_params=(),
+                candidate_specs={},
+                atomic_source_groups={},
+                rejected_logical_params=frozenset(),
+                cast_specs={},
+            )
+
+        def bind_direct_schedule(self, _sched) -> None:
+            pass
+
+        def refresh_source_tensors(self):
+            direct_writes.append("refresh")
+            return {}
+
+    class _FakeDriver:
+        poisoned = False
+        pool = None
+
+        def __init__(self, **_k) -> None:
+            self.schedule = None
+            self.slot_bytes = 128 << 20
+
+        @property
+        def bound(self) -> bool:
+            return self.schedule is not None
+
+        def plan_and_bind(self, **_k):
+            self.schedule = object()
+            return self.schedule
+
+        def sync_direct_weights(self, **_k) -> None:
+            direct_writes.append("sync")
+
+    monkeypatch.setattr(fsdp_turbo_source, "UnifiedFSDPTurboSource", _FakeSource)
+    monkeypatch.setattr(colocate_driver, "ShardP2PDriver", _FakeDriver)
+
+    # 1) Fresh bind returning a dense-only plan (routed experts missing from direct_raw_params).
+    with pytest.raises(RuntimeError, match="every fused routed expert"):
+        updater.update_weights()
+    expected_session = [
+        "pause_generation",
+        "flush_cache",
+        "begin_weight_update",
+        "flush_cache",
+        "end_weight_update",
+        "continue_generation",
+    ]
+    assert engine_calls == expected_session
+    assert direct_writes == [] and native_writes == [] and updater.weight_version == 0
+    assert updater._shard_p2p_unified_driver.schedule is None
+
+    # 2) Reused pre-bound dense-only plan also rejects pre-write and closes the session cleanly.
+    engine_calls.clear()
+    updater._shard_p2p_unified_driver.schedule = object()
+    updater._shard_p2p_unified_has_fallback_experts = False
+    with pytest.raises(RuntimeError, match="every fused routed expert"):
+        updater.update_weights()
+    assert engine_calls == expected_session
+    assert direct_writes == [] and native_writes == [] and updater.weight_version == 0
+    assert updater._shard_p2p_unified_driver.schedule is None
 
 
 def test_glm5_next_multimodal_grpo_log_probs_loss_parity_and_visual_eval() -> None:
