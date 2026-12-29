@@ -80,7 +80,7 @@ def test_deepseek_v41_rejects_incompatible_kv_cp_before_model_construction(
         build_turbo_model(args, config, SimpleNamespace(model_type="deepseek_v41"))
 
 
-def _write_engram_base(root: Path, tables: torch.nn.ModuleList, offset: int) -> None:
+def _write_engram_base(root: Path, tables: torch.nn.ModuleList, offset: int, *, vision: float | None = None) -> None:
     for name in ("config.json", "tokenizer.json", "tokenizer_config.json", *NATIVE_VISION_FILES):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text("{}")
@@ -88,7 +88,9 @@ def _write_engram_base(root: Path, tables: torch.nn.ModuleList, offset: int) -> 
         f"layers.{i}.engram.embed.weight": torch.cat([table.weight, torch.full_like(table.weight, 7 + i)]) + offset
         for i, table in enumerate(tables)
     }
-    # The header, file size and mtime stay constant when only the table values change.
+    if vision is not None:
+        weights["vision.patch_embed.proj.weight"] = torch.full((1, 3), vision, dtype=torch.bfloat16)
+    # The header, file size and mtime stay constant when only the values change.
     save_file(weights, root / "tables.safetensors")
     os.utime(root / "tables.safetensors", (100, 100))
     index = {"weight_map": dict.fromkeys(weights, "tables.safetensors")}
@@ -123,8 +125,8 @@ def test_deepseek_v41_dcp_keeps_hf_engram_shards_and_restores_adamw(
     for table in model.tables:
         table.weight.requires_grad_(False)
         table.weight._engram_host_offload = True
-    _write_engram_base(base, model.tables, offset=0)
-    _write_engram_base(other, model.tables, offset=1)
+    _write_engram_base(base, model.tables, offset=0, vision=1.0)
+    _write_engram_base(other, model.tables, offset=1, vision=1.0)
 
     param_ids = [id(p) for p in model.parameters()]
     old = torch.optim.AdamW(model.parameters(), lr=0.01)
@@ -134,12 +136,18 @@ def test_deepseek_v41_dcp_keeps_hf_engram_shards_and_restores_adamw(
     expected = model.proj.weight.detach().clone()
     checkpoint.save_checkpoint(args, 4, model, old, PretrainedConfig(), None)
     assert [id(p) for p in old.param_groups[0]["params"]] == param_ids
+    # A policy loaded from this same directory would retain the changed tower even after weight sync.
+    _write_engram_base(base, model.tables, offset=0, vision=2.0)
+    new = torch.optim.AdamW(model.parameters(), lr=0.03)
+    model.proj.weight.detach().zero_()
+    with pytest.raises(ValueError, match="base differs"):
+        checkpoint.load_checkpoint(args, model, new, None, None)
+    assert not new.state and not model.proj.weight.count_nonzero()
+    _write_engram_base(base, model.tables, offset=0, vision=1.0)
     with torch.no_grad():
         # Resume with a different shard owner. Its freshly loaded HF rows must survive the DCP restore.
         for i, table in enumerate(model.tables):
             table.weight.fill_(7 + i)
-        model.proj.weight.zero_()
-    new = torch.optim.AdamW(model.parameters(), lr=0.03)
     args.hf_checkpoint = str(other)
     with pytest.raises(ValueError, match="base differs"):
         checkpoint.load_checkpoint(args, model, new, None, None)
