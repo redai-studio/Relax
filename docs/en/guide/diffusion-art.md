@@ -6,10 +6,6 @@ The supported configuration is **single-node, 8-GPU synchronous colocation** (on
 
 ## Prerequisites and Data
 
-### Runtime Image
-
-Use the CUDA 13 image built from `docker/Dockerfile.cu13` (see [Docker Release Guidelines](../../../docker/README.md)), which includes SGLang v1.0.0 with SenseNova ART support. If you build SGLang separately in a custom environment, apply `docker/patch/sglang/v1.0.0.patch` to the matching SGLang source before installing.
-
 ### Reward Service (TextPecker Example)
 
 The default launch script uses TextPecker as the reward scorer, which requires:
@@ -81,7 +77,7 @@ To resume training from an existing checkpoint:
 2. Choose fresh `ARTIFACT_ROOT` and `SAVE_DIR` directories.
 3. Set `NUM_ROLLOUT` higher than the restored rollout count.
 
-Only fully committed checkpoints can be resumed. Resuming restores model weights, optimizer and LR state, RNG state, and dataset progress together. Keep the prompt manifest, referenced media files, and tokenizer unchanged when resuming; otherwise resume aborts during validation.
+Only fully committed checkpoints can be resumed. Resuming restores model weights, optimizer and LR state, RNG state, and dataset progress together. The runtime automatically validates the prompt manifest contents, order, and dataset configuration when a cursor fingerprint is present (mismatches abort resume, while legacy cursors without a fingerprint only log a warning); referenced image files and tokenizer contents are not hashed automatically and must still be kept unchanged across resume.
 
 ### Held-Out Evaluation
 

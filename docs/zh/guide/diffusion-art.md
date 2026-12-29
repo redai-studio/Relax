@@ -6,10 +6,6 @@ SenseNova ART 图像编辑强化学习使用 SGLang 生成并缓存 ODE 轨迹�
 
 ## 环境与数据准备
 
-### 运行镜像
-
-使用基于 `docker/Dockerfile.cu13` 构建的 CUDA 13 镜像（构建方式见 [Docker 构建指南](../../../docker/README.md)，内置含 SenseNova ART 支持的 SGLang v1.0.0）。如需在自定义环境中单独构建 SGLang，请在安装前对对应版本的 SGLang 源码应用 `docker/patch/sglang/v1.0.0.patch`。
-
 ### 奖励服务（TextPecker 示例）
 
 默认脚本使用 TextPecker 作为奖励服务，需要：
@@ -81,7 +77,7 @@ RAY_NO_WAIT=1 bash scripts/entrypoint/ray-job.sh \
 2. 为 `ARTIFACT_ROOT` 和 `SAVE_DIR` 指定新的输出目录。
 3. 将 `NUM_ROLLOUT` 设为大于已恢复轮次的总轮数。
 
-仅支持从完整保存的 checkpoint 恢复；恢复时会一并加载模型权重、优化器与学习率状态、随机数状态以及数据进度。续训期间请保持 prompt 清单、引用的图片文件及 tokenizer 不变，否则会在校验阶段中止。
+仅支持从完整保存的 checkpoint 恢复；恢复时会一并加载模型权重、优化器与学习率状态、随机数状态以及数据进度。恢复时会自动校验 prompt 清单内容、顺序及数据集配置（不一致会中止恢复，旧版无指纹游标仅会告警）；引用的图片文件和 tokenizer 内容不会被自动哈希校验，续训期间仍需自行保持不变。
 
 ### 留出集评估
 
