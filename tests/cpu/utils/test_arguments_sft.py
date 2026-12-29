@@ -156,11 +156,20 @@ def test_sft_rejects_metadata_groups_with_custom_dataset(arguments_module, tmp_p
         arguments_module.relax_validate_args(args)
 
 
-@pytest.mark.parametrize("argv", [["--sft-objective", "dpo"], ["--sft-objective=dpo"]])
-def test_removed_sft_objective_is_rejected_before_backend_parsing(arguments_module, monkeypatch, argv):
+@pytest.mark.parametrize(
+    "argv,replacement",
+    [
+        (["--sft-objective", "dpo"], "--loss-type"),
+        (["--sft-objective=dpo"], "--loss-type"),
+        (["--sft-logits-chunk-size", "512"], "--log-probs-chunk-size"),
+        (["--sft-logits-chunk-size=512"], "--log-probs-chunk-size"),
+        (["--sft-logits-chunk-size", "512", "--log-probs-chunk-size", "4096"], "--log-probs-chunk-size"),
+    ],
+)
+def test_removed_sft_option_is_rejected_before_backend_parsing(arguments_module, monkeypatch, argv, replacement):
     monkeypatch.setattr(arguments_module.sys, "argv", ["train", "--loss-type", "sft", *argv])
 
-    with pytest.raises(ValueError, match="--sft-objective has been removed.*--loss-type"):
+    with pytest.raises(ValueError, match=rf"{argv[0].partition('=')[0]} has been removed.*{replacement}"):
         arguments_module._parse_args_impl()
 
 

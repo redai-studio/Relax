@@ -397,10 +397,14 @@ def test_training_argument_entrypoint_revalidates_yaml_algorithm(arguments_modul
         arguments_module.relax_validate_args(args)
 
 
-def test_yaml_rejects_removed_sft_objective(arguments_module, tmp_path):
-    args = _overridable_args(tmp_path, "sft_objective: dpo\n", loss_type="sft")
+@pytest.mark.parametrize(
+    "key,value,replacement",
+    [("sft_objective", "dpo", "--loss-type"), ("sft_logits_chunk_size", 512, "log_probs_chunk_size")],
+)
+def test_yaml_rejects_removed_sft_option(arguments_module, tmp_path, key, value, replacement):
+    args = _overridable_args(tmp_path, f"{key}: {value}\n", loss_type="sft")
 
-    with pytest.raises(ValueError, match="sft_objective has been removed.*--loss-type"):
+    with pytest.raises(ValueError, match=rf"{key} has been removed.*{replacement}"):
         arguments_module.apply_custom_config_overrides(args)
 
 

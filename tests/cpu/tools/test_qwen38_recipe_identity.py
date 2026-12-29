@@ -13,7 +13,7 @@ from scripts.tools.qwen38_recipe_identity import (
 )
 
 
-def identity(*, extra=(), steps=200, feature="1", profile=True, settings=None):
+def identity(*, base=(), extra=(), steps=200, feature="1", profile=True, settings=None):
     settings = settings or {"model": "/weights", "data": "/data", "gbs": "4", "seed": "17"}
     env = {"RELAX_QWEN38_HC_HEAD_RECOMPUTE": feature, "CLEARML_CACHE_DIR": "/logs"}
     argv = [
@@ -29,6 +29,7 @@ def identity(*, extra=(), steps=200, feature="1", profile=True, settings=None):
         "100",
         "--train-env-vars",
         json.dumps(env),
+        *base,
         *extra,
     ]
     semantic = build_profile_identity(env, argv) if profile else {}
@@ -130,14 +131,26 @@ def test_profile_allows_output_and_logging_changes_but_keeps_training_features(t
         validate_recipe_identity(tmp_path / "target", source, value, resume=True, dry_run=True)
 
 
-def test_resume_preserves_chunk_size_across_logits_rename(tmp_path):
-    previous = identity(extra=("--sft-logits-chunk-size", "512"))
+@pytest.mark.parametrize("profile", [False, True])
+@pytest.mark.parametrize("saved_option", ["--sft-logits-chunk-size=512", "--log-probs-chunk-size=512"])
+def test_resume_preserves_projection_chunk_size(tmp_path, profile, saved_option):
+    source = saved(tmp_path, identity(extra=(saved_option,), profile=profile))
+    current = identity(extra=("--log-probs-chunk-size", "512"), profile=profile)
+    validate_recipe_identity(source, source, current, resume=True, dry_run=True)
+    changed = identity(extra=("--log-probs-chunk-size", "1024"), profile=profile)
+    with pytest.raises(ValueError, match="differs from the saved"):
+        validate_recipe_identity(source, source, changed, resume=True, dry_run=True)
+
+
+def test_resume_keeps_projection_size_instead_of_legacy_ppl_size(tmp_path):
+    previous = identity(base=("--sft-logits-chunk-size", "512"), extra=("--log-probs-chunk-size", "4096"))
     previous["profile"]["features"]["RELAX_SFT_SELECTIVE_LOGITS"] = "1"
     source = saved(tmp_path, previous)
-    current = identity(extra=("--log-probs-chunk-size", "512"))
+    current = identity(base=("--log-probs-chunk-size", "512"))
     current["profile"]["features"]["RELAX_SELECTIVE_LOGITS"] = "1"
     validate_recipe_identity(source, source, current, resume=True, dry_run=True)
-    current["profile"]["argv"][-1] = "1024"
+    current["extra_args"] = ["--log-probs-chunk-size", "4096"]
+    current["profile"]["argv"].extend(current["extra_args"])
     with pytest.raises(ValueError, match="differs from the saved"):
         validate_recipe_identity(source, source, current, resume=True, dry_run=True)
 

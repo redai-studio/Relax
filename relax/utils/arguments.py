@@ -3424,6 +3424,16 @@ def _reject_removed_slime_router_flags(argv: list[str]) -> None:
             )
 
 
+def _reject_removed_sft_option(option: str) -> None:
+    if option in ("--sft-objective", "sft_objective"):
+        raise ValueError(f"{option} has been removed; select the training objective with --loss-type instead.")
+    if option in ("--sft-logits-chunk-size", "sft_logits_chunk_size"):
+        raise ValueError(
+            f"{option} has been removed. Set --log-probs-chunk-size (YAML: log_probs_chunk_size) "
+            "to the original SFT projection chunk size."
+        )
+
+
 def _s3_model_download_disabled() -> bool:
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--disable-s3-model-download", action="store_true")
@@ -3433,8 +3443,9 @@ def _s3_model_download_disabled() -> bool:
 
 def _parse_args_impl(add_custom_arguments=None, *, model_source=None):
     _reject_removed_slime_router_flags(sys.argv[1:])
-    if any(token.split("=", 1)[0] == "--sft-objective" for token in sys.argv[1:]):
-        raise ValueError("--sft-objective has been removed; select the training objective with --loss-type instead.")
+    for token in sys.argv[1:]:
+        if token.startswith("--"):
+            _reject_removed_sft_option(token.partition("=")[0])
 
     # Users may call `parse_args` very early, thus we ensure logger is configured here
     from relax.utils.s3_model_loader import is_s3_uri
@@ -4554,9 +4565,8 @@ def apply_custom_config_overrides(args) -> None:
     use_critic_before_override = getattr(args, "use_critic", False)
     with open(args.custom_config_path) as f:
         data = yaml.safe_load(f) or {}
-    if "sft_objective" in data:
-        raise ValueError("sft_objective has been removed; select the training objective with --loss-type instead.")
     for k, v in data.items():
+        _reject_removed_sft_option(k)
         if k == "async_eval_reward_num_workers" and v is not None and (type(v) is not int or v < 1):
             raise ValueError(f"{k} in --custom-config-path must be a positive integer or null, got {v!r}.")
         if hasattr(args, k):
