@@ -18,8 +18,7 @@ def rollout_control(config: Any) -> UpdateControl | None:
             directory,
             load_or_create_token(directory, config._hot_tune.mode),
             mode=config._hot_tune.mode,
-            concurrency_limit=config._hot_tune.concurrency_limit,
-            running_capacity=config._hot_tune.running_capacity,
+            rollout=config._hot_tune,
         )
         if directory
         else None

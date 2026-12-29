@@ -77,11 +77,12 @@ def test_nsys_missing_operator_and_cancel(actor):
     assert not ranges
 
 
-def test_nsys_training_failure_releases_range(actor):
+def test_nsys_training_failure_releases_range(actor, monkeypatch):
     client, session, ranges = actor
     receipt = client.post("/sft/profiles", json=dict(profiler="nsys", num_steps=1)).json()["id"]
     session.before_step(0)
     with pytest.raises(RuntimeError, match="training failed"), session.profile.capture(0):
+        monkeypatch.setattr(session, "collect_reports", lambda *_: pytest.fail("collective after training failure"))
         raise RuntimeError("training failed")
     assert ranges == ["open", "close"]
     assert client.get("/sft/profiles/" + receipt).json()["phase"] == "failed"

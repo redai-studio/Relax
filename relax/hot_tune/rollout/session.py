@@ -69,6 +69,7 @@ class RolloutUpdateSession:
         self.refill = self.args.over_sampling_batch_size
         self.sync_interval = getattr(self.args, "_restart_sync_interval", 1)
         self.last_synced_step: int | None = None
+        self.weight_published = asyncio.Event()
         self.reload_ready: asyncio.Event | None = None
         if requires_weight_reload(self.args):
             # The initial weights are resident. Each subsequent batch needs a fresh Actor publication.
@@ -305,6 +306,15 @@ class RolloutUpdateSession:
             self._finish("applied", first_rollout_id=rollout_id, timings=self.parallelism.timings)
 
     async def before_generation(self, rollout_id: int) -> None:
+        # Clearing a TQ partition advances the consumer, even on a skipped publication.
+        # Allow enough prefetch for the next sync step and its one-step backfill.
+        while (
+            self.sync_interval > 1
+            and self.last_synced_step is not None
+            and rollout_id > self.last_synced_step + 1 + self.args.max_staleness
+        ):
+            self.weight_published.clear()
+            await self.weight_published.wait()
         if self.reload_ready is not None:
             await self.reload_ready.wait()
             self.reload_ready.clear()
@@ -378,6 +388,7 @@ class RolloutUpdateSession:
 
     def report_weight_sync(self, step: int) -> None:
         self.last_synced_step = step
+        self.weight_published.set()
         if self.reload_ready is not None:
             self.reload_ready.set()
         if self.decision is not None and self.decision["target"] == SYNC_TARGET:
@@ -430,3 +441,5 @@ class RolloutUpdateSession:
 
     def close(self, error: str = "Job ended before the rollout update completed") -> None:
         self.state.close(failure={"error": error, "timings": self.parallelism.timings})
+        if isinstance(self.parallelism, ColocatePool):
+            self.parallelism.discard_standby()

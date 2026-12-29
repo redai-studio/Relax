@@ -180,10 +180,26 @@ class ActorPacking(PackingTarget):
     """Hybrid and colocated actors rebuild packed iterators before training.
     The async streaming iterator consumes only a token budget."""
 
-    def __init__(self, actor: Any) -> None:
+    def __init__(self, actor: Any, *, paired: bool) -> None:
         super().__init__(actor.args, actor.model)
         if self.runtime and self.supported and self.args.log_probs_max_tokens_per_gpu:
             self.max_budget = min(self.max_budget, self.args.log_probs_max_tokens_per_gpu)
+        if (
+            self.runtime
+            and self.supported
+            and paired
+            and actor.role == "actor"
+            and getattr(self.args, "ref_actor_config", None)
+        ):
+            from relax.utils.data.packing import token_budget_limits
+            from relax.utils.utils import process_args
+
+            forward = copy.copy(self.args)
+            process_args(forward, "actor_fwd")
+            minimum, alignment = token_budget_limits(forward)
+            self.minimum = max(self.minimum, minimum)
+            self.alignment = math.lcm(self.alignment, alignment)
+            self.max_budget = min(self.max_budget, forward.max_tokens_per_gpu)
         if not (self.args.hybrid or shares_rollout_gpus(self.args)):
             del self.options["packing_strategy"]
 
@@ -260,12 +276,12 @@ class ActorUpdateSession(MegatronUpdateSession):
             raise ValueError("Roll back the active Actor update before trying another one")
         return super()._plan(target, candidate)
 
-    def begin_transfer(self) -> None:
+    def begin_transfer(self, *, maintenance: bool = False) -> None:
         # Publish before sending weights. The receiver can only observe this transfer after DCS returns.
         if not self.publisher or not self.paired:
             return
         state = self.job_state.read()
-        pending = read_json(self.directory / "pending.json")
+        pending = None if maintenance else read_json(self.directory / "pending.json")
         if pending and (
             pending["id"] == self.seen
             or state.get("maintenance")
@@ -277,7 +293,7 @@ class ActorUpdateSession(MegatronUpdateSession):
             request=pending,
             verifying=self.verifying is not None,
             revision=state["active_revision"],
-            maintenance=state.get("maintenance"),
+            maintenance=maintenance or state.get("maintenance"),
         )
         publish_json(self.directory / "transfer.json", self.outgoing)
 
@@ -422,7 +438,7 @@ def create_session(actor: Any, group: Any) -> ActorUpdateSession:
             targets[optimizer.call_site] = optimizer
             sites[optimizer.call_site] = {"level": 1, "abi": optimizer.abi, "entry_point": "step"}
     if getattr(args, "use_dynamic_batch_size", False):
-        packing = ActorPacking(actor)
+        packing = ActorPacking(actor, paired=session.paired)
         if packing.supported:
             session.packing = packing
             targets["megatron.packing"] = packing

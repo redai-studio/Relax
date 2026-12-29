@@ -6031,7 +6031,7 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
                 worker_type=group_cfg.worker_type,
                 rank_offset=engine_offset,
                 gpu_offset=gpu_offset,
-                sglang_overrides=group_cfg.overrides,
+                sglang_overrides=group_cfg.overrides | getattr(args, "_rollout_engine_overrides", {}),
                 is_policy_engine=model_idx == 0,
                 router_dp_aware=getattr(router_args, "router_dp_aware", False),
                 router_ip=router_ip,

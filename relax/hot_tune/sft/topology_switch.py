@@ -12,6 +12,7 @@ from typing import Any
 from relax.distributed.ray.actor_group import TrainGroupCleanupError
 from relax.hot_tune.megatron.state import prepare_profile_restart, topology_source
 from relax.hot_tune.state import JobUpdateState, publish_json, read_json, request_file
+from relax.utils.data.packing import validate_token_budgets
 
 
 class SFTTopologySwitch:
@@ -71,6 +72,10 @@ class SFTTopologySwitch:
         previous_settings = {key: getattr(args, key) for key in settings}
         target = resolve_sft_topology(args, axes or previous, self.world_size)
         vars(target).update(settings)
+        validate_token_budgets(target)
+        packing = (getattr(target, "sft_updates", None) or {}).get("initial_packing")
+        if packing:
+            validate_token_budgets(Namespace(**(vars(target) | packing)))
         layout = parallel_layout(target)
         if layout == previous and settings == previous_settings:
             raise ValueError("Requested configuration is already active")

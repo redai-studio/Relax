@@ -10,6 +10,7 @@ from pathlib import Path
 from relax.utils.logging_utils import get_logger
 
 from .megatron.state import artifact_inbox, control_directory
+from .rollout import uses_weight_sync
 from .rollout.targets import GDN_TARGET
 
 
@@ -33,6 +34,8 @@ class HotTuneConfig:
     rollout_target: str | None = None
     running_capacity: int = 0
     concurrency_limit: int | None = None
+    refill_minimum: int | None = None
+    sync_limit: int | None = None
     maintenance_id: str | None = None
     sft_directory: Path | None = None
     sft_inbox: Path | None = None
@@ -151,6 +154,9 @@ def configure_hot_tune(config: Namespace) -> None:
         raise ValueError("GRPO Hot-Tuning requires hot_tune.directory")
     if not (sft or use_rollout or roles or maintenance):
         raise ValueError("Select rollout, operator_roles or maintenance_id in hot_tune")
+    hybrid_sync = (
+        mode == HotTuneMode.RUNTIME and use_rollout and getattr(config, "hybrid", False) and uses_weight_sync(config)
+    )
     config._hot_tune = HotTuneConfig(
         mode=mode,
         directory=directory,
@@ -161,6 +167,10 @@ def configure_hot_tune(config: Namespace) -> None:
         rollout_target=target,
         running_capacity=capacity,
         concurrency_limit=getattr(config, "sglang_server_concurrency", None),
+        refill_minimum=config.rollout_batch_size if hybrid_sync else None,
+        sync_limit=max(1, config.max_staleness)
+        if hybrid_sync and not getattr(config, "offload_rollout", False)
+        else None,
         maintenance_id=maintenance,
         sft_directory=sft,
         sft_inbox=artifact_inbox(config),

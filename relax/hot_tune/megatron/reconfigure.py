@@ -4,6 +4,8 @@
 
 from argparse import Namespace
 
+from relax.utils.data.packing import validate_token_budgets
+
 from ..rollout import shares_rollout_gpus
 from .parallel.topology import parallel_layout, resolve_parallel_layout
 from .state import TOPOLOGY_TARGET
@@ -134,6 +136,7 @@ def resolve(args: Namespace, role: str, target: str, candidate: dict, previous: 
         overrides = {k: v for k, v in overrides.items() if k not in LAYOUT_FIELDS}
         if layout != parallel_layout(args):
             overrides.update({k: getattr(resolved, k) for k in LAYOUT_FIELDS})
+    validate_token_budgets(Namespace(**(vars(args) | overrides)))
     return {k: v for k, v in overrides.items() if v != getattr(args, k, None)}
 
 

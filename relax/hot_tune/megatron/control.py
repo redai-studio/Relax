@@ -34,9 +34,15 @@ class MegatronControl(UpdateControl):
         candidate = operation.get("candidate")
         if not isinstance(candidate, dict) or not candidate or candidate.keys() - set(site["options"]):
             require_benchmark(self.mode)
+        if "packing_strategy" in candidate and candidate["packing_strategy"] not in ("balanced", "binpack"):
+            require_benchmark(self.mode)
         if "max_tokens_per_gpu" in candidate:
             budget = candidate["max_tokens_per_gpu"]
-            if type(budget) is not int or not 0 < budget <= site["max_tokens_per_gpu"]:
+            if (
+                type(budget) is not int
+                or not site["min_tokens_per_gpu"] <= budget <= site["max_tokens_per_gpu"]
+                or budget % site["token_alignment"]
+            ):
                 require_benchmark(self.mode)
 
     @property

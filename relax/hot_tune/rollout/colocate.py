@@ -11,7 +11,9 @@ import time
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 
+from relax.engine.rollout.dispatch import RolloutDispatchGate
 from relax.hot_tune.rollout import update_directory, uses_colocate_pool
+from relax.utils.async_utils import run
 from relax.utils.http_utils import router_routing_policies
 from relax.utils.logging_utils import get_logger
 
@@ -142,13 +144,12 @@ class ColocatePool:
     """The two managers, training ranks, data source and shared placement group
     stay alive."""
 
-    dispatch = None
-
     def __init__(self, manager):
         self.manager = manager
         (server,) = manager.servers.values()
         (self.group,) = server.engine_groups
         self.current = Layout.from_args(manager.args)
+        self.dispatch = RolloutDispatchGate(manager.args.sglang_server_concurrency * self.current.rollout_replicas)
         self.timings = {}
         self.reconnect = False
         self.handoff = None
@@ -255,7 +256,15 @@ class ColocatePool:
         logger.info("Pool transition rollout %s parked: %s", rollout_id, self.timings)
         return result
 
+    def discard_standby(self) -> None:
+        if self._standby_group is not None:
+            engines = self._standby_group.all_engines
+            retire_slots(engines, range(len(engines)))
+            self._standby_group = None
+
     def switch(self, target, genrm):
+        if self.handoff and self.handoff.target != target:
+            self.discard_standby()
         # Use live sizes also during recovery from a partially completed handoff.
         started = time.monotonic()
         logger.info("Colocate pool switching to %s after rollout %s", target, self.manager.rollout_id)
@@ -330,6 +339,8 @@ class ColocatePool:
             self.manager._next_engine_rank = count
         if router_routing_policies(args)[0] != target.router_policy or self.reconnect or self._router_dirty:
             self._replace_router(target.router_policy)
+        # Shrink before the transition batch. Parked replicas only count once routed.
+        run(self.dispatch.resize(args.sglang_server_concurrency * len(engines)))
 
     def _replace_router(self, policy):
         import ray
@@ -404,13 +415,20 @@ def prewarm_judges(manager: Any, pg_id: Any, bundles: list, target: Layout) -> N
     shadow._engine_addr_and_ports = {}
     shadow.all_engines = [None] * count
     slots = list(range(count))
-    shadow._init_engines(slots)
     try:
+        shadow._init_engines(slots, cleanup_on_failure=False)
         ray.get([engine.release_memory_occupation.remote() for engine in shadow.all_engines], timeout=300)
     except Exception:
         retire_slots(shadow.all_engines, slots)
         raise
     manager._standby = (target, shadow)
+
+
+def discard_standby_judges(manager: Any) -> None:
+    if getattr(manager, "_standby", None) is not None:
+        _, shadow = manager._standby
+        retire_slots(shadow.all_engines, range(len(shadow.all_engines)))
+        manager._standby = None
 
 
 def resize_offloaded_pool(manager: Any, pg_id: Any, bundles: list, target: Layout) -> bool:
@@ -430,6 +448,8 @@ def resize_offloaded_pool(manager: Any, pg_id: Any, bundles: list, target: Layou
         or (target.genrm_defer and rollout != genrm)
     ):
         raise RuntimeError("Expected an idle, offloaded GenRM on the same GPU pool")
+    if getattr(manager, "_standby", None) is not None and manager._standby[0] != target:
+        discard_standby_judges(manager)
     count = target.genrm_replicas
     size = len(manager.all_engines)
     config = manager.args.genrm_engine_config
@@ -455,8 +475,8 @@ def resize_offloaded_pool(manager: Any, pg_id: Any, bundles: list, target: Layou
         manager._engine_addr_and_ports.update(shadow._engine_addr_and_ports)
         manager._standby = None
     missing = [i for i, e in enumerate(manager.all_engines) if e is None]
-    manager.num_new_engines = manager._init_engines(missing)
     try:
+        manager.num_new_engines = manager._init_engines(missing, cleanup_on_failure=False)
         ray.get([manager.all_engines[i].release_memory_occupation.remote() for i in missing], timeout=300)
     except Exception:
         retire_slots(manager.all_engines, missing)

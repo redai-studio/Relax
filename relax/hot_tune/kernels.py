@@ -107,7 +107,7 @@ def catalog(directory: Path) -> dict:
     return result
 
 
-def _probe(function: Any, args: tuple, kwargs: dict, *, triton: bool) -> tuple:
+def _probe(function: Any, args: tuple, kwargs: dict, *, triton: bool, cotangents: list[torch.Tensor]) -> tuple:
     """Isolate out-parameters as well as return values.
 
     Never run two launches on live KV storage.
@@ -140,7 +140,9 @@ def _probe(function: Any, args: tuple, kwargs: dict, *, triton: bool) -> tuple:
         diff = [x for x in tree_flatten(outputs)[0] if isinstance(x, torch.Tensor) and x.requires_grad]
         grads = ()
         if active and diff:
-            grads = torch.autograd.grad(diff, active, [torch.ones_like(x) for x in diff], allow_unused=True)
+            if not cotangents:
+                cotangents.extend(torch.rand_like(x).add_(0.5) for x in diff)
+            grads = torch.autograd.grad(diff, active, cotangents, allow_unused=True)
         return outputs, values, grads
 
 
@@ -250,29 +252,36 @@ class KernelPatch(RuntimeArtifact):
                 args, kwargs = self.example
                 implementation.warmup(*args, grid=(1,), **kwargs)
             implementation = implementation.run
-        checked = False
+        checked = backward_checked = False
         error = None
         calls = reported = captures = 0
         promoted = self.is_policy is None
         written = []
 
         def invoke(*args: Any, **kwargs: Any) -> Any:
-            nonlocal checked, error, calls, captures
+            nonlocal checked, backward_checked, error, calls, captures
             if error or kwargs.get("warmup") or (self.is_policy and not self.is_policy()):
                 return self.original(*args, **kwargs)
             capturing = graph and torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
             if capturing:
                 captures += 1
-            elif not checked:
+            elif not checked or (
+                not triton
+                and not backward_checked
+                and torch.is_grad_enabled()
+                and any(isinstance(x, torch.Tensor) and x.requires_grad for x in tree_flatten((args, kwargs))[0])
+            ):
                 try:
-                    native = _probe(self.original, args, kwargs, triton=triton)
-                    proposed = _probe(implementation, args, kwargs, triton=triton)
+                    cotangents = []
+                    native = _probe(self.original, args, kwargs, triton=triton, cotangents=cotangents)
+                    proposed = _probe(implementation, args, kwargs, triton=triton, cotangents=cotangents)
                     torch.testing.assert_close(proposed, native, equal_nan=True)
                     tensors = [x for x in tree_flatten((args, kwargs))[0] if isinstance(x, torch.Tensor)]
                     for index, (before, after) in enumerate(zip(tensors, native[1], strict=True)):
-                        if not torch.equal(before, after):
+                        if index not in written and not torch.equal(before, after):
                             written.append(index)
                     checked = True
+                    backward_checked = bool(native[2])
                 except Exception as exc:
                     error = f"{type(exc).__name__}: {exc}"[:512]
                     return self.original(*args, **kwargs)
@@ -293,6 +302,7 @@ class KernelPatch(RuntimeArtifact):
                 changed_tensor_indices=written,
                 executed=ok,
                 checked=int(checked),
+                backward_checked=backward_checked,
                 calls=observed,
                 captured_modules=int(captures > 0),
                 error=error,

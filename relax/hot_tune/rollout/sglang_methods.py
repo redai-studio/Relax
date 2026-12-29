@@ -394,8 +394,9 @@ def install_method_updates(directory: Path) -> None:
             return SetInternalStateReqOutput(updated=False)
         if all(_gather(self.tp_cpu_group, self._relax_methods.identifier == identifier)):
             return SetInternalStateReqOutput(updated=_group_snapshot(self)["digest"] == identifier)
-        ready = self.is_fully_idle() and self.flush_cache(empty_cache=False)
-        if not all(_gather(self.tp_cpu_group, ready)):
+        if not all(_gather(self.tp_cpu_group, self.is_fully_idle())):
+            return SetInternalStateReqOutput(updated=False)
+        if not all(_gather(self.tp_cpu_group, self.flush_cache(empty_cache=False))):
             return SetInternalStateReqOutput(updated=False)
         return SetInternalStateReqOutput(updated=_switch_group(self, identifier))
 

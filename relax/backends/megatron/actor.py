@@ -3358,6 +3358,7 @@ class MegatronTrainRayActor(TrainRayActor):
         rollout_only=False,
         actor_fwd_only=False,
         expected_rollout_actor_ids: list[str] | None = None,
+        maintenance: bool = False,
         *,
         trace_headers: dict[str, str] | None = None,
     ) -> None:
@@ -3442,7 +3443,7 @@ class MegatronTrainRayActor(TrainRayActor):
             with delta_exporter.publication(get_gloo_group()) if delta_exporter is not None else nullcontext():
                 if not rollout_only:
                     if session is not None:
-                        session.begin_transfer()
+                        session.begin_transfer(maintenance=maintenance)
                     run(self.checkpoint_engine_client.init_process_groups_for_actor_fwd_ref(rollout_id))
                 sync_options = {}
                 if expected_rollout_actor_ids is not None:

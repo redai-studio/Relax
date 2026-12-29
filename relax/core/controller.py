@@ -1464,7 +1464,9 @@ class Controller:
                 remaining = max(0, deadline - time.monotonic())
                 run(
                     asyncio.wait_for(
-                        actor.handle.update_weights_fully_async.remote(actor_fwd_only=True, sync_step=sync_step),
+                        actor.handle.update_weights_fully_async.remote(
+                            actor_fwd_only=True, sync_step=sync_step, maintenance=True
+                        ),
                         remaining,
                     )
                 )
@@ -1579,6 +1581,8 @@ class Controller:
                 sync_options["expected_rollout_actor_ids"] = [engine._actor_id.hex() for engine in engines]
             if str(role) in ("rollout", "actor_fwd"):
                 await actor.handle.reset_inference_transport.remote(str(role))
+            if planned and send_to_fwd:
+                sync_options["maintenance"] = True
             sends = [actor.handle.update_weights_fully_async.remote(**sync_options, sync_step=step)]
             if send_to_fwd:
                 sends.append(self.serve_dict["actor_fwd"].handle.recv_weight_fully_async.remote(sync_step=step))
@@ -1959,10 +1963,16 @@ class Controller:
                 logger.warning("Failed to delete autoscaler deployment '%s': %s", name, e)
         self._autoscaler_apps = []
 
-    def _shutdown_services(self) -> None:
+    def _delete_hot_tune(self) -> None:
         if getattr(self, "_hot_tune_deployed", False):
-            serve.delete("hot_tune")
-            self._hot_tune_deployed = False
+            try:
+                serve.delete("hot_tune")
+                self._hot_tune_deployed = False
+            except Exception:
+                logger.exception("Failed to delete hot_tune deployment")
+
+    def _shutdown_services(self) -> None:
+        self._delete_hot_tune()
         if hasattr(self, "_health_manager"):
             self.stop_health_check()
 
@@ -2324,9 +2334,7 @@ class Controller:
             self.config.sglang_router_port = None
             logger.info(f"[Global Restart] Terminated {driver_stopped_routers} driver-owned Router(s), endpoint reset")
 
-        if getattr(self, "_hot_tune_deployed", False):
-            serve.delete("hot_tune")
-            self._hot_tune_deployed = False
+        self._delete_hot_tune()
 
         # --- 1.6 Tear down DCS coordinator ---
         try:

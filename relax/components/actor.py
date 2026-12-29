@@ -251,10 +251,13 @@ class Actor(Base):
         recovery_token: dict | None = None,
         expected_rollout_actor_ids: list[str] | None = None,
         sync_step: int = 0,
+        maintenance: bool = False,
     ) -> None:
         from relax.utils.fault_events.receipts import emit_receipt
 
         sync_options = dict(rollout_only=rollout_only, actor_fwd_only=actor_fwd_only)
+        if maintenance:
+            sync_options["maintenance"] = True
         if expected_rollout_actor_ids is not None:
             sync_options["expected_rollout_actor_ids"] = expected_rollout_actor_ids
         try:

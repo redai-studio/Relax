@@ -84,7 +84,7 @@ def replay_settings(directory: Path) -> dict:
             settings.setdefault("rollout_num_gpus_per_engine", candidate["tp"])
         elif target == ENGINE_TARGET:
             for key, value in candidate.items():
-                settings.setdefault(f"sglang_{key}", value)
+                settings.setdefault("_rollout_engine_overrides", {}).setdefault(key, value)
         elif target == CONCURRENCY_TARGET:
             settings.setdefault("sglang_server_concurrency", candidate["request_concurrency"])
         elif target == REFILL_TARGET:
@@ -121,6 +121,8 @@ def prepare_rollout_updates(args: Namespace, pg: tuple) -> Path | None:
             from relax.hot_tune.rollout.colocate import validate_pool
 
             validate_pool(args, pg)
+            # Size the HTTP transport for the whole pool. Dispatch limits each batch to its live replicas.
+            args._rollout_http_num_gpus = len(pg[2])
         else:
             args._rollout_engine_blocker = validate_parallelism(args, pg)
             args._rollout_update_pool = True

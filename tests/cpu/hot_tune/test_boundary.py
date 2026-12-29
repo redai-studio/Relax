@@ -91,6 +91,26 @@ def test_normal_plan_does_not_hold_boundary(worker):
     assert not session.history and adapter.value is None
 
 
+def test_resident_recording_rejects_mutations_until_prefix_complete(worker):
+    from types import SimpleNamespace
+
+    session, client, adapter = worker
+    adapter.window_steps = 0
+    session.resident_reset = SimpleNamespace(limit=2, unavailable=None)
+    plan = client.plan(dict(target="op", candidate="one", expected_revision=0), None)
+    session.before_step(0)
+    body = dict(plan_id=plan["id"], expected_revision=0)
+    rejected = client.apply(body, None)
+    session.before_step(1)
+    assert client.status(rejected["id"])["phase"] == "refused"
+    assert adapter.value is None and session.revision == 0
+    accepted = client.apply(body, None)
+    session.before_step(2)
+    session.after_step(step=2)
+    assert client.status(accepted["id"])["phase"] == "verified"
+    assert adapter.value == "one"
+
+
 def _stage_update(rank, directory):
     from datetime import timedelta
 

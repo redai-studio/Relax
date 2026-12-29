@@ -45,8 +45,7 @@ class HotTuneControl:
             self.updates["rollout"] = UpdateControl(
                 rollout,
                 mode=mode,
-                concurrency_limit=settings.concurrency_limit,
-                running_capacity=settings.running_capacity,
+                rollout=settings,
                 inbox=rollout / "artifacts" if "rollout" in settings.operator_roles else None,
             )
         if settings.sft_directory:

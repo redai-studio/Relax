@@ -257,6 +257,9 @@ class MegatronUpdateSession:
             self.plans[self.seen] = (target, candidate, plan)
             self.write_receipt(receipt, "planned", candidate=candidate)
             return
+        if self.resident_reset_enabled and step < self.resident_reset.limit:
+            self.write_receipt(receipt, "refused", error="Wait for the initial SFT recording to finish")
+            return
         runtime_artifact = plan.artifact_sha256 is not None
         trial = request.get("trial")
         needs_trial = plan.requires_trial

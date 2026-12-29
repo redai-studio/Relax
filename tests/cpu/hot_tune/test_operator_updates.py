@@ -69,6 +69,39 @@ def job(tmp_path):
         dist.destroy_process_group()
 
 
+def test_kernel_checks_nonuniform_gradients_after_inference(tmp_path):
+    from relax.hot_tune.kernels import KernelPatch
+    from relax.hot_tune.megatron.targets import RegionVariant, TrainingRegion
+
+    @torch.library.custom_op("relax_test::native_clone", mutates_args=())
+    def native(x: torch.Tensor) -> torch.Tensor:
+        return x.clone()
+
+    @torch.library.custom_op("relax_test::wrong_clone", mutates_args=())
+    def wrong(x: torch.Tensor) -> torch.Tensor:
+        return x.clone()
+
+    native.register_autograd(lambda ctx, grad: grad)
+    wrong.register_autograd(lambda ctx, grad: grad.flip(0))
+    x = torch.ones(3, requires_grad=True)
+    region = TrainingRegion(native, {"flip": RegionVariant("flip", 1, lambda: wrong)}, lambda: [(x,)])
+    with pytest.raises(AssertionError):
+        region.prepare("flip")
+
+    owner = SimpleNamespace(op=native)
+    site = KernelPatch(tmp_path, tmp_path, "kernel.custom_op.clone", "custom_op", owner, "op")
+    site.is_policy = lambda: True
+    with patch.object(site, "load_artifact", return_value=("digest", SimpleNamespace(kernel=wrong))):
+        binding = site.prepare({})
+    binding.commit()
+    with torch.no_grad():
+        torch.testing.assert_close(owner.op(x), x)
+    assert binding.witness()["executed"]
+    grad = torch.tensor([1.0, 2.0, 4.0])
+    torch.testing.assert_close(torch.autograd.grad(owner.op(x), x, grad)[0], grad)
+    assert binding.witness()["error"]
+
+
 def test_operator_updates_grpo_profiles_only_actor_at_training_boundary(job, monkeypatch):
     root = job / "operators" / "actor"
     (root / "artifacts").mkdir(parents=True)
@@ -208,6 +241,9 @@ async def test_runtime_sft_packing_repeats_across_job_and_legacy_endpoints(job):
         offload_train=False,
         use_dynamic_batch_size=True,
         max_tokens_per_gpu=16,
+        tensor_model_parallel_size=2,
+        data_pad_size_multiplier=2,
+        rollout_max_context_len=8,
         sft_wholepack=False,
         sft_packing_strategy="balanced",
     )
@@ -223,6 +259,14 @@ async def test_runtime_sft_packing_repeats_across_job_and_legacy_endpoints(job):
         with pytest.raises(HTTPException) as error:
             await api.plan("actor", dict(body, target="megatron.fusions"), auth, None)
         assert error.value.status_code == 409
+        for budget in (4, 9):
+            body = dict(target="sft.packing", candidate={"max_tokens_per_gpu": budget}, expected_revision=0)
+            with pytest.raises(HTTPException) as error:
+                await api.plan("actor", body, auth, None)
+            assert error.value.status_code == 409
+            assert bridge.post("/sft/updates/plan", json=body).status_code == 409
+            with pytest.raises(ValueError):
+                session.packing.plan(body["candidate"])
         for revision, budget in enumerate((8, 12)):
             candidate = {"max_tokens_per_gpu": budget, "packing_strategy": "binpack"}
             body = dict(target="sft.packing", candidate=candidate, expected_revision=revision)
@@ -362,6 +406,41 @@ def invoke(original, layer, args, kwargs):
     assert lifecycle.revision(role) == restarted._grpo_update_session.revision == 4
 
 
+def test_runtime_packing_obeys_paired_forward_budget_and_alignment(job):
+    root = job / "operators" / "actor"
+    (root / "artifacts").mkdir(parents=True)
+    Policy(
+        "actor",
+        torch.nn.Identity(),
+        root,
+        group=dist.group.WORLD,
+        mode="runtime",
+        use_dynamic_batch_size=True,
+        sft_wholepack=False,
+        sft_packing_strategy="balanced",
+        max_tokens_per_gpu=8192,
+        log_probs_max_tokens_per_gpu=8192,
+        ref_load=None,
+        tensor_model_parallel_size=1,
+        context_parallel_size=2,
+        data_pad_size_multiplier=128,
+        rollout_max_context_len=4096,
+        ref_actor_config={"log_probs_max_tokens_per_gpu": 4096, "tensor_model_parallel_size": 2},
+    )
+    control = MegatronControl(root, mode="runtime")
+
+    def submit(budget):
+        return control.plan(
+            dict(target="megatron.packing", candidate={"max_tokens_per_gpu": budget}, expected_revision=0), None
+        )
+
+    for budget in (1024, 2176, 8192):
+        with pytest.raises(HTTPException) as error:
+            submit(budget)
+        assert error.value.status_code == 409
+    assert control.status(submit(4096)["id"])["phase"] == "queued"
+
+
 def _paired_policy(rank, root):
     from relax.hot_tune import grpo
 
@@ -378,8 +457,8 @@ def _paired_policy(rank, root):
         session = policy._grpo_update_session
         control = UpdateControl(root, mode="benchmark", inbox=root / "artifacts")
 
-        def transfer(step):
-            session.begin_transfer()
+        def transfer(step, *, maintenance=False):
+            session.begin_transfer(maintenance=maintenance)
             dist.barrier(group=dist.group.WORLD)
             session.finish_transfer(step)
 
@@ -391,8 +470,12 @@ def _paired_policy(rank, root):
             transfer(0)
             if rank == 0:
                 applied = control.apply({"plan_id": plan["id"], "expected_revision": session.revision}, None)
+            transfer(0, maintenance=True)
+            if rank == 0:
+                assert control.status(applied["id"])["phase"] == "queued"
             # Distinct weight syncs can share a step. The second must see apply, not the previous plan.
             transfer(0)
+            transfer(0, maintenance=True)
             x = torch.tensor([1.0], requires_grad=rank == 0)
             with torch.set_grad_enabled(rank == 0):
                 assert policy.step(2, x) is x

@@ -15,7 +15,7 @@ from typing import Any
 
 from fastapi import Header, HTTPException
 
-from .mode import RUNTIME_REFUSAL, HotTuneMode
+from .mode import RUNTIME_REFUSAL, HotTuneConfig, HotTuneMode
 from .rollout.targets import CONCURRENCY_TARGET, ENGINE_TARGET, REFILL_TARGET, SYNC_TARGET, positive_int
 from .state import JobUpdateState, publish_json, read_json, request_file
 
@@ -46,14 +46,16 @@ class UpdateControl:
         token: str | None = None,
         *,
         mode: HotTuneMode,
+        rollout: HotTuneConfig | None = None,
         concurrency_limit: int | None = None,
         running_capacity: int = 0,
         inbox: Path | None = None,
         trial_validator: Callable[[Any], None] | None = None,
     ) -> None:
         self.mode = HotTuneMode(mode)
-        self.concurrency_limit = concurrency_limit
-        self.running_capacity = running_capacity
+        self.rollout = rollout
+        self.concurrency_limit = rollout.concurrency_limit if rollout else concurrency_limit
+        self.running_capacity = rollout.running_capacity if rollout else running_capacity
         self.directory = directory
         self.job_state = JobUpdateState(directory)
         self.token = token
@@ -86,7 +88,11 @@ class UpdateControl:
         return state
 
     def _runtime_targets(self) -> dict[str, dict]:
-        targets = {REFILL_TARGET: {"over_sampling_batch_size": None}, SYNC_TARGET: {"update_weights_interval": None}}
+        targets = {}
+        if self.rollout and self.rollout.refill_minimum is not None:
+            targets[REFILL_TARGET] = {"over_sampling_batch_size": None}
+        if self.rollout and self.rollout.sync_limit is not None:
+            targets[SYNC_TARGET] = {"update_weights_interval": self.rollout.sync_limit}
         if positive_int(self.concurrency_limit):
             targets[CONCURRENCY_TARGET] = {"request_concurrency": self.concurrency_limit}
         if positive_int(self.running_capacity):
@@ -103,6 +109,11 @@ class UpdateControl:
         for field, limit in limits.items():
             if not positive_int(candidate[field]) or (limit is not None and candidate[field] > limit):
                 require_benchmark(self.mode)
+        if (
+            operation["target"] == REFILL_TARGET
+            and candidate["over_sampling_batch_size"] < self.rollout.refill_minimum
+        ):
+            require_benchmark(self.mode)
 
     def enqueue(self, action: str, fields: dict[str, Any], key: str | None) -> dict[str, Any]:
         if action == "plan":
@@ -162,7 +173,9 @@ class UpdateControl:
             if previous is None:
                 request["submitted_ns"] = time.time_ns()
                 publish_json(request_file(self.directory, identifier, "request"), request)
-            publish_json(self.directory / "pending.json", request)
+            # RPC plans are read directly by ID. Only polled requests own the inbox.
+            if action != "plan" or self.rollout is None:
+                publish_json(self.directory / "pending.json", request)
         return {"id": identifier}
 
     def plan(self, body: dict[str, Any], idempotency_key: str | None = Header(None)) -> dict[str, Any]:

@@ -225,7 +225,6 @@ class RolloutParallelism:
         self.sync_started_at: float | None = None
         self.staged: list[EngineGroup] = []
         self.port_cursors: dict[str, int] = {}
-        self.pending_routes: set[str] = set()
 
         self.drain_timeout = 300.0
         settings = manager.args._hot_tune
@@ -504,7 +503,7 @@ class RolloutParallelism:
         ready = []
         for group, slot, engine in workers:
             record = group.engine_init_records.get(slot)
-            if record is not None and (record.router_url in routes or engine._actor_id.hex() in self.pending_routes):
+            if record is not None and record.router_url in routes:
                 ready.append(engine)
         removed = await asyncio.to_thread(
             wait_all, [engine.unregister_from_router.remote(wait_for_removal=True, timeout=15) for engine in ready], 35
@@ -522,7 +521,6 @@ class RolloutParallelism:
         )
         for _, _, engine in workers:
             ray.kill(engine)
-            self.pending_routes.discard(engine._actor_id.hex())
         self.server.engine_groups = [group for group in self.server.engine_groups if group not in groups]
         self.staged = []
 
@@ -693,7 +691,6 @@ class RolloutParallelism:
                     if group in self.staged
                 ]
                 with self._timed("router_publish"):
-                    self.pending_routes.update(engine._actor_id.hex() for engine, _ in pending)
                     registered = await asyncio.to_thread(
                         wait_all, [engine.register_to_router.remote() for engine, _ in pending], 35
                     )

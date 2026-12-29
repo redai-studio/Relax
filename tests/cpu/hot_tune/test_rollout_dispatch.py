@@ -57,6 +57,7 @@ def start(tmp_path, mode="benchmark", rollout=None, **options):
     return manager.rollout_updates, UpdateControl(
         directory,
         mode=mode,
+        rollout=args._hot_tune,
         concurrency_limit=args.sglang_server_concurrency,
         running_capacity=args._hot_tune.running_capacity,
     )
@@ -138,6 +139,46 @@ async def test_request_limit_reaches_native_http_and_rolls_back(tmp_path, monkey
         assert await generate(2) == 3
         assert control.status(rollback)["phase"] == "rolled_back"
         assert session.snapshot()["active_revision"] == 2
+
+
+@pytest.mark.asyncio
+async def test_unanswered_rollout_plan_does_not_block_updates_or_maintenance(tmp_path, monkeypatch):
+    from ray import serve
+
+    from relax.hot_tune.api import HotTuneControl
+    from relax.hot_tune.control import load_or_create_token
+    from relax.hot_tune.lifecycle import RoleLifecycle
+    from relax.hot_tune.rollout.service import rollout_control
+
+    session, _ = start(tmp_path, "runtime")
+    api = HotTuneControl.func_or_class.__mro__[1](session.args._hot_tune, [], None)
+    auth = f"Bearer {load_or_create_token(tmp_path, 'runtime')}"
+    session.parallelism.manager._training_weight_updating = True
+    handle = Mock()
+    handle.get_rollout_manager.remote = AsyncMock(side_effect=TimeoutError)
+    monkeypatch.setattr(serve, "get_app_handle", lambda _: handle)
+    body = dict(target=CONCURRENCY_TARGET, candidate={"request_concurrency": 1}, expected_revision=0)
+    with pytest.raises(TimeoutError):
+        await api.plan("rollout", body, auth, "timeout")
+    control = rollout_control(session.args)
+    for target, candidate in [
+        (REFILL_TARGET, {"over_sampling_batch_size": 3}),
+        (SYNC_TARGET, {"update_weights_interval": 3}),
+    ]:
+        invalid = dict(body, target=target, candidate=candidate)
+        with pytest.raises(HTTPException) as error:
+            await api.plan("rollout", invalid, auth, "invalid")
+        assert error.value.status_code == 409
+        with pytest.raises(HTTPException) as error:
+            control.plan(invalid, "invalid")
+        assert error.value.status_code == 409
+    interrupted = control.plan(body, "legacy")["id"]
+    RoleLifecycle(session.directory).reserve("rollout", "stop", 0, plan=True)
+    assert control.plan(body, "legacy")["id"] == interrupted
+    proposal = plan(session, control, CONCURRENCY_TARGET, request_concurrency=1)
+    update = control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)
+    await session.prepare()
+    assert control.status(update["id"])["phase"] == "applied"
 
 
 @pytest.mark.asyncio
@@ -327,7 +368,13 @@ async def test_runtime_scheduler_changes_only_reserved_limit_without_replacing_e
     await session.prepare()
     assert control.status(failed["id"])["phase"] == "recovered"
     assert limits[-2:] == [6, 4]
-    assert server.engines == [engine] and pool.status == "idle" and pool.dispatch_closed_at is None
+    assert server.engines == [engine] and session.snapshot()["layout"] == [{"gpu_offset": 0, "tp": 2, "replicas": 1}]
+
+    async def dispatch():
+        assert await pool.dispatch.acquire(None)
+        pool.dispatch.release()
+
+    await asyncio.wait_for(asyncio.wrap_future(asyncio.run_coroutine_threadsafe(dispatch(), pool.generation_loop)), 2)
 
 
 def test_replaying_rebuilt_engine_can_exceed_original_reservation(tmp_path):
@@ -343,6 +390,25 @@ def test_replaying_rebuilt_engine_can_exceed_original_reservation(tmp_path):
     prepare_rollout_updates(args, None)
     server_args = {"max_running_requests": args.sglang_max_running_requests}
     assert scheduler_options(args, server_args)["running_limit"] == server_args["max_running_requests"] == 24
+
+
+def test_replayed_engine_override_can_return_to_unset_default(tmp_path):
+    from relax.hot_tune.rollout import replay_settings
+    from relax.hot_tune.rollout.parallelism import RolloutParallelism
+
+    session, _ = start(tmp_path, sglang_prefill_max_requests=None)
+    settings = {"prefill_max_requests": 8}
+    session.state.commit(0, dict(id="a" * 32, target=ENGINE_TARGET, candidate=settings))
+    manager = session.parallelism.manager
+    vars(manager.args).update(replay_settings(session.directory))
+    manager.args._rollout_engine_blocker = None
+    manager.server.engine_groups[0].sglang_overrides.update(manager.args._rollout_engine_overrides)
+    pool = RolloutParallelism(manager, [])
+    assert pool.engine_settings(settings) == settings
+    previous = {"prefill_max_requests": None}
+    pool.schedule(pool.source, revision=2, engine_settings=previous)
+    pool.overrides = pool.next_overrides
+    assert pool.engine_settings(settings) == previous
 
 
 def test_eagle_does_not_offer_engine_replacement(tmp_path):
@@ -387,14 +453,32 @@ async def test_hybrid_refill_and_weight_sync_boundaries(tmp_path, mode):
     await session.prepare()
     assert await batch_size(3) == 4
 
-    assert plan(session, control, SYNC_TARGET, update_weights_interval=3)["phase"] == "refused"
+    if mode == "runtime":
+        with pytest.raises(HTTPException) as error:
+            plan(session, control, SYNC_TARGET, update_weights_interval=3)
+        assert error.value.status_code == 409
+    else:
+        assert plan(session, control, SYNC_TARGET, update_weights_interval=3)["phase"] == "refused"
     proposal = plan(session, control, SYNC_TARGET, update_weights_interval=2)
     update = control.apply(dict(plan_id=proposal["id"], expected_revision=2), None)
     assert session.weight_sync_due(4)
     assert session.sync_interval == 1
     session.report_weight_sync(4)
     assert not session.weight_sync_due(5)
+    # W5 can fill train_7 (including any debt from train_6), but cannot start train_8.
+    assert await asyncio.wait_for(batch_size(7), timeout=2) == 4
+    entered = asyncio.Event()
+
+    async def prefetch():
+        entered.set()
+        return await batch_size(8)
+
+    waiting = asyncio.create_task(prefetch())
+    await entered.wait()
+    assert not waiting.done()
     assert session.weight_sync_due(6)
+    session.report_weight_sync(6)
+    assert await asyncio.wait_for(waiting, timeout=2) == 4
     session.report_weight_sync(8)
     assert session.weight_sync_due(9)
     control.rollback(update["id"], dict(expected_revision=3), None)

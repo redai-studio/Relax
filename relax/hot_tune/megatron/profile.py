@@ -9,6 +9,10 @@ from typing import Any
 
 from relax.hot_tune.megatron.nsys import NsysCapture, valid_options
 from relax.hot_tune.state import publish_json, request_file
+from relax.utils.logging_utils import get_logger
+
+
+logger = get_logger(__name__)
 
 
 class ProfileConflict(ValueError):
@@ -126,16 +130,25 @@ class TrainingProfile:
             self.finish("failed", error="Cannot profile during an operator performance trial")
         attempted = self.active is not None and step >= self.active["start_step"]
         running = self.start(step)
-        succeeded = False
         try:
             if isinstance(self.handle, NsysCapture):
                 # Exclude rank agreement operations from matching ATen calls.
                 self.handle.armed = True
             yield attempted
-            succeeded = True
-        finally:
+        except BaseException:
+            # Other ranks may be blocked in training collectives. Never rendezvous here.
             if running:
-                self.end(step, succeeded)
+                try:
+                    self._stop_local(step, export=False)
+                except Exception:
+                    logger.exception("Failed to stop the local profiler")
+                try:
+                    self.finish("failed", error="Training failed")
+                except Exception:
+                    logger.exception("Failed to record profile failure")
+            raise
+        if running:
+            self.end(step)
 
     def start(self, step: int) -> bool:
         active = self.active
@@ -203,11 +216,11 @@ class TrainingProfile:
             handle.export_chrome_trace(str(path))
         return str(path)
 
-    def end(self, step: int, succeeded: bool) -> None:
+    def end(self, step: int) -> None:
         started = time.monotonic()
-        _, reports = self.session.collect_reports(lambda: self._stop_local(step, export=succeeded))
+        _, reports = self.session.collect_reports(lambda: self._stop_local(step, export=True))
         self.active["steps"].append({"step": step, "ranks": reports, "finish_seconds": time.monotonic() - started})
-        if not succeeded or self.session.has_failures(reports):
+        if self.session.has_failures(reports):
             self.finish("failed", error="Training or profile export failed")
         elif len(self.active["steps"]) == self.active["num_steps"]:
             self.finish("completed")

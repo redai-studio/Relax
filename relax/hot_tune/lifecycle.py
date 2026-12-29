@@ -114,8 +114,12 @@ class RoleLifecycle:
                 if owner == "actor" and not prepare_profile_restart(session.directory, plan=plan):
                     raise RuntimeError("A profile is in flight")
             if action == "stop" and not plan:
-                for session in sessions.values():
-                    publish_json(session.path, dict(session.read(), maintenance=role))
+                with ExitStack() as undo:
+                    for session in sessions.values():
+                        state = session.read()
+                        publish_json(session.path, dict(state, maintenance=role))
+                        undo.callback(publish_json, session.path, state)
+                    undo.pop_all()
 
     def begin(self, role: str, action: str, identifier: str | None, expected: int | None) -> None:
         self.reserve(role, action, expected)
@@ -133,15 +137,21 @@ class RoleLifecycle:
         if self.pending is None:
             return
         revision = self.revision(role) + int(error is None)
-        self.revisions[role] = revision
-        for owner, session in self._sessions(role).items():
-            with session.locked():
-                state = session.read()
+        sessions = self._sessions(role)
+        with ExitStack() as locks, ExitStack() as undo:
+            for session in sessions.values():
+                locks.enter_context(session.locked())
+            for owner, session in sessions.items():
+                previous = session.read()
+                state = previous.copy()
                 if role == owner:
                     state["active_revision"] = revision
                 if phase == "running":
                     state.pop("maintenance", None)
                 publish_json(session.path, state)
+                undo.callback(publish_json, session.path, previous)
+            undo.pop_all()
+        self.revisions[role] = revision
         receipt = self.receipts[self.pending]
         result = phase
         if phase == "running" and error is None and "rebuild" in receipt:

@@ -337,6 +337,53 @@ def _maintenance_config(mode: str):
     )
 
 
+def test_role_reconfigure_validates_combined_layout_and_budget():
+    from relax.hot_tune.reconfigure import plan_rebuild
+
+    config = _maintenance_config("hybrid")
+    config.context_parallel_size = config.data_parallel_size = 2
+    config.rollout_max_context_len = 8192
+    config.data_pad_size_multiplier = 128
+    candidate = {"context_parallel_size": 1}
+    with pytest.raises(ValueError, match="rollout_max_context_len"):
+        plan_rebuild(config, "actor", "role.reconfigure", candidate, {})
+    with pytest.raises(ValueError, match="divisible"):
+        plan_rebuild(config, "actor", "role.reconfigure", {"max_tokens_per_gpu": 4097}, {})
+    candidate["max_tokens_per_gpu"] = 8192
+    assert plan_rebuild(config, "actor", "role.reconfigure", candidate, {})
+
+
+def test_maintenance_releases_both_inboxes_after_partial_write(tmp_path, monkeypatch):
+    from relax.hot_tune import lifecycle
+    from relax.hot_tune.state import JobUpdateState, publish_json
+
+    rollout = JobUpdateState(tmp_path / "rollout")
+    training = JobUpdateState(tmp_path / "actor")
+    rollout.initialize()
+    training.initialize()
+    job = lifecycle.RoleLifecycle(rollout.directory)
+    job.training = training.directory
+
+    def interrupt(path, state):
+        if path == training.path:
+            raise OSError("write failed")
+        publish_json(path, state)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(lifecycle, "publish_json", interrupt)
+        with pytest.raises(OSError, match="write failed"):
+            job.begin("actor", "stop", None, 0)
+    assert job.pending is None
+    job.begin("actor", "stop", None, 0)
+    with monkeypatch.context() as fault:
+        fault.setattr(lifecycle, "publish_json", interrupt)
+        with pytest.raises(OSError, match="write failed"):
+            job.finish("actor", "running")
+    assert rollout.read()["maintenance"] == training.read()["maintenance"] == "actor"
+    job.finish("actor", "running")
+    assert not rollout.read().get("maintenance") and not training.read().get("maintenance")
+
+
 def test_role_reconfigure_restarts_actor_with_pp_and_restores_previous_settings():
     from relax.hot_tune.reconfigure import deployment_config
 

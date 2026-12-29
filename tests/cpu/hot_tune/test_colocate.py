@@ -149,6 +149,7 @@ def pool(tmp_path, monkeypatch):
         rollout_num_gpus_per_engine=8,
         genrm_num_gpus_per_engine=8,
         genrm_num_gpus=48,
+        sglang_server_concurrency=2,
         sglang_router_policy="round_robin",
         sglang_dp_size=1,
         sglang_attn_dp_size=1,
@@ -205,7 +206,8 @@ def pool(tmp_path, monkeypatch):
     judge._engine_addr_and_ports = {i: dict(host=f"host{i + 2}", port=16000) for i in range(6)}
     judge._engine_placements = {}
 
-    def start_judges(self, slots):
+    def start_judges(self, slots, *, cleanup_on_failure):
+        assert not cleanup_on_failure
         for i in slots:
             slot = self._resolve_placement(i)[2] // 8
             self.all_engines[i] = allocate(slot)
@@ -265,6 +267,93 @@ def test_pool_apply_and_rollback_after_weight_sync(pool):
     assert events == [("release", 2), ("start", 2)] * 2
 
 
+@pytest.mark.asyncio
+async def test_pool_dispatch_tracks_live_replicas_during_handoff_and_rollback(pool, monkeypatch):
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    from relax.engine.rollout.sglang_rollout import _post_generation
+    from relax.hot_tune.rollout import prepare_rollout_updates
+    from relax.utils import http_utils
+    from relax.utils.async_utils import run
+
+    session, control, remote, judge, _, _ = pool
+    args = session.args
+    vars(args).update(
+        _genrm_instances_resolved={"judge": {}},
+        offload_train=True,
+        offload_rollout=True,
+        train_backend="megatron",
+        weight_sync_mode="full",
+        colocate_expert_weight_routing=False,
+        rollout_external=False,
+        sglang_config=None,
+        prefill_num_servers=None,
+        sglang_router_ip=None,
+        sglang_pp_size=1,
+        use_agentic_rollout=False,
+        defer_reward_to_post_process=False,
+        use_distributed_post=False,
+    )
+    prepare_rollout_updates(args, session.parallelism.manager.pg)
+    monkeypatch.setattr(http_utils, "_http_client", None)
+    monkeypatch.setattr(http_utils, "_distributed_post_enabled", False)
+    monkeypatch.setattr(http_utils, "_client_concurrency", 0)
+    http_utils.init_http_client(args)
+
+    async def batch(expected):
+        arrived = sent = 0
+        full = asyncio.Event()
+
+        async def sending(request):
+            nonlocal sent
+            if not full.is_set():
+                sent += 1
+
+        async def respond(request):
+            nonlocal arrived
+            arrived += 1
+            if arrived == expected:
+                full.set()
+            await full.wait()
+            return web.json_response({})
+
+        # Count admissions before the first response, and require that many real HTTP connections.
+        http_utils._http_client.event_hooks["request"] = [sending]
+        app = web.Application()
+        app.router.add_post("/generate", respond)
+        async with TestServer(app) as server:
+            url = str(server.make_url("/generate"))
+            state = SimpleNamespace(abort_event=asyncio.Event())
+            calls = [_post_generation(args, state, url, {}, None, False) for _ in range(8)]
+            try:
+                await asyncio.wait_for(asyncio.gather(*calls), 5)
+            finally:
+                full.set()
+        return sent
+
+    async def sample(step, expected):
+        session.prepare_colocate([remote])
+        judge._onloaded = True
+        assert await session.generate(lambda _: run(batch(expected)), step) == expected
+        judge._onloaded = False
+
+    try:
+        uid = submit(session, control, dict(rollout_replicas=3, genrm_replicas=5))
+        await sample(4, 4)
+        await sample(5, 6)
+        control.rollback(uid, {"expected_revision": 1}, None)
+        await sample(6, 4)
+        await sample(7, 4)
+        remote.prewarm_judges.remote = Mock(side_effect=RuntimeError("judge unavailable"))
+        failed = submit(session, control, dict(rollout_replicas=1, genrm_replicas=7))
+        await sample(8, 2)
+        await sample(9, 4)
+        assert control.status(failed)["restored"]
+    finally:
+        await asyncio.to_thread(run, http_utils._http_client.aclose())
+
+
 def test_pool_router_and_independent_dp(pool):
     session, control, remote, judge, events, _ = pool
     for i, change in enumerate((dict(router_policy="manual"), dict(rollout_dp=2), dict(genrm_dp=2))):
@@ -294,6 +383,24 @@ def test_pool_failed_expansion_restores_judge_and_revision(pool):
     assert len(judge.get_engine_hosts_ports()) == 6
     assert len(session.parallelism.group.all_engines) == 2
     assert events == [("release", 2), ("start", 2)]
+
+
+@pytest.mark.parametrize("replicas", [1, 3])
+def test_pool_discards_prewarmed_engines_before_restoring_donor(pool, replicas):
+    session, control, remote, judge, events, _ = pool
+    uid = submit(session, control, dict(rollout_replicas=replicas, genrm_replicas=8 - replicas))
+    session.prepare_colocate([remote])
+    executor = session.parallelism
+    judge._onloaded = True
+    asyncio.run(executor.generate_during_handoff(lambda i: i, 4))
+    judge._onloaded = False
+    # Fail after parking the receiver but before adopting its slots.
+    executor.handoff.error = RuntimeError("handoff cancelled")
+    session.prepare_colocate([remote])
+    slot = min(replicas, BASE.rollout_replicas)
+    assert events == [("release", slot), ("start", slot)] * 2
+    assert control.status(uid)["restored"]
+    assert executor.current == BASE
 
 
 def test_pool_does_not_reassign_unconfirmed_slot(pool):
@@ -328,7 +435,8 @@ def test_pool_deferred_judges_share_nodes_only_while_parked(pool, monkeypatch):
             group.all_engines[i] = Mock(slot=i)
         return [], {}
 
-    def start_judges(slots):
+    def start_judges(slots, *, cleanup_on_failure):
+        assert not cleanup_on_failure
         for i in slots:
             judge.all_engines[i] = Mock(slot=judge._resolve_placement(i)[2] // 8)
         return len(slots)

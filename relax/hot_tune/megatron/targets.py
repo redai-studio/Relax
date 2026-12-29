@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import torch
 
 from relax.hot_tune.protocol import PreparedUpdate, UpdatePlan
+from relax.utils.data.packing import token_budget_limits, validate_token_budgets
 from relax.utils.data.wholepack_policy import enabled as wholepack_enabled
 
 
@@ -42,6 +43,7 @@ class PackingTarget:
         )
         self.runtime = getattr(getattr(args, "_hot_tune", None), "mode", None) == "runtime"
         self.max_budget = args.max_tokens_per_gpu
+        self.minimum, self.alignment = token_budget_limits(args)
         self.options = {
             "max_tokens_per_gpu": args.max_tokens_per_gpu,
             "packing_strategy": args.sft_packing_strategy,
@@ -51,7 +53,9 @@ class PackingTarget:
     def describe(self) -> dict:
         site = {"level": 0, "options": list(self.options)}
         if self.runtime:
-            site["max_tokens_per_gpu"] = self.max_budget
+            site.update(
+                max_tokens_per_gpu=self.max_budget, min_tokens_per_gpu=self.minimum, token_alignment=self.alignment
+            )
         return site
 
     def plan(self, candidate: dict) -> UpdatePlan:
@@ -72,6 +76,8 @@ class PackingTarget:
                 "Current adapter cannot invalidate this prepack, context layout or outer graph",
                 supported=False,
             )
+        if "max_tokens_per_gpu" in candidate:
+            validate_token_budgets(Namespace(**(vars(self.args) | candidate)))
         if "max_tokens_per_gpu" in candidate and getattr(self.args, "mimo_local_image_cp", False):
             from relax.backends.megatron.data import _get_micro_batch_token_capacity
 
@@ -157,7 +163,7 @@ class TrainingRegion:
         return tuple((t.shape, t.stride(), t.dtype, t.device, t.requires_grad) for t in tensors)
 
     @staticmethod
-    def _probe(operation: TensorOp, samples: tuple[torch.Tensor, ...]) -> tuple:
+    def _probe(operation: TensorOp, samples: tuple[torch.Tensor, ...], cotangent: torch.Tensor | None = None) -> tuple:
         inputs = tuple(
             torch.empty_strided(t.shape, t.stride(), device=t.device, dtype=t.dtype)
             .copy_(t.detach())
@@ -165,8 +171,11 @@ class TrainingRegion:
             for t in samples
         )
         output = operation(*inputs)
-        grads = torch.autograd.grad(output.float().sum(), [t for t in inputs if t.requires_grad], allow_unused=True)
-        return output.detach().clone(), grads
+        if cotangent is None:
+            with torch.random.fork_rng(devices=[output.device.index] if output.is_cuda else []):
+                cotangent = torch.rand_like(output).add_(0.5)
+        grads = torch.autograd.grad(output, [t for t in inputs if t.requires_grad], cotangent, allow_unused=True)
+        return (output.detach().clone(), grads), cotangent
 
     def prepare(self, candidate: str) -> PreparedUpdate:
         variant = self.variants[candidate]
@@ -179,13 +188,13 @@ class TrainingRegion:
         if variant.level == 3:
             operation = torch.compile(eager, fullgraph=True, dynamic=False)
         for sample in samples:
-            reference = self._probe(self.original, sample)
+            reference, cotangent = self._probe(self.original, sample)
             selected = operation
             if variant.level == 4:
-                self._probe(eager, sample)
+                self._probe(eager, sample, cotangent)
                 selected = torch.cuda.make_graphed_callables(eager, sample, allow_unused_input=True)
                 captured[self._signature(sample)] = selected
-            result = self._probe(selected, sample)
+            result, _ = self._probe(selected, sample, cotangent)
             torch.testing.assert_close(result, reference)
         previous = self.active
         hits = 0

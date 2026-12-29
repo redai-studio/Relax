@@ -478,7 +478,9 @@ async def _post_generation(
                     raise
                 check_cancelled()
                 try:
-                    await asyncio.wait_for(_abort_for_resample(args, url, rid), timeout=10.0)
+                    async with gate.worker_abort_lock if gate is not None else nullcontext():
+                        check_cancelled()
+                        await asyncio.wait_for(_abort_for_resample(args, url, rid), timeout=10.0)
                 except Exception as cleanup:
                     if hasattr(error, "add_note"):
                         error.add_note(f"Cannot confirm SGLang abort for {rid}: {cleanup!r}")
