@@ -372,6 +372,15 @@ def validate_fsdp_turbo_args(args) -> None:
             )
         if args.advantage_estimator != "grpo":
             problems.append("only --advantage-estimator grpo is implemented for fsdp_turbo RL")
+        if getattr(args, "true_on_policy_mode", False):
+            if getattr(args, "use_rollout_logprobs", False):
+                problems.append("--true-on-policy-mode cannot be combined with --use-rollout-logprobs")
+            if int(getattr(args, "num_iters_per_train_update", 1) or 1) != 1:
+                problems.append("--true-on-policy-mode requires --num-iters-per-train-update 1")
+            if int(getattr(args, "max_staleness", 0) or 0) != 0:
+                problems.append("--true-on-policy-mode requires --max-staleness 0")
+            if getattr(args, "keep_old_actor", False):
+                problems.append("--true-on-policy-mode cannot be combined with --keep-old-actor")
         # use_tis is implemented in grpo_microbatch_loss (vanilla TIS plus
         # --custom-tis-function-path); use_rollout_logprobs + use_tis is
         # rejected globally in relax_validate_args.

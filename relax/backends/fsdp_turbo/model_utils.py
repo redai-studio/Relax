@@ -704,6 +704,11 @@ def consistency_reference_stats(
     """
     train = rollout_data.get("log_probs")
     rollout = rollout_data.get("rollout_log_probs")
+    if train is None and rollout is not None:
+        # In true_on_policy_mode, precomputed log_probs are omitted; any common
+        # global constant shift preserves exact Pearson variance/covariance in FP32,
+        # so reuse rollout_log_probs means to center both sides near zero.
+        train = rollout
     masks = rollout_data.get("loss_masks") or []
     sums = torch.zeros(5, dtype=torch.float32, device=device)
     if train is not None and rollout is not None:
@@ -966,7 +971,10 @@ def grpo_microbatch_loss(
     response_lengths = rollout_data["response_lengths"]
     loss_masks = rollout_data["loss_masks"]
     advantages = rollout_data["advantages"]
-    old_log_probs = rollout_data["rollout_log_probs" if args.use_rollout_logprobs else "log_probs"]
+    true_on_policy = bool(getattr(args, "true_on_policy_mode", False))
+    old_log_probs = (
+        None if true_on_policy else rollout_data["rollout_log_probs" if args.use_rollout_logprobs else "log_probs"]
+    )
 
     if routing_replay is not None:
         # Drop any payload left by a previous microbatch; the forward below
@@ -1067,7 +1075,11 @@ def grpo_microbatch_loss(
             if packed_log_probs is not None
             else _slice_response_log_probs(token_log_probs, row, total_length, response_length)
         )
-        old_logp = old_log_probs[sample_index].to(device=new_logp.device, dtype=new_logp.dtype)
+        old_logp = (
+            new_logp.detach()
+            if true_on_policy
+            else old_log_probs[sample_index].to(device=new_logp.device, dtype=new_logp.dtype)
+        )
         adv = advantages[sample_index].to(device=new_logp.device, dtype=torch.float32)
         mask = loss_masks[sample_index].to(device=new_logp.device, dtype=torch.float32)
 

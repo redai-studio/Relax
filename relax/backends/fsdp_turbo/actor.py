@@ -1028,10 +1028,15 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         from relax.algorithms import get_algorithm
 
         token_global = get_algorithm(self.args.advantage_estimator).advantage_normalization == "token_global"
-        # Recompute old-policy log-probs unless rollout log-probs are trusted.
-        # Mismatch metrics need both sides on hand before the microbatch loop to
-        # center the Pearson accumulators on the data-group means.
-        if not self.args.use_rollout_logprobs or self.args.get_mismatch_metrics:
+        # Recompute old-policy log-probs unless rollout log-probs are trusted or
+        # --true-on-policy-mode reuses the training forward inline (ratio == 1).
+        true_on_policy = bool(getattr(self.args, "true_on_policy_mode", False))
+        if true_on_policy:
+            logger.info(
+                f"[fsdp_turbo] rollout={rollout_id}: true_on_policy_mode enabled; "
+                f"reusing training forward log-probs inline ({len(microbatches)} microbatches)"
+            )
+        elif not self.args.use_rollout_logprobs or self.args.get_mismatch_metrics:
             logger.info(
                 f"[fsdp_turbo] rollout={rollout_id}: recomputing old log-probs ({len(microbatches)} microbatches)"
             )
