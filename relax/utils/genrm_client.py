@@ -221,8 +221,7 @@ class GenRMClient:
         return result.get("response", "")
 
     async def chat_completions(self, payload: dict) -> dict:
-        """Send a non-streaming OpenAI request to the rollout-backed GenRM
-        gateway."""
+        """Send non-streaming OpenAI chat to a model or rollout judge."""
         return await self._post_json("v1/chat/completions", payload)
 
     async def _post_json(self, endpoint: str, payload: dict) -> dict:

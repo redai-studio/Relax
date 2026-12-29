@@ -147,6 +147,11 @@ def log_perf_data_raw(
         total_time = log_dict["perf/train_wait_time"] + log_dict["perf/train_time"]
         if total_time > 0:
             log_dict["perf/step_time"] = total_time
+            if "perf/mfu/actor_train" in log_dict:
+                # Same useful training work, amortized over the entire step including data waits.
+                log_dict["perf/mfu/step"] = (
+                    log_dict["perf/mfu/actor_train"] * log_dict["perf/actor_train_time"] / total_time
+                )
             log_dict["perf/wait_time_ratio"] = log_dict["perf/train_wait_time"] / total_time
             if timer_instance.seq_lens:
                 log_dict["perf/step_token_per_s"] = sum(timer_instance.seq_lens) / total_time

@@ -333,6 +333,8 @@ def _make_shard_p2p_rpc_launcher(
             serialized_named_tensors=[serialized] * count_by_engine[id(engine)],
             load_format=SHARD_P2P_LOADER,
             flush_cache=False,
+            selector="target",
+            disable_draft_model=True,
         )
 
     return _launch
@@ -693,6 +695,7 @@ class FSDPTurboUpdateWeight:
         self.rollout_engines: list[ActorHandle] = []
         self._expert_sync_mode_local: bool | None = None
         self._expert_partition: tuple[int, int] | None = None
+        self._engine_layouts: list[dict[str, Any]] = []
         self._engine_server_infos: list[dict[str, Any]] = []
         self._shard_p2p_unified_driver: Any = None
         self._shard_p2p_unified_source: Any = None
@@ -768,6 +771,7 @@ class FSDPTurboUpdateWeight:
         self._frozen_params_synced = False
         self._expert_sync_mode_local = None
         self._expert_partition = None
+        self._engine_layouts = []
         self._engine_server_infos = []
 
         if engine_gpu_counts is None:
@@ -940,6 +944,7 @@ class FSDPTurboUpdateWeight:
                 layouts, server_infos = queried
             else:
                 layouts, server_infos = queried, []
+            self._engine_layouts = list(layouts)
             self._engine_server_infos = list(server_infos)
             feasible, reason = _expert_local_geometry(expert_param, self._ipc_gather_group)
             if uncovered:
@@ -1052,7 +1057,24 @@ class FSDPTurboUpdateWeight:
             return
         queried = _query_engine_layouts(self.rollout_engines, get_gloo_group())
         if isinstance(queried, tuple) and len(queried) == 2:
+            self._engine_layouts = list(queried[0])
             self._engine_server_infos = list(queried[1])
+
+    def _shard_p2p_audit_zero_draft(self) -> bool | list[bool]:
+        from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
+            layout_uses_target_checkpoint_for_draft,
+        )
+        from relax.distributed.checkpoint_service.backends.shard_p2p.common import is_mtp_param_name
+
+        sync_mtp = any(is_mtp_param_name(_strip_turbo_param_prefix(rn)) for rn, _ in self._named_weights())
+        layouts = (
+            self._engine_layouts
+            if len(self._engine_layouts) == len(self.rollout_engines)
+            else self._engine_server_infos
+        )
+        if not sync_mtp or len(layouts) != len(self.rollout_engines):
+            return False
+        return [layout_uses_target_checkpoint_for_draft(cfg) for cfg in layouts]
 
     def _select_shard_p2p_mode(self) -> str:
         if not getattr(self.args, "use_shard_p2p_weight_sync", False) or not self.rollout_engines:
@@ -1530,6 +1552,7 @@ class FSDPTurboUpdateWeight:
                     _stream_native_weights(None, skip_experts_if_all_direct=False, settled=False),
                     dist.barrier(group=get_gloo_group()),
                 ),
+                zero_draft=self._shard_p2p_audit_zero_draft(),
             )
 
         direct_raw_params: frozenset[str] = frozenset()

@@ -16,14 +16,15 @@ GenRM（生成式奖励模型）服务提供基于 LLM 的响应评估。它以 
 
 ### 架构
 
-GenRM 接收评分请求，并提供引擎发现和扩缩容接口。
+使用固定数量的判分副本时，Ray Serve 的 GenRM 服务根据请求体的 `route_key` 选择实例。每个实例的 `GenRMManager` 负责引擎启动、显存卸载与恢复、故障重建和关闭，并自动管理一个独立的 SGLang Router。使用 Relax 镜像和原有的 `--genrm-model-path` 或 `--genrm-instances` 配置即可，无需手动启动下文的 `relay` 和 `serve`。
 
-服务使用 SGLang 引擎执行偏好评估：
+从源码安装时，固定副本和独立 `serve` 需要 `sglang-router>=0.3.2`，以便按当前负载分配新的路由键。Relax 镜像已包含兼容版本。
 
-1. 通过 `/generate` 接收 OpenAI 格式的聊天消息
-2. 应用聊天模板并进行分词
-3. 发送到 SGLang 引擎，使用可配置的采样参数
-4. 返回原始模型响应文本
+- `POST /generate` 保留原有输入和返回格式。纯文本请求由服务套用聊天模板并分词，图文请求由引擎处理视觉输入。
+- `POST /v1/chat/completions` 支持非流式 OpenAI 聊天请求。可省略 `model`，如填写则需与所选实例的服务模型名一致。可通过 `X-SMG-Routing-Key` 让相关请求优先使用同一副本。
+- 每个引擎只在提供 HTTP 服务的主节点启动一个转发进程。原生 Router 按负载为新键分配引擎和注意力 DP 副本，转发进程将聊天请求的 DP 编号转换为引擎请求头。文本请求使用 `routed_dp_rank`。管理器在卸载显存和重建引擎期间保留调用方缓存的 HTTP 地址，暂停转发并返回 503。恢复时管理器使用新的内部密钥重启仅监听本机的 Router，核对监听进程后检查副本注册状态。全部就绪后恢复转发。
+- 断点续判使用同一 Router 生成，中止时将未完成请求的 ID 发给该实例的各主节点，避免中止同一组引擎上的其他请求。`--genrm-backend rollout` 仍使用策略模型的推理服务。
+- 断点续判开启 `--sglang-enable-metrics` 后，固定副本的请求总数记录在 `perf_detail/genrm/router/requests`。每个引擎的队列和吞吐仍按物理地址采集。只有通过弹性租约确定了目标引擎时才记录 `perf_detail/genrm/engine_<i>/requests`。
 
 ### 共置模式
 
@@ -41,9 +42,11 @@ GenRM 接收评分请求，并提供引擎发现和扩缩容接口。
 
 ### 多实例（`route_key`）
 
-一次 GenRM 部署可以同时托管多个独立的评判模型（用 `--genrm-instances` 配置），由请求体里的 `route_key` 字段选择具体调用哪一个。不传 `route_key`（或服务仍使用旧的 `--genrm-model-path` 单实例配置）时，请求会落到唯一的 `"__default__"` 实例。配置格式、`/health` 与 `/metrics` 的按实例明细，以及 agentic 场景下按模块路由的写法，参见 [GenRM 示例 · 多实例 GenRM](/zh/examples/generative-reward-model#多实例-genrm一个服务托管多个评判模型)。
+一次 GenRM 部署可以同时托管多个独立的评判模型（用 `--genrm-instances` 配置），由请求体里的 `route_key` 字段选择具体调用哪一个。只有一个实例时可以省略 `route_key`，多个实例时需显式指定。配置格式、`/health` 与 `/metrics` 的按实例明细，以及 agentic 场景下按模块路由的写法，参见 [GenRM 示例 · 多实例 GenRM](/zh/examples/generative-reward-model#多实例-genrm一个服务托管多个评判模型)。
 
 ### 弹性副本
+
+启用弹性扩缩容时，使用 `/generate` 提交文本或图文请求。管理器为每次请求分配副本并跟踪其完成状态，缩容前会等待在途请求结束。此模式不启动固定副本的 Router。
 
 可以在 colocate、Full-async 和 Hybrid-async 任务上启用 `--genrm-elastic`。初始副本按训练配置放置，新增副本从相同的冻结 checkpoint 加载权重，每个副本占用独立的 Ray Placement Group。配置 QS 额外 Worker Group 时，`RELAX_ELASTIC_NODE_GROUP` 指定新增副本的资源组。在固定 Ray 节点上使用空闲 GPU 时可加 `--no-enable-affinity`。
 
@@ -71,6 +74,33 @@ genrm_autoscalers:
 自动缩容的下限取 `min_engines` 和存活的初始副本数中的较大值。初始副本降级后，负载仍可触发自动扩容，最多扩至 `max_engines`。
 
 此配置的状态、触发条件和历史可通过 `/autoscaler-genrm-reward` 查询，也可使用 `python -m relax.utils.autoscaler.monitor --url http://localhost:8000/autoscaler-genrm-reward` 查看。
+
+## 独立部署的 OpenAI 路由
+
+如果已经单独部署了多台 SGLang 评分引擎，可以通过 `relax.backends.sglang.genrm_router` 提供非流式 `POST /v1/chat/completions`。这种部署方式独立于 Ray Serve。网关可使用 Relax 镜像自带的原生 Router 或 `sglang-router>=0.3.2`。同一组引擎需要使用相同的服务模型名和相同的可路由 DP 数。
+
+注册时，转发进程会核对 `/server_info` 中的 DP 宽度。旧版引擎用 `dp_size` 表示可路由宽度，SGLang v1 可通过 `attn_dp_size` 单独上报。校验通过后，转发进程统一通过 `dp_size` 向 Router 报告可路由宽度。转发每个请求前，它通过本机引擎的 `/model_info` 核对当前 `served_model_name`，缺省时使用 `model_path`。模型名不符或无法取得元数据时，请求会失败。不同权重请使用不同的服务名。Router 保留健康检查，并关闭会把客户端 4xx 计入副本故障的熔断器。
+
+在网关和各转发进程上配置相同的私密环境变量 `GENRM_ROUTER_API_KEY`。建议在网关另设 `GENRM_CLIENT_API_KEY` 供客户端使用，省略时沿用路由密钥。引擎开启鉴权时，在它所在的机器设置 `GENRM_ENGINE_API_KEY`。请保持引擎和原生路由端口私有，并在可信网络中部署转发进程。
+
+在每台引擎所在机器运行一个 `relay`。这里假设本机引擎端口为 31018，注意力 DP 为 16，`WORKER_IP` 是网关可以访问的本机地址。
+
+```bash
+python -m relax.backends.sglang.genrm_router relay \
+  --host "$WORKER_IP" --engine-url http://127.0.0.1:31018 --dp-size 16
+```
+
+在入口机上将 `MODEL` 设为引擎对外提供的模型名，传入各 `relay` 地址。网关负责启动和关闭仅监听本机回环地址的原生路由。
+
+```bash
+python -m relax.backends.sglang.genrm_router serve \
+  --model "$MODEL" --dp-size 16 \
+  --worker-urls "http://$WORKER_IP_1:31020" "http://$WORKER_IP_2:31020"
+```
+
+等待 `GET http://127.0.0.1:31100/health` 返回 200，表示注册的模型和所有预期 DP 副本均已就绪。使用客户端密钥作为 Bearer Token，向 `http://127.0.0.1:31100/v1/chat/completions` 发起请求。跨机访问网关时用 `--host` 指定监听地址。
+
+原生路由为每个新键选择负载最低的副本。客户端可以传入 `X-SMG-Routing-Key` 让相关请求使用同一副本，默认每次请求生成新键。若评分请求共享文本前缀，可以设置 `--prefix-chars 4096 --prefix-limit 32768`，仅对 `max_completion_tokens` 等于 32768 的请求按字符串消息内容的前 4096 个字符分组。每条请求均独立判分。
 
 ## HTTP 端点
 

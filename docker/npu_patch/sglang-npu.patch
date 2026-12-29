@@ -64,6 +64,74 @@ index 66aea29..be36a31 100644
      ] = None
      cuda_graph_bs_prefill: A[
          Optional[List[int]],
+diff --git a/python/sglang/srt/configs/qwen4_exp.py b/python/sglang/srt/configs/qwen4_exp.py
+index fc956fc86f..54862756fa 100644
+--- a/python/sglang/srt/configs/qwen4_exp.py
++++ b/python/sglang/srt/configs/qwen4_exp.py
+@@ -1,3 +1,5 @@
++from copy import deepcopy
++
+ from transformers import PretrainedConfig
+
+ from sglang.srt.configs.qwen3_next import Qwen3NextConfig
+@@ -170,3 +172,57 @@ class Qwen4ExpConfig(PretrainedConfig):
+             self.text_config, "rope_parameters", {}
+         )
+         super().__init__(**kwargs, tie_word_embeddings=tie_word_embeddings)
++
++
++class Qwen4MoeConfig(Qwen4ExpConfig):
++    """Load published Qwen4 names into the existing BF16 runtime in memory.
++
++    Preserve source identity, but normalize runtime dispatch so PLE, GDN,
++    CUDA Graphs and weight loading use the same implementation as Qwen4-Exp.
++    This does not introduce FP4 K/V fake quantization.
++    """
++
++    model_type = "qwen4_moe"
++
++    @classmethod
++    def from_dict(cls, config_dict, **kwargs):
++        normalized = deepcopy(config_dict)
++        normalized.update(
++            model_type=Qwen4ExpConfig.model_type,
++            architectures=["Qwen4ExpForConditionalGeneration"],
++            source_model_type=cls.model_type,
++        )
++        for key, config_class in (
++            ("text_config", Qwen4ExpTextConfig),
++            ("vision_config", Qwen4ExpVisionConfig),
++        ):
++            nested = normalized.get(key)
++            if not isinstance(nested, dict):
++                raise ValueError(f"Qwen4 checkpoint requires a {key} dictionary")
++            nested["source_model_type"] = nested.get("model_type")
++            nested["model_type"] = config_class.model_type
++        return Qwen4ExpConfig.from_dict(normalized, **kwargs)
++
++
++class Qwen4MoeTextConfig(Qwen4ExpTextConfig):
++    model_type = "qwen4_moe_text"
++
++    @classmethod
++    def from_dict(cls, config_dict, **kwargs):
++        text_config = deepcopy(config_dict)
++        text_config.update(
++            model_type=Qwen4ExpTextConfig.model_type,
++            source_model_type=cls.model_type,
++        )
++        return Qwen4ExpConfig.from_dict(
++            {
++                "model_type": Qwen4ExpConfig.model_type,
++                "source_model_type": cls.model_type,
++                "architectures": ["Qwen4ExpForConditionalGeneration"],
++                "language_model_only": True,
++                # The runtime copies the outer setting back to the text config.
++                "tie_word_embeddings": text_config.get("tie_word_embeddings", False),
++                "text_config": text_config,
++            },
++            **kwargs,
++        )
 diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
 index 4537806..89cafc9 100644
 --- a/python/sglang/srt/entrypoints/http_server.py
@@ -490,6 +558,41 @@ index 74545f7..20618a7 100644
                  return attn_out
 
              if self.use_fia:
+diff --git a/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py b/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
+index f94fce7ab5..22fd07edf8 100644
+--- a/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
++++ b/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
+@@ -2351,8 +2351,7 @@ class LowRatioCompressAscendBackendMixin:
+         if ratio == 1:
+             # Ratio 1 has no fused compressor: row i is token i, so mask in
+             # place instead of compacting to keep the row order.
+-            pos_row = pos_values.clone()
+-            pos_row.masked_fill_(~keep, 0)
++            pos_row = torch.where(keep, pos_values, torch.zeros_like(pos_values))
+             slot_row = slot_values.to(torch.int32)
+             slot_row.masked_fill_(~keep, self._DSV41_SLOT_SKIP)
+         else:
+@@ -3585,7 +3584,10 @@ class DeepseekV4AscendAttnBackend(
+                 dst.fill_(fill)
+             return
+
+-        ranks = torch.cumsum(keep.to(torch.int64), dim=0) - 1
++        # Each entry is a boolean and this vector spans at most one
++        # scheduling batch. Accumulate counts on AI Core, then widen the
++        # result to retain int64 scatter indices on 910C.
++        ranks = torch.cumsum(keep.to(torch.int32), dim=0, dtype=torch.int32).long() - 1
+         in_bounds = keep & (ranks < dst.numel())
+         safe_ranks = ranks.clamp(min=0, max=dst.numel() - 1)
+         compact_values = torch.where(
+@@ -3599,7 +3601,7 @@ class DeepseekV4AscendAttnBackend(
+             # on device.
+             kept = in_bounds.to(torch.int64).sum()
+             tail = torch.arange(dst.numel(), device=dst.device) >= kept
+-            dst.masked_fill_(tail, fill)
++            dst.copy_(torch.where(tail, torch.full_like(dst, fill), dst))
+
+     def _build_dsv4_graph_replay_ctx(self, forward_batch: ForwardBatch):
+         graph_mode = forward_batch.forward_mode
 diff --git a/python/sglang/srt/hardware_backend/npu/attention/ascend_hybrid_linear_attn_backend.py b/python/sglang/srt/hardware_backend/npu/attention/ascend_hybrid_linear_attn_backend.py
 index bcb3d6c..b0b305d 100644
 --- a/python/sglang/srt/hardware_backend/npu/attention/ascend_hybrid_linear_attn_backend.py
@@ -821,16 +924,61 @@ index 0000000..cfddbdd
 +    dst = rank.to(device=last_loc.device, non_blocking=True)
 +    return torch.where(need.bool(), free_pages[dst] * page_size, last_loc + 1)
 diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_mhc.py b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_mhc.py
-index 22936a6..1850d1d 100644
+index 22936a6306..012e719245 100644
 --- a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_mhc.py
 +++ b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_mhc.py
-@@ -1,4 +1,4 @@
+@@ -1,8 +1,24 @@
 -"""A3 DSV4.1 residual mixing after a sublayer."""
 +"""A3 DSV4.1 residual mixing before and after a sublayer."""
 
  from __future__ import annotations
 
-@@ -16,3 +16,59 @@ def post_torch(
+ import torch
++import triton
++import triton.language as tl
++
++from sglang.srt.hardware_backend.npu.fastpaths import use_dsv41_fastpath
++
++
++@triton.jit
++def _post_epilogue(X, MIXED, POST, OUT, TILE: tl.constexpr):
++    block = tl.program_id(0)
++    row = block // (5120 // TILE)
++    col = block % (5120 // TILE) * TILE + tl.arange(0, TILE)
++    x = tl.load(X + row * 5120 + col).to(tl.float32)
++    for j in tl.static_range(4):
++        offset = (row * 4 + j) * 5120 + col
++        result = tl.load(MIXED + offset) + tl.load(POST + row * 4 + j) * x
++        tl.store(OUT + offset, result.to(tl.bfloat16))
+
+
+ def post_torch(
+@@ -12,7 +28,84 @@ def post_torch(
+     comb: torch.Tensor,
+ ) -> torch.Tensor:
+     """Accumulate residual mixing and the sublayer output in FP32."""
++    if (
++        use_dsv41_fastpath(x)
++        and x.ndim == 2
++        and x.shape[1] == 5120
++        and 0 < x.shape[0] <= 2048
++        and residual.shape == (x.shape[0], 4, 5120)
++        and post_mix.shape == (x.shape[0], 4)
++        and comb.shape == (x.shape[0], 4, 4)
++        and x.dtype == residual.dtype == torch.bfloat16
++        and post_mix.dtype == comb.dtype == torch.float32
++        and x.device == residual.device == post_mix.device == comb.device
++        and x.is_contiguous()
++        and residual.is_contiguous()
++        and post_mix.is_contiguous()
++        and comb.is_contiguous()
++    ):
++        # Keep the original FP32 BMM accumulation order for BF16 parity.
++        mixed = torch.bmm(comb.transpose(1, 2), residual.float())
++        out = torch.empty_like(residual)
++        _post_epilogue[(x.shape[0] * 5,)](x, mixed, post_mix, out, TILE=1024)
++        return out
+     return (
          torch.bmm(comb.float().transpose(1, 2), residual.float())
          + post_mix.float().unsqueeze(-1) * x.float().unsqueeze(1)
      ).to(x.dtype)
@@ -968,13 +1116,15 @@ index 15bf0c7..a77a55e 100644
 
 diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/engram.py b/python/sglang/srt/hardware_backend/npu/dsv4/engram.py
 new file mode 100644
-index 0000000..ea55ccf
+index 0000000000..53df98344a
 --- /dev/null
 +++ b/python/sglang/srt/hardware_backend/npu/dsv4/engram.py
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,64 @@
 +"""ModelSlim Engram gathering after ownership and local indices are resolved."""
 +
 +import torch
++import triton
++import triton.language as tl
 +
 +
 +def decode_e8m0(raw: torch.Tensor) -> torch.Tensor:
@@ -990,6 +1140,50 @@ index 0000000..ea55ccf
 +    w = torch.index_select(weight, 0, idx).view(*local.shape, weight.shape[-1])
 +    s = torch.index_select(scale, 0, idx).view(*local.shape, scale.shape[-1])
 +    return w, decode_e8m0(s)
++
++
++@triton.jit
++def _owned_rows_kernel(IDS, W, SCALE, OUT, N, START, ROWS, CORES: tl.constexpr):
++    col = tl.arange(0, 256)
++    group = tl.arange(0, 8)
++    for i in range(tl.program_id(0), N, CORES):
++        # The 256-byte rows can start more than 4 GiB into a shard.
++        row = tl.load(IDS + i).to(tl.int64) - START
++        if (row >= 0) & (row < ROWS):
++            w = tl.load(W + row * 256 + col).to(tl.float32)
++            e = tl.load(SCALE + row * 8 + group).to(tl.int32)
++            scale = (e << 23).to(tl.float32, bitcast=True)
++            # E8M0 code 0 represents 2**-127, as in decode_e8m0.
++            scale = tl.where(e == 0, 5.877471754111438e-39, scale)
++            x = tl.reshape(w, (8, 32)) * scale[:, None]
++            tl.store(OUT + i * 256 + col, tl.reshape(x, (256,)).to(tl.bfloat16))
++        else:
++            tl.store(OUT + i * 256 + col, tl.full((256,), 0, tl.bfloat16))
++
++
++def owned_rows_int8(ids, weight, scale, start):
++    """Return this rank's BF16 rows, or None for the generic lookup."""
++    if not (
++        ids.ndim == 2
++        and ids.shape[1] == 24
++        and 24576 <= ids.numel() <= 1048576
++        and ids.dtype == torch.int64
++        and weight.dtype == torch.int8
++        and scale.dtype == torch.uint8
++        and weight.ndim == 2
++        and weight.shape[1] == 256
++        and scale.shape == (weight.shape[0], 8)
++        and 0 < weight.shape[0] < (1 << 29)
++        and 0 <= start < (1 << 31)
++        and ids.device == weight.device == scale.device
++        and ids.is_contiguous()
++        and weight.is_contiguous()
++        and scale.is_contiguous()
++    ):
++        return None
++    out = torch.empty((*ids.shape, 256), dtype=torch.bfloat16, device=ids.device)
++    _owned_rows_kernel[(48,)](ids, weight, scale, out, ids.numel(), start, weight.shape[0], 48)
++    return out
 diff --git a/python/sglang/srt/hardware_backend/npu/fastpaths.py b/python/sglang/srt/hardware_backend/npu/fastpaths.py
 new file mode 100644
 index 0000000..3297d3b
@@ -1179,6 +1373,50 @@ index f0159d5..8156570 100644
 
          if weight_prefix == "w13":
              self._set_moe_dispatch_dtype(layer, "bf16")
+diff --git a/python/sglang/srt/hf_transformers/config.py b/python/sglang/srt/hf_transformers/config.py
+index 04a8876e97..6fc966dd11 100644
+--- a/python/sglang/srt/hf_transformers/config.py
++++ b/python/sglang/srt/hf_transformers/config.py
+@@ -173,6 +173,18 @@ def _try_load_speculators_qwen3_dense_config(model, config_dict, unused_kwargs):
+     return config
+
+
++def _qwen4_from_dict(config_dict, unused_kwargs):
++    # Keep runtime aliases local. The training process can also import
++    # Megatron, which must see the original HF model names.
++    model_type = config_dict.get("model_type")
++    if model_type not in ("qwen4_moe", "qwen4_moe_text"):
++        return None
++    from sglang.srt.configs.qwen4_exp import Qwen4MoeConfig, Qwen4MoeTextConfig
++
++    config_class = Qwen4MoeConfig if model_type == "qwen4_moe" else Qwen4MoeTextConfig
++    return config_class.from_dict(config_dict, **unused_kwargs)
++
++
+ def _try_load_longcat_config(
+     model, revision: Optional[str], config_dict: dict, **kwargs
+ ):
+@@ -241,6 +253,8 @@ class HfModelConfigParser(ModelConfigParserBase):
+         config = _try_load_speculators_qwen3_dense_config(
+             model, config_dict, unused_kwargs
+         )
++        if config is None:
++            config = _qwen4_from_dict(config_dict, unused_kwargs)
+         if config is None:
+             config = _try_load_longcat_config(
+                 model, revision, config_dict=config_dict, **kwargs
+@@ -296,7 +310,10 @@ class HfModelConfigParser(ModelConfigParserBase):
+         if is_ocr2:
+             config = DeepseekVLV2Config.from_pretrained(model, revision=revision)
+             _apply_deepseek_ocr_overrides(config, model)
+-        elif isinstance(config, DeepseekV41Config):
++        elif isinstance(config, DeepseekV41Config) or getattr(
++            config, "source_model_type", None
++        ) in ("qwen4_moe", "qwen4_moe_text"):
++            # A registry reload would discard the normalized runtime names.
+             config._name_or_path = model
+         elif config.model_type in ("lfm3", "lfm3_vl", "lfm3_audio", "lfm3_omni"):
+             from sglang.srt.configs.lfm3 import Lfm3Config
 diff --git a/python/sglang/srt/layers/dp_attention.py b/python/sglang/srt/layers/dp_attention.py
 index d13e31e..d722d93 100644
 --- a/python/sglang/srt/layers/dp_attention.py
@@ -1219,7 +1457,7 @@ index d13e31e..d722d93 100644
 
          forward_batch.dp_local_start_pos = local_start_pos
 diff --git a/python/sglang/srt/layers/engram.py b/python/sglang/srt/layers/engram.py
-index aa59ce4..2eabc60 100644
+index aa59ce4f22..5b770503f3 100644
 --- a/python/sglang/srt/layers/engram.py
 +++ b/python/sglang/srt/layers/engram.py
 @@ -24,6 +24,7 @@ import numpy as np
@@ -1230,7 +1468,48 @@ index aa59ce4..2eabc60 100644
  from sglang.kernels.ops.communication.engram_gather_peer import engram_gather_peer
  from sglang.kernels.ops.embeddings.engram_gate import fused_engram_gate
  from sglang.kernels.ops.embeddings.engram_gather import (
-@@ -1578,8 +1579,20 @@ class EngramEmbedding(nn.Module):
+@@ -570,9 +571,14 @@ class EngramHasher(nn.Module):
+         with multimodal pad ids read as the image token."""
+         if self.image_token_id is not None:
+             # Scheduler-provided history still carries the multimodal pad ids.
+-            tokens = tokens.masked_fill(
+-                tokens >= MM_PAD_SHIFT_VALUE, self.image_token_id
+-            )
++            # INT64 MaskedFill dispatches to AI CPU during graph capture on A3.
++            is_image = tokens >= MM_PAD_SHIFT_VALUE
++            if tokens.device.type == "npu":
++                tokens = torch.where(
++                    is_image, torch.full_like(tokens, self.image_token_id), tokens
++                )
++            else:
++                tokens = tokens.masked_fill(is_image, self.image_token_id)
+             # Once a lookback hits an image, every older predecessor is PAD.
+             blocked = (
+                 (blocked | (tokens == self.image_token_id))
+@@ -1571,15 +1577,42 @@ class EngramEmbedding(nn.Module):
+         if self.rows == 0:
+             return self.new_rows(indices).zero_()
+         if self.host_table is None and not _cuda_kernels(indices):
++            if (
++                use_dsv41_fastpath(indices)
++                and self.weight.dtype == torch.int8
++                and indices.numel() >= 24576
++                and self.rows == self.weight.shape[0]
++                and self.scale is not None
++            ):
++                from sglang.srt.hardware_backend.npu.dsv4.engram import owned_rows_int8
++
++                out = owned_rows_int8(indices, self.weight, self.scale, self.row_start)
++                if out is not None:
++                    return out
+             local = indices - self.row_start
+             owned = (local >= 0) & (local < self.rows)
+-            local = local.masked_fill(~owned, 0)
++            if local.device.type == "npu":
++                local = torch.where(owned, local, torch.zeros_like(local))
++            else:
++                local = local.masked_fill(~owned, 0)
+             weight, scale = self.weight, self.scale
              if weight.dtype == torch.int8:
                  # Only the requested rows are dequantized, using graph-safe
                  # INT8/UINT8 gathers and FP32 arithmetic (no FP8 casts on A3).
@@ -1253,6 +1532,131 @@ index aa59ce4..2eabc60 100644
              elif _needs_fp8_byte_view():
                  # A5 has neither an fp8 index nor an e8m0 cast, so both tables are
                  # read as bytes and the scale's float bits are built directly.
+diff --git a/python/sglang/srt/layers/hyperconnection.py b/python/sglang/srt/layers/hyperconnection.py
+index 864d554b76..a39ed11334 100644
+--- a/python/sglang/srt/layers/hyperconnection.py
++++ b/python/sglang/srt/layers/hyperconnection.py
+@@ -70,8 +70,10 @@ class GroupedGemmaRMSNorm(nn.Module):
+                 return grouped_gemma_rmsnorm(
+                     x, self.weight, self.group_size, self.variance_epsilon
+                 )
++        # The NPU compatibility layer can also report is_cuda.
+         if (
+-            self._jit_group_size is not None
++            not _is_npu
++            and self._jit_group_size is not None
+             and x.is_cuda
+             and x.dtype in (torch.bfloat16, torch.float16)
+         ):
+@@ -123,6 +125,13 @@ class GatedResidual(nn.Module):
+             self.hc_count = self.hc_count + 1
+         self.hidden_size = config.hidden_size
+         self.params_dtype = config.params_dtype
++        # The fused NPU kernels only implement the 4 x 2560, rank-320 layout.
++        # Qwen4-35B uses 4 x 2048, rank 256; keep its native path in BF16.
++        self._npu_hc_ok = (
++            _is_npu
++            and (self.hc_count, self.hidden_size, config.hc_lowrank) == (4, 2560, 320)
++            and config.params_dtype == torch.bfloat16
++        )
+
+         norm_dim = (
+             self.config.hidden_size * self.hc_count
+@@ -145,7 +154,7 @@ class GatedResidual(nn.Module):
+             )
+             # NPU HC mix uses an FP32 up weight. Store it in FP32 at load time
+             # so each decode step can reuse it without converting the whole matrix.
+-            resident_up = _is_npu and config.params_dtype == torch.bfloat16
++            resident_up = self._npu_hc_ok
+             self.input_mix_weight_up = nn.Linear(
+                 self.config.hc_lowrank,
+                 self.hc_count * self.hidden_size,
+@@ -202,7 +211,8 @@ class GatedResidual(nn.Module):
+             )
+             # hc_combine rejects other shapes; device and dtype are checked per call.
+             self._jit_combine_ok = (
+-                self.hidden_size % 8 == 0
++                not _is_npu
++                and self.hidden_size % 8 == 0
+                 and (self.hc_count * self.hidden_size) % 2048 == 0
+             )
+             vecs = self.hc_count * self.hidden_size // 8
+@@ -356,7 +366,7 @@ class GatedResidual(nn.Module):
+             hyper_input_normed = self.hc_norm(
+                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
+             ).flatten(-2)
+-        if _is_npu:
++        if self._npu_hc_ok:
+             from sgl_kernel_npu.operators.hyper_conn import hc_mix
+
+             mixed_input = hc_mix(
+@@ -400,7 +410,7 @@ class GatedResidual(nn.Module):
+             mixed_input = hc_mix(hyper_input_normed, *self._mix_flydsl_weights).to(
+                 self.params_dtype
+             )
+-        elif fused_hc_mix_supported(
++        elif not _is_npu and fused_hc_mix_supported(
+             hyper_input_normed,
+             self.input_mix_weight_down.weight,
+             self.input_mix_weight_up.weight,
+@@ -510,7 +520,7 @@ class GatedResidual(nn.Module):
+         if block_output.shape[0] == 0:
+             return hyper_input.to(self.params_dtype)
+
+-        if _is_npu:
++        if self._npu_hc_ok:
+             from sgl_kernel_npu.operators.hyper_conn import hc_combine
+
+             return hc_combine(
+diff --git a/python/sglang/srt/layers/moe/token_dispatcher/ascend_ops.py b/python/sglang/srt/layers/moe/token_dispatcher/ascend_ops.py
+index aa09b24b74..802c2c3a2a 100644
+--- a/python/sglang/srt/layers/moe/token_dispatcher/ascend_ops.py
++++ b/python/sglang/srt/layers/moe/token_dispatcher/ascend_ops.py
+@@ -13,6 +13,7 @@ import torch
+ import torch.distributed as dist
+
+ from sglang.srt.environ import envs
++from sglang.srt.hardware_backend.npu.fastpaths import use_dsv41_fastpath
+ from sglang.srt.hardware_backend.npu.moe.routing import (
+     INT8_QUANT_MODE,
+     MXFP8_QUANT_MODE,
+@@ -620,7 +621,35 @@ class AscendOpsDispatcher(BaseDispatcher):
+             )
+
+         scales = None
+-        if quant_mode == MXFP8_QUANT_MODE:
++        # A3 DSV4.1 W4A8 uses the same per-token routing quantizer on each EP
++        # rank. Quantize each row once before the collective. A single fixed
++        # route preserves input order and the native routing rounding rules.
++        if (
++            quant_mode == INT8_QUANT_MODE
++            and self.hidden_size == 5120
++            and self.num_experts == 384
++            and use_dsv41_fastpath(hidden_states)
++        ):
++            if hidden_states.shape[0]:
++                one_route = torch.zeros(
++                    (hidden_states.shape[0], 1),
++                    device=hidden_states.device,
++                    dtype=torch.int32,
++                )
++                routed = npu_moe_init_routing(
++                    hidden_states,
++                    one_route,
++                    self.num_experts,
++                    quant_mode=INT8_QUANT_MODE,
++                    active_expert_range=[0, self.num_local_experts],
++                )
++                hidden_states, scales = routed.hidden_states, routed.scale
++            else:
++                hidden_states = hidden_states.new_empty(
++                    (0, self.hidden_size), dtype=torch.int8
++                )
++                scales = hidden_states.new_empty((0,), dtype=torch.float32)
++        elif quant_mode == MXFP8_QUANT_MODE:
+             if hidden_states.shape[0] > 0:
+                 hidden_states, scales = torch_npu.npu_dynamic_mx_quant(
+                     hidden_states, dst_type=torch.float8_e4m3fn
 diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
 index 9bf7b02..4d9dc50 100644
 --- a/python/sglang/srt/managers/io_struct.py
@@ -1669,6 +2073,80 @@ index 75cb780..8d07cde 100644
 
 
  def reserve_rope_cache_for_long_sequences(model, model_config):
+diff --git a/python/sglang/srt/model_loader/weight_utils.py b/python/sglang/srt/model_loader/weight_utils.py
+index e0fa600d04..0d768825df 100644
+--- a/python/sglang/srt/model_loader/weight_utils.py
++++ b/python/sglang/srt/model_loader/weight_utils.py
+@@ -2027,8 +2027,11 @@ def initialize_dummy_weights(
+             param.fill_(127)
+             continue
+         if torch.is_floating_point(param):
+-            # Neutral FP4 global scales keep fused gate/up projections compatible.
+-            if name.endswith(("weight_scale_inv", "weight_scale_2")):
++            # BF16 Qwen4 refits omit the PLE scale. Keep its identity value
++            # during dummy initialization, alongside the neutral FP4 scales.
++            if name.endswith(
++                ("weight_scale_inv", "weight_scale_2", ".ple.ple_embedding.ngram_embedding.weight_scale")
++            ):
+                 param.fill_(1.0)
+                 continue
+             generator = torch.Generator(device=param.data.device)
+diff --git a/python/sglang/srt/models/deepseek_v2.py b/python/sglang/srt/models/deepseek_v2.py
+index c74961feb2..763f55efba 100644
+--- a/python/sglang/srt/models/deepseek_v2.py
++++ b/python/sglang/srt/models/deepseek_v2.py
+@@ -1634,11 +1634,20 @@ class DeepseekV2MoE(nn.Module):
+                 if getattr(self, "is_hash", False)
+                 else {}
+             )
+-            topk_output = self.topk(
+-                hidden_states,
+-                router_logits,
+-                **topk_kwargs,
+-            )
++            if (
++                _is_npu
++                and get_moe_a2a_backend().is_ascend_ops()
++                and self.gate.e_score_correction_bias_vl is not None
++                and not self.is_hash
++            ):
++                # Route EP rows using the normalized image IDs before dispatch.
++                topk_output = vision_topk(self, router_logits, input_ids_global)
++            else:
++                topk_output = self.topk(
++                    hidden_states,
++                    router_logits,
++                    **topk_kwargs,
++                )
+         else:
+             topk_output = self.topk.empty_topk_output(
+                 hidden_states.device,
+diff --git a/python/sglang/srt/models/deepseek_v4.py b/python/sglang/srt/models/deepseek_v4.py
+index 1f665d656d..ac9b4ac59b 100644
+--- a/python/sglang/srt/models/deepseek_v4.py
++++ b/python/sglang/srt/models/deepseek_v4.py
+@@ -4845,7 +4845,11 @@ def _is_quark_checkpoint(config: DeepSeekV4Config) -> bool:
+
+ def _v41_vision_a2a_supported() -> bool:
+     backend = get_moe_a2a_backend()
+-    return backend.is_none() or (_is_cuda and backend.is_megamoe())
++    return (
++        backend.is_none()
++        or (_is_cuda and backend.is_megamoe())
++        or (_is_npu and backend.is_ascend_ops())
++    )
+
+
+ class DeepseekV4ForCausalLM(
+@@ -4907,7 +4911,7 @@ class DeepseekV4ForCausalLM(
+             ):
+                 raise ValueError(
+                     "V4.1 vision supports TP/EP/DP and prefill CP without PP; "
+-                    "MoE A2A requires CUDA MegaMoE"
++                    "MoE A2A requires CUDA MegaMoE or NPU AscendOps"
+                 )
+
+             args = SimpleNamespace(**vars(config), dim=config.hidden_size)
 diff --git a/python/sglang/srt/models/deepseek_v4_mhc.py b/python/sglang/srt/models/deepseek_v4_mhc.py
 index 65d945a..30fa68c 100644
 --- a/python/sglang/srt/models/deepseek_v4_mhc.py
@@ -1779,6 +2257,30 @@ index 5fc2b6d..469d0c8 100644
 
          return loaded_params
 
+diff --git a/python/sglang/srt/multimodal/processors/base_processor.py b/python/sglang/srt/multimodal/processors/base_processor.py
+index d6d0331432..31d9ef72da 100644
+--- a/python/sglang/srt/multimodal/processors/base_processor.py
++++ b/python/sglang/srt/multimodal/processors/base_processor.py
+@@ -1434,7 +1434,18 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
+                     f"expected list[int] input_ids, got {type(base_output.input_ids)}"
+                 )
+                 try:
+-                    counts = self.resolve_image_token_counts(raw_images)
++                    if (
++                        getattr(self, "model_type", None) == "qwen4_exp"
++                        and ret.get("image_grid_thw") is not None
++                    ):
++                        # Qwen4VLProcessor has no _get_num_multimodal_tokens.
++                        # Reuse its actual resized grid and keep the agent's text IDs.
++                        merge = self._processor.image_processor.merge_size
++                        counts = (
++                            ret["image_grid_thw"].prod(-1) // (merge * merge)
++                        ).tolist()
++                    else:
++                        counts = self.resolve_image_token_counts(raw_images)
+                     image_placeholder_token_id = mm_tokens.image_token_id
+                     if image_placeholder_token_id is None:
+                         raise ValueError(
 diff --git a/python/sglang/srt/observability/metrics_collector.py b/python/sglang/srt/observability/metrics_collector.py
 index 01e7aba..3f43369 100644
 --- a/python/sglang/srt/observability/metrics_collector.py

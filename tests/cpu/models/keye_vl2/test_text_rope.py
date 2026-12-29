@@ -17,7 +17,7 @@ import torch
 
 @pytest.fixture(scope="module")
 def provider_type() -> type:
-    pytest.importorskip("megatron.bridge")
+    # Importing the provider package registers KeyeBridge; keep it out of collection.
     from relax.models.keye_vl2.provider import KeyeModelProvider
 
     return KeyeModelProvider

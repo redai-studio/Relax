@@ -561,11 +561,26 @@ def _fused_moe_targets(
         axis = 0 if gate_or_up else 1
         expected = shape.copy()
         expected[axis] *= module.moe_tp_size
-        if source_shape != expected:
-            _reject(hf)
-            continue
         offset = [0, 0]
         offset[axis] = module.moe_tp_rank * shape[axis]
+        if source_shape != expected:
+            # TRT-LLM's BF16 loader uses the padded TP stride, including
+            # whole zero-only ranks (e.g. 1536 / TP8 rounds 192 to 256).
+            # Never send into padding or treat it as a logical source slice.
+            if not (
+                method_name == "UnquantizedFusedMoEMethod"
+                and getattr(module, "use_flashinfer_trtllm_moe", False)
+                and getattr(module, "use_padded_loading", False)
+                and source_shape[1 - axis] == expected[1 - axis]
+                and 0 < source_shape[axis] < expected[axis]
+                and source_shape[axis] % module.moe_tp_size == 0
+                and (source_shape[axis] // module.moe_tp_size + 127) // 128 * 128 == shape[axis]
+                and source_shape[axis] % shape[axis] == 0
+            ):
+                _reject(hf)
+                continue
+            if offset[axis] >= source_shape[axis]:
+                continue
         dest_row = (projection == ("w1" if swap else "w3")) * shape[0] if gate_or_up else 0
         itemsize = param.element_size()
         nbytes = param.numel() * itemsize
@@ -591,6 +606,65 @@ def _fused_moe_targets(
 _bf16_fused_moe_targets = _fused_moe_targets
 
 
+_EMBED_WEIGHT_SUFFIXES = ("embed_tokens.weight", "word_embeddings.weight", "tok_embeddings.weight")
+_HEAD_WEIGHT_SUFFIXES = ("lm_head.weight", "shared_head.head.weight")
+
+
+def _matches_weight_suffix(name: str, suffixes: tuple[str, ...]) -> bool:
+    return any(name == suffix or name.endswith("." + suffix) for suffix in suffixes)
+
+
+def _model_ties_word_embeddings(model: torch.nn.Module) -> bool:
+    cfg = getattr(model, "config", None)
+    text_cfg = getattr(cfg, "text_config", None) or getattr(getattr(model, "language_model", None), "config", None)
+    tie_flags = [
+        bool(val)
+        for c in (cfg, text_cfg)
+        if c is not None and (val := getattr(c, "tie_word_embeddings", None)) is not None
+    ]
+    return not tie_flags or any(tie_flags)
+
+
+def _unshared_draft_logical_rejections(
+    model: torch.nn.Module,
+    params: Mapping[str, torch.nn.Parameter],
+    candidate_specs: Mapping[str, Mapping[str, Any]],
+    draft_models: Sequence[torch.nn.Module],
+) -> set[str]:
+    """Reject embed/lm_head keys from target-only Shard P2P when an attached
+    draft runner owns an unshared copy (e.g. PP > 1 draft embedding or a
+    cloned hot_token_id lm_head) so native fallback updates both runners."""
+    if not draft_models:
+        return set()
+    target_storage_ptrs = {p.untyped_storage().data_ptr() for p in params.values() if p.numel() > 0}
+    unshared_embed = False
+    unshared_head = False
+    for draft_model in draft_models:
+        for d_name, d_param in draft_model.named_parameters(remove_duplicate=False):
+            if d_param.numel() == 0:
+                continue
+            if d_param.untyped_storage().data_ptr() in target_storage_ptrs:
+                continue
+            if _matches_weight_suffix(d_name, _EMBED_WEIGHT_SUFFIXES):
+                unshared_embed = True
+            elif _matches_weight_suffix(d_name, _HEAD_WEIGHT_SUFFIXES):
+                unshared_head = True
+    if not (unshared_embed or unshared_head):
+        return set()
+    reject_embed = unshared_embed or (
+        unshared_head
+        and not any(_matches_weight_suffix(hf, _HEAD_WEIGHT_SUFFIXES) for hf in candidate_specs)
+        and _model_ties_word_embeddings(model)
+    )
+    out: set[str] = set()
+    for hf in candidate_specs:
+        if reject_embed and _matches_weight_suffix(hf, _EMBED_WEIGHT_SUFFIXES):
+            out.add(hf)
+        elif unshared_head and _matches_weight_suffix(hf, _HEAD_WEIGHT_SUFFIXES):
+            out.add(hf)
+    return out
+
+
 @torch.no_grad()
 def describe_target_regions_with_rejections(
     model: torch.nn.Module,
@@ -598,6 +672,7 @@ def describe_target_regions_with_rejections(
     candidate_specs: Mapping[str, Mapping[str, Any]],
     *,
     valid_tp_pairs: set[tuple[int, int]] | None = None,
+    draft_models: Sequence[torch.nn.Module] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Resolve address-free target regions AND record any logical params owned
     by this rank that failed direct eligibility so no peer partially syncs
@@ -610,13 +685,19 @@ def describe_target_regions_with_rejections(
     modules = dict(model.named_modules(remove_duplicate=False))
     has_accel = any(_is_accel_device(p.device) for p in params.values())
     aliased = _find_aliased_params(model, params, modules, candidate_specs)
+    active_drafts = (
+        tuple(draft_models)
+        if draft_models is not None
+        else tuple(getattr(model, "_relax_shard_p2p_draft_models", ()) or ())
+    )
+    draft_rejected = _unshared_draft_logical_rejections(model, params, candidate_specs, active_drafts)
 
     results: list[dict[str, Any]] = []
-    rejected: set[str] = set()
+    rejected: set[str] = set(draft_rejected)
     # 1. Ordinary BF16/FP8 TP / GDN / QKV / Merged MLP / VocabParallelEmbedding / ParallelLMHead / Replicated
     #    (skip `.experts.` routed-expert candidates handled exclusively by `_fused_moe_targets`).
     for hf, spec in sorted(candidate_specs.items()):
-        if ".experts." in hf:
+        if ".experts." in hf or hf in draft_rejected:
             continue
         mapping = target_parameter(model, hf)
         if mapping is None:
@@ -632,18 +713,8 @@ def describe_target_regions_with_rejections(
             if (name.endswith("embed_tokens.weight") or name.endswith("word_embeddings.weight")) and not any(
                 c.endswith("lm_head.weight") for c in candidate_specs
             ):
-                if any(p_name.endswith("lm_head.weight") for p_name in params):
-                    cfg = getattr(model, "config", None)
-                    text_cfg = getattr(cfg, "text_config", None) or getattr(
-                        getattr(model, "language_model", None), "config", None
-                    )
-                    tie_flags = [
-                        bool(val)
-                        for c in (cfg, text_cfg)
-                        if c is not None and (val := getattr(c, "tie_word_embeddings", None)) is not None
-                    ]
-                    if not tie_flags or any(tie_flags):
-                        rejected.add(hf)
+                if any(p_name.endswith("lm_head.weight") for p_name in params) and _model_ties_word_embeddings(model):
+                    rejected.add(hf)
             continue
         if name in aliased:
             rejected.add(hf)
@@ -1408,14 +1479,17 @@ def tensor_bitwise_fingerprint(tensor: torch.Tensor) -> list[int]:
 
 def _handle_fingerprints(model: torch.nn.Module, tp_rank: int) -> dict[str, Any]:
     """Return fast device-native bitwise fingerprints for all CUDA/NPU
-    parameters (~0.15s, 0 CPU copies).
+    parameters (~0.15s, 0 CPU copies), including attached draft runner
+    parameters under ``draft.*`` when speculative decoding is active.
 
     CPU-offloaded host tables (e.g., Qwen4ExpPinnedHostEmbedding) are never
     touched by Shard P2P and are skipped when accelerator parameters are present
     so audit RPCs do not block hashing tens of GB in host memory.
     """
     params = list(model.named_parameters())
-    accel_types = {p.device.type for _, p in params if _is_accel_device(p.device)}
+    draft_models = tuple(getattr(model, "_relax_shard_p2p_draft_models", ()) or ())
+    draft_params = [list(draft_model.named_parameters()) for draft_model in draft_models]
+    accel_types = {p.device.type for plist in (params, *draft_params) for _, p in plist if _is_accel_device(p.device)}
     for dev_type in accel_types:
         _accel_module(dev_type).synchronize()
     has_accel = bool(accel_types)
@@ -1424,20 +1498,29 @@ def _handle_fingerprints(model: torch.nn.Module, tp_rank: int) -> dict[str, Any]
         if has_accel and not _is_accel_device(param.device):
             continue
         fps[name] = tensor_bitwise_fingerprint(param)
+    for draft_idx, plist in enumerate(draft_params):
+        prefix = "draft." if draft_idx == 0 else f"draft{draft_idx}."
+        for name, param in plist:
+            if has_accel and not _is_accel_device(param.device):
+                continue
+            fps[f"{prefix}{name}"] = tensor_bitwise_fingerprint(param)
     return {"tp_rank": tp_rank, "fingerprints": fps}
 
 
-def _handle_zero_params(model: torch.nn.Module, tp_rank: int) -> dict[str, Any]:
-    """Zero all CUDA/NPU model parameters in-place before Shard P2P consistency-
-    check pass (preserving CPU-offloaded host tables untouched by Shard P2P and
-    restoring MXFP4 pristine synthetic biases / `_UE8M0_ONE` scale padding that
-    native loading does not overwrite)."""
-    params = list(model.named_parameters())
-    accel_types = {p.device.type for _, p in params if _is_accel_device(p.device)}
-    has_accel = bool(accel_types)
+def _zero_model_params(model: torch.nn.Module, *, has_accel: bool) -> int:
     count = 0
-    for _, param in params:
+    hy4 = type(model).__name__ == "HYV4FlashForConditionalGeneration"
+    for name, param in model.named_parameters():
         if has_accel and not _is_accel_device(param.device):
+            continue
+        # HY4 restores these assets solely from the base checkpoint. Keep
+        # them in both fingerprints, but never erase them between passes.
+        if hy4 and (
+            name.startswith("visual.")
+            or name.endswith(
+                (".engram_layer.multi_head_embedding.weight", ".engram_layer.multi_head_embedding.weight_scale_inv")
+            )
+        ):
             continue
         param.detach().zero_()
         count += 1
@@ -1452,6 +1535,18 @@ def _handle_zero_params(model: torch.nn.Module, tp_rank: int) -> dict[str, Any]:
                 sparam = getattr(mod, sname, None)
                 if isinstance(sparam, torch.nn.Parameter) and (not has_accel or _is_accel_device(sparam.device)):
                     sparam.detach().fill_(_UE8M0_ONE)
+    return count
+
+
+def _handle_zero_params(model: torch.nn.Module, tp_rank: int, *, zero_draft: bool = False) -> dict[str, Any]:
+    """Zero all CUDA/NPU model parameters in-place before Shard P2P consistency-
+    check pass (preserving CPU-offloaded host tables untouched by Shard P2P and
+    restoring MXFP4 pristine synthetic biases / `_UE8M0_ONE` scale padding that
+    native loading does not overwrite)."""
+    active_models = (model, *(getattr(model, "_relax_shard_p2p_draft_models", ()) or ())) if zero_draft else (model,)
+    accel_types = {p.device.type for m in active_models for _, p in m.named_parameters() if _is_accel_device(p.device)}
+    has_accel = bool(accel_types)
+    count = sum(_zero_model_params(m, has_accel=has_accel) for m in active_models)
     for dev_type in accel_types:
         _accel_module(dev_type).synchronize()
     return {"tp_rank": tp_rank, "zeroed": count}
@@ -1480,7 +1575,7 @@ def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]])
             reply["pp_rank"] = pp_rank
             reply["local_rank"] = local_rank
         elif op == "zero_params":
-            reply = _handle_zero_params(model, tp_rank)
+            reply = _handle_zero_params(model, tp_rank, zero_draft=bool(cmd.get("zero_draft", False)))
         elif op == "retire":
             state = getattr(model, "_relax_shard_p2p_state", None)
             if state is not None:
@@ -1529,14 +1624,40 @@ def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]])
     model._relax_shard_p2p_reply = json.dumps({"op": op, "replies": replies}, separators=(",", ":"))
 
 
-def _resolve_manager_models(manager: Any) -> tuple[Any, ...]:
+def _resolve_target_and_draft_models(manager: Any) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
     selector = getattr(manager, "_select_runners", None)
     if callable(selector):
-        return tuple(runner.weight_updater.get_model() for _, runner in selector("all"))
-    models = []
-    if hasattr(manager, "tp_worker") and hasattr(manager.tp_worker, "model_runner"):
-        models.append(manager.tp_worker.model_runner.model)
-    return tuple(models)
+        targets = tuple(runner.weight_updater.get_model() for _, runner in selector("target"))
+        drafts = tuple(runner.weight_updater.get_model() for _, runner in selector("draft"))
+        return targets, drafts
+    targets = (
+        [manager.tp_worker.model_runner.model]
+        if hasattr(manager, "tp_worker") and hasattr(manager.tp_worker, "model_runner")
+        else []
+    )
+    draft_worker = getattr(manager, "draft_worker", None)
+    drafts: list[Any] = []
+    if draft_worker is not None:
+        inner = getattr(draft_worker, "_draft_worker", None)
+        runners: list[Any] = []
+        for owner in (draft_worker, inner):
+            if owner is None:
+                continue
+            runners.extend(getattr(owner, "draft_runners", None) or ())
+            for attr in ("model_runner", "draft_model_runner", "draft_runner"):
+                if (runner := getattr(owner, attr, None)) is not None:
+                    runners.append(runner)
+        seen: set[int] = set()
+        for runner in runners:
+            if (model := getattr(runner, "model", None)) is not None and id(model) not in seen:
+                seen.add(id(model))
+                drafts.append(model)
+    return tuple(targets), tuple(drafts)
+
+
+def _resolve_manager_models(manager: Any) -> tuple[Any, ...]:
+    targets, drafts = _resolve_target_and_draft_models(manager)
+    return targets + drafts
 
 
 def install_reply_forwarder(manager_type: type | None = None) -> None:
@@ -1552,9 +1673,12 @@ def install_reply_forwarder(manager_type: type | None = None) -> None:
 
     @wraps(original)
     def wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
-        models = _resolve_manager_models(self)
+        targets, drafts = _resolve_target_and_draft_models(self)
+        models = targets + drafts
         for model in models:
             model.__dict__.pop("_relax_shard_p2p_reply", None)
+        for model in targets:
+            model._relax_shard_p2p_draft_models = drafts
         try:
             result = original(self, *args, **kwargs)
             replies = [r for model in models if (r := model.__dict__.pop("_relax_shard_p2p_reply", None)) is not None]
@@ -1564,6 +1688,8 @@ def install_reply_forwarder(manager_type: type | None = None) -> None:
         finally:
             for model in models:
                 model.__dict__.pop("_relax_shard_p2p_reply", None)
+            for model in targets:
+                model.__dict__.pop("_relax_shard_p2p_draft_models", None)
 
     wrapped._relax_shard_p2p_reply_forwarder = True
     manager_type.update_weights_from_tensor = wrapped

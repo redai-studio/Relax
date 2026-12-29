@@ -14,7 +14,6 @@ fall back to the sole "__default__" instance (the legacy single-model config).
 import asyncio
 import time
 from argparse import Namespace
-from itertools import cycle
 from typing import Any
 
 import httpx
@@ -25,6 +24,7 @@ from pydantic import BaseModel, Field, model_validator
 from ray import serve
 from ray.serve.schema import LoggingConfig
 
+from relax.backends.sglang.genrm_router import GenRMRoute, prepare_chat_request
 from relax.components.base import Base
 from relax.components.rollout_judge_backend import JudgeGenerationError, RolloutJudgeBackend
 from relax.components.scale_api import (
@@ -149,38 +149,34 @@ class GenRMScaleInRequest(GenRMScaleRequest, ScaleInAPIRequest):
         return self
 
 
-class _EngineCacheState:
-    """Per-instance round-robin cache over a GenRMManager's live engine list.
-
-    Isolated per route_key so a dead/rebuilt engine on one instance never
-    perturbs another instance's cycle.
-    """
+class _RouteCache:
+    """Resolve one manager-owned endpoint per instance without blocking Serve."""
 
     def __init__(self) -> None:
-        self.hosts_ports: list | None = None
-        self.cycle: Any | None = None
-        self.refreshed_at: float = 0.0
+        self._lock = asyncio.Lock()
+        self._retry_after = 0.0
+        self._route: GenRMRoute | None = None
 
-    def invalidate(self) -> None:
-        now = time.monotonic()
-        if now - self.refreshed_at < Envs.GENRM_ENGINE_CACHE_REFRESH_COOLDOWN_S:
-            return
-        self.hosts_ports = None
+    async def get(self, manager: Any) -> GenRMRoute:
+        async with self._lock:
+            if self._route is not None:
+                return self._route
+            if time.monotonic() < self._retry_after:
+                raise RuntimeError("GenRM router discovery is cooling down")
+            try:
+                self._route = await manager.get_genrm_route.remote()
+            except GenRMUnavailable:
+                # A normal offload window must not delay the first request after onload.
+                raise
+            except Exception:
+                self._retry_after = time.monotonic() + Envs.GENRM_ENGINE_CACHE_REFRESH_COOLDOWN_S
+                raise
+            return self._route
 
-    def needs_refresh(self) -> bool:
-        if self.hosts_ports is None:
-            return True
-        if self.hosts_ports:
-            return False
-        return time.monotonic() - self.refreshed_at >= Envs.GENRM_ENGINE_CACHE_REFRESH_COOLDOWN_S
-
-    def refresh(self, hosts_ports: list) -> None:
-        self.refreshed_at = time.monotonic()
-        # Swap the list and its cycle together: the manager compacts the list
-        # over dead engines, so a cycle built for the old length would hand
-        # back an out-of-range index.
-        self.cycle = cycle(range(len(hosts_ports)))
-        self.hosts_ports = hosts_ports
+    def invalidate(self, route: GenRMRoute) -> None:
+        # An older failed request must not discard a newly resolved endpoint.
+        if self._route is route:
+            self._route = None
 
 
 @serve.deployment(
@@ -257,7 +253,7 @@ class GenRM(Base):
             from relax.distributed.ray.judge_weight_state import get_judge_weight_state
             from relax.utils.utils import get_serve_url
 
-            self.genrm_managers, self.instance_specs, self.tokenizers, self._engine_caches = {}, {}, {}, {}
+            self.genrm_managers, self.instance_specs, self.tokenizers, self._routes = {}, {}, {}, {}
             self.rollout_backend = RolloutJudgeBackend(
                 self._http_client,
                 get_judge_weight_state(config._genrm_rollout_state_name),
@@ -272,7 +268,7 @@ class GenRM(Base):
         # Legacy single-instance configurations resolve to the sole default manager.
         self.genrm_managers = create_genrm_managers(config, pg, runtime_env=runtime_env)
         self.instance_specs = config._genrm_instances_resolved
-        self._engine_caches: dict[str, _EngineCacheState] = {key: _EngineCacheState() for key in self.genrm_managers}
+        self._routes: dict[str, _RouteCache] = {key: _RouteCache() for key in self.genrm_managers}
         self._logger.info(f"GenRM service initialized successfully: instances={list(self.genrm_managers)}")
 
         # Load one tokenizer per instance -- distinct instances may be distinct
@@ -356,13 +352,29 @@ class GenRM(Base):
 
     @app.post("/v1/chat/completions")
     async def chat_completions(self, request: Request) -> dict[str, Any]:
-        if self.rollout_backend is None:
-            raise HTTPException(status_code=404, detail="OpenAI Judge forwarding requires the rollout backend")
+        """Forward non-streaming OpenAI chat. For dedicated judges, select the instance
+        with route_key and optionally provide X-SMG-Routing-Key for replica affinity.
+        """
         try:
             payload = await request.json()
         except ValueError as error:
-            raise HTTPException(status_code=400, detail="Invalid rollout Judge request") from error
-        return await self._rollout_chat(payload)
+            raise HTTPException(status_code=400, detail="Invalid Judge request") from error
+        if self.rollout_backend is not None:
+            return await self._rollout_chat(payload)
+        if self._elastic:
+            raise HTTPException(status_code=404, detail="Use /generate for elastic GenRM")
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Expected a chat request")
+        route_key = payload.pop("route_key", None)
+        if route_key is not None and not isinstance(route_key, str):
+            raise HTTPException(status_code=422, detail="Invalid GenRM route_key")
+        try:
+            key = self._resolve_instance_key(route_key)
+        except RuntimeError as error:
+            raise HTTPException(status_code=422, detail="Unknown GenRM route_key") from error
+        return await self._post_generation(
+            key, "/v1/chat/completions", payload, routing_key=request.headers.get("X-SMG-Routing-Key")
+        )
 
     def _resolve_instance_key(self, route_key: str | None) -> str:
         if route_key is None and len(self.genrm_managers) == 1:
@@ -374,26 +386,6 @@ class GenRM(Base):
             )
         return key
 
-    def _pick_engine(self, route_key: str | None) -> tuple[str, int, str, int]:
-        """Round-robin one live engine of the instance selected by
-        ``route_key``, refreshing that instance's cache if it was dropped."""
-        key = self._resolve_instance_key(route_key)
-        cache = self._engine_caches[key]
-        if cache.needs_refresh():
-            hosts_ports = ray.get(self.genrm_managers[key].get_engine_hosts_ports.remote())
-            cache.refresh(hosts_ports)
-
-        hosts_ports = cache.hosts_ports
-        if not hosts_ports:
-            raise RuntimeError(f"No genRM engines available for instance '{key}'")
-
-        # Thread-safe round-robin via itertools.cycle (next() is atomic in CPython).
-        # Re-read the local alias, not cache.*, so a concurrent invalidation
-        # can't make the index and the list disagree.
-        idx = next(cache.cycle) % len(hosts_ports)
-        host, port = hosts_ports[idx]
-        return key, idx, host, port
-
     async def _encode_text_messages(self, key: str, messages: list[dict], chat_template_kwargs: dict) -> list[int]:
         # Keep synchronous template rendering and tokenization off the replica's event loop.
         return await asyncio.to_thread(encode_generation_ids, self.tokenizers[key], messages, **chat_template_kwargs)
@@ -402,10 +394,7 @@ class GenRM(Base):
         self, route_key: str | None, messages: list[dict], sampling_params: dict | None = None
     ) -> str:
         """Generate judge text on an engine of the selected instance."""
-        if self._elastic:
-            key = self._resolve_instance_key(route_key)
-        else:
-            key, _, host, port = self._pick_engine(route_key)
+        key = self._resolve_instance_key(route_key)
         sampling_config = self.instance_specs[key]["sampling_config"]
         chat_template_kwargs = sampling_config.get("chat_template_kwargs", {}) or {}
         defaults = {
@@ -437,63 +426,75 @@ class GenRM(Base):
             input_ids = await self._encode_text_messages(key, messages, chat_template_kwargs)
             payload = {"input_ids": input_ids, "sampling_params": sampling}
 
-        # Retry transient resets (transport-level or 5xx) with short backoff so
-        # bursty colocate contention doesn't surface as a 500; 4xx is a client bug
-        # (terminal) and a cancellation (caller timeout) is never retried.
-        # Serve→engine retry attempts for transient resets (ReadError / 5xx under
-        # bursty colocate contention), absorbing them before they surface as a 500
-        # to the client. Set 1 to disable.
-        retry_attempts = Envs.GENRM_ENGINE_RETRY_ATTEMPTS
-        for attempt in range(1, retry_attempts + 1):
-            try:
-                if self._elastic:
-                    async with genrm_request_lease(self.genrm_managers[key]) as lease:
-                        lease.dispatched = True
-                        try:
-                            resp = await self._http_client.post(
-                                f"{lease.url}{path}",
-                                json={**payload, "rid": lease.request_id},
-                                headers={"x-relax-genrm-rid": lease.request_id},
-                            )
-                            resp.raise_for_status()
-                        except httpx.HTTPStatusError as error:
-                            if not lease.observe_error(error):
-                                raise
-                        else:
-                            output = resp.json()
-                            if lease.observe_response(output) != "abort":
-                                break
-                    raise HTTPException(
-                        status_code=503, detail="GenRM generation was interrupted", headers={"Retry-After": "1"}
-                    )
-                else:
-                    resp = await self._http_client.post(f"http://{host}:{port}{path}", json=payload)
-                    resp.raise_for_status()
-                    output = resp.json()
-                    break
-            except GenRMUnavailable as e:
-                raise HTTPException(status_code=503, detail=str(e), headers={"Retry-After": "1"}) from e
-            except httpx.HTTPError as e:
-                status = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else 0
-                if 400 <= status < 500:
-                    # SGLang validation errors can include the original messages or image data.
-                    raise HTTPException(status_code=status, detail="GenRM engine rejected the request") from e
-                if (status == 0 or status >= 500) and attempt < retry_attempts:
-                    # A transport error means this engine may be gone and its
-                    # replacement will come back on a different port, so drop the
-                    # cache and re-pick — retrying the same dead host is useless.
-                    if not self._elastic:
-                        if status == 0:
-                            self._engine_caches[key].invalidate()
-                        _, _, host, port = self._pick_engine(route_key)
-                    await asyncio.sleep(0.3 * attempt)
-                    continue
-                raise
-        else:
-            raise RuntimeError("GenRM retry limit must be positive")
+        output = await self._post_generation(key, path, payload)
         if has_image:
             return output["choices"][0]["message"]["content"] or ""
         return output.get("text", "")
+
+    async def _post_generation(
+        self, key: str, path: str, payload: dict[str, Any], *, routing_key: str | None = None
+    ) -> dict[str, Any]:
+        attempts = max(1, Envs.GENRM_ENGINE_RETRY_ATTEMPTS)
+        for attempt in range(1, attempts + 1):
+            try:
+                if self._elastic:
+                    return await self._post_leased(key, path, payload)
+                return await self._post_to_router(key, path, payload, routing_key)
+            except GenRMUnavailable as error:
+                raise HTTPException(status_code=503, detail=str(error), headers={"Retry-After": "1"}) from error
+            except httpx.HTTPStatusError as error:
+                status = error.response.status_code
+                if 400 <= status < 500:
+                    # Validation errors can contain the messages or image data.
+                    raise HTTPException(status_code=status, detail="GenRM engine rejected the request") from error
+                if status < 500 or attempt == attempts:
+                    raise
+            except httpx.TransportError:
+                if attempt == attempts:
+                    raise
+            await asyncio.sleep(0.3 * attempt)
+        raise RuntimeError("GenRM retry budget exhausted")
+
+    async def _post_to_router(
+        self, key: str, path: str, payload: dict[str, Any], routing_key: str | None
+    ) -> dict[str, Any]:
+        cache = self._routes[key]
+        route = await cache.get(self.genrm_managers[key])
+        if path == "/v1/chat/completions":
+            try:
+                payload = prepare_chat_request(payload, route.model)
+            except ValueError as error:
+                raise HTTPException(status_code=400, detail=str(error)) from error
+        try:
+            response = await self._http_client.post(route.url + path, json=payload, headers=route.headers(routing_key))
+        except httpx.TransportError:
+            cache.invalidate(route)
+            raise
+        if route.inactive(response):
+            cache.invalidate(route)
+            raise GenRMUnavailable("GenRM router is temporarily inactive")
+        response.raise_for_status()
+        return response.json()
+
+    async def _post_leased(self, key: str, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        # Elastic scale-in must be able to fence the exact replica that accepted a request.
+        async with genrm_request_lease(self.genrm_managers[key]) as lease:
+            lease.dispatched = True
+            try:
+                resp = await self._http_client.post(
+                    f"{lease.url}{path}",
+                    json={**payload, "rid": lease.request_id},
+                    headers={"x-relax-genrm-rid": lease.request_id},
+                )
+                resp.raise_for_status()
+            except httpx.HTTPStatusError as error:
+                if not lease.observe_error(error):
+                    raise
+            else:
+                output = resp.json()
+                if lease.observe_response(output) != "abort":
+                    return output
+        raise HTTPException(status_code=503, detail="GenRM generation was interrupted", headers={"Retry-After": "1"})
 
     def _scale_manager(self, model_name: str | None) -> tuple[str, Any]:
         try:
@@ -698,7 +699,7 @@ class GenRM(Base):
     def invalidate_engine_cache(self) -> None:
         """Discard the previous slot ownership even within the failure
         cooldown."""
-        self._engine_caches = {key: _EngineCacheState() for key in self.genrm_managers}
+        self._routes = {key: _RouteCache() for key in self.genrm_managers}
 
     def get_genrm_manager(self, route_key: str | None = None) -> Any:
         """Get one GenRM manager by route key.

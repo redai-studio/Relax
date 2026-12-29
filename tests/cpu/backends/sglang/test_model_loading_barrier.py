@@ -19,6 +19,9 @@ from unittest.mock import patch
 import pytest
 import torch.distributed as dist
 
+from relax.backends.sglang import sglang_engine
+from relax.distributed.replay_manager.backend.sglang import run_reference_detokenizer
+
 
 def _scheduler_barrier_child(entrypoint, rank, rendezvous, entered, release, results, references):
     phase = "imports"
@@ -97,9 +100,6 @@ def _scheduler_barrier_child(entrypoint, rank, rendezvous, entered, release, res
 
 @pytest.mark.parametrize("references", [False, True], ids=["ordinary", "reference-publication"])
 def test_scheduler_loading_timeout_reaches_straggler_barrier(monkeypatch, tmp_path, references):
-    pytest.importorskip("sglang.srt.model_executor.model_runner_components.load_model_utils", exc_type=ImportError)
-    from relax.backends.sglang import sglang_engine
-
     monkeypatch.setenv("RELAX_MODEL_LOADING_TIMEOUT_S", "5")
     monkeypatch.setenv("RELAX_OPTIMIZE_ROUTING_REPLAY", "0")
     context = multiprocessing.get_context("spawn")
@@ -108,8 +108,6 @@ def test_scheduler_loading_timeout_reaches_straggler_barrier(monkeypatch, tmp_pa
 
     def launch(_server_args, *, run_scheduler_process_func=None, run_detokenizer_process_func=None):
         if references:
-            from relax.distributed.replay_manager.backend.sglang import run_reference_detokenizer
-
             assert run_detokenizer_process_func is run_reference_detokenizer
         for rank in range(2):
             process = context.Process(
