@@ -88,14 +88,17 @@ class MegatronConsumer(Consumer):
         routers = {id(model): [] for model in models}
         has_media = "mm_embedding" in self.kinds
         has_moe = "moe" in self.kinds
+        capture_layers = _moe_capture_layers(args, models) if has_moe else args.num_layers
         if has_moe:
-            for chunk, layer, router in local_moe_routers(models, args.num_layers):
+            for chunk, layer, router in local_moe_routers(models, capture_layers):
                 routers[id(models[chunk])].append((chunk, layer, router))
 
         if not self.manager.uses_references:
 
             def bind_full(model: Any, batch: dict) -> None:
-                bind_full_moe_batch(args, batch, routers[id(model)], batch["unconcat_tokens"])
+                bind_full_moe_batch(
+                    args, batch, routers[id(model)], batch["unconcat_tokens"], num_layers=capture_layers
+                )
 
             return bind_full
 
@@ -110,7 +113,9 @@ class MegatronConsumer(Consumer):
             if not has_moe:
                 return bind_media
 
-        layouts = {model_id: _moe_layout(args, layers) for model_id, layers in routers.items()}
+        layouts = {
+            model_id: _moe_layout(args, layers, capture_layers=capture_layers) for model_id, layers in routers.items()
+        }
         cache = ConsumerTensorCache(self.manager.config.materialization_bytes)
         device = device_utils.make_current_torch_device()
 
@@ -352,25 +357,45 @@ def _local_layer_ranges(models: Any) -> Iterator[tuple[Any, range]]:
         yield config, range(offset, offset + get_num_layers_to_build(config, vp_stage=vp_stage))
 
 
-def _uses_split_hybrid_replay_columns(model: Any, num_layers: int) -> bool:
+def _is_split_hybrid_decoder(model: Any) -> tuple[bool, int | None]:
     while hasattr(model, "module"):
         model = model.module
     decoder = getattr(getattr(model, "language_model", model), "decoder", None)
     config = getattr(decoder, "config", None)
-    if getattr(config, "num_layers", None) != 2 * num_layers:
-        return False
+    config_layers = getattr(config, "num_layers", None)
 
-    # Qwen3.5 and DSv4 pair one attention and one MoE sublayer per HF
-    # block. PP/VPP stages contain whole pairs, and capture has one column per block.
-    mixers = (
-        ("W", "C", "H") if getattr(config, "experimental_attention_variant", None) == "dsv4_hybrid" else ("G", "*")
-    )
+    # Qwen3.5, DSv4, and GLM-5.3-Flash pair one attention and one FFN sublayer
+    # per HF block. PP/VPP stages contain whole pairs, and capture has one column per block.
     layer_types = getattr(decoder, "layer_type_list", ())
-    return (
-        bool(layer_types)
-        and len(layer_types) % 2 == 0
-        and all(mixer in mixers and expert == "E" for mixer, expert in zip(layer_types[::2], layer_types[1::2]))
-    )
+    if not layer_types or len(layer_types) % 2 != 0:
+        return False, config_layers
+    if getattr(config, "experimental_attention_variant", None) == "dsv4_hybrid":
+        mixers, ffns = ("W", "C", "H"), ("E",)
+    elif any(layer in ("K", "D") for layer in layer_types[::2]):
+        mixers, ffns = ("K", "D"), ("-", "E")
+    else:
+        mixers, ffns = ("G", "*"), ("E",)
+    is_split = all(mixer in mixers and ffn in ffns for mixer, ffn in zip(layer_types[::2], layer_types[1::2]))
+    return is_split, config_layers
+
+
+def _moe_capture_layers(args: Any, models: Any) -> int:
+    """Resolve logical HF capture layers even when Megatron's validate_args
+    expanded args.num_layers to the split-hybrid physical count."""
+    override = getattr(args, "routing_replay_num_layers", None)
+    if override:
+        return int(override)
+    num_layers = int(args.num_layers)
+    for model in models:
+        is_split, config_layers = _is_split_hybrid_decoder(model)
+        if is_split and config_layers == num_layers and num_layers % 2 == 0:
+            return num_layers // 2
+    return num_layers
+
+
+def _uses_split_hybrid_replay_columns(model: Any, num_layers: int) -> bool:
+    is_split, config_layers = _is_split_hybrid_decoder(model)
+    return is_split and config_layers == 2 * num_layers
 
 
 def local_moe_routers(models: Any, num_layers: int) -> Iterator[tuple[int, int, "RoutingReplay"]]:
@@ -400,21 +425,22 @@ def local_moe_routers(models: Any, num_layers: int) -> Iterator[tuple[int, int, 
             yield chunk, layer, replay
 
 
-def bind_full_moe_batch(args: Any, batch: dict, routers: list, tokens: list[torch.Tensor]) -> None:
+def bind_full_moe_batch(
+    args: Any, batch: dict, routers: list, tokens: list[torch.Tensor], *, num_layers: int | None = None
+) -> None:
     """Bind dense capture rows with exactly the same token packing as
     references."""
     if not routers:
         return
-    rows = [
-        row.reshape(row.shape[0], args.num_layers, args.moe_router_topk) for row in batch["rollout_routed_experts"]
-    ]
+    capture_layers = args.num_layers if num_layers is None else num_layers
+    rows = [row.reshape(row.shape[0], capture_layers, args.moe_router_topk) for row in batch["rollout_routed_experts"]]
     lengths = [len(sample) for sample in tokens]
     if any(row.shape[0] != size - 1 for row, size in zip(rows, lengths, strict=True)):
         raise ValueError("MoE replay row count differs from training tokens")
 
     def pad(value: torch.Tensor, count: int) -> torch.Tensor:
-        shape = (count, args.num_layers, args.moe_router_topk)
-        padding = torch.arange(count * args.num_layers * args.moe_router_topk, device=value.device, dtype=value.dtype)
+        shape = (count, capture_layers, args.moe_router_topk)
+        padding = torch.arange(count * capture_layers * args.moe_router_topk, device=value.device, dtype=value.dtype)
         return torch.cat((value, padding.reshape(shape) % args.num_experts))
 
     packed = pack_token_rows(
@@ -430,9 +456,13 @@ def bind_full_moe_batch(args: Any, batch: dict, routers: list, tokens: list[torc
         router.record(packed[:, layer])
 
 
-def _moe_layout(args: Any, routers: Iterable[tuple[int, int, "RoutingReplay"]]) -> ConsumerModelLayout:
+def _moe_layout(
+    args: Any, routers: Iterable[tuple[int, int, "RoutingReplay"]], capture_layers: int | None = None
+) -> ConsumerModelLayout:
     bindings = tuple(ConsumerLayerBinding(layer, router.channel) for _, layer, router in routers)
-    return ConsumerModelLayout("moe", args.moe_router_topk, args.num_layers, bindings)
+    return ConsumerModelLayout(
+        "moe", args.moe_router_topk, args.num_layers if capture_layers is None else capture_layers, bindings
+    )
 
 
 def _bind_microbatch(
@@ -493,7 +523,8 @@ def streaming_moe_replay(args: Any, models: Any, partition: str) -> Callable[[An
 def fill_full_moe_replay(actor: Any, data_iterator: list, num_microbatches: list[int], batch: dict) -> None:
     if "rollout_routed_experts" not in batch:
         raise ValueError("rollout_routed_experts is required in rollout_data when use_rollout_routing_replay is set.")
-    routers = list(local_moe_routers(actor.model, actor.args.num_layers))
+    capture_layers = _moe_capture_layers(actor.args, actor.model)
+    routers = list(local_moe_routers(actor.model, capture_layers))
     keys = ["rollout_routed_experts", "tokens"]
     if actor.args.qkv_format == "bshd":
         keys.append("max_seq_lens")
@@ -504,7 +535,7 @@ def fill_full_moe_replay(actor: Any, data_iterator: list, num_microbatches: list
     try:
         for _ in range(sum(num_microbatches)):
             microbatch = data_iterator[0].get_next(keys)
-            bind_full_moe_batch(actor.args, microbatch, routers, microbatch["tokens"])
+            bind_full_moe_batch(actor.args, microbatch, routers, microbatch["tokens"], num_layers=capture_layers)
         del batch["rollout_routed_experts"]
     finally:
         for iterator in data_iterator:
@@ -521,7 +552,8 @@ def fill_reference_replay(
 ) -> None:
     if kind != "moe":
         raise ValueError("The built-in selection consumer handles MoE routes only")
-    layout = _moe_layout(actor.args, local_moe_routers(actor.model, actor.args.num_layers))
+    capture_layers = _moe_capture_layers(actor.args, actor.model)
+    layout = _moe_layout(actor.args, local_moe_routers(actor.model, capture_layers), capture_layers=capture_layers)
     device = device_utils.make_current_torch_device()
     for iterator in data_iterator:
         iterator.reset()

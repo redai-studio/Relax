@@ -499,8 +499,8 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         from relax.models.glm53_flash import configure_runtime as configure_flash_runtime
 
         configure_flash_runtime(provider, args)
-        if Envs.RELAX_GLM53_DSA_SELECTION_REUSE and args.loss_type != "sft":
-            raise ValueError("GLM Flash DSA selection reuse requires SFT")
+        if Envs.RELAX_GLM53_DSA_SELECTION_REUSE and args.loss_type not in ("sft", "policy_loss"):
+            raise ValueError("GLM Flash DSA selection reuse requires SFT or policy_loss")
 
     if getattr(args, "disable_qwen_ple", False) and _is_qwen38_provider(provider):
         provider.ple_layer_ids = []

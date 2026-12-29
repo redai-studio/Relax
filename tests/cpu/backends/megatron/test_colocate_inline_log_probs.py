@@ -97,6 +97,18 @@ def test_single_fresh_grpo_update_is_eligible(actor, inline_guard):
     assert inline_guard(actor, [22])
 
 
+def test_glm53_pp4_r3_without_tis_is_eligible(actor, inline_guard):
+    actor.args.pipeline_model_parallel_size = 4
+    actor.args.moe_router_enable_expert_bias = True
+    actor.args.moe_router_bias_update_rate = 0.0
+    actor.args.use_tis = False
+    actor.args.use_routing_replay = True
+    actor.args.use_rollout_routing_replay = True
+    assert inline_guard(actor, [22])
+    actor.args.moe_router_bias_update_rate = 1e-3
+    assert not inline_guard(actor, [22])
+
+
 @pytest.mark.parametrize(
     "name,value",
     [
