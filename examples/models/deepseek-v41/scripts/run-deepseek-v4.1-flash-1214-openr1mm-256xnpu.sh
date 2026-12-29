@@ -228,6 +228,21 @@ overrides = json.loads(os.getenv("_V41_RUNTIME_ENV_JSON") or "{}")
 custom_env = overrides.pop("env_vars", {})
 runtime.update(overrides)
 env = runtime.setdefault("env_vars", {})
+rollout_env = {}
+for source in (os.environ, env, custom_env):
+    for spec in source.get("RELAX_ROLLOUT_EXTRA_ENV_VARS", "").split(","):
+        name, _, value = spec.strip().partition("=")
+        if name:
+            rollout_env[name] = value
+# Expandable segments bypass memory saver on 910C. Inference must release weights before training.
+rollout_env.update(
+    PYTORCH_NPU_ALLOC_CONF="expandable_segments:False",
+    SGLANG_SKIP_FREEZE_GC="1",
+    SGL_KERNEL_NPU_SKIP_STANDARD_OPP="0",
+)
+if "--use-shard-p2p-weight-sync" in sys.argv[1:]:
+    # Only actors write remote shards. Rollout keeps a single HIXL channel for the receiver.
+    rollout_env["RELAX_SHARD_P2P_HIXL_MAX_ACTIVE_CHANNELS"] = "1"
 home = Path.home()
 paths = [
     os.environ["FSDP_TURBO_ROOT"], os.environ["RELAX"],
@@ -266,11 +281,7 @@ workers = {
     # Keep decode graphs resident. The image can pause weights and KV with
     # the torch allocator hook, but graph pause requires the preload hook.
     "SGLANG_MEMORY_SAVER_CUDA_GRAPH": "false",
-    # The 910C allocator bypasses the memory saver for expandable segments.
-    # Keep them for training only so inference can actually release weights.
-    "RELAX_ROLLOUT_EXTRA_ENV_VARS": (
-        "PYTORCH_NPU_ALLOC_CONF=expandable_segments:False,SGLANG_SKIP_FREEZE_GC=1,SGL_KERNEL_NPU_SKIP_STANDARD_OPP=0"
-    ),
+    "RELAX_ROLLOUT_EXTRA_ENV_VARS": ",".join(f"{name}={value}" for name, value in rollout_env.items()),
     # Multiple training collectives remain initialized during rollout.
     # Limit the default per-group buffer, preserving the separate MoE budget.
     "HCCL_BUFFSIZE": "32",
@@ -285,9 +296,6 @@ workers = {
 # Without an explicit file, Relax shares a per-job admin key through Ray.
 if key_file := env.get("FSDPTURBO_ADMIN_KEY_FILE", os.getenv("FSDPTURBO_ADMIN_KEY_FILE")):
     workers["FSDPTURBO_ADMIN_KEY_FILE"] = key_file
-if "--use-shard-p2p-weight-sync" in sys.argv[1:]:
-    # Only actors write remote shards. Rollout keeps a single HIXL channel for the receiver.
-    workers["RELAX_ROLLOUT_EXTRA_ENV_VARS"] += ",RELAX_SHARD_P2P_HIXL_MAX_ACTIVE_CHANNELS=1"
 # Only this recipe opts into the 910C BF16 graph kernels.
 for key in ("SGLANG_NPU_DSV41_FUSE_SINKHORN", "SGLANG_NPU_DSV41_FUSE_DECODE"):
     workers[key] = env.get(key, os.getenv(key, "1"))

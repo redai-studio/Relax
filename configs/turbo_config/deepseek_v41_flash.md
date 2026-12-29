@@ -86,13 +86,15 @@ export SAVE_DIR=/path/to/checkpoints EXP_NAME=openr1mm-1214 SAVE_INTERVAL=10
 NUM_STEPS=200 bash "$script" "${sync_args[@]}"
 ```
 
-After an interruption, keep the same model, data, parallelism and save settings. The frozen host Engram tables come from the original BF16 checkpoint. Resume requires the matching `v41-frozen-base.json` in the saved iteration. If it is missing or the base differs, restore stops before loading weights.
+After an interruption, keep the same model, data, parallelism and save settings. The saved iteration must contain `v41-frozen-base.json`. Turbo checks the contents of the vision tower, aligner, image markers, router, Indexer and host Engram tables against this record before restoring the actor. Keep the original BF16 directory immutable. Replacing weights in place can leave a policy engine with different values from the actor.
 
 ```bash
 LOAD_PATH="$SAVE_DIR/$EXP_NAME" NUM_STEPS=200 bash "$script" "${sync_args[@]}"
 ```
 
 ### Compare rollout settings
+
+Use `RELAX_ROLLOUT_EXTRA_ENV_VARS` for comma-separated `NAME=value` pairs that apply only to inference. Ray runtime settings take precedence over shell settings. The recipe keeps its required allocator, garbage collection and operator settings, plus the HIXL channel limit when Shard P2P is enabled.
 
 The script enables two switches before graph capture. Both default to off outside this recipe.
 
