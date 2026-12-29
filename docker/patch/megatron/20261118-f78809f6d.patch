@@ -5108,7 +5108,7 @@ index 38531a0..66dee14 100644
              cu_seqlens_q = None
 
 diff --git a/megatron/core/ssm/gated_delta_net/gdn.py b/megatron/core/ssm/gated_delta_net/gdn.py
-index 6c66153..89bb7bd 100644
+index 6c66153..3f4524d 100644
 --- a/megatron/core/ssm/gated_delta_net/gdn.py
 +++ b/megatron/core/ssm/gated_delta_net/gdn.py
 @@ -32,6 +32,7 @@ from megatron.core.ssm.gated_delta_net.common import (
@@ -5364,7 +5364,7 @@ index 6c66153..89bb7bd 100644
              conv_cu_seqlens = cu_seqlens_q
              conv_cp_context = chunkwise_cp_context
              if self.config.gdn_conv_pad_alignment is not None:
-@@ -1011,6 +1098,24 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+@@ -1011,6 +1098,29 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
          A_log_local_cp = get_parameter_local_cp(self.A_log, dim=0, cp_group=cp_group_headwise)
          dt_bias_local_cp = get_parameter_local_cp(self.dt_bias, dim=0, cp_group=cp_group_headwise)
 
@@ -5376,8 +5376,13 @@ index 6c66153..89bb7bd 100644
 +            and self.num_value_heads == 2 * self.num_key_heads
 +            and qkv.dtype == torch.bfloat16
 +        ):
-+            qk, value = qkv.view(batch, kernel_seq_len, -1, self.key_head_dim).chunk(2, dim=2)
-+            query, key = l2norm(qk.contiguous()).chunk(2, dim=2)
++            if self.num_key_heads == 16:
++                from relax.models.qwen3_8.ops.gdn_cp_ops import FusedSplitQKVL2
++
++                query, key, value = FusedSplitQKVL2.apply(qkv.contiguous())
++            else:
++                qk, value = qkv.view(batch, kernel_seq_len, -1, self.key_head_dim).chunk(2, dim=2)
++                query, key = l2norm(qk.contiguous()).chunk(2, dim=2)
 +            g, inputs = self._compute_gates(
 +                A_log_local_cp, dt_bias_local_cp, batch, kernel_seq_len, beta, alpha
 +            )
