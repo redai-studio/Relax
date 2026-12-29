@@ -276,9 +276,15 @@ class ActorUpdateSession(MegatronUpdateSession):
             raise ValueError("Roll back the active Actor update before trying another one")
         return super()._plan(target, candidate)
 
-    def begin_transfer(self, *, maintenance: bool) -> None:
+    def begin_transfer(self, *, maintenance: bool, rollout_only: bool = False) -> None:
         # Publish before sending weights. The receiver can only observe this transfer after DCS returns.
         if self.paired and self.role == "actor":
+            if rollout_only:
+                if self.final_step and not maintenance:
+                    # No peer vote is possible and there will be no later transfer.
+                    receipt = self.verifying[0] if self.verifying else None
+                    self.close_collectively(receipt, error="Final weight transfer skipped ActorFwd verification")
+                return
             run_on_leader(self.group, lambda: self._publish_transfer(maintenance))
 
     def _publish_transfer(self, maintenance: bool) -> None:

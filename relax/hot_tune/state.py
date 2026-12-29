@@ -169,13 +169,24 @@ class JobUpdateState:
         """Rollout owns the whole session. Training workers only own a specific revision."""
         with self.locked():
             state = self.read()
-            # A later rank's timeout must not replace the original failure.
-            if state.get("closed") or (expected_update is not None and state.get("active_update") != expected_update):
+            if expected_update is not None and state.get("active_update") != expected_update:
                 return
             if revision is not None and (
                 state["active_revision"] != revision or bool(state.get("switching")) != switching
             ):
                 return
+            if state.get("closed"):
+                # The last worker can close admission before the service verifies the rebuilt group.
+                # Only finish its outstanding receipt. Never overwrite a terminal decision.
+                if not failure or not failure.get("id") or revision is None:
+                    return
+                current = read_json(request_file(self.directory, failure["id"], "receipt"))
+                if (
+                    not current
+                    or current.get("phase") != "awaiting_execution"
+                    or current.get("active_revision") != revision
+                ):
+                    return
             receipts = []
             if failure and "id" in failure:
                 phase = "in_doubt" if failure.get("phase") == "in_doubt" else "failed"

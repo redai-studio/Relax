@@ -441,6 +441,28 @@ def test_runtime_packing_obeys_paired_forward_budget_and_alignment(job):
     assert control.status(submit(4096)["id"])["phase"] == "queued"
 
 
+def test_final_rollout_only_transfer_closes_unconfirmed_actor_update(job):
+    root = job / "operators" / "actor"
+    (root / "artifacts").mkdir(parents=True)
+    actor = Policy("actor", torch.nn.Identity(), root, group=dist.group.WORLD, num_rollout=1)
+    session = actor._grpo_update_session
+    control = UpdateControl(root, mode="benchmark", inbox=root / "artifacts")
+    request = register(control, "def invoke(original, layer, args, kwargs):\n    return original(*args, **kwargs)")
+    plan = control.plan(request, None)
+    session.before_step(0)
+    applied = control.apply(dict(plan_id=plan["id"], expected_revision=0), None)
+    session.before_step(0)
+    assert control.status(applied["id"])["phase"] == "awaiting_execution"
+    actor.step(0, torch.ones(1, requires_grad=True))
+    pending = control.rollback(applied["id"], {"expected_revision": 1}, None)
+    session.begin_transfer(maintenance=True, rollout_only=True)
+    assert not session.closed
+    session.begin_transfer(maintenance=False, rollout_only=True)
+    assert control.job_state.read()["closed"]
+    assert control.status(applied["id"])["phase"] == "in_doubt"
+    assert control.status(pending["id"])["phase"] == "refused"
+
+
 def _paired_policy(rank, root):
     from relax.hot_tune import grpo
 

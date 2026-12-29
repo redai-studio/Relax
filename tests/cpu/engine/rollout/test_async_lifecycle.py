@@ -152,20 +152,29 @@ async def test_deferred_reward_failure_drains_other_judge_calls(harness, monkeyp
     harness.args.fully_async = False
     harness.args._pool_defer_genrm = True
     discarded = []
+    discarding, resume = asyncio.Event(), asyncio.Event()
 
     async def discard(samples):
         assert closed.is_set()
+        discarding.set()
+        await resume.wait()
         discarded.extend(sample.index for sample in samples)
 
     monkeypatch.setattr(rollout, "references_enabled", lambda: True)
     monkeypatch.setattr(rollout.replay_data_manager, "discard_async", discard)
+    generation = asyncio.create_task(rollout.generate_rollout_async(harness.args, 0, harness.source, None))
     try:
+        await asyncio.wait_for(discarding.wait(), 3)
+        generation.cancel()
+        resume.set()
         with pytest.raises(ValueError, match="judge failed"):
-            await asyncio.wait_for(rollout.generate_rollout_async(harness.args, 0, harness.source, None), 3)
+            await asyncio.wait_for(generation, 3)
         assert closed.is_set()
         assert not harness.writes and sorted(discarded) == [0, 1]
     finally:
+        resume.set()
         released.set()
+        await asyncio.gather(generation, return_exceptions=True)
 
 
 @pytest.mark.parametrize("evaluation", [False, True])

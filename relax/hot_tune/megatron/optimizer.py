@@ -3,7 +3,6 @@
 """Initialize CPU optimizer state only for the DDP shards used by topology
 trials."""
 
-import time
 from argparse import Namespace
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
@@ -12,11 +11,11 @@ from typing import Any
 from relax.hot_tune.mode import maintenance_id
 
 
-def optimizer_init_context(config: Any, model: list, timings: dict | None) -> AbstractContextManager:
+def optimizer_init_context(args: Namespace, config: Any, model: list) -> AbstractContextManager:
     from megatron.core.distributed import DistributedDataParallel as DDP
 
     skip_unsharded = (
-        timings is not None
+        getattr(args, "_sft_trial", None) is not None
         and config.optimizer == "adam"
         and config.optimizer_cpu_offload
         and config.use_distributed_optimizer
@@ -54,7 +53,7 @@ def skip_unsharded_hdo_init(enabled: bool) -> Iterator[None]:
         optimizer_module.HybridDeviceOptimizer = original
 
 
-def training_model_provider(args: Namespace, role: str, provider: Any, timings: dict | None) -> Any:
+def training_model_provider(args: Namespace, role: str, provider: Any) -> Any:
     # Megatron normally merges experts into the dense optimizer when EP=1 and ETP=TP.
     # Keep the checkpoint's two optimizer groups stable across that boundary, before DDP
     # builds gradient buckets. In this layout EDP and the dense reduction group coincide.
@@ -66,18 +65,14 @@ def training_model_provider(args: Namespace, role: str, provider: Any, timings: 
         and args.expert_model_parallel_size == 1
         and (args.expert_tensor_parallel_size or args.tensor_model_parallel_size) == args.tensor_model_parallel_size
     )
-    if timings is None and not separate_experts:
+    if not separate_experts:
         return provider
 
     def model_provider(*provider_args, **provider_kwargs):
-        provider_started = time.monotonic()
         chunk = provider(*provider_args, **provider_kwargs)
-        if timings is not None:
-            timings["model_provider"] = timings.get("model_provider", 0.0) + time.monotonic() - provider_started
-        if separate_experts:
-            for name, param in chunk.named_parameters():
-                if ".experts." in name:
-                    param.allreduce = False
+        for name, param in chunk.named_parameters():
+            if ".experts." in name:
+                param.allreduce = False
         return chunk
 
     return model_provider

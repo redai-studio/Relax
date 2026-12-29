@@ -476,10 +476,6 @@ class Controller:
                     tp_size=self.config.tensor_model_parallel_size,
                     global_batch_size=self.config.global_batch_size,
                 )
-            elif (getattr(self.config, "sft_updates", None) or {}).get("parallel_topology"):
-                from relax.hot_tune.sft.topology_sampler import SFTTopologySampler
-
-                sampler = SFTTopologySampler(self.config.n_samples_per_prompt, dp_size)
             else:
                 from relax.utils.data.sft_dp_balance import build_sft_sampler
 

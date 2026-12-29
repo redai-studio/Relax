@@ -28,8 +28,3 @@ class ParallelTrial:
         self.metrics = {
             key: value for key, value in values.items() if isinstance(value, (float, int)) and math.isfinite(value)
         }
-
-
-def init_timings(args: Namespace) -> dict | None:
-    trial = getattr(args, "_sft_trial", None)
-    return trial.timings if trial else None

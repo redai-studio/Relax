@@ -186,6 +186,8 @@ def test_training_abort_after_interrupted_receipt_publication(tmp_path, monkeypa
             return []
 
         switch.before_step(args, 2, lambda: None, lambda: None, start)
+        # The last training step closes worker admission before the service records its verdict.
+        state.close(1)
 
         def fail_final(path, receipt):
             assert receipt["phase"] == operation
@@ -195,6 +197,7 @@ def test_training_abort_after_interrupted_receipt_publication(tmp_path, monkeypa
         with pytest.raises(OSError, match="publication interrupted") as exc:
             switch.after_step(2, {"train/loss": 1.0, "train/grad_norm": 0.5, "optimizer_updated": True})
         switch.abort_step(exc.value)
+        state.close(1, failure=dict(update, phase="in_doubt", error="late timeout"))
     elif operation == "rebuild":
         monkeypatch.setattr(Path, "replace", interrupt)
         with pytest.raises(OSError, match="publication interrupted") as exc:

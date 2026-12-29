@@ -82,7 +82,7 @@ class SFTTrainingGroups:
         if self._standby_executor is not None:
             self._close_standby()
 
-    def _allocate_group(self, config: Namespace, *, standby: bool = False):
+    def _allocate_group(self, config: Namespace):
         num_gpus, placement, runtime_env = self._topology_allocation
         started = time.monotonic()
         group = allocate_train_group(
@@ -93,22 +93,13 @@ class SFTTrainingGroups:
             role=self.role,
             rendezvous_timeout=self.switch.timeout,
         )
-        if standby and config.sft_updates["parallel_topology"].get("prewarm_image_workers"):
-            try:
-                ray.get(
-                    group.async_inference_call("prestart_sft_image_workers", config),
-                    timeout=max(0.1, self.switch.timeout - (time.monotonic() - started)),
-                )
-            except Exception:
-                group.terminate()
-                raise
         return group, time.monotonic() - started
 
     def _queue_standby(self, config: Namespace) -> None:
         if self._standby_executor is not None and not self._stop_event.is_set():
             # The existing 0.4-GPU placement-bundle share also fits one set of
             # standby workers. Their models and collectives are still uninitialized.
-            self._standby = self._standby_executor.submit(self._allocate_group, config, standby=True)
+            self._standby = self._standby_executor.submit(self._allocate_group, config)
 
     def _ensure_standby_started(self) -> None:
         if self._prestart_workers and self._standby_executor is None:

@@ -130,23 +130,11 @@ If the next training step is N, Actor saves model, optimizer, learning rate sche
 
 ### Stop, edit and start
 
-Manual restarts pause training. Set `hot_tune: {mode: benchmark, directory: ./hot-tune, maintenance_id: grpo-dev-01}` in the YAML passed to `--custom-config-path`. Use a dedicated shared directory and cluster-unique ID per job. Run the commands from a trusted client on the same Ray cluster. Use `--address` to select a different Ray address.
-
-```bash
-python -m relax.entrypoints.service status actor --job grpo-dev-01
-python -m relax.entrypoints.service stop actor --job grpo-dev-01 --timeout 720
-```
+Follow [Hot-Tuning and role restarts](./hot-tuning.md#role-lifecycle) to configure the job and submit a `role.lifecycle` stop request over HTTP. Avoid weight synchronization and the final generation round. Save the stop apply ID as `stop_id` for the start request.
 
 Wait for `draining` to change to `stopped` before editing. Make the same source visible to the Controller and every target node. If Ray Jobs packaged a snapshot, editing files on the submission host alone leaves the snapshot unchanged. On start, the Controller reloads the target component module and new processes import the backend. Other resident processes keep their existing imports.
 
-```bash
-python -m relax.entrypoints.service start actor --job grpo-dev-01 --timeout 720
-python -m relax.entrypoints.service status actor --job grpo-dev-01
-```
-
-Replace `actor` with `rollout` for inference. Avoid weight synchronization, fault recovery and the final generation round. The client waits 600 seconds by default. A timeout leaves the operation in progress, so check `status` first. If deployment fails and cleanup succeeds, the role returns to `stopped`. Fix the code and retry start. Concurrent failures, a drain timeout or unconfirmed worker exit can trigger a global restart.
-
-Wait for `starting` to change to `running`. Check that the target processes changed and peer services kept their identities. Confirm that the next training or generation step runs the edited code. For HTTP control or rollout configuration changes, see [Hot-Tuning and role restarts](./hot-tuning.md#role-lifecycle).
+Submit the start request with the latest `active_revision` and the saved `stop_id`. If the request times out, check its receipt before retrying. If deployment fails and cleanup succeeds, the role returns to `stopped`. Fix the code and retry. Once the role returns to `running`, check that the target processes changed and peer services kept their identities. Confirm that the next training or generation step runs the edited code.
 
 ## Recovery flow
 

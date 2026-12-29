@@ -12,7 +12,6 @@ import ray
 from relax.distributed.replay_manager.config import references_enabled, rollout_kinds
 from relax.distributed.settlement import UnsafeInferenceError, wait_all
 from relax.engine.sft.runtime import is_offline_mode
-from relax.hot_tune.lifecycle import MAINTENANCE_ROLES as MAINTENANCE_ROLES
 from relax.hot_tune.lifecycle import MaintenanceRequest, RoleLifecycle
 from relax.hot_tune.mode import RUNTIME_REFUSAL, HotTuneMode
 from relax.utils.async_utils import run

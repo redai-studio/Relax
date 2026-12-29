@@ -173,6 +173,16 @@ logger = logging.getLogger(__name__)
 ROLLOUT_MINI_BATCH_METAS_KEY = "rollout_mini_batch_metas"
 
 
+def _sampling_config(args: Namespace, task_name: str) -> dict[str, Any]:
+    # CP partners share a DP slot so the queue replays the same rows for every partner.
+    config = {"dp_rank": mpu.get_data_parallel_rank(with_context_parallel=False), "task_name": task_name}
+    if getattr(args, "_sft_trial", None) is not None and args.sft_dp_balance_strategy == "lpt":
+        from relax.utils.data.sft_dp_balance import lpt_options
+
+        config["sft_lpt"] = lpt_options(args, mpu.get_data_parallel_world_size(with_context_parallel=False))
+    return config
+
+
 def _split_by_rollout_mini_counts(values: Any, counts: list[int]) -> list[Any]:
     if not counts or any((not isinstance(c, int)) or c <= 0 for c in counts):
         raise ValueError(f"rollout mini counts must be positive integers, got {counts}")
@@ -533,17 +543,9 @@ class MegatronTrainRayActor(TrainRayActor):
         self._sft_image_preprocess_on_rank = is_sft_mode(self.args) and getattr(
             self.args, "sft_image_preprocess_on_rank", False
         )
-        fetch_sft_image_data = partial(fetch_data_from_transfer_queue, tq_client=self.data_system_client)
-        image_warmup = getattr(self, "_sft_standby_image_workers", None)
-        if image_warmup is not None:
-            self._sft_image_prefetch.args = self.args
-            self._sft_image_prefetch.fetch_data = fetch_sft_image_data
-            del self._sft_standby_image_workers
-        else:
-            self._sft_image_prefetch = SFTImagePrefetch(self.args, fetch_sft_image_data)
-            if topology.get("prewarm_image_workers") and self._sft_image_preprocess_on_rank:
-                image_warmup = self._sft_image_prefetch.prestart()
-
+        self._sft_image_prefetch = SFTImagePrefetch(
+            self.args, partial(fetch_data_from_transfer_queue, tq_client=self.data_system_client)
+        )
         if is_megatron_main_rank():
             init_tracking(args, primary=False)
 
@@ -591,11 +593,6 @@ class MegatronTrainRayActor(TrainRayActor):
         self.model, self.optimizer, self.opt_param_scheduler, loaded_rollout_id = initialize_model_and_optimizer(
             args, role
         )
-        if image_warmup:
-            started = time.monotonic()
-            for worker in image_warmup:
-                worker.result()
-            args._sft_trial.timings["wait_image_workers"] = time.monotonic() - started
         self._sft_update_session = None
         if role == "actor" and getattr(args, "sft_updates", None) is not None:
             from relax.hot_tune.sft.session import create_sft_session
@@ -1480,6 +1477,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 data_iterator,
                 num_microbatches,
                 store_prefix=store_prefix,
+                policy_log_probs=True,
             )
 
     def _run_step_evaluation(self, rollout_id: int) -> None:
@@ -2945,11 +2943,6 @@ class MegatronTrainRayActor(TrainRayActor):
         )
         log_perf_data(rollout_id, self.args, flops_counter=self.flops_counter)
 
-    def prestart_sft_image_workers(self, args: Namespace) -> None:
-        if getattr(args, "sft_image_preprocess_on_rank", False):
-            self._sft_image_prefetch = SFTImagePrefetch(args, fetch_data_from_transfer_queue)
-            self._sft_standby_image_workers = self._sft_image_prefetch.prestart()
-
     def sft_topology_snapshot(self) -> dict:
         from relax.hot_tune.megatron.parallel.worker import topology_snapshot
 
@@ -3370,6 +3363,9 @@ class MegatronTrainRayActor(TrainRayActor):
         """
         from relax.hot_tune.rollout import update_directory
 
+        session = getattr(self, "_grpo_update_session", None)
+        if rollout_only and session is not None:
+            session.begin_transfer(maintenance=maintenance, rollout_only=True)
         if rollout_only and actor_fwd_only:
             logger.warning("Both rollout_only and actor_fwd_only are True, skipping async weight update.")
             return
@@ -3403,7 +3399,6 @@ class MegatronTrainRayActor(TrainRayActor):
             lock_acquired = True
             # Every PP source must select recipients after rank 0 owns the sync lock.
             dist.barrier(group=get_gloo_group())
-            session = getattr(self, "_grpo_update_session", None)
             state_name = getattr(self.args, "_genrm_rollout_state_name", None)
             judge_epoch = None
             judge_state = None
@@ -3807,10 +3802,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
         next_rollout_id = rollout_id + 1
         partition_id = sft_partition_id(self.args, next_rollout_id)
-        sampling_config = {
-            "dp_rank": mpu.get_data_parallel_rank(with_context_parallel=False),
-            "task_name": task_name,
-        }
+        sampling_config = _sampling_config(self.args, task_name)
         cancel_event = Event()
         self._sft_train_prefetch_cancel = cancel_event
         self._sft_train_prefetch_rollout_id = next_rollout_id
@@ -3927,15 +3919,7 @@ class MegatronTrainRayActor(TrainRayActor):
         # Both first pp stage and the last pp stage will recieve the data.
         if partition_id is None:
             partition_id = sft_partition_id(self.args, rollout_id)
-        sampling_config = {
-            # CP partners share one logical DP slot: they must present the same
-            # dp_rank to the TQ sampler so its (partition_id, task_name, dp_rank,
-            # batch_index) cache deduplicates their fetches. Otherwise CP=2 turns
-            # 4 logical shards into 8 competing consumers and one of them gets
-            # starved at the producer→consumer boundary (e.g. after sft-predict).
-            "dp_rank": mpu.get_data_parallel_rank(with_context_parallel=False),
-            "task_name": task_name,
-        }
+        sampling_config = _sampling_config(self.args, task_name)
         if getattr(self.args, "_actor_weight_version", None) is not None:
             sampling_config["training_dp_size"] = mpu.get_data_parallel_world_size(with_context_parallel=False)
         # Skip the PP broadcast when PP world size is 1: it's a self-broadcast

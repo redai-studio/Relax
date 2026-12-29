@@ -20,7 +20,7 @@ Input path optimization:
 """
 
 import os
-from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -110,10 +110,6 @@ def get_worker_processor() -> Any:
     if _worker_processor is None:
         raise RuntimeError("Processor not initialized in worker process")
     return _worker_processor
-
-
-def _processor_ready() -> None:
-    get_worker_processor()
 
 
 def prepare_worker_images(images: list[np.ndarray]) -> list[Image.Image]:
@@ -399,11 +395,6 @@ class ProcessorPool:
         """The underlying ProcessPoolExecutor, for use with
         loop.run_in_executor()."""
         return self._pool
-
-    def prestart(self) -> list[Future]:
-        """Start worker initialization while the caller prepares other
-        resources."""
-        return [self._pool.submit(_processor_ready) for _ in range(self._pool_size)]
 
     def shutdown(self, wait: bool = True) -> None:
         """Shut down the pool, optionally waiting for pending tasks."""

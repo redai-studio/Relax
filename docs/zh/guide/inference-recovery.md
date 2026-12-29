@@ -130,23 +130,11 @@ export RUNTIME_ENV_JSON
 
 ### 停止、修改和启动
 
-手动启停会暂停训练。在 `--custom-config-path` 指定的 YAML 顶层设置 `hot_tune: {mode: benchmark, directory: ./hot-tune, maintenance_id: grpo-dev-01}`。每个作业使用独占的共享目录和集群内唯一的维护标识。在同一 Ray 集群的可信终端中执行以下命令。用 `--address` 指定其他 Ray 地址。
-
-```bash
-python -m relax.entrypoints.service status actor --job grpo-dev-01
-python -m relax.entrypoints.service stop actor --job grpo-dev-01 --timeout 720
-```
+按[热调优与角色重启](./hot-tuning.md#role-lifecycle)配置作业，通过 HTTP 提交 `role.lifecycle` 停止请求。避开权重同步和最后一轮生成。保存停止操作的执行 ID，启动时用作 `stop_id`。
 
 等状态从 `draining` 变为 `stopped` 后再改源码。让 Controller 和所有目标节点看到同一版本。使用 Ray Jobs 打包快照时，只改提交端文件不会更新运行中的快照。启动时 Controller 会重新加载目标组件模块，新进程会导入后端代码。其他常驻进程已导入的模块不会自动刷新。
 
-```bash
-python -m relax.entrypoints.service start actor --job grpo-dev-01 --timeout 720
-python -m relax.entrypoints.service status actor --job grpo-dev-01
-```
-
-将命令中的 `actor` 换成 `rollout` 即可维护推理服务。避开权重同步、故障恢复和最后一轮生成。客户端默认等待 600 秒，超时不会取消请求，请先查 `status`。部署失败且清理完成后，状态回到 `stopped`，可修正代码再启动。并发故障、排空超时或无法确认旧进程退出时，可能触发全局重启。
-
-确认状态从 `starting` 回到 `running`，检查目标进程已更换、其他服务仍使用原实例，并在下一次训练或生成中确认新代码生效。需要通过 HTTP 操作或同时调整推理配置时，参见[热调优与角色重启](./hot-tuning.md#role-lifecycle)。
+使用最新的 `active_revision` 和保存的 `stop_id` 提交启动请求。请求超时后先查执行回执。若部署失败且清理完成，角色会回到 `stopped`，可修正代码后重试。回到 `running` 后，检查目标进程已更换、其他服务仍使用原实例，并在下一次训练或生成中确认新代码生效。
 
 ## 恢复流程
 
