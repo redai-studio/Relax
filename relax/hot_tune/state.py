@@ -115,6 +115,7 @@ class JobUpdateState:
         rollback_of: str | None = None,
         paired_receipt: dict | None = None,
         retained_undo: str | None = None,
+        replace_active: str | None = None,
         recovered: bool = False,
     ) -> int:
         with self.locked():
@@ -125,7 +126,14 @@ class JobUpdateState:
                 or bool(state.get("switching")) != switching
             ):
                 raise RuntimeError("Update executor no longer owns this revision")
-            if rollback_of != receipt["id"]:
+            if replace_active is not None:
+                if replace_active != state["active_update"]:
+                    raise RuntimeError("Update no longer owns the active revision")
+                # Promotion and its canary share one rollback point.
+                replaced = read_json(request_file(self.directory, replace_active, "receipt"))
+                for field in ("previous_update", "previous_topology_update", "previous_replayable"):
+                    receipt[field] = replaced[field]
+            elif rollback_of != receipt["id"]:
                 receipt["previous_update"] = state.get("active_update")
                 receipt["previous_topology_update"] = bool(state.get("topology_update"))
                 receipt["previous_replayable"] = state.get("replayable", receipt["previous_topology_update"])

@@ -63,8 +63,10 @@ def start(tmp_path, mode="benchmark", rollout=None, **options):
     )
 
 
-def plan(session, control, target, **candidate):
+def plan(session, control, target, *, dp_ranks=None, **candidate):
     body = dict(target=target, candidate=candidate, expected_revision=session.snapshot()["active_revision"])
+    if dp_ranks is not None:
+        body["dp_ranks"] = dp_ranks
     identifier = control.plan(body, None)["id"]
     session.plan(identifier)
     return control.status(identifier)
@@ -375,6 +377,142 @@ async def test_runtime_scheduler_changes_only_reserved_limit_without_replacing_e
         pool.dispatch.release()
 
     await asyncio.wait_for(asyncio.wrap_future(asyncio.run_coroutine_threadsafe(dispatch(), pool.generation_loop)), 2)
+
+
+@pytest.mark.asyncio
+async def test_rollout_dp_promotion_recovers_only_the_failed_batch(tmp_path, monkeypatch):
+    from relax.hot_tune.rollout import replay_settings
+
+    session, control = start(
+        tmp_path,
+        "runtime",
+        rollout={"running_capacity": 8},
+        sglang_speculative_algorithm=None,
+        sglang_max_running_requests=4,
+        rollout_num_gpus=6,
+    )
+    pool = session.parallelism
+    pool.manager._training_weight_updating = True
+    limits = {"first": 4, "second": 4, "third": 4}
+    pool.server.engines[:] = [
+        SimpleNamespace(get_url=SimpleNamespace(remote=AsyncMock(return_value=f"http://{host}"))) for host in limits
+    ]
+    writes = []
+
+    async def admin(request):
+        host = request.url.host
+        if request.method == "POST":
+            limits[host] = json.loads(request.content)["server_args"]["relax_autotune_running_limit"]
+            writes.append(host)
+            if host == "third" and writes.count(host) == 1:
+                raise httpx.ReadTimeout("Lost acknowledgement after applying the new limit")
+            return httpx.Response(200, json=[True])
+        state = {
+            "relax_autotune_running_capacity": 8,
+            "relax_autotune_capture_bs": [1, 4, 8],
+            "effective_max_running_requests_per_dp": limits[host],
+        }
+        return httpx.Response(200, json={"internal_states": [state]})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(admin), **kw))
+    for ranks in ([], [True], [1, 1], [-1], [3], [0, 1, 2]):
+        assert plan(session, control, ENGINE_TARGET, dp_ranks=ranks, max_running_requests=7)["phase"] == "refused"
+    assert plan(session, control, CONCURRENCY_TARGET, dp_ranks=[1], request_concurrency=1)["phase"] == "refused"
+
+    proposal = plan(session, control, ENGINE_TARGET, dp_ranks=[1], max_running_requests=7)
+    canary = control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)["id"]
+    await session.prepare()
+    assert list(limits.values()) == [4, 7, 4]
+    assert session.snapshot()["canary"]["dp_ranks"] == [1]
+    assert plan(session, control, ENGINE_TARGET, max_running_requests=6)["phase"] == "refused"
+    with pytest.raises(RuntimeError, match="canary"):
+        replay_settings(session.directory)
+    with pytest.raises(HTTPException) as exc:
+        control.apply(dict(promote_id=proposal["id"], expected_revision=1), None)
+    assert exc.value.status_code == 409
+
+    failed = control.apply(dict(promote_id=canary, expected_revision=1), None)["id"]
+    await session.prepare()
+    assert control.status(failed)["phase"] == "recovered"
+    assert list(limits.values()) == [4, 7, 4]
+    assert session.snapshot()["active_update"] == canary
+
+    body = dict(promote_id=canary, expected_revision=2)
+    promoted = control.apply(body, "promote")["id"]
+    await session.prepare()
+    assert control.apply(body, "promote")["id"] == promoted
+    assert writes.count("second") == 1
+    assert list(limits.values()) == [7, 7, 7]
+    assert [row["dp_rank"] for row in control.status(promoted)["receipts"]] == [0, 2]
+    assert replay_settings(session.directory)["_rollout_engine_overrides"]["max_running_requests"] == 7
+    undo = control.rollback(promoted, dict(expected_revision=3), None)["id"]
+    await session.prepare()
+    assert control.status(undo)["phase"] == "rolled_back"
+    assert list(limits.values()) == [4, 4, 4]
+    assert session.snapshot()["active_update"] is None
+    assert replay_settings(session.directory) == {}
+
+
+@pytest.mark.asyncio
+async def test_rollout_operator_canary_undo_uses_selected_replica_across_groups(tmp_path, monkeypatch):
+    from relax.hot_tune.rollout.sglang_gdn import BASELINE_DIGEST, FUSED_DIGEST
+    from relax.hot_tune.rollout.targets import GDN_TARGET
+    from relax.utils.data import processing_utils
+
+    tokenizer = Mock()
+    tokenizer.encode.return_value = [1, 2]
+    monkeypatch.setattr(processing_utils, "load_tokenizer", Mock(return_value=tokenizer))
+    session, control = start(
+        tmp_path,
+        rollout={"target": GDN_TARGET},
+        rollout_num_gpus=4,
+        hf_checkpoint=str(tmp_path),
+        sglang_speculative_algorithm=None,
+        sglang_cuda_graph_backend_prefill="disabled",
+    )
+    pool = session.parallelism
+    pool.manager._training_weight_updating = True
+    engine = SimpleNamespace(
+        get_url=SimpleNamespace(remote=AsyncMock(return_value="http://canary")),
+        get_weight_version=SimpleNamespace(remote=AsyncMock(return_value=3)),
+    )
+    # The untouched first group deliberately has no callable engine endpoint.
+    server = pool.server
+    server.engines = [*server.engines, engine]
+    server.engine_groups.append(
+        SimpleNamespace(gpu_offset=2, num_gpus_per_engine=2, engines=[engine], sglang_overrides={})
+    )
+    switches = []
+
+    async def admin(request):
+        if request.url.path == "/generate":
+            meta = dict(
+                weight_version=3,
+                input_token_logprobs=[[None, 1], [-1, 2]],
+                output_token_logprobs=[[-1, 3], [-1, 4]],
+                output_top_logprobs=[[], []],
+            )
+            return httpx.Response(200, json={"meta_info": meta})
+        if request.url.path == "/set_internal_state":
+            switches.append(json.loads(request.content)["rid"].split(":")[0])
+            return httpx.Response(200, json=[True])
+        digest = switches[-1] if switches else BASELINE_DIGEST
+        op = dict(pid=10, epoch=len(switches), digest=digest, decode_graph_batches=[1])
+        return httpx.Response(200, json={"tp_size": 2, "internal_states": [{"relax_gdn_operator": op}]})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(admin), **kw))
+    proposal = plan(session, control, GDN_TARGET, dp_ranks=[1], operator_digest=FUSED_DIGEST)
+    canary = control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)["id"]
+    await session.prepare()
+    assert control.status(canary)["receipts"][0]["dp_rank"] == 1
+    assert switches == [FUSED_DIGEST]
+    undo = control.rollback(canary, dict(expected_revision=1), None)["id"]
+    await session.prepare()
+    assert control.status(undo)["phase"] == "rolled_back"
+    assert switches == [FUSED_DIGEST, BASELINE_DIGEST]
+    assert session.snapshot()["active_update"] is None
 
 
 def test_replaying_rebuilt_engine_can_exceed_original_reservation(tmp_path):

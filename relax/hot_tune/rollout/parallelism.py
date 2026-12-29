@@ -8,6 +8,7 @@ import math
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -195,6 +196,16 @@ def compare_probes(reference: dict, candidate: dict) -> float:
     return max(fixed_deltas)
 
 
+@dataclass(frozen=True)
+class CanaryBatch:
+    ranks: list[int]
+    previous: int | str
+    promote: bool
+
+    def selects(self, rank: int) -> bool:
+        return (rank in self.ranks) != self.promote
+
+
 class RolloutParallelism:
     """Own the requested layout and the set of workers awaiting publication."""
 
@@ -321,7 +332,9 @@ class RolloutParallelism:
             and 0 < settings["max_running_requests"] <= self.running_capacity
         )
 
-    async def update_running_limit(self, limit: int) -> tuple[list[dict], str | None]:
+    async def update_running_limit(
+        self, limit: int, batch: CanaryBatch | None = None
+    ) -> tuple[list[dict], str | None]:
         from .sglang_limits import set_running_limit
 
         self.timings.clear()
@@ -346,9 +359,19 @@ class RolloutParallelism:
                 }
 
             try:
-                for engine in self.server.engines:
+                engines = self.server.engines
+                if batch and batch.promote:
+                    for rank in batch.ranks:
+                        endpoint = await asyncio.wait_for(engines[rank].get_url.remote(), 5)
+                        if (await read(endpoint))["limit"] != limit:
+                            raise UnsafeInferenceError(f"DP {rank} no longer has the canary limit")
+                for rank, engine in enumerate(engines):
+                    if batch and not batch.selects(rank):
+                        continue
                     endpoint = await asyncio.wait_for(engine.get_url.remote(), 5)
                     prior = await read(endpoint)
+                    if batch and prior["limit"] != batch.previous:
+                        raise UnsafeInferenceError(f"DP {rank} scheduler limit drifted from the active revision")
                     if limit > prior["capacity"]:
                         raise ValueError("The effective scheduler request pool is smaller than the candidate limit")
                     touched.append((endpoint, prior))
@@ -362,7 +385,9 @@ class RolloutParallelism:
                     current = await read(endpoint)
                     if current != {**prior, "limit": limit}:
                         raise ValueError("Scheduler reported a different limit, request pool or graph coverage")
-                    evidence.append(current)
+                    evidence.append({"dp_rank": rank, **current})
+            except UnsafeInferenceError:
+                raise
             except Exception as error:
                 for endpoint, prior in reversed(touched):
                     await set_running_limit(
@@ -377,13 +402,14 @@ class RolloutParallelism:
                 await self._resume()
                 return evidence, f"{type(error).__name__}: {error}"
 
-        self.overrides["max_running_requests"] = limit
-        for group in self.server.engine_groups:
-            group.sglang_overrides["max_running_requests"] = limit
+        if not batch or batch.promote:
+            self.overrides["max_running_requests"] = limit
+            for group in self.server.engine_groups:
+                group.sglang_overrides["max_running_requests"] = limit
         await self._resume()
         return evidence, None
 
-    async def update_operator(self, digest: str) -> tuple[list[dict], str | None]:
+    async def update_operator(self, digest: str, batch: CanaryBatch | None = None) -> tuple[list[dict], str | None]:
         methods = operators.enabled(self.manager.args, "rollout")
         if methods:
             from .sglang_methods import read_operator, set_operator
@@ -406,14 +432,26 @@ class RolloutParallelism:
                 return read_operator(response.json())
 
             try:
+                if batch and batch.promote:
+                    engines = self.server.engines
+                    for rank in batch.ranks:
+                        endpoint = await asyncio.wait_for(engines[rank].get_url.remote(), 5)
+                        current = await read(endpoint)
+                        if current["digest"] != digest:
+                            raise UnsafeInferenceError(f"DP {rank} no longer has the canary operator")
+                        if methods and (current["output_check_failed"] or not current["executed"]):
+                            raise ValueError(f"DP {rank} failed canary execution checks")
+                offset = 0
                 for group in self.server.engine_groups:
-                    for engine in group.engines:
+                    for rank, engine in enumerate(group.engines, offset):
+                        if batch and not batch.selects(rank):
+                            continue
                         weight = str(await asyncio.wait_for(engine.get_weight_version.remote(), 5))
                         started = time.monotonic()
                         endpoint, baseline = await self._probe(client, engine, group, weight)
                         baseline_seconds = time.monotonic() - started
                         prior = await read(endpoint)
-                        if prior["digest"] != self.operator_digest:
+                        if prior["digest"] != (batch.previous if batch else self.operator_digest):
                             raise UnsafeInferenceError("Scheduler drifted from the active rollout revision")
                         batches = prior.get("decode_graph_batches", []) if methods else []
                         reference = {
@@ -457,6 +495,7 @@ class RolloutParallelism:
                                 raise ValueError("The probe did not exercise all updated methods")
                         evidence.append(
                             {
+                                "dp_rank": rank,
                                 "weight": weight,
                                 "before": prior,
                                 "after": current,
@@ -465,6 +504,7 @@ class RolloutParallelism:
                                 "candidate_seconds": candidate_seconds,
                             }
                         )
+                    offset += len(group.engines)
             except UnsafeInferenceError:
                 raise
             except Exception as error:
@@ -492,7 +532,8 @@ class RolloutParallelism:
                 await self._resume()
                 return evidence, f"{type(error).__name__}: {error}"
 
-        self.operator_digest = digest
+        if not batch or batch.promote:
+            self.operator_digest = digest
         await self._resume()
         return evidence, None
 

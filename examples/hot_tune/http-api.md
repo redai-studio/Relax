@@ -75,6 +75,17 @@ curl -fsS -H "$AUTH" "$U/$plan"
 
 计划、提交和回退都可携带 `Idempotency-Key`。若响应丢失，可以用相同的键重发完全相同的操作和请求体。已投递或已有回执时返回原 ID。若只写入了请求文件，重试会重新检查版本、计划和在途请求，通过后补投。下一次操作应换新键。遇到 HTTP 409，先核对进行中的请求、当前版本和计划。401 表示令牌无效，404 可能表示功能未开启或 ID 不存在，422 表示输入不合法，503 可能表示执行器还在初始化。
 
+### 按 Rollout DP 副本灰度和推全
+
+固定推理池可以先更新部分独立 SGLang 引擎，观察后由调用方决定推全或回退。按 `GET U` 返回的 `layout` 顺序展开各组的 `replicas`，从 0 连续编号。每个编号包含一个完整 TP 组。切换时仍排空整个池，恢复后沿用原路由策略，不指定请求流量比例。
+
+支持在预留容量内原地调整 `sglang.engine` 的 `max_running_requests`，以及在 `benchmark` 下更新已开放的 `sglang.gdn_decode`、`method.*` 和 `kernel.*`。引擎重建、TP 切换、引擎内部 DP Attention 和全池并发设置不支持按副本更新。
+
+1. 假设当前版本为 0，有两个副本且已预留足够容量。向 `POST U/plan` 提交 `{"target":"sglang.engine","candidate":{"max_running_requests":7},"dp_ranks":[1],"expected_revision":0}`。`dp_ranks` 须非空、无重复且保留至少一个原副本。省略该字段仍更新整组。
+2. 按常规流程提交 `plan_id`。回执为 `applied` 后，核对 `receipts[].dp_rank` 和 `GET U` 的 `canary`。灰度期间先完成推全或回退，再规划其他更新或重启 Rollout。
+3. 确认效果符合预期后，向 `POST U` 提交 `{"promote_id":"<灰度 apply ID>","expected_revision":1}`。执行器复核灰度副本，只切换其余副本。若回执为 `recovered`，本次尝试已撤销，原灰度仍生效。重新查询版本后可重试或回退。
+4. 灰度期间用灰度 apply ID 调用 `POST U/{id}/rollback`，仅恢复灰度副本。推全成功后改用推全操作的 ID，一次恢复整组到灰度前的配置。每次均传最新的 `expected_revision`。
+
 ## 完整停止和重启角色
 
 在满足[角色重启条件](../../docs/zh/guide/inference-recovery.md#role-restart)的 GRPO 作业中，先配置[常驻 HTTP 入口](../../docs/zh/guide/hot-tuning.md#role-lifecycle)。它与原来的 SFT 和 Rollout 路径共用对应的更新状态，目标角色停服时仍能查询回执。重启 Rollout 或独立 ActorFwd 时，Ray Dashboard 的 State API 必须可用，Controller 需要确认旧 worker 已退出。只在可信网络中使用，请勿打印令牌。

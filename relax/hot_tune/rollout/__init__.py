@@ -78,6 +78,8 @@ def replay_settings(directory: Path) -> dict:
     settings = {}
     while identifier:
         receipt = read_json(request_file(directory, identifier, "receipt"))
+        if receipt.get("dp_ranks"):
+            raise RuntimeError("Promote or roll back the active DP canary before stopping Rollout")
         target, candidate = receipt["target"], receipt["candidate"]
         if target == TP_TARGET:
             settings.setdefault("rollout_num_gpus_per_engine", candidate["tp"])
