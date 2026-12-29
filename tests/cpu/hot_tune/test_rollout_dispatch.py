@@ -479,6 +479,108 @@ async def test_rollout_dp_promotion_recovers_only_the_failed_batch(tmp_path, mon
 
 
 @pytest.mark.asyncio
+async def test_colocated_scheduler_promotion_closes_on_unreadable_canary(tmp_path, monkeypatch):
+    from relax.distributed.settlement import UnsafeInferenceError
+
+    session, control = start(
+        tmp_path,
+        hybrid=False,
+        fully_async=False,
+        rollout={"running_capacity": 8},
+        sglang_max_running_requests=4,
+        sglang_chunked_prefill_size=512,
+        rollout_num_gpus=4,
+    )
+    pool = session.parallelism
+    pool.server.engines[:] = [
+        SimpleNamespace(get_url=SimpleNamespace(remote=AsyncMock(return_value="http://first"))),
+        object(),
+    ]
+    values = dict(max_running_requests=4, chunked_prefill_size=512)
+    unavailable = False
+
+    async def admin(request):
+        if unavailable:
+            raise httpx.ReadTimeout("lost scheduler")
+        if request.method == "POST":
+            fields = json.loads(request.content)["server_args"]
+            values.update(
+                max_running_requests=fields["relax_autotune_running_limit"],
+                chunked_prefill_size=fields["relax_autotune_chunked_prefill_size"],
+            )
+            return httpx.Response(200, json=[True])
+        state = dict(
+            relax_autotune_running_capacity=8,
+            relax_autotune_capture_bs=[1, 4, 8],
+            relax_autotune_settings=values,
+            effective_max_running_requests_per_dp=values["max_running_requests"],
+        )
+        return httpx.Response(200, json={"internal_states": [state]})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(admin), **kw))
+    patch = dict(max_running_requests=6, chunked_prefill_size=256)
+    proposal = plan(session, control, ENGINE_TARGET, dp_ranks=[0], **patch)
+    canary = control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)["id"]
+    await session.before_generation(0)
+    assert values == patch
+    unavailable = True
+    promote = control.apply(dict(promote_id=canary, expected_revision=1), None)["id"]
+    with pytest.raises(UnsafeInferenceError, match="DP 0"):
+        await session.before_generation(1)
+    status = control.status(promote)
+    assert status["phase"] == "failed" and "DP 0" in status["error"]
+    assert session.snapshot()["closed"] and pool.dispatch.worker_abort_lock.locked()
+
+
+def test_scheduler_replay_respects_launch_shapes_and_restores_defaults(monkeypatch):
+    from sglang.srt.managers import scheduler
+
+    from relax.hot_tune.rollout.sglang_limits import SchedulerSettings, _encode
+
+    graph = SimpleNamespace(capture_bs=[1, 2, 4], can_run_graph=lambda batch: batch.batch_size <= 4)
+    runner = SimpleNamespace(req_to_token_pool=SimpleNamespace(size=8), decode_cuda_graph_runner=graph)
+    state = SimpleNamespace(pp_max_micro_batch_size=8, prefill_max_requests=None)
+    monkeypatch.setattr(scheduler, "get_parallel", lambda: state)
+    monkeypatch.setattr(scheduler, "get_schedule", lambda: state)
+    monkeypatch.setattr(
+        scheduler, "get_context", lambda: SimpleNamespace(override=lambda owner, **kw: vars(state).update(kw))
+    )
+    engine = SimpleNamespace(
+        tp_worker=SimpleNamespace(model_runner=runner),
+        max_running_requests=8,
+        policy=SimpleNamespace(policy=SimpleNamespace(value="fcfs")),
+        page_size=16,
+        chunked_prefill_size=512,
+        dynamic_chunk_sizer=None,
+    )
+    knobs = SchedulerSettings(engine, 4, True)
+    for invalid in (
+        dict(cuda_graph_max_bs_decode=3),
+        dict(chunked_prefill_size=1024),
+        dict(chunked_prefill_size=127, max_running_requests=7),
+        dict(max_running_requests=9),
+    ):
+        with pytest.raises(ValueError):
+            knobs.prepare(_encode(invalid))
+        assert knobs.read() == knobs.initial
+    for patch in (
+        dict(prefill_max_requests=1),
+        dict(cuda_graph_max_bs_decode=2),
+        dict(chunked_prefill_size=256, max_running_requests=6),
+    ):
+        knobs.apply(*knobs.prepare(_encode(patch)))
+        assert knobs.read() == knobs.initial | patch
+        if "cuda_graph_max_bs_decode" in patch:
+            assert graph.can_run_graph(SimpleNamespace(batch_size=2))
+            assert not graph.can_run_graph(SimpleNamespace(batch_size=4))
+        knobs.apply(*knobs.prepare(_encode({key: None for key in patch})))
+        assert knobs.read() == knobs.initial
+        assert graph.can_run_graph(SimpleNamespace(batch_size=4))
+        assert not graph.can_run_graph(SimpleNamespace(batch_size=5))
+
+
+@pytest.mark.asyncio
 async def test_rollout_operator_canary_undo_uses_selected_replica_across_groups(tmp_path, monkeypatch):
     from relax.hot_tune.rollout.sglang_gdn import BASELINE_DIGEST, FUSED_DIGEST
     from relax.hot_tune.rollout.targets import GDN_TARGET

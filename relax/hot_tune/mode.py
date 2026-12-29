@@ -33,6 +33,7 @@ class HotTuneConfig:
     nsys_ranks: tuple[int, ...] = ()
     rollout_target: str | None = None
     running_capacity: int = 0
+    scheduler_overrides: tuple[tuple[str, int | str], ...] = ()
     concurrency_limit: int | None = None
     refill_minimum: int | None = None
     sync_limit: int | None = None

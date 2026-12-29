@@ -28,7 +28,7 @@ from relax.utils.logging_utils import get_logger
 
 from . import engine_group_size, shares_rollout_gpus, uses_weight_sync
 from .sync import SyncAction
-from .targets import ENGINE_FIELDS, GDN_TARGET, effective_engine_value
+from .targets import ENGINE_FIELDS, GDN_TARGET, SCHEDULER_FIELDS, effective_engine_value
 
 
 if TYPE_CHECKING:
@@ -213,7 +213,7 @@ def _recheck_canary(rank: int) -> Iterator[None]:
 @dataclass(frozen=True)
 class CanaryBatch:
     ranks: list[int]
-    previous: int | str
+    previous: dict | str
     promote: bool
 
     def selects(self, rank: int) -> bool:
@@ -254,6 +254,8 @@ class RolloutParallelism:
         self.drain_timeout = 300.0
         settings = manager.args._hot_tune
         self.running_capacity = settings.running_capacity
+        self.chunk_capacity = getattr(manager.args, "sglang_chunked_prefill_size", None)
+        self.scheduler_overrides = dict(getattr(manager.args, "_rollout_scheduler_overrides", {}))
         self.directory = settings.rollout
         self.operator_digest: str | None = "native" if operators.enabled(manager.args, "rollout") else None
         if settings.rollout_target == GDN_TARGET:
@@ -269,9 +271,15 @@ class RolloutParallelism:
         ]
 
     def engine_settings(self, fields: dict) -> dict:
-        return {
+        values = {
             field: self.overrides.get(field, getattr(self.manager.args, f"sglang_{field}", None)) for field in fields
         }
+        if self.can_update_scheduler(fields):
+            # A replay ceiling is independent of the launch-time capture configuration.
+            if "cuda_graph_max_bs_decode" in fields:
+                values["cuda_graph_max_bs_decode"] = None
+            values.update({k: v for k, v in self.scheduler_overrides.items() if k in fields})
+        return values
 
     async def resize_dispatch(self, concurrency: int) -> None:
         await asyncio.wrap_future(
@@ -338,25 +346,46 @@ class RolloutParallelism:
         response.raise_for_status()
         return {worker["url"].rstrip("/"): worker for worker in response.json()["workers"]}
 
-    def can_update_running_limit(self, settings: dict) -> bool:
-        return (
-            self.running_capacity > 0
-            and set(settings) == {"max_running_requests"}
-            and type(settings["max_running_requests"]) is int
-            and 0 < settings["max_running_requests"] <= self.running_capacity
-        )
+    def scheduler_fields(self) -> list[str]:
+        if not self.running_capacity:
+            return []
+        if self.manager.args._hot_tune.mode == "runtime":
+            return ["max_running_requests"]
+        fields = list(SCHEDULER_FIELDS)
+        if not self.chunk_capacity or self.chunk_capacity < 0:
+            fields.remove("chunked_prefill_size")
+        if getattr(self.manager.args, "sglang_schedule_policy", None) not in (None, "fcfs", "lpm"):
+            fields.remove("schedule_policy")
+        if getattr(self.manager.args, "sglang_disable_decode_cuda_graph", False):
+            fields.remove("cuda_graph_max_bs_decode")
+        return fields
 
-    async def update_running_limit(
-        self, limit: int, batch: CanaryBatch | None = None
+    def can_update_scheduler(self, settings: dict) -> bool:
+        if not settings.keys() <= set(self.scheduler_fields()):
+            return False
+        if (
+            "max_running_requests" in settings
+            and not 0 < (settings["max_running_requests"] or 0) <= self.running_capacity
+        ):
+            return False
+        if (
+            "chunked_prefill_size" in settings
+            and not 0 < (settings["chunked_prefill_size"] or 0) <= self.chunk_capacity
+        ):
+            return False
+        return True
+
+    async def update_scheduler(
+        self, settings: dict, batch: CanaryBatch | None = None
     ) -> tuple[list[dict], str | None]:
-        from .sglang_limits import set_running_limit
+        from .sglang_limits import set_scheduler
 
         self.timings.clear()
         try:
             await self._pause()
         except TimeoutError as error:
             await self._resume()
-            return [], f"Could not drain rollout for running limit update: {error}"
+            return [], f"Could not drain rollout for scheduler update: {error}"
 
         evidence = []
         touched = []
@@ -366,11 +395,32 @@ class RolloutParallelism:
                 response = await client.get(f"{endpoint}/server_info")
                 response.raise_for_status()
                 (scheduler,) = response.json()["internal_states"]
+                limit = scheduler["effective_max_running_requests_per_dp"]
+                actual = scheduler.get("relax_autotune_settings", {"max_running_requests": limit})
                 return {
                     "capacity": scheduler["relax_autotune_running_capacity"],
                     "capture_batches": scheduler["relax_autotune_capture_bs"],
-                    "limit": scheduler["effective_max_running_requests_per_dp"],
+                    "limit": limit,
+                    "settings": {key: actual[key] for key in settings},
+                    "initial": scheduler.get("relax_autotune_initial", {}),
                 }
+
+            def matches(report: dict, expected: dict) -> bool:
+                if "max_running_requests" in expected and report["limit"] != expected["max_running_requests"]:
+                    return False
+                return all(
+                    report["settings"][k] == (v if v is not None else report["initial"][k])
+                    for k, v in expected.items()
+                )
+
+            async def change(endpoint, values):
+                await set_scheduler(
+                    client,
+                    endpoint,
+                    values,
+                    directory=self.directory,
+                    headers=get_engine_admin_headers(self.manager.args),
+                )
 
             try:
                 engines = self.server.engines
@@ -378,49 +428,55 @@ class RolloutParallelism:
                     for rank in batch.ranks:
                         with _recheck_canary(rank):
                             endpoint = await asyncio.wait_for(engines[rank].get_url.remote(), 5)
-                            if (await read(endpoint))["limit"] != limit:
-                                raise UnsafeInferenceError(f"DP {rank} no longer has the canary limit")
+                            if not matches(await read(endpoint), settings):
+                                raise UnsafeInferenceError(f"DP {rank} no longer has the canary settings")
                 for rank, engine in enumerate(engines):
                     if batch and not batch.selects(rank):
                         continue
                     endpoint = await asyncio.wait_for(engine.get_url.remote(), 5)
                     prior = await read(endpoint)
-                    if batch and prior["limit"] != batch.previous:
-                        raise UnsafeInferenceError(f"DP {rank} scheduler limit drifted from the active revision")
-                    if limit > prior["capacity"]:
+                    if batch and not matches(prior, batch.previous):
+                        raise UnsafeInferenceError(f"DP {rank} scheduler settings drifted from the active revision")
+                    if settings.get("max_running_requests", 0) > prior["capacity"]:
                         raise ValueError("The effective scheduler request pool is smaller than the candidate limit")
+                    limit = settings.get("cuda_graph_max_bs_decode")
+                    if limit is not None and limit not in prior["capture_batches"]:
+                        raise ValueError(f"DP {rank} cannot replay batch {limit}, captured {prior['capture_batches']}")
                     touched.append((endpoint, prior))
-                    await set_running_limit(
-                        client,
-                        endpoint,
-                        limit,
-                        directory=self.directory,
-                        headers=get_engine_admin_headers(self.manager.args),
-                    )
+                    await change(endpoint, settings)
                     current = await read(endpoint)
-                    if current != {**prior, "limit": limit}:
-                        raise ValueError("Scheduler reported a different limit, request pool or graph coverage")
+                    if (
+                        not matches(current, settings)
+                        or current["capacity"] != prior["capacity"]
+                        or current["limit"] != settings.get("max_running_requests", prior["limit"])
+                        or current["capture_batches"] != prior["capture_batches"]
+                    ):
+                        raise ValueError("Scheduler reported different settings, request pool or graph coverage")
                     evidence.append({"dp_rank": rank, **current})
             except UnsafeInferenceError:
                 raise
             except Exception as error:
                 for endpoint, prior in reversed(touched):
-                    await set_running_limit(
-                        client,
-                        endpoint,
-                        prior["limit"],
-                        directory=self.directory,
-                        headers=get_engine_admin_headers(self.manager.args),
-                    )
-                    if await read(endpoint) != prior:
-                        raise UnsafeInferenceError("Unable to verify restored scheduler limit") from error
+                    try:
+                        await change(endpoint, prior["settings"])
+                        if await read(endpoint) != prior:
+                            raise ValueError("Scheduler settings changed")
+                    except Exception as recovery:
+                        raise UnsafeInferenceError("Unable to verify restored scheduler settings") from recovery
                 await self._resume()
                 return evidence, f"{type(error).__name__}: {error}"
 
         if not batch or batch.promote:
-            self.overrides["max_running_requests"] = limit
-            for group in self.server.engine_groups:
-                group.sglang_overrides["max_running_requests"] = limit
+            for key, value in settings.items():
+                if key == "max_running_requests":
+                    self.overrides[key] = value
+                    for group in self.server.engine_groups:
+                        group.sglang_overrides[key] = value
+                elif value is None:
+                    self.scheduler_overrides.pop(key, None)
+                else:
+                    self.scheduler_overrides[key] = value
+            self.manager.args._rollout_scheduler_overrides = self.scheduler_overrides
         await self._resume()
         return evidence, None
 

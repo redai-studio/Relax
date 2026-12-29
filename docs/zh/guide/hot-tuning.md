@@ -11,7 +11,7 @@
 
 使用原生 SGLang 生成路径和固定受管推理池时，设置 `hot_tune.rollout: {}` 即可调整客户端请求并发。可保留 EAGLE、训练 MTP 和 decode CUDA Graph。Megatron Hybrid 与全异步作业在推权准备时生效，同步共卡、Rollout-only 和其他没有该回调的后端在下一批生成前生效。缩容不会取消已发出的请求。
 
-EAGLE 的固定引擎池可用 `hot_tune.rollout.running_capacity` 预留请求容量。在容量内单独调整 `max_running_requests`，可先按独立 DP 副本灰度再推全。同步共卡在生成前生效，Hybrid 和全异步在推权准备时生效。此路径不开放 TP 切换、引擎重建、Rollout 算子替换或推测步数变更。两种模式的 Hybrid 作业都可以调整补样量。关闭 Rollout 卸载时可调推权间隔，评估步仍会推权。以 `GET /rollout/updates` 返回的 `targets` 为准。
+EAGLE 的固定引擎池可用 `hot_tune.rollout.running_capacity` 预留请求容量。`runtime` 支持容量内调整 `max_running_requests`。`benchmark` 还可改调度策略、预填充请求数、固定容量内的分块大小和已捕获解码图的回放上限。按 `scheduler.fields` 选择，可先按独立 DP 副本灰度再推全。同步共卡在生成前生效，Hybrid 和全异步在推权准备时生效。此路径不开放 TP 切换、引擎重建、Rollout 算子替换或推测步数变更。两种模式的 Hybrid 作业都可以调整补样量。关闭 Rollout 卸载时可调推权间隔，评估步仍会推权。以 `GET /rollout/updates` 返回的 `targets` 为准。
 
 ## 三个驻留层级
 

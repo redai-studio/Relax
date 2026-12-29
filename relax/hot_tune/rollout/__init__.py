@@ -2,6 +2,7 @@
 
 from argparse import Namespace
 from collections.abc import Callable
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -85,7 +86,9 @@ def replay_settings(directory: Path) -> dict:
             settings.setdefault("rollout_num_gpus_per_engine", candidate["tp"])
         elif target == ENGINE_TARGET:
             for key, value in candidate.items():
-                settings.setdefault("_rollout_engine_overrides", {}).setdefault(key, value)
+                scheduler = receipt.get("scheduler_update") and key != "max_running_requests"
+                name = "_rollout_scheduler_overrides" if scheduler else "_rollout_engine_overrides"
+                settings.setdefault(name, {}).setdefault(key, value)
         elif target == CONCURRENCY_TARGET:
             settings.setdefault("sglang_server_concurrency", candidate["request_concurrency"])
         elif target == REFILL_TARGET:
@@ -155,6 +158,8 @@ def scheduler_options(args: Namespace, server_args: dict) -> dict:
     settings = args._hot_tune if getattr(args, "_rollout_update_pool", False) else None
     running_limit = None
     if settings and settings.running_capacity:
+        if overrides := getattr(args, "_rollout_scheduler_overrides", None):
+            settings = replace(settings, scheduler_overrides=tuple(overrides.items()))
         running_limit = server_args["max_running_requests"]
         server_args["max_running_requests"] = max(running_limit, settings.running_capacity)
     return {"hot_tune": settings, "running_limit": running_limit} if settings and settings.scheduler_updates else {}
@@ -167,6 +172,8 @@ def tuning_scheduler(hot_tune: "HotTuneConfig", running_limit: int | None, entry
         return partial(
             run_scheduler_with_running_limit,
             initial=running_limit,
+            benchmark=hot_tune.mode == "benchmark",
+            overrides=hot_tune.scheduler_overrides,
             directory=hot_tune.rollout,
             scheduler_entrypoint=entrypoint,
         )
