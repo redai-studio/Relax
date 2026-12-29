@@ -13,6 +13,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import uuid
 from argparse import Namespace
 from collections.abc import Iterator
@@ -253,19 +254,56 @@ def _frozen_host_engram_params(model: torch.nn.Module) -> dict[str, torch.nn.Par
     return tables
 
 
-def _check_engram_base(args: Namespace, model: torch.nn.Module, directory: str, *, record: bool = False) -> None:
-    """Bind omitted Engram shards to their HF base on the checkpoint coordinator."""
-    if _frozen_host_engram_params(model):
-        from relax.models.deepseekv41.assets import check_frozen_base
+def _snapshot_engram_base(args: Namespace) -> dict[str, Any]:
+    """Agree on a single base before the S3 cache can be cleaned up."""
+    from relax.models.deepseekv41.assets import snapshot_frozen_base
+    from relax.utils.s3_model_loader import is_s3_uri
 
-        check_frozen_base(Path(directory), Path(args.hf_checkpoint), record=record)
+    group = get_gloo_group()
+    world_size = dist.get_world_size(group)
+    root = Path(args.hf_checkpoint)
+    source = getattr(args, "model_source", None)
+    cached = source is not None and is_s3_uri(source.uri)
+    reader = True
+    if cached:
+        # All actors in a pod share a single SHM download.
+        locations = [None] * world_size
+        location = (socket.gethostname(), str(root))
+        dist.all_gather_object(locations, location, group=group)
+        reader = locations.index(location) == dist.get_rank(group)
+
+    identity = None
+    try:
+        if reader:
+            identity = snapshot_frozen_base(root, content=cached)
+    except Exception as exc:
+        # Every rank must complete this collective even if a local shard is missing.
+        identity = f"{type(exc).__name__}: {exc}"
+    identities = [None] * world_size
+    dist.all_gather_object(identities, identity, group=group)
+    for rank, item in enumerate(identities):
+        if isinstance(item, str):
+            raise ValueError(f"Cannot identify Engram base on rank {rank}: {item}")
+        if item is not None and item != identities[0]:
+            raise ValueError(f"Frozen vision/Engram base differs between rank 0 and rank {rank}")
+    return identities[0]
 
 
 def validate_engram_checkpoint(args: Namespace, model: torch.nn.Module) -> None:
     saving = checkpoint_saving_enabled(args)
     if saving and (not _HAS_DCP or not Envs.RELAX_FSDPTURBO_CKPT_DCP or Envs.RELAX_FSDPTURBO_CKPT_EXPORT_HF):
         raise ValueError("DeepSeek V4.1 requires DCP checkpoints with HF export disabled.")
-    _frozen_host_engram_params(model)
+    if _frozen_host_engram_params(model) and (saving or args.load is not None):
+        args._turbo_engram_base = _snapshot_engram_base(args)
+
+
+def _engram_base(args: Namespace, model: torch.nn.Module) -> dict[str, Any] | None:
+    if not _frozen_host_engram_params(model):
+        return None
+    # Direct checkpoint callers can bypass Turbo's model initialization.
+    if not hasattr(args, "_turbo_engram_base"):
+        return _snapshot_engram_base(args)
+    return args._turbo_engram_base
 
 
 def _load_empty_optimizer_state(model: torch.nn.Module, optimizer: torch.optim.Optimizer, saved: dict) -> None:
@@ -720,6 +758,7 @@ def save_checkpoint(
     rank = dist.get_rank(group=get_gloo_group())
     use_dcp = Envs.RELAX_FSDPTURBO_CKPT_DCP and _HAS_DCP
     staging_dir = [""]
+    base = _engram_base(args, model) if use_dcp else None
 
     with _checkpoint_write_phase():
         if rank == 0:
@@ -735,8 +774,10 @@ def save_checkpoint(
 
     with _checkpoint_write_phase():
         if rank == 0:
-            if use_dcp:
-                _check_engram_base(args, model, output_dir, record=True)
+            if base is not None:
+                from relax.models.deepseekv41.assets import check_frozen_base
+
+                check_frozen_base(Path(output_dir), base, record=True)
             if lr_scheduler is not None:
                 torch.save(lr_scheduler.state_dict(), os.path.join(output_dir, "lr_scheduler.pt"))
 
@@ -908,12 +949,15 @@ def load_checkpoint(
 
     # Accept either a step dir or a save root with a resume marker. Check step
     # signatures first so a DCP step's own marker does not append its id again.
+    base = _engram_base(args, model)
     selection = [getattr(args, "_turbo_recovery_load_path", args.load), None]
     if dist.get_rank(group=get_gloo_group()) == 0:
         try:
             selection[0] = _resolve_checkpoint_directory(selection[0])
-            if (Path(selection[0]) / _DCP_METADATA).is_file():
-                _check_engram_base(args, model, selection[0])
+            if base is not None and (Path(selection[0]) / _DCP_METADATA).is_file():
+                from relax.models.deepseekv41.assets import check_frozen_base
+
+                check_frozen_base(Path(selection[0]), base)
         except Exception as error:
             # A malformed HF index must also stop every rank before DCP mutates live state.
             selection[1] = f"{type(error).__name__}: {error}"
