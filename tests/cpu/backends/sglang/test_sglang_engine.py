@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import argparse
+import copy
 import ctypes
 import functools
 import json
@@ -13,9 +14,20 @@ from dataclasses import make_dataclass
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
+import psutil
 import pytest
+from safetensors.numpy import save_file
+from sglang.srt.arg_groups import serving_hook
+from sglang.srt.observability import trace
 
+import relax.utils
+from relax.backends.sglang import model_launch_adapters
+from relax.backends.sglang.admin_auth import get_engine_admin_headers, prepare_rollout_admin_key
+from relax.backends.sglang.arguments import ServerArgs, add_sglang_arguments
+from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER
 from relax.distributed.replay_manager.backend.sglang import run_reference_detokenizer, run_reference_scheduler
+from relax.utils.env import Envs
 from relax.utils.opd.opd_utils import build_teacher_engine_args, build_teacher_overrides
 from tests.cpu.backends.sglang.test_router_registration import sglang_engine_module as sglang_engine_module
 
@@ -181,8 +193,6 @@ def test_minimax_policy_passes_fusion_override_at_launch(
 def test_deepseek_v41_disables_cached_projections_for_local_weight_updates(
     monkeypatch, tmp_path, external, rollout_only, policy, adapter_mode, expected
 ):
-    from relax.backends.sglang import model_launch_adapters
-
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "deepseek_v41"}))
     monkeypatch.setenv("SGLANG_OPT_DEEPGEMM_HC_PRENORM", "1")
     args = argparse.Namespace(
@@ -195,8 +205,6 @@ def test_deepseek_v41_disables_cached_projections_for_local_weight_updates(
 
 
 def _shutdown_process_case(module, zombie):
-    import psutil
-
     # A separate subreaper owns adopted descendants; pytest and PID 1 never
     # acquire the deliberately unreaped zombie used by this regression.
     assert ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
@@ -720,10 +728,7 @@ def test_extract_scheduler_gpu_id_maps_visible_device_index_to_physical_card(mon
 def test_server_trace_endpoint_after_engine_group_overrides(
     request, monkeypatch, tmp_path, endpoint, enable_trace, traces_protocol, expected_exporter
 ):
-    from sglang.srt.observability import trace
-
     from relax.distributed.ray.rollout import SglangConfig
-    from relax.utils.env import Envs
 
     monkeypatch.setenv("RELAX_TRACING_ENABLED", "false")
     monkeypatch.setenv("RL_LENS_EXPORTER", "file")
@@ -870,9 +875,6 @@ def test_genrm_launch_respects_instance_config(
 
 @pytest.mark.parametrize("reward_type", ["qwen3", "deepseek_v41"])
 def test_auxiliary_engine_uses_its_own_checkpoint(monkeypatch, sglang_engine_module, tmp_path, reward_type):
-    import numpy as np
-    from safetensors.numpy import save_file
-
     module = sglang_engine_module
     policy = tmp_path / "policy"
     reward = tmp_path / "reward"
@@ -1060,8 +1062,6 @@ def test_genrm_abort_reports_waiting_time_without_counting_generation(monkeypatc
 
 @pytest.fixture
 def expert_sync_engine_module(monkeypatch, sglang_engine_module):
-    import relax.utils
-
     misc = ModuleType("relax.utils.misc")
     misc.get_hf_config = Mock()
     monkeypatch.setitem(sys.modules, misc.__name__, misc)
@@ -1114,8 +1114,6 @@ def test_engine_rejects_mm_replay_without_local_capture(
 def test_draft_weights_cpu_backup_follows_mtp_and_speculative_config(
     enable_mtp_training, speculative_algorithm, overrides, expected
 ):
-    pytest.importorskip("sglang.srt.server_args", exc_type=ImportError)
-
     from relax.backends.sglang.sglang_engine import _enable_draft_weights_cpu_backup
 
     args = SimpleNamespace(
@@ -1276,8 +1274,6 @@ def test_expert_sync_layout_loads_revision_and_overrides_with_runtime_config(mon
     ],
 )
 def test_expert_sync_layout_uses_sglang_config(monkeypatch, expert_sync_engine_module, revision, overrides):
-    import json
-
     from relax.utils import misc
 
     module = expert_sync_engine_module
@@ -1637,7 +1633,6 @@ def test_expert_slice_loader_registration_preserves_user_loaders(monkeypatch, sg
         base_gpu_id=0,
         sglang_overrides={"custom_weight_loader": existing},
     )
-    from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER
 
     expected = list(dict.fromkeys([*(existing or []), EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER]))
     assert result["custom_weight_loader"] == expected
@@ -1792,12 +1787,6 @@ def test_transport_keeps_sglang_auto_policy_on_rocm(request, monkeypatch, engine
 def _compute_engine_server_args(
     request, monkeypatch, engine, worker, gpus, engine_gpus, cli, overrides, is_rocm=False
 ):
-    from relax.backends.sglang.arguments import ServerArgs, add_sglang_arguments
-
-    # Load the native validator and its imports before the engine fixture stubs sglang.srt.
-    if not hasattr(ServerArgs, "_handle_multimodal_feature_transport"):
-        from sglang.srt.arg_groups import serving_hook  # noqa: F401
-
     # Keep the real CLI and SGLang validation; isolate only hardware/model discovery.
     parser = add_sglang_arguments(argparse.ArgumentParser(add_help=False))
     parsed = parser.parse_args(cli)
@@ -1877,28 +1866,17 @@ def test_lora_adapter_rejects_attention_dp_override(sglang_engine_module):
 
 
 def _check_native_transport_validation(monkeypatch, actual, expected):
-    from relax.backends.sglang.arguments import ServerArgs
-
     cfg = SimpleNamespace(
         **{"encoder_only": False, "tokenizer_worker_num": 1, "disaggregation_mode": "null", **actual}
     )
     monkeypatch.delenv("SGLANG_USE_CUDA_IPC_TRANSPORT", raising=False)
-    if hasattr(ServerArgs, "_handle_multimodal_feature_transport"):
-        cfg.keep_mm_feature_on_device = False
-        validate_transport = ServerArgs._handle_multimodal_feature_transport
-        monkeypatch.setitem(validate_transport.__globals__, "is_cuda", lambda: True)
-        # 0.5.17's native auto policy chooses IPC for a regular single-node engine.
-        native_default = "cuda_ipc" if cfg.nnodes == 1 and cfg.disaggregation_mode == "null" else "cpu"
-    else:
-        from sglang.srt.arg_groups import serving_hook
-
-        monkeypatch.setattr(serving_hook, "resolving_view", lambda _: cfg)
-        monkeypatch.setattr(serving_hook, "model_config_of", lambda _: SimpleNamespace(is_multimodal=True))
-        monkeypatch.setattr(serving_hook, "get_platform", lambda: SimpleNamespace(is_cuda=True))
-        monkeypatch.setattr(serving_hook, "is_mnnvl_fabric_device", lambda: False)
-        monkeypatch.setattr(serving_hook, "declare_resolution", lambda _, __, **values: vars(cfg).update(values))
-        validate_transport = serving_hook.handle_multimodal_feature_transport
-        native_default = "cpu"
+    monkeypatch.setattr(serving_hook, "resolving_view", lambda _: cfg)
+    monkeypatch.setattr(serving_hook, "model_config_of", lambda _: SimpleNamespace(is_multimodal=True))
+    monkeypatch.setattr(serving_hook, "get_platform", lambda: SimpleNamespace(is_cuda=True))
+    monkeypatch.setattr(serving_hook, "is_mnnvl_fabric_device", lambda: False)
+    monkeypatch.setattr(serving_hook, "declare_resolution", lambda _, __, **values: vars(cfg).update(values))
+    validate_transport = serving_hook.handle_multimodal_feature_transport
+    native_default = "cpu"
     if expected == "cuda_ipc" and actual["nnodes"] > 1:
         # Explicit incompatible user choices must still receive SGLang's error.
         with pytest.raises(ValueError, match="only supports a single node"):
@@ -1955,8 +1933,6 @@ def test_external_engine_diagnostics_do_not_disclose_credentials(monkeypatch, sg
 def test_engine_admin_headers_resolve_configured_credentials(
     monkeypatch, tmp_path, explicit_key, turbo_key, env_key, expected
 ):
-    from relax.backends.sglang.admin_auth import get_engine_admin_headers
-
     monkeypatch.delenv("FSDPTURBO_ADMIN_KEY_FILE", raising=False)
     monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
     if env_key:
@@ -1973,10 +1949,6 @@ def test_engine_admin_headers_resolve_configured_credentials(
 
 @pytest.mark.parametrize("colocate", [True, False])
 def test_rollout_and_engine_share_the_launch_key_for_admin_requests(monkeypatch, sglang_engine_module, colocate):
-    import copy
-
-    from relax.backends.sglang.admin_auth import get_engine_admin_headers, prepare_rollout_admin_key
-
     module = sglang_engine_module
     monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
     server_args = {"node_rank": 0, "host": "worker", "port": 8000}
@@ -2011,8 +1983,6 @@ def test_rollout_and_engine_share_the_launch_key_for_admin_requests(monkeypatch,
 def test_file_hicache_config_enables_versioned_weight_control(
     monkeypatch, sglang_engine_module, tmp_path, suffix, enabled
 ):
-    import json
-
     module = sglang_engine_module
     config = tmp_path / ("cache" + (".yaml" if suffix == ".yaml-date" else suffix))
     contents = {
