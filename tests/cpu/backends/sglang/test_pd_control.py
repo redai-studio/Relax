@@ -12,37 +12,30 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
-import sglang
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from packaging.version import Version
-
-
-if Version(sglang.__version__) < Version("1.0.0"):
-    pytest.skip("Requires the SGLang v1 patch", allow_module_level=True)
-else:
-    from sglang.srt.disaggregation.base import KVPoll
-    from sglang.srt.disaggregation.common.conn import (
-        AbortNotification,
-        KVPeerTokenizerAbort,
-    )
-    from sglang.srt.disaggregation.common.staging_handler import DecodeStagingContext, DecodeStagingHandler
-    from sglang.srt.disaggregation.decode import (
-        DecodePreallocQueue,
-        DecodeRequest,
-        DecodeTransferQueue,
-        HiCacheRestoreResult,
-    )
-    from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVReceiver, MooncakeKVSender
-    from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin, _abort_sender
-    from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
-    from sglang.srt.entrypoints.openai.serving_completions import OpenAIServingCompletion
-    from sglang.srt.managers.io_struct import AbortReq
-    from sglang.srt.managers.scheduler_components.request_list import IndexedReqList, ListKind
-    from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
-    from sglang.srt.managers.tokenizer_manager import RequestAbortedError, TokenizerManager
-    from sglang.test.scheduler_test_utils import FakeReq, decode_queue, leaving_retirer
+from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.common.conn import (
+    AbortNotification,
+    KVPeerTokenizerAbort,
+)
+from sglang.srt.disaggregation.common.staging_handler import DecodeStagingContext, DecodeStagingHandler
+from sglang.srt.disaggregation.decode import (
+    DecodePreallocQueue,
+    DecodeRequest,
+    DecodeTransferQueue,
+    HiCacheRestoreResult,
+)
+from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVReceiver, MooncakeKVSender
+from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin, _abort_sender
+from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+from sglang.srt.entrypoints.openai.serving_completions import OpenAIServingCompletion
+from sglang.srt.managers.io_struct import AbortReq
+from sglang.srt.managers.scheduler_components.request_list import IndexedReqList, ListKind
+from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
+from sglang.srt.managers.tokenizer_manager import RequestAbortedError, TokenizerManager
+from sglang.test.scheduler_test_utils import FakeReq, decode_queue, leaving_retirer
 
 
 def _item(room, rid):

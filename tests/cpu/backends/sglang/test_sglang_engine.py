@@ -1724,8 +1724,7 @@ def _compute_engine_server_args(
     request, monkeypatch, engine, worker, gpus, engine_gpus, cli, overrides, is_rocm=False
 ):
     # Load the native validator and its imports before the engine fixture stubs sglang.srt.
-    if not hasattr(ServerArgs, "_handle_multimodal_feature_transport"):
-        from sglang.srt.arg_groups import serving_hook  # noqa: F401
+    from sglang.srt.arg_groups import serving_hook  # noqa: F401
 
     # Keep the real CLI and SGLang validation; isolate only hardware/model discovery.
     parser = add_sglang_arguments(argparse.ArgumentParser(add_help=False))
@@ -1806,26 +1805,19 @@ def test_lora_adapter_rejects_attention_dp_override(sglang_engine_module):
 
 
 def _check_native_transport_validation(monkeypatch, actual, expected):
+    from sglang.srt.arg_groups import serving_hook
+
     cfg = SimpleNamespace(
         **{"encoder_only": False, "tokenizer_worker_num": 1, "disaggregation_mode": "null", **actual}
     )
     monkeypatch.delenv("SGLANG_USE_CUDA_IPC_TRANSPORT", raising=False)
-    if hasattr(ServerArgs, "_handle_multimodal_feature_transport"):
-        cfg.keep_mm_feature_on_device = False
-        validate_transport = ServerArgs._handle_multimodal_feature_transport
-        monkeypatch.setitem(validate_transport.__globals__, "is_cuda", lambda: True)
-        # 0.5.17's native auto policy chooses IPC for a regular single-node engine.
-        native_default = "cuda_ipc" if cfg.nnodes == 1 and cfg.disaggregation_mode == "null" else "cpu"
-    else:
-        from sglang.srt.arg_groups import serving_hook
-
-        monkeypatch.setattr(serving_hook, "resolving_view", lambda _: cfg)
-        monkeypatch.setattr(serving_hook, "model_config_of", lambda _: SimpleNamespace(is_multimodal=True))
-        monkeypatch.setattr(serving_hook, "get_platform", lambda: SimpleNamespace(is_cuda=True))
-        monkeypatch.setattr(serving_hook, "is_mnnvl_fabric_device", lambda: False)
-        monkeypatch.setattr(serving_hook, "declare_resolution", lambda _, __, **values: vars(cfg).update(values))
-        validate_transport = serving_hook.handle_multimodal_feature_transport
-        native_default = "cpu"
+    monkeypatch.setattr(serving_hook, "resolving_view", lambda _: cfg)
+    monkeypatch.setattr(serving_hook, "model_config_of", lambda _: SimpleNamespace(is_multimodal=True))
+    monkeypatch.setattr(serving_hook, "get_platform", lambda: SimpleNamespace(is_cuda=True))
+    monkeypatch.setattr(serving_hook, "is_mnnvl_fabric_device", lambda: False)
+    monkeypatch.setattr(serving_hook, "declare_resolution", lambda _, __, **values: vars(cfg).update(values))
+    validate_transport = serving_hook.handle_multimodal_feature_transport
+    native_default = "cpu"
     if expected == "cuda_ipc" and actual["nnodes"] > 1:
         # Explicit incompatible user choices must still receive SGLang's error.
         with pytest.raises(ValueError, match="only supports a single node"):

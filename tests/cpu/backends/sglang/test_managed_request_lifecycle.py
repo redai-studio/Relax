@@ -4,19 +4,15 @@
 
 import asyncio
 import copy
-from importlib import metadata
 from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from packaging.version import Version
 
 
 @pytest.fixture
 async def tokenizer():
-    if find_spec("sglang") is None or Version(metadata.version("sglang")) < Version("0.5.21"):
-        pytest.skip("Requires SGLang 0.5.21 or later")
     if find_spec("sglang.srt.lora.relax_control") is None:
         pytest.skip("Requires SGLang with the Relax LoRA patch")
 
@@ -206,10 +202,7 @@ async def test_parent_abort_during_child_mm_preparation_prevents_dispatch(tokeni
         assert not manager.rid_to_state[child.rid].dispatched
         assert all(isinstance(call.args[0], tokenizer[2]) for call in manager._dispatch_to_scheduler.call_args_list)
         manager.cuda_vmm_feature_transport.cancel_for_dispatch.assert_called_once_with([])
-        if Version(metadata.version("sglang")) >= Version("1.0.0"):
-            manager.positional_embeds_transport.cancel_for_dispatch.assert_called_once_with([])
-        else:
-            manager.positional_embeds_transport.cancel_for_dispatch.assert_not_called()
+        manager.positional_embeds_transport.cancel_for_dispatch.assert_called_once_with([])
         manager._release_req_states_on_failure({parent.rid, child.rid})
         await asyncio.gather(*manager._lora_release_tasks)
         assert manager.lora_registry.request_count(parent.lora_id) == 0
@@ -277,8 +270,6 @@ async def test_child_abort_isolated_and_failed_send_can_retry(tokenizer):
 async def test_generate_batch_drains_before_reuse_and_preserves_peer_errors(tokenizer, monkeypatch, partial_dispatch):
     """Reuse both RIDs in the next HTTP call, including after a competing
     failure."""
-    if Version(metadata.version("sglang")) < Version("1.0.0"):
-        pytest.skip("SGLang v1 tokenizer dispatch")
     import httpx
     from fastapi import FastAPI
     from sglang.srt.entrypoints import http_server

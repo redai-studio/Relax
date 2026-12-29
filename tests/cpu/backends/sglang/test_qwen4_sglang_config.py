@@ -3,7 +3,6 @@
 """Exercise the installed SGLang parser, including its registry reload pass."""
 
 import copy
-import importlib.util
 import json
 import os
 import subprocess
@@ -22,10 +21,8 @@ from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 def config_module():
     names = ("qwen4_moe", "qwen4_moe_text", "qwen4_moe_vision")
     registered = {name: CONFIG_MAPPING[name] for name in names if name in CONFIG_MAPPING}
-    if importlib.util.find_spec("sglang.srt.hf_transformers"):
-        from sglang.srt.hf_transformers import config as module
-    else:
-        from sglang.srt.utils.hf_transformers import config as module
+    from sglang.srt.hf_transformers import config as module
+
     assert {name: CONFIG_MAPPING[name] for name in names if name in CONFIG_MAPPING} == registered
     return module
 

@@ -5,20 +5,13 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-import sglang
 import torch
-from packaging.version import Version
-
-
-if Version(sglang.__version__) < Version("1.0.0"):
-    pytest.skip("Requires SGLang v1", allow_module_level=True)
-else:
-    from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
-    from sglang.srt.mem_cache.memory_pool import MambaPool
-    from sglang.srt.mem_cache.ple_state_pool import NGramPool, ShortConvPool
-    from sglang.srt.mem_cache.pool_host.mamba import ALLOC_MEMORY_FUNCS, MambaPoolHost
-    from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
-    from sglang.srt.mem_cache.storage.npu_memcache import NpuMemcacheStore
+from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
+from sglang.srt.mem_cache.memory_pool import MambaPool
+from sglang.srt.mem_cache.ple_state_pool import NGramPool, ShortConvPool
+from sglang.srt.mem_cache.pool_host.mamba import ALLOC_MEMORY_FUNCS, MambaPoolHost
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
+from sglang.srt.mem_cache.storage.npu_memcache import NpuMemcacheStore
 
 
 def make_host(*, side_states=True):

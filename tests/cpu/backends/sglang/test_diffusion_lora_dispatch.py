@@ -11,7 +11,6 @@ import pytest
 
 
 def test_tensor_lora_updates_every_diffusion_replica():
-    pytest.importorskip("sglang", minversion="1.0.0", reason="SGLang 0.5.21 has no diffusion replica routing")
     from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import SetLoraFromTensorReqInput
     from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
     from sglang.multimodal_gen.runtime.scheduler_client import AsyncSchedulerClient
@@ -43,7 +42,6 @@ def test_tensor_lora_updates_every_diffusion_replica():
 
 
 def test_qwen_image_packed_lora_tracks_all_three_text_projections():
-    pytest.importorskip("sglang", minversion="1.0.0", reason="v1 packs the Qwen-Image text projections")
     import torch
     from sglang.multimodal_gen.configs.models.dits.qwenimage import QwenImageDitConfig
     from sglang.multimodal_gen.runtime.layers.lora.linear import _compute_lora_delta

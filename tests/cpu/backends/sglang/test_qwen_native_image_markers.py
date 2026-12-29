@@ -8,7 +8,6 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from PIL import Image
-from sglang.srt.multimodal.processors import base_processor
 from sglang.srt.multimodal.processors.base_processor import MultimodalSpecialTokens
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
@@ -70,12 +69,7 @@ def test_qwen_media_loading_preserves_text_and_legacy_inputs(media_loader, text,
 def test_qwen_media_loading_still_rejects_missing_image(media_loader):
     processor, tokens = media_loader
     prompt = processor._tokenizer.encode(NATIVE + NATIVE, add_special_tokens=False)
-    # v1 reports the mismatch before falling back to generic loader errors.
-    if hasattr(base_processor, "_placeholder_mismatch_error"):
-        error, message = ValueError, "Prompt has 2 image placeholders but 1 image inputs were provided"
-    else:
-        error, message = RuntimeError, "loading multimodal data"
-    with pytest.raises(error, match=message):
+    with pytest.raises(ValueError, match="Prompt has 2 image placeholders but 1 image inputs were provided"):
         asyncio.run(
             processor.load_mm_data(prompt=prompt, multimodal_tokens=tokens, image_data=[Image.new("RGB", (28, 28))])
         )

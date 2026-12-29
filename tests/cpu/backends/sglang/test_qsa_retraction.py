@@ -7,18 +7,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-import sglang
 import torch
-from packaging.version import Version
+from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.mem_cache import common
+from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 
-
-if Version(sglang.__version__) < Version("1.0.0"):
-    pytest.skip("Requires SGLang v1", allow_module_level=True)
-else:
-    from sglang.srt.managers.schedule_batch import Req
-    from sglang.srt.mem_cache import common
-    from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
-    from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 
 RATIO = 4
 PAGE = 128
