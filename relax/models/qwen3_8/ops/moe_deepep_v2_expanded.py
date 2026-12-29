@@ -45,11 +45,6 @@ def derive_deepep_v2_max_tokens_per_rank(args: Any, provider: Any) -> int | None
 
 
 @cache
-def _log_gin_fallback() -> None:
-    logger.info("Expanded DeepEP v2 requires EP_DISABLE_GIN=1. Using standard DeepEP v2.")
-
-
-@cache
 def _log_capacity_fallback() -> None:
     logger.warning(
         "Using standard DeepEP v2 for unbounded batches. Set DEEPEP_V2_MAX_TOKENS_PER_RANK "
@@ -98,13 +93,9 @@ def install_deepep_v2_expanded() -> bool:
         def __init__(self, group, num_local_experts, router_topk, num_experts, config):
             super().__init__(group, num_local_experts, router_topk, num_experts, config)
             requested = bool(getattr(config, "_relax_deepep_v2_expanded", False))
-            gin_disabled = os.environ.get("EP_DISABLE_GIN") == "1"
-            if requested and not gin_disabled:
-                _log_gin_fallback()
             self._qwen38_deterministic = bool(getattr(config, "deterministic_mode", False))
             self._qwen38_expand_enabled = (
                 requested
-                and gin_disabled
                 and not getattr(config, "fp8", None)
                 and not getattr(config, "fp4", None)
                 and not getattr(config, "moe_router_padding_for_quantization", False)

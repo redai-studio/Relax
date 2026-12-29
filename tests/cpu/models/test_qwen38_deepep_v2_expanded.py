@@ -165,7 +165,7 @@ def _install_fake_megatron(monkeypatch, *, physical_domain: tuple[int, int] = (1
 
 @pytest.fixture(autouse=True)
 def _dispatch_environment(monkeypatch):
-    monkeypatch.setenv("EP_DISABLE_GIN", "1")
+    monkeypatch.delenv("EP_DISABLE_GIN", raising=False)
     monkeypatch.delenv("DEEPEP_V2_MAX_TOKENS_PER_RANK", raising=False)
 
     def forbid_reduce(*args, **kwargs):
@@ -283,16 +283,14 @@ def test_deepep_v2_expanded_restores_after_failure(monkeypatch, operation):
 
 
 @pytest.mark.parametrize("gin", [None, "0", "1"])
-def test_deepep_v2_expanded_requires_disabled_gin(monkeypatch, gin):
-    if gin is None:
-        monkeypatch.delenv("EP_DISABLE_GIN")
-    else:
+def test_deepep_v2_expanded_intra_node_independent_of_gin(monkeypatch, gin):
+    if gin is not None:
         monkeypatch.setenv("EP_DISABLE_GIN", gin)
-    td, _, _ = _install_fake_megatron(monkeypatch)
-    mgr = _manager(td, _FakeGroup())
+    td, _, _ = _install_fake_megatron(monkeypatch, physical_domain=(1, 8))
+    mgr = _manager(td, _FakeGroup(8), _relax_deepep_v2_max_tokens_per_rank=16)
     mgr.dispatch(torch.ones(5, 3, dtype=torch.bfloat16))
     assert os.getenv("EP_DISABLE_GIN") == gin
-    assert mgr.buffer.calls == ([("dispatch", False)] if gin == "1" else [("standard dispatch", True)])
+    assert mgr.buffer.calls == [("dispatch", False)]
 
 
 @pytest.mark.parametrize(
@@ -375,6 +373,7 @@ def test_deepep_v2_expanded_falls_back_cleanly(monkeypatch, ep_size, physical_do
 
 
 def test_deepep_v2_expanded_qwen35_contract_after_install(monkeypatch):
+    monkeypatch.setenv("EP_DISABLE_GIN", "1")
     _install_fake_megatron(monkeypatch)
     # Load against the patched dispatcher without caching the fake base class in sys.modules.
     q35 = runpy.run_module("relax.models.qwen3_5.deepep_expanded")
