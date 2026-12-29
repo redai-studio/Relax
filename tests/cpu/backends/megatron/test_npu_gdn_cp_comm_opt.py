@@ -47,8 +47,9 @@ def _require_npu_megatron_patch():
 
 
 def test_env_registers_and_propagates_gdn_cp_flags(monkeypatch):
-    monkeypatch.delenv("RELAX_GDN_A2A_ALIGN_BYTES", raising=False)
-    monkeypatch.delenv("RELAX_GDN_LOCAL_GATE", raising=False)
+    for name in list(os.environ):
+        if name.startswith(("RELAX_", "SLIME_")):
+            monkeypatch.delenv(name, raising=False)
     assert {"RELAX_GDN_A2A_ALIGN_BYTES", "RELAX_GDN_LOCAL_GATE"} <= known_env_names()
     assert Envs.RELAX_GDN_A2A_ALIGN_BYTES == 512
     assert Envs.RELAX_GDN_LOCAL_GATE is True
@@ -112,7 +113,7 @@ def test_runtime_env_npu_forwards_gdn_cp_flags():
             "bash",
             "-c",
             (
-                f'source "{script}"; '
+                f'unset RUNTIME_ENV_JSON; source "{script}"; '
                 'export RELAX_GDN_A2A_ALIGN_BYTES="256" RELAX_GDN_LOCAL_GATE="0"; '
                 "merge_910c_recipe_runtime_env 0"
             ),
