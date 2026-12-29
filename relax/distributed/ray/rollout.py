@@ -2572,6 +2572,8 @@ class RolloutManager(ReloadableMixin):
         ``type``, ``request_id``, and ``status`` of the blocking request.
         """
         with self._engine_lifecycle_lock:
+            if self._colocate.disposing:
+                return {"type": "shutdown", "request_id": "colocate", "status": "DISPOSING"}
             # Explicit requests take precedence because an active scale-in may
             # itself have already moved a group into DRAINING.
             for r in self._scale_out_requests.values():
@@ -3036,7 +3038,9 @@ class RolloutManager(ReloadableMixin):
             if removal_submitted is not None:
                 await self._colocate.confirm_unused_pgs(srv, per_replica_pgs, removal_submitted)
             with self._engine_lifecycle_lock:
-                if not request.is_terminal():
+                if colocate and request.status is ScaleOutStatus.CANCELLED:
+                    self._colocate.retry_cancelled_rollbacks(per_replica_pgs, self._discard_dead_replica_workers)
+                elif not request.is_terminal():
                     self._update_scale_out_final_status(
                         request, srv, succeeded_engine_ids, failed_replica_ids, failure_reasons
                     )
@@ -4396,6 +4400,11 @@ class RolloutManager(ReloadableMixin):
             logger.warning(f"[HealthCheck] Health check failed with exception: {e}")
             return False
 
+    def _discard_dead_replica_workers(self, group: EngineGroup) -> None:
+        for slot, worker in self._get_live_engine_actors(group, 0):
+            if _read_local_actor_state(worker, self._engine_actor_states)[0] == "DEAD":
+                group.all_engines[slot] = None
+
     async def _rollback_engines(self, engines_or_group) -> None:
         """Rollback failed engines.
 
@@ -4410,9 +4419,7 @@ class RolloutManager(ReloadableMixin):
         if isinstance(engines_or_group, EngineGroup):
             engines = engines_or_group.all_engines
             if engines_or_group.is_scaled_out and is_sync_colocate(self.args):
-                for slot, worker in self._get_live_engine_actors(engines_or_group, 0):
-                    if _read_local_actor_state(worker, self._engine_actor_states)[0] == "DEAD":
-                        engines[slot] = None
+                self._discard_dead_replica_workers(engines_or_group)
                 await self._colocate.rollback_group(engines_or_group)
                 return
         else:

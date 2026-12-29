@@ -363,30 +363,13 @@ def test_reconnect_creates_groups_once_including_placeholder_ranks(monkeypatch, 
 
 
 def test_independent_engines_reuse_group_and_destroy_only_matching_generation(monkeypatch):
-    updater = sync.UpdateWeightFromTensor.__new__(sync.UpdateWeightFromTensor)
-    updater.actor_weight_retention_requested = updater.actor_weight_retention_enabled = False
-    updater.args = SimpleNamespace(
-        train_backend="megatron",
-        qwen_ple_skip_frozen_sync=False,
-        offload_train=True,
-        colocate=True,
-        megatron_to_hf_mode="bridge",
-        rollout_external=False,
-    )
-    updater._route_experts = False
-    updater._ipc_placement = updater._ipc_gather_group = updater._ipc_gather_src = updater._ipc_engine = None
-    updater._model_update_groups = None
-    updater._configure_direct_experts = Mock()
-    updater._hf_weight_iterator = SimpleNamespace(param_filter=WeightSyncFilter(updater.args, []))
+    updater, _ = _same_node_updater(monkeypatch, rank=0, world_size=2, engine_gpus=2, colocate=True)
+    updater.args.offload_train = True
     baseline, dynamic = Mock(), Mock()
     connect = Mock(side_effect=["old-handle", "next-handle"])
     disconnect = Mock()
     monkeypatch.setattr(sync, "connect_rollout_engines_from_distributed", connect)
     monkeypatch.setattr(sync, "disconnect_rollout_engines_from_distributed", disconnect)
-    monkeypatch.setattr(sync, "get_gloo_group", lambda: "gloo")
-    monkeypatch.setattr(sync.dist, "get_rank", lambda group=None: 0)
-    monkeypatch.setattr(sync.dist, "new_group", Mock(return_value="ipc"))
-    monkeypatch.setattr(sync.dist, "all_reduce", Mock())
     monkeypatch.setattr(sync.mpu, "get_data_parallel_rank", Mock(side_effect=RuntimeError("DP group is offloaded")))
 
     for _ in range(2):
@@ -415,35 +398,24 @@ def test_independent_engines_reuse_group_and_destroy_only_matching_generation(mo
 def test_colocate_disconnect_still_requires_live_receiver_ack(monkeypatch, success):
     from ray.exceptions import ActorDiedError
 
-    from relax.backends.megatron.weight_update import update_weight_from_distributed as distributed
-
-    dead, live = Mock(), Mock()
-    monkeypatch.setattr(distributed.ray, "get", Mock(side_effect=[ActorDiedError(), {"success": success}]))
-    monkeypatch.setattr(distributed.dist, "destroy_process_group", Mock())
-    monkeypatch.setattr(distributed.time, "sleep", Mock())
-    if success:
-        distributed.disconnect_rollout_engines_from_distributed(None, "old", object(), [dead, live], strict=True)
-    else:
-        with pytest.raises(RuntimeError, match="did not acknowledge"):
-            distributed.disconnect_rollout_engines_from_distributed(None, "old", object(), [dead, live], strict=True)
-
-
-def test_failed_retirement_ack_does_not_destroy_the_local_group_twice(monkeypatch):
+    monkeypatch.setattr("time.sleep", Mock())
     updater = sync.UpdateWeightFromTensor.__new__(sync.UpdateWeightFromTensor)
     updater.args = SimpleNamespace()
     group = updater._model_update_groups = Mock()
     updater._group_name = "full"
-    updater.distributed_rollout_engines = [Mock()]
+    updater.distributed_rollout_engines = [Mock(), Mock()]
     destroy_group = Mock()
     monkeypatch.setattr(sync.dist, "destroy_process_group", destroy_group)
-    monkeypatch.setattr(sync.ray, "get", Mock(return_value={"success": False}))
+    monkeypatch.setattr(sync.ray, "get", Mock(side_effect=[ActorDiedError(), {"success": success}]))
 
-    with pytest.raises(RuntimeError, match="did not acknowledge"):
+    if success:
         updater.disconnect_distributed_group("full")
-    with pytest.raises(RuntimeError, match="without all acknowledgments"):
-        updater.disconnect_distributed_group("full")
-
-    updater.abort_colocate_group("full")
+    else:
+        with pytest.raises(RuntimeError, match="did not acknowledge"):
+            updater.disconnect_distributed_group("full")
+        with pytest.raises(RuntimeError, match="without all acknowledgments"):
+            updater.disconnect_distributed_group("full")
+        updater.abort_colocate_group("full")
     destroy_group.assert_called_once_with(group)
     group.abort.assert_not_called()
 
@@ -451,22 +423,18 @@ def test_failed_retirement_ack_does_not_destroy_the_local_group_twice(monkeypatc
 def test_failed_receiver_ack_keeps_the_sender_group_for_abort(monkeypatch):
     from relax.backends.megatron.weight_update import update_weight_from_distributed as distributed
 
-    local_group, receiver = Mock(), Mock()
-    remember_group = Mock()
+    updater, _ = _same_node_updater(monkeypatch, rank=0, world_size=2, engine_gpus=2, colocate=True)
+    local_group = Mock()
     monkeypatch.setattr(distributed.device_utils, "get_dist_backend", lambda: "nccl")
     monkeypatch.setattr(distributed.ray._private.services, "get_node_ip_address", lambda: "127.0.0.1")
     monkeypatch.setattr(distributed, "init_process_group", Mock(return_value=local_group))
     monkeypatch.setattr(distributed.ray, "get", Mock(side_effect=TimeoutError("receiver ACK missing")))
 
     with pytest.raises(RuntimeError, match="Failed to connect rollout engines"):
-        distributed.connect_rollout_engines_from_distributed(
-            SimpleNamespace(), "full", [receiver], [2], max_retries=1, timeout_secs=30, remember_group=remember_group
+        updater.connect_rollout_engines(
+            [Mock(), Mock()], None, [2, 2], [0, 0], shared_engine_count=1, remote_group_name="full"
         )
 
-    remember_group.assert_called_once_with(local_group)
-    updater = sync.UpdateWeightFromTensor.__new__(sync.UpdateWeightFromTensor)
-    updater._model_update_groups = local_group
-    updater._group_name = "full"
     destroy_group = Mock()
     monkeypatch.setattr(sync.dist, "destroy_process_group", destroy_group)
     updater.abort_colocate_group("full")
@@ -643,24 +611,23 @@ def test_pipeline_retains_both_chunks_until_submitted_readers_finish(monkeypatch
     assert set(completed) == set(alive)
 
 
-@pytest.mark.parametrize("independent_pg", [False, True])
-def test_failed_nccl_dispatch_drains_ipc_reader_and_propagates_error(monkeypatch, independent_pg):
-    updater = sync.UpdateWeightFromTensor.__new__(sync.UpdateWeightFromTensor)
-    updater._route_experts = updater.lora_enabled = updater.lora_merge_mode = False
+@pytest.mark.parametrize(
+    ("independent_pg", "error"),
+    [(False, ValueError("sender failed")), (True, ValueError("sender failed")), (True, TimeoutError())],
+)
+def test_failed_nccl_dispatch_drains_ipc_reader_and_propagates_error(monkeypatch, independent_pg, error):
+    updater, _ = _same_node_updater(monkeypatch, rank=0, world_size=1, engine_gpus=1, colocate=True)
     updater.use_distribute = updater._is_distributed_src_rank = True
     updater._colocate_remote_full = independent_pg
     updater._colocate_ipc_reclaim = False
     updater.weight_version = 0
     updater._ipc_allocator_version = 1
-    updater._ipc_bucket_allocator = updater._ipc_gather_src = updater._ipc_gather_group = None
-    updater.quantization_config = None
+    updater._ipc_bucket_allocator = None
+    updater._ipc_gather_group = "ipc"
     updater._group_name = "independent" if independent_pg else "slime"
     updater._model_update_groups = object()
     updater.weights_getter = lambda: {}
-    updater._hf_weight_iterator = SimpleNamespace(
-        get_hf_weight_chunks=lambda weights: [[("p", torch.zeros(1))]],
-        param_filter=WeightSyncFilter(SimpleNamespace(train_backend="megatron", qwen_ple_skip_frozen_sync=False), []),
-    )
+    updater._hf_weight_iterator.get_hf_weight_chunks = lambda weights: [[("p", torch.zeros(1))]]
     ipc, receiver = Mock(), Mock()
     updater._ipc_engine = ipc
     updater.rollout_engines, updater.distributed_rollout_engines = [ipc], [receiver]
@@ -671,24 +638,25 @@ def test_failed_nccl_dispatch_drains_ipc_reader_and_propagates_error(monkeypatch
         read_refs.extend(ref if isinstance(ref, list) else [ref])
         return [] if isinstance(ref, list) else None
 
-    monkeypatch.setattr(sync, "_send_to_colocated_engine", lambda *args, **kwargs: (["ipc-ack"], object()))
-    monkeypatch.setattr(sync, "get_gloo_group", lambda: "gloo")
-    monkeypatch.setattr(sync.dist, "get_rank", lambda group=None: 0)
-    monkeypatch.setattr(sync.dist, "get_world_size", lambda group: 1)
+    send = Mock(return_value=(["ipc-ack"], object()))
+    monkeypatch.setattr(sync, "_send_to_colocated_engine", send)
     monkeypatch.setattr(sync.dist, "barrier", Mock())
-    monkeypatch.setattr(sync.dist, "broadcast", Mock(side_effect=ValueError("sender failed")))
-    monkeypatch.setattr(sync.dist, "all_gather_object", lambda out, error, **kwargs: out.__setitem__(0, error))
-    reduce = Mock()
-    monkeypatch.setattr(sync.dist, "all_reduce", reduce)
+    monkeypatch.setattr(sync.dist, "broadcast", Mock(side_effect=error))
+    gather = Mock(wraps=sync.dist.all_gather_object)
+    monkeypatch.setattr(sync.dist, "all_gather_object", gather)
     monkeypatch.setattr(sync.ray, "get", get)
 
-    with pytest.raises(RuntimeError if independent_pg else ValueError, match="sender failed"):
+    message = str(error) or type(error).__name__
+    with pytest.raises(RuntimeError if independent_pg else ValueError, match=message):
         updater.update_weights()
 
     receiver.update_weights_from_distributed.remote.assert_called_once()
     assert "ipc-ack" in read_refs
     assert "nccl-ack" not in read_refs
-    assert reduce.called == independent_pg
+    assert send.call_args.kwargs["pack_error_group"] == ("ipc" if independent_pg else None)
+    if independent_pg:
+        assert gather.call_args.args[1] == message
+    receiver.end_weight_update.remote.assert_not_called()
 
 
 @pytest.mark.parametrize("kind", ["replicated", "duplicated", "buffer", "sharded"])

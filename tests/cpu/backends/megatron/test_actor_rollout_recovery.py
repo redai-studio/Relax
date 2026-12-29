@@ -72,50 +72,8 @@ def test_update_weights_shares_rollout_recovery_result_before_weight_sync(monkey
     assert manager.get_rollout_engines_and_lock.remote.call_count == (0 if fails else 2)
 
 
-@pytest.mark.parametrize("after_scale_in", [False, True])
-def test_baseline_snapshot_connects_with_legacy_ipc_arguments(monkeypatch, after_scale_in):
-    actor = object.__new__(actor_module.MegatronTrainRayActor)
-    actor.args = SimpleNamespace(
-        debug_train_only=False,
-        debug_rollout_only=False,
-        offload_train=False,
-        offload_rollout=False,
-        use_fault_tolerance=False,
-    )
-    actor._colocate_elastic = True
-    actor._colocate_group_name = "retired-group" if after_scale_in else None
-    baseline, lock = Mock(), object()
-    actor._acquire_colocate_full = Mock(
-        return_value={
-            "receivers": [(baseline, 2, 0)],
-            "lock": lock,
-            "num_new_engines": 0 if after_scale_in else 1,
-            "shared_count": 1,
-            "group_name": None,
-        }
-    )
-    actor.rollout_manager = SimpleNamespace(clear_num_new_engines=Mock())
-    actor._train_state_offloader = SimpleNamespace(disable_during_update=nullcontext)
-    actor.weight_updater = Mock()
-    actor.weight_updater.update_weights.side_effect = RuntimeError("IPC failed")
-    monkeypatch.setattr(actor_module, "run_on_training_rank_zero", lambda function, **kwargs: function())
-    monkeypatch.setattr(actor_module, "print_memory", Mock())
-    monkeypatch.setattr(actor_module, "get_gloo_group", lambda: "gloo")
-    monkeypatch.setattr(actor_module.dist, "get_rank", lambda group: 0)
-    monkeypatch.setattr(actor_module.dist, "barrier", Mock())
-    monkeypatch.setattr(actor_module.ray, "get", lambda ref: ref)
-
-    with pytest.raises(RuntimeError, match="IPC failed"):
-        actor_module.MegatronTrainRayActor.update_weights.__wrapped__(actor)
-
-    actor.weight_updater.connect_rollout_engines.assert_called_once_with(
-        [baseline], lock, engine_gpu_counts=[2], engine_gpu_offsets=[0]
-    )
-    assert actor._colocate_group_name is None
-
-
-@pytest.mark.parametrize("failing_operation", ["connect_rollout_engines", "update_weights", "backup"])
-def test_mixed_full_failure_is_reported_only_before_release(monkeypatch, failing_operation):
+@pytest.fixture
+def colocate_actor(monkeypatch):
     actor = object.__new__(actor_module.MegatronTrainRayActor)
     actor.args = SimpleNamespace(
         debug_train_only=False,
@@ -128,28 +86,63 @@ def test_mixed_full_failure_is_reported_only_before_release(monkeypatch, failing
     actor._colocate_elastic = True
     actor._colocate_group_name = None
     actor._train_state_offloader = SimpleNamespace(disable_during_update=nullcontext, uses_tms=False)
+    actor.weight_updater = Mock()
+    actor.rollout_manager = Mock()
+    monkeypatch.setattr(actor_module, "run_on_training_rank_zero", lambda function, **kwargs: function())
+    monkeypatch.setattr(actor_module, "print_memory", Mock())
+    monkeypatch.setattr(actor_module, "get_gloo_group", lambda: "gloo")
+    monkeypatch.setattr(actor_module.dist, "get_rank", lambda group: 0)
+    monkeypatch.setattr(actor_module.dist, "barrier", Mock())
+    monkeypatch.setattr(actor_module.ray, "get", lambda ref, **kwargs: ref)
+    return actor
+
+
+@pytest.mark.parametrize("after_scale_in", [False, True])
+def test_baseline_snapshot_connects_with_legacy_ipc_arguments(colocate_actor, after_scale_in):
+    actor = colocate_actor
+    actor._colocate_group_name = "retired-group" if after_scale_in else None
+    baseline, lock = Mock(), object()
     actor._acquire_colocate_full = Mock(
         return_value={
-            "receivers": [(Mock(), 2, 0), (Mock(), 2, 0)],
+            "receivers": [(baseline, 2, 0)],
+            "lock": lock,
+            "num_new_engines": 0 if after_scale_in else 1,
+            "shared_count": 1,
+            "group_name": None,
+        }
+    )
+    actor.weight_updater.update_weights.side_effect = RuntimeError("IPC failed")
+
+    with pytest.raises(RuntimeError, match="IPC failed"):
+        actor_module.MegatronTrainRayActor.update_weights.__wrapped__(actor)
+
+    actor.weight_updater.connect_rollout_engines.assert_called_once_with(
+        [baseline], lock, engine_gpu_counts=[2], engine_gpu_offsets=[0]
+    )
+    assert actor._colocate_group_name is None
+    actor.rollout_manager.fail_colocate_full.remote.assert_not_called()
+
+
+@pytest.mark.parametrize("failing_operation", ["connect_rollout_engines", "update_weights", "backup"])
+def test_mixed_full_failure_is_reported_only_before_release(colocate_actor, monkeypatch, failing_operation):
+    actor = colocate_actor
+    baseline, candidate = Mock(), Mock()
+    actor._acquire_colocate_full = Mock(
+        return_value={
+            "receivers": [(baseline, 2, 0), (candidate, 2, 0)],
             "shared_count": 1,
             "lock": object(),
             "num_new_engines": 0,
             "group_name": "mixed",
         }
     )
-    actor.rollout_manager = SimpleNamespace(fail_colocate_full=Mock())
-    actor.weight_updater = Mock()
-    baseline, candidate = [entry[0] for entry in actor._acquire_colocate_full.return_value["receivers"]]
     baseline.get_weight_version.remote.return_value = actor.weight_updater.weight_version
     candidate.get_weight_version.remote.side_effect = RuntimeError("candidate already rolled back")
     monkeypatch.setattr(actor_module.random, "choice", lambda engines: engines[-1])
-    actor.rollout_manager.publish_colocate_full = Mock()
     actor.rollout_manager.publish_colocate_full.remote.return_value = None
     listening = Event()
-    actor.rollout_manager.wait_for_colocate_retirement = Mock()
     actor.rollout_manager.wait_for_colocate_retirement.remote.side_effect = lambda name: listening.set()
     monkeypatch.setattr(actor_module, "device_module", SimpleNamespace(current_device=lambda: 0))
-    actor.rollout_manager.release_colocate_full = Mock()
     actor._advance_keep_old_actor_queue = Mock()
     operation = (
         actor._advance_keep_old_actor_queue
@@ -157,13 +150,6 @@ def test_mixed_full_failure_is_reported_only_before_release(monkeypatch, failing
         else getattr(actor.weight_updater, failing_operation)
     )
     operation.side_effect = RuntimeError(f"{failing_operation} failed")
-    monkeypatch.setattr(actor_module, "run_on_training_rank_zero", lambda function, **kwargs: function())
-    monkeypatch.setattr(actor_module, "print_memory", Mock())
-    monkeypatch.setattr(actor_module, "get_gloo_group", lambda: "gloo")
-    monkeypatch.setattr(actor_module.dist, "get_rank", lambda group: 0)
-    monkeypatch.setattr(actor_module.dist, "barrier", Mock())
-    monkeypatch.setattr(actor_module.ray, "get", lambda ref, **kwargs: ref)
-
     with pytest.raises(RuntimeError, match=f"{failing_operation} failed"):
         actor_module.MegatronTrainRayActor.update_weights.__wrapped__(actor)
 

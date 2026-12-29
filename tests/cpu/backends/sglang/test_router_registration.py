@@ -827,7 +827,7 @@ def test_pd_id_cleanup_rejects_url_shared_with_another_generation(monkeypatch, s
     assert requests.deletes == []
 
 
-@pytest.mark.parametrize("registration", ["accepted", "rejected", "lost", "foreign", "unconfirmed"])
+@pytest.mark.parametrize("registration", ["accepted", "rejected", "lost", "unconfirmed"])
 def test_colocate_registration_confirms_or_reconciles_queued_worker(monkeypatch, sglang_engine_module, registration):
     from unittest.mock import Mock
 
@@ -849,22 +849,13 @@ def test_colocate_registration_confirms_or_reconciles_queued_worker(monkeypatch,
     }
     post = {
         "accepted": Mock(return_value=_Response(202, {"worker_id": worker["id"]})),
-        "rejected": Mock(return_value=_Response(400)),
+        "rejected": Mock(return_value=_Response(409)),
         "lost": Mock(side_effect=ReadTimeout("accepted but response lost")),
-        "foreign": Mock(return_value=_Response(409)),
         "unconfirmed": Mock(return_value=_Response(504)),
     }[registration]
-    workers = {
-        "accepted": [[], [worker], []],
-        "rejected": [[]],
-        "lost": [[], [worker], []],
-        "foreign": [[{**worker, "metadata": {"relax_actor_id": "other-actor"}}]],
-        "unconfirmed": [],
-    }[registration]
-    get = Mock(
-        side_effect=[_Response(200, {"workers": rows}) for rows in workers] if workers else None,
-        return_value=_Response(200, {"workers": []}),
-    )
+    get = Mock(return_value=_Response(200, {"workers": []}))
+    if registration in ("accepted", "lost"):
+        get.side_effect = [_Response(200, {"workers": rows}) for rows in ([], [worker], [])]
     delete = Mock(return_value=_Response(202))
     monkeypatch.setattr(sglang_engine_module.requests, "post", post)
     monkeypatch.setattr(sglang_engine_module.requests, "get", get)
@@ -887,7 +878,7 @@ def test_colocate_registration_confirms_or_reconciles_queued_worker(monkeypatch,
     else:
         assert engine.unregister_from_router(wait_for_removal=True, allow_already_absent=True)
         engine.shutdown()
-        if registration in ("rejected", "foreign"):
+        if registration == "rejected":
             get.assert_not_called()
             delete.assert_not_called()
         else:

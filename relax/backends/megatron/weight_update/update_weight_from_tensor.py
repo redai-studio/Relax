@@ -372,7 +372,7 @@ class UpdateWeightFromTensor:
                         raise
                     error = str(exc)
             if shared_engine_count is not None:
-                self._wait_for_ipc([], error=error)
+                self._wait_for_ipc([], error=error, all_ranks=True)
         elif shared_engine_count is None:
             self.disconnect_distributed_group()
         self.distributed_rollout_engines = distributed_engines
@@ -1003,13 +1003,13 @@ class UpdateWeightFromTensor:
         # Pause/flush must cover both IPC and distributed-broadcast engines,
         # otherwise NCCL-path engines see torn reads and stale radix-KV cache.
         all_engines = list(self.rollout_engines) + list(self.distributed_rollout_engines)
-        collective_errors = retained or getattr(self, "_colocate_remote_full", False)
+        remote_full = getattr(self, "_colocate_remote_full", False)
 
         rank = dist.get_rank(group=get_gloo_group())
         reclaim_ipc = not retained and not self._route_experts and self._colocate_ipc_reclaim
 
         def call_engines(method: str, **kwargs) -> None:
-            if self._route_experts or collective_errors:
+            if self._route_experts or retained or remote_full:
                 self._call_engines_and_wait(all_engines, method, **kwargs)
             elif rank == 0:
                 ray.get([getattr(engine, method).remote(**kwargs) for engine in all_engines])
@@ -1070,33 +1070,36 @@ class UpdateWeightFromTensor:
                     if retained
                     else self._hf_weight_iterator.get_hf_weight_chunks(megatron_local_weights)
                 )
-                for hf_named_tensors in hf_chunks:
-                    dispatch_errors = []
-                    current_refs, long_lived_tensors = self._send_hf_params(
-                        hf_named_tensors, dispatch_errors=dispatch_errors, pack_error_group=pack_error_group
-                    )
-                    if self._route_experts:
-                        self._wait_for_ipc(current_refs, error="; ".join(dispatch_errors) or None)
-                        current_refs = []
-                    else:
-                        self._wait_for_ipc(
-                            prev_refs,
-                            error=("; ".join(dispatch_errors) or None) if collective_errors else None,
-                            all_ranks=retained,
+                if remote_full:
+                    self._send_hf_chunk_stream(hf_chunks)
+                else:
+                    for hf_named_tensors in hf_chunks:
+                        dispatch_errors = []
+                        current_refs, long_lived_tensors = self._send_hf_params(
+                            hf_named_tensors, dispatch_errors=dispatch_errors, pack_error_group=pack_error_group
                         )
-                        prev_refs = []
-                        if dispatch_errors and not collective_errors:
-                            self._wait_for_ipc(current_refs, error="; ".join(dispatch_errors))
-                    prev_long_lived_tensors = long_lived_tensors
-                    prev_refs, current_refs = current_refs, []
-                    if self._route_experts:
-                        prev_long_lived_tensors = long_lived_tensors = None
-                    if self._route_experts or retained:
-                        # The IPC payload keeps its backing storage alive until ACK.
-                        del hf_named_tensors
-                    device_utils.maybe_backend_barrier_on_weight_chunk(group=get_gloo_group())
-                self._wait_for_ipc(prev_refs, all_ranks=retained)
-                prev_refs = []
+                        if self._route_experts:
+                            self._wait_for_ipc(current_refs, error="; ".join(dispatch_errors) or None)
+                            current_refs = []
+                        else:
+                            self._wait_for_ipc(
+                                prev_refs,
+                                error=("; ".join(dispatch_errors) or None) if retained else None,
+                                all_ranks=retained,
+                            )
+                            prev_refs = []
+                            if dispatch_errors and not retained:
+                                self._wait_for_ipc(current_refs, error="; ".join(dispatch_errors))
+                        prev_long_lived_tensors = long_lived_tensors
+                        prev_refs, current_refs = current_refs, []
+                        if self._route_experts:
+                            prev_long_lived_tensors = long_lived_tensors = None
+                        if self._route_experts or retained:
+                            # The IPC payload keeps its backing storage alive until ACK.
+                            del hf_named_tensors
+                        device_utils.maybe_backend_barrier_on_weight_chunk(group=get_gloo_group())
+                    self._wait_for_ipc(prev_refs, all_ranks=retained)
+                    prev_refs = []
         finally:
             # Conversion or ACK failures must not release storage while an
             # already submitted receiver is still reading it. No additional
@@ -1532,7 +1535,7 @@ class UpdateWeightFromTensor:
                     error = str(exc) or type(exc).__name__
                 # A batched wait may fail before the other readers finish.
                 drain_ipc_refs(refs)
-        if not self._route_experts and not all_ranks and not getattr(self, "_colocate_remote_full", False):
+        if not self._route_experts and not all_ranks:
             if error is not None:
                 raise RuntimeError(f"Weight load failed: {error}")
             return
@@ -1866,15 +1869,11 @@ class UpdateWeightFromTensor:
                     hf_named_tensors,
                     **timeout_args,
                 )
-            except Exception as exc:
-                # A failed broadcast can leave remote receivers waiting for data.
-                # Only the IPC readers already submitted here hold source storage.
-                if dispatch_errors is None or not getattr(self, "_colocate_remote_full", False):
-                    drain_ipc_refs(all_refs)
-                    raise
-                dispatch_errors.append(str(exc))
-            else:
-                all_refs.extend(remote_refs)
+            except Exception:
+                # A failed broadcast can leave remote receivers waiting. Drain only local IPC readers.
+                drain_ipc_refs(all_refs)
+                raise
+            all_refs.extend(remote_refs)
 
         return all_refs, long_lived_tensors
 

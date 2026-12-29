@@ -585,7 +585,7 @@ class ColocateScaleOut:
             with self.lock:
                 self.candidates.pop(group.rank_offset, None)
 
-    async def rollback_group(self, group: "EngineGroup") -> None:
+    def _shutdown_replies(self, group: "EngineGroup") -> asyncio.Future:
         # init() may own the default actor thread. Independent receivers skip DCS.
         async def stop(engine):
             shutdown = engine.shutdown.options(concurrency_group="colocate_shutdown")
@@ -599,7 +599,10 @@ class ColocateScaleOut:
                 # A busy server tree can outlive the first five-second reap.
                 await asyncio.wait_for(shutdown.remote(wait_for_exit=5.0), timeout=_COLOCATE_SHUTDOWN_RESERVE)
 
-        replies = asyncio.gather(*(stop(e) for e in group.all_engines if e is not None), return_exceptions=True)
+        return asyncio.gather(*(stop(e) for e in group.all_engines if e is not None), return_exceptions=True)
+
+    async def rollback_group(self, group: "EngineGroup") -> None:
+        replies = self._shutdown_replies(group)
         done, _ = await asyncio.wait({replies}, timeout=_COLOCATE_SHUTDOWN_RESERVE)
         if done and not any(isinstance(reply, BaseException) for reply in replies.result()):
             return
@@ -612,18 +615,36 @@ class ColocateScaleOut:
             self.rollbacks[pg.id] = (group, asyncio.create_task(self._finish_rollback(pg, replies)))
         logger.warning("[ScaleOut] Retaining PG %s until server exit is confirmed", pg.id)
 
-    async def _finish_rollback(self, pg: Any, replies: asyncio.Future) -> None:
+    def retry_cancelled_rollbacks(self, pgs: list, discard_dead: Callable[["EngineGroup"], None]) -> None:
+        # A sibling can fail before the request is cancelled. Keep the conflict
+        # until its original exit RPCs settle and Ray confirms PG removal.
+        async def retry(pg: Any, group: "EngineGroup", cleanup: asyncio.Task) -> None:
+            if await cleanup:
+                return
+            while not self.disposing:
+                discard_dead(group)
+                if await self._finish_rollback(pg, self._shutdown_replies(group)):
+                    return
+                await asyncio.sleep(1.0)
+
+        for pg in pgs:
+            if pg.id in self.rollbacks:
+                group, cleanup = self.rollbacks[pg.id]
+                self.rollbacks[pg.id] = (group, asyncio.create_task(retry(pg, group, cleanup)))
+
+    async def _finish_rollback(self, pg: Any, replies: asyncio.Future) -> bool:
         if any(isinstance(reply, BaseException) for reply in await replies):
-            logger.error("[ScaleOut] Shutdown failed for PG %s; will retry at disposal", pg.id)
-            return
+            logger.error("[ScaleOut] Shutdown failed for PG %s; retaining placement", pg.id)
+            return False
         with self.lock:
             if pg.id not in self.rollbacks:
-                return  # dispose already confirmed exit and removed this PG.
+                return True  # dispose already confirmed exit and removed this PG.
             self.retained_pgs.discard(pg.id)
             self.initializing_pgs.add(pg.id)
         await self._confirm_removals({pg.id: pg}, self.shutdown_pgs)
         with self.lock:
             self.rollbacks.pop(pg.id, None)
+        return True
 
     async def disconnect_group_for_removal(self, engine_ids: set[str], timeout: float) -> None:
         with self.lock:

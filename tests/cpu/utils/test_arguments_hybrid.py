@@ -62,6 +62,15 @@ def test_rollout_elastic_config_validates_final_yaml_overrides(tmp_path):
         _validate_rollout_args(*flags)
 
 
+@pytest.mark.parametrize("variable", ["RELAX_COLOCATE_NCCL_TIMEOUT_SECS", "RELAX_COLOCATE_EVICTION_GRACE_SECS"])
+@pytest.mark.parametrize("value", ["nan", "inf", "0", "-1"])
+def test_colocate_timeouts_reject_invalid_values_at_startup(variable, value):
+    from relax.utils.env import validate_env
+
+    with pytest.raises(ValueError, match=variable):
+        validate_env({variable: value})
+
+
 @pytest.mark.parametrize("offload_flag", ["--offload-rollout", "--offload"])
 @pytest.mark.parametrize("elastic", [False, True])
 def test_hybrid_accepts_rollout_offload(offload_flag, elastic):
