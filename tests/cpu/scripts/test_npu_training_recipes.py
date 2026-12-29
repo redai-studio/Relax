@@ -175,6 +175,39 @@ def test_turbo_v41_resume_protects_published_steps(tmp_path, turbo_v41_recipe):
         assert result.returncode != 0 and "--runtime-env-json" not in result.stdout, (source, dest)
 
 
+def test_turbo_v41_openr1mm_rejects_step_as_save_root(tmp_path: Path, turbo_v41_recipe) -> None:
+    script = ROOT / "examples/models/deepseek-v41/scripts/run-deepseek-v4.1-flash-1214-openr1mm-256xnpu.sh"
+    _, env = turbo_v41_recipe
+    (tmp_path / "fsdp_turbo").mkdir()
+    (tmp_path / "fsdp_turbo/__init__.py").touch()
+    for split in ("train", "eval"):
+        (tmp_path / f"{split}.parquet").write_bytes(b"data")
+    env.update(
+        RELAX_ENTRYPOINT_MODE="external",
+        FSDP_TURBO_ROOT=str(tmp_path),
+        TURBO_CONFIG=str(ROOT / "configs/turbo_config/deepseek_v41_flash_grpo.yaml"),
+        DATA_DIR=str(tmp_path),
+        LOG_DIR=str(tmp_path),
+    )
+    root = tmp_path / "experiment"
+    step = root / "9"
+    step.mkdir(parents=True)
+    (step / ".metadata").touch()
+    alias = tmp_path / "latest"
+    alias.symlink_to(step, target_is_directory=True)
+    cases = ((root, root, True), (step, tmp_path / "new", True), (step, step, False), (step, alias, False))
+    for src, dst, allowed in cases:
+        result = subprocess.run(
+            ["bash", script, "--load", src, f"--save={dst}", "--save-interval", "10"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert (result.returncode == 0) == allowed, (src, dst, result.stderr)
+        assert ("--runtime-env-json" in result.stdout) == allowed, (src, dst)
+
+
 @pytest.mark.parametrize(("mode", "wrapped"), [("external", False), ("ray-job", False), ("ray-job", True)])
 def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_path, turbo_v41_recipe, mode, wrapped):
     # The submit host and workers may use different interfaces. Dry runs exit before the recipe builds the Ray request.

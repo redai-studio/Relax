@@ -199,6 +199,8 @@ parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
 parser.add_argument("--save", type=Path)
 parser.add_argument("--load", type=Path)
 paths, _ = parser.parse_known_args()
+if paths.save and (paths.save / ".metadata").is_file():
+    raise SystemExit(f"--save points to a checkpoint step ({paths.save}). Use the experiment root or a new directory.")
 if paths.save and paths.save.exists() and any(paths.save.iterdir()):
     if not paths.load or paths.load.resolve() != paths.save.resolve():
         raise SystemExit(
