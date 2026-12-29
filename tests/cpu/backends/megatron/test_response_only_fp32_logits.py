@@ -390,3 +390,64 @@ def test_chunked_mtp_lora_sp_guard_covers_grpo_only_opt_in(monkeypatch):
 
     config.mtp_loss_type = "e2e_tv"
     training.synchronize_model_setup(args, training._chunked_head_error(args, [chunk]))
+
+
+@pytest.mark.parametrize("temperature", [1.0, 0.7])
+def test_masked_grpo_matches_dense_policy_loss_and_gradients(monkeypatch, temperature):
+    backend, _ = _backend(monkeypatch)
+    args = _args(
+        advantage_estimator="grpo",
+        bf16=True,
+        use_opd=False,
+        opd_token_selection=None,
+        rollout_temperature=temperature,
+        context_parallel_size=1,
+        use_rollout_sampling_replay=False,
+        use_rollout_entropy=False,
+        custom_tis_function_path=None,
+        calculate_per_token_loss=True,
+        eps_clip=0.2,
+        eps_clip_high=0.2,
+        eps_clip_c=3.0,
+        kl_coef=0.0,
+        use_kl_loss=True,
+        kl_loss_coef=0.03,
+        kl_loss_type="low_var_kl",
+        use_unbiased_kl=False,
+        use_tis=True,
+        tis_clip=2.0,
+        tis_clip_low=0.0,
+    )
+    masks = [torch.tensor([1, 0, 0, 1, 0, 1]), torch.zeros(3), torch.ones(2)]
+    lengths = [9, 5, 6]
+    responses = [mask.numel() for mask in masks]
+    batch = {
+        "total_lengths": lengths,
+        "response_lengths": responses,
+        "unconcat_tokens": [torch.arange(n) % 11 for n in lengths],
+        "loss_masks": masks,
+        "advantages": torch.linspace(-0.9, 1.1, sum(responses)),
+    }
+    reducer = backend.get_sum_of_sample_mean(lengths, responses, masks, True)
+    logits = torch.randn(1, sum(lengths), 11, generator=torch.Generator().manual_seed(32)).bfloat16()
+    with torch.no_grad():
+        _, scores = backend.get_log_probs_and_entropy(logits.float(), args=args, with_entropy=False, **batch)
+    batch["rollout_log_probs"] = scores["log_probs"]
+    batch["log_probs"] = [x + 0.05 for x in scores["log_probs"]]
+    batch["ref_log_probs"] = [x - 0.1 for x in scores["log_probs"]]
+    dense = logits.clone().requires_grad_()
+    expected_loss, expected_metrics = backend.policy_loss_function(args, batch, dense, reducer)
+    expected_loss.backward()
+
+    backend.prepare_response_indices(args, batch)
+    indices, empty, full = batch["response_indices"]
+    assert indices.tolist() == [0, 3, 5] and empty is None and full is None
+    for key in ("log_probs", "ref_log_probs"):
+        batch[key][0] = batch[key][0] * masks[0]
+    actual = logits.clone().requires_grad_()
+    loss, metrics = backend.policy_loss_function(args, batch, actual, reducer)
+    loss.backward()
+    torch.testing.assert_close(loss, expected_loss, atol=0, rtol=0)
+    torch.testing.assert_close(metrics, expected_metrics, atol=0, rtol=0)
+    torch.testing.assert_close(actual.grad, dense.grad, atol=0, rtol=0)
+    assert torch.count_nonzero(actual.grad)

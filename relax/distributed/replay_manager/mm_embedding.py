@@ -231,32 +231,36 @@ def release_media_entries(store: Any, entries: Sequence[dict]) -> None:
 
 def read_mm_embedding(store: Any, entry: dict, *, device: Any = "cpu", lease: str | None = None) -> Any:
     """Read a whole media under an active lease, preserving every BF16 bit."""
+    validate_mm_envelope({"version": 1, "media": [entry]})
+    ref = ReplayRef.from_dict(entry["ref"])
+    return read_mm_embeddings(store, [ref], [entry["lease"] if lease is None else lease], device=device)[0]
+
+
+def read_mm_embeddings(store: Any, refs: list[ReplayRef], leases: list[str], *, device: Any) -> list[Any]:
+    """Read leased media in request order, batching chunks across image boundaries."""
     import numpy as np
     import torch
 
-    validate_mm_envelope({"version": 1, "media": [entry]})
-    ref = ReplayRef.from_dict(entry["ref"])
-    store.invoke("authorize_read", ref, entry["lease"] if lease is None else lease)
+    store.invoke("authorize_reads", refs, leases)
     device = torch.device(device)
-    width = ref.topk * 2
-    output = torch.empty((ref.rows, width), dtype=torch.uint8, device=device)
+    outputs = []
     pending, pending_bytes = [], 0
     limit = store.encoded_batch_limit(device=device)
 
     def flush() -> None:
-        bodies = store.read_encoded([key for key, _, _ in pending], device=device)
+        bodies = store.read_encoded([key for key, _ in pending], device=device)
         if len(bodies) != len(pending):
             raise RuntimeError("TQ is missing a media replay chunk")
-        for (_, start, count), body in zip(pending, bodies, strict=True):
+        for (_, target), body in zip(pending, bodies, strict=True):
             if isinstance(body, np.ndarray) and body.dtype == np.int32:
                 body = body.view(np.uint8)
             elif isinstance(body, torch.Tensor) and body.dtype == torch.int32:
                 body = body.view(torch.uint8)
             if isinstance(body, np.ndarray):
-                if body.dtype != np.uint8 or body.shape != (count, width):
+                if body.dtype != np.uint8 or body.shape != target.shape:
                     raise RuntimeError("Media replay body differs from its BF16 byte shape")
                 tensor = torch.from_numpy(body)
-            elif isinstance(body, torch.Tensor) and body.dtype == torch.uint8 and body.shape == (count, width):
+            elif isinstance(body, torch.Tensor) and body.dtype == torch.uint8 and body.shape == target.shape:
                 tensor = body
             else:
                 raise RuntimeError("Media replay body differs from its BF16 byte shape")
@@ -264,17 +268,20 @@ def read_mm_embedding(store: Any, entry: dict, *, device: Any = "cpu", lease: st
                 pinned = torch.empty(tensor.shape, dtype=torch.uint8, pin_memory=True)
                 pinned.copy_(tensor)
                 tensor = pinned
-            output[start : start + count].copy_(tensor, non_blocking=True)
+            target.copy_(tensor, non_blocking=True)
         pending.clear()
 
-    for start in range(0, ref.rows, ref.chunk_rows):
-        count = min(ref.chunk_rows, ref.rows - start)
-        size = count * width
-        if pending and pending_bytes + size > limit:
-            flush()
-            pending_bytes = 0
-        pending.append((f"{ref.record}:{start // ref.chunk_rows}:0", start, count))
-        pending_bytes += size
+    for ref in refs:
+        width = ref.topk * 2
+        output = torch.empty((ref.rows, width), dtype=torch.uint8, device=device)
+        outputs.append(output.view(torch.bfloat16))
+        for start in range(0, ref.rows, ref.chunk_rows):
+            rows = output[start : start + ref.chunk_rows]
+            if pending and pending_bytes + rows.nbytes > limit:
+                flush()
+                pending_bytes = 0
+            pending.append((f"{ref.record}:{start // ref.chunk_rows}:0", rows))
+            pending_bytes += rows.nbytes
     if pending:
         flush()
-    return output.view(torch.bfloat16)
+    return outputs

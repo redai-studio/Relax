@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Frozen Qwen3.8 vision outputs consumed through reference replay."""
+"""Frozen vision embeddings consumed through reference replay."""
 
 from collections import OrderedDict
 from collections.abc import Iterator
@@ -14,6 +14,8 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
+
+from relax.utils.device import make_current_torch_device
 
 from ..ref_data import ReplayRef, validate_mm_envelope
 
@@ -56,6 +58,43 @@ def _model_module(model: Any) -> Any:
     return model
 
 
+def _supports_decoder_input(model: Any) -> bool:
+    # The packed Bridge exposes the unsplit word lookup separately from its MTP embedding.
+    return callable(getattr(model, "_token_embedding", None)) and callable(
+        getattr(model, "_combined_embeddings", None)
+    )
+
+
+def _media_positions(model: Any, tokens: Any, media: list[dict[str, Any]]) -> torch.Tensor:
+    """Match each sample to its ordered media on the host, before microbatch packing."""
+    ids = torch.as_tensor(tokens, device="cpu").reshape(-1)
+    positions = ((ids == model.image_token_id) | (ids == model.video_token_id)).nonzero().flatten()
+    expected = []
+    for item in media:
+        t, h, w = item["grid"]
+        token_id = model.image_token_id if item["modality"] == "image" else model.video_token_id
+        expected.extend([token_id] * (t * h * w // 4))
+    if not torch.equal(ids[positions], ids.new_tensor(expected)):
+        raise ValueError("Visual replay placeholder count or modality order does not match the sample")
+    return positions
+
+
+def _replay_decoder_input(model: Any, batch: dict[str, Any], features: torch.Tensor) -> torch.Tensor:
+    """Merge frozen features into the differentiable word stream before the native SP scatter."""
+    tokens = batch["tokens"]
+    if tokens.ndim != 2 or tokens.size(0) != 1:
+        raise ValueError("Visual replay expects a packed THD input")
+    positions = batch.pop("mm_replay_positions")
+    starts = batch["packed_seq_params"].cu_seqlens_q_cpu[: len(positions)]
+    rows = torch.cat([idx + start for idx, start in zip(positions, starts, strict=True)])
+    if features.shape != (rows.numel(), model.config.hidden_size) or features.dtype != torch.bfloat16:
+        raise ValueError("Visual replay embedding shape or dtype does not match the packed media")
+    words = model._token_embedding(input_ids=tokens, position_ids=None)
+    if words.shape != (tokens.numel(), 1, model.config.hidden_size):
+        raise ValueError("Visual replay requires unsharded token embeddings")
+    return words.index_copy(0, rows.to(words.device, non_blocking=True), features.to(words.dtype).unsqueeze(1))
+
+
 def install_vision_replay(model: Any) -> None:
     """Install instance-local vision bypass; unmarked calls keep the original
     path."""
@@ -68,9 +107,13 @@ def install_vision_replay(model: Any) -> None:
         raise ValueError("MM replay requires the entire VE and merger/projection to be frozen")
     config = getattr(model, "vision_transformer_config", None)
     if config is None or getattr(config, "deepstack_visual_indexes", None):
-        raise ValueError("Qwen3.8 MM replay requires a vision config without DeepStack outputs")
+        raise ValueError("MM replay requires a vision config without DeepStack outputs")
     if model.config.hidden_size not in (2048, 2560) or model.config.context_parallel_size != 1:
         raise ValueError("MM replay requires supported visual width (2048 or 2560) and CP1")
+
+    if _supports_decoder_input(model):
+        # No forward interception for models that accept pre-merged decoder inputs.
+        return
 
     import importlib
 
@@ -176,7 +219,7 @@ class MMReplayReader:
         self.tp_size = dist.get_world_size(self.tp) if self.enabled and dist.is_initialized() else 1
         self.tp_source = dist.get_global_rank(self.tp, 0) if self.tp_size > 1 else None
         self.tp_control = self.tp
-        self.device = torch.device("cuda", torch.cuda.current_device()) if self.enabled else torch.device("cpu")
+        self.device = make_current_torch_device() if self.enabled else torch.device("cpu")
         if not self.enabled:
             return
         install_vision_replay(model)
@@ -230,58 +273,56 @@ class MMReplayReader:
         if error is not None:
             raise error
 
+    def _load_missing(self, refs: list[ReplayRef]) -> list[torch.Tensor]:
+        from ..mm_embedding import read_mm_embeddings
+
+        error = None
+        if self.tp_rank == 0:
+            started = perf_counter()
+            try:
+                leases = [self._leases_by_record[ref.record] for ref in refs]
+                tensors = read_mm_embeddings(self.store, refs, leases, device=self.device)
+            except Exception as exc:
+                error = exc
+            self.metrics["read_cpu_seconds"] += perf_counter() - started
+        else:
+            tensors = [torch.empty((ref.rows, ref.topk), device=self.device, dtype=torch.bfloat16) for ref in refs]
+        # No rank updates its cache or enters a payload collective on a failed read.
+        self._check_source_error(error)
+        if self.tp_rank == 0:
+            self.metrics["read_bytes"] += sum(tensor.nbytes for tensor in tensors)
+        if self.tp_size > 1:
+            started = perf_counter()
+            for tensor in tensors:
+                dist.broadcast(tensor, src=self.tp_source, group=self.tp)
+            self.metrics["tp_broadcast_cpu_seconds"] += perf_counter() - started
+        return tensors
+
     def load(self, media: list[dict[str, Any]]) -> torch.Tensor:
-        from ..mm_embedding import read_mm_embedding
+        refs = [ReplayRef.from_dict(entry["ref"]) for entry in media]
+        # Retain this microbatch's hits even if admitting new media evicts them.
+        resolved = {ref.record: self.cache[ref.record] for ref in refs if ref.record in self.cache}
+        missing = {ref.record: ref for ref in refs if ref.record not in resolved}
+        if missing:
+            tensors = self._load_missing(list(missing.values()))
+            resolved.update(zip(missing, tensors, strict=True))
+        self.metrics["cache_misses"] += len(missing)
+        self.metrics["cache_hits"] += len(refs) - len(missing)
 
         outputs = []
-        pending = []
-        error = None
-        for entry in media:
-            ref = ReplayRef.from_dict(entry["ref"])
-            tensor = self.cache.get(ref.record)
-            if tensor is None:
-                self.metrics["cache_misses"] += 1
-                if self.tp_rank == 0:
-                    started = perf_counter()
-                    try:
-                        tensor = read_mm_embedding(
-                            self.store, entry, device=self.device, lease=self._leases_by_record[ref.record]
-                        )
-                    except Exception as exc:
-                        error = exc
-                        break
-                    self.metrics["read_cpu_seconds"] += perf_counter() - started
-                    self.metrics["read_bytes"] += ref.rows * ref.topk * 2
-                else:
-                    tensor = torch.empty((ref.rows, ref.topk), device=self.device, dtype=torch.bfloat16)
-                pending.append(tensor)
-                size = tensor.numel() * tensor.element_size()
-                if size <= self.capacity_bytes:
-                    while self.cache and self.cache_bytes + size > self.capacity_bytes:
-                        _, removed = self.cache.popitem(last=False)
-                        self.metrics["cache_evictions"] += 1
-                        self.cache_bytes -= removed.numel() * removed.element_size()
-                    self.cache[ref.record] = tensor
-                    self.cache_bytes += size
-                    self.metrics["cache_peak_bytes"] = max(self.metrics["cache_peak_bytes"], self.cache_bytes)
-            elif ref.record in self.cache:
-                self.metrics["cache_hits"] += 1
-                self.cache.move_to_end(ref.record)
+        for ref in refs:
+            tensor = resolved[ref.record]
             outputs.append(tensor)
-        if pending or error is not None:
-            # All ranks traverse the same media and cache order. Confirm
-            # every cold read once per microbatch before sharing embeddings.
-            try:
-                self._check_source_error(error)
-            except BaseException:
-                self.cache.clear()
-                self.cache_bytes = 0
-                raise
-            if self.tp_size > 1:
-                started = perf_counter()
-                for tensor in pending:
-                    dist.broadcast(tensor, src=self.tp_source, group=self.tp)
-                self.metrics["tp_broadcast_cpu_seconds"] += perf_counter() - started
+            if ref.record in self.cache:
+                self.cache.move_to_end(ref.record)
+            elif tensor.nbytes <= self.capacity_bytes:
+                while self.cache_bytes + tensor.nbytes > self.capacity_bytes:
+                    _, removed = self.cache.popitem(last=False)
+                    self.metrics["cache_evictions"] += 1
+                    self.cache_bytes -= removed.nbytes
+                self.cache[ref.record] = tensor
+                self.cache_bytes += tensor.nbytes
+                self.metrics["cache_peak_bytes"] = max(self.metrics["cache_peak_bytes"], self.cache_bytes)
         return torch.cat(outputs, dim=0)
 
     def close(self) -> None:
@@ -329,6 +370,13 @@ def prepare_mm_replay_models(manager: Any, models: Any, batch: dict[str, Any], r
     inputs = [model for model in models if getattr(model, "pre_process", False)]
     if len(inputs) > 1:
         raise ValueError("MM replay does not support multiple input pipeline chunks")
+    # Hybrid reuses the per-sample positions when the sub-batches are merged for training.
+    host_tokens = batch.pop("mm_replay_tokens_cpu", None)
+    if inputs and _supports_decoder_input(inputs[0]) and host_tokens is not None:
+        batch["mm_replay_positions"] = [
+            _media_positions(inputs[0], tokens, refs["mm_embedding"]["media"])
+            for tokens, refs in zip(host_tokens, batch["rollout_replay_refs"], strict=True)
+        ]
     reader = MMReplayReader(manager, batch, region, inputs[0] if inputs else None)
     _active_reader.set(reader)
 
@@ -362,7 +410,13 @@ def bind_mm_replay_batch(batch: dict[str, Any], model_chunk: Any) -> None:
         return
     if batch.get("multimodal_train_inputs") is None:
         raise ValueError("MM replay requires retained visual layout metadata")
-    batch["multimodal_train_inputs"][_INPUT_KEY] = VisionReplayInput(reader.load(media), tuple(media))
+    features = reader.load(media)
+    model = _model_module(model_chunk)
+    inputs = batch["multimodal_train_inputs"]
+    if _supports_decoder_input(model):
+        inputs["decoder_input"] = _replay_decoder_input(model, batch, features)
+    else:
+        inputs[_INPUT_KEY] = VisionReplayInput(features, tuple(media))
 
 
 def log_mm_replay_metrics(args: Any, rollout_id: int) -> None:

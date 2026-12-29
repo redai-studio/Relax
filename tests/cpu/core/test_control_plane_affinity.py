@@ -247,6 +247,30 @@ def test_rollout_manager_records_startup_after_resolving_epoch_cap(
     assert plan["global_batch_size"] == 32
 
 
+@pytest.mark.parametrize(
+    "offload,debug,elastic", [(False, False, False), (True, False, False), (False, True, False), (False, False, True)]
+)
+def test_genrm_managers_wait_for_route_only_when_serving(monkeypatch, tmp_path, offload, debug, elastic):
+    genrm_module = ModuleType("relax.distributed.ray.genrm")
+    genrm_module.GenRMManager = _FakeActorClass
+    monkeypatch.setitem(sys.modules, "relax.distributed.ray.genrm", genrm_module)
+    wait = MagicMock()
+    monkeypatch.setattr(placement_group_module.ray, "get", wait)
+    args = _elastic_args(
+        tmp_path,
+        offload_rollout=offload,
+        debug_train_only=debug,
+        genrm_elastic=elastic,
+        _genrm_instances_resolved={"__default__": {}},
+    )
+    manager = placement_group_module.create_genrm_managers(args, "pg")["__default__"]
+    if offload or debug or elastic:
+        manager.get_genrm_route.remote.assert_not_called()
+    else:
+        manager.get_genrm_route.remote.assert_called_once_with()
+        wait.assert_called_once_with([manager.get_genrm_route.remote.return_value])
+
+
 def test_multi_genrm_managers_have_route_specific_names(monkeypatch, tmp_path):
     captured_options = []
     captured_ctor_kwargs = []
@@ -275,10 +299,14 @@ def test_multi_genrm_managers_have_route_specific_names(monkeypatch, tmp_path):
     args = _elastic_args(
         tmp_path,
         offload_rollout=False,
+        debug_train_only=False,
         _genrm_instances_resolved={"quality": dict(spec), "safety": dict(spec)},
     )
 
-    placement_group_module.create_genrm_managers(args, "pg")
+    wait = MagicMock()
+    monkeypatch.setattr(placement_group_module.ray, "get", wait)
+    managers = placement_group_module.create_genrm_managers(args, "pg")
+    wait.assert_called_once_with([m.get_genrm_route.remote.return_value for m in managers.values()])
 
     assert [options["name"] for options in captured_options] == [
         "relax_genrm_manager_quality",
