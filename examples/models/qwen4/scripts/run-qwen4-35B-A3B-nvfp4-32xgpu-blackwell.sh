@@ -268,7 +268,7 @@ TRAIN_ENV_JSON=${runtime_json#*$'\n'}
 # wraps the BF16 parameters. Each update starts with fresh packed expert weights.
 PRECISION_ARGS=(
     --bf16
-    --custom-megatron-before-train-step-hook-path relax.models.qwen3_8.mok.ddp.before_step
+    --custom-megatron-before-train-step-hook-path relax.backends.megatron.mok_nvfp4.ddp.before_step
 )
 
 PARALLEL_ARGS=(

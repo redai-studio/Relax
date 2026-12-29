@@ -41,6 +41,7 @@ class NativeOwnerPolicy:
         self.owner_ready_source = "native_MFSDP_initialization_return_stream"
         self.start_sync_depth = 0
         self.in_optimizer_step = False
+        self.update_audit = None
         self.wire_active = False
         self.current_wire = None
         self.preparations, self.native_events = [], []
@@ -183,6 +184,9 @@ class NativeOwnerPolicy:
         def optimizer_step(*args, **kwargs):
             from .window import end_update
 
+            # Snapshot this window before close. The optimizer can immediately
+            # prepare the next generation in its post-copy prefetch.
+            finish_audit = self.update_audit() if self.update_audit is not None else None
             if self.state != "ACTIVE":
                 raise RuntimeError("Native optimizer step requires a completed active training window")
             end_update(self.modules)
@@ -195,6 +199,8 @@ class NativeOwnerPolicy:
             self.event("native_optimizer_step_exit", actual_success=bool(result[0]))
             if result[0] and self.state != "PENDING":
                 raise AssertionError("Successful native optimizer did not execute its actual post-copy prefetch")
+            if finish_audit is not None:
+                finish_audit(result)
             return result
 
         self.arm.optimizer.step = optimizer_step

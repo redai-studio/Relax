@@ -80,7 +80,9 @@ python "$scripts/check_qwen38_nvfp4.py" "$run_dir" --steps "$TRAIN_STEPS" --mtp 
 
 ## 接入点
 
-- `relax/models/qwen3_8/precision.py` 仅在 MoK 后端显式请求 `fsdp_nvfp4_compute` 时选择这条路径。`mok/` 负责各模块精度、投影梯度融合、GDN 对齐和单层 checkpoint 重放。
+- `relax/models/qwen3_8/precision.py` 仅在 MoK 后端显式请求 `fsdp_nvfp4_compute` 时选择这条路径。`mok/` 负责各模块精度、GDN 对齐、单层 checkpoint 重放和投影统计。
+- `relax/backends/megatron/fp8/` 提供共享的 Attention 精度策略、投影拆分和反向梯度拼接量化。Qwen3.8 在模型层指定 TP2 分片形状和 QSA 输出投影的输入复用。
+- `relax/backends/megatron/mok_nvfp4/training.py` 负责 MFSDP 训练时的共享专家并发和每次更新的审计。
 - `relax/backends/megatron/mok_nvfp4/runtime.py` 负责路由专家前反向。`cudnn_fc1/` 和 `peer_gemm.py` 保留上游许可，分别实现 FC1 融合和远端写回。
 - `relax/backends/megatron/mok_nvfp4/fsdp/` 负责完整矩阵归属、双布局传输和权重缓存失效。EP8 采用原生专家顺序，EDP2 收集量化权重并按原生顺序归约梯度。当前 MFSDP 配方未启用 UltraEP。
 - 脚本在 `PRECISION_ARGS` 中直接指定初始化、训练与评估钩子，在 `ENV_ARGS` 中指定 Ray 驱动和训练进程的环境。

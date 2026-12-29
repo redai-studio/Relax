@@ -9,7 +9,7 @@ attention projection policies during forward and activation recomputation.
 import os
 from argparse import Namespace
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -22,6 +22,10 @@ from relax.utils.quant_cast.routed_fp8 import (
     is_routed_expert_projection,
     validate_routed_blockwise_fp8_ignore_list,
 )
+
+
+if TYPE_CHECKING:
+    from relax.backends.megatron.fp8.precision import ProjectionLayout
 
 
 logger = get_logger(__name__)
@@ -114,10 +118,18 @@ def _store_quantized_weights(module: torch.nn.Module, recipe: str) -> None:
         module.register_parameter(name, quantized)
 
 
-def is_qwen4_moe(model: torch.nn.Module) -> bool:
-    """Identify the language model even inside a multimodal Bridge wrapper."""
-    config = getattr(getattr(model, "language_model", model), "config", None)
-    return getattr(getattr(config, "hf_text_config", None), "model_type", None) == "qwen4_moe_text"
+def fp8_layout() -> "ProjectionLayout":
+    # Checkpoint import/export uses this module without initializing the Megatron backend.
+    from relax.backends.megatron.fp8.precision import ProjectionLayout
+
+    return ProjectionLayout(
+        hidden_size=2560,
+        tp_size=2,
+        gdn=(5120, 3072, 24, 24),
+        qsa=(3072, 3072, 256, 256),
+        qsa_groups=1,
+        reuse_qsa_output_proj_input=True,
+    )
 
 
 def install_fp8_packing(
@@ -126,43 +138,15 @@ def install_fp8_packing(
     modules: dict[str, torch.nn.Module],
     targets: dict[str, torch.nn.Module],
 ) -> None:
-    """Validate the packed GDN/QSA layout for the selected Qwen family."""
-    qwen4 = is_qwen4_moe(modules[""])
-    if qwen4:
-        if (
-            args.sequence_parallel
-            or args.tensor_model_parallel_size != 1
-            or args.context_parallel_size != 1
-            or args.micro_batch_size != 1
-            or args.hidden_size != 2048
-        ):
-            raise ValueError("Qwen4 FP8 projections require BF16, hidden size 2048, TP1 without SP, CP1 and MBS 1")
-        if args.use_megatron_fsdp:
-            # Qwen4 MFSDP uses TE's native projection path.
-            return
-    else:
-        if (
-            not args.sequence_parallel
-            or args.tensor_model_parallel_size != 2
-            or args.context_parallel_size != 1
-            or args.micro_batch_size != 1
-            or args.hidden_size != 2560
-        ):
-            raise ValueError(
-                "Qwen3.8 packed FP8 projections require BF16, TP2 with sequence parallelism, CP1 and MBS 1"
-            )
-        if any(hasattr(layer.self_attention, "in_proj") != (layer.layer_number % 4 != 0) for layer in layers):
-            raise ValueError("Qwen3.8 packed FP8 requires QSA every fourth decoder layer")
-    if not targets:
-        return
+    """Qwen3.8 interleaves GDN with QSA on every fourth decoder layer."""
+    layout = fp8_layout()
+    layout.validate(args)
+    if any(hasattr(layer.self_attention, "in_proj") != (layer.layer_number % 4 != 0) for layer in layers):
+        raise ValueError("Qwen3.8 packed FP8 requires QSA every fourth decoder layer")
+    if targets:
+        from relax.backends.megatron.fp8.projection_join import install
 
-    from transformer_engine import pytorch as te
-
-    from .ops.projection_join import install
-
-    if not all(isinstance(layer, te.Linear) for layer in targets.values()):
-        raise TypeError("Packed FP8 projections require TE Linear")
-    install(modules, targets, qwen4=qwen4)
+        install(modules, targets, layout=layout)
 
 
 def _validate_blockwise_recipe(config: Any) -> None:

@@ -10,18 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
-from relax.backends.megatron.fp8.scaling import compute_scales
-
-
-GDN = (5120, 3072, 24, 24)
-QSA = (3072, 3072, 256, 256)
-Q4_GDN = (8192, 4096, 32, 32)
-# Qwen4 TP1 places two consecutive [Q, gate, K, V] groups in one token row.
-Q4_QSA = (2048, 2048, 256, 256)
-
-
-def group_count(sizes: tuple[int, ...]) -> int:
-    return 2 if sizes == Q4_QSA else 1
+from .scaling import compute_scales
 
 
 @triton.jit
@@ -44,13 +33,12 @@ def _join_part(X, SCALE, Y, N, WIDTH: tl.constexpr, OUT: tl.constexpr, BLOCK: tl
     tl.store(Y + dst, val.to(tl.float8e5), offset < N)
 
 
-def join_e5m2(parts: tuple[torch.Tensor, ...], quantizer: Any) -> torch.Tensor:
+def join_e5m2(parts: tuple[torch.Tensor, ...], quantizer: Any, *, groups: int) -> torch.Tensor:
     """Accept contiguous BF16 matrices with identical rows and a local amax."""
     assert len(parts) == 4
     rows = parts[0].shape[0]
     sizes = tuple(x.shape[1] for x in parts)
-    assert sizes in (GDN, QSA, Q4_GDN, Q4_QSA)
-    groups = group_count(sizes)
+    assert all(width % 8 == 0 for width in sizes)
     assert rows % groups == 0
     assert all(
         x.dtype == torch.bfloat16

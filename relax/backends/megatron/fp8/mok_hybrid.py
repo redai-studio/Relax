@@ -12,6 +12,7 @@ import torch
 import triton
 import triton.language as tl
 
+from relax.backends.megatron.mok_grad import routed_main_grad_views
 from relax.utils.logging_utils import get_logger
 
 from . import mok_cast, mok_gemm, mok_peer
@@ -256,15 +257,7 @@ class RoutedHybrid(torch.autograd.Function):
             packed=module._hybrid_dispatch,
             direct=module._hybrid_direct,
         )
-        if module.fsdp_bf16:
-            dw1, dw2 = module.fsdp_main_grad_views()
-        else:
-            from megatron.core.transformer.moe.megakernel.parameter_bridge import main_grad_buffer
-
-            # DDP keeps these buffers across microbatches. Its post-accumulate
-            # hooks consume the same completion markers as native MoK below.
-            dw1 = tuple(main_grad_buffer(p) for p in module.routed_fc1_parameters)
-            dw2 = tuple(main_grad_buffer(p) for p in module.routed_fc2_parameters)
+        dw1, dw2 = routed_main_grad_views(module)
         # Finish dW2 before allocating dH so the two full-capacity buffers
         # need not overlap. Both GEMMs consume the same E5M2 output gradient.
         mok_gemm.wgrad(*qdy, h, hs, ends, dw2)

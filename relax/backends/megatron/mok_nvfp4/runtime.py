@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 import torch
 import triton
 
+from relax.backends.megatron.mok_grad import routed_main_grad_views
+
 from . import kernels
 from .operands import Operand, from_te
 
@@ -36,36 +38,6 @@ def weight_view(parameters, *, column: bool) -> Weights:
         converted.append(from_te(param, columnwise=column))
     addresses = tuple(t.data_ptr() for v in converted for t in (v.packed, v.block_scales, v.amax))
     return Weights(tuple(converted), addresses)
-
-
-def _main_grad_tables(module):
-    """Resolve this backward's full communication views; never retain them
-    across RS."""
-    if getattr(module, "ddp_nvfp4_compute", False):
-        from megatron.core.transformer.moe.megakernel.parameter_bridge import main_grad_buffer
-
-        return tuple(
-            tuple(main_grad_buffer(p) for p in params)
-            for params in (module.routed_fc1_parameters, module.routed_fc2_parameters)
-        )
-    params = module.autograd_routed_parameters
-    if not all(getattr(p, "__fsdp_param__", False) for p in params):
-        raise RuntimeError("MoK NVFP4 backward must follow the native FSDP backward all-gather")
-    grads = tuple(p.get_main_grad() for p in params)
-    if not all(
-        g.is_contiguous() and g.shape == p.shape and g.dtype in (torch.float32, torch.bfloat16)
-        for p, g in zip(params, grads, strict=True)
-    ):
-        raise RuntimeError("Expected full contiguous FSDP gradient communication views")
-    scratch = [g for p, g in zip(params, grads, strict=True) if p.overwrite_main_grad]
-    if scratch:
-        torch._foreach_zero_(scratch)
-    result = []
-    for group in (grads[: module.num_local_experts], grads[module.num_local_experts :]):
-        if len({g.dtype for g in group}) != 1:
-            raise RuntimeError("A projection's gradient destinations must share a dtype")
-        result.append(group)
-    return tuple(result)
 
 
 def _weights(module):
@@ -331,7 +303,7 @@ class RoutedNVFP4(torch.autograd.Function):
         run._wire_mode = "row32"
         run.project(hidden.row, run.w2, run.h, run.f, scatter=3)
         _fence(w)
-        counters = module._x_replay_stats if x_plan else {}
+        counters = module._x_replay_stats if x_plan else None
         y = combine_row(w, s.top_experts, weighted=True, tile=512, counters=counters)
         if x_plan:
             from .wire_checks import validate_peer
@@ -367,7 +339,9 @@ class RoutedNVFP4(torch.autograd.Function):
         qdy = run.cast(2, run.h, column=True, stochastic=True)
         dh = run.project(qdy.row, run.w2t, run.f, run.h)
 
-        tables = _main_grad_tables(module)
+        tables = routed_main_grad_views(module)
+        if module.fsdp_bf16 and any(len({g.dtype for g in group}) != 1 for group in tables):
+            raise RuntimeError("A projection's gradient destinations must share a dtype")
         run.accum(qdy.col, hcol, run.h, run.f, tables[1], tables[1][0].dtype)
         module._x_replay_stats["used_column"] += 1
         del qdy, hcol
@@ -420,12 +394,14 @@ class RoutedNVFP4(torch.autograd.Function):
         else:
             run.project(qdg.row, run.w1t, run.h, 2 * run.f, scatter=4)
         _fence(w)
-        dx = combine(w, s.top_experts, weighted=False, tile=512, counters=run.module._x_replay_stats)
+        ddp = getattr(module, "ddp_nvfp4_compute", False)
+        counters = None if ddp else module._x_replay_stats
+        dx = combine(w, s.top_experts, weighted=False, tile=512, counters=counters)
         from .wire_checks import validate_peer
 
         dx = validate_peer(run, qdg.row, run.w1t, 2 * run.f, dx, forward=False)
         dp = w.d_router_weight_buffer.masked_fill(s.top_experts < 0, 0.0)
         inputs = (None, dx, dp, None)
-        if getattr(module, "ddp_nvfp4_compute", False):
+        if ddp:
             inputs += (None,)  # caller's grad mode
         return *inputs, *module.finish_routed_weight_gradients()

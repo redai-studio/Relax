@@ -9,8 +9,14 @@ import ctypes
 import os
 from argparse import Namespace
 from collections import Counter
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from relax.backends.megatron.fp8.precision import (
+    is_attention_projection,
+    projection_config,
+    validate_projection,
+    validate_projection_storage,
+)
 from relax.utils.logging_utils import get_logger
 
 
@@ -43,21 +49,7 @@ def _validate(args: Namespace) -> None:
         and getattr(args, "fp4_recipe", None) == "nvfp4"
     ):
         raise ValueError("MoK NVFP4 requires MFSDP with BF16 storage and FP4 E2M1 computation")
-    if (
-        any(
-            getattr(args, name, None)
-            for name in (
-                "fp8",
-                "fp8_param_gather",
-                "fp4_param_gather",
-                "te_precision_config_file",
-                "first_last_layers_bf16",
-                "use_transformer_engine_op_fuser",
-            )
-        )
-        or "NVTE_BACKWARD_OVERRIDE" in os.environ
-    ):
-        raise ValueError("Incompatible global precision, parameter storage or TE backward override")
+    validate_projection_storage(args)
 
 
 def initialize(args: Namespace) -> None:
@@ -77,15 +69,32 @@ def initialize(args: Namespace) -> None:
     enable_mfsdp_persistent_head(args)
 
 
-def _is_projection(name: str) -> bool:
-    parts = name.split(".")
-    return (
-        ("decoder" in parts or "mtp_model_layer" in parts)
-        and "layers" in parts
-        and "vision_model" not in parts
-        and parts[-2] == "self_attention"
-        and parts[-1] in ("linear_qkv", "linear_proj", "in_proj", "out_proj")
-    )
+class ProjectionStats:
+    def __init__(self, decoder_numbers: tuple[int, ...]) -> None:
+        self.decoder_numbers = decoder_numbers
+        self.gdn_indices = tuple(i for i, number in enumerate(decoder_numbers) if number % 4 != 0)
+        self.attached = Counter()
+        self.completed = Counter()
+        self.split_gemms = Counter()
+        self.mtp_calls = Counter()
+
+    def observe_mtp(self, name: str, layer: Any) -> None:
+        """Count TE's actual execution mode, independent of the requested
+        recipe."""
+
+        def record(module: Any, inputs: tuple, output: Any) -> None:
+            mode = "fp8" if module.fp8 else "bf16"
+            self.mtp_calls[f"{name}.{mode}"] += 1
+
+        layer.register_forward_hook(record)
+
+    def take_counts(self) -> dict:
+        report = dict(attached=dict(self.attached), completed=dict(self.completed), split_gemms=dict(self.split_gemms))
+        report["mtp_calls"] = dict(self.mtp_calls)
+        self.mtp_calls.clear()
+        self.completed.clear()
+        self.split_gemms.clear()
+        return report
 
 
 def configure(model: Module, args: Namespace) -> dict[str, str]:
@@ -95,15 +104,16 @@ def configure(model: Module, args: Namespace) -> dict[str, str]:
     """
     _validate(args)
 
-    import torch
     from megatron.core import parallel_state as ps
     from megatron.core.quantization.quant_config import MatchContext, QuantizationConfig
     from megatron.core.transformer.moe.megakernel.mok.backend import MoKMegakernel
     from transformer_engine import pytorch as te
 
+    from relax.backends.megatron.fp8.projection_join import install
     from relax.backends.megatron.mok_nvfp4.runtime import RoutedNVFP4
 
-    from . import checkpoint, projection_join
+    from ..precision import fp8_layout
+    from . import checkpoint
 
     mtp_layers = getattr(args, "mtp_num_layers", 0) or 0
     if mtp_layers not in (0, 1) or bool(mtp_layers) != bool(getattr(args, "enable_mtp_training", False)):
@@ -115,7 +125,10 @@ def configure(model: Module, args: Namespace) -> dict[str, str]:
     pending = []
     projections = Counter()
     shared = Counter()
-    for name, module in model.named_modules():
+    modules = dict(model.named_modules())
+    targets = {}
+    mtp_projections = []
+    for name, module in modules.items():
         if isinstance(module, MoKMegakernel):
             if not module.fsdp_nvfp4_compute:
                 raise ValueError(f"MoK NVFP4 disabled at {name}")
@@ -123,36 +136,24 @@ def configure(model: Module, args: Namespace) -> dict[str, str]:
             continue
         if not isinstance(module, (te.Linear, te.LayerNormLinear, te.GroupedLinear)):
             continue
-        config = {
-            "transformer_engine_config_type": "TEQuantizationParams",
-            "training_recipe": {},
-            "evaluation_recipe": {},
-        }
-        mtp_mix = "mtp" in name.split(".") and name.endswith((".e_proj", ".h_proj"))
-        if _is_projection(name) or (mtp_mix and mix_fp8):
-            if not isinstance(module, (te.Linear, te.LayerNormLinear)):
-                raise TypeError(f"Unsupported FP8 projection {name}")
-            weights = [p for n, p in module.named_parameters(recurse=False) if n.startswith("weight") and p.ndim == 2]
-            if not weights or any(p.dtype != torch.bfloat16 or any(s % 16 for s in p.shape) for p in weights):
-                raise ValueError(f"{name} requires 16-aligned BF16 projection weights")
-            if getattr(module, "primary_weights_in_fp8", False) or getattr(module, "_fp8_workspaces", {}):
-                raise ValueError(f"Configure {name} before the first FP8 forward")
-            config = {
-                "transformer_engine_config_type": "TEQuantizationParams",
-                "training_recipe": {
-                    "fp8_quantization_recipe": "tensorwise",
-                    "fp8_format": "hybrid",
-                    "override_quantized_autocast": True,
-                    "override_nonquantized_autocast": True,
-                    "fp8_param": False,
-                    "fp4_param": False,
-                },
-            }
-            projections[name.split(".")[-1]] += 1
+        key = name.rsplit(".", 1)[-1]
+        is_mtp = "mtp" in name.split(".")
+        if is_mtp and key in ("linear_qkv", "linear_proj", "e_proj", "h_proj"):
+            mtp_projections.append((key, module))
+        if is_attention_projection(name) or (is_mtp and mix_fp8 and key in ("e_proj", "h_proj")):
+            validate_projection(name, module)
+            config = projection_config()
+            targets[name] = module
+            projections[key] += 1
             plan[name] = "fp8_tensorwise_hybrid"
         else:
+            config = {
+                "transformer_engine_config_type": "TEQuantizationParams",
+                "training_recipe": {},
+                "evaluation_recipe": {},
+            }
             if ".mlp.shared_experts." in name:
-                shared[name.rsplit(".", 1)[1]] += 1
+                shared[key] += 1
             plan[name] = "nvfp4_mok" if ".mlp.experts." in name else "bf16"
         pending.append(
             (
@@ -186,7 +187,18 @@ def configure(model: Module, args: Namespace) -> dict[str, str]:
     for module in routed:
         module._relax_routed_forward = RoutedNVFP4.apply
     checkpoint.install(model, args, local_mtp)
-    projection_join.install(model, plan, numbers, expected)
+    stats = ProjectionStats(numbers)
+    for key, layer in mtp_projections:
+        stats.observe_mtp(key, layer)
+    for name, layer in targets.items():
+        parent, key = name.rsplit(".", 1)
+        if key in ("linear_proj", "in_proj", "linear_qkv"):
+            stats.attached[key] += 1
+        if key in ("in_proj", "linear_qkv"):
+            modules[parent]._q38_projection_stats = stats
+            if os.environ.get("Q38_TE_FP8_CACHE_X") == "1":
+                layer.save_original_input = False
+    install(modules, targets, layout=fp8_layout(), allow_layer_norm_linear=True, stats=stats)
     get_logger(__name__).info(
         "MoK NVFP4 layers=%d, FP8 HYBRID projections=%s, BF16 shared=%s", len(routed), projections, shared
     )

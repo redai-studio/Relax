@@ -77,37 +77,40 @@ def _combine_row_gain(
     t = tl.program_id(0) // (H // B)
     col = tl.program_id(0) % (H // B) * B + tl.arange(0, B)
     acc = tl.full((B,), 0.0, tl.float32)
-    high = tl.full((B,), 0, tl.uint8)
-    tl.static_assert(TOP <= 255)
+    if Flags is not None:
+        high = tl.full((B,), 0, tl.uint8)
+        tl.static_assert(TOP <= 255)
     for k in tl.static_range(TOP):
         row = t * TOP + k
         valid = tl.load(Top + row) >= 0
         raw = tl.load(Data + row.to(tl.int64) * H + col, valid, 0)
         s = tl.load(Inv + row, valid, 0.0)
-        # Count E4M3 magnitudes 126 and 127 in four byte lanes at once.
-        # Clearing sign and bit 0 before adding 2 prevents carries between lanes.
-        high = tl.inline_asm_elementwise(
-            asm="""{
-                .reg .b32 a, v;
-                and.b32 a, $1, 0x7e7e7e7e;
-                add.u32 v, a, 0x02020202;
-                shr.u32 a, v, 7;
-                and.b32 v, a, 0x01010101;
-                add.u32 $0, v, $2;
-            }""",
-            constraints="=r,r,r",
-            dtype=tl.uint8,
-            is_pure=True,
-            pack=4,
-            args=[raw, high],
-        )
+        if Flags is not None:
+            # Count E4M3 magnitudes 126 and 127 in four byte lanes at once.
+            # Clearing sign and bit 0 before adding 2 prevents carries between lanes.
+            high = tl.inline_asm_elementwise(
+                asm="""{
+                    .reg .b32 a, v;
+                    and.b32 a, $1, 0x7e7e7e7e;
+                    add.u32 v, a, 0x02020202;
+                    shr.u32 a, v, 7;
+                    and.b32 v, a, 0x01010101;
+                    add.u32 $0, v, $2;
+                }""",
+                constraints="=r,r,r",
+                dtype=tl.uint8,
+                is_pure=True,
+                pack=4,
+                args=[raw, high],
+            )
         if WEIGHTED:
             s *= tl.load(Prob + row, valid, 0.0)
         acc += raw.to(tl.float8e4nv, bitcast=True).to(tl.float32) * s
     tl.store(Out + t * H + col, acc)
-    count = tl.sum(high.to(tl.int32), 0)
-    if count > 0:
-        tl.atomic_add(Flags, count.to(tl.int64), sem="relaxed")
+    if Flags is not None:
+        count = tl.sum(high.to(tl.int32), 0)
+        if count > 0:
+            tl.atomic_add(Flags, count.to(tl.int64), sem="relaxed")
 
 
 def combine_row(w, top, *, weighted, tile=512, counters):
@@ -119,16 +122,20 @@ def combine_row(w, top, *, weighted, tile=512, counters):
     # Peer writes place one FP32 scale per slot after the contiguous FP8 payload.
     scale = src.view(torch.float32).reshape(-1)[slots * h // 4 :][:slots]
     out = torch.empty((n, h), device=src.device, dtype=src.dtype)
-    key = "fc2_extreme" if weighted else "dx_extreme"
-    if key not in counters:
-        counters[key] = torch.zeros(1, device=src.device, dtype=torch.int64)
+    # A None pointer specializes away all E4M3 diagnostics outside MFSDP replay.
+    flags = None
+    if counters is not None:
+        key = "fc2_extreme" if weighted else "dx_extreme"
+        if key not in counters:
+            counters[key] = torch.zeros(1, device=src.device, dtype=torch.int64)
+        flags = counters[key]
     _combine_row_gain[(n * (h // tile),)](
         src.view(torch.uint8),
         scale,
         top,
         w.router_weight_buffer,
         out,
-        counters[key],
+        flags,
         H=h,
         TOP=topk,
         B=tile,

@@ -567,9 +567,12 @@ def _configure_bridge_model(
     targets = getattr(args, "fp8_target_modules", None)
     if "attention" in (targets or ()):
         from relax.backends.megatron.fp8.precision import configure_projections
+        from relax.models.qwen4 import precision as qwen4_precision
 
         install_packing = None
-        if qwen38:
+        if qwen4_precision.is_qwen4_moe(model):
+            install_packing = qwen4_precision.install_fp8_packing
+        elif qwen38:
             from relax.models.qwen3_8.precision import install_fp8_packing as install_packing
 
         configure_projections(
@@ -1277,13 +1280,16 @@ def _freeze_and_bind_experts(model: GPTModel, args: argparse.Namespace, post_pro
     freeze_model_params(model, args)
     # The DDP recipe selects NVFP4 with the weight-refresh hook. Also honor the original YAML switch.
     step_hook = getattr(args, "custom_megatron_before_train_step_hook_path", None)
-    if step_hook == "relax.models.qwen3_8.mok.ddp.before_step" or getattr(args, "qwen4_nvfp4_mok", False):
-        from relax.models.qwen3_8.mok.ddp import configure
+    legacy_nvfp4 = getattr(args, "qwen4_nvfp4_mok", False)
+    if step_hook or legacy_nvfp4:
+        from relax.models.qwen4.precision import NVFP4_STEP_HOOKS, configure_nvfp4
 
-        configure(model, args)
-    elif "routed-experts" in (getattr(args, "fp8_target_modules", None) or ()):
+        if step_hook in NVFP4_STEP_HOOKS or legacy_nvfp4:
+            configure_nvfp4(model, args)
+            return
+    if "routed-experts" in (getattr(args, "fp8_target_modules", None) or ()):
         from relax.backends.megatron.fp8.mok_binding import configure_mok
-        from relax.models.qwen3_8.precision import is_qwen4_moe
+        from relax.models.qwen4.precision import is_qwen4_moe
 
         configure_mok(model, args, post_process=post_process, allow_ddp=is_qwen4_moe(model))
 

@@ -156,3 +156,5 @@ bash "$script"
 `DRY_RUN=1` 输出完整参数，`--check` 检查本地路径以及 NVFP4 所需的适配库校验和，并确认 cuBLAS 文件存在。默认训练 10 步，开启 ClearML，关闭 profiler 和定期保存。通过 `TRAIN_STEPS`、`PROJECT_NAME`、`EXP_NAME` 和 `CLEARML` 调整。设置 `PROFILE=1 PROFILE_UPDATE=5` 可采集第 5 次更新。`RAY_NO_WAIT=1` 只等待提交，完整日志请通过 Ray Job ID 查询。
 
 `SAVE_INTERVAL` 设为正数时，脚本在 `$SAVE_DIR/$EXP_NAME/checkpoints` 保存最近两个检查点。恢复时使用相同的实验名、输出根目录和并行配置，`TRAIN_STEPS` 为目标总步数。两种精度默认使用不同的实验名，自定义时也请分开保存。
+
+Qwen4 的 TP1 投影布局和 MoK 选择条件在 `relax/models/qwen4/precision.py`。FP8 和 NVFP4 两种训练共用 `relax/backends/megatron/fp8/` 下的 Attention 投影实现及 `relax/backends/megatron/mok_grad.py` 的梯度缓冲区访问逻辑。NVFP4 DDP 通过 `relax/backends/megatron/mok_nvfp4/ddp.py` 在一次优化器更新内复用量化专家权重，更新结束后释放缓存。

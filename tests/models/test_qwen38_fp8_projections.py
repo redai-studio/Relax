@@ -27,7 +27,7 @@ def test_qwen38_fp8_projections_preserve_logical_order(
     from transformer_engine.pytorch.quantization import get_fp8_te_dtype, is_fp8_available
     from transformer_engine.pytorch.tensor.float8_tensor import Float8CurrentScalingQuantizer, Float8Tensor
 
-    from relax.models.qwen3_8.ops.projection_join import _ProjectionSplit
+    from relax.backends.megatron.fp8.projection_join import _ProjectionSplit
 
     if not is_fp8_available():
         pytest.skip("Transformer Engine requires an FP8-capable GPU")
@@ -44,7 +44,8 @@ def test_qwen38_fp8_projections_preserve_logical_order(
     else:
         mixed = logical.detach()
     mixed.requires_grad_()
-    parts = _ProjectionSplit.apply(mixed, sizes, quantizer, head2)
+    kv_groups = axes[-1] if len(axes) == 3 else None
+    parts = _ProjectionSplit.apply(mixed, sizes, quantizer, head2, kv_groups)
     assert parts[0].is_contiguous()
     for actual, reference in zip(parts, expected, strict=True):
         torch.testing.assert_close(actual, reference, rtol=0, atol=0)
@@ -66,7 +67,7 @@ def test_qwen38_fp8_projections_preserve_logical_order(
     torch.testing.assert_close(actual_grad.dequantize(), reference_grad.dequantize(), rtol=0, atol=0)
 
     # Omit an interior branch so a misplaced or missing zero block changes the following columns.
-    partial = _ProjectionSplit.apply(mixed, sizes, quantizer, head2)
+    partial = _ProjectionSplit.apply(mixed, sizes, quantizer, head2, kv_groups)
     (partial_grad,) = torch.autograd.grad((partial[0], *partial[2:]), mixed, (gradients[0], *gradients[2:]))
     expected_parts = (gradients[0], torch.zeros_like(gradients[1]), *gradients[2:])
     expected_grad = quantizer(torch.cat(expected_parts, dim=-1).reshape_as(logical))

@@ -18,7 +18,8 @@ def _worker(rank: int, rendezvous: str) -> None:
     from megatron.core.transformer.transformer_config import TransformerConfig
     from transformer_engine.common.recipe import Float8CurrentScaling, Format
 
-    from relax.models.qwen3_8.ops.projection_join import install
+    from relax.backends.megatron.fp8.projection_join import install
+    from relax.models.qwen3_8.precision import fp8_layout
 
     device = torch.device("cuda", rank)
     torch.cuda.set_device(device)
@@ -52,7 +53,7 @@ def _worker(rank: int, rendezvous: str) -> None:
         )
         parent = torch.nn.Module()
         parent.config = config
-        install({"gdn": parent}, {"gdn.in_proj": layer})
+        install({"gdn": parent}, {"gdn.in_proj": layer}, layout=fp8_layout())
         recipe = Float8CurrentScaling(fp8_format=Format.HYBRID)
         with torch.no_grad(), te.autocast(enabled=True, recipe=recipe, amax_reduction_group=group):
             # A single nonzero product per output avoids reduction-order differences across GEMM shapes.
