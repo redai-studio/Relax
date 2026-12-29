@@ -17,6 +17,8 @@ builtin ``ConnectionError``, so it has to be listed explicitly.
 from __future__ import annotations
 
 import asyncio
+import errno
+import secrets
 import socket
 from threading import Event
 from types import SimpleNamespace
@@ -344,7 +346,8 @@ async def test_native_router_rebuilds_from_live_heads(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_cached_route_isolated_on_offload_and_recovers_after_port_reuse(monkeypatch):
+@pytest.mark.parametrize("late_request", [False, True])
+async def test_cached_route_stays_reserved_across_offload(monkeypatch, late_request):
     from fastapi import HTTPException
 
     from relax.components.genrm import GenRM, _RouteCache
@@ -404,28 +407,39 @@ async def test_cached_route_isolated_on_offload_and_recovers_after_port_reuse(mo
         try:
             route = await asyncio.to_thread(manager.get_genrm_route)
             assert await score() == {"text": "ok"}
+            previous_key = head._relay_key
             await asyncio.to_thread(manager.offload)
             assert events == [("release", False)]
             assert not manager._router.running
-            with pytest.raises(HTTPException) as error:
-                await score()
-            assert error.value.status_code == 503
-            assert generated == [[7]]
+            if late_request:
+                with pytest.raises(HTTPException) as error:
+                    await score()
+                assert error.value.status_code == 503
+                assert generated == [[7]]
+            # No failed request is needed to evict a cached endpoint. Even a
+            # listener with SO_REUSEADDR cannot take the manager's socket.
             with socket.socket() as occupied:
                 occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                occupied.bind(("127.0.0.1", urlsplit(route.url).port))
-                occupied.listen()
-                await asyncio.to_thread(manager.onload)
-                assert manager.get_genrm_route().url != route.url
-                assert await score() == {"text": "ok"}
+                with pytest.raises(OSError) as error:
+                    occupied.bind(("127.0.0.1", urlsplit(route.url).port))
+                assert error.value.errno == errno.EADDRINUSE
+            await asyncio.to_thread(manager.onload)
+            assert await score() == {"text": "ok"}
+            assert manager.get_genrm_route().url == route.url
+            revoked = await client.get(head._relay_url + "/model_info", headers={"api-key": previous_key})
+            assert revoked.status_code == 403
+            if not late_request:
+                assert judge.genrm_managers["judge"].get_genrm_route.remote.await_count == 1
             assert generated == [[7], [7]]
             assert events == [("release", False), ("resume", False)]
         finally:
             await asyncio.to_thread(manager.shutdown)
+        with socket.create_server(("127.0.0.1", urlsplit(route.url).port)):
+            pass
 
 
 @pytest.mark.asyncio
-async def test_native_router_serves_a_valid_request_after_repeated_bad_inputs(monkeypatch):
+async def test_native_router_retries_bind_conflict_and_survives_bad_inputs(monkeypatch):
     manager = _local_manager(monkeypatch)
     router = manager._router
 
@@ -444,13 +458,37 @@ async def test_native_router_serves_a_valid_request_after_repeated_bad_inputs(mo
     app.router.add_post("/generate", generate)
     async with TestServer(app) as server, httpx.AsyncClient(trust_env=False, timeout=5) as client:
         url = str(server.make_url("/")).rstrip("/")
+        configure = genrm_router.router_args
+        loop = asyncio.get_running_loop()
+        occupied = None
+        unexpected = []
+
+        async def unrelated(request):
+            unexpected.append((request.method, request.path, "Authorization" in request.headers))
+            return web.Response(status=501)
+
+        def collide(*args, **kwargs):
+            nonlocal occupied
+            config = configure(*args, **kwargs)
+            if occupied is None:
+                # Take the first candidate between port selection and child bind.
+                other = web.Application()
+                other.router.add_route("*", "/{path:.*}", unrelated)
+                occupied = TestServer(other, host="127.0.0.1", port=config.port)
+                asyncio.run_coroutine_threadsafe(occupied.start_server(), loop).result(timeout=5)
+            return config
+
+        monkeypatch.setattr(genrm_router, "router_args", collide)
+        worker_key = secrets.token_urlsafe(32)
         relay, worker = await genrm_router.start_managed_relay(
-            "127.0.0.1", url, dp_size=1, api_key=router.api_key, engine_key=None, model="judge"
+            "127.0.0.1", url, dp_size=1, api_key=worker_key, engine_key=None, model="judge"
         )
         try:
             route = await asyncio.to_thread(
-                router.start, [worker], model="judge", dp_size=1, engine_urls=(url,), timeout=25
+                router.start, [worker], worker_key=worker_key, model="judge", dp_size=1, engine_urls=(url,), timeout=25
             )
+            assert occupied is not None
+            assert not unexpected
             for token, expected in [(0, 400)] * 11 + [(1, 200)]:
                 response = await client.post(
                     route.url + "/generate",
@@ -460,5 +498,7 @@ async def test_native_router_serves_a_valid_request_after_repeated_bad_inputs(mo
                 assert response.status_code == expected
             assert response.json()["text"] == "ok"
         finally:
+            if occupied is not None:
+                await occupied.close()
             await asyncio.to_thread(router.stop)
             await relay.cleanup()

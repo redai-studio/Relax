@@ -246,7 +246,9 @@ class PartialGenRM:
         route = await self._get_route(key)
         try:
             return await self._send(route, payload)
-        except httpx.TransportError:
+        except (httpx.TransportError, httpx.HTTPStatusError) as error:
+            if isinstance(error, httpx.HTTPStatusError) and not route.inactive(error.response):
+                raise
             if self.routes.get(key) is route:
                 del self.routes[key]
             raise

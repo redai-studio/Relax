@@ -328,6 +328,40 @@ def test_genrm_tail_only_counts_delivered_samples(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_partial_genrm_counts_routed_requests_separately_from_engine_gauges(monkeypatch):
+    args = Namespace(genrm_elastic=False, reward_max_concurrency=4, sglang_router_ip="policy", sglang_router_port=80)
+    heads = ("http://first:8000", "http://second:8000")
+    manager = Mock()
+    manager.describe_genrm.remote = AsyncMock(
+        return_value={"current_replicas": 2, "engines": [{"url": url, "rank": i} for i, url in enumerate(heads)]}
+    )
+    manager.get_genrm_route.remote = AsyncMock(return_value=GenRMRoute("http://judge-router", "judge", heads, "test"))
+    sampler = ReplicaMetrics(args, manager)
+    judge = PartialGenRM(args, SimpleNamespace(abort_event=asyncio.Event()))
+    judge.managers["judge"] = manager
+    monkeypatch.setattr(partial_genrm, "_post", AsyncMock(return_value={"text": "ok"}))
+
+    def scrape(request):
+        if request.url.host == "policy":
+            return httpx.Response(200, json={"workers": []})
+        return httpx.Response(200, text=f"sglang:num_running_reqs {1 if request.url.host == 'first' else 3}")
+
+    try:
+        with genrm_metrics.collect_step() as step, genrm_metrics.observe_reward(Sample(index=1), resumed=False):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(scrape)) as client:
+                await sampler.poll(client)
+            await judge._score("judge", {})
+            await judge._score("judge", {})
+            data = sampler.metrics(step.request_counts())
+    finally:
+        await judge.aclose()
+    assert data["perf_detail/genrm/engine_0/num_running_reqs/mean"] == 1
+    assert data["perf_detail/genrm/engine_1/num_running_reqs/mean"] == 3
+    assert not any(k.startswith("perf_detail/genrm/engine_") and k.endswith("/requests") for k in data)
+    assert data["perf_detail/genrm/router/requests"] == 2
+
+
+@pytest.mark.asyncio
 async def test_named_genrm_managers_and_reused_address(monkeypatch):
     names = ["one", "two"]
     args = Namespace(genrm_elastic=True, reward_max_concurrency=4, sglang_router_ip="router", sglang_router_port=80)

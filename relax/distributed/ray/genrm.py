@@ -9,6 +9,7 @@ onload/offload) with GenRM-specific placement and engine wiring.
 
 import copy
 import logging
+import secrets
 import time
 from collections.abc import Callable
 from functools import partial
@@ -355,23 +356,26 @@ class GenRMManager(_GenRMEnginePool):
         heads = [engine for engine in self.engines if engine is not None]
         if not heads:
             raise RuntimeError("No GenRM engines available")
-        workers = ray.get([head.get_genrm_worker.remote(self._router.api_key) for head in heads], timeout=60)
+        worker_key = secrets.token_urlsafe(32)
+        workers = ray.get([head.get_genrm_worker.remote(worker_key) for head in heads], timeout=60)
         relays, engines, models, widths = zip(*workers, strict=True)
         if len(set(models)) != 1 or len(set(widths)) != 1:
             raise RuntimeError("GenRM workers must agree on served model and attention DP size")
-        return self._router.start(list(relays), model=models[0], dp_size=widths[0], engine_urls=engines, timeout=120)
+        return self._router.start(
+            list(relays), worker_key=worker_key, model=models[0], dp_size=widths[0], engine_urls=engines, timeout=120
+        )
 
     def _retire_engines(self, ranks: list[int]) -> None:
         # A rebuilt head can move to another port. Never leave its old relay registered.
         if ranks and self._router is not None:
-            self._router.stop()
+            self._router.pause()
         super()._retire_engines(ranks)
 
     def recover(self) -> set:
         rebuilt = super().recover()
         # A degraded pool may already be routing to the surviving heads.
         if rebuilt and self._router is not None:
-            self._router.stop()
+            self._router.pause()
         return rebuilt
 
     def health_check(self) -> bool:
@@ -396,7 +400,7 @@ class GenRMManager(_GenRMEnginePool):
         # Serve replicas cache the endpoint. Stop accepting requests before
         # any head releases memory, including when all engines are healthy.
         if self._router is not None:
-            self._router.stop()
+            self._router.pause()
         self._publish_baseline(offloaded=True)
         super().offload()
         self._publish_baseline(offloaded=True)
@@ -546,6 +550,8 @@ class GenRMManager(_GenRMEnginePool):
         self.stop_genrm_admission()
         closing = None
         try:
+            if self._router is not None:
+                self._router.stop()
             if self._elastic is not None:
                 manager = ray.get_runtime_context().current_actor
                 closing = manager.shutdown_elastic_replicas.remote(time.monotonic() + 60, force=force)

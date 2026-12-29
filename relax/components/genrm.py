@@ -470,6 +470,9 @@ class GenRM(Base):
         except httpx.TransportError:
             cache.invalidate(route)
             raise
+        if route.inactive(response):
+            cache.invalidate(route)
+            raise GenRMUnavailable("GenRM router is temporarily inactive")
         response.raise_for_status()
         return response.json()
 

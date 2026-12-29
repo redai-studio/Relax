@@ -7,7 +7,6 @@ router. Only the native router assigns workers and data-parallel ranks.
 
 import argparse
 import asyncio
-import errno
 import hashlib
 import hmac
 import json
@@ -26,6 +25,7 @@ from urllib.parse import urlsplit
 import httpx
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, TCPConnector, web
 
+from relax.utils.async_utils import run
 from relax.utils.http_utils import (
     _wrap_ipv6,
     aiohttp_json_post_kwargs,
@@ -38,11 +38,14 @@ from relax.utils.logging_utils import get_logger
 
 
 if TYPE_CHECKING:
+    from multiprocessing.synchronize import Event
+
     from sglang_router.launch_router import RouterArgs
 
 
 logger = get_logger(__name__)
 _CHAT = "/v1/chat/completions"
+_INACTIVE = "X-Relax-GenRM-Inactive"
 _CLIENT = web.AppKey("client", ClientSession)
 _DISCOVERY_FIELDS = {
     "dp_size",
@@ -115,6 +118,10 @@ class GenRMRoute:
         # Manual policy picks a random replica when the key is missing.
         return {"Authorization": f"Bearer {self.api_key}", "X-SMG-Routing-Key": routing_key or uuid.uuid4().hex}
 
+    @staticmethod
+    def inactive(response: httpx.Response) -> bool:
+        return response.status_code == 503 and response.headers.get(_INACTIVE) == "1"
+
 
 def _registered(workers: list[dict], expected: set[str], model: str) -> bool:
     healthy = {w["url"] for w in workers if w["is_healthy"] and w["model_id"] == model}
@@ -122,74 +129,144 @@ def _registered(workers: list[dict], expected: set[str], model: str) -> bool:
 
 
 class ManagedGenRMRouter:
-    """Owned by one GenRMManager. Prefer the same endpoint across engine rebuilds."""
+    """Keep the cached HTTP endpoint bound for the manager's lifetime."""
 
     def __init__(self) -> None:
-        self.api_key = secrets.token_urlsafe(32)
+        self._client_key = secrets.token_urlsafe(32)
+        self._gateway: web.AppRunner | None = None
+        self._url: str
+        self._backend: ClientSession | None = None
         self._process: multiprocessing.Process | None = None
         self.route: GenRMRoute | None = None
-        self._port = 0
 
     @property
     def running(self) -> bool:
         return self._process is not None and self._process.is_alive()
 
-    def stop(self) -> None:
+    async def _forward(self, request: web.Request) -> web.Response:
+        # Never forward a slow upload into a different generation of workers.
+        backend = self._backend
+        if backend is None or not self.running:
+            raise web.HTTPServiceUnavailable(headers={_INACTIVE: "1"})
+        body = await request.read()
+        if backend is not self._backend or not self.running:
+            raise web.HTTPServiceUnavailable(headers={_INACTIVE: "1"})
+        headers = {"Content-Type": "application/json"}
+        for name in ("X-SMG-Routing-Key", "X-Relax-GenRM-Rid"):
+            if name in request.headers:
+                headers[name] = request.headers[name]
+        async with backend.post(request.path, data=body, headers=headers, allow_redirects=False) as response:
+            return web.Response(status=response.status, body=await response.read(), content_type="application/json")
+
+    async def _activate(self, url: str, worker_key: str) -> str:
+        if self._gateway is None:
+            app = _protected_app(self._client_key)
+            app.router.add_post("/generate", self._forward)
+            app.router.add_post(_CHAT, self._forward)
+            self._gateway, self._url = await _listen(app, get_host_info()[1])
+        self._backend = _session(worker_key, timeout=1830, base_url=url)
+        return self._url
+
+    async def _deactivate(self) -> None:
+        backend, self._backend = self._backend, None
+        if backend is not None:
+            await backend.close()
+
+    def pause(self) -> None:
+        """Fence the native router without releasing the address cached by callers."""
         self.route = None
+        if self._backend is not None:
+            run(self._deactivate())
         if self._process is not None:
             terminate_process(self._process, timeout=6)
             self._process = None
 
+    def stop(self) -> None:
+        self.pause()
+        if self._gateway is not None:
+            run(self._gateway.cleanup())
+            self._gateway = None
+
     def start(
-        self, workers: list[str], *, model: str, dp_size: int, engine_urls: tuple[str, ...], timeout: float
+        self,
+        workers: list[str],
+        *,
+        worker_key: str,
+        model: str,
+        dp_size: int,
+        engine_urls: tuple[str, ...],
+        timeout: float,
     ) -> GenRMRoute:
         """Publish the route only after every head and attention rank is healthy."""
         if not workers or len(set(workers)) != len(workers) or len(workers) != len(engine_urls):
             raise RuntimeError("Expected one distinct relay per live GenRM engine")
-        self.stop()
-        host = get_host_info()[1].strip("[]")
-        # Avoid fixed port collisions when several GenRM instances start together.
-        family = socket.AF_INET6 if ":" in host else socket.AF_INET
-        try:
-            listener = socket.create_server((host, self._port), family=family)
-        except OSError as error:
-            if not self._port or error.errno != errno.EADDRINUSE:
-                raise
-            logger.info("GenRM router port %d is in use after restart, allocating a new port", self._port)
-            listener = socket.create_server((host, 0), family=family)
-        with listener, socket.create_server(("127.0.0.1", 0)) as metrics:
-            self._port = listener.getsockname()[1]
-            metrics_port = metrics.getsockname()[1]
-        config = router_args(
-            workers, api_key=self.api_key, port=self._port, prometheus_port=metrics_port, timeout=1800
-        )
-        config.host = _wrap_ipv6(host)
-        url = f"http://{config.host}:{self._port}"
-        process = multiprocessing.get_context("spawn").Process(target=run_router, args=(config,), daemon=True)
-        process.start()
-        self._process = process
+        self.pause()
         expected = {f"{worker}@{rank}" for worker in workers for rank in range(dp_size)}
+        deadline = time.monotonic() + timeout
+        context = multiprocessing.get_context("spawn")
         try:
-            deadline = time.monotonic() + timeout
-            with httpx.Client(
-                trust_env=False, timeout=3, headers={"Authorization": f"Bearer {self.api_key}"}
-            ) as client:
-                while process.is_alive():
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(f"GenRM router at {url} did not register {len(expected)} ranks")
-                    try:
-                        response = client.get(url + "/workers")
-                        response.raise_for_status()
-                        if _registered(response.json()["workers"], expected, model):
-                            self.route = GenRMRoute(url, model, engine_urls, self.api_key)
-                            return self.route
-                    except httpx.TransportError:
-                        pass  # The router may still be binding its port.
-                    time.sleep(0.2)
-            raise RuntimeError(f"GenRM router at {url} exited during startup")
+            for _ in range(3):
+                # Native SGLang takes a port number, not an inherited socket.
+                with (
+                    socket.create_server(("127.0.0.1", 0)) as listener,
+                    socket.create_server(("127.0.0.1", 0)) as metrics,
+                ):
+                    port, metrics_port = listener.getsockname()[1], metrics.getsockname()[1]
+                config = router_args(
+                    workers, api_key=worker_key, port=port, prometheus_port=metrics_port, timeout=1800
+                )
+                started = context.Event()
+                process = context.Process(target=_run_managed_router, args=(config, started), daemon=True)
+                process.start()
+                self._process = process
+                url = f"http://127.0.0.1:{port}"
+                if _wait_for_workers(process, started, config, expected, model, deadline):
+                    endpoint = run(self._activate(url, worker_key))
+                    self.route = GenRMRoute(endpoint, model, engine_urls, self._client_key)
+                    return self.route
+                self.pause()
+                logger.warning("GenRM router exited before registration on port %d", port)
+            raise RuntimeError("GenRM router failed to start on three candidate ports")
         except BaseException:
-            self.stop()
+            self.pause()
             raise
+
+
+def _run_managed_router(config: "RouterArgs", started: "Event") -> None:
+    # Before exec, even a spawn child can briefly inherit the parent's listeners.
+    started.set()
+    run_router(config)
+
+
+def _wait_for_workers(
+    process: multiprocessing.Process,
+    started: "Event",
+    config: "RouterArgs",
+    expected: set[str],
+    model: str,
+    deadline: float,
+) -> bool:
+    """A competing listener must never receive an authenticated readiness probe."""
+    import psutil
+
+    with httpx.Client(trust_env=False, timeout=3, headers={"Authorization": f"Bearer {config.api_key}"}) as client:
+        while process.is_alive():
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"GenRM router did not register {len(expected)} ranks")
+            if not started.wait(timeout=0.2):
+                continue
+            try:
+                listeners = psutil.Process(process.pid).net_connections(kind="tcp")
+                if any(c.status == psutil.CONN_LISTEN and c.laddr == (config.host, config.port) for c in listeners):
+                    response = client.get(f"http://{config.host}:{config.port}/workers")
+                    if response.status_code == 200 and _registered(response.json()["workers"], expected, model):
+                        return True
+            except psutil.NoSuchProcess:
+                return False
+            except httpx.TransportError:
+                pass
+            time.sleep(0.2)
+    return False
 
 
 def _routing_key(payload: dict[str, Any], prefix_chars: int, prefix_limit: int | None) -> str:
@@ -201,7 +278,7 @@ def _routing_key(payload: dict[str, Any], prefix_chars: int, prefix_limit: int |
     return uuid.uuid4().hex
 
 
-def _proxy(api_key: str, upstream_key: str | None, timeout: int) -> web.Application:
+def _protected_app(api_key: str) -> web.Application:
     if not api_key or not api_key.strip():
         raise ValueError("GenRM requires a non-empty API key")
 
@@ -221,19 +298,27 @@ def _proxy(api_key: str, upstream_key: str | None, timeout: int) -> web.Applicat
         except ClientError:
             raise web.HTTPBadGateway from None
 
+    return web.Application(client_max_size=64 * 1024 * 1024, middlewares=[protect])
+
+
+def _session(upstream_key: str | None, timeout: int, *, base_url: str | None = None) -> ClientSession:
+    return ClientSession(
+        base_url=base_url,
+        trust_env=False,
+        headers={"Authorization": f"Bearer {upstream_key}"} if upstream_key else {},
+        connector=TCPConnector(limit=0),
+        timeout=ClientTimeout(total=timeout),
+        cookie_jar=DummyCookieJar(),
+    )
+
+
+def _proxy(api_key: str, upstream_key: str | None, timeout: int) -> web.Application:
     async def lifetime(app: web.Application) -> AsyncIterator[None]:
-        headers = {"Authorization": f"Bearer {upstream_key}"} if upstream_key else {}
-        async with ClientSession(
-            trust_env=False,
-            headers=headers,
-            connector=TCPConnector(limit=0),
-            timeout=ClientTimeout(total=timeout),
-            cookie_jar=DummyCookieJar(),
-        ) as client:
+        async with _session(upstream_key, timeout) as client:
             app[_CLIENT] = client
             yield
 
-    app = web.Application(client_max_size=64 * 1024 * 1024, middlewares=[protect])
+    app = _protected_app(api_key)
     app.cleanup_ctx.append(lifetime)
     return app
 
@@ -398,6 +483,10 @@ async def start_managed_relay(
 ) -> tuple[web.AppRunner, str]:
     """Run one adapter on the existing engine actor's background loop."""
     app = create_relay(engine_url, dp_size=dp_size, api_key=api_key, engine_key=engine_key, managed_model=model)
+    return await _listen(app, host)
+
+
+async def _listen(app: web.Application, host: str) -> tuple[web.AppRunner, str]:
     runner = web.AppRunner(app, access_log=None, handler_cancellation=True, shutdown_timeout=2)
     await runner.setup()
     try:

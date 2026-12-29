@@ -2400,6 +2400,7 @@ class GenRMEngine(SGLangEngine):
     """
 
     _genrm_relay = None
+    _relay_key: str | None = None
 
     def init(self, dist_init_addr, port, nccl_port, host=None, disaggregation_bootstrap_port=None):
         """Initialize the genRM engine with genrm-specific arguments."""
@@ -2642,6 +2643,9 @@ class GenRMEngine(SGLangEngine):
             raise RuntimeError("A GenRM follower cannot serve HTTP")
         if not self._judge_model:
             raise RuntimeError("GenRM routing requires a served model name or model path")
+        if self._genrm_relay is not None and self._relay_key != router_key:
+            run(self._genrm_relay.cleanup())
+            self._genrm_relay = None
         if self._genrm_relay is None:
             self._genrm_relay, self._relay_url = run(
                 start_managed_relay(
@@ -2653,6 +2657,7 @@ class GenRMEngine(SGLangEngine):
                     model=self._judge_model,
                 )
             )
+            self._relay_key = router_key
         return self._relay_url, engine_url, self._judge_model, self._judge_dp
 
     def shutdown(self) -> None:
@@ -2660,6 +2665,7 @@ class GenRMEngine(SGLangEngine):
             if self._genrm_relay is not None:
                 run(self._genrm_relay.cleanup())
                 self._genrm_relay = None
+                self._relay_key = None
         finally:
             super().shutdown()
 

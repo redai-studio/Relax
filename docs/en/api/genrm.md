@@ -20,8 +20,9 @@ For a fixed pool of judges, the GenRM Serve deployment selects an instance by th
 
 - `POST /generate` retains its request and response formats. Serve templates and tokenizes text. The engine handles image inputs.
 - `POST /v1/chat/completions` accepts non-streaming OpenAI chat requests. Omit `model` or use the selected instance's served name. Use `X-SMG-Routing-Key` for replica affinity.
-- Each engine runs one relay on its HTTP head. The native router assigns new keys to a least-loaded engine and attention DP rank. The relay translates the rank into a header for chat. Text generation uses `routed_dp_rank`. The manager stops the router before offload and registers the current heads on recovery. It picks another port if the previous one is busy.
+- Each engine runs one relay on its HTTP head. The native router assigns new keys to a least-loaded engine and attention DP rank. The relay translates the rank into a header for chat. Text generation uses `routed_dp_rank`. The manager keeps the cached HTTP endpoint bound during offload and engine recovery. It returns 503 while forwarding is paused. On recovery it starts a loopback router with a fresh internal key, checks which process owns the listener, and resumes forwarding once all replicas have registered.
 - Partial GenRM generates through the same router. Each head receives aborts for the pending request IDs only, so other requests in the pool can continue. The `--genrm-backend rollout` option keeps using the policy service.
+- With `--sglang-enable-metrics`, Partial GenRM reports fixed-pool requests under `perf_detail/genrm/router/requests`. Queue and throughput metrics still come from each physical engine. Only elastic leases identify the target engine for `perf_detail/genrm/engine_<i>/requests`.
 
 ### Colocated Mode
 
