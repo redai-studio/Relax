@@ -470,6 +470,17 @@ FROM relax_ep as relax_hopper
 RUN --mount=type=bind,from=fa3_builder,source=/opt/fa3-wheels,target=/tmp/fa3-wheels \
     pip install --no-cache-dir --force-reinstall --no-deps /tmp/fa3-wheels/*.whl && \
     python -c "import torch, flash_attn_3._C"
+# FlashQLA 0.1.4 supports inter-card zigzag. Keep FLA's automatic backend
+# selection unchanged for jobs that do not opt in to Dual CP.
+ARG FLASHQLA_HOPPER_COMMIT=6d3fae92e48eabcc08cb375f2033ee25229c08db
+ENV FLA_FLASH_QLA=0
+RUN git init /tmp/FlashQLA && cd /tmp/FlashQLA && \
+    git fetch --depth=1 https://github.com/QwenLM/FlashQLA.git "$FLASHQLA_HOPPER_COMMIT" && \
+    git checkout --detach FETCH_HEAD && \
+    test "$(git rev-parse HEAD)" = "$FLASHQLA_HOPPER_COMMIT" && \
+    pip install --no-cache-dir --no-deps --no-build-isolation . && cd / && rm -rf /tmp/FlashQLA && \
+    python -m pip check && \
+    python -c 'from importlib.metadata import version; assert version("flash-qla").split("+")[0] == "0.1.4"'
 ENV LD_LIBRARY_PATH=/opt/sglang/lib/python3.12/site-packages/torch/lib:${LD_LIBRARY_PATH}
 
 FROM relax_ep as relax_blackwell
