@@ -170,6 +170,7 @@ def _response_head_distributed_worker(rank, rendezvous):
     import torch.distributed as dist
 
     from relax.backends.megatron import model
+    from relax.utils.distributed_utils import init_gloo_group
 
     torch.set_num_threads(1)
     dist.init_process_group(
@@ -179,7 +180,7 @@ def _response_head_distributed_worker(rank, rendezvous):
         # Only the last stage's final virtual chunk owns the head. Both ranks must reject a wrapped head.
         with pytest.MonkeyPatch.context() as patch:
             patch.setenv("RELAX_RL_SELECTIVE_LOGITS", "1")
-            patch.setattr(model.mpu, "get_pipeline_model_parallel_group", lambda: dist.group.WORLD)
+            init_gloo_group()
             args = _args(
                 advantage_estimator="grpo",
                 bf16=True,
@@ -188,14 +189,17 @@ def _response_head_distributed_worker(rank, rendezvous):
                 pipeline_model_parallel_size=2,
                 enable_mtp_training=False,
             )
+            args.rl_selective_logits = model._resolve_rl_selective_logits(args, "actor")
             chunks = [torch.nn.Module(), torch.nn.Module()]
+            for i, chunk in enumerate(chunks):
+                chunk.post_process = rank == 1 and i == 1
             if rank == 1:
                 chunks[-1].output_layer = torch.nn.Linear(4, 8)
-            model._validate_chunked_lora_head(args, chunks)
+            model.synchronize_model_setup(args, model._chunked_head_error(args, chunks))
             if rank == 1:
                 chunks[-1].output_layer.to_wrap = torch.nn.Linear(4, 8)
             with pytest.raises(ValueError, match="LoRA"):
-                model._validate_chunked_lora_head(args, chunks)
+                model.synchronize_model_setup(args, model._chunked_head_error(args, chunks))
 
         for kind in ("tp", "cp", "cp_empty", "cp_contiguous_empty", "cp_contiguous_empty_frozen"):
             with pytest.MonkeyPatch.context() as patch:
