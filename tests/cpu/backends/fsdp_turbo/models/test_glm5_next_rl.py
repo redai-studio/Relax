@@ -520,19 +520,34 @@ def test_dense_replicated_prepare_and_submit_failure_releases_shm_segments(monke
         use_shard_p2p_weight_sync=False,
     )
     d_upd = wu.FSDPTurboUpdateWeight(d_args, m_dense)
-    d_upd._ipc_engine = SimpleNamespace(update_weights_from_tensor=SimpleNamespace(remote=lambda **_k: "ref-0"))
+    dw_received: list[list[str]] = []
+
+    def _dw_remote(*, serialized_named_tensors, **_k):
+        dw_received.append(serialized_named_tensors)
+        return "ref-0"
+
+    def _dw_finish(_pending):
+        for pkt in dw_received:
+            slots = [ForkingPickler.loads(base64.b64decode(s)) for s in pkt]
+            for s in slots:
+                torch.testing.assert_close(s["flattened_tensor"], torch.zeros(4))
+            del slots, s
+        return "chunk 0 engine load failed"
+
+    d_upd._ipc_engine = SimpleNamespace(update_weights_from_tensor=SimpleNamespace(remote=_dw_remote))
     d_upd._ipc_gather_group, d_upd._ipc_gather_src, d_upd._ipc_same_node = object(), 0, True
     d_upd._call_engines = lambda *_a, **_k: None
     d_upd._resolve_expert_sync_mode = lambda: False
     d_upd._select_shard_p2p_mode = lambda: "native"
-    d_upd._finish_chunk = lambda _pending: "chunk 0 engine load failed"
+    d_upd._finish_chunk = _dw_finish
     d_upd._check_errors = lambda err: (_ for _ in ()).throw(RuntimeError(err)) if err else None
     with pytest.raises(RuntimeError, match="chunk 0 engine load failed"):
         d_upd.update_weights()
-    assert len(deserialized) == 4
+    assert len(dw_received) == 1 and len(deserialized) == 4
     gc.collect()
-    with pytest.raises(RuntimeError, match="unable to open shared memory|No such file"):
-        ForkingPickler.loads(base64.b64decode(deserialized[0]))
+    for probe in (dw_received[0][0], deserialized[0]):
+        with pytest.raises(RuntimeError, match="unable to open shared memory|No such file"):
+            ForkingPickler.loads(base64.b64decode(probe))
 
 
 def test_glm5_next_multimodal_grpo_log_probs_loss_parity_and_visual_eval() -> None:
