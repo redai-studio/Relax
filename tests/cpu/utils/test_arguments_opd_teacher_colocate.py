@@ -238,6 +238,8 @@ def _opd_args() -> SimpleNamespace:
         mtp_num_layers=None,
         use_routing_replay=False,
         custom_config_path=None,
+        use_clearml=False,
+        clearml_resume=False,
         use_swanlab=False,
         eval_max_context_len=None,
         rollout_max_context_len=None,

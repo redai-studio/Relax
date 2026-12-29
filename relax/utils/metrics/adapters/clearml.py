@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from argparse import Namespace
 from pathlib import Path
 
 from relax.utils import tracing
@@ -11,6 +12,33 @@ from relax.utils.misc import SingletonMeta
 
 
 logger = get_logger(__name__)
+
+
+def _task_id_path(args: Namespace) -> Path | None:
+    if not getattr(args, "clearml_resume", False):
+        return None
+    if not getattr(args, "use_metrics_service", False):
+        logger.warning("--clearml-resume requires --use-metrics-service; skipping automatic resume")
+        return None
+    save_dir = str(getattr(args, "save", None) or "")
+    if not save_dir.strip() or "://" in save_dir:
+        logger.warning("--clearml-resume requires a local or shared --save directory; skipping automatic resume")
+        return None
+    return Path(save_dir) / "clearml_task.json"
+
+
+def _read_task_id(path: Path) -> str | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        task_id = data.get("task_id") if isinstance(data, dict) else None
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise ValueError("expected a non-empty task_id string")
+        return task_id.strip()
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
+        logger.warning("Ignoring ClearML task metadata at %s: %s", path, error)
+        return None
 
 
 class _ClearMLAdapter(metaclass=SingletonMeta):
@@ -80,7 +108,9 @@ class _ClearMLAdapter(metaclass=SingletonMeta):
 
         import clearml
 
-        resume_task_id = (getattr(args, "clearml_resume_task_id", None) or "").strip() or None
+        task_path = _task_id_path(args)
+        saved_task_id = _read_task_id(task_path) if task_path else None
+        resume_task_id = (getattr(args, "clearml_resume_task_id", None) or "").strip() or saved_task_id
         self._task: clearml.Task = clearml.Task.init(
             project_name=self.project_name,
             task_name=self.experiment_name,
@@ -95,6 +125,10 @@ class _ClearMLAdapter(metaclass=SingletonMeta):
             logger.warning(
                 "ClearML task ID mismatch on resume (requested=%s, actual=%s)", resume_task_id, self._task.id
             )
+        if task_path and saved_task_id != self._task.id:
+            from relax.utils.agentic_obs.writers import atomic_write_json
+
+            atomic_write_json(task_path, {"task_id": self._task.id})
         with tracing.stage("relax.clearml.task") as span:
             span.freeze_end(span.start_time)
             span.set("clearml.project.name", self.project_name)

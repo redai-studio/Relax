@@ -2642,10 +2642,19 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             # Need to refactor the experiment management part later.
             parser.add_argument("--use-clearml", action=argparse.BooleanOptionalAction, default=False)
             parser.add_argument(
+                "--clearml-resume",
+                action=argparse.BooleanOptionalAction,
+                default=False,
+                help=(
+                    "Auto-save and resume the ClearML task ID from <save>/clearml_task.json using absolute step numbers. "
+                    "Requires --use-metrics-service."
+                ),
+            )
+            parser.add_argument(
                 "--clearml-resume-task-id",
                 type=str,
                 default=None,
-                help="Existing ClearML task ID to resume using Relax's absolute step numbers.",
+                help="Resume this ClearML task using absolute steps. Overrides the ID saved by --clearml-resume.",
             )
 
             return parser
@@ -5506,6 +5515,9 @@ def relax_validate_args(args):
 
     apply_custom_config_overrides(args)
     _resolve_fp8_targets(args)
+
+    if args.use_clearml and args.clearml_resume and not args.use_metrics_service:
+        raise ValueError("--clearml-resume requires --use-metrics-service")
 
     if args.use_swanlab and not args.use_metrics_service:
         raise ValueError("--use-swanlab requires --use-metrics-service")
