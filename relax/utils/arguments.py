@@ -1393,7 +1393,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "--rollout-health-check-timeout",
                 type=float,
                 default=30.0,
-                help="Timeout in seconds to wait for a rollout engine /health_generate response before killing it.",
+                help="Timeout in seconds for /health_generate before killing a rollout engine. Also sets the timeout "
+                "for consecutive missed eviction probes on a published elastic replica before a colocate FULL update.",
             )
             parser.add_argument(
                 "--rollout-http-timeout",
@@ -3608,7 +3609,7 @@ def _validate_rollout_elastic_config(args: argparse.Namespace) -> None:
     overrides = config.get("engine_config", {})
     if not isinstance(overrides, dict):
         raise ValueError(f"{name}.engine_config must be a JSON object")
-    # All recipients use the same Actor weight stream and serve the same model.
+    # All recipients use the same Actor weights and sampling policy.
     protected = ROLLOUT_PG_FIELDS | {
         "model_path",
         "tokenizer_path",
@@ -3616,6 +3617,8 @@ def _validate_rollout_elastic_config(args: argparse.Namespace) -> None:
         "tokenizer_revision",
         "served_model_name",
         "dtype",
+        "enable_fp32_lm_head",
+        "preferred_sampling_params",
         "load_format",
         "quantization",
         "torchao_config",

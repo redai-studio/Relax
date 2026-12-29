@@ -41,6 +41,12 @@ def _validate_rollout_args(*flags):
         ("--colocate", {"engine_config": {"model_path": "/other-policy"}}, "model_path"),
         ("--colocate", {"engine_config": {"quantization": "fp8"}}, "quantization"),
         ("--colocate", {"engine_config": {"torchao_config": "int8wo"}}, "torchao_config"),
+        (
+            "--colocate",
+            {"engine_config": {"preferred_sampling_params": {"logit_bias": {"0": 2}}}},
+            "preferred_sampling_params",
+        ),
+        ("--colocate", {"engine_config": {"enable_fp32_lm_head": False}}, "enable_fp32_lm_head"),
     ],
 )
 def test_rollout_elastic_config_rejects_incompatible_launch(mode, config, message):

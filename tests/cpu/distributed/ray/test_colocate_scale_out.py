@@ -292,7 +292,7 @@ async def test_unclaimed_candidate_failure_does_not_block_baseline_full(pool, mo
 
 
 @pytest.mark.asyncio
-async def test_slow_candidate_eviction_probe_does_not_block_healthy_full(pool, monkeypatch):
+async def test_colocate_full_waits_for_eviction_probe_only_after_publication(pool, monkeypatch):
     manager, _, baseline = pool
     source = object()
     request = ScaleOutRequest("scale", ScaleOutStatus.CREATING, num_replicas=1)
@@ -309,6 +309,24 @@ async def test_slow_candidate_eviction_probe_does_not_block_healthy_full(pool, m
     assert await manager.publish_colocate_full(4, ["candidate-4"]) is None
     manager.release_colocate_full()
     assert (await waiter).success
+
+    # A published replica still takes traffic. A transient miss may delay FULL, but never skip that replica.
+    now = 0.0
+    monkeypatch.setattr(colocate_scale_out, "time", SimpleNamespace(monotonic=lambda: now))
+    with monkeypatch.context() as patch:
+        patch.setattr(rollout.ray, "wait", lambda refs, **kwargs: ([], refs))
+        assert manager.acquire_colocate_full(source) == (None, None)
+    now += manager.args.rollout_health_check_timeout
+    resumed, _ = manager.acquire_colocate_full(source)
+    assert resumed["group_name"] == snapshot["group_name"]
+    manager.release_colocate_full()
+
+    monkeypatch.setattr(rollout.ray, "wait", lambda refs, **kwargs: ([], refs))
+    assert manager.acquire_colocate_full(source) == (None, None)
+    now += manager.args.rollout_health_check_timeout
+    with pytest.raises(TimeoutError, match="replica 4"):
+        manager.acquire_colocate_full(source)
+    assert not manager.training_weight_updating
 
 
 @pytest.mark.asyncio
