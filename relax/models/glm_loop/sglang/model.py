@@ -239,6 +239,9 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration):
         self.logits_processor = LogitsProcessor(c)
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
         vision_utils.update_vit_attn_dummy_heads_config(config)
+        if self.use_data_parallel:
+            # Each DP encoder keeps every vision head, independent of the language model's TP size.
+            config.vision_config.num_dummy_heads = 0
         config.vision_config.swiglu_limit = float("inf")
         self.visual = Glm5NextVisionModel(
             config.vision_config, prefix=add_prefix("visual", prefix), use_data_parallel=self.use_data_parallel
