@@ -85,37 +85,44 @@ def test_reasoning_mask_preserves_legacy_resume_but_rejects_policy_changes(tmp_p
         restore_data_state(args, dataset(), 1, 13)
 
 
-def test_sft_resume_distinguishes_only_tighter_skip_limits(tmp_path):
+def test_turbo_sft_resume_checks_the_effective_skip_limit(tmp_path):
     from relax.backends.fsdp_turbo.turbo_config_utils import resolve_sft_sample_limit
 
     args, original = config(tmp_path), dataset()
     args.turbo_config = "{}"
-    args.max_tokens_per_gpu = 24
+    args.max_tokens_per_gpu = 8192
     args.context_parallel_size = 1
     args.sft_oversize_strategy = "skip"
     samples, _ = original.get_batch(4)
     save_data_state(args, original, 1, 13, samples)
-    # Old recipes have no per-sample cap, even with a shorter rollout context.
-    args.rollout_max_context_len = 16
+    # Legacy recipes keep their cursor even with a smaller rollout context.
+    args.rollout_max_context_len = 4096
     args.sft_max_sample_length = resolve_sft_sample_limit(args)
     restore_data_state(args, dataset(), 1, 13)
 
-    def set_limit(limit):
+    def set_limit(cp, limit=32768):
+        args.context_parallel_size = cp
         args.turbo_config = json.dumps(
             {
                 "relax_performance": {"sft_limit_to_max_seq_length": True},
+                "distributed": {"kv_allgather_parallel_size": cp},
                 "data": {"max_seq_length": limit},
             }
         )
         args.sft_max_sample_length = resolve_sft_sample_limit(args)
 
-    set_limit(24)
-    restore_data_state(args, dataset(), 1, 13)
-    set_limit(16)
+    # A legacy cursor did not record CP, so it cannot certify an opt-in limit.
+    set_limit(4)
     with pytest.raises(ValueError, match="configuration"):
         restore_data_state(args, dataset(), 1, 13)
     save_data_state(args, original, 1, 13, samples)
-    set_limit(15)
+    # CP8 keeps the 32K limit. CP2 would skip a 20K row even with the same per-rank budget.
+    set_limit(8)
+    restore_data_state(args, dataset(), 1, 13)
+    set_limit(2)
+    with pytest.raises(ValueError, match="configuration"):
+        restore_data_state(args, dataset(), 1, 13)
+    set_limit(4, 16384)
     with pytest.raises(ValueError, match="configuration"):
         restore_data_state(args, dataset(), 1, 13)
 

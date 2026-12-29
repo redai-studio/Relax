@@ -127,7 +127,11 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
     (tmp_path / "fsdp_turbo").mkdir()
     (tmp_path / "fsdp_turbo/__init__.py").touch()
     (tmp_path / "model.safetensors.index.json").touch()
-    (tmp_path / "train.jsonl").write_text("{}\n")
+    # A directory of shards is one valid SFT input. Leave expansion to the reader.
+    shards = tmp_path / "shards"
+    shards.mkdir()
+    (shards / "a.jsonl").write_text("{}\n")
+    (shards / "b.jsonl").write_text("{}\n")
     ray = tmp_path / "ray"
     ray.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
     ray.chmod(0o755)
@@ -151,7 +155,7 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
             "FSDP_TURBO_ROOT": os.path.relpath(tmp_path),
             "TURBO_CONFIG": str(ROOT / "configs/turbo_config/deepseek_v41_flash.yaml"),
             "MODEL_DIR": str(tmp_path),
-            "DATA_DIR": str(tmp_path),
+            "DATA_PATH": str(shards),
             "GLOO_SOCKET_IFNAME": "submit0",
             "HCCL_BUFFSIZE": "192" if wrapped else "96",
             **({"ASCEND_CUSTOM_OPP_PATH": str(tmp_path / "submit_vendor")} if wrapped else {}),
