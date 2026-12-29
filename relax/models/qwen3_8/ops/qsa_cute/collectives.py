@@ -40,3 +40,35 @@ def gather_sequence(value: Tensor, group: dist.ProcessGroup, reorder: Tensor | N
     gathered = _GatherSequence.apply(value, group)
     with profile_range("CP/reorder"):
         return gathered if reorder is None else gathered.index_select(0, reorder)
+
+
+class _SplitZigzagKV(torch.autograd.Function):
+    """The packed zigzag map is a permutation, so backward can scatter without atomics."""
+
+    @staticmethod
+    def forward(ctx: Any, pair: Tensor, order: Tensor) -> tuple[Tensor, Tensor]:
+        from relax.models.qwen3_8.ops.qsa_cute.triton_qsa_select import _ordered_kv
+
+        rows, heads, dim = pair.shape
+        k = pair.new_empty((rows, heads // 2, dim))
+        v = torch.empty_like(k)
+        ctx.save_for_backward(order)
+        _ordered_kv[(rows,)](pair, k, v, order, heads // 2 * dim, False, num_warps=1)
+        return k, v
+
+    @staticmethod
+    def backward(ctx: Any, dk: Tensor, dv: Tensor) -> tuple[Tensor, None]:
+        from relax.models.qwen3_8.ops.qsa_cute.triton_qsa_select import _ordered_kv
+
+        (order,) = ctx.saved_tensors
+        rows, heads, dim = dk.shape
+        pair = dk.new_empty((rows, heads * 2, dim))
+        _ordered_kv[(rows,)](pair, dk.contiguous(), dv.contiguous(), order, heads * dim, True, num_warps=1)
+        return pair, None
+
+
+def gather_kv(k: Tensor, v: Tensor, group: dist.ProcessGroup, order: Tensor) -> tuple[Tensor, Tensor]:
+    pair = gather_sequence(torch.cat((k, v), dim=1), group)
+    if pair.is_cuda and k.shape[1:] == (2, 256) and v.shape == k.shape:
+        return _SplitZigzagKV.apply(pair, order.contiguous())
+    return pair.index_select(0, order).split(k.shape[1], dim=1)

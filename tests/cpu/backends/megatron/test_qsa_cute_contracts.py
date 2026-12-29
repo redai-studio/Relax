@@ -369,7 +369,7 @@ def test_qsa_cp_core_forward_caches_cute_metadata_and_superset_per_checkpoint(op
         qsa_cp.tp_random.CheckpointFunction, "_relax_native_forward", run_native_checkpoint, raising=False
     )
     monkeypatch.setattr(cp.dist, "get_world_size", lambda group: 2 if group is cp_group else 1)
-    monkeypatch.setattr(cp, "gather_sequence", lambda kv, group, reorder: torch.cat((kv, kv), dim=0))
+    monkeypatch.setattr(cp, "gather_kv", lambda k, v, group, order: (torch.cat((k, k)), torch.cat((v, v))))
     monkeypatch.setattr(adapter, "block_metadata", spy_block_metadata)
     monkeypatch.setattr(cute_op, "_superset_builder", spy_superset_builder)
     monkeypatch.setattr(cute_op.QSASparseAttnFunction, "apply", staticmethod(fake_apply))
