@@ -1,6 +1,7 @@
 relax_performance:
   adamw_fused: true
   sft_length_sorted_rounds: true
+  sft_limit_to_max_seq_length: true
 model:
   num_hidden_layers: 40
   enable_shared_expert_overlap: true
@@ -13,7 +14,7 @@ model:
 ops:
   clipped_swiglu: ascendc
   compressor: ascendc
-  sparse_flash_mla: ascendc
+  sparse_flash_mla: ascendc  # Use eager for right-padded inputs with KV CP 1.
   lightning_indexer_v2: eager
   sparse_lightning_indexer: eager
   hf32_linear: ascendc

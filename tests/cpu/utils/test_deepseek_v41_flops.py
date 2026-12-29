@@ -69,6 +69,8 @@ def test_v41_counts_concrete_gemm_shapes_and_router_gradients(forward_only, expe
 
 
 def test_v41_turbo_recipe_counts_router_input_gradient(tmp_path):
+    from relax.backends.fsdp_turbo.model_utils import resolve_flops_config
+
     # Exercise the recipe's real masks against the independent eight-token GEMM counts above.
     script = (
         Path(__file__).resolve().parents[3] / "scripts/training/sft/run-deepseek-v4.1-flash-sft-fsdp-turbo-256xnpu.sh"
@@ -83,6 +85,25 @@ def test_v41_turbo_recipe_counts_router_input_gradient(tmp_path):
     parser.add_argument("--train-backend")
     parser.add_argument("--freeze-params-name-list", nargs="+")
     args, _ = parser.parse_known_args(json.loads(command)["argv"])
+    # The first layer uses sliding attention only. The second layer's compressed KV
+    # and index projections must disappear when the native model stops at layer 1.
+    text = config()
+    text.num_hidden_layers = 2
+    text.compress_ratios = [0, 2]
+    text.kv_source_layer_ids = [1]
+    text.index_source_layer_ids = [1]
+    checkpoint = SimpleNamespace(model_type="deepseek_v41", text_config=text)
+    active = SimpleNamespace(
+        n_layers=1,
+        compress_ratios=(0,),
+        kv_source_layers=(),
+        index_source_layers=(),
+        candidate_source_layer=-1,
+        engram_layer_ids=(),
+    )
+    effective = resolve_flops_config(SimpleNamespace(model_args=active), checkpoint)
+    assert flops(effective, **vars(args)) == pytest.approx(15_456)
+    assert flops(checkpoint, **vars(args)) > 15_456
     assert flops(config(), **vars(args)) == pytest.approx(15_456)
     assert math.isnan(flops(config(), freeze_params_name_list=args.freeze_params_name_list, train_backend="megatron"))
     args.freeze_params_name_list.append(r"\.layers\.0\.attn\.wq_a\.weight$")

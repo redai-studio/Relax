@@ -127,7 +127,7 @@ def turbo_data_size(source: str | None, actor: int, sft: bool, option, model_typ
 
         model = config.get("model") or {}
         turbo = SimpleNamespace(
-            distributed=SimpleNamespace(**mesh),
+            distributed=SimpleNamespace(**{**mesh, "kv_allgather_parallel_size": kv_cp}),
             model=SimpleNamespace(**{"engram_storage_backend": None, **model}),
             relax_performance=performance,
         )
@@ -137,8 +137,6 @@ def turbo_data_size(source: str | None, actor: int, sft: bool, option, model_typ
             raise ValueError("KV-allgather CP requires a DeepSeek V4.1 checkpoint or dry-run model_type=deepseek_v41")
         if option("--eval-interval") and (option("--eval-size") or option("--eval-prompt-data")):
             raise ValueError("DeepSeek V4.1 KV-allgather CP supports training only")
-        if int(option("--context-parallel-size", str(kv_cp))) != kv_cp:
-            raise ValueError("--context-parallel-size must match distributed.kv_allgather_parallel_size")
         cp = kv_cp
     if not sft and (replicas, tp) != (1, 1):
         raise ValueError("fsdp_turbo RL requires data and tensor parallel sizes of 1")
@@ -225,6 +223,9 @@ def validate_turbo_cli_args(
         entropy_coef=float(option("--entropy-coef") or "0"),
         rollout_temperature=float(option("--rollout-temperature") or "1.0"),
         turbo_config=turbo_config,
+        context_parallel_size=size("--context-parallel-size"),
+        sft_oversize_strategy=option("--sft-oversize-strategy", "keep"),
+        max_tokens_per_gpu=int(option("--max-tokens-per-gpu", "0")),
         save_interval=int(save_interval_raw) if save_interval_raw is not None else None,
         max_actor_ckpt_to_keep=int(max_keep_raw) if max_keep_raw is not None else None,
         use_routing_replay="--use-routing-replay" in argv,
@@ -642,10 +643,10 @@ def check(
             raise ValueError("fsdp_turbo does not support LoRA or reference KL")
         if "--dynamic-context-parallel" in argv:
             raise ValueError("set Ulysses in the Turbo SFT config instead of Megatron dynamic CP")
+        data_size = turbo_data_size(turbo_config, actor, sft, option, model_type)
         effective_gbs = validate_turbo_cli_args(
             argv, option, size, sglang_pp, sglang_dp, turbo_config, runtime_env=runtime_env
         )
-        data_size = turbo_data_size(turbo_config, actor, sft, option, model_type)
         if effective_gbs is not None and effective_gbs % data_size:
             raise ValueError(f"--global-batch-size must be divisible by Turbo data group size {data_size}")
         optimizer_flags = ("--lr", "--min-lr", "--weight-decay", "--adam-beta1", "--adam-beta2", "--clip-grad")

@@ -86,25 +86,36 @@ def test_reasoning_mask_preserves_legacy_resume_but_rejects_policy_changes(tmp_p
 
 
 def test_sft_resume_distinguishes_only_tighter_skip_limits(tmp_path):
+    from relax.backends.fsdp_turbo.turbo_config_utils import resolve_sft_sample_limit
+
     args, original = config(tmp_path), dataset()
-    args.loss_type = "sft"
-    args.train_backend = "fsdp_turbo"
-    args.sft_training_mode = "sft"
-    args.task_type = "causal_lm"
-    args.custom_dataset_class_path = None
-    args.rollout_max_context_len = None
-    args.max_tokens_per_gpu = 12
-    args.context_parallel_size = 2
+    args.turbo_config = "{}"
+    args.max_tokens_per_gpu = 24
+    args.context_parallel_size = 1
     args.sft_oversize_strategy = "skip"
     samples, _ = original.get_batch(4)
     save_data_state(args, original, 1, 13, samples)
-    args.rollout_max_context_len = 24
-    restore_data_state(args, dataset(), 1, 13)
+    # Old recipes have no per-sample cap, even with a shorter rollout context.
     args.rollout_max_context_len = 16
+    args.sft_max_sample_length = resolve_sft_sample_limit(args)
+    restore_data_state(args, dataset(), 1, 13)
+
+    def set_limit(limit):
+        args.turbo_config = json.dumps(
+            {
+                "relax_performance": {"sft_limit_to_max_seq_length": True},
+                "data": {"max_seq_length": limit},
+            }
+        )
+        args.sft_max_sample_length = resolve_sft_sample_limit(args)
+
+    set_limit(24)
+    restore_data_state(args, dataset(), 1, 13)
+    set_limit(16)
     with pytest.raises(ValueError, match="configuration"):
         restore_data_state(args, dataset(), 1, 13)
     save_data_state(args, original, 1, 13, samples)
-    args.rollout_max_context_len = 15
+    set_limit(15)
     with pytest.raises(ValueError, match="configuration"):
         restore_data_state(args, dataset(), 1, 13)
 

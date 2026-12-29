@@ -32,6 +32,7 @@ from relax.backends.fsdp_turbo.model_utils import (
     consistency_reference_stats,
     finalize_consistency_metrics,
     grpo_microbatch_loss,
+    resolve_flops_config,
     sft_microbatch_loss,
     sft_microbatch_nll_stats,
     sft_step_supervised_tokens,
@@ -255,7 +256,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
 
         from relax.utils.training.flops_counter import FlopsCounter
 
-        self.flops_counter = FlopsCounter(self.hf_config)
+        self.flops_counter = FlopsCounter(resolve_flops_config(self.turbo.model, self.hf_config))
         vision_freeze_state = getattr(self.turbo.model, "vision_freeze_state", None)
         if vision_freeze_state is not None:
             # Certify vision freezes for the MFU estimator from the actual
@@ -659,6 +660,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         # Apply the same padded widths and token allowance to both grouping modes.
         multiple = self._sft_options.pad_multiple
         widths = lengths
+        microbatch_token_budget = max_tokens
         packing_error = None
         if multiple is not None:
             # Check unpadded rows. Report through the existing count exchange so all ranks stop before forward.
@@ -668,7 +670,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 packing_error = f"Sample length {longest} exceeds data.max_seq_length={limit}"
             widths = [math.ceil(length / multiple) * multiple for length in lengths]
             if max_tokens:
-                max_tokens *= self.turbo.config.distributed.kv_allgather_parallel_size
+                microbatch_token_budget = max_tokens * self.turbo.config.distributed.kv_allgather_parallel_size
         group = get_gloo_group()
         use_packing = self.turbo.config.relax_performance.use_packing
         if self._rl_train_packing is not None:
@@ -723,13 +725,13 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 rank_lengths,
                 micro_batch_size,
                 local_batch_size or self.args.global_batch_size // self._dp_size,
-                max_tokens,
+                microbatch_token_budget,
                 rank=dist.get_rank(group) if multiple is not None else None,
             )
         elif multiple is not None:
             # Local KV batches process similar widths together to limit expert wait time.
             order = sorted(range(len(lengths)), key=lengths.__getitem__)
-            groups = build_microbatches([widths[i] for i in order], max_tokens, micro_batch_size)
+            groups = build_microbatches([widths[i] for i in order], microbatch_token_budget, micro_batch_size)
             microbatches = [[order[i] for i in batch] for batch in groups]
         else:
             microbatches = build_microbatches(lengths, max_tokens, micro_batch_size)

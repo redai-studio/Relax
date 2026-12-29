@@ -2479,6 +2479,26 @@ def _is_deepseek_v41(hf_config: Any) -> bool:
     return getattr(hf_config, "model_type", None) == "deepseek_v41"
 
 
+def resolve_flops_config(model: torch.nn.Module, hf_config: Any) -> Any:
+    """Use the native backbone actually built, without changing the checkpoint config."""
+    if not _is_deepseek_v41(hf_config):
+        return hf_config
+    from copy import copy
+
+    active = model.model_args
+    if active.n_layers == hf_config.text_config.num_hidden_layers:
+        return hf_config
+    config = copy(hf_config)
+    text = config.text_config = copy(hf_config.text_config)
+    text.num_hidden_layers = active.n_layers
+    text.compress_ratios = active.compress_ratios
+    text.kv_source_layer_ids = active.kv_source_layers
+    text.index_source_layer_ids = active.index_source_layers
+    text.candidate_source_layer_id = active.candidate_source_layer
+    text.engram_layer_ids = active.engram_layer_ids
+    return config
+
+
 def _apply_param_freeze(model: torch.nn.Module, args: Namespace) -> None:
     """Apply parameter freeze regexes to HF names before FSDP2 sharding.
 

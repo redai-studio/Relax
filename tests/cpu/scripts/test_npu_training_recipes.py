@@ -121,7 +121,9 @@ def test_turbo_sft_checks_config_and_data_group():
 def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_path, mode, wrapped):
     # The submit host and workers may use different interfaces. Dry runs exit before the recipe builds the Ray request.
     script = tmp_path / "run.sh"
-    script.write_bytes((ROOT / "scripts/training/sft/run-deepseek-v4.1-flash-sft-fsdp-turbo-256xnpu.sh").read_bytes())
+    sft = ROOT / "scripts/training/sft"
+    script.write_bytes((sft / "run-deepseek-v4.1-flash-sft-fsdp-turbo-256xnpu.sh").read_bytes())
+    (tmp_path / "turbo_sft.py").symlink_to(sft / "turbo_sft.py")
     (tmp_path / "fsdp_turbo").mkdir()
     (tmp_path / "fsdp_turbo/__init__.py").touch()
     (tmp_path / "model.safetensors.index.json").touch()
@@ -132,6 +134,7 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
     worker = {"GLOO_SOCKET_IFNAME": "worker0", "HCCL_CONNECT_TIMEOUT": "1800", "HCCL_BUFFSIZE": "192"}
     if mode == "external":
         worker["ASCEND_CUSTOM_OPP_PATH"] = str(tmp_path / "worker_vendor")
+        worker["HCCL_SOCKET_IFNAME"] = "rdma0"
     # Ray entrypoints supply generic defaults. External runtimes supply intentional worker settings.
     runtime_vars = {**worker, "OMP_NUM_THREADS": "24", "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"}
     if wrapped:
@@ -167,6 +170,8 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
         expected = {**worker, "OMP_NUM_THREADS": "4", "PYTORCH_NPU_ALLOC_CONF": allocator}
     env_vars = json.loads(runtime)["env_vars"]
     assert expected.items() <= env_vars.items()
+    assert env_vars["HCCL_SOCKET_IFNAME"] == ("rdma0" if mode == "external" else "worker0")
+    assert env_vars["TP_SOCKET_IFNAME"] == "worker0"
     # Workers run in a different directory and inherit the CANN paths from their own Ray service.
     checkout = Path(env_vars["FSDP_TURBO_ROOT"])
     assert checkout.is_absolute() and checkout.samefile(tmp_path)
@@ -198,6 +203,11 @@ def test_turbo_kv_cp_counts_shared_samples_only_for_deepseek_v41(tmp_path):
     argv += ["--turbo-config", json.dumps(config), "--hf-checkpoint", str(tmp_path), "--global-batch-size"]
     checkpoint = tmp_path / "config.json"
     checkpoint.write_text('{"model_type": "deepseek_v41"}')
+    # The producer defaults to CP1. It would filter whole sequences using only one rank's budget.
+    for extra in ([], ["--context-parallel-size", "2"]):
+        mismatch = check([*argv, "2", *extra], 8, "fsdp_turbo")
+        assert mismatch.returncode != 0 and "--context-parallel-size" in mismatch.stderr
+    argv = ["--context-parallel-size", "4", *argv]
     # Four ranks share each sample, so two samples fill the eight ranks and one cannot.
     valid = check([*argv, "2"], 8, "fsdp_turbo")
     assert valid.returncode == 0, valid.stderr

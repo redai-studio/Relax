@@ -30,6 +30,7 @@ class PerformanceConfig:
     vision_load_balance: bool = False
     use_packing: bool = False
     sft_length_sorted_rounds: bool = False
+    sft_limit_to_max_seq_length: bool = False
     sft_greedy_packing: bool = False
 
     @property
@@ -69,6 +70,7 @@ class PerformanceConfig:
             "kimi_pairwise_fsdp",
             "use_packing",
             "sft_length_sorted_rounds",
+            "sft_limit_to_max_seq_length",
             "sft_greedy_packing",
             "vision_load_balance",
             "gdn_grouped_qk",
