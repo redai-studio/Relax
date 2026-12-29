@@ -350,10 +350,7 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
     ]
 
     if _is_qwen38_provider(provider) and getattr(args, "fp4", None):
-        args._relax_qwen38_fp4_primary = bool(getattr(args, "fp4_param_gather", False))
-        bridge_keys.extend(
-            ("fp4", "fp4_recipe", "first_last_layers_bf16", "num_layers_at_start_in_bf16", "num_layers_at_end_in_bf16")
-        )
+        bridge_keys.extend(("fp4", "fp4_recipe"))
 
     args_dict = vars(args)
     for attr in vars(provider):
@@ -1335,11 +1332,6 @@ def freeze_model_params(model: GPTModel, args: argparse.Namespace):
         from relax.utils.training.embedding import freeze_embedding_unused_heads
 
         freeze_embedding_unused_heads(model)
-
-    if getattr(args, "_relax_qwen38_fp4_primary", False):
-        from relax.models.qwen3_8.precision import validate_grouped_weight_gradients
-
-        validate_grouped_weight_gradients(model)
 
 
 def validate_mtp_only_trainable_params(args: argparse.Namespace, model: Sequence[torch.nn.Module]) -> None:

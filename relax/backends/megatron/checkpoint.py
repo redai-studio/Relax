@@ -10,7 +10,6 @@ from argparse import Namespace
 from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 from pathlib import Path
-from unittest.mock import patch
 
 import torch
 
@@ -950,16 +949,7 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
                     and not skip_load_to_model_and_opt
                     else nullcontext()
                 )
-                # A weights-only checkpoint can be BF16 even when the destination stores
-                # NVFP4. Initialize master shards from the loaded checkpoint tensors.
-                source_context = (
-                    patch.object(args, "load_main_params_from_ckpt", True)
-                    if optimizer is not None
-                    and not load_optimizer
-                    and getattr(args, "_relax_qwen38_fp4_primary", False)
-                    else nullcontext()
-                )
-                with step_context, source_context:
+                with step_context:
                     result = _load_checkpoint_megatron(
                         ddp_model=ddp_model,
                         optimizer=optimizer,
@@ -1135,7 +1125,6 @@ def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str | None):
         fp8_source = validate_fp8_hf_import(bridge, optimizer)
         capture_original = optimizer is not None and (
             fp8_source
-            or getattr(args, "_relax_qwen38_fp4_primary", False)
             or (
                 getattr(args, "fp8_param_gather", False)
                 and not getattr(args, "use_layer_wise_distributed_optimizer", False)
@@ -1143,7 +1132,8 @@ def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str | None):
             )
         )
         if capture_original:
-            # Preserve HF values before converting the model weights to FP8 or FP4.
+            # Capture the HF values before copying into quantized model
+            # parameters; master weights must not start from FP8 rounding.
             bridge.export_weight_dtype = "fp8"
         with _patch_scatter_dtype_cast():
             bridge.load_hf_weights(ddp_model)
@@ -1154,7 +1144,7 @@ def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str | None):
         if capture_original:
             original_weights = getattr(bridge, "unquantized_state_dict", None)
             if original_weights is None:
-                raise RuntimeError("Quantized parameter initialization requires Bridge unquantized HF weight capture")
+                raise RuntimeError("FP8 initialization requires Bridge unquantized HF weight capture")
             update_task_head_master_weights(ddp_model, original_weights)
             optimizer.reload_model_params(state_dict=original_weights)
             bridge.unquantized_state_dict = None

@@ -199,7 +199,7 @@ def test_initialize_model_and_optimizer_offloads_after_mxfp8_sync(
     monkeypatch.setattr(module, "is_rm_mode", lambda *_: False)
     monkeypatch.setattr(module, "clear_memory", lambda: events.append("clear_memory"))
     monkeypatch.setattr(module, "load_checkpoint", lambda *_, **__: (events.append("load_checkpoint") or 0, 0))
-    monkeypatch.setattr(module, "_sync_loaded_quantized_params", lambda _, *, packed_fp4: events.append("sync_mxfp8"))
+    monkeypatch.setattr(module, "_sync_loaded_mxfp8_params", lambda *_: events.append("sync_mxfp8"))
 
     out_model, out_opt, out_sched, iteration = module.initialize_model_and_optimizer(args, role="actor")
     assert (out_model, out_opt, out_sched, iteration) == ([model_chunk], optimizer, scheduler, 0)

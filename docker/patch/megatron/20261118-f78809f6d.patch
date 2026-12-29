@@ -16296,56 +16296,6 @@ diff --git a/megatron/core/transformer/attention.py b/megatron/core/transformer/
                  query, gate, key, value = SplitAlongDim(mixed_qkv, 3, split_arg_list)
              else:
                  query, gate, key, value = torch.split(mixed_qkv, split_arg_list, dim=3)
-diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimizer/distrib_optimizer.py
---- a/megatron/core/optimizer/distrib_optimizer.py
-+++ b/megatron/core/optimizer/distrib_optimizer.py
-@@ -1370,7 +1370,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
-     @classmethod
-     def _is_fp8_param_for_param_gather(cls, tensor: torch.Tensor) -> bool:
-         """Check if a quantized param should use the FP8/MXFP8 param-gather cast path."""
--        return cls._is_distopt_quantized_param(tensor) and not cls._is_grouped_nvfp4_param(tensor)
-+        return (
-+            cls._is_distopt_quantized_param(tensor)
-+            and not is_nvfp4tensor(tensor)
-+            and not cls._is_grouped_nvfp4_param(tensor)
-+        )
-
-     @classmethod
-     def _expand_quantized_param_shard_for_cast(
-diff --git a/megatron/core/transformer/moe/experts.py b/megatron/core/transformer/moe/experts.py
---- a/megatron/core/transformer/moe/experts.py
-+++ b/megatron/core/transformer/moe/experts.py
-@@ -1443,7 +1443,8 @@ class TEGroupedMLP(MegatronModule):
-                 permuted_probs, unpadded_tokens_per_expert
-             )
-
--        if self._use_grouped_tensor:
-+        # TE 2.21 also selects its native grouped path through the projection's own setting.
-+        if self._use_grouped_tensor or (self.config.fp4 and getattr(self.linear_fc1, "use_grouped_tensor", False)):
-             if not isinstance(tokens_per_expert, torch.Tensor):
-                 tokens_per_expert = torch.tensor(
-                     tokens_per_expert, dtype=torch.int64, device=permuted_local_hidden_states.device
-diff --git a/megatron/core/extensions/transformer_engine.py b/megatron/core/extensions/transformer_engine.py
---- a/megatron/core/extensions/transformer_engine.py
-+++ b/megatron/core/extensions/transformer_engine.py
-@@ -2991,4 +2991,8 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
-             if _TE_GROUPED_LINEAR_SUPPORTS_GROUPED_TENSOR:
--                extra_kwargs["use_grouped_tensor"] = config.moe_use_grouped_tensor
-+                # TE 2.21 gives an explicit False precedence over the native NVFP4 GEMM switch.
-+                extra_kwargs["use_grouped_tensor"] = config.moe_use_grouped_tensor or (
-+                    config.fp4 is not None
-+                    and bool(int(os.getenv("NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM", "0")))
-+                )
-             elif config.moe_use_grouped_tensor and not config.use_transformer_engine_op_fuser:
-                 raise RuntimeError(
-@@ -3229,5 +3233,7 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
-         def forward(self, x, m_splits):
-             """Forward."""
-+            if self.config.fp4 and getattr(self, "use_grouped_tensor", False):
-+                m_splits = torch.as_tensor(m_splits, dtype=torch.int64, device=x.device)
-             if self.num_virtual_experts:
-                 # Virtual slot contents may change between microbatches; TE must not cache their
-                 # quantized weights based on the owned experts' first-microbatch marker.
 diff --git a/megatron/training/arguments.py b/megatron/training/arguments.py
 --- a/megatron/training/arguments.py
 +++ b/megatron/training/arguments.py

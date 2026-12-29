@@ -68,15 +68,9 @@ bash "$script"
 - 开启 MTP 时，默认 `LCE_BWD_VOCAB_SPLIT_SIZE=62208`，主头和 MTP 头的交叉熵反向按两块处理每卡 124,160 列的词表。较小的分块可降低工作区占用，分块大小必须是 256 的正整数倍。关闭 MTP 时默认使用内核分块。
 - `Q38_TE_FP8_CACHE_X=1` 额外保留 TP 收集后的完整 FP8 输入，默认关闭。
 
-## 训练后核验
+## 训练指标
 
-将 `run_dir` 指向这次启动的运行目录，`--steps` 指本次进程实际完成的更新数。检查覆盖各 rank 的优化器更新、权重预取和复用、调度表重放、FP8 写回范围、FC1 融合及投影反向。默认配置使用以下命令。
-
-```bash
-python "$scripts/check_qwen38_nvfp4.py" "$run_dir" --steps "$TRAIN_STEPS" --mtp --pp0-layers 26
-```
-
-关闭 MTP 时去掉 `--mtp`，按实际布局传入 `--pp0-layers`。混合投影启用 FP8 时加 `--mtp-mix-fp8`。MTP 运行还应检查 `train/mtp_head_tokens` 大于 0，`train/mtp_objective` 约等于 `0.1 × train/mtp_raw_ce`。
+逐卡记录保存在 `$run_dir/mok-fsdp-audit/`。开启 MTP 时，检查 `train/mtp_head_tokens` 大于 0，且 `train/mtp_objective` 约等于 `0.1 × train/mtp_raw_ce`。
 
 ## 接入点
 
