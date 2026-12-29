@@ -21,16 +21,11 @@ except ModuleNotFoundError as exc:
 
 def test_eval_rollout_dataset_receives_multimodal_config(monkeypatch) -> None:
     captured: dict[str, object] = {}
-
-    def _fake_dataset(**kwargs):
-        captured.update(kwargs)
-        return SimpleNamespace(samples=[])
-
     monkeypatch.setattr(sglang_rollout, "EVAL_PROMPT_DATASET", {})
     monkeypatch.setattr(sglang_rollout, "prepare_model_maybe_update_args", lambda *a, **k: None)
     monkeypatch.setattr(sglang_rollout, "load_tokenizer", lambda *a, **k: SimpleNamespace())
     monkeypatch.setattr(sglang_rollout, "load_processor", lambda *a, **k: SimpleNamespace())
-    monkeypatch.setattr(sglang_rollout, "Dataset", _fake_dataset)
+    monkeypatch.setattr(sglang_rollout, "Dataset", lambda **kw: captured.update(kw) or SimpleNamespace(samples=[]))
 
     args = SimpleNamespace(
         hf_checkpoint="/fake/ckpt",

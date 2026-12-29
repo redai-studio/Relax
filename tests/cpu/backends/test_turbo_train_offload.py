@@ -450,8 +450,7 @@ def _drain_failure_worker(rank: int, world_size: int, init_file: str) -> None:
     from relax.backends.fsdp_turbo import actor
 
     dist.init_process_group(backend="gloo", init_method=f"file://{init_file}", rank=rank, world_size=world_size)
-    orig_get_gloo = actor.get_gloo_group
-    orig_get_dev = actor.get_torch_device_module
+    orig_gloo, orig_dev = actor.get_gloo_group, actor.get_torch_device_module
     try:
         calls: list[str] = []
         trainer = actor.FSDPTurboTrainRayActor.__new__(actor.FSDPTurboTrainRayActor)
@@ -462,8 +461,7 @@ def _drain_failure_worker(rank: int, world_size: int, init_file: str) -> None:
             use_fault_tolerance=False,
             defer_reward_to_post_process=False,
         )
-        trainer._phase_offload = False
-        trainer.genrm_manager = None
+        trainer._phase_offload, trainer.genrm_manager = False, None
         trainer.rollout_manager = _FakeRolloutManager(calls)
         trainer.weight_updater = SimpleNamespace(update_weights=lambda: calls.append("weight_update"))
 
@@ -474,21 +472,17 @@ def _drain_failure_worker(rank: int, world_size: int, init_file: str) -> None:
 
         actor.get_gloo_group = lambda: dist.group.WORLD
         actor.get_torch_device_module = lambda: SimpleNamespace(
-            synchronize=_sync,
-            empty_cache=lambda: calls.append("empty_cache"),
+            synchronize=_sync, empty_cache=lambda: calls.append("empty_cache")
         )
         with pytest.raises(RuntimeError, match="async device error on rank 1"):
             trainer.update_weights()
-        assert "onload_weights" not in calls
-        assert "weight_update" not in calls
+        assert "onload_weights" not in calls and "weight_update" not in calls
     finally:
-        actor.get_gloo_group = orig_get_gloo
-        actor.get_torch_device_module = orig_get_dev
+        actor.get_gloo_group, actor.get_torch_device_module = orig_gloo, orig_dev
         dist.destroy_process_group()
 
 
 def test_update_weights_propagates_nonzero_rank_drain_failure_without_onload(tmp_path) -> None:
     import torch.multiprocessing as mp
 
-    init_file = str(tmp_path / "gloo_drain_fail")
-    mp.spawn(_drain_failure_worker, args=(2, init_file), nprocs=2, join=True)
+    mp.spawn(_drain_failure_worker, args=(2, str(tmp_path / "gloo_drain_fail")), nprocs=2, join=True)
