@@ -8,4 +8,5 @@
 
 set -eo pipefail
 export GLM54_PP3=1
-exec bash "$(dirname -- "${BASH_SOURCE[0]}")/run-glm5.4-bf16-128xgpu.sh" "$@"
+# Leave room for NCCL buffers allocated on the first gradient-norm reduction.
+exec bash "$(dirname -- "${BASH_SOURCE[0]}")/run-glm5.4-bf16-128xgpu.sh" --empty-unused-memory-level 1 "$@"
