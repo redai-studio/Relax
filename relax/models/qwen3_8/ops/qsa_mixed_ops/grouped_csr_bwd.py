@@ -21,6 +21,7 @@ from typing import NamedTuple
 
 import torch
 
+from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 
 
@@ -134,6 +135,7 @@ def build_token_kv_tile_csr_torch(
 def _load_triton_kernels():
     import triton
     import triton.language as tl
+    from triton.language.extra.cuda import libdevice
 
     @triton.jit
     def _seg_or_combine(f1, m1, f2, m2):
@@ -151,6 +153,7 @@ def _load_triton_kernels():
         T_KV,
         BK: tl.constexpr,
         IS_SCATTER: tl.constexpr,
+        PACKED: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
         row_i32 = row.to(tl.int32)
@@ -185,18 +188,26 @@ def _load_triton_kernels():
 
             bit_u32 = tl.full((BK,), 1, tl.uint32) << (idx_cur & 31).to(tl.uint32)
             bit = tl.where(valid, bit_u32.to(tl.int32, bitcast=True), 0)
-            merge_carry = is_first & valid & (tile_cur == carry_tile)
+            same_prev = tile_cur == tile_prev
+            same_next = tile_cur == tile_next
+            if PACKED:
+                # The bitmap recovers slot order only within ascending runs.
+                same_prev &= idx_prev < idx_cur
+                same_next &= idx_cur < idx_next
+            merge_carry = is_first & valid & same_prev & (tile_cur == carry_tile)
             bit_in = tl.where(merge_carry, bit | carry_mask, bit)
-            is_head = is_first | (tile_cur != tile_prev)
+            is_head = is_first | ~same_prev
 
             _, scan_mask = tl.associative_scan((is_head, bit_in), axis=0, combine_fn=_seg_or_combine)
 
-            is_tail = valid & (tile_cur != tile_next)
+            is_tail = valid & ~same_next
             safe_tile = tl.where(is_tail, tile_cur, 0).to(tl.int64)
             if IS_SCATTER:
                 ones_i64 = tl.full((BK,), 1, tl.int64)
                 pos = tl.atomic_add(WRITE_PTRS + safe_tile, ones_i64, mask=is_tail, sem="relaxed")
-                tl.store(ENTRY_QUERY + pos, row_i32, mask=is_tail)
+                # Reuse the query field for the flat slot of the last token in this run.
+                entry = (row_base + offs).to(tl.int32) if PACKED else row_i32
+                tl.store(ENTRY_QUERY + pos, entry, mask=is_tail)
                 tl.store(ENTRY_MASK + pos, scan_mask, mask=is_tail)
             else:
                 tl.atomic_add(TILE_COUNTS + safe_tile, 1, mask=is_tail, sem="relaxed")
@@ -216,6 +227,7 @@ def _load_triton_kernels():
         DO,
         DQ,
         DELTA,
+        PACK,
         HQ: tl.constexpr,
         HK: tl.constexpr,
         D: tl.constexpr,
@@ -238,7 +250,8 @@ def _load_triton_kernels():
         out = tl.load(O + qptr, h[:, None] < G, other=0)
         lse = tl.load(L + t * HQ + kh * G + h, h < G, other=-float("inf"))
         delta = tl.sum(do.to(tl.float32) * out, 1)
-        tl.store(DELTA + t * HQ + kh * G + h, delta, h < G)
+        if PACK is None:
+            tl.store(DELTA + t * HQ + kh * G + h, delta, h < G)
 
         dq = tl.zeros((BH, D), tl.float32)
         safe_lse = tl.where(lse == -float("inf"), 0.0, lse)
@@ -255,7 +268,14 @@ def _load_triton_kernels():
             dp = tl.dot(do, tl.trans(v))
             ds = p * (dp - delta[:, None]) * SCALE
             if BF16_PRODUCTS:
-                dq += tl.dot(ds.to(k.dtype), k)
+                ds_bf16 = ds.to(k.dtype)
+                dq += tl.dot(ds_bf16, k)
+                if PACK is not None:
+                    hi = ds_bf16.to(tl.uint16, bitcast=True).to(tl.uint32)
+                    lo = p.to(k.dtype).to(tl.uint16, bitcast=True).to(tl.uint32)
+                    pair = (hi << 16) | lo
+                    dest = (t * S + offset[None, :]) * HQ + kh * G + h[:, None]
+                    tl.store(PACK + dest, pair.to(tl.int32, bitcast=True), (offset[None, :] < S) & (h[:, None] < G))
             else:
                 dq += tl.dot(ds, k.to(tl.float32), input_precision="tf32x3")
         tl.store(DQ + qptr, dq, h[:, None] < G)
@@ -273,6 +293,8 @@ def _load_triton_kernels():
         ENTRY_MASK,
         DK,
         DV,
+        PACK,
+        S: tl.constexpr,
         T_KV,
         SPLIT_THRESHOLD,
         NUM_SPLITS,
@@ -316,8 +338,9 @@ def _load_triton_kernels():
         d = tl.arange(0, D)
 
         kv_ptr = (kv_idx[:, None] * HK + kh) * D + d[None, :]
-        k_tile = tl.load(K + kv_ptr, mask=kv_valid[:, None], other=0)
-        v_tile = tl.load(V + kv_ptr, mask=kv_valid[:, None], other=0)
+        if PACK is None:
+            k_tile = tl.load(K + kv_ptr, mask=kv_valid[:, None], other=0)
+            v_tile = tl.load(V + kv_ptr, mask=kv_valid[:, None], other=0)
 
         dk_acc = tl.zeros((32, D), dtype=tl.float32)
         dv_acc = tl.zeros((32, D), dtype=tl.float32)
@@ -337,7 +360,8 @@ def _load_triton_kernels():
         for step in range(n_steps):
             e_idx = q_start + step.to(tl.int64) * BQ + e_local
             row_valid = (e_idx < q_end) & h_valid
-            q_id = tl.load(ENTRY_QUERY + e_idx, mask=row_valid, other=0).to(tl.int64)
+            entry = tl.load(ENTRY_QUERY + e_idx, mask=row_valid, other=0).to(tl.int64)
+            q_id = entry // S if PACK is not None else entry
             mask_i32 = tl.load(ENTRY_MASK + e_idx, mask=row_valid, other=0)
             mask_u32 = mask_i32.to(tl.uint32, bitcast=True)
 
@@ -345,15 +369,23 @@ def _load_triton_kernels():
             q_ptr = (q_id[:, None] * HQ + q_head[:, None]) * D + d[None, :]
             q_blk = tl.load(Q + q_ptr, mask=row_valid[:, None], other=0)
             do_blk = tl.load(DO + q_ptr, mask=row_valid[:, None], other=0)
-            lse_blk = tl.load(L + q_id * HQ + q_head, mask=row_valid, other=-float("inf"))
-            delta_blk = tl.load(DELTA + q_id * HQ + q_head, mask=row_valid, other=0.0)
+            if PACK is not None:
+                # Count selected tokens after each bit to recover its slot from the run's last slot.
+                suffix = mask_u32[:, None] & (tl.full((), 0xFFFFFFFE, tl.uint32) << kv_bits[None, :])
+                slot = entry[:, None] - libdevice.popc(suffix.to(tl.int32))
+                pair = tl.load(PACK + slot * HQ + q_head[:, None], active, other=0).to(tl.uint32, bitcast=True)
+                ds = (pair >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+                p = pair.to(tl.uint16).to(tl.bfloat16, bitcast=True)
+            else:
+                lse_blk = tl.load(L + q_id * HQ + q_head, mask=row_valid, other=-float("inf"))
+                delta_blk = tl.load(DELTA + q_id * HQ + q_head, mask=row_valid, other=0.0)
 
-            scores = tl.dot(q_blk, tl.trans(k_tile)) * SCALE
-            safe_lse = tl.where(lse_blk == -float("inf"), 0.0, lse_blk)
-            p = tl.exp(scores - safe_lse[:, None])
-            p = tl.where(active & (lse_blk[:, None] != -float("inf")), p, 0.0)
-            dp = tl.dot(do_blk, tl.trans(v_tile))
-            ds = tl.where(active & (lse_blk[:, None] != -float("inf")), p * (dp - delta_blk[:, None]) * SCALE, 0.0)
+                scores = tl.dot(q_blk, tl.trans(k_tile)) * SCALE
+                safe_lse = tl.where(lse_blk == -float("inf"), 0.0, lse_blk)
+                p = tl.exp(scores - safe_lse[:, None])
+                p = tl.where(active & (lse_blk[:, None] != -float("inf")), p, 0.0)
+                dp = tl.dot(do_blk, tl.trans(v_tile))
+                ds = tl.where(active & (lse_blk[:, None] != -float("inf")), p * (dp - delta_blk[:, None]) * SCALE, 0.0)
             if BF16_PRODUCTS:
                 dk_acc += tl.dot(tl.trans(ds.to(q_blk.dtype)), q_blk)
                 dv_acc += tl.dot(tl.trans(p.to(do_blk.dtype)), do_blk)
@@ -383,6 +415,10 @@ def build_token_kv_tile_csr(indices: torch.Tensor, num_kv_tokens: int) -> TokenK
     if not indices.is_cuda or not _triton_available():
         return build_token_kv_tile_csr_torch(indices, num_kv_tokens)
 
+    return _build_csr_cuda(indices, num_kv_tokens, packed=False)
+
+
+def _build_csr_cuda(indices: torch.Tensor, num_kv_tokens: int, *, packed: bool) -> TokenKVTileCSR:
     t_q, s = indices.shape
     device = indices.device
     n_tiles = max(1, (num_kv_tokens + TILE_KV - 1) // TILE_KV)
@@ -410,6 +446,7 @@ def build_token_kv_tile_csr(indices: torch.Tensor, num_kv_tokens: int) -> TokenK
         num_kv_tokens,
         BK=_CSR_SCAN_BK,
         IS_SCATTER=False,
+        PACKED=packed,
         num_warps=4,
     )
 
@@ -432,6 +469,7 @@ def build_token_kv_tile_csr(indices: torch.Tensor, num_kv_tokens: int) -> TokenK
         num_kv_tokens,
         BK=_CSR_SCAN_BK,
         IS_SCATTER=True,
+        PACKED=packed,
         num_warps=4,
     )
     return TokenKVTileCSR(
@@ -617,7 +655,10 @@ def csr_grouped_backward(
     bh = max(16, triton.next_power_of_2(g))
 
     dq = torch.empty_like(q, dtype=torch.float32)
-    delta = torch.empty((t_q, hq), dtype=torch.float32, device=q.device)
+    # One int32 per (query, route slot, head). CSR stores the flat route slot in a signed int32.
+    reuse = bf16_products and Envs.RELAX_QWEN38_QSA_GROUPED_REUSE_PDS and indices.numel() <= 2**31
+    packed = torch.empty((t_q, s, hq), dtype=torch.int32, device=q.device) if reuse else None
+    delta = None if reuse else torch.empty((t_q, hq), dtype=torch.float32, device=q.device)
     grad_c = grad.contiguous()
 
     dq_kernel[(t_q, hk)](
@@ -630,6 +671,7 @@ def csr_grouped_backward(
         grad_c,
         dq,
         delta,
+        packed,
         HQ=hq,
         HK=hk,
         D=d,
@@ -643,7 +685,7 @@ def csr_grouped_backward(
         num_stages=dq_num_stages,
     )
 
-    csr = build_token_kv_tile_csr(indices, t_kv)
+    csr = _build_csr_cuda(indices, t_kv, packed=reuse)
     dk = torch.zeros_like(k, dtype=torch.float32)
     dv = torch.zeros_like(v, dtype=torch.float32)
 
@@ -664,6 +706,8 @@ def csr_grouped_backward(
         csr.entry_mask,
         dk,
         dv,
+        packed,
+        s,
         t_kv,
         effective_threshold,
         effective_splits,

@@ -136,7 +136,11 @@ def test_csr_grouped_backward_triton_cuda_matches_atomic(
     )
 
 
-def test_csr_grouped_backward_triton_cuda_nonpow2_unsorted_and_unaligned(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("reuse", ["0", "1"], ids=["recompute", "reuse_pds"])
+def test_csr_grouped_backward_triton_cuda_nonpow2_unsorted_and_unaligned(
+    monkeypatch: pytest.MonkeyPatch, reuse: str
+) -> None:
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_REUSE_PDS", reuse)
     _assert_matches_atomic(
         monkeypatch,
         t_q=40,
