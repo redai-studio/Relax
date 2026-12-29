@@ -29,8 +29,11 @@ def check_paths(argv: list[str]) -> None:
     args, _ = parser.parse_known_args(argv)
     if not (args.hf_checkpoint / "model.safetensors.index.json").is_file():
         sys.exit(f"Missing checkpoint index in {args.hf_checkpoint}")
-    if not args.prompt_data.is_file() or not args.prompt_data.stat().st_size:
-        sys.exit(f"Missing training data: {args.prompt_data}")
+    # Only preflight individual files. The SFT reader resolves directories, lists and row slices.
+    data = args.prompt_data
+    if data.suffix in (".jsonl", ".parquet", ".yaml", ".yml") and not data.is_dir():
+        if not data.is_file() or not data.stat().st_size:
+            sys.exit(f"Missing training data: {data}")
     if args.save and args.save.exists() and any(args.save.iterdir()):
         if not args.load or args.load.resolve() != args.save.resolve():
             sys.exit(f"Refusing to reuse non-empty checkpoint directory {args.save}. Choose a new EXP_NAME or resume.")

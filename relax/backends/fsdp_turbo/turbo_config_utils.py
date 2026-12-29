@@ -346,7 +346,7 @@ def validate_sft_kv_cp(kv_cp: int, context_parallel_size: int, *, evaluation: bo
 
 
 def resolve_sft_sample_limit(args) -> int | None:
-    """Opt in to a stricter per-row limit for the SFT producer."""
+    """Resolve the opt-in per-row limit for both sample filtering and data cursor validation."""
     from .performance_config import PerformanceConfig
 
     payload = read_turbo_payload(args.turbo_config)
@@ -359,7 +359,7 @@ def resolve_sft_sample_limit(args) -> int | None:
     limit = (payload.get("data") or {}).get("max_seq_length")
     if type(limit) is not int or limit <= 0:
         raise ValueError("sft_limit_to_max_seq_length requires a positive data.max_seq_length")
-    return limit if limit < args.max_tokens_per_gpu * kv_cp else None
+    return min(limit, args.max_tokens_per_gpu * kv_cp)
 
 
 def validate_fsdp_turbo_args(args) -> None:
