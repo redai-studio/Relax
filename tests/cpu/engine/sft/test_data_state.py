@@ -85,10 +85,18 @@ def test_reasoning_mask_preserves_legacy_resume_but_rejects_policy_changes(tmp_p
         restore_data_state(args, dataset(), 1, 13)
 
 
-def test_turbo_sft_resume_checks_the_effective_skip_limit(tmp_path):
+@pytest.mark.parametrize("direct_step", [False, True])
+def test_turbo_sft_resume_checks_the_effective_skip_limit(tmp_path, direct_step):
     from relax.backends.fsdp_turbo.turbo_config_utils import resolve_sft_sample_limit
 
     args, original = config(tmp_path), dataset()
+    args.train_backend = "fsdp_turbo"
+    if direct_step:
+        step = tmp_path / "0"
+        step.mkdir()
+        (step / ".metadata").touch()
+        (step / "latest_checkpointed_iteration.txt").write_text("0")
+        args.load = str(step)
     args.turbo_config = "{}"
     args.max_tokens_per_gpu = 8192
     args.context_parallel_size = 1

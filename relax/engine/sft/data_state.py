@@ -54,7 +54,7 @@ def _signature(config: Any, size: int) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def _state_path(root: str, step: int) -> Path:
+def _state_path(root: str | Path, step: int) -> Path:
     return Path(root) / "sft_data_state" / f"{step:07d}.json"
 
 
@@ -63,6 +63,19 @@ def restore_data_state(config: Any, dataset: Any, step: int, size: int) -> None:
     ignored."""
     root = getattr(config, "load", None)
     path = _state_path(root, step) if root and step else None
+    if path is not None and getattr(config, "train_backend", None) == "fsdp_turbo" and not path.exists():
+        from relax.backends.fsdp_turbo.checkpoint_metadata import _DCP_METADATA, _LATEST
+
+        # Turbo can load a published DCP step directly. Its next-batch cursor lives at the save root.
+        checkpoint = Path(root)
+        marker = checkpoint / _LATEST
+        if (
+            checkpoint.name == str(step - 1)
+            and (checkpoint / _DCP_METADATA).is_file()
+            and marker.is_file()
+            and marker.read_text().strip() == checkpoint.name
+        ):
+            path = _state_path(checkpoint.parent, step)
     if path is not None and path.exists():
         state = json.loads(path.read_text())
         if (
