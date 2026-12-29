@@ -1,0 +1,14 @@
+diff --git a/flash_qla/ops/gated_delta_rule/chunk/__init__.py b/flash_qla/ops/gated_delta_rule/chunk/__init__.py
+index a40435e..b658861 100644
+--- a/flash_qla/ops/gated_delta_rule/chunk/__init__.py
++++ b/flash_qla/ops/gated_delta_rule/chunk/__init__.py
+@@ -107,7 +107,8 @@ def chunk_gated_delta_rule_fwd(
+         cu_seqlens=cp_context.cu_seqlens,
+         chunk_size=CHUNK_SIZE,
+     )
+-    initial_state, cp_cache = cp_preprocess_fwd(
++    preprocess = getattr(cp_context, "preprocess_fwd", cp_preprocess_fwd)
++    initial_state, cp_cache = preprocess(
+         cp_context, k=k, v=v, a=A, g=g, beta=beta,
+         initial_state=initial_state,
+         state_v_first=state_v_first,

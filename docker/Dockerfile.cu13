@@ -474,10 +474,12 @@ RUN --mount=type=bind,from=fa3_builder,source=/opt/fa3-wheels,target=/tmp/fa3-wh
 # selection unchanged for jobs that do not opt in to Dual CP.
 ARG FLASHQLA_HOPPER_COMMIT=6d3fae92e48eabcc08cb375f2033ee25229c08db
 ENV FLA_FLASH_QLA=0
-RUN git init /tmp/FlashQLA && cd /tmp/FlashQLA && \
+RUN --mount=type=bind,source=docker/patch/flash-qla/0.1.4.patch,target=/tmp/flash-qla.patch \
+    git init /tmp/FlashQLA && cd /tmp/FlashQLA && \
     git fetch --depth=1 https://github.com/QwenLM/FlashQLA.git "$FLASHQLA_HOPPER_COMMIT" && \
     git checkout --detach FETCH_HEAD && \
     test "$(git rev-parse HEAD)" = "$FLASHQLA_HOPPER_COMMIT" && \
+    git apply --check /tmp/flash-qla.patch && git apply /tmp/flash-qla.patch && \
     pip install --no-cache-dir --no-deps --no-build-isolation . && cd / && rm -rf /tmp/FlashQLA && \
     python -m pip check && \
     python -c 'from importlib.metadata import version; assert version("flash-qla").split("+")[0] == "0.1.4"'
