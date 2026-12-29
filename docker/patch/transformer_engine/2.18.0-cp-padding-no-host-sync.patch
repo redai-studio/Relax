@@ -202,3 +202,68 @@
              )
              out, new_weight_workspace = linear_fn(
                  *autograd_ctx,
+--- a/transformer_engine/common/triton/permutation.py
++++ b/transformer_engine/common/triton/permutation.py
+@@ -87,6 +87,34 @@
+     for i in tl.static_range(1, n_dims + 1):
+         x, indices = _bitonic_merge(x, indices, i, 2 if i < n_dims else 1, n_dims)
+     return x, indices
++
++
++@triton.jit
++def _compact_row_map_kernel(
++    mask, offsets, rows, num_tokens, stride_t, stride_e,
++    EXPERTS: tl.constexpr, TILE: tl.constexpr, WIDTH: tl.constexpr, COUNT: tl.constexpr,
++):
++    block = tl.program_id(0)
++    token = block * TILE + tl.arange(0, TILE)
++    expert = tl.arange(0, WIDTH)
++    selected = tl.load(
++        mask + token[:, None] * stride_t + expert[None, :] * stride_e,
++        mask=(token[:, None] < num_tokens) & (expert[None, :] < EXPERTS),
++        other=0,
++    ).to(tl.int32)
++    offset = offsets + expert * tl.num_programs(0) + block
++    if COUNT:
++        tl.store(offset, tl.sum(selected, axis=0), mask=expert < EXPERTS)
++    else:
++        end = tl.load(offset, mask=expert < EXPERTS, other=0)
++        destination = end[None, :] - tl.cumsum(selected, axis=0, reverse=True)
++        # Expert ranges are disjoint, so descending expert order is also
++        # descending destination order. A reverse scan replaces the row sort.
++        column = tl.cumsum(selected, axis=1, reverse=True) - 1
++        base = rows + token * (2 * EXPERTS + 1)
++        tl.store(base[:, None] + column, destination, mask=selected != 0)
++        tl.store(base[:, None] + EXPERTS + column, expert[None, :], mask=selected != 0)
++        tl.store(base + 2 * EXPERTS, tl.sum(selected, axis=1), mask=token < num_tokens)
+
+
+ @triton.jit
+--- a/transformer_engine/pytorch/triton/permutation.py
++++ b/transformer_engine/pytorch/triton/permutation.py
+@@ -10,6 +10,7 @@
+ import triton
+
+ from transformer_engine.common.triton.permutation import (
++    _compact_row_map_kernel,
+     _row_id_map_pass_1_kernel,
+     _row_id_map_pass_2_kernel,
+     _row_id_map_pass_3_kernel,
+@@ -50,6 +51,17 @@
+         to the first n_routed row indices above.
+     """
+     row_id_map = torch.empty((num_tokens, num_experts * 2 + 1), dtype=torch.int32, device="cuda")
++    # Qwen4 EP8 with two UltraEP replicas per rank uses 32 + 2 experts.
++    if num_tokens and num_experts == 34 and routing_map.dtype == torch.bool:
++        tile = 32
++        grid = (triton.cdiv(num_tokens, tile),)
++        counts = torch.empty(num_experts * grid[0], dtype=torch.int32, device=routing_map.device)
++        args = (row_id_map, num_tokens, *routing_map.stride(), num_experts, tile, 64)
++        _compact_row_map_kernel[grid](routing_map, counts, *args, COUNT=True, num_warps=2)
++        ends = counts.cumsum(0, dtype=torch.int32)
++        _compact_row_map_kernel[grid](routing_map, ends, *args, COUNT=False, num_warps=2)
++        return row_id_map
++
+     block_size = 1024
+     grid = (num_experts, triton.cdiv(num_tokens, block_size))
+     workspace_tensor = torch.empty(grid, dtype=torch.int32, device="cuda")
