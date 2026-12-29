@@ -117,9 +117,8 @@ def test_turbo_sft_checks_config_and_data_group():
     assert "expected --train-backend" in check(argv, 8).stderr
 
 
-@pytest.mark.parametrize(("mode", "wrapped"), [("external", False), ("ray-job", False), ("ray-job", True)])
-def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_path, mode, wrapped):
-    # The submit host and workers may use different interfaces. Dry runs exit before the recipe builds the Ray request.
+@pytest.fixture
+def turbo_v41_recipe(tmp_path):
     recipe = Path("scripts/training/sft/run-deepseek-v4.1-flash-sft-fsdp-turbo-256xnpu.sh")
     script = tmp_path / recipe
     script.parent.mkdir(parents=True)
@@ -134,6 +133,52 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
     ray = tmp_path / "ray"
     ray.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
     ray.chmod(0o755)
+    (tmp_path / "relax").symlink_to(ROOT / "relax", target_is_directory=True)
+    return script, {
+        "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+        "RAY_JOBS_ADDRESS": "unused",
+        "TURBO_CONFIG": str(ROOT / "configs/turbo_config/deepseek_v41_flash.yaml"),
+        "MODEL_DIR": str(tmp_path),
+        "DATA_PATH": str(shards),
+        "GLOO_SOCKET_IFNAME": "submit0",
+    }
+
+
+def test_turbo_v41_resume_protects_published_steps(tmp_path, turbo_v41_recipe):
+    script, env = turbo_v41_recipe
+    save = tmp_path / "checkpoints" / "experiment"
+    for number in ("24", "49"):
+        step = save / number
+        step.mkdir(parents=True)
+        (step / ".metadata").touch()
+        (step / "config.json").write_text("{}")
+        (step / "latest_checkpointed_iteration.txt").write_text(number)
+    # A stale root pointer must not make an older step safe to overwrite.
+    (save / "latest_checkpointed_iteration.txt").write_text("24")
+    alias = tmp_path / "latest"
+    alias.symlink_to(save / "49", target_is_directory=True)
+
+    def submit(load: Path, dest: Path) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["bash", script, f"--load={load}", "--save", dest],
+            env={**env, "RELAX_ENTRYPOINT_MODE": "external"},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
+    for source in (save, save / "49", alias):
+        result = submit(source, save)
+        assert result.returncode == 0 and "--runtime-env-json" in result.stdout, result.stderr
+    for source, dest in ((save / "24", save), (save / "49", save / "49"), (save / "49", alias)):
+        result = submit(source, dest)
+        assert result.returncode != 0 and "--runtime-env-json" not in result.stdout, (source, dest)
+
+
+@pytest.mark.parametrize(("mode", "wrapped"), [("external", False), ("ray-job", False), ("ray-job", True)])
+def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_path, turbo_v41_recipe, mode, wrapped):
+    # The submit host and workers may use different interfaces. Dry runs exit before the recipe builds the Ray request.
+    script, base_env = turbo_v41_recipe
     worker = {"GLOO_SOCKET_IFNAME": "worker0", "HCCL_CONNECT_TIMEOUT": "1800", "HCCL_BUFFSIZE": "192"}
     if mode == "external":
         worker["ASCEND_OPP_PATH"] = str(tmp_path / "worker_opp")
@@ -148,25 +193,9 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
     if mode == "external":
         runtime_vars["PYTHONPATH"] = "/opt/extra"
     allocator = "expandable_segments:False"
-    (tmp_path / "relax").symlink_to(ROOT / "relax", target_is_directory=True)
-    save = tmp_path / "checkpoints" / "experiment"
-    for number in ("24", "49"):
-        step = save / number
-        step.mkdir(parents=True)
-        (step / ".metadata").touch()
-        (step / "config.json").write_text("{}")
-        (step / "latest_checkpointed_iteration.txt").write_text(number)
-    # A stale root pointer must not make an older step safe to overwrite.
-    (save / "latest_checkpointed_iteration.txt").write_text("24")
-    alias = tmp_path / "latest"
-    alias.symlink_to(save / "49", target_is_directory=True)
     env = {
-        "EXP_NAME": "experiment",
-        "SAVE_DIR": str(save.parent),
-        "LOAD_PATH": str(alias if wrapped else save / "49"),
-        "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+        **base_env,
         "RELAX_ENTRYPOINT_MODE": mode,
-        "RAY_JOBS_ADDRESS": "unused",
         "FSDP_TURBO_ROOT": "/submit/checkout",
         "PYTHONPATH": "/submit/checkout",
         "LD_LIBRARY_PATH": "/submit/lib",
@@ -175,21 +204,12 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
         "ATB_HOME_PATH": "/submit/atb",
         "HCCL_SOCKET_IFNAME": "",
         "TP_SOCKET_IFNAME": "",
-        "TURBO_CONFIG": str(ROOT / "configs/turbo_config/deepseek_v41_flash.yaml"),
-        "MODEL_DIR": str(tmp_path),
-        "DATA_PATH": str(shards),
-        "GLOO_SOCKET_IFNAME": "submit0",
         "HCCL_BUFFSIZE": "192" if wrapped else "96",
         **({"ASCEND_CUSTOM_OPP_PATH": str(tmp_path / "submit_vendor")} if wrapped else {}),
         "RUNTIME_ENV_JSON": json.dumps({"env_vars": runtime_vars}),
         "PYTORCH_NPU_ALLOC_CONF": allocator,
-        **({"RELAX_REAL_RAY": str(ray)} if wrapped else {}),
+        **({"RELAX_REAL_RAY": str(tmp_path / "ray")} if wrapped else {}),
     }
-    if wrapped:
-        old = subprocess.run(
-            ["bash", script, f"--load={save / '24'}"], env=env, capture_output=True, text=True, timeout=15
-        )
-        assert old.returncode != 0 and "--runtime-env-json" not in old.stdout
     result = subprocess.run(["bash", script], env=env, capture_output=True, text=True, timeout=15, check=True)
     runtime = next(arg.split("=", 1)[1] for arg in result.stdout.splitlines() if arg.startswith("--runtime-env-json="))
     expected = {k: v for k, v in runtime_vars.items() if k != "PYTHONPATH"}
