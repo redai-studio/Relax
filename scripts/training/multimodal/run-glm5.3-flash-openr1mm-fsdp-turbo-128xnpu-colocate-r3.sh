@@ -149,6 +149,7 @@ if [[ "${EVAL_INTERVAL}" -gt 0 ]]; then
     args+=(
         --eval-prompt-data openr1_holdout "${SPLIT_DIR}/eval.parquet"
         --eval-interval "$EVAL_INTERVAL"
+        --eval-max-prompt-len "$MAX_PROMPT_LEN"
         --n-samples-per-eval-prompt 1
         --eval-temperature 0
     )

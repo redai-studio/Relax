@@ -252,8 +252,11 @@ def _patch_actor_rpc_and_dist(monkeypatch, actor, calls, rank=0):
         ),
     )
     monkeypatch.setattr(actor.dist, "get_rank", lambda: rank)
-    monkeypatch.setattr(actor.dist, "get_world_size", lambda: 1)
-    monkeypatch.setattr(actor.dist, "all_gather_object", lambda counts, count, group: counts.__setitem__(0, count))
+    monkeypatch.setattr(actor.dist, "get_world_size", lambda group=None: 1)
+    monkeypatch.setattr(actor.dist, "all_reduce", lambda tensor, op=None, group=None: calls.append("all_reduce"))
+    monkeypatch.setattr(
+        actor.dist, "all_gather_object", lambda counts, count, group=None: counts.__setitem__(0, count)
+    )
     monkeypatch.setattr(actor.dist, "broadcast_object_list", record_broadcast)
     monkeypatch.setattr(actor.dist, "barrier", lambda group=None: calls.append("barrier"))
 
@@ -391,18 +394,18 @@ def test_update_weights_onloads_genrm_with_rollout_kv(monkeypatch):
     _patch_actor_rpc_and_dist(monkeypatch, actor, calls)
 
     trainer.update_weights()
-    # Fixed prefix: colocate cache-flush (synchronize + empty_cache + barrier
-    # on every rank) before rank 0 wakes the engines, broadcasts the recovery
-    # outcome, syncs on the barrier, discovers the engines, then runs the
-    # weight update — the tail is rank 0's onload batch. The KV onload
-    # registers the background drain (fire-and-forget since #1055) and GenRM
-    # must be fully back before the response returns, so their submission order
-    # is unconstrained — but the broadcast that releases the ranks must come
-    # after both RPCs completed.
+    # Fixed prefix: colocate cache-flush (synchronize + empty_cache +
+    # distributed error-checked all_reduce on every rank) before rank 0 wakes
+    # the engines, broadcasts the recovery outcome, syncs on the barrier,
+    # discovers the engines, then runs the weight update — the tail is rank 0's
+    # onload batch. The KV onload registers the background drain
+    # (fire-and-forget since #1055) and GenRM must be fully back before the
+    # response returns, so their submission order is unconstrained — but the
+    # broadcast that releases the ranks must come after both RPCs completed.
     assert calls[:10] == [
         "synchronize",
         "empty_cache",
-        "barrier",
+        "all_reduce",
         "onload_weights",
         "get:onload_weights",
         "broadcast",
@@ -439,3 +442,53 @@ def test_update_weights_deferred_reward_keeps_genrm_offloaded(monkeypatch):
     # broadcast still releases the ranks after it completed.
     assert calls[-3:] == ["start_kv_onload", "get:start_kv_onload", "broadcast"]
     assert "genrm_onload" not in calls
+
+
+def _drain_failure_worker(rank: int, world_size: int, init_file: str) -> None:
+    import torch.distributed as dist
+
+    from relax.backends.fsdp_turbo import actor
+
+    dist.init_process_group(backend="gloo", init_method=f"file://{init_file}", rank=rank, world_size=world_size)
+    orig_get_gloo = actor.get_gloo_group
+    orig_get_dev = actor.get_torch_device_module
+    try:
+        calls: list[str] = []
+        trainer = actor.FSDPTurboTrainRayActor.__new__(actor.FSDPTurboTrainRayActor)
+        trainer.args = SimpleNamespace(
+            debug_train_only=False,
+            debug_rollout_only=False,
+            offload_rollout=True,
+            use_fault_tolerance=False,
+            defer_reward_to_post_process=False,
+        )
+        trainer._phase_offload = False
+        trainer.genrm_manager = None
+        trainer.rollout_manager = _FakeRolloutManager(calls)
+        trainer.weight_updater = SimpleNamespace(update_weights=lambda: calls.append("weight_update"))
+
+        def _sync():
+            calls.append("synchronize")
+            if rank == 1:
+                raise RuntimeError("async device error on rank 1")
+
+        actor.get_gloo_group = lambda: dist.group.WORLD
+        actor.get_torch_device_module = lambda: SimpleNamespace(
+            synchronize=_sync,
+            empty_cache=lambda: calls.append("empty_cache"),
+        )
+        with pytest.raises(RuntimeError, match="async device error on rank 1"):
+            trainer.update_weights()
+        assert "onload_weights" not in calls
+        assert "weight_update" not in calls
+    finally:
+        actor.get_gloo_group = orig_get_gloo
+        actor.get_torch_device_module = orig_get_dev
+        dist.destroy_process_group()
+
+
+def test_update_weights_propagates_nonzero_rank_drain_failure_without_onload(tmp_path) -> None:
+    import torch.multiprocessing as mp
+
+    init_file = str(tmp_path / "gloo_drain_fail")
+    mp.spawn(_drain_failure_worker, args=(2, init_file), nprocs=2, join=True)

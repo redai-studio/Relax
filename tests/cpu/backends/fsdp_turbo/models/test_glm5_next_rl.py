@@ -775,3 +775,96 @@ def test_glm5_next_unified_shard_p2p_export_descriptor_and_fp32_preservation(tmp
     # Routed 3D fused experts unpack cleanly into per-expert candidate specs.
     assert bres.candidate_specs["model.language_model.layers.1.mlp.experts.0.gate_proj.weight"]["shape"] == [3, 4]
     assert bres.candidate_specs["model.language_model.layers.1.mlp.experts.1.down_proj.weight"]["shape"] == [4, 3]
+
+
+def test_submit_chunk_failure_releases_only_unsent_serialized_packets(monkeypatch) -> None:
+    import base64
+    import pickle
+
+    wu = _load_weight_update_module()
+    deserialized: list[str] = []
+
+    class _RealFileSystemSerializer:
+        @staticmethod
+        def serialize(obj, output_str: bool = False):
+            raw = pickle.dumps(obj)
+            return base64.b64encode(raw).decode("ascii") if output_str else raw
+
+        @staticmethod
+        def deserialize(data):
+            deserialized.append(data)
+            return pickle.loads(base64.b64decode(data))
+
+    monkeypatch.setattr(wu, "MultiprocessingSerializer", _RealFileSystemSerializer)
+
+    # 3 packets (2 TP slots each) backed by real CPU file_system shared-memory payloads.
+    packets = [
+        [wu._serialize_payload({"flattened_tensor": torch.full((4,), float(i)), "metadata": []}) for _ in range(2)]
+        for i in range(3)
+    ]
+
+    waited_refs: list[object] = []
+    submitted_packets: list[list[str]] = []
+
+    class _FailingEngine:
+        class _Remote:
+            @staticmethod
+            def remote(*, serialized_named_tensors, load_format):
+                if len(submitted_packets) == 1:
+                    raise RuntimeError("local Ray submit failed before dispatch")
+                submitted_packets.append(serialized_named_tensors)
+                return f"ref-{len(submitted_packets) - 1}"
+
+        update_weights_from_tensor = _Remote()
+
+    upd = wu.FSDPTurboUpdateWeight.__new__(wu.FSDPTurboUpdateWeight)
+    upd._ipc_engine = _FailingEngine()
+    upd._wait_chunk_refs = lambda refs: waited_refs.extend(refs) or None
+
+    with pytest.raises(RuntimeError, match="local Ray submit failed"):
+        upd._submit_chunk_to_engine(packets)
+
+    # Packet 0 was already submitted: wait for its ref and do NOT deserialize it locally.
+    assert waited_refs == ["ref-0"]
+    assert len(submitted_packets) == 1
+    assert all(slot not in deserialized for slot in packets[0])
+    # Packets 1 and 2 were never submitted: every slot's reserved shm ref is released once.
+    assert deserialized == [*packets[1], *packets[2]]
+
+    # Mid-prepare failure (e.g. ENOSPC on a later TP slot) must also release earlier slots.
+    deserialized.clear()
+    ser_calls = [0]
+    orig_serialize = _RealFileSystemSerializer.serialize
+
+    def _flaky_serialize(obj, output_str: bool = False):
+        ser_calls[0] += 1
+        if ser_calls[0] == 3:
+            raise OSError("No space left on device")
+        return orig_serialize(obj, output_str=output_str)
+
+    monkeypatch.setattr(wu.MultiprocessingSerializer, "serialize", staticmethod(_flaky_serialize))
+    monkeypatch.setattr(
+        wu,
+        "FlattenedTensorBucket",
+        lambda named_tensors: SimpleNamespace(
+            get_flattened_tensor=lambda: named_tensors[0][1],
+            get_metadata=lambda: [],
+        ),
+    )
+    monkeypatch.setattr(wu.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(wu.dist, "get_world_size", lambda group=None: 4)
+    monkeypatch.setattr(
+        wu,
+        "raise_if_any_rank_failed",
+        lambda err, _group, msg: (_ for _ in ()).throw(RuntimeError(f"{msg}: {err}")) if err else None,
+    )
+    upd._ipc_gather_group = object()
+    upd._ipc_gather_src = 0
+    with pytest.raises(RuntimeError, match="No space left on device"):
+        upd._prepare_chunk_for_engine(
+            [("layers.0.mlp.experts.0.down_proj.weight", torch.ones(4))],
+            torch.device("cpu"),
+            replicated=True,
+            replicated_src_slot=0,
+        )
+    assert len(deserialized) == 2

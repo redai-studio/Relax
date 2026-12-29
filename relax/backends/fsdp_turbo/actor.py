@@ -42,6 +42,7 @@ from relax.backends.fsdp_turbo.sft_options import get_sft_model_options
 from relax.backends.fsdp_turbo.train_offload import HostBackups, model_storages, optimizer_storages
 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size, load_turbo_config, validate_turbo_config
 from relax.backends.fsdp_turbo.weight_update import FSDPTurboUpdateWeight
+from relax.backends.megatron.weight_update.utils import run_with_distributed_error_check
 from relax.distributed.ray.train_actor import TrainRayActor
 from relax.engine.sft.runtime import (
     evaluation_step_for_rollout,
@@ -1554,16 +1555,17 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         if self.args.offload_rollout:
             # Colocate: drain in-flight training kernels and return idle
             # training segments to the device on EVERY rank before rank 0
-            # triggers rollout weight onload. Without the barrier, rank 0 can
-            # resume SGLang on a peer node whose Actor still holds ~20 GiB
-            # cached in the allocator, causing TMS aclrtMallocPhysical OOM
-            # during /resume_memory_occupation.
-            dev_mod = get_torch_device_module()
-            sync_fn = getattr(dev_mod, "synchronize", None)
-            if callable(sync_fn):
-                sync_fn()
-            dev_mod.empty_cache()
-            dist.barrier(group=get_gloo_group())
+            # triggers rollout weight onload. Using run_with_distributed_error_check
+            # provides the full-group synchronization barrier while propagating
+            # any single-rank device error to all peers instead of hanging.
+            def _drain_local_cache() -> None:
+                dev_mod = get_torch_device_module()
+                sync_fn = getattr(dev_mod, "synchronize", None)
+                if callable(sync_fn):
+                    sync_fn()
+                dev_mod.empty_cache()
+
+            run_with_distributed_error_check(_drain_local_cache, get_gloo_group())
         if self.args.offload_rollout or self.args.use_fault_tolerance:
             recovery_error = [None]
             if dist.get_rank() == 0:

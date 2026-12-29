@@ -328,7 +328,10 @@ class Glm5NextTextTopkRouter(torch.nn.Module):
         self.norm_topk_prob = True
         self.routed_scaling_factor = 2.5
         self.weight = torch.nn.Parameter(
-            torch.arange(num_experts * hidden_dim, dtype=torch.float32).reshape(num_experts, hidden_dim) * 0.1
+            (
+                torch.arange(num_experts * hidden_dim, dtype=torch.float32).reshape(num_experts, hidden_dim) * 0.1
+                - 0.8
+            ).to(torch.bfloat16)
         )
         self.orig_calls = 0
 
@@ -381,18 +384,42 @@ def test_glm5_next_router_replay_install_grad_and_fallback() -> None:
     )
     assert started
 
-    hidden = torch.randn(1, 4, 4, requires_grad=True)
+    fixed_hidden = torch.tensor(
+        [
+            [
+                [0.5, -1.25, 0.75, 0.25],
+                [-0.5, 0.875, -0.375, 1.5],
+                [1.125, 0.25, -1.0, -0.625],
+                [0.25, 0.5, 0.75, -0.25],
+            ]
+        ],
+        dtype=torch.bfloat16,
+    )
+    hidden = fixed_hidden.clone().requires_grad_(True)
     gate3 = model.language_model.layers[3].mlp.gate
     logits, weights, indices = gate3(hidden)
     assert gate3.orig_calls == 0
-    assert torch.equal(indices[:3], torch.as_tensor(recorded[:, 3, :], dtype=torch.long))
-    # Verify exact FP32 sigmoid + norm + scaling_factor math and gradient flow
-    # (use non-uniform weights because norm_topk_prob makes weights.sum() constant).
-    ref_scores = logits.sigmoid().gather(1, indices)
+    expected_ids = torch.as_tensor(recorded[:, 3, :], dtype=torch.long)
+    assert torch.equal(indices[:3], expected_ids)
+
+    # Independent FP32 reference computed from cloned BF16 inputs and weights
+    # (catches projection bugs, missing FP32 casts, and gradient mismatches).
+    loss_scale = torch.tensor([1.0, -2.0], dtype=torch.float32)
+    (weights[:3] * loss_scale).sum().backward()
+
+    ref_hidden = fixed_hidden.clone().requires_grad_(True)
+    ref_weight = gate3.weight.detach().clone().requires_grad_(True)
+    ref_logits = torch.nn.functional.linear(ref_hidden.view(-1, 4)[:3].float(), ref_weight.float())
+    ref_scores = ref_logits.sigmoid().gather(1, expected_ids)
     ref_weights = (ref_scores / (ref_scores.sum(dim=-1, keepdim=True) + 1e-20)) * 2.5
-    assert torch.allclose(weights, ref_weights, atol=1e-6)
-    (weights * torch.tensor([1.0, -2.0])).sum().backward()
-    assert gate3.weight.grad is not None and gate3.weight.grad.abs().sum().item() > 1e-4
+    (ref_weights * loss_scale).sum().backward()
+
+    assert logits.dtype == torch.float32 and weights.dtype == torch.float32
+    assert torch.allclose(logits[:3], ref_logits, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(weights[:3], ref_weights, atol=1e-6, rtol=1e-6)
+    assert gate3.weight.grad is not None and hidden.grad is not None
+    assert torch.allclose(gate3.weight.grad.float(), ref_weight.grad.float(), atol=1e-5, rtol=1e-5)
+    assert torch.allclose(hidden.grad.float(), ref_hidden.grad.float(), atol=1e-5, rtol=1e-5)
 
     # Once cleared, router transparently falls back to its original forward.
     controller.clear()

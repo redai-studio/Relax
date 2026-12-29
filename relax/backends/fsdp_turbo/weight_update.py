@@ -416,6 +416,17 @@ def _serialize_payload(tensor_data: dict) -> str:
         torch.multiprocessing.set_sharing_strategy(prev_strategy)
 
 
+def _release_serialized_packets(packets: Sequence[Sequence[str]]) -> None:
+    """Release ``torch_shm_manager`` refcounts held by serialized payloads that
+    were never handed off to an engine receiver."""
+    for packet in packets:
+        for serialized in packet:
+            try:
+                MultiprocessingSerializer.deserialize(serialized)
+            except Exception:
+                pass
+
+
 # SGLang engine parameter dtypes accepted by --sglang-dtype.
 _SGLANG_DTYPES = {
     "bf16": torch.bfloat16,
@@ -2045,12 +2056,15 @@ class FSDPTurboUpdateWeight:
                 # even though the serialized bytes are identical.
                 group_size = dist.get_world_size(self._ipc_gather_group)
                 for tensor_data in payload_datas:
+                    slot_packets: list[str] = []
+                    packets.append(slot_packets)
                     with _wsync_stage(timings, f"{stage}_serialize_s"):
-                        packets.append([_serialize_payload(tensor_data) for _ in range(group_size)])
+                        for _ in range(group_size):
+                            slot_packets.append(_serialize_payload(tensor_data))
                     if timings is not None:
                         timings[f"{stage}_serialized_mb"] = (
                             timings.get(f"{stage}_serialized_mb", 0.0)
-                            + sum(len(payload) for payload in packets[-1]) / 1e6
+                            + sum(len(payload) for payload in slot_packets) / 1e6
                         )
         except Exception as exc:
             preparation_error = f"{type(exc).__name__}: {exc}"
@@ -2060,7 +2074,13 @@ class FSDPTurboUpdateWeight:
         # here — at the end-of-round error check the peers would already have
         # submitted their chunks, and the earlier slots' shm refcounts leak
         # with nothing left to consume them.
-        raise_if_any_rank_failed(preparation_error, self._ipc_gather_group, "Weight payload preparation failed")
+        try:
+            raise_if_any_rank_failed(preparation_error, self._ipc_gather_group, "Weight payload preparation failed")
+        except Exception:
+            _release_serialized_packets(packets)
+            if serialized_tensors:
+                _release_serialized_packets([serialized_tensors])
+            raise
 
         if replicated:
             # Every gather slot would carry an identical empty list (only the
@@ -2105,6 +2125,7 @@ class FSDPTurboUpdateWeight:
 
     def _submit_chunk_to_engine(self, packets: list[list[str]]) -> list[ObjectRef]:
         refs: list[ObjectRef] = []
+        submitted = 0
         try:
             for packet in packets:
                 # No inline weight_version: the engine publishes the first
@@ -2118,7 +2139,12 @@ class FSDPTurboUpdateWeight:
                         load_format="flattened_bucket",
                     )
                 )
+                submitted += 1
         except Exception:
+            # Only packets that never reached remote() still own unsent
+            # file_system shm refcounts; already-submitted packets are owned by
+            # the engine receivers and awaited below.
+            _release_serialized_packets(packets[submitted:])
             self._wait_chunk_refs(refs)
             raise
         return refs
