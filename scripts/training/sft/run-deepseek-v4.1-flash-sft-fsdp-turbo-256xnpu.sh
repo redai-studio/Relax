@@ -134,19 +134,19 @@ if [[ ! -d "$data" && "$data" =~ \.(jsonl|parquet|ya?ml)$ && ! -s "$data" ]]; th
     echo "Missing training data: $data" >&2
     exit 1
 fi
-# SFT writes a cursor before the first model save. Only resume in place.
-resume_root=$load
-if [[ -n "$load" && -f "$load/.metadata" && -f "$load/latest_checkpointed_iteration.txt" ]]; then
-    step=$(cd -P -- "$load" && pwd -P)
-    if [[ ${step##*/} =~ ^[0-9]+$ && $(<"$step/latest_checkpointed_iteration.txt") == "${step##*/}" ]]; then
-        resume_root=${step%/*}
-    fi
-fi
-if [[ -e "$save" && ! "$save" -ef "$resume_root" ]]; then
+# Rewinding into a populated run can overwrite its data cursors before the next model save fails.
+if [[ -e "$save" && ! "$save" -ef "$load" ]]; then
     first=$(find -H "$save" -mindepth 1 -print -quit)
     if [[ ! -d "$save" || -n "$first" ]]; then
-        echo "Refusing to reuse non-empty checkpoint directory $save. Choose a new EXP_NAME or resume." >&2
-        exit 1
+        latest=$(PYTHONPATH="$RELAX" python3 -c '
+import sys
+from relax.backends.fsdp_turbo.checkpoint_metadata import find_latest_complete_checkpoint
+print(find_latest_complete_checkpoint(sys.argv[1]) or "")
+' "$save")
+        if [[ -z "$latest" || ! -f "$load/.metadata" || ! "$load" -ef "$latest" ]]; then
+            echo "Refusing to reuse $save. Resume its latest complete step or choose a new EXP_NAME." >&2
+            exit 1
+        fi
     fi
 fi
 
