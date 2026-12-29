@@ -19,7 +19,7 @@ from relax.backends.fsdp_turbo.model_utils import build_turbo_model, sft_microba
 from relax.backends.fsdp_turbo.performance_config import PerformanceConfig
 from relax.backends.fsdp_turbo.sft_options import SFTModelOptions, get_sft_model_options, set_sft_model_options
 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size, validate_turbo_config
-from relax.models.deepseekv41.assets import FROZEN_BASE_RECORD, NATIVE_VISION_FILES
+from relax.models.deepseekv41.assets import FROZEN_BASE_RECORD, NATIVE_VISION_FILES, check_frozen_base
 
 
 def test_turbo_kv_partners_share_one_sampler_slot() -> None:
@@ -81,8 +81,8 @@ def _write_engram_base(root: Path, tables: torch.nn.ModuleList, offset: int) -> 
         for i, table in enumerate(tables)
     }
     save_file(weights, root / "tables.safetensors")
-    # The base fingerprint uses shard stats. Avoid relying on filesystem timestamp resolution.
-    os.utime(root / "tables.safetensors", (100, 100 + offset))
+    # Distinct weights can have the same file size and modification time.
+    os.utime(root / "tables.safetensors", (100, 100))
     index = {"weight_map": dict.fromkeys(weights, "tables.safetensors")}
     (root / "model.safetensors.index.json").write_text(json.dumps(index))
 
@@ -144,7 +144,12 @@ def test_deepseek_v41_dcp_keeps_hf_engram_shards_and_restores_adamw(
     torch.testing.assert_close(new.state[model.proj.weight], old.state[model.proj.weight])
     assert [id(p) for p in new.param_groups[0]["params"]] == param_ids
     assert new.param_groups[0]["lr"] == 0.01
-    (Path(save) / "4" / FROZEN_BASE_RECORD).unlink()
+    # Earlier mounted-base checkpoints recorded shard stats only.
+    step = Path(save) / "4"
+    (step / FROZEN_BASE_RECORD).unlink()
+    check_frozen_base(step, base, record=True)
+    assert checkpoint.load_checkpoint(args, model, new, None, None) == 5
+    (step / FROZEN_BASE_RECORD).unlink()
     args.no_load_optim = True
     with pytest.raises(ValueError, match="Missing training base identity"):
         checkpoint.load_checkpoint(args, model, new, None, None)
@@ -201,10 +206,19 @@ def _resume_cached_engram(rank: int, root: Path) -> None:
         assert checkpoint.load_checkpoint(args, model, None, None, None) == 5
         torch.testing.assert_close(model.weight, expected)
 
+        # Mounted copies also have independent mtimes, including when migrating from an S3 checkpoint.
+        del args.model_source
+        args.load = None
+        checkpoint.validate_engram_checkpoint(args, model)
+        args.load = save
+        model.weight.detach().zero_()
+        assert checkpoint.load_checkpoint(args, model, None, None, None) == 5
+        torch.testing.assert_close(model.weight, expected)
+
         # Only rank 1 sees different bytes. All ranks must fail before DCP can restore the projection.
         if rank:
             _write_engram_base(base, model.tables, offset=1)
-            os.utime(shard, (200, 200 + rank))
+        os.utime(shard, (200, 200))
         model.weight.detach().zero_()
         with pytest.raises(ValueError, match="base differs"):
             checkpoint.validate_engram_checkpoint(args, model)
