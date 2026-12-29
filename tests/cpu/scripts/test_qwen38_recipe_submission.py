@@ -36,6 +36,7 @@ def run_recipe(tmp_path, *, script="run-qwen38-long-context.sh", extra=(), **ove
         "MAX_TOKENS_PER_GPU",
         "QWEN38_PLE_INPUT_HALO_TRANSPORT",
         "RUNTIME_ENV_JSON",
+        "RELAX_PROCESSOR_POOL_SIZE",
         "RAY_NO_WAIT",
         "RAY_API_SERVER_ADDRESS",
         "RAY_JOBS_ADDRESS",
@@ -114,6 +115,17 @@ def test_32k_submission_respects_clearml_opt_in(tmp_path, setting, enabled):
     overrides = {} if setting is None else {"USE_CLEARML": setting}
     submitted = capture_submission(tmp_path, CONTEXT_LENGTH="32k", **overrides)
     assert ("--use-clearml" in submitted) is enabled
+
+
+def test_32k_submission_forwards_processor_pool_override(tmp_path):
+    submitted = capture_submission(
+        tmp_path,
+        CONTEXT_LENGTH="32k",
+        RUNTIME_ENV_JSON=json.dumps({"env_vars": {"RELAX_PROCESSOR_POOL_SIZE": "48"}}),
+        RELAX_PROCESSOR_POOL_SIZE="170",
+    )
+    runtime = next(arg.split("=", 1)[1] for arg in submitted if arg.startswith("--runtime-env-json="))
+    assert json.loads(runtime)["env_vars"]["RELAX_PROCESSOR_POOL_SIZE"] == "170"
 
 
 def test_128k_submission_disables_scheduled_eval_without_eval_data(tmp_path):

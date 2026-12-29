@@ -140,9 +140,12 @@ BASE_RUNTIME_ENV_JSON="${RUNTIME_ENV_JSON:-}"
 if [[ -z "${BASE_RUNTIME_ENV_JSON}" ]]; then BASE_RUNTIME_ENV_JSON='{}'; fi
 RUNTIME_ENV_JSON=$(python3 - "${BASE_RUNTIME_ENV_JSON}" "${TRAIN_ENV_JSON}" <<'PYRUNTIME'
 import json
+import os
 import sys
 runtime = json.loads(sys.argv[1])
 runtime.setdefault("env_vars", {}).update(json.loads(sys.argv[2]))
+if "RELAX_PROCESSOR_POOL_SIZE" in os.environ:
+    runtime["env_vars"]["RELAX_PROCESSOR_POOL_SIZE"] = os.environ["RELAX_PROCESSOR_POOL_SIZE"]
 print(json.dumps(runtime))
 PYRUNTIME
 )

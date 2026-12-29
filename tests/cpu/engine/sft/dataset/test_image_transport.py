@@ -224,7 +224,8 @@ def test_image_refs_for_native_input_ids(tmp_path: Path, hf_rebuild_supported: b
     ds.stop()
 
 
-@pytest.mark.parametrize("pixel_rows, use_refs", [(4, False), (1024, True)])
+# Two 279-byte URIs tie 93 rows of three bfloat16 values. Only strictly smaller references win.
+@pytest.mark.parametrize("pixel_rows, use_refs", [(4, False), (93, False), (94, True)])
 def test_native_inline_image_transport_uses_smaller_payload(pixel_rows: int, use_refs: bool):
     from types import SimpleNamespace
 
@@ -250,3 +251,26 @@ def test_native_inline_image_transport_uses_smaller_payload(pixel_rows: int, use
     else:
         assert descriptor is None
         assert result["pixel_values"] is pixels
+
+
+def test_kimi_k3_keeps_pixels_even_when_inline_image_is_smaller():
+    from types import SimpleNamespace
+
+    from relax.engine.sft.dataset.image_transport import ImageReferenceTransport
+    from relax.utils.data.kimi_k3 import KIMI_K3_SFT_REQUEST
+
+    transport = ImageReferenceTransport(True)
+    uri = "data:image/png;base64," + (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
+    )
+    refs, fallback = transport.capture([uri], 0, "test")
+    assert refs == [uri] and not fallback
+    rendered = SimpleNamespace(
+        idx=0, processor_kwargs={KIMI_K3_SFT_REQUEST: {}}, image_refs=refs, image_fallback=fallback
+    )
+    pixels = torch.zeros(64, 3, dtype=torch.bfloat16)
+    assert len(uri) < pixels.nbytes
+    inputs = {"pixel_values": pixels, "image_grid_thw": torch.tensor([[1, 8, 8]])}
+    result, descriptor = transport.split(inputs, rendered, "test")
+    assert descriptor is None
+    assert result["pixel_values"] is pixels

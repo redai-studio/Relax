@@ -3,6 +3,7 @@
 """Image-ref descriptor contract for ``--sft-image-preprocess-on-rank``."""
 
 import base64
+from io import BytesIO
 
 import numpy as np
 import pytest
@@ -254,10 +255,14 @@ def test_producer_and_rebuild_preserve_pixel_values(monkeypatch, tmp_path, size,
     monkeypatch.setattr(processor_pool, "_worker_multimodal_config", MultimodalConfig(image_max_token_num=4))
     monkeypatch.setattr(image_rebuild, "_worker_threads_limited", True)
 
+    def png_uri(color: str) -> str:
+        buffer = BytesIO()
+        Image.new("RGB", size, color).save(buffer, format="PNG")
+        return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+
     sources = [str(path)]
     if inline:
-        uri = "data:image/png;base64," + base64.b64encode(path.read_bytes()).decode("ascii")
-        sources.extend([uri, {"path": uri}])
+        sources.extend([png_uri("black"), {"path": png_uri("white")}])
     refs = extract_stable_image_refs(sources, idx=0, source_name="unit")
     tokens, produced = processor_pool.process_sample_from_paths_in_worker(
         "prompt", {"image": sources}, {"return_tensors": "pt"}
