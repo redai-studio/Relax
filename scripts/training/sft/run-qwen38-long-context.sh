@@ -2,6 +2,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 # Qwen3.8 and Qwen4 SFT on 32 GPUs with length-specific MoK recipes.
 # Use the image built with the long-context prerequisites and PLE optimization.
+# QWEN_LONG_CONTEXT_MODEL=qwen4 QWEN4_FP8_HYBRID=1 selects the 128k recipe
+# with FP8 attention projections and MoK routed experts. DDP is the default.
 # Required paths must be accessible on every node. DRY_RUN=1 never submits a job.
 set -eo pipefail
 
@@ -12,6 +14,8 @@ export RELAX="${RELAX_ROOT}"
 export MTP_NUM_LAYERS="${MTP_NUM_LAYERS:-1}"
 export OPTIMIZER="${OPTIMIZER:-adam}"
 export USE_MXFP8="${USE_MXFP8:-0}"
+QWEN4_FP8_HYBRID="${QWEN4_FP8_HYBRID:-0}"
+case "${QWEN4_FP8_HYBRID}" in 0|1) ;; *) echo 'QWEN4_FP8_HYBRID must be 0 or 1' >&2; exit 2 ;; esac
 export FP8_PARAM_GATHER="${FP8_PARAM_GATHER:-0}"
 case "${MTP_NUM_LAYERS}" in 0|1) ;; *) echo 'MTP_NUM_LAYERS must be 0 or 1' >&2; exit 2 ;; esac
 case "${OPTIMIZER}" in adam|muon) ;; *) echo 'OPTIMIZER must be adam or muon' >&2; exit 2 ;; esac
@@ -41,6 +45,14 @@ default_backend_profile=qwen38-length
 if [[ "${QWEN_LONG_CONTEXT_MODEL}" == qwen4 ]]; then
     CONTEXT_LENGTH="${CONTEXT_LENGTH:-128k}"
     default_backend_profile=mok-bf16-ddp
+    if [[ "${QWEN4_FP8_HYBRID}" == 1 && "${TRAIN_BACKEND:-ddp}" == fsdp ]]; then
+        default_backend_profile=mok-fsdp-bf16
+    fi
+fi
+if [[ "${QWEN4_FP8_HYBRID}" == 1 &&
+      ( "${QWEN_LONG_CONTEXT_MODEL}" != qwen4 || "${CONTEXT_LENGTH:-}" != 128k || "${USE_MXFP8}" != 0 ) ]]; then
+    echo 'QWEN4_FP8_HYBRID requires Qwen4 128k and USE_MXFP8=0' >&2
+    exit 2
 fi
 export QWEN38_BACKEND_PROFILE="${QWEN38_BACKEND_PROFILE:-${default_backend_profile}}"
 case "${QWEN38_BACKEND_PROFILE}" in
@@ -226,7 +238,11 @@ if [[ ! "${SEQ_LENGTH}" =~ ^[1-9][0-9]*$ || ! "${MAX_TOKENS_PER_GPU}" =~ ^[1-9][
 fi
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 export RELAX_SKIP_CLUSTER_CLEANUP="${RELAX_SKIP_CLUSTER_CLEANUP:-1}"
-export EXP_NAME="${EXP_NAME:-${QWEN_LONG_CONTEXT_MODEL}-${CONTEXT_LENGTH}-32gpu}"
+default_name="${QWEN_LONG_CONTEXT_MODEL}-${CONTEXT_LENGTH}-32gpu"
+if [[ "${QWEN4_FP8_HYBRID}" == 1 ]]; then
+    default_name+="-fp8-hybrid-${TRAIN_BACKEND}"
+fi
+export EXP_NAME="${EXP_NAME:-${default_name}}"
 export PROJECT_NAME="${PROJECT_NAME:-${default_project}}"
 run_dir="${SAVE_DIR}/${EXP_NAME}"
 if [[ "${RESUME:-0}" == 1 ]]; then
@@ -616,7 +632,17 @@ MISC_ARGS=(
     --overlap-grad-reduce
 )
 
-if [[ "${USE_MXFP8}" == 1 ]]; then
+if [[ "${QWEN4_FP8_HYBRID}" == 1 ]]; then
+    MISC_ARGS+=(
+        --fp8-format hybrid
+        --fp8-recipe tensorwise
+        --fp8-target-modules attention routed-experts
+        --mok-fp8-transport both
+        --mok-fp8-direct
+        --mok-fp8-fuse-fc1
+        --mok-fp8-overlap-dx-dw
+    )
+elif [[ "${USE_MXFP8}" == 1 ]]; then
     MISC_ARGS+=(
         --fp8-format e4m3
         --fp8-recipe mxfp8

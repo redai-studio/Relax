@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Bind routed FP8 compute to native BF16 MoK layers before MFSDP wrapping."""
+"""Bind routed FP8 compute to native BF16 MoK layers before distributed wrapping."""
 
 from __future__ import annotations
 
@@ -26,26 +26,37 @@ logger = get_logger(__name__)
 def _routed_forward(module: MoKMegakernel, x: Tensor, prob: Tensor, top: Tensor, *params: Tensor) -> Tensor:
     import torch
 
-    from .mok_hybrid import RoutedHybrid
+    from .mok_hybrid import CompactRoutedHybrid, RoutedHybrid
 
     # autograd.Function.forward itself always runs with grad disabled. Capture the
     # caller's mode to distinguish the checkpoint pass from its recomputation.
-    return RoutedHybrid.apply(module, x, prob, top, torch.is_grad_enabled(), *params)
+    saving = torch.is_grad_enabled()
+    op = CompactRoutedHybrid if saving and module._hybrid_compact else RoutedHybrid
+    return op.apply(module, x, prob, top, saving, *params)
 
 
-def configure_mok(model: Module, args: Namespace, *, post_process: bool | None = None) -> None:
-    """Keep native routing, padding, shared experts and MFSDP parameter
-    ownership."""
+def configure_mok(
+    model: Module, args: Namespace, *, post_process: bool | None = None, allow_ddp: bool = False
+) -> None:
+    """Keep native routing, padding, shared experts and parameter ownership."""
     options = args.moe_megakernel_backend_config or {}
+    fsdp = args.use_megatron_fsdp
+    if not fsdp and not (
+        allow_ddp
+        and getattr(args, "gradient_accumulation_fusion", False)
+        and getattr(args, "use_distributed_optimizer", False)
+    ):
+        raise ValueError(
+            "FP8 MoK DDP requires a supported model, gradient accumulation fusion and distributed optimizer"
+        )
     if not (
-        args.use_megatron_fsdp
-        and args.bf16
+        args.bf16
         and args.moe_megakernel_backend == "mok"
-        and options.get("fsdp_bf16") is True
+        and options.get("fsdp_bf16", False) is fsdp
         and options.get("shared_expert_mode") == "native"
         and not getattr(args, "moe_enable_ultraep", False)
     ):
-        raise ValueError("FP8 MoK requires BF16 MFSDP with native shared experts and UltraEP disabled")
+        raise ValueError("FP8 MoK requires matching BF16 parameter storage, native shared experts and no UltraEP")
 
     import torch
     from megatron.core.transformer.mlp import MLP
@@ -87,6 +98,10 @@ def configure_mok(model: Module, args: Namespace, *, post_process: bool | None =
     ):
         raise ValueError("MoK dX and dW overlap requires eager execution")
 
+    compact = not fsdp and direct and transport == "both"
+    if compact and not hasattr(torch.autograd.Function, "clear_saved_tensors_on_access"):
+        raise ValueError("Compact MoK activations require PyTorch clear_saved_tensors_on_access")
+
     targets = []
     for index, layer in enumerate(layers):
         mlp = getattr(layer, "mlp", None)
@@ -97,13 +112,14 @@ def configure_mok(model: Module, args: Namespace, *, post_process: bool | None =
         module = getattr(mlp, "megakernel_experts", None)
         if not (
             isinstance(module, MoKMegakernel)
-            and module.fsdp_bf16
+            and module.fsdp_bf16 == fsdp
+            and (fsdp or not module.native_single_grouped_weights)
             and module.ultra_ep is None
             and (not getattr(mlp, "use_shared_expert", False) or getattr(mlp, "shared_experts", None) is not None)
             and not mlp.megakernel_fuses_shared_expert
             and all(p.dtype == torch.bfloat16 for p in module.autograd_routed_parameters)
         ):
-            raise ValueError(f"Expected BF16 MFSDP MoK with native shared experts at local layer {index}")
+            raise ValueError(f"Expected split BF16 MoK with native shared experts at local layer {index}")
         if any(not p.requires_grad for p in module.autograd_routed_parameters):
             raise ValueError(f"FP8 MoK does not support frozen routed expert weights at local layer {index}")
         if module.hidden_size % 128 or module.intermediate_size % 128:
@@ -123,6 +139,7 @@ def configure_mok(model: Module, args: Namespace, *, post_process: bool | None =
         module._hybrid_dispatch = transport in ("dispatch", "both")
         module._hybrid_combine = transport in ("combine", "both")
         module._hybrid_direct = direct
+        module._hybrid_compact = compact
         module._hybrid_fuse_fc1 = fuse_fc1
         module._hybrid_overlap_dx_dw = overlap
         module._hybrid_dx_stream = None

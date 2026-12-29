@@ -561,9 +561,12 @@ def _configure_bridge_model(
     targets = getattr(args, "fp8_target_modules", None)
     if "attention" in (targets or ()):
         from relax.backends.megatron.fp8.precision import configure_projections
+        from relax.models.qwen4 import precision as qwen4_precision
 
         install_packing = None
-        if qwen38:
+        if qwen4_precision.is_qwen4_moe(model):
+            install_packing = qwen4_precision.install_fp8_packing
+        elif qwen38:
             from relax.models.qwen3_8.precision import install_fp8_packing as install_packing
 
         configure_projections(
@@ -1187,12 +1190,7 @@ def get_bridge_distributed_model(
             post_process = bool(getattr(model_chunk, "post_process", False))
             sends_pipeline_output.append(not post_process)
             _configure_bridge_model(provider, model_chunk, args, role, post_process, projection_chunks)
-            freeze_model_params(model_chunk, args)
-            # Bind after freezing so MoK can check the actual routed weights before MFSDP wrapping.
-            if "routed-experts" in (getattr(args, "fp8_target_modules", None) or ()):
-                from relax.backends.megatron.fp8.mok_binding import configure_mok
-
-                configure_mok(model_chunk, args, post_process=post_process)
+            _freeze_and_bind_experts(model_chunk, args, post_process)
             ensure_sequence_classification_head_trainable(model_chunk, args, role, post_process)
             install_conditional_branch_sync(args, model_chunk)
         if projection_chunks:
@@ -1274,6 +1272,16 @@ def get_bridge_distributed_model(
     return model
 
 
+def _freeze_and_bind_experts(model: GPTModel, args: argparse.Namespace, post_process: bool) -> None:
+    # Check the final trainability of routed weights before DDP or MFSDP takes ownership.
+    freeze_model_params(model, args)
+    if "routed-experts" in (getattr(args, "fp8_target_modules", None) or ()):
+        from relax.backends.megatron.fp8.mok_binding import configure_mok
+        from relax.models.qwen4.precision import is_qwen4_moe
+
+        configure_mok(model, args, post_process=post_process, allow_ddp=is_qwen4_moe(model))
+
+
 def wrap_model_provider_with_freeze(original_provider, args):
     def wrapped_provider(pre_process=True, post_process=True, vp_stage=None, **kwargs):
         if vp_stage is None and mpu.get_virtual_pipeline_model_parallel_world_size() is not None:
@@ -1287,7 +1295,7 @@ def wrap_model_provider_with_freeze(original_provider, args):
             **kwargs,
         )
 
-        freeze_model_params(model, args)
+        _freeze_and_bind_experts(model, args, post_process)
         ensure_sequence_classification_head_trainable(model, args, "actor", post_process)
 
         return model

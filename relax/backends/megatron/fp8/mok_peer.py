@@ -14,6 +14,20 @@ def stride(hidden: int) -> int:
     return hidden + triton.cdiv(hidden // 128 * 2, 128) * 128
 
 
+def workspace_width(hidden: int, topk: int, ep: int) -> int:
+    """Required BF16 words per slot for FP8 payloads and peer metadata."""
+    # For X and dY we stage the source scales plus a local copy of each
+    # peer's metadata. Each dY route also needs one FP32 probability.
+    groups_x = hidden // 128
+    groups_dy = hidden // (256 if hidden % 256 == 0 else 128)
+    words = max(
+        stride(hidden) // 2,
+        hidden // 2 + (ep + 1) * (groups_x + 1),
+        hidden // 2 + (ep + 1) * (groups_dy + 1) + 2 * ep * topk,
+    )
+    return min(hidden, triton.cdiv(words, 128) * 128)
+
+
 @triton.jit
 def store(Pointers, Rank, Slot, Values, Cols, BlockId, H: tl.constexpr, STRIDE: tl.constexpr):
     # One 128-column GEMM tile owns one complete quantization block per row.
@@ -70,7 +84,7 @@ def _dot(Data, Top, DY, DP, S0, S1, H: tl.constexpr, STRIDE: tl.constexpr, K: tl
     tl.store(DP + row, tl.sum(y * dy.to(tl.float32), axis=0))
 
 
-def _packed(buffer: torch.Tensor, top: torch.Tensor) -> tuple[torch.Tensor, int]:
+def _packed(buffer: torch.Tensor, top: torch.Tensor, hidden: int | None = None) -> tuple[torch.Tensor, int]:
     if (
         buffer.dtype != torch.bfloat16
         or not buffer.is_contiguous()
@@ -80,14 +94,19 @@ def _packed(buffer: torch.Tensor, top: torch.Tensor) -> tuple[torch.Tensor, int]
         or buffer.numel() % top.numel()
     ):
         raise ValueError("Expected one contiguous MoK BF16 output slot per route")
-    hidden = buffer.numel() // top.numel()
+    if hidden is None:
+        hidden = buffer.numel() // top.numel()
+    if buffer.nbytes < top.numel() * stride(hidden):
+        raise ValueError("FP8 route data exceeds the physical symmetric buffer")
     packed = buffer.view(torch.uint8).view(-1)[: top.numel() * stride(hidden)]
     return packed.view(top.numel(), -1), hidden
 
 
-def combine(buffer: torch.Tensor, top: torch.Tensor, prob: torch.Tensor | None = None) -> torch.Tensor:
+def combine(
+    buffer: torch.Tensor, top: torch.Tensor, prob: torch.Tensor | None = None, *, hidden: int | None = None
+) -> torch.Tensor:
     """Decode and reduce FC2 with router weights, or dX without weights."""
-    data, hidden = _packed(buffer, top)
+    data, hidden = _packed(buffer, top, hidden)
     if prob is not None and (prob.numel() != top.numel() or not prob.is_contiguous()):
         raise ValueError("Expected contiguous MoK router weights")
     out = buffer.new_empty((top.size(0), hidden))
@@ -98,9 +117,9 @@ def combine(buffer: torch.Tensor, top: torch.Tensor, prob: torch.Tensor | None =
     return out
 
 
-def snapshot(buffer: torch.Tensor, top: torch.Tensor) -> torch.Tensor:
+def snapshot(buffer: torch.Tensor, top: torch.Tensor, *, hidden: int | None = None) -> torch.Tensor:
     """Preserve only the packed FC2 rows until the router backward."""
-    data, _ = _packed(buffer, top)
+    data, _ = _packed(buffer, top, hidden)
     return data.clone()
 
 

@@ -4789,8 +4789,16 @@ def _resolve_fp8_targets(args: argparse.Namespace) -> None:
     if routed:
         if args.mtp_only_training:
             raise ValueError("--mtp-only-training freezes decoder experts, which FP8 MoK requires to be trainable")
-        if args.moe_megakernel_backend != "mok" or not args.use_megatron_fsdp:
-            raise ValueError("FP8 routed-experts requires --moe-megakernel-backend mok and --use-megatron-fsdp")
+        if args.moe_megakernel_backend != "mok":
+            raise ValueError("FP8 routed-experts requires --moe-megakernel-backend mok")
+        # The provider also checks the model family and the actual expert parameter layout after freezing.
+        if not args.use_megatron_fsdp and (
+            args.use_torch_fsdp2 or not args.use_distributed_optimizer or not args.gradient_accumulation_fusion
+        ):
+            raise ValueError(
+                "FP8 routed-experts requires --use-megatron-fsdp or Qwen4 DDP with distributed optimizer "
+                "and gradient accumulation fusion"
+            )
         if args.mok_fp8_direct and transport not in ("dispatch", "both"):
             raise ValueError("--mok-fp8-direct requires --mok-fp8-transport dispatch or both")
         if hook not in (None, _MOK_STEP_HOOK):
