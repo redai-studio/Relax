@@ -318,3 +318,65 @@ def test_padded_grpo_loss_forwards_multimodal_payloads(monkeypatch):
     (kwargs,) = model.forward_calls
     assert torch.equal(kwargs["pixel_values"], torch.ones(2, 3))
     assert torch.equal(kwargs["image_grid_thw"], torch.tensor([[1, 2, 2]]))
+
+
+@pytest.mark.parametrize("fp32", [False, True])
+def test_qwen4_exp_restore_rotary_buffers(monkeypatch, fp32):
+    cfg = pytest.importorskip("transformers.models.qwen4_exp.configuration_qwen4_exp")
+    hf = pytest.importorskip("transformers.models.qwen4_exp.modeling_qwen4_exp")
+    states = pytest.importorskip("fsdp_turbo.distributed.parallel_state")
+    from relax.backends.fsdp_turbo import data_parallel, model_utils
+
+    monkeypatch.setattr(states, "get_parallel_state", lambda: None)
+    monkeypatch.setattr(data_parallel, "vision_tensor_parallel_group", lambda state: None)
+    monkeypatch.setattr(model_utils, "Envs", SimpleNamespace(RELAX_SFT_ROPE_FP32=fp32))
+    config = cfg.Qwen4ExpTextConfig(
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.5}
+    )
+    reference = hf.Qwen4ExpTextRotaryEmbedding(config)
+    with torch.device("meta"):
+        rotary = hf.Qwen4ExpTextRotaryEmbedding(config).bfloat16()
+    rotary.to_empty(device="cpu")
+    for buffer in rotary.buffers():
+        buffer.fill_(float("nan"))
+
+    model_utils._restore_qwen4_exp_nonpersistent_buffers(rotary, "cpu")
+    dtype = torch.float32 if fp32 else torch.bfloat16
+    for name in ("inv_freq", "original_inv_freq"):
+        torch.testing.assert_close(getattr(rotary, name), getattr(reference, name).to(dtype), rtol=0, atol=0)
+
+
+def test_qwen4_exp_restored_vision_frame_outputs(monkeypatch):
+    cfg = pytest.importorskip("transformers.models.qwen4_exp.configuration_qwen4_exp")
+    hf = pytest.importorskip("transformers.models.qwen4_exp.modeling_qwen4_exp")
+    states = pytest.importorskip("fsdp_turbo.distributed.parallel_state")
+    from relax.backends.fsdp_turbo import data_parallel, model_utils
+    from relax.backends.fsdp_turbo.performance_ops.vision import install_vision_adapters
+
+    monkeypatch.setattr(states, "get_parallel_state", lambda: None)
+    monkeypatch.setattr(data_parallel, "vision_tensor_parallel_group", lambda state: None)
+    config = cfg.Qwen4ExpVisionConfig(
+        depth=1,
+        num_heads=2,
+        hidden_size=32,
+        intermediate_size=64,
+        out_hidden_size=24,
+        num_position_embeddings=16,
+        patch_size=2,
+        temporal_patch_size=1,
+        spatial_merge_size=2,
+        rope_parameters={"rope_type": "axial", "rope_theta": 10000.0},
+    )
+    config._attn_implementation = "eager"
+    visual = hf.Qwen4ExpVisionModel(config).eval()
+    model_utils._restore_qwen4_exp_nonpersistent_buffers(visual, "cpu")
+    frames = [[1, 2, 2], [1, 2, 2]]
+    pixels, grid = torch.randn(8, 12), torch.tensor(frames)
+    expected = visual(pixels, grid)
+    backbone = SimpleNamespace(
+        visual=visual, forward=lambda: None, get_image_features=lambda: None, get_input_embeddings=torch.nn.Identity
+    )
+    install_vision_adapters(SimpleNamespace(model=backbone), chunk_size=4, balance=True)
+    actual = visual(pixels, grid, _relax_vision_grid=frames)
+    torch.testing.assert_close(actual.last_hidden_state, expected.last_hidden_state)
+    torch.testing.assert_close(actual.pooler_output, expected.pooler_output)

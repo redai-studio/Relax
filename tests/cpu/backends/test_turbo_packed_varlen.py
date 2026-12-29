@@ -86,18 +86,26 @@ def test_packed_grouped_qsa_matches_documents(monkeypatch):
         weights = scores.masked_fill(~chosen, -torch.inf).softmax(-1)
         return torch.einsum("hts,shd->thd", weights, v)
 
-    def forward(q, k, v, blocks, rows, desc, cu_q, cu_k, used, group_size, max_q, max_k, scale):
+    def forward(q, k, v, blocks, rows, block_shape, **kwargs):
+        cu_q, cu_k = kwargs["cu_seqlens_q"], kwargs["cu_seqlens_kv"]
+        desc, used, scale = kwargs["attn_mask"], kwargs["seqused_q"], kwargs["softmax_scale"]
         assert cu_q.tolist() == cu_k.tolist() == [*desc[:, 0].tolist(), q.size(0)]
         assert used.tolist() == desc[:, 1].tolist()
         return attention(q, k, v, blocks, scale), q.new_empty(0)
 
-    def backward(q, k, v, dout, out, lse, blocks, rows, desc, cu_q, cu_k, used, group_size, scale):
+    def backward(q, k, v, dout, out, lse, blocks, rows, block_shape, **kwargs):
+        scale = kwargs["softmax_scale"]
         with torch.enable_grad():
             inputs = tuple(t.detach().requires_grad_() for t in (q, k, v))
             return torch.autograd.grad(attention(*inputs, blocks[0], scale), inputs, dout)
 
-    native = SimpleNamespace(plan=plan, forward_fp32=forward, backward=backward)
-    monkeypatch.setitem(sys.modules, "qwen38_fused_train_ops.grouped_qsa", SimpleNamespace(binding=lambda: native))
+    native = SimpleNamespace(
+        qsa_group_plan=plan,
+        qsa_grouped_attention_metadata=lambda *args, **kwargs: None,
+        qsa_grouped_attention=forward,
+        qsa_grouped_attention_grad=backward,
+    )
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", SimpleNamespace(ops=native))
     name = "relax.backends.fsdp_turbo.performance_ops.qsa_grouped_ascendc"
     spec = importlib.util.find_spec(name)
     ops = importlib.util.module_from_spec(spec)

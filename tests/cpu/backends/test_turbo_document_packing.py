@@ -382,9 +382,40 @@ class _Decoder(nn.Module):
         return self.ple(hidden_states, ids)
 
 
-def test_checkpoint_restores_document_isolation_and_gradients():
+class _CachedConvolution(_LexicalConvolution):
+    def forward(self, hidden_states, input_ids, cache, conv_mask=None, **kwargs):
+        assert cache is self.expected_cache
+        assert "sft_packing_layout" not in kwargs
+        assert kwargs["use_cache"] is False
+        torch.testing.assert_close(kwargs["position_ids"], input_ids)
+        torch.testing.assert_close(conv_mask, input_ids >= 2)
+        return super().forward(hidden_states, input_ids, cache, conv_mask)
+
+
+class _CachedDecoder(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.ple = _CachedConvolution()
+        self.ple.expected_cache = None
+
+    def forward(self, hidden_states, *, ids, **kwargs):
+        return self.ple(hidden_states, ids, None, conv_mask=ids >= 2, **kwargs)
+
+
+def test_ple_cache_and_kwargs_pass_through_without_packing():
+    module = _CachedConvolution()
+    cache = module.expected_cache = object()
+    _bind(module, _ple_forward)
+    ids = torch.arange(5)[None]
+    hidden = torch.randn(1, 5, 2)
+    output = module(hidden, ids, cache=cache, conv_mask=ids >= 2, use_cache=False, position_ids=ids)
+    torch.testing.assert_close(output, _LexicalConvolution.forward(module, hidden, ids, cache, ids >= 2))
+
+
+@pytest.mark.parametrize("decoder", [_Decoder, _CachedDecoder])
+def test_checkpoint_restores_document_isolation_and_gradients(decoder):
     torch.manual_seed(12)
-    layer = _Decoder()
+    layer = decoder()
     reference = copy.deepcopy(layer)
     _bind(layer, _decoder_forward)
     _bind(layer.ple, _ple_forward)
@@ -393,11 +424,13 @@ def test_checkpoint_restores_document_isolation_and_gradients():
     layout = DocumentLayout((3, 5))
     x = torch.randn(1, 8, 2, requires_grad=True)
     ref_x = x.detach().clone().requires_grad_()
-    ids = torch.ones(1, 8, dtype=torch.long)
-    result = checkpoint(captured, x, ids=ids, sft_packing_layout=layout, use_reentrant=False)
+    ids = torch.arange(8)[None]
+    result = checkpoint(
+        captured, x, ids=ids, sft_packing_layout=layout, use_reentrant=False, position_ids=ids, use_cache=False
+    )
     expected = torch.cat(
         [
-            reference(doc, ids=doc_ids)
+            reference(doc, ids=doc_ids, position_ids=doc_ids, use_cache=False)
             for doc, doc_ids in zip(
                 ref_x.split((3, 5), 1),
                 ids.split((3, 5), 1),

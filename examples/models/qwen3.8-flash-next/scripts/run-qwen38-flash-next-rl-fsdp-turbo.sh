@@ -4,14 +4,12 @@ set -o pipefail
 ulimit -l unlimited
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi="${ATB_CXX_ABI:-1}"
-source "$(command -v hyper_multicore_set_env.bash)"
-source /opt/fused-ops/env.sh
 unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 export RELAX="${RELAX:-$(cd "${SCRIPT_DIR}/../../../.." && pwd)}"
 export FSDPTURBO_DIR="${FSDPTURBO_DIR:-/root/FSDPTurbo}"
 export SGLANG_DIR="${SGLANG_DIR:-/root/sglang}"
-export PYTHONPATH="$RELAX:$FSDPTURBO_DIR:$SGLANG_DIR/python:/root/Megatron-Bridge/src:/root/MindSpeed:/root/Megatron-LM:${PYTHONPATH:-}"
+export PYTHONPATH="$RELAX:$FSDPTURBO_DIR:$SGLANG_DIR/python:/root/Megatron-Bridge/src:/root/Megatron-LM:${PYTHONPATH:-}"
 export PYTHONUNBUFFERED=1 CUDA_DEVICE_MAX_CONNECTIONS=1
 export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}"
 export HCCL_SOCKET_IFNAME="${HCCL_SOCKET_IFNAME:?Set HCCL_SOCKET_IFNAME to the inter-node interface}"
@@ -67,7 +65,8 @@ done
 
 # Single source of truth: reuse get_turbo_sglang_model_override (also applied by
 # sglang_engine.py at policy engine startup) while keeping the checkpoint-type guard here.
-MODEL_OVERRIDE=$(python3 - "${TURBO_CONFIG}" "${HF_CHECKPOINT}" <<'PY'
+# Keep native JIT output out of the JSON argument.
+MODEL_OVERRIDE=$(python3 - "${TURBO_CONFIG}" "${HF_CHECKPOINT}" 3>&1 1>&2 <<'PY'
 import sys
 
 from transformers import PretrainedConfig
@@ -78,7 +77,8 @@ if PretrainedConfig.get_config_dict(model_path)[0].get("model_type") != "qwen4_e
 
 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_sglang_model_override
 
-print(get_turbo_sglang_model_override(source, model_path))
+with open(3, "w") as output:
+    print(get_turbo_sglang_model_override(source, model_path), file=output)
 PY
 )
 
@@ -127,6 +127,9 @@ ROLLOUT_EXTRA_ENV=(
     "SGLANG_MEMORY_SAVER_CUDA_GRAPH=0"
     "SGLANG_NPU_SLEEP_COMM=${SGLANG_NPU_SLEEP_COMM:-0}"
     "SGLANG_ENABLE_SMG_GROUP_DP_ROUTING=${SGLANG_ENABLE_SMG_GROUP_DP_ROUTING:-1}"
+    "SGLANG_NPU_BF16_MOE_NZ=${SGLANG_NPU_BF16_MOE_NZ:-1}"
+    "SGLANG_NPU_KEEP_PLE_SHORT_CONV_RESIDENT=${SGLANG_NPU_KEEP_PLE_SHORT_CONV_RESIDENT:-1}"
+    "SGLANG_NPU_EMPTY_CACHE_ON_WEIGHT_UPDATE=${SGLANG_NPU_EMPTY_CACHE_ON_WEIGHT_UPDATE:-1}"
     "HCCL_BUFFSIZE=1024"
     "STREAMS_PER_DEVICE=32"
     "ASCEND_USE_FIA=1"
@@ -153,6 +156,7 @@ FREEZE_PARITY_ARGS=()
     '[.]ngram_embedding[.]'
 )
 BACKEND_ARGS=(
+    --train-env-vars '{"SGL_KERNEL_NPU_SKIP_STANDARD_OPP":"1"}'
     --train-backend fsdp_turbo --turbo-config "${TURBO_CONFIG}"
     --micro-batch-size 1 --use-dynamic-batch-size --max-tokens-per-gpu 16384
     --update-weight-buffer-size "${UPDATE_WEIGHT_BUFFER_SIZE:-1073741824}"
