@@ -281,12 +281,11 @@ class TestBridgeParamPrefixes:
     """Base<->adapter name prefixes must round-trip so merge-mode can pair
     them.
 
-    ``hf_weight_iterator_bridge`` imports Megatron at module scope; skip when
-    absent.
+    ``hf_weight_iterator_bridge`` imports Megatron at module scope, so import
+    it inside each test.
     """
 
     def test_base_and_adapter_prefixes_match(self):
-        pytest.importorskip("megatron")
         from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import (
             _adapter_base_prefix,
             _base_param_prefix,
@@ -300,7 +299,6 @@ class TestBridgeParamPrefixes:
         assert _base_param_prefix(f"{base}.to_wrap.weight") == _adapter_base_prefix(f"{base}.adapter.linear_in.weight")
 
     def test_base_prefix_strips_grouped_expert_suffix(self):
-        pytest.importorskip("megatron")
         from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import _base_param_prefix
 
         base = "decoder.layers.0.mlp.experts.linear_fc1"

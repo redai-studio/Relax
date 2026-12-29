@@ -98,20 +98,6 @@ RUN --mount=type=bind,source=docker/npu_patch/fsdp_turbo/sgl-kernel-npu.patch,ta
     CMAKE_BUILD_PARALLEL_LEVEL="${NATIVE_BUILD_JOBS}" MAX_JOBS="${NATIVE_BUILD_JOBS}" bash build.sh -a memory-saver && \
     CMAKE_BUILD_PARALLEL_LEVEL="${NATIVE_BUILD_JOBS}" MAX_JOBS="${NATIVE_BUILD_JOBS}" bash build.sh -a deepep ${SOC_VERSION_FOR_DEEPEP_BUILD}
 
-FROM op_build AS fla_builder
-# Under QEMU, stale errno in KWSys can make CMake 3.22 miss FLA kernel scripts.
-# CMake 4.5.1 passed our reproducer but predates the fix (Kitware/CMake@38268020cc).
-# Drop the pin once the base CMake includes the fix and a clean ARM64 build
-# under QEMU packages the generated kernels in the FLA wheel.
-ARG FLA_NPU_COMMIT=56a21dc
-RUN git clone https://github.com/flashserve/flash-linear-attention-npu.git /root/flash-linear-attention-npu && \
-    cd /root/flash-linear-attention-npu && git checkout ${FLA_NPU_COMMIT} && \
-    source /usr/local/Ascend/cann/set_env.sh && \
-    python -m pip install -r requirements.txt && \
-    python -m pip install --no-cache-dir cmake==4.5.1 && \
-    python scripts/check_npu_env.py --build-only && \
-    FLA_NPU_SOC=ascend910_93 python scripts/build_wheel.py
-
 FROM op_build AS hyper_multicore_builder
 ARG HYPER_MULTICORE_COMMIT=623627515705c07d443997012d0979bbbe6e49bb
 RUN --mount=type=bind,source=docker/npu_patch/fsdp_turbo/fused_ops/hyper-multicore.patch,target=/tmp/hyper-multicore.patch \
@@ -222,13 +208,26 @@ RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org
         --no-build-isolation --constraint <(echo "torch==2.13.0")
 
 RUN --mount=type=bind,from=sgl_kernel_builder,source=/root/sgl-kernel-npu/output,target=/tmp/sgl-kernel \
-    --mount=type=bind,from=fla_builder,source=/root/flash-linear-attention-npu/requirements.txt,target=/tmp/fla-requirements.txt \
-    --mount=type=bind,from=fla_builder,source=/root/flash-linear-attention-npu/dist,target=/tmp/fla \
     --mount=type=bind,from=hyper_multicore_builder,source=/root/hyper-multicore/dist,target=/tmp/hyper-multicore \
-    pip install -r /tmp/fla-requirements.txt 'numpy>=1.26,<2' && \
-    pip install --no-deps --force-reinstall /tmp/sgl-kernel/*.whl /tmp/fla/flash_linear_attention_npu*.whl /tmp/hyper-multicore/*.whl && \
+    pip install --no-deps --force-reinstall /tmp/sgl-kernel/*.whl /tmp/hyper-multicore/*.whl && \
     cd "$(pip show deep-ep | awk '/^Location:/ {print $2}')" && \
     ln -s deep_ep/deep_ep_cpp*.so .
+
+ARG FLA_NPU_VERSION=26.11.0
+# Official Stable ABI prebuilt wheel; keep >= 26.10.0.post1 for upstream
+# a2a3 ChunkKdaFwdPrepare fixes (PR #1212 and PR #1415).
+RUN python -m pip install --upgrade --force-reinstall --no-cache-dir --no-deps \
+        --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/ \
+        "flash-linear-attention-npu-a3==${FLA_NPU_VERSION}" && \
+    python -c "import importlib.metadata as m, importlib.util, pathlib; \
+        v = m.version('flash-linear-attention-npu-a3'); \
+        assert v == '${FLA_NPU_VERSION}', v; \
+        spec = importlib.util.find_spec('fla_npu'); \
+        assert spec is not None and spec.origin is not None; \
+        pkg_dir = pathlib.Path(spec.origin).parent; \
+        opapi = list((pkg_dir / 'opp').rglob('libcust_opapi.so')); \
+        assert opapi, f'Missing embedded libcust_opapi.so under {pkg_dir}'; \
+        print('fla_npu:', v, opapi[0])"
 
 FROM train AS relax
 

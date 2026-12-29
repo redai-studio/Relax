@@ -192,7 +192,8 @@ def test_glm_fp8_reference_exports_bf16_weights_and_preserves_fp32_router_bias(m
 
     if not hasattr(MegatronModelBridge, "_iter_export_weights"):
         pytest.skip("Requires the pinned Bridge with per-tensor export dtype handling")
-    pytest.importorskip("relax.models.glm_moe_dsa.glm5_bridge", exc_type=ImportError)
+    from relax.models.glm_moe_dsa.glm5_bridge import GLM5Bridge
+
     source = tmp_path / "source"
     source.mkdir()
     config = GlmMoeDsaConfig(
@@ -225,7 +226,7 @@ def test_glm_fp8_reference_exports_bf16_weights_and_preserves_fp32_router_bias(m
             weight_dtype,
         )
 
-    monkeypatch.setattr(type(bridge._model_bridge), "stream_weights_megatron_to_hf", stream)
+    monkeypatch.setattr(GLM5Bridge, "stream_weights_megatron_to_hf", stream)
     module = torch.nn.Module()
     module.config = SimpleNamespace(mtp_num_layers=0, share_embeddings_and_output_weights=False)
     args = _args(tmp_path)

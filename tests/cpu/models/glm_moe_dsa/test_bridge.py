@@ -11,7 +11,6 @@ import torch
 
 @pytest.fixture
 def bridge_module(glm_modules, monkeypatch):
-    pytest.importorskip("megatron.core", reason="Requires the Dockerfile-pinned MCore/Bridge source")
     bridge_spec = importlib.util.find_spec("megatron.bridge")
     if bridge_spec is None or not bridge_spec.submodule_search_locations:
         pytest.skip("Requires the Dockerfile-pinned Bridge source")

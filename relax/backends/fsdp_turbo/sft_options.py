@@ -23,6 +23,9 @@ class SFTModelOptions:
     use_supervised_projection: bool = False
     ce_chunk_rows: int | None = None
     visual_dtype: torch.dtype | None = None
+    requires_visual_alignment: bool = False
+    post_process: bool = True
+    configured_swap: bool = False
     native_nll: NativeNLL | None = None
     pad_multiple: int | None = None
 

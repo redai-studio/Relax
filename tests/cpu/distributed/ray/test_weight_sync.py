@@ -7,15 +7,6 @@ import asyncio
 from unittest.mock import AsyncMock, patch
 
 import pytest
-
-
-try:
-    from relax.distributed.ray.rollout import _WeightSyncTimeoutError
-
-    HAS_DEPS = True
-except ImportError:
-    HAS_DEPS = False
-
 from conftest import (
     AwaitableValue,
     create_test_manager,
@@ -24,8 +15,7 @@ from conftest import (
     make_rollout_server,
 )
 
-
-pytestmark = pytest.mark.skipif(not HAS_DEPS, reason="Missing ray/sglang dependencies")
+from relax.distributed.ray.rollout import _WeightSyncTimeoutError
 
 
 # =================== _get_healthy_seed_engines =============================

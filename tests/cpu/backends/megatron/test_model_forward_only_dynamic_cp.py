@@ -40,8 +40,9 @@ def test_forward_only_does_not_merge_dynamic_cp_aggregate_outputs(
     monkeypatch, memory_level, recipe, dropout, prefix, wrapper, training
 ):
     """Per-microbatch aggregates must not enter per-sample CP collectives."""
-    model_module = pytest.importorskip("relax.backends.megatron.model")
-    cp_utils = pytest.importorskip("relax.backends.megatron.cp_utils")
+    from relax.backends.megatron import cp_utils
+    from relax.backends.megatron import model as model_module
+
     events = []
     monkeypatch.setattr(
         model_module,
@@ -140,7 +141,8 @@ def test_forward_only_does_not_merge_dynamic_cp_aggregate_outputs(
 
 
 def test_forward_only_restores_recompute_on_error():
-    model = pytest.importorskip("relax.backends.megatron.model")
+    from relax.backends.megatron import model
+
     chunk = torch.nn.Sequential(torch.nn.Module(), torch.nn.Module())
     chunk.config = SimpleNamespace(recompute_granularity="full")
     chunk[0].config = chunk[1].config = SimpleNamespace(recompute_granularity="selective")

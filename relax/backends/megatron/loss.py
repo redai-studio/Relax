@@ -17,7 +17,7 @@ from relax.algorithms.advantages import compute_advantages_and_returns as comput
 from relax.algorithms.policy import compute_policy_loss_for
 from relax.algorithms.spec import ALGORITHM_SPECS
 from relax.backends.megatron.tracing_utils import prepare_advantage_results
-from relax.engine.sft.runtime import is_embedding_sft_mode, should_use_sft_chunked
+from relax.engine.sft.runtime import is_embedding_sft_mode, is_sft_mode, should_use_sft_chunked
 from relax.utils import tracing
 from relax.utils.distributed_utils import distributed_masked_normalize, distributed_masked_whiten
 from relax.utils.env import Envs
@@ -539,6 +539,23 @@ def _score_sft_responses(
         res["topk_log_probs"] = []
     if not Envs.RELAX_SFT_SELECTIVE_LOGITS:
         selective_logit_rows = None
+    sizes = []
+    if (
+        getattr(args, "pack_sft_head", False)
+        and is_sft_mode(args)
+        and gather_topk_token_ids is None
+        and selective_logit_rows is None
+    ):
+        # The shift and CP slicing are document-local. Only concatenate pointwise CE work.
+        pairs = list(responses)
+        sizes = [hidden.size(0) for hidden, _ in pairs]
+        if any(size != target.numel() for size, (_, target) in zip(sizes, pairs, strict=True)):
+            raise ValueError("Misaligned targets in packed SFT head")
+        if pairs:
+            hidden_rows, labels = zip(*pairs, strict=True)
+            responses = iter([(torch.cat(hidden_rows), torch.cat(labels))])
+        else:
+            responses = iter(())
     for sample_idx, (hidden, tokens) in enumerate(responses):
         full_rows = hidden.size(0)
         selected_rows = None
@@ -574,6 +591,8 @@ def _score_sft_responses(
         res["log_probs"].append(log_prob)
         if gather_topk_token_ids is not None:
             res["topk_log_probs"].append(compute_opd_topk_log_probs(hidden, gather_topk_token_ids, sample_idx))
+    if sizes:
+        res["log_probs"] = list(res["log_probs"][0].split(sizes))
     return res
 
 

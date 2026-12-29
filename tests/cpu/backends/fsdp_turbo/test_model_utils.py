@@ -15,6 +15,7 @@ from relax.backends.fsdp_turbo.model_utils import (
     _resolved_vision_freeze_state,
     compute_rollout_log_probs,
     grpo_microbatch_loss,
+    uses_native_cp,
 )
 
 
@@ -234,6 +235,12 @@ def test_resolved_vision_freeze_state_merger_only_freeze():
     model = _VisionModel()
     _apply_param_freeze(model, _freeze_args(r"^model\.visual\.(?:merger|deepstack_merger_list)\."))
     assert _resolved_vision_freeze_state(model) == (False, True)
+
+
+def test_models_with_native_cp() -> None:
+    assert uses_native_cp(SimpleNamespace(model_type="kimi_k31_pro"))
+    assert uses_native_cp(SimpleNamespace(text_config=SimpleNamespace(model_type="qwen4_exp")))
+    assert not uses_native_cp(SimpleNamespace(model_type="deepseek_v4"))
 
 
 class _RecordingModel(torch.nn.Module):

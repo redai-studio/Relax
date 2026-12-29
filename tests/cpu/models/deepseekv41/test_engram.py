@@ -8,12 +8,11 @@ from typing import Any
 import pytest
 import torch
 
-
-pytest.importorskip("megatron.core.extensions.transformer_engine")
-
 from relax.models.deepseekv41.engram import (
     DeepSeekV41Engram,
 )
+from relax.models.deepseekv41.thd.engram import hash_ids_thd
+from relax.models.deepseekv41.thd.layout import ThdLayout
 
 
 def _bare_engram() -> DeepSeekV41Engram:
@@ -75,9 +74,6 @@ def test_image_slots_end_ngram_history_and_receive_padding_hashes() -> None:
 
 
 def test_thd_hash_matches_independent_samples_and_ignores_previous_sample() -> None:
-    from relax.models.deepseekv41.thd.engram import hash_ids_thd
-    from relax.models.deepseekv41.thd.layout import ThdLayout
-
     module = _bare_engram()
     params = SimpleNamespace(
         qkv_format="thd",

@@ -13,6 +13,7 @@ from common import digest, write_json
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--hy4-opensearch-vl", action="store_true")
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -20,6 +21,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.max_samples_per_split < 0:
         parser.error("--max-samples-per-split must be nonnegative")
+    from relax.components.sft import _resolve_pad_token_ids_from_config
     from relax.engine.sft.dataset.streaming import SFTStreamingDataset
     from relax.utils.data.processing_utils import load_processor
     from relax.utils.data.processor_pool import ProcessorPool
@@ -27,6 +29,9 @@ def main() -> None:
 
     processor = load_processor(str(args.model), local_files_only=True)
     tokenizer = processor.tokenizer
+    pad_token_ids = _resolve_pad_token_ids_from_config(str(args.model)) or frozenset(
+        tid for tid in (tokenizer.convert_tokens_to_ids("<|image_pad|>"),) if tid is not None
+    )
     reports = []
     pool = ProcessorPool(
         str(args.model),
@@ -43,8 +48,11 @@ def main() -> None:
                 tool_key="tools",
                 multimodal_keys={"image": "images"},
                 prefetch_max_cached=0,
-                pad_token_ids=[tokenizer.convert_tokens_to_ids("<|image_pad|>")],
-                apply_chat_template_kwargs={"preserve_thinking": True},
+                pad_token_ids=list(pad_token_ids),
+                apply_chat_template_kwargs={
+                    "preserve_thinking": True,
+                    **({"hy4_opensearch_vl": True} if args.hy4_opensearch_vl else {}),
+                },
             )
             indices = list(range(len(dataset)))
             if args.max_samples_per_split and len(indices) > args.max_samples_per_split:

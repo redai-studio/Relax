@@ -274,3 +274,184 @@ def test_unsupported_reasoning_templates_still_fail(benchmark, processor_type, t
     assert benchmark.inference_chat_kwargs(processor)["enable_thinking"] is True
     with pytest.raises(ValueError, match="supported Qwen history template"):
         benchmark.preserve_history_template(processor)
+
+
+def test_muse_http_runner_splits_raw_channels_and_handles_truncated_or_malformed_tool_calls():
+    """Raw to=self must become <think> (not scored as answer); length truncation must beat tool JSON parse errors."""
+    from types import SimpleNamespace
+
+    from benchmark import HTTPRunner, _split_muse_raw_channels
+
+    # 1. Pure to=self channel becomes reasoning only -> visible answer is empty (NOT scored as A)
+    reasoning, visible = _split_muse_raw_channels(" to=self<|message|><response>A</response><|eom|>")
+    assert reasoning == "<response>A</response>"
+    assert visible == ""
+
+    # 2. Draft B in to=self + final A in to=user -> only A is exposed as visible answer
+    r2, v2 = _split_muse_raw_channels(
+        " to=self<|message|>draft <response>B</response><|eom|><|start|>assistant to=user<|message|><response>A</response><|eot|>"
+    )
+    assert r2 == "draft <response>B</response>"
+    assert v2 == "<response>A</response>"
+
+    def _make_runner(fake_response):
+        runner = HTTPRunner.__new__(HTTPRunner)
+        runner.model = "muse-glimmer-1.5"
+        runner.chat_template_kwargs = {}
+        runner.error = None
+        runner.last_response = None
+        runner.requests = []
+
+        class MuseGlimmerProcessor:
+            chat_template = "<|start|>assistant to="
+
+            def apply_chat_template(self, *_a, **_kw):
+                return {"input_ids": SimpleNamespace(shape=(1, 4))}
+
+        runner.processor = MuseGlimmerProcessor()
+        runner.client = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=lambda **_kw: fake_response),
+            )
+        )
+        return runner
+
+    # 3. Raw channel response via HTTPRunner.infer wraps to=self in <think> and exposes only to=user
+    resp_channels = SimpleNamespace(
+        model="muse",
+        usage=SimpleNamespace(prompt_tokens=4, model_dump=lambda: {"prompt_tokens": 4}),
+        choices=[
+            SimpleNamespace(
+                finish_reason="stop",
+                message=SimpleNamespace(
+                    content=" to=self<|message|><response>B</response><|eom|><|start|>assistant to=user<|message|><response>A</response><|eot|>",
+                    tool_calls=None,
+                    reasoning_content=None,
+                ),
+            )
+        ],
+    )
+    out = _make_runner(resp_channels).infer(
+        [{"role": "user", "parts": [{"text": "Q"}]}],
+        system_instruction="sys",
+    )
+    text = out["candidates"][0]["content"]["parts"][0]["text"]
+    assert text == "<think><response>B</response></think><response>A</response>"
+    assert text.rsplit("</think>", 1)[-1] == "<response>A</response>"
+
+    # 3b. Named tool channel (to=crop) and raw JSON tool channel (to=tool_call) round-trip through common.extract_calls
+    from common import extract_calls
+
+    resp_named_tool = SimpleNamespace(
+        model="muse",
+        usage=SimpleNamespace(prompt_tokens=4, model_dump=lambda: {"prompt_tokens": 4}),
+        choices=[
+            SimpleNamespace(
+                finish_reason="stop",
+                message=SimpleNamespace(
+                    content=(
+                        " to=self<|message|>zoom in<|eom|>"
+                        "<|start|>assistant to=crop<|message|>"
+                        '<atem:invoke name="crop"><atem:parameter name="image">0</atem:parameter></atem:invoke><|eom|>'
+                    ),
+                    tool_calls=None,
+                    reasoning_content=None,
+                ),
+            )
+        ],
+    )
+    out_named = _make_runner(resp_named_tool).infer(
+        [{"role": "user", "parts": [{"text": "Q"}]}],
+        system_instruction="sys",
+    )
+    named_action = out_named["candidates"][0]["content"]["parts"][0]["text"].rsplit("</think>", 1)[-1]
+    assert extract_calls(named_action) == [{"name": "crop", "arguments": {"image": 0}}]
+
+    resp_json_tool = SimpleNamespace(
+        model="muse",
+        usage=SimpleNamespace(prompt_tokens=4, model_dump=lambda: {"prompt_tokens": 4}),
+        choices=[
+            SimpleNamespace(
+                finish_reason="stop",
+                message=SimpleNamespace(
+                    content='<|start|>assistant to=tool_call<|message|>{"name":"crop","arguments":{"image":0}}<|eot|>',
+                    tool_calls=None,
+                    reasoning_content=None,
+                ),
+            )
+        ],
+    )
+    out_json = _make_runner(resp_json_tool).infer(
+        [{"role": "user", "parts": [{"text": "Q"}]}],
+        system_instruction="sys",
+    )
+    json_action = out_json["candidates"][0]["content"]["parts"][0]["text"].rsplit("</think>", 1)[-1]
+    assert extract_calls(json_action) == [{"name": "crop", "arguments": {"image": 0}}]
+
+    # 4. finish_reason="length" with truncated tool_calls JSON must record request and set context_limit
+    resp_trunc = SimpleNamespace(
+        model="muse",
+        usage=SimpleNamespace(prompt_tokens=4, model_dump=lambda: {"prompt_tokens": 4}),
+        choices=[
+            SimpleNamespace(
+                finish_reason="length",
+                message=SimpleNamespace(
+                    content="",
+                    tool_calls=[SimpleNamespace(function=SimpleNamespace(name="crop", arguments='{"x":'))],
+                    reasoning_content="thinking...",
+                ),
+            )
+        ],
+    )
+    runner_trunc = _make_runner(resp_trunc)
+    with pytest.raises(ValueError, match="32K context budget"):
+        runner_trunc.infer([{"role": "user", "parts": [{"text": "Q"}]}], system_instruction="sys")
+    assert runner_trunc.error == "context_limit"
+    assert len(runner_trunc.requests) == 1
+    assert runner_trunc.requests[0]["finish_reason"] == "length"
+    assert runner_trunc.last_response == "<think>thinking...</think>"
+
+    # 5. Normal finish with malformed tool_calls JSON must set invalid_tool_call
+    resp_bad_json = SimpleNamespace(
+        model="muse",
+        usage=SimpleNamespace(prompt_tokens=4, model_dump=lambda: {"prompt_tokens": 4}),
+        choices=[
+            SimpleNamespace(
+                finish_reason="tool_calls",
+                message=SimpleNamespace(
+                    content="",
+                    tool_calls=[SimpleNamespace(function=SimpleNamespace(name="crop", arguments='{"x":'))],
+                    reasoning_content=None,
+                ),
+            )
+        ],
+    )
+    runner_bad = _make_runner(resp_bad_json)
+    with pytest.raises(ValueError, match="Malformed structured tool_calls"):
+        runner_bad.infer([{"role": "user", "parts": [{"text": "Q"}]}], system_instruction="sys")
+    assert runner_bad.error == "invalid_tool_call"
+    assert len(runner_bad.requests) == 1
+
+
+def test_hy4_shared_template_and_image_budget(benchmark, monkeypatch):
+    from PIL import Image
+
+    processor = type("HYV4FlashProcessor", (), {})()
+    processor.tokenizer = SimpleNamespace()
+    body = "{% for msg in messages %}{{ msg.content }}{% endfor %}"
+    expected = "{% set no_user_assistant_token = true %}" + body
+    for value in ("false", "true"):
+        processor.chat_template = "{% set no_user_assistant_token = " + value + " %}" + body
+        processor.tokenizer.chat_template = None
+        assert not benchmark.inference_chat_kwargs(processor)
+        assert benchmark.preserve_history_template(processor) == expected
+        assert processor.chat_template == processor.tokenizer.chat_template == expected
+        assert benchmark.preserve_history_template(processor) == expected
+    monkeypatch.syspath_prepend(str(TOOLS))
+    from vstar_benchmark import display_image
+
+    raw = Image.new("RGB", (1024, 1024))
+    with Image.open(io.BytesIO(display_image(raw, 32, 1024, newline=True))) as shown:
+        assert shown.height // 32 * (shown.width // 32 + 1) <= 1024
+    with Image.open(io.BytesIO(display_image(raw, 32, 1024))) as shown:
+        assert shown.size == (1024, 1024)

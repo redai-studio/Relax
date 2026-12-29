@@ -2,15 +2,14 @@
 
 from types import SimpleNamespace
 
-import pytest
 import torch
 
 
 def test_minimax_loads_vision_qkv_across_weight_updates(monkeypatch):
-    model_module = pytest.importorskip("sglang.srt.models.minimax_m3_vl")
     from sglang.srt.layers import linear
+    from sglang.srt.models.minimax_m3_vl import MiniMaxM3SparseForConditionalGeneration
 
-    cls = model_module.MiniMaxM3SparseForConditionalGeneration
+    cls = MiniMaxM3SparseForConditionalGeneration
     model = cls.__new__(cls)
     torch.nn.Module.__init__(model)
     model.config = SimpleNamespace(text_config=SimpleNamespace(num_local_experts=0))

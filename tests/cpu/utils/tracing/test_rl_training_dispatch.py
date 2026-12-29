@@ -9,7 +9,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import ray
 
+from relax.distributed.ray.actor_group import RayTrainGroup
 from relax.utils.tracing import (
     initialize_run,
     set_process_role,
@@ -59,9 +61,6 @@ class _CPUWorker:
 
 
 def test_ray_dispatch_exports_one_child_per_worker_process(tmp_path, monkeypatch):
-    ray = pytest.importorskip("ray")
-    from relax.distributed.ray.actor_group import RayTrainGroup
-
     monkeypatch.setenv("OTEL_EXPORTER_FILE_DIR", str(tmp_path))
     monkeypatch.setenv("RL_LENS_ENABLED", "1")
     monkeypatch.setenv("RL_LENS_EXPORTER", "file")

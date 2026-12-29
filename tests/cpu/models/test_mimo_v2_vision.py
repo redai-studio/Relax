@@ -4,10 +4,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from safetensors.torch import save_file
 from torch import nn
+from transformers import dynamic_module_utils
 
-
-pytest.importorskip("megatron.bridge")
 from relax.models.mimo_v2.vision import MiMoV2ImageModel
 
 
@@ -68,9 +68,6 @@ def test_rejects_a_missing_or_surplus_image(model):
 
 
 def test_merger_only_creates_biases_present_in_checkpoint(model, tmp_path, monkeypatch):
-    from safetensors.torch import save_file
-    from transformers import dynamic_module_utils
-
     class Visual(nn.Module):
         def __init__(self, config):
             super().__init__()

@@ -147,8 +147,8 @@ def test_vision_lookahead_keeps_same_grid_images_separate_across_microbatches() 
 
 
 def test_vision_replay_captures_actual_text_and_image_experts(monkeypatch):
-    vl_routing = pytest.importorskip("sglang.srt.multimodal.dsv41.vl_routing", exc_type=ImportError)
     from sglang.srt.layers.moe import topk
+    from sglang.srt.multimodal.dsv41 import vl_routing
     from sglang.srt.runtime_context import get_context
 
     # Exercise the actual CPU gate with opposite text and image selection biases.
