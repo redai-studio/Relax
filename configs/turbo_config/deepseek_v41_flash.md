@@ -96,6 +96,8 @@ The saved iteration must contain `v41-frozen-base.json`. Turbo checks the conten
 LOAD_PATH="$SAVE_DIR/$EXP_NAME" NUM_STEPS=200 bash "$script" "${sync_args[@]}"
 ```
 
+To resume a specific step, set `LOAD_PATH` to the published step directory or a symlink to it and use a fresh `EXP_NAME`. Keep the matching `dataset/global_dataset_state_dict_<step>.pt` under the original experiment root. A step directory cannot serve as the save root.
+
 ### Compare rollout settings
 
 Use `RELAX_ROLLOUT_EXTRA_ENV_VARS` for comma-separated `NAME=value` pairs that apply only to inference. Ray runtime settings take precedence over shell settings. The recipe keeps its required allocator, garbage collection and operator settings, plus the HIXL channel limit when Shard P2P is enabled.
