@@ -197,11 +197,12 @@ def operator_boundary(function: Callable) -> Callable:
             result = function(actor, rollout_id, *args, **kwargs)
         if session.packing is not None:
             session.packing.calls += 1
-        if session.paired:
-            # Initial synchronization and the first training step can both use rollout_id zero.
-            session.final_step = rollout_id + 1 == getattr(actor.args, "num_rollout", None)
-        else:
+        # Initial synchronization and the first training step can both use rollout_id zero.
+        session.final_step = rollout_id + 1 == getattr(actor.args, "num_rollout", None)
+        if not session.paired:
             session.after_step(step=rollout_id)
+            if session.final_step:
+                session.close()
         return result
 
     return run

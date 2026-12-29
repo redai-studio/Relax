@@ -441,6 +441,34 @@ def test_runtime_packing_obeys_paired_forward_budget_and_alignment(job):
     assert control.status(submit(4096)["id"])["phase"] == "queued"
 
 
+def test_runtime_hybrid_refuses_plan_submitted_during_final_step(job):
+    root = job / "operators" / "actor"
+    actor = Policy(
+        "actor",
+        torch.nn.Identity(),
+        root,
+        mode="runtime",
+        num_rollout=1,
+        use_dynamic_batch_size=True,
+        sft_wholepack=False,
+        sft_packing_strategy="balanced",
+        max_tokens_per_gpu=8192,
+        log_probs_max_tokens_per_gpu=8192,
+    )
+    control = MegatronControl(root, mode="runtime")
+    request = dict(target="megatron.packing", candidate={"max_tokens_per_gpu": 4096}, expected_revision=0)
+
+    @operator_boundary
+    def train(actor, rollout_id):
+        return control.plan(request, None)["id"]
+
+    pending = train(actor, 0)
+    assert control.status(pending)["phase"] == "refused"
+    with pytest.raises(HTTPException) as error:
+        control.plan(request, None)
+    assert error.value.status_code == 409
+
+
 def test_final_rollout_only_transfer_closes_unconfirmed_actor_update(job):
     root = job / "operators" / "actor"
     (root / "artifacts").mkdir(parents=True)
