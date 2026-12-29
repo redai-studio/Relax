@@ -476,7 +476,7 @@ def _score_policy_responses(
         and getattr(args, "overlap_grad_reduce", False)
         and not getattr(lm_head_forward, "_relax_chunked_grad_overlap_safe", False)
     ):
-        raise RuntimeError("Chunked GRPO head requires deferred DDP head-bucket gradient sync")
+        raise RuntimeError("Selective RL logits require deferred DDP head-bucket gradient sync")
 
     score = partial(
         _chunked_log_probs,

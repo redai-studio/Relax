@@ -44,18 +44,35 @@ def test_rl_selective_logits_leaves_other_algorithms_unchanged(monkeypatch):
     assert not _use_rl_selective_logits(_args(loss_type="sft"))
 
 
-def test_combined_schedule_is_rejected_at_train_entry_before_mutation(monkeypatch):
+@pytest.mark.parametrize(
+    "algorithm,option",
+    [
+        ("score_centering", "overlap_moe_expert_parallel_comm"),
+        ("score_centering", "defer_embedding_wgrad_compute"),
+        ("grpo", "defer_embedding_wgrad_compute"),
+        ("grpo", "use_mup"),
+    ],
+)
+def test_incompatible_schedule_fails_before_pipeline_entry(monkeypatch, algorithm, option):
     from relax.backends.megatron import model as module
 
     monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", "1")
-    args = _args(overlap_moe_expert_parallel_comm=True)
+    args = _args(
+        advantage_estimator=algorithm,
+        pipeline_model_parallel_size=2,
+        task_type="causal_lm",
+        qkv_format="thd",
+        bf16=True,
+        untie_embeddings_and_output_weights=True,
+        **{option: True},
+    )
     monkeypatch.setattr(module, "get_args", lambda: args)
 
     class Untouched:
         def __getattr__(self, name):
             pytest.fail(f"invalid schedule mutated training state through {name}")
 
-    with pytest.raises(ValueError, match="overlap_moe_expert_parallel_comm"):
+    with pytest.raises(ValueError, match=option):
         module.train_one_step(args, 0, 0, [], [Untouched()], Untouched(), Untouched(), 1, 1)
 
 
