@@ -3,6 +3,7 @@
 """RL selective logits use the original head for GRPO and Score Centering."""
 
 from argparse import Namespace
+from functools import partial
 
 import pytest
 
@@ -51,6 +52,7 @@ def test_rl_selective_logits_leaves_other_algorithms_unchanged(monkeypatch):
         ("score_centering", "defer_embedding_wgrad_compute"),
         ("grpo", "defer_embedding_wgrad_compute"),
         ("grpo", "use_mup"),
+        ("grpo", "use_rollout_sampling_replay"),
     ],
 )
 def test_incompatible_schedule_fails_before_pipeline_entry(monkeypatch, algorithm, option):
@@ -69,9 +71,16 @@ def test_incompatible_schedule_fails_before_pipeline_entry(monkeypatch, algorith
     monkeypatch.setattr(module, "get_args", lambda: args)
 
     class Untouched:
+        config = Namespace(fp8=None)
+
         def __getattr__(self, name):
             pytest.fail(f"invalid schedule mutated training state through {name}")
 
+    score = module.get_log_probs_and_entropy
+    if option == "use_rollout_sampling_replay":
+        score = partial(score, use_rollout_sampling_replay=True)
+    with pytest.raises(ValueError, match=option):
+        module.forward_only(score, args, [Untouched()], [], [1])
     with pytest.raises(ValueError, match=option):
         module.train_one_step(args, 0, 0, [], [Untouched()], Untouched(), Untouched(), 1, 1)
 

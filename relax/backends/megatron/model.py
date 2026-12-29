@@ -49,7 +49,7 @@ from relax.models.common.mtp_metrics import mtp_metric_scales
 from relax.utils import tracking_utils
 from relax.utils.agentic_obs import observation_data_fields
 from relax.utils.data.stream_dataloader import MicroBatchListIterator, StreamingTQIterator
-from relax.utils.device import device_module
+from relax.utils.device import device_module, make_current_torch_device
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.megatron_bridge_utils import patch_megatron_model
@@ -619,9 +619,20 @@ def _validate_vit_lr_trainable_params(args: Namespace, model: list[DDP]) -> None
         raise RuntimeError("--vit-lr did not match any trainable vision-encoder parameters in the distributed model.")
 
 
-def _validate_chunked_mtp_lora_head(args: Namespace, model: Sequence[torch.nn.Module]) -> None:
-    """Reject LoRA-wrapped sequence-parallel heads when chunked MTP is
-    active."""
+def _validate_chunked_lora_head(args: Namespace, model: Sequence[torch.nn.Module]) -> None:
+    """Check the actual LoRA targets after all local pipeline chunks are built."""
+    if is_lora_enabled(args) and args.advantage_estimator == "grpo" and _use_rl_selective_logits(args):
+        # Only the output stage sees the wrapper. Agree before any stage enters the schedule.
+        wrapped = any(hasattr(_find_lm_output_layer(chunk), "to_wrap") for chunk in model)
+        if args.pipeline_model_parallel_size > 1:
+            group = mpu.get_pipeline_model_parallel_group()
+            device = "cpu" if torch.distributed.get_backend(group) == "gloo" else make_current_torch_device()
+            count = torch.tensor(int(wrapped), device=device)
+            torch.distributed.all_reduce(count, group=group)
+            wrapped = bool(count.item())
+        if wrapped:
+            raise ValueError("Chunked GRPO requires an LM head without LoRA")
+
     if not args.enable_mtp_training:
         return
     from relax.models.common.chunked_mtp_loss import should_chunk_mtp_loss
@@ -747,7 +758,7 @@ def setup_model_and_optimizer(
             hook(model)
     synchronize_unsplit_forward(args)
     finalize_lora_models([_unwrap_module(chunk) for chunk in model], args)
-    _validate_chunked_mtp_lora_head(args, model)
+    _validate_chunked_lora_head(args, model)
     validate_mtp_only_trainable_params(args, model)
     if role == "actor" or args.loss_type == "sft":
         _configure_chunked_head_grad_sync(args, model)
@@ -1303,7 +1314,11 @@ def forward_only(
         not store_prefix and f is not get_values and getattr(args, "use_rollout_sampling_replay", False)
     )
 
-    response_head = f is get_log_probs_and_entropy and _use_rl_selective_logits(args)
+    # Recognize wrapped scorers for validation without changing their precision or bound arguments.
+    target = f
+    while isinstance(target, partial):
+        target = target.func
+    response_head = target is get_log_probs_and_entropy and _use_rl_selective_logits(args)
     response_only_fp32 = f is get_log_probs_and_entropy and use_response_only_fp32_logits(args)
 
     def forward_step(
@@ -1459,9 +1474,6 @@ def forward_only(
         return output_tensor, f_partial
 
     # TE selects different kernels in eval mode, breaking old/new policy parity.
-    target = f
-    while isinstance(target, partial):
-        target = target.func
     keep_training = (
         target is get_log_probs_and_entropy
         and not store_prefix

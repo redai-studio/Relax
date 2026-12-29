@@ -376,11 +376,11 @@ def test_chunked_mtp_lora_sp_guard_covers_grpo_only_opt_in(monkeypatch):
     )
     monkeypatch.delenv("RELAX_RL_SELECTIVE_LOGITS", raising=False)
     monkeypatch.delenv("RELAX_GRPO_CHUNKED_MTP_LOSS", raising=False)
-    training._validate_chunked_mtp_lora_head(args, [chunk])
+    training._validate_chunked_lora_head(args, [chunk])
 
     monkeypatch.setenv("RELAX_GRPO_CHUNKED_MTP_LOSS", "1")
     with pytest.raises(ValueError, match="without LoRA"):
-        training._validate_chunked_mtp_lora_head(args, [chunk])
+        training._validate_chunked_lora_head(args, [chunk])
 
     config.mtp_loss_type = "e2e_tv"
-    training._validate_chunked_mtp_lora_head(args, [chunk])
+    training._validate_chunked_lora_head(args, [chunk])
