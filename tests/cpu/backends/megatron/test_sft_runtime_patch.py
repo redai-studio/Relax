@@ -211,7 +211,8 @@ def test_region_binding_preserves_chunk_metadata_and_custom_execution_evidence()
     assert owner.kernel is previous
 
 
-def test_measure_only_reports_resident_cutover_and_rolls_back(tmp_path):
+@pytest.mark.parametrize("interrupt", [None, "state", "apply_receipt"])
+def test_measure_only_reports_resident_cutover_and_rolls_back(tmp_path, monkeypatch, interrupt):
     import torch.distributed as dist
 
     from relax.hot_tune.megatron.operators.ce import RuntimeCrossEntropy
@@ -270,6 +271,44 @@ def test_measure_only_reports_resident_cutover_and_rolls_back(tmp_path):
             )
             if not updated:
                 assert api.status(update["id"])["phase"] == "trial_running"
+                if interrupt:
+                    from relax.hot_tune import state
+
+                    rollback = api.rollback(update["id"], {"expected_revision": 1}, None)
+                    target = (
+                        api.job_state.path
+                        if interrupt == "state"
+                        else state.request_file(control, update["id"], "receipt")
+                    )
+                    replace = state.os.replace
+
+                    def fail_once(src, dst):
+                        if dst == target:
+                            monkeypatch.setattr(state.os, "replace", replace)
+                            raise OSError("rollback interrupted")
+                        replace(src, dst)
+
+                    monkeypatch.setattr(state.os, "replace", fail_once)
+                    with pytest.raises(RuntimeError, match="rollback interrupted"):
+                        session.before_step(8)
+                    applied = api.status(update["id"])
+                    undone = api.status(rollback["id"])
+                    current = api.job_state.read()
+                    assert current["closed"]
+                    if interrupt == "state":
+                        assert current["active_revision"] == 1 and current["active_update"] == update["id"]
+                        assert applied["phase"] == "in_doubt" and "restored_revision" not in applied
+                        assert undone["phase"] == "refused"
+                    else:
+                        assert (
+                            current["active_revision"]
+                            == applied["restored_revision"]
+                            == undone["active_revision"]
+                            == 2
+                        )
+                        assert current["active_update"] is None
+                        assert applied["phase"] == undone["phase"] == "rolled_back"
+                    return
         result = api.status(update["id"])
         assert result["phase"] == "verified"
         assert result["trial"]["speedup"] == -0.5

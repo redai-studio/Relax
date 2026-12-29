@@ -109,7 +109,13 @@ class MegatronUpdateSession:
         return merged
 
     def commit_revision(
-        self, receipt: dict, phase: str, *, rollback_of: str | None = None, recovered: bool = False
+        self,
+        receipt: dict,
+        phase: str,
+        *,
+        rollback_of: str | None = None,
+        recovered: bool = False,
+        interrupted_apply: dict | None = None,
     ) -> None:
         receipt["phase"] = phase
 
@@ -119,6 +125,7 @@ class MegatronUpdateSession:
                     self.revision,
                     receipt,
                     rollback_of=rollback_of,
+                    interrupted_apply=interrupted_apply,
                     recovered=recovered,
                     retained_undo=self.history[-1][0] if self.history else None,
                 )
@@ -127,10 +134,14 @@ class MegatronUpdateSession:
         if self.has_failures(reports):
             # The state may already be committed even though publishing its receipt failed.
             if self.publisher and receipt.get("active_revision") == self.revision + 1:
-                failure = (
-                    dict(receipt, error=reports[0]["error"]) if phase in ("awaiting_execution", "ready") else None
-                )
-                self.job_state.close(self.revision + 1, failure=failure)
+                if self.job_state.read()["active_revision"] == self.revision:
+                    failure = dict(interrupted_apply or receipt, phase="in_doubt", error=reports[0]["error"])
+                    self.job_state.close(self.revision, failure=failure)
+                else:
+                    failure = (
+                        dict(receipt, error=reports[0]["error"]) if phase in ("awaiting_execution", "ready") else None
+                    )
+                    self.job_state.close(self.revision + 1, failure=failure)
             raise RuntimeError(f"Could not publish the Megatron update revision: {reports}")
         self.revision = reports[0]["value"]
         self.plans.clear()
@@ -370,7 +381,7 @@ class MegatronUpdateSession:
     ) -> None:
         _, reports = self.collect_reports(undo)
         if self.has_failures(reports):
-            self._close_in_doubt(receipt, reports)
+            self.close_collectively(receipt, rollback_ranks=reports)
             raise RuntimeError("Megatron update rollback could not be confirmed on all ranks")
         self.write_receipt(receipt, restored_phase, rollback_ranks=reports)
 
@@ -389,44 +400,41 @@ class MegatronUpdateSession:
         if self.has_failures(reports):
             self._repair(prepared.commit, receipt, restored_phase="refused")
             return
+        interrupted = None
         if self.verifying is not None:
-            self.write_receipt(
-                self.verifying[0],
-                "rolled_back",
-                error="Explicit rollback",
-                trial=self.trial,
-                restored_revision=self.revision + 1,
-            )
+            interrupted = dict(self.verifying[0], phase="rolled_back", error="Explicit rollback", trial=self.trial)
             self.trial = None
             self.verifying = None
         self.history.pop()
         self.baseline.clear()
-        self.commit_revision(receipt, "rolled_back", rollback_of=identifier)
+        self.commit_revision(receipt, "rolled_back", rollback_of=identifier, interrupted_apply=interrupted)
 
     @staticmethod
     def drain_device() -> None:
         if torch.cuda.is_initialized():
             torch.cuda.synchronize()
 
-    def close(self) -> None:
+    def close(self, *, failure: dict | None = None) -> None:
         if self.trial is not None:
             self.reject_trial("Job ended before trial acceptance")
         self.closed = True
-        if self.resident_reset is not None and self.resident_reset.initial is not None:
-            self.resident_reset.initial.close()
         try:
+            if self.publisher:
+                self.job_state.close(self.revision, failure=failure)
+        finally:
+            if self.resident_reset is not None and self.resident_reset.initial is not None:
+                self.resident_reset.initial.close()
             if self.profile is not None and self.profile.active is not None:
                 self.profile.fail_local("Job ended before capture completed")
-        finally:
-            if self.publisher:
-                self.job_state.close(self.revision)
 
-    def _close_in_doubt(self, receipt: dict, reports: list[dict]) -> None:
-        self.trial = None
-        try:
-            self.write_receipt(receipt, "in_doubt", rollback_ranks=reports)
-        finally:
-            self.close()
+    def close_collectively(self, receipt: dict | None = None, **evidence: Any) -> None:
+        failure = None
+        if receipt is not None:
+            self.trial = None
+            failure = dict(receipt, phase="in_doubt", **evidence)
+        _, reports = self.collect_reports(lambda: self.close(failure=failure))
+        if self.has_failures(reports):
+            raise RuntimeError(f"Could not close the Megatron update session: {reports}")
 
     def reject_trial(self, reason: str) -> None:
         self._reject_verification(reason)
@@ -435,7 +443,7 @@ class MegatronUpdateSession:
         receipt, prepared = self.verifying
         _, reports = self.collect_reports(prepared.rollback_checked)
         if self.has_failures(reports):
-            self._close_in_doubt(receipt, reports)
+            self.close_collectively(receipt, rollback_ranks=reports)
             raise RuntimeError("Verification rollback failed")
         self.history.pop()
         self.baseline.clear()

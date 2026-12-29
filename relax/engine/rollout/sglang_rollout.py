@@ -1349,6 +1349,9 @@ async def generate_rollout_async(
             settled = {task for task in owned if task.done()}
             state.pendings.difference_update(settled)
             state.protected_pendings.difference_update(settled)
+            # Successful groups still pending here never reached the training queue.
+            if settled and references_enabled():
+                await discard_failed_generation(replay_data_manager, list(settled), [], error)
         raise
     finally:
         if (partial_genrm := getattr(state, "partial_genrm", None)) is not None:

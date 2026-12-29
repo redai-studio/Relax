@@ -123,7 +123,7 @@ class TrainingProfile:
     def fail_local(self, error: str) -> None:
         """Training failure and teardown may reach only one rank."""
         active, self.active = self.active, None
-        if self.session.rank == 0 and "segment_step" not in active:
+        if active is not None and self.session.rank == 0 and "segment_step" not in active:
             self._publish(dict(active, phase="failed", error=error))
 
     def finish(self, phase: str, **fields: Any) -> None:
@@ -214,7 +214,6 @@ class TrainingProfile:
             self.nsys_index += 1
             return result if export else None
         active = self.local
-        directory = self.directory / active["output_subdir"] / self.active["id"]
         straggler = active["profiler"] == "straggler"
         if straggler:
             trace = handle()
@@ -222,6 +221,7 @@ class TrainingProfile:
             handle.stop()
         if not export:
             return None
+        directory = self.directory / active["output_subdir"] / self.active["id"]
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = directory / f"step-{step}-rank-{self.session.rank}.json"
         if straggler:

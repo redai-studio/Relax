@@ -501,7 +501,8 @@ def _paired_policy(rank, root):
             lifecycle.begin(role, "stop", None, revision)
             lifecycle.finish(role, "stopped")
             lifecycle.begin(role, "start", None, revision + 1)
-            session = Policy(role, torch.nn.Identity(), root, group=groups[rank])._grpo_update_session
+            policy = Policy(role, torch.nn.Identity(), root, group=groups[rank])
+            session = policy._grpo_update_session
             lifecycle.finish(role, "running")
         dist.barrier(group=dist.group.WORLD)
         if rank == 0:
@@ -518,6 +519,17 @@ def _paired_policy(rank, root):
         assert session.revision == revision + 2
         if rank == 0:
             assert control.status(plan["id"])["phase"] == "planned"
+            pending = control.apply(dict(plan_id=plan["id"], expected_revision=session.revision), None)
+
+        policy.args.num_rollout = 8
+        policy.step(7, x)
+        transfer(7, maintenance=True)
+        assert not session.closed
+        transfer(7)
+        assert session.closed and session.revision == revision + 2
+        if rank == 0:
+            assert control.status(pending["id"])["phase"] == "refused"
+            assert control.job_state.read()["closed"]
 
         # Reuse both processes as ranks of one role with a missing peer.
         session = grpo.ActorUpdateSession(root, dist.group.WORLD, {}, 1, role="actor", paired=True, join_revision=0)

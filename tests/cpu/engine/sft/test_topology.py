@@ -155,7 +155,7 @@ def test_topology_failure_before_commit_closes_switch(tmp_path, failure):
     assert state["active_update"] is None
 
 
-@pytest.mark.parametrize("operation", ["rebuild", "awaiting_execution", "ready"])
+@pytest.mark.parametrize("operation", ["rebuild", "awaiting_execution", "ready", "verified", "recovered"])
 def test_training_abort_after_interrupted_receipt_publication(tmp_path, monkeypatch, operation):
     import torch.distributed as dist
 
@@ -178,12 +178,30 @@ def test_training_abort_after_interrupted_receipt_publication(tmp_path, monkeypa
             raise OSError("publication interrupted")
         return replace(path, destination)
 
-    monkeypatch.setattr(Path, "replace", interrupt)
-    if operation == "rebuild":
+    if operation in ("verified", "recovered"):
+
+        def start(config, _):
+            if operation == "recovered" and config.tensor_model_parallel_size == 4:
+                raise RuntimeError("candidate startup")
+            return []
+
+        switch.before_step(args, 2, lambda: None, lambda: None, start)
+
+        def fail_final(path, receipt):
+            assert receipt["phase"] == operation
+            raise OSError("publication interrupted")
+
+        monkeypatch.setattr("relax.hot_tune.sft.topology_switch.publish_json", fail_final)
+        with pytest.raises(OSError, match="publication interrupted") as exc:
+            switch.after_step(2, {"train/loss": 1.0, "train/grad_norm": 0.5, "optimizer_updated": True})
+        switch.abort_step(exc.value)
+    elif operation == "rebuild":
+        monkeypatch.setattr(Path, "replace", interrupt)
         with pytest.raises(OSError, match="publication interrupted") as exc:
             switch.before_step(args, 2, lambda: None, lambda: None, lambda *_: [])
         switch.abort_step(exc.value)
     else:
+        monkeypatch.setattr(Path, "replace", interrupt)
         dist.init_process_group("gloo", init_method=(tmp_path / "meet").as_uri(), rank=0, world_size=1)
         try:
             session = SFTUpdateSession(tmp_path, dist.group.WORLD, {}, 1, join_revision=0)

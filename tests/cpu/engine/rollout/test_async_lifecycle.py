@@ -149,10 +149,21 @@ async def test_deferred_reward_failure_drains_other_judge_calls(harness, monkeyp
         return [1.0]
 
     monkeypatch.setattr(rollout, "batched_async_rm", score)
+    harness.args.fully_async = False
+    harness.args._pool_defer_genrm = True
+    discarded = []
+
+    async def discard(samples):
+        assert closed.is_set()
+        discarded.extend(sample.index for sample in samples)
+
+    monkeypatch.setattr(rollout, "references_enabled", lambda: True)
+    monkeypatch.setattr(rollout.replay_data_manager, "discard_async", discard)
     try:
         with pytest.raises(ValueError, match="judge failed"):
-            await asyncio.wait_for(rollout._score_deferred_pool(harness.args, harness.state, harness.groups), 3)
+            await asyncio.wait_for(rollout.generate_rollout_async(harness.args, 0, harness.source, None), 3)
         assert closed.is_set()
+        assert not harness.writes and sorted(discarded) == [0, 1]
     finally:
         released.set()
 

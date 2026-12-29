@@ -121,12 +121,35 @@ def test_unused_candidate_rolled_back(job):
     assert model[0](3) == 3
 
 
-def test_failed_restore_stops_session(job):
+def test_failed_restore_stops_session(job, monkeypatch):
+    from unittest.mock import Mock
+
+    from relax.hot_tune.megatron.profile import TrainingProfile
+    from relax.hot_tune.state import read_json
+
     args, _, session, control = job
     args.broken = True
     identifier = apply(job)
-    with pytest.raises(RuntimeError, match="rollback failed"):
+    session.profile = TrainingProfile(session, 5, ["torch"])
+    session.profile.prepare(dict(id="a" * 32, profiler="torch", ranks=None, options={}, num_steps=1), 1)
+    handle = Mock()
+    monkeypatch.setattr(torch.profiler, "profile", lambda **kwargs: handle)
+    gather = dist.all_gather_object
+    admission = []
+
+    def check_admission(*args, **kwargs):
+        if control.status(identifier)["phase"] == "in_doubt":
+            with pytest.raises(HTTPException) as error:
+                control.plan(dict(target="sft.candidate", candidate="next", expected_revision=1), None)
+            admission.append(error.value.status_code)
+        return gather(*args, **kwargs)
+
+    monkeypatch.setattr(dist, "all_gather_object", check_admission)
+    with pytest.raises(RuntimeError, match="rollback failed"), session.profile.capture(1):
         session.after_step()
+    assert admission == [409]
+    assert read_json(session.directory / "pending.json")["id"] == identifier
+    handle.stop.assert_called_once()
     assert control.status(identifier)["phase"] == "in_doubt"
     assert session.closed
 

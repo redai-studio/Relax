@@ -232,14 +232,14 @@ class SFTTopologySwitch:
 
     def abort_step(self, error: Exception) -> None:
         if self.result is not None:
-            receipt, self.result = self.result, None
             state = self.job_state.read()
-            self._failed(state, receipt, error)
+            self._failed(state, self.result, error)
+            self.result = None
 
     def after_step(self, step: int, result: dict | None) -> None:
         if self.result is None:
             return
-        receipt, self.result = self.result, None
+        receipt = self.result
         receipt["seconds"]["ready_to_result"] = (time.time_ns() - receipt["ready_ns"]) / 1e9
         loss = result.get("train/loss") if result else None
         grad_norm = result.get("train/grad_norm") if result else None
@@ -263,3 +263,4 @@ class SFTTopologySwitch:
                     error="Step lacks a successful optimizer update or finite training metrics",
                 )
             )
+        self.result = None

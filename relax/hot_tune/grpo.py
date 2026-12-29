@@ -267,6 +267,7 @@ class ActorUpdateSession(MegatronUpdateSession):
         self.packing = None
         self.role = role
         self.paired = paired
+        self.final_step = False
         self.transfer_id: str | None = None
         super().__init__(*args, publisher=role == "actor", **kwargs)
 
@@ -293,6 +294,7 @@ class ActorUpdateSession(MegatronUpdateSession):
             nonce=uuid.uuid4().hex,
             request=pending,
             verifying=self.verifying is not None,
+            final=self.final_step,
             revision=state["active_revision"],
             maintenance=maintenance or state.get("maintenance"),
         )
@@ -321,14 +323,17 @@ class ActorUpdateSession(MegatronUpdateSession):
                 raise RuntimeError("Actor revision changed with active bindings")
             self.revision = command["revision"]
             self.plans.clear()
-        if not command["request"] and not command["verifying"]:
+        if not command["request"] and not command["verifying"] and not command["final"]:
             return
         self.transfer_id = command["nonce"]
         self.vote = 0
         try:
             if command["verifying"]:
                 self.after_step(step=step)
-            self.dispatch(command["request"], step + 1)
+            if command["final"]:
+                self.close_collectively()
+            else:
+                self.dispatch(command["request"], step + 1)
         finally:
             self.transfer_id = None
 

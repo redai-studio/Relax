@@ -54,11 +54,37 @@ class JobUpdateState:
             # state.json is the commit point. Finish an interrupted rename before accepting another revision.
             receipt = read_json(self.staged_receipt)
             if receipt is not None:
-                if receipt["active_revision"] == self.read()["active_revision"]:
-                    self.staged_receipt.replace(request_file(self.directory, receipt["id"], "receipt"))
+                state = self.read()
+                if receipt["active_revision"] == state["active_revision"] and (
+                    not receipt.get("closing") or state.get("closed")
+                ):
+                    self._publish_staged(receipt)
                 else:
                     self.staged_receipt.unlink()
             yield
+
+    def _publish_staged(self, staged: dict) -> None:
+        if "id" in staged:
+            self.staged_receipt.replace(request_file(self.directory, staged["id"], "receipt"))
+            return
+        # Keep the bundle until every receipt is published. Recovery can repeat any prefix.
+        for item in staged["receipts"]:
+            publish_json(request_file(self.directory, item["id"], "receipt"), item)
+        self.staged_receipt.unlink()
+
+    def _commit_state(self, state: dict, receipts: list[dict]) -> None:
+        if not receipts:
+            publish_json(self.path, state)
+            return
+        closing = state.get("closed", False)
+        staged = (
+            receipts[0]
+            if len(receipts) == 1 and not closing
+            else dict(active_revision=state["active_revision"], closing=closing, receipts=receipts)
+        )
+        publish_json(self.staged_receipt, staged)
+        publish_json(self.path, state)
+        self._publish_staged(staged)
 
     def initialize(self) -> None:
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -82,6 +108,7 @@ class JobUpdateState:
         replayable: bool = False,
         topology: bool = False,
         rollback_of: str | None = None,
+        interrupted_apply: dict | None = None,
         retained_undo: str | None = None,
         recovered: bool = False,
     ) -> int:
@@ -117,10 +144,10 @@ class JobUpdateState:
                 )
             state.update(active_revision=revision + 1, switching=False)
             receipt["active_revision"] = state["active_revision"]
-            destination = request_file(self.directory, receipt["id"], "receipt")
-            publish_json(self.staged_receipt, receipt)
-            publish_json(self.path, state)
-            self.staged_receipt.replace(destination)
+            receipts = [receipt]
+            if interrupted_apply is not None:
+                receipts.append(dict(interrupted_apply, restored_revision=revision + 1))
+            self._commit_state(state, receipts)
             return state["active_revision"]
 
     def close(self, revision: int | None = None, *, switching: bool = False, failure: dict | None = None) -> None:
@@ -131,22 +158,19 @@ class JobUpdateState:
                 state["active_revision"] != revision or bool(state.get("switching")) != switching
             ):
                 return
+            receipts = []
             if failure and "id" in failure:
-                publish_json(
-                    request_file(self.directory, failure["id"], "receipt"),
-                    dict(failure, phase="failed", active_revision=state["active_revision"]),
-                )
+                phase = "in_doubt" if failure.get("phase") == "in_doubt" else "failed"
+                receipts.append(dict(failure, phase=phase, active_revision=state["active_revision"]))
             pending = read_json(self.directory / "pending.json")
-            if pending:
+            if pending and (not receipts or pending["id"] != receipts[0]["id"]):
                 path = request_file(self.directory, pending["id"], "receipt")
                 if revision is None and failure and state.get("switching"):
-                    publish_json(
-                        path,
+                    receipts.append(
                         dict(failure, id=pending["id"], phase="failed", active_revision=state["active_revision"]),
                     )
                 elif read_json(path) is None:
-                    publish_json(
-                        path,
+                    receipts.append(
                         {
                             "id": pending["id"],
                             "phase": "refused",
@@ -154,4 +178,4 @@ class JobUpdateState:
                             "error": "The update session is closed",
                         },
                     )
-            publish_json(self.path, dict(state, closed=True, switching=False))
+            self._commit_state(dict(state, closed=True, switching=False), receipts)

@@ -102,8 +102,7 @@ class ResidentReset:
         seconds = self.receipt["seconds"]
         seconds[name] = seconds.get(name, 0) + time.monotonic() - started
         if self.session.has_failures(reports):
-            self.session.write_receipt(self.receipt, "in_doubt", failed_stage=name, failed_ranks=reports)
-            self.session.close()
+            self.session.close_collectively(self.receipt, failed_stage=name, failed_ranks=reports)
             raise RuntimeError(f"SFT reset failed at {name}. Cold start required: {reports}")
         return result
 
