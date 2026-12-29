@@ -123,6 +123,7 @@ if [[ "${EVAL_INTERVAL}" -gt 0 ]]; then
     EVAL_ARGS+=(
         --eval-prompt-data openr1_holdout "${SPLIT_DIR}/eval.parquet"
         --eval-interval "${EVAL_INTERVAL}"
+        --eval-max-prompt-len "${MAX_PROMPT_LEN}"
         --n-samples-per-eval-prompt 1
         --eval-temperature 0
     )
@@ -295,13 +296,15 @@ export NVSHMEM_LIB_PATH="${NVSHMEM_LIB_PATH:-${SITE_PKGS}/nvidia/nvshmem/lib}"
 export TORCH_LIB_PATH="${TORCH_LIB_PATH:-${SITE_PKGS}/torch/lib}"
 CUDNN_LIB_PATH="${SITE_PKGS}/nvidia/cudnn/lib"
 export LD_LIBRARY_PATH="${CUDNN_LIB_PATH}:${NVSHMEM_LIB_PATH}:${TORCH_LIB_PATH}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-export PATH="/usr/local/cuda/bin:/opt/sglang/bin:${PATH}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
 export MKL_NUM_THREADS="${MKL_NUM_THREADS:-8}"
 export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-8}"
 export RAY_JOBS_ADDRESS
 
 if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
+    # Prepend CUDA/SGLang bins only before ray-job.sh so its ray-bin wrapper
+    # remains first on PATH on re-entry and enforces SUCCEEDED job status.
+    export PATH="/usr/local/cuda/bin:/opt/sglang/bin:${PATH}"
     export RELAX_SKIP_CLUSTER_CLEANUP="${RELAX_SKIP_CLUSTER_CLEANUP:-0}"
     exec bash "${RELAX_ROOT}/scripts/entrypoint/ray-job.sh" "${BASH_SOURCE[0]}" "$@"
 fi

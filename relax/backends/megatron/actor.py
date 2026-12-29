@@ -2168,8 +2168,9 @@ class MegatronTrainRayActor(TrainRayActor):
         )
         inline_old_log_probs = not inline_log_probs_blockers
         if (
-            self.args.colocate
-            and self.args.true_on_policy_mode
+            not is_offline_mode(self.args)
+            and getattr(self.args, "colocate", False)
+            and getattr(self.args, "true_on_policy_mode", False)
             and is_megatron_main_rank()
             and not getattr(self, "_logged_colocate_inline_log_probs", False)
         ):
