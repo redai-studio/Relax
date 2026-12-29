@@ -143,8 +143,10 @@ export RAY_JOBS_ADDRESS="$verified_ray_jobs_address"
 bash "$script"
 ```
 
-`DRY_RUN=1` 输出完整参数，`--check` 检查本地依赖和数据路径。默认训练 10 步，开启 ClearML，关闭 profiler 和定期保存。通过 `TRAIN_STEPS`、`PROJECT_NAME`、`EXP_NAME` 和 `CLEARML` 调整。设置 `PROFILE=1 PROFILE_UPDATE=5` 可采集第 5 次更新。`RAY_NO_WAIT=1` 只等待提交，完整日志请通过 Ray Job ID 查询。
+`DRY_RUN=1` 输出完整参数，`--check` 按训练进程的 Python 路径检查本地是否能找到 Megatron Core、Bridge、Transformer Engine 和 MoK，并检查模型配置与数据路径。该检查不加载 CUDA 扩展，也不验证远端节点。默认训练 10 步，开启 ClearML，关闭 profiler、调优日志和定期保存。通过 `TRAIN_STEPS`、`PROJECT_NAME`、`EXP_NAME` 和 `CLEARML` 调整。设置 `PROFILE=1 PROFILE_UPDATE=5` 可采集第 5 次更新。`RAY_NO_WAIT=1` 只等待提交，完整日志请通过 Ray Job ID 查询。
 
-`SAVE_INTERVAL` 设为正数时，脚本在 `$SAVE_DIR/$EXP_NAME/checkpoints` 保存最近两个检查点。恢复时使用相同的实验名、输出根目录和并行配置，`TRAIN_STEPS` 为目标总步数。
+默认 `EVAL_SIZE=none`，全部数据用于训练，至少需要 512 条记录。设置 `EVAL_SIZE=512` 时，先留出 512 条，每 100 步评测一次。即使只跑 10 步也要至少 1,024 条记录。复现旧版脚本的实验或从其检查点续训时，请显式设置 `EVAL_SIZE=512`，保持相同的训练样本和顺序。
+
+`SAVE_INTERVAL` 设为正数时，脚本在 `$SAVE_DIR/$EXP_NAME/checkpoints` 保存最近两个检查点。恢复时使用相同的实验名、输出根目录、并行配置和数据划分，`TRAIN_STEPS` 为目标总步数。
 
 Qwen4 的 TP1 投影布局和 MoK 选择条件在 `relax/models/qwen4/precision.py`。Attention 投影使用 `relax/backends/megatron/fp8/`，路由专家通过 `relax/backends/megatron/mok_grad.py` 获取梯度缓冲区。

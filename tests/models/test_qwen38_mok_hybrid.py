@@ -64,20 +64,21 @@ def test_mok_dglu_uses_joint_scales_for_each_active_expert() -> None:
 
     # At G=0, SiLU' is 1/2. At G=28, sigmoid rounds to 1 in FP32. The
     # largest derivative changes from the gate column to the up column.
-    gu = torch.full((768, 1024), 7, device="cuda", dtype=torch.bfloat16)
-    gu[:256, :512] = 0
-    gu[256:, :512] = 28
-    dh = torch.ones((768, 512), device="cuda", dtype=torch.bfloat16)
-    ends = torch.tensor([256, 256, 768], device="cuda", dtype=torch.int32)
+    # The last expert's peak occurs only after the first 1,024-row pass.
+    gu = torch.full((1536, 1024), 7, device="cuda", dtype=torch.bfloat16)
+    gu[:1280, :512] = 0
+    gu[1280:, :512] = 28
+    dh = torch.ones((1536, 512), device="cuda", dtype=torch.bfloat16)
+    ends = torch.tensor([256, 256, 1536], device="cuda", dtype=torch.int32)
     packed, inverse = mok_cast.swiglu_backward(gu, dh, ends, fuse_dglu=True)
     expected_scales = torch.tensor([3.5 / 57344, 1, 28 / 57344], device="cuda")
     torch.testing.assert_close(inverse, expected_scales, rtol=0, atol=0)
     expected = torch.empty_like(gu, dtype=torch.float32)
-    expected[:256, :512] = 3.5
-    expected[:256, 512:] = 0
-    expected[256:, :512] = 7
-    expected[256:, 512:] = 28
-    scales = expected_scales.repeat_interleave(torch.tensor([256, 0, 512], device="cuda"), output_size=768)
+    expected[:1280, :512] = 3.5
+    expected[:1280, 512:] = 0
+    expected[1280:, :512] = 7
+    expected[1280:, 512:] = 28
+    scales = expected_scales.repeat_interleave(torch.tensor([256, 0, 1280], device="cuda"), output_size=1536)
     torch.testing.assert_close(packed.float() * scales[:, None], expected, rtol=0, atol=0)
 
 
@@ -85,28 +86,32 @@ def test_mok_dglu_uses_joint_scales_for_each_active_expert() -> None:
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
     reason="Requires one SM100 or SM103 GPU for FP8 MoK epilogue and combine",
 )
-def test_mok_packed_routes_preserve_unweighted_output_for_router_gradients() -> None:
-    """A zero router probability must still receive the original score
-    gradient."""
+@pytest.mark.parametrize("hidden,topk,compact", [(2560, 2, False), (2048, 8, True)])
+def test_mok_packed_routes_preserve_unweighted_output_for_router_gradients(
+    hidden: int, topk: int, compact: bool
+) -> None:
+    """A zero router probability must still receive the original score gradient."""
     from relax.backends.megatron.fp8 import mok_peer
     from relax.backends.megatron.fp8.mok_gemm import project
 
     # One nonzero contraction lane makes each 128-column block exactly
     # representable. Different block magnitudes reveal scale or slot mixups.
     device = torch.device("cuda")
-    tokens, hidden = 256, 2560
-    values = torch.tensor([448, 224, 112, 56, 28], device=device).repeat(4).repeat_interleave(128).float()
-    x = torch.zeros(2 * tokens, 128, device=device)
-    x[:tokens, 0] = 1
-    x[tokens:, 0] = -2
-    w = torch.zeros(2, hidden, 128, device=device)
+    tokens = 256
+    values = torch.tensor([448, 224, 112, 56, 28], device=device).repeat(4).repeat_interleave(128).float()[:hidden]
+    factors = (-2.0) ** torch.arange(topk, device=device)
+    x = torch.zeros(topk * tokens, 128, device=device)
+    x[:, 0] = factors.repeat_interleave(tokens)
+    w = torch.zeros(topk, hidden, 128, device=device)
     w[:, :, 0] = values
-    scale = torch.ones(2, device=device)
-    ends = torch.tensor([tokens, 2 * tokens], dtype=torch.int32, device=device)
-    destinations = torch.arange(2 * tokens, device=device, dtype=torch.int32).view(tokens, 2).T.contiguous().flatten()
+    scale = torch.ones(topk, device=device)
+    ends = torch.arange(1, topk + 1, dtype=torch.int32, device=device) * tokens
+    slots = torch.arange(topk * tokens, device=device, dtype=torch.int32).view(tokens, topk)
+    destinations = slots.T.contiguous().flatten()
     rank = torch.zeros_like(destinations)
     rank[-1] = -1
-    buffer = torch.empty((tokens, 2, hidden), device=device, dtype=torch.bfloat16)
+    width = mok_peer.workspace_width(hidden, topk, ep=8) if compact else hidden
+    buffer = torch.empty((tokens, topk, width), device=device, dtype=torch.bfloat16)
     pointers = torch.tensor([buffer.data_ptr()], device=device, dtype=torch.int64)
     project(
         x.to(torch.float8_e4m3fn),
@@ -118,15 +123,18 @@ def test_mok_packed_routes_preserve_unweighted_output_for_router_gradients() -> 
         fp8_peer=True,
     )
 
-    top = torch.tensor([0, 1], device=device, dtype=torch.int32).repeat(tokens, 1)
-    top[-1, 1] = -1
-    probability = torch.tensor([0.0, 0.5], device=device).repeat(tokens, 1)
-    routes = torch.stack([values, -2 * values]).repeat(tokens, 1, 1)
-    routes[-1, 1] = 0
+    top = torch.arange(topk, device=device, dtype=torch.int32).repeat(tokens, 1)
+    top[-1, -1] = -1
+    probability = (0.5 ** torch.arange(topk, device=device)).repeat(tokens, 1)
+    probability[:, 0] = 0
+    routes = (factors[:, None] * values).repeat(tokens, 1, 1)
+    routes[-1, -1] = 0
     expected = (routes * probability.unsqueeze(-1)).sum(dim=1).bfloat16()
-    torch.testing.assert_close(mok_peer.combine(buffer, top, probability), expected, rtol=0, atol=0)
-    torch.testing.assert_close(mok_peer.combine(buffer, top), routes.sum(dim=1).bfloat16(), rtol=0, atol=0)
-    saved = mok_peer.snapshot(buffer, top)
+    logical = hidden if compact else None
+    torch.testing.assert_close(mok_peer.combine(buffer, top, probability, hidden=logical), expected, rtol=0, atol=0)
+    unweighted = mok_peer.combine(buffer, top, hidden=logical)
+    torch.testing.assert_close(unweighted, routes.sum(dim=1).bfloat16(), rtol=0, atol=0)
+    saved = mok_peer.snapshot(buffer, top, hidden=logical)
     buffer.zero_()
     dy = torch.ones(hidden, tokens, device=device, dtype=torch.bfloat16).T
     torch.testing.assert_close(mok_peer.router_dot(saved, dy, top, probability), routes.sum(dim=2), rtol=0, atol=0)
@@ -134,52 +142,65 @@ def test_mok_packed_routes_preserve_unweighted_output_for_router_gradients() -> 
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="Requires one SM100 or SM103 GPU for the direct E4M3 to E5M2 dispatch path",
+    reason="Requires one SM100 or SM103 GPU for direct FP8 MoK dispatch",
 )
-def test_mok_direct_dispatch_scales_the_weighted_gradient_per_expert() -> None:
-    """A token's unweighted peak cannot serve both of its expert routes."""
+@pytest.mark.parametrize("ep,hidden,backward", [(2, 512, True), (8, 2048, False), (8, 2048, True)])
+def test_mok_direct_dispatch_scales_each_active_expert(ep: int, hidden: int, backward: bool) -> None:
+    """Each expert scales X or its probability-weighted dY after dispatch."""
     from types import SimpleNamespace
 
-    from relax.backends.megatron.fp8 import mok_cast
+    from relax.backends.megatron.fp8 import mok_cast, mok_peer
 
-    # Two independent allocations on one GPU exercise peer offsets. The FP8
-    # payloads for both halves are exact with different power-of-two scales.
-    tokens, width = 128, 512
+    # Independent allocations on one GPU emulate the peers. Each expert gets
+    # 256 slots, including one padded route that must not influence its peak.
+    tokens, topk = 256 // ep, ep
+    width = hidden
+    if ep == 8:
+        width = mok_peer.workspace_width(hidden, topk, ep)
+        assert width < hidden
     pattern = torch.tensor([448, -112, 28, 0, 56, -14, 0, 7], device="cuda").repeat_interleave(64)
-    dy = pattern.bfloat16().repeat(2, tokens, 1)
-    dy[1] *= 2
-    probabilities = torch.tensor([[0.99, 0.01], [0.13, 0.87]], device="cuda").repeat_interleave(tokens, 0)
-    probabilities = probabilities.view(2, tokens, 2)
-    probabilities[1, -1] = 1.0
+    inputs = pattern.bfloat16().repeat(ep, tokens, hidden // 512)
+    inputs *= (2.0 ** torch.arange(ep, device="cuda"))[:, None, None]
+    inputs[:, 1::2] *= -1
+    weights = torch.tensor([[0.99, 0.01], [0.13, 0.87]], device="cuda")
+    probabilities = weights[:, None, :].repeat(ep // 2, tokens, topk // 2) / (topk // 2)
+    probabilities[-1, -1] = 1.0
+    capacity = topk * 256
     peers = []
-    for src in dy:
+    for src in inputs:
+        buffer = src.new_empty((tokens, width))
         workspace = SimpleNamespace(
-            d_y_buffer=torch.empty_like(src),
-            ep_size=2,
-            topk=2,
+            x_buffer=buffer,
+            d_y_buffer=buffer,
+            ep_size=ep,
+            topk=topk,
             num_local_tokens=tokens,
-            hidden_size=width,
-            schedule_capacity=512,
+            hidden_size=hidden,
+            schedule_capacity=capacity,
         )
-        mok_cast.publish(workspace, src, backward=True, packed=True, direct=True)
-        peers.append(workspace.d_y_buffer)
+        mok_cast.publish(workspace, src, backward=backward, packed=True, direct=True)
+        peers.append(buffer)
+    addresses = [buf.data_ptr() for buf in peers]
     pointers = torch.tensor(
-        [[0, 0], [buf.data_ptr() for buf in peers], [p.data_ptr() for p in probabilities]],
-        dtype=torch.int64,
-        device="cuda",
+        [addresses, addresses, [p.data_ptr() for p in probabilities]], dtype=torch.int64, device="cuda"
     )
-    rank = torch.arange(2, device="cuda", dtype=torch.int32).repeat_interleave(tokens).repeat(2)
+    rank = torch.arange(ep, device="cuda", dtype=torch.int32).repeat_interleave(tokens).repeat(topk)
     rank[255::256] = -1
-    choice = torch.arange(2, device="cuda", dtype=torch.int32).repeat_interleave(256)
-    slot = 2 * torch.arange(tokens, device="cuda", dtype=torch.int32).repeat(4) + choice
+    choice = torch.arange(topk, device="cuda", dtype=torch.int32).repeat_interleave(256)
+    slot = topk * torch.arange(tokens, device="cuda", dtype=torch.int32).repeat(ep * topk) + choice
     schedule = SimpleNamespace(peer_rank=rank, peer_token_idx=slot)
-    ends = torch.tensor([256, 512], dtype=torch.int32, device="cuda")
-    data, inverse = mok_cast.gather(workspace, schedule, pointers, ends, 512, backward=True, packed=True, direct=True)
+    ends = torch.arange(1, topk + 1, dtype=torch.int32, device="cuda") * 256
+    data, inverse = mok_cast.gather(
+        workspace, schedule, pointers, ends, capacity, backward=backward, packed=True, direct=True
+    )
 
-    weighted = (dy.float().unsqueeze(0) * probabilities.permute(2, 0, 1).unsqueeze(-1)).bfloat16().float()
-    weighted[:, 1, -1] = 0
-    peak = weighted.abs().amax(dim=(1, 2, 3))
-    gain = torch.full_like(peak, torch.finfo(torch.float8_e5m2).max) / peak
-    expected = (weighted * gain[:, None, None, None]).to(torch.float8_e5m2)
+    expected = inputs.float().repeat(topk, 1, 1, 1)
+    if backward:
+        expected = (expected * probabilities.permute(2, 0, 1).unsqueeze(-1)).bfloat16().float()
+    expected[:, -1, -1] = 0
+    peak = expected.abs().amax(dim=(1, 2, 3))
+    dtype = torch.float8_e5m2 if backward else torch.float8_e4m3fn
+    gain = torch.full_like(peak, torch.finfo(dtype).max) / peak
+    expected = (expected * gain[:, None, None, None]).to(dtype)
     torch.testing.assert_close(data.float(), expected.reshape_as(data).float(), rtol=0, atol=0)
     torch.testing.assert_close(inverse, torch.ones_like(gain) / gain, rtol=0, atol=0)

@@ -39,7 +39,7 @@ def install_fp8_packing(
 ) -> None:
     """Qwen4 DDP packs two local KV groups. MFSDP uses native TE projections."""
     FP8_LAYOUT.validate(args)
-    if targets and not args.use_megatron_fsdp:
+    if targets:
         from relax.backends.megatron.fp8.projection_join import install
 
         install(modules, targets, layout=FP8_LAYOUT)

@@ -19,7 +19,7 @@ export RELAX="$(cd -- "${SCRIPT_DIR}/../../../.." && pwd)"
 : "${DATA_DIR:?Set DATA_DIR to the SFT messages dataset}"
 : "${SAVE_DIR:?Set SAVE_DIR to the persistent checkpoint root}"
 : "${MEGATRON:?Set MEGATRON to the patched Megatron root}"
-export RAY_NO_WAIT="${RAY_NO_WAIT-}"
+export RAY_NO_WAIT="${RAY_NO_WAIT:-0}"
 export RELAX_SKIP_CLUSTER_CLEANUP=1
 
 if (( $# > 1 )) || [[ $# == 1 && "${1:-}" != --check ]]; then
@@ -33,6 +33,7 @@ TRAIN_STEPS="${TRAIN_STEPS:-${NUM_STEPS:-10}}"
 # Keep checkpoint I/O out of the short benchmark. Choose a positive interval for resumable training.
 SAVE_INTERVAL="${SAVE_INTERVAL:-0}"
 if [[ "$SAVE_INTERVAL" == none ]]; then SAVE_INTERVAL=0; fi
+EVAL_SIZE="${EVAL_SIZE:-none}"
 CLEARML="${CLEARML:-${USE_CLEARML:-1}}"
 PROFILE="${PROFILE:-0}"
 PROFILE_UPDATE="${PROFILE_UPDATE:-$TRAIN_STEPS}"
@@ -40,23 +41,30 @@ DRY_RUN="${DRY_RUN:-0}"
 
 if [[ ! "$EXP_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ||
       ! "$TRAIN_STEPS" =~ ^[1-9][0-9]*$ || ! "$SAVE_INTERVAL" =~ ^(0|[1-9][0-9]*)$ ||
+      ! "$EVAL_SIZE" =~ ^(none|[1-9][0-9]*)$ || ! "$RAY_NO_WAIT" =~ ^[01]$ ||
       ! "$DRY_RUN" =~ ^[01]$ || ! "$PROFILE" =~ ^[01]$ || ! "$CLEARML" =~ ^[01]$ ]]; then
-    echo "Expected a stable EXP_NAME, positive TRAIN_STEPS, SAVE_INTERVAL>=0 and 0/1 switches." >&2
+    echo "Expected a stable EXP_NAME, positive TRAIN_STEPS, SAVE_INTERVAL>=0, EVAL_SIZE=none or a positive count, and 0/1 switches." >&2
     exit 2
 fi
 
 ckpt_dir="${SAVE_DIR}/${EXP_NAME}/checkpoints"
 # The tracker stores the last zero-based rollout ID. PROFILE_UPDATE is a one-based global update.
 completed_updates=0
-resume_scheduler=0
+resume_args=()
 tracker="${ckpt_dir}/latest_checkpointed_iteration.txt"
 if [[ -f "$tracker" ]]; then
     iteration=$(<"$tracker")
     if [[ "$iteration" == release ]]; then
-        completed_updates=1  # Megatron loads weights only and returns iteration 0.
+        # Release checkpoints contain weights only. Start with the first batch.
+        resume_args=(--start-rollout-id 0)
     elif [[ "$iteration" =~ ^[0-9]+$ ]]; then
         completed_updates=$((10#$iteration + 1))
-        resume_scheduler=1
+        if (( completed_updates >= TRAIN_STEPS )); then
+            echo "Already completed $completed_updates updates. Increase TRAIN_STEPS or use a new EXP_NAME." >&2
+            exit 2
+        fi
+        # Extending TRAIN_STEPS changes the inferred weight-decay horizon. Keep the saved schedule.
+        resume_args=(--use-checkpoint-opt_param-scheduler)
     else
         echo "Invalid checkpoint iteration in $tracker." >&2
         exit 2
@@ -74,8 +82,9 @@ for path in "$MODEL_DIR" "$DATA_DIR" "$SAVE_DIR" "$MEGATRON"; do
 done
 if [[ "${1:-}" == --check ]]; then DRY_RUN=0; fi
 if [[ "$DRY_RUN" == 0 ]]; then
-    [[ -f "$MODEL_DIR/config.json" && -e "$DATA_DIR" && -d "$MEGATRON/megatron" ]] || {
-        echo "Check MODEL_DIR, DATA_DIR and MEGATRON before submitting." >&2
+    [[ -f "$MODEL_DIR/config.json" && -e "$DATA_DIR" &&
+       -d "$MEGATRON/megatron/core" && -d "$MEGATRON/megatron/bridge" ]] || {
+        echo "Check MODEL_DIR/config.json, DATA_DIR and MEGATRON/megatron/{core,bridge} before submitting." >&2
         exit 2
     }
     if (( $# == 0 )); then
@@ -107,8 +116,6 @@ ENV_ARGS=(
     "SAVE_DIR=${SAVE_DIR}"
     "TENSORBOARD_DIR=${run_dir}/tensorboard"
     "CLEARML_CACHE_DIR=${run_dir}/clearml"
-    "RELAX_PROFILE_DIR=${run_dir}/traces"
-    "RELAX_AUTOTUNE_LOG_DIR=${run_dir}/autotune"
     "QWEN38_WORKSPACE=${RELAX}"
 
     # CUDA, communication and compilation
@@ -199,6 +206,8 @@ for key in TE_SOURCE FLASHINFER_CUBIN_DIR GLOO_SOCKET_IFNAME NCCL_SOCKET_IFNAME 
 done
 if [[ "$PROFILE" == 1 ]]; then
     ENV_ARGS+=(
+        "RELAX_PROFILE_DIR=${run_dir}/traces"
+        "RELAX_AUTOTUNE_LOG_DIR=${run_dir}/autotune"
         RELAX_QWEN38_RECORD_FUNCTION_TAGS=1
         RELAX_PROFILE_GZIP_LEVEL=1
         RELAX_PROFILE_RANKS=0,8,16,24
@@ -289,9 +298,8 @@ CKPT_ARGS=(
     --megatron-to-hf-mode bridge
     --load "${ckpt_dir}"
     --num-rollout "${TRAIN_STEPS}"
+    "${resume_args[@]}"
 )
-# Extending TRAIN_STEPS changes the inferred weight-decay horizon. Keep the saved schedule.
-if (( resume_scheduler )); then CKPT_ARGS+=(--use-checkpoint-opt_param-scheduler); fi
 if [[ "$SAVE_INTERVAL" != 0 ]]; then
     CKPT_ARGS+=(
         --save "${ckpt_dir}"
@@ -332,9 +340,10 @@ SFT_ARGS=(
     --multimodal-keys '{"image":"images"}'
     --image-max-token-num 128
     --sft-packing-strategy binpack
-    --eval-size 512
-    --eval-interval 100
 )
+if [[ "$EVAL_SIZE" != none ]]; then
+    SFT_ARGS+=(--eval-size "$EVAL_SIZE" --eval-interval 100)
+fi
 
 OPTIMIZER_ARGS=(
     --optimizer adam
@@ -416,7 +425,15 @@ PY
 fi
 
 if [[ "${1:-}" == --check ]]; then
-    echo "Validated local inputs and runtime. No Ray job submitted."
+    env "${ENV_ARGS[@]}" python -B - <<'PY'
+from importlib.util import find_spec
+
+required = ("megatron.core", "megatron.bridge", "transformer_engine", "mok")
+missing = [name for name in required if find_spec(name) is None]
+if missing:
+    raise SystemExit("Missing local training packages: " + ", ".join(missing))
+PY
+    echo "Validated local paths and package discovery. No Ray job submitted."
     exit 0
 fi
 
@@ -424,8 +441,9 @@ cd "${RELAX}"
 mkdir -p "${SAVE_DIR}/${EXP_NAME}"
 mkdir "$run_dir"
 echo "Run directory: $run_dir"
-ray job submit \
-    ${RAY_NO_WAIT:+--no-wait} \
+ray_args=()
+if [[ "$RAY_NO_WAIT" == 1 ]]; then ray_args+=(--no-wait); fi
+ray job submit "${ray_args[@]}" \
     --address="${RAY_JOBS_ADDRESS}" \
     --submission-id "${EXP_NAME}-${now}-$$" \
     --runtime-env-json="${RUNTIME_ENV_JSON}" \

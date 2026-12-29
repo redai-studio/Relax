@@ -12,16 +12,12 @@ import triton
 import triton.language as tl
 
 from relax.backends.megatron.mok_grad import routed_main_grad_views
-from relax.utils.logging_utils import get_logger
 
 from . import mok_cast, mok_gemm, mok_peer
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-
-logger = get_logger(__name__)
 
 
 def before_step(
@@ -43,28 +39,17 @@ def before_step(
         targets.extend(bound)
     if not targets:
         return None
-    if hasattr(targets[0], "_hybrid_stats"):
-        if any(m._hybrid_stats[0] != 1 or not m._hybrid_stats[2] for m in targets):
-            raise RuntimeError("Expected one weight conversion and at least one HYBRID backward per layer and update")
-        if not getattr(targets[0], "_hybrid_reported", False):
-            logger.info(
-                "MoK HYBRID previous update, %d layers, per layer builds/forwards/backwards %s. "
-                "FC1/FC2 E4M3 x E4M3, dX/dH/dW1/dW2 E5M2 x E4M3",
-                len(targets),
-                sorted({tuple(m._hybrid_stats) for m in targets}),
-            )
-            targets[0]._hybrid_reported = True
     if targets[0]._hybrid_overlap_dx_dw and targets[0]._hybrid_dx_stream is None:
         side = torch.cuda.Stream()
         for module in targets:
             module._hybrid_dx_stream = side
     for module in targets:
         module._routed_weight_view_cache = None
-        module._hybrid_stats = [0, 0, 0]
+        module._hybrid_cache_enabled = True
 
     def release_weights() -> None:
-        # Preserve update statistics for the next step, but drop the casts before Adam and checkpointing.
         for module in targets:
+            module._hybrid_cache_enabled = False
             module._routed_weight_view_cache = None
 
     return release_weights
@@ -87,7 +72,7 @@ def _weight_group(params: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, torch
     # Each FC matrix shares one current scale. Its transpose reuses the same
     # bytes, so the cache never retains a second layout or a BF16 gather view.
     if any(p.ndim != 2 or p.dtype != torch.bfloat16 or not p.is_contiguous() for p in params):
-        raise RuntimeError("MoK requires full BF16 expert matrices after MFSDP all-gather")
+        raise RuntimeError("MoK requires contiguous, full BF16 expert matrices")
     values = torch.stack(params)
     peak = values.abs().amax(dim=(1, 2))
     data = torch.empty_like(values, dtype=torch.float8_e4m3fn)
@@ -100,7 +85,7 @@ def _weight_group(params: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, torch
 
 
 def _weights(module: Any, params: tuple[torch.Tensor, ...]) -> tuple:
-    cache = module.training and hasattr(module, "_hybrid_stats")
+    cache = module.training and getattr(module, "_hybrid_cache_enabled", False)
     if cache and module._routed_weight_view_cache is not None:
         return module._routed_weight_view_cache
     e = module.num_local_experts
@@ -109,7 +94,6 @@ def _weights(module: Any, params: tuple[torch.Tensor, ...]) -> tuple:
     packed = _weight_group(params[:e]), _weight_group(params[e:])
     if cache:
         module._routed_weight_view_cache = packed
-        module._hybrid_stats[0] += 1
     return packed
 
 
@@ -226,8 +210,6 @@ class RoutedHybrid(torch.autograd.Function):
             )
             ctx.save_for_backward(prob, *qx, *qh, gu, routed)
             ctx.state = module, w, s, ends, peers, w1, w2
-        if module.training and hasattr(module, "_hybrid_stats"):
-            module._hybrid_stats[1] += 1
         return y
 
     @staticmethod
@@ -302,8 +284,6 @@ class RoutedHybrid(torch.autograd.Function):
             dx = mok_peer.combine(w.d_x_routed_buffer, s.top_experts, hidden=w.hidden_size)
         else:
             dx = ops.bwd_epilogue(None, w.d_x_routed_buffer, s.top_experts)
-        if hasattr(module, "_hybrid_stats"):
-            module._hybrid_stats[2] += 1
         return None, dx, dp, None, None, *module.finish_routed_weight_gradients()
 
 

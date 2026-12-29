@@ -565,7 +565,8 @@ def _configure_bridge_model(
 
         install_packing = None
         if qwen4_precision.is_qwen4_moe(model):
-            install_packing = qwen4_precision.install_fp8_packing
+            if not args.use_megatron_fsdp:
+                install_packing = qwen4_precision.install_fp8_packing
         elif qwen38:
             from relax.models.qwen3_8.precision import install_fp8_packing as install_packing
 

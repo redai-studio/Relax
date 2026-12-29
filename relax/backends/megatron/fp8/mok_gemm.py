@@ -168,7 +168,7 @@ def wgrad(
     ends: torch.Tensor,
     grads: tuple[torch.Tensor, ...],
 ) -> None:
-    """Accumulate dY.T @ X into this backward's full MFSDP gradient views."""
+    """Accumulate dY.T @ X into this backward's full expert gradient views."""
     e, m, n = ends.numel(), dy.shape[1], x.shape[1]
     if (
         dy.dtype != torch.float8_e5m2

@@ -312,11 +312,13 @@ def test_fp8_mok_train_one_step_releases_cached_weights(
     monkeypatch.setattr(trainer, "_is_global_zero_token_step", lambda _: False)
     # Only the device cast is external. Use the real step hook, weight cache and cleanup.
     monkeypatch.setattr(mok_hybrid, "_weight_group", lambda weights: torch.empty(1))
+    casts: list[tuple] = []
 
     def schedule(**kwargs: object) -> list:
         weights = mok_hybrid._weights(backend, backend.autograd_routed_parameters)
-        assert backend._routed_weight_view_cache is weights
-        if fail:
+        assert mok_hybrid._weights(backend, backend.autograd_routed_parameters) is weights
+        casts.append(weights)
+        if fail and len(casts) == 1:
             raise RuntimeError("schedule failed")
         return []
 
@@ -335,7 +337,12 @@ def test_fp8_mok_train_one_step_releases_cached_weights(
         trainer.train_one_step(*inputs)
         optimizer.step.assert_called_once()
     assert backend._routed_weight_view_cache is None
-    assert backend._hybrid_stats == [1, 0, 0]
+    # Outside the update casts must not be retained. A retry must rebuild them.
+    mok_hybrid._weights(backend, backend.autograd_routed_parameters)
+    assert backend._routed_weight_view_cache is None
+    trainer.train_one_step(*inputs)
+    assert casts[1] is not casts[0]
+    assert backend._routed_weight_view_cache is None
 
 
 def test_mok_ordinary_ddp_still_requires_fused_accumulation():

@@ -25,7 +25,8 @@ def workspace_width(hidden: int, topk: int, ep: int) -> int:
         hidden // 2 + (ep + 1) * (groups_x + 1),
         hidden // 2 + (ep + 1) * (groups_dy + 1) + 2 * ep * topk,
     )
-    return min(hidden, triton.cdiv(words, 128) * 128)
+    # At large EP sizes, peer metadata can outweigh the FP8 payload savings.
+    return max(256, triton.cdiv(words, 128) * 128)
 
 
 @triton.jit
