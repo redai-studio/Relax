@@ -128,8 +128,7 @@ def snapshot_frozen_base(root: Path, *, content: bool = False) -> dict[str, Any]
     index = root / "model.safetensors.index.json"
     shards = sorted(set(json.loads(index.read_text())["weight_map"].values()))
     if content:
-        # S3 materializations have new mtimes on every download. Read each
-        # node-local shard once, in parallel, without materializing tensors.
+        # Independent copies can have different mtimes. Stream each shard without materializing tensors.
         from concurrent.futures import ThreadPoolExecutor
 
         if any(Path(name).name != name for name in shards):
@@ -159,7 +158,9 @@ def frozen_base_identity(root: Path) -> dict[str, Any]:
     return snapshot_frozen_base(root)
 
 
-def check_frozen_base(directory: Path, base: Path | dict[str, Any], *, record: bool = False) -> None:
+def check_frozen_base(
+    directory: Path, base: Path | dict[str, Any], *, record: bool = False, legacy_root: Path | None = None
+) -> None:
     """Check a mounted base or the snapshot captured by Turbo during initialization."""
     path = directory / FROZEN_BASE_RECORD
     saved = None
@@ -167,7 +168,10 @@ def check_frozen_base(directory: Path, base: Path | dict[str, Any], *, record: b
         saved = json.loads(path.read_text())
         if not isinstance(saved, dict):
             raise ValueError(f"Invalid training base identity in {path}")
-    if isinstance(base, dict):
+    if legacy_root is not None and saved is not None and "shard_stats_sha256" in saved:
+        # Older mounted-base records contain no content digest. Use their original comparison only for those.
+        expected = snapshot_frozen_base(legacy_root)
+    elif isinstance(base, dict):
         expected = base
     elif saved is not None and "shard_content_sha256" in saved:
         expected = snapshot_frozen_base(base, content=True)
