@@ -126,9 +126,8 @@ def test_qwen38_live_flush_clears_pools_and_busy_flush_preserves_them(lifecycle)
 def test_qwen38_release_flushes_before_marking_and_unmapping_kv(lifecycle, tags):
     result = lifecycle.updater.release_memory_occupation(SimpleNamespace(tags=tags))
     expected = ["clear_pool"] * 6
-    if not lifecycle.npu_comm:
-        expected.extend(["empty_cache", "synchronize"])
-    expected.append("pause:kv_cache")
+    # Both NPU backends must finish the cache reset before TMS unmaps KV.
+    expected.extend(["empty_cache", "synchronize", "pause:kv_cache"])
     if not tags:
         expected.extend(["export_static_state", "barrier", "pause:weights", "pause:cuda_graph"])
     expected.append("synchronize")
