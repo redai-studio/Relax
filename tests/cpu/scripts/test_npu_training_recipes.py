@@ -145,10 +145,21 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
         runtime_vars.pop("HCCL_BUFFSIZE")
         runtime_vars["RELAX_PROPAGATE_ENV_VARS"] = "MASTER_ADDR"
         runtime_vars.update(PATH="/launcher/bin", PYTHONPATH="/launcher/python", LD_LIBRARY_PATH="/launcher/torch/lib")
+    if mode == "external":
+        runtime_vars["PYTHONPATH"] = "/opt/extra"
     allocator = "expandable_segments:False"
+    step = tmp_path / "checkpoints" / "experiment" / "24"
+    step.mkdir(parents=True)
+    (step / ".metadata").touch()
+    (step / "latest_checkpointed_iteration.txt").write_text("24")
+    alias = tmp_path / "latest"
+    alias.symlink_to(step, target_is_directory=True)
     result = subprocess.run(
         ["bash", script],
         env={
+            "EXP_NAME": "experiment",
+            "SAVE_DIR": str(step.parent.parent),
+            "LOAD_PATH": str(alias if wrapped else step),
             "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
             "RELAX_ENTRYPOINT_MODE": mode,
             "RAY_JOBS_ADDRESS": "unused",
@@ -176,11 +187,14 @@ def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_p
         check=True,
     )
     runtime = next(arg.split("=", 1)[1] for arg in result.stdout.splitlines() if arg.startswith("--runtime-env-json="))
-    expected = runtime_vars
+    expected = {k: v for k, v in runtime_vars.items() if k != "PYTHONPATH"}
     if wrapped:
         expected = {**worker, "OMP_NUM_THREADS": "4", "PYTORCH_NPU_ALLOC_CONF": allocator}
     env_vars = json.loads(runtime)["env_vars"]
     assert expected.items() <= env_vars.items()
+    paths = env_vars["PYTHONPATH"].split(os.pathsep)
+    assert str(tmp_path) in paths
+    assert ("/opt/extra" if mode == "external" else "${PYTHONPATH}") in paths
     assert env_vars["HCCL_SOCKET_IFNAME"] == ("rdma0" if mode == "external" else "worker0")
     assert env_vars["TP_SOCKET_IFNAME"] == "worker0"
     # Workers run in a different directory and inherit the CANN paths from their own Ray service.

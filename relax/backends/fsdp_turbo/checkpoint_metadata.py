@@ -3,10 +3,25 @@
 imports."""
 
 import os
+from pathlib import Path
 
 
 _LATEST = "latest_checkpointed_iteration.txt"
 _DCP_METADATA = ".metadata"
+
+
+def checkpoint_save_root(load: str, next_step: int) -> Path:
+    """Follow step aliases to the original save root for the matching SFT cursor."""
+    path = Path(load).resolve()
+    marker = path / _LATEST
+    if (
+        path.name == str(next_step - 1)
+        and (path / _DCP_METADATA).is_file()
+        and marker.is_file()
+        and marker.read_text().strip() == path.name
+    ):
+        return path.parent
+    return path
 
 
 def find_latest_complete_checkpoint(save_root: str) -> str | None:

@@ -85,17 +85,22 @@ def test_reasoning_mask_preserves_legacy_resume_but_rejects_policy_changes(tmp_p
         restore_data_state(args, dataset(), 1, 13)
 
 
-@pytest.mark.parametrize("direct_step", [False, True])
-def test_turbo_sft_resume_checks_the_effective_skip_limit(tmp_path, direct_step):
+@pytest.mark.parametrize("source", ["root", "step", "alias"])
+def test_turbo_sft_resume_checks_the_effective_skip_limit(tmp_path, source):
     from relax.backends.fsdp_turbo.turbo_config_utils import resolve_sft_sample_limit
 
     args, original = config(tmp_path), dataset()
     args.train_backend = "fsdp_turbo"
-    if direct_step:
+    if source != "root":
         step = tmp_path / "0"
         step.mkdir()
         (step / ".metadata").touch()
         (step / "latest_checkpointed_iteration.txt").write_text("0")
+        if source == "alias":
+            alias = tmp_path / "other" / "latest"
+            alias.parent.mkdir()
+            alias.symlink_to(step, target_is_directory=True)
+            step = alias
         args.load = str(step)
     args.turbo_config = "{}"
     args.max_tokens_per_gpu = 8192
@@ -124,6 +129,10 @@ def test_turbo_sft_resume_checks_the_effective_skip_limit(tmp_path, direct_step)
     with pytest.raises(ValueError, match="configuration"):
         restore_data_state(args, dataset(), 1, 13)
     save_data_state(args, original, 1, 13, samples)
+    if source == "alias":
+        other = config(tmp_path / "other")
+        other.seed += 1
+        save_data_state(other, original, 1, 13, samples)
     # CP8 keeps the 32K limit. CP2 would skip a 20K row even with the same per-rank budget.
     set_limit(8)
     restore_data_state(args, dataset(), 1, 13)

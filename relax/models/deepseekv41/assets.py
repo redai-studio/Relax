@@ -7,6 +7,8 @@ import hashlib
 import json
 import struct
 import uuid
+from collections.abc import Iterable, Iterator
+from contextlib import ExitStack
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -158,6 +160,72 @@ def snapshot_engram_base(root: Path) -> dict[str, Any]:
     return _base_record(root, "frozen_headers_sha256", fingerprints)
 
 
+# Keep digest boundaries independent of VP rank ownership and aligned to both supported scale grids.
+ENGRAM_BLOCK_ROWS = 16384
+
+
+def engram_blocks(weight: Any, scale: Any, start: int, stop: int) -> Iterator[tuple[int, Any, Any, bytes]]:
+    """Yield the original CPU slices and their digest together, before dequantization."""
+    import torch
+
+    rows = weight.get_shape()[0]
+    stride = rows // scale.get_shape()[0] if scale is not None else 1
+    if stride not in (1, 32) or (scale is not None and stride * scale.get_shape()[0] != rows):
+        raise ValueError("Invalid Engram scale grid")
+    for begin in range(start // ENGRAM_BLOCK_ROWS * ENGRAM_BLOCK_ROWS, stop, ENGRAM_BLOCK_ROWS):
+        end = min(begin + ENGRAM_BLOCK_ROWS, rows)
+        values = weight[begin:end]
+        digest = hashlib.sha256(values.view(torch.uint8).numpy())
+        factors = None
+        if scale is not None:
+            factors = scale[begin // stride : end // stride]
+            digest.update(factors.view(torch.uint8).numpy())
+        yield begin, values, factors, digest.digest()
+
+
+def engram_digest(parts: Iterable[dict[tuple[str, int], bytes]]) -> str:
+    """Merge duplicate VP replicas and partially overlapping boundary blocks in logical row order."""
+    merged = {}
+    for blocks in parts:
+        for key, value in blocks.items():
+            if merged.setdefault(key, value) != value:
+                raise ValueError(f"Frozen vision/Engram base differs across replicas for {key}")
+    if not merged:
+        raise ValueError("Missing frozen Engram blocks")
+    digest = hashlib.sha256()
+    for (name, begin), value in sorted(merged.items()):
+        digest.update(f"{name}:{begin}:".encode())
+        digest.update(value)
+    return digest.hexdigest()
+
+
+def read_engram_digest(root: Path) -> str:
+    """Offline export or direct DCP calls without an in-memory snapshot only need the frozen tables."""
+    from safetensors import safe_open
+
+    files = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+    blocks = {}
+    with ExitStack() as stack:
+        shards = {}
+
+        def tensor(name: str) -> Any:
+            shard = files[name]
+            if Path(shard).name != shard or not shard.endswith(".safetensors"):
+                raise ValueError(f"Unexpected frozen shard path: {shard}")
+            if shard not in shards:
+                shards[shard] = stack.enter_context(safe_open(root / shard, framework="pt", device="cpu"))
+            return shards[shard].get_slice(name)
+
+        for name in files:
+            if not name.endswith(".engram.embed.weight"):
+                continue
+            weight = tensor(name)
+            scale = None if weight.get_dtype() in ("BF16", "F32") else tensor(name.removesuffix(".weight") + ".scale")
+            for begin, _, _, digest in engram_blocks(weight, scale, 0, weight.get_shape()[0]):
+                blocks[name, begin] = digest
+    return engram_digest([blocks])
+
+
 def _shard_digest(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
@@ -210,8 +278,13 @@ def check_frozen_base(
         expected = snapshot_frozen_base(legacy_root, content="shard_content_sha256" in saved)
     elif isinstance(base, dict):
         expected = base
+        if saved is not None and "frozen_headers_sha256" in saved and "engram_sha256" not in saved:
+            # Older layout-only records have no table digest to compare.
+            expected = {k: v for k, v in base.items() if k != "engram_sha256"}
     elif saved is not None and "frozen_headers_sha256" in saved:
         expected = snapshot_engram_base(base)
+        if "engram_sha256" in saved:
+            expected["engram_sha256"] = read_engram_digest(base)
     elif saved is not None and "shard_content_sha256" in saved:
         expected = snapshot_frozen_base(base, content=True)
     else:
