@@ -55,8 +55,6 @@ from relax.engine.sft.runtime import (
     resolve_sft_split_indices,
     sft_logical_partition_id,
     sft_partition_ids,
-    sft_skip_context_limit,
-    sft_token_budget,
     sft_tq_num_shards,
     should_run_sft_eval,
 )
@@ -158,8 +156,9 @@ def _resolve_sft_dataset_options(config: Any, logger: Any | None = None) -> dict
         logger.info(f"SFT oversize strategy: {oversize_strategy}")
     if logger is not None:
         logger.info(f"SFT invalid multimodal strategy: {invalid_multimodal_strategy}")
+    budget = config.max_tokens_per_gpu * config.context_parallel_size
     return {
-        "capacity": sft_skip_context_limit(config) or sft_token_budget(config),
+        "capacity": getattr(config, "sft_max_sample_length", None) or budget,
         "oversize_strategy": oversize_strategy,
         "invalid_multimodal_strategy": invalid_multimodal_strategy,
         "oversize_custom_fn": oversize_custom_fn,

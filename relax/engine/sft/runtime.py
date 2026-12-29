@@ -66,26 +66,6 @@ def is_sft_mode(args: Namespace) -> bool:
     return getattr(args, "loss_type", None) == "sft"
 
 
-def sft_token_budget(args: Namespace) -> int:
-    """Return the full microbatch budget before context parallel sharding."""
-    return args.max_tokens_per_gpu * args.context_parallel_size
-
-
-def sft_skip_context_limit(args: Namespace) -> int | None:
-    """Return the explicit context limit only when it tightens built-in Turbo SFT filtering."""
-    if not is_sft_mode(args) or args.train_backend != "fsdp_turbo":
-        return None
-    if (
-        args.sft_oversize_strategy != "skip"
-        or args.sft_training_mode != "sft"
-        or args.task_type != "causal_lm"
-        or args.custom_dataset_class_path
-    ):
-        return None
-    limit = args.rollout_max_context_len
-    return limit if limit is not None and 0 < limit < sft_token_budget(args) else None
-
-
 def is_embedding_task(args: Namespace) -> bool:
     """Return whether the model produces a pooled sequence representation."""
     return args.task_type == "embedding"

@@ -11,8 +11,7 @@ from typing import Any, Mapping, Sequence
 
 import torch
 
-
-PAD_MULTIPLE = 128
+from ..turbo_config_utils import V41_PAD_MULTIPLE as PAD_MULTIPLE
 
 
 def model_options(config: dict[str, Any], depth: int | None) -> dict[str, Any]:
@@ -92,19 +91,25 @@ def model_options(config: dict[str, Any], depth: int | None) -> dict[str, Any]:
 
 def build_model(checkpoint: str, tokenizer: Any, config: Any, dtype: torch.dtype) -> torch.nn.Module:
     from fsdp_turbo.models.deepseek.deepseek_v41 import build_deepseek_v41_model, prepare_deepseek_v41_model_for_fsdp
+    from fsdp_turbo.models.deepseek.deepseek_v41.context_parallel import validate_sequence_length
     from fsdp_turbo.models.deepseek.deepseek_v41.model_args import ModelArgs
 
     raw = json.loads((Path(checkpoint) / "config.json").read_text())
     options = model_options(raw, config.model.num_hidden_layers)
+    model_args = ModelArgs(
+        **options,
+        # Size the model's position buffers for the padded input, including the last partial block.
+        max_seq_len=math.ceil(config.data.max_seq_length / PAD_MULTIPLE) * PAD_MULTIPLE,
+        enable_long_sequence_chunking=True,
+        long_sequence_chunking_plan=getattr(config.model, "long_sequence_chunking_plan", {}),
+        enable_shared_expert_overlap=getattr(config.model, "enable_shared_expert_overlap", False),
+    )
+    kv_cp = config.distributed.kv_allgather_parallel_size
+    if kv_cp > 1:
+        # Every padded row is a multiple of this block. Check its local compression alignment once.
+        validate_sequence_length(PAD_MULTIPLE, kv_cp, model_args)
     model = build_deepseek_v41_model(
-        model_args=ModelArgs(
-            **options,
-            # Size the model's position buffers for the padded input, including the last partial block.
-            max_seq_len=math.ceil(config.data.max_seq_length / PAD_MULTIPLE) * PAD_MULTIPLE,
-            enable_long_sequence_chunking=True,
-            long_sequence_chunking_plan=getattr(config.model, "long_sequence_chunking_plan", {}),
-            enable_shared_expert_overlap=getattr(config.model, "enable_shared_expert_overlap", False),
-        ),
+        model_args=model_args,
         tokenizer=tokenizer,
         engram_storage_backend=config.model.engram_storage_backend,
         ops={name: value for name, value in asdict(config.ops).items() if value is not None},

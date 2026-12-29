@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 _YAML_SUFFIXES = (".yaml", ".yml")
+V41_PAD_MULTIPLE = 128
 
 
 def load_turbo_config(source: str | None) -> FSDPTurboConfig:
@@ -159,11 +160,9 @@ def length_round_sampler(args, algo_key: str, dp_size: int):
             compress_ratio=ratio,
         )
     elif kv_size > 1 and args.max_tokens_per_gpu:
-        from .deepseek_v41 import PAD_MULTIPLE
-
         packing = dict(
             token_budget=args.max_tokens_per_gpu * kv_size,
-            pad_multiple=PAD_MULTIPLE,
+            pad_multiple=V41_PAD_MULTIPLE,
         )
     return LengthSortedRoundSampler(dp_size, args.global_batch_size, max(ep // unit, 1), mbs, **packing)
 
@@ -288,6 +287,9 @@ def validate_turbo_config(
             for field in ("tensor_parallel_size", "ulysses_parallel_size", "kcp_parallel_size")
         ):
             raise ValueError("DeepSeek V4.1 requires SFT, TP=1 and only supports KV-allgather CP.")
+        kv_cp = distributed.kv_allgather_parallel_size
+        if kv_cp < 1 or V41_PAD_MULTIPLE % kv_cp:
+            raise ValueError(f"DeepSeek V4.1 KV-allgather CP must divide the padding multiple of {V41_PAD_MULTIPLE}.")
         if getattr(config.model, "mtp_num_layers", 0):
             raise ValueError("DeepSeek V4.1 SFT requires MTP disabled.")
         if getattr(config.model, "indexer_loss_coeff", 0):
@@ -333,6 +335,23 @@ def validate_turbo_config(
                 "fsdp_turbo's consolidated modeling (qwen4_exp modeling_qwen4_exp) whose forward "
                 "shards natively — Relax feeds whole samples and never splits batches externally."
             )
+
+
+def resolve_sft_sample_limit(args) -> int | None:
+    """Check producer/actor CP agreement and opt in to a stricter per-row limit."""
+    from .performance_config import PerformanceConfig
+
+    payload = read_turbo_payload(args.turbo_config)
+    kv_cp = (payload.get("distributed") or {}).get("kv_allgather_parallel_size", 1)
+    options = PerformanceConfig.from_dict(payload.get("relax_performance"))
+    if (kv_cp != 1 or options.sft_limit_to_max_seq_length) and args.context_parallel_size != kv_cp:
+        raise ValueError("--context-parallel-size must match distributed.kv_allgather_parallel_size")
+    if not options.sft_limit_to_max_seq_length or args.sft_oversize_strategy != "skip":
+        return None
+    limit = (payload.get("data") or {}).get("max_seq_length")
+    if type(limit) is not int or limit <= 0:
+        raise ValueError("sft_limit_to_max_seq_length requires a positive data.max_seq_length")
+    return limit if limit < args.max_tokens_per_gpu * kv_cp else None
 
 
 def validate_fsdp_turbo_args(args) -> None:
@@ -415,3 +434,5 @@ def validate_fsdp_turbo_args(args) -> None:
 
     if problems:
         raise ValueError("Invalid fsdp_turbo configuration:\n  - " + "\n  - ".join(problems))
+    if is_sft:
+        args.sft_max_sample_length = resolve_sft_sample_limit(args)

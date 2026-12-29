@@ -52,9 +52,6 @@ def _make_args(global_batch_size=4, max_tokens_per_gpu=128, num_rollout=1):
         sft_prefetch_chunk_size=32,
         sft_prefetch_num_workers=4,
         loss_type="sft",
-        train_backend="megatron",
-        sft_training_mode="sft",
-        task_type="causal_lm",
         tq_config=SimpleNamespace(eval_prompt_data=None, generation_task=None),
         hf_checkpoint="/fake/model",
         start_rollout_id=0,
@@ -276,6 +273,7 @@ def test_preference_datasets_receive_oversize_policy(monkeypatch, loss_type, ove
 
 
 def test_sft_skip_limits_individual_sequences_without_shrinking_kv_batches(tmp_path, monkeypatch):
+    from relax.backends.fsdp_turbo.turbo_config_utils import resolve_sft_sample_limit
     from relax.components import sft as sft_module
     from relax.utils.data.length_sorted_rounds import round_microbatches
 
@@ -289,8 +287,15 @@ def test_sft_skip_limits_individual_sequences_without_shrinking_kv_batches(tmp_p
     args = _make_args(max_tokens_per_gpu=9216)
     args.train_backend = "fsdp_turbo"
     args.context_parallel_size = 4
-    args.rollout_max_context_len = 32768
+    args.turbo_config = json.dumps(
+        {
+            "distributed": {"kv_allgather_parallel_size": 4},
+            "data": {"max_seq_length": 32768},
+            "relax_performance": {"sft_limit_to_max_seq_length": True},
+        }
+    )
     args.sft_oversize_strategy = "skip"
+    args.sft_max_sample_length = resolve_sft_sample_limit(args)
     args.prompt_data = str(path)
     args.eval_prompt_data = ["heldout", str(path)]
     monkeypatch.setattr(sft_module, "load_tokenizer", lambda *a, **kw: _FakeTokenizer())
