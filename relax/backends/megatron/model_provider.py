@@ -1275,7 +1275,9 @@ def get_bridge_distributed_model(
 def _freeze_and_bind_experts(model: GPTModel, args: argparse.Namespace, post_process: bool) -> None:
     # Check the final trainability of routed weights before DDP or MFSDP takes ownership.
     freeze_model_params(model, args)
-    if getattr(args, "qwen4_nvfp4_mok", False):
+    # The DDP recipe selects NVFP4 with the weight-refresh hook. Also honor the original YAML switch.
+    step_hook = getattr(args, "custom_megatron_before_train_step_hook_path", None)
+    if step_hook == "relax.models.qwen3_8.mok.ddp.before_step" or getattr(args, "qwen4_nvfp4_mok", False):
         from relax.models.qwen3_8.mok.ddp import configure
 
         configure(model, args)
