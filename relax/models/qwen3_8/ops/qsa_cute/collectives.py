@@ -2,6 +2,7 @@
 
 """Explicit-group CP all-gather with summed remote-key gradients."""
 
+from functools import partial
 from typing import Any
 
 import torch
@@ -9,6 +10,7 @@ import torch.distributed as dist
 from torch import Tensor
 
 from relax.models.qwen3_8.ops.qsa_cute.profiling import profile_range
+from relax.utils.env import Envs
 
 
 class _GatherSequence(torch.autograd.Function):
@@ -67,8 +69,34 @@ class _SplitZigzagKV(torch.autograd.Function):
         return pair, None
 
 
+def _prefetch_kv(pair: Tensor, group: dist.ProcessGroup) -> tuple[Tensor, dist.Work]:
+    output = pair.new_empty((dist.get_world_size(group) * pair.shape[0], *pair.shape[1:]))
+    return output, dist.all_gather_into_tensor(output, pair, group=group, async_op=True)
+
+
+class _GatherKV(_GatherSequence):
+    """Only prefetch the first KV pair of a checkpoint, even if it spans several layers."""
+
+    @staticmethod
+    def forward(ctx: Any, pair: Tensor, group: dist.ProcessGroup) -> Tensor:
+        from relax.models.qwen3_8.qsa_cp import _active_tape
+
+        tape = _active_tape.get()
+        if tape is not None:
+            if tape.pending_kv is not None:
+                output, work = tape.pending_kv
+                tape.pending_kv = None
+                ctx.group, ctx.size = group, dist.get_world_size(group)
+                work.wait()
+                return output
+            if not tape.replay and tape.prefetch_kv is None:
+                tape.prefetch_kv = partial(_prefetch_kv, pair.detach(), group)
+        return _GatherSequence.forward(ctx, pair, group)
+
+
 def gather_kv(k: Tensor, v: Tensor, group: dist.ProcessGroup, order: Tensor) -> tuple[Tensor, Tensor]:
-    pair = gather_sequence(torch.cat((k, v), dim=1), group)
+    gather = _GatherKV.apply if Envs.RELAX_QWEN38_QSA_PREFETCH_KV else gather_sequence
+    pair = gather(torch.cat((k, v), dim=1), group)
     if pair.is_cuda and k.shape[1:] == (2, 256) and v.shape == k.shape:
         return _SplitZigzagKV.apply(pair, order.contiguous())
     return pair.index_select(0, order).split(k.shape[1], dim=1)
