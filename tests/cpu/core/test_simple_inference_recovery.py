@@ -525,6 +525,10 @@ def test_actor_offload_and_layout_restore_together_after_failed_replacement():
 
 def test_role_reconfigure_isolates_overrides_and_recovers_without_losing_last_good_value():
     config = _maintenance_config("fully_async")
+    config.rollout_max_context_len = 2048
+    config.data_pad_size_multiplier = 128
+    config.ref_actor_config = dict(context_parallel_size=2, tensor_model_parallel_size=4)
+    config.ref_load = None
     state = _source()["InferenceRecoveryState"](False)
     state.enable_maintenance(["actor_fwd", "rollout"], actor_config=config)
     state.rollout_ready(10)
@@ -534,6 +538,9 @@ def test_role_reconfigure_isolates_overrides_and_recovers_without_losing_last_go
         request("rollout", "plan", body)
     with pytest.raises(ValueError, match="Unsupported actor_fwd"):
         request("actor_fwd", "plan", dict(body, candidate={"load": "untrusted"}))
+    for budget, error in [(512, "rollout_max_context_len"), (1280, "divisible")]:
+        with pytest.raises(ValueError, match=error):
+            request("actor_fwd", "plan", dict(body, candidate={"log_probs_max_tokens_per_gpu": budget}))
     for rev, budget in enumerate((1024, 2048)):
         proposal = dict(body, expected_revision=rev, candidate={"log_probs_max_tokens_per_gpu": budget})
         plan = request("actor_fwd", "plan", proposal)

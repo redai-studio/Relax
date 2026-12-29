@@ -121,8 +121,15 @@ class MegatronUpdateSession:
 
     def write_receipt(self, receipt: dict[str, Any], phase: str, **fields: Any) -> None:
         receipt.update(fields, phase=phase, active_revision=self.revision)
-        if self.publisher:
-            publish_json(request_file(self.directory, receipt["id"], "receipt"), receipt)
+
+        def publish() -> None:
+            if self.publisher:
+                publish_json(request_file(self.directory, receipt["id"], "receipt"), receipt)
+
+        # All participants must leave this boundary together before the next collective (e.g. profiler export).
+        _, reports = self.collect_reports(publish)
+        if self.has_failures(reports):
+            raise RuntimeError(f"Could not publish the Megatron update receipt: {reports}")
 
     def collect_reports(self, function: Callable[[], Any]) -> tuple[Any, list[dict[str, Any]]]:
         started = time.monotonic()

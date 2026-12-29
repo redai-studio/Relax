@@ -69,6 +69,7 @@ class RolloutUpdateSession:
         self.refill = self.args.over_sampling_batch_size
         self.sync_interval = getattr(self.args, "_restart_sync_interval", 1)
         self.last_synced_step: int | None = None
+        self.initial_version: int | None = None
         self.weight_published = asyncio.Event()
         self.reload_ready: asyncio.Event | None = None
         if requires_weight_reload(self.args):
@@ -305,18 +306,29 @@ class RolloutUpdateSession:
         ):
             self._finish("applied", first_rollout_id=rollout_id, timings=self.parallelism.timings)
 
+    @property
+    def weight_version(self) -> int | None:
+        return self.initial_version if self.last_synced_step is None else self.last_synced_step + 1
+
+    def generation_ready(self, rollout_id: int) -> bool:
+        if self.reload_ready is not None:
+            return self.reload_ready.is_set()
+        version = self.weight_version
+        return version is None or rollout_id <= version + self.args.max_staleness
+
+    def reset_window(self) -> None:
+        # Maintenance publishes fresh weights before reopening admission at the resumed step.
+        self.initial_version = self.last_synced_step = None
+        if self.reload_ready is not None:
+            self.reload_ready.set()
+
     async def before_generation(self, rollout_id: int) -> None:
-        # Clearing a TQ partition advances the consumer, even on a skipped publication.
-        # Allow enough prefetch for the next sync step and its one-step backfill.
-        while (
-            self.sync_interval > 1
-            and self.last_synced_step is not None
-            and rollout_id > self.last_synced_step + 1 + self.args.max_staleness
-        ):
+        if not self.before_generate and getattr(self.args, "hybrid", False) and self.initial_version is None:
+            self.initial_version = rollout_id
+        while not self.generation_ready(rollout_id):
             self.weight_published.clear()
             await self.weight_published.wait()
         if self.reload_ready is not None:
-            await self.reload_ready.wait()
             self.reload_ready.clear()
         # During colocated weight sync KV storage can still be offloaded. Probe only after onload.
         if not self.before_generate:

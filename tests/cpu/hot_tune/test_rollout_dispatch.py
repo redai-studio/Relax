@@ -444,6 +444,7 @@ async def test_hybrid_refill_and_weight_sync_boundaries(tmp_path, mode):
         return len(output.samples)
 
     assert await batch_size(0) == 4
+    session.report_weight_sync(0)
     proposal = plan(session, control, REFILL_TARGET, over_sampling_batch_size=6)
     refill = control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)
     assert await batch_size(1) == 4

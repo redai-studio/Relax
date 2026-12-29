@@ -400,6 +400,61 @@ async def test_hybrid_eval_uses_interval_when_dataset_is_smaller_than_batch():
 
 
 @pytest.mark.asyncio
+async def test_hybrid_maintenance_drains_while_waiting_for_publication(tmp_path, monkeypatch):
+    from relax.components import recovery
+    from relax.hot_tune.rollout.session import RolloutUpdateSession
+
+    state = recovery.InferenceRecoveryState.__ray_metadata__.modified_class(False)
+    state.enable_maintenance(["rollout"])
+    state.rollout_ready(9)
+    manager = _manager()
+    rollout = _component(Mock(), Mock())
+    rollout.config = manager.args = SimpleNamespace(
+        hybrid=True,
+        fully_async=True,
+        train_backend="megatron",
+        offload_rollout=False,
+        eval_interval=None,
+        num_rollout=10,
+        max_staleness=2,
+        over_sampling_batch_size=4,
+        save=None,
+        _hot_tune=SimpleNamespace(rollout=tmp_path, maintenance_id="job", operator_roles=()),
+    )
+    session = manager.rollout_updates = RolloutUpdateSession(tmp_path, SimpleNamespace(manager=manager))
+    session.sync_interval = 2
+    session.report_weight_sync(4)
+    rollout.step, rollout.status = 7, "running"
+    rollout._stop_event = asyncio.Event()
+    rollout._peer_barrier = None
+    rollout.healthy = Mock()
+    rollout.data_system_client = SimpleNamespace(async_get_partition_list=AsyncMock(return_value=["train_6"]))
+    rollout._recovery_gate = recovery.RecoveryGate(rollout.config, "rollout")
+    rollout._recovery_gate.state = SimpleNamespace(
+        snapshot=SimpleNamespace(remote=AsyncMock(side_effect=state.snapshot)),
+        enter=SimpleNamespace(remote=state.enter),
+        leave=SimpleNamespace(remote=state.leave),
+    )
+    monkeypatch.setattr(recovery.ray, "get", lambda ref: asyncio.run(ref) if asyncio.iscoroutine(ref) else ref)
+
+    async def generate(rollout_id, **kwargs):
+        await session.before_generation(rollout_id)
+        return True
+
+    async def ready(step):
+        assert step == 8 and not manager.rollout_generation_ready(step)
+        state.control("rollout", "stop")
+        assert not state.begin_sync()
+        return False
+
+    rollout.rollout_manager.generate = SimpleNamespace(remote=generate)
+    rollout.rollout_manager.rollout_generation_ready = SimpleNamespace(remote=ready)
+    assert await asyncio.wait_for(rollout._async_run(), timeout=3) == recovery.ROLE_DRAINED
+    assert not state.snapshot()["active"]
+    state.mark_stopped("rollout")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("maintenance", [None, "before_eval", "after_eval"])
 async def test_hybrid_serial_rollout_waits_for_actor_to_schedule_and_finish_eval(maintenance):
     from relax.components.recovery import ROLE_DRAINED

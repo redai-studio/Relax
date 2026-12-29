@@ -136,7 +136,12 @@ def resolve(args: Namespace, role: str, target: str, candidate: dict, previous: 
         overrides = {k: v for k, v in overrides.items() if k not in LAYOUT_FIELDS}
         if layout != parallel_layout(args):
             overrides.update({k: getattr(resolved, k) for k in LAYOUT_FIELDS})
-    validate_token_budgets(Namespace(**(vars(args) | overrides)))
+    effective = Namespace(**(vars(args) | overrides))
+    if role == "actor_fwd":
+        from relax.utils.utils import process_args
+
+        process_args(effective, role)
+    validate_token_budgets(effective)
     return {k: v for k, v in overrides.items() if v != getattr(args, k, None)}
 
 

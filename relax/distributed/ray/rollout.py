@@ -1562,6 +1562,8 @@ class RolloutManager(ReloadableMixin):
         if self._recovery_generate_active or self._is_weight_updating:
             raise RuntimeError("RolloutManager must be idle before resetting its data window")
         reset_data_window(timeout)
+        if getattr(self, "rollout_updates", None) is not None:
+            self.rollout_updates.reset_window()
 
     def dispose_for_recovery(self, timeout: float = 30.0) -> None:
         """Close idle native children, raising on any unconfirmed shutdown.
@@ -1731,9 +1733,10 @@ class RolloutManager(ReloadableMixin):
 
         args = self.args
         updates = getattr(self, "rollout_updates", None)
-        if updates is not None and updates.refill != args.over_sampling_batch_size:
+        if updates is not None:
             args = copy.copy(args)
             args.over_sampling_batch_size = updates.refill
+            args._rollout_weight_version = updates.weight_version
         managed = updates is not None or maintenance_id(args)
         token = abort_rollout_workers.set(self._abort_workers if managed else None)
         try:
@@ -1769,6 +1772,9 @@ class RolloutManager(ReloadableMixin):
 
     def rollout_weight_sync_due(self, step: int) -> bool:
         return self.rollout_updates.weight_sync_due(step)
+
+    def rollout_generation_ready(self, step: int) -> bool:
+        return self.rollout_updates.generation_ready(step)
 
     def report_rollout_weight_sync(self, step: int) -> None:
         self.rollout_updates.report_weight_sync(step)

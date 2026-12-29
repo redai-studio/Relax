@@ -276,7 +276,7 @@ class ActorUpdateSession(MegatronUpdateSession):
             raise ValueError("Roll back the active Actor update before trying another one")
         return super()._plan(target, candidate)
 
-    def begin_transfer(self, *, maintenance: bool = False) -> None:
+    def begin_transfer(self, *, maintenance: bool) -> None:
         # Publish before sending weights. The receiver can only observe this transfer after DCS returns.
         if not self.publisher or not self.paired:
             return

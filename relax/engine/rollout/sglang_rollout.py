@@ -1406,9 +1406,13 @@ async def _generate_rollout_async(
     carry_across_steps = args.fully_async or args.partial_rollout
 
     is_final_backfill = args.fully_async and rollout_id >= args.num_rollout
-    # Evaluation and Hybrid engine reload both need the Actor to finish this batch before the next rollout.
+    # At the publication limit the next rollout cannot pay a debt until Actor sees a complete partition.
+    weight_version = getattr(args, "_rollout_weight_version", None)
     strict_fill_current = args.fully_async and (
-        args.max_staleness == 0 or requires_weight_reload(args) or wait_for_scheduled_eval(args, rollout_id)
+        args.max_staleness == 0
+        or requires_weight_reload(args)
+        or wait_for_scheduled_eval(args, rollout_id)
+        or (weight_version is not None and rollout_id >= weight_version + args.max_staleness)
     )
 
     # target_data_size = how many groups this step COMMITS to the transfer queue:
@@ -1526,6 +1530,17 @@ async def _generate_rollout_async(
             group: list[Sample] = task.result()
             state.pendings.discard(task)
             state.protected_pendings.discard(task)
+
+            if weight_version is not None:
+                # A buffered group may still fit the previous partition but be too old for this one.
+                target_step = rollout_id - 1 if total_transfer_samples < num_old_samples else rollout_id
+                if any(
+                    target_step - s.metadata.get("_buffer_weight_version", weight_version) > args.max_staleness
+                    for s in group
+                ):
+                    await replay_data_manager.discard_async(group)
+                    state.remaining_batch_size -= 1
+                    continue
 
             if do_print:
                 sample = group[0]
@@ -1830,6 +1845,10 @@ async def _generate_rollout_async(
         for group in oversample_surplus:
             await replay_data_manager.discard_async(group)
     aborted_samples.extend(carried_surplus)
+    if weight_version is not None:
+        for group in aborted_samples:
+            for sample in group:
+                sample.metadata.setdefault("_buffer_weight_version", weight_version)
     logger.info(
         f"Rollout step {rollout_id} carry-over: committed_current={committed_current} "
         f"next_step_deficit={state.last_step_current_deficit} "

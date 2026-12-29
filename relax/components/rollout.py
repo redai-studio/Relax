@@ -574,6 +574,16 @@ class Rollout(Base):
                             wait_count += 1
                             await asyncio.sleep(1)
                             continue
+                        # Wait outside the active operation so maintenance can drain even if it pauses the publisher.
+                        if (
+                            not rollout_done
+                            and maintenance_id(self.config)
+                            and update_directory(self.config)
+                            and self.config.hybrid
+                            and not await self.rollout_manager.rollout_generation_ready.remote(local_step + 1)
+                        ):
+                            await asyncio.sleep(0.05)
+                            continue
                         if wait_for_scheduled_eval(self.config, local_step):
                             # Maintenance can pause the Actor before it schedules /evaluate.
                             # Recheck admission and stop requests while waiting for publication.

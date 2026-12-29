@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from relax.hot_tune.control import load_or_create_token
 from relax.hot_tune.megatron.profile import TrainingProfile
 from relax.hot_tune.megatron.session import MegatronUpdateSession
+from relax.hot_tune.protocol import PreparedUpdate
 from relax.hot_tune.sft.service import create_app
 
 
@@ -126,6 +127,24 @@ def _mixed_profile(rank, directory):
             assert ns["value"]["stopped_by"] == "step_end" and not ns["value"]["report_available"]
             events = json.loads(Path(pt["value"]).read_text())["traceEvents"]
             assert [e["name"] for e in events if e["name"].startswith("batch-")] == ["batch-2"]
+
+        # Only the publisher writes the verification receipt. Neither rank may
+        # enter profiler export if that write fails after witness agreement.
+        def fail_receipt(*args):
+            raise OSError("verification write failed")
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr("relax.hot_tune.megatron.session.publish_json", fail_receipt)
+            session.profile.prepare(
+                dict(id="a" * 32, num_steps=1, profiler="torch", ranks=[1], options={}, output_subdir="torch"), 4
+            )
+            session.verifying = (
+                {"id": "b" * 32},
+                PreparedUpdate("packing", lambda: None, lambda: None, lambda: {"executed": True}),
+            )
+            with pytest.raises(RuntimeError, match="verification write failed"), session.profile.capture(4):
+                session.after_step(step=4, captured=True)
+            assert session.profile.handle is None
     finally:
         dist.destroy_process_group()
 
