@@ -78,8 +78,8 @@ def validate_parallelism(args: Any, pg: tuple) -> str | None:
 
 def _engine_update_blocker(args: Any) -> str | None:
     settings = args._hot_tune
-    if settings.mode == "runtime":
-        return "runtime only allows request concurrency updates"
+    if settings.mode == "runtime" and not settings.running_capacity:
+        return "Runtime engine updates require a preallocated request pool"
     fixed_methods = operators.enabled(args, "rollout")
     colocated = shares_rollout_gpus(args)
     if colocated:
@@ -325,6 +325,7 @@ class RolloutParallelism:
     async def update_running_limit(self, limit: int) -> tuple[list[dict], str | None]:
         from .sglang_limits import set_running_limit
 
+        self.timings.clear()
         try:
             await self._pause()
         except TimeoutError as error:

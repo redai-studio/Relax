@@ -99,8 +99,8 @@ def configure_hot_tune(config: Namespace) -> None:
         raise ValueError("Invalid hot_tune.rollout target or running_capacity")
     if sum((bool(target), bool(capacity), "rollout" in roles)) > 1:
         raise ValueError("Choose one rollout operator, router policy or preallocated request pool")
-    if mode == HotTuneMode.RUNTIME and (roles or maintenance or target or capacity):
-        raise ValueError(f"{RUNTIME_REFUSAL}: operator updates, maintenance and scheduler hooks require benchmark")
+    if mode == HotTuneMode.RUNTIME and ("rollout" in roles or maintenance or target or diagnostics):
+        raise ValueError(f"{RUNTIME_REFUSAL}: operator updates, diagnostics and maintenance require benchmark")
 
     updates = getattr(config, "sft_updates", None) or {}
     if "resident_reset" in updates:
@@ -123,6 +123,10 @@ def configure_hot_tune(config: Namespace) -> None:
         ):
             raise ValueError("resident_reset requires positive steps and an optional candidate target")
     sft = control_directory(config)
+    if mode == HotTuneMode.RUNTIME and sft:
+        unsupported = updates.keys() - {"directory", "poll_every", "rollback_depth", "initial_packing"}
+        if unsupported:
+            raise ValueError(f"{RUNTIME_REFUSAL}: SFT options require benchmark: {sorted(unsupported)}")
     nsys_ranks = ()
     if "nsys_ranks" in options:
         from .megatron.nsys import validate_ranks

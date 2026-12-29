@@ -1,4 +1,4 @@
-# 默认试验 Rollout TP。正式训练时改为 runtime，只允许调整请求并发。
+# 默认试验 Rollout TP。正式训练时改为 runtime，按作业能力调整 Tier 1 参数。
 hot_tune:
   mode: benchmark
   directory: update-control

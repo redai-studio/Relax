@@ -6,12 +6,12 @@
 
 启用热调优时，在 `--custom-config-path` 指定的 YAML 顶层明确设置 `hot_tune.mode`。漏填或填错会拒绝启动，运行中不能切换。两种模式都禁止启用 `--use-fault-tolerance` 和 `--use-health-check`，以防故障触发自动重启。
 
-- `runtime` 用于正式训练。仅允许调整 `rollout.request_concurrency`，每副本并发须为正整数且不超过启动值。无法保证训练正确且不中断的变更会在入队前返回 HTTP 409，`detail.code` 为 `RUNTIME_GUARANTEE_UNAVAILABLE`。
-- `benchmark` 用于测量 MFU 等性能指标。以下算子、拓扑和角色启停实验使用此模式。结果和检查点可能不正确，选定配置后请从头开始正式训练。
+- `runtime` 用于正式训练的 Tier 1 调整。可在启动预算内调整 SFT 和 GRPO 组批、Rollout 请求并发，还可调整 Hybrid 补样量与推权间隔、SGLang 预留池内的调度上限。更新保留进程、模型、优化器和训练进度。组批会影响浮点累加顺序，采样和推权调度可能改变样本与策略版本，仍需跟踪收敛表现。
+- `benchmark` 开放 Tier 1、2、3，用于测量 MFU 等性能指标。以下算子、拓扑和角色启停实验使用此模式。结果和检查点可能不正确，选定配置后请从头开始正式训练。
 
 使用原生 SGLang 生成路径和固定受管推理池时，设置 `hot_tune.rollout: {}` 即可调整客户端请求并发。可保留 EAGLE、训练 MTP 和 decode CUDA Graph。Megatron Hybrid 与全异步作业在推权准备时生效，同步共卡、Rollout-only 和其他没有该回调的后端在下一批生成前生效。缩容不会取消已发出的请求。
 
-启用 EAGLE 时，普通推理池不开放 TP 切换、引擎重建、Scheduler 预留池或 Rollout 算子替换，也不能修改推测步数。Hybrid 的 `benchmark` 模式还可调整补样量。关闭 Rollout 卸载时可调推权间隔，评估步仍会推权。以 `GET /rollout/updates` 返回的 `targets` 为准。
+启用 EAGLE 时，普通推理池不开放 TP 切换、引擎重建、Scheduler 预留池或 Rollout 算子替换，也不能修改推测步数。两种模式的 Hybrid 作业都可以调整补样量。关闭 Rollout 卸载时可调推权间隔，评估步仍会推权。以 `GET /rollout/updates` 返回的 `targets` 为准。
 
 ## 三个驻留层级
 

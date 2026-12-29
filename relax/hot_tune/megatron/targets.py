@@ -29,6 +29,7 @@ def outer_artifact_level(model: Sequence[torch.nn.Module]) -> int:
 
 class PackingTarget:
     def __init__(self, args: Namespace, model: Sequence[torch.nn.Module]) -> None:
+        self.args = args
         self.outer_level = outer_artifact_level(model)
         self.supported = (
             args.use_dynamic_batch_size
@@ -39,11 +40,19 @@ class PackingTarget:
             and getattr(args, "task_type", None) != "embedding"
             and not self.outer_level
         )
+        self.runtime = getattr(getattr(args, "_hot_tune", None), "mode", None) == "runtime"
+        self.max_budget = args.max_tokens_per_gpu
         self.options = {
             "max_tokens_per_gpu": args.max_tokens_per_gpu,
             "packing_strategy": args.sft_packing_strategy,
         }
         self.calls = 0
+
+    def describe(self) -> dict:
+        site = {"level": 0, "options": list(self.options)}
+        if self.runtime:
+            site["max_tokens_per_gpu"] = self.max_budget
+        return site
 
     def plan(self, candidate: dict) -> UpdatePlan:
         if not isinstance(candidate, dict) or not candidate or candidate.keys() - self.options.keys():
@@ -52,6 +61,8 @@ class PackingTarget:
             type(candidate["max_tokens_per_gpu"]) is not int or candidate["max_tokens_per_gpu"] < 1
         ):
             raise ValueError("max_tokens_per_gpu must be positive")
+        if self.runtime and "max_tokens_per_gpu" in candidate and candidate["max_tokens_per_gpu"] > self.max_budget:
+            raise ValueError("Runtime packing cannot exceed the initial token budget")
         if "packing_strategy" in candidate and candidate["packing_strategy"] not in ("balanced", "binpack"):
             raise ValueError("packing_strategy must be balanced or binpack")
         if not self.supported:
@@ -60,6 +71,12 @@ class PackingTarget:
                 ("training_iterator",),
                 "Current adapter cannot invalidate this prepack, context layout or outer graph",
                 supported=False,
+            )
+        if "max_tokens_per_gpu" in candidate and getattr(self.args, "mimo_local_image_cp", False):
+            from relax.backends.megatron.data import _get_micro_batch_token_capacity
+
+            _get_micro_batch_token_capacity(
+                self.args, candidate["max_tokens_per_gpu"], self.args.context_parallel_size
             )
         return UpdatePlan(0, ("training_iterator",))
 

@@ -182,19 +182,10 @@ class ActorPacking(PackingTarget):
 
     def __init__(self, actor: Any) -> None:
         super().__init__(actor.args, actor.model)
-        self.args = actor.args
+        if self.runtime and self.supported and self.args.log_probs_max_tokens_per_gpu:
+            self.max_budget = min(self.max_budget, self.args.log_probs_max_tokens_per_gpu)
         if not (self.args.hybrid or shares_rollout_gpus(self.args)):
             del self.options["packing_strategy"]
-
-    def plan(self, candidate: dict) -> UpdatePlan:
-        plan = super().plan(candidate)
-        if "max_tokens_per_gpu" in candidate:
-            from relax.backends.megatron.data import _get_micro_batch_token_capacity
-
-            _get_micro_batch_token_capacity(
-                self.args, candidate["max_tokens_per_gpu"], self.args.context_parallel_size
-            )
-        return plan
 
     def prepare(self, candidate: dict) -> PreparedUpdate:
         update = super().prepare(candidate)
@@ -265,7 +256,7 @@ class ActorUpdateSession(MegatronUpdateSession):
         super().__init__(*args, publisher=role == "actor", **kwargs)
 
     def _plan(self, target: str, candidate: Any) -> UpdatePlan:
-        if self.history:
+        if self.history and not (self.packing and self.packing.runtime):
             raise ValueError("Roll back the active Actor update before trying another one")
         return super()._plan(target, candidate)
 
@@ -375,7 +366,8 @@ def create_session(actor: Any, group: Any) -> ActorUpdateSession:
     ):
         raise ValueError("Operator updates require eager Megatron GRPO with resident or colocated training")
     directory = args._hot_tune.actor_directory
-    methods = discover_methods(actor.model, directory, directory / "artifacts")
+    runtime = args._hot_tune.mode == "runtime"
+    methods = {} if runtime else discover_methods(actor.model, directory, directory / "artifacts")
 
     def is_policy() -> bool:
         return role == "actor_fwd" or not (args.hybrid or colocated) or actor._active_model_tag == "actor"
@@ -434,8 +426,10 @@ def create_session(actor: Any, group: Any) -> ActorUpdateSession:
         if packing.supported:
             session.packing = packing
             targets["megatron.packing"] = packing
-            sites["megatron.packing"] = {"level": 0, "options": list(packing.options)}
-    if any(type(layer).__name__ == "GatedDeltaNet" for chunk in actor.model for layer in chunk.modules()):
+            sites["megatron.packing"] = packing.describe()
+    if not runtime and any(
+        type(layer).__name__ == "GatedDeltaNet" for chunk in actor.model for layer in chunk.modules()
+    ):
         from .megatron.operators.recompute import GDN, TARGET, MegatronRecompute
 
         targets[TARGET] = MegatronRecompute(actor.model, forward_only=role == "actor_fwd")

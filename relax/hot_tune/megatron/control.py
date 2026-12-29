@@ -11,6 +11,7 @@ from fastapi import HTTPException
 from fastapi.responses import FileResponse
 
 from relax.hot_tune.control import UpdateControl, require_benchmark
+from relax.hot_tune.mode import HotTuneMode
 from relax.hot_tune.state import publish_json, read_json, request_file
 
 from .nsys import report_available
@@ -18,6 +19,26 @@ from .profile import ProfileConflict, profile_specs
 
 
 class MegatronControl(UpdateControl):
+    def _runtime_targets(self) -> dict[str, dict]:
+        return {k: v for k, v in self.call_sites().items() if k in ("sft.packing", "megatron.packing")}
+
+    def _admit(self, operation: dict, *, rollback: bool = False) -> None:
+        if self.mode == HotTuneMode.BENCHMARK:
+            return
+        site = self._runtime_targets().get(operation.get("target"))
+        if not site:
+            require_benchmark(self.mode)
+        # Undo uses the retained rank-local binding, never client-supplied values.
+        if rollback:
+            return
+        candidate = operation.get("candidate")
+        if not isinstance(candidate, dict) or not candidate or candidate.keys() - set(site["options"]):
+            require_benchmark(self.mode)
+        if "max_tokens_per_gpu" in candidate:
+            budget = candidate["max_tokens_per_gpu"]
+            if type(budget) is not int or not 0 < budget <= site["max_tokens_per_gpu"]:
+                require_benchmark(self.mode)
+
     @property
     def profile_directory(self) -> Path:
         return self.directory / "profiles"

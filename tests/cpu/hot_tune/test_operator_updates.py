@@ -23,7 +23,9 @@ from relax.hot_tune.operators import operator_boundary
 
 
 class Policy:
-    def __init__(self, role, layer, root, *, group=None, colocate=False, diagnostics=False, **options):
+    def __init__(
+        self, role, layer, root, *, group=None, colocate=False, diagnostics=False, mode="benchmark", **options
+    ):
         self.role = role
         self.model = [layer]
         self._active_model_tag = "actor"
@@ -37,7 +39,7 @@ class Policy:
             pipeline_model_parallel_size=1,
             **options,
         )
-        self.args.hot_tune = {"mode": "benchmark", "directory": str(root.parents[1]), "operator_roles": ["actor"]}
+        self.args.hot_tune = {"mode": mode, "directory": str(root.parents[1]), "operator_roles": ["actor"]}
         if diagnostics:
             self.args.hot_tune.update(diagnostics=True, nsys_ranks=[0])
             self.args.num_rollout = 3
@@ -190,7 +192,57 @@ async def test_operator_updates_admit_guarded_trials_after_actor_replacement(job
     assert (await api.status("actor", update["id"], auth))["phase"] == "queued"
 
 
-def test_colocate_packing_changes_next_iterator_and_restores_distinct_budgets(job, monkeypatch):
+@pytest.mark.asyncio
+async def test_runtime_sft_packing_repeats_across_job_and_legacy_endpoints(job):
+    from fastapi.testclient import TestClient
+
+    from relax.hot_tune.api import HotTuneControl
+    from relax.hot_tune.control import load_or_create_token
+    from relax.hot_tune.sft.service import create_app
+    from relax.hot_tune.sft.session import build_sft_session
+
+    args = SimpleNamespace(
+        hot_tune={"mode": "runtime"},
+        sft_updates={"directory": str(job)},
+        loss_type="sft",
+        offload_train=False,
+        use_dynamic_batch_size=True,
+        max_tokens_per_gpu=16,
+        sft_wholepack=False,
+        sft_packing_strategy="balanced",
+    )
+    configure_hot_tune(args)
+    session = build_sft_session(args, [], dist.group.WORLD)
+    api = HotTuneControl.func_or_class.__mro__[1](args._hot_tune, [], None)
+    auth = f"Bearer {load_or_create_token(job, 'runtime')}"
+    assert set((await api.snapshot("actor", auth))["targets"]) == {"sft.packing"}
+    with TestClient(create_app(job), headers={"Authorization": auth}) as bridge:
+        for value in (17, False):
+            body = dict(target="sft.packing", candidate={"max_tokens_per_gpu": value}, expected_revision=0)
+            assert bridge.post("/sft/updates/plan", json=body).status_code == 409
+        with pytest.raises(HTTPException) as error:
+            await api.plan("actor", dict(body, target="megatron.fusions"), auth, None)
+        assert error.value.status_code == 409
+        for revision, budget in enumerate((8, 12)):
+            candidate = {"max_tokens_per_gpu": budget, "packing_strategy": "binpack"}
+            body = dict(target="sft.packing", candidate=candidate, expected_revision=revision)
+            plan = await api.plan("actor", body, auth, None)
+            session.before_step(2 * revision)
+            apply = bridge.post("/sft/updates", json=dict(plan_id=plan["id"], expected_revision=revision))
+            assert apply.status_code == 202
+            session.before_step(2 * revision + 1)
+            assert session.packing.iterator_options() == candidate
+            session.after_step(step=2 * revision + 1)
+            update = apply.json()["id"]
+            assert (await api.status("actor", update, auth))["phase"] == "verified"
+        undo = await api.rollback("actor", update, {"expected_revision": 2}, auth, None)
+        session.before_step(4)
+        assert session.packing.iterator_options()["max_tokens_per_gpu"] == 8
+        assert bridge.get("/sft/updates/" + undo["id"]).json()["phase"] == "rolled_back"
+
+
+@pytest.mark.parametrize("mode", ["runtime", "benchmark"])
+def test_colocate_packing_changes_next_iterator_and_restores_distinct_budgets(job, monkeypatch, mode):
     from relax.backends.megatron import data
 
     monkeypatch.setattr(data.mpu, "get_data_parallel_world_size", lambda **kwargs: 1)
@@ -205,6 +257,7 @@ def test_colocate_packing_changes_next_iterator_and_restores_distinct_budgets(jo
         torch.nn.Identity(),
         root,
         colocate=True,
+        mode=mode,
         use_dynamic_batch_size=True,
         max_tokens_per_gpu=8,
         log_probs_max_tokens_per_gpu=16,
@@ -227,7 +280,7 @@ def test_colocate_packing_changes_next_iterator_and_restores_distinct_budgets(jo
             batches.extend(counts)
         return batches
 
-    control = UpdateControl(root, mode="benchmark")
+    control = MegatronControl(root, mode=mode)
     proposal = control.plan(
         dict(
             target="megatron.packing",

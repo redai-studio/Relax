@@ -87,7 +87,7 @@ class RolloutUpdateSession:
         if self.colocated_methods:
             return catalog(self.directory)
         targets = {CONCURRENCY_TARGET: {"request_concurrency": self.parallelism.concurrency}}
-        if self.args._hot_tune.mode == "runtime" or self.before_generate:
+        if self.before_generate:
             return targets
         if self.args.hybrid:
             targets[REFILL_TARGET] = {"over_sampling_batch_size": self.refill}
@@ -95,6 +95,10 @@ class RolloutUpdateSession:
             if self.reload_ready is None:
                 targets[SYNC_TARGET] = {"update_weights_interval": self.sync_interval}
         if getattr(self.args, "_rollout_engine_blocker", None):
+            return targets
+        if self.args._hot_tune.mode == "runtime":
+            if self.parallelism.running_capacity:
+                targets[ENGINE_TARGET] = ["max_running_requests"]
             return targets
         if operators.enabled(self.args, "rollout"):
             targets.update(catalog(self.directory))
@@ -185,6 +189,10 @@ class RolloutUpdateSession:
                 else:
                     if not candidate.keys() <= set(targets[target]):
                         raise ValueError("This placement cannot rebuild the requested engines")
+                    if self.args._hot_tune.mode == "runtime" and not self.parallelism.can_update_running_limit(
+                        candidate
+                    ):
+                        raise ValueError("Runtime cannot rebuild engines beyond the reserved request capacity")
                     previous = self.parallelism.engine_settings(candidate)
                 if candidate == previous:
                     raise ValueError("Candidate is already active")
@@ -237,6 +245,9 @@ class RolloutUpdateSession:
             if target == TP_TARGET:
                 self.parallelism.schedule(candidate["tp"], revision=next_revision)
             elif target == ENGINE_TARGET and not self.parallelism.can_update_running_limit(candidate):
+                if self.args._hot_tune.mode == "runtime":
+                    self._write(dict(id=request["id"], phase="refused", error="Runtime cannot rebuild engines"))
+                    return
                 self.parallelism.schedule(self.parallelism.source, revision=next_revision, engine_settings=candidate)
             self.decision = {"target": target, "candidate": candidate, "previous": previous}
             self.request = request

@@ -16,7 +16,7 @@ from typing import Any
 from fastapi import Header, HTTPException
 
 from .mode import RUNTIME_REFUSAL, HotTuneMode
-from .rollout.targets import CONCURRENCY_TARGET, positive_int
+from .rollout.targets import CONCURRENCY_TARGET, ENGINE_TARGET, REFILL_TARGET, SYNC_TARGET, positive_int
 from .state import JobUpdateState, publish_json, read_json, request_file
 
 
@@ -47,11 +47,13 @@ class UpdateControl:
         *,
         mode: HotTuneMode,
         concurrency_limit: int | None = None,
+        running_capacity: int = 0,
         inbox: Path | None = None,
         trial_validator: Callable[[Any], None] | None = None,
     ) -> None:
         self.mode = HotTuneMode(mode)
         self.concurrency_limit = concurrency_limit
+        self.running_capacity = running_capacity
         self.directory = directory
         self.job_state = JobUpdateState(directory)
         self.token = token
@@ -74,26 +76,33 @@ class UpdateControl:
     def snapshot(self, state: dict) -> dict:
         state["mode"] = self.mode.value
         if self.mode == HotTuneMode.RUNTIME:
-            targets = state.get("targets", {})
-            state["targets"] = {}
-            if positive_int(self.concurrency_limit) and CONCURRENCY_TARGET in targets:
-                state["targets"][CONCURRENCY_TARGET] = targets[CONCURRENCY_TARGET]
+            allowed = self._runtime_targets()
+            state["targets"] = {k: v for k, v in state.get("targets", {}).items() if k in allowed}
+            if ENGINE_TARGET in state["targets"]:
+                state["targets"][ENGINE_TARGET] = ["max_running_requests"]
+                state["running_capacity"] = self.running_capacity
+            if CONCURRENCY_TARGET in state["targets"]:
                 state["max_request_concurrency"] = self.concurrency_limit
         return state
+
+    def _runtime_targets(self) -> dict[str, dict]:
+        targets = {REFILL_TARGET: {"over_sampling_batch_size": None}, SYNC_TARGET: {"update_weights_interval": None}}
+        if positive_int(self.concurrency_limit):
+            targets[CONCURRENCY_TARGET] = {"request_concurrency": self.concurrency_limit}
+        if positive_int(self.running_capacity):
+            targets[ENGINE_TARGET] = {"max_running_requests": self.running_capacity}
+        return targets
 
     def _admit(self, operation: dict, *, rollback: bool = False) -> None:
         if self.mode == HotTuneMode.BENCHMARK:
             return
         candidate = operation.get("previous" if rollback else "candidate")
-        if not (
-            operation.get("target") == CONCURRENCY_TARGET
-            and positive_int(self.concurrency_limit)
-            and isinstance(candidate, dict)
-            and set(candidate) == {"request_concurrency"}
-            and positive_int(candidate["request_concurrency"])
-            and candidate["request_concurrency"] <= self.concurrency_limit
-        ):
+        limits = self._runtime_targets().get(operation.get("target"))
+        if not limits or not isinstance(candidate, dict) or candidate.keys() != limits.keys():
             require_benchmark(self.mode)
+        for field, limit in limits.items():
+            if not positive_int(candidate[field]) or (limit is not None and candidate[field] > limit):
+                require_benchmark(self.mode)
 
     def enqueue(self, action: str, fields: dict[str, Any], key: str | None) -> dict[str, Any]:
         if action == "plan":

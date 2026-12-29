@@ -6,7 +6,20 @@
 
 在 `--custom-config-path` 指定的 YAML 顶层设置 `hot_tune: {mode: runtime}` 或 `hot_tune: {mode: benchmark}`。启用热调优时必须显式选择。通过 `GET /hot-tune/roles` 查看 `mode`，请求不能改变模式。旧版 Actor、Rollout 入口和独立 SFT 服务沿用作业模式。
 
-`runtime` 仅开放快照中列出的 `rollout.request_concurrency`。例如，初始并发为 8 时，可以提交 `{"target":"rollout.request_concurrency","candidate":{"request_concurrency":4},"expected_revision":0}`，按计划回执的 `boundary` 生效。并发上限为快照的 `max_request_concurrency`。超出上限、试用算子、切换拓扑或手动启停角色等请求在入队前返回 HTTP 409 和 `{"detail":{"code":"RUNTIME_GUARANTEE_UNAVAILABLE","mode":"runtime"}}`。不会自动转为性能试验。
+`runtime` 允许训练和推理的 Tier 1 在线更新。先查询 `GET /hot-tune/roles/{role}` 的 `targets`，再按当前版本生成计划。执行时保留进程、权重、优化器和训练进度，不能切换算子或重建副本。
+
+| 目标                          | 启用条件与执行边界                                                                                                                                                                                    |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sft.packing`                 | 在 YAML 顶层配置 `sft_updates: {directory: ./updates}`，另设 `hot_tune: {mode: runtime}`。训练步边界调整 `max_tokens_per_gpu` 和 `packing_strategy`，每卡预算不超过启动值。                           |
+| `megatron.packing`            | GRPO 在 `hot_tune` 下设置 `operator_roles: [actor]` 和 `directory`。此模式只注册动态组批。训练与前向预算联动，上限取两个初始预算的较小值。全异步只调预算，独立 ActorFwd 与 Actor 在推权边界协同更新。 |
+| `rollout.request_concurrency` | `hot_tune.rollout: {}`。每副本请求并发不超过启动上限。                                                                                                                                                |
+| `rollout.refill`              | Hybrid 的新采样窗口调整补样量，至少覆盖一个 Rollout batch，训练提交的目标批量不变。                                                                                                                   |
+| `rollout.weight_sync`         | Hybrid 且未卸载 Rollout。在实际推权后更新间隔，不超过 `max(1, max_staleness)`，评估步与最后一步仍推权。                                                                                               |
+| `sglang.engine`               | 配置 `hot_tune.rollout.running_capacity` 和有效的初始请求上限。只可单独调整预留容量内的 `max_running_requests`。排空在途请求后原地更新，核对各副本再恢复分发。                                        |
+
+组批和采样调度可能改变数值累加顺序、样本或策略版本。正式训练仍应监测损失、梯度和验证指标。
+
+例如，初始并发为 8 时，可以提交 `{"target":"rollout.request_concurrency","candidate":{"request_concurrency":4},"expected_revision":0}`，按计划回执的 `boundary` 生效。并发上限为快照的 `max_request_concurrency`。超出上限、试用算子、切换拓扑或手动启停角色等请求在入队前返回 HTTP 409 和 `{"detail":{"code":"RUNTIME_GUARANTEE_UNAVAILABLE","mode":"runtime"}}`。不会自动转为性能试验。
 
 `benchmark` 沿用下方各目标的校验和试验规则。只用它测量 MFU 等性能指标，训练结果和检查点可能不正确。确定参数后从头启动正式训练。
 
@@ -220,7 +233,7 @@ curl -fsS -H "$AUTH" -H 'Content-Type: application/json' \
 
 对要求试验的 SFT 目标，`trial` 必须给出 `steps`（2–50）、`loss_bounds`、`grad_norm_bounds`，目标可选仅测量（`measure_only: true`）、吞吐最低提升比例（`min_speedup`），或显存降幅与吞吐最大降幅（同时提供 `min_peak_memory_reduction_bytes` 和 `max_throughput_drop`）。可选的 `warmup_steps` 默认为 1。工件试验还需传入计划对应的 `artifact_sha256`。计时试验至少需要三个可对照的基线步，要求批次可重放、每个 rollout 只有一次优化器更新，且优化器为 Megatron 的 `ChainedOptimizer`。若按显存降幅验收，基线步还须包含峰值已分配显存。例如，吞吐提升 5% 对应 `min_speedup: 0.05`，显存目标下允许吞吐下降 10% 对应 `max_throughput_drop: 0.10`。Rollout 不接受 `trial`。
 
-Rollout 并发更新按实际副本数量计算。切换 TP 时使用[全异步](../../docs/zh/guide/fully-async-training.md)或 [Hybrid](../../docs/zh/guide/hybrid-training.md) 模式，每个新引擎需要同一节点内连续的卡位。在 YAML 中设置 `hot_tune.rollout`。以下专项试验仅限 `benchmark`，在 `rollout` 下选填一项。用 `GET /rollout/updates` 查询当前推理池实际开放的目标。
+Rollout 并发更新按实际副本数量计算。切换 TP 时使用[全异步](../../docs/zh/guide/fully-async-training.md)或 [Hybrid](../../docs/zh/guide/hybrid-training.md) 模式，每个新引擎需要同一节点内连续的卡位。在 YAML 中设置 `hot_tune.rollout`。两种模式都可使用下表中满足约束的 Tier 1 参数。Tier 2 和 Tier 3 仅限 `benchmark`。用 `GET /rollout/updates` 查询当前推理池实际开放的目标。
 
 | Rollout 目标                  | Tier   | 候选配置与生效方式                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | ----------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -231,9 +244,9 @@ Rollout 并发更新按实际副本数量计算。切换 TP 时使用[全异步]
 | `rollout.refill`              | 1      | 仅适用于 Hybrid。`{"over_sampling_batch_size":48}` 调整新采样窗口一次补入的样本批量，至少须覆盖一个 rollout batch。                                                                                                                                                                                                                                                                                                                                                                                      |
 | `rollout.weight_sync`         | 1      | 仅适用于关闭 Rollout 卸载的 Hybrid 作业。评估步和最后一步始终推权。`{"update_weights_interval":2}` 在一次实际权重同步后启用新间隔。取值范围是 1 到 `max(1, max_staleness)`。                                                                                                                                                                                                                                                                                                                             |
 
-以下两种启动模式均保持推理池布局固定，同一作业最多选一种。
+以下两种启动模式均保持推理池布局固定，同一作业最多选一种。`runtime` 仅支持预留请求池。
 
-- **预留请求池容量。** 使用支持调度器容量更新的 SGLang，例如设置 `running_capacity: 64` 并用 `--sglang-max-running-requests` 给出不超过该容量的正整数初值。如果只改 `max_running_requests`，且候选值落在预留容量内，执行器会先排空副本，再原地修改调度器。其他引擎配置变更走副本重建流程。
+- **预留请求池容量。** 使用支持调度器容量更新的 SGLang，例如设置 `running_capacity: 64` 并用 `--sglang-max-running-requests` 给出不超过该容量的正整数初值。如果只改 `max_running_requests`，且候选值落在预留容量内，执行器会先排空副本，再原地修改调度器。其他引擎配置变更仅在 `benchmark` 下走副本重建流程。
 - **GDN decode。** 设置 `target: sglang.gdn_decode`，要求 SGLang 提供兼容的 Qwen3.5 GDN 投影算子、eager prefill，并启用 decode CUDA Graph。TP 切换示例所用的 Qwen3-4B 不满足模型条件。
 
 ## SFT 工件、性能分析与输入采集

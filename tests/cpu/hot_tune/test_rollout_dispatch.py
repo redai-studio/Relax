@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import asyncio
+import json
 import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -14,7 +15,7 @@ from relax.engine.rollout.sglang_rollout import _post_generation
 from relax.hot_tune.control import UpdateControl
 from relax.hot_tune.mode import configure_hot_tune
 from relax.hot_tune.rollout import prepare_rollout_updates, scheduler_options
-from relax.hot_tune.rollout.targets import CONCURRENCY_TARGET, REFILL_TARGET, SYNC_TARGET, TP_TARGET
+from relax.hot_tune.rollout.targets import CONCURRENCY_TARGET, ENGINE_TARGET, REFILL_TARGET, SYNC_TARGET, TP_TARGET
 from relax.utils import http_utils
 from relax.utils.async_utils import run
 
@@ -48,11 +49,16 @@ def start(tmp_path, mode="benchmark", rollout=None, **options):
     manager = object.__new__(RolloutManager.__ray_metadata__.modified_class)
     manager.args = args
     manager._engine_lifecycle_lock = threading.RLock()
-    group = SimpleNamespace(gpu_offset=0, num_gpus_per_engine=2, engines=[object()])
-    manager.servers = {"default": SimpleNamespace(engine_groups=[group], engines=group.engines)}
+    group = SimpleNamespace(gpu_offset=0, num_gpus_per_engine=2, engines=[object()], sglang_overrides={})
+    manager.servers = {
+        "default": SimpleNamespace(engine_groups=[group], engines=group.engines, router_ip="localhost", router_port=1)
+    }
     manager._initialize_rollout_updates(directory)
     return manager.rollout_updates, UpdateControl(
-        directory, mode=mode, concurrency_limit=args.sglang_server_concurrency
+        directory,
+        mode=mode,
+        concurrency_limit=args.sglang_server_concurrency,
+        running_capacity=args._hot_tune.running_capacity,
     )
 
 
@@ -85,7 +91,10 @@ def plan(session, control, target, **candidate):
 )
 async def test_request_limit_reaches_native_http_and_rolls_back(tmp_path, monkeypatch, mode, options, boundary):
     session, control = start(tmp_path, mode, **options)
-    assert set(session.targets()) == {CONCURRENCY_TARGET}
+    expected = {CONCURRENCY_TARGET}
+    if session.args.hybrid and boundary == "weight_sync":
+        expected.update((REFILL_TARGET, SYNC_TARGET))
+    assert set(session.targets()) == expected
     manager = session.parallelism.manager
     manager._training_weight_updating = True
     active = peak = 0
@@ -266,6 +275,61 @@ async def test_eval_shares_dispatch_budget_but_ignores_training_abort(tmp_path, 
     assert sent == ["/generate"]
 
 
+@pytest.mark.asyncio
+async def test_runtime_scheduler_changes_only_reserved_limit_without_replacing_engines(tmp_path, monkeypatch):
+    session, control = start(
+        tmp_path,
+        "runtime",
+        rollout={"running_capacity": 8},
+        sglang_speculative_algorithm=None,
+        sglang_max_running_requests=4,
+    )
+    pool = session.parallelism
+    pool.manager._training_weight_updating = True
+    server = pool.server
+    engine = SimpleNamespace(get_url=SimpleNamespace(remote=AsyncMock(return_value="http://worker")))
+    server.engines[0] = engine
+    assert control.snapshot(session.snapshot())["targets"][ENGINE_TARGET] == ["max_running_requests"]
+    for candidate in ({"max_running_requests": 9}, {"max_running_requests": 5, "chunked_prefill_size": 64}):
+        with pytest.raises(HTTPException) as exc:
+            plan(session, control, ENGINE_TARGET, **candidate)
+        assert exc.value.status_code == 409
+    assert session.snapshot()["active_revision"] == 0
+
+    # Only the external SGLang admin endpoint is simulated. Exercise drain, readback and undo.
+    limits = [4]
+
+    async def admin(request):
+        if request.method == "POST":
+            limits.append(json.loads(request.content)["server_args"]["relax_autotune_running_limit"])
+            if limits[-1] == 6:
+                raise httpx.ReadTimeout("Lost acknowledgement after applying the new limit")
+            return httpx.Response(200, json=[True])
+        state = {
+            "relax_autotune_running_capacity": 8,
+            "relax_autotune_capture_bs": [1, 4, 8],
+            "effective_max_running_requests_per_dp": limits[-1],
+        }
+        return httpx.Response(200, json={"internal_states": [state]})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(admin), **kw))
+    proposal = plan(session, control, ENGINE_TARGET, max_running_requests=7)
+    update = control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)
+    await session.prepare()
+    assert control.status(update["id"])["phase"] == "applied"
+    undo = control.rollback(update["id"], dict(expected_revision=1), None)
+    await session.prepare()
+    assert control.status(undo["id"])["phase"] == "rolled_back"
+    assert limits == [4, 7, 4]
+    proposal = plan(session, control, ENGINE_TARGET, max_running_requests=6)
+    failed = control.apply(dict(plan_id=proposal["id"], expected_revision=2), None)
+    await session.prepare()
+    assert control.status(failed["id"])["phase"] == "recovered"
+    assert limits[-2:] == [6, 4]
+    assert server.engines == [engine] and pool.status == "idle" and pool.dispatch_closed_at is None
+
+
 def test_replaying_rebuilt_engine_can_exceed_original_reservation(tmp_path):
     session, _ = start(tmp_path)
     args = session.args
@@ -300,8 +364,10 @@ def test_rollout_only_closes_pending_update_after_last_batch(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_hybrid_refill_and_weight_sync_boundaries(tmp_path):
-    session, control = start(tmp_path)
+@pytest.mark.parametrize("mode", ["runtime", "benchmark"])
+async def test_hybrid_refill_and_weight_sync_boundaries(tmp_path, mode):
+    session, control = start(tmp_path, mode)
+    assert set(control.snapshot(session.snapshot())["targets"]) == {CONCURRENCY_TARGET, REFILL_TARGET, SYNC_TARGET}
     manager = session.parallelism.manager
     manager._training_weight_updating = True
     manager.data_source = manager.data_system_client = None

@@ -6,12 +6,12 @@ A faster kernel in isolation may save little time in a training step once commun
 
 When enabling Hot-Tuning, set `hot_tune.mode` in the top-level YAML passed to `--custom-config-path`. Missing or invalid modes prevent startup. The mode is fixed for the job. Both modes reject `--use-fault-tolerance` and `--use-health-check` to prevent automatic restarts.
 
-- Use `runtime` for training. Only `rollout.request_concurrency` can change. Each replica's concurrency must be a positive integer at or below its launch value. Changes without a guarantee of correct, uninterrupted training are rejected before queuing with HTTP 409 and `detail.code` set to `RUNTIME_GUARANTEE_UNAVAILABLE`.
-- Use `benchmark` to measure MFU or other performance metrics. The operator, topology, and role restart experiments below require this mode. Results and checkpoints may be incorrect. Start training from scratch with the selected settings.
+- Use `runtime` for Tier 1 changes during training. Adjust SFT or GRPO packing within launch budgets, rollout concurrency, Hybrid refill and weight-sync cadence, or the scheduler limit within a preallocated SGLang request pool. Processes, model weights, optimizer state, and training progress stay resident. Packing can change rounding order. Sampling and synchronization can change which samples and policy versions enter training, so monitor convergence.
+- Use `benchmark` for Tier 1–3 experiments to measure MFU or other performance metrics. The operator, topology, and role restart experiments below require this mode. Results and checkpoints may be incorrect. Start training from scratch with the selected settings.
 
 With native SGLang generation and a fixed managed pool, set `hot_tune.rollout: {}` to adjust client request concurrency while keeping EAGLE, training MTP and decode CUDA Graphs enabled. Megatron Hybrid and Fully Async jobs apply the change during weight-sync preparation. Synchronous colocated jobs, rollout-only jobs and backends without that callback apply it before the next generation batch. Lowering the limit lets in-flight requests finish.
 
-With EAGLE enabled, the standard pool does not offer TP changes, engine replacement, scheduler reservations, rollout operator swaps or changes to speculative steps. Hybrid jobs in `benchmark` mode also support refill changes. With Rollout offloading disabled, you can change the weight-sync interval. Scheduled evaluation steps always synchronize weights. Check `targets` in `GET /rollout/updates` for the current job.
+With EAGLE enabled, the standard pool does not offer TP changes, engine replacement, scheduler reservations, rollout operator swaps or changes to speculative steps. Hybrid jobs in both modes also support refill changes. With Rollout offloading disabled, you can change the weight-sync interval. Scheduled evaluation steps always synchronize weights. Check `targets` in `GET /rollout/updates` for the current job.
 
 ## Three residency tiers
 

@@ -255,7 +255,7 @@ class MegatronUpdateSession:
         receipt["plan"] = asdict(plan)
         if request["action"] == "plan":
             self.plans[self.seen] = (target, candidate, plan)
-            self.write_receipt(receipt, "planned")
+            self.write_receipt(receipt, "planned", candidate=candidate)
             return
         runtime_artifact = plan.artifact_sha256 is not None
         trial = request.get("trial")

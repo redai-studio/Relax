@@ -8,7 +8,7 @@
 | Tier 2，进程和并行组不变，切换局部计算 | SFT 原生 SwiGLU 融合  | 算子适配、兼容性检查、执行证据和撤销   |
 | Tier 3，初始化时构造的状态必须重建     | Actor 优化器 CPU 卸载 | 后端字段声明、组合校验、状态恢复       |
 
-三个示例都使用 `benchmark`。先确认快照的 `targets` 或算子目录开放了目标。沿用已有目标和执行边界时，通常无需修改 HTTP、Controller、Service 或角色生命周期。若要开放到正式训练的 `runtime`，还需证明训练语义和连续性不受影响，再同步修改 [准入与能力展示](../../relax/hot_tune/control.py) 并验证拒绝路径。当前 `runtime` 只开放启动上限内的 Rollout 请求并发。
+三个示例都使用 `benchmark`。先确认快照的 `targets` 或算子目录开放了目标。沿用已有目标和执行边界时，通常无需修改 HTTP、Controller、Service 或角色生命周期。若要开放到正式训练的 `runtime`，还需证明训练语义和连续性不受影响，再同步修改 [准入与能力展示](../../relax/hot_tune/control.py) 并验证拒绝路径。`runtime` 开放训练和推理的 Tier 1 参数。对同一个目标可能触发不同执行路径的情况，还要在执行前再次检查，例如 `sglang.engine` 只能在预留容量内原地调度，不能退回副本重建。
 
 ## Tier 1 · Hybrid 补样量
 

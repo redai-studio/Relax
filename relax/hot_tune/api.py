@@ -46,6 +46,7 @@ class HotTuneControl:
                 rollout,
                 mode=mode,
                 concurrency_limit=settings.concurrency_limit,
+                running_capacity=settings.running_capacity,
                 inbox=rollout / "artifacts" if "rollout" in settings.operator_roles else None,
             )
         if settings.sft_directory:
@@ -166,7 +167,7 @@ class HotTuneControl:
     ) -> dict:
         self.auth.authorize(authorization)
         target = body.get("target")
-        if role in ("actor", "actor_fwd") or target == TOPOLOGY_TARGET:
+        if (role in ("actor", "actor_fwd") and role not in self.updates) or target == TOPOLOGY_TARGET:
             require_benchmark(self.auth.mode)
         if target == "role.lifecycle" or (target in GROUP_TARGETS and not (self.sft_topology and role == "actor")):
             return await self._lifecycle(role, "plan", body, idempotency_key)

@@ -61,6 +61,11 @@ def build_sft_session(
     )
     session.packing = packing
     inbox = artifact_inbox(args)
+    if packing.runtime:
+        if session.publisher:
+            sites = {"sft.packing": packing.describe()} if packing.supported else {}
+            publish_json(directory / "call-sites.json", sites)
+        return session
     call_sites = {}
 
     def register(name: str, target: Target, **metadata: Any) -> None:

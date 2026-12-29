@@ -1,6 +1,6 @@
 # 在运行中的作业里试一次更新
 
-从 Relax 仓库根目录运行。每个作业只选一份配置，[SFT](./sft-operator-updates/benchmark.yaml) 和 [GRPO](./rollout-updates/benchmark.yaml) 分开启动。默认是 `benchmark`，训练结果和检查点可能不正确，选好配置后从头训练。正式训练只用 `runtime` 调整 Rollout 并发。两种模式均须关闭自动故障恢复和健康检查。
+从 Relax 仓库根目录运行。每个作业只选一份配置，[SFT](./sft-operator-updates/benchmark.yaml) 和 [GRPO](./rollout-updates/benchmark.yaml) 分开启动。默认是 `benchmark`，训练结果和检查点可能不正确，选好配置后从头训练。正式训练用 `runtime` 在线调整训练和推理的 [Tier 1 参数](./http-api.md#作业模式)。两种模式均须关闭自动故障恢复和健康检查。
 
 以下两个示例各使用一个独占的八卡节点。请先[安装 Relax](../../docs/zh/guide/installation.md)。本地启动脚本可能调用 [local.sh](../../scripts/entrypoint/local.sh) 停止 Ray 和其他 Python 进程。请使用独占节点或隔离的容器。所有进程和客户端需要能读写同一份作业目录，请限制目录权限，保护访问令牌。训练进程会执行提交的候选代码，务必先审查。
 
