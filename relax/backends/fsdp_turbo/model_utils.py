@@ -26,7 +26,7 @@ import torch.nn.functional
 from relax.backends.fsdp_turbo.models.glm5_next import build_glm5_next_turbo, glm5_next_token_nll, is_glm5_next
 from relax.backends.fsdp_turbo.router_precision import enable_qwen4_router_fp32
 from relax.backends.fsdp_turbo.sft_options import SFTModelOptions, get_sft_model_options, set_sft_model_options
-from relax.backends.fsdp_turbo.turbo_config_utils import validate_turbo_config
+from relax.backends.fsdp_turbo.turbo_config_utils import validate_sft_kv_cp, validate_turbo_config
 from relax.engine.sft.runtime import is_sft_mode
 from relax.utils.device import make_current_torch_device
 from relax.utils.env import Envs
@@ -3257,13 +3257,12 @@ def build_turbo_model(args: Namespace, turbo_config, hf_config, *, tokenizer: An
     validate_turbo_config(
         turbo_config, allow_cp=is_sft_mode(args), native_cp=uses_native_cp(hf_config), native_kv_cp=is_deepseek_v41
     )
-    if (
-        is_deepseek_v41
-        and turbo_config.distributed.kv_allgather_parallel_size > 1
-        and args.eval_interval is not None
-        and (args.eval_size is not None or args.eval_prompt_data)
-    ):
-        raise ValueError("DeepSeek V4.1 KV-AllGather supports training only. Disable --eval-interval or use CP=1.")
+    if is_deepseek_v41:
+        validate_sft_kv_cp(
+            turbo_config.distributed.kv_allgather_parallel_size,
+            args.context_parallel_size,
+            evaluation=args.eval_interval is not None and (args.eval_size is not None or bool(args.eval_prompt_data)),
+        )
 
     # MoonEP's NPU backend still uses this legacy accelerator API.
     if not hasattr(torch.accelerator, "current_device"):

@@ -123,7 +123,7 @@ def turbo_data_size(source: str | None, actor: int, sft: bool, option, model_typ
             raise ValueError("expected a JSON object in the checkpoint config.json")
         model_type = metadata.get("model_type")
     if model_type == "deepseek_v41":
-        from relax.backends.fsdp_turbo.turbo_config_utils import validate_turbo_config
+        from relax.backends.fsdp_turbo.turbo_config_utils import validate_sft_kv_cp, validate_turbo_config
 
         model = config.get("model") or {}
         turbo = SimpleNamespace(
@@ -132,12 +132,14 @@ def turbo_data_size(source: str | None, actor: int, sft: bool, option, model_typ
             relax_performance=performance,
         )
         validate_turbo_config(turbo, allow_cp=sft, native_kv_cp=True)
-    if kv_cp > 1:
-        if model_type != "deepseek_v41":
-            raise ValueError("KV-allgather CP requires a DeepSeek V4.1 checkpoint or dry-run model_type=deepseek_v41")
-        if option("--eval-interval") and (option("--eval-size") or option("--eval-prompt-data")):
-            raise ValueError("DeepSeek V4.1 KV-allgather CP supports training only")
+        validate_sft_kv_cp(
+            kv_cp,
+            int(option("--context-parallel-size", "1")),
+            evaluation=bool(option("--eval-interval") and (option("--eval-size") or option("--eval-prompt-data"))),
+        )
         cp = kv_cp
+    elif kv_cp > 1:
+        raise ValueError("KV-allgather CP requires a DeepSeek V4.1 checkpoint or dry-run model_type=deepseek_v41")
     if not sft and (replicas, tp) != (1, 1):
         raise ValueError("fsdp_turbo RL requires data and tensor parallel sizes of 1")
     if not sft and not performance.use_packing and cp != 1:

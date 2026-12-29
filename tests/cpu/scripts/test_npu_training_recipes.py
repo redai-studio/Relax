@@ -213,6 +213,13 @@ def test_turbo_kv_cp_counts_shared_samples_only_for_deepseek_v41(tmp_path):
     assert valid.returncode == 0, valid.stderr
     assert "data group size 2" in check([*argv, "1"], 8, "fsdp_turbo").stderr
 
+    # With KV CP1 the actor cannot fit a producer's CP4-sized row, even without a per-sample cap.
+    config["distributed"]["kv_allgather_parallel_size"] = 1
+    unsharded = argv.copy()
+    unsharded[unsharded.index("--turbo-config") + 1] = json.dumps(config)
+    mismatch = check([*unsharded, "8"], 8, "fsdp_turbo")
+    assert mismatch.returncode != 0 and "--context-parallel-size" in mismatch.stderr
+
     checkpoint.write_text('{"model_type": "deepseek_v4"}')
     wrong_model = check([*argv, "2"], 8, "fsdp_turbo")
     assert wrong_model.returncode != 0

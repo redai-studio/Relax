@@ -48,14 +48,25 @@ def test_turbo_kv_partners_share_one_sampler_slot() -> None:
         validate_turbo_config(config, allow_cp=True, native_kv_cp=True)
 
 
-@pytest.mark.parametrize(("size", "data"), [(16, None), (None, ["val", "data.jsonl"])])
-def test_deepseek_v41_rejects_kv_cp_eval_before_model_construction(size: int | None, data: list[str] | None) -> None:
-    args = SimpleNamespace(loss_type="sft", eval_interval=1, eval_size=size, eval_prompt_data=data)
+@pytest.mark.parametrize(
+    ("kv_cp", "cli_cp", "size", "data", "flag"),
+    [
+        (2, 2, 16, None, "--eval-interval"),
+        (2, 2, None, ["val", "data.jsonl"], "--eval-interval"),
+        (1, 4, None, None, "--context-parallel-size"),
+    ],
+)
+def test_deepseek_v41_rejects_incompatible_kv_cp_before_model_construction(
+    kv_cp: int, cli_cp: int, size: int | None, data: list[str] | None, flag: str
+) -> None:
+    args = SimpleNamespace(
+        loss_type="sft", context_parallel_size=cli_cp, eval_interval=1, eval_size=size, eval_prompt_data=data
+    )
     config = SimpleNamespace(
-        distributed=SimpleNamespace(kv_allgather_parallel_size=2),
+        distributed=SimpleNamespace(kv_allgather_parallel_size=kv_cp),
         model=SimpleNamespace(engram_storage_backend="host_offload"),
     )
-    with pytest.raises(ValueError, match="--eval-interval"):
+    with pytest.raises(ValueError, match=flag):
         build_turbo_model(args, config, SimpleNamespace(model_type="deepseek_v41"))
 
 
