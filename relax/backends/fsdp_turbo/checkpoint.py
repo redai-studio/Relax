@@ -65,8 +65,8 @@ def _strip_turbo_prefix(state_dict: dict[str, Any]) -> dict[str, Any]:
 
 
 @contextmanager
-def _checkpoint_write_phase():
-    """Propagate file-write errors before any rank enters the next phase."""
+def _checkpoint_phase(action: str = "write") -> Iterator[None]:
+    """Propagate checkpoint errors before any rank enters the next phase."""
     error = None
     try:
         yield
@@ -75,11 +75,11 @@ def _checkpoint_write_phase():
     errors = [None] * dist.get_world_size(get_gloo_group())
     dist.all_gather_object(errors, error, group=get_gloo_group())
     if any(item is not None for item in errors):
-        raise RuntimeError(f"Checkpoint write failed across ranks: {errors}")
+        raise RuntimeError(f"Checkpoint {action} failed across ranks: {errors}")
 
 
 def validate_checkpoint_publisher(args) -> None:
-    with _checkpoint_write_phase(), checkpoint_publication(args.save, args._turbo_checkpoint_generation):
+    with _checkpoint_phase(), checkpoint_publication(args.save, args._turbo_checkpoint_generation):
         pass
 
 
@@ -254,9 +254,9 @@ def _frozen_host_engram_params(model: torch.nn.Module) -> dict[str, torch.nn.Par
     return tables
 
 
-def _snapshot_engram_base(args: Namespace) -> dict[str, Any]:
-    """Verify one frozen shard layout per local copy before any cache cleanup."""
-    from relax.models.deepseekv41.assets import snapshot_engram_base
+def _snapshot_engram_base(args: Namespace, blocks: dict[tuple[str, int], bytes] | None = None) -> dict[str, Any]:
+    """Compare layouts by local copy and combine the blocks consumed by every VP owner."""
+    from relax.models.deepseekv41.assets import engram_digest, read_engram_digest, snapshot_engram_base
 
     group = get_gloo_group()
     world_size = dist.get_world_size(group)
@@ -271,6 +271,8 @@ def _snapshot_engram_base(args: Namespace) -> dict[str, Any]:
     try:
         if reader:
             identity = snapshot_engram_base(root)
+            if blocks is None:
+                identity["engram_sha256"] = read_engram_digest(root)
     except Exception as exc:
         # Every rank must complete this collective even if a local shard is missing.
         identity = f"{type(exc).__name__}: {exc}"
@@ -281,14 +283,37 @@ def _snapshot_engram_base(args: Namespace) -> dict[str, Any]:
             raise ValueError(f"Cannot identify Engram base on rank {rank}: {item}")
         if item is not None and item != identities[0]:
             raise ValueError(f"Frozen vision/Engram base differs between rank 0 and rank {rank}")
-    return identities[0]
+    base = identities[0]
+    if blocks is not None:
+        parts = [None] * world_size
+        dist.all_gather_object(parts, blocks, group=group)
+        base["engram_sha256"] = engram_digest(parts)
+    return base
 
 
-def validate_engram_checkpoint(args: Namespace, model: torch.nn.Module) -> None:
+def _needs_engram_snapshot(args: Namespace, model: torch.nn.Module) -> bool:
     saving = checkpoint_saving_enabled(args)
     if saving and (not _HAS_DCP or not Envs.RELAX_FSDPTURBO_CKPT_DCP or Envs.RELAX_FSDPTURBO_CKPT_EXPORT_HF):
         raise ValueError("DeepSeek V4.1 requires DCP checkpoints with HF export disabled.")
-    if _frozen_host_engram_params(model) and (saving or args.load is not None):
+    return bool(_frozen_host_engram_params(model)) and (saving or args.load is not None)
+
+
+@contextmanager
+def capture_engram_checkpoint(
+    args: Namespace, model: torch.nn.Module
+) -> Iterator[dict[tuple[str, int], bytes] | None]:
+    """Capture raw Engram block digests as the HF loader copies the owner-local rows."""
+    if not _needs_engram_snapshot(args, model):
+        yield None
+        return
+    blocks = {}
+    with _checkpoint_phase("base load"):
+        yield blocks
+    args._turbo_engram_base = _snapshot_engram_base(args, blocks)
+
+
+def validate_engram_checkpoint(args: Namespace, model: torch.nn.Module) -> None:
+    if _needs_engram_snapshot(args, model):
         args._turbo_engram_base = _snapshot_engram_base(args)
 
 
@@ -497,7 +522,7 @@ if _HAS_DCP:
     ) -> None:
         """Save local shards; published ``.metadata`` certifies all ranks
         finished."""
-        with _checkpoint_write_phase():
+        with _checkpoint_phase():
             os.makedirs(output_dir, exist_ok=True)
         with _without_vp_tables(model, optimizer, _frozen_host_engram_params(model)):
             dcp.save(
@@ -559,14 +584,14 @@ def _save_vp_shards(output_dir: str, vp_params: dict[str, torch.nn.Parameter], r
 
     rank = dist.get_rank()
     shard_dir = os.path.join(output_dir, "ngram_shards")
-    with _checkpoint_write_phase():
+    with _checkpoint_phase():
         os.makedirs(shard_dir, exist_ok=True)
         shard = {
             _strip_param_prefix(name): param.to_local().detach().cpu().contiguous()
             for name, param in vp_params.items()
         }
         save_file(shard, os.path.join(shard_dir, f"rank-{rank:05d}.safetensors"), metadata={"format": "pt"})
-    with _checkpoint_write_phase():
+    with _checkpoint_phase():
         if rank == 0:
             first_mesh = next(iter(vp_params.values()))._spec.mesh
             meta = {
@@ -680,7 +705,7 @@ def _export_hf_weights(
         )
     if vp_params:
         _save_vp_shards(output_dir, vp_params, rollout_id)
-    with _checkpoint_write_phase():
+    with _checkpoint_phase():
         if dist.get_rank() == 0:
             os.makedirs(output_dir, exist_ok=True)
             _write_hf_model_file(output_dir, model_state)
@@ -755,7 +780,7 @@ def save_checkpoint(
     staging_dir = [""]
     base = _engram_base(args, model) if use_dcp else None
 
-    with _checkpoint_write_phase():
+    with _checkpoint_phase():
         if rank == 0:
             if not hasattr(args, "_turbo_checkpoint_generation"):
                 raise ValueError("Checkpoint publisher has no startup generation")
@@ -767,7 +792,7 @@ def save_checkpoint(
     dist.broadcast_object_list(staging_dir, src=0, group=get_gloo_group())
     output_dir = staging_dir[0]
 
-    with _checkpoint_write_phase():
+    with _checkpoint_phase():
         if rank == 0:
             if base is not None:
                 from relax.models.deepseekv41.assets import check_frozen_base
@@ -789,7 +814,7 @@ def save_checkpoint(
             _export_hf_weights(output_dir, model, optimizer, rollout_id)
         # Publish the resume marker only after every rank finishes writing.
         dist.barrier(group=get_gloo_group())
-        with _checkpoint_write_phase():
+        with _checkpoint_phase():
             if rank == 0:
                 # Config/tokenizer keep the step recognizable to HF tooling; resume reads DCP shards.
                 hf_config.save_pretrained(output_dir)
@@ -811,7 +836,7 @@ def save_checkpoint(
     if vp_params:
         _save_vp_shards(output_dir, vp_params, rollout_id)
 
-    with _checkpoint_write_phase():
+    with _checkpoint_phase():
         if rank == 0:
             logger.info(
                 f"[fsdp_turbo] save_checkpoint: VP table param(s) found: {len(vp_params)} "

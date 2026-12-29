@@ -134,7 +134,14 @@ if [[ ! -d "$data" && "$data" =~ \.(jsonl|parquet|ya?ml)$ && ! -s "$data" ]]; th
     exit 1
 fi
 # SFT writes a cursor before the first model save. Only resume in place.
-if [[ -e "$save" && ! "$save" -ef "$load" ]]; then
+resume_root=$load
+if [[ -n "$load" && -f "$load/.metadata" && -f "$load/latest_checkpointed_iteration.txt" ]]; then
+    step=$(cd -P -- "$load" && pwd -P)
+    if [[ ${step##*/} =~ ^[0-9]+$ && $(<"$step/latest_checkpointed_iteration.txt") == "${step##*/}" ]]; then
+        resume_root=${step%/*}
+    fi
+fi
+if [[ -e "$save" && ! "$save" -ef "$resume_root" ]]; then
     first=$(find -H "$save" -mindepth 1 -print -quit)
     if [[ ! -d "$save" || -n "$first" ]]; then
         echo "Refusing to reuse non-empty checkpoint directory $save. Choose a new EXP_NAME or resume." >&2
@@ -161,19 +168,20 @@ fi
 source "$RELAX/scripts/entrypoint/runtime-env-npu.sh"
 nic=$(jq -r '.env_vars.GLOO_SOCKET_IFNAME // env.GLOO_SOCKET_IFNAME' <<< "$RUNTIME_ENV_JSON")
 RUNTIME_ENV_JSON=$(
-    # Each worker gets FSDPTurbo and CANN from its image. Ray expands PYTHONPATH on the worker.
-    export -n PATH PYTHONPATH LD_LIBRARY_PATH MEGATRON MEGATRON_BRIDGE_SRC MINDSPEED \
-        TOOLCHAIN_HOME CMAKE_PREFIX_PATH ASCEND_TOOLKIT_HOME ASCEND_TOOLKIT_LATEST_HOME \
-        ASCEND_AICPU_PATH ASCEND_CUSTOM_OPP_PATH ASCEND_HOME_PATH ASCEND_OPP_PATH ATB_HOME_PATH \
-        QWEN38_FUSED_TRAIN_OPP_PATH SGLANG_ADMIN_API_KEY
+    # Keep the image's toolchain. Only inherit communication and training settings from the submit host.
+    export -n "${_RELAX_910C_COMMON_ENV[@]}" SGLANG_ADMIN_API_KEY
+    export RELAX MASTER_ADDR_IP GLOO_SOCKET_IFNAME HCCL_CONNECT_TIMEOUT HCCL_HOST_SOCKET_PORT_RANGE \
+        HCCL_NPU_SOCKET_PORT_RANGE RAY_DEDUP_LOGS RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES \
+        RAY_OVERRIDE_JOB_RUNTIME_ENV PYTORCH_NPU_ALLOC_CONF PYTHONUNBUFFERED HF_HUB_OFFLINE TRANSFORMERS_OFFLINE
     export HCCL_SOCKET_IFNAME="${HCCL_SOCKET_IFNAME:-$nic}" TP_SOCKET_IFNAME="${TP_SOCKET_IFNAME:-$nic}"
     merge_910c_recipe_runtime_env 0 \
-        PYTHONPATH="$RELAX:\${PYTHONPATH}" \
+        PYTHONPATH='${PYTHONPATH}' \
         OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 \
         PYTORCH_NPU_ALLOC_CONF=expandable_segments:True SGL_KERNEL_NPU_SKIP_STANDARD_OPP=1 \
         HCCL_NPU_SOCKET_PORT_RANGE=auto HCCL_CONNECT_TIMEOUT=900 HCCL_EXEC_TIMEOUT=900 \
         ${HCCL_BUFFSIZE:+HCCL_BUFFSIZE="$HCCL_BUFFSIZE"} \
-        RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1 RAY_OVERRIDE_JOB_RUNTIME_ENV=1
+        RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1 RAY_OVERRIDE_JOB_RUNTIME_ENV=1 |
+        jq -c --arg root "$RELAX" '.env_vars.PYTHONPATH |= ([$root] + ((. // "") | split(":") - [$root, ""]) | join(":"))'
 )
 mkdir -p "$SCRIPT_DIR/log"
 ray job submit ${RAY_NO_WAIT:+--no-wait} \

@@ -29,7 +29,15 @@ class Checkpoint(ExitStack):
             self.shards[filename] = self.enter_context(safe_open(self.root / filename, framework="pt", device="cpu"))
         return self.shards[filename].get_slice(name)
 
-    def copy_rows(self, name: str, dest: torch.Tensor, rows: int, start: int = 0) -> None:
+    def copy_rows(
+        self,
+        name: str,
+        dest: torch.Tensor,
+        rows: int,
+        start: int = 0,
+        *,
+        engram_digests: dict[tuple[str, int], bytes] | None = None,
+    ) -> None:
         """Decode complete scale blocks even if FSDP splits a block across
         ranks."""
         weight = self.tensor(name)
@@ -53,20 +61,29 @@ class Checkpoint(ExitStack):
         if shape != [rows, *dest.shape[1:]] or start + len(dest) > rows:
             raise ValueError(f"Incompatible {name} shape {shape} for {tuple(dest.shape)} at row {start}")
 
-        # The full Engram table alone is larger than device memory.
+        def copy_block(begin: int, values: torch.Tensor, factors: torch.Tensor | None) -> None:
+            if factors is not None:
+                if values.dtype == torch.uint8:
+                    values = values.view(torch.int8 if packed_fp4 else torch.float8_e4m3fn)
+                values = decoder._dequantize_one(values, factors, output_dtype=torch.bfloat16)
+            lo, hi = max(begin, start), min(begin + len(values), start + len(dest))
+            dest[lo - start : hi - start].copy_(values[lo - begin : hi - begin])
+
+        if engram_digests is not None:
+            from relax.models.deepseekv41.assets import engram_blocks
+
+            for begin, values, factors, digest in engram_blocks(weight, scale, start, start + len(dest)):
+                engram_digests[name, begin] = digest
+                copy_block(begin, values, factors)
+            return
+
         step = max(1, 4194304 // math.prod(shape[1:]))
         for i in range(0, len(dest), step):
             j = min(i + step, len(dest))
             begin = (start + i) // block * block
             end = math.ceil((start + j) / block) * block
-            values = weight[begin:end]
-            if scale is not None:
-                if values.dtype == torch.uint8:
-                    values = values.view(torch.int8 if packed_fp4 else torch.float8_e4m3fn)
-                values = decoder._dequantize_one(
-                    values, scale[begin // block : end // block], output_dtype=torch.bfloat16
-                )
-            dest[i:j].copy_(values[start + i - begin : start + j - begin])
+            factors = scale[begin // block : end // block] if scale is not None else None
+            copy_block(begin, weight[begin:end], factors)
 
     def copy_parameter(self, name: str, param: torch.Tensor) -> None:
         from torch.distributed.tensor import DTensor
@@ -103,7 +120,13 @@ class Checkpoint(ExitStack):
 
 
 @torch.no_grad()
-def load_weights(model: torch.nn.Module, checkpoint: str, *, cpu_offload: bool = False) -> None:
+def load_weights(
+    model: torch.nn.Module,
+    checkpoint: str,
+    *,
+    cpu_offload: bool = False,
+    engram_digests: dict[tuple[str, int], bytes] | None = None,
+) -> None:
     from fsdp_turbo.models.deepseek.deepseek_v41 import initialize_deepseek_v41_model
     from fsdp_turbo.models.deepseek.deepseek_v41.engram.host_offload_engram import host_engram_tables
 
@@ -119,8 +142,15 @@ def load_weights(model: torch.nn.Module, checkpoint: str, *, cpu_offload: bool =
             if table is None:
                 reader.copy_parameter(name, param)
             else:
-                rows = min(table.local_rows, table.logical_num_embeddings - table.row_start)
-                reader.copy_rows(name, param[:rows], table.logical_num_embeddings, table.row_start)
+                rows = max(0, min(table.local_rows, table.logical_num_embeddings - table.row_start))
+                if rows:
+                    reader.copy_rows(
+                        name,
+                        param[:rows],
+                        table.logical_num_embeddings,
+                        table.row_start,
+                        engram_digests=engram_digests,
+                    )
                 param[rows:].zero_()
         for key, buffer in model.named_buffers():
             if key.endswith("e_score_correction_bias"):
