@@ -2,6 +2,7 @@
 
 import json
 import os
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -147,6 +148,80 @@ def test_deepseek_v41_dcp_keeps_hf_engram_shards_and_restores_adamw(
     args.no_load_optim = True
     with pytest.raises(ValueError, match="Missing training base identity"):
         checkpoint.load_checkpoint(args, model, new, None, None)
+
+
+def _resume_cached_engram(rank: int, root: Path) -> None:
+    from transformers import PretrainedConfig
+
+    from relax.utils.distributed_utils import init_gloo_group
+    from relax.utils.model_source import ModelSource
+
+    dist.init_process_group(
+        "gloo", init_method=(root / "store").as_uri(), rank=rank, world_size=2, timeout=timedelta(seconds=45)
+    )
+    try:
+        init_gloo_group()
+        base = root / f"cache-{rank}"
+        save = str(root / "steps")
+        args = SimpleNamespace(
+            train_backend="fsdp_turbo",
+            resource={"actor": [1, 2]},
+            debug_rollout_only=False,
+            save=save,
+            save_interval=1,
+            load=None,
+            hf_checkpoint=str(base),
+            model_source=ModelSource(uri="s3://bucket/model"),
+            no_save_optim=True,
+            no_load_optim=True,
+            rotate_ckpt=False,
+            max_actor_ckpt_to_keep=None,
+        )
+        model = torch.nn.Linear(2, 1, bias=False)
+        torch.nn.init.constant_(model.weight, 0.5)
+        model.tables = torch.nn.ModuleList([torch.nn.Embedding.from_pretrained(torch.ones(2, 2))])
+        model.tables[0].weight._engram_host_offload = True
+        _write_engram_base(base, model.tables, offset=0)
+        checkpoint.validate_engram_checkpoint(args, model)
+        shard = base / "tables.safetensors"
+        payload = shard.read_bytes()
+        shard.unlink()
+        expected = model.weight.detach().clone()
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(checkpoint_publication, "_validate_storage_mount", lambda fd, root: None)
+            args._turbo_checkpoint_generation = checkpoint_publication.checkpoint_generation(save)
+            checkpoint.save_checkpoint(args, 4, model, None, PretrainedConfig(), None)
+
+        # The same objects have different mtimes after independent downloads.
+        shard.write_bytes(payload)
+        os.utime(shard, (200, 200 + rank))
+        args.load = save
+        model.weight.detach().zero_()
+        checkpoint.validate_engram_checkpoint(args, model)
+        assert checkpoint.load_checkpoint(args, model, None, None, None) == 5
+        torch.testing.assert_close(model.weight, expected)
+
+        # Only rank 1 sees different bytes. All ranks must fail before DCP can restore the projection.
+        if rank:
+            _write_engram_base(base, model.tables, offset=1)
+            os.utime(shard, (200, 200 + rank))
+        model.weight.detach().zero_()
+        with pytest.raises(ValueError, match="base differs"):
+            checkpoint.validate_engram_checkpoint(args, model)
+            checkpoint.load_checkpoint(args, model, None, None, None)
+        assert not model.weight.count_nonzero()
+
+        # A local read error must reach peers waiting for their collective.
+        if rank:
+            shard.unlink()
+        with pytest.raises(ValueError, match="rank 1.*FileNotFoundError"):
+            checkpoint.validate_engram_checkpoint(args, model)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_deepseek_v41_dcp_validates_every_engram_cache_before_cleanup(tmp_path: Path) -> None:
+    torch.multiprocessing.spawn(_resume_cached_engram, args=(tmp_path,), nprocs=2)
 
 
 @pytest.mark.parametrize("load", [None, "step"])
