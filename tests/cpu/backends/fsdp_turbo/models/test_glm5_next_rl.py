@@ -345,6 +345,8 @@ def test_glm5_tp_only_dense_only_plan_rejects_pre_write_and_closes_session(monke
             direct_writes.append("refresh")
             return {}
 
+    bind_calls = [0]
+
     class _FakeDriver:
         poisoned = False
         pool = None
@@ -358,6 +360,7 @@ def test_glm5_tp_only_dense_only_plan_rejects_pre_write_and_closes_session(monke
             return self.schedule is not None
 
         def plan_and_bind(self, **_k):
+            bind_calls[0] += 1
             self.schedule = object()
             return self.schedule
 
@@ -378,19 +381,124 @@ def test_glm5_tp_only_dense_only_plan_rejects_pre_write_and_closes_session(monke
         "end_weight_update",
         "continue_generation",
     ]
-    assert engine_calls == expected_session
+    assert engine_calls == expected_session and bind_calls == [1]
     assert direct_writes == [] and native_writes == [] and updater.weight_version == 0
+    assert "rollout" not in updater.param_filter.completed
     assert updater._shard_p2p_unified_driver.schedule is None
 
-    # 2) Reused pre-bound dense-only plan also rejects pre-write and closes the session cleanly.
+    # 2) Explicitly pre-bound dense-only plan reuses existing binding (no re-bind) and rejects pre-write.
     engine_calls.clear()
+    updater._shard_p2p_unified_source = _FakeSource()
     updater._shard_p2p_unified_driver.schedule = object()
     updater._shard_p2p_unified_has_fallback_experts = False
     with pytest.raises(RuntimeError, match="every fused routed expert"):
         updater.update_weights()
-    assert engine_calls == expected_session
+    assert engine_calls == expected_session and bind_calls == [1]
     assert direct_writes == [] and native_writes == [] and updater.weight_version == 0
+    assert "rollout" not in updater.param_filter.completed
     assert updater._shard_p2p_unified_driver.schedule is None
+
+
+def test_dense_replicated_prepare_and_submit_failure_releases_shm_segments(monkeypatch) -> None:
+    """Unsent same-node dense replicated packets unlink their /dev/shm segments on submit/prepare
+    failure without consuming already-submitted packets owned by the receiver."""
+    import base64
+    import gc
+    import io
+    from multiprocessing.reduction import ForkingPickler
+
+    wu = _load_weight_update_module()
+    deserialized: list[str] = []
+
+    class _ShmSerializer:
+        @staticmethod
+        def serialize(obj, output_str: bool = False):
+            buf = io.BytesIO()
+            ForkingPickler(buf).dump(obj)
+            raw = buf.getvalue()
+            return base64.b64encode(raw).decode("ascii") if output_str else raw
+
+        @staticmethod
+        def deserialize(data):
+            obj = ForkingPickler.loads(base64.b64decode(data) if isinstance(data, str) else data)
+            deserialized.append(data)
+            return obj
+
+    monkeypatch.setattr(wu, "MultiprocessingSerializer", _ShmSerializer)
+
+    # 1) Submit failure after packet 0 releases unsent packets 1..2 while packet 0 remains readable.
+    src_tensors = [torch.full((4,), float(i)) for i in range(3)]
+    packets = [[wu._serialize_payload({"flattened_tensor": t, "metadata": []}) for _ in range(2)] for t in src_tensors]
+    assert all(t.is_shared() for t in src_tensors)
+    waited_refs, submitted = [], []
+
+    class _FailingEngine:
+        class _Remote:
+            @staticmethod
+            def remote(*, serialized_named_tensors, load_format):
+                if len(submitted) == 1:
+                    raise RuntimeError("local Ray submit failed")
+                submitted.append(serialized_named_tensors)
+                return f"ref-{len(submitted) - 1}"
+
+        update_weights_from_tensor = _Remote()
+
+    upd = wu.FSDPTurboUpdateWeight.__new__(wu.FSDPTurboUpdateWeight)
+    upd._ipc_engine = _FailingEngine()
+    upd._wait_chunk_refs = lambda refs: waited_refs.extend(refs) or None
+    with pytest.raises(RuntimeError, match="local Ray submit failed"):
+        upd._submit_chunk_to_engine(packets)
+    del src_tensors
+    gc.collect()
+    assert waited_refs == ["ref-0"] and deserialized == [*packets[1], *packets[2]]
+    for unsent in packets[1:]:
+        with pytest.raises(RuntimeError, match="unable to open shared memory|No such file"):
+            ForkingPickler.loads(base64.b64decode(unsent[0]))
+    received = [ForkingPickler.loads(base64.b64decode(slot)) for slot in submitted[0]]
+    for slot_data in received:
+        torch.testing.assert_close(slot_data["flattened_tensor"], torch.zeros(4))
+    del received, slot_data
+    gc.collect()
+    with pytest.raises(RuntimeError, match="unable to open shared memory|No such file"):
+        ForkingPickler.loads(base64.b64decode(submitted[0][0]))
+
+    # 2) Mid-prepare failure (ENOSPC on slot 3 of 4) on dense gather source releases slots 1..2.
+    deserialized.clear()
+    ser_calls, orig_ser = [0], _ShmSerializer.serialize
+
+    def _flaky_ser(obj, output_str: bool = False):
+        ser_calls[0] += 1
+        if ser_calls[0] == 3:
+            raise OSError("No space left on device")
+        return orig_ser(obj, output_str=output_str)
+
+    monkeypatch.setattr(wu.MultiprocessingSerializer, "serialize", staticmethod(_flaky_ser))
+    monkeypatch.setattr(
+        wu,
+        "FlattenedTensorBucket",
+        lambda named_tensors: SimpleNamespace(
+            get_flattened_tensor=lambda: named_tensors[0][1], get_metadata=lambda: []
+        ),
+    )
+    monkeypatch.setattr(wu.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(wu.dist, "get_world_size", lambda group=None: 4)
+    monkeypatch.setattr(
+        wu,
+        "raise_if_any_rank_failed",
+        lambda err, _g, msg: (_ for _ in ()).throw(RuntimeError(f"{msg}: {err}")) if err else None,
+    )
+    upd._ipc_gather_group, upd._ipc_gather_src = object(), 0
+    prep_tensor = torch.ones(4)
+    with pytest.raises(RuntimeError, match="No space left on device"):
+        upd._prepare_chunk_for_engine(
+            [("layers.0.self_attn.q_conv1d.weight", prep_tensor)], torch.device("cpu"), replicated=True
+        )
+    assert prep_tensor.is_shared() and len(deserialized) == 2
+    probe = deserialized[0]
+    del prep_tensor
+    gc.collect()
+    with pytest.raises(RuntimeError, match="unable to open shared memory|No such file"):
+        ForkingPickler.loads(base64.b64decode(probe))
 
 
 def test_glm5_next_multimodal_grpo_log_probs_loss_parity_and_visual_eval() -> None:
