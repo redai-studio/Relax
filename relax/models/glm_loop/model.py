@@ -2,6 +2,7 @@
 
 """GLM-5.4 BF16 on Megatron's split DSA/FFN stack, PP=CP=1."""
 
+from contextlib import nullcontext
 from copy import copy
 from typing import Any
 
@@ -15,6 +16,8 @@ from megatron.core.transformer.experimental_attention_variant.ops.tilelang_dsa i
 )
 from megatron.core.utils import WrappedTensor
 from torch import Tensor, nn
+
+from relax.utils.env import Envs
 
 from .loop import mrope_axes, packed_positions, run_loop, two_bank_indices
 
@@ -53,6 +56,7 @@ class LoopAttention(DSAttention):
 class LoopStack(GLMHybridStack):
     def __init__(self, config: Any, *args: Any, **kwargs: Any) -> None:
         super().__init__(config, *args, **kwargs)
+        self.offload_inputs = Envs.RELAX_GLM54_CHECKPOINT_CPU_OFFLOAD
         self.loop_gates = nn.ModuleList(nn.Linear(config.hidden_size, 1, dtype=config.params_dtype) for _ in range(2))
         for parameter in self.loop_gates.parameters():
             parameter.sequence_parallel = config.sequence_parallel
@@ -95,7 +99,10 @@ class LoopStack(GLMHybridStack):
                 return x
 
             if self.config.recompute_granularity == "full" and self.training:
-                return tensor_parallel.checkpoint(forward_block, False, hidden, prefix)
+                # Only checkpoint inputs (hidden and first-pass KV) survive until replay.
+                context = torch.autograd.graph.save_on_cpu(pin_memory=True) if self.offload_inputs else nullcontext()
+                with context:
+                    return tensor_parallel.checkpoint(forward_block, False, hidden, prefix)
             return forward_block(hidden, prefix)
 
         for index in range(start):
