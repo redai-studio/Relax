@@ -34,14 +34,75 @@ def _as_reward_tensor(rewards: Any, kl: list[torch.Tensor]) -> torch.Tensor:
     return torch.tensor(rewards, dtype=torch.float32, device=kl[0].device)
 
 
-def advantage_grpo_broadcast(args: Any, *, rewards, kl, **_unused):
-    """Broadcast scalar rewards or pass through token-aligned rewards."""
+ADVANTAGE_NORMALIZATION_MODES = ("none", "token", "sequence")
+
+
+def apply_advantage_normalization(
+    advantages: list[torch.Tensor],
+    mode: str,
+    loss_masks: list[torch.Tensor] | None = None,
+    response_lengths: list[int] | None = None,
+) -> list[torch.Tensor]:
+    """Rescale broadcast advantages at a configurable granularity.
+
+    ``"none"`` returns the inputs untouched, preserving the historical GRPO
+    behaviour.  ``"token"`` divides each sample's advantage by that sample's
+    masked response-token count (``loss_masks[i].sum()``, falling back to
+    ``response_lengths[i]`` when loss masks are absent), removing the
+    length-dependent gradient weighting of raw GRPO (the Dr. GRPO / DAPO
+    observation).  ``"sequence"`` divides every advantage by the number of
+    responses in the batch, keeping the update magnitude invariant to
+    ``n_samples_per_prompt``.  Samples with a zero masked token count (fully
+    padded or empty responses) are left unscaled rather than divided by zero.
+    """
+    if mode == "none":
+        return advantages
+    if mode not in ADVANTAGE_NORMALIZATION_MODES:
+        raise ValueError(f"advantage_normalization must be one of {ADVANTAGE_NORMALIZATION_MODES}; got {mode!r}.")
+    if loss_masks is None and response_lengths is None:
+        raise ValueError(
+            f"advantage_normalization={mode!r} requires loss_masks or response_lengths, but both are None."
+        )
+    if mode == "sequence":
+        count = float(len(advantages))
+        return [advantage / count for advantage in advantages]
+    normalized = []
+    for i, advantage in enumerate(advantages):
+        tokens = float(loss_masks[i].sum()) if loss_masks is not None else float(response_lengths[i])
+        normalized.append(advantage / tokens if tokens > 0 else advantage)
+    return normalized
+
+
+def advantage_grpo_broadcast(
+    args: Any,
+    *,
+    rewards,
+    kl,
+    loss_masks: list[torch.Tensor] | None = None,
+    response_lengths: list[int] | None = None,
+    **_unused,
+):
+    """Broadcast scalar rewards or pass through token-aligned rewards.
+
+    ``args.advantage_normalization`` (optional, default ``"none"``) rescales
+    the broadcast advantages via :func:`apply_advantage_normalization`;
+    returns are never rescaled.  The dispatcher already forwards
+    ``loss_masks`` and ``response_lengths`` to every estimator, so both the
+    Megatron worker and the ``Advantages`` deployment get the knob without
+    further changes.
+    """
     if isinstance(rewards, list) and rewards and isinstance(rewards[0], torch.Tensor):
         reward_values = [reward.detach().to(dtype=torch.float32, device=kl[0].device, copy=True) for reward in rewards]
     else:
         reward_values = _as_reward_tensor(rewards, kl)
     returns = get_grpo_returns(reward_values, kl)
     advantages = list(returns)  # separate list so rebinding one does not move the other
+    advantages = apply_advantage_normalization(
+        advantages,
+        getattr(args, "advantage_normalization", "none"),
+        loss_masks=loss_masks,
+        response_lengths=response_lengths,
+    )
     return advantages, returns
 
 
