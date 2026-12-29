@@ -5108,7 +5108,7 @@ index 38531a0..66dee14 100644
              cu_seqlens_q = None
 
 diff --git a/megatron/core/ssm/gated_delta_net/gdn.py b/megatron/core/ssm/gated_delta_net/gdn.py
-index 6c66153..2a0127b 100644
+index 6c66153..f3d1b64 100644
 --- a/megatron/core/ssm/gated_delta_net/gdn.py
 +++ b/megatron/core/ssm/gated_delta_net/gdn.py
 @@ -32,6 +32,7 @@ from megatron.core.ssm.gated_delta_net.common import (
@@ -5354,6 +5354,16 @@ index 6c66153..2a0127b 100644
          gate = gate.reshape(batch, seq_len, -1, self.value_head_dim)
  
          nvtx_range_push(suffix="conv1d")
+@@ -975,7 +1061,8 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+             assert self.activation in ["silu", "swish"]
+             orig_seq = qkv.shape[1]
+             pad_n = 0
+-            conv_input = qkv.contiguous()
++            # FLA's CP convolution reads the packed projection with its native time stride.
++            conv_input = qkv if getattr(chunkwise_cp_context, "is_zigzag", False) else qkv.contiguous()
+             conv_cu_seqlens = cu_seqlens_q
+             conv_cp_context = chunkwise_cp_context
+             if self.config.gdn_conv_pad_alignment is not None:
 diff --git a/megatron/core/ssm/mamba_context_parallel.py b/megatron/core/ssm/mamba_context_parallel.py
 index 3e97263..ff7f398 100644
 --- a/megatron/core/ssm/mamba_context_parallel.py
