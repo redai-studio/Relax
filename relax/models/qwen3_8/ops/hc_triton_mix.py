@@ -10,6 +10,8 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from relax.utils.env import Envs
+
 
 @triton.jit
 def _grouped_rms_norm_fwd(
@@ -299,6 +301,31 @@ def hc_mix_and_reduce(up_out: torch.Tensor, normed: torch.Tensor, hc_count: int)
     return _HCMixAndReduce.apply(up_out, normed, hc_count)
 
 
+class _ReplayProjection(torch.autograd.Function):
+    """Reuse a narrow HC projection while differentiating the replayed inputs."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, role: str) -> torch.Tensor:
+        from relax.models.qwen3_8.qsa_cp import _cached
+
+        ctx.save_for_backward(x, weight)
+        # Weight views are republished on replay. The tape records projections in call order.
+        return _cached(role, _ReplayProjection, lambda: F.linear(x, weight)).detach()
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, None]:
+        x, weight = ctx.saved_tensors
+        dy = grad.reshape(-1, weight.shape[0])
+        return (dy @ weight).view_as(x), dy.t() @ x.reshape(-1, weight.shape[1]), None
+
+
+def _project(x: torch.Tensor, weight: torch.Tensor, role: str) -> torch.Tensor:
+    if Envs.RELAX_QWEN38_HC_PROJECTION_REPLAY and Envs.RELAX_QWEN38_QSA_RECOMPUTE_REPLAY:
+        return _ReplayProjection.apply(x, weight, role)
+    return F.linear(x, weight)
+
+
 def triton_mix(
     x: torch.Tensor,
     norm_weight: torch.Tensor,
@@ -309,8 +336,12 @@ def triton_mix(
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     normed = grouped_rms_norm(x, norm_weight, x.shape[-1] // n, eps)
-    down = hc_scale_silu(F.linear(normed, down_weight), 1.0 / n)
+    down = hc_scale_silu(_project(normed, down_weight, "hc_down"), 1.0 / n)
     block_input = hc_mix_and_reduce(F.linear(down, up_weight), normed, n)
     # The write gate is consumed in FP32 by Relax's residual combine.
-    inject = None if inject_weight is None else 2.0 * torch.sigmoid(F.linear(normed, inject_weight).float() / n)
+    inject = (
+        None
+        if inject_weight is None
+        else 2.0 * torch.sigmoid(_project(normed, inject_weight, "hc_inject").float() / n)
+    )
     return block_input, inject
