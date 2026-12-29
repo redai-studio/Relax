@@ -206,7 +206,6 @@ def install(
     targets: dict[str, torch.nn.Module],
     *,
     layout: ProjectionLayout,
-    allow_layer_norm_linear: bool = False,
 ) -> None:
     """Pair the layout producer and consumer only after checking all
     projections."""
@@ -222,7 +221,7 @@ def install(
     splits = []
     reuse = []
     for name, layer in targets.items():
-        if not allow_layer_norm_linear and not isinstance(layer, te.Linear):
+        if not isinstance(layer, te.Linear):
             raise TypeError("Packed FP8 projections require TE Linear")
         parent, key = name.rsplit(".", 1)
         if key in ("in_proj", "linear_qkv"):

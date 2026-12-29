@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Numerical contracts for the FP8 MoK kernels on a single Blackwell GPU."""
+"""Numerical contracts for the FP8 MoK kernels on a single CUDA GPU."""
 
 import pytest
 import torch
@@ -56,8 +56,8 @@ def test_mok_hybrid_grouped_forward_and_gradients_with_empty_expert() -> None:
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="Requires one SM100 or SM103 GPU for E5M2 SwiGLU gradient packing",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 0),
+    reason="Requires one SM80 or newer GPU for BF16 SwiGLU gradients and E5M2 packing",
 )
 def test_mok_dglu_uses_joint_scales_for_each_active_expert() -> None:
     from relax.backends.megatron.fp8 import mok_cast
@@ -141,8 +141,8 @@ def test_mok_packed_routes_preserve_unweighted_output_for_router_gradients(
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="Requires one SM100 or SM103 GPU for direct FP8 MoK dispatch",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),
+    reason="Requires one SM89 or newer GPU for Triton E4M3 conversion during dispatch",
 )
 @pytest.mark.parametrize("ep,hidden,backward", [(2, 512, True), (8, 2048, False), (8, 2048, True)])
 def test_mok_direct_dispatch_scales_each_active_expert(ep: int, hidden: int, backward: bool) -> None:

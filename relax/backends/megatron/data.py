@@ -28,6 +28,7 @@ from relax.utils import tracking_utils
 from relax.utils.data import zigzag
 from relax.utils.data.data import get_minimum_num_micro_batch_size
 from relax.utils.data.packing import (
+    fp8_cp_document_rows,
     get_binpack_partitions,
     padded_document_length,
     padded_token_budget,
@@ -797,7 +798,7 @@ def get_batch(
                 cu_seqlens_q_padded=cu_seqlens_padded,
                 cu_seqlens_kv_padded=cu_seqlens_padded,
             )
-            if args.qwen38_sft_mok_packing:
+            if fp8_cp_document_rows(args, cp_size) is not None:
                 vlm_packed_seq_params.qwen38_sft_document_alignment = align_size
             # Preserve producer-owned physical boundaries for QSA without device synchronization.
             select_offsets = [0]

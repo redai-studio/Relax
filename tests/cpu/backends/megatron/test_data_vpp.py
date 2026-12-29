@@ -572,14 +572,23 @@ def test_bshd_allgather_ingestion_and_batch_share_physical_cp_length(monkeypatch
     assert [values.tolist() for values in result["rollout_log_probs"]] == [[], [-3, -4, -5]]
 
 
-@pytest.mark.parametrize("enabled,expected_lengths", [(False, [40, 88]), (True, [128, 128])])
-def test_vl_cp_mxfp8_padding_preserves_supervised_tokens(monkeypatch, enabled, expected_lengths):
+@pytest.mark.parametrize(
+    "enabled,targets,alignment,expected_lengths",
+    [
+        (False, None, None, [40, 88]),
+        (True, None, 128, [128, 128]),
+        (False, ["routed-experts"], None, [40, 88]),
+        (False, ["attention", "routed-experts"], 32, [64, 96]),
+    ],
+)
+def test_vl_cp_fp8_padding_preserves_supervised_tokens(monkeypatch, enabled, targets, alignment, expected_lengths):
     data_module = _load_data_module(monkeypatch)
     args = Namespace(
         qwen38_sft_mok_packing=enabled,
         moe_megakernel_backend="mok",
-        fp8="e4m3",
-        fp8_recipe="mxfp8",
+        fp8=None if targets else "e4m3",
+        fp8_target_modules=targets,
+        fp8_recipe="tensorwise" if targets else "mxfp8",
         enable_mtp_training=True,
         loss_type="sft",
     )
@@ -605,7 +614,7 @@ def test_vl_cp_mxfp8_padding_preserves_supervised_tokens(monkeypatch, enabled, e
         assert batch["unsplit_attention_mask"].sum(dim=1).tolist() == lengths
         assert batch["vlm_packed_seq_params"].qsa_select_offsets_cpu == (0, expected_lengths[0], sum(expected_lengths))
         params = batch["vlm_packed_seq_params"]
-        assert getattr(params, "qwen38_sft_document_alignment", None) == (128 if enabled else None)
+        assert getattr(params, "qwen38_sft_document_alignment", None) == alignment
         labels = batch["unsplit_mtp_labels"]
         mask = batch["unsplit_mtp_loss_mask"].bool()
         assert labels.shape == mask.shape == (1, sum(expected_lengths) // 4)

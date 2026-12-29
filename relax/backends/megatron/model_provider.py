@@ -30,6 +30,7 @@ from megatron.training.global_vars import set_args
 from transformers import PretrainedConfig
 
 from relax.models.common.lora import resolve_lora_targets
+from relax.utils.data.packing import fp8_cp_document_rows
 from relax.utils.device import is_npu_available, make_current_torch_device
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
@@ -565,7 +566,7 @@ def _configure_bridge_model(
 
         install_packing = None
         if qwen4_precision.is_qwen4_moe(model):
-            if not args.use_megatron_fsdp:
+            if not args.use_megatron_fsdp and args.context_parallel_size == 1:
                 install_packing = qwen4_precision.install_fp8_packing
         elif qwen38:
             from relax.models.qwen3_8.precision import install_fp8_packing as install_packing
@@ -696,10 +697,10 @@ def _maybe_mark_unsplit_forward(args: argparse.Namespace, model: torch.nn.Module
     to route those through the forward.
     """
     chunks = model if isinstance(model, (list, tuple)) else [model]
-    if args.qwen38_sft_mok_packing and not all(
+    if fp8_cp_document_rows(args, getattr(args, "context_parallel_size", 1)) is not None and not all(
         getattr(chunk, "supports_qwen38_sft_mok_packing", False) for chunk in chunks
     ):
-        raise ValueError("--qwen38-sft-mok-packing needs a Bridge model that consumes qwen38_sft_document_alignment")
+        raise ValueError("FP8 document packing needs a Bridge model that consumes qwen38_sft_document_alignment")
     unsplit_chunks = [chunk for chunk in chunks if getattr(chunk, "uses_unsplit_forward", False)]
     if unsplit_chunks:
         alignments = [getattr(chunk, "unsplit_token_alignment", 1) for chunk in unsplit_chunks]
