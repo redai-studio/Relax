@@ -392,7 +392,9 @@ class ColocateScaleOut:
                             timeout=5,
                         )
                         with self.lock:
-                            eligible = candidate.eligible() and not self.disposing and not any(evictions)
+                            if any(evictions) and candidate.failure is None:
+                                self.reject_evicted_candidate(group)
+                            eligible = candidate.eligible() and not self.disposing
                 if eligible:
                     category = ScaleOutFailureCategory.ROUTER_REGISTRATION_FAILED
                     attempted_registration = True
@@ -413,7 +415,9 @@ class ColocateScaleOut:
                         )
                         category = ScaleOutFailureCategory.ROUTER_REGISTRATION_FAILED
                     with self.lock:
-                        if candidate.eligible() and not self.disposing and not any(evictions):
+                        if any(evictions) and candidate.failure is None:
+                            self.reject_evicted_candidate(group)
+                        if candidate.eligible() and not self.disposing:
                             srv = get_server(candidate.request.model_name)
                             srv.engine_groups.append(group)
                             group.num_new_engines = 0

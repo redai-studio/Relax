@@ -265,19 +265,23 @@ async def test_claimed_candidate_cannot_rollback_before_old_group_is_removed(poo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("registered", [False, True])
-async def test_colocate_eviction_probe_timeout_reports_health_failure(pool, registered):
+@pytest.mark.parametrize(
+    "probe, category", [(TimeoutError(), "HEALTH_CHECK_FAILED"), (AwaitableValue(True), "ENGINE_INIT_FAILED")]
+)
+async def test_colocate_eviction_probe_failure(pool, registered, probe, category):
     manager, server, _ = pool
     request = ScaleOutRequest("scale", ScaleOutStatus.CREATING, num_replicas=1)
     _, engine, waiting = await start_candidate(manager, request)
     manager.acquire_colocate_full(object())
-    engine.is_evicted.remote.side_effect = [AwaitableValue(False), TimeoutError()] if registered else [TimeoutError()]
+    engine.is_evicted.remote.side_effect = [AwaitableValue(False), probe] if registered else [probe]
 
     name = await manager.publish_colocate_full(4, ["candidate-4"])
     manager.acknowledge_colocate_group_removed(name)
     manager.release_colocate_full()
     result = await waiting
     manager._update_scale_out_final_status(request, server, [], ["replica_4"], [result.reason])
-    assert request.failure_categories == ["HEALTH_CHECK_FAILED"]
+    assert request.failure_categories == [category]
+    assert engine.register_to_router.remote.call_count == int(registered)
     assert engine.unregister_from_router.remote.call_count == int(registered)
 
 

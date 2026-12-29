@@ -1526,7 +1526,7 @@ class RolloutManager(ReloadableMixin):
                 ray.get(host.close.remote())
                 ray.kill(host)
                 self._lora_runtime = None
-            if is_sync_colocate(getattr(self, "args", None)):
+            if is_sync_colocate(getattr(self, "args", None)) and getattr(self, "rollout_updates", None) is None:
                 self._colocate.dispose(dispose_deadline, self.servers, self._shutdown_all_engines)
             else:
                 self._shutdown_all_engines()
