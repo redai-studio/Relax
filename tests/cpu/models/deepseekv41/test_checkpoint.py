@@ -127,21 +127,30 @@ def test_turbo_policy_checks_frozen_base_after_model_path_override(tmp_path: Pat
     from relax.backends.sglang.deepseekv41.launch import configure_policy
 
     actor = _checkpoint(tmp_path / "actor", vision=True)
-    replica = shutil.copytree(actor, tmp_path / "replica")
+    alias = tmp_path / "policy"
+    alias.symlink_to(actor, target_is_directory=True)
     args = SimpleNamespace(hf_checkpoint=str(actor), train_backend="fsdp_turbo", debug_rollout_only=False)
-    configure_policy(args, {"model_path": str(replica)})
+    configure_policy(args, {"model_path": str(alias)})
 
-    # Both checkpoints pass BF16 validation, but the frozen patch projection is never synchronized.
+    # A separate copy can change after launch even when its contents initially match.
     other = shutil.copytree(actor, tmp_path / "other")
+    with pytest.raises(ValueError, match="frozen base"):
+        configure_policy(args, {"model_path": str(other)})
+
+    # Changing a frozen weight can leave the file size and modification time unchanged.
     shard = other / "model.safetensors"
+    original = shard.stat()
     header, offset = read_safetensors_header(shard)
     with shard.open("r+b") as stream:
         stream.seek(offset + header["vision.patch_embed.proj.weight"]["data_offsets"][0])
         stream.write(struct.pack("<H", 0x3F80))
-    os.utime(shard, (1, 1))
+    os.utime(shard, ns=(original.st_atime_ns, original.st_mtime_ns))
     assert validate_bf16_checkpoint(str(other))
     with pytest.raises(ValueError, match="frozen base"):
         configure_policy(args, {"model_path": str(other)})
+
+    args.debug_rollout_only = True
+    configure_policy(args, {"model_path": str(other)})
 
 
 def test_cpu_engram_alone_cannot_preserve_offloaded_vision_policy(tmp_path: Path) -> None:

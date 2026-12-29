@@ -63,6 +63,8 @@ The actor recomputes each layer and keeps its inputs on the NPU with `memory.rec
 
 ### Check weight sync and training
 
+The actor and policy engines must load the same checkpoint directory. Symlinks to that directory work, but separate copies are rejected. FSDPTurbo skips frozen weights such as the vision tower and Engram tables even on the first sync.
+
 The recipe sets `SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1` on both sides so both sync paths use contiguous BF16 expert weights in ND format. Shard P2P requires HIXL and uses the native loader for parameters that need packing or conversion, including mHC, compressor and normalization weights. The consistency check clears only the parameters written by the native loader. Frozen weights stay at their original checkpoint values.
 
 The script sets `RELAX_SHARD_P2P_HIXL_MAX_ACTIVE_CHANNELS=1` only in rollout workers when Shard P2P is enabled. The engines receive remote writes and broadcast the shards across replicas. Limiting HIXL stream use on the receivers leaves room for decode graphs. Keep the actor setting unset. Each actor can write to multiple peers and needs a transfer slot per peer.
