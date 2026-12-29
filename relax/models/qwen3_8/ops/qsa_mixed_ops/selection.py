@@ -5,6 +5,7 @@ from dataclasses import dataclass, fields
 
 from megatron.core.transformer.experimental_attention_variant.qsa import QSASelection
 from torch import Tensor
+from torch.cuda import Event
 
 
 @dataclass
@@ -15,6 +16,7 @@ class MixedQSASelection(QSASelection):
     # These are invocation-owned and survive selective checkpoint's replace().
     _relax_qsa_query_positions: Tensor | None = None
     _relax_qsa_key_reorder: Tensor | None = None
+    _relax_qsa_ids_ready: Event | None = None
 
 
 def bind_document_bounds(selection: QSASelection, bounds: tuple[int, ...] | None) -> MixedQSASelection:
