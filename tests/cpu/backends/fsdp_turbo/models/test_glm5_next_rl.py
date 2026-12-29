@@ -500,6 +500,40 @@ def test_dense_replicated_prepare_and_submit_failure_releases_shm_segments(monke
     with pytest.raises(RuntimeError, match="unable to open shared memory|No such file"):
         ForkingPickler.loads(base64.b64decode(probe))
 
+    # 3) Dense double-window: chunk 0 ACK failure releases already-prepared chunk 1 packets.
+    deserialized.clear()
+    monkeypatch.setattr(wu.MultiprocessingSerializer, "serialize", staticmethod(orig_ser))
+    monkeypatch.setattr(wu, "get_gloo_group", lambda: None)
+    monkeypatch.setattr(wu, "make_current_torch_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(wu.dist, "barrier", lambda group=None: None)
+    monkeypatch.setattr(
+        wu, "_iter_weight_chunks", lambda *_a, **_k: iter([[("a", torch.zeros(4))], [("b", torch.ones(4))]])
+    )
+    m_dense = nn.Module()
+    m_dense.p = nn.Parameter(torch.ones(4))
+    d_args = SimpleNamespace(
+        train_backend="fsdp_turbo",
+        qwen_ple_skip_frozen_sync=False,
+        sglang_dtype="bfloat16",
+        offload_rollout=False,
+        update_weight_buffer_size=1 << 20,
+        use_shard_p2p_weight_sync=False,
+    )
+    d_upd = wu.FSDPTurboUpdateWeight(d_args, m_dense)
+    d_upd._ipc_engine = SimpleNamespace(update_weights_from_tensor=SimpleNamespace(remote=lambda **_k: "ref-0"))
+    d_upd._ipc_gather_group, d_upd._ipc_gather_src, d_upd._ipc_same_node = object(), 0, True
+    d_upd._call_engines = lambda *_a, **_k: None
+    d_upd._resolve_expert_sync_mode = lambda: False
+    d_upd._select_shard_p2p_mode = lambda: "native"
+    d_upd._finish_chunk = lambda _pending: "chunk 0 engine load failed"
+    d_upd._check_errors = lambda err: (_ for _ in ()).throw(RuntimeError(err)) if err else None
+    with pytest.raises(RuntimeError, match="chunk 0 engine load failed"):
+        d_upd.update_weights()
+    assert len(deserialized) == 4
+    gc.collect()
+    with pytest.raises(RuntimeError, match="unable to open shared memory|No such file"):
+        ForkingPickler.loads(base64.b64decode(deserialized[0]))
+
 
 def test_glm5_next_multimodal_grpo_log_probs_loss_parity_and_visual_eval() -> None:
     torch.manual_seed(123)

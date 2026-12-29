@@ -1415,10 +1415,14 @@ class FSDPTurboUpdateWeight:
                         packets, payloads = [], []
                         preparation_error = f"chunk {num_chunks}: {exc}; {getattr(exc, '__notes__', [])}"
                 if pending is not None:
-                    with _wsync_stage(timings, "ple_ack_s"):
-                        error = self._finish_chunk(pending)
-                    pending = None
-                    self._check_errors(pending_error or error)
+                    try:
+                        with _wsync_stage(timings, "ple_ack_s"):
+                            error = self._finish_chunk(pending)
+                        pending = None
+                        self._check_errors(pending_error or error)
+                    except Exception:
+                        _release_serialized_packets(packets)
+                        raise
                 pending_error = preparation_error
                 try:
                     pending = (self._submit_chunk_to_engine(packets), payloads)
@@ -1648,12 +1652,17 @@ class FSDPTurboUpdateWeight:
                             except Exception as exc:
                                 preparation_error = preparation_error or f"engine memory settle: {exc}"
                         if pending is not None:
-                            with _wsync_stage(timings, "dense_ack_s"):
-                                error = self._finish_chunk(pending)
-                            pending = None
-                            self._check_errors(pending_error or error)
+                            try:
+                                with _wsync_stage(timings, "dense_ack_s"):
+                                    error = self._finish_chunk(pending)
+                                pending = None
+                                self._check_errors(pending_error or error)
+                            except Exception:
+                                _release_serialized_packets(packets)
+                                raise
                         pending_error = preparation_error
                         if pending_error is not None:
+                            _release_serialized_packets(packets)
                             pending = ([], payloads)
                         else:
                             try:
