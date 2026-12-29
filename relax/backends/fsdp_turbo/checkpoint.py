@@ -253,6 +253,14 @@ def _frozen_host_engram_params(model: torch.nn.Module) -> dict[str, torch.nn.Par
     return tables
 
 
+def _check_engram_base(args: Namespace, model: torch.nn.Module, directory: str, *, record: bool = False) -> None:
+    """Bind omitted Engram shards to their HF base on the checkpoint coordinator."""
+    if _frozen_host_engram_params(model):
+        from relax.models.deepseekv41.assets import check_frozen_base
+
+        check_frozen_base(Path(directory), Path(args.hf_checkpoint), record=record)
+
+
 def validate_engram_checkpoint(args: Namespace, model: torch.nn.Module) -> None:
     saving = checkpoint_saving_enabled(args)
     if saving and (not _HAS_DCP or not Envs.RELAX_FSDPTURBO_CKPT_DCP or Envs.RELAX_FSDPTURBO_CKPT_EXPORT_HF):
@@ -709,7 +717,8 @@ def save_checkpoint(
         return
     hf_config = getattr(getattr(model, "model", model), "config", hf_config)
     final_dir = os.path.join(args.save, str(rollout_id))
-    rank = dist.get_rank()
+    rank = dist.get_rank(group=get_gloo_group())
+    use_dcp = Envs.RELAX_FSDPTURBO_CKPT_DCP and _HAS_DCP
     staging_dir = [""]
 
     with _checkpoint_write_phase():
@@ -726,10 +735,11 @@ def save_checkpoint(
 
     with _checkpoint_write_phase():
         if rank == 0:
+            if use_dcp:
+                _check_engram_base(args, model, output_dir, record=True)
             if lr_scheduler is not None:
                 torch.save(lr_scheduler.state_dict(), os.path.join(output_dir, "lr_scheduler.pt"))
 
-    use_dcp = Envs.RELAX_FSDPTURBO_CKPT_DCP and _HAS_DCP
     saved_optimizer = None if args.no_save_optim else optimizer
     if Envs.RELAX_FSDPTURBO_CKPT_DCP and not _HAS_DCP and rank == 0:
         logger.warning(
@@ -902,7 +912,10 @@ def load_checkpoint(
     if dist.get_rank(group=get_gloo_group()) == 0:
         try:
             selection[0] = _resolve_checkpoint_directory(selection[0])
-        except (OSError, ValueError) as error:
+            if (Path(selection[0]) / _DCP_METADATA).is_file():
+                _check_engram_base(args, model, selection[0])
+        except Exception as error:
+            # A malformed HF index must also stop every rank before DCP mutates live state.
             selection[1] = f"{type(error).__name__}: {error}"
     dist.broadcast_object_list(selection, src=0, group=get_gloo_group())
     if selection[1] is not None:

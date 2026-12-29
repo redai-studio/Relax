@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import json
-from contextlib import nullcontext
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -11,13 +11,14 @@ import torch
 import torch.distributed as dist
 from safetensors.torch import save_file
 
-from relax.backends.fsdp_turbo import checkpoint
+from relax.backends.fsdp_turbo import checkpoint, checkpoint_publication
 from relax.backends.fsdp_turbo.deepseek_v41 import PAD_MULTIPLE, forward_nll
 from relax.backends.fsdp_turbo.deepseek_v41.weights import Checkpoint
 from relax.backends.fsdp_turbo.model_utils import build_turbo_model, sft_microbatch_loss, sft_microbatch_nll_stats
 from relax.backends.fsdp_turbo.performance_config import PerformanceConfig
 from relax.backends.fsdp_turbo.sft_options import SFTModelOptions, get_sft_model_options, set_sft_model_options
 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size, validate_turbo_config
+from relax.models.deepseekv41.assets import FROZEN_BASE_RECORD, NATIVE_VISION_FILES
 
 
 def test_turbo_kv_partners_share_one_sampler_slot() -> None:
@@ -70,11 +71,42 @@ def test_deepseek_v41_rejects_incompatible_kv_cp_before_model_construction(
         build_turbo_model(args, config, SimpleNamespace(model_type="deepseek_v41"))
 
 
+def _write_engram_base(root: Path, tables: torch.nn.ModuleList, offset: int) -> None:
+    for name in ("config.json", "tokenizer.json", "tokenizer_config.json", *NATIVE_VISION_FILES):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text("{}")
+    weights = {
+        f"layers.{i}.engram.embed.weight": torch.cat([table.weight, torch.full_like(table.weight, 7 + i)]) + offset
+        for i, table in enumerate(tables)
+    }
+    save_file(weights, root / "tables.safetensors")
+    # The base fingerprint uses shard stats. Avoid relying on filesystem timestamp resolution.
+    os.utime(root / "tables.safetensors", (100, 100 + offset))
+    index = {"weight_map": dict.fromkeys(weights, "tables.safetensors")}
+    (root / "model.safetensors.index.json").write_text(json.dumps(index))
+
+
 def test_deepseek_v41_dcp_keeps_hf_engram_shards_and_restores_adamw(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
-    monkeypatch.setattr(checkpoint, "get_gloo_group", lambda: None)
-    monkeypatch.setattr(checkpoint, "_checkpoint_write_phase", nullcontext)
+    from transformers import PretrainedConfig
+
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    request.addfinalizer(dist.destroy_process_group)
+    monkeypatch.setattr(checkpoint, "get_gloo_group", lambda: dist.group.WORLD)
+    monkeypatch.setattr(checkpoint_publication, "_validate_storage_mount", lambda fd, root: None)
+    save = str(tmp_path / "steps")
+    base, other = tmp_path / "base", tmp_path / "other"
+    args = SimpleNamespace(
+        save=save,
+        load=save,
+        hf_checkpoint=str(base),
+        no_save_optim=False,
+        no_load_optim=False,
+        rotate_ckpt=False,
+        max_actor_ckpt_to_keep=None,
+        _turbo_checkpoint_generation=checkpoint_publication.checkpoint_generation(save),
+    )
     model = torch.nn.Module()
     model.tables = torch.nn.ModuleList([torch.nn.Embedding(2, 2), torch.nn.Embedding(2, 2)])
     model.proj = torch.nn.Linear(2, 1)
@@ -82,13 +114,16 @@ def test_deepseek_v41_dcp_keeps_hf_engram_shards_and_restores_adamw(
     for table in model.tables:
         table.weight.requires_grad_(False)
         table.weight._engram_host_offload = True
+    _write_engram_base(base, model.tables, offset=0)
+    _write_engram_base(other, model.tables, offset=1)
+
     param_ids = [id(p) for p in model.parameters()]
     old = torch.optim.AdamW(model.parameters(), lr=0.01)
     model.proj(torch.ones(1, 2)).sum().backward()
     old.step()
     old.zero_grad()
     expected = model.proj.weight.detach().clone()
-    checkpoint._save_dcp(str(tmp_path), model, old, 4)
+    checkpoint.save_checkpoint(args, 4, model, old, PretrainedConfig(), None)
     assert [id(p) for p in old.param_groups[0]["params"]] == param_ids
     with torch.no_grad():
         # Resume with a different shard owner. Its freshly loaded HF rows must survive the DCP restore.
@@ -96,13 +131,22 @@ def test_deepseek_v41_dcp_keeps_hf_engram_shards_and_restores_adamw(
             table.weight.fill_(7 + i)
         model.proj.weight.zero_()
     new = torch.optim.AdamW(model.parameters(), lr=0.03)
-    assert checkpoint._load_dcp(str(tmp_path), model, new) == 5
+    args.hf_checkpoint = str(other)
+    with pytest.raises(ValueError, match="base differs"):
+        checkpoint.load_checkpoint(args, model, new, None, None)
+    assert not new.state and not model.proj.weight.count_nonzero()
+    args.hf_checkpoint = str(base)
+    assert checkpoint.load_checkpoint(args, model, new, None, None) == 5
     for i, table in enumerate(model.tables):
         torch.testing.assert_close(table.weight, torch.full_like(table.weight, 7 + i))
     torch.testing.assert_close(model.proj.weight, expected)
     torch.testing.assert_close(new.state[model.proj.weight], old.state[model.proj.weight])
     assert [id(p) for p in new.param_groups[0]["params"]] == param_ids
     assert new.param_groups[0]["lr"] == 0.01
+    (Path(save) / "4" / FROZEN_BASE_RECORD).unlink()
+    args.no_load_optim = True
+    with pytest.raises(ValueError, match="Missing training base identity"):
+        checkpoint.load_checkpoint(args, model, new, None, None)
 
 
 @pytest.mark.parametrize("load", [None, "step"])
