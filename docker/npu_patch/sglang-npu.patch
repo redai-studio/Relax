@@ -2776,7 +2776,7 @@ index b0a2eb8..e4d75e6 100644
              return None  # Only PP0 owns the caller and its deadline.
          if self._pending is not None:
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-index 75602c0..69f790e 100644
+index 75602c0..6a018ae 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
 +++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
 @@ -20,8 +20,8 @@ from typing import (
@@ -3003,11 +3003,12 @@ index 75602c0..69f790e 100644
  
          if GPU_MEMORY_TYPE_KV_CACHE in tags:
              if scheduler is not None:
-@@ -542,69 +664,224 @@ class SchedulerWeightUpdaterManager:
+@@ -542,69 +664,225 @@ class SchedulerWeightUpdaterManager:
                      queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
                      if queue is not None:
                          queue.release_memory_occupation()
-+            # Complete the hybrid state reset before unmapping KV memory.
++            # Reset hybrid state and clear allocator caches while KV is still mapped.
++            # Finish pending device writes before TMS unmaps the KV region.
 +            if not self.flush_cache(empty_cache=True):
 +                return "Cache flush failed"
 +            torch.get_device_module().synchronize()
@@ -3269,7 +3270,7 @@ index 75602c0..69f790e 100644
  
      def check_weights(self, recv_req: CheckWeightsReqInput):
          try:
-@@ -672,6 +949,16 @@ def _is_later_dp_replica() -> bool:
+@@ -672,6 +950,16 @@ def _is_later_dp_replica() -> bool:
  
  
  def _export_static_state(model):
@@ -3286,7 +3287,7 @@ index 75602c0..69f790e 100644
      return dict(
          buffers=[
              (name, buffer.detach().clone()) for name, buffer in model.named_buffers()
-@@ -682,5 +969,11 @@ def _export_static_state(model):
+@@ -682,5 +970,11 @@ def _export_static_state(model):
  def _import_static_state(model, static_params):
      with torch.inference_mode():
          self_named_buffers = dict(model.named_buffers())
@@ -3438,28 +3439,19 @@ index 0346c15..e0b339b 100644
          )
          self.ngram_pool = NGramPool(
 diff --git a/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py b/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
-index 75cb780..bffeaaf 100644
+index 75cb780..8a31457 100644
 --- a/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
 +++ b/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
-@@ -477,9 +477,17 @@ def dist_barrier_after_load(
-     else:
-         # Handle the case where some ranks do not finish loading.
-         try:
-+            timeout_s = UNBALANCED_MODEL_LOADING_TIMEOUT_S
-+            if _is_npu:
-+                # Large host-backed tables can leave other TP ranks waiting
-+                # during startup. Respect a longer configured NPU timeout.
-+                timeout_s = max(
-+                    int(os.environ.get("RELAX_MODEL_LOADING_TIMEOUT_S", "1800")),
-+                    get_parallel().dist_timeout or 0,
-+                )
-             dist.monitored_barrier(
-                 group=get_parallel().tp_group.cpu_group,
--                timeout=datetime.timedelta(seconds=UNBALANCED_MODEL_LOADING_TIMEOUT_S),
-+                timeout=datetime.timedelta(seconds=timeout_s),
-                 wait_all_ranks=True,
-             )
-         except RuntimeError:
+@@ -55,7 +55,8 @@ logger = logging.getLogger(__name__)
+ _is_npu = is_npu()
+
+
+-UNBALANCED_MODEL_LOADING_TIMEOUT_S = 480  # leave more time for post data processing
++# Loading large host-backed tables can leave other TP ranks waiting on NPU.
++UNBALANCED_MODEL_LOADING_TIMEOUT_S = 1800 if _is_npu else 480
+
+
+ def reserve_rope_cache_for_long_sequences(model, model_config):
 diff --git a/python/sglang/srt/model_executor/model_runner_components/weight_updater.py b/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
 index 66aa46a..5458136 100644
 --- a/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
