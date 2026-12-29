@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 import torch
+import torch.nn.functional as F
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -84,17 +87,11 @@ def test_hc_triton_fused_autograd_cuda_parity(monkeypatch, with_inject: bool):
     uw1 = uw_base.clone().requires_grad_()
     iw1 = iw_base.clone().requires_grad_() if iw_base is not None else None
 
-    # Exercise the default-off unfused Triton dispatch when the env var is unset.
-    monkeypatch.delenv("RELAX_QWEN38_HC_TRITON_FUSED_AUTOGRAD", raising=False)
-
-    class _ForbidFused:
-        @staticmethod
-        def apply(*_args, **_kwargs):
-            pytest.fail("default-off triton_mix unexpectedly dispatched to _FusedTritonMix")
-
-    with monkeypatch.context() as ctx_patch:
-        ctx_patch.setattr(hc_triton_mix, "_FusedTritonMix", _ForbidFused)
-        bi1, inj1 = hc_triton_mix.triton_mix(x1, nw1, dw1, uw1, iw1, n, 1e-6)
+    # Build the unfused reference explicitly, independent of triton_mix dispatch.
+    normed = hc_triton_mix.grouped_rms_norm(x1, nw1, c, 1e-6)
+    down = hc_triton_mix.hc_scale_silu(F.linear(normed, dw1), 1.0 / n)
+    bi1 = hc_triton_mix.hc_mix_and_reduce(F.linear(down, uw1), normed, n)
+    inj1 = 2.0 * torch.sigmoid(F.linear(normed, iw1).float() / n) if with_inject else None
     if with_inject:
         torch.autograd.backward((bi1, inj1), (g_bi, g_inj))
     else:
@@ -116,7 +113,6 @@ def test_hc_triton_fused_autograd_cuda_parity(monkeypatch, with_inject: bool):
             fused_calls += 1
             return orig_fused.apply(*args, **kwargs)
 
-    monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_FUSED_AUTOGRAD", "1")
     with monkeypatch.context() as ctx_patch:
         ctx_patch.setattr(hc_triton_mix, "_FusedTritonMix", _TrackFused)
         bi2, inj2 = hc_triton_mix.triton_mix(x2, nw2, dw2, uw2, iw2, n, 1e-6)
@@ -145,12 +141,80 @@ def test_hc_triton_fused_autograd_cuda_parity(monkeypatch, with_inject: bool):
         _assert_bf16_close(actual, expected, f"grad_{name}")
 
 
+@pytest.mark.parametrize("trainable", ["inject", "up"])
+def test_hc_triton_mix_inject_only_backward_cuda(trainable: str):
+    from relax.models.qwen3_8.ops import hc_triton_mix
+    from relax.models.qwen3_8.ops.hc_fused_mix import gated_residual_mix
+
+    torch.manual_seed(67)
+    m, n, c, rank = 16, 4, 64, 16
+    width = n * c
+    x = torch.randn(m, 1, width, device="cuda", dtype=torch.bfloat16)
+    nw = torch.randn(width, device="cuda", dtype=x.dtype) * 0.1
+    dw = torch.randn(rank, width, device="cuda", dtype=x.dtype) * 0.02
+    uw = torch.randn(width, rank, device="cuda", dtype=x.dtype) * 0.02
+    iw = torch.randn(n, width, device="cuda", dtype=x.dtype) * 0.02
+    weight = (iw if trainable == "inject" else uw).requires_grad_()
+    args = (x, nw, dw, uw, iw, n, 1e-6)
+    ref_y, ref_inj = gated_residual_mix(*args)
+    grad = torch.randn_like(ref_inj)
+    # The eager injection has no edge to up_weight. Give that edge a zero cotangent.
+    (expected,) = torch.autograd.grad((ref_inj * grad).sum() + 0.0 * ref_y.sum(), weight)
+
+    _, inj = hc_triton_mix.triton_mix(*args)
+    with patch.object(
+        hc_triton_mix, "_fused_triton_mix_backward_impl", wraps=hc_triton_mix._fused_triton_mix_backward_impl
+    ) as backward:
+        (actual,) = torch.autograd.grad(inj, weight, grad)
+    assert backward.call_args.args[1] is None
+    assert backward.call_args.args[2] is not None
+    _assert_bf16_close(actual, expected, f"grad_{trainable}")
+
+
+def test_hc_triton_mix_empty_residual_backward_cuda():
+    from relax.models.qwen3_8.ops.hc_triton_mix import triton_mix_with_residual
+
+    n, width, rank = 4, 256, 16
+    inputs = [
+        torch.zeros(shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        for shape in ((0, 1, width), (width,), (rank, width), (width, rank), (n, width))
+    ]
+    y, inj, residual = triton_mix_with_residual(*inputs, n, 1e-6)
+    grads = torch.autograd.grad(y.sum() + inj.sum() + residual.sum(), inputs)
+    for actual, value in zip(grads, inputs):
+        torch.testing.assert_close(actual, torch.zeros_like(value), rtol=0, atol=0)
+
+
+def test_hc_combine_with_next_norm_masked_width_cuda():
+    from relax.models.qwen3_8.ops.hc_combine import combine_with_next_norm
+    from relax.models.qwen3_8.ops.hc_triton_mix import consume_prefused_norm
+
+    torch.manual_seed(73)
+    m, n, c, eps = 16, 4, 2560, 1e-6
+    residual = torch.randn(m, 1, n * c, device="cuda", dtype=torch.bfloat16)
+    output = torch.randn(m, 1, c, device="cuda", dtype=residual.dtype)
+    inject = torch.rand(m, 1, n, device="cuda", dtype=torch.float32)
+    weight = torch.randn(n * c, device="cuda", dtype=residual.dtype) * 0.1
+    combined = combine_with_next_norm(residual, output, inject, weight, n, eps)
+    prefused = consume_prefused_norm(combined, weight, eps)
+    assert prefused is not None
+    normed, rstd = prefused
+
+    streams = residual.float().reshape(m, n, c) + inject.reshape(m, n, 1) * output.float()
+    rounded = streams.to(residual.dtype)
+    expected_rstd = torch.rsqrt(rounded.float().square().mean(-1) + eps)
+    expected_norm = rounded.float() * expected_rstd.unsqueeze(-1) * (1.0 + weight.float().reshape(n, c))
+    assert torch.isfinite(combined).all() and torch.isfinite(rstd).all()
+    torch.testing.assert_close(combined, rounded.reshape_as(residual), rtol=0, atol=0)
+    torch.testing.assert_close(rstd, expected_rstd, rtol=1e-5, atol=1e-6)
+    _assert_bf16_close(normed, expected_norm.reshape(m, n * c).to(residual.dtype), "prefused norm")
+
+
 def test_hc_fused_residual_add_and_combine_norm_bit_exact_cuda(monkeypatch):
     from relax.models.qwen3_8.ops import hc_triton_mix
     from relax.models.qwen3_8.ops.hc_combine import combine, combine_with_next_norm
     from relax.models.qwen3_8.ops.hc_triton_mix import triton_mix, triton_mix_with_residual
 
-    monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_FUSED_AUTOGRAD", "1")
     torch.manual_seed(4002)
     m, n, c, r = 512, 4, 2048, 256
     nc = n * c

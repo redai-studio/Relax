@@ -49,7 +49,7 @@ def _combine_and_rmsnorm_fwd(
         a = tl.load(A + row * N + stream).to(tl.float32)
         o_val = libdevice.add_rn(r, libdevice.mul_rn(a, y)).to(O.dtype.element_ty)
         tl.store(O + offset, o_val, mask)
-        xv = o_val.to(tl.float32)
+        xv = tl.where(mask, o_val.to(tl.float32), 0.0)
         wv = tl.load(W + stream * C + c, mask=mask, other=0.0).to(tl.float32)
         rstd = tl.rsqrt(tl.sum(xv * xv, 0) / C + eps)
         tl.store(RSTD + row * N + stream, rstd)

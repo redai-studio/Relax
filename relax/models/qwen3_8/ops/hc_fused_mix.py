@@ -291,7 +291,6 @@ def fused_mix_with_residual(
         os.environ.get("RELAX_QWEN38_HC_RECOMPUTE", "0") == "1"
         or not Envs.RELAX_QWEN38_HC_FUSED_MIX
         or not Envs.RELAX_QWEN38_HC_TRITON_MIX
-        or not Envs.RELAX_QWEN38_HC_TRITON_FUSED_AUTOGRAD
         or not _is_triton_shape(self, hidden_states)
     ):
         return None

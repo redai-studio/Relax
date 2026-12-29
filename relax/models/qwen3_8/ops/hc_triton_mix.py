@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from contextvars import ContextVar
 from typing import Any
 
@@ -409,6 +410,8 @@ def _fused_triton_mix_forward_impl(
     n: int,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    # Leave unused outputs as None so partial backward can skip their projections.
+    ctx.set_materialize_grads(False)
     dim = norm_weight.numel()
     c = dim // n
     x_2d = x.reshape(-1, dim).contiguous()
@@ -511,7 +514,7 @@ def _fused_triton_mix_backward_impl(
     need_x, need_nw, need_dw, need_uw, need_iw = ctx.needs_input_grad[:5]
     need_dnorm = need_x or need_nw
 
-    if grad_y is not None and m > 0:
+    if grad_y is not None and m > 0 and (need_dnorm or need_dw or need_uw):
         dy_2d = grad_y.reshape(m, c).contiguous()
         dup = torch.empty_like(up_out)
         dnorm = torch.empty_like(normed)
@@ -530,26 +533,30 @@ def _fused_triton_mix_backward_impl(
         d_down_lin = torch.zeros_like(down_lin) if (need_dnorm or need_dw) else None
 
     has_inj_grad = inject_weight is not None and grad_inj is not None and m > 0
-    if has_inj_grad:
+    if has_inj_grad and (need_dnorm or need_dw or need_iw):
         sig = torch.sigmoid(inj_lin.float() * (1.0 / n))
         d_inj_lin = (grad_inj.reshape(m, n).float() * (2.0 / n) * sig * (1.0 - sig)).to(normed.dtype)
-        r_dim = down_weight.shape[0]
-        pad = (-(r_dim + n)) % 8
-        if pad > 0:
-            d_proj_all = torch.cat((d_down_lin, d_inj_lin, d_inj_lin.new_zeros((m, pad))), dim=1)
-            w_cat = torch.cat((down_weight, inject_weight, inject_weight.new_zeros((pad, dim))), dim=0)
-        else:
-            d_proj_all = torch.cat((d_down_lin, d_inj_lin), dim=1)
-            w_cat = torch.cat((down_weight, inject_weight), dim=0)
-        if need_dnorm:
-            torch.addmm(dnorm, d_proj_all, w_cat, out=dnorm)
-        if need_dw or need_iw:
-            d_w_cat = torch.matmul(d_proj_all.T, normed)
-            d_down_weight = d_w_cat[:r_dim] if need_dw else None
-            d_inject_weight = d_w_cat[r_dim : r_dim + n] if need_iw else None
-        else:
+        if not (need_dnorm or need_dw):
             d_down_weight = None
-            d_inject_weight = None
+            d_inject_weight = torch.matmul(d_inj_lin.T, normed) if need_iw else None
+        else:
+            r_dim = down_weight.shape[0]
+            pad = (-(r_dim + n)) % 8
+            if pad > 0:
+                d_proj_all = torch.cat((d_down_lin, d_inj_lin, d_inj_lin.new_zeros((m, pad))), dim=1)
+                w_cat = torch.cat((down_weight, inject_weight, inject_weight.new_zeros((pad, dim))), dim=0)
+            else:
+                d_proj_all = torch.cat((d_down_lin, d_inj_lin), dim=1)
+                w_cat = torch.cat((down_weight, inject_weight), dim=0)
+            if need_dnorm:
+                torch.addmm(dnorm, d_proj_all, w_cat, out=dnorm)
+            if need_dw or need_iw:
+                d_w_cat = torch.matmul(d_proj_all.T, normed)
+                d_down_weight = d_w_cat[:r_dim] if need_dw else None
+                d_inject_weight = d_w_cat[r_dim : r_dim + n] if need_iw else None
+            else:
+                d_down_weight = None
+                d_inject_weight = None
     else:
         if need_dnorm and m > 0 and d_down_lin is not None:
             torch.addmm(dnorm, d_down_lin, down_weight, out=dnorm)
@@ -638,7 +645,7 @@ class _FusedTritonMix(torch.autograd.Function):
         global _FUSED_TRITON_MIX_LOGGED
         if not _FUSED_TRITON_MIX_LOGGED:
             _FUSED_TRITON_MIX_LOGGED = True
-            logger.info("Fused HC Triton mix autograd active (RELAX_QWEN38_HC_TRITON_FUSED_AUTOGRAD=1).")
+            logger.info("Fused HC Triton mix autograd active (RELAX_QWEN38_HC_TRITON_MIX=1).")
         return _fused_triton_mix_forward_impl(ctx, x, norm_weight, down_weight, up_weight, inject_weight, n, eps)
 
     @staticmethod
@@ -656,7 +663,7 @@ def triton_mix(
     n: int,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    if Envs.RELAX_QWEN38_HC_TRITON_FUSED_AUTOGRAD and x.is_cuda and x.dtype == torch.bfloat16:
+    if x.is_cuda and x.dtype == torch.bfloat16:
         return _FusedTritonMix.apply(x, norm_weight, down_weight, up_weight, inject_weight, n, eps)
     normed = grouped_rms_norm(x, norm_weight, x.shape[-1] // n, eps)
     down = hc_scale_silu(F.linear(normed, down_weight), 1.0 / n)
@@ -685,7 +692,7 @@ class _FusedTritonMixWithResidual(torch.autograd.Function):
         global _FUSED_RESIDUAL_ADD_LOGGED
         if not _FUSED_RESIDUAL_ADD_LOGGED:
             _FUSED_RESIDUAL_ADD_LOGGED = True
-            logger.info("Fused HC residual-add backward active (RELAX_QWEN38_HC_FUSED_RESIDUAL_ADD=1).")
+            logger.info("Fused HC residual-add backward active (RELAX_QWEN38_HC_TRITON_MIX=1).")
         out_y, out_inj = _fused_triton_mix_forward_impl(
             ctx, x, norm_weight, down_weight, up_weight, inject_weight, n, eps
         )
@@ -706,7 +713,7 @@ def triton_mix_with_residual(
     n: int,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
-    if Envs.RELAX_QWEN38_HC_TRITON_FUSED_AUTOGRAD and x.is_cuda and x.dtype == torch.bfloat16:
+    if x.is_cuda and x.dtype == torch.bfloat16:
         return _FusedTritonMixWithResidual.apply(x, norm_weight, down_weight, up_weight, inject_weight, n, eps)
     y, inj = triton_mix(x, norm_weight, down_weight, up_weight, inject_weight, n, eps)
     return y, inj, x
@@ -715,9 +722,7 @@ def triton_mix_with_residual(
 def install_qwen38_hc_fusions(model: Any) -> int:
     """Install bit-exact HC residual-add backward fusion and combine+RMSNorm
     forward fusion on ``GatedResidualHyperConnection`` modules."""
-    want_res_add = bool(Envs.RELAX_QWEN38_HC_FUSED_RESIDUAL_ADD)
-    want_comb_norm = bool(Envs.RELAX_QWEN38_HC_FUSED_COMBINE_NORM)
-    if not (want_res_add or want_comb_norm):
+    if not Envs.RELAX_QWEN38_HC_TRITON_MIX:
         return 0
 
     from megatron.core import utils as mcore_utils
@@ -726,7 +731,7 @@ def install_qwen38_hc_fusions(model: Any) -> int:
 
     from relax.models.qwen3_8.ops import hc_combine, hc_fused_combine, hc_fused_mix
 
-    if want_res_add and not getattr(GatedResidualHyperConnection.forward, "_relax_hc_fused_res_add", False):
+    if not getattr(GatedResidualHyperConnection.forward, "_relax_hc_fused_res_add", False):
         orig_forward = GatedResidualHyperConnection.forward
 
         def _fused_hc_forward(
@@ -741,9 +746,7 @@ def install_qwen38_hc_fusions(model: Any) -> int:
                 and output_slot is None
                 and torch.is_grad_enabled()
                 and Envs.RELAX_QWEN38_HC_FUSED_MIX
-                and Envs.RELAX_QWEN38_HC_FUSED_RESIDUAL_ADD
                 and Envs.RELAX_QWEN38_HC_TRITON_MIX
-                and Envs.RELAX_QWEN38_HC_TRITON_FUSED_AUTOGRAD
                 and hc_fused_mix.supported(self, hidden_states)
             ):
                 res = hc_fused_mix.fused_mix_with_residual(self, hidden_states)
@@ -764,119 +767,117 @@ def install_qwen38_hc_fusions(model: Any) -> int:
         logger.info("Installed bit-exact HC residual-add backward fusion on GatedResidualHyperConnection.forward.")
 
     linked = 0
-    if want_comb_norm:
-        chunks = model if isinstance(model, (list, tuple)) else [model]
-        for chunk in chunks:
-            for module in chunk.modules():
-                layers = getattr(module, "layers", None)
-                if not isinstance(layers, torch.nn.ModuleList):
+    chunks = model if isinstance(model, (list, tuple)) else [model]
+    for chunk in chunks:
+        for module in chunk.modules():
+            layers = getattr(module, "layers", None)
+            if not isinstance(layers, torch.nn.ModuleList):
+                continue
+            for idx, layer in enumerate(layers):
+                if not isinstance(layer, HyperConnectionTransformerLayer):
                     continue
-                for idx, layer in enumerate(layers):
-                    if not isinstance(layer, HyperConnectionTransformerLayer):
-                        continue
-                    attn_hc = getattr(layer, "self_attention_hyper_connection", None)
-                    mlp_hc = getattr(layer, "mlp_hyper_connection", None)
+                attn_hc = getattr(layer, "self_attention_hyper_connection", None)
+                mlp_hc = getattr(layer, "mlp_hyper_connection", None)
+                if (
+                    isinstance(attn_hc, GatedResidualHyperConnection)
+                    and isinstance(mlp_hc, GatedResidualHyperConnection)
+                    and getattr(mlp_hc, "hc_norm", None) is not None
+                ):
+                    # Wrap in a 1-tuple so nn.Module.__setattr__ never registers
+                    # the sibling HC module as a submodule / duplicate state_dict param.
+                    attn_hc._relax_next_hc_ref = (mlp_hc,)
+                    linked += 1
+                if idx + 1 < len(layers):
+                    nxt = layers[idx + 1]
+                    nxt_attn_hc = getattr(nxt, "self_attention_hyper_connection", None)
                     if (
-                        isinstance(attn_hc, GatedResidualHyperConnection)
-                        and isinstance(mlp_hc, GatedResidualHyperConnection)
-                        and getattr(mlp_hc, "hc_norm", None) is not None
+                        isinstance(mlp_hc, GatedResidualHyperConnection)
+                        and isinstance(nxt, HyperConnectionTransformerLayer)
+                        and getattr(nxt, "per_layer_embedding", None) is None
+                        and isinstance(nxt_attn_hc, GatedResidualHyperConnection)
+                        and getattr(nxt_attn_hc, "hc_norm", None) is not None
                     ):
-                        # Wrap in a 1-tuple so nn.Module.__setattr__ never registers
-                        # the sibling HC module as a submodule / duplicate state_dict param.
-                        attn_hc._relax_next_hc_ref = (mlp_hc,)
+                        mlp_hc._relax_next_hc_nograd_ref = (nxt_attn_hc,)
                         linked += 1
-                    if idx + 1 < len(layers):
-                        nxt = layers[idx + 1]
-                        nxt_attn_hc = getattr(nxt, "self_attention_hyper_connection", None)
-                        if (
-                            isinstance(mlp_hc, GatedResidualHyperConnection)
-                            and isinstance(nxt, HyperConnectionTransformerLayer)
-                            and getattr(nxt, "per_layer_embedding", None) is None
-                            and isinstance(nxt_attn_hc, GatedResidualHyperConnection)
-                            and getattr(nxt_attn_hc, "hc_norm", None) is not None
-                        ):
-                            mlp_hc._relax_next_hc_nograd_ref = (nxt_attn_hc,)
-                            linked += 1
 
-        if not getattr(GatedResidualHyperConnection.fused_h_res_h_post_bda, "_relax_hc_fused_comb_norm", False):
-            orig_bda = GatedResidualHyperConnection.fused_h_res_h_post_bda
-            ensure_ready = getattr(mcore_utils, "ensure_params_ready", None)
+    if not getattr(GatedResidualHyperConnection.fused_h_res_h_post_bda, "_relax_hc_fused_comb_norm", False):
+        orig_bda = GatedResidualHyperConnection.fused_h_res_h_post_bda
+        ensure_ready = getattr(mcore_utils, "ensure_params_ready", None)
 
-            def _fused_bda(
+        def _fused_bda(
+            self,
+            h_res,
+            original_residual: torch.Tensor,
+            h_post: torch.Tensor,
+            layer_output_with_bias,
+            dropout_prob: float,
+            training: bool,
+            fused: bool,
+            manager=None,
+        ) -> torch.Tensor:
+            global _FUSED_COMBINE_NORM_LOGGED
+            x, bias = layer_output_with_bias
+            if (
+                Envs.RELAX_QWEN38_HC_FUSED_COMBINE
+                and Envs.RELAX_QWEN38_HC_FUSED_MIX
+                and Envs.RELAX_QWEN38_HC_TRITON_MIX
+                and os.environ.get("RELAX_QWEN38_HC_RECOMPUTE", "0") != "1"
+                and (dropout_prob == 0.0 or not training)
+                and bias is None
+                and self.n == 4
+                and original_residual.dtype == torch.bfloat16
+                and original_residual.ndim == 3
+                and original_residual.shape[1] == 1
+                and hc_fused_combine.supported(original_residual, h_post, x, bias, self.n)
+            ):
+                next_hc_ref = getattr(self, "_relax_next_hc_ref", None)
+                if next_hc_ref is None and not torch.is_grad_enabled():
+                    next_hc_ref = getattr(self, "_relax_next_hc_nograd_ref", None)
+                next_hc = next_hc_ref[0] if next_hc_ref is not None else None
+                next_norm = getattr(next_hc, "hc_norm", None) if next_hc is not None else None
+                next_w = getattr(next_norm, "weight", None) if next_norm is not None else None
+                if (
+                    next_hc is not None
+                    and next_w is not None
+                    and getattr(next_w, "_megatron_fsdp_model", None) is None
+                    and hc_fused_mix.supported(next_hc, original_residual)
+                    and hc_fused_mix._is_triton_shape(next_hc, original_residual)
+                    and next_w.is_cuda
+                    and next_w.dtype == original_residual.dtype
+                    and next_w.numel() == original_residual.shape[-1]
+                ):
+                    if ensure_ready is not None:
+                        ensure_ready([next_w])
+                    if next_w.untyped_storage().nbytes() > 0 and next_w.data_ptr() % 16 == 0:
+                        if not _FUSED_COMBINE_NORM_LOGGED:
+                            _FUSED_COMBINE_NORM_LOGGED = True
+                            logger.info(
+                                "Bit-exact HC Combine+NextRMSNorm forward fusion active (n=%d, width=%d).",
+                                self.n,
+                                original_residual.shape[-1],
+                            )
+                        return hc_combine.combine_with_next_norm(
+                            original_residual,
+                            x,
+                            h_post,
+                            next_w,
+                            self.n,
+                            getattr(next_norm, "eps", getattr(next_hc, "norm_eps", self.norm_eps)),
+                        )
+            return orig_bda(
                 self,
                 h_res,
-                original_residual: torch.Tensor,
-                h_post: torch.Tensor,
+                original_residual,
+                h_post,
                 layer_output_with_bias,
-                dropout_prob: float,
-                training: bool,
-                fused: bool,
-                manager=None,
-            ) -> torch.Tensor:
-                global _FUSED_COMBINE_NORM_LOGGED
-                x, bias = layer_output_with_bias
-                if (
-                    Envs.RELAX_QWEN38_HC_FUSED_COMBINE_NORM
-                    and Envs.RELAX_QWEN38_HC_FUSED_COMBINE
-                    and Envs.RELAX_QWEN38_HC_FUSED_MIX
-                    and Envs.RELAX_QWEN38_HC_TRITON_MIX
-                    and Envs.RELAX_QWEN38_HC_TRITON_FUSED_AUTOGRAD
-                    and (dropout_prob == 0.0 or not training)
-                    and bias is None
-                    and self.n == 4
-                    and original_residual.dtype == torch.bfloat16
-                    and original_residual.ndim == 3
-                    and original_residual.shape[1] == 1
-                    and hc_fused_combine.supported(original_residual, h_post, x, bias, self.n)
-                ):
-                    next_hc_ref = getattr(self, "_relax_next_hc_ref", None)
-                    if next_hc_ref is None and not torch.is_grad_enabled():
-                        next_hc_ref = getattr(self, "_relax_next_hc_nograd_ref", None)
-                    next_hc = next_hc_ref[0] if next_hc_ref is not None else None
-                    next_norm = getattr(next_hc, "hc_norm", None) if next_hc is not None else None
-                    next_w = getattr(next_norm, "weight", None) if next_norm is not None else None
-                    if (
-                        next_hc is not None
-                        and next_w is not None
-                        and getattr(next_w, "_megatron_fsdp_model", None) is None
-                        and hc_fused_mix.supported(next_hc, original_residual)
-                        and hc_fused_mix._is_triton_shape(next_hc, original_residual)
-                        and next_w.is_cuda
-                        and next_w.dtype == original_residual.dtype
-                        and next_w.numel() == original_residual.shape[-1]
-                    ):
-                        if ensure_ready is not None:
-                            ensure_ready([next_w])
-                        if next_w.untyped_storage().nbytes() > 0 and next_w.data_ptr() % 16 == 0:
-                            if not _FUSED_COMBINE_NORM_LOGGED:
-                                _FUSED_COMBINE_NORM_LOGGED = True
-                                logger.info(
-                                    "Bit-exact HC Combine+NextRMSNorm forward fusion active (n=%d, width=%d).",
-                                    self.n,
-                                    original_residual.shape[-1],
-                                )
-                            return hc_combine.combine_with_next_norm(
-                                original_residual,
-                                x,
-                                h_post,
-                                next_w,
-                                self.n,
-                                getattr(next_norm, "eps", self.norm_eps),
-                            )
-                return orig_bda(
-                    self,
-                    h_res,
-                    original_residual,
-                    h_post,
-                    layer_output_with_bias,
-                    dropout_prob,
-                    training,
-                    fused,
-                    manager=manager,
-                )
+                dropout_prob,
+                training,
+                fused,
+                manager=manager,
+            )
 
-            _fused_bda._relax_hc_fused_comb_norm = True
-            _fused_bda._relax_orig_bda = orig_bda
-            GatedResidualHyperConnection.fused_h_res_h_post_bda = _fused_bda
-            logger.info("Installed bit-exact HC Combine+NextRMSNorm fusion (%d sub-layer links).", linked)
+        _fused_bda._relax_hc_fused_comb_norm = True
+        _fused_bda._relax_orig_bda = orig_bda
+        GatedResidualHyperConnection.fused_h_res_h_post_bda = _fused_bda
+        logger.info("Installed bit-exact HC Combine+NextRMSNorm fusion (%d sub-layer links).", linked)
     return linked

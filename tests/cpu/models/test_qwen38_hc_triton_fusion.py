@@ -7,6 +7,7 @@ from __future__ import annotations
 import sys
 from types import ModuleType
 
+import pytest
 import torch
 
 
@@ -118,16 +119,20 @@ def _install_fake_mcore(monkeypatch):
     return _Model, _HC, ready_calls
 
 
-def test_install_qwen38_hc_fusions_default_off_does_not_patch(monkeypatch):
+def _pretend_cuda_weights(hc: _FakeGatedResidualHC) -> None:
+    for mod in (hc.hc_norm, hc.input_mix_weight_down, hc.input_mix_weight_up, hc.block_inject_weight):
+        mod.weight = _PretendCudaParameter(mod.weight.detach().clone())
+
+
+@pytest.mark.parametrize("setting", [None, "0"])
+def test_install_qwen38_hc_fusions_default_off_does_not_patch(monkeypatch, setting):
     from relax.models.qwen3_8.ops.hc_triton_mix import install_qwen38_hc_fusions
 
     model_cls, hc_cls, _ = _install_fake_mcore(monkeypatch)
-    for key in (
-        "RELAX_QWEN38_HC_TRITON_FUSED_AUTOGRAD",
-        "RELAX_QWEN38_HC_FUSED_RESIDUAL_ADD",
-        "RELAX_QWEN38_HC_FUSED_COMBINE_NORM",
-    ):
-        monkeypatch.delenv(key, raising=False)
+    if setting is None:
+        monkeypatch.delenv("RELAX_QWEN38_HC_TRITON_MIX", raising=False)
+    else:
+        monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_MIX", setting)
 
     orig_fwd = hc_cls.forward
     orig_bda = hc_cls.fused_h_res_h_post_bda
@@ -137,29 +142,33 @@ def test_install_qwen38_hc_fusions_default_off_does_not_patch(monkeypatch):
     assert hc_cls.fused_h_res_h_post_bda is orig_bda
 
 
-def test_fused_hc_forward_respects_fused_mix_off(monkeypatch):
-    from relax.models.qwen3_8.ops import hc_fused_mix
-    from relax.models.qwen3_8.ops.hc_triton_mix import install_qwen38_hc_fusions
+def test_fused_hc_forward_dispatch_and_recompute_guards(monkeypatch):
+    from relax.models.qwen3_8.ops import hc_triton_mix
 
-    model_cls, _, _ = _install_fake_mcore(monkeypatch)
-    monkeypatch.setenv("RELAX_QWEN38_HC_FUSED_RESIDUAL_ADD", "1")
-    monkeypatch.setenv("RELAX_QWEN38_HC_FUSED_COMBINE_NORM", "0")
+    model_cls, _, ready_calls = _install_fake_mcore(monkeypatch)
     monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_MIX", "1")
-    monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_FUSED_AUTOGRAD", "1")
-    monkeypatch.setenv("RELAX_QWEN38_HC_FUSED_MIX", "0")
-
+    monkeypatch.setenv("RELAX_QWEN38_HC_FUSED_MIX", "1")
+    monkeypatch.setenv("RELAX_QWEN38_HC_RECOMPUTE", "0")
     model = model_cls(num_layers=1)
-    install_qwen38_hc_fusions(model)
+    hc_triton_mix.install_qwen38_hc_fusions(model)
     hc = model.layers[0].self_attention_hyper_connection
+    _pretend_cuda_weights(hc)
+    x = torch.zeros(4, 1, 32, dtype=torch.bfloat16).as_subclass(_PretendCudaTensor)
+    block, inject, residual = object(), object(), object()
+    monkeypatch.setattr(hc_triton_mix, "triton_mix_with_residual", lambda *args: (block, inject, residual))
+    assert hc(x) == (block, None, inject, residual)
+    assert len(ready_calls) == 1
+    assert hc.orig_forward_calls == 0
 
-    monkeypatch.setattr(hc_fused_mix, "supported", lambda _hc, _x: True)
-    fused_calls: list[int] = []
-    monkeypatch.setattr(hc_fused_mix, "fused_mix_with_residual", lambda _hc, _x: fused_calls.append(1))
-    x = torch.zeros(4, 1, 32, dtype=torch.bfloat16)
-    out = hc(x)
-    assert out[0] == "orig_forward"
-    assert hc.orig_forward_calls == 1
-    assert not fused_calls
+    for key, value in (
+        ("RELAX_QWEN38_HC_FUSED_MIX", "0"),
+        ("RELAX_QWEN38_HC_TRITON_MIX", "0"),
+        ("RELAX_QWEN38_HC_RECOMPUTE", "1"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setenv(key, value)
+            assert hc(x)[0] == "orig_forward"
+            assert len(ready_calls) == 1
 
 
 def test_fused_mix_with_residual_checks_shape_before_hooks(monkeypatch):
@@ -168,7 +177,7 @@ def test_fused_mix_with_residual_checks_shape_before_hooks(monkeypatch):
     model_cls, _, ready_calls = _install_fake_mcore(monkeypatch)
     monkeypatch.setenv("RELAX_QWEN38_HC_FUSED_MIX", "1")
     monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_MIX", "1")
-    monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_FUSED_AUTOGRAD", "1")
+    monkeypatch.setenv("RELAX_QWEN38_HC_RECOMPUTE", "0")
     model = model_cls(num_layers=1)
     hc = model.layers[0].self_attention_hyper_connection
     hook_calls: list[int] = []
@@ -184,15 +193,13 @@ def test_fused_mix_with_residual_checks_shape_before_hooks(monkeypatch):
 
 
 def test_fused_bda_guards_mfsdp_hooks_fused_mix_and_empty_storage(monkeypatch):
-    from relax.models.qwen3_8.ops import hc_combine, hc_fused_combine, hc_triton_mix
+    from relax.models.qwen3_8.ops import hc_combine, hc_triton_mix
 
     model_cls, _, ready_calls = _install_fake_mcore(monkeypatch)
-    monkeypatch.setenv("RELAX_QWEN38_HC_FUSED_RESIDUAL_ADD", "0")
-    monkeypatch.setenv("RELAX_QWEN38_HC_FUSED_COMBINE_NORM", "1")
     monkeypatch.setenv("RELAX_QWEN38_HC_FUSED_COMBINE", "1")
     monkeypatch.setenv("RELAX_QWEN38_HC_FUSED_MIX", "1")
     monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_MIX", "1")
-    monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_FUSED_AUTOGRAD", "1")
+    monkeypatch.setenv("RELAX_QWEN38_HC_RECOMPUTE", "0")
 
     model = model_cls(num_layers=2, width=32, rank=8)
     params_before = set(model.state_dict().keys())
@@ -202,63 +209,63 @@ def test_fused_bda_guards_mfsdp_hooks_fused_mix_and_empty_storage(monkeypatch):
 
     attn_hc = model.layers[0].self_attention_hyper_connection
     mlp_hc = model.layers[0].mlp_hyper_connection
+    _pretend_cuda_weights(mlp_hc)
+    mlp_hc.norm_eps = 1e-4
+    del mlp_hc.hc_norm.eps
     combine_calls: list[torch.Tensor] = []
 
     def _fake_combine_with_next_norm(res, out, post, w, n, eps):
+        assert eps == mlp_hc.norm_eps
+        assert ready_calls[-1][0] is w
         combine_calls.append(w)
         return res
 
     monkeypatch.setattr(hc_combine, "combine_with_next_norm", _fake_combine_with_next_norm)
-    monkeypatch.setattr(hc_fused_combine, "supported", lambda *args: True)
-
-    for mod in (mlp_hc.hc_norm, mlp_hc.input_mix_weight_down, mlp_hc.input_mix_weight_up, mlp_hc.block_inject_weight):
-        mod.weight = _PretendCudaParameter(mod.weight.data.clone())
 
     res = torch.zeros(4, 1, 32, dtype=torch.bfloat16).as_subclass(_PretendCudaTensor)
     sub_out = torch.zeros(4, 1, 8, dtype=torch.bfloat16).as_subclass(_PretendCudaTensor)
     h_post = torch.ones(4, 1, 4, dtype=torch.float32).as_subclass(_PretendCudaTensor)
 
-    # 1. Valid DDP-like path fuses and calls ensure_params_ready([next_w]).
+    # A valid DDP-like path publishes the next norm weight before the fused read.
     attn_hc.fused_h_res_h_post_bda(None, res, h_post, (sub_out, None), 0.0, True, True)
     assert len(combine_calls) == 1
     assert combine_calls[-1] is mlp_hc.hc_norm.weight
     assert len(ready_calls) == 1
     assert hc_triton_mix._prefused_norm_slot.get() is None
 
-    # 2. RELAX_QWEN38_HC_FUSED_MIX=0 falls back to orig_bda.
-    monkeypatch.setenv("RELAX_QWEN38_HC_FUSED_MIX", "0")
-    attn_hc.fused_h_res_h_post_bda(None, res, h_post, (sub_out, None), 0.0, True, True)
-    assert len(combine_calls) == 1
-    assert attn_hc.orig_bda_calls == 1
-    monkeypatch.setenv("RELAX_QWEN38_HC_FUSED_MIX", "1")
-
-    # 3. MFSDP parameter (_megatron_fsdp_model set) must skip combine_with_next_norm.
-    setattr(mlp_hc.hc_norm.weight, "_megatron_fsdp_model", object())
-    attn_hc.fused_h_res_h_post_bda(None, res, h_post, (sub_out, None), 0.0, True, True)
-    assert len(combine_calls) == 1
-    assert attn_hc.orig_bda_calls == 2
-    delattr(mlp_hc.hc_norm.weight, "_megatron_fsdp_model")
-
-    # 4. Custom hook on downstream HC (e.g. LoRA) must skip combine_with_next_norm.
-    handle = mlp_hc.input_mix_weight_down.register_forward_pre_hook(lambda m, a: a)
-    try:
-        attn_hc.fused_h_res_h_post_bda(None, res, h_post, (sub_out, None), 0.0, True, True)
+    def assert_fallback(residual=res, post=h_post, output=sub_out):
+        before = attn_hc.orig_bda_calls
+        result = attn_hc.fused_h_res_h_post_bda(None, residual, post, (output, None), 0.0, True, True)
+        assert result is residual
+        assert attn_hc.orig_bda_calls == before + 1
         assert len(combine_calls) == 1
-        assert attn_hc.orig_bda_calls == 3
-    finally:
-        handle.remove()
 
-    # 5. Batch > 1 must skip combine_with_next_norm without stashing.
-    res_b2 = torch.zeros(4, 2, 32, dtype=torch.bfloat16).as_subclass(_PretendCudaTensor)
-    attn_hc.fused_h_res_h_post_bda(None, res_b2, h_post, (sub_out, None), 0.0, True, True)
-    assert len(combine_calls) == 1
-    assert attn_hc.orig_bda_calls == 4
+    for key, value in (
+        ("RELAX_QWEN38_HC_FUSED_MIX", "0"),
+        ("RELAX_QWEN38_HC_FUSED_COMBINE", "0"),
+        ("RELAX_QWEN38_HC_TRITON_MIX", "0"),
+        ("RELAX_QWEN38_HC_RECOMPUTE", "1"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setenv(key, value)
+            assert_fallback()
 
-    # 6. Released zero-byte storage on next_norm.weight (numel==32, nbytes==0,
-    #    data_ptr()==0) must skip combine_with_next_norm.
+    with monkeypatch.context() as patch:
+        patch.setattr(mlp_hc.hc_norm.weight, "_megatron_fsdp_model", object(), raising=False)
+        assert_fallback()
+
+    with mlp_hc.input_mix_weight_down.register_forward_pre_hook(lambda m, a: a):
+        assert_fallback()
+
+    assert_fallback(res.expand(-1, 2, -1), h_post.expand(-1, 2, -1), sub_out.expand(-1, 2, -1))
+    assert len(ready_calls) == 1
+
+    # Publication can leave the norm weight misaligned or with released storage.
+    mlp_hc.hc_norm.weight = _PretendCudaParameter(torch.zeros(33, dtype=torch.bfloat16)[1:])
+    assert mlp_hc.hc_norm.weight.data_ptr() % 16 != 0
+    assert_fallback()
+    mlp_hc.hc_norm.weight = _PretendCudaParameter(torch.zeros(32, dtype=torch.bfloat16))
     mlp_hc.hc_norm.weight.untyped_storage().resize_(0)
     assert mlp_hc.hc_norm.weight.numel() == 32
     assert mlp_hc.hc_norm.weight.untyped_storage().nbytes() == 0
-    attn_hc.fused_h_res_h_post_bda(None, res, h_post, (sub_out, None), 0.0, True, True)
-    assert len(combine_calls) == 1
-    assert attn_hc.orig_bda_calls == 5
+    assert_fallback()
