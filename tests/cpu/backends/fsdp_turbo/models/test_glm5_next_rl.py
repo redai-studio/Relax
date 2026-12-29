@@ -779,29 +779,35 @@ def test_glm5_next_unified_shard_p2p_export_descriptor_and_fp32_preservation(tmp
 
 def test_submit_chunk_failure_releases_only_unsent_serialized_packets(monkeypatch) -> None:
     import base64
-    import pickle
+    import gc
+    import io
+    from multiprocessing.reduction import ForkingPickler
 
     wu = _load_weight_update_module()
     deserialized: list[str] = []
 
-    class _RealFileSystemSerializer:
+    class _ForkingFileSystemSerializer:
         @staticmethod
         def serialize(obj, output_str: bool = False):
-            raw = pickle.dumps(obj)
+            buf = io.BytesIO()
+            ForkingPickler(buf).dump(obj)
+            raw = buf.getvalue()
             return base64.b64encode(raw).decode("ascii") if output_str else raw
 
         @staticmethod
         def deserialize(data):
+            raw = base64.b64decode(data) if isinstance(data, str) else data
+            obj = ForkingPickler.loads(raw)
             deserialized.append(data)
-            return pickle.loads(base64.b64decode(data))
+            return obj
 
-    monkeypatch.setattr(wu, "MultiprocessingSerializer", _RealFileSystemSerializer)
+    monkeypatch.setattr(wu, "MultiprocessingSerializer", _ForkingFileSystemSerializer)
 
-    # 3 packets (2 TP slots each) backed by real CPU file_system shared-memory payloads.
-    packets = [
-        [wu._serialize_payload({"flattened_tensor": torch.full((4,), float(i)), "metadata": []}) for _ in range(2)]
-        for i in range(3)
-    ]
+    # 3 packets (2 TP slots each) backed by real PyTorch file_system shared storage.
+    src_tensors = [torch.full((4,), float(i)) for i in range(3)]
+    assert all(not t.is_shared() for t in src_tensors)
+    packets = [[wu._serialize_payload({"flattened_tensor": t, "metadata": []}) for _ in range(2)] for t in src_tensors]
+    assert all(t.is_shared() for t in src_tensors)
 
     waited_refs: list[object] = []
     submitted_packets: list[list[str]] = []
@@ -824,17 +830,35 @@ def test_submit_chunk_failure_releases_only_unsent_serialized_packets(monkeypatc
     with pytest.raises(RuntimeError, match="local Ray submit failed"):
         upd._submit_chunk_to_engine(packets)
 
+    # Drop sender's local tensor references so only serialized refcounts can keep segments alive.
+    del src_tensors
+    gc.collect()
+
     # Packet 0 was already submitted: wait for its ref and do NOT deserialize it locally.
     assert waited_refs == ["ref-0"]
     assert len(submitted_packets) == 1
     assert all(slot not in deserialized for slot in packets[0])
-    # Packets 1 and 2 were never submitted: every slot's reserved shm ref is released once.
+    # Packets 1 and 2 were never submitted: every slot decoded cleanly once and their shared
+    # segments are now unlinked (attempting to re-open must fail).
     assert deserialized == [*packets[1], *packets[2]]
+    for unsent_packet in packets[1:]:
+        with pytest.raises(RuntimeError, match="unable to open shared memory|No such file"):
+            ForkingPickler.loads(base64.b64decode(unsent_packet[0]))
 
-    # Mid-prepare failure (e.g. ENOSPC on a later TP slot) must also release earlier slots.
+    # Simulated receiver consumes both TP slots of submitted packet 0 and sees exact values;
+    # once both slots drop their rebuilt tensors, packet 0's shared segment is unlinked too.
+    received_slots = [ForkingPickler.loads(base64.b64decode(slot)) for slot in submitted_packets[0]]
+    for slot_data in received_slots:
+        torch.testing.assert_close(slot_data["flattened_tensor"], torch.full((4,), 0.0))
+    del received_slots, slot_data
+    gc.collect()
+    with pytest.raises(RuntimeError, match="unable to open shared memory|No such file"):
+        ForkingPickler.loads(base64.b64decode(submitted_packets[0][0]))
+
+    # Mid-prepare failure (e.g. ENOSPC on slot 3 of 4) must also release earlier slots' shm segments.
     deserialized.clear()
     ser_calls = [0]
-    orig_serialize = _RealFileSystemSerializer.serialize
+    orig_serialize = _ForkingFileSystemSerializer.serialize
 
     def _flaky_serialize(obj, output_str: bool = False):
         ser_calls[0] += 1
@@ -860,11 +884,19 @@ def test_submit_chunk_failure_releases_only_unsent_serialized_packets(monkeypatc
     )
     upd._ipc_gather_group = object()
     upd._ipc_gather_src = 0
+    prep_tensor = torch.ones(4)
+    assert not prep_tensor.is_shared()
     with pytest.raises(RuntimeError, match="No space left on device"):
         upd._prepare_chunk_for_engine(
-            [("layers.0.mlp.experts.0.down_proj.weight", torch.ones(4))],
+            [("layers.0.mlp.experts.0.down_proj.weight", prep_tensor)],
             torch.device("cpu"),
             replicated=True,
             replicated_src_slot=0,
         )
+    assert prep_tensor.is_shared()
     assert len(deserialized) == 2
+    leaked_probe = deserialized[0]
+    del prep_tensor
+    gc.collect()
+    with pytest.raises(RuntimeError, match="unable to open shared memory|No such file"):
+        ForkingPickler.loads(base64.b64decode(leaked_probe))
