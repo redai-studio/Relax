@@ -9,9 +9,28 @@ from fastapi import FastAPI
 
 from relax.backends.sglang.genrm_router import GenRMRoute
 from relax.components.base import Base
-from relax.components.genrm import GenerateRequest, GenRM, _RouteCache
+from relax.components.genrm import GenerateRequest, GenRM, _genrm_http_limits, _RouteCache
 from relax.components.rollout_judge_backend import RolloutJudgeBackend
 from relax.utils.genrm_client import GenRMClient
+
+
+def test_genrm_http_limits(monkeypatch):
+    monkeypatch.delenv("GENRM_HTTP_MAX_CONNECTIONS", raising=False)
+    monkeypatch.delenv("GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS", raising=False)
+    limits = _genrm_http_limits(256)
+    assert limits.max_connections == limits.max_keepalive_connections == 2048
+    with pytest.raises(ValueError, match="pool capacity"):
+        _genrm_http_limits(2049)
+
+    monkeypatch.setenv("GENRM_HTTP_MAX_CONNECTIONS", "3072")
+    monkeypatch.setenv("GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS", "256")
+    limits = _genrm_http_limits(3072)
+    assert (limits.max_connections, limits.max_keepalive_connections) == (3072, 256)
+    with pytest.raises(ValueError, match="pool capacity"):
+        _genrm_http_limits(3073)
+    monkeypatch.setenv("GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS", "3073")
+    with pytest.raises(ValueError, match="KEEPALIVE"):
+        _genrm_http_limits(256)
 
 
 def _set_vision_router(replica):
