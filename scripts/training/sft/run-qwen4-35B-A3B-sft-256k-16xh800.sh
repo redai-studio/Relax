@@ -154,9 +154,9 @@ env = {
     "QWEN38_DOSA_INTERVAL_CONFIG": json.dumps({
         "coarse_rows": 128,
         "coarse_keys": 128,
-        "chunk_rows": 1024,
+        "chunk_rows": 2048,
         "compact_tile": 1024,
-        "refine_tile": 64,
+        "refine_tile": 128,
         "capacity": 256,
         "half_scores": True,
         "boundary_reuse_topk": True,
