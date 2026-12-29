@@ -14,6 +14,10 @@ from megatron.bridge.models.glm_moe_dsa.glm5_bridge import GLM5Bridge
 from megatron.bridge.models.glm_moe_dsa.glm5_provider import GLM5ModelProvider, split_glm_pattern
 from megatron.core.transformer.spec_utils import ModuleSpec
 
+from relax.engine.sft.runtime import is_sft_mode
+from relax.models.glm53_flash import validate_fused_projections
+from relax.utils.env import Envs
+
 from .config import GlmLoopConfig
 from .model import GlmLoopModel, LoopAttention, LoopStack
 
@@ -46,6 +50,18 @@ class GlmLoopProvider(GLM5ModelProvider):
             )
         if args.qkv_format != "thd" or args.enable_mtp_training:
             raise ValueError("GLM-5.4 requires packed THD without MTP training")
+        if is_sft_mode(args) and Envs.RELAX_GLM54_SHARED_EXPERT_WEIGHT_GATHER:
+            from megatron.core.tensor_parallel import layers
+
+            validate_fused_projections(args)
+            # KPool > 1 would also switch the attention projections to the GLM Flash path.
+            if self.dsa_indexer_kpool != 1 or not self.moe_shared_expert_overlap or not self.sequence_parallel:
+                raise ValueError(
+                    "GLM-5.4 weight gather requires KPool 1, shared expert overlap and sequence parallelism"
+                )
+            if not hasattr(layers, "GatheredWeightLinear"):
+                raise ValueError("GLM-5.4 weight gather requires the GLM Flash Megatron patch")
+            self._relax_tp_weight_gather = True
         args.needs_cpu_image_grid = self.vision_dp_when_tp and self.tensor_model_parallel_size > 1
         args.hybrid_layer_pattern = self.hybrid_layer_pattern
 
