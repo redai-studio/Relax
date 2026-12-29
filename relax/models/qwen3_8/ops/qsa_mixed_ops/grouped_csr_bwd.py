@@ -12,6 +12,8 @@ by splitting backward into:
    resident per 32-token KV tile, batches ``BQ`` queries into 32- or 64-row MMA
    tiles, writes directly via ``tl.store`` for normal tiles, and uses bounded
    Split-Q only for hot sink tiles exceeding ``split_threshold`` queries.
+   Optional query windows build separate CSR ranges for locality, accumulating
+   each window into the same FP32 dK/dV with atomics.
 """
 
 from __future__ import annotations
@@ -154,6 +156,7 @@ def _load_triton_kernels():
         BK: tl.constexpr,
         IS_SCATTER: tl.constexpr,
         PACKED: tl.constexpr,
+        QUERY_WINDOW: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
         row_i32 = row.to(tl.int32)
@@ -202,6 +205,8 @@ def _load_triton_kernels():
 
             is_tail = valid & ~same_next
             safe_tile = tl.where(is_tail, tile_cur, 0).to(tl.int64)
+            if QUERY_WINDOW:
+                safe_tile += (row // QUERY_WINDOW) * tl.cdiv(T_KV, 32)
             if IS_SCATTER:
                 ones_i64 = tl.full((BK,), 1, tl.int64)
                 pos = tl.atomic_add(WRITE_PTRS + safe_tile, ones_i64, mask=is_tail, sem="relaxed")
@@ -305,6 +310,7 @@ def _load_triton_kernels():
         BQ: tl.constexpr,
         BM: tl.constexpr,
         EXACT_G: tl.constexpr,
+        WINDOWED: tl.constexpr,
         SCALE: tl.constexpr,
         BF16_PRODUCTS: tl.constexpr,
     ):
@@ -333,6 +339,9 @@ def _load_triton_kernels():
 
         kv_local = tl.arange(0, 32)
         kv_bits = kv_local.to(tl.uint32)
+        # All query windows contribute to the same KV gradient tiles.
+        if WINDOWED:
+            tile_id = tile_id % tl.cdiv(T_KV, 32)
         kv_idx = tile_id * 32 + kv_local.to(tl.int64)
         kv_valid = kv_idx < T_KV
         d = tl.arange(0, D)
@@ -393,7 +402,7 @@ def _load_triton_kernels():
                 dk_acc += tl.dot(tl.trans(ds), q_blk.to(tl.float32), input_precision="tf32x3")
                 dv_acc += tl.dot(tl.trans(p), do_blk.to(tl.float32), input_precision="tf32x3")
 
-        if use_split:
+        if use_split | WINDOWED:
             tl.atomic_add(DK + kv_ptr, dk_acc, mask=kv_valid[:, None], sem="relaxed")
             tl.atomic_add(DV + kv_ptr, dv_acc, mask=kv_valid[:, None], sem="relaxed")
         else:
@@ -418,10 +427,14 @@ def build_token_kv_tile_csr(indices: torch.Tensor, num_kv_tokens: int) -> TokenK
     return _build_csr_cuda(indices, num_kv_tokens, packed=False)
 
 
-def _build_csr_cuda(indices: torch.Tensor, num_kv_tokens: int, *, packed: bool) -> TokenKVTileCSR:
+def _build_csr_cuda(
+    indices: torch.Tensor, num_kv_tokens: int, *, packed: bool, query_window: int = 0
+) -> TokenKVTileCSR:
     t_q, s = indices.shape
     device = indices.device
     n_tiles = max(1, (num_kv_tokens + TILE_KV - 1) // TILE_KV)
+    if query_window:
+        n_tiles *= (t_q + query_window - 1) // query_window
     if t_q == 0 or s == 0:
         return TokenKVTileCSR(
             tile_offsets=torch.zeros(n_tiles + 1, dtype=torch.int64, device=device),
@@ -447,6 +460,7 @@ def _build_csr_cuda(indices: torch.Tensor, num_kv_tokens: int, *, packed: bool) 
         BK=_CSR_SCAN_BK,
         IS_SCATTER=False,
         PACKED=packed,
+        QUERY_WINDOW=query_window,
         num_warps=4,
     )
 
@@ -470,6 +484,7 @@ def _build_csr_cuda(indices: torch.Tensor, num_kv_tokens: int, *, packed: bool) 
         BK=_CSR_SCAN_BK,
         IS_SCATTER=True,
         PACKED=packed,
+        QUERY_WINDOW=query_window,
         num_warps=4,
     )
     return TokenKVTileCSR(
@@ -685,7 +700,9 @@ def csr_grouped_backward(
         num_stages=dq_num_stages,
     )
 
-    csr = _build_csr_cuda(indices, t_kv, packed=reuse)
+    window = Envs.RELAX_QWEN38_QSA_GROUPED_CSR_QUERY_WINDOW
+    window = window if 0 < window < t_q else 0
+    csr = _build_csr_cuda(indices, t_kv, packed=reuse, query_window=window)
     dk = torch.zeros_like(k, dtype=torch.float32)
     dv = torch.zeros_like(v, dtype=torch.float32)
 
@@ -718,6 +735,7 @@ def csr_grouped_backward(
         BQ=bq,
         BM=bm,
         EXACT_G=exact_g,
+        WINDOWED=bool(window),
         SCALE=scale,
         BF16_PRODUCTS=bf16_products,
         num_warps=dkv_warps,

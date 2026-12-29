@@ -154,6 +154,15 @@ def test_csr_grouped_backward_triton_cuda_nonpow2_unsorted_and_unaligned(
     )
 
 
+def test_csr_grouped_backward_query_windows_share_kv_gradients(monkeypatch: pytest.MonkeyPatch) -> None:
+    # All windows hit tile 0. The final partial window writes that tile without split-Q.
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_REUSE_PDS", "1")
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CSR_QUERY_WINDOW", "16")
+    _assert_matches_atomic(
+        monkeypatch, t_q=37, t_kv=512, hq=16, hk=2, bf16_products=True, split_threshold=8, unsorted=False
+    )
+
+
 def test_csr_grouped_backward_triton_cuda_masks_inactive_v_nan(monkeypatch: pytest.MonkeyPatch) -> None:
     torch.manual_seed(7)
     device = torch.device("cuda")
