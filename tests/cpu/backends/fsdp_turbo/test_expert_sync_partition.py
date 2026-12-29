@@ -307,6 +307,23 @@ def test_ep_group_aligned_layout_streams_all_local_experts(gloo_world, expert_st
     torch.testing.assert_close(tensors["layers.3.mlp.experts.3.gate_proj.weight"], w13_data[3, :2])
 
 
+def test_ep_local_buckets_keep_each_projection_whole_across_byte_limit(gloo_world, expert_stream_iter) -> None:
+    params, gate_up, down = _fused_expert_params(dtype=torch.float32)
+    # Each projection exceeds this limit. The engine rewrites the complete
+    # packed allocation and must never see a partial projection.
+    w13, w2 = expert_stream_iter(
+        lambda: iter(params), 64, torch.device("cpu"), target_dtype=torch.bfloat16, whole_projection=True
+    )
+    for expert in range(8):
+        prefix = f"layers.3.mlp.experts.{expert}"
+        assert w13[2 * expert][0] == f"{prefix}.gate_proj.weight"
+        assert w13[2 * expert + 1][0] == f"{prefix}.up_proj.weight"
+        assert w2[expert][0] == f"{prefix}.down_proj.weight"
+    actual_gate_up = torch.stack([row for _, row in w13]).view_as(gate_up)
+    torch.testing.assert_close(actual_gate_up, gate_up.bfloat16(), rtol=0, atol=0)
+    torch.testing.assert_close(torch.stack([row for _, row in w2]), down.bfloat16(), rtol=0, atol=0)
+
+
 def test_uncovered_rank_joins_expert_stream_without_engine(gloo_world, monkeypatch):
     """A rank colocated with a GenRM engine runs the expert stream, not an
     error, and submits nothing.

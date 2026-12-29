@@ -375,6 +375,7 @@ class ConsistencyAuditSession:
         post_baseline: Callable[[], None] | None = None,
         baseline_log_suffix: str = "",
         zero_draft: bool | Sequence[bool] = False,
+        partial_update: bool = False,
     ) -> ConsistencyAuditSession:
         t_audit0 = time.monotonic()
         zero_cmds: tuple[list[tuple[str, torch.Tensor]], ...] = ()
@@ -387,18 +388,23 @@ class ConsistencyAuditSession:
                 flags = []
             else:
                 flags = [bool(flag) for flag in zero_draft]
+            if partial_update and any(flags):
+                init_err = "Partial Shard P2P audits cannot reset draft models"
             if init_err is None:
-                zero_target = encode_command("zero_params")
+                zero_target = encode_command("zero_params", {"updated_only": True} if partial_update else None)
                 zero_both = encode_command("zero_params", {"zero_draft": True})
                 zero_cmds = tuple(zero_both if flag else zero_target for flag in flags)
         _raise_if_any_rank_failed(init_err, gloo_group, f"{label} consistency audit invalid zero_draft")
+        # Record the destinations on the native pass, then clear just those
+        # on the replay pass. Full audits still reset both passes.
+        prepare = (encode_command("record_native_targets"),) * len(zero_cmds) if partial_update else zero_cmds
         _dispatch_control_items(
-            list(zip(engines, zero_cmds, strict=True)) if rank == 0 else (),
+            list(zip(engines, prepare, strict=True)) if rank == 0 else (),
             rank=rank,
             gloo_group=gloo_group,
             rpc_launcher=rpc_launcher,
             rpc_waiter=rpc_waiter,
-            context=f"{label} consistency audit pre-native zero_params failed",
+            context=f"{label} consistency audit preparation failed",
         )
         run_native_sync()
         native_fps = dispatch_control_all(

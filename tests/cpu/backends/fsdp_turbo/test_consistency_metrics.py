@@ -2,6 +2,7 @@
 """Step-log naming: the p99 key is a max over per-microbatch p99s."""
 
 import json
+import math
 
 import pytest
 import torch
@@ -61,6 +62,21 @@ def test_low_variance_identical_logprobs_have_pearson_one(shared: bool) -> None:
 
     assert metrics["train_rollout_logprob_pearson"] == pytest.approx(1.0)
     assert metrics["train_rollout_prob_pearson"] == pytest.approx(1.0)
+
+
+def test_consistency_metrics_weight_each_valid_response_token_equally() -> None:
+    # The first position occurs twice and later positions once. A mean of
+    # position-bucket means would give 1.5 instead of the token mean of 1.
+    metrics = _consistency_micro_metrics(
+        [torch.tensor([0.0, -3.0, -100.0]), torch.tensor([-1.0])],
+        [torch.tensor([0.0, 0.0, -1.0]), torch.tensor([-1.0])],
+        [torch.tensor([1.0, 1.0, 0.0]), torch.tensor([1.0])],
+        microbatch=[0, 1],
+        rollout_id=None,
+    )
+    finalize_consistency_metrics(metrics)
+    assert metrics["train_rollout_logprob_abs_diff"] == pytest.approx(1.0)
+    assert metrics["train_rollout_prob_abs_diff"] == pytest.approx((1 - math.exp(-3)) / 3)
 
 
 class _CaptureLogger:

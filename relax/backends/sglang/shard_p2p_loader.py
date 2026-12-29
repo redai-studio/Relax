@@ -1278,6 +1278,12 @@ def _run_native_post_load_refresh(model: torch.nn.Module) -> None:
     lang = getattr(model, "language_model", model)
     if getattr(lang, "_relax_defer_post_load", False):
         return
+    # A V4.1 online bucket already refreshes sinks and mHC and finalizes Engram.
+    # An empty full load would report every directly updated weight as missing.
+    load_bucket = getattr(model, "load_npu_weight_bucket", None)
+    if callable(load_bucket) and getattr(getattr(model, "config", None), "model_type", None) == "deepseek_v41":
+        load_bucket([])
+        return
     post_load = getattr(model, "post_load_weights", None)
     has_post_load = callable(post_load)
     if has_post_load:
@@ -1538,15 +1544,28 @@ def _zero_model_params(model: torch.nn.Module, *, has_accel: bool) -> int:
     return count
 
 
-def _handle_zero_params(model: torch.nn.Module, tp_rank: int, *, zero_draft: bool = False) -> dict[str, Any]:
-    """Zero all CUDA/NPU model parameters in-place before Shard P2P consistency-
+def _handle_zero_params(
+    model: torch.nn.Module, tp_rank: int, *, zero_draft: bool = False, updated_only: bool = False
+) -> dict[str, Any]:
+    """Zero selected CUDA/NPU model parameters in-place before Shard P2P consistency-
     check pass (preserving CPU-offloaded host tables untouched by Shard P2P and
     restoring MXFP4 pristine synthetic biases / `_UE8M0_ONE` scale padding that
     native loading does not overwrite)."""
     active_models = (model, *(getattr(model, "_relax_shard_p2p_draft_models", ()) or ())) if zero_draft else (model,)
     accel_types = {p.device.type for m in active_models for _, p in m.named_parameters() if _is_accel_device(p.device)}
     has_accel = bool(accel_types)
-    count = sum(_zero_model_params(m, has_accel=has_accel) for m in active_models)
+    if updated_only:
+        # Frozen V4.1 assets have no sender. Clear exactly the parameters that
+        # the native loader wrote, so a missing direct write remains visible.
+        targets = model.__dict__.pop("_relax_native_targets", None)
+        valid = (p for p in model.parameters() if not has_accel or _is_accel_device(p.device))
+        if not targets or not targets.issubset(valid):
+            raise RuntimeError("Missing or invalid native destinations for partial Shard P2P audit")
+        for param in targets:
+            param.detach().zero_()
+        count = len(targets)
+    else:
+        count = sum(_zero_model_params(m, has_accel=has_accel) for m in active_models)
     for dev_type in accel_types:
         _accel_module(dev_type).synchronize()
     return {"tp_rank": tp_rank, "zeroed": count}
@@ -1574,8 +1593,13 @@ def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]])
             reply = _handle_fingerprints(model, tp_rank)
             reply["pp_rank"] = pp_rank
             reply["local_rank"] = local_rank
+        elif op == "record_native_targets":
+            model._relax_native_targets = set()
+            reply = {"tp_rank": tp_rank, "recording": True}
         elif op == "zero_params":
-            reply = _handle_zero_params(model, tp_rank, zero_draft=bool(cmd.get("zero_draft", False)))
+            reply = _handle_zero_params(
+                model, tp_rank, zero_draft=bool(cmd.get("zero_draft")), updated_only=bool(cmd.get("updated_only"))
+            )
         elif op == "retire":
             state = getattr(model, "_relax_shard_p2p_state", None)
             if state is not None:
