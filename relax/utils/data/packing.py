@@ -11,8 +11,12 @@ def needs_unsplit_forward(args: Namespace, has_mm_inputs: bool = False) -> bool:
     ranks."""
     if getattr(args, "mimo_local_image_cp", False):
         return False
+    uses_unsplit_forward = getattr(args, "uses_unsplit_forward", False)
+    # Whole-document CP needs a global row even with a separate vision packer.
+    if getattr(args, "global_packed_thd_cp", False) and uses_unsplit_forward:
+        return True
     return not getattr(args, "multimodal_input_packer_path", None) and (
-        has_mm_inputs or getattr(args, "is_vl_model", False) or getattr(args, "uses_unsplit_forward", False)
+        has_mm_inputs or getattr(args, "is_vl_model", False) or uses_unsplit_forward
     )
 
 
@@ -26,7 +30,6 @@ def padded_token_budget(max_tokens: int, pad_size: int) -> int:
 
 
 def vl_cp_document_alignment(args: Namespace, tp_size: int, cp_size: int) -> int:
-    # The Qwen3.8 SFT recipes need a complete MXFP8 tile per local shard.
     local_rows = 32 if args.qwen38_sft_mok_packing else 2
     # Model-provided alignment applies to the full local shard.
     unsplit_alignment = getattr(args, "unsplit_token_alignment", 1)

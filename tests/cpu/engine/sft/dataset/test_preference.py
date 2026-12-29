@@ -28,12 +28,12 @@ class _FakeTokenizer:
         self,
         messages,
         *,
-        tools=None,  # noqa: ARG002
-        tokenize=True,  # noqa: ARG002
-        return_tensors=None,  # noqa: ARG002
+        tools=None,
+        tokenize=True,
+        return_tensors=None,
         return_dict=False,
         return_assistant_tokens_mask=False,
-        **kwargs,  # noqa: ARG002
+        **kwargs,
     ):
         ids: list[int] = []
         masks: list[int] = []

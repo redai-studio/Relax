@@ -119,7 +119,6 @@ def _try_align_box(lines, start, end, left_col, all_boxes):
 
     Returns ``True`` if any line was modified.
     """
-
     edges = {}  # line_idx → ("border"|"middle", col)
 
     # top border — first ┐ after ┌

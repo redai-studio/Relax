@@ -231,6 +231,8 @@ class PreferenceStreamingDataset:
         self.oversize_strategy = oversize_strategy
         self.oversize_custom_fn = oversize_custom_fn
         self.reader = _build_reader(path)
+        if getattr(self.reader, "raw_text_sources", None):
+            raise ValueError("Preference training does not support raw_text sources")
         self.index_manager = IndexManager(len(self.reader), seed=seed)
         self.tokenizer = tokenizer
         self.prompt_key = prompt_key

@@ -2,7 +2,6 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Optional
 
 import torch.nn.functional as F
 from megatron.bridge.models.gpt_provider import GPTModelProvider
@@ -38,7 +37,7 @@ class DotsOCRModelProvider(GPTModelProvider):
     language_max_sequence_length: int = 131072
     image_token_id: int = 151665
     video_token_id: int = 151656
-    vision_config: Optional[DotsVisionConfig] = None
+    vision_config: DotsVisionConfig | None = None
 
     freeze_language_model: bool = False
     freeze_vision_model: bool = False

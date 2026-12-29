@@ -55,7 +55,7 @@ def test_grouped_backward_storage_and_tail(lengths, used):
         if inactive:
             counts[0, group] = 0
     ids, counts = ids.unsqueeze(1), counts.unsqueeze(1)
-    cu = torch.tensor([0] + list(accumulate(lengths)), dtype=torch.int64).npu()
+    cu = torch.tensor([0, *list(accumulate(lengths))], dtype=torch.int64).npu()
     actual = ops.backward(
         q.npu(),
         k.npu(),

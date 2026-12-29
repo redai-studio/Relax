@@ -1,5 +1,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 import torch
 
@@ -84,16 +87,49 @@ def test_replay_isolates_interleaved_microbatches_and_repeated_backward(monkeypa
     assert patch._active_tape.get() is None
 
 
-def test_replay_resets_context_after_exception(monkeypatch):
-    import sys
-    from types import ModuleType
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="QSA FlexMask replay requires CUDA")
+@pytest.mark.parametrize("is_thd", [False, True])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_cp1_mask_replay_is_scoped_to_each_checkpoint(monkeypatch, is_thd, enabled):
+    from megatron.core.transformer.experimental_attention_variant import qsa
 
-    from tests.cpu.backends.megatron.test_qsa_flex_mask_replay import _load_functions
+    from relax.models.qwen3_8 import qsa_block_mask, qsa_cp
 
-    patch = ModuleType("qsa_replay_exception_test")
-    monkeypatch.setitem(sys.modules, patch.__name__, patch)
-    _load_functions("qsa_cp.py", {"_ReplayTape", "_cached", "_with_replay"}, patch.__dict__)
-    patch._active_tape = patch.ContextVar("test_exception_tape", default=None)
+    monkeypatch.setenv("RELAX_QWEN38_QSA_RECOMPUTE_REPLAY", "1" if enabled else "0")
+    build = Mock(wraps=qsa_block_mask._build_sparse_block_mask)
+    attention = Mock(wraps=qsa._compiled_flex_attention())
+    monkeypatch.setattr(qsa_block_mask, "_build_sparse_block_mask", build)
+    monkeypatch.setattr(qsa, "_compiled_flex_attention", lambda: attention)
+
+    selection = _selection((128,), "sparse")
+    owner = SimpleNamespace(softmax_scale=32**-0.5)
+    query = torch.randn((128, 2, 32) if is_thd else (128, 1, 2, 32), device="cuda", dtype=torch.bfloat16)
+
+    def forward():
+        return qsa_block_mask._sparse_flex_forward(owner, query, query, query, selection, is_thd)
+
+    # Interleave two checkpoints of the same layer and replay in reverse order.
+    first = qsa_cp._with_replay(forward)
+    second = qsa_cp._with_replay(forward)
+    first_out, second_out = first(), second()
+    torch.testing.assert_close(second(), second_out)
+    torch.testing.assert_close(first(), first_out)
+    assert build.call_count == (2 if enabled else 4)
+    assert qsa_cp._active_tape.get() is None
+
+    forward()
+    forward()
+    masks = [call.kwargs["block_mask"] for call in attention.call_args_list]
+    a, b, b_replay, a_replay, outside1, outside2 = masks
+    assert a is not b
+    assert (a_replay is a) == enabled
+    assert (b_replay is b) == enabled
+    assert outside1 is not outside2
+    assert len({id(mask) for mask in masks}) == (4 if enabled else 6)
+
+
+def test_replay_resets_context_after_exception():
+    from relax.models.qwen3_8 import qsa_cp as patch
 
     def fail():
         raise ValueError("expected")

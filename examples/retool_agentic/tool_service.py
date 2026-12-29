@@ -13,9 +13,9 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
 
 from examples.retool_agentic.landlock_service import local_service
 from examples.retool_agentic.sandbox import SandboxClient

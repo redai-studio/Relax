@@ -11,9 +11,6 @@ import torch
 from relax.utils.training import tensor_backuper
 
 
-pytest.importorskip("megatron.core")
-
-
 @pytest.fixture
 def snapshots(monkeypatch):
     # Exercise real CPU storage/copies without allocating CUDA or pinned memory.

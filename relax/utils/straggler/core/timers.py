@@ -14,9 +14,13 @@ the adapter's business (``megatron_adapter``).
 from __future__ import annotations
 
 from time import perf_counter
-from typing import Any, Callable, Mapping, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from relax.utils.straggler.core.stats import FIELD_INDEX
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
 
 
 class EventSink(Protocol):
