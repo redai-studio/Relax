@@ -18,6 +18,8 @@ The GenRM (Generative Reward Model) service provides LLM-based response evaluati
 
 For a fixed pool of judges, the GenRM Serve deployment selects an instance by the request body's `route_key`. Each `GenRMManager` owns its engines, memory offload and onload, recovery, shutdown and one SGLang Router. Use the Relax image with the existing `--genrm-model-path` or `--genrm-instances` configuration. The manager starts routing automatically. You can skip the standalone `relay` and `serve` commands below.
 
+For source installations, fixed pools and standalone `serve` require `sglang-router>=0.3.2` to assign new routing keys by load. The Relax image already includes a compatible build.
+
 - `POST /generate` retains its request and response formats. Serve templates and tokenizes text. The engine handles image inputs.
 - `POST /v1/chat/completions` accepts non-streaming OpenAI chat requests. Omit `model` or use the selected instance's served name. Use `X-SMG-Routing-Key` for replica affinity.
 - Each engine runs one relay on its HTTP head. The native router assigns new keys to a least-loaded engine and attention DP rank. The relay translates the rank into a header for chat. Text generation uses `routed_dp_rank`. The manager keeps the cached HTTP endpoint bound during offload and engine recovery. It returns 503 while forwarding is paused. On recovery it starts a loopback router with a fresh internal key, checks which process owns the listener, and resumes forwarding once all replicas have registered.
@@ -75,9 +77,9 @@ The example publishes status, conditions, and scale history at `/autoscaler-genr
 
 ## Standalone OpenAI routing
 
-For a pool of independently served SGLang judges, `relax.backends.sglang.genrm_router` exposes non-streaming `POST /v1/chat/completions`. This deployment runs separately from Ray Serve. Use the native SGLang Router shipped in the Relax image. All engines in a pool must serve the same model alias and have the same number of routable data-parallel ranks.
+For a pool of independently served SGLang judges, `relax.backends.sglang.genrm_router` exposes non-streaming `POST /v1/chat/completions`. This deployment runs separately from Ray Serve. Use the native router in the Relax image or install `sglang-router>=0.3.2` on the gateway. All engines in a pool must serve the same model alias and have the same number of routable data-parallel ranks.
 
-Relays verify the DP width in `/server_info` during registration. Before forwarding each request, the relay checks the current `served_model_name` from the local engine’s `/model_info`, falling back to `model_path`. Missing metadata or a mismatched model blocks the request. Use distinct served names for different checkpoints. The router keeps health checks enabled and disables the circuit breaker that counts client 4xx responses as worker failures.
+Relays verify the DP width in `/server_info` during registration. Older engines report the routing width in `dp_size`, while SGLang v1 can report it separately in `attn_dp_size`. After validation the relay advertises the effective width to the router in `dp_size`. Before forwarding each request, the relay checks the current `served_model_name` from the local engine’s `/model_info`, falling back to `model_path`. Missing metadata or a mismatched model blocks the request. Use distinct served names for different checkpoints. The router keeps health checks enabled and disables the circuit breaker that counts client 4xx responses as worker failures.
 
 Set `GENRM_ROUTER_API_KEY` to the same private value on the gateway and relays. Set a separate `GENRM_CLIENT_API_KEY` on the gateway for clients. If omitted, the gateway uses the router key. A relay can use `GENRM_ENGINE_API_KEY` to authenticate to its own engine. Keep engine and router ports private and use a trusted network for the relays.
 

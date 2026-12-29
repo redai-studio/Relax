@@ -102,7 +102,9 @@ async def test_relay_filters_discovery_and_rejects_invalid_rank_before_forwardin
             assert (await client.get("/server_info")).status == 403
             headers = {"Authorization": f"Bearer {key}"}
             response = await client.get("/server_info", headers=headers)
-            assert await response.json() == {"dp_size": 1, "attn_dp_size": 2, "served_model_name": MODEL}
+            assert await response.json() == {"dp_size": 2, "attn_dp_size": 1, "served_model_name": MODEL}
+            model_info = await client.get("/model_info", headers=headers)
+            assert await model_info.json() == {"dp_size": 1, "attn_dp_size": 2, "served_model_name": MODEL}
             for fields in (
                 {},
                 {"data_parallel_rank": True},
@@ -222,7 +224,7 @@ async def test_relay_rejects_inconsistent_dp_width_at_registration(widths, statu
             response = await worker.get("/server_info", headers={"api-key": key})
             assert response.status == status
             if status == 200:
-                assert await response.json() == {**widths, "model_path": MODEL}
+                assert await response.json() == {"dp_size": 2, "attn_dp_size": 1, "model_path": MODEL}
 
 
 async def test_generate_converts_legacy_rank_without_dropping_request_fields():

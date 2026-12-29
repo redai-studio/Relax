@@ -36,6 +36,7 @@ from relax.backends.sglang import genrm_router
 from relax.backends.sglang.sglang_engine import GenRMEngine
 from relax.distributed.ray.genrm import GenRMManager, _is_engine_dead
 from relax.distributed.ray.multi_engine_manager import MultiEngineManager
+from relax.utils.async_utils import run
 
 
 def _ray_task_error(cause: BaseException) -> BaseException:
@@ -241,19 +242,40 @@ def test_router_rejects_incompatible_heads(monkeypatch, other_model, other_dp):
         manager.get_genrm_route()
 
 
+def test_genrm_router_checks_manual_assignment_before_launch(monkeypatch):
+    from sglang_router import launch_router
+    from sglang_router.router import Router
+
+    def build():
+        return genrm_router.router_args(
+            ["http://127.0.0.1:31018"], api_key=secrets.token_hex(), port=31020, prometheus_port=31021, timeout=30
+        )
+
+    # Construct the native router with the installed wheel, without binding any ports.
+    assert isinstance(Router.from_args(build()), Router)
+
+    # 0.3.1 accepts max_idle_secs but lacks assignment_mode.
+    def legacy_args(*, max_idle_secs=0, **kwargs):
+        raise AssertionError("Incompatible RouterArgs must be rejected before construction")
+
+    monkeypatch.setattr(launch_router, "RouterArgs", legacy_args)
+    with pytest.raises(RuntimeError, match=r"sglang-router>=0\.3\.2.*assignment_mode"):
+        build()
+
+
 @pytest.mark.asyncio
 async def test_native_router_rebuilds_from_live_heads(monkeypatch):
     """Run the native router and real GenRM relays. Only Ray RPCs and inference are local stand-ins."""
     manager = _local_manager(monkeypatch)
     received = []
 
-    def backend():
+    def backend(**widths):
         async def info(request):
             return web.json_response(
                 {
                     "served_model_name": "judge",
                     "model_path": "judge",
-                    "dp_size": 2,
+                    **widths,
                     "tp_size": 2,
                     "is_generation": True,
                 }
@@ -285,9 +307,9 @@ async def test_native_router_rebuilds_from_live_heads(monkeypatch):
         ]
 
     async with (
-        backend() as first,
-        backend() as old,
-        backend() as new,
+        backend(dp_size=1, attn_dp_size=2) as first,
+        backend(dp_size=2) as old,
+        backend(dp_size=2) as new,
         httpx.AsyncClient(trust_env=False, timeout=10) as client,
     ):
         manager.all_engines = group(first) + group(old)
@@ -316,6 +338,16 @@ async def test_native_router_rebuilds_from_live_heads(monkeypatch):
             assert not manager._router.running
             degraded = await asyncio.to_thread(manager.get_genrm_route)
             assert degraded.engine_urls == route.engine_urls[:1]
+
+            # Only the SGLang v1 head remains. Inspect the native router's actual
+            # registrations on the event loop that owns its authenticated session.
+            async def registered_ranks():
+                async with manager._router._backend.get("/workers") as response:
+                    response.raise_for_status()
+                    workers = (await response.json())["workers"]
+                    return sorted(w["url"].rsplit("@", 1)[-1] for w in workers if w["is_healthy"])
+
+            assert await asyncio.to_thread(run, registered_ranks()) == ["0", "1"]
 
             def rebuild(ranks):
                 assert ranks == [2, 3]

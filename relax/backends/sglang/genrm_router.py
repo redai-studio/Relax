@@ -19,6 +19,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
+from inspect import signature
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -78,8 +79,14 @@ def _base_url(url: str) -> str:
 def router_args(
     worker_urls: list[str], *, api_key: str, port: int, prometheus_port: int, timeout: int
 ) -> "RouterArgs":
-    """Configure the Relax image's native router for a pool of replicas."""
+    """Configure a native router for a fixed GenRM pool or standalone gateway."""
     from sglang_router.launch_router import RouterArgs
+
+    missing = {"assignment_mode", "max_idle_secs"} - signature(RouterArgs).parameters.keys()
+    if missing:
+        raise RuntimeError(
+            f"GenRM routing requires sglang-router>=0.3.2. RouterArgs lacks {', '.join(sorted(missing))}."
+        )
 
     return RouterArgs(
         host="127.0.0.1",
@@ -413,6 +420,9 @@ def create_relay(
                 or (replicas, attention) not in ((1, dp_size), (dp_size, 1))
             ):
                 raise web.HTTPServiceUnavailable(text="Inconsistent GenRM DP width")
+            # Stock 0.3.2 discovers ranks from dp_size alone. The Relax build
+            # also accepts this layout, with no second factor of attention DP.
+            data.update(dp_size=dp_size, attn_dp_size=1)
         # Never register engine credentials or its full launch configuration.
         return web.json_response({k: data[k] for k in _DISCOVERY_FIELDS if k in data})
 
