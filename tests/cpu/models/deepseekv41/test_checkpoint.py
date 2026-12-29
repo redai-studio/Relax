@@ -152,6 +152,12 @@ def test_turbo_policy_checks_frozen_base_after_model_path_override(tmp_path: Pat
     args.debug_rollout_only = True
     configure_policy(args, {"model_path": str(other)})
 
+    # Only the Actor resolves the S3 URI to its local cache.
+    args.hf_checkpoint = "s3://bucket/actor"
+    args.debug_rollout_only = False
+    with pytest.raises(ValueError, match="frozen base"):
+        configure_policy(args, {"model_path": str(other)})
+
 
 def test_cpu_engram_alone_cannot_preserve_offloaded_vision_policy(tmp_path: Path) -> None:
     from relax.backends.sglang.deepseekv41.launch import configure_policy
