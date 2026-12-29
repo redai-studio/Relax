@@ -9,8 +9,10 @@ import pytest
 import torch
 
 
-@pytest.mark.parametrize("bf16_products,override", [(True, False), (True, True), (False, True)])
-def test_backward_launch_override_preserves_forward(monkeypatch, bf16_products, override):
+@pytest.mark.parametrize(
+    "bf16_products,override,block_k", [(True, False, 64), (True, False, 16), (True, True, 64), (False, True, 64)]
+)
+def test_backward_launch_override_preserves_forward(monkeypatch, bf16_products, override, block_k):
     from relax.models.qwen3_8.ops.qsa_mixed_ops import grouped
 
     calls = []
@@ -40,13 +42,17 @@ def test_backward_launch_override_preserves_forward(monkeypatch, bf16_products, 
     indices = torch.full((7, 2052), -1, dtype=torch.int32)
     ctx = SimpleNamespace(needs_input_grad=(True, True, True, False, False, False, False, False))
     ctx.save_for_backward = lambda *values: setattr(ctx, "saved_tensors", values)
-    out = grouped._Grouped.forward(ctx, q, kv, kv, indices, 0.0625, bf16_products, 64, None)
+    out = grouped._Grouped.forward(ctx, q, kv, kv, indices, 0.0625, bf16_products, block_k, None)
     grads = grouped._Grouped.backward(ctx, torch.ones_like(out))
     forward, backward = calls
     assert forward[0] == "forward" and backward[0] == "backward"
-    assert (forward[2]["BK"], forward[2]["num_warps"], forward[2]["num_stages"]) == (64, 4, 1 if bf16_products else 3)
+    assert (forward[2]["BK"], forward[2]["num_warps"], forward[2]["num_stages"]) == (
+        block_k,
+        4,
+        1 if bf16_products else 3,
+    )
     assert (backward[2]["BK"], backward[2]["num_warps"], backward[2]["num_stages"]) == (
-        32 if override and bf16_products else 64,
+        32 if override and bf16_products else block_k,
         4,
         3 if override or not bf16_products else 1,
     )
@@ -153,10 +159,18 @@ def test_selector_rejects_geometry_before_compiled_kernel(monkeypatch, selector_
         selector.forward(model, hidden, freqs, output_format="ids")
 
 
-def test_grouped_forward_bf16_out_strided_kv_and_launch_defaults(monkeypatch):
-    """Verify unset new env vars keep FP32 out and contiguous KV, while opt-in
-    flags allocate BF16 out and keep strided split KV views."""
-    from relax.models.qwen3_8.ops.qsa_mixed_ops import grouped
+@pytest.mark.parametrize(
+    ("major", "bf16_products", "forward_launch", "dkv_launch"),
+    [
+        (9, True, (32, 4, 2), (64, 4)),
+        (8, True, (64, 4, 1), (0, 0)),
+        (9, False, (64, 4, 3), (64, 4)),
+    ],
+)
+def test_grouped_forward_bf16_out_strided_kv_and_launch_defaults(
+    monkeypatch, major, bf16_products, forward_launch, dkv_launch
+):
+    from relax.models.qwen3_8.ops.qsa_mixed_ops import grouped, grouped_csr_bwd
 
     calls = []
 
@@ -170,14 +184,13 @@ def test_grouped_forward_bf16_out_strided_kv_and_launch_defaults(monkeypatch):
             return invoke
 
     monkeypatch.setattr(grouped, "_forward", _Kernel())
-    for key in (
-        "RELAX_QWEN38_QSA_GROUPED_FORWARD_BLOCK_K",
-        "RELAX_QWEN38_QSA_GROUPED_FORWARD_WARPS",
-        "RELAX_QWEN38_QSA_GROUPED_FORWARD_STAGES",
-        "RELAX_QWEN38_QSA_GROUPED_BF16_OUT",
-        "RELAX_QWEN38_QSA_GROUPED_STRIDED_KV",
-    ):
-        monkeypatch.delenv(key, raising=False)
+    # Exercise the real capability lookup while keeping the kernel inputs on CPU.
+    cuda = torch.device("cuda")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (major, 0))
+    assert grouped_csr_bwd._default_dkv_launch_config(cuda) == dkv_launch
+    is_hopper = grouped_csr_bwd._is_hopper_sm90
+    monkeypatch.setattr(grouped_csr_bwd, "_is_hopper_sm90", lambda device: is_hopper(cuda))
 
     q = torch.zeros(4, 16, 256, dtype=torch.bfloat16)
     kv = torch.zeros(8, 4, 256, dtype=torch.bfloat16)
@@ -185,57 +198,51 @@ def test_grouped_forward_bf16_out_strided_kv_and_launch_defaults(monkeypatch):
     assert not k.is_contiguous()
     indices = torch.full((4, 16), -1, dtype=torch.int32)
 
-    ctx_default = SimpleNamespace(needs_input_grad=(True, True, True, False, False, False, False, False))
-    ctx_default.save_for_backward = lambda *values: setattr(ctx_default, "saved_tensors", values)
-    grouped._Grouped.forward(ctx_default, q, k, v, indices, 0.0625, True, 64, None)
-    _, args_default, kw_default = calls[-1]
-    assert kw_default["BF16_OUT"] is False
-    assert args_default[4].dtype == torch.float32
-    assert kw_default["K_STRIDE_T"] == 2 * 256
-    assert args_default[1].data_ptr() != k.data_ptr()
-    assert (kw_default["BK"], kw_default["num_warps"], kw_default["num_stages"]) == (64, 4, 1)
+    ctx = SimpleNamespace(save_for_backward=lambda *values: None)
+    grouped._Grouped.forward(ctx, q, k, v, indices, 0.0625, bf16_products, 64, None)
+    _, args, kwargs = calls[-1]
+    assert kwargs["BF16_OUT"] is bf16_products
+    assert args[4].dtype == (torch.bfloat16 if bf16_products else torch.float32)
+    assert kwargs["K_STRIDE_T"] == k.stride(0) and kwargs["V_STRIDE_T"] == v.stride(0)
+    assert args[1].data_ptr() == k.data_ptr() and args[2].data_ptr() == v.data_ptr()
+    assert (kwargs["BK"], kwargs["num_warps"], kwargs["num_stages"]) == forward_launch
 
-    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_BF16_OUT", "1")
-    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_STRIDED_KV", "1")
-    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_FORWARD_BLOCK_K", "32")
-    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_FORWARD_WARPS", "8")
-    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_FORWARD_STAGES", "2")
-    ctx_opt = SimpleNamespace(needs_input_grad=(True, True, True, False, False, False, False, False))
-    ctx_opt.save_for_backward = lambda *values: setattr(ctx_opt, "saved_tensors", values)
-    grouped._Grouped.forward(ctx_opt, q, k, v, indices, 0.0625, True, 64, None)
-    _, args_opt, kw_opt = calls[-1]
-    assert kw_opt["BF16_OUT"] is True
-    assert args_opt[4].dtype == torch.bfloat16
-    assert kw_opt["K_STRIDE_T"] == int(k.stride(0))
-    assert args_opt[1].data_ptr() == k.data_ptr()
-    assert (kw_opt["BK"], kw_opt["num_warps"], kw_opt["num_stages"]) == (32, 8, 2)
+
+def test_grouped_bq_rejects_unsupported_dq_block_size(monkeypatch):
+    from relax.models.qwen3_8.ops.qsa_mixed_ops.grouped_bq import attention_bq_from_selection
+
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K", "128")
+    q = torch.zeros(2, 16, 256, dtype=torch.bfloat16)
+    kv = torch.zeros(8, 2, 256, dtype=torch.bfloat16)
+    positions = torch.arange(2, dtype=torch.int32)
+    selection = SimpleNamespace(
+        compress_ratio=4, selected_ids=torch.full((2, 16), -1, dtype=torch.int32), positions=positions
+    )
+    with pytest.raises(ValueError, match=r"BQ=2 dQ.*backward_block_k.*16, 32, 64.*128"):
+        attention_bq_from_selection(q, kv, kv, selection, positions, 0.0625)
 
 
 @pytest.mark.parametrize(
-    ("fwd_bq", "s_blk", "expect_bq"),
+    ("csr", "g", "s_blk", "block_k", "reason"),
     [
-        (None, 16, False),
-        ("2", 16, True),
-        ("2", 12, False),
-        ("4", 24, False),
+        ("1", 8, 16, 64, None),
+        ("0", 8, 16, 64, "CSR_BACKWARD"),
+        ("1", 12, 16, 64, "G=12"),
+        ("1", 8, 12, 64, "s_blk=12"),
+        ("1", 8, 16, 128, "BACKWARD_BLOCK_K=128"),
     ],
-    ids=["default_off", "bq2_pow2", "bq2_non_pow2_fallback", "bq4_non_pow2_fallback"],
 )
-def test_cp_core_forward_bq_dispatch_and_non_pow2_fallback(monkeypatch, fwd_bq, s_blk, expect_bq):
-    """Verify cp.core_forward respects default BQ=1, routes power-of-2
-    block_topk to attention_bq_from_selection with replay_owner=self, and falls
-    back cleanly on non-power-of-2 block_topk (e.g. token_budget=1536)."""
+def test_cp_core_forward_bq_dispatch_and_non_pow2_fallback(monkeypatch, csr, g, s_blk, block_k, reason):
     from relax.models.qwen3_8.ops.qsa_cute import cp
     from relax.models.qwen3_8.ops.qsa_mixed_ops import grouped, grouped_bq, routes
 
     monkeypatch.setenv("RELAX_QWEN38_QSA_MIXED_LONG_BACKEND", "grouped_cp")
-    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CSR_BACKWARD", "1")
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CSR_BACKWARD", csr)
     monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CP_BF16", "1")
-    if fwd_bq is None:
-        monkeypatch.delenv("RELAX_QWEN38_QSA_GROUPED_FORWARD_BQ", raising=False)
-    else:
-        monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_FORWARD_BQ", fwd_bq)
-
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K", str(block_k))
+    messages = []
+    cp._log_bq_fallback.cache_clear()
+    monkeypatch.setattr(cp.logger, "info", lambda fmt, *args: messages.append(fmt % args))
     monkeypatch.setattr(cp.dist, "get_world_size", lambda group: 2)
     monkeypatch.setattr(cp, "gather_sequence", lambda tensor, group, reorder: tensor)
 
@@ -257,7 +264,7 @@ def test_cp_core_forward_bq_dispatch_and_non_pow2_fallback(monkeypatch, fwd_bq, 
     monkeypatch.setattr(routes, "token_routes", _fake_routes)
     monkeypatch.setattr(grouped, "attention_bf16", _fake_grouped_bf16)
 
-    t_q, hq, hk, d = 8, 16, 2, 256
+    t_q, hq, hk, d = 8, 2 * g, 2, 256
     q = torch.zeros(t_q, hq, d, dtype=torch.bfloat16).as_subclass(_PretendCudaTensor)
     k = torch.zeros(t_q, hk, d, dtype=torch.bfloat16).as_subclass(_PretendCudaTensor)
     v = torch.zeros(t_q, hk, d, dtype=torch.bfloat16).as_subclass(_PretendCudaTensor)
@@ -272,14 +279,16 @@ def test_cp_core_forward_bq_dispatch_and_non_pow2_fallback(monkeypatch, fwd_bq, 
     packed = SimpleNamespace(qkv_format="thd")
     module = SimpleNamespace(pg_collection=SimpleNamespace(cp=object()), softmax_scale=d**-0.5)
 
-    out = cp.core_forward(module, q, k, v, selection, packed)
-    assert out.shape == (t_q, hq * d)
-    if expect_bq:
-        assert len(seen_bq) == 1
-        assert seen_bq[0]["bq"] == int(fwd_bq)
+    for _ in range(2):
+        out = cp.core_forward(module, q, k, v, selection, packed)
+        assert out.shape == (t_q, hq * d)
+    if reason is None:
+        assert len(seen_bq) == 2
+        assert seen_bq[0]["bq"] == 2
         assert seen_bq[0]["bounds_aligned_4"] is True
         assert seen_bq[0]["replay_owner"] is module
-        assert not seen_grouped
+        assert not seen_grouped and not messages
     else:
         assert not seen_bq
-        assert len(seen_grouped) == 1
+        assert len(seen_grouped) == 2
+        assert len(messages) == 1 and "BQ=1" in messages[0] and reason in messages[0]

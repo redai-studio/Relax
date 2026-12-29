@@ -1,9 +1,10 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Single-GPU CUDA parity and zero-sync tests for Hopper QSA BQ=2/4
+"""Single-GPU CUDA parity and zero-sync tests for Hopper QSA BQ=2
 block-union attention and block-native CSR backward."""
 
 from __future__ import annotations
 
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -92,7 +93,7 @@ def _make_heterogeneous_multidoc_selection(
     padding, hot sink blocks, same-tile block+tail overlaps, and an all-masked
     row."""
     gen = torch.Generator().manual_seed(seed)
-    doc0_queries = 19  # Odd so BQ=2/4 tiles straddle the doc0/doc1 boundary.
+    doc0_queries = 19  # Odd so BQ=2 tiles straddle the doc0/doc1 boundary.
     doc0_start = 0
     doc1_start = 256 if bounds_aligned_4 else 257
 
@@ -104,7 +105,7 @@ def _make_heterogeneous_multidoc_selection(
         if i < doc0_queries:
             doc_starts[i] = doc0_start
             # Place early queries so selected blocks and causal tails share
-            # 32-token and 64-token KV tiles (e.g. block 8 + tail 36..38 in tile 1;
+            # 32-token KV tiles (e.g. block 8 + tail 36..38 in tile 1;
             # block 16 + tail 68..70 in tile 2) and some rows exercise tail-only
             # or completely masked (lse == -inf) paths.
             if i == 0:
@@ -136,7 +137,7 @@ def _make_heterogeneous_multidoc_selection(
         # Force hot sink block 0 into most queries so total_q > split_threshold.
         if 0 not in chosen:
             chosen[0] = 0
-        # Force block adjacent to tail into the same 32/64-token KV tile.
+        # Force block adjacent to tail into the same 32-token KV tile.
         if i in (0, 1, 3, 20, 21) and (n_complete - 1) not in chosen:
             chosen[-1] = n_complete - 1
         # Keep block IDs unsorted and interleaved with -1 padding slots.
@@ -164,59 +165,30 @@ def _assert_bf16_matches_fp32(actual: torch.Tensor, expected: torch.Tensor, name
     torch.testing.assert_close(a, b, atol=2.5e-2, rtol=2.5e-2)
 
 
-@pytest.mark.parametrize(
-    ("bq", "bounds_aligned_4", "tile_kv", "dkv_warps"),
-    [
-        (2, False, 32, 4),
-        (2, True, 32, 4),
-        (2, True, 64, 4),
-        (4, True, 64, 8),
-    ],
-)
-def test_qsa_bq_block_union_cuda_matches_independent_fp32_autograd(
-    monkeypatch, bq: int, bounds_aligned_4: bool, tile_kv: int, dkv_warps: int
-):
-    from relax.models.qwen3_8.ops.qsa_mixed_ops import grouped_bq
+def _assert_bq_parity(
+    selection: SimpleNamespace,
+    q_pos: torch.Tensor,
+    doc_starts: torch.Tensor,
+    t_kv: int,
+    bounds_aligned_4: bool,
+) -> None:
+    from relax.models.qwen3_8.ops.qsa_mixed_ops.grouped_bq import attention_bq_from_selection
 
-    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CSR_BACKWARD", "1")
-    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CSR_TILE_KV", str(tile_kv))
-    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CSR_SPLIT_THRESHOLD", "8")
-    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CSR_NUM_SPLITS", "4")
-    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CSR_DKV_WARPS", str(dkv_warps))
-    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_BF16_OUT", "1")
-    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_STRIDED_KV", "1")
-
-    seen_kv64_warps: list[int] = []
-    if tile_kv == 64:
-        orig_kv64 = grouped_bq.run_block_kv64_dkv_backward
-
-        def _spy_kv64(*args, **kwargs):
-            seen_kv64_warps.append(kwargs.get("dkv_warps"))
-            return orig_kv64(*args, **kwargs)
-
-        monkeypatch.setattr(grouped_bq, "run_block_kv64_dkv_backward", _spy_kv64)
-
-    torch.manual_seed(2026 + bq * 17 + tile_kv + dkv_warps)
-    device = torch.device("cuda")
-    t_q, t_kv, hq, hk, d, s_blk = 37, 520, 16, 2, 256, 16
+    t_q, hq, hk, d = q_pos.numel(), 16, 2, 256
+    device = q_pos.device
     q = (torch.randn((t_q, hq, d), device=device, dtype=torch.bfloat16) * 0.25).requires_grad_(True)
-    kv = (torch.randn((t_kv, 2 * hk, d), device=device, dtype=torch.bfloat16) * 0.25).requires_grad_(True)
+    # Poison padding so invalid block and tail loads fail deterministically.
+    storage = torch.randn((t_kv + 8, 2 * hk, d), device=device, dtype=torch.bfloat16) * 0.25
+    storage[t_kv:] = float("nan")
+    kv = storage[:t_kv].requires_grad_()
     k, v = kv.split(hk, dim=-2)
     grad_out = torch.randn((t_q, hq, d), device=device, dtype=torch.bfloat16) * 0.25
-
-    selection, q_pos, doc_starts = _make_heterogeneous_multidoc_selection(
-        t_q=t_q,
-        s_blk=s_blk,
-        bounds_aligned_4=bounds_aligned_4,
-        seed=900 + bq + tile_kv,
-        device=device,
-    )
 
     out_ref, dq_ref, dk_ref, dv_ref = _dense_sparse_gqa_reference(
         q, k, v, selection.selected_ids[0], doc_starts, selection.positions[0], grad_out, d**-0.5
     )
-    out_got = grouped_bq.attention_bq_from_selection(
-        q, k, v, selection, q_pos, d**-0.5, bq=bq, bf16_products=True, bounds_aligned_4=bounds_aligned_4
+    out_got = attention_bq_from_selection(
+        q, k, v, selection, q_pos, d**-0.5, bq=2, bf16_products=True, bounds_aligned_4=bounds_aligned_4
     )
     out_got.backward(grad_out)
 
@@ -225,8 +197,77 @@ def test_qsa_bq_block_union_cuda_matches_independent_fp32_autograd(
     dk_got, dv_got = kv.grad.split(hk, dim=-2)
     _assert_bf16_matches_fp32(dk_got, dk_ref, "dK")
     _assert_bf16_matches_fp32(dv_got, dv_ref, "dV")
-    if tile_kv == 64:
-        assert seen_kv64_warps == [dkv_warps]
+
+
+@pytest.mark.parametrize("bounds_aligned_4", [False, True])
+def test_qsa_bq_block_union_cuda_matches_independent_fp32_autograd(monkeypatch, bounds_aligned_4: bool):
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CSR_SPLIT_THRESHOLD", "8")
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CSR_NUM_SPLITS", "4")
+    torch.manual_seed(2096)
+    selection, q_pos, doc_starts = _make_heterogeneous_multidoc_selection(
+        t_q=37, s_blk=16, bounds_aligned_4=bounds_aligned_4, seed=934, device=torch.device("cuda")
+    )
+    _assert_bq_parity(selection, q_pos, doc_starts, t_kv=520, bounds_aligned_4=bounds_aligned_4)
+
+
+def test_qsa_bq2_production_budget_cuda_parity_and_launch(monkeypatch):
+    from relax.models.qwen3_8.ops.qsa_mixed_ops import grouped_bq, grouped_csr_bwd
+
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K", "64")
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_BACKWARD_WARPS", "4")
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_BACKWARD_STAGES", "2")
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CSR_SPLIT_THRESHOLD", "3")
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CSR_NUM_SPLITS", "2")
+
+    torch.manual_seed(2026)
+    device = torch.device("cuda")
+    t_q, t_kv, s_blk = 9, 2598, 512
+    doc_starts = torch.tensor([0] * 5 + [2304] * 4, dtype=torch.int32)
+    positions = torch.tensor([2050, 2101, 2175, 2240, 2302, 65, 150, 294, 298], dtype=torch.int32)
+    ids = torch.full((t_q, s_blk), -1, dtype=torch.int32)
+    for row, pos in enumerate(positions.tolist()):
+        # Share block zero while varying the other blocks and padding slots.
+        n_complete = (pos + 1) // 4
+        chosen = torch.randperm(n_complete - 1, dtype=torch.int32)[: s_blk - 1] + 1
+        slots = torch.randperm(s_blk)
+        ids[row, slots[0]] = 0
+        ids[row, slots[1 : 1 + chosen.numel()]] = chosen
+    # Row 7's tail and row 8's block 73 straddle T_KV. Block 74 and row 8's
+    # tail are entirely outside the logical tensor but inside poisoned padding.
+    ids[-1, (ids[-1] == -1).nonzero()[0, 0]] = 74
+    doc_starts, positions = doc_starts.to(device), positions.to(device)
+    selection = SimpleNamespace(compress_ratio=4, selected_ids=ids[None].to(device), positions=positions[None])
+
+    # Exercise Hopper defaults directly there, and force the same dKV launch elsewhere.
+    if torch.cuda.get_device_capability(device)[0] != 9:
+        monkeypatch.setattr(
+            grouped_csr_bwd,
+            "csr_grouped_backward",
+            partial(grouped_csr_bwd.csr_grouped_backward, dkv_bm=64, dkv_warps=4),
+        )
+
+    class _LaunchSpy:
+        def __init__(self, kernel):
+            self.kernel = kernel
+            self.launches = []
+
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                self.launches.append(kwargs)
+                return self.kernel[grid](*args, **kwargs)
+
+            return launch
+
+    csr_pass, csr_dq, csr_dkv = grouped_csr_bwd._load_triton_kernels()
+    dq_spy = _LaunchSpy(grouped_bq._dq_bq_block_union_kernel)
+    dkv_spy = _LaunchSpy(csr_dkv)
+    monkeypatch.setattr(grouped_bq, "_dq_bq_block_union_kernel", dq_spy)
+    monkeypatch.setattr(grouped_csr_bwd, "_load_triton_kernels", lambda: (csr_pass, csr_dq, dkv_spy))
+    _assert_bq_parity(selection, doc_starts + positions, doc_starts, t_kv, bounds_aligned_4=True)
+    (dq_launch,) = dq_spy.launches
+    (dkv_launch,) = dkv_spy.launches
+    assert (dq_launch["BK"], dq_launch["num_warps"], dq_launch["num_stages"]) == (64, 4, 2)
+    assert (dkv_launch["BM"], dkv_launch["num_warps"]) == (64, 4)
 
 
 def _assert_csr_equal(csr_gpu, csr_ref) -> None:
@@ -288,7 +329,6 @@ def test_qsa_bq2_recompute_replay_hook_cuda(monkeypatch):
     monkeypatch.setenv("RELAX_QWEN38_QSA_CP", "0")
     monkeypatch.setenv("RELAX_QWEN38_QSA_RECOMPUTE_REPLAY", "1")
     monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CSR_BACKWARD", "1")
-    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_BF16_OUT", "1")
 
     cache: dict[tuple[str, int], tuple[torch.Tensor, torch.Tensor]] = {}
     seen_owners: list[object] = []

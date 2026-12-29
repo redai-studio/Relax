@@ -6,13 +6,12 @@
 
 """Grouped sparse GQA with BF16 products and FP32 KV atomics."""
 
-import os
-
 import torch
 import triton
 import triton.language as tl
 
-from relax.utils.env import Envs
+from relax.models.qwen3_8.ops.qsa_mixed_ops import grouped_csr_bwd
+from relax.utils.env import Envs, is_env_set
 
 
 @triton.jit
@@ -141,12 +140,7 @@ def _backward(
 
 def _prepare_kv(tensor: torch.Tensor) -> tuple[torch.Tensor, int]:
     """Keep split-view KV tensors strided when heads and width are dense."""
-    if (
-        Envs.RELAX_QWEN38_QSA_GROUPED_STRIDED_KV
-        and tensor.ndim == 3
-        and tensor.stride(2) == 1
-        and tensor.stride(1) == tensor.shape[2]
-    ):
+    if tensor.ndim == 3 and tensor.stride(2) == 1 and tensor.stride(1) == tensor.shape[2]:
         return tensor, int(tensor.stride(0))
     contiguous = tensor.contiguous()
     return contiguous, int(contiguous.stride(0))
@@ -163,17 +157,13 @@ class _Grouped(torch.autograd.Function):
         assert k.shape == v.shape and k.shape[0] >= t and k.shape[2] == d
         hk = k.shape[1]
         assert hq % hk == 0 and d == 256
-        fwd_block_k = Envs.RELAX_QWEN38_QSA_GROUPED_FORWARD_BLOCK_K or block_k
-        if fwd_block_k not in (16, 32, 64, 128):
+        if block_k not in (16, 32, 64, 128):
             raise ValueError("Unsupported Grouped QSA forward block size")
-        fwd_warps = Envs.RELAX_QWEN38_QSA_GROUPED_FORWARD_WARPS or 4
-        if fwd_warps not in (4, 8, 16):
-            raise ValueError("Grouped QSA forward warps must be 4, 8 or 16")
-        fwd_stages_env = Envs.RELAX_QWEN38_QSA_GROUPED_FORWARD_STAGES
-        if fwd_stages_env not in (0, 1, 2, 3, 4):
-            raise ValueError("Grouped QSA forward stages must be 0, 1, 2, 3 or 4")
-        fwd_stages = fwd_stages_env if fwd_stages_env > 0 else (1 if bf16_products else 3)
-        bf16_out = bool(Envs.RELAX_QWEN38_QSA_GROUPED_BF16_OUT)
+        if bf16_products and grouped_csr_bwd._is_hopper_sm90(q.device):
+            fwd_block_k, fwd_warps, fwd_stages = 32, 4, 2
+        else:
+            fwd_block_k, fwd_warps, fwd_stages = block_k, 4, 1 if bf16_products else 3
+        bf16_out = bool(bf16_products)
         params = dict(
             HQ=hq,
             HK=hk,
@@ -193,14 +183,18 @@ class _Grouped(torch.autograd.Function):
         _forward[(t, hk)](q, k, v, indices, out, lse, **params, BF16_OUT=bf16_out, **launch)
         ctx.save_for_backward(q, k, v, indices, out, lse)
         ctx.gradient_group = gradient_group
-        backward_block_k = int(os.environ.get("RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K", str(block_k)))
+        backward_block_k = (
+            Envs.RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K
+            if is_env_set("RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K")
+            else block_k
+        )
         if backward_block_k not in (16, 32, 64, 128):
             raise ValueError("Unsupported Grouped QSA backward block size")
         ctx.params = dict(params, BK=backward_block_k) if bf16_products else dict(params, BK=block_k)
         ctx.launch = launch
         backward_warps = Envs.RELAX_QWEN38_QSA_GROUPED_BACKWARD_WARPS
         assert backward_warps in (4, 8, 16)
-        backward_stages = int(os.environ.get("RELAX_QWEN38_QSA_GROUPED_BACKWARD_STAGES", "1"))
+        backward_stages = Envs.RELAX_QWEN38_QSA_GROUPED_BACKWARD_STAGES
         if backward_stages not in (1, 2, 3):
             raise ValueError("Grouped QSA backward stages must be 1, 2 or 3")
         ctx.backward_launch = dict(num_warps=backward_warps, num_stages=backward_stages if bf16_products else 3)
@@ -210,9 +204,7 @@ class _Grouped(torch.autograd.Function):
     def backward(ctx, grad):
         q, k, v, indices, out, lse = ctx.saved_tensors
         if Envs.RELAX_QWEN38_QSA_GROUPED_CSR_BACKWARD:
-            from relax.models.qwen3_8.ops.qsa_mixed_ops.grouped_csr_bwd import csr_grouped_backward
-
-            dq, dk, dv = csr_grouped_backward(
+            dq, dk, dv = grouped_csr_bwd.csr_grouped_backward(
                 q,
                 k,
                 v,
@@ -227,8 +219,6 @@ class _Grouped(torch.autograd.Function):
                 dq_num_stages=ctx.backward_launch["num_stages"],
                 split_threshold=Envs.RELAX_QWEN38_QSA_GROUPED_CSR_SPLIT_THRESHOLD,
                 num_splits=Envs.RELAX_QWEN38_QSA_GROUPED_CSR_NUM_SPLITS,
-                dkv_bm=Envs.RELAX_QWEN38_QSA_GROUPED_CSR_DKV_BM,
-                dkv_warps=Envs.RELAX_QWEN38_QSA_GROUPED_CSR_DKV_WARPS,
             )
         else:
             dq = torch.empty(q.shape, device=q.device, dtype=torch.float32)

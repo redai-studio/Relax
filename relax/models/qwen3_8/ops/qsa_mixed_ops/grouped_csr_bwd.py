@@ -49,6 +49,14 @@ def _triton_available() -> bool:
     return True
 
 
+def _is_hopper_sm90(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.is_available() and torch.cuda.get_device_capability(device)[0] == 9
+
+
+def _default_dkv_launch_config(device: torch.device) -> tuple[int, int]:
+    return (64, 4) if _is_hopper_sm90(device) else (0, 0)
+
+
 def _dkv_tile_geometry(group_size: int, target_bm: int = 0) -> tuple[int, int, bool]:
     """Choose ``(bq_entries, bm_rows, exact_group)`` for
     ``_dkv_backward_kernel``.
@@ -678,6 +686,10 @@ def csr_grouped_backward(
     dk = torch.zeros(k.shape, dtype=torch.float32, device=k.device)
     dv = torch.zeros(v.shape, dtype=torch.float32, device=v.device)
 
+    if dkv_bm == 0 or dkv_warps == 0:
+        default_bm, default_warps = _default_dkv_launch_config(q.device)
+        dkv_bm = dkv_bm or default_bm
+        dkv_warps = dkv_warps or default_warps
     bq, bm, exact_g = _dkv_tile_geometry(g, target_bm=dkv_bm)
     effective_splits = max(1, int(num_splits))
     effective_threshold = max(1, int(split_threshold))

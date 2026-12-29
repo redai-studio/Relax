@@ -1,12 +1,11 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Hopper SM90 BQ=2/4 Block-Union Coalesced QSA Forward.
+"""BQ=2 Block-Union Coalesced QSA Forward.
 
 For Qwen4 GQA geometry (`HQ=16, HK=2, G=8, D=256, compress_ratio=4`), the
 single-query `_forward` kernel pads `G=8` to `BH=16` (50% MMA waste) and loads
 each query's 2,051 K/V tokens independently from HBM/L2.
 
-This module packs `BQ` consecutive queries (`BQ=2 -> BH=16`, `BQ=4 -> BH=32`,
-100% Tensor Core utilization, zero zero-padding):
+This module packs two consecutive queries into BH=16:
 1. `_build_bq_block_union_kernel`: host-sync-free in-register Triton bitonic
    sort + associative segmented-OR/count scan merging `BQ` queries' 512
    four-token block IDs into `(union_blks, union_masks, union_cnt)` in `<0.25ms`
@@ -15,20 +14,19 @@ This module packs `BQ` consecutive queries (`BQ=2 -> BH=16`, `BQ=4 -> BH=32`,
    `BQ` queries (`BQ * 8` heads), masking each query with its exact membership
    bit so every query attends to its exact same KV set in exact ascending block
    order, followed by its exact `0..3` causal tail tokens.
-3. `_GroupedBQ` autograd Function: saves compact `[T_q, 512]` block IDs instead
-   of `[T_q, 2051]` token indices (`-189 MiB` per retained QSA layer!) and
-   expands token indices on demand in backward to call `csr_grouped_backward`.
+3. `_GroupedBQ` saves compact block IDs for backward. Aligned documents use
+   block-native CSR, while unaligned documents expand token indices for CSR.
 """
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 import torch
 import triton
 import triton.language as tl
 
+from relax.models.qwen3_8.ops.qsa_mixed_ops import grouped_csr_bwd
 from relax.models.qwen3_8.ops.qsa_mixed_ops.grouped import _prepare_kv
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
@@ -56,10 +54,10 @@ def _build_bq_block_union_kernel(
     UNION_MASKS,  # [n_tiles, U_CAP] uint8 (bit qq set iff query qq selected this block)
     UNION_CNT,  # [n_tiles] int32
     T_Q,
+    T_KV,
     S_BLK: tl.constexpr,
     RATIO: tl.constexpr,
     BQ: tl.constexpr,
-    Q_SHIFT: tl.constexpr,
     U_CAP: tl.constexpr,
 ):
     tile = tl.program_id(0).to(tl.int64)
@@ -74,9 +72,11 @@ def _build_bq_block_union_kernel(
         mask=row_valid[:, None],
         other=-1,
     )  # [BQ, S_BLK]
-    valid = (ids >= 0) & row_valid[:, None]
+    blk_start = doc_start[:, None] + ids * RATIO
+    valid = (ids >= 0) & row_valid[:, None] & (blk_start >= 0) & (blk_start < T_KV)
+    Q_SHIFT: tl.constexpr = 1
     sentinel: tl.constexpr = (1 << (31 - Q_SHIFT)) - 1
-    blk_start = tl.where(valid, doc_start[:, None] + ids * RATIO, sentinel)
+    blk_start = tl.where(valid, blk_start, sentinel)
     packed = ((blk_start << Q_SHIFT) | q_idx[:, None]).to(tl.int32)
     flat = tl.reshape(packed, (U_CAP,))
     sorted_flat = tl.sort(flat)
@@ -118,6 +118,7 @@ def _forward_bq_block_union_kernel(
     O,
     L,
     T_Q,
+    T_KV,
     HQ: tl.constexpr,
     HK: tl.constexpr,
     D: tl.constexpr,
@@ -168,6 +169,8 @@ def _forward_bq_block_union_kernel(
         # Expand BK_BLKS 4-token blocks -> BK contiguous token ids & masks.
         tok_ids = tl.reshape(blk_starts[:, None] + sub_offs[None, :], (BK,))
         tok_b_valid = tl.reshape(tl.broadcast_to(b_valid[:, None], (BK_BLKS, 4)), (BK,))
+        tok_b_valid = tok_b_valid & (tok_ids >= 0) & (tok_ids < T_KV)
+        tok_ids = tl.where(tok_b_valid, tok_ids, 0)
         tok_masks = tl.reshape(tl.broadcast_to(blk_masks[:, None], (BK_BLKS, 4)), (BK,))
 
         k = tl.load(K + tok_ids[:, None] * k_stride_t + kh * D + d[None, :], mask=tok_b_valid[:, None], other=0)
@@ -199,8 +202,9 @@ def _forward_bq_block_union_kernel(
     safe_tk_t = tl.minimum(tk_t, T_Q - 1)
     t_start = tl.load(TAIL_STARTS + safe_tk_t, mask=tk_q_in_tile, other=0).to(tl.int64)
     t_cnt = tl.load(TAIL_COUNTS + safe_tk_t, mask=tk_q_in_tile, other=0)
-    tail_tok_valid = tk_q_in_tile & (tk_off < t_cnt)
-    tail_tok_ids = tl.where(tail_tok_valid, t_start + tk_off, 0)
+    tail_tok = t_start + tk_off
+    tail_tok_valid = tk_q_in_tile & (tk_off < t_cnt) & (tail_tok >= 0) & (tail_tok < T_KV)
+    tail_tok_ids = tl.where(tail_tok_valid, tail_tok, 0)
 
     k_tail = tl.load(
         K + tail_tok_ids[:, None] * k_stride_t + kh * D + d[None, :], mask=tail_tok_valid[:, None], other=0
@@ -253,6 +257,7 @@ def _dq_bq_block_union_kernel(
     DQ,
     DELTA,
     T_Q,
+    T_KV,
     HQ: tl.constexpr,
     HK: tl.constexpr,
     D: tl.constexpr,
@@ -308,6 +313,8 @@ def _dq_bq_block_union_kernel(
 
         tok_ids = tl.reshape(blk_starts[:, None] + sub_offs[None, :], (BK,))
         tok_b_valid = tl.reshape(tl.broadcast_to(b_valid[:, None], (BK_BLKS, 4)), (BK,))
+        tok_b_valid = tok_b_valid & (tok_ids >= 0) & (tok_ids < T_KV)
+        tok_ids = tl.where(tok_b_valid, tok_ids, 0)
         tok_masks = tl.reshape(tl.broadcast_to(blk_masks[:, None], (BK_BLKS, 4)), (BK,))
 
         k = tl.load(K + tok_ids[:, None] * k_stride_t + kh * D + d[None, :], mask=tok_b_valid[:, None], other=0)
@@ -339,8 +346,9 @@ def _dq_bq_block_union_kernel(
     safe_tk_t = tl.minimum(tk_t, T_Q - 1)
     t_start = tl.load(TAIL_STARTS + safe_tk_t, mask=tk_q_in_tile, other=0).to(tl.int64)
     t_cnt = tl.load(TAIL_COUNTS + safe_tk_t, mask=tk_q_in_tile, other=0)
-    tail_tok_valid = tk_q_in_tile & (tk_off < t_cnt)
-    tail_tok_ids = tl.where(tail_tok_valid, t_start + tk_off, 0)
+    tail_tok = t_start + tk_off
+    tail_tok_valid = tk_q_in_tile & (tk_off < t_cnt) & (tail_tok >= 0) & (tail_tok < T_KV)
+    tail_tok_ids = tl.where(tail_tok_valid, tail_tok, 0)
 
     k_tail = tl.load(
         K + tail_tok_ids[:, None] * k_stride_t + kh * D + d[None, :], mask=tail_tok_valid[:, None], other=0
@@ -393,13 +401,12 @@ def _block_kv_tile_csr_pass_kernel(
     TILE_COUNTS,  # [n_tiles] int32
     WRITE_PTRS,  # [n_tiles] int64
     ENTRY_QUERY,  # [e_cap] int32
-    ENTRY_MASK,  # [e_cap] int32 (TILE_KV=32) or int64 (TILE_KV=64)
+    ENTRY_MASK,  # [e_cap] int32
     T_KV,
     S_BLK: tl.constexpr,
     IS_SCATTER: tl.constexpr,
-    TILE_KV: tl.constexpr = 32,
 ):
-    """Build 32- or 64-token KV-tile inverted CSR directly from 4-aligned
+    """Build 32-token KV-tile inverted CSR directly from 4-aligned
     4-token blocks without expanding `[T_q, 2051]` token indices."""
     row = tl.program_id(0).to(tl.int64)
     row_i32 = row.to(tl.int32)
@@ -410,10 +417,10 @@ def _block_kv_tile_csr_pass_kernel(
     blk = doc_start + ids * 4
     valid = (ids >= 0) & (blk >= 0) & (blk < T_KV)
 
-    TILE_SHIFT: tl.constexpr = 5 if TILE_KV == 32 else 6
-    SUB_BITS: tl.constexpr = 3 if TILE_KV == 32 else 4
+    TILE_SHIFT: tl.constexpr = 5
+    SUB_BITS: tl.constexpr = 3
     SUB_MASK: tl.constexpr = (1 << SUB_BITS) - 1
-    TILE_MASK: tl.constexpr = TILE_KV - 1
+    TILE_MASK: tl.constexpr = (1 << TILE_SHIFT) - 1
     sentinel: tl.constexpr = (1 << (31 - SUB_BITS)) - 1
 
     tile_raw = tl.where(valid, blk >> TILE_SHIFT, sentinel)
@@ -432,19 +439,11 @@ def _block_kv_tile_csr_pass_kernel(
     matches_tail = s_valid & (tile == t_tile)
     any_match = tl.sum(matches_tail.to(tl.int32), axis=0) > 0
 
-    if TILE_KV == 32:
-        zero_u = tl.full((S_BLK,), 0, tl.uint32)
-        f_u = tl.full((S_BLK,), 0xF, tl.uint32)
-        mask_u = tl.where(s_valid, f_u << (sub * 4).to(tl.uint32), zero_u)
-        t_shift = (t_start & 31).to(tl.uint32)
-        t_mask = (((1 << t_cnt) - 1).to(tl.uint32)) << t_shift
-    else:
-        zero_u = tl.full((S_BLK,), 0, tl.uint64)
-        f_u = tl.full((S_BLK,), 0xF, tl.uint64)
-        mask_u = tl.where(s_valid, f_u << (sub * 4).to(tl.uint64), zero_u)
-        t_shift = (t_start & 63).to(tl.uint64)
-        t_mask = (((1 << t_cnt) - 1).to(tl.uint64)) << t_shift
-
+    zero_u = tl.full((S_BLK,), 0, tl.uint32)
+    f_u = tl.full((S_BLK,), 0xF, tl.uint32)
+    mask_u = tl.where(s_valid, f_u << (sub * 4).to(tl.uint32), zero_u)
+    t_shift = (t_start & TILE_MASK).to(tl.uint32)
+    t_mask = ((1 << t_cnt) - 1).to(tl.uint32) << t_shift
     mask_u = tl.where(has_tail & matches_tail, mask_u | t_mask, mask_u)
 
     _, fwd_mask = tl.associative_scan((tile, mask_u), axis=0, combine_fn=_dedup_or_combine, reverse=False)
@@ -457,51 +456,40 @@ def _block_kv_tile_csr_pass_kernel(
         ones_i64 = tl.full((S_BLK,), 1, tl.int64)
         slot = tl.atomic_add(WRITE_PTRS + safe_tile, ones_i64, mask=is_last, sem="relaxed")
         tl.store(ENTRY_QUERY + slot, row_i32, mask=is_last)
-        if TILE_KV == 32:
-            tl.store(ENTRY_MASK + slot, fwd_mask.to(tl.int32, bitcast=True), mask=is_last)
-        else:
-            tl.store(ENTRY_MASK + slot, fwd_mask.to(tl.int64, bitcast=True), mask=is_last)
+        tl.store(ENTRY_MASK + slot, fwd_mask.to(tl.int32, bitcast=True), mask=is_last)
         if has_tail & (~any_match):
             one_i64 = tl.full((), 1, tl.int64)
             t_slot = tl.atomic_add(WRITE_PTRS + t_tile.to(tl.int64), one_i64, sem="relaxed")
             tl.store(ENTRY_QUERY + t_slot, row_i32)
-            if TILE_KV == 32:
-                tl.store(ENTRY_MASK + t_slot, t_mask.to(tl.int32, bitcast=True))
-            else:
-                tl.store(ENTRY_MASK + t_slot, t_mask.to(tl.int64, bitcast=True))
+            tl.store(ENTRY_MASK + t_slot, t_mask.to(tl.int32, bitcast=True))
     else:
         tl.atomic_add(TILE_COUNTS + safe_tile, 1, mask=is_last, sem="relaxed")
         if has_tail & (~any_match):
             tl.atomic_add(TILE_COUNTS + t_tile.to(tl.int64), 1, sem="relaxed")
 
 
-def _build_block_kv_tile_csr_tensors(
+def build_block_kv_tile_csr(
     selected_ids: torch.Tensor,
     doc_starts: torch.Tensor,
     tail_starts: torch.Tensor,
     tail_counts: torch.Tensor,
     num_kv_tokens: int,
-    *,
-    tile_kv: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
-    """Zero-sync 32- or 64-token KV-tile CSR directly from 4-aligned blocks."""
-    assert tile_kv in (32, 64), f"Unsupported block CSR tile_kv={tile_kv}"
+) -> grouped_csr_bwd.TokenKVTileCSR:
+    """Build 32-token KV-tile CSR directly from aligned blocks without host synchronization."""
     t_q, s_blk = selected_ids.shape
     device = selected_ids.device
-    n_tiles = max(1, (num_kv_tokens + tile_kv - 1) // tile_kv)
-    mask_dtype = torch.int32 if tile_kv == 32 else torch.int64
+    n_tiles = max(1, triton.cdiv(num_kv_tokens, grouped_csr_bwd.TILE_KV))
     if t_q == 0 or s_blk == 0:
-        return (
+        return grouped_csr_bwd.TokenKVTileCSR(
             torch.zeros(n_tiles + 1, dtype=torch.int64, device=device),
             torch.empty(0, dtype=torch.int32, device=device),
-            torch.empty(0, dtype=mask_dtype, device=device),
+            torch.empty(0, dtype=torch.int32, device=device),
             n_tiles,
         )
 
     tile_counts = torch.zeros(n_tiles, dtype=torch.int32, device=device)
     dummy_i64 = torch.empty(1, dtype=torch.int64, device=device)
     dummy_i32 = tile_counts
-    dummy_mask = dummy_i32 if tile_kv == 32 else dummy_i64
     _block_kv_tile_csr_pass_kernel[(t_q,)](
         selected_ids,
         doc_starts,
@@ -510,11 +498,10 @@ def _build_block_kv_tile_csr_tensors(
         tile_counts,
         dummy_i64,
         dummy_i32,
-        dummy_mask,
+        dummy_i32,
         num_kv_tokens,
         S_BLK=s_blk,
         IS_SCATTER=False,
-        TILE_KV=tile_kv,
         num_warps=4,
     )
     tile_offsets = torch.empty(n_tiles + 1, dtype=torch.int64, device=device)
@@ -524,7 +511,7 @@ def _build_block_kv_tile_csr_tensors(
     write_ptrs = tile_offsets[:-1].clone()
     e_cap = t_q * (s_blk + 1)
     entry_query = torch.empty(e_cap, dtype=torch.int32, device=device)
-    entry_mask = torch.empty(e_cap, dtype=mask_dtype, device=device)
+    entry_mask = torch.empty(e_cap, dtype=torch.int32, device=device)
     _block_kv_tile_csr_pass_kernel[(t_q,)](
         selected_ids,
         doc_starts,
@@ -537,223 +524,9 @@ def _build_block_kv_tile_csr_tensors(
         num_kv_tokens,
         S_BLK=s_blk,
         IS_SCATTER=True,
-        TILE_KV=tile_kv,
         num_warps=4,
     )
-    return tile_offsets, entry_query, entry_mask, n_tiles
-
-
-def build_block_kv_tile_csr(
-    selected_ids: torch.Tensor,
-    doc_starts: torch.Tensor,
-    tail_starts: torch.Tensor,
-    tail_counts: torch.Tensor,
-    num_kv_tokens: int,
-):
-    """Zero-sync 32-token KV-tile CSR directly from 4-aligned blocks (`e_cap =
-
-    t_q * (S_blk + 1)`, 4x smaller than `build_token_kv_tile_csr`).
-    """
-    from relax.models.qwen3_8.ops.qsa_mixed_ops.grouped_csr_bwd import TokenKVTileCSR
-
-    tile_offsets, entry_query, entry_mask, n_tiles = _build_block_kv_tile_csr_tensors(
-        selected_ids,
-        doc_starts,
-        tail_starts,
-        tail_counts,
-        num_kv_tokens,
-        tile_kv=32,
-    )
-    return TokenKVTileCSR(
-        tile_offsets=tile_offsets,
-        entry_query=entry_query,
-        entry_mask=entry_mask,
-        n_tiles=n_tiles,
-    )
-
-
-@triton.jit
-def _dkv64_backward_kernel(
-    Q,
-    K,
-    V,
-    L,
-    DO,
-    DELTA,
-    TILE_OFFSETS,
-    ENTRY_QUERY,
-    ENTRY_MASK,
-    DK,
-    DV,
-    T_KV,
-    SPLIT_THRESHOLD,
-    NUM_SPLITS,
-    HQ: tl.constexpr,
-    HK: tl.constexpr,
-    D: tl.constexpr,
-    G: tl.constexpr,
-    BQ: tl.constexpr,
-    BM: tl.constexpr,
-    SCALE: tl.constexpr,
-    BF16_PRODUCTS: tl.constexpr,
-    K_STRIDE_T: tl.constexpr = 0,
-    V_STRIDE_T: tl.constexpr = 0,
-):
-    linear = tl.program_id(0).to(tl.int64)
-    tile_id = linear // NUM_SPLITS
-    split_id = linear % NUM_SPLITS
-    kh = tl.program_id(1).to(tl.int64)
-    k_stride_t = HK * D if K_STRIDE_T == 0 else K_STRIDE_T
-    v_stride_t = HK * D if V_STRIDE_T == 0 else V_STRIDE_T
-
-    t_start = tl.load(TILE_OFFSETS + tile_id)
-    t_end = tl.load(TILE_OFFSETS + tile_id + 1)
-    total_q = t_end - t_start
-    if total_q <= 0:
-        return
-
-    use_split = total_q > SPLIT_THRESHOLD
-    if use_split:
-        chunk = tl.cdiv(total_q, NUM_SPLITS)
-        q_start = t_start + split_id * chunk
-        q_end = tl.minimum(q_start + chunk, t_end)
-        if q_start >= q_end:
-            return
-    else:
-        if split_id != 0:
-            return
-        q_start = t_start
-        q_end = t_end
-
-    kv_local = tl.arange(0, 64)
-    kv_bits = kv_local.to(tl.uint64)
-    kv_idx = tile_id * 64 + kv_local.to(tl.int64)
-    kv_valid = kv_idx < T_KV
-    d = tl.arange(0, D)
-
-    k_ptr = kv_idx[:, None] * k_stride_t + kh * D + d[None, :]
-    v_ptr = kv_idx[:, None] * v_stride_t + kh * D + d[None, :]
-    kv_ptr = (kv_idx[:, None] * HK + kh) * D + d[None, :]
-    k_tile = tl.load(K + k_ptr, mask=kv_valid[:, None], other=0)
-    v_tile = tl.load(V + v_ptr, mask=kv_valid[:, None], other=0)
-
-    dk_acc = tl.zeros((64, D), dtype=tl.float32)
-    dv_acc = tl.zeros((64, D), dtype=tl.float32)
-
-    m = tl.arange(0, BM)
-    e_local = (m // G).to(tl.int64)
-    h_local = (m % G).to(tl.int64)
-    q_head = kh * G + h_local
-    n_steps = tl.cdiv((q_end - q_start).to(tl.int32), BQ)
-
-    for step in range(n_steps):
-        e_idx = q_start + step.to(tl.int64) * BQ + e_local
-        row_valid = e_idx < q_end
-        q_id = tl.load(ENTRY_QUERY + e_idx, mask=row_valid, other=0).to(tl.int64)
-        mask_i64 = tl.load(ENTRY_MASK + e_idx, mask=row_valid, other=0)
-        mask_u64 = mask_i64.to(tl.uint64, bitcast=True)
-
-        active = row_valid[:, None] & kv_valid[None, :] & (((mask_u64[:, None] >> kv_bits[None, :]) & 1) != 0)
-        q_ptr = (q_id[:, None] * HQ + q_head[:, None]) * D + d[None, :]
-        q_blk = tl.load(Q + q_ptr, mask=row_valid[:, None], other=0)
-        do_blk = tl.load(DO + q_ptr, mask=row_valid[:, None], other=0)
-        lse_blk = tl.load(L + q_id * HQ + q_head, mask=row_valid, other=-float("inf"))
-        delta_blk = tl.load(DELTA + q_id * HQ + q_head, mask=row_valid, other=0.0)
-
-        scores = tl.dot(q_blk, tl.trans(k_tile)) * SCALE
-        safe_lse = tl.where(lse_blk == -float("inf"), 0.0, lse_blk)
-        p = tl.exp(scores - safe_lse[:, None])
-        p = tl.where(active & (lse_blk[:, None] != -float("inf")), p, 0.0)
-        dp = tl.dot(do_blk, tl.trans(v_tile))
-        ds = tl.where(active & (lse_blk[:, None] != -float("inf")), p * (dp - delta_blk[:, None]) * SCALE, 0.0)
-        if BF16_PRODUCTS:
-            dk_acc += tl.dot(tl.trans(ds.to(q_blk.dtype)), q_blk)
-            dv_acc += tl.dot(tl.trans(p.to(do_blk.dtype)), do_blk)
-        else:
-            dk_acc += tl.dot(tl.trans(ds), q_blk.to(tl.float32), input_precision="tf32x3")
-            dv_acc += tl.dot(tl.trans(p), do_blk.to(tl.float32), input_precision="tf32x3")
-
-    if use_split:
-        tl.atomic_add(DK + kv_ptr, dk_acc, mask=kv_valid[:, None], sem="relaxed")
-        tl.atomic_add(DV + kv_ptr, dv_acc, mask=kv_valid[:, None], sem="relaxed")
-    else:
-        tl.store(DK + kv_ptr, dk_acc, mask=kv_valid[:, None])
-        tl.store(DV + kv_ptr, dv_acc, mask=kv_valid[:, None])
-
-
-def run_block_kv64_dkv_backward(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    lse: torch.Tensor,
-    grad_c: torch.Tensor,
-    delta: torch.Tensor,
-    selected_ids: torch.Tensor,
-    doc_starts: torch.Tensor,
-    tail_starts: torch.Tensor,
-    tail_counts: torch.Tensor,
-    *,
-    scale: float,
-    bf16_products: bool,
-    k_stride_t: int,
-    v_stride_t: int,
-    split_threshold: int,
-    num_splits: int,
-    dkv_bm: int = 64,
-    dkv_warps: int = 0,
-    dkv_stages: int = 1,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute FP32 `(dk, dv)` using 64-token KV tiles (`uint64` mask)."""
-    _, hq, d = q.shape
-    t_kv, hk, _ = k.shape
-    device = q.device
-    tile_offsets, entry_query, entry_mask, n_tiles = _build_block_kv_tile_csr_tensors(
-        selected_ids,
-        doc_starts,
-        tail_starts,
-        tail_counts,
-        t_kv,
-        tile_kv=64,
-    )
-
-    dk = torch.zeros(k.shape, dtype=torch.float32, device=device)
-    dv = torch.zeros(v.shape, dtype=torch.float32, device=device)
-    g = hq // hk
-    bm = 64 if (dkv_bm in (0, 64) and 64 % g == 0) else 32
-    bq_entries = bm // g
-    effective_splits = max(1, int(num_splits))
-    effective_threshold = max(1, int(split_threshold))
-    warps = int(dkv_warps) if int(dkv_warps) in (4, 8) else 8
-
-    _dkv64_backward_kernel[(n_tiles * effective_splits, hk)](
-        q,
-        k,
-        v,
-        lse,
-        grad_c,
-        delta,
-        tile_offsets,
-        entry_query,
-        entry_mask,
-        dk,
-        dv,
-        t_kv,
-        effective_threshold,
-        effective_splits,
-        HQ=hq,
-        HK=hk,
-        D=d,
-        G=g,
-        BQ=bq_entries,
-        BM=bm,
-        SCALE=scale,
-        BF16_PRODUCTS=bf16_products,
-        K_STRIDE_T=k_stride_t,
-        V_STRIDE_T=v_stride_t,
-        num_warps=warps,
-        num_stages=int(dkv_stages) if int(dkv_stages) > 0 else 1,
-    )
-    return dk, dv
+    return grouped_csr_bwd.TokenKVTileCSR(tile_offsets, entry_query, entry_mask, n_tiles)
 
 
 class _GroupedBQ(torch.autograd.Function):
@@ -774,9 +547,8 @@ class _GroupedBQ(torch.autograd.Function):
         bounds_aligned_4: bool,
         replay_owner: object | None,
     ) -> torch.Tensor:
-        global _BQ_FWD_LOGGED
         assert q.dtype == k.dtype == v.dtype == torch.bfloat16
-        assert bq in (2, 4) and compress_ratio == 4
+        assert bq == 2 and compress_ratio == 4
         q = q.contiguous()
         selected_ids = selected_ids.contiguous()
         doc_starts = doc_starts.contiguous()
@@ -793,8 +565,10 @@ class _GroupedBQ(torch.autograd.Function):
         assert s_blk > 0 and (s_blk & (s_blk - 1)) == 0, f"S_blk must be power of 2, got {s_blk}"
 
         backward_block_k = Envs.RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K
-        if backward_block_k not in (16, 32, 64, 128):
-            raise ValueError("Unsupported Grouped QSA backward block size")
+        if backward_block_k not in (16, 32, 64):
+            raise ValueError(
+                f"BQ=2 dQ only supports backward_block_k in (16, 32, 64) to fit shared memory, got {backward_block_k}"
+            )
         backward_warps = Envs.RELAX_QWEN38_QSA_GROUPED_BACKWARD_WARPS
         if backward_warps not in (4, 8, 16):
             raise ValueError("Grouped QSA backward warps must be 4, 8 or 16")
@@ -818,12 +592,11 @@ class _GroupedBQ(torch.autograd.Function):
             ctx.backward_stages = backward_stages
             return out
 
-        bf16_out = bool(Envs.RELAX_QWEN38_QSA_GROUPED_BF16_OUT)
+        bf16_out = bool(bf16_products)
 
         def _run_bq_forward() -> tuple[torch.Tensor, torch.Tensor]:
             n_tiles = (t_q + bq - 1) // bq
             u_cap = bq * s_blk
-            q_shift = 1 if bq == 2 else 2
 
             union_blks = torch.empty((n_tiles, u_cap), device=q.device, dtype=torch.int32)
             union_masks = torch.empty((n_tiles, u_cap), device=q.device, dtype=torch.uint8)
@@ -836,29 +609,16 @@ class _GroupedBQ(torch.autograd.Function):
                 union_masks,
                 union_cnt,
                 t_q,
+                k.shape[0],
                 S_BLK=s_blk,
                 RATIO=compress_ratio,
                 BQ=bq,
-                Q_SHIFT=q_shift,
                 U_CAP=u_cap,
                 num_warps=4,
             )
 
-            fwd_block_k = Envs.RELAX_QWEN38_QSA_GROUPED_FORWARD_BLOCK_K or 32
-            if fwd_block_k not in (16, 32, 64, 128):
-                raise ValueError(f"Unsupported Grouped BQ forward block_k={fwd_block_k}")
-            bk_blks = fwd_block_k // 4
-            default_warps = 8 if bq == 4 else 4
-            fwd_warps = Envs.RELAX_QWEN38_QSA_GROUPED_FORWARD_WARPS or default_warps
-            if bq == 4 and fwd_warps < 8 and "RELAX_QWEN38_QSA_GROUPED_FORWARD_WARPS" not in os.environ:
-                fwd_warps = 8
-            if fwd_warps not in (4, 8, 16):
-                raise ValueError("Grouped QSA forward warps must be 4, 8 or 16")
-            fwd_stages_env = Envs.RELAX_QWEN38_QSA_GROUPED_FORWARD_STAGES
-            if fwd_stages_env not in (0, 1, 2, 3, 4):
-                raise ValueError("Grouped QSA forward stages must be 0, 1, 2, 3 or 4")
-            fwd_stages = fwd_stages_env if fwd_stages_env > 0 else (2 if bq == 4 else 3)
-
+            fwd_block_k, fwd_warps = 32, 4
+            fwd_stages = 2 if grouped_csr_bwd._is_hopper_sm90(q.device) else 3
             fwd_out = torch.empty(q.shape, device=q.device, dtype=q.dtype if bf16_out else torch.float32)
             fwd_lse = torch.empty((t_q, hq), device=q.device, dtype=torch.float32)
 
@@ -886,6 +646,7 @@ class _GroupedBQ(torch.autograd.Function):
                 fwd_out,
                 fwd_lse,
                 t_q,
+                k.shape[0],
                 HQ=hq,
                 HK=hk,
                 D=d,
@@ -893,7 +654,7 @@ class _GroupedBQ(torch.autograd.Function):
                 BQ=bq,
                 BH=bq * g,
                 U_CAP=u_cap,
-                BK_BLKS=bk_blks,
+                BK_BLKS=fwd_block_k // 4,
                 BK=fwd_block_k,
                 SCALE=scale,
                 BF16_PRODUCTS=bf16_products,
@@ -960,7 +721,6 @@ class _GroupedBQ(torch.autograd.Function):
         s_blk = selected_ids.shape[1]
         n_tiles = (t_q + bq - 1) // bq
         u_cap = bq * s_blk
-        q_shift = 1 if bq == 2 else 2
 
         union_blks = torch.empty((n_tiles, u_cap), device=q.device, dtype=torch.int32)
         union_masks = torch.empty((n_tiles, u_cap), device=q.device, dtype=torch.uint8)
@@ -972,10 +732,10 @@ class _GroupedBQ(torch.autograd.Function):
             union_masks,
             union_cnt,
             t_q,
+            k.shape[0],
             S_BLK=s_blk,
             RATIO=ctx.compress_ratio,
             BQ=bq,
-            Q_SHIFT=q_shift,
             U_CAP=u_cap,
             num_warps=4,
         )
@@ -983,9 +743,6 @@ class _GroupedBQ(torch.autograd.Function):
         dq = torch.empty(q.shape, dtype=torch.float32, device=q.device)
         delta = torch.empty((t_q, hq), dtype=torch.float32, device=q.device)
         grad_c = grad.contiguous()
-        dq_bk = ctx.backward_block_k if ctx.backward_block_k in (16, 32, 64) else 32
-        dq_warps = 8 if bq == 4 else max(4, ctx.backward_warps)
-        dq_stages = min(2, ctx.backward_stages) if bq == 4 else ctx.backward_stages
         _dq_bq_block_union_kernel[(n_tiles, hk)](
             q,
             k,
@@ -1001,6 +758,7 @@ class _GroupedBQ(torch.autograd.Function):
             dq,
             delta,
             t_q,
+            k.shape[0],
             HQ=hq,
             HK=hk,
             D=d,
@@ -1008,85 +766,40 @@ class _GroupedBQ(torch.autograd.Function):
             BQ=bq,
             BH=bq * g,
             U_CAP=u_cap,
-            BK_BLKS=dq_bk // 4,
-            BK=dq_bk,
+            BK_BLKS=ctx.backward_block_k // 4,
+            BK=ctx.backward_block_k,
             SCALE=ctx.scale,
             BF16_PRODUCTS=ctx.bf16_products,
             K_STRIDE_T=ctx.k_stride_t,
             V_STRIDE_T=ctx.v_stride_t,
-            num_warps=dq_warps,
-            num_stages=dq_stages,
+            num_warps=ctx.backward_warps,
+            num_stages=ctx.backward_stages,
         )
         del union_blks, union_masks, union_cnt
 
-        from relax.models.qwen3_8.ops.qsa_mixed_ops.grouped_csr_bwd import csr_grouped_backward
-
-        if ctx.bounds_aligned_4 and ctx.compress_ratio == 4 and Envs.RELAX_QWEN38_QSA_GROUPED_CSR_TILE_KV == 64:
-            dk, dv = run_block_kv64_dkv_backward(
-                q,
-                k,
-                v,
-                lse,
-                grad_c,
-                delta,
-                selected_ids,
-                doc_starts,
-                tail_starts,
-                tail_counts,
-                scale=ctx.scale,
-                bf16_products=ctx.bf16_products,
-                k_stride_t=ctx.k_stride_t,
-                v_stride_t=ctx.v_stride_t,
-                split_threshold=Envs.RELAX_QWEN38_QSA_GROUPED_CSR_SPLIT_THRESHOLD,
-                num_splits=Envs.RELAX_QWEN38_QSA_GROUPED_CSR_NUM_SPLITS,
-                dkv_bm=Envs.RELAX_QWEN38_QSA_GROUPED_CSR_DKV_BM or 64,
-                dkv_warps=Envs.RELAX_QWEN38_QSA_GROUPED_CSR_DKV_WARPS,
-            )
-        elif ctx.bounds_aligned_4 and ctx.compress_ratio == 4:
+        if ctx.bounds_aligned_4:
+            indices = selected_ids
             csr = build_block_kv_tile_csr(selected_ids, doc_starts, tail_starts, tail_counts, k.shape[0])
-            dq, dk, dv = csr_grouped_backward(
-                q,
-                k,
-                v,
-                selected_ids,
-                out,
-                lse,
-                grad_c,
-                scale=ctx.scale,
-                bf16_products=ctx.bf16_products,
-                dq_block_k=ctx.backward_block_k,
-                dq_num_warps=ctx.backward_warps,
-                dq_num_stages=ctx.backward_stages,
-                split_threshold=Envs.RELAX_QWEN38_QSA_GROUPED_CSR_SPLIT_THRESHOLD,
-                num_splits=Envs.RELAX_QWEN38_QSA_GROUPED_CSR_NUM_SPLITS,
-                dkv_bm=Envs.RELAX_QWEN38_QSA_GROUPED_CSR_DKV_BM,
-                dkv_warps=Envs.RELAX_QWEN38_QSA_GROUPED_CSR_DKV_WARPS,
-                precomputed_dq_delta=(dq, delta),
-                precomputed_csr=csr,
-            )
         else:
             indices = _expand_token_indices_from_blocks(
                 selected_ids, doc_starts, tail_starts, tail_counts, ctx.compress_ratio
             )
-            dq, dk, dv = csr_grouped_backward(
-                q,
-                k,
-                v,
-                indices,
-                out,
-                lse,
-                grad_c,
-                scale=ctx.scale,
-                bf16_products=ctx.bf16_products,
-                dq_block_k=ctx.backward_block_k,
-                dq_num_warps=ctx.backward_warps,
-                dq_num_stages=ctx.backward_stages,
-                split_threshold=Envs.RELAX_QWEN38_QSA_GROUPED_CSR_SPLIT_THRESHOLD,
-                num_splits=Envs.RELAX_QWEN38_QSA_GROUPED_CSR_NUM_SPLITS,
-                dkv_bm=Envs.RELAX_QWEN38_QSA_GROUPED_CSR_DKV_BM,
-                dkv_warps=Envs.RELAX_QWEN38_QSA_GROUPED_CSR_DKV_WARPS,
-                precomputed_dq_delta=(dq, delta),
-            )
+            csr = None
+        dq, dk, dv = grouped_csr_bwd.csr_grouped_backward(
+            q,
+            k,
+            v,
+            indices,
+            out,
+            lse,
+            grad_c,
+            scale=ctx.scale,
+            bf16_products=ctx.bf16_products,
+            split_threshold=Envs.RELAX_QWEN38_QSA_GROUPED_CSR_SPLIT_THRESHOLD,
+            num_splits=Envs.RELAX_QWEN38_QSA_GROUPED_CSR_NUM_SPLITS,
+            precomputed_dq_delta=(dq, delta),
+            precomputed_csr=csr,
+        )
         return (
             dq.to(q.dtype),
             dk.to(k.dtype),
