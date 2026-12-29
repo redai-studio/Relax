@@ -58,7 +58,7 @@ Trainable visual towers require matching image/video branches across ranks in ea
 
 The Turbo YAML/JSON `optimizer` section controls optimizer and LR settings; Megatron CLI optimizer flags do not override it. Explicit `warmup_steps`, including `0`, overrides `warmup_ratio`. Batch size and data paths remain CLI settings.
 
-The following `relax_performance` selectors control Qwen4 Exp attention and gated residuals. AscendC QHC and grouped QSA require the NPU training operators packaged in the Turbo image from #928.
+The following `relax_performance` selectors control Qwen4 Exp attention and gated residuals. AscendC QHC and grouped QSA require the shared training operators in the Ascend 910C image.
 
 | Selector | Default | Other choices |
 | --- | --- | --- |
@@ -85,13 +85,13 @@ The full-layer 128-NPU SFT recipe is `scripts/training/sft/run-qwen3.8-flash-nex
 
 For the eight-node recipe, set `MASTER_ADDR` to the head node name, `POD_NAME` to the local node name, and `HOST_IP` to the local communication IP on each node.
 
-Use a distinct image tag for Turbo:
+Build the shared Megatron and FSDPTurbo image from the repository root.
 
 ```bash
-docker build -f docker/Dockerfile.npu_turbo -t relax-turbo:cann92 .
+docker build -f docker/Dockerfile.npu -t relax-npu:cann92 .
 ```
 
-If selecting this Dockerfile through Makefile, also specify a distinct `ASCEND_DEV_IMAGE` on the command line to avoid reusing the default NPU image tag.
+The legacy `docker/Dockerfile.npu_turbo` path links to the same Dockerfile. Use `--train-backend fsdp_turbo` and `--turbo-config` to select FSDPTurbo at launch.
 
 DCP and legacy resumes with `--load` require `lr_scheduler.pt`; older checkpoints without it fail explicitly. For fresh training, use a compatible HF model with `--hf-checkpoint`, not a DCP directory.
 

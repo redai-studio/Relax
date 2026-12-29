@@ -58,7 +58,7 @@ SFT 使用可训练视觉塔时，各 rank 每个 microbatch 必须进入相同�
 
 优化器和学习率以 Turbo YAML/JSON 的 `optimizer` 为准，Megatron CLI 优化器参数不会覆盖它。显式 `warmup_steps`（包括 `0`）优先于 `warmup_ratio`。batch size 和数据路径仍通过 CLI 设置。
 
-以下 `relax_performance` 选项控制 Qwen4 Exp 注意力和门控残差。AscendC QHC 和分组 QSA 需要 #928 的 Turbo 镜像提供的 NPU 训练算子。
+以下 `relax_performance` 选项控制 Qwen4 Exp 注意力和门控残差。AscendC QHC 和分组 QSA 依赖 910C 统一镜像提供的训练算子。
 
 | 选项 | 默认值 | 其他可选值 |
 | --- | --- | --- |
@@ -85,13 +85,13 @@ SFT 和 GRPO 的单文档微批默认使用原生 chunk loss 前向。GRPO 在�
 
 八机配方需在各节点设置 `MASTER_ADDR` 为头节点名称、`POD_NAME` 为本节点名称、`HOST_IP` 为本节点通信 IP。
 
-Turbo 使用独立的镜像标签：
+在仓库根目录构建 Megatron 和 FSDPTurbo 共用的镜像。
 
 ```bash
-docker build -f docker/Dockerfile.npu_turbo -t relax-turbo:cann92 .
+docker build -f docker/Dockerfile.npu -t relax-npu:cann92 .
 ```
 
-若通过 Makefile 选择此 Dockerfile，也需在命令行指定独立的 `ASCEND_DEV_IMAGE`，避免复用默认 NPU 镜像标签。
+旧路径 `docker/Dockerfile.npu_turbo` 通过相对软链接指向同一份 Dockerfile。启动时用 `--train-backend fsdp_turbo` 和 `--turbo-config` 选择 FSDPTurbo。
 
 通过 `--load` 恢复 DCP 或 legacy checkpoint 均需 `lr_scheduler.pt`，缺少该文件的旧 checkpoint 会报错。新训练使用兼容的 HF 模型目录作为 `--hf-checkpoint`，不能直接使用 DCP 目录。
 

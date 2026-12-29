@@ -8,7 +8,7 @@ Before running either setup path, use a Relax checkout that includes [PR #1114](
 
 If your SGLang build leaves `sglang_attn_dp_size` unset, include [PR #1113](https://github.com/redai-studio/Relax/pull/1113) in the training checkout to handle that default during argument parsing.
 
-Build the Kimi variant of the [Torch 2.13 / CANN 9.2 image](../../docker/Dockerfile.npu_turbo). It sets `FSDPTURBO_ROOT` to the patched installation. The default build keeps the Qwen revision.
+Run this build in the PR #1114 checkout. Its [Torch 2.13 / CANN 9.2 Dockerfile](https://github.com/Michael-Salon/Relax/blob/2f16f16e444bfae9b0cf85f4304814b7a1830e6c/docker/Dockerfile.npu_turbo) provides the Kimi variant. It sets `FSDPTURBO_ROOT` to the patched installation. The default build keeps the Qwen revision.
 
 ```bash
 docker build -f docker/Dockerfile.npu_turbo --build-arg FSDPTURBO_VARIANT=kimi-k31 -t relax-turbo:kimi-k31 .
