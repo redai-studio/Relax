@@ -6,6 +6,7 @@
 # Ray cluster with the GLM-5 Hybrid Megatron Bridge, TileLang, DeepEP and SGLang 0.5.21.
 # MODEL_DIR=... DATA_DIR=... SAVE_DIR=... RAY_JOBS_ADDRESS=... NUM_ROLLOUT=20 SAVE_INTERVAL=20 \
 #   bash scripts/training/multimodal/run-glm5.4-bf16-128xgpu.sh
+# On TCP-only clusters set NCCL_IB_DISABLE=1, GLOO_SOCKET_IFNAME and NCCL_SOCKET_IFNAME.
 # Set SAVE_INTERVAL=0 to benchmark without checkpoint I/O. Otherwise keep
 # EXP_NAME and SAVE_DIR to resume a native checkpoint.
 
@@ -89,6 +90,7 @@ PYCONFIG
 )
 
 source "${SCRIPT_DIR}/../../models/glm5.4-754B-A40B.sh"
+source "${SCRIPT_DIR}/../glm5.4-network.sh"
 
 TRAIN_ENV_VARS='{"TORCHINDUCTOR_COMPILE_THREADS":"1"}'
 
@@ -176,9 +178,7 @@ PERF_ARGS=(
     --expert-model-parallel-size "${ep}"
     --expert-tensor-parallel-size 1
     --moe-router-fusion
-    --moe-token-dispatcher-type flex
-    --moe-flex-dispatcher-backend deepep
-    --moe-flex-dispatcher-num-sms 24
+    "${DISPATCH_ARGS[@]}"
     --moe-shared-expert-overlap
     --recompute-granularity full
     --recompute-method uniform
@@ -208,20 +208,6 @@ OPTIMIZER_ARGS=(
     --use-precision-aware-optimizer
     --main-grads-dtype fp32
     --accumulate-allreduce-grads-in-fp32
-)
-
-# Ray workers otherwise inherit their local socket interfaces, even when the
-# submitter selected a common network for all nodes.
-RUNTIME_ENV_JSON=$(python3 - <<'PYENV'
-import json
-import os
-
-runtime = json.loads(os.environ["RUNTIME_ENV_JSON"])
-for name in ("GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME", "NCCL_SOCKET_FAMILY"):
-    if os.environ.get(name):
-        runtime["env_vars"][name] = os.environ[name]
-print(json.dumps(runtime))
-PYENV
 )
 
 ray job submit ${RAY_NO_WAIT:+--no-wait} \
