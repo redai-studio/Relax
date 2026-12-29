@@ -16,7 +16,8 @@ from argparse import Namespace
 import pytest
 import torch
 
-from relax.algorithms.advantages import advantage_grpo_broadcast
+from relax.algorithms.advantages import advantage_grpo_broadcast, compute_advantages_and_returns
+
 
 LENGTHS = [2, 4, 1]
 SCALAR_REWARDS = [1.0, 2.0, 4.0]
@@ -126,6 +127,7 @@ def test_sequence_mode_divides_by_response_count(rewards):
     )
     adv, ret = advantage_grpo_broadcast(
         _args(advantage_normalization="sequence"),
+        global_response_count=len(LENGTHS),
         rewards=rewards,
         kl=_kl(),
         loss_masks=None,
@@ -152,11 +154,10 @@ def test_fully_masked_response_is_left_unscaled_and_finite():
     assert all(torch.isfinite(sample).all() for sample in adv)
 
 
-@pytest.mark.parametrize("mode", ["token", "sequence"])
-def test_normalization_modes_require_masks_or_lengths(mode):
+def test_token_mode_requires_masks_or_lengths():
     with pytest.raises(ValueError, match="loss_masks"):
         advantage_grpo_broadcast(
-            _args(advantage_normalization=mode),
+            _args(advantage_normalization="token"),
             rewards=_scalar_rewards(),
             kl=_kl(),
             loss_masks=None,
@@ -173,3 +174,31 @@ def test_unknown_mode_lists_allowed_values():
             loss_masks=_masks(),
             response_lengths=list(LENGTHS),
         )
+
+
+def test_sequence_mode_is_independent_of_partition_size():
+    args = _args(advantage_estimator="grpo", advantage_normalization="sequence")
+    rewards = _token_rewards()
+    kl = _kl()
+
+    whole, _ = compute_advantages_and_returns(args, rewards=rewards, kl=kl, global_response_count=3)
+    left, _ = compute_advantages_and_returns(args, rewards=rewards[:1], kl=kl[:1], global_response_count=3)
+    right, _ = compute_advantages_and_returns(args, rewards=rewards[1:], kl=kl[1:], global_response_count=3)
+
+    _assert_equal(whole, left + right)
+    with pytest.raises(ValueError, match="global response count"):
+        compute_advantages_and_returns(args, rewards=rewards, kl=kl)
+
+
+@pytest.mark.parametrize(
+    ("estimator", "per_token", "expected"),
+    [("rloo", True, "only for GRPO"), ("grpo", False, "default per-token loss reducer")],
+)
+def test_dispatch_rejects_incompatible_token_normalization(estimator, per_token, expected):
+    args = _args(
+        advantage_estimator=estimator,
+        advantage_normalization="token",
+        calculate_per_token_loss=per_token,
+    )
+    with pytest.raises(ValueError, match=expected):
+        compute_advantages_and_returns(args, rewards=_scalar_rewards(), kl=_kl())
