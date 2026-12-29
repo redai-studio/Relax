@@ -2,41 +2,37 @@
 
 """Test mapping collective isolation and state restoration."""
 
-import sys
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
-from types import MethodType, SimpleNamespace
+from types import MethodType
 
 import pytest
+from megatron.bridge.models.conversion.param_mapping import ReplicatedMapping
 
 from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter
 
 
+class _Mapping(ReplicatedMapping):
+    def __init__(self) -> None:
+        super().__init__("m.weight", "h.weight")
+        self.pp_group, self._tp_group, self._etp_group, self.ep_group = [object() for _ in range(4)]
+
+    def gather_from_ep_ranks(self, weights: object, module: object, name: str) -> dict[str, tuple[str, object]]:
+        return {name: ("original", weights)}
+
+
 @pytest.fixture
-def mapping_context(monkeypatch):
-    class Mapping:
-        def __init__(self):
-            self.pp_group, self._tp_group, self._etp_group, self.ep_group = [object() for _ in range(4)]
-
-        def gather_from_ep_ranks(self, weights, module, name):
-            return {name: ("original", weights)}
-
-    monkeypatch.setitem(
-        sys.modules,
-        "megatron.bridge.models.conversion.param_mapping",
-        SimpleNamespace(MegatronParamMapping=Mapping),
-    )
-    converter = BridgeConverter(Namespace(), [], None)
-    return Mapping, converter._disable_mapping_collectives
+def converter() -> BridgeConverter:
+    return BridgeConverter(Namespace(), [], None)
 
 
 @pytest.mark.parametrize("method_location", ["inherited", "class", "instance"])
 @pytest.mark.parametrize("raise_inside", [False, True])
-def test_mapping_collectives_restore_exact_state(mapping_context, method_location, raise_inside):
-    Mapping, disable = mapping_context
-
-    class Child(Mapping):
+def test_mapping_collectives_restore_exact_state(
+    converter: BridgeConverter, method_location: str, raise_inside: bool
+) -> None:
+    class Child(_Mapping):
         pass
 
     def custom(self, weights, module, name):
@@ -47,14 +43,14 @@ def test_mapping_collectives_restore_exact_state(mapping_context, method_locatio
     mapping = Child()
     if method_location == "instance":
         mapping.gather_from_ep_ranks = MethodType(custom, mapping)
-    mapping.inner = Mapping()
+    mapping.inner = _Mapping()
     mapping.inner.parent = mapping  # Recursive collection must handle cycles.
     original = vars(mapping).copy()
     inner_original = vars(mapping.inner).copy()
     class_original = dict(vars(Child))
     expected = mapping.gather_from_ep_ranks("weights", None, "key")
     try:
-        with disable(mapping):
+        with converter._disable_mapping_collectives(mapping):
             for item in (mapping, mapping.inner):
                 assert (item.pp_group, item._tp_group, item._etp_group, item.ep_group) == (None,) * 4
                 assert item.gather_from_ep_ranks("weights", None, "key") == {"key": "weights"}
@@ -68,28 +64,26 @@ def test_mapping_collectives_restore_exact_state(mapping_context, method_locatio
     assert mapping.gather_from_ep_ranks("weights", None, "key") == expected
 
 
-def test_mapping_collectives_nested_context_preserves_outer_patch(mapping_context):
-    Mapping, disable = mapping_context
-    mapping = Mapping()
+def test_mapping_collectives_nested_context_preserves_outer_patch(converter: BridgeConverter) -> None:
+    mapping = _Mapping()
     original = vars(mapping).copy()
-    with disable(mapping):
+    with converter._disable_mapping_collectives(mapping):
         outer = mapping.gather_from_ep_ranks
-        with disable(mapping):
+        with converter._disable_mapping_collectives(mapping):
             assert mapping.gather_from_ep_ranks(1, None, "key") == {"key": 1}
         assert mapping.gather_from_ep_ranks is outer
         assert mapping.ep_group is None
     assert vars(mapping) == original
 
 
-def test_mapping_collectives_concurrent_instances_do_not_interfere(mapping_context):
-    Mapping, disable = mapping_context
-    first, second, untouched = Mapping(), Mapping(), Mapping()
-    original_method = Mapping.gather_from_ep_ranks
+def test_mapping_collectives_concurrent_instances_do_not_interfere(converter: BridgeConverter) -> None:
+    first, second, untouched = _Mapping(), _Mapping(), _Mapping()
+    original_method = _Mapping.gather_from_ep_ranks
     original_states = [vars(mapping).copy() for mapping in (first, second, untouched)]
     entered, release = Event(), Event()
 
-    def convert_first():
-        with disable(first):
+    def convert_first() -> None:
+        with converter._disable_mapping_collectives(first):
             entered.set()
             assert release.wait(timeout=5)
             assert first.gather_from_ep_ranks(1, None, "key") == {"key": 1}
@@ -99,13 +93,13 @@ def test_mapping_collectives_concurrent_instances_do_not_interfere(mapping_conte
         future = pool.submit(convert_first)
         try:
             assert entered.wait(timeout=5)
-            with disable(second):
+            with converter._disable_mapping_collectives(second):
                 assert second.gather_from_ep_ranks(2, None, "key") == {"key": 2}
                 assert untouched.gather_from_ep_ranks(3, None, "key") == {"key": ("original", 3)}
             assert second.gather_from_ep_ranks(2, None, "key") == {"key": ("original", 2)}
         finally:
             release.set()
         future.result(timeout=5)
-    assert Mapping.gather_from_ep_ranks is original_method
+    assert _Mapping.gather_from_ep_ranks is original_method
     for mapping, state in zip((first, second, untouched), original_states):
         assert vars(mapping) == state
