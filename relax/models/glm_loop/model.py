@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""GLM-5.4 BF16 on Megatron's split DSA/FFN stack, PP=CP=1."""
+"""GLM-5.4 BF16 on Megatron's split DSA/FFN stack with stage-local recurrence."""
 
 from contextlib import nullcontext
 from copy import copy
@@ -14,7 +14,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa import DSAtten
 from megatron.core.transformer.experimental_attention_variant.ops.tilelang_dsa import (
     run_fused_absorbed_sparse_attention,
 )
-from megatron.core.utils import WrappedTensor
+from megatron.core.utils import WrappedTensor, make_viewless_tensor
 from torch import Tensor, nn
 
 from relax.utils.env import Envs
@@ -57,7 +57,10 @@ class LoopStack(GLMHybridStack):
     def __init__(self, config: Any, *args: Any, **kwargs: Any) -> None:
         super().__init__(config, *args, **kwargs)
         self.offload_inputs = Envs.RELAX_GLM54_CHECKPOINT_CPU_OFFLOAD
-        self.loop_gates = nn.ModuleList(nn.Linear(config.hidden_size, 1, dtype=config.params_dtype) for _ in range(2))
+        owns_loop = config.pipeline_model_parallel_size == 1 or not (self.pre_process or self.post_process)
+        self.loop_gates = nn.ModuleList(
+            nn.Linear(config.hidden_size, 1, dtype=config.params_dtype) for _ in range(2 if owns_loop else 0)
+        )
         for parameter in self.loop_gates.parameters():
             parameter.sequence_parallel = config.sequence_parallel
         for layer in self.layers[::2]:
@@ -75,10 +78,12 @@ class LoopStack(GLMHybridStack):
         padding_mask: Tensor | None = None,
         **kwargs: Any,
     ) -> Tensor:
+        if not self.pre_process:
+            hidden_states = self.input_tensor
         if isinstance(hidden_states, WrappedTensor):
             hidden_states = hidden_states.unwrap()
-        start = self.config.loop_prelude_layers
-        end = start + self.config.loop_layers
+        start = self.config.loop_prelude_layers if self.pre_process else 0
+        end = start + self.config.loop_layers if self.loop_gates else start
         packed = copy(packed_seq_params)
         # The holder belongs to this microbatch, including its checkpoint replays.
         packed._dsa_index_share_topk_holder = {}
@@ -110,7 +115,9 @@ class LoopStack(GLMHybridStack):
         hidden_states = run_loop(hidden_states, self.loop_gates, range(start, end), block)
         for index in range(end, len(self.layers) // 2):
             hidden_states = block(index, hidden_states)
-        return self.final_norm(hidden_states)
+        if self.post_process:
+            return self.final_norm(hidden_states)
+        return make_viewless_tensor(inp=hidden_states, requires_grad=hidden_states.requires_grad, keep_graph=True)
 
 
 class GlmLoopModel(GLM53FlashModel):

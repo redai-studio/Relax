@@ -1,0 +1,11 @@
+#!/bin/bash
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+#
+# Full-depth GLM-5.4 on 12 eight-GPU RDMA nodes. TP8 stays within a node.
+# PP3 splits the prelude, recurrent region and coda across 26 / 28 / 24 layers.
+# MODEL_DIR=... DATA_DIR=... SAVE_DIR=... RAY_JOBS_ADDRESS=... SAVE_INTERVAL=0 \
+#   bash scripts/training/sft/run-glm5.4-bf16-96xgpu.sh
+
+set -eo pipefail
+export GLM54_PP3=1
+exec bash "$(dirname -- "${BASH_SOURCE[0]}")/run-glm5.4-bf16-128xgpu.sh" "$@"

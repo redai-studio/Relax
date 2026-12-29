@@ -20,6 +20,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${RAY_JOBS_ADDRESS:?Set RAY_JOBS_ADDRESS to the Ray Jobs HTTP URL}"
 HF_CHECKPOINT="${MODEL_DIR}${MODEL_NAME:+/${MODEL_NAME}}"
 TRAIN_FILE="${TRAIN_FILE:-train.jsonl}"
+pp=1
 # The 64-GPU entrypoint keeps the original reduced-depth layout.
 if [[ "${GLM54_REDUCED:-0}" == 1 ]]; then
     EXP_NAME="${EXP_NAME:-glm5.4-bf16-sft}"
@@ -27,6 +28,13 @@ if [[ "${GLM54_REDUCED:-0}" == 1 ]]; then
     tp=4
     ep=32
     offload=0.66
+elif [[ "${GLM54_PP3:-0}" == 1 ]]; then
+    EXP_NAME="${EXP_NAME:-glm5.4-bf16-full-sft-pp3}"
+    gpus=96
+    tp=8
+    pp=3
+    ep=32
+    offload=1.0
 else
     EXP_NAME="${EXP_NAME:-glm5.4-bf16-full-sft}"
     gpus=128
@@ -51,6 +59,10 @@ source "${SCRIPT_DIR}/../../models/glm5.4-754B-A40B.sh"
 source "${SCRIPT_DIR}/../glm5.4-network.sh"
 
 TRAIN_ENV_VARS='{"PYTORCH_CUDA_ALLOC_CONF":"expandable_segments:True","TORCHINDUCTOR_COMPILE_THREADS":"1"}'
+
+if [[ "$pp" == 3 ]]; then
+    TRAIN_ENV_VARS='{"PYTORCH_CUDA_ALLOC_CONF":"expandable_segments:True","TORCHINDUCTOR_COMPILE_THREADS":"1","RELAX_GLM54_CHECKPOINT_CPU_OFFLOAD":"1"}'
+fi
 
 CKPT_ARGS=(
     --hf-checkpoint "${HF_CHECKPOINT}"
@@ -108,7 +120,7 @@ PERF_ARGS=(
     --sequence-parallel
     # Both backward passes through the recurrent layers must add to main_grad.
     --disable-parameter-transpose-cache
-    --pipeline-model-parallel-size 1
+    --pipeline-model-parallel-size "${pp}"
     --context-parallel-size 1
     --cp-comm-type allgather
     --expert-model-parallel-size "${ep}"

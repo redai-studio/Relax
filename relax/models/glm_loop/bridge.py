@@ -11,7 +11,7 @@ from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRe
 from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
 from megatron.bridge.models.conversion.param_mapping import ReplicatedMapping
 from megatron.bridge.models.glm_moe_dsa.glm5_bridge import GLM5Bridge
-from megatron.bridge.models.glm_moe_dsa.glm5_provider import GLM5ModelProvider
+from megatron.bridge.models.glm_moe_dsa.glm5_provider import GLM5ModelProvider, split_glm_pattern
 from megatron.core.transformer.spec_utils import ModuleSpec
 
 from .config import GlmLoopConfig
@@ -23,6 +23,7 @@ class GlmLoopProvider(GLM5ModelProvider):
     relax_architecture_keys = ("num_layers", "moe_layer_freq")
     loop_prelude_layers: int = 0
     loop_layers: int = 0
+    loop_coda_layers: int = 0
     loop_swa_window: int = 0
     vision_config: Any = None
     image_token_id: int = 0
@@ -36,8 +37,13 @@ class GlmLoopProvider(GLM5ModelProvider):
     return_dict: bool = True
 
     def configure_runtime(self, args: Namespace) -> None:
-        if self.pipeline_model_parallel_size != 1 or self.context_parallel_size != 1:
-            raise ValueError("GLM-5.4 stores recurrent KV within one PP and CP rank")
+        if self.pipeline_model_parallel_size not in (1, 3) or self.context_parallel_size != 1:
+            raise ValueError("GLM-5.4 requires PP1 or PP3 with CP1 to keep recurrent KV local")
+        if self.pipeline_model_parallel_size == 3:
+            # One stage per region keeps both passes and the KV they share on the same rank.
+            self.hybrid_layer_pattern = split_glm_pattern(
+                self.hybrid_layer_pattern, [self.loop_prelude_layers, self.loop_layers, self.loop_coda_layers]
+            )
         if args.qkv_format != "thd" or args.enable_mtp_training:
             raise ValueError("GLM-5.4 requires packed THD without MTP training")
         args.needs_cpu_image_grid = self.vision_dp_when_tp and self.tensor_model_parallel_size > 1
@@ -52,7 +58,13 @@ class GlmLoopProvider(GLM5ModelProvider):
     def provide(
         self, pre_process: bool = True, post_process: bool = True, vp_stage: int | None = None
     ) -> GlmLoopModel:
-        model = GlmLoopModel(self, build_language_model=super().provide, vp_stage=vp_stage)
+        model = GlmLoopModel(
+            self,
+            pre_process=pre_process,
+            post_process=post_process,
+            build_language_model=super().provide,
+            vp_stage=vp_stage,
+        )
         model.freeze(False, self.freeze_vision_model, self.freeze_vision_projection)
         return model
 
@@ -85,6 +97,7 @@ class GlmLoopBridge(GLM5Bridge):
         fields.update(
             loop_prelude_layers=text.loop_prelude_layers,
             loop_layers=text.loop_layers,
+            loop_coda_layers=text.loop_coda_layers,
             loop_swa_window=text.loop_swa_window,
             mrope_section=text.rope_parameters["mrope_section"],
             rope_type="rope",
