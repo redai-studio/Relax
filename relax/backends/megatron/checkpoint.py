@@ -1114,7 +1114,7 @@ def _select_hf_load_source(args: Namespace, load_path: str | None) -> str:
     return args.hf_checkpoint
 
 
-def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str | None):
+def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str | None, *, bridge=None):
     assert args.megatron_to_hf_mode == "bridge", "Only bridge mode is supported for loading HF checkpoint"
     from megatron.bridge import AutoBridge
 
@@ -1133,7 +1133,8 @@ def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str | None):
         use_sequence_classification_lm_head_for_hf_load(ddp_model),
         megatron_bridge_utils.patch_megatron_model(ddp_model),
     ):
-        bridge = AutoBridge.from_hf_pretrained(source_path, trust_remote_code=True)
+        if bridge is None:
+            bridge = AutoBridge.from_hf_pretrained(source_path, trust_remote_code=True)
         fp8_source = validate_fp8_hf_import(bridge, optimizer)
         capture_original = optimizer is not None and (
             fp8_source

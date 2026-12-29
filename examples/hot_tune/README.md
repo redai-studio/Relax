@@ -43,7 +43,7 @@ Hybrid 关闭 Rollout 卸载时可调整权重同步间隔，评估步和最后�
 
 [Nsight Systems 采集](./http-api.md#在-grpo-actor-和-sft-中按需采集-nsight-systems)需要启动前指定 rank。GRPO 使用 `hot_tune.nsys_ranks`，SFT 使用 `sft_updates.nsys_ranks`。启动后可通过 HTTP 按训练步、算子和前反向发起采集、查询报告或取消。采集步不参与性能计分。
 
-[SFT 同布局重放](./http-api.md#同布局-sft-从初态复验)仅用于 benchmark。重置会丢弃当前训练进度。请从固定 HF 权重启动，为每个 rank 的初态快照预留本地磁盘，为缓存批次预留 CPU 内存。暂不支持 FP8 参数存储或 FP8 Adam 动量。
+[SFT 同布局重放](./http-api.md#同布局-sft-从初态复验)仅用于 benchmark。重置会丢弃当前训练进度。每次重放从原 HF 路径原位加载权重，复用模型和优化器，不写全量初态快照。请保持 HF 文件可读且不变，为缓存批次、持久缓冲区和 LoRA 适配器预留 CPU 内存。暂不支持已释放词表头的分类或奖励模型、FP8 参数存储或 FP8 Adam 动量。
 
 [内核替换](./http-api.md#发现并替换内核)只覆盖可重绑定的调用点，不能直接覆写已加载的动态库或全局 dispatcher 注册。涉及缓存写入、通信或工作区变化时需专门适配。Rollout 通用算子、GDN 专项、请求池预留和 TP 切换使用不同启动配置。共卡的通用算子更新与 GenRM 副本调配分开启用。
 

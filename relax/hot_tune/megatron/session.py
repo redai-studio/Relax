@@ -422,8 +422,8 @@ class MegatronUpdateSession:
             if self.publisher:
                 self.job_state.close(self.revision, failure=failure)
         finally:
-            if self.resident_reset is not None and self.resident_reset.initial is not None:
-                self.resident_reset.initial.close()
+            if self.resident_reset is not None:
+                self.resident_reset.initial = None
             if self.profile is not None and self.profile.active is not None:
                 self.profile.fail_local("Job ended before capture completed")
 

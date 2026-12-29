@@ -63,6 +63,8 @@ class ResidentReset:
         self.unavailable = self._unsupported()
 
     def _unsupported(self) -> str | None:
+        from relax.engine.sft.runtime import is_rm_mode
+
         args = self.actor.args
         if (
             not args.hf_checkpoint
@@ -74,6 +76,8 @@ class ResidentReset:
             return "Requires synchronous Megatron DDP"
         if args.optimizer != "adam" or not args.bf16 or args.reset_optimizer_states:
             return "Requires BF16 Adam without per-step optimizer reset"
+        if is_rm_mode(args) or getattr(args, "task_type", None) == "seq_cls":
+            return "HF replay cannot reload the vocabulary head released after task-head initialization"
         if getattr(args, "fp8_param_gather", False) or getattr(args, "reuse_grad_buf_for_mxfp8_param_ag", False):
             return "Resident replay cannot restore FP8 parameter storage and its quantization metadata"
         if any(getattr(args, key, None) == torch.uint8 for key in ("exp_avg_dtype", "exp_avg_sq_dtype")):
@@ -114,8 +118,8 @@ class ResidentReset:
         self.initial = InitialState(self.actor, get_cuda_rng_tracker())
         return dict(
             pid=os.getpid(),
-            restore_source="rank_local_snapshot",
-            disk_bytes=self.initial.disk_bytes,
+            restore_source="hf_checkpoint",
+            disk_bytes=0,
             cpu_bytes=self.initial.cpu_bytes,
             gpu_bytes=torch.cuda.memory_allocated() - before,
             layout={
@@ -208,7 +212,21 @@ class ResidentReset:
             self.session.write_receipt(receipt, "refused", failed_stage="prepare", failed_ranks=reports)
             return
         self._stage("drain", self.session.drain_device)
-        self._stage("weights", self.initial.restore_weights)
+        bridge = self._stage("prepare_hf", self.initial.prepare_reload)
+        started = time.monotonic()
+        try:
+            self.initial.restore_weights(bridge)
+        except (Exception, SystemExit) as exc:
+            # Peers may be inside Bridge TP/PP collectives. Report directly to
+            # the driver instead of waiting for a second collective on Gloo.
+            self.session.closed = True
+            failure = dict(receipt, phase="in_doubt", failed_stage="weights", rank=self.session.rank, error=str(exc))
+            self.session.job_state.close(self.session.revision, failure=failure)
+            raise RuntimeError("SFT HF reload failed. Cold start required") from exc
+        finally:
+            del bridge
+        receipt["seconds"]["weights"] = time.monotonic() - started
+        self._stage("verify_weights", self.initial.verify_weights)
         self._stage("optimizer", self.initial.restore_optimizer)
         self._stage("synchronize", self.session.drain_device)
         self.index = 0
