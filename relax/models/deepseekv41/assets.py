@@ -44,19 +44,27 @@ V41_REPLICATED_LAYER_WEIGHTS = {
 }
 
 
-def read_safetensors_header(path: Path) -> tuple[dict[str, Any], int]:
-    """Return tensor records and the byte offset of shard data without loading
-    weights."""
-    with path.open("rb") as source:
+def _header_bytes(path: Path) -> bytes:
+    with path.open("rb", buffering=0) as source:
         prefix = source.read(8)
         if len(prefix) != 8:
             raise ValueError(f"Invalid safetensors header: {path}")
         size = struct.unpack("<Q", prefix)[0]
-        if size > min(path.stat().st_size - 8, 100 * 1024**2):
+        if not 0 < size <= min(path.stat().st_size - 8, 100 * 1024**2):
             raise ValueError(f"Invalid safetensors header size: {path}")
-        header = json.loads(source.read(size))
+        raw = source.read(size)
+        if len(raw) != size:
+            raise ValueError(f"Incomplete safetensors header: {path}")
+        return raw
+
+
+def read_safetensors_header(path: Path) -> tuple[dict[str, Any], int]:
+    """Return tensor records and the byte offset of shard data without loading
+    weights."""
+    raw = _header_bytes(path)
+    header = json.loads(raw)
     header.pop("__metadata__", None)
-    return header, size + 8
+    return header, len(raw) + 8
 
 
 def vision_tensor_shapes(config: dict[str, Any]) -> dict[str, tuple[int, ...]]:
@@ -114,6 +122,42 @@ FROZEN_BASE_RECORD = "v41-frozen-base.json"
 CHECKPOINT_BASE_REQUIREMENTS = {FROZEN_BASE_RECORD: "the original composite DeepSeek V4.1 BF16 base"}
 
 
+def _base_record(root: Path, field: str, fingerprints: list) -> dict[str, Any]:
+    files = [
+        "config.json",
+        "model.safetensors.index.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        *NATIVE_VISION_FILES,
+    ]
+    for name in ("chat_template.jinja", "conversion.json"):
+        if (root / name).is_file():
+            files.append(name)
+    return {
+        "files_sha256": {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in files},
+        field: hashlib.sha256(json.dumps(fingerprints).encode()).hexdigest(),
+    }
+
+
+def snapshot_engram_base(root: Path) -> dict[str, Any]:
+    """Bind Turbo to the frozen shard layout before cache cleanup, independent of local mtimes."""
+    validate_vision_files(root)
+    mapping = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+    shards = {
+        shard
+        for key, shard in mapping.items()
+        if key.endswith((".engram.embed.weight", ".engram.embed.scale"))
+        or key.startswith(("vision.", "aligner.", "image_"))
+    }
+    fingerprints = []
+    for name in sorted(shards):
+        if Path(name).name != name or not name.endswith(".safetensors"):
+            raise ValueError(f"Unexpected frozen shard path: {name}")
+        path = root / name
+        fingerprints.append((name, path.stat().st_size, hashlib.sha256(_header_bytes(path)).hexdigest()))
+    return _base_record(root, "frozen_headers_sha256", fingerprints)
+
+
 def _shard_digest(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
@@ -123,13 +167,12 @@ def _shard_digest(path: Path) -> str:
 
 
 def snapshot_frozen_base(root: Path, *, content: bool = False) -> dict[str, Any]:
-    """Snapshot the current HF payload before the node-local cache can be removed."""
+    """Reproduce Megatron shard stats or an older Turbo full-content record."""
     validate_vision_files(root)
     index = root / "model.safetensors.index.json"
     shards = sorted(set(json.loads(index.read_text())["weight_map"].values()))
     if content:
-        # S3 materializations have new mtimes on every download. Read each
-        # node-local shard once, in parallel, without materializing tensors.
+        # Only older Turbo records require reading the weight payload on restore.
         from concurrent.futures import ThreadPoolExecutor
 
         if any(Path(name).name != name for name in shards):
@@ -143,14 +186,7 @@ def snapshot_frozen_base(root: Path, *, content: bool = False) -> dict[str, Any]
             stat = (root / name).stat()
             fingerprints.append((name, stat.st_size, stat.st_mtime_ns))
         field = "shard_stats_sha256"
-    files = ["config.json", index.name, "tokenizer.json", "tokenizer_config.json", *NATIVE_VISION_FILES]
-    for name in ("chat_template.jinja", "conversion.json"):
-        if (root / name).is_file():
-            files.append(name)
-    return {
-        "files_sha256": {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in files},
-        field: hashlib.sha256(json.dumps(fingerprints).encode()).hexdigest(),
-    }
+    return _base_record(root, field, fingerprints)
 
 
 @lru_cache(maxsize=4)
@@ -159,7 +195,9 @@ def frozen_base_identity(root: Path) -> dict[str, Any]:
     return snapshot_frozen_base(root)
 
 
-def check_frozen_base(directory: Path, base: Path | dict[str, Any], *, record: bool = False) -> None:
+def check_frozen_base(
+    directory: Path, base: Path | dict[str, Any], *, record: bool = False, legacy_root: Path | None = None
+) -> None:
     """Check a mounted base or the snapshot captured by Turbo during initialization."""
     path = directory / FROZEN_BASE_RECORD
     saved = None
@@ -167,8 +205,13 @@ def check_frozen_base(directory: Path, base: Path | dict[str, Any], *, record: b
         saved = json.loads(path.read_text())
         if not isinstance(saved, dict):
             raise ValueError(f"Invalid training base identity in {path}")
-    if isinstance(base, dict):
+    if legacy_root is not None and saved is not None and "frozen_headers_sha256" not in saved:
+        # The cached layout cannot verify a legacy stats or full-content record.
+        expected = snapshot_frozen_base(legacy_root, content="shard_content_sha256" in saved)
+    elif isinstance(base, dict):
         expected = base
+    elif saved is not None and "frozen_headers_sha256" in saved:
+        expected = snapshot_engram_base(base)
     elif saved is not None and "shard_content_sha256" in saved:
         expected = snapshot_frozen_base(base, content=True)
     else:

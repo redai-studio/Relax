@@ -255,27 +255,22 @@ def _frozen_host_engram_params(model: torch.nn.Module) -> dict[str, torch.nn.Par
 
 
 def _snapshot_engram_base(args: Namespace) -> dict[str, Any]:
-    """Agree on a single base before the S3 cache can be cleaned up."""
-    from relax.models.deepseekv41.assets import snapshot_frozen_base
-    from relax.utils.s3_model_loader import is_s3_uri
+    """Verify one frozen shard layout per local copy before any cache cleanup."""
+    from relax.models.deepseekv41.assets import snapshot_engram_base
 
     group = get_gloo_group()
     world_size = dist.get_world_size(group)
     root = Path(args.hf_checkpoint)
-    source = getattr(args, "model_source", None)
-    cached = source is not None and is_s3_uri(source.uri)
-    reader = True
-    if cached:
-        # All actors in a pod share a single SHM download.
-        locations = [None] * world_size
-        location = (socket.gethostname(), str(root))
-        dist.all_gather_object(locations, location, group=group)
-        reader = locations.index(location) == dist.get_rank(group)
+    # Ranks in the same pod share a mounted directory or a single S3 download.
+    locations = [None] * world_size
+    location = (socket.gethostname(), str(root.absolute()))
+    dist.all_gather_object(locations, location, group=group)
+    reader = locations.index(location) == dist.get_rank(group=group)
 
     identity = None
     try:
         if reader:
-            identity = snapshot_frozen_base(root, content=cached)
+            identity = snapshot_engram_base(root)
     except Exception as exc:
         # Every rank must complete this collective even if a local shard is missing.
         identity = f"{type(exc).__name__}: {exc}"
@@ -957,7 +952,7 @@ def load_checkpoint(
             if base is not None and (Path(selection[0]) / _DCP_METADATA).is_file():
                 from relax.models.deepseekv41.assets import check_frozen_base
 
-                check_frozen_base(Path(selection[0]), base)
+                check_frozen_base(Path(selection[0]), base, legacy_root=Path(args.hf_checkpoint))
         except Exception as error:
             # A malformed HF index must also stop every rank before DCP mutates live state.
             selection[1] = f"{type(error).__name__}: {error}"
