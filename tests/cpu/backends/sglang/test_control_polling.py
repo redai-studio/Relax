@@ -9,7 +9,6 @@ import pytest
 
 @pytest.mark.skipif(find_spec("torch_npu") is not None, reason="NPU images use native SGLang polling")
 async def test_sglang_weight_update_control_polling(monkeypatch: pytest.MonkeyPatch) -> None:
-    pytest.importorskip("sglang")
     # Importing the HTTP server normally installs uvloop for the whole process.
     with monkeypatch.context() as imports:
         imports.setattr(asyncio, "set_event_loop_policy", lambda _: None)

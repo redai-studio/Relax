@@ -15,8 +15,8 @@ from relax.utils.training.indexer_replay import IndexerReplay
 class _FakeModel:
     role = "actor"
 
-    def __call__(self, **_kwargs) -> torch.Tensor:
-        return torch.ones(1, dtype=torch.bfloat16 if _kwargs.get("fp32_output") is False else torch.float32)
+    def __call__(self, *, fp32_output: bool = True, **_kwargs) -> torch.Tensor:
+        return torch.ones(1, dtype=torch.float32 if fp32_output else torch.bfloat16)
 
     def zero_grad_buffer(self) -> None:
         pass
@@ -49,7 +49,7 @@ class _FakeScheduler:
 def test_train_one_step_counts_each_logical_microbatch_once(
     monkeypatch, num_model_chunks, chunked, bf16, replay, score_centering, expected_dtype
 ):
-    model_module = pytest.importorskip("relax.backends.megatron.model")
+    from relax.backends.megatron import model as model_module
 
     args = Namespace(
         recompute_loss_function=False,

@@ -3,29 +3,26 @@
 """Exercise the installed SGLang parser, including its registry reload pass."""
 
 import copy
-import importlib.util
 import json
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
+from unittest.mock import Mock
 
 import pytest
+import torch
+from safetensors.torch import save_file
+from sglang.srt.configs.load_config import LoadConfig
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 
 @pytest.fixture(scope="module")
 def config_module():
-    pytest.importorskip("transformers", exc_type=ImportError)
-    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
-
     names = ("qwen4_moe", "qwen4_moe_text", "qwen4_moe_vision")
     registered = {name: CONFIG_MAPPING[name] for name in names if name in CONFIG_MAPPING}
-    pytest.importorskip("sglang", exc_type=ImportError)
-    prefix = (
-        "sglang.srt.hf_transformers"
-        if importlib.util.find_spec("sglang.srt.hf_transformers")
-        else "sglang.srt.utils.hf_transformers"
-    )
-    module = pytest.importorskip(f"{prefix}.config", exc_type=ImportError)
+    from sglang.srt.hf_transformers import config as module
+
     assert {name: CONFIG_MAPPING[name] for name in names if name in CONFIG_MAPPING} == registered
     return module
 
@@ -162,13 +159,6 @@ assert (model / "config.json").read_bytes() == original
 
 
 def test_no_ple_loader_skips_ple_before_reading_mixed_shard(tmp_path, monkeypatch):
-    from contextlib import contextmanager
-    from unittest.mock import Mock
-
-    import torch
-    from safetensors.torch import save_file
-    from sglang.srt.configs.load_config import LoadConfig
-
     from relax.backends.sglang import qwen_ple_loader
 
     keep = "model.language_model.layers.1.mlp.weight"

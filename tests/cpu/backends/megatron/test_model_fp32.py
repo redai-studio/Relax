@@ -7,7 +7,8 @@ import torch
 
 
 def test_model_precision_declarations_survive_megatron_bf16_wrapping():
-    module = pytest.importorskip("megatron.core.transformer.module")
+    from megatron.core.transformer import module
+
     if not hasattr(module, "mark_keep_in_fp32"):
         pytest.skip("Megatron Core does not support FP32 tensor marking")
     from megatron.core.transformer.moe.router import TopKRouter

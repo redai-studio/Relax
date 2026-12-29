@@ -10,10 +10,10 @@
 # PPU, etc.) with minimal code changes throughout the framework.
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
-from typing import Callable
 
 import torch
 

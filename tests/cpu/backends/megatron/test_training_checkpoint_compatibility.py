@@ -1,34 +1,18 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""CPU regressions for training compatibility without Megatron imports.
+"""CPU regressions for Megatron train-state offload, optimizer reset and HF export."""
 
-Load the production definitions with their runtime collaborators substituted;
-no CUDA initialization or distributed training is performed.
-"""
-
-import ast
 import json
-import string
+import shutil
 import sys
-from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
+import torch
 
-from relax.utils.timer import Timer
-
-
-_ROOT = Path(__file__).resolve().parents[4]
-
-
-def _load(path, names, namespace):
-    source = _ROOT / path
-    nodes = [node for node in ast.parse(source.read_text()).body if getattr(node, "name", None) in names]
-    future = ast.parse("from __future__ import annotations").body[0]
-    exec(compile(ast.Module(body=[future, *nodes], type_ignores=[]), str(source), "exec"), namespace)
-    return SimpleNamespace(**namespace)
+from relax.backends.megatron import model as training
+from relax.backends.megatron.weight_update import train_offload
 
 
 @pytest.mark.parametrize(
@@ -43,19 +27,16 @@ def _load(path, names, namespace):
     ],
 )
 def test_sgd_selective_offload_rejected_including_tms_fallback(
-    monkeypatch, enabled, selective, preloaded, usable, optimizer, rejected
-):
-    module = _load(
-        "relax/backends/megatron/weight_update/train_offload.py",
-        {"MegatronTrainStateOffloader"},
-        {
-            "torch_memory_saver_preloaded": lambda: preloaded,
-            "_TmsOffloadStrategy": Mock(),
-            "_SelectiveOffloadStrategy": Mock(),
-            "logger": Mock(),
-        },
-    )
-    cls = module.MegatronTrainStateOffloader
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
+    selective: bool,
+    preloaded: bool,
+    usable: bool,
+    optimizer: str,
+    rejected: bool,
+) -> None:
+    cls = train_offload.MegatronTrainStateOffloader
+    monkeypatch.setattr(train_offload, "torch_memory_saver_preloaded", lambda: preloaded)
     monkeypatch.setattr(cls, "_init_torch_memory_saver", staticmethod(lambda args: usable))
     args = SimpleNamespace(offload_train=enabled, selective_offload=selective, optimizer=optimizer, fp8=None)
     if rejected:
@@ -68,61 +49,56 @@ def test_sgd_selective_offload_rejected_including_tms_fallback(
 
 
 @pytest.mark.parametrize("reset", [False, True])
-def test_reset_sgd_momentum_prevents_zero_gradient_update(reset):
-    torch = pytest.importorskip("torch")
+def test_reset_sgd_momentum_prevents_zero_gradient_update(monkeypatch: pytest.MonkeyPatch, reset: bool) -> None:
+    model = torch.nn.Module()
+    model.config = SimpleNamespace()
     parameter = torch.nn.Parameter(torch.tensor([1.0]))
+    model.register_parameter("weight", parameter)
     optimizer = torch.optim.SGD([parameter], lr=0.1, momentum=0.9, weight_decay=0)
     parameter.grad = torch.ones_like(parameter)
     optimizer.step()
     before = parameter.detach().clone()
     args = SimpleNamespace(
+        use_distributed_optimizer=False,
         overlap_grad_reduce=False,
         overlap_param_gather=False,
-        empty_unused_memory_level=0,
         reset_optimizer_states=reset,
-        manual_gc=False,
     )
-
-    class StopAfterReset(Exception):
-        pass
-
-    def stop(args):
-        raise StopAfterReset
-
-    module = _load(
-        "relax/backends/megatron/model.py",
-        {"train"},
-        {
-            "trace_model_train": lambda **_: lambda fn: fn,
-            "get_args": lambda: args,
-            "Timer": Timer,
-            "DataIterator": type("DataIterator", (), {}),
-            "DDP": type("DDP", (), {}),
-            "get_model_config": lambda model: SimpleNamespace(),
-            "finalize_model_grads": Mock(),
-            "is_lora_enabled": lambda args: False,
-            "resident_sft_param_overlap_enabled": lambda args: False,
-            "should_disable_forward_pre_hook": stop,
-            "mpu": Mock(),
-            "logger": Mock(),
-            "torch": torch,
-        },
+    monkeypatch.setattr(training, "get_args", lambda: args)
+    monkeypatch.setattr(training, "Timer", SimpleNamespace)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 0)
+    monkeypatch.setattr(
+        training,
+        "mpu",
+        SimpleNamespace(
+            get_data_parallel_rank=lambda **kw: 0,
+            get_tensor_model_parallel_rank=lambda: 0,
+            get_pipeline_model_parallel_rank=lambda: 0,
+            get_pipeline_model_parallel_world_size=lambda: 1,
+            get_expert_model_parallel_rank=lambda: 0,
+            get_context_parallel_rank=lambda: 0,
+        ),
     )
-    chain = SimpleNamespace(chained_optimizers=[SimpleNamespace(optimizer=optimizer)], scale_loss=Mock())
-    with pytest.raises(StopAfterReset):
-        module.train(0, [SimpleNamespace(train=Mock(), parameters=lambda: iter(()))], chain, None, [[]], [])
-    parameter.grad.zero_()
+    chain = SimpleNamespace(chained_optimizers=[SimpleNamespace(optimizer=optimizer)], scale_loss=lambda loss: loss)
+    # An empty rollout runs the real reset without consuming another gradient.
+    training.train(0, [model], chain, None, data_iterator=[[]], num_microbatches=[])
+    parameter.grad = torch.zeros_like(parameter)
     optimizer.step()
     assert torch.equal(parameter, before) == reset
+    # Without reset, the previous unit gradient contributes 0.1 * 0.9 to the second update.
+    torch.testing.assert_close(parameter, torch.tensor([0.9 if reset else 0.81]))
 
 
 @pytest.mark.parametrize("reference_template", [None, "different reference template"])
-def test_bf16_export_keeps_actor_artifacts_with_weights_only_reference(monkeypatch, tmp_path, reference_template):
+def test_bf16_export_keeps_actor_artifacts_with_weights_only_reference(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, reference_template: str | None
+) -> None:
     actor, reference = tmp_path / "actor", tmp_path / "reference"
     actor.mkdir()
     reference.mkdir()
-    (actor / "config.json").write_text(json.dumps({"quantization_config": {"quant_method": "fp8"}}))
-    (reference / "config.json").write_text("{}")
+    actor_config = {"model_type": "qwen4_moe", "quantization_config": {"quant_method": "fp8"}}
+    (actor / "config.json").write_text(json.dumps(actor_config))
+    (reference / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
     (actor / "tokenizer.json").write_text("actor template")
     (actor / "processor.json").write_text("actor processor")
     if reference_template is not None:
@@ -131,51 +107,42 @@ def test_bf16_export_keeps_actor_artifacts_with_weights_only_reference(monkeypat
     recorded = {}
 
     class Bridge:
-        def __init__(self, source):
+        def __init__(self, source: str, **kwargs: object) -> None:
             self.source = Path(source)
-            self.hf_pretrained = SimpleNamespace(save_artifacts=self.save_artifacts)
+            self._model_bridge = SimpleNamespace()
+            self.hf_pretrained = SimpleNamespace(
+                config=SimpleNamespace(**json.loads((self.source / "config.json").read_text())),
+                save_artifacts=self.save_artifacts,
+            )
 
-        def save_artifacts(self, path, **kwargs):
-            for name in ("tokenizer.json", "processor.json"):
-                (path / name).write_text((self.source / name).read_text())
-            config = json.loads((self.source / "config.json").read_text())
-            config.pop("quantization_config", None)
-            (path / "config.json").write_text(json.dumps(config))
+        def save_artifacts(self, path: Path, **kwargs: object) -> None:
+            # Only the production BF16 exporter may strip FP8 metadata.
+            for name in ("tokenizer.json", "processor.json", "config.json"):
+                shutil.copyfile(self.source / name, path / name)
 
-        def save_hf_pretrained(self, model, path, strict):
+        def save_hf_pretrained(self, model: list[torch.nn.Module], path: Path, strict: bool) -> None:
             self.hf_pretrained.save_artifacts(path, original_source_path=None, additional_files=None)
             recorded.update(weights=self.source, strict=strict)
 
     monkeypatch.setitem(
         sys.modules,
         "megatron.bridge",
-        SimpleNamespace(AutoBridge=SimpleNamespace(from_hf_pretrained=lambda source, **_: Bridge(source))),
-    )
-    module = _load(
-        "relax/backends/megatron/model.py",
-        {"_hf_export_reference", "_resolve_save_hf_path", "save_hf_model"},
-        {
-            "Path": Path,
-            "json": json,
-            "string": string,
-            "torch": SimpleNamespace(distributed=SimpleNamespace(is_initialized=lambda: False)),
-            "patch_megatron_model": lambda model: nullcontext(),
-            "is_lora_enabled": lambda args: False,
-            "_invoke_save_hf_post_hook": Mock(),
-            "logger": Mock(),
-        },
+        SimpleNamespace(AutoBridge=SimpleNamespace(from_hf_pretrained=Bridge)),
     )
     args = SimpleNamespace(
         hf_checkpoint=str(actor),
         ref_load=str(reference),
         save_hf_dtype="bf16",
         save_hf=str(tmp_path / "out"),
+        save_hf_post_hook_path=None,
         mtp_num_layers=None,
     )
-    module.save_hf_model(args, 0, [])
+    model = torch.nn.Identity()
+    model.config = SimpleNamespace(share_embeddings_and_output_weights=False)
+    training.save_hf_model(args, 0, [model])
     output = tmp_path / "out/iter_0000000"
     assert recorded == {"weights": reference, "strict": True}
     assert (output / "tokenizer.json").read_text() == "actor template"
     assert (output / "processor.json").read_text() == "actor processor"
     assert "quantization_config" not in json.loads((output / "config.json").read_text())
-    assert "quantization_config" in json.loads((actor / "config.json").read_text())
+    assert json.loads((actor / "config.json").read_text()) == actor_config

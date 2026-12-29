@@ -203,3 +203,56 @@ index 17e07fa..6d4a05d 100644
  
      output = all_to_all(context_layer, spg, gather_idx, scatter_idx, query_layer.size(scatter_idx))
  
+diff --git a/transformer_engine/pytorch/triton/sort_chunks_by_idx.py b/transformer_engine/pytorch/triton/sort_chunks_by_idx.py
+index e4b053f..c950493 100644
+--- a/transformer_engine/pytorch/triton/sort_chunks_by_idx.py
++++ b/transformer_engine/pytorch/triton/sort_chunks_by_idx.py
+@@ -86,6 +86,23 @@
+         tl.store(dst_rows_ptr + safe_token_offsets, dst_rows, mask=store_mask)
+
+
++@triton.jit
++def _chunk_row_map_kernel(SIZES, ORDER, OUT, SPLITS: tl.constexpr, BLOCK: tl.constexpr):
++    # One program owns a source chunk. ORDER lists source chunks in destination order.
++    pid = tl.program_id(0)
++    i = tl.arange(0, SPLITS)
++    lengths = tl.load(SIZES + i).to(tl.int32)
++    order = tl.load(ORDER + i).to(tl.int32)
++    dest_lengths = tl.load(SIZES + order).to(tl.int32)
++    start = tl.sum(tl.where(i < pid, lengths, 0), axis=0)
++    rank = tl.sum(tl.where(order == pid, i, 0), axis=0)
++    target = tl.sum(tl.where(i < rank, dest_lengths, 0), axis=0)
++    n = tl.load(SIZES + pid).to(tl.int32)
++    for k in range(0, n, BLOCK):
++        offset = k + tl.arange(0, BLOCK)
++        tl.store(OUT + start + offset, target + offset, mask=offset < n)
++
++
+ def make_chunk_sort_map(
+     split_sizes: torch.Tensor,
+     sorted_indices: torch.Tensor,
+@@ -106,6 +123,24 @@
+     num_splits: int
+         Number of splits of split_sizes and sorted_indices.
+     """
++    # This layout amortizes both prefix sums over the rows of each chunk.
++    if (
++        num_splits == 256
++        and 0 < num_tokens < 2**24
++        and split_sizes.shape == sorted_indices.shape == (num_splits,)
++        and split_sizes.device == sorted_indices.device
++        and split_sizes.device.type == "npu"
++        and split_sizes.is_contiguous()
++        and sorted_indices.is_contiguous()
++        and split_sizes.dtype in (torch.int32, torch.int64)
++        and sorted_indices.dtype in (torch.int32, torch.int64)
++    ):
++        block = 128
++        # Keep the final masked vector within the allocation.
++        rows = torch.empty(num_tokens + block, device=split_sizes.device, dtype=torch.int32)
++        _chunk_row_map_kernel[(num_splits,)](split_sizes, sorted_indices, rows, num_splits, block)
++        return rows[:num_tokens]
++
+     row_id_map = torch.empty((num_tokens,), dtype=torch.int32, device="npu")
+     num_blocks = min(get_vector_num(), num_tokens)
+     block_size = triton.cdiv(num_tokens, num_blocks)

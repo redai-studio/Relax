@@ -489,6 +489,27 @@ def test_qwen38_flops_hf_visual_regex_does_not_freeze_vision_under_megatron(qwen
     assert with_pattern == pytest.approx(trainable)
 
 
+@pytest.mark.parametrize("text_only", [False, True])
+def test_qwen38_flops_mindspeed_bridge_freeze_patterns(qwen38_config, monkeypatch, text_only):
+    monkeypatch.setattr("relax.utils.device.is_npu_available", True)
+    counter = FlopsCounter(qwen38_config.text_config if text_only else qwen38_config)
+    batch = dict(images_seqlens=None if text_only else [256], **_QWEN38_MTP)
+    actual, _ = counter.estimate(
+        [1024],
+        1.0,
+        train_backend="megatron",
+        megatron_to_hf_mode="bridge",
+        freeze_params_name_list=["visual", "vision_model", "indexer", r"ple[.]ple_embedding[.]weight$"],
+        **batch,
+    )
+    # These selectors freeze the tower and merger, but only the lookup table within PLE.
+    expected, _ = counter.estimate(
+        [1024], 1.0, resolved_vision_freeze=(True, True), resolved_ple_freeze=(True, False), **batch
+    )
+    assert expected > 0
+    assert actual == pytest.approx(expected)
+
+
 def test_qwen38_flops_megatron_visual_regex_skips_without_resolved_state(qwen38_config):
     # Megatron matches freeze regexes against its own vision_model.* names,
     # but a whole-scope freeze still cannot be certified from the regex

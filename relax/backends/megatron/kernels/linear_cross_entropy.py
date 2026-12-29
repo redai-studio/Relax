@@ -1323,12 +1323,12 @@ try:
         _dedicated_events: list[torch.cuda.Event] = field(default_factory=list)
         _initialized: bool = field(default=False)
         _fwd_mainloop_kernels: dict[str, cute.kernel] = field(default_factory=dict)
-        _vocab_per_split: int = field(default=int(os.environ.get("LCE_FWD_VOCAB_SPLIT_SIZE", 512 * 6)))
+        _vocab_per_split: int = field(default=int(os.environ.get("LCE_FWD_VOCAB_SPLIT_SIZE", str(512 * 6))))
 
     @dataclass
     class BwdConfig:
         _bwd_kernel: dict[str, cute.kernel] = field(default_factory=dict)
-        _vocab_per_split: int = field(default=int(os.environ.get("LCE_BWD_VOCAB_SPLIT_SIZE", 512 * 6)))
+        _vocab_per_split: int = field(default=int(os.environ.get("LCE_BWD_VOCAB_SPLIT_SIZE", str(512 * 6))))
 
     @lru_cache(maxsize=1)
     def _get_fwd_config() -> FwdConfig:

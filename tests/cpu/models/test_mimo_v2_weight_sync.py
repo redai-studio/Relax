@@ -4,9 +4,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
-
-pytest.importorskip("megatron.bridge")
 from megatron.core.extensions.transformer_engine import TEDotProductAttention
 
 from relax.backends.megatron.weight_update import common

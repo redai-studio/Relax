@@ -17,6 +17,10 @@ class Tokenizer:
     pad_token_id = 9
     chat_template = "test"
 
+    def apply_chat_template(self, messages, *, tokenize, **kwargs):
+        assert not tokenize
+        return "rendered"
+
     def convert_tokens_to_ids(self, token):
         return {"<|image_pad|>": 3, "<|vision_start|>": 2, "<|vision_end|>": 4}.get(token, -1)
 
@@ -55,7 +59,7 @@ def dataset(tmp_path, **kwargs):
 
 def test_all_text_is_supervised_and_expanded_media_is_masked(tmp_path):
     ds = dataset(tmp_path)
-    with patch("relax.engine.sft.dataset.streaming.render_to_text", return_value="rendered") as render:
+    with patch.object(ds.tokenizer, "apply_chat_template", wraps=ds.tokenizer.apply_chat_template) as render:
         sample = ds._render_one(0)
     render.assert_called_once()
     assert sample.sample.images == ["image.png"]
@@ -75,16 +79,14 @@ def test_cpt_rejects_generation_only_prefix(tmp_path):
 
 def test_expanded_multimodal_cpt_cannot_be_truncated(tmp_path):
     ds = dataset(tmp_path, capacity=7, oversize_strategy="truncate_right")
-    with patch("relax.engine.sft.dataset.streaming.render_to_text", return_value="rendered"):
-        sample = ds._render_one(0)
+    sample = ds._render_one(0)
     with pytest.raises(ValueError, match="misalign"):
         ds._build_processed(sample, [1, 2, 3, 3, 3, 4, 5, 9], {"pixel_values": torch.ones(1)})
 
 
 def test_cpt_video_inserted_timestamps_skip_sft_alignment(tmp_path):
     ds = dataset(tmp_path)
-    with patch("relax.engine.sft.dataset.streaming.render_to_text", return_value="rendered"):
-        sample = ds._render_one(0)
+    sample = ds._render_one(0)
     # A processor may add a timestamp before each expanded video frame.
     expanded = [1, 77, 2, 3, 3, 4, 78, 2, 3, 4, 5, 9]
     with patch("relax.engine.sft.dataset.streaming._expand_loss_mask_via_alignment") as align:

@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from conftest import (
-    HAS_DEPS,
     AwaitableValue,
     create_test_manager,
     make_engine_group,
@@ -36,7 +35,6 @@ def single_rank_collective(monkeypatch):
 def make_recovery():
     from relax.distributed.ray import rollout
 
-    assert HAS_DEPS, "Shared Ray test helpers failed to import rollout runtime dependencies"
     engine = make_mock_engine(url="http://engine-b:30000")
     engine._actor_id.hex.return_value = "actor-b"
     engine._get_local_state.return_value = ActorTableData.ALIVE

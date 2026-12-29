@@ -362,15 +362,15 @@ def _grpo_chunked_mtp_enabled(args=None) -> bool:
 
 
 def _resolve_chunk_size() -> int:
-    """MTP head chunk size = --sft-logits-chunk-size (default 1024)."""
+    """Use the same projection budget as the main head."""
     try:
         from megatron.training.global_vars import get_args
 
         args = get_args()
-    except Exception:
-        args = None
-    cs = int(args.sft_logits_chunk_size or 1024) if args is not None else 1024
-    return cs if cs > 0 else 1024
+    except (ImportError, AssertionError):
+        return 1024
+    rows = args.sft_logits_chunk_size if args.sft_chunked_logits else args.log_probs_chunk_size
+    return rows if rows > 0 else 1024
 
 
 def _chunked_mtp_enabled(args=None) -> bool:

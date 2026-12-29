@@ -7,16 +7,12 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import torch
 
-from tests.cpu.engine.lora_versions.test_training import ThreadRanks, assert_rank_errors
-
-
-pytest.importorskip("megatron.core")
-
 from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.distributed.checkpoint_service.backends import device_direct
 from relax.distributed.checkpoint_service.client import engine as engine_module
 from relax.distributed.checkpoint_service.client.engine import CheckpointEngineClient
 from relax.engine.lora_versions.training import LoRATrainingConfig
+from tests.cpu.engine.lora_versions.test_training import ThreadRanks, assert_rank_errors
 
 
 @pytest.fixture

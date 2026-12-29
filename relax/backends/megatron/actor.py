@@ -1435,6 +1435,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 data_iterator,
                 num_microbatches,
                 store_prefix=store_prefix,
+                policy_log_probs=True,
             )
 
     def _run_step_evaluation(self, rollout_id: int) -> None:

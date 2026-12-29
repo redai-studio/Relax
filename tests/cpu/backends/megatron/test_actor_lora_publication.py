@@ -256,7 +256,6 @@ def resolve_rollout_quantization_config():
 
 
 def _write_groups(args, tmp_path, models):
-    pytest.importorskip("relax.distributed.ray.rollout")
     path = tmp_path / "rollout.yaml"
     path.write_text(json.dumps({"sglang": models}))
     args.sglang_config = str(path)
