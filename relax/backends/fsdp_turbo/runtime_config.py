@@ -128,12 +128,12 @@ def log_runtime_config(actor: FSDPTurboTrainRayActor, scheduler_steps: int, warm
     record("run.deterministic", torch.are_deterministic_algorithms_enabled(), "torch deterministic algorithms")
     record("run.gradient_accumulation_steps", None, "dynamic; see train/gradient_accumulation_steps for each step")
     record("run.logging_steps", 1, "Relax actor step metrics")
-    if getattr(args, "manual_gc", False):
+    if args.manual_gc:
         record("run.manual_gc_interval", args.manual_gc_interval, "Relax.manual_gc_interval")
     else:
         record(
             "run.manual_gc_interval",
-            getattr(config.run, "manual_gc_interval", 0),
+            config.run.manual_gc_interval,
             "Python GC interval in training steps",
         )
     if actor._turbo_memory_snapshot.window_suppressed:

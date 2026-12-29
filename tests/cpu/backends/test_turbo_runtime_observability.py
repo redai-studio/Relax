@@ -19,6 +19,7 @@ def _runtime_config_actor(monkeypatch: pytest.MonkeyPatch) -> tuple[SimpleNamesp
 
     @dataclass
     class Run:
+        manual_gc_interval: int = 0
         memory_snapshot: dict = field(default_factory=lambda: {"enable": True})
 
     @dataclass
@@ -29,6 +30,7 @@ def _runtime_config_actor(monkeypatch: pytest.MonkeyPatch) -> tuple[SimpleNamesp
 
     args = SimpleNamespace(
         train_backend="fsdp_turbo",
+        manual_gc=False,
         resource={"actor": [1, 1]},
         debug_rollout_only=False,
         save="out",

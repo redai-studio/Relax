@@ -158,7 +158,7 @@ def length_round_sampler(args, algo_key: str, dp_size: int):
             cp_size=int(distributed.get("ulysses_parallel_size") or 1),
             compress_ratio=ratio,
         )
-    elif kv_size > 1 and getattr(args, "max_tokens_per_gpu", None):
+    elif kv_size > 1 and args.max_tokens_per_gpu:
         from .deepseek_v41 import PAD_MULTIPLE
 
         packing = dict(

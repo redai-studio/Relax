@@ -89,6 +89,10 @@ def test_sft_resume_distinguishes_only_tighter_skip_limits(tmp_path):
     args, original = config(tmp_path), dataset()
     args.loss_type = "sft"
     args.train_backend = "fsdp_turbo"
+    args.sft_training_mode = "sft"
+    args.task_type = "causal_lm"
+    args.custom_dataset_class_path = None
+    args.rollout_max_context_len = None
     args.max_tokens_per_gpu = 12
     args.context_parallel_size = 2
     args.sft_oversize_strategy = "skip"
