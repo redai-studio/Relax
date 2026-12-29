@@ -337,15 +337,23 @@ def validate_turbo_config(
             )
 
 
+def validate_sft_kv_cp(kv_cp: int, context_parallel_size: int, *, evaluation: bool = False) -> None:
+    """The producer and Actor must agree on the full token budget even at KV CP1."""
+    if context_parallel_size != kv_cp:
+        raise ValueError("--context-parallel-size must match distributed.kv_allgather_parallel_size")
+    if kv_cp > 1 and evaluation:
+        raise ValueError("DeepSeek V4.1 KV-allgather CP supports training only. Disable --eval-interval or use CP=1.")
+
+
 def resolve_sft_sample_limit(args) -> int | None:
-    """Check producer/actor CP agreement and opt in to a stricter per-row limit."""
+    """Opt in to a stricter per-row limit for the SFT producer."""
     from .performance_config import PerformanceConfig
 
     payload = read_turbo_payload(args.turbo_config)
     kv_cp = (payload.get("distributed") or {}).get("kv_allgather_parallel_size", 1)
     options = PerformanceConfig.from_dict(payload.get("relax_performance"))
-    if (kv_cp != 1 or options.sft_limit_to_max_seq_length) and args.context_parallel_size != kv_cp:
-        raise ValueError("--context-parallel-size must match distributed.kv_allgather_parallel_size")
+    if kv_cp != 1 or options.sft_limit_to_max_seq_length:
+        validate_sft_kv_cp(kv_cp, args.context_parallel_size)
     if not options.sft_limit_to_max_seq_length or args.sft_oversize_strategy != "skip":
         return None
     limit = (payload.get("data") or {}).get("max_seq_length")
