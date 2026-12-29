@@ -3,11 +3,23 @@
 """Behavioral checks for Relax's private patch on the official SGLang
 release."""
 
+from array import array
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_TOKEN, TreeSlot
+from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
+from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.unified_cache.cache_action import BackupKV
+from sglang.srt.runtime_context import get_context
+from sglang.srt.utils import MultiprocessingSerializer, SafeUnpickler
+from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 
 
 @pytest.mark.parametrize("kernel_heads", [12])
@@ -34,9 +46,6 @@ def test_deepseek_sink_refresh_keeps_existing_views(kernel_heads):
 
 
 def _v1_tree(backend):
-    from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-    from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_TOKEN, TreeSlot
-    from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
     pool = Mock(spec=HybridReqToTokenPool, holds_state_slots=True)
@@ -63,12 +72,6 @@ def _v1_tree(backend):
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
 def test_real_deferred_checkpoint_respects_namespace_and_cache_salt(backend):
-    from array import array
-
-    from sglang.srt.mem_cache.base_prefix_cache import InsertParams
-    from sglang.srt.mem_cache.radix_cache import RadixKey
-    from sglang.srt.runtime_context import get_context
-
     with get_context().override_server_args(hybrid_cache_checkpoints_level=2, mamba_max_states_per_path=-1):
         core = _v1_tree(backend).tree_core
         core.write_through_threshold = 2
@@ -103,11 +106,7 @@ def test_real_deferred_checkpoint_respects_namespace_and_cache_salt(backend):
 def test_real_tree_final_short_tail_uses_backend_neutral_identity_and_clears_once(backend):
     """A level-2 Mamba checkpoint is held until finish, then counted once per
     request."""
-    from array import array
-
     from sglang.srt.managers.schedule_batch import ReqKvInfo
-    from sglang.srt.mem_cache.unified_cache.cache_action import BackupKV
-    from sglang.srt.runtime_context import get_context
 
     with get_context().override_server_args(hybrid_cache_checkpoints_level=2, mamba_max_states_per_path=-1):
         cache = _v1_tree(backend)
@@ -158,9 +157,6 @@ def test_real_tree_final_short_tail_uses_backend_neutral_identity_and_clears_onc
 
 @pytest.mark.parametrize("kind,output_str", [("named", False)])
 def test_relax_weight_payloads_use_native_safe_pickle_types(monkeypatch, record_property, kind, output_str):
-    from sglang.srt.utils import MultiprocessingSerializer, SafeUnpickler
-    from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
-
     named = [("bf16", torch.arange(4, dtype=torch.bfloat16)), ("fp32", torch.arange(4.0)), ("ids", torch.arange(2))]
     if kind == "mixed_bucket":
         bucket = FlattenedTensorBucket(named_tensors=named)
@@ -209,7 +205,6 @@ def test_relax_weight_payloads_use_native_safe_pickle_types(monkeypatch, record_
 @pytest.mark.parametrize("elastic", [False])
 def test_skip_server_warmup_never_freezes_gc_before_http_bind(monkeypatch, elastic):
     from sglang.srt.entrypoints import http_server
-    from sglang.srt.runtime_context import get_context
 
     manager = SimpleNamespace(server_status=None)
     monkeypatch.setattr(http_server, "_global_state", SimpleNamespace(tokenizer_manager=manager))
@@ -229,7 +224,6 @@ def test_skip_server_warmup_never_freezes_gc_before_http_bind(monkeypatch, elast
 
 @pytest.fixture
 def legacy_load_service(monkeypatch):
-    fastapi = pytest.importorskip("fastapi")
     from sglang.srt.entrypoints import http_server
 
     manager = SimpleNamespace(get_loads=AsyncMock(return_value=[]))
@@ -237,7 +231,7 @@ def legacy_load_service(monkeypatch):
     monkeypatch.setattr(http_server, "_global_state", SimpleNamespace(tokenizer_manager=manager))
     monkeypatch.setattr(http_server, "time", SimpleNamespace(perf_counter=clock))
     # Keep the registered routes without starting the server or its middleware.
-    return fastapi.FastAPI(routes=http_server.app.routes), manager, clock
+    return FastAPI(routes=http_server.app.routes), manager, clock
 
 
 def _snapshot(rank, running, waiting, total, used):
@@ -251,7 +245,6 @@ def _snapshot(rank, running, waiting, total, used):
 
 
 def test_legacy_load_preserves_router_array_and_dp_token_accounting(legacy_load_service):
-    TestClient = pytest.importorskip("fastapi.testclient").TestClient
     app, manager, clock = legacy_load_service
     manager.get_loads.return_value = [_snapshot(2, 2, 3, 70, 20), _snapshot(7, 0, 4, 100, 60)]
     with TestClient(app) as client:
@@ -282,7 +275,6 @@ def test_legacy_load_preserves_router_array_and_dp_token_accounting(legacy_load_
 
 
 def test_legacy_load_does_not_report_fake_idle_on_backend_error(legacy_load_service):
-    TestClient = pytest.importorskip("fastapi.testclient").TestClient
     app, manager, _ = legacy_load_service
     manager.get_loads.side_effect = RuntimeError("load snapshots unavailable")
     with TestClient(app, raise_server_exceptions=False) as client:

@@ -18,6 +18,7 @@ import numpy as np
 import psutil
 import pytest
 from safetensors.numpy import save_file
+from sglang.srt.arg_groups import serving_hook
 from sglang.srt.observability import trace
 
 import relax.utils
@@ -1723,9 +1724,6 @@ def test_transport_keeps_sglang_auto_policy_on_rocm(request, monkeypatch, engine
 def _compute_engine_server_args(
     request, monkeypatch, engine, worker, gpus, engine_gpus, cli, overrides, is_rocm=False
 ):
-    # Load the native validator and its imports before the engine fixture stubs sglang.srt.
-    from sglang.srt.arg_groups import serving_hook  # noqa: F401
-
     # Keep the real CLI and SGLang validation; isolate only hardware/model discovery.
     parser = add_sglang_arguments(argparse.ArgumentParser(add_help=False))
     parsed = parser.parse_args(cli)
@@ -1805,8 +1803,6 @@ def test_lora_adapter_rejects_attention_dp_override(sglang_engine_module):
 
 
 def _check_native_transport_validation(monkeypatch, actual, expected):
-    from sglang.srt.arg_groups import serving_hook
-
     cfg = SimpleNamespace(
         **{"encoder_only": False, "tokenizer_worker_num": 1, "disaggregation_mode": "null", **actual}
     )

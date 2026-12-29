@@ -8,7 +8,13 @@ from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
+from fastapi import FastAPI
+from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry
+from sglang.srt.managers.io_struct import AbortReq, GenerateReqInput
+from sglang.srt.runtime_context import get_context
+from sglang.srt.utils.aio_rwlock import RWLock
 
 
 @pytest.fixture
@@ -16,11 +22,7 @@ async def tokenizer():
     if find_spec("sglang.srt.lora.relax_control") is None:
         pytest.skip("Requires SGLang with the Relax LoRA patch")
 
-    from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry
-    from sglang.srt.managers.io_struct import AbortReq, GenerateReqInput
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
-    from sglang.srt.runtime_context import get_context
-    from sglang.srt.utils.aio_rwlock import RWLock
 
     manager = object.__new__(TokenizerManager)
     manager.rid_to_state = {}
@@ -270,8 +272,6 @@ async def test_child_abort_isolated_and_failed_send_can_retry(tokenizer):
 async def test_generate_batch_drains_before_reuse_and_preserves_peer_errors(tokenizer, monkeypatch, partial_dispatch):
     """Reuse both RIDs in the next HTTP call, including after a competing
     failure."""
-    import httpx
-    from fastapi import FastAPI
     from sglang.srt.entrypoints import http_server
 
     manager, _, abort_type = tokenizer
