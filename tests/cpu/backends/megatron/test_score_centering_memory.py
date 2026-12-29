@@ -20,7 +20,7 @@ from tests.cpu.backends.megatron.test_score_centering_loss import _args, _backen
 )
 def test_response_head_matches_dense_values_and_all_gradients(monkeypatch, dtype, entropy_coef, frozen_trunk):
     loss, _ = _backend(monkeypatch)
-    args = _args(log_probs_chunk_size=2, entropy_coef=entropy_coef)
+    args = _args(log_probs_chunk_size=4, entropy_coef=entropy_coef)
     _, tokens, ids = _score_inputs()
     torch.manual_seed(817)
     hidden = torch.randn(1, 8, 4, dtype=dtype).requires_grad_(not frozen_trunk)
@@ -60,21 +60,42 @@ def test_response_head_matches_dense_values_and_all_gradients(monkeypatch, dtype
         torch.testing.assert_close(hidden.grad, expected_hidden.grad, rtol=rtol, atol=atol)
         assert not torch.count_nonzero(hidden.grad[:, :1])
         assert not torch.count_nonzero(hidden.grad[:, 7:])
-    assert projected_rows and max(projected_rows) <= 2
+    assert projected_rows and max(projected_rows) <= args.log_probs_chunk_size
     assert sum(projected_rows) == 12  # six response rows, forward and checkpoint replay
     if entropy_coef == 0:
         assert not actual[2].requires_grad
 
 
+@torch.no_grad()
+def test_reference_head_without_candidates_excludes_padded_vocab(monkeypatch):
+    loss, _ = _backend(monkeypatch)
+    args = _args(log_probs_chunk_size=2)
+    _, tokens, _ = _score_inputs()
+    hidden = torch.ones(1, 8, 3)
+    weight = torch.arange(24, dtype=torch.float32).view(8, 3)
+    _, scores = loss.get_log_probs_and_entropy(
+        hidden,
+        args=args,
+        unconcat_tokens=[tokens],
+        total_lengths=[8],
+        response_lengths=[6],
+        lm_head_forward=lambda block: (F.linear(block, weight), None),
+    )
+    logits = F.linear(hidden, weight[: args.score_centering_vocab_size])
+    expected = (logits[0, 1:7] / args.rollout_temperature).log_softmax(-1)
+    torch.testing.assert_close(scores["log_probs"][0], expected.gather(1, tokens[2:, None])[:, 0])
+
+
 @pytest.mark.parametrize("entropy_coef", [0.0, 0.1])
-def test_response_head_policy_loss_keeps_host_batch_and_current_metrics(monkeypatch, entropy_coef):
+@pytest.mark.parametrize("recompute", [False, True])
+def test_response_head_policy_loss_keeps_host_batch_and_current_metrics(monkeypatch, entropy_coef, recompute):
     loss, _ = _backend(monkeypatch)
     monkeypatch.setattr(loss, "compute_policy_opd_loss", lambda **kwargs: (None, {}))
     _, tokens, ids = _score_inputs()
     args = _args(
         entropy_coef=entropy_coef,
         log_probs_chunk_size=2,
-        recompute_loss_function=True,
+        recompute_loss_function=recompute,
         recompute_loss_function_use_reentrant=False,
     )
     batch = {
@@ -148,11 +169,38 @@ def _response_head_distributed_worker(rank, rendezvous):
 
     import torch.distributed as dist
 
+    from relax.backends.megatron import model
+    from relax.utils.distributed_utils import init_gloo_group
+
     torch.set_num_threads(1)
     dist.init_process_group(
         "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=90)
     )
     try:
+        # Only the last stage's final virtual chunk owns the head. Both ranks must reject a wrapped head.
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv("RELAX_RL_SELECTIVE_LOGITS", "1")
+            init_gloo_group()
+            args = _args(
+                advantage_estimator="grpo",
+                bf16=True,
+                untie_embeddings_and_output_weights=True,
+                lora_rank=8,
+                pipeline_model_parallel_size=2,
+                enable_mtp_training=False,
+            )
+            args.rl_selective_logits = model._resolve_rl_selective_logits(args, "actor")
+            chunks = [torch.nn.Module(), torch.nn.Module()]
+            for i, chunk in enumerate(chunks):
+                chunk.post_process = rank == 1 and i == 1
+            if rank == 1:
+                chunks[-1].output_layer = torch.nn.Linear(4, 8)
+            model.synchronize_model_setup(args, model._chunked_head_error(args, chunks))
+            if rank == 1:
+                chunks[-1].output_layer.to_wrap = torch.nn.Linear(4, 8)
+            with pytest.raises(ValueError, match="LoRA"):
+                model.synchronize_model_setup(args, model._chunked_head_error(args, chunks))
+
         for kind in ("tp", "cp", "cp_empty", "cp_contiguous_empty", "cp_contiguous_empty_frozen"):
             with pytest.MonkeyPatch.context() as patch:
                 loss, _ = _backend(

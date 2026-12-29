@@ -71,7 +71,9 @@ def test_fault_tolerance_selects_component_recovery_without_changing_roles(
     assert state is config.inference_recovery_state
     if enabled:
         assert state is constructor.options.return_value.remote.return_value
-        constructor.options.return_value.remote.assert_called_once_with(fully_async and not hybrid, max_attempts=3)
+        constructor.options.return_value.remote.assert_called_once_with(
+            fully_async and not hybrid, max_attempts=3, hot_tune_mode=None
+        )
     else:
         assert state is None
         constructor.options.assert_not_called()
@@ -117,7 +119,7 @@ def test_true_on_policy_recovery_does_not_add_forward_receiver(constructor):
     config.fully_async = True
 
     assert configure_recovery(config) is constructor.options.return_value.remote.return_value
-    constructor.options.return_value.remote.assert_called_once_with(False, max_attempts=3)
+    constructor.options.return_value.remote.assert_called_once_with(False, max_attempts=3, hot_tune_mode=None)
 
 
 @pytest.mark.parametrize("loss_type", ["sft", "dpo", "rm"])
@@ -140,7 +142,7 @@ def test_recovery_budget_env_is_passed_to_state(monkeypatch, constructor, budget
 
     configure_recovery(config)
 
-    constructor.options.return_value.remote.assert_called_once_with(False, max_attempts=expected)
+    constructor.options.return_value.remote.assert_called_once_with(False, max_attempts=expected, hot_tune_mode=None)
 
 
 @pytest.mark.parametrize("budget", ["-1", "1.5", "bad"])
@@ -254,3 +256,27 @@ def test_colocate_without_offload_or_backup_keeps_engine_recovery(constructor):
     assert config.use_fault_tolerance is True
     assert config.inference_recovery is False
     constructor.options.assert_not_called()
+
+
+def test_rollout_maintenance_rejects_unsupported_jobs(tmp_path, constructor):
+    config = role_config(hybrid=True)
+    config.hot_tune = {"mode": "benchmark", "directory": str(tmp_path), "maintenance_id": "manual"}
+    with pytest.raises(ValueError, match="--use-fault-tolerance"):
+        inference_recovery.configure_hot_tune(config)
+    config.use_fault_tolerance = False
+    config.offload_train = True
+    inference_recovery.configure_hot_tune(config)
+    with pytest.raises(ValueError, match="eligible SimpleStorage"):
+        configure_recovery(config)
+    constructor.options.assert_not_called()
+
+
+def test_hybrid_combines_rollout_updates_with_job_level_maintenance(constructor, tmp_path):
+    config = role_config(hybrid=True)
+    config.use_fault_tolerance = False
+    config.hot_tune = {"mode": "benchmark", "directory": str(tmp_path), "rollout": {}, "maintenance_id": "manual"}
+    inference_recovery.configure_hot_tune(config)
+    assert configure_recovery(config) is not None
+    assert config._hot_tune.rollout != config._hot_tune.directory
+    assert constructor.options.return_value.remote.call_args.kwargs["max_attempts"] == 0
+    assert not inference_recovery.inference_recovery_enabled(config)

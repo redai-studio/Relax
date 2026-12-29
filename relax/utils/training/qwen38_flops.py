@@ -147,7 +147,7 @@ def _estimate_qwen38_flops(
     if (
         backend == "megatron"
         and kwargs.get("megatron_to_hf_mode") == "bridge"
-        and config.model_type in ("qwen4_moe", "qwen4_moe_text")
+        and config.model_type in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text")
     ):
         from relax.utils.device import is_npu_available
 

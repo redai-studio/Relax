@@ -26,7 +26,6 @@ import sglang_router
 from packaging.version import parse
 from requests.exceptions import ConnectTimeout
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import kill_process_tree
 from transformers import PretrainedConfig
 
 
@@ -39,6 +38,7 @@ except ImportError:
 
 from relax.backends.sglang import model_launch_adapters, should_preload_qwen4_ple
 from relax.backends.sglang.genrm_config import genrm_engine_env_vars, genrm_inherits_rollout_config
+from relax.backends.sglang.server_process import run_in_session, stop_server_process
 from relax.core.node_group_affinity import genrm_elastic_enabled
 from relax.distributed.checkpoint_service.client.engine import create_client
 from relax.distributed.ray.ray_actor import RayActor
@@ -62,6 +62,8 @@ from relax.utils.scale_utils import PrecheckProbeCategory
 if TYPE_CHECKING:
     from collections.abc import Callable
     from multiprocessing.synchronize import Semaphore
+
+    from relax.hot_tune.mode import HotTuneConfig
 
 
 logger = get_logger(__name__)
@@ -555,10 +557,13 @@ def _run_scheduler_with_reply_forwarder(
 
 def _launch_server_with_patches(
     server_args: ServerArgs,
-    parent_pid: int,
+    parent_pid: int | None,
     reference_publication: bool = False,
     launch_gate: Semaphore | None = None,
     genrm_queue_metrics: bool = False,
+    scheduler_entrypoint: Callable | None = None,
+    running_limit: int | None = None,
+    hot_tune: HotTuneConfig | None = None,
 ):
     """Launch the server with the capture hooks configured by its engine.
 
@@ -581,11 +586,14 @@ def _launch_server_with_patches(
 
     # A wedged actor cannot run shutdown(). Keep its server tied to its lifetime,
     # including when the actor exits before the child installs this guard.
-    kill_itself_when_parent_died()
-    if os.getppid() != parent_pid:
-        return
+    # Isolated sessions use their own watcher to terminate the whole group.
+    if parent_pid is not None:
+        kill_itself_when_parent_died()
+        if os.getppid() != parent_pid:
+            return
+        if launch_gate is not None:
+            os.setsid()
     if launch_gate is not None:
-        os.setsid()
         launch_gate.acquire()
 
     # SGLang uses this address for its inter-node message queues. In containers,
@@ -606,6 +614,8 @@ def _launch_server_with_patches(
         install_dump_memory_snapshot_route()
 
     launch_kwargs = {}
+    if scheduler_entrypoint is not None and (reference_publication or Envs.RELAX_OPTIMIZE_ROUTING_REPLAY):
+        raise ValueError("custom scheduler conflicts with reference publication or routing replay")
     if reference_publication:
         from relax.distributed.replay_manager.backend.sglang import run_reference_detokenizer, run_reference_scheduler
 
@@ -613,8 +623,16 @@ def _launch_server_with_patches(
             "run_scheduler_process_func": run_reference_scheduler,
             "run_detokenizer_process_func": run_reference_detokenizer,
         }
+    elif scheduler_entrypoint is not None:
+        launch_kwargs["run_scheduler_process_func"] = scheduler_entrypoint
     elif Envs.RELAX_OPTIMIZE_ROUTING_REPLAY:
         launch_kwargs["run_scheduler_process_func"] = _patched_run_scheduler_process
+    if hot_tune is not None:
+        from relax.hot_tune.rollout import tuning_scheduler
+
+        launch_kwargs["run_scheduler_process_func"] = tuning_scheduler(
+            hot_tune, running_limit, launch_kwargs.get("run_scheduler_process_func")
+        )
     if genrm_queue_metrics:
         launch_kwargs["run_scheduler_process_func"] = functools.partial(
             _run_scheduler_with_genrm_queue_time,
@@ -688,8 +706,16 @@ def launch_server_process(
     server_args: ServerArgs,
     *,
     reference_publication: bool = False,
+    startup_timeout: float | None = None,
+    shutdown_timeout: float = 30.0,
+    cancel_event: threading.Event | None = None,
+    on_started: Callable[[multiprocessing.Process], None] | None = None,
+    isolate_process_group: bool = False,
+    scheduler_entrypoint: Callable | None = None,
     launch_gate: Semaphore | None = None,
     genrm_queue_metrics: bool = False,
+    running_limit: int | None = None,
+    hot_tune: HotTuneConfig | None = None,
 ) -> multiprocessing.Process:
     multiprocessing.set_start_method("spawn", force=True)
 
@@ -707,45 +733,79 @@ def launch_server_process(
         f"routing_replay={optimize}, per_pos_token_ids={per_pos}, memory_history={memory_history}"
     )
 
-    p = multiprocessing.Process(
-        target=_launch_server_with_patches,
-        args=(server_args, os.getpid(), reference_publication, launch_gate, genrm_queue_metrics),
+    if cancel_event is not None and cancel_event.is_set():
+        raise RuntimeError("SGLang startup cancelled")
+    # A killed child can leave multiprocessing.Event's Condition locked. This
+    # single-writer flag has no lock for shutdown to acquire after SIGKILL.
+    session_ready = multiprocessing.RawValue("b", False) if isolate_process_group else None
+    target = _launch_server_with_patches
+    if hot_tune is not None:
+        target = functools.partial(target, running_limit=running_limit, hot_tune=hot_tune)
+    target_args = (
+        server_args,
+        None if isolate_process_group else os.getpid(),
+        reference_publication,
+        launch_gate,
+        genrm_queue_metrics,
+        scheduler_entrypoint,
     )
-    p.start()
-    if launch_gate is None:
-        _wait_local_server_healthy(server_args, p)
-    return p
+    if isolate_process_group:
+        target_args = (session_ready, os.getpid(), target, *target_args)
+        target = run_in_session
+    p = multiprocessing.Process(target=target, args=target_args)
+    p._relax_session_ready = session_ready
+    try:
+        p.start()
+        if on_started is not None:
+            on_started(p)
+        if launch_gate is None:
+            _wait_local_server_healthy(server_args, p, timeout=startup_timeout, cancel_event=cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("SGLang startup cancelled")
+        return p
+    except BaseException:
+        try:
+            stop_server_process(p, timeout=shutdown_timeout)
+        except Exception:
+            logger.exception("Failed to clean up SGLang after startup failure")
+        raise
 
 
 def _wait_local_server_healthy(
-    server_args: ServerArgs, process: multiprocessing.Process, *, timeout: float | None = None
+    server_args: ServerArgs,
+    process: multiprocessing.Process,
+    *,
+    timeout: float | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> None:
     if server_args.node_rank == 0:
         _wait_server_healthy(
             base_url=server_args.url(),
-            api_key=getattr(server_args, "admin_api_key", None)
-            or os.environ.get("SGLANG_ADMIN_API_KEY")
-            or server_args.api_key,
+            api_key=server_args.api_key,
+            admin_api_key=getattr(server_args, "admin_api_key", None) or os.getenv("SGLANG_ADMIN_API_KEY"),
             is_process_alive=process.is_alive,
             timeout=timeout,
+            cancel_event=cancel_event,
         )
 
 
-def _wait_server_healthy(base_url, api_key, is_process_alive, timeout=None):
+def _wait_server_healthy(
+    base_url, api_key, is_process_alive, timeout=None, cancel_event=None, *, admin_api_key=None, external=False
+):
     """Wait until the server at *base_url* is healthy.
 
     Args:
         base_url: Base URL of the engine (e.g. ``http://host:port``).
         api_key: Bearer token for the engine API (may be ``None``).
+        admin_api_key: Optional token for the administrative flush request.
+        cancel_event: Stop waiting when the owner cancels startup.
+        external: Allow gateway routing and skip local authentication probes.
         is_process_alive: Callable returning ``False`` when the server
             process has exited.
         timeout: Maximum wall-clock seconds to wait.  ``None`` means no
             limit (backward-compatible default).  A ``TimeoutError`` is
             raised when the deadline is exceeded.
     """
-    headers = {"Content-Type": "application/json; charset=utf-8"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
     # Per-request timeout for individual HTTP calls so that a single
     # ``requests.get`` does not block indefinitely on a black-holed host.
     _REQUEST_TIMEOUT = 10  # seconds (connect + read)
@@ -753,40 +813,54 @@ def _wait_server_healthy(base_url, api_key, is_process_alive, timeout=None):
     deadline = (time.monotonic() + timeout) if timeout is not None else None
 
     def _check_deadline(phase: str):
-        if deadline is not None and time.monotonic() > deadline:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("SGLang startup cancelled")
+        if not is_process_alive():
+            raise RuntimeError("Server process terminated unexpectedly.")
+        if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError(
                 f"Timed out waiting for server to become healthy at {base_url} (phase={phase}, timeout={timeout}s)"
             )
 
+    def request_timeout() -> float:
+        if deadline is None:
+            return _REQUEST_TIMEOUT
+        return max(0.001, min(_REQUEST_TIMEOUT, deadline - time.monotonic()))
+
     with requests.Session() as session:
-        while True:
-            _check_deadline("health_generate")
-            try:
-                response = session.get(f"{base_url}/health_generate", headers=headers, timeout=_REQUEST_TIMEOUT)
-                if response.status_code == 200:
-                    break
-            except requests.RequestException:
-                pass
-
-            if not is_process_alive():
-                raise Exception("Server process terminated unexpectedly.")
-
-            time.sleep(2)
-
-        # use flush_cache to make sure the working queue is empty, so that we can do offload
-        while True:
-            _check_deadline("flush_cache")
-            try:
-                response = session.get(f"{base_url}/flush_cache", headers=headers, timeout=_REQUEST_TIMEOUT)
-                if response.status_code == 200:
-                    break
-            except requests.RequestException:
-                pass
-
-            if not is_process_alive():
-                raise Exception("Server process terminated unexpectedly.")
-
-            time.sleep(2)
+        # Only owned listeners have a local authentication contract. External
+        # gateways may use a proxy or deny anonymous requests differently.
+        if not external:
+            session.trust_env = False
+        phases = ["health_generate", "flush_cache"]
+        if api_key and not external:
+            phases.insert(0, "get_model_info")
+        for phase in phases:
+            token = (admin_api_key or api_key) if phase == "flush_cache" else api_key
+            headers = {"Authorization": f"Bearer {token}"} if token else {}
+            while True:
+                _check_deadline(phase)
+                try:
+                    url = f"{base_url}/{phase}"
+                    response = session.get(url, headers=headers, timeout=request_timeout())
+                    _check_deadline(phase)
+                    if phase == "get_model_info" and response.status_code in (401, 403):
+                        raise RuntimeError(f"Server at {base_url} rejected the configured API key")
+                    if response.status_code == 200:
+                        if phase == "get_model_info":
+                            anonymous = session.get(url, timeout=request_timeout())
+                            _check_deadline(phase)
+                            if anonymous.status_code != 401:
+                                raise RuntimeError(f"Server at {base_url} does not enforce the configured API key")
+                        break
+                except requests.RequestException:
+                    pass
+                _check_deadline(phase)
+                interval = min(2, max(0, deadline - time.monotonic())) if deadline is not None else 2
+                if cancel_event is None:
+                    time.sleep(interval)
+                else:
+                    cancel_event.wait(interval)
 
 
 class SGLangEngine(RayActor):
@@ -799,6 +873,10 @@ class SGLangEngine(RayActor):
         sglang_overrides: dict | None = None,
         num_gpus_per_engine: int | None = None,
         register_sigterm_handler: bool = False,
+        startup_timeout: float | None = None,
+        shutdown_timeout: float = 30.0,
+        isolate_process_group: bool = False,
+        scheduler_entrypoint: Callable | None = None,
     ):
         self.args = args
         self.is_policy_engine = getattr(args, "_fsdp_turbo_policy_engine", True)
@@ -807,6 +885,13 @@ class SGLangEngine(RayActor):
         self.base_gpu_id = base_gpu_id
         self.sglang_overrides = sglang_overrides or {}
         self.num_gpus_per_engine = num_gpus_per_engine
+        self.startup_timeout = startup_timeout
+        self.shutdown_timeout = shutdown_timeout
+        self.isolate_process_group = isolate_process_group
+        self.scheduler_entrypoint = scheduler_entrypoint
+        self._startup_cancel = threading.Event()
+        self._process_lock = threading.Lock()
+        self.process = None
         self._is_scaled_out = register_sigterm_handler
         self._evicted = threading.Event()
         self._router_worker_id: str | None = None
@@ -1056,12 +1141,6 @@ class SGLangEngine(RayActor):
     def _init_external(self, expect_server_args, external_engine_need_check_fields, timeout: float = 300):
         logger.info(f"Use external SGLang engine (rank={self.rank})")
 
-        control_key = (
-            expect_server_args.get("admin_api_key")
-            or os.getenv("SGLANG_ADMIN_API_KEY")
-            or expect_server_args.get("api_key")
-        )
-
         def _sanity_check_server_args(actual_server_args, expect_server_args):
             for adapter in model_launch_adapters(hook="check_external_server_args"):
                 adapter.check_external_server_args(expect_server_args, actual_server_args)
@@ -1072,9 +1151,11 @@ class SGLangEngine(RayActor):
 
         _wait_server_healthy(
             base_url=f"http://{self.server_host}:{self.server_port}",
-            api_key=control_key,
+            api_key=expect_server_args.get("api_key"),
+            admin_api_key=expect_server_args.get("admin_api_key"),
             is_process_alive=lambda: True,
             timeout=timeout,
+            external=True,
         )
         actual_server_args = self._get_engine_info("get_server_info")
         _sanity_check_server_args(actual_server_args, expect_server_args)
@@ -1220,20 +1301,31 @@ class SGLangEngine(RayActor):
             )
 
         server_args_dict = {**server_args_dict, "host": server_args_dict["host"].strip("[]")}
+        from relax.hot_tune.rollout import scheduler_options
 
+        options = scheduler_options(self.args, server_args_dict)
         server_args = ServerArgs(**server_args_dict)
         self._router_bootstrap_port = (
             server_args.disaggregation_bootstrap_port if self.worker_type == "prefill" else None
         )
         self._router_dp_size = server_args.dp_size
-        launch = launch_server_process
-        if (
-            isinstance(self, GenRMEngine)
-            and getattr(self.args, "sglang_enable_metrics", False)
-            and genrm_elastic_enabled(self.args)
-        ):
-            launch = functools.partial(launch, genrm_queue_metrics=True)
-        self.process = launch(server_args, reference_publication=reference_publication, launch_gate=launch_gate)
+        launch_server_process(
+            server_args,
+            reference_publication=reference_publication,
+            launch_gate=launch_gate,
+            genrm_queue_metrics=(
+                isinstance(self, GenRMEngine)
+                and getattr(self.args, "sglang_enable_metrics", False)
+                and genrm_elastic_enabled(self.args)
+            ),
+            startup_timeout=self.startup_timeout,
+            shutdown_timeout=self.shutdown_timeout,
+            cancel_event=self._startup_cancel,
+            on_started=self._set_server_process,
+            isolate_process_group=self.isolate_process_group,
+            scheduler_entrypoint=self.scheduler_entrypoint,
+            **options,
+        )
 
         bootstrap_port = self._router_bootstrap_port
         # Only register to router if skip_router_registration=False
@@ -1593,7 +1685,7 @@ class SGLangEngine(RayActor):
                 json={"abort_all": True},
                 timeout=timeout,
                 **getattr(self, "_admin_request_kwargs", {}),
-            )
+            ).raise_for_status()
         except Exception as e:  # best-effort, keep offloading
             logger.info(f"abort_requests failed (continuing to flush): {e}")
 
@@ -1646,19 +1738,31 @@ class SGLangEngine(RayActor):
                 time.sleep(min(1.0, remaining))
         raise TimeoutError("Timeout while flushing cache.")
 
+    def _set_server_process(self, process: multiprocessing.Process) -> None:
+        with self._process_lock:
+            self.process = process
+            if self._startup_cancel.is_set():
+                raise RuntimeError("SGLang startup cancelled")
+
+    def is_server_alive(self) -> bool:
+        """Check local process liveness on both head and follower actors."""
+        process = getattr(self, "process", None)
+        return process is not None and process.is_alive()
+
     def shutdown(self):
+        self._startup_cancel.set()
         if self.args.rollout_external:
             return
-
-        logger.info(f"Shutdown engine {self.server_host}:{self.server_port}...")
         try:
-            self.unregister_from_router(timeout=5.0)
+            if hasattr(self, "node_rank"):
+                self.unregister_from_router(timeout=5.0)
         finally:
-            process = getattr(self, "process", None)
-            if process is not None:
-                kill_process_tree(process.pid)
+            with self._process_lock:
+                if self.process is not None:
+                    stop_server_process(self.process, timeout=self.shutdown_timeout)
+                    self.process = None
 
-    def shutdown_for_recovery(self, timeout: float = 15.0) -> None:
+    def shutdown_for_recovery(self, timeout: float = 15.0, *, unregister: bool = True) -> None:
         """Confirm the still-observable local server tree exits after
         shutdown."""
         import psutil
@@ -1682,6 +1786,14 @@ class SGLangEngine(RayActor):
         alive = [child for child in alive if still_running(child)]
         if alive:
             raise RuntimeError(f"SGLang server processes did not exit: {[child.pid for child in alive]}")
+        if unregister and (client := getattr(self, "checkpoint_engine_client", None)) is not None:
+            run(client.unregister_for_recovery(replaced_role="rollout"))
+
+    def shutdown_for_rollout_update(self) -> None:
+        process = getattr(self, "process", None)
+        if process is not None and process.is_alive():
+            # The parallelism switch already removed the slot from DCS.
+            self.shutdown_for_recovery(unregister=False)
 
     def __del__(self):
         """Safety net: kill SGLang child processes when the actor is garbage-
@@ -1692,9 +1804,9 @@ class SGLangEngine(RayActor):
         was not called explicitly (e.g. Ray actor GC without explicit cleanup).
         """
         process = getattr(self, "process", None)
-        if process is not None and process.is_alive():
+        if process is not None:
             try:
-                kill_process_tree(process.pid)
+                stop_server_process(process, timeout=getattr(self, "shutdown_timeout", 30.0))
             except Exception:
                 pass
 
@@ -2401,6 +2513,9 @@ class GenRMEngine(SGLangEngine):
     specific arguments (model path, GPU count, sampling parameters, etc.).
     """
 
+    _genrm_relay = None
+    _relay_key: str | None = None
+
     def init(self, dist_init_addr, port, nccl_port, host=None, disaggregation_bootstrap_port=None):
         """Initialize the genRM engine with genrm-specific arguments."""
         self._isolate_policy_config()
@@ -2408,7 +2523,7 @@ class GenRMEngine(SGLangEngine):
         self.router_port = 0
         self._skip_router_registration = True
         # Memory-history dumps fan out through the rollout router, which the
-        # judge never joins (it stays reachable through its manager only), so
+        # judge never joins (it has its own GenRM router), so
         # recording would carry the stacks="all" overhead to the end of the
         # job without any dump ever landing. Teachers get the same treatment
         # in build_teacher_engine_args().
@@ -2450,6 +2565,9 @@ class GenRMEngine(SGLangEngine):
         self.node_rank = server_args_dict["node_rank"]
         self.server_host = server_args_dict["host"]  # with [] if ipv6
         self.server_port = server_args_dict["port"]
+        self._judge_model = server_args_dict.get("served_model_name") or server_args_dict.get("model_path")
+        self._judge_dp = server_args_dict.get("attn_dp_size", 1)
+        self._judge_api_key = server_args_dict.get("api_key")
 
         if self.args.rollout_external:
             self._init_external(server_args_dict, external_engine_need_check_fields=external_engine_need_check_fields)
@@ -2629,6 +2747,41 @@ class GenRMEngine(SGLangEngine):
                 break
             time.sleep(min(0.2, remaining))
         raise TimeoutError("Cannot confirm the GenRM server session exited before the scale deadline")
+
+    def get_genrm_worker(self, router_key: str) -> tuple[str, str, str, int]:
+        """Start one authenticated relay per HTTP head, never on TP followers."""
+        from relax.backends.sglang.genrm_router import start_managed_relay
+
+        engine_url = self.get_url()
+        if engine_url is None:
+            raise RuntimeError("A GenRM follower cannot serve HTTP")
+        if not self._judge_model:
+            raise RuntimeError("GenRM routing requires a served model name or model path")
+        if self._genrm_relay is not None and self._relay_key != router_key:
+            run(self._genrm_relay.cleanup())
+            self._genrm_relay = None
+        if self._genrm_relay is None:
+            self._genrm_relay, self._relay_url = run(
+                start_managed_relay(
+                    self.server_host,
+                    engine_url,
+                    dp_size=self._judge_dp,
+                    api_key=router_key,
+                    engine_key=self._judge_api_key,
+                    model=self._judge_model,
+                )
+            )
+            self._relay_key = router_key
+        return self._relay_url, engine_url, self._judge_model, self._judge_dp
+
+    def shutdown(self) -> None:
+        try:
+            if self._genrm_relay is not None:
+                run(self._genrm_relay.cleanup())
+                self._genrm_relay = None
+                self._relay_key = None
+        finally:
+            super().shutdown()
 
     def _isolate_policy_config(self) -> None:
         """Keep policy launch hooks and model settings out of an independently
@@ -3033,8 +3186,13 @@ def _compute_server_args(
     _gpus_per_engine = num_gpus_per_engine or args.rollout_num_gpus_per_engine
     nnodes = max(1, _gpus_per_engine // args.num_gpus_per_node)
     node_rank = rank % nnodes
-    base = base_gpu_id if base_gpu_id is not None else get_base_gpu_id(args, rank)
-    base = _to_local_gpu_id(base)
+    if sglang_overrides and "base_gpu_id" in sglang_overrides:
+        # This is already a server-local index. Ray may expose devices by UUID,
+        # so do not try to parse them as physical integer IDs first.
+        base = sglang_overrides["base_gpu_id"]
+    else:
+        base = base_gpu_id if base_gpu_id is not None else get_base_gpu_id(args, rank)
+        base = _to_local_gpu_id(base)
 
     hf_model_path = args.hf_checkpoint
     server_arg_fields = _server_arg_field_names()
