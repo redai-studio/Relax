@@ -1,11 +1,16 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 from argparse import Namespace
+from copy import copy
 
 import pytest
 import torch
 
-from relax.backends.megatron.selective_logits import prepare_selective_logits, prepare_selective_logits_zigzag
+from relax.backends.megatron.selective_logits import (
+    prepare_selective_logits,
+    prepare_selective_logits_contiguous,
+    prepare_selective_logits_zigzag,
+)
 
 
 def test_main_selection_preserves_weights_and_empty_rows():
@@ -19,7 +24,6 @@ def test_main_selection_preserves_weights_and_empty_rows():
 
 
 def test_mtp_plan_respects_document_and_physical_padding():
-    pytest.importorskip("megatron.core")
     from megatron.core.packed_seq_params import PackedSeqParams
 
     from relax.backends.megatron.data import move_tensors_to_device
@@ -131,8 +135,11 @@ def test_zigzag_selection_keeps_supervision_across_rank_boundaries(rank, bridge,
         torch.testing.assert_close(target[rows], document[predictors[rows] - start + 1])
 
 
-@pytest.mark.parametrize("has_image", [False, True])
-def test_zigzag_batch_with_multimodal_slots(monkeypatch, has_image):
+@pytest.mark.parametrize(
+    "has_image,select_mm,allgather_cp",
+    [(False, False, False), (False, False, True), (True, False, False), (True, True, False), (True, True, True)],
+)
+def test_zigzag_batch_with_multimodal_slots(monkeypatch, has_image, select_mm, allgather_cp):
     from relax.backends.megatron import data
 
     args = Namespace(
@@ -143,6 +150,8 @@ def test_zigzag_batch_with_multimodal_slots(monkeypatch, has_image):
         qwen38_sft_mok_packing=False,
     )
     monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", "1")
+    monkeypatch.setenv("RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS", str(int(select_mm)))
+    monkeypatch.setenv("RELAX_QWEN38_CP_QUAD_ZIGZAG", "0")
     monkeypatch.setattr(data, "get_args", lambda: args)
     monkeypatch.setattr(data.mpu, "get_context_parallel_world_size", lambda: 2)
     monkeypatch.setattr(data.mpu, "get_context_parallel_rank", lambda: 0)
@@ -151,7 +160,7 @@ def test_zigzag_batch_with_multimodal_slots(monkeypatch, has_image):
     image = {"pixel_values": torch.zeros(1, 3, 4, 4)} if has_image else None
     rollout = {
         "tokens": [torch.arange(9), torch.arange(7)],
-        "loss_masks": [torch.ones(9), torch.ones(7)],
+        "loss_masks": [torch.tensor([0, 0, 0, 1, 0, 0, 0, 0, 1]), torch.zeros(7)],
         "total_lengths": [9, 7],
         "response_lengths": [9, 7],
         "multimodal_train_inputs": [image, None],
@@ -161,9 +170,19 @@ def test_zigzag_batch_with_multimodal_slots(monkeypatch, has_image):
         tuple(rollout),
         pad_multiplier=8,
         is_vl_model=True,
+        allgather_cp=allgather_cp,
     )
-    assert ("selective_logit_rows" in batch) == (not has_image)
-    assert hasattr(batch["vlm_packed_seq_params"], "relax_sft_selective_mtp_rows") == (not has_image)
+    packed = batch["vlm_packed_seq_params"]
+    if has_image and not select_mm:
+        assert "selective_logit_rows" not in batch
+        assert not hasattr(packed, "relax_sft_selective_mtp_rows")
+        return
+
+    # CP rank 0 owns predictors 0..2 of the first document. Target 3 is
+    # across the shard boundary, and target 8 belongs to the other rank.
+    assert [rows.tolist() for _, rows in batch["selective_logit_rows"]] == [[2], []]
+    assert packed.relax_sft_selective_full_rows == (12 + 8) // 2
+    assert packed.relax_sft_selective_mtp_rows[0].tolist() == [1]
 
 
 @pytest.mark.parametrize("allgather_cp", [False, True])
@@ -179,8 +198,6 @@ def test_ordinary_pp_iterator_preserves_selection_plans(monkeypatch, allgather_c
     microbatch deliberately reorders samples and has odd document lengths/tail
     padding, which exposes off-by-one and global-roll mistakes.
     """
-    from copy import copy
-
     from megatron.core.transformer.multi_token_prediction import roll_tensor
 
     from relax.backends.megatron import data
@@ -305,7 +322,6 @@ def test_ordinary_pp_iterator_preserves_selection_plans(monkeypatch, allgather_c
 def test_contiguous_selection_tracks_predictors_across_cp_and_document_boundaries(monkeypatch):
     from relax.backends.megatron import data
     from relax.backends.megatron.loss import get_responses
-    from relax.backends.megatron.selective_logits import prepare_selective_logits_contiguous
 
     args = Namespace(
         loss_type="sft",

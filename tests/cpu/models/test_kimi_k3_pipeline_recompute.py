@@ -14,10 +14,14 @@ from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
+import torch
+from megatron.bridge.models.kimi import kimi_k3_layers
+from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.tensor_parallel import random as core_random
+from megatron.core.transformer.transformer_block import TransformerBlock
 
 from tests.cpu.models.test_kimi_k3_context_parallel import (
     _attention,
-    _bridge_layers,
     _cpu_core_all_to_all,
     _partition_indices,
     _reference_conv,
@@ -25,8 +29,12 @@ from tests.cpu.models.test_kimi_k3_context_parallel import (
 )
 
 
-torch = pytest.importorskip("torch")
 dist = torch.distributed
+
+pytestmark = pytest.mark.skipif(
+    not hasattr(kimi_k3_layers.KimiK3Attention, "_forward_kda_context_parallel"),
+    reason="Installed Bridge does not include the Kimi K3 CP port.",
+)
 
 
 class _MLP(torch.nn.Module):
@@ -68,8 +76,6 @@ def _layer(module, layer_number, cp_group, cp_mode):
 
 
 def _block(layers):
-    from megatron.core.transformer.transformer_block import TransformerBlock
-
     block = TransformerBlock.__new__(TransformerBlock)
     torch.nn.Module.__init__(block)
     block.config = SimpleNamespace(
@@ -112,10 +118,6 @@ def _loss(value, microbatch):
 
 
 def _distributed_pipeline_recompute(rank, world_size, rendezvous, cp_mode):
-    import megatron.bridge.models.kimi.kimi_k3_layers as module
-    from megatron.core.packed_seq_params import PackedSeqParams
-    from megatron.core.tensor_parallel import random as core_random
-
     torch.set_num_threads(1)
     dist.init_process_group(
         "gloo", init_method=rendezvous, rank=rank, world_size=world_size, timeout=timedelta(seconds=120)
@@ -124,9 +126,9 @@ def _distributed_pipeline_recompute(rank, world_size, rendezvous, cp_mode):
     try:
         with pytest.MonkeyPatch.context() as monkeypatch:
             _cpu_core_all_to_all(monkeypatch)
-            monkeypatch.setattr(module, "causal_conv1d", _reference_conv)
-            monkeypatch.setattr(module, "kda", _reference_kda)
-            monkeypatch.setattr(module, "build_cp_context", lambda **kwargs: SimpleNamespace(**kwargs))
+            monkeypatch.setattr(kimi_k3_layers, "causal_conv1d", _reference_conv)
+            monkeypatch.setattr(kimi_k3_layers, "kda", _reference_kda)
+            monkeypatch.setattr(kimi_k3_layers, "build_cp_context", lambda **kwargs: SimpleNamespace(**kwargs))
             rng_snapshots = []
 
             def get_cpu_rng_state():
@@ -137,8 +139,8 @@ def _distributed_pipeline_recompute(rank, world_size, rendezvous, cp_mode):
             monkeypatch.setattr(core_random, "_set_all_rng_states", torch.set_rng_state)
 
             torch.manual_seed(73)
-            baseline = torch.nn.ModuleList([_layer(module, index, None, cp_mode) for index in range(1, 5)])
-            parallel = torch.nn.ModuleList([_layer(module, index, group, cp_mode) for index in range(1, 5)])
+            baseline = torch.nn.ModuleList([_layer(kimi_k3_layers, index, None, cp_mode) for index in range(1, 5)])
+            parallel = torch.nn.ModuleList([_layer(kimi_k3_layers, index, group, cp_mode) for index in range(1, 5)])
             parallel.load_state_dict(baseline.state_dict())
             # Layer 3 is still inside the first 3-layer AttnRes block.
             parallel[1].is_stage_exit = True
@@ -245,8 +247,6 @@ def _distributed_pipeline_recompute(rank, world_size, rendezvous, cp_mode):
 
 @pytest.mark.parametrize("cp_mode", ["headwise", "chunkwise"])
 def test_kimi_k3_cp2_pp2_full_uniform_recompute_preserves_two_microbatch_gradients(tmp_path, cp_mode):
-    _bridge_layers()
-    pytest.importorskip("megatron.core.transformer.transformer_block")
     if not dist.is_available() or not dist.is_gloo_available():
         pytest.skip("K3 CP/pipeline recompute CPU test requires PyTorch Gloo support.")
     torch.multiprocessing.spawn(

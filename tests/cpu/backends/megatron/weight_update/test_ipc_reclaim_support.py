@@ -45,8 +45,6 @@ def test_validate_colocate_ipc_completion_requires_each_receivers_contract(offse
 
 @pytest.fixture
 def sync():
-    pytest.importorskip("megatron.core", reason="Weight sync requires Megatron Core", exc_type=ImportError)
-    pytest.importorskip("sglang.srt.utils", reason="Weight sync requires SGLang serialization", exc_type=ImportError)
     from relax.backends.megatron.weight_update import update_weight_from_tensor
 
     return update_weight_from_tensor

@@ -7,16 +7,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-
-pytest.importorskip("megatron.core", reason="TP gather tests require Megatron Core", exc_type=ImportError)
+from relax.backends.megatron.weight_update import common
 
 
 @pytest.mark.parametrize("tp", [1, 2, 4])
 @pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("async_mode", [False, True])
 def test_gather_preserves_gdn_glu_and_replicated_layouts(tp, wrapped, async_mode, monkeypatch):
-    from relax.backends.megatron.weight_update import common
-
     inputs, sources, expected, split_sizes = [], {}, [], {}
     specs = [
         ("self_attention.conv1d.weight", (2, 2, 4), (1, 4)),
@@ -94,8 +91,6 @@ def test_gather_preserves_gdn_glu_and_replicated_layouts(tp, wrapped, async_mode
 
 @pytest.mark.parametrize("strided", [False, True])
 def test_tp1_gather_without_partition_stride_returns_contiguous_local_weight(monkeypatch, strided):
-    from relax.backends.megatron.weight_update import common
-
     source = torch.arange(6, dtype=torch.bfloat16).reshape(2, 3).requires_grad_()
     if strided:
         source = source.T
@@ -112,8 +107,6 @@ def test_tp1_gather_without_partition_stride_returns_contiguous_local_weight(mon
 
 
 def test_tp2_gather_without_partition_stride_preserves_row_order(monkeypatch):
-    from relax.backends.megatron.weight_update import common
-
     expected = torch.arange(12, dtype=torch.bfloat16).reshape(4, 3)
     local_shard, peer_shard = expected.chunk(2, dim=0)
     local_shard.tensor_model_parallel = True
@@ -134,8 +127,6 @@ def test_tp2_gather_without_partition_stride_preserves_row_order(monkeypatch):
 
 @pytest.mark.parametrize("kind", ["replicated", "duplicated", "buffer"])
 def test_non_sharded_gdn_named_tensor_needs_no_gdn_config(monkeypatch, kind):
-    from relax.backends.megatron.weight_update import common
-
     tensor = torch.ones(4)
     if kind != "buffer":
         tensor.tensor_model_parallel = kind == "duplicated"
@@ -154,16 +145,12 @@ def test_non_sharded_gdn_named_tensor_needs_no_gdn_config(monkeypatch, kind):
     ],
 )
 def test_restore_fc1_tp_row_order(name, expected_rows):
-    from relax.backends.megatron.weight_update.common import _restore_tp_weight
-
     shards = [torch.tensor([[0], [1]]), torch.tensor([[2], [3]])]
-    actual = _restore_tp_weight(name, shards, partition_dim=0)
+    actual = common._restore_tp_weight(name, shards, partition_dim=0)
     torch.testing.assert_close(actual, torch.tensor(expected_rows).unsqueeze(1))
 
 
 def test_gather_restores_flash_kda_components(monkeypatch):
-    from relax.backends.megatron.weight_update import common
-
     components = [torch.arange(8).reshape(8, 1) + base for base in (0, 100, 200)]
     shards = [torch.cat([tensor.chunk(2)[rank] for tensor in components]) for rank in range(2)]
     param = shards[0]

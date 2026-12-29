@@ -9,7 +9,8 @@ import torch
 
 @pytest.fixture
 def common(monkeypatch):
-    module = pytest.importorskip("relax.backends.megatron.weight_update.common")
+    from relax.backends.megatron.weight_update import common as module
+
     monkeypatch.setattr(module.mpu, "get_expert_model_parallel_world_size", lambda: 8)
     # MTP indices must remain local to the MTP stack, even on the last PP stage.
     monkeypatch.setattr(module, "get_transformer_layer_offset", lambda config, vp_stage: 32)
@@ -112,7 +113,8 @@ def test_hybrid_decoder_uses_constructed_layer_numbers_and_unique_expert_names(c
     ],
 )
 def test_decoder_local_experts_preserve_all_ep_shards(common, monkeypatch, layer_prefix):
-    dcs_utils = pytest.importorskip("relax.distributed.checkpoint_service.utils")
+    from relax.distributed.checkpoint_service import utils as dcs_utils
+
     monkeypatch.setattr(common.mpu, "get_expert_model_parallel_world_size", lambda: 4)
     monkeypatch.setattr(common, "get_transformer_layer_offset", lambda config, vp_stage=None: 0)
     exported = {}

@@ -18,6 +18,17 @@ from unittest.mock import Mock
 import pytest
 import torch
 import torch.distributed as dist
+from megatron.core import parallel_state
+from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+from megatron.core.distributed import param_and_grad_buffer as buffer_module
+from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
+from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.tensor_parallel.layers import set_defaults_if_not_set_tensor_model_parallel_attributes
+from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.transformer_config import TransformerConfig
+from transformer_engine.pytorch.optimizers import FusedAdam
+
+from relax.utils.training.nonfinite_grad import configure_nonfinite_guard, install_nonfinite_guard
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="DistributedOptimizer and TE Adam require CUDA")
@@ -25,20 +36,11 @@ import torch.distributed as dist
 def test_distributed_optimizer_forward_offload_matches_resident_master(
     monkeypatch: pytest.MonkeyPatch, tmp_path, record_property, overlap: bool
 ) -> None:
-    pytest.importorskip("megatron.core", exc_type=ImportError)
-    from megatron.core import parallel_state
-    from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
-    from megatron.core.distributed import param_and_grad_buffer as buffer_module
-    from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
-    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
-    from megatron.core.tensor_parallel.layers import set_defaults_if_not_set_tensor_model_parallel_attributes
-    from megatron.core.transformer.module import MegatronModule
-    from megatron.core.transformer.transformer_config import TransformerConfig
-    from transformer_engine.pytorch.optimizers import FusedAdam
-
+    # Keep lazy: importing relax.backends.megatron runs package initialization
+    # side effects; model also imports checkpoint, which patches torch
+    # ShardedTensor/EnumerableShardingSpec at import time.
     from relax.backends.megatron import model as module
     from relax.backends.megatron.weight_update.train_offload import _SelectiveOffloadStrategy
-    from relax.utils.training.nonfinite_grad import configure_nonfinite_guard, install_nonfinite_guard
 
     assert not dist.is_initialized(), "Run this regression in a dedicated pytest process"
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))

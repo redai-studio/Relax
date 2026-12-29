@@ -135,9 +135,7 @@ When any condition below holds, Shard P2P logs a warning during startup admissio
 | **Unsupported quantization schemes** (`quantization_config` other than FP8 blockwise or MXFP4 `compressed-tensors`, e.g., INT4/AWQ/GPTQ) | Startup admission | Online FP8 blockwise (`quant_method="fp8"`) and MXFP4 (`compressed-tensors` `mxfp4-pack-quantized`) are supported directly; other quantization formats fall back to native sync. |
 | **LoRA training** (merge or adapter mode) | Startup admission | LoRA uses its own merge/incremental sync protocol. |
 | **Megatron FSDP** (`--use-megatron-fsdp`) | Startup admission | Direct shard transfer does not yet support Megatron FSDP parameter sharding. |
-| **Speculative decoding / draft runners** (`--sglang-speculative-algorithm` or draft model in `--sglang-config` YAML) | Startup admission & receiver probe | Rejected whether configured via CLI flags or YAML overrides. |
 | **SGLang DP Attention + PP > 1** (`--sglang-attn-dp-size > 1` combined with `--sglang-pp-size > 1`, including YAML overrides) | Startup admission & receiver probe | DP Attention is supported when Rollout `PP=1`; combining it with Rollout `PP>1` falls back to native sync (standalone Rollout `PP>1` follows baseline admission and is not guaranteed on current upstream SGLang). |
-| **MTP training** (`--enable-mtp-training`) | Startup admission | Automatically falls back to native sync when MTP training is enabled. |
 | **Receiver layout query failure on reconnect** | Reconnect | Disables Shard P2P, retires old receiver state (and in Colocate clears restricted group retention and reloads destroyed Megatron NCCL process groups), and restores native sync cleanly. |
 
 ### Interaction with Other Weight-Sync Options
@@ -156,6 +154,7 @@ While a job runs on Shard P2P, individual unadapted parameters automatically fal
 
 - Non-contiguous tensors, unadapted quantized kernel layouts, and transposed / biased expert weights
 - Tied embeddings (`embed_tokens` / `word_embeddings`) on `PP_last` owning `lm_head`, which remain on native sync so both PP endpoints stay consistent
+- MTP / NextN layers (`--enable-mtp-training`) and any unshared draft-runner `embed_tokens` / `lm_head` (e.g., `PP > 1` draft embeddings or cloned `hot_token_id` heads), which automatically fall back to native sync while main-model weights stay on direct Shard P2P (with frozen speculative draft runners preserved untouched when MTP training is off)
 - Remaining unadapted VLM vision-tower weights (Qwen3.5 Vision QKV, Gemma-4 `attention_k_eq_v`, disjoint fused GDN projections, DeepSeek-V4 fused projections, and Kimi-K3 / K3.1 layouts are supported directly) as well as Qwen PLE n-gram tables
 - Any fused parameter group (e.g., QKV, `gate_up`) whose connected component has incomplete target coverage falls back atomically as a whole group to preserve cross-rank consistency
 

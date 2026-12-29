@@ -4,19 +4,17 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
+from megatron.bridge.models.conversion.param_mapping import ColumnParallelMapping
+from megatron.bridge.models.conversion.peft_bridge import AdapterWeightConversionTask
+from megatron.core import parallel_state
+from transformers import AutoConfig
+
+from relax.models.qwen4.bridge import Qwen4MoeVLBridge
 
 
 @pytest.mark.parametrize("per_expert", [False, True], ids=["shared", "per-expert"])
 def test_qwen4_packed_fc1_export_restores_gate_up_rows(monkeypatch, per_expert):
-    pytest.importorskip("megatron.bridge", exc_type=ImportError)
-    from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
-    from megatron.bridge.models.conversion.param_mapping import ColumnParallelMapping
-    from megatron.bridge.models.conversion.peft_bridge import AdapterWeightConversionTask
-    from megatron.core import parallel_state
-    from transformers import AutoConfig
-
-    from relax.models.qwen4.bridge import Qwen4MoeVLBridge
-
     bridge = Qwen4MoeVLBridge()
     bridge.hf_pretrained = AutoConfig.for_model("qwen4_moe")
     prefix = "language_model.decoder.layers.0.mlp.experts.linear_fc1"

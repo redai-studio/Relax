@@ -4,14 +4,7 @@
 
 from types import SimpleNamespace
 
-import pytest
-
-
-# `relax.core.registry` eagerly imports `relax.components.advantages`, which
-# imports `megatron.core` at module level. Skip when megatron is unavailable.
-pytest.importorskip("megatron.core")
-
-from relax.core.registry import ALGOS, ROLES, process_role
+from relax.core.registry import ALGOS, ROLES, ROLES_COLOCATE, process_role
 
 
 def _cfg(**kwargs):
@@ -45,7 +38,5 @@ def test_algos_rloo_role_classes_match_grpo():
 
 
 def test_process_role_rloo_sync_is_colocate():
-    from relax.core.registry import ROLES_COLOCATE
-
     roles = process_role(_cfg(advantage_estimator="rloo"))
     assert roles is ROLES_COLOCATE

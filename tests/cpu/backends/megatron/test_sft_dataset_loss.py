@@ -5,6 +5,7 @@ gradients."""
 
 import json
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -165,8 +166,11 @@ def test_dummy_and_fully_masked_source_statistics(monkeypatch):
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
-def test_masked_nonfinite_source_does_not_abort_step_metrics(monkeypatch, bad):
-    from tests.cpu.backends.megatron.test_nonfinite_step_skip_cpu import Chunk, Optimizer, guard_module, update_block
+def test_masked_nonfinite_source_does_not_abort_step_metrics(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bad: float
+) -> None:
+    from relax.utils.training.nonfinite_grad import install_nonfinite_guard
+    from tests.cpu.backends.megatron.test_nonfinite_step_skip_cpu import Chunk, adam_chain, gloo_group, run_train_step
 
     loss_module, _ = _backend(monkeypatch)
     args = _args()
@@ -187,20 +191,20 @@ def test_masked_nonfinite_source_does_not_abort_step_metrics(monkeypatch, bad):
         loss, count, log = loss_module.loss_function(args, batch, 1, logits)
         loss.backward()
         grad = logits.grad.clone()
-        guard = guard_module()
-        optimizer = Optimizer(guard)
-        optimizer.param = logits
-        optimizer.adam = torch.optim.AdamW([logits], lr=0.01)
+        chunk = Chunk()
+        optimizer = adam_chain(logits)
+        install_nonfinite_guard(optimizer, [chunk], process_group=dist.group.WORLD)
         scheduler = SimpleNamespace(step=lambda **_: pytest.fail("skipped step must not advance LR"))
-        result = update_block(guard)(optimizer, scheduler, [Chunk()])
-        assert result["skipped_nonfinite_grad"] and not result["update_successful"]
-        assert optimizer.param.grad is None and not optimizer.adam.state
+        result, _, updated = run_train_step(optimizer, scheduler, chunk, grad)
+        assert result["skipped_nonfinite_grad"] and not updated
+        assert logits.grad is None and all(not child.optimizer.state for child in optimizer.chained_optimizers)
         torch.testing.assert_close(logits, base, rtol=0, atol=0, equal_nan=True)
         metrics = loss_module.normalize_reduced_loss_metrics(log["keys"], log["values"].tolist())
         return loss.detach(), grad, count, metrics
 
-    before_loss, before_grad, before_count, before_metrics = run(False)
-    loss, grad, count, metrics = run(True)
+    with gloo_group(tmp_path):
+        before_loss, before_grad, before_count, before_metrics = run(False)
+        loss, grad, count, metrics = run(True)
     torch.testing.assert_close(loss, before_loss, equal_nan=True)
     torch.testing.assert_close(grad, before_grad, equal_nan=True)
     torch.testing.assert_close(count, before_count)

@@ -7,6 +7,7 @@ import threading
 from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
+from time import monotonic
 from typing import Any
 
 import aiohttp
@@ -15,6 +16,7 @@ import ray
 from relax.core.node_group_affinity import with_control_plane_affinity
 from relax.engine.judges import GroupOutcome, JudgeContractError
 from relax.utils.async_utils import finish_before_cancellation
+from relax.utils.genrm_metrics import record_client_wait
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
 from relax.utils.tracing.decorators import trace_reward
@@ -501,7 +503,9 @@ class RewardExecutor:
             if getattr(function, "supports_async_eval", False) and defer_eval_reward(sample, kwargs):
                 return [None] * len(sample) if isinstance(sample, list) else None
         self._ensure_semaphore()
+        wait_start = monotonic()
         async with self._semaphore:
+            record_client_wait(monotonic() - wait_start)
             # Keep inline custom scoring intact: nested RM calls must return
             # real scores, even while the surrounding eval collects judges.
             with collect_eval_rewards(args, enabled=False):
