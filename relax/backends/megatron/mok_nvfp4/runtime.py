@@ -92,7 +92,7 @@ class _Cast:
 class _Routed:
     def __init__(self, module, workspace, schedule, *, backward):
         self.module = module
-        self.checks = getattr(module, "_nvfp4_checks", None)
+        self.checks = getattr(module, "_nvfp4_checks", None) if module.training else None
         self.w = workspace
         self.s = schedule
         self.e = module.num_local_experts

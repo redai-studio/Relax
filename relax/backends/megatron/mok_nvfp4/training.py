@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
-from .fsdp.window import snapshot_after_native_step, snapshot_before_native_step
+from .fsdp.window import end_update, snapshot_after_native_step, snapshot_before_native_step
 
 
 class _ForwardOverlap:
@@ -85,6 +85,7 @@ def install_update_audit(
     stage: dict,
     finish_replay: Callable[[int, int, int], dict],
     finish_projections: Callable[[int], dict],
+    discard_window: Callable[[], None],
 ) -> None:
     """Attach per-window checks to the native owner policy's single optimizer hook."""
     from .x_replay import finish as finish_x
@@ -190,4 +191,19 @@ def install_update_audit(
 
         return after_step
 
+    def on_zero_tokens() -> None:
+        # Backward ran, but there is no optimizer step or post-copy prefetch.
+        # Retry the same qualification number with fresh schedules and counters.
+        end_update(modules)
+        for index, module in enumerate(modules):
+            module._x_replay_stats = None
+            module._nvfp4_update = update
+            module._nvfp4_forward_overlap.calls = 0
+            module._direct_dy_count = 0
+            module._nvfp4_cudnn_fc1_counts = previous_fc1[index].copy()
+        checks.calls.clear()
+        discard_window()
+        policy.native_events.clear()
+
     policy.update_audit = before_step
+    optimizer._relax_on_zero_tokens = on_zero_tokens

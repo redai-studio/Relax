@@ -355,6 +355,32 @@ def precision():
     return precision
 
 
+def test_qwen38_vl_nvfp4_requires_bridge_quantization_context(precision, monkeypatch: pytest.MonkeyPatch) -> None:
+    from megatron.bridge.models.qwen_vl.modelling_qwen3_vl import transformer_block
+    from megatron.core.extensions.transformer_engine import TEGroupedLinear
+
+    # Exercise the actual Bridge and TE precision hooks without allocating GPU workspaces.
+    monkeypatch.setenv("NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM", "0")
+    model = torch.nn.Module()
+    model.language_model = torch.nn.Module()
+    block = transformer_block.Qwen3VLTransformerBlock
+    decoder = model.language_model.decoder = block.__new__(block)
+    torch.nn.Module.__init__(decoder)
+    decoder.experts = torch.nn.Module()
+    fc1 = decoder.experts.linear_fc1 = TEGroupedLinear.__new__(TEGroupedLinear)
+    torch.nn.Module.__init__(fc1)
+    fc1.weight0 = torch.nn.Parameter(torch.empty(32, 32, dtype=torch.bfloat16))
+    args = SimpleNamespace(bf16=True, fp4="e2m1", fp4_recipe="nvfp4")
+
+    precision.configure_precision(model, args)
+    assert fc1.will_execute_quantized(True)
+    assert not fc1.will_execute_quantized(False)
+
+    monkeypatch.setattr(transformer_block, "_layer_quantization_context", None)
+    with pytest.raises(RuntimeError, match="Bridge FP4"):
+        precision.configure_precision(model, args)
+
+
 def test_mok_primary_weights_support_layer_wise_muon(precision):
     args = SimpleNamespace(
         fp8="e4m3",

@@ -1,10 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Per-pure-bucket native owner layout; independent of the number of MoK
-layers."""
-
-E = 64
-F = 640
-H = 2560
+"""Validate the native owner map and derive the dual-layout NVFP4 transport sizes."""
 
 
 class OwnerBucket:
@@ -15,6 +10,7 @@ class OwnerBucket:
         group = buffer.parameter_groups[bucket_id]
         self.wbuf = group.model_weight_buffer
         self.members = dist.get_process_group_ranks(self.wbuf.data_parallel_group)
+        self.local_elements = self.wbuf.shard_bucket_index.size
         if (
             not group.is_expert_param
             or group.fsdp_unit_id is None
@@ -22,12 +18,16 @@ class OwnerBucket:
             or group.dtype != torch.bfloat16
             or not self.wbuf.is_data_distributed
             or self.wbuf.dp_world_size != 2
-            or (module.num_local_experts, module.hidden_size, module.intermediate_size) != (E, H, F)
+            or self.wbuf.dp_rank not in range(self.wbuf.dp_world_size)
+            or self.local_elements <= 0
+            or self.local_elements != self.wbuf.data.numel()
             or self.members != dist.get_process_group_ranks(arm.controller.gloo)
         ):
             raise RuntimeError("A pure expert bucket is outside the complete-owner NVFP4 transport contract")
         self.raw_parameters = tuple(group.params)
-        shapes = [(2 * F, H)] * E + [(H, F)] * E
+        experts, hidden, intermediate = module.num_local_experts, module.hidden_size, module.intermediate_size
+        shapes = [(2 * intermediate, hidden)] * experts + [(hidden, intermediate)] * experts
+        self.projection_slices = (slice(0, experts), slice(experts, len(shapes)))
         masters = dict(buffer.optimizer_named_parameters)
         self.items = []
         offset = 0
@@ -39,10 +39,10 @@ class OwnerBucket:
             span = self.wbuf.locate_item_in_global_item(index)
             if tuple(parameter.shape) != shape or item.global_data_index != offset or item.size != shape[0] * shape[1]:
                 raise RuntimeError("Actual complete FC1/FC2 matrix order/shape differs")
-            if span not in ((0, 0), (0, item.size)):
+            owner, local_start = divmod(offset, self.local_elements)
+            if local_start + item.size > self.local_elements or span not in ((0, 0), (0, item.size)):
                 raise RuntimeError("Partial owner matrices require a separately qualified quantization protocol")
-            owner = item.global_data_index // self.wbuf.shard_bucket_index.size
-            if owner not in (0, 1) or (span == (0, item.size)) != (owner == self.wbuf.dp_rank):
+            if owner >= self.wbuf.dp_world_size or (span == (0, item.size)) != (owner == self.wbuf.dp_rank):
                 raise RuntimeError("Actual native shard disagrees with the complete-matrix owner map")
             self.items.append(
                 {
@@ -56,13 +56,14 @@ class OwnerBucket:
                 }
             )
             offset += item.size
-        if offset != self.wbuf.bucket_index.size or self.wbuf.data.numel() * 2 != offset:
+        if offset != self.wbuf.bucket_index.size or self.local_elements * self.wbuf.dp_world_size != offset:
             raise RuntimeError("Actual pure expert bucket contains unexpected padding")
         self.owned = [item for item in self.items if item["owner"] == self.wbuf.dp_rank]
-        wanted = list(range(48)) if self.wbuf.dp_rank == 0 else list(range(48, 128))
-        if [item["id"] for item in self.owned] != wanted:
-            raise RuntimeError("Complete owner map differs from the actual two-node qualified layout")
-        self.wire_input_bytes = self.wbuf.shard_bucket_index.size * 9 // 8 + 4 * E * 4
+        # Each direction carries FP4 data, one E4M3 scale per 16 values and a global FP32 amax per matrix.
+        self.payload_bytes = self.local_elements // 2
+        self.scale_bytes = self.local_elements // 16
+        self.amax_bytes = len(self.items) * torch.float32.itemsize
+        self.wire_input_bytes = 2 * (self.payload_bytes + self.scale_bytes + self.amax_bytes)
 
     def signature(self) -> dict:
         return {
@@ -78,5 +79,5 @@ class OwnerBucket:
             "whole_owner_items": self.items,
             "local_owner_matrices": len(self.owned),
             "wire_input_bytes": self.wire_input_bytes,
-            "wire_output_bytes": 2 * self.wire_input_bytes,
+            "wire_output_bytes": self.wbuf.dp_world_size * self.wire_input_bytes,
         }

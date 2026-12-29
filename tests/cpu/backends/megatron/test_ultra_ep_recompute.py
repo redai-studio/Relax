@@ -180,6 +180,7 @@ def test_full_recompute_reuses_placements_and_restores_each_layers_replicas(monk
         # Group size three leaves a partial checkpoint after the first shared-buffer overwrite.
         layers.extend(_layer(ultra_ep.ExpertBalance, manager, i, ((1, 1), (1, 1)))[0] for i in (3, 4))
     block = SimpleNamespace(
+        training=True,
         config=SimpleNamespace(
             moe_enable_ultraep=True,
             enable_mhc_connections=False,

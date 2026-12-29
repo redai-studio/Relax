@@ -38,6 +38,9 @@ def eligibility_reason(run: Any) -> str | None:
 
 
 def _record(run: Any, reason: str) -> None:
+    # Only the MFSDP training window pairs ordinary FC1 with a recompute.
+    if not run.module.training or not getattr(run.module, "_fsdp_nvfp4_cache_enabled", False):
+        return
     counts = getattr(run.module, "_nvfp4_cudnn_fc1_counts", None)
     if counts is None:
         counts = {}

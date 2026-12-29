@@ -55,6 +55,10 @@ def _bind_layers(args: Namespace, policy: Any) -> None:
             projection_join=projection_counts,
         )
 
+    def discard_window() -> None:
+        alignment.reset_window()
+        projections.take_counts()
+
     install_update_audit(
         policy,
         Path(os.environ["QWEN38_RUN_DIR"]) / "mok-fsdp-audit",
@@ -65,6 +69,7 @@ def _bind_layers(args: Namespace, policy: Any) -> None:
         ),
         finish_replay=finish_replay,
         finish_projections=finish_projections,
+        discard_window=discard_window,
     )
 
 
@@ -74,7 +79,9 @@ def before_step(
     from relax.backends.megatron.mok_nvfp4.fsdp.bootstrap import ensure_owner_policy
     from relax.backends.megatron.mok_nvfp4.fsdp.window import begin_update
 
-    policy = ensure_owner_policy(model, optimizer)
+    from .precision import MOK_TOPOLOGY
+
+    policy = ensure_owner_policy(model, optimizer, expected_topology=MOK_TOPOLOGY)
     if policy.update_audit is None:
         policy.validate_before_step(policy.modules)
         _bind_layers(args, policy)

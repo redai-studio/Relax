@@ -166,7 +166,10 @@ class GDNTrainingPath:
             (directory / f"rank-{rank}.json").write_text(
                 json.dumps(dict(summary, samples=samples), allow_nan=False) + "\n"
             )
-        self.checks.clear()
-        self.counts.clear()
+        self.reset_window()
         self.update += 1
         return summary
+
+    def reset_window(self) -> None:
+        self.checks.clear()
+        self.counts.clear()

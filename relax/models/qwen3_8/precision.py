@@ -186,10 +186,12 @@ def _validate_nvfp4(model: torch.nn.Module, args: Namespace, recipe: str) -> Non
         ):
             raise ValueError("Fused TE 2.18 NVFP4 4over6 weights require NVTE_NVFP4_4OVER6_E4M3_USE_256=none")
     if getattr(model, "language_model", None) is not None:
-        from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.transformer_block import Qwen3VLTransformerBlock
+        from megatron.bridge.models.qwen_vl.modelling_qwen3_vl import transformer_block
 
         decoder = model.language_model.decoder
-        if isinstance(decoder, Qwen3VLTransformerBlock) and not hasattr(decoder, "_layer_quantization_context"):
+        if isinstance(decoder, transformer_block.Qwen3VLTransformerBlock) and not callable(
+            getattr(transformer_block, "_layer_quantization_context", None)
+        ):
             raise RuntimeError("Qwen3.8 VL NVFP4 requires the Relax Bridge FP4 forward and recompute patch")
 
 

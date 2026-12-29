@@ -24,13 +24,16 @@ if TYPE_CHECKING:
     from torch.nn import Module
 
 
+MOK_TOPOLOGY = dict(TP=2, PP=2, CP=1, EP=8, EDP=2, DP=8)
+
+
 def _validate(args: Namespace) -> None:
     if hasattr(args, "qwen38_mixed_precision"):
         raise ValueError("Remove qwen38_mixed_precision. MoK NVFP4 selects the precision of each module directly.")
     backend = getattr(args, "moe_megakernel_backend_config", None) or {}
     if (
         backend.get("shared_expert_mode") != "native"
-        or getattr(args, "context_parallel_size", 1) != 1
+        or getattr(args, "context_parallel_size", 1) != MOK_TOPOLOGY["CP"]
         or getattr(args, "qsa_indexer_loss_coeff", 0) != 0
         or getattr(args, "recompute_granularity", None) != "full"
         or getattr(args, "recompute_method", None) != "uniform"
@@ -83,6 +86,8 @@ class ProjectionStats:
         recipe."""
 
         def record(module: Any, inputs: tuple, output: Any) -> None:
+            if not module.training:
+                return
             mode = "fp8" if module.fp8 else "bf16"
             self.mtp_calls[f"{name}.{mode}"] += 1
 
@@ -128,10 +133,16 @@ def configure(model: Module, args: Namespace) -> dict[str, str]:
     modules = dict(model.named_modules())
     targets = {}
     mtp_projections = []
+    projection_layout = fp8_layout()
+    expert_shape = (64, projection_layout.hidden_size, 640)
     for name, module in modules.items():
         if isinstance(module, MoKMegakernel):
             if not module.fsdp_nvfp4_compute:
                 raise ValueError(f"MoK NVFP4 disabled at {name}")
+            if (module.num_local_experts, module.hidden_size, module.intermediate_size) != expert_shape:
+                raise ValueError(
+                    f"Qwen3.8 MoK requires local experts, hidden and intermediate sizes {expert_shape} at {name}"
+                )
             routed.append(module)
             continue
         if not isinstance(module, (te.Linear, te.LayerNormLinear, te.GroupedLinear)):
@@ -198,7 +209,7 @@ def configure(model: Module, args: Namespace) -> dict[str, str]:
             modules[parent]._q38_projection_stats = stats
             if os.environ.get("Q38_TE_FP8_CACHE_X") == "1":
                 layer.save_original_input = False
-    install(modules, targets, layout=fp8_layout(), allow_layer_norm_linear=True, stats=stats)
+    install(modules, targets, layout=projection_layout, allow_layer_norm_linear=True, stats=stats)
     get_logger(__name__).info(
         "MoK NVFP4 layers=%d, FP8 HYBRID projections=%s, BF16 shared=%s", len(routed), projections, shared
     )

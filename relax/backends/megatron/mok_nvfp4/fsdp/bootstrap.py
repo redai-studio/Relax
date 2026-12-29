@@ -16,7 +16,7 @@ def _pipeline_snapshot(owner):
     }
 
 
-def ensure_owner_policy(model, optimizer):
+def ensure_owner_policy(model, optimizer, *, expected_topology: dict[str, int]):
     import torch
     import torch.distributed as dist
     from megatron.core import parallel_state as ps
@@ -63,14 +63,15 @@ def ensure_owner_policy(model, optimizer):
         "DP": ps.get_data_parallel_group(),
     }
     topology = {name: dist.get_world_size(group=group) for name, group in groups.items()}
-    expected = dict(TP=2, PP=2, CP=1, EP=8, EDP=2, DP=8)
     config = chunks[0].module.config
     layout = config.pipeline_model_parallel_layout
-    count = layout.get_num_layers_to_build() if layout is not None else config.num_layers // expected["PP"]
+    if topology != expected_topology:
+        raise RuntimeError(f"MoK owner topology {topology} does not match the model policy {expected_topology}")
+    count = layout.get_num_layers_to_build() if layout is not None else config.num_layers // topology["PP"]
     if ps.is_pipeline_last_stage():
         count += getattr(config, "mtp_num_layers", 0) or 0
-    if topology != expected or len(modules) != count or any(not module.fsdp_nvfp4_compute for module in modules):
-        raise RuntimeError("Owner bootstrap found an unqualified actual topology or MoK layer count")
+    if len(modules) != count or any(not module.fsdp_nvfp4_compute for module in modules):
+        raise RuntimeError("Owner bootstrap found an unexpected MoK layer count or precision")
     outer, owner = chunks[0], chunks[0].module
     from .ownership import verify_ownership
 
