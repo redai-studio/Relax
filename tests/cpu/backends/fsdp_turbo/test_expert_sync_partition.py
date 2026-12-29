@@ -324,6 +324,32 @@ def test_ep_local_buckets_keep_each_projection_whole_across_byte_limit(gloo_worl
     torch.testing.assert_close(torch.stack([row for _, row in w2]), down.bfloat16(), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("second", [{"enable_weights_cpu_backup": True}, {"enable_weights_cpu_backup": False}, {}])
+def test_v41_yaml_weight_sync_requires_backup_on_every_policy_engine(
+    gloo_world, monkeypatch: pytest.MonkeyPatch, second: dict[str, bool]
+) -> None:
+    monkeypatch.setattr(wu, "get_gloo_group", lambda: dist.group.WORLD)
+    monkeypatch.setattr(wu.ray, "get", lambda refs: refs)
+    args = _updater_args()
+    args.offload_rollout = True
+    args.sglang_config = "engines.yaml"
+    args.sglang_enable_weights_cpu_backup = True
+    model = _expert_model()
+    model.forward_policy_log_probs = torch.nn.Identity()
+    updater = wu.FSDPTurboUpdateWeight(args, model)
+
+    def engine(info: dict[str, bool]) -> SimpleNamespace:
+        report = SimpleNamespace(remote=lambda: (_engine_layout(1, tp=1), info))
+        return SimpleNamespace(get_server_info_layout=report)
+
+    updater.rollout_engines = [engine({"enable_weights_cpu_backup": True}), engine(second)]
+    if second.get("enable_weights_cpu_backup"):
+        assert updater._resolve_expert_sync_mode() is True
+    else:
+        with pytest.raises(ValueError, match="enable-weights-cpu-backup"):
+            updater._resolve_expert_sync_mode()
+
+
 def test_uncovered_rank_joins_expert_stream_without_engine(gloo_world, monkeypatch):
     """A rank colocated with a GenRM engine runs the expert stream, not an
     error, and submits nothing.
@@ -364,7 +390,7 @@ def _resolve_stream_worker(local_rank, num_experts, rendezvous, expected, engine
     dist.init_process_group(backend="gloo", init_method=rendezvous, rank=local_rank, world_size=3)
     try:
         wu.get_gloo_group = lambda: dist.group.WORLD
-        wu._query_engine_layouts = lambda engines, group: [_engine_layout(engine_ep, tp=2)]
+        wu._query_engine_layouts = lambda engines, group: ([_engine_layout(engine_ep, tp=2)], [{}])
         captured = _capture_engine_stream()
         mesh = DeviceMesh("cpu", [0, 1, 2])
         updater = wu.FSDPTurboUpdateWeight(_updater_args(), _expert_model_on_mesh(mesh, num_experts))
@@ -456,7 +482,7 @@ def _aligned_worker(local_rank, num_experts, rendezvous, engine_ep):
     dist.init_process_group(backend="gloo", init_method=rendezvous, rank=local_rank, world_size=2)
     try:
         wu.get_gloo_group = lambda: dist.group.WORLD
-        wu._query_engine_layouts = lambda engines, group: [_engine_layout(engine_ep, tp=2)]
+        wu._query_engine_layouts = lambda engines, group: ([_engine_layout(engine_ep, tp=2)], [{}])
         captured = _capture_engine_stream()
         mesh = DeviceMesh("cpu", [0, 1])
         updater = wu.FSDPTurboUpdateWeight(_updater_args(), _expert_model_on_mesh(mesh, num_experts))
@@ -514,7 +540,9 @@ def test_non_static_engine_layout_is_rejected(gloo_world, monkeypatch, override)
     silently streaming experts to the wrong workers.
     """
     monkeypatch.setattr(wu, "get_gloo_group", lambda: dist.group.WORLD)
-    monkeypatch.setattr(wu, "_query_engine_layouts", lambda engines, group: [_engine_layout(1, tp=1, **override)])
+    monkeypatch.setattr(
+        wu, "_query_engine_layouts", lambda engines, group: ([_engine_layout(1, tp=1, **override)], [{}])
+    )
     updater = wu.FSDPTurboUpdateWeight(_updater_args(), _expert_model())
     updater._ipc_gather_group = dist.group.WORLD
     updater._ipc_engine_index = 0

@@ -183,7 +183,8 @@ def _engine_retains_weights_across_offload(args: Namespace) -> bool:
     overrides apply after all of those and can flip the backup off for any
     engine group - the ``--qwen-ple-skip-frozen-sync`` path being the
     exception, whose startup guard rejects such an override - so a YAML's
-    presence means retention cannot be confirmed. Without one of the
+    presence means the CLI alone cannot confirm retention. V4.1 checks
+    the resolved engine reports separately. Without one of the
     confirmations above the frozen-weight skips must stay off so every round
     re-sends the tensors the offload dropped.
     """
@@ -921,10 +922,23 @@ class FSDPTurboUpdateWeight:
                 error = f"{method}: {exc}; {getattr(exc, '__notes__', [])}"
         self._check_errors(error)
 
+    def _retains_weights_across_offload(self) -> bool:
+        if self._native_v41 and self.args.offload_rollout and self.args.sglang_config:
+            # Each YAML group can override the CLI after parsing. Check the actual policy engines.
+            return (
+                bool(self.rollout_engines)
+                and len(self._engine_server_infos) == len(self.rollout_engines)
+                and all(info.get("enable_weights_cpu_backup") is True for info in self._engine_server_infos)
+            )
+        return _engine_retains_weights_across_offload(self.args)
+
     def _named_weights(self) -> Iterable[tuple[str, torch.Tensor]]:
         """Yield (name, tensor) pairs the rollout sync is allowed to send."""
-        if self._native_v41 and not _engine_retains_weights_across_offload(self.args):
-            raise ValueError("DeepSeek V4.1 rollout offload requires --sglang-enable-weights-cpu-backup")
+        if self._native_v41 and not self._retains_weights_across_offload():
+            raise ValueError(
+                "DeepSeek V4.1 rollout offload requires a weights CPU backup on every policy engine. "
+                "Check --sglang-enable-weights-cpu-backup and any enable_weights_cpu_backup overrides in YAML."
+            )
         for name, tensor in self.model.named_parameters():
             if self.param_filter.should_skip(name):
                 continue
@@ -967,7 +981,7 @@ class FSDPTurboUpdateWeight:
         every generation round, so frozen tensors must be re-sent each round or
         the rollout would generate with un-restored weights.
         """
-        return self._frozen_params_synced and _engine_retains_weights_across_offload(self.args)
+        return self._frozen_params_synced and self._retains_weights_across_offload()
 
     def _resolve_expert_sync_mode(self) -> bool:
         """Whether fused experts take the per-expert stream, and with which
@@ -1013,6 +1027,9 @@ class FSDPTurboUpdateWeight:
         """
         if self._expert_sync_mode_local is not None:
             return self._expert_sync_mode_local
+        if self._native_v41 and self.args.offload_rollout and self.args.sglang_config:
+            # Every rank must agree before the first parameter walk, including ranks colocated with GenRM.
+            self._ensure_engine_server_infos()
         expert_param = None
         for raw_name, param in self._named_weights():
             tensor = param.detach()
@@ -1024,17 +1041,8 @@ class FSDPTurboUpdateWeight:
         has_expert_stream = expert_param is not None
         uncovered = self._ipc_gather_group is None
         if has_expert_stream:
-            queried = _query_engine_layouts(self.rollout_engines, get_gloo_group())
-            if (
-                isinstance(queried, tuple)
-                and len(queried) == 2
-                and (not queried[0] or isinstance(queried[0][0], dict))
-            ):
-                layouts, server_infos = queried
-            else:
-                layouts, server_infos = queried, []
-            self._engine_layouts = list(layouts)
-            self._engine_server_infos = list(server_infos)
+            self._ensure_engine_server_infos()
+            layouts = self._engine_layouts
             feasible, reason = _expert_local_geometry(expert_param, self._ipc_gather_group)
             if uncovered:
                 # GenRM split bundles: this rank's GPU slot hosts a reward
@@ -1142,12 +1150,9 @@ class FSDPTurboUpdateWeight:
         return has_expert_stream
 
     def _ensure_engine_server_infos(self) -> None:
-        if self._engine_server_infos or not self.rollout_engines:
+        if self._engine_server_infos:
             return
-        queried = _query_engine_layouts(self.rollout_engines, get_gloo_group())
-        if isinstance(queried, tuple) and len(queried) == 2:
-            self._engine_layouts = list(queried[0])
-            self._engine_server_infos = list(queried[1])
+        self._engine_layouts, self._engine_server_infos = _query_engine_layouts(self.rollout_engines, get_gloo_group())
 
     def _shard_p2p_audit_zero_draft(self) -> bool | list[bool]:
         from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
@@ -1512,7 +1517,7 @@ class FSDPTurboUpdateWeight:
         if (
             self._frozen_params_synced
             and rank == 0
-            and not _engine_retains_weights_across_offload(self.args)
+            and not self._retains_weights_across_offload()
             and any(not param.requires_grad for _, param in self.model.named_parameters())
         ):
             logger.info(

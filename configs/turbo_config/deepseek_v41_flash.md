@@ -65,6 +65,8 @@ The actor recomputes each layer and keeps its inputs on the NPU with `memory.rec
 
 The actor and policy engines must load the same checkpoint directory. Symlinks to that directory work, but separate copies are rejected. FSDPTurbo skips frozen weights such as the vision tower and Engram tables even on the first sync.
 
+With rollout offload and `--sglang-config`, every policy engine must report `enable_weights_cpu_backup=true` after group overrides. A missing or disabled backup stops the first sync before generation pauses.
+
 The recipe sets `SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1` on both sides so both sync paths use contiguous BF16 expert weights in ND format. Shard P2P requires HIXL and uses the native loader for parameters that need packing or conversion, including mHC, compressor and normalization weights. The consistency check clears only the parameters written by the native loader. Frozen weights stay at their original checkpoint values.
 
 The script sets `RELAX_SHARD_P2P_HIXL_MAX_ACTIVE_CHANNELS=1` only in rollout workers when Shard P2P is enabled. The engines receive remote writes and broadcast the shards across replicas. Limiting HIXL stream use on the receivers leaves room for decode graphs. Keep the actor setting unset. Each actor can write to multiple peers and needs a transfer slot per peer.
@@ -86,7 +88,9 @@ export SAVE_DIR=/path/to/checkpoints EXP_NAME=openr1mm-1214 SAVE_INTERVAL=10
 NUM_STEPS=200 bash "$script" "${sync_args[@]}"
 ```
 
-After an interruption, keep the same model, data, parallelism and save settings. The saved iteration must contain `v41-frozen-base.json`. Turbo checks the contents of the vision tower, aligner, image markers, router, Indexer and host Engram tables against this record before restoring the actor. Keep the original BF16 directory immutable. Replacing weights in place can leave a policy engine with different values from the actor.
+After an interruption, keep the same model, data, parallelism, frozen parameters and save settings. Freezing a previously trained layer on resume leaves the policy engine at its original HF weights for that layer. The actor restores its trained weights from the checkpoint.
+
+The saved iteration must contain `v41-frozen-base.json`. Turbo checks the contents of the vision tower, aligner, image markers, router, Indexer and host Engram tables against this record before restoring the actor. Keep the original BF16 directory immutable.
 
 ```bash
 LOAD_PATH="$SAVE_DIR/$EXP_NAME" NUM_STEPS=200 bash "$script" "${sync_args[@]}"
