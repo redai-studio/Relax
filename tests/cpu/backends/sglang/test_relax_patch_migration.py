@@ -61,62 +61,6 @@ def _v1_tree(backend):
     return cache
 
 
-def _check_v1_tail(backend):
-    """A level-2 Mamba checkpoint is held until finish, then counted once per
-    request."""
-    from array import array
-
-    from sglang.srt.managers.schedule_batch import ReqKvInfo
-    from sglang.srt.mem_cache.unified_cache.cache_action import BackupKV
-    from sglang.srt.runtime_context import get_context
-
-    with get_context().override_server_args(hybrid_cache_checkpoints_level=2, mamba_max_states_per_path=-1):
-        cache = _v1_tree(backend)
-        cache.write_through_threshold = 1
-        cache.kv_storage = Mock()
-        storage = cache.kv_storage.return_value
-        storage.quantizes_checkpoints.return_value = False
-        kv = ReqKvInfo(
-            req_pool_idx=0, mamba_last_track_seqlen=256, mamba_ping_pong_track_buffer=torch.tensor([21, 22])
-        )
-        req = SimpleNamespace(
-            rid="short-tail",
-            full_untruncated_fill_ids=array("q", range(257)),
-            origin_input_ids=array("q", range(257)),
-            kv=kv,
-            lock=None,
-            priority=0,
-            session_id=None,
-            kv_rotation_base=None,
-            extra_key="adapter",
-            cache_salt="tenant",
-            mamba_branching_seqlen=None,
-            finished=Mock(return_value=False),
-        )
-        actions = []
-        cache._apply_cache_actions = actions.extend
-        # The running chunk keeps its state. The final token cannot form another page.
-        cache.checkpoint_into_tree(req, up_to=256)
-        storage.release_state.assert_not_called()
-        assert not actions and kv.cache_inserted_len == 0
-        assert kv.mamba_last_track_seqlen == 256
-        req.finished.return_value = True
-        cache.checkpoint_into_tree(req, up_to=257)
-        node = req.last_node
-        try:
-            assert not cache.tree_core.is_root(node)
-            assert kv.cache_protected_len == kv.cache_inserted_len == 256
-            assert actions == [BackupKV(node_ids=[node])]
-            storage.release_state.assert_called_once_with(storage.tree_sub_pool.return_value, req, keep=0)
-            # Re-inserting the same aligned prefix must not trigger another write-through.
-            cache.checkpoint_into_tree(req, up_to=257)
-            assert req.last_node == node
-            assert [c.kwargs["keep"] for c in storage.release_state.call_args_list] == [0, None]
-            assert actions == [BackupKV(node_ids=[node])]
-        finally:
-            cache.unlock(req.lock)
-
-
 def _deferred_tree(backend):
     from sglang.srt.runtime_context import get_context
 
@@ -172,7 +116,59 @@ def test_real_deferred_checkpoint_respects_namespace_and_cache_salt(backend):
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
 def test_real_tree_final_short_tail_uses_backend_neutral_identity_and_clears_once(backend):
-    _check_v1_tail(backend)
+    """A level-2 Mamba checkpoint is held until finish, then counted once per
+    request."""
+    from array import array
+
+    from sglang.srt.managers.schedule_batch import ReqKvInfo
+    from sglang.srt.mem_cache.unified_cache.cache_action import BackupKV
+    from sglang.srt.runtime_context import get_context
+
+    with get_context().override_server_args(hybrid_cache_checkpoints_level=2, mamba_max_states_per_path=-1):
+        cache = _v1_tree(backend)
+        cache.write_through_threshold = 1
+        cache.kv_storage = Mock()
+        storage = cache.kv_storage.return_value
+        storage.quantizes_checkpoints.return_value = False
+        kv = ReqKvInfo(
+            req_pool_idx=0, mamba_last_track_seqlen=256, mamba_ping_pong_track_buffer=torch.tensor([21, 22])
+        )
+        req = SimpleNamespace(
+            rid="short-tail",
+            full_untruncated_fill_ids=array("q", range(257)),
+            origin_input_ids=array("q", range(257)),
+            kv=kv,
+            lock=None,
+            priority=0,
+            session_id=None,
+            kv_rotation_base=None,
+            extra_key="adapter",
+            cache_salt="tenant",
+            mamba_branching_seqlen=None,
+            finished=Mock(return_value=False),
+        )
+        actions = []
+        cache._apply_cache_actions = actions.extend
+        # The running chunk keeps its state. The final token cannot form another page.
+        cache.checkpoint_into_tree(req, up_to=256)
+        storage.release_state.assert_not_called()
+        assert not actions and kv.cache_inserted_len == 0
+        assert kv.mamba_last_track_seqlen == 256
+        req.finished.return_value = True
+        cache.checkpoint_into_tree(req, up_to=257)
+        node = req.last_node
+        try:
+            assert not cache.tree_core.is_root(node)
+            assert kv.cache_protected_len == kv.cache_inserted_len == 256
+            assert actions == [BackupKV(node_ids=[node])]
+            storage.release_state.assert_called_once_with(storage.tree_sub_pool.return_value, req, keep=0)
+            # Re-inserting the same aligned prefix must not trigger another write-through.
+            cache.checkpoint_into_tree(req, up_to=257)
+            assert req.last_node == node
+            assert [c.kwargs["keep"] for c in storage.release_state.call_args_list] == [0, None]
+            assert actions == [BackupKV(node_ids=[node])]
+        finally:
+            cache.unlock(req.lock)
 
 
 @pytest.mark.parametrize("kind,output_str", [("named", False)])
