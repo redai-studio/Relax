@@ -386,6 +386,8 @@ def _chunked_log_probs(
     token is requested, since its normalization excludes vocabulary padding.
     """
     allow_fused_ce = rl_algorithm is None and not with_entropy
+    head = getattr(lm_head_forward, "_relax_output_layer", None) if allow_fused_ce else None
+    runtime_ce = getattr(head, "_sft_runtime_ce", None)
 
     def project_and_score(hidden: torch.Tensor, targets: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         chunk_logits, _ = lm_head_forward(hidden)
@@ -394,6 +396,8 @@ def _chunked_log_probs(
                 chunk_logits[:, 0], targets, [(0, targets.size(0))], tp_group, args=args, with_entropy=with_entropy
             )
             return values, entropy
+        if runtime_ce is not None:
+            return -runtime_ce(chunk_logits, targets, tp_group), None
         if allow_fused_ce and ce_implementation("LOGPROB") == "te":
             if args.rollout_temperature != 1.0:
                 raise ValueError("TE logprob CE requires rollout_temperature=1")
@@ -419,6 +423,8 @@ def _chunked_log_probs(
         entropy = empty if with_entropy_grad else empty.detach()
         return empty.view_as(targets), entropy if with_entropy else None
 
+    runtime_linear_ce = getattr(head, "_sft_runtime_linear_ce", None)
+    chunk_size = getattr(runtime_linear_ce, "_relax_chunk_rows", chunk_size)
     log_probs = []
     entropies = []
     for start in range(0, hidden_states.size(0), chunk_size):
@@ -426,7 +432,11 @@ def _chunked_log_probs(
         hidden = hidden_states[start:stop].unsqueeze(1)
 
         fused_ce = getattr(lm_head_forward, "_relax_fused_linear_ce", None)
-        if allow_fused_ce and fused_ce is not None and Envs.RELAX_SFT_FUSED_LINEAR_CE:
+        if (
+            allow_fused_ce
+            and fused_ce is not None
+            and (runtime_linear_ce is not None or (runtime_ce is None and Envs.RELAX_SFT_FUSED_LINEAR_CE))
+        ):
             fused_losses = fused_ce(hidden, targets[start:stop], args.rollout_temperature)
             if fused_losses is not None:
                 # The fused Function retains no vocab activations and already

@@ -260,6 +260,9 @@ class ShardDeltaExporter:
         self._force_full = True
 
     def on_topology_changed(self) -> None:
+        # A rollback can replace the recipients and retry within the same publication.
+        if self._pending_shards is not None:
+            self._abort_pending()
         self._native_schema_accum.clear()
         self._adopt_native_base_version = None
         self.auto_select.on_topology_changed()

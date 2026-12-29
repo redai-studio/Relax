@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from megatron.core import mpu
@@ -44,6 +44,9 @@ from relax.backends.megatron.aten_scope import scoped_aten_no_fill
 from relax.backends.megatron.checkpoint import _save_lora_to_checkpoint
 from relax.backends.megatron.telemetry import observe_step, span
 from relax.engine.sft.runtime import is_rm_mode, resident_sft_param_overlap_enabled, should_bypass_main_output_layer
+from relax.hot_tune.megatron.optimizer import optimizer_init_context, training_model_provider
+from relax.hot_tune.operators import hybrid_trials_enabled
+from relax.hot_tune.trial import TrialRejected
 from relax.models.common.lora import finalize_lora_models
 from relax.models.common.mtp_metrics import mtp_metric_scales
 from relax.utils import tracking_utils
@@ -106,6 +109,10 @@ from .model_provider import (
 )
 from .selective_logits import supports_selective_head_rows
 from .train_trace_ranges import microbatch_trace_ranges, train_range
+
+
+if TYPE_CHECKING:
+    from relax.hot_tune.megatron.trial_step import StepObservation
 
 
 logger = get_logger(__name__)
@@ -330,6 +337,18 @@ def _bypass_output_layer(
         from .fused_linear_ce import linear_cross_entropy, supported
 
         weight = deferred_weight if deferred_weight is not None else output_layer.weight
+        runtime = getattr(output_layer, "_sft_runtime_linear_ce", None)
+        if runtime is not None:
+            if not supported(output_layer, input_, weight, enabled=True, check_backend=False):
+                return None
+            return runtime(
+                input_,
+                weight,
+                labels,
+                tp_group,
+                temperature=temperature,
+                accumulate=output_layer.gradient_accumulation_fusion,
+            )
         if not supported(output_layer, input_, weight):
             return None
         loss, _ = linear_cross_entropy(
@@ -369,6 +388,7 @@ def _bypass_output_layer(
         )
     else:
         _chunked_call._relax_fused_linear_ce = _fused_ce
+    _chunked_call._relax_output_layer = output_layer
     _chunked_call._relax_unfused_head_wgrad = unfused_head_wgrad
     _chunked_call._relax_chunked_grad_overlap_safe = getattr(output_layer, "_relax_chunked_grad_overlap_safe", False)
     _chunked_call._relax_supports_selective_rows = supports_selective_head_rows(base_head)
@@ -703,26 +723,10 @@ def _configure_chunked_head_grad_sync(args: Namespace, model: Sequence[DDP]) -> 
 
 
 def setup_model_and_optimizer(
-    args: Namespace,
-    role: str = "actor",
-) -> tuple[list[DDP], MegatronOptimizer, OptimizerParamScheduler]:
-    """Build model(s), wrap with DDP, and construct optimizer and scheduler.
-
-    Args:
-        args (Namespace): Training/runtime arguments (argparse namespace).
-        role (str): Logical role of the model (e.g., "actor", "critic").
-        no_wd_decay_cond (Callable[..., bool] | None): Predicate to exclude
-            parameters from weight decay.
-        scale_lr_cond (Callable[..., bool] | None): Predicate to scale LR for
-            selected parameter groups.
-        lr_mult (float): Global learning-rate multiplier for the optimizer.
-
-    Returns:
-        tuple[list[DDP], MegatronOptimizer, OptimizerParamScheduler]:
-            - List of model chunks wrapped by ``DDP``.
-            - The constructed ``MegatronOptimizer`` instance.
-            - The learning-rate/weight-decay scheduler tied to the optimizer.
-    """
+    args: Namespace, role: str = "actor"
+) -> tuple[list[DDP], MegatronOptimizer | None, OptimizerParamScheduler | None]:
+    """Build the model, optimizer and scheduler without loading a
+    checkpoint."""
     assert not args.moe_use_upcycling
     assert args.load is not None or args.pretrained_checkpoint is not None
     if getattr(args, "moe_enable_ultraep", False):
@@ -744,7 +748,11 @@ def setup_model_and_optimizer(
                 "--colocate --selective-offload --keep-train-process-groups"
             )
     args.rl_selective_logits = _resolve_rl_selective_logits(args, role)
-    skip_nonfinite = configure_nonfinite_guard(args)
+    update_settings = getattr(args, "sft_updates", None) or {}
+    sft_trials = role == "actor" and bool(
+        update_settings.get("trusted_artifact_inbox") or update_settings.get("megatron_fusions")
+    )
+    skip_nonfinite = configure_nonfinite_guard(args, enabled=sft_trials or hybrid_trials_enabled(args, role))
 
     if getattr(args, "use_megatron_fsdp", False):
         model = get_bridge_distributed_model(args, role, wrap_with_ddp=role in ["actor", "critic"])
@@ -759,6 +767,7 @@ def setup_model_and_optimizer(
             for chunk in model:
                 configure_mfsdp_persistent_head(_find_lm_output_layer(chunk))
     else:
+        provider = wrap_model_provider_with_freeze(get_model_provider_func(args, role), args)
         wrap_with_ddp = role in ("actor", "critic")
         model_kwargs = {}
         if wrap_with_ddp and getattr(args, "overlap_dispatch_backward_with_experts_wgrad", False):
@@ -774,7 +783,7 @@ def setup_model_and_optimizer(
             ddp_config.delay_wgrad_compute = True
             model_kwargs["ddp_config"] = ddp_config
         model = get_model(
-            wrap_model_provider_with_freeze(get_model_provider_func(args, role), args),
+            training_model_provider(args, role, provider),
             ModelType.encoder_or_decoder,
             wrap_with_ddp=wrap_with_ddp,
             **model_kwargs,
@@ -836,12 +845,13 @@ def setup_model_and_optimizer(
         if patch_hdo_native_fp32_gradients():
             logger.info("Enabled HDO native FP32 GPU gradients.")
 
-    optimizer = get_megatron_optimizer(
-        config=config,
-        model_chunks=model,
-        config_overrides=_build_optimizer_config_overrides(args, config),
-        use_gloo_process_groups=args.use_gloo_process_groups,
-    )
+    with optimizer_init_context(args, config, model):
+        optimizer = get_megatron_optimizer(
+            config=config,
+            model_chunks=model,
+            config_overrides=_build_optimizer_config_overrides(args, config),
+            use_gloo_process_groups=args.use_gloo_process_groups,
+        )
     from relax.utils.training.lora_grad_sync import exclude_replicated_expert_adapter_grads_from_norm
 
     exclude_replicated_expert_adapter_grads_from_norm(optimizer, ep_rank=mpu.get_expert_model_parallel_rank())
@@ -1212,6 +1222,17 @@ def _restore_micro_batch_output_order(values: list, micro_batch_indices: list[li
     return origin_values
 
 
+@contextmanager
+def _schedule_timers(config: Any, timers: Any) -> Iterator[None]:
+    # Bridge serializes the model config during weight sync. Keep live recorders local to the schedule.
+    previous = getattr(config, "timers", None)
+    config.timers = timers
+    try:
+        yield
+    finally:
+        config.timers = previous
+
+
 # Selective recompute decisions are cached when Megatron builds each layer.
 _RECOMPUTE_FLAGS = {
     "checkpoint_core_attention",
@@ -1466,21 +1487,22 @@ def forward_only(
             custom_before_log_prob_hook(args, model, store_prefix)
 
         forward_backward_func = get_forward_backward_func()
-        config.timers = straggler_timers("forward_only", model, num_microbatches)
+        timers = straggler_timers("forward_only", model, num_microbatches)
         forward_data_store = []
         num_steps_per_rollout = len(num_microbatches)
-        for step_id in range(num_steps_per_rollout):
-            forward_data_store += forward_backward_func(
-                forward_step_func=forward_step,
-                data_iterator=data_iterator,
-                model=model,
-                num_microbatches=num_microbatches[step_id],
-                seq_length=args.seq_length,
-                micro_batch_size=args.micro_batch_size,
-                forward_only=True,
-            )
-            if getattr(args, "empty_unused_memory_level", 0) >= 1:
-                device_module.empty_cache()
+        with _schedule_timers(config, timers):
+            for step_id in range(num_steps_per_rollout):
+                forward_data_store += forward_backward_func(
+                    forward_step_func=forward_step,
+                    data_iterator=data_iterator,
+                    model=model,
+                    num_microbatches=num_microbatches[step_id],
+                    seq_length=args.seq_length,
+                    micro_batch_size=args.micro_batch_size,
+                    forward_only=True,
+                )
+                if getattr(args, "empty_unused_memory_level", 0) >= 1:
+                    device_module.empty_cache()
 
     rollout_data = {}
     # Store the results on the last stage
@@ -1644,6 +1666,13 @@ def _prepare_mtp_training_window(
     return [MicroBatchListIterator(microbatches, loss_scale=stream.loss_scale * num_microbatches)], num_microbatches
 
 
+def _loss_sample_count(args: Namespace, step_global_batch_size: int) -> int | None:
+    # Sample-mean RL reserves a zero in the token-count slot.
+    if args.calculate_per_token_loss or getattr(args, "task_type", "causal_lm") == "seq_cls":
+        return None
+    return step_global_batch_size
+
+
 def _maybe_offload_optimizer_state_for_forward(args: Namespace, optimizer: Any) -> None:
     """Offload chunked optimizer state (and FP32 masters when safe) before
     forward."""
@@ -1671,6 +1700,9 @@ def train_one_step(
     opt_param_scheduler: OptimizerParamScheduler,
     num_microbatches: int,
     step_global_batch_size: int,
+    *,
+    observation: "StepObservation | None" = None,
+    input_capture: Callable[[dict, dict], None] | None = None,
 ) -> tuple[dict[str, float], float]:
     """Execute a single pipeline-parallel training step.
 
@@ -1687,6 +1719,8 @@ def train_one_step(
         opt_param_scheduler (OptimizerParamScheduler): LR/WD scheduler.
         num_microbatches (int): Number of microbatches to process.
         step_global_batch_size (int): Number of distinct sample indices in this optimizer step.
+        observation: Optional recorder for optimizer updates during a trial.
+        input_capture: Optional callback receiving the model inputs and batch before forward.
 
     Returns:
         tuple[dict[str, float], float]: Reduced loss dictionary (last stage only)
@@ -1946,6 +1980,8 @@ def train_one_step(
             else:
                 head = nullcontext()
 
+            if input_capture is not None:
+                input_capture(forward_kwargs, batch)
             with head as lm_head_forward, replay_stage():
                 output_tensor = model(**forward_kwargs)
 
@@ -1998,8 +2034,6 @@ def train_one_step(
     else:
         forward_backward_func = get_forward_backward_func()
     timers = straggler_timers("train", model, num_microbatches)
-    if timers is not None:
-        get_model_config(model[0]).timers = timers
     if Envs.ENABLE_ROUTING_REPLAY:
         forward_step = RoutingReplay.forward_stage()(forward_step)
     pipeline_kwargs = {}
@@ -2014,6 +2048,7 @@ def train_one_step(
         pipeline_kwargs = packed_pipeline_kwargs(args, config, data_iterator[0], num_microbatches)
     # Restore the optional ATen settings before optimizer work, including on schedule failure.
     with (
+        _schedule_timers(get_model_config(model[0]), timers) if timers is not None else nullcontext(),
         ExitStack() as hooks,
         packing_metrics.collect_head_rows(),
         microbatch_trace_ranges(args, model, forward_backward_func),
@@ -2070,6 +2105,7 @@ def train_one_step(
     # below needs no separate collective.
     metric_keys: list[str] | None = None
     metric_values: torch.Tensor | None = None
+    observed_values: list[float] | None = None
     global_num_tokens: torch.Tensor | None = None
     if mpu.is_pipeline_last_stage(ignore_virtual=True):
         metric_keys, metric_values, global_num_tokens = _reduce_loss_metrics(losses_reduced, args)
@@ -2124,10 +2160,21 @@ def train_one_step(
         try:
             with span("optimizer", "relax.optimizer.step") as optimizer_span:
                 with train_range(args, "relax/optimizer/step"):
-                    update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+                    if observation is None:
+                        update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+                    else:
+                        observed_values = metric_values.tolist() if metric_values is not None else None
+                        update_successful, grad_norm, num_zeros_in_grad = observation.optimizer_step(
+                            optimizer,
+                            metric_keys,
+                            observed_values,
+                            sample_count=_loss_sample_count(args, step_global_batch_size),
+                        )
                 if optimizer_span is not None:
                     optimizer_span.set_attribute("relax.optimizer.update_successful", bool(update_successful))
         except NonFiniteGradientNormError as exc:
+            if observation is not None and observation.trial is not None:
+                raise TrialRejected(str(exc)) from exc
             # Only the synchronized pre-update norm guard can take this path: it runs before
             # clipping or *any* child optimizer update. Do not swallow unrelated
             # optimizer/CUDA exceptions, which may occur after partial updates.
@@ -2182,6 +2229,9 @@ def train_one_step(
         else:
             grad_norm = float("nan")
 
+    if parallel_trial := getattr(args, "_sft_trial", None):
+        parallel_trial.optimizer_ok &= bool(update_successful)
+
     if critic_value_head_snapshot is not None:
         from relax.backends.megatron.ci_utils import assert_critic_value_head_updated
 
@@ -2210,11 +2260,9 @@ def train_one_step(
         loss_reduced = packing_metrics.reduce(
             mpu.get_data_parallel_group(with_context_parallel=True), metric_values.device
         )
-        values = metric_values.tolist()
-        is_sequence_classification = getattr(args, "task_type", "causal_lm") == "seq_cls"
-        num_samples_or_tokens = (
-            values[0] if args.calculate_per_token_loss or is_sequence_classification else step_global_batch_size
-        )
+        values = observed_values if observed_values is not None else metric_values.tolist()
+        sample_count = _loss_sample_count(args, step_global_batch_size)
+        num_samples_or_tokens = values[0] if sample_count is None else sample_count
         if num_samples_or_tokens == 0:
             logger.warning(
                 "Training step %d has zero effective loss tokens; reporting zero loss metrics for this no-signal step.",
@@ -2259,6 +2307,10 @@ def train(
     data_iterator: Sequence[DataIterator],
     num_microbatches: Sequence[int],
     *,
+    observation: "StepObservation | None" = None,
+    log_rollout_id: int | None = None,
+    input_capture: Callable[[dict, dict], None] | None = None,
+    allocated_peaks: list[int] | None = None,
     consumed_weight_version: str | None = None,
 ) -> None:
     """Run training over a rollout consisting of multiple steps.
@@ -2273,6 +2325,10 @@ def train(
         opt_param_scheduler (OptimizerParamScheduler): LR/WD scheduler.
         data_iterator (Sequence[DataIterator]): Iterable(s) yielding training batches.
         num_microbatches (Sequence[int]): Microbatches per step in the rollout.
+        observation: Optional recorder passed to each optimizer step.
+        log_rollout_id: Rollout identifier for logging replayed steps.
+        input_capture: Optional callback receiving the model inputs and batch before forward.
+        allocated_peaks: Optional list collecting peak allocated bytes for each step.
         consumed_weight_version (str | None): Weight version the actor consumed for this rollout.
     """
     args = get_args()
@@ -2426,6 +2482,11 @@ def train(
     }
     memory_role = getattr(model[0], "role", "actor")
 
+    step_options = {}
+    if input_capture is not None:
+        step_options["input_capture"] = input_capture
+    if observation is not None:
+        step_options["observation"] = observation
     # Run training iterations till done.
     for step_id in range(num_steps_per_rollout):
         step_data_iterator = [data_iterator[step_id]] if use_step_iterators else data_iterator
@@ -2434,7 +2495,13 @@ def train(
         from relax.utils.tracing.train import record_update as record_rl_update
 
         # Cover all micro-batches, the optimizer, and post-step parameter gather.
-        with log_step_peak_memory(rollout_id, rollout_id * num_steps_per_rollout + step_id, memory_ranks, memory_role):
+        with log_step_peak_memory(
+            rollout_id,
+            rollout_id * num_steps_per_rollout + step_id,
+            memory_ranks,
+            memory_role,
+            allocated_peaks=allocated_peaks,
+        ):
             with (
                 train_range(args, "relax/update/rollout={}/step={}", rollout_id, step_id),
                 timer(
@@ -2462,6 +2529,7 @@ def train(
                     opt_param_scheduler,
                     step_num_microbatches,
                     global_batch_sizes[step_id],
+                    **step_options,
                 )
                 # Streaming schedules start with a placeholder count. Use the consumed window for MTP metrics.
                 if (
@@ -2581,7 +2649,8 @@ def train(
             and mpu.get_tensor_model_parallel_rank() == 0
             and mpu.get_pipeline_model_parallel_rank() == mpu.get_pipeline_model_parallel_world_size() - 1
         ):
-            accumulated_step_id = rollout_id * num_steps_per_rollout + step_id
+            log_id = rollout_id if log_rollout_id is None else log_rollout_id
+            accumulated_step_id = log_id * num_steps_per_rollout + step_id
             role = getattr(model[0], "role", "actor")
             role_tag = "" if role == "actor" else f"{role}-"
             log_dict = {
@@ -2612,6 +2681,8 @@ def train(
             if mtp_acceptance is not None:
                 log_dict[f"train/{role_tag}mtp_acceptance"] = mtp_acceptance
             log_dict[f"train/{role_tag}global_batch_size"] = global_batch_sizes[step_id]
+            if getattr(args, "_sft_executor_generation", None) is not None:
+                args._sft_trial.record(log_dict)
 
             for param_group_id, param_group in enumerate(optimizer.param_groups):
                 log_dict[f"train/{role_tag}lr-pg_{param_group_id}"] = opt_param_scheduler.get_lr(param_group)

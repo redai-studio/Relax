@@ -32,7 +32,7 @@ def run_mtp_train(monkeypatch, step, streams, counts, helper, *, enable_mtp=True
     monkeypatch.setattr(model_module, "get_args", lambda: args)
     monkeypatch.setattr(model_module, "train_one_step", step)
     monkeypatch.setattr(model_module, "timer", lambda *a, **kw: nullcontext())
-    monkeypatch.setattr(model_module, "log_step_peak_memory", lambda *a: nullcontext())
+    monkeypatch.setattr(model_module, "log_step_peak_memory", lambda *a, allocated_peaks=None: nullcontext())
     monkeypatch.setattr(model_module, "Timer", SimpleNamespace)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda **kw: 0)
     monkeypatch.setattr(
