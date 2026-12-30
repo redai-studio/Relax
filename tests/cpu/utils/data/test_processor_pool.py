@@ -94,7 +94,7 @@ def test_bundle_pixel_fallback_reuses_decode_and_preserves_input_ids(tmp_path, m
     import hashlib
     from unittest.mock import patch
 
-    from relax.utils.data.image_refs import SFT_BUNDLE_IMAGE_REFS
+    from relax.utils.data.image_refs import SFT_BUNDLE_IMAGE_STRATEGY
     from relax.utils.multimodal import image_utils
     from relax.utils.multimodal.config import MultimodalConfig
 
@@ -123,7 +123,7 @@ def test_bundle_pixel_fallback_reuses_decode_and_preserves_input_ids(tmp_path, m
     monkeypatch.setenv("WDM_MEDIA_BUNDLE_ROOTS", str(tmp_path))
     monkeypatch.setattr(processor_pool, "_worker_processor", PixelProcessor())
     monkeypatch.setattr(processor_pool, "_worker_multimodal_config", MultimodalConfig())
-    kwargs = {"input_ids": [1, 2, 3], SFT_BUNDLE_IMAGE_REFS: ([ref], True)}
+    kwargs = {"input_ids": [1, 2, 3], SFT_BUNDLE_IMAGE_STRATEGY: "skip"}
     with patch.object(image_utils, "load_image", wraps=image_utils.load_image) as load:
         ids, _ = processor_pool.process_sample_from_paths_in_worker("prompt", {"image": [ref]}, kwargs)
     load.assert_called_once_with(ref)

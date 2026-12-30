@@ -32,7 +32,7 @@ from PIL import Image
 
 from relax.utils.data.image_refs import (
     HF_PROCESSOR_IMAGE_DESCRIPTOR_KIND,
-    SFT_BUNDLE_IMAGE_REFS,
+    SFT_BUNDLE_IMAGE_STRATEGY,
     SFT_HF_IMAGE_REBUILD_SUPPORTED,
     SFT_IMAGE_REFS_FIELD,
     build_image_ref_descriptor,
@@ -277,6 +277,8 @@ def process_sample_from_paths_in_worker(
     text: str,
     media_paths: dict[str, list[Any]],
     processor_kwargs: dict[str, Any],
+    *,
+    share_memory: bool = True,
 ) -> tuple[list[int], dict[str, Any] | None]:
     """``process_sample_in_worker`` with the media read inside the worker.
 
@@ -289,15 +291,16 @@ def process_sample_from_paths_in_worker(
             maps this to its invalid-multimodal skip policy).
     """
     media = None
-    if SFT_BUNDLE_IMAGE_REFS in processor_kwargs:
+    if SFT_BUNDLE_IMAGE_STRATEGY in processor_kwargs:
         processor_kwargs = processor_kwargs.copy()
-        refs, validate_images = processor_kwargs.pop(SFT_BUNDLE_IMAGE_REFS)
-        if validate_images:
+        if processor_kwargs.pop(SFT_BUNDLE_IMAGE_STRATEGY) == "skip":
             media = _load_media_for_worker(media_paths)
         # A failed shape-only call does not make the sample invalid. The full
         # processor below remains authoritative for the dataset's error policy.
         try:
-            metadata = _try_bundle_metadata(text, refs, processor_kwargs, media["images"] if media else None)
+            metadata = _try_bundle_metadata(
+                text, media_paths["image"], processor_kwargs, media["images"] if media else None
+            )
         except Exception as exc:
             logger.debug("Retrying with decoded bundle images: %s", type(exc).__name__)
         else:
@@ -329,7 +332,7 @@ def process_sample_from_paths_in_worker(
                 "do_resize": False,
             },
         }
-    prompt_ids, train_inputs = process_sample_in_worker(text, media, processor_kwargs)
+    prompt_ids, train_inputs = process_sample_in_worker(text, media, processor_kwargs, share_memory=share_memory)
     if train_inputs is not None:
         processor = get_worker_processor()
         train_inputs[SFT_HF_IMAGE_REBUILD_SUPPORTED] = callable(
@@ -364,19 +367,22 @@ def process_sample_in_worker(
     text: str,
     multimodal_inputs: dict,
     processor_kwargs: dict[str, Any],
+    *,
+    share_memory: bool = True,
 ) -> tuple[list[int], dict[str, torch.Tensor] | None]:
     """Run the HuggingFace processor in a worker process.
 
-    Restores input types (numpy → PIL for images), runs the processor, then places
-    output tensors in shared memory for zero-copy return to the main process.
+    By default the output is ready for IPC. Whole-row workers first drop
+    rebuildable pixels and let torch share only the tensors they return.
 
     Args:
         text: The prompt text to process.
         multimodal_inputs: Dict prepared by prepare_mm_inputs_for_ipc().
         processor_kwargs: Extra kwargs forwarded to the processor (e.g. use_audio_in_video).
+        share_memory: Prepare outputs for immediate transfer to another process.
 
     Returns:
-        (prompt_ids, mm_train_inputs) where mm_train_inputs tensors are in shared memory.
+        (prompt_ids, mm_train_inputs) with the requested storage policy.
 
     Raises:
         RuntimeError: If processor execution fails, with original error details preserved.
@@ -415,9 +421,8 @@ def process_sample_in_worker(
                     v = image_pixels_for_ipc(_worker_processor, v)
                 elif k in _BF16_DOWNCAST_KEYS and v.dtype == torch.float32:
                     v = v.to(torch.bfloat16)
-                # Place in shared memory for zero-copy return via fd-based IPC.
-                # contiguous() is required: share_memory_() does not support non-contiguous storage.
-                mm_train_inputs[k] = v.contiguous().share_memory_()
+                v = v.contiguous()
+                mm_train_inputs[k] = v.share_memory_() if share_memory else v
 
         train_inputs = remap_mm_train_inputs(_worker_processor, mm_train_inputs or None)
         if kimi_request is None:

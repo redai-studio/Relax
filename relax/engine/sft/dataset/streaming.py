@@ -14,6 +14,7 @@ from functools import cached_property, partial
 from multiprocessing.sharedctypes import RawArray
 from numbers import Integral
 from pathlib import Path
+from types import NotImplementedType
 from typing import Any
 
 import torch
@@ -35,7 +36,7 @@ from relax.engine.sft.dataset.multimodal import (
     has_multimodal_content,
     preprocess_multimodal,
     preprocess_multimodal_async,
-    record_preprocess_stats,
+    run_in_processor_pool,
     take_preprocess_stats,
 )
 from relax.engine.sft.dataset.oversize import keep_within_sequence_limit
@@ -47,7 +48,7 @@ from relax.utils.data.data_utils import (
     count_message_multimodal_items,
     resolve_path_plan,
 )
-from relax.utils.data.image_refs import SFT_BUNDLE_IMAGE_REFS, SFT_IMAGE_REFS_FIELD
+from relax.utils.data.image_refs import SFT_BUNDLE_IMAGE_STRATEGY, SFT_IMAGE_REFS_FIELD
 from relax.utils.data.kimi_k3 import (
     KIMI_K3_SFT_LOSS_MASK,
     KIMI_K3_SFT_REQUEST,
@@ -605,12 +606,12 @@ def _init_prefetch_worker(snapshot: Any) -> None:
         _worker_dataset = None
 
 
-def _prefetch_row(idx: int, path: str, offset: int) -> tuple[ProcessedSample | None, dict[str, float]] | None:
+def _prefetch_row(idx: int, path: str, offset: int) -> ProcessedSample | None | NotImplementedType:
     if _worker_dataset is None:
-        return None  # Initialization failed. A skipped sample returns (None, stats).
+        return NotImplemented  # Retry in the producer. None is reserved for skipped rows.
     row = read_jsonl_at(_worker_dataset, path, offset)
     rendered = _worker_dataset._render_row(idx, row)
-    return _worker_dataset._process_rendered(rendered), take_preprocess_stats()
+    return _worker_dataset._process_rendered(rendered)
 
 
 class SFTStreamingDataset:
@@ -1119,10 +1120,10 @@ class SFTStreamingDataset:
                 f"after {attempts} attempts."
             )
         stats = take_preprocess_stats()
-        if stats["samples"]:
+        if stats["calls"]:
             logger.info(
-                f"SFT batch preprocess: {int(stats['samples'])} samples — pool {stats['pool_s']:.1f}s "
-                f"(worker-side media load + processor, wall for {len(samples)} samples)"
+                f"SFT prefetch: {int(stats['calls'])} pool calls, {stats['pool_s']:.1f}s cumulative "
+                "(including queueing and IPC across concurrent calls since the last report)"
             )
         return samples, crossed_epoch
 
@@ -1186,10 +1187,8 @@ class SFTStreamingDataset:
         """
         try:
             if self._process_prefetch and (location := self.reader.jsonl_location(idx)) is not None:
-                result = self.processor_pool.executor.submit(_prefetch_row, idx, *location).result()
-                if result is not None:
-                    sample, stats = result
-                    record_preprocess_stats(**stats)
+                sample = run_in_processor_pool(self.processor_pool, _prefetch_row, idx, *location)
+                if sample is not NotImplemented:
                     if sample is not None:
                         # Avoid holding two extra shared-memory file descriptors per row until TQ put.
                         sample.tokens = sample.tokens.clone()
@@ -1387,8 +1386,11 @@ class SFTStreamingDataset:
             and all(ref.startswith("wdm-bundle://") for ref in image_refs)
         ):
             # A rank cannot refill a batch. Validate decoding before enqueueing when rows can be skipped.
-            validate_images = self._invalid_multimodal_strategy == "skip"
-            processor_kwargs = {**(processor_kwargs or {}), SFT_BUNDLE_IMAGE_REFS: (image_refs, validate_images)}
+            sample = replace(sample, images=image_refs)
+            processor_kwargs = {
+                **(processor_kwargs or {}),
+                SFT_BUNDLE_IMAGE_STRATEGY: self._invalid_multimodal_strategy,
+            }
         return _RenderedSample(
             idx=idx,
             sample=sample,

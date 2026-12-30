@@ -39,7 +39,7 @@ def test_worker_capability_controls_hf_reference_transport(monkeypatch, processo
     monkeypatch.setattr(
         processor_pool,
         "process_sample_in_worker",
-        lambda *args: ([1], {"pixel_values": pixels, "image_grid_thw": grid}),
+        lambda *args, **kwargs: ([1], {"pixel_values": pixels, "image_grid_thw": grid}),
     )
     _, inputs = processor_pool.process_sample_from_paths_in_worker("prompt", {"image": ["/shared/a.jpg"]}, {})
     assert inputs[SFT_HF_IMAGE_REBUILD_SUPPORTED] is supported

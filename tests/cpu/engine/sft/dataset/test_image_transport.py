@@ -318,7 +318,7 @@ def test_bundle_image_transport_defers_reads_and_preserves_rank_pixels(
                     {"role": "user", "content": "<image><image>Describe."},
                     {"role": "assistant", "content": "A"},
                 ],
-                "images": [image((97, 49), "green"), image((64, 169), "blue")],
+                "images": [{"path": image((97, 49), "green"), "id": 42}, image((64, 169), "blue")],
             }
         ],
     )
@@ -363,7 +363,7 @@ def test_bundle_skip_rejects_readable_images_with_invalid_pixels(tmp_path: Path,
 
     from PIL import Image
 
-    from relax.utils.data.image_refs import SFT_BUNDLE_IMAGE_REFS
+    from relax.utils.data.image_refs import SFT_BUNDLE_IMAGE_STRATEGY
     from relax.utils.data.processor_pool import MediaLoadError, process_sample_from_paths_in_worker
 
     # The header and digest are valid, but an ASCII PPM needs integer pixel values.
@@ -382,5 +382,5 @@ def test_bundle_skip_rejects_readable_images_with_invalid_pixels(tmp_path: Path,
     )
     monkeypatch.setenv("WDM_MEDIA_BUNDLE_ROOTS", str(tmp_path))
     with pytest.raises(MediaLoadError, match="failed to load image") as error:
-        process_sample_from_paths_in_worker("Q", {"image": [ref]}, {SFT_BUNDLE_IMAGE_REFS: ([ref], True)})
+        process_sample_from_paths_in_worker("Q", {"image": [ref]}, {SFT_BUNDLE_IMAGE_STRATEGY: "skip"})
     assert isinstance(error.value.__cause__, ValueError)

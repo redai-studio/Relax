@@ -10,32 +10,34 @@ infrastructure (no duplication).
 import asyncio
 import threading
 import time
-from typing import Any
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 from relax.engine.sft.dataset.sample import CanonicalSample
-from relax.utils.logging_utils import get_logger
 
 
-logger = get_logger(__name__)
+_T = TypeVar("_T")
 
-# Producer-side preprocessing cost (worker-side media load + processor call). The
-# producer's per-step batch is what the training step ends up waiting on, so it
-# has to be visible without a profiler; the dataset drains it per batch.
-_PREPROCESS_STATS = {"samples": 0, "pool_s": 0.0}
+# Measure synchronous pool calls at the producer, including queueing and IPC.
+_PREPROCESS_STATS = {"calls": 0, "pool_s": 0.0}
 _PREPROCESS_STATS_LOCK = threading.Lock()
 
 
-def record_preprocess_stats(samples: int, pool_s: float) -> None:
+def run_in_processor_pool(pool, fn: Callable[..., _T], *args: Any) -> _T:
+    started = time.perf_counter()
+    result = pool.executor.submit(fn, *args).result()
+    elapsed = time.perf_counter() - started
     with _PREPROCESS_STATS_LOCK:
-        _PREPROCESS_STATS["samples"] += samples
-        _PREPROCESS_STATS["pool_s"] += pool_s
+        _PREPROCESS_STATS["calls"] += 1
+        _PREPROCESS_STATS["pool_s"] += elapsed
+    return result
 
 
 def take_preprocess_stats() -> dict[str, float]:
     """Read and reset the accumulated preprocessing split."""
     with _PREPROCESS_STATS_LOCK:
         stats = dict(_PREPROCESS_STATS)
-        _PREPROCESS_STATS.update(samples=0, pool_s=0.0)
+        _PREPROCESS_STATS.update(calls=0, pool_s=0.0)
     return stats
 
 
@@ -105,17 +107,13 @@ def preprocess_multimodal(
         )
     from relax.utils.data.processor_pool import MediaLoadError, process_sample_from_paths_in_worker
 
-    pool_started = time.perf_counter()
     args = (rendered_text, sample_media_paths(sample), processor_kwargs or {})
     try:
         if in_worker:
-            result = process_sample_from_paths_in_worker(*args)
-        else:
-            result = processor_pool.executor.submit(process_sample_from_paths_in_worker, *args).result()
+            return process_sample_from_paths_in_worker(*args, share_memory=False)
+        return run_in_processor_pool(processor_pool, process_sample_from_paths_in_worker, *args)
     except MediaLoadError as exc:
         raise _media_load_failure(sample, exc) from exc
-    record_preprocess_stats(1, time.perf_counter() - pool_started)
-    return result
 
 
 async def preprocess_multimodal_async(

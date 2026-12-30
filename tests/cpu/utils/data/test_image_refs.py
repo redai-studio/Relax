@@ -280,6 +280,8 @@ def test_producer_and_rebuild_preserve_pixel_values(monkeypatch, tmp_path, size,
 
 @pytest.mark.parametrize("keep_fp32", [False, True], ids=["default-bf16", "preserve-fp32"])
 def test_producer_and_rebuild_honor_image_pixel_precision(monkeypatch, tmp_path, keep_fp32):
+    from relax.engine.sft.dataset.multimodal import preprocess_multimodal
+    from relax.engine.sft.dataset.sample import CanonicalSample
     from relax.utils.data import processor_pool
 
     source = torch.tensor([[1.001, -1.001, 3.1415]], dtype=torch.float32)
@@ -311,9 +313,15 @@ def test_producer_and_rebuild_honor_image_pixel_precision(monkeypatch, tmp_path,
     rebuilt, _ = image_rebuild.build_image_features_in_worker(descriptor)
     expected = source if keep_fp32 else torch.tensor([[1.0, -1.0, 3.140625]], dtype=torch.bfloat16)
     assert tokens == [1, 2]
-    for result in (produced, rebuilt):
+    sample = CanonicalSample(messages=[], images=[str(path)], metadata={"source_dataset": "test", "row_index": 0})
+    _, local = preprocess_multimodal(
+        sample, processor_pool=None, in_worker=True, rendered_text="prompt", processor_kwargs={"return_tensors": "pt"}
+    )
+    # Whole-row workers can drop these pixels before returning a reference.
+    assert not local["pixel_values"].is_shared()
+    assert produced["pixel_values"].is_shared() and rebuilt["pixel_values"].is_shared()
+    for result in (produced, rebuilt, local):
         assert result["pixel_values"].dtype == expected.dtype
-        assert result["pixel_values"].is_shared()
         torch.testing.assert_close(result["pixel_values"], expected, rtol=0, atol=0)
         assert result["image_grid_thw"].dtype == torch.int64
 
