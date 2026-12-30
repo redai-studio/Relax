@@ -4,13 +4,14 @@ from argparse import Namespace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model as bridge
 import pytest
 import torch
-
-
-pytest.importorskip("megatron.training.arguments")
+from megatron.core.packed_seq_params import PackedSeqParams
 
 from relax.backends.megatron.arguments import _validate_qwen38_sft_mok_packing
+from relax.backends.megatron.model_provider import _maybe_mark_unsplit_forward
+from relax.utils.arguments import relax_validate_args
 
 
 @pytest.mark.parametrize(
@@ -23,8 +24,6 @@ from relax.backends.megatron.arguments import _validate_qwen38_sft_mok_packing
     ],
 )
 def test_common_validation_rejects_incompatible_packing_providers(backend, mode, custom):
-    from relax.utils.arguments import relax_validate_args
-
     args = Namespace(
         qwen38_sft_mok_packing=True,
         train_backend=backend,
@@ -40,9 +39,6 @@ def test_common_validation_rejects_incompatible_packing_providers(backend, mode,
 
 
 def test_packing_requires_the_bridge_model_to_consume_document_alignment():
-    bridge = pytest.importorskip("megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model")
-    from relax.backends.megatron.model_provider import _maybe_mark_unsplit_forward
-
     args = Namespace(qwen38_sft_mok_packing=True)
     with pytest.raises(ValueError, match="qwen38_sft_document_alignment"):
         _maybe_mark_unsplit_forward(args, torch.nn.Module())
@@ -86,9 +82,6 @@ def test_capacity_covers_the_full_1m_singleton(capacity):
 @pytest.mark.parametrize("pre_process", [True, False])
 @pytest.mark.parametrize("rank", range(4))
 def test_bridge_packs_token_ids_and_padding_mask_on_each_cp_shard(monkeypatch, rank, length, pre_process):
-    bridge = pytest.importorskip("megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model")
-    from megatron.core.packed_seq_params import PackedSeqParams
-
     # Call the real Bridge forward and capture its inputs to the language model.
     monkeypatch.setattr(torch.cuda.nvtx, "range_push", lambda *_: None)
     monkeypatch.setattr(torch.cuda.nvtx, "range_pop", lambda: None)

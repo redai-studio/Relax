@@ -2,21 +2,11 @@
 
 """Tests for scale-out request creation, idempotency, and cancellation."""
 
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
 import pytest
-
-
-try:
-    from relax.distributed.ray.rollout import (
-        ScaleInRequest,
-        ScaleInStatus,
-        ScaleOutRequest,
-        ScaleOutStatus,
-    )
-
-    HAS_DEPS = True
-except ImportError:
-    HAS_DEPS = False
-
 from conftest import (
     create_test_manager,
     make_engine_group,
@@ -24,9 +14,16 @@ from conftest import (
     make_mock_engine,
     make_rollout_server,
 )
+from fastapi import HTTPException
 
-
-pytestmark = pytest.mark.skipif(not HAS_DEPS, reason="Missing ray/sglang dependencies")
+from relax.components.rollout import Rollout, ScaleOutAPIRequest
+from relax.distributed.ray.rollout import (
+    RolloutManager,
+    ScaleInRequest,
+    ScaleInStatus,
+    ScaleOutRequest,
+    ScaleOutStatus,
+)
 
 
 def test_engine_rank_allocator_never_reuses_removed_rank():
@@ -44,8 +41,6 @@ def test_engine_rank_allocator_never_reuses_removed_rank():
 
 
 def test_rollout_judge_rejects_enabled_autoscaler_at_startup(tmp_path):
-    from relax.distributed.ray.rollout import RolloutManager
-
     config = tmp_path / "autoscaler.yaml"
     config.write_text("enabled: true\n")
     args = make_mock_args(_genrm_rollout_state_name="job", autoscaler_config=str(config))
@@ -60,13 +55,6 @@ def test_rollout_judge_rejects_enabled_autoscaler_at_startup(tmp_path):
     "params", [{"num_replicas": 2}, {"engine_urls": ["http://external:8000"]}], ids=["native", "external"]
 )
 async def test_fixed_pool_rejects_scale_out_before_registration(patch_ray_get, settings, params):
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock, Mock
-
-    from fastapi import HTTPException
-
-    from relax.components.rollout import Rollout, ScaleOutAPIRequest
-
     manager = create_test_manager(args=make_mock_args(**settings), servers={"default": make_rollout_server()})
     handle = Mock()
     handle.create_scale_out_request.remote = AsyncMock(side_effect=manager.create_scale_out_request)
@@ -522,7 +510,6 @@ class TestScaleOutStatusQueries:
 
     def test_list_sorted_descending(self):
         manager = create_test_manager()
-        import time
 
         r1 = ScaleOutRequest(request_id="r1", status=ScaleOutStatus.ACTIVE)
         time.sleep(0.01)

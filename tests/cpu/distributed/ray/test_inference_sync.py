@@ -112,6 +112,20 @@ def test_check_services_health_swallows_timeout(monkeypatch):
     assert rollout_only is True
 
 
+def test_hybrid_offload_cannot_skip_publication_on_rollout_timeout(monkeypatch, tmp_path):
+    args = SimpleNamespace(
+        hybrid=True,
+        offload_rollout=True,
+        train_backend="megatron",
+        true_on_policy_mode=False,
+        rollout_http_timeout=1,
+        _hot_tune=SimpleNamespace(rollout=tmp_path),
+    )
+    _patch_health_common(monkeypatch, MagicMock(side_effect=requests.exceptions.Timeout("probe timed out")))
+    with pytest.raises(requests.exceptions.Timeout, match="probe timed out"):
+        inference_sync.check_services_health(args)
+
+
 @pytest.mark.parametrize("component_recovery", [False, True])
 def test_check_services_health_retries_scale_in_fence(monkeypatch, component_recovery):
     from argparse import Namespace

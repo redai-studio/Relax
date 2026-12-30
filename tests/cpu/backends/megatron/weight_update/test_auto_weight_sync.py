@@ -1,17 +1,14 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import json
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
-
-pytest.importorskip("megatron.core", reason="Weight sync tests require Megatron Core", exc_type=ImportError)
-pytest.importorskip("megatron.bridge", reason="Weight sync tests require Megatron Bridge", exc_type=ImportError)
-pytest.importorskip("sglang.srt.utils", reason="Weight sync tests require SGLang serialization", exc_type=ImportError)
-
+from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
 from relax.backends.megatron.weight_update import update_weight_from_tensor as sync
 from relax.backends.megatron.weight_update.expert_layout import DirectExpertLayout
 from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import HfWeightIteratorBridge
@@ -139,8 +136,6 @@ def test_native_routing_negotiates_before_enabling_and_restores_fallback(monkeyp
 
 
 def test_bridge_sync_collective_closure_includes_tp_and_etp(monkeypatch):
-    from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
-
     expected = []
     for dimension in ("pipeline_model", "expert_model", "tensor_model", "expert_tensor"):
         group = object()
@@ -364,8 +359,6 @@ def test_reconnect_creates_groups_once_including_placeholder_ranks(monkeypatch, 
 @pytest.mark.parametrize("slices", [False, True])
 @pytest.mark.parametrize("ep", [8, 16, 32])
 def test_packed_projection_memory_budget_uses_metadata_only(monkeypatch, geometry, slices, ep):
-    from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
-
     e, h, i = geometry
     iterator = HfWeightIteratorBridge.__new__(HfWeightIteratorBridge)
     iterator.args = SimpleNamespace(num_experts=e, update_weight_buffer_size=512 * 1024**2)
@@ -430,8 +423,6 @@ def test_ordinary_wait_drains_all_readers_without_adding_collectives(monkeypatch
 
 @pytest.mark.parametrize("failure", ["conversion", "previous_ack", "dispatch"])
 def test_pipeline_retains_both_chunks_until_submitted_readers_finish(monkeypatch, failure):
-    import weakref
-
     class Storage:
         pass
 
@@ -493,8 +484,6 @@ def test_pipeline_retains_both_chunks_until_submitted_readers_finish(monkeypatch
 
 @pytest.mark.parametrize("kind", ["replicated", "duplicated", "buffer", "sharded"])
 def test_auto_async_plan_reads_gdn_config_only_for_sharded_parameters(monkeypatch, kind):
-    from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
-
     attrs = dict(
         tensor_model_parallel=kind in ("duplicated", "sharded"),
         parallel_mode="duplicated" if kind == "duplicated" else None,
@@ -529,10 +518,8 @@ def test_auto_async_plan_reads_gdn_config_only_for_sharded_parameters(monkeypatc
 
 @pytest.mark.parametrize("size,enabled", [(56 * 1024**2, True), (513 * 1024**2, False)])
 def test_expert_eligibility_uses_full_buffer_instead_of_per_owner_quota(monkeypatch, size, enabled):
-    from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
-
     converter = SimpleNamespace(init_tasks=Mock(), can_convert=Mock())
-    info = SimpleNamespace(name="expert", src_rank=0, size=size, dtype=torch.bfloat16)
+    info = SimpleNamespace(name="expert", src_rank=0, size=size, dtype=torch.bfloat16, attrs={})
     monkeypatch.setattr(bridge, "BridgeConverter", lambda **kwargs: converter)
     monkeypatch.setattr(bridge, "_build_param_info_buckets", lambda *args, **kwargs: ([[info]], [], {}, {}))
     monkeypatch.setattr(bridge.torch.cuda, "is_available", lambda: True)
@@ -551,3 +538,33 @@ def test_expert_eligibility_uses_full_buffer_instead_of_per_owner_quota(monkeypa
         None,
     )
     assert (iterator._bf16_expert_buckets is not None) is enabled
+
+
+def test_pool_reconnect_remaps_transferred_node_without_recreating_groups(monkeypatch, tmp_path):
+    from relax.hot_tune.mode import configure_hot_tune
+
+    updater, create = _same_node_updater(monkeypatch, rank=16, world_size=64, engine_gpus=8, colocate=True)
+    updater.args._genrm_instances_resolved = {"judge": {"num_gpus": 48}}
+    updater.args.hot_tune = {"mode": "benchmark", "directory": str(tmp_path), "rollout": {}}
+    configure_hot_tune(updater.args)
+    engines = [Mock() for _ in range(3)]
+    monkeypatch.setattr(sync.ray, "get", lambda refs: [{"node_id": str(i)} for i in range(len(refs))])
+    monkeypatch.setattr(sync.ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "2"))
+
+    def gather(out, local, **kwargs):
+        if isinstance(local, bool):
+            # All ranks use the same Shard P2P setting before exchanging placement.
+            out[:] = [local] * len(out)
+            return
+        out[:] = [(str(i // 8), *local[1:]) for i in range(64)]
+
+    monkeypatch.setattr(sync.dist, "all_gather_object", gather)
+    create.side_effect = lambda ranks, backend: tuple(ranks)
+    for count in (2, 3, 2, 3):
+        updater.connect_rollout_engines(engines[:count], None, [8] * count, list(range(0, count * 8, 8)))
+        assert updater._ipc_engine is (engines[2] if count == 3 else None)
+        assert updater._ipc_gather_group == tuple(range(16, 24))
+        assert updater._ipc_gather_src == 16
+    assert create.call_count == 8
+    with pytest.raises(ValueError, match="dense prefix"):
+        updater.connect_rollout_engines(engines, None, [8] * 3, [0, 8, 24])

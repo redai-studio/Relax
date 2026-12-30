@@ -101,7 +101,7 @@ def test_resident_sft_preserves_hooks_across_single_step_calls(monkeypatch, enab
         DataIterator=Iterator,
         timer=lambda *_args, **_kwargs: nullcontext(),
         train_one_step=train_step,
-        log_step_peak_memory=lambda *_args: nullcontext(),
+        log_step_peak_memory=lambda *_args, allocated_peaks: nullcontext(),
         torch=SimpleNamespace(
             distributed=SimpleNamespace(get_rank=lambda **_: 0, group=SimpleNamespace(WORLD=object()))
         ),
@@ -257,6 +257,8 @@ def test_resident_sft_live_initialization_reaches_train_without_snapshots(monkey
         monkeypatch.setattr(actor_module, name, namespace[name])
     actor._resident_sft_overlap_enabled = MethodType(MegatronTrainRayActor._resident_sft_overlap_enabled, actor)
     actor._is_standard_dpo = MethodType(MegatronTrainRayActor._is_standard_dpo, actor)
+    actor._train_actor_step = MethodType(MegatronTrainRayActor._train_actor_step, actor)
+    actor._train_policy_batch = MethodType(MegatronTrainRayActor._train_policy_batch, actor)
     rollout_id = args.num_rollout - 1 if final_rollout else 0
     rollout_data = {}
     kwargs = (

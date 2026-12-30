@@ -7,11 +7,13 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/models/kimi-k3/tools"))
 import convert_kimi_k3_torch_dist_to_hf as baseline
 import convert_kimi_k3_torch_dist_to_hf_parallel as parallel
+from compare_kimi_k3_hf_exports import compare_shard
 
 
 class ExpertLayout:
@@ -43,7 +45,6 @@ def _weight(rank: int, fc: int) -> torch.Tensor:
 
 
 def _distributed_worker(rank: int, init_file: str) -> None:
-    import torch.distributed as dist
     from megatron.bridge.models.conversion.param_mapping import GatedMLPMapping, RowParallelMapping
     from megatron.bridge.models.conversion.quantization_utils import quantize_mxfp4_e2m1_like_scale
 
@@ -89,8 +90,6 @@ def _distributed_worker(rank: int, init_file: str) -> None:
 
 
 def test_two_rank_ep_quantization_matches_gather_then_quantize(tmp_path: Path) -> None:
-    pytest.importorskip("megatron.bridge.models.conversion.param_mapping")
-    pytest.importorskip("megatron.bridge.models.conversion.quantization_utils")
     torch.multiprocessing.spawn(_distributed_worker, args=(str(tmp_path / "gloo"),), nprocs=2, join=True)
 
 
@@ -158,7 +157,6 @@ def test_expert_tp_is_guarded() -> None:
 
 
 def test_full_shard_comparison_ignores_header_metadata_but_detects_weight_changes(tmp_path: Path) -> None:
-    from compare_kimi_k3_hf_exports import compare_shard
     from safetensors.torch import save_file
 
     left, right = tmp_path / "left", tmp_path / "right"
@@ -177,7 +175,6 @@ def test_full_shard_comparison_ignores_header_metadata_but_detects_weight_change
 
 @pytest.mark.parametrize("merge_lora", [False, True])
 def test_worker_disables_early_quantization_before_lora_merge(tmp_path: Path, monkeypatch, merge_lora: bool) -> None:
-    pytest.importorskip("megatron.bridge.models.conversion.quantization_utils")
     installed = []
     transform = SimpleNamespace(layout=object())
     monkeypatch.setattr(baseline, "_install_export_hooks", lambda *args: None)

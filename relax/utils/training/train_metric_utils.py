@@ -147,6 +147,11 @@ def log_perf_data_raw(
         total_time = log_dict["perf/train_wait_time"] + log_dict["perf/train_time"]
         if total_time > 0:
             log_dict["perf/step_time"] = total_time
+            if "perf/mfu/actor_train" in log_dict:
+                # Same useful training work, amortized over the entire step including data waits.
+                log_dict["perf/mfu/step"] = (
+                    log_dict["perf/mfu/actor_train"] * log_dict["perf/actor_train_time"] / total_time
+                )
             log_dict["perf/wait_time_ratio"] = log_dict["perf/train_wait_time"] / total_time
             if timer_instance.seq_lens:
                 log_dict["perf/step_token_per_s"] = sum(timer_instance.seq_lens) / total_time
@@ -163,6 +168,10 @@ def log_perf_data_raw(
         # HTTP request on the training thread, so extra scalars must not add a request of their own.
         log_dict.update(extra_metrics)
 
+    if (topology := getattr(getattr(args, "_sft_trial", None), "metrics", None)) is not None:
+        topology.update(
+            {key: value for key, value in log_dict.items() if isinstance(value, (float, int)) and math.isfinite(value)}
+        )
     logger.info(f"perf {rollout_id}: {log_dict}")
 
     step = compute_rollout_step(args, rollout_id)

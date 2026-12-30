@@ -553,17 +553,34 @@ def _configure_bridge_model(
     args: argparse.Namespace,
     role: str,
     post_process: bool,
+    projection_chunks: list | None = None,
 ) -> None:
     """Set detach paths and task heads before PEFT, freezing or distributed
     wrapping."""
-    if _is_qwen38_provider(provider):
+    qwen38 = _is_qwen38_provider(provider)
+    targets = getattr(args, "fp8_target_modules", None)
+    if "attention" in (targets or ()):
+        from relax.backends.megatron.fp8.precision import configure_projections
+
+        install_packing = None
+        if qwen38:
+            from relax.models.qwen3_8.precision import install_fp8_packing as install_packing
+
+        configure_projections(
+            model,
+            args,
+            install_packing=install_packing,
+            post_process=post_process,
+            projection_chunks=projection_chunks,
+        )
+    elif qwen38:
         from relax.models.qwen3_8.precision import configure_fp8
 
         configure_fp8(model, args)
-        if Envs.RELAX_QWEN38_PLE_COMPACT_GRAD and provider.ple_layer_ids:
-            from relax.models.qwen3_8.ops.ple_row_grad import configure as configure_ple_row_grad
+    if qwen38 and Envs.RELAX_QWEN38_PLE_COMPACT_GRAD and provider.ple_layer_ids:
+        from relax.models.qwen3_8.ops.ple_row_grad import configure as configure_ple_row_grad
 
-            configure_ple_row_grad(model, args)
+        configure_ple_row_grad(model, args)
     configure_model_fp32(model)
     configure_gdn_a_log_fp32(model)
     configure_mtp_detach_paths(args, model)
@@ -695,19 +712,22 @@ def _maybe_mark_unsplit_forward(args: argparse.Namespace, model: torch.nn.Module
         args.uses_unsplit_forward = True
 
 
-def synchronize_unsplit_forward(args: argparse.Namespace) -> None:
-    """Agree on the packing contract after all local model chunks are built."""
-    if not dist.is_initialized() or dist.get_world_size() == 1:
-        return
-    from relax.utils.distributed_utils import get_gloo_group
+def synchronize_model_setup(args: argparse.Namespace, local_error: str | None = None) -> None:
+    """Share stage-local setup errors and packing requirements before pipeline execution."""
+    local = (local_error, getattr(args, "uses_unsplit_forward", False), getattr(args, "unsplit_token_alignment", 1))
+    contracts = [local]
+    if dist.is_initialized() and dist.get_world_size() > 1:
+        from relax.utils.distributed_utils import get_gloo_group
 
-    group = get_gloo_group()
-    local = (getattr(args, "uses_unsplit_forward", False), getattr(args, "unsplit_token_alignment", 1))
-    contracts = [None] * dist.get_world_size(group)
-    dist.all_gather_object(contracts, local, group=group)
-    if any(uses_unsplit for uses_unsplit, _ in contracts):
+        group = get_gloo_group()
+        contracts = [None] * dist.get_world_size(group)
+        dist.all_gather_object(contracts, local, group=group)
+    for error, _, _ in contracts:
+        if error:
+            raise ValueError(error)
+    if any(uses_unsplit for _, uses_unsplit, _ in contracts):
         args.uses_unsplit_forward = True
-        args.unsplit_token_alignment = lcm(*(alignment for _, alignment in contracts))
+        args.unsplit_token_alignment = lcm(*(alignment for _, _, alignment in contracts))
 
 
 def _install_cp_probe(model: torch.nn.Module) -> None:
@@ -758,7 +778,7 @@ def _install_cp_probe(model: torch.nn.Module) -> None:
         logger.debug(f"[CP-PROBE] cp_rank={cp_rank}/{cp_size} module={type(module).__name__} shapes={shapes}")
         state["n"] += 1
 
-    skip_prefixes = ("vision_model", "visual", "vit", "image_encoder", "projector", "audio")
+    skip_prefixes = ("vision_model", "vision_tower", "visual", "vit", "image_encoder", "projector", "audio")
 
     def is_llm_backbone(n: str) -> bool:
         return not any(p in n for p in skip_prefixes)
@@ -847,6 +867,7 @@ def get_model_provider_func(
         provider = _configure_bridge_provider(args, provider)
         is_glm53_flash = type(provider).__name__ == "GLM53FlashModelProvider"
         original_provide = provider.provide
+        projection_chunks = []
 
         def provide_with_cp_probe(*p_args, **p_kwargs):
             # Bridge providers are their own TransformerConfig. MCore's config
@@ -858,7 +879,7 @@ def get_model_provider_func(
                 provider._pg_collection = pg_collection
             model = _call_model_provider(original_provide, *p_args, **p_kwargs)
             post_process = p_kwargs.get("post_process", p_args[1] if len(p_args) > 1 else True)
-            _configure_bridge_model(provider, model, args, role, post_process)
+            _configure_bridge_model(provider, model, args, role, post_process, projection_chunks)
             _maybe_mark_unsplit_forward(args, model)
             install_conditional_branch_sync(args, model)
             _install_cp_probe(model)
@@ -1159,15 +1180,23 @@ def get_bridge_distributed_model(
         )
 
     sends_pipeline_output = []
+    projection_chunks = []
 
     def relax_pre_wrap_hook(model_chunks: list[torch.nn.Module]) -> list[torch.nn.Module]:
         for model_chunk in model_chunks:
             post_process = bool(getattr(model_chunk, "post_process", False))
             sends_pipeline_output.append(not post_process)
-            _configure_bridge_model(provider, model_chunk, args, role, post_process)
+            _configure_bridge_model(provider, model_chunk, args, role, post_process, projection_chunks)
             freeze_model_params(model_chunk, args)
+            # Bind after freezing so MoK can check the actual routed weights before MFSDP wrapping.
+            if "routed-experts" in (getattr(args, "fp8_target_modules", None) or ()):
+                from relax.backends.megatron.fp8.mok_binding import configure_mok
+
+                configure_mok(model_chunk, args, post_process=post_process)
             ensure_sequence_classification_head_trainable(model_chunk, args, role, post_process)
             install_conditional_branch_sync(args, model_chunk)
+        if projection_chunks:
+            raise ValueError("Incomplete set of FP8 virtual pipeline chunks before FSDP wrapping")
         _maybe_mark_unsplit_forward(args, model_chunks)
         _install_cp_probe(model_chunks)
         return model_chunks

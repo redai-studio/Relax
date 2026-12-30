@@ -91,22 +91,34 @@ def test_vl_packing_matches_independent_samples_logits_and_gradients(monkeypatch
 
 
 @pytest.mark.parametrize(
-    "expected_rows",
+    "expected_rows, expected_predictors",
     [
-        ([0, 5, 6, 7], [1, 2, 3, 4, 8]),
-        ([6], [0, 5, 7], [1, 4, 8], [2, 3]),
+        # Document rows 6 and 2 predict the first text tokens after the images.
+        # Each predictor is (CP rank, local row) in document order.
+        (([0, 5, 6, 7], [1, 2, 3, 4, 8]), ((0, 2), (1, 0))),
+        (([6], [0, 5, 7], [1, 4, 8], [2, 3]), ((1, 1), (2, 0))),
         # At CP8 the last rank sees only text and padding across both documents.
-        ([6], [0, 7], [1, 8], [2], [3], [4], [5], []),
+        (([6], [0, 7], [1, 8], [2], [3], [4], [5], []), ((6, 0), (2, 0))),
     ],
+    ids=["cp2", "cp4", "cp8"],
 )
-def test_cp_image_rows_match_each_packed_document(monkeypatch, expected_rows):
+def test_cp_image_rows_match_each_packed_document(monkeypatch, expected_rows, expected_predictors):
     data = _load_data_module(monkeypatch)
     cp_size = len(expected_rows)
     # The first image crosses ranks; the second document needs padding.
     tokens = [torch.tensor([1, 7, 7, 7, 7, 7, 7, 2]), torch.tensor([7, 7, 7, 2, 2])]
-    monkeypatch.setattr(
-        data, "get_args", lambda: Namespace(is_vl_model=True, mimo_local_image_cp=True, mimo_image_token_id=7)
+    args = Namespace(
+        is_vl_model=True,
+        mimo_local_image_cp=True,
+        mimo_image_token_id=7,
+        loss_type="sft",
+        sft_chunked_logits=True,
+        enable_mtp_training=False,
     )
+    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "1")
+    monkeypatch.setenv("RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS", "1")
+    monkeypatch.setattr(data, "get_args", lambda: args)
+    monkeypatch.setattr(data.mpu, "is_pipeline_last_stage", lambda: False, raising=False)
     monkeypatch.setattr(data, "PackedSeqParams", SimpleNamespace)
     monkeypatch.setattr(data.mpu, "get_context_parallel_world_size", lambda: cp_size, raising=False)
     monkeypatch.setattr(data.mpu, "get_tensor_model_parallel_world_size", lambda: 2, raising=False)
@@ -116,7 +128,7 @@ def test_cp_image_rows_match_each_packed_document(monkeypatch, expected_rows):
             tokens=tokens,
             total_lengths=[8, 5],
             response_lengths=[8, 5],
-            loss_masks=[torch.ones_like(t) for t in tokens],
+            loss_masks=[torch.tensor([0, 0, 0, 0, 0, 0, 0, 1]), torch.tensor([0, 0, 0, 1, 0])],
             multimodal_train_inputs=[{"pixel_values": torch.ones(6, 2)}, {"pixel_values": torch.ones(3, 2)}],
             mimo_cp_image_rows=[data.mimo_cp_image_rows(t, 7, cp_size, rank) for t in tokens],
         )
@@ -127,3 +139,5 @@ def test_cp_image_rows_match_each_packed_document(monkeypatch, expected_rows):
         mm = batch["multimodal_train_inputs"]
         assert mm["image_feature_indices"].tolist() == expected
         assert mm["image_slot_count"] == 9
+        selected = [rows.tolist() for _, rows in batch["selective_logit_rows"]]
+        assert selected == [[row] if rank == owner else [] for owner, row in expected_predictors]

@@ -5,7 +5,9 @@
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, TypeAlias
+from typing import Any, Protocol, TypeAlias
+
+from torch import Tensor
 
 from relax.engine.sft.dataset.sample import CanonicalSample
 
@@ -24,6 +26,17 @@ def HAS_GENERATION_MARKER(template_str: str | None) -> bool:
     return bool(_GENERATION_MARKER_RE.search(template_str))
 
 
+class TemplatePostprocessor(Protocol):
+    """Finalize temporary template tokens after multimodal expansion."""
+
+    @property
+    def removed_tokens(self) -> int: ...
+
+    def finalize(
+        self, tokens: Tensor, loss_mask: Tensor, mm_inputs: dict | None, tokenizer: Any
+    ) -> tuple[Tensor, Tensor, dict | None]: ...
+
+
 @dataclass(frozen=True)
 class TemplatePatchResult:
     """A patched template and kwargs without mutating tokenizer state."""
@@ -32,6 +45,7 @@ class TemplatePatchResult:
     kwargs: dict[str, Any]
     patch_name: str | None = None
     changed: bool = False
+    postprocessor: TemplatePostprocessor | None = None
 
 
 TemplatePatcher: TypeAlias = Callable[
