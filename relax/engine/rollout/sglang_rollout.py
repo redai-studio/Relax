@@ -79,6 +79,7 @@ from relax.utils.http_utils import (
 )
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import SingletonMeta, load_function
+from relax.utils.multimodal.config import MultimodalConfig
 from relax.utils.profile_utils import (
     dump_sglang_memory_snapshots,
     start_sglang_profile,
@@ -1997,6 +1998,7 @@ async def eval_rollout_single_dataset(
             apply_chat_template_kwargs=args.apply_chat_template_kwargs,
             use_audio_in_video=args.use_audio_in_video,
             system_prompt=args.system_prompt,
+            multimodal_config=MultimodalConfig.from_args(args),
         )
     dataset = EVAL_PROMPT_DATASET[cache_key]
     admission = eval_progress.get()

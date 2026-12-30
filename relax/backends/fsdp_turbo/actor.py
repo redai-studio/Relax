@@ -42,6 +42,7 @@ from relax.backends.fsdp_turbo.sft_options import get_sft_model_options
 from relax.backends.fsdp_turbo.train_offload import HostBackups, model_storages, optimizer_storages
 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size, load_turbo_config, validate_turbo_config
 from relax.backends.fsdp_turbo.weight_update import FSDPTurboUpdateWeight
+from relax.backends.megatron.weight_update.utils import run_with_distributed_error_check
 from relax.distributed.ray.train_actor import TrainRayActor
 from relax.engine.sft.runtime import (
     evaluation_step_for_rollout,
@@ -645,7 +646,11 @@ class FSDPTurboTrainRayActor(TrainRayActor):
     ) -> list[list[int]]:
         from .data_parallel import align_microbatches
 
-        micro_batch_size = self.args.micro_batch_size if is_sft_mode(self.args) or not max_tokens else None
+        micro_batch_size = (
+            self.args.micro_batch_size
+            if is_sft_mode(self.args) or self._sft_options.force_micro_batch_size_in_rl or not max_tokens
+            else None
+        )
         use_packing = self.turbo.config.relax_performance.use_packing
         packing_error = None
         if self._rl_train_packing is not None:
@@ -1024,10 +1029,15 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         from relax.algorithms import get_algorithm
 
         token_global = get_algorithm(self.args.advantage_estimator).advantage_normalization == "token_global"
-        # Recompute old-policy log-probs unless rollout log-probs are trusted.
-        # Mismatch metrics need both sides on hand before the microbatch loop to
-        # center the Pearson accumulators on the data-group means.
-        if not self.args.use_rollout_logprobs or self.args.get_mismatch_metrics:
+        # Recompute old-policy log-probs unless rollout log-probs are trusted or
+        # --true-on-policy-mode reuses the training forward inline (ratio == 1).
+        true_on_policy = bool(getattr(self.args, "true_on_policy_mode", False))
+        if true_on_policy:
+            logger.info(
+                f"[fsdp_turbo] rollout={rollout_id}: true_on_policy_mode enabled; "
+                f"reusing training forward log-probs inline ({len(microbatches)} microbatches)"
+            )
+        elif not self.args.use_rollout_logprobs or self.args.get_mismatch_metrics:
             logger.info(
                 f"[fsdp_turbo] rollout={rollout_id}: recomputing old log-probs ({len(microbatches)} microbatches)"
             )
@@ -1040,6 +1050,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 routing_replay=self._routing_replay,
                 rollout_id=rollout_id,
             )
+            self._set_train_mode()
             logger.info(f"[fsdp_turbo] rollout={rollout_id}: old log-probs done")
 
         consistency_shifts = None
@@ -1542,12 +1553,19 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             self._offload_optimizer()
             dist.barrier(group=get_gloo_group())
         if self.args.offload_rollout:
-            # Colocate: return idle training segments to the device before the
-            # engine onloads rollout weights. The caching allocator otherwise
-            # keeps the training peak (~20 GiB reserved vs ~3 GiB allocated)
-            # cached through the sync window, and the engine's expert NZ
-            # format cast during weight load can run out of device memory.
-            get_torch_device_module().empty_cache()
+            # Colocate: drain in-flight training kernels and return idle
+            # training segments to the device on EVERY rank before rank 0
+            # triggers rollout weight onload. Using run_with_distributed_error_check
+            # provides the full-group synchronization barrier while propagating
+            # any single-rank device error to all peers instead of hanging.
+            def _drain_local_cache() -> None:
+                dev_mod = get_torch_device_module()
+                sync_fn = getattr(dev_mod, "synchronize", None)
+                if callable(sync_fn):
+                    sync_fn()
+                dev_mod.empty_cache()
+
+            run_with_distributed_error_check(_drain_local_cache, get_gloo_group())
         if self.args.offload_rollout or self.args.use_fault_tolerance:
             recovery_error = [None]
             if dist.get_rank() == 0:

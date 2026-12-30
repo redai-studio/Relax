@@ -420,6 +420,38 @@ def _forward_token_log_probs(
     )
 
 
+def _resolve_eos_token_id(model: torch.nn.Module) -> int | None:
+    for candidate in (model, getattr(model, "model", None)):  # unwrap FSDPTurbo
+        config = getattr(candidate, "config", None)
+        for token_config in (getattr(config, "text_config", None), config):
+            eos_token_id = getattr(token_config, "eos_token_id", None)
+            if isinstance(eos_token_id, (list, tuple)):
+                eos_token_id = eos_token_id[0] if eos_token_id else None
+            if eos_token_id is not None:
+                return int(eos_token_id)
+    return None
+
+
+def _rl_response_targets(
+    input_ids: torch.Tensor,
+    rollout_data: Mapping[str, Any],
+    microbatch: Sequence[int],
+) -> torch.Tensor:
+    """Build shifted next-token targets populated only on response tokens."""
+    targets = torch.full_like(input_ids[:, 1:], -100)
+    total_lengths = rollout_data["total_lengths"]
+    response_lengths = rollout_data["response_lengths"]
+    for row, sample_index in enumerate(microbatch):
+        total_length = int(total_lengths[sample_index])
+        response_length = int(response_lengths[sample_index])
+        if response_length <= 0 or total_length <= 1:
+            continue
+        start = max(total_length - response_length - 1, 0)
+        end = total_length - 1
+        targets[row, start:end] = input_ids[row, start + 1 : end + 1]
+    return targets
+
+
 def _ensure_mm_token_type_ids(model: torch.nn.Module, input_ids: torch.Tensor, mm_kwargs: dict) -> None:
     """Rebuild Qwen3.5 M-RoPE modality ids when processors omit them.
 
@@ -507,6 +539,11 @@ def compute_rollout_log_probs(
     rollout_id: int | None = None,
 ) -> list[torch.Tensor]:
     """Recompute response log-probs when rollout log-probs are not reused."""
+    inner = getattr(model, "model", model)
+    visual = getattr(getattr(inner, "model", None), "visual", None)
+    visual_was_training = visual.training if visual is not None else None
+    use_supervised_projection = get_sft_model_options(model).use_supervised_projection
+    eos_token_id = _resolve_eos_token_id(model) if use_supervised_projection else None
     model.eval()
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
@@ -537,7 +574,7 @@ def compute_rollout_log_probs(
                 for sample_index, sample_log_probs in zip(microbatch, packed):
                     log_probs[sample_index] = sample_log_probs.clone()
                 continue
-            input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
+            input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device, pad_id_token=eos_token_id)
             # Multimodal batches forward per-sample vision inputs alongside the
             # token ids (SFT parity): without them the visual tower would see
             # bare image placeholder tokens and train on wrong log-probs.
@@ -545,7 +582,7 @@ def compute_rollout_log_probs(
                 mm_inputs,
                 microbatch,
                 device,
-                preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
+                preserve_vision_metadata=getattr(inner, "_relax_vision_metadata", False),
             )
             if routing_replay is not None:
                 routing_replay.begin_padded(
@@ -557,9 +594,21 @@ def compute_rollout_log_probs(
                     cp_size=ulysses_size,
                 )
             try:
-                token_log_probs = _forward_token_log_probs(
-                    model, input_ids, attention_mask, temperature=temperature, **mm_kwargs
-                )
+                if use_supervised_projection:
+                    targets = _rl_response_targets(input_ids, rollout_data, microbatch)
+                    token_log_probs = -glm5_next_token_nll(
+                        model,
+                        input_ids,
+                        attention_mask,
+                        targets,
+                        mm_kwargs,
+                        device,
+                        temperature=temperature,
+                    )
+                else:
+                    token_log_probs = _forward_token_log_probs(
+                        model, input_ids, attention_mask, temperature=temperature, **mm_kwargs
+                    )
             finally:
                 if routing_replay is not None:
                     routing_replay.clear()
@@ -571,6 +620,8 @@ def compute_rollout_log_probs(
                     int(response_lengths[sample_index]),
                 ).clone()
     model.train()
+    if visual is not None and visual_was_training is False:
+        visual.eval()
     return [lp for lp in log_probs if lp is not None]
 
 
@@ -653,6 +704,11 @@ def consistency_reference_stats(
     """
     train = rollout_data.get("log_probs")
     rollout = rollout_data.get("rollout_log_probs")
+    if train is None and rollout is not None:
+        # In true_on_policy_mode, precomputed log_probs are omitted; any common
+        # global constant shift preserves exact Pearson variance/covariance in FP32,
+        # so reuse rollout_log_probs means to center both sides near zero.
+        train = rollout
     masks = rollout_data.get("loss_masks") or []
     sums = torch.zeros(5, dtype=torch.float32, device=device)
     if train is not None and rollout is not None:
@@ -915,7 +971,10 @@ def grpo_microbatch_loss(
     response_lengths = rollout_data["response_lengths"]
     loss_masks = rollout_data["loss_masks"]
     advantages = rollout_data["advantages"]
-    old_log_probs = rollout_data["rollout_log_probs" if args.use_rollout_logprobs else "log_probs"]
+    true_on_policy = bool(getattr(args, "true_on_policy_mode", False))
+    old_log_probs = (
+        None if true_on_policy else rollout_data["rollout_log_probs" if args.use_rollout_logprobs else "log_probs"]
+    )
 
     if routing_replay is not None:
         # Drop any payload left by a previous microbatch; the forward below
@@ -939,7 +998,9 @@ def grpo_microbatch_loss(
             rollout_id=rollout_id,
         )
     else:
-        input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
+        use_supervised_projection = get_sft_model_options(model).use_supervised_projection
+        eos_token_id = _resolve_eos_token_id(model) if use_supervised_projection else None
+        input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device, pad_id_token=eos_token_id)
         # Multimodal batches forward per-sample vision inputs alongside the
         # token ids (SFT parity); text-only rollouts produce no multimodal_train_inputs.
         mm_kwargs = _collate_multimodal_inputs(
@@ -959,14 +1020,27 @@ def grpo_microbatch_loss(
                 cp_size=ulysses_size,
             )
         entropy_stash = {} if getattr(args, "use_rollout_entropy", False) else None
-        token_log_probs = _forward_token_log_probs(
-            model,
-            input_ids,
-            attention_mask,
-            temperature=float(args.rollout_temperature),
-            entropy_stash=entropy_stash,
-            **mm_kwargs,
-        )
+        if use_supervised_projection:
+            targets = _rl_response_targets(input_ids, rollout_data, microbatch)
+            token_log_probs = -glm5_next_token_nll(
+                model,
+                input_ids,
+                attention_mask,
+                targets,
+                mm_kwargs,
+                device,
+                temperature=float(args.rollout_temperature),
+                entropy_stash=entropy_stash,
+            )
+        else:
+            token_log_probs = _forward_token_log_probs(
+                model,
+                input_ids,
+                attention_mask,
+                temperature=float(args.rollout_temperature),
+                entropy_stash=entropy_stash,
+                **mm_kwargs,
+            )
         position_entropy = None
         if entropy_stash is not None:
             position_entropy = entropy_stash.get("entropy")
@@ -1001,7 +1075,11 @@ def grpo_microbatch_loss(
             if packed_log_probs is not None
             else _slice_response_log_probs(token_log_probs, row, total_length, response_length)
         )
-        old_logp = old_log_probs[sample_index].to(device=new_logp.device, dtype=new_logp.dtype)
+        old_logp = (
+            new_logp.detach()
+            if true_on_policy
+            else old_log_probs[sample_index].to(device=new_logp.device, dtype=new_logp.dtype)
+        )
         adv = advantages[sample_index].to(device=new_logp.device, dtype=torch.float32)
         mask = loss_masks[sample_index].to(device=new_logp.device, dtype=torch.float32)
 

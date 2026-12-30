@@ -315,3 +315,156 @@ def test_packed_replay_layout_geometry_mismatch_is_rejected() -> None:
             cp_size=2,
             layout=layout,
         )
+
+
+class Glm5NextTextTopkRouter(torch.nn.Module):
+    """Minimal stand-in matching FSDPTurbo's Glm5NextTextTopkRouter signature."""
+
+    def __init__(self, *, hidden_dim: int = 4, num_experts: int = 6, top_k: int = 2) -> None:
+        super().__init__()
+        self.hidden_dim, self.num_experts, self.top_k = hidden_dim, num_experts, top_k
+        self.norm_topk_prob, self.routed_scaling_factor, self.orig_calls = True, 2.5, 0
+        w = torch.arange(num_experts * hidden_dim, dtype=torch.float32).reshape(num_experts, hidden_dim) * 0.1 - 0.8
+        self.weight = torch.nn.Parameter(w.to(torch.bfloat16))
+
+    def forward(self, hidden_states: torch.Tensor):
+        self.orig_calls += 1
+        logits = torch.nn.functional.linear(hidden_states.view(-1, self.hidden_dim).float(), self.weight.float())
+        vals, idx = torch.topk(logits.sigmoid(), k=self.top_k, dim=-1)
+        return logits, (vals / (vals.sum(dim=-1, keepdim=True) + 1e-20)) * self.routed_scaling_factor, idx
+
+
+def test_glm5_next_router_replay_install_grad_and_fallback() -> None:
+    from relax.backends.fsdp_turbo.routing_replay import install_router_replay
+
+    model = torch.nn.Module()
+    model.language_model = torch.nn.Module()
+    layers = torch.nn.ModuleList([torch.nn.Identity() for _ in range(3)])
+    for _ in range(2):
+        layer, mlp = torch.nn.Module(), torch.nn.Module()
+        mlp.gate = Glm5NextTextTopkRouter()
+        layer.mlp = mlp
+        layers.append(layer)
+    model.language_model.layers = layers
+
+    args = SimpleNamespace(
+        routing_replay_allow_mismatch=False,
+        routing_replay_log_steps=1,
+        routing_replay_dump_dir=None,
+        sglang_enable_eplb=False,
+    )
+    controller = install_router_replay(model, args)
+    assert sorted(controller.routers) == [3, 4]
+
+    recorded = np.zeros((3, 5, 2), dtype=np.int32)
+    recorded[:, 3, :] = [[0, 1], [1, 2], [2, 0]]
+    recorded[:, 4, :] = [[3, 0], [0, 2], [1, 3]]
+    assert controller.begin_padded(
+        {"rollout_routed_experts": [recorded], "total_lengths": [4]}, [0], max_len=4, device=torch.device("cpu")
+    )
+
+    fixed_hidden = torch.tensor(
+        [
+            [
+                [0.5, -1.25, 0.75, 0.25],
+                [-0.5, 0.875, -0.375, 1.5],
+                [1.125, 0.25, -1.0, -0.625],
+                [0.25, 0.5, 0.75, -0.25],
+            ]
+        ],
+        dtype=torch.bfloat16,
+    )
+    hidden = fixed_hidden.clone().requires_grad_(True)
+    gate3 = model.language_model.layers[3].mlp.gate
+    logits, weights, indices = gate3(hidden)
+    expected_ids = torch.as_tensor(recorded[:, 3, :], dtype=torch.long)
+    assert gate3.orig_calls == 0 and torch.equal(indices[:3], expected_ids)
+
+    # Independent FP32 reference from cloned BF16 inputs and weights.
+    loss_scale = torch.tensor([1.0, -2.0], dtype=torch.float32)
+    (weights[:3] * loss_scale).sum().backward()
+    ref_hidden = fixed_hidden.clone().requires_grad_(True)
+    ref_weight = gate3.weight.detach().clone().requires_grad_(True)
+    ref_logits = torch.nn.functional.linear(ref_hidden.view(-1, 4)[:3].float(), ref_weight.float())
+    ref_scores = ref_logits.sigmoid().gather(1, expected_ids)
+    ref_weights = (ref_scores / (ref_scores.sum(dim=-1, keepdim=True) + 1e-20)) * 2.5
+    (ref_weights * loss_scale).sum().backward()
+
+    assert logits.dtype == torch.float32 and weights.dtype == torch.float32
+    assert torch.allclose(logits[:3], ref_logits, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(weights[:3], ref_weights, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(gate3.weight.grad.float(), ref_weight.grad.float(), atol=1e-5, rtol=1e-5)
+    assert torch.allclose(hidden.grad.float(), ref_hidden.grad.float(), atol=1e-5, rtol=1e-5)
+
+    controller.clear()
+    _, _, orig_idx = gate3(hidden.detach())
+    assert gate3.orig_calls == 1 and orig_idx.shape == (4, 2)
+
+
+def test_fsdp_turbo_true_on_policy_inline_loss_parity(monkeypatch) -> None:
+    from relax.backends.fsdp_turbo.model_utils import consistency_reference_stats, grpo_microbatch_loss
+
+    base_args = SimpleNamespace(
+        advantage_estimator="grpo",
+        true_on_policy_mode=True,
+        use_rollout_logprobs=False,
+        use_rollout_entropy=False,
+        use_tis=False,
+        calculate_per_token_loss=True,
+        get_mismatch_metrics=True,
+        eps_clip=0.2,
+        eps_clip_high=0.28,
+        eps_clip_c=None,
+        rollout_temperature=1.0,
+    )
+    torch.manual_seed(0)
+    model = torch.nn.Module()
+    model.proj = torch.nn.Linear(4, 5, bias=False)
+    model.config = SimpleNamespace(relax_performance=SimpleNamespace(use_packing=False))
+    x = torch.randn(1, 5, 4)
+
+    def _fake_forward(m, input_ids, attention_mask, temperature=1.0, entropy_stash=None, **kw):
+        return torch.log_softmax(m.proj(x) / temperature, dim=-1)[:, :-1].gather(2, input_ids[:, 1:, None]).squeeze(-1)
+
+    monkeypatch.setattr("relax.backends.fsdp_turbo.model_utils._forward_token_log_probs", _fake_forward)
+    monkeypatch.setattr(
+        "relax.backends.fsdp_turbo.model_utils.get_sft_model_options",
+        lambda _m: SimpleNamespace(use_supervised_projection=False),
+    )
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, group=None: None)
+
+    rd_inline = {
+        "tokens": [torch.tensor([1, 2, 3, 4, 0])],
+        "total_lengths": [5],
+        "response_lengths": [3],
+        "loss_masks": [torch.tensor([1.0, 1.0, 1.0])],
+        "advantages": [torch.tensor([0.5, -0.25, 0.75])],
+        "rollout_log_probs": [torch.tensor([-1.5, -1.7, -1.3])],
+    }
+    shifts_inline = consistency_reference_stats(rd_inline, torch.device("cpu"), group=None)
+    assert shifts_inline is not None and shifts_inline["logprob_x"] == pytest.approx(shifts_inline["logprob_y"])
+    model.proj.zero_grad()
+    loss_inline, m_inline = grpo_microbatch_loss(
+        model, base_args, rd_inline, [0], torch.device("cpu"), consistency_shifts=shifts_inline
+    )
+    loss_inline.backward()
+    grad_inline = model.proj.weight.grad.clone()
+
+    ref_args = SimpleNamespace(**vars(base_args))
+    ref_args.true_on_policy_mode = False
+    with torch.no_grad():
+        pre_lp = _fake_forward(model, rd_inline["tokens"][0].unsqueeze(0), None)[0, 1:4].clone()
+    rd_ref = {**rd_inline, "log_probs": [pre_lp]}
+    shifts_ref = consistency_reference_stats(rd_ref, torch.device("cpu"), group=None)
+    model.proj.zero_grad()
+    loss_ref, m_ref = grpo_microbatch_loss(
+        model, ref_args, rd_ref, [0], torch.device("cpu"), consistency_shifts=shifts_ref
+    )
+    loss_ref.backward()
+
+    assert m_inline["ratio_clipped_frac"] == 0.0
+    assert torch.allclose(loss_inline, loss_ref, atol=1e-6)
+    assert torch.allclose(grad_inline, model.proj.weight.grad, atol=1e-6)
+    assert m_inline["train_rollout_logprob_abs_sum_0"] == pytest.approx(
+        m_ref["train_rollout_logprob_abs_sum_0"], abs=1e-6
+    )

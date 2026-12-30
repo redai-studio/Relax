@@ -24,9 +24,11 @@ from __future__ import annotations
 
 import os
 import re
+from types import MethodType
 from typing import TYPE_CHECKING, Any
 
 import torch
+import torch.nn.functional as F
 
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
@@ -519,13 +521,40 @@ class RouterReplayController:
         logger.info("[fsdp_turbo] routing replay dump written to %s", path)
 
 
+def _glm5_next_router_forward_replay(
+    self: torch.nn.Module, hidden_states: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Replay rollout top-k expert ids on ``Glm5NextTextTopkRouter`` while
+    keeping the FP32 sigmoid gate weights differentiable."""
+    controller = getattr(self, "_routing_replay_controller", None)
+    layer_idx = getattr(self, "_routing_replay_layer_idx", None)
+    if controller is None or layer_idx is None:
+        return self._relax_original_forward(hidden_states)
+    flat = hidden_states.view(-1, self.hidden_dim)
+    recorded_indices = controller.get(layer_idx, flat.shape[0])
+    if recorded_indices is None:
+        return self._relax_original_forward(hidden_states)
+    with torch.autocast(device_type=flat.device.type, enabled=False):
+        router_logits = F.linear(flat.type(torch.float32), self.weight.type(torch.float32))
+        scores = router_logits.sigmoid()
+        topk_weights = scores.gather(1, recorded_indices)
+        if self.norm_topk_prob:
+            denominator = topk_weights.sum(dim=-1, keepdim=True) + 1e-20
+            topk_weights = topk_weights / denominator
+        topk_weights = topk_weights * self.routed_scaling_factor
+    return router_logits, topk_weights, recorded_indices
+
+
 def install_router_replay(model: torch.nn.Module, args: Any) -> RouterReplayController:
-    """Attach a replay controller to every Qwen4 MoE router.
+    """Attach a replay controller to every supported MoE router
+    (``Qwen4ExpTextTopKRouter`` and ``Glm5NextTextTopkRouter``).
 
     ``model`` is the FSDPTurbo wrapper (``self.turbo``) or the underlying HF
-    module; ``getattr(model, "model", model)`` unwraps it.  The FP32 router
-    patch must already be installed; without it the router forward ignores the
-    controller and the replay would silently do nothing.
+    module; ``getattr(model, "model", model)`` unwraps it.  For Qwen4-Exp the
+    FP32 router patch must already be installed; for GLM-5.3-Flash
+    (``Glm5NextTextTopkRouter``) this helper wraps ``forward`` directly with
+    ``_glm5_next_router_forward_replay`` while preserving its FP32 sigmoid
+    routing math.
     """
     distributed = getattr(getattr(model, "config", None), "distributed", None)
     performance = getattr(getattr(model, "config", None), "relax_performance", None)
@@ -550,7 +579,10 @@ def install_router_replay(model: torch.nn.Module, args: Any) -> RouterReplayCont
         # ids, so the capture order remains a deployment prerequisite.
         logger.info("routing replay: EPLB enabled; requires pre-mapping logical id capture")
 
-    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextTopKRouter
+    try:
+        from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextTopKRouter
+    except ImportError:
+        Qwen4ExpTextTopKRouter = ()
 
     controller = RouterReplayController(
         strict=not bool(args.routing_replay_allow_mismatch),
@@ -563,7 +595,11 @@ def install_router_replay(model: torch.nn.Module, args: Any) -> RouterReplayCont
     for name, module in base_model.named_modules():
         # Accept both the transformers class and the consolidated FSDPTurbo class
         # of the same name (some images import the model from a different module).
-        if not (isinstance(module, Qwen4ExpTextTopKRouter) or type(module).__name__ == "Qwen4ExpTextTopKRouter"):
+        cls_name = type(module).__name__
+        is_qwen4 = bool(Qwen4ExpTextTopKRouter) and isinstance(module, Qwen4ExpTextTopKRouter)
+        is_qwen4 = is_qwen4 or cls_name == "Qwen4ExpTextTopKRouter"
+        is_glm5_next = cls_name == "Glm5NextTextTopkRouter"
+        if not (is_qwen4 or is_glm5_next):
             continue
         if _is_mtp_name(name):
             skipped_mtp += 1
@@ -576,12 +612,16 @@ def install_router_replay(model: torch.nn.Module, args: Any) -> RouterReplayCont
             continue
         module._routing_replay_controller = controller
         module._routing_replay_layer_idx = layer_idx
+        if is_glm5_next:
+            if not hasattr(module, "_relax_original_forward"):
+                module._relax_original_forward = module.forward
+            module.forward = MethodType(_glm5_next_router_forward_replay, module)
         controller.register(layer_idx, module)
 
     if not controller.routers:
         raise RuntimeError(
-            "routing replay: no Qwen4ExpTextTopKRouter modules found; "
-            "check the model class and the RELAX_SFT_ROUTER_FP32 patch order"
+            "routing replay: no supported MoE router modules (Qwen4ExpTextTopKRouter / Glm5NextTextTopkRouter) "
+            "found; check the model class and the RELAX_SFT_ROUTER_FP32 patch order"
         )
 
     logger.info(

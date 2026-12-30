@@ -53,3 +53,24 @@ OPENSEARCH_TOOL_TEMPLATE=1 bash "$script" --save /path/to/save_dir --save-interv
 - **Chat template override**: By default (`OPENSEARCH_TOOL_TEMPLATE=0`) the launcher keeps the checkpoint's native chat template (`{"reasoning_effort":"high","clear_thinking":false,"enable_thinking":true}`). Set `OPENSEARCH_TOOL_TEMPLATE=1` to opt into the OpenSearch-VL JSON `<tool_call>` / `<|user|>` template rewrite (requires `$HF_CHECKPOINT/chat_template.jinja`), or pass `CHAT_KWARGS_FILE=/path/to/chat_kwargs.json` / `APPLY_CHAT_TEMPLATE_KWARGS` for a custom payload.
 - **Checkpointing, step cap, and submission ID**: Checkpointing is off by default for 314B runs; pass `--save <dir> --save-interval <steps>` (plus `--no-save-optim` for weights-only final DCP checkpoints, since Relax also saves on the final step). Omit `NUM_STEPS` to run `--num-epoch "${NUM_EPOCH:-1}"` end to end, or set `NUM_STEPS=5` for a short smoke check. Set `SUBMISSION_ID` to assign an explicit Ray job submission ID.
 - **External cluster safety guard**: The launcher requires `RELAX_ENTRYPOINT_MODE` to be an external cluster mode (`external`, `ray-job`, `spmd-multinode`, or `npu-multinode`, rejecting `local` or unset) together with `MASTER_ADDR` or `RAY_ADDRESS` and refuses to fall back to local process cleanup.
+
+## Multimodal Colocate RL (GRPO + R3) on 910C
+
+Full-parameter 45-layer GLM-5.3-Flash multimodal colocate GRPO with Rollout Routing Replay (R3) runs on the same 8-host 128-Die Ascend 910C topology (`FSDP=128`, `EP=16`, `E-FSDP=8` actor colocated with 8x `TP=16` SGLang NPU rollout engines) using `configs/turbo_config/glm5_3_flash/128die_rl_openr1mm_r3.yaml` and `scripts/training/multimodal/run-glm5.3-flash-openr1mm-fsdp-turbo-128xnpu-colocate-r3.sh`:
+
+```bash
+export HF_CHECKPOINT=/path/to/GLM-5.3-Flash-BF16
+export SPLIT_DIR=/path/to/openr1mm/split
+export RELAX_ENTRYPOINT_MODE=external
+export MASTER_ADDR="${MASTER_ADDR:?Set MASTER_ADDR to the Ray head node IP}"
+export NIC="${NIC:?Set NIC to your host inter-node interface name}"
+export HCCL_SOCKET_IFNAME="$NIC" GLOO_SOCKET_IFNAME="$NIC" TP_SOCKET_IFNAME="$NIC"
+
+script=scripts/training/multimodal/run-glm5.3-flash-openr1mm-fsdp-turbo-128xnpu-colocate-r3.sh
+DRY_RUN=1 bash "$script"
+NUM_ROLLOUT=5 EVAL_INTERVAL=0 bash "$script"
+```
+
+- **RL weight export & Unified Shard P2P**: Exports fused FSDPTurbo parameters (`qkv_proj`, `conv1d`, `gate_up_proj`, `forget_gate.*`, `attn_hc.*`/`ffn_hc.*`, and `.e_score_correction_bias` buffers) back to HuggingFace/SGLang names through Unified Shard P2P (HIXL) for direct transfers and the native fallback stream for dense/KDA-conv/0D tensors, pairs MLA `q_a_proj` + `kv_a_proj_with_mqa` atomically per chunk for SGLang `fuse_qkv_a_proj=True`, preserves FP32 sync tensors (`A_log`, `dt_bias`, `hc_*_base/scale`, `e_score_correction_bias`), and refreshes NPU KDA/GDN `_conv_weights_t` caches after each weight update. On TP-only (`ep_size=1`) rollout topologies, routed 3D experts require Unified Shard P2P direct transfer and configurations or plans that would materialize full expert layers via native `full_tensor()` (such as native-only sync, `--check-shard-p2p-weight-consistency`, or a plan leaving routed experts on fallback) are rejected before any weights are written.
+- **R3 routing replay & `--true-on-policy-mode`**: Replays rollout top-k routed expert IDs on `Glm5NextTextTopkRouter` while keeping FP32 sigmoid gate weights differentiable, and supports `--true-on-policy-mode` to reuse the single training forward's log-probs inline without a redundant pre-training log-prob pass.
+- **Verified NPU runtime knobs**: Enables Ascend 910C runtime settings (`ASCEND_USE_FIA=1`, `HCCL_OP_EXPANSION_MODE=AIV`, `STREAMS_PER_DEVICE=32`, `SGLANG_SET_CPU_AFFINITY=1`, `SGLANG_NPU_FUSED_MOE_MODE=1`, `TORCH_NPU_DEVICE_CAPABILITY=8.0`, `SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1`) and propagates them cleanly to Ray Serve rollout actors via `engine_env.py`.

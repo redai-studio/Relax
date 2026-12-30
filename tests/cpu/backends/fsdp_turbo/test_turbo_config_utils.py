@@ -59,3 +59,9 @@ def test_validate_fsdp_turbo_args_rejects_engine_dp_and_pp():
         validate_fsdp_turbo_args(_rl_args(sglang_dp_size=2))
     with pytest.raises(ValueError, match=r"requires --sglang-pp-size 1"):
         validate_fsdp_turbo_args(_rl_args(sglang_pp_size=2))
+
+
+def test_validate_fsdp_turbo_args_true_on_policy():
+    validate_fsdp_turbo_args(_rl_args(true_on_policy_mode=True, num_iters_per_train_update=1, max_staleness=0))
+    with pytest.raises(ValueError, match="num-iters-per-train-update 1"):
+        validate_fsdp_turbo_args(_rl_args(true_on_policy_mode=True, num_iters_per_train_update=2))
