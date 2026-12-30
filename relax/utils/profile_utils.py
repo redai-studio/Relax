@@ -109,6 +109,12 @@ class TrainProfiler:
         if self._torch_profiler_overall is not None:
             self._torch_profiler_overall.start()
 
+    def is_collecting(self) -> bool:
+        profiler = self._torch_profiler_overall
+        return self._memory_profiler_overall is not None or (
+            profiler is not None and profiler.current_action != torch.profiler.ProfilerAction.NONE
+        )
+
     def step(self, rollout_id: int):
         if self._torch_profiler_overall is not None:
             self._torch_profiler_overall.step()
@@ -122,6 +128,7 @@ class TrainProfiler:
             # dumps of the same step group together on disk.
             self._memory_profiler_overall.set_step(rollout_id)
             self._memory_profiler_overall.stop()
+            self._memory_profiler_overall = None
 
     def iterate_train_actor(self, iterator):
         return _profile_simple_loop(iterator, self.args, name="train_actor")

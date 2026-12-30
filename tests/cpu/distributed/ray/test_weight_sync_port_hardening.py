@@ -68,6 +68,25 @@ def test_dist_ports_follow_the_group_and_judge_attention_dp_widths(patch_ray_get
     assert second - first == 30 + 2
 
 
+def test_genrm_split_uses_actual_hosts_and_nonoverlapping_ports(patch_ray_get):
+    from relax.distributed.ray.genrm import _allocate_genrm_engine_addr_and_ports
+
+    def engine(host):
+        actor = make_mock_engine()
+        actor._get_current_node_ip_and_free_port.remote.side_effect = lambda start_port=10000, **kw: AwaitableValue(
+            (host, start_port)
+        )
+        return actor
+
+    args = SimpleNamespace(num_gpus_per_node=8, genrm_num_gpus=12, genrm_num_gpus_per_engine=4)
+    hosts = ["192.0.2.1", "192.0.2.2", "192.0.2.2"]
+    ports = _allocate_genrm_engine_addr_and_ports(args=args, new_engines=list(enumerate(map(engine, hosts))))
+    assert [ports[rank]["host"] for rank in range(3)] == hosts
+    assert ports[1]["port"] != ports[2]["port"]
+    assert ports[1]["dist_init_addr"].startswith(hosts[1] + ":")
+    assert ports[1]["dist_init_addr"] != ports[2]["dist_init_addr"]
+
+
 def test_diffusion_ports_keep_the_offline_broker_free_on_each_replica(patch_ray_get):
     def allocate(start_port=10000, consecutive=1):
         # The first HTTP port is available, but its adjacent broker port is occupied.

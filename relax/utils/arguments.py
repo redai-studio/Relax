@@ -5096,36 +5096,9 @@ def relax_validate_args(args):
         if args.log_probs_max_tokens_per_gpu is None:
             args.log_probs_max_tokens_per_gpu = args.max_tokens_per_gpu
 
-        data_pad_size_multiplier = args.data_pad_size_multiplier
-        assert data_pad_size_multiplier > 0, "--data-pad-size-multiplier must be positive."
-        tp_size = getattr(args, "tensor_model_parallel_size", 1)
-        local_pad_size = tp_size * data_pad_size_multiplier
-        for name in ("max_tokens_per_gpu", "log_probs_max_tokens_per_gpu"):
-            token_budget = getattr(args, name)
-            assert token_budget > 0, f"--{name.replace('_', '-')} must be positive."
-            assert token_budget % local_pad_size == 0, (
-                f"--{name.replace('_', '-')} ({token_budget}) must be divisible by tensor_model_parallel_size * "
-                f"--data-pad-size-multiplier ({tp_size} * {data_pad_size_multiplier} = {local_pad_size}) so data "
-                "padding does not exceed the configured per-GPU token budget."
-            )
+        from relax.utils.data.packing import validate_token_budgets
 
-        # The token-budget sampler always emits at least one sample per micro-batch,
-        # even if that single sample exceeds the budget (otherwise the stream stalls).
-        # So the per-GPU token budget (max_tokens_per_gpu * context_parallel_size,
-        # since a sequence is split across CP ranks) must be able to hold the longest
-        # possible single sample (rollout_max_context_len). Otherwise an over-long
-        # sample produces an oversized micro-batch that OOMs mid-training.
-        max_ctx_len = args.rollout_max_context_len
-        if max_ctx_len is not None:
-            cp_size = getattr(args, "context_parallel_size", 1)
-            token_budget = args.max_tokens_per_gpu * cp_size
-            if token_budget < max_ctx_len and not getattr(args, "dynamic_context_parallel", False):
-                raise ValueError(
-                    f"max_tokens_per_gpu * context_parallel_size ({args.max_tokens_per_gpu} * {cp_size} = "
-                    f"{token_budget}) must be >= rollout_max_context_len ({max_ctx_len}); otherwise a single "
-                    f"over-long sample forms an oversized micro-batch and OOMs. Increase max_tokens_per_gpu "
-                    f"(or context_parallel_size), or reduce rollout_max_context_len."
-                )
+        validate_token_budgets(args)
 
     if args.eps_clip_high is None:
         args.eps_clip_high = args.eps_clip

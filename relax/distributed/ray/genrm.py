@@ -339,7 +339,7 @@ class _GenRMEnginePool(MultiEngineManager):
         return check_server_session_exit(self._placement_hosts[rank], timeout=remaining(deadline))
 
 
-@ray.remote(concurrency_groups={"genrm_scale": 1, "genrm_routing": 1})
+@ray.remote(concurrency_groups={"genrm_scale": 1, "genrm_routing": 1, "prewarm": 1})
 class GenRMManager(_GenRMEnginePool):
     """Run baseline phase changes and elastic operations independently."""
 
@@ -366,6 +366,30 @@ class GenRMManager(_GenRMEnginePool):
         self._publish_baseline(offloaded=False)
         self._maintenance_stop = Event()
         self._maintenance: Thread | None = None
+
+    def begin_deferred_scoring(self):
+        if not getattr(self.args, "_pool_defer_genrm", False):
+            raise RuntimeError("GenRM has not entered the shared pool")
+        self._onload_and_publish(None)
+
+    @ray.method(concurrency_group="prewarm")
+    def prewarm_judges(self, pg_id, bundles, target):
+        """Build an isolated prefix.
+
+        Keep get_engine_hosts_ports responsive for existing judges.
+        """
+        from relax.hot_tune.rollout.colocate import prewarm_judges
+
+        prewarm_judges(self, pg_id, bundles, target)
+
+    def resize_offloaded_pool(self, pg_id, bundles, target):
+        """Keep the suffix of the shared PG.
+
+        Surviving judges never change physical GPUs.
+        """
+        from relax.hot_tune.rollout.colocate import resize_offloaded_pool
+
+        return resize_offloaded_pool(self, pg_id, bundles, target)
 
     def get_genrm_engines_and_lock(self):
         return self.engines, self.genrm_engine_lock, self.num_new_engines
@@ -416,6 +440,11 @@ class GenRMManager(_GenRMEnginePool):
             self._elastic.publish_baseline(endpoints, offloaded=offloaded, instance_ids=ids)
 
     def onload(self, tags: list[str] | None = None) -> None:
+        if getattr(self.args, "_pool_defer_genrm", False):
+            return
+        self._onload_and_publish(tags)
+
+    def _onload_and_publish(self, tags: list[str] | None) -> None:
         super().onload(tags)
         if self._router is not None and any(head is not None for head in self.engines):
             self.get_genrm_route()
@@ -575,8 +604,14 @@ class GenRMManager(_GenRMEnginePool):
         self.stop_genrm_admission()
         closing = None
         try:
-            if self._router is not None:
-                self._router.stop()
+            try:
+                if self._router is not None:
+                    self._router.stop()
+            finally:
+                if getattr(self, "_standby", None) is not None:
+                    from relax.hot_tune.rollout.colocate import discard_standby_judges
+
+                    discard_standby_judges(self)
             if self._elastic is not None:
                 manager = ray.get_runtime_context().current_actor
                 closing = manager.shutdown_elastic_replicas.remote(time.monotonic() + 60, force=force)
@@ -627,59 +662,30 @@ def _allocate_genrm_engine_addr_and_ports(
     def get(ref):
         return (wait_for_startup or ray.get)(ref, timeout=None if deadline is None else remaining(deadline))
 
-    num_engines_per_node = _engines_per_node(args)
+    # A colocated pool can start partway through a node. Rank alone cannot identify the host.
     addr_and_ports = {}
+    next_port = {}
 
-    visited_nodes = set()
+    def allocate(engine, host, consecutive=1):
+        _, port = get(
+            engine._get_current_node_ip_and_free_port.remote(
+                start_port=next_port.get(host, window_start), consecutive=consecutive, max_port=window_end
+            )
+        )
+        next_port[host] = port + consecutive
+        return port
+
     for rank, engine in new_engines:
-        if rank // num_engines_per_node in visited_nodes:
-            continue
-        visited_nodes.add(rank // num_engines_per_node)
-        num_engines_on_this_node = num_engines_per_node - (rank % num_engines_per_node)
+        host, _ = get(engine._get_current_node_ip_and_free_port.remote())
+        addr_and_ports[rank] = dict(host=host, port=allocate(engine, host), nccl_port=allocate(engine, host))
 
-        def get_addr_and_ports(engine):
-            # Use a different, bounded port range from rollout (15000).
-            start_port = window_start
-
-            def port(consecutive=1):
-                nonlocal start_port
-                _, port = get(
-                    engine._get_current_node_ip_and_free_port.remote(
-                        start_port=start_port,
-                        consecutive=consecutive,
-                        max_port=window_end,
-                    )
-                )
-                start_port = port + consecutive
-                return port
-
-            def addr():
-                addr, _ = get(engine._get_current_node_ip_and_free_port.remote())
-                return addr
-
-            return addr, port
-
-        get_addr, get_port = get_addr_and_ports(engine)
-
-        for i in range(num_engines_on_this_node):
-            current_rank = rank + i
-            addr_and_ports.setdefault(current_rank, {})
-            addr_and_ports[current_rank]["host"] = get_addr()
-            addr_and_ports[current_rank]["port"] = get_port()
-            addr_and_ports[current_rank]["nccl_port"] = get_port()
-
-        if args.genrm_num_gpus_per_engine > args.num_gpus_per_node:
-            num_node_per_engine = args.genrm_num_gpus_per_engine // args.num_gpus_per_node
-            if rank % num_node_per_engine == 0:
-                # First node in the engine, allocate dist_init_addr port
-                dist_init_addr = f"{get_addr()}:{get_port(dist_ports)}"
-                for i in range(num_node_per_engine):
-                    addr_and_ports.setdefault(rank + i, {})
-                    addr_and_ports[rank + i]["dist_init_addr"] = dist_init_addr
-        else:
-            for i in range(num_engines_on_this_node):
-                addr_and_ports.setdefault(rank + i, {})
-                addr_and_ports[rank + i]["dist_init_addr"] = f"{get_addr()}:{get_port(dist_ports)}"
+    nodes_per_engine = max(1, args.genrm_num_gpus_per_engine // args.num_gpus_per_node)
+    for rank, engine in new_engines:
+        if rank % nodes_per_engine == 0:
+            host = addr_and_ports[rank]["host"]
+            address = f"{host}:{allocate(engine, host, dist_ports)}"
+            for i in range(nodes_per_engine):
+                addr_and_ports.setdefault(rank + i, {})["dist_init_addr"] = address
 
     for rank, _ in new_engines:
         for key in ["port", "nccl_port", "dist_init_addr"]:

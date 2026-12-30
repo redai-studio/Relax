@@ -4,12 +4,14 @@ set -o pipefail
 ulimit -l unlimited
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi="${ATB_CXX_ABI:-1}"
+source "$(command -v hyper_multicore_set_env.bash)"
+source /opt/fused-ops/env.sh
 unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 export RELAX="${RELAX:-$(cd "${SCRIPT_DIR}/../../../.." && pwd)}"
 export FSDPTURBO_DIR="${FSDPTURBO_DIR:-/root/FSDPTurbo}"
 export SGLANG_DIR="${SGLANG_DIR:-/root/sglang}"
-export PYTHONPATH="$RELAX:$FSDPTURBO_DIR:$SGLANG_DIR/python:/root/Megatron-Bridge/src:/root/Megatron-LM:${PYTHONPATH:-}"
+export PYTHONPATH="$RELAX:$FSDPTURBO_DIR:$SGLANG_DIR/python:/root/Megatron-Bridge/src:/root/MindSpeed:/root/Megatron-LM:${PYTHONPATH:-}"
 export PYTHONUNBUFFERED=1 CUDA_DEVICE_MAX_CONNECTIONS=1
 export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}"
 export HCCL_SOCKET_IFNAME="${HCCL_SOCKET_IFNAME:?Set HCCL_SOCKET_IFNAME to the inter-node interface}"
@@ -26,7 +28,7 @@ case "${ENABLE_MTP}" in
     0|1) ;;
     *) echo "ENABLE_MTP must be 0 or 1." >&2; exit 1 ;;
 esac
-DEFAULT_EXP_NAME="qwen3.8-flash-next-full-openr1mm-256xnpu"
+DEFAULT_EXP_NAME="qwen3.8-flash-next-rl-fsdp-turbo"
 if [ "${ENABLE_MTP}" = 1 ]; then
     DEFAULT_EXP_NAME+="-mtp"
 fi
@@ -34,7 +36,7 @@ export EXP_NAME="${EXP_NAME:-${DEFAULT_EXP_NAME}}"
 export SAVE_DIR="${SAVE_DIR:?Set SAVE_DIR to a shared checkpoint root visible from every node}"
 export LOG_DIR="${LOG_DIR:-${RELAX}/log/turbo}"
 export MASTER_ADDR="${MASTER_ADDR:?Set MASTER_ADDR to the Ray head address}"
-export RAY_OVERRIDE_JOB_RUNTIME_ENV=1 WORLD_SIZE=16 NUM_NPUS=16
+export RAY_OVERRIDE_JOB_RUNTIME_ENV=1 WORLD_SIZE=8 NUM_NPUS=16
 # Direct multinode launches elect a submitter; explicit entrypoints already selected one.
 # Without this, every node of an existing cluster would submit its own job.
 if [ -z "${RELAX_ENTRYPOINT_MODE:-}" ] && [ -n "${RAY_ADDRESS:-}" ] && timeout 5 ray status >/dev/null 2>&1; then
@@ -63,10 +65,13 @@ for required in "${HF_CHECKPOINT}/config.json" "${PROMPT_SET}" "${TURBO_CONFIG}"
     [[ -f "${required}" ]] || { echo "Missing file: ${required}" >&2; exit 1; }
 done
 
-# Single source of truth: reuse get_turbo_sglang_model_override (also applied by
-# sglang_engine.py at policy engine startup) while keeping the checkpoint-type guard here.
-# Keep native JIT output out of the JSON argument.
-MODEL_OVERRIDE=$(python3 - "${TURBO_CONFIG}" "${HF_CHECKPOINT}" 3>&1 1>&2 <<'PY'
+# Fail fast before submitting job: the checkpoint must be a
+# qwen4_exp one and the Turbo config must build valid overrides. The rollout
+# engines recompute json_model_override_args from --turbo-config at startup
+# (sglang_engine._init_normal), so this heredoc's stdout goes to stderr only:
+# the Turbo image's fused-ops ninja build and backend banners print to fd 1
+# during the fsdp_turbo import and must never end up in CLI args.
+python3 - "${TURBO_CONFIG}" "${HF_CHECKPOINT}" >&2 <<'PY'
 import sys
 
 from transformers import PretrainedConfig
@@ -77,10 +82,8 @@ if PretrainedConfig.get_config_dict(model_path)[0].get("model_type") != "qwen4_e
 
 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_sglang_model_override
 
-with open(3, "w") as output:
-    print(get_turbo_sglang_model_override(source, model_path), file=output)
+print(get_turbo_sglang_model_override(source, model_path))
 PY
-)
 
 # ---- Shared CANN/HCCL runtime knobs (training actors + rollout engines) ----
 export HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-7200}"
@@ -127,9 +130,6 @@ ROLLOUT_EXTRA_ENV=(
     "SGLANG_MEMORY_SAVER_CUDA_GRAPH=0"
     "SGLANG_NPU_SLEEP_COMM=${SGLANG_NPU_SLEEP_COMM:-0}"
     "SGLANG_ENABLE_SMG_GROUP_DP_ROUTING=${SGLANG_ENABLE_SMG_GROUP_DP_ROUTING:-1}"
-    "SGLANG_NPU_BF16_MOE_NZ=${SGLANG_NPU_BF16_MOE_NZ:-1}"
-    "SGLANG_NPU_KEEP_PLE_SHORT_CONV_RESIDENT=${SGLANG_NPU_KEEP_PLE_SHORT_CONV_RESIDENT:-1}"
-    "SGLANG_NPU_EMPTY_CACHE_ON_WEIGHT_UPDATE=${SGLANG_NPU_EMPTY_CACHE_ON_WEIGHT_UPDATE:-1}"
     "HCCL_BUFFSIZE=1024"
     "STREAMS_PER_DEVICE=32"
     "ASCEND_USE_FIA=1"
@@ -156,10 +156,13 @@ FREEZE_PARITY_ARGS=()
     '[.]ngram_embedding[.]'
 )
 BACKEND_ARGS=(
-    --train-env-vars '{"SGL_KERNEL_NPU_SKIP_STANDARD_OPP":"1"}'
     --train-backend fsdp_turbo --turbo-config "${TURBO_CONFIG}"
     --micro-batch-size 1 --use-dynamic-batch-size --max-tokens-per-gpu 16384
     --update-weight-buffer-size "${UPDATE_WEIGHT_BUFFER_SIZE:-1073741824}"
+    # The sgl-kernel-npu standard vendor's LightningIndexerV2Metadata kernel
+    # expects the serving metadata layout and EZ0014-rejects training's; skip it
+    # in training actors only (rollout keeps its default vendors).
+    --train-env-vars '{"SGL_KERNEL_NPU_SKIP_STANDARD_OPP":"1"}'
     "${FREEZE_PARITY_ARGS[@]}"
 )
 # ---- Memory snapshot (OOM diagnosis): training process + SGLang engines ----
@@ -196,8 +199,8 @@ ROLLOUT_ARGS=(
     --rollout-shuffle
     --rm-type openr1mm_accuracy_format
     --num-rollout "${NUM_ROLLOUT}"
-    --rollout-batch-size 64
-    --n-samples-per-prompt 8
+    --rollout-batch-size 32
+    --n-samples-per-prompt 16
     --global-batch-size 512
     --rollout-max-prompt-len 2048
     --rollout-max-response-len 8192
@@ -252,14 +255,14 @@ SGLANG_ARGS=(
     --sglang-device npu --sglang-attention-backend ascend
     --sglang-dtype bfloat16
     --sglang-mamba-ssm-dtype bfloat16
-    --sglang-json-model-override-args "${MODEL_OVERRIDE}"
     --sglang-load-format auto
     --sglang-enable-weights-cpu-backup
-    --sglang-mem-fraction-static 0.6
+    --sglang-mem-fraction-static 0.7
+    --sglang-max-total-tokens 212992
     --sglang-ple-offload-embedding --sglang-ple-offload-backend pinned
     --sglang-max-running-requests 96 --sglang-context-length "${SGLANG_CONTEXT_LENGTH}"
     --sglang-cuda-graph-bs-decode 1 2 4 8 16 24 32 40 48
-    --sglang-chunked-prefill-size 8192 --sglang-max-prefill-tokens 52000
+    --sglang-chunked-prefill-size 8192 --sglang-max-prefill-tokens 25952
     --sglang-attn-dp-size 2 --sglang-ep-size 16
     --sglang-moe-a2a-backend ascend_ops
     --sglang-moe-ascend-ops-config '{"prefill":"allgather","decode":"low_latency"}'
@@ -325,7 +328,7 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_API_SERVER_ADDRESS}" \
     ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
     --runtime-env-json="${RUNTIME_ENV_JSON}" \
     -- python3 -m relax.entrypoints.train \
-    --resource '{"actor": [1, 256], "rollout": [1, 256]}' \
+    --resource '{"actor": [1, 128], "rollout": [1, 128]}' \
     --num-gpus-per-node 16 --colocate --max-staleness 0 \
     --skip-eval-before-train \
     "${BACKEND_ARGS[@]}" "${MEMORY_SNAPSHOT_ARGS[@]}" "${CKPT_ARGS[@]}" "${ROLLOUT_ARGS[@]}" \
