@@ -504,3 +504,17 @@ def test_non_static_engine_layout_is_rejected(gloo_world, monkeypatch, override)
 
     with pytest.raises(ValueError, match="static engine expert layout"):
         updater._resolve_expert_sync_mode()
+
+
+def test_kimi_pp2_expert_layout_and_stage_ownership():
+    stage, ranks = wu._stage_ipc_ranks(tuple(range(256, 512)), 128, 128, 2)
+    assert stage == 1 and ranks == tuple(range(384, 512))
+    assert not wu._kimi_stage_owns_weight("language_model.model.layers.45.mlp.weight", stage, (46, 93))
+    assert wu._kimi_stage_owns_weight("language_model.model.layers.46.mlp.weight", stage, (46, 93))
+    assert wu._kimi_stage_owns_weight("language_model.lm_head.weight", stage, (46, 93))
+    assert not wu._kimi_stage_owns_weight("language_model.model.embed_tokens.weight", stage, (46, 93))
+    row = torch.arange(24).reshape(3, 8)
+    prefix = "language_model.model.layers.46.block_sparse_moe.experts"
+    weights = dict(wu._export_expert_row(f"{prefix}.gate_up_proj", 5, row))
+    torch.testing.assert_close(weights[f"{prefix}.5.w1.weight"], row[:, :4].T)
+    torch.testing.assert_close(weights[f"{prefix}.5.w3.weight"], row[:, 4:].T)
