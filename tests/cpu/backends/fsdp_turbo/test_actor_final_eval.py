@@ -11,69 +11,18 @@ falling back to the 1800s/10s defaults.
 
 from __future__ import annotations
 
-import importlib
-import importlib.abc
-import importlib.util
-import sys
 import time
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
-import pytest
-
-
-requests = pytest.importorskip("requests")
+import requests
 
 
-class _MockLoader(importlib.abc.Loader):
-    def create_module(self, spec):
-        return MagicMock(__name__=spec.name, __path__=[])
+def _make_actor(timeout: float):
+    from relax.backends.fsdp_turbo.actor import FSDPTurboTrainRayActor
 
-    def exec_module(self, module):
-        pass
-
-
-class _AutoMock:
-    # The actor module pulls Linux/NPU-only imports at load time
-    # (transfer_queue, sglang bindings, megatron, fcntl); mock those trees so
-    # the wait loop is testable on CPU environments. Only module-level
-    # imports are mocked - the loop under test touches none of them.
-    PREFIXES = ("transfer_queue", "sglang", "megatron", "fcntl", "resource", "pybase64")
-
-    def find_spec(self, name, path, target=None):
-        if name.split(".")[0] in self.PREFIXES:
-            return importlib.util.spec_from_loader(name, loader=_MockLoader())
-        return None
-
-
-def _load_actor():
-    # Restore the interpreter state afterwards so the mocked bindings never
-    # leak into other tests importing the same relax modules for real. Only
-    # mock-tainted entries are dropped (the mocked third-party trees and the
-    # relax modules that imported them); real third-party modules such as
-    # torch must stay in sys.modules - C-extension packages crash when
-    # re-imported after their sys.modules entry is dropped.
-    saved_mods = dict(sys.modules)
-    sys.meta_path.insert(0, _AutoMock())
-    try:
-        return importlib.import_module("relax.backends.fsdp_turbo.actor")
-    finally:
-        sys.meta_path.pop(0)
-        for name in [name for name in sys.modules if name not in saved_mods]:
-            module = sys.modules.get(name)
-            if isinstance(module, MagicMock) or name.startswith("relax."):
-                del sys.modules[name]
-
-
-actor = _load_actor()
-
-
-def _shell(**over):
-    args = dict(eval_interval=10, num_rollout=100, final_eval_poll_interval=0.0, final_eval_wait_timeout=1.0)
-    args.update(over)
-    shell = object.__new__(actor.FSDPTurboTrainRayActor)
-    shell.args = SimpleNamespace(**args)
-    return shell
+    actor = FSDPTurboTrainRayActor.__new__(FSDPTurboTrainRayActor)
+    actor.args = SimpleNamespace(final_eval_wait_timeout=timeout, final_eval_poll_interval=0.0)
+    return actor
 
 
 class _Resp:
@@ -101,12 +50,11 @@ def test_final_eval_wait_honors_explicit_zero_timeout(monkeypatch):
     def _no_sleep(_seconds):
         raise AssertionError("explicit zero settings must not fall back to defaults")
 
+    actor = _make_actor(timeout=0.0)
     monkeypatch.setattr(requests, "get", _get)
     monkeypatch.setattr(time, "sleep", _no_sleep)
 
-    actor.FSDPTurboTrainRayActor._wait_for_final_evaluation(
-        _shell(final_eval_wait_timeout=0.0, final_eval_poll_interval=0.0), "http://rollout"
-    )
+    actor._wait_for_final_evaluation("http://rollout")
     assert polls == ["http://rollout/is_eval_done"]
 
 
@@ -123,12 +71,11 @@ def test_final_eval_wait_retries_transient_poll_failures(monkeypatch):
             raise requests.ConnectionError("serve restarting")
         return _Resp({"done": True})
 
+    actor = _make_actor(timeout=10.0)
     monkeypatch.setattr(requests, "get", _get)
     monkeypatch.setattr(time, "sleep", lambda _seconds: None)
 
-    actor.FSDPTurboTrainRayActor._wait_for_final_evaluation(
-        _shell(final_eval_wait_timeout=10.0, final_eval_poll_interval=0.0), "http://rollout"
-    )
+    actor._wait_for_final_evaluation("http://rollout")
     assert len(polls) == 2
 
 
@@ -142,12 +89,11 @@ def test_final_eval_wait_gives_up_on_persistent_poll_failures(monkeypatch):
         polls.append(url)
         raise requests.ConnectionError("serve down")
 
+    actor = _make_actor(timeout=0.2)
     monkeypatch.setattr(requests, "get", _get)
     monkeypatch.setattr(time, "sleep", lambda _seconds: None)
 
     start = time.monotonic()
-    actor.FSDPTurboTrainRayActor._wait_for_final_evaluation(
-        _shell(final_eval_wait_timeout=0.2, final_eval_poll_interval=0.0), "http://rollout"
-    )
+    actor._wait_for_final_evaluation("http://rollout")
     assert time.monotonic() - start < 5.0
     assert len(polls) >= 2

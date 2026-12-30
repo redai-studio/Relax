@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""
-DCS Coordinator Service - Control plane for the Distributed Checkpoint Service.
+"""DCS Coordinator Service - Control plane for the Distributed Checkpoint Service.
 
 Responsibilities:
 - Role registration and discovery
@@ -19,7 +18,7 @@ import asyncio
 import logging
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
@@ -57,7 +56,7 @@ class RegisterRequest(BaseModel):
     ip: str | None = None
     port: int | None = None
     device_id: int | None = None
-    metadata: Dict[str, Any] | None = None
+    metadata: dict[str, Any] | None = None
 
 
 class RegisterResponse(BaseModel):
@@ -79,7 +78,7 @@ class HeartbeatResponse(BaseModel):
 class TopologyResponse(BaseModel):
     """Response model for topology query."""
 
-    nodes: Dict[str, Dict[int, Dict[str, Any]]]
+    nodes: dict[str, dict[int, dict[str, Any]]]
     world_size: int
 
 
@@ -124,8 +123,7 @@ DCS_SERVE_MAX_ONGOING_REQUESTS = Envs.DCS_SERVE_MAX_ONGOING_REQUESTS
 )
 @serve.ingress(app)
 class DCSCoordinator:
-    """
-    DCS Coordinator - The control plane service.
+    """DCS Coordinator - The control plane service.
 
     Central management service for the Distributed Checkpoint Service:
 
@@ -161,8 +159,8 @@ class DCSCoordinator:
 
     def __init__(
         self,
-        config: Optional[DCSConfig] = None,
-        topology_config: Optional[TopologyConfig] = None,
+        config: DCSConfig | None = None,
+        topology_config: TopologyConfig | None = None,
     ):
         """Initialize the coordinator.
 
@@ -182,7 +180,7 @@ class DCSCoordinator:
         self.recv_count = 0
 
         # Background tasks
-        self._health_check_task: Optional[asyncio.Task] = None
+        self._health_check_task: asyncio.Task | None = None
         self._running = False
         self._lock = threading.Lock()
 
@@ -244,7 +242,7 @@ class DCSCoordinator:
             actor_id: If provided, only remove the registration owned by this actor
 
         Returns:
-            Dict with status message
+            dict with status message
 
         Raises:
             HTTPException(404): If the registration is absent or belongs to another actor
@@ -281,7 +279,7 @@ class DCSCoordinator:
         )
 
     @app.get("/topology", response_model=TopologyResponse)
-    async def get_topology(self, role_filter: Optional[str] = None):
+    async def get_topology(self, role_filter: str | None = None):
         """Get the current cluster topology.
 
         Returns all registered nodes organized by role.
@@ -292,7 +290,7 @@ class DCSCoordinator:
 
         Returns:
             TopologyResponse with:
-                - nodes: Dict of {role: {rank: {node_info}}}
+                - nodes: dict of {role: {rank: {node_info}}}
                 - world_size: Total number of nodes
         """
         if role_filter:
@@ -309,7 +307,7 @@ class DCSCoordinator:
         )
 
     @app.get("/peer")
-    async def get_peer(self, role: str, rank: int, peer_role: Optional[str] = None):
+    async def get_peer(self, role: str, rank: int, peer_role: str | None = None):
         """Get the peer node for a given node.
 
         Returns the peer that should receive tensors based on role mappings.
@@ -363,7 +361,7 @@ class DCSCoordinator:
             rank: Rank within the role
 
         Returns:
-            Dict with global_rank
+            dict with global_rank
 
         Raises:
             HTTPException(404): If node not found
@@ -473,8 +471,8 @@ class DCSCoordinator:
 
 
 def create_dcs_deployment(
-    config: Optional[DCSConfig] = None,
-    ray_actor_options: Optional[Dict[str, Any]] = None,
+    config: DCSConfig | None = None,
+    ray_actor_options: dict[str, Any] | None = None,
 ):
     """Create a Ray Serve deployment for the coordinator.
 

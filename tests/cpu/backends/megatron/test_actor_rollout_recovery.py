@@ -5,12 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-
-pytest.importorskip("megatron.core")
-try:
-    from relax.backends.megatron import actor as actor_module
-except (ImportError, AssertionError) as error:
-    pytest.skip(f"Megatron actor dependencies unavailable: {error}", allow_module_level=True)
+from relax.backends.megatron import actor as actor_module
 
 
 @pytest.mark.parametrize("fails", [False, True])
@@ -33,6 +28,7 @@ def test_update_weights_shares_rollout_recovery_result_before_weight_sync(monkey
         use_fault_tolerance=True,
     )
     actor.rollout_manager = manager
+    actor.genrm_manager = None
 
     class ReachedWeightSync(BaseException):
         pass

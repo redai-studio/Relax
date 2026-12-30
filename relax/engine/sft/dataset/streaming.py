@@ -6,11 +6,12 @@ import asyncio
 import json
 import threading
 import time
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from functools import cached_property
 from numbers import Integral
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from typing import Any
 
 import torch
 
@@ -18,11 +19,13 @@ from relax.engine.sft.dataset.chat_template import (
     _merge_per_sample_kwargs,
     align_glm_sft_media,
     qwen4_chat_messages,
+    render_for_training,
     render_text_chat_batch,
+    render_text_with_postprocessor,
     render_to_text,
-    render_with_loss_mask,
     supports_text_chat_batching,
 )
+from relax.engine.sft.dataset.chat_template_patch import TemplatePostprocessor
 from relax.engine.sft.dataset.completion_stop import SFTCompletionStop
 from relax.engine.sft.dataset.cpt import build_cpt_sample, mask_cpt_media_tokens, render_cpt, truncate_qwen3_5_cpt
 from relax.engine.sft.dataset.glm_chat_template_patch import is_glm_chat_template
@@ -49,6 +52,7 @@ from relax.utils.data.kimi_k3 import (
     make_kimi_k3_sft_request,
 )
 from relax.utils.data.minimax import minimax_image_token_wrappers
+from relax.utils.data.muse_glimmer import muse_glimmer_media_token_wrappers
 from relax.utils.data.qwen4 import qwen4_chat_encoder
 from relax.utils.data.streaming_dataset import CompositeStreamingReader, IndexManager, PrefetchBuffer, StreamingReader
 from relax.utils.env import Envs
@@ -80,9 +84,10 @@ def _resolve_learn_flag(raw: dict, role: str) -> bool:
 
     Ignoring ``loss`` silently trains on turns the dataset explicitly excluded.
     """
-    if "learn" in raw:
+    # Arrow fills missing fields with nulls, including fields renamed by conversation_key_map.
+    if raw.get("learn") is not None:
         return bool(raw["learn"])
-    if "loss" in raw:
+    if raw.get("loss") is not None:
         global _LOSS_FIELD_SEEN
         if not _LOSS_FIELD_SEEN:
             _LOSS_FIELD_SEEN = True
@@ -272,7 +277,7 @@ def _normalize_tool_calls(value: Any) -> list[dict] | None:
     return calls
 
 
-def _apply_conversation_key_map(messages: list[Any], key_map: dict[str, str]) -> list[dict]:
+def apply_conversation_key_map(messages: list[Any], key_map: dict[str, str]) -> list[dict]:
     """Rewrite non-OpenAI message dicts into the ``{role, content}`` shape.
 
     A single flat ``key_map`` covers two distinct renames:
@@ -299,6 +304,9 @@ def _apply_conversation_key_map(messages: list[Any], key_map: dict[str, str]) ->
                 new_v = key_map.get(v, v)
             else:
                 new_v = v
+            # Arrow can fill either the alias or the native field with null.
+            if new_v is None and new_k in ("learn", "loss", "step_loss_mask") and new_k in new:
+                continue
             new[new_k] = new_v
         out.append(new)
     return out
@@ -306,7 +314,6 @@ def _apply_conversation_key_map(messages: list[Any], key_map: dict[str, str]) ->
 
 def _canonicalize_messages(raw_messages: list[dict], *, require_response: bool) -> list[CanonicalMessage]:
     messages: list[CanonicalMessage] = []
-    has_learn = False
     tool_names_by_id = {}
     for raw in raw_messages:
         for tool_call in raw.get("tool_calls") or []:
@@ -338,39 +345,48 @@ def _canonicalize_messages(raw_messages: list[dict], *, require_response: bool) 
                 "type": "function",
                 "function": {"name": call["name"], "arguments": call.get("arguments", {})},
             }
-            normalized_tool_calls = _normalize_tool_calls([tool_call])
-            assert normalized_tool_calls is not None
-            tool_call = normalized_tool_calls[0]
-            learn = _resolve_learn_flag(raw, "assistant")
-            has_learn = has_learn or learn
-            if messages and messages[-1].role == "assistant" and messages[-1].learn == learn:
-                previous = messages[-1]
-                previous.tool_calls = [*(previous.tool_calls or []), tool_call]
-            else:
-                messages.append(CanonicalMessage(role="assistant", content="", learn=learn, tool_calls=[tool_call]))
-            continue
+            call_id = call.get("id", raw.get("tool_call_id", raw.get("id")))
+            if call_id is not None:
+                tool_call["id"] = call_id
+                tool_names_by_id[call_id] = call["name"]
+            raw = {**raw, "tool_call_id": None, "tool_calls": [tool_call]}
+            role, content = "assistant", ""
         if role == "tool_response":
             role = "tool"
         learn = _resolve_learn_flag(raw, role)
-        has_learn = has_learn or learn
+        tool_calls = _normalize_tool_calls(raw.get("tool_calls"))
+        # Do not merge away reasoning or other metadata on a separate call.
+        if (
+            raw["role"] == "tool_call"
+            and messages
+            and messages[-1].role == "assistant"
+            and messages[-1].learn == learn
+            and all(raw.get(key) is None for key in ("reasoning_content", "name", "tools", "response_format"))
+        ):
+            assert tool_calls is not None
+            previous = messages[-1]
+            previous.tool_calls = [*(previous.tool_calls or []), *tool_calls]
+            continue
         tool_call_id = raw.get("tool_call_id")
         messages.append(
             CanonicalMessage(
                 role=role,
                 content=content,
                 learn=learn,
-                tool_calls=_normalize_tool_calls(raw.get("tool_calls")),
+                tool_calls=tool_calls,
                 tool_call_id=tool_call_id,
                 name=raw.get("name") or tool_names_by_id.get(tool_call_id),
                 reasoning_content=raw.get("reasoning_content"),
+                tools=raw.get("tools"),
+                response_format=raw.get("response_format"),
             )
         )
-    if require_response and not has_learn:
+    if require_response and not any(message.learn for message in messages):
         raise ValueError("SFT training row has no assistant/function_call response tokens.")
     return messages
 
 
-def _build_canonical_sample_from_row(
+def build_canonical_sample_from_row(
     row: dict[str, Any],
     *,
     row_index: int,
@@ -386,6 +402,8 @@ def _build_canonical_sample_from_row(
     conversation_key_map: dict[str, str] | None = None,
     assistant_media_tags_as_text: bool = False,
 ) -> CanonicalSample:
+    """Convert one prompt/label or chat row using the SFT dataset's message
+    semantics."""
     prompt = row.get(prompt_key)
     if prompt is None:
         raise ValueError(f"SFT row missing prompt key {prompt_key!r}: available keys={list(row.keys())}")
@@ -402,9 +420,9 @@ def _build_canonical_sample_from_row(
             # (build_messages, _canonicalize_messages) hits the hard-coded
             # OpenAI-format requirements. Shallow-copy the row so we don't
             # mutate the reader's cache.
-            prompt = _apply_conversation_key_map(prompt, conversation_key_map)
+            prompt = apply_conversation_key_map(prompt, conversation_key_map)
             row = {**row, prompt_key: prompt}
-        if "message_loss_mask" in row:
+        if row.get("message_loss_mask") is not None:
             message_mask = row["message_loss_mask"]
             if not isinstance(message_mask, list) or len(message_mask) != len(prompt):
                 raise ValueError("message_loss_mask must have exactly one entry per input message")
@@ -443,7 +461,7 @@ def _build_canonical_sample_from_row(
                 f"{label_key!r}: available keys={list(row.keys())}"
             )
         if isinstance(prompt, list) and conversation_key_map:
-            prompt = _apply_conversation_key_map(prompt, conversation_key_map)
+            prompt = apply_conversation_key_map(prompt, conversation_key_map)
             row = {**row, prompt_key: prompt}
         _validate_multimodal_contract(
             row,
@@ -516,7 +534,7 @@ def apply_oversize_strategy(
     loss_mask: torch.Tensor,
     capacity: int | None,
     strategy: str,
-    custom_fn: Callable[..., Optional[tuple[torch.Tensor, torch.Tensor]]] | None,
+    custom_fn: Callable[..., tuple[torch.Tensor, torch.Tensor] | None] | None,
     idx: int,
     has_multimodal: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -600,7 +618,7 @@ class SFTStreamingDataset:
         prefetch_num_workers: int = 4,
         pad_token_ids: Iterable[int] | None = None,
         oversize_strategy: str = "keep",
-        oversize_custom_fn: Callable[..., Optional[tuple[torch.Tensor, torch.Tensor]]] | None = None,
+        oversize_custom_fn: Callable[..., tuple[torch.Tensor, torch.Tensor] | None] | None = None,
         invalid_multimodal_strategy: str = "error",
         apply_chat_template_kwargs: dict | None = None,
         task_type: str = "causal_lm",
@@ -723,6 +741,12 @@ class SFTStreamingDataset:
         self._error_lock = threading.Lock()
 
         self.reader = _build_reader(path, line_offsets_cache=line_offsets_cache)
+        self._raw_text_sources = getattr(self.reader, "raw_text_sources", frozenset())
+        if self._raw_text_sources:
+            if training_mode != "sft" or task_type != "causal_lm":
+                raise ValueError("Mixed raw_text sources require causal LM SFT mode")
+            if oversize_strategy == "custom" or (capacity is not None and capacity < 2):
+                raise ValueError("Mixed raw_text sources need capacity >= 2 and a built-in oversize strategy")
         self.index_manager = IndexManager(len(self.reader), seed=seed)
 
         self._prefetch: PrefetchBuffer | None = None
@@ -854,12 +878,32 @@ class SFTStreamingDataset:
         if self._prefetch is not None:
             self._prefetch.stop()
 
+    def is_raw_text(self, idx: int) -> bool:
+        return bool(self._raw_text_sources) and self.reader.dataset_id(idx) in self._raw_text_sources
+
+    def _prepare_qwen4_images(self, row: dict[str, Any]) -> dict[str, Any]:
+        """Normalize image columns before checking the multimodal contract."""
+        prompt = row.get(self.prompt_key)
+        image_key = (self.multimodal_keys or {}).get("image")
+        if image_key and row.get(image_key) is not None:
+            images = _as_list(row[image_key])
+            if images is not row[image_key]:
+                row = {**row, image_key: images}
+            # Only a flat question/answer has an unambiguous turn for unmarked images.
+            if images and self.label_key and isinstance(prompt, str) and "<image>" not in prompt:
+                row = {**row, self.prompt_key: "<image>\n" * len(images) + prompt}
+        return row
+
     def get_canonical_sample(self, idx: int, *, row: dict[str, Any] | None = None) -> CanonicalSample:
         if row is None:
             row = self.reader[idx]
+        if self.is_raw_text(idx):
+            return build_cpt_sample(row, prompt_key="text", source_name=self.source_name, row_index=idx)
         if self.training_mode == "cpt" and self.cpt_template != "multimodal":
             return build_cpt_sample(row, prompt_key=self.prompt_key, source_name=self.source_name, row_index=idx)
-        return _build_canonical_sample_from_row(
+        if self.training_mode == "sft" and self.task_type == "causal_lm" and qwen4_chat_encoder(self.tokenizer):
+            row = self._prepare_qwen4_images(row)
+        return build_canonical_sample_from_row(
             row,
             row_index=idx,
             prompt_key=self.prompt_key,
@@ -1105,17 +1149,22 @@ class SFTStreamingDataset:
         """Leave batch errors to the prefetch scheduler and its scalar
         retries."""
         loaded = []
+        results = [None] * len(indices)
         for position, idx in enumerate(indices):
+            if self.is_raw_text(idx):
+                results[position] = self._process_one(idx)
+                continue
             row = self.reader[idx]
             sample = self._canonical_sample_or_skip(idx, row)
             if sample is not None:
                 loaded.append((position, idx, row, sample))
+        if not loaded:
+            return results
         encoded = render_text_chat_batch(
             [sample for _, _, _, sample in loaded],
             tokenizer=self.tokenizer,
             apply_chat_template_kwargs=self.apply_chat_template_kwargs,
         )
-        results = [None] * len(indices)
         for (position, idx, row, sample), encoding in zip(loaded, encoded, strict=True):
             results[position] = self._process_rendered(self._render_sample(idx, row, sample, encoding=encoding))
         return results
@@ -1166,8 +1215,12 @@ class SFTStreamingDataset:
         collect_metric_groups: bool = True,
     ) -> "_RenderedSample | None":
         cpt_rendered_text = None
+        postprocessor = None
         sft_processor_text = None
-        if encoding is not None:
+        raw_text = self.is_raw_text(idx)
+        if raw_text:
+            short_ids, short_mask = render_cpt(sample, tokenizer=self.tokenizer, template="raw")
+        elif encoding is not None:
             short_ids, short_mask = encoding
         elif self.training_mode == "cpt" and self.cpt_template == "multimodal":
             # Generation-only prefixes must never become CPT targets.
@@ -1178,7 +1231,7 @@ class SFTStreamingDataset:
             if effective_kwargs.get("add_generation_prompt") or effective_kwargs.get("add_non_thinking_prefix"):
                 raise ValueError("Multimodal CPT cannot append generation prompts")
             # Use exactly the processor's rendered text, including user turns.
-            text = render_to_text(
+            text, postprocessor = render_text_with_postprocessor(
                 sample, tokenizer=self.tokenizer, apply_chat_template_kwargs=self.apply_chat_template_kwargs
             )
             cpt_rendered_text = text
@@ -1197,7 +1250,7 @@ class SFTStreamingDataset:
                 mask_reasoning=self.loss_mask_reasoning,
             )
         else:
-            short_ids, short_mask = render_with_loss_mask(
+            short_ids, short_mask, postprocessor = render_for_training(
                 sample,
                 tokenizer=self.tokenizer,
                 apply_chat_template_kwargs=self.apply_chat_template_kwargs,
@@ -1207,6 +1260,8 @@ class SFTStreamingDataset:
             )
         n = int(short_ids.shape[0])
         effective_n = n + 1 if self.task_type == "seq_cls" else n
+        if postprocessor is not None:
+            effective_n -= postprocessor.removed_tokens
         if self.capacity is not None and effective_n > self.capacity and self._oversize_strategy == "skip":
             logger.warning(
                 f"SFTStreamingDataset[oversize=skip]: sample idx={idx} length {effective_n} "
@@ -1267,6 +1322,13 @@ class SFTStreamingDataset:
                         "return_tensors": "pt",
                         "add_special_tokens": False,
                     }
+                elif muse_glimmer_media_token_wrappers(self.tokenizer, self._pad_token_ids):
+                    # Muse Glimmer's chat template already emits BOS; suppress duplicate
+                    # special tokens when expanding <|patch|> inside the processor.
+                    processor_kwargs = {
+                        "return_tensors": "pt",
+                        "add_special_tokens": False,
+                    }
         image_refs, image_fallback = self._image_transport.capture(sample.images, idx, self.source_name)
         return _RenderedSample(
             idx=idx,
@@ -1275,6 +1337,7 @@ class SFTStreamingDataset:
             short_mask=short_mask,
             rendered_text=rendered_text,
             total_length=effective_n,
+            postprocessor=postprocessor,
             classification_label=self.get_classification_label(idx, row=row),
             processor_kwargs=processor_kwargs,
             image_refs=image_refs,
@@ -1339,7 +1402,7 @@ class SFTStreamingDataset:
             sample,
             metadata={**sample.metadata, "apply_chat_template_kwargs": {**per_sample, "truncation": False}},
         )
-        full_ids, _ = render_with_loss_mask(
+        full_ids, _, _ = render_for_training(
             untruncated,
             tokenizer=self.tokenizer,
             apply_chat_template_kwargs=self.apply_chat_template_kwargs,
@@ -1355,18 +1418,21 @@ class SFTStreamingDataset:
         prompt_ids: Any | None,
         mm_inputs: dict[str, Any] | None,
     ) -> ProcessedSample | None:
+        raw_text = self.is_raw_text(rendered.idx)
         precomputed_mask = None
         if mm_inputs is not None and KIMI_K3_SFT_LOSS_MASK in mm_inputs:
             mm_inputs = dict(mm_inputs)
             precomputed_mask = mm_inputs.pop(KIMI_K3_SFT_LOSS_MASK)
             mm_inputs = mm_inputs or None
         tokens = rendered.short_ids if prompt_ids is None else _to_long_tensor(prompt_ids)
+        multimodal_cpt = (
+            self.training_mode == "cpt" and self.cpt_template == "multimodal" and self.task_type != "seq_cls"
+        )
         if self.task_type == "seq_cls":
             loss_mask = torch.zeros_like(tokens)
-        elif self.training_mode == "cpt" and self.cpt_template == "multimodal":
-            # Video processors may insert timestamps and delimiters, so CPT must
-            # mask the expanded sequence directly without SFT span alignment.
-            loss_mask = mask_cpt_media_tokens(tokens, self.tokenizer, self._pad_token_ids)
+        elif multimodal_cpt:
+            # Defer supervision until template-only separators have been removed.
+            loss_mask = torch.zeros_like(tokens) if rendered.postprocessor is not None else None
         elif prompt_ids is None:
             loss_mask = rendered.short_mask
         elif self._sft_adapter is not None and self._sft_adapter.has_image_offsets(mm_inputs):
@@ -1382,10 +1448,11 @@ class SFTStreamingDataset:
                 expanded_ids=tokens,
                 pad_token_ids=self._pad_token_ids,
                 media_token_wrappers=self._minimax_image_wrappers
-                or _gemma4_media_token_wrappers(self.tokenizer, self._pad_token_ids),
+                or _gemma4_media_token_wrappers(self.tokenizer, self._pad_token_ids)
+                or muse_glimmer_media_token_wrappers(self.tokenizer, self._pad_token_ids),
                 require_media_wrappers=bool(self._minimax_image_wrappers),
             )
-        if self.require_response and self.task_type == "causal_lm" and not raw_text_concat_enabled():
+        if not raw_text and self.require_response and self.task_type == "causal_lm" and not raw_text_concat_enabled():
             template_kwargs = _merge_per_sample_kwargs(
                 rendered.sample, self.apply_chat_template_kwargs, self.tokenizer
             )
@@ -1399,6 +1466,14 @@ class SFTStreamingDataset:
                 tokens, loss_mask = self._glm_completion_stop.ensure_supervised(
                     rendered.sample, tokens, loss_mask, self.tokenizer
                 )
+        if rendered.postprocessor is not None:
+            tokens, loss_mask, mm_inputs = rendered.postprocessor.finalize(
+                tokens, loss_mask, mm_inputs, self.tokenizer
+            )
+        if multimodal_cpt:
+            # Processors can insert timestamps or delimiters. Mask the final
+            # sequence directly, without SFT span alignment.
+            loss_mask = mask_cpt_media_tokens(tokens, self.tokenizer, self._pad_token_ids)
         untruncated_tokens = tokens
         prompt_capacity = self.capacity
         if self.task_type == "seq_cls":
@@ -1422,7 +1497,17 @@ class SFTStreamingDataset:
         if result is None:
             return None
         tokens, loss_mask = result
-        if self._sft_adapter is not None and tokens is not untruncated_tokens:
+        # Causal alignment drops position zero, even if truncation left a target there.
+        if (
+            not raw_text
+            and self.require_response
+            and self.task_type == "causal_lm"
+            and qwen4_chat_encoder(self.tokenizer) is not None
+            and not raw_text_concat_enabled()
+            and not loss_mask[1:].any()
+        ):
+            raise ValueError(f"Qwen4 SFT row {rendered.idx} has no supervised assistant tokens")
+        if not raw_text and self._sft_adapter is not None and tokens is not untruncated_tokens:
             self._sft_adapter.validate_truncation(untruncated_tokens, tokens, mm_inputs)
         if self.task_type == "seq_cls":
             sentinel = torch.tensor(
@@ -1443,7 +1528,7 @@ class SFTStreamingDataset:
                     "Increase capacity or use oversize_strategy='skip' to keep image tokens and features aligned."
                 )
         n = int(tokens.shape[0])
-        if self.training_mode == "cpt" and n < 2:
+        if (raw_text or self.training_mode == "cpt") and n < 2:
             raise ValueError(f"CPT row idx={rendered.idx} has fewer than two tokens after truncation")
         mm_inputs, image_refs_descriptor = self._image_transport.split(mm_inputs, rendered, self.source_name)
         return ProcessedSample(
@@ -1512,6 +1597,7 @@ class _RenderedSample:
     rendered_text: str | None
     total_length: int
     classification_label: torch.Tensor | None
+    postprocessor: TemplatePostprocessor | None = None
     processor_kwargs: dict[str, Any] | None = None
     image_refs: list[str] | None = None
     # Inline payload could not be expressed as file references and the
@@ -1552,7 +1638,7 @@ def _expand_loss_mask_via_alignment(
     short_mask: torch.Tensor,
     expanded_ids: torch.Tensor,
     pad_token_ids: frozenset[int],
-    media_token_wrappers: dict[int, tuple[int, int]] | None = None,
+    media_token_wrappers: dict[int, tuple[int, int] | tuple[int, int, bool]] | None = None,
     require_media_wrappers: bool = False,
 ) -> torch.Tensor:
     if short_ids.dim() != 1 or short_mask.dim() != 1 or expanded_ids.dim() != 1:
@@ -1572,12 +1658,22 @@ def _expand_loss_mask_via_alignment(
         e_tok = e[j]
         wrapper = (media_token_wrappers or {}).get(s_tok)
         if wrapper is not None and e_tok == wrapper[0]:
+            allow_interleaved = len(wrapper) >= 3 and bool(wrapper[2])
             j += 1
-            media_start = j
-            while j < n_long and e[j] == s_tok:
-                j += 1
-            if j == media_start or j >= n_long or e[j] != wrapper[1]:
-                raise ValueError("SFT media alignment requires a nonempty image run and matching end token")
+            if allow_interleaved:
+                saw_media_tok = False
+                while j < n_long and e[j] != wrapper[1]:
+                    if e[j] == s_tok:
+                        saw_media_tok = True
+                    j += 1
+                if not saw_media_tok or j >= n_long or e[j] != wrapper[1]:
+                    raise ValueError("SFT media alignment requires a nonempty media run and matching end token")
+            else:
+                run_start = j
+                while j < n_long and e[j] == s_tok:
+                    j += 1
+                if j == run_start or j >= n_long or e[j] != wrapper[1]:
+                    raise ValueError("SFT media alignment requires a nonempty image run and matching end token")
             j += 1
             i += 1
             continue
@@ -1615,7 +1711,7 @@ def pack_samples_for_tq(
     sample_weights: list[float] | None = None,
     *,
     force_image_refs_field: bool = False,
-) -> Optional[dict]:
+) -> dict | None:
     if not samples:
         return None
     tokens = [s.tokens for s in samples]

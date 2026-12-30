@@ -16,6 +16,7 @@ from sglang_router.launch_router import RouterArgs
 from relax.algorithms import get_algorithm, list_algorithm_names
 from relax.backends.sglang.arguments import sglang_parse_args
 from relax.backends.sglang.arguments import validate_args as sglang_validate_args
+from relax.core.node_group_affinity import genrm_elastic_enabled
 from relax.engine.sft.data_pipeline_config import configure_sft_data_pipeline
 from relax.engine.sft.runtime import is_dpo_mode, is_offline_mode, is_sft_mode
 from relax.utils import device as device_utils
@@ -198,6 +199,42 @@ def _add_fp16_optimizer_arguments(parser):
     return parser
 
 
+_FP8_TARGETS = ("attention", "routed-experts")
+_MOK_TRANSPORT = ("bf16", "dispatch", "combine", "both")
+_MOK_STEP_HOOK = "relax.backends.megatron.fp8.mok_hybrid.before_step"
+
+
+def _add_fp8_target_arguments(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_argument_group("Module-level FP8")
+    group.add_argument(
+        "--fp8-target-modules",
+        nargs="+",
+        choices=_FP8_TARGETS,
+        help="Restrict tensorwise FP8 HYBRID to attention projections and/or MoK routed experts on a BF16 model.",
+    )
+    group.add_argument(
+        "--mok-fp8-transport",
+        choices=_MOK_TRANSPORT,
+        default="bf16",
+        help="Select which MoK transfers use FP8. By default both directions use BF16.",
+    )
+    group.add_argument(
+        "--mok-fp8-direct",
+        action="store_true",
+        help="Pack dispatched FP8 inputs directly into the expert GEMM layout.",
+    )
+    group.add_argument(
+        "--mok-fp8-fuse-fc1",
+        action="store_true",
+        help="Fuse SwiGLU into the MoK forward FC1 epilogue.",
+    )
+    group.add_argument(
+        "--mok-fp8-overlap-dx-dw",
+        action="store_true",
+        help="Overlap MoK input and weight gradient computation in eager mode.",
+    )
+
+
 def get_slime_extra_args_provider(add_custom_arguments=None):
     def add_slime_arguments(parser):
         # Ray
@@ -299,9 +336,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             )
             parser.add_argument(
                 "--polling-mode",
-                type=bool,
-                default=True,
-                help="Use polling for get metadata",
+                default=None,
+                help=argparse.SUPPRESS,
             )
             parser.add_argument(
                 "--num-iters-per-train-update",
@@ -423,6 +459,14 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 choices=["thd", "bshd"],
                 default="thd",
                 help="The qkv layout for Megatron backend.",
+            )
+            # Pinned Megatron-LM parsers exclude this TransformerConfig field from CLI generation;
+            # drop this registration once all supported CUDA/ROCm/NPU pins expose it natively.
+            reset_arg(
+                parser,
+                "--disable-parameter-transpose-cache",
+                action="store_true",
+                help="Recompute low-precision weight transposes instead of caching them across microbatches.",
             )
             qsa_coeff_option = "--qsa-indexer-loss-coeff"
             if qsa_coeff_option in parser._option_string_actions:
@@ -609,7 +653,11 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "--no-recompute-loss-function-use-reentrant to use the recommended non-reentrant implementation.",
             )
             parser.add_argument(
-                "--log-probs-chunk-size", type=int, default=-1, help="Chunk size to compute log probs to save memory"
+                "--log-probs-chunk-size",
+                type=int,
+                default=-1,
+                help="Rows per log-probability chunk. With RELAX_RL_SELECTIVE_LOGITS, this also bounds "
+                "each LM head projection (1024 rows for non-positive values).",
             )
             parser.add_argument(
                 "--sft-logits-chunk-size",
@@ -617,8 +665,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 default=1024,
                 help="SFT only: chunk size for the lm_head + CE matmul under "
                 "sft_loss_function_chunked (avoids materializing full [B,S,V/TP] logits). "
-                "Independent from --log-probs-chunk-size, which only chunks the post-logits "
-                "log_prob reduce used by RL paths and SFT eval (PPL).",
+                "Independent from --log-probs-chunk-size.",
             )
             parser.add_argument(
                 "--sft-chunked-logits",
@@ -935,6 +982,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser = _add_fp16_optimizer_arguments(parser)
+            _add_fp8_target_arguments(parser)
             return parser
 
         # rollout
@@ -974,6 +1022,17 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                     "The name of the model, this is used to convert the megatron weights into huggingface format. "
                     "If not set, we will use `type(AutoConfig.from_pretrained(args.hf_checkpoint)).__name__.lower()` as model_name. "
                     "Also, sometimes this will help alleviate the bug that transformers cannot find certain model."
+                ),
+            )
+            parser.add_argument(
+                "--rollout-max-resamples",
+                type=_nonnegative_int,
+                default=1,
+                help=(
+                    "Maximum additional attempts per native, non-PD generation, shared across router "
+                    "call_upstream_request_error, httpx.ReadError, and httpx.RemoteProtocolError. "
+                    "Requires worker acknowledgment of the previous RID's abort. "
+                    "Defaults to 1. Set to 0 to disable resampling."
                 ),
             )
             parser.add_argument(
@@ -1185,6 +1244,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 action="store_true",
                 help="Omit Qwen3.8/Qwen4 per-layer embeddings from training, rollout and weight loading. "
                 "Requires Megatron without FSDP. Disables whole-checkpoint page-cache warmup.",
+            )
+            parser.add_argument(
+                "--rollout-load-frozen-ple-from-hf",
+                action="store_true",
+                help="Load frozen Qwen PLE tables from the HF checkpoint on rollout. "
+                "Skip them only after the first successful full sync to each rollout engine.",
             )
             parser.add_argument(
                 "--qwen-ple-skip-frozen-sync",
@@ -1962,6 +2027,14 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
 
+            parser.add_argument(
+                "--eval-rollout-start-ratio",
+                type=float,
+                default=None,
+                help="Fraction of eval samples to finish before admitting training rollout. "
+                "0 starts immediately, 1 waits for eval. Defaults to 0 for supported Agentic runs and 1 otherwise.",
+            )
+
             # change the default value of eval_interval from Megatron to None
             _add_step_or_epoch_interval(parser, "--eval-interval")
 
@@ -2097,6 +2170,9 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             reset_arg(parser, "--save", type=str, default=None)
             _add_step_or_epoch_interval(parser, "--save-interval")
             reset_arg(parser, "--async-save", action="store_true")
+            # Megatron disables --async-save unless a persistent checkpoint worker is
+            # requested; this port's parser snapshot predates the flag, so add it here.
+            reset_arg(parser, "--use-persistent-ckpt-worker", action="store_true", default=False)
             parser.add_argument(
                 "--save-lora-only",
                 action="store_true",
@@ -2571,6 +2647,23 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
 
             return parser
 
+        def add_swanlab_arguments(parser):
+            parser.add_argument(
+                "--use-swanlab",
+                action="store_true",
+                help="Send buffered metrics to SwanLab from the metrics service. Requires the optional swanlab SDK.",
+            )
+            parser.add_argument("--swanlab-project")
+            parser.add_argument("--swanlab-experiment-name")
+            parser.add_argument("--swanlab-dir", help="Directory for SwanLab run logs.")
+            parser.add_argument(
+                "--swanlab-mode",
+                choices=("offline", "local", "online", "cloud"),
+                default="offline",
+                help="Local mode requires swanlab[dashboard]. Set SWANLAB_API_KEY for online runs.",
+            )
+            return parser
+
         # apprise
         def add_apprise_arguments(parser):
             parser.add_argument(
@@ -2933,6 +3026,22 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="genRM model path. If set to None, genRM will not be enabled.",
             )
             parser.add_argument(
+                "--genrm-elastic",
+                action="store_true",
+                help="Allow dynamically adding frozen GenRM replicas on extra Ray GPUs.",
+            )
+            parser.add_argument(
+                "--genrm-elastic-config",
+                type=json.loads,
+                default=None,
+                help=(
+                    "Optional JSON overrides for elastic GenRM replicas. "
+                    "Supply num_gpus_per_engine, engine_config, or both. "
+                    "Omitted fields inherit from the fixed GenRM instance. "
+                    """Example: '{"num_gpus_per_engine": 4, "engine_config": {"mem_fraction_static": 0.8}}'."""
+                ),
+            )
+            parser.add_argument(
                 "--genrm-num-gpus",
                 type=int,
                 default=1,
@@ -2978,7 +3087,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                     "model_path (str, required), num_gpus (int, required), "
                     "num_gpus_per_engine (int, optional, defaults to --genrm-num-gpus-per-engine), "
                     "engine_config (dict, optional, defaults to --genrm-engine-config), "
-                    "sampling_config (dict, optional, defaults to --genrm-sampling-config). "
+                    "sampling_config (dict, optional, defaults to --genrm-sampling-config), "
+                    "elastic_config (dict, optional, overrides --genrm-elastic-config for this instance). "
                     'Example: \'{"quality": {"model_path": "/a", "num_gpus": 4}, '
                     '"safety": {"model_path": "/b", "num_gpus": 4}}\'. '
                     "When set, this takes priority over --genrm-model-path (and the latter is ignored "
@@ -3201,6 +3311,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
         parser = add_wandb_arguments(parser)
         parser = add_tensorboard_arguments(parser)
         parser = add_clearml_arguments(parser)
+        parser = add_swanlab_arguments(parser)
         parser = add_apprise_arguments(parser)
         parser = add_metrics_service_arguments(parser)
         parser = add_router_arguments(parser)
@@ -3433,11 +3544,41 @@ def _parse_args_impl(add_custom_arguments=None, *, model_source=None):
     ):
         raise ValueError("--colocate-expert-weight-routing requires colocated Megatron Bridge training")
 
+    if getattr(args, "rollout_load_frozen_ple_from_hf", False):
+        _validate_rollout_ple_from_hf(args)
+
     # Only fully-async mode relies on the newer TransferQueue streaming sampler.
     if args.fully_async:
         check_transfer_queue_version()
 
     return args
+
+
+def _validate_rollout_ple_from_hf(args: argparse.Namespace) -> None:
+    option = "--rollout-load-frozen-ple-from-hf"
+    if args.train_backend != "megatron" or args.megatron_to_hf_mode != "bridge" or not args.colocate:
+        raise ValueError(f"{option} requires colocated Megatron Bridge weight updates")
+    if args.rollout_external or args.lora_rank or args.hybrid or args.fully_async:
+        raise ValueError(f"{option} requires native colocated policy updates without LoRA")
+    if getattr(args, "use_megatron_fsdp", False) or getattr(args, "use_torch_fsdp2", False):
+        raise ValueError(f"{option} does not support FSDP")
+    if args.disable_qwen_ple or args.qwen_ple_skip_frozen_sync:
+        raise ValueError(f"{option} conflicts with --disable-qwen-ple and --qwen-ple-skip-frozen-sync")
+
+    train_env = args.train_env_vars or {}
+    for key in ("QWEN38_PLE_CPU_OFFLOAD", "QWEN4_EXP_PLE_CPU_OFFLOAD"):
+        if str(train_env.get(key, os.getenv(key, "0"))).strip().lower() not in {"0", "false", "no", "off"}:
+            raise ValueError(f"{option} requires {key}=0")
+
+    from relax.backends.megatron.checkpoint import _is_hf_checkpoint, _select_hf_load_source, is_megatron_checkpoint
+
+    # An explicit Megatron step does not require a latest-iteration tracker.
+    if getattr(args, "ckpt_step", None) or (args.load and is_megatron_checkpoint(args.load)):
+        return
+    load_path = args.load if args.load and _is_hf_checkpoint(args.load) else None
+    actor_source = _select_hf_load_source(args, load_path)
+    if os.path.realpath(actor_source) != os.path.realpath(args.hf_checkpoint):
+        raise ValueError(f"{option} requires the actor to load --hf-checkpoint")
 
 
 def _resolve_eval_datasets(args) -> list[EvalDatasetConfig]:
@@ -3488,6 +3629,81 @@ _MTP_ONLY_PARAM_PATTERN = r"(^|\.)mtp(\.|$)"
 
 
 _GENRM_DEFAULT_INSTANCE_KEY = "__default__"
+_GENRM_ELASTIC_PLACEMENT_FIELDS = {
+    "tp_size",
+    "nnodes",
+    "node_rank",
+    "host",
+    "port",
+    "nccl_port",
+    "dist_init_addr",
+    "base_gpu_id",
+    "gpu_id_step",
+}
+
+
+def _parse_genrm_elastic_config(config: object, name: str) -> dict:
+    if config is None:
+        return {}
+    if not isinstance(config, dict):
+        raise ValueError(f"{name} must be a JSON object.")
+
+    unknown = config.keys() - {"num_gpus_per_engine", "engine_config"}
+    if unknown:
+        raise ValueError(f"Unknown fields in {name}: {', '.join(sorted(unknown))}.")
+    if "num_gpus_per_engine" in config:
+        width = config["num_gpus_per_engine"]
+        if type(width) is not int or width <= 0:
+            raise ValueError(f"{name}.num_gpus_per_engine must be a positive integer.")
+
+    engine_config = config.get("engine_config", {})
+    if not isinstance(engine_config, dict):
+        raise ValueError(f"{name}.engine_config must be a JSON object.")
+    reserved = engine_config.keys() & (
+        _GENRM_ELASTIC_PLACEMENT_FIELDS | {"model_path", "tokenizer_path", "revision", "tokenizer_revision"}
+    )
+    if reserved:
+        raise ValueError(f"{name}.engine_config cannot override these fields: {', '.join(sorted(reserved))}.")
+    return config
+
+
+def _resolve_genrm_elastic_config(
+    instance: dict, defaults: dict, overrides: dict, args: argparse.Namespace, name: str, *, enabled: bool
+) -> dict | None:
+    width = overrides.get("num_gpus_per_engine", defaults.get("num_gpus_per_engine"))
+    engine_overrides = {**defaults.get("engine_config", {}), **overrides.get("engine_config", {})}
+    if not enabled and width is None and not engine_overrides:
+        return None
+    if width is None:
+        width = instance["num_gpus_per_engine"]
+    if type(width) is not int or width <= 0:
+        raise ValueError(f"{name}.num_gpus_per_engine must be a positive integer.")
+    gpus_per_node = args.num_gpus_per_node
+    if gpus_per_node <= 0:
+        raise ValueError("--num-gpus-per-node must be positive for elastic GenRM.")
+    if width > gpus_per_node and width % gpus_per_node:
+        raise ValueError(f"{name} spans multiple nodes and requires a multiple of {gpus_per_node} GPUs per engine.")
+
+    # Placement fields describe the fixed engine. Derive them from the new placement group.
+    engine_config = {
+        key: value for key, value in instance["engine_config"].items() if key not in _GENRM_ELASTIC_PLACEMENT_FIELDS
+    }
+    engine_config.update(engine_overrides)
+
+    # GenRM never receives policy weight updates, so each replica must load its checkpoint.
+    if str(engine_config.get("load_format", "auto")).lower() == "dummy":
+        raise ValueError(f"{name} cannot use load_format=dummy for a frozen GenRM replica.")
+
+    # SGLang v1 counts independent DP ranks separately. GenRM owns its topology
+    # even when other rollout settings are inherited.
+    if engine_config.get("pp_size", 1) != 1:
+        raise ValueError(f"{name} requires pp_size=1 because all {width} reserved GPUs are used for TP.")
+    if engine_config.get("dp_size", 1) != 1:
+        raise ValueError(f"{name} requires dp_size=1. Use attn_dp_size for attention DP.")
+    attn_dp = engine_config.get("attn_dp_size", 1)
+    if type(attn_dp) is not int or attn_dp <= 0 or width % attn_dp:
+        raise ValueError(f"{name}.engine_config.attn_dp_size must be a positive divisor of TP size {width}.")
+    return {"num_gpus_per_engine": width, "engine_config": engine_config}
 
 
 def _resolve_genrm_instances(args) -> dict:
@@ -3496,10 +3712,16 @@ def _resolve_genrm_instances(args) -> dict:
 
     Returns an empty dict if genRM is not enabled at all. Each spec has keys
     ``model_path``, ``num_gpus``, ``num_gpus_per_engine``, ``engine_config``,
-    ``sampling_config``.
+    ``sampling_config``, and ``elastic_config``.
     """
+    elastic_defaults = _parse_genrm_elastic_config(
+        getattr(args, "genrm_elastic_config", None), "--genrm-elastic-config"
+    )
     instances = args.genrm_instances
+    elastic_enabled = genrm_elastic_enabled(args)
     if getattr(args, "genrm_backend", "model") == "rollout":
+        if elastic_enabled or elastic_defaults:
+            raise ValueError("--genrm-backend rollout cannot configure dedicated elastic GenRM replicas.")
         if instances is not None or args.genrm_model_path is not None or args.genrm_engine_config is not None:
             raise ValueError("--genrm-backend rollout cannot configure a dedicated GenRM engine.")
         if not args.fully_async or args.hybrid or args.train_backend != "megatron":
@@ -3538,27 +3760,35 @@ def _resolve_genrm_instances(args) -> dict:
                     "Each genRM instance must explicitly state its GPU budget "
                     "(no implicit even split across instances)."
                 )
-            resolved[key] = {
+            instance = {
                 "model_path": spec["model_path"],
                 "num_gpus": spec["num_gpus"],
                 "num_gpus_per_engine": spec.get("num_gpus_per_engine") or args.genrm_num_gpus_per_engine,
                 "engine_config": spec.get("engine_config", args.genrm_engine_config) or {},
                 "sampling_config": spec.get("sampling_config", args.genrm_sampling_config) or {},
             }
+            name = f"--genrm-instances[{key!r}].elastic_config"
+            overrides = _parse_genrm_elastic_config(spec.get("elastic_config"), name)
+            instance["elastic_config"] = _resolve_genrm_elastic_config(
+                instance, elastic_defaults, overrides, args, name, enabled=elastic_enabled
+            )
+            resolved[key] = instance
         return resolved
 
     if args.genrm_model_path is None:
         return {}
 
-    return {
-        _GENRM_DEFAULT_INSTANCE_KEY: {
-            "model_path": args.genrm_model_path,
-            "num_gpus": args.genrm_num_gpus,
-            "num_gpus_per_engine": args.genrm_num_gpus_per_engine,
-            "engine_config": args.genrm_engine_config or {},
-            "sampling_config": args.genrm_sampling_config or {},
-        }
+    instance = {
+        "model_path": args.genrm_model_path,
+        "num_gpus": args.genrm_num_gpus,
+        "num_gpus_per_engine": args.genrm_num_gpus_per_engine,
+        "engine_config": args.genrm_engine_config or {},
+        "sampling_config": args.genrm_sampling_config or {},
     }
+    instance["elastic_config"] = _resolve_genrm_elastic_config(
+        instance, elastic_defaults, {}, args, "--genrm-elastic-config", enabled=elastic_enabled
+    )
+    return {_GENRM_DEFAULT_INSTANCE_KEY: instance}
 
 
 def _validate_genrm_resource_config(args, instance_specs: dict) -> None:
@@ -3846,7 +4076,7 @@ def validate_save_lora_only_args(args) -> None:
         incompatible.append("--no-save-optim")
     if args.no_save_rng:
         incompatible.append("--no-save-rng")
-    if args.fp8:
+    if args.fp8 or getattr(args, "fp8_target_modules", None):
         incompatible.append("--fp8")
     if args.fp16:
         incompatible.append("--fp16")
@@ -3995,7 +4225,7 @@ def _declares_non_language_encoder(hf_checkpoint: str) -> bool | None:
 
     try:
         config = get_hf_config(hf_checkpoint)
-    except Exception as e:  # noqa: BLE001 - best-effort probe, never fatal
+    except Exception as e:  # best-effort probe, never fatal
         logger.warning("Could not read HF config at %s to check for a vision tower: %s", hf_checkpoint, e)
         return None
     return any(getattr(config, key, None) is not None for key in ("vision_config", "audio_config"))
@@ -4449,6 +4679,57 @@ def _configure_rollout_only_gpus(args: argparse.Namespace) -> None:
     args.colocate = False
 
 
+def _resolve_fp8_targets(args: argparse.Namespace) -> None:
+    """Consume the FP8 format before Megatron can enable global autocast or FP8
+    parameter storage."""
+    if any(key.startswith("qwen38_fp8_") for key in vars(args)):
+        raise ValueError("qwen38_fp8_* settings were removed. Use --fp8-target-modules and --mok-fp8-* instead.")
+    targets = getattr(args, "fp8_target_modules", None)
+    transport = getattr(args, "mok_fp8_transport", "bf16")
+    switches = ("mok_fp8_direct", "mok_fp8_fuse_fc1", "mok_fp8_overlap_dx_dw")
+    for key in switches:
+        if not isinstance(getattr(args, key, False), bool):
+            raise ValueError(f"{key} must be a boolean")
+    if transport not in _MOK_TRANSPORT:
+        raise ValueError(f"Unsupported --mok-fp8-transport: {transport}")
+    if targets is not None and (
+        not isinstance(targets, list)
+        or not targets
+        or any(target not in _FP8_TARGETS for target in targets)
+        or len(targets) != len(set(targets))
+    ):
+        raise ValueError(f"--fp8-target-modules expects distinct entries from {_FP8_TARGETS}")
+    routed = "routed-experts" in (targets or ())
+    if not routed and (transport != "bf16" or any(getattr(args, key, False) for key in switches)):
+        raise ValueError("--mok-fp8-* options require --fp8-target-modules routed-experts")
+    hook = getattr(args, "custom_megatron_before_train_step_hook_path", None)
+    if not routed and hook == _MOK_STEP_HOOK:
+        raise ValueError("The MoK FP8 hook requires the routed-experts target")
+    if not targets:
+        return
+    if args.train_backend != "megatron" or args.megatron_to_hf_mode != "bridge" or args.custom_model_provider_path:
+        raise ValueError("--fp8-target-modules requires the built-in Megatron Bridge provider")
+    # Megatron parses --fp8-format into fp8. Revalidation sees the scoped value instead.
+    fp8_format = args.fp8 if args.fp8 is not None else getattr(args, "fp8_target_format", None)
+    if not args.bf16 or fp8_format != "hybrid" or args.fp8_recipe != "tensorwise":
+        raise ValueError("--fp8-target-modules requires --bf16 --fp8-format hybrid --fp8-recipe tensorwise")
+    if args.fp4 or args.fp4_param_gather or args.fp8_param_gather or args.te_precision_config_file:
+        raise ValueError("Module-level FP8 requires BF16 parameters without FP4 or a separate TE precision config")
+    if routed:
+        if args.mtp_only_training:
+            raise ValueError("--mtp-only-training freezes decoder experts, which FP8 MoK requires to be trainable")
+        if args.moe_megakernel_backend != "mok" or not args.use_megatron_fsdp:
+            raise ValueError("FP8 routed-experts requires --moe-megakernel-backend mok and --use-megatron-fsdp")
+        if args.mok_fp8_direct and transport not in ("dispatch", "both"):
+            raise ValueError("--mok-fp8-direct requires --mok-fp8-transport dispatch or both")
+        if hook not in (None, _MOK_STEP_HOOK):
+            raise ValueError("FP8 routed-experts conflicts with the configured before-train-step hook")
+        args.custom_megatron_before_train_step_hook_path = _MOK_STEP_HOOK
+
+    # MoK MFSDP requires fp8=None. The requested format belongs only to the selected modules.
+    args.fp8_target_format, args.fp8 = fp8_format, None
+
+
 def relax_validate_args(args):
     if getattr(args, "disable_qwen_ple", False):
         if (
@@ -4815,36 +5096,9 @@ def relax_validate_args(args):
         if args.log_probs_max_tokens_per_gpu is None:
             args.log_probs_max_tokens_per_gpu = args.max_tokens_per_gpu
 
-        data_pad_size_multiplier = args.data_pad_size_multiplier
-        assert data_pad_size_multiplier > 0, "--data-pad-size-multiplier must be positive."
-        tp_size = getattr(args, "tensor_model_parallel_size", 1)
-        local_pad_size = tp_size * data_pad_size_multiplier
-        for name in ("max_tokens_per_gpu", "log_probs_max_tokens_per_gpu"):
-            token_budget = getattr(args, name)
-            assert token_budget > 0, f"--{name.replace('_', '-')} must be positive."
-            assert token_budget % local_pad_size == 0, (
-                f"--{name.replace('_', '-')} ({token_budget}) must be divisible by tensor_model_parallel_size * "
-                f"--data-pad-size-multiplier ({tp_size} * {data_pad_size_multiplier} = {local_pad_size}) so data "
-                "padding does not exceed the configured per-GPU token budget."
-            )
+        from relax.utils.data.packing import validate_token_budgets
 
-        # The token-budget sampler always emits at least one sample per micro-batch,
-        # even if that single sample exceeds the budget (otherwise the stream stalls).
-        # So the per-GPU token budget (max_tokens_per_gpu * context_parallel_size,
-        # since a sequence is split across CP ranks) must be able to hold the longest
-        # possible single sample (rollout_max_context_len). Otherwise an over-long
-        # sample produces an oversized micro-batch that OOMs mid-training.
-        max_ctx_len = args.rollout_max_context_len
-        if max_ctx_len is not None:
-            cp_size = getattr(args, "context_parallel_size", 1)
-            token_budget = args.max_tokens_per_gpu * cp_size
-            if token_budget < max_ctx_len and not getattr(args, "dynamic_context_parallel", False):
-                raise ValueError(
-                    f"max_tokens_per_gpu * context_parallel_size ({args.max_tokens_per_gpu} * {cp_size} = "
-                    f"{token_budget}) must be >= rollout_max_context_len ({max_ctx_len}); otherwise a single "
-                    f"over-long sample forms an oversized micro-batch and OOMs. Increase max_tokens_per_gpu "
-                    f"(or context_parallel_size), or reduce rollout_max_context_len."
-                )
+        validate_token_budgets(args)
 
     if args.eps_clip_high is None:
         args.eps_clip_high = args.eps_clip
@@ -5151,6 +5405,13 @@ def relax_validate_args(args):
     if args.eval_function_path is None:
         args.eval_function_path = args.rollout_function_path
 
+    if getattr(args, "eval_rollout_start_ratio", None) is not None:
+        from relax.engine.rollout.eval_overlap import eval_rollout_start_ratio
+
+        if is_offline:
+            raise ValueError("--eval-rollout-start-ratio applies to online RL only")
+        eval_rollout_start_ratio(args)
+
     if not is_offline:
         validate_update_schedule(args)
 
@@ -5214,6 +5475,15 @@ def relax_validate_args(args):
         args.use_routing_replay = True
 
     apply_custom_config_overrides(args)
+    _resolve_fp8_targets(args)
+
+    if args.use_swanlab and not args.use_metrics_service:
+        raise ValueError("--use-swanlab requires --use-metrics-service")
+
+    if getattr(args, "polling_mode", None) is not None:
+        logger.warning("--polling-mode is deprecated and will be removed in 0.3.0. Polling is always enabled.")
+    args.polling_mode = True
+
     if args.sft_dp_balance_strategy not in ("kk", "lpt"):
         raise ValueError("--sft-dp-balance-strategy must be kk or lpt")
     if args.sft_dp_balance_strategy == "lpt" and (

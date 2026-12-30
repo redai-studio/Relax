@@ -6,18 +6,12 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from packaging.version import Version
-
-
-sglang = pytest.importorskip("sglang")
-if Version(sglang.__version__) < Version("1.0.0"):
-    pytest.skip("Requires SGLang v1", allow_module_level=True)
-else:
-    from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
-    from sglang.srt.mem_cache.memory_pool import MambaPool
-    from sglang.srt.mem_cache.ple_state_pool import NGramPool, ShortConvPool
-    from sglang.srt.mem_cache.pool_host.mamba import ALLOC_MEMORY_FUNCS, MambaPoolHost
-    from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
+from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
+from sglang.srt.mem_cache.memory_pool import MambaPool
+from sglang.srt.mem_cache.ple_state_pool import NGramPool, ShortConvPool
+from sglang.srt.mem_cache.pool_host.mamba import ALLOC_MEMORY_FUNCS, MambaPoolHost
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
+from sglang.srt.mem_cache.storage.npu_memcache import NpuMemcacheStore
 
 
 def make_host(*, side_states=True):
@@ -186,8 +180,6 @@ def test_whole_page_short_read_is_rejected_before_writing():
 
 
 def test_mamba_legacy_store_rejects_ple_before_writing() -> None:
-    from sglang.srt.mem_cache.storage.npu_memcache import NpuMemcacheStore
-
     device, host = make_host()
     host.backup_from_device_all_layer(device, torch.tensor([0, 3]), torch.tensor([1, 4]), "kernel_ascend")
     store = object.__new__(NpuMemcacheStore)

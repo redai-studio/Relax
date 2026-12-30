@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Native DeepSeek-V4.1 multimodal SFT inputs from a trusted local
+"""Native DeepSeek-V4.1 SFT and generation inputs from a trusted local
 checkpoint."""
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ import os
 import runpy
 from bisect import bisect_right
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
@@ -32,6 +32,8 @@ def load_tokenizer(name_or_path: str, config: dict, **kwargs: Any) -> Any:
 
     register_hf_config()
     tokenizer = AutoTokenizer.from_pretrained(name_or_path, **kwargs)
+    if kwargs.get("trust_remote_code") and (Path(name_or_path) / "encoding/encoding.py").is_file():
+        tokenizer.relax_generation_encoder = partial(_encode_generation_prompt, os.path.abspath(name_or_path))
     if config.get("model_type") == "deepseek_v41" and config.get("vision_config") and kwargs.get("trust_remote_code"):
         tokenizer.relax_sft_adapter = DeepSeekV41SFTAdapter(
             os.path.abspath(name_or_path), int(config["image_token_id"])
@@ -71,6 +73,66 @@ class _AnnotatedPrompt(str):
     special_spans: tuple[tuple[int, int], ...]
 
 
+def _reasoning_effort(options: dict) -> str | int | None:
+    effort = options.get("reasoning_effort")
+    if isinstance(effort, str):
+        # The Jinja template accepts OpenAI aliases in addition to the checkpoint's low/high/max.
+        return {"none": "high", "minimal": "low", "medium": "high", "xhigh": "high"}.get(effort, effort)
+    return effort
+
+
+def _encode_generation_prompt(
+    model_dir: str, tokenizer: Any, messages: list[dict], *, tools: list[dict] | None = None, **options: Any
+) -> tuple[str, list[int], list[int]] | None:
+    enc = _reference(model_dir, "encoding/encoding.py")
+    if not hasattr(enc, "tokenize_prompt"):
+        return None  # 1017 uses the Hugging Face template.
+
+    from relax.engine.sft.dataset.deepseek_chat_template_patch import resolve_v41_thinking_mode
+
+    # GenRM passes template options directly, without rollout's per-sample merge.
+    options = merge_chat_template_kwargs({}, options, tokenizer=tokenizer, tools=tools)
+    mode = resolve_v41_thinking_mode(options)
+    if mode not in ("chat", "thinking"):
+        raise ValueError(f"Invalid DeepSeek-V4.1 thinking_mode: {mode!r}")
+    normalized = [dict(message) for message in messages]
+    if tools:
+        if not normalized or normalized[0]["role"] != "system":
+            normalized.insert(0, {"role": "system", "content": ""})
+        if not normalized[0].get("tools"):
+            normalized[0]["tools"] = tools
+
+    image_count = 0
+    for msg in normalized:
+        if msg.get("tools"):
+            msg["tools"] = [
+                tool if "function" in tool else {"type": "function", "function": tool} for tool in msg["tools"]
+            ]
+        if msg["role"] == "assistant" and msg.get("reasoning_content") is None and msg.get("thinking") is not None:
+            msg["reasoning_content"] = msg["thinking"]
+        content = msg.get("content")
+        if isinstance(content, list):
+            # Keep PIL images and encoded bytes out of the checkpoint's message copies.
+            parts = []
+            for part in content:
+                if part.get("type") in ("image", "image_url"):
+                    parts.append({"type": "image_url", "image_url": {"url": str(image_count)}})
+                    image_count += 1
+                else:
+                    parts.append(part)
+            msg["content"] = parts
+
+    prompt, media = enc.encode_messages(
+        normalized,
+        thinking_mode=mode,
+        drop_thinking=options.get("drop_thinking", not options.get("preserve_thinking", False)),
+        reasoning_effort=_reasoning_effort(options),
+        return_multi_modal_data=True,
+    )
+    ids = enc.tokenize_prompt(prompt, tokenizer)
+    return str(prompt), ids, [int(image["url"]) for image in media["images"]]
+
+
 def render_conversation(
     model_dir: str,
     messages: list[dict],
@@ -89,10 +151,7 @@ def render_conversation(
 
     enc = _reference(model_dir, "encoding/encoding.py")
     mode = resolve_v41_thinking_mode(options)
-    effort = options.get("reasoning_effort")
-    if isinstance(effort, str):
-        # The checkpoint's Jinja accepts OpenAI effort names, while its Python encoder accepts low/high/max.
-        effort = {"none": "high", "minimal": "low", "medium": "high", "xhigh": "high"}.get(effort, effort)
+    effort = _reasoning_effort(options)
     drop = options.get("drop_thinking", not options.get("preserve_thinking", True)) and not tools
     normalized = []
     image_count = 0
@@ -337,14 +396,25 @@ class DeepSeekV41Processor:
             length += ref.num_image_tokens(h, w)
         return length
 
-    def __call__(self, text: str, images: list | None = None, **kwargs: Any) -> dict[str, Any]:
+    def __call__(
+        self,
+        text: str | None = None,
+        images: list | None = None,
+        *,
+        input_ids: list[int] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
         import torch
 
         if kwargs.get("videos") or kwargs.get("audio") or kwargs.get("audios"):
             raise ValueError("DeepSeek-V4.1 preprocessing accepts images and text only")
         ref = _reference(self.tokenizer.relax_sft_adapter.model_dir, "inference/image_processor.py")
         image_list = [] if images is None else images
-        compact = self._encode(text)
+        if input_ids is None:
+            if text is None:
+                raise ValueError("DeepSeek-V4.1 requires text or input_ids")
+            input_ids = self._encode(text)
+        compact = input_ids
         slots = [i for i, token in enumerate(compact) if token == self.image_token_id]
         if len(slots) != len(image_list):
             raise ValueError(f"DeepSeek-V4.1 prompt contains {len(slots)} image slots for {len(image_list)} images")

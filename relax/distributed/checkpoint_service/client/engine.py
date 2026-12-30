@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""
-Checkpoint Engine Client - Data plane client for DCS.
+"""Checkpoint Engine Client - Data plane client for DCS.
 
 Provides:
 - Node registration with the coordinator
@@ -13,10 +12,11 @@ Provides:
 
 import asyncio
 import time
-from collections.abc import Callable, Mapping
-from typing import Any, Dict, Optional, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
 import httpx
+import requests
 import torch
 import torch.distributed as dist
 
@@ -28,6 +28,26 @@ from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
+
+
+def _recovery_registration(role: str, rank: int | str, metadata: Mapping) -> dict:
+    params = {"role": role, "rank": rank}
+    if role in ("actor", "rollout"):
+        params["actor_id"] = metadata["actor_id"]
+    return params
+
+
+def unregister_failed_actors(coordinator: str, exited: Callable[[str], bool]) -> None:
+    """Failed startup can leave registrations without a live client to unregister them."""
+    response = requests.get(f"{coordinator}/topology", params={"role_filter": "actor"}, timeout=10)
+    response.raise_for_status()
+    for rank, node in response.json()["nodes"]["actor"].items():
+        params = _recovery_registration("actor", rank, node["metadata"])
+        if not exited(params["actor_id"]):
+            raise RuntimeError(f"Cannot confirm failed Actor rank {rank} exited")
+        # The coordinator also checks actor_id in case a new owner has taken this rank.
+        response = requests.delete(f"{coordinator}/unregister", params=params, timeout=10)
+        response.raise_for_status()
 
 
 class CheckpointEngineClient:
@@ -53,17 +73,17 @@ class CheckpointEngineClient:
         coordinator_url: str,
         role: str,
         rank: int,
-        config: Optional[DCSConfig] = None,
+        config: DCSConfig | None = None,
         backend_type: BackendType = BackendType.NCCL,
         device_id: int = 0,
-        ip: Optional[str] = None,
-        port: Optional[int] = None,
-        metadata: Optional[Dict[str, Any]] = None,
-        model: Optional[Sequence] = None,
-        model_name: Optional[str] = None,
-        quantization_config: Optional[Dict[str, int | str | list[str]]] = None,
+        ip: str | None = None,
+        port: int | None = None,
+        metadata: dict[str, Any] | None = None,
+        model: Sequence | None = None,
+        model_name: str | None = None,
+        quantization_config: dict[str, int | str | list[str]] | None = None,
         lock: Any = None,
-        weights_getter: Optional[Callable[[], Mapping[str, torch.Tensor]]] = None,
+        weights_getter: Callable[[], Mapping[str, torch.Tensor]] | None = None,
     ):
         """Initialize checkpoint engine client.
 
@@ -77,11 +97,14 @@ class CheckpointEngineClient:
             device_id (int): GPU/device ID. Default: 0
             ip (Optional[str]): Node IP address. If None, auto-detected. Default: None
             port (Optional[int]): Communication port. If None, auto-assigned. Default: None
-            metadata (Optional[Dict]): Additional node metadata. Default: None
+            metadata (Optional[dict]): Additional node metadata. Default: None
             model (Optional[Sequence]): Model object reference. Default: None
             model_name (Optional[str]): Model name (e.g., "qwen3-4B"). Default: None
-            quantization_config (Optional[Dict]): Quantization configuration. Default: None
-            lock :
+            quantization_config (Optional[dict]): Quantization configuration. Default: None
+            lock (Any): Optional remote Ray lock actor (exposing ``acquire`` and
+                ``release`` remote methods) forwarded to ``DeviceDirectBackend`` to
+                serialize rollout weight and LoRA broadcasts and avoid concurrent NCCL
+                deadlocks. Default: None
             weights_getter: Optional actor snapshot source; defaults to the live model.
         """
         self.coordinator_url = coordinator_url.rstrip("/")
@@ -97,8 +120,8 @@ class CheckpointEngineClient:
         )
         self.args = args
         self.backend_type = backend_type
-        self._backend: Optional[CommBackend] = None
-        self._http_client: Optional[httpx.AsyncClient] = None
+        self._backend: CommBackend | None = None
+        self._http_client: httpx.AsyncClient | None = None
         self.model = model
         self.model_name = model_name
         self.quantization_config = quantization_config
@@ -109,8 +132,8 @@ class CheckpointEngineClient:
         self._registered = False
         self._rank = -1
         self._running = False
-        self._heartbeat_task: Optional[asyncio.Task] = None
-        self._topology_cache: Dict[str, Dict[int, RoleInfo]] = {}
+        self._heartbeat_task: asyncio.Task | None = None
+        self._topology_cache: dict[str, dict[int, RoleInfo]] = {}
         self._last_topology_update: float = 0
 
         # Metrics
@@ -230,6 +253,8 @@ class CheckpointEngineClient:
                 response.raise_for_status()
                 data = response.json()
 
+                if self.role_info.rank is not None and data["rank"] != self.role_info.rank:
+                    raise RuntimeError("DCS returned a different rank for an explicit registration")
                 self._rank = data["rank"]
                 self._registered = True
 
@@ -243,13 +268,20 @@ class CheckpointEngineClient:
                     raise RuntimeError(f"Failed to register with coordinator: {e}")
         return self._rank
 
-    async def unregister_for_recovery(self) -> None:
-        """Confirm old forward registration is removed before replacement."""
-        if self.role != "actor_fwd":
-            raise RuntimeError("Only the replaced ActorFwd worker may unregister its inference transport")
-        response = await self._http_client.delete(
-            f"{self.coordinator_url}/unregister", params={"role": self.role, "rank": self.rank}
-        )
+    async def disconnect_actor(self) -> None:
+        if self.role == "actor" and self.rank == 0:
+            response = await self._http_client.get(f"{self.coordinator_url}/clear_weight_meta")
+            response.raise_for_status()
+        self.backend.disconnect_actor()
+        if self.role == "actor":
+            await self.unregister_for_recovery(replaced_role="actor")
+
+    async def unregister_for_recovery(self, *, replaced_role: str = "actor_fwd") -> None:
+        """Remove only the registration of the worker being replaced."""
+        if self.role != replaced_role or replaced_role not in ("actor", "actor_fwd", "rollout"):
+            raise RuntimeError("Only the replaced worker may unregister its transport")
+        params = _recovery_registration(self.role, self.rank, getattr(self.role_info, "metadata", {}))
+        response = await self._http_client.delete(f"{self.coordinator_url}/unregister", params=params)
         response.raise_for_status()
         self._registered = False
 
@@ -466,7 +498,7 @@ async def create_client(
     args,
     coordinator_url: str,
     role: str,
-    rank: Optional[int] = None,
+    rank: int | None = None,
     **kwargs,
 ) -> CheckpointEngineClient:
     """Create and start a checkpoint engine client.

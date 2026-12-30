@@ -5,19 +5,21 @@ from __future__ import annotations
 import copy
 import json
 import os
-from argparse import Namespace
+from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
 
-from relax.core.node_group_affinity import elastic_rollout_enabled, with_control_plane_affinity
+from relax.core.node_group_affinity import with_control_plane_affinity
 from relax.utils.logging_utils import get_logger
 from relax.utils.metrics.rollout_metrics import compute_mopd_metrics  # noqa: F401 - keep the existing import path
 
 
 if TYPE_CHECKING:
+    from argparse import Namespace
+
     from relax.utils.types import RolloutBatch
 
 
@@ -115,7 +117,16 @@ def _mirror_teacher_sglang_server_args(parser: Any) -> None:
                 final_kwargs["dest"] = f"{TEACHER_SGLANG_PREFIX}{original_dest}"
         final_kwargs["default"] = argparse.SUPPRESS
 
-        old_add_argument(*final_name_or_flags, **final_kwargs)
+        try:
+            old_add_argument(*final_name_or_flags, **final_kwargs)
+        except TypeError as exc:
+            # SGLang's deprecated-action classes set their own
+            # default=SUPPRESS inside __init__; forwarding another default
+            # raises "multiple values for keyword argument 'default'".
+            if "multiple values for keyword argument 'default'" not in str(exc):
+                raise
+            final_kwargs.pop("default", None)
+            old_add_argument(*final_name_or_flags, **final_kwargs)
 
     parser.add_argument = new_add_argument_wrapper
     try:
@@ -171,6 +182,11 @@ def build_teacher_engine_args(args: Any, overrides: dict[str, object]) -> Any:
     teacher_args.use_rollout_routing_replay = False
     teacher_args.use_rollout_indexer_replay = False
     teacher_args.use_rollout_mm_embedding_replay = False
+    # Memory-history dumps fan out through the rollout router, which the
+    # standalone teacher never joins: recording would only carry the
+    # stacks="all" overhead to the end of the job. GenRM gets the same
+    # treatment in GenRMEngine.init().
+    teacher_args.record_memory_history = False
     for key, value in overrides.items():
         setattr(teacher_args, f"sglang_{key}", value)
     return teacher_args
@@ -226,7 +242,7 @@ def maybe_start_managed_opd_teacher(args: Any, *, runtime_env: dict | None = Non
     shared_pg_enabled = is_managed_opd_teacher_colocate(args)
     if shared_pg_enabled:
         from relax.core.service import create_placement_group
-        from relax.distributed.ray.placement_group import ELASTIC_PLACEMENT_TIMEOUT_S
+        from relax.distributed.ray.placement_group import baseline_placement_timeout
 
         actor_gpus = args.resource["actor"][1]
         logger.info(
@@ -236,7 +252,7 @@ def maybe_start_managed_opd_teacher(args: Any, *, runtime_env: dict | None = Non
         shared_pg = create_placement_group(
             num_gpus=actor_gpus,
             node_group_affinity=args.enable_affinity,
-            timeout=ELASTIC_PLACEMENT_TIMEOUT_S if elastic_rollout_enabled(args) else None,
+            timeout=baseline_placement_timeout(args),
         )
 
     # args.resource["teacher"] = [num_cpus, num_gpus]. The teacher replica layout
@@ -415,7 +431,7 @@ def _start_managed_multi_teacher(
     # check above has had a chance to short-circuit first.
     from relax.core.service import create_placement_group
     from relax.distributed.ray.multi_instance_orchestrator import start_multi_instance_managers
-    from relax.distributed.ray.placement_group import ELASTIC_PLACEMENT_TIMEOUT_S
+    from relax.distributed.ray.placement_group import baseline_placement_timeout
     from relax.distributed.ray.teacher_manager import TeacherManager
 
     actor_gpus = args.resource["actor"][1]
@@ -432,7 +448,7 @@ def _start_managed_multi_teacher(
     shared_pg = create_placement_group(
         num_gpus=actor_gpus,
         node_group_affinity=args.enable_affinity,
-        timeout=ELASTIC_PLACEMENT_TIMEOUT_S if elastic_rollout_enabled(args) else None,
+        timeout=baseline_placement_timeout(args),
     )
     if delta_dir:
         return _start_shared_teacher(args, routes, shared_pg, runtime_env, route_ids, initial)

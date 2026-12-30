@@ -294,17 +294,17 @@ class MyAgentEnv(BaseInteractionEnv):
     def step(self, response_text: str):
         # Parse tool calls from model output
         tool_calls = self._parse_tool_calls(response_text)
-        
+
         for tool_call in tool_calls:
             if tool_call["name"] == "calc_gsm8k_reward":
                 answer = tool_call["arguments"].get("answer", "")
                 result = self._check_answer(answer)
                 obs = {"obs_str": f"Result: {result}", "role": "tool"}
                 return obs, True, {"answer": answer}
-        
+
         # No valid tool call
         return {"obs_str": "Please use the tool to submit your answer.", "role": "user"}, False, {}
-    
+
     def _parse_tool_calls(self, text):
         """Parse function call from model output."""
         # Match common function call patterns

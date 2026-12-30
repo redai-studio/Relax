@@ -9,10 +9,13 @@ import math
 from argparse import Namespace
 from collections import defaultdict
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from scripts.tools.convert_checkpoint_mapping import Conversion, TensorSlice, build_conversions
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 class _MetadataEnum:

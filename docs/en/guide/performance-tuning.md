@@ -163,6 +163,17 @@ python3 relax/entrypoints/train.py \
 
 View snapshots: visit [PyTorch Memory Viz](https://pytorch.org/memory_viz) and drag in the generated `.pickle` file.
 
+::: tip
+`--record-memory-history` also enables memory history recording on the **SGLang inference engines**: every engine's scheduler subprocess (where the model and KV cache live) records its own allocation history, and each engine's HTTP process exposes `POST /relax_dump_memory_snapshot`. `--memory-snapshot-num-steps N` applies there too — once rollout `N-1` finishes generating, a one-shot dump is requested on all engines through the router, after which recording stops; inference-engine OOMs and scheduler crashes also dump automatically (NPU has no C-level OOM observer, so the crash path is the backstop). Note `_record_memory_history` is a process-local API with stack recording overhead; expect a small rollout latency impact, so prefer diagnostics-only usage.
+:::
+
+::: tip
+Dump filenames carry the rollout step id (e.g. `memory_snapshot_step2_...`), so the training-side and inference-side snapshots of one step (including `sglang_<engine tag>_pid<scheduler pid>`, one per TP rank) group together on disk for side-by-side analysis. The engines also honor `RELAX_PROFILE_RANKS`, filtering schedulers by **physical card id**: the scheduler's `gpu_id` (base card + pp/tp offsets, as an index into the process's visible-device list) is translated back to the host card when that list holds plain indices (`CUDA_VISIBLE_DEVICES=4,5` → schedulers run as 0/1 and are recorded as cards 4/5; with GPU-UUID lists the local index is kept). Unset/empty records everything; `0` records only the scheduler on card 0, precise even when several engines share the node. On the training side MindSpeed's `--profile-ranks` (default `[-1]` = all ranks) is intersected with it.
+:::
+
+::: warning
+Known limitations of the engine-side recording: on multi-node policy engines (`rollout_num_gpus_per_engine > num_gpus_per_node`) the dump-on-request reaches node 0's HTTP servers only — follower-node schedulers keep recording until the job ends (their OOM/crash dumps, being process-local, still land). With `--sglang-tokenizer-worker-num > 1` the dump route is unavailable (404) and recording is limited to `tokenizer_worker_num == 1`. Without `--memory-snapshot-dir` or `--tb-experiment-name` the default snapshot dir is resolved per process, so training-side and engine-side dumps of one step can land in different `traces/<timestamp>/` directories — pass either flag to group them.
+:::
 ### Combined Usage
 
 In practice, all three profiling tools can be enabled simultaneously for a comprehensive view. Here is a complete combined example:
@@ -204,9 +215,9 @@ traces/my-profiling-run/
 │   ├── train_overall_rank0_dp0_tp0_pp0.....pt.trace.json.gz
 │   ├── train_overall_rank1_dp0_tp1_pp0.....pt.trace.json.gz
 │   └── ...
-└── memory_snapshot/                       # Memory snapshots
-    ├── memory_snapshot_time..._rank0_dp0_tp0_pp0_snapshot.pickle
-    ├── memory_snapshot_time..._rank1_dp0_tp1_pp0_snapshot.pickle
+└── memory_snapshot/                       # Memory snapshots (step id in filenames; training/inference dumps of one step group together)
+    ├── memory_snapshot_step2_time..._rank0_dp0_tp0_pp0_snapshot.pickle
+    ├── memory_snapshot_step2_time..._sglang_<engine tag>_pid<scheduler pid>_requested.pickle
     └── ...
 ```
 

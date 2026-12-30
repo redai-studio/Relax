@@ -303,7 +303,6 @@ class LoRAVersionRuntime:
         sortable edge the publications use. No wall clock is involved — the
         reply carries no timestamps, only the ledger state.
         """
-
         publisher = self._publisher
         return {
             "closing": self._closing,

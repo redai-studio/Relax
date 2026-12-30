@@ -112,6 +112,20 @@ def test_check_services_health_swallows_timeout(monkeypatch):
     assert rollout_only is True
 
 
+def test_hybrid_offload_cannot_skip_publication_on_rollout_timeout(monkeypatch, tmp_path):
+    args = SimpleNamespace(
+        hybrid=True,
+        offload_rollout=True,
+        train_backend="megatron",
+        true_on_policy_mode=False,
+        rollout_http_timeout=1,
+        _hot_tune=SimpleNamespace(rollout=tmp_path),
+    )
+    _patch_health_common(monkeypatch, MagicMock(side_effect=requests.exceptions.Timeout("probe timed out")))
+    with pytest.raises(requests.exceptions.Timeout, match="probe timed out"):
+        inference_sync.check_services_health(args)
+
+
 @pytest.mark.parametrize("component_recovery", [False, True])
 def test_check_services_health_retries_scale_in_fence(monkeypatch, component_recovery):
     from argparse import Namespace
@@ -285,3 +299,95 @@ def test_offline_and_no_peer_training_never_enter_rl_sync(monkeypatch, mode):
         [("evaluate_after_training", 3)] if mode in {"sft", "dpo", "rm"} else []
     )
     request.assert_not_called()
+
+
+@pytest.mark.parametrize(("hybrid", "agentic"), [(True, True), (False, True), (True, False), (False, False)])
+def test_overlap_waits_for_eval_past_legacy_deadline_before_publication(monkeypatch, hybrid, agentic):
+    events = []
+    ticks = iter((0, 1900, 2000, 2100, 2200))
+    statuses = iter((False, True))
+
+    def get(url, **kwargs):
+        if url.endswith("/is_eval_done"):
+            assert 0 < kwargs["params"]["wait_seconds"] < kwargs["timeout"]
+            done = next(statuses)
+            events.append(("eval", done))
+            return _Resp({"done": done})
+        return _Resp()
+
+    monkeypatch.setattr(inference_sync, "get_serve_url", lambda _: "http://rollout")
+    monkeypatch.setattr(inference_sync.requests, "get", get)
+    monkeypatch.setattr(inference_sync, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    monkeypatch.setattr(inference_sync, "check_services_health", lambda *a, **kw: (True, False))
+    args = SimpleNamespace(
+        use_agentic_rollout=agentic,
+        eval_rollout_start_ratio=None if agentic else 0.5,
+        hybrid=hybrid,
+        colocate=not hybrid,
+        offload_rollout=False,
+        fully_async=hybrid,
+        eval_interval=6,
+        num_rollout=20,
+        debug_train_only=False,
+        debug_rollout_only=False,
+        rollout_http_timeout=10,
+    )
+    group = MagicMock()
+    group.async_update_weights.side_effect = lambda: events.append(("publish", True))
+    inference_sync.complete_inference_step(args, group, 6, has_rollout=True, managed=False, settle=lambda _: None)
+    assert events == [("eval", False), ("eval", True), ("publish", True)]
+
+
+@pytest.mark.parametrize("response", [_Resp({}, 500), _Resp({}), _Resp({"done": "false"})])
+@pytest.mark.parametrize("hybrid", [True, False])
+def test_agentic_invalid_eval_status_blocks_publication(monkeypatch, response, hybrid):
+    _patch_health_common(monkeypatch, lambda *a, **kw: response)
+    args = SimpleNamespace(
+        use_agentic_rollout=True,
+        hybrid=hybrid,
+        colocate=not hybrid,
+        offload_rollout=False,
+        fully_async=hybrid,
+        eval_interval=6,
+        num_rollout=20,
+        debug_train_only=False,
+        debug_rollout_only=False,
+    )
+    group = MagicMock()
+    with pytest.raises((requests.HTTPError, ValueError)):
+        inference_sync.complete_inference_step(args, group, 6, has_rollout=True, managed=False, settle=lambda _: None)
+    group.async_update_weights.assert_not_called()
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_agentic_final_eval_drains_even_without_another_rollout(monkeypatch, hybrid):
+    events = []
+    statuses = iter(([True] if hybrid else []) + [False, True])
+
+    def get(url, **kwargs):
+        if url.endswith("/is_eval_done"):
+            done = next(statuses)
+            events.append(done)
+            return _Resp({"done": done})
+        events.append(url.rsplit("/", 1)[-1])
+        return _Resp()
+
+    _patch_health_common(monkeypatch, get)
+    monkeypatch.setattr(inference_sync, "check_services_health", lambda *a, **kw: (True, False))
+    args = SimpleNamespace(
+        use_agentic_rollout=True,
+        hybrid=hybrid,
+        colocate=not hybrid,
+        fully_async=hybrid,
+        offload_rollout=not hybrid,
+        eval_interval=2,
+        num_rollout=2,
+        debug_train_only=False,
+        debug_rollout_only=False,
+        rollout_http_timeout=10,
+    )
+    inference_sync.complete_inference_step(
+        args, MagicMock(), 1, has_rollout=True, managed=False, settle=lambda _: None
+    )
+    expected = [True, "evaluate", "end_update_weight"] if hybrid else ["evaluate"]
+    assert events == [*expected, False, True]

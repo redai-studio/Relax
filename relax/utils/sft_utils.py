@@ -51,6 +51,16 @@ def align_loss_mask_for_sft(loss_mask: torch.Tensor) -> torch.Tensor:
     return F.pad(loss_mask, (0, 1), value=0)[1:]
 
 
+def align_sample_mask(mask: torch.Tensor, total: int, response: int, pre_shifted: bool) -> torch.Tensor:
+    """Align full-sequence SFT targets once.
+
+    Response masks already index predictions.
+    """
+    if pre_shifted:
+        return mask
+    return align_loss_mask_for_sft(mask) if total == response else mask
+
+
 def compute_sft_response_chunk(
     logits: torch.Tensor,
     tokens: torch.Tensor,

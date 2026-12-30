@@ -171,7 +171,6 @@ async def test_completion_stamp_reads_the_release_ledger_at_the_event(tmp_path):
     anywhere else (the attempt label, the engine probe) cannot produce "4"
     here.
     """
-
     shard, session = _completion_version_shard()
     shard._trajectory_recorder = ShardTrajectoryRecorder(
         SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test", dump_agentic_obs_media=False),
@@ -210,7 +209,6 @@ async def test_completion_stamp_carries_a_commit_that_races_the_marker(tmp_path)
     lands before the read executes and the stamp reads v5 — the declared
     bounded approximation, not a misjudged value.
     """
-
     shard, session = _completion_version_shard()
     shard._trajectory_recorder = ShardTrajectoryRecorder(
         SimpleNamespace(dump_agentic_obs=str(tmp_path), agentic_obs_run_id="run_test", dump_agentic_obs_media=False),

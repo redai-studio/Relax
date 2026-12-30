@@ -5,7 +5,7 @@ entrypoint.
 
 No Ray runtime is started. Actor handles and init ObjectRefs are controlled
 fakes: metadata reads must preserve timeout=0 and must never submit an actor
-getter. Tests are skipped when the rollout runtime dependencies are unavailable.
+getter.
 """
 
 import asyncio
@@ -20,9 +20,10 @@ import pytest
 from ray.core.generated.gcs_pb2 import ActorTableData
 from ray.exceptions import GetTimeoutError
 
+from relax.distributed.ray import rollout
+
 
 ActorState = ActorTableData.ActorState
-rollout = pytest.importorskip("relax.distributed.ray.rollout", exc_type=ModuleNotFoundError)
 
 
 class InitResult:
@@ -93,6 +94,7 @@ def make_manager(engines, refs):
         num_gpus_per_node=8,
         rollout_num_gpus_per_engine=1,
         scale_out_partial_success_policy="keep_partial",
+        rollout_external=False,
         use_fault_tolerance=False,
         scale_weight_sync_precheck=True,
         rollout_engine_class_path=None,

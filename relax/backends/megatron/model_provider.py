@@ -26,6 +26,7 @@ from megatron.core.transformer.multi_token_prediction import MultiTokenPredictio
 from megatron.core.transformer.spec_utils import import_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.arguments import core_transformer_config_from_args
+from megatron.training.global_vars import set_args
 from transformers import PretrainedConfig
 
 from relax.models.common.lora import resolve_lora_targets
@@ -116,10 +117,10 @@ def configure_mtp_detach_paths(args: argparse.Namespace, model: torch.nn.Module)
     for module in model.modules():
         config = getattr(module, "config", None)
         if config is not None and id(config) not in seen_configs:
-            setattr(config, "mtp_detach_embedding", "embedding" in detach_paths)
-            setattr(config, "mtp_detach_backbone", "backbone" in detach_paths)
-            setattr(config, "mtp_detach_lm_head", "lm-head" in detach_paths)
-            setattr(config, "mtp_detach_heads", detach_all_paths)
+            config.mtp_detach_embedding = "embedding" in detach_paths
+            config.mtp_detach_backbone = "backbone" in detach_paths
+            config.mtp_detach_lm_head = "lm-head" in detach_paths
+            config.mtp_detach_heads = detach_all_paths
             seen_configs.add(id(config))
 
         if isinstance(module, MultiTokenPredictionBlock):
@@ -230,6 +231,10 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         "attention_backend",
         "tensor_model_parallel_size",
         "sequence_parallel",
+        "tp_comm_overlap",
+        "tp_comm_overlap_ag",
+        "tp_comm_overlap_rs",
+        "tp_comm_overlap_cfg",
         "pipeline_model_parallel_size",
         "virtual_pipeline_model_parallel_size",
         # Let a launch script pass an explicit --pipeline-model-parallel-layout
@@ -257,6 +262,7 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         "fp8",
         "fp8_recipe",
         "fp8_quantizer_factory",
+        "disable_parameter_transpose_cache",
         "masked_softmax_fusion",
         "bias_dropout_fusion",
         "apply_rope_fusion",
@@ -398,8 +404,13 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
     if (
         getattr(args, "moe_megakernel_backend", None) == "mok"
         and getattr(args, "fp8_recipe", None) == "mxfp8"
-        and getattr(args, "optimizer", None) == "muon"
-        and getattr(args, "use_layer_wise_distributed_optimizer", False)
+        and (
+            (
+                getattr(args, "optimizer", None) == "muon"
+                and getattr(args, "use_layer_wise_distributed_optimizer", False)
+            )
+            or getattr(args, "use_distributed_optimizer", False)
+        )
     ):
         provider.fp8_param = bool(args.fp8_param_gather)
 
@@ -488,8 +499,8 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         from relax.models.glm53_flash import configure_runtime as configure_flash_runtime
 
         configure_flash_runtime(provider, args)
-        if Envs.RELAX_GLM53_DSA_SELECTION_REUSE and (args.loss_type != "sft" or not is_lora_enabled(args)):
-            raise ValueError("GLM Flash DSA selection reuse requires LoRA SFT")
+        if Envs.RELAX_GLM53_DSA_SELECTION_REUSE and args.loss_type != "sft":
+            raise ValueError("GLM Flash DSA selection reuse requires SFT")
 
     if getattr(args, "disable_qwen_ple", False) and _is_qwen38_provider(provider):
         provider.ple_layer_ids = []
@@ -500,6 +511,15 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         # MCore records the source architecture in checkpoint args. Bridge
         # owns the physical layout, so the CLI never sees this pattern.
         args.hybrid_layer_pattern = provider.hybrid_layer_pattern
+
+    # MindSpeed-Bridge activates itself lazily from the AutoBridge factory above and
+    # publishes its own feature-argument Namespace through
+    # ``megatron.training.global_vars.set_args``, which hides the training Namespace
+    # from every Megatron ``get_args()`` caller (e.g. ``get_model`` reading
+    # ``create_all_gather_group``). Re-publish our Namespace now that Bridge is done
+    # with the provider; Bridge features keep their own view through
+    # ``megatron_adaptor.utils.args_utils.get_full_args``.
+    set_args(args)
 
     # Pickle provider for offline inspection / reproducibility (only on rank 0)
     if not dist.is_initialized() or dist.get_rank(group=dist.group.WORLD) == 0:
@@ -533,17 +553,34 @@ def _configure_bridge_model(
     args: argparse.Namespace,
     role: str,
     post_process: bool,
+    projection_chunks: list | None = None,
 ) -> None:
     """Set detach paths and task heads before PEFT, freezing or distributed
     wrapping."""
-    if _is_qwen38_provider(provider):
+    qwen38 = _is_qwen38_provider(provider)
+    targets = getattr(args, "fp8_target_modules", None)
+    if "attention" in (targets or ()):
+        from relax.backends.megatron.fp8.precision import configure_projections
+
+        install_packing = None
+        if qwen38:
+            from relax.models.qwen3_8.precision import install_fp8_packing as install_packing
+
+        configure_projections(
+            model,
+            args,
+            install_packing=install_packing,
+            post_process=post_process,
+            projection_chunks=projection_chunks,
+        )
+    elif qwen38:
         from relax.models.qwen3_8.precision import configure_fp8
 
         configure_fp8(model, args)
-        if Envs.RELAX_QWEN38_PLE_COMPACT_GRAD and provider.ple_layer_ids:
-            from relax.models.qwen3_8.ops.ple_row_grad import configure as configure_ple_row_grad
+    if qwen38 and Envs.RELAX_QWEN38_PLE_COMPACT_GRAD and provider.ple_layer_ids:
+        from relax.models.qwen3_8.ops.ple_row_grad import configure as configure_ple_row_grad
 
-            configure_ple_row_grad(model, args)
+        configure_ple_row_grad(model, args)
     configure_model_fp32(model)
     configure_gdn_a_log_fp32(model)
     configure_mtp_detach_paths(args, model)
@@ -585,10 +622,17 @@ def _make_json_safe(value: Any, seen: set[int] | None = None) -> Any:
 def _dump_provider_config(provider: Any, save_path: str) -> None:
     os.makedirs(save_path, exist_ok=True)
 
+    # Best effort: this dump is a debugging artifact, never a training input. The NPU
+    # Bridge runtime replaces provider classes it re-exports into ``megatron.bridge``,
+    # so pickling can fail on class identity ("it's not the same object as ..."); the
+    # JSON snapshot below still carries the full config.
     pkl_path = os.path.join(save_path, "transformer_config.pkl")
-    with open(pkl_path, "wb") as f:
-        pickle.dump(provider, f)
-    logger.info(f"Provider config saved to {pkl_path}")
+    try:
+        with open(pkl_path, "wb") as f:
+            pickle.dump(provider, f)
+        logger.info(f"Provider config saved to {pkl_path}")
+    except Exception as e:
+        logger.warning(f"Skipped provider pickle dump to {pkl_path}: {type(e).__name__}: {e}")
 
     json_path = os.path.join(save_path, "transformer_config.json")
     with open(json_path, "w") as f:
@@ -668,19 +712,22 @@ def _maybe_mark_unsplit_forward(args: argparse.Namespace, model: torch.nn.Module
         args.uses_unsplit_forward = True
 
 
-def synchronize_unsplit_forward(args: argparse.Namespace) -> None:
-    """Agree on the packing contract after all local model chunks are built."""
-    if not dist.is_initialized() or dist.get_world_size() == 1:
-        return
-    from relax.utils.distributed_utils import get_gloo_group
+def synchronize_model_setup(args: argparse.Namespace, local_error: str | None = None) -> None:
+    """Share stage-local setup errors and packing requirements before pipeline execution."""
+    local = (local_error, getattr(args, "uses_unsplit_forward", False), getattr(args, "unsplit_token_alignment", 1))
+    contracts = [local]
+    if dist.is_initialized() and dist.get_world_size() > 1:
+        from relax.utils.distributed_utils import get_gloo_group
 
-    group = get_gloo_group()
-    local = (getattr(args, "uses_unsplit_forward", False), getattr(args, "unsplit_token_alignment", 1))
-    contracts = [None] * dist.get_world_size(group)
-    dist.all_gather_object(contracts, local, group=group)
-    if any(uses_unsplit for uses_unsplit, _ in contracts):
+        group = get_gloo_group()
+        contracts = [None] * dist.get_world_size(group)
+        dist.all_gather_object(contracts, local, group=group)
+    for error, _, _ in contracts:
+        if error:
+            raise ValueError(error)
+    if any(uses_unsplit for _, uses_unsplit, _ in contracts):
         args.uses_unsplit_forward = True
-        args.unsplit_token_alignment = lcm(*(alignment for _, alignment in contracts))
+        args.unsplit_token_alignment = lcm(*(alignment for _, _, alignment in contracts))
 
 
 def _install_cp_probe(model: torch.nn.Module) -> None:
@@ -731,7 +778,7 @@ def _install_cp_probe(model: torch.nn.Module) -> None:
         logger.debug(f"[CP-PROBE] cp_rank={cp_rank}/{cp_size} module={type(module).__name__} shapes={shapes}")
         state["n"] += 1
 
-    skip_prefixes = ("vision_model", "visual", "vit", "image_encoder", "projector", "audio")
+    skip_prefixes = ("vision_model", "vision_tower", "visual", "vit", "image_encoder", "projector", "audio")
 
     def is_llm_backbone(n: str) -> bool:
         return not any(p in n for p in skip_prefixes)
@@ -820,6 +867,7 @@ def get_model_provider_func(
         provider = _configure_bridge_provider(args, provider)
         is_glm53_flash = type(provider).__name__ == "GLM53FlashModelProvider"
         original_provide = provider.provide
+        projection_chunks = []
 
         def provide_with_cp_probe(*p_args, **p_kwargs):
             # Bridge providers are their own TransformerConfig. MCore's config
@@ -831,7 +879,7 @@ def get_model_provider_func(
                 provider._pg_collection = pg_collection
             model = _call_model_provider(original_provide, *p_args, **p_kwargs)
             post_process = p_kwargs.get("post_process", p_args[1] if len(p_args) > 1 else True)
-            _configure_bridge_model(provider, model, args, role, post_process)
+            _configure_bridge_model(provider, model, args, role, post_process, projection_chunks)
             _maybe_mark_unsplit_forward(args, model)
             install_conditional_branch_sync(args, model)
             _install_cp_probe(model)
@@ -840,17 +888,24 @@ def get_model_provider_func(
         if is_lora_enabled(args):
             provide_with_cp_probe = wrap_model_provider_with_lora(provide_with_cp_probe, args)
 
-        if is_glm53_flash and Envs.RELAX_GLM53_DSA_SELECTION_REUSE:
-            from relax.models.glm53_flash import configure_dsa_selection_reuse
+        if is_glm53_flash:
+            from relax.models.glm53_flash import (
+                configure_dsa_selection_reuse,
+                enable_vision_gradient_checkpointing,
+                limit_indexer_workspace,
+            )
 
             provide_with_lora = provide_with_cp_probe
 
-            def provide_with_selection_reuse(*p_args, **p_kwargs):
+            def provide_glm53_flash(*p_args, **p_kwargs):
+                limit_indexer_workspace()
                 model = provide_with_lora(*p_args, **p_kwargs)
-                configure_dsa_selection_reuse(model)
+                enable_vision_gradient_checkpointing(model)
+                if Envs.RELAX_GLM53_DSA_SELECTION_REUSE:
+                    configure_dsa_selection_reuse(model)
                 return model
 
-            return provide_with_selection_reuse
+            return provide_glm53_flash
 
         return provide_with_cp_probe
 
@@ -868,7 +923,9 @@ def get_model_provider_func(
         Args:
             pre_process (bool, optional): Set to true if you need to compute embedings. Defaults to True.
             post_process (bool, optional): Set to true if you need to want to compute output logits/loss. Defaults to True.
-
+            vp_stage (int, optional): Virtual pipeline stage index of the model chunk to build.
+            config (TransformerConfig, optional): Transformer settings. Defaults to values derived from training args.
+            pg_collection: Optional collection of parallel process groups passed to the model.
 
         Returns:
             Union[GPTModel, megatron.legacy.model.GPTModel]: The returned model
@@ -1123,15 +1180,23 @@ def get_bridge_distributed_model(
         )
 
     sends_pipeline_output = []
+    projection_chunks = []
 
     def relax_pre_wrap_hook(model_chunks: list[torch.nn.Module]) -> list[torch.nn.Module]:
         for model_chunk in model_chunks:
             post_process = bool(getattr(model_chunk, "post_process", False))
             sends_pipeline_output.append(not post_process)
-            _configure_bridge_model(provider, model_chunk, args, role, post_process)
+            _configure_bridge_model(provider, model_chunk, args, role, post_process, projection_chunks)
             freeze_model_params(model_chunk, args)
+            # Bind after freezing so MoK can check the actual routed weights before MFSDP wrapping.
+            if "routed-experts" in (getattr(args, "fp8_target_modules", None) or ()):
+                from relax.backends.megatron.fp8.mok_binding import configure_mok
+
+                configure_mok(model_chunk, args, post_process=post_process)
             ensure_sequence_classification_head_trainable(model_chunk, args, role, post_process)
             install_conditional_branch_sync(args, model_chunk)
+        if projection_chunks:
+            raise ValueError("Incomplete set of FP8 virtual pipeline chunks before FSDP wrapping")
         _maybe_mark_unsplit_forward(args, model_chunks)
         _install_cp_probe(model_chunks)
         return model_chunks

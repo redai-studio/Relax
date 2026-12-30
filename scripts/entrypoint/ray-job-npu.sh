@@ -120,6 +120,7 @@ export RUNTIME_ENV_JSON="{
    \"PYTORCH_NPU_ALLOC_CONF\": \"expandable_segments:True\"
 }
 }"
+source "${DIR}/npu-admin-env.sh"
 
 # Enforce terminal success for every local Ray submission from the launcher.
 source "${DIR}/ray-status.sh"

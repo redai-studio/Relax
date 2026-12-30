@@ -137,8 +137,7 @@ SGLANG_ARGS=(
    --sglang-attention-backend ascend
    --sglang-chunked-prefill-size 8192
    --sglang-max-prefill-tokens 8192
-   --sglang-enable-dp-attention
-   --sglang-enable-dp-lm-head
+   --sglang-attn-dp-size 1
 )
 
 WANDB_ARGS=(
@@ -161,6 +160,7 @@ MISC_ARGS=(
 )
 
 mkdir -p log
+{ set +x; } 2>/dev/null
 ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://${HOST_IP}:8265" \
    ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
    --runtime-env-json="${RUNTIME_ENV_JSON}" \

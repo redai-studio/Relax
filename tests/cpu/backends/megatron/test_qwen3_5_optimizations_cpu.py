@@ -2,11 +2,14 @@
 """CPU correctness contracts for the optional Qwen training optimizations."""
 
 import importlib.util
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -20,39 +23,34 @@ def load(name):
     return module
 
 
-@pytest.mark.parametrize("tampered", [False, True])
-def test_cublas_verification_uses_image_manifest(tmp_path, monkeypatch, tampered):
-    import hashlib
-    import sys
-    from types import SimpleNamespace
-
-    library = tmp_path / "libcublasLt.so.13"
-    library.write_bytes(b"image-built-library")
-    manifest = {
-        "cublas_library_root": str(tmp_path),
-        "cublas_library_sha256": {library.name: hashlib.sha256(library.read_bytes()).hexdigest()},
-    }
+@pytest.mark.parametrize("wrong_library", ["libcublas.so.13", "libcublasLt.so.13"])
+def test_cublas_verification_checks_paths_and_version(tmp_path, monkeypatch, wrong_library):
+    manifest = {"cublas_library_root": str(tmp_path)}
+    libraries = {name: tmp_path / name for name in ("libcublas.so.13", "libcublasLt.so.13")}
     monkeypatch.setitem(
         sys.modules,
         "relax.models.qwen3_5.dependency_checks",
         SimpleNamespace(runtime_manifest=lambda: manifest),
     )
-    monkeypatch.setitem(sys.modules, "transformer_engine_torch", SimpleNamespace(get_cublasLt_version=lambda: 130300))
+    tex = SimpleNamespace(get_cublasLt_version=lambda: 130403)
+    monkeypatch.setitem(sys.modules, "transformer_engine_torch", tex)
     original_read = Path.read_text
 
     def read_text(path, *args, **kwargs):
         if str(path) == "/proc/self/maps":
-            return f"0000-1000 r-xp 00000000 00:00 0 {library}\n"
+            return "".join(f"0000-1000 r-xp 00000000 00:00 0 {lib}\n" for lib in libraries.values())
         return original_read(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", read_text)
     module = load("grouped_mlp")
-    if tampered:
-        library.write_bytes(b"unexpected-library")
+    assert module.verify_runtime()["mapped"] == sorted(str(lib.resolve()) for lib in libraries.values())
+    with monkeypatch.context() as patch:
+        patch.setitem(libraries, wrong_library, tmp_path / "other" / wrong_library)
         with pytest.raises(AssertionError):
             module.verify_runtime()
-    else:
-        assert module.verify_runtime()["mapped"] == [str(library)]
+    tex.get_cublasLt_version = lambda: 130300
+    with pytest.raises(AssertionError):
+        module.verify_runtime()
 
 
 @pytest.mark.parametrize("mask", [[1, 0, 1, 0], [0, 0, 0, 0], [1, 1, 1, 1]])
@@ -148,9 +146,8 @@ def test_selected_main_head_matches_dense_masked_loss_and_gradients(rows):
 
 @pytest.mark.parametrize("full_layer", [False, True])
 def test_expert_static_forward_preserves_checkpoint_gradients(full_layer):
-    from torch.utils.checkpoint import checkpoint
+    from megatron.core.transformer.moe import experts
 
-    experts = pytest.importorskip("megatron.core.transformer.moe.experts", exc_type=ImportError)
     hidden = torch.randn(3, 4, requires_grad=True)
     probs = torch.randn(3, 1, requires_grad=True)
     counts = torch.tensor([3])
@@ -197,8 +194,6 @@ def test_expert_static_forward_rejects_missing_layer_context():
 @pytest.mark.parametrize("masked", [False, True])
 @pytest.mark.parametrize("fails", [False, True])
 def test_static_layer_checkpoint_context_restores_state(masked, fails):
-    from types import SimpleNamespace
-
     module = load("layer_recompute")
     expert = dict(layer=43, num_layers=80, active=None, mask_key="mask")
     gdn = SimpleNamespace(recompute_gdn=False)
@@ -209,9 +204,8 @@ def test_static_layer_checkpoint_context_restores_state(masked, fails):
         with module.layer_context(layer, packed):
             assert expert["active"] is masked
             assert gdn.recompute_gdn is not masked
-            with pytest.raises(AssertionError, match="recursive"):
-                with module.layer_context(layer, packed):
-                    pytest.fail("recursive context must be rejected")
+            with pytest.raises(AssertionError, match="recursive"), module.layer_context(layer, packed):
+                pytest.fail("recursive context must be rejected")
             assert expert["active"] is masked
             if fails:
                 raise RuntimeError("layer failed")
@@ -223,8 +217,6 @@ def test_static_layer_checkpoint_context_restores_state(masked, fails):
 
 
 def test_static_layer_checkpoint_context_leaves_mtp_unchanged():
-    from types import SimpleNamespace
-
     with load("layer_recompute").layer_context(SimpleNamespace(), None):
         pass
 
@@ -233,9 +225,6 @@ def test_static_layer_checkpoint_context_leaves_mtp_unchanged():
 @pytest.mark.parametrize("mode", ["column", "row"])
 @pytest.mark.parametrize("fails", [False, True])
 def test_static_projection_selects_exact_buffers_and_restores(monkeypatch, rows, mode, fails):
-    import sys
-    from types import SimpleNamespace
-
     monkeypatch.setitem(sys.modules, "relax.models.qwen3_5.userbuffers", load("userbuffers"))
     module = load("projection_hooks")
     flags = {field: field == "ub_overlap_ag_fprop" for field in module.FIELDS}

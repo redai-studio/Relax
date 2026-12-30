@@ -4,7 +4,7 @@ import argparse
 import os
 import re
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -53,7 +53,12 @@ def _read_checkpoint_metadata(input_dir):
     return FileSystemReader(_resolve_checkpoint_dir(input_dir)).read_metadata()
 
 
-def _build_lora_checkpoint_spec(metadata):
+def _is_checkpoint_adapter_weight(key: str, is_adapter_param_name: Callable[[str], bool] | None) -> bool:
+    is_adapter = ".adapter." in key if is_adapter_param_name is None else is_adapter_param_name(key)
+    return is_adapter and key.endswith(".weight")
+
+
+def _build_lora_checkpoint_spec(metadata, is_adapter_param_name: Callable[[str], bool] | None = None):
     """Describe the LoRA structure stored in a torch-dist checkpoint.
 
     Full module paths are recovered from the checkpoint instead of recomputing
@@ -66,7 +71,7 @@ def _build_lora_checkpoint_spec(metadata):
         # Model-space optimizer moments can end in the same names as the adapters.
         if re.match(r"^(?:chained_\d+\.)?optimizer(?:\.|$)", key):
             continue
-        if ".adapter." not in key or not key.endswith(".weight"):
+        if not _is_checkpoint_adapter_weight(key, is_adapter_param_name):
             continue
         size = getattr(value, "size", None)
         if size is not None:
@@ -98,6 +103,7 @@ def _build_lora_checkpoint_spec(metadata):
         "rank": ranks.pop(),
         "target_modules": sorted(model_targets),
         "adapter_keys": set(adapter_shapes),
+        "is_adapter_param_name": is_adapter_param_name,
         "gdn_sections": gdn_sections,
         # Vision layers also prepend a layer axis to otherwise dense adapters.
         # Only grouped MoE paths carry an expert axis.
@@ -150,12 +156,14 @@ def _restore_gdn_lora_rows(model_chunks: list[torch.nn.Module], spec: dict) -> N
         weight.copy_(torch.cat([part.reshape(-1, weight.shape[1]) for part in parts]))
 
 
-def _adapter_checkpoint_paths(model_chunks: list[torch.nn.Module]) -> dict[tuple[int, str], str]:
+def _adapter_checkpoint_paths(
+    model_chunks: list[torch.nn.Module], is_adapter_param_name: Callable[[str], bool] | None = None
+) -> dict[tuple[int, str], str]:
     paths = {}
     for index, chunk in enumerate(model_chunks):
         for dict_key, sharded_value in chunk.sharded_state_dict().items():
             checkpoint_key = getattr(sharded_value, "key", dict_key)
-            if ".adapter." in checkpoint_key and checkpoint_key.endswith(".weight"):
+            if _is_checkpoint_adapter_weight(checkpoint_key, is_adapter_param_name):
                 paths[index, dict_key] = checkpoint_key
     return paths
 
@@ -203,7 +211,7 @@ def _register_lora_hook(provider, checkpoint_args, spec):
         else:
             peft = create_peft(peft_config)
         model_chunks = peft(model_chunks, training=False)
-        paths = _adapter_checkpoint_paths(model_chunks)
+        paths = _adapter_checkpoint_paths(model_chunks, spec["is_adapter_param_name"])
         actual = set(paths.values())
         _assert_adapter_coverage(spec["adapter_keys"], actual)
         sections = spec["gdn_sections"]
@@ -601,7 +609,8 @@ if __name__ == "__main__":
     # Pin metadata inspection and all subsequent reads to the same iteration.
     args.input_dir = str(_resolve_checkpoint_dir(args.input_dir))
     checkpoint_metadata = _read_checkpoint_metadata(args.input_dir)
-    _lora_checkpoint_spec = _build_lora_checkpoint_spec(checkpoint_metadata)
+    is_adapter_param_name = getattr(bridge._model_bridge, "_is_adapter_param_name", None)
+    _lora_checkpoint_spec = _build_lora_checkpoint_spec(checkpoint_metadata, is_adapter_param_name)
     if _lora_checkpoint_spec is None:
         print("[convert] No LoRA adapter weights detected; exporting the full checkpoint directly")
     else:

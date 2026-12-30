@@ -12,19 +12,16 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-
-
-torch = pytest.importorskip("torch")
-pytest.importorskip("sglang")
+import torch
+from sglang.srt.managers import mm_schedule
+from sglang.srt.managers.scheduler import DisaggregationMode, Scheduler
+from sglang.srt.managers.scheduler_components import weight_updater
+from sglang.srt.managers.scheduler_components.pause_state import PauseState
+from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 
 
 @pytest.fixture
 def lifecycle(monkeypatch):
-    from sglang.srt.managers import mm_schedule
-    from sglang.srt.managers.scheduler import DisaggregationMode, Scheduler
-    from sglang.srt.managers.scheduler_components import weight_updater
-    from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
-
     cache = MultiModalStaticCache(4096)
     monkeypatch.setattr(mm_schedule, "embedding_cache", cache)
     monkeypatch.setattr(torch.distributed, "barrier", lambda **_kwargs: None)
@@ -46,36 +43,24 @@ def lifecycle(monkeypatch):
     )
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.wait_for_launched_forward = Mock()
-    manager = weight_updater.SchedulerWeightUpdaterManager
-    kwargs = {}
-    if manager.__dataclass_fields__["tp_cpu_group"].init:
-        kwargs["tp_cpu_group"] = object()
+    scheduler.pause_state = PauseState()
+    parallel = SimpleNamespace(tp_group=SimpleNamespace(cpu_group=object()))
+    monkeypatch.setattr(weight_updater, "get_parallel", lambda: parallel)
 
-        def set_paused(paused):
-            scheduler._engine_paused = paused
-
-    else:
-        from sglang.srt.managers.scheduler_components.pause_state import PauseState
-
-        parallel = SimpleNamespace(tp_group=SimpleNamespace(cpu_group=object()))
-        monkeypatch.setattr(weight_updater, "get_parallel", lambda: parallel)
-        scheduler.pause_state = PauseState()
-
-        def set_paused(paused):
-            if paused:
-                scheduler.pause_state.pause()
-            else:
-                scheduler.pause_state.resume()
+    def set_paused(paused):
+        if paused:
+            scheduler.pause_state.pause()
+        else:
+            scheduler.pause_state.resume()
 
     set_paused(True)
     scheduler.disaggregation_mode = DisaggregationMode.NULL
     scheduler.record_weight_version_change = Mock()
-    updater = manager(
+    updater = weight_updater.SchedulerWeightUpdaterManager(
         tp_worker=SimpleNamespace(
             weight_update_runners=lambda: [("target", runner)], deserialize_own_rank=lambda tensors: tensors
         ),
         draft_worker=None,
-        **kwargs,
         memory_saver_adapter=None,
         flush_cache=Mock(return_value=True),
         is_fully_idle=lambda **_kwargs: True,
@@ -165,8 +150,6 @@ def test_unpaused_weight_update_invalidates_before_next_request(lifecycle):
 
 
 def test_text_only_weight_update_does_not_require_vision_cache(lifecycle, monkeypatch):
-    from sglang.srt.managers import mm_schedule
-
     monkeypatch.setattr(mm_schedule, "embedding_cache", None)
     lifecycle.set_paused(False)
     lifecycle.update(2)

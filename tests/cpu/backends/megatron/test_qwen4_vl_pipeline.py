@@ -3,15 +3,18 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import megatron.bridge.models.qwen.qwen4_exp_vl_bridge as qwen4
 import pytest
 import torch
+from megatron.core import parallel_state
+from megatron.core.transformer.experimental_attention_variant.qsa import QwenSparseSelfAttention
+from megatron.core.transformer.hyper_connection import GatedResidualMTPHiddenNorm, GatedResidualOutputMixer
+from megatron.core.transformer.pipeline_parallel_layer_layout import PipelineParallelLayerLayout
+from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpConfig
 
 
 @pytest.fixture
 def provider(monkeypatch):
-    qwen4 = pytest.importorskip("megatron.bridge.models.qwen.qwen4_exp_vl_bridge", exc_type=ImportError)
-    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpConfig
-
     config = Qwen4ExpConfig(
         text_config={
             "num_hidden_layers": 48,
@@ -28,10 +31,6 @@ def provider(monkeypatch):
 
 
 def test_qwen4_vl_mtp_only_stage_builds_qsa(provider, monkeypatch):
-    from megatron.core import parallel_state
-    from megatron.core.transformer.experimental_attention_variant.qsa import QwenSparseSelfAttention
-    from megatron.core.transformer.pipeline_parallel_layer_layout import PipelineParallelLayerLayout
-
     layout = PipelineParallelLayerLayout("Et*16|t*16|t*16|mL", pipeline_model_parallel_size=4)
     layout.validate_layer_layout(num_layers=48, mtp_num_layers=1)
     provider.pipeline_model_parallel_size = 4
@@ -52,8 +51,6 @@ def test_qwen4_vl_mtp_only_stage_builds_qsa(provider, monkeypatch):
 
 
 def test_qwen4_vl_without_mtp_resolves_stage_defaults(provider, monkeypatch):
-    from megatron.core import parallel_state
-
     monkeypatch.setattr(parallel_state, "get_pipeline_model_parallel_rank", lambda: 0)
     provider._pg_collection = SimpleNamespace(pp=None)
     model = provider.provide()
@@ -64,3 +61,12 @@ def test_qwen4_vl_without_mtp_resolves_stage_defaults(provider, monkeypatch):
 
     model = provider.provide(post_process=False)
     assert (model.pre_process, model.post_process) == (True, False)
+
+
+def test_qwen4_vl_pp1_builds_qsa_gated_residual_mtp_spec(provider, monkeypatch):
+    monkeypatch.setattr(parallel_state, "get_pipeline_model_parallel_rank", lambda: 0)
+    provider.mtp_num_layers = 1
+    (layer,) = provider.build_mtp_spec().layer_specs
+    assert layer.submodules.mtp_model_layer.submodules.self_attention.module is QwenSparseSelfAttention
+    assert layer.submodules.hnorm is GatedResidualMTPHiddenNorm
+    assert layer.submodules.layer_norm is GatedResidualOutputMixer

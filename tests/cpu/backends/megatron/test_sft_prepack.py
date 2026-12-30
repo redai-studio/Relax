@@ -7,11 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import torch
 
-
-try:
-    from relax.backends.megatron import actor as actor_module
-except (ImportError, AssertionError) as exc:
-    pytest.skip(f"relax.backends.megatron.actor unavailable: {exc}", allow_module_level=True)
+from relax.backends.megatron import actor as actor_module
 
 
 def test_sft_prepacked_iterator_close_releases_device_batch_and_event():

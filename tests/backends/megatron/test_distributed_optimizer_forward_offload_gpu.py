@@ -4,11 +4,14 @@
 Run in a dedicated pytest process, optionally under torchrun for multiple
 ranks. Checks real DDP buffers, optimizer shards, clipping, parameter gather
 and nonfinite rejection with only rank zero injecting bad gradients. Does not
-cover QSA, MoE routing or long-sequence kernels.
+cover QSA, MoE routing or long-sequence kernels. The candidate also exercises
+colocate park/wake between updates with real optimizer-owned state.
 """
 
 import os
+import traceback
 from argparse import Namespace
+from collections.abc import Iterator
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -16,38 +19,52 @@ from unittest.mock import Mock
 import pytest
 import torch
 import torch.distributed as dist
+from megatron.core import parallel_state
+from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+from megatron.core.distributed import param_and_grad_buffer as buffer_module
+from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
+from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.tensor_parallel.layers import set_defaults_if_not_set_tensor_model_parallel_attributes
+from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.transformer_config import TransformerConfig
+from transformer_engine.pytorch.optimizers import FusedAdam
+
+from relax.utils.training.nonfinite_grad import configure_nonfinite_guard, install_nonfinite_guard
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="DistributedOptimizer and TE Adam require CUDA")
-@pytest.mark.parametrize("overlap", [False, True], ids=["synchronous_gather", "overlapped_gather"])
-def test_distributed_optimizer_forward_offload_matches_resident_master(
-    monkeypatch: pytest.MonkeyPatch, tmp_path, record_property, overlap: bool
-) -> None:
+@pytest.fixture(scope="module")
+def nccl_rank(tmp_path_factory: pytest.TempPathFactory) -> Iterator[int]:
     pytest.importorskip("megatron.core", exc_type=ImportError)
-    from megatron.core import parallel_state
-    from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
-    from megatron.core.distributed import param_and_grad_buffer as buffer_module
-    from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
-    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
-    from megatron.core.tensor_parallel.layers import set_defaults_if_not_set_tensor_model_parallel_attributes
-    from megatron.core.transformer.module import MegatronModule
-    from megatron.core.transformer.transformer_config import TransformerConfig
-    from transformer_engine.pytorch.optimizers import FusedAdam
-
-    from relax.backends.megatron import model as module
-    from relax.utils.training.nonfinite_grad import configure_nonfinite_guard, install_nonfinite_guard
-
+    # Both parameterizations use the same torchrun rendezvous. Keep the world
+    # group alive so the second case cannot read stale NCCL bootstrap keys.
     assert not dist.is_initialized(), "Run this regression in a dedicated pytest process"
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     rank = int(os.environ.get("RANK", "0"))
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     dist.init_process_group(
         "nccl",
-        init_method="env://" if world_size > 1 else (tmp_path / "rendezvous").as_uri(),
+        init_method="env://" if world_size > 1 else (tmp_path_factory.mktemp("nccl") / "rendezvous").as_uri(),
         rank=rank,
         world_size=world_size,
         timeout=timedelta(seconds=90),
     )
+    try:
+        yield rank
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="DistributedOptimizer and TE Adam require CUDA")
+@pytest.mark.parametrize("overlap", [False, True], ids=["synchronous_gather", "overlapped_gather"])
+def test_distributed_optimizer_forward_offload_matches_resident_master(
+    monkeypatch: pytest.MonkeyPatch, nccl_rank: int, record_property, overlap: bool
+) -> None:
+    # Keep lazy: importing relax.backends.megatron runs package initialization
+    # side effects; model also imports checkpoint, which patches torch
+    # ShardedTensor/EnumerableShardingSpec at import time.
+    from relax.backends.megatron import model as module
+    from relax.backends.megatron.weight_update.train_offload import _SelectiveOffloadStrategy
+
     try:
         parallel_state.initialize_model_parallel(create_gloo_process_groups=False)
         config = TransformerConfig(
@@ -130,6 +147,14 @@ def test_distributed_optimizer_forward_offload_matches_resident_master(
             models.append(ddp)
             optimizers.append(optimizer)
 
+        offloader = _SelectiveOffloadStrategy([models[1]], optimizers[1], SimpleNamespace(optimizer_cpu_offload=False))
+        assert all(not child.optimizer.state for child in optimizers[1].chained_optimizers)
+        offloader.offload()
+        offloader.reload()
+        assert all(not child.optimizer.state for child in optimizers[1].chained_optimizers)
+        for left, right in zip(models[0].parameters(), models[1].parameters(), strict=True):
+            torch.testing.assert_close(left, right, rtol=0, atol=0)
+
         args = Namespace(
             empty_unused_memory_level=0,
             megatron_to_hf_mode="raw",
@@ -185,7 +210,7 @@ def test_distributed_optimizer_forward_offload_matches_resident_master(
             losses[variant].append(loss.detach())
             loss.backward()
             models[variant].finish_grad_sync()
-            if context.get("bad") is not None and rank == 0:
+            if context.get("bad") is not None and nccl_rank == 0:
                 models[variant].module.up.weight.main_grad.view(-1)[0] = context["bad"]
             return []
 
@@ -257,7 +282,12 @@ def test_distributed_optimizer_forward_offload_matches_resident_master(
             ):
                 left_opt, right_opt = left_child.optimizer, right_child.optimizer
                 for left_group, right_group in zip(left_opt.param_groups, right_opt.param_groups, strict=True):
-                    assert left_group["step"] == right_group["step"] == step + 1
+                    # FusedAdam skips empty local shards before creating the step counter.
+                    assert len(left_group["params"]) == len(right_group["params"])
+                    if left_group["params"]:
+                        assert left_group["step"] == right_group["step"] == step + 1
+                    else:
+                        assert "step" not in left_group and "step" not in right_group
                     assert left_group["lr"] == right_group["lr"] > 0
                     for left, right in zip(left_group["params"], right_group["params"], strict=True):
                         for key in ("master_param", "exp_avg", "exp_avg_sq"):
@@ -267,6 +297,20 @@ def test_distributed_optimizer_forward_offload_matches_resident_master(
                                 rtol=0,
                                 atol=0,
                             )
+            offloader.offload()
+            parked_state = [
+                (state, key, state[key])
+                for child in optimizers[1].chained_optimizers
+                for state in child.optimizer.state.values()
+                for key in ("master_param", "exp_avg", "exp_avg_sq")
+            ]
+            assert parked_state
+            assert all(value.device.type == "cpu" and value.is_pinned() for _, _, value in parked_state)
+            assert all(buffer.param_data.untyped_storage().nbytes() == 0 for buffer in models[1].buffers)
+            offloader.reload()
+            assert all(state[key] is value for state, key, value in parked_state)
+            for left, right in zip(models[0].parameters(), models[1].parameters(), strict=True):
+                torch.testing.assert_close(left, right, rtol=0, atol=0)
         assert gather.call_count >= 8
         assert any(
             not torch.equal(parameter, initial)
@@ -275,7 +319,10 @@ def test_distributed_optimizer_forward_offload_matches_resident_master(
         record_property("model_parameter_bytes", model_bytes)
         record_property("gradient_norms", [float(norm) for norm in gradient_norms])
         record_property("param_gather_calls", gather.call_count)
+    except BaseException:
+        # A peer may still be in NCCL; expose the first failure before collective teardown can wait on it.
+        traceback.print_exc()
+        raise
     finally:
         torch.cuda.synchronize()
         parallel_state.destroy_model_parallel()
-        dist.destroy_process_group()

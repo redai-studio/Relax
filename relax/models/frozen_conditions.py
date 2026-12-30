@@ -14,9 +14,11 @@ import hashlib
 import json
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import torch
+
+if TYPE_CHECKING:
+    import torch
 
 
 def image_condition_key(data: dict[str, Any], *, version: str, dtype: torch.dtype) -> bytes:

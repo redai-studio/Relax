@@ -1,0 +1,59 @@
+# Kimi K3.1 Pro SFT on 910C
+
+The [Kimi K3.1 Pro configuration](kimi_k31_pro.yaml) trains all 93 layers on 64 hosts with eight physical 910C devices per host. Each device exposes two logical NPUs, giving 1,024 training ranks on 512 devices.
+
+Use the standard Relax NPU Turbo image with Kimi K3.1 Pro support (Torch 2.13, CANN 9.2) on every host. The launcher uses the bundled FSDPTurbo installation at `$FSDPTURBO_ROOT`. Set `KIMI_TURBO_ROOT` only to test a compatible local checkout.
+
+## Full-depth SFT on 64 hosts
+
+Run the [512-card launcher](../../scripts/training/sft/run-kimi-k3.1-pro-sft-fsdp-turbo-512xnpu.sh) once on the Ray head. Initialize CANN on every host before starting Ray. Check that Python can import `cann_ops_transformer` and `cann_ops_nn`. Configure the HCCL and Gloo network interfaces for the cluster.
+
+Set `MASTER_ADDR` to the Ray head IP. Mount the source trees, checkpoint and data at identical absolute paths on all workers.
+
+- Set `HF_CHECKPOINT` to the indexed 93-layer Hugging Face checkpoint directory with its tokenizer and image processor. The loader accepts BF16 weights and MXFP4 routed experts.
+- Set `DATA_PATH` to an OpenSearch-VL JSONL or Parquet file with `messages`, `images` and optional `tools`. Use at least one readable image per sample to keep the sharded vision forwards aligned across ranks.
+
+The default invocation submits to an existing Ray cluster. It never starts or stops Ray. The launcher also saves the submission output in `LOG_DIR` (default `log/` under the Relax root).
+
+```bash
+export MASTER_ADDR HF_CHECKPOINT DATA_PATH
+script=scripts/training/sft/run-kimi-k3.1-pro-sft-fsdp-turbo-512xnpu.sh
+DRY_RUN=1 bash "$script"
+bash "$script"  # Eight updates by default
+```
+
+On **dedicated hosts only**, run the command below on each host to use the [multi-node NPU entrypoint](../../scripts/entrypoint/local-npu-multinode.sh). It stops local Ray and Python processes before startup. Set `MASTER_ADDR` to the head pod name and provide each host's own `POD_NAME` and `HOST_IP`. Leave `RELAX_ENTRYPOINT_MODE`, `RAY_ADDRESS` and `RAY_DASHBOARD_ADDRESS` unset. Workers join the cluster and only the head submits training.
+
+```bash
+START_LOCAL_RAY=1 WORLD_SIZE=64 NUM_NPUS=16 bash "$script"
+```
+
+The full-depth recipe uses pretrained weights and learned routing. It freezes the vision tower and DSA indexer, preserves the thinking template and computes a global mean over supervised tokens. `NUM_STEPS` sets the number of updates to attempt. The 1,000-step cosine schedule is independent of the test length. This recipe does not request checkpoint export.
+
+| Setting           | Full-depth recipe                                                       |
+| ----------------- | ----------------------------------------------------------------------- |
+| Batch             | Global 256, microbatch 1, dynamic sequences up to 32,768 tokens         |
+| Dense parallelism | FSDP 1,024, Ulysses CP 4, TP 1, effective DP 256                        |
+| Experts           | EP 64, Expert FSDP 16, expert input shards placed on adjacent ranks     |
+| Precision         | FP32 master parameters and reductions, BF16 compute                     |
+| Optimizer         | AdamWSwap with a 30% device residency budget for optimizer states       |
+| Activations       | 8 GiB swap cache with a 1 GiB soft retention limit (`keep_rate: 0.125`) |
+| Recomputation     | Language layers only, with KDA recomputation skipped                    |
+| FSDP prefetch     | One module ahead in each direction, zero expert layers offloaded        |
+
+The language model shards the expanded multimodal sequence after image encoding. Targets shift before sharding, so a boundary prediction can supervise the following rank's first token. The router replay scope sets `keep_on_device: true` to retain top-k and gather outputs until recomputation. Other scopes use the swap cache by default. Keep `memory.chunk_loss` disabled.
+
+`relax_performance.kimi_pairwise_fsdp` splits dense world collectives into two stages on a 512 × 2 mesh. It requires adjacent ranks on the same physical device and native FSDP with an even, full-world shard group. Smaller expert groups retain their native collectives. `distributed.expert_fsdp_local` controls the independent expert mesh layout. Both options default to false.
+
+For lower device memory use, set `relax_performance.kimi_offload_expert_layers` to the number of trailing MoE layers to place on the host. This requires native Expert FSDP, AdamWSwap and `cpu_offload: false`.
+
+### Reproduce the 100-step run
+
+The 100-step run used a window of four batches for AdamWSwap device-to-host (D2H) state copies. The shared NPU Turbo image includes this option. The launcher passes `FSDP_TURBO_D2H_WINDOW` to the training actors.
+
+```bash
+FSDP_TURBO_D2H_WINDOW=4 NUM_STEPS=100 DRY_RUN=1 bash "$script"
+FSDP_TURBO_D2H_WINDOW=4 NUM_STEPS=100 bash "$script"
+```
+
+Leave the variable unset or set it to `0` for the default copy schedule. A positive limit makes each optimizer wait for its oldest pending batch when the window fills. Host-to-device prefetch and remote storage backends are unchanged.

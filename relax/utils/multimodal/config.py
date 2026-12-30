@@ -7,7 +7,7 @@ image, video, and audio processing in the multimodal pipeline.
 """
 
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any
 
 
 @dataclass
@@ -32,7 +32,7 @@ class MultimodalConfig:
 
     image_max_token_num: int = 16384
     image_min_token_num: int = 4
-    image_resize_scale_factor: Optional[int] = None
+    image_resize_scale_factor: int | None = None
     video_min_token_num: int = 128
     video_max_token_num: int = 768
     video_fps: float = 2.0
@@ -95,51 +95,51 @@ DEFAULT_AUDIO_SAMPLE_RATE = 16000
 DEFAULT_FRAME_FACTOR = 2
 
 
-def get_image_max_token_num(config: Optional[MultimodalConfig] = None) -> int:
+def get_image_max_token_num(config: MultimodalConfig | None = None) -> int:
     """Get image max token num from config or default."""
     return config.image_max_token_num if config else DEFAULT_IMAGE_MAX_TOKEN_NUM
 
 
-def get_image_min_token_num(config: Optional[MultimodalConfig] = None) -> int:
+def get_image_min_token_num(config: MultimodalConfig | None = None) -> int:
     """Get image min token num from config or default."""
     return config.image_min_token_num if config else DEFAULT_IMAGE_MIN_TOKEN_NUM
 
 
-def get_video_min_token_num(config: Optional[MultimodalConfig] = None) -> int:
+def get_video_min_token_num(config: MultimodalConfig | None = None) -> int:
     """Get video min token num from config or default."""
     return config.video_min_token_num if config else DEFAULT_VIDEO_MIN_TOKEN_NUM
 
 
-def get_video_max_token_num(config: Optional[MultimodalConfig] = None) -> int:
+def get_video_max_token_num(config: MultimodalConfig | None = None) -> int:
     """Get video max token num from config or default."""
     return config.video_max_token_num if config else DEFAULT_VIDEO_MAX_TOKEN_NUM
 
 
-def get_video_fps(config: Optional[MultimodalConfig] = None) -> float:
+def get_video_fps(config: MultimodalConfig | None = None) -> float:
     """Get video FPS from config or default."""
     return config.video_fps if config else DEFAULT_VIDEO_FPS
 
 
-def get_video_fps_min_frames(config: Optional[MultimodalConfig] = None) -> int:
+def get_video_fps_min_frames(config: MultimodalConfig | None = None) -> int:
     """Get video FPS min frames from config or default."""
     return config.video_fps_min_frames if config else DEFAULT_VIDEO_FPS_MIN_FRAMES
 
 
-def get_video_fps_max_frames(config: Optional[MultimodalConfig] = None) -> int:
+def get_video_fps_max_frames(config: MultimodalConfig | None = None) -> int:
     """Get video FPS max frames from config or default."""
     return config.video_fps_max_frames if config else DEFAULT_VIDEO_FPS_MAX_FRAMES
 
 
-def get_audio_sample_rate(config: Optional[MultimodalConfig] = None) -> int:
+def get_audio_sample_rate(config: MultimodalConfig | None = None) -> int:
     """Get audio sample rate from config or default."""
     return config.audio_sample_rate if config else DEFAULT_AUDIO_SAMPLE_RATE
 
 
-def get_image_resize_scale_factor(config: Optional[MultimodalConfig] = None) -> Optional[int]:
+def get_image_resize_scale_factor(config: MultimodalConfig | None = None) -> int | None:
     """Get image resize scale factor from config, or None if not set."""
     return config.image_resize_scale_factor if config else None
 
 
-def get_frame_factor(config: Optional[MultimodalConfig] = None) -> int:
+def get_frame_factor(config: MultimodalConfig | None = None) -> int:
     """Get audio sample rate from config or default."""
     return config.frame_factor if config else DEFAULT_FRAME_FACTOR

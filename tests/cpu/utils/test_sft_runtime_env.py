@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import logging
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -8,6 +9,20 @@ import pytest
 from relax.engine.sft.runtime import sft_tq_num_shards
 from relax.utils.env import EnvProperty, Envs, known_env_names
 from relax.utils.utils import post_process_env
+
+
+@pytest.fixture(autouse=True)
+def _preconfigure_logging():
+    """Configure logging before caplog installs its root handler.
+
+    ``configure_logger()`` removes all root handlers on its first effective
+    call. Doing that during setup keeps pytest's caplog handler intact for the
+    test call phase.
+    """
+    from relax.utils.logging_utils import configure_logger
+
+    configure_logger()
+    yield
 
 
 def _make_args() -> SimpleNamespace:
@@ -135,6 +150,22 @@ def test_post_process_env_forwards_only_opted_in_bindings(monkeypatch):
     assert "LOCAL_RANK" not in env
 
 
+@pytest.mark.parametrize("configured", [{}, {"GENRM_OFFLOAD_RELEASE_TIMEOUT_S": "300"}])
+def test_post_process_env_forwards_genrm_settings(monkeypatch, configured):
+    driver = {
+        "GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS": "64",
+        "GENRM_OFFLOAD_RELEASE_TIMEOUT_S": "420",
+    }
+    monkeypatch.delenv("RELAX_PROPAGATE_ENV_VARS", raising=False)
+    monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
+    for name, value in driver.items():
+        monkeypatch.setenv(name, value)
+
+    worker = post_process_env(_make_args(), {"env_vars": configured.copy()})["env_vars"]
+
+    assert {name: worker.get(name) for name in driver} == driver | configured
+
+
 def test_post_process_env_propagates_sdk_configuration(monkeypatch):
     from rl_lens import get_runtime_envs, initialize_run
 
@@ -217,6 +248,16 @@ def test_post_process_env_tokenizer_without_passthrough_list(monkeypatch, driver
     monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
     env = post_process_env(_make_args(), {"env_vars": {}})["env_vars"]
     assert env.get("TOKENIZERS_PARALLELISM") == driver_value
+
+
+def test_post_process_env_redacts_credentials_in_log(monkeypatch, caplog):
+    monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
+    secret = "clearml-secret-value-123"
+    with caplog.at_level(logging.INFO):
+        post_process_env(_make_args(), {"env_vars": {"CLEARML_API_SECRET_KEY": secret}})
+
+    assert secret not in caplog.text
+    assert "CLEARML_API_SECRET_KEY" in caplog.text
 
 
 def test_nonfinite_delivery_policy_reaches_training_workers(monkeypatch):

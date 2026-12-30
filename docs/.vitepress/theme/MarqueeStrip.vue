@@ -119,7 +119,7 @@ const items: ShowcaseItem[] = [
     desc: 'Use the V4.1 Flash scripts for supervised fine-tuning and visual reasoning on Open-R1.',
     descZh: '提供 V4.1 Flash 监督微调和 Open-R1 视觉推理脚本。',
     tags: ['Vision', 'SFT', 'Open-R1'],
-    link: 'https://github.com/redai-studio/Relax/tree/main/examples/models/deepseek-v4.1/scripts',
+    link: 'https://github.com/redai-studio/Relax/tree/main/examples/models/deepseek-v41/scripts',
     category: 'model',
   },
   {

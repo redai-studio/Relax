@@ -19,22 +19,23 @@ from __future__ import annotations
 import json
 import sys
 from argparse import Namespace
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from relax.agentic.session.state import SessionForest, check_messages
 
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
     """Parse every non-blank UTF-8 line of ``path`` as one JSON object."""
-
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
 def chars(text: str) -> list[int]:
     """Token ids as char codes — the codec every fake tokenizer agrees on."""
-
     return [ord(ch) for ch in text]
 
 
@@ -84,7 +85,6 @@ class FakeMpu:
 
 def install_fake_mpu(monkeypatch: Any, **kwargs: Any) -> FakeMpu:
     """Install a fake ``megatron.core`` so the emit path runs off-GPU."""
-
     mpu = FakeMpu(**kwargs)
     megatron = sys.modules.get("megatron") or SimpleNamespace()
     core = SimpleNamespace(mpu=mpu)
@@ -97,7 +97,6 @@ def install_fake_mpu(monkeypatch: Any, **kwargs: Any) -> FakeMpu:
 def obs_args(tmp_path: Path, **overrides: Any) -> Namespace:
     """Session-observation args namespace — the union both fixture copies
     used."""
-
     args = {
         "dump_agentic_obs": str(tmp_path),
         "agentic_obs_run_id": "run_test",
@@ -118,7 +117,6 @@ def obs_args(tmp_path: Path, **overrides: Any) -> Namespace:
 
 def train_args(tmp_path: Path, **overrides: Any) -> Namespace:
     """Train-emit args namespace — the superset of both fixture copies."""
-
     args = {
         "dump_agentic_obs": str(tmp_path),
         "agentic_obs_run_id": "run_test",
@@ -148,7 +146,6 @@ def train_args(tmp_path: Path, **overrides: Any) -> Namespace:
 def rollout_data(export_ids: list[int], **overrides: Any) -> dict[str, Any]:
     """Training-input columns for the given export ids — identical
     responses."""
-
     import torch
 
     count = len(export_ids)
@@ -179,7 +176,6 @@ def forest_with_initial_obs(
     train_metadata: dict[str, Any] | None = None,
 ) -> tuple[SessionForest, Any]:
     """A forest holding one committed observation under the root."""
-
     forest = SessionForest.create_empty(
         session_id=session_id,
         group_index=group_index,
@@ -202,7 +198,6 @@ def forest_with_initial_obs(
 def two_turn_forest() -> tuple[SessionForest, str]:
     """Build a forest whose export lineage is root -> obs -> resp -> obs ->
     resp."""
-
     forest = SessionForest.create_empty(
         session_id="shard_3.session-abcdef",
         group_index=2,

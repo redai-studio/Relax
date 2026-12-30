@@ -580,3 +580,43 @@ def test_selector_excludes_invalid_pooled_tails_without_extra_mask(monkeypatch, 
     )
     assert torch.equal(chosen, expected)
     assert not (chosen & (columns[None, :] >= complete[docs.long(), None])).any()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="QSA pooling after CP reconstruction requires CUDA")
+@pytest.mark.parametrize("cp_size", [1, 4])
+def test_pool_resolves_rounding_ties_after_cp_reconstruction(monkeypatch, cp_size):
+    from megatron.core import parallel_state
+    from megatron.core.ssm.mamba_context_parallel import reconstruct_tensor_cp
+    from megatron.core.transformer.experimental_attention_variant import qsa
+
+    # 31,680 tokens in the rollout regression pack. Channel 1 identifies each
+    # stripe independently of the rounding tie in channel 0.
+    length = 31_680
+    keys = torch.empty(length, 2, device="cuda", dtype=torch.bfloat16)
+    keys[:, 0] = torch.tensor([1.0, 2**-26, -1.0, 2**-26], device="cuda").repeat(length // 4)
+    keys[:, 1] = torch.arange(8, device="cuda").repeat_interleave(length // 8)
+    monkeypatch.setattr(parallel_state, "get_context_parallel_world_size", lambda: cp_size)
+    local = keys
+    if cp_size == 4:
+        stripes = keys.chunk(8)
+        shards = [torch.cat((stripes[i], stripes[7 - i])) for i in range(4)]
+        local = shards[1]
+
+        def all_gather(outputs, tensor, group):
+            for out, src in zip(outputs, shards, strict=True):
+                out.copy_(src)
+
+        monkeypatch.setattr(parallel_state, "get_context_parallel_group", lambda: None)
+        monkeypatch.setattr(parallel_state, "get_context_parallel_rank", lambda: 1)
+        monkeypatch.setattr(torch.distributed, "all_gather", all_gather)
+
+    restored = reconstruct_tensor_cp(local)
+    positions = torch.arange(length, device="cuda", dtype=torch.int32)
+    pooled, _, valid = qsa.QSAIndexer._pool_keys(
+        _selector_module(), restored, torch.zeros_like(positions), positions, length
+    )
+    # Pairwise FP32 additions round to +1 and -1. A serial index_add_
+    # leaves 2**-28 after pooling, enough to flip a tied router score.
+    assert valid.all()
+    assert torch.count_nonzero(pooled[..., 0]) == 0
+    assert torch.equal(pooled[0, :, 1], keys[::4, 1])

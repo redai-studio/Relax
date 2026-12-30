@@ -25,7 +25,7 @@ import torch.distributed as dist
 
 from relax.utils.logging_utils import get_logger
 
-from .common import IPC_DTYPES
+from .common import IPC_DTYPES, is_mtp_param_name
 from .layout import TensorRegion
 from .quant_kernels import QuantizedSourceRecipe, format_fp8_quant_mode, make_qsrc_key
 from .schedule import SourceRegionSpec
@@ -95,7 +95,6 @@ def _normalize_global_name(name: str) -> str:
 logger = get_logger(__name__)
 
 _EXPERT_WEIGHT_RE = re.compile(r"\.experts\.linear_fc([12])\.weight(\d+)$")
-_MTP_RE = re.compile(r"(?:^|\.)(?:mtp\w*|nextn\w*|multi_token_prediction)(?:\.|$)")
 _VOCAB_PARAM_NAMES = frozenset(
     {
         "embedding.word_embeddings.weight",
@@ -131,6 +130,86 @@ def clip_vocab_region(info_name: str, item: dict[str, Any], vocab_size: int | No
     return clipped
 
 
+def _expert_mapping(bridge_converter, name: str):
+    global_name = _normalize_global_name(name)
+    _, task = bridge_converter._lookup_task(global_name)
+    return task.mapping if task is not None else bridge_converter._lookup_mapping(global_name)[1]
+
+
+def _is_stacked_expert(mapping, ep_size: int) -> bool:
+    shards = getattr(mapping, "stacked_expert_shards", None)
+    if shards is None:
+        return False
+    if shards != ep_size:
+        raise ValueError(f"Stacked expert layout expects {shards} EP shards, got {ep_size}")
+    return True
+
+
+def iter_bridge_experts(
+    rank_buckets: list[list[tuple[str, torch.Tensor]]],
+    bridge_converter,
+    skip_names: frozenset[str],
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Rebuild stacked expert tensors once, preserving rank order for ordinary per-expert mappings."""
+    for rank, bucket in enumerate(rank_buckets):
+        for index, (name, param) in enumerate(bucket):
+            if name in skip_names:
+                continue
+            if len(rank_buckets) == 1 or not _is_stacked_expert(
+                _expert_mapping(bridge_converter, name), len(rank_buckets)
+            ):
+                yield name, param
+            elif rank == 0:
+                shards = [part[index] for part in rank_buckets]
+                if any(key != name or shard.shape != param.shape for key, shard in shards):
+                    raise ValueError(f"Inconsistent stacked EP shards for {name}")
+                yield name, torch.cat([shard for _, shard in shards], dim=0)
+
+
+def _stacked_expert_regions(
+    name: str, value: torch.Tensor, hf: str, ep_rank: int, ep_size: int, num_experts: int
+) -> list[dict[str, Any]]:
+    """Split contiguous EP-local [expert, row, column] blocks without copying.
+
+    Offsets are relative to the snapshot view, not its backing pinned pool.
+    Only mappings declaring this layout may use it. The receiver handles TP
+    slicing and any backend-specific gate/up permutation.
+    """
+    if (
+        value.ndim != 3
+        or not isinstance(hf, str)
+        or not 0 <= ep_rank < ep_size
+        or value.size(0) * ep_size != num_experts
+    ):
+        return []
+    base, _, projection = hf.rpartition(".")
+    if not base.endswith(".experts") or not name.endswith("." + hf):
+        return []
+    if projection == "gate_up_proj" and value.size(1) % 2 == 0:
+        components = ("gate", "up")
+    elif projection == "down_proj":
+        components = ("down",)
+    else:
+        return []
+    count, rows, cols = value.shape
+    rows //= len(components)
+    return [
+        {
+            "hf": f"{base}.{ep_rank * count + local_id}.{component}_proj.weight",
+            "source": name,
+            "global_shape": [rows, cols],
+            "offset": [0, 0],
+            "shape": [rows, cols],
+            "storage_offset": (local_id * len(components) + slot) * rows * cols,
+            "stride": cols,
+            "dtype": str(value.dtype),
+            "itemsize": value.element_size(),
+        }
+        for local_id in range(count)
+        for slot, component in enumerate(components)
+    ]
+
+
 def extract_bf16_expert_regions(
     info_name: str,
     parameter: torch.Tensor,
@@ -144,7 +223,7 @@ def extract_bf16_expert_regions(
     regions."""
     global_name = _normalize_global_name(info_name)
     match = _EXPERT_WEIGHT_RE.search(global_name)
-    if match is None or _MTP_RE.search(global_name) is not None:
+    if match is None or is_mtp_param_name(global_name):
         return []
     if (
         parameter.dtype != torch.bfloat16
@@ -504,7 +583,7 @@ def _collect_direct_sources_core(
     coords = (
         parallel_coords if parallel_coords is not None else UnifiedMegatronSource._parallel_coords(global_rank=rank)
     )
-    _pp_r, _ep_r, _dp_r, tp_rank, tp_size, etp_rank, etp_size = coords[:7]
+    _pp_r, ep_rank, _dp_r, tp_rank, tp_size, etp_rank, etp_size = coords[:7]
     bridge_converter.init_tasks()
     vocab_size = getattr(args, "vocab_size", None)
     use_fsdp = bool(getattr(args, "use_megatron_fsdp", False))
@@ -519,7 +598,7 @@ def _collect_direct_sources_core(
     if use_fsdp:
         return source_regions, megatron_to_logical, candidate_specs, source_tensors
 
-    from relax.backends.megatron.weight_update.qwen_ple_filter import QWEN_PLE_TABLE_PATTERN
+    from relax.backends.megatron.weight_update.qwen_ple_filter import is_bridge_ple_table
 
     try:
         from relax.backends.megatron.weight_update.tp_shard_source import local_tp_regions
@@ -572,19 +651,24 @@ def _collect_direct_sources_core(
             )
 
     for info_name, raw_tensor, expected_shape, extra_attrs in items_iter:
+        if is_mtp_param_name(_normalize_global_name(info_name)):
+            continue
         value = raw_tensor.detach()
         if str(value.dtype) not in IPC_DTYPES or not value.is_contiguous() or value.numel() == 0:
             continue
         if ".experts." in info_name:
             if value.dtype != torch.bfloat16:
                 continue
-            _, task = bridge_converter._lookup_task(_normalize_global_name(info_name))
-            mapping = (
-                task.mapping
-                if task is not None
-                else bridge_converter._lookup_mapping(_normalize_global_name(info_name))[1]
-            )
+            mapping = _expert_mapping(bridge_converter, info_name)
             if mapping is None:
+                continue
+            if _is_stacked_expert(mapping, getattr(args, "expert_model_parallel_size", 1)):
+                if etp_size == 1 and not qcfg and not transposes_down:
+                    items = _stacked_expert_regions(
+                        info_name, value, mapping.hf_param, ep_rank, args.expert_model_parallel_size, args.num_experts
+                    )
+                    if items:
+                        _register_items(info_name, value, items)
                 continue
             items = extract_bf16_expert_regions(
                 info_name,
@@ -603,7 +687,7 @@ def _collect_direct_sources_core(
                 )
             continue
 
-        if re.search(QWEN_PLE_TABLE_PATTERN, info_name):
+        if is_bridge_ple_table(info_name):
             continue
         if expected_shape is not None and tuple(value.shape) != expected_shape:
             continue
@@ -814,6 +898,12 @@ def resolve_direct_megatron_params(
     return direct_megatron
 
 
+def _logical_bytes(info: Any) -> int:
+    # Stacked experts share one parameter name across EP ranks. ParamInfo
+    # describes only the rank-local rows, even after the PP/EP inventory merge.
+    return info.size * info.attrs.get("stacked_expert_shards", 1)
+
+
 class UnifiedMegatronSource:
     """Extracts direct `SourceRegionSpec`s and exports fallback params via
     native GPU Bridge collectives (or CPU Gloo when NCCL is unavailable)."""
@@ -832,19 +922,21 @@ class UnifiedMegatronSource:
     def required_fallback_group_kinds(self) -> frozenset[str]:
         """Exact Megatron NCCL group kinds (`tp`, `pp`, `ep`, `etp`) needed by
         `_fallback_plan` under native GPU Bridge export."""
+        from relax.backends.megatron.weight_update.qwen_ple_filter import is_bridge_ple_table, is_mindspeed_ple_table
+
         if not self._fallback_plan:
             return frozenset()
         kinds: set[str] = {"pp"}
         for item in self._fallback_plan:
             name = item.info.name
+            if is_bridge_ple_table(name):
+                kinds.add("ep" if is_mindspeed_ple_table(name) else "tp")
+                continue
             is_expert = ".experts." in name
             is_sharded = bool(
-                (
-                    item.info.attrs.get("tensor_model_parallel")
-                    and item.info.attrs.get("parallel_mode") != "duplicated"
-                    and "expert_bias" not in name
-                )
-                or name.endswith(".per_layer_embedding.ple_embedding.ngram_embedding.weight")
+                item.info.attrs.get("tensor_model_parallel")
+                and item.info.attrs.get("parallel_mode") != "duplicated"
+                and "expert_bias" not in name
             )
             if is_expert:
                 kinds.add("ep")
@@ -917,7 +1009,7 @@ class UnifiedMegatronSource:
                     and info.attrs.get("parallel_mode") != "duplicated"
                     and expected_sz > 1
                 )
-                total += info.size * expected_sz if is_tp else info.size
+                total += _logical_bytes(info) * (expected_sz if is_tp else 1)
         return total
 
     def collect_local_sources(
@@ -1001,15 +1093,28 @@ class UnifiedMegatronSource:
                 and info.attrs.get("parallel_mode") != "duplicated"
                 and expected_sz > 1
             )
-            full_param_bytes = info.size * expected_sz if is_tp else info.size
+            full_param_bytes = _logical_bytes(info) * (expected_sz if is_tp else 1)
             total_model_bytes += full_param_bytes
             if info.name in direct_megatron:
+                continue
+            stacked = info.attrs.get("stacked_expert_shards", 1)
+            if stacked > 1:
+                # Gloo needs one owner for each contiguous expert block.
+                owners = {coord[1]: r for r, coord in sorted(candidates)}
+                if set(owners) != set(range(stacked)):
+                    raise RuntimeError(f"Incomplete EP ownership for {info.name}")
+                plan.append(
+                    _FallbackPlanItem(
+                        info=info, owner_ranks=tuple(owners[i] for i in range(stacked)), is_tp_sharded=True
+                    )
+                )
+                fallback_bytes += full_param_bytes
                 continue
             if not is_tp:
                 ordered = sorted(r for r, _ in candidates)
                 chosen_rank = ordered[len(plan) % len(ordered)]
                 plan.append(_FallbackPlanItem(info=info, owner_ranks=(chosen_rank,), is_tp_sharded=False))
-                fallback_bytes += info.size
+                fallback_bytes += full_param_bytes
                 continue
             # Non-expert TP groups share `(pp_r, dp_with_cp_r)` — NOT `ep_r`, which varies
             # across TP ranks whenever `EP > 1` (e.g. Qwen3.5-35B TP=2, EP=8).
@@ -1035,7 +1140,7 @@ class UnifiedMegatronSource:
             # run balanced across all ranks instead of bottlenecking on rank 0.
             chosen_owners = complete_groups[len(plan) % len(complete_groups)]
             plan.append(_FallbackPlanItem(info=info, owner_ranks=chosen_owners, is_tp_sharded=True))
-            fallback_bytes += info.size * len(chosen_owners)
+            fallback_bytes += full_param_bytes
 
         self._fallback_plan = plan
         self._expert_fb_phase_caches = []
@@ -1125,6 +1230,9 @@ class UnifiedMegatronSource:
 
                         shard_dict = shards_by_name[info.name]
                         partitions = [shard_dict[i] for i in range(len(item.owner_ranks))]
+                        if info.attrs.get("stacked_expert_shards", 1) > 1:
+                            local_hf.extend(_convert_one(info.name, torch.cat(partitions, dim=0)))
+                            continue
                         norm_name = info.name.replace(".to_wrap.", ".")
                         pdim = info.attrs.get("partition_dim", 0)
                         restored = _restore_tp_weight(norm_name, partitions, pdim, split_sizes_map.get(norm_name))
@@ -1188,12 +1296,12 @@ class UnifiedMegatronSource:
 
         from relax.backends.megatron.weight_update.common import all_gather_param, all_gather_params_async
         from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import (
-            _QWEN4EXP_PLE_TABLE_SUFFIX,
             _broadcast_converted_bucket,
             _chunk_with_mla_pairing,
             _load_to_gpu,
             _pp_broadcast,
         )
+        from relax.backends.megatron.weight_update.qwen_ple_filter import is_bridge_ple_table
 
         converter = self.iterator._bridge_converter
         converter.broadcast_and_apply_configs()
@@ -1227,7 +1335,7 @@ class UnifiedMegatronSource:
             cur_bucket: list[Any] = []
             cur_bytes = 0
             for info in expert_infos:
-                est_bytes = info.size * etp_size
+                est_bytes = _logical_bytes(info) * etp_size
                 if cur_bucket and cur_bytes + est_bytes > chunk_bytes:
                     expert_buckets.append(cur_bucket)
                     cur_bucket = []
@@ -1276,7 +1384,7 @@ class UnifiedMegatronSource:
                 non_ple_pairs = [
                     (info, param)
                     for info, param in zip(cur_infos, params, strict=True)
-                    if not info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX)
+                    if not is_bridge_ple_table(info.name)
                 ]
                 gathered_iter = (
                     iter(all_gather_params_async(non_ple_pairs, gdn_split_sizes=split_sizes_map))
@@ -1284,7 +1392,7 @@ class UnifiedMegatronSource:
                     else iter(())
                 )
                 for info, param in zip(cur_infos, params, strict=True):
-                    if info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX):
+                    if is_bridge_ple_table(info.name):
                         # Mirror native Bridge: assemble one HF PLE shard per TP
                         # collective instead of materializing the full n-gram table.
                         for converted in converter.iter_ple_shards(info.name, param):
@@ -1299,7 +1407,7 @@ class UnifiedMegatronSource:
                 del params, non_ple_pairs, gathered_iter
 
             for info in non_expert_infos:
-                est_bytes = info.size if info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX) else info.size * tp_size
+                est_bytes = info.size if is_bridge_ple_table(info.name) else info.size * tp_size
                 if batch and batch_bytes + est_bytes > chunk_bytes:
                     yield from _flush(batch)
                     batch = []

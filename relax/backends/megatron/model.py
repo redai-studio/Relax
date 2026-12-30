@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import dataclasses
+import inspect
 import itertools
 import json
 import math
@@ -9,10 +10,10 @@ import string
 import uuid
 from argparse import Namespace
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from megatron.core import mpu
@@ -43,7 +44,11 @@ from relax.backends.megatron.aten_scope import scoped_aten_no_fill
 from relax.backends.megatron.checkpoint import _save_lora_to_checkpoint
 from relax.backends.megatron.telemetry import observe_step, span
 from relax.engine.sft.runtime import is_rm_mode, resident_sft_param_overlap_enabled, should_bypass_main_output_layer
+from relax.hot_tune.megatron.optimizer import optimizer_init_context, training_model_provider
+from relax.hot_tune.operators import hybrid_trials_enabled
+from relax.hot_tune.trial import TrialRejected
 from relax.models.common.lora import finalize_lora_models
+from relax.models.common.mtp_metrics import mtp_metric_scales
 from relax.utils import tracking_utils
 from relax.utils.agentic_obs import observation_data_fields
 from relax.utils.data.stream_dataloader import MicroBatchListIterator, StreamingTQIterator
@@ -86,19 +91,28 @@ from .checkpoint import (
     load_checkpoint,
     save_checkpoint,
 )
+from .compat import get_post_model_hooks
 from .conditional_branch_sync import disable_frozen_conditional_branch_sync
 from .cp_utils import needs_unsplit_forward
 from .data import ROLLOUT_MINI_GLOBAL_SAMPLE_COUNTS_KEY, DataIterator, get_batch
-from .loss import get_log_probs_and_entropy, get_values, loss_function, normalize_reduced_loss_metrics
+from .loss import (
+    loss_function,
+    normalize_reduced_loss_metrics,
+    use_response_only_fp32_logits,
+)
 from .model_provider import (
     get_bridge_distributed_model,
     get_model_provider_func,
-    synchronize_unsplit_forward,
+    synchronize_model_setup,
     validate_mtp_only_trainable_params,
     wrap_model_provider_with_freeze,
 )
 from .selective_logits import supports_selective_head_rows
 from .train_trace_ranges import microbatch_trace_ranges, train_range
+
+
+if TYPE_CHECKING:
+    from relax.hot_tune.megatron.trial_step import StepObservation
 
 
 logger = get_logger(__name__)
@@ -184,7 +198,8 @@ def _bypass_output_layer(
     mtp_output_layer_calls: int = 0,
     gather_passthrough: bool = True,
     unfused_head_wgrad: bool = False,
-    recompute_chunks: bool = False,
+    fused_linear_ce: bool = False,
+    grpo_response_head: bool = False,
 ) -> Iterator[Callable | None]:
     """Defer the main output_layer so model() returns hidden_states.
 
@@ -201,7 +216,9 @@ def _bypass_output_layer(
 
     ``gather_passthrough=False`` keeps sequence-parallel hidden states local;
     MTP-only needs only a zero-valued autograd anchor and does not consume the
-    gathered sequence. No-op on PP stages with no output layer.
+    gathered sequence. ``fused_linear_ce=True`` leaves the TP input-gradient
+    reduction to the fused CE backward, which all-reduces ``dx`` itself. No-op
+    on PP stages with no output layer.
     """
     assert mtp_output_layer_calls >= 0, f"{mtp_output_layer_calls=}"
     output_layer = _find_lm_output_layer(model)
@@ -210,9 +227,6 @@ def _bypass_output_layer(
         return
 
     base_head = getattr(output_layer, "to_wrap", output_layer)
-    if recompute_chunks and getattr(getattr(base_head, "config", None), "defer_embedding_wgrad_compute", False):
-        raise ValueError("Chunked SFT recomputation requires deferred embedding wgrad off in the model config")
-
     original_forward = output_layer.forward
     sp_enabled = bool(getattr(base_head, "sequence_parallel", False))
     tp_group = getattr(base_head, "tp_group", None) or mpu.get_tensor_model_parallel_group()
@@ -220,13 +234,28 @@ def _bypass_output_layer(
     deferred_weight = None
     main_head_deferred = False
 
+    chunk_dgrad_via_gather = False
     if sp_enabled and gather_passthrough:
+        from megatron.core.tensor_parallel.layers import ColumnParallelLinear
         from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
+
+        # Only the native MCore head honors both switches in _chunked_call.
+        # TE MXFP8 heads, adapters and fused CE reduce dx themselves. The gather
+        # must only split their gradient or it will be summed a second time.
+        chunk_dgrad_via_gather = (
+            base_head is output_layer
+            and not fused_linear_ce
+            and type(output_layer) is ColumnParallelLinear
+            and hasattr(output_layer, "disable_grad_reduce")
+            and hasattr(output_layer, "allreduce_dgrad")
+        )
 
     def _passthrough(input_, weight=None, runtime_gather_output=None, **kwargs):
         nonlocal deferred_weight, main_head_deferred, remaining_mtp_calls
-        if remaining_mtp_calls > 0:
-            remaining_mtp_calls -= 1
+        detached_mtp_call = grpo_response_head and weight is not None and not weight.requires_grad
+        if detached_mtp_call or remaining_mtp_calls > 0:
+            if not detached_mtp_call:
+                remaining_mtp_calls -= 1
             return original_forward(
                 input_,
                 weight=weight,
@@ -235,13 +264,17 @@ def _bypass_output_layer(
             )
         if main_head_deferred:
             raise RuntimeError("output_layer was called more than once after all MTP head calls")
+        if grpo_response_head and (weight is not None or runtime_gather_output):
+            raise ValueError("Chunked GRPO head requires its own weight and TP-sharded logits")
         if getattr(output_layer, "_relax_chunked_grad_overlap_safe", False) and weight is not None:
             if weight is not base_head.weight:
                 raise ValueError("Chunked gradient overlap does not support an external head weight")
         main_head_deferred = True
         deferred_weight = weight
         if sp_enabled and gather_passthrough:
-            input_ = gather_from_sequence_parallel_region(input_, tensor_parallel_output_grad=False, group=tp_group)
+            input_ = gather_from_sequence_parallel_region(
+                input_, tensor_parallel_output_grad=chunk_dgrad_via_gather, group=tp_group
+            )
         return input_, None
 
     def _chunked_call(input_, weight=None, runtime_gather_output=None, *, labels=None):
@@ -251,7 +284,7 @@ def _bypass_output_layer(
         call_weight = weight if weight is not None else deferred_weight
         w = call_weight if call_weight is not None else output_layer.weight
         if w is None:
-            raise RuntimeError("Unable to resolve lm_head weight for chunked SFT loss")
+            raise RuntimeError("Unable to resolve the LM head weight for chunked projection")
         if input_.dtype != w.dtype:
             input_ = input_.to(w.dtype)
         if labels is not None:
@@ -280,10 +313,23 @@ def _bypass_output_layer(
                 logger.info("[chunked-head] checkpointed MTP0 head uses unfused wgrad; other layers unchanged")
                 output_layer._relax_chunked_head_wgrad_logged = True
         output_layer.sequence_parallel = False
+        prev_disable_grad_reduce = prev_allreduce_dgrad = None
+        if chunk_dgrad_via_gather:
+            # Input is the full sequence already gathered on every TP rank, and
+            # every rank owns just its vocab shard: the per-chunk dgrad all-reduce
+            # is redundant. Suppress it; the gather's backward reduce-scatter sums
+            # the partial (vocab-shard) gradients once per microbatch.
+            prev_disable_grad_reduce = output_layer.disable_grad_reduce
+            prev_allreduce_dgrad = output_layer.allreduce_dgrad
+            output_layer.disable_grad_reduce = True
+            output_layer.allreduce_dgrad = False
         try:
             return original_forward(input_, weight=call_weight, runtime_gather_output=runtime_gather_output)
         finally:
             output_layer.sequence_parallel = prev_sp
+            if chunk_dgrad_via_gather:
+                output_layer.disable_grad_reduce = prev_disable_grad_reduce
+                output_layer.allreduce_dgrad = prev_allreduce_dgrad
             if unfused_head_wgrad:
                 output_layer.gradient_accumulation_fusion = prev_fusion
 
@@ -291,6 +337,18 @@ def _bypass_output_layer(
         from .fused_linear_ce import linear_cross_entropy, supported
 
         weight = deferred_weight if deferred_weight is not None else output_layer.weight
+        runtime = getattr(output_layer, "_sft_runtime_linear_ce", None)
+        if runtime is not None:
+            if not supported(output_layer, input_, weight, enabled=True, check_backend=False):
+                return None
+            return runtime(
+                input_,
+                weight,
+                labels,
+                tp_group,
+                temperature=temperature,
+                accumulate=output_layer.gradient_accumulation_fusion,
+            )
         if not supported(output_layer, input_, weight):
             return None
         loss, _ = linear_cross_entropy(
@@ -330,6 +388,7 @@ def _bypass_output_layer(
         )
     else:
         _chunked_call._relax_fused_linear_ce = _fused_ce
+    _chunked_call._relax_output_layer = output_layer
     _chunked_call._relax_unfused_head_wgrad = unfused_head_wgrad
     _chunked_call._relax_chunked_grad_overlap_safe = getattr(output_layer, "_relax_chunked_grad_overlap_safe", False)
     _chunked_call._relax_supports_selective_rows = supports_selective_head_rows(base_head)
@@ -404,19 +463,6 @@ def _unwrap_single_sequence_cp_output(
     if sliced_mask.shape != batch["unsplit_mtp_loss_mask"].shape:
         raise ValueError("Bridge sliced loss mask does not match the CP-local MTP layout")
     return hidden_states
-
-
-def _mtp_metric_scales(args: Namespace, num_microbatches: int, *, token_tracker: bool) -> tuple[float, float | None]:
-    """Normalize tracker values while retaining the scaled objective metric.
-
-    Current MCore tracks loss_scale / depth times CE. Its per-token reducer
-    already averages tokens across microbatches. Legacy trackers expose sums of
-    microbatch means and do not have a uniform loss-scaling contract.
-    """
-    objective_scale = 1.0 if token_tracker and args.calculate_per_token_loss else 1 / num_microbatches
-    factor = args.mtp_loss_scaling_factor
-    raw_scale = objective_scale * args.mtp_num_layers / factor if token_tracker and factor else None
-    return objective_scale, raw_scale
 
 
 def _main_loss_has_tokens(batch: dict) -> bool:
@@ -578,15 +624,76 @@ def _validate_vit_lr_trainable_params(args: Namespace, model: list[DDP]) -> None
         raise RuntimeError("--vit-lr did not match any trainable vision-encoder parameters in the distributed model.")
 
 
+def _resolve_rl_selective_logits(args: Namespace, role: str) -> bool:
+    """Resolve the policy head once, before building any pipeline stage."""
+    if not Envs.RELAX_RL_SELECTIVE_LOGITS or role == "critic" or args.loss_type != "policy_loss":
+        return False
+    algorithm = args.advantage_estimator
+    if algorithm not in ("grpo", "score_centering"):
+        return False
+
+    incompatible = (
+        "defer_embedding_wgrad_compute",
+        "overlap_moe_expert_parallel_comm",
+        "use_rollout_sampling_replay",
+        "use_megatron_fsdp",
+        "use_torch_fsdp2",
+        "fp8",
+        "fp4",
+    )
+    if algorithm == "score_centering":
+        incompatible += ("overlap_grad_reduce", "enable_mtp_training")
+    else:
+        incompatible += ("allgather_cp", "dynamic_context_parallel", "use_mup")
+        if not use_response_only_fp32_logits(args) or args.qkv_format != "thd":
+            raise ValueError("Chunked GRPO head requires packed GRPO with response-only FP32 logits")
+        if not args.untie_embeddings_and_output_weights or getattr(args, "cuda_graph_impl", "none") != "none":
+            raise ValueError("Chunked GRPO head requires an untied head and CUDA graphs off")
+        if getattr(args, "enable_mtp_training", False):
+            incompatible += ("sft_chunked_logits",)
+            if "lm-head" not in args.mtp_detach_paths:
+                raise ValueError("Chunked GRPO head requires MTP to detach the LM head")
+    for option in incompatible:
+        if getattr(args, option, None):
+            raise ValueError(f"Selective RL logits require {option} off")
+    return True
+
+
+def _chunked_head_error(args: Namespace, model: Sequence[torch.nn.Module]) -> str | None:
+    """Return the local head error so every pipeline stage can fail together."""
+    grpo = args.rl_selective_logits and args.advantage_estimator == "grpo"
+    recompute = args.rl_selective_logits or (
+        args.recompute_loss_function and not args.mtp_only_training and should_bypass_main_output_layer(args)
+    )
+    if not (recompute or args.enable_mtp_training):
+        return None
+
+    for chunk in model:
+        head = _find_lm_output_layer(chunk)
+        if head is None:
+            if grpo and unwrap_model(chunk).post_process:
+                return "Chunked GRPO could not find the main LM head"
+            continue
+
+        base = getattr(head, "to_wrap", head)
+        config = getattr(base, "config", None)
+        if grpo and (base is not head or getattr(base, "gather_output", False) or getattr(config, "use_mup", False)):
+            return "Chunked GRPO requires an unscaled vocabulary-parallel LM head without LoRA"
+        if recompute and getattr(config, "defer_embedding_wgrad_compute", False):
+            return "Chunked head recomputation requires deferred embedding wgrad off in the model config"
+        if args.enable_mtp_training and base is not head and getattr(base, "sequence_parallel", False):
+            from relax.models.common.chunked_mtp_loss import should_chunk_mtp_loss
+
+            if should_chunk_mtp_loss(get_model_config(chunk), args=args):
+                return "Chunked MTP with sequence parallelism requires an output head without LoRA"
+    return None
+
+
 def _configure_chunked_head_grad_sync(args: Namespace, model: Sequence[DDP]) -> None:
     """Install the chunked head's completion policy after DDP builds
     buckets."""
-    if not (
-        args.loss_type == "sft"
-        and args.sft_chunked_logits
-        and args.recompute_loss_function
-        and getattr(args, "overlap_grad_reduce", False)
-    ):
+    sft_head = args.loss_type == "sft" and args.sft_chunked_logits and args.recompute_loss_function
+    if not (getattr(args, "overlap_grad_reduce", False) and (sft_head or args.rl_selective_logits)):
         return
     if (
         not getattr(args, "untie_embeddings_and_output_weights", False)
@@ -616,35 +723,36 @@ def _configure_chunked_head_grad_sync(args: Namespace, model: Sequence[DDP]) -> 
 
 
 def setup_model_and_optimizer(
-    args: Namespace,
-    role: str = "actor",
-) -> tuple[list[DDP], MegatronOptimizer, OptimizerParamScheduler]:
-    """Build model(s), wrap with DDP, and construct optimizer and scheduler.
-
-    Args:
-        args (Namespace): Training/runtime arguments (argparse namespace).
-        role (str): Logical role of the model (e.g., "actor", "critic").
-        no_wd_decay_cond (Callable[..., bool] | None): Predicate to exclude
-            parameters from weight decay.
-        scale_lr_cond (Callable[..., bool] | None): Predicate to scale LR for
-            selected parameter groups.
-        lr_mult (float): Global learning-rate multiplier for the optimizer.
-
-    Returns:
-        tuple[list[DDP], MegatronOptimizer, OptimizerParamScheduler]:
-            - List of model chunks wrapped by ``DDP``.
-            - The constructed ``MegatronOptimizer`` instance.
-            - The learning-rate/weight-decay scheduler tied to the optimizer.
-    """
+    args: Namespace, role: str = "actor"
+) -> tuple[list[DDP], MegatronOptimizer | None, OptimizerParamScheduler | None]:
+    """Build the model, optimizer and scheduler without loading a
+    checkpoint."""
     assert not args.moe_use_upcycling
     assert args.load is not None or args.pretrained_checkpoint is not None
     if getattr(args, "moe_enable_ultraep", False):
         if role in ("reference", "actor_fwd"):
             # Forward-only workers inherit the actor's settings but have no DDP main_grad.
             args.moe_enable_ultraep = False
-        elif args.offload_train or args.use_megatron_fsdp:
-            raise ValueError("UltraEP requires resident parameters with Megatron DDP")
-    skip_nonfinite = configure_nonfinite_guard(args)
+        elif args.use_megatron_fsdp:
+            raise ValueError("UltraEP requires Megatron DDP")
+        elif args.offload_train and not (
+            role == "actor"
+            and args.colocate
+            and args.selective_offload
+            and args.keep_train_process_groups
+            and not args.fully_async
+            and not args.hybrid
+        ):
+            raise ValueError(
+                "UltraEP train offload requires a synchronous Megatron DDP Actor with "
+                "--colocate --selective-offload --keep-train-process-groups"
+            )
+    args.rl_selective_logits = _resolve_rl_selective_logits(args, role)
+    update_settings = getattr(args, "sft_updates", None) or {}
+    sft_trials = role == "actor" and bool(
+        update_settings.get("trusted_artifact_inbox") or update_settings.get("megatron_fusions")
+    )
+    skip_nonfinite = configure_nonfinite_guard(args, enabled=sft_trials or hybrid_trials_enabled(args, role))
 
     if getattr(args, "use_megatron_fsdp", False):
         model = get_bridge_distributed_model(args, role, wrap_with_ddp=role in ["actor", "critic"])
@@ -659,6 +767,7 @@ def setup_model_and_optimizer(
             for chunk in model:
                 configure_mfsdp_persistent_head(_find_lm_output_layer(chunk))
     else:
+        provider = wrap_model_provider_with_freeze(get_model_provider_func(args, role), args)
         wrap_with_ddp = role in ("actor", "critic")
         model_kwargs = {}
         if wrap_with_ddp and getattr(args, "overlap_dispatch_backward_with_experts_wgrad", False):
@@ -674,20 +783,18 @@ def setup_model_and_optimizer(
             ddp_config.delay_wgrad_compute = True
             model_kwargs["ddp_config"] = ddp_config
         model = get_model(
-            wrap_model_provider_with_freeze(get_model_provider_func(args, role), args),
+            training_model_provider(args, role, provider),
             ModelType.encoder_or_decoder,
             wrap_with_ddp=wrap_with_ddp,
             **model_kwargs,
         )
-    synchronize_unsplit_forward(args)
+        for hook in get_post_model_hooks():
+            hook(model)
+    synchronize_model_setup(args, _chunked_head_error(args, model))
     finalize_lora_models([_unwrap_module(chunk) for chunk in model], args)
-    if args.enable_mtp_training and args.sft_chunked_logits:
-        for chunk in model:
-            head = _find_lm_output_layer(chunk)
-            if getattr(getattr(head, "to_wrap", None), "sequence_parallel", False):
-                raise ValueError("Chunked MTP with sequence parallelism requires an output head without LoRA")
     validate_mtp_only_trainable_params(args, model)
-    _configure_chunked_head_grad_sync(args, model)
+    if role == "actor" or args.loss_type == "sft":
+        _configure_chunked_head_grad_sync(args, model)
     for model_chunk in model:
         disable_frozen_conditional_branch_sync(_unwrap_module(model_chunk))
 
@@ -738,12 +845,13 @@ def setup_model_and_optimizer(
         if patch_hdo_native_fp32_gradients():
             logger.info("Enabled HDO native FP32 GPU gradients.")
 
-    optimizer = get_megatron_optimizer(
-        config=config,
-        model_chunks=model,
-        config_overrides=_build_optimizer_config_overrides(args, config),
-        use_gloo_process_groups=args.use_gloo_process_groups,
-    )
+    with optimizer_init_context(args, config, model):
+        optimizer = get_megatron_optimizer(
+            config=config,
+            model_chunks=model,
+            config_overrides=_build_optimizer_config_overrides(args, config),
+            use_gloo_process_groups=args.use_gloo_process_groups,
+        )
     from relax.utils.training.lora_grad_sync import exclude_replicated_expert_adapter_grads_from_norm
 
     exclude_replicated_expert_adapter_grads_from_norm(optimizer, ep_rank=mpu.get_expert_model_parallel_rank())
@@ -1017,6 +1125,38 @@ def _unwrap_module(module: torch.nn.Module) -> torch.nn.Module:
     return module
 
 
+def _supports_fp32_output(model: Any) -> bool:
+    """Return True when the active wrapper stack or model accepts
+    ``fp32_output``."""
+    seen: set[int] = set()
+    current = model
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        target = getattr(current, "forward", current)
+        try:
+            params = inspect.signature(target).parameters
+        except (TypeError, ValueError):
+            return False
+        if "fp32_output" in params:
+            return True
+        if not any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()):
+            return False
+        next_module = getattr(current, "module", None)
+        if callable(next_module):
+            current = next_module
+            continue
+        next_module = getattr(current, "_orig_mod", None)
+        if callable(next_module):
+            current = next_module
+            continue
+        language_model = getattr(current, "language_model", None)
+        if callable(language_model):
+            current = language_model
+            continue
+        return False
+    return False
+
+
 def has_conditional_branch_sync(model_chunks: Sequence[DDP]) -> bool:
     """Return whether any model chunk installed a conditional branch sync
     adapter."""
@@ -1071,7 +1211,7 @@ def _sync_loaded_mxfp8_params(optimizer: MegatronOptimizer) -> None:
 
 def _restore_micro_batch_output_order(values: list, micro_batch_indices: list[list[int]]) -> list:
     """Restore per-sample outputs from packed micro-batch order."""
-    origin_indices = sum(micro_batch_indices, [])
+    origin_indices = [idx for indices in micro_batch_indices for idx in indices]
     if len(values) != len(origin_indices):
         return values
     if sorted(origin_indices) != list(range(len(origin_indices))):
@@ -1082,22 +1222,62 @@ def _restore_micro_batch_output_order(values: list, micro_batch_indices: list[li
     return origin_values
 
 
-def _use_score_centering_response_head(args: Namespace) -> bool:
-    if not Envs.RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD or args.advantage_estimator != "score_centering":
-        return False
-    for option in (
-        "overlap_grad_reduce",
-        "defer_embedding_wgrad_compute",
-        "overlap_moe_expert_parallel_comm",
-        "enable_mtp_training",
-        "fp8",
-        "fp4",
-    ):
-        if getattr(args, option, None):
-            raise ValueError(f"Score Centering response-only LM head requires {option} off")
-    if not args.recompute_loss_function or not args.recompute_loss_function_use_reentrant:
-        raise ValueError("Score Centering response-only LM head requires reentrant loss recomputation")
-    return True
+@contextmanager
+def _schedule_timers(config: Any, timers: Any) -> Iterator[None]:
+    # Bridge serializes the model config during weight sync. Keep live recorders local to the schedule.
+    previous = getattr(config, "timers", None)
+    config.timers = timers
+    try:
+        yield
+    finally:
+        config.timers = previous
+
+
+# Selective recompute decisions are cached when Megatron builds each layer.
+_RECOMPUTE_FLAGS = {
+    "checkpoint_core_attention",
+    "mhc_recompute_enabled",
+    "moe_layer_recompute",
+    "shared_experts_recompute",
+    "recompute_input_layernorm",
+    "recompute_pre_mlp_layernorm",
+    "recompute_mlp",
+    "recompute_up_proj",
+    "recompute_gdn",
+    "recompute_norm_out",
+    "recompute_in_proj",
+    "recompute_qkv",
+}
+
+
+@contextmanager
+def _forward_only_mode(model, config, keep_training):
+    # TE checkpoint queues FP8 state that only a backward pass can consume.
+    restore = []
+    try:
+        if keep_training:
+            configs = {id(config): config}
+            for chunk in model:
+                for module in chunk.modules():
+                    if (cfg := getattr(module, "config", None)) is not None:
+                        configs[id(cfg)] = cfg
+                    for flag in _RECOMPUTE_FLAGS.intersection(vars(module)):
+                        if enabled := getattr(module, flag):
+                            restore.append((module, flag, enabled))
+                            setattr(module, flag, False)
+            for cfg in configs.values():
+                if granularity := getattr(cfg, "recompute_granularity", None):
+                    restore.append((cfg, "recompute_granularity", granularity))
+                    cfg.recompute_granularity = None
+        else:
+            for chunk in model:
+                chunk.eval()
+        yield
+    finally:
+        for obj, name, value in restore:
+            setattr(obj, name, value)
+        for chunk in model:
+            chunk.train()
 
 
 @torch.no_grad()
@@ -1109,20 +1289,13 @@ def forward_only(
     num_microbatches: Sequence[int],
     store_prefix: str = "",
     per_sample_output: bool = True,
+    *,
+    policy_log_probs: bool = False,
 ) -> dict[str, list[torch.Tensor]]:
-    """Run forward passes only and collect non-loss outputs (e.g., logprobs).
-
-    The model is put into evaluation mode, a forward-only pipeline pass is
-    executed, and relevant outputs are aggregated and returned.
+    """Run a forward-only pipeline pass and aggregate the requested outputs.
 
     Args:
-        f (Callable[..., dict[str, list[torch.Tensor]]]): Post-forward callback used to
-            compute and package outputs to collect. This should accept a logits
-            tensor as its first positional argument and additional keyword-only
-            arguments; see ``get_log_probs_and_entropy``/``get_values`` in
-            ``megatron_utils.loss`` for examples. It will be partially applied
-            so that the callable returned from the internal forward step only
-            requires the logits tensor.
+        f: Callback that scores the model output with batch metadata.
         args (Namespace): Runtime arguments.
         model (Sequence[DDP]): Sequence of DDP-wrapped model chunks.
         data_iterator (Sequence[DataIterator]): Iterable(s) yielding batches for inference.
@@ -1132,19 +1305,20 @@ def forward_only(
             sample. Dynamic CP reconstructs and reorders only per-sample
             outputs; per-microbatch aggregates remain CP-local and are reduced
             by their caller.
+        policy_log_probs: Apply policy scoring rules to old, reference or teacher logprobs.
 
     Returns:
         dict[str, list[torch.Tensor]]: Aggregated outputs keyed by ``store_prefix + key``.
     """
-
     # reset data iterator
     for iterator in data_iterator:
         iterator.reset()
 
     config = get_model_config(model[0])
-    score_with_sampling = (
-        not store_prefix and f is not get_values and getattr(args, "use_rollout_sampling_replay", False)
-    )
+    old_policy = policy_log_probs and not store_prefix
+    score_with_sampling = old_policy and args.use_rollout_sampling_replay
+    response_head = policy_log_probs and args.rl_selective_logits
+    response_only_fp32 = policy_log_probs and not score_with_sampling and use_response_only_fp32_logits(args)
 
     def forward_step(
         data_iterator: DataIterator, model: GPTModel, return_schedule_plan: bool = False
@@ -1154,13 +1328,13 @@ def forward_only(
         Args:
             data_iterator (DataIterator): Input data iterator.
             model (GPTModel): The GPT model chunk to execute.
+            return_schedule_plan (bool): Must be False for forward-only execution.
 
         Returns:
             tuple[torch.Tensor, Callable[[torch.Tensor], dict[str, list[torch.Tensor]]]]:
             Output tensor(s) and a callable that computes and packages results
             to be collected by the engine.
         """
-
         assert not return_schedule_plan, "forward_only step should never return schedule plan"
 
         # Get the batch.
@@ -1243,12 +1417,11 @@ def forward_only(
         }
         if batch.get("padding_mask") is not None:
             forward_kwargs["padding_mask"] = batch["padding_mask"]
-        response_head = f is get_log_probs_and_entropy and _use_score_centering_response_head(args)
         score = f
+        if (response_only_fp32 or response_head) and _supports_fp32_output(model):
+            forward_kwargs["fp32_output"] = False
         if response_head:
-            if args.bf16 or args.fp16:
-                forward_kwargs["fp32_output"] = False
-            with _bypass_output_layer(model) as lm_head_forward:
+            with _bypass_output_layer(model, grpo_response_head=args.advantage_estimator == "grpo") as lm_head_forward:
                 output_tensor = model(**forward_kwargs)
             score = partial(f, lm_head_forward=lm_head_forward)
         else:
@@ -1299,36 +1472,37 @@ def forward_only(
 
         return output_tensor, f_partial
 
-    # Turn on evaluation mode which disables dropout.
-    for model_module in model:
-        model_module.eval()
+    # TE selects different kernels in eval mode, breaking old/new policy parity.
+    keep_training = (
+        old_policy
+        and config.fp8
+        and config.fp8_recipe == "blockwise"
+        and not (config.hidden_dropout or config.attention_dropout or args.lora_dropout)
+    )
+    with _forward_only_mode(model, config, keep_training):
+        if args.custom_megatron_before_log_prob_hook_path:
+            from relax.utils.misc import load_function
 
-    if args.custom_megatron_before_log_prob_hook_path:
-        from relax.utils.misc import load_function
+            custom_before_log_prob_hook = load_function(args.custom_megatron_before_log_prob_hook_path)
+            custom_before_log_prob_hook(args, model, store_prefix)
 
-        custom_before_log_prob_hook = load_function(args.custom_megatron_before_log_prob_hook_path)
-        custom_before_log_prob_hook(args, model, store_prefix)
-
-    forward_backward_func = get_forward_backward_func()
-    config.timers = straggler_timers("forward_only", model, num_microbatches)
-    forward_data_store = []
-    num_steps_per_rollout = len(num_microbatches)
-    for step_id in range(num_steps_per_rollout):
-        forward_data_store += forward_backward_func(
-            forward_step_func=forward_step,
-            data_iterator=data_iterator,
-            model=model,
-            num_microbatches=num_microbatches[step_id],
-            seq_length=args.seq_length,
-            micro_batch_size=args.micro_batch_size,
-            forward_only=True,
-        )
-        if getattr(args, "empty_unused_memory_level", 0) >= 1:
-            device_module.empty_cache()
-
-    # Move model back to the train mode.
-    for model_module in model:
-        model_module.train()
+        forward_backward_func = get_forward_backward_func()
+        timers = straggler_timers("forward_only", model, num_microbatches)
+        forward_data_store = []
+        num_steps_per_rollout = len(num_microbatches)
+        with _schedule_timers(config, timers):
+            for step_id in range(num_steps_per_rollout):
+                forward_data_store += forward_backward_func(
+                    forward_step_func=forward_step,
+                    data_iterator=data_iterator,
+                    model=model,
+                    num_microbatches=num_microbatches[step_id],
+                    seq_length=args.seq_length,
+                    micro_batch_size=args.micro_batch_size,
+                    forward_only=True,
+                )
+                if getattr(args, "empty_unused_memory_level", 0) >= 1:
+                    device_module.empty_cache()
 
     rollout_data = {}
     # Store the results on the last stage
@@ -1382,29 +1556,68 @@ def forward_only(
     return rollout_data
 
 
-def _is_global_zero_token_step(losses_reduced: list[dict[str, object]]) -> bool:
+def _reduce_loss_metrics(
+    losses_reduced: list[dict[str, object]],
+    args: Namespace,
+) -> tuple[list[str], torch.Tensor, torch.Tensor]:
+    """Sum the per-microbatch metric vectors and reduce them over DP+CP once.
+
+    The vector layout is ``[denominator, *metrics]``; under per-token loss the
+    denominator is the CP-local effective token count. The globally reduced
+    token count is appended to the same collective so the zero-token check does
+    not need a second DP+CP all-reduce.
+
+    Metadata-grouped SFT metrics are sparse across microbatches and ranks, so
+    align their key set first (on the Gloo DP+CP group) before the tensor
+    reduction below.
+    """
+    if args.loss_type == "sft" and args.task_type == "causal_lm" and metadata_metrics_enabled(args):
+        keys, values = align_metadata_step_metrics(
+            losses_reduced,
+            process_group=mpu.get_data_parallel_group_gloo(with_context_parallel=True),
+            known_keys=getattr(args, "_sft_metadata_metric_keys", ()),
+        )
+        args._sft_metadata_metric_keys = tuple(keys)
+    else:
+        keys = losses_reduced[0]["keys"]
+        values = losses_reduced[0]["values"]
+        for x in losses_reduced[1:]:
+            values += x["values"]
+    assert len(keys) + 1 == values.numel()
+    num_tokens = sum(x["num_tokens"] for x in losses_reduced).reshape(1)
+    reduce_buf = torch.cat((values, num_tokens.to(dtype=values.dtype)))
+    torch.distributed.all_reduce(reduce_buf, group=mpu.get_data_parallel_group(with_context_parallel=True))
+    return keys, reduce_buf[:-1], reduce_buf[-1]
+
+
+def _is_global_zero_token_step(num_tokens: torch.Tensor | list[dict[str, object]] | None) -> bool:
     """Return True when the whole step has zero effective loss tokens.
 
     An empty or fully-masked global batch connects a zero loss through
     ``0 * logits.sum()``, so gradients are exactly zero. Running the optimizer
     anyway would still move parameters through Adam momentum / weight decay and
     advance the LR scheduler, despite there being no training signal. This
-    computes the globally reduced token count on the last pipeline stage and
-    broadcasts the decision to every rank so they agree on skipping the
-    optimizer and scheduler updates. The decision stays on device until the
-    single host read that the Python-side skip branch requires.
+    broadcasts the already reduced token count from the last pipeline stage to
+    every rank so they agree on skipping the optimizer and scheduler updates.
+    The decision stays on device until the single host read that the
+    Python-side skip branch requires.
     """
     signal = torch.zeros(1, dtype=torch.int64, device=torch.cuda.current_device())
+    # ``train_one_step`` now passes the token count reduced alongside the loss
+    # metrics. Keep accepting the old list-of-microbatch payload for callers
+    # (and CPU tests) that predate that change.
+    legacy_losses = isinstance(num_tokens, (list, tuple))
     if mpu.is_pipeline_last_stage(ignore_virtual=True):
-        # Sum the per-microbatch CP-local token counts, then reduce over DP+CP so
-        # every last-stage TP rank observes the same global count (mirrors the
-        # metric all-reduce below, which also uses the DP+CP group).
-        num_tokens_local = sum(x["num_tokens"] for x in losses_reduced)
-        torch.distributed.all_reduce(
-            num_tokens_local,
-            group=mpu.get_data_parallel_group(with_context_parallel=True),
-        )
-        signal.copy_((num_tokens_local == 0).reshape(1))
+        if legacy_losses:
+            num_tokens_local = sum(x["num_tokens"] for x in num_tokens)
+            torch.distributed.all_reduce(
+                num_tokens_local,
+                group=mpu.get_data_parallel_group(with_context_parallel=True),
+            )
+            signal.copy_((num_tokens_local == 0).reshape(1))
+        else:
+            assert num_tokens is not None
+            signal.copy_((num_tokens == 0).reshape(1))
     if mpu.get_pipeline_model_parallel_world_size() > 1:
         # Non-last stages did not join the all-reduce; every pipeline stage
         # enters this broadcast so the last-stage decision reaches all ranks.
@@ -1453,6 +1666,30 @@ def _prepare_mtp_training_window(
     return [MicroBatchListIterator(microbatches, loss_scale=stream.loss_scale * num_microbatches)], num_microbatches
 
 
+def _loss_sample_count(args: Namespace, step_global_batch_size: int) -> int | None:
+    # Sample-mean RL reserves a zero in the token-count slot.
+    if args.calculate_per_token_loss or getattr(args, "task_type", "causal_lm") == "seq_cls":
+        return None
+    return step_global_batch_size
+
+
+def _maybe_offload_optimizer_state_for_forward(args: Namespace, optimizer: Any) -> None:
+    """Offload chunked optimizer state (and FP32 masters when safe) before
+    forward."""
+    optimizer_config = getattr(optimizer, "config", None)
+    if getattr(optimizer_config, "chunked_optimizer_state_offload", False) and (
+        getattr(optimizer_config, "optimizer_state_offload_fraction", 1.0) > 0.0
+    ):
+        # Adam creates master weights on the first update (or checkpoint load).
+        # Release them before forward; prepare_grads restores them for the
+        # update. Keep masters resident when FP8 parameter staging still
+        # consumes them.
+        needs_master_for_param_sync = optimizer.optimizer_state_offload_requires_pre_forward_param_sync() or (
+            getattr(args, "reuse_grad_buf_for_mxfp8_param_ag", False) and getattr(args, "overlap_param_gather", False)
+        )
+        optimizer.offload_optimizer_state_for_forward(offload_master=not needs_master_for_param_sync)
+
+
 def train_one_step(
     args: Namespace,
     rollout_id: int,
@@ -1463,6 +1700,9 @@ def train_one_step(
     opt_param_scheduler: OptimizerParamScheduler,
     num_microbatches: int,
     step_global_batch_size: int,
+    *,
+    observation: "StepObservation | None" = None,
+    input_capture: Callable[[dict, dict], None] | None = None,
 ) -> tuple[dict[str, float], float]:
     """Execute a single pipeline-parallel training step.
 
@@ -1479,14 +1719,16 @@ def train_one_step(
         opt_param_scheduler (OptimizerParamScheduler): LR/WD scheduler.
         num_microbatches (int): Number of microbatches to process.
         step_global_batch_size (int): Number of distinct sample indices in this optimizer step.
+        observation: Optional recorder for optimizer updates during a trial.
+        input_capture: Optional callback receiving the model inputs and batch before forward.
 
     Returns:
         tuple[dict[str, float], float]: Reduced loss dictionary (last stage only)
         and gradient norm for logging.
     """
     args = get_args()
-    # Validate before combined-1F1B can bypass the ordinary model forward.
-    response_head = _use_score_centering_response_head(args)
+    response_head = getattr(args, "rl_selective_logits", False)
+    response_only_fp32 = use_response_only_fp32_logits(args)
     from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
     from relax.distributed.replay_manager.backend.megatron import RoutingReplay
 
@@ -1497,25 +1739,19 @@ def train_one_step(
         consumer = replay_data_manager.register_consumer(kinds)
         bind_routing_replay = consumer.streaming_binding(args, model, f"train_{rollout_id}")
 
-    use_indexer_replay = args.use_rollout_indexer_replay
-    if use_indexer_replay:
+    if args.use_rollout_indexer_replay:
         from relax.utils.training.indexer_replay import IndexerReplay
+
+        replay_stage = IndexerReplay.forward_stage
+    else:
+        replay_stage = nullcontext
 
     # Trajectory-replay capture: open a per-step accumulator (no-op unless
     # capture is enabled and this step is selected).
     capture_hooks.begin_step_for(args, rollout_id, step_id)
 
     optimizer_config = getattr(optimizer, "config", None)
-    if getattr(optimizer_config, "chunked_optimizer_state_offload", False) and (
-        getattr(optimizer_config, "optimizer_state_offload_fraction", 1.0) > 0.0
-    ):
-        # Adam creates master weights on the first update. Release them at every
-        # optimizer-to-forward boundary; prepare_grads restores them for the update.
-        # Keep masters resident when FP8 parameter staging still consumes them.
-        needs_master_for_param_sync = optimizer.optimizer_state_offload_requires_pre_forward_param_sync() or (
-            getattr(args, "reuse_grad_buf_for_mxfp8_param_ag", False) and getattr(args, "overlap_param_gather", False)
-        )
-        optimizer.offload_optimizer_state_for_forward(offload_master=not needs_master_for_param_sync)
+    _maybe_offload_optimizer_state_for_forward(args, optimizer)
 
     # Set grad to zero.
     for model_chunk in model:
@@ -1524,15 +1760,53 @@ def train_one_step(
 
     collect_manual_gc(args)
 
+    after_backward = None
     if args.custom_megatron_before_train_step_hook_path:
         from relax.utils.misc import load_function
 
         custom_before_train_step_hook = load_function(args.custom_megatron_before_train_step_hook_path)
-        custom_before_train_step_hook(args, rollout_id, step_id, model, optimizer, opt_param_scheduler)
+        after_backward = custom_before_train_step_hook(
+            args, rollout_id, step_id, model, optimizer, opt_param_scheduler
+        )
 
     # Fetch only after optimizer-state offload and gradient cleanup, before
     # the native schedule needs the fixed accumulation count.
     data_iterator, num_microbatches = _prepare_mtp_training_window(args, data_iterator, num_microbatches, model)
+
+    vision_batches = {}
+    if (
+        getattr(args, "vision_dp_when_tp", False)
+        and args.loss_type == "sft"
+        and not getattr(args, "dynamic_context_parallel", False)
+        and len(model) == 1
+        and isinstance(data_iterator[0], DataIterator)
+    ):
+        prepare_vision = getattr(unwrap_model(model[0]), "prepare_vision_batches", None)
+        if prepare_vision is not None:
+            vision_batches = prepare_vision(data_iterator[0], num_microbatches)
+
+    config = getattr(model[0], "config", None)
+    use_streaming = (
+        args.use_dynamic_batch_size
+        and args.fully_async
+        and mpu.get_virtual_pipeline_model_parallel_world_size() is None
+        and isinstance(data_iterator[0], StreamingTQIterator)
+    )
+    pipeline_adam = None
+    if (
+        getattr(config, "_relax_pipeline_adam", False)
+        and config.pipeline_model_parallel_size > 1
+        and num_microbatches >= 2
+        and not use_streaming
+        and not config.overlap_moe_expert_parallel_comm
+        and args.use_precision_aware_optimizer
+        and callable(config.finalize_model_grads_func)
+        and getattr(optimizer_config, "chunked_optimizer_state_offload", False)
+        and 0 < optimizer_config.optimizer_state_offload_fraction < 1
+    ):
+        from relax.backends.megatron.pipeline_adam import PipelineAdamState
+
+        pipeline_adam = PipelineAdamState.create(model, optimizer, num_microbatches)
 
     main_loss_has_tokens = False
     packing_metrics = PackingMetrics()
@@ -1548,13 +1822,13 @@ def train_one_step(
         Args:
             data_iterator (DataIterator): Input data iterator.
             model (GPTModel): The GPT model chunk to execute.
+            return_schedule_plan (bool): Build a combined 1F1B schedule plan for deferred execution.
 
         Returns:
             tuple[torch.Tensor, Callable[[torch.Tensor], tuple[torch.Tensor, int, dict[str, torch.Tensor | list[str]]]]]:
             Output tensor(s) and the loss function, which returns
             (loss, num_elems, {"keys": list[str], "values": torch.Tensor}).
         """
-
         nonlocal main_loss_has_tokens
         is_vl_model = getattr(args, "is_vl_model", False)
         mtp_only = args.mtp_only_training
@@ -1614,8 +1888,6 @@ def train_one_step(
         if args.ci_test and args.enable_mtp_training:
             main_loss_has_tokens = main_loss_has_tokens or _main_loss_has_tokens(batch)
 
-        # set in the SFT branch below; left as None for return_schedule_plan or
-        # the non-SFT path so the original loss_function is used.
         lm_head_forward = None
         if return_schedule_plan:
             assert not args.enable_mtp_training, "MTP training should not be enabled when using combined 1f1b"
@@ -1624,18 +1896,7 @@ def train_one_step(
             # chunked-logits incompatibility is enforced as a hard assert in
             # arguments.py.relax_validate_args, so bypass mode is guaranteed
             # False here — no runtime fallback or advisory needed.
-            if use_indexer_replay:
-                with IndexerReplay.forward_stage():
-                    output_tensor = model.build_schedule_plan(
-                        input_ids=batch["tokens"],
-                        position_ids=None,
-                        attention_mask=None,
-                        labels=None,
-                        packed_seq_params=batch["packed_seq_params"],
-                        loss_mask=batch["full_loss_masks"],
-                        padding_mask=batch.get("padding_mask"),
-                    )
-            else:
+            with replay_stage():
                 output_tensor = model.build_schedule_plan(
                     input_ids=batch["tokens"],
                     position_ids=None,
@@ -1673,13 +1934,16 @@ def train_one_step(
             mm_inputs = batch.get("multimodal_train_inputs")
             if is_vl_model and mm_inputs:
                 forward_kwargs.update(mm_inputs)
+                if vision_batches:
+                    forward_kwargs["vision_batch"] = vision_batches.pop(data_iterator.offset - 1, None)
 
-            # Score Centering upcasts response blocks internally.
-            if (
+            # Keep the original model precision until response scoring.
+            sc_mixed_precision = (
                 args.loss_type == "policy_loss"
                 and args.advantage_estimator == "score_centering"
                 and (args.bf16 or args.fp16)
-            ):
+            )
+            if (response_only_fp32 or response_head or sc_mixed_precision) and _supports_fp32_output(model):
                 forward_kwargs["fp32_output"] = False
 
             _attach_mtp_forward_kwargs(args, batch, forward_kwargs)
@@ -1695,47 +1959,35 @@ def train_one_step(
                     inner = inner.module
                 inner.pg_collection.cp = mpu.get_dynamic_data_context_parallel_groups(group_size=dynamic_cp_size)
 
-            # SFT chunking defers the main lm_head into the loss. MTP-only
-            # bypasses that main head entirely while preserving the preceding
-            # MTP head calls that build the auxiliary-loss autograd graph.
+            # Choose when to project. The batch's row plan only affects the deferred loss.
             if response_head:
-                with _bypass_output_layer(model, recompute_chunks=True) as lm_head_forward:
-                    if use_indexer_replay:
-                        with IndexerReplay.forward_stage():
-                            output_tensor = model(**forward_kwargs)
-                    else:
-                        output_tensor = model(**forward_kwargs)
+                head = _bypass_output_layer(model, grpo_response_head=args.advantage_estimator == "grpo")
             elif should_bypass_main_output_layer(args):
-                mtp_enabled = args.enable_mtp_training
-                mtp_output_layer_calls = _native_mtp_output_calls(args, model)
-                # Chunked SFT returns hidden states. Keep the full sequence in
-                # model precision; the loss upcasts each bounded logits chunk.
+                head_config = get_model_config(model)
+                fused_linear = (
+                    head_config.cross_entropy_loss_fusion and head_config.cross_entropy_fusion_impl == "linear"
+                )
+                recompute_loss = getattr(args, "recompute_loss_function", False)
                 if args.sft_chunked_logits and (args.fp16 or args.bf16):
                     forward_kwargs["fp32_output"] = False
-                with _bypass_output_layer(
+                head = _bypass_output_layer(
                     model,
-                    mtp_output_layer_calls=mtp_output_layer_calls,
+                    mtp_output_layer_calls=_native_mtp_output_calls(args, model),
                     gather_passthrough=not mtp_only,
-                    unfused_head_wgrad=(not mtp_enabled and args.recompute_loss_function),
-                    recompute_chunks=not mtp_only and args.recompute_loss_function,
-                ) as lm_head_forward:
-                    if use_indexer_replay:
-                        with IndexerReplay.forward_stage():
-                            output_tensor = model(**forward_kwargs)
-                    else:
-                        output_tensor = model(**forward_kwargs)
+                    unfused_head_wgrad=not args.enable_mtp_training and recompute_loss,
+                    fused_linear_ce=bool(args.sft_chunked_logits and (Envs.RELAX_SFT_FUSED_LINEAR_CE or fused_linear)),
+                )
             else:
-                if use_indexer_replay:
-                    with IndexerReplay.forward_stage():
-                        output_tensor = model(**forward_kwargs)
-                else:
-                    output_tensor = model(**forward_kwargs)
+                head = nullcontext()
+
+            if input_capture is not None:
+                input_capture(forward_kwargs, batch)
+            with head as lm_head_forward, replay_stage():
+                output_tensor = model(**forward_kwargs)
 
         output_tensor = _unwrap_single_sequence_cp_output(output_tensor, batch)
 
-        # Always dispatch via loss_function. MTP-only consumes the bypassed
-        # hidden states directly; chunked SFT uses lm_head_forward to compute
-        # the regular language loss in bounded chunks.
+        # The loss callback projects the selected rows on the last pipeline stage.
         loss_callback = partial(loss_function, args, batch, num_microbatches, lm_head_forward=lm_head_forward)
 
         def loss_callback_with_packing_metrics(
@@ -1751,6 +2003,8 @@ def train_one_step(
                 loss.register_hook(lambda _grad: model.module.pre_backward(skip_backward_hook=False))
             return loss, num_tokens, metrics
 
+        if pipeline_adam is not None and model is pipeline_adam.prefetch_chunk:
+            pipeline_adam.attach(output_tensor)
         return output_tensor, loss_callback_with_packing_metrics
 
     # Dynamic CP: forward_step overwrites pg_collection.cp per micro-batch (VL bridge);
@@ -1763,12 +2017,6 @@ def train_one_step(
         _dcp_orig_cp_group = inner.pg_collection.cp
 
     # Forward pass.
-    use_streaming = (
-        args.use_dynamic_batch_size
-        and args.fully_async
-        and mpu.get_virtual_pipeline_model_parallel_world_size() is None
-        and isinstance(data_iterator[0], StreamingTQIterator)
-    )
     if use_streaming:
         pp_size = mpu.get_pipeline_model_parallel_world_size()
         if pp_size <= 1:
@@ -1786,17 +2034,49 @@ def train_one_step(
     else:
         forward_backward_func = get_forward_backward_func()
     timers = straggler_timers("train", model, num_microbatches)
-    if timers is not None:
-        get_model_config(model[0]).timers = timers
     if Envs.ENABLE_ROUTING_REPLAY:
         forward_step = RoutingReplay.forward_stage()(forward_step)
+    pipeline_kwargs = {}
+    if (
+        getattr(config, "_relax_p2p_shapes", "")
+        and config.pipeline_model_parallel_size > 1
+        and args.use_dynamic_batch_size
+        and isinstance(data_iterator[0], DataIterator)
+    ):
+        from relax.backends.megatron.packed_p2p import packed_pipeline_kwargs
+
+        pipeline_kwargs = packed_pipeline_kwargs(args, config, data_iterator[0], num_microbatches)
     # Restore the optional ATen settings before optimizer work, including on schedule failure.
     with (
+        _schedule_timers(get_model_config(model[0]), timers) if timers is not None else nullcontext(),
+        ExitStack() as hooks,
         packing_metrics.collect_head_rows(),
         microbatch_trace_ranges(args, model, forward_backward_func),
         span("forward_backward", "relax.train.forward_backward"),
         scoped_aten_no_fill(),
     ):
+        # A step hook may own temporary buffers shared by all microbatches.
+        if callable(after_backward):
+            hooks.callback(after_backward)
+        if pipeline_adam is not None:
+            # Start each transfer after the first local recompute group.
+            for chunk in model:
+                decoder = unwrap_model(chunk).language_model.decoder
+                layers = decoder.layers
+                trigger = layers[min(config.recompute_num_layers, len(layers)) - 1] if layers else decoder
+                hooks.enter_context(trigger.register_forward_hook(pipeline_adam.offload_part))
+            if pipeline_adam.prefetch_chunk is None:
+                # Drain one part while waiting for the first pipeline input.
+                pipeline_adam.offload_part()
+                # Downstream stages can use the wait for PP0 after sending their last input gradient.
+                finalize = config.finalize_model_grads_func
+
+                def prefetch_and_finalize(*args: Any, **kwargs: Any) -> None:
+                    pipeline_adam.prefetch()
+                    finalize(*args, **kwargs)
+
+                hooks.callback(setattr, config, "finalize_model_grads_func", finalize)
+                config.finalize_model_grads_func = prefetch_and_finalize
         losses_reduced = forward_backward_func(
             forward_step_func=forward_step,
             data_iterator=data_iterator,
@@ -1806,12 +2086,29 @@ def train_one_step(
             micro_batch_size=args.micro_batch_size,
             decoder_seq_length=args.decoder_seq_length,
             forward_only=False,
+            **pipeline_kwargs,
         )
+    if pipeline_adam is not None:
+        pipeline_adam.wait()
     if bind_routing_replay is not None:
         RoutingReplay.clear_all()
 
     if _dcp_orig_cp_group is not None:
         inner.pg_collection.cp = _dcp_orig_cp_group
+
+    # Reduce the loss metrics once, immediately after backward, while ranks are
+    # still tightly synchronized. The previous flow ran this 2-element DP+CP
+    # all-reduce after optimizer.step(): the CPU optimizer has rank-dependent
+    # duration, so the collective (and the `.tolist()` that followed it) waited
+    # for the slowest rank and showed up as ~1 s stalls at step end. The
+    # effective token count rides in the same buffer, so the zero-token check
+    # below needs no separate collective.
+    metric_keys: list[str] | None = None
+    metric_values: torch.Tensor | None = None
+    observed_values: list[float] | None = None
+    global_num_tokens: torch.Tensor | None = None
+    if mpu.is_pipeline_last_stage(ignore_virtual=True):
+        metric_keys, metric_values, global_num_tokens = _reduce_loss_metrics(losses_reduced, args)
 
     # CI check: verify only MTP parameters have non-zero gradients when truncation happens
     # This check must happen before optimizer.step() as gradients may be modified during step
@@ -1842,7 +2139,7 @@ def train_one_step(
     valid_step = True
     skipped_nonfinite_grad = False
     wait_for_checkpoint_copy(optimizer)
-    if _is_global_zero_token_step(losses_reduced):
+    if _is_global_zero_token_step(global_num_tokens):
         # No effective loss tokens anywhere in the global batch. Gradients are
         # exactly zero (the loss is zero-connected), so skip both the parameter
         # and LR scheduler updates; momentum / weight decay must not move the
@@ -1863,10 +2160,21 @@ def train_one_step(
         try:
             with span("optimizer", "relax.optimizer.step") as optimizer_span:
                 with train_range(args, "relax/optimizer/step"):
-                    update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+                    if observation is None:
+                        update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+                    else:
+                        observed_values = metric_values.tolist() if metric_values is not None else None
+                        update_successful, grad_norm, num_zeros_in_grad = observation.optimizer_step(
+                            optimizer,
+                            metric_keys,
+                            observed_values,
+                            sample_count=_loss_sample_count(args, step_global_batch_size),
+                        )
                 if optimizer_span is not None:
                     optimizer_span.set_attribute("relax.optimizer.update_successful", bool(update_successful))
         except NonFiniteGradientNormError as exc:
+            if observation is not None and observation.trial is not None:
+                raise TrialRejected(str(exc)) from exc
             # Only the synchronized pre-update norm guard can take this path: it runs before
             # clipping or *any* child optimizer update. Do not swallow unrelated
             # optimizer/CUDA exceptions, which may occur after partial updates.
@@ -1921,6 +2229,9 @@ def train_one_step(
         else:
             grad_norm = float("nan")
 
+    if parallel_trial := getattr(args, "_sft_trial", None):
+        parallel_trial.optimizer_ok &= bool(update_successful)
+
     if critic_value_head_snapshot is not None:
         from relax.backends.megatron.ci_utils import assert_critic_value_head_updated
 
@@ -1941,31 +2252,17 @@ def train_one_step(
         device_module.empty_cache()
 
     if mpu.is_pipeline_last_stage(ignore_virtual=True):
-        # Average loss across microbatches.
-        if args.loss_type == "sft" and args.task_type == "causal_lm" and metadata_metrics_enabled(args):
-            keys, values = align_metadata_step_metrics(
-                losses_reduced,
-                process_group=mpu.get_data_parallel_group_gloo(with_context_parallel=True),
-                known_keys=getattr(args, "_sft_metadata_metric_keys", ()),
-            )
-            args._sft_metadata_metric_keys = tuple(keys)
-        else:
-            keys = losses_reduced[0]["keys"]
-            values = None
-            for x in losses_reduced:
-                if values is None:
-                    values = x["values"]
-                else:
-                    values += x["values"]
-        assert len(keys) + 1 == values.numel()
-        torch.distributed.all_reduce(values, group=mpu.get_data_parallel_group(with_context_parallel=True))
-
-        loss_reduced = packing_metrics.reduce(mpu.get_data_parallel_group(with_context_parallel=True), values.device)
-        values = values.tolist()
-        is_sequence_classification = args.task_type == "seq_cls"
-        num_samples_or_tokens = (
-            values[0] if args.calculate_per_token_loss or is_sequence_classification else step_global_batch_size
+        # Average loss across microbatches. The DP+CP reduction already ran
+        # right after backward; this is now a host read of data that is long
+        # since resident, not a blocking collective at step end.
+        assert metric_keys is not None and metric_values is not None
+        keys = metric_keys
+        loss_reduced = packing_metrics.reduce(
+            mpu.get_data_parallel_group(with_context_parallel=True), metric_values.device
         )
+        values = observed_values if observed_values is not None else metric_values.tolist()
+        sample_count = _loss_sample_count(args, step_global_batch_size)
+        num_samples_or_tokens = values[0] if sample_count is None else sample_count
         if num_samples_or_tokens == 0:
             logger.warning(
                 "Training step %d has zero effective loss tokens; reporting zero loss metrics for this no-signal step.",
@@ -2010,6 +2307,10 @@ def train(
     data_iterator: Sequence[DataIterator],
     num_microbatches: Sequence[int],
     *,
+    observation: "StepObservation | None" = None,
+    log_rollout_id: int | None = None,
+    input_capture: Callable[[dict, dict], None] | None = None,
+    allocated_peaks: list[int] | None = None,
     consumed_weight_version: str | None = None,
 ) -> None:
     """Run training over a rollout consisting of multiple steps.
@@ -2024,6 +2325,10 @@ def train(
         opt_param_scheduler (OptimizerParamScheduler): LR/WD scheduler.
         data_iterator (Sequence[DataIterator]): Iterable(s) yielding training batches.
         num_microbatches (Sequence[int]): Microbatches per step in the rollout.
+        observation: Optional recorder passed to each optimizer step.
+        log_rollout_id: Rollout identifier for logging replayed steps.
+        input_capture: Optional callback receiving the model inputs and batch before forward.
+        allocated_peaks: Optional list collecting peak allocated bytes for each step.
         consumed_weight_version (str | None): Weight version the actor consumed for this rollout.
     """
     args = get_args()
@@ -2177,6 +2482,11 @@ def train(
     }
     memory_role = getattr(model[0], "role", "actor")
 
+    step_options = {}
+    if input_capture is not None:
+        step_options["input_capture"] = input_capture
+    if observation is not None:
+        step_options["observation"] = observation
     # Run training iterations till done.
     for step_id in range(num_steps_per_rollout):
         step_data_iterator = [data_iterator[step_id]] if use_step_iterators else data_iterator
@@ -2185,7 +2495,13 @@ def train(
         from relax.utils.tracing.train import record_update as record_rl_update
 
         # Cover all micro-batches, the optimizer, and post-step parameter gather.
-        with log_step_peak_memory(rollout_id, rollout_id * num_steps_per_rollout + step_id, memory_ranks, memory_role):
+        with log_step_peak_memory(
+            rollout_id,
+            rollout_id * num_steps_per_rollout + step_id,
+            memory_ranks,
+            memory_role,
+            allocated_peaks=allocated_peaks,
+        ):
             with (
                 train_range(args, "relax/update/rollout={}/step={}", rollout_id, step_id),
                 timer(
@@ -2213,11 +2529,13 @@ def train(
                     opt_param_scheduler,
                     step_num_microbatches,
                     global_batch_sizes[step_id],
+                    **step_options,
                 )
+                # Streaming schedules start with a placeholder count. Use the consumed window for MTP metrics.
                 if (
                     args.enable_mtp_training
-                    and not args.calculate_per_token_loss
                     and isinstance(step_data_iterator[0], StreamingTQIterator)
+                    and step_data_iterator[0].mb_count > 0
                 ):
                     step_num_microbatches = step_data_iterator[0].mb_count
             if keep_forward_pre_hook_disabled:
@@ -2244,6 +2562,7 @@ def train(
         mtp_legacy_per_depth = None
         mtp_acceptance = None
         mtp_loss_per_depth: list[float] = []
+        mtp_loss_token_weighted_per_depth: list[float] = []
         if args.enable_mtp_training:
             from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
 
@@ -2265,8 +2584,8 @@ def train(
             # Mirrors upstream MTPLossLoggingHelper.track_mtp_metrics.
             mtp_losses = None
             reduce_in_tracker = getattr(MTPLossLoggingHelper, "reduce_loss_in_tracker", None)
-            mtp_loss_scale, raw_ce_scale = _mtp_metric_scales(
-                args, step_num_microbatches, token_tracker=reduce_in_tracker is not None
+            mtp_loss_scale, raw_ce_scale = mtp_metric_scales(
+                args, step_num_microbatches, tracker_helper=MTPLossLoggingHelper
             )
             if reduce_in_tracker is not None:
                 reduce_in_tracker()
@@ -2288,6 +2607,23 @@ def train(
                     total_count = float(total.sum())
                     if total_count > 0:
                         mtp_acceptance = float(correct.sum()) / total_count
+            # Token-weighted metric, independent of the microbatch/DP/CP
+            # partition: sum the raw CE and valid-token counts over every
+            # microbatch and rank, then divide once. `train/mtp_loss` remains
+            # the reference's mean-of-means.
+            loss_sums = tracker.get("_relax_mtp_loss_sum")
+            token_counts = tracker.get("_relax_mtp_token_count")
+            if loss_sums is not None and token_counts is not None:
+                packed = torch.cat((loss_sums, token_counts))
+                for group_key in ("reduce_group", "avg_group"):
+                    group = tracker.get(group_key)
+                    if group is not None:
+                        torch.distributed.all_reduce(packed, group=group)
+                loss_sums, token_counts = packed.chunk(2)
+                token_weighted = loss_sums / token_counts.clamp(min=1)
+                mtp_loss_token_weighted_per_depth = token_weighted.flatten().tolist()
+                tracker.pop("_relax_mtp_loss_sum", None)
+                tracker.pop("_relax_mtp_token_count", None)
             # "values" is the reduced payload on both old and new mcore;
             # "loss_values" is the compatibility slot used by older helpers.
             mtp_values = tracker.get("values")
@@ -2313,7 +2649,8 @@ def train(
             and mpu.get_tensor_model_parallel_rank() == 0
             and mpu.get_pipeline_model_parallel_rank() == mpu.get_pipeline_model_parallel_world_size() - 1
         ):
-            accumulated_step_id = rollout_id * num_steps_per_rollout + step_id
+            log_id = rollout_id if log_rollout_id is None else log_rollout_id
+            accumulated_step_id = log_id * num_steps_per_rollout + step_id
             role = getattr(model[0], "role", "actor")
             role_tag = "" if role == "actor" else f"{role}-"
             log_dict = {
@@ -2328,18 +2665,24 @@ def train(
                 log_dict[f"train/{role_tag}mtp_loss"] = (
                     sum(mtp_legacy_per_depth) if mtp_legacy_per_depth is not None else mtp_losses
                 )
-                if mtp_legacy_per_depth is not None:
-                    log_dict[f"train/{role_tag}mtp_objective"] = mtp_losses
+                log_dict[f"train/{role_tag}mtp_objective"] = mtp_losses
                 # Per-depth losses when >1 MTP depth.
                 report_per_depth = mtp_legacy_per_depth if mtp_legacy_per_depth is not None else mtp_loss_per_depth
                 if len(report_per_depth) > 1:
                     for _i, _v in enumerate(report_per_depth, start=1):
                         log_dict[f"train/{role_tag}mtp_{_i}_loss"] = _v
+            if args.enable_mtp_training and mtp_loss_token_weighted_per_depth:
+                log_dict[f"train/{role_tag}mtp_loss_token_weighted"] = sum(mtp_loss_token_weighted_per_depth)
+                if len(mtp_loss_token_weighted_per_depth) > 1:
+                    for _i, _v in enumerate(mtp_loss_token_weighted_per_depth, start=1):
+                        log_dict[f"train/{role_tag}mtp_{_i}_loss_token_weighted"] = _v
             if mtp_raw_ce is not None:
                 log_dict[f"train/{role_tag}mtp_raw_ce"] = mtp_raw_ce
             if mtp_acceptance is not None:
                 log_dict[f"train/{role_tag}mtp_acceptance"] = mtp_acceptance
             log_dict[f"train/{role_tag}global_batch_size"] = global_batch_sizes[step_id]
+            if getattr(args, "_sft_executor_generation", None) is not None:
+                args._sft_trial.record(log_dict)
 
             for param_group_id, param_group in enumerate(optimizer.param_groups):
                 log_dict[f"train/{role_tag}lr-pg_{param_group_id}"] = opt_param_scheduler.get_lr(param_group)
@@ -2418,6 +2761,8 @@ def save(
         model (Sequence[DDP]): Sequence of DDP-wrapped model chunks.
         optimizer (MegatronOptimizer): Optimizer instance.
         opt_param_scheduler (OptimizerParamScheduler): LR/WD scheduler.
+        lora_only (bool): Save a resumable LoRA checkpoint that omits frozen base weights.
+        checkpointing_context (dict, optional): State Megatron can reuse across checkpoint saves.
     """
     validate_checkpoint_model(model)
     args = get_args()
@@ -2435,6 +2780,8 @@ def save(
         args.head_type = "causal_lm_v1"
     if should_disable_forward_pre_hook(args):
         disable_forward_pre_hook(model)
+    if optimizer is not None and getattr(args, "no_save_optim", False):
+        _maybe_offload_optimizer_state_for_forward(args, optimizer)
     # Checkpoint planning can initialize NCCL communicators outside PyTorch's
     # allocator. Return unused training cache before those CUDA allocations.
     memory_before = available_memory()
@@ -2649,8 +2996,10 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
     """Save Megatron model in HuggingFace format.
 
     Args:
-        model (Sequence[DDP]): Sequence of DDP-wrapped model chunks.
+        args: Export settings including the reference checkpoint, output path, and weight dtype.
         rollout_id (int): Rollout ID for path formatting.
+        model (Sequence[DDP]): Sequence of DDP-wrapped model chunks.
+        force_sync (bool): Call the post-save hook module's optional ``flush()`` to drain pending work.
     """
     should_log = not torch.distributed.is_initialized() or (
         mpu.get_data_parallel_rank(with_context_parallel=True) == 0 and mpu.get_tensor_model_parallel_rank() == 0
@@ -2820,7 +3169,6 @@ def initialize_model_and_optimizer(
         tuple[list[DDP], MegatronOptimizer, OptimizerParamScheduler, int]:
             DDP-wrapped model chunks, optimizer, scheduler, and iteration index.
     """
-
     if torch.version.hip:
         import megatron.core.dist_checkpointing.strategies.filesystem_async as filesystem_async_module
 
@@ -2877,6 +3225,8 @@ def initialize_model_and_optimizer(
         assert loaded_classification_head_param_ids == classification_head_param_ids, (
             "sequence classification head parameter identities changed during checkpoint loading"
         )
+    if optimizer is not None:
+        _maybe_offload_optimizer_state_for_forward(args, optimizer)
     clear_memory()
 
     return model, optimizer, opt_param_scheduler, iteration

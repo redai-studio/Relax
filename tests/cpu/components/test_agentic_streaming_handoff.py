@@ -7,9 +7,10 @@ import pickle
 from argparse import Namespace
 
 import numpy as np
-import pytest
 import torch
+import transfer_queue.controller as module
 from tensordict import TensorDict
+from transfer_queue.metadata import extract_field_schema
 
 from relax.components import advantages as advantages_module
 from relax.utils.data.identity_window_sampler import IdentityWindowSampler
@@ -108,9 +109,6 @@ def test_sc_tensor_conversion_preserves_wire_values_dtypes_and_multirow_denomina
 
 
 def test_first_group_reaches_actor_before_gbs_and_advantages_drain_all_512_identities(monkeypatch):
-    module = pytest.importorskip("transfer_queue.controller")
-    from transfer_queue.metadata import extract_field_schema
-
     controller_type = module.TransferQueueController.__ray_metadata__.modified_class
     for method in ("_init_zmq_socket", "_start_process_handshake", "_start_process_request"):
         monkeypatch.setattr(controller_type, method, lambda _self: None)

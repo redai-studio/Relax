@@ -7,12 +7,15 @@ import importlib.util
 import sys
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+
+from relax.utils.types import ParamInfo
 
 
 # Spawned CPU workers must not run Megatron's model-registration side effects.
@@ -28,7 +31,7 @@ ExpertRouter = _ROUTING.ExpertRouter
 TensorSpec = _ROUTING.TensorSpec
 build_transfer_plan = _ROUTING.build_transfer_plan
 validate_server_layout = _ROUTING.validate_server_layout
-validate_bf16_server_layout = _ROUTING.validate_bf16_server_layout
+validate_native_server_layout = _ROUTING.validate_native_server_layout
 
 
 def _name(expert: int, suffix: str = "packed") -> str:
@@ -163,10 +166,38 @@ def test_bf16_receiver_capabilities_reject_unsafe_layouts(override):
         moe_runner_backend="deep_gemm",
         num_shared_experts=0,
     )
-    validate_bf16_server_layout(config, 2, 2, 8)
-    validate_bf16_server_layout(config | {"speculative_algorithm": "EAGLE"}, 2, 2, 8)
+    validate_native_server_layout(config, 2, 2, 8)
+    validate_native_server_layout(config | {"speculative_algorithm": "EAGLE"}, 2, 2, 8)
     with pytest.raises(ValueError):
-        validate_bf16_server_layout(config | override, 2, 2, 8)
+        validate_native_server_layout(config | override, 2, 2, 8)
+
+
+def test_blockwise_fp8_routes_data_and_scales_to_each_local_expert():
+    layout = ExpertLayout(256, 4, (0, 4), 8, blockwise_fp8=True)
+    name = "model.language_model.layers.9.mlp.experts.128.up_proj.weight"
+    weight = TensorSpec(name, (512, 2048), torch.float8_e4m3fn)
+    scale = TensorSpec(name + "_scale_inv", (4, 16), torch.float32)
+    schemas = [[weight, scale]] + [[] for _ in range(7)]
+    size = weight.nbytes + scale.nbytes
+    for rank in range(8):
+        plan = build_transfer_plan(schemas, layout, rank)
+        assert plan.receive_specs[0] == ([weight, scale] if rank in (2, 6) else [])
+        assert plan.total_payload_bytes == 2 * size
+        assert plan.replicated_payload_bytes == 8 * size
+
+    with pytest.raises(ValueError, match="same source bucket"):
+        build_transfer_plan([[weight], [scale], *schemas[2:]], layout, 0)
+    with pytest.raises(ValueError, match="unique owner"):
+        build_transfer_plan([[weight, scale], *schemas[2:], [weight, scale]], layout, 0)
+    for invalid in (
+        [weight],
+        [scale],
+        [weight, TensorSpec(scale.name, (16, 4), torch.float32)],
+        [weight, TensorSpec(scale.name, scale.shape, torch.uint8)],
+        [TensorSpec(name, weight.shape, torch.bfloat16), scale],
+    ):
+        with pytest.raises(ValueError, match="FP8"):
+            build_transfer_plan([invalid, *schemas[1:]], layout, 0)
 
 
 def _worker_stage(rank: int, stage: str) -> None:
@@ -244,10 +275,7 @@ def _exchange_worker(rank: int, rendezvous: str, with_bridge: bool) -> None:
 
 
 def _check_bridge_chunk_rounds(rank: int, layout: ExpertLayout, *, interleaved: bool) -> None:
-    from types import SimpleNamespace
-
     from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
-    from relax.utils.types import ParamInfo
 
     iterator = object.__new__(bridge.HfWeightIteratorBridge)
     iterator.args = SimpleNamespace(update_weight_buffer_size=2304)
@@ -320,10 +348,7 @@ def _check_bridge_chunk_rounds(rank: int, layout: ExpertLayout, *, interleaved: 
 
 
 def _check_bf16_replicas(rank: int, layout: ExpertLayout) -> None:
-    from types import SimpleNamespace
-
     from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
-    from relax.utils.types import ParamInfo
 
     iterator = object.__new__(bridge.HfWeightIteratorBridge)
     iterator.args = SimpleNamespace(update_weight_buffer_size=4096)
@@ -350,7 +375,7 @@ def _check_bf16_replicas(rank: int, layout: ExpertLayout) -> None:
         size=2,
         src_rank=rank,
     )
-    iterator._expert_buckets = [infos + [tower]]
+    iterator._expert_buckets = [[*infos, tower]]
     original = iterator._expert_buckets
     iterator._bf16_expert_buckets = [infos]
     iterator._bf16_expert_gathers = []
@@ -415,17 +440,8 @@ def _check_bf16_replicas(rank: int, layout: ExpertLayout) -> None:
             assert iterator._unrouted_expert_buckets == iterator._unrouted_expert_broadcast_caches == []
 
 
-def _require_bridge_runtime() -> None:
-    pytest.importorskip("megatron.core", reason="Bridge iterator checks require Megatron Core", exc_type=ImportError)
-    pytest.importorskip(
-        "megatron.bridge", reason="Bridge iterator checks require Megatron Bridge", exc_type=ImportError
-    )
-
-
 @pytest.mark.parametrize("with_bridge", [False, True])
 def test_expert_routing_multirank_values_empty_ranks_and_cache_refresh(tmp_path, with_bridge, monkeypatch):
-    if with_bridge:
-        _require_bridge_runtime()
     # Enable native-crash tracebacks before spawned interpreters import torch.
     monkeypatch.setenv("PYTHONFAULTHANDLER", "1")
     mp.start_processes(
@@ -447,9 +463,7 @@ def test_expert_routing_rejects_model_expert_count_mismatch():
 
 
 def test_expert_routing_parallel_owner_buckets_respect_fanin_and_uneven_owners():
-    _require_bridge_runtime()
     from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import _bucket_experts_by_owner
-    from relax.utils.types import ParamInfo
 
     layout = ExpertLayout(8, 2, (0, 2), 4)
     infos = [

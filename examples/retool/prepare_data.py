@@ -7,8 +7,8 @@ import collections
 import hashlib
 import json
 import re
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable
 
 from examples.retool.rollout import PREFIX, VERSION
 from relax.utils.logging_utils import get_logger

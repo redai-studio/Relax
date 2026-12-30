@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import socket
-
 import pytest
 import torch
 
@@ -15,14 +12,6 @@ NUM_GPUS = 0
 
 STRICT_ATOL = 1e-8
 STRICT_RTOL = 0.0
-
-
-def _free_port() -> int:
-    sock = socket.socket()
-    sock.bind(("", 0))
-    port = sock.getsockname()[1]
-    sock.close()
-    return port
 
 
 def _unfused_reference_logprob_entropy(
@@ -343,14 +332,12 @@ def _distributed_vocab_worker(
     with_mask: bool,
     with_entropy: bool,
     chunk_size: int,
-    master_port: int,
+    init_method: str,
 ) -> None:
     import torch.distributed as dist
 
     torch.set_num_threads(1)
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(master_port)
-    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    dist.init_process_group(backend="gloo", init_method=init_method, rank=rank, world_size=world_size)
     try:
         full_logits = _distributed_full_logits()
         tokens = torch.tensor([5, 0, 3, 2], dtype=torch.long)
@@ -418,24 +405,24 @@ def _distributed_vocab_worker(
         dist.destroy_process_group()
 
 
-def _distributed_vocab_matrix_worker(rank: int, world_size: int, ports: list[int]) -> None:
+def _distributed_vocab_matrix_worker(rank: int, world_size: int, init_methods: list[str]) -> None:
     scenarios = [(False, True, -1), (True, True, 2), (True, False, -1), (False, False, 2)]
-    for (with_mask, with_entropy, chunk_size), port in zip(scenarios, ports, strict=True):
+    for (with_mask, with_entropy, chunk_size), init_method in zip(scenarios, init_methods, strict=True):
         try:
-            _distributed_vocab_worker(rank, world_size, with_mask, with_entropy, chunk_size, port)
+            _distributed_vocab_worker(rank, world_size, with_mask, with_entropy, chunk_size, init_method)
         except Exception as exc:
             raise RuntimeError(
                 f"PPO TP scenario mask={with_mask}, entropy={with_entropy}, chunk={chunk_size}, rank={rank}"
             ) from exc
 
 
-def test_calculate_log_probs_and_entropy_matches_unfused_reference_vocab_parallel():
+def test_calculate_log_probs_and_entropy_matches_unfused_reference_vocab_parallel(tmp_path):
     import torch.multiprocessing as mp
 
     world_size = 2
     mp.spawn(
         _distributed_vocab_matrix_worker,
-        args=(world_size, [_free_port() for _ in range(4)]),
+        args=(world_size, [(tmp_path / f"gloo-{i}").as_uri() for i in range(4)]),
         nprocs=world_size,
         join=True,
     )

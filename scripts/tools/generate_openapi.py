@@ -4,7 +4,7 @@
 """Offline OpenAPI JSON generator for Relax Ray Serve services.
 
 This script **dynamically imports** the FastAPI app objects defined in
-``relax/components/`` and calls ``app.openapi()`` to produce the specification.
+``relax/components/`` and ``relax/hot_tune/`` and calls ``app.openapi()``.
 Heavy runtime dependencies (Ray, PyTorch, etc.) are shimmed so that only
 FastAPI, Pydantic, and the standard library are required.
 
@@ -25,7 +25,12 @@ import json
 import sys
 import types
 from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
+
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI
 
 
 # ---------------------------------------------------------------------------
@@ -83,6 +88,8 @@ sys.modules.update(
     {
         "ray": _ray,
         "ray.serve": _ray_serve,
+        "ray.exceptions": _make_module("ray.exceptions", RayError=Exception),
+        "ray.serve.exceptions": _make_module("ray.serve.exceptions", RayServeException=Exception),
         "ray.serve.schema": _ray_serve_schema,
     }
 )
@@ -93,7 +100,7 @@ for _name in ["torch", "numpy"]:
 
 # -- relax heavy sub-packages (shimmed to avoid importing training backends) --
 for _name in [
-    "relax.distributed.ray",
+    "relax.backends.sglang.genrm_router",
     "relax.distributed.ray.inference_sync",
     "relax.distributed.ray.placement_group",
     "relax.engine.sft.runtime",
@@ -121,8 +128,7 @@ sys.modules["httpx"] = MagicMock()
 # the OpenAPI spec is clean.
 # ═══════════════════════════════════════════════════════════════════════════
 
-from fastapi import FastAPI  # noqa: E402 – must come after shim injection
-from fastapi.routing import APIRouter  # noqa: E402
+from fastapi.routing import APIRouter  # noqa: E402 – must come after shim injection
 
 
 _original_add_api_route = APIRouter.add_api_route
@@ -141,12 +147,12 @@ def _strip_self(endpoint):
     if inspect.iscoroutinefunction(endpoint):
 
         @functools.wraps(endpoint)
-        async def wrapper(*args, **kw):  # noqa: ARG001
+        async def wrapper(*args, **kw):
             return {}
     else:
 
         @functools.wraps(endpoint)
-        def wrapper(*args, **kw):  # noqa: ARG001
+        def wrapper(*args, **kw):
             return {}
 
     wrapper.__signature__ = new_sig
@@ -203,8 +209,8 @@ SERVICES: list[tuple[str, str, str, str]] = [
             "Uses SGLang engines to perform preference evaluation by comparing model "
             "responses against ground truth or quality standards.  The service accepts "
             "OpenAI-style chat messages and returns raw model judgements.\n\n"
-            "GenRM is a passive HTTP service — unlike Actor or Rollout it does not run "
-            "a background loop.  It only responds to incoming ``/generate`` requests."
+            "Fixed pools use SGLang Router for /generate and non-streaming /v1/chat/completions. "
+            "Elastic deployments expose engine discovery and scale operations for each model."
         ),
     ),
     (
@@ -229,7 +235,7 @@ def main() -> None:
     for module_path, name, title, description in SERVICES:
         # Import the module – this triggers class definition & route registration
         mod = importlib.import_module(module_path)
-        app: FastAPI = getattr(mod, "app")
+        app: FastAPI = mod.app
 
         # Inject metadata (the source code typically uses bare FastAPI())
         app.title = title
@@ -245,7 +251,13 @@ def main() -> None:
             json.dump(spec, f, indent=2, ensure_ascii=False)
         print(f"  ✓ {out.relative_to(ROOT)}")
 
-    print(f"\nGenerated {len(SERVICES)} OpenAPI specs in {DOCS_PUBLIC.relative_to(ROOT)}/")
+    from scripts.tools.hot_tune_openapi import hot_tune_spec
+
+    out = DOCS_PUBLIC / "hot_tune.json"
+    out.write_text(json.dumps(hot_tune_spec(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"  ✓ {out.relative_to(ROOT)}")
+
+    print(f"\nGenerated {len(SERVICES) + 1} OpenAPI specs in {DOCS_PUBLIC.relative_to(ROOT)}/")
 
 
 if __name__ == "__main__":

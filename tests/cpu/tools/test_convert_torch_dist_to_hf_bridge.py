@@ -11,8 +11,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import safetensors.torch
 import torch
+import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
 from safetensors.torch import load_file
+
+from relax.utils.quant_cast.fp8_checkpoint import StreamingHFWriter
 
 
 _SCRIPT_PATH = Path(__file__).resolve().parents[3] / "scripts/tools/convert_torch_dist_to_hf_bridge.py"
@@ -92,6 +97,23 @@ def test_build_lora_checkpoint_spec_returns_none_for_full_checkpoint():
     assert converter._build_lora_checkpoint_spec(_metadata({"decoder.layers.0.weight": (4, 4)})) is None
 
 
+def test_model_bridge_classifies_native_projection_and_nested_lora():
+    projection = "encoder.adapter.proj.weight"
+    prefix = "encoder.adapter.proj.adapter"
+    nested = {f"{prefix}.linear_in.weight": (4, 16), f"{prefix}.linear_out.weight": (32, 4)}
+
+    def is_adapter_param_name(key):
+        return ".adapter." in key.removeprefix("encoder.adapter.")
+
+    assert converter._build_lora_checkpoint_spec(_metadata({projection: (32, 16)}), is_adapter_param_name) is None
+    weights = {projection: (32, 16), **nested}
+    spec = converter._build_lora_checkpoint_spec(_metadata(weights), is_adapter_param_name)
+    assert spec["adapter_keys"] == set(nested)
+    chunk = SimpleNamespace(sharded_state_dict=lambda: {key: SimpleNamespace(key=key) for key in weights})
+    paths = converter._adapter_checkpoint_paths([chunk], is_adapter_param_name)
+    assert set(paths.values()) == set(nested)
+
+
 def test_build_lora_checkpoint_spec_rejects_half_pair():
     metadata = _metadata({"decoder.layers.0.in_proj.adapter.linear_in.weight": (32, 4096)})
     with pytest.raises(ValueError, match="incomplete LoRA adapter pair"):
@@ -107,8 +129,6 @@ def test_build_lora_checkpoint_spec_rejects_incompatible_expert_factors(out_shap
 
 
 def test_optimizer_moments_are_excluded_from_adapter_reconstruction(tmp_path):
-    import torch.distributed.checkpoint as dcp
-
     prefix = "decoder.layers.0.linear.adapter."
     adapters = {prefix + "linear_in.weight": torch.ones(2, 4), prefix + "linear_out.weight": torch.ones(4, 2)}
     moments = {"chained_0.optimizer.state.exp_avg." + key: torch.zeros_like(value) for key, value in adapters.items()}
@@ -119,13 +139,11 @@ def test_optimizer_moments_are_excluded_from_adapter_reconstruction(tmp_path):
 
 
 def test_lightweight_dcp_restores_adapters_and_preserves_frozen_weights(tmp_path, monkeypatch):
-    pytest.importorskip("megatron.bridge.training.checkpointing")
-    import torch.distributed as dist
-    import torch.distributed.checkpoint as dcp
     from megatron.bridge.training import model_load_save
     from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
     from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedTensor
 
+    # Importing relax.backends.megatron applies package-level adaptor and checkpoint patches.
     from relax.backends.megatron.checkpoint import _hf_checkpoint_identity
 
     class Layer(torch.nn.Module):
@@ -312,10 +330,6 @@ def test_export_dtype_cast_keeps_ple_shards_lazy_and_integer_buffers_intact():
 
 
 def test_bf16_writer_streams_out_of_order_views_and_filters_reference_keys(tmp_path, monkeypatch):
-    import safetensors.torch
-
-    from relax.utils.quant_cast.fp8_checkpoint import StreamingHFWriter
-
     save_file = safetensors.torch.save_file
     written = []
 
@@ -364,8 +378,6 @@ def test_bf16_writer_streams_out_of_order_views_and_filters_reference_keys(tmp_p
 
 
 def test_bf16_writer_serializes_tied_storage_and_noncontiguous_tensors(tmp_path):
-    from relax.utils.quant_cast.fp8_checkpoint import StreamingHFWriter
-
     weight = torch.arange(12, dtype=torch.bfloat16).reshape(3, 4)
     tensors = {"embedding": weight, "head": weight, "transposed": weight.T}
     writer = StreamingHFWriter(dict.fromkeys(tensors, "source.safetensors"), max_shard_size=1024)
@@ -376,8 +388,6 @@ def test_bf16_writer_serializes_tied_storage_and_noncontiguous_tensors(tmp_path)
 
 
 def test_bf16_writer_rejects_missing_backbone_without_replacing_output(tmp_path):
-    from relax.utils.quant_cast.fp8_checkpoint import StreamingHFWriter
-
     existing = tmp_path / "model.safetensors"
     existing.write_bytes(b"previous export")
     writer = StreamingHFWriter({"a": "source.safetensors", "b": "source.safetensors"}, max_shard_size=8)

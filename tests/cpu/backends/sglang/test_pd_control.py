@@ -12,33 +12,30 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
+import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from packaging.version import Version
-
-
-sglang = pytest.importorskip("sglang")
-if Version(sglang.__version__) < Version("1.0.0"):
-    pytest.skip("Requires the SGLang v1 patch", allow_module_level=True)
-else:
-    from sglang.srt.disaggregation.base import KVPoll
-    from sglang.srt.disaggregation.common.conn import (
-        AbortNotification,
-        KVPeerTokenizerAbort,
-    )
-    from sglang.srt.disaggregation.decode import (
-        DecodePreallocQueue,
-        DecodeRequest,
-        DecodeTransferQueue,
-        HiCacheRestoreResult,
-    )
-    from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVReceiver, MooncakeKVSender
-    from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin, _abort_sender
-    from sglang.srt.managers.io_struct import AbortReq
-    from sglang.srt.managers.scheduler_components.request_list import IndexedReqList, ListKind
-    from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
-    from sglang.srt.managers.tokenizer_manager import RequestAbortedError, TokenizerManager
-    from sglang.test.scheduler_test_utils import FakeReq, decode_queue, leaving_retirer
+from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.common.conn import (
+    AbortNotification,
+    KVPeerTokenizerAbort,
+)
+from sglang.srt.disaggregation.common.staging_handler import DecodeStagingContext, DecodeStagingHandler
+from sglang.srt.disaggregation.decode import (
+    DecodePreallocQueue,
+    DecodeRequest,
+    DecodeTransferQueue,
+    HiCacheRestoreResult,
+)
+from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVReceiver, MooncakeKVSender
+from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin, _abort_sender
+from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+from sglang.srt.entrypoints.openai.serving_completions import OpenAIServingCompletion
+from sglang.srt.managers.io_struct import AbortReq
+from sglang.srt.managers.scheduler_components.request_list import IndexedReqList, ListKind
+from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
+from sglang.srt.managers.tokenizer_manager import RequestAbortedError, TokenizerManager
+from sglang.test.scheduler_test_utils import FakeReq, decode_queue, leaving_retirer
 
 
 def _item(room, rid):
@@ -109,7 +106,7 @@ def test_typed_notifications_preserve_generation_and_reject_stale_acks(generatio
     assert frames[-2:] == [b"TOKENIZER_CANCEL_V1", b"abc"]
     assert AbortNotification.from_zmq(frames) == msg
     assert AbortNotification.from_zmq(frames[:-1]).tokenizer_rid is None
-    assert AbortNotification.from_zmq(frames + [b"extra"]).tokenizer_rid is None
+    assert AbortNotification.from_zmq([*frames, b"extra"]).tokenizer_rid is None
     assert AbortNotification.from_zmq(frames[:4]).tokenizer_rid is None
     mgr = _item(7, "abc").kv_receiver.kv_mgr
     mgr.enable_deferred_decode_kv_release = True
@@ -235,9 +232,6 @@ async def test_batch_abort_skips_an_already_reused_sibling_rid():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("chat", [False, True])
 async def test_non_streaming_openai_cancellation_preserves_499(chat):
-    from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
-    from sglang.srt.entrypoints.openai.serving_completions import OpenAIServingCompletion
-
     manager = TokenizerManager.__new__(TokenizerManager)
     manager.rid_to_state = {}
     manager._lora_draining_requests = {}
@@ -259,9 +253,6 @@ async def test_non_streaming_openai_cancellation_preserves_499(chat):
 
 @pytest.mark.parametrize("pp", [True, False])
 def test_decode_staging_failure_precedes_tokenizer_abort(pp):
-    import torch
-    from sglang.srt.disaggregation.common.staging_handler import DecodeStagingContext, DecodeStagingHandler
-
     item = _item(7, "abc")
     receiver = item.kv_receiver
     receiver.require_staging = True

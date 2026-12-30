@@ -35,10 +35,10 @@ def last_boxed_only_string(string: str) -> str | None:
 
 
 def remove_boxed(s: str) -> str:
-    """Remove the LaTeX boxed command from a string.
+    r"""Remove the LaTeX boxed command from a string.
 
     Args:
-        s: String with format "\\boxed{content}"
+        s: String with format "\boxed{content}"
 
     Returns:
         The content inside the boxed command
@@ -262,7 +262,9 @@ def compute_score(
     Args:
         solution_str: The solution string
         ground_truth: The ground truth answer
-        config: Configuration object containing reward model settings
+        strict_box_verify: Whether to use strict boxed answer verification
+            (``is_correct_strict_box``) instead of Minerva-style extraction
+            (``is_correct_minerva``). Defaults to False
         pause_tokens_index: Indices of pause tokens
 
     Returns:

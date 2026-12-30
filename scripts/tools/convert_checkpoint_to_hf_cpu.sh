@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-# Export a supported torch_dist checkpoint using one CPU process.
+# Export a supported torch_dist or FSDPTurbo DCP checkpoint using one CPU process.
 # CHECKPOINT_PATH=/path/to/iter_0000100 MODEL_PATH=/path/to/original-hf \
 # OUTPUT_DIR=/path/to/new-hf bash scripts/tools/convert_checkpoint_to_hf_cpu.sh
+# For FSDPTurbo use the step directory containing .metadata. Use --allow-base-fallback ple
+# only for frozen PLE weights rebuilt from the same HF base. --output-dtype bf16 casts mapped weights.
 # Add --dry-run to check metadata/mappings first. --help lists memory controls.
 # --read-workers 4 --load-batch-size-gb 2 control checkpoint I/O independently
 # of --cpu-threads 2. Batches shrink to fit --memory-budget-gb; individual

@@ -6,7 +6,6 @@ import dataclasses
 import enum
 import time
 import uuid
-from typing import Optional
 
 
 class ScaleOutStatus(str, enum.Enum):
@@ -69,8 +68,8 @@ class ScaleOutRequest:
     # Tracking information
     engine_ids: list[str] = dataclasses.field(default_factory=list)  # Created/connected engine IDs
     failed_engines: list[str] = dataclasses.field(default_factory=list)  # Failed engine IDs
-    error_message: Optional[str] = None  # Error details if failed
-    weight_version: Optional[str] = None  # Weight version after sync
+    error_message: str | None = None  # Error details if failed
+    weight_version: str | None = None  # Weight version after sync
     # Deduped category names (e.g. "PROVISION_TIMEOUT") for the monitor to bucket.
     failure_categories: list[str] = dataclasses.field(default_factory=list)
 
@@ -82,7 +81,7 @@ class ScaleOutRequest:
         if self.updated_at == 0.0:
             self.updated_at = self.created_at
 
-    def update_status(self, status: ScaleOutStatus, error_message: Optional[str] = None) -> None:
+    def update_status(self, status: ScaleOutStatus, error_message: str | None = None) -> None:
         """Update the status and timestamp."""
         self.status = status
         self.updated_at = time.time()
@@ -91,12 +90,7 @@ class ScaleOutRequest:
 
     def is_terminal(self) -> bool:
         """Check if the request is in a terminal state."""
-        return self.status in (
-            ScaleOutStatus.FAILED,
-            ScaleOutStatus.ACTIVE,
-            ScaleOutStatus.PARTIAL,
-            ScaleOutStatus.CANCELLED,
-        )
+        return is_scale_request_terminal("scale_out", self.status)
 
     def can_cancel(self) -> bool:
         """Check if the request can be cancelled.
@@ -135,6 +129,25 @@ class ScaleInStatus(str, enum.Enum):
     FAILED = "FAILED"
 
 
+SCALE_OUT_TERMINAL_STATUSES = frozenset(
+    {
+        ScaleOutStatus.ACTIVE.value,
+        ScaleOutStatus.PARTIAL.value,
+        ScaleOutStatus.FAILED.value,
+        ScaleOutStatus.CANCELLED.value,
+    }
+)
+SCALE_IN_TERMINAL_STATUSES = frozenset({ScaleInStatus.COMPLETED.value, ScaleInStatus.FAILED.value})
+
+
+def is_scale_request_terminal(action: str | None, status: str | None) -> bool:
+    """Check for a terminal status, defaulting to scale-out for other
+    actions."""
+    if action == "scale_in":
+        return status in SCALE_IN_TERMINAL_STATUSES
+    return status in SCALE_OUT_TERMINAL_STATUSES
+
+
 @dataclasses.dataclass
 class ScaleInRequest:
     request_id: str
@@ -150,7 +163,7 @@ class ScaleInRequest:
     selected_engines: list[str] = dataclasses.field(default_factory=list)
     removed_engines: list[str] = dataclasses.field(default_factory=list)
     failed_engines: list[str] = dataclasses.field(default_factory=list)
-    error_message: Optional[str] = None
+    error_message: str | None = None
 
     def __post_init__(self) -> None:
         if not self.request_id:
@@ -160,14 +173,14 @@ class ScaleInRequest:
         if self.updated_at == 0.0:
             self.updated_at = self.created_at
 
-    def update_status(self, status: ScaleInStatus, error_message: Optional[str] = None) -> None:
+    def update_status(self, status: ScaleInStatus, error_message: str | None = None) -> None:
         self.status = status
         self.updated_at = time.time()
         if error_message:
             self.error_message = error_message
 
     def is_terminal(self) -> bool:
-        return self.status in (ScaleInStatus.COMPLETED, ScaleInStatus.FAILED)
+        return is_scale_request_terminal("scale_in", self.status)
 
     def to_dict(self) -> dict:
         return {
@@ -186,3 +199,20 @@ class ScaleInRequest:
             "failed_engines": self.failed_engines,
             "error_message": self.error_message,
         }
+
+
+def normalize_engine_addr(addr: str) -> str:
+    """Strip ``http://`` or ``https://`` scheme prefix from an engine address.
+
+    Engine URLs stored internally are bare ``host:port`` strings (e.g.
+    ``10.0.0.1:30000``), but callers of the scale-out / scale-in APIs may
+    pass fully-qualified URLs like ``http://10.0.0.1:30000``.  This helper
+    ensures consistent comparison by removing the scheme if present.
+
+    Note: ``get_url()`` on ``SGLangEngine`` returns ``http://host:port``,
+    so we also strip that when collecting existing engine addresses.
+    """
+    for prefix in ("http://", "https://"):
+        if addr.startswith(prefix):
+            return addr[len(prefix) :]
+    return addr
