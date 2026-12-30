@@ -167,13 +167,18 @@ SGLANG_ARGS=(
     --sglang-attention-backend triton
     --sglang-context-length 4096
     --sglang-max-total-tokens 16384
-    --sglang-max-running-requests 4
     --sglang-chunked-prefill-size 1024
     --sglang-disable-decode-cuda-graph
     --sglang-disable-prefill-cuda-graph
     --sglang-dist-timeout 1800
     --sglang-watchdog-timeout 1800
 )
+if [[ "${ACTOR_GPUS}" == 96 ]]; then
+    # Spread 16 replies across three TP32 engines without queuing behind a cached prefix.
+    SGLANG_ARGS+=(--sglang-router-policy round_robin --sglang-max-running-requests 6)
+else
+    SGLANG_ARGS+=(--sglang-max-running-requests 4)
+fi
 
 PERF_ARGS=(
     --use-dynamic-batch-size
