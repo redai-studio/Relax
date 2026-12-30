@@ -71,3 +71,8 @@ def test_glm_loop_decode_selection_preserves_physical_slots_in_a_mixed_batch() -
     selected = select_slots(torch.ones(2, 1, 1), keys, torch.ones(2, 1), prefix, topk=2)
     assert selected.tolist() == [[3, -1], [7, 6]]
     assert window.tolist() == [[-1, 3], [7, 2]]
+
+    # A replay can have only short requests even when the captured table is wider than topk.
+    prefix, _ = decode_slots(slots, torch.tensor([2, 1], dtype=torch.int32), window=2)
+    selected = select_slots(torch.ones(2, 1, 1), keys, torch.ones(2, 1), prefix, topk=2)
+    assert selected.tolist() == [[3, 7], [6, -1]]

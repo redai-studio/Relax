@@ -44,7 +44,8 @@ def select_slots(query: Tensor, keys: Tensor, weights: Tensor, slots: Tensor, to
     if slots.size(1) <= topk:
         return slots
     indices = _topk(query, keys[slots].float(), weights, slots >= 0, topk)
-    return slots.gather(1, indices)
+    # Match the eager prefix order when all requests fit under topk during graph replay.
+    return torch.where((slots[:, topk] >= 0).any(), slots.gather(1, indices), slots[:, :topk])
 
 
 def attend(

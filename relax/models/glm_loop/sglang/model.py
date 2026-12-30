@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""GLM-5.4 BF16 rollout on SGLang's eager TP path."""
+"""GLM-5.4 BF16 rollout on SGLang's TP path."""
 
 from typing import Any
 
@@ -15,6 +15,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_req_to_token_pool, get_token_to_kv_pool
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP, DeepseekV2MoE
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration, Glm5NextVisionModel
 from sglang.srt.multimodal.processors.glm4v import Glm4vImageProcessor
@@ -172,10 +173,13 @@ class LoopModel(nn.Module):
         freqs = positions.T.index_select(1, self.axes).float()[:, None, :] * self.inv_freq
         rope = freqs.cos(), freqs.sin()
         lengths = forward_batch.seq_lens_cpu
-        slots = get_req_to_token_pool().req_to_token[forward_batch.req_pool_indices, : int(lengths.max())]
+        # Capture uses dummy lengths. Replay masks the full slot table using live GPU lengths.
+        is_decode = forward_batch.forward_mode.is_decode()
+        width = None if is_decode and get_is_capture_mode() else int(lengths.max())
+        slots = get_req_to_token_pool().req_to_token[forward_batch.req_pool_indices, :width]
         requests = []
         decode = None
-        if forward_batch.forward_mode.is_decode():
+        if is_decode:
             decode = decode_slots(slots, forward_batch.seq_lens, self.window)
         else:
             counts = forward_batch.extend_seq_lens_cpu or [1] * len(lengths)
