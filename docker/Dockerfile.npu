@@ -140,7 +140,7 @@ ARG SOC_VERSION_FOR_SGL_BUILD
 ARG NATIVE_BUILD_JOBS=24
 COPY docker/npu_patch/sgl-kernel-npu.patch /tmp/sgl-kernel-npu.patch
 # Build the Ascend 910C (A3) kernel wheels for architecture 2201.
-    source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
+RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && \
     source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh && \
     git clone https://github.com/sgl-project/sgl-kernel-npu.git /root/sgl-kernel-npu && \
