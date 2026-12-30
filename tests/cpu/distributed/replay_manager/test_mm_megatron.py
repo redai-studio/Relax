@@ -277,7 +277,6 @@ def _mm_tp_worker(rank, rendezvous):
 
     import torch.distributed as dist
 
-    from relax.distributed.replay_manager import mm_embedding
     from relax.distributed.replay_manager.backend import mm_megatron
     from relax.distributed.replay_manager.ref_data import ReplayRef
 
@@ -287,22 +286,11 @@ def _mm_tp_worker(rank, rendezvous):
         group = dist.group.WORLD
         ref = ReplayRef(2, "abcd", "abcd", "f" * 32, "mm_embedding", 4, 1, 2560, 4, "a" * 64, "bf16-raw-v1")
         media = dict(hash="a" * 64, grid=[1, 4, 4], modality="image", ref=ref.to_dict(), lease="b" * 32)
-        second_ref = replace(ref, record="e" * 32, tokens="d" * 64)
-        second_media = dict(media, hash=second_ref.tokens, ref=second_ref.to_dict())
+        second_ref = replace(ref, record="e" * 32, tokens="d" * 64, rows=6)
+        second_media = dict(media, hash=second_ref.tokens, ref=second_ref.to_dict(), grid=[1, 4, 6])
         entries = [media, second_media, media]
         batch = {"rollout_replay_refs": [{"mm_embedding": {"version": 1, "media": entries}}]}
-        # Replace only CUDA device selection and external TQ I/O. The real
-        # reader constructor, cache, close and every collective execute here.
-        cpu_torch = SimpleNamespace(
-            Tensor=torch.Tensor,
-            device=lambda *args: torch.device("cpu"),
-            cuda=SimpleNamespace(current_device=lambda: 0),
-            empty=torch.empty,
-            cat=torch.cat,
-            tensor=torch.tensor,
-            uint8=torch.uint8,
-            bfloat16=torch.bfloat16,
-        )
+        # Exercise the real reader lifecycle and collectives with CPU storage.
         for failure in ("acquire", "read", None):
             acquired, released, reads = [], [], []
             fail_read = failure == "read"
@@ -314,18 +302,31 @@ def _mm_tp_worker(rank, rendezvous):
                 acquired.extend(refs)
                 return ["c" * 32] * len(refs)
 
-            def read(_store, entry, **kwargs):
-                assert rank == 0
-                reads.append(entry["hash"])
-                if fail_read and entry is second_media:
-                    raise RuntimeError("injected read failure")
-                return torch.full((4, 2560), 2 if entry is media else 3, dtype=torch.bfloat16)
+            def authorize(method, refs, leases):
+                assert rank == 0 and method == "authorize_reads"
+                assert refs == [ref, second_ref] and leases == ["c" * 32] * 2
 
-            store = SimpleNamespace(acquire_many=acquire, release_many=lambda refs, leases: released.extend(leases))
+            def read(keys, *, device):
+                assert rank == 0
+                reads.append(keys)
+                if fail_read:
+                    raise RuntimeError("injected read failure")
+                return [
+                    torch.full((rows, 2560), value, dtype=torch.bfloat16).view(torch.uint8)
+                    for rows, value in ((4, 2), (4, 3), (2, 5))
+                ]
+
+            store = SimpleNamespace(
+                acquire_many=acquire,
+                release_many=lambda refs, leases: released.extend(leases),
+                invoke=authorize,
+                encoded_batch_limit=lambda **kwargs: 1 << 20,
+                read_encoded=read,
+            )
             manager = SimpleNamespace(store=lambda: store, config=SimpleNamespace(materialization_bytes=1 << 20))
             model = _VisualModel()
             model.pg_collection = SimpleNamespace(tp=group)
-            with patch.object(mm_megatron, "torch", cpu_torch), patch.object(mm_embedding, "read_mm_embedding", read):
+            with patch.object(mm_megatron, "make_current_torch_device", return_value=torch.device("cpu")):
                 if failure == "acquire":
                     with pytest.raises(RuntimeError, match="injected acquire failure"):
                         mm_megatron.MMReplayReader(manager, batch, SimpleNamespace(partition="train_0"), model)
@@ -339,11 +340,12 @@ def _mm_tp_worker(rank, rendezvous):
                         fail_read = False
                         reads.clear()
                     hits_before = reader.metrics["cache_hits"]
-                    expected = torch.tensor([2] * 4 + [3] * 4 + [2] * 4, dtype=torch.bfloat16)
+                    expected = torch.tensor([2] * 4 + [3] * 4 + [5] * 2 + [2] * 4, dtype=torch.bfloat16)
                     for _ in range(2):
                         actual = reader.load(entries)
                         torch.testing.assert_close(actual, expected[:, None].expand(-1, 2560))
-                    assert reads == ([media["hash"], second_media["hash"]] if rank == 0 else [])
+                    keys = [f"{ref.record}:0:0", f"{second_ref.record}:0:0", f"{second_ref.record}:1:0"]
+                    assert reads == ([keys] if rank == 0 else [])
                     assert reader.metrics["cache_hits"] - hits_before == 4
                 finally:
                     reader.close()
@@ -406,6 +408,15 @@ def test_qwen35_media_validation_accepts_agentic_pp1_and_rejects_unwired_async(m
     with pytest.raises(ValueError, match="PP1"):
         validate_mm_embedding_replay_args(args, is_offline=False)
 
+    config.model_type = "qwen4_moe"
+    args.enable_mtp_training = True
+    if hybrid:
+        args.use_kl_loss = True
+        validate_mm_embedding_replay_args(args, is_offline=False)
+        args.virtual_pipeline_model_parallel_size = 2
+    with pytest.raises(ValueError, match="PP"):
+        validate_mm_embedding_replay_args(args, is_offline=False)
+
 
 def _mm_control_bootstrap_worker(rank, rendezvous):
     from datetime import timedelta
@@ -455,3 +466,131 @@ def test_mm_control_bootstrap_survives_asymmetric_dcs_group_and_non_input_stages
             if process.is_alive():
                 process.terminate()
                 process.join(timeout=5)
+
+
+class _NativeModel(_VisualModel):
+    pre_process = True
+
+    def __init__(self):
+        super().__init__(2048)
+        self.words = torch.nn.Embedding(64, 2048)
+        self.pg_collection = SimpleNamespace(tp=object())
+
+    def _token_embedding(self, input_ids, position_ids):
+        return self.words(input_ids).transpose(0, 1)
+
+    def _combined_embeddings(self, *args):
+        raise AssertionError("Native replay must skip pixel encoding")
+
+    def forward(self, input_ids, decoder_input=None, **kwargs):
+        return decoder_input if decoder_input is not None else self._combined_embeddings(input_ids)
+
+
+def test_native_replay_uses_decoder_input_without_modifying_forward():
+    from relax.distributed.replay_manager.backend import mm_megatron
+    from relax.distributed.replay_manager.ref_data import ReplayRef
+
+    model = _NativeModel()
+    install_vision_replay(model)
+    assert "forward" not in vars(model) and "forward" not in vars(model.vision_model)
+
+    ids = torch.tensor([[5, 6, 7, 31, 31, 31, 31, 8, 0]])
+    features = torch.arange(4 * 2048).reshape(4, 2048).bfloat16()
+    ref = ReplayRef(2, "abcd", "abcd", "f" * 32, "mm_embedding", 4, 1, 2048, 4, "a" * 64, "bf16-raw-v1")
+    entry = dict(hash=ref.tokens, grid=[1, 4, 4], modality="image", ref=ref.to_dict(), lease="b" * 32)
+    batch = {
+        "tokens": ids,
+        "packed_seq_params": SimpleNamespace(cu_seqlens_q_cpu=[0, 2, 8, 9]),
+        "mm_replay_positions": [
+            mm_megatron._media_positions(model, ids[0, :2], []),
+            mm_megatron._media_positions(model, ids[0, 2:8], [entry]),
+        ],
+        "multimodal_train_inputs": {"image_grid_thw": torch.tensor([[1, 4, 4]])},
+        "rollout_replay_refs": [
+            {"mm_embedding": {"version": 1, "media": []}},
+            {"mm_embedding": {"version": 1, "media": [entry]}},
+        ],
+    }
+    token = mm_megatron._active_reader.set(SimpleNamespace(enabled=True, load=lambda media: features))
+    try:
+        bind_mm_replay_batch(batch, SimpleNamespace(pre_process=False))
+        assert "decoder_input" not in batch["multimodal_train_inputs"]
+        bind_mm_replay_batch(batch, model)
+        output = model(ids, **batch["multimodal_train_inputs"])
+        torch.testing.assert_close(output[3:7, 0], features.float(), atol=0, rtol=0)
+        output.sum().backward()
+        assert model.words.weight.grad[31].count_nonzero() == 0
+        assert (model.words.weight.grad[[7, 8]] == 1).all()
+        with pytest.raises(ValueError, match="placeholder count"):
+            mm_megatron._media_positions(model, ids[0, :4], [entry])
+        with pytest.raises(ValueError, match="modality order"):
+            mm_megatron._media_positions(model, ids[0], [dict(entry, modality="video")])
+    finally:
+        mm_megatron._active_reader.reset(token)
+
+
+def test_fully_async_native_replay_binds_real_and_dummy_batches(monkeypatch):
+    from unittest.mock import Mock
+
+    from relax.backends.megatron import data
+    from relax.distributed.replay_manager.backend import mm_megatron
+    from relax.distributed.replay_manager.backend.megatron import MegatronConsumer
+    from relax.distributed.replay_manager.ref_data import ReplayRef
+    from relax.utils.data import stream_dataloader
+    from tests.cpu.utils.data.test_stream_buffer_memory import emit, iterator
+
+    args = SimpleNamespace(fully_async=True, use_rollout_mm_embedding_replay=True, loss_type="policy_loss")
+    monkeypatch.setattr(data, "get_args", lambda: args)
+    monkeypatch.setattr(data.mpu, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(data.mpu, "is_pipeline_last_stage", lambda: True)
+    monkeypatch.setattr(data.mpu, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(data.mpu, "get_context_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(data.mpu, "get_context_parallel_rank", lambda: 0)
+    monkeypatch.setattr(mm_megatron, "make_current_torch_device", lambda: torch.device("cpu"))
+    model = _NativeModel()
+    features = torch.arange(4 * 2048).reshape(4, 2048).bfloat16()
+    ref = ReplayRef(2, "abcd", "abcd", "f" * 32, "mm_embedding", 4, 1, 2048, 4, "a" * 64, "bf16-raw-v1")
+    entry = dict(hash=ref.tokens, grid=[1, 4, 4], modality="image", ref=ref.to_dict(), lease="b" * 32)
+    store = Mock()
+    store.acquire_many.return_value = ["c" * 32]
+    store.encoded_batch_limit.return_value = 1 << 20
+    store.read_encoded.return_value = [features.view(torch.uint8)]
+    manager = SimpleNamespace(
+        uses_references=True,
+        config=SimpleNamespace(materialization_bytes=1 << 20),
+        store=lambda: store,
+        region=lambda partition: SimpleNamespace(partition=partition),
+    )
+    bind = MegatronConsumer(manager, frozenset({"mm_embedding"})).streaming_binding(args, [model], "train_3")
+    tokens = [torch.tensor([5, 31, 31, 31, 31, 8])]
+    raw = {
+        "tokens": tokens,
+        "mm_replay_tokens_cpu": tokens,
+        "total_lengths": [6],
+        "response_lengths": [1],
+        "loss_masks": [torch.ones(1, dtype=torch.int)],
+        "multimodal_train_inputs": [{"image_grid_thw": torch.tensor([[1, 4, 4]])}],
+        "rollout_replay_refs": [{"mm_embedding": {"version": 1, "media": [entry]}}],
+    }
+    invalid = dict(raw, rollout_replay_refs=[{}])
+    with pytest.raises(ValueError, match="Invalid MM replay envelope"):
+        bind(model, invalid)
+    assert invalid["mm_replay_tokens_cpu"] is tokens
+    store.acquire_many.assert_not_called()
+
+    stream = iterator(stream_dataloader)
+    try:
+        for dummy in (False, True):
+            item = stream._emit_dummy_batch() if dummy else emit(stream, raw)
+            batch = data.get_batch(iter([item]), ["tokens"], pad_multiplier=1, is_vl_model=True)
+            assert bool(batch.get("__is_dummy__")) == dummy
+            assert data.move_tensors_to_device(batch, torch.device("meta"))["mm_replay_tokens_cpu"] is tokens
+            bind(model, batch)
+            assert "mm_replay_tokens_cpu" not in batch and "mm_replay_positions" not in batch
+            output = model(batch["tokens"], **batch["multimodal_train_inputs"])
+            torch.testing.assert_close(output[1:5, 0], features.float(), atol=0, rtol=0)
+        assert len(stream.get_buffer()) == 1 and "mm_replay_tokens_cpu" not in stream.get_buffer()[0][0]
+        assert model.vision_model.calls == 0
+    finally:
+        close_mm_replay()
+    assert store.acquire_many.call_count == store.release_many.call_count == 2

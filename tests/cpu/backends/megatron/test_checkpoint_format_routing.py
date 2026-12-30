@@ -27,6 +27,30 @@ def _files(path, names):
     return path
 
 
+def test_checkpoint_actor_restart_supplies_unmarked_hybrid_layout(monkeypatch, tmp_path):
+    """Bridge can build a hybrid decoder without setting the training CLI
+    pattern."""
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text("5")
+    (tmp_path / "iter_0000005").mkdir()
+    args = SimpleNamespace(load=str(tmp_path), hybrid_layer_pattern=None)
+    model = [torch.nn.Module()]
+    model[0].hybrid_layer_pattern = "G-G-G-*-"
+    calls = []
+
+    def native_load(*, restore_training_state=False, checkpoint_hybrid_pattern=None, **kwargs):
+        calls.append((restore_training_state, checkpoint_hybrid_pattern))
+        return 5, 0
+
+    monkeypatch.setattr(checkpoint, "get_args", lambda: args)
+    monkeypatch.setattr(checkpoint, "_load_checkpoint_metadata", lambda *_: {})
+    monkeypatch.setattr(checkpoint, "_load_checkpoint_megatron", native_load)
+    checkpoint.load_checkpoint(model, None, None, {}, False)
+    args._actor_weight_version = 6
+    args.use_precision_aware_optimizer = False
+    checkpoint.load_checkpoint(model, Mock(), Mock(), {}, False)
+    assert calls == [(False, None), (True, "G-G-G-*-")]
+
+
 def _dcp(path):
     path.mkdir(parents=True, exist_ok=True)
     save({"model": torch.zeros(1)}, checkpoint_id=path)

@@ -32,6 +32,7 @@ from relax.utils.opd.opd_utils import (
     validate_opd_args,
 )
 from relax.utils.sampling_replay import validate_sampling_replay_args
+from relax.utils.scale_utils import ROLLOUT_PG_FIELDS, is_sync_colocate
 from relax.utils.training.eval_config import (
     EvalDatasetConfig,
     build_eval_dataset_configs,
@@ -1384,7 +1385,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "--rollout-health-check-timeout",
                 type=float,
                 default=30.0,
-                help="Timeout in seconds to wait for a rollout engine /health_generate response before killing it.",
+                help="Timeout in seconds for /health_generate before killing a rollout engine. Also sets the timeout "
+                "for all published elastic replicas to respond in one probe round before a colocate FULL update.",
             )
             parser.add_argument(
                 "--rollout-http-timeout",
@@ -1416,6 +1418,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "downstream NCCL collectives. Progress is logged every 60s while waiting.",
             )
             # Elastic rollout scale-out arguments
+            parser.add_argument(
+                "--rollout-elastic-config",
+                type=json.loads,
+                help="JSON overrides for independent synchronous colocate replicas: num_gpus_per_engine and "
+                "engine_config (SGLang ServerArgs). Omitted fields inherit the baseline.",
+            )
             parser.add_argument(
                 "--scale-out-timeout",
                 type=float,
@@ -1894,6 +1902,15 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 type=str,
                 default=None,
                 help="SGLang reasoning parser for agentic rollout.",
+            )
+            parser.add_argument(
+                "--agentic-pre-reward-filter-path",
+                type=str,
+                default=None,
+                help=(
+                    "Optional training group filter (args, samples) before per-sample reward. "
+                    "Wait for all sessions before scoring. May return an awaitable."
+                ),
             )
             parser.add_argument(
                 "--agentic-custom-advantage-path",
@@ -3584,6 +3601,58 @@ def _validate_rollout_ple_from_hf(args: argparse.Namespace) -> None:
         raise ValueError(f"{option} requires the actor to load --hf-checkpoint")
 
 
+def _validate_rollout_elastic_config(args: argparse.Namespace) -> None:
+    name = "--rollout-elastic-config"
+    config = getattr(args, "rollout_elastic_config", None)
+    if config is None:
+        return
+    if not is_sync_colocate(args) or is_offline_mode(args) or args.debug_train_only or args.debug_rollout_only:
+        raise ValueError(f"{name} requires synchronous colocate RL training")
+    if not isinstance(config, dict):
+        raise ValueError(f"{name} must be a JSON object")
+    unknown = config.keys() - {"num_gpus_per_engine", "engine_config"}
+    if unknown:
+        raise ValueError(f"Unknown fields in {name}: {', '.join(sorted(unknown))}")
+    width = config.get("num_gpus_per_engine", args.rollout_num_gpus_per_engine)
+    if type(width) is not int or width <= 0:
+        raise ValueError(f"{name}.num_gpus_per_engine must be a positive integer")
+    if args.num_gpus_per_node <= 0 or (width > args.num_gpus_per_node and width % args.num_gpus_per_node):
+        raise ValueError(f"{name} requires whole nodes for a multi-node replica")
+    overrides = config.get("engine_config", {})
+    if not isinstance(overrides, dict):
+        raise ValueError(f"{name}.engine_config must be a JSON object")
+    # All recipients use the same Actor weights and sampling policy.
+    protected = ROLLOUT_PG_FIELDS | {
+        "model_path",
+        "tokenizer_path",
+        "revision",
+        "tokenizer_revision",
+        "served_model_name",
+        "dtype",
+        "enable_fp32_lm_head",
+        "preferred_sampling_params",
+        "load_format",
+        "quantization",
+        "torchao_config",
+        "json_model_override_args",
+        "custom_weight_loader",
+        "disaggregation_mode",
+        "enable_lora",
+    }
+    if getattr(args, "use_rollout_sampling_replay", False):
+        protected.update({"sampling_mask_max_tokens", "sampling_backend", "speculative_algorithm"})
+    for replay, field in (
+        ("use_rollout_routing_replay", "enable_return_routed_experts"),
+        ("use_rollout_indexer_replay", "enable_return_indexer_topk"),
+    ):
+        if getattr(args, replay, False) and overrides.get(field, True) is not True:
+            protected.add(field)
+    if reserved := overrides.keys() & protected:
+        raise ValueError(f"{name}.engine_config cannot override {', '.join(sorted(reserved))}")
+    if overrides.get("pp_size", 1) != 1 or overrides.get("dp_size", 1) != 1:
+        raise ValueError(f"{name} requires SGLang PP=DP=1")
+
+
 def _resolve_eval_datasets(args) -> list[EvalDatasetConfig]:
     """Build evaluation dataset configurations from either --eval-config or.
 
@@ -5098,36 +5167,9 @@ def relax_validate_args(args):
         if args.log_probs_max_tokens_per_gpu is None:
             args.log_probs_max_tokens_per_gpu = args.max_tokens_per_gpu
 
-        data_pad_size_multiplier = args.data_pad_size_multiplier
-        assert data_pad_size_multiplier > 0, "--data-pad-size-multiplier must be positive."
-        tp_size = getattr(args, "tensor_model_parallel_size", 1)
-        local_pad_size = tp_size * data_pad_size_multiplier
-        for name in ("max_tokens_per_gpu", "log_probs_max_tokens_per_gpu"):
-            token_budget = getattr(args, name)
-            assert token_budget > 0, f"--{name.replace('_', '-')} must be positive."
-            assert token_budget % local_pad_size == 0, (
-                f"--{name.replace('_', '-')} ({token_budget}) must be divisible by tensor_model_parallel_size * "
-                f"--data-pad-size-multiplier ({tp_size} * {data_pad_size_multiplier} = {local_pad_size}) so data "
-                "padding does not exceed the configured per-GPU token budget."
-            )
+        from relax.utils.data.packing import validate_token_budgets
 
-        # The token-budget sampler always emits at least one sample per micro-batch,
-        # even if that single sample exceeds the budget (otherwise the stream stalls).
-        # So the per-GPU token budget (max_tokens_per_gpu * context_parallel_size,
-        # since a sequence is split across CP ranks) must be able to hold the longest
-        # possible single sample (rollout_max_context_len). Otherwise an over-long
-        # sample produces an oversized micro-batch that OOMs mid-training.
-        max_ctx_len = args.rollout_max_context_len
-        if max_ctx_len is not None:
-            cp_size = getattr(args, "context_parallel_size", 1)
-            token_budget = args.max_tokens_per_gpu * cp_size
-            if token_budget < max_ctx_len and not getattr(args, "dynamic_context_parallel", False):
-                raise ValueError(
-                    f"max_tokens_per_gpu * context_parallel_size ({args.max_tokens_per_gpu} * {cp_size} = "
-                    f"{token_budget}) must be >= rollout_max_context_len ({max_ctx_len}); otherwise a single "
-                    f"over-long sample forms an oversized micro-batch and OOMs. Increase max_tokens_per_gpu "
-                    f"(or context_parallel_size), or reduce rollout_max_context_len."
-                )
+        validate_token_budgets(args)
 
     if args.eps_clip_high is None:
         args.eps_clip_high = args.eps_clip
@@ -5539,6 +5581,7 @@ def relax_validate_args(args):
             "--disable-eval-async-judge is set. Inline synchronous scoring uses --reward-num-workers.",
             args.async_eval_reward_num_workers,
         )
+    _validate_rollout_elastic_config(args)
     if args.loss_type == "sft" and args.task_type == "causal_lm" and args.custom_dataset_class_path:
         from relax.utils.training.metadata_metrics import metadata_metrics_enabled
 

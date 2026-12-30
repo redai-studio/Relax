@@ -10,26 +10,34 @@ infrastructure (no duplication).
 import asyncio
 import threading
 import time
-from typing import Any
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 from relax.engine.sft.dataset.sample import CanonicalSample
-from relax.utils.logging_utils import get_logger
 
 
-logger = get_logger(__name__)
+_T = TypeVar("_T")
 
-# Producer-side preprocessing cost (worker-side media load + processor call). The
-# producer's per-step batch is what the training step ends up waiting on, so it
-# has to be visible without a profiler; the dataset drains it per batch.
-_PREPROCESS_STATS = {"samples": 0, "pool_s": 0.0}
+# Measure synchronous pool calls at the producer, including queueing and IPC.
+_PREPROCESS_STATS = {"calls": 0, "pool_s": 0.0}
 _PREPROCESS_STATS_LOCK = threading.Lock()
+
+
+def run_in_processor_pool(pool, fn: Callable[..., _T], *args: Any) -> _T:
+    started = time.perf_counter()
+    result = pool.executor.submit(fn, *args).result()
+    elapsed = time.perf_counter() - started
+    with _PREPROCESS_STATS_LOCK:
+        _PREPROCESS_STATS["calls"] += 1
+        _PREPROCESS_STATS["pool_s"] += elapsed
+    return result
 
 
 def take_preprocess_stats() -> dict[str, float]:
     """Read and reset the accumulated preprocessing split."""
     with _PREPROCESS_STATS_LOCK:
         stats = dict(_PREPROCESS_STATS)
-        _PREPROCESS_STATS.update(samples=0, pool_s=0.0)
+        _PREPROCESS_STATS.update(calls=0, pool_s=0.0)
     return stats
 
 
@@ -64,6 +72,7 @@ def preprocess_multimodal(
     sample: CanonicalSample,
     *,
     processor_pool,
+    in_worker: bool = False,
     rendered_text: str = "",
     processor_kwargs: dict[str, Any] | None = None,
 ) -> tuple[Any | None, dict[str, Any] | None]:
@@ -82,14 +91,15 @@ def preprocess_multimodal(
 
     Args:
         sample: CanonicalSample.
-        processor_pool: Required when sample has any media; raises otherwise.
+        processor_pool: Pool for media preprocessing outside a worker.
+        in_worker: Process inline when the entire row already runs in a pool worker.
         rendered_text: The full chat-template-rendered text (the processor
             needs the text alongside the media to expand placeholders).
         processor_kwargs: Extra kwargs for the underlying HF processor.
     """
     if not has_multimodal_content(sample):
         return None, None
-    if processor_pool is None:
+    if processor_pool is None and not in_worker:
         raise ValueError(
             "preprocess_multimodal: sample has multimodal content but "
             "processor_pool is None. Pass an instance of "
@@ -97,18 +107,13 @@ def preprocess_multimodal(
         )
     from relax.utils.data.processor_pool import MediaLoadError, process_sample_from_paths_in_worker
 
-    pool_started = time.perf_counter()
-    future = processor_pool.executor.submit(
-        process_sample_from_paths_in_worker, rendered_text, sample_media_paths(sample), processor_kwargs or {}
-    )
+    args = (rendered_text, sample_media_paths(sample), processor_kwargs or {})
     try:
-        result = future.result()
+        if in_worker:
+            return process_sample_from_paths_in_worker(*args, share_memory=False)
+        return run_in_processor_pool(processor_pool, process_sample_from_paths_in_worker, *args)
     except MediaLoadError as exc:
         raise _media_load_failure(sample, exc) from exc
-    with _PREPROCESS_STATS_LOCK:
-        _PREPROCESS_STATS["samples"] += 1
-        _PREPROCESS_STATS["pool_s"] += time.perf_counter() - pool_started
-    return result
 
 
 async def preprocess_multimodal_async(

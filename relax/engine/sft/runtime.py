@@ -213,6 +213,11 @@ def should_use_sft_chunked(args: Namespace) -> bool:
     return is_sft_mode(args) and args.sft_chunked_logits
 
 
+def sft_projection_chunk_size(args: Namespace) -> int:
+    """Keep the SFT head and hot-tuned linear CE on the same row budget."""
+    return args.log_probs_chunk_size if args.log_probs_chunk_size > 0 else 1024
+
+
 def should_use_sft_selective_logits(args: Namespace, qkv_format: str) -> bool:
     """Enable supervised-row projection for chunked THD SFT."""
     return Envs.RELAX_SELECTIVE_LOGITS and qkv_format == "thd" and should_use_sft_chunked(args)
@@ -268,6 +273,9 @@ def sft_task_name(args: Namespace, *, component: str = "actor") -> str:
     when consuming). Both use ``sft_train`` for offline training.
     """
     if is_offline_mode(args):
+        generation = getattr(args, "_sft_executor_generation", None)
+        if generation is not None:
+            return f"sft_train:executor{generation}:dp{args.data_parallel_size}"
         return "sft_train"
     if component == "actor":
         return "train_actor"

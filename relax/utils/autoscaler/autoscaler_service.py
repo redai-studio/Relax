@@ -356,19 +356,20 @@ class AutoscalerService(Base):
         self._state.last_decision = decision
 
         # 7. Execute scaling action if needed
+        model_name = observation.get("rollout_model", "default")
         if decision.action == ScalingAction.SCALE_OUT:
             logger.info(
                 f"[Autoscaler] SCALE-OUT triggered: {decision.reason}, "
                 f"delta=+{decision.delta}, triggered_conditions={decision.triggered_conditions}, "
                 f"active_engines={len(engines)}, pending_scale_out={pending_scale_out_count}"
             )
-            await self._execute_scale_out(decision, allocated_engines)
+            await self._execute_scale_out(decision, allocated_engines, model_name)
         elif decision.action == ScalingAction.SCALE_IN:
             logger.info(
                 f"[Autoscaler] SCALE-IN triggered: {decision.reason}, "
                 f"delta=-{decision.delta}, triggered_conditions={decision.triggered_conditions}"
             )
-            await self._execute_scale_in(decision, allocated_engines)
+            await self._execute_scale_in(decision, allocated_engines, model_name)
 
     async def _fetch_engines(self) -> tuple[list[dict[str, str]], dict[str, Any]]:
         """Fetch active candidates and this call's discovery completeness.
@@ -466,23 +467,27 @@ class AutoscalerService(Base):
                     "allocated_replicas": info["current_replicas"],
                     "min_replicas": baseline,
                 }
+            elif len(data["models"]) == 1 and "default" not in data["models"]:
+                observation = {**observation, "rollout_model": next(iter(data["models"]))}
             return engines, observation
         except (ValueError, TypeError, KeyError) as e:
             logger.warning(f"Invalid engine observation: {e}")
             return engines, incomplete("observation_protocol_invalid")
 
-    def _scale_payload(self, target: int) -> dict:
+    def _scale_payload(self, target: int, model_name: str) -> dict:
         if self.config.genrm_model is not None:
             return {"model_name": self.config.genrm_model, "num_replicas": target, "wait": False}
-        return {"model_name": "default", "num_replicas": target}
+        return {"model_name": model_name, "num_replicas": target}
 
-    async def _execute_scale_out(self, decision: ScalingDecision, current_engines: int) -> None:
+    async def _execute_scale_out(
+        self, decision: ScalingDecision, current_engines: int, model_name: str = "default"
+    ) -> None:
         if self._http_session is None:
             return
 
         target_count = current_engines + decision.delta
         url = f"{self.config.target_service_url}/scale_out"
-        payload = self._scale_payload(target_count)
+        payload = self._scale_payload(target_count, model_name)
         if self.config.scale_out_request_timeout_secs is not None:
             payload["timeout_secs"] = self.config.scale_out_request_timeout_secs
 
@@ -538,13 +543,15 @@ class AutoscalerService(Base):
         except Exception as e:
             logger.exception(f"[Autoscaler] Error executing scale-out: {e}")
 
-    async def _execute_scale_in(self, decision: ScalingDecision, current_engines: int) -> None:
+    async def _execute_scale_in(
+        self, decision: ScalingDecision, current_engines: int, model_name: str = "default"
+    ) -> None:
         if self._http_session is None:
             return
 
         target_count = current_engines - decision.delta
         url = f"{self.config.target_service_url}/scale_in"
-        payload = self._scale_payload(target_count)
+        payload = self._scale_payload(target_count, model_name)
 
         logger.info(
             f"[Autoscaler] Executing scale-in: {current_engines} -> {target_count} engines "

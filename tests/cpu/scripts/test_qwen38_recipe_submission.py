@@ -36,6 +36,8 @@ def run_recipe(tmp_path, *, script="run-qwen38-long-context.sh", extra=(), **ove
         "MAX_TOKENS_PER_GPU",
         "QWEN38_PLE_INPUT_HALO_TRANSPORT",
         "RUNTIME_ENV_JSON",
+        "RELAX_PROCESSOR_POOL_SIZE",
+        "WDM_MEDIA_BUNDLE_ROOTS",
         "RAY_NO_WAIT",
         "RAY_API_SERVER_ADDRESS",
         "RAY_JOBS_ADDRESS",
@@ -129,17 +131,7 @@ def test_submission_wait_and_failure_status(tmp_path, no_wait, exit_code):
     assert ("--no-wait" in submitted) == bool(no_wait)
 
 
-@pytest.mark.parametrize(
-    ("script", "core_address", "api_address", "jobs_address"),
-    [
-        ("run-qwen38-long-context.sh", "192.0.2.20:6379", "http://192.0.2.20:8265", ""),
-        ("run-qwen38-long-context.sh", "http://192.0.2.20:8265", "http://192.0.2.20:8265", ""),
-        ("run-qwen38-long-context.sh", "http://192.0.2.20:8265", "http://192.0.2.20:8265", "http://192.0.2.21:8265"),
-        ("run-qwen4-35B-A3B-64xh800.sh", "192.0.2.99:6379", "http://192.0.2.99:8265", "http://192.0.2.20:8265"),
-        ("run-qwen4-35B-A3B-64xh800.sh", "http://192.0.2.99:8265", "http://192.0.2.99:8265", "http://192.0.2.20:8265"),
-    ],
-)
-def test_node_discovery_and_submission_share_ray_address(tmp_path, script, core_address, api_address, jobs_address):
+def capture_ray_job(tmp_path, **overrides):
     # Run the real shared entrypoint; replace only external executables. No Ray
     # service, GPU query, cleanup, or kernel-cache agent is started by this test.
     binary = tmp_path / "bin"
@@ -163,22 +155,59 @@ def test_node_discovery_and_submission_share_ray_address(tmp_path, script, core_
     probe_capture = tmp_path / "probe.json"
     result = run_recipe(
         tmp_path,
-        script=script,
         DRY_RUN="0",
         RELAX_ENTRYPOINT_MODE="",
         RELAX_SKIP_CLUSTER_CLEANUP="1",
         RELAX_KERNEL_CACHE_DIR="",
         RAY_NO_WAIT="1",
-        RAY_API_SERVER_ADDRESS=api_address,
-        RAY_JOBS_ADDRESS=jobs_address,
-        RAY_ADDRESS=core_address,
         SCHEDULER_STEPS="557",
         CAPTURE_ARCHITECTURE_PROBE=str(probe_capture),
         CAPTURE_RAY=str(capture),
         PATH=str(binary) + os.pathsep + os.environ["PATH"],
+        **overrides,
     )
     assert result.returncode == 0, result.stderr
     calls = [json.loads(line) for line in capture.read_text().splitlines()]
+    return calls, probe_capture
+
+
+@pytest.mark.parametrize("length", ["32k", "256k"])
+@pytest.mark.parametrize("pool_size", [None, "48"])
+def test_ray_job_forwards_image_preprocessing_settings(tmp_path, length, pool_size):
+    roots = str(tmp_path / "shared bundles")
+    settings = {"RELAX_PROCESSOR_POOL_SIZE": pool_size} if pool_size else {}
+    calls, _ = capture_ray_job(
+        tmp_path,
+        CONTEXT_LENGTH=length,
+        RAY_JOBS_ADDRESS="http://192.0.2.20:8265",
+        WDM_MEDIA_BUNDLE_ROOTS=roots,
+        **settings,
+    )
+    submitted = calls[-1]["argv"]
+    runtime = next(arg.split("=", 1)[1] for arg in submitted if arg.startswith("--runtime-env-json="))
+    env = json.loads(runtime)["env_vars"]
+    assert env.get("RELAX_PROCESSOR_POOL_SIZE") == pool_size
+    assert env["WDM_MEDIA_BUNDLE_ROOTS"] == roots
+
+
+@pytest.mark.parametrize(
+    ("script", "core_address", "api_address", "jobs_address"),
+    [
+        ("run-qwen38-long-context.sh", "192.0.2.20:6379", "http://192.0.2.20:8265", ""),
+        ("run-qwen38-long-context.sh", "http://192.0.2.20:8265", "http://192.0.2.20:8265", ""),
+        ("run-qwen38-long-context.sh", "http://192.0.2.20:8265", "http://192.0.2.20:8265", "http://192.0.2.21:8265"),
+        ("run-qwen4-35B-A3B-64xh800.sh", "192.0.2.99:6379", "http://192.0.2.99:8265", "http://192.0.2.20:8265"),
+        ("run-qwen4-35B-A3B-64xh800.sh", "http://192.0.2.99:8265", "http://192.0.2.99:8265", "http://192.0.2.20:8265"),
+    ],
+)
+def test_node_discovery_and_submission_share_ray_address(tmp_path, script, core_address, api_address, jobs_address):
+    calls, probe_capture = capture_ray_job(
+        tmp_path,
+        script=script,
+        RAY_API_SERVER_ADDRESS=api_address,
+        RAY_JOBS_ADDRESS=jobs_address,
+        RAY_ADDRESS=core_address,
+    )
     # The launcher discovers the Jobs head and Router candidates separately.
     assert [call["argv"][:2] for call in calls] == [["list", "nodes"], ["list", "nodes"], ["job", "submit"]]
     assert all(call["address"] == (jobs_address or api_address) for call in calls)
