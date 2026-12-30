@@ -6,8 +6,24 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 import torch
-from qwen38_fused_train_ops.grouped_qsa import binding
 from torch.autograd.function import once_differentiable
+
+
+@lru_cache(maxsize=1)
+def binding():
+    """Use the same QSA operator vendor as the Megatron backend."""
+    from cann_ops_transformer import ops
+
+    # Fail at backend startup if any of the four bindings is missing.
+    for name in (
+        "qsa_group_plan",
+        "qsa_grouped_attention",
+        "qsa_grouped_attention_metadata",
+        "qsa_grouped_attention_grad",
+    ):
+        if not callable(getattr(ops, name, None)):
+            raise ImportError(f"Qwen3.8 training operator {name} is unavailable")
+    return ops
 
 
 def validate_grouped_qsa(budget, block, head_dim, heads, kv_heads, cp_size=1):
@@ -73,7 +89,7 @@ def layout(q_offsets, kv_offsets, topk, group_size, device):
 
 
 def prepare(carrier, rows, cfg):
-    return binding().plan(
+    return binding().qsa_group_plan(
         carrier,
         rows,
         cfg.descriptors,
@@ -91,27 +107,46 @@ def pad_kv(tensor, cfg):
 
 def forward(q, k, v, plan, cfg, cu_kv, scale, *, preserve_fp32_output=False):
     indices, sizes, mask = plan
-    fn = binding().forward_fp32 if preserve_fp32_output else binding().forward
-    return fn(
+    block_shape = [cfg.group_size, 4]
+    packed = dict(
+        cu_seqlens_q=cfg.cu_q,
+        cu_seqlens_kv=cu_kv,
+        seqused_q=cfg.used_q,
+        layout_q="TND",
+        layout_kv="TND",
+    )
+    metadata = binding().qsa_grouped_attention_metadata(
+        indices,
+        sizes,
+        q.size(1),
+        k.size(1),
+        q.size(2),
+        block_shape,
+        max_seqlen_q=cfg.max_q,
+        max_seqlen_kv=cfg.max_kv,
+        softmax_precision=0,
+        **packed,
+    )
+    return binding().qsa_grouped_attention(
         q,
         pad_kv(k, cfg),
         pad_kv(v, cfg),
         indices,
         sizes,
-        mask,
-        cfg.cu_q,
-        cu_kv,
-        cfg.used_q,
-        cfg.group_size,
-        cfg.max_q,
-        cfg.max_kv,
-        scale,
+        block_shape,
+        metadata=metadata,
+        attn_mask=mask,
+        softmax_scale=scale,
+        softmax_precision=0,
+        return_softmax_lse=True,
+        attention_out_dtype=torch.float32 if preserve_fp32_output else None,
+        **packed,
     )
 
 
 def backward(q, k, v, dout, out, lse, plan, cfg, cu_q, cu_kv, scale):
     indices, sizes, mask = plan
-    dq, dk, dv = binding().backward(
+    dq, dk, dv = binding().qsa_grouped_attention_grad(
         q,
         pad_kv(k, cfg),
         pad_kv(v, cfg),
@@ -120,12 +155,14 @@ def backward(q, k, v, dout, out, lse, plan, cfg, cu_q, cu_kv, scale):
         lse,
         indices.unsqueeze(0),
         sizes.unsqueeze(0),
-        mask,
-        cu_q,
-        cu_kv,
-        cfg.used_q,
-        cfg.group_size,
-        scale,
+        [cfg.group_size, 4],
+        attn_mask=mask,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_kv=cu_kv,
+        seqused_q=cfg.used_q,
+        layout_sparse_pattern=0,
+        softmax_scale=scale,
+        residual_block_mode=0,
     )
     return dq, dk[: k.shape[0]], dv[: v.shape[0]]
 
