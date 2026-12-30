@@ -42,7 +42,7 @@ _DATA_OPTIONS = (
 )
 
 
-def _signature(config: Any, size: int) -> str:
+def _signature(config: Any, dataset: Any, size: int) -> str:
     value = {key: getattr(config, key, None) for key in _DATA_OPTIONS}
     # Preserve legacy checkpoint signatures when the new opt-in is disabled.
     if getattr(config, "sft_mask_reasoning", False):
@@ -50,6 +50,10 @@ def _signature(config: Any, size: int) -> str:
     # Keep the original cursor key for recipes that already enforced this limit.
     if (limit := getattr(config, "sft_max_sample_length", None)) is not None:
         value["rollout_max_context_len"] = limit
+    # Only a stricter sample limit changes which rows the saved cursor consumed.
+    sample_limit = getattr(dataset, "sample_limit_override", None)
+    if sample_limit is not None:
+        value["sft_max_sample_tokens"] = sample_limit
     value["train_size"] = size
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
 
@@ -72,7 +76,7 @@ def restore_data_state(config: Any, dataset: Any, step: int, size: int) -> None:
         if (
             state.get("version") != 1
             or state.get("next_step") != step
-            or state.get("signature") != _signature(config, size)
+            or state.get("signature") != _signature(config, dataset, size)
         ):
             raise ValueError(f"SFT data checkpoint does not match resumed data configuration: {path}")
         epoch, position = state["epoch"], state["position"]
@@ -111,7 +115,7 @@ def save_data_state(config: Any, dataset: Any, next_step: int, size: int, sample
     state = {
         "version": 1,
         "next_step": next_step,
-        "signature": _signature(config, size),
+        "signature": _signature(config, dataset, size),
         "epoch": dataset.index_manager.current_epoch,
         "position": dataset.index_manager.position,
         "source_ids_sha256": ids_hash,

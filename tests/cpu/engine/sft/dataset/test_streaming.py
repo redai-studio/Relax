@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from relax.engine.sft.data_state import restore_data_state, save_data_state
 from relax.engine.sft.dataset import streaming as streaming_module
 from relax.engine.sft.dataset.streaming import (
     ProcessedSample,
@@ -1133,6 +1134,36 @@ def _media_fetch_rows() -> list[dict]:
         }
         for idx in range(2)
     ]
+
+
+@pytest.mark.parametrize("saved,compatible,incompatible", [(0, 8, 4), (4, 4, 5)])
+def test_resume_checks_only_effective_sample_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: int, compatible: int, incompatible: int
+) -> None:
+    path = tmp_path / "train.jsonl"
+    rows = [
+        {"input": [{"role": "user", "content": text}, {"role": "assistant", "content": "A"}]} for text in ("Q", "long")
+    ]
+    _write_jsonl(path, rows)
+    args = SimpleNamespace(save=str(tmp_path), load=str(tmp_path), max_tokens_per_gpu=8, sft_oversize_strategy="skip")
+
+    def dataset(limit: int) -> SFTStreamingDataset:
+        monkeypatch.setenv("RELAX_SFT_MAX_SAMPLE_TOKENS", str(limit))
+        return SFTStreamingDataset(
+            str(path), tokenizer=_FakeTokenizer(), capacity=8, oversize_strategy="skip", prefetch_max_cached=0
+        )
+
+    original = dataset(saved)
+    original.shuffle(0)
+    samples, _ = original.get_batch(1)
+    save_data_state(args, original, 1, len(original), samples)
+    restored = dataset(compatible)
+    restore_data_state(args, restored, 1, len(restored))
+    assert restored.get_batch(1)[0][0].source_idx == original.get_batch(1)[0][0].source_idx
+
+    # The five-token row switches between accepted and skipped at this boundary.
+    with pytest.raises(ValueError, match="configuration"):
+        restore_data_state(args, dataset(incompatible), 1, len(original))
 
 
 def test_streaming_dataset_skips_expanded_sample_above_context_with_larger_budget(tmp_path: Path, monkeypatch):
