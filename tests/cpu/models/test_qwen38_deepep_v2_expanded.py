@@ -11,6 +11,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
+from relax.engine.sft.dataset.oversize import keep_within_sequence_limit
 from relax.models.qwen3_8.ops.moe_deepep_v2_expanded import (
     derive_deepep_v2_max_tokens_per_rank,
     install_deepep_v2_expanded,
@@ -103,7 +104,7 @@ class _FakeElasticBuffer:
         return out, dp, None
 
 
-def _install_fake_megatron(monkeypatch, *, physical_domain: tuple[int, int] = (1, 8)):
+def _install_fake_megatron(monkeypatch, *, physical_domain: tuple[int, int] = (1, 8), install=True):
     base_calls: list[str] = []
     cached_group = None
     cached_buffer = None
@@ -119,6 +120,7 @@ def _install_fake_megatron(monkeypatch, *, physical_domain: tuple[int, int] = (1
         def __init__(self, group, num_local_experts, router_topk, num_experts, config):
             self.group = group
             self.num_local_experts = num_local_experts
+            self.router_topk = router_topk
             self.num_experts = num_experts
             self.config = config
             self.num_sms = config.moe_flex_dispatcher_num_sms
@@ -155,11 +157,36 @@ def _install_fake_megatron(monkeypatch, *, physical_domain: tuple[int, int] = (1
             base_calls.append("combine")
             return self.buffer.combine(hidden_states, self.handle)[0]
 
+    class _FlexDispatcher:
+        def __init__(
+            self, num_local_experts, local_expert_indices, config, pg_collection, num_global_physical_experts=None
+        ):
+            self.config = config
+            self.tp_ep_group = pg_collection.tp_ep
+            self.num_local_experts = num_local_experts
+            if config.moe_flex_dispatcher_backend == "deepepv2":
+                manager_cls = (
+                    td.qwen35_manager if getattr(config, "_relax_qwen35_optimized", False) else td._DeepepV2Manager
+                )
+                self._comm_manager = manager_cls(
+                    self.tp_ep_group,
+                    num_local_experts,
+                    config.moe_router_topk,
+                    num_global_physical_experts or config.num_moe_experts,
+                    config,
+                )
+            else:
+                self._comm_manager = object()
+            self.original_manager = self._comm_manager
+
     moe = ModuleType("megatron.core.transformer.moe")
     moe.fused_a2a = SimpleNamespace(HAVE_DEEP_EP_V2=True, get_elastic_buffer=get_elastic_buffer)
-    td = moe.token_dispatcher = SimpleNamespace(_DeepepV2Manager=_BaseDeepepV2Manager)
+    td = moe.token_dispatcher = SimpleNamespace(
+        _DeepepV2Manager=_BaseDeepepV2Manager, MoEFlexTokenDispatcher=_FlexDispatcher
+    )
     monkeypatch.setitem(sys.modules, moe.__name__, moe)
-    assert install_deepep_v2_expanded()
+    if install:
+        assert install_deepep_v2_expanded()
     return td, _BaseDeepepV2Manager, base_calls
 
 
@@ -183,6 +210,8 @@ def _make_config(**overrides):
         moe_apply_probs_on_input=False,
         moe_expert_capacity_factor=None,
         moe_router_dtype="fp32",
+        moe_router_topk=2,
+        moe_flex_dispatcher_backend="deepepv2",
         moe_flex_dispatcher_num_sms=64,
         deterministic_mode=False,
     )
@@ -194,7 +223,8 @@ def _manager(td, group, *, expanded=True, **kwargs):
     config = _make_config(**kwargs)
     if expanded:
         config._relax_deepep_v2_expanded = True
-    mgr = td._DeepepV2Manager(group, 4, 2, 4 * group.size(), config)
+    config.num_moe_experts = 4 * group.size()
+    mgr = td.MoEFlexTokenDispatcher(4, list(range(4)), config, SimpleNamespace(tp_ep=group))._comm_manager
     mgr.token_indices = torch.tensor([[2, 0], [3, 2], [0, 2], [2, 3], [0, 2]])
     mgr.token_probs = (torch.arange(1, 11).float().view(5, 2) / 16).requires_grad_()
     return mgr
@@ -300,7 +330,7 @@ def test_deepep_v2_expanded_intra_node_independent_of_gin(monkeypatch, gin):
             dict(
                 use_dynamic_batch_size=True,
                 loss_type="sft",
-                sft_oversize_strategy="drop",
+                sft_oversize_strategy="truncate_left",
                 max_tokens_per_gpu=17,
                 data_pad_size_multiplier=4,
             ),
@@ -309,12 +339,40 @@ def test_deepep_v2_expanded_intra_node_independent_of_gin(monkeypatch, gin):
         ),
         (dict(use_dynamic_batch_size=True, loss_type="sft", max_tokens_per_gpu=64), {}, None),
         (
-            dict(use_dynamic_batch_size=True, max_tokens_per_gpu=17, data_pad_size_multiplier=4),
+            dict(
+                use_dynamic_batch_size=True,
+                loss_type="sft",
+                sft_oversize_strategy="truncate_right",
+                max_tokens_per_gpu=17,
+                data_pad_size_multiplier=4,
+            ),
             dict(tensor_model_parallel_size=2, sequence_parallel=True),
             12,
         ),
-        (dict(use_dynamic_batch_size=True, max_tokens_per_gpu=8, log_probs_max_tokens_per_gpu=20), {}, 20),
-        (dict(use_dynamic_batch_size=True), {}, None),
+        (
+            dict(
+                use_dynamic_batch_size=True,
+                loss_type="dpo",
+                sft_oversize_strategy="skip",
+                max_tokens_per_gpu=8,
+                log_probs_max_tokens_per_gpu=20,
+            ),
+            {},
+            20,
+        ),
+        (dict(use_dynamic_batch_size=True, loss_type="sft", sft_oversize_strategy="skip"), {}, None),
+        (
+            dict(
+                use_dynamic_batch_size=True,
+                loss_type="sft",
+                sft_oversize_strategy="skip",
+                max_tokens_per_gpu=32768,
+                data_pad_size_multiplier=128,
+                is_vl_model=True,
+            ),
+            dict(context_parallel_size=8, tensor_model_parallel_size=1),
+            32768,
+        ),
         (dict(micro_batch_size=3, seq_length=11), dict(context_parallel_size=4), 9),
         (
             dict(micro_batch_size=3, seq_length=11),
@@ -326,6 +384,53 @@ def test_deepep_v2_expanded_intra_node_independent_of_gin(monkeypatch, gin):
 )
 def test_deepep_v2_expanded_derive_capacity(batch, parallel, expected):
     assert derive_deepep_v2_max_tokens_per_rank(SimpleNamespace(**batch), SimpleNamespace(**parallel)) == expected
+
+
+@pytest.mark.parametrize(("limit", "rows"), [(786432, 49152), (1048576, 65536)])
+def test_deepep_v2_expanded_dispatches_kept_long_singleton(monkeypatch, limit, rows):
+    args = SimpleNamespace(
+        use_dynamic_batch_size=True,
+        loss_type="sft",
+        sft_oversize_strategy="custom",
+        sft_oversize_custom_function_path="relax.engine.sft.dataset.oversize.keep_within_sequence_limit",
+        max_tokens_per_gpu=32768,
+        seq_length=limit,
+        data_pad_size_multiplier=4096,
+        is_vl_model=True,
+        qwen38_sft_mok_packing=False,
+    )
+    provider = SimpleNamespace(context_parallel_size=16, tensor_model_parallel_size=1)
+    tokens = torch.arange(limit)
+    kept = keep_within_sequence_limit(
+        tokens=tokens, loss_mask=torch.ones_like(tokens), capacity=524288, idx=0, seq_length=limit
+    )
+    assert kept is not None and kept[0] is tokens
+    capacity = derive_deepep_v2_max_tokens_per_rank(args, provider)
+    assert capacity == rows
+    td, _, _ = _install_fake_megatron(monkeypatch)
+    mgr = _manager(td, _FakeGroup(8), _relax_deepep_v2_max_tokens_per_rank=capacity)
+    mgr.token_indices = torch.tensor([[0, 1]]).expand(rows, 2)
+    mgr.token_probs = torch.full((rows, 2), 0.5)
+    local = kept[0].chunk(16)[0].to(torch.bfloat16).view(rows, 1)
+    assert mgr.dispatch(local).shape == (2 * rows, 1)
+    assert mgr.buffer.calls == [("dispatch", False)]
+
+
+def test_deepep_v2_expanded_rounds_singleton_before_sequence_parallel():
+    args = SimpleNamespace(
+        use_dynamic_batch_size=True,
+        loss_type="sft",
+        sft_oversize_strategy="custom",
+        sft_oversize_custom_function_path="relax.engine.sft.dataset.oversize.keep_within_sequence_limit",
+        max_tokens_per_gpu=12,
+        seq_length=65,
+        data_pad_size_multiplier=3,
+        is_vl_model=True,
+        qwen38_sft_mok_packing=False,
+    )
+    provider = SimpleNamespace(context_parallel_size=4, tensor_model_parallel_size=2, sequence_parallel=True)
+    # 65 tokens occupy 80 aligned global slots, 20 local rows, padded to 24 and split across TP2.
+    assert derive_deepep_v2_max_tokens_per_rank(args, provider) == 12
 
 
 @pytest.mark.parametrize(("env_cap", "derived", "expected"), [("", 12, 12), ("16", 12, 16), ("16", None, 16)])
@@ -340,10 +445,36 @@ def test_deepep_v2_expanded_static_capacity(monkeypatch, env_cap, derived, expec
         mgr.dispatch(torch.ones(expected + 1, 3, dtype=torch.bfloat16))
 
 
-def test_deepep_v2_expanded_unbounded_ep_uses_standard_on_all_ranks(monkeypatch):
+@pytest.mark.parametrize(
+    "policy",
+    [
+        dict(loss_type="dpo"),
+        dict(loss_type="rm"),
+        dict(
+            loss_type="rm",
+            sft_oversize_strategy="custom",
+            sft_oversize_custom_function_path="relax.engine.sft.dataset.oversize.keep_within_sequence_limit",
+            seq_length=10,
+        ),
+        dict(loss_type="sft", sft_oversize_strategy="skip", custom_dataset_class_path="other.dataset"),
+        dict(loss_type="sft", sft_oversize_strategy="skip", context_parallel_size=4, is_vl_model=False),
+        dict(loss_type="sft", sft_oversize_strategy="custom", sft_oversize_custom_function_path="other.hook"),
+        dict(
+            loss_type="sft",
+            sft_oversize_strategy="custom",
+            sft_oversize_custom_function_path="relax.engine.sft.dataset.oversize.keep_within_sequence_limit",
+        ),
+        dict(loss_type="policy_loss", rollout_max_context_len=4, seq_length=4),
+        dict(loss_type="custom_loss"),
+    ],
+)
+def test_deepep_v2_expanded_unbounded_ep_uses_standard_on_all_ranks(monkeypatch, policy):
     td, _, _ = _install_fake_megatron(monkeypatch)
+    args = SimpleNamespace(use_dynamic_batch_size=True, max_tokens_per_gpu=4, **policy)
+    capacity = derive_deepep_v2_max_tokens_per_rank(args, SimpleNamespace())
+    assert capacity is None
     for local_tokens in (2, 5):
-        mgr = _manager(td, _FakeGroup(2))
+        mgr = _manager(td, _FakeGroup(2), _relax_deepep_v2_max_tokens_per_rank=capacity)
         mgr.token_indices = mgr.token_indices[:local_tokens]
         mgr.token_probs = mgr.token_probs[:local_tokens]
         mgr.dispatch(torch.ones(local_tokens, 3, dtype=torch.bfloat16))
@@ -372,14 +503,33 @@ def test_deepep_v2_expanded_falls_back_cleanly(monkeypatch, ep_size, physical_do
     assert mgr.buffer.deterministic is True
 
 
-def test_deepep_v2_expanded_qwen35_contract_after_install(monkeypatch):
+@pytest.mark.parametrize("import_first", [True, False])
+def test_deepep_v2_expanded_preserves_qwen35_warmup_identity(monkeypatch, import_first):
     monkeypatch.setenv("EP_DISABLE_GIN", "1")
-    _install_fake_megatron(monkeypatch)
-    # Load against the patched dispatcher without caching the fake base class in sys.modules.
+    td, original, _ = _install_fake_megatron(monkeypatch, install=not import_first)
+    # Load against this test's Megatron without caching its fake base class in sys.modules.
     q35 = runpy.run_module("relax.models.qwen3_5.deepep_expanded")
-    config = _make_config(use_transformer_engine_op_fuser=False, deterministic_mode=True)
-    mgr = q35["ExpandedManager"](_FakeGroup(8), 32, 8, 256, config)
+    td.qwen35_manager = q35["ExpandedManager"]
+    assert install_deepep_v2_expanded()
+    installed = td.MoEFlexTokenDispatcher.__init__
+    assert install_deepep_v2_expanded() and td.MoEFlexTokenDispatcher.__init__ is installed
+    assert td._DeepepV2Manager is original
+    group = _FakeGroup(8)
+    config = _make_config(
+        _relax_qwen35_optimized=True,
+        _relax_deepep_v2_expanded=True,
+        moe_router_topk=8,
+        num_moe_experts=256,
+        use_transformer_engine_op_fuser=False,
+        deterministic_mode=True,
+    )
+    dispatcher = td.MoEFlexTokenDispatcher(32, list(range(32)), config, SimpleNamespace(tp_ep=group))
+    mgr = dispatcher._comm_manager
+    assert mgr is dispatcher.original_manager
     assert type(mgr) is q35["ExpandedManager"]
+    assert isinstance(mgr, td._DeepepV2Manager)
+    q38 = _manager(td, group, _relax_deepep_v2_max_tokens_per_rank=16)
+    assert isinstance(q38, td._DeepepV2Manager) and type(q38) is not original
     mgr.token_indices = torch.arange(8).view(1, 8)
     mgr.token_probs = torch.full((1, 8), 0.125, requires_grad=True)
     x = torch.ones(1, 2048, dtype=torch.bfloat16, requires_grad=True)
@@ -395,3 +545,22 @@ def test_deepep_v2_expanded_qwen35_contract_after_install(monkeypatch):
     torch.testing.assert_close(x.grad, torch.ones_like(x))
     torch.testing.assert_close(mgr.token_probs.grad, torch.full_like(mgr.token_probs, 2048))
     assert buf.calls == [(op, False) for op in ("dispatch", "combine", "combine backward", "dispatch backward")]
+
+
+def test_deepep_v2_expanded_preserves_dispatcher_selection(monkeypatch):
+    td, original, _ = _install_fake_megatron(monkeypatch)
+    groups = SimpleNamespace(tp_ep=_FakeGroup(8))
+    config = _make_config(num_moe_experts=30)
+    standard = td.MoEFlexTokenDispatcher(4, list(range(4)), config, groups, num_global_physical_experts=32)
+    assert standard._comm_manager is standard.original_manager
+    assert type(standard._comm_manager) is original
+    config._relax_deepep_v2_expanded = True
+    config._relax_deepep_v2_max_tokens_per_rank = 16
+    expanded = td.MoEFlexTokenDispatcher(4, list(range(4)), config, groups, num_global_physical_experts=32)
+    mgr = expanded._comm_manager
+    assert mgr is not expanded.original_manager
+    assert mgr.num_experts == 32 and mgr.router_topk == 2
+    assert mgr.group is groups.tp_ep and mgr.config is config
+    config.moe_flex_dispatcher_backend = "deepep"
+    other = td.MoEFlexTokenDispatcher(4, list(range(4)), config, groups)
+    assert other._comm_manager is other.original_manager

@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 import os
-from functools import cache
+from functools import cache, wraps
 from typing import Any
 
 import torch
 
 from relax.models.common.deepep_expanded import ExpandedCombine, ExpandedDispatch
+from relax.utils.data.packing import needs_unsplit_forward, padded_document_length, vl_cp_document_alignment
 from relax.utils.logging_utils import get_logger
 
 
@@ -18,26 +19,68 @@ logger = get_logger(__name__)
 _EXPANDED_LOGGED = False
 
 
+def _dynamic_token_bound(args: Any, tp_size: int, cp_size: int) -> int | None:
+    # The packer admits oversized singletons. Rollout limits are not enforced
+    # on all training inputs, and custom datasets can bypass the SFT policy.
+    loss_type = getattr(args, "loss_type", None)
+    if loss_type not in ("sft", "dpo", "rm") or getattr(args, "custom_dataset_class_path", None):
+        return None
+    if getattr(args, "dynamic_context_parallel", False) or getattr(args, "qkv_format", "thd") != "thd":
+        return None
+    training_budget = int(getattr(args, "max_tokens_per_gpu", 0) or 0)
+    if training_budget <= 0:
+        return None
+    budget = max(training_budget, int(getattr(args, "log_probs_max_tokens_per_gpu", 0) or 0))
+    strategy = getattr(args, "sft_oversize_strategy", "keep")
+    # Preference budgets cover both branches together. Custom hooks instead
+    # operate on each branch independently and cannot guarantee a pair bound.
+    if loss_type in ("dpo", "rm") and cp_size != 1:
+        return None
+    if strategy in ("skip", "truncate_left", "truncate_right"):
+        singleton = training_budget * cp_size
+    elif (
+        loss_type == "sft"
+        and strategy == "custom"
+        and getattr(args, "sft_oversize_custom_function_path", None)
+        == "relax.engine.sft.dataset.oversize.keep_within_sequence_limit"
+    ):
+        singleton = int(getattr(args, "seq_length", 0) or 0)
+        if singleton <= 0:
+            return None
+        if getattr(args, "task_type", None) == "seq_cls":
+            singleton += 1  # The dataset appends a sentinel after the hook.
+    else:
+        return None
+
+    # Bridge accounts for document-aligned lengths while packing. A single
+    # document may still exceed the bin budget after zigzag CP padding.
+    if cp_size > 1:
+        # Pre-split text batches pack raw lengths and pad every document
+        # afterwards, so a full bin can grow by more than one alignment unit.
+        if (
+            hasattr(args, "is_vl_model")
+            and not needs_unsplit_forward(args)
+            and not getattr(args, "allgather_cp", False)
+        ):
+            return None
+        singleton = padded_document_length(singleton, vl_cp_document_alignment(args, tp_size, cp_size))
+    pad_unit = tp_size * max(1, int(getattr(args, "data_pad_size_multiplier", 1) or 1))
+    return padded_document_length(max(budget, singleton // cp_size), pad_unit)
+
+
 def derive_deepep_v2_max_tokens_per_rank(args: Any, provider: Any) -> int | None:
     """Derive a uniform dispatch bound before seeing any rank's packed tokens."""
     tp_size = int(getattr(provider, "tensor_model_parallel_size", getattr(args, "tensor_model_parallel_size", 1)) or 1)
+    cp_size = int(getattr(provider, "context_parallel_size", getattr(args, "context_parallel_size", 1)) or 1)
     if getattr(args, "use_dynamic_batch_size", False):
-        if getattr(args, "loss_type", None) == "sft" and getattr(args, "sft_oversize_strategy", "keep") == "keep":
+        per_cp_cap = _dynamic_token_bound(args, tp_size, cp_size)
+        if per_cp_cap is None:
             return None
-        budget = max(
-            int(getattr(args, "max_tokens_per_gpu", 0) or 0),
-            int(getattr(args, "log_probs_max_tokens_per_gpu", 0) or 0),
-        )
-        if budget <= 0:
-            return None
-        pad_unit = tp_size * max(1, int(getattr(args, "data_pad_size_multiplier", 1) or 1))
-        per_cp_cap = (budget + pad_unit - 1) // pad_unit * pad_unit
     else:
         batch = int(getattr(args, "micro_batch_size", 0) or 0)
         length = int(getattr(args, "seq_length", 0) or 0)
         if batch <= 0 or length <= 0:
             return None
-        cp_size = int(getattr(provider, "context_parallel_size", getattr(args, "context_parallel_size", 1)) or 1)
         per_cp_cap = (batch * length + cp_size - 1) // cp_size
     if tp_size > 1 and getattr(provider, "sequence_parallel", getattr(args, "sequence_parallel", False)):
         return (per_cp_cap + tp_size - 1) // tp_size
@@ -76,27 +119,19 @@ def install_deepep_v2_expanded() -> bool:
         return False
 
     orig_cls = getattr(mcore_td, "_DeepepV2Manager", None)
-    if orig_cls is None:
+    dispatcher = getattr(mcore_td, "MoEFlexTokenDispatcher", None)
+    if orig_cls is None or dispatcher is None:
         return False
-    if getattr(orig_cls, "_relax_qwen38_expanded", False):
+    orig_init = dispatcher.__init__
+    if getattr(orig_init, "_relax_qwen38_expanded", False):
         return True
 
     class Qwen38ExpandedDeepepV2Manager(orig_cls):
-        _relax_qwen38_expanded = True
-
-        def __new__(cls, group, num_local_experts, router_topk, num_experts, config):
-            # Preserve subclasses such as Qwen3.5's lazily imported ExpandedManager.
-            if cls is Qwen38ExpandedDeepepV2Manager and not getattr(config, "_relax_deepep_v2_expanded", False):
-                return orig_cls(group, num_local_experts, router_topk, num_experts, config)
-            return super().__new__(cls)
-
         def __init__(self, group, num_local_experts, router_topk, num_experts, config):
             super().__init__(group, num_local_experts, router_topk, num_experts, config)
-            requested = bool(getattr(config, "_relax_deepep_v2_expanded", False))
             self._qwen38_deterministic = bool(getattr(config, "deterministic_mode", False))
             self._qwen38_expand_enabled = (
-                requested
-                and not getattr(config, "fp8", None)
+                not getattr(config, "fp8", None)
                 and not getattr(config, "fp4", None)
                 and not getattr(config, "moe_router_padding_for_quantization", False)
                 and not getattr(config, "moe_combine_in_fp32", False)
@@ -234,6 +269,26 @@ def install_deepep_v2_expanded() -> bool:
             self.dispatched_probs = None
             return out
 
-    mcore_td._DeepepV2Manager = Qwen38ExpandedDeepepV2Manager
-    logger.info("Installed Qwen3.8 expanded DeepEP v2 manager on Megatron _DeepepV2Manager.")
+    @wraps(orig_init)
+    def init_dispatcher(self: Any, *args: Any, **kwargs: Any) -> None:
+        orig_init(self, *args, **kwargs)
+        if (
+            getattr(self.config, "_relax_deepep_v2_expanded", False)
+            and getattr(self.config, "moe_flex_dispatcher_backend", None) == "deepepv2"
+            and type(self._comm_manager) is orig_cls
+        ):
+            # Keep Megatron's base class stable for Qwen3.5 warmup. Only the
+            # manager stores the resolved TP-scaled top-k and physical expert count.
+            manager = self._comm_manager
+            self._comm_manager = Qwen38ExpandedDeepepV2Manager(
+                group=self.tp_ep_group,
+                num_local_experts=self.num_local_experts,
+                router_topk=manager.router_topk,
+                num_experts=manager.num_experts,
+                config=self.config,
+            )
+
+    init_dispatcher._relax_qwen38_expanded = True
+    dispatcher.__init__ = init_dispatcher
+    logger.info("Installed Qwen3.8 expanded DeepEP v2 selection on Megatron MoEFlexTokenDispatcher.")
     return True
