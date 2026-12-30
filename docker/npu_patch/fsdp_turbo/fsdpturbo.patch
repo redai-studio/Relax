@@ -542,6 +542,68 @@ index e75489d..6de5eba 100644
              return swap_tensor
 
          def _on_get_saved_tensor(tensor) -> torch.Tensor:
+diff --git a/fsdp_turbo/memory/swap_optimizer/swap_optimizer.py b/fsdp_turbo/memory/swap_optimizer/swap_optimizer.py
+index fcd0c92..9fa069c 100644
+--- a/fsdp_turbo/memory/swap_optimizer/swap_optimizer.py
++++ b/fsdp_turbo/memory/swap_optimizer/swap_optimizer.py
+@@ -12,6 +12,8 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ import logging
++import os
++from collections import deque
+ from typing import TYPE_CHECKING, List, Optional, Tuple, Union
+ import torch
+ from torch import Tensor
+@@ -66,6 +68,31 @@ def _fmt_bytes(nbytes: int) -> str:
+     return f"{nbytes / 1024:.1f} KB"
+
+
++class _D2HWindow:
++    """Limit the lifetime of device buffers enqueued for asynchronous host copies."""
++
++    def __init__(self, limit: int):
++        self.limit = limit
++        self.pending = deque()
++
++    @classmethod
++    def from_env(cls):
++        raw = os.getenv("FSDP_TURBO_D2H_WINDOW") or "0"
++        try:
++            limit = int(raw)
++        except ValueError as exc:
++            raise ValueError("FSDP_TURBO_D2H_WINDOW must be a nonnegative integer") from exc
++        if limit < 0:
++            raise ValueError("FSDP_TURBO_D2H_WINDOW must be a nonnegative integer")
++        return cls(limit) if limit else None
++
++    def record(self, stream):
++        # Carry outstanding events across steps and wait only for the oldest batch.
++        self.pending.append(stream.record_event())
++        if len(self.pending) >= self.limit:
++            self.pending.popleft().synchronize()
++
++
+ # pylint: disable=no-member
+ class SwapOptimizerOperate:
+     swap_to_device_stream = None
+@@ -120,6 +147,7 @@ class SwapOptimizerOperate:
+         self.swap_state_keys = set()
+         self.param_prefetch = param_prefetch
+         self.chunk_numel = chunk_numel
++        self._d2h_window = _D2HWindow.from_env() if backend is None else None
+         self.resident_states_ratio = resident_states_ratio
+         self._prefetch_budget_ratio = prefetch_budget_ratio
+         self._prefetch_batches = prefetch_batches
+@@ -763,6 +791,8 @@ class AdamWSwap(AdamW, SwapOptimizerOperate):
+                         for dev_local in dev_tensors:
+                             dev_local.record_stream(self.swap_to_host_stream)
+                             dev_local.storage().resize_(0)
++                        if self._d2h_window is not None and dev_tensors:
++                            self._d2h_window.record(self.swap_to_host_stream)
+                 # param D2H stays blocking (pageable host memory: non_blocking still synchronizes)
+                 for param, param_local, param_was_cpu in updated:
+                     if param_was_cpu:
 diff --git a/fsdp_turbo/models/kimi/kimi_k31_pro/dsa.py b/fsdp_turbo/models/kimi/kimi_k31_pro/dsa.py
 index 70d901a..808895b 100644
 --- a/fsdp_turbo/models/kimi/kimi_k31_pro/dsa.py

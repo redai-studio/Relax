@@ -73,7 +73,7 @@ test -r "$DATA_PATH" && test -r "$TURBO_CONFIG" || { echo "Missing training data
 test -r "$KIMI_TURBO_ROOT/fsdp_turbo/fsdp_turbo_config.py" || { echo "Missing FSDPTurbo source" >&2; exit 1; }
 if [[ "${FSDP_TURBO_D2H_WINDOW:-0}" != 0 ]]; then
     grep -q FSDP_TURBO_D2H_WINDOW "$KIMI_TURBO_ROOT/fsdp_turbo/memory/swap_optimizer/swap_optimizer.py" || {
-        echo "Apply the optional AdamWSwap window patch before setting FSDP_TURBO_D2H_WINDOW" >&2
+        echo "Use a Relax NPU Turbo image with AdamWSwap D2H window support or unset FSDP_TURBO_D2H_WINDOW" >&2
         exit 1
     }
 fi

@@ -49,11 +49,11 @@ For lower device memory use, set `relax_performance.kimi_offload_expert_layers` 
 
 ### Reproduce the 100-step run
 
-The 100-step experiment also used a window of four pending optimizer writeback batches. Apply the [optional AdamWSwap patch from PR #1096](https://github.com/redai-studio/Relax/pull/1096) to the same FSDPTurbo checkout. The full-depth script forwards the window to the training actors.
+The 100-step run used a window of four batches for AdamWSwap device-to-host (D2H) state copies. The shared NPU Turbo image includes this option. The launcher passes `FSDP_TURBO_D2H_WINDOW` to the training actors.
 
 ```bash
 FSDP_TURBO_D2H_WINDOW=4 NUM_STEPS=100 DRY_RUN=1 bash "$script"
 FSDP_TURBO_D2H_WINDOW=4 NUM_STEPS=100 bash "$script"
 ```
 
-Without the optional patch, leave `FSDP_TURBO_D2H_WINDOW` unset. The unbounded copy schedule can use more reserved memory. Check allocation retries before extending the run.
+Leave the variable unset or set it to `0` for the default copy schedule. A positive limit makes each optimizer wait for its oldest pending batch when the window fills. Host-to-device prefetch and remote storage backends are unchanged.
