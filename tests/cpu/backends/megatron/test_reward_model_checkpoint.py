@@ -6,11 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-
-try:
-    from relax.backends.megatron import checkpoint as checkpoint_module
-except Exception as exc:
-    pytest.skip(f"Megatron checkpoint helpers unavailable: {exc}", allow_module_level=True)
+from relax.backends.megatron import checkpoint as checkpoint_module
 
 
 class _TensorMetadata:
