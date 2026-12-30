@@ -232,6 +232,8 @@ jobs:
             --workdir /workspace/Relax \
             --env "ASCEND_VISIBLE_DEVICES=${CI_DEVICES:?Missing device allocation}" \
             --env ASCEND_RT_VISIBLE_DEVICES=0,1 \
+            --env HCCL_HOST_SOCKET_PORT_RANGE=auto \
+            --env HCCL_NPU_SOCKET_PORT_RANGE=auto \
             --env OMP_NUM_THREADS=1 --env MKL_NUM_THREADS=1 --env OPENBLAS_NUM_THREADS=1 \
             "$CI_IMAGE" bash -eo pipefail -c '
               cp -a --no-preserve=ownership /source/. /workspace/Relax/
