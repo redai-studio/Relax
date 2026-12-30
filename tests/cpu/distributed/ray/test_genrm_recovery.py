@@ -112,16 +112,20 @@ def test_oserror_does_not_over_match():
     assert _is_engine_dead(ConnectionResetError("peer reset"))  # is a ConnectionError
 
 
-def test_genrm_worker_env_is_per_instance():
+def test_genrm_worker_env_is_per_instance(monkeypatch, tmp_path):
+    monkeypatch.delenv("RELAX_GENRM_REWARD_BACKUP_DIR", raising=False)
     manager_cls = GenRMManager.__ray_metadata__.modified_class
     manager = object.__new__(manager_cls)
     manager.args = SimpleNamespace(fp16=True, genrm_engine_config={})
     legacy_env = manager._build_engine_env_vars()
     assert legacy_env["SGLANG_MAMBA_CONV_DTYPE"] == "float16"
+    assert "SGLANG_NPU_REWARD_BACKUP_DIR" not in legacy_env
 
     explicit = {"SGLANG_EXTERNAL_MODEL_PACKAGE": "judge.package", "SGLANG_DSV4_FP4_EXPERTS": "1"}
     manager.args.genrm_engine_config = {"inherit_rollout_config": False, "env_vars": explicit}
+    monkeypatch.setenv("RELAX_GENRM_REWARD_BACKUP_DIR", str(tmp_path))
     judge_env = manager._build_engine_env_vars()
+    assert judge_env["SGLANG_NPU_REWARD_BACKUP_DIR"] == str(tmp_path)
     assert {name: judge_env[name] for name in explicit} == explicit
     assert "SGLANG_MAMBA_CONV_DTYPE" not in judge_env
     assert "SGLANG_EXTERNAL_MODEL_PACKAGE" not in legacy_env

@@ -119,6 +119,7 @@
 # lookups for FP8 Engram rows and graph-compatible RoPE and mHC kernels.
 # Apply from the repository root with git apply -p1.
 # ExpertRefresh skips routed expert backups only for full weight updates.
+# RewardSnapshot shares immutable GenRM weights between identical local shards.
 diff --git a/python/sglang/srt/distributed/parallel_state.py b/python/sglang/srt/distributed/parallel_state.py
 index a824c25..9b52fbb 100644
 --- a/python/sglang/srt/distributed/parallel_state.py
@@ -166,7 +167,7 @@ diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/en
      freeze_headers = {}
      if freeze_key:
 diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
-index 26906fe..7e20de0 100644
+index 26906fe..e743770 100644
 --- a/python/sglang/srt/environ.py
 +++ b/python/sglang/srt/environ.py
 @@ -399,6 +399,8 @@ class Envs:
@@ -178,11 +179,12 @@ index 26906fe..7e20de0 100644
      # Name prefix of the usage accounting response headers on the kimi_k3 chat
      # surface (<prefix>-Prompt-Tokens, <prefix>-Cached-Tokens). Empty: not sent.
      SGLANG_USAGE_HEADER_PREFIX = EnvStr("")
-@@ -1372,6 +1374,7 @@ class Envs:
+@@ -1372,6 +1374,8 @@ class Envs:
      # Requantization is lossy (128x128 FP32 scales -> 1x32 UE8M0): enable
      # explicitly for performance after validating workload accuracy.
      SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8 = EnvBool(False)
 +    SGLANG_NPU_RELOAD_ROUTED_EXPERTS = EnvBool(False)
++    SGLANG_NPU_REWARD_BACKUP_DIR = EnvStr(None)
      SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
      SGLANG_NPU_QWEN_MOE_STAGED = EnvBool(False)
      # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
@@ -1087,7 +1089,7 @@ index 4d019af9..cda97d6a 100644
          self,
          expert_data: torch.Tensor,
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-index 75602c0..145fa8b 100644
+index 75602c0..224be16 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
 +++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
 @@ -21,7 +21,6 @@ import msgspec
@@ -1124,7 +1126,7 @@ index 75602c0..145fa8b 100644
      offload_tags: set = field(default_factory=set)
 +    _partial_offload_tags: set = field(default_factory=set)
      stashed_model_static_state: Any = None
-+    _expert_refresh: Any = None
++    _backup_plan: Any = None
      # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
      _session: Optional[_WeightUpdateSession] = None
      _plugin_state: Dict[str, Any] = field(default_factory=dict)
@@ -1135,17 +1137,18 @@ index 75602c0..145fa8b 100644
 +    @property
 +    def weights_pending(self) -> bool:
 +        """V1 has no KVReleaseGate. Block fresh work while weights are missing."""
-+        return self._expert_refresh is not None
++        return self._backup_plan is not None
 +
      def begin_weight_update(self, recv_req: BeginWeightUpdateReqInput):
          """Open the session: restore in-place-packed weights on the selected runners."""
          if self._session is not None:
-@@ -379,6 +391,13 @@ class SchedulerWeightUpdaterManager:
+@@ -379,6 +391,14 @@ class SchedulerWeightUpdaterManager:
                  message="a weight-update session is already open; "
                  "call end_weight_update() first",
              )
-+        if self._expert_refresh is not None and (
-+            GPU_MEMORY_TYPE_WEIGHTS in self.offload_tags
++        if self._backup_plan is not None and (
++            not self._backup_plan.needs_update
++            or GPU_MEMORY_TYPE_WEIGHTS in self.offload_tags
 +            or "target" not in _parse_runner_selector(recv_req.selector)
 +        ):
 +            return BeginWeightUpdateReqOutput(
@@ -1154,16 +1157,16 @@ index 75602c0..145fa8b 100644
          from sglang.srt.model_executor.model_runner_components.weight_updater import (
              _unsupported_derived_weight_cache_error,
          )
-@@ -396,6 +415,20 @@ class SchedulerWeightUpdaterManager:
+@@ -396,6 +416,20 @@ class SchedulerWeightUpdaterManager:
          self.scheduler.wait_for_launched_forward()
          for _, runner in runners:
              runner.weight_updater.begin_weight_update()
-+        if self._expert_refresh is not None:
++        if self._backup_plan is not None:
 +            # One rank can reject a changed layout. Do not leave its peers at
 +            # the barrier or open a session on only a subset of ranks.
 +            error = None
 +            try:
-+                self._expert_refresh.begin()
++                self._backup_plan.begin()
 +            except Exception as exc:
 +                error = f"{type(exc).__name__}: {exc}"
 +            errors = [e for e in control_request_all_gather_object(error) if e]
@@ -1175,13 +1178,13 @@ index 75602c0..145fa8b 100644
          self._session = _WeightUpdateSession(selector=recv_req.selector)
          control_request_barrier()
          return BeginWeightUpdateReqOutput(success=True, message="Success")
-@@ -414,6 +447,13 @@ class SchedulerWeightUpdaterManager:
+@@ -414,6 +448,13 @@ class SchedulerWeightUpdaterManager:
              error = runner.weight_updater.end_weight_update(run_post_load=run_post_load)
              if error is not None:
                  errors.append(f"{role}: {error}")
-+        if self._expert_refresh is not None:
++        if self._backup_plan is not None:
 +            try:
-+                error = self._expert_refresh.validate()
++                error = self._backup_plan.validate()
 +                if error:
 +                    errors.append(error)
 +            except Exception as exc:
@@ -1189,16 +1192,16 @@ index 75602c0..145fa8b 100644
          self._session = None
          error = " | ".join(errors) or None
          if error is not None:
-@@ -422,6 +462,8 @@ class SchedulerWeightUpdaterManager:
+@@ -422,6 +463,8 @@ class SchedulerWeightUpdaterManager:
          group_errors = [
              e for e in control_request_all_gather_object(error) if e is not None
          ]
-+        if self._expert_refresh is not None and not group_errors:
-+            self._expert_refresh = None
++        if self._backup_plan is not None and not group_errors:
++            self._backup_plan = None
          return EndWeightUpdateReqOutput(
              success=not group_errors,
              message=" | ".join(dict.fromkeys(group_errors)) or "Success",
-@@ -508,13 +550,60 @@ class SchedulerWeightUpdaterManager:
+@@ -508,13 +551,60 @@ class SchedulerWeightUpdaterManager:
              [count for count, _ in outcomes],
          )
 
@@ -1261,17 +1264,20 @@ index 75602c0..145fa8b 100644
              return ReleaseMemoryOccupationReqOutput(
                  success=False,
                  message="Memory was not released because requests are still "
-@@ -522,13 +611,64 @@ class SchedulerWeightUpdaterManager:
+@@ -522,13 +612,71 @@ class SchedulerWeightUpdaterManager:
                  "mode, then retry.",
              )
 
 -        tags = recv_req.tags
 +        if (
-+            envs.SGLANG_NPU_RELOAD_ROUTED_EXPERTS.get()
-+            and GPU_MEMORY_TYPE_WEIGHTS in tags
++            GPU_MEMORY_TYPE_WEIGHTS in tags
++            and (
++                envs.SGLANG_NPU_RELOAD_ROUTED_EXPERTS.get()
++                or envs.SGLANG_NPU_REWARD_BACKUP_DIR.get()
++            )
 +            and GPU_MEMORY_TYPE_WEIGHTS not in self.offload_tags
 +        ):
-+            if self._expert_refresh is not None or self._session is not None:
++            if self._backup_plan is not None or self._session is not None:
 +                return ReleaseMemoryOccupationReqOutput(
 +                    success=False, message="finish the pending weight update first"
 +                )
@@ -1279,19 +1285,21 @@ index 75602c0..145fa8b 100644
 +            error = None
 +            plan = None
 +            try:
-+                from sglang.srt.hardware_backend.npu.expert_refresh import ExpertRefresh
++                from sglang.srt.hardware_backend.npu.weight_backup import prepare_backup
 +
 +                if scheduler is None or scheduler.rust_server is not None:
 +                    raise ValueError("requires the Python scheduler frontend")
-+                plan = ExpertRefresh(self.tp_worker.model_runner.model)
++                plan = prepare_backup(self.tp_worker.model_runner.model)
 +            except Exception as exc:
 +                error = f"{type(exc).__name__}: {exc}"
 +            errors = [e for e in control_request_all_gather_object(error) if e]
 +            if errors:
++                if plan is not None and not plan.needs_update:
++                    plan.close()
 +                return ReleaseMemoryOccupationReqOutput(
 +                    success=False, message=" | ".join(dict.fromkeys(errors))
 +                )
-+            self._expert_refresh = plan
++            self._backup_plan = plan
 
 -        if tags is None or len(tags) == 0:
 -            tags = GPU_MEMORY_ALL_TYPES
@@ -1316,7 +1324,9 @@ index 75602c0..145fa8b 100644
 +                and GPU_MEMORY_TYPE_WEIGHTS not in applied
 +                and GPU_MEMORY_TYPE_WEIGHTS not in self.offload_tags
 +            ):
-+                self._expert_refresh = None
++                if self._backup_plan is not None and not self._backup_plan.needs_update:
++                    self._backup_plan.close()
++                self._backup_plan = None
 +            self.offload_tags |= applied
 +
 +        if error is not None:
@@ -1331,7 +1341,7 @@ index 75602c0..145fa8b 100644
 
          if GPU_MEMORY_TYPE_KV_CACHE in tags:
              if scheduler is not None:
-@@ -542,10 +682,14 @@ class SchedulerWeightUpdaterManager:
+@@ -542,10 +690,14 @@ class SchedulerWeightUpdaterManager:
                      queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
                      if queue is not None:
                          queue.release_memory_occupation()
@@ -1348,16 +1358,16 @@ index 75602c0..145fa8b 100644
 
          if GPU_MEMORY_TYPE_WEIGHTS in tags:
              self._assert_weight_cache_inactive("release_memory_occupation")
-@@ -553,58 +697,205 @@ class SchedulerWeightUpdaterManager:
+@@ -553,58 +705,210 @@ class SchedulerWeightUpdaterManager:
                  self.tp_worker.model_runner.model
              )
              control_request_barrier()
 -            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
 -            self.offload_tags.add(GPU_MEMORY_TYPE_WEIGHTS)
-+            if self._expert_refresh is None:
++            if self._backup_plan is None:
 +                self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
 +            else:
-+                self._expert_refresh.pause()
++                self._backup_plan.pause()
 +            applied.add(GPU_MEMORY_TYPE_WEIGHTS)
 
 +        # The backend owns the graph lifecycle, so the memory saver must not
@@ -1522,6 +1532,8 @@ index 75602c0..145fa8b 100644
 +            try:
 +                self._assert_weight_cache_inactive("resume_memory_occupation")
 +                self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_WEIGHTS)
++                if self._backup_plan is not None and not self._backup_plan.needs_update:
++                    self._backup_plan.restore()
 +                _import_static_state(
 +                    self.tp_worker.model_runner.model,
 +                    self.stashed_model_static_state,
@@ -1530,9 +1542,13 @@ index 75602c0..145fa8b 100644
 +                weights_error = exc
 +            if not all(control_request_all_gather_object(weights_error is None)):
 +                return f"Weights restore failed on at least one rank: {weights_error!r}"
++            if self._backup_plan is not None and not self._backup_plan.needs_update:
++                self._backup_plan.close()
++                self._backup_plan = None
              del self.stashed_model_static_state
 -            self.offload_tags.discard(GPU_MEMORY_TYPE_WEIGHTS)
--
++            applied.add(GPU_MEMORY_TYPE_WEIGHTS)
+
 -        if GPU_MEMORY_TYPE_KV_CACHE in tags:
 -            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
 -            scheduler = self.scheduler
@@ -1546,8 +1562,7 @@ index 75602c0..145fa8b 100644
 -                    if queue is not None:
 -                        queue.resume_memory_occupation()
 -            self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
-+            applied.add(GPU_MEMORY_TYPE_WEIGHTS)
-
+-
 -        return ResumeMemoryOccupationReqOutput()
 +        local_error = None
 +        try:
@@ -2512,24 +2527,19 @@ index 65d945a..a647a29 100644
      )
 diff --git a/python/sglang/srt/hardware_backend/npu/expert_refresh.py b/python/sglang/srt/hardware_backend/npu/expert_refresh.py
 new file mode 100644
-index 0000000..8bd3f00
+index 0000000..e145b4f
 --- /dev/null
 +++ b/python/sglang/srt/hardware_backend/npu/expert_refresh.py
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,95 @@
 +"""Opt-in for an RL sender that refreshes ALL local BF16 routed experts.
 +
 +May only be used under the SGLang memory saver with full CPU backup enabled.
 +Do not infer the sender's guarantee from quantization or from the model name.
 +"""
 +
-+import logging
-+
 +import torch
 +
-+from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
-+from sglang.srt.runtime_context import get_exec, get_model, get_parallel
-+
-+logger = logging.getLogger(__name__)
++from .weight_backup import WeightBackup
 +
 +
 +def routed_parameters(model):
@@ -2573,37 +2583,17 @@ index 0000000..8bd3f00
 +    return selected
 +
 +
-+class ExpertRefresh:
++class ExpertRefresh(WeightBackup):
 +    """One release -> resume -> complete global update. Retries start empty."""
 +
++    needs_update = True
++
 +    def __init__(self, model):
-+        flags = get_exec().features
-+        if not flags.enable_memory_saver or not flags.enable_weights_cpu_backup:
-+            raise ValueError("requires --enable-memory-saver and --enable-weights-cpu-backup")
-+        if get_parallel().pp_size != 1 or get_model().weight_cache_mode != "off":
-+            raise ValueError("unsupported PP or zero-copy configuration")
 +        self.selected = routed_parameters(model)
 +        self.model = model
++        self.tensors = list(self.selected.values())
 +        self.layout = self._layout()
 +        self.started = False
-+        self._pause_excluding(validate_only=True)
-+
-+    def _pause_excluding(self, *, validate_only: bool):
-+        from torch_memory_saver import torch_memory_saver
-+
-+        torch.npu.synchronize()
-+        if not torch_memory_saver.pause_excluding(
-+            GPU_MEMORY_TYPE_WEIGHTS, self.selected.values(), validate_only=validate_only
-+        ):
-+            raise RuntimeError("untracked or overlapping spans in the weight pool")
-+
-+    def pause(self):
-+        self._pause_excluding(validate_only=False)
-+        logger.info(
-+            "NPU backup plan=ExpertRefresh tensors=%d excluded_bytes=%d",
-+            len(self.selected),
-+            sum(p.nbytes for p in self.selected.values()),
-+        )
 +
 +    def _layout(self):
 +        return [(name, p.data_ptr(), p.shape) for name, p in self.selected.items()]
@@ -2636,3 +2626,242 @@ index 0000000..8bd3f00
 +        if not torch.stack(flags).all():
 +            return "incomplete or nonfinite expert refresh, retry a full update"
 +        return None
+diff --git a/python/sglang/srt/hardware_backend/npu/weight_backup.py b/python/sglang/srt/hardware_backend/npu/weight_backup.py
+new file mode 100644
+index 0000000..a87028b
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/weight_backup.py
+@@ -0,0 +1,67 @@
++"""SGLang/NPU opt-in backup plans. The stock path does not import this module."""
++
++import logging
++
++import torch
++
++from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
++from sglang.srt.environ import envs
++from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_serving
++
++logger = logging.getLogger(__name__)
++
++
++class WeightBackup:
++    def check_or_pause(self, *, validate_only):
++        from torch_memory_saver import torch_memory_saver
++
++        torch.npu.synchronize()
++        if not torch_memory_saver.pause_excluding(
++            GPU_MEMORY_TYPE_WEIGHTS, self.tensors, validate_only=validate_only
++        ):
++            raise RuntimeError("untracked or overlapping spans in the weight pool")
++
++    def pause(self):
++        self.check_or_pause(validate_only=False)
++        logger.info(
++            "NPU backup plan=%s tensors=%d excluded_bytes=%d",
++            type(self).__name__,
++            len(self.tensors),
++            sum(p.nbytes for p in self.tensors),
++        )
++
++
++def prepare_backup(model):
++    flags = get_exec().features
++    if not flags.enable_memory_saver or not flags.enable_weights_cpu_backup:
++        raise ValueError("requires --enable-memory-saver and --enable-weights-cpu-backup")
++    group = get_parallel()
++    if group.pp_size != 1 or get_model().weight_cache_mode != "off":
++        raise ValueError("unsupported PP or zero-copy configuration")
++    policy = envs.SGLANG_NPU_RELOAD_ROUTED_EXPERTS.get()
++    reward_dir = envs.SGLANG_NPU_REWARD_BACKUP_DIR.get()
++    if policy and reward_dir:
++        raise ValueError("use different processes for the trainable and fixed models")
++    if policy:
++        from .expert_refresh import ExpertRefresh
++
++        plan = ExpertRefresh(model)
++    else:
++        from .reward_snapshot import RewardSnapshot
++
++        if group.attn_dp_enabled:
++            raise ValueError("reward sharing requires independent replicas")
++        identity = (
++            get_model().model_path,
++            type(model).__name__,
++            get_serving().weight_version,
++            group.tp_size,
++            group.tp_rank,
++            group.moe_ep_size,
++            group.moe_ep_rank,
++        )
++        plan = RewardSnapshot(model, reward_dir, identity)
++    plan.check_or_pause(validate_only=True)
++    if not plan.needs_update:
++        plan.save()
++    return plan
+diff --git a/python/sglang/srt/hardware_backend/npu/reward_snapshot.py b/python/sglang/srt/hardware_backend/npu/reward_snapshot.py
+new file mode 100644
+index 0000000..542166d
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/reward_snapshot.py
+@@ -0,0 +1,160 @@
++"""Share an immutable snapshot of identical TP shards between two local engines."""
++
++import fcntl
++import hashlib
++import json
++import logging
++import mmap
++import os
++import stat
++from pathlib import Path
++
++import torch
++
++from .weight_backup import WeightBackup
++
++logger = logging.getLogger(__name__)
++
++_SEALS = fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SEAL
++
++
++def _eligible_parameters(model):
++    """Only overwrite standalone dense parameters. Leave buffers with TMS."""
++    import torch_npu
++
++    unique = {}
++    for name, p in model.named_parameters():
++        if (
++            p.device.type == "npu"
++            and p.dtype in (torch.bfloat16, torch.float16, torch.float32)
++            and p.nbytes >= 4096
++            and p.is_contiguous()
++            and p.storage_offset() == 0
++            and p.untyped_storage().nbytes() == p.nbytes
++            and torch_npu.get_npu_format(p) in (-1, 0, 2)
++        ):
++            unique.setdefault(p.data_ptr(), (name, p))
++    return sorted(unique.values())
++
++
++class RewardSnapshot(WeightBackup):
++    """Seal a single memfd per model/version/shard. Never write into a peer's fd.
++
++    A peer must see the same private directory and PID namespace. A closed fd,
++    a stale PID, or a mismatched byte causes a private snapshot instead. Keep
++    an independent descriptor until local restore, even if the other engine exits.
++    """
++
++    needs_update = False
++
++    def __init__(self, model, directory, identity):
++        path = Path(directory)
++        if not path.is_absolute():
++            raise ValueError("use an absolute, job-private reward backup directory")
++        info = path.lstat()
++        if (
++            not stat.S_ISDIR(info.st_mode)
++            or info.st_uid != os.geteuid()
++            or stat.S_IMODE(info.st_mode) != 0o700
++        ):
++            raise ValueError("reward backup needs a private directory (0700)")
++        entries = _eligible_parameters(model)
++        if not entries:
++            raise ValueError("no dense reward-model tensors to share")
++        self.tensors = [p for _, p in entries]
++        self.size = sum(p.nbytes for p in self.tensors)
++        layout = [(n, list(p.shape), str(p.dtype)) for n, p in entries]
++        key = hashlib.sha256(json.dumps([identity, layout]).encode()).hexdigest()
++        self.link = path / (key + ".owner")
++        self.fd = None
++
++    def _peer(self, file):
++        fd = None
++        try:
++            file.seek(0)
++            pid, number, inode = map(int, file.read(160).split())
++            fd = os.open(f"/proc/{pid}/fd/{number}", os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
++            info = os.fstat(fd)
++            if (
++                info.st_ino == inode
++                and info.st_size == self.size
++                and fcntl.fcntl(fd, fcntl.F_GET_SEALS) == _SEALS
++                and self._transfer(fd, "compare")
++            ):
++                peer, fd = fd, None
++                return peer
++        except (OSError, ValueError):
++            pass
++        finally:
++            if fd is not None:
++                os.close(fd)
++        return None
++
++    def _transfer(self, fd, mode):
++        access = mmap.ACCESS_WRITE if mode == "save" else mmap.ACCESS_COPY
++        with mmap.mmap(fd, self.size, access=access) as memory:
++            # Keep the exported tensor's lifetime inside the mmap context.
++            return self._copy(memory, mode)
++
++    @torch.no_grad()
++    def _copy(self, memory, mode):
++        offset = 0
++        for p in self.tensors:
++            host = torch.frombuffer(
++                memory, dtype=p.dtype, count=p.numel(), offset=offset
++            ).view_as(p)
++            if mode == "save":
++                host.copy_(p)
++            elif mode == "restore":
++                p.copy_(host)
++            else:
++                # Compare every byte, including signs of zeros. Keep staging
++                # bounded. Identical names and sizes alone aren't sufficient.
++                src = p.detach().view(torch.uint8).view(-1)
++                dst = host.view(torch.uint8).view(-1)
++                step = 16 * 1024 * 1024
++                for pos in range(0, p.nbytes, step):
++                    if not torch.equal(src[pos : pos + step].cpu(), dst[pos : pos + step]):
++                        return False
++            offset += p.nbytes
++        return True
++
++    def save(self):
++        # Never follow stale coordination links or truncate an unrelated file.
++        owner = os.open(
++            self.link, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600
++        )
++        with os.fdopen(owner, "r+b") as file:
++            info = os.fstat(owner)
++            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
++                raise ValueError("invalid reward snapshot owner file")
++            fcntl.flock(file, fcntl.LOCK_EX)
++            self.fd = self._peer(file)
++            joined = self.fd is not None
++            if not joined:
++                fd = os.memfd_create("reward-backup", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
++                try:
++                    os.ftruncate(fd, self.size)
++                    self._transfer(fd, "save")
++                    fcntl.fcntl(fd, fcntl.F_ADD_SEALS, _SEALS)
++                    file.seek(0)
++                    file.truncate()
++                    file.write(f"{os.getpid()} {fd} {os.fstat(fd).st_ino}".encode())
++                    file.flush()
++                except BaseException:
++                    os.close(fd)
++                    raise
++                self.fd = fd
++            logger.info(
++                "Reward snapshot bytes=%d shared=%s inode=%d",
++                self.size, joined, os.fstat(self.fd).st_ino,
++            )
++
++    def restore(self):
++        # Keep the descriptor alive until all ranks confirm the restore.
++        self._transfer(self.fd, "restore")
++
++    def close(self):
++        if self.fd is not None:
++            os.close(self.fd)
++            self.fd = None

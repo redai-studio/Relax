@@ -12,6 +12,7 @@ import json
 import multiprocessing
 import os
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -2519,6 +2520,14 @@ class GenRMEngine(SGLangEngine):
     def init(self, dist_init_addr, port, nccl_port, host=None, disaggregation_bootstrap_port=None):
         """Initialize the genRM engine with genrm-specific arguments."""
         self._isolate_policy_config()
+        if directory := os.environ.get("SGLANG_NPU_REWARD_BACKUP_DIR"):
+            # Only owner records live here. The weights stay in sealed memfds.
+            if not os.path.isabs(directory):
+                raise ValueError("SGLANG_NPU_REWARD_BACKUP_DIR must be an absolute, node-local path")
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            info = os.lstat(directory)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise ValueError("SGLANG_NPU_REWARD_BACKUP_DIR must be a private directory owned by the job (0700)")
         self.router_ip = ""
         self.router_port = 0
         self._skip_router_registration = True

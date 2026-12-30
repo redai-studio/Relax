@@ -194,6 +194,9 @@ class _GenRMEnginePool(MultiEngineManager):
             if name:
                 env_vars[name] = value
         env_vars.update(genrm_engine_env_vars(engine_config))
+        if directory := Envs.RELAX_GENRM_REWARD_BACKUP_DIR:
+            # Only frozen reward engines can restore the same snapshot across replicas.
+            env_vars["SGLANG_NPU_REWARD_BACKUP_DIR"] = directory
         return finalize_engine_env(env_vars)
 
     def _allocate_engine_addr_and_ports(self, *, new_engines, deadline: float | None = None):
