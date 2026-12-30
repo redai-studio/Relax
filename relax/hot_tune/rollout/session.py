@@ -11,7 +11,7 @@ from relax.hot_tune import operators
 from relax.hot_tune.rollout.sync import SyncAction
 from relax.hot_tune.state import JobUpdateState, publish_json, read_json, request_file
 
-from . import requires_weight_publication, requires_weight_reload, shares_rollout_gpus, uses_weight_sync
+from . import replay_chain, requires_weight_publication, requires_weight_reload, shares_rollout_gpus, uses_weight_sync
 from .colocate import POOL_TARGET, ColocatePool, UnconfirmedShutdown
 from .parallelism import CanaryBatch, RolloutParallelism
 from .targets import (
@@ -224,6 +224,10 @@ class RolloutUpdateSession:
                 else:
                     if not candidate.keys() <= set(targets[target]):
                         raise ValueError("This placement cannot rebuild the requested engines")
+                    if candidate.get("schedule_policy") == "lpm" and getattr(
+                        self.args, "sglang_enable_priority_scheduling", False
+                    ):
+                        raise ValueError("LPM does not support priority scheduling")
                     if _limit_only(self.args) and not self.parallelism.can_update_scheduler(candidate):
                         raise ValueError(f"Not available in the reserved scheduler pool: {candidate}")
                     previous = self.parallelism.engine_settings(candidate)
@@ -299,16 +303,22 @@ class RolloutUpdateSession:
             next_revision = state["active_revision"] + 1
             self.decision = {"target": target, "candidate": candidate, "previous": previous}
             if target == ENGINE_TARGET:
+                # A restart can shrink a previously enlarged request pool.
                 self.decision["scheduler_update"] = receipt.get(
-                    "scheduler_update", self.parallelism.can_update_scheduler(candidate)
-                )
+                    "scheduler_update", True
+                ) and self.parallelism.can_update_scheduler(candidate)
             if target == TP_TARGET:
                 self.parallelism.schedule(candidate["tp"], revision=next_revision)
             elif target == ENGINE_TARGET and not self.decision["scheduler_update"]:
                 if _limit_only(self.args):
                     self._write(dict(id=request["id"], phase="refused", error="This pool cannot rebuild engines"))
                     return
-                self.parallelism.schedule(self.parallelism.source, revision=next_revision, engine_settings=candidate)
+                restore = None
+                if request["action"] == "rollback" and self.parallelism.running_capacity:
+                    restore = replay_chain(self.directory, receipt["previous_update"])
+                self.parallelism.schedule(
+                    self.parallelism.source, revision=next_revision, engine_settings=candidate, restore=restore
+                )
             if request["action"] == "promote":
                 self.decision.update(promoted_from=receipt["id"], canary_ranks=receipt["dp_ranks"])
             elif "dp_ranks" in receipt:

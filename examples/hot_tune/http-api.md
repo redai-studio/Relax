@@ -81,8 +81,8 @@ curl -fsS -H "$AUTH" "$U/$plan"
 
 预留池可按副本更新 `sglang.engine`。以快照的 `scheduler.fields` 为准，`runtime` 只开放请求上限。`benchmark` 还支持以下原地调度变更，以及已开放的 `sglang.gdn_decode`、`method.*` 和 `kernel.*`。
 
-- `schedule_policy` 可选 `fcfs` 或 `lpm`，后者需要可用的前缀缓存。`prefill_max_requests` 限制每个预填充批次的请求数。
-- `chunked_prefill_size` 不能超过启动时的固定分块大小 `scheduler.chunk_capacity`，须对齐 KV 页大小。可与 `max_running_requests` 一起提交，例如 `{"chunked_prefill_size":512,"max_running_requests":4}`。
+- `schedule_policy` 可选 `fcfs` 或 `lpm`，后者需要可用的前缀缓存且不支持优先级调度。`prefill_max_requests` 限制每个预填充批次的请求数。
+- `chunked_prefill_size` 不能超过当前引擎启动时的分块大小 `scheduler.chunk_capacity`，须对齐 KV 页大小，且不能小于调度器的截断对齐长度（如有）。可与 `max_running_requests` 一起提交，例如 `{"chunked_prefill_size":512,"max_running_requests":4}`。
 - `cuda_graph_max_bs_decode` 只限制目标模型的解码图回放。上限须为已捕获的批大小，超限批次走 eager。回退后恢复原回放策略，捕获列表和 EAGLE 步数保持不变。
 
 核对每个副本的 `receipts[].settings`、`capacity` 和 `capture_batches`。引擎重建、TP 切换、引擎内部 DP Attention 和全池并发设置不支持按副本更新。

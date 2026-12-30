@@ -229,6 +229,7 @@ class RolloutParallelism:
         if server is None or not server.engines:
             raise RuntimeError("Rollout dispatch requires at least one active replica")
         self.server = server
+        self.overrides = {}
         if not getattr(manager.args, "_rollout_engine_blocker", None):
             if not server.router_ip or not server.router_port:
                 raise RuntimeError("TP switching requires a managed SGLang router")
@@ -254,7 +255,6 @@ class RolloutParallelism:
         self.drain_timeout = 300.0
         settings = manager.args._hot_tune
         self.running_capacity = settings.running_capacity
-        self.chunk_capacity = getattr(manager.args, "sglang_chunked_prefill_size", None)
         self.scheduler_overrides = dict(getattr(manager.args, "_rollout_scheduler_overrides", {}))
         self.directory = settings.rollout
         self.operator_digest: str | None = "native" if operators.enabled(manager.args, "rollout") else None
@@ -270,15 +270,20 @@ class RolloutParallelism:
             if group not in self.staged
         ]
 
+    @property
+    def chunk_capacity(self) -> int | None:
+        return self.overrides.get(
+            "chunked_prefill_size", getattr(self.manager.args, "sglang_chunked_prefill_size", None)
+        )
+
     def engine_settings(self, fields: dict) -> dict:
         values = {
             field: self.overrides.get(field, getattr(self.manager.args, f"sglang_{field}", None)) for field in fields
         }
-        if self.can_update_scheduler(fields):
-            # A replay ceiling is independent of the launch-time capture configuration.
-            if "cuda_graph_max_bs_decode" in fields:
-                values["cuda_graph_max_bs_decode"] = None
-            values.update({k: v for k, v in self.scheduler_overrides.items() if k in fields})
+        # A replay ceiling is independent of the launch-time capture configuration.
+        if "cuda_graph_max_bs_decode" in fields and self.can_update_scheduler(fields):
+            values["cuda_graph_max_bs_decode"] = None
+        values.update({k: v for k, v in self.scheduler_overrides.items() if k in fields})
         return values
 
     async def resize_dispatch(self, concurrency: int) -> None:
@@ -289,7 +294,9 @@ class RolloutParallelism:
         )
         self.concurrency = concurrency
 
-    def schedule(self, target: int, *, revision: int, engine_settings: dict | None = None) -> None:
+    def schedule(
+        self, target: int, *, revision: int, engine_settings: dict | None = None, restore: dict | None = None
+    ) -> None:
         if self.status in ("pending", "switching", "restoring", "unsafe"):
             raise ValueError("TP layout change is already in progress or unsafe")
         if target != self.source or engine_settings is not None:
@@ -298,7 +305,17 @@ class RolloutParallelism:
                 for group in self.server.engine_groups
             ]
             self.target = target
-            self.next_overrides = self.overrides | (engine_settings or {})
+            changes = engine_settings or {}
+            self.next_scheduler_overrides = {k: v for k, v in self.scheduler_overrides.items() if k not in changes}
+            if restore is not None:
+                # Undo both the launch allocation and any in-place changes over it.
+                self.next_scheduler_overrides = restore.get("_rollout_scheduler_overrides", {})
+                launch = restore.get("_rollout_engine_overrides", {})
+                changes = {
+                    key: launch.get(key) if key in self.next_scheduler_overrides else value
+                    for key, value in changes.items()
+                }
+            self.next_overrides = self.overrides | changes
             self.next_overrides = {name: value for name, value in self.next_overrides.items() if value is not None}
             self.revision = revision
             self.status = "pending"
@@ -354,7 +371,9 @@ class RolloutParallelism:
         fields = list(SCHEDULER_FIELDS)
         if not self.chunk_capacity or self.chunk_capacity < 0:
             fields.remove("chunked_prefill_size")
-        if getattr(self.manager.args, "sglang_schedule_policy", None) not in (None, "fcfs", "lpm"):
+        if getattr(self.manager.args, "sglang_enable_priority_scheduling", False) or getattr(
+            self.manager.args, "sglang_schedule_policy", None
+        ) not in (None, "fcfs", "lpm"):
             fields.remove("schedule_policy")
         if getattr(self.manager.args, "sglang_disable_decode_cuda_graph", False):
             fields.remove("cuda_graph_max_bs_decode")
@@ -681,6 +700,7 @@ class RolloutParallelism:
         with self._timed("retire"):
             await self._retire(list(self.server.engine_groups))
         with self._timed("engine_start"):
+            self.manager.args._rollout_scheduler_overrides = self.scheduler_overrides
             await self._start(self.original)
         self.sync_started_at = time.monotonic()
 
@@ -714,6 +734,7 @@ class RolloutParallelism:
             if self.server.engine_groups:
                 await self._resume()
             with self._timed("engine_start"):
+                self.manager.args._rollout_scheduler_overrides = self.next_scheduler_overrides
                 await self._start(replacement)
             await self._pause()
         except UnsafeInferenceError:
@@ -739,6 +760,17 @@ class RolloutParallelism:
         effective = {field: effective_engine_value(server_info, field) for field in requested}
         if effective != requested:
             raise ValueError(f"Engine settings {effective} differ from requested {requested}")
+        if self.running_capacity:
+            (state,) = server_info["internal_states"]
+            live = state["relax_autotune_settings"]
+            expected = {
+                k: v for k, v in requested.items() if k in SCHEDULER_FIELDS and k != "cuda_graph_max_bs_decode"
+            }
+            expected.update(self.manager.args._rollout_scheduler_overrides)
+            actual = {k: live[k] for k in expected}
+            if actual != expected:
+                raise ValueError(f"Scheduler settings {actual} differ from requested {expected}")
+            effective.update(actual)
         (probe,) = await self._generate_probe(client, endpoint, weight, 1)
         return endpoint, {**probe, "engine_settings": effective}
 
@@ -855,6 +887,7 @@ class RolloutParallelism:
         elif all(group.num_gpus_per_engine == self.target for group, _ in groups):
             self.source = self.target
             self.overrides = self.next_overrides
+            self.scheduler_overrides = self.next_scheduler_overrides
             self.status = "succeeded"
         return SyncAction.COMPLETE
 

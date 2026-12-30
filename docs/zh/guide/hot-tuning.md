@@ -23,7 +23,7 @@ EAGLE 的固定引擎池可用 `hot_tune.rollout.running_capacity` 预留请求�
 | **Tier 2 · 固定拓扑算子热替换** | 在作业开放的调用点替换交叉熵或 Gated DeltaNet（GDN）实现，或试用 SwiGLU 融合。 | 训练进程、模型权重和优化器保持驻留。只替换局部计算，候选需要时才编译、预热或捕获局部 CUDA Graph。回退算子不会撤销已完成的优化器更新。 |
 | **Tier 3 · 并行布局与副本重配置** | 训练侧调整张量并行（TP）、流水线并行（PP）、上下文并行（CP）或专家并行（EP）。推理侧可调整 SGLang 副本的 TP，也可改变需要重建副本的引擎参数。 | 保留作业和 GPU。训练侧只重建训练组。Rollout 按需排空并替换副本，同步权重后恢复服务。 |
 
-同样是改一个数，代价可以很不同。调整 `rollout.request_concurrency` 只改变客户端的请求分发预算，属于 Tier 1。调整 `chunked_prefill_size`（分块预填充大小）则要重建推理副本，即使 TP 不变也属于 Tier 3。
+调整 `rollout.request_concurrency` 只改变客户端的请求分发预算，属于 Tier 1。`benchmark` 预留池在调度器允许的范围内原地调整 `chunked_prefill_size` 也属于 Tier 1。在支持重建的作业中，修改 `mem_fraction_static` 需要重建推理副本，即使 TP 不变也属于 Tier 3。
 
 作业启动时决定开放哪些能力。SFT 通过训练配置中的 `sft_updates` 启用，Rollout 在同一份 YAML 中配置 `hot_tune: {mode: runtime, directory: ./updates, rollout: {}}`，控制目录为相对 YAML 的 `./updates/rollout`。SFT 客户端可以查询 `GET /actor/sft/call-sites`，确认当前作业注册了哪些算子及其调用约定（ABI）。Rollout 客户端可以从 `GET /rollout/updates` 的 `targets` 查看哪些配置可改。四卡 TP 布局切换要求 Megatron 使用[全异步](./fully-async-training.md)或[混合](./hybrid-training.md)模式，且 SGLang 在同一节点使用四张编号连续的固定 GPU。
 

@@ -61,7 +61,16 @@ def replay_settings(directory: Path) -> dict:
 
     Rolled-back and failed candidates are not on it.
     """
-    from relax.hot_tune.state import JobUpdateState, read_json, request_file
+    from relax.hot_tune.state import JobUpdateState
+
+    state = JobUpdateState(directory).read()
+    if not state or state.get("closed") or state.get("switching"):
+        raise RuntimeError("Cannot restore a closed or switching Rollout session")
+    return replay_chain(directory, state["active_update"])
+
+
+def replay_chain(directory: Path, identifier: str | None) -> dict:
+    from relax.hot_tune.state import read_json, request_file
 
     from .targets import (
         CONCURRENCY_TARGET,
@@ -72,10 +81,6 @@ def replay_settings(directory: Path) -> dict:
         TP_TARGET,
     )
 
-    state = JobUpdateState(directory).read()
-    if not state or state.get("closed") or state.get("switching"):
-        raise RuntimeError("Cannot restore a closed or switching Rollout session")
-    identifier = state["active_update"]
     settings = {}
     while identifier:
         receipt = read_json(request_file(directory, identifier, "receipt"))
@@ -86,6 +91,10 @@ def replay_settings(directory: Path) -> dict:
             settings.setdefault("rollout_num_gpus_per_engine", candidate["tp"])
         elif target == ENGINE_TARGET:
             for key, value in candidate.items():
+                # Walk newest first. A rebuild supersedes older scheduler values, but a
+                # newer scheduler value still needs the underlying launch capacity.
+                if key in settings.get("_rollout_engine_overrides", {}):
+                    continue
                 scheduler = receipt.get("scheduler_update") and key != "max_running_requests"
                 name = "_rollout_scheduler_overrides" if scheduler else "_rollout_engine_overrides"
                 settings.setdefault(name, {}).setdefault(key, value)

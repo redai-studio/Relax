@@ -127,21 +127,26 @@ class SchedulerSettings:
             raise ValueError(f"Cannot exceed request capacity {self.capacity}")
         if "chunked_prefill_size" in values:
             size = values["chunked_prefill_size"]
+            align = s.truncation_align_size
             if (
                 not self.chunk_capacity
                 or not size
                 or not 0 < size <= self.chunk_capacity
                 or size % s.page_size
+                or (align is not None and size < align)
                 or s.dynamic_chunk_sizer is not None
             ):
                 raise ValueError(
-                    f"Invalid chunk size {size} for fixed capacity {self.chunk_capacity}, page size {s.page_size}"
+                    f"Invalid chunk size {size} for fixed capacity {self.chunk_capacity}, "
+                    f"page size {s.page_size}, truncation alignment {align}"
                 )
         limit = values.get("cuda_graph_max_bs_decode")
         if limit is not None and limit not in self.capture_batches():
             raise ValueError(f"Decode replay limit {limit} must be a captured batch size")
         policy = None
         if "schedule_policy" in values:
+            if s.enable_priority_scheduling and values["schedule_policy"] == "lpm":
+                raise ValueError("LPM does not support priority scheduling")
             policy = SchedulePolicy(
                 values["schedule_policy"],
                 s.tree_cache,
