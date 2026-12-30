@@ -606,7 +606,7 @@ def _init_prefetch_worker(snapshot: Any) -> None:
         _worker_dataset = None
 
 
-def _prefetch_row(idx: int, path: str, offset: int) -> ProcessedSample | None | NotImplementedType:
+def _prefetch_row(idx: int, path: str, offset: int) -> ProcessedSample | NotImplementedType | None:
     if _worker_dataset is None:
         return NotImplemented  # Retry in the producer. None is reserved for skipped rows.
     row = read_jsonl_at(_worker_dataset, path, offset)
