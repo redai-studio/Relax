@@ -1242,12 +1242,7 @@ def _compact_kimi_image_tokens(
 
 
 def _kimi_text_vision_dependency(model: torch.nn.Module, hidden: torch.Tensor) -> torch.Tensor:
-    """Match image ranks' FSDP calls without inserting any decoder tokens.
-
-    Turbo handles this internally only for packed inputs. Run one spatial
-    merge cell after token embedding and before CP slicing. The zero-valued
-    dependency keeps the trainable projector in backward on every rank.
-    """
+    """Run one merge cell before CP slicing so text ranks join vision FSDP with zero gradient."""
     tower = model.vision_tower
     kh, kw = tower.merge_kernel_size
     patch = tower.patch_size
@@ -1288,15 +1283,14 @@ def _kimi_token_nll(
         raise ValueError("Kimi image tokens without pixels")
 
     def prepare_fused_inputs(_module: torch.nn.Module, args: tuple, kwargs: dict[str, Any]) -> tuple:
-        hidden = kwargs["inputs_embeds"]
         if pixels is None:
-            hidden = _kimi_text_vision_dependency(inner, hidden)
+            kwargs["inputs_embeds"] = _kimi_text_vision_dependency(inner, kwargs["inputs_embeds"])
         if cp_group is None:
-            kwargs["inputs_embeds"] = hidden
             return args, kwargs
 
         from fsdp_turbo.distributed.context_parallel.batch import pad_tensor_to_group, split_tensor_to_group
 
+        hidden = kwargs["inputs_embeds"]
         if hidden.shape[:2] != input_ids.shape or kwargs.get("cu_seqlens") is not None:
             raise ValueError("Kimi CP requires a single expanded image/text sequence")
         # Shard after image expansion. Local slicing leaves only local gradients
@@ -1325,11 +1319,11 @@ def _kimi_token_nll(
         return (hidden.index_select(1, positions),)
 
     # Upstream projects every position to FP32 logits. Limit the projection itself, not just CE.
-    handle = inner.language_model.lm_head.register_forward_pre_hook(select_hidden)
-    input_handle = None
-    try:
+    with ExitStack() as hooks:
+        lm = inner.language_model
+        hooks.enter_context(lm.lm_head.register_forward_pre_hook(select_hidden))
         if cp_group is not None or pixels is None:
-            input_handle = inner.language_model.register_forward_pre_hook(prepare_fused_inputs, with_kwargs=True)
+            hooks.enter_context(lm.register_forward_pre_hook(prepare_fused_inputs, with_kwargs=True))
         compact = ids.unsqueeze(0).to(device=device)
         logits = model(
             input_ids=compact,
@@ -1339,10 +1333,6 @@ def _kimi_token_nll(
             use_cache=False,
             return_dict=True,
         ).logits
-    finally:
-        handle.remove()
-        if input_handle is not None:
-            input_handle.remove()
     losses = torch.cat(
         [
             _fp32_token_cross_entropy(chunk, target)
@@ -2479,7 +2469,7 @@ def _kimi_sft_options(optimizer_type: str) -> SFTModelOptions:
     # Frozen vision modules are sharded too. Keep expanded inputs on CPU and
     # let FSDPTurbo manage activation recomputation and DSA replay.
     return SFTModelOptions(
-        always_runs_image_encoder=True,
+        requires_visual_alignment=True,
         post_process=False,
         enable_hf_checkpointing=False,
         configured_swap=optimizer_type == "AdamWSwap",

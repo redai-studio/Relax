@@ -763,12 +763,11 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         return float(count.item()) / self._dp_size
 
     def _validate_visual_microbatches(self, rollout_data: dict, microbatches: list[list[int]]) -> None:
-        always_image = self._sft_options.always_runs_image_encoder
+        # Kimi aligns image calls even on text-only ranks. Video and microbatch counts must still match.
+        always_image = self._sft_options.requires_visual_alignment
         if not (self._has_trainable_visual or always_image):
             return
         inputs = rollout_data.get("multimodal_train_inputs") or []
-        # Compare actual FSDP participation, including text ranks that run a
-        # minimal image. Still reject unequal microbatch counts or video schedules.
         schedule = [
             tuple(
                 (always_image and key == "pixel_values")
