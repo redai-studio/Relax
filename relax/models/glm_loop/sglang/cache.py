@@ -3,6 +3,7 @@
 """Store one unsharded MLA row per pass within SGLang's KV allocation lifecycle."""
 
 from collections.abc import Callable
+from copy import copy
 from functools import cache, partial
 from typing import Any
 
@@ -66,6 +67,15 @@ def _build_pool(original: Callable, kvc: Any, **kwargs: Any) -> MHATokenToKVPool
     return original(kvc, **kwargs)
 
 
+def _init_capture(original: Callable, capturer: Any, model_config: Any, *args: Any, **kwargs: Any) -> None:
+    if model_config.hf_config.model_type == "glm_loop":
+        # Widen just the expert trace, leaving SGLang's model and KV layer counts intact.
+        model_config = copy(model_config)
+        text = model_config.hf_text_config = copy(model_config.hf_text_config)
+        text.num_hidden_layers += text.loop_layers
+    original(capturer, model_config, *args, **kwargs)
+
+
 @cache
 def register_loop_pool() -> None:
     # SGLang 0.5.21 sizes and constructs the MHA pool separately, both based on sharded heads.
@@ -77,6 +87,11 @@ def register_loop_pool() -> None:
     HookRegistry.register(
         "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator._build_mha_kv_pool",
         _build_pool,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.srt.state_capturer.routed_experts.RoutedExpertsCapturer.__init__",
+        _init_capture,
         HookType.AROUND,
     )
     HookRegistry.apply_hooks()

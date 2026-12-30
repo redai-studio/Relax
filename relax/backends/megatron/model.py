@@ -764,7 +764,8 @@ def setup_model_and_optimizer(
         for model_chunk in model:
             for module in model_chunk.modules():
                 if hasattr(module, "routing_replay") and module.routing_replay is not None:
-                    active_replays.append(module.routing_replay)
+                    bindings = getattr(module, "routing_replay_bindings", ((None, module.routing_replay),))
+                    active_replays.extend(replay for _, replay in bindings)
         RoutingReplay.all_routing_replays = active_replays
 
     _patch_gdn_cu_seqlens_validation()

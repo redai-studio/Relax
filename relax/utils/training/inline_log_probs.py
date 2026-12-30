@@ -41,7 +41,6 @@ def can_reuse_colocate_log_probs(
         "fp4": None,
         "fp8_param_gather": False,
         "moe_input_jitter_eps": None,
-        "moe_router_enable_expert_bias": False,
         "moe_router_force_load_balancing": False,
         "moe_router_force_biased": None,
         "moe_expert_capacity_factor": None,
@@ -57,7 +56,6 @@ def can_reuse_colocate_log_probs(
         "use_rollout_indexer_replay": False,
         "enable_mtp_training": False,
         "use_opsm": False,
-        "use_tis": True,
         "calculate_per_token_loss": True,
         "entropy_coef": 0.0,
         "recompute_loss_function": False,
@@ -70,6 +68,9 @@ def can_reuse_colocate_log_probs(
     }
     invalid = [name for name, expected in required.items() if getattr(args, name, None) != expected]
     if invalid:
+        return False
+    # A fixed expert bias cannot change the policy between the two forwards.
+    if args.moe_router_enable_expert_bias and getattr(args, "moe_router_bias_update_rate", None) != 0:
         return False
     if args.rollout_batch_size * args.n_samples_per_prompt != args.global_batch_size:
         invalid.append("rollout size must equal global_batch_size")

@@ -36,7 +36,7 @@ from torch import Tensor, nn
 
 from relax.models.deepseekv41.ops.sparse_attention import sparse_attention
 
-from .loop import mrope_axes, packed_positions, run_loop, two_bank_indices
+from .loop import mrope_axes, packed_positions, routing_columns, run_loop, two_bank_indices
 
 
 class _LocalIndexerScores(torch.autograd.Function):
@@ -351,6 +351,21 @@ class LoopStack(GLMHybridStack):
         )
         for parameter in self.loop_gates.parameters():
             parameter.sequence_parallel = config.sequence_parallel
+        # A checkpoint replays pass two before pass one. Each execution needs its own
+        # microbatch cursor even though both calls use the same expert weights.
+        for layer in self.layers[1::2]:
+            router = getattr(layer.mlp, "router", None)
+            replay = getattr(router, "routing_replay", None)
+            if replay is not None:
+                columns = routing_columns(
+                    router.layer_number // 2 - 1,
+                    config.loop_prelude_layers,
+                    config.loop_layers,
+                    config.num_layers // 2,
+                )
+                router.routing_replay_bindings = tuple(
+                    (col, replay if i == 0 else type(replay)()) for i, col in enumerate(columns)
+                )
         for layer in self.layers[::2]:
             attention = layer.self_attention
             attention.rotary_pos_emb = PackedRotaryEmbedding()
@@ -382,6 +397,11 @@ class LoopStack(GLMHybridStack):
                 state.prefix_kv = kv
                 for offset in (0, 1):
                     layer = self.layers[2 * index + offset]
+                    if offset == 1:
+                        router = getattr(layer.mlp, "router", None)
+                        bindings = getattr(router, "routing_replay_bindings", None)
+                        if bindings:
+                            router.routing_replay = bindings[int(kv is not None)][1]
                     replay = self.replay_experts and offset == 1 and is_checkpointing() and torch.is_grad_enabled()
                     with replay_moe_tail(x) if replay else nullcontext():
                         x, _ = layer(

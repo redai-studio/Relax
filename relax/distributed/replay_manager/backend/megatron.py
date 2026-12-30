@@ -394,10 +394,11 @@ def local_moe_routers(models: Any, num_layers: int) -> Iterator[tuple[int, int, 
                 layer, sublayer = divmod(layer, 2)
                 if sublayer != 1:
                     raise ValueError(f"Unexpected split Hybrid MoE replay layer number: {module.layer_number}")
-            if not 0 <= layer < num_layers or layer in seen:
-                raise ValueError(f"Invalid or duplicate MoE replay layer number: {module.layer_number}")
-            seen.add(layer)
-            yield chunk, layer, replay
+            for column, channel in getattr(module, "routing_replay_bindings", ((layer, replay),)):
+                if not 0 <= column < num_layers or column in seen:
+                    raise ValueError(f"Invalid or duplicate MoE replay layer number: {module.layer_number}")
+                seen.add(column)
+                yield chunk, column, channel
 
 
 def bind_full_moe_batch(args: Any, batch: dict, routers: list, tokens: list[torch.Tensor]) -> None:

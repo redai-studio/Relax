@@ -24,7 +24,7 @@ from sglang.srt.utils.common import LazyValue
 from torch import Tensor, nn
 
 from relax.models.glm_loop.config import GlmLoopConfig, GlmLoopTextConfig
-from relax.models.glm_loop.loop import mrope_axes, run_loop
+from relax.models.glm_loop.loop import mrope_axes, routing_columns, run_loop
 from relax.models.glm_loop.sglang.attention import attend, decode_slots, rotate, select_prefix, select_slots
 from relax.models.glm_loop.sglang.cache import register_loop_pool
 from relax.models.glm_loop.sglang.decode import sparse_decode
@@ -150,6 +150,9 @@ class LoopModel(nn.Module):
         self.end = self.start + c.loop_layers
         self.embed_tokens = VocabParallelEmbedding(c.vocab_size, c.hidden_size)
         self.layers = nn.ModuleList(LoopLayer(c, i, f"{prefix}.layers.{i}.mlp") for i in range(self.end_layer))
+        self.route_columns = [
+            routing_columns(i, self.start, c.loop_layers, self.end_layer) for i in range(self.end_layer)
+        ]
         self.norm = RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
         axes = mrope_axes(c.rope_parameters["mrope_section"])
         self.register_buffer("axes", torch.tensor(axes), persistent=False)
@@ -207,6 +210,9 @@ class LoopModel(nn.Module):
                 prefix is not None,
             )
             x = x + attn
+            if self.start <= i < self.end and isinstance(layer.mlp, DeepseekV2MoE):
+                # Only the capture column changes. Expert placement and KV use the physical layer.
+                layer.mlp.topk.layer_id = self.route_columns[i][int(prefix is not None)]
             x = x + layer.mlp(layer.post_attention_layernorm(x))
             if self.start <= i < self.end and prefix is None:
                 return x, selected

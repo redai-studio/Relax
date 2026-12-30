@@ -1,12 +1,11 @@
 #!/bin/bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 #
-# GLM-5.4 BF16 multimodal GRPO with a frozen vision tower and projection.
-# The 128-GPU layout trains all 78 layers. Run on an existing
-# Ray cluster with the GLM-5 Hybrid Megatron Bridge, TileLang, DeepEP and SGLang.
+# GLM-5.4 BF16 OpenR1MM GRPO on 16 eight-GPU nodes. Keep the vision tower and
+# projection frozen. Point DATA_DIR at the stratified-eval128-v1 split.
+# Requires the GLM-5 Hybrid Megatron Bridge, TileLang, DeepEP and SGLang.
 # MODEL_DIR=... DATA_DIR=... SAVE_DIR=... RAY_JOBS_ADDRESS=... NUM_ROLLOUT=20 SAVE_INTERVAL=20 \
 #   bash scripts/training/multimodal/run-glm5.4-bf16-128xgpu.sh
-# On TCP-only clusters set NCCL_IB_DISABLE=1, GLOO_SOCKET_IFNAME and NCCL_SOCKET_IFNAME.
 # Set SAVE_INTERVAL=0 to benchmark without checkpoint I/O. Otherwise keep
 # EXP_NAME and SAVE_DIR to resume a native checkpoint.
 
@@ -15,26 +14,13 @@ export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${MODEL_DIR:?Set MODEL_DIR to the HF checkpoint directory or its parent when using MODEL_NAME}"
-: "${DATA_DIR:?Set DATA_DIR to the dataset root containing prompt, images and reference label}"
+: "${DATA_DIR:?Set DATA_DIR to the OpenR1MM split directory}"
 : "${SAVE_DIR:?Set SAVE_DIR to a persistent checkpoint root}"
 : "${RAY_JOBS_ADDRESS:?Set RAY_JOBS_ADDRESS to the Ray Jobs HTTP URL}"
 HF_CHECKPOINT="${MODEL_DIR}${MODEL_NAME:+/${MODEL_NAME}}"
-TRAIN_FILE="${TRAIN_FILE:-train.jsonl}"
-ACTOR_GPUS="${ACTOR_GPUS:-128}"
-case "$ACTOR_GPUS" in
-    128)
-        EXP_NAME="${EXP_NAME:-glm5.4-bf16-full-grpo}"
-        export TP_SIZE=16 PP_SIZE=1 EP_SIZE=128
-        ;;
-    96)
-        EXP_NAME="${EXP_NAME:-glm5.4-bf16-full-grpo-pp3}"
-        export TP_SIZE=8 PP_SIZE=3 EP_SIZE=32
-        ;;
-    *)
-        echo "GLM-5.4 GRPO supports 96 or 128 GPUs" >&2
-        exit 1
-        ;;
-esac
+TRAIN_FILE="${TRAIN_FILE:-train.parquet}"
+EXP_NAME="${EXP_NAME:-glm5.4-bf16-openr1mm-grpo}"
+export TP_SIZE=16 PP_SIZE=1 EP_SIZE=128
 
 if [[ ! -f "${DATA_DIR}/${TRAIN_FILE}" ]]; then
     echo "Missing training data: ${DATA_DIR}/${TRAIN_FILE}" >&2
@@ -111,11 +97,11 @@ if [[ "${SAVE_INTERVAL:-20}" != 0 ]]; then
 fi
 
 RESOURCE_ARGS=(
-    --resource "{\"actor\":[1,${ACTOR_GPUS}],\"rollout\":[1,${ACTOR_GPUS}]}"
+    --resource '{"actor":[1,128],"rollout":[1,128]}'
     --colocate
     --max-staleness 0
     --num-gpus-per-node 8
-    --num-data-storage-units 1
+    --num-data-storage-units 4
 )
 
 ROLLOUT_ARGS=(
@@ -126,25 +112,32 @@ ROLLOUT_ARGS=(
     --prompt-data "${DATA_DIR}/${TRAIN_FILE}"
     --input-key prompt
     --label-key label
-    --multimodal-keys '{"image":"images"}'
+    --multimodal-keys '{"image":"image"}'
     --apply-chat-template
     --apply-chat-template-kwargs '{"reasoning_effort":"low"}'
     --image-max-token-num 1024
     --rollout-result-dir "${SAVE_DIR}/${EXP_NAME}/results"
-    --rm-type f1
-    --rollout-batch-size 4
-    --n-samples-per-prompt 4
-    --global-batch-size 16
-    --rollout-max-prompt-len 3072
-    --rollout-max-response-len 128
-    --rollout-max-context-len 4096
+    --system-prompt "Solve the problem and put your final answer inside <answer> </answer> tags."
+    --custom-rm-path examples.models.deepseek-v41.rewards.openr1mm.reward_func
+    --rollout-shuffle
+    --rollout-batch-size 64
+    --n-samples-per-prompt 8
+    --global-batch-size 512
+    --num-steps-per-rollout 1
+    --num-iters-per-train-update 1
+    --rollout-max-prompt-len 2048
+    --rollout-max-response-len 6144
+    --rollout-max-context-len 8192
     --rollout-temperature 1
-    --rollout-skip-special-tokens
     --rollout-seed 42
-    --seq-length 4096
+    --seq-length 8192
+    --use-rollout-routing-replay
+    # 78 physical layers plus 28 second-pass routing columns.
+    --routing-replay-num-layers 106
 )
 
 ALGORITHM_ARGS=(
+    --true-on-policy-mode
     --advantage-estimator grpo
     --calculate-per-token-loss
     --kl-coef 0
@@ -154,7 +147,10 @@ ALGORITHM_ARGS=(
 )
 
 SGLANG_ARGS=(
+    --use-shard-p2p-weight-sync
     --rollout-num-gpus-per-engine 32
+    --sglang-router-policy cache_aware
+    --sglang-image-processor-backend pil
     --sglang-ep-size 32
     --sglang-moe-runner-backend triton
     # The vision encoder has only 16 attention heads.
@@ -165,24 +161,23 @@ SGLANG_ARGS=(
     --sglang-dtype bfloat16
     --sglang-kv-cache-dtype bfloat16
     --sglang-attention-backend triton
-    --sglang-context-length 4096
-    --sglang-max-total-tokens 16384
-    --sglang-chunked-prefill-size 1024
+    --sglang-context-length 8192
+    --sglang-max-total-tokens 98304
+    --sglang-chunked-prefill-size 2048
+    --sglang-max-running-requests 64
+    --sglang-server-concurrency 64
+    --sglang-cuda-graph-bs-decode 1 2 4 8 12 16 24 32 48 64
     --sglang-disable-prefill-cuda-graph
     --sglang-dist-timeout 1800
-    --sglang-watchdog-timeout 1800
+    --sglang-watchdog-timeout 3600
 )
-if [[ "${ACTOR_GPUS}" == 96 ]]; then
-    # Spread 16 replies across three TP32 engines without queuing behind a cached prefix.
-    SGLANG_ARGS+=(--sglang-router-policy round_robin --sglang-max-running-requests 6)
-    SGLANG_ARGS+=(--sglang-cuda-graph-bs-decode 1 2 3 4 5 6)
-else
-    SGLANG_ARGS+=(--sglang-max-running-requests 4 --sglang-disable-decode-cuda-graph)
-fi
 
 PERF_ARGS=(
     --use-dynamic-batch-size
-    --max-tokens-per-gpu 4096
+    --max-tokens-per-gpu 12288
+    --log-probs-max-tokens-per-gpu 12288
+    --log-probs-chunk-size 1024
+    --mtp-num-layers 0
     --qkv-format thd
     --data-pad-size-multiplier 128
     --balance-data
@@ -196,7 +191,7 @@ PERF_ARGS=(
     --cp-comm-type allgather
     --expert-model-parallel-size "${EP_SIZE}"
     --expert-tensor-parallel-size 1
-    --moe-router-fusion
+    # Keep the top-k routing hook active for R3.
     --moe-shared-expert-overlap
     --recompute-granularity full
     --recompute-method uniform
@@ -205,26 +200,20 @@ PERF_ARGS=(
     --attention-softmax-in-fp32
     --attention-dropout 0
     --hidden-dropout 0
+    --moe-token-dispatcher-type flex
+    --moe-flex-dispatcher-backend deepep
+    --moe-flex-dispatcher-num-sms 24
 )
-if [[ "${NCCL_IB_DISABLE:-0}" == 1 ]]; then
-    PERF_ARGS+=(--moe-token-dispatcher-type alltoall)
-else
-    PERF_ARGS+=(
-        --moe-token-dispatcher-type flex
-        --moe-flex-dispatcher-backend deepep
-        --moe-flex-dispatcher-num-sms 24
-    )
-fi
 
 OPTIMIZER_ARGS=(
     --optimizer adam
-    --lr 2e-6
+    --lr 1e-6
     --min-lr 0
     --lr-decay-style constant
     --lr-warmup-iters 0
-    --weight-decay 0
+    --weight-decay 0.1
     --adam-beta1 0.9
-    --adam-beta2 0.999
+    --adam-beta2 0.98
     --adam-eps 1e-8
     --clip-grad 1.0
     --chunked-optimizer-state-offload
@@ -239,7 +228,7 @@ MISC_ARGS=(
     --distributed-timeout-minutes 120
     --manual-gc
     --manual-gc-interval 10
-    --seed 42
+    --seed 1234
     --train-env-vars '{"TORCHINDUCTOR_COMPILE_THREADS":"1"}'
 )
 

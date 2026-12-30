@@ -49,6 +49,13 @@ def two_bank_indices(topk: Tensor, starts: Tensor, window: int, row_start: int =
     return torch.cat((topk, recent.unsqueeze(0)), dim=-1)
 
 
+def routing_columns(layer: int, start: int, count: int, depth: int) -> tuple[int, ...]:
+    """Keep physical indices for pass one and append the repeated MoE calls after the coda."""
+    if start <= layer < start + count:
+        return layer, depth + layer - start
+    return (layer,)
+
+
 def run_loop(hidden: Tensor, gates: nn.ModuleList, layers: range, run: Callable) -> Tensor:
     """Each pass uses the same physical layers. Pass KV as explicit checkpoint outputs and inputs."""
     prefix = {}
