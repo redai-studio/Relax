@@ -13,6 +13,38 @@ from torch import Tensor
 
 
 @triton.jit
+def _index_scores(Query, Keys, Weights, Slots, Scores, stride_k, n, HEADS: tl.constexpr, DIM: tl.constexpr):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * 64 + tl.arange(0, 64)
+    h = tl.arange(0, HEADS)
+    d = tl.arange(0, DIM)
+    ids = tl.load(Slots + row * n + col, mask=col < n, other=-1)
+    if tl.max(ids, axis=0) >= 0:
+        q = tl.load(Query + (row * HEADS + h[:, None]) * DIM + d[None, :])
+        k = tl.load(Keys + ids.to(tl.int64)[:, None] * stride_k + d[None, :], mask=ids[:, None] >= 0, other=0.0)
+        w = tl.load(Weights + row * HEADS + h)
+        scores = tl.dot(q, tl.trans(k))
+        reduced = tl.sum(tl.maximum(scores, 0.0) * w[:, None], axis=0)
+        out = tl.where(ids >= 0, reduced, -float("inf"))
+    else:
+        out = tl.full((64,), -float("inf"), tl.float32)
+    tl.store(Scores + row * n + col, out, mask=col < n)
+
+
+def index_slots(query: Tensor, keys: Tensor, weights: Tensor, slots: Tensor, lengths: Tensor) -> Tensor:
+    """Score paged BF16 keys in FP32 without materializing [batch, heads, context]."""
+    from sgl_kernel import fast_topk_transform_fused
+
+    rows, heads, dim = query.shape
+    n = slots.size(1)
+    scores = weights.new_empty(slots.shape)
+    _index_scores[(rows, triton.cdiv(n, 64))](query, keys, weights, slots, scores, keys.stride(0), n, heads, dim)
+    # Decode has one query per request. The kernel emits physical slots and pads short rows with -1.
+    offsets = torch.arange(rows + 1, device=query.device, dtype=torch.int32)
+    return fast_topk_transform_fused(scores, lengths.int(), slots, offsets, 2048)
+
+
+@triton.jit
 def _split(
     Q,
     First,
@@ -45,6 +77,11 @@ def _split(
         stride = stride_second
 
     valid = slots >= 0
+    out = (row * tl.num_programs(2) + block) * HEADS + heads
+    # Entire graph tiles may be padding. The reduction masks their unwritten partials.
+    if tl.max(slots, axis=0) < 0:
+        tl.store(Lse + out, -float("inf"), mask=heads < HEADS)
+        return
     kv = bank + slots.to(tl.int64)[:, None] * stride
     q = Q + heads[:, None] * stride_h + row * 576
     d = tl.arange(0, 512)
@@ -60,7 +97,6 @@ def _split(
     p = tl.exp2(scores - tl.where(peak == -float("inf"), 0.0, peak)[:, None])
     mass = tl.sum(p, axis=1)
     acc = tl.dot(p.to(tl.bfloat16), latent)
-    out = (row * tl.num_programs(2) + block) * HEADS + heads
     tl.store(Lse + out, peak + tl.log2(mass), mask=heads < HEADS)
     acc *= (1.0 / tl.where(mass > 0, mass, 1.0))[:, None]
     tl.store(Partial + out[:, None] * 512 + d[None, :], acc, mask=heads[:, None] < HEADS)
@@ -73,7 +109,7 @@ def _reduce(Partial, Lse, Out, blocks, HEADS: tl.constexpr, TILE: tl.constexpr):
     idx = (row * blocks + splits) * HEADS + head
     d = chunk * 128 + tl.arange(0, 128)
     lse = tl.load(Lse + idx, mask=splits < blocks, other=-float("inf"))
-    partial = tl.load(Partial + idx[:, None] * 512 + d[None, :], mask=splits[:, None] < blocks, other=0.0)
+    partial = tl.load(Partial + idx[:, None] * 512 + d[None, :], mask=lse[:, None] != -float("inf"), other=0.0)
     # Normalize once across both banks, including distinct keys at the same position.
     weights = tl.exp2(lse - tl.max(lse, axis=0))
     result = tl.sum(partial * weights[:, None], axis=0) / tl.sum(weights, axis=0)

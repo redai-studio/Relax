@@ -39,10 +39,16 @@ def decode_slots(slots: Tensor, lengths: Tensor, window: int) -> tuple[Tensor, T
     return prefix, slots.gather(1, recent.clamp_min(0)).masked_fill_(recent < 0, -1)
 
 
-def select_slots(query: Tensor, keys: Tensor, weights: Tensor, slots: Tensor, topk: int) -> Tensor:
+def select_slots(
+    query: Tensor, keys: Tensor, weights: Tensor, slots: Tensor, topk: int, lengths: Tensor | None = None
+) -> Tensor:
     """Decode one query per request and keep physical indices instead of a dense mask."""
     if slots.size(1) <= topk:
         return slots
+    if lengths is not None and topk == 2048:
+        from .decode import index_slots
+
+        return index_slots(query, keys, weights, slots, lengths)
     indices = _topk(query, keys[slots].float(), weights, slots >= 0, topk)
     # Match the eager prefix order when all requests fit under topk during graph replay.
     return torch.where((slots[:, topk] >= 0).any(), slots.gather(1, indices), slots[:, :topk])

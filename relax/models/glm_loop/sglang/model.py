@@ -107,7 +107,7 @@ class LoopAttention(nn.Module):
                 iq, ik, weights = self.indexer(x, low, rope)
                 first[slots, width:] = ik
                 if decode is not None:
-                    selected = select_slots(iq, first[:, width:], weights, decode[0], c.index_topk)
+                    selected = select_slots(iq, first[:, width:], weights, decode[0], c.index_topk, batch.seq_lens)
                 else:
                     selected = [
                         select_prefix(iq[rows], first[ids, width:], weights[rows], causal, c.index_topk)
