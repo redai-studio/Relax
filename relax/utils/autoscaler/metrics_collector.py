@@ -90,7 +90,7 @@ class EngineMetrics:
     num_decode_prealloc_queue_reqs: int = 0
     num_decode_transfer_queue_reqs: int = 0
 
-    # Retained only for the next GenRM scrape. Never exported in service responses.
+    # Retained only for the next scrape. Never exported in service responses.
     latency_counters: dict[str, float] = field(default_factory=dict, repr=False)
     instance_id: str | None = None
 
@@ -400,7 +400,7 @@ class MetricsCollector:
             self._session = None
         logger.info("MetricsCollector stopped")
 
-    def _genrm_latency_delta(
+    def _latency_delta(
         self, engine_id: str, engine_url: str, instance_id: str | None, counters: dict[str, float]
     ) -> dict[str, float]:
         """Treat a new engine, a missed scrape or a reset as a new baseline."""
@@ -458,17 +458,15 @@ class MetricsCollector:
                 )
 
                 # Prometheus buckets are cumulative. Re-reading an old burst must
-                # not keep the GenRM scale-out debounce satisfied indefinitely.
-                latency_metrics = raw_metrics
-                counters = {}
-                if self.config.genrm_model is not None:
-                    counters = {
-                        k: v
-                        for k, v in raw_metrics.items()
-                        if k.startswith(("sglang:queue_time_seconds_", "sglang:time_to_first_token_seconds_"))
-                        and ("_bucket{" in k or k.endswith("_count"))
-                    }
-                    latency_metrics = self._genrm_latency_delta(engine_id, engine_url, instance_id, counters)
+                # not keep the scale-out debounce satisfied indefinitely, and a
+                # long history must not hide a new burst.
+                counters = {
+                    k: v
+                    for k, v in raw_metrics.items()
+                    if k.startswith(("sglang:queue_time_seconds_", "sglang:time_to_first_token_seconds_"))
+                    and ("_bucket{" in k or k.endswith("_count"))
+                }
+                latency_metrics = self._latency_delta(engine_id, engine_url, instance_id, counters)
 
                 # Extract histogram quantiles (structured: value + overflow flag)
                 queue_time_q = extract_histogram_quantile(
