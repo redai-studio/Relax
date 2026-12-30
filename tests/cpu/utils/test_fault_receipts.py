@@ -409,7 +409,9 @@ def test_ordinary_component_calls_start_no_sender_and_observer_failure_keeps_exc
 
     send = Actor.func_or_class.__mro__[1].update_weights_fully_async
     calls = []
+    observer_calls = []
     owner = SimpleNamespace(
+        healthy=object(),
         actor_model=SimpleNamespace(async_inference_call=lambda *a, **k: calls.append(k)),
         _recovery=SimpleNamespace(state=None, wait_for_maintenance=lambda refs: refs),
     )
@@ -418,6 +420,7 @@ def test_ordinary_component_calls_start_no_sender_and_observer_failure_keeps_exc
     assert not hasattr(owner, "_fault_receipt_sender")
 
     def broken_sender(*args):
+        observer_calls.append(args)
         raise RuntimeError("observer transport failed")
 
     def broken_worker(*args, **kwargs):
@@ -433,6 +436,14 @@ def test_ordinary_component_calls_start_no_sender_and_observer_failure_keeps_exc
     owner.actor_model.async_inference_call = broken_worker
     with pytest.raises(ValueError, match="original worker error"):
         send(owner, recovery_token=token)
+
+    if failure == "creation":
+        assert observer_calls == [(owner.healthy,), (owner.healthy,)]
+    else:
+        assert observer_calls == [
+            (token, "actor_send", "succeeded"),
+            (token, "actor_send", "failed"),
+        ]
 
 
 @pytest.mark.parametrize("field,value", [("token", {}), ("operation", "unknown"), ("outcome", True)])
