@@ -8,13 +8,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-
-try:
-    from relax.backends.megatron import data as data_module
-    from relax.backends.megatron import loss as loss_module
-    from relax.backends.megatron.data import expand_preference_rollout_data
-except Exception as exc:
-    pytest.skip(f"relax.backends.megatron unavailable: {exc}", allow_module_level=True)
+from relax.backends.megatron import data as data_module
+from relax.backends.megatron import loss as loss_module
+from relax.backends.megatron.data import expand_preference_rollout_data
 
 
 def _pair_rows(count=2):
