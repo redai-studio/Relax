@@ -5912,30 +5912,29 @@ def start_rollout_servers(args, pg) -> dict[str, RolloutServer]:
 
 
 def _validate_fsdp_turbo_engine_groups(args, model_cfg) -> None:
-    """Reject engine-group parallelism unsupported by the colocated weight
-    sync.
+    """Use the server's effective topology and the trainer's PP partition."""
+    from relax.backends.fsdp_turbo.turbo_config_utils import supports_fsdp_turbo_pp
+    from relax.backends.sglang.sglang_engine import _server_parallel_args
 
-    Engine-level DP/PP stay rejected. Attention DP is supported when enabled
-    through the CLI flag; a YAML-only ``attn_dp_size`` override is rejected
-    because the PLE shard sync follows the CLI-derived
-    ``sglang_enable_dp_attention`` and would silently miss shards.
-    """
+    cli_pp = int(getattr(args, "sglang_pp_size", 1) or 1)
     for group in model_cfg.engine_groups:
         if group.worker_type == "placeholder":
             continue
-        for field in ("dp_size", "pp_size"):
-            value = group.overrides.get(field, getattr(args, f"sglang_{field}", 1))
-            if int(value or 1) != 1:
-                raise ValueError(f"fsdp_turbo weight synchronization requires final SGLang {field}=1")
-        attn_dp = int(group.overrides.get("attn_dp_size", getattr(args, "sglang_attn_dp_size", 1)) or 1)
-        if attn_dp > 1 and not getattr(args, "sglang_enable_dp_attention", False):
+        overrides = group.overrides
+        for key in ("pp_size", "dp_size", "ep_size", "tp_size", "attn_dp_size"):
+            if key in overrides and (type(overrides[key]) is not int or overrides[key] < 1):
+                raise ValueError(f"SGLang {key} must be a positive integer, got {overrides[key]!r}")
+        if overrides.get("pp_size", cli_pp) != cli_pp:
+            raise ValueError(f"fsdp_turbo weight synchronization requires final SGLang pp_size={cli_pp}")
+        width = group.num_gpus_per_engine
+        parallel = _server_parallel_args(args, width, overrides)
+        if not supports_fsdp_turbo_pp(args, parallel["pp_size"], parallel["ep_size"], width):
+            raise ValueError("fsdp_turbo PP2 requires two TP128/EP128 engines on 512 NPUs (16 NPUs/node)")
+        if parallel["attn_dp_size"] > 1 and not getattr(args, "sglang_enable_dp_attention", False):
             raise ValueError(
                 "fsdp_turbo weight synchronization requires --sglang-attn-dp-size to enable engine-group "
                 "attn_dp_size (the PLE shard sync follows the CLI-derived flag)"
             )
-        tp_size = int(group.overrides.get("tp_size", group.num_gpus_per_engine))
-        if tp_size != group.num_gpus_per_engine:
-            raise ValueError("fsdp_turbo SGLang tp_size must match the allocated GPUs per engine")
 
 
 def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> dict[str, RolloutServer]:

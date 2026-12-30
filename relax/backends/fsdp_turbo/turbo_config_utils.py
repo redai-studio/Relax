@@ -313,6 +313,17 @@ def validate_turbo_config(
             )
 
 
+def supports_fsdp_turbo_pp(args, pp_size: int, ep_size: int, gpus_per_engine: int) -> bool:
+    """PP2 maps each stage to one colocated training EP group."""
+    return pp_size == 1 or (
+        pp_size == 2
+        and ep_size == 128
+        and gpus_per_engine == 256
+        and getattr(args, "rollout_num_gpus", None) == 512
+        and getattr(args, "num_gpus_per_node", None) == 16
+    )
+
+
 def validate_fsdp_turbo_args(args) -> None:
     """Validate Relax args without importing ``fsdp_turbo`` during parsing.
 
@@ -364,12 +375,15 @@ def validate_fsdp_turbo_args(args) -> None:
     if not is_sft:
         if args.rollout_external:
             problems.append("fsdp_turbo RL requires local policy engines; --rollout-external is not supported")
-        if int(getattr(args, "sglang_pp_size", 1) or 1) != 1:
-            problems.append("fsdp_turbo weight synchronization requires --sglang-pp-size 1")
+        pp_size = int(getattr(args, "sglang_pp_size", 1) or 1)
+        if pp_size != 1:
+            ep_size = int(getattr(args, "sglang_ep_size", None) or getattr(args, "sglang_expert_parallel_size", 1))
+            if not supports_fsdp_turbo_pp(args, pp_size, ep_size, getattr(args, "rollout_num_gpus_per_engine", 0)):
+                problems.append(
+                    "fsdp_turbo requires --sglang-pp-size 1 except for two colocated TP128/EP128 PP2 engines on 512 NPUs"
+                )
         if int(getattr(args, "sglang_dp_size", 1) or 1) != 1:
             problems.append("fsdp_turbo weight synchronization requires --sglang-dp-size 1")
-        # Engine-level DP/PP stay rejected; attention-DP (--sglang-attn-dp-size)
-        # is supported by the sync paths.
         rows = int(args.rollout_batch_size or 0) * int(args.n_samples_per_prompt or 1)
         if rows != int(args.global_batch_size or rows):
             problems.append(
