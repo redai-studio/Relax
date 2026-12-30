@@ -16,6 +16,7 @@ from uuid import uuid4
 import httpx
 
 from relax.utils.genrm_metrics import observe_genrm_invocation
+from relax.utils.http_utils import _wrap_ipv6
 from relax.utils.logging_utils import get_logger
 
 
@@ -90,7 +91,7 @@ class GenRMLease:
 
     @property
     def url(self) -> str:
-        return f"http://{self.host}:{self.port}"
+        return f"http://{_wrap_ipv6(self.host)}:{self.port}"
 
     def observe_response(self, output: dict) -> str | None:
         reason = ((output.get("meta_info") or {}).get("finish_reason") or {}).get("type")
