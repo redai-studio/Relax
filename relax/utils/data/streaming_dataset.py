@@ -616,7 +616,8 @@ class IndexManager:
         if shuffle != self.shuffle_enabled:
             self.shuffle_enabled = shuffle
             self.current_epoch = -1
-        epoch_id = state.get("epoch_id", 0)
+        # A state saved before the first sample has epoch -1. Reading starts with epoch 0.
+        epoch_id = max(state.get("epoch_id", 0), 0)
         position = state.get("position", 0)
         self.reset(position=position, epoch_id=epoch_id)
 
