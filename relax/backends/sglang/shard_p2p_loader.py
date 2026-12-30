@@ -1419,13 +1419,6 @@ def _handle_execute_sync(model: torch.nn.Module, cmd: Mapping[str, Any]) -> dict
             raise
     if state.needs_native_refresh:
         _run_native_post_load_refresh(model)
-    if state.pool.device.type == "npu":
-        try:
-            from relax.backends.sglang.npu_linear_attn_patch import refresh_npu_linear_attn_conv_cache
-
-            refresh_npu_linear_attn_conv_cache(model)
-        except Exception:
-            logger.debug("Optional NPU linear-attn conv cache refresh skipped", exc_info=True)
     return {
         "rollout_rank": state.rollout_rank,
         "version": version,
@@ -1621,7 +1614,31 @@ def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]])
         raise RuntimeError(f"Shard P2P receiver control failed: {detail}")
 
     replies = [item["reply"] for item in entries if item is not None]
-    model._relax_shard_p2p_reply = json.dumps({"op": op, "replies": replies}, separators=(",", ":"))
+    if _should_emit_control_reply(tp_rank, pp_rank):
+        model._relax_shard_p2p_reply = json.dumps({"op": op, "replies": replies}, separators=(",", ":"))
+
+
+def _should_emit_control_reply(tp_rank: int, pp_rank: int) -> bool:
+    """Under SGLang PP>1 or attn_dp>1, emit the full JSON reply only on the
+    unique rank whose output survives `_pp_pass_verdict` and reaches.
+
+    `TokenizerManager` (`pp_rank == pp_size - 1, tp_rank == 0`), avoiding
+    N_dp x duplicate multi-MB JSON serialization over Gloo/ZMQ/HTTP.
+    """
+    if not dist.is_initialized():
+        return True
+    try:
+        parallel_state, parallel, _ = _sglang_parallel_state()
+        pp_group = getattr(parallel, "pp_group", None) if parallel is not None else None
+        if pp_group is None:
+            pp_group = parallel_state.get_pp_group()
+        pp_size = int(pp_group.world_size) if pp_group is not None else 1
+        attn_dp_size = int(getattr(parallel, "attn_dp_size", 1) or 1) if parallel is not None else 1
+        if pp_size > 1 or attn_dp_size > 1:
+            return tp_rank == 0 and pp_rank == pp_size - 1
+    except Exception:
+        return True
+    return True
 
 
 def _resolve_target_and_draft_models(manager: Any) -> tuple[tuple[Any, ...], tuple[Any, ...]]:

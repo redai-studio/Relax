@@ -547,7 +547,16 @@ def _run_scheduler_with_reply_forwarder(
     subprocess."""
     import importlib
 
-    importlib.import_module(forwarder_module).install_reply_forwarder()
+    forwarder = importlib.import_module(forwarder_module)
+    if forwarder_module == "relax.backends.sglang.shard_p2p_loader":
+        server_args = args[0] if args else kwargs.get("server_args")
+        pp_size = int(getattr(server_args, "pp_size", 1) or 1)
+        if pp_size > 1:
+            from sglang.srt.managers.scheduler import Scheduler
+
+            if not hasattr(Scheduler, "_pp_before_shard_p2p"):
+                raise RuntimeError("PP Shard P2P requires SGLang with the sglang-bd0c28e1.patch relay")
+    forwarder.install_reply_forwarder()
     if scheduler_entrypoint is None:
         from sglang.srt.managers.scheduler import run_scheduler_process
 
@@ -1404,6 +1413,7 @@ class SGLangEngine(RayActor):
         weight_version: str | None = None,
         selector: str | None = None,
         disable_draft_model: bool | None = None,
+        payload_hosts: list[str] | None = None,
     ):
         """Update model weights from tensor data. The HTTP server will only
         post meta data, and the real weights will be copied directly from GPUs.
@@ -1418,6 +1428,8 @@ class SGLangEngine(RayActor):
         }
         if weight_version is not None:
             payload["weight_version"] = weight_version
+        if payload_hosts is not None:
+            payload["payload_hosts"] = payload_hosts
         if selector is not None:
             payload["selector"] = selector
         if disable_draft_model is not None:
