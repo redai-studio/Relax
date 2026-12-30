@@ -70,18 +70,14 @@ def _dynamic_token_bound(args: Any, tp_size: int, cp_size: int) -> int | None:
 
 def derive_deepep_v2_max_tokens_per_rank(args: Any, provider: Any) -> int | None:
     """Derive a uniform dispatch bound before seeing any rank's packed tokens."""
+    # Static batches can exceed the placeholder seq_length even before padding.
+    if not getattr(args, "use_dynamic_batch_size", False):
+        return None
     tp_size = int(getattr(provider, "tensor_model_parallel_size", getattr(args, "tensor_model_parallel_size", 1)) or 1)
     cp_size = int(getattr(provider, "context_parallel_size", getattr(args, "context_parallel_size", 1)) or 1)
-    if getattr(args, "use_dynamic_batch_size", False):
-        per_cp_cap = _dynamic_token_bound(args, tp_size, cp_size)
-        if per_cp_cap is None:
-            return None
-    else:
-        batch = int(getattr(args, "micro_batch_size", 0) or 0)
-        length = int(getattr(args, "seq_length", 0) or 0)
-        if batch <= 0 or length <= 0:
-            return None
-        per_cp_cap = (batch * length + cp_size - 1) // cp_size
+    per_cp_cap = _dynamic_token_bound(args, tp_size, cp_size)
+    if per_cp_cap is None:
+        return None
     if tp_size > 1 and getattr(provider, "sequence_parallel", getattr(args, "sequence_parallel", False)):
         return (per_cp_cap + tp_size - 1) // tp_size
     return per_cp_cap

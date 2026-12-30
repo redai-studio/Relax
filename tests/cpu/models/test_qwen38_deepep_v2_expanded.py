@@ -323,6 +323,27 @@ def test_deepep_v2_expanded_intra_node_independent_of_gin(monkeypatch, gin):
     assert mgr.buffer.calls == [("dispatch", False)]
 
 
+_STATIC_BATCHES = (
+    dict(
+        use_dynamic_batch_size=False,
+        loss_type="sft",
+        qkv_format="bshd",
+        micro_batch_size=1,
+        seq_length=4096,
+        max_tokens_per_gpu=16384,
+        sft_oversize_strategy="skip",
+    ),
+    dict(
+        use_dynamic_batch_size=False,
+        loss_type="policy_loss",
+        micro_batch_size=1,
+        seq_length=4096,
+        rollout_max_response_len=8192,
+    ),
+    dict(use_dynamic_batch_size=False, micro_batch_size=3, seq_length=11, context_parallel_size=4),
+)
+
+
 @pytest.mark.parametrize(
     ("batch", "parallel", "expected"),
     [
@@ -373,13 +394,12 @@ def test_deepep_v2_expanded_intra_node_independent_of_gin(monkeypatch, gin):
             dict(context_parallel_size=8, tensor_model_parallel_size=1),
             32768,
         ),
-        (dict(micro_batch_size=3, seq_length=11), dict(context_parallel_size=4), 9),
+        *((batch, {}, None) for batch in _STATIC_BATCHES),
         (
             dict(micro_batch_size=3, seq_length=11),
             dict(context_parallel_size=4, tensor_model_parallel_size=2, sequence_parallel=True),
-            5,
+            None,
         ),
-        (dict(micro_batch_size=2), {}, None),
     ],
 )
 def test_deepep_v2_expanded_derive_capacity(batch, parallel, expected):
@@ -433,7 +453,7 @@ def test_deepep_v2_expanded_rounds_singleton_before_sequence_parallel():
     assert derive_deepep_v2_max_tokens_per_rank(args, provider) == 12
 
 
-@pytest.mark.parametrize(("env_cap", "derived", "expected"), [("", 12, 12), ("16", 12, 16), ("16", None, 16)])
+@pytest.mark.parametrize(("env_cap", "derived", "expected"), [("", 12, 12), ("16", 12, 16)])
 def test_deepep_v2_expanded_static_capacity(monkeypatch, env_cap, derived, expected):
     monkeypatch.setenv("DEEPEP_V2_MAX_TOKENS_PER_RANK", env_cap)
     td, _, base_calls = _install_fake_megatron(monkeypatch)
@@ -445,9 +465,26 @@ def test_deepep_v2_expanded_static_capacity(monkeypatch, env_cap, derived, expec
         mgr.dispatch(torch.ones(expected + 1, 3, dtype=torch.bfloat16))
 
 
+def test_deepep_v2_expanded_explicit_capacity_for_static_batch(monkeypatch):
+    # Zigzag CP pads each 11-token document to 16, giving 3 * 4 local rows.
+    args = SimpleNamespace(use_dynamic_batch_size=False, micro_batch_size=3, seq_length=11, context_parallel_size=4)
+    capacity = derive_deepep_v2_max_tokens_per_rank(args, SimpleNamespace())
+    assert capacity is None
+    monkeypatch.setenv("DEEPEP_V2_MAX_TOKENS_PER_RANK", "16")
+    td, _, _ = _install_fake_megatron(monkeypatch)
+    mgr = _manager(td, _FakeGroup(2), _relax_deepep_v2_max_tokens_per_rank=capacity)
+    mgr.token_indices = torch.tensor([[0, 1]]).expand(12, 2)
+    mgr.token_probs = torch.full((12, 2), 0.5)
+    assert mgr.dispatch(torch.ones(12, 3, dtype=torch.bfloat16)).shape == (24, 3)
+    assert mgr.buffer.num_max_tokens_per_rank == 16
+    with pytest.raises(ValueError, match="exceeding capacity 16"):
+        mgr.dispatch(torch.ones(17, 3, dtype=torch.bfloat16))
+
+
 @pytest.mark.parametrize(
     "policy",
     [
+        *_STATIC_BATCHES,
         dict(loss_type="dpo"),
         dict(loss_type="rm"),
         dict(
@@ -470,7 +507,7 @@ def test_deepep_v2_expanded_static_capacity(monkeypatch, env_cap, derived, expec
 )
 def test_deepep_v2_expanded_unbounded_ep_uses_standard_on_all_ranks(monkeypatch, policy):
     td, _, _ = _install_fake_megatron(monkeypatch)
-    args = SimpleNamespace(use_dynamic_batch_size=True, max_tokens_per_gpu=4, **policy)
+    args = SimpleNamespace(**({"use_dynamic_batch_size": True, "max_tokens_per_gpu": 4} | policy))
     capacity = derive_deepep_v2_max_tokens_per_rank(args, SimpleNamespace())
     assert capacity is None
     for local_tokens in (2, 5):
