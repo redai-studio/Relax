@@ -6,6 +6,7 @@ from argparse import Namespace
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from relax.utils.logging_utils import get_logger
 
@@ -38,6 +39,7 @@ class HotTuneConfig:
     refill_minimum: int | None = None
     sync_limit: int | None = None
     maintenance_id: str | None = None
+    actor_replay: bool = False
     sft_directory: Path | None = None
     sft_inbox: Path | None = None
     sft_topology: bool = False
@@ -56,6 +58,10 @@ def maintenance_id(config: Namespace) -> str | None:
     return settings.maintenance_id if settings else None
 
 
+def actor_replay(config: Namespace) -> bool:
+    return getattr(getattr(config, "_hot_tune", None), "actor_replay", False)
+
+
 def resolve_mode(config: Namespace) -> HotTuneMode | None:
     settings = getattr(config, "hot_tune", None)
     if settings is None and getattr(config, "sft_updates", None) is None:
@@ -67,11 +73,12 @@ def resolve_mode(config: Namespace) -> HotTuneMode | None:
     return HotTuneMode(settings["mode"])
 
 
-def configure_hot_tune(config: Namespace) -> None:
+def configure_hot_tune(config: Namespace) -> TemporaryDirectory | None:
+    """Configure the job and return any snapshot directory owned by the controller."""
     mode = resolve_mode(config)
     config._hot_tune = None
     if mode is None:
-        return
+        return None
     options = config.hot_tune
     unknown = options.keys() - {
         "mode",
@@ -81,6 +88,7 @@ def configure_hot_tune(config: Namespace) -> None:
         "nsys_ranks",
         "rollout",
         "maintenance_id",
+        "actor_replay",
     }
     if unknown:
         raise ValueError(f"Unknown hot_tune options: {sorted(unknown)}")
@@ -92,6 +100,16 @@ def configure_hot_tune(config: Namespace) -> None:
     if type(diagnostics) is not bool or (diagnostics and "actor" not in roles):
         raise ValueError("hot_tune.diagnostics requires the actor operator role")
     maintenance = options.get("maintenance_id")
+    replay = options.get("actor_replay", False)
+    if type(replay) is not bool or (replay and (mode != HotTuneMode.BENCHMARK or not maintenance)):
+        raise ValueError("hot_tune.actor_replay requires benchmark mode and maintenance_id")
+    if replay:
+        if not (config.hybrid or config.colocate) or config.train_backend != "megatron":
+            raise ValueError("Actor replay requires Megatron hybrid or colocated training")
+        if not config.hf_checkpoint or config.load not in (None, config.hf_checkpoint) or config.start_rollout_id:
+            raise ValueError("Actor replay requires a fresh HF start at step zero")
+        if not config.bf16 or config.fp8_param_gather or getattr(config, "use_megatron_fsdp", False):
+            raise ValueError("Actor replay needs BF16 DDP without FP8 parameter storage")
     if maintenance is not None and (not isinstance(maintenance, str) or not maintenance.strip()):
         raise ValueError("hot_tune.maintenance_id must be a nonempty job name")
     rollout = options.get("rollout", {})
@@ -173,9 +191,16 @@ def configure_hot_tune(config: Namespace) -> None:
         if hybrid_sync and not getattr(config, "offload_rollout", False)
         else None,
         maintenance_id=maintenance,
+        actor_replay=replay,
         sft_directory=sft,
         sft_inbox=artifact_inbox(config),
         sft_topology=bool(updates.get("parallel_topology")),
     )
     if mode == HotTuneMode.BENCHMARK:
         logger.warning("Hot-Tuning benchmark mode: results may be incorrect. Restart training from scratch.")
+    if replay:
+        directory.mkdir(parents=True, exist_ok=True)
+        snapshot = TemporaryDirectory(prefix="actor-init-", dir=directory)
+        config._replay_root = snapshot.name
+        return snapshot
+    return None

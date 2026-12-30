@@ -12,6 +12,7 @@ from typing import Any
 import ray
 
 from relax.distributed.ray.placement_group import allocate_train_group
+from relax.hot_tune.megatron.parallel.state import replay_steps, snapshot_directory
 from relax.hot_tune.megatron.state import control_directory
 from relax.utils.logging_utils import get_logger
 
@@ -44,18 +45,34 @@ class SFTTrainingGroups:
         )
         self._topology_allocation = (num_gpus, pgs, runtime_env)
         self._prestart_workers = bool(topology.get("prestart_workers"))
+        self._window = replay_steps(config)
+        self._in_process = bool(snapshot_directory(config))
         self.active, _ = self._allocate_group(config)
         self._ensure_standby_started()
 
     def before_step(self, step: int, finish_data: Callable[[], None]) -> tuple[Namespace, Any]:
+        if self._window and step % self._window:
+            return self.config, self.active
         self.config = self.switch.before_step(
             self.config,
             step,
             finish_data,
-            self.active.terminate,
+            self._release if self._in_process else self.active.terminate,
             self._start_group,
         )
         return self.config, self.active
+
+    def _release(self) -> None:
+        # Every rank must drop the old training state before any rank starts building.
+        try:
+            retained = ray.get(self.active.async_inference_call("release_sft_state"), timeout=self.switch.timeout)
+        except Exception:
+            self.active.terminate()
+            raise
+        if any(retained):
+            logger.warning("SFT worker references survived teardown, replacing all ranks: %s", retained)
+            self.active.terminate()
+            self.active = None
 
     def after_step(self, local_step: int, wait: Callable) -> None:
         topology = self.switch
@@ -124,6 +141,17 @@ class SFTTrainingGroups:
 
         timeout = self.switch.timeout
         started = time.monotonic()
+        if self._in_process and self.active is not None:
+            try:
+                ranks = ray.get(self.active.async_inference_call("rebuild_sft_state", config), timeout=timeout)
+            except Exception:
+                # Recovery must never reuse a partially initialized distributed runtime.
+                self.active.terminate()
+                self.active = None
+                raise
+            self.active.args = config
+            timings["initialize"] = time.monotonic() - started
+            return ranks
         future, self._standby = self._standby, None
         group = None
         if future is not None:

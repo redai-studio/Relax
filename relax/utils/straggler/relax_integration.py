@@ -193,6 +193,7 @@ class StragglerProfiler:
 
     def __init__(self, collector: StragglerCollector, args: Any) -> None:
         self.collector = collector
+        self.poller: LevelPoller | None = None
         self.timers = megatron_adapter.phase_timers(collector.recorder)
         self._args = args
         self._model_seen = False
@@ -281,6 +282,20 @@ class StragglerProfiler:
 _PROFILER: StragglerProfiler | None = None
 
 
+def release_straggler_profiler() -> None:
+    """Retire hooks and layout-specific diagnostics at a drained Actor boundary."""
+    global _PROFILER
+    if _PROFILER is None:
+        return
+    if _PROFILER.poller is not None:
+        _PROFILER.poller.stop()
+    recorder = _PROFILER.collector.recorder
+    recorder.stop()
+    recorder.module_timers = None
+    _PROFILER.collector.close()
+    _PROFILER = None
+
+
 def install_straggler_profiler(role: str, args: Any) -> StragglerProfiler | None:
     """Create the process-wide profiler if it is enabled and ``role`` runs
     training steps; ``None`` otherwise.
@@ -331,6 +346,7 @@ def install_straggler_profiler(role: str, args: Any) -> StragglerProfiler | None
             get_serve_url(route_prefix="/metrics"), collector.status, Envs.RELAX_STRAGGLER_CONTROL_POLL_S
         )
     _PROFILER = StragglerProfiler(collector, args)
+    _PROFILER.poller = poller
     logger.info(
         "Straggler profiler enabled: report_interval=%d primary=%s level=%s control=%s trace_dir=%s meta=%s",
         collector.report_interval,

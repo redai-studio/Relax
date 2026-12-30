@@ -172,6 +172,16 @@ class InferenceRecoveryState:
         self.control(role, request.action, identifier=request.identifier, expected=request.revision)
         return self.lifecycle.record_request(request.identifier, action, body, request.plan)
 
+    def replay_ready(self, step: int, ranks: list[dict]) -> None:
+        if self.phase != "starting" or not self.paused:
+            raise RuntimeError("No drained Actor replay is starting")
+        self.lifecycle.replay_ready(step, ranks)
+
+    def replay_updated(self, step: int) -> None:
+        if self.active.get("actor") != step:
+            raise RuntimeError("First Actor update is outside the replay window")
+        self.lifecycle.replay_updated(step)
+
     def enable_maintenance(
         self, roles: list[str], rollout_directory: str | None = None, actor_config: Namespace | None = None
     ) -> None:
@@ -213,6 +223,8 @@ class InferenceRecoveryState:
         if self.failures:
             return dict(phase="failed", generation=self.generation, error=dict(self.failures))
         status = dict(phase=self.phase, generation=self.generation, error=self.start_error)
+        if role == "actor" and self.lifecycle.replay:
+            status["actor_replay"] = True
         if self.phase == "starting":
             status["overrides"] = self.lifecycle.start_config(role)
         return status
@@ -259,6 +271,8 @@ class InferenceRecoveryState:
     def leave(self, role: str) -> None:
         if role == "actor" and role in self.active and not self.failures:
             self.actor_trained = True
+            if self.lifecycle.replay and self.phase == "draining":
+                self.lifecycle.replay_boundary = time.monotonic()
         self.active.pop(role, None)
 
     def report_error(self, role: str, error: str, unsafe: bool = False) -> None:
@@ -311,6 +325,8 @@ class InferenceRecoveryState:
             raise RuntimeError("Role maintenance is incomplete")
         # The replacement Rollout announces readiness from its run loop after resume.
         if self.maintenance_role is not None and self.maintenance_role != "rollout":
+            if self.lifecycle.replay and self.maintenance_role == "actor":
+                self.actor_trained = False
             self.lifecycle.finish(self.maintenance_role, "running")
             self.maintenance_role = None
             self.phase = "running"

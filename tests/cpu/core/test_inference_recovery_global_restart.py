@@ -894,7 +894,7 @@ def test_old_global_owner_does_not_publish_completion_into_next_cycle(monkeypatc
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("global_takeover,sync_failure", [(False, False), (True, False), (False, True)])
-@pytest.mark.parametrize("role,hybrid", [("actor_fwd", False), ("rollout", False), ("rollout", True)])
+@pytest.mark.parametrize("role,hybrid", [("actor_fwd", False), ("rollout", False), ("rollout", True), ("actor", True)])
 async def test_activation_publishes_and_registers_only_current_recovery(
     monkeypatch, global_takeover, sync_failure, role, hybrid
 ):
@@ -939,11 +939,12 @@ async def test_activation_publishes_and_registers_only_current_recovery(
     )
     controller.serve_dict = {
         "actor": SimpleNamespace(
+            run=Mock(return_value=replacement),
             handle=SimpleNamespace(
                 rebind_rollout_manager=SimpleNamespace(remote=AsyncMock()),
                 reset_inference_transport=SimpleNamespace(remote=AsyncMock()),
                 update_weights_fully_async=SimpleNamespace(remote=AsyncMock()),
-            )
+            ),
         ),
         "rollout": rollout,
     }
@@ -956,18 +957,21 @@ async def test_activation_publishes_and_registers_only_current_recovery(
     if sync_failure:
         sender.update_weights_fully_async.remote.side_effect = RuntimeError("Replacement weight sync incomplete")
         with pytest.raises(RuntimeError, match="Replacement weight sync incomplete"):
-            await controller._synchronize_inference_recovery(role, state, step=3)
+            await controller._synchronize_inference_recovery(role, state, step=3, planned=role == "actor")
         state.end_sync.remote.assert_not_called()
         state.resume.remote.assert_not_called()
         failed.run.assert_not_called()
         return
-    assert await controller._synchronize_inference_recovery(role, state, step=3) == 1
-    sender.reset_inference_transport.remote.assert_awaited_once_with(role)
+    assert await controller._synchronize_inference_recovery(role, state, step=3, planned=role == "actor") == 1
+    if role == "actor":
+        sender.reset_inference_transport.remote.assert_not_awaited()
+    else:
+        sender.reset_inference_transport.remote.assert_awaited_once_with(role)
     sync_options = {"sync_step": 3}
-    if role == "rollout":
+    if role in ("actor", "rollout"):
         sync_options["expected_rollout_actor_ids"] = ["A", "B"]
     sender.update_weights_fully_async.remote.assert_awaited_once_with(
-        rollout_only=role == "rollout", actor_fwd_only=role == "actor_fwd", **sync_options
+        rollout_only=role in ("rollout", "actor"), actor_fwd_only=role == "actor_fwd", **sync_options
     )
     if role == "actor_fwd":
         failed.handle.recv_weight_fully_async.remote.assert_awaited_once_with(sync_step=3)
@@ -988,7 +992,8 @@ async def test_activation_publishes_and_registers_only_current_recovery(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [None, "export", "kv"])
-async def test_colocate_recovery_owns_inference_memory_lifecycle(monkeypatch, failure):
+@pytest.mark.parametrize("role", ["rollout", "actor"])
+async def test_colocate_recovery_owns_inference_memory_lifecycle(monkeypatch, failure, role):
     events = []
     engines, lock = [object()], object()
     topology = (engines, lock, 1, [1], [0])
@@ -1041,12 +1046,12 @@ async def test_colocate_recovery_owns_inference_memory_lifecycle(monkeypatch, fa
     controller._inference_recovery = state
     if failure:
         with pytest.raises(RuntimeError, match=f"{failure} failed"):
-            await controller._synchronize_inference_recovery("rollout", state, 3)
+            await controller._synchronize_inference_recovery(role, state, 3, planned=role == "actor")
         state.end_sync.remote.assert_not_called()
         state.resume.remote.assert_not_called()
         assert events == (["weights", "export"] if failure == "export" else ["weights", "export", "kv"])
     else:
-        assert await controller._synchronize_inference_recovery("rollout", state, 3) == 1
+        assert await controller._synchronize_inference_recovery(role, state, 3, planned=role == "actor") == 1
         assert events == ["weights", "export", "kv", "published"]
         state.end_sync.remote.assert_called_once()
         state.resume.remote.assert_called_once_with(3)

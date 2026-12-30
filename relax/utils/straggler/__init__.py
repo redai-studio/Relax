@@ -31,6 +31,7 @@ from typing import Any
 __all__ = [
     "install_straggler_profiler",
     "note_microbatch_tokens",
+    "release_straggler_profiler",
     "straggler_rollout_end",
     "straggler_timers",
 ]

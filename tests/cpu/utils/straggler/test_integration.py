@@ -5,6 +5,7 @@ training code's calls hand it, and the per-step reporting."""
 import ast
 import itertools
 import sys
+import weakref
 from argparse import Namespace
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -38,6 +39,21 @@ def _profiler(interval=2, num_rollout=100, **kwargs):
 def _step(profiler, rollout_id):
     bracket(profiler.collector)
     return profiler.rollout_end(rollout_id)
+
+
+def test_straggler_release_drops_retired_actor_parameters(monkeypatch):
+    profiler = _profiler()
+    monkeypatch.setattr(integration, "_PROFILER", profiler)
+    layer = torch.nn.Module()
+    layer.layer_number = 1
+    layer.self_attention = torch.nn.Linear(2, 2)
+    weight = weakref.ref(layer.self_attention.weight)
+    integration.straggler_timers("train", [layer], 1)
+    del layer
+    assert weight() is not None
+    integration.release_straggler_profiler()
+    assert weight() is None
+    assert integration.straggler_timers("train") is None
 
 
 def test_scalars_arrive_when_a_window_closes_and_carry_its_rollout_range():

@@ -219,7 +219,7 @@ class Controller:
         self._fault_events = fault_events
         self._fault_recovery = fault_recovery
         self.config = config
-        configure_hot_tune(config)
+        self._replay_snapshot = configure_hot_tune(config)
         if getattr(config, "train_backend", None) == "fsdp_turbo":
             from relax.backends.fsdp_turbo.checkpoint_metadata import remember_initial_load_policy
 
@@ -1928,6 +1928,8 @@ class Controller:
         try:
             self._shutdown_services()
         finally:
+            if snapshot := getattr(self, "_replay_snapshot", None):
+                snapshot.cleanup()
             try:
                 self._close_data_system()
             except Exception as e:

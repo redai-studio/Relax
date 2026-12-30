@@ -13,6 +13,7 @@ import os
 import sys
 import tempfile
 from argparse import Namespace
+from pathlib import Path
 from types import ModuleType
 from unittest.mock import MagicMock
 
@@ -94,10 +95,8 @@ class TestDataSourceIntegration:
         assert source.spec_generations == [record]
         assert source.spec_info.spec_accept_token_num == 1
 
-    @pytest.mark.parametrize("streaming", [False, True])
-    def test_cursor_identity_checks_data_and_order_before_restoring(self, tmp_path, data_source_module, streaming):
-        from relax.engine.rollout.base_types import DatasetStateMismatchError
-
+    @pytest.fixture(params=[False, True])
+    def cursor_args(self, tmp_path, request):
         manifest = tmp_path / "prompts.jsonl"
         manifest.write_text("".join(json.dumps({"text": x}) + "\n" for x in ("A", "B", "C", "D")))
         args = Namespace(
@@ -105,7 +104,7 @@ class TestDataSourceIntegration:
             rollout_global_dataset=True,
             hf_checkpoint=None,
             dump_details=None,
-            use_streaming_dataset=streaming,
+            use_streaming_dataset=request.param,
             rollout_max_prompt_len=None,
             input_key="text",
             multimodal_keys=None,
@@ -130,6 +129,25 @@ class TestDataSourceIntegration:
             prefetch_max_cached=256,
             prefetch_num_workers=1,
         )
+        return args
+
+    def test_actor_replay_rewinds_shuffled_epoch_and_discards_carryover(self, cursor_args, data_source_module):
+        cursor_args.buffer_filter_path = None
+        source = data_source_module.RolloutDataSourceWithBuffer(cursor_args)
+
+        def prefix():
+            return [(s.prompt, s.group_index, s.index) for group in source.get_samples(3) for s in group]
+
+        expected = prefix()
+        source.buffer.extend(source.get_samples(3))
+        source.rewind_for_actor_replay()
+        assert prefix() == expected
+
+    def test_cursor_identity_checks_data_and_order_before_restoring(self, cursor_args, data_source_module):
+        from relax.engine.rollout.base_types import DatasetStateMismatchError
+
+        args = cursor_args
+        manifest = Path(args.prompt_data)
         original = data_source_module.RolloutDataSource(args)
         original.get_samples(1)
         original.save(0)

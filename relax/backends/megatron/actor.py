@@ -50,7 +50,7 @@ from relax.engine.sft.runtime import (
     should_skip_sft_weight_management,
 )
 from relax.hot_tune import operators
-from relax.hot_tune.megatron.parallel.state import ParallelTrial
+from relax.hot_tune.megatron.parallel.state import ParallelTrial, replay_steps, snapshot_directory
 from relax.hot_tune.mode import maintenance_id
 from relax.models import load_training_hf_config
 from relax.utils import device as device_utils
@@ -296,6 +296,8 @@ def _should_pause_sft_lookahead(args: Namespace, rollout_id: int) -> bool:
     """Avoid retaining the next prefetched window across memory-heavy step
     boundaries."""
     next_rollout_id = rollout_id + 1
+    if (window := replay_steps(args)) and next_rollout_id % window == 0:
+        return True
     should_save_after_step = should_save_checkpoint(args, next_rollout_id)
     completed_steps = evaluation_step_for_rollout(args, rollout_id)
     return (
@@ -546,7 +548,8 @@ class MegatronTrainRayActor(TrainRayActor):
         self._sft_image_prefetch = SFTImagePrefetch(
             self.args, partial(fetch_data_from_transfer_queue, tq_client=self.data_system_client)
         )
-        if is_megatron_main_rank():
+        self._tracking_initialized = is_megatron_main_rank()
+        if self._tracking_initialized:
             init_tracking(args, primary=False)
 
         self.prof = TrainProfiler(args)
@@ -590,8 +593,13 @@ class MegatronTrainRayActor(TrainRayActor):
         restart_version = getattr(args, "_actor_weight_version", None)
         if restart_version is not None and not resumed_from_megatron:
             raise RuntimeError("Actor restart requires a native checkpoint, refusing an HF fallback")
+        self._initial_weights = None
+        if role == "actor" and snapshot_directory(args):
+            from relax.hot_tune.megatron.parallel.snapshot import InitialWeights
+
+            self._initial_weights = InitialWeights(args)
         self.model, self.optimizer, self.opt_param_scheduler, loaded_rollout_id = initialize_model_and_optimizer(
-            args, role
+            args, role, initial_weights=self._initial_weights
         )
         self._sft_update_session = None
         if role == "actor" and getattr(args, "sft_updates", None) is not None:
@@ -2707,6 +2715,8 @@ class MegatronTrainRayActor(TrainRayActor):
         """
         if self.args.offload_train:
             self.wake_up()
+        if trial := getattr(self.args, "_sft_trial", None):
+            trial.begin_step()
         logger.info(f"start to get rollout_id: {rollout_id} data from transfer queue for train_hybrid.")
         dp_size = mpu.get_data_parallel_world_size(with_context_parallel=False)
         plan = build_rollout_minibatch_plan(self.args, dp_size)
@@ -2942,6 +2952,26 @@ class MegatronTrainRayActor(TrainRayActor):
             rollout_data, mpu.get_data_parallel_group(with_context_parallel=False), include_response_lens=True
         )
         log_perf_data(rollout_id, self.args, flops_counter=self.flops_counter)
+
+    def release_sft_state(self) -> dict[str, int]:
+        from relax.hot_tune.megatron.parallel.worker import release_training_state
+
+        return release_training_state(self, keep_groups=True)
+
+    def rebuild_sft_state(self, args: Namespace) -> dict:
+        from relax.hot_tune.megatron.parallel.worker import rebuild_training_state
+
+        rebuild_training_state(self, args)
+        self._sft_update_session.drain_device()
+        return self.sft_topology_snapshot()
+
+    def rebuild_rl_state(self, args: Namespace) -> dict:
+        from relax.hot_tune.megatron.parallel.worker import rebuild_rl_state
+
+        return rebuild_rl_state(self, args)
+
+    def replay_optimizer_updated(self) -> bool:
+        return self.args._sft_trial.optimizer_ok is True
 
     def sft_topology_snapshot(self) -> dict:
         from relax.hot_tune.megatron.parallel.worker import topology_snapshot
@@ -3920,7 +3950,9 @@ class MegatronTrainRayActor(TrainRayActor):
         if partition_id is None:
             partition_id = sft_partition_id(self.args, rollout_id)
         sampling_config = _sampling_config(self.args, task_name)
-        if getattr(self.args, "_actor_weight_version", None) is not None:
+        if getattr(self.args, "_actor_weight_version", None) is not None or getattr(
+            self.args, "_actor_replay_directory", None
+        ):
             sampling_config["training_dp_size"] = mpu.get_data_parallel_world_size(with_context_parallel=False)
         # Skip the PP broadcast when PP world size is 1: it's a self-broadcast
         # but still pays the full pickle cost on every TP rank-0 fetcher

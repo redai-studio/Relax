@@ -66,6 +66,22 @@ PYTHONPATH="$PWD" python3 "$SFT/update.py" "$CONTROL" --rollback operator \
 PYTHONPATH="$PWD" python3 "$SFT/update.py" "$CONTROL" layout --candidate '{"tp":1,"pp":2,"cp":1}'
 ```
 
+### 从相同初态比较 Actor 配置
+
+仅在独立性能试验中使用。应用和回退都会丢弃当前训练权重、优化器和调度器状态。以下示例每三步从数据集起点重新取数，在窗口之间处理切换请求。没有切换请求时只回卷数据，模型继续训练。
+
+```yaml
+hot_tune:
+  mode: benchmark
+sft_updates:
+  directory: update-control
+  parallel_topology:
+    replay_steps: 3
+    snapshot_directory: /path/to/empty-job-directory
+```
+
+从第 0 步启动 Megatron BF16 DDP，关闭异步预打包、`resident_reset`、FP8 参数存储和备用 worker。先创建本次作业独占的空目录，预留一份完整的初始权重空间。多机使用所有 rank 可见、支持共享可写 mmap 和文件锁的同一路径。第一次从 HF 加载后写入快照，后续按新布局读取分片。只设置 `replay_steps` 时仍替换训练进程并从 HF 加载。数据预处理每个窗口都会重做，随机增强可能产生差异。
+
 ## GRPO
 
 按 [DAPO Math 快速开始](../../docs/zh/guide/quick-start.md)准备模型和数据。[GRPO YAML](./rollout-updates/benchmark.yaml) 默认演示全异步训练时调整 Rollout TP。要在正式训练中调并发，先把 `hot_tune.mode` 改为 `runtime`，保持算子和诊断选项关闭。作业启动后不能切换模式。
@@ -93,5 +109,21 @@ PYTHONPATH="$PWD" python3 "$CLIENT" "$CONTROL" --tp 2 --rollback
 ```
 
 TP 切换会排空请求、分批替换副本、同步权重并检查生成结果。核对 `applied` 和 `rolled_back` 回执中的 `layout`、`active_revision` 和 `elapsed_seconds`。并发变更按计划回执的 `boundary` 在推权准备或下一批生成前生效。若收到 HTTP 409 和 `RUNTIME_GUARANTEE_UNAVAILABLE`，请求未入队。
+
+### 只重建训练 Actor
+
+在从 HF 初态启动的 Megatron BF16 DDP hybrid 或 colocated 作业中，使用以下配置并通过 [Actor 的角色重配置接口](./http-api.md#改配置并重启角色)提交候选。为作业选择独占的控制目录和维护标识，快照存放在控制目录下。多机存储要求与 SFT 相同。
+
+```yaml
+hot_tune:
+  mode: benchmark
+  directory: /path/to/job-control
+  maintenance_id: grpo-replay
+  actor_replay: true
+```
+
+应用和回退都会丢弃训练进度。Rollout 保留进程，暂停采样并重置数据源，收到新权重后重新采样。自定义数据源需实现 `rewind_for_actor_replay`。同一批提示可能生成不同的回答。需要从 checkpoint 续训时保持 `actor_replay` 关闭。
+
+从同一个训练步边界计时，`seconds.boundary_to_ready` 表示所有训练 rank 就绪，`boundary_to_resume` 表示允许继续采样。再次查询执行回执，等到 `boundary_to_update` 出现后再记录首次成功更新。
 
 [能力矩阵](./README.md) · [HTTP API](./http-api.md)

@@ -337,6 +337,41 @@ def _maintenance_config(mode: str):
     )
 
 
+def test_actor_replay_skips_checkpoint_and_waits_for_first_update(tmp_path):
+    from relax.hot_tune.mode import HotTuneConfig, HotTuneMode
+
+    config = _maintenance_config("hybrid")
+    config._hot_tune = HotTuneConfig(HotTuneMode.BENCHMARK, tmp_path, actor_replay=True)
+    state = _source()["InferenceRecoveryState"](False)
+    state.enable_maintenance(["actor"], actor_config=config)
+    state.rollout_ready(10)
+    assert state.enter("actor", 0, 0)
+    state.leave("actor")
+    request = state.lifecycle_request
+    body = dict(target="role.reconfigure", candidate={"pipeline_model_parallel_size": 2}, expected_revision=0)
+    plan = request("actor", "plan", body)
+    assert not request("actor", "status", plan)["plan"]["checkpoint_required"]
+    update = request("actor", "apply", dict(plan_id=plan["id"], expected_revision=0))
+    state.mark_stopped("actor")
+    assert state.control("actor")["actor_replay"]
+    state.replay_ready(1, [])
+    generation = state.resume(1)
+    with pytest.raises(RuntimeError, match="first Actor training step"):
+        request("actor", "rollback", dict(update, expected_revision=1))
+    assert state.enter("actor", 1, generation)
+    state.replay_updated(1)
+    state.leave("actor")
+    receipt = request("actor", "status", update)
+    times = receipt["seconds"]
+    assert times["boundary_to_ready"] <= times["boundary_to_resume"] <= times["boundary_to_update"]
+    rollback = request("actor", "rollback", dict(update, expected_revision=1))
+    state.mark_stopped("actor")
+    assert state.control("actor")["overrides"] == {}
+    state.replay_ready(2, [])
+    state.resume(2)
+    assert request("actor", "status", rollback)["phase"] == "rolled_back"
+
+
 def test_role_reconfigure_validates_combined_layout_and_budget():
     from relax.hot_tune.reconfigure import plan_rebuild
 
@@ -384,10 +419,12 @@ def test_maintenance_releases_both_inboxes_after_partial_write(tmp_path, monkeyp
     assert not rollout.read().get("maintenance") and not training.read().get("maintenance")
 
 
-def test_role_reconfigure_restarts_actor_with_pp_and_restores_previous_settings():
+@pytest.mark.parametrize("mode", ["hybrid", "colocate"])
+def test_role_reconfigure_restarts_actor_with_pp_and_restores_previous_settings(mode):
     from relax.hot_tune.reconfigure import deployment_config
 
-    config = _maintenance_config("hybrid")
+    config = _maintenance_config(mode)
+    config.bias_dropout_fusion = True
     state = _source()["InferenceRecoveryState"](False)
     state.enable_maintenance(["actor"], actor_config=config)
     state.rollout_ready(10)
@@ -396,7 +433,7 @@ def test_role_reconfigure_restarts_actor_with_pp_and_restores_previous_settings(
     request = state.lifecycle_request
     body = dict(
         target="role.reconfigure",
-        candidate={"pipeline_model_parallel_size": 2, "max_tokens_per_gpu": 2048},
+        candidate={"pipeline_model_parallel_size": 2, "max_tokens_per_gpu": 2048, "bias_dropout_fusion": False},
         expected_revision=0,
     )
     with pytest.raises(ValueError, match="fully-reshardable"):
@@ -411,6 +448,7 @@ def test_role_reconfigure_restarts_actor_with_pp_and_restores_previous_settings(
     start = state.control("actor")
     fresh = deployment_config(config, start["overrides"])
     assert (fresh.pipeline_model_parallel_size, fresh.data_parallel_size, fresh.max_tokens_per_gpu) == (2, 2, 2048)
+    assert fresh.bias_dropout_fusion is False and config.bias_dropout_fusion is True
     assert (config.pipeline_model_parallel_size, config.data_parallel_size, config.max_tokens_per_gpu) == (1, 4, 4096)
     state.resume(1)
     receipt = request("actor", "status", update)
@@ -426,6 +464,7 @@ def test_role_reconfigure_restarts_actor_with_pp_and_restores_previous_settings(
     start = state.control("actor")
     restored = deployment_config(config, start["overrides"])
     assert (restored.pipeline_model_parallel_size, restored.max_tokens_per_gpu) == (1, 4096)
+    assert restored.bias_dropout_fusion is True
     state.resume(2)
     assert request("actor", "status", rollback)["phase"] == "rolled_back"
     assert request("actor", "snapshot", {})["active_config_id"] is None
