@@ -15,6 +15,7 @@ import httpx
 import ray
 
 from relax.backends.sglang.admin_auth import get_engine_admin_headers
+from relax.backends.sglang.genrm_router import GenRMRoute
 from relax.core.node_group_affinity import genrm_elastic_enabled
 from relax.utils.chat_template import encode_generation_ids
 from relax.utils.genrm_client import (
@@ -47,10 +48,10 @@ class PartialGenRM:
         self.args = args
         self.state = state
         self.tokenizers: dict[str, Any] = {}
-        self.engine_urls: dict[str, list[str]] = {}
+        self.routes: dict[str, GenRMRoute] = {}
+        self._discovery: dict[str, asyncio.Lock] = {}
         self.managers: dict[str, Any] = {}
-        self.next_engine: dict[str, int] = {}
-        self.active: dict[str, str] = {}
+        self.active: dict[str, tuple[str, ...]] = {}
         self._transport_aborts: set[int] = set()
         self._elastic = genrm_elastic_enabled(args)
         self._client: httpx.AsyncClient | None = None
@@ -82,9 +83,8 @@ class PartialGenRM:
         return cls(args, state)
 
     def reset_step(self) -> None:
-        self.engine_urls.clear()
+        self.routes.clear()
         self.managers.clear()
-        self.next_engine.clear()
         self._transport_aborts.clear()
 
     def transport_failed(self, group: list[Sample]) -> bool:
@@ -160,21 +160,21 @@ class PartialGenRM:
             self.tokenizers[key] = load_tokenizer(spec["model_path"], trust_remote_code=True)
         return self.tokenizers[key]
 
-    async def _get_engine_urls(self, key: str) -> list[str]:
-        if key not in self.engine_urls:
-            hosts_ports = await self._get_manager(key).get_engine_hosts_ports.remote()
-            urls = [f"http://{host}:{port}" for host, port in hosts_ports]
-            if not urls:
-                raise RuntimeError(f"No GenRM engines available for route_key={key!r}")
-            self.engine_urls[key] = urls
-        return self.engine_urls[key]
+    async def _get_route(self, key: str) -> GenRMRoute:
+        async with self._discovery.setdefault(key, asyncio.Lock()):
+            if key not in self.routes:
+                self.routes[key] = await self._get_manager(key).get_genrm_route.remote()
+            return self.routes[key]
 
     def _get_manager(self, key: str) -> Any:
         if key not in self.managers:
             self.managers[key] = ray.get_actor(genrm_manager_names(self.args)[key])
         return self.managers[key]
 
-    async def _send(self, url: str, request_id: str, payload: dict, lease: GenRMLease | None = None) -> dict:
+    async def _send(self, target: GenRMRoute | GenRMLease, payload: dict) -> dict:
+        lease = target if isinstance(target, GenRMLease) else None
+        request_id = lease.request_id if lease else uuid4().hex
+        url = target.url
         self._check_abort()
         if self._client is None:
             concurrency = self.args.reward_max_concurrency or 64
@@ -190,7 +190,10 @@ class PartialGenRM:
                 trust_env=False,
                 event_hooks={"request": [trace_genrm_request]},
             )
-        self.active[request_id] = url
+        # Only the native router knows which head accepted a non-leased request.
+        self.active[request_id] = target.engine_urls if isinstance(target, GenRMRoute) else (url,)
+        headers = target.headers() if isinstance(target, GenRMRoute) else {}
+        headers["x-relax-genrm-rid"] = request_id
         request = begin_request(url, lease.rank if lease else None)
         result = None
         try:
@@ -206,7 +209,7 @@ class PartialGenRM:
                     f"{url}/generate",
                     {**payload, "rid": request_id},
                     max_retries=1,
-                    headers={"x-relax-genrm-rid": request_id},
+                    headers=headers,
                 )
                 if lease is None:
                     result = await post
@@ -235,15 +238,20 @@ class PartialGenRM:
         if self._elastic:
             try:
                 async with genrm_request_lease(self._get_manager(key), with_rank=True) as lease:
-                    return await self._send(lease.url, lease.request_id, payload, lease)
+                    return await self._send(lease, payload)
             except (GenRMInterrupted, httpx.NetworkError, httpx.RemoteProtocolError, httpx.TimeoutException) as error:
                 # An eviction can break the connection before the manager's next
                 # poll. The lease has already fenced any uncertain delivery.
                 raise PartialGenRMAborted from error
-        urls = await self._get_engine_urls(key)
-        engine_index = self.next_engine.get(key, 0) % len(urls)
-        self.next_engine[key] = engine_index + 1
-        return await self._send(urls[engine_index], uuid4().hex, payload)
+        route = await self._get_route(key)
+        try:
+            return await self._send(route, payload)
+        except (httpx.TransportError, httpx.HTTPStatusError) as error:
+            if isinstance(error, httpx.HTTPStatusError) and not route.inactive(error.response):
+                raise
+            if self.routes.get(key) is route:
+                del self.routes[key]
+            raise
 
     def _check_abort(self) -> None:
         if self.state.abort_event.is_set():
@@ -350,7 +358,7 @@ class PartialGenRM:
         abort_headers = get_engine_admin_headers(self.args)
         async with httpx.AsyncClient(timeout=10, trust_env=False) as control_client:
             while self.active:
-                requests = list(self.active.items())
+                requests = [(rid, url) for rid, urls in self.active.items() for url in urls]
                 results = await asyncio.gather(
                     *(
                         _post(

@@ -105,7 +105,7 @@ def run_rollout(monkeypatch: pytest.MonkeyPatch) -> Callable:
         async def completed(group: Group) -> Group:
             return group
 
-        def submit(groups: list[Group]) -> None:
+        def submit(_args: Namespace, groups: list[Group]) -> None:
             state.remaining_batch_size += len(groups)
             generate = generate_group or completed
             state.pendings.update(asyncio.create_task(generate(group)) for group in groups)

@@ -233,8 +233,8 @@ def _shutdown_process_case(module, zombie):
         assert receiver.poll(2), "Server did not publish its child"
         child = psutil.Process(receiver.recv())
 
-        def terminate_owned_tree(pid):
-            assert pid == process.pid
+        def terminate_owned_tree(owned, *, timeout):
+            assert owned is process
             if zombie:
                 child.kill()
             process.kill()
@@ -247,14 +247,13 @@ def _shutdown_process_case(module, zombie):
                 time.sleep(0.01)
             assert child.is_running()  # psutil also reports this for real zombies.
 
-        engine = module.SGLangEngine.__new__(module.SGLangEngine)
-        engine.args = SimpleNamespace(rollout_external=False)
+        engine = module.SGLangEngine(SimpleNamespace(rollout_external=False), rank=0)
         engine.process = process
         engine.server_host, engine.server_port = "127.0.0.1", 0
         engine.unregister_from_router = lambda **_kwargs: None
-        # Isolate the vendor kill boundary using actual signals and ownership;
+        # Isolate the process shutdown boundary using actual signals and ownership;
         # process discovery, status, wait_procs and the product method are real.
-        module.kill_process_tree = terminate_owned_tree
+        module.stop_server_process = terminate_owned_tree
         try:
             if zombie:
                 engine.shutdown_for_recovery(timeout=0.1)
@@ -333,7 +332,7 @@ def test_launch_server_process_only_waits_for_ungated_head(monkeypatch, sglang_e
 
     multiprocessing.set_start_method.assert_called_once_with("spawn", force=True)
     multiprocessing.Process.assert_called_once_with(
-        target=module._launch_server_with_patches, args=(server_args, 123, False, gate, False)
+        target=module._launch_server_with_patches, args=(server_args, 123, False, gate, False, None)
     )
     process.start.assert_called_once_with()
     if node_rank == 0 and not gated:
@@ -384,7 +383,8 @@ def test_launch_server_process_uses_env_admin_key_for_health_flush(monkeypatch, 
 
     module.launch_server_process(server_args)
 
-    assert wait.call_args.kwargs["api_key"] == "env-admin-key"
+    assert wait.call_args.kwargs["api_key"] == "api-key"
+    assert wait.call_args.kwargs["admin_api_key"] == "env-admin-key"
 
 
 @pytest.mark.parametrize(
@@ -828,8 +828,7 @@ def test_genrm_launch_respects_instance_config(
         "engram_config": {"placement": "gpu"},
         "env_vars": {"SGLANG_EXTERNAL_MODEL_PACKAGE": "judge.package", "SGLANG_DSV4_FP4_EXPERTS": "1"},
     }
-    engine = object.__new__(module.GenRMEngine)
-    engine.args = SimpleNamespace(
+    args = SimpleNamespace(
         genrm_num_gpus_per_engine=8,
         enable_mtp_training=False,
         warm_hf_checkpoint_page_cache=False,
@@ -850,8 +849,7 @@ def test_genrm_launch_respects_instance_config(
         sglang_external_model_package="policy.package",
         sglang_load_format="dummy",
     )
-    engine.rank = engine.base_gpu_id = 0
-    engine.worker_type = "regular"
+    engine = module.GenRMEngine(args, rank=0, base_gpu_id=0)
     engine.init("127.0.0.1:1234", 1235, 1236, host="127.0.0.1")
 
     (server_args,) = launch.call_args.args
@@ -1005,8 +1003,9 @@ def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engi
     monkeypatch.setattr(sys.modules["sglang.srt.utils"], "kill_itself_when_parent_died", lambda: None, raising=False)
     process = SimpleNamespace(pid=123, is_alive=lambda: False)
 
-    def launch(server_args, *, reference_publication=False, launch_gate=None):
+    def launch(server_args, *, reference_publication=False, launch_gate=None, on_started, **kwargs):
         assert launch_gate is None
+        on_started(process)
         server_args.nnodes = 1
         module._launch_server_with_patches(server_args, module.os.getppid(), reference_publication)
         return process
@@ -1909,7 +1908,8 @@ def test_external_engine_diagnostics_do_not_disclose_credentials(monkeypatch, sg
         else:
             engine._init_external(expected, ["model_path"])
     assert secret not in caplog.text and actual_secret not in caplog.text
-    assert health.call_args.kwargs["api_key"] == secret
+    assert health.call_args.kwargs["api_key"] == actual_secret
+    assert health.call_args.kwargs["admin_api_key"] == secret
     assert module.requests.get.call_args.kwargs["headers"] == {"Authorization": f"Bearer {actual_secret}"}
     if not mismatch:
         engine.node_rank = 0
@@ -2088,3 +2088,61 @@ def test_frozen_ple_rejects_incompatible_policy_before_launch(sglang_engine_modu
     server_args = {"load_format": "auto", "enable_weights_cpu_backup": True, "model_path": str(tmp_path)}
     with pytest.raises(ValueError, match=error):
         engine._init_normal(server_args | override)
+
+
+@pytest.mark.parametrize("turbo_config", ["present", None])
+def test_debug_rollout_only_applies_turbo_override_only_with_config(
+    monkeypatch, sglang_engine_module, tmp_path, turbo_config
+):
+    # Dropping the launch script's --sglang-json-model-override-args left the
+    # engine's Turbo-config recomputation as the only override source; a
+    # rollout-only debug launch that explicitly passes --turbo-config must
+    # still apply it, while the config-less debug path stays untouched.
+    module = sglang_engine_module
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_exp"}))
+    args = SimpleNamespace(
+        hf_checkpoint=str(tmp_path),
+        teacher_hf_checkpoint=str(tmp_path),
+        sglang_router_ip=None,
+        sglang_router_port=None,
+        rollout_external=False,
+        opd_teacher_delta_dir=None,
+        loss_type="policy_loss",
+        sft_predict_interval=None,
+        debug_rollout_only=True,
+        lora_rank=0,
+        lora_merge_mode=False,
+        train_backend="fsdp_turbo",
+        optimize_routing_replay=False,
+        sglang_external_model_package=None,
+        warm_hf_checkpoint_page_cache=False,
+        turbo_config=str(tmp_path / "turbo.yaml") if turbo_config else None,
+    )
+    server_args = dict(
+        host="localhost", port=1234, node_rank=0, model_path=str(tmp_path), load_format="auto", dp_size=1
+    )
+    engine = module.SGLangEngine(args, rank=0)
+    monkeypatch.setattr(module, "_compute_server_args", lambda *a, **k: (server_args, []))
+    monkeypatch.setattr(engine, "get_pid_and_node_id", lambda: {}, raising=False)
+    monkeypatch.setattr(module, "resolve_s3_model_metadata_to_shm", lambda path, _args: path)
+    captured = {}
+
+    def fake_override(config_path, model_path, existing=None):
+        captured["config"] = config_path
+        return '{"num_hidden_layers": 2}'
+
+    monkeypatch.setattr("relax.backends.fsdp_turbo.turbo_config_utils.get_turbo_sglang_model_override", fake_override)
+    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+    monkeypatch.setattr(module, "ServerArgs", SimpleNamespace)
+    launched = {}
+    monkeypatch.setattr(module, "launch_server_process", lambda server, **kwargs: launched.update(vars(server)))
+    engine.init(
+        "localhost:8000", 8001, 8002, host="localhost", skip_router_registration=True, skip_dcs_registration=True
+    )
+
+    if turbo_config:
+        assert captured["config"] == str(tmp_path / "turbo.yaml")
+        assert launched["json_model_override_args"] == '{"num_hidden_layers": 2}'
+    else:
+        assert not captured
+        assert "json_model_override_args" not in launched

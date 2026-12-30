@@ -95,7 +95,7 @@ def test_chunked_grpo_main_head_loss_and_gradients(monkeypatch, cp_size, cp_rank
         opd_token_selection=None,
         eps_clip=0.2,
         eps_clip_high=0.2,
-        sft_logits_chunk_size=3,
+        log_probs_chunk_size=3,
         entropy_coef=entropy_coef,
         overlap_grad_reduce=True,
         recompute_loss_function=False,
@@ -125,7 +125,6 @@ def test_chunked_grpo_main_head_loss_and_gradients(monkeypatch, cp_size, cp_rank
         call_sizes.append(states.size(0))
         return F.linear(states.float(), weight).bfloat16(), None
 
-    head._relax_grpo_response_head = True
     head._relax_chunked_grad_overlap_safe = True
 
     def unexpected_fused_ce(*_):
@@ -164,7 +163,7 @@ def test_chunked_grpo_main_head_loss_and_gradients(monkeypatch, cp_size, cp_rank
     )
     torch.testing.assert_close(got_loss, want_loss, rtol=0, atol=0)
     torch.testing.assert_close(got_metrics, want_metrics, rtol=0, atol=0)
-    assert max(call_sizes) <= args.sft_logits_chunk_size
+    assert max(call_sizes) <= args.log_probs_chunk_size
     assert sum(call_sizes) == max(1, token_count)
     got_loss.backward()
     want_loss.backward()
@@ -174,7 +173,6 @@ def test_chunked_grpo_main_head_loss_and_gradients(monkeypatch, cp_size, cp_rank
 
 
 def test_chunked_grpo_main_bypass_preserves_detached_mtp_calls(monkeypatch):
-    use_head = training._use_grpo_response_head
     args = _args(
         advantage_estimator="grpo",
         bf16=True,
@@ -183,12 +181,12 @@ def test_chunked_grpo_main_bypass_preserves_detached_mtp_calls(monkeypatch):
         mtp_detach_paths=("lm-head",),
         untie_embeddings_and_output_weights=True,
     )
-    monkeypatch.delenv("RELAX_GRPO_CHUNKED_LM_HEAD", raising=False)
-    assert not use_head(args)
-    monkeypatch.setenv("RELAX_GRPO_CHUNKED_LM_HEAD", "1")
-    assert use_head(args)
+    monkeypatch.delenv("RELAX_RL_SELECTIVE_LOGITS", raising=False)
+    assert not training._resolve_rl_selective_logits(args, "actor")
+    monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", "1")
+    assert training._resolve_rl_selective_logits(args, "actor")
     with pytest.raises(ValueError, match="detach"):
-        use_head(_args(**(vars(args) | {"mtp_detach_paths": ()})))
+        training._resolve_rl_selective_logits(_args(**(vars(args) | {"mtp_detach_paths": ()})), "actor")
 
     class Head(torch.nn.Linear):
         sequence_parallel = False
@@ -207,9 +205,20 @@ def test_chunked_grpo_main_bypass_preserves_detached_mtp_calls(monkeypatch):
             assert mtp_logits.shape == (5 - start, 1, 7)
         passthrough, _ = head(hidden)
         assert passthrough is hidden
-    assert project._relax_grpo_response_head
     main_logits, _ = project(hidden[:2])
     torch.testing.assert_close(main_logits, head(hidden[:2])[0], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("last_pp_rank", [False, True])
+def test_grpo_non_output_chunk_keeps_hidden_states(monkeypatch, last_pp_rank):
+    monkeypatch.setattr(training.mpu, "is_pipeline_last_stage", lambda: last_pp_rank)
+    stage = torch.nn.Module()
+    stage.post_process = False  # An earlier VPP chunk can live on the last physical rank.
+    stage.output_layer = torch.nn.Identity()
+    hidden = torch.randn(4, 1, 8, requires_grad=True)
+    with training._bypass_output_layer(stage, grpo_response_head=True) as project:
+        assert project is None
+        assert stage.output_layer(hidden) is hidden
 
 
 def test_supports_fp32_output_inspects_wrapper_stack_and_language_model():
@@ -270,6 +279,7 @@ def test_forward_only_skips_fp32_output_for_models_without_parameter(monkeypatch
         seq_length=4,
         use_dynamic_batch_size=False,
         use_rollout_entropy=False,
+        rl_selective_logits=False,
     )
     batch = dict(
         unconcat_tokens=[torch.tensor([0, 1, 2])],
@@ -315,16 +325,18 @@ def test_forward_only_skips_fp32_output_for_models_without_parameter(monkeypatch
         seen_dtypes.append(logits.dtype)
         return torch.empty(0), {"ok": [torch.ones(1)]}
 
-    monkeypatch.setattr(training, "get_log_probs_and_entropy", score)
     monkeypatch.setattr(training, "get_batch", lambda *a, **kw: batch)
     monkeypatch.setattr(training, "get_model_config", lambda m: SimpleNamespace(timers=None, fp8=None))
     monkeypatch.setattr(training.mpu, "is_pipeline_last_stage", lambda: True)
 
-    for model, expected_dtype in [
-        (StrictModel(), torch.float32),
-        (VLStrictModel(), torch.float32),
-        (Float16StrictModel(), torch.bfloat16),
+    for model, replay, prefix, expected_dtype in [
+        (StrictModel(), False, "", torch.float32),
+        (VLStrictModel(), False, "", torch.float32),
+        (Float16StrictModel(), False, "", torch.bfloat16),
+        (Float16StrictModel(), True, "", torch.float32),
+        (Float16StrictModel(), True, "ref_", torch.bfloat16),
     ]:
+        args.use_rollout_sampling_replay = replay
         iterator = Iterator()
 
         def cpu_schedule(**kwargs):
@@ -334,10 +346,12 @@ def test_forward_only_skips_fp32_output_for_models_without_parameter(monkeypatch
 
         monkeypatch.setattr(training, "get_forward_backward_func", lambda: cpu_schedule)
         seen_dtypes.clear()
-        training.forward_only(score, args, [model], [iterator], [1], per_sample_output=False)
+        training.forward_only(
+            score, args, [model], [iterator], [1], store_prefix=prefix, per_sample_output=False, policy_log_probs=True
+        )
         assert seen_dtypes == [expected_dtype]
         if isinstance(model, Float16StrictModel):
-            assert model.seen_fp32_output == [False]
+            assert model.seen_fp32_output == [expected_dtype == torch.float32]
 
 
 def test_chunked_mtp_lora_sp_guard_covers_grpo_only_opt_in(monkeypatch):
@@ -363,14 +377,16 @@ def test_chunked_mtp_lora_sp_guard_covers_grpo_only_opt_in(monkeypatch):
         use_opd=False,
         mtp_only_training=False,
         cross_entropy_loss_fusion=False,
+        rl_selective_logits=False,
+        recompute_loss_function=False,
     )
-    monkeypatch.delenv("RELAX_GRPO_CHUNKED_LM_HEAD", raising=False)
+    monkeypatch.delenv("RELAX_RL_SELECTIVE_LOGITS", raising=False)
     monkeypatch.delenv("RELAX_GRPO_CHUNKED_MTP_LOSS", raising=False)
-    training._validate_chunked_mtp_lora_head(args, [chunk])
+    training.synchronize_model_setup(args, training._chunked_head_error(args, [chunk]))
 
     monkeypatch.setenv("RELAX_GRPO_CHUNKED_MTP_LOSS", "1")
     with pytest.raises(ValueError, match="without LoRA"):
-        training._validate_chunked_mtp_lora_head(args, [chunk])
+        training.synchronize_model_setup(args, training._chunked_head_error(args, [chunk]))
 
     config.mtp_loss_type = "e2e_tv"
-    training._validate_chunked_mtp_lora_head(args, [chunk])
+    training.synchronize_model_setup(args, training._chunked_head_error(args, [chunk]))
