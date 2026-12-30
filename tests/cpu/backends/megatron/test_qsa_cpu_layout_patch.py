@@ -49,6 +49,17 @@ def _packed(metadata, lengths):
     return packed, boundaries
 
 
+def test_qsa_pool_selected_offsets_preserve_packed_document_coordinates(monkeypatch):
+    from relax.models.qwen3_8.qsa_pool import _block_indices
+
+    monkeypatch.setenv("RELAX_ADAPTIVE_OFFLOAD_DMA_ONLY", "0")
+    # Uneven block counts, an empty document, no complete blocks and zero columns.
+    valid = torch.tensor([[True, False, False], [False] * 3, [True, True, False]])
+    for mask in (valid, valid[1:2], valid[:, :0]):
+        doc, block = _block_indices(mask, use_sm=True)
+        torch.testing.assert_close(torch.stack((doc, block), dim=1), torch.nonzero(mask))
+
+
 def test_binding_invalidates_mutation_and_replacement_and_rebinds_copy(modules):
     metadata, _ = modules
     packed, _ = _packed(metadata, (4, 8))

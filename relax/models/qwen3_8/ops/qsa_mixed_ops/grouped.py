@@ -123,16 +123,6 @@ def _backward(
     tl.store(DQ + qptr, dq, h[:, None] < G)
 
 
-def _grouped_forward(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, indices: torch.Tensor, params: dict, launch: dict
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return the full-precision local results consumed by both backward implementations."""
-    out = torch.empty_like(q, dtype=torch.float32)
-    lse = torch.empty(q.shape[:2], device=q.device, dtype=torch.float32)
-    _forward[(q.shape[0], k.shape[1])](q, k, v, indices, out, lse, **params, **launch)
-    return out, lse
-
-
 class _Grouped(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, v, indices, scale, bf16_products=False, block_k=32, gradient_group=None):
@@ -153,8 +143,10 @@ class _Grouped(torch.autograd.Function):
             SCALE=scale,
             BF16_PRODUCTS=bf16_products,
         )
+        out = torch.empty(q.shape, device=q.device, dtype=torch.float32)
+        lse = torch.empty((t, hq), device=q.device, dtype=torch.float32)
         launch = dict(num_warps=4, num_stages=1 if bf16_products else 3)
-        out, lse = _grouped_forward(q, k, v, indices, params, launch)
+        _forward[(t, hk)](q, k, v, indices, out, lse, **params, **launch)
         ctx.save_for_backward(q, k, v, indices, out, lse)
         ctx.gradient_group = gradient_group
         backward_block_k = int(os.environ.get("RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K", str(block_k)))

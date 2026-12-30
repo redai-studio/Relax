@@ -11,11 +11,6 @@ Key = tuple[int, str]
 MIB = 1 << 20
 
 
-def resident_gain(mib: float, replay_ms: float, *, d2d_ms_per_mib: float, copies: int = 1) -> float:
-    """One timed device copy already includes both the read and the write."""
-    return replay_ms - copies * mib * d2d_ms_per_mib
-
-
 def net_gain(mib: float, gain: float, speeds: tuple[float, float]) -> float:
     """Apply the PCIe margin to the gain after local staging."""
     return gain if gain > 0.05 * mib * sum(speeds) else 0.0
@@ -27,6 +22,7 @@ class Candidate(NamedTuple):
     slack: float  # ms from production to the first replay
     replay: float  # ms removed from the backward timeline
     resident_gain: float = 0.0  # Can be positive even below the CPU transfer threshold.
+    collective: bool = False
 
 
 class Schedule(NamedTuple):
@@ -38,6 +34,7 @@ class Schedule(NamedTuple):
 def _fits_forward(items: list[Candidate], gpu: int, rate: float) -> bool:
     """Replay FIFO writes in production order, including ring wrap padding."""
     pending = deque()
+    reserve = max((c.size for c in items if c.collective), default=0)
     tail = 0
     done = float("-inf")
     for c in items:
@@ -50,7 +47,9 @@ def _fits_forward(items: list[Candidate], gpu: int, rate: float) -> bool:
             tail += gpu - tail % gpu
         head = pending[0][1] if pending else tail
         end = tail + c.size
-        if end - head > gpu:
+        guard = 0 if c.collective else reserve
+        padding = gpu - end % gpu if end % gpu + guard > gpu else 0
+        if end + padding + guard - head > gpu:
             return False
         done = max(now, done) + rate * c.size / MIB + 0.015
         if done > 0:

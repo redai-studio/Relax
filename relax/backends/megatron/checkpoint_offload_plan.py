@@ -91,7 +91,7 @@ class CheckpointOffloadPlan:
         if not (block.training and torch.is_grad_enabled()):
             return native(), previous
         if hasattr(self.manager, "adaptive_offload"):
-            return self.manager.adaptive_offload.run(start, native), None
+            return self.manager.adaptive_offload.checkpoint(start, forward, inputs, native), None
         if start < self.layer_limit:
             return self.run(start, forward, inputs, previous)
         from megatron.core.transformer.moe.moe_utils import checkpoint_sorted_topk
@@ -123,7 +123,7 @@ def _supports_block(module: nn.Module, transformer_block_cls: type, hybrid_stack
     )
 
 
-def _decoder(chunk: nn.Module, *, native_mok: bool = False) -> nn.Module:
+def _decoder(chunk: nn.Module) -> nn.Module:
     from megatron.core.transformer.transformer_block import TransformerBlock
 
     try:
@@ -136,15 +136,7 @@ def _decoder(chunk: nn.Module, *, native_mok: bool = False) -> nn.Module:
     blocks = [
         module
         for module in chunk.modules()
-        if (
-            (
-                isinstance(module, (TransformerBlock, hybrid_stack_cls))
-                and not getattr(module, "is_mtp_layer", False)
-                and len(module.layers) > 0
-            )
-            if native_mok
-            else _supports_block(module, TransformerBlock, hybrid_stack_cls)
-        )
+        if _supports_block(module, TransformerBlock, hybrid_stack_cls)
         and getattr(module.config, "recompute_granularity", None) == "full"
         and any(p.requires_grad for p in module.parameters())
     ]
@@ -224,40 +216,38 @@ def install(
             return
         existing.synchronize()
         return
-    native_mok = (
-        getattr(args, "adaptive_activation_offload", False) and getattr(args, "moe_megakernel_backend", None) == "mok"
-    )
-    decoder = _decoder(chunk, native_mok=native_mok)
+    adaptive = getattr(args, "adaptive_activation_offload", False)
+    native_mok = adaptive and getattr(args, "moe_megakernel_backend", None) == "mok"
+    decoder = _decoder(chunk)
     cfg = decoder.config
     _validate(args, cfg, decoder, native_mok=native_mok)
     layers = list(decoder.layers[: cfg.recompute_num_layers] if cfg.recompute_method == "block" else decoder.layers)
     manager = CheckpointActivationOffload(
         chunk,
         capacity_bytes=args.checkpoint_offload_mib << 20,
-        layers=() if getattr(args, "adaptive_activation_offload", False) else decoder.layers,
+        layers=() if adaptive else decoder.layers,
     )
-    if getattr(args, "adaptive_activation_offload", False):
+    if adaptive:
         from relax.backends.megatron.adaptive_offload_runtime import AdaptiveOffloadRuntime
-        from relax.backends.megatron.adaptive_probe import warm_first_gdn
 
-        warm_first_gdn(layers)
         manager.adaptive_offload = AdaptiveOffloadRuntime(
             manager,
             layers,
             int(args.activation_gpu_pool_gib * (1 << 30)),
             native_mok=native_mok,
             width=cfg.recompute_num_layers,
-            max_tokens=(getattr(args, "max_tokens_per_gpu", None) or args.seq_length) if native_mok else None,
         )
-    if native_mok:
-        # Keep native checkpoint, MTP and sorted routing. Only local decoder kernels are intercepted.
-        setattr(chunk, _ATTR, CheckpointOffloadPlan(manager, cfg, len(layers)))
-        return
+    dma_only = adaptive and Envs.RELAX_ADAPTIVE_OFFLOAD_DMA_ONLY
+    if dma_only:
+        from relax.backends.megatron.adaptive_offload_dma import CHUNK_BYTES, MAX_IN_FLIGHT, ChunkedDMA
+
+        manager.adaptive_offload.dma = {"d2h": ChunkedDMA(manager.d2h), "h2d": ChunkedDMA(manager.h2d)}
+        logger.info("ADAPTIVE_OFFLOAD_DMA_ONLY chunk_bytes=%d max_in_flight=%d", CHUNK_BYTES, MAX_IN_FLIGHT)
     _keep_mtp_resident(chunk)
     mixers = 0 if hasattr(manager, "adaptive_offload") else _recompute_hyper_connection_mix(layers)
     from relax.backends.megatron.checkpoint_metadata_transfer import install as install_metadata_transfer
 
-    meta_direct = install_metadata_transfer(device=manager.device, model=chunk)
+    meta_direct = not dma_only and install_metadata_transfer(device=manager.device, model=chunk)
     plan = CheckpointOffloadPlan(manager, cfg, len(layers))
     setattr(decoder, _ATTR, plan)
     setattr(chunk, _ATTR, plan)

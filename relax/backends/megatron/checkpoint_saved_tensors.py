@@ -208,8 +208,31 @@ class _Group:
             saved = _Saved(tensor)
             saved.span = span
             self.pending[key] = saved
-        self.producers.add(torch._C._cuda_getCurrentStream(self.manager.device_index))
+        if tensor.is_cuda:
+            self.producers.add(torch._C._cuda_getCurrentStream(self.manager.device_index))
         return saved
+
+    def candidates(self) -> dict[torch.dtype, list[_Saved]]:
+        """Validate storage ownership again after the complete forward has run."""
+        for storage, ref in self.originals:
+            original = ref()
+            if original is not None and _backend_owned(original):
+                self.excluded.add(storage)
+        batches: dict[torch.dtype, list[_Saved]] = {}
+        for key, saved in self.pending.items():
+            t = saved.source
+            if (
+                key[0] in self.excluded
+                or t._version != saved.version
+                or self.manager.is_discarded(t)
+                or t.storage_offset() + saved.span > t.untyped_storage().nbytes() // t.element_size()
+            ):
+                continue
+            batches.setdefault(t.dtype, []).append(saved)
+        self.originals.clear()
+        self.pending.clear()
+        self.producers.clear()
+        return batches
 
     def flush(self) -> None:
         if not self.pending:
@@ -222,24 +245,7 @@ class _Group:
             if stream_id != cur_id:
                 producer = torch.cuda.Stream(stream_id=stream_id, device_index=device_index, device_type=device_type)
                 compute.wait_stream(producer)
-        for storage, ref in self.originals:
-            original = ref()
-            if original is not None and _backend_owned(original):
-                self.excluded.add(storage)
-        batches: dict[torch.dtype, list[_Saved]] = {}
-        for key, saved in self.pending.items():
-            t = saved.source
-            if (
-                key[0] in self.excluded
-                or t._version != saved.version
-                or manager.is_discarded(t)
-                or t.storage_offset() + saved.span > t.untyped_storage().nbytes() // t.element_size()
-            ):
-                continue
-            batches.setdefault(t.dtype, []).append(saved)
-        self.originals.clear()
-        self.pending.clear()
-        self.producers.clear()
+        batches = self.candidates()
         submitted = []
         try:
             for dtype, tickets in batches.items():
@@ -316,7 +322,13 @@ class _Group:
 
 
 class _Capture:
-    def __init__(self, manager: CheckpointActivationOffload, previous: weakref.ReferenceType[_Group] | None) -> None:
+    def __init__(
+        self,
+        manager: CheckpointActivationOffload,
+        previous: weakref.ReferenceType[_Group] | None,
+        *,
+        min_elems: int = _MIN_ELEMENTS,
+    ) -> None:
         self.manager = manager
         self.group = _Group(manager)
         self.last = previous
@@ -324,8 +336,7 @@ class _Capture:
         # Bind hot-path globals as locals to keep the per-tensor saved-tensors hook minimal.
         box = self._box
         persistent = manager.persistent
-        dev_idx = manager.device_index
-        min_elems = _MIN_ELEMENTS
+        device = manager.device
         tensor_cls = Tensor
         param_cls = _PARAM
         strided = _STRIDED
@@ -347,7 +358,7 @@ class _Capture:
                 if tensor.is_inference():
                     return tensor
                 return (tensor if tensor._grad_fn is None else tensor.detach()), tensor._version
-            if tensor.layout is not strided or not tensor.is_cuda or tensor.device.index != dev_idx:
+            if tensor.layout is not strided or tensor.device != device:
                 if tensor.is_inference():
                     return tensor
                 return (tensor if tensor._grad_fn is None else tensor.detach()), tensor._version

@@ -6,7 +6,6 @@ from __future__ import annotations
 import gc
 import time
 
-import torch
 import torch.distributed as dist
 
 from relax.utils.distributed_utils import get_gloo_group
@@ -14,44 +13,6 @@ from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
-
-
-def _prepare_gdn(layer, args, kwargs, output):
-    """Warm the opposite checkpoint mode before the first layer's slab is
-    submitted."""
-    packed = kwargs.get("packed_seq_params", args[3] if len(args) > 3 else None)
-    if packed is None or getattr(packed, "qkv_format", None) != "thd":
-        return
-    cu = getattr(packed, "cu_seqlens_q_padded", None)
-    if cu is None:
-        cu = packed.cu_seqlens_q
-    if cu is None or getattr(packed, "_offload_gdn_warmed", None) is cu:
-        return
-    from flash_qla.ops.gated_delta_rule.chunk import CHUNK_SIZE, build_cp_context
-
-    ctx = build_cp_context(
-        cu,
-        enable_intra=True,
-        num_v_heads=layer.num_v_heads_local_tp,
-        chunk_size=CHUNK_SIZE,
-        is_train=not torch.is_grad_enabled(),
-    )
-    if ctx.is_intra:
-        from flash_qla.utils import prepare_chunk_offsets
-
-        # FlashQLA's first prepare_h otherwise reads chunk_offsets[-1] during the next slab D2H.
-        prepare_chunk_offsets(ctx.intra_cp_cu_seqlens, CHUNK_SIZE)
-    packed._offload_gdn_warmed = cu
-    from relax.backends.megatron.sm_metadata import reads
-
-    reads["gdn_warm"] = reads.get("gdn_warm", 0) + 1
-
-
-def warm_first_gdn(layers):
-    attn = getattr(layers[0], "self_attention", None)
-    if getattr(attn, "gdn_backend", None) == "fla" and getattr(attn, "cp_size", None) == 1:
-        attn.register_forward_hook(_prepare_gdn, with_kwargs=True)
-        logger.info("GDN_PREWARM first attention=%s", type(attn).__name__)
 
 
 _gc_start = 0

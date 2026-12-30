@@ -232,6 +232,7 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_FORCE_LOGPROBS_BASE64 = EnvProperty("RELAX_FORCE_LOGPROBS_BASE64", bool, False)
 
     # Megatron execution settings; recipes must explicitly opt in.
+    RELAX_ADAPTIVE_OFFLOAD_DMA_ONLY = EnvProperty("RELAX_ADAPTIVE_OFFLOAD_DMA_ONLY", bool, False, propagate=True)
     RELAX_MEGATRON_SCOPED_ATEN_NO_FILL = EnvProperty("RELAX_MEGATRON_SCOPED_ATEN_NO_FILL", bool, False)
     RELAX_INLINE_OLD_LOG_PROBS = EnvProperty("RELAX_INLINE_OLD_LOG_PROBS", bool, False, propagate=True)
 

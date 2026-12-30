@@ -1,255 +1,144 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Discover decoder operators and intercept only local kernels below
-autograd."""
+"""Operator output replay inside a native Megatron checkpoint."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextvars import ContextVar
-from functools import cache, wraps
-from typing import TYPE_CHECKING, Any
+from functools import wraps
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
-from torch.utils._python_dispatch import TorchDispatchMode
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from relax.backends.megatron.adaptive_offload_plan import Key
     from relax.backends.megatron.adaptive_offload_runtime import AdaptiveOffloadRuntime
 
 
-LINEAR = "Linear"
-GROUPED = "GroupedLinear"
-CORE = "Attention Core"
-_ACTIVE = ContextVar("adaptive_offload_kernel", default=None)
+class OutputSpec(NamedTuple):
+    collective: bool
+    dynamic: bool
+    copies: int
+    requires: str | None
 
 
-def operator(module: torch.nn.Module, path: str) -> tuple[str, str] | None:
-    """Recognize the actual implementation, including MCore's TE subclasses."""
-    for cls in type(module).__mro__:
-        name = cls.__name__
-        if cls.__module__.startswith("transformer_engine.pytorch"):
-            if name == "GroupedLinear":
-                return GROUPED, "te_grouped"
-            if name in {"Linear", "LayerNormLinear"}:
-                return LINEAR, "te_linear"
-        if name == "QSACoreAttention":
-            from relax.utils.env import Envs
-
-            if Envs.RELAX_QWEN38_QSA_MIXED_LONG_BACKEND == "grouped_cp":
-                return CORE, "grouped_cp"
-            return CORE, "qsa"
-        if cls is torch.nn.Linear or (
-            cls.__module__.startswith("megatron.core.tensor_parallel")
-            and name in {"ColumnParallelLinear", "RowParallelLinear"}
-        ):
-            return LINEAR, "aten"
-        if (
-            cls is torch.nn.MultiheadAttention
-            or name in {"DotProductAttention", "TEDotProductAttention"}
-            or name.endswith("CoreAttention")
-        ):
-            return CORE, "aten"
-    if path.rsplit(".", 1)[-1] == "core_attention":
-        return CORE, "aten"
-    return None
+_scope = ContextVar("adaptive_operator_scope", default=None)
 
 
-def _signature(args: tuple) -> tuple:
-    # Never keep an input, parameter, or graph alive across the checkpoint.
-    return tuple((x.shape, x.dtype, x.device) if isinstance(x, torch.Tensor) else x for x in args)
+def current_replay() -> tuple[AdaptiveOffloadRuntime, int, bool] | None:
+    """Return the active decoder call, even inside a no-grad autograd.Function.forward."""
+    return _scope.get()
 
 
-class _LocalKernel(TorchDispatchMode):
-    """Keep native backward, views and TP collectives, even on a cache hit."""
+class OperatorReplay:
+    """Stage bindings until every layer of a checkpoint has accepted replay."""
 
-    def __init__(self, runtime: AdaptiveOffloadRuntime, key: Key, kind: str, replay: bool) -> None:
-        super().__init__()
-        self.runtime, self.key, self.kind, self.replay = runtime, key, kind, replay
+    def __init__(self, runtime: AdaptiveOffloadRuntime, index: int) -> None:
+        self.runtime = runtime
+        self.index = index
+        self.width = runtime.width
+        self.outputs: dict[Key, OutputSpec] = {}
+        self.bindings = []
+        self.installers = []
+        self.layouts = []
 
-    def __torch_dispatch__(self, func: Callable, types: tuple, args: tuple = (), kwargs: dict | None = None) -> Any:
-        kwargs = kwargs or {}
-        if self.kind == LINEAR:
-            if func not in (torch.ops.aten.mm.default, torch.ops.aten.addmm.default):
-                return func(*args, **kwargs)
-        else:
-            # Only deterministic flash attention. Math, stochastic and unknown
-            # kernels run normally, including any CP or routing work around them.
-            if func not in (
-                torch.ops.aten._scaled_dot_product_flash_attention_for_cpu.default,
-                torch.ops.aten._scaled_dot_product_flash_attention.default,
-            ) and func._schema.name not in {
-                "flash_attn::_flash_attn_forward",
-                "flash_attn::_flash_attn_varlen_forward",
-            }:
-                return func(*args, **kwargs)
-            for index, arg in enumerate(func._schema.arguments):
-                if arg.name == "dropout_p" and (args[index] if index < len(args) else kwargs.get(arg.name, 0)):
-                    return func(*args, **kwargs)
-        signature = (func, _signature(args), tuple(kwargs), _signature(tuple(kwargs.values())))
-        return self.runtime.kernel(self.key, self.replay, signature, lambda: func(*args, **kwargs))
+    def bind(self, owner: object, name: str, replacement: Callable) -> None:
+        if not callable(getattr(owner, name)) or not callable(replacement):
+            raise TypeError(f"Expected callable operator binding for {name}")
+        if any(o is owner and n == name for o, n, _ in self.bindings):
+            raise ValueError(f"Duplicate operator binding for {name}")
+        self.bindings.append((owner, name, replacement))
 
+    def on_install(self, install: Callable) -> None:
+        self.installers.append(install)
 
-def _linear_gemm(fn: Callable) -> Callable:
-    @wraps(fn)
-    def gemm(*args: Any, **kwargs: Any) -> Any:
-        scope = _ACTIVE.get()
-        if (
-            scope is None
-            or scope[3] != LINEAR
-            or kwargs.get("grad")
-            or kwargs.get("accumulate")
-            or kwargs.get("layout", "TN") != "TN"
-            or kwargs.get("gelu")
-            or any(kwargs.get(k) is not None for k in ("ub", "extra_output", "out", "bias", "quantization_params"))
-        ):
-            return fn(*args, **kwargs)
-        runtime, key, replay, _ = scope
-        return runtime.kernel(key, replay, ("gemm", _signature(args[:2])), lambda: fn(*args, **kwargs))
+    def on_layout(self, update: Callable) -> None:
+        self.layouts.append(update)
 
-    return gemm
+    def declare(
+        self,
+        name: str,
+        *,
+        collective: bool = False,
+        dynamic: bool = False,
+        copies: int = 1,
+        requires: str | None = None,
+    ) -> Key:
+        key = self.index, name
+        if not name or not name.strip() or key in self.outputs or copies < 1 or (collective and dynamic):
+            raise ValueError(f"Invalid or duplicate operator {key}")
+        # Dependency order is also the order used when pruning a plan.
+        if requires is not None and (self.index, requires) not in self.outputs:
+            raise ValueError(f"Declare {requires} before {key}")
+        self.outputs[key] = OutputSpec(collective, dynamic, copies, requires)
+        return key
 
+    def wrap(self, name: str, kernel: Callable) -> Callable:
+        """Cache a pure, single-use tensor kernel below its autograd boundary."""
+        key = self.declare(name)
 
-def _grouped_gemm(fn: Callable) -> Callable:
-    """TE writes the grouped result into caller-owned storage."""
-
-    @wraps(fn)
-    def gemm(*args: Any, **kwargs: Any) -> Any:
-        scope = _ACTIVE.get()
-        splits = kwargs.get("m_splits")
-        if (
-            scope is None
-            or scope[3] != GROUPED
-            or not kwargs.get("single_output")
-            or kwargs.get("layout", "TN") != "TN"
-            or kwargs.get("grad")
-            or kwargs.get("accumulate")
-            or kwargs.get("use_bias")
-            or kwargs.get("ub") is not None
-            or kwargs.get("gelu")
-            or not isinstance(splits, (tuple, list))
-            or not all(isinstance(n, int) for n in splits)
-            or len(args) < 5
-            or args[4] != torch.bfloat16
-            or len(args[2]) != 1
-        ):
-            return fn(*args, **kwargs)
-        out = args[2][0]
-        if (
-            out.dtype != torch.bfloat16
-            or not out.is_contiguous()
-            or out.ndim != 2
-            or not out.numel()
-            or sum(splits) != out.shape[0]
-        ):
-            return fn(*args, **kwargs)
-        runtime, key, replay, _ = scope
-        signature = ("grouped", tuple(splits), out.shape, out.dtype)
-        result = None
-
-        def compute():
-            nonlocal result
-            result = fn(*args, **kwargs)
+        @wraps(kernel)
+        def call(*args, **kwargs):
+            scope = current_replay()
+            if scope is None or scope[0] is not self.runtime or scope[1] != self.index:
+                return kernel(*args, **kwargs)
+            if torch.is_grad_enabled():
+                raise RuntimeError("Operator replay must run inside the original autograd.Function.forward")
+            runtime, _, replay = scope
+            if replay and runtime.hit(key):
+                return runtime.read(key)[0]
+            timer = runtime.timer(key, replay)
+            out = kernel(*args, **kwargs)
+            runtime.finish(key, replay, timer, (out,))
             return out
 
-        saved = runtime.kernel(key, replay, signature, compute)
-        if saved is not out:
-            out.copy_(saved)
-        return result
+        return call
 
-    return gemm
+    def scope(self, layer: torch.nn.Module) -> Callable:
+        original = layer.forward
 
+        @wraps(original)
+        def forward(*args, **kwargs):
+            if self.runtime.micro < 0 or not layer.training or torch.is_inference_mode_enabled():
+                return original(*args, **kwargs)
+            token = _scope.set((self.runtime, self.index, torch.is_grad_enabled()))
+            try:
+                return self.runtime.run(original, *args, **kwargs)
+            finally:
+                _scope.reset(token)
 
-def _qsa_fwd(fn: Callable, backend: str) -> Callable:
-    """Reuse only local attention results. CP collectives and autograd setup run on both passes."""
-
-    @wraps(fn)
-    def call(*args: Any, **kwargs: Any) -> Any:
-        scope = _ACTIVE.get()
-        if scope is None or scope[3] != CORE:
-            return fn(*args, **kwargs)
-        runtime, key, replay, _ = scope
-        if backend == "grouped_cp":
-            # Index shape and kernel parameters can differ even when Q/K/V shapes match.
-            signature = (backend, _signature(args[:4]), tuple(args[4].items()), tuple(args[5].items()))
-        else:
-            signature = ("cute", _signature(args[:3]))
-        return runtime.kernel(key, replay, signature, lambda: fn(*args, **kwargs))
-
-    return call
+        return forward
 
 
-def _triton_fwd(qsa: Any) -> Callable:
-    native = qsa._Attention.forward
+def replay_factories(layers: list[torch.nn.Module]) -> dict[type, Callable]:
+    """Resolve explicit registrations first. Keep built-ins local to this decoder."""
+    from relax.backends.megatron.adaptive_offload_submodules import _replay_adapters
+    from relax.utils.env import Envs
 
-    @wraps(native)
-    def call(ctx, q, k, v, selection, plan, query_ids, scale, config, save_residual):
-        scope = _ACTIVE.get()
-        args = selection, plan, query_ids, scale, config
-        if scope is None or scope[3] != CORE:
-            return native(ctx, q, k, v, *args, save_residual)
-        runtime, key, replay, _ = scope
-        if not replay and key not in runtime.plan:
-            out = native(ctx, q, k, v, *args, save_residual)
-            runtime.produced(key)
-            return out
+    factories = dict(_replay_adapters)
+    if Envs.RELAX_QWEN38_QSA_FUSED_ATTENTION == "triton_v2" and any(
+        type(getattr(getattr(layer, "self_attention", None), "core_attention", None)).__name__ == "QSACoreAttention"
+        for layer in layers
+    ):
+        from relax.models.qwen3_8.adaptive_offload import bind_qwen4
 
-        def compute():
-            out, residual = torch.empty_like(q), torch.empty_like(q)
-            lse = torch.empty((q.shape[1], q.shape[0]), device=q.device, dtype=torch.float32)
-            qsa.launch("fwd", q, k, v, *args, out=out, lse=lse, out_residual=residual)
-            return out, residual, lse
-
-        out, residual, lse = runtime.kernel(key, replay, ("triton", _signature((q, k, v))), compute)
-        ctx.save_for_backward(q, k, v, out, residual, lse)
-        ctx.args = args
-        return out
-
-    return call
+        for layer in layers:
+            factories.setdefault(type(layer), bind_qwen4)
+    return factories
 
 
-@cache
-def install_backend(backend: str) -> None:
-    # Import optional kernels only for decoders which actually use them.
-    if backend == "te_linear":
-        from transformer_engine.pytorch.module import layernorm_linear, linear
-
-        for module in (linear, layernorm_linear):
-            module.general_gemm = _linear_gemm(module.general_gemm)
-    elif backend == "te_grouped":
-        from transformer_engine.pytorch.module import grouped_linear
-
-        grouped_linear.general_grouped_gemm = _grouped_gemm(grouped_linear.general_grouped_gemm)
-    elif backend == "grouped_cp":
-        from relax.models.qwen3_8.ops.qsa_mixed_ops import grouped
-
-        grouped._grouped_forward = _qsa_fwd(grouped._grouped_forward, backend)
-    elif backend == "qsa":
-        from relax.models.qwen3_8.ops import qsa_triton_v2
-        from relax.models.qwen3_8.ops.qsa_cute import cute_qsa_attn
-
-        cute_qsa_attn.qsa_cute_fwd = _qsa_fwd(cute_qsa_attn.qsa_cute_fwd, backend)
-        qsa_triton_v2._Attention.forward = staticmethod(_triton_fwd(qsa_triton_v2))
-
-
-def wrap_operator(runtime: AdaptiveOffloadRuntime, key: Key, kind: str, backend: str, fn: Callable) -> Callable:
-    """Capture grad mode outside autograd.Function.forward, where it is always
-    disabled."""
-    install_backend(backend)
-
-    @wraps(fn)
-    def call(*args: Any, **kwargs: Any) -> Any:
-        if runtime.active_layer != key[0] or (runtime.step >= 3 and key not in runtime.plan):
-            return fn(*args, **kwargs)
-        replay = torch.is_grad_enabled()
-        if backend == "aten":
-            with _LocalKernel(runtime, key, kind, replay):
-                return fn(*args, **kwargs)
-        token = _ACTIVE.set((runtime, key, replay, kind))
-        try:
-            return fn(*args, **kwargs)
-        finally:
-            _ACTIVE.reset(token)
-
-    return call
+def replay_group(runtime, group, start, factories, uses):
+    staged = []
+    for index, layer in enumerate(group, start + 1):
+        factory = factories.get(type(layer))
+        if factory is None or uses[id(layer)] > 1:
+            return []
+        ops = OperatorReplay(runtime, index)
+        if not factory(layer, ops):
+            return []
+        if not ops.outputs or any(uses[id(owner)] > 1 for owner, _, _ in ops.bindings):
+            return []
+        ops.bind(layer, "forward", ops.scope(layer))
+        staged.append(ops)
+    return staged

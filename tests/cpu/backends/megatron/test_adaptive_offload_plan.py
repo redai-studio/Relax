@@ -1,4 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
+import sys
 from collections import Counter
 from contextlib import nullcontext
 from contextvars import ContextVar
@@ -7,8 +8,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from relax.backends.megatron import adaptive_offload_ops as ops
 from relax.backends.megatron import adaptive_offload_runtime as runtime
+from relax.backends.megatron import adaptive_offload_submodules as submodules
 from relax.backends.megatron.adaptive_offload_plan import Candidate, choose, choose_tiers
 from relax.backends.megatron.adaptive_offload_runtime import MIB, AdaptiveOffloadRuntime
 
@@ -143,8 +144,8 @@ def copies(scheduler, monkeypatch):
 
 def test_split_budget_and_forward_release_deadlines(scheduler):
     s = scheduler
-    assert s.pool.buffer.nbytes == 2 << 30
-    assert s.resident_capacity == 8 << 30 and s.resident_buffer is None
+    assert s.pool.buffer.nbytes == 4 << 30
+    assert s.resident_capacity == 6 << 30
     s.sizes = {(4, "core"): 85 * MIB, (8, "core"): 86 * MIB, (12, "core"): 1025 * MIB}
     s.measure = dict.fromkeys(s.sizes, 1)
     s.replay_ms = dict(s.measure)
@@ -196,67 +197,6 @@ def test_bandwidth_probe_reuses_buffers_and_orders_copies(scheduler, monkeypatch
     assert len(events) == 8
 
 
-def test_resident_does_not_consume_dma_or_retain_the_source_across_microbatches(copies):
-    s = copies
-    local, transfer, last = (4, "experts.linear_fc2"), (4, "projection"), (40, "core")
-    s.sizes = {local: 256, transfer: 256, last: 512}
-    s.measure = {local: 0, transfer: 1, last: 1}
-    s.replay_ms = s.local_gain = dict.fromkeys(s.sizes, 1)
-    s.slack = dict.fromkeys(s.sizes, 100)
-    s.gaps, s.speeds = [20] * 40, (1, 1)
-    s.select()
-    assert s.resident_buffer.nbytes == 768 and s.used == {3: 256}
-    x = torch.arange(64, dtype=torch.float32, requires_grad=True)
-    expected = x.detach().clone()
-    s.finish(transfer, False, None, (x,))
-    s.finish(local, False, None, (x,))
-    s.finish(last, False, None, (x, x.to(torch.bfloat16)))
-    with torch.no_grad():
-        x.zero_()
-    assert not s.hit(last)  # shadow replay must use the native kernel
-    s.finish(last, True, None, (expected, expected.to(torch.bfloat16)))
-    s.finish(local, True, None, (expected,))
-    assert not s.consumed and not s.ready
-    s.transfer(3)
-    s.finish(transfer, True, None, (expected,))
-    s.finish_shadow()
-    assert s.hit(last) and s.hit(local) and s.hit(transfer)
-    assert s.manager.stats == {"d2h_bytes": 256, "h2d_bytes": 256}
-    assert s.consumed == {3}
-    for t in (*s.read(last), *s.read(local)):
-        assert not t.requires_grad
-        torch.testing.assert_close(t.float(), expected)
-    s.remove_slow({3: 0.2})
-    assert set(s.plan) == {last, local}
-    s.start_micro()
-    assert not s.hit(last) and not s.hit(local)
-    s.finish(local, False, None, (x,))
-    torch.testing.assert_close(s.read(local)[0], x)
-
-
-@pytest.mark.parametrize("d2d_ms", [0.001, 0.002])
-def test_calibration_keeps_local_below_dma_screen_and_rejects_bad_shadow(copies, monkeypatch, d2d_ms):
-    s = copies
-    key = (1, "experts.linear_fc2")
-    s.kinds[key] = ops.GROUPED
-    s.sizes[key] = 2 * MIB
-    s.probe_mib = 1
-    # Two 2 MiB copies cost either 0.004 or 0.008 ms for the same 0.006 ms replay.
-    for tag, ms in (("d2h", 0.03), ("h2d", 0.03), (("d2d", 1), d2d_ms), (key, 0.006), (("slack", key), 1)):
-        s.samples[tag].append((SimpleNamespace(elapsed_time=lambda end, value=ms: value), None))
-    s.calibrate()
-    s.select()
-    if d2d_ms == 0.002:
-        assert key not in s.plan
-        return
-    assert s.local_gain[key] == pytest.approx(0.002)
-    assert s.measure[key] == 0 and key in s.resident and not s.used
-    s.checks = [(key, torch.tensor(True))]
-    monkeypatch.setattr(runtime, "_gather", lambda local: [local, {key}])
-    s.finish_shadow()
-    assert not s.plan and not s.resident
-
-
 def test_production_and_replay_timestamps_follow_two_layer_boundaries(scheduler, monkeypatch):
     s = scheduler
     s.width, s.groups = 2, 20
@@ -283,7 +223,7 @@ def test_production_and_replay_timestamps_follow_two_layer_boundaries(scheduler,
 
 def test_calibration_and_single_microbatch_shadow(scheduler, monkeypatch):
     s = scheduler
-    key = (4, "core")
+    key = (4, "self_attention")
     s.sizes = {key: 514 * MIB, (4, "mlp.up"): 32 * MIB}
 
     def gather(row):
@@ -319,12 +259,12 @@ def test_calibration_and_single_microbatch_shadow(scheduler, monkeypatch):
     s.advance(3)
     assert s.speeds == [0.04, 0.03]
     assert s.measure[key] == pytest.approx(40 - 0.514)
-    assert s.plan == {key: 3} and s.checking and not s.hit(key)
+    assert s.plan == {key: 3} and s.checking and key not in s.spec
     s.checks = [(key, torch.tensor(True))]
     s.micro = 0
     s.advance(4)
     assert key in s.plan and not s.checking and not s.checks
-    assert not s.hit(key)  # This microbatch has no saved local output.
+    assert key not in s.spec  # This microbatch has no saved local output.
 
 
 def test_shadow_rejects_local_remote_and_missing_checks(scheduler, monkeypatch):
@@ -333,6 +273,7 @@ def test_shadow_rejects_local_remote_and_missing_checks(scheduler, monkeypatch):
     s.plan = dict.fromkeys(keys, 1)
     s.sizes = dict.fromkeys(keys, MIB)
     s.checking = True
+    s.shadow_keys = set(keys)
     s.checks = [(keys[i], torch.tensor(ok)) for i, ok in [(0, True), (0, False), (1, True), (2, True)]]
     monkeypatch.setattr(runtime, "_gather", lambda bad: [bad, {keys[1]}])
     s.finish_shadow()
@@ -354,6 +295,7 @@ def test_wait_threshold_and_cross_rank_rollback(scheduler, monkeypatch):
 def test_native_checkpoint_restores_routing_even_on_failure(scheduler):
     from relax.backends.megatron.checkpoint_offload_plan import CheckpointOffloadPlan
 
+    scheduler.step = 4
     flag = scheduler.sorted_topk
     scheduler.manager.adaptive_offload = scheduler
     config = SimpleNamespace(recompute_method="uniform", recompute_num_layers=1, pipeline_model_parallel_size=1)
@@ -378,102 +320,6 @@ def test_two_layer_checkpoint_prefetch_precedes_both_replays():
     assert s.trigger == {i: i + 1 for i in range(19)}
 
 
-def test_native_pack_reserves_upper_bound_and_skips_absent_long_queries(copies):
-    s = copies
-    s.native_mok, s.max_tokens = True, 128
-    key = (4, "core")
-    s.width = 2
-    s.kinds[key] = ops.CORE
-    for rows in (12, 32):
-        o = torch.ones(1, rows, 2, 8, dtype=torch.bfloat16)
-        lse = torch.ones(1, rows, 2)
-        s.finish(key, True, SimpleNamespace(record=lambda: None), (o, lse))
-    assert s.sizes[key] == 128 * 2 * (8 * 2 + 4)
-    s.plan = {key: 1}
-    s.offsets = {1: 0}
-    s.layout()
-    s.step = 4
-    s.start_micro()
-    s.finish(key, False, None, (o, lse))
-    assert s.manager.stats["d2h_bytes"] == o.nbytes + lse.nbytes and s.hit(key)
-    s.pool.buffer.zero_()
-    s.transfer(1)
-    assert all(torch.equal(a, b) for a, b in zip(s.read(key), (o, lse), strict=True))
-    s.start_micro()
-    s.transfer(1)
-    assert not s.hit(key) and not s.ready
-    assert s.run(0, lambda: 123) == 123
-
-
-@pytest.mark.parametrize(
-    ("native_mok", "width", "key"),
-    [(True, 2, (4, "core")), (False, 1, (3, "block.out_proj")), (False, 1, (3, "mlp.up"))],
-)
-def test_gdn_packed_checkpoint_preserves_training_dispatch_and_native_gradients(offload_setup, native_mok, width, key):
-    from torch.utils.checkpoint import checkpoint
-
-    modes = []
-
-    def backend(*, q, v, **kwargs):
-        assert kwargs.get("enable_fwd_cp_cache", True)
-        modes.append((torch.is_grad_enabled(), q.requires_grad))
-        return q * v, None
-
-    manager, layers = offload_setup
-    att = layers[2].self_attention
-    att.training, att.cp_size, att.gdn_backend = True, 1, "fla"
-    if native_mok:
-        backend.__module__ = "fla.ops.gated_delta_rule"
-    att.gated_delta_rule = backend
-    scheduler = AdaptiveOffloadRuntime(manager, layers, 10 << 30, native_mok=native_mok, width=width)
-    scheduler.sizes = {key: MIB, (3, "block.in_proj"): MIB}
-    scheduler.plan = {key: (key[0] - 1) // width}
-    scheduler.gdn_dependencies[key].add(3)
-    scheduler.layout()
-    cu = torch.tensor([0, 2], dtype=torch.int32)
-
-    def group(x):
-        return att.gated_delta_rule(q=x + 1, v=x * 2, cu_seqlens=cu, cp_context=None)[0]
-
-    x = torch.tensor([[1.0, 2.0]], requires_grad=True)
-    y = checkpoint(group, x, use_reentrant=True)
-    y.sum().backward()
-    torch.testing.assert_close(x.grad, 4 * x.detach() + 2)
-    assert modes == [(True, True), (True, True)]
-
-    # After pruning all downstream results, the input projection alone needs no alignment.
-    scheduler.plan = {(3, "block.in_proj"): 2 // width}
-    scheduler.layout()
-    with torch.no_grad():
-        group(x)
-    assert modes[-1] == (False, False)
-
-
-def test_gdn_alignment_is_limited_to_dependent_packed_outputs(scheduler):
-    modes = []
-
-    def backend(*, q, v, **kwargs):
-        modes.append(torch.is_grad_enabled())
-        return q + v, v
-
-    att = SimpleNamespace(gated_delta_rule=backend, training=True)
-    rule = scheduler._consistent_gdn(att, 3)
-    scheduler.plan = {(3, "block.out_proj"): 0}
-    scheduler.sizes = {(3, "block.out_proj"): MIB}
-    scheduler.gdn_dependencies[3, "block.out_proj"].add(3)
-    scheduler.layout()
-    x = torch.ones(1, 2)
-    data = dict(q=x, v=x, cu_seqlens=torch.tensor([0, 2], dtype=torch.int32))
-    with torch.no_grad():
-        out, state = rule(**data)
-        assert not out.requires_grad and not state.requires_grad and not x.requires_grad
-        rule(**data, cp_context=object())
-        scheduler._consistent_gdn(att, 2)(**data)
-        att.training = False
-        rule(**data)
-    assert modes == [True, False, False, False]
-
-
 def test_continuous_d2h_prefetch_keeps_live_checkpoint_and_avoids_duplicate_reads(copies):
     s = copies
     a, b, c = (4, "core"), (8, "qkv"), (9, "block.in_proj")
@@ -485,8 +331,9 @@ def test_continuous_d2h_prefetch_keeps_live_checkpoint_and_avoids_duplicate_read
     s.slack = {a: 100, b: 60, c: 30}
     s.select()
     s.checking = False
+    s.shadow_keys.clear()
     for key, n in s.sizes.items():
-        s.finish(key, False, None, (torch.full((n,), key[0], dtype=torch.uint8),))
+        s._stage(key, (torch.full((n,), key[0], dtype=torch.uint8),))
         assert s.host.count_nonzero() == s.manager.stats["d2h_bytes"]
     assert s.manager.stats["d2h_bytes"] == 18432
     s.pool.buffer.zero_()
@@ -502,7 +349,7 @@ def test_continuous_d2h_prefetch_keeps_live_checkpoint_and_avoids_duplicate_read
     assert s.manager.stats["h2d_bytes"] == 18432
 
 
-def test_ring_pressure_recomputes_locally_and_only_prunes_at_step_boundary(copies, monkeypatch):
+def test_ring_pressure_skips_staging_and_only_prunes_at_step_boundary(copies, monkeypatch):
     s = copies
     first, second = (4, "core"), (4, "mlp.down")
     s.plan = {first: 1, second: 1}
@@ -515,10 +362,10 @@ def test_ring_pressure_recomputes_locally_and_only_prunes_at_step_boundary(copie
     s.pool.retire(0, [pending])
     with monkeypatch.context() as patch:
         patch.setattr(runtime, "_gather", lambda _: pytest.fail("mid-step collective"))
-        s.finish(first, False, None, (torch.ones(8192, dtype=torch.uint8),))
+        s._stage(first, (torch.ones(8192, dtype=torch.uint8),))
         x = torch.ones(4096, dtype=torch.uint8)
-        s.finish(second, False, None, (x,))
-        assert not s.hit(first) and s.hit(second) and not s.pool.waits
+        s._stage(second, (x,))
+        assert first not in s.spec and second in s.spec and not s.pool.waits
         assert s.plan == {first: 1, second: 1}
         s.transfer(1)
         torch.testing.assert_close(s.read(second)[0], x)
@@ -526,262 +373,7 @@ def test_ring_pressure_recomputes_locally_and_only_prunes_at_step_boundary(copie
     assert s.plan == {second: 1}
 
 
-@pytest.mark.parametrize("resident", [False, True])
-def test_expert_gemm_reuses_only_matching_local_splits(copies, resident, monkeypatch):
-    s = copies
-    op = "experts.linear_fc2" if resident else "experts.linear_fc1"
-    key = (4, op)
-    s.sizes, s.measure, s.local_gain = {key: 256}, {key: 0 if resident else 1}, {key: 1}
-    s.slack, s.replay_ms = {key: 20}, {key: 1}
-    s.gaps, s.speeds = [20] * 40, (1, 1)
-    s.select()
-    s.checking = False
-    calls = []
-    x = torch.arange(32, dtype=torch.bfloat16).view(8, 4)
-
-    def gemm(weights, inputs, outputs, quantizers, dtype, **kwargs):
-        calls.append(kwargs["m_splits"])
-        outputs[0].copy_(torch.cat([a @ b.T for a, b in zip(inputs, weights, strict=True)]))
-
-    kernel = ops._grouped_gemm(gemm)
-    weights = [torch.eye(4, dtype=x.dtype), -torch.eye(4, dtype=x.dtype)]
-
-    def forward(splits):
-        out = torch.empty_like(x)
-        kernel(weights, x.split(splits), [out], None, x.dtype, single_output=True, m_splits=splits)
-        return out
-
-    monkeypatch.setattr(ops, "install_backend", lambda _: None)
-    s.active_layer = 4
-    run = ops.wrap_operator(s, key, ops.GROUPED, "te_grouped", forward)
-    with torch.no_grad():
-        expected = run([3, 5])
-    s.pool.buffer.zero_()
-    s.enter(5, True)
-    assert s.manager.stats["d2h_bytes"] == (0 if resident else x.nbytes)
-    assert bool(s.manager.stats["h2d_bytes"]) == (not resident)
-    torch.testing.assert_close(run([3, 5]), expected)
-    s.start_micro()
-    with torch.no_grad():
-        run([3, 5])
-    s.enter(5, True)
-    torch.testing.assert_close(run([5, 3]), torch.cat((x[:5], -x[5:])))
-    assert calls == [[3, 5], [3, 5], [5, 3]] and s.count["fallback", "signature"] == 1
-    s.start_micro()
-    torch.testing.assert_close(run([3, 5]), expected)
-    assert len(calls) == 4
-
-
-def test_expert_budget_uses_largest_rank_and_oversize_recomputes(copies, monkeypatch):
-    s = copies
-    key = (4, "experts.linear_fc2")
-    s.kinds[key] = ops.GROUPED
-    s.sizes = {key: 2 * MIB}
-    s.probe_mib = 1
-    for name, ms in [("d2h", 0.03), ("h2d", 0.04), (("d2d", 1), 0.001), (key, 1.5), (("fwd", 1), 1), (("bwd", 1), 1)]:
-        s.samples[name].append((SimpleNamespace(elapsed_time=lambda end, value=ms: value), None))
-    monkeypatch.setattr(runtime, "_gather", lambda row: [row, (row[0], {key: 4 * MIB})])
-    s.calibrate()
-    assert s.sizes[key] == 4 * MIB and s.measure[key] > 0
-    s.plan = {key: 1}
-    s.layout()
-    s.finish(key, False, None, (torch.empty(4 * MIB + 2, dtype=torch.uint8),))
-    assert not s.hit(key) and s.count["fallback", "size"] == 1
-
-
-class _CoreAttention(torch.nn.Module):
-    def __init__(self, dropout=0.0):
-        super().__init__()
-        self.dropout = dropout
-
-    def forward(self, q, k, v):
-        return torch.nn.functional.scaled_dot_product_attention(q, k, v, dropout_p=self.dropout, is_causal=True)
-
-
-class _DecoderLayer(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.expand = torch.nn.Linear(8, 24)
-        self.core_attention = _CoreAttention()
-        self.reduce = torch.nn.Linear(8, 8, bias=False)
-        self.routing_calls = 0
-
-    def forward(self, x):
-        q, k, v = self.expand(x).chunk(3, dim=-1)
-        y = self.reduce(self.core_attention(q, k, v))
-        # Native, non-candidate work must still execute in both passes.
-        self.routing_calls += 1
-        return y + y.topk(1, dim=-1).values
-
-
-def _cpu_runtime(copies, layers, width=1):
-    s = AdaptiveOffloadRuntime(copies.manager, layers, 10 << 30, width=width)
-    s.pool, s.host = copies.pool, copies.host
-    s.step = 3
-    return s
-
-
-@pytest.mark.parametrize("keep_attention", [True, False])
-def test_real_checkpoint_recovers_attention_and_projection_gradients(copies, keep_attention):
-    from torch.utils.checkpoint import checkpoint
-
-    block = _DecoderLayer()
-    layers = [block, torch.nn.SiLU(), torch.nn.Identity()]
-    x = torch.randn(2, 2, 5, 8)
-    grad = torch.randn_like(x)
-
-    def run():
-        block.zero_grad(set_to_none=True)
-        block.routing_calls = 0
-        source = x.clone().requires_grad_()
-        y = source
-        for layer in layers:
-            y = checkpoint(layer, y, use_reentrant=True)
-        y.backward(grad)
-        assert block.routing_calls == 2
-        return [y.detach(), source.grad, *(p.grad for p in block.parameters())]
-
-    reference = run()
-    s = _cpu_runtime(copies, layers)
-    projection, attention, other = (1, "expand"), (1, "core_attention"), (1, "reduce")
-    assert s.kinds == {projection: ops.LINEAR, other: ops.LINEAR, attention: ops.CORE}
-    keep, move = (attention, projection) if keep_attention else (projection, attention)
-    s.sizes = dict.fromkeys(s.kinds, 4096)
-    s.measure = {keep: 0, move: 1}
-    s.local_gain = s.replay_ms = dict.fromkeys(s.measure, 1)
-    s.slack = dict.fromkeys(s.measure, 100)
-    s.gaps, s.speeds = [0, 10, 10], [1, 1]
-    s.select()
-    assert s.resident == {keep: 0} and set(s.plan) == {move, keep}
-    for i in range(2):
-        s.count.clear()
-        actual = run()
-        assert s.count["save", move[1]] == s.count["resident", keep[1]] == 1
-        assert s.count["read", other[1]] == 0
-        assert s.count["read", move[1]] == s.count["read", keep[1]] == 1
-        payload = 3 * x.nbytes if keep_attention else x.nbytes + x.numel() // 8 * 4
-        assert s.manager.stats["d2h_bytes"] == (i + 1) * payload
-        # The prefetch coalesces the checkpoint including 256-byte alignment.
-        assert s.manager.stats["h2d_bytes"] == (i + 1) * ((payload + 255) // 256 * 256)
-        assert len(s.spec[attention]) == 2  # O and non-contiguous LSE.
-        for a, b in zip(actual, reference, strict=True):
-            torch.testing.assert_close(a, b, rtol=0, atol=0)
-        if i == 0:
-            assert s.checking
-            s.finish_shadow()
-            assert set(s.plan) == {move, keep} and not s.checking
-            s.step = 4
-
-
-def test_ambiguous_calls_tied_modules_and_stochastic_attention_recompute(copies):
-    shared = torch.nn.Linear(8, 8)
-    first = torch.nn.Sequential(shared, shared)
-    second = torch.nn.Sequential(_CoreAttention(dropout=0.2))
-    both = torch.nn.Linear(8, 8)
-    s = _cpu_runtime(copies, [first, second, torch.nn.Sequential(both), torch.nn.Sequential(both)])
-    assert s.kinds == {(1, "0"): ops.LINEAR, (2, "0"): ops.CORE}
-    s.plan = {(1, "0"): 0, (2, "0"): 1}
-    s.sizes = dict.fromkeys(s.plan, 4096)
-    s.offsets = {0: 0, 1: 4096}
-    s.layout()
-    with torch.no_grad():
-        x = torch.randn(1, 2, 5, 8)
-        first(x)
-        assert (1, "0") in s.ambiguous and not s.spec
-        s.active_layer = 2
-        second[0](x, x, x)
-        assert not s.spec
-    assert not s.hit((1, "0")) and not s.hit((2, "0"))
-
-
-def test_gdn_dependency_follows_execution_not_layer_number(copies, monkeypatch):
-    class Block(torch.nn.Module):
-        cp_size, gdn_backend = 1, "fla"
-
-        def __init__(self):
-            super().__init__()
-            self.before = torch.nn.Linear(4, 4)
-            self.after = torch.nn.Linear(4, 4)
-
-        def gated_delta_rule(self, *, q, v):
-            return q * v, None
-
-        def forward(self, x):
-            y = self.before(x)
-            return self.after(self.gated_delta_rule(q=y, v=y)[0])
-
-    layers = [torch.nn.Identity(), torch.nn.Identity(), torch.nn.Identity(), Block(), torch.nn.Linear(4, 4)]
-    s = _cpu_runtime(copies, layers, width=2)
-    assert s.groups == 3
-    s.step = 0
-    monkeypatch.setattr(torch.cuda, "Event", lambda **kwargs: SimpleNamespace(record=lambda: None))
-    with torch.no_grad():
-        x = torch.ones(2, 4)
-        for layer in layers:
-            x = layer(x)
-    assert not s.gdn_dependencies[4, "before"]
-    assert s.gdn_dependencies[4, "after"] == {4}
-    assert not s.gdn_dependencies[5, "Linear"]
-
-
-def test_te_local_replay_preserves_surrounding_communication_and_gradients(copies, monkeypatch):
-    from torch.utils.checkpoint import checkpoint
-
-    calls = Counter()
-
-    def gemm(weight, x, **kwargs):
-        calls["gemm"] += 1
-        return x @ weight.T, None, None, None
-
-    local_gemm = ops._linear_gemm(gemm)
-
-    class LocalLinear(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, x, w):
-            ctx.save_for_backward(x, w)
-            calls["gather"] += 1
-            y, _, _, _ = local_gemm(w, x)
-            calls["reduce"] += 1
-            return y
-
-        @staticmethod
-        def backward(ctx, dy):
-            x, w = ctx.saved_tensors
-            return dy @ w, dy.T @ x
-
-    class Linear(torch.nn.Module):
-        __module__ = "transformer_engine.pytorch.module.linear"
-
-        def __init__(self):
-            super().__init__()
-            self.weight = torch.nn.Parameter(torch.randn(4, 3))
-
-        def forward(self, x):
-            return LocalLinear.apply(x, self.weight)
-
-    monkeypatch.setattr(ops, "install_backend", lambda _: None)
-    layer = torch.nn.Sequential(Linear())
-    s = _cpu_runtime(copies, [layer])
-    key = (1, "0")
-    assert s.kinds == {key: ops.LINEAR}
-    s.sizes, s.plan, s.resident = {key: 256}, {key: 0}, {key: 0}
-    s.resident_buffer = torch.empty(256, dtype=torch.uint8)
-    x = torch.randn(5, 3, requires_grad=True)
-    grad = torch.randn(5, 4)
-    y = checkpoint(layer, x, use_reentrant=True)
-    y.backward(grad)
-    torch.testing.assert_close(y, x @ layer[0].weight.T)
-    torch.testing.assert_close(x.grad, grad @ layer[0].weight)
-    torch.testing.assert_close(layer[0].weight.grad, grad.T @ x)
-    assert calls == {"gather": 2, "reduce": 2, "gemm": 1}
-    assert s.active_layer is None
-    assert ops._ACTIVE.get() is None
-
-
-@pytest.mark.parametrize("tick_ms", [0.05, 1.0])
-def test_native_checkpoint_profiles_three_steps_then_checks_before_reuse(copies, monkeypatch, tick_ms):
-    from torch.utils.checkpoint import checkpoint
-
+def _clock(s, monkeypatch, tick_ms):
     class Event:
         clock = 0
 
@@ -802,59 +394,596 @@ def test_native_checkpoint_profiles_three_steps_then_checks_before_reuse(copies,
         event.record()
         return event
 
-    layers = [torch.nn.Sequential(torch.nn.Linear(8, 8)), torch.nn.Sequential(torch.nn.Linear(8, 8))]
-    s = _cpu_runtime(copies, layers)
     monkeypatch.setattr(torch.cuda, "Event", Event)
     monkeypatch.setattr(type(s.manager.d2h), "record_event", record_event)
-    s.step = 0
-    x = torch.randn(2, 8)
-    for step in range(5):
-        s.advance(step)
-        if step < 3:
-            assert not s.checking and not s.plan
-        elif step == 3:
-            assert s.checking and set(s.plan) == {(1, "0"), (2, "0")}
-        else:
-            assert not s.checking and (2, "0") in s.resident
-            assert ((1, "0") in s.plan) == (tick_ms <= 0.1)
-        y = x.clone().requires_grad_()
-        for layer in layers:
-            y = checkpoint(layer, y, use_reentrant=True)
-        y.sum().backward()
-        assert s.micro == 0 and s.active_layer is None
-        if step < 3:
-            assert len(s.samples["d2h"]) == len(s.samples["h2d"]) == step + 1
-            assert len(s.samples[1, "0"]) == len(s.samples[2, "0"]) == step + 1
-        elif step == 3:
-            assert len(s.checks) == 2 and all(flag for _, flag in s.checks)
-        else:
-            assert s.count["read", "0"] == len(s.plan)
 
 
-def test_odd_mixed_tensor_sizes_preserve_native_field_order_and_stride(copies):
-    key = (1, "core_attention")
-    s = copies
-    s.plan, s.sizes, s.offsets = {key: 0}, {key: 256}, {0: 0}
+@pytest.mark.parametrize("legacy", [False, True])
+def test_submodule_preserves_fused_grad_parameter(monkeypatch, legacy):
+    from relax.backends.megatron.adaptive_offload_submodules import _saved_hooks
+
+    v1 = SimpleNamespace(CPUOffloadEnabled=False)
+    te = SimpleNamespace(NVTE_CPU_OFFLOAD_V1=legacy, v1_code_path=v1, OFFLOAD_SYNCHRONIZER=None)
+    monkeypatch.setitem(sys.modules, "transformer_engine.pytorch.cpu_offload", te)
+
+    def enabled():
+        return v1.CPUOffloadEnabled if legacy else te.OFFLOAD_SYNCHRONIZER is not None
+
+    class Fused(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, weight):
+            ctx.save_for_backward(weight)
+            ctx.original = weight if enabled() else None
+            return weight.clone()
+
+        @staticmethod
+        def backward(ctx, grad):
+            weight = ctx.original if ctx.original is not None else ctx.saved_tensors[0]
+            weight.grad_added_to_main_grad = True
+            return grad
+
+    p = torch.nn.Parameter(torch.ones(1))
+    p.grad_added_to_main_grad = False
+    with _saved_hooks(lambda t: t, lambda t: t):
+        y = Fused.apply(p)
+    assert not enabled()
+    y.sum().backward()
+    assert p.grad_added_to_main_grad and torch.equal(p.grad, torch.ones_like(p))
+    with pytest.raises(ValueError, match="interrupted"), _saved_hooks(lambda t: t, lambda t: t):
+        raise ValueError("interrupted")
+    assert not enabled()
+
+
+class _SplitDecoderLayer(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.randn(8, 8))
+        self.calls = Counter()
+
+    def _forward_attention(self, hidden_states, *, rotary):
+        self.calls["self_attention"] += 1
+        x = hidden_states @ self.weight
+        # Non-contiguous saved view and repeated access to the same storage.
+        return (x.T.sin() + x.T.cos()).T + rotary[0], None
+
+    def _forward_mlp(self, x):
+        self.calls["mlp"] += 1
+        return (x @ self.weight).tanh()
+
+    def forward(self, x, pos):
+        x, context = self._forward_attention(hidden_states=x, rotary=(pos,))
+        return self._forward_mlp(x), context
+
+
+def _submodules(copies, layers, monkeypatch):
+    s = AdaptiveOffloadRuntime(copies.manager, layers, 10 << 30)
+    s.host = copies.host[:768]  # One DMA slot, the other sublayer must replay.
+    s.pool = copies.pool
+    s.manager.device = torch.device("cpu")
+    s.manager.empty = s.pool.buffer[:0]
+    s.manager.persistent = {p.untyped_storage()._cdata for layer in layers for p in layer.parameters()}
+    s.manager.is_discarded = lambda tensor: False
+    s.manager.adaptive_offload = s
+    s.resident_capacity = 256
+    _clock(s, monkeypatch, 0.05)
+    return s
+
+
+def test_submodule_moe_margin_accepts_larger_payload_without_copying_padding(copies, monkeypatch):
+    block = torch.nn.Sequential()
+    block.add_module("mlp", torch.nn.SiLU())
+    block.is_moe_layer = True
+    s = _submodules(copies, [block], monkeypatch)
+    s.start_micro()
+    key = (1, "mlp")
+    # 20 aligned pages of activations become 23 pages of reserved capacity.
+    block(torch.randn(1280, requires_grad=True))
+    assert s.sizes[key] == 5888
+    s.step, s.plan, s.offsets = 4, {key: 0}, {0: 0}
+    s.host = copies.host
     s.layout()
-    out = torch.arange(9, dtype=torch.bfloat16).view(3, 3).T
-    lse = torch.arange(3, dtype=torch.float32)
-    expected = (out, lse, None, 3)
-    s.kernel(key, False, ("attention",), lambda: expected)
+    x = torch.randn(1408, requires_grad=True)
+    expected = torch.autograd.grad(torch.nn.functional.silu(x).sum(), x)[0]
+    s.checkpoint(0, block, (x,), lambda: pytest.fail("unexpected replay")).sum().backward()
+    torch.testing.assert_close(x.grad, expected)
+    assert s.packed[0] == 5632 and s.count["read", "mlp"] == 1
+    assert not s.invalid
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_submodule_policy_native_replay_shadow_and_live_gradients(copies, monkeypatch, corrupt):
+    from megatron.core import tensor_parallel
+    from megatron.core.tensor_parallel import random as tp_random
+
+    from relax.backends.megatron.checkpoint_offload_plan import CheckpointOffloadPlan
+
+    # Keep the actual Megatron reentrant checkpoint, isolating CUDA RNG only.
+    monkeypatch.setattr(tp_random, "_get_all_rng_states", lambda: (torch.get_rng_state(),))
+    monkeypatch.setattr(tp_random, "_set_all_rng_states", torch.set_rng_state)
+    first = _SplitDecoderLayer()
+    last = torch.nn.Sequential()
+    last.add_module("mlp", torch.nn.SiLU())
+    layers = [first, last]
+    x, pos = (torch.randn(8, 8, requires_grad=True) for _ in range(2))
+    expected = last(first(x, pos)[0])
+    expected.sum().backward()
+    grads = [t.grad.clone() for t in (x, pos, first.weight)]
+    s = _submodules(copies, layers, monkeypatch)
+    cfg = SimpleNamespace(recompute_method="uniform", recompute_num_layers=1, pipeline_model_parallel_size=1)
+    plan = CheckpointOffloadPlan(s.manager, cfg, len(layers))
+    original = s.transfer
+
+    def transfer(group):
+        if corrupt and s.step == 3:
+            s.host[0] ^= 1
+        original(group)
+
+    monkeypatch.setattr(s, "transfer", transfer)
+    for step in range(6 if corrupt else 5):
+        s.advance(step)
+        first.calls.clear()
+        for t in (x, pos, first.weight):
+            t.grad = None
+        y = x
+        for index, layer in enumerate(layers):
+            inputs = (y, pos) if index == 0 else (y,)
+            y, _ = plan.checkpoint(
+                layer, index, layer, inputs, None, lambda: tensor_parallel.checkpoint(layer, False, *inputs)
+            )
+            if index == 0:
+                y = y[0]
+        y.sum().backward()
+        torch.testing.assert_close(y, expected)
+        for tensor, grad in zip((x, pos, first.weight), grads, strict=True):
+            torch.testing.assert_close(tensor.grad, grad)
+        if step < 3:
+            assert not s.plan and len(s.samples["d2h"]) == step + 1
+            assert s.sizes == {(1, "self_attention"): 512, (1, "mlp"): 512, (2, "mlp"): 256}
+        elif step == 3:
+            assert s.checking and len(s.plan) == 2
+            assert set(s.resident) == {(2, "mlp")}
+            original_dma = s.plan.keys() - s.resident.keys()
+            assert s.checks and all(flag for _, flag in s.checks) != corrupt
+            assert (0, "wait") not in s.samples
+        elif step == 4 and corrupt:
+            # The damaged candidate is retired. Its replacement must not be
+            # consumed until the replacement's own shadow round trip passes.
+            assert original_dma.isdisjoint(s.plan) and len(s.plan) == 2
+            assert s.checking and s.checks and all(flag for _, flag in s.checks)
+            assert s.shadow_keys == s.plan.keys() - s.resident.keys()
+            assert not s.checked_resident and s.count["resident", "mlp"] == 1
+            assert sum(s.count["read", name] for name in first.calls) == 0
+        else:
+            assert not s.checking and len(s.plan) == 2
+            if corrupt:
+                assert original_dma.isdisjoint(s.plan)
+            assert s.count["resident", "mlp"] == 1
+            assert sum(s.count["read", name] for name in first.calls) == 1
+        assert sorted(first.calls.values()) == ([1, 2] if step == 4 + int(corrupt) else [2, 2])
+
+
+@pytest.mark.parametrize("previous_tier", ["absent", "resident", "offload"])
+def test_incremental_shadow_preserves_live_prefetch_and_checks_only_changes(copies, monkeypatch, previous_tier):
+    from torch.utils.checkpoint import checkpoint
+
+    from relax.backends.megatron.adaptive_offload_plan import Schedule
+
+    blocks = [torch.nn.Sequential() for _ in range(3)]
+    for layer in blocks:
+        layer.add_module("mlp", torch.nn.SiLU())
+    s = _submodules(copies, blocks, monkeypatch)
+    stable, changed, kept = keys = [(i, "mlp") for i in range(1, 4)]
+    s.step, s.plan, s.resident = 5, {stable: 0, kept: 2}, {kept: 0}
+    if previous_tier != "absent":
+        s.plan[changed] = 1
+    if previous_tier == "resident":
+        s.resident[changed] = 256
+    s.sizes = dict.fromkeys(keys, 256)
+    s.measure = s.slack = s.replay_ms = dict.fromkeys(keys, 1.0)
+    s.speeds, s.gaps = [1, 1], [10] * 3
+    # Both H2Ds would launch together. The shadow must not clobber the
+    # earlier group's prefetched bytes, even if the forward FIFO has retired.
+    schedule = Schedule({stable: 0, changed: 1}, {0: 2, 1: 2}, {0: 0, 1: 256})
+    monkeypatch.setattr(runtime, "choose_tiers", lambda *args: (schedule, {kept: 0}))
+    s.select()
+    pending = previous_tier != "offload"
+    assert s.shadow_keys == ({changed} if pending else set())
+    x = torch.randn(64, requires_grad=True)
+    y = expected = x
+    for i, layer in enumerate(blocks):
+        expected = torch.nn.functional.silu(expected)
+        y = s.checkpoint(i, layer, (y,), lambda: checkpoint(layer, y, use_reentrant=True))
+    y.sum().backward()
+    torch.testing.assert_close(y, expected)
+    torch.testing.assert_close(x.grad, torch.autograd.grad(expected.sum(), x)[0])
+    assert {k for k, _ in s.checks} == s.shadow_keys
+    assert s.count["read", "mlp"] == 2 - int(pending)
+    s.advance(6)
+    assert not s.checking and not s.shadow_keys and set(s.plan) == set(keys)
+
+
+def test_incremental_shadow_rejects_missing_resident_check_only(copies, monkeypatch):
+    from relax.backends.megatron.adaptive_offload_plan import Schedule
+
+    blocks = [torch.nn.Sequential() for _ in range(2)]
+    for layer in blocks:
+        layer.add_module("mlp", torch.nn.SiLU())
+    s = _submodules(copies, blocks, monkeypatch)
+    stable, changed = (1, "mlp"), (2, "mlp")
+    s.plan = {stable: 0, changed: 1}
+    s.sizes = dict.fromkeys(s.plan, 256)
+    s.measure = s.slack = s.replay_ms = dict.fromkeys(s.plan, 1.0)
+    s.speeds, s.gaps = [1, 1], [10, 10]
+    schedule = Schedule({stable: 0}, {0: 1}, {0: 0})
+    monkeypatch.setattr(runtime, "choose_tiers", lambda *args: (schedule, {changed: 0}))
+    s.select()
+    assert s.shadow_keys == {changed}
+    s.finish_shadow()
+    assert s.plan == {stable: 0}
+
+
+@pytest.mark.parametrize("reason", ["oversize", "side_stream", "ring"])
+def test_submodule_live_fallback_keeps_gradient_and_retires_at_boundary(copies, monkeypatch, reason):
+    block = torch.nn.Sequential()
+    block.add_module("self_attention", torch.nn.SiLU())
+    s = _submodules(copies, [block], monkeypatch)
+    key = (1, "self_attention")
+    s.step, s.plan, s.sizes, s.offsets = 4, {key: 0}, {key: 256}, {0: 0}
+    s.layout()
+    if reason == "side_stream":
+        s.compute_stream = object()
+    if reason == "ring":
+        assert s.pool.take(s.pool.capacity) == 0
+    x = torch.randn(65 if reason == "oversize" else 64, requires_grad=True)
+    ref = torch.nn.functional.silu(x)
+    grad = torch.autograd.grad(ref.sum(), x)[0]
+    actual = s.checkpoint(0, block, (x,), lambda: pytest.fail("duplicate forward"))
+    actual.sum().backward()
+    torch.testing.assert_close(actual, ref)
+    torch.testing.assert_close(x.grad, grad)
+    assert key in s.plan and key not in s.spec
+    s.advance(5)
+    assert not s.plan and not s.selected_groups
+
+
+def test_submodule_offload_detects_mutation_after_snapshot(copies, monkeypatch):
+    block = torch.nn.Sequential()
+    block.add_module("mlp", torch.nn.SiLU())
+    s = _submodules(copies, [block], monkeypatch)
+    key = (1, "mlp")
+    s.step, s.plan, s.sizes, s.offsets = 4, {key: 0}, {key: 256}, {0: 0}
+    s.layout()
+    x = torch.randn(64, requires_grad=True)
+    y = s.checkpoint(0, block, (x,), lambda: pytest.fail("unexpected replay"))
+    assert key in s.spec
+    with torch.no_grad():
+        x.add_(1)
+    with pytest.raises(RuntimeError, match="modified in-place"):
+        y.sum().backward()
+
+
+def test_adapter_and_default_share_calibration_shadow_and_live_gradients(copies, monkeypatch):
+    from megatron.core.tensor_parallel import random as tp_random
+    from torch.utils.checkpoint import checkpoint
+
+    monkeypatch.setattr(tp_random, "_get_all_rng_states", lambda: (torch.get_rng_state(),))
+    monkeypatch.setattr(tp_random, "_set_all_rng_states", torch.set_rng_state)
+    monkeypatch.setattr(submodules, "_adapters", {})
+    flags = []
+
+    class MLP(torch.nn.Sequential):
+        pass
+
+    class Layer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attention = torch.nn.SiLU()
+            self.mlp = MLP(torch.nn.Linear(8, 8), torch.nn.Tanh())
+
+        def _forward_attention(self, x):
+            return self.self_attention(x)
+
+        def _forward_mlp(self, x):
+            return x + self.mlp(x)
+
+        def forward(self, x):
+            return self._forward_mlp(self._forward_attention(x))
+
+    def adapter(module, original, wrap):
+        project = wrap("project", module[0])
+
+        def activate(x):
+            flags.append(runtime.use_sm_metadata.get())
+            return module[1](x)
+
+        act = wrap("act", activate)
+        return lambda x: x + act(project(x))
+
+    submodules.register_offload_adapter(MLP, adapter)
+    layer = Layer()
+    x = torch.randn(8, 8, requires_grad=True)
+    params = (x, *layer.parameters())
+    expected = layer(x)
+    grads = torch.autograd.grad(expected.sum(), params)
+    s = _submodules(copies, [layer], monkeypatch)
+    attention, project, act = (1, "self_attention"), (1, "mlp.project"), (1, "mlp.act")
+    assert set(s.kinds) == {attention, project, act}
+    for step in range(5):
+        if step == 3:
+            # Exercise all three choices within the same checkpoint.
+            assert set(s.sizes) == {attention, project, act}
+            s.step, s.micro = 3, -1
+            s.plan, s.resident, s.offsets = {attention: 0, project: 0}, {attention: 0}, {0: 0}
+            s.layout()
+            s.shadow_keys, s.checking = set(s.plan), True
+            s.selected_groups.clear()
+            s.samples.clear()
+        else:
+            s.advance(step)
+        flags.clear()
+        for t in params:
+            t.grad = None
+        y = s.checkpoint(0, layer, (x,), lambda: checkpoint(layer, x, use_reentrant=True))
+        y.sum().backward()
+        assert flags == [True, True] and not runtime.use_sm_metadata.get()
+        torch.testing.assert_close(y, expected)
+        for t, grad in zip(params, grads, strict=True):
+            torch.testing.assert_close(t.grad, grad)
+    assert s.count["read", "mlp.project"] == s.count["resident", "self_attention"] == 1
+    assert (1, "mlp") not in s.plan and act not in s.plan
+    flags.clear()
+    with torch.inference_mode():
+        torch.testing.assert_close(layer(x), expected)
+    assert not flags
+
+
+def test_adapter_decline_and_subclasses_use_default_without_partial_registration(copies, monkeypatch):
+    monkeypatch.setattr(submodules, "_adapters", {})
+    calls = []
+
+    class Other(torch.nn.SiLU):
+        pass
+
+    def decline(module, forward, wrap):
+        calls.append(module)
+        wrap("unused", forward)
+        return None
+
+    submodules.register_offload_adapter(torch.nn.SiLU, decline)
+    with pytest.raises(ValueError, match="Duplicate offload adapter"):
+        submodules.register_offload_adapter(torch.nn.SiLU, decline)
+    layer = torch.nn.Sequential()
+    layer.add_module("self_attention", Other())
+    layer.add_module("mlp", torch.nn.SiLU())
+    s = _submodules(copies, [layer], monkeypatch)
+    assert calls == [layer.mlp]
+    assert set(s.kinds) == {(1, "self_attention"), (1, "mlp")}
+    s.start_micro()
+    layer(torch.randn(64, requires_grad=True)).sum().backward()
+    assert s.sizes == dict.fromkeys(s.kinds, 256)
+
+
+def test_invalid_adapter_does_not_leave_half_wrapped_layer(copies, monkeypatch):
+    monkeypatch.setattr(submodules, "_adapters", {})
+
+    def bad(module, forward, wrap):
+        wrap("part", forward)
+        return wrap("part", forward)
+
+    submodules.register_offload_adapter(torch.nn.SiLU, bad)
+    layer = torch.nn.Sequential()
+    layer.add_module("self_attention", torch.nn.Tanh())
+    layer.add_module("mlp", torch.nn.SiLU())
+    with pytest.raises(ValueError, match="Duplicate offload candidate"):
+        _submodules(copies, [layer], monkeypatch)
+    assert "forward" not in vars(layer.self_attention) and "forward" not in vars(layer.mlp)
+
+
+def test_inconsistent_rank_boundaries_exclude_even_matching_sibling(scheduler, monkeypatch):
+    s = scheduler
+    a, b = (1, "self_attention"), (2, "self_attention")
+    s.sizes = {a: MIB, b: MIB}
+    s.probe_mib = 1
+    for tag in ["d2h", "h2d", ("d2d", 1), a, b]:
+        s.samples[tag].append((SimpleNamespace(elapsed_time=lambda end: 1.0), None))
+
+    def gather(row):
+        metrics, sizes = row
+        peer = dict(metrics)
+        peer["boundaries"] = {**metrics["boundaries"], 0: [*metrics["boundaries"][0], "mlp.split"]}
+        return [row, (peer, sizes)]
+
+    monkeypatch.setattr(runtime, "_gather", gather)
+    s.calibrate()
+    assert set(s.measure) == {b}
+    assert s.measure[b] == 0 and s.local_gain[b] == 1.0
+
+
+def test_shared_submodule_keeps_entire_group_native(copies, monkeypatch):
+    shared = torch.nn.SiLU()
+    layers = [torch.nn.Sequential() for _ in range(2)]
+    for layer in layers:
+        layer.add_module("self_attention", shared)
+        layer.add_module("mlp", torch.nn.Tanh())
+    s = _submodules(copies, layers, monkeypatch)
+    assert not s.kinds and "forward" not in vars(shared)
+    s.step = 4
+    x = torch.randn(8, requires_grad=True)
+    assert s.checkpoint(0, None, (x,), lambda: x) is x
+
+
+def test_install_enables_saved_tensors_and_metadata_only_in_adaptive_scope(copies, monkeypatch):
+    from torch.utils.checkpoint import checkpoint
+
+    from relax.backends.megatron import (
+        adaptive_probe,
+        checkpoint_metadata_transfer,
+        checkpoint_offload_plan,
+        checkpoint_saved_tensors,
+    )
+
+    seen = []
+
+    class Probe(torch.nn.SiLU):
+        def forward(self, x):
+            seen.append(runtime.use_sm_metadata.get())
+            return super().forward(x)
+
+    layer = torch.nn.Sequential()
+    layer.add_module("mlp", Probe())
+    block = torch.nn.Sequential(layer)
+    block.layers = [layer]
+    block.config = SimpleNamespace(
+        recompute_granularity="full",
+        recompute_method="uniform",
+        recompute_num_layers=1,
+        pipeline_model_parallel_size=1,
+        bf16=True,
+        fp8=False,
+        fp4=False,
+        distribute_saved_activations=False,
+        cpu_offloading=False,
+    )
+    args = SimpleNamespace(adaptive_activation_offload=True, activation_gpu_pool_gib=10, checkpoint_offload_mib=1024)
+    monkeypatch.setattr(adaptive_probe, "record_gc", lambda step: None)
+    monkeypatch.setattr(checkpoint_offload_plan, "_decoder", lambda chunk: chunk)
+    monkeypatch.setattr(checkpoint_saved_tensors, "CheckpointActivationOffload", lambda *a, **kw: copies.manager)
+    metadata = []
+    monkeypatch.setattr(checkpoint_metadata_transfer, "install", lambda device, model: metadata.append(model))
+    checkpoint_offload_plan.install(args, 0, 0, [block], None, None)
+    plan = block._relax_checkpoint_saved_tensors
+    s = plan.manager.adaptive_offload
+    s.pool, s.host = copies.pool, copies.host
+    s.manager.device = torch.device("cpu")
+    s.manager.persistent = set()
+    s.manager.is_discarded = lambda tensor: False
+    _clock(s, monkeypatch, 0.05)
+    x = torch.randn(64, requires_grad=True)
+    y, _ = plan.checkpoint(block, 0, layer, (x,), None, lambda: checkpoint(layer, x, use_reentrant=True))
+    y.sum().backward()
+    assert s.sizes == {(1, "mlp"): 256}
+    assert metadata == [block] and seen == [True, True]
+    assert not runtime.use_sm_metadata.get()
+
+
+def test_declined_replay_group_retains_original_kernels(offload_setup, monkeypatch):
+    manager, layers = offload_setup
+    monkeypatch.setattr(submodules, "_replay_adapters", {})
+    installed = []
+
+    def bind(layer, ops):
+        ops.bind(layer.self_attention, "forward", ops.wrap("unused", layer.self_attention.forward))
+        ops.on_install(lambda: installed.append(ops.index))
+        return ops.index == 1
+
+    submodules.register_offload_adapter(type(layers[0]), bind, replay=True)
+    s = AdaptiveOffloadRuntime(manager, layers[:2], 10 << 30, width=2)
+    assert not s.operator_keys and not installed
+    assert s.kinds == {(1, "self_attention"): "self_attention", (2, "self_attention"): "self_attention"}
+    assert all("forward" not in vars(layer) for layer in layers[:2])
+
+
+def test_collective_reservation_and_replay_dependency(copies, monkeypatch):
+    monkeypatch.setattr(submodules, "_replay_adapters", {})
+
+    def bind(layer, ops):
+        ops.declare("project", collective=True)
+        ops.declare("expert", dynamic=True)
+        ops.declare("activation", requires="expert")
+        return True
+
+    submodules.register_offload_adapter(torch.nn.Identity, bind, replay=True)
+    s = _submodules(copies, [torch.nn.Identity()], monkeypatch)
+    project, expert, activation = (1, "project"), (1, "expert"), (1, "activation")
+    s.sizes = {project: 512, expert: s.pool.capacity, activation: 256}
+    s.plan = dict.fromkeys(s.sizes, 0)
+    s.offsets = {0: 0}
+    s.step = 4
+    s.layout()
+    s.start_micro()
+    assert s.reserve == 512 and not s.selected_groups
+    s.finish(expert, False, None, (torch.zeros(s.pool.capacity, dtype=torch.uint8),))
+    assert not s.hit(expert)
+    with pytest.raises(RuntimeError, match="Missing planned collective"):
+        s.hit(project)
+    data = torch.arange(128.0)
+    s.finish(project, False, None, (data,))
+    assert s.hit(project)
     s.transfer(0)
-    restored = s.kernel(key, True, ("attention",), lambda: pytest.fail("unexpected recomputation"))
-    torch.testing.assert_close(restored, expected, check_stride=True)
-    assert s.manager.stats["d2h_bytes"] == 30
+    torch.testing.assert_close(s.read(project)[0], data)
+    s.plan.pop(expert)
+    s.layout()
+    assert activation not in s.plan
 
 
-def test_side_stream_never_overwrites_or_consumes_compute_stream_storage(copies):
-    s = copies
-    key = (1, "projection")
-    s.sizes, s.plan, s.resident = {key: 256}, {key: 0}, {key: 0}
-    s.resident_buffer = torch.empty(256, dtype=torch.uint8)
-    expected = torch.ones(8)
-    s.kernel(key, False, (), lambda: expected)
-    s.compute_stream = object()
-    actual = s.kernel(key, True, (), lambda: expected + 1)
-    torch.testing.assert_close(actual, expected + 1)
-    assert s.count["read", "projection"] == 0
-    torch.testing.assert_close(s.spec[key][0], expected)
+def test_replay_differing_collective_sizes_are_rejected(copies, monkeypatch):
+    monkeypatch.setattr(submodules, "_replay_adapters", {})
+
+    def bind(layer, ops):
+        ops.declare("projection", collective=True)
+        ops.declare("expert", dynamic=True)
+        return True
+
+    submodules.register_offload_adapter(torch.nn.Identity, bind, replay=True)
+    s = _submodules(copies, [torch.nn.Identity()], monkeypatch)
+    projection, expert = (1, "projection"), (1, "expert")
+    s.sizes = {projection: 256, expert: 256}
+    s.probe_mib = 1
+    for tag in ["d2h", "h2d", ("d2d", 1), projection, expert]:
+        s.samples[tag].append((SimpleNamespace(elapsed_time=lambda end: 1.0), None))
+    monkeypatch.setattr(runtime, "_gather", lambda row: [row, (row[0], {projection: 512, expert: 512})])
+    s.calibrate()
+    assert projection not in s.measure and s.sizes[expert] == 512 and expert in s.measure
+
+
+def test_replay_dependencies_cannot_outlive_a_missing_ancestor(copies, monkeypatch):
+    monkeypatch.setattr(submodules, "_replay_adapters", {})
+
+    def bind(layer, ops):
+        with pytest.raises(ValueError, match="Declare"):
+            ops.declare("a", requires="b")
+        ops.declare("a")
+        ops.declare("b", requires="a")
+        ops.declare("c", requires="b")
+        return True
+
+    submodules.register_offload_adapter(torch.nn.Identity, bind, replay=True)
+    s = _submodules(copies, [torch.nn.Identity()], monkeypatch)
+    s.plan = {(1, "c"): 0, (1, "b"): 0}
+    s.layout()
+    assert not s.plan
+
+
+def test_operator_shadow_handles_output_count_change(copies, monkeypatch):
+    monkeypatch.setattr(submodules, "_replay_adapters", {})
+
+    def bind(layer, ops):
+        ops.declare("core")
+        return True
+
+    submodules.register_offload_adapter(torch.nn.Identity, bind, replay=True)
+    s = _submodules(copies, [torch.nn.Identity()], monkeypatch)
+    key = (1, "core")
+    s.step, s.plan, s.resident, s.sizes = 3, {key: 0}, {key: 0}, {key: 256}
+    s.checking, s.shadow_keys = True, {key}
+    s.start_micro()
+    t = torch.arange(4)
+    s.finish(key, False, None, (t,))
+    s.finish(key, True, None, (t, t))
+    s.finish_shadow()
+    assert key not in s.plan
+
+
+@pytest.mark.parametrize("flag", ["_relax_moe_reuse", "_relax_retain_activations"])
+def test_existing_megatron_replay_keeps_its_native_forward(copies, monkeypatch, flag):
+    layer = torch.nn.Sequential()
+    layer.add_module("mlp", torch.nn.SiLU())
+    layer.config = SimpleNamespace(**{flag: True})
+    s = _submodules(copies, [layer], monkeypatch)
+    assert not s.kinds and "forward" not in vars(layer.mlp)
+    s.step = 4
+    x = torch.randn(4)
+    calls = []
+    out = s.checkpoint(0, layer, (x,), lambda: calls.append(True) or layer(x))
+    assert calls == [True]
+    torch.testing.assert_close(out, torch.nn.functional.silu(x))
