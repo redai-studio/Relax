@@ -439,7 +439,13 @@ def test_masked_grpo_matches_dense_policy_loss_and_gradients(monkeypatch, temper
     expected_loss, expected_metrics = backend.policy_loss_function(args, batch, dense, reducer)
     expected_loss.backward()
 
-    backend.prepare_response_indices(args, batch)
+    # A hybrid step may merge a partially masked mini with a fully dense or empty mini.
+    fields = ("loss_masks", "response_lengths", "total_lengths")
+    left = {key: batch[key][:1] for key in fields}
+    right = {key: batch[key][1:] for key in fields}
+    for mini in (left, right):
+        backend.prepare_response_indices(args, mini)
+    batch["response_indices"] = left["response_indices"] + right["response_indices"]
     indices, empty, full = batch["response_indices"]
     assert indices.tolist() == [0, 3, 5] and empty is None and full is None
     for key in ("log_probs", "ref_log_probs"):

@@ -112,6 +112,9 @@ def prepare_response_indices(args: Namespace, batch: RolloutBatch) -> None:
         or getattr(args, "rl_selective_logits", False)
     ):
         return
+    # Hybrid training concatenates fields across mini-batches. Keep a slot for
+    # every sample even when this entire mini-batch uses dense scoring.
+    batch["response_indices"] = [None] * len(batch["response_lengths"])
     masks = batch.get("loss_masks")
     if not masks or not all(
         isinstance(m, torch.Tensor) and m.numel() == r < n
