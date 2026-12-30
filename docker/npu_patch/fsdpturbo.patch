@@ -33,10 +33,10 @@ index 1671385..3b5f31a 100644
          if isinstance(experts, torch.nn.ModuleList):
              for expert in experts:
 diff --git a/fsdp_turbo/distributed/fine_grained_fully_shard/fully_shard.py b/fsdp_turbo/distributed/fine_grained_fully_shard/fully_shard.py
-index ee41f79..ee9664d 100644
+index 0a658be..2170899 100644
 --- a/fsdp_turbo/distributed/fine_grained_fully_shard/fully_shard.py
 +++ b/fsdp_turbo/distributed/fine_grained_fully_shard/fully_shard.py
-@@ -129,7 +129,7 @@ def fully_shard(
+@@ -132,7 +132,7 @@ def fully_shard(
  
      _move_states_to_device(params, buffers, device)
      if params:
@@ -45,7 +45,7 @@ index ee41f79..ee9664d 100644
              params,
              modules,
              mesh_info,
-@@ -142,6 +142,12 @@ def fully_shard(
+@@ -145,6 +145,12 @@ def fully_shard(
              direct_all_gather_min_full_mb=direct_all_gather_min_full_mb,
              direct_all_gather_max_params=direct_all_gather_max_params,
          )
@@ -59,10 +59,10 @@ index ee41f79..ee9664d 100644
      # For Dynamo
      for managed_module in managed_modules:
 diff --git a/fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py b/fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py
-index 56bd984..26b36fe 100644
+index c699977..4aee18e 100644
 --- a/fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py
 +++ b/fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py
-@@ -274,7 +274,16 @@ class FSDPParamGroup(PyTorchFSDPParamGroup):
+@@ -309,7 +309,16 @@ class FSDPParamGroup(PyTorchFSDPParamGroup):
                  with torch.no_grad():
                      unsharded_param = src.to(self.device, non_blocking=True)
                  if fsdp_param.is_dtensor:
@@ -81,7 +81,7 @@ index 56bd984..26b36fe 100644
              self._to_unsharded()
              self._all_gather_result = None
 diff --git a/fsdp_turbo/distributed/fine_grained_fully_shard/state.py b/fsdp_turbo/distributed/fine_grained_fully_shard/state.py
-index eefd317..1be03a9 100644
+index a2b807e..db2655a 100644
 --- a/fsdp_turbo/distributed/fine_grained_fully_shard/state.py
 +++ b/fsdp_turbo/distributed/fine_grained_fully_shard/state.py
 @@ -149,6 +149,13 @@ class FSDPState(PyTorchFSDPState):
@@ -225,10 +225,10 @@ index 6b77d90..69ab44b 100644
      local_padding_idx = None
      if module.padding_idx is not None:
 diff --git a/fsdp_turbo/fsdp_turbo_config.py b/fsdp_turbo/fsdp_turbo_config.py
-index 61d4742..e978ff0 100644
+index 44cd1bd..ffa43da 100644
 --- a/fsdp_turbo/fsdp_turbo_config.py
 +++ b/fsdp_turbo/fsdp_turbo_config.py
-@@ -339,6 +339,12 @@ class TrainRunConfig:
+@@ -353,6 +353,12 @@ class TrainRunConfig:
      profile: ProfileConfig = field(default_factory=ProfileConfig)
      memory_snapshot: MemorySnapshotConfig = field(default_factory=MemorySnapshotConfig)
  
@@ -241,7 +241,7 @@ index 61d4742..e978ff0 100644
  
  @dataclass
  class CheckpointConfig:
-@@ -675,6 +681,7 @@ class DistributedConfig:
+@@ -765,6 +771,7 @@ class DistributedConfig:
      vocab_fully_shard_parallel_size: Optional[int] = None
      vocab_data_parallel_size: int = 1
      vp_plan: VPPlanConfig = None
@@ -249,7 +249,7 @@ index 61d4742..e978ff0 100644
      # Give independent parallel dimensions separate communication groups.
      split_com_groups: bool = False
      kda_p2p_parallel_size: int = 1
-@@ -794,8 +801,12 @@ class FSDPTurboConfig:
+@@ -884,8 +891,12 @@ class FSDPTurboConfig:
      ops: OpsConfig = field(default_factory=OpsConfig)
 
      def __post_init__(self):
@@ -262,7 +262,7 @@ index 61d4742..e978ff0 100644
          self.validate_ops_config()
          self.validate_model_config()
          self.validate_indexer_loss_config()
-@@ -889,7 +900,7 @@ class FSDPTurboConfig:
+@@ -994,7 +1005,7 @@ class FSDPTurboConfig:
          if any(
              module_name_match(pattern, name)
              for pattern in [*recompute_patterns, *swap_patterns]
@@ -271,7 +271,7 @@ index 61d4742..e978ff0 100644
          ):
              raise ValueError("memory.chunk_loss cannot wrap the head or root in recompute/swap_activation hooks.")
  
-@@ -1867,6 +1878,10 @@ class FSDPTurboConfig:
+@@ -2041,6 +2052,10 @@ class FSDPTurboConfig:
          for scope in self.memory.op_replay_scopes:
              if not scope.apply_modules or not isinstance(scope.save_rng, bool):
                  raise ValueError("Replay scopes require apply_modules and boolean save_rng")
@@ -532,7 +532,7 @@ index e75489d..6de5eba 100644
  
          def _on_get_saved_tensor(tensor) -> torch.Tensor:
 diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py b/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py
-index 1a35922..9c75cc5 100644
+index 88fcc50..438f444 100644
 --- a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py
 +++ b/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py
 @@ -19,10 +19,13 @@ global sequence coordinates. Window-only BSND attention crops raw KV after gathe
@@ -549,7 +549,7 @@ index 1a35922..9c75cc5 100644
  from torch.utils.checkpoint import checkpoint
 
  from fsdp_turbo.distributed.context_parallel.kv_allgather.utils import kv_allgather
-@@ -188,6 +191,24 @@ def exchange_cp_hash_inputs_halo(
+@@ -191,6 +194,24 @@ def exchange_cp_hash_inputs_halo(
      return torch.cat((halo, input_ids), dim=1), slice(halo_size, halo_size + length)
 
 
@@ -574,7 +574,7 @@ index 1a35922..9c75cc5 100644
  def _indexer_forward(
      indexer,
      hidden_states,
-@@ -201,6 +222,7 @@ def _indexer_forward(
+@@ -204,6 +225,7 @@ def _indexer_forward(
      candidates,
      *,
      attention_mask=None,
@@ -582,7 +582,7 @@ index 1a35922..9c75cc5 100644
  ):
      ratio = indexer.compress_ratio
      length = hidden_states.shape[1]
-@@ -208,12 +230,17 @@ def _indexer_forward(
+@@ -211,6 +233,12 @@ def _indexer_forward(
          k = indexer.k_norm(indexer.wk(latent))
          k = apply_rotary_emb(k, rotary_freqs[start : start + length : ratio])
          index_k = kv_allgather(k, group, gather_dim=1)
@@ -595,23 +595,7 @@ index 1a35922..9c75cc5 100644
      q = indexer.wq_b(query_latent).unflatten(-1, (indexer.n_local_heads, indexer.index_head_dim))
      q = apply_rotary_emb(q, rotary_freqs[start : start + length])
      weights = indexer.weights_proj(hidden_states) * (indexer.softmax_scale * indexer.n_heads**-0.5)
--    selection_key = (
--        index_k[:, : (start + length) // ratio] if indexer.native_indexer or indexer.quantized_indexer else index_k
--    )
-+    trim_key = indexer.native_indexer or indexer.quantized_indexer
-+    selection_key = index_k[:, : (start + length) // ratio] if trim_key else index_k
-     indices, block_ids, block_lengths = indexer.select(
-         q,
-         selection_key,
-@@ -225,16 +252,24 @@ def _indexer_forward(
-     )
-     if indexer.is_candidate_source:
-         candidates = (block_ids, block_lengths)
--    return canonical_index_order(indices).int(), index_k, candidates, (q, index_k, weights)
-+    # Eager selectors, including QLI and QSLI, already return ascending positions with padding last.
-+    if indexer.native_indexer:
-+        indices = canonical_index_order(indices)
-+    return indices.int(), index_k, candidates, (q, index_k, weights)
+@@ -234,6 +262,9 @@ def _indexer_forward(
 
 
  def _bsnd_kv_slice(kv, start, end):
@@ -621,53 +605,7 @@ index 1a35922..9c75cc5 100644
      rows = kv.narrow(1, start, end - start).contiguous()
      # At B=1 contiguous() can keep the full sequence batch stride; CANN reads the literal stride.
      return rows.view(rows.shape)
-
-
--def _bsnd_cp_flash_attention(attention, query, kv, window_indices, compress_kv, topk_idxs, prefix_end, *, kv_start=0):
-+def _bsnd_cp_flash_attention(
-+    attention, query, kv, window_indices, compress_kv, topk_idxs, prefix_end, *, kv_start=0, topk_is_ordered=False
-+):
-     """Right-align Q and raw KV at global prefix_end; kv starts at global kv_start."""
-     ratio = attention.compress_ratio or 1
-     compressed_length = prefix_end // ratio if compress_kv is not None else 0
-@@ -247,7 +282,9 @@ def _bsnd_cp_flash_attention(attention, query, kv, window_indices, compress_kv,
-     relative_indices = None
-     if compressed_length:
-         # CP top-k addresses [original KV | compressed KV]; the kernel indexes compressed KV alone.
--        relative_indices = canonical_index_order(torch.where(topk_idxs >= 0, topk_idxs - kv.size(1), -1))
-+        relative_indices = torch.where(topk_idxs >= 0, topk_idxs - kv.size(1), -1)
-+        if not topk_is_ordered:
-+            relative_indices = canonical_index_order(relative_indices)
-     return indexed_sparse_attention(
-         query.contiguous(),
-         _bsnd_kv_slice(kv, window_start - kv_start, prefix_end - kv_start),
-@@ -262,7 +299,16 @@ def _bsnd_cp_flash_attention(attention, query, kv, window_indices, compress_kv,
-
-
- def _tiled_indexed_attention(
--    attention, query_latent, kv, indices, rotary_freqs, *, shard_start=0, compress_kv=None, topk_idxs=None
-+    attention,
-+    query_latent,
-+    kv,
-+    indices,
-+    rotary_freqs,
-+    *,
-+    shard_start=0,
-+    compress_kv=None,
-+    topk_idxs=None,
-+    topk_is_ordered=False,
- ):
-     """Recompute Q, attention and output projection per tile from the compact query latent."""
-     batch, length = query_latent.shape[:2]
-@@ -285,6 +331,7 @@ def _tiled_indexed_attention(
-             compressed_indices,
-             prefix_end,
-             kv_start=kv_start,
-+            topk_is_ordered=topk_is_ordered,
-         )
-         tile = tile.clone()
-         tile = apply_rotary_emb(tile, local_freqs, True)
-@@ -324,15 +371,19 @@ def compute_context_parallel_attention(
+@@ -362,15 +393,19 @@ def compute_context_parallel_attention(
      state: ContextParallelAttentionState | None = None,
      attention_mask: torch.Tensor | None = None,
  ) -> tuple[torch.Tensor, ContextParallelAttentionState]:
@@ -691,7 +629,7 @@ index 1a35922..9c75cc5 100644
      rotary_freqs = attention.freqs_cis[start : start + length]
      query_latent = attention.q_norm(attention.wq_a(hidden_states))
      kv = attention.kv_norm(attention.wkv(hidden_states))
-@@ -347,19 +398,24 @@ def compute_context_parallel_attention(
+@@ -385,19 +420,24 @@ def compute_context_parallel_attention(
      if attention.compress_ratio:
          latent = attention.compressor(hidden_states, 0) if attention.is_kv_source else None
          if attention.is_index_source:
@@ -729,13 +667,6 @@ index 1a35922..9c75cc5 100644
          if latent is not None:
              # Index K was computed from the unrotated latent above. Clone before
              # RoPE so autograd's saved indexer input is never modified in place.
-@@ -397,5 +453,6 @@ def compute_context_parallel_attention(
-         shard_start=start,
-         compress_kv=compress_kv if attention.compress_ratio else None,
-         topk_idxs=topk_idxs if attention.compress_ratio else None,
-+        topk_is_ordered=True,
-     )
-     return output, ContextParallelAttentionState(compress_kv, index_k, topk_idxs, candidates, indexer_inputs)
 diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/model.py b/fsdp_turbo/models/deepseek/deepseek_v41/model.py
 index bf038e2..f307473 100644
 --- a/fsdp_turbo/models/deepseek/deepseek_v41/model.py
@@ -758,10 +689,10 @@ index bf038e2..f307473 100644
              if cp_state is not None:
                  h, pre_mix, cp_state = layer_output
 diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/runtime.py b/fsdp_turbo/models/deepseek/deepseek_v41/runtime.py
-index 161353f..5263b52 100644
+index be22fc8..5263b52 100644
 --- a/fsdp_turbo/models/deepseek/deepseek_v41/runtime.py
 +++ b/fsdp_turbo/models/deepseek/deepseek_v41/runtime.py
-@@ -29,11 +29,21 @@ TNDDocumentState = dict[
+@@ -29,6 +29,14 @@ TNDDocumentState = dict[
  ]
 
 
@@ -776,14 +707,7 @@ index 161353f..5263b52 100644
  class ContextParallelAttentionState(NamedTuple):
      """Pass cross-layer CP tensors explicitly across activation-checkpoint boundaries.
 
-     Each layer returns a new state; replay never reads a later layer's mutable
-     cache. Floating tensors keep their autograd edges to the source layers.
-+    In BSND, topk_idxs must contain global positions in ascending order with
-+    any -1 padding at the end. Query slices preserve this order in each row.
-     TND uses per-document maps, copying their containers before each layer writes.
-     """
-
-@@ -43,6 +53,14 @@ class ContextParallelAttentionState(NamedTuple):
+@@ -45,6 +53,14 @@ class ContextParallelAttentionState(NamedTuple):
      candidates: tuple[torch.Tensor, torch.Tensor] | None = None
      indexer_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
      tnd_documents: TNDDocumentState | None = None
@@ -1815,7 +1739,7 @@ index 67fa3ee..aa14a50 100644
                  _weight=shared_weight,
              )
 diff --git a/fsdp_turbo/models/qwen/qwen3_5_moe/modeling_qwen3_5_moe.py b/fsdp_turbo/models/qwen/qwen3_5_moe/modeling_qwen3_5_moe.py
-index 603bccc..afc1307 100644
+index 26c08a7..3f2a552 100644
 --- a/fsdp_turbo/models/qwen/qwen3_5_moe/modeling_qwen3_5_moe.py
 +++ b/fsdp_turbo/models/qwen/qwen3_5_moe/modeling_qwen3_5_moe.py
 @@ -132,6 +132,7 @@ class Qwen3_5MoeGatedDeltaNet(hf.Qwen3_5MoeGatedDeltaNet):
@@ -1889,7 +1813,7 @@ index 603bccc..afc1307 100644
              inputs_embeds=inputs_embeds,
              mm_token_type_ids=mm_token_type_ids,
              cache_position=cache_position,
-@@ -877,10 +881,9 @@ class Qwen3_5MoeForConditionalGeneration(hf.Qwen3_5MoeForConditionalGeneration):
+@@ -875,10 +879,9 @@ class Qwen3_5MoeForConditionalGeneration(hf.Qwen3_5MoeForConditionalGeneration):
              loss=loss,
              aux_loss=aux_loss,
              logits=logits,
@@ -2021,7 +1945,7 @@ index 5d20320..61afaad 100644
 +    output, state = kernel(q, k, v, g, beta, **kwargs)
      return (output.transpose(1, 2) if head_first else output), state
 diff --git a/fsdp_turbo/ops/config.py b/fsdp_turbo/ops/config.py
-index bbe092f..d4c9dd9 100644
+index 93ec86e..35982ef 100644
 --- a/fsdp_turbo/ops/config.py
 +++ b/fsdp_turbo/ops/config.py
 @@ -37,6 +37,7 @@ class OpsConfig:
@@ -2029,9 +1953,9 @@ index bbe092f..d4c9dd9 100644
      causal_flash_attention: Backend | None = None
      chunk_gated_delta_rule: Backend | None = None
 +    chunk_kda: Backend | None = None
+     chunk_loss: Backend | None = None
      clipped_swiglu: Backend | None = None
      compressor: Backend | None = None
-     csa_compress_regions: Backend | None = None
 diff --git a/fsdp_turbo/ops/fla_compat.py b/fsdp_turbo/ops/fla_compat.py
 new file mode 100644
 index 0000000..6c049e8
@@ -2144,46 +2068,10 @@ index 3c266e4..f985d5f 100644
      cu = None if cu_seqlens is None else torch.tensor(cu_seqlens, dtype=torch.int64, device=q.device)
      indices = (
 diff --git a/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2_eager.py b/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2_eager.py
-index c6365df..89b71ba 100644
+index 4c782cd..89b71ba 100644
 --- a/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2_eager.py
 +++ b/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2_eager.py
-@@ -93,6 +93,15 @@ def lightning_indexer_v2_eager(
-     return result if candidate_topk_blocks > 0 else result[0]
-
-
-+def _ordered_positions(positions: torch.Tensor, valid: torch.Tensor, limit: int) -> torch.Tensor:
-+    """Sort valid columns once, with a sentinel beyond every valid position."""
-+    # FP32 represents every integer through 2**24, including the padding sentinel.
-+    if limit <= 2**24:
-+        positions = positions.float()
-+    ordered = torch.where(valid, positions, limit).sort(dim=-1).values
-+    return torch.where(ordered == limit, -1, ordered).long()
-+
-+
- def _candidate_blocks(score, visible, topk_blocks, block_size, stable):
-     """Select candidate blocks, retaining the newest visible block."""
-     batch_size, sequence_length, key_length = score.shape
-@@ -114,13 +123,12 @@ def _candidate_blocks(score, visible, topk_blocks, block_size, stable):
-         if stable
-         else block_scores.topk(count, dim=-1).indices
-     )
--    keep = torch.zeros_like(block_scores, dtype=torch.bool).scatter_(
--        -1, chosen, block_scores.gather(-1, chosen) > -torch.inf
--    )
--    lengths = keep.sum(dim=-1).reshape(batch_size * sequence_length, 1).int()
--    block_ids = torch.arange(num_blocks, device=score.device).expand_as(keep)
--    indices = block_ids.masked_fill(~keep, num_blocks).sort(dim=-1).values
--    indices = indices.masked_fill(indices == num_blocks, -1).int()
-+    valid = block_scores.gather(-1, chosen) > -torch.inf
-+    lengths = valid.sum(dim=-1).reshape(batch_size * sequence_length, 1).int()
-+    indices = _ordered_positions(chosen, valid, num_blocks).int()
-+    # The dense candidate contract keeps one slot per block, even for a smaller TopK.
-+    if count < num_blocks:
-+        indices = torch.nn.functional.pad(indices, (0, num_blocks - count), value=-1)
-     return indices.reshape(batch_size * sequence_length, 1, num_blocks), lengths
-
-
-@@ -134,11 +142,20 @@ def _candidate_mask(score, candidate_block_indices, candidate_block_length, bloc
+@@ -142,11 +142,20 @@ def _candidate_mask(score, candidate_block_indices, candidate_block_length, bloc
      valid = valid & (flat_indices >= 0) & (flat_indices < num_blocks)
      mask = torch.zeros(batch_size * sequence_length, num_blocks + 1, dtype=torch.bool, device=score.device)
      mask.scatter_(-1, flat_indices.long().masked_fill(~valid, num_blocks), True)
@@ -2209,7 +2097,7 @@ index c6365df..89b71ba 100644
 
 
  def select_compressed_keys(
-@@ -214,8 +231,7 @@ def select_compressed_keys(
+@@ -222,8 +231,7 @@ def select_compressed_keys(
              stable,
              sort_by_position,
          )
@@ -2219,201 +2107,6 @@ index c6365df..89b71ba 100644
      visible = (
          ((torch.arange(1, sequence_length + 1, device=query.device) + (query_start or 0)) // compress_ratio)
          .unsqueeze(0)
-@@ -250,17 +266,23 @@ def select_compressed_keys(
-         if stable
-         else score.topk(width, dim=-1, sorted=not sort_by_position).indices
-     )
--    if sort_by_position:
-+    # A negative offset can turn a valid position into a negative output. Keep the legacy stable partition.
-+    if sort_by_position and index_offset < 0:
-         selected = selected.sort(dim=-1).values
-     valid = (
-         selected < visible
-         if model_reference and (query_start is None or reference_decode or reference_segment)
-         else score.gather(-1, selected) > -torch.inf
-     )
--    selected = torch.where(valid, selected + index_offset, -1)
--    selected = selected.masked_fill(~valid_rows.unsqueeze(-1), -1)
--    order = torch.argsort(selected < 0, dim=-1, stable=True)
--    selected = selected.gather(-1, order)
-+    valid = valid & valid_rows.unsqueeze(-1)
-+    if sort_by_position and index_offset >= 0:
-+        selected = _ordered_positions(selected, valid, key.shape[1])
-+        if index_offset:
-+            selected = torch.where(selected >= 0, selected + index_offset, -1)
-+    else:
-+        selected = torch.where(valid, selected + index_offset, -1)
-+        order = torch.argsort(selected < 0, dim=-1, stable=True)
-+        selected = selected.gather(-1, order)
-     indices = torch.nn.functional.pad(selected, (0, topk - width), value=-1)
-     return indices.int(), candidates, candidate_lengths
-
-@@ -346,12 +368,11 @@ def _select_tiled(
-                     )
-             if blocks > 0:
-                 chosen = (
--                    torch.where(block_scores > -torch.inf, block_positions, -1)
-+                    _ordered_positions(block_positions, block_scores > -torch.inf, key_count).int()
-                     if block_scores is not None
-                     else query.new_empty((batch, end - begin, 0), dtype=torch.int32)
-                 )
--                chosen = chosen.masked_fill(chosen < 0, key_count).sort(-1).values
--                candidate_parts.append(chosen.masked_fill(chosen == key_count, -1).int())
-+                candidate_parts.append(chosen)
-         if selected is None:
-             selected = query.new_empty((batch, end - begin, 0), dtype=torch.int32)
-         else:
-diff --git a/fsdp_turbo/ops/rope/rope_eager.py b/fsdp_turbo/ops/rope/rope_eager.py
-index 73f6fcc..11308d7 100644
---- a/fsdp_turbo/ops/rope/rope_eager.py
-+++ b/fsdp_turbo/ops/rope/rope_eager.py
-@@ -36,7 +36,8 @@ def rope(
-     if inverse:
-         sin = -sin
-     if interleaved:
--        left, right = value[..., ::2], value[..., 1::2]
-+        # Unbind pairs so backward stacks the gradients instead of scattering two strided slices.
-+        left, right = value.unflatten(-1, (-1, 2)).unbind(-1)
-     else:
-         left, right = value.chunk(2, -1)
-     real = left * cos - right * sin
-diff --git a/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_eager.py b/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_eager.py
-index e1be88d..f319cad 100644
---- a/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_eager.py
-+++ b/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_eager.py
-@@ -14,13 +14,22 @@
-
- """Portable sparse Flash MLA forward and explicit derivatives."""
-
-+from __future__ import annotations
-+
-+from functools import partial
- from itertools import accumulate, pairwise
-+from typing import TYPE_CHECKING
-
- import torch
-
- from fsdp_turbo.ops.registry import register_op
- from fsdp_turbo.utils.model import PackedAttentionMetadata
-
-+if TYPE_CHECKING:
-+    from collections.abc import Callable
-+
-+    _GatherKV = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
-+
-
- def _tnd_segments(query, key_value, compressed, ratio, cu_seqlens, cu_seqlens_ori_kv, cu_seqlens_cmp_kv):
-     """Validate host offsets once, including prefixes crossing CP shard boundaries."""
-@@ -54,6 +63,25 @@ def _tnd_segments(query, key_value, compressed, ratio, cu_seqlens, cu_seqlens_or
-     return bounds, kv_bounds, counts
-
-
-+def _gather_kv_rows(key_value: torch.Tensor, columns: torch.Tensor, _padding: torch.Tensor) -> torch.Tensor:
-+    batch = torch.arange(key_value.size(0), device=key_value.device).view(-1, 1, 1)
-+    return key_value[batch, columns]
-+
-+
-+def _index_select_kv_rows(key_value: torch.Tensor, columns: torch.Tensor, is_padding: torch.Tensor) -> torch.Tensor:
-+    """Gather [B, S, K] batch-local indices without reading a real row for padding."""
-+    batch, length = key_value.shape[:2]
-+    width = columns.size(-1)
-+    # Resolve local IDs before flattening so a bad column cannot address the next sample.
-+    row_ids = torch.arange(batch * length, device=key_value.device).view(batch, length)
-+    rows = row_ids.gather(1, columns.flatten(1)).view_as(columns)
-+    # Spread padding across zero rows to avoid one hot row in backward.
-+    padding = batch * length + torch.arange(width, device=key_value.device)
-+    rows = torch.where(is_padding, padding, rows)
-+    padded_kv = torch.nn.functional.pad(key_value.flatten(0, 1), (0, 0, 0, width))
-+    return padded_kv.index_select(0, rows.flatten()).unflatten(0, rows.shape)
-+
-+
- def _indexed_sparse_attention(
-     query: torch.Tensor,
-     key_value: torch.Tensor,
-@@ -69,6 +97,7 @@ def _indexed_sparse_attention(
-     cu_seqlens: torch.Tensor | None = None,
-     cu_seqlens_ori_kv: torch.Tensor | None = None,
-     cu_seqlens_cmp_kv: torch.Tensor | None = None,
-+    gather_kv: _GatherKV = _gather_kv_rows,
- ) -> torch.Tensor:
-     """Gather KV rows directly, accumulating repeated selections into the same row."""
-     if layout.upper() not in ("BSND", "TND"):
-@@ -101,15 +130,18 @@ def _indexed_sparse_attention(
-                     if compressed_topk_indices is None
-                     else compressed_topk_indices[start:end].unsqueeze(0),
-                     compress_ratio=compress_ratio,
-+                    gather_kv=gather_kv,
-                 ).squeeze(0)
-             )
-             compressed_offset += count
-         return torch.cat(outputs)
-+    batch_size, sequence_length = query.shape[:2]
-+    topk_indices = topk_indices.expand(batch_size, sequence_length, -1)
-     if compressed_key_value is not None:
-         if compressed_topk_indices is None:
-             compressed_length = compressed_key_value.size(1)
-             compressed_topk_indices = torch.arange(compressed_length, device=query.device)
--            compressed_topk_indices = compressed_topk_indices.view(1, 1, -1).expand(query.size(0), query.size(1), -1)
-+            compressed_topk_indices = compressed_topk_indices.view(1, 1, -1)
-             # Queries are the suffix of the document-local KV prefix under CP.
-             query_offset = key_value.size(1) - query.size(1)
-             causal_threshold = (torch.arange(query.size(1), device=query.device) + query_offset + 1) // compress_ratio
-@@ -122,20 +154,17 @@ def _indexed_sparse_attention(
-             compressed_topk_indices + key_value.size(1),
-             compressed_topk_indices,
-         )
-+        compressed_topk_indices = compressed_topk_indices.expand(batch_size, sequence_length, -1)
-         topk_indices = torch.cat((topk_indices, compressed_topk_indices), dim=-1)
-         key_value = torch.cat((key_value, compressed_key_value), dim=1)
--    batch_size, sequence_length = query.shape[:2]
--    topk_size = topk_indices.shape[-1]
-     topk_indices = topk_indices.to(query.device)
--    safe_indices = topk_indices.clamp_min(0).long()
--    batch_indices = torch.arange(batch_size, device=key_value.device).view(batch_size, 1, 1)
--    selected_key_value = key_value[batch_indices, safe_indices]
-+    is_padding = topk_indices < 0
-+    columns = topk_indices.clamp_min(0).long()
-+    selected_key_value = gather_kv(key_value, columns, is_padding)
-     attention_scores = torch.einsum("bshd,bskd->bshk", query, selected_key_value).float() * softmax_scale
--    attention_scores = attention_scores.masked_fill(topk_indices.unsqueeze(2) < 0, -torch.inf)
-+    attention_scores = attention_scores.masked_fill(is_padding.unsqueeze(2), -torch.inf)
-     if attention_mask is not None and key_value.size(1) == attention_mask.size(1):
--        selected_key_mask = torch.gather(attention_mask.bool(), 1, safe_indices.flatten(1)).view(
--            batch_size, sequence_length, topk_size
--        )
-+        selected_key_mask = attention_mask.bool().gather(1, columns.flatten(1)).view_as(columns)
-         attention_scores = attention_scores.masked_fill(~selected_key_mask.unsqueeze(2), -torch.inf)
-
-     # Materialize expanded views to avoid invalid NPU addresses on long sequences.
-@@ -327,6 +356,7 @@ def sparse_flash_mla_eager(
-     ori_key_rope: torch.Tensor | None = None,
-     cmp_key_rope: torch.Tensor | None = None,
-     ori_win_right: int = 0,
-+    gather_kv: _GatherKV = _gather_kv_rows,
- ) -> torch.Tensor | tuple[torch.Tensor, ...]:
-     """Dispatch portable attention or explicit derivatives using one backend."""
-     if query_rope is not None:
-@@ -363,6 +393,7 @@ def sparse_flash_mla_eager(
-             cu_seqlens=cu_seqlens,
-             cu_seqlens_ori_kv=cu_seqlens_ori_kv,
-             cu_seqlens_cmp_kv=cu_seqlens_cmp_kv,
-+            gather_kv=gather_kv,
-         )
-     if operation == "backward":
-         return sparse_flash_mla_backward_eager(
-@@ -412,6 +443,12 @@ def sparse_flash_mla_eager(
-     return output, torch.cat((logits, sinks), dim=-1).logsumexp(-1)
-
-
-+# Keep the original gradient accumulation order on other devices.
-+register_op("sparse_flash_mla", "eager", devices=("npu",))(
-+    partial(sparse_flash_mla_eager, gather_kv=_index_select_kv_rows)
-+)
-+
-+
- def sparse_flash_mla_backward_eager(
-     query: torch.Tensor,
-     key_value: torch.Tensor,
 diff --git a/fsdp_turbo/ops/triton/qsa_indexer.py b/fsdp_turbo/ops/triton/qsa_indexer.py
 index 1b4b849..0001a6f 100644
 --- a/fsdp_turbo/ops/triton/qsa_indexer.py
@@ -2539,21 +2232,21 @@ index 1b4b849..0001a6f 100644
          compress_ratio: tl.constexpr,
          BLOCK_T: tl.constexpr,
 diff --git a/fsdp_turbo/training/clip_grads.py b/fsdp_turbo/training/clip_grads.py
-index 1e97a8b..94ae2dd 100644
+index 2c9224f..727e540 100644
 --- a/fsdp_turbo/training/clip_grads.py
 +++ b/fsdp_turbo/training/clip_grads.py
-@@ -123,6 +123,7 @@ def compute_grad_norm(
+@@ -162,6 +162,7 @@ def compute_grad_norm(
      parameters: Union[list, torch.Tensor],
      norm_type: Union[int, float] = 2.0,
      group: Optional[torch.distributed.ProcessGroup] = None,
 +    world_subgroups: tuple = (),
      *,
      return_tensor: bool = False,
- ) -> float | torch.Tensor:
-@@ -173,6 +174,12 @@ def compute_grad_norm(
-             # create_graph makes grads require grad; detach stays read-only under autograd.
-             local_g = local_g.detach()
-         shard_groups = _get_shard_groups_if_dtensor(grad, group)
+     clip_units: list[torch.Tensor] | None = None,
+@@ -224,6 +225,12 @@ def compute_grad_norm(
+             shard_groups = mesh_groups[key]
+         else:
+             shard_groups = _get_shard_groups_if_dtensor(grad, group)
 +        if (
 +            world_subgroups
 +            and len(shard_groups) == 1
@@ -2563,15 +2256,15 @@ index 1e97a8b..94ae2dd 100644
          sig = tuple(id(g) for g in shard_groups)
          if local_g.device != dev:
              grouped_host_grads[sig].append(local_g)
-@@ -366,6 +373,8 @@ def clip_grad_norm(
-         return total_norm.item() if isinstance(total_norm, torch.Tensor) else float(total_norm)
+@@ -446,6 +453,8 @@ def clip_grad_norm(
 
      params = list(model.parameters())
--    total_norm = compute_grad_norm(params, norm_type, group=group)
+     units = [] if norm_type == 2.0 else None
+-    total_norm = compute_grad_norm(params, norm_type, group=group, clip_units=units)
 +    total_norm = compute_grad_norm(
-+        params, norm_type, group=group, world_subgroups=getattr(model, "_relax_norm_groups", ())
++        params, norm_type, group=group, world_subgroups=getattr(model, "_relax_norm_groups", ()), clip_units=units
 +    )
-     clip_grad_by_norm(params, max_norm, total_norm, keep_on_device=keep_on_device)
+     _scale_gradients(params, max_norm, total_norm, keep_on_device, units)
      return total_norm
 diff --git a/fsdp_turbo/training/manual_gc.py b/fsdp_turbo/training/manual_gc.py
 new file mode 100644
@@ -2624,7 +2317,7 @@ index 0000000..645e7f6
 +            gc.enable()
 +        self._active = False
 diff --git a/fsdp_turbo/training/trainer.py b/fsdp_turbo/training/trainer.py
-index e05eb68..e55aae6 100644
+index 428b700..68a7b4e 100644
 --- a/fsdp_turbo/training/trainer.py
 +++ b/fsdp_turbo/training/trainer.py
 @@ -15,7 +15,7 @@
@@ -2686,11 +2379,11 @@ index 6e17395..245769e 100644
  
  
 diff --git a/fsdp_turbo/models/deepseek/deepseek_v4/adapter.py b/fsdp_turbo/models/deepseek/deepseek_v4/adapter.py
-index b4830ddcc63c6b29b6f3edfeb87cc22f79139841..d2ea8c95a76ed8ab1ec002a1aefeccd18001e276 100644
+index 92d09cffb5acce7f94bba0c4487b545251f47e4d..21e1653a2663120e9fc21c4e32ba8283f6592867 100644
 --- a/fsdp_turbo/models/deepseek/deepseek_v4/adapter.py
 +++ b/fsdp_turbo/models/deepseek/deepseek_v4/adapter.py
-@@ -41,7 +41,13 @@ from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4
- 
+@@ -42,7 +42,13 @@ from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4
+ from fsdp_turbo.ops.config import OpsConfig
  from fsdp_turbo.ops.registry import Backend
  
 -from .modeling import DeepseekV4ForCausalLM, DeepseekV4HashRouter
@@ -2704,7 +2397,7 @@ index b4830ddcc63c6b29b6f3edfeb87cc22f79139841..d2ea8c95a76ed8ab1ec002a1aefeccd1
  from .mtp import MultiTokenPredictionLayer
  
  # Reduced 4-layer / 16-expert training profile of DeepSeek-V4-Flash.
-@@ -257,12 +263,9 @@ def materialize_deepseek_v4_model(model: nn.Module, standard_deviation: float |
+@@ -262,12 +268,9 @@ def materialize_deepseek_v4_model(model: nn.Module, standard_deviation: float |
      from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
          ROPE_INIT_FUNCTIONS,
          DeepseekV4Attention,
@@ -2718,19 +2411,19 @@ index b4830ddcc63c6b29b6f3edfeb87cc22f79139841..d2ea8c95a76ed8ab1ec002a1aefeccd1
          DeepseekV4TopKRouter,
      )
 diff --git a/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py b/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py
-index b23bacb25c9a4bd2fcc7920dd30f2780f83104e2..bfb08f2ed1512cbc254d294c3e35834b9d8cb9c2 100644
+index 33bca735437f1f919f405992aa50cb61b74921b7..9cce4efc6abdc958ad297715e95fe559eea9f729 100755
 --- a/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py
 +++ b/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py
-@@ -38,7 +38,7 @@ from torch import nn
+@@ -37,7 +37,7 @@ from torch import nn
  from torch.distributed._functional_collectives import all_to_all_single_autograd
  from torch.distributed.tensor import DTensor
  from transformers import initialization as init
 -from transformers.masking_utils import create_sliding_window_causal_mask
 +from transformers.masking_utils import create_compression_mask, create_sliding_window_causal_mask
  from transformers.utils import can_return_tuple
- from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
  from transformers.modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
-@@ -57,9 +57,7 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
+ from transformers.cache_utils import DynamicCache
+@@ -55,9 +55,7 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
      DeepseekV4RMSNorm as HFDeepseekV4RMSNorm,
      DeepseekV4UnweightedRMSNorm as HFDeepseekV4UnweightedRMSNorm,
      load_balancing_loss_func,
@@ -2740,8 +2433,8 @@ index b23bacb25c9a4bd2fcc7920dd30f2780f83104e2..bfb08f2ed1512cbc254d294c3e35834b
      DeepseekV4DecoderLayer as HFDeepseekV4DecoderLayer,
      DeepseekV4HyperConnection as HFDeepseekV4HyperConnection,
      DeepseekV4Experts as HFDeepseekV4Experts,
-@@ -71,6 +69,19 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
-     eager_attention_forward,
+@@ -67,6 +65,19 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
+     DeepseekV4SparseMoeBlock as HFDeepseekV4SparseMoeBlock,
  )
  
 +try:
@@ -2760,7 +2453,7 @@ index b23bacb25c9a4bd2fcc7920dd30f2780f83104e2..bfb08f2ed1512cbc254d294c3e35834b
  from fsdp_turbo.distributed.expert_parallel.dispatcher import (
      alltoall_combine,
      alltoall_dispatch,
-@@ -106,6 +117,16 @@ from .tnd import TNDCompression, TNDMetadata
+@@ -102,6 +113,16 @@ from .tnd import TNDCompression, TNDMetadata
  from .context_parallel import packed_metadata, packed_positions
  
  
@@ -2777,15 +2470,15 @@ index b23bacb25c9a4bd2fcc7920dd30f2780f83104e2..bfb08f2ed1512cbc254d294c3e35834b
  def apply_rotary_pos_emb(
      x: torch.Tensor,
      cos: torch.Tensor,
-@@ -119,6 +140,7 @@ def apply_rotary_pos_emb(
+@@ -115,6 +136,7 @@ def apply_rotary_pos_emb(
+     Leading non-rotary channels remain unchanged; inverse rotates outputs back.
+     CP consumes contiguous BNSD. Other callers retain the BSND storage layout.
      """
-     if x.device.type != "npu":
-         return _stock_apply_rotary_pos_emb(x, cos, -sin if inverse else sin)
 +    cos, sin = _prepare_turbo_rope_coefficients(cos, sin)
      rotary_dim = 2 * cos.shape[-1]
-     rotated = rope(
-         x[..., -rotary_dim:].transpose(1, 2),
-@@ -132,6 +154,7 @@ def apply_rotary_pos_emb(
+     if contiguous_bnsd and inverse:
+         rotated = rope(x[..., -rotary_dim:], cos.unsqueeze(1), sin.unsqueeze(1), interleaved=True, inverse=True)
+@@ -133,6 +155,7 @@ def apply_rotary_pos_emb(
 
  def _apply_partial_query_rope(query: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
      """Rotate the fresh RMSNorm output in place; its backward saves the pre-norm input."""
@@ -2793,7 +2486,7 @@ index b23bacb25c9a4bd2fcc7920dd30f2780f83104e2..bfb08f2ed1512cbc254d294c3e35834b
      return partial_rope(query, cos[0], sin[0], inplace=True).transpose(1, 2)
 
 
-@@ -378,7 +401,7 @@ def _compress_training_key_value(
+@@ -379,7 +402,7 @@ def _compress_training_key_value(
          positions = (torch.arange(compressed_length, device=compressed.device) * ratio).unsqueeze(0)
      compressed = compressor_module.kv_norm(compressed)
      cos, sin = compressor_module.rotary_emb(
@@ -2802,7 +2495,7 @@ index b23bacb25c9a4bd2fcc7920dd30f2780f83104e2..bfb08f2ed1512cbc254d294c3e35834b
      )
      return apply_rotary_pos_emb(compressed.unsqueeze(1), cos, sin)
 
-@@ -402,7 +425,7 @@ class _DeepseekV4QueryRMSNorm(HFDeepseekV4UnweightedRMSNorm):
+@@ -403,7 +426,7 @@ class _DeepseekV4QueryRMSNorm(HFDeepseekV4UnweightedRMSNorm):
              with torch.inference_mode(False):
                  scale = torch.ones(hidden_states.shape[-1], device=hidden_states.device, dtype=hidden_states.dtype)
              self._unit_weight = scale
@@ -2811,28 +2504,38 @@ index b23bacb25c9a4bd2fcc7920dd30f2780f83104e2..bfb08f2ed1512cbc254d294c3e35834b
 
 
  class DeepseekV4RMSNorm(HFDeepseekV4RMSNorm):
-@@ -416,9 +439,9 @@ class DeepseekV4RMSNorm(HFDeepseekV4RMSNorm):
+@@ -417,9 +440,10 @@ class DeepseekV4RMSNorm(HFDeepseekV4RMSNorm):
  class DeepseekV4Indexer(HFDeepseekV4Indexer):
-     """PR indexer parameters with LLM fused selection and trainable KL scores."""
+     """Compressed key selection and trainable KL scores."""
 
 -    def __init__(self, config: DeepseekV4Config) -> None:
 +    def __init__(self, config: DeepseekV4Config, layer_idx: int = 0) -> None:
          """Build stock projections and select the compressed-key RMSNorm path."""
 -        super().__init__(config)
 +        super().__init__(config, layer_idx) if _DEEPSEEK_V4_UNIFIED_COMPRESSOR else super().__init__(config)
-         self.config = config
++        self.config = config
          self.kv_norm = DeepseekV4RMSNorm(self.head_dim, config.rms_norm_eps)
 
-@@ -450,7 +473,7 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
+     def forward(
+@@ -436,6 +460,8 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
+         return_indexer_inputs: bool = False,
+     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+         """Select document-local keys via ops and keep KL gradients local to the indexer."""
++        if kv_hidden_states is None and not return_scores and not return_indexer_inputs and tnd is None:
++            return super().forward(hidden_states, q_residual, position_ids, past_key_values, layer_idx)
+         if past_key_values is not None:
+             raise ValueError("DeepSeek-V4 indexer training does not support KV cache inputs.")
+         hidden_states, q_residual = hidden_states.detach(), q_residual.detach()
+@@ -443,7 +469,7 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
          compressed = _compress_training_key_value(self, prefix, overlap=True, tnd=tnd)[:, 0]
          batch, length = hidden_states.shape[:2]
          query = self.q_b_proj(q_residual).view(batch, length, self.num_heads, self.head_dim).transpose(1, 2)
 -        cos, sin = self.rotary_emb(hidden_states, position_ids=position_ids, layer_type=self.rope_layer_type)
 +        cos, sin = self.rotary_emb(hidden_states, position_ids=position_ids, layer_type=getattr(self, "rope_layer_type", "compress"))
          query = apply_rotary_pos_emb(query, cos, sin).transpose(1, 2)
-         topk = min(self.index_topk, compressed.shape[1])
-         if fused or return_indexer_inputs or tnd is not None:
-@@ -519,9 +542,9 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
+         weights = (
+             self.scorer.weights_proj(hidden_states).float() * self.scorer.weights_scaling * self.scorer.softmax_scale
+@@ -489,9 +515,9 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
  class DeepseekV4HCACompressor(HFDeepseekV4HCACompressor):
      """Stock HCA with a mask-free full-sequence training output for sparse attention."""
 
@@ -2844,7 +2547,7 @@ index b23bacb25c9a4bd2fcc7920dd30f2780f83104e2..bfb08f2ed1512cbc254d294c3e35834b
          self.kv_norm = DeepseekV4RMSNorm(self.head_dim, config.rms_norm_eps)
 
      def forward(
-@@ -535,6 +558,7 @@ class DeepseekV4HCACompressor(HFDeepseekV4HCACompressor):
+@@ -505,6 +531,7 @@ class DeepseekV4HCACompressor(HFDeepseekV4HCACompressor):
          kv_hidden_states: torch.Tensor | None = None,
          tnd: TNDMetadata | None = None,
          return_indices: bool = False,
@@ -2852,7 +2555,7 @@ index b23bacb25c9a4bd2fcc7920dd30f2780f83104e2..bfb08f2ed1512cbc254d294c3e35834b
      ) -> tuple[torch.Tensor, torch.Tensor | None]:
          """Return stock KV/mask or sparse KV/None, compressing kv_hidden_states when supplied by CP."""
          if not return_indices:
-@@ -548,11 +572,11 @@ class DeepseekV4HCACompressor(HFDeepseekV4HCACompressor):
+@@ -518,11 +545,11 @@ class DeepseekV4HCACompressor(HFDeepseekV4HCACompressor):
  class DeepseekV4CSACompressor(HFDeepseekV4CSACompressor):
      """Stock CSA with direct indexer output for full-sequence sparse attention."""
 
@@ -2867,7 +2570,7 @@ index b23bacb25c9a4bd2fcc7920dd30f2780f83104e2..bfb08f2ed1512cbc254d294c3e35834b
 
      def forward(
          self,
-@@ -567,6 +591,7 @@ class DeepseekV4CSACompressor(HFDeepseekV4CSACompressor):
+@@ -537,6 +564,7 @@ class DeepseekV4CSACompressor(HFDeepseekV4CSACompressor):
          return_indices: bool = False,
          return_scores: bool = False,
          return_indexer_inputs: bool = False,
@@ -2875,7 +2578,7 @@ index b23bacb25c9a4bd2fcc7920dd30f2780f83104e2..bfb08f2ed1512cbc254d294c3e35834b
      ) -> (
          tuple[torch.Tensor, torch.Tensor]
          | tuple[
-@@ -745,9 +770,9 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
+@@ -743,9 +771,9 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
          self.q_b_norm = _DeepseekV4QueryRMSNorm(eps=config.rms_norm_eps)
          self.kv_norm = DeepseekV4RMSNorm(self.head_dim, config.rms_norm_eps)
          if self.layer_type == "compressed_sparse_attention":
@@ -2887,24 +2590,19 @@ index b23bacb25c9a4bd2fcc7920dd30f2780f83104e2..bfb08f2ed1512cbc254d294c3e35834b
 
      def forward(
          self,
-@@ -798,12 +823,15 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
-         positions_validated = kwargs.pop("_sparse_positions_validated", False)
+@@ -770,6 +798,11 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
+         """
          shared_sliding_indices = kwargs.pop("_sparse_sliding_window_indices", None)
-         if cu_seqlens is None and not sparse_attention and not needs_loss and not fused_indexer:
-+            # Keep the ordinary eager path on the HF 5.26 attention contract.
-+            # Remove the alias before forwarding so cache is not passed twice.
+         loss_context = kwargs.pop("attention_indexer_loss", None)
++        if self.cp_group is None and cu_seqlens is None and not train_indexer and not getattr(
++            self.config, "use_sparse_flash_attn", True
++        ):
 +            cache = kwargs.pop("cache", past_key_values)
-             return super().forward(
-                 hidden_states,
-                 position_embeddings,
-                 position_ids,
-                 attention_mask,
--                past_key_values,
-+                cache,
-                 **kwargs,
-             )
-         if past_key_values is not None and past_key_values.get_seq_length() > 0:
-@@ -1238,7 +1266,7 @@ class DeepseekV4HyperConnection(HFDeepseekV4HyperConnection):
++            return super().forward(hidden_states, position_embeddings, position_ids, attention_mask, cache, **kwargs)
+         has_cache = past_key_values is not None and past_key_values.get_seq_length() > 0
+         if tnd_metadata is not None:
+             cu_seqlens = tnd_metadata.q
+@@ -1191,7 +1224,7 @@ class DeepseekV4HyperConnection(HFDeepseekV4HyperConnection):
              hc_mult=self.hc_mult,
              num_iters=self.hc_sinkhorn_iters,
              hc_eps=self.hc_eps,
@@ -2913,7 +2611,20 @@ index b23bacb25c9a4bd2fcc7920dd30f2780f83104e2..bfb08f2ed1512cbc254d294c3e35834b
          )
          return post, comb, collapsed
 
-@@ -1440,24 +1468,37 @@ class DeepseekV4Model(HFDeepseekV4Model):
+@@ -1312,7 +1345,11 @@ class DeepseekV4Model(HFDeepseekV4Model):
+             local_positions, documents = packed_positions(source, cu_seqlens)
+             if position_ids is None:
+                 position_ids = local_positions
+-        elif source is not None and getattr(self, "_fsdp_turbo_context_parallel", None) is None:
++        elif (
++            source is not None
++            and getattr(self, "_fsdp_turbo_context_parallel", None) is None
++            and (getattr(self.config, "use_sparse_flash_attn", True) or kwargs.get("train_indexer"))
++        ):
+             batch_size, sequence_length = source.shape[:2]
+             position_ids = _validated_sparse_position_ids(position_ids, batch_size, sequence_length, source.device)
+             kwargs["share_query_rope_coefficients"] = True
+@@ -1378,23 +1415,37 @@ class DeepseekV4Model(HFDeepseekV4Model):
              inputs_embeds = mtp_token_embeddings[:, : input_ids.shape[1]]
          elif inputs_embeds is None:
              inputs_embeds = self.embed_tokens(input_ids)
@@ -2938,8 +2649,7 @@ index b23bacb25c9a4bd2fcc7920dd30f2780f83104e2..bfb08f2ed1512cbc254d294c3e35834b
 +            }
 +
          if position_ids is None:
--            past_seen = past_key_values.get_seq_length() if past_key_values is not None else 0
--            position_ids = (torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen).unsqueeze(0)
+-            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
 -        causal_mask = (
 -            None
 -            if cu_seqlens is not None
@@ -2968,7 +2678,7 @@ index b23bacb25c9a4bd2fcc7920dd30f2780f83104e2..bfb08f2ed1512cbc254d294c3e35834b
          hidden_states = inputs_embeds.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
          position_embeddings = {
              name: self.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type=name)
-@@ -1468,7 +1509,7 @@ class DeepseekV4Model(HFDeepseekV4Model):
+@@ -1405,7 +1456,7 @@ class DeepseekV4Model(HFDeepseekV4Model):
                  hidden_states,
                  position_embeddings=position_embeddings,
                  position_ids=position_ids,
@@ -2977,7 +2687,7 @@ index b23bacb25c9a4bd2fcc7920dd30f2780f83104e2..bfb08f2ed1512cbc254d294c3e35834b
                  input_ids=input_ids,
                  past_key_values=past_key_values,
                  cu_seqlens=cu_seqlens,
-@@ -1828,23 +1869,32 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
+@@ -1753,23 +1804,32 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
          if self.mtp.layers:
              cp_group = self.mtp.cp_group
              uses_cp = cp_group is not None and torch.distributed.get_world_size(cp_group) > 1
@@ -2986,7 +2696,7 @@ index b23bacb25c9a4bd2fcc7920dd30f2780f83104e2..bfb08f2ed1512cbc254d294c3e35834b
 -                position_ids = torch.arange(start, start + hidden.shape[1], device=hidden.device).unsqueeze(0)
              # The PR CP installer prepares global masks from local 2D inputs.
              mask = attention_mask
-             if not uses_cp:
+-            if not uses_cp and attention_mask is not None:
 -                mask = (
 -                    next(iter(attention_mask.values()))
 -                    if isinstance(attention_mask, dict)
@@ -2998,6 +2708,7 @@ index b23bacb25c9a4bd2fcc7920dd30f2780f83104e2..bfb08f2ed1512cbc254d294c3e35834b
 -                        position_ids=position_ids,
 -                    )
 -                )
++            if not uses_cp:
 +                if isinstance(attention_mask, dict):
 +                    mask = attention_mask
 +                else:
