@@ -83,11 +83,6 @@ def _roll_mtp_labels_and_mask(
     return labels, loss_mask, num_tokens
 
 
-def _sequence_parallel_adapter_base(output_layer):
-    base_head = getattr(output_layer, "to_wrap", None)
-    return base_head if getattr(base_head, "sequence_parallel", False) else None
-
-
 @torch._dynamo.disable
 def _chunked_head_ce(
     mtp_hidden: torch.Tensor,
@@ -110,14 +105,12 @@ def _chunked_head_ce(
     fused CE. The checkpointed path keeps native SP in each head call, so a
     chunk contains the same local row interval from every SP stripe.
     """
-    adapter_base = _sequence_parallel_adapter_base(output_layer)
-    base_head = adapter_base if adapter_base is not None else output_layer
-    sp_enabled = bool(getattr(base_head, "sequence_parallel", False))
+    sp_enabled = bool(getattr(output_layer, "sequence_parallel", False))
     gather_hidden = sp_enabled and not recompute
     sp_size = 1
     if recompute and sp_enabled:
         if tp_group is None:
-            tp_group = getattr(base_head, "tp_group", None)
+            tp_group = getattr(output_layer, "tp_group", None)
         if tp_group is None:
             raise ValueError("Checkpointed MTP requires the tensor parallel group for sequence parallelism")
         sp_size = tp_group.size()
@@ -129,13 +122,12 @@ def _chunked_head_ce(
             from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 
             tp_group = (
-                tp_group or getattr(base_head, "tp_group", None) or parallel_state.get_tensor_model_parallel_group()
+                tp_group or getattr(output_layer, "tp_group", None) or parallel_state.get_tensor_model_parallel_group()
             )
             mtp_hidden = gather_from_sequence_parallel_region(
                 mtp_hidden, tensor_parallel_output_grad=False, group=tp_group
-            )  # [S/TP, b, H] -> [S, b, H]
-            if adapter_base is None:
-                output_layer.sequence_parallel = False
+            )
+            output_layer.sequence_parallel = False
 
         try:
             local_rows, batch_size = mtp_hidden.shape[:2]
@@ -192,13 +184,12 @@ def _chunked_head_ce(
                     if mask is None:
                         return None
                     return _COMPUTE_MTP_ACCEPTANCE_COUNTS(
-                        logits, labels, mask, base_head, runtime_gather_output, tp_group
+                        logits, labels, mask, output_layer, runtime_gather_output, tp_group
                     )
 
-                weight = output_weight if output_weight is not None else base_head.weight
+                weight = output_weight if output_weight is not None else output_layer.weight
                 if (
                     not recompute
-                    and adapter_base is None
                     and scale_logits_fn is None
                     and supported(output_layer, hidden, weight, runtime_gather_output)
                 ):
@@ -213,14 +204,7 @@ def _chunked_head_ce(
                     counts = acceptance(logits.view(*hidden.shape[:2], -1)) if mask is not None else None
                     return loss.T.contiguous(), counts
 
-                if adapter_base is None or recompute:
-                    logits, _ = head_forward(hidden, weight=output_weight, runtime_gather_output=runtime_gather_output)
-                else:
-                    from relax.models.common.lora_head import project_adapter_rows
-
-                    logits, _ = project_adapter_rows(
-                        head_forward, hidden, adapter_base, tp_group, output_weight, runtime_gather_output
-                    )
+                logits, _ = head_forward(hidden, weight=output_weight, runtime_gather_output=runtime_gather_output)
                 if scale_logits_fn is not None:
                     logits = scale_logits_fn(logits)
                 if use_te:
@@ -274,7 +258,7 @@ def _chunked_head_ce(
                     correct = chunk_correct if correct is None else correct + chunk_correct
                     total = chunk_total if total is None else total + chunk_total
         finally:
-            if gather_hidden and adapter_base is None:
+            if gather_hidden:
                 output_layer.sequence_parallel = True
     losses = torch.cat(chunk_losses, dim=-1).reshape_as(mtp_labels)
     if empty_selective:
@@ -507,12 +491,8 @@ def process_mtp_loss(
 
     # Chunked projections bypass Module.__call__. Gather once before any
     # detach or projection: unsharding can rebind the raw parameter's storage.
-    adapter_base = _sequence_parallel_adapter_base(output_layer)
-    if adapter_base is not None and getattr(config, "mtp_detach_lm_head", True):
-        raise ValueError("Chunked MTP with a sequence-parallel LoRA head requires an attached output head")
-    base_head = adapter_base if adapter_base is not None else output_layer
-    head_weight = output_weight if output_weight is not None else base_head.weight
-    for param in (head_weight, getattr(base_head, "bias", None)):
+    head_weight = output_weight if output_weight is not None else output_layer.weight
+    for param in (head_weight, getattr(output_layer, "bias", None)):
         owner = getattr(param, "_megatron_fsdp_model", None)
         if owner is not None:
             owner.all_gather_and_wait_parameters_ready([param], prefetch=False)

@@ -22,10 +22,9 @@ def adapters(monkeypatch):
 def setup(layers, budget=4096, width=1):
     host = torch.empty(8192, dtype=torch.uint8)
     manager = SimpleNamespace(
-        arena=SimpleNamespace(pool=host),
+        pool=host,
         stats=Counter(),
         device=torch.device("cpu"),
-        empty=host[:0],
         is_discarded=lambda t: False,
         persistent={p.untyped_storage()._cdata for layer in layers for p in layer.parameters()},
     )
@@ -161,7 +160,6 @@ def test_install_enables_saved_tensors_and_metadata_only_in_adaptive_scope(monke
     from torch.utils.checkpoint import checkpoint
 
     from relax.backends.megatron import (
-        checkpoint_metadata_transfer,
         checkpoint_offload_plan,
         checkpoint_saved_tensors,
     )
@@ -190,19 +188,18 @@ def test_install_enables_saved_tensors_and_metadata_only_in_adaptive_scope(monke
     )
     args = SimpleNamespace(adaptive_activation_offload=True, activation_gpu_pool_gib=10, checkpoint_offload_mib=1024)
     manager = setup([torch.nn.Identity()]).manager
-    manager.refresh = lambda chunk: None
+    refreshed = []
+    manager.refresh = refreshed.append
     monkeypatch.setattr(checkpoint_offload_plan, "_decoder", lambda chunk: chunk)
     monkeypatch.setattr(checkpoint_saved_tensors, "CheckpointActivationOffload", lambda *a, **kw: manager)
-    metadata = []
-    monkeypatch.setattr(checkpoint_metadata_transfer, "install", lambda device, model: metadata.append(model))
     checkpoint_offload_plan.install(args, 0, 0, [block], None, None)
     plan = block._relax_checkpoint_saved_tensors
     checkpoint_offload_plan.install(args, 1, 0, [block], None, None)
     x = torch.randn(64, requires_grad=True)
     y, _ = plan.checkpoint(block, 0, layer, (x,), None, lambda: checkpoint(layer, x, use_reentrant=True))
     y.sum().backward()
-    assert not plan.manager.adaptive_offload.plan and not manager.stats
-    assert metadata == [block] and seen == [True, True]
+    assert not plan.runtime.plan and not manager.stats
+    assert refreshed == [block] and seen == [True, True]
     assert not runtime.use_sm_metadata.get()
 
 
@@ -363,3 +360,23 @@ def test_saved_activations_cannot_cross_microbatches():
     forward(2.0)
     with pytest.raises(RuntimeError, match="next microbatch"):
         old.backward()
+
+
+def test_capture_filters_backend_aliases_and_rechecks_storage():
+    from relax.backends.megatron.checkpoint_saved_tensors import _Capture, _unpack
+
+    model = torch.nn.Linear(4, 4)
+    capture = _Capture(setup([model]).manager)
+    base = torch.randn(8)
+    view = base[1::2]
+    capture.pack(view)
+    base._TE_do_not_offload = True
+    weight = capture.pack(model.weight.detach())
+    tensor = torch.randn(4)
+    ticket = capture.pack(tensor)
+    assert capture.pack(tensor.view_as(tensor)) is ticket
+    assert capture.candidates() == (ticket,)
+    assert _unpack(weight).data_ptr() == model.weight.data_ptr()
+    tensor.add_(1)
+    with pytest.raises(RuntimeError, match="modified in-place"):
+        _unpack(ticket)

@@ -617,9 +617,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "--checkpoint-offload-mib",
                 type=int,
                 default=0,
-                help="Pinned CPU memory per GPU in MiB for saved-activation offload and prefetch of Megatron "
-                "full-recompute groups. Requires BF16 and full recomputation with the uniform or block method. "
-                "Zero disables offload.",
+                help="Pinned CPU memory per rank in MiB for --adaptive-activation-offload. "
+                "Zero uses the default of 65536 MiB when enabled.",
             )
             parser.add_argument(
                 "--recompute-loss-function",

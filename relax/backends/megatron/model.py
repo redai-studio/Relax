@@ -360,17 +360,20 @@ def _bypass_output_layer(
         # Bridge adapters own a second parallel projection. Replay the original
         # head on sequence-local chunks so both branches keep their TP dgrad
         # reductions. Reading LoRALinear.weight would merge the full vocabulary.
-        from relax.models.common.lora_head import project_adapter_rows
-
         def _adapter_chunk(input_, weight=None, runtime_gather_output=None):
-            return project_adapter_rows(
-                original_forward,
-                input_,
-                base_head,
-                tp_group,
-                weight if weight is not None else deferred_weight,
-                runtime_gather_output,
-            )
+            call_weight = weight if weight is not None else deferred_weight
+            dtype = (base_head.weight if call_weight is None else call_weight).dtype
+            hidden = input_.to(dtype=dtype)
+            rows = hidden.size(0)
+            if sp_enabled:
+                from megatron.core.tensor_parallel.mappings import scatter_to_sequence_parallel_region
+
+                padding = -rows % tp_group.size()
+                if padding:
+                    hidden = torch.cat((hidden, hidden.new_zeros((padding, *hidden.shape[1:]))))
+                hidden = scatter_to_sequence_parallel_region(hidden, group=tp_group)
+            logits, bias = original_forward(hidden, weight=call_weight, runtime_gather_output=runtime_gather_output)
+            return logits[:rows], bias
 
         _chunked_call = _adapter_chunk
         _chunked_call._relax_supports_fused_head = False
@@ -617,8 +620,9 @@ def _validate_vit_lr_trainable_params(args: Namespace, model: list[DDP]) -> None
 
 
 def _validate_chunked_mtp_lora_head(args: Namespace, model: Sequence[torch.nn.Module]) -> None:
-    """The eager SFT adapter can project attached sequence-parallel rows."""
-    if not args.enable_mtp_training or (args.sft_chunked_logits and "lm-head" not in args.mtp_detach_paths):
+    """Reject LoRA-wrapped sequence-parallel heads when chunked MTP is
+    active."""
+    if not args.enable_mtp_training:
         return
     from relax.models.common.chunked_mtp_loss import should_chunk_mtp_loss
 
@@ -1751,7 +1755,7 @@ def train_one_step(
 
     collect_manual_gc(args)
 
-    if getattr(args, "checkpoint_offload_mib", 0):
+    if getattr(args, "adaptive_activation_offload", False):
         from relax.backends.megatron.checkpoint_offload_plan import install as install_checkpoint_offload
 
         install_checkpoint_offload(args, rollout_id, step_id, model, optimizer, opt_param_scheduler)

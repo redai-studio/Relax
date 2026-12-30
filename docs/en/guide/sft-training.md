@@ -27,26 +27,9 @@ The current launch scripts use `ray job submit` and auto-source [`scripts/entryp
 
 ## Megatron activation offload and prefetch (experimental)
 
-On the Megatron BF16 backend, `--checkpoint-offload-mib` applies to any decoder block using the shared full-recompute path (`TransformerBlock`, `HybridStack`, and `Qwen3VLTransformerBlock`) and coexists with `--custom-megatron-before-train-step-hook-path`. Use a Relax image that includes the Megatron patch from this revision. For the Qwen4-35B-A3B example on a single eight-GPU node with Ray running, set `MODEL_DIR` to the model directory and `DATA_PATH` to a JSONL file with a `messages` field, then run:
+Use a Relax image with the Megatron patch from this branch. Enable `--adaptive-activation-offload` with BF16, PP1 and per-layer `full/uniform` recomputation. At registration, use `with offload("cpu")` for direct offload and backward prefetch, `"resident"` to retain activations on the GPU, or `"recompute"` to replay the computation. Unregistered operators keep their original behavior. See the [registration example](../../../skills/smart-recompute/SKILL.md).
 
-```bash
-bash scripts/training/sft/run-qwen4-35B-A3B-vl-lora-sft-8xgpu-activation-offload.sh
-```
-
-Keep `--recompute-granularity full` in the BF16 training command and add `--checkpoint-offload-mib 65536`. The default of `0` preserves ordinary recomputation. A positive value enables offload and prefetch and sets the pinned host memory budget in MiB per GPU. The eight-GPU example reserves 512 GiB in total.
-
-| Arguments appended to the command | Eligible decoder layers |
-| --- | --- |
-| `--recompute-method uniform --recompute-num-layers 2` | All layers in groups of two, including a shorter final group. The example defaults to one layer per group. |
-| `--recompute-method block --recompute-num-layers 20` | The first 20 layers on each pipeline stage. Remaining layers stay resident on the GPU. |
-
-The first few groups provide a pinned memory estimate. All ranks use the same prefix based on the most constrained rank and recompute the remaining eligible groups. During calibration or when sequences grow, some activations in a group already in progress can stay on the GPU. The budget limits pinned host memory only.
-
-Backward prefetches one layer ahead, including when it crosses from a resident or recomputed layer to the last offloaded layer. With `MoEAlltoAllTokenDispatcher`, small routing metadata can bypass the copy engine through a mapped pinned-memory buffer. Gated residual mixers still recompute locally. MTP stacks that share the decoder configuration retain their resident graph.
-
-The eight-GPU example enables fixed-shape QSA pooling by default. Set `RELAX_QWEN38_QSA_CPU_LAYOUT=0` to disable it. The example uses eight threads to register pinned memory unless you already set `PYTORCH_ALLOC_CONF` or `PYTORCH_CUDA_ALLOC_CONF`.
-
-Before scaling up, compare resident training, full recomputation and offload on the same samples. Match the actual and padded token counts per step, parallelism and optimizer updates. Check gradients and parameter updates, peak allocated memory across ranks, and both first-step and steady-state times. A timely prefetch can still incur packing and transfer overhead. Avoid combining this feature with FP8/FP4, CUDA graphs, FSDP or other activation offload modes.
+`--checkpoint-offload-mib` sets the pinned host budget per rank and defaults to 65536 MiB when enabled. `--activation-gpu-pool-gib` limits outstanding forward transfers and backward prefetch. It does not reserve a GPU pool or limit resident activations. For small metadata reads in DeepEP and Megatron QSA, apply the optional [SM patch](../../../scripts/training/sft/adaptive-offload-metadata.patch).
 
 ## MiMo-V2.6-Pro BF16 SFT
 

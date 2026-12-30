@@ -13,7 +13,7 @@ def _block_indices(valid: Tensor, *, use_sm: bool) -> tuple[Tensor, Tensor]:
 
     from relax.backends.megatron.sm_metadata import selected_offsets
 
-    # Read the count through the SM ring, then recover the original row-major indices.
+    # Read the count through the SM kernel, then recover the original row-major indices.
     offsets = selected_offsets(valid, "qsa_pool")
     return offsets // valid.size(1), offsets % valid.size(1)
 

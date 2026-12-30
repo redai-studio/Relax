@@ -66,8 +66,7 @@ def _runtime(monkeypatch, layers, *only, width=1):
                 return declare(ops, name, **kwargs)
 
         monkeypatch.setattr(OperatorReplay, "declare", place)
-    arena = SimpleNamespace(pool=torch.empty(4096, dtype=torch.uint8))
-    manager = SimpleNamespace(device=torch.device("cpu"), arena=arena, stats=Counter())
+    manager = SimpleNamespace(device=torch.device("cpu"), pool=torch.empty(4096, dtype=torch.uint8), stats=Counter())
     runner = AdaptiveOffloadRuntime(manager, layers, 4096, width=width, native_mok=True)
     runner.start_micro()
     return runner

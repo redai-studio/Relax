@@ -129,7 +129,7 @@ class AdaptiveOffloadRuntime:
                 return scoped(*args, **kwargs)
             if torch._C._autograd._top_saved_tensors_default_hooks(False) is not None:
                 raise RuntimeError("Submodule offload cannot replace an active saved-tensor hook")
-            capture = _Capture(self.manager, None, min_elems=1)
+            capture = _Capture(self.manager)
             indices, views = {}, []
             micro = self.micro
             stream = torch.cuda.current_stream() if self.manager.device.type == "cuda" else None
@@ -148,15 +148,11 @@ class AdaptiveOffloadRuntime:
             with _saved_hooks(capture.pack, unpack):
                 result = scoped(*args, **kwargs)
             # Mixed-stream producers retain their native graph. Never replay their collectives twice.
-            group = capture.group
-            if stream is not None and any(sid != stream.stream_id for sid, _, _ in group.producers):
+            if stream is not None and any(sid != stream.stream_id for sid, _, _ in capture.producers):
                 return result
-            tickets = [s for batch in group.candidates().values() for s in batch]
-            if tickets:
-                self.finish(key, False, tuple(t.source.as_strided((t.span,), (1,)) for t in tickets))
-                for i, ticket in enumerate(tickets):
-                    indices[ticket] = i
-                    ticket.source.data = self.manager.empty.view(ticket.source.dtype)
+            if tickets := capture.candidates():
+                self._save(key, tickets)
+                indices.update((ticket, i) for i, ticket in enumerate(tickets))
             return result
 
         return wrapped
@@ -216,16 +212,20 @@ class AdaptiveOffloadRuntime:
     def finish(self, key: Key, replay: bool, tensors: tuple[torch.Tensor, ...]) -> None:
         if replay or key not in self.plan:
             return
+        self._save(key, tuple(_Saved(t) for t in tensors))
+
+    def _save(self, key: Key, tickets: tuple[_Saved, ...]) -> None:
         if key in self.spec:
             raise RuntimeError(f"Duplicate operator output {key}")
-        tickets = self.spec[key] = tuple(_Saved(t) for t in tensors)
+        self.spec[key] = tickets
         if key in self.resident:
             return
 
-        arena = self.manager.arena.pool
+        arena = self.manager.pool
         hosts = []
         for saved in tickets:
-            src = saved.source
+            # Generic hooks copy the physical span and restore the view at unpack.
+            src = saved.source.as_strided((saved.span,), (1,)) if saved.span else saved.source
             if not src.is_contiguous():
                 raise ValueError(f"Direct D2H requires contiguous output {key}")
             pos = (self.cursor + 255) & ~255

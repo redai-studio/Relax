@@ -3,9 +3,6 @@
 
 from __future__ import annotations
 
-import weakref
-from collections import Counter
-from contextvars import ContextVar
 from types import SimpleNamespace
 
 import pytest
@@ -18,16 +15,6 @@ from relax.backends.megatron.checkpoint_offload_plan import (
     _supports_block,
     validate_recompute,
 )
-from relax.backends.megatron.checkpoint_saved_tensors import CheckpointActivationOffload
-
-
-def _make_manager(capacity_bytes: int):
-    return SimpleNamespace(
-        arena=SimpleNamespace(pool=SimpleNamespace(numel=lambda: capacity_bytes)),
-        stats=Counter(),
-        run=None,
-        prefetch_after=CheckpointActivationOffload.prefetch_after,
-    )
 
 
 def _cfg(**overrides):
@@ -84,103 +71,17 @@ def test_checkpoint_offload_plan_supports_block_rejects_unpatched_override():
     assert not _supports_block(UnpatchedBase(), UnpatchedBase, Hybrid)
 
 
-def test_checkpoint_offload_plan_fallback_sorts_topk_and_prefetches_boundary(monkeypatch):
-    """Protects routing-order parity on fallback and reload prefetch across the
-    offload-to-recompute boundary."""
-    from megatron.core.transformer.moe import moe_utils
-
-    flag = ContextVar("checkpoint_sorted_topk", default=False)
-    monkeypatch.setattr(moe_utils, "checkpoint_sorted_topk", flag, raising=False)
-
-    reloaded: list[bool] = []
-
-    class FakeGroup:
-        def reload(self) -> None:
-            reloaded.append(True)
-
-    group = FakeGroup()
-    mgr = _make_manager(capacity_bytes=1 << 20)
-    plan = CheckpointOffloadPlan(mgr, _cfg(), layers=8)
-    plan.layer_limit = 2
-
-    block = nn.Linear(4, 4)
-    block.train()
-    x = torch.ones(2, 4, requires_grad=True)
-    observed_flag: list[bool] = []
-
-    def native():
-        observed_flag.append(flag.get())
-        return x * 2, None
-
-    (out, ctx), next_prev = plan.checkpoint(block, 2, lambda t: (t, None), (x,), weakref.ref(group), native)
-    assert ctx is None
-    assert next_prev is None
-    assert observed_flag == [True]
-    assert flag.get() is False
-    assert reloaded == []
-    out.sum().backward()
-    assert reloaded == [True]
-
-    # Exception in native() must still restore checkpoint_sorted_topk.
-    def boom():
-        assert flag.get() is True
-        raise RuntimeError("boom")
-
-    with pytest.raises(RuntimeError, match="boom"):
-        plan.checkpoint(block, 2, lambda t: (t, None), (x,), None, boom)
-    assert flag.get() is False
-
-
-def test_checkpoint_offload_plan_skips_eval_and_no_grad(monkeypatch):
-    """Protects eval and forward-only log-prob passes from entering offload or
-    mutating routing-order state."""
-    from megatron.core.transformer.moe import moe_utils
-
-    flag = ContextVar("checkpoint_sorted_topk", default=False)
-    monkeypatch.setattr(moe_utils, "checkpoint_sorted_topk", flag, raising=False)
-
-    mgr = _make_manager(capacity_bytes=1 << 20)
-    mgr.run = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("run() must not execute"))
-    plan = CheckpointOffloadPlan(mgr, _cfg(), layers=4)
+def test_checkpoint_offload_plan_skips_eval_and_no_grad():
+    plan = CheckpointOffloadPlan(None)
     block = nn.Linear(2, 2)
     sentinel = object()
 
     block.eval()
     assert plan.checkpoint(block, 0, lambda: None, (), sentinel, lambda: (1, 2)) == ((1, 2), sentinel)
-    assert flag.get() is False
 
     block.train()
     with torch.no_grad():
         assert plan.checkpoint(block, 0, lambda: None, (), sentinel, lambda: (3, 4)) == ((3, 4), sentinel)
-    assert flag.get() is False
-
-
-def test_checkpoint_offload_plan_calibrates_and_shrinks_on_overflow():
-    """Protects prefix calibration from per-group usage and monotonic shrinking
-    when pinned capacity overflows."""
-    mgr = _make_manager(capacity_bytes=1000)
-
-    def fake_run(fn, inputs, prev):
-        if inputs[0] == "fit":
-            mgr.stats["d2h_bytes"] += 300  # 1000 // 300 == 3 groups
-        else:
-            mgr.stats["budget_kept_bytes"] += 100
-        return ("out", "handle")
-
-    mgr.run = fake_run
-    plan = CheckpointOffloadPlan(mgr, _cfg(recompute_num_layers=2), layers=10)
-    assert plan.layer_limit == 2
-    assert plan.calibrate is True
-
-    plan.run(0, lambda: None, ("fit",), None)
-    # 3 * width(2) == 6, and calibration finishes at start(0) + width(2) >= layer_limit(2).
-    assert plan.calibrate is False
-    assert plan.layer_limit == 6
-
-    plan.run(4, lambda: None, ("overflow",), None)
-    assert plan.fit == 4
-    plan.synchronize()
-    assert plan.layer_limit == 4
 
 
 def test_checkpoint_offload_plan_keep_mtp_resident_isolates_shared_config():
@@ -207,8 +108,9 @@ def test_checkpoint_offload_plan_keep_mtp_resident_isolates_shared_config():
 
 def test_checkpoint_offload_plan_validate_recompute_rejects_invalid():
     validate_recompute(_cfg())
-    validate_recompute(_cfg(recompute_method="block", recompute_num_layers=4))
     for bad in (
+        dict(adaptive_activation_offload=False),
+        dict(recompute_method="block", recompute_num_layers=4),
         dict(recompute_granularity="selective"),
         dict(recompute_granularity=None),
         dict(recompute_method="other"),

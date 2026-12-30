@@ -1,6 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Model-agnostic saved-activation offload for Megatron full-recompute
-groups."""
+"""Bind explicit activation policies to Megatron checkpoint groups."""
 
 from __future__ import annotations
 
@@ -17,7 +16,7 @@ from relax.utils.logging_utils import get_logger
 if TYPE_CHECKING:
     from torch import nn
 
-    from relax.backends.megatron.checkpoint_saved_tensors import CheckpointActivationOffload
+    from relax.backends.megatron.adaptive_offload_runtime import AdaptiveOffloadRuntime
 
 
 logger = get_logger(__name__)
@@ -25,88 +24,32 @@ _ATTR = "_relax_checkpoint_saved_tensors"
 
 
 def validate_recompute(config: Any) -> None:
+    if not getattr(config, "adaptive_activation_offload", True):
+        raise ValueError("--checkpoint-offload-mib requires --adaptive-activation-offload")
     if (
         config.recompute_granularity != "full"
-        or config.recompute_method not in ("uniform", "block")
+        or config.recompute_method != "uniform"
         or config.recompute_num_layers is None
         or config.recompute_num_layers < 1
     ):
         raise ValueError(
             "--checkpoint-offload-mib requires --recompute-granularity full, "
-            "--recompute-method uniform or block and a positive --recompute-num-layers"
+            "--recompute-method uniform and a positive --recompute-num-layers"
         )
 
 
 class CheckpointOffloadPlan:
-    """Choose a shared prefix of whole checkpoint groups and run them with
-    offload.
+    """Keep the Megatron checkpoint callback ABI. The runtime owns all prefetch state."""
 
-    Patched Megatron blocks call :meth:`checkpoint` for every full-recompute
-    group.
-    """
-
-    def __init__(self, manager: CheckpointActivationOffload, config: Any, layers: int) -> None:
-        self.manager = manager
-        self.width = config.recompute_num_layers if config.recompute_method == "uniform" else 1
-        self.capacity = manager.arena.pool.numel()
-        self.fit = layers
-        # Adaptive replay uses native checkpoints, including input-grad handling for frozen embeddings.
-        self.layer_limit = 0 if hasattr(manager, "adaptive_offload") else min(layers, max(2, self.width))
-        self.calibrate = config.pipeline_model_parallel_size == 1
-
-    def synchronize(self) -> None:
-        import torch.distributed as dist
-
-        from relax.utils.distributed_utils import get_gloo_group
-
-        # All ranks must replay the same groups, even when token counts differ.
-        if dist.is_initialized() and dist.get_world_size(group=dist.group.WORLD) > 1:
-            limit = torch.tensor(self.fit, dtype=torch.int64, device="cpu")
-            dist.all_reduce(limit, op=dist.ReduceOp.MIN, group=get_gloo_group())
-            self.fit = int(limit)
-        self.layer_limit = self.fit
-        self.calibrate = False
-
-    def run(self, start: int, forward: Callable, inputs: tuple, previous: Any) -> tuple[Any, Any]:
-        stats = self.manager.stats
-        before = stats["d2h_bytes"]
-        kept = stats["budget_kept_bytes"]
-        result = self.manager.run(forward, inputs, previous)
-        used = stats["d2h_bytes"] - before
-        if stats["budget_kept_bytes"] > kept:
-            self.fit = min(self.fit, start)
-        elif used:
-            self.fit = min(self.fit, (self.capacity // used) * self.width)
-        # A frozen input can make the first group smaller. Sample the next
-        # group too. Pipeline stages only synchronize between train steps.
-        if self.calibrate and start + self.width >= self.layer_limit:
-            self.synchronize()
-        return result
+    def __init__(self, runtime: AdaptiveOffloadRuntime) -> None:
+        self.runtime = runtime
 
     def checkpoint(
         self, block: nn.Module, start: int, forward: Callable, inputs: tuple, previous: Any, native: Callable
     ) -> tuple[Any, Any]:
-        """Run one checkpoint group starting at local layer ``start`` and
-        return ``(result, next_previous)``."""
         if not (block.training and torch.is_grad_enabled()):
             return native(), previous
-        if hasattr(self.manager, "adaptive_offload"):
-            return self.manager.adaptive_offload.checkpoint(start, forward, inputs, native), None
-        if start < self.layer_limit:
-            return self.run(start, forward, inputs, previous)
-        from megatron.core.transformer.moe.moe_utils import checkpoint_sorted_topk
-
-        # Keep the resident routing order when a group falls back to recomputation.
-        token = checkpoint_sorted_topk.set(True)
-        try:
-            result = native()
-        finally:
-            checkpoint_sorted_topk.reset(token)
-        # Overlap reloading the last offloaded group with the first fallback recompute backward.
-        if previous is not None:
-            hidden = result[0] if isinstance(result, (tuple, list)) else result
-            self.manager.prefetch_after(hidden, previous)
-        return result, None
+        return self.runtime.checkpoint(start, forward, inputs, native), None
 
 
 def _supports_block(module: nn.Module, transformer_block_cls: type, hybrid_stack_cls: type | tuple[()]) -> bool:
@@ -180,23 +123,12 @@ def _keep_mtp_resident(chunk: nn.Module) -> None:
             module.config.recompute_num_layers = None
 
 
-def _recompute_hyper_connection_mix(layers: list[nn.Module]) -> int:
-    try:
-        from megatron.core.transformer.hyper_connection import GatedResidualHyperConnection
-    except ImportError:
-        return 0
-    # The mixer saves wide FP32 tensors. Replaying it is cheaper than moving them.
-    mixers = [m for layer in layers for m in layer.modules() if isinstance(m, GatedResidualHyperConnection)]
-    for mixer in mixers:
-        mixer._relax_recompute_mix = True
-    return len(mixers)
-
-
 def install(
     args: Any, rollout_id: int, step_id: int, model: list[nn.Module], optimizer: Any, opt_param_scheduler: Any
 ) -> None:
     """Install from the before-train-step hook and refresh weight storage after
     optimizer offload."""
+    from relax.backends.megatron.adaptive_offload_runtime import AdaptiveOffloadRuntime
     from relax.backends.megatron.checkpoint_saved_tensors import CheckpointActivationOffload
 
     if len(model) != 1:
@@ -204,51 +136,27 @@ def install(
     chunk = model[0]
     existing = getattr(chunk, _ATTR, None)
     if existing is not None:
-        existing.manager.refresh(chunk)
-        if not hasattr(existing.manager, "adaptive_offload"):
-            existing.synchronize()
+        existing.runtime.manager.refresh(chunk)
         return
-    adaptive = getattr(args, "adaptive_activation_offload", False)
-    native_mok = adaptive and getattr(args, "moe_megakernel_backend", None) == "mok"
+    native_mok = getattr(args, "moe_megakernel_backend", None) == "mok"
     decoder = _decoder(chunk)
     cfg = decoder.config
     _validate(args, cfg, decoder, native_mok=native_mok)
-    layers = list(decoder.layers[: cfg.recompute_num_layers] if cfg.recompute_method == "block" else decoder.layers)
-    manager = CheckpointActivationOffload(
-        chunk,
-        capacity_bytes=args.checkpoint_offload_mib << 20,
-        layers=() if adaptive else decoder.layers,
+    manager = CheckpointActivationOffload(chunk, capacity_bytes=args.checkpoint_offload_mib << 20)
+    runtime = AdaptiveOffloadRuntime(
+        manager,
+        list(decoder.layers),
+        int(args.activation_gpu_pool_gib * (1 << 30)),
+        native_mok=native_mok,
+        width=cfg.recompute_num_layers,
     )
-    if adaptive:
-        from relax.backends.megatron.adaptive_offload_runtime import AdaptiveOffloadRuntime
-
-        manager.adaptive_offload = AdaptiveOffloadRuntime(
-            manager,
-            layers,
-            int(args.activation_gpu_pool_gib * (1 << 30)),
-            native_mok=native_mok,
-            width=cfg.recompute_num_layers,
-        )
-    dma_only = adaptive and Envs.RELAX_ADAPTIVE_OFFLOAD_DMA_ONLY
-    if dma_only:
+    if Envs.RELAX_ADAPTIVE_OFFLOAD_DMA_ONLY:
         from relax.backends.megatron.adaptive_offload_dma import CHUNK_BYTES, MAX_IN_FLIGHT, ChunkedDMA
 
-        manager.adaptive_offload.dma = {"d2h": ChunkedDMA(manager.d2h), "h2d": ChunkedDMA(manager.h2d)}
+        runtime.dma = {"d2h": ChunkedDMA(manager.d2h), "h2d": ChunkedDMA(manager.h2d)}
         logger.info("ADAPTIVE_OFFLOAD_DMA_ONLY chunk_bytes=%d max_in_flight=%d", CHUNK_BYTES, MAX_IN_FLIGHT)
     _keep_mtp_resident(chunk)
-    mixers = 0 if hasattr(manager, "adaptive_offload") else _recompute_hyper_connection_mix(layers)
-    from relax.backends.megatron.checkpoint_metadata_transfer import install as install_metadata_transfer
-
-    meta_direct = not dma_only and install_metadata_transfer(device=manager.device, model=chunk)
-    plan = CheckpointOffloadPlan(manager, cfg, len(layers))
+    plan = CheckpointOffloadPlan(runtime)
     setattr(decoder, _ATTR, plan)
     setattr(chunk, _ATTR, plan)
-    logger.info(
-        "Saved-activation offload: %s with %d candidate layers, %d hyper-connection mixers replayed, "
-        "%d MiB pinned (zero-copy MoE metadata=%s)",
-        type(decoder).__name__,
-        len(layers),
-        mixers,
-        args.checkpoint_offload_mib,
-        meta_direct,
-    )
+    logger.info("Activation offload on %s with %d MiB pinned", type(decoder).__name__, args.checkpoint_offload_mib)
