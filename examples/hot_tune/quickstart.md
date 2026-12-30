@@ -60,7 +60,7 @@ PYTHONPATH="$PWD" python3 "$SFT/update.py" "$CONTROL" --rollback operator \
 
 ### 切换并行布局
 
-按 YAML 末尾说明关闭固定布局选项，开启 `parallel_topology`，从固定 HF 权重启动同步 SFT。关闭检查点保存、输入采集和动态 CP。每次切换都会停止旧训练组，新组从初始权重开始。总卡数固定，DP 随 TP、PP 和 CP 调整。以下示例要求卡数和模型分层能支持 PP2。
+按 YAML 末尾说明关闭固定布局选项，开启 `parallel_topology`，从固定 HF 权重启动同步 SFT。关闭检查点保存、输入采集和动态 CP。默认每次切换都会停止旧训练组，新组从初始权重开始。要复用训练进程，见[从相同初态比较 Actor 配置](#从相同初态比较-actor-配置)。总卡数固定，DP 随 TP、PP 和 CP 调整。以下示例要求卡数和模型分层能支持 PP2。
 
 ```bash
 PYTHONPATH="$PWD" python3 "$SFT/update.py" "$CONTROL" layout --candidate '{"tp":1,"pp":2,"cp":1}'
@@ -68,7 +68,9 @@ PYTHONPATH="$PWD" python3 "$SFT/update.py" "$CONTROL" layout --candidate '{"tp":
 
 ### 从相同初态比较 Actor 配置
 
-仅在独立性能试验中使用。应用和回退都会丢弃当前训练权重、优化器和调度器状态。以下示例每三步从数据集起点重新取数，在窗口之间处理切换请求。没有切换请求时只回卷数据，模型继续训练。
+**启动时启用复验，训练中用 HTTP API 切换配置。** 已启动但未启用复验的作业需要带上配置重新启动一次。仅用于独立性能试验，应用和回退都会丢弃当前训练权重、优化器和调度器状态。
+
+**1. 启动作业。** 将下面的内容保存为 `/path/to/hot.yaml`，把快照路径换成本次作业独占的空目录。使用自己的训练脚本时，给 `relax.entrypoints.train` 加上 `--custom-config-path /path/to/hot.yaml`。如果已有自定义 YAML，将这两项合入同一份文件。
 
 ```yaml
 hot_tune:
@@ -80,7 +82,24 @@ sft_updates:
     snapshot_directory: /path/to/empty-job-directory
 ```
 
-从第 0 步启动 Megatron BF16 DDP，关闭异步预打包、`resident_reset`、FP8 参数存储和备用 worker。先创建本次作业独占的空目录，预留一份完整的初始权重空间。多机使用所有 rank 可见、支持共享可写 mmap 和文件锁的同一路径。第一次从 HF 加载后写入快照，后续按新布局读取分片。只设置 `replay_steps` 时仍替换训练进程并从 HF 加载。数据预处理每个窗口都会重做，随机增强可能产生差异。
+沿用本页 [SFT](#sft) 的模型、数据和输出路径时，直接把 YAML 作为示例脚本的第一个参数。脚本会复制配置并传入 `--custom-config-path`。`update-control` 相对于训练实际加载的 YAML 所在目录解析。
+
+```bash
+mkdir -m 700 /path/to/empty-job-directory
+bash examples/hot_tune/sft-operator-updates/run-qwen3.5-9b-opensearch-vl.sh /path/to/hot.yaml
+```
+
+**2. 在基线训练期间提交候选。** 在 Ray 头节点另开终端，把 `CONTROL` 换成启动日志里的 `HTTP job directory`。以下命令将 TP2 切到 TP1。`update.py` 是 [HTTP 客户端](./http-api.md#改配置并重启角色)，负责提交计划、申请执行并等待首次有效参数更新。接入自己的调优程序时可以直接调用 API。
+
+```bash
+CONTROL=/path/printed/by/launcher/update-control
+PYTHONPATH="$PWD" python3 examples/hot_tune/sft-operator-updates/update.py \
+  "$CONTROL" layout --candidate '{"tp":1}'
+```
+
+`replay_steps: 3` 表示每三步回到数据集起点，在窗口之间处理切换请求。没有请求时只回卷数据，模型继续训练。每个窗口都会重新预处理数据，随机增强可能产生差异。
+
+从第 0 步启动同步 Megatron BF16 DDP，关闭检查点保存、输入采集、动态 CP、异步预打包、`resident_reset`、FP8 参数存储和备用 worker。快照需要一份完整初始权重的磁盘空间。多机使用所有 rank 可见、支持共享可写 mmap 和文件锁的同一路径。第一次从 HF 加载后写入快照，后续在原进程中按新布局读取分片。只设置 `replay_steps` 时仍替换训练进程并从 HF 加载。
 
 ## GRPO
 
@@ -91,7 +110,6 @@ export MODEL_DIR=/path/to/models  # 包含 Qwen3-4B/
 export DATA_DIR=/path/to/data     # 包含 dapo-math-17k/dapo-math-17k.jsonl
 export SAVE_DIR=/path/to/runs
 export EXP_NAME="qwen3-4b-rollout-$(date +%Y%m%d-%H%M%S)"
-export USE_CLEARML=0
 bash examples/hot_tune/rollout-updates/scripts/run-qwen3-4B-8xgpu.sh
 ```
 

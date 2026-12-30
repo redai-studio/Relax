@@ -125,6 +125,18 @@ curl -fsS -H "$AUTH" "$U" | jq '{phase,active_revision,targets,stop_id,generatio
 
 ### 改配置并重启角色
 
+要在原进程内复验 SFT Actor，启动训练时通过 `--custom-config-path /path/to/hot.yaml` 传入[复验配置](./quickstart.md#从相同初态比较-actor-配置)，同时设置 `replay_steps` 和 `snapshot_directory`。训练开始后可直接请求 Ray Serve。示例脚本 `update.py layout` 用的是相同的计划和执行流程。
+
+以 TP2 切到 TP1 为例，令 `U=/hot-tune/roles/actor/updates`，使用控制目录 `http-token.json` 中的 `token` 作为 Bearer 令牌。以下请求假设当前版本为 0。
+
+| 顺序 | 请求              | 请求体或返回值                                                                       |
+| ---- | ----------------- | ------------------------------------------------------------------------------------ |
+| 1    | `GET U`           | 读取 `active_revision`，替换下方两处版本号。                                         |
+| 2    | `POST U/plan`     | `{"target":"megatron.parallel_topology","candidate":{"tp":1},"expected_revision":0}` |
+| 3    | `GET U/{计划 ID}` | 用上一步返回的 `id` 轮询，确认 `phase=planned` 且 `plan.supported=true`。            |
+| 4    | `POST U`          | `{"plan_id":"<计划 ID>","expected_revision":0}`                                      |
+| 5    | `GET U/{执行 ID}` | 用第 4 步返回的 `id` 轮询。`verified` 表示新配置已完成首次有效参数更新。             |
+
 在 `benchmark` 模式下，GRPO 启用角色维护，SFT 启用[训练组重建](./quickstart.md#切换并行布局)（`sft_updates.parallel_topology`）。查询 `GET U` 返回的 `targets["role.reconfigure"].fields`。用配置字段名提交差异。GRPO 只重建目标角色，SFT 只重建 Actor 内的训练组。该操作自动完成停止和启动，不必手动提交 `stop` 和 `start`。
 
 | 角色          | 可调整的字段                                                                                                                                                                                                                                                                                                          |

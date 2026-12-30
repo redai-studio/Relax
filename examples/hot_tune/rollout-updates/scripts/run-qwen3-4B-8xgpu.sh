@@ -118,7 +118,7 @@ METRICS_ARGS=(
     --tb-project-name "${PROJECT_NAME}"
     --tb-experiment-name "${EXP_NAME}-${now}"
 )
-if [[ "${USE_CLEARML:-1}" == 1 ]]; then
+if [[ "${USE_CLEARML:-0}" == 1 ]]; then
     METRICS_ARGS+=(--use-clearml)
 fi
 
