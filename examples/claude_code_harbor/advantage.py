@@ -5,10 +5,10 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Optional
+from typing import Any
 
 
-def advantage_func(metadata_by_session: list[dict[str, dict[str, Any]]]) -> Optional[list[dict[str, float]]]:
+def advantage_func(metadata_by_session: list[dict[str, dict[str, Any]]]) -> list[dict[str, float]] | None:
     """Normalize one outcome per logical Session and broadcast it to its
     contexts."""
     outcomes: list[float] = [next(iter(exports.values()))["outcome_reward"] for exports in metadata_by_session]

@@ -10,7 +10,7 @@ import torch.multiprocessing as mp
 
 
 def _check_rank_agreement(rank, rendezvous):
-    from relax.backends.megatron.model_provider import _maybe_mark_unsplit_forward, synchronize_unsplit_forward
+    from relax.backends.megatron.model_provider import _maybe_mark_unsplit_forward, synchronize_model_setup
     from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import (
         _chunk_with_mla_pairing,
         _synchronize_fusion_groups,
@@ -29,7 +29,7 @@ def _check_rank_agreement(rank, rendezvous):
             model.uses_unsplit_forward = True
             model.unsplit_token_alignment = 16
         _maybe_mark_unsplit_forward(args, model)
-        synchronize_unsplit_forward(args)
+        synchronize_model_setup(args)
         assert args.uses_unsplit_forward
         assert args.unsplit_token_alignment == 16
         alignment = vl_cp_document_alignment(args, tp_size=1, cp_size=2)
@@ -37,7 +37,7 @@ def _check_rank_agreement(rank, rendezvous):
         assert get_binpack_partitions(lengths, max_tokens_per_gpu=32) == [[0], [1]]
 
         args = Namespace(uses_unsplit_forward=True, unsplit_token_alignment=16 if rank == 0 else 24)
-        synchronize_unsplit_forward(args)
+        synchronize_model_setup(args)
         assert args.unsplit_token_alignment == 48
 
         declaration = (".q_a_proj.", ".kv_a_proj_with_mqa.", ".gate_proj.")
@@ -61,3 +61,20 @@ def _check_rank_agreement(rank, rendezvous):
 
 def test_packing_alignment_and_fusion_boundaries_agree_across_ranks(tmp_path):
     mp.spawn(_check_rank_agreement, args=(str(tmp_path / "rendezvous"),), nprocs=2)
+
+
+def test_vl_cp_document_alignment_preserves_default_and_honors_model_contract():
+    from relax.utils.data.packing import vl_cp_document_alignment
+
+    # Generic VL models without model-declared unsplit alignment keep tp*cp*2 even under MXFP8.
+    generic_mxfp8_args = Namespace(qwen38_sft_mok_packing=False, fp8="e4m3", fp8_recipe="mxfp8")
+    assert vl_cp_document_alignment(generic_mxfp8_args, tp_size=1, cp_size=4) == 8
+
+    # Model-declared unsplit_token_alignment (e.g. KimiK3VLModel FP8/MXFP8) scales per CP rank.
+    mxfp8_tp1 = Namespace(qwen38_sft_mok_packing=False, unsplit_token_alignment=32)
+    mxfp8_tp2 = Namespace(qwen38_sft_mok_packing=False, unsplit_token_alignment=64)
+    fp8_tp1 = Namespace(qwen38_sft_mok_packing=False, unsplit_token_alignment=16)
+
+    assert vl_cp_document_alignment(mxfp8_tp1, tp_size=1, cp_size=4) == 128
+    assert vl_cp_document_alignment(mxfp8_tp2, tp_size=2, cp_size=4) == 256
+    assert vl_cp_document_alignment(fp8_tp1, tp_size=1, cp_size=4) == 64

@@ -36,9 +36,9 @@ import math
 import os
 import re
 import tempfile
+from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-from typing import Iterator
 
 
 CHUNK = 1024 * 1024

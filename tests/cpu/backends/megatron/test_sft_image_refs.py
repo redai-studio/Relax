@@ -8,7 +8,6 @@ foreground re-attachment before get_batch, and failure surfacing.
 """
 
 import multiprocessing
-import time
 from argparse import Namespace
 from datetime import timedelta
 from pathlib import Path
@@ -55,7 +54,7 @@ def _fake_builder(features):
     return build
 
 
-def _resolve_failure_worker(rank: int, rendezvous: str, output_dir: str) -> None:
+def _resolve_failure_worker(rank: int, rendezvous: str, output_dir: str, empty_polled, rebuild_failed) -> None:
     dist.init_process_group(
         "gloo",
         init_method=f"file://{rendezvous}",
@@ -75,18 +74,27 @@ def _resolve_failure_worker(rank: int, rendezvous: str, output_dir: str) -> None
         from relax.utils.data import image_rebuild
 
         def fail_rebuild(*_args, **_kwargs):
-            raise ValueError("vision rebuild failed")
+            try:
+                raise ValueError("vision rebuild failed")
+            finally:
+                # Release the peer as the failure unwinds, before the blocking all-reduce.
+                rebuild_failed.set()
 
         image_rebuild.build_batch_image_features = fail_rebuild
-    else:
-        # Model a DP replica that polls an empty partition before receiving its
-        # cached slice and joining the actor-world failure agreement.
-        assert actor.resolve_across_ranks(None, 5, model=actor.model) is False
-        time.sleep(0.5)
     try:
+        if rank == 0:
+            if not empty_polled.wait(timeout=30):
+                raise TimeoutError("peer did not poll its empty partition")
+        else:
+            # The delayed replica joins the agreement only after the vision rank fails.
+            assert actor.resolve_across_ranks(None, 5, model=actor.model) is False
+            empty_polled.set()
+            if not rebuild_failed.wait(timeout=30):
+                raise TimeoutError("vision rank did not fail during rebuild")
+
         actor.resolve_across_ranks(rollout_data, 5, model=actor.model)
         outcome = "returned"
-    except Exception as exc:  # noqa: BLE001
+    except (ValueError, RuntimeError) as exc:
         outcome = f"{type(exc).__name__}: {exc}"
     finally:
         dist.destroy_process_group()
@@ -251,8 +259,14 @@ def test_resolve_across_ranks_success_proceeds_after_world_agreement(monkeypatch
 def test_resolve_across_ranks_propagates_vision_failure_to_delayed_peer(tmp_path):
     context = multiprocessing.get_context("spawn")
     rendezvous = str(tmp_path / "gloo-rendezvous")
+    empty_polled = context.Event()
+    rebuild_failed = context.Event()
     processes = [
-        context.Process(target=_resolve_failure_worker, args=(rank, rendezvous, str(tmp_path))) for rank in range(2)
+        context.Process(
+            target=_resolve_failure_worker,
+            args=(rank, rendezvous, str(tmp_path), empty_polled, rebuild_failed),
+        )
+        for rank in range(2)
     ]
 
     try:

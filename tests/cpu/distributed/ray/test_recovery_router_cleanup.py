@@ -7,7 +7,6 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import requests
 from conftest import (
-    HAS_DEPS,
     create_test_manager,
     make_engine_group,
     make_mock_args,
@@ -15,9 +14,13 @@ from conftest import (
     make_rollout_server,
     mock_ray_get,
 )
+from fastapi import HTTPException
+from ray.exceptions import ActorDiedError
 
-
-pytestmark = pytest.mark.skipif(not HAS_DEPS, reason="Missing ray/sglang dependencies")
+from relax.components.rollout import Rollout
+from relax.distributed.checkpoint_service.config import RoleInfo
+from relax.distributed.checkpoint_service.coordinator.topology import TopologyManager
+from relax.distributed.ray import rollout
 
 
 @pytest.mark.parametrize("component_recovery", [False, True])
@@ -40,10 +43,6 @@ def test_component_recovery_prevents_engine_rebuild_from_legacy_callers(componen
 @pytest.mark.asyncio
 @pytest.mark.parametrize("component_recovery", [False, True])
 async def test_manual_engine_recovery_reports_whether_it_can_run(component_recovery):
-    from fastapi import HTTPException
-
-    from relax.components.rollout import Rollout
-
     rpc = AsyncMock()
     replica = SimpleNamespace(
         config=make_mock_args(inference_recovery=component_recovery),
@@ -84,8 +83,6 @@ async def test_generation_uses_legacy_fault_injection_only_with_engine_recovery(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("component_recovery", [False, True])
 async def test_engine_registration_starts_monitor_only_with_engine_recovery(monkeypatch, component_recovery):
-    from relax.distributed.ray import rollout
-
     manager = create_test_manager(args=make_mock_args(use_fault_tolerance=True, inference_recovery=component_recovery))
     server = make_rollout_server()
     engine = make_mock_engine()
@@ -104,8 +101,6 @@ async def test_engine_registration_starts_monitor_only_with_engine_recovery(monk
 
 
 def test_recovery_removes_dead_route_before_creating_same_endpoint(monkeypatch):
-    from relax.distributed.ray import rollout
-
     old_url = "http://worker:15000"
     group = make_engine_group(engines=[None], is_scaled_out=True)
     group.skip_router_registration = True
@@ -139,8 +134,6 @@ def test_recovery_removes_dead_route_before_creating_same_endpoint(monkeypatch):
 
 
 def test_recovery_cleanup_failure_preserves_generation_and_retries(monkeypatch):
-    from relax.distributed.ray import rollout
-
     group = make_engine_group(engines=[None], is_scaled_out=True)
     group.skip_router_registration = True
     group.args.fully_async = True
@@ -178,8 +171,6 @@ def test_recovery_cleanup_failure_preserves_generation_and_retries(monkeypatch):
 
 
 def test_recovery_retries_after_replacement_dies_during_init(monkeypatch):
-    from relax.distributed.ray import rollout
-
     group = make_engine_group(engines=[None], is_scaled_out=True)
     group.args.fully_async = True
     group.skip_router_registration = True
@@ -213,8 +204,6 @@ def test_recovery_retries_after_replacement_dies_during_init(monkeypatch):
 
 @pytest.mark.parametrize("mode", ["sync", "dp", "group_attn_dp", "dp_aware_router", "legacy_router"])
 def test_recovery_cleanup_leaves_other_protocols_unchanged(monkeypatch, mode):
-    from relax.distributed.ray import rollout
-
     group = make_engine_group(engines=[None], is_scaled_out=True)
     group.args.fully_async = mode != "sync"
     group.args.sglang_dp_size = 2 if mode == "dp" else 1
@@ -242,12 +231,6 @@ def test_recovery_cleanup_leaves_other_protocols_unchanged(monkeypatch, mode):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("during_scale_in", [False, True])
 async def test_health_monitor_cleans_dead_elastic_registration(monkeypatch, during_scale_in):
-    from ray.exceptions import ActorDiedError
-
-    from relax.distributed.checkpoint_service.config import RoleInfo
-    from relax.distributed.checkpoint_service.coordinator.topology import TopologyManager
-    from relax.distributed.ray import rollout
-
     engine = MagicMock()
     engine._actor_id.hex.return_value = "dead-actor"
     group = make_engine_group(engines=[engine], is_scaled_out=True)
@@ -312,9 +295,6 @@ async def test_health_monitor_cleans_dead_elastic_registration(monkeypatch, duri
 
 
 def test_dcs_cleanup_cannot_unregister_same_rank_replacement():
-    from relax.distributed.checkpoint_service.config import RoleInfo
-    from relax.distributed.checkpoint_service.coordinator.topology import TopologyManager
-
     topology = TopologyManager()
     topology.register(RoleInfo(role_name="rollout", rank=5, metadata={"actor_id": "old"}))
     replacement = RoleInfo(role_name="rollout", rank=5, metadata={"actor_id": "replacement"})
@@ -327,8 +307,6 @@ def test_dcs_cleanup_cannot_unregister_same_rank_replacement():
 
 
 def test_eviction_poll_retries_cleanup_after_claimed_actor_dies(monkeypatch):
-    from relax.distributed.ray import rollout
-
     group = make_engine_group(engines=[None], is_scaled_out=True, rank_offset=5)
     group.pg = (object(), [0], [0])
     group.skip_router_registration = True
@@ -360,8 +338,6 @@ def test_eviction_poll_retries_cleanup_after_claimed_actor_dies(monkeypatch):
 
 
 def test_recovery_cleans_actor_dying_after_snapshot_before_next_rebuild(monkeypatch):
-    from relax.distributed.ray import rollout
-
     group = make_engine_group(engines=[None, object()], is_scaled_out=True)
     group.pg = (object(), [0, 1], [0, 1])
     group.skip_router_registration = True
@@ -413,8 +389,6 @@ def test_recovery_cleans_actor_dying_after_snapshot_before_next_rebuild(monkeypa
 
 
 def test_recovery_waits_for_all_nodes_of_elastic_engine(monkeypatch):
-    from relax.distributed.ray import rollout
-
     args = make_mock_args(rollout_num_gpus=16, rollout_num_gpus_per_engine=16, _relax_elastic_rollout_enabled=True)
     peer = make_mock_engine()
     group = make_engine_group(args=args, engines=[None, peer], num_gpus_per_engine=16, is_scaled_out=True)
@@ -462,10 +436,6 @@ def test_recovery_waits_for_all_nodes_of_elastic_engine(monkeypatch):
 
 @pytest.mark.parametrize("coordinator_failure", [None, "timeout", "proxy_404"])
 def test_scale_in_owns_cleanup_after_router_removal(monkeypatch, coordinator_failure):
-    from ray.exceptions import ActorDiedError
-
-    from relax.distributed.ray import rollout
-
     engine = make_mock_engine()
     engine._actor_id.hex.return_value = "dead-actor"
     engine.unregister_dcs.remote.side_effect = ActorDiedError()

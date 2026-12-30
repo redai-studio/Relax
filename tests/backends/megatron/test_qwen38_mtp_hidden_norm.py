@@ -11,12 +11,14 @@ import torch
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="MCore/TE import requires a CUDA runtime")
 def test_qwen38_mtp_hidden_norm_matches_sglang_draft(dtype):
-    hc = pytest.importorskip("megatron.core.transformer.hyper_connection")
+    from megatron.core.transformer import hyper_connection as hc
+
     if not hasattr(hc, "GatedResidualMTPHiddenNorm"):
         pytest.skip("Requires the Qwen3.8 Megatron runtime")
     config = SimpleNamespace(hidden_size=8, num_residual_streams=4, params_dtype=dtype, sequence_parallel=True)
     model = hc.GatedResidualMTPHiddenNorm(config, hidden_size=8, eps=1e-6)
-    layernorm = pytest.importorskip("sglang.srt.layers.layernorm")
+    from sglang.srt.layers import layernorm
+
     reference = layernorm.GemmaRMSNorm(32, eps=1e-6).to(dtype)
     gain = torch.linspace(-0.2, 0.3, 32, dtype=dtype)
     with torch.no_grad():

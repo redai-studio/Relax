@@ -8,6 +8,16 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 
+from relax.models.common.permute import (
+    PermuteAlongDim as PermuteAlongDim,
+)
+from relax.models.common.permute import (
+    _gather_rows_kernel as _gather_rows_kernel,
+)
+from relax.models.common.permute import (
+    permute_dim0_triton as permute_dim0_triton,
+)
+
 
 LAST_DIM_TILE = 256
 
@@ -97,38 +107,6 @@ def _cp_blocks_transpose_kernel(
     else:
         vals = tl.load(flat_ptr + flat_offs, mask=mask)
         tl.store(blocks_ptr + blk_offs, vals, mask=mask)
-
-
-@triton.jit
-def _gather_rows_kernel(
-    x_ptr,
-    out_ptr,
-    idx_ptr,
-    num_rows,
-    C: tl.constexpr,
-    IS_EXACT_C: tl.constexpr,
-    BLOCK_ROWS: tl.constexpr,
-    BLOCK_C: tl.constexpr,
-):
-    pid_row = tl.program_id(0).to(tl.int64)
-    pid_col = tl.program_id(1).to(tl.int64)
-
-    num_rows_i64 = num_rows.to(tl.int64)
-    row_offs = pid_row * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS).to(tl.int64)
-    row_mask = row_offs < num_rows_i64
-    src_rows = tl.load(idx_ptr + row_offs, mask=row_mask, other=0).to(tl.int64)
-
-    col_offs = tl.max_contiguous(
-        tl.multiple_of(pid_col * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64), BLOCK_C),
-        BLOCK_C,
-    )
-    if IS_EXACT_C:
-        mask = row_mask[:, None]
-    else:
-        mask = row_mask[:, None] & (col_offs[None, :] < C)
-
-    vals = tl.load(x_ptr + src_rows[:, None] * C + col_offs[None, :], mask=mask)
-    tl.store(out_ptr + row_offs[:, None] * C + col_offs[None, :], vals, mask=mask)
 
 
 @triton.jit
@@ -361,31 +339,6 @@ def last_dim_to_cp_blocks_triton(flat: torch.Tensor, cp_size: int) -> torch.Tens
     return out
 
 
-def permute_dim0_triton(x: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
-    x_c = x if x.is_contiguous() else x.contiguous()
-    idx_c = idx if idx.is_contiguous() else idx.contiguous()
-    num_rows = idx_c.shape[0]
-    if num_rows == 0 or x_c.numel() == 0:
-        return x_c.new_empty((num_rows, *x_c.shape[1:]))
-    c = x_c.numel() // x_c.shape[0]
-    out = x_c.new_empty((num_rows, *x_c.shape[1:]))
-    block_c = min(512, triton.next_power_of_2(max(16, c)))
-    block_rows = 4 if block_c >= 512 else 8
-    grid = (triton.cdiv(num_rows, block_rows), triton.cdiv(c, block_c))
-    _gather_rows_kernel[grid](
-        x_c,
-        out,
-        idx_c,
-        num_rows,
-        C=c,
-        IS_EXACT_C=(c % block_c == 0),
-        BLOCK_ROWS=block_rows,
-        BLOCK_C=block_c,
-        num_warps=4,
-    )
-    return out
-
-
 def gather_rows_split4_triton(
     x: torch.Tensor, idx: torch.Tensor, sections: tuple[int, int, int, int]
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -590,20 +543,3 @@ class FusedA2AHp2CpAndUnpack(torch.autograd.Function):
         grad_send = torch.empty_like(grad_recv)
         dist.all_to_all_single(grad_send, grad_recv, group=cp_group)
         return grad_send.reshape(in_shape), None, None
-
-
-class PermuteAlongDim(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x, perm, inverse, dim):
-        ctx.dim = dim
-        ctx.save_for_backward(inverse)
-        if x.is_cuda and (dim == 0 or dim == -x.ndim):
-            return permute_dim0_triton(x, perm)
-        return x.index_select(dim, perm)
-
-    @staticmethod
-    def backward(ctx, grad):
-        (inverse,) = ctx.saved_tensors
-        if grad.is_cuda and (ctx.dim == 0 or ctx.dim == -grad.ndim):
-            return permute_dim0_triton(grad, inverse), None, None, None
-        return grad.index_select(ctx.dim, inverse), None, None, None

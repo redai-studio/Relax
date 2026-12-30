@@ -15,7 +15,7 @@ def model_parallel(tmp_path_factory):
     from megatron.core import parallel_state as mpu
 
     path = tmp_path_factory.mktemp("moe-process-group")
-    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
+    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     dist.init_process_group(
         "nccl", **({} if "RANK" in os.environ else dict(init_method=f"file://{path}/pg", rank=0, world_size=1))
     )

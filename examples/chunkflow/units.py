@@ -3,10 +3,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from examples.chunkflow.scheduler import Chunk, group_of
+
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 
 POLICIES = ("staggered", "lockstep")

@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 from io import BytesIO
-from typing import Any, Union
+from typing import Any
 
 import audioread
 import librosa
@@ -10,12 +10,7 @@ import numpy as np
 from .config import MultimodalConfig, get_audio_sample_rate
 
 
-AudioInput = Union[
-    np.ndarray,
-    bytes,
-    bytearray,
-    str,
-]
+AudioInput = np.ndarray | bytes | bytearray | str
 
 
 def load_audio_from_bytes(audio_bytes: bytes, config: MultimodalConfig = None, **kwargs: Any) -> np.ndarray:

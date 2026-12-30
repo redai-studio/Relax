@@ -6,12 +6,13 @@ statistics for tracing."""
 from __future__ import annotations
 
 import math
-from argparse import Namespace
-from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
 
 
 if TYPE_CHECKING:
+    from argparse import Namespace
+    from collections.abc import Callable, Iterator
+
     from relax.utils.types import RolloutBatch
 
 

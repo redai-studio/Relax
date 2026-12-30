@@ -46,7 +46,6 @@ export ASCEND_USE_FIA=1
 export GDN_ATTN_BACKEND_TRITON=0
 export STREAMS_PER_DEVICE=32
 export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
-export SGLANG_PREFILL_DELAYER_MAX_DELAY_PASSES=30
 export TASK_QUEUE_ENABLE=1
 
 export SGLANG_NPU_GDN_UPDATE_FUSED=1
@@ -163,11 +162,11 @@ SGLANG_ARGS=(
    --sglang-max-running-requests 272
    --sglang-cuda-graph-bs 2 8 16 24 32 64 128 192 256
    --sglang-device npu
-   --sglang-mamba-scheduler-strategy extra_buffer
+   --sglang-mamba-radix-cache-strategy extra_buffer
    --sglang-chunked-prefill-size 16384
    --sglang-max-prefill-tokens 16384
-   --sglang-enable-dp-attention
-   --sglang-enable-dp-lm-head
+   --sglang-attn-dp-size 1
+   --sglang-prefill-delayer-max-delay-passes 30
    --sglang-attention-backend ascend
    --sglang-pp-size 1
    --sglang-dp-size 1

@@ -41,7 +41,7 @@ def utc_now() -> str:
 
 def encode_group_ids(groups: list[str]) -> list[list[int]]:
     """Encode UTF-8 identities with a NUL terminator for TransferQueue."""
-    return [list(group.encode("utf-8")) + [0] for group in groups]
+    return [[*group.encode("utf-8"), 0] for group in groups]
 
 
 def group_ids_to_tensor(rows: list[list[int]], *, device: Any = None) -> Any:
@@ -78,7 +78,6 @@ _DATA_URI_RE = re.compile(r"^data:([^;,]*)(;base64)?,", re.IGNORECASE)
 
 def pack_sample_export_id(shard_ordinal: int, counter: int) -> int:
     """Pack a shard-local counter into a globally unique int64."""
-
     if shard_ordinal < 0:
         raise ValueError(f"shard_ordinal must be non-negative, got {shard_ordinal}")
     if counter < 0:
@@ -88,7 +87,6 @@ def pack_sample_export_id(shard_ordinal: int, counter: int) -> int:
 
 def unpack_sample_export_id(sample_export_id: int) -> tuple[int, int]:
     """Split a packed id back into ``(shard_ordinal, counter)``."""
-
     if sample_export_id < 0:
         raise ValueError(f"cannot unpack an unassigned id: {sample_export_id}")
     return sample_export_id >> SHARD_ORDINAL_SHIFT, sample_export_id & ((1 << SHARD_ORDINAL_SHIFT) - 1)

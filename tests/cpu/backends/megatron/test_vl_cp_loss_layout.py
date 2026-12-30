@@ -10,16 +10,11 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from relax.backends.megatron import cp_utils, data
+from relax.backends.megatron import loss as loss_module
 from relax.backends.megatron.selective_logits import prepare_selective_logits_zigzag
-
-
-try:
-    from relax.backends.megatron import cp_utils, data
-    from relax.backends.megatron import loss as loss_module
-    from relax.engine.sft.eval.ppl import compute_sft_eval_step
-    from relax.utils.sft_utils import align_loss_mask_for_sft
-except (ImportError, AttributeError) as exc:
-    pytest.skip(f"Requires the pinned Megatron runtime: {exc}", allow_module_level=True)
+from relax.engine.sft.eval.ppl import compute_sft_eval_step
+from relax.utils.sft_utils import align_loss_mask_for_sft
 
 
 def _local_hidden(hidden, lengths, padded, cp_size, rank):

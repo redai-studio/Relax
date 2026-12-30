@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import os
 import socket
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from functools import partial
-from typing import Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
@@ -35,7 +36,7 @@ from relax.utils.straggler.analysis.report import (
     switched_off,
     timeline_bars,
 )
-from relax.utils.straggler.analysis.trace import write_window_trace
+from relax.utils.straggler.analysis.trace import build_trace, write_window_trace
 from relax.utils.straggler.collectives import (
     gloo_all_gather,
     gloo_all_gather_objects,
@@ -45,8 +46,11 @@ from relax.utils.straggler.collectives import (
 )
 from relax.utils.straggler.core.collector import StragglerCollector
 from relax.utils.straggler.core.stats import LEVELS, RankMeta
-from relax.utils.straggler.core.timers import StragglerTimers
 from relax.utils.timer import TimelineEvent, Timer
+
+
+if TYPE_CHECKING:
+    from relax.utils.straggler.core.timers import StragglerTimers
 
 
 logger = get_logger(__name__)
@@ -285,7 +289,9 @@ def install_straggler_profiler(role: str, args: Any) -> StragglerProfiler | None
     built (its config takes ``straggler_timers``).
     """
     global _PROFILER
-    if not Envs.RELAX_STRAGGLER_PROFILER or role not in PROFILED_ROLES:
+    runtime = (getattr(args, "sft_updates", None) or {}).get("runtime_profiling", False)
+    runtime = runtime or getattr(getattr(args, "_hot_tune", None), "diagnostics", False)
+    if not (Envs.RELAX_STRAGGLER_PROFILER or runtime) or role not in PROFILED_ROLES:
         return None
     if _PROFILER is not None:
         return _PROFILER
@@ -313,7 +319,7 @@ def install_straggler_profiler(role: str, args: Any) -> StragglerProfiler | None
         gather_to=gloo_gather_objects_to,
         primary_rank=primary_rank,
         cpu_events=_cpu_events,
-        level=initial_level(bool(traces_to), dist.get_world_size()),
+        level=initial_level(bool(traces_to), dist.get_world_size()) if Envs.RELAX_STRAGGLER_PROFILER else 0,
         # Read at window closes; the poller is created below, once there is a collector to report.
         level_request=lambda: poller.requested if poller is not None else None,
         interleaved=(getattr(args, "virtual_pipeline_model_parallel_size", None) or 1) > 1,
@@ -378,6 +384,24 @@ def straggler_timers(
                 forward_only,
             )
     return timers
+
+
+def begin_requested_trace(modules: bool):
+    if _PROFILER is None or _PROFILER.collector.disabled:
+        raise RuntimeError("Straggler recorder is unavailable")
+    collector = _PROFILER.collector
+    finish = collector.recorder.begin_requested_sample(modules)
+
+    def export():
+        sample = finish()
+        if sample is None or not sample.records:
+            return None
+        trace, _ = build_trace(
+            [sample], [collector.rank_meta], megatron_adapter.GRAD_SYNC_TIMERS, megatron_adapter.MODULE_NAMES
+        )
+        return trace
+
+    return export
 
 
 def straggler_rollout_end(rollout_id: int) -> dict[str, float] | None:

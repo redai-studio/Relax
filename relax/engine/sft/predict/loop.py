@@ -171,6 +171,9 @@ def render_eval_prompts(config, *, samples: list["Sample"] | None = None) -> lis
             eval_indices = range(len(dataset))
         out: list[tuple[str, str, dict | None]] = []
         for idx in eval_indices:
+            # Raw documents participate in held-out NLL, not chat generation.
+            if dataset.is_raw_text(idx):
+                continue
             try:
                 sample = dataset.get_canonical_sample(idx)
             except Exception:
@@ -178,11 +181,12 @@ def render_eval_prompts(config, *, samples: list["Sample"] | None = None) -> lis
                 continue
             sample, reference = _split_eval_sample(sample)
             try:
-                prompt_msgs, template_kwargs = _prepare_sft_chat(
+                prompt_msgs, template_kwargs, _ = _prepare_sft_chat(
                     sample,
                     tokenizer=tokenizer,
                     apply_chat_template_kwargs=apply_chat_template_kwargs,
                     last_turn_only=getattr(config, "sft_loss_last_turn_only", False),
+                    add_generation_prompt=True,
                 )
                 if "chat_template" in template_kwargs:
                     template_kwargs.update(continue_final_message=False, return_assistant_tokens_mask=False)

@@ -4,13 +4,11 @@
 
 import pytest
 import torch
+from megatron.core.dist_checkpointing.strategies import bounded_staging
 from torch.distributed import checkpoint
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA for D2H checkpoint staging")
-bounded_staging = pytest.importorskip(
-    "megatron.core.dist_checkpointing.strategies.bounded_staging", exc_type=ImportError
-)
 
 
 @pytest.mark.parametrize("budget", [0, 8192])

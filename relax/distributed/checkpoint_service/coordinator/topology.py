@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""
-Topology Manager - Manages the distributed topology for DCS.
+"""Topology Manager - Manages the distributed topology for DCS.
 
 Responsibilities:
 - Maintain role-to-rank mappings
@@ -9,11 +8,12 @@ Responsibilities:
 - Support dynamic topology updates for elastic scaling
 """
 
+from __future__ import annotations
+
 import logging
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set
 
 from relax.distributed.checkpoint_service.config import RoleInfo, TopologyConfig
 
@@ -28,7 +28,7 @@ class TopologyNode:
     role_info: RoleInfo
     last_heartbeat: float = field(default_factory=time.time)
     is_alive: bool = True
-    connections: Set[str] = field(default_factory=set)  # Set of node_ids
+    connections: set[str] = field(default_factory=set)  # set of node_ids
 
     @property
     def node_id(self) -> str:
@@ -49,9 +49,9 @@ class TopologyManager:
     All methods are thread-safe via internal RLock.
 
     **State:**
-    - `_nodes`: Dict[role_name -> Dict[rank -> TopologyNode]]
-    - `_role_name_ranks`: Dict[role_name -> List[rank]] for auto-assignment
-    - `_global_ranks`: Dict[node_id -> global_rank] for mapping
+    - `_nodes`: dict[role_name -> dict[rank -> TopologyNode]]
+    - `_role_name_ranks`: dict[role_name -> list[rank]] for auto-assignment
+    - `_global_ranks`: dict[node_id -> global_rank] for mapping
 
     **Example:**
         manager = TopologyManager(
@@ -72,7 +72,7 @@ class TopologyManager:
 
     def __init__(
         self,
-        config: Optional[TopologyConfig] = None,
+        config: TopologyConfig | None = None,
         heartbeat_timeout: float = 30.0,
     ):
         """Initialize the topology manager.
@@ -85,12 +85,12 @@ class TopologyManager:
         self.heartbeat_timeout = heartbeat_timeout
 
         # {role_name: {rank: TopologyNode}}
-        self._nodes: Dict[str, List[TopologyNode] | Dict[int, TopologyNode]] = {}
+        self._nodes: dict[str, list[TopologyNode] | dict[int, TopologyNode]] = {}
 
-        self._role_name_ranks: Dict[str, List[int]] = {}
+        self._role_name_ranks: dict[str, list[int]] = {}
 
         # {node_id: global_rank} - maps logical node IDs to global ranks
-        self._global_ranks: Dict[str, int] = {}
+        self._global_ranks: dict[str, int] = {}
         self._next_global_rank = 0
 
         self._lock = threading.RLock()
@@ -193,7 +193,7 @@ class TopologyManager:
             node.is_alive = True
             return True
 
-    def get_node(self, role_name: str, rank: int) -> Optional[RoleInfo]:
+    def get_node(self, role_name: str, rank: int) -> RoleInfo | None:
         """Get role info for a specific node."""
         with self._lock:
             if role_name not in self._nodes:
@@ -204,7 +204,7 @@ class TopologyManager:
 
             return self._nodes[role_name][rank].role_info
 
-    def get_role_nodes(self, role_name: str) -> Dict[int, RoleInfo]:
+    def get_role_nodes(self, role_name: str) -> dict[int, RoleInfo]:
         """Get all nodes for a role."""
         with self._lock:
             if role_name not in self._nodes:
@@ -212,7 +212,7 @@ class TopologyManager:
 
             return {rank: node.role_info for rank, node in self._nodes[role_name].items() if node.is_alive}
 
-    def get_all_nodes(self) -> Dict[str, Dict[int, RoleInfo]]:
+    def get_all_nodes(self) -> dict[str, dict[int, RoleInfo]]:
         """Get the full topology."""
         with self._lock:
             result = {}
@@ -229,8 +229,8 @@ class TopologyManager:
         self,
         role_name: str,
         rank: int,
-        peer_role: Optional[str] = None,
-    ) -> Optional[RoleInfo]:
+        peer_role: str | None = None,
+    ) -> RoleInfo | None:
         """Get the peer node for a given node.
 
         Uses role mappings from config. If no mapping exists,
@@ -255,7 +255,7 @@ class TopologyManager:
             # Default: same rank in peer role
             return self.get_node(peer_role, rank)
 
-    def get_all_peers(self, role_name: str, rank: int) -> List[RoleInfo]:
+    def get_all_peers(self, role_name: str, rank: int) -> list[RoleInfo]:
         """Get all connected peers for a node."""
         with self._lock:
             if role_name not in self._nodes:
@@ -274,11 +274,11 @@ class TopologyManager:
 
             return peers
 
-    def check_health(self) -> List[str]:
+    def check_health(self) -> list[str]:
         """Check health of all nodes based on heartbeat.
 
         Returns:
-            List of dead node IDs
+            list of dead node IDs
         """
         current_time = time.time()
         dead_nodes = []
@@ -294,7 +294,7 @@ class TopologyManager:
 
         return dead_nodes
 
-    def get_world_size(self, role_name: Optional[str] = None) -> int:
+    def get_world_size(self, role_name: str | None = None) -> int:
         """Get the world size (total number of alive nodes)."""
         with self._lock:
             if role_name:
@@ -319,7 +319,7 @@ class TopologyManager:
                 node.connections.add(peer.node_id)
                 peer.connections.add(node.node_id)
 
-    def _get_node_by_id(self, node_id: str) -> Optional[TopologyNode]:
+    def _get_node_by_id(self, node_id: str) -> TopologyNode | None:
         """Get a node by its ID."""
         parts = node_id.rsplit("_", 1)
         if len(parts) != 2:
@@ -336,7 +336,7 @@ class TopologyManager:
 
         return self._nodes[role_name].get(rank)
 
-    def to_dict(self) -> Dict:
+    def to_dict(self) -> dict:
         """Export topology as a dictionary."""
         with self._lock:
             return {

@@ -9,12 +9,15 @@ import re
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from .context import FaultTraceContext
 from .models import MAX_UINT, EventDraft
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
 
 
 _QUEUE_CAPACITY = 512

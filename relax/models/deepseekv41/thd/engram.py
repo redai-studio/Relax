@@ -6,11 +6,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from .layout import ThdLayout
-
 
 if TYPE_CHECKING:
     import torch
+
+    from .layout import ThdLayout
 
 
 def hash_ids_thd(engram: Any, input_ids: torch.Tensor, layout: ThdLayout) -> torch.Tensor:
@@ -35,6 +35,9 @@ def hash_ids_thd(engram: Any, input_ids: torch.Tensor, layout: ThdLayout) -> tor
         global_ids = torch.cat(chunks, dim=1)
     else:
         global_ids = input_ids
-    hashes = engram.hash_ids(global_ids, seq_positions=layout.positions(input_ids.device, global_stream=True))
-    start = layout.global_start
-    return hashes[:, start : start + layout.local_length].transpose(0, 1)
+    # Only the local tokens and their longest possible prefix enter these hashes.
+    first = max(0, layout.global_start - (engram.max_ngram_size - 1))
+    stop = layout.global_start + layout.local_length
+    positions = layout.positions(input_ids.device, global_stream=True)
+    hashes = engram.hash_ids(global_ids[:, first:stop], seq_positions=positions[first:stop])
+    return hashes[:, -layout.local_length :].transpose(0, 1)

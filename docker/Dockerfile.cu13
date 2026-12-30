@@ -278,11 +278,12 @@ import os; assert m.version('sglang') == os.environ['RELAX_SGLANG_VERSION'] and 
     pip install --no-cache-dir 'protobuf>=6.33.5,<7' && \
     python /tmp/ensure_sgl_kernel_sm103.py
 
-# Preserve CP padding and head72 fallback without rebuilding the SGLang kernel.
+# TE runtime fixes and opt-in Qwen3.8 FP8 split projections.
 RUN --mount=type=bind,source=docker/patch/transformer_engine/2.18.0-cp-padding-no-host-sync.patch,target=/tmp/te-patches/2.18.0-cp-padding-no-host-sync.patch \
     python -c "import importlib.metadata as m; assert m.version('transformer-engine') == '2.18.0'" && \
     cd "$(python -c 'import importlib.util; from pathlib import Path; print(Path(importlib.util.find_spec("transformer_engine").origin).parent.parent)')" && \
-    patch --batch --forward --fuzz=0 -p1 < /tmp/te-patches/2.18.0-cp-padding-no-host-sync.patch
+    patch --batch --forward --fuzz=0 -p1 < /tmp/te-patches/2.18.0-cp-padding-no-host-sync.patch && \
+    python -m py_compile transformer_engine/pytorch/module/linear.py
 
 ARG MEGATRON_BRIDGE_COMMIT=137121984ab50b00c7ee5ba38af9086b0ed2faab
 ENV MEGATRON_BRIDGE_COMMIT=${MEGATRON_BRIDGE_COMMIT} \

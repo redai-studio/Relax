@@ -55,7 +55,6 @@ def to_relax_output(result: TrialResult) -> dict[str, Any]:
 def write_relax_output(path: str | Path, payload: dict[str, Any]) -> None:
     """Atomically publish output, tolerating Relax removing a cancelled session
     dir."""
-
     output_path = Path(path)
     temporary_path = output_path.with_name(f".{output_path.name}.tmp")
     try:

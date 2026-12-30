@@ -5,8 +5,6 @@ from typing import Any
 import numpy as np
 import torch
 
-from relax.utils.model_assets import iter_model_assets
-
 
 _DEFAULT_SPATIAL_MERGE_SIZE = 2
 
@@ -41,13 +39,11 @@ def _grid_token_counts(grid_thw: Any, spatial_merge_size: int = _DEFAULT_SPATIAL
 def get_image_metric_inputs(mm_input: dict[str, Any]) -> tuple[Any, list[int] | None]:
     """Return CPU (T,H,W) patch grids and optional exact image token counts."""
     grid = mm_input.get("image_grid_thw")
-    if grid is None:
-        for assets in iter_model_assets():
-            adapter = getattr(assets, "image_metric_inputs", None)
-            if adapter is not None:
-                metrics = adapter(mm_input)
-                if metrics is not None:
-                    return metrics
+    if grid is None and mm_input.get("image_grid_hws") is not None:
+        # HY4 and DeepSeek V4.1 image spans include delimiters and row breaks.
+        grids = [(1, int(h), int(w)) for h, w in _to_list(mm_input["image_grid_hws"])]
+        spans = _to_list(mm_input.get("image_spans"))
+        return grids, None if spans is None else [int(length) for _, length in spans]
     return grid, None
 
 

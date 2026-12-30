@@ -86,14 +86,14 @@ class _FakeFastTokenizerNoGenerationMarker:
         offsets = [(i, i + 1) for i in range(len(text))]
         return ids, offsets
 
-    def apply_chat_template(self, messages, *, tools=None, tokenize=True, **kwargs):  # noqa: ARG002
+    def apply_chat_template(self, messages, *, tools=None, tokenize=True, **kwargs):
         text = self._render(messages)
         if not tokenize:
             return text
         ids, _ = self._tokenize(text)
         return ids
 
-    def __call__(self, text, *, add_special_tokens=False, return_offsets_mapping=False, **kwargs):  # noqa: ARG002
+    def __call__(self, text, *, add_special_tokens=False, return_offsets_mapping=False, **kwargs):
         ids, offsets = self._tokenize(text)
         result = {"input_ids": ids}
         if return_offsets_mapping:
@@ -352,14 +352,14 @@ def test_fallback_loss_mask_only_on_learn_messages():
 
 
 class _FakeQwenStyleTokenizer:
-    """Fake fast tokenizer that mimics Qwen3.5 chat-template behavior for tool
+    r"""Fake fast tokenizer that mimics Qwen3.5 chat-template behavior for tool
     data:
 
-    * ``tool`` messages are wrapped in ``<|im_start|>user\\n<tool_response>...</tool_response>``
-      and consecutive tools share one ``user`` wrapper (closed by ``<|im_end|>\\n`` after the
+    * ``tool`` messages are wrapped in ``<|im_start|>user\n<tool_response>...</tool_response>``
+      and consecutive tools share one ``user`` wrapper (closed by ``<|im_end|>\n`` after the
       last one).
     * ``assistant.tool_calls`` are rendered inline as
-      ``<tool_call>\\n<function=NAME>...</function>\\n</tool_call>`` between the assistant
+      ``<tool_call>\n<function=NAME>...</function>\n</tool_call>`` between the assistant
       content and ``<|im_end|>``.
     * Chat template lacks ``{% generation %}`` so the fallback path is exercised.
     * Tokenization is char-by-char with offset_mapping support.
@@ -400,14 +400,14 @@ class _FakeQwenStyleTokenizer:
     def _tokenize(text):
         return [ord(c) for c in text], [(i, i + 1) for i in range(len(text))]
 
-    def apply_chat_template(self, messages, *, tools=None, tokenize=True, **kwargs):  # noqa: ARG002
+    def apply_chat_template(self, messages, *, tools=None, tokenize=True, **kwargs):
         text = self._render(messages)
         if not tokenize:
             return text
         ids, _ = self._tokenize(text)
         return ids
 
-    def __call__(self, text, *, add_special_tokens=False, return_offsets_mapping=False, **kwargs):  # noqa: ARG002
+    def __call__(self, text, *, add_special_tokens=False, return_offsets_mapping=False, **kwargs):
         ids, offsets = self._tokenize(text)
         result = {"input_ids": ids}
         if return_offsets_mapping:
@@ -547,11 +547,11 @@ class _FakeGemma4ToolTokenizer:
             f"{messages[3]['content']}<turn|>\n"
         )
 
-    def apply_chat_template(self, messages, *, tools=None, tokenize=True, **kwargs):  # noqa: ARG002
+    def apply_chat_template(self, messages, *, tools=None, tokenize=True, **kwargs):
         text = self._render(messages)
         return [ord(char) for char in text] if tokenize else text
 
-    def __call__(self, text, *, add_special_tokens=False, return_offsets_mapping=False, **kwargs):  # noqa: ARG002
+    def __call__(self, text, *, add_special_tokens=False, return_offsets_mapping=False, **kwargs):
         result = {"input_ids": [ord(char) for char in text]}
         if return_offsets_mapping:
             result["offset_mapping"] = [(index, index + 1) for index in range(len(text))]
@@ -815,7 +815,7 @@ class _FakeDeepSeekTokenizer(_FakeFastTokenizerNoGenerationMarker):
 
     chat_template = _DS_TEMPLATE
 
-    def apply_chat_template(self, messages, *, tools=None, tokenize=True, chat_template=None, **kwargs):  # noqa: ARG002
+    def apply_chat_template(self, messages, *, tools=None, tokenize=True, chat_template=None, **kwargs):
         from jinja2 import Environment
 
         text = Environment().from_string(chat_template or self.chat_template).render(messages=messages, **kwargs)
@@ -878,7 +878,7 @@ class _FakeDeepSeekAgentTokenizer:
     chat_template = "<｜User｜> <｜Assistant｜> <｜end▁of▁sentence｜>"  # DS markers, no {% generation %}
 
     @staticmethod
-    def _render(messages, **kwargs):  # noqa: ARG004
+    def _render(messages, **kwargs):
         out = ""
         in_user = False
         for m in messages:
@@ -907,13 +907,13 @@ class _FakeDeepSeekAgentTokenizer:
     def _tokenize(text):
         return [ord(c) for c in text], [(i, i + 1) for i in range(len(text))]
 
-    def apply_chat_template(self, messages, *, tools=None, tokenize=True, chat_template=None, **kwargs):  # noqa: ARG002
+    def apply_chat_template(self, messages, *, tools=None, tokenize=True, chat_template=None, **kwargs):
         text = self._render(messages)
         if not tokenize:
             return text
         return self._tokenize(text)[0]
 
-    def __call__(self, text, *, add_special_tokens=False, return_offsets_mapping=False, **kwargs):  # noqa: ARG002
+    def __call__(self, text, *, add_special_tokens=False, return_offsets_mapping=False, **kwargs):
         ids, offsets = self._tokenize(text)
         result = {"input_ids": ids}
         if return_offsets_mapping:
