@@ -55,6 +55,7 @@ def local_actor(sync, monkeypatch):
     """Use production connection and update flow with local transport
     substitutes."""
     updater = sync.UpdateWeightFromTensor.__new__(sync.UpdateWeightFromTensor)
+    updater._model_update_groups = None
     updater.actor_weight_retention_requested = updater.actor_weight_retention_enabled = False
     updater.lora_enabled = updater._route_experts = False
     updater._ipc_placement = updater._ipc_gather_group = updater._ipc_gather_src = updater._ipc_engine = None

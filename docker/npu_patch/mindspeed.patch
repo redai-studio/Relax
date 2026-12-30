@@ -1,0 +1,13 @@
+--- a/mindspeed/megatron_adaptor.py
++++ b/mindspeed/megatron_adaptor.py
+@@ -30,7 +30,9 @@
+     log.info("start to patch features in megatron adaptor.")
+ 
+     mindspeed_args = get_mindspeed_args()
+-    delete_lock_file()
++    # Shared Ray workers can be actively compiling in a user-managed cache.
++    if not os.environ.get("TORCH_EXTENSIONS_DIR"):
++        delete_lock_file()
+ 
+     # apply patches before import megatron
+     MindSpeedFeaturesManager.apply_features_pre_patches(mindspeed_args)

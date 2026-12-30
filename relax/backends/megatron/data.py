@@ -560,7 +560,11 @@ def get_batch(
             replay_mm = not uses_native_vision()
             if replay_mm and "rollout_replay_refs" not in keys:
                 keys = (*keys, "rollout_replay_refs")
+            if replay_mm and "mm_replay_positions" in data_iterator.rollout_data:
+                keys = (*keys, "mm_replay_positions")
         extra_keys = []
+        if "response_indices" in data_iterator.rollout_data:
+            extra_keys.append("response_indices")
         if "mimo_cp_image_rows" in data_iterator.rollout_data:
             extra_keys.append("mimo_cp_image_rows")
         if Envs.RELAX_SFT_SELECTIVE_LOGITS:
@@ -1348,6 +1352,24 @@ class DataIterator:
         batch["micro_batch_index"] = self.rollout_data.get("micro_batch_index", micro_batch_index)
         return batch
 
+    def sort_forward_by_length(self, num_microbatches: Sequence[int]) -> None:
+        """Align long inputs across DP ranks without crossing optimizer step boundaries.
+
+        forward_only restores per-sample outputs using micro_batch_indices. The training
+        iterator is created independently and keeps its original order.
+        """
+        if self.micro_batch_size != 1 or self.micro_batch_indices is not None:
+            return
+        lengths = self.rollout_data["total_lengths"]
+        indices = []
+        start = 0
+        for count in num_microbatches:
+            order = sorted(range(start, start + count), key=lengths.__getitem__, reverse=True)
+            indices.extend([i] for i in order)
+            start += count
+        self.micro_batch_indices = indices
+        self.micro_batch_size = None
+
     def reset(self) -> "DataIterator":
         """Reset internal offset to the start and return self."""
         self.offset = 0
@@ -1831,6 +1853,9 @@ def log_rollout_data(
                 "tokens",
                 "multimodal_train_inputs",
                 "loss_masks",
+                "response_indices",
+                "mm_replay_positions",
+                "mm_replay_tokens_cpu",
                 "sample_indices",
                 "dataset_ids",
                 "sft_metric_groups",
@@ -2137,7 +2162,7 @@ def move_tensors_to_device(data: Any, device: torch.device, *, non_blocking: boo
         # Sampling replay also selects CSR rows on CPU before building its GPU mask.
         return {
             k: v
-            if k in ("grid_thws", *SAMPLING_MASK_FIELDS)
+            if k in ("grid_thws", "mm_replay_tokens_cpu", *SAMPLING_MASK_FIELDS)
             else move_tensors_to_device(v, device, non_blocking=non_blocking)
             for k, v in data.items()
         }

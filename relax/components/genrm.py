@@ -38,7 +38,7 @@ from relax.distributed.ray.placement_group import create_genrm_managers
 from relax.distributed.ray.rollout_scale_types import ScaleInStatus, ScaleOutStatus, is_scale_request_terminal
 from relax.utils.chat_template import encode_generation_ids
 from relax.utils.data.processing_utils import load_tokenizer
-from relax.utils.env import Envs
+from relax.utils.env import Envs, is_env_set
 from relax.utils.genrm_client import GENRM_KEEPALIVE_EXPIRY, GenRMUnavailable, genrm_request_lease, trace_genrm_request
 from relax.utils.logging_utils import get_logger
 
@@ -51,7 +51,6 @@ logger = get_logger(__name__)
 # forwards asynchronously, but HTTP connection-pool assignment runs synchronously
 # on its event loop. Keep admission bounded instead of queueing inside that pool.
 GENRM_SERVE_MAX_ONGOING_REQUESTS = Envs.GENRM_SERVE_MAX_ONGOING_REQUESTS
-_GENRM_HTTP_MAX_CONNECTIONS = 2048
 
 
 async def _wait_for_scale_rpc(ref, timeout: float | None) -> dict | None:
@@ -71,23 +70,34 @@ async def _wait_for_scale_rpc(ref, timeout: float | None) -> dict | None:
     return task.result()
 
 
-def _validate_genrm_concurrency(max_ongoing_requests: int) -> None:
+def _genrm_http_limits(max_ongoing_requests: int) -> httpx.Limits:
     """Reject pool oversubscription before allocating GenRM engines."""
-    if not 0 < max_ongoing_requests <= _GENRM_HTTP_MAX_CONNECTIONS:
+    max_connections = Envs.GENRM_HTTP_MAX_CONNECTIONS
+    max_idle = Envs.GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS
+    if not 0 < max_ongoing_requests <= max_connections:
         raise ValueError(
             f"GENRM_SERVE_MAX_ONGOING_REQUESTS={max_ongoing_requests} must be positive and must not exceed "
-            f"the GenRM HTTP pool capacity ({_GENRM_HTTP_MAX_CONNECTIONS}). "
+            f"the GenRM HTTP pool capacity ({max_connections}). "
             "Oversubscription can stall the event loop in HTTP connection-pool assignment and leave GPUs idle. "
             "Set GENRM_SERVE_MAX_ONGOING_REQUESTS=256 to queue excess requests in Ray Serve."
         )
+    if not is_env_set("GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS"):
+        max_idle = min(max_idle, max_connections)
+    if not 0 <= max_idle <= max_connections:
+        raise ValueError(f"GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS must be in [0, {max_connections}]")
     if max_ongoing_requests > 256:
         logger.warning(
             "GENRM_SERVE_MAX_ONGOING_REQUESTS=%s exceeds the recommended default of 256. "
             "Fitting within the HTTP pool capacity (%s) does not guarantee good throughput: "
             "pool scans run on the event loop. Monitor GenRM latency and CPU utilization when tuning this limit.",
             max_ongoing_requests,
-            _GENRM_HTTP_MAX_CONNECTIONS,
+            max_connections,
         )
+    return httpx.Limits(
+        max_connections=max_connections,
+        max_keepalive_connections=max_idle,
+        keepalive_expiry=GENRM_KEEPALIVE_EXPIRY,
+    )
 
 
 # NOTE: GENRM_SERVE_MAX_ONGOING_REQUESTS above must stay module-level — it feeds
@@ -218,35 +228,23 @@ class GenRM(Base):
             runtime_env: Optional Ray runtime environment dict.
         """
         super().__init__()
-        _validate_genrm_concurrency(GENRM_SERVE_MAX_ONGOING_REQUESTS)
+        limits = _genrm_http_limits(GENRM_SERVE_MAX_ONGOING_REQUESTS)
         self._logger.info(
             "GenRM concurrency limits: max_ongoing_requests=%s, http_max_connections=%s",
             GENRM_SERVE_MAX_ONGOING_REQUESTS,
-            _GENRM_HTTP_MAX_CONNECTIONS,
+            limits.max_connections,
         )
         self.config = config
         self._elastic = genrm_elastic_enabled(config)
         self.healthy = healthy
         self.role = role
 
-        # Large idle pools can stall the Serve loop during HTTP/1.1 connection assignment.
-        max_idle = Envs.GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS
-        if not 0 <= max_idle <= _GENRM_HTTP_MAX_CONNECTIONS:
-            raise ValueError(f"GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS must be in [0, {_GENRM_HTTP_MAX_CONNECTIONS}]")
-        self._logger.info("GenRM HTTP max idle connections = %d", max_idle)
-
-        # Shared HTTP client for engine calls (avoids per-request connection overhead).
-        # Raise pool limits well above httpx's default 100 so one replica can fan out
-        # many concurrent engine requests.
+        self._logger.info("GenRM HTTP max idle connections = %d", limits.max_keepalive_connections)
         self._http_client = httpx.AsyncClient(
             timeout=1800,
             event_hooks={"request": [trace_genrm_request]},
             trust_env=False,
-            limits=httpx.Limits(
-                max_connections=_GENRM_HTTP_MAX_CONNECTIONS,
-                max_keepalive_connections=max_idle,
-                keepalive_expiry=GENRM_KEEPALIVE_EXPIRY,
-            ),
+            limits=limits,
         )
 
         if getattr(config, "genrm_backend", "model") == "rollout":

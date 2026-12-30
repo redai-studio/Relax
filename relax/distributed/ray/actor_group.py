@@ -11,11 +11,14 @@ from ray.util.placement_group import PlacementGroup
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from relax.core.node_group_affinity import with_control_plane_affinity
+from relax.distributed.ray.colocate_scale_out import scale_out_config_error
 from relax.distributed.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, Lock
 from relax.hot_tune.megatron.nsys import launch_options
+from relax.hot_tune.rollout import update_directory
 from relax.utils.agentic_obs.config import train_generation_args
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
+from relax.utils.scale_utils import is_sync_colocate
 from relax.utils.utils import get_ray_accelerator_kwargs
 
 
@@ -174,7 +177,18 @@ class RayTrainGroup:
 
         actor_impl = _resolve_train_actor_class(self.args)
 
-        TrainRayActor = ray.remote(runtime_env={"env_vars": env_vars})(actor_impl)
+        runtime_env = {"env_vars": env_vars}
+        TrainRayActor = ray.remote(runtime_env=runtime_env)(actor_impl)
+        # Only rank zero can own a mixed FULL group. Keep training RPCs serialized
+        # while allowing teardown to run during a long train() or blocked broadcast.
+        sender = TrainRayActor
+        if (
+            self.role == "actor"
+            and is_sync_colocate(self.args)
+            and update_directory(self.args) is None
+            and not scale_out_config_error(self.args)
+        ):
+            sender = ray.remote(runtime_env=runtime_env, concurrency_groups={"colocate_control": 1})(actor_impl)
         lock = Lock.options(**with_control_plane_affinity(self.args, {"num_cpus": 1, "num_gpus": 0})).remote()
         self._actor_lock = lock
 
@@ -185,7 +199,8 @@ class RayTrainGroup:
         master_addr, master_port = None, None
         accelerator_kwargs = get_ray_accelerator_kwargs(num_gpus_per_actor)
         for rank in range(world_size):
-            actor = TrainRayActor.options(
+            worker = sender if rank == 0 else TrainRayActor
+            actor = worker.options(
                 num_cpus=num_gpus_per_actor,
                 scheduling_strategy=PlacementGroupSchedulingStrategy(
                     placement_group=pg,

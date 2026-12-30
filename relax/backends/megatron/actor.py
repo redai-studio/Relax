@@ -10,7 +10,7 @@ from argparse import Namespace
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from functools import partial
-from threading import Event
+from threading import Event, Lock
 from typing import Any
 
 import ray
@@ -73,7 +73,7 @@ from relax.utils.data.stream_dataloader import (
     post_process_rollout_data,
 )
 from relax.utils.device import device_module
-from relax.utils.distributed_utils import get_gloo_group
+from relax.utils.distributed_utils import get_gloo_group, run_on_training_rank_zero
 from relax.utils.env import Envs
 from relax.utils.megatron_peft_utils import (
     is_lora_adapter_mode,
@@ -95,6 +95,7 @@ from relax.utils.reloadable_process_group import destroy_process_groups, monkey_
 from relax.utils.replay import capture_hooks
 from relax.utils.rotate_ckpt import rotate_ckpt
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
+from relax.utils.scale_utils import is_sync_colocate
 from relax.utils.score_centering import SCORE_CENTERING_TRAIN_FIELDS
 from relax.utils.timer import Timer, inverse_timer, timer, with_defer
 from relax.utils.tq.lifecycle import attach_tq_client, detach_tq_client
@@ -149,8 +150,19 @@ from .data import (
 )
 from .fsdp_pp_patch import check_fsdp_pp_checkpoint_support
 from .initialize import init, is_megatron_main_rank
-from .loss import compute_advantages_and_returns, get_log_probs_and_entropy, get_values
-from .model import flush_resident_sft_param_sync, forward_only, initialize_model_and_optimizer, save, train
+from .loss import (
+    compute_advantages_and_returns,
+    get_log_probs_and_entropy,
+    get_values,
+    use_response_only_fp32_logits,
+)
+from .model import (
+    flush_resident_sft_param_sync,
+    forward_only,
+    initialize_model_and_optimizer,
+    save,
+    train,
+)
 from .reference_integrity import (
     DPOReferenceIdentity,
     canonical_tensor_sha256,
@@ -159,6 +171,7 @@ from .reference_integrity import (
     write_reference_identity,
 )
 from .resident_shared_expert import verify_resident_shared_readiness
+from .weight_update.colocate_full import MixedFull, precheck_colocate_receiver
 from .weight_update.common import named_params_and_buffers
 from .weight_update.train_offload import MegatronTrainStateOffloader, configure_train_process_group_retention
 from .weight_update.update_weight_from_distributed import UpdateWeightFromDistributed
@@ -407,6 +420,14 @@ class MegatronTrainRayActor(TrainRayActor):
             self.checkpoint_engine_client.backend.rollout_admin_headers = ray.get(
                 rollout_manager.get_rollout_admin_headers.remote()
             )
+        self._colocate_elastic = (
+            is_sync_colocate(self.args)
+            and self._per_step_rollout
+            and isinstance(getattr(self, "weight_updater", None), UpdateWeightFromTensor)
+            and ray.get(rollout_manager.supports_colocate_scale_out.remote())
+        )
+        self._colocate_group_name: str | None = None
+        self._colocate_disconnect_lock = Lock()
         config = ray.get(rollout_manager.get_lora_training_config.remote())
         self._managed_lora_publication = config is not None
         if config is not None:
@@ -2534,7 +2555,42 @@ class MegatronTrainRayActor(TrainRayActor):
     def finish_forward_metrics(self, rollout_id: int) -> None:
         log_perf_data_fwd(self.args, rollout_id)
 
-    def _hybrid_forward_subbatch(self, sub_batch: RolloutBatch, *, replay_region=None, replay_cache=None) -> None:
+    def _can_reuse_initial_reference(self) -> bool:
+        """Only identical snapshots and inputs can share the first log-prob forward."""
+        args = self.args
+        if args.keep_old_actor or args.use_rollout_logprobs or args.use_rollout_entropy or is_lora_enabled(args):
+            return False
+        tags = self.weights_backuper.backup_tags
+        actor = self.weights_backuper.get("actor") if "actor" in tags else {}
+        ref = self.weights_backuper.get("ref") if "ref" in tags else {}
+
+        def matches(x: torch.Tensor, y: torch.Tensor) -> bool:
+            # DTensor equality can issue a world collective for each parameter.
+            # Pipeline stages can own different counts, so compare only local shards.
+            if x.shape != y.shape or getattr(x, "placements", None) != getattr(y, "placements", None):
+                return False
+            x, y = getattr(x, "_local_tensor", x), getattr(y, "_local_tensor", y)
+            return x.device == y.device and x.dtype == y.dtype and x.shape == y.shape and torch.equal(x, y)
+
+        same = (
+            "teacher" not in tags
+            and bool(actor)
+            and actor.keys() == ref.keys()
+            and all(matches(value, ref[key]) for key, value in actor.items())
+        )
+        agree = torch.tensor([same], dtype=torch.int32, device="cpu")
+        dist.all_reduce(agree, op=dist.ReduceOp.MIN, group=get_gloo_group())
+        return bool(agree[0])
+
+    def _hybrid_forward_subbatch(
+        self,
+        sub_batch: RolloutBatch,
+        *,
+        sort_by_length: bool = False,
+        reuse_reference: bool = False,
+        replay_region=None,
+        replay_cache=None,
+    ) -> None:
         """Run the ref/teacher/actor forward passes for a single hybrid sub-
         batch in place.
 
@@ -2542,6 +2598,9 @@ class MegatronTrainRayActor(TrainRayActor):
         identical log-probs before advantages are merged.
         """
         data_iterator, num_microbatches = get_data_iterator(self.args, self.model, sub_batch)
+        if sort_by_length and not self.args.use_dynamic_batch_size:
+            for iterator in data_iterator:
+                iterator.sort_forward_by_length(num_microbatches)
         # Separate iterator with larger token budget for ref/teacher log-probs (fallthrough mode).
         if self.args.use_dynamic_batch_size and self.args.log_probs_max_tokens_per_gpu != self.args.max_tokens_per_gpu:
             data_iterator_logprobs, num_microbatches_logprobs = get_data_iterator(
@@ -2576,6 +2635,12 @@ class MegatronTrainRayActor(TrainRayActor):
                 sub_batch.update(
                     self.compute_log_prob(data_iterator_logprobs, num_microbatches_logprobs, store_prefix="teacher_")
                 )
+
+            if reuse_reference:
+                # Keep the reference resident across minis. Phase 2 restores the actor once.
+                if mpu.is_pipeline_last_stage():
+                    sub_batch["log_probs"] = [x.clone() for x in sub_batch["ref_log_probs"]]
+                return
 
             # Actor forward
             self._switch_model("old_actor" if self.args.keep_old_actor else "actor")
@@ -2707,6 +2772,41 @@ class MegatronTrainRayActor(TrainRayActor):
         """
         if self.args.offload_train:
             self.wake_up()
+        args = self.args
+        kinds = rollout_kinds(args)
+        # Stateful forwards (routing replay, custom hooks and stochastic routing)
+        # must run in their original order, even if the parameter snapshots happen to match.
+        deterministic = (
+            use_response_only_fp32_logits(args)
+            and args.compute_advantages_and_returns
+            and self.rollout_data_postprocess is None
+            and not (kinds - {"mm_embedding"})
+            and not args.use_routing_replay
+            and not args.use_rollout_indexer_replay
+            and not args.use_critic
+            and not args.custom_megatron_before_log_prob_hook_path
+            and not args.custom_megatron_before_train_step_hook_path
+            and not args.custom_model_provider_path
+            and not args.attention_dropout
+            and not args.hidden_dropout
+            and not args.lora_dropout
+            and not args.fp8
+            and not getattr(args, "fp8_target_modules", None)
+            and not getattr(args, "fp4", None)
+            and not args.moe_input_jitter_eps
+            and not args.moe_router_force_load_balancing
+            and not getattr(args, "moe_router_force_biased", None)
+            and not args.moe_router_enable_expert_bias
+            and not args.moe_expert_capacity_factor
+            and not getattr(args, "dynamic_context_parallel", False)
+        )
+        # With MM replay the reference uses pixels and the actor uses rollout embeddings.
+        reuse_reference = deterministic and not kinds and rollout_id == 0 and self._can_reuse_initial_reference()
+        forward_subbatch = partial(
+            self._hybrid_forward_subbatch,
+            sort_by_length=deterministic,
+            reuse_reference=reuse_reference,
+        )
         logger.info(f"start to get rollout_id: {rollout_id} data from transfer queue for train_hybrid.")
         dp_size = mpu.get_data_parallel_world_size(with_context_parallel=False)
         plan = build_rollout_minibatch_plan(self.args, dp_size)
@@ -2719,7 +2819,6 @@ class MegatronTrainRayActor(TrainRayActor):
         def mark_rollout_mini_boundary(sub_batch: RolloutBatch) -> None:
             sub_batch[ROLLOUT_MINI_LOCAL_SAMPLE_COUNTS_KEY] = [len(sub_batch["total_lengths"])]
 
-        kinds = rollout_kinds(self.args)
         consumer = replay_data_manager.register_consumer(kinds) if kinds else None
         if self.args.debug_train_only:
             # Bypass the transfer queue and load the offline debug rollout dump
@@ -2738,7 +2837,7 @@ class MegatronTrainRayActor(TrainRayActor):
             )
             for sub_batch in self._split_rollout_batch(debug_data, debug_mini_row_counts):
                 mark_rollout_mini_boundary(sub_batch)
-                self._hybrid_forward_subbatch(sub_batch)
+                forward_subbatch(sub_batch)
                 collected_batches.append(sub_batch)
                 rollout_mini_local_sample_counts.append(len(sub_batch["total_lengths"]))
         else:
@@ -2791,7 +2890,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
                 # Forward passes on this sub-batch (small memory footprint)
                 mark_rollout_mini_boundary(sub_batch)
-                self._hybrid_forward_subbatch(sub_batch, **replay_options)
+                forward_subbatch(sub_batch, **replay_options)
                 collected_batches.append(sub_batch)
                 rollout_mini_local_sample_counts.append(len(sub_batch["total_lengths"]))
 
@@ -2837,6 +2936,8 @@ class MegatronTrainRayActor(TrainRayActor):
             self._train_policy_batch(
                 rollout_id, rollout_data, data_iterator, num_microbatches, rewindable=consumer is None
             )
+            rollout_data.pop("response_indices", None)
+            rollout_data.pop("mm_replay_positions", None)
             self.prof.step(rollout_id=rollout_id)
 
         train_dump_utils.save_debug_train_data(
@@ -3136,12 +3237,68 @@ class MegatronTrainRayActor(TrainRayActor):
             if not getattr(self.args, "moe_enable_ultraep", False):
                 destroy_process_groups()
 
+    def disconnect_colocate_weight_group(self, name: str) -> None:
+        # Admission must wait for receiver ACKs, even after local destroy.
+        device_module.set_device(Envs.LOCAL_RANK)
+        with self._colocate_disconnect_lock:
+            self._disconnect_colocate_group(name)
+
+    def _disconnect_colocate_group(self, name: str) -> None:
+        failed = ray.get(self.rollout_manager.fence_failed_colocate_receivers.remote(name))
+        try:
+            self.weight_updater.disconnect_distributed_group(name, failed_receiver_ids=failed)
+        except Exception:
+            self._report_failed_colocate_full(name)
+            raise
+        ray.get(self.rollout_manager.acknowledge_colocate_group_removed.remote(name))
+
+    def _report_failed_colocate_full(self, name: str) -> None:
+        try:
+            ray.get(self.rollout_manager.fail_colocate_full.remote(name), timeout=5)
+        except Exception:
+            logger.exception("[Colocate FULL] Could not report failure of %s", name)
+
+    def abort_colocate_weight_group(self, name: str) -> None:
+        device_module.set_device(Envs.LOCAL_RANK)
+        with self._colocate_disconnect_lock:
+            self.weight_updater.abort_colocate_group(name)
+
+    def _acquire_colocate_full(self) -> dict:
+        source = ray.get_runtime_context().current_actor
+        probe_result = None
+        while True:
+            snapshot, obsolete = ray.get(self.rollout_manager.acquire_colocate_full.remote(source, probe_result))
+            probe_result = None
+            if snapshot is not None:
+                if precheck := snapshot.get("precheck"):
+                    rank_offset, engines, local_gpu_count, expires_at = precheck
+                    timeout = min(30.0, expires_at - time.time())
+                    success, sender_stopped, pending = precheck_colocate_receiver(engines, local_gpu_count, timeout)
+                    probe_result = rank_offset, success, sender_stopped, pending
+                    continue
+                return snapshot
+            if obsolete is not None:
+                self.disconnect_colocate_weight_group(obsolete)
+            else:
+                time.sleep(0.2)
+
+    def _publish_colocate_full(self, engines: list) -> None:
+        retired = ray.get(
+            self.rollout_manager.publish_colocate_full.remote(
+                self.weight_updater.weight_version, [engine._actor_id.hex() for engine in engines]
+            )
+        )
+        if retired is not None:
+            self.disconnect_colocate_weight_group(retired)
+        ray.get(self.rollout_manager.release_colocate_full.remote())
+
     @timer
     @tracing.traced(tracing.stages.weight_sync, step="trace_step", parent_headers="trace_headers")
     def update_weights(self, *, trace_step: int | None = None, trace_headers: dict[str, str] | None = None) -> None:
         if self.args.debug_train_only or self.args.debug_rollout_only:
             return
         self._flush_resident_sft_parameters()
+        retained_source = None
         retain_actor_weights = getattr(self, "_actor_weights_pending_sync", False)
         if retain_actor_weights:
             from .weight_update.utils import run_rank0_rpc_calls, run_with_distributed_error_check
@@ -3162,7 +3319,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 )
                 return weights, backup_done
 
-            weights, backup_done = run_with_distributed_error_check(prepare_actor_weights_for_sync, get_gloo_group())
+            retained_source = run_with_distributed_error_check(prepare_actor_weights_for_sync, get_gloo_group())
 
         if getattr(self, "_use_dcs_hybrid_weight_sync", False):
             if self.args.offload_train:
@@ -3216,9 +3373,39 @@ class MegatronTrainRayActor(TrainRayActor):
             if recovery_error[0] is not None:
                 raise RuntimeError(f"Rollout engine recovery failed: {recovery_error[0]}")
 
-        rollout_engines, rollout_engine_lock, num_new_engines, engine_gpu_counts, engine_gpu_offsets = ray.get(
-            self.rollout_manager.get_rollout_engines_and_lock.remote()
-        )
+        snapshot = None
+        if getattr(self, "_colocate_elastic", False):
+            snapshot = run_on_training_rank_zero(self._acquire_colocate_full, phase="Colocate FULL admission")
+        try:
+            self._sync_rollout_weights(snapshot, retained_source)
+        except Exception:
+            if snapshot and snapshot["group_name"] and dist.get_rank(get_gloo_group()) == 0:
+                self._report_failed_colocate_full(snapshot["group_name"])
+            raise
+
+    def _sync_rollout_weights(
+        self, snapshot: dict | None, retained_source: tuple[dict[str, torch.Tensor], torch.cuda.Event] | None
+    ) -> None:
+        retain_actor_weights = retained_source is not None
+        if retain_actor_weights:
+            from .weight_update.utils import run_rank0_rpc_calls, run_with_distributed_error_check
+
+            weights, backup_done = retained_source
+        group_name = snapshot["group_name"] if snapshot is not None else None
+        elastic_full = group_name is not None
+        connect_kwargs = {}
+        if snapshot is not None:
+            rollout_engines = [engine for engine, _, _ in snapshot["receivers"]]
+            engine_gpu_counts = [count for _, count, _ in snapshot["receivers"]]
+            engine_gpu_offsets = [offset for _, _, offset in snapshot["receivers"]]
+            rollout_engine_lock = snapshot["lock"]
+            if elastic_full:
+                connect_kwargs = {"mixed_full": MixedFull(snapshot["shared_count"], group_name)}
+            num_new_engines = snapshot["num_new_engines"]
+        else:
+            rollout_engines, rollout_engine_lock, num_new_engines, engine_gpu_counts, engine_gpu_offsets = ray.get(
+                self.rollout_manager.get_rollout_engines_and_lock.remote()
+            )
 
         # Disaggregate PPO tears down the actor↔rollout NCCL groups on sleep(),
         # so we must wake_up() fully (not just reload_process_groups) and force
@@ -3233,15 +3420,25 @@ class MegatronTrainRayActor(TrainRayActor):
                 process_groups=getattr(self.weight_updater, "process_groups_for_update", None),
             )
 
-        if num_new_engines > 0 or reconnect_rollout_engines:
+        group_changed = snapshot is not None and group_name != self._colocate_group_name
+        if num_new_engines > 0 or reconnect_rollout_engines or group_changed:
             self.weight_updater.connect_rollout_engines(
                 rollout_engines,
                 rollout_engine_lock,
                 engine_gpu_counts=engine_gpu_counts,
                 engine_gpu_offsets=engine_gpu_offsets,
+                **connect_kwargs,
             )
             dist.barrier(group=get_gloo_group())
-            if dist.get_rank() == 0:
+            if snapshot is not None:
+                self._colocate_group_name = group_name
+            if elastic_full:
+                if snapshot["num_new_engines"] > 0:
+                    run_on_training_rank_zero(
+                        lambda: ray.get(self.rollout_manager.clear_num_new_engines.remote()),
+                        phase="Colocate receiver reconciliation",
+                    )
+            elif dist.get_rank(get_gloo_group()) == 0:
                 ray.get(self.rollout_manager.clear_num_new_engines.remote())
 
         with self._train_state_offloader.disable_during_update():
@@ -3273,8 +3470,17 @@ class MegatronTrainRayActor(TrainRayActor):
                 ),
             )
 
+            if elastic_full:
+                run_on_training_rank_zero(
+                    lambda: self._publish_colocate_full(rollout_engines), phase="Colocate FULL publication"
+                )
+                # Release succeeded. Later failures must not invalidate this FULL.
+                snapshot["group_name"] = None
             if self.args.ci_test and len(rollout_engines) > 0:
-                engine = random.choice(rollout_engines)
+                # Publication can already have released rejected candidates for rollback.
+                engine = random.choice(
+                    rollout_engines[: snapshot["shared_count"]] if elastic_full else rollout_engines
+                )
                 engine_version = ray.get(engine.get_weight_version.remote())
                 if str(engine_version) != str(self.weight_updater.weight_version):
                     raise RuntimeError(
@@ -3375,7 +3581,6 @@ class MegatronTrainRayActor(TrainRayActor):
 
         managed = getattr(self, "_managed_lora_publication", False)
         if managed:
-            from relax.engine.lora_versions.training import run_on_training_rank_zero
 
             def acquire_topology_lease() -> None:
                 if not ray.get(self.rollout_manager.set_weight_updating.remote(True)):
@@ -3404,7 +3609,6 @@ class MegatronTrainRayActor(TrainRayActor):
             judge_state = None
             if state_name is not None and not actor_fwd_only:
                 from relax.distributed.ray.judge_weight_state import get_judge_weight_state
-                from relax.engine.lora_versions.training import run_on_training_rank_zero
 
                 def begin_judge_publication() -> int:
                     nonlocal judge_state

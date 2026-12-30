@@ -196,13 +196,13 @@ jobs:
         uses: ./.github/actions/prepare-image
         timeout-minutes: 120
         with:
-          dockerfile: docker/Dockerfile.npu_turbo
+          dockerfile: docker/Dockerfile.npu
           platform: linux/arm64
           build-args: |
             NO_PROXY=localhost,127.0.0.1,::1,mirrors.tuna.tsinghua.edu.cn
             SOC_VERSION=ascend910_9392
             SOC_VERSION_FOR_SGL_BUILD=Ascend910_9392
-          hash-key: ${{ hashFiles('docker/Dockerfile.npu_turbo', '.dockerignore', 'requirements.txt', 'docker/npu_patch/fsdp_turbo/**', 'docker/patch/sglang-router/**', 'docker/scripts/build_sglang_router.sh', '.github/actions/prepare-image/action.yml') }}
+          hash-key: ${{ hashFiles('docker/Dockerfile.npu', '.dockerignore', 'requirements.txt', 'docker/npu_patch/*.patch', 'docker/patch/sglang-router/**', 'docker/scripts/build_sglang_router.sh', '.github/actions/prepare-image/action.yml') }}
 
       - name: Acquire test devices
         id: devices
@@ -222,7 +222,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$ARTIFACT_DIR"
-          # Keep the Turbo entrypoint so pytest inherits the CANN and fused operator environments.
+          # Keep the image entrypoint so pytest inherits the CANN environment.
           docker run --pull never --rm --init \
             --name "$CI_CONTAINER_NAME" \
             --runtime ascend \

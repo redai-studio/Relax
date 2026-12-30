@@ -1,0 +1,100 @@
+diff --git a/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_common_arch22.h b/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_common_arch22.h
+index f46b43e..cbfece3 100644
+--- a/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_common_arch22.h
++++ b/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_common_arch22.h
+@@ -63,6 +63,7 @@ struct TileTask {
+     uint32_t querySlot;
+     uint32_t rows;
+     uint32_t groupId;
++    uint64_t kvLength = UINT64_MAX; // Union tasks bound all GM reads/writes to their document.
+ };
+
+ // Tiling 派生出的、kernel 内只读的尺寸参数。
+diff --git a/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_orchestrator.h b/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_orchestrator.h
+index efaaf8e..9cef455 100644
+--- a/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_orchestrator.h
++++ b/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_orchestrator.h
+@@ -427,6 +427,7 @@ private:
+                 auto& current = tasks[nextTask % PIPELINE_STAGES];
+                 current = {nextTask, token0, head, sparseBase, first, 0, kbase, kvHead, selected, false, querySlot_,
+                            rows, static_cast<uint32_t>(gid)};
++                current.kvLength = groupCache_.klen;
+ #ifdef __DAV_C220_CUBE__
+                 cube_.ProcessMm12(context_, current, nextTask == firstTask);
+ #else
+diff --git a/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_vector_engine.h b/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_vector_engine.h
+index 553f866..9d615cc 100644
+--- a/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_vector_engine.h
++++ b/attention/qsa_grouped_attention_grad/op_kernel/arc22/qsag_vector_engine.h
+@@ -204,7 +204,7 @@ public:
+         // 上一轮同槽的 K/V 已由 Cube 消费完，才允许重新搬入。
+         AscendC::WaitEvent(KV_FREE);
+         GatherRows(ctx, params, task.sparseBase, task.first, task.selected, task.tail, task.tailStart, task.kbase,
+-                   task.kvHead, slot);
++                   task.kvHead, slot, task.kvLength);
+         // 1:2 模式下同 cube 双 AIV 必须发同一 flag（AIC 端该 flag 需两侧都到达才置位）。
+         CrossCoreSetFlag<2, PIPE_MTE3>(GATHER_READY);
+     }
+@@ -340,6 +340,14 @@ public:
+                         static_cast<uint64_t>(indicesLocal_.GetValue(BlockIndex(params, position))) *
+                                 params.blockSize +
+                             BlockOffset(params, position);
++                if (params.unionMode) {
++                    run = Min(run, params.blockSize - BlockOffset(params, position));
++                    if (token >= task.kvLength) {
++                        copied += run;
++                        continue;
++                    }
++                    run = static_cast<uint32_t>(Min(static_cast<uint64_t>(run), task.kvLength - token));
++                }
+                 const uint64_t offset =
+                     Offset(ctx.tiling, task.kbase + token, task.kvHead, false, params.headDimAligned);
+                 uint64_t stride = ctx.tiling->inputLayout == 1 ?
+@@ -837,7 +845,7 @@ private:
+
+     __aicore__ inline void GatherRows(QsagContext<T, Tiling>& ctx, const QsagParams& params, uint64_t sparseBase,
+                                       uint64_t first, uint32_t count, bool tail, uint64_t tailStart, uint64_t kbase,
+-                                      uint64_t head, uint32_t slot)
++                                      uint64_t head, uint32_t slot, uint64_t kvLength)
+     {
+         if (!tail) {
+             const uint32_t entries = count / params.blockSize;
+@@ -861,7 +869,7 @@ private:
+         // from the scattered source (MTE2). The serial path below alternates the
+         // two pipes per chunk, which measured as the AIV-side bottleneck.
+         const uint32_t rowsPerChunk = params.transferElements / params.headDimAligned;
+-        if (!tail && count == params.kvTileSize && rowsPerChunk != 0 && (end - begin) % rowsPerChunk == 0) {
++        if ((!params.unionMode || kvLength % params.blockSize == 0) && !tail && count == params.kvTileSize && rowsPerChunk != 0 && (end - begin) % rowsPerChunk == 0) {
+             LocalTensor<T> chunkBuffers[SLOT_COUNT];
+             chunkBuffers[0] = gatherStaging0_.template ReinterpretCast<T>();
+             chunkBuffers[1] = gatherStaging1_.template ReinterpretCast<T>();
+@@ -907,6 +915,14 @@ private:
+             uint32_t rows = Min(params.transferElements / params.headDimAligned, end - row);
+             if (row < count) {
+                 rows = Min(rows, count - row);
++                if (params.unionMode) {
++                    Duplicate(gatherKey, static_cast<T>(0), rows * params.headDimAligned);
++                    Duplicate(gatherValue, static_cast<T>(0), rows * params.headDimAligned);
++                    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
++                    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
++                    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
++                    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
++                }
+                 for (uint32_t copied = 0; copied < rows;) {
+                     const uint32_t position = row + copied;
+                     uint32_t run = tail ? rows - copied :
+@@ -918,6 +934,14 @@ private:
+                                static_cast<uint64_t>(indicesLocal_.GetValue(BlockIndex(params, position))) *
+                                        params.blockSize +
+                                    BlockOffset(params, position);
++                    if (params.unionMode) {
++                        run = Min(run, params.blockSize - BlockOffset(params, position));
++                        if (token >= kvLength) {
++                            copied += run;
++                            continue;
++                        }
++                        run = static_cast<uint32_t>(Min(static_cast<uint64_t>(run), kvLength - token));
++                    }
+                     const uint64_t offset = Offset(ctx.tiling, kbase + token, head, false, params.headDim);
+                     uint64_t stride =
+                         ctx.tiling->inputLayout == 1 ? 0 : (ctx.tiling->kvHeadNum - 1) * params.headDim * sizeof(T);

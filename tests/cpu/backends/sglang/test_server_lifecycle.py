@@ -313,7 +313,7 @@ def _orphan_worker(ready, connection) -> None:
 
 
 @pytest.mark.skipif(os.name != "posix" or not Path("/proc").exists(), reason="requires Linux process groups")
-def test_stop_cleans_orphaned_worker_after_session_leader_exits():
+def test_stop_cleans_orphaned_worker_after_session_leader_exits(monkeypatch):
     ctx = multiprocessing.get_context("fork")
     ready = ctx.RawValue("b", False)
     receive, send = ctx.Pipe(duplex=False)
@@ -326,14 +326,23 @@ def test_stop_cleans_orphaned_worker_after_session_leader_exits():
         worker = receive.recv()
         process.join(timeout=5)
         assert not process.is_alive()
-        module.stop_server_process(process, timeout=2)
-        module.stop_server_process(process, timeout=2)
+        engine = module.SGLangEngine(SimpleNamespace(rollout_external=False), rank=0)
+        engine.process = process
+        # A failed stop must retain ownership for the next colocate shutdown attempt.
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "killpg", lambda *args: None)
+            with pytest.raises(TimeoutError, match="workers did not stop"):
+                engine.shutdown(wait_for_exit=0)
+        assert engine.process is process
+        engine.shutdown(wait_for_exit=2)
+        assert engine.process is None
         # Cleanup must have completed before returning, not eventually later.
         try:
             state = Path(f"/proc/{worker}/stat").read_text().split(") ", 1)[1][0]
         except FileNotFoundError:
             state = "gone"
         assert state in ("Z", "gone")
+        module.stop_server_process(process, timeout=2)
     finally:
         receive.close()
         if ready.value:

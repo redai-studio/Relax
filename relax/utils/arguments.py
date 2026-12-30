@@ -32,6 +32,7 @@ from relax.utils.opd.opd_utils import (
     validate_opd_args,
 )
 from relax.utils.sampling_replay import validate_sampling_replay_args
+from relax.utils.scale_utils import ROLLOUT_PG_FIELDS, is_sync_colocate
 from relax.utils.training.eval_config import (
     EvalDatasetConfig,
     build_eval_dataset_configs,
@@ -1392,7 +1393,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "--rollout-health-check-timeout",
                 type=float,
                 default=30.0,
-                help="Timeout in seconds to wait for a rollout engine /health_generate response before killing it.",
+                help="Timeout in seconds for /health_generate before killing a rollout engine. Also sets the timeout "
+                "for all published elastic replicas to respond in one probe round before a colocate FULL update.",
             )
             parser.add_argument(
                 "--rollout-http-timeout",
@@ -1424,6 +1426,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "downstream NCCL collectives. Progress is logged every 60s while waiting.",
             )
             # Elastic rollout scale-out arguments
+            parser.add_argument(
+                "--rollout-elastic-config",
+                type=json.loads,
+                help="JSON overrides for independent synchronous colocate replicas: num_gpus_per_engine and "
+                "engine_config (SGLang ServerArgs). Omitted fields inherit the baseline.",
+            )
             parser.add_argument(
                 "--scale-out-timeout",
                 type=float,
@@ -1902,6 +1910,15 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 type=str,
                 default=None,
                 help="SGLang reasoning parser for agentic rollout.",
+            )
+            parser.add_argument(
+                "--agentic-pre-reward-filter-path",
+                type=str,
+                default=None,
+                help=(
+                    "Optional training group filter (args, samples) before per-sample reward. "
+                    "Wait for all sessions before scoring. May return an awaitable."
+                ),
             )
             parser.add_argument(
                 "--agentic-custom-advantage-path",
@@ -3579,6 +3596,58 @@ def _validate_rollout_ple_from_hf(args: argparse.Namespace) -> None:
     actor_source = _select_hf_load_source(args, load_path)
     if os.path.realpath(actor_source) != os.path.realpath(args.hf_checkpoint):
         raise ValueError(f"{option} requires the actor to load --hf-checkpoint")
+
+
+def _validate_rollout_elastic_config(args: argparse.Namespace) -> None:
+    name = "--rollout-elastic-config"
+    config = getattr(args, "rollout_elastic_config", None)
+    if config is None:
+        return
+    if not is_sync_colocate(args) or is_offline_mode(args) or args.debug_train_only or args.debug_rollout_only:
+        raise ValueError(f"{name} requires synchronous colocate RL training")
+    if not isinstance(config, dict):
+        raise ValueError(f"{name} must be a JSON object")
+    unknown = config.keys() - {"num_gpus_per_engine", "engine_config"}
+    if unknown:
+        raise ValueError(f"Unknown fields in {name}: {', '.join(sorted(unknown))}")
+    width = config.get("num_gpus_per_engine", args.rollout_num_gpus_per_engine)
+    if type(width) is not int or width <= 0:
+        raise ValueError(f"{name}.num_gpus_per_engine must be a positive integer")
+    if args.num_gpus_per_node <= 0 or (width > args.num_gpus_per_node and width % args.num_gpus_per_node):
+        raise ValueError(f"{name} requires whole nodes for a multi-node replica")
+    overrides = config.get("engine_config", {})
+    if not isinstance(overrides, dict):
+        raise ValueError(f"{name}.engine_config must be a JSON object")
+    # All recipients use the same Actor weights and sampling policy.
+    protected = ROLLOUT_PG_FIELDS | {
+        "model_path",
+        "tokenizer_path",
+        "revision",
+        "tokenizer_revision",
+        "served_model_name",
+        "dtype",
+        "enable_fp32_lm_head",
+        "preferred_sampling_params",
+        "load_format",
+        "quantization",
+        "torchao_config",
+        "json_model_override_args",
+        "custom_weight_loader",
+        "disaggregation_mode",
+        "enable_lora",
+    }
+    if getattr(args, "use_rollout_sampling_replay", False):
+        protected.update({"sampling_mask_max_tokens", "sampling_backend", "speculative_algorithm"})
+    for replay, field in (
+        ("use_rollout_routing_replay", "enable_return_routed_experts"),
+        ("use_rollout_indexer_replay", "enable_return_indexer_topk"),
+    ):
+        if getattr(args, replay, False) and overrides.get(field, True) is not True:
+            protected.add(field)
+    if reserved := overrides.keys() & protected:
+        raise ValueError(f"{name}.engine_config cannot override {', '.join(sorted(reserved))}")
+    if overrides.get("pp_size", 1) != 1 or overrides.get("dp_size", 1) != 1:
+        raise ValueError(f"{name} requires SGLang PP=DP=1")
 
 
 def _resolve_eval_datasets(args) -> list[EvalDatasetConfig]:
@@ -5510,6 +5579,7 @@ def relax_validate_args(args):
             "--disable-eval-async-judge is set. Inline synchronous scoring uses --reward-num-workers.",
             args.async_eval_reward_num_workers,
         )
+    _validate_rollout_elastic_config(args)
     if args.loss_type == "sft" and args.task_type == "causal_lm" and args.custom_dataset_class_path:
         from relax.utils.training.metadata_metrics import metadata_metrics_enabled
 

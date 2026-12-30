@@ -2873,7 +2873,8 @@ def _restore_qwen4_exp_nonpersistent_buffers(model: torch.nn.Module, device: str
     restored = []
     for name, module in model.named_modules():
         if isinstance(module, Qwen4ExpTextRotaryEmbedding):
-            reference = Qwen4ExpTextRotaryEmbedding(module.config, device="cpu")
+            with torch.device("cpu"):
+                reference = Qwen4ExpTextRotaryEmbedding(module.config)
         elif isinstance(module, Qwen4ExpVisionRotaryEmbedding):
             if hasattr(module, "config"):
                 reference = Qwen4ExpVisionRotaryEmbedding(module.config)
@@ -2910,10 +2911,9 @@ def _restore_qwen4_exp_nonpersistent_buffers(model: torch.nn.Module, device: str
     tp_group = vision_tensor_parallel_group(parallel_state)
     for module in model.modules():
         if isinstance(module, Qwen4ExpVisionModel):
+            rotary = module.rotary_emb if hasattr(module, "rotary_emb") else module.rotary_pos_emb
             for block in module.blocks:
-                block.register_forward_pre_hook(
-                    _make_megatron_qwen4_exp_vision_block_hook(module.rotary_pos_emb), with_kwargs=True
-                )
+                block.register_forward_pre_hook(_make_megatron_qwen4_exp_vision_block_hook(rotary), with_kwargs=True)
                 if tp_group is not None:
                     block.attn.proj._megatron_tp_group = tp_group
                     block.attn.proj.forward = types.MethodType(

@@ -4,7 +4,7 @@
 
 ## 1. 识别可用的模型与任务
 
-在当前分支检索 `rg -n 'fsdp_turbo|--turbo-config' scripts/training examples configs/turbo_config`，核实实际配置引用和目标 NPU 镜像。Relax `998ecfcd` 中可配对的例子是 [Qwen3.8-Flash-Next 128 NPU SFT](../../../scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-128xnpu.sh) 和 [同模型 Turbo YAML](../../../configs/turbo_config/qwen3_8_flash_next.yaml)。确认 [Turbo 镜像](../../../docker/Dockerfile.npu_turbo) 或等效环境含匹配的 FSDPTurbo、算子和补丁。不能把 Megatron 镜像可运行、模型已注册或后端存在通用 RL 代码当成该模型已经支持目标任务的证据。
+在当前分支检索 `rg -n 'fsdp_turbo|--turbo-config' scripts/training examples configs/turbo_config`，核实实际配置引用和目标 NPU 镜像。Relax `998ecfcd` 中可配对的例子是 [Qwen3.8-Flash-Next 128 NPU SFT](../../../scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-128xnpu.sh) 和 [同模型 Turbo YAML](../../../configs/turbo_config/qwen3_8_flash_next.yaml)。确认 [统一 NPU 镜像](../../../docker/Dockerfile.npu) 或等效环境含匹配的 FSDPTurbo、算子和补丁。还需单独确认 FSDPTurbo 支持该模型和目标任务。
 
 以 [Relax 参数解析](../../../relax/utils/arguments.py) 和 [Turbo 校验逻辑](../../../relax/backends/fsdp_turbo/turbo_config_utils.py) 为准。当前分支有下列约束：
 
