@@ -541,6 +541,7 @@ class EngineGroup:
             rollout_num_gpus_per_engine=self.args.rollout_num_gpus_per_engine,
         )
 
+        actor_ready = vars(self.args).pop("_actor_ready", None)
         engine_args = copy.copy(self.args)
         engine_args._fsdp_turbo_policy_engine = self.is_policy_engine
         RolloutRayActor = ray.remote(_resolve_rollout_engine_class(self.args))
@@ -661,6 +662,18 @@ class EngineGroup:
 
         self.num_new_engines = len(rollout_engines)
 
+        # Ray workers can import SGLang while the actor loads. Wait before
+        # choosing ports and launching any GPU server, including non-head ranks.
+        if actor_ready is not None:
+            try:
+                ray.get(actor_ready)
+            except Exception:
+                # These workers have no server, router registration or DCS client yet.
+                for rank, engine in rollout_engines:
+                    self._kill_engine(rank - self.rank_offset, engine)
+                self.num_new_engines = 0
+                raise
+
         if self.num_new_engines == 0:
             return [], port_cursors
 
@@ -775,12 +788,15 @@ class EngineGroup:
                     ray.get(engine.unregister_from_router.remote(), timeout=10)
                 except Exception as e:
                     logger.warning(f"Failed to unregister engine {i} from router: {e}")
-                try:
-                    ray.kill(engine)
-                except Exception as e:
-                    logger.warning(f"Failed to kill engine {i}: {e}")
-            self.all_engines[i] = None
+                self._kill_engine(i, engine)
             logger.info(f"Shutdown engine at index {i}")
+
+    def _kill_engine(self, slot: int, engine: ActorHandle) -> None:
+        try:
+            ray.kill(engine)
+        except Exception as e:
+            logger.warning(f"Failed to kill engine {slot}: {e}")
+        self.all_engines[slot] = None
 
 
 @dataclasses.dataclass

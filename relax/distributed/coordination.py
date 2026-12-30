@@ -4,8 +4,8 @@
 In colocated deployments, multiple training and inference roles share the same
 GPUs. The SGLang ``torch_memory_saver`` static pool, Megatron weights, and
 optimizer state all occupy GPU memory, so waking multiple roles simultaneously
-causes contention. This module consolidates "wait for a peer to release its
-GPUs" signals into two barriers:
+causes contention. The startup gate coordinates deployment before service
+handles exist. During training we use two barriers:
 
 - :class:`RolloutOffloadBarrier` — waits for rollout (SGLang) to finish offloading
 - :class:`PeerStepBarrier` — waits for a group of training peers to finish a target round
@@ -26,6 +26,23 @@ import ray
 
 if TYPE_CHECKING:
     import logging
+
+
+@ray.remote(num_cpus=0)
+class ActorStartupGate:
+    """Publish one deployment result to the colocated rollout manager."""
+
+    def __init__(self) -> None:
+        self._ready = asyncio.Event()
+
+    def finish(self, error: str | None) -> None:
+        self._error = error
+        self._ready.set()
+
+    async def wait(self) -> None:
+        await self._ready.wait()
+        if self._error is not None:
+            raise RuntimeError(f"Actor deployment failed: {self._error}")
 
 
 class RolloutOffloadBarrier:

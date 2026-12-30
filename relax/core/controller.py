@@ -7,9 +7,10 @@ import threading
 import time
 import traceback
 from argparse import Namespace
+from collections.abc import Sequence
 from enum import Enum, IntEnum
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import ray
 import transfer_queue as tq
@@ -42,7 +43,7 @@ from relax.core.optional_roles import GENRM_ROLE, register_extra_roles
 from relax.core.registry import ALGOS, ROLES, process_role
 from relax.core.service import Service, create_placement_group
 from relax.distributed.checkpoint_service.coordinator.service import create_dcs_deployment
-from relax.distributed.coordination import PeerStepBarrier, RolloutOffloadBarrier
+from relax.distributed.coordination import ActorStartupGate, PeerStepBarrier, RolloutOffloadBarrier
 from relax.engine.rollout.base_types import DatasetStateMismatchError, EvalJudgeError
 from relax.engine.sft.bootstrap import resolve_sft_algo_key, resolve_sft_num_rollout, validate_sft_resource
 from relax.hot_tune.mode import configure_hot_tune, maintenance_id
@@ -129,6 +130,15 @@ class ServiceStartupPhase(str, Enum):
 def _uses_s3_model_prefetch(config: Namespace) -> bool:
     source = getattr(config, "model_source", None)
     return source is not None and is_s3_uri(source.uri)
+
+
+def _can_overlap_rollout_startup(config: Namespace) -> bool:
+    """Only offloaded Megatron and native, fixed-size rollout engines support the startup gate."""
+    if config.train_backend != "megatron" or not config.offload_train:
+        return False
+    if config.rollout_external or config.rollout_engine_class_path:
+        return False
+    return not elastic_rollout_enabled(config)
 
 
 def _build_train_start_config(config: Namespace) -> Namespace:
@@ -279,9 +289,6 @@ class Controller:
             self._global_restart_count = 0
         self._tq_owner = None
         self._tq_legacy_init = False
-        if not hasattr(self, "_startup_abort_event"):
-            self._startup_abort_event = threading.Event()
-        self._startup_abort_event.clear()
         self._model_cache_node_bindings: dict[str, tuple[Any, int]] = {}
         self._model_cache_node_ids: set[str] = set()
 
@@ -864,22 +871,15 @@ class Controller:
 
     def _create_service_task(
         self,
-        role,
-        cls,
-        num_gpus,
-        data_source,
-        actor_rollout_pgs,
-        actor_rollout_pg_roles=None,
-        defer_deploy=False,
-    ):
-        """Create a single service.
-
-        Returns (role, service, error).
-        """
-        if actor_rollout_pg_roles is None:
-            actor_rollout_pg_roles = ACTOR_ROLLOUT_PG_ROLES
-        if not hasattr(self, "_startup_abort_event"):
-            self._startup_abort_event = threading.Event()
+        role: str,
+        cls: Any,
+        num_gpus: int,
+        data_source: Any,
+        shared_pgs: dict[str, tuple] | None = None,
+        *,
+        defer_deploy: bool = False,
+    ) -> tuple[str, Service | None, str | None]:
+        """Allocate a service and optionally deploy it in the same task."""
         try:
             service_config = self.config
             if role == "sft" and getattr(self, "_sft_line_offsets_cache", None) is not None:
@@ -896,27 +896,24 @@ class Controller:
                 config=service_config,
                 num_gpus=num_gpus,
                 data_source=data_source,
-                actor_rollout_pgs=actor_rollout_pgs if actor_rollout_pgs and role in actor_rollout_pg_roles else None,
+                actor_rollout_pgs=shared_pgs.get(role) if shared_pgs else None,
                 defer_deploy=True,
                 runtime_env=self.runtime_env,
             )
-            if self._startup_abort_event.is_set():
-                self._cleanup_aborted_service(role, service, deploy=False)
-                return (role, None, "startup phase aborted")
-            if not defer_deploy:
-                service.deploy()
-            if self._startup_abort_event.is_set():
-                self._cleanup_aborted_service(role, service, deploy=not defer_deploy)
-                return (role, None, "startup phase aborted")
-            logger.info(f"Service {role} has been created successfully")
-            return (role, service, None)
         except Exception as e:
             logger.exception(f"Failed to create service {role}: {e}")
-            return (role, locals().get("service"), str(e))
+            return role, None, str(e)
 
-    def _deploy_service_task(self, role, service):
-        if not hasattr(self, "_startup_abort_event"):
-            self._startup_abort_event = threading.Event()
+        if not defer_deploy:
+            return self._deploy_service_task(role, service)
+
+        abort = getattr(self, "_startup_abort_event", None)
+        if abort is not None and abort.is_set():
+            self._cleanup_aborted_service(role, service, deploy=False)
+            return role, None, "startup phase aborted"
+        return role, service, None
+
+    def _deploy_service_task(self, role: str, service: Service) -> tuple[str, Service | None, str | None]:
         try:
             if self._startup_abort_event.is_set():
                 self._cleanup_aborted_service(role, service, deploy=False)
@@ -936,89 +933,78 @@ class Controller:
         task: Any,
         task_args: list[tuple],
     ) -> dict[Any, Service]:
-        """Run one prepare/deploy phase with the existing startup
-        concurrency."""
+        """Run tasks in order, or consume parallel results as they finish."""
         if not task_args:
             return {}
         if not hasattr(self, "_startup_abort_event"):
             self._startup_abort_event = threading.Event()
         self._startup_abort_event.clear()
-        executor = None
-        try:
-            if self.config.fully_async:
-                logger.info(f"Using parallel service {phase.value} mode with {len(task_args)} services")
-                executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(task_args))
-                futures = {executor.submit(task, *args): args[0] for args in task_args}
-            else:
-                logger.info(f"Using serial service {phase.value} mode (fully_async=False)")
-                futures = {}
-
-            services: dict[Any, Service] = {}
-            result_futures = concurrent.futures.as_completed(futures) if futures else (None for _ in task_args)
-            for future in result_futures:
-                if future is None:
-                    role, service, error = task(*task_args[len(services)])
-                else:
-                    try:
-                        role, service, error = future.result()
-                    except Exception as exc:
-                        role = futures[future]
-                        service = None
-                        error = str(exc)
+        services = {}
+        if not self.config.fully_async:
+            logger.info(f"Using serial service {phase.value} mode (fully_async=False)")
+            for args in task_args:
+                role, service, error = task(*args)
                 if error is not None:
-                    self._startup_abort_event.set()
-                    failed_services = {role: service} if service is not None else {}
-                    for pending_future, pending_role in futures.items():
-                        if pending_future is future:
-                            continue
-                        if pending_future.done():
-                            try:
-                                done_role, done_service, done_error = pending_future.result()
-                            except Exception:
-                                continue
-                            if done_service is not None:
-                                if done_error is None:
-                                    services[done_role] = done_service
-                                else:
-                                    failed_services[done_role] = done_service
-                        else:
-                            pending_future.cancel()
-                            if phase == ServiceStartupPhase.DEPLOY:
-                                try:
-                                    serve.delete(pending_role)
-                                except Exception as exc:
-                                    logger.warning(
-                                        f"[{pending_role}] Failed to cancel deployment during phase abort: {exc}"
-                                    )
-                    self._abort_service_phase(phase, services, failed_services)
-                    raise RuntimeError(f"Failed to {phase.value} service {role}: {error}")
+                    self._abort_service_phase(phase, services, (role, service, error))
                 services[role] = service
-            self._startup_abort_event.clear()
+            return services
+
+        logger.info(f"Using parallel service {phase.value} mode with {len(task_args)} services")
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(task_args))
+        try:
+            pending = {executor.submit(task, *args): args[0] for args in task_args}
+            for future in concurrent.futures.as_completed(pending):
+                role = pending.pop(future)
+                try:
+                    role, service, error = future.result()
+                except Exception as exc:
+                    service, error = None, str(exc)
+                if error is not None:
+                    self._abort_service_phase(phase, services, (role, service, error), pending)
+                services[role] = service
             return services
         finally:
-            if executor is not None:
-                # A sibling may still be blocked in serve.run(). Let the driver
-                # handle the failure and tear down Serve instead of joining it.
-                executor.shutdown(wait=False, cancel_futures=True)
+            # A sibling may still be blocked in serve.run() during teardown.
+            executor.shutdown(wait=False, cancel_futures=True)
 
     def _abort_service_phase(
         self,
         phase: ServiceStartupPhase,
-        services: dict[Any, Service],
-        failed_services: dict[Any, Service] | None = None,
-    ) -> None:
-        """Roll back partially-successful services when a phase peer failed.
+        services: dict[str, Service],
+        failure: tuple[str, Service | None, str | None],
+        pending: dict[concurrent.futures.Future, str] | None = None,
+    ) -> NoReturn:
+        """Cancel outstanding work and roll back every completed service."""
+        self._startup_abort_event.set()
+        role, service, error = failure
+        failed_services = {role: service} if service is not None else {}
+        for future, sibling in (pending or {}).items():
+            if not future.done():
+                future.cancel()
+                if phase == ServiceStartupPhase.DEPLOY:
+                    try:
+                        serve.delete(sibling)
+                    except Exception as exc:
+                        logger.warning(f"[{sibling}] Failed to cancel deployment during phase abort: {exc}")
+                continue
+            try:
+                name, peer, peer_error = future.result()
+            except Exception:
+                continue
+            if peer is None:
+                continue
+            if peer_error is None:
+                services[name] = peer
+            else:
+                failed_services[name] = peer
 
-        DEPLOY successes are alive Ray Serve deployments; hand them to
-        ``self.serve_dict`` so ``Controller.shutdown()`` can dispose SGLang
-        engines and detach handles. ALLOCATE_RESOURCES successes only hold
-        placement groups and have no ``handle`` yet — putting them in
-        ``serve_dict`` would make shutdown ``AttributeError`` on ``handle``, so
-        release their PGs directly here.
-        """
-        failed_services = failed_services or {}
-        if not services and not failed_services:
-            return
+        self._rollback_services(phase, services, failed_services)
+        raise RuntimeError(f"Failed to {phase.value} service {role}: {error}")
+
+    def _rollback_services(
+        self, phase: ServiceStartupPhase, services: dict[str, Service], failed_services: dict[str, Service]
+    ) -> None:
+        # Only deployed services have handles that shutdown() can dispose.
         if phase == ServiceStartupPhase.DEPLOY:
             self.serve_dict.update(services)
             for role, service in failed_services.items():
@@ -1067,32 +1053,61 @@ class Controller:
         except Exception as e:
             logger.warning(f"[{role}] Failed to release placement group during phase abort: {e}")
 
-    def _start_services(self, service_args: list[tuple]) -> list[Any]:
-        """Start services, staging deployment only when S3 prefetch needs
-        placement groups."""
-        if not _uses_s3_model_prefetch(self.config):
-            services = self._run_service_phase(
-                ServiceStartupPhase.DEPLOY,
-                self._create_service_task,
-                service_args,
-            )
-            self.serve_dict.update(services)
-            return []
+    def _deploy_colocated(self, actor: Service, rollout: Service) -> dict[str, Service]:
+        """Let rollout prepare on CPU, but publish the actor result before engine init."""
+        gate = ActorStartupGate.remote()
+        rollout.config = copy.copy(rollout.config)
+        rollout.config._actor_ready = gate.wait.remote()
 
-        prepared_services = self._run_service_phase(
-            ServiceStartupPhase.ALLOCATE_RESOURCES,
-            partial(self._create_service_task, defer_deploy=True),
-            service_args,
-        )
-        service_pgs = {role: service.pgs for role, service in prepared_services.items()}
-        model_prefetch_refs = self._start_model_prefetch(service_pgs)
-        services = self._run_service_phase(
-            ServiceStartupPhase.DEPLOY,
-            self._deploy_service_task,
-            list(prepared_services.items()),
-        )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            actor_error = "Actor deployment interrupted"
+            try:
+                rollout_future = executor.submit(self._deploy_service_task, rollout.role, rollout)
+                # Observe actor first even if rollout preparation fails early.
+                actor_result = self._deploy_service_task(actor.role, actor)
+                _, _, actor_error = actor_result
+            finally:
+                # Release rollout before the executor joins its thread, even on interruption.
+                if actor_error is not None:
+                    self._startup_abort_event.set()
+                gate.finish.remote(actor_error)
+
+        if actor_error is not None:
+            self._abort_service_phase(ServiceStartupPhase.DEPLOY, {}, actor_result, {rollout_future: rollout.role})
+        rollout_result = rollout_future.result()
+        if rollout_result[2] is not None:
+            self._abort_service_phase(ServiceStartupPhase.DEPLOY, {actor.role: actor}, rollout_result)
+        return {actor.role: actor, rollout.role: rollout}
+
+    def _start_services(
+        self, roles: list[tuple], shared_pg: tuple | None = None, shared_roles: Sequence[str] = ()
+    ) -> list[Any]:
+        """Prepare placement groups up front only for S3 prefetch or colocated startup."""
+        create = self._create_service_task
+        if shared_pg is not None:
+            create = partial(create, shared_pgs=dict.fromkeys(shared_roles, shared_pg))
+
+        prefetch_refs = []
+        prepare = partial(create, defer_deploy=True)
+        if _uses_s3_model_prefetch(self.config):
+            prepared = self._run_service_phase(ServiceStartupPhase.ALLOCATE_RESOURCES, prepare, roles)
+            prefetch_refs = self._start_model_prefetch({role: service.pgs for role, service in prepared.items()})
+            services = self._run_service_phase(
+                ServiceStartupPhase.DEPLOY, self._deploy_service_task, list(prepared.items())
+            )
+        elif (
+            shared_pg is not None
+            and not self.config.fully_async
+            and [role for role, *_ in roles] == ["actor", "rollout"]
+            and _can_overlap_rollout_startup(self.config)
+        ):
+            prepared = self._run_service_phase(ServiceStartupPhase.ALLOCATE_RESOURCES, prepare, roles)
+            services = self._deploy_colocated(prepared["actor"], prepared["rollout"])
+        else:
+            services = self._run_service_phase(ServiceStartupPhase.DEPLOY, create, roles)
+
         self.serve_dict.update(services)
-        return model_prefetch_refs
+        return prefetch_refs
 
     @staticmethod
     def _policy_model_completeness(
@@ -1341,22 +1356,7 @@ class Controller:
         else:
             shared_pg = None
 
-        service_args = [
-            (
-                role,
-                cls,
-                num_gpus,
-                data_source,
-                shared_pg,
-                actor_rollout_pg_roles,
-            )
-            for role, cls, num_gpus, data_source in roles_to_create
-        ]
-        # S3 prefetch needs the final placement groups before Ray Serve starts
-        # the consumers. Other model sources preserve constructor-immediate
-        # deployment inside Service.
-        model_prefetch_refs = self._start_services(service_args)
-
+        model_prefetch_refs = self._start_services(roles_to_create, shared_pg, actor_rollout_pg_roles)
         if model_prefetch_refs:
             ray.get(model_prefetch_refs)
             logger.info(f"S3 model prefetch completed on {len(model_prefetch_refs)} consumer nodes")

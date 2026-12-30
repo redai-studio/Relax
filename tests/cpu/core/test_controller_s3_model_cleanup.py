@@ -379,7 +379,7 @@ def test_controller_local_model_uses_constructor_immediate_deploy(monkeypatch):
     instance.config = SimpleNamespace(model_source=SimpleNamespace(uri="/models/qwen"))
     instance.serve_dict = {}
     service = object()
-    service_args = [("actor", object(), 1, None, None, ["actor"])]
+    service_args = [("actor", object(), 1, None)]
     phases = []
 
     def fake_run(phase, task, task_args):
@@ -404,7 +404,7 @@ def test_controller_s3_model_allocates_prefetches_then_deploys(monkeypatch):
     instance.serve_dict = {}
     prepared = SimpleNamespace(pgs=("pg", [0], [0]))
     deployed = object()
-    service_args = [("actor", object(), 1, None, None, ["actor"])]
+    service_args = [("actor", object(), 1, None)]
     events = []
 
     def fake_run(phase, task, task_args):
