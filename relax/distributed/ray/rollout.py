@@ -965,7 +965,14 @@ class RolloutServer:
                 # Each scale-out replica owns its PG. A lost node leaves it rescheduling,
                 # so even the first port probe would block the entire weight update.
                 if dead_indices and len(dead_indices) == len(g.all_engines):
-                    state = ray.util.placement_group_table(g.pg[0]).get("state")
+                    try:
+                        state = ray.util.placement_group_table(g.pg[0]).get("state")
+                    except Exception as error:
+                        # Still await any engine initializations submitted by earlier groups.
+                        logger.warning("Deferring rank %s after PG lookup failed: %s", g.rank_offset, error)
+                        dead_per_group[g_idx] = []
+                        g.num_new_engines = 0
+                        continue
                     if state != "CREATED":
                         logger.warning("Retiring elastic replica at rank %s with PG state %s", g.rank_offset, state)
                         # A failed shutdown can clear the slot without confirming
@@ -1167,6 +1174,7 @@ class RolloutManager(ReloadableMixin):
         self._metric_checker = MetricChecker.maybe_create(args)
         self._tokenizer = None  # Lazy-initialized tokenizer for debug data saving
         self._engine_lifecycle_lock = threading.RLock()
+        self._pending_pg_removals = []
         existing_groups = [group for srv in self.servers.values() for group in srv.engine_groups]
         self._next_engine_rank = max(
             (group.rank_offset + len(group.all_engines) for group in existing_groups),
@@ -5471,15 +5479,21 @@ class RolloutManager(ReloadableMixin):
 
         for group in groups_to_remove:
             if group.pg is not None:
-                try:
-                    ray.util.remove_placement_group(group.pg[0])
-                except Exception as e:
-                    logger.warning(f"[ScaleIn] Failed to remove placement group: {e}")
+                self._remove_or_defer_pg(group.pg[0])
             with self._engine_lifecycle_lock:
                 group.lifecycle_status = EngineGroupLifecycle.REMOVED
 
         if groups_to_remove:
             logger.info(f"[ScaleIn] Cleaned up {len(groups_to_remove)} empty engine groups")
+
+    def _remove_or_defer_pg(self, pg) -> None:
+        try:
+            ray.util.remove_placement_group(pg)
+        except Exception as error:
+            # Retain only the PG. A retired group must stay out of the live engine list.
+            with self._engine_lifecycle_lock:
+                self._pending_pg_removals.append(pg)
+            logger.warning("[ScaleIn] Will retry placement group removal: %s", error)
 
     @ray.method(concurrency_group="scale_in")
     def get_scale_in_status(self, request_id: str) -> dict | None:
@@ -5678,6 +5692,11 @@ class RolloutManager(ReloadableMixin):
                             group.eviction_deadline = deadline
         if evicted_engine_infos:
             self._handle_evictions(evicted_engine_infos, fence_only=fence_only)
+        if not fence_only and self._pending_pg_removals:
+            with self._engine_lifecycle_lock:
+                retry_pgs, self._pending_pg_removals = self._pending_pg_removals, []
+            for pg in retry_pgs:
+                self._remove_or_defer_pg(pg)
         return ready_groups
 
     def _handle_evictions(self, eviction_infos: list[tuple[str, EngineGroup, int]], fence_only: bool = False) -> None:

@@ -460,6 +460,60 @@ def test_recovery_retires_unscheduled_elastic_replica_and_keeps_baseline(monkeyp
     remove_pg.assert_called_once_with(group.pg[0])
 
 
+def test_pg_lookup_failure_does_not_skip_previous_engine_init(monkeypatch):
+    args = make_mock_args(_relax_elastic_rollout_enabled=True)
+    baseline = make_engine_group(args=args, engines=[None])
+    baseline.pg = (object(), [0], [0])
+    group = make_engine_group(args=args, engines=[None], is_scaled_out=True, rank_offset=1)
+    group.pg = (object(), [0], [0])
+    group.skip_router_registration = True
+    group.engine_init_records[0] = rollout._EngineInitRecord(
+        {"url": "http://worker:15000"},
+        router_cleanup=rollout.RouterWorkerCleanup("dead", actor_confirmed_dead=True),
+        dcs_unregistered=True,
+    )
+    server = make_rollout_server(engine_groups=[baseline, group])
+    init = object()
+
+    def start(cursors):
+        if baseline.all_engines[0] is not None:
+            baseline.num_new_engines = 0
+            return [], cursors
+        baseline.all_engines[0] = make_mock_engine()
+        baseline.num_new_engines = 1
+        return [init], cursors
+
+    monkeypatch.setattr(baseline, "start_engines", start)
+    monkeypatch.setattr(group, "start_engines", MagicMock(side_effect=AssertionError("PG state unknown")))
+    monkeypatch.setattr(rollout, "remove_dead_router_worker", MagicMock(return_value=True))
+    lookup = MagicMock(side_effect=[RuntimeError("GCS unavailable"), {"state": "RESCHEDULING"}])
+    monkeypatch.setattr(rollout.ray.util, "placement_group_table", lookup)
+    get = MagicMock()
+    monkeypatch.setattr(rollout.ray, "get", get)
+
+    assert server.recover() == []
+    get.assert_called_once_with([init])
+    assert group.all_engines == [None] and group.num_new_engines == 0
+    assert server.recover() == [group]
+
+
+def test_failed_pg_removal_retries_without_republishing_group(monkeypatch):
+    group = make_engine_group(engines=[None], is_scaled_out=True)
+    group.pg = (object(), [0], [0])
+    server = make_rollout_server(engine_groups=[group])
+    manager = create_test_manager(servers={"default": server})
+    remove = MagicMock(side_effect=[RuntimeError("GCS unavailable"), None])
+    monkeypatch.setattr(rollout.ray.util, "remove_placement_group", remove)
+
+    manager._cleanup_engine_groups(server)
+    assert server.engine_groups == []
+    remove.assert_called_once_with(group.pg[0])
+    manager._check_and_handle_evictions()
+    manager._check_and_handle_evictions()
+    assert [call.args for call in remove.call_args_list] == [(group.pg[0],), (group.pg[0],)]
+    assert server.engine_groups == []
+
+
 def test_recovery_waits_for_all_nodes_of_elastic_engine(monkeypatch):
     args = make_mock_args(rollout_num_gpus=16, rollout_num_gpus_per_engine=16, _relax_elastic_rollout_enabled=True)
     peer = make_mock_engine()
