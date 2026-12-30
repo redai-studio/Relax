@@ -6,14 +6,12 @@ single-query `_forward` kernel pads `G=8` to `BH=16` (50% MMA waste) and loads
 each query's 2,051 K/V tokens independently from HBM/L2.
 
 This module packs two consecutive queries into BH=16:
-1. `_build_bq_block_union_kernel`: host-sync-free in-register Triton bitonic
-   sort + associative segmented-OR/count scan merging `BQ` queries' 512
-   four-token block IDs into `(union_blks, union_masks, union_cnt)` in `<0.25ms`
-   with only `~78 MiB` temp memory (`3.2x` smaller than `token_routes`).
-2. `_forward_bq_block_union_kernel`: loads each 4-token KV block ONCE across all
-   `BQ` queries (`BQ * 8` heads), masking each query with its exact membership
-   bit so every query attends to its exact same KV set in exact ascending block
-   order, followed by its exact `0..3` causal tail tokens.
+1. `_build_bq_block_union_kernel` sorts and deduplicates four-token blocks
+   into three contiguous segments (shared, q0_only, q1_only). Each segment
+   is sorted by global token start and described by its block count.
+2. Forward and dQ load each block once. Each tile belongs to one segment,
+   so only participating queries update their accumulators. The final
+   0..3 causal tail tokens per query are handled separately.
 3. `_GroupedBQ` saves compact block IDs for backward. Aligned documents use
    block-native CSR, while unaligned documents expand token indices for CSR.
 """
@@ -51,8 +49,7 @@ def _build_bq_block_union_kernel(
     SELECTED_IDS,  # [T_q, S_BLK] int32 (document-relative block ids, -1 invalid)
     DOC_STARTS,  # [T_q] int32 (global physical document start per query)
     UNION_BLKS,  # [n_tiles, U_CAP] int32 (global token start of each unique 4-tok block)
-    UNION_MASKS,  # [n_tiles, U_CAP] uint8 (bit qq set iff query qq selected this block)
-    UNION_CNT,  # [n_tiles] int32
+    UNION_CNT,  # [n_tiles, 3] int32 (shared, q0_only, q1_only)
     T_Q,
     T_KV,
     S_BLK: tl.constexpr,
@@ -95,14 +92,80 @@ def _build_bq_block_union_kernel(
     _, rev_cnt = tl.associative_scan((blk, ones), axis=0, combine_fn=_dedup_cnt_combine, reverse=True)
 
     is_last = is_valid & (rev_cnt == 1)
-    is_last_i = is_last.to(tl.int32)
-    pos = tl.maximum(tl.cumsum(is_last_i, axis=0) - 1, 0)
-    total = tl.sum(is_last_i, axis=0)
+    is_shared = is_last & (fwd_mask == 3)
+    is_q0 = is_last & (fwd_mask == 1)
+    is_q1 = is_last & (fwd_mask == 2)
+    n_shared = tl.sum(is_shared.to(tl.int32), axis=0)
+    n_q0 = tl.sum(is_q0.to(tl.int32), axis=0)
+    n_q1 = tl.sum(is_q1.to(tl.int32), axis=0)
 
-    out_base = tile * U_CAP
-    tl.store(UNION_BLKS + out_base + pos, blk, mask=is_last)
-    tl.store(UNION_MASKS + out_base + pos, fwd_mask.to(tl.uint8), mask=is_last)
-    tl.store(UNION_CNT + tile, total)
+    # Stable compaction preserves ascending block order within each segment.
+    shared_pos = tl.cumsum(is_shared.to(tl.int32), axis=0) - 1
+    q0_pos = n_shared + tl.cumsum(is_q0.to(tl.int32), axis=0) - 1
+    q1_pos = n_shared + n_q0 + tl.cumsum(is_q1.to(tl.int32), axis=0) - 1
+    pos = tl.where(is_shared, shared_pos, tl.where(is_q0, q0_pos, q1_pos))
+    tl.store(UNION_BLKS + tile * U_CAP + tl.where(is_last, pos, 0), blk, mask=is_last)
+    tl.store(UNION_CNT + tile * 3, n_shared)
+    tl.store(UNION_CNT + tile * 3 + 1, n_q0)
+    tl.store(UNION_CNT + tile * 3 + 2, n_q1)
+
+
+@triton.jit
+def _bq_segments(UNION_CNT, tile, BK_BLKS: tl.constexpr):
+    n_shared = tl.load(UNION_CNT + tile * 3)
+    n_q0 = tl.load(UNION_CNT + tile * 3 + 1)
+    n_q1 = tl.load(UNION_CNT + tile * 3 + 2)
+    t_shared = tl.cdiv(n_shared, BK_BLKS)
+    t_q0 = tl.cdiv(n_q0, BK_BLKS)
+    t_q1 = tl.cdiv(n_q1, BK_BLKS)
+    return n_shared, n_q0, n_q1, t_shared, t_q0, t_shared + t_q0 + t_q1
+
+
+@triton.jit
+def _bq_tile_tokens(
+    blocks,
+    tile_idx,
+    n_shared,
+    n_q0,
+    n_q1,
+    t_shared,
+    t_q0,
+    q_local,
+    row_valid,
+    T_KV,
+    BK_BLKS: tl.constexpr,
+    BK: tl.constexpr,
+):
+    # Round up each segment separately so a tile never mixes query memberships.
+    is_shared = tile_idx < t_shared
+    is_q0 = (tile_idx >= t_shared) & (tile_idx < t_shared + t_q0)
+    seg_base = tl.where(is_shared, 0, tl.where(is_q0, n_shared, n_shared + n_q0))
+    seg_len = tl.where(is_shared, n_shared, tl.where(is_q0, n_q0, n_q1))
+    seg_tile = tl.where(is_shared, tile_idx, tl.where(is_q0, tile_idx - t_shared, tile_idx - t_shared - t_q0))
+    idx = seg_tile * BK_BLKS + tl.arange(0, BK_BLKS)
+    b_valid = idx < seg_len
+    blk_starts = tl.load(blocks + seg_base + idx, mask=b_valid, other=0).to(tl.int64)
+    tok_ids = tl.reshape(blk_starts[:, None] + tl.arange(0, 4)[None, :], (BK,))
+    tok_valid = tl.reshape(tl.broadcast_to(b_valid[:, None], (BK_BLKS, 4)), (BK,))
+    tok_valid = tok_valid & (tok_ids >= 0) & (tok_ids < T_KV)
+    row_active = row_valid & (is_shared | tl.where(is_q0, q_local == 0, q_local == 1))
+    return tl.where(tok_valid, tok_ids, 0), tok_valid, row_active
+
+
+@triton.jit
+def _bq_dot(weights, kv, BF16_PRODUCTS: tl.constexpr):
+    if BF16_PRODUCTS:
+        return tl.dot(weights.to(kv.dtype), kv)
+    else:
+        return tl.dot(weights, kv.to(tl.float32), input_precision="tf32x3")
+
+
+@triton.jit
+def _bq_tail_dot(weights, kv, q_local, tk_q, BF16_PRODUCTS: tl.constexpr):
+    # Tails share one tile. Mask the KV operand too, since zero weights cannot suppress NaNs.
+    kv0 = tl.where((tk_q == 0)[:, None], kv, 0).to(kv.dtype)
+    kv1 = tl.where((tk_q == 1)[:, None], kv, 0).to(kv.dtype)
+    return tl.where(q_local[:, None] == 0, _bq_dot(weights, kv0, BF16_PRODUCTS), _bq_dot(weights, kv1, BF16_PRODUCTS))
 
 
 @triton.jit
@@ -111,7 +174,6 @@ def _forward_bq_block_union_kernel(
     K,
     V,
     UNION_BLKS,
-    UNION_MASKS,
     UNION_CNT,
     TAIL_STARTS,
     TAIL_COUNTS,
@@ -145,7 +207,6 @@ def _forward_bq_block_union_kernel(
     t_row = tile * BQ + q_local  # [BH]
     row_valid = t_row < T_Q
     safe_t_row = tl.minimum(t_row, T_Q - 1)
-    row_qbit = (1 << q_local).to(tl.uint8)  # [BH]
 
     d = tl.arange(0, D)
     q_ptrs = (safe_t_row[:, None] * HQ + kh * G + h_local[:, None]) * D + d[None, :]
@@ -155,42 +216,29 @@ def _forward_bq_block_union_kernel(
     normalizer = tl.zeros((BH,), tl.float32)
     acc = tl.zeros((BH, D), tl.float32)
 
-    u_cnt = tl.load(UNION_CNT + tile)
-    u_base = tile * U_CAP
-    b_offs = tl.arange(0, BK_BLKS)
-    sub_offs = tl.arange(0, 4)
-
-    for start in range(0, u_cnt, BK_BLKS):
-        idx = start + b_offs
-        b_valid = idx < u_cnt
-        blk_starts = tl.load(UNION_BLKS + u_base + idx, mask=b_valid, other=0).to(tl.int64)
-        blk_masks = tl.load(UNION_MASKS + u_base + idx, mask=b_valid, other=0)  # uint8 [BK_BLKS]
-
-        # Expand BK_BLKS 4-token blocks -> BK contiguous token ids & masks.
-        tok_ids = tl.reshape(blk_starts[:, None] + sub_offs[None, :], (BK,))
-        tok_b_valid = tl.reshape(tl.broadcast_to(b_valid[:, None], (BK_BLKS, 4)), (BK,))
-        tok_b_valid = tok_b_valid & (tok_ids >= 0) & (tok_ids < T_KV)
-        tok_ids = tl.where(tok_b_valid, tok_ids, 0)
-        tok_masks = tl.reshape(tl.broadcast_to(blk_masks[:, None], (BK_BLKS, 4)), (BK,))
+    n_shared, n_q0, n_q1, t_shared, t_q0, total_tiles = _bq_segments(UNION_CNT, tile, BK_BLKS)
+    blocks = UNION_BLKS + tile * U_CAP
+    for tile_idx in range(0, total_tiles):
+        tok_ids, tok_b_valid, row_active = _bq_tile_tokens(
+            blocks, tile_idx, n_shared, n_q0, n_q1, t_shared, t_q0, q_local, row_valid, T_KV, BK_BLKS, BK
+        )
 
         k = tl.load(K + tok_ids[:, None] * k_stride_t + kh * D + d[None, :], mask=tok_b_valid[:, None], other=0)
         v = tl.load(V + tok_ids[:, None] * v_stride_t + kh * D + d[None, :], mask=tok_b_valid[:, None], other=0)
 
         scores = tl.dot(q, tl.trans(k)) * SCALE
-        valid_2d = ((tok_masks[None, :] & row_qbit[:, None]) != 0) & tok_b_valid[None, :] & row_valid[:, None]
+        valid_2d = tok_b_valid[None, :] & row_active[:, None]
         scores = tl.where(valid_2d, scores, -float("inf"))
 
         next_maximum = tl.maximum(maximum, tl.max(scores, 1))
         safe_maximum = tl.where(next_maximum == -float("inf"), 0.0, next_maximum)
         p = tl.exp(scores - safe_maximum[:, None])
         alpha = tl.where(maximum == -float("inf"), 0.0, tl.exp(maximum - safe_maximum))
-        normalizer = normalizer * alpha + tl.sum(p, 1)
-        if BF16_PRODUCTS:
-            product = tl.dot(p.to(v.dtype), v)
-        else:
-            product = tl.dot(p, v.to(tl.float32), input_precision="tf32x3")
-        acc = acc * alpha[:, None] + product
-        maximum = next_maximum
+        product = _bq_dot(p, v, BF16_PRODUCTS)
+        # Discard the entire update for inactive rows, including any 0 * NaN in the dot.
+        maximum = tl.where(row_active, next_maximum, maximum)
+        normalizer = tl.where(row_active, normalizer * alpha + tl.sum(p, 1), normalizer)
+        acc = tl.where(row_active[:, None], acc * alpha[:, None] + product, acc)
 
     # Causal incomplete tail tokens (0..3 tokens per query, packed into a single 16-token MMA tile).
     TAIL_K: tl.constexpr = 16
@@ -221,10 +269,7 @@ def _forward_bq_block_union_kernel(
     p_tail = tl.exp(tail_scores - safe_maximum[:, None])
     alpha = tl.where(maximum == -float("inf"), 0.0, tl.exp(maximum - safe_maximum))
     normalizer = normalizer * alpha + tl.sum(p_tail, 1)
-    if BF16_PRODUCTS:
-        product_tail = tl.dot(p_tail.to(v_tail.dtype), v_tail)
-    else:
-        product_tail = tl.dot(p_tail, v_tail.to(tl.float32), input_precision="tf32x3")
+    product_tail = _bq_tail_dot(p_tail, v_tail, q_local, tk_q, BF16_PRODUCTS)
     acc = acc * alpha[:, None] + product_tail
     maximum = next_maximum
 
@@ -247,7 +292,6 @@ def _dq_bq_block_union_kernel(
     K,
     V,
     UNION_BLKS,
-    UNION_MASKS,
     UNION_CNT,
     TAIL_STARTS,
     TAIL_COUNTS,
@@ -283,7 +327,6 @@ def _dq_bq_block_union_kernel(
     t_row = tile * BQ + q_local
     row_valid = t_row < T_Q
     safe_t_row = tl.minimum(t_row, T_Q - 1)
-    row_qbit = (1 << q_local).to(tl.uint8)
 
     d = tl.arange(0, D)
     q_ptrs = (safe_t_row[:, None] * HQ + kh * G + h_local[:, None]) * D + d[None, :]
@@ -300,41 +343,26 @@ def _dq_bq_block_union_kernel(
     lse_finite = lse != -float("inf")
     dq = tl.zeros((BH, D), tl.float32)
 
-    u_cnt = tl.load(UNION_CNT + tile)
-    u_base = tile * U_CAP
-    b_offs = tl.arange(0, BK_BLKS)
-    sub_offs = tl.arange(0, 4)
-
-    for start in range(0, u_cnt, BK_BLKS):
-        idx = start + b_offs
-        b_valid = idx < u_cnt
-        blk_starts = tl.load(UNION_BLKS + u_base + idx, mask=b_valid, other=0).to(tl.int64)
-        blk_masks = tl.load(UNION_MASKS + u_base + idx, mask=b_valid, other=0)
-
-        tok_ids = tl.reshape(blk_starts[:, None] + sub_offs[None, :], (BK,))
-        tok_b_valid = tl.reshape(tl.broadcast_to(b_valid[:, None], (BK_BLKS, 4)), (BK,))
-        tok_b_valid = tok_b_valid & (tok_ids >= 0) & (tok_ids < T_KV)
-        tok_ids = tl.where(tok_b_valid, tok_ids, 0)
-        tok_masks = tl.reshape(tl.broadcast_to(blk_masks[:, None], (BK_BLKS, 4)), (BK,))
+    n_shared, n_q0, n_q1, t_shared, t_q0, total_tiles = _bq_segments(UNION_CNT, tile, BK_BLKS)
+    blocks = UNION_BLKS + tile * U_CAP
+    for tile_idx in range(0, total_tiles):
+        tok_ids, tok_b_valid, row_active = _bq_tile_tokens(
+            blocks, tile_idx, n_shared, n_q0, n_q1, t_shared, t_q0, q_local, row_valid, T_KV, BK_BLKS, BK
+        )
 
         k = tl.load(K + tok_ids[:, None] * k_stride_t + kh * D + d[None, :], mask=tok_b_valid[:, None], other=0)
         v = tl.load(V + tok_ids[:, None] * v_stride_t + kh * D + d[None, :], mask=tok_b_valid[:, None], other=0)
 
         scores = tl.dot(q, tl.trans(k)) * SCALE
         p = tl.exp(scores - safe_lse[:, None])
-        active_2d = (
-            ((tok_masks[None, :] & row_qbit[:, None]) != 0)
-            & tok_b_valid[None, :]
-            & row_valid[:, None]
-            & lse_finite[:, None]
-        )
+        row_upd = row_active & lse_finite
+        active_2d = tok_b_valid[None, :] & row_upd[:, None]
         p = tl.where(active_2d, p, 0.0)
         dp = tl.dot(do, tl.trans(v))
-        ds = p * (dp - delta[:, None]) * SCALE
-        if BF16_PRODUCTS:
-            dq += tl.dot(ds.to(k.dtype), k)
-        else:
-            dq += tl.dot(ds, k.to(tl.float32), input_precision="tf32x3")
+        # An unselected dO @ V.T can overflow even when both inputs are finite.
+        ds = tl.where(active_2d, p * (dp - delta[:, None]) * SCALE, 0.0)
+        dq_step = _bq_dot(ds, k, BF16_PRODUCTS)
+        dq = tl.where(row_upd[:, None], dq + dq_step, dq)
 
     # Causal incomplete tail tokens (0..3 per query, packed into a single 16-token MMA tile).
     TAIL_K: tl.constexpr = 16
@@ -363,11 +391,9 @@ def _dq_bq_block_union_kernel(
     )
     p_tail = tl.where(tail_active_2d, p_tail, 0.0)
     dp_tail = tl.dot(do, tl.trans(v_tail))
-    ds_tail = p_tail * (dp_tail - delta[:, None]) * SCALE
-    if BF16_PRODUCTS:
-        dq += tl.dot(ds_tail.to(k_tail.dtype), k_tail)
-    else:
-        dq += tl.dot(ds_tail, k_tail.to(tl.float32), input_precision="tf32x3")
+    ds_tail = tl.where(tail_active_2d, p_tail * (dp_tail - delta[:, None]) * SCALE, 0.0)
+    dq_tail = _bq_tail_dot(ds_tail, k_tail, q_local, tk_q, BF16_PRODUCTS)
+    dq = tl.where(lse_finite[:, None], dq + dq_tail, dq)
 
     tl.store(DQ + q_ptrs, dq, mask=row_valid[:, None])
 
@@ -599,14 +625,12 @@ class _GroupedBQ(torch.autograd.Function):
             u_cap = bq * s_blk
 
             union_blks = torch.empty((n_tiles, u_cap), device=q.device, dtype=torch.int32)
-            union_masks = torch.empty((n_tiles, u_cap), device=q.device, dtype=torch.uint8)
-            union_cnt = torch.empty((n_tiles,), device=q.device, dtype=torch.int32)
+            union_cnt = torch.empty((n_tiles, 3), device=q.device, dtype=torch.int32)
 
             _build_bq_block_union_kernel[(n_tiles,)](
                 selected_ids,
                 doc_starts,
                 union_blks,
-                union_masks,
                 union_cnt,
                 t_q,
                 k.shape[0],
@@ -639,7 +663,6 @@ class _GroupedBQ(torch.autograd.Function):
                 k,
                 v,
                 union_blks,
-                union_masks,
                 union_cnt,
                 tail_starts,
                 tail_counts,
@@ -664,7 +687,7 @@ class _GroupedBQ(torch.autograd.Function):
                 num_warps=fwd_warps,
                 num_stages=fwd_stages,
             )
-            del union_blks, union_masks, union_cnt
+            del union_blks, union_cnt
             return fwd_out, fwd_lse
 
         replay_fn = None
@@ -723,13 +746,11 @@ class _GroupedBQ(torch.autograd.Function):
         u_cap = bq * s_blk
 
         union_blks = torch.empty((n_tiles, u_cap), device=q.device, dtype=torch.int32)
-        union_masks = torch.empty((n_tiles, u_cap), device=q.device, dtype=torch.uint8)
-        union_cnt = torch.empty((n_tiles,), device=q.device, dtype=torch.int32)
+        union_cnt = torch.empty((n_tiles, 3), device=q.device, dtype=torch.int32)
         _build_bq_block_union_kernel[(n_tiles,)](
             selected_ids,
             doc_starts,
             union_blks,
-            union_masks,
             union_cnt,
             t_q,
             k.shape[0],
@@ -748,7 +769,6 @@ class _GroupedBQ(torch.autograd.Function):
             k,
             v,
             union_blks,
-            union_masks,
             union_cnt,
             tail_starts,
             tail_counts,
@@ -775,7 +795,7 @@ class _GroupedBQ(torch.autograd.Function):
             num_warps=ctx.backward_warps,
             num_stages=ctx.backward_stages,
         )
-        del union_blks, union_masks, union_cnt
+        del union_blks, union_cnt
 
         if ctx.bounds_aligned_4:
             indices = selected_ids

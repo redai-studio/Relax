@@ -140,9 +140,13 @@ def _backward(
 
 def _prepare_kv(tensor: torch.Tensor) -> tuple[torch.Tensor, int]:
     """Keep split-view KV tensors strided when heads and width are dense."""
-    if tensor.ndim == 3 and tensor.stride(2) == 1 and tensor.stride(1) == tensor.shape[2]:
+    # The kernels reserve a zero token stride for the dense HK * D layout.
+    if tensor.ndim == 3 and tensor.stride(0) > 0 and tensor.stride(2) == 1 and tensor.stride(1) == tensor.shape[2]:
         return tensor, int(tensor.stride(0))
     contiguous = tensor.contiguous()
+    if contiguous.stride(0) == 0:
+        # A singleton broadcast dimension can already count as contiguous.
+        contiguous = contiguous.clone(memory_format=torch.contiguous_format)
     return contiguous, int(contiguous.stride(0))
 
 

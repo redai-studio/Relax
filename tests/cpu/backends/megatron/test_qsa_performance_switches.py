@@ -208,6 +208,19 @@ def test_grouped_forward_bf16_out_strided_kv_and_launch_defaults(
     assert (kwargs["BK"], kwargs["num_warps"], kwargs["num_stages"]) == forward_launch
 
 
+def test_grouped_prepare_kv_materializes_broadcast_token_stride():
+    from relax.models.qwen3_8.ops.qsa_mixed_ops.grouped import _prepare_kv
+
+    buf = torch.arange(8 * 2 * 256).reshape(8, 2, 256).to(torch.bfloat16)
+    expanded = buf[:1].expand_as(buf)
+    for view in (expanded, expanded[:1]):
+        assert view.stride(0) == 0
+        prepared, stride = _prepare_kv(view)
+        assert prepared.is_contiguous() and prepared.data_ptr() != view.data_ptr()
+        assert stride == prepared.stride(0) == 2 * 256
+        torch.testing.assert_close(prepared, view)
+
+
 def test_grouped_bq_rejects_unsupported_dq_block_size(monkeypatch):
     from relax.models.qwen3_8.ops.qsa_mixed_ops.grouped_bq import attention_bq_from_selection
 

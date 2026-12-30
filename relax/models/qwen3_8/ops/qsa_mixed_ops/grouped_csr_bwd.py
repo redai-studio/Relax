@@ -639,16 +639,14 @@ def csr_grouped_backward(
 
     import triton
 
+    from relax.models.qwen3_8.ops.qsa_mixed_ops.grouped import _prepare_kv
+
     _, dq_kernel, dkv_kernel = _load_triton_kernels()
     g = hq // hk
     bh = max(16, triton.next_power_of_2(g))
 
-    if k.stride(1) != d or k.stride(2) != 1:
-        k = k.contiguous()
-    if v.stride(1) != d or v.stride(2) != 1:
-        v = v.contiguous()
-    k_stride_t = int(k.stride(0))
-    v_stride_t = int(v.stride(0))
+    k, k_stride_t = _prepare_kv(k)
+    v, v_stride_t = _prepare_kv(v)
 
     grad_c = grad.contiguous()
 

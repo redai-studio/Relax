@@ -210,6 +210,127 @@ def test_qsa_bq_block_union_cuda_matches_independent_fp32_autograd(monkeypatch, 
     _assert_bq_parity(selection, q_pos, doc_starts, t_kv=520, bounds_aligned_4=bounds_aligned_4)
 
 
+@pytest.mark.parametrize("path", ["atomic", "csr", "bq2", "direct_csr"])
+def test_qsa_grouped_expanded_kv_matches_contiguous(monkeypatch, path: str):
+    from relax.models.qwen3_8.ops.qsa_mixed_ops import grouped, grouped_bq, grouped_csr_bwd
+
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CSR_BACKWARD", "0" if path == "atomic" else "1")
+    torch.manual_seed(2027)
+    q = torch.randn(2, 8, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    grad = torch.randn_like(q)
+    # A dense-stride read past the broadcast row sees different, finite data.
+    rows = torch.arange(8, device="cuda", dtype=torch.bfloat16)[:, None, None]
+    k_buf = (rows + torch.randn(8, 1, 256, device="cuda", dtype=q.dtype)).contiguous()
+    v_buf = (rows - torch.randn_like(k_buf)).contiguous()
+    k = k_buf[:1].expand_as(k_buf)
+    v = v_buf[:1].expand_as(v_buf)
+    indices = torch.arange(8, device="cuda", dtype=torch.int32).view(2, 4)
+    positions = torch.tensor([3, 7], device="cuda", dtype=torch.int32)
+    selection = SimpleNamespace(
+        compress_ratio=4,
+        selected_ids=torch.tensor([[0, -1], [1, -1]], device="cuda", dtype=torch.int32),
+        positions=positions,
+    )
+
+    def run(key: torch.Tensor, value: torch.Tensor):
+        if path == "direct_csr":
+            # Bypass forward preparation. Each query sees four copies of the same key and value.
+            scores = (q.detach().float() * key[0].float()).sum(-1) * 0.0625
+            lse = torch.logsumexp(scores[..., None].expand(-1, -1, 4), dim=-1)
+            out = value[0].expand_as(q).contiguous()
+            return grouped_csr_bwd.csr_grouped_backward(
+                q, key, value, indices, out, lse, grad, scale=0.0625, bf16_products=True
+            )
+        key = key.detach().requires_grad_()
+        value = value.detach().requires_grad_()
+        if path == "bq2":
+            out = grouped_bq.attention_bq_from_selection(
+                q, key, value, selection, positions, 0.0625, bounds_aligned_4=True
+            )
+        else:
+            out = grouped.attention_bf16(q, key, value, indices, 0.0625)
+        return out, *torch.autograd.grad(out, (q, key, value), grad)
+
+    expected = run(k.contiguous(), v.contiguous())
+    actual = run(k, v)
+    for got, ref in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got, ref, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    ("operand", "bad_value", "bf16_products"),
+    [
+        ("v", float("nan"), True),
+        ("k", float("nan"), True),
+        ("v", float("-inf"), True),
+        ("k", float("inf"), False),
+        ("overflow", 2.0**100, True),
+    ],
+)
+def test_qsa_bq2_isolates_exclusive_tail_and_block(operand: str, bad_value: float, bf16_products: bool):
+    from relax.models.qwen3_8.ops.qsa_mixed_ops.grouped_bq import attention_bq_from_selection
+
+    # The first pair shares a document-start tail. The second shares a complete
+    # block in a different document. Only the second query in each pair sees the bad token.
+    positions = torch.tensor([0, 1, 3, 7], device="cuda", dtype=torch.int32)
+    starts = torch.tensor([0, 0, 4, 4], device="cuda", dtype=torch.int32)
+    ids = torch.tensor([[-1, -1], [-1, -1], [0, -1], [0, 1]], device="cuda", dtype=torch.int32)
+    selection = SimpleNamespace(compress_ratio=4, selected_ids=ids, positions=positions)
+    q = torch.zeros(4, 8, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k = torch.zeros(12, 1, 256, device="cuda", dtype=q.dtype)
+    k[:, 0, 0] = torch.arange(12, device="cuda")
+    v = k.clone()
+    grad = torch.zeros_like(q)
+    grad[:, :, 0] = 1
+    if operand == "k":
+        k[[1, 8], 0, 0] = bad_value
+    elif operand == "overflow":
+        # Both operands are finite. Only unselected dO @ V.T entries overflow FP32.
+        v[[1, 8], 0, 1] = bad_value
+        grad[::2, :, 1] = 2.0**40
+    else:
+        v[[1, 8], 0, 0] = bad_value
+
+    out_ref, dq_ref, _, _ = _dense_sparse_gqa_reference(
+        q[::2], k, v, ids[::2], starts[::2], positions[::2], grad[::2], 0.0625
+    )
+    out = attention_bq_from_selection(
+        q, k, v, selection, starts + positions, 0.0625, bf16_products=bf16_products, bounds_aligned_4=True
+    )
+    (dq,) = torch.autograd.grad(out, q, grad)
+    _assert_bf16_matches_fp32(out[::2], out_ref, "unaffected output")
+    _assert_bf16_matches_fp32(dq[::2], dq_ref, "unaffected dQ")
+    if operand == "v":
+        torch.testing.assert_close(out[1::2, :, 0], torch.full_like(out[1::2, :, 0], bad_value), equal_nan=True)
+
+
+@pytest.mark.parametrize("operand", ["k", "v"])
+def test_qsa_bq2_isolates_first_query_nan_with_odd_query_count(operand: str):
+    from relax.models.qwen3_8.ops.qsa_mixed_ops.grouped_bq import attention_bq_from_selection
+
+    # Block 0 is shared, blocks 1 and 2 are exclusive. Only q0 sees the
+    # poisoned block and tail. q1 has no tail and the last query has no partner.
+    positions = torch.tensor([12, 15, 19], device="cuda", dtype=torch.int32)
+    ids = torch.tensor([[1, 0], [2, 0], [4, 2]], device="cuda", dtype=torch.int32)
+    selection = SimpleNamespace(compress_ratio=4, selected_ids=ids, positions=positions)
+    q = torch.zeros(3, 8, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k = torch.zeros(20, 1, 256, device="cuda", dtype=q.dtype)
+    k[:, 0, 0] = torch.arange(20, device="cuda")
+    v = k.clone()
+    poisoned = k if operand == "k" else v
+    poisoned[[4, 12], 0, 0] = float("nan")
+    grad = torch.ones_like(q)
+
+    out_ref, dq_ref, _, _ = _dense_sparse_gqa_reference(
+        q[1:], k, v, ids[1:], torch.zeros_like(positions[1:]), positions[1:], grad[1:], 0.0625
+    )
+    out = attention_bq_from_selection(q, k, v, selection, positions, 0.0625, bounds_aligned_4=True)
+    (dq,) = torch.autograd.grad(out, q, grad)
+    assert torch.isnan(out[0, :, 0]).all()
+    _assert_bf16_matches_fp32(out[1:], out_ref, "unaffected output")
+    _assert_bf16_matches_fp32(dq[1:], dq_ref, "unaffected dQ")
+
+
 def test_qsa_bq2_production_budget_cuda_parity_and_launch(monkeypatch):
     from relax.models.qwen3_8.ops.qsa_mixed_ops import grouped_bq, grouped_csr_bwd
 
