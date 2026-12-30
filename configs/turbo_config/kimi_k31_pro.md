@@ -2,28 +2,7 @@
 
 The [Kimi K3.1 Pro configuration](kimi_k31_pro.yaml) trains all 93 layers on 64 hosts with eight physical 910C devices per host. Each device exposes two logical NPUs, giving 1,024 training ranks on 512 devices.
 
-## Prepare the backend
-
-Before running either setup path, use a Relax checkout that includes [PR #1114](https://github.com/redai-studio/Relax/pull/1114). It provides the Kimi Docker build option and `docker/npu_patch/fsdp_turbo/kimi_k31_pro.patch`. Until it lands, use the [PR #1114 source tree](https://github.com/Michael-Salon/Relax/tree/2f16f16e444bfae9b0cf85f4304814b7a1830e6c) for the setup commands below. Run training from the Relax checkout with Kimi SFT support.
-
-If your SGLang build leaves `sglang_attn_dp_size` unset, include [PR #1113](https://github.com/redai-studio/Relax/pull/1113) in the training checkout to handle that default during argument parsing.
-
-Build the Kimi variant of the [Torch 2.13 / CANN 9.2 image](../../docker/Dockerfile.npu_turbo). It sets `FSDPTURBO_ROOT` to the patched installation. The default build keeps the Qwen revision.
-
-```bash
-docker build -f docker/Dockerfile.npu_turbo --build-arg FSDPTURBO_VARIANT=kimi-k31 -t relax-turbo:kimi-k31 .
-```
-
-For development on an existing CANN 9.2 image, set `KIMI_TURBO_ROOT` to override the image checkout. Run the following from the Relax root with a fresh writable checkout path.
-
-```bash
-export KIMI_TURBO_ROOT="${PWD}/../FSDPTurbo-kimi-k31"
-git clone https://gitcode.com/Ascend/FSDPTurbo.git "$KIMI_TURBO_ROOT"
-git -C "$KIMI_TURBO_ROOT" checkout --detach 68754b2259ffab2364120bf496bb11bce37c9866
-git -C "$KIMI_TURBO_ROOT" apply "$PWD/docker/npu_patch/fsdp_turbo/kimi_k31_pro.patch"
-```
-
-The patch uses the image's FLA package, defers private FSDP imports and runs 96-head DSA as three 32-head groups with shared KV and indices. The recipe uses [PR #991](https://github.com/redai-studio/Relax/pull/991) for simultaneous token and sample limits. FSDPTurbo’s configured AdamWSwap factory selects the optimizer kernel. Keep Qwen-specific performance switches disabled.
+Use the standard Relax NPU Turbo image with Kimi K3.1 Pro support (Torch 2.13, CANN 9.2) on every host. The launcher uses the bundled FSDPTurbo installation at `$FSDPTURBO_ROOT`. Set `KIMI_TURBO_ROOT` only to test a compatible local checkout.
 
 ## Full-depth SFT on 64 hosts
 
