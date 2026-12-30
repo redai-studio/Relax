@@ -236,7 +236,7 @@ index 6a807c2..812c80a 100644
      local_padding_idx = None
      if module.padding_idx is not None:
 diff --git a/fsdp_turbo/fsdp_turbo_config.py b/fsdp_turbo/fsdp_turbo_config.py
-index 23767c0..d34ad62 100644
+index 23767c0..021ecf2 100644
 --- a/fsdp_turbo/fsdp_turbo_config.py
 +++ b/fsdp_turbo/fsdp_turbo_config.py
 @@ -330,6 +330,12 @@ class TrainRunConfig:
@@ -260,16 +260,20 @@ index 23767c0..d34ad62 100644
      # Give independent parallel dimensions separate communication groups.
      split_com_groups: bool = False
      kda_p2p_parallel_size: int = 1
-@@ -730,6 +737,8 @@ class FSDPTurboConfig:
+@@ -730,8 +737,12 @@ class FSDPTurboConfig:
      ops: OpsConfig = field(default_factory=OpsConfig)
 
      def __post_init__(self):
-+        if self.distributed.expert_fsdp_local and self.distributed.split_com_groups:
-+            raise ValueError("expert_fsdp_local requires split_com_groups=False")
++        if not isinstance(self.distributed.expert_fsdp_local, bool):
++            raise ValueError("distributed.expert_fsdp_local must be a boolean.")
          if not isinstance(self.distributed.split_com_groups, bool):
              raise ValueError("distributed.split_com_groups must be a boolean.")
++        if self.distributed.expert_fsdp_local and self.distributed.split_com_groups:
++            raise ValueError("expert_fsdp_local requires split_com_groups=False")
          self.validate_ops_config()
-@@ -812,7 +821,7 @@ class FSDPTurboConfig:
+         self.validate_model_config()
+         self.validate_indexer_loss_config()
+@@ -812,7 +823,7 @@ class FSDPTurboConfig:
          if any(
              module_name_match(pattern, name)
              for pattern in [*recompute_patterns, *swap_patterns]
@@ -278,6 +282,17 @@ index 23767c0..d34ad62 100644
          ):
              raise ValueError("memory.chunk_loss cannot wrap the head or root in recompute/swap_activation hooks.")
  
+@@ -1727,6 +1738,10 @@ class FSDPTurboConfig:
+         for scope in self.memory.op_replay_scopes:
+             if not scope.apply_modules or not isinstance(scope.save_rng, bool):
+                 raise ValueError("Replay scopes require apply_modules and boolean save_rng")
++            if not isinstance(scope.keep_on_device, bool):
++                raise ValueError("op_replay_scopes.keep_on_device must be a boolean.")
++            if scope.keep_on_device and scope.quantizer is not None:
++                raise ValueError("keep_on_device cannot be combined with a replay quantizer")
+             from fsdp_turbo.memory.op_replay.op_replay import _parse_op_list
+
+             _parse_op_list(scope.cache_ops, load_missing=False)
 diff --git a/fsdp_turbo/memory/chunk_loss/sft_head.py b/fsdp_turbo/memory/chunk_loss/sft_head.py
 new file mode 100644
 index 0000000..bdeb790
@@ -364,21 +379,61 @@ index 0000000..bdeb790
 +            losses.append(loss)
 +        return torch.cat(losses).reshape_as(targets)
 diff --git a/fsdp_turbo/memory/op_replay/op_replay.py b/fsdp_turbo/memory/op_replay/op_replay.py
-index c8871e0..0187b26 100644
+index c8871e0..9f75857 100644
 --- a/fsdp_turbo/memory/op_replay/op_replay.py
 +++ b/fsdp_turbo/memory/op_replay/op_replay.py
-@@ -335,6 +335,11 @@ class OpReplayCachingMode(_OpReplayMode):
+@@ -101,6 +101,10 @@ class OpReplayScopeConfig:
+         default=128,
+         metadata={"help": "Column block size for fp8_blockwise on Ascend 950PR&950DT products: 64, 128, 192 or 256."},
+     )
++    keep_on_device: bool = field(
++        default=False,
++        metadata={"help": "Keep a copy of each whitelisted output on device until replay, bypassing SwapCache."},
++    )
+
+
+ def _get_rng_snapshot() -> dict:
+@@ -244,12 +248,14 @@ class OpReplayScope:
+         save_rng: bool = True,
+         name: Optional[str] = None,
+         quantizer: Optional[str | PayloadQuantizer] = None,
++        keep_on_device: bool = False,
+     ) -> None:
+         if cache_ops is None:
+             cache_ops = _default_cache_ops()
+         self.cache_ops = cache_ops
+         self.save_rng = save_rng
+         self.name = name
++        self.keep_on_device = keep_on_device
+         self.quantizer = QUANTIZERS[quantizer] if isinstance(quantizer, str) else quantizer
+
+     @classmethod
+@@ -265,6 +271,7 @@ class OpReplayScope:
+             cache_ops=_parse_op_list(cfg.cache_ops),
+             save_rng=cfg.save_rng,
+             name=cfg.name,
++            keep_on_device=cfg.keep_on_device,
+             quantizer=quantizer,
+         )
+
+@@ -335,10 +342,13 @@ class OpReplayCachingMode(_OpReplayMode):
          has_tensor = False
          for leaf in leaves:
              if isinstance(leaf, torch.Tensor):
-+                # Router decisions must survive recomputation without an asynchronous host round trip.
-+                if scope.name == "moe_router" and func in (torch.ops.aten.topk.default, torch.ops.aten.gather.default):
-+                    info_leaves.append(_maybe_detach(leaf, any_ret_has_alias_info).clone())
-+                    has_tensor = True
-+                    continue
-                 handle = self.session.op_cache.put(
-                     _maybe_detach(leaf, any_ret_has_alias_info), quantizer=scope.quantizer
-                 )
+-                handle = self.session.op_cache.put(
+-                    _maybe_detach(leaf, any_ret_has_alias_info), quantizer=scope.quantizer
+-                )
+-                info_leaves.append(_HandleInfo(handle))
++                value = _maybe_detach(leaf, any_ret_has_alias_info)
++                if scope.keep_on_device:
++                    # Snapshot the value before downstream in-place operations can change it.
++                    info_leaves.append(value.clone())
++                else:
++                    handle = self.session.op_cache.put(value, quantizer=scope.quantizer)
++                    info_leaves.append(_HandleInfo(handle))
+                 has_tensor = True
+             else:
+                 info_leaves.append(leaf)
 diff --git a/fsdp_turbo/memory/swap_activation/tensor_swap_manager.py b/fsdp_turbo/memory/swap_activation/tensor_swap_manager.py
 index e75489d..6de5eba 100644
 --- a/fsdp_turbo/memory/swap_activation/tensor_swap_manager.py

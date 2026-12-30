@@ -41,7 +41,7 @@ The full-depth recipe uses pretrained weights and learned routing. It freezes th
 | Recomputation     | Language layers only, with KDA recomputation skipped                    |
 | FSDP prefetch     | One module ahead in each direction, zero expert layers offloaded        |
 
-The language model shards the expanded multimodal sequence after image encoding. Targets shift before sharding, so a boundary prediction can supervise the following rank's first token. Router replay keeps detached top-k and gather outputs on the device until recomputation consumes them. Keep `memory.chunk_loss` disabled.
+The language model shards the expanded multimodal sequence after image encoding. Targets shift before sharding, so a boundary prediction can supervise the following rank's first token. The router replay scope sets `keep_on_device: true` to retain top-k and gather outputs until recomputation. Other scopes use the swap cache by default. Keep `memory.chunk_loss` disabled.
 
 `relax_performance.kimi_pairwise_fsdp` splits dense world collectives into two stages on a 512 × 2 mesh. It requires adjacent ranks on the same physical device and native FSDP with an even, full-world shard group. Smaller expert groups retain their native collectives. `distributed.expert_fsdp_local` controls the independent expert mesh layout. Both options default to false.
 

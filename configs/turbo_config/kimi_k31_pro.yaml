@@ -107,6 +107,7 @@ memory:
     - language_model.model.layers.{*}
     op_replay_scopes:
     - name: moe_router
+      keep_on_device: true
       apply_modules:
       - language_model.model.layers.{*}.block_sparse_moe.gate
       save_rng: false

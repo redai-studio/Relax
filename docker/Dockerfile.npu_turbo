@@ -188,7 +188,7 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     cd /root/MindSpeed-Ops && git checkout 7ccec74448e07a36e137cf4173efa042ca235637 && pip install -e . --no-build-isolation --no-deps && \
     cd /root/MindSpeed-Bridge && git checkout v0.3.1 && \
     pip install megatron-energon transformers==5.3.0 qwen_vl_utils tensorboard omegaconf \
-        flash-linear-attention setuptools hydra-core coverage nvidia-modelopt \
+        flash-linear-attention==0.5.2 fla-core==0.5.2 setuptools hydra-core coverage nvidia-modelopt \
         nvidia-resiliency-ext accelerate datasets && \
     pip install -e . --no-deps
 
