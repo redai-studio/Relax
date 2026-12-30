@@ -409,4 +409,3 @@ ENV FSDPTURBO_ROOT=/root/FSDPTurbo
 # Initialize CANN for direct commands as well as interactive shells.
 ENTRYPOINT ["/bin/bash", "-c", "set -e; source /usr/local/Ascend/ascend-toolkit/set_env.sh; source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=${ATB_CXX_ABI:-1}; source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh; exec \"$@\"", "--"]
 CMD ["/bin/bash"]
-

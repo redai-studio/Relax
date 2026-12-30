@@ -508,7 +508,11 @@ def test_grpo_empty_response_pack_backpropagates_zero(monkeypatch, cp_size, rank
     # Since neither rank has a fragment, the branch needs no process group.
     monkeypatch.setattr(model_utils, "_ulysses_cp_context", lambda: (None, rank, cp_size))
     # Use the same eager policy math as the NPU training path.
-    monkeypatch.setattr(model_utils, "compute_policy_loss", getattr(model_utils.compute_policy_loss, "_torchdynamo_orig_callable", model_utils.compute_policy_loss))
+    monkeypatch.setattr(
+        model_utils,
+        "compute_policy_loss",
+        getattr(model_utils.compute_policy_loss, "_torchdynamo_orig_callable", model_utils.compute_policy_loss),
+    )
     model = TinyChunkedLM()
     args = SimpleNamespace(
         use_rollout_logprobs=False,

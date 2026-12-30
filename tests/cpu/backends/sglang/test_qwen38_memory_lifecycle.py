@@ -481,6 +481,8 @@ def test_production_manager_kv_retry_agrees_on_both_ranks(npu_comm_backend, tmp_
     import torch.multiprocessing as mp
 
     mp.spawn(_kv_retry_worker, args=(str(tmp_path / "kv-retry"), explicit), nprocs=2, join=True)
+
+
 def _backend_resume_failure_worker(rank, rendezvous):
     from datetime import timedelta
     from unittest.mock import patch
@@ -495,6 +497,7 @@ def _backend_resume_failure_worker(rank, rendezvous):
         timeout=timedelta(seconds=30),
     )
     try:
+
         def gather(value):
             values = [None, None]
             dist.all_gather_object(values, value, group=dist.group.WORLD)
@@ -528,9 +531,7 @@ def _backend_resume_failure_worker(rank, rendezvous):
             patch.object(
                 weight_updater,
                 "get_parallel",
-                lambda: SimpleNamespace(
-                    tp_group=SimpleNamespace(cpu_group=dist.group.WORLD)
-                ),
+                lambda: SimpleNamespace(tp_group=SimpleNamespace(cpu_group=dist.group.WORLD)),
             ),
             patch.object(
                 weight_updater,
@@ -542,34 +543,22 @@ def _backend_resume_failure_worker(rank, rendezvous):
             updater = weight_updater.SchedulerWeightUpdaterManager(
                 tp_worker=SimpleNamespace(),
                 draft_worker=None,
-                memory_saver_adapter=SimpleNamespace(
-                    resume=lambda tag: None, pause=lambda tag: None
-                ),
+                memory_saver_adapter=SimpleNamespace(resume=lambda tag: None, pause=lambda tag: None),
                 flush_cache=lambda **kwargs: True,
                 is_fully_idle=lambda **kwargs: True,
                 offload_tags={"kv_cache", "cuda_graph", "comm"},
             )
-            request = ResumeMemoryOccupationReqInput(
-                tags=["kv_cache", "cuda_graph"]
-            )
+            request = ResumeMemoryOccupationReqInput(tags=["kv_cache", "cuda_graph"])
             first = updater.resume_memory_occupation(request)
-            first_states = gather(
-                (first.success, tuple(sorted(updater.offload_tags)), backend.committed)
-            )
+            first_states = gather((first.success, tuple(sorted(updater.offload_tags)), backend.committed))
             expected_failure = (False, ("comm", "cuda_graph"), False)
             if first_states != [expected_failure, expected_failure]:
-                raise AssertionError(
-                    f"rank {rank}: divergent first resume {first_states}"
-                )
+                raise AssertionError(f"rank {rank}: divergent first resume {first_states}")
 
             second = updater.resume_memory_occupation(request)
-            second_states = gather(
-                (second.success, tuple(sorted(updater.offload_tags)), backend.committed)
-            )
+            second_states = gather((second.success, tuple(sorted(updater.offload_tags)), backend.committed))
             if second_states != [(True, (), True), (True, (), True)]:
-                raise AssertionError(
-                    f"rank {rank}: divergent retry {second_states}"
-                )
+                raise AssertionError(f"rank {rank}: divergent retry {second_states}")
     finally:
         dist.destroy_process_group()
 

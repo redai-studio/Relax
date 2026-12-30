@@ -2219,7 +2219,7 @@ index 94d5c1d6e2584edea01991acbd1d91c76305d063..be7146249be82b74bb8311cd8c7f5408
                  scale = torch.ones(hidden_states.shape[-1], device=hidden_states.device, dtype=hidden_states.dtype)
              self._unit_weight = scale
 -        return rms_norm(hidden_states, scale, self.eps).to(hidden_states.dtype)
-+        return rms_norm(hidden_states, scale, getattr(self, "eps", self.variance_epsilon)).to(hidden_states.dtype)
++        return rms_norm(hidden_states, scale, getattr(self, "eps", getattr(self, "variance_epsilon", 1e-6))).to(hidden_states.dtype)
  
  
  class DeepseekV4RMSNorm(HFDeepseekV4RMSNorm):
@@ -2318,7 +2318,7 @@ index 94d5c1d6e2584edea01991acbd1d91c76305d063..be7146249be82b74bb8311cd8c7f5408
              num_iters=self.hc_sinkhorn_iters,
              hc_eps=self.hc_eps,
 -            norm_eps=self.input_norm.eps,
-+            norm_eps=getattr(self.input_norm, "eps", self.input_norm.variance_epsilon),
++            norm_eps=getattr(self.input_norm, "eps", getattr(self.input_norm, "variance_epsilon", 1e-6)),
          )
          return post, comb, collapsed
  

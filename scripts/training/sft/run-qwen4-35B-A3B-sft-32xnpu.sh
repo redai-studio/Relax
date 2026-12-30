@@ -2,7 +2,7 @@
 
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 # MODEL_DIR=/models/Qwen4-35B-A3B DATA_DIR=/data/train.jsonl SAVE_DIR=/checkpoints \
-#   bash scripts/training/sft/run-qwen4-35B-A3B-sft-16xnpu.sh
+#   bash scripts/training/sft/run-qwen4-35B-A3B-sft-32xnpu.sh
 # DATA_DIR accepts a file, directory or file list with an optional @[start:stop] slice.
 # Set MTP_NUM_LAYERS=1 to enable MTP. Change EXP_NAME to start a new experiment.
 set -eo pipefail
@@ -43,7 +43,7 @@ PY
 )"
 
 PROJECT_NAME="${PROJECT_NAME:-Relax/sft/qwen4}"
-EXP_NAME="${EXP_NAME:-qwen4-35B-A3B-sft-16xnpu}"
+EXP_NAME="${EXP_NAME:-qwen4-35B-A3B-sft-32xnpu}"
 now="$(date +%Y%m%d-%H%M%S)"
 RUN_NAME="${EXP_NAME}-${now}-$$"
 INPUT_KEY="${INPUT_KEY:-messages}"
@@ -58,6 +58,9 @@ if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
     source "${SCRIPT_DIR}/../../entrypoint/local-npu-multinode.sh"
 fi
 source "${MODEL_CONFIG_DIR:-$SCRIPT_DIR/../../models}/qwen4-35B-A3B.sh"
+NUM_NPUS="${NUM_NPUS:-16}"
+NNODES="${NNODES:-${WORLD_SIZE:-2}}"
+ACTOR_NUM_NPUS=$((NNODES * NUM_NPUS))
 MODEL_ARGS+=(
    --attention-output-gate
    --moe-shared-expert-gate
@@ -191,9 +194,9 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} \
    ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
    --runtime-env-json="${RUNTIME_ENV_JSON:-"{}"}" \
    -- python3 -m relax.entrypoints.train \
-   --resource '{"sft":[1,0],"actor":[1,32]}' \
-   --actor-num-gpus-per-node 16 \
-   --num-gpus-per-node 16 \
+   --resource "{\"sft\":[1,0],\"actor\":[1,${ACTOR_NUM_NPUS}]}" \
+   --actor-num-gpus-per-node "${NUM_NPUS}" \
+   --num-gpus-per-node "${NUM_NPUS}" \
    --actor-num-nodes "$NNODES" \
    --sft-max-in-flight-steps 1 \
    --num-data-storage-units 2 \
