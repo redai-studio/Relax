@@ -70,11 +70,20 @@ def _check_adamw_updates(rank: int) -> None:
         params = [torch.nn.Parameter(row.to("npu")) for row in initial]
         with patch.dict(os.environ, FSDP_TURBO_D2H_WINDOW=str(limit)):
             optimizer = AdamWSwap(params, chunk_numel=1024, resident_states_ratio=0.0)
+            window = optimizer._d2h_window
+            assert (window is None) == (limit == 0)
+            previous = ()
             torch.npu.synchronize()
             for step in gradients:
                 for param, grad in zip(params, step, strict=True):
                     param.grad = grad.to("npu")
                 optimizer.step()
+                if window is not None:
+                    # Three new batches must retire all three events from the previous step.
+                    pending = tuple(window.pending)
+                    assert len(pending) == 3
+                    assert all(old is not new for old in previous for new in pending)
+                    previous = pending
             torch.npu.synchronize()
         return torch.stack(params).detach().cpu()
 
