@@ -157,9 +157,9 @@ class MMCapture:
                 self.pending_bytes += size
                 self.metrics["pending_peak_bytes"] = max(self.metrics["pending_peak_bytes"], self.pending_bytes)
             source = embedding.detach()
-            device = torch.get_device_module(source.device)
             ready_event = None
             if source.device.type != "cpu":
+                device = torch.get_device_module(source.device)
                 ready_event = device.Event()
                 ready_event.record(device.current_stream(source.device))
             copy_stream = None
@@ -395,12 +395,9 @@ def validate_capture_api() -> None:
 
 def model_hidden_size() -> int:
     """Resolve the producer width from the engine's selected checkpoint."""
-    from sglang.srt.runtime_context import get_server_args
+    from sglang.srt.runtime_context import process_model_config
 
-    from relax.utils.misc import get_hf_config
-
-    config = get_hf_config(get_server_args().model_path)
-    return getattr(config, "text_config", config).hidden_size
+    return process_model_config().hidden_size
 
 
 def install_capture_patch(manager: Any) -> None:

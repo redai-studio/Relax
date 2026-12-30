@@ -84,7 +84,7 @@ def _replay_decoder_input(model: Any, batch: dict[str, Any], features: torch.Ten
     tokens = batch["tokens"]
     if tokens.ndim != 2 or tokens.size(0) != 1:
         raise ValueError("Visual replay expects a packed THD input")
-    positions = batch.pop("mm_replay_positions")
+    positions = batch["mm_replay_positions"]
     starts = batch["packed_seq_params"].cu_seqlens_q_cpu[: len(positions)]
     rows = torch.cat([idx + start for idx, start in zip(positions, starts, strict=True)])
     if features.shape != (rows.numel(), model.config.hidden_size) or features.dtype != torch.bfloat16:
@@ -112,7 +112,8 @@ def install_vision_replay(model: Any) -> None:
         raise ValueError("MM replay requires supported visual width (2048 or 2560) and CP1")
 
     if _supports_decoder_input(model):
-        # No forward interception for models that accept pre-merged decoder inputs.
+        # The conditional vision hook must skip dummy forwards on text-only ranks too.
+        model._relax_mm_replay_installed = True
         return
 
     import importlib
@@ -235,6 +236,14 @@ class MMReplayReader:
                 if ref.record in seen and seen[ref.record] != ref:
                     raise ValueError("Conflicting MM replay manifests for one body")
                 seen[ref.record] = ref
+        # Check placeholders after validating all manifests and before acquiring any leases.
+        # Hybrid training reuses the positions when it merges these mini-batches.
+        host_tokens = batch.pop("mm_replay_tokens_cpu", None)
+        if host_tokens is not None and _supports_decoder_input(model):
+            batch["mm_replay_positions"] = [
+                _media_positions(model, tokens, refs["mm_embedding"]["media"])
+                for tokens, refs in zip(host_tokens, batch["rollout_replay_refs"], strict=True)
+            ]
         self.metrics["unique_bytes"] = sum(ref.rows * ref.topk * 2 for ref in seen.values())
         if self.tp_rank == 0:
             self.refs = list(seen.values())
@@ -370,13 +379,6 @@ def prepare_mm_replay_models(manager: Any, models: Any, batch: dict[str, Any], r
     inputs = [model for model in models if getattr(model, "pre_process", False)]
     if len(inputs) > 1:
         raise ValueError("MM replay does not support multiple input pipeline chunks")
-    # Hybrid reuses the per-sample positions when the sub-batches are merged for training.
-    host_tokens = batch.pop("mm_replay_tokens_cpu", None)
-    if inputs and _supports_decoder_input(inputs[0]) and host_tokens is not None:
-        batch["mm_replay_positions"] = [
-            _media_positions(inputs[0], tokens, refs["mm_embedding"]["media"])
-            for tokens, refs in zip(host_tokens, batch["rollout_replay_refs"], strict=True)
-        ]
     reader = MMReplayReader(manager, batch, region, inputs[0] if inputs else None)
     _active_reader.set(reader)
 
@@ -402,21 +404,20 @@ def bind_mm_replay_batch(batch: dict[str, Any], model_chunk: Any) -> None:
         envelope = refs.get("mm_embedding")
         validate_mm_envelope(envelope)
         media.extend(envelope["media"])
-    if not media:
-        if batch.get("multimodal_train_inputs"):
-            grids = batch["multimodal_train_inputs"]
-            if any(key in grids and grids[key].shape[0] for key in ("image_grid_thw", "video_grid_thw")):
-                raise ValueError("Visual inputs have no MM replay references")
-        return
-    if batch.get("multimodal_train_inputs") is None:
-        raise ValueError("MM replay requires retained visual layout metadata")
-    features = reader.load(media)
-    model = _model_module(model_chunk)
-    inputs = batch["multimodal_train_inputs"]
-    if _supports_decoder_input(model):
-        inputs["decoder_input"] = _replay_decoder_input(model, batch, features)
-    else:
-        inputs[_INPUT_KEY] = VisionReplayInput(features, tuple(media))
+    if media:
+        inputs = batch.get("multimodal_train_inputs")
+        if inputs is None:
+            raise ValueError("MM replay requires retained visual layout metadata")
+        features = reader.load(media)
+        model = _model_module(model_chunk)
+        if _supports_decoder_input(model):
+            inputs["decoder_input"] = _replay_decoder_input(model, batch, features)
+        else:
+            inputs[_INPUT_KEY] = VisionReplayInput(features, tuple(media))
+    elif grids := batch.get("multimodal_train_inputs"):
+        if any(key in grids and grids[key].shape[0] for key in ("image_grid_thw", "video_grid_thw")):
+            raise ValueError("Visual inputs have no MM replay references")
+    batch.pop("mm_replay_positions", None)
 
 
 def log_mm_replay_metrics(args: Any, rollout_id: int) -> None:

@@ -241,8 +241,12 @@ def read_mm_embeddings(store: Any, refs: list[ReplayRef], leases: list[str], *, 
     import numpy as np
     import torch
 
+    from relax.utils import device as device_utils
+
     store.invoke("authorize_reads", refs, leases)
     device = torch.device(device)
+    pin_host = device.type != "cpu" and device_utils.use_pinned_host_memory()
+    non_blocking = device.type != "cpu" and device_utils.use_non_blocking_copy()
     outputs = []
     pending, pending_bytes = [], 0
     limit = store.encoded_batch_limit(device=device)
@@ -264,11 +268,11 @@ def read_mm_embeddings(store: Any, refs: list[ReplayRef], leases: list[str], *, 
                 tensor = body
             else:
                 raise RuntimeError("Media replay body differs from its BF16 byte shape")
-            if tensor.device.type == "cpu" and device.type == "cuda":
+            if pin_host and tensor.device.type == "cpu":
                 pinned = torch.empty(tensor.shape, dtype=torch.uint8, pin_memory=True)
                 pinned.copy_(tensor)
                 tensor = pinned
-            target.copy_(tensor, non_blocking=True)
+            target.copy_(tensor, non_blocking=non_blocking)
         pending.clear()
 
     for ref in refs:

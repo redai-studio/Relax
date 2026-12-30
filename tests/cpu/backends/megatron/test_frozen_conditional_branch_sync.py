@@ -99,7 +99,8 @@ def test_frozen_fsdp_keeps_vision_before_text(monkeypatch, strategy, overlap_gra
     torch.testing.assert_close(inputs.grad, torch.ones_like(inputs))
 
 
-def test_frozen_fsdp_skips_dummy_only_during_embedding_replay(monkeypatch):
+@pytest.mark.parametrize("native", [True, False])
+def test_frozen_fsdp_skips_dummy_only_during_embedding_replay(monkeypatch, native):
     import sys
 
     from relax.distributed.replay_manager.backend import mm_megatron as mm
@@ -122,7 +123,17 @@ def test_frozen_fsdp_skips_dummy_only_during_embedding_replay(monkeypatch):
                 spatial_merge_size=1, in_channels=3, temporal_patch_size=1, patch_size=1
             )
 
-        def forward(self, input_ids, pixel_values=None, image_grid_thw=None):
+        if native:
+
+            def _token_embedding(self, input_ids, position_ids):
+                return input_ids
+
+            def _combined_embeddings(self, input_ids):
+                raise AssertionError("Replay should use the supplied decoder input")
+
+        def forward(self, input_ids, pixel_values=None, image_grid_thw=None, decoder_input=None):
+            if decoder_input is not None:
+                return decoder_input
             if pixel_values is None:
                 return input_ids
             return self.vision_model(pixel_values, image_grid_thw)[0]
@@ -148,7 +159,8 @@ def test_frozen_fsdp_skips_dummy_only_during_embedding_replay(monkeypatch):
     payload = mm.VisionReplayInput(torch.zeros(1, 2048), ())
     token = mm._active_reader.set(SimpleNamespace(enabled=True))
     try:
-        assert model(tokens, **image, _relax_mm_embedding_replay=payload) is payload.embeddings
+        replay = {"decoder_input": payload.embeddings} if native else {"_relax_mm_embedding_replay": payload}
+        assert model(tokens, **image, **replay) is payload.embeddings
         torch.testing.assert_close(model(tokens), tokens)
         assert calls == []
         with mm.native_vision_forward():

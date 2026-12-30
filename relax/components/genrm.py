@@ -38,7 +38,7 @@ from relax.distributed.ray.placement_group import create_genrm_managers
 from relax.distributed.ray.rollout_scale_types import ScaleInStatus, ScaleOutStatus, is_scale_request_terminal
 from relax.utils.chat_template import encode_generation_ids
 from relax.utils.data.processing_utils import load_tokenizer
-from relax.utils.env import Envs
+from relax.utils.env import Envs, is_env_set
 from relax.utils.genrm_client import GENRM_KEEPALIVE_EXPIRY, GenRMUnavailable, genrm_request_lease, trace_genrm_request
 from relax.utils.logging_utils import get_logger
 
@@ -81,6 +81,8 @@ def _genrm_http_limits(max_ongoing_requests: int) -> httpx.Limits:
             "Oversubscription can stall the event loop in HTTP connection-pool assignment and leave GPUs idle. "
             "Set GENRM_SERVE_MAX_ONGOING_REQUESTS=256 to queue excess requests in Ray Serve."
         )
+    if not is_env_set("GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS"):
+        max_idle = min(max_idle, max_connections)
     if not 0 <= max_idle <= max_connections:
         raise ValueError(f"GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS must be in [0, {max_connections}]")
     if max_ongoing_requests > 256:

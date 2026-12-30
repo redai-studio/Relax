@@ -153,7 +153,6 @@ from .loss import (
     compute_advantages_and_returns,
     get_log_probs_and_entropy,
     get_values,
-    prepare_response_indices,
     use_response_only_fp32_logits,
 )
 from .model import (
@@ -2556,6 +2555,11 @@ class MegatronTrainRayActor(TrainRayActor):
         ref = self.weights_backuper.get("ref") if "ref" in tags else {}
 
         def matches(x: torch.Tensor, y: torch.Tensor) -> bool:
+            # DTensor equality can issue a world collective for each parameter.
+            # Pipeline stages can own different counts, so compare only local shards.
+            if x.shape != y.shape or getattr(x, "placements", None) != getattr(y, "placements", None):
+                return False
+            x, y = getattr(x, "_local_tensor", x), getattr(y, "_local_tensor", y)
             return x.device == y.device and x.dtype == y.dtype and x.shape == y.shape and torch.equal(x, y)
 
         same = (
@@ -2583,13 +2587,6 @@ class MegatronTrainRayActor(TrainRayActor):
         Shared by the streaming and debug_train_only paths so both compute
         identical log-probs before advantages are merged.
         """
-        if (
-            self.args.compute_advantages_and_returns
-            and "loss_masks" in sub_batch
-            and self.rollout_data_postprocess is None
-            and mpu.is_pipeline_last_stage()
-        ):
-            prepare_response_indices(self.args, sub_batch)
         data_iterator, num_microbatches = get_data_iterator(self.args, self.model, sub_batch)
         if sort_by_length and not self.args.use_dynamic_batch_size:
             for iterator in data_iterator:
@@ -2629,6 +2626,12 @@ class MegatronTrainRayActor(TrainRayActor):
                     self.compute_log_prob(data_iterator_logprobs, num_microbatches_logprobs, store_prefix="teacher_")
                 )
 
+            if reuse_reference:
+                # Keep the reference resident across minis. Phase 2 restores the actor once.
+                if mpu.is_pipeline_last_stage():
+                    sub_batch["log_probs"] = [x.clone() for x in sub_batch["ref_log_probs"]]
+                return
+
             # Actor forward
             self._switch_model("old_actor" if self.args.keep_old_actor else "actor")
             if not self.args.use_rollout_logprobs or self.args.get_mismatch_metrics:
@@ -2637,11 +2640,7 @@ class MegatronTrainRayActor(TrainRayActor):
                         os.environ["ROUTING_REPLAY_STAGE"] = "replay_forward"
                     else:
                         os.environ["ROUTING_REPLAY_STAGE"] = "record"
-                if reuse_reference:
-                    if mpu.is_pipeline_last_stage():
-                        sub_batch["log_probs"] = [x.clone() for x in sub_batch["ref_log_probs"]]
-                else:
-                    sub_batch.update(self.compute_log_prob(data_iterator, num_microbatches, store_prefix=""))
+                sub_batch.update(self.compute_log_prob(data_iterator, num_microbatches, store_prefix=""))
 
     @staticmethod
     def _split_rollout_batch(rollout_data: RolloutBatch, sample_counts: list[int]) -> list[RolloutBatch]:
@@ -2782,6 +2781,7 @@ class MegatronTrainRayActor(TrainRayActor):
             and not args.hidden_dropout
             and not args.lora_dropout
             and not args.fp8
+            and not getattr(args, "fp8_target_modules", None)
             and not getattr(args, "fp4", None)
             and not args.moe_input_jitter_eps
             and not args.moe_router_force_load_balancing

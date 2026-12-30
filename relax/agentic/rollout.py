@@ -135,7 +135,7 @@ async def _run_group(
         return rollout_id
 
     requires_complete_group = reward_domain.group_rm or reward_domain.custom_advantage_func is not None
-    pre_filter = getattr(reward_domain, "pre_reward_filter", None)
+    pre_filter = reward_domain.pre_reward_filter
 
     @asynccontextmanager
     async def observe_reward(samples: list[Sample]):

@@ -153,6 +153,7 @@ def test_post_process_env_forwards_only_opted_in_bindings(monkeypatch):
 @pytest.mark.parametrize("configured", [{}, {"GENRM_OFFLOAD_RELEASE_TIMEOUT_S": "300"}])
 def test_post_process_env_forwards_genrm_settings(monkeypatch, configured):
     driver = {
+        "GENRM_SERVE_MAX_ONGOING_REQUESTS": "3072",
         "GENRM_HTTP_MAX_CONNECTIONS": "3072",
         "GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS": "64",
         "GENRM_OFFLOAD_RELEASE_TIMEOUT_S": "420",

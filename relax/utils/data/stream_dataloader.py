@@ -1390,6 +1390,17 @@ def post_process_rollout_data(args, rollout_data):
         ]
 
     cuda_dev = device_utils.make_current_torch_device()
+    if (
+        getattr(args, "hybrid", False)
+        and args.train_backend == "megatron"
+        and args.loss_type == "policy_loss"
+        and args.compute_advantages_and_returns
+        and args.rollout_data_postprocess_path is None
+        and mpu.is_pipeline_last_stage()
+    ):
+        from relax.backends.megatron.loss import prepare_response_indices
+
+        prepare_response_indices(args, rollout_data, device=cuda_dev)
     rollout_data["tokens"] = [torch.as_tensor(t, dtype=torch.long, device=cuda_dev) for t in rollout_data["tokens"]]
     rollout_data["loss_masks"] = [
         torch.as_tensor(t, dtype=torch.int, device=cuda_dev) for t in rollout_data["loss_masks"]
@@ -1821,7 +1832,7 @@ class StreamingTQIterator:
             # Copy CPU tensors too so later mutations cannot change recorded rows.
             log_data = tree_map(
                 lambda value: value.detach().to(device="cpu", copy=True) if isinstance(value, torch.Tensor) else value,
-                data,
+                {key: value for key, value in data.items() if key != "mm_replay_tokens_cpu"},
             )
             self._buffer.append((log_data, meta))
             self._last_real_batch = (data, meta)

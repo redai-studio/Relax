@@ -418,8 +418,8 @@ def test_masked_grpo_matches_dense_policy_loss_and_gradients(monkeypatch, temper
         tis_clip=2.0,
         tis_clip_low=0.0,
     )
-    masks = [torch.tensor([1, 0, 0, 1, 0, 1]), torch.zeros(3), torch.ones(2)]
-    lengths = [9, 5, 6]
+    masks = [torch.tensor([1, 0, 0, 1, 0, 1]), torch.ones(2), torch.zeros(3)]
+    lengths = [9, 6, 5]
     responses = [mask.numel() for mask in masks]
     batch = {
         "total_lengths": lengths,
@@ -441,19 +441,70 @@ def test_masked_grpo_matches_dense_policy_loss_and_gradients(monkeypatch, temper
 
     # A hybrid step may merge a partially masked mini with a fully dense or empty mini.
     fields = ("loss_masks", "response_lengths", "total_lengths")
-    left = {key: batch[key][:1] for key in fields}
-    right = {key: batch[key][1:] for key in fields}
+    left = {key: batch[key][:2] for key in fields}
+    right = {key: batch[key][2:] for key in fields}
     for mini in (left, right):
-        backend.prepare_response_indices(args, mini)
+        backend.prepare_response_indices(args, mini, device=logits.device)
     batch["response_indices"] = left["response_indices"] + right["response_indices"]
-    indices, empty, full = batch["response_indices"]
+    indices, full, empty = batch["response_indices"]
     assert indices.tolist() == [0, 3, 5] and empty is None and full is None
+    assert indices.untyped_storage().nbytes() == indices.nbytes
     for key in ("log_probs", "ref_log_probs"):
         batch[key][0] = batch[key][0] * masks[0]
+    # Masked observations can have arbitrarily low behavior probability. Sparse
+    # scoring must match the finite dense reference without mutating rollout data.
+    batch["rollout_log_probs"][0][1:3] = torch.tensor([-1000.0, -torch.inf])
     actual = logits.clone().requires_grad_()
     loss, metrics = backend.policy_loss_function(args, batch, actual, reducer)
+    assert batch["rollout_log_probs"][0][2].isneginf()
     loss.backward()
     torch.testing.assert_close(loss, expected_loss, atol=0, rtol=0)
     torch.testing.assert_close(metrics, expected_metrics, atol=0, rtol=0)
     torch.testing.assert_close(actual.grad, dense.grad, atol=0, rtol=0)
     assert torch.count_nonzero(actual.grad)
+
+
+def test_forward_sort_preserves_step_boundaries_and_restores_output_order():
+    from relax.backends.megatron.data import DataIterator
+
+    batch = {"total_lengths": [2, 7, 5, 8, 10], "sample_indices": list(range(5))}
+    iterator = DataIterator(batch, micro_batch_size=1)
+    iterator.sort_forward_by_length([3, 2])
+    order = [iterator.get_next(["sample_indices"])["sample_indices"][0] for _ in range(5)]
+    assert order == [1, 2, 0, 4, 3]
+    assert training._restore_micro_batch_output_order(order, iterator.micro_batch_indices) == batch["sample_indices"]
+
+
+def test_hybrid_grpo_plans_sparse_indices_before_upload(monkeypatch):
+    from relax.backends.megatron import cp_utils
+    from relax.utils.data import stream_dataloader as stream
+
+    # Meta tensors cannot be copied back to CPU. This catches planning after the upload.
+    monkeypatch.setattr(stream.device_utils, "make_current_torch_device", lambda: torch.device("meta"))
+    monkeypatch.setattr(stream.mpu, "is_pipeline_last_stage", lambda: True)
+    monkeypatch.setattr(cp_utils.mpu, "get_context_parallel_world_size", lambda: 1)
+    args = _args(
+        hybrid=True,
+        train_backend="megatron",
+        advantage_estimator="grpo",
+        compute_advantages_and_returns=True,
+        rollout_data_postprocess_path=None,
+        bf16=True,
+        use_opd=False,
+        context_parallel_size=1,
+        use_rollout_sampling_replay=False,
+        use_rollout_entropy=False,
+        use_rollout_indexer_replay=False,
+        custom_tis_function_path=None,
+        kl_coef=0.0,
+    )
+    batch = {
+        "tokens": [[1, 2, 3, 4], [5, 6, 7]],
+        "total_lengths": [4, 3],
+        "response_lengths": [3, 2],
+        "loss_masks": [[1, 0, 1], torch.ones(2, dtype=torch.int)],
+    }
+    stream.post_process_rollout_data(args, batch)
+    sparse, dense = batch["response_indices"]
+    assert all(mask.is_meta for mask in batch["loss_masks"])
+    assert sparse.is_meta and sparse.numel() == 2 and dense is None

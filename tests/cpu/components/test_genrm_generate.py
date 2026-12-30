@@ -22,6 +22,12 @@ def test_genrm_http_limits(monkeypatch):
     with pytest.raises(ValueError, match="pool capacity"):
         _genrm_http_limits(2049)
 
+    monkeypatch.setenv("GENRM_HTTP_MAX_CONNECTIONS", "512")
+    assert _genrm_http_limits(256).max_keepalive_connections == 512
+    monkeypatch.setenv("GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS", "513")
+    with pytest.raises(ValueError, match="KEEPALIVE"):
+        _genrm_http_limits(256)
+
     monkeypatch.setenv("GENRM_HTTP_MAX_CONNECTIONS", "3072")
     monkeypatch.setenv("GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS", "256")
     limits = _genrm_http_limits(3072)

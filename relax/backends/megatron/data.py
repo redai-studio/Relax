@@ -1114,7 +1114,6 @@ def get_batch(
 
     if replay_mm:
         bind_mm_replay_batch(batch, model_chunk)
-        batch.pop("mm_replay_positions", None)
 
     # Dynamic CP: forward_only merged its per-sample outputs back to full-length
     # responses (dynamic_cp_merge_output), so rollout_data stores full fields.
@@ -1856,6 +1855,7 @@ def log_rollout_data(
                 "loss_masks",
                 "response_indices",
                 "mm_replay_positions",
+                "mm_replay_tokens_cpu",
                 "sample_indices",
                 "dataset_ids",
                 "sft_metric_groups",
@@ -2162,7 +2162,7 @@ def move_tensors_to_device(data: Any, device: torch.device, *, non_blocking: boo
         # Sampling replay also selects CSR rows on CPU before building its GPU mask.
         return {
             k: v
-            if k in ("grid_thws", *SAMPLING_MASK_FIELDS)
+            if k in ("grid_thws", "mm_replay_tokens_cpu", *SAMPLING_MASK_FIELDS)
             else move_tensors_to_device(v, device, non_blocking=non_blocking)
             for k, v in data.items()
         }
