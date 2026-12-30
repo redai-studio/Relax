@@ -62,6 +62,20 @@ class GlmLoopProvider(GLM5ModelProvider):
             if not hasattr(layers, "GatheredWeightLinear"):
                 raise ValueError("GLM-5.4 weight gather requires the GLM Flash Megatron patch")
             self._relax_tp_weight_gather = True
+        if is_sft_mode(args) and Envs.RELAX_GLM54_MOE_REPLAY:
+            validate_fused_projections(args)
+            if (
+                args.recompute_granularity != "full"
+                or args.moe_token_dispatcher_type != "flex"
+                or args.moe_flex_dispatcher_backend != "deepep"
+                or not args.moe_grouped_gemm
+                or not args.moe_permute_fusion
+                or args.moe_use_grouped_tensor
+                or args.moe_virtual_expert_load_balance
+                or self.expert_tensor_parallel_size != 1
+            ):
+                raise ValueError("GLM-5.4 MoE replay requires full recomputation, DeepEP and fused TE grouped experts")
+            self._relax_moe_reuse = True
         args.needs_cpu_image_grid = self.vision_dp_when_tp and self.tensor_model_parallel_size > 1
         args.hybrid_layer_pattern = self.hybrid_layer_pattern
 

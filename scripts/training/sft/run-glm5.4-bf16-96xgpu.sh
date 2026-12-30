@@ -6,6 +6,7 @@
 # Export NCCL_IB_GID_INDEX and NVSHMEM_IB_GID_INDEX if the fabric requires a specific GID.
 # FlashMLA accelerates the 64-head query shards on supported GPUs.
 # Set RELAX_GLM54_SHARED_EXPERT_WEIGHT_GATHER=1 with the GLM Flash Megatron patch from PR #1120.
+# RELAX_GLM54_MOE_REPLAY=1 skips the checkpoint tail with the GLM Flash DeepEP replay patch.
 # MODEL_DIR=... DATA_DIR=... SAVE_DIR=... RAY_JOBS_ADDRESS=... SAVE_INTERVAL=0 \
 #   bash scripts/training/sft/run-glm5.4-bf16-96xgpu.sh
 

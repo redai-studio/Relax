@@ -2,7 +2,9 @@
 
 """GLM-5.4 BF16 on Megatron's split DSA/FFN stack with stage-local recurrence."""
 
-from contextlib import nullcontext
+from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from copy import copy
 from typing import Any
 
@@ -203,10 +205,26 @@ class LoopAttention(DSAttention):
         return out.squeeze(1) if kwargs["x"].ndim == 2 else out
 
 
+@contextmanager
+def replay_moe_tail(hidden: Tensor) -> Iterator[None]:
+    """Keep the GLM Flash expert adjoints without caching a discarded checkpoint output."""
+    from megatron.core.transformer.moe.fused_a2a import _combine_scope
+
+    # The checkpoint ends in a residual add. Its derivative does not use the
+    # combined value. Shared experts add in place, so use a writable buffer.
+    output = hidden.new_zeros((hidden.shape[0], hidden.shape[-1]))
+    token = _combine_scope.set((deque([output]), True))
+    try:
+        yield
+    finally:
+        _combine_scope.reset(token)
+
+
 class LoopStack(GLMHybridStack):
     def __init__(self, config: Any, *args: Any, **kwargs: Any) -> None:
         super().__init__(config, *args, **kwargs)
         self.offload_inputs = Envs.RELAX_GLM54_CHECKPOINT_CPU_OFFLOAD
+        self.replay_experts = getattr(config, "_relax_moe_reuse", False)
         owns_loop = config.pipeline_model_parallel_size == 1 or not (self.pre_process or self.post_process)
         self.loop_gates = nn.ModuleList(
             nn.Linear(config.hidden_size, 1, dtype=config.params_dtype) for _ in range(2 if owns_loop else 0)
@@ -243,12 +261,15 @@ class LoopStack(GLMHybridStack):
                 state = copy(packed)
                 state.prefix_kv = kv
                 for offset in (0, 1):
-                    x, _ = self.layers[2 * index + offset](
-                        hidden_states=x,
-                        attention_mask=attention_mask,
-                        packed_seq_params=state,
-                        padding_mask=padding_mask,
-                    )
+                    layer = self.layers[2 * index + offset]
+                    replay = self.replay_experts and self.training and offset == 1 and torch.is_grad_enabled()
+                    with replay_moe_tail(x) if replay else nullcontext():
+                        x, _ = layer(
+                            hidden_states=x,
+                            attention_mask=attention_mask,
+                            packed_seq_params=state,
+                            padding_mask=padding_mask,
+                        )
                 if start <= index < end and kv is None:
                     return x, state.first_kv
                 return x
