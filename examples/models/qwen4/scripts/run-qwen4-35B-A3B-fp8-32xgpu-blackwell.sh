@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-# Qwen4-35B-A3B 128K image-text SFT on 4 x 8 Blackwell GPUs (SM103). DDP, EP8, MTP1, GBS512.
+# Qwen4-35B-A3B image-text SFT on 4 x 8 Blackwell GPUs (SM103). DDP, MTP1, default EP8.
+# Example: CONTEXT_LENGTH=1m CP=8 MAX_TOKENS_PER_GPU=131072 GBS=512 bash "$script"
 # FP8 HYBRID for GDN projections, QSA projections and MoK routed experts. Shared experts stay in BF16.
 # Use the CUDA 13 Blackwell image with MoK and matching TE 2.18 and Megatron patches on all workers.
 # Set MODEL_DIR, DATA_DIR, SAVE_DIR and MEGATRON to shared paths. Set RAY_JOBS_ADDRESS for submission.
@@ -27,8 +28,52 @@ if (( $# > 1 )) || [[ $# == 1 && "${1:-}" != --check ]]; then
     exit 2
 fi
 
-PROJECT_NAME="${PROJECT_NAME:-Relax/sft/qwen4-128k-fp8}"
-export EXP_NAME="${EXP_NAME:-qwen4-35b-a3b-128k-ddp-fp8-32gpu}"
+# Context sets the sequence limit only. Set the parallelism and token budget independently.
+CONTEXT_LENGTH="${CONTEXT_LENGTH:-128k}"
+CP="${CP:-1}"
+EP="${EP:-8}"
+GBS="${GBS:-512}"
+MAX_TOKENS_PER_GPU="${MAX_TOKENS_PER_GPU:-131072}"
+MAX_PADDED_ROWS="${MAX_PADDED_ROWS:-0}"
+ENABLE_LPT="${ENABLE_LPT:-0}"
+ENABLE_SELECTIVE_LOGITS="${ENABLE_SELECTIVE_LOGITS:-0}"
+
+# Accept a token count or a binary K/M suffix. Normalize equivalent lengths for checkpoint names.
+if [[ ! "${CONTEXT_LENGTH,,}" =~ ^([1-9][0-9]*)([km]?)$ ]]; then
+    echo "Expected CONTEXT_LENGTH in tokens or with a K/M suffix." >&2
+    exit 2
+fi
+SEQ_LENGTH="${BASH_REMATCH[1]}"
+case "${BASH_REMATCH[2]}" in
+    k) SEQ_LENGTH=$((SEQ_LENGTH * 1024)) ;;
+    m) SEQ_LENGTH=$((SEQ_LENGTH * 1024 * 1024)) ;;
+esac
+if (( SEQ_LENGTH % 1024 == 0 )); then CONTEXT_LENGTH="$((SEQ_LENGTH / 1024))k"; fi
+if [[ ! "$CP" =~ ^(1|2|4|8)$ || ! "$EP" =~ ^[1-9][0-9]*$ || ! "$GBS" =~ ^[1-9][0-9]*$ ||
+      ! "$MAX_TOKENS_PER_GPU" =~ ^[1-9][0-9]*$ || ! "$MAX_PADDED_ROWS" =~ ^(0|[1-9][0-9]*)$ ||
+      ! "$ENABLE_LPT" =~ ^[01]$ || ! "$ENABLE_SELECTIVE_LOGITS" =~ ^[01]$ ]]; then
+    echo "Expected CP=1/2/4/8, positive EP, GBS and MAX_TOKENS_PER_GPU, nonnegative MAX_PADDED_ROWS and 0/1 switches." >&2
+    exit 2
+fi
+DP=$((32 / CP))
+if (( GBS % DP != 0 || (MAX_PADDED_ROWS > 0 && MAX_PADDED_ROWS < SEQ_LENGTH) )); then
+    echo "GBS must be divisible by DP=$DP. MAX_PADDED_ROWS must be 0 or at least $SEQ_LENGTH." >&2
+    exit 2
+fi
+if (( MAX_TOKENS_PER_GPU % 4096 != 0 || MAX_TOKENS_PER_GPU * CP < SEQ_LENGTH )); then
+    echo "MAX_TOKENS_PER_GPU must be a multiple of 4096 and cover $SEQ_LENGTH tokens across CP=$CP." >&2
+    exit 2
+fi
+DP_BALANCE=kk
+if (( ENABLE_LPT )); then DP_BALANCE=lpt; fi
+
+PROJECT_NAME="${PROJECT_NAME:-Relax/sft/qwen4-${CONTEXT_LENGTH}-fp8}"
+default_name="qwen4-35b-a3b-${CONTEXT_LENGTH}-ddp-fp8-32gpu"
+if [[ "$CP" != 1 || "$GBS" != 512 ]]; then
+    default_name+="-cp${CP}-gbs${GBS}"
+fi
+if [[ "$EP" != 8 ]]; then default_name+="-ep${EP}"; fi
+export EXP_NAME="${EXP_NAME:-$default_name}"
 TRAIN_STEPS="${TRAIN_STEPS:-${NUM_STEPS:-10}}"
 # Keep checkpoint I/O out of the short benchmark. Choose a positive interval for resumable training.
 SAVE_INTERVAL="${SAVE_INTERVAL:-0}"
@@ -119,7 +164,7 @@ ENV_ARGS=(
     "QWEN38_WORKSPACE=${RELAX}"
 
     # CUDA, communication and compilation
-    CUDA_DEVICE_MAX_CONNECTIONS=32
+    "CUDA_DEVICE_MAX_CONNECTIONS=${QWEN38_CUDA_DEVICE_MAX_CONNECTIONS:-32}"
     MKL_NUM_THREADS=24
     NCCL_NVLS_ENABLE=0
     NVLINK_DOMAIN_SIZE=8
@@ -143,7 +188,7 @@ ENV_ARGS=(
     # GDN, hyper-connections and PLE
     FLA_CACHE_RESULTS=1
     QWEN38_PLE_CPU_OFFLOAD=1
-    QWEN38_PLE_INPUT_HALO_CP=0
+    "QWEN38_PLE_INPUT_HALO_CP=${QWEN38_PLE_INPUT_HALO_CP:-0}"
     QWEN38_PLE_INPUT_HALO_TRANSPORT=halo
     RELAX_CP4_FLASH_QLA=1
     RELAX_FLA_CONV_NB_MODE=none
@@ -156,7 +201,7 @@ ENV_ARGS=(
     RELAX_QWEN38_HC_TRITON_MIX=1
     RELAX_QWEN38_PLE_CP_FUSED_CONV=0
     RELAX_QWEN38_PLE_FUSED_CONV=1
-    RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS=0
+    "RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS=${RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS:-0}"
     RELAX_QWEN38_PLE_STREAMED=0
 
     # Sparse attention and DoSA
@@ -165,7 +210,7 @@ ENV_ARGS=(
     QWEN38_DOSA_VARIANT=boundary
     RELAX_QSA_EXACT_FRESH_MODE=ordinal-full
     RELAX_QWEN38_QSA_COMMUNITY_BACKEND=mixed
-    RELAX_QWEN38_QSA_CP=0
+    "RELAX_QWEN38_QSA_CP=$((CP > 1))"
     RELAX_QWEN38_QSA_CPU_LAYOUT=1
     RELAX_QWEN38_QSA_CP_TP_SELECTOR=0
     RELAX_QWEN38_QSA_FIXED_POOL=0
@@ -198,7 +243,9 @@ ENV_ARGS=(
     RELAX_SFT_FUSED_LINEAR_CE=1
     RELAX_SFT_MTP_ACCEPTANCE_METRICS=0
     RELAX_SFT_RESIDENT_PARAM_OVERLAP=0
-    RELAX_SFT_SELECTIVE_LOGITS=1
+    "RELAX_SFT_SELECTIVE_LOGITS=${RELAX_SFT_SELECTIVE_LOGITS:-1}"
+    "RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS=$ENABLE_SELECTIVE_LOGITS"
+    "RELAX_SFT_MAX_PADDED_ROWS=$MAX_PADDED_ROWS"
     RELAX_SKIP_NONFINITE_GRAD=0
 )
 for key in TE_SOURCE FLASHINFER_CUBIN_DIR GLOO_SOCKET_IFNAME NCCL_SOCKET_IFNAME NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME; do
@@ -269,9 +316,9 @@ PRECISION_ARGS=(
 PARALLEL_ARGS=(
     --tensor-model-parallel-size 1
     --pipeline-model-parallel-size 1
-    --context-parallel-size 1
+    --context-parallel-size "$CP"
     --linear-cp-mode headwise
-    --expert-model-parallel-size 8
+    --expert-model-parallel-size "$EP"
     --expert-tensor-parallel-size 1
     --pipeline-model-parallel-layout 'Et*40mL'
     --moe-token-dispatcher-type alltoall
@@ -279,15 +326,15 @@ PARALLEL_ARGS=(
     --colocate
     --no-rope-fusion
     --sft-chunked-logits
-    --sft-logits-chunk-size 32768
+    --sft-logits-chunk-size "${SFT_LOGITS_CHUNK_SIZE:-32768}"
     --recompute-granularity full
-    --recompute-method uniform
-    --recompute-num-layers 2
+    --recompute-method "${RECOMPUTE_METHOD:-uniform}"
+    --recompute-num-layers "${RECOMPUTE_NUM_LAYERS:-2}"
     --no-offload-train
     --empty-unused-memory-level 0
     --moe-router-fusion
     --moe-megakernel-backend mok
-    --moe-megakernel-backend-config '{"shared_expert_mode":"native","fixed_num_local_tokens":131072}'
+    --moe-megakernel-backend-config "{\"shared_expert_mode\":\"native\",\"fixed_num_local_tokens\":$MAX_TOKENS_PER_GPU}"
 )
 
 CKPT_ARGS=(
@@ -304,7 +351,7 @@ if [[ "$SAVE_INTERVAL" != 0 ]]; then
     CKPT_ARGS+=(
         --save "${ckpt_dir}"
         --save-interval "${SAVE_INTERVAL}"
-        --max-actor-ckpt-to-keep 2
+        --max-actor-ckpt-to-keep "${MAX_ACTOR_CKPT_TO_KEEP:-2}"
     )
 fi
 
@@ -318,42 +365,46 @@ SFT_ARGS=(
     --sft-invalid-multimodal-strategy skip
     --sft-oversize-strategy skip
     --calculate-per-token-loss
-    --rollout-max-context-len 131072
-    --global-batch-size 512
-    --rollout-batch-size 512
+    --rollout-max-context-len "$SEQ_LENGTH"
+    --global-batch-size "$GBS"
+    --rollout-batch-size "$GBS"
     --n-samples-per-prompt 1
     --micro-batch-size 1
-    --seq-length 131072
+    --seq-length "$SEQ_LENGTH"
     --use-dynamic-batch-size
-    --max-tokens-per-gpu 131072
+    --max-tokens-per-gpu "$MAX_TOKENS_PER_GPU"
     --data-pad-size-multiplier 4096
     --per-rank-fetch
-    --sft-prefetch-num-workers 16
+    --sft-prefetch-num-workers "${SFT_PREFETCH_NUM_WORKERS:-16}"
     --sft-train-data-prefetch
     --freeze-vision-model
     --freeze-vision-projection
     --freeze-params-name-list '(^|\.)per_layer_embedding\.|self_attention\.indexer\.' 'ple[.]ple_embedding[.]weight$'
     --enable-mtp-training
     --mtp-num-layers 1
-    --mtp-loss-scaling-factor 0.1
+    --mtp-loss-scaling-factor "${MTP_LOSS_SCALING_FACTOR:-0.1}"
     --mtp-detach-paths none
     --multimodal-keys '{"image":"images"}'
-    --image-max-token-num 128
+    --image-max-token-num "${IMAGE_MAX_TOKEN_NUM:-128}"
     --sft-packing-strategy binpack
+    --sft-dp-balance-strategy "$DP_BALANCE"
 )
 if [[ "$EVAL_SIZE" != none ]]; then
-    SFT_ARGS+=(--eval-size "$EVAL_SIZE" --eval-interval 100)
+    SFT_ARGS+=(
+        --eval-size "$EVAL_SIZE"
+        --eval-interval "${EVAL_INTERVAL:-100}"
+    )
 fi
 
 OPTIMIZER_ARGS=(
     --optimizer adam
-    --lr 2e-5
+    --lr "${LR:-2e-5}"
     --lr-decay-style cosine
-    --lr-decay-iters 200
-    --min-lr 2e-6
-    --lr-warmup-fraction 0.05
+    --lr-decay-iters "${LR_DECAY_ITERS:-200}"
+    --min-lr "${MIN_LR:-2e-6}"
+    --lr-warmup-fraction "${LR_WARMUP_FRACTION:-0.05}"
     --lr-warmup-init 0
-    --weight-decay 0.1
+    --weight-decay "${WEIGHT_DECAY:-0.1}"
     --adam-beta1 0.9
     --adam-beta2 0.98
     --adam-eps 1e-8
@@ -364,7 +415,7 @@ OPTIMIZER_ARGS=(
 )
 
 MISC_ARGS=(
-    --seed 9714
+    --seed "${SEED:-9714}"
     --attention-dropout 0.0
     --hidden-dropout 0.0
     --attention-softmax-in-fp32
@@ -396,14 +447,18 @@ if [[ "$PROFILE" == 1 ]]; then
     )
 fi
 
-TRAIN_CMD=(
-    python -m relax.entrypoints.train
+RESOURCE_ARGS=(
     --resource '{"sft":[1,0],"actor":[1,32]}'
     --actor-num-nodes 4
     --actor-num-gpus-per-node 8
     --sft-max-in-flight-steps 4
     --sft-tq-timeout-minutes 120
     --num-data-storage-units 2
+)
+
+TRAIN_CMD=(
+    python -m relax.entrypoints.train
+    "${RESOURCE_ARGS[@]}"
     "${MODEL_ARGS[@]}"
     "${CKPT_ARGS[@]}"
     "${SFT_ARGS[@]}"

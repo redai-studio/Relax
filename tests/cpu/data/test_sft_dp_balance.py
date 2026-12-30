@@ -88,6 +88,18 @@ def test_controller_sampler_selection_and_batch_contract():
     assert sum(lengths[i] for i in right) == 253 * 1024
 
 
+def test_lpt_reserves_rows_for_padded_binpack(monkeypatch):
+    # The initial split is [86, 1] and [51, 34, 1, 1]. The second rank needs
+    # three padded packs, so the first rank must receive one more sample.
+    monkeypatch.setenv("RELAX_SFT_MAX_PADDED_ROWS", "100")
+    sampler = LptSampler(dp_size=2, capacity=100, strategy="binpack")
+    partition = Partition(dict(enumerate([86, 51, 34, 1, 1, 1])))
+    left, _ = sampler(list(range(6)), 3, "sft_train", "padded", dp_rank=0, partition=partition)
+    right, _ = sampler([], 3, "sft_train", "padded", dp_rank=1)
+    assert len(left) == len(right) == 3
+    assert sorted(left + right) == list(range(6))
+
+
 def test_lpt_topology_switch_uses_active_packing_budget():
     args = Namespace(
         sft_updates={"parallel_topology": {"timeout": 30}},

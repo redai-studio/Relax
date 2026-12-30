@@ -1,6 +1,6 @@
 # Qwen4
 
-128K 低精度微调见 [Blackwell SFT](#blackwell-sft)。
+可配置上下文长度的低精度微调见 [Blackwell SFT](#blackwell-sft)。
 
 ## Qwen4 RL
 
@@ -125,9 +125,23 @@ bash examples/models/qwen4/scripts/run-qwen4-35B-A3B-openr1mm-fp8-16xh800.sh
 
 ## Blackwell SFT
 
-Qwen4-35B-A3B 的 128K 图文脚本使用 4 台 8 卡 SM103、DDP、分布式 Adam、TP1、PP1、CP1、EP8、DP32、MTP1 和 GBS 512。每两层一组做全层重算。GDN 和 QSA 投影使用 FP8 HYBRID，共享专家保持 BF16。
+Qwen4-35B-A3B 图文脚本使用 4 台 8 卡 SM103、DDP、分布式 Adam、TP1、PP1 和 MTP1。GDN 和 QSA 投影使用 FP8 HYBRID，共享专家保持 BF16。
 
-路由专家使用 MoK FP8 HYBRID。使用本分支的 CUDA 13 Blackwell 镜像、带补丁的 Megatron、TE 2.18 和 MoK。指定所有节点可访问的绝对路径。`MEGATRON` 下要有 `megatron/core` 和 `megatron/bridge`。数据集应包含 `messages` 和 `images`，单图上限 128 个 token。训练跳过无效或超长样本，使用 binpack 装箱。离线 FlashInfer 缓存可设置 `FLASHINFER_CUBIN_DIR`。
+`CONTEXT_LENGTH` 只设置序列和样本长度上限，接受 token 数或 K、M 后缀，如 `262144`、`256k`、`1m`。各项默认值独立，切换长度时需要自行指定并行、显存预算和优化开关。
+
+| 参数                                                                | 默认值                        | 用途                                                                                     |
+| ------------------------------------------------------------------- | ----------------------------- | ---------------------------------------------------------------------------------------- |
+| `CONTEXT_LENGTH`                                                    | `128k`                        | 上下文上限                                                                               |
+| `CP`、`EP`、`GBS`                                                   | `1`、`8`、`512`               | GBS 须为 DP（32 / CP）的正整数倍                                                         |
+| `MAX_TOKENS_PER_GPU`                                                | `131072`                      | 每卡 token 预算，同时用于 MoK 工作区。须为 4096 的倍数，乘以 CP 后须覆盖上下文上限       |
+| `MAX_PADDED_ROWS`                                                   | `0`                           | 限制 CP 切分前的文档数乘以最长对齐文档长度，0 关闭                                       |
+| `ENABLE_LPT`                                                        | `0`                           | 0 使用 KK，1 使用 LPT，需要支持 `partition_fn` 的 TransferQueue 和配套 Megatron 路由补丁 |
+| `ENABLE_SELECTIVE_LOGITS`                                           | `0`                           | 控制图文样本是否参与选择性 logits，依赖总开关 `RELAX_SFT_SELECTIVE_LOGITS`（默认 1）     |
+| `QWEN38_PLE_INPUT_HALO_CP`、`RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS` | `0`、`0`                      | 分别设置 PLE Halo 通信和分块行数                                                         |
+| `RECOMPUTE_METHOD`、`RECOMPUTE_NUM_LAYERS`                          | `uniform`、`2`                | 全层重计算的方法和层数                                                                   |
+| `LR`、`MIN_LR`、`LR_DECAY_ITERS`、`SEED`                            | `2e-5`、`2e-6`、`200`、`9714` | 学习率、最低学习率、衰减步数和随机种子                                                   |
+
+路由专家使用 MoK FP8 HYBRID。使用本分支的 CUDA 13 Blackwell 镜像、带补丁的 Megatron、TE 2.18 和 MoK。指定所有节点可访问的绝对路径。`MEGATRON` 下要有 `megatron/core` 和 `megatron/bridge`。数据集应包含 `messages` 和 `images`，单图上限由 `IMAGE_MAX_TOKEN_NUM` 指定，默认 128 个 token。训练跳过无效或超长样本，使用 binpack 装箱。离线 FlashInfer 缓存可设置 `FLASHINFER_CUBIN_DIR`。
 
 ```bash
 export MODEL_DIR="$qwen4_hf_model"
@@ -137,6 +151,10 @@ export MEGATRON="$patched_megatron_root"
 scripts=examples/models/qwen4/scripts
 script="$scripts/run-qwen4-35B-A3B-fp8-32xgpu-blackwell.sh"
 
+# 显式指定一组 1M 参数。更改数据或训练配置时请使用新的 EXP_NAME。
+export CONTEXT_LENGTH=1m CP=8 EP=8 GBS=512 MAX_TOKENS_PER_GPU=131072
+export MAX_PADDED_ROWS=2097152 ENABLE_LPT=1 ENABLE_SELECTIVE_LOGITS=1
+export QWEN38_PLE_INPUT_HALO_CP=1 RELAX_QWEN38_PLE_POINTWISE_CHUNK_ROWS=32768
 DRY_RUN=1 bash "$script"
 bash "$script" --check
 export RAY_JOBS_ADDRESS="$verified_ray_jobs_address"
@@ -145,8 +163,8 @@ bash "$script"
 
 `DRY_RUN=1` 输出完整参数，`--check` 按训练进程的 Python 路径检查本地是否能找到 Megatron Core、Bridge、Transformer Engine 和 MoK，并检查模型配置与数据路径。该检查不加载 CUDA 扩展，也不验证远端节点。默认训练 10 步，开启 ClearML，关闭 profiler、调优日志和定期保存。通过 `TRAIN_STEPS`、`PROJECT_NAME`、`EXP_NAME` 和 `CLEARML` 调整。设置 `PROFILE=1 PROFILE_UPDATE=5` 可采集第 5 次更新。`RAY_NO_WAIT=1` 只等待提交，完整日志请通过 Ray Job ID 查询。
 
-默认 `EVAL_SIZE=none`，全部数据用于训练，至少需要 512 条记录。设置 `EVAL_SIZE=512` 时，先留出 512 条，每 100 步评测一次。即使只跑 10 步也要至少 1,024 条记录。复现旧版脚本的实验或从其检查点续训时，请显式设置 `EVAL_SIZE=512`，保持相同的训练样本和顺序。
+默认 `EVAL_SIZE=none`，全部数据用于训练，至少需要 GBS 条记录。设置 `EVAL_SIZE=512` 时，先留出 512 条，每隔 `EVAL_INTERVAL` 步评测一次（默认 100 步）。GBS 为 512 时，即使只跑 10 步也要至少 1,024 条记录。复现旧版脚本的实验或从其检查点续训时，请显式设置 `EVAL_SIZE=512`，保持相同的训练样本和顺序。
 
-`SAVE_INTERVAL` 设为正数时，脚本在 `$SAVE_DIR/$EXP_NAME/checkpoints` 保存最近两个检查点。恢复时使用相同的实验名、输出根目录、并行配置和数据划分，`TRAIN_STEPS` 为目标总步数。
+`SAVE_INTERVAL` 设为正数时，脚本在 `$SAVE_DIR/$EXP_NAME/checkpoints` 保留最近 `MAX_ACTOR_CKPT_TO_KEEP` 个检查点（默认 2 个）。恢复时使用相同的实验名、输出根目录、并行配置和数据划分，`TRAIN_STEPS` 为目标总步数。
 
 Qwen4 的 TP1 投影布局和 MoK 选择条件在 `relax/models/qwen4/precision.py`。Attention 投影使用 `relax/backends/megatron/fp8/`，路由专家通过 `relax/backends/megatron/mok_grad.py` 获取梯度缓冲区。

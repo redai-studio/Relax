@@ -43,6 +43,16 @@ def test_archived_binpack_count_membership_and_dummy_padding(data_module):
     assert all(sum(lengths[index] for index in part) <= 20 for part in padded)
 
 
+def test_binpack_bounds_padded_rows_before_cp(data_module, monkeypatch):
+    # The tokens fit in one pack, but the padded input would take 3 * 80 rows.
+    monkeypatch.setenv("RELAX_SFT_MAX_PADDED_ROWS", "160")
+    packs, dummy = data_module._get_seqlen_partitions_with_dummy_padding(
+        [10, 80, 10], 2, 100, packing_strategy="binpack"
+    )
+    assert not dummy
+    assert packs == [[0, 1], [2]]
+
+
 def test_explicit_balanced_matches_default(data_module):
     lengths = [4, 3, 5, 5, 11, 14, 12, 14, 14, 15, 6, 2]
     assert data_module._get_seqlen_partitions_with_dummy_padding(
