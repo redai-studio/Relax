@@ -2482,6 +2482,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="Replay SGLang's truncated sampling support when scoring tokens with the Megatron actor.",
             )
             parser.add_argument(
+                "--sampling-replay-compact-logprobs",
+                action="store_true",
+                help="Compute policy log-probabilities over saved candidates with --use-rollout-sampling-replay. "
+                "Keep full-vocabulary entropy. Use dense scoring for entropy gradients or chunked responses.",
+            )
+            parser.add_argument(
                 "--routing-replay-allow-mismatch",
                 action="store_true",
                 default=False,

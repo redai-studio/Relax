@@ -1733,6 +1733,7 @@ def _sampling_gloo_worker(rank, rendezvous, direct, replayed):
             eps_clip_high=0.2,
             log_probs_chunk_size=-1,
             sampling_replay_vocab_size=8,
+            sampling_replay_compact_logprobs=False,
             custom_pg_loss_reducer_function_path=None,
             opd_loss_coef=0.0,
             opd_token_selection="student_sampled",

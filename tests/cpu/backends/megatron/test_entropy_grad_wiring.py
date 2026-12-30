@@ -351,6 +351,7 @@ def test_sampling_replay_dump_preserves_conditional_logprob_and_gradient(monkeyp
         log_probs_chunk_size=-1,
         opd_log_prob_top_k=0,
         sampling_replay_vocab_size=4,
+        sampling_replay_compact_logprobs=False,
         use_rollout_sampling_replay=True,
         save_debug_rollout_data=str(tmp_path / "rollout.pt"),
     )
@@ -409,6 +410,7 @@ def test_sampling_replay_bshd_contiguous_cp(monkeypatch, cp_rank, response_rows,
         log_probs_chunk_size=-1,
         opd_log_prob_top_k=0,
         sampling_replay_vocab_size=258,
+        sampling_replay_compact_logprobs=False,
     )
     # The target identifies its response row; the other candidate identifies the sample.
     targets = torch.arange(256)
