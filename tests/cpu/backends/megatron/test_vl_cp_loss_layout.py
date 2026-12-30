@@ -269,6 +269,54 @@ def test_contiguous_allgather_layout_is_preserved_without_bridge_metadata(monkey
     assert chunks[1][1].tolist() == [12, 13, 14, 15]
 
 
+def test_global_thd_fp8_attention_matches_rollout_response_shards(monkeypatch: pytest.MonkeyPatch) -> None:
+    from relax.utils.data import stream_dataloader
+
+    args = Namespace(
+        train_backend="megatron",
+        qkv_format="thd",
+        loss_type="policy_loss",
+        advantage_estimator="grpo",
+        rollout_temperature=1.0,
+        allgather_cp=False,
+        global_packed_thd_cp=True,
+        uses_unsplit_forward=True,
+        fp8_target_modules=["attention"],
+        qwen38_sft_mok_packing=False,
+        use_opd=False,
+        use_rollout_indexer_replay=False,
+    )
+    monkeypatch.setattr(data, "get_args", lambda: args)
+    monkeypatch.setattr(data.mpu, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(data.mpu, "get_context_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(stream_dataloader.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
+
+    # With 48 physical rows, rank 1 owns [12, 36), including every predictor in [28, 36).
+    for rank in range(2):
+        monkeypatch.setattr(data.mpu, "get_context_parallel_rank", lambda r=rank: r)
+        batch = {
+            "tokens": [torch.arange(37), torch.arange(100, 137)],
+            "total_lengths": [37, 37],
+            "response_lengths": [8, 8],
+            "loss_masks": [[1] * 8, [1] * 8],
+            "rollout_log_probs": [list(range(-28, -36, -1)), list(range(-128, -136, -1))],
+        }
+        stream_dataloader.post_process_rollout_data(args, batch)
+        packed = data.get_batch(iter([(batch, None)]), list(batch))
+        responses = loss_module.get_responses(
+            packed["tokens"].float().unsqueeze(-1),
+            args=args,
+            unconcat_tokens=packed["unconcat_tokens"],
+            total_lengths=packed["total_lengths"],
+            response_lengths=packed["response_lengths"],
+            padded_total_lengths=packed["padded_total_lengths"],
+            cp_output_is_zigzag=packed["cp_output_is_zigzag"],
+        )
+        for i, ((predictors, labels), old) in enumerate(zip(responses, packed["rollout_log_probs"], strict=True)):
+            torch.testing.assert_close(predictors.flatten(), -old)
+            assert labels.tolist() == (list(range(100 * i + 29, 100 * i + 37)) if rank else [])
+
+
 @pytest.mark.parametrize("cp_size,linear_cp_mode", [(1, "chunkwise"), (2, "headwise"), (4, "chunkwise")])
 def test_glm_packed_batch_matches_unsplit_next_token_loss(monkeypatch, cp_size, linear_cp_mode):
     monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", "1")
@@ -279,6 +327,7 @@ def test_glm_packed_batch_matches_unsplit_next_token_loss(monkeypatch, cp_size, 
         advantage_estimator="grpo",
         rollout_temperature=1.0,
         global_packed_thd_cp=True,
+        qwen38_sft_mok_packing=False,
         enable_mtp_training=False,
         sft_chunked_logits=True,
         linear_cp_mode=linear_cp_mode,
@@ -436,7 +485,7 @@ def test_glm_packed_cp_excludes_alignment_padding_from_moe_aux_loss(monkeypatch)
     except (ImportError, AttributeError) as exc:
         pytest.skip(f"Requires the pinned GLM Bridge runtime: {exc}")
 
-    args = Namespace(global_packed_thd_cp=True, qkv_format="thd", loss_type="sft")
+    args = Namespace(global_packed_thd_cp=True, qwen38_sft_mok_packing=False, qkv_format="thd", loss_type="sft")
     monkeypatch.setattr(data, "get_args", lambda: args)
     monkeypatch.setattr(data.mpu, "get_tensor_model_parallel_world_size", lambda: 4)
     monkeypatch.setattr(data.mpu, "get_context_parallel_world_size", lambda: 2)

@@ -712,9 +712,8 @@ def get_batch(
         packed_seq_params = None
 
     elif global_packed_thd_cp:
-        # GLM Bridge consumes a single global THD row. Keep one physical
-        # layout for the Bridge, rank-local tokens, and the external SFT loss.
-        align_size = 2 * cp_size * mpu.get_tensor_model_parallel_world_size()
+        # Bridge output and rollout log probabilities must use the same document boundaries.
+        align_size = vl_cp_document_alignment(args, mpu.get_tensor_model_parallel_world_size(), cp_size)
         valid_lengths = [t.numel() for t in tokens]
         padded_lengths = [padded_document_length(length, align_size) for length in valid_lengths]
         padded_tokens = [

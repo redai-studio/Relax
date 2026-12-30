@@ -56,8 +56,18 @@ if [[ ! "$CP" =~ ^(1|2|4|8)$ || ! "$EP" =~ ^[1-9][0-9]*$ || ! "$GBS" =~ ^[1-9][0
     exit 2
 fi
 DP=$((32 / CP))
-if (( GBS % DP != 0 || (MAX_PADDED_ROWS > 0 && MAX_PADDED_ROWS < SEQ_LENGTH) )); then
-    echo "GBS must be divisible by DP=$DP. MAX_PADDED_ROWS must be 0 or at least $SEQ_LENGTH." >&2
+if (( GBS % DP != 0 )); then
+    echo "GBS must be divisible by DP=$DP." >&2
+    exit 2
+fi
+# TP1 FP8 attention needs eight local rows per document when Bridge splits across CP.
+min_rows=$SEQ_LENGTH
+if (( CP > 1 )); then
+    alignment=$((8 * CP))
+    min_rows=$(((SEQ_LENGTH + alignment - 1) / alignment * alignment))
+fi
+if (( MAX_PADDED_ROWS > 0 && MAX_PADDED_ROWS < min_rows )); then
+    echo "MAX_PADDED_ROWS must be 0 or at least $min_rows for $SEQ_LENGTH tokens with CP=$CP." >&2
     exit 2
 fi
 if (( MAX_TOKENS_PER_GPU % 4096 != 0 || MAX_TOKENS_PER_GPU * CP < SEQ_LENGTH )); then
@@ -245,6 +255,7 @@ ENV_ARGS=(
     RELAX_SFT_RESIDENT_PARAM_OVERLAP=0
     "RELAX_SFT_SELECTIVE_LOGITS=${RELAX_SFT_SELECTIVE_LOGITS:-1}"
     "RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS=$ENABLE_SELECTIVE_LOGITS"
+    "RELAX_SFT_MAX_SAMPLE_TOKENS=$SEQ_LENGTH"
     "RELAX_SFT_MAX_PADDED_ROWS=$MAX_PADDED_ROWS"
     RELAX_SKIP_NONFINITE_GRAD=0
 )

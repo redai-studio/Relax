@@ -1135,6 +1135,41 @@ def _media_fetch_rows() -> list[dict]:
     ]
 
 
+def test_streaming_dataset_skips_expanded_sample_above_context_with_larger_budget(tmp_path: Path, monkeypatch):
+    path = tmp_path / "train.jsonl"
+    _write_jsonl(path, _media_fetch_rows())
+    monkeypatch.setenv("RELAX_SFT_MAX_SAMPLE_TOKENS", "4")
+    # The image processor expands a single placeholder to three or two tokens.
+    monkeypatch.setattr(
+        streaming_module,
+        "render_for_training",
+        lambda *args, **kwargs: (torch.tensor([1, 99, 2]), torch.tensor([0, 0, 1]), None),
+    )
+
+    def preprocess(sample, **kwargs):
+        ids = [1, 99, 99, 99, 2] if sample.metadata["row_index"] == 0 else [1, 99, 99, 2]
+        return ids, {"pixel_values": torch.zeros(1, 3, 2, 2)}
+
+    monkeypatch.setattr(streaming_module, "preprocess_multimodal", preprocess)
+    ds = SFTStreamingDataset(
+        str(path),
+        tokenizer=_FakeTokenizer(),
+        processor_pool=MagicMock(),
+        prompt_key="messages",
+        multimodal_keys={"image": "images"},
+        pad_token_ids={99},
+        capacity=8,
+        oversize_strategy="skip",
+        prefetch_max_cached=0,
+    )
+    try:
+        rows = ds.get_batch_by_indices([0, 1])
+        assert [row.source_idx for row in rows] == [1]
+        assert rows[0].loss_mask.tolist() == [0, 0, 0, 1]
+    finally:
+        ds.stop()
+
+
 def test_streaming_dataset_invalid_multimodal_defaults_to_error(tmp_path: Path):
     path = tmp_path / "train.jsonl"
     _write_jsonl(path, _invalid_image_url_rows()[:1])
