@@ -2297,6 +2297,16 @@ def _copy_kimi_experts(
             target.copy_(weight.T)
 
 
+def _kimi_load_targets(model: torch.nn.Module) -> Iterator[tuple[str, torch.Tensor]]:
+    # After EP, Turbo's state_dict() exports transposed, contiguous per-expert
+    # copies. Loading those would leave the packed DTensor parameters untouched.
+    yield from model.named_parameters()
+    for prefix, module in model.named_modules():
+        for name, buffer in module.named_buffers(recurse=False):
+            if name not in module._non_persistent_buffers_set:
+                yield (f"{prefix}.{name}" if prefix else name), buffer
+
+
 @torch.no_grad()
 def load_kimi_k31_weights_sharded(model: torch.nn.Module, checkpoint: str) -> None:
     """Read local Kimi HF shards, including BF16 and packed MXFP4 expert
@@ -2317,7 +2327,7 @@ def load_kimi_k31_weights_sharded(model: torch.nn.Module, checkpoint: str) -> No
             return files[shard].get_slice(key)
 
         # Include persistent buffers, excluding regenerated vision state such as time_weight.
-        for name, param in model.state_dict(keep_vars=True).items():
+        for name, param in _kimi_load_targets(model):
             local = param
             offsets = (0,) * param.ndim
             if isinstance(param, DTensor):

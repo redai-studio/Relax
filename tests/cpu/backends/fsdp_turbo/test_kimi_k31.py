@@ -233,7 +233,12 @@ def _save_checkpoint(tmp_path, weights):
 
 
 def test_kimi_loads_mixed_expert_shards_and_zero_padded_decay(tmp_path) -> None:
-    model = nn.Module()
+    class ExportModel(nn.Module):
+        def state_dict(self, *args, **kwargs):
+            # Turbo's external export returns copies instead of live parameters.
+            return {name: value.clone() for name, value in super().state_dict(*args, **kwargs).items()}
+
+    model = ExportModel()
     model.moe = nn.Module()
     model.moe.experts = nn.Module()
     model.moe.experts.gate_up_proj = nn.Parameter(torch.empty(1, 32, 4))
