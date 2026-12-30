@@ -150,8 +150,19 @@ from .data import (
 )
 from .fsdp_pp_patch import check_fsdp_pp_checkpoint_support
 from .initialize import init, is_megatron_main_rank
-from .loss import compute_advantages_and_returns, get_log_probs_and_entropy, get_values
-from .model import flush_resident_sft_param_sync, forward_only, initialize_model_and_optimizer, save, train
+from .loss import (
+    compute_advantages_and_returns,
+    get_log_probs_and_entropy,
+    get_values,
+    use_response_only_fp32_logits,
+)
+from .model import (
+    flush_resident_sft_param_sync,
+    forward_only,
+    initialize_model_and_optimizer,
+    save,
+    train,
+)
 from .reference_integrity import (
     DPOReferenceIdentity,
     canonical_tensor_sha256,
@@ -2544,7 +2555,42 @@ class MegatronTrainRayActor(TrainRayActor):
     def finish_forward_metrics(self, rollout_id: int) -> None:
         log_perf_data_fwd(self.args, rollout_id)
 
-    def _hybrid_forward_subbatch(self, sub_batch: RolloutBatch, *, replay_region=None, replay_cache=None) -> None:
+    def _can_reuse_initial_reference(self) -> bool:
+        """Only identical snapshots and inputs can share the first log-prob forward."""
+        args = self.args
+        if args.keep_old_actor or args.use_rollout_logprobs or args.use_rollout_entropy or is_lora_enabled(args):
+            return False
+        tags = self.weights_backuper.backup_tags
+        actor = self.weights_backuper.get("actor") if "actor" in tags else {}
+        ref = self.weights_backuper.get("ref") if "ref" in tags else {}
+
+        def matches(x: torch.Tensor, y: torch.Tensor) -> bool:
+            # DTensor equality can issue a world collective for each parameter.
+            # Pipeline stages can own different counts, so compare only local shards.
+            if x.shape != y.shape or getattr(x, "placements", None) != getattr(y, "placements", None):
+                return False
+            x, y = getattr(x, "_local_tensor", x), getattr(y, "_local_tensor", y)
+            return x.device == y.device and x.dtype == y.dtype and x.shape == y.shape and torch.equal(x, y)
+
+        same = (
+            "teacher" not in tags
+            and bool(actor)
+            and actor.keys() == ref.keys()
+            and all(matches(value, ref[key]) for key, value in actor.items())
+        )
+        agree = torch.tensor([same], dtype=torch.int32, device="cpu")
+        dist.all_reduce(agree, op=dist.ReduceOp.MIN, group=get_gloo_group())
+        return bool(agree[0])
+
+    def _hybrid_forward_subbatch(
+        self,
+        sub_batch: RolloutBatch,
+        *,
+        sort_by_length: bool = False,
+        reuse_reference: bool = False,
+        replay_region=None,
+        replay_cache=None,
+    ) -> None:
         """Run the ref/teacher/actor forward passes for a single hybrid sub-
         batch in place.
 
@@ -2552,6 +2598,9 @@ class MegatronTrainRayActor(TrainRayActor):
         identical log-probs before advantages are merged.
         """
         data_iterator, num_microbatches = get_data_iterator(self.args, self.model, sub_batch)
+        if sort_by_length and not self.args.use_dynamic_batch_size:
+            for iterator in data_iterator:
+                iterator.sort_forward_by_length(num_microbatches)
         # Separate iterator with larger token budget for ref/teacher log-probs (fallthrough mode).
         if self.args.use_dynamic_batch_size and self.args.log_probs_max_tokens_per_gpu != self.args.max_tokens_per_gpu:
             data_iterator_logprobs, num_microbatches_logprobs = get_data_iterator(
@@ -2586,6 +2635,12 @@ class MegatronTrainRayActor(TrainRayActor):
                 sub_batch.update(
                     self.compute_log_prob(data_iterator_logprobs, num_microbatches_logprobs, store_prefix="teacher_")
                 )
+
+            if reuse_reference:
+                # Keep the reference resident across minis. Phase 2 restores the actor once.
+                if mpu.is_pipeline_last_stage():
+                    sub_batch["log_probs"] = [x.clone() for x in sub_batch["ref_log_probs"]]
+                return
 
             # Actor forward
             self._switch_model("old_actor" if self.args.keep_old_actor else "actor")
@@ -2717,6 +2772,41 @@ class MegatronTrainRayActor(TrainRayActor):
         """
         if self.args.offload_train:
             self.wake_up()
+        args = self.args
+        kinds = rollout_kinds(args)
+        # Stateful forwards (routing replay, custom hooks and stochastic routing)
+        # must run in their original order, even if the parameter snapshots happen to match.
+        deterministic = (
+            use_response_only_fp32_logits(args)
+            and args.compute_advantages_and_returns
+            and self.rollout_data_postprocess is None
+            and not (kinds - {"mm_embedding"})
+            and not args.use_routing_replay
+            and not args.use_rollout_indexer_replay
+            and not args.use_critic
+            and not args.custom_megatron_before_log_prob_hook_path
+            and not args.custom_megatron_before_train_step_hook_path
+            and not args.custom_model_provider_path
+            and not args.attention_dropout
+            and not args.hidden_dropout
+            and not args.lora_dropout
+            and not args.fp8
+            and not getattr(args, "fp8_target_modules", None)
+            and not getattr(args, "fp4", None)
+            and not args.moe_input_jitter_eps
+            and not args.moe_router_force_load_balancing
+            and not getattr(args, "moe_router_force_biased", None)
+            and not args.moe_router_enable_expert_bias
+            and not args.moe_expert_capacity_factor
+            and not getattr(args, "dynamic_context_parallel", False)
+        )
+        # With MM replay the reference uses pixels and the actor uses rollout embeddings.
+        reuse_reference = deterministic and not kinds and rollout_id == 0 and self._can_reuse_initial_reference()
+        forward_subbatch = partial(
+            self._hybrid_forward_subbatch,
+            sort_by_length=deterministic,
+            reuse_reference=reuse_reference,
+        )
         logger.info(f"start to get rollout_id: {rollout_id} data from transfer queue for train_hybrid.")
         dp_size = mpu.get_data_parallel_world_size(with_context_parallel=False)
         plan = build_rollout_minibatch_plan(self.args, dp_size)
@@ -2729,7 +2819,6 @@ class MegatronTrainRayActor(TrainRayActor):
         def mark_rollout_mini_boundary(sub_batch: RolloutBatch) -> None:
             sub_batch[ROLLOUT_MINI_LOCAL_SAMPLE_COUNTS_KEY] = [len(sub_batch["total_lengths"])]
 
-        kinds = rollout_kinds(self.args)
         consumer = replay_data_manager.register_consumer(kinds) if kinds else None
         if self.args.debug_train_only:
             # Bypass the transfer queue and load the offline debug rollout dump
@@ -2748,7 +2837,7 @@ class MegatronTrainRayActor(TrainRayActor):
             )
             for sub_batch in self._split_rollout_batch(debug_data, debug_mini_row_counts):
                 mark_rollout_mini_boundary(sub_batch)
-                self._hybrid_forward_subbatch(sub_batch)
+                forward_subbatch(sub_batch)
                 collected_batches.append(sub_batch)
                 rollout_mini_local_sample_counts.append(len(sub_batch["total_lengths"]))
         else:
@@ -2801,7 +2890,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
                 # Forward passes on this sub-batch (small memory footprint)
                 mark_rollout_mini_boundary(sub_batch)
-                self._hybrid_forward_subbatch(sub_batch, **replay_options)
+                forward_subbatch(sub_batch, **replay_options)
                 collected_batches.append(sub_batch)
                 rollout_mini_local_sample_counts.append(len(sub_batch["total_lengths"]))
 
@@ -2847,6 +2936,8 @@ class MegatronTrainRayActor(TrainRayActor):
             self._train_policy_batch(
                 rollout_id, rollout_data, data_iterator, num_microbatches, rewindable=consumer is None
             )
+            rollout_data.pop("response_indices", None)
+            rollout_data.pop("mm_replay_positions", None)
             self.prof.step(rollout_id=rollout_id)
 
         train_dump_utils.save_debug_train_data(

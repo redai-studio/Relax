@@ -271,7 +271,8 @@ def test_log_rollout_data_creates_collective_stats_on_training_device(monkeypatc
 
     monkeypatch.setattr(data_module.torch, "tensor", capture_tensor)
     monkeypatch.setattr(data_module.dist, "all_reduce", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(data_module, "gather_log_data", lambda *_args, **_kwargs: None)
+    reported = {}
+    monkeypatch.setattr(data_module, "gather_log_data", lambda name, args, step, metrics, *_: reported.update(metrics))
     monkeypatch.setattr(data_module, "maybe_padded_total_lengths", lambda *_args, **_kwargs: None)
 
     args = Namespace(
@@ -291,11 +292,13 @@ def test_log_rollout_data_creates_collective_stats_on_training_device(monkeypatc
         "total_lengths": [4, 6],
         "response_lengths": [2, 3],
         "loss_masks": loss_masks,
+        "mm_replay_tokens_cpu": [torch.arange(2, 10, 2), torch.arange(6)],
     }
 
     data_module.log_rollout_data(rollout_id=0, args=args, rollout_data=rollout_data)
 
     assert requested_devices == ["training-device"]
+    assert "total_lengths" in reported and "mm_replay_tokens_cpu" not in reported
 
 
 def test_concat_rollout_batches_preserves_order_and_scalar_metadata(monkeypatch):

@@ -1912,6 +1912,15 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="SGLang reasoning parser for agentic rollout.",
             )
             parser.add_argument(
+                "--agentic-pre-reward-filter-path",
+                type=str,
+                default=None,
+                help=(
+                    "Optional training group filter (args, samples) before per-sample reward. "
+                    "Wait for all sessions before scoring. May return an awaitable."
+                ),
+            )
+            parser.add_argument(
                 "--agentic-custom-advantage-path",
                 type=str,
                 default=None,

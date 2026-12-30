@@ -199,7 +199,8 @@ class _EnvsMeta(type):
 
 class Envs(metaclass=_EnvsMeta):
     # ------------- GenRM -------------
-    GENRM_SERVE_MAX_ONGOING_REQUESTS = EnvProperty("GENRM_SERVE_MAX_ONGOING_REQUESTS", int, 256)
+    GENRM_SERVE_MAX_ONGOING_REQUESTS = EnvProperty("GENRM_SERVE_MAX_ONGOING_REQUESTS", int, 256, propagate=True)
+    GENRM_HTTP_MAX_CONNECTIONS = EnvProperty("GENRM_HTTP_MAX_CONNECTIONS", int, 2048, propagate=True)
     GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS = EnvProperty(
         "GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS", int, 2048, propagate=True
     )
