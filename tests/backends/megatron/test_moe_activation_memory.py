@@ -3,7 +3,11 @@
 """Real TE MoE and native scheduled activation offload on CUDA."""
 
 import os
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
 from contextlib import nullcontext
+from pathlib import Path
 
 import pytest
 import torch
@@ -27,13 +31,46 @@ def model_parallel(tmp_path_factory):
         dist.destroy_process_group()
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or os.environ.get("NVTE_CPU_OFFLOAD_V1") != "1",
-    reason="requires CUDA and NVTE_CPU_OFFLOAD_V1=1 before importing Transformer Engine",
-)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="TE MoE activation offload requires CUDA")
+def test_real_moe_schedule_memory_and_gradients(tmp_path, record_property):
+    # TE reads the offload flag at import. Share one fresh interpreter and NCCL group across all eight cases.
+    env = dict(os.environ, NVTE_CPU_OFFLOAD_V1="1", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+    env.pop("PYTEST_ADDOPTS", None)
+    report = tmp_path / "moe.xml"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            str(Path(__file__).resolve()),
+            "-o",
+            "python_functions=check_real_moe_schedule_memory_and_gradients",
+            "-o",
+            "junit_family=xunit1",
+            f"--junitxml={report}",
+            "-v",
+            "--tb=short",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+
+    # Keep per-case measurements in the outer CI report, and reject a partial or skipped matrix.
+    cases = ET.parse(report).findall(".//testcase")
+    assert len(cases) == 8, output
+    for case in cases:
+        assert case.find("skipped") is None, output
+        for prop in case.findall("properties/property"):
+            record_property(f"{case.attrib['name']}.{prop.attrib['name']}", prop.attrib["value"])
+
+
 @pytest.mark.parametrize("mode", ["recompute", "moe-recompute", "offload", "recompute-offload"])
 @pytest.mark.parametrize("empty_experts", [False, True])
-def test_real_moe_schedule_memory_and_gradients(model_parallel, mode, empty_experts, record_property):
+def check_real_moe_schedule_memory_and_gradients(model_parallel, mode, empty_experts, record_property):
     # Must be set before importing TE in a fresh test process.
     assert os.environ.get("NVTE_CPU_OFFLOAD_V1") == "1"
     from megatron.core.models.gpt import GPTModel
@@ -208,7 +245,8 @@ def test_real_moe_schedule_memory_and_gradients(model_parallel, mode, empty_expe
             if model is actual and "offload" in mode:
                 summary = PipelineOffloadManager.get_instance().offload_summary_bytes
                 record_property("offload_bytes", summary)
-                total = torch.tensor(summary.get("expert_fc1", 0), device="cuda", dtype=torch.long)
+                # Megatron groups expert_fc1 and moe_act into one transfer when both are enabled.
+                total = torch.tensor(summary.get("fused_group_mlp", 0), device="cuda", dtype=torch.long)
                 dist.all_reduce(total, group=dist.group.WORLD)
                 assert total.item() > 0
         for (name, param), (_, expected) in zip(actual.named_parameters(), reference.named_parameters(), strict=True):
