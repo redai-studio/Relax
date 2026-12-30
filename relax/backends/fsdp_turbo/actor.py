@@ -125,8 +125,29 @@ def _concat_rollout_batches(batches: list[dict]) -> dict:
     return merged
 
 
+def _device_timing_event(device: torch.device) -> Any | None:
+    """Create an accelerator timing event, or None on CPU / without an Event API.
+
+    Same usage as the straggler integration (relax/utils/straggler/
+    relax_integration.py): the events record on the current stream and are only
+    read after the step's existing host sync points drained it.
+    """
+    if device.type == "cpu":
+        return None
+    device_module = getattr(torch, device.type, None)
+    event = getattr(device_module, "Event", None)
+    return None if event is None else event(enable_timing=True)
+
+
 class FSDPTurboTrainRayActor(TrainRayActor):
     """Synchronous SFT/GRPO trainer over an FSDPTurbo-wrapped HF model."""
+
+    # Pending device span of the async old-log-prob recompute as
+    # (rollout_id, start_event, end_event, host_sec), set in _train_rl and
+    # reconciled once actor_train closed; None unless a recompute ran on an
+    # accelerator. The rollout_id ties the span to its own step: one left over
+    # from a failed step must not be reconciled against the next one.
+    _log_probs_device_span: tuple | None = None
 
     def init(
         self,
@@ -769,6 +790,16 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         if "train_wait" in Timer().start_time:
             Timer().end("train_wait")
         Timer().start("train")
+        # A failed step bypasses the perf logger's read-and-reset, so its
+        # completed log_probs interval and actor_train segment survive into
+        # this step; drop the stale accumulations (reset keeps every other
+        # timer) so a recompute-less step does not report the failed step's
+        # recompute or train segment as its own. No-op after a clean step:
+        # the perf logger already cleared them. The actor_train reset runs
+        # before the half-open guard below: a step that failed inside the
+        # recompute already closed its first segment into the accumulator.
+        Timer().reset("log_probs")
+        Timer().reset("actor_train")
 
         # actor_train covers only fwd/bwd/optimizer, excluding checkpoint, weight sync, and eval;
         # close it before the perf logger snapshots and resets timers.
@@ -844,7 +875,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         metrics["lr"] = float(self.optimizer.param_groups[0]["lr"])
 
         # Exclude checkpoint, weight sync, and eval from actor_train.
-        Timer().end("actor_train")
+        actor_train_sec = Timer().end("actor_train")
+        self._reconcile_log_probs_device_span(rollout_id, actor_train_sec)
 
         is_train_done = (rollout_id + 1) == self.args.num_rollout
         self._turbo_profiler.finish_step(last_step=is_train_done)
@@ -893,6 +925,37 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         # --distributed-timeout-minutes, and the other ranks must not block
         # in the Gloo gather while it runs.
         self._await_final_evaluation(rollout_id)
+
+    def _reconcile_log_probs_device_span(self, rollout_id: int, actor_train_sec: float) -> None:
+        """Move async device time the wall-clock log_probs timer missed.
+
+        The recompute forward keeps executing on the device after the
+        wall-clock interval closed; the pending tail is drained by the first
+        sync inside the restarted actor_train interval (consistency all-reduce,
+        float(grad_norm)), which inflates actor_train and deflates
+        log_probs_time. Device events around the recompute measure the true
+        span; the overflow beyond the host interval is moved back, capped at
+        what the closed actor_train interval can give up. This runs without a
+        hot-path sync: end_event.synchronize() returns immediately here because
+        actor_train already closed after the step's own sync points.
+        """
+        span = self._log_probs_device_span
+        self._log_probs_device_span = None
+        if span is None:
+            return
+        span_rollout_id, start_event, end_event, host_sec = span
+        if span_rollout_id != rollout_id:
+            # A span left over from a failed step (worker reuse after the
+            # external Actor.train already reported success=False) must not
+            # be reconciled against this step's actor_train interval.
+            return
+        end_event.synchronize()
+        device_sec = start_event.elapsed_time(end_event) / 1000.0
+        overflow = min(max(0.0, device_sec - host_sec), actor_train_sec)
+        if overflow <= 0.0:
+            return
+        Timer().add("log_probs", overflow)
+        Timer().add("actor_train", -overflow)
 
     def _prefetch_optimizer_states(self, module, grad_output) -> None:
         window = self._prefetch_window
@@ -1031,15 +1094,37 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             logger.info(
                 f"[fsdp_turbo] rollout={rollout_id}: recomputing old log-probs ({len(microbatches)} microbatches)"
             )
-            rollout_data["log_probs"] = compute_rollout_log_probs(
-                self.turbo,
-                rollout_data,
-                microbatches,
-                device,
-                temperature=self.args.rollout_temperature,
-                routing_replay=self._routing_replay,
-                rollout_id=rollout_id,
+            # The recompute is forward-only inference, not training: split it out of
+            # actor_train into its own "log_probs" interval (Megatron parity) so
+            # perf/actor_train_tflops/mfu stay compute-only; the full-step "train"
+            # window still covers it, so perf/step_time is unchanged. The forward
+            # is enqueued asynchronously, so the wall-clock interval stops at
+            # enqueue while the tail still executes on the device; device events
+            # measure the true span and the overflow is moved back from
+            # actor_train once it closes (_reconcile_log_probs_device_span).
+            Timer().end("actor_train")
+            start_event = _device_timing_event(device)
+            if start_event is not None:
+                start_event.record()
+            host_started = time.time()
+            with timer("log_probs"):
+                rollout_data["log_probs"] = compute_rollout_log_probs(
+                    self.turbo,
+                    rollout_data,
+                    microbatches,
+                    device,
+                    temperature=self.args.rollout_temperature,
+                    routing_replay=self._routing_replay,
+                    rollout_id=rollout_id,
+                )
+            host_sec = time.time() - host_started
+            end_event = _device_timing_event(device)
+            if end_event is not None:
+                end_event.record()
+            self._log_probs_device_span = (
+                None if start_event is None else (rollout_id, start_event, end_event, host_sec)
             )
+            Timer().start("actor_train")
             logger.info(f"[fsdp_turbo] rollout={rollout_id}: old log-probs done")
 
         consistency_shifts = None
