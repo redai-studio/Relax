@@ -73,3 +73,28 @@ def test_glm_loop_rotary_writes_only_the_selected_mla_rows() -> None:
     actual = rope_and_cache(query, q_rot, kv, k_rot, *rope, bank, slots)
     torch.testing.assert_close(actual, packed, rtol=0, atol=0)
     torch.testing.assert_close(bank, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+    reason="GLM Loop uses FlashMLA training targets on SM90",
+)
+def test_glm_loop_indexer_target_uses_full_flashmla_denominator() -> None:
+    from relax.models.glm_loop.indexer import indexer_target
+
+    flash_mla = pytest.importorskip("flash_mla")
+    torch.manual_seed(17)
+    query = torch.randn(2, 64, 576, device="cuda", dtype=torch.bfloat16)
+    key = torch.randn(262, 576, device="cuda", dtype=torch.bfloat16)
+    indices = torch.full((2, 256), -1, device="cuda", dtype=torch.int32)
+    indices[:, :131] = torch.arange(1, 262, 2, device="cuda")
+    scale = 256**-0.5
+    _, _, lse = flash_mla.flash_mla_sparse_fwd(query, key[:, None], indices[:, None], scale, d_v=512, attn_sink=None)
+
+    # The first query spans two tiles. The second is packing padding with a valid attention output.
+    indices[1].fill_(-1)
+    actual = indexer_target(query, key, indices, lse, scale)
+    scores = query[0].float() @ key[1::2].float().T * scale
+    expected = torch.zeros_like(actual)
+    expected[0, :131] = scores.softmax(-1).sum(0)
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)

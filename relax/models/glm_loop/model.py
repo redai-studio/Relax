@@ -155,7 +155,7 @@ class _SparseMLA(torch.autograd.Function):
     """Preserve FlashMLA slot order and compact only the cuDNN backward input."""
 
     @staticmethod
-    def forward(ctx: Any, query: Tensor, key: Tensor, indices: Tensor, scale: float) -> Tensor:
+    def forward(ctx: Any, query: Tensor, key: Tensor, indices: Tensor, scale: float) -> tuple[Tensor, Tensor]:
         from flash_mla import flash_mla_sparse_fwd
 
         q = query.squeeze(0).contiguous()
@@ -167,10 +167,12 @@ class _SparseMLA(torch.autograd.Function):
         out, _, lse = flash_mla_sparse_fwd(q, kv, slots.unsqueeze(1), scale, d_v=512, attn_sink=None)
         ctx.save_for_backward(q, kv, slots, out, lse)
         ctx.scale = scale
-        return out.unsqueeze(0)
+        ctx.mark_non_differentiable(lse)
+        ctx.set_materialize_grads(False)
+        return out.unsqueeze(0), lse
 
     @staticmethod
-    def backward(ctx: Any, grad_output: Tensor) -> tuple[Tensor, Tensor, None, None]:
+    def backward(ctx: Any, grad_output: Tensor, _grad_lse: None) -> tuple[Tensor, Tensor, None, None]:
         from megatron.core.transformer.experimental_attention_variant.dsa_cudnn_kernels import (
             _compact_valid_topk_indices,
             _run_sparse_attention_backward,
@@ -214,7 +216,9 @@ class LoopAttention(DSAttention):
                 return
             self.cudnn_backward = callable(flash_mla_sparse_fwd) and hasattr(DSA, "sparse_attention_backward_wrapper")
 
-    def _select_rows(self, query: Tensor, key: Tensor, packed: Any, x: Tensor, qr: Tensor) -> Tensor | None:
+    def _select_rows(
+        self, query: Tensor, key: Tensor, packed: Any, x: Tensor, qr: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor] | None:
         group = self.query_group
         count = query.size(1)
         start = group.rank() * count
@@ -258,11 +262,20 @@ class LoopAttention(DSAttention):
             indices = torch.nn.functional.pad(indices, (0, pad), value=-1)
             logits = torch.nn.functional.pad(logits, (0, pad))
         valid = (indices >= 0) & packed.real_token_mask_q[rows, None]
-        target = sparse_indexer_target_interface(
-            query[0].detach(), key[:, 0, 0].detach(), indices.masked_fill(~valid, -1), self.softmax_scale
-        )
+        return indices.masked_fill(~valid, -1), logits, valid
+
+    def _indexer_loss(
+        self, query: Tensor, key: Tensor, lse: Tensor | None, indices: Tensor, logits: Tensor, valid: Tensor
+    ) -> Tensor:
+        coeff = self.config.dsa_indexer_loss_coeff
+        if lse is None:
+            target = sparse_indexer_target_interface(query, key, indices, self.softmax_scale)
+        else:
+            from .indexer import indexer_target
+
+            target = indexer_target(query, key, indices, lse, self.softmax_scale)
         kl = SparseIndexerKLLoss.apply(target, logits, valid)
-        loss = tensor_parallel.reduce_from_tensor_model_parallel_region(kl, group=group) * coeff
+        loss = tensor_parallel.reduce_from_tensor_model_parallel_region(kl, group=self.query_group) * coeff
         DSAIndexerLossLoggingHelper.save_loss_to_tracker(
             loss=loss, raw_loss=loss / coeff, layer_number=self.layer_number, num_layers=self.config.num_layers
         )
@@ -281,7 +294,8 @@ class LoopAttention(DSAttention):
         query, _ = dsa_layout.ensure_sbhd(query, "query")
         key, _ = dsa_layout.ensure_sbhd(key, "key")
         holder = self._get_index_share_topk_holder(packed)
-        loss = None
+        selection = None
+        lse = None
         local_queries = kwargs.get("local_queries", False)
         if group is not None:
             rows, _, heads, dim = query.shape
@@ -292,7 +306,7 @@ class LoopAttention(DSAttention):
                 local_rows = rows // group.size()
                 query = tensor_parallel.all_to_all_hp2sp(query.flatten(1), group).view(1, local_rows, -1, dim)
             if packed.prefix_kv is None and not self.skip_topk:
-                loss = self._select_rows(query, key, packed, kwargs["x"], kwargs["qr"])
+                selection = self._select_rows(query, key, packed, kwargs["x"], kwargs["qr"])
         indices = holder[self.source_layer]
         if packed.prefix_kv is not None:
             row_start = group.rank() * indices.size(1) if group is not None else 0
@@ -305,7 +319,7 @@ class LoopAttention(DSAttention):
                 raise RuntimeError("GLM-5.4 requires TileLang absorbed sparse attention")
         else:
             if self.cudnn_backward:
-                latent = _SparseMLA.apply(query, key, indices, self.softmax_scale)
+                latent, lse = _SparseMLA.apply(query, key, indices, self.softmax_scale)
             else:
                 latent = sparse_attention(
                     query,
@@ -319,7 +333,8 @@ class LoopAttention(DSAttention):
             else:
                 latent = tensor_parallel.all_to_all_sp2hp(latent.flatten(2).squeeze(0), group).view(rows, 1, heads, -1)
         out = torch.einsum("sbhc,hdc->sbhd", latent, kwargs["up_v_weight"]).flatten(2)
-        if loss is not None:
+        if selection is not None:
+            loss = self._indexer_loss(query[0].detach(), key[:, 0, 0].detach(), lse, *selection)
             out = DSAIndexerLossAutoScaler.apply(out, loss)
         return out.squeeze(1) if kwargs["x"].ndim == 2 else out
 
