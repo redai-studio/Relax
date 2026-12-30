@@ -114,7 +114,7 @@ RESUME=1 LOAD_DIR="$SAVE_DIR/reference" EXP_NAME=resumed SAVE_INTERVAL=180 NUM_S
   bash scripts/training/sft/run-qwen38-512k-cp.sh --ckpt-step 179
 ```
 
-Without `LOAD_DIR`, resume reads `$SAVE_DIR/$EXP_NAME`. The entrypoint checks the checkpoint tracker and `recipe-config.json`, requiring matching model, data, optimizer, parallelism, training horizon and feature settings. Save interval, output locations and checkpoint step may change. Fresh runs reject existing checkpoints; a separate resume destination must also have no checkpoints. Set paths through `SAVE_DIR`, `LOAD_DIR` and `EXP_NAME`; extra `--load` / `--save` arguments are rejected.
+Without `LOAD_DIR`, resume reads `$SAVE_DIR/$EXP_NAME`. The launcher restores the backend and projection chunk size from `recipe-config.json`. Explicit `QWEN38_BACKEND_PROFILE` and `--log-probs-chunk-size` settings take precedence. Keep model, data, optimizer and parallelism consistent with the original run. Use a fresh `EXP_NAME` to write to a separate directory.
 
 Resume enables `--use-checkpoint-opt_param-scheduler` and uses native checkpoint recovery for model, optimizer, LR/WD schedule and data position.
 

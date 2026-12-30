@@ -114,7 +114,7 @@ RESUME=1 LOAD_DIR="$SAVE_DIR/reference" EXP_NAME=resumed SAVE_INTERVAL=180 NUM_S
   bash scripts/training/sft/run-qwen38-512k-cp.sh --ckpt-step 179
 ```
 
-省略 `LOAD_DIR` 时从 `$SAVE_DIR/$EXP_NAME` 恢复。入口校验 checkpoint tracker 和 `recipe-config.json`，保持模型、数据、优化器、并行、训练总步数及功能开关一致；允许修改保存间隔、输出位置和恢复步数。新训练遇到已有 checkpoint 会拒绝隐式恢复；独立恢复输出目录也不能已有 checkpoint。路径通过 `SAVE_DIR`、`LOAD_DIR` 和 `EXP_NAME` 设置，不接受附加 `--load` / `--save`。
+省略 `LOAD_DIR` 时从 `$SAVE_DIR/$EXP_NAME` 恢复。入口从 `recipe-config.json` 读取后端和投影块大小，显式指定的 `QWEN38_BACKEND_PROFILE` 和 `--log-probs-chunk-size` 优先。请沿用原任务的模型、数据、优化器和并行配置。需要单独保存时，指定新的 `EXP_NAME`。
 
 恢复自动启用 `--use-checkpoint-opt_param-scheduler`，模型、优化器、LR/WD 计划和数据位置使用原生 checkpoint 恢复。
 

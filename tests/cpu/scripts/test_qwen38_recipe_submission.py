@@ -215,48 +215,46 @@ def test_node_discovery_and_submission_share_ray_address(tmp_path, script, core_
         assert json.loads(probe_capture.read_text())["address"] == core_address
 
 
-@pytest.mark.parametrize(
-    "profile,changed_settings",
-    [
-        ("qwen38-length", {"NUM_STEPS": "210"}),
-        ("native", {"OPTIMIZER": "muon"}),
-        ("native", {"USE_MXFP8": "1"}),
-    ],
-)
-def test_recipe_resume_rejects_changed_training_configuration_before_submission(tmp_path, profile, changed_settings):
-    executable = tmp_path / "bin/ray"
-    executable.parent.mkdir()
-    executable.write_text(
-        "#!/usr/bin/env python3\nimport os\nfrom pathlib import Path\n"
-        "with Path(os.environ['CAPTURE_RAY']).open('a') as stream: stream.write('submitted\\n')\n"
-    )
-    executable.chmod(0o755)
-    capture = tmp_path / "submitted.txt"
-    settings = dict(
-        DRY_RUN="0",
-        QWEN38_BACKEND_PROFILE=profile,
-        NUM_STEPS="200",
-        SAVE_INTERVAL="100",
-        CAPTURE_RAY=str(capture),
-        PATH=str(executable.parent) + os.pathsep + os.environ["PATH"],
-    )
-    created = run_recipe(tmp_path, EXP_NAME="source", **settings)
-    assert created.returncode == 0, created.stderr
+@pytest.mark.parametrize("profile", ["native", "mok-fsdp-bf16"])
+def test_recipe_resume_uses_projection_instead_of_legacy_ppl_size(tmp_path, profile):
     source = tmp_path / "save/source"
-    # Only a recipe identity fixture: no model checkpoint is created or loaded.
-    manifest = source / "recipe-config.json"
-    original = manifest.read_bytes()
+    (source / "logs").mkdir(parents=True)
     (source / "latest_checkpointed_iteration.txt").write_text("99\n")
-    resumed = run_recipe(tmp_path, RESUME="1", LOAD_DIR=str(source), EXP_NAME="resumed", **settings)
-    assert resumed.returncode == 0, resumed.stderr
-    assert capture.read_text().splitlines() == ["submitted", "submitted"]
-    changed = run_recipe(
-        tmp_path, RESUME="1", LOAD_DIR=str(source), EXP_NAME="rejected", **dict(settings, **changed_settings)
+    override = ["--log-probs-chunk-size=4096"]
+    argv = ["--sft-logits-chunk-size", "2048", *override]
+    legacy = {"extra_args": override}
+    if profile != "native":
+        legacy["profile"] = {"backend_profile": profile, "argv": argv}
+    (source / "recipe-config.json").write_text(json.dumps(legacy))
+    log = source / "logs/effective-config.json"
+    original = json.dumps({"argv": argv})
+    log.write_text(original)
+
+    resume = dict(RESUME="1", LOAD_DIR=str(source))
+    rejected = run_recipe(
+        tmp_path, **resume, EXP_NAME="source", DRY_RUN="0", extra=("--sft-logits-chunk-size=512",), PATH=os.defpath
     )
-    assert changed.returncode != 0 and "differs from the saved" in changed.stderr
-    assert capture.read_text().splitlines() == ["submitted", "submitted"]
-    assert not (tmp_path / "save/rejected").exists()
-    assert manifest.read_bytes() == original
+    assert rejected.returncode != 0 and "--log-probs-chunk-size" in rejected.stderr
+    assert log.read_text() == original
+
+    for extra in ((), ("--log-probs-chunk-size", "2048")):
+        result = run_recipe(tmp_path, **resume, EXP_NAME="target", extra=extra)
+        assert result.returncode == 0, result.stderr
+        args = json.loads(result.stdout)["argv"]
+        assert args.count("--log-probs-chunk-size") == 1
+        assert args[args.index("--log-probs-chunk-size") + 1] == "2048"
+
+
+@pytest.mark.parametrize("value,rows", [("512", 512), ("-1", 1024)])
+def test_recipe_resume_restores_effective_projection(tmp_path, value, rows):
+    submitted = capture_submission(tmp_path, EXP_NAME="source", extra=(f"--log-probs-chunk-size={value}",))
+    assert submitted[submitted.index("--log-probs-chunk-size") + 1] == value
+    source = tmp_path / "save/source"
+    (source / "latest_checkpointed_iteration.txt").write_text("99\n")
+    result = run_recipe(tmp_path, RESUME="1", LOAD_DIR=str(source), EXP_NAME="target")
+    assert result.returncode == 0, result.stderr
+    args = json.loads(result.stdout)["argv"]
+    assert int(args[args.index("--log-probs-chunk-size") + 1]) == rows
 
 
 @pytest.mark.parametrize("backend,should_submit", [("ddp", True), ("fsdp", False)])
