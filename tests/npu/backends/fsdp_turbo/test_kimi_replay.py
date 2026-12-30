@@ -27,7 +27,6 @@ def test_expert_fsdp_local_rejects_quoted_false(tmp_path: Path, inline: bool) ->
         load("false")
 
 
-@pytest.mark.xdist_group("npu")
 @pytest.mark.skipif(not hasattr(torch, "npu") or not torch.npu.is_available(), reason="Requires an Ascend NPU")
 @pytest.mark.parametrize("resident", [False, True])
 def test_router_replay_residency_is_independent_of_label(resident: bool) -> None:

@@ -68,7 +68,6 @@ def _check_gradients(rank: int, rendezvous: str) -> None:
         dist.destroy_process_group()
 
 
-@pytest.mark.xdist_group("npu")
 @pytest.mark.skipif(not hasattr(torch, "npu") or torch.npu.device_count() < 2, reason="Requires two Ascend NPUs")
 def test_custom_bf16_backward_fp32_reduction(tmp_path: Path) -> None:
     mp.spawn(_check_gradients, args=((tmp_path / "hccl").as_uri(),), nprocs=2)

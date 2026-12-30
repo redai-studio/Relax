@@ -24,7 +24,6 @@ def _check(actual, expected):
     assert (value - target).norm() <= 0.04 * target.norm().clamp_min(1e-9)
 
 
-@pytest.mark.xdist_group("npu")
 @pytest.mark.skipif(not hasattr(torch, "npu") or not torch.npu.is_available(), reason="Requires an Ascend NPU")
 @pytest.mark.parametrize("with_gate", [True, False])
 def test_qhc_shared_forward_and_backward(with_gate):
