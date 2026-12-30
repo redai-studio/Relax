@@ -446,6 +446,23 @@ def reload_process_groups(
     )
 
 
+def retire_process_groups(process_groups: Sequence[dist.ProcessGroup], *, metadata_group: dist.ProcessGroup) -> None:
+    """Permanently retire a layout, including registrations on nonmember ranks."""
+    registry = ReloadableProcessGroup.GROUPS.get(os.getpid(), [])
+    # MCore lists only local memberships. Reload must issue new_group in the
+    # same order everywhere, so retire the union of their registry positions.
+    local = {id(group) for group in process_groups}
+    indices = [i for i, group in enumerate(registry) if id(group) in local]
+    plans = [None] * dist.get_world_size(group=metadata_group)
+    dist.all_gather_object(plans, indices, group=metadata_group)
+    for index in sorted({i for plan in plans for i in plan}, reverse=True):
+        retired = registry.pop(index)
+        group = retired.group
+        if group is not None and group is not dist.group.WORLD and group in dist.distributed_c10d._world.pg_map:
+            dist.destroy_process_group(group)
+        retired.group = None
+
+
 def retain_process_groups(
     process_groups: Sequence[dist.ProcessGroup], *, metadata_group: dist.ProcessGroup
 ) -> tuple[ReloadableProcessGroup, ...] | None:

@@ -91,6 +91,10 @@ class RoleLifecycle:
             return session.read()["active_revision"]
         return self.revisions.get(role, 0)
 
+    def require_manual_control(self, role: str) -> None:
+        if role == "actor" and actor_replay(self.config):
+            raise ValueError("actor_replay only supports Actor reconfiguration and rollback, not manual stop/start")
+
     def reserve(self, role: str, action: str, expected: int | None = None, *, plan: bool = False) -> None:
         """Check all affected inboxes before marking any of them busy."""
         sessions = self._sessions(role)
@@ -204,7 +208,9 @@ class RoleLifecycle:
             if set(body) != {"target", "candidate", "expected_revision"} or not isinstance(candidate, dict):
                 raise ValueError("Expected a lifecycle candidate")
             rebuild = {}
-            if body["target"] != "role.lifecycle":
+            if body["target"] == "role.lifecycle":
+                self.require_manual_control(role)
+            else:
                 rebuild = plan_rebuild(self.config, role, body["target"], candidate, self.overrides.get(role, {}))
             if rebuild or candidate == {"action": "stop"}:
                 if phase != "running":

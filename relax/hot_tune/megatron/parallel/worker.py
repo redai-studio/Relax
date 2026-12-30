@@ -19,11 +19,10 @@ from megatron.core import mpu
 
 def _detach_training_hooks(chunks: list) -> None:
     from megatron.core.transformer.moe.moe_layer import MoELayer
-    from megatron.core.utils import get_model_config
 
-    # train() attaches bound DDP and optimizer methods to this shared config.
-    config = get_model_config(chunks[0])
-    config.grad_scale_func = config.no_sync_func = config.grad_sync_func = config.param_sync_func = None
+    from relax.backends.megatron.model import detach_training_callbacks
+
+    detach_training_callbacks(chunks)
 
     # The dispatcher's last routing probabilities retain a C++ autograd graph
     # whose AccumulateGrad hooks point back to DDP. GC alone cannot break it.
@@ -90,7 +89,7 @@ def release_training_state(actor: Any, *, keep_groups: bool = False) -> dict[str
             raise RuntimeError(f"Actor replay retained training state on one or more ranks: {retained_by_rank}")
         return dict(retained)
     if not keep_groups:
-        destroy_parallel_groups()
+        destroy_parallel_groups(actor.args.offload_train)
     torch.cuda.empty_cache()
     # Retire all tensors, but let the next CPU optimizer reuse the pinned blocks.
     if not getattr(actor.args, "optimizer_cpu_offload", False):
@@ -98,10 +97,15 @@ def release_training_state(actor: Any, *, keep_groups: bool = False) -> dict[str
     return {}
 
 
-def destroy_parallel_groups() -> None:
+def destroy_parallel_groups(offload_train: bool) -> None:
     # MCore's list contains None for WORLD. It destroys some Gloo groups itself.
     groups = tuple(mpu._global_process_group_list)
     mpu.destroy_model_parallel()
+    if offload_train:
+        from relax.utils.distributed_utils import get_gloo_group
+        from relax.utils.reloadable_process_group import retire_process_groups
+
+        retire_process_groups(groups, metadata_group=get_gloo_group())
     for group in reversed(groups):
         if group is not None and group is not dist.group.WORLD and group in dist.distributed_c10d._world.pg_map:
             dist.destroy_process_group(group)
@@ -141,7 +145,7 @@ def rebuild_training_state(actor: Any, args: Namespace) -> None:
     expected = parallel_layout(args)
     args.rank, args.world_size = actor._rank, actor._world_size
     args._sft_trial = ParallelTrial.from_args(args)
-    args.vocab_size = args.vocab_size or actor.tokenizer.vocab_size
+    actor._configure_vocab(args)
     if actor.args.optimizer_cpu_offload and not args.optimizer_cpu_offload:
         torch._C._host_emptyCache()
     actor.args = args
@@ -151,7 +155,7 @@ def rebuild_training_state(actor: Any, args: Namespace) -> None:
     started = time.monotonic()
     same_layout = group_sizes() == expected
     if not same_layout:
-        destroy_parallel_groups()
+        destroy_parallel_groups(args.offload_train)
     init(args, reuse_parallel_groups=same_layout)
     install_straggler_profiler(actor.role, args)
     # PP can move the last stage's logging rank into a different process.

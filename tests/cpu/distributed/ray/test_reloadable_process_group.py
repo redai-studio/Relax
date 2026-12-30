@@ -33,6 +33,20 @@ def _check_group(rendezvous, mode):
     dist.init_process_group("gloo", init_method="file://" + rendezvous, rank=0, world_size=1)
     try:
         native = dist.group.WORLD
+        if mode == "offload":
+            from relax.utils.reloadable_process_group import retire_process_groups
+
+            # Retire a real subgroup without touching a live control group.
+            subgroup = dist.new_group(ranks=[0], backend="gloo")
+            retired = ReloadableProcessGroup(subgroup, [0])
+            live = ReloadableProcessGroup(dist.new_group(ranks=[0], backend="gloo"), [0])
+            retire_process_groups([retired], metadata_group=native)
+            assert subgroup not in dist.distributed_c10d._world.pg_map
+            ReloadableProcessGroup.reload_process_groups(max_retries=1)
+            assert retired.group is None and live.group is not None
+            dist.all_reduce(torch.ones(1), group=live.group)
+            retire_process_groups([live], metadata_group=native)
+
         # Exercise the multi-rank NCCL selection branch using a real CPU group;
         # group creation itself is substituted because this is a CPU regression.
         dist.new_group = lambda *args, **kwargs: native

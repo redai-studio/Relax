@@ -348,6 +348,12 @@ def test_actor_replay_skips_checkpoint_and_waits_for_first_update(tmp_path):
     assert state.enter("actor", 0, 0)
     state.leave("actor")
     request = state.lifecycle_request
+    stop = dict(target="role.lifecycle", candidate={"action": "stop"}, expected_revision=0)
+    with pytest.raises(ValueError, match="actor_replay"):
+        request("actor", "plan", stop)
+    with pytest.raises(ValueError, match="actor_replay"):
+        state.control("actor", "stop")
+    assert state.control("actor")["phase"] == "running" and not state.paused
     body = dict(target="role.reconfigure", candidate={"pipeline_model_parallel_size": 2}, expected_revision=0)
     plan = request("actor", "plan", body)
     assert not request("actor", "status", plan)["plan"]["checkpoint_required"]

@@ -124,6 +124,8 @@ hot_tune:
 
 应用和回退都会丢弃训练进度。Rollout 保留进程，暂停采样并重置数据源，收到新权重后重新采样。自定义数据源需实现 `rewind_for_actor_replay`。同一批提示可能生成不同的回答。需要从 checkpoint 续训时保持 `actor_replay` 关闭。
 
+开启 `actor_replay` 后，Actor 只接受重配置及其回退，不能手动停止或启动。如果旧训练状态已释放而原地重建失败，需要重启作业。此时不要等待 `recovered`。
+
 从同一个训练步边界计时，`seconds.boundary_to_ready` 表示所有训练 rank 就绪，`boundary_to_resume` 表示允许继续采样。再次查询执行回执，等到 `boundary_to_update` 出现后再记录首次成功更新。
 
 [能力矩阵](./README.md) · [HTTP API](./http-api.md)

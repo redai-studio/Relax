@@ -169,7 +169,7 @@ class InferenceRecoveryState:
         request = self.lifecycle.prepare_request(role, action, body, key, phase=phase)
         if not isinstance(request, MaintenanceRequest):
             return request
-        self.control(role, request.action, identifier=request.identifier, expected=request.revision)
+        self._control(role, request.action, identifier=request.identifier, expected=request.revision)
         return self.lifecycle.record_request(request.identifier, action, body, request.plan)
 
     def replay_ready(self, step: int, ranks: list[dict]) -> None:
@@ -193,6 +193,11 @@ class InferenceRecoveryState:
     def control(
         self, role: str, action: str = "status", *, identifier: str | None = None, expected: int | None = None
     ) -> dict:
+        if action in ("stop", "start"):
+            self.lifecycle.require_manual_control(role)
+        return self._control(role, action, identifier=identifier, expected=expected)
+
+    def _control(self, role: str, action: str, *, identifier: str | None, expected: int | None) -> dict:
         """Serialize operator requests with admission and weight
         synchronization."""
         if self.hot_tune_mode == HotTuneMode.RUNTIME and action != "status":

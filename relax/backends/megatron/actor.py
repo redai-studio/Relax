@@ -662,13 +662,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 self.sleep()
             return start_rollout_id
 
-        if self.args.vocab_size is None:
-            self.args.vocab_size = self.tokenizer.vocab_size
-        text_config = getattr(self.hf_config, "text_config", self.hf_config)
-        if self.args.advantage_estimator == "score_centering":
-            self.args.score_centering_vocab_size = text_config.vocab_size
-        if self.args.use_rollout_sampling_replay:
-            self.args.sampling_replay_vocab_size = text_config.vocab_size
+        self._configure_vocab(self.args)
         self._init_weight_management(
             with_ref=with_ref,
             with_opd_teacher=with_opd_teacher,
@@ -731,6 +725,15 @@ class MegatronTrainRayActor(TrainRayActor):
         if restart_version is not None:
             self._restart_weight_sender().weight_version = restart_version
         return start_rollout_id
+
+    def _configure_vocab(self, args: Namespace) -> None:
+        if args.vocab_size is None:
+            args.vocab_size = self.tokenizer.vocab_size
+        text_config = getattr(self.hf_config, "text_config", self.hf_config)
+        if args.advantage_estimator == "score_centering":
+            args.score_centering_vocab_size = text_config.vocab_size
+        if args.use_rollout_sampling_replay:
+            args.sampling_replay_vocab_size = text_config.vocab_size
 
     def _init_weight_management(
         self, *, with_ref: bool, with_opd_teacher: bool, resumed_from_megatron: bool, loaded_rollout_id: int

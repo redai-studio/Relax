@@ -2321,6 +2321,12 @@ def should_disable_forward_pre_hook(args: Namespace) -> bool:
     )
 
 
+def detach_training_callbacks(model: Sequence[DDP]) -> None:
+    """Release bound methods installed by train() before retiring the model."""
+    config = get_model_config(model[0])
+    config.grad_scale_func = config.no_sync_func = config.grad_sync_func = config.param_sync_func = None
+
+
 @trace_model_train(step_arg="rollout_id", model_arg="model", get_args=get_args)
 def train(
     rollout_id: int,
