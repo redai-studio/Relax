@@ -151,10 +151,56 @@ class LoopSelfAttention(AbsorbedMLASelfAttention):
         return GatheredWeightLinear.apply(out, self.linear_proj.weight, group, "row"), None
 
 
+class _SparseMLA(torch.autograd.Function):
+    """Preserve FlashMLA slot order and compact only the cuDNN backward input."""
+
+    @staticmethod
+    def forward(ctx: Any, query: Tensor, key: Tensor, indices: Tensor, scale: float) -> Tensor:
+        from flash_mla import flash_mla_sparse_fwd
+
+        q = query.squeeze(0).contiguous()
+        kv = key.squeeze(1).contiguous()
+        slots = indices.squeeze(0).int().contiguous()
+        out, _, lse = flash_mla_sparse_fwd(q, kv, slots.unsqueeze(1), scale, d_v=512, attn_sink=None)
+        ctx.save_for_backward(q, kv, slots, out, lse)
+        ctx.scale = scale
+        return out.unsqueeze(0)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: Tensor) -> tuple[Tensor, Tensor, None, None]:
+        from megatron.core.transformer.experimental_attention_variant.dsa_cudnn_kernels import (
+            _compact_valid_topk_indices,
+            _run_sparse_attention_backward,
+        )
+
+        q, kv, slots, out, lse = ctx.saved_tensors
+        # The second pass appends valid local keys even after invalid prefix slots.
+        indices, lengths = _compact_valid_topk_indices(slots)
+        rows, heads, width = q.shape
+        dq, dkv = _run_sparse_attention_backward(
+            q_flat=q,
+            kv_flat=kv.squeeze(1),
+            attn_sink=q.new_full((heads,), -torch.inf, dtype=torch.float32),
+            global_idxs=indices.clamp_min_(0),
+            out_flat=out,
+            lse=lse,
+            topk_length=lengths,
+            softmax_scale=ctx.scale,
+            sq=rows,
+            b=1,
+            num_heads=heads,
+            d=width,
+            skv=kv.size(0),
+            grad_output=grad_output.contiguous(),
+        )
+        return dq.transpose(0, 1), dkv.unsqueeze(1), None, None
+
+
 class LoopAttention(DSAttention):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         per_token_kl = self.config.calculate_per_token_loss and self.config.dsa_indexer_use_sparse_loss
+        self.cudnn_backward = Envs.RELAX_GLM54_DSA_CUDNN_BWD
         self.query_group = self.pg_collection.tp if Envs.RELAX_GLM54_DSA_QUERY_SPLIT and per_token_kl else None
 
     def _select_rows(self, query: Tensor, key: Tensor, packed: Any, x: Tensor, qr: Tensor) -> Tensor | None:
@@ -244,13 +290,16 @@ class LoopAttention(DSAttention):
             if latent is None:
                 raise RuntimeError("GLM-5.4 requires TileLang absorbed sparse attention")
         else:
-            latent = sparse_attention(
-                query,
-                key.view(1, -1, 1, dim),
-                indices.view(1, local_rows, 1, -1).int(),
-                self.softmax_scale,
-                d_v=self.config.kv_lora_rank,
-            )
+            if self.cudnn_backward:
+                latent = _SparseMLA.apply(query, key, indices, self.softmax_scale)
+            else:
+                latent = sparse_attention(
+                    query,
+                    key.view(1, -1, 1, dim),
+                    indices.view(1, local_rows, 1, -1).int(),
+                    self.softmax_scale,
+                    d_v=self.config.kv_lora_rank,
+                )
             if local_queries:
                 latent = latent.transpose(0, 1)
             else:
