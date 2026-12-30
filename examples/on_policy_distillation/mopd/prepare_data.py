@@ -412,7 +412,7 @@ def _merge_and_shuffle(
         rows.append(groups[pick].iloc[cursor[pick]])
         cursor[pick] += 1
 
-    return pd.DataFrame(rows).reset_index(drop=True)
+    return pd.DataFrame(rows, columns=merged.columns).reset_index(drop=True)
 
 
 def _train_test_split(
