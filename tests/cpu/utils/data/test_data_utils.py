@@ -263,6 +263,21 @@ def test_check_sample_length_rejects_invalid_preencoded_prompts(token_ids, media
         data_utils.check_sample_length(sample, tokenize_characters, None, max_length=10)
 
 
+def test_filter_long_prompts_in_rollout_thread():
+    checked = []
+
+    def tokenizer(text, **kwargs):
+        checked.append(text)
+        return tokenize_characters(text)
+
+    samples = [Sample(prompt=prompt) for prompt in ["a", "too long", "bc"]]
+    with ThreadPoolExecutor(1) as pool:
+        filtered = pool.submit(data_utils.filter_long_prompts, samples, tokenizer, object(), 2).result(timeout=15)
+
+    assert [sample.prompt for sample in filtered] == ["a", "bc"]
+    assert checked == ["a", "too long", "bc"]
+
+
 @pytest.mark.parametrize("max_length", [1, 20])
 def test_filter_long_prompts_preserves_input_order(complete_prompt_first, max_length):
     samples = [Sample(prompt=prompt) for prompt in ["a", "too long", "c"]]
