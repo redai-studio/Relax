@@ -4,7 +4,7 @@
 
 ``--sft-image-preprocess-on-rank`` keeps large pixel tensors out of
 TransferQueue: the producer still runs the full processor (tokens, loss masks,
-grid, oversize filtering) but ships an ordered list of image file references
+grid, oversize filtering) but ships an ordered list of image paths or base64 image data URIs
 instead of ``pixel_values``. Every vision rank rebuilds the pixels on its own
 CPU worker during the next-step prefetch.
 
@@ -21,6 +21,8 @@ import torch
 
 # TransferQueue field carrying per-sample image-ref descriptors (dict | None).
 SFT_IMAGE_REFS_FIELD = "multimodal_image_refs"
+# Worker-only invalid-media policy for a shape-only call. Ordered refs travel in media_paths.
+SFT_BUNDLE_IMAGE_STRATEGY = "_sft_bundle_image_strategy"
 # Worker-to-producer capability marker; removed before transport to training.
 SFT_HF_IMAGE_REBUILD_SUPPORTED = "_sft_hf_image_rebuild_supported"
 
@@ -66,8 +68,8 @@ def _as_image_list(images: Any) -> list[Any]:
     return [images]
 
 
-def _require_file_reference(value: Any, *, position: int, idx: int, source_name: str) -> str:
-    """Validate one image source as a node-stable file reference."""
+def _require_image_reference(value: Any, *, position: int, idx: int, source_name: str) -> str:
+    """Validate one image source for rank-side decoding."""
     path: str | None = None
     if isinstance(value, str):
         path = value
@@ -78,24 +80,34 @@ def _require_file_reference(value: Any, *, position: int, idx: int, source_name:
         and "base64" not in value
     ):
         path = value["path"]
-    if path is not None and not path.startswith("data:"):
-        return path
+    if path is not None:
+        if not path.startswith("data:"):
+            return path
+        # Keep the encoded string intact. The producer and rank use the same load_image decoder.
+        comma = path.find(",")
+        if (
+            path.startswith("data:image/")
+            and 0 < comma < len(path) - 1
+            and path.endswith(";base64", 0, comma)
+            and path.isascii()
+        ):
+            return path
     raise ValueError(
-        f"Rank-side image reconstruction requires file-path image sources that every training node can read, "
+        f"Rank-side image reconstruction requires file-path image sources or base64 image data URIs, "
         f"but sample idx={idx} in {source_name!r} carries {type(value).__name__} at image position {position}. "
-        "Materialize inline payloads (base64 / data URIs / raw bytes) into shared-storage files "
+        "Materialize other inline payloads into shared-storage files "
         "to use reference transport for this sample."
     )
 
 
 def extract_stable_image_refs(images: Any, *, idx: int, source_name: str) -> list[str]:
-    """Return the ordered file references for a sample's images.
+    """Return the ordered image references for a sample's images.
 
     The order matches the sample's image placeholders, so the rebuilt
     ``pixel_values`` rows line up with the producer's grid.
     """
     return [
-        _require_file_reference(image, position=position, idx=idx, source_name=source_name)
+        _require_image_reference(image, position=position, idx=idx, source_name=source_name)
         for position, image in enumerate(_as_image_list(images))
     ]
 

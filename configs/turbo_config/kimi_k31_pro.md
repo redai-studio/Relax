@@ -2,7 +2,7 @@
 
 The [Kimi K3.1 Pro configuration](kimi_k31_pro.yaml) trains all 93 layers on 64 hosts with eight physical 910C devices per host. Each device exposes two logical NPUs, giving 1,024 training ranks on 512 devices.
 
-Use the standard Relax NPU Turbo image with Kimi K3.1 Pro support (Torch 2.13, CANN 9.2) on every host. The launcher uses the bundled FSDPTurbo installation at `$FSDPTURBO_ROOT`. Set `KIMI_TURBO_ROOT` only to test a compatible local checkout.
+Use the standard Relax NPU image with Kimi K3.1 Pro support (Torch 2.13, CANN 9.2) on every host. The launcher uses the bundled FSDPTurbo installation at `$FSDPTURBO_ROOT`. Set `KIMI_TURBO_ROOT` only to test a compatible local checkout.
 
 ## Full-depth SFT on 64 hosts
 

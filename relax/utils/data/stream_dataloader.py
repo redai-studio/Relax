@@ -1370,6 +1370,9 @@ def post_process_rollout_data(args, rollout_data):
 
     replay_consumer = replay_data_manager.register_consumer(rollout_kinds(args))
     replay_consumer.receive_references(rollout_data)
+    if getattr(args, "use_rollout_mm_embedding_replay", False) and mpu.is_pipeline_first_stage():
+        # The replay consumer resolves visual slots with the model's token IDs before packing.
+        rollout_data["mm_replay_tokens_cpu"] = rollout_data["tokens"]
     if Envs.RELAX_SFT_SELECTIVE_LOGITS and args.loss_type == "sft":
         masks = rollout_data["loss_masks"]
         # Per-rank fetch supplies CPU masks. Never copy CUDA masks back in the
@@ -1387,6 +1390,17 @@ def post_process_rollout_data(args, rollout_data):
         ]
 
     cuda_dev = device_utils.make_current_torch_device()
+    if (
+        getattr(args, "hybrid", False)
+        and args.train_backend == "megatron"
+        and args.loss_type == "policy_loss"
+        and args.compute_advantages_and_returns
+        and args.rollout_data_postprocess_path is None
+        and mpu.is_pipeline_last_stage()
+    ):
+        from relax.backends.megatron.loss import prepare_response_indices
+
+        prepare_response_indices(args, rollout_data, device=cuda_dev)
     rollout_data["tokens"] = [torch.as_tensor(t, dtype=torch.long, device=cuda_dev) for t in rollout_data["tokens"]]
     rollout_data["loss_masks"] = [
         torch.as_tensor(t, dtype=torch.int, device=cuda_dev) for t in rollout_data["loss_masks"]
@@ -1818,7 +1832,7 @@ class StreamingTQIterator:
             # Copy CPU tensors too so later mutations cannot change recorded rows.
             log_data = tree_map(
                 lambda value: value.detach().to(device="cpu", copy=True) if isinstance(value, torch.Tensor) else value,
-                data,
+                {key: value for key, value in data.items() if key != "mm_replay_tokens_cpu"},
             )
             self._buffer.append((log_data, meta))
             self._last_real_batch = (data, meta)

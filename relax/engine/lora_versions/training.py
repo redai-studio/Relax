@@ -3,11 +3,12 @@
 """Collective training-side export and publication of immutable adapters."""
 
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from relax.utils.distributed_utils import run_on_training_rank_zero
 from relax.utils.logging_utils import get_logger
 
 from .artifact import write_adapter_artifact
@@ -41,25 +42,6 @@ class LoRATrainingConfig:
             raise ValueError("at least two immutable LoRA versions are required")
         if not math.isfinite(self.reconcile_interval_s) or self.reconcile_interval_s <= 0:
             raise ValueError("reconciliation interval must be finite and positive")
-
-
-def run_on_training_rank_zero(function: Callable[[], Any], *, phase: str) -> Any:
-    """Share a control operation's result before any rank can raise."""
-    import torch.distributed as dist
-
-    from relax.utils.distributed_utils import get_gloo_group
-
-    group = get_gloo_group()
-    outcome = [None]
-    if dist.get_rank(group) == 0:
-        try:
-            outcome[0] = {"value": function(), "error": None}
-        except Exception as error:
-            outcome[0] = {"value": None, "error": f"{type(error).__name__}: {error}"}
-    dist.broadcast_object_list(outcome, src=0, group=group)
-    if outcome[0]["error"] is not None:
-        raise RuntimeError(f"{phase} failed: {outcome[0]['error']}")
-    return outcome[0]["value"]
 
 
 def agree_training_error(error: Exception | None, phase: str) -> None:

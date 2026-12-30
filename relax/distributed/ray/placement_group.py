@@ -331,8 +331,6 @@ def create_genrm_manager(args, pg, runtime_env=None):
         )
     ).remote(args, pg)
 
-    logger.info("GenRMManager initialized successfully")
-
     # Offload if requested (for colocated mode)
     if args.offload_rollout:
         logger.info("Offloading GenRM engines (colocated mode)")
@@ -369,10 +367,6 @@ def create_genrm_managers(args, pg, runtime_env=None):
 
             validate_genrm_elastic_topology(args, name, spec["elastic_config"])
 
-    if list(instance_specs.keys()) == ["__default__"]:
-        instance_args = copy.copy(args)
-        instance_args.genrm_elastic_config = instance_specs["__default__"].get("elastic_config")
-        return {"__default__": create_genrm_manager(instance_args, pg, runtime_env=runtime_env)}
     port_window_indices = {key: index for index, key in enumerate(instance_specs)}
 
     def _build_genrm_manager_args(base_args, key, spec):
@@ -403,12 +397,22 @@ def create_genrm_managers(args, pg, runtime_env=None):
             port_window_index=port_window_indices[key],
         )
 
-    managers = start_multi_instance_managers(
-        args=args,
-        instance_specs=instance_specs,
-        build_manager_args=_build_genrm_manager_args,
-        spawn_manager=_spawn_genrm_manager,
-        region_offset=0,
-    )
+    if list(instance_specs) == ["__default__"]:
+        instance_args = copy.copy(args)
+        instance_args.genrm_elastic_config = instance_specs["__default__"].get("elastic_config")
+        managers = {"__default__": create_genrm_manager(instance_args, pg, runtime_env=runtime_env)}
+    else:
+        managers = start_multi_instance_managers(
+            args=args,
+            instance_specs=instance_specs,
+            build_manager_args=_build_genrm_manager_args,
+            spawn_manager=_spawn_genrm_manager,
+            region_offset=0,
+        )
+
+    # Actor creation is asynchronous. Keep model loading outside the judges' request deadlines.
+    # Elastic managers serve engine leases without a static route.
+    if not (args.offload_rollout or args.debug_train_only or genrm_elastic_enabled(args)):
+        ray.get([manager.get_genrm_route.remote() for manager in managers.values()])
     logger.info(f"GenRM managers initialized successfully: instances={list(managers.keys())}")
     return managers

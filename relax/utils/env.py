@@ -9,6 +9,7 @@ one place, and lets :func:`validate_env` reject typos and unregistered
 variables at startup instead of letting them silently do nothing.
 """
 
+import math
 import os
 from collections.abc import Iterator, Mapping
 from typing import Any, TypeVar
@@ -157,6 +158,14 @@ class _EngramTableModeProperty(EnvProperty):
         return validate_engram_table_mode(self._default if raw is None else raw)
 
 
+class _PositiveFloatEnvProperty(EnvProperty):
+    def parse(self, raw: str | None) -> float:
+        seconds = super().parse(raw)
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError(f"{self.env} must be a finite positive number")
+        return seconds
+
+
 class _QSAFusedAttentionProperty(EnvProperty):
     """Keep the boolean switch compatible while allowing explicit versioned
     backends."""
@@ -190,7 +199,8 @@ class _EnvsMeta(type):
 
 class Envs(metaclass=_EnvsMeta):
     # ------------- GenRM -------------
-    GENRM_SERVE_MAX_ONGOING_REQUESTS = EnvProperty("GENRM_SERVE_MAX_ONGOING_REQUESTS", int, 256)
+    GENRM_SERVE_MAX_ONGOING_REQUESTS = EnvProperty("GENRM_SERVE_MAX_ONGOING_REQUESTS", int, 256, propagate=True)
+    GENRM_HTTP_MAX_CONNECTIONS = EnvProperty("GENRM_HTTP_MAX_CONNECTIONS", int, 2048, propagate=True)
     GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS = EnvProperty(
         "GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS", int, 2048, propagate=True
     )
@@ -358,7 +368,7 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_SFT_ROUTER_FP32 = EnvProperty("RELAX_SFT_ROUTER_FP32", bool, True, propagate=True)
     RELAX_PARQUET_LAZY_READ = EnvProperty("RELAX_PARQUET_LAZY_READ", bool, False, propagate=True)
     RELAX_JSONL_INDEX_WORKERS = EnvProperty("RELAX_JSONL_INDEX_WORKERS", int, 16, propagate=True)
-    RELAX_PROCESSOR_POOL_SIZE = EnvProperty("RELAX_PROCESSOR_POOL_SIZE", int, None)
+    RELAX_PROCESSOR_POOL_SIZE = EnvProperty("RELAX_PROCESSOR_POOL_SIZE", int, None, propagate=True)
     TOKENIZERS_PARALLELISM = EnvProperty("TOKENIZERS_PARALLELISM", str, "true", propagate=True)
     RELAX_LORA_A_INIT_METHOD = EnvProperty("RELAX_LORA_A_INIT_METHOD", str, "")
     RELAX_LORA_EXCLUDE_FROZEN_MODULES = EnvProperty("RELAX_LORA_EXCLUDE_FROZEN_MODULES", bool, False)
@@ -527,6 +537,9 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_WEIGHT_SYNC_PORT_MAX = EnvProperty("RELAX_WEIGHT_SYNC_PORT_MAX", int, 32000)
     # Full group-init attempts for self-healing on bind/init failure.
     RELAX_WEIGHT_SYNC_MAX_INIT_ATTEMPTS = EnvProperty("RELAX_WEIGHT_SYNC_MAX_INIT_ATTEMPTS", int, 4)
+    # NCCL group initialization and broadcasts for independent colocate engines.
+    RELAX_COLOCATE_NCCL_TIMEOUT_SECS = _PositiveFloatEnvProperty("RELAX_COLOCATE_NCCL_TIMEOUT_SECS", float, 30.0)
+    RELAX_COLOCATE_EVICTION_GRACE_SECS = _PositiveFloatEnvProperty("RELAX_COLOCATE_EVICTION_GRACE_SECS", float, 30.0)
     # Independent rendezvous window for the precheck subprocesses; must not
     # overlap the real direct-sync window above.
     RELAX_SCALE_WEIGHT_SYNC_PRECHECK_PORT_BASE = EnvProperty("RELAX_SCALE_WEIGHT_SYNC_PRECHECK_PORT_BASE", int, 18000)

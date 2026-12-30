@@ -135,6 +135,7 @@ async def _run_group(
         return rollout_id
 
     requires_complete_group = reward_domain.group_rm or reward_domain.custom_advantage_func is not None
+    pre_filter = reward_domain.pre_reward_filter
 
     @asynccontextmanager
     async def observe_reward(samples: list[Sample]):
@@ -172,7 +173,7 @@ async def _run_group(
     collect = asyncio.create_task(runtime_domain.collect_group(stream))
     handed_off = False
     try:
-        if requires_complete_group:
+        if requires_complete_group or pre_filter is not None:
             group = await collect
         else:
             tasks = (
@@ -203,7 +204,23 @@ async def _run_group(
                 )
             return None
 
-        if reward_domain.group_rm:
+        if pre_filter is not None:
+            async with observe_filter(group, "pre_reward_filter") as result:
+                keep, reason = await reward_domain.check_before_reward(group)
+                if not keep:
+                    result.update(
+                        status="filtered",
+                        reason=reason,
+                        reason_code="pre_reward_filter_rejected",
+                        category="selection",
+                        is_terminal=True,
+                    )
+                    if observation is not None:
+                        observation.terminal_drop_recorded = True
+                    reward_domain.discard_group_progress(stream)
+                    return None
+            await reward_domain.score_sessions(stream, observe_reward=reward_observer)
+        elif reward_domain.group_rm:
             await reward_domain.score_group(group, observe_reward=reward_observer)
         elif reward_domain.custom_advantage_func is not None and stage_recorder is not None:
             for sample in group.samples:

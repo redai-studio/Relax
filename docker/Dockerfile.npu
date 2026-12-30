@@ -3,8 +3,9 @@
 # Reproduces the Qwen3.8-Flash-Next / Qwen4exp NPU environment on the
 # 26.2.0 / core_r0.18.0 release stack:
 #   Ubuntu 22.04.5 · Python 3.12.15 · CANN 9.2.0
-#   torch 2.10.0 · torch_npu 2.10.0.post6
-#   triton 3.6.0 + triton-ascend 3.6.0
+#   torch 2.13.0+cpu · torch_npu 2.13.0
+#   triton 3.6.0 + triton-ascend 3.6.0+dev20261105160244
+#   FSDPTurbo 64a85795 · Transformers 5.26.0
 #   Megatron-LM core_v0.18.0 · Megatron-Bridge v0.5.0
 #   MegatronAdaptor 26.2.0_core_r0.18.0 · TransformerEngineNPU 26.2.0_release_v2.17
 #   MindSpeed 26.2.0_core_r0.18.0 · MindSpeed-Ops 26.2.0
@@ -22,6 +23,7 @@ ARG NO_PROXY
 # Legacy Docker needs an ARG declaration in each stage that reads the value.
 ARG SOC_VERSION_FOR_SGL_BUILD="Ascend910_9392"
 ARG TRANSFORMERS_VERSION=5.26.0
+ARG PIP_INDEX_URL="https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple"
 ARG BASE_IMAGE=quay.io/ascend/cann:9.2.0-a3-ubuntu22.04-py3.12
 FROM ${BASE_IMAGE} AS base
 SHELL ["/bin/bash", "-c"]
@@ -42,7 +44,6 @@ ENV http_proxy=${HTTP_PROXY} \
     NO_PROXY=${NO_PROXY}
 
 WORKDIR /root
-ARG PIP_INDEX_URL="https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple"
 
 RUN if [ -n "$HTTP_PROXY" ]; then \
       echo "Acquire::http::Proxy \"$HTTP_PROXY\";" > /etc/apt/apt.conf.d/99proxy; \
@@ -66,13 +67,11 @@ RUN ARCH=$(uname -m) && \
         export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/x86_64-linux/devlib/linux/x86_64/:$LD_LIBRARY_PATH; \
     fi && \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
-    source /usr/local/Ascend/nnal/atb/set_env.sh && \
+    source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && \
     source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh
 # Configure pip and git.
-ARG PIP_INDEX_URL="https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple"
+ARG PIP_INDEX_URL
 RUN pip config set global.index-url ${PIP_INDEX_URL} && \
-    git config --global http.sslverify false && \
-    git config --global https.sslverify false && \
     git config --global http.postBuffer 2147483648 && \
     git config --global user.email "temp@example.com" && \
     git config --global user.name "temp"  && \
@@ -87,12 +86,14 @@ FROM base AS qwen38_train_ops
 ARG OPS_TRANSFORMER_REPO=https://gitcode.com/hw-pbclouds/ops-transformer.git
 ARG OPS_TRANSFORMER_COMMIT=9024c3735c593f9fae37f926c2cb4356ee4f07bb
 RUN python3 -m pip install --no-cache-dir build setuptools==80.10.2 wheel
+COPY docker/npu_patch/ops-transformer-qsa-grad.patch /tmp/ops-transformer-qsa-grad.patch
 RUN : "${OPS_TRANSFORMER_REPO:?OPS_TRANSFORMER_REPO must not be empty}" \
       "${OPS_TRANSFORMER_COMMIT:?OPS_TRANSFORMER_COMMIT must not be empty}" && \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     git clone --no-checkout "${OPS_TRANSFORMER_REPO}" /root/ops-transformer && \
     cd /root/ops-transformer && \
     GIT_LFS_SKIP_SMUDGE=1 git checkout --detach "${OPS_TRANSFORMER_COMMIT}" && \
+    git apply /tmp/ops-transformer-qsa-grad.patch && \
     qwen38_ops=qsa_group_plan,qsa_grouped_attention,qsa_grouped_attention_grad,text_gated_residual,text_gated_residual_grad && \
     bash build.sh --pkg --soc=ascend910_93 --vendor_name=qwen38_qsa_hc \
         --ops="${qwen38_ops},qsa_grouped_attention_metadata" -j32 && \
@@ -114,10 +115,18 @@ ENV CUDA_DEVICE_MAX_CONNECTIONS=1
 
 # Install torch & torch_npu by pip (no local torch_npu build).
 WORKDIR /root
-RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
-    pip_install --upgrade pip packaging setuptools==80.10.2 wheel ninja && \
-    pip_install torch==2.10.0 && \
-    pip_install torch_npu==2.10.0.post6
+ARG PIP_INDEX_URL
+RUN pip install --upgrade packaging setuptools==80.10.2 && \
+    pip install --index-url https://download.pytorch.org/whl/cpu \
+        --extra-index-url "${PIP_INDEX_URL}" \
+        torch==2.13.0+cpu torchvision==0.28.0+cpu torchaudio==2.11.0+cpu && \
+    pip install --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/ \
+        torch-npu==2.13.0
+ARG PIP_DEPENDENCY_INDEX_URL=${PIP_INDEX_URL}
+ENV PIP_INDEX_URL=${PIP_DEPENDENCY_INDEX_URL}
+RUN pip config set global.index-url "${PIP_INDEX_URL}"
+
+RUN pip install --no-cache-dir packaging==25.0 setuptools-scm==8.3.1 wheel ninja
 
 # The native builders share the runtime's CANN and Torch, without the
 # framework installs or their runtime patches.
@@ -128,6 +137,7 @@ RUN pip install --no-cache-dir build pybind11 decorator attrs psutil pyyaml prot
 FROM op_build AS sgl_kernel_builder
 ARG SGL_KERNEL_NPU_COMMIT=2415c348f5b1dbbd603acc07a42e19c150e2175b
 ARG SOC_VERSION_FOR_SGL_BUILD
+ARG NATIVE_BUILD_JOBS=24
 COPY docker/npu_patch/sgl-kernel-npu.patch /tmp/sgl-kernel-npu.patch
 # Build the Ascend 910C (A3) kernel wheels for architecture 2201.
 RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
@@ -142,19 +152,7 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     git -C "$dep" checkout -B catlass-v1-stable 404b4309c4e6366f2019fdba8feac376e0021836 && \
     export VERSION=2026.11.0.post4 BUILD_CATLASS_MODULE=ON PIP_NO_DEPS=1 PIP_NO_BUILD_ISOLATION=1 && \
     bash build.sh -a all "${SOC_VERSION_FOR_SGL_BUILD}" && \
-    python setup.py --arch-version 2201 --third-party ops_transformer
-
-FROM op_build AS fla_builder
-# Build the validated AscendC FLA revision or fail if it is unavailable.
-ARG FLA_NPU_COMMIT=67dc99d77381ba5940783626a5a1839ea74ea424
-RUN git clone https://github.com/flashserve/flash-linear-attention-npu.git /root/flash-linear-attention-npu && \
-    cd /root/flash-linear-attention-npu && \
-    git checkout --detach "${FLA_NPU_COMMIT}" && \
-    source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
-    source /usr/local/Ascend/nnal/atb/set_env.sh && \
-    source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh && \
-    python -m pip install --no-cache-dir -r requirements.txt && \
-    FLA_NPU_SOC=ascend910_93 python -m pip wheel --no-build-isolation --no-deps . -w dist
+    python setup.py --arch-version 2201 --jobs ${NATIVE_BUILD_JOBS} --third-party ops_transformer
 
 FROM op_build AS hyper_multicore_builder
 ARG HYPER_MULTICORE_REPO=https://github.com/mindspore-ai/hyper-multicore.git
@@ -164,11 +162,11 @@ COPY docker/npu_patch/hyper-multicore-ready-init.patch /tmp/hyper-multicore-read
 # The ready-init patch orders the device-side event reset before the SHMEM host barrier.
 # Keep Git LFS pointers in the locked native dependency archives.
 RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
-    source /usr/local/Ascend/nnal/atb/set_env.sh && \
+    source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && \
     source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh && \
     git clone ${HYPER_MULTICORE_REPO} /root/hyper-multicore && \
     cd /root/hyper-multicore && git checkout ${HYPER_MULTICORE_COMMIT} && \
-    patch -p1 < /tmp/hyper-multicore-ready-init.patch && \
+    git apply /tmp/hyper-multicore-ready-init.patch && \
     GIT_LFS_SKIP_SMUDGE=1 bash build.sh --soc-list ascend910_93 --jobs 32
 
 # Build the R3 HTTP router against the same CANN base as the runtime.
@@ -202,10 +200,18 @@ COPY docker/scripts/build_sglang_router.sh /tmp/build_sglang_router.sh
 RUN bash /tmp/build_sglang_router.sh /tmp/router-patch /opt/router-wheels
 
 FROM torch_base AS train
-# triton-ascend shadows the triton distribution that ships with torch; both are
-# installed at 3.6.0 so `import triton` resolves to the Ascend build.
-RUN pip install triton==3.6.0 && \
-    pip install triton-ascend==3.6.0 --extra-index-url=https://triton-ascend.osinfra.cn/pypi/simple
+
+# Install both metadata records and register only the supported backends.
+RUN pip install triton==3.6.0
+RUN ARCH=$(uname -m) && \
+    TRITON_ASCEND_BASE="https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/triton-ascend/20261105160244/triton_ascend-3.6.0%2Bdev20261105160244-cp312-cp312-manylinux_2_27" && \
+    TRITON_WHEEL="${TRITON_ASCEND_BASE}_${ARCH}.manylinux_2_34_${ARCH}.whl" && \
+    pip install "${TRITON_WHEEL}" && \
+    TRITON_SITE="$(pip show triton-ascend | awk '/^Location:/ {print $2}')" && \
+    sed -i '/^nvidia = triton.backends.nvidia$/d' \
+        "$TRITON_SITE/triton-3.6.0.dist-info/entry_points.txt" \
+        "$TRITON_SITE/triton_ascend-3.6.0+dev20261105160244.dist-info/entry_points.txt" && \
+    python3 -c "from triton.backends import backends; assert 'nvidia' not in backends, sorted(backends)"
 
 RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
     pip_install tensordict==0.10.0 pyvers==0.1.0 --no-deps
@@ -226,7 +232,7 @@ ENV LD_LIBRARY_PATH=${QWEN38_FUSED_TRAIN_OPP_PATH}/op_api/lib:${LD_LIBRARY_PATH}
 # Keep COPY for the non-BuildKit docker-ascend target.
 COPY --from=hyper_multicore_builder /root/hyper-multicore/dist/hyper_multicore-*.whl /tmp/hyper-multicore/
 RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
-    source /usr/local/Ascend/nnal/atb/set_env.sh && \
+    source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && \
     source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh && \
     pip install --no-deps --force-reinstall /tmp/hyper-multicore/*.whl && \
     rm -rf /tmp/hyper-multicore && \
@@ -260,7 +266,7 @@ RUN git clone https://gitcode.com/Ascend/MegatronAdaptor.git /root/MegatronAdapt
 
 RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
-    source /usr/local/Ascend/nnal/atb/set_env.sh && \
+    source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && \
     source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh && \
     cd /root/Megatron-LM && git checkout ${MEGATRON_COMMIT} && pip install -e . --no-build-isolation && \
     cd /root/Megatron-Bridge && git checkout ${MEGATRON_BRIDGE_COMMIT} && \
@@ -270,7 +276,7 @@ RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org
     cd /root/MindSpeed-Ops && git checkout ${MINDSPEED_OPS_COMMIT} && pip_install regex && pip_install -e . --no-build-isolation --no-deps && \
     cd /root/MindSpeed-Bridge && git checkout ${MINDSPEED_BRIDGE_COMMIT}
 
-# Both editable distributions declare exact Transformers requirements.
+# The editable distributions constrain Transformers independently.
 # Align their metadata with the runtime before pip resolves dependencies.
 ARG TRANSFORMERS_VERSION
 RUN cd /root/MindSpeed-Bridge && \
@@ -282,6 +288,22 @@ RUN cd /root/MindSpeed-Bridge && \
         fla-core==0.5.2 && \
     pip install -e . --no-deps
 
+ARG FLA_NPU_VERSION=26.11.0
+# Official Stable ABI prebuilt wheel; keep >= 26.10.0.post1 for upstream
+# a2a3 ChunkKdaFwdPrepare fixes (PR #1212 and PR #1415).
+RUN python -m pip install --upgrade --force-reinstall --no-cache-dir --no-deps \
+        --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/ \
+        "flash-linear-attention-npu-a3==${FLA_NPU_VERSION}" && \
+    python -c "import importlib.metadata as m, importlib.util, pathlib; \
+        v = m.version('flash-linear-attention-npu-a3'); \
+        assert v == '${FLA_NPU_VERSION}', v; \
+        spec = importlib.util.find_spec('fla_npu'); \
+        assert spec is not None and spec.origin is not None; \
+        pkg_dir = pathlib.Path(spec.origin).parent; \
+        opapi = list((pkg_dir / 'opp').rglob('libcust_opapi.so')); \
+        assert opapi, f'Missing embedded libcust_opapi.so under {pkg_dir}'; \
+        print('fla_npu:', v, opapi[0])"
+
 FROM train AS relax
 ARG TRANSFORMERS_VERSION
 # Install the pinned SGLang NPU package.
@@ -291,19 +313,18 @@ RUN git clone https://github.com/fishAndShrimp/sglang.git /root/sglang && \
     sed -i -E "s/transformers==[0-9.]+/transformers==${TRANSFORMERS_VERSION}/" python/pyproject_npu.toml && \
     mv python/pyproject_npu.toml python/pyproject.toml && \
     touch python/sglang/srt/__init__.py && \
-    printf '%s\n' 'torch==2.10.0' 'protobuf==6.33.6' > /tmp/constraint.txt && \
-    SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG=1.0.0.dev0+g9b4f4d02 \
+    printf '%s\n' 'torch==2.13.0+cpu' 'torch-npu==2.13.0' 'torchvision==0.28.0+cpu' 'torchaudio==2.11.0+cpu' 'protobuf==6.33.6' 'numpy==1.26.4' 'packaging==25.0' > /tmp/constraint.txt && \
+    SGLANG_BUILD_RUST_EXTS=none SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG=1.0.0.dev0+g9b4f4d02 \
         python -m pip install -e 'python[srt_npu]' --config-settings editable_mode=compat --constraint /tmp/constraint.txt
 
 COPY --from=sgl_kernel_builder /root/sgl-kernel-npu/output/deep_ep-*.whl \
     /root/sgl-kernel-npu/output/attentions-*.whl \
     /root/sgl-kernel-npu/output/torch_memory_saver-*.whl \
     /root/sgl-kernel-npu/output/sgl_kernel_npu-*refactor*2201*all*.whl /tmp/npu-wheels/
-COPY --from=fla_builder /root/flash-linear-attention-npu/dist/flash_linear_attention_npu*.whl /tmp/npu-wheels/
 RUN pip install --no-deps --force-reinstall /tmp/npu-wheels/*.whl && \
     site=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))') && \
     test -s "$site"/deep_ep/deep_ep_cpp.*.so && \
-    printf '%s\n' deep_ep > "$site/sgl_deepep.pth" && \
+    cd "$site" && ln -s deep_ep/deep_ep_cpp*.so . && \
     rm -rf /tmp/npu-wheels
 
 # Install the R3 wheel before resolving runtime requirements.
@@ -317,6 +338,7 @@ RUN python -m pip install --no-cache-dir --force-reinstall --no-deps /tmp/router
     rm -rf /tmp/router-wheels
 
 COPY requirements.txt /tmp/requirements.txt
+RUN sed -i -E 's/^pyarrow==14[.]0[.]2$/pyarrow==15.0.0/' /tmp/requirements.txt
 # Ray Serve 2.55.1 uses FieldDescriptor.label, which protobuf 7 removed.
 # Pin both gRPC extensions to releases that support protobuf 6.
 # datasets 2.21 raises the PyArrow baseline to 15 and needs fsspec 2024.3.1; Energon requires
@@ -328,7 +350,16 @@ RUN pip install -r /tmp/requirements.txt --no-cache-dir --constraint /tmp/constr
         pyarrow==15.0.0 datasets==2.21.0 fsspec==2024.3.1 s3fs==2024.3.1 aiobotocore==2.26.0 \
         boto3==1.41.5 botocore==1.41.5 s3transfer==0.15.0 packaging==25.0 psutil==6.0.0 filelock==3.32.7 \
         virtualenv==20.35.4 ipython==8.39.0 \
-        plotly matplotlib expecttest msguard && \
+        numpy==1.26.4 torchao==0.18.0 plotly matplotlib expecttest msguard
+
+# Use the same Torch, Transformers and fused QSA/HC vendor for both trainers.
+ARG FSDPTURBO_COMMIT=64a857956aec27cb1d52e2316b2bfbe2a3ff086f
+RUN git clone https://gitcode.com/Ascend/FSDPTurbo.git /root/FSDPTurbo && \
+    cd /root/FSDPTurbo && git checkout --detach "${FSDPTURBO_COMMIT}" && \
+    sed -i -E "s/transformers>=5[.]16[.]0,<=5[.]22[.]2/transformers==${TRANSFORMERS_VERSION}/" pyproject.toml && \
+    pip install -e . --no-deps --no-build-isolation && \
+    python -c "from importlib.metadata import version; assert version('torch') == '2.13.0+cpu' and version('torch-npu') == '2.13.0'; \
+        assert version('pyarrow') == '15.0.0' and version('packaging') == '25.0'" && \
     python -m pip check && \
     python -c "from importlib.metadata import version; from importlib.util import find_spec; \
         assert find_spec('sglang').origin == '/root/sglang/python/sglang/__init__.py'; \
@@ -345,20 +376,21 @@ RUN apt-get update && \
 
 # Apply the Python-only patches after installing the editable packages.
 COPY docker/npu_patch/megatron-bridge.patch docker/npu_patch/megatron.patch \
-    docker/npu_patch/mindspeed-ops.patch docker/npu_patch/megatron-adaptor.patch \
+    docker/npu_patch/megatron-adaptor.patch docker/npu_patch/fsdpturbo.patch \
     docker/npu_patch/transformer-engine-npu.patch docker/npu_patch/sglang-npu.patch \
-    docker/npu_patch/mindspeed-bridge-qwen3-vl-gdn-backend.patch /tmp/npu-patches/
-RUN git -C /root/sglang apply /tmp/npu-patches/sglang-npu.patch && \
+    docker/npu_patch/mindspeed.patch docker/npu_patch/mindspeed-ops.patch \
+    docker/npu_patch/mindspeed-bridge.patch /tmp/npu-patches/
+RUN git -C /root/FSDPTurbo apply /tmp/npu-patches/fsdpturbo.patch && \
+    git -C /root/sglang apply /tmp/npu-patches/sglang-npu.patch && \
     git -C /root/sglang add . && git -C /root/sglang commit -m "install info" && \
-    git -C /root/MindSpeed-Bridge apply /tmp/npu-patches/mindspeed-bridge-qwen3-vl-gdn-backend.patch && \
+    git -C /root/MindSpeed apply /tmp/npu-patches/mindspeed.patch && \
+    git -C /root/MindSpeed-Ops apply /tmp/npu-patches/mindspeed-ops.patch && \
+    git -C /root/MindSpeed-Bridge apply /tmp/npu-patches/mindspeed-bridge.patch && \
     cd /root/Megatron-Bridge && \
     patch -p1 < /tmp/npu-patches/megatron-bridge.patch && \
     git add . && git commit -m "adapt for Relax" && \
     cd /root/Megatron-LM && \
     patch -p1 < /tmp/npu-patches/megatron.patch && \
-    git add . && git commit -m "adapt for Relax" && \
-    cd /root/MindSpeed-Ops && \
-    patch -p1 < /tmp/npu-patches/mindspeed-ops.patch && \
     git add . && git commit -m "adapt for Relax" && \
     cd /root/MegatronAdaptor && \
     patch -p1 < /tmp/npu-patches/megatron-adaptor.patch && \
@@ -368,5 +400,12 @@ RUN git -C /root/sglang apply /tmp/npu-patches/sglang-npu.patch && \
     git add . && git commit -m "adapt for Relax"
 
 # Clean caches.
-RUN pip cache purge && \
+RUN python -m pip check && pip cache purge && \
     rm -rf /tmp/*
+
+# Shared FSDPTurbo installation path.
+ENV FSDPTURBO_ROOT=/root/FSDPTurbo
+
+# Initialize CANN for direct commands as well as interactive shells.
+ENTRYPOINT ["/bin/bash", "-c", "set -e; source /usr/local/Ascend/ascend-toolkit/set_env.sh; source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=${ATB_CXX_ABI:-1}; source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh; exec \"$@\"", "--"]
+CMD ["/bin/bash"]

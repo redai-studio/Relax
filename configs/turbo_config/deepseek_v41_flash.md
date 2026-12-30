@@ -1,6 +1,6 @@
 # DeepSeek V4.1 Flash SFT on 910C
 
-Use the same [910C Turbo image](../../docker/Dockerfile.npu_turbo) on all 16 Ray hosts in one supernode. Each host exposes eight physical cards as 16 logical NPUs.
+Use the same [910C image](../../docker/Dockerfile.npu) on all 16 Ray hosts in one supernode. Each host exposes eight physical cards as 16 logical NPUs.
 
 Build the image from this revision and use the matching Relax checkout at `/root/Relax` on every host. Mount it there if the image does not include Relax. Mounting the checkout alone does not update the installed dependencies.
 

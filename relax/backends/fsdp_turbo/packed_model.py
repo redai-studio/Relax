@@ -85,18 +85,21 @@ def _decoder_forward(self, original, hidden_states, *args, **kwargs):
         _decoder_layout.reset(token)
 
 
-def _ple_forward(self, original, hidden_states, input_ids, past_key_values=None, conv_mask=None):
+def _ple_forward(self, original, hidden_states, input_ids, past_key_values=None, conv_mask=None, **kwargs):
+    # Transformers 5.26 calls the third PLE argument cache.
+    cache = kwargs.pop("cache", past_key_values)
     layout = _decoder_layout.get()
     if layout is None:
-        return original(hidden_states, input_ids, past_key_values, conv_mask=conv_mask)
+        return original(hidden_states, input_ids, cache, conv_mask=conv_mask, **kwargs)
     outputs = []
-    for a, b in zip(layout.local_offsets[:-1], layout.local_offsets[1:]):
+    for index, (a, b) in enumerate(zip(layout.local_offsets[:-1], layout.local_offsets[1:])):
         outputs.append(
             original(
                 hidden_states[:, a:b],
                 input_ids[:, a:b],
-                past_key_values,
+                cache,
                 conv_mask=None if conv_mask is None else conv_mask[:, a:b],
+                **(_document_kwargs(kwargs, layout, index) if kwargs else {}),
             )
         )
     return torch.cat(outputs, dim=1)
@@ -106,7 +109,7 @@ def _gdn_forward(self, original, hidden_states, cache_params=None, attention_mas
     layout = kwargs.get("sft_packing_layout")
     if layout is None:
         return original(hidden_states, cache_params=cache_params, attention_mask=attention_mask, **kwargs)
-    if getattr(self, "_relax_varlen", False) and cache_params is None:
+    if getattr(self, "_relax_varlen", False) and cache_params is None and kwargs.get("cache") is None:
         from .performance_ops.packed_attention import packed_gdn
 
         return packed_gdn(self, hidden_states, attention_mask, layout)
@@ -127,7 +130,7 @@ def _qsa_forward(self, original, hidden_states, position_embeddings, attention_m
     layout = kwargs.get("sft_packing_layout")
     if layout is None:
         return original(hidden_states, position_embeddings, attention_mask=attention_mask, **kwargs)
-    if getattr(self, "_relax_varlen", False) and kwargs.get("past_key_values") is None:
+    if getattr(self, "_relax_varlen", False) and kwargs.get("past_key_values") is None and kwargs.get("cache") is None:
         from .model_utils import _ulysses_cp_context
         from .performance_ops.context_parallel import qsa_grouped_forward
 

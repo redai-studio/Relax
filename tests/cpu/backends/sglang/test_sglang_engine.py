@@ -309,6 +309,35 @@ def test_sglang_engine_shutdown_for_recovery_counts_only_running_processes(sglan
         process.close()
 
 
+def test_colocate_shutdown_owns_server_during_health_wait(monkeypatch, sglang_engine_module):
+    module = sglang_engine_module
+    engine = module.SGLangEngine(SimpleNamespace(colocate=True, rollout_external=False), rank=1)
+    process = Mock(pid=123)
+    stop = Mock()
+    monkeypatch.setattr(module.multiprocessing, "set_start_method", Mock())
+    monkeypatch.setattr(module.multiprocessing, "Process", Mock(return_value=process))
+    monkeypatch.setattr(module, "stop_server_process", stop)
+
+    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
+    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+
+    def stop_during_wait(*args, **kwargs):
+        engine.shutdown(wait_for_exit=2)
+        stop.assert_called_once_with(process, timeout=2)
+        return SimpleNamespace(status_code=200)
+
+    monkeypatch.setattr(module.requests.Session, "get", stop_during_wait)
+    with pytest.raises(RuntimeError, match="cancelled"):
+        module.launch_server_process(
+            SimpleNamespace(node_rank=0, api_key=None, url=lambda: "http://test"),
+            on_started=engine._set_server_process,
+            process_lock=engine._process_lock,
+            cancel_event=engine._startup_cancel,
+        )
+    process.start.assert_called_once()
+    assert engine.process is None
+
+
 @pytest.mark.parametrize("node_rank,gated", [(0, False), (1, False), (0, True)])
 def test_launch_server_process_only_waits_for_ungated_head(monkeypatch, sglang_engine_module, node_rank, gated):
     module = sglang_engine_module
@@ -1396,7 +1425,7 @@ def test_distributed_update_selects_same_checkpoint_nextn_runners(
     }
     if selector is not None:
         payload["selector"] = selector
-    request.assert_called_once_with("update_weights_from_distributed", payload)
+    request.assert_called_once_with("update_weights_from_distributed", payload, timeout=None)
 
 
 def test_expert_sync_version_commit_does_not_abort_again(monkeypatch, sglang_engine_module):

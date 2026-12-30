@@ -125,15 +125,29 @@ def _read_uint(query: dict[str, str], key: str, label: str) -> int:
     return int(value)
 
 
-def read_bundle_image_bytes(uri: str) -> bytes:
-    """Read one image from a mounted, uncompressed WDM tar shard."""
+@dataclass(frozen=True)
+class BundleImage:
+    bundle_id: str
+    shard: str
+    offset: int
+    length: int
+    size: tuple[int, int] | None
+    label: str
+
+
+def validate_bundle_id(bundle_id: str) -> None:
+    if not _BUNDLE_ID.fullmatch(bundle_id) or ".." in bundle_id:
+        raise ValueError(f"Invalid WDM bundle ID {bundle_id!r}")
+
+
+def parse_bundle_image(uri: str) -> BundleImage:
+    """Validate the reference without opening a shard. Optional size is (width, height)."""
     parsed = urlsplit(uri)
     bundle_id = parsed.netloc
     shard = unquote(parsed.path.removeprefix("/"))
     if parsed.scheme != "wdm-bundle" or parsed.fragment:
         raise ValueError("Expected a wdm-bundle URI without a fragment")
-    if not _BUNDLE_ID.fullmatch(bundle_id) or ".." in bundle_id:
-        raise ValueError(f"Invalid WDM bundle ID {bundle_id!r}")
+    validate_bundle_id(bundle_id)
     if not shard.endswith(".tar") or any(part in shard for part in ("/", "\\", "..", "\0")):
         raise ValueError(f"Invalid WDM shard name {shard!r} in bundle {bundle_id!r}")
 
@@ -152,16 +166,23 @@ def read_bundle_image_bytes(uri: str) -> bytes:
         raise ValueError(f"{label}: length must be between 1 and {_MAX_IMAGE_BYTES} bytes")
     if not _IMAGE_MIME.fullmatch(query["mime"]) or not _SHA256.fullmatch(query["sha256"]):
         raise ValueError(f"{label}: invalid image MIME type or SHA-256")
-    dimensions = fields & _OPTIONAL_FIELDS
-    if dimensions and (
-        dimensions != _OPTIONAL_FIELDS or any(_read_uint(query, key, label) == 0 for key in dimensions)
-    ):
-        raise ValueError(f"{label}: w and h must both be positive when provided")
+    size = None
+    if fields & _OPTIONAL_FIELDS:
+        if _OPTIONAL_FIELDS <= fields:
+            size = (_read_uint(query, "w", label), _read_uint(query, "h", label))
+        if size is None or min(size) == 0:
+            raise ValueError(f"{label}: w and h must both be positive when provided")
+    return BundleImage(bundle_id, shard, offset, length, size, label)
 
+
+def read_bundle_image_bytes(uri: str) -> bytes:
+    """Read one image from a mounted, uncompressed WDM tar shard."""
+    image = parse_bundle_image(uri)
+    offset, length, label = image.offset, image.length, image.label
     roots = tuple(Path(root).absolute() for root in (Envs.WDM_MEDIA_BUNDLE_ROOTS or "").split(os.pathsep) if root)
     if not roots:
         raise ValueError(f"{label}: set WDM_MEDIA_BUNDLE_ROOTS to the mounted bundle roots")
-    key = (roots, Path(bundle_id) / "shards" / shard)
+    key = (roots, Path(image.bundle_id) / "shards" / image.shard)
     opened = _SHARDS.acquire(key)
 
     stale = False

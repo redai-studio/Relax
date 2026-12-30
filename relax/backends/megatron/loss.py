@@ -94,6 +94,50 @@ def use_response_only_fp32_logits(args: Namespace) -> bool:
     )
 
 
+def prepare_response_indices(args: Namespace, batch: RolloutBatch, *, device: torch.device) -> None:
+    """Plan masked GRPO scoring from host masks before uploading the batch."""
+    if (
+        not use_response_only_fp32_logits(args)
+        or args.context_parallel_size != 1
+        or args.allgather_cp
+        or getattr(args, "dynamic_context_parallel", False)
+        or args.use_rollout_sampling_replay
+        or args.use_rollout_logprobs
+        or args.use_rollout_entropy
+        or args.get_mismatch_metrics
+        or args.use_opsm
+        or args.custom_tis_function_path
+        or args.custom_pg_loss_reducer_function_path
+        or args.kl_coef
+        or getattr(args, "rl_selective_logits", False)
+    ):
+        return
+    # Keep one slot per sample when hybrid training concatenates sparse and dense minis.
+    indices = [None] * len(batch["response_lengths"])
+    batch["response_indices"] = indices
+    masks = batch.get("loss_masks")
+    if not masks or any(isinstance(mask, torch.Tensor) and mask.device.type != "cpu" for mask in masks):
+        return
+
+    rows = []
+    samples = []
+    for i, (mask, length, total) in enumerate(
+        zip(masks, batch["response_lengths"], batch["total_lengths"], strict=True)
+    ):
+        mask = torch.as_tensor(mask, dtype=torch.int, device="cpu").reshape(-1)
+        if mask.numel() != length or length >= total:
+            return
+        row = mask.nonzero().flatten()
+        if 0 < row.numel() < length:
+            rows.append(row)
+            samples.append(i)
+    if rows:
+        # The split views retain only the sparse rows, even if other responses are very long.
+        packed = torch.cat(rows).to(device=device, non_blocking=True)
+        for i, row in zip(samples, packed.split([r.numel() for r in rows]), strict=True):
+            indices[i] = row
+
+
 def normalize_reduced_loss_metrics(keys: list[str], values: list[float]) -> dict[str, float]:
     """Normalize all-reduced metric numerators without dividing by zero.
 
@@ -134,6 +178,7 @@ def get_responses(
     cp_output_is_zigzag: bool = False,
     apply_temperature: bool = True,
     response_hidden_states: bool = False,
+    response_indices: list[torch.Tensor | None] | None = None,
     dynamic_cp_size: int | None = None,
     dynamic_cp_rank: int | None = None,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
@@ -160,6 +205,7 @@ def get_responses(
         apply_temperature: Divide response logits by the rollout temperature here.
             Chunked SFT defers scaling until after the LM head projection.
         response_hidden_states: Preserve model precision when slicing hidden states for a deferred LM head.
+        response_indices: Optional response rows to score per sample. A None entry keeps every row.
         dynamic_cp_size: Size of the CP group selected for this microbatch.
         dynamic_cp_rank: Rank within that group used to identify local response rows.
 
@@ -268,6 +314,11 @@ def get_responses(
 
         if qkv_format == "thd":
             seq_start += total_length
+
+        # Keep the model's vocabulary projection unchanged. Gather before FP32 conversion.
+        if response_indices is not None and (idx := response_indices[i]) is not None:
+            logits_chunk = logits_chunk.index_select(0, idx)
+            tokens_chunk = tokens_chunk.index_select(0, idx)
 
         if response_only_fp32:
             # Cast after CP alignment so prompt and padding rows need no FP32 buffer.
@@ -637,6 +688,7 @@ def get_log_probs_and_entropy(
     use_rollout_sampling_replay: bool = False,
     rollout_sampling_mask_ids: list[torch.Tensor] | None = None,
     rollout_sampling_mask_offsets: list[torch.Tensor] | None = None,
+    response_indices: list[torch.Tensor | None] | None = None,
     **_,
 ) -> tuple[torch.Tensor, dict[str, list[torch.Tensor]]]:
     """Compute per-token log-probabilities (and optionally entropy) on
@@ -690,6 +742,7 @@ def get_log_probs_and_entropy(
         rollout_sampling_mask_ids: Per-sample 1D CPU integer tensors of allowed token IDs in response order.
         rollout_sampling_mask_offsets: Per-sample 1D CPU integer CSR offset tensors delimiting each response
             position's candidates in ``rollout_sampling_mask_ids``, with one final offset past the last ID.
+        response_indices: Optional per-sample response rows for masked GRPO. Unscored rows are returned as zeros.
 
     Returns:
         Tuple of:
@@ -749,6 +802,17 @@ def get_log_probs_and_entropy(
     tp_group = mpu.get_tensor_model_parallel_group()
     # Entropy used only for metrics needs no backward activations.
     with_entropy_grad = with_entropy and args.entropy_coef != 0
+    if response_indices is not None and (
+        not use_response_only_fp32_logits(args)
+        or lm_head_forward is not None
+        or with_topk
+        or gather_topk_token_ids is not None
+        or use_rollout_sampling_replay
+        or dynamic_cp_size is not None
+        or mpu.get_context_parallel_world_size() != 1
+        or len(response_indices) != len(response_lengths)
+    ):
+        response_indices = None
     responses = get_responses(
         logits,
         args=args,
@@ -761,6 +825,7 @@ def get_log_probs_and_entropy(
         cp_output_is_zigzag=cp_output_is_zigzag,
         apply_temperature=not (is_score_centering or policy_head),
         response_hidden_states=policy_head,
+        response_indices=response_indices,
         dynamic_cp_size=dynamic_cp_size,
         dynamic_cp_rank=dynamic_cp_rank,
     )
@@ -838,6 +903,12 @@ def get_log_probs_and_entropy(
                 chunk_size=args.log_probs_chunk_size,
                 log_prob_keep_mask=keep_mask,
             )
+            if response_indices is not None and (idx := response_indices[sample_idx]) is not None:
+                # Restore the response layout for masked KL, TIS and entropy reductions.
+                size = response_lengths[sample_idx]
+                log_prob = log_prob.new_zeros(size).index_copy(0, idx, log_prob.reshape(-1)).unsqueeze(-1)
+                if with_entropy:
+                    entropy = entropy.new_zeros(size).index_copy(0, idx, entropy.reshape(-1))
             res["log_probs"].append(log_prob.squeeze(-1))
             if with_entropy:
                 res["entropy"].append(entropy)
@@ -1283,6 +1354,7 @@ def policy_loss_function(
         logits,
         args=args,
         unconcat_tokens=batch["unconcat_tokens"],
+        response_indices=batch.get("response_indices"),
         total_lengths=total_lengths,
         response_lengths=response_lengths,
         use_rollout_sampling_replay=getattr(args, "use_rollout_sampling_replay", False),
@@ -1382,6 +1454,13 @@ def policy_loss_function(
         pg_loss = pg_loss * opsm_mask
 
     pg_loss_masks = batch["loss_masks"]
+    behavior_log_probs = batch.get("rollout_log_probs")
+    if batch.get("response_indices") is not None and behavior_log_probs is not None:
+        # Sparse GRPO (CP1) leaves zeros at tool tokens. Mask their behavior log-probs
+        # before TIS exponentiation and mismatch diagnostics, including -inf placeholders.
+        behavior_log_probs = [
+            torch.where(mask != 0, row, 0) for mask, row in zip(pg_loss_masks, behavior_log_probs, strict=True)
+        ]
     if not is_score_centering and (args.get_mismatch_metrics or args.use_tis):
         # Rejection rates must count rejected tokens, so aggregate diagnostics with the original masks.
         sum_of_sample_mean_for_mismatch_metrics = sum_of_sample_mean
@@ -1399,7 +1478,7 @@ def policy_loss_function(
             "args": args,
             "pg_loss": pg_loss,
             "train_log_probs": tis_train_log_probs,
-            "rollout_log_probs": batch["rollout_log_probs"],
+            "rollout_log_probs": behavior_log_probs,
             "loss_masks": batch["loss_masks"],
             "total_lengths": total_lengths,
             "response_lengths": response_lengths,
@@ -1490,8 +1569,8 @@ def policy_loss_function(
     ppo_kl = sum_of_sample_mean(ppo_kl)
 
     train_rollout_logprob_abs_diff = None
-    if "rollout_log_probs" in batch and batch["rollout_log_probs"] is not None:
-        rollout_log_probs = torch.cat(batch["rollout_log_probs"], dim=0)
+    if behavior_log_probs is not None:
+        rollout_log_probs = torch.cat(behavior_log_probs, dim=0)
         # Train/inference mismatch = |train-engine logprob - rollout-engine logprob| for
         # the SAME tokens+weights. old_log_probs is the wrong reference under
         # --use-rollout-logprobs: there old_log_probs IS rollout_log_probs (see the

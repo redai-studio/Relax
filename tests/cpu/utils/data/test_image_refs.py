@@ -2,6 +2,9 @@
 
 """Image-ref descriptor contract for ``--sft-image-preprocess-on-rank``."""
 
+import base64
+from io import BytesIO
+
 import numpy as np
 import pytest
 import torch
@@ -35,8 +38,8 @@ def test_extract_stable_image_refs_accepts_none_and_empty():
     assert extract_stable_image_refs([], idx=0, source_name="unit") == []
 
 
-@pytest.mark.parametrize("payload", ["data:image/png;base64,AAAA", {"path": "data:image/png;base64,AAAA"}])
-def test_extract_stable_image_refs_rejects_inline_payloads(payload):
+@pytest.mark.parametrize("payload", ["data:image/png;base64,", {"path": "data:text/plain;base64,AAAA"}, "data:,x"])
+def test_extract_stable_image_refs_rejects_unsupported_data_uris(payload):
     with pytest.raises(ValueError, match="file-path image sources"):
         extract_stable_image_refs([payload], idx=1, source_name="unit")
 
@@ -221,7 +224,8 @@ def test_hf_kind_rebuild_uses_image_processor_only(monkeypatch):
 
 
 @pytest.mark.parametrize("size", [(35, 21), (500, 1)])
-def test_producer_and_rebuild_preserve_pixel_values(monkeypatch, tmp_path, size):
+@pytest.mark.parametrize("inline", [False, True])
+def test_producer_and_rebuild_preserve_pixel_values(monkeypatch, tmp_path, size, inline):
     from relax.utils.data import processor_pool
     from relax.utils.multimodal.config import MultimodalConfig
 
@@ -251,11 +255,20 @@ def test_producer_and_rebuild_preserve_pixel_values(monkeypatch, tmp_path, size)
     monkeypatch.setattr(processor_pool, "_worker_multimodal_config", MultimodalConfig(image_max_token_num=4))
     monkeypatch.setattr(image_rebuild, "_worker_threads_limited", True)
 
+    def png_uri(color: str) -> str:
+        buffer = BytesIO()
+        Image.new("RGB", size, color).save(buffer, format="PNG")
+        return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+
+    sources = [str(path)]
+    if inline:
+        sources.extend([png_uri("black"), {"path": png_uri("white")}])
+    refs = extract_stable_image_refs(sources, idx=0, source_name="unit")
     tokens, produced = processor_pool.process_sample_from_paths_in_worker(
-        "prompt", {"image": [str(path)]}, {"return_tensors": "pt"}
+        "prompt", {"image": sources}, {"return_tensors": "pt"}
     )
     descriptor = build_image_ref_descriptor(
-        [str(path)], produced["pixel_values"], produced["image_grid_thw"], HF_PROCESSOR_IMAGE_DESCRIPTOR_KIND
+        refs, produced["pixel_values"], produced["image_grid_thw"], HF_PROCESSOR_IMAGE_DESCRIPTOR_KIND
     )
     rebuilt, _ = image_rebuild.build_image_features_in_worker(descriptor)
 
@@ -267,6 +280,8 @@ def test_producer_and_rebuild_preserve_pixel_values(monkeypatch, tmp_path, size)
 
 @pytest.mark.parametrize("keep_fp32", [False, True], ids=["default-bf16", "preserve-fp32"])
 def test_producer_and_rebuild_honor_image_pixel_precision(monkeypatch, tmp_path, keep_fp32):
+    from relax.engine.sft.dataset.multimodal import preprocess_multimodal
+    from relax.engine.sft.dataset.sample import CanonicalSample
     from relax.utils.data import processor_pool
 
     source = torch.tensor([[1.001, -1.001, 3.1415]], dtype=torch.float32)
@@ -298,9 +313,15 @@ def test_producer_and_rebuild_honor_image_pixel_precision(monkeypatch, tmp_path,
     rebuilt, _ = image_rebuild.build_image_features_in_worker(descriptor)
     expected = source if keep_fp32 else torch.tensor([[1.0, -1.0, 3.140625]], dtype=torch.bfloat16)
     assert tokens == [1, 2]
-    for result in (produced, rebuilt):
+    sample = CanonicalSample(messages=[], images=[str(path)], metadata={"source_dataset": "test", "row_index": 0})
+    _, local = preprocess_multimodal(
+        sample, processor_pool=None, in_worker=True, rendered_text="prompt", processor_kwargs={"return_tensors": "pt"}
+    )
+    # Whole-row workers can drop these pixels before returning a reference.
+    assert not local["pixel_values"].is_shared()
+    assert produced["pixel_values"].is_shared() and rebuilt["pixel_values"].is_shared()
+    for result in (produced, rebuilt, local):
         assert result["pixel_values"].dtype == expected.dtype
-        assert result["pixel_values"].is_shared()
         torch.testing.assert_close(result["pixel_values"], expected, rtol=0, atol=0)
         assert result["image_grid_thw"].dtype == torch.int64
 

@@ -520,6 +520,22 @@ def _decision(action, delta=1):
     )
 
 
+@pytest.mark.parametrize("action", [ScalingAction.SCALE_OUT, ScalingAction.SCALE_IN])
+def test_autoscaler_targets_the_only_named_rollout_model(action):
+    payload = _engines_payload([{"rank": i, "url": f"http://e{i}", "status": "active"} for i in range(2)])
+    payload["models"]["actor"] = payload["models"].pop("default")
+    session = _FakePostSession(get_payload=payload, post_payload={"request_id": "r1"})
+    svc = _service(session)
+    svc.metrics_collector = Mock(collect_all=AsyncMock(return_value={}))
+    svc.metrics_collector.get_aggregated_metrics.return_value = AggregatedMetrics(num_engines=2)
+    svc.decision_engine = Mock()
+    svc.decision_engine.evaluate.return_value = _decision(action)
+
+    asyncio.run(svc._evaluate_and_scale())
+
+    assert session.post_calls[0][1]["model_name"] == "actor"
+
+
 def test_scale_out_noop_not_pending_records_history():
     session = _FakePostSession(post_status=200, post_payload={"request_id": "noop-xyz", "status": "NOOP"})
     svc = _service(session=session)

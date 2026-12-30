@@ -273,6 +273,7 @@ def test_worker_forwards_disabled_video_audio_option(monkeypatch):
         "video prompt",
         {"videos": [frames]},
         {**options, "videos_kwargs": {"do_sample_frames": False, "do_resize": False}},
+        share_memory=True,
     )
     assert process.call_args.args[1]["videos"][0] is frames
     assert not frames.is_shared()

@@ -15,9 +15,9 @@ def megamoe_forward(self, hidden_states, top_k_index, top_k_weights, *, ep_group
     from fsdp_turbo.distributed.expert_parallel.utils import fixed_router_for_debug, normalize_expert_args
     from hyper_multicore import MegaMoeExperts
 
-    top_k_index, top_k_weights = normalize_expert_args(top_k_index, top_k_weights)
     shape = hidden_states.shape
     hidden_states = hidden_states.reshape(-1, shape[-1])
+    top_k_index, top_k_weights = normalize_expert_args(top_k_index, top_k_weights, num_tokens=hidden_states.shape[0])
     if fixed_router:
         top_k_index, top_k_weights = fixed_router_for_debug(top_k_index, top_k_weights, self.num_global_experts)
     gate_up = self.gate_up_proj.to_local() if isinstance(self.gate_up_proj, DTensor) else self.gate_up_proj
@@ -25,16 +25,13 @@ def megamoe_forward(self, hidden_states, top_k_index, top_k_weights, *, ep_group
     key = (ep_group, hidden_states.device, shape[-1], down.shape[-1], self.num_global_experts, top_k_index.shape[-1])
     executor = _EXECUTORS.get(key)
     if executor is None:
+        # Hyper infers the layout from the caller-owned weights on the first forward.
         executor = MegaMoeExperts(
             hidden_size=shape[-1],
             intermediate_size=down.shape[-1],
             num_experts=self.num_global_experts,
             top_k=top_k_index.shape[-1],
             ep_group=ep_group,
-            create_parameters=False,
-            expert_weight_layout="EOI",
-            dispatch_mode="push",
-            apply_probs_before_fc2=False,
         )
         _EXECUTORS[key] = executor
         logger.info(
