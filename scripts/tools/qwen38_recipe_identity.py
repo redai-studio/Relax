@@ -2,6 +2,7 @@
 """Persist and validate long-context recipe identity without loading
 weights."""
 
+import argparse
 import json
 import os
 import sys
@@ -56,12 +57,39 @@ def build_profile_identity(train_env: dict[str, str], argv: list[str]) -> dict[s
     return {"backend_profile": "mok-fsdp-bf16", "argv": semantic, "features": features}
 
 
-def _recipe_args(argv: list[str], *, legacy_logits: bool, skip_save_interval: bool = False) -> list[str]:
+def _native_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    parser.add_argument("--sft-logits-chunk-size", type=int)
+    parser.add_argument("--log-probs-chunk-size", type=int)
+    parser.add_argument("--ckpt-step")
+    parser.add_argument("--use-checkpoint-opt_param-scheduler", action="store_true")
+    return parser.parse_known_args(argv)
+
+
+def _saved_native_projection(manifest: Path) -> int:
+    # Before unification, only the full command distinguished a PPL override from a projection override.
+    path = manifest.parent / "logs/effective-config.json"
+    try:
+        argv = json.loads(path.read_text())["argv"]
+        if isinstance(argv, list) and all(isinstance(arg, str) for arg in argv):
+            options, _ = _native_args(argv)
+            if options.sft_logits_chunk_size is not None:
+                return options.sft_logits_chunk_size
+            if options.log_probs_chunk_size is not None:
+                return options.log_probs_chunk_size
+    except (OSError, ValueError, KeyError, TypeError, argparse.ArgumentError):
+        pass
+    raise ValueError(
+        "Cannot determine the original SFT projection size from --log-probs-chunk-size alone. "
+        "Restore logs/effective-config.json or set projection_chunk_size in a copy of recipe-config.json "
+        "to the original projection size and remove the PPL override from extra_args."
+    )
+
+
+def _profile_args(argv: list[str], *, legacy_logits: bool) -> list[str]:
     # Before the rename, --log-probs-chunk-size controlled PPL independently of the SFT projection.
     projection = "--sft-logits-chunk-size" if legacy_logits else "--log-probs-chunk-size"
-    skip_values = {"--ckpt-step"}
-    if skip_save_interval:
-        skip_values.add("--save-interval")
+    skip_values = {"--ckpt-step", "--save-interval"}
     if legacy_logits:
         skip_values.add("--log-probs-chunk-size")
     args = iter(argv)
@@ -79,12 +107,27 @@ def _recipe_args(argv: list[str], *, legacy_logits: bool, skip_save_interval: bo
 
 
 def build_recipe_identity(
-    settings: dict[str, str], extra_args: list[str], profile: dict[str, Any], *, legacy_logits: bool = False
+    settings: dict[str, str], extra_args: list[str], profile: dict[str, Any], *, manifest: Path | None = None
 ) -> dict[str, Any]:
     identity: dict[str, Any] = dict(settings)
-    identity["extra_args"] = _recipe_args(extra_args, legacy_logits=legacy_logits, skip_save_interval=bool(profile))
-    if profile:
-        identity["profile"] = dict(profile, argv=_recipe_args(profile["argv"], legacy_logits=legacy_logits))
+    if not profile:
+        options, identity["extra_args"] = _native_args(extra_args)
+        rows = options.log_probs_chunk_size
+        if manifest is not None and "projection_chunk_size" not in settings:
+            rows = options.sft_logits_chunk_size
+            if rows is None and options.log_probs_chunk_size is not None:
+                rows = _saved_native_projection(manifest)
+        # The original native recipe used 2048 when there was no override.
+        rows = rows if rows is not None else int(settings.get("projection_chunk_size", 2048))
+        identity["projection_chunk_size"] = rows if rows > 0 else 1024
+        return identity
+
+    # The preset can live in profile.argv while only the PPL override appears in extra_args.
+    legacy = manifest is not None and any(
+        arg.partition("=")[0] == "--sft-logits-chunk-size" for arg in (*profile["argv"], *extra_args)
+    )
+    identity["extra_args"] = _profile_args(extra_args, legacy_logits=legacy)
+    identity["profile"] = dict(profile, argv=_profile_args(profile["argv"], legacy_logits=legacy))
     return identity
 
 
@@ -92,8 +135,6 @@ def _load_recipe_identity(manifest: Path) -> dict[str, Any]:
     saved = json.loads(manifest.read_text())
     profile = saved.pop("profile", {})
     extras = saved.pop("extra_args", [])
-    # The preset can live in profile.argv while only the PPL override appears in extra_args.
-    legacy = any(arg.partition("=")[0] == "--sft-logits-chunk-size" for arg in (*profile.get("argv", []), *extras))
     if profile:
         features = profile["features"]
         if "RELAX_SFT_SELECTIVE_LOGITS" in features:
@@ -101,7 +142,7 @@ def _load_recipe_identity(manifest: Path) -> dict[str, Any]:
         if profile.get("backend_profile") == "mok-bf16-ddp":
             # Earlier DDP recipes recorded an unused LCE environment variable.
             features.pop("RELAX_SFT_FUSED_LCE_CHUNK_SIZE", None)
-    return build_recipe_identity(saved, extras, profile, legacy_logits=legacy)
+    return build_recipe_identity(saved, extras, profile, manifest=manifest)
 
 
 def validate_recipe_identity(
@@ -135,7 +176,10 @@ def main() -> None:
     elif action == "check":
         root, resume, dry_run = Path(args[0]), args[1] == "1", args[2] == "1"
         settings = dict(zip(IDENTITY_KEYS, args[3:15], strict=True))
-        identity = build_recipe_identity(settings, args[15:], json.loads(os.environ["QWEN38_PROFILE_IDENTITY_JSON"]))
+        profile = json.loads(os.environ["QWEN38_PROFILE_IDENTITY_JSON"])
+        if not profile:
+            settings["projection_chunk_size"] = args[15]
+        identity = build_recipe_identity(settings, args[16:], profile)
         try:
             validate_recipe_identity(root, Path(os.environ["LOAD_DIR"]), identity, resume=resume, dry_run=dry_run)
         except ValueError as exc:

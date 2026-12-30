@@ -15,6 +15,8 @@ from scripts.tools.qwen38_recipe_identity import (
 
 def identity(*, base=(), extra=(), steps=200, feature="1", profile=True, settings=None):
     settings = settings or {"model": "/weights", "data": "/data", "gbs": "4", "seed": "17"}
+    if not profile:
+        settings = dict(settings, projection_chunk_size="2048")
     env = {"RELAX_QWEN38_HC_HEAD_RECOMPUTE": feature, "CLEARML_CACHE_DIR": "/logs"}
     argv = [
         "--num-rollout",
@@ -132,14 +134,46 @@ def test_profile_allows_output_and_logging_changes_but_keeps_training_features(t
 
 
 @pytest.mark.parametrize("profile", [False, True])
-@pytest.mark.parametrize("saved_option", ["--sft-logits-chunk-size=512", "--log-probs-chunk-size=512"])
-def test_resume_preserves_projection_chunk_size(tmp_path, profile, saved_option):
-    source = saved(tmp_path, identity(extra=(saved_option,), profile=profile))
+def test_resume_preserves_projection_chunk_size(tmp_path, profile):
+    source = saved(tmp_path, identity(extra=("--log-probs-chunk-size=512",), profile=profile))
     current = identity(extra=("--log-probs-chunk-size", "512"), profile=profile)
     validate_recipe_identity(source, source, current, resume=True, dry_run=True)
     changed = identity(extra=("--log-probs-chunk-size", "1024"), profile=profile)
     with pytest.raises(ValueError, match="differs from the saved"):
         validate_recipe_identity(source, source, changed, resume=True, dry_run=True)
+
+
+@pytest.mark.parametrize(
+    "extra,argv,rows",
+    [
+        (["--sft-logits-chunk-size=512"], None, "512"),
+        (["--log-probs-chunk-size=4096"], ["--sft-logits-chunk-size", "2048", "--log-probs-chunk-size=4096"], "2048"),
+        (
+            ["--log-probs-chunk-size", "4096"],
+            ["--log-probs-chunk-size=2048", "--log-probs-chunk-size", "4096"],
+            "4096",
+        ),
+    ],
+)
+def test_native_resume_uses_original_projection_not_ppl(tmp_path, extra, argv, rows):
+    # Historical native manifests saved user overrides but omitted the script preset.
+    source = saved(tmp_path, dict(model="/weights", data="/data", gbs="4", seed="17", extra_args=extra))
+    if argv is not None:
+        (source / "logs").mkdir()
+        (source / "logs/effective-config.json").write_text(json.dumps({"argv": argv}))
+    current = identity(profile=False, extra=() if rows == "2048" else ("--log-probs-chunk-size", rows))
+    validate_recipe_identity(source, source, current, resume=True, dry_run=True)
+    changed = identity(profile=False, extra=() if rows == "4096" else ("--log-probs-chunk-size", "4096"))
+    with pytest.raises(ValueError, match="differs from the saved"):
+        validate_recipe_identity(source, source, changed, resume=True, dry_run=True)
+
+
+def test_native_resume_requires_evidence_for_ambiguous_chunk_size(tmp_path):
+    source = saved(
+        tmp_path, dict(model="/weights", data="/data", gbs="4", seed="17", extra_args=["--log-probs-chunk-size=4096"])
+    )
+    with pytest.raises(ValueError, match="logs/effective-config.json"):
+        validate_recipe_identity(source, source, identity(profile=False), resume=True, dry_run=True)
 
 
 def test_resume_keeps_projection_size_instead_of_legacy_ppl_size(tmp_path):
