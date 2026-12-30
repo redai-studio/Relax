@@ -20,7 +20,7 @@ from relax.utils import http_utils
 from relax.utils.async_utils import run
 
 
-def start(tmp_path, mode="benchmark", rollout=None, **options):
+def start(tmp_path, mode="benchmark", rollout=None, operator_roles=None, **options):
     args = SimpleNamespace(
         hybrid=True,
         fully_async=True,
@@ -41,7 +41,7 @@ def start(tmp_path, mode="benchmark", rollout=None, **options):
         over_sampling_batch_size=4,
         max_staleness=2,
         num_rollout=10,
-        hot_tune=dict(mode=mode, directory=str(tmp_path), rollout=rollout or {}),
+        hot_tune=dict(mode=mode, directory=str(tmp_path), rollout=rollout or {}, operator_roles=operator_roles or []),
     )
     vars(args).update(options)
     configure_hot_tune(args)
@@ -63,8 +63,10 @@ def start(tmp_path, mode="benchmark", rollout=None, **options):
     )
 
 
-def plan(session, control, target, **candidate):
+def plan(session, control, target, *, dp_ranks=None, **candidate):
     body = dict(target=target, candidate=candidate, expected_revision=session.snapshot()["active_revision"])
+    if dp_ranks is not None:
+        body["dp_ranks"] = dp_ranks
     identifier = control.plan(body, None)["id"]
     session.plan(identifier)
     return control.status(identifier)
@@ -377,6 +379,470 @@ async def test_runtime_scheduler_changes_only_reserved_limit_without_replacing_e
     await asyncio.wait_for(asyncio.wrap_future(asyncio.run_coroutine_threadsafe(dispatch(), pool.generation_loop)), 2)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "algorithm", "colocated"),
+    [
+        ("runtime", None, False),
+        ("benchmark", "EAGLE", False),
+        ("benchmark", "EAGLE", True),
+    ],
+)
+async def test_rollout_dp_promotion_recovers_only_the_failed_batch(tmp_path, monkeypatch, mode, algorithm, colocated):
+    from relax.hot_tune.rollout import replay_settings
+
+    session, control = start(
+        tmp_path,
+        mode,
+        hybrid=not colocated,
+        fully_async=False,
+        rollout={"running_capacity": 8},
+        sglang_speculative_algorithm=algorithm,
+        sglang_max_running_requests=4,
+        rollout_num_gpus=6,
+    )
+    pool = session.parallelism
+    pool.manager._training_weight_updating = True
+
+    async def advance():
+        if colocated:
+            await session.before_generation(session.snapshot()["active_revision"])
+        else:
+            await session.prepare()
+
+    limits = {"first": 4, "second": 4, "third": 4}
+    pool.server.engines[:] = [
+        SimpleNamespace(get_url=SimpleNamespace(remote=AsyncMock(return_value=f"http://{host}"))) for host in limits
+    ]
+    writes = []
+
+    async def admin(request):
+        host = request.url.host
+        if request.method == "POST":
+            limits[host] = json.loads(request.content)["server_args"]["relax_autotune_running_limit"]
+            writes.append(host)
+            if host == "third" and writes.count(host) == 1:
+                raise httpx.ReadTimeout("Lost acknowledgement after applying the new limit")
+            return httpx.Response(200, json=[True])
+        state = {
+            "relax_autotune_running_capacity": 8,
+            "relax_autotune_capture_bs": [1, 4, 8],
+            "effective_max_running_requests_per_dp": limits[host],
+        }
+        return httpx.Response(200, json={"internal_states": [state]})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(admin), **kw))
+    for ranks in ([], [True], [1, 1], [-1], [3], [0, 1, 2]):
+        assert plan(session, control, ENGINE_TARGET, dp_ranks=ranks, max_running_requests=7)["phase"] == "refused"
+    assert plan(session, control, CONCURRENCY_TARGET, dp_ranks=[1], request_concurrency=1)["phase"] == "refused"
+
+    assert session.snapshot()["running_capacity"] == 8
+    if mode == "benchmark":
+        assert plan(session, control, ENGINE_TARGET, max_running_requests=9)["phase"] == "refused"
+        assert plan(session, control, ENGINE_TARGET, chunked_prefill_size=4096)["phase"] == "refused"
+    assert TP_TARGET not in session.targets()
+    proposal = plan(session, control, ENGINE_TARGET, dp_ranks=[1], max_running_requests=7)
+    canary = control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)["id"]
+    await advance()
+    assert list(limits.values()) == [4, 7, 4]
+    if colocated:
+        assert control.status(canary)["first_rollout_id"] == 0
+    assert session.snapshot()["canary"]["dp_ranks"] == [1]
+    assert plan(session, control, ENGINE_TARGET, max_running_requests=6)["phase"] == "refused"
+    with pytest.raises(RuntimeError, match="canary"):
+        replay_settings(session.directory)
+    with pytest.raises(HTTPException) as exc:
+        control.apply(dict(promote_id=proposal["id"], expected_revision=1), None)
+    assert exc.value.status_code == 409
+
+    failed = control.apply(dict(promote_id=canary, expected_revision=1), None)["id"]
+    await advance()
+    assert control.status(failed)["phase"] == "recovered"
+    assert list(limits.values()) == [4, 7, 4]
+    assert session.snapshot()["active_update"] == canary
+
+    body = dict(promote_id=canary, expected_revision=2)
+    promoted = control.apply(body, "promote")["id"]
+    await advance()
+    assert control.apply(body, "promote")["id"] == promoted
+    assert writes.count("second") == 1
+    assert list(limits.values()) == [7, 7, 7]
+    assert [row["dp_rank"] for row in control.status(promoted)["receipts"]] == [0, 2]
+    assert replay_settings(session.directory)["_rollout_engine_overrides"]["max_running_requests"] == 7
+    undo = control.rollback(promoted, dict(expected_revision=3), None)["id"]
+    await advance()
+    assert control.status(undo)["phase"] == "rolled_back"
+    assert list(limits.values()) == [4, 4, 4]
+    assert session.snapshot()["active_update"] is None
+    assert replay_settings(session.directory) == {}
+
+
+@pytest.mark.asyncio
+async def test_colocated_scheduler_promotion_closes_on_unreadable_canary(tmp_path, monkeypatch):
+    from relax.distributed.settlement import UnsafeInferenceError
+
+    session, control = start(
+        tmp_path,
+        hybrid=False,
+        fully_async=False,
+        rollout={"running_capacity": 8},
+        sglang_max_running_requests=4,
+        sglang_chunked_prefill_size=512,
+        rollout_num_gpus=4,
+    )
+    pool = session.parallelism
+    pool.server.engines[:] = [
+        SimpleNamespace(get_url=SimpleNamespace(remote=AsyncMock(return_value="http://first"))),
+        object(),
+    ]
+    values = dict(max_running_requests=4, chunked_prefill_size=512)
+    unavailable = False
+
+    async def admin(request):
+        if unavailable:
+            raise httpx.ReadTimeout("lost scheduler")
+        if request.method == "POST":
+            fields = json.loads(request.content)["server_args"]
+            values.update(
+                max_running_requests=fields["relax_autotune_running_limit"],
+                chunked_prefill_size=fields["relax_autotune_chunked_prefill_size"],
+            )
+            return httpx.Response(200, json=[True])
+        state = dict(
+            relax_autotune_running_capacity=8,
+            relax_autotune_capture_bs=[1, 4, 8],
+            relax_autotune_settings=values,
+            effective_max_running_requests_per_dp=values["max_running_requests"],
+        )
+        return httpx.Response(200, json={"internal_states": [state]})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(admin), **kw))
+    patch = dict(max_running_requests=6, chunked_prefill_size=256)
+    proposal = plan(session, control, ENGINE_TARGET, dp_ranks=[0], **patch)
+    canary = control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)["id"]
+    await session.before_generation(0)
+    assert values == patch
+    unavailable = True
+    promote = control.apply(dict(promote_id=canary, expected_revision=1), None)["id"]
+    with pytest.raises(UnsafeInferenceError, match="DP 0"):
+        await session.before_generation(1)
+    status = control.status(promote)
+    assert status["phase"] == "failed" and "DP 0" in status["error"]
+    assert session.snapshot()["closed"] and pool.dispatch.worker_abort_lock.locked()
+
+
+def test_scheduler_replay_respects_launch_shapes_and_restores_defaults(monkeypatch):
+    from sglang.srt.managers import scheduler
+
+    from relax.hot_tune.rollout.sglang_limits import SchedulerSettings, _encode
+
+    graph = SimpleNamespace(capture_bs=[1, 2, 4], can_run_graph=lambda batch: batch.batch_size <= 4)
+    runner = SimpleNamespace(req_to_token_pool=SimpleNamespace(size=8), decode_cuda_graph_runner=graph)
+    state = SimpleNamespace(pp_max_micro_batch_size=8, prefill_max_requests=None)
+    monkeypatch.setattr(scheduler, "get_parallel", lambda: state)
+    monkeypatch.setattr(scheduler, "get_schedule", lambda: state)
+    monkeypatch.setattr(
+        scheduler, "get_context", lambda: SimpleNamespace(override=lambda owner, **kw: vars(state).update(kw))
+    )
+    engine = SimpleNamespace(
+        tp_worker=SimpleNamespace(model_runner=runner),
+        max_running_requests=8,
+        policy=SimpleNamespace(policy=SimpleNamespace(value="fcfs")),
+        page_size=16,
+        chunked_prefill_size=512,
+        truncation_align_size=256,
+        dynamic_chunk_sizer=None,
+        enable_priority_scheduling=True,
+        tree_cache=SimpleNamespace(disable=False),
+        enable_hierarchical_cache=False,
+        schedule_low_priority_values_first=False,
+    )
+    knobs = SchedulerSettings(engine, 4, True)
+    initial = dict(
+        max_running_requests=4,
+        chunked_prefill_size=512,
+        schedule_policy="fcfs",
+        prefill_max_requests=None,
+        cuda_graph_max_bs_decode=None,
+    )
+    assert knobs.read() == initial
+    assert knobs.initial == initial
+    for invalid in (
+        dict(cuda_graph_max_bs_decode=3),
+        dict(chunked_prefill_size=1024),
+        dict(chunked_prefill_size=127, max_running_requests=7),
+        dict(max_running_requests=9),
+    ):
+        with pytest.raises(ValueError):
+            knobs.prepare(_encode(invalid))
+        assert knobs.read() == initial
+    with pytest.raises(ValueError, match="256"):
+        knobs.prepare(_encode(dict(chunked_prefill_size=128, max_running_requests=7)))
+    with pytest.raises(ValueError, match="priority"):
+        knobs.prepare(_encode(dict(schedule_policy="lpm")))
+    assert knobs.read() == initial
+    for patch in (
+        dict(prefill_max_requests=1),
+        dict(cuda_graph_max_bs_decode=2),
+        dict(chunked_prefill_size=256, max_running_requests=6),
+    ):
+        knobs.apply(*knobs.prepare(_encode(patch)))
+        assert knobs.read() == initial | patch
+        if "cuda_graph_max_bs_decode" in patch:
+            assert graph.can_run_graph(SimpleNamespace(batch_size=2))
+            assert not graph.can_run_graph(SimpleNamespace(batch_size=4))
+        knobs.apply(*knobs.prepare(_encode({key: None for key in patch})))
+        assert knobs.read() == initial
+        assert graph.can_run_graph(SimpleNamespace(batch_size=4))
+        assert not graph.can_run_graph(SimpleNamespace(batch_size=5))
+
+
+@pytest.mark.asyncio
+async def test_rollout_operator_canary_undo_uses_selected_replica_across_groups(tmp_path, monkeypatch):
+    from relax.hot_tune.rollout.sglang_gdn import BASELINE_DIGEST, FUSED_DIGEST
+    from relax.hot_tune.rollout.targets import GDN_TARGET
+    from relax.utils.data import processing_utils
+
+    tokenizer = Mock()
+    tokenizer.encode.return_value = [1, 2]
+    monkeypatch.setattr(processing_utils, "load_tokenizer", Mock(return_value=tokenizer))
+    session, control = start(
+        tmp_path,
+        rollout={"target": GDN_TARGET},
+        rollout_num_gpus=4,
+        hf_checkpoint=str(tmp_path),
+        sglang_speculative_algorithm=None,
+        sglang_cuda_graph_backend_prefill="disabled",
+    )
+    pool = session.parallelism
+    pool.manager._training_weight_updating = True
+    engine = SimpleNamespace(
+        get_url=SimpleNamespace(remote=AsyncMock(return_value="http://canary")),
+        get_weight_version=SimpleNamespace(remote=AsyncMock(return_value=3)),
+    )
+    # The untouched first group deliberately has no callable engine endpoint.
+    server = pool.server
+    server.engines = [*server.engines, engine]
+    server.engine_groups.append(
+        SimpleNamespace(gpu_offset=2, num_gpus_per_engine=2, engines=[engine], sglang_overrides={})
+    )
+    switches = []
+
+    async def admin(request):
+        if request.url.path == "/generate":
+            meta = dict(
+                weight_version=3,
+                input_token_logprobs=[[None, 1], [-1, 2]],
+                output_token_logprobs=[[-1, 3], [-1, 4]],
+                output_top_logprobs=[[], []],
+            )
+            return httpx.Response(200, json={"meta_info": meta})
+        if request.url.path == "/set_internal_state":
+            switches.append(json.loads(request.content)["rid"].split(":")[0])
+            return httpx.Response(200, json=[True])
+        digest = switches[-1] if switches else BASELINE_DIGEST
+        op = dict(pid=10, epoch=len(switches), digest=digest, decode_graph_batches=[1])
+        return httpx.Response(200, json={"tp_size": 2, "internal_states": [{"relax_gdn_operator": op}]})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(admin), **kw))
+    proposal = plan(session, control, GDN_TARGET, dp_ranks=[1], operator_digest=FUSED_DIGEST)
+    canary = control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)["id"]
+    await session.prepare()
+    assert control.status(canary)["receipts"][0]["dp_rank"] == 1
+    assert switches == [FUSED_DIGEST]
+    undo = control.rollback(canary, dict(expected_revision=1), None)["id"]
+    await session.prepare()
+    assert control.status(undo)["phase"] == "rolled_back"
+    assert switches == [FUSED_DIGEST, BASELINE_DIGEST]
+    assert session.snapshot()["active_update"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("incomplete", [False, True])
+async def test_rollout_promotion_keeps_dispatch_paused_after_failed_recheck(tmp_path, monkeypatch, incomplete):
+    from relax.distributed.settlement import UnsafeInferenceError
+    from relax.hot_tune.rollout.parallelism import CanaryBatch
+    from relax.utils.data import processing_utils
+
+    monkeypatch.setattr(processing_utils, "load_tokenizer", Mock(return_value=Mock(encode=lambda *a, **kw: [1, 2])))
+    session, _ = start(
+        tmp_path,
+        operator_roles=["rollout"],
+        rollout_num_gpus=4,
+        hf_checkpoint=str(tmp_path),
+        sglang_speculative_algorithm=None,
+        sglang_cuda_graph_backend_prefill="disabled",
+    )
+    pool = session.parallelism
+    other = SimpleNamespace(get_weight_version=SimpleNamespace(remote=AsyncMock()))
+    canary = SimpleNamespace(get_url=SimpleNamespace(remote=AsyncMock(return_value="http://canary")))
+    pool.server.engines[:] = [other, canary]
+    state = dict(
+        digest="candidate",
+        tp_ranks=[{}] if incomplete else [{}, {}],
+        executed=True,
+        output_check_failed=not incomplete,
+    )
+    info = dict(tp_size=2, internal_states=[{"relax_method": state}])
+    client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=info))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=transport, **kw))
+
+    with pytest.raises(UnsafeInferenceError, match="DP 1"):
+        await pool.update_operator("candidate", CanaryBatch([1], "native", promote=True))
+    other.get_weight_version.remote.assert_not_awaited()
+
+    async def try_dispatch():
+        abort = asyncio.Event()
+        asyncio.get_running_loop().call_soon(abort.set)
+        return await pool.dispatch.acquire(abort)
+
+    admitted = asyncio.run_coroutine_threadsafe(try_dispatch(), pool.generation_loop)
+    assert not await asyncio.wait_for(asyncio.wrap_future(admitted), 2)
+
+
+@pytest.fixture
+def reserved_pool(tmp_path, monkeypatch):
+    from relax.utils.data import processing_utils
+
+    monkeypatch.setattr(processing_utils, "load_tokenizer", Mock(return_value=Mock(encode=lambda *a, **kw: [1, 2])))
+    return start(
+        tmp_path,
+        rollout={"running_capacity": 8},
+        hf_checkpoint=str(tmp_path),
+        sglang_speculative_algorithm=None,
+        sglang_max_running_requests=4,
+        sglang_chunked_prefill_size=512,
+        sglang_enable_priority_scheduling=True,
+    )
+
+
+def test_priority_scheduling_does_not_offer_lpm(reserved_pool):
+    session, control = reserved_pool
+    assert "schedule_policy" not in session.snapshot()["scheduler"]["fields"]
+    assert plan(session, control, ENGINE_TARGET, schedule_policy="lpm")["phase"] == "refused"
+
+
+def restart_pool(session, field, changes):
+    from relax.hot_tune.rollout import replay_settings
+
+    for revision, (old, new, scheduler) in enumerate(changes):
+        session.state.commit(
+            revision,
+            dict(
+                id=str(revision) * 32,
+                target=ENGINE_TARGET,
+                candidate={field: new},
+                previous={field: old},
+                scheduler_update=scheduler,
+            ),
+            replayable=True,
+        )
+    manager = session.parallelism.manager
+    vars(manager.args).update(replay_settings(session.directory))
+    manager.args._resume_rollout_updates = True
+    manager.server.engine_groups[0].sglang_overrides.update(manager.args._rollout_engine_overrides)
+    manager._initialize_rollout_updates(session.directory)
+    return manager.rollout_updates
+
+
+def test_rollout_replay_keeps_only_scheduler_changes_since_last_rebuild(reserved_pool):
+    session, control = reserved_pool
+    resumed = restart_pool(session, "chunked_prefill_size", [(512, 256, True), (256, 1024, False)])
+    assert resumed.snapshot()["scheduler"]["chunk_capacity"] == 1024
+    proposal = plan(resumed, control, ENGINE_TARGET, chunked_prefill_size=768)
+    assert proposal["previous"] == {"chunked_prefill_size": 1024}
+    control.rollback(resumed.snapshot()["active_update"], dict(expected_revision=2), None)
+    resumed._admit()
+    pool = resumed.parallelism
+    assert pool.next_overrides.get("chunked_prefill_size", resumed.args.sglang_chunked_prefill_size) == 512
+    assert pool.next_scheduler_overrides == {"chunked_prefill_size": 256}
+
+
+def mock_rebuild(session, monkeypatch, launch_chunk, actual):
+    pool = session.parallelism
+    engine = SimpleNamespace(
+        _actor_id=Mock(hex=lambda: "worker"), get_url=SimpleNamespace(remote=AsyncMock(return_value="http://worker"))
+    )
+    group = pool.server.engine_groups[0]
+    group.engines[:] = [engine]
+    launches = []
+
+    async def launch(layout):
+        group.sglang_overrides = layout[0][3]
+        options = scheduler_options(session.args, {"max_running_requests": 4})
+        launches.append(dict(options["hot_tune"].scheduler_overrides))
+
+    monkeypatch.setattr(pool, "_retire", AsyncMock())
+    monkeypatch.setattr(pool, "_start", launch)
+    monkeypatch.setattr(pool, "_generate_probe", AsyncMock(return_value=[dict(input=[-1.0], output=[])]))
+
+    def admin(request):
+        if request.url.path == "/workers":
+            return httpx.Response(200, json={"workers": []})
+        state = {"relax_autotune_settings": actual}
+        info = dict(tp_size=2, chunked_prefill_size=launch_chunk, internal_states=[state])
+        return httpx.Response(200, json=info)
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(admin), **kw))
+    return launches
+
+
+@pytest.mark.asyncio
+async def test_rollout_rebuild_verifies_live_chunk_and_restores_overrides(reserved_pool, monkeypatch):
+    from relax.hot_tune.rollout.sync import SyncAction
+
+    session, control = reserved_pool
+    pool = session.parallelism
+    pool.manager._training_weight_updating = True
+    pool.scheduler_overrides.update(chunked_prefill_size=256, prefill_max_requests=2)
+    session.args._rollout_scheduler_overrides = pool.scheduler_overrides
+    proposal = plan(session, control, ENGINE_TARGET, chunked_prefill_size=1024)
+    assert proposal["previous"] == {"chunked_prefill_size": 256}
+    control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)
+    launches = mock_rebuild(session, monkeypatch, 1024, dict(chunked_prefill_size=256, prefill_max_requests=2))
+    assert await session.prepare() == SyncAction.PUBLISH
+    assert launches == [{"prefill_max_requests": 2}]
+    assert await session.publish("1", ["worker"]) == SyncAction.RESYNC_RESTORED
+    assert launches[-1] == {"chunked_prefill_size": 256, "prefill_max_requests": 2}
+    assert "256" in pool.error and "1024" in pool.error
+
+
+@pytest.mark.asyncio
+async def test_rollout_rollback_accepts_disabled_prefill_chunk(reserved_pool, monkeypatch):
+    from relax.hot_tune.rollout.sync import SyncAction
+
+    session, control = reserved_pool
+    session.args.sglang_chunked_prefill_size = -1
+    resumed = restart_pool(session, "chunked_prefill_size", [(-1, 512, False)])
+    pool = resumed.parallelism
+    pool.manager._training_weight_updating = True
+    mock_rebuild(resumed, monkeypatch, -1, dict(chunked_prefill_size=None))
+    undo = control.rollback(resumed.snapshot()["active_update"], dict(expected_revision=1), None)
+    assert await resumed.prepare() == SyncAction.PUBLISH
+    assert await resumed.publish("1", ["worker"]) == SyncAction.COMPLETE
+    receipt = control.status(undo["id"])
+    assert receipt["phase"] == "rolled_back"
+    assert receipt["receipts"][0]["replicas"][0]["engine_settings"]["chunked_prefill_size"] is None
+    assert "chunked_prefill_size" not in resumed.snapshot()["scheduler"]["fields"]
+
+
+def test_rollout_rollback_rebuilds_after_restart_loses_extra_capacity(reserved_pool):
+    session, control = reserved_pool
+    resumed = restart_pool(session, "max_running_requests", [(4, 12, False), (12, 6, True)])
+    server_args = resumed.args._rollout_engine_overrides.copy()
+    assert scheduler_options(resumed.args, server_args)["running_limit"] == 6
+    assert server_args["max_running_requests"] == 8
+    control.rollback(resumed.snapshot()["active_update"], dict(expected_revision=2), None)
+    resumed._admit()
+    assert resumed.parallelism.status == "pending"
+    assert resumed.parallelism.next_overrides["max_running_requests"] == 12
+
+
 def test_replaying_rebuilt_engine_can_exceed_original_reservation(tmp_path):
     session, _ = start(tmp_path)
     args = session.args
@@ -417,7 +883,7 @@ def test_eagle_does_not_offer_engine_replacement(tmp_path):
     refusal = plan(session, control, TP_TARGET, tp=1)
     assert refusal["phase"] == "refused" and "EAGLE" in refusal["error"]
     with pytest.raises(ValueError, match="EAGLE"):
-        start(tmp_path, rollout={"running_capacity": 16})
+        start(tmp_path, operator_roles=["rollout"])
 
 
 def test_rollout_only_closes_pending_update_after_last_batch(tmp_path):

@@ -1,6 +1,6 @@
 # 热调优（Hot-Tuning）HTTP API
 
-向运行中的作业提交变更或查看回执时，可以在这里查请求字段和状态。第一次运行请先看 [监督微调（SFT）算子试验](./quickstart.md#sft)或 [Rollout 张量并行（TP）切换](./quickstart.md#grpo)。
+在 [Swagger UI](https://redai-studio.github.io/Relax/zh/api/hot-tuning.html) 按路径浏览接口和请求示例，或下载 [OpenAPI JSON](../../docs/public/openapi/hot_tune.json)。本页说明各目标的启用条件、执行边界和回执。第一次运行请先看 [监督微调（SFT）算子试验](./quickstart.md#sft)或 [Rollout 张量并行（TP）切换](./quickstart.md#grpo)。
 
 ## 作业模式
 
@@ -74,6 +74,23 @@ curl -fsS -H "$AUTH" "$U/$plan"
 ```
 
 计划、提交和回退都可携带 `Idempotency-Key`。若响应丢失，可以用相同的键重发完全相同的操作和请求体。已投递或已有回执时返回原 ID。若只写入了请求文件，重试会重新检查版本、计划和在途请求，通过后补投。下一次操作应换新键。遇到 HTTP 409，先核对进行中的请求、当前版本和计划。401 表示令牌无效，404 可能表示功能未开启或 ID 不存在，422 表示输入不合法，503 可能表示执行器还在初始化。
+
+### 按 Rollout DP 副本灰度和推全
+
+固定推理池可以先更新部分独立 SGLang 引擎，观察后由调用方决定推全或回退。按 `GET U` 返回的 `layout` 顺序展开各组的 `replicas`，从 0 连续编号。每个编号包含一个完整 TP 组。切换时仍排空整个池，恢复后沿用原路由策略，不指定请求流量比例。
+
+预留池可按副本更新 `sglang.engine`。以快照的 `scheduler.fields` 为准，`runtime` 只开放请求上限。`benchmark` 还支持以下原地调度变更，以及已开放的 `sglang.gdn_decode`、`method.*` 和 `kernel.*`。
+
+- `schedule_policy` 可选 `fcfs` 或 `lpm`，后者需要可用的前缀缓存且不支持优先级调度。`prefill_max_requests` 限制每个预填充批次的请求数。
+- `chunked_prefill_size` 不能超过当前引擎启动时的分块大小 `scheduler.chunk_capacity`，须对齐 KV 页大小，且不能小于调度器的截断对齐长度（如有）。可与 `max_running_requests` 一起提交，例如 `{"chunked_prefill_size":512,"max_running_requests":4}`。
+- `cuda_graph_max_bs_decode` 只限制目标模型的解码图回放。上限须为已捕获的批大小，超限批次走 eager。回退后恢复原回放策略，捕获列表和 EAGLE 步数保持不变。
+
+核对每个副本的 `receipts[].settings`、`capacity` 和 `capture_batches`。引擎重建、TP 切换、引擎内部 DP Attention 和全池并发设置不支持按副本更新。
+
+1. 假设当前版本为 0，有两个副本且已预留足够容量。向 `POST U/plan` 提交 `{"target":"sglang.engine","candidate":{"max_running_requests":7},"dp_ranks":[1],"expected_revision":0}`。`dp_ranks` 须非空、无重复且保留至少一个原副本。省略该字段仍更新整组。
+2. 按常规流程提交 `plan_id`。回执为 `applied` 后，核对 `receipts[].dp_rank` 和 `GET U` 的 `canary`。灰度期间先完成推全或回退，再规划其他更新或重启 Rollout。
+3. 确认效果符合预期后，向 `POST U` 提交 `{"promote_id":"<灰度 apply ID>","expected_revision":1}`。执行器复核灰度副本，只切换其余副本。若回执为 `recovered`，本次尝试已撤销，原灰度仍生效。重新查询版本后可重试或回退。若复核发现灰度算子输出校验失败或无法确认执行，推全会抛出 `UnsafeInferenceError` 并保持停流。此时需先排查故障，不能按 `recovered` 处理。
+4. 灰度期间用灰度 apply ID 调用 `POST U/{id}/rollback`，仅恢复灰度副本。推全成功后改用推全操作的 ID，一次恢复整组到灰度前的配置。每次均传最新的 `expected_revision`。
 
 ## 完整停止和重启角色
 
@@ -235,18 +252,18 @@ curl -fsS -H "$AUTH" -H 'Content-Type: application/json' \
 
 Rollout 并发更新按实际副本数量计算。切换 TP 时使用[全异步](../../docs/zh/guide/fully-async-training.md)或 [Hybrid](../../docs/zh/guide/hybrid-training.md) 模式，每个新引擎需要同一节点内连续的卡位。在 YAML 中设置 `hot_tune.rollout`。两种模式都可使用下表中满足约束的 Tier 1 参数。Tier 2 和 Tier 3 仅限 `benchmark`。用 `GET /rollout/updates` 查询当前推理池实际开放的目标。
 
-| Rollout 目标                  | Tier   | 候选配置与生效方式                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| ----------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `sglang.parallel_topology`    | 3      | `{"tp":2}` 在权重同步边界调整推理池。从快照中选择当前资源可放置的 TP 宽度，模型和后端也须支持该分片。                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `rollout.request_concurrency` | 1      | `{"request_concurrency":8}` 按每个推理副本 8 个请求计算客户端分发的总并发上限。四个副本共用的分发上限为 32。此更新不改各引擎的 `max_running_requests`。                                                                                                                                                                                                                                                                                                                                                  |
-| `sglang.engine`               | 1 或 3 | 可修改 `max_running_requests`、`chunked_prefill_size`、`prefill_max_requests`、`schedule_policy`（`fcfs` 或 `lpm`）、`mem_fraction_static`（大于 0 且小于 1）或 `cuda_graph_max_bs_decode`。其中四个整数字段均须为正整数。每次修改一个字段，只有 `max_running_requests` 和 `chunked_prefill_size` 允许同时修改。仅单独调整 `max_running_requests` 且新值落在预留容量内时可原地更新（Tier 1）。调整 `chunked_prefill_size` 时，即使 TP 不变，也要重建受影响的副本（Tier 3）。其他引擎字段同样走重建流程。 |
-| `sglang.gdn_decode`           | 2      | 在 Gated DeltaNet（GDN）解码模式下，从快照中选取已登记的 `operator_digest`。调度器切换算子并重新捕获解码用的 CUDA Graph。                                                                                                                                                                                                                                                                                                                                                                                |
-| `rollout.refill`              | 1      | 仅适用于 Hybrid。`{"over_sampling_batch_size":48}` 调整新采样窗口一次补入的样本批量，至少须覆盖一个 rollout batch。                                                                                                                                                                                                                                                                                                                                                                                      |
-| `rollout.weight_sync`         | 1      | 仅适用于关闭 Rollout 卸载的 Hybrid 作业。评估步和最后一步始终推权。`{"update_weights_interval":2}` 在一次实际权重同步后启用新间隔。取值范围是 1 到 `max(1, max_staleness)`。                                                                                                                                                                                                                                                                                                                             |
+| Rollout 目标                  | Tier   | 候选配置与生效方式                                                                                                                                                                                                                                                                                                                                                                                                |
+| ----------------------------- | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sglang.parallel_topology`    | 3      | `{"tp":2}` 在权重同步边界调整推理池。从快照中选择当前资源可放置的 TP 宽度，模型和后端也须支持该分片。                                                                                                                                                                                                                                                                                                             |
+| `rollout.request_concurrency` | 1      | `{"request_concurrency":8}` 按每个推理副本 8 个请求计算客户端分发的总并发上限。四个副本共用的分发上限为 32。此更新不改各引擎的 `max_running_requests`。                                                                                                                                                                                                                                                           |
+| `sglang.engine`               | 1 或 3 | 可修改 `max_running_requests`、`chunked_prefill_size`、`prefill_max_requests`、`schedule_policy`（`fcfs` 或 `lpm`）、`mem_fraction_static`（大于 0 且小于 1）或 `cuda_graph_max_bs_decode`。其中四个整数字段均须为正整数。每次修改一个字段，只有 `max_running_requests` 和 `chunked_prefill_size` 允许同时修改。[预留池开放的调度参数](#按-rollout-dp-副本灰度和推全)可在容量内原地更新。更改显存比例等仍需重建。 |
+| `sglang.gdn_decode`           | 2      | 在 Gated DeltaNet（GDN）解码模式下，从快照中选取已登记的 `operator_digest`。调度器切换算子并重新捕获解码用的 CUDA Graph。                                                                                                                                                                                                                                                                                         |
+| `rollout.refill`              | 1      | 仅适用于 Hybrid。`{"over_sampling_batch_size":48}` 调整新采样窗口一次补入的样本批量，至少须覆盖一个 rollout batch。                                                                                                                                                                                                                                                                                               |
+| `rollout.weight_sync`         | 1      | 仅适用于关闭 Rollout 卸载的 Hybrid 作业。评估步和最后一步始终推权。`{"update_weights_interval":2}` 在一次实际权重同步后启用新间隔。取值范围是 1 到 `max(1, max_staleness)`。                                                                                                                                                                                                                                      |
 
 以下两种启动模式均保持推理池布局固定，同一作业最多选一种。`runtime` 仅支持预留请求池。
 
-- **预留请求池容量。** 使用支持调度器容量更新的 SGLang，例如设置 `running_capacity: 64` 并用 `--sglang-max-running-requests` 给出不超过该容量的正整数初值。如果只改 `max_running_requests`，且候选值落在预留容量内，执行器会先排空副本，再原地修改调度器。其他引擎配置变更仅在 `benchmark` 下走副本重建流程。
+- **预留请求池容量。** 使用支持调度器容量更新的 SGLang，例如设置 `running_capacity: 64` 并用 `--sglang-max-running-requests` 给出不超过该容量的正整数初值。执行器先排空副本，再原地修改调度器。快照中的 `running_capacity` 为预留上限。`scheduler.fixed` 为真时（如固定 EAGLE 或同步共卡预留池），只支持原地调度变更，不允许越界重建或更改推测参数。同步共卡在生成前生效，Hybrid 和全异步在推权准备时生效。其他支持重建的引擎配置仅可在 `benchmark` 下重建。
 - **GDN decode。** 设置 `target: sglang.gdn_decode`，要求 SGLang 提供兼容的 Qwen3.5 GDN 投影算子、eager prefill，并启用 decode CUDA Graph。TP 切换示例所用的 Qwen3-4B 不满足模型条件。
 
 ## SFT 工件、性能分析与输入采集

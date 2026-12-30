@@ -9,14 +9,14 @@ CONCURRENCY_TARGET = "rollout.request_concurrency"
 GDN_TARGET = "sglang.gdn_decode"
 REFILL_TARGET = "rollout.refill"
 SYNC_TARGET = "rollout.weight_sync"
-ENGINE_FIELDS = (
+SCHEDULER_FIELDS = (
     "max_running_requests",
     "chunked_prefill_size",
     "prefill_max_requests",
     "schedule_policy",
-    "mem_fraction_static",
     "cuda_graph_max_bs_decode",
 )
+ENGINE_FIELDS = (*SCHEDULER_FIELDS, "mem_fraction_static")
 
 
 def positive_int(value: Any) -> bool:

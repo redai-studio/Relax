@@ -8,6 +8,7 @@ import math
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -27,7 +28,7 @@ from relax.utils.logging_utils import get_logger
 
 from . import engine_group_size, shares_rollout_gpus, uses_weight_sync
 from .sync import SyncAction
-from .targets import ENGINE_FIELDS, GDN_TARGET, effective_engine_value
+from .targets import ENGINE_FIELDS, GDN_TARGET, SCHEDULER_FIELDS, effective_engine_value
 
 
 if TYPE_CHECKING:
@@ -85,8 +86,8 @@ def _engine_update_blocker(args: Any) -> str | None:
     if colocated:
         if getattr(args, "debug_rollout_only", False) or args.train_backend != "megatron":
             return "colocated method updates require a Megatron training actor"
-        if not fixed_methods:
-            return "colocated engines only support fixed method updates before generation"
+        if not (fixed_methods or settings.running_capacity):
+            return "colocated engines require fixed methods or a reserved scheduler pool before generation"
     elif not uses_weight_sync(args) or (getattr(args, "colocate", False) and not args.hybrid):
         return "engine replacement requires a dedicated Megatron rollout weight-sync boundary"
     if (
@@ -95,7 +96,9 @@ def _engine_update_blocker(args: Any) -> str | None:
         or args.rollout_num_gpus % args.rollout_num_gpus_per_engine
     ):
         return "engine updates require a whole number of GPU replicas"
-    if algorithm := getattr(args, "sglang_speculative_algorithm", None):
+    algorithm = getattr(args, "sglang_speculative_algorithm", None)
+    # One scheduler controls admission upstream of both EAGLE workers. Keep their pools and graphs fixed.
+    if algorithm and not (algorithm == "EAGLE" and settings.running_capacity):
         return f"sglang_speculative_algorithm={algorithm} requires coordinated draft and target engine updates"
     incompatible = ("use_opd", "use_critic", "router_dp_aware", "sglang_api_key")
     incompatible += ("_genrm_instances_resolved",) if colocated else ("offload_rollout", "offload_train")
@@ -119,7 +122,8 @@ def _engine_update_blocker(args: Any) -> str | None:
     if settings.running_capacity:
         limit = args.sglang_max_running_requests or 0
         # A committed engine rebuild may have grown the pool beyond the original reservation.
-        if limit <= 0 or (limit > settings.running_capacity and not getattr(args, "_resume_rollout_updates", False)):
+        replay_rebuild = not (colocated or algorithm) and getattr(args, "_resume_rollout_updates", False)
+        if limit <= 0 or (limit > settings.running_capacity and not replay_rebuild):
             raise ValueError(
                 f"Expected a positive initial limit within running_capacity={settings.running_capacity}, got {limit}"
             )
@@ -195,6 +199,27 @@ def compare_probes(reference: dict, candidate: dict) -> float:
     return max(fixed_deltas)
 
 
+@contextmanager
+def _recheck_canary(rank: int) -> Iterator[None]:
+    """An unreadable active replica cannot be treated as a recovered promotion."""
+    try:
+        yield
+    except UnsafeInferenceError:
+        raise
+    except Exception as error:
+        raise UnsafeInferenceError(f"Cannot verify DP {rank} canary. Keep rollout paused") from error
+
+
+@dataclass(frozen=True)
+class CanaryBatch:
+    ranks: list[int]
+    previous: dict | str
+    promote: bool
+
+    def selects(self, rank: int) -> bool:
+        return (rank in self.ranks) != self.promote
+
+
 class RolloutParallelism:
     """Own the requested layout and the set of workers awaiting publication."""
 
@@ -204,6 +229,7 @@ class RolloutParallelism:
         if server is None or not server.engines:
             raise RuntimeError("Rollout dispatch requires at least one active replica")
         self.server = server
+        self.overrides = {}
         if not getattr(manager.args, "_rollout_engine_blocker", None):
             if not server.router_ip or not server.router_port:
                 raise RuntimeError("TP switching requires a managed SGLang router")
@@ -229,6 +255,7 @@ class RolloutParallelism:
         self.drain_timeout = 300.0
         settings = manager.args._hot_tune
         self.running_capacity = settings.running_capacity
+        self.scheduler_overrides = dict(getattr(manager.args, "_rollout_scheduler_overrides", {}))
         self.directory = settings.rollout
         self.operator_digest: str | None = "native" if operators.enabled(manager.args, "rollout") else None
         if settings.rollout_target == GDN_TARGET:
@@ -243,10 +270,21 @@ class RolloutParallelism:
             if group not in self.staged
         ]
 
+    @property
+    def chunk_capacity(self) -> int | None:
+        return self.overrides.get(
+            "chunked_prefill_size", getattr(self.manager.args, "sglang_chunked_prefill_size", None)
+        )
+
     def engine_settings(self, fields: dict) -> dict:
-        return {
+        values = {
             field: self.overrides.get(field, getattr(self.manager.args, f"sglang_{field}", None)) for field in fields
         }
+        # A replay ceiling is independent of the launch-time capture configuration.
+        if "cuda_graph_max_bs_decode" in fields and self.can_update_scheduler(fields):
+            values["cuda_graph_max_bs_decode"] = None
+        values.update({k: v for k, v in self.scheduler_overrides.items() if k in fields})
+        return values
 
     async def resize_dispatch(self, concurrency: int) -> None:
         await asyncio.wrap_future(
@@ -256,7 +294,9 @@ class RolloutParallelism:
         )
         self.concurrency = concurrency
 
-    def schedule(self, target: int, *, revision: int, engine_settings: dict | None = None) -> None:
+    def schedule(
+        self, target: int, *, revision: int, engine_settings: dict | None = None, restore: dict | None = None
+    ) -> None:
         if self.status in ("pending", "switching", "restoring", "unsafe"):
             raise ValueError("TP layout change is already in progress or unsafe")
         if target != self.source or engine_settings is not None:
@@ -265,7 +305,17 @@ class RolloutParallelism:
                 for group in self.server.engine_groups
             ]
             self.target = target
-            self.next_overrides = self.overrides | (engine_settings or {})
+            changes = engine_settings or {}
+            self.next_scheduler_overrides = {k: v for k, v in self.scheduler_overrides.items() if k not in changes}
+            if restore is not None:
+                # Undo both the launch allocation and any in-place changes over it.
+                self.next_scheduler_overrides = restore.get("_rollout_scheduler_overrides", {})
+                launch = restore.get("_rollout_engine_overrides", {})
+                changes = {
+                    key: launch.get(key) if key in self.next_scheduler_overrides else value
+                    for key, value in changes.items()
+                }
+            self.next_overrides = self.overrides | changes
             self.next_overrides = {name: value for name, value in self.next_overrides.items() if value is not None}
             self.revision = revision
             self.status = "pending"
@@ -313,23 +363,48 @@ class RolloutParallelism:
         response.raise_for_status()
         return {worker["url"].rstrip("/"): worker for worker in response.json()["workers"]}
 
-    def can_update_running_limit(self, settings: dict) -> bool:
-        return (
-            self.running_capacity > 0
-            and set(settings) == {"max_running_requests"}
-            and type(settings["max_running_requests"]) is int
-            and 0 < settings["max_running_requests"] <= self.running_capacity
-        )
+    def scheduler_fields(self) -> list[str]:
+        if not self.running_capacity:
+            return []
+        if self.manager.args._hot_tune.mode == "runtime":
+            return ["max_running_requests"]
+        fields = list(SCHEDULER_FIELDS)
+        if not self.chunk_capacity or self.chunk_capacity < 0:
+            fields.remove("chunked_prefill_size")
+        if getattr(self.manager.args, "sglang_enable_priority_scheduling", False) or getattr(
+            self.manager.args, "sglang_schedule_policy", None
+        ) not in (None, "fcfs", "lpm"):
+            fields.remove("schedule_policy")
+        if getattr(self.manager.args, "sglang_disable_decode_cuda_graph", False):
+            fields.remove("cuda_graph_max_bs_decode")
+        return fields
 
-    async def update_running_limit(self, limit: int) -> tuple[list[dict], str | None]:
-        from .sglang_limits import set_running_limit
+    def can_update_scheduler(self, settings: dict) -> bool:
+        if not settings.keys() <= set(self.scheduler_fields()):
+            return False
+        if (
+            "max_running_requests" in settings
+            and not 0 < (settings["max_running_requests"] or 0) <= self.running_capacity
+        ):
+            return False
+        if (
+            "chunked_prefill_size" in settings
+            and not 0 < (settings["chunked_prefill_size"] or 0) <= self.chunk_capacity
+        ):
+            return False
+        return True
+
+    async def update_scheduler(
+        self, settings: dict, batch: CanaryBatch | None = None
+    ) -> tuple[list[dict], str | None]:
+        from .sglang_limits import set_scheduler
 
         self.timings.clear()
         try:
             await self._pause()
         except TimeoutError as error:
             await self._resume()
-            return [], f"Could not drain rollout for running limit update: {error}"
+            return [], f"Could not drain rollout for scheduler update: {error}"
 
         evidence = []
         touched = []
@@ -339,51 +414,92 @@ class RolloutParallelism:
                 response = await client.get(f"{endpoint}/server_info")
                 response.raise_for_status()
                 (scheduler,) = response.json()["internal_states"]
+                limit = scheduler["effective_max_running_requests_per_dp"]
+                actual = scheduler.get("relax_autotune_settings", {"max_running_requests": limit})
                 return {
                     "capacity": scheduler["relax_autotune_running_capacity"],
                     "capture_batches": scheduler["relax_autotune_capture_bs"],
-                    "limit": scheduler["effective_max_running_requests_per_dp"],
+                    "limit": limit,
+                    "settings": {key: actual[key] for key in settings},
+                    "initial": scheduler.get("relax_autotune_initial", {}),
                 }
 
+            def matches(report: dict, expected: dict) -> bool:
+                if "max_running_requests" in expected and report["limit"] != expected["max_running_requests"]:
+                    return False
+                return all(
+                    report["settings"][k] == (v if v is not None else report["initial"][k])
+                    for k, v in expected.items()
+                )
+
+            async def change(endpoint, values):
+                await set_scheduler(
+                    client,
+                    endpoint,
+                    values,
+                    directory=self.directory,
+                    headers=get_engine_admin_headers(self.manager.args),
+                )
+
             try:
-                for engine in self.server.engines:
+                engines = self.server.engines
+                if batch and batch.promote:
+                    for rank in batch.ranks:
+                        with _recheck_canary(rank):
+                            endpoint = await asyncio.wait_for(engines[rank].get_url.remote(), 5)
+                            if not matches(await read(endpoint), settings):
+                                raise UnsafeInferenceError(f"DP {rank} no longer has the canary settings")
+                for rank, engine in enumerate(engines):
+                    if batch and not batch.selects(rank):
+                        continue
                     endpoint = await asyncio.wait_for(engine.get_url.remote(), 5)
                     prior = await read(endpoint)
-                    if limit > prior["capacity"]:
+                    if batch and not matches(prior, batch.previous):
+                        raise UnsafeInferenceError(f"DP {rank} scheduler settings drifted from the active revision")
+                    if settings.get("max_running_requests", 0) > prior["capacity"]:
                         raise ValueError("The effective scheduler request pool is smaller than the candidate limit")
+                    limit = settings.get("cuda_graph_max_bs_decode")
+                    if limit is not None and limit not in prior["capture_batches"]:
+                        raise ValueError(f"DP {rank} cannot replay batch {limit}, captured {prior['capture_batches']}")
                     touched.append((endpoint, prior))
-                    await set_running_limit(
-                        client,
-                        endpoint,
-                        limit,
-                        directory=self.directory,
-                        headers=get_engine_admin_headers(self.manager.args),
-                    )
+                    await change(endpoint, settings)
                     current = await read(endpoint)
-                    if current != {**prior, "limit": limit}:
-                        raise ValueError("Scheduler reported a different limit, request pool or graph coverage")
-                    evidence.append(current)
+                    if (
+                        not matches(current, settings)
+                        or current["capacity"] != prior["capacity"]
+                        or current["limit"] != settings.get("max_running_requests", prior["limit"])
+                        or current["capture_batches"] != prior["capture_batches"]
+                    ):
+                        raise ValueError("Scheduler reported different settings, request pool or graph coverage")
+                    evidence.append({"dp_rank": rank, **current})
+            except UnsafeInferenceError:
+                raise
             except Exception as error:
                 for endpoint, prior in reversed(touched):
-                    await set_running_limit(
-                        client,
-                        endpoint,
-                        prior["limit"],
-                        directory=self.directory,
-                        headers=get_engine_admin_headers(self.manager.args),
-                    )
-                    if await read(endpoint) != prior:
-                        raise UnsafeInferenceError("Unable to verify restored scheduler limit") from error
+                    try:
+                        await change(endpoint, prior["settings"])
+                        if await read(endpoint) != prior:
+                            raise ValueError("Scheduler settings changed")
+                    except Exception as recovery:
+                        raise UnsafeInferenceError("Unable to verify restored scheduler settings") from recovery
                 await self._resume()
                 return evidence, f"{type(error).__name__}: {error}"
 
-        self.overrides["max_running_requests"] = limit
-        for group in self.server.engine_groups:
-            group.sglang_overrides["max_running_requests"] = limit
+        if not batch or batch.promote:
+            for key, value in settings.items():
+                if key == "max_running_requests":
+                    self.overrides[key] = value
+                    for group in self.server.engine_groups:
+                        group.sglang_overrides[key] = value
+                elif value is None:
+                    self.scheduler_overrides.pop(key, None)
+                else:
+                    self.scheduler_overrides[key] = value
+            self.manager.args._rollout_scheduler_overrides = self.scheduler_overrides
         await self._resume()
         return evidence, None
 
-    async def update_operator(self, digest: str) -> tuple[list[dict], str | None]:
+    async def update_operator(self, digest: str, batch: CanaryBatch | None = None) -> tuple[list[dict], str | None]:
         methods = operators.enabled(self.manager.args, "rollout")
         if methods:
             from .sglang_methods import read_operator, set_operator
@@ -406,65 +522,80 @@ class RolloutParallelism:
                 return read_operator(response.json())
 
             try:
-                for group in self.server.engine_groups:
-                    for engine in group.engines:
-                        weight = str(await asyncio.wait_for(engine.get_weight_version.remote(), 5))
-                        started = time.monotonic()
-                        endpoint, baseline = await self._probe(client, engine, group, weight)
-                        baseline_seconds = time.monotonic() - started
-                        prior = await read(endpoint)
-                        if prior["digest"] != self.operator_digest:
-                            raise UnsafeInferenceError("Scheduler drifted from the active rollout revision")
-                        batches = prior.get("decode_graph_batches", []) if methods else []
-                        reference = {
-                            size: await self._generate_probe(client, endpoint, weight, size)
-                            for size in batches
-                            if size > 1
-                        }
-                        touched.append((endpoint, prior))
-                        await set_operator(
-                            client,
-                            endpoint,
-                            digest,
-                            directory=self.directory,
-                            headers=get_engine_admin_headers(self.manager.args),
-                        )
-                        current = await read(endpoint)
-                        if (
-                            current["digest"] != digest
-                            or current["pid"] != prior["pid"]
-                            or current.get("tp_pids") != prior.get("tp_pids")
-                            or current["epoch"] != prior["epoch"] + 1
-                            or current["decode_graph_batches"] != prior["decode_graph_batches"]
-                        ):
-                            raise ValueError("Scheduler operator or captured graph coverage changed unexpectedly")
-                        started = time.monotonic()
-                        _, candidate = await self._probe(client, engine, group, weight)
-                        delta = compare_probes(baseline, candidate)
-                        for size, before in reference.items():
-                            after = await self._generate_probe(client, endpoint, weight, size)
-                            for left, right in zip(before, after, strict=True):
-                                delta = max(delta, compare_probes(left, right))
-                        candidate_seconds = time.monotonic() - started
-                        if methods:
+                replicas = [(group, engine) for group in self.server.engine_groups for engine in group.engines]
+                if batch and batch.promote:
+                    for rank in batch.ranks:
+                        with _recheck_canary(rank):
+                            _, engine = replicas[rank]
+                            endpoint = await asyncio.wait_for(engine.get_url.remote(), 5)
                             current = await read(endpoint)
-                            if any(rank["replayed_batches"] != sorted(batches) for rank in current["tp_ranks"]):
-                                raise ValueError("Not every captured decode batch was replayed on all TP ranks")
-                        if methods and digest != "native":
-                            if current["output_check_failed"]:
-                                raise ValueError("Operator outputs diverged or candidate execution failed")
-                            if not current.get("executed") or current["digest"] != digest:
-                                raise ValueError("The probe did not exercise all updated methods")
-                        evidence.append(
-                            {
-                                "weight": weight,
-                                "before": prior,
-                                "after": current,
-                                "delta": delta,
-                                "baseline_seconds": baseline_seconds,
-                                "candidate_seconds": candidate_seconds,
-                            }
-                        )
+                            if current["digest"] != digest:
+                                raise UnsafeInferenceError(f"DP {rank} no longer has the canary operator")
+                            if methods and (current["output_check_failed"] or not current["executed"]):
+                                raise UnsafeInferenceError(
+                                    f"DP {rank} failed canary execution checks. Keep rollout paused"
+                                )
+                for rank, (group, engine) in enumerate(replicas):
+                    if batch and not batch.selects(rank):
+                        continue
+                    weight = str(await asyncio.wait_for(engine.get_weight_version.remote(), 5))
+                    started = time.monotonic()
+                    endpoint, baseline = await self._probe(client, engine, group, weight)
+                    baseline_seconds = time.monotonic() - started
+                    prior = await read(endpoint)
+                    if prior["digest"] != (batch.previous if batch else self.operator_digest):
+                        raise UnsafeInferenceError("Scheduler drifted from the active rollout revision")
+                    batches = prior.get("decode_graph_batches", []) if methods else []
+                    reference = {
+                        size: await self._generate_probe(client, endpoint, weight, size)
+                        for size in batches
+                        if size > 1
+                    }
+                    touched.append((endpoint, prior))
+                    await set_operator(
+                        client,
+                        endpoint,
+                        digest,
+                        directory=self.directory,
+                        headers=get_engine_admin_headers(self.manager.args),
+                    )
+                    current = await read(endpoint)
+                    if (
+                        current["digest"] != digest
+                        or current["pid"] != prior["pid"]
+                        or current.get("tp_pids") != prior.get("tp_pids")
+                        or current["epoch"] != prior["epoch"] + 1
+                        or current["decode_graph_batches"] != prior["decode_graph_batches"]
+                    ):
+                        raise ValueError("Scheduler operator or captured graph coverage changed unexpectedly")
+                    started = time.monotonic()
+                    _, candidate = await self._probe(client, engine, group, weight)
+                    delta = compare_probes(baseline, candidate)
+                    for size, before in reference.items():
+                        after = await self._generate_probe(client, endpoint, weight, size)
+                        for left, right in zip(before, after, strict=True):
+                            delta = max(delta, compare_probes(left, right))
+                    candidate_seconds = time.monotonic() - started
+                    if methods:
+                        current = await read(endpoint)
+                        if any(rank["replayed_batches"] != sorted(batches) for rank in current["tp_ranks"]):
+                            raise ValueError("Not every captured decode batch was replayed on all TP ranks")
+                    if methods and digest != "native":
+                        if current["output_check_failed"]:
+                            raise ValueError("Operator outputs diverged or candidate execution failed")
+                        if not current.get("executed") or current["digest"] != digest:
+                            raise ValueError("The probe did not exercise all updated methods")
+                    evidence.append(
+                        {
+                            "dp_rank": rank,
+                            "weight": weight,
+                            "before": prior,
+                            "after": current,
+                            "delta": delta,
+                            "baseline_seconds": baseline_seconds,
+                            "candidate_seconds": candidate_seconds,
+                        }
+                    )
             except UnsafeInferenceError:
                 raise
             except Exception as error:
@@ -492,7 +623,8 @@ class RolloutParallelism:
                 await self._resume()
                 return evidence, f"{type(error).__name__}: {error}"
 
-        self.operator_digest = digest
+        if not batch or batch.promote:
+            self.operator_digest = digest
         await self._resume()
         return evidence, None
 
@@ -568,6 +700,7 @@ class RolloutParallelism:
         with self._timed("retire"):
             await self._retire(list(self.server.engine_groups))
         with self._timed("engine_start"):
+            self.manager.args._rollout_scheduler_overrides = self.scheduler_overrides
             await self._start(self.original)
         self.sync_started_at = time.monotonic()
 
@@ -601,6 +734,7 @@ class RolloutParallelism:
             if self.server.engine_groups:
                 await self._resume()
             with self._timed("engine_start"):
+                self.manager.args._rollout_scheduler_overrides = self.next_scheduler_overrides
                 await self._start(replacement)
             await self._pause()
         except UnsafeInferenceError:
@@ -626,6 +760,20 @@ class RolloutParallelism:
         effective = {field: effective_engine_value(server_info, field) for field in requested}
         if effective != requested:
             raise ValueError(f"Engine settings {effective} differ from requested {requested}")
+        if self.running_capacity:
+            (state,) = server_info["internal_states"]
+            live = state["relax_autotune_settings"]
+            expected = {
+                k: v for k, v in requested.items() if k in SCHEDULER_FIELDS and k != "cuda_graph_max_bs_decode"
+            }
+            expected.update(self.manager.args._rollout_scheduler_overrides)
+            # SGLang keeps the launch sentinel but reports disabled chunking as None.
+            if "chunked_prefill_size" in expected and expected["chunked_prefill_size"] <= 0:
+                expected["chunked_prefill_size"] = None
+            actual = {k: live[k] for k in expected}
+            if actual != expected:
+                raise ValueError(f"Scheduler settings {actual} differ from requested {expected}")
+            effective.update(actual)
         (probe,) = await self._generate_probe(client, endpoint, weight, 1)
         return endpoint, {**probe, "engine_settings": effective}
 
@@ -742,6 +890,7 @@ class RolloutParallelism:
         elif all(group.num_gpus_per_engine == self.target for group, _ in groups):
             self.source = self.target
             self.overrides = self.next_overrides
+            self.scheduler_overrides = self.next_scheduler_overrides
             self.status = "succeeded"
         return SyncAction.COMPLETE
 

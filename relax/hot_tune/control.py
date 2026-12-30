@@ -159,6 +159,13 @@ class UpdateControl:
                     and action != "rollback"
                 ):
                     raise HTTPException(409, "An update request is still in flight")
+            if action == "promote":
+                if fields["promote_id"] != state.get("active_update"):
+                    raise HTTPException(409, "Only the active Rollout canary can be promoted")
+                canary = self.read(fields["promote_id"], "receipt")
+                if not canary or not canary.get("dp_ranks"):
+                    raise HTTPException(409, "The active update is not a Rollout canary")
+                self._admit(canary)
             if action == "apply":
                 plan = self.read(fields["plan_id"], "receipt")
                 if not plan or plan["phase"] != "planned" or plan["active_revision"] != revision:
@@ -179,11 +186,16 @@ class UpdateControl:
         return {"id": identifier}
 
     def plan(self, body: dict[str, Any], idempotency_key: str | None = Header(None)) -> dict[str, Any]:
-        if set(body) != {"target", "candidate", "expected_revision"} or not isinstance(body["target"], str):
+        fields = {"target", "candidate", "expected_revision"}
+        if self.rollout and "dp_ranks" in body:
+            fields.add("dp_ranks")
+        if set(body) != fields or not isinstance(body["target"], str):
             raise HTTPException(422, "Expected target, candidate and expected_revision")
         return self.enqueue("plan", body, idempotency_key)
 
     def apply(self, body: dict[str, Any], idempotency_key: str | None = Header(None)) -> dict[str, Any]:
+        if self.rollout and set(body) == {"promote_id", "expected_revision"} and isinstance(body["promote_id"], str):
+            return self.enqueue("promote", body, idempotency_key)
         if set(body) - {"plan_id", "expected_revision", "trial"} or not isinstance(body.get("plan_id"), str):
             raise HTTPException(422, "Expected plan_id, expected_revision and optional trial")
         if "trial" in body:

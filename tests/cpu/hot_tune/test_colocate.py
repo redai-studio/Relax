@@ -241,6 +241,14 @@ def submit(session, control, changes):
     return control.apply(dict(plan_id=plan, expected_revision=revision), None)["id"]
 
 
+def test_pool_does_not_advertise_unreserved_scheduler_slots(pool):
+    session = pool[0]
+    session.args.hot_tune["rollout"]["running_capacity"] = 8
+    configure_hot_tune(session.args)
+    snapshot = session.snapshot()
+    assert "running_capacity" not in snapshot and "scheduler" not in snapshot
+
+
 def test_pool_apply_and_rollback_after_weight_sync(pool):
     session, control, remote, judge, events, service = pool
     uid = submit(session, control, dict(rollout_replicas=3, genrm_replicas=5))
