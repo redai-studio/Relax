@@ -296,19 +296,19 @@ ______________________________________________________________________
 
 ### Concept
 
-`--max-staleness` limits how far Rollout can run ahead of Actor, in rollout steps. A single multi-turn sample can span several weight updates. To measure the actual version gap between generation and training, use the [weight version staleness audit](./weight-version-audit.md).
+`--max-staleness` limits how far Rollout can run ahead of Actor, in rollout steps. A single multi-turn sample can span several weight updates. To measure the actual version gap between generation and training, start the Agentic run with `--dump-agentic-obs <dir>`. The [weight version staleness audit](./weight-version-audit.md) reads the `trajectories/` and `train/` records in the run directory. Relax does not write these records by default.
 
 ### Impact on Training
 
-With the default `--max-staleness 0`, Rollout waits for Actor to clear all pending training partitions before starting the next step. A positive value allows generation and training to overlap across steps.
+With the default `--max-staleness 0`, Rollout waits for Actor to clear all training partitions before starting the next step. A positive value allows generation and training to overlap across steps.
 
 ### Implementation
 
-Before the next step, `satisfy_staleness` in `relax/components/rollout.py` checks the pending `train_<step>` partitions in TransferQueue. It ignores replay bodies and other partitions such as `sft_0`. If no training partitions remain, the check passes. Otherwise, the next rollout step must be within `max_staleness` steps of the oldest pending training step.
+Before the next step, `satisfy_staleness` in `relax/components/rollout.py` checks the `train_<step>` partitions still in TransferQueue. The check ignores replay bodies and other partitions such as `sft_0`. Even after Actor reads a training partition, it still counts until Actor clears it. If no training partitions remain, the check passes. Otherwise, the next rollout step must be within `max_staleness` steps of the oldest remaining training step.
 
 For example, after step 6 with `--max-staleness 2`, Rollout checks whether it can start step 7.
 
-| Pending training partitions | Gap to step 7 | Staleness check |
+| Uncleared training partitions | Gap to step 7 | Staleness check |
 | --- | --- | --- |
 | `train_4`, `train_5`, `train_6` | `7 - 4 = 3` | Wait |
 | `train_5`, `train_6` | `7 - 5 = 2` | Pass |

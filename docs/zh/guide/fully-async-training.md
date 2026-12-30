@@ -296,19 +296,19 @@ ______________________________________________________________________
 
 ### 概念
 
-`--max-staleness` 以 rollout 步数为单位，限制 Rollout 领先 Actor 的幅度。生成一条多轮对话样本期间，模型权重可能更新多次。要查看生成与训练消费之间的实际权重版本差，请使用[权重版本滞后审计](./weight-version-audit.md)。
+`--max-staleness` 以 rollout 步数为单位，限制 Rollout 领先 Actor 的幅度。生成一条多轮对话样本期间，模型权重可能更新多次。要查看生成与训练消费之间的实际权重版本差，请在启动 Agentic 训练时指定 `--dump-agentic-obs <dir>`。[权重版本滞后审计](./weight-version-audit.md) 会读取本次运行目录下的 `trajectories/` 和 `train/` 记录。默认情况下不会写入这些记录。
 
 ### 对训练的影响
 
-默认值为 `--max-staleness 0`。此时 Rollout 要等 Actor 清除所有待消费的训练分区，才能开始下一步。设为正数时，Rollout 可以在 Actor 训练期间提前生成后续步骤的数据。
+默认值为 `--max-staleness 0`。此时 Rollout 要等 Actor 清除所有训练分区，才能开始下一步。设为正数时，Rollout 可以在 Actor 训练期间提前生成后续步骤的数据。
 
 ### 实现机制
 
-开始下一步前，`relax/components/rollout.py` 中的 `satisfy_staleness` 只检查 TransferQueue 中待消费的 `train_<step>` 训练分区，忽略回放数据分区和 `sft_0` 等其他分区。没有待消费的训练分区时，检查直接通过。否则，下一步与最旧训练步的差值必须小于或等于 `max_staleness`。
+开始下一步前，`relax/components/rollout.py` 中的 `satisfy_staleness` 只检查 TransferQueue 中尚未清除的 `train_<step>` 训练分区，忽略回放数据分区和 `sft_0` 等其他分区。Actor 读完数据后，该分区仍参与计算，直到 Actor 将其清除。若没有剩余的训练分区，检查直接通过。否则，下一步与最旧训练分区的步号之差必须小于或等于 `max_staleness`。
 
 例如，设置 `--max-staleness 2` 后，Rollout 在第 6 步结束时检查能否开始第 7 步。
 
-| 待消费的训练分区 | 与第 7 步的差值 | 检查结果 |
+| 尚未清除的训练分区 | 与第 7 步的差值 | 检查结果 |
 | --- | --- | --- |
 | `train_4`, `train_5`, `train_6` | `7 - 4 = 3` | 等待 |
 | `train_5`, `train_6` | `7 - 5 = 2` | 通过 |
