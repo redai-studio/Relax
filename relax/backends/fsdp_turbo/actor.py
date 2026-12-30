@@ -8,6 +8,7 @@ TransferQueue batches and eval chunks. Both regimes use HF-native checkpoints.
 from __future__ import annotations
 
 import asyncio
+import gc
 import math
 import os
 import re
@@ -26,6 +27,8 @@ from relax.backends.fsdp_turbo.checkpoint_publication import checkpoint_saving_e
 from relax.backends.fsdp_turbo.data_parallel import build_microbatches
 from relax.backends.fsdp_turbo.lr_scheduler import MegatronParityWarmupCosineScheduler
 from relax.backends.fsdp_turbo.model_utils import (
+    _is_kimi_k31,
+    _is_kimi_model,
     _resolved_mtp_estimation_state,
     build_turbo_model,
     compute_rollout_log_probs,
@@ -155,7 +158,12 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         prepare_model_maybe_update_args(args)
         turbo_config = load_turbo_config(args.turbo_config)
         self.hf_config = AutoConfig.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
-        validate_turbo_config(turbo_config, allow_cp=is_sft_mode(args), native_cp=uses_native_cp(self.hf_config))
+        validate_turbo_config(
+            turbo_config,
+            allow_cp=is_sft_mode(args),
+            native_cp=uses_native_cp(self.hf_config),
+            kimi_grpo_cp=_is_kimi_k31(self.hf_config),
+        )
 
         tq.init(args.tq_config)
         self.data_system_client = tq.get_client()
@@ -316,6 +324,10 @@ class FSDPTurboTrainRayActor(TrainRayActor):
 
     def _set_train_mode(self) -> None:
         self.turbo.train()
+        if _is_kimi_model(self.turbo):
+            vision = getattr(self.turbo.model, "vision_tower", None)
+            if vision is not None and not any(p.requires_grad for p in vision.parameters()):
+                vision.eval()
         if self._sft_options.frozen_visual_eval and not self._has_trainable_visual:
             visual = getattr(getattr(self.turbo.model, "model", None), "visual", None)
             if visual is not None:
@@ -333,7 +345,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             from fsdp_turbo.training.factories.optimizer_factory import create_optimizer
 
             # The config-aware factory owns swap budgets, state placement and the fused kernel.
-            optimizer_options(turbo_config)  # Reject AdamW-only overrides.
+            if turbo_config.relax_performance.adamw_foreach:
+                raise ValueError("AdamWSwap does not support adamw_foreach")
             if optimizer_config.prefetch_states_at_backward:
                 raise ValueError("Configured AdamWSwap requires prefetch_states_at_backward: null")
             self.optimizer = create_optimizer(
@@ -642,10 +655,15 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         *,
         local_batch_size: int | None = None,
         packed_metadata: list[dict] | None = None,
+        sample_indices: list[int] | None = None,
     ) -> list[list[int]]:
         from .data_parallel import align_microbatches
 
-        micro_batch_size = self.args.micro_batch_size if is_sft_mode(self.args) or not max_tokens else None
+        micro_batch_size = (
+            self.args.micro_batch_size
+            if is_sft_mode(self.args) or _is_kimi_model(self.turbo) or not max_tokens
+            else None
+        )
         use_packing = self.turbo.config.relax_performance.use_packing
         packing_error = None
         if self._rl_train_packing is not None:
@@ -719,8 +737,15 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 lengths,
                 aligned,
             )
-        if use_packing or self.turbo.config.relax_performance.sft_length_sorted_rounds:
-            plan = (tuple(lengths), tuple(tuple(batch) for batch in aligned))
+        kimi_cp = (
+            getattr(self.turbo.model, "_relax_kimi_grpo", False)
+            and self.turbo.config.distributed.ulysses_parallel_size > 1
+        )
+        if use_packing or kimi_cp or self.turbo.config.relax_performance.sft_length_sorted_rounds:
+            sample_order = ()
+            if kimi_cp and sample_indices is not None:
+                sample_order = tuple(int(index) for index in sample_indices)
+            plan = (sample_order, tuple(lengths), tuple(tuple(batch) for batch in aligned))
             plans = [None] * len(self._same_data_ranks)
             dist.all_gather_object(plans, plan, group=self._same_data_group)
             mismatch = torch.tensor([int(any(other != plan for other in plans))], dtype=torch.int32)
@@ -783,7 +808,10 @@ class FSDPTurboTrainRayActor(TrainRayActor):
 
         max_tokens = self.args.max_tokens_per_gpu
         microbatches = self._aligned_microbatches(
-            rollout_data["total_lengths"], max_tokens, packed_metadata=rollout_data.get(PLAN_KEY)
+            rollout_data["total_lengths"],
+            max_tokens,
+            packed_metadata=rollout_data.get(PLAN_KEY),
+            sample_indices=rollout_data.get("sample_indices"),
         )
         # Token counts for the perf logger (perf/actor_train_tokens, tok_per_s).
         Timer().seq_lens = [int(length) for length in rollout_data["total_lengths"]]
@@ -813,6 +841,12 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         else:
             from fsdp_turbo.training.clip_grads import clip_grad_norm
 
+            if (
+                self._phase_offload
+                and getattr(self.turbo.model, "_relax_kimi_grpo", False)
+                and self._sft_options.configured_swap
+            ):
+                get_torch_device_module().empty_cache()
             clip_options = {}
             if self._sft_options.configured_swap:
                 clip_options["keep_on_device"] = self.turbo.config.optimizer.clip_grad_keep_on_device
@@ -1533,6 +1567,38 @@ class FSDPTurboTrainRayActor(TrainRayActor):
     # Weight sync / checkpointing / lifecycle
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _sync_empty_cache_and_barrier(stage: str) -> None:
+        """Synchronize the accelerator, collect garbage, empty the caching
+        allocator, and synchronize all training ranks over the CPU Gloo group.
+
+        Any local cleanup exception is captured and gathered across the Gloo
+        group so every rank fails fast together instead of leaving peer ranks
+        stuck at a bare ``dist.barrier()`` until the distributed timeout.
+        """
+        local_err: str | None = None
+        try:
+            device_mod = get_torch_device_module()
+            device_mod.synchronize()
+            gc.collect()
+            device_mod.empty_cache()
+        except Exception as exc:
+            local_err = f"{type(exc).__name__}: {exc}"
+
+        if dist.is_initialized():
+            gloo_group = get_gloo_group()
+            world_size = dist.get_world_size(group=gloo_group)
+            gathered: list[str | None] = [None] * world_size
+            dist.all_gather_object(gathered, local_err, group=gloo_group)
+            failures = [f"rank {r}: {msg}" for r, msg in enumerate(gathered) if msg is not None]
+            if failures:
+                raise RuntimeError(
+                    f"Device cleanup before {stage} failed on {len(failures)}/{world_size} rank(s): "
+                    + "; ".join(failures[:8])
+                )
+        elif local_err is not None:
+            raise RuntimeError(f"Device cleanup before {stage} failed: {local_err}")
+
     @torch.no_grad()
     def update_weights(self) -> None:
         if self.args.debug_train_only or self.args.debug_rollout_only:
@@ -1547,7 +1613,13 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             # keeps the training peak (~20 GiB reserved vs ~3 GiB allocated)
             # cached through the sync window, and the engine's expert NZ
             # format cast during weight load can run out of device memory.
-            get_torch_device_module().empty_cache()
+            # Synchronize first so async streams (e.g. AdamWSwap swap_to_host_stream)
+            # finish D2H before empty_cache(), and gather cleanup status across all
+            # training ranks before rank 0 wakes the colocated SGLang engines.
+            if getattr(self.turbo.model, "_relax_kimi_grpo", False):
+                self._sync_empty_cache_and_barrier("rollout weight onload")
+            else:
+                get_torch_device_module().empty_cache()
         if self.args.offload_rollout or self.args.use_fault_tolerance:
             recovery_error = [None]
             if dist.get_rank() == 0:
@@ -1581,6 +1653,10 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         if self._phase_offload:
             self.sleep()
             dist.barrier(group=get_gloo_group())
+        elif self.args.offload_rollout and getattr(self.turbo.model, "_relax_kimi_grpo", False):
+            # With FSDP cpu_offload=True, _phase_offload is False so self.sleep() is skipped;
+            # still return temporary NPU sync buffers to the device before KV onload starts.
+            self._sync_empty_cache_and_barrier("rollout KV onload")
         # Warm KV and graph regions for the next generate round.
         if self.args.offload_rollout:
             # The KV onload itself stays fire-and-forget: it drains in the
