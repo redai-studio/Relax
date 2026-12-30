@@ -75,13 +75,36 @@ __all__ = [
 class _JSONLReadEntry:
     """Own the open file until the reader switches or the worker exits."""
 
-    def __init__(self, reader: "StreamingReader", pid: int, handle: BinaryIO) -> None:
+    def __init__(self, reader: object, pid: int, handle: BinaryIO) -> None:
         self.handle = handle
         self.reader = ref(reader)
         self.pid = pid
 
     def __del__(self) -> None:
         self.handle.close()
+
+
+def read_jsonl_at(owner: object, path: str, offset: int) -> dict:
+    """Read an indexed row, reusing one file handle per worker."""
+    # Each thread needs its own seek position. The PID check also reopens
+    # a handle inherited through fork instead of sharing its seek position.
+    cached = getattr(_JSONL_READ_CACHE, "entry", None)
+    pid = os.getpid()
+    if (
+        cached is None
+        or cached.reader() is not owner
+        or cached.pid != pid
+        or cached.handle.closed
+        or cached.handle.name != path
+    ):
+        if cached is not None:
+            cached.handle.close()
+        cached = _JSONLReadEntry(owner, pid, open(path, "rb"))
+        _JSONL_READ_CACHE.entry = cached
+    handle = cached.handle
+    handle.seek(offset)
+    line = handle.readline().decode("utf-8").strip()
+    return json.loads(line)
 
 
 class StreamingReader:
@@ -248,6 +271,12 @@ class StreamingReader:
             self._build_index()
         return self._total_lines
 
+    def jsonl_location(self, idx: int) -> tuple[str, int] | None:
+        """Resolve an indexed row without copying the offset table to each process."""
+        if self.with_source or self._line_offsets is None:
+            return None
+        return self.path, self._line_offsets[idx]
+
     def __getitem__(self, idx: int) -> dict:
         """Read a single line/row by index.
 
@@ -266,19 +295,7 @@ class StreamingReader:
         if self._is_parquet:
             return self._with_source(self._parquet_row(idx), idx)
 
-        # Each thread needs its own seek position. The PID check also reopens
-        # a handle inherited through fork instead of sharing its seek position.
-        cached = getattr(_JSONL_READ_CACHE, "entry", None)
-        pid = os.getpid()
-        if cached is None or cached.reader() is not self or cached.pid != pid or cached.handle.closed:
-            if cached is not None:
-                cached.handle.close()
-            cached = _JSONLReadEntry(self, pid, open(self.path, "rb"))
-            _JSONL_READ_CACHE.entry = cached
-        handle = cached.handle
-        handle.seek(self._line_offsets[idx])
-        line = handle.readline().decode("utf-8").strip()
-        return self._with_source(json.loads(line), idx)
+        return self._with_source(read_jsonl_at(self, self.path, self._line_offsets[idx]), idx)
 
     def _with_source(self, data: dict, idx: int) -> dict:
         if not self.with_source:
@@ -384,6 +401,10 @@ class CompositeStreamingReader:
         reader_idx = bisect_right(self._cumulative_lengths, global_idx)
         prev_total = 0 if reader_idx == 0 else self._cumulative_lengths[reader_idx - 1]
         return reader_idx, global_idx - prev_total
+
+    def jsonl_location(self, idx: int) -> tuple[str, int] | None:
+        reader_idx, local_idx = self._locate_reader(self._external_to_global_index(idx))
+        return self.readers[reader_idx].jsonl_location(local_idx)
 
     def __getitem__(self, idx: int) -> dict:
         global_idx = self._external_to_global_index(idx)
