@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 
 logger = get_logger(__name__)
+KIMI_GRPO_CP_SIZES = (1, 4, 8)
 
 _YAML_SUFFIXES = (".yaml", ".yml")
 
@@ -257,7 +258,13 @@ def get_turbo_sglang_model_override(source: str, model_path: str, existing: str 
     return json.dumps(overrides)
 
 
-def validate_turbo_config(config: FSDPTurboConfig, allow_cp: bool = False, native_cp: bool = False) -> None:
+def validate_turbo_config(
+    config: FSDPTurboConfig,
+    allow_cp: bool = False,
+    native_cp: bool = False,
+    *,
+    kimi_grpo_cp: bool = False,
+) -> None:
     """Reject unsupported FSDPTurbo plans.
 
     Qwen4 chunk loss requires TP=1. SFT and packed GRPO also support MTP and
@@ -293,11 +300,10 @@ def validate_turbo_config(config: FSDPTurboConfig, allow_cp: bool = False, nativ
         raise ValueError("fsdp_turbo backend does not yet support KV-allgather CP; keep it at 1.")
     ulysses_size = int(getattr(distributed, "ulysses_parallel_size", 1) or 1)
     if ulysses_size > 1:
-        if not (allow_cp or packing):
-            raise ValueError(
-                "Ulysses context parallel requires SFT or packed GRPO. "
-                "Set distributed.ulysses_parallel_size=1 for unpacked RL runs."
-            )
+        if not (allow_cp or packing or kimi_grpo_cp):
+            raise ValueError("Ulysses context parallel requires SFT, packed GRPO, or Kimi GRPO.")
+        if kimi_grpo_cp and not allow_cp and (packing or ulysses_size not in KIMI_GRPO_CP_SIZES):
+            raise ValueError("Kimi GRPO supports Ulysses CP1, CP4 or CP8 with unpacked sequences.")
         if not config.module_patches and not native_cp:
             raise ValueError(
                 "Ulysses context parallel requires module_patches that shard the fused sequence "

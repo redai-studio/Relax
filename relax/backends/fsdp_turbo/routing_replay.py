@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from relax.backends.fsdp_turbo.turbo_config_utils import KIMI_GRPO_CP_SIZES
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 
@@ -104,6 +105,7 @@ class RouterReplayController:
         # Set by token_chunks._moe for one gate call: flattened replay rows
         # covered by the current token chunk (row-major/ packed layout).
         self._token_chunk_rows: torch.Tensor | None = None
+        self._cp_sharded = False
 
     # ------------------------------------------------------------------
     # Registration
@@ -151,6 +153,7 @@ class RouterReplayController:
     def clear(self) -> None:
         self._active = None
         self._token_chunk_rows = None
+        self._cp_sharded = False
 
     def set_token_chunk_rows(self, rows: torch.Tensor | None) -> None:
         """Restrict the next router call to these flattened replay rows.
@@ -323,14 +326,15 @@ class RouterReplayController:
         *,
         rollout_id: int | None = None,
         cp_size: int = 1,
+        cp_rank: int = 0,
     ) -> bool:
         """Prepare replay for ``_pad_batch`` (unpacked) microbatches."""
         self.clear()
-        if cp_size != 1:
-            raise NotImplementedError(
-                "routing replay with Ulysses CP is not implemented for fsdp_turbo; "
-                "run RL with ulysses_parallel_size == 1 or disable routing replay"
-            )
+        if cp_size < 1 or not 0 <= cp_rank < cp_size:
+            raise ValueError(f"Invalid routing replay CP rank {cp_rank} for size {cp_size}")
+        if cp_size > 1 and (cp_size not in KIMI_GRPO_CP_SIZES or len(microbatch) != 1):
+            raise ValueError("Padded routing replay requires one sample per microbatch for CP4 or CP8")
+        local_len = (int(max_len) + cp_size - 1) // cp_size
         replay = self._replay_list(rollout_data)
         if replay is None:
             return False
@@ -351,10 +355,18 @@ class RouterReplayController:
             lengths,
             mode="padded",
             rollout_id=rollout_id,
-            max_len=int(max_len),
+            max_len=local_len * cp_size,
         )
         if self._active is not None:
-            self._active = {layer: tensor.to(device=device) for layer, tensor in self._active.items()}
+            if cp_size > 1:
+                start = cp_rank * local_len
+                self._active = {
+                    layer: tensor[start : start + local_len].to(device=device, copy=True)
+                    for layer, tensor in self._active.items()
+                }
+                self._cp_sharded = True
+            else:
+                self._active = {layer: tensor.to(device=device) for layer, tensor in self._active.items()}
         return self._active is not None
 
     def begin_packed(
@@ -417,6 +429,10 @@ class RouterReplayController:
                 self._warned_layers.add(layer_idx)
                 logger.warning("routing replay: no rows for layer %s; falling back to topk", layer_idx)
             return None
+        if self._cp_sharded and tensor.shape[0] != num_rows:
+            raise ValueError(
+                f"layer {layer_idx}: CP replay has {tensor.shape[0]} rows but the router sees {num_rows} tokens"
+            )
         rows = self._token_chunk_rows
         if rows is not None:
             # Token-chunk MoE: the replay tensor covers the whole microbatch,
@@ -520,22 +536,20 @@ class RouterReplayController:
 
 
 def install_router_replay(model: torch.nn.Module, args: Any) -> RouterReplayController:
-    """Attach a replay controller to every Qwen4 MoE router.
+    """Attach replay to Qwen4 and Kimi K3.1 MoE routers.
 
-    ``model`` is the FSDPTurbo wrapper (``self.turbo``) or the underlying HF
-    module; ``getattr(model, "model", model)`` unwraps it.  The FP32 router
-    patch must already be installed; without it the router forward ignores the
-    controller and the replay would silently do nothing.
+    Each router's forward consumes the controller while preserving its own
+    scoring and normalization. Qwen4 uses the FP32 router patch.
     """
     distributed = getattr(getattr(model, "config", None), "distributed", None)
-    performance = getattr(getattr(model, "config", None), "relax_performance", None)
-    if int(getattr(distributed, "ulysses_parallel_size", 1) or 1) > 1 and not getattr(
-        performance, "use_packing", False
+    cp_size = int(getattr(distributed, "ulysses_parallel_size", 1) or 1)
+    kimi_grpo = getattr(getattr(model, "model", model), "_relax_kimi_grpo", False)
+    if (
+        cp_size > 1
+        and not getattr(getattr(model.config, "relax_performance", None), "use_packing", False)
+        and (cp_size not in KIMI_GRPO_CP_SIZES or not kimi_grpo)
     ):
-        raise ValueError(
-            "--use-rollout-routing-replay with distributed.ulysses_parallel_size>1 requires use_packing: "
-            "only the packed path shards replay rows through the document layout"
-        )
+        raise ValueError("Ulysses CP routing replay requires use_packing except for Kimi GRPO with CP4 or CP8")
     if not Envs.RELAX_SFT_ROUTER_FP32:
         raise RuntimeError(
             "fsdp_turbo routing replay requires RELAX_SFT_ROUTER_FP32=1 "
@@ -550,8 +564,6 @@ def install_router_replay(model: torch.nn.Module, args: Any) -> RouterReplayCont
         # ids, so the capture order remains a deployment prerequisite.
         logger.info("routing replay: EPLB enabled; requires pre-mapping logical id capture")
 
-    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextTopKRouter
-
     controller = RouterReplayController(
         strict=not bool(args.routing_replay_allow_mismatch),
         log_steps=int(args.routing_replay_log_steps or 0),
@@ -561,9 +573,14 @@ def install_router_replay(model: torch.nn.Module, args: Any) -> RouterReplayCont
     base_model = getattr(model, "model", model)
     skipped_mtp = 0
     for name, module in base_model.named_modules():
-        # Accept both the transformers class and the consolidated FSDPTurbo class
-        # of the same name (some images import the model from a different module).
-        if not (isinstance(module, Qwen4ExpTextTopKRouter) or type(module).__name__ == "Qwen4ExpTextTopKRouter"):
+        router_types = {cls.__name__ for cls in type(module).__mro__}
+        is_qwen4_router = "Qwen4ExpTextTopKRouter" in router_types
+        is_kimi_gate = (
+            "KimiMoEGate" in router_types
+            and name.endswith(".block_sparse_moe.gate")
+            and ".kimi_k31_pro." in type(module).__module__
+        )
+        if not (is_qwen4_router or is_kimi_gate):
             continue
         if _is_mtp_name(name):
             skipped_mtp += 1
@@ -579,10 +596,7 @@ def install_router_replay(model: torch.nn.Module, args: Any) -> RouterReplayCont
         controller.register(layer_idx, module)
 
     if not controller.routers:
-        raise RuntimeError(
-            "routing replay: no Qwen4ExpTextTopKRouter modules found; "
-            "check the model class and the RELAX_SFT_ROUTER_FP32 patch order"
-        )
+        raise RuntimeError("routing replay: no supported Qwen4 or Kimi K3.1 MoE routers found")
 
     logger.info(
         "[fsdp_turbo] routing replay enabled: layers=%s topk=%d skipped_mtp=%d strict=%s",

@@ -3873,6 +3873,8 @@ def _normalize_routing_replay_model_shape(args) -> None:
     if not topk:
         topk = getattr(text_config, "num_experts_per_tok", None)
         if topk is None:
+            topk = getattr(text_config, "num_experts_per_token", None)
+        if topk is None:
             topk = getattr(text_config, "moe_router_topk", None)
     if not num_layers or not topk:
         raise ValueError(
