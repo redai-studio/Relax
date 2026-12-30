@@ -14964,7 +14964,7 @@ diff --git a/megatron/core/transformer/moe/experts.py b/megatron/core/transforme
 +        ctx.store = store
 +        ctx.save_for_backward(x, *weights)
 +        # ReplayRestore and FusedCombine only need the shape and the autograd edge.
-+        return x.new_empty((x.size(0), weights[0].size(0)))
++        return x.new_empty(()).expand(x.size(0), weights[0].size(0))
 +
 +    @staticmethod
 +    def backward(ctx, dy):
@@ -15033,7 +15033,7 @@ diff --git a/megatron/core/transformer/moe/token_dispatcher.py b/megatron/core/t
 +    def forward(ctx, x, row_ids, pad_offsets, shape):
 +        ctx.save_for_backward(row_ids, pad_offsets)
 +        ctx.rows = x.size(0)
-+        return x.new_empty(shape)
++        return x.new_empty(()).expand(shape)
 +
 +    @staticmethod
 +    def backward(ctx, dy):

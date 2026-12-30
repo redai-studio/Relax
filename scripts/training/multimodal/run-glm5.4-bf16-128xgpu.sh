@@ -143,6 +143,7 @@ ALGORITHM_ARGS=(
     --kl-coef 0
     --kl-loss-coef 0
     --entropy-coef 0
+    --eps-clip-high 0.28
     --get-mismatch-metrics
 )
 
