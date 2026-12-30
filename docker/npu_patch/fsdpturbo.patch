@@ -2411,7 +2411,7 @@ index 92d09cffb5acce7f94bba0c4487b545251f47e4d..21e1653a2663120e9fc21c4e32ba8283
          DeepseekV4TopKRouter,
      )
 diff --git a/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py b/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py
-index 33bca735437f1f919f405992aa50cb61b74921b7..9cce4efc6abdc958ad297715e95fe559eea9f729 100755
+index 33bca735437f1f919f405992aa50cb61b74921b7..47ebf3c28bba73e4121408789ce62f22ff59bc57 100755
 --- a/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py
 +++ b/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py
 @@ -37,7 +37,7 @@ from torch import nn
@@ -2517,16 +2517,22 @@ index 33bca735437f1f919f405992aa50cb61b74921b7..9cce4efc6abdc958ad297715e95fe559
          self.kv_norm = DeepseekV4RMSNorm(self.head_dim, config.rms_norm_eps)
 
      def forward(
-@@ -436,6 +460,8 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
+@@ -436,6 +460,14 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
          return_indexer_inputs: bool = False,
      ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
          """Select document-local keys via ops and keep KL gradients local to the indexer."""
-+        if kv_hidden_states is None and not return_scores and not return_indexer_inputs and tnd is None:
++        # Transformers 5.26 passes (compression_mask, cache) in place of (past_key_values, layer_idx).
++        use_hf = (
++            isinstance(past_key_values, torch.Tensor)
++            if _DEEPSEEK_V4_UNIFIED_COMPRESSOR
++            else not getattr(self.config, "use_sparse_flash_attn", True)
++        )
++        if use_hf and kv_hidden_states is None and tnd is None and not return_scores and not return_indexer_inputs:
 +            return super().forward(hidden_states, q_residual, position_ids, past_key_values, layer_idx)
          if past_key_values is not None:
              raise ValueError("DeepSeek-V4 indexer training does not support KV cache inputs.")
          hidden_states, q_residual = hidden_states.detach(), q_residual.detach()
-@@ -443,7 +469,7 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
+@@ -443,7 +475,7 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
          compressed = _compress_training_key_value(self, prefix, overlap=True, tnd=tnd)[:, 0]
          batch, length = hidden_states.shape[:2]
          query = self.q_b_proj(q_residual).view(batch, length, self.num_heads, self.head_dim).transpose(1, 2)
@@ -2535,7 +2541,7 @@ index 33bca735437f1f919f405992aa50cb61b74921b7..9cce4efc6abdc958ad297715e95fe559
          query = apply_rotary_pos_emb(query, cos, sin).transpose(1, 2)
          weights = (
              self.scorer.weights_proj(hidden_states).float() * self.scorer.weights_scaling * self.scorer.softmax_scale
-@@ -489,9 +515,9 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
+@@ -489,9 +521,9 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
  class DeepseekV4HCACompressor(HFDeepseekV4HCACompressor):
      """Stock HCA with a mask-free full-sequence training output for sparse attention."""
 
@@ -2547,7 +2553,7 @@ index 33bca735437f1f919f405992aa50cb61b74921b7..9cce4efc6abdc958ad297715e95fe559
          self.kv_norm = DeepseekV4RMSNorm(self.head_dim, config.rms_norm_eps)
 
      def forward(
-@@ -505,6 +531,7 @@ class DeepseekV4HCACompressor(HFDeepseekV4HCACompressor):
+@@ -505,6 +537,7 @@ class DeepseekV4HCACompressor(HFDeepseekV4HCACompressor):
          kv_hidden_states: torch.Tensor | None = None,
          tnd: TNDMetadata | None = None,
          return_indices: bool = False,
@@ -2555,7 +2561,7 @@ index 33bca735437f1f919f405992aa50cb61b74921b7..9cce4efc6abdc958ad297715e95fe559
      ) -> tuple[torch.Tensor, torch.Tensor | None]:
          """Return stock KV/mask or sparse KV/None, compressing kv_hidden_states when supplied by CP."""
          if not return_indices:
-@@ -518,11 +545,11 @@ class DeepseekV4HCACompressor(HFDeepseekV4HCACompressor):
+@@ -518,11 +551,11 @@ class DeepseekV4HCACompressor(HFDeepseekV4HCACompressor):
  class DeepseekV4CSACompressor(HFDeepseekV4CSACompressor):
      """Stock CSA with direct indexer output for full-sequence sparse attention."""
 
@@ -2570,7 +2576,7 @@ index 33bca735437f1f919f405992aa50cb61b74921b7..9cce4efc6abdc958ad297715e95fe559
 
      def forward(
          self,
-@@ -537,6 +564,7 @@ class DeepseekV4CSACompressor(HFDeepseekV4CSACompressor):
+@@ -537,6 +570,7 @@ class DeepseekV4CSACompressor(HFDeepseekV4CSACompressor):
          return_indices: bool = False,
          return_scores: bool = False,
          return_indexer_inputs: bool = False,
@@ -2578,7 +2584,7 @@ index 33bca735437f1f919f405992aa50cb61b74921b7..9cce4efc6abdc958ad297715e95fe559
      ) -> (
          tuple[torch.Tensor, torch.Tensor]
          | tuple[
-@@ -743,9 +771,9 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
+@@ -743,9 +777,9 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
          self.q_b_norm = _DeepseekV4QueryRMSNorm(eps=config.rms_norm_eps)
          self.kv_norm = DeepseekV4RMSNorm(self.head_dim, config.rms_norm_eps)
          if self.layer_type == "compressed_sparse_attention":
@@ -2590,7 +2596,7 @@ index 33bca735437f1f919f405992aa50cb61b74921b7..9cce4efc6abdc958ad297715e95fe559
 
      def forward(
          self,
-@@ -770,6 +798,11 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
+@@ -770,6 +804,11 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
          """
          shared_sliding_indices = kwargs.pop("_sparse_sliding_window_indices", None)
          loss_context = kwargs.pop("attention_indexer_loss", None)
@@ -2602,7 +2608,7 @@ index 33bca735437f1f919f405992aa50cb61b74921b7..9cce4efc6abdc958ad297715e95fe559
          has_cache = past_key_values is not None and past_key_values.get_seq_length() > 0
          if tnd_metadata is not None:
              cu_seqlens = tnd_metadata.q
-@@ -1191,7 +1224,7 @@ class DeepseekV4HyperConnection(HFDeepseekV4HyperConnection):
+@@ -1191,7 +1230,7 @@ class DeepseekV4HyperConnection(HFDeepseekV4HyperConnection):
              hc_mult=self.hc_mult,
              num_iters=self.hc_sinkhorn_iters,
              hc_eps=self.hc_eps,
@@ -2611,7 +2617,7 @@ index 33bca735437f1f919f405992aa50cb61b74921b7..9cce4efc6abdc958ad297715e95fe559
          )
          return post, comb, collapsed
 
-@@ -1312,7 +1345,11 @@ class DeepseekV4Model(HFDeepseekV4Model):
+@@ -1312,7 +1351,11 @@ class DeepseekV4Model(HFDeepseekV4Model):
              local_positions, documents = packed_positions(source, cu_seqlens)
              if position_ids is None:
                  position_ids = local_positions
@@ -2624,7 +2630,7 @@ index 33bca735437f1f919f405992aa50cb61b74921b7..9cce4efc6abdc958ad297715e95fe559
              batch_size, sequence_length = source.shape[:2]
              position_ids = _validated_sparse_position_ids(position_ids, batch_size, sequence_length, source.device)
              kwargs["share_query_rope_coefficients"] = True
-@@ -1378,23 +1415,37 @@ class DeepseekV4Model(HFDeepseekV4Model):
+@@ -1378,23 +1421,37 @@ class DeepseekV4Model(HFDeepseekV4Model):
              inputs_embeds = mtp_token_embeddings[:, : input_ids.shape[1]]
          elif inputs_embeds is None:
              inputs_embeds = self.embed_tokens(input_ids)
@@ -2678,7 +2684,7 @@ index 33bca735437f1f919f405992aa50cb61b74921b7..9cce4efc6abdc958ad297715e95fe559
          hidden_states = inputs_embeds.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
          position_embeddings = {
              name: self.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type=name)
-@@ -1405,7 +1456,7 @@ class DeepseekV4Model(HFDeepseekV4Model):
+@@ -1405,7 +1462,7 @@ class DeepseekV4Model(HFDeepseekV4Model):
                  hidden_states,
                  position_embeddings=position_embeddings,
                  position_ids=position_ids,
@@ -2687,7 +2693,7 @@ index 33bca735437f1f919f405992aa50cb61b74921b7..9cce4efc6abdc958ad297715e95fe559
                  input_ids=input_ids,
                  past_key_values=past_key_values,
                  cu_seqlens=cu_seqlens,
-@@ -1753,23 +1804,32 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
+@@ -1753,23 +1810,32 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
          if self.mtp.layers:
              cp_group = self.mtp.cp_group
              uses_cp = cp_group is not None and torch.distributed.get_world_size(cp_group) > 1
