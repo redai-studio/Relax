@@ -12,7 +12,9 @@ import torch
 from megatron.bridge.models.glm5next.glm53flash_bridge import GLM53FlashModel
 from megatron.bridge.models.glm_moe_dsa.glm5_hybrid import GLMHybridStack
 from megatron.core import tensor_parallel
+from megatron.core.models.common.embeddings import apply_rotary_pos_emb
 from megatron.core.tensor_parallel.random import is_checkpointing
+from megatron.core.transformer.experimental_attention_variant.absorbed_mla import AbsorbedMLASelfAttention
 from megatron.core.transformer.experimental_attention_variant.dsa import (
     DSAIndexerLossAutoScaler,
     DSAttention,
@@ -102,6 +104,53 @@ class PackedRotaryEmbedding(nn.Module):
         return freqs
 
 
+class LoopSelfAttention(AbsorbedMLASelfAttention):
+    """Run projections and sparse attention on the same sequence-parallel rows."""
+
+    def forward(
+        self, hidden_states: Tensor, attention_mask: Tensor | None, *, packed_seq_params: Any, **kwargs: Any
+    ) -> tuple[Tensor, Tensor | None]:
+        if not self.training or not getattr(self.config, "_relax_glm54_local_mla", False):
+            return super().forward(hidden_states, attention_mask, packed_seq_params=packed_seq_params, **kwargs)
+
+        from megatron.core.tensor_parallel.layers import GatheredWeightLinear
+
+        group = self.tp_group
+        config = self.config
+        q_down, _ = self.linear_q_down_proj(hidden_states)
+        kv_down, _ = self.linear_kv_down_proj(hidden_states)
+        qr = self.q_layernorm(q_down.squeeze(1))
+        kv, k_rope = kv_down.squeeze(1).split((config.kv_lora_rank, config.qk_pos_emb_head_dim), dim=-1)
+        q = GatheredWeightLinear.apply(qr, self.linear_q_up_proj.weight, group, "column")
+        q, q_rope = q.view(q.size(0), -1, self.q_head_dim).split((config.qk_head_dim, config.qk_pos_emb_head_dim), -1)
+
+        # The VLM has already indexed the absolute image and text positions.
+        freqs = packed_seq_params.glm_freqs.chunk(group.size())[group.rank()]
+
+        def rotate(x: Tensor) -> Tensor:
+            return apply_rotary_pos_emb(
+                x.unsqueeze(1), freqs, config, cp_group=self.pg_collection.cp, mla_rotary_interleaved=True
+            ).squeeze(1)
+
+        kv = torch.cat((self.kv_layernorm(kv), rotate(k_rope.unsqueeze(1)).squeeze(1)), dim=-1)
+        key = tensor_parallel.gather_from_sequence_parallel_region(kv, group=group).unsqueeze(1)
+        k_up, v_up = self._get_kv_up_weights()
+        k_up = tensor_parallel.gather_from_sequence_parallel_region(k_up.contiguous(), group=group)
+        v_up = tensor_parallel.gather_from_sequence_parallel_region(v_up.contiguous(), group=group)
+        query = torch.cat((torch.einsum("shd,hdc->shc", q, k_up), rotate(q_rope)), dim=-1)
+        out = self.core_attention(
+            query,
+            key,
+            attention_mask=attention_mask,
+            x=hidden_states,
+            qr=qr,
+            up_v_weight=v_up,
+            packed_seq_params=packed_seq_params,
+            local_queries=True,
+        )
+        return GatheredWeightLinear.apply(out, self.linear_proj.weight, group, "row"), None
+
+
 class LoopAttention(DSAttention):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -173,12 +222,15 @@ class LoopAttention(DSAttention):
         key, _ = dsa_layout.ensure_sbhd(key, "key")
         holder = self._get_index_share_topk_holder(packed)
         loss = None
+        local_queries = kwargs.get("local_queries", False)
         if group is not None:
-            # Trade head shards for THD query rows. KV already spans the full sequence
-            # and its sequence-parallel gather reduces dKV across TP in backward.
             rows, _, heads, dim = query.shape
-            local_rows = rows // group.size()
-            query = tensor_parallel.all_to_all_hp2sp(query.flatten(1), group).view(1, local_rows, -1, dim)
+            if local_queries:
+                local_rows = rows
+                query = query.transpose(0, 1)
+            else:
+                local_rows = rows // group.size()
+                query = tensor_parallel.all_to_all_hp2sp(query.flatten(1), group).view(1, local_rows, -1, dim)
             if packed.prefix_kv is None and not self.skip_topk:
                 loss = self._select_rows(query, key, packed, kwargs["x"], kwargs["qr"])
         indices = holder[self.source_layer]
@@ -199,7 +251,10 @@ class LoopAttention(DSAttention):
                 self.softmax_scale,
                 d_v=self.config.kv_lora_rank,
             )
-            latent = tensor_parallel.all_to_all_sp2hp(latent.flatten(2).squeeze(0), group).view(rows, 1, heads, -1)
+            if local_queries:
+                latent = latent.transpose(0, 1)
+            else:
+                latent = tensor_parallel.all_to_all_sp2hp(latent.flatten(2).squeeze(0), group).view(rows, 1, heads, -1)
         out = torch.einsum("sbhc,hdc->sbhd", latent, kwargs["up_v_weight"]).flatten(2)
         if loss is not None:
             out = DSAIndexerLossAutoScaler.apply(out, loss)

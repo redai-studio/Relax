@@ -19,7 +19,7 @@ from relax.models.glm53_flash import validate_fused_projections
 from relax.utils.env import Envs
 
 from .config import GlmLoopConfig
-from .model import GlmLoopModel, LoopAttention, LoopStack
+from .model import GlmLoopModel, LoopAttention, LoopSelfAttention, LoopStack
 
 
 @dataclass
@@ -62,6 +62,12 @@ class GlmLoopProvider(GLM5ModelProvider):
             if not hasattr(layers, "GatheredWeightLinear"):
                 raise ValueError("GLM-5.4 weight gather requires the GLM Flash Megatron patch")
             self._relax_tp_weight_gather = True
+        if is_sft_mode(args) and Envs.RELAX_GLM54_LOCAL_MLA:
+            if not (Envs.RELAX_GLM54_SHARED_EXPERT_WEIGHT_GATHER and Envs.RELAX_GLM54_DSA_QUERY_SPLIT):
+                raise ValueError("GLM-5.4 local MLA requires weight gathering and query splitting")
+            if not (self.calculate_per_token_loss and self.dsa_indexer_use_sparse_loss):
+                raise ValueError("GLM-5.4 local MLA requires per-token loss and sparse indexer loss")
+            self._relax_glm54_local_mla = True
         if is_sft_mode(args) and Envs.RELAX_GLM54_MOE_REPLAY:
             from megatron.core.transformer.moe import experts, fused_a2a, token_dispatcher
 
@@ -90,7 +96,10 @@ class GlmLoopProvider(GLM5ModelProvider):
     def _resolve_hybrid_stack_spec(self) -> ModuleSpec:
         spec = super()._resolve_hybrid_stack_spec()
         spec.module = LoopStack
-        spec.submodules.dsa_layer.submodules.self_attention.submodules.core_attention.module = LoopAttention
+        attention = spec.submodules.dsa_layer.submodules.self_attention
+        attention.submodules.core_attention.module = LoopAttention
+        if getattr(self, "_relax_glm54_local_mla", False):
+            attention.module = LoopSelfAttention
         return spec
 
     def provide(
