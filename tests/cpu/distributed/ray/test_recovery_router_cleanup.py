@@ -110,6 +110,22 @@ async def test_engine_registration_starts_monitor_only_with_engine_recovery(
     assert monitor.return_value.resume.call_count == int(generating and not component_recovery)
 
 
+@pytest.mark.parametrize("generating", [False, True])
+def test_weight_sync_resumes_monitors_only_for_ongoing_generation(generating):
+    manager = create_test_manager(args=make_mock_args(fully_async=True, use_fault_tolerance=True))
+    manager._recovery_generate_active = generating
+    baseline, replica = MagicMock(), MagicMock()
+    manager._health_monitors.append(baseline)
+    manager.set_weight_updating(True)
+    manager.health_monitoring_pause()
+    manager._health_monitors.append(replica)
+
+    manager.set_weight_updating(False)
+    manager.set_weight_updating(False)
+
+    assert baseline.resume.call_count == replica.resume.call_count == int(generating)
+
+
 def test_recovery_removes_dead_route_before_creating_same_endpoint(monkeypatch):
     old_url = "http://worker:15000"
     group = make_engine_group(engines=[None], is_scaled_out=True)
@@ -469,10 +485,13 @@ def test_pg_lookup_failure_does_not_skip_previous_engine_init(monkeypatch):
     group.skip_router_registration = True
     group.engine_init_records[0] = rollout._EngineInitRecord(
         {"url": "http://worker:15000"},
-        router_cleanup=rollout.RouterWorkerCleanup("dead", actor_confirmed_dead=True),
-        dcs_unregistered=True,
+        router_cleanup=rollout.RouterWorkerCleanup("old"),
     )
     server = make_rollout_server(engine_groups=[baseline, group])
+    manager = create_test_manager(args=args, servers={"default": server})
+    args.coordinator_url = "http://coordinator"
+    delete = MagicMock(return_value=MagicMock(status_code=200))
+    monkeypatch.setattr(rollout.requests, "delete", delete)
     init = object()
 
     def start(cursors):
@@ -494,7 +513,11 @@ def test_pg_lookup_failure_does_not_skip_previous_engine_init(monkeypatch):
     assert server.recover() == []
     get.assert_called_once_with([init])
     assert group.all_engines == [None] and group.num_new_engines == 0
+    # Scaling in a different group runs cleanup over all empty groups.
+    manager._cleanup_engine_groups(server)
+    assert group in server.engine_groups
     assert server.recover() == [group]
+    assert delete.call_args.kwargs["params"] == {"role": "rollout", "rank": 1, "actor_id": "old"}
 
 
 def test_failed_pg_removal_retries_without_republishing_group(monkeypatch):

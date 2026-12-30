@@ -924,6 +924,9 @@ class RolloutServer:
                         "[Recovery] Deferred recreation until dead engine cleanup: rank=%s", group.rank_offset + slot
                     )
                     return []
+                if len(dead_indices) == len(group.all_engines) and group.uses_elastic_registry_cleanup():
+                    # A concurrent scale-in sweeps all empty groups, even if PG lookup fails.
+                    group.engine_init_records[slot].router_removed = True
 
         unscheduled = []
         all_handles = []
@@ -979,7 +982,6 @@ class RolloutServer:
                         # actor death. Router removal alone leaves a stale DCS rank.
                         for slot in dead_indices[::nodes_per_engine]:
                             record = g.engine_init_records[slot]
-                            record.router_removed = True
                             if record.dcs_cleanup_pending and not g.unregister_elastic_dcs(slot, record):
                                 break
                         else:
@@ -4774,7 +4776,11 @@ class RolloutManager(ReloadableMixin):
                 for group in srv.engine_groups
             ):
                 return False
+            was_updating = self._training_weight_updating
             self._training_weight_updating = is_updating
+            # With staleness, the next generation can span this entire update.
+            if was_updating and not is_updating and self.args.fully_async and self._recovery_generate_active:
+                self.health_monitoring_resume()
             return True
 
     @ray.method(concurrency_group="scale_in")

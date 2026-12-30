@@ -251,6 +251,7 @@ def create_test_manager(args=None, servers=None):
     manager._engine_lifecycle_lock = threading.RLock()
     manager._pending_pg_removals = []
     manager._training_weight_updating = False
+    manager._recovery_generate_active = False
     manager._colocate = ColocateScaleOut(
         args, manager._engine_lifecycle_lock, lambda: manager._training_weight_updating, manager.set_weight_updating
     )

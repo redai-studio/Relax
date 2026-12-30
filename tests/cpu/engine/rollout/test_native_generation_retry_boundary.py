@@ -263,6 +263,10 @@ async def test_resample_after_elastic_actor_death_requires_matching_registration
 
     async def transport(request):
         if request.url.path == "/workers":
+            if colocate and case == "retired":
+                record.router_cleanup.actor_confirmed_dead = True
+                record.router_removed = True
+                manager.servers["default"].engine_groups.clear()
             return httpx.Response(
                 200,
                 json={
@@ -277,10 +281,6 @@ async def test_resample_after_elastic_actor_death_requires_matching_registration
             if request.url.host == "lost":
                 error = httpx.ConnectTimeout if colocate else httpx.ConnectError
                 raise error("node lost", request=request)
-            if colocate and case == "retired":
-                record.router_cleanup.actor_confirmed_dead = True
-                record.router_removed = True
-                manager.servers["default"].engine_groups.clear()
             aborted.append(rid)
             return httpx.Response(200)
         sent.append(rid)

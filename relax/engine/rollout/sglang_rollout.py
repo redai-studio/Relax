@@ -425,13 +425,15 @@ async def _abort_for_resample(
 ) -> list[_EngineInitRecord]:
     # Use a separate control connection even when all generation slots are busy.
     async with httpx.AsyncClient(trust_env=False) as client:
+        # A replica may retire while the Router response is in flight.
+        records = _elastic_worker_records(router) if allow_elastic_recovery else {}
         rows = (await get(f"{router}/workers", client=client))["workers"]
         workers = router_worker_base_urls(row["url"] for row in rows)
         if not workers:
             raise RuntimeError(f"No SGLang workers to confirm abort for {rid}")
-        # Scale-in can remove the group while aborts are in flight. Keep the
-        # original records and match both URL and actor ID from this snapshot.
-        records = _elastic_worker_records(router) if allow_elastic_recovery else {}
+        if allow_elastic_recovery:
+            # Include replicas published during the GET, still keyed by URL and actor ID.
+            records.update(_elastic_worker_records(router))
         # Resolving a shared admin key may block on ray.get or file I/O.
         headers = await asyncio.to_thread(get_engine_admin_headers, args)
         replies = await asyncio.gather(
