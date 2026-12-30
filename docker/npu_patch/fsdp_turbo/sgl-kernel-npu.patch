@@ -18,8 +18,9 @@
 # SGL_KERNEL_NPU_SKIP_STANDARD_OPP=1 keeps the bundled standard vendor out of
 # training workers using the CANN Indexer V2 ABI.
 # Apply from the repository root with git apply -p1.
+# pause_excluding backs up only the ranges outside the supplied NPU tensors.
 diff --git a/contrib/torch_memory_saver/csrc/core.cpp b/contrib/torch_memory_saver/csrc/core.cpp
-index 4551b8d..c0adf46 100644
+index 4551b8d..62a73df 100644
 --- a/contrib/torch_memory_saver/csrc/core.cpp
 +++ b/contrib/torch_memory_saver/csrc/core.cpp
 @@ -1,6 +1,8 @@
@@ -28,9 +29,9 @@ index 4551b8d..c0adf46 100644
  #include "utils.h"
 +#include <map>
 +#include <string>
- 
+
  TorchMemorySaver::TorchMemorySaver() {}
- 
+
 @@ -13,15 +15,15 @@ aclError TorchMemorySaver::malloc(void **ptr, int device, size_t size,
                                    const std::string &tag,
                                    const bool enable_cpu_backup) {
@@ -51,17 +52,87 @@ index 4551b8d..c0adf46 100644
                                   enable_cpu_backup, nullptr});
    }
  #ifdef TMS_DEBUG_LOG
-@@ -70,6 +72,9 @@ aclError TorchMemorySaver::free(void *ptr) {
- 
+@@ -68,8 +70,79 @@ aclError TorchMemorySaver::free(void *ptr) {
+   return ACL_SUCCESS;
+ }
+
++// A pool allocation can also hold a scale, a bias, or part of another layer.
++// Save the complement of explicit, sorted parameter spans, including padding.
++static size_t copy_slices(void *ptr, AllocationMetadata &m, bool to_host) {
++  size_t used = 0;
++  auto copy = [&](size_t offset, size_t bytes) {
++    auto device = static_cast<char *>(ptr) + offset;
++    auto host = static_cast<char *>(m.cpu_backup) + used;
++    auto rc = to_host
++                  ? aclrtMemcpy(host, bytes, device, bytes, ACL_MEMCPY_DEVICE_TO_HOST)
++                  : aclrtMemcpy(device, bytes, host, bytes, ACL_MEMCPY_HOST_TO_DEVICE);
++    SIMPLE_CHECK(rc == ACL_SUCCESS, "weight backup copy failed");
++    used += bytes;
++  };
++  if (m.partial) {
++    for (auto slice : m.keep)
++      copy(slice.offset, slice.size);
++  } else {
++    copy(0, m.size);
++  }
++  return used;
++}
++
  void TorchMemorySaver::pause(const std::string &tag) {
++  bool ok = pause_excluding(tag, nullptr, nullptr, 0, false);
++  SIMPLE_CHECK(ok, "invalid backup plan");
++}
++
++bool TorchMemorySaver::pause_excluding(const std::string &tag, const uintptr_t *starts,
++                                        const size_t *sizes, size_t count, bool validate_only) {
    const std::lock_guard<std::mutex> lock(allocator_metadata_mutex_);
++  // Validate the entire plan before copying or unmapping even one allocation.
++  std::map<uintptr_t, AllocationMetadata *> regions;
++  std::map<AllocationMetadata *, std::vector<BackupSlice>> skip;
++  if (count) {
++    for (auto &item : allocation_metadata_) {
++      auto &m = item.second;
++      if (m.tag == tag && m.enable_cpu_backup && !m.partial)
++        regions.emplace(reinterpret_cast<uintptr_t>(item.first), &m);
++    }
++    for (size_t i = 0; i < count; ++i) {
++      const auto pos = starts[i];
++      if (!sizes[i] || sizes[i] > UINTPTR_MAX - pos ||
++          (i && starts[i - 1] + sizes[i - 1] > pos))
++        return false;
++      auto it = regions.upper_bound(pos);
++      if (it == regions.begin())
++        return false;
++      --it;
++      auto offset = pos - it->first;
++      auto *m = it->second;
++      if (offset >= m->size || sizes[i] > m->size - offset)
++        return false;
++      skip[m].push_back({offset, sizes[i]});
++    }
++  }
++  if (validate_only)
++    return true;
++  for (auto &plan : skip) {
++    auto &m = *plan.first;
++    size_t first = 0;
++    m.partial = true;
++    for (auto gap : plan.second) {
++      if (first < gap.offset)
++        m.keep.push_back({first, gap.offset - first});
++      first = gap.offset + gap.size;
++    }
++    if (first < m.size)
++      m.keep.push_back({first, m.size - first});
++  }
++  size_t backed_up = 0;
 +  const bool debug_stats = get_bool_env_var("TMS_DEBUG_STATS");
 +  size_t matched_count = 0;
 +  size_t matched_bytes = 0;
    for (auto it = allocation_metadata_.begin(); it != allocation_metadata_.end();
         ++it) {
      void *ptr = it->first;
-@@ -77,6 +82,10 @@ void TorchMemorySaver::pause(const std::string &tag) {
+@@ -77,15 +150,25 @@ void TorchMemorySaver::pause(const std::string &tag) {
      if (!tag.empty() && metadata.tag != tag) {
        continue;
      }
@@ -69,11 +140,32 @@ index 4551b8d..c0adf46 100644
 +      ++matched_count;
 +      matched_bytes += metadata.size;
 +    }
- 
+
      if (metadata.enable_cpu_backup) {
-       if (nullptr == metadata.cpu_backup) {
-@@ -103,10 +112,37 @@ void TorchMemorySaver::pause(const std::string &tag) {
- 
+-      if (nullptr == metadata.cpu_backup) {
+-        aclrtMallocHost(&metadata.cpu_backup, metadata.size);
++      size_t capacity = metadata.partial ? 0 : metadata.size;
++      for (auto slice : metadata.keep)
++        capacity += slice.size;
++      if (metadata.cpu_backup && metadata.backup_capacity != capacity) {
++        SIMPLE_CHECK(aclrtFreeHost(metadata.cpu_backup) == ACL_SUCCESS, "free backup failed");
++        metadata.cpu_backup = nullptr;
++      }
++      if (!metadata.cpu_backup && capacity) {
++        SIMPLE_CHECK(aclrtMallocHost(&metadata.cpu_backup, capacity) == ACL_SUCCESS,
++                     "allocate backup failed");
+       }
+-      SIMPLE_CHECK(metadata.cpu_backup != nullptr,
+-                   "cpu_backup should not be nullptr");
+-      aclrtMemcpy(metadata.cpu_backup, metadata.size, ptr, metadata.size,
+-                  ACL_MEMCPY_DEVICE_TO_HOST);
++      metadata.backup_capacity = capacity;
++      backed_up += copy_slices(ptr, metadata, true);
+     }
+
+     int ret = aclrtUnmapMem(ptr);
+@@ -103,10 +186,39 @@ void TorchMemorySaver::pause(const std::string &tag) {
+
  #endif
    }
 +  if (debug_stats) {
@@ -92,6 +184,7 @@ index 4551b8d..c0adf46 100644
 +    std::cerr << "[torch_memory_saver.cpp] pause tag='" << tag
 +              << "' matched_count=" << matched_count
 +              << " matched_bytes=" << matched_bytes
++              << " backed_up_bytes=" << backed_up
 +              << " total_count=" << total_count
 +              << " total_bytes=" << total_bytes << std::endl;
 +    for (const auto &kv : per_tag) {
@@ -100,17 +193,18 @@ index 4551b8d..c0adf46 100644
 +                << " bytes=" << kv.second.second << std::endl;
 +    }
 +  }
++  return true;
  }
- 
+
  void TorchMemorySaver::resume(const std::string &tag) {
    const std::lock_guard<std::mutex> lock(allocator_metadata_mutex_);
 +  const bool debug_stats = get_bool_env_var("TMS_DEBUG_STATS");
 +  size_t matched_count = 0;
 +  size_t matched_bytes = 0;
- 
+
    for (auto it = allocation_metadata_.begin(); it != allocation_metadata_.end();
         ++it) {
-@@ -116,9 +152,14 @@ void TorchMemorySaver::resume(const std::string &tag) {
+@@ -116,20 +228,22 @@ void TorchMemorySaver::resume(const std::string &tag) {
      if (!tag.empty() && metadata.tag != tag) {
        continue;
      }
@@ -118,16 +212,33 @@ index 4551b8d..c0adf46 100644
 +      ++matched_count;
 +      matched_bytes += metadata.size;
 +    }
- 
+
      aclrtDrvMemHandle newAllocHandle;
 -    CANNUtils::cann_mem_create(&newAllocHandle, metadata.size, metadata.device);
+-
+-    aclrtMapMem(ptr, metadata.size, 0, newAllocHandle, 0);
 +    metadata.size = CANNUtils::cann_mem_create(&newAllocHandle, metadata.size,
 +                                               metadata.device);
- 
-     aclrtMapMem(ptr, metadata.size, 0, newAllocHandle, 0);
- 
-@@ -144,4 +185,9 @@ void TorchMemorySaver::resume(const std::string &tag) {
- 
+
++    SIMPLE_CHECK(aclrtMapMem(ptr, metadata.size, 0, newAllocHandle, 0) == ACL_SUCCESS,
++                 "remap on resume failed");
+     if (metadata.enable_cpu_backup) {
+-      SIMPLE_CHECK(metadata.cpu_backup != nullptr,
+-                   "cpu_backup should not be nullptr");
+-      // TODO may use cudaMemcpyAsync if needed
+-      aclrtMemcpy(ptr, metadata.size, metadata.cpu_backup, metadata.size,
+-                  ACL_MEMCPY_HOST_TO_DEVICE);
+-      // maybe we can free host memory if needed (currently keep it there to
+-      // reduce re-alloc time)
++      SIMPLE_CHECK(copy_slices(ptr, metadata, false) == metadata.backup_capacity,
++                   "restore did not match the backup");
++      metadata.partial = false;
++      metadata.keep.clear();
+     }
+
+ #ifdef TMS_DEBUG_LOG
+@@ -144,4 +258,9 @@ void TorchMemorySaver::resume(const std::string &tag) {
+
      metadata.allocHandle = newAllocHandle;
    }
 +  if (debug_stats) {
@@ -182,7 +293,7 @@ index 980273f..9bcc11a 100644
  
  static int cann_ctx_get_device() {
 diff --git a/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py b/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
-index b14c561..5ddb9a9 100644
+index b14c561..ea544fd 100644
 --- a/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
 +++ b/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
 @@ -36,6 +36,8 @@ class TorchMemorySaver:
@@ -202,8 +313,37 @@ index b14c561..5ddb9a9 100644
 +            **kwargs
          ):
              yield
- 
-@@ -115,12 +119,19 @@ class _TorchMemorySaverImpl:
+
+@@ -60,6 +64,28 @@ class TorchMemorySaver:
+         self._ensure_initialized()
+         self._impl.pause(tag=tag)
+
++    def pause_excluding(self, tag: str, tensors, *, validate_only=False):
++        """Skip only the given live contiguous NPU tensors for this pause.
++
++        validate_only checks ownership, bounds and overlap without unmapping.
++        The caller must restore every skipped tensor before running the model.
++        """
++        self._ensure_initialized()
++        spans = []
++        for tensor in tensors:
++            if tensor.device.type != "npu" or not tensor.is_contiguous():
++                raise ValueError("expected contiguous NPU tensors")
++            spans.append((tensor.data_ptr(), tensor.nbytes))
++        spans.sort()
++        array = ctypes.c_size_t * len(spans)
++        return self._impl._binary_wrapper.cdll.tms_pause_excluding(
++            tag.encode("utf-8"),
++            array(*(a for a, _ in spans)),
++            array(*(b for _, b in spans)),
++            len(spans),
++            validate_only,
++        )
++
+     def resume(self, tag: Optional[str] = None):
+         """Resume memory for specific tag or all memory if tag is None"""
+         self._ensure_initialized()
+@@ -115,12 +141,19 @@ class _TorchMemorySaverImpl:
          capture_error_mode,
          tag: str,
          enable_cpu_backup: bool,
@@ -224,14 +364,14 @@ index b14c561..5ddb9a9 100644
          ):
              with self._with_region_config(tag=tag, enable_cpu_backup=enable_cpu_backup):
                  yield
-@@ -159,6 +170,7 @@ class _TorchMemorySaverImpl:
+@@ -159,6 +192,7 @@ class _TorchMemorySaverImpl:
              # only be released after the memory region is resumed and empty_cache() is invoked.
              torch_npu._C._npu_releasePool(torch.npu.current_device(), pool.id)
              del pool
 +            torch.npu.empty_cache()
          finally:
              self._binary_wrapper.cdll.tms_set_interesting_region(True)
- 
+
 diff --git a/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py b/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
 index 01d497f..92ca05a 100644
 --- a/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
@@ -258,3 +398,81 @@ index 01d497f..92ca05a 100644
      os.environ["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join(
          list(dict.fromkeys(_vendors + [path for path in _opp_paths if path]))
      )
+diff --git a/contrib/torch_memory_saver/csrc/core.h b/contrib/torch_memory_saver/csrc/core.h
+index c12ad33..f715a6c 100644
+--- a/contrib/torch_memory_saver/csrc/core.h
++++ b/contrib/torch_memory_saver/csrc/core.h
+@@ -1,11 +1,18 @@
+ #pragma once
+ #include "utils.h"
++#include <cstdint>
+ #include <mutex>
++#include <vector>
+ #include <stdio.h>
+ #include <string>
+ #include <sys/types.h>
+ #include <unordered_map>
+
++struct BackupSlice {
++  size_t offset;
++  size_t size;
++};
++
+ struct AllocationMetadata {
+   size_t size;
+   int device;
+@@ -13,6 +20,10 @@ struct AllocationMetadata {
+   std::string tag;
+   bool enable_cpu_backup;
+   void *cpu_backup;
++  // An active subrange plan may be empty (omit the whole allocation).
++  bool partial = false;
++  std::vector<BackupSlice> keep;
++  size_t backup_capacity = 0;
+ };
+
+ class TorchMemorySaver {
+@@ -24,6 +35,8 @@ public:
+   aclError free(void *ptr);
+
+   void pause(const std::string &tag);
++  bool pause_excluding(const std::string &tag, const uintptr_t *starts,
++                       const size_t *sizes, size_t count, bool validate_only);
+   void resume(const std::string &tag);
+
+ private:
+diff --git a/contrib/torch_memory_saver/csrc/entrypoint.cpp b/contrib/torch_memory_saver/csrc/entrypoint.cpp
+index 17ea097..a7d4a43 100644
+--- a/contrib/torch_memory_saver/csrc/entrypoint.cpp
++++ b/contrib/torch_memory_saver/csrc/entrypoint.cpp
+@@ -109,6 +109,14 @@ void tms_pause(const char *tag) {
+   TorchMemorySaver::instance().pause(tag_str);
+ }
+
++bool tms_pause_excluding(const char *tag, const uintptr_t *starts,
++                         const size_t *sizes, size_t count, bool validate_only) {
++  if (!tag || !*tag || !starts || !sizes || !count)
++    return false;
++  return TorchMemorySaver::instance().pause_excluding(tag, starts, sizes, count,
++                                                       validate_only);
++}
++
+ void tms_resume(const char *tag) {
+   std::string tag_str = (tag != nullptr) ? std::string(tag) : "";
+   TorchMemorySaver::instance().resume(tag_str);
+diff --git a/contrib/torch_memory_saver/python/torch_memory_saver/binary_wrapper.py b/contrib/torch_memory_saver/python/torch_memory_saver/binary_wrapper.py
+index 49ed972..a76bf30 100644
+--- a/contrib/torch_memory_saver/python/torch_memory_saver/binary_wrapper.py
++++ b/contrib/torch_memory_saver/python/torch_memory_saver/binary_wrapper.py
+@@ -30,3 +30,11 @@ def _setup_function_signatures(cdll):
+     cdll.tms_set_enable_cpu_backup.argtypes = [ctypes.c_bool]
+     cdll.tms_pause.argtypes = [ctypes.c_char_p]
+     cdll.tms_resume.argtypes = [ctypes.c_char_p]
++    cdll.tms_pause_excluding.argtypes = [
++        ctypes.c_char_p,
++        ctypes.POINTER(ctypes.c_size_t),
++        ctypes.POINTER(ctypes.c_size_t),
++        ctypes.c_size_t,
++        ctypes.c_bool,
++    ]
++    cdll.tms_pause_excluding.restype = ctypes.c_bool

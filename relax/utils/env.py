@@ -461,6 +461,8 @@ class Envs(metaclass=_EnvsMeta):
     # survive reused Ray clusters (a setdefault passthrough only; the pairs still expand inside
     # GenRMManager and stay scoped to the GenRM engines).
     RELAX_GENRM_EXTRA_ENV_VARS = EnvProperty("RELAX_GENRM_EXTRA_ENV_VARS", str, "", propagate=True)
+    # Job-private, node-local coordination directory for identical GenRM shards.
+    RELAX_GENRM_REWARD_BACKUP_DIR = EnvProperty("RELAX_GENRM_REWARD_BACKUP_DIR", str, "", propagate=True)
 
     # Model numerical alignment; enabled only by an explicit recipe.
     RELAX_QWEN38_GDN_BF16_EXP = EnvProperty("RELAX_QWEN38_GDN_BF16_EXP", bool, False)

@@ -12,6 +12,7 @@ import json
 import multiprocessing
 import os
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -2526,6 +2527,14 @@ class GenRMEngine(SGLangEngine):
     def init(self, dist_init_addr, port, nccl_port, host=None, disaggregation_bootstrap_port=None):
         """Initialize the genRM engine with genrm-specific arguments."""
         self._isolate_policy_config()
+        if directory := os.environ.get("SGLANG_NPU_REWARD_BACKUP_DIR"):
+            # Only owner records live here. The weights stay in sealed memfds.
+            if not os.path.isabs(directory):
+                raise ValueError("SGLANG_NPU_REWARD_BACKUP_DIR must be an absolute, node-local path")
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            info = os.lstat(directory)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise ValueError("SGLANG_NPU_REWARD_BACKUP_DIR must be a private directory owned by the job (0700)")
         self.router_ip = ""
         self.router_port = 0
         self._skip_router_registration = True
@@ -3270,9 +3279,18 @@ def _compute_server_args(
     skip_weight_sync = args.qwen_ple_skip_frozen_sync or (
         is_policy_engine and getattr(args, "rollout_load_frozen_ple_from_hf", False)
     )
-    if args.offload_rollout and skip_weight_sync:
-        # Training-only env overrides are not visible here. Preserve weights
-        # whenever skipping is requested so they survive release/resume.
+    # Ray has already applied RELAX_ROLLOUT_EXTRA_ENV_VARS to this engine.
+    # Only a full policy update can repopulate the excluded expert matrices.
+    refresh_flag = os.environ.get("SGLANG_NPU_RELOAD_ROUTED_EXPERTS", "")
+    refresh_experts = refresh_flag.lower() in ("1", "true", "yes", "y", "on")
+    if refresh_experts:
+        if not is_policy_engine or _delta_sync_requested(args, is_policy_engine, sglang_overrides):
+            raise ValueError("ExpertRefresh requires full policy weight sync")
+        if is_lora_enabled(args) and args.lora_adapter_mode:
+            raise ValueError("ExpertRefresh cannot restore base experts with --lora-adapter-mode")
+    needs_weight_backup = skip_weight_sync or refresh_experts
+    if args.offload_rollout and needs_weight_backup:
+        # Frozen weights and all non-expert tensors must survive release/resume.
         kwargs["enable_weights_cpu_backup"] = True
     external_engine_need_check_fields = [k for k in kwargs.keys() if k not in _EXTERNAL_ENGINE_SKIP_CHECK_FIELDS]
 
@@ -3293,7 +3311,7 @@ def _compute_server_args(
             kwargs[key] = value
             unused_keys.discard(key)
 
-    if skip_weight_sync and kwargs.get("enable_memory_saver") and not kwargs.get("enable_weights_cpu_backup"):
+    if needs_weight_backup and kwargs.get("enable_memory_saver") and not kwargs.get("enable_weights_cpu_backup"):
         raise ValueError("Weight-sync parameter skipping with rollout offload requires enable_weights_cpu_backup")
 
     # Use CUDA IPC only for engines confined to one node; multi-node engines

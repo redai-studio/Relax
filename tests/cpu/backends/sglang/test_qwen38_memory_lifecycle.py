@@ -228,8 +228,8 @@ class _FakeCommBackend:
     def unsupported_reason(self):
         return None
 
-    def agree(self, _decision):
-        return True
+    def agree(self, decision):
+        return decision
 
     def resume(self):
         self.resume_calls += 1

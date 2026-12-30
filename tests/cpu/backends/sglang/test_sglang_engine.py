@@ -1123,11 +1123,12 @@ def test_draft_weights_cpu_backup_follows_mtp_and_speculative_config(
     assert _enable_draft_weights_cpu_backup(args, overrides) is expected
 
 
-@pytest.mark.parametrize("kind", ["qwen_ple", "disabled", "reject_override"])
+@pytest.mark.parametrize("kind", ["qwen_ple", "disabled", "reject_override", "refresh", "refresh_non_policy"])
 def test_skipped_weights_survive_rollout_offload_configuration(monkeypatch, sglang_engine_module, kind):
     module = sglang_engine_module
     # Offload may be configured only in the training actor's environment.
     monkeypatch.delenv("QWEN38_PLE_CPU_OFFLOAD", raising=False)
+    monkeypatch.setenv("SGLANG_NPU_RELOAD_ROUTED_EXPERTS", "1" if kind.startswith("refresh") else "0")
     monkeypatch.setattr(
         module,
         "ServerArgs",
@@ -1148,8 +1149,14 @@ def test_skipped_weights_survive_rollout_offload_configuration(monkeypatch, sgla
         use_rollout_indexer_replay=False,
         enable_mtp_training=False,
         fp16=False,
-        qwen_ple_skip_frozen_sync=kind != "disabled",
+        qwen_ple_skip_frozen_sync=kind in ("qwen_ple", "reject_override"),
     )
+    if kind == "refresh_non_policy":
+        with pytest.raises(ValueError, match="full policy weight sync"):
+            module._compute_server_args(
+                args, 0, "localhost:8000", 8001, "localhost", 8002, base_gpu_id=0, is_policy_engine=False
+            )
+        return
     overrides = {"enable_weights_cpu_backup": False} if kind == "reject_override" else None
     if kind == "reject_override":
         with pytest.raises(ValueError, match="requires enable_weights_cpu_backup"):
