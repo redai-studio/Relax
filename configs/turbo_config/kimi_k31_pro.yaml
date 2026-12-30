@@ -1,5 +1,5 @@
 # Kimi K3.1 Pro, 64 hosts with 16 logical NPUs per host.
-# Use the patched FSDPTurbo checkout described in kimi_k31_pro.md.
+# See kimi_k31_pro.md for the NPU Turbo image and launch instructions.
 relax_performance:
   kimi_offload_expert_layers: 0
   kimi_pairwise_fsdp: true
@@ -107,6 +107,7 @@ memory:
     - language_model.model.layers.{*}
     op_replay_scopes:
     - name: moe_router
+      keep_on_device: true
       apply_modules:
       - language_model.model.layers.{*}.block_sparse_moe.gate
       save_rng: false

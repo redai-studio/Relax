@@ -3154,9 +3154,7 @@ def _build_kimi_k31_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
     if efsdp > 1 and parallel.expert_parallel_size <= 1:
         raise ValueError("Kimi Expert FSDP requires expert_parallel_size > 1")
     if not hasattr(config.ops, "chunk_kda"):
-        raise ValueError(
-            "Kimi requires the patched FSDPTurbo checkout described in configs/turbo_config/kimi_k31_pro.md"
-        )
+        raise ValueError("Kimi requires the Relax NPU Turbo image described in configs/turbo_config/kimi_k31_pro.md")
 
     from fsdp_turbo.fsdp_turbo import FSDPTurbo
     from fsdp_turbo.memory.recompute.recompute import register_replay_context
@@ -3205,7 +3203,7 @@ def _build_kimi_k31_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
     offloaded = _select_kimi_offloaded_experts(model, count)
     turbo = FSDPTurbo(config=config, model=model)
     if any(not getattr(m, "_relax_expert_offload_applied", False) for m in offloaded):
-        raise RuntimeError("Apply the Kimi partial Expert FSDP offload patch to FSDPTurbo")
+        raise RuntimeError("Use a Relax NPU Turbo image with Kimi partial Expert FSDP offload support")
     if cp > 1:
         from fsdp_turbo.distributed.context_parallel.ulysses.kda import get_ulysses_kda_forward
         from fsdp_turbo.distributed.context_parallel.ulysses.utils import get_ulysses_context
@@ -3219,7 +3217,7 @@ def _build_kimi_k31_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
                 attn.forward = types.MethodType(get_ulysses_kda_forward(type(attn).forward, group), attn)
             else:
                 if not hasattr(attn, "ulysses_group"):
-                    raise RuntimeError("Apply the Kimi FSDPTurbo CP patch before enabling Ulysses")
+                    raise RuntimeError("Use a Relax NPU Turbo image with Kimi CP support before enabling Ulysses")
                 attn.ulysses_group = group
     device = make_current_torch_device()
     if not offloaded:
