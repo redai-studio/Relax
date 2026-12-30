@@ -63,6 +63,14 @@ class GlmLoopProvider(GLM5ModelProvider):
                 raise ValueError("GLM-5.4 weight gather requires the GLM Flash Megatron patch")
             self._relax_tp_weight_gather = True
         if is_sft_mode(args) and Envs.RELAX_GLM54_MOE_REPLAY:
+            from megatron.core.transformer.moe import experts, fused_a2a, token_dispatcher
+
+            if not (
+                hasattr(fused_a2a, "_combine_scope")
+                and hasattr(experts, "_ReplayFC2")
+                and hasattr(token_dispatcher, "_ReplayRestore")
+            ):
+                raise ValueError("GLM-5.4 MoE replay requires the GLM Flash Megatron expert replay patch")
             validate_fused_projections(args)
             if (
                 args.recompute_granularity != "full"

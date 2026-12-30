@@ -12,6 +12,7 @@ import torch
 from megatron.bridge.models.glm5next.glm53flash_bridge import GLM53FlashModel
 from megatron.bridge.models.glm_moe_dsa.glm5_hybrid import GLMHybridStack
 from megatron.core import tensor_parallel
+from megatron.core.tensor_parallel.random import is_checkpointing
 from megatron.core.transformer.experimental_attention_variant.dsa import (
     DSAIndexerLossAutoScaler,
     DSAttention,
@@ -262,7 +263,7 @@ class LoopStack(GLMHybridStack):
                 state.prefix_kv = kv
                 for offset in (0, 1):
                     layer = self.layers[2 * index + offset]
-                    replay = self.replay_experts and self.training and offset == 1 and torch.is_grad_enabled()
+                    replay = self.replay_experts and offset == 1 and is_checkpointing() and torch.is_grad_enabled()
                     with replay_moe_tail(x) if replay else nullcontext():
                         x, _ = layer(
                             hidden_states=x,
