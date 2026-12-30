@@ -42,15 +42,19 @@ class GlmLoopProvider(GLM5ModelProvider):
     def configure_runtime(self, args: Namespace) -> None:
         if self.pipeline_model_parallel_size not in (1, 3) or self.context_parallel_size != 1:
             raise ValueError("GLM-5.4 requires PP1 or PP3 with CP1 to keep recurrent KV local")
-        if self.pipeline_model_parallel_size == 3:
+        pp3 = self.pipeline_model_parallel_size == 3
+        if pp3:
             # One stage per region keeps both passes and the KV they share on the same rank.
             self.hybrid_layer_pattern = split_glm_pattern(
                 self.hybrid_layer_pattern, [self.loop_prelude_layers, self.loop_layers, self.loop_coda_layers]
             )
         if args.qkv_format != "thd" or args.enable_mtp_training:
             raise ValueError("GLM-5.4 requires packed THD without MTP training")
-        self._relax_pp3_sft = is_sft_mode(args) and self.pipeline_model_parallel_size == 3
-        if self._relax_pp3_sft:
+        # Policy training shares the PP3 kernels but keeps checkpoint inputs on the GPU.
+        is_sft = is_sft_mode(args)
+        self._relax_offload_inputs = pp3 and is_sft
+        self._relax_pp3_training = pp3 and (is_sft or args.loss_type == "policy_loss")
+        if self._relax_pp3_training:
             from megatron.core.tensor_parallel import layers
             from megatron.core.transformer.moe import experts, fused_a2a, token_dispatcher
 
