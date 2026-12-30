@@ -216,9 +216,9 @@ def _load_media_for_worker(
 
 
 def _try_bundle_metadata(
-    text: str, refs: list[str], processor_kwargs: dict[str, Any]
+    text: str, refs: list[str], processor_kwargs: dict[str, Any], decoded: list[Image.Image] | None = None
 ) -> tuple[list[int], dict[str, Any]] | None:
-    """Let the processor expand placeholders using shapes, without loading pixels."""
+    """Expand placeholders using image shapes, without running pixel transforms."""
     processor = get_worker_processor()
     image_processor = getattr(processor, "image_processor", None)
     patch_size = getattr(image_processor, "patch_size", None)
@@ -238,8 +238,8 @@ def _try_bundle_metadata(
     if max_pixels < min_pixels:
         return None
     images = []
-    for ref in refs:
-        size = parse_bundle_image(ref).size
+    for index, ref in enumerate(refs):
+        size = decoded[index].size if decoded is not None else parse_bundle_image(ref).size
         if size is None:
             return None
         width, height = size
@@ -290,14 +290,20 @@ def process_sample_from_paths_in_worker(
         MediaLoadError: A referenced media file could not be read (the dataset
             maps this to its invalid-multimodal skip policy).
     """
+    media = None
     if SFT_BUNDLE_IMAGE_REFS in processor_kwargs:
         processor_kwargs = processor_kwargs.copy()
-        refs = processor_kwargs.pop(SFT_BUNDLE_IMAGE_REFS)
-        metadata = _try_bundle_metadata(text, refs, processor_kwargs)
+        refs, validate_images = processor_kwargs.pop(SFT_BUNDLE_IMAGE_REFS)
+        if validate_images:
+            media = _load_media_for_worker(media_paths)
+        metadata = _try_bundle_metadata(text, refs, processor_kwargs, media["images"] if media else None)
         if metadata is not None:
             return metadata
 
-    media = _load_media_for_worker(media_paths, use_audio_in_video=processor_kwargs.get("use_audio_in_video", False))
+    if media is None:
+        media = _load_media_for_worker(
+            media_paths, use_audio_in_video=processor_kwargs.get("use_audio_in_video", False)
+        )
     if "images" in media:
         # Array IPC discards palettes and CMYK mode. Convert before dropping PIL metadata.
         image_mode = getattr(get_worker_processor(), "relax_image_mode_before_ipc", None)

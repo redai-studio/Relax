@@ -120,7 +120,12 @@ export WDM_MEDIA_BUNDLE_ROOTS=/shared/bundles
 
 训练时设置 `--prompt-data /shared/bundles/demo/data`，沿用上方图片列和在途步数配置。工具默认处理 `images` 和 `messages` 中的图片，列名可通过 `--image-key` 和 `--prompt-key` 指定。URI 中的 `sha256` 用于离线核验。
 
-启用图片引用传输后，默认的 `error` 策略允许自动推迟读图。若样本仅含带宽高的 WDM 图片，producer 会尝试用无像素存储的 PyTorch `meta` 张量调用原 processor，照常生成 token、掩码和网格。缺少尺寸、processor 不兼容或使用 `--sft-invalid-multimodal-strategy skip` 时，producer 仍会读图。这样才能在入队前跳过坏图并补齐样本。推迟解码后，rank 读图失败或形状不匹配会终止训练。
+仅含 WDM 图片的样本可用 PyTorch `meta` 张量生成 token、掩码和网格，实际的像素缩放、归一化和切块由 vision rank 完成。处理方式随 `--sft-invalid-multimodal-strategy` 自动选择。
+
+- `error`（默认）在所有引用都提供宽高时直接使用这些尺寸，producer 无需读取分片。
+- `skip` 由 producer 先读取并解码图片，发现坏图时跳过样本并补齐批次。解码成功后，processor 只使用实际宽高。
+
+缺少必要的尺寸信息或 processor 不支持该方式时，producer 沿用完整处理流程。两种策略下，入队后 rank 读图失败或重建形状不匹配都会终止训练。
 
 开启图片引用传输和预取后，标准 SFT 数据集会自动用新建的 processor 进程池读取和处理带行索引的 JSONL。采样、断点恢复和跳过样本后的补齐仍由 producer 管理。共享进程池、外部过滤回调等不兼容场景沿用线程预取。
 

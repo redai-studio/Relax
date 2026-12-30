@@ -291,10 +291,13 @@ def test_bundle_image_transport_defers_reads_and_preserves_rank_pixels(
     from relax.utils.multimodal.config import MultimodalConfig
     from scripts.data.pack_wdm_images import pack_dataset
 
+    shape_only = []
+
     class Processor:
         image_processor = Qwen2VLImageProcessor(patch_size=14, merge_size=2)
 
         def __call__(self, text, images):
+            shape_only.append(all(isinstance(image, torch.Tensor) and image.is_meta for image in images))
             # Mirror _FakeTokenizer's one token per character for these nonempty turns.
             ids = list(range(1, len(text) + 1))
             return {"input_ids": [ids], **self.image_processor(images=images, return_tensors="pt")}
@@ -329,25 +332,55 @@ def test_bundle_image_transport_defers_reads_and_preserves_rank_pixels(
         ds = _make_image_ref_dataset(view / source.name)
         skip = _make_image_ref_dataset(view / source.name, invalid_multimodal_strategy="skip")
         ds.processor_pool = skip.processor_pool = pool
-        baseline = skip.get_batch_in_order(0, 1)[0]
-        refs = baseline.image_refs_descriptor["image_refs"]
+        validated = skip.get_batch_in_order(0, 1)[0]
+        assert shape_only == [True]
+        refs = validated.image_refs_descriptor["image_refs"]
         _, eager = processor_pool.process_sample_from_paths_in_worker("Describe.A", {"image": refs}, {})
 
-        # Only the rank can read the shards. The default policy can defer reads,
-        # while skip must still detect missing images before committing a row.
+        # Only the rank can read the shards. Skip must still detect missing images.
         monkeypatch.setenv("WDM_MEDIA_BUNDLE_ROOTS", str(tmp_path / "unmounted"))
         deferred = ds.get_batch_in_order(0, 1)[0]
         assert skip.get_batch_in_order(0, 1) == []
+        assert shape_only == [True, False, True]
         ds.stop()
         skip.stop()
 
     monkeypatch.setenv("WDM_MEDIA_BUNDLE_ROOTS", str(tmp_path))
     assert deferred.image_refs_descriptor is not None
-    assert deferred.image_refs_descriptor == baseline.image_refs_descriptor
-    assert torch.equal(deferred.tokens, baseline.tokens)
-    assert torch.equal(deferred.loss_mask, baseline.loss_mask)
+    assert deferred.image_refs_descriptor == validated.image_refs_descriptor
+    assert torch.equal(deferred.tokens, validated.tokens)
+    assert torch.equal(deferred.loss_mask, validated.loss_mask)
     assert deferred.loss_mask.tolist() == [0] * len("Describe.") + [1]
     assert set(deferred.multimodal_train_inputs) == {"image_grid_thw"}
     rebuilt, _ = image_rebuild.build_image_features_in_worker(deferred.image_refs_descriptor)
     assert torch.equal(rebuilt["image_grid_thw"], deferred.multimodal_train_inputs["image_grid_thw"])
     assert torch.equal(rebuilt["pixel_values"], eager["pixel_values"])
+
+
+def test_bundle_skip_rejects_readable_images_with_invalid_pixels(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import hashlib
+    from io import BytesIO
+
+    from PIL import Image
+
+    from relax.utils.data.image_refs import SFT_BUNDLE_IMAGE_REFS
+    from relax.utils.data.processor_pool import MediaLoadError, process_sample_from_paths_in_worker
+
+    # The header and digest are valid, but an ASCII PPM needs integer pixel values.
+    data = b"P3\n97 49\n255\nbad!"
+    with Image.open(BytesIO(data)) as image:
+        assert image.size == (97, 49)
+        with pytest.raises(ValueError):
+            image.load()
+
+    shards = tmp_path / "demo" / "shards"
+    shards.mkdir(parents=True)
+    (shards / "part.tar").write_bytes(data)
+    ref = (
+        f"wdm-bundle://demo/part.tar?offset=0&length={len(data)}&mime=image/x-portable-pixmap"
+        f"&sha256={hashlib.sha256(data).hexdigest()}&w=97&h=49"
+    )
+    monkeypatch.setenv("WDM_MEDIA_BUNDLE_ROOTS", str(tmp_path))
+    with pytest.raises(MediaLoadError, match="failed to load image") as error:
+        process_sample_from_paths_in_worker("Q", {"image": [ref]}, {SFT_BUNDLE_IMAGE_REFS: ([ref], True)})
+    assert isinstance(error.value.__cause__, ValueError)

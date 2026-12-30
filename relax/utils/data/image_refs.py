@@ -21,7 +21,7 @@ import torch
 
 # TransferQueue field carrying per-sample image-ref descriptors (dict | None).
 SFT_IMAGE_REFS_FIELD = "multimodal_image_refs"
-# Ordered WDM references for a shape-only processor call. Never forwarded to the model.
+# Ordered WDM references and whether to validate decoding before a shape-only processor call.
 SFT_BUNDLE_IMAGE_REFS = "_sft_bundle_image_refs"
 # Worker-to-producer capability marker; removed before transport to training.
 SFT_HF_IMAGE_REBUILD_SUPPORTED = "_sft_hf_image_rebuild_supported"

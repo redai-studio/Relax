@@ -1377,10 +1377,8 @@ class SFTStreamingDataset:
                         "add_special_tokens": False,
                     }
         image_refs, image_fallback = self._image_transport.capture(sample.images, idx, self.source_name)
-        # A rank cannot skip a corrupt image after the producer has committed the batch.
         if (
             image_refs
-            and self._invalid_multimodal_strategy == "error"
             and self.training_mode == "sft"
             and self._sft_adapter is None
             and not sample.videos
@@ -1388,7 +1386,9 @@ class SFTStreamingDataset:
             and (rendered_text is not None or "input_ids" in (processor_kwargs or {}))
             and all(ref.startswith("wdm-bundle://") for ref in image_refs)
         ):
-            processor_kwargs = {**(processor_kwargs or {}), SFT_BUNDLE_IMAGE_REFS: image_refs}
+            # A rank cannot refill a batch. Validate decoding before enqueueing when rows can be skipped.
+            validate_images = self._invalid_multimodal_strategy == "skip"
+            processor_kwargs = {**(processor_kwargs or {}), SFT_BUNDLE_IMAGE_REFS: (image_refs, validate_images)}
         return _RenderedSample(
             idx=idx,
             sample=sample,

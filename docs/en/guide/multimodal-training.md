@@ -120,7 +120,12 @@ export WDM_MEDIA_BUNDLE_ROOTS=/shared/bundles
 
 Set `--prompt-data /shared/bundles/demo/data` and use the image mapping and in-flight budget above. The converter handles images in `images` and `messages` by default. Use `--image-key` and `--prompt-key` for other column names. The URI's `sha256` supports offline integrity checks.
 
-With image references enabled, the default `error` policy allows automatic deferred decoding. For samples containing only WDM images with dimensions, the producer tries the same processor with storage-free PyTorch `meta` tensors to generate tokens, masks and grids. Missing dimensions or incompatible processors keep producer-side decoding. With `--sft-invalid-multimodal-strategy skip`, the producer reads images so it can skip invalid samples and refill the batch before enqueueing. When decoding is deferred, a rank read failure or shape mismatch stops training.
+For samples containing only WDM images, the processor can use PyTorch `meta` tensors to generate tokens, masks and grids. Vision ranks resize, normalize and patchify the pixels. The producer follows `--sft-invalid-multimodal-strategy` automatically.
+
+- With `error` (the default), the producer can use dimensions from all references without reading the shards.
+- With `skip`, the producer reads and decodes each image so it can skip invalid rows and refill the batch. The processor then uses only the decoded dimensions.
+
+Missing dimensions or incompatible processors trigger full producer-side processing. Under either policy, a rank read failure or shape mismatch after enqueueing stops training.
 
 With image references and prefetch enabled, standard SFT datasets automatically use a fresh processor pool to read and process indexed JSONL rows. The producer retains sampling, resume and batch refill. Shared pools, custom filtering callbacks and other unsupported configurations keep thread prefetch.
 
