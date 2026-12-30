@@ -229,6 +229,129 @@ class TestGCTerminalRequests:
 
 
 class TestCheckAndHandleEvictions:
+    @pytest.mark.parametrize("autoscaler", [False, True])
+    def test_sigterm_blocks_sync_until_monitor_removes_replica(self, patch_ray_get, autoscaler):
+        from relax.utils.health_monitor import RolloutHealthMonitor
+
+        engine = make_mock_engine(evicted=True)
+        group = make_engine_group(engines=[engine], is_scaled_out=True)
+        group.pg = (MagicMock(), [], [])
+        group.args._relax_elastic_rollout_enabled = autoscaler
+        server = make_rollout_server(engine_groups=[group])
+        manager = create_test_manager(args=group.args, servers={"default": server})
+        group.args.rollout_health_check_first_wait = 0
+        group.args.rollout_health_check_max_consecutive_failures = 1
+        monitor = RolloutHealthMonitor(group, group.args)
+        manager._health_monitors.append(monitor)
+
+        with patch("ray.wait", side_effect=lambda refs, **kwargs: (refs, [])):
+            assert not manager.set_weight_updating(True)
+        assert group.lifecycle_status is EngineGroupLifecycle.DRAINING
+        assert not manager._is_weight_updating
+        engine.health_generate.remote.side_effect = ConnectionError()
+        monitor._run_health_checks()
+        engine.shutdown.remote.assert_not_called()
+
+        # No more replies from this worker. The first signal must survive the caller's retry.
+        with patch("ray.wait", return_value=([], [])), patch("ray.util.remove_placement_group"):
+            assert not manager.set_weight_updating(True)
+            manager._check_and_handle_evictions()
+        engine.shutdown.remote.assert_called_once()
+        assert manager.set_weight_updating(True)
+
+    @pytest.mark.parametrize("autoscaler", [False, True])
+    def test_eviction_during_health_monitor_shutdown(self, patch_ray_get, autoscaler):
+        from ray.exceptions import ActorDiedError
+
+        from relax.distributed.ray import rollout
+
+        engine = make_mock_engine(evicted=True)
+        engine._actor_id.hex.return_value = "evicted"
+        group = make_engine_group(engines=[engine], is_scaled_out=True)
+        group.pg = (object(), [], [])
+        group.skip_router_registration = True
+        group.args._relax_elastic_rollout_enabled = autoscaler
+        group.args.coordinator_url = "http://coordinator"
+        group.args.rollout_health_check_first_wait = 0
+        group.args.rollout_health_check_max_consecutive_failures = 2
+        group.engine_init_records[0] = rollout._EngineInitRecord(
+            {"url": "http://worker:15000"}, router_cleanup=rollout.RouterWorkerCleanup("evicted")
+        )
+        server = make_rollout_server(engine_groups=[group])
+        manager = create_test_manager(args=group.args, servers={"default": server})
+        monitor = rollout.RolloutHealthMonitor(
+            group, group.args, on_actor_dead=group.cleanup_confirmed_dead_engine if autoscaler else None
+        )
+        manager._health_monitors.append(monitor)
+
+        # The monitor has passed its intentional-removal check but has not yet cleared the slot.
+        def shutdown():
+            manager.set_weight_updating(True)
+            raise ActorDiedError()
+
+        engine.shutdown.remote.side_effect = shutdown
+        engine.health_generate.remote.side_effect = ConnectionError() if autoscaler else ActorDiedError()
+        with patch("ray.wait", side_effect=lambda refs, **kwargs: (refs, [])):
+            if autoscaler:
+                monitor._run_health_checks()
+            monitor._run_health_checks()
+        assert group.all_engines == [None]
+        assert not manager.set_weight_updating(True)
+
+        with (
+            patch.object(rollout, "remove_dead_router_worker", return_value=True) as router,
+            patch.object(rollout.requests, "delete", return_value=MagicMock(status_code=200)) as dcs,
+            patch("ray.util.remove_placement_group") as remove_pg,
+        ):
+            manager._check_and_handle_evictions()
+
+        remove_pg.assert_called_once_with(group.pg[0])
+        assert not group.evicted_replicas
+        assert manager._find_active_scale_request() is None
+        assert manager.set_weight_updating(True)
+        router.assert_called_once()
+        assert dcs.call_args.kwargs["params"]["actor_id"] == "evicted"
+
+    def test_weight_sync_does_not_probe_baseline_or_external_engines(self):
+        baseline = make_engine_group(engines=[make_mock_engine()])
+        baseline.pg = (MagicMock(), [], [])
+        external = make_engine_group(engines=[make_mock_engine()], is_scaled_out=True)
+        server = make_rollout_server(engine_groups=[baseline, external])
+        manager = create_test_manager(servers={"default": server})
+
+        assert manager.set_weight_updating(True)
+        baseline.engines[0].is_evicted.remote.assert_not_called()
+        external.engines[0].is_evicted.remote.assert_not_called()
+
+    def test_elastic_eviction_waits_for_weight_update_then_skips_drain_sleep(self, patch_ray_get):
+        engine = make_mock_engine()
+        group = make_engine_group(engines=[engine], is_scaled_out=True)
+        group.pg = (MagicMock(), [], [])
+        group.args._relax_elastic_rollout_enabled = True
+        server = make_rollout_server(engine_groups=[group])
+        manager = create_test_manager(args=group.args, servers={"default": server})
+        manager._training_weight_updating = True
+
+        def finish_update(_seconds):
+            assert group.lifecycle_status is EngineGroupLifecycle.DRAINING
+            engine.unregister_from_router.remote.assert_not_called()
+            engine.unregister_dcs.remote.assert_not_called()
+            manager.set_weight_updating(False)
+
+        with (
+            patch("relax.distributed.ray.rollout.time.sleep", side_effect=finish_update) as wait,
+            patch("asyncio.sleep", new_callable=AsyncMock) as drain,
+            patch("ray.util.remove_placement_group"),
+        ):
+            manager._handle_evictions([("default", group, 0)])
+
+        wait.assert_called_once()
+        drain.assert_not_awaited()
+        engine.unregister_from_router.remote.assert_called_once()
+        engine.unregister_dcs.remote.assert_called_once()
+        engine.shutdown.remote.assert_called_once()
+        assert manager.set_weight_updating(True)
+
     def test_detects_evicted_engines(self, patch_ray_get):
         e_normal = make_mock_engine(evicted=False)
         e_evicted = make_mock_engine(evicted=True)
@@ -332,7 +455,7 @@ class TestHandleEvictions:
             [(first_group, 0), (second_group, 0)],
             drain_timeout=30.0,
             shutdown_timeout=30.0,
-            force=False,
+            force=True,
         )
 
     def test_batch_dcs_failure_does_not_block_cleanup(self, patch_ray_get):
