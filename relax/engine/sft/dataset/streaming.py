@@ -1380,7 +1380,6 @@ class SFTStreamingDataset:
         # A rank cannot skip a corrupt image after the producer has committed the batch.
         if (
             image_refs
-            and Envs.RELAX_SFT_DEFER_BUNDLE_IMAGES
             and self._invalid_multimodal_strategy == "error"
             and self.training_mode == "sft"
             and self._sft_adapter is None

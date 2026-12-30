@@ -46,11 +46,11 @@ Async prepack 当前要求 NCCL、THD、PP=1、CP=1、VPP 关闭，且未启用�
 
 ### 图片引用传输的工作方式
 
-默认由 producer 处理图片、生成 token、监督掩码和图片网格并检查长度。可重建时，TQ 用图片引用和形状信息替换 `pixel_values`。训练 rank 在后台重建像素。
+Producer 生成 token、监督掩码和图片网格并检查长度。可重建时，TQ 用图片引用和形状信息替换 `pixel_values`。训练 rank 在后台重建像素。
 
 ```text
 SFT producer                         Vision training rank
-  full processor                       background prefetch
+  processor (pixels or shapes)         background prefetch
   tokens / masks / grid ── TQ ──────>   read shared image files
   image refs / pixel shape ─────────>   rebuild pixels on CPU
                                         validate grid and shape
@@ -104,7 +104,6 @@ Relax 按顺序查找 `<root>/<bundle_id>/shards/<shard>.tar`，仅在分片缺�
 ```bash
 python -m scripts.data.pack_wdm_images ./train.jsonl /shared/bundles demo
 export WDM_MEDIA_BUNDLE_ROOTS=/shared/bundles
-export RELAX_SFT_DEFER_BUNDLE_IMAGES=1
 ```
 
 **转换前**（仅展示图片字段，省略 Base64 和摘要）
@@ -121,7 +120,7 @@ export RELAX_SFT_DEFER_BUNDLE_IMAGES=1
 
 训练时设置 `--prompt-data /shared/bundles/demo/data`，沿用上方图片列和在途步数配置。工具默认处理 `images` 和 `messages` 中的图片，列名可通过 `--image-key` 和 `--prompt-key` 指定。URI 中的 `sha256` 用于离线核验。
 
-`RELAX_SFT_DEFER_BUNDLE_IMAGES` 默认关闭。开启后，若样本仅含带宽高的 WDM 图片，producer 尝试用无像素存储的 PyTorch `meta` 张量调用原 processor，照常生成 token、掩码和网格。缺少尺寸、processor 不兼容或启用 `--sft-invalid-multimodal-strategy skip` 时仍由 producer 读图。延迟解码时，rank 读图失败或形状不匹配会终止训练。
+启用图片引用传输后，默认的 `error` 策略允许自动推迟读图。若样本仅含带宽高的 WDM 图片，producer 会尝试用无像素存储的 PyTorch `meta` 张量调用原 processor，照常生成 token、掩码和网格。缺少尺寸、processor 不兼容或使用 `--sft-invalid-multimodal-strategy skip` 时，producer 仍会读图。这样才能在入队前跳过坏图并补齐样本。推迟解码后，rank 读图失败或形状不匹配会终止训练。
 
 开启图片引用传输和预取后，标准 SFT 数据集会自动用新建的 processor 进程池读取和处理带行索引的 JSONL。采样、断点恢复和跳过样本后的补齐仍由 producer 管理。共享进程池、外部过滤回调等不兼容场景沿用线程预取。
 

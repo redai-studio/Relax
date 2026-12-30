@@ -295,7 +295,9 @@ def test_bundle_image_transport_defers_reads_and_preserves_rank_pixels(
         image_processor = Qwen2VLImageProcessor(patch_size=14, merge_size=2)
 
         def __call__(self, text, images):
-            return {"input_ids": [[1, 2, 3]], **self.image_processor(images=images, return_tensors="pt")}
+            # Mirror _FakeTokenizer's one token per character for these nonempty turns.
+            ids = list(range(1, len(text) + 1))
+            return {"input_ids": [ids], **self.image_processor(images=images, return_tensors="pt")}
 
     def image(size, color):
         import base64
@@ -322,34 +324,29 @@ def test_bundle_image_transport_defers_reads_and_preserves_rank_pixels(
     monkeypatch.setattr(processor_pool, "_worker_processor", Processor())
     monkeypatch.setattr(processor_pool, "_worker_multimodal_config", MultimodalConfig(image_max_token_num=8))
     monkeypatch.setattr(image_rebuild, "_worker_threads_limited", True)
-    short = torch.tensor([1, 2, 3]), torch.tensor([0, 0, 1])
-    with (
-        ThreadPoolExecutor(max_workers=1) as executor,
-        patch("relax.engine.sft.dataset.streaming.render_with_loss_mask", return_value=short),
-        patch("relax.engine.sft.dataset.streaming.render_to_text", return_value="rendered"),
-    ):
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pool = SimpleNamespace(executor=executor)
         ds = _make_image_ref_dataset(view / source.name)
-        ds.processor_pool = SimpleNamespace(executor=executor)
-        monkeypatch.setenv("RELAX_SFT_DEFER_BUNDLE_IMAGES", "0")
-        baseline = ds.get_batch_in_order(0, 1)[0]
+        skip = _make_image_ref_dataset(view / source.name, invalid_multimodal_strategy="skip")
+        ds.processor_pool = skip.processor_pool = pool
+        baseline = skip.get_batch_in_order(0, 1)[0]
         refs = baseline.image_refs_descriptor["image_refs"]
-        _, eager = processor_pool.process_sample_from_paths_in_worker("rendered", {"image": refs}, {})
-        monkeypatch.setenv("RELAX_SFT_DEFER_BUNDLE_IMAGES", "1")
+        _, eager = processor_pool.process_sample_from_paths_in_worker("Describe.A", {"image": refs}, {})
+
+        # Only the rank can read the shards. The default policy can defer reads,
+        # while skip must still detect missing images before committing a row.
         monkeypatch.setenv("WDM_MEDIA_BUNDLE_ROOTS", str(tmp_path / "unmounted"))
         deferred = ds.get_batch_in_order(0, 1)[0]
-        ds.stop()
-
-        # With skip enabled the producer must still detect missing images before committing the row.
-        skip = _make_image_ref_dataset(view / source.name, invalid_multimodal_strategy="skip")
-        skip.processor_pool = SimpleNamespace(executor=executor)
         assert skip.get_batch_in_order(0, 1) == []
+        ds.stop()
         skip.stop()
-        monkeypatch.setenv("WDM_MEDIA_BUNDLE_ROOTS", str(tmp_path))
 
+    monkeypatch.setenv("WDM_MEDIA_BUNDLE_ROOTS", str(tmp_path))
     assert deferred.image_refs_descriptor is not None
     assert deferred.image_refs_descriptor == baseline.image_refs_descriptor
     assert torch.equal(deferred.tokens, baseline.tokens)
     assert torch.equal(deferred.loss_mask, baseline.loss_mask)
+    assert deferred.loss_mask.tolist() == [0] * len("Describe.") + [1]
     assert set(deferred.multimodal_train_inputs) == {"image_grid_thw"}
     rebuilt, _ = image_rebuild.build_image_features_in_worker(deferred.image_refs_descriptor)
     assert torch.equal(rebuilt["image_grid_thw"], deferred.multimodal_train_inputs["image_grid_thw"])

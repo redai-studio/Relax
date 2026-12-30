@@ -46,11 +46,11 @@ This is an argument fragment, not a complete launch command; see [SFT Training](
 
 ### How Image-Reference Transport Works
 
-By default, the producer processes images, generates tokens, loss masks and image grids, and checks sequence lengths. For reconstructable images, TransferQueue carries references and shapes in place of `pixel_values`. Training ranks rebuild pixels in the background.
+The producer generates tokens, loss masks and image grids, and checks sequence lengths. For reconstructable images, TransferQueue carries references and shapes in place of `pixel_values`. Training ranks rebuild pixels in the background.
 
 ```text
 SFT producer                         Vision training rank
-  full processor                       background prefetch
+  processor (pixels or shapes)         background prefetch
   tokens / masks / grid ── TQ ──────>   read shared image files
   image refs / pixel shape ─────────>   rebuild pixels on CPU
                                         validate grid and shape
@@ -104,7 +104,6 @@ Run this command from the repository root on a JSONL file or a directory of JSON
 ```bash
 python -m scripts.data.pack_wdm_images ./train.jsonl /shared/bundles demo
 export WDM_MEDIA_BUNDLE_ROOTS=/shared/bundles
-export RELAX_SFT_DEFER_BUNDLE_IMAGES=1
 ```
 
 **Before** (image field only, Base64 and digest abbreviated)
@@ -121,7 +120,7 @@ export RELAX_SFT_DEFER_BUNDLE_IMAGES=1
 
 Set `--prompt-data /shared/bundles/demo/data` and use the image mapping and in-flight budget above. The converter handles images in `images` and `messages` by default. Use `--image-key` and `--prompt-key` for other column names. The URI's `sha256` supports offline integrity checks.
 
-`RELAX_SFT_DEFER_BUNDLE_IMAGES` defaults to off. For image-only media with dimensions on every WDM reference, it lets the producer call the same processor with storage-free PyTorch `meta` tensors and retain tokens, masks and grids. Missing dimensions, unsupported processors and `--sft-invalid-multimodal-strategy skip` keep producer-side decoding. When decoding is deferred, a rank read failure or shape mismatch stops training.
+With image references enabled, the default `error` policy allows automatic deferred decoding. For samples containing only WDM images with dimensions, the producer tries the same processor with storage-free PyTorch `meta` tensors to generate tokens, masks and grids. Missing dimensions or incompatible processors keep producer-side decoding. With `--sft-invalid-multimodal-strategy skip`, the producer reads images so it can skip invalid samples and refill the batch before enqueueing. When decoding is deferred, a rank read failure or shape mismatch stops training.
 
 With image references and prefetch enabled, standard SFT datasets automatically use a fresh processor pool to read and process indexed JSONL rows. The producer retains sampling, resume and batch refill. Shared pools, custom filtering callbacks and other unsupported configurations keep thread prefetch.
 
