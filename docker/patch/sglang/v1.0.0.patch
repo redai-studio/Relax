@@ -11819,6 +11819,18 @@ index 162b03c..5c90e90 100644
              static_num_tokens = len(static_forward_batch.input_ids)
 +            self.last_replay_num_tokens = static_num_tokens
              raw_num_tokens = self.raw_num_tokens
+diff --git a/python/sglang/srt/model_loader/weight_utils.py b/python/sglang/srt/model_loader/weight_utils.py
+index 69e51be..c1292bc 100644
+--- a/python/sglang/srt/model_loader/weight_utils.py
++++ b/python/sglang/srt/model_loader/weight_utils.py
+@@ -1998,2 +1998,7 @@ def initialize_dummy_weights(
+                 continue
++            # Avoid costly random initialization of large CPU PLE tables.
++            # Warmup only requires finite placeholder values.
++            if param.is_cpu and name.endswith(".ple_embedding.ngram_embedding.weight"):
++                param.zero_()
++                continue
+             generator = torch.Generator(device=param.data.device)
 diff --git a/python/sglang/srt/models/deepseek_v2.py b/python/sglang/srt/models/deepseek_v2.py
 index 7032630..1feae74 100644
 --- a/python/sglang/srt/models/deepseek_v2.py
