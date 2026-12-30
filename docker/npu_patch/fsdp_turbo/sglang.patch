@@ -1078,10 +1078,18 @@ index 4d019af9..cda97d6a 100644
          self,
          expert_data: torch.Tensor,
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-index 75602c090e..6b207cdea9 100644
+index 75602c090e..81b11440e3 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
 +++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-@@ -21,7 +21,6 @@ import msgspec
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import logging
++import socket
+ import time
+ import traceback
+ from contextlib import contextmanager
+@@ -21,7 +22,6 @@ import msgspec
  import torch
  
  from sglang.srt.constants import (
@@ -1089,7 +1097,7 @@ index 75602c090e..6b207cdea9 100644
      GPU_MEMORY_TYPE_CUDA_GRAPH,
      GPU_MEMORY_TYPE_KV_CACHE,
      GPU_MEMORY_TYPE_WEIGHTS,
-@@ -71,6 +70,11 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
+@@ -71,6 +71,11 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
  from sglang.srt.model_executor.weight_checker import overall_checksum
  from sglang.srt.platforms import current_platform
  from sglang.srt.runtime_context import get_model, get_parallel
@@ -1101,12 +1109,146 @@ index 75602c090e..6b207cdea9 100644
  
  if TYPE_CHECKING:
      from sglang.srt.model_executor.model_runner import ModelRunner
-@@ -143,3 +147,4 @@ class SchedulerWeightUpdaterManager:
+@@ -137,6 +142,7 @@ class SchedulerWeightUpdaterManager:
+     scheduler: Optional[Any] = None
      metrics_collector: Optional[Any] = None
      offload_tags: set = field(default_factory=set)
 +    _partial_offload_tags: set = field(default_factory=set)
      stashed_model_static_state: Any = None
-@@ -508,13 +512,60 @@ class SchedulerWeightUpdaterManager:
+     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
+     _session: Optional[_WeightUpdateSession] = None
+@@ -294,36 +300,47 @@ class SchedulerWeightUpdaterManager:
+             )
+         with self._observe_weight_load("tensor"):
+             self.scheduler.wait_for_launched_forward()
+-            named_tensors = self.tp_worker.deserialize_own_rank(
+-                recv_req.serialized_named_tensors
+-            )
+-            runners = self._select_runners(recv_req.selector)
+-            # A PP stage hosting none of the selected runners must not open the handles.
+-            if runners and recv_req.load_format != "flattened_bucket":
+-                named_tensors = unwrap_local_serialized_tensors(
+-                    named_tensors, device=self.tp_worker.model_runner.device
+-                )
+-            success, message = True, "Success"
+-            for _, runner in runners:
+-                success, message = runner.weight_updater.update_weights_from_tensor(
+-                    named_tensors=named_tensors,
+-                    load_format=recv_req.load_format,
+-                )
+-                if not success:
+-                    break
+-            # Dropped before the flush, so torch_empty_cache can return their blocks.
+-            del named_tensors
+-            if success:
+-                self._session = msgspec.structs.replace(
+-                    self._session, loaded_weights=True
+-                )
+-                self.record_weight_version_after_update(recv_req.weight_version)
+-                success, message = self.flush_cache_after_weight_update(
+-                    recv_req, success, message
+-                )
+-            if not success:
++            updated = False
++            error = None
++            try:
++                parallel = get_parallel()
++                slot = parallel.pp_rank * parallel.tp_size + parallel.tp_rank
++                if recv_req.payload_hosts is not None:
++                    if len(recv_req.payload_hosts) != parallel.pp_size * parallel.tp_size:
++                        raise ValueError("Expected one producer hostname per engine rank")
++                    expected = recv_req.payload_hosts[slot]
++                    if expected != socket.gethostname():
++                        raise ValueError(f"Weight IPC slot {slot} is on {socket.gethostname()}, producer is on {expected}")
++                named_tensors = self.tp_worker.deserialize_own_rank(recv_req.serialized_named_tensors)
++                if named_tensors is not None:
++                    runners = self._select_runners(recv_req.selector)
++                    if runners and recv_req.load_format != "flattened_bucket":
++                        named_tensors = unwrap_local_serialized_tensors(
++                            named_tensors, device=self.tp_worker.model_runner.device
++                        )
++                    for _, runner in runners:
++                        success, message = runner.weight_updater.update_weights_from_tensor(
++                            named_tensors=named_tensors, load_format=recv_req.load_format
++                        )
++                        if not success:
++                            error = message
++                            break
++                    updated = bool(runners) and error is None
++                elif recv_req.load_format != "flattened_bucket":
++                    raise ValueError("An empty weight slot is valid only for flattened buckets")
++                del named_tensors
++            except Exception as exc:
++                error = f"{type(exc).__name__}: {exc}"
++
++            group_errors = [e for e in control_request_all_gather_object(error) if e is not None]
++            if group_errors:
++                message = " | ".join(dict.fromkeys(group_errors))
+                 logger.error(message)
+-            control_request_barrier()
++                return UpdateWeightsFromTensorReqOutput(success=False, message=message)
++            if updated:
++                self._session = msgspec.structs.replace(self._session, loaded_weights=True)
++            self.record_weight_version_after_update(recv_req.weight_version)
++            success, message = self.flush_cache_after_weight_update(recv_req, True, "Success")
+             return UpdateWeightsFromTensorReqOutput(success=success, message=message)
+ 
+     def update_weights_from_ipc(self, recv_req: UpdateWeightsFromIPCReqInput):
+@@ -387,17 +404,26 @@ class SchedulerWeightUpdaterManager:
+         # Restoring packed weights already mutates storage. Check every runner
+         # before touching any of them, including sessions used by P2P/RDMA
+         # writers which bypass update_weights_from_tensor/distributed.
+-        for _, runner in runners:
+-            error = _unsupported_derived_weight_cache_error(
+-                runner.weight_updater.get_model()
++        error = None
++        try:
++            for _, runner in runners:
++                error = _unsupported_derived_weight_cache_error(
++                    runner.weight_updater.get_model()
++                )
++                if error is not None:
++                    break
++            if error is None:
++                self.scheduler.wait_for_launched_forward()
++                for _, runner in runners:
++                    runner.weight_updater.begin_weight_update()
++        except Exception as exc:
++            error = f"{type(exc).__name__}: {exc}"
++        group_errors = [e for e in control_request_all_gather_object(error) if e is not None]
++        if group_errors:
++            return BeginWeightUpdateReqOutput(
++                success=False, message=" | ".join(dict.fromkeys(group_errors))
+             )
+-            if error is not None:
+-                return BeginWeightUpdateReqOutput(success=False, message=error)
+-        self.scheduler.wait_for_launched_forward()
+-        for _, runner in runners:
+-            runner.weight_updater.begin_weight_update()
+         self._session = _WeightUpdateSession(selector=recv_req.selector)
+-        control_request_barrier()
+         return BeginWeightUpdateReqOutput(success=True, message="Success")
+ 
+     def end_weight_update(self, recv_req: EndWeightUpdateReqInput):
+@@ -410,10 +436,13 @@ class SchedulerWeightUpdaterManager:
+         run_post_load = not self._session.loaded_weights
+         self.scheduler.wait_for_launched_forward()
+         errors = []
+-        for role, runner in self._select_runners(self._session.selector):
+-            error = runner.weight_updater.end_weight_update(run_post_load=run_post_load)
+-            if error is not None:
+-                errors.append(f"{role}: {error}")
++        try:
++            for role, runner in self._select_runners(self._session.selector):
++                error = runner.weight_updater.end_weight_update(run_post_load=run_post_load)
++                if error is not None:
++                    errors.append(f"{role}: {error}")
++        except Exception as exc:
++            errors.append(f"{type(exc).__name__}: {exc}")
+         self._session = None
+         error = " | ".join(errors) or None
+         if error is not None:
+@@ -508,13 +537,60 @@ class SchedulerWeightUpdaterManager:
              [count for count, _ in outcomes],
          )
  
@@ -1169,7 +1311,7 @@ index 75602c090e..6b207cdea9 100644
              return ReleaseMemoryOccupationReqOutput(
                  success=False,
                  message="Memory was not released because requests are still "
-@@ -522,13 +573,29 @@ class SchedulerWeightUpdaterManager:
+@@ -522,13 +598,29 @@ class SchedulerWeightUpdaterManager:
                  "mode, then retry.",
              )
  
@@ -1178,9 +1320,7 @@ index 75602c090e..6b207cdea9 100644
 +        partial = getattr(self, "_partial_offload_tags", set())
 +        tags = [tag for tag in tags if tag not in self.offload_tags or tag in partial]
 +        comm_in_tags = backend_tag is not None and backend_tag in tags
- 
--        if tags is None or len(tags) == 0:
--            tags = GPU_MEMORY_ALL_TYPES
++
 +        # Claim each tag as its step completes, so a partial failure is recorded.
 +        applied = set()
 +        try:
@@ -1190,12 +1330,14 @@ index 75602c090e..6b207cdea9 100644
 +        finally:
 +            self.offload_tags |= applied
  
--        # Only tags not yet released; each is recorded once its own release succeeds.
--        tags = set(tags) - self.offload_tags
+-        if tags is None or len(tags) == 0:
+-            tags = GPU_MEMORY_ALL_TYPES
 +        if error is not None:
 +            return ReleaseMemoryOccupationReqOutput(success=False, message=error)
 +        return ReleaseMemoryOccupationReqOutput(success=True, message="Success")
-+
+ 
+-        # Only tags not yet released; each is recorded once its own release succeeds.
+-        tags = set(tags) - self.offload_tags
 +    def _release_tags(
 +        self, tags, comm_in_tags, backend, backend_tag, applied
 +    ) -> Optional[str]:
@@ -1204,7 +1346,7 @@ index 75602c090e..6b207cdea9 100644
  
          if GPU_MEMORY_TYPE_KV_CACHE in tags:
              if scheduler is not None:
-@@ -542,10 +608,14 @@ class SchedulerWeightUpdaterManager:
+@@ -542,10 +634,14 @@ class SchedulerWeightUpdaterManager:
                      queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
                      if queue is not None:
                          queue.release_memory_occupation()
@@ -1221,7 +1363,7 @@ index 75602c090e..6b207cdea9 100644
  
          if GPU_MEMORY_TYPE_WEIGHTS in tags:
              self._assert_weight_cache_inactive("release_memory_occupation")
-@@ -554,57 +623,201 @@ class SchedulerWeightUpdaterManager:
+@@ -554,57 +650,201 @@ class SchedulerWeightUpdaterManager:
              )
              control_request_barrier()
              self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
@@ -1277,18 +1419,6 @@ index 75602c090e..6b207cdea9 100644
 -
 -        # Only released tags; each is cleared once its own resume succeeds.
 -        tags = self.offload_tags.intersection(tags)
--
--        if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
--            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
--            self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
--
--        if GPU_MEMORY_TYPE_WEIGHTS in tags:
--            self._assert_weight_cache_inactive("resume_memory_occupation")
--            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_WEIGHTS)
--            control_request_barrier()
--            _import_static_state(
--                self.tp_worker.model_runner.model,
--                self.stashed_model_static_state,
 +        backend = self._sleep_comm_backend()
 +        backend_tag = backend.tag if backend is not None else None
 +        try:
@@ -1322,23 +1452,11 @@ index 75602c090e..6b207cdea9 100644
 +                )
 +                if (comm_released and backend is not None)
 +                else []
-             )
--            del self.stashed_model_static_state
--            self.offload_tags.discard(GPU_MEMORY_TYPE_WEIGHTS)
++            )
  
--        if GPU_MEMORY_TYPE_KV_CACHE in tags:
--            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
--            scheduler = self.scheduler
--            if scheduler is not None:
--                if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
--                    queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
--                    if queue is not None:
--                        queue.resume_memory_occupation()
--                elif scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
--                    queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
--                    if queue is not None:
--                        queue.resume_memory_occupation()
--            self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
+-        if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
+-            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
+-            self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
 +            if comm_released and backend_tag not in requested:
 +                if pending:
 +                    # A legacy client waking in stages: rebuild the comms on the
@@ -1380,7 +1498,6 @@ index 75602c090e..6b207cdea9 100644
 +                    success=False, message="Communication resume refused by another rank"
 +                )
  
--        return ResumeMemoryOccupationReqOutput()
 +        # Claim each tag as its step completes; a backend failure (logged in
 +        # place) only gates the cuda_graph claim below.
 +        applied = set()
@@ -1403,7 +1520,14 @@ index 75602c090e..6b207cdea9 100644
 +        self, tags, comm_in_tags, backend, backend_tag, applied
 +    ) -> Optional[str]:
 +        """Restore the tags, claiming each one in ``applied``; return an error."""
-+        if GPU_MEMORY_TYPE_WEIGHTS in tags:
+         if GPU_MEMORY_TYPE_WEIGHTS in tags:
+-            self._assert_weight_cache_inactive("resume_memory_occupation")
+-            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_WEIGHTS)
+-            control_request_barrier()
+-            _import_static_state(
+-                self.tp_worker.model_runner.model,
+-                self.stashed_model_static_state,
+-            )
 +            weights_error = None
 +            try:
 +                self._assert_weight_cache_inactive("resume_memory_occupation")
@@ -1416,9 +1540,25 @@ index 75602c090e..6b207cdea9 100644
 +                weights_error = exc
 +            if not all(control_request_all_gather_object(weights_error is None)):
 +                return f"Weights restore failed on at least one rank: {weights_error!r}"
-+            del self.stashed_model_static_state
+             del self.stashed_model_static_state
+-            self.offload_tags.discard(GPU_MEMORY_TYPE_WEIGHTS)
+-
+-        if GPU_MEMORY_TYPE_KV_CACHE in tags:
+-            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
+-            scheduler = self.scheduler
+-            if scheduler is not None:
+-                if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
+-                    queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
+-                    if queue is not None:
+-                        queue.resume_memory_occupation()
+-                elif scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
+-                    queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
+-                    if queue is not None:
+-                        queue.resume_memory_occupation()
+-            self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
 +            applied.add(GPU_MEMORY_TYPE_WEIGHTS)
-+
+ 
+-        return ResumeMemoryOccupationReqOutput()
 +        local_error = None
 +        try:
 +            # The backend recaptures the graphs itself, so skip the memory saver.
@@ -1906,10 +2046,13 @@ index 0000000..a0a83b0
 +        tp_worker=tp_worker, draft_worker=draft_worker, scheduler=scheduler
 +    )
 diff --git a/python/sglang/srt/utils/torch_memory_saver_adapter.py b/python/sglang/srt/utils/torch_memory_saver_adapter.py
-index 613fd033..5e716fc3 100644
+index 613fd033b8..637995ac3f 100644
 --- a/python/sglang/srt/utils/torch_memory_saver_adapter.py
 +++ b/python/sglang/srt/utils/torch_memory_saver_adapter.py
-@@ -2,7 +2,7 @@ import logging
+@@ -1,8 +1,10 @@
+ import logging
++import os
++import re
  from abc import ABC
  from contextlib import contextmanager
  
@@ -1918,7 +2061,49 @@ index 613fd033..5e716fc3 100644
  
  try:
      import torch_memory_saver
-@@ -64,7 +64,7 @@ class TorchMemorySaverAdapter(ABC):
+@@ -22,11 +24,41 @@ except ImportError as e:
+ logger = logging.getLogger(__name__)
+ 
+ _warned_xpu_cuda_graph = False
++_EXPANDABLE_SEGMENTS_RE = re.compile(
++    r"(?:^|[\s,])expandable_segments\s*:\s*([^\s,]+)", re.IGNORECASE
++)
++
++
++def _npu_expandable_segments_enabled(alloc_conf: str) -> bool:
++    """Return True iff the last expandable_segments directive enables it."""
++    enabled = False
++    for match in _EXPANDABLE_SEGMENTS_RE.finditer(alloc_conf or ""):
++        enabled = match.group(1).strip().lower() in ("true", "1")
++    return enabled
++
++
++def _validate_npu_memory_saver_env() -> None:
++    """Fail fast when Ascend NPU enables expandable_segments with TMS."""
++    if not is_npu():
++        return
++    alloc_conf = os.environ.get("PYTORCH_NPU_ALLOC_CONF", "")
++    if _npu_expandable_segments_enabled(alloc_conf):
++        raise RuntimeError(
++            "torch_memory_saver on Ascend NPU is incompatible with "
++            f"PYTORCH_NPU_ALLOC_CONF={alloc_conf!r} (expandable_segments:True "
++            "bypasses both preload and torch memory-saver hooks, causing "
++            "release_memory_occupation() to silently free 0 GiB). "
++            "Set PYTORCH_NPU_ALLOC_CONF=expandable_segments:False for SGLang "
++            "processes (training actors that do not use torch_memory_saver can "
++            "still enable expandable_segments:True via --train-env-vars)."
++        )
+ 
+ 
+ class TorchMemorySaverAdapter(ABC):
+     @staticmethod
+     def create(enable: bool):
++        if enable:
++            _validate_npu_memory_saver_env()
+         if enable and import_error is not None:
+             if is_xpu():
+                 # XPU ships no prebuilt wheel; it is built from source against the
+@@ -64,7 +96,7 @@ class TorchMemorySaverAdapter(ABC):
      def region(self, tag: str, enable_cpu_backup: bool = False):
          raise NotImplementedError
  
@@ -1927,7 +2112,15 @@ index 613fd033..5e716fc3 100644
          raise NotImplementedError
  
      def disable(self):
-@@ -100,7 +100,14 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
+@@ -91,6 +123,7 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
+     """
+ 
+     def configure_subprocess(self):
++        _validate_npu_memory_saver_env()
+         if is_xpu():
+             # Nothing to preload: this LD_PRELOADs the preload-mode .so, which the
+             # upstream setup.py does not build for XPU.
+@@ -100,7 +133,14 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
      def region(self, tag: str, enable_cpu_backup: bool = False):
          return _memory_saver.region(tag=tag, enable_cpu_backup=enable_cpu_backup)
  
@@ -1943,7 +2136,7 @@ index 613fd033..5e716fc3 100644
          if is_xpu():
              # Upstream gates pauseable graph capture on hook_mode="preload" while XPU
              # requires hook_mode="torch", so the two are mutually exclusive. Unreachable
-@@ -146,7 +153,7 @@ class _TorchMemorySaverAdapterNoop(TorchMemorySaverAdapter):
+@@ -146,7 +186,7 @@ class _TorchMemorySaverAdapterNoop(TorchMemorySaverAdapter):
          yield
  
      @contextmanager
@@ -1953,10 +2146,18 @@ index 613fd033..5e716fc3 100644
  
      @contextmanager
 diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
-index 9bf7b02a97330efbd22717b1c6b3f068e3eb9168..c7b310a2a3794018d6d1c5eb970cd680d515658d 100644
+index 9bf7b02a97..be97d55acf 100644
 --- a/python/sglang/srt/managers/io_struct.py
 +++ b/python/sglang/srt/managers/io_struct.py
-@@ -2421,7 +2421,8 @@ class ResumeMemoryOccupationReqInput(BaseReq, kw_only=True):
+@@ -2262,6 +2262,7 @@ class UpdateWeightsFromTensorReqInput(BaseReq, kw_only=True):
+     # has no bytes type; the Annotated Base64Bytes marker is used only by the
+     # msgspec-to-Pydantic schema for the HTTP protocol to decode those strings.
+     serialized_named_tensors: Annotated[List[bytes], Base64Bytes()]
++    payload_hosts: Optional[List[str]] = None
+     # Optional format specification for loading
+     load_format: Optional[str] = None
+     # Whether to flush the cache after updating weights
+@@ -2421,7 +2422,8 @@ class ResumeMemoryOccupationReqInput(BaseReq, kw_only=True):
  
  
  class ResumeMemoryOccupationReqOutput(BaseReq, kw_only=True):
@@ -2026,10 +2227,29 @@ index e5cfb3381b55d5934d7490b00b4e23611ffc0e33..480368b1d3374abc3c47c6e23d7c75c4
          self.auto_create_handle_loop()
 
 diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
-index 9b625575f3..62b58ca1b1 100644
+index 9b625575f3..c7aa7ecd7d 100644
 --- a/python/sglang/srt/managers/scheduler.py
 +++ b/python/sglang/srt/managers/scheduler.py
-@@ -6569,6 +6569,9 @@ class Scheduler(
+@@ -2448,11 +2448,14 @@ class Scheduler(
+             if output is None:
+                 output = self._rust_control_ack(recv_req)
+             if output is not None:
+-                if get_parallel().pp_size > 1 and isinstance(
+-                    output, (ReleaseMemoryOccupationReqOutput, RpcReqOutput)
++                weight_update = isinstance(
++                    recv_req,
++                    (BeginWeightUpdateReqInput, UpdateWeightsFromTensorReqInput, EndWeightUpdateReqInput),
++                )
++                if get_parallel().pp_size > 1 and (
++                    weight_update or isinstance(output, (ReleaseMemoryOccupationReqOutput, RpcReqOutput))
+                 ):
+-                    # Answered by the first stage once every stage has run it.
+-                    self._pp_pass_verdict(output, recv_req)
++                    self._pp_pass_verdict(output, recv_req, wait_on_failure=weight_update)
+                 else:
+                     self.send_control_output(output, recv_req)
+ 
+@@ -6569,6 +6572,9 @@ class Scheduler(
          self, empty_cache: bool = True, *, pp_all_idle: bool = False
      ) -> bool:
          """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
@@ -2040,19 +2260,29 @@ index 9b625575f3..62b58ca1b1 100644
          if pp_all_idle or self.is_fully_idle(ignore_waiting=self.pause_state.paused):
              self.cur_batch_for_debug = None
 diff --git a/python/sglang/srt/model_executor/model_runner_components/weight_updater.py b/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
-index 8460964..f287db3 100644
+index 66aa46a976..50bdb3f85b 100644
 --- a/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
 +++ b/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
-@@ -351,6 +351,9 @@ class WeightUpdater:
+@@ -351,10 +351,19 @@ class WeightUpdater:
          # A load outside a session (startup, update from disk) may have left a
          # half that would otherwise pair with this session's other half.
          _discard_pending_weight_halves(model)
++        language = getattr(model, "language_model", model)
++        if hasattr(language, "begin_streamed_kimi_load"):
++            language.begin_streamed_kimi_load()
 +        # Restore releases packed originals into the allocator pool. Return
 +        # those cached segments before loaders allocate layout temporaries.
 +        torch.get_device_module(self.device).empty_cache()
  
      def end_weight_update(self: WeightUpdater, *, run_post_load: bool) -> Optional[str]:
          """Finish the session; return why the update is incomplete, or None."""
+         model = self.get_model()
++        language = getattr(model, "language_model", model)
++        if hasattr(language, "end_streamed_kimi_load"):
++            language.end_streamed_kimi_load(direct_write=run_post_load)
+         if run_post_load:
+             post_load_weights(model)
+         DefaultModelLoader.postprocess_weights(model, torch.device(self.device))
 diff --git a/python/sglang/srt/hardware_backend/npu/allocator_npu.py b/python/sglang/srt/hardware_backend/npu/allocator_npu.py
 index a0bfdee..94d89ab 100644
 --- a/python/sglang/srt/hardware_backend/npu/allocator_npu.py
@@ -2293,3 +2523,292 @@ index 65d945a..a647a29 100644
          pre_mix=apply_pre,
          return_pre=True,
      )
+diff --git a/python/sglang/srt/managers/scheduler_pp_mixin.py b/python/sglang/srt/managers/scheduler_pp_mixin.py
+index 6c0115b125..9c9494183b 100644
+--- a/python/sglang/srt/managers/scheduler_pp_mixin.py
++++ b/python/sglang/srt/managers/scheduler_pp_mixin.py
+@@ -266,7 +266,7 @@ class SchedulerPPMixin:
+                     if cur_batch:
+                         self._pp_send_proxy_to_next_stage(result)
+                 self._pp_answer_verdict_requests()
+-                self._pp_finish_flush()
++                self._pp_finish_flush(next_pp_outputs=next_pp_outputs)
+ 
+                 self.pp_outputs = next_pp_outputs
+                 if cur_batch:
+@@ -395,7 +395,7 @@ class SchedulerPPMixin:
+                     if cur_batch:
+                         self._pp_send_proxy_to_next_stage(result)
+                 self._pp_answer_verdict_requests()
+-                self._pp_finish_flush()
++                self._pp_finish_flush(next_pp_outputs=next_pp_outputs)
+ 
+                 self.pp_outputs = next_pp_outputs
+                 if cur_batch:
+@@ -598,7 +598,7 @@ class SchedulerPPMixin:
+                     if cur_batch and not cur_batch.forward_mode.is_prebuilt():
+                         self._pp_send_proxy_to_next_stage(result)
+                 self._pp_answer_verdict_requests()
+-                self._pp_finish_flush()
++                self._pp_finish_flush(next_pp_outputs=next_pp_outputs)
+ 
+                 self.pp_outputs = next_pp_outputs
+                 release_rids = next_release_rids
+@@ -644,8 +644,22 @@ class SchedulerPPMixin:
+             )
+         return received
+ 
+-    def _pp_flush_idle(self: Scheduler) -> bool:
+-        return self.is_fully_idle(ignore_waiting=self.pause_state.paused)
++    def _pp_pipeline_drained(self: Scheduler, *, next_pp_outputs=None) -> bool:
++        """Require all PP micro-batch slots (including DP-Attention IDLE
++        dummy batches) and pending ring outputs to be drained."""
++        mbs = getattr(self, "mbs", ())
++        last_rank_comm_queue = getattr(self, "last_rank_comm_queue", None)
++        return (
++            all(mb is None for mb in mbs)
++            and getattr(self, "pp_outputs", None) is None
++            and next_pp_outputs is None
++            and not last_rank_comm_queue
++        )
++
++    def _pp_flush_idle(self: Scheduler, *, next_pp_outputs=None) -> bool:
++        return self._pp_pipeline_drained(
++            next_pp_outputs=next_pp_outputs
++        ) and self.is_fully_idle(ignore_waiting=self.pause_state.paused)
+ 
+     def _pp_flush_vote(self: Scheduler, values, *, across_stages=False):
+         # A DP replica receives its own probe on the work channel. Only the
+@@ -671,13 +685,16 @@ class SchedulerPPMixin:
+             [self._pp_flush_idle(), not leader or time.monotonic() < deadline]
+         )
+ 
+-    def _pp_finish_flush(self: Scheduler) -> None:
++    def _pp_finish_flush(self: Scheduler, next_pp_outputs=None) -> None:
+         if not self._pp_flush_probe:
+             return
+         self._pp_flush_probe = False
+         # All request, tensor and PD sends for this turn have been issued. A
+         # busy PP0 never waits here while later stages still need its sends.
+-        (idle,) = self._pp_flush_vote([self._pp_flush_idle()], across_stages=True)
++        (idle,) = self._pp_flush_vote(
++            [self._pp_flush_idle(next_pp_outputs=next_pp_outputs)],
++            across_stages=True,
++        )
+         if idle:
+             # Fence every reset before PP0 can enqueue another storage ticket.
+             success = self.flush_cache(pp_all_idle=True)
+@@ -962,29 +979,31 @@ class SchedulerPPMixin:
+         self: Scheduler,
+         output: Union[ReleaseMemoryOccupationReqOutput, RpcReqOutput],
+         recv_req: Union[ReleaseMemoryOccupationReqInput, RpcReqInput],
++        *,
++        wait_on_failure: bool = False,
+     ) -> None:
+-        """Fold this stage's verdict into the earlier stages' and send it on."""
++        """Fold stage verdicts; weight IPC must retain payloads even on failure."""
+         if self.pp_group.is_first_rank:
+-            first_stage_ok = output.success
+-            if first_stage_ok:
++            wait_for_reply = output.success or wait_on_failure
++            if wait_for_reply:
+                 self._pp_reqs_awaiting_verdict += (recv_req,)
+             else:
+                 # Answer a failure at once: a release fails on a busy pipeline,
+                 # which stalls if this stage waits on a later one.
+                 self.send_control_output(output, recv_req)
+         else:
+-            first_stage_ok, earlier = self._pp_recv_pyobj_from_prev_stage(
++            wait_for_reply, earlier = self._pp_recv_pyobj_from_prev_stage(
+                 tag=_VERDICT_TAG
+             )
+             if not earlier.success:
+                 output = earlier
+         if not self.pp_group.is_last_rank:
+             self._pp_verdict_send_work += self._pp_send_pyobj_to_next_stage(
+-                [first_stage_ok, output],
++                [wait_for_reply, output],
+                 async_send=True,
+                 tag=_VERDICT_TAG,
+             )
+-        elif first_stage_ok:
++        elif wait_for_reply:
+             # Blocking: a verdict is awaited only on an idle pipeline (a release
+             # succeeds only then, and an Engine RPC cannot overlap generation),
+             # and the first stage receives it at the end of its iteration.
+diff --git a/python/sglang/srt/models/kimi_k3.py b/python/sglang/srt/models/kimi_k3.py
+index c74d73fe8e..056404be1c 100644
+--- a/python/sglang/srt/models/kimi_k3.py
++++ b/python/sglang/srt/models/kimi_k3.py
+@@ -8,6 +8,7 @@
+ 
+ import logging
+ import re
++import threading
+ from array import array
+ from collections.abc import Iterable
+ from functools import cached_property
+@@ -171,6 +172,7 @@ logger = logging.getLogger(__name__)
+ # `experts.<expert_id>.<w1|w2|w3>.` fragment of a checkpoint tensor name, the
+ # key FusedMoE.make_expert_params_mapping entries match on.
+ _EXPERT_WEIGHT_NAME = re.compile(r"experts\.\d+\.w[123]\.")
++_EXPERT_ID_IN_WEIGHT_NAME = re.compile(r"(?:^|\.)experts\.(\d+)\.w[123]\.")
+ _is_hip = is_hip()
+ _is_gfx95 = is_gfx95_supported()
+ _is_npu = is_npu()
+@@ -3874,6 +3876,10 @@ class KimiK3LinearForCausalLM(nn.Module):
+             }
+         )
+         self.capture_aux_hidden_states = False
++        self._local_routed_experts_lock = threading.Lock()
++        self._local_routed_experts_by_layer: Optional[
++            dict[int, Optional[frozenset[int]]]
++        ] = None
+ 
+     def get_input_embeddings(self):
+         return self.model.embed_tokens
+@@ -3986,6 +3992,93 @@ class KimiK3LinearForCausalLM(nn.Module):
+             create_chunked_prefix_cache_kv_indices_fn=create_chunked_prefix_cache_kv_indices_fn,
+         )
+ 
++    def _get_local_routed_experts_by_layer(
++        self,
++    ) -> dict[int, Optional[frozenset[int]]]:
++        cached = self._local_routed_experts_by_layer
++        if cached is not None:
++            return cached
++        with self._local_routed_experts_lock:
++            cached = self._local_routed_experts_by_layer
++            if cached is not None:
++                return cached
++            result: dict[int, Optional[frozenset[int]]] = {}
++            num_experts = getattr(self.config, "num_experts", None)
++            if self.config.is_moe and num_experts and num_experts > 0:
++                start = max(0, self.model.start_layer)
++                end = min(self.model.end_layer, len(self.model.layers))
++                for layer_id in range(start, end):
++                    layer = self.model.layers[layer_id]
++                    if isinstance(layer, PPMissingLayer):
++                        result[layer_id] = frozenset()
++                        continue
++                    mlp = getattr(layer, "mlp", None)
++                    experts = getattr(mlp, "experts", None)
++                    if experts is None:
++                        result[layer_id] = None
++                        continue
++                    resolver = getattr(experts, "_weight_loader_expert_ids", None)
++                    params = tuple(experts.parameters())
++                    if resolver is None or not params:
++                        result[layer_id] = None
++                        continue
++                    if any(
++                        getattr(p, "_sglang_require_global_experts", False)
++                        for p in params
++                    ):
++                        result[layer_id] = None
++                        continue
++                    probe_param = params[0]
++                    result[layer_id] = frozenset(
++                        eid
++                        for eid in range(num_experts)
++                        if any(True for _ in resolver(probe_param, eid))
++                    )
++            self._local_routed_experts_by_layer = result
++            return result
++
++    def is_unused_checkpoint_weight(self, name: str) -> bool:
++        """Return True when this PP/EP rank definitely ignores `name`.
++
++        Conservatively returns False if ownership cannot be determined
++        unambiguously; load_weights still owns final mapping and loading.
++        """
++        if "rotary_emb.inv_freq" in name:
++            return True
++
++        layer_id = get_layer_id(name)
++        if layer_id is not None:
++            if (
++                layer_id < self.model.start_layer
++                or layer_id >= self.model.end_layer
++                or layer_id >= self.config.num_hidden_layers
++            ):
++                return True
++            expert_match = _EXPERT_ID_IN_WEIGHT_NAME.search(name)
++            if expert_match is not None and self.config.is_moe:
++                expert_id = int(expert_match.group(1))
++                num_experts = getattr(self.config, "num_experts", None)
++                if num_experts and 0 <= expert_id < num_experts:
++                    local_ids = self._get_local_routed_experts_by_layer().get(layer_id)
++                    if local_ids is not None and expert_id not in local_ids:
++                        return True
++            return False
++
++        if name.startswith("lm_head.") and isinstance(self.lm_head, PPMissingLayer):
++            return True
++        if (
++            name.startswith("model.embed_tokens.")
++            and isinstance(self.model.embed_tokens, PPMissingLayer)
++            and not getattr(self.config, "tie_word_embeddings", False)
++        ):
++            return True
++        if (
++            name.startswith("model.norm.")
++            or name.startswith("model.output_attn_res_")
++        ) and isinstance(self.model.norm, PPMissingLayer):
++            return True
++        return False
++
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+         params_dict = dict(self.named_parameters())
+         loaded_params: set[str] = set()
+@@ -4196,10 +4289,26 @@ class KimiK3LinearForCausalLM(nn.Module):
+                         weight_loader(param, loaded_weight, **kwargs)
+             loaded_params.add(name)
+ 
+-        self._check_dsa_indexer_loaded(loaded_params)
+-        self.post_load_weights()
++        # RL streams dense and expert buckets independently. Check the union
++        # of indexer parameters and rebuild derived weights at session end.
++        pending = getattr(self, "_streamed_indexer_params", None)
++        if pending is not None:
++            pending.update(n for n in loaded_params if ".self_attn.indexer." in n)
++        else:
++            self._check_dsa_indexer_loaded(loaded_params)
++            self.post_load_weights()
+         return loaded_params
+ 
++    def begin_streamed_kimi_load(self):
++        self._streamed_indexer_params = set()
++
++    def end_streamed_kimi_load(self, *, direct_write):
++        loaded_params = self._streamed_indexer_params
++        self._streamed_indexer_params = None
++        if not direct_write:
++            self._check_dsa_indexer_loaded(loaded_params)
++            self.post_load_weights()
++
+     def _check_dsa_indexer_loaded(self, loaded_params: set[str]) -> None:
+         if self.config.dsa_config is None:
+             return
+@@ -4803,6 +4912,21 @@ class KimiK3ForConditionalGeneration(nn.Module):
+         )
+         return hidden_states
+ 
++    def is_unused_checkpoint_weight(self, name: str) -> bool:
++        mapper = getattr(self, "hf_to_sglang_mapper", None)
++        if mapper is not None:
++            mapped = mapper._map_name(name)
++            if mapped is None:
++                return True
++            name = mapped
++        if "vision_tower" in name or "mm_projector" in name:
++            return self.config.language_only
++        if self.language_model is None:
++            return True
++        return self.language_model.is_unused_checkpoint_weight(
++            name.replace("language_model.", "")
++        )
++
+     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+         mapper = getattr(self, "hf_to_sglang_mapper", None)
+         if mapper is not None:
