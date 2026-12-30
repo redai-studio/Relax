@@ -10,17 +10,21 @@ import torch
 from megatron.bridge.models.glm5next.glm53flash_bridge import GLM53FlashModel
 from megatron.bridge.models.glm_moe_dsa.glm5_hybrid import GLMHybridStack
 from megatron.core import tensor_parallel
-from megatron.core.tensor_parallel.mappings import all_to_all_hp2sp, all_to_all_sp2hp
 from megatron.core.transformer.experimental_attention_variant.dsa import (
     DSAIndexerLossAutoScaler,
     DSAttention,
     dsa_layout,
 )
 from megatron.core.transformer.experimental_attention_variant.dsa_logging import DSAIndexerLossLoggingHelper
+from megatron.core.transformer.experimental_attention_variant.dsa_masking import sort_topk_by_index
+from megatron.core.transformer.experimental_attention_variant.ops.indexer import lighting_indexer
 from megatron.core.transformer.experimental_attention_variant.ops.tilelang_dsa import (
     run_fused_absorbed_sparse_attention,
     run_fused_qk_topk,
-    run_fused_qk_topk_with_loss,
+)
+from megatron.core.transformer.experimental_attention_variant.ops.tilelang_indexer_loss import (
+    SparseIndexerKLLoss,
+    sparse_indexer_target_interface,
 )
 from megatron.core.utils import WrappedTensor, make_viewless_tensor
 from torch import Tensor, nn
@@ -29,6 +33,60 @@ from relax.models.deepseekv41.ops.sparse_attention import sparse_attention
 from relax.utils.env import Envs
 
 from .loop import mrope_axes, packed_positions, run_loop, two_bank_indices
+
+
+class _LocalIndexerScores(torch.autograd.Function):
+    """Score local query rows and preserve the full indexer's BF16 dK accumulation boundaries."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        q: Tensor,
+        k: Tensor,
+        weights: Tensor,
+        indices: Tensor,
+        starts: Tensor,
+        ends: Tensor,
+        group: torch.distributed.ProcessGroup,
+        block: int,
+        relu: bool,
+    ) -> Tensor:
+        ctx.save_for_backward(q, k, weights, indices)
+        ctx.group, ctx.block, ctx.relu = group, block, relu
+        logits, _ = lighting_indexer(q, k, weights, starts, ends, indices.size(1), topk_indices=indices, use_relu=relu)
+        return logits
+
+    @staticmethod
+    def backward(ctx: Any, grad: Tensor) -> tuple[Tensor | None, ...]:
+        from megatron.core.transformer.experimental_attention_variant.ops.tilelang_indexer_bwd import (
+            _canonical_topk,
+            _get_indexer_bwd_kernel,
+        )
+
+        q, k, weights, indices = ctx.saved_tensors
+        topk = _canonical_topk(indices.size(1))
+        pad = topk - indices.size(1)
+        if pad:
+            indices = torch.nn.functional.pad(indices, (0, pad), value=-1)
+            grad = torch.nn.functional.pad(grad, (0, pad))
+        kernel = _get_indexer_bwd_kernel(q.size(1), q.size(2), topk, use_relu=ctx.relu)
+        dq = torch.empty_like(q)
+        dw = torch.empty_like(weights)
+        block = ctx.block
+        # A local shard can straddle two of the original query blocks. The
+        # standard wrapper casts dK to BF16 before returning, too early for TP.
+        dk = k.new_zeros(((k.size(0) + block - 1) // block, *k.shape), dtype=torch.float32)
+        start = ctx.group.rank() * q.size(0)
+        stop = start + q.size(0)
+        for i in range(start // block, (stop - 1) // block + 1):
+            rows = slice(max(i * block - start, 0), min((i + 1) * block, stop) - start)
+            kernel(q[rows], k, weights[rows], indices[rows], grad[rows].contiguous(), dq[rows], dw[rows], dk[i])
+        torch.distributed.all_reduce(dk, group=ctx.group)
+        # The checkpoint's original autograd graph visits blocks in reverse.
+        grad_k = dk[-1].to(k.dtype)
+        for i in reversed(range(dk.size(0) - 1)):
+            grad_k.add_(dk[i].to(k.dtype))
+        return dq, grad_k, dw, None, None, None, None, None, None
 
 
 class PackedRotaryEmbedding(nn.Module):
@@ -44,21 +102,21 @@ class PackedRotaryEmbedding(nn.Module):
 class LoopAttention(DSAttention):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        split = Envs.RELAX_GLM54_DSA_QUERY_SPLIT and self.config.dsa_indexer_use_sparse_loss
-        self.query_group = self.pg_collection.tp if split else None
+        per_token_kl = self.config.calculate_per_token_loss and self.config.dsa_indexer_use_sparse_loss
+        self.query_group = self.pg_collection.tp if Envs.RELAX_GLM54_DSA_QUERY_SPLIT and per_token_kl else None
 
-    def _select_rows(
-        self, query: Tensor, key: Tensor, packed: Any, x: Tensor, qr: Tensor
-    ) -> tuple[Tensor, Tensor | None]:
+    def _select_rows(self, query: Tensor, key: Tensor, packed: Any, x: Tensor, qr: Tensor) -> Tensor | None:
         group = self.query_group
-        count = query.size(0) // group.size()
+        count = query.size(1)
         start = group.rank() * count
         rows = slice(start, start + count)
         q, k, weights = self.indexer.forward_before_topk(x.detach(), qr.detach(), packed)
         coeff = self.config.dsa_indexer_loss_coeff
         block_size = getattr(self, "fused_indexer_block_size", 8192)
-        if not self.training or not torch.is_grad_enabled() or not coeff:
-            indices = run_fused_qk_topk(
+        relu = self.config.dsa_indexer_scoring_relu
+        holder = self._get_index_share_topk_holder(packed)
+        if self.layer_number not in holder:
+            holder[self.layer_number] = run_fused_qk_topk(
                 q[rows],
                 k,
                 weights[rows],
@@ -66,32 +124,37 @@ class LoopAttention(DSAttention):
                 packed.glm_starts[rows],
                 packed.glm_ends[rows],
                 block_size,
-                use_relu=self.config.dsa_indexer_scoring_relu,
+                use_relu=relu,
             )
-            return indices, None
+        if not self.training or not torch.is_grad_enabled() or not coeff:
+            return None
 
-        # Preserve the indexer's original dK accumulation blocks and TP teacher reduction.
-        indices, loss = run_fused_qk_topk_with_loss(
-            q,
-            k,
-            weights,
-            self.index_topk,
-            packed.glm_starts,
-            packed.glm_ends,
+        # The indexer's backward consumes unsorted slots. Match Megatron's
+        # key order for the teacher and the replayed attention itself.
+        indices = holder[self.layer_number][0]
+        logits = _LocalIndexerScores.apply(
+            tensor_parallel.scatter_to_sequence_parallel_region(q[:, 0], group=group),
+            k[:, 0].contiguous(),
+            tensor_parallel.scatter_to_sequence_parallel_region(weights[:, 0].float(), group=group),
+            indices,
+            packed.glm_starts[rows],
+            packed.glm_ends[rows],
+            group,
             block_size,
-            query=query.detach(),
-            key=key.detach(),
-            softmax_scale=self.softmax_scale,
-            loss_coeff=coeff,
-            pg_collection=self.pg_collection,
-            query_valid_rows=packed.real_token_mask_q,
-            calculate_per_token_loss=self.config.calculate_per_token_loss,
-            use_relu=self.config.dsa_indexer_scoring_relu,
+            relu,
         )
+        indices, logits = sort_topk_by_index(indices, indices >= 0, sk=k.size(0), topk_scores=logits)
+        holder[self.layer_number] = indices.unsqueeze(0)
+        valid = (indices >= 0) & packed.real_token_mask_q[rows, None]
+        target = sparse_indexer_target_interface(
+            query[0].detach(), key[:, 0, 0].detach(), indices.masked_fill(~valid, -1), self.softmax_scale
+        )
+        kl = SparseIndexerKLLoss.apply(target, logits, valid)
+        loss = tensor_parallel.reduce_from_tensor_model_parallel_region(kl, group=group) * coeff
         DSAIndexerLossLoggingHelper.save_loss_to_tracker(
             loss=loss, raw_loss=loss / coeff, layer_number=self.layer_number, num_layers=self.config.num_layers
         )
-        return indices[:, rows].clone(), loss
+        return loss
 
     def forward(self, query: Tensor, key: Tensor, *, packed_seq_params: Any, **kwargs: Any) -> Tensor:
         packed = packed_seq_params
@@ -107,8 +170,14 @@ class LoopAttention(DSAttention):
         key, _ = dsa_layout.ensure_sbhd(key, "key")
         holder = self._get_index_share_topk_holder(packed)
         loss = None
-        if packed.prefix_kv is None and not self.skip_topk:
-            holder[self.layer_number], loss = self._select_rows(query, key, packed, kwargs["x"], kwargs["qr"])
+        if group is not None:
+            # Trade head shards for THD query rows. KV already spans the full sequence
+            # and its sequence-parallel gather reduces dKV across TP in backward.
+            rows, _, heads, dim = query.shape
+            local_rows = rows // group.size()
+            query = tensor_parallel.all_to_all_hp2sp(query.flatten(1), group).view(1, local_rows, -1, dim)
+            if packed.prefix_kv is None and not self.skip_topk:
+                loss = self._select_rows(query, key, packed, kwargs["x"], kwargs["qr"])
         indices = holder[self.source_layer]
         if packed.prefix_kv is not None:
             row_start = group.rank() * indices.size(1) if group is not None else 0
@@ -120,11 +189,6 @@ class LoopAttention(DSAttention):
             if latent is None:
                 raise RuntimeError("GLM-5.4 requires TileLang absorbed sparse attention")
         else:
-            # Trade head shards for THD query rows. KV already spans the full sequence
-            # and its sequence-parallel gather reduces dKV across TP in backward.
-            rows, _, heads, dim = query.shape
-            local_rows = rows // group.size()
-            query = all_to_all_hp2sp(query.flatten(1), group).view(1, local_rows, -1, dim)
             latent = sparse_attention(
                 query,
                 key.view(1, -1, 1, dim),
@@ -132,7 +196,7 @@ class LoopAttention(DSAttention):
                 self.softmax_scale,
                 d_v=self.config.kv_lora_rank,
             )
-            latent = all_to_all_sp2hp(latent.flatten(2).squeeze(0), group).view(rows, 1, heads, -1)
+            latent = tensor_parallel.all_to_all_sp2hp(latent.flatten(2).squeeze(0), group).view(rows, 1, heads, -1)
         out = torch.einsum("sbhc,hdc->sbhd", latent, kwargs["up_v_weight"]).flatten(2)
         if loss is not None:
             out = DSAIndexerLossAutoScaler.apply(out, loss)
