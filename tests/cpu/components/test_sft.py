@@ -272,19 +272,28 @@ def test_preference_datasets_receive_oversize_policy(monkeypatch, loss_type, ove
         load_custom_fn.assert_not_called()
 
 
-def test_sft_skip_limits_individual_sequences_without_shrinking_kv_batches(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("per_rank", "short_row", "longest"),
+    [
+        (9216, 18432, 32768),
+        (8100, 16128, 32384),  # The next token pads the row to 32512, or 8128 tokens per rank.
+    ],
+)
+def test_sft_skip_limits_individual_sequences_without_shrinking_kv_batches(
+    tmp_path, monkeypatch, per_rank, short_row, longest
+):
     from relax.backends.fsdp_turbo.turbo_config_utils import resolve_sft_sample_limit
     from relax.components import sft as sft_module
     from relax.utils.data.length_sorted_rounds import round_microbatches
 
     path = tmp_path / "rows.jsonl"
-    lengths = [18432, 18432, 32768, 32769]
+    lengths = [short_row, short_row, longest, longest + 1]
     with path.open("w") as stream:
         for length in lengths:
             messages = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A" * (length - 1)}]
             stream.write(json.dumps({"messages": messages}) + "\n")
 
-    args = _make_args(max_tokens_per_gpu=9216)
+    args = _make_args(max_tokens_per_gpu=per_rank)
     args.train_backend = "fsdp_turbo"
     args.context_parallel_size = 4
     args.turbo_config = json.dumps(
@@ -311,7 +320,7 @@ def test_sft_skip_limits_individual_sequences_without_shrinking_kv_batches(tmp_p
     try:
         for dataset in (service._dataset, service._eval_dataset):
             rows = dataset.get_batch_by_indices(range(4))
-            assert [row.total_length for row in rows] == [18432, 18432, 32768]
+            assert [row.total_length for row in rows] == [short_row, short_row, longest]
             budget = args.max_tokens_per_gpu * args.context_parallel_size
             assert round_microbatches([[row.total_length for row in rows]], 4, 3, budget, rank=0) == [[0, 1], [2]]
     finally:

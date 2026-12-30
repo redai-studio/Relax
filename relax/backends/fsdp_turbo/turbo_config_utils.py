@@ -359,7 +359,11 @@ def resolve_sft_sample_limit(args) -> int | None:
     limit = (payload.get("data") or {}).get("max_seq_length")
     if type(limit) is not int or limit <= 0:
         raise ValueError("sft_limit_to_max_seq_length requires a positive data.max_seq_length")
-    return min(limit, args.max_tokens_per_gpu * kv_cp)
+    # V4.1 pads the full row before KV sharding. Only the budget includes padding.
+    budget = args.max_tokens_per_gpu * kv_cp
+    if budget < V41_PAD_MULTIPLE:
+        raise ValueError(f"--max-tokens-per-gpu * KV CP must fit one padded row of {V41_PAD_MULTIPLE} tokens")
+    return min(limit, budget - budget % V41_PAD_MULTIPLE)
 
 
 def validate_fsdp_turbo_args(args) -> None:
