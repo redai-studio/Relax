@@ -12396,6 +12396,56 @@ index 42af14c..e0d7ff2 100644
 +                module.finalize_mix_weights()
 +
      def _init_pre_fc_norms(self, config: PretrainedConfig) -> None:
+diff --git a/python/sglang/srt/models/qwen4_exp_ple_table.py b/python/sglang/srt/models/qwen4_exp_ple_table.py
+index e78d80c..293a1fa 100644
+--- a/python/sglang/srt/models/qwen4_exp_ple_table.py
++++ b/python/sglang/srt/models/qwen4_exp_ple_table.py
+@@ -6,5 +6,5 @@ rows straight from a host pointer. Two backends provide that pointer:
+
+ ``pinned`` (default)
+-    ``torch.empty(..., pin_memory=True)``. On a discrete GPU this frees VRAM.
++    Page-locked host memory. On a discrete GPU this frees VRAM.
+
+ ``file``
+@@ -34,7 +34,9 @@ import ctypes
+ import ctypes.util
+ import logging
++import math
+ import os
+ import re
+ import threading
++import weakref
+ from concurrent.futures import ThreadPoolExecutor
+ from typing import Optional, Sequence
+@@ -226,4 +228,21 @@ class PleFileRssTrimmer:
+
+
++def _allocate_cuda_pinned_table(shape: Sequence[int], dtype: torch.dtype) -> torch.Tensor:
++    from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
++        _mmap_private_parallel_prefaulted,
++    )
++
++    # Pin the exact PLE size to avoid power-of-two rounding in torch.empty(pin_memory=True).
++    nbytes = math.prod(shape) * dtype.itemsize
++    mapping = _mmap_private_parallel_prefaulted(nbytes, num_threads=8)
++    buf = (ctypes.c_uint8 * nbytes).from_buffer(mapping)
++    table = torch.frombuffer(buf, dtype=torch.uint8).view(dtype).view(tuple(shape))
++    cudart = torch.cuda.cudart()
++    ptr = table.data_ptr()
++    torch.cuda.check_error(cudart.cudaHostRegister(ptr, nbytes, 0))
++    weakref.finalize(buf, cudart.cudaHostUnregister, ptr).atexit = False
++    return table
++
++
+ def allocate_ple_host_table(
+     shape: Sequence[int],
+@@ -245,5 +264,5 @@ def allocate_ple_host_table(
+         )
+     if backend == "pinned":
+-        return torch.empty(tuple(shape), dtype=dtype, device="cpu", pin_memory=True)
++        return _allocate_cuda_pinned_table(shape, dtype)
+
+     numel = 1
 diff --git a/python/sglang/srt/multimodal/media_io.py b/python/sglang/srt/multimodal/media_io.py
 index 7d426be..485dc1a 100644
 --- a/python/sglang/srt/multimodal/media_io.py
