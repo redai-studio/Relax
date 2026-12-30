@@ -162,8 +162,10 @@ def test_teacher_recovery_reuses_original_endpoints(monkeypatch, gpus_per_replic
         }
         for rank in range(num_nodes)
     }
-    manager._engine_addr_and_ports = original
+    manager._engine_addr_and_ports = original.copy()
 
+    # OPD clients keep these URLs while the colocated engines are retired.
+    manager._retire_engines([0])
     result = manager._allocate_engine_addr_and_ports(new_engines=[(rank, object()) for rank in range(num_nodes)])
 
     assert result == original

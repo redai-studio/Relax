@@ -206,7 +206,9 @@ def create_placement_group(
     return pg, [row[0] for row in ordered], [row[2] for row in ordered]
 
 
-def allocate_train_group(args, num_gpus, pg, runtime_env=None, role="actor"):
+def allocate_train_group(
+    args, num_gpus, pg, runtime_env=None, role="actor", *, rendezvous_timeout: float | None = None
+):
     return RayTrainGroup(
         args=args,
         num_gpus=num_gpus,
@@ -214,6 +216,7 @@ def allocate_train_group(args, num_gpus, pg, runtime_env=None, role="actor"):
         num_gpus_per_actor=0.4,
         role=role,
         runtime_env=runtime_env,
+        rendezvous_timeout=rendezvous_timeout,
     )
 
 

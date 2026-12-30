@@ -7,6 +7,7 @@ from argparse import Namespace
 from typing import Any
 
 from transfer_queue import SeqlenBalancedSampler
+from transfer_queue.sampler.base import BaseSampler
 
 from relax.utils.data.packing import (
     get_binpack_partitions,
@@ -18,9 +19,18 @@ from relax.utils.data.packing import (
 from relax.utils.data.seqlen_balancing import lpt_partitions_with_peak
 
 
-def build_sft_sampler(args: Namespace, dp_size: int) -> SeqlenBalancedSampler:
-    if args.sft_dp_balance_strategy == "kk":
-        return SeqlenBalancedSampler(n_samples_per_prompt=args.n_samples_per_prompt, dp_size=dp_size)
+def build_sft_sampler(args: Namespace, dp_size: int) -> BaseSampler:
+    lpt = lpt_options(args, dp_size) if args.sft_dp_balance_strategy == "lpt" else None
+    if (getattr(args, "sft_updates", None) or {}).get("parallel_topology"):
+        from relax.hot_tune.sft.topology_sampler import SFTTopologySampler
+
+        return SFTTopologySampler(args.n_samples_per_prompt, dp_size, lpt=lpt)
+    if lpt is not None:
+        return LptSampler(dp_size, **lpt)
+    return SeqlenBalancedSampler(n_samples_per_prompt=args.n_samples_per_prompt, dp_size=dp_size)
+
+
+def lpt_options(args: Namespace, dp_size: int) -> dict[str, Any]:
     if args.global_batch_size % dp_size:
         raise ValueError("lpt requires global_batch_size divisible by DP size")
 
@@ -35,9 +45,7 @@ def build_sft_sampler(args: Namespace, dp_size: int) -> SeqlenBalancedSampler:
     group = 1
     if (getattr(args, "virtual_pipeline_model_parallel_size", None) or 1) > 1:
         group = getattr(args, "microbatch_group_size_per_vp_stage", None) or args.pipeline_model_parallel_size
-    return LptSampler(
-        dp_size, capacity=cp * budget, alignment=alignment, group=group, strategy=args.sft_packing_strategy
-    )
+    return dict(capacity=cp * budget, alignment=alignment, group=group, strategy=args.sft_packing_strategy)
 
 
 class LptSampler(SeqlenBalancedSampler):
@@ -108,6 +116,6 @@ class LptSampler(SeqlenBalancedSampler):
         *args: Any,
         **kwargs: Any,
     ) -> tuple[list[int], list[int]]:
-        if task_name == "sft_train":
+        if task_name == "sft_train" or task_name.startswith("sft_train:executor"):
             kwargs["partition_fn"] = self._partition
         return super().sample(ready_indexes, batch_size, task_name, partition_id, *args, **kwargs)

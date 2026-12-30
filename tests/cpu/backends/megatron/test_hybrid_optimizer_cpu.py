@@ -35,6 +35,28 @@ if TYPE_CHECKING:
 HybridDeviceOptimizer = hybrid_module.HybridDeviceOptimizer
 
 
+def test_skip_unsharded_hdo_bootstrap_restores_factory(monkeypatch: pytest.MonkeyPatch) -> None:
+    import megatron.core.optimizer as factory
+    from megatron.core.optimizer import distrib_optimizer
+
+    calls = []
+    monkeypatch.setattr(HybridDeviceOptimizer, "_init_sub_optimizers", lambda self: calls.append(self))
+    param = torch.nn.Parameter(torch.ones(2))
+    with pytest.raises(RuntimeError, match="abort"):
+        from relax.hot_tune.megatron.optimizer import skip_unsharded_hdo_init
+
+        with skip_unsharded_hdo_init(True):
+            bootstrap = factory.HybridDeviceOptimizer([param], lr=0.25)
+            assert bootstrap.param_groups[0]["params"][0] is param
+            assert bootstrap.defaults["lr"] == 0.25
+            assert isinstance(bootstrap, distrib_optimizer.HybridDeviceOptimizer)
+            assert calls == []
+            shard_optimizer = distrib_optimizer.HybridDeviceOptimizer([param], **bootstrap.defaults)
+            assert calls == [shard_optimizer]
+            raise RuntimeError("abort")
+    assert factory.HybridDeviceOptimizer is HybridDeviceOptimizer
+
+
 @pytest.fixture(autouse=True)
 def isolate_hybrid_load_compatibility(monkeypatch: pytest.MonkeyPatch) -> None:
     # Restore the installed implementation after each test, including old images.

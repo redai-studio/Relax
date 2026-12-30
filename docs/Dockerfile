@@ -19,7 +19,7 @@ COPY docs/ ./docs/
 
 # Copy project source needed by scripts/tools/generate_openapi.py
 # (heavy deps like Ray/PyTorch are shimmed; only fastapi + pydantic are needed)
-COPY scripts/tools/generate_openapi.py ./scripts/tools/generate_openapi.py
+COPY scripts/tools/generate_openapi.py scripts/tools/hot_tune_openapi.py ./scripts/tools/
 COPY relax/ ./relax/
 
 # Build VitePress site and apply the WAF chunk-name fix

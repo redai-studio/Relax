@@ -7,6 +7,51 @@ from collections.abc import Sequence
 from math import lcm
 
 
+def token_budget_limits(args: Namespace) -> tuple[int, int]:
+    """Minimum for one full sample and the alignment required by local padding."""
+    context = getattr(args, "rollout_max_context_len", None)
+    minimum = 1
+    if context is not None and not getattr(args, "dynamic_context_parallel", False):
+        cp = getattr(args, "context_parallel_size", 1)
+        minimum = (context + cp - 1) // cp
+    pad = getattr(args, "data_pad_size_multiplier", None)
+    return minimum, 1 if pad is None else getattr(args, "tensor_model_parallel_size", 1) * pad
+
+
+def validate_token_budgets(args: Namespace) -> None:
+    """Check the effective per-rank budgets after resolving TP and CP."""
+    if not getattr(args, "use_dynamic_batch_size", False):
+        return
+    pad = getattr(args, "data_pad_size_multiplier", None)
+    if pad is not None and pad <= 0:
+        raise ValueError("--data-pad-size-multiplier must be positive.")
+    minimum, alignment = token_budget_limits(args)
+    tp = getattr(args, "tensor_model_parallel_size", 1)
+    for name in ("max_tokens_per_gpu", "log_probs_max_tokens_per_gpu"):
+        budget = getattr(args, name, None)
+        if budget is None:
+            continue
+        if budget <= 0:
+            raise ValueError(f"--{name.replace('_', '-')} must be positive.")
+        if budget % alignment:
+            raise ValueError(
+                f"--{name.replace('_', '-')} ({budget}) must be divisible by tensor_model_parallel_size * "
+                f"--data-pad-size-multiplier ({tp} * {pad} = {tp * pad}) so data padding does not exceed the "
+                "configured per-GPU token budget."
+            )
+
+    # A micro-batch always contains at least one sample, even when it exceeds the budget.
+    if getattr(args, "max_tokens_per_gpu", None) is not None and args.max_tokens_per_gpu < minimum:
+        context = args.rollout_max_context_len
+        cp = getattr(args, "context_parallel_size", 1)
+        raise ValueError(
+            f"max_tokens_per_gpu * context_parallel_size ({args.max_tokens_per_gpu} * {cp} = "
+            f"{args.max_tokens_per_gpu * cp}) must be >= rollout_max_context_len ({context}); otherwise a single "
+            f"over-long sample forms an oversized micro-batch and OOMs. Increase max_tokens_per_gpu "
+            f"(or context_parallel_size), or reduce rollout_max_context_len."
+        )
+
+
 def needs_unsplit_forward(args: Namespace, has_mm_inputs: bool = False) -> bool:
     """Whether the model packs its own VL inputs and splits them across CP
     ranks."""

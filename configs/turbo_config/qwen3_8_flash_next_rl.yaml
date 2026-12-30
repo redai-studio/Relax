@@ -38,11 +38,11 @@ run:
 # --- Distributed Configuration ---
 distributed:
   data_parallel_size: 1
-  fully_shard_parallel_size: 256
+  fully_shard_parallel_size: 128
   tensor_parallel_size: 1
-  ulysses_parallel_size: 4
-  expert_parallel_size: 16
-  expert_fully_shard_parallel_size: 16
+  ulysses_parallel_size: 1
+  expert_parallel_size: 128
+  expert_fully_shard_parallel_size: 1
   expert_data_parallel_size: 1
 
   # --- FSDP Plan ---

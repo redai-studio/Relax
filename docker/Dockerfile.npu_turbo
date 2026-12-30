@@ -188,7 +188,7 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     cd /root/MindSpeed-Ops && git checkout 7ccec74448e07a36e137cf4173efa042ca235637 && pip install -e . --no-build-isolation --no-deps && \
     cd /root/MindSpeed-Bridge && git checkout v0.3.1 && \
     pip install megatron-energon transformers==5.3.0 qwen_vl_utils tensorboard omegaconf \
-        flash-linear-attention setuptools hydra-core coverage nvidia-modelopt \
+        flash-linear-attention==0.5.2 fla-core==0.5.2 setuptools hydra-core coverage nvidia-modelopt \
         nvidia-resiliency-ext accelerate datasets && \
     pip install -e . --no-deps
 
@@ -313,6 +313,8 @@ RUN --mount=type=bind,source=docker/npu_patch/fsdp_turbo/mindspeed.patch,target=
     git add . && git commit -m "base line" && \
     git -C /root/FSDPTurbo apply /tmp/fsdpturbo.patch && \
     git -C /root/sglang apply /tmp/sglang.patch
+
+ENV FSDPTURBO_ROOT=/root/FSDPTurbo
 
 ENTRYPOINT ["/bin/bash", "-c", "set -e; source /usr/local/Ascend/ascend-toolkit/set_env.sh; source /usr/local/Ascend/cann/share/info/ascendnpu-ir/bin/set_env.sh; source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=${ATB_CXX_ABI:-1}; source \"$(command -v hyper_multicore_set_env.bash)\"; source /opt/fused-ops/env.sh; exec \"$@\"", "--"]
 CMD ["/bin/bash"]

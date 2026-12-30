@@ -151,7 +151,11 @@ class ReplicaMetrics:
             result[f"{key}/mean"] = sum(values) / len(values)
             if key.endswith(("/num_queue_reqs", "/num_running_reqs")):
                 result[f"{key}/max"] = max(values)
-        if requests is not None:
+        # A fixed pool reports only the router URL. Only elastic leases let
+        # the caller attribute a dispatch to a specific physical replica.
+        if requests is not None and not genrm_elastic_enabled(self.args):
+            result["perf_detail/genrm/router/requests"] = sum(requests.values())
+        elif requests is not None:
             slots = self.slots["genrm"]
             for key in requests:
                 slots.setdefault(key, len(slots))
