@@ -5,7 +5,7 @@ from collections.abc import Callable
 
 import ray
 from ray.actor import ActorHandle
-from ray.exceptions import ActorDiedError, RayActorError
+from ray.exceptions import ActorDiedError, ActorUnavailableError, RayActorError
 
 from relax.utils.logging_utils import get_logger
 
@@ -37,6 +37,7 @@ class RolloutHealthMonitor:
         self._check_timeout = args.rollout_health_check_timeout
         self._check_first_wait = args.rollout_health_check_first_wait
         self._max_consecutive_failures = args.rollout_health_check_max_consecutive_failures
+        self._retry_unavailable = False
         self._need_first_wait = True  # Need to wait after each resume
         self._is_checking_enabled = False  # Track if health checking should be active
         self._intentionally_removed: set = set()  # Engine indices being intentionally removed (scale-in)
@@ -152,12 +153,14 @@ class RolloutHealthMonitor:
                     continue
                 self._need_first_wait = False
 
+            self._retry_unavailable = False
             # Run health checks
             if not self._pause_event.is_set() and not self._stop_event.is_set():
                 self._run_health_checks()
 
             # Wait for next check interval
-            if self._stop_event.wait(self._check_interval):
+            interval = min(1.0, self._check_interval) if self._retry_unavailable else self._check_interval
+            if self._stop_event.wait(interval):
                 break
 
     def _run_health_checks(self) -> None:
@@ -180,6 +183,11 @@ class RolloutHealthMonitor:
         try:
             ray.get(engine.health_generate.remote(timeout=self._check_timeout))
         except RayActorError as e:
+            if self._on_actor_dead is not None and isinstance(e, ActorUnavailableError):
+                # Ray can report a lost node before it confirms actor death. Keep
+                # this handle so a later probe can fence the original request.
+                self._retry_unavailable = True
+                return
             # Hard death: the whole rollout actor (or its node) is gone. The
             # consecutive-failure counter can never recover from this, so bypass
             # it and kill/rebuild immediately.

@@ -968,7 +968,15 @@ class RolloutServer:
                     state = ray.util.placement_group_table(g.pg[0]).get("state")
                     if state != "CREATED":
                         logger.warning("Retiring elastic replica at rank %s with PG state %s", g.rank_offset, state)
-                        unscheduled.append(g)
+                        # A failed shutdown can clear the slot without confirming
+                        # actor death. Router removal alone leaves a stale DCS rank.
+                        for slot in dead_indices[::nodes_per_engine]:
+                            record = g.engine_init_records[slot]
+                            record.router_removed = True
+                            if record.dcs_cleanup_pending and not g.unregister_elastic_dcs(slot, record):
+                                break
+                        else:
+                            unscheduled.append(g)
                         dead_per_group[g_idx] = []
                         g.num_new_engines = 0
                         continue
@@ -3586,6 +3594,8 @@ class RolloutManager(ReloadableMixin):
             )
             monitor = RolloutHealthMonitor(engine_group, self.args, on_actor_dead=on_actor_dead)
             monitor.start()
+            if on_actor_dead is not None and any(m.is_checking_enabled() for m in self._health_monitors):
+                monitor.resume()
             self._health_monitors.append(monitor)
 
         logger.info(

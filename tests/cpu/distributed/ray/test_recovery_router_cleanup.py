@@ -15,7 +15,7 @@ from conftest import (
     mock_ray_get,
 )
 from fastapi import HTTPException
-from ray.exceptions import ActorDiedError
+from ray.exceptions import ActorDiedError, ActorUnavailableError
 
 from relax.components.rollout import Rollout
 from relax.distributed.checkpoint_service.config import RoleInfo
@@ -81,8 +81,10 @@ async def test_generation_uses_legacy_fault_injection_only_with_engine_recovery(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("component_recovery", [False, True])
-async def test_engine_registration_starts_monitor_only_with_engine_recovery(monkeypatch, component_recovery):
+@pytest.mark.parametrize("component_recovery, generating", [(False, False), (False, True), (True, True)])
+async def test_engine_registration_starts_monitor_only_with_engine_recovery(
+    monkeypatch, component_recovery, generating
+):
     manager = create_test_manager(args=make_mock_args(use_fault_tolerance=True, inference_recovery=component_recovery))
     server = make_rollout_server()
     engine = make_mock_engine()
@@ -93,11 +95,19 @@ async def test_engine_registration_starts_monitor_only_with_engine_recovery(monk
     monkeypatch.setattr(rollout.ray, "get", lambda value: value.value)
     request = rollout.ScaleOutRequest(request_id="test", status=rollout.ScaleOutStatus.CREATING)
 
-    result = await manager._finalize_engine_group_registration(request, server, engines=[engine])
+    manager.args._relax_elastic_rollout_enabled = True
+    group = make_engine_group(args=manager.args, engines=[engine], is_scaled_out=True)
+    group.pg = (object(), [0], [0])
+    group.skip_router_registration = True
+    baseline = MagicMock()
+    baseline.is_checking_enabled.return_value = generating
+    manager._health_monitors.append(baseline)
+    result = await manager._finalize_engine_group_registration(request, server, engines=[engine], engine_group=group)
 
     assert result.success
-    assert manager._health_monitors == ([] if component_recovery else [monitor.return_value])
+    assert manager._health_monitors == [baseline] + ([] if component_recovery else [monitor.return_value])
     assert monitor.return_value.start.call_count == int(not component_recovery)
+    assert monitor.return_value.resume.call_count == int(generating and not component_recovery)
 
 
 def test_recovery_removes_dead_route_before_creating_same_endpoint(monkeypatch):
@@ -264,11 +274,18 @@ async def test_health_monitor_cleans_dead_elastic_registration(monkeypatch, duri
     monkeypatch.setattr(rollout.requests, "delete", unregister)
     remove_router = MagicMock(return_value=True)
     monkeypatch.setattr(rollout, "remove_dead_router_worker", remove_router)
-    monkeypatch.setattr(rollout.ray, "get", MagicMock(side_effect=ActorDiedError()))
+    probe = MagicMock(side_effect=ActorUnavailableError("unreachable", None))
+    monkeypatch.setattr(rollout.ray, "get", probe)
     monitor = rollout.RolloutHealthMonitor(group, group.args, on_actor_dead=group.cleanup_confirmed_dead_engine)
 
     monitor._run_health_checks()
+    assert group.all_engines == [engine]
+    assert not group.engine_init_records[0].actor_confirmed_dead
+    engine.shutdown.remote.assert_not_called()
+    remove_router.assert_not_called()
 
+    probe.side_effect = ActorDiedError()
+    monitor._run_health_checks()
     assert group.all_engines == [None]
     if during_scale_in:
         remove_router.assert_not_called()
@@ -388,7 +405,8 @@ def test_recovery_cleans_actor_dying_after_snapshot_before_next_rebuild(monkeypa
     assert group.all_engines[1] is not None
 
 
-def test_recovery_retires_unscheduled_elastic_replica_and_keeps_baseline(monkeypatch):
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_recovery_retires_unscheduled_elastic_replica_and_keeps_baseline(monkeypatch, confirmed):
     from relax.distributed.ray import rollout
 
     args = make_mock_args(_relax_elastic_rollout_enabled=True)
@@ -399,9 +417,12 @@ def test_recovery_retires_unscheduled_elastic_replica_and_keeps_baseline(monkeyp
     group.skip_router_registration = True
     group.engine_init_records[0] = rollout._EngineInitRecord(
         {"url": "http://worker:15000"},
-        router_cleanup=rollout.RouterWorkerCleanup("dead-actor", actor_confirmed_dead=True),
-        dcs_unregistered=True,
+        router_cleanup=rollout.RouterWorkerCleanup("dead-actor", actor_confirmed_dead=confirmed),
+        dcs_unregistered=confirmed,
     )
+    args.coordinator_url = "http://coordinator"
+    delete = MagicMock(side_effect=[requests.Timeout(), MagicMock(status_code=200)])
+    monkeypatch.setattr(rollout.requests, "delete", delete)
     server = make_rollout_server(engine_groups=[baseline, group])
     manager = create_test_manager(args=args, servers={"default": server})
     manager.rollout_id = 1
@@ -412,17 +433,29 @@ def test_recovery_retires_unscheduled_elastic_replica_and_keeps_baseline(monkeyp
     remove_pg = MagicMock()
     monkeypatch.setattr(rollout.ray.util, "placement_group_table", lambda pg: {"state": "RESCHEDULING"})
     monkeypatch.setattr(rollout.ray.util, "remove_placement_group", remove_pg)
-    monkeypatch.setattr(rollout, "remove_dead_router_worker", MagicMock(side_effect=[False, True]))
+    monkeypatch.setattr(rollout, "remove_dead_router_worker", MagicMock(side_effect=[False, True, True]))
     monkeypatch.setattr(group, "start_engines", MagicMock(side_effect=AssertionError("waiting on lost placement")))
 
     manager.recover_rollout_engines()
     remove_pg.assert_not_called()
     assert server.engine_groups == [baseline, group]
 
+    if not confirmed:
+        manager.recover_rollout_engines()
+        record = group.engine_init_records[0]
+        assert record.router_removed and record.dcs_cleanup_pending and not record.actor_confirmed_dead
+        assert server.engine_groups == [baseline, group]
+        remove_pg.assert_not_called()
+
     engines, _, num_new, counts, offsets = manager.recover_rollout_engines()
 
     assert (engines, num_new, counts, offsets) == (baseline.engines, 0, [2], [0])
     assert server.engine_groups == [baseline]
+    if confirmed:
+        delete.assert_not_called()
+    else:
+        assert delete.call_count == 2
+        assert delete.call_args.kwargs["params"] == {"role": "rollout", "rank": 1, "actor_id": "dead-actor"}
     monitor.stop.assert_called_once()
     remove_pg.assert_called_once_with(group.pg[0])
 

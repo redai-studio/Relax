@@ -21,7 +21,7 @@ import torch
 from tqdm import tqdm
 
 from relax.backends.sglang.admin_auth import get_engine_admin_headers
-from relax.distributed.ray.rollout import _log_rollout_data, get_local_rollout_manager
+from relax.distributed.ray.rollout import _EngineInitRecord, _log_rollout_data, get_local_rollout_manager
 from relax.distributed.replay_manager import references_enabled, replay_data_manager, rollout_kinds
 from relax.distributed.replay_manager.backend.sglang import (
     discard_failed_generation,
@@ -93,6 +93,7 @@ from relax.utils.sampling_replay import (
     parse_sampling_replay_response,
     sampling_replay_prefix,
 )
+from relax.utils.scale_utils import is_sync_colocate
 from relax.utils.score_centering import (
     append_score_centering_candidates,
     configure_score_centering_request,
@@ -400,15 +401,37 @@ class _RetryableNetworkError(Enum):
 _RETRYABLE_NETWORK_ERRORS = tuple(error.value for error in _RetryableNetworkError)
 
 
+def _elastic_worker_records(router: str) -> dict[tuple[str, str], _EngineInitRecord]:
+    records = {}
+    for server in get_local_rollout_manager().servers.values():
+        for group in list(server.engine_groups):
+            if router != f"http://{group.router_ip}:{group.router_port}":
+                continue
+            if not group.uses_elastic_registry_cleanup() and not (
+                is_sync_colocate(group.args)
+                and group.is_scaled_out
+                and group.pg is not None
+                and group.has_single_router_url()
+            ):
+                continue
+            for record in list(group.engine_init_records.values()):
+                if record.router_url and record.router_cleanup is not None:
+                    records[record.router_url, record.router_cleanup.actor_id] = record
+    return records
+
+
 async def _abort_for_resample(
     args: Namespace, router: str, rid: str, *, allow_elastic_recovery: bool
-) -> dict[str, str]:
+) -> list[_EngineInitRecord]:
     # Use a separate control connection even when all generation slots are busy.
     async with httpx.AsyncClient(trust_env=False) as client:
         rows = (await get(f"{router}/workers", client=client))["workers"]
         workers = router_worker_base_urls(row["url"] for row in rows)
         if not workers:
             raise RuntimeError(f"No SGLang workers to confirm abort for {rid}")
+        # Scale-in can remove the group while aborts are in flight. Keep the
+        # original records and match both URL and actor ID from this snapshot.
+        records = _elastic_worker_records(router) if allow_elastic_recovery else {}
         # Resolving a shared admin key may block on ray.get or file I/O.
         headers = await asyncio.to_thread(get_engine_admin_headers, args)
         replies = await asyncio.gather(
@@ -418,14 +441,15 @@ async def _abort_for_resample(
             ),
             return_exceptions=True,
         )
-        disconnected = {}
+        disconnected = []
         for worker, reply in zip(workers, replies, strict=True):
-            if isinstance(reply, httpx.ConnectError) and allow_elastic_recovery:
-                # Keep the identity from the same Router snapshot as the abort targets.
+            if isinstance(reply, (httpx.ConnectError, httpx.ConnectTimeout)) and records:
                 matches = [row for row in rows if row["url"] == worker]
                 if len(matches) == 1 and (actor_id := matches[0].get("metadata", {}).get("relax_actor_id")):
-                    disconnected[worker] = actor_id
-                    continue
+                    record = records.get((worker, actor_id))
+                    if record is not None:
+                        disconnected.append(record)
+                        continue
             if isinstance(reply, BaseException):
                 raise reply
             if not is_abort_acknowledged(reply):
@@ -433,23 +457,9 @@ async def _abort_for_resample(
         return disconnected
 
 
-async def _wait_for_dead_elastic_workers(
-    router: str, disconnected: dict[str, str], abort_event: asyncio.Event | None
-) -> None:
+async def _wait_for_dead_elastic_workers(records: list[_EngineInitRecord], abort_event: asyncio.Event | None) -> None:
     # A connection failure alone does not establish that the old RID has stopped.
-    # Retain this generation's records even if recovery subsequently replaces them.
-    records = {}
-    for server in get_local_rollout_manager().servers.values():
-        for group in list(server.engine_groups):
-            if router != f"http://{group.router_ip}:{group.router_port}" or not group.uses_elastic_registry_cleanup():
-                continue
-            for record in list(group.engine_init_records.values()):
-                cleanup = record.router_cleanup
-                if cleanup is not None and disconnected.get(record.router_url) == cleanup.actor_id:
-                    records[record.router_url] = record
-    if records.keys() != disconnected.keys():
-        raise RuntimeError("Cannot identify disconnected elastic workers")
-    while not all(record.actor_confirmed_dead and record.router_removed for record in records.values()):
+    while not all(record.actor_confirmed_dead and record.router_removed for record in records):
         if abort_event is not None and abort_event.is_set():
             return  # The caller checks cancellation before opening another attempt.
         await asyncio.sleep(0.1)
@@ -514,9 +524,12 @@ async def _post_generation(
                 try:
                     router = url.removesuffix("/generate")
                     allow_elastic_recovery = (
-                        router_recovery_enabled
-                        and getattr(args, "use_fault_tolerance", False)
+                        not evaluation
                         and not getattr(args, "inference_recovery", False)
+                        and (
+                            is_sync_colocate(args)
+                            or (args.fully_async and getattr(args, "use_fault_tolerance", False))
+                        )
                     )
                     async with gate.worker_abort_lock if gate is not None else nullcontext():
                         check_cancelled()
@@ -525,10 +538,13 @@ async def _post_generation(
                             timeout=10.0,
                         )
                     if disconnected:
-                        # Allow one health check interval plus the Router cleanup budget.
+                        # Allow the first probe or next periodic check, then DCS and Router cleanup.
+                        probe_wait = max(
+                            args.rollout_health_check_interval, getattr(args, "rollout_health_check_first_wait", 0)
+                        )
                         await asyncio.wait_for(
-                            _wait_for_dead_elastic_workers(router, disconnected, abort_event),
-                            timeout=args.rollout_health_check_interval + 10.0,
+                            _wait_for_dead_elastic_workers(disconnected, abort_event),
+                            timeout=probe_wait + 3.0 + 10.0,
                         )
                 except Exception as cleanup:
                     if hasattr(error, "add_note"):

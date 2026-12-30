@@ -225,14 +225,16 @@ async def test_resample_fails_closed(monkeypatch, case):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("colocate", [False, True])
 @pytest.mark.parametrize("case", ["retired", "different", "cancelled"])
-async def test_resample_after_elastic_actor_death_requires_matching_registration(monkeypatch, case):
+async def test_resample_after_elastic_actor_death_requires_matching_registration(monkeypatch, case, colocate):
     from relax.distributed.ray import rollout as ray_rollout
     from relax.engine.rollout import sglang_rollout as rollout
 
     args = Namespace(
-        fully_async=True,
-        use_fault_tolerance=True,
+        fully_async=not colocate,
+        colocate=colocate,
+        use_fault_tolerance=not colocate,
         _relax_elastic_rollout_enabled=True,
         sglang_dp_size=1,
         sglang_admin_api_key="test",
@@ -273,7 +275,12 @@ async def test_resample_after_elastic_actor_death_requires_matching_registration
         rid = json.loads(request.content)["rid"]
         if request.url.path == "/abort_request":
             if request.url.host == "lost":
-                raise httpx.ConnectError("node lost", request=request)
+                error = httpx.ConnectTimeout if colocate else httpx.ConnectError
+                raise error("node lost", request=request)
+            if colocate and case == "retired":
+                record.router_cleanup.actor_confirmed_dead = True
+                record.router_removed = True
+                manager.servers["default"].engine_groups.clear()
             aborted.append(rid)
             return httpx.Response(200)
         sent.append(rid)
