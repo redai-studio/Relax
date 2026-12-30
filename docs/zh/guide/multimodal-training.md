@@ -106,6 +106,8 @@ python -m scripts.data.pack_wdm_images ./train.jsonl /shared/bundles demo
 export WDM_MEDIA_BUNDLE_ROOTS=/shared/bundles
 ```
 
+多个 JSONL 文件会按文件并行转换。默认进程数取输入文件数、可用 CPU 核数和 64 中的最小值。单文件直接在当前进程处理。内存有限时可在命令末尾加 `--workers 4`，设为 `1` 可串行转换。文件名排序决定 tar 编号。所有文件转换成功后才发布图包。
+
 **转换前**（仅展示图片字段，省略 Base64 和摘要）
 
 ```json

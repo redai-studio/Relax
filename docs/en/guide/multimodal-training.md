@@ -106,6 +106,8 @@ python -m scripts.data.pack_wdm_images ./train.jsonl /shared/bundles demo
 export WDM_MEDIA_BUNDLE_ROOTS=/shared/bundles
 ```
 
+The converter processes JSONL files in parallel. By default it uses the smallest of the input file count, the available CPU count and 64. A single file runs in the current process. Append `--workers 4` to limit memory use or `--workers 1` to run serially. Sorted filenames determine tar shard IDs. The bundle becomes available only after all files succeed.
+
 **Before** (image field only, Base64 and digest abbreviated)
 
 ```json

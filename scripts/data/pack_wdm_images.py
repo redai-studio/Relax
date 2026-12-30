@@ -7,9 +7,14 @@ import base64
 import hashlib
 import io
 import json
+import math
+import multiprocessing
+import os
 import tarfile
 import tempfile
 from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -57,7 +62,7 @@ def _pack_row(row: dict[str, Any], image_key: str, prompt_key: str, pack: Callab
                 part[key] = pack(part[key])
 
 
-def _pack_shard(source: Path, directory: Path, bundle_id: str, index: int, image_key: str, prompt_key: str) -> int:
+def _pack_shard(source: Path, index: int, *, directory: Path, bundle_id: str, image_key: str, prompt_key: str) -> int:
     name = f"part-{index:05d}.tar"
     count = 0
 
@@ -103,8 +108,34 @@ def _pack_shard(source: Path, directory: Path, bundle_id: str, index: int, image
     return count
 
 
+def _default_workers() -> int:
+    # CPU affinity can expose the entire host even when the container has a smaller quota.
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = os.cpu_count() or 1
+    try:
+        # A cgroup v2 mount may expose either the container root or the full hierarchy.
+        for entry in Path("/proc/self/cgroup").read_text().splitlines():
+            if entry.startswith("0::"):
+                group = Path("/sys/fs/cgroup") / entry[3:].lstrip("/")
+                quota, period = (group / "cpu.max").read_text().split()
+                if quota != "max":
+                    cpus = min(cpus, math.ceil(int(quota) / int(period)))
+                break
+    except (OSError, ValueError, ZeroDivisionError):
+        pass
+    return max(1, min(cpus, 64))
+
+
 def pack_dataset(
-    source: Path, root: Path, bundle_id: str, *, image_key: str = "images", prompt_key: str = "messages"
+    source: Path,
+    root: Path,
+    bundle_id: str,
+    *,
+    image_key: str = "images",
+    prompt_key: str = "messages",
+    workers: int | None = None,
 ) -> Path:
     """Publish the JSONL view and shards together after all rows succeed."""
     validate_bundle_id(bundle_id)
@@ -114,14 +145,25 @@ def pack_dataset(
     sources = sorted(source.glob("*.jsonl")) if source.is_dir() else [source]
     if not sources or any(not path.is_file() or path.suffix != ".jsonl" for path in sources):
         raise ValueError(f"Expected a JSONL file or a directory of JSONL shards: {source}")
+    workers = min(len(sources), _default_workers() if workers is None else workers)
+    if workers < 1:
+        raise ValueError("workers must be positive")
+    logger.info("Packing %d JSONL files with %d workers", len(sources), workers)
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         directory = Path(tmp) / bundle_id
         (directory / "shards").mkdir(parents=True)
         (directory / "data").mkdir()
-        count = sum(
-            _pack_shard(path, directory, bundle_id, index, image_key, prompt_key) for index, path in enumerate(sources)
+        pack = partial(
+            _pack_shard, directory=directory, bundle_id=bundle_id, image_key=image_key, prompt_key=prompt_key
         )
+        # Assign shard IDs before dispatch so completion order cannot change image URIs.
+        indices = range(len(sources))
+        if workers == 1:
+            count = sum(map(pack, sources, indices))
+        else:
+            with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn")) as pool:
+                count = sum(pool.map(pack, sources, indices))
         directory.rename(target)
     logger.info("Packed %d images from %d JSONL files into %s", count, len(sources), target)
     return target / "data"
@@ -134,5 +176,13 @@ if __name__ == "__main__":
     parser.add_argument("bundle_id", help="New immutable bundle name")
     parser.add_argument("--image-key", default="images")
     parser.add_argument("--prompt-key", default="messages")
+    parser.add_argument("--workers", type=int, help="Parallel files to pack (default: available CPUs, up to 64)")
     args = parser.parse_args()
-    pack_dataset(args.source, args.root, args.bundle_id, image_key=args.image_key, prompt_key=args.prompt_key)
+    pack_dataset(
+        args.source,
+        args.root,
+        args.bundle_id,
+        image_key=args.image_key,
+        prompt_key=args.prompt_key,
+        workers=args.workers,
+    )
