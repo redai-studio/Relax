@@ -448,6 +448,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
 
             reset_arg(parser, "--distributed-backend", type=str, default=device_utils.get_dist_backend())
             reset_arg(parser, "--distributed-timeout-minutes", type=int, default=30)
+            # An explicit single instance opts out of automatic HSDP.
+            reset_arg(parser, "--num-distributed-optimizer-instances", type=int, default=None)
 
             return parser
 
