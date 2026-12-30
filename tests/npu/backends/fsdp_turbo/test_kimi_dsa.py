@@ -14,7 +14,9 @@ def _check_dsa(rank: int, rendezvous: str) -> None:
     from fsdp_turbo.models.kimi.kimi_k31_pro.configuration_kimi_k31_pro import KimiLinearConfig
     from fsdp_turbo.models.kimi.kimi_k31_pro.dsa import KimiDSAAttention
     from fsdp_turbo.ops.registry import set_ops_backend_config
+    from fsdp_turbo.utils.device import set_accelerator_compatible
 
+    set_accelerator_compatible(torch.npu)
     torch.npu.set_device(rank)
     dist.init_process_group("hccl", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=180))
     try:
