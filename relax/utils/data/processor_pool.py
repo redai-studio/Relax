@@ -250,12 +250,10 @@ def _try_bundle_metadata(
             return None
         images.append(torch.empty((3, height, width), dtype=torch.uint8, device="meta"))
 
-    # PIL-only processors and operators that inspect pixel values need the normal path.
-    try:
-        output = processor(text=text, **adapt_processor_kwargs(processor, {"images": images}, processor_kwargs))
-    except (TypeError, ValueError, RuntimeError, AttributeError, AssertionError, ImportError) as exc:
-        logger.debug("Processor needs decoded bundle images: %s", type(exc).__name__)
-        return None
+    # Some processors expand the flat token list in place. Keep the original for pixel fallback.
+    if isinstance(processor_kwargs.get("input_ids"), list):
+        processor_kwargs = {**processor_kwargs, "input_ids": processor_kwargs["input_ids"].copy()}
+    output = processor(text=text, **adapt_processor_kwargs(processor, {"images": images}, processor_kwargs))
     if not hasattr(output, "keys") or set(output) - {"input_ids", "attention_mask", "pixel_values", "image_grid_thw"}:
         return None
     pixels = output.get("pixel_values")
@@ -296,9 +294,15 @@ def process_sample_from_paths_in_worker(
         refs, validate_images = processor_kwargs.pop(SFT_BUNDLE_IMAGE_REFS)
         if validate_images:
             media = _load_media_for_worker(media_paths)
-        metadata = _try_bundle_metadata(text, refs, processor_kwargs, media["images"] if media else None)
-        if metadata is not None:
-            return metadata
+        # A failed shape-only call does not make the sample invalid. The full
+        # processor below remains authoritative for the dataset's error policy.
+        try:
+            metadata = _try_bundle_metadata(text, refs, processor_kwargs, media["images"] if media else None)
+        except Exception as exc:
+            logger.debug("Retrying with decoded bundle images: %s", type(exc).__name__)
+        else:
+            if metadata is not None:
+                return metadata
 
     if media is None:
         media = _load_media_for_worker(
