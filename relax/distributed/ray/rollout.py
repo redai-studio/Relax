@@ -5593,6 +5593,7 @@ class RolloutManager(ReloadableMixin):
                     ):
                         continue
                     ready_groups.add(id(group))
+                    probe_all_nodes = colocate and group.nodes_per_engine > 1
                     for actor_idx, engine in enumerate(group.all_engines):
                         node0_idx = actor_idx // group.nodes_per_engine
                         if group.eviction_requested and actor_idx % group.nodes_per_engine == 0:
@@ -5606,7 +5607,7 @@ class RolloutManager(ReloadableMixin):
                             ):
                                 evicted_engine_infos.append((server_name, group, node0_idx))
                                 handled.add((id(group), node0_idx))
-                        if engine is None or (id(group), node0_idx) in handled:
+                        if engine is None or (not probe_all_nodes and (id(group), node0_idx) in handled):
                             continue
                         try:
                             pending.append(
@@ -5625,16 +5626,21 @@ class RolloutManager(ReloadableMixin):
 
         refs = [item[0] for item in pending]
         ready_set = set(ray.wait(refs, num_returns=len(refs), timeout=1 if colocate else 5)[0]) if refs else set()
+        max_signal_age: dict[int, float] = {}
         for ref, server_name, group, node0_idx in pending:
-            if ref not in ready_set or (id(group), node0_idx) in handled:
+            key = (id(group), node0_idx)
+            if ref not in ready_set or (not colocate and key in handled):
                 ready_groups.discard(id(group))
                 continue
             try:
                 age = ray.get(ref)
                 if age or (colocate and age is not None):
                     if colocate:
-                        group.eviction_deadline = started - age + Envs.RELAX_COLOCATE_EVICTION_GRACE_SECS
-                    handled.add((id(group), node0_idx))
+                        # Every node constrains the deadline, but remove the replica only once.
+                        max_signal_age[id(group)] = max(age, max_signal_age.get(id(group), 0.0))
+                        if key in handled:
+                            continue
+                    handled.add(key)
                     evicted_engine_infos.append((server_name, group, node0_idx))
             except Exception as e:
                 # A failed probe alone does not establish actor death.
@@ -5643,6 +5649,13 @@ class RolloutManager(ReloadableMixin):
                     self._colocate.reject_evicted_candidate(group)
                 logger.debug("[Eviction] Graceful probe failed: %s", e)
 
+        if max_signal_age:
+            with self._engine_lifecycle_lock:
+                for _, group, _ in evicted_engine_infos:
+                    if (age := max_signal_age.get(id(group))) is not None:
+                        deadline = started - age + Envs.RELAX_COLOCATE_EVICTION_GRACE_SECS
+                        if group.eviction_deadline is None or deadline < group.eviction_deadline:
+                            group.eviction_deadline = deadline
         if evicted_engine_infos:
             self._handle_evictions(evicted_engine_infos, fence_only=fence_only)
         return ready_groups

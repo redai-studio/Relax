@@ -1237,13 +1237,22 @@ def test_colocate_sigterm_between_polls_fences_next_full_and_uses_remaining_drai
     assert server.engine_groups == [baseline]
 
 
-def test_colocate_late_signal_waits_for_disconnect_ack_before_removal(pool, remove_pg):
+@pytest.mark.parametrize(
+    ("ages", "split_polls"),
+    [((24.0,), False), ((1.0, 24.0), False), ((24.0, 1.0), False), ((1.0, 24.0), True), ((24.0, 1.0), True)],
+)
+def test_colocate_late_signal_waits_for_disconnect_ack_before_removal(pool, remove_pg, monkeypatch, ages, split_polls):
     manager, server, baseline = pool
-    group = make_engine_group(args=manager.args, is_scaled_out=True, rank_offset=1)
+    manager.args.scale_in_drain_timeout = 30
+    group = make_engine_group(
+        args=manager.args,
+        engines=[make_mock_engine() for _ in ages],
+        num_gpus_per_engine=len(ages) * manager.args.num_gpus_per_node,
+        is_scaled_out=True,
+        rank_offset=1,
+    )
     group.pg = (object(), [0, 1], [4, 5])
     server.engine_groups.append(group)
-    engine = group.engines[0]
-    engine.shutdown.options.return_value.remote.return_value = AwaitableValue(None)
     source = Mock()
     snapshot, _ = manager.acquire_colocate_full(source)
     manager.release_colocate_full()
@@ -1253,9 +1262,19 @@ def test_colocate_late_signal_waits_for_disconnect_ack_before_removal(pool, remo
         return AwaitableValue(None)
 
     source.disconnect_colocate_weight_group.remote.side_effect = disconnect
-    engine.eviction_age.options.return_value.remote.return_value = AwaitableValue(24.0)
+    primary = group.engines[0]
+    for engine, age in zip(group.all_engines, ages, strict=True):
+        engine.shutdown.options.return_value.remote.return_value = AwaitableValue(None)
+        engine.eviction_age.options.return_value.remote.return_value = AwaitableValue(age)
+    if split_polls:
+        monkeypatch.setattr(rollout.ray, "wait", lambda refs, **kw: (refs[:1], refs[1:]))
+        manager._check_and_handle_evictions(fence_only=True)
+        monkeypatch.setattr(rollout.ray, "wait", lambda refs, **kw: (refs[1:], refs[:1]))
     manager._check_and_handle_evictions()
 
+    # The oldest signal leaves six seconds, less than the shutdown reserve.
+    primary.flush_cache.remote.assert_not_called()
+    primary.unregister_from_router.remote.assert_called_once()
     source.disconnect_colocate_weight_group.remote.assert_called_once_with(snapshot["group_name"])
     remove_pg.assert_called_once_with(group.pg[0])
     assert server.engine_groups == [baseline]
