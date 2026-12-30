@@ -23,12 +23,15 @@ import threading
 import time
 import weakref
 from collections import deque
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 logger = get_logger(__name__)
@@ -288,7 +291,7 @@ class JsonlAppender:
 
     def __init__(self, path: Path) -> None:
         self._path = Path(path)
-        self._handle: Optional[Any] = None
+        self._handle: Any | None = None
         self._error_count = 0
         self._write_error_logged = False
         self._written_count = 0
@@ -325,7 +328,7 @@ class JsonlAppender:
             handle.write(_encode(record))
             handle.flush()
             self._written_count += 1
-        except Exception as error:  # noqa: BLE001 — observability must not break training
+        except Exception as error:  # observability must not break training
             self._error_count += 1
             if not self._write_error_logged:
                 self._write_error_logged = True
@@ -341,7 +344,7 @@ class JsonlAppender:
             handle.write("".join(_encode(record) for record in records))
             handle.flush()
             self._written_count += len(records)
-        except Exception as error:  # noqa: BLE001
+        except Exception as error:
             self._error_count += 1
             if not self._write_error_logged:
                 self._write_error_logged = True
@@ -351,7 +354,7 @@ class JsonlAppender:
         if self._handle is not None:
             try:
                 self._handle.close()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
             self._handle = None
         if self._used:
@@ -378,7 +381,7 @@ class AsyncJsonlAppender:
         path: Path,
         *,
         capacity: int = _DEFAULT_QUEUE_CAPACITY,
-        media_dir: Optional[Path] = None,
+        media_dir: Path | None = None,
         max_bytes: int = _DEFAULT_QUEUE_BYTES,
     ) -> None:
         self._path = path
@@ -394,7 +397,7 @@ class AsyncJsonlAppender:
     def start(self) -> None:
         """Kept for callers; the daemon starts lazily on first submission."""
 
-    def submit(self, record: _Record | dict[str, Any], *, media: Optional[dict[str, str]] = None) -> bool:
+    def submit(self, record: _Record | dict[str, Any], *, media: dict[str, str] | None = None) -> bool:
         try:
             payload = copy.deepcopy(record if isinstance(record, dict) else record.to_dict())
             media = dict(media or {})
@@ -440,7 +443,7 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             temporary = Path(handle.name)
             json.dump(payload, handle, allow_nan=False)
         os.replace(temporary, path)
-    except Exception as error:  # noqa: BLE001
+    except Exception as error:
         logger.warning("agentic_obs: status write failed for %s: %s", path, error)
     finally:
         if temporary is not None:
@@ -460,7 +463,7 @@ def write_media(media_dir: Path, digest_to_uri: dict[str, str]) -> None:
         return
     try:
         media_dir.mkdir(parents=True, exist_ok=True)
-    except Exception as error:  # noqa: BLE001
+    except Exception as error:
         logger.warning("agentic_obs: cannot create media dir %s: %s", media_dir, error)
         return
 
@@ -468,7 +471,7 @@ def write_media(media_dir: Path, digest_to_uri: dict[str, str]) -> None:
 
     for digest, uri in digest_to_uri.items():
         target = media_dir / f"{digest}.bin"
-        tmp: Optional[Path] = None
+        tmp: Path | None = None
         try:
             if target.exists():
                 continue
@@ -481,7 +484,7 @@ def write_media(media_dir: Path, digest_to_uri: dict[str, str]) -> None:
                 tmp = Path(handle.name)
                 handle.write(data)
             os.replace(tmp, target)
-        except Exception as error:  # noqa: BLE001
+        except Exception as error:
             logger.warning("agentic_obs: failed to write media %s: %s", digest, error)
         finally:
             if tmp is not None:

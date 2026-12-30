@@ -13,7 +13,6 @@ velocity MSE with the scheduler-reference corrective mask.
 from __future__ import annotations
 
 import math
-from typing import Dict
 
 import torch
 
@@ -40,7 +39,7 @@ def art_scalar_covariance(
     *,
     guidance_gain: float = 1.0,
     eps: float = 1e-5,
-) -> Dict[str, torch.Tensor]:
+) -> dict[str, torch.Tensor]:
     """Aggregate complete rollout groups BEFORE slicing candidates or ranks.
 
     Rewards must already be scalarized; group IDs identify conditioning
@@ -117,7 +116,7 @@ def diffusion_art_loss(
     q2_reference_sde_noise_level: float = 0.8,
     q2_reference_kl_threshold: float = 1e-5,
     eps: float = 1e-5,
-) -> Dict[str, torch.Tensor]:
+) -> dict[str, torch.Tensor]:
     """Return per-item losses; only current velocity carries gradients.
 
     The caller averages over the ORIGINAL global candidate/time count,

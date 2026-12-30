@@ -487,10 +487,9 @@ def test_bridge_reward_model_provider_registers_biasless_scalar_head_and_restore
     assert reward_head.bias is None
     assert list(model.state_dict()) == ["output_layer.weight"]
 
-    with pytest.raises(RuntimeError, match="bridge failed"):
-        with ppo_utils.use_critic_lm_head_for_hf_load([model]):
-            assert model.output_layer.out_features == 8
-            raise RuntimeError("bridge failed")
+    with pytest.raises(RuntimeError, match="bridge failed"), ppo_utils.use_critic_lm_head_for_hf_load([model]):
+        assert model.output_layer.out_features == 8
+        raise RuntimeError("bridge failed")
 
     assert model.output_layer is reward_head
     assert tuple(id(parameter) for parameter in reward_head.parameters()) == parameter_ids
@@ -532,9 +531,8 @@ def test_hf_load_context_restores_value_head_on_error(monkeypatch):
     model = module.get_model_provider_func(_bridge_args(), role="critic")(post_process=True)
     value_head = model.output_layer
 
-    with pytest.raises(RuntimeError, match="bridge failed"):
-        with ppo_utils.use_critic_lm_head_for_hf_load([model]):
-            raise RuntimeError("bridge failed")
+    with pytest.raises(RuntimeError, match="bridge failed"), ppo_utils.use_critic_lm_head_for_hf_load([model]):
+        raise RuntimeError("bridge failed")
 
     assert model.output_layer is value_head
     assert not hasattr(model, ppo_utils._RELAX_HF_OUTPUT_LAYER_ATTR)
@@ -1045,8 +1043,8 @@ def test_bridge_provider_preserves_native_offload_policy(monkeypatch, distribute
 
 
 def test_bridge_distributed_model_uses_megatron_fsdp(monkeypatch):
-    training = pytest.importorskip("megatron.training.training")
-    arguments = pytest.importorskip("megatron.training.arguments")
+    from megatron.training import arguments, training
+
     monkeypatch.setattr(
         sys,
         "argv",
@@ -1150,7 +1148,8 @@ def test_bridge_distributed_model_requires_mok_packing_support_on_every_chunk(mo
 
 
 def test_bridge_distributed_model_keeps_pipeline_output_deallocation(monkeypatch):
-    schedules = pytest.importorskip("megatron.core.pipeline_parallel.schedules")
+    from megatron.core.pipeline_parallel import schedules
+
     first, last = torch.nn.Identity(), torch.nn.Identity()
     first.post_process, last.post_process = False, True
     module, provider = _load_model_provider(monkeypatch, _FakeProvider([first, last]))

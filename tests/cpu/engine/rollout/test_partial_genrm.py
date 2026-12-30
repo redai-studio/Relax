@@ -13,6 +13,7 @@ import pytest
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
+from relax.backends.sglang.genrm_router import GenRMRoute
 from relax.engine.rollout import partial_genrm
 from relax.engine.rollout.partial_genrm import PartialGenRM, PartialGenRMAborted
 from relax.utils.genrm_metrics import collect_genrm_metrics
@@ -39,7 +40,9 @@ async def judge(monkeypatch):
             {1: "first", 2: "pr", 3: "e", 4: "fix", 7: "done", 99: "done"}[i] for i in ids
         ),
     )
-    monkeypatch.setattr(helper, "_get_engine_urls", AsyncMock(return_value=["http://judge"]))
+    monkeypatch.setattr(
+        helper, "_get_route", AsyncMock(return_value=GenRMRoute("http://router", "judge", ("http://judge",), "test"))
+    )
     yield helper
     await helper.aclose()
 
@@ -65,10 +68,16 @@ def byte_tokenizer():
 async def test_partial_genrm_discovers_named_singleton_manager(judge, monkeypatch, key):
     judge.args._genrm_instances_resolved = {key: {"model_path": "judge", "sampling_config": {}}}
     name = "relax_genrm_manager" if key == "__default__" else "relax_genrm_manager_quality"
-    manager = SimpleNamespace(get_engine_hosts_ports=SimpleNamespace(remote=AsyncMock(return_value=[("judge", 8000)])))
+    route = GenRMRoute("http://router", "judge", ("http://judge:8000",), "test")
+    manager = SimpleNamespace(get_genrm_route=SimpleNamespace(remote=AsyncMock(return_value=route)))
     registered = {name: manager}
     monkeypatch.setattr(partial_genrm.ray, "get_actor", registered.__getitem__)
-    assert await PartialGenRM._get_engine_urls(judge, key) == ["http://judge:8000"]
+    assert await asyncio.gather(*(PartialGenRM._get_route(judge, key) for _ in range(4))) == [route] * 4
+    manager.get_genrm_route.remote.assert_awaited_once_with()
+    judge.reset_step()
+    rebuilt = GenRMRoute("http://router", "judge", ("http://judge:9000",), "test")
+    manager.get_genrm_route.remote.return_value = rebuilt
+    assert await PartialGenRM._get_route(judge, key) == rebuilt
 
 
 @pytest.mark.asyncio
@@ -169,7 +178,7 @@ async def test_partial_genrm_replays_completed_calls_and_resumes_prefix(judge, m
     # Exercise a new rollout's helper; carry must live on Sample, not the helper.
     resumed = PartialGenRM(judge.args, judge.state)
     resumed.tokenizers = judge.tokenizers
-    monkeypatch.setattr(resumed, "_get_engine_urls", judge._get_engine_urls)
+    monkeypatch.setattr(resumed, "_get_route", judge._get_route)
     post.reset_mock(side_effect=True)
     post.return_value = _chunk("fix", [4], "stop")
     generate = resumed.bind(sample)
@@ -270,9 +279,9 @@ async def test_partial_genrm_only_maps_strict_abort_499(judge, monkeypatch, stat
 async def test_partial_genrm_stops_dispatch_after_discovery_abort(judge, monkeypatch):
     async def discover(_key):
         judge.state.abort_event.set()
-        return ["http://judge"]
+        return GenRMRoute("http://router", "judge", ("http://judge",), "test")
 
-    monkeypatch.setattr(judge, "_get_engine_urls", discover)
+    monkeypatch.setattr(judge, "_get_route", discover)
     post = AsyncMock()
     monkeypatch.setattr(partial_genrm, "_post", post)
     with pytest.raises(PartialGenRMAborted):
@@ -283,16 +292,23 @@ async def test_partial_genrm_stops_dispatch_after_discovery_abort(judge, monkeyp
 @pytest.mark.asyncio
 async def test_partial_genrm_abort_drains_late_http_dispatch(judge, monkeypatch):
     entered, released = asyncio.Event(), asyncio.Event()
-    aborts = 0
+    heads = ("http://head0", "http://head1")
+    judge._get_route.return_value = GenRMRoute("http://router", "judge", heads, "test")
+    aborts = []
+    generated = []
 
     async def post(client, url, payload, **kwargs):
-        nonlocal aborts
         if url.endswith("/abort_request"):
-            aborts += 1
+            assert payload == {"rid": generated[0]}
+            aborts.append(url)
             # The first abort arrives before generate reaches the scheduler.
-            if aborts == 2:
+            if len(aborts) == 2 * len(heads):
                 released.set()
             return {}
+        assert url == "http://router/generate"
+        generated.append(payload["rid"])
+        assert kwargs["headers"]["X-SMG-Routing-Key"]
+        assert kwargs["headers"]["Authorization"] == "Bearer test"
         entered.set()
         await released.wait()
         return _chunk("pre", [1], "abort")
@@ -304,7 +320,7 @@ async def test_partial_genrm_abort_drains_late_http_dispatch(judge, monkeypatch)
     await asyncio.wait_for(judge.abort_engines(), timeout=3)
     with pytest.raises(PartialGenRMAborted):
         await task
-    assert aborts == 2
+    assert aborts == [head + "/abort_request" for head in heads] * 2
     assert not judge.active
 
 

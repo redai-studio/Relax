@@ -7,9 +7,6 @@ from unittest.mock import Mock
 import pytest
 
 
-pytest.importorskip("megatron.core", exc_type=ImportError)
-
-
 def test_gradient_finalization_releases_cache_before_collectives(monkeypatch):
     from relax.backends.megatron import model as module
 
@@ -134,7 +131,7 @@ def test_train_one_step_offloads_between_updates_before_forward(monkeypatch, mod
 
     def forward_backward(**_):
         expected = [("offload", offload_master)] if offload_master is not None else []
-        assert events == expected + ["clear_model_grads", "clear_optimizer_grads"]
+        assert events == [*expected, "clear_model_grads", "clear_optimizer_grads"]
         assert master_location == ("cpu" if offload_master else "cuda")
         events.append("backward")
         return []

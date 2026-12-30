@@ -30,7 +30,7 @@ def _check_layout_round_trip(cp_group):
 
     # Packed THD: short, unequal samples exercise the original route checks.
     lengths = [2 * world_size * f for f in (5, 1, 3)]
-    cu = torch.tensor([0] + torch.tensor(lengths).cumsum(0).tolist(), device=device, dtype=torch.int32)
+    cu = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], device=device, dtype=torch.int32)
     total = int(cu[-1])
     # Row t is (t, t+1e6, t+2e6): a permuted token is impossible to miss.
     full = (
@@ -75,7 +75,7 @@ def _check_layout_round_trip(cp_group):
     assert torch.equal(back, sbhd), f"rank {rank}: SBHD round trip is not identity"
 
 
-def _build_gdn(mode):
+def _build_gdn(mode, *, sequence_parallel=False):
     from megatron.core import parallel_state
     from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
         get_experimental_attention_variant_module_spec,
@@ -97,6 +97,8 @@ def _build_gdn(mode):
         activation_func=torch.nn.functional.silu,
         bf16=True,
         context_parallel_size=2,
+        tensor_model_parallel_size=parallel_state.get_tensor_model_parallel_world_size(),
+        sequence_parallel=sequence_parallel,
         experimental_attention_variant="gated_delta_net",
         linear_attention_freq=[1],
         linear_conv_kernel_dim=4,
@@ -121,6 +123,7 @@ def _build_gdn(mode):
             pg_collection=ProcessGroupCollection(
                 tp=parallel_state.get_tensor_model_parallel_group(),
                 cp=parallel_state.get_context_parallel_group(),
+                **({"tp_cp": parallel_state.get_tensor_and_context_parallel_group()} if sequence_parallel else {}),
             ),
         )
         .cuda()

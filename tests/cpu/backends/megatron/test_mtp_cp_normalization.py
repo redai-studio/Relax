@@ -10,16 +10,14 @@ import inspect
 from datetime import timedelta
 from types import SimpleNamespace
 
-import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from megatron.core import parallel_state as mpu
+from megatron.core.transformer import multi_token_prediction as native
 from torch import nn
 
-
-pytest.importorskip("megatron.core")
-
-from megatron.core.transformer import multi_token_prediction as _native_mtp_module
+from relax.models.common import chunked_mtp_loss as chunked_loss
 
 
 class _Head(nn.Module):
@@ -59,7 +57,7 @@ def _select_native_roll_adapter(roll_tensor_fn):
     return _native_roll
 
 
-_NATIVE_ROLL_ADAPTER = _select_native_roll_adapter(_native_mtp_module.roll_tensor)
+_NATIVE_ROLL_ADAPTER = _select_native_roll_adapter(native.roll_tensor)
 
 
 def _inputs(mode):
@@ -100,11 +98,6 @@ def _legacy_reference(mode, mask):
 
 
 def _exercise(cp_group, *, chunked, mode, mask, teacher_mask, drop_native_normalization=False):
-    from megatron.core import parallel_state as mpu
-    from megatron.core.transformer import multi_token_prediction as native
-
-    from relax.models.common import chunked_mtp_loss as chunked_loss
-
     head, full_hidden, full_labels = _inputs(mode)
     depths = full_hidden.size(0) - 1
     local = slice(None) if cp_group is None else slice(4 * dist.get_rank(cp_group), 4 * (dist.get_rank(cp_group) + 1))
@@ -212,7 +205,6 @@ def _worker(rank, store):
         "gloo", init_method=f"file://{store}", rank=rank, world_size=2, timeout=timedelta(seconds=90)
     )
     group = dist.group.WORLD
-    from megatron.core.transformer import multi_token_prediction as native
 
     # Initialize the backend before _exercise pins tracker allocations to CPU.
     import relax.backends.megatron  # noqa: F401
@@ -287,10 +279,6 @@ def test_native_roll_adapter_matches_mcore_api():
 
 
 def test_chunked_cp_normalization_falls_back_without_native_helper(monkeypatch):
-    from megatron.core.transformer import multi_token_prediction as native
-
-    from relax.models.common import chunked_mtp_loss
-
     monkeypatch.delattr(native, "get_mtp_normalization_counts", raising=False)
     cp_group = SimpleNamespace(size=lambda: 2)
     reduced = []
@@ -301,8 +289,8 @@ def test_chunked_cp_normalization_falls_back_without_native_helper(monkeypatch):
         counts.mul_(2)
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
-    counts = chunked_mtp_loss._normalization_counts(torch.tensor(1), torch.tensor(2), cp_group)
+    counts = chunked_loss._normalization_counts(torch.tensor(1), torch.tensor(2), cp_group)
     assert tuple(int(value) for value in counts) == (2, 4, 2)
     assert len(reduced) == 1
-    counts = chunked_mtp_loss._normalization_counts(torch.tensor(1), torch.tensor(2), None)
+    counts = chunked_loss._normalization_counts(torch.tensor(1), torch.tensor(2), None)
     assert tuple(int(value) for value in counts) == (1, 2, 1)

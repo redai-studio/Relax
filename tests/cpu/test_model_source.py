@@ -47,7 +47,7 @@ def arguments_module(monkeypatch):
             sys.modules[module_name] = original_module
         if utils_module is not None:
             if arguments_attr_was_set:
-                setattr(utils_module, "arguments", original_arguments_attr)
+                utils_module.arguments = original_arguments_attr
             elif hasattr(utils_module, "arguments"):
                 delattr(utils_module, "arguments")
 
@@ -161,7 +161,6 @@ def test_validate_ref_load_without_model_source_still_requires_local_path(tmp_pa
 
 
 def test_provider_source_is_attached_before_same_uri_ref_validation(monkeypatch, arguments_module):
-    pytest.importorskip("megatron.training.arguments")
     from relax.backends.megatron import arguments as megatron_arguments
 
     logical_uri = "somesource://models/policy"
@@ -260,7 +259,6 @@ def test_disable_s3_model_download_skips_registered_provider(monkeypatch, argume
 
 
 def test_megatron_parse_applies_model_source_after_cli_parse(monkeypatch):
-    pytest.importorskip("megatron.training.arguments")
     from relax.backends.megatron import arguments
 
     parsed = SimpleNamespace(
@@ -281,7 +279,6 @@ def test_megatron_parse_applies_model_source_after_cli_parse(monkeypatch):
 
 
 def test_megatron_parse_without_model_source_does_not_add_provenance(monkeypatch):
-    pytest.importorskip("megatron.training.arguments")
     from relax.backends.megatron import arguments
 
     parsed = SimpleNamespace(

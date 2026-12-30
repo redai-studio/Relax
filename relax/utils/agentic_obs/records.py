@@ -41,7 +41,7 @@ def utc_now() -> str:
 
 def encode_group_ids(groups: list[str]) -> list[list[int]]:
     """Encode UTF-8 identities with a NUL terminator for TransferQueue."""
-    return [list(group.encode("utf-8")) + [0] for group in groups]
+    return [[*group.encode("utf-8"), 0] for group in groups]
 
 
 def group_ids_to_tensor(rows: list[list[int]], *, device: Any = None) -> Any:

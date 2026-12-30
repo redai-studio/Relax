@@ -81,9 +81,8 @@ def test_nested_active_scope_does_not_restore_early(monkeypatch):
 
 def test_explicit_disabled_and_nested_noop(monkeypatch):
     allocator, scope = make(monkeypatch, "max_split_size_mb:128,expandable_segments:False", False)
-    with scope.allocation():
-        with scope.allocation():
-            assert not allocator.enabled
+    with scope.allocation(), scope.allocation():
+        assert not allocator.enabled
     assert allocator.calls == [] and allocator.snapshots == 0
 
 
@@ -105,27 +104,24 @@ def test_partial_config_reads_effective_state_only_once(monkeypatch, enabled):
 
 def test_bucket_exception_restores_original_state(monkeypatch):
     allocator, scope = make(monkeypatch)
-    with pytest.raises(ValueError, match="bucket failed"):
-        with scope.allocation():
-            raise ValueError("bucket failed")
+    with pytest.raises(ValueError, match="bucket failed"), scope.allocation():
+        raise ValueError("bucket failed")
     assert allocator.enabled and allocator.settings == "expandable_segments:True"
 
 
 def test_setter_partial_failure_restores_original_state(monkeypatch):
     allocator, scope = make(monkeypatch)
     allocator.fail_once = True
-    with pytest.raises(RuntimeError, match="setter failure"):
-        with scope.allocation():
-            pytest.fail("must not run allocation after setter failure")
+    with pytest.raises(RuntimeError, match="setter failure"), scope.allocation():
+        pytest.fail("must not run allocation after setter failure")
     assert allocator.enabled and allocator.settings == "expandable_segments:True"
 
 
 def test_external_config_change_fails_without_overwriting(monkeypatch):
     allocator, scope = make(monkeypatch)
     allocator.settings = "max_split_size_mb:512,expandable_segments:True"
-    with pytest.raises(RuntimeError, match="configuration changed"):
-        with scope.allocation():
-            pass
+    with pytest.raises(RuntimeError, match="configuration changed"), scope.allocation():
+        pass
     assert allocator.calls == []
 
 

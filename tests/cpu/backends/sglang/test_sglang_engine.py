@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import argparse
+import copy
 import ctypes
 import functools
 import json
@@ -13,11 +14,77 @@ from dataclasses import make_dataclass
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
+import psutil
 import pytest
+from safetensors.numpy import save_file
+from sglang.srt.arg_groups import serving_hook
+from sglang.srt.observability import trace
 
+import relax.utils
+from relax.backends.sglang import model_launch_adapters
+from relax.backends.sglang.admin_auth import get_engine_admin_headers, prepare_rollout_admin_key
+from relax.backends.sglang.arguments import ServerArgs, add_sglang_arguments
+from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER
 from relax.distributed.replay_manager.backend.sglang import run_reference_detokenizer, run_reference_scheduler
+from relax.utils.env import Envs
 from relax.utils.opd.opd_utils import build_teacher_engine_args, build_teacher_overrides
 from tests.cpu.backends.sglang.test_router_registration import sglang_engine_module as sglang_engine_module
+
+
+@pytest.mark.parametrize(
+    ("policy", "overrides", "error"),
+    [
+        (True, {}, None),
+        (False, {}, None),
+        (True, {"load_format": "auto"}, "dummy initialization"),
+        (True, {"model_path": "other"}, "model_path"),
+    ],
+)
+def test_qwen4_ple_preload_is_scoped_to_policy_engines(
+    monkeypatch, sglang_engine_module, tmp_path, policy, overrides, error
+):
+    module = sglang_engine_module
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+    args = SimpleNamespace(
+        hf_checkpoint=str(tmp_path),
+        sglang_router_ip=None,
+        sglang_router_port=None,
+        rollout_external=False,
+        train_backend="megatron",
+        optimize_routing_replay=False,
+        sglang_external_model_package=None,
+        warm_hf_checkpoint_page_cache=False,
+        sglang_qwen4_preload_ple=True,
+        qwen_ple_skip_frozen_sync=True,
+        sglang_load_format="dummy",
+        _fsdp_turbo_policy_engine=policy,
+    )
+    engine = module.SGLangEngine(args, rank=0)
+    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+    monkeypatch.setattr(module, "ServerArgs", SimpleNamespace)
+    launch = Mock()
+    monkeypatch.setattr(module, "launch_server_process", launch)
+    server = dict(
+        host="localhost",
+        port=8001,
+        node_rank=0,
+        model_path=f"{tmp_path}/.",
+        load_format="dummy",
+        dp_size=1,
+        qwen4_preload_ple=True,
+    )
+    server.update(overrides)
+    monkeypatch.setattr(module, "_compute_server_args", lambda *a, **kw: (server, []))
+    monkeypatch.setattr(engine, "get_pid_and_node_id", lambda: {}, raising=False)
+    options = dict(skip_router_registration=True, skip_dcs_registration=True)
+    if error:
+        with pytest.raises(ValueError, match=error):
+            engine.init("localhost:8000", 8001, 8002, **options)
+        launch.assert_not_called()
+        return
+    engine.init("localhost:8000", 8001, 8002, **options)
+    assert vars(launch.call_args.args[0]).get("qwen4_preload_ple", False) is policy
 
 
 @pytest.mark.parametrize(
@@ -126,8 +193,6 @@ def test_minimax_policy_passes_fusion_override_at_launch(
 def test_deepseek_v41_disables_cached_projections_for_local_weight_updates(
     monkeypatch, tmp_path, external, rollout_only, policy, adapter_mode, expected
 ):
-    from relax.backends.sglang import model_launch_adapters
-
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "deepseek_v41"}))
     monkeypatch.setenv("SGLANG_OPT_DEEPGEMM_HC_PRENORM", "1")
     args = argparse.Namespace(
@@ -140,8 +205,6 @@ def test_deepseek_v41_disables_cached_projections_for_local_weight_updates(
 
 
 def _shutdown_process_case(module, zombie):
-    import psutil
-
     # A separate subreaper owns adopted descendants; pytest and PID 1 never
     # acquire the deliberately unreaped zombie used by this regression.
     assert ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
@@ -170,8 +233,8 @@ def _shutdown_process_case(module, zombie):
         assert receiver.poll(2), "Server did not publish its child"
         child = psutil.Process(receiver.recv())
 
-        def terminate_owned_tree(pid):
-            assert pid == process.pid
+        def terminate_owned_tree(owned, *, timeout):
+            assert owned is process
             if zombie:
                 child.kill()
             process.kill()
@@ -184,14 +247,13 @@ def _shutdown_process_case(module, zombie):
                 time.sleep(0.01)
             assert child.is_running()  # psutil also reports this for real zombies.
 
-        engine = module.SGLangEngine.__new__(module.SGLangEngine)
-        engine.args = SimpleNamespace(rollout_external=False)
+        engine = module.SGLangEngine(SimpleNamespace(rollout_external=False), rank=0)
         engine.process = process
         engine.server_host, engine.server_port = "127.0.0.1", 0
         engine.unregister_from_router = lambda **_kwargs: None
-        # Isolate the vendor kill boundary using actual signals and ownership;
+        # Isolate the process shutdown boundary using actual signals and ownership;
         # process discovery, status, wait_procs and the product method are real.
-        module.kill_process_tree = terminate_owned_tree
+        module.stop_server_process = terminate_owned_tree
         try:
             if zombie:
                 engine.shutdown_for_recovery(timeout=0.1)
@@ -247,8 +309,8 @@ def test_sglang_engine_shutdown_for_recovery_counts_only_running_processes(sglan
         process.close()
 
 
-@pytest.mark.parametrize("node_rank", [0, 1])
-def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeypatch, sglang_engine_module, node_rank):
+@pytest.mark.parametrize("node_rank,gated", [(0, False), (1, False), (0, True)])
+def test_launch_server_process_only_waits_for_ungated_head(monkeypatch, sglang_engine_module, node_rank, gated):
     module = sglang_engine_module
     events = []
 
@@ -265,14 +327,15 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
     monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
     server_args = SimpleNamespace(node_rank=node_rank, url=lambda: "http://worker:8000", api_key="api_key")
 
-    assert module.launch_server_process(server_args) is process
+    gate = Mock() if gated else None
+    assert module.launch_server_process(server_args, launch_gate=gate) is process
 
     multiprocessing.set_start_method.assert_called_once_with("spawn", force=True)
     multiprocessing.Process.assert_called_once_with(
-        target=module._launch_server_with_patches, args=(server_args, 123, False)
+        target=module._launch_server_with_patches, args=(server_args, 123, False, gate, False, None)
     )
     process.start.assert_called_once_with()
-    if node_rank == 0:
+    if node_rank == 0 and not gated:
         assert events == ["start", "wait"]
         wait.assert_called_once()
         assert wait.call_args.kwargs["base_url"] == "http://worker:8000"
@@ -282,6 +345,25 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
     else:
         assert events == ["start"]
         wait.assert_not_called()
+
+
+@pytest.mark.parametrize("nodes,ip,expected", [(1, "", ""), (2, "", "192.0.2.2"), (2, "192.0.2.3", "192.0.2.3")])
+def test_genrm_child_waits_for_ownership_before_launch(monkeypatch, sglang_engine_module, nodes, ip, expected):
+    module = sglang_engine_module
+    events = []
+    monkeypatch.setenv("HOST_IP", "192.0.2.1")
+    monkeypatch.setenv("SGLANG_HOST_IP", ip)
+    monkeypatch.setattr(module, "get_host_info", lambda: ("worker", "192.0.2.2"))
+    monkeypatch.setattr(module, "multiprocessing", Mock())
+    monkeypatch.setattr(module.os, "setsid", lambda: events.append("session"))
+    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
+    monkeypatch.setattr(sys.modules["sglang.srt.utils"], "kill_itself_when_parent_died", lambda: None, raising=False)
+    server = ModuleType("sglang.srt.entrypoints.http_server")
+    server.launch_server = lambda *args, **kwargs: events.append(("launch", os.environ["SGLANG_HOST_IP"]))
+    monkeypatch.setitem(sys.modules, server.__name__, server)
+    gate = SimpleNamespace(acquire=lambda: events.append("gate"))
+    module._launch_server_with_patches(SimpleNamespace(nnodes=nodes), os.getppid(), launch_gate=gate)
+    assert events == ["session", "gate", ("launch", expected)]
 
 
 def test_launch_server_process_uses_env_admin_key_for_health_flush(monkeypatch, sglang_engine_module):
@@ -301,7 +383,8 @@ def test_launch_server_process_uses_env_admin_key_for_health_flush(monkeypatch, 
 
     module.launch_server_process(server_args)
 
-    assert wait.call_args.kwargs["api_key"] == "env-admin-key"
+    assert wait.call_args.kwargs["api_key"] == "api-key"
+    assert wait.call_args.kwargs["admin_api_key"] == "env-admin-key"
 
 
 @pytest.mark.parametrize(
@@ -366,7 +449,7 @@ def test_server_child_installs_parent_guard_before_check_and_preserves_patches(
     monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", routing_replay, raising=False)
     monkeypatch.setattr(module.Envs, "RELAX_SGLANG_RECORD_MEMORY_HISTORY", memory_history, raising=False)
     monkeypatch.setattr(module.Envs, "RELAX_REPLAY_REFERENCES", references)
-    server_args = SimpleNamespace(disaggregation_mode=disaggregation_mode)
+    server_args = SimpleNamespace(disaggregation_mode=disaggregation_mode, nnodes=1)
     module._launch_server_with_patches(server_args, 123, reference_publication)
 
     if parent_alive:
@@ -645,10 +728,7 @@ def test_extract_scheduler_gpu_id_maps_visible_device_index_to_physical_card(mon
 def test_server_trace_endpoint_after_engine_group_overrides(
     request, monkeypatch, tmp_path, endpoint, enable_trace, traces_protocol, expected_exporter
 ):
-    from sglang.srt.observability import trace
-
     from relax.distributed.ray.rollout import SglangConfig
-    from relax.utils.env import Envs
 
     monkeypatch.setenv("RELAX_TRACING_ENABLED", "false")
     monkeypatch.setenv("RL_LENS_EXPORTER", "file")
@@ -748,8 +828,7 @@ def test_genrm_launch_respects_instance_config(
         "engram_config": {"placement": "gpu"},
         "env_vars": {"SGLANG_EXTERNAL_MODEL_PACKAGE": "judge.package", "SGLANG_DSV4_FP4_EXPERTS": "1"},
     }
-    engine = object.__new__(module.GenRMEngine)
-    engine.args = SimpleNamespace(
+    args = SimpleNamespace(
         genrm_num_gpus_per_engine=8,
         enable_mtp_training=False,
         warm_hf_checkpoint_page_cache=False,
@@ -770,8 +849,7 @@ def test_genrm_launch_respects_instance_config(
         sglang_external_model_package="policy.package",
         sglang_load_format="dummy",
     )
-    engine.rank = engine.base_gpu_id = 0
-    engine.worker_type = "regular"
+    engine = module.GenRMEngine(args, rank=0, base_gpu_id=0)
     engine.init("127.0.0.1:1234", 1235, 1236, host="127.0.0.1")
 
     (server_args,) = launch.call_args.args
@@ -795,9 +873,6 @@ def test_genrm_launch_respects_instance_config(
 
 @pytest.mark.parametrize("reward_type", ["qwen3", "deepseek_v41"])
 def test_auxiliary_engine_uses_its_own_checkpoint(monkeypatch, sglang_engine_module, tmp_path, reward_type):
-    import numpy as np
-    from safetensors.numpy import save_file
-
     module = sglang_engine_module
     policy = tmp_path / "policy"
     reward = tmp_path / "reward"
@@ -928,7 +1003,10 @@ def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engi
     monkeypatch.setattr(sys.modules["sglang.srt.utils"], "kill_itself_when_parent_died", lambda: None, raising=False)
     process = SimpleNamespace(pid=123, is_alive=lambda: False)
 
-    def launch(server_args, *, reference_publication=False):
+    def launch(server_args, *, reference_publication=False, launch_gate=None, on_started, **kwargs):
+        assert launch_gate is None
+        on_started(process)
+        server_args.nnodes = 1
         module._launch_server_with_patches(server_args, module.os.getppid(), reference_publication)
         return process
 
@@ -954,10 +1032,35 @@ def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engi
     assert engine._admin_request_kwargs == {"headers": {"Authorization": f"Bearer {effective.admin_api_key}"}}
 
 
+def test_genrm_abort_reports_waiting_time_without_counting_generation(monkeypatch, sglang_engine_module):
+    from relax.utils.genrm_metrics import JudgeRequest
+
+    received = []
+
+    class Scheduler:
+        def send_abort_output(self, abort_req, req):
+            received.append(abort_req.finished_reason)
+
+    def run():
+        for forward in (0, 11):
+            stats = SimpleNamespace(wait_queue_entry_time=10, last_forward_entry_time=forward, queue_duration_s=1)
+            abort = SimpleNamespace(finished_reason=None, abort_message="step ended")
+            Scheduler().send_abort_output(abort, SimpleNamespace(time_stats=stats))
+        Scheduler().send_abort_output(SimpleNamespace(finished_reason={"type": "abort", "status_code": 499}), None)
+
+    scheduler = SimpleNamespace(Scheduler=Scheduler, run_scheduler_process=run)
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.scheduler", scheduler)
+    monkeypatch.setattr(sglang_engine_module, "time", SimpleNamespace(perf_counter=lambda: 12))
+    sglang_engine_module._run_scheduler_with_genrm_queue_time()
+    assert received[-1] == {"type": "abort", "status_code": 499}
+    for reason, expected in zip(received, (3, 1, None), strict=True):
+        request = JudgeRequest("http://judge", start=0)
+        request.finish({"meta_info": {"finish_reason": reason, "e2e_latency": 99}})
+        assert request.queue == expected
+
+
 @pytest.fixture
 def expert_sync_engine_module(monkeypatch, sglang_engine_module):
-    import relax.utils
-
     misc = ModuleType("relax.utils.misc")
     misc.get_hf_config = Mock()
     monkeypatch.setitem(sys.modules, misc.__name__, misc)
@@ -1010,8 +1113,6 @@ def test_engine_rejects_mm_replay_without_local_capture(
 def test_draft_weights_cpu_backup_follows_mtp_and_speculative_config(
     enable_mtp_training, speculative_algorithm, overrides, expected
 ):
-    pytest.importorskip("sglang.srt.server_args", exc_type=ImportError)
-
     from relax.backends.sglang.sglang_engine import _enable_draft_weights_cpu_backup
 
     args = SimpleNamespace(
@@ -1172,8 +1273,6 @@ def test_expert_sync_layout_loads_revision_and_overrides_with_runtime_config(mon
     ],
 )
 def test_expert_sync_layout_uses_sglang_config(monkeypatch, expert_sync_engine_module, revision, overrides):
-    import json
-
     from relax.utils import misc
 
     module = expert_sync_engine_module
@@ -1216,26 +1315,40 @@ def test_expert_sync_layout_uses_sglang_config(monkeypatch, expert_sync_engine_m
 
 
 @pytest.mark.parametrize(
-    ("algorithm", "draft_model_path", "draft_revision", "external_draft", "selector"),
+    ("enable_mtp_training", "algorithm", "draft_model_path", "draft_revision", "external_draft", "selector"),
     [
-        ("NEXTN", None, None, None, "all"),
-        ("NEXTN", "/policy", None, None, "all"),
-        ("NEXTN", "/policy", "other-revision", None, None),
-        ("NEXTN", "/separate-draft", None, None, None),
-        ("NEXTN", None, None, "/policy", "all"),
-        ("NEXTN", None, None, "/separate-draft", None),
-        ("EAGLE", None, None, None, None),
-        (None, None, None, None, None),
+        (False, "NEXTN", None, None, None, "all"),
+        (False, "NEXTN", "/policy", None, None, "all"),
+        (False, "NEXTN", "/policy", "other-revision", None, None),
+        (False, "NEXTN", "/separate-draft", None, None, None),
+        (False, "NEXTN", None, None, "/policy", "all"),
+        (False, "NEXTN", None, None, "/separate-draft", None),
+        (False, "EAGLE", None, None, None, None),
+        (True, "EAGLE", None, None, None, "all"),
+        (True, "EAGLE", "/policy/", None, None, "all"),
+        (True, "EAGLE", None, "other-revision", None, None),
+        (True, "EAGLE", "/policy", "other-revision", None, None),
+        (True, "EAGLE", "/separate-draft", None, None, None),
+        (True, "EAGLE", None, None, "/policy", "all"),
+        (True, "EAGLE", None, None, "/separate-draft", None),
+        (False, None, None, None, None, None),
     ],
 )
 def test_distributed_update_selects_same_checkpoint_nextn_runners(
-    monkeypatch, sglang_engine_module, algorithm, draft_model_path, draft_revision, external_draft, selector
+    monkeypatch,
+    sglang_engine_module,
+    enable_mtp_training,
+    algorithm,
+    draft_model_path,
+    draft_revision,
+    external_draft,
+    selector,
 ):
     module = sglang_engine_module
     args = SimpleNamespace(
         custom_megatron_init_path=None,
         use_rollout_indexer_replay=False,
-        enable_mtp_training=False,
+        enable_mtp_training=enable_mtp_training,
         rollout_external=external_draft is not None,
         sglang_router_ip=None,
         sglang_router_port=None,
@@ -1298,6 +1411,7 @@ def test_expert_sync_version_commit_does_not_abort_again(monkeypatch, sglang_eng
     ("runtime", "accelerator", "local_engine", "expected_backend"),
     [
         ({}, "cuda", True, "triton"),
+        ({"quantization": "fp8"}, "cuda", True, "auto"),
         ({"moe_runner_backend": "triton"}, "cuda", True, "triton"),
         ({"moe_runner_backend": "flashinfer_trtllm"}, "cuda", True, "flashinfer_trtllm"),
         ({"moe_runner_backend": "triton_kernel"}, "cuda", True, "triton_kernel"),
@@ -1518,7 +1632,6 @@ def test_expert_slice_loader_registration_preserves_user_loaders(monkeypatch, sg
         base_gpu_id=0,
         sglang_overrides={"custom_weight_loader": existing},
     )
-    from relax.backends.sglang.weight_loader import EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER
 
     expected = list(dict.fromkeys([*(existing or []), EXPERT_SLICE_LOADER, NATIVE_SYNC_FENCE_LOADER]))
     assert result["custom_weight_loader"] == expected
@@ -1673,12 +1786,6 @@ def test_transport_keeps_sglang_auto_policy_on_rocm(request, monkeypatch, engine
 def _compute_engine_server_args(
     request, monkeypatch, engine, worker, gpus, engine_gpus, cli, overrides, is_rocm=False
 ):
-    from relax.backends.sglang.arguments import ServerArgs, add_sglang_arguments
-
-    # Load the native validator and its imports before the engine fixture stubs sglang.srt.
-    if not hasattr(ServerArgs, "_handle_multimodal_feature_transport"):
-        from sglang.srt.arg_groups import serving_hook  # noqa: F401
-
     # Keep the real CLI and SGLang validation; isolate only hardware/model discovery.
     parser = add_sglang_arguments(argparse.ArgumentParser(add_help=False))
     parsed = parser.parse_args(cli)
@@ -1758,28 +1865,17 @@ def test_lora_adapter_rejects_attention_dp_override(sglang_engine_module):
 
 
 def _check_native_transport_validation(monkeypatch, actual, expected):
-    from relax.backends.sglang.arguments import ServerArgs
-
     cfg = SimpleNamespace(
         **{"encoder_only": False, "tokenizer_worker_num": 1, "disaggregation_mode": "null", **actual}
     )
     monkeypatch.delenv("SGLANG_USE_CUDA_IPC_TRANSPORT", raising=False)
-    if hasattr(ServerArgs, "_handle_multimodal_feature_transport"):
-        cfg.keep_mm_feature_on_device = False
-        validate_transport = ServerArgs._handle_multimodal_feature_transport
-        monkeypatch.setitem(validate_transport.__globals__, "is_cuda", lambda: True)
-        # 0.5.17's native auto policy chooses IPC for a regular single-node engine.
-        native_default = "cuda_ipc" if cfg.nnodes == 1 and cfg.disaggregation_mode == "null" else "cpu"
-    else:
-        from sglang.srt.arg_groups import serving_hook
-
-        monkeypatch.setattr(serving_hook, "resolving_view", lambda _: cfg)
-        monkeypatch.setattr(serving_hook, "model_config_of", lambda _: SimpleNamespace(is_multimodal=True))
-        monkeypatch.setattr(serving_hook, "get_platform", lambda: SimpleNamespace(is_cuda=True))
-        monkeypatch.setattr(serving_hook, "is_mnnvl_fabric_device", lambda: False)
-        monkeypatch.setattr(serving_hook, "declare_resolution", lambda _, __, **values: vars(cfg).update(values))
-        validate_transport = serving_hook.handle_multimodal_feature_transport
-        native_default = "cpu"
+    monkeypatch.setattr(serving_hook, "resolving_view", lambda _: cfg)
+    monkeypatch.setattr(serving_hook, "model_config_of", lambda _: SimpleNamespace(is_multimodal=True))
+    monkeypatch.setattr(serving_hook, "get_platform", lambda: SimpleNamespace(is_cuda=True))
+    monkeypatch.setattr(serving_hook, "is_mnnvl_fabric_device", lambda: False)
+    monkeypatch.setattr(serving_hook, "declare_resolution", lambda _, __, **values: vars(cfg).update(values))
+    validate_transport = serving_hook.handle_multimodal_feature_transport
+    native_default = "cpu"
     if expected == "cuda_ipc" and actual["nnodes"] > 1:
         # Explicit incompatible user choices must still receive SGLang's error.
         with pytest.raises(ValueError, match="only supports a single node"):
@@ -1812,7 +1908,8 @@ def test_external_engine_diagnostics_do_not_disclose_credentials(monkeypatch, sg
         else:
             engine._init_external(expected, ["model_path"])
     assert secret not in caplog.text and actual_secret not in caplog.text
-    assert health.call_args.kwargs["api_key"] == secret
+    assert health.call_args.kwargs["api_key"] == actual_secret
+    assert health.call_args.kwargs["admin_api_key"] == secret
     assert module.requests.get.call_args.kwargs["headers"] == {"Authorization": f"Bearer {actual_secret}"}
     if not mismatch:
         engine.node_rank = 0
@@ -1836,8 +1933,6 @@ def test_external_engine_diagnostics_do_not_disclose_credentials(monkeypatch, sg
 def test_engine_admin_headers_resolve_configured_credentials(
     monkeypatch, tmp_path, explicit_key, turbo_key, env_key, expected
 ):
-    from relax.backends.sglang.admin_auth import get_engine_admin_headers
-
     monkeypatch.delenv("FSDPTURBO_ADMIN_KEY_FILE", raising=False)
     monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
     if env_key:
@@ -1854,10 +1949,6 @@ def test_engine_admin_headers_resolve_configured_credentials(
 
 @pytest.mark.parametrize("colocate", [True, False])
 def test_rollout_and_engine_share_the_launch_key_for_admin_requests(monkeypatch, sglang_engine_module, colocate):
-    import copy
-
-    from relax.backends.sglang.admin_auth import get_engine_admin_headers, prepare_rollout_admin_key
-
     module = sglang_engine_module
     monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
     server_args = {"node_rank": 0, "host": "worker", "port": 8000}
@@ -1892,8 +1983,6 @@ def test_rollout_and_engine_share_the_launch_key_for_admin_requests(monkeypatch,
 def test_file_hicache_config_enables_versioned_weight_control(
     monkeypatch, sglang_engine_module, tmp_path, suffix, enabled
 ):
-    import json
-
     module = sglang_engine_module
     config = tmp_path / ("cache" + (".yaml" if suffix == ".yaml-date" else suffix))
     contents = {

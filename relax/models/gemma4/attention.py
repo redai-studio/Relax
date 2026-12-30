@@ -20,12 +20,13 @@ Dispatch, CP == 1 only:
 """
 
 import re
+from collections.abc import Callable
 from functools import lru_cache
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger

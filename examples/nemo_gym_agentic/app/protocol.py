@@ -106,7 +106,7 @@ class ModelEndpoint:
         return payload
 
     @classmethod
-    def from_payload(cls, payload: Any) -> "ModelEndpoint":
+    def from_payload(cls, payload: Any) -> ModelEndpoint:
         value = _mapping(payload, field_name="model_endpoint")
         return cls(
             base_url=value.get("base_url"),
@@ -180,7 +180,7 @@ class TrialRequest:
         }
 
     @classmethod
-    def from_payload(cls, payload: Any) -> "TrialRequest":
+    def from_payload(cls, payload: Any) -> TrialRequest:
         value = _mapping(payload, field_name="request")
         if value.get("protocol_version") != PROTOCOL_VERSION:
             raise ProtocolValidationError(
@@ -220,7 +220,7 @@ class TrialResult:
     error: dict[str, Any] | None = None
 
     @classmethod
-    def from_payload(cls, payload: Any, *, expected_request_id: str) -> "TrialResult":
+    def from_payload(cls, payload: Any, *, expected_request_id: str) -> TrialResult:
         if not isinstance(payload, dict):
             raise ProtocolValidationError("Gateway response must be a JSON object")
         if payload.get("protocol_version") != PROTOCOL_VERSION:

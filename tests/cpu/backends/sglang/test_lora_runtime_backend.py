@@ -13,13 +13,10 @@ from relax.engine.lora_versions.artifact import write_adapter_artifact
 from relax.engine.lora_versions.manager import PublicationError, SessionKey, VersionState
 from relax.engine.lora_versions.runtime import LoRAVersionRuntime
 
-from .test_managed_lora import Engine, snapshot
-from .test_managed_lora import runtime as receiver_fixture
+from .test_managed_lora import Engine, runtime, snapshot
 
 
-@pytest.fixture
-def receiver_runtime(monkeypatch):
-    return receiver_fixture.__wrapped__(monkeypatch)
+receiver_runtime = runtime
 
 
 def install_transport(monkeypatch, engines):

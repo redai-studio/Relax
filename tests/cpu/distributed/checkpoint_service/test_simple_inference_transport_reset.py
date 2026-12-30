@@ -4,6 +4,7 @@
 state."""
 
 import asyncio
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -196,3 +197,45 @@ def test_rollout_adapter_mode_rejects_recovery_without_losing_sync_cache():
     with pytest.raises(NotImplementedError, match="LoRA adapter"):
         backend.reset_inference_transport("rollout")
     assert vars(backend) == before
+
+
+def test_actor_restart_waits_for_local_rollout_teardown(monkeypatch):
+    backend = _backend()
+    backend._group_name = "actor"
+    engine = Mock()
+    backend.rollout_engines = {0: engine}
+    response = Future()
+    response.set_exception(RuntimeError("receiver teardown failed"))
+    engine.make_request.remote.return_value = response
+    monkeypatch.setattr(device_direct.dist, "destroy_process_group", Mock())
+
+    with pytest.raises(RuntimeError, match="receiver teardown failed"):
+        backend.disconnect_actor()
+    engine.make_request.remote.assert_called_once_with("/destroy_weights_update_group", {"group_name": "actor"})
+    assert backend._model_update_groups is None
+
+
+def test_actor_restart_detaches_all_forward_receiver_groups(monkeypatch):
+    backend = _backend()
+    backend.role_info.role_name = "actor_fwd"
+    groups = {"pp_0": object(), "pp_1": object()}
+    backend._model_update_groups_for_actor_fwd_ref = groups
+    destroyed = []
+    monkeypatch.setattr(device_direct.dist, "destroy_process_group", destroyed.append)
+    backend.disconnect_actor()
+    assert destroyed == list(groups.values())
+    assert backend._model_update_groups_for_actor_fwd_ref is None
+
+
+@pytest.mark.parametrize("role", ["actor", "rollout"])
+def test_restart_unregister_is_bound_to_the_departing_worker(role):
+    client = object.__new__(CheckpointEngineClient)
+    client.role_info = SimpleNamespace(role_name=role, rank=2, metadata={"actor_id": "old-worker"})
+    client.coordinator_url = "http://coordinator.test"
+    client._registered = True
+    client._http_client = SimpleNamespace(delete=AsyncMock(return_value=Mock()))
+    asyncio.run(client.unregister_for_recovery(replaced_role=role))
+    client._http_client.delete.assert_awaited_once_with(
+        "http://coordinator.test/unregister", params={"role": role, "rank": 2, "actor_id": "old-worker"}
+    )
+    assert not client.is_registered

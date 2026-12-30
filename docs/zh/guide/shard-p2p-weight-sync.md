@@ -135,9 +135,7 @@
 | **未适配的量化方案**（非 FP8 Blockwise / 非 MXFP4 `compressed-tensors` 的 `quantization_config`，如 INT4/AWQ/GPTQ） | 启动准入 | 已支持在线 FP8 Blockwise（`quant_method="fp8"`）与 MXFP4（`compressed-tensors` `mxfp4-pack-quantized`）；其余量化配置自动回退原生路径。 |
 | **LoRA 训练**（Merge 模式与 Adapter 模式） | 启动准入 | LoRA 推权仍使用原生合并/增量同步协议。 |
 | **Megatron FSDP**（`--use-megatron-fsdp`） | 启动准入 | 暂不支持 Megatron FSDP 参数切分直传。 |
-| **推测解码 / Draft Runner**（`--sglang-speculative-algorithm` 或 `--sglang-config` YAML 中配置 draft model） | 启动准入 & 接收端探测 | CLI 与 YAML 覆盖均会被拦截并回退原生同步。 |
 | **SGLang DP Attention + PP > 1**（`--sglang-attn-dp-size > 1` 与 `--sglang-pp-size > 1` 联用，含 YAML 配置） | 启动准入 & 接收端探测 | DP Attention 在 Rollout `PP=1` 时可用，与 Rollout `PP>1` 联用时自动回退原生同步（单独 Rollout `PP>1` 沿用基线准入，不承诺在当前上游 SGLang 版本下可用）。 |
-| **MTP 训练**（`--enable-mtp-training`） | 启动准入 | 启用 MTP 头训练时自动回退原生同步。 |
 | **重连时接收端布局探测失败** | 重连阶段 | 自动关闭 Shard P2P、清理旧引擎接收状态（Colocate 同步释放受限通信组标记并重新拉起原生 Megatron NCCL 通信组）并切回原生同步。 |
 
 ### 与其他权重同步参数的互斥与协同
@@ -145,8 +143,8 @@
 | 参数 / 配置 | 与 Shard P2P 的关系 | 行为说明 |
 | --- | --- | --- |
 | `--use-direct-gpu-weight-sync` | **互斥（Shard P2P 优先）** | 二者不叠加运行；当 Shard P2P 通过准入时，自动关闭 Actor GPU 权重保留直传（`actor_weight_retention_requested=False`）。 |
-| `--colocate-expert-weight-routing` / 自动 BF16 专家路由 | **互斥（Shard P2P 替代）** | Shard P2P 已统一覆盖普通 TP 与 BF16 路由专家直传；启用时自动抑制原生专家路由路径。 |
-| `--qwen-ple-skip-frozen-sync` | **兼容** | Shard P2P 遵循 `param_filter`；首轮 PLE 大表走原生路径逐分片回退（`iter_ple_shards`），后续步同样跳过。 |
+| `--colocate-expert-weight-routing` / 自动专家路由（BF16 / FP8） | **互斥（Shard P2P 替代）** | Shard P2P 已统一覆盖普通 TP 与 BF16 / Blockwise FP8 路由专家直传；启用时自动抑制原生专家路由路径。 |
+| `--qwen-ple-skip-frozen-sync` | **兼容** | Shard P2P 遵循 `param_filter`；默认首轮 PLE 大表走原生路径逐分片回退（`iter_ple_shards`），后续步跳过。共卡本地同源的原生 Qwen4（`qwen4_moe` / `qwen4_moe_text`）checkpoint 且 PLE 表已冻结在 CPU 上时，若同时开启 `--sglang-load-format dummy` 与 `--sglang-qwen4-preload-ple`，首轮也会一并跳过（完整条件见 [权重同步参数过滤](./weight-sync-filter.md)）。 |
 | `--update-weight-buffer-size` | **仅作用于回退参数** | 仅限制局部回退参数的分桶上限（Colocate 使用 `min(128 MiB, --update-weight-buffer-size)`，Fully Async 使用配置值本身）；主力直传缓冲大小由 `--shard-p2p-staging-buffer-size` 控制。 |
 | `UCX_*` 环境变量 | **一般无需手工设置** | Shard P2P 通过 NIXL 局部 `engine_config` 传入 `RCACHE_ENABLE=n,CUDA_IPC_CACHE=n,TLS=^rc_gda`，不污染全局 `os.environ`，避免 UCX `rc_gda` 在多卡 Colocate 下每卡多占约 `3.5 GiB` 跨卡 CUDA Context。 |
 
@@ -156,12 +154,13 @@
 
 - 非连续张量、未适配的量化内核布局，以及转置 / 带 bias 的专家权重
 - `PP_last` 持有 `lm_head` 时的共享词表（`embed_tokens` / `word_embeddings`），交还原生路径确保首尾 PP 阶段双写一致
+- MTP / NextN 层（`--enable-mtp-training`）以及未与主模型共享存储的 draft `embed_tokens` / `lm_head`（如 `PP > 1` 独立词表或 `hot_token_id` 裁剪副本）自动回退原生路径，主模型权重继续走 Shard P2P 直传（仅开推测解码未开 MTP 训练时，冻结 draft 权重原样保留）
 - 其余未适配的 VLM 视觉塔权重（Qwen3.5 Vision QKV、Gemma-4 `attention_k_eq_v`、分离融合 GDN 投影、DeepSeek-V4 融合投影与 Kimi-K3/K3.1 布局已支持直传）以及 Qwen PLE n-gram 大表
 - 融合参数（如 QKV、`gate_up`）同一连通分量中存在未完整覆盖的切片时，整组原子回退原生路径，保证全 rank 数值一致
 
 ## 相关文档
 
-- [权重更新流水线优化](./update-weights-pipeline.md) — 原生 Colocate 同步流水线、通信组保留与自动 BF16 专家路由
+- [权重更新流水线优化](./update-weights-pipeline.md) — 原生 Colocate 同步流水线、通信组保留与自动专家路由
 - [全异步训练流水线](./fully-async-training.md) — Fully Async 分离式架构与 DCS 权重分发流程
 - [Hybrid 混合训练模式](./hybrid-training.md) — Hybrid 架构下复用 DCS 与 Shard P2P 同步权重
 - [权重同步参数过滤](./weight-sync-filter.md) — 冻结 Qwen PLE 大表的权重省传配置

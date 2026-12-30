@@ -4,25 +4,16 @@
 
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from weakref import ref
 
 import pytest
+import torch
 
+from relax.backends.megatron.weight_update import update_weight_from_tensor as module
 from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 
 
-@pytest.fixture
-def module():
-    pytest.importorskip("megatron.core", reason="tensor weight updates require Megatron Core", exc_type=ImportError)
-    pytest.importorskip(
-        "sglang.srt.utils", reason="tensor weight updates require SGLang serialization", exc_type=ImportError
-    )
-    from relax.backends.megatron.weight_update import update_weight_from_tensor
-
-    return update_weight_from_tensor
-
-
-def test_cpu_snapshot_recovery_reconnects_after_receiver_loses_fence(module, monkeypatch):
-
+def test_cpu_snapshot_recovery_reconnects_after_receiver_loses_fence(monkeypatch):
     updater = object.__new__(module.UpdateWeightFromTensor)
     updater.args = SimpleNamespace(
         rollout_num_gpus_per_engine=1,
@@ -59,7 +50,7 @@ def test_cpu_snapshot_recovery_reconnects_after_receiver_loses_fence(module, mon
 
 
 @pytest.mark.parametrize("failure", [False, True, "exception"])
-def test_routed_ipc_wait_checks_receiver_results(module, failure):
+def test_routed_ipc_wait_checks_receiver_results(failure):
     updater = object.__new__(module.UpdateWeightFromTensor)
     updater._route_experts = True
     group = object()
@@ -88,7 +79,7 @@ def test_routed_ipc_wait_checks_receiver_results(module, failure):
         assert reduce.call_args.args[0].device.type == "cpu"
 
 
-def test_routed_ipc_empty_rank_propagates_peer_failure(module):
+def test_routed_ipc_empty_rank_propagates_peer_failure():
     updater = object.__new__(module.UpdateWeightFromTensor)
     updater._route_experts = True
     with (
@@ -105,7 +96,7 @@ def test_routed_ipc_empty_rank_propagates_peer_failure(module):
         get.assert_not_called()
 
 
-def test_legacy_ipc_wait_does_not_add_collectives(module):
+def test_legacy_ipc_wait_does_not_add_collectives():
     updater = object.__new__(module.UpdateWeightFromTensor)
     updater._route_experts = False
     with patch.object(module.ray, "get") as get, patch.object(module.dist, "all_reduce") as reduce:
@@ -119,8 +110,7 @@ def test_legacy_ipc_wait_does_not_add_collectives(module):
 @pytest.mark.parametrize("fail_load", [False, True, "conversion", "dispatch"])
 @pytest.mark.parametrize("mode", ["disabled", "colocate", "hybrid"])
 @pytest.mark.parametrize("automatic_bf16", [False, True])
-def test_routed_update_publishes_version_only_after_all_loads(module, fail_load, mode, automatic_bf16):
-
+def test_routed_update_publishes_version_only_after_all_loads(fail_load, mode, automatic_bf16):
     events = []
     engine = Mock()
     for method in (
@@ -218,10 +208,7 @@ def test_routed_update_publishes_version_only_after_all_loads(module, fail_load,
 
 
 @pytest.mark.parametrize("failure", [None, "fence", "repack"])
-def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch, failure):
-
-    import torch
-
+def test_retained_sync_drains_ipc_before_fencing_and_closing(monkeypatch, failure):
     events = []
     engine = Mock()
     data_acks = ("first_ack", "second_ack")
@@ -304,11 +291,7 @@ def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch
 
 
 @pytest.mark.parametrize("case", ["producer", "peer", "rejected_fence", "collect_failure", "peer_collect_failure"])
-def test_standard_colocate_reclaims_only_after_receiver_fence(module, monkeypatch, case):
-    from weakref import ref
-
-    import torch
-
+def test_standard_colocate_reclaims_only_after_receiver_fence(monkeypatch, case):
     rank = int(case in ("peer", "peer_collect_failure"))
     events, exported = [], []
     engine = Mock()
@@ -443,9 +426,7 @@ def test_standard_colocate_reclaims_only_after_receiver_fence(module, monkeypatc
 
 
 @pytest.mark.parametrize("shareable,source", [(True, "scratch"), (True, "live")])
-def test_native_large_bf16_singleton_can_use_export_storage(module, shareable, source):
-    import torch
-
+def test_native_large_bf16_singleton_can_use_export_storage(shareable, source):
     live = torch.arange(12, dtype=torch.bfloat16).reshape(3, 4)
     original = live.clone()
     scratch = live.clone()
@@ -462,9 +443,7 @@ def test_native_large_bf16_singleton_can_use_export_storage(module, shareable, s
 
 
 @pytest.mark.parametrize("version", [None, 3])
-def test_routed_ipc_payload_omits_uncommitted_version(module, version):
-    import torch
-
+def test_routed_ipc_payload_omits_uncommitted_version(version):
     engine = Mock()
     with (
         patch.object(module, "make_current_torch_device", return_value=torch.device("cpu")),
@@ -491,7 +470,7 @@ def test_routed_ipc_payload_omits_uncommitted_version(module, version):
         assert kwargs["weight_version"] == "3"
 
 
-def test_routed_ipc_exception_drains_all_readers_before_raising(module):
+def test_routed_ipc_exception_drains_all_readers_before_raising():
     updater = object.__new__(module.UpdateWeightFromTensor)
     updater._route_experts = True
     calls = []
@@ -508,16 +487,14 @@ def test_routed_ipc_exception_drains_all_readers_before_raising(module):
         patch.object(module.dist, "all_reduce"),
         patch.object(module.dist, "get_world_size", return_value=1),
         patch.object(module.dist, "all_gather_object", side_effect=lambda out, local, **kw: out.__setitem__(0, local)),
+        pytest.raises(RuntimeError, match="reader failed"),
     ):
-        with pytest.raises(RuntimeError, match="reader failed"):
-            updater._wait_for_ipc(["failed", "still-reading"])
+        updater._wait_for_ipc(["failed", "still-reading"])
     assert calls == [["failed", "still-reading"], "failed", "still-reading"]
 
 
 @pytest.mark.parametrize("successful_dispatches", [0, 1])
-def test_routed_ipc_dispatch_failure_preserves_submitted_readers(module, successful_dispatches):
-    import torch
-
+def test_routed_ipc_dispatch_failure_preserves_submitted_readers(successful_dispatches):
     engine = Mock()
     engine.update_weights_from_tensor.remote.side_effect = ["reader"] * successful_dispatches + [
         RuntimeError("dispatch failed")

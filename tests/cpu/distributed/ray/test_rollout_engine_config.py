@@ -5,15 +5,7 @@ dependencies."""
 
 import pytest
 
-
-try:
-    from relax.distributed.ray.rollout import EngineGroupConfig, ModelConfig
-
-    HAS_DEPS = True
-except ImportError:
-    HAS_DEPS = False
-
-pytestmark = pytest.mark.skipif(not HAS_DEPS, reason="Missing ray/sglang dependencies")
+from relax.distributed.ray.rollout import EngineGroupConfig, ModelConfig
 
 
 # ========================== EngineGroupConfig ===============================

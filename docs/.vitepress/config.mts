@@ -217,8 +217,7 @@ const config = withMermaid({
 
   base,
 
-  // Ignore dead links for source code references and placeholder pages
-  ignoreDeadLinks: true,
+  ignoreDeadLinks: 'localhostLinks',
 
   // Enable LaTeX math rendering and GitHub-style task lists
   markdown: {
@@ -272,6 +271,10 @@ const config = withMermaid({
                 { text: 'Adding an Algorithm', link: '/en/guide/adding-an-algorithm' },
                 { text: 'SFT Training', link: '/en/guide/sft-training' },
                 { text: 'Image-to-Image SFT', link: '/en/guide/i2i-sft' },
+                {
+                  text: 'SpecForge Dataset Regeneration',
+                  link: '/en/guide/specforge-regeneration',
+                },
                 { text: 'DPO Training', link: '/en/guide/dpo-training' },
                 { text: 'CPT Training', link: '/en/guide/cpt-training' },
                 { text: 'MTP Training', link: '/en/guide/mtp-rl-training' },
@@ -326,6 +329,7 @@ const config = withMermaid({
               text: 'Best Practices',
               items: [
                 { text: 'Performance Tuning', link: '/en/guide/performance-tuning' },
+                { text: 'Hot-Tuning', link: '/en/guide/hot-tuning' },
                 { text: 'Qwen3.8 QSA Backends', link: '/en/guide/qwen38-qsa' },
                 { text: 'Compiler Cache Reuse', link: '/en/guide/compiler-cache' },
                 { text: 'Asynchronous Checkpoint Saving', link: '/en/guide/async-checkpoint' },
@@ -421,6 +425,7 @@ const config = withMermaid({
                 { text: '接入新算法', link: '/zh/guide/adding-an-algorithm' },
                 { text: 'SFT 训练', link: '/zh/guide/sft-training' },
                 { text: '图像编辑 SFT', link: '/zh/guide/i2i-sft' },
+                { text: 'SpecForge 数据重生成', link: '/zh/guide/specforge-regeneration' },
                 { text: 'DPO 训练', link: '/zh/guide/dpo-training' },
                 { text: 'CPT 训练', link: '/zh/guide/cpt-training' },
                 { text: 'MTP 训练', link: '/zh/guide/mtp-rl-training' },
@@ -469,6 +474,7 @@ const config = withMermaid({
               text: '最佳实践',
               items: [
                 { text: '性能调优', link: '/zh/guide/performance-tuning' },
+                { text: '热调优', link: '/zh/guide/hot-tuning' },
                 { text: 'Qwen3.8 QSA 后端', link: '/zh/guide/qwen38-qsa' },
                 { text: '编译缓存复用', link: '/zh/guide/compiler-cache' },
                 { text: '异步 Checkpoint 保存', link: '/zh/guide/async-checkpoint' },

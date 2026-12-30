@@ -40,9 +40,8 @@ def test_cancelled_startup_stage_keeps_classification_and_resets_on_retry(runtim
     controller = startup_controller(runtime, (Roles.actor,), [])
     recovery = prepare_handoff(controller, runtime)
     startup = GlobalStartup(runtime, recovery, initialized=True)
-    with pytest.raises(asyncio.CancelledError):
-        with getattr(startup, stage)():
-            raise asyncio.CancelledError
+    with pytest.raises(asyncio.CancelledError), getattr(startup, stage)():
+        raise asyncio.CancelledError
     startup.fail(False, recovery)
     assert recovery.outcome == ("recovery_failed" if reason else None)
     if reason:
@@ -335,7 +334,7 @@ def test_actual_error_return_flows_through_restart_consume_and_training_loop(run
     observe(runtime, (Roles.actor,))
     controller.runtime_env = {}
     controller.config.use_agentic_rollout = False
-    controller._autoscaler_config = None
+    controller._autoscaler_apps = []
     controller._health_manager.stop = lambda **kwargs: None
     controller._cancel_pending_tasks = lambda: None
     controller._dispose_rollout_manager = lambda: True
@@ -526,7 +525,7 @@ def test_actual_actor_setter_sync_matches_plan_condition(fully_async, hybrid, lo
     tree = ast.parse((ROOT / "relax/components/actor.py").read_text())
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Actor")
     fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "set_rollout_manager")
-    module = ast.Module(body=ast.parse("from __future__ import annotations").body + [fn], type_ignores=[])
+    module = ast.Module(body=[*ast.parse("from __future__ import annotations").body, fn], type_ignores=[])
     namespace = {"is_offline_mode": is_offline_mode, "ray": SimpleNamespace(get=lambda value: value)}
     exec(compile(ast.fix_missing_locations(module), str(ROOT / "relax/components/actor.py"), "exec"), namespace)
     calls = []

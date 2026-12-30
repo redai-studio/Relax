@@ -1,8 +1,8 @@
-# ruff: noqa
 # Adapted from https://github.com/tile-ai/tilelang/blob/4956b5835fa554af6c03d4a6289cad44bf310869/examples/dsa_sparse_finetune/indexer_bwd.py
 import tilelang as tl
 import tilelang.language as T
 import torch
+
 
 BF16 = T.bfloat16
 FP32 = T.float32

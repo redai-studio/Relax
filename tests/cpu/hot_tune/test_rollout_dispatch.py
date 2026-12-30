@@ -1,0 +1,567 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+import asyncio
+import json
+import threading
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import httpx
+import pytest
+from fastapi import HTTPException
+
+from relax.distributed.ray.rollout import RolloutManager
+from relax.engine.rollout.sglang_rollout import _post_generation
+from relax.hot_tune.control import UpdateControl
+from relax.hot_tune.mode import configure_hot_tune
+from relax.hot_tune.rollout import prepare_rollout_updates, scheduler_options
+from relax.hot_tune.rollout.targets import CONCURRENCY_TARGET, ENGINE_TARGET, REFILL_TARGET, SYNC_TARGET, TP_TARGET
+from relax.utils import http_utils
+from relax.utils.async_utils import run
+
+
+def start(tmp_path, mode="benchmark", rollout=None, **options):
+    args = SimpleNamespace(
+        hybrid=True,
+        fully_async=True,
+        colocate=True,
+        train_backend="megatron",
+        autoscaler_config=None,
+        rollout_num_gpus=2,
+        rollout_num_gpus_per_engine=2,
+        rollout_global_dataset=True,
+        rollout_function_path="relax.engine.rollout.sglang_rollout.generate_rollout",
+        sglang_server_concurrency=3,
+        sglang_speculative_algorithm="EAGLE",
+        sglang_disable_decode_cuda_graph=False,
+        enable_mtp_training=True,
+        lora_rank=0,
+        eval_interval=None,
+        rollout_batch_size=4,
+        over_sampling_batch_size=4,
+        max_staleness=2,
+        num_rollout=10,
+        hot_tune=dict(mode=mode, directory=str(tmp_path), rollout=rollout or {}),
+    )
+    vars(args).update(options)
+    configure_hot_tune(args)
+    directory = prepare_rollout_updates(args, None)
+    manager = object.__new__(RolloutManager.__ray_metadata__.modified_class)
+    manager.args = args
+    manager._engine_lifecycle_lock = threading.RLock()
+    group = SimpleNamespace(gpu_offset=0, num_gpus_per_engine=2, engines=[object()], sglang_overrides={})
+    manager.servers = {
+        "default": SimpleNamespace(engine_groups=[group], engines=group.engines, router_ip="localhost", router_port=1)
+    }
+    manager._initialize_rollout_updates(directory)
+    return manager.rollout_updates, UpdateControl(
+        directory,
+        mode=mode,
+        rollout=args._hot_tune,
+        concurrency_limit=args.sglang_server_concurrency,
+        running_capacity=args._hot_tune.running_capacity,
+    )
+
+
+def plan(session, control, target, **candidate):
+    body = dict(target=target, candidate=candidate, expected_revision=session.snapshot()["active_revision"])
+    identifier = control.plan(body, None)["id"]
+    session.plan(identifier)
+    return control.status(identifier)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "options", "boundary"),
+    [
+        ("runtime", {}, "weight_sync"),
+        ("benchmark", {"hybrid": False, "colocate": False}, "weight_sync"),
+        (
+            "benchmark",
+            # A positive GPU budget does not mean a GenRM was configured.
+            {"hybrid": False, "fully_async": False, "genrm_num_gpus": 1, "_genrm_instances_resolved": {}},
+            "before_generation",
+        ),
+        (
+            "runtime",
+            {"debug_rollout_only": True, "hybrid": False, "fully_async": False, "colocate": False},
+            "before_generation",
+        ),
+        ("benchmark", {"train_backend": "fsdp"}, "before_generation"),
+    ],
+)
+async def test_request_limit_reaches_native_http_and_rolls_back(tmp_path, monkeypatch, mode, options, boundary):
+    session, control = start(tmp_path, mode, **options)
+    expected = {CONCURRENCY_TARGET}
+    if session.args.hybrid and boundary == "weight_sync":
+        expected.update((REFILL_TARGET, SYNC_TARGET))
+    assert set(session.targets()) == expected
+    manager = session.parallelism.manager
+    manager._training_weight_updating = True
+    active = peak = 0
+
+    async def respond(request):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+        return httpx.Response(200, json={"text": "ok", "meta_info": {}})
+
+    async def batch():
+        nonlocal peak
+        peak = 0
+        state = SimpleNamespace(abort_event=asyncio.Event())
+        await asyncio.gather(
+            *(_post_generation(manager.args, state, "http://router/generate", {}, None, False) for _ in range(6))
+        )
+        return peak
+
+    async def generate(step):
+        await session.prepare()
+        return await session.generate(lambda _: run(batch()), step)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(http_utils, "_http_client", client)
+        monkeypatch.setattr(http_utils, "_distributed_post_enabled", False)
+        assert await generate(0) == 3
+        proposal = plan(session, control, CONCURRENCY_TARGET, request_concurrency=1)
+        assert proposal["boundary"] == boundary
+        body = dict(plan_id=proposal["id"], expected_revision=0)
+        update = control.apply(body, "resize")["id"]
+        assert control.apply(body, "resize")["id"] == update
+        assert await generate(1) == 1
+        assert control.status(update)["phase"] == "applied"
+        assert ("first_rollout_id" in control.status(update)) == (boundary == "before_generation")
+        with pytest.raises(HTTPException, match="revision"):
+            control.apply(body, None)
+        rollback = control.rollback(update, dict(expected_revision=1), None)["id"]
+        assert await generate(2) == 3
+        assert control.status(rollback)["phase"] == "rolled_back"
+        assert session.snapshot()["active_revision"] == 2
+
+
+@pytest.mark.asyncio
+async def test_unanswered_rollout_plan_does_not_block_updates_or_maintenance(tmp_path, monkeypatch):
+    from ray import serve
+
+    from relax.hot_tune.api import HotTuneControl
+    from relax.hot_tune.control import load_or_create_token
+    from relax.hot_tune.lifecycle import RoleLifecycle
+    from relax.hot_tune.rollout.service import rollout_control
+
+    session, _ = start(tmp_path, "runtime")
+    api = HotTuneControl.func_or_class.__mro__[1](session.args._hot_tune, [], None)
+    auth = f"Bearer {load_or_create_token(tmp_path, 'runtime')}"
+    session.parallelism.manager._training_weight_updating = True
+    handle = Mock()
+    handle.get_rollout_manager.remote = AsyncMock(side_effect=TimeoutError)
+    monkeypatch.setattr(serve, "get_app_handle", lambda _: handle)
+    body = dict(target=CONCURRENCY_TARGET, candidate={"request_concurrency": 1}, expected_revision=0)
+    with pytest.raises(TimeoutError):
+        await api.plan("rollout", body, auth, "timeout")
+    control = rollout_control(session.args)
+    for target, candidate in [
+        (REFILL_TARGET, {"over_sampling_batch_size": 3}),
+        (SYNC_TARGET, {"update_weights_interval": 3}),
+    ]:
+        invalid = dict(body, target=target, candidate=candidate)
+        with pytest.raises(HTTPException) as error:
+            await api.plan("rollout", invalid, auth, "invalid")
+        assert error.value.status_code == 409
+        with pytest.raises(HTTPException) as error:
+            control.plan(invalid, "invalid")
+        assert error.value.status_code == 409
+    interrupted = control.plan(body, "legacy")["id"]
+    RoleLifecycle(session.directory).reserve("rollout", "stop", 0, plan=True)
+    assert control.plan(body, "legacy")["id"] == interrupted
+    proposal = plan(session, control, CONCURRENCY_TARGET, request_concurrency=1)
+    update = control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)
+    await session.prepare()
+    assert control.status(update["id"])["phase"] == "applied"
+
+
+@pytest.mark.asyncio
+async def test_retry_redelivers_interrupted_apply(tmp_path, monkeypatch):
+    from relax.hot_tune import control as inbox
+
+    session, control = start(tmp_path, "runtime")
+    session.parallelism.manager._training_weight_updating = True
+    proposal = plan(session, control, CONCURRENCY_TARGET, request_concurrency=1)
+    body = dict(plan_id=proposal["id"], expected_revision=0)
+    publish = inbox.publish_json
+
+    def interrupt(path, value):
+        if path.name == "pending.json":
+            raise OSError("delivery failed")
+        publish(path, value)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(inbox, "publish_json", interrupt)
+        with pytest.raises(OSError, match="delivery failed"):
+            control.apply(body, "resize")
+    update = control.apply(body, "resize")["id"]
+    await session.prepare()
+    assert control.status(update)["phase"] == "applied"
+    assert session.parallelism.concurrency == 1
+    assert control.apply(body, "resize")["id"] == update
+    await session.prepare()
+    assert session.snapshot()["active_revision"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_write", ["state", "receipt"])
+async def test_interrupted_commit_never_reports_an_uncommitted_revision(tmp_path, monkeypatch, failed_write):
+    from relax.hot_tune import state
+
+    session, control = start(tmp_path, "runtime")
+    session.parallelism.manager._training_weight_updating = True
+    proposal = plan(session, control, CONCURRENCY_TARGET, request_concurrency=1)
+    update = control.apply(dict(plan_id=proposal["id"], expected_revision=0), "resize")["id"]
+    target = (
+        session.state.path if failed_write == "state" else state.request_file(control.directory, update, "receipt")
+    )
+    replace = state.os.replace
+
+    def interrupt(source, destination):
+        if destination == target and state.read_json(source).get("active_revision") == 1:
+            raise OSError("commit interrupted")
+        replace(source, destination)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(state.os, "replace", interrupt)
+        with pytest.raises(OSError, match="commit interrupted"):
+            await session.prepare()
+    if failed_write == "state":
+        assert control.status(update)["phase"] != "applied"
+    session.close()
+    receipt = control.status(update)
+    if failed_write == "state":
+        assert receipt["phase"] == "failed"
+        assert session.snapshot()["active_revision"] == 0
+    else:
+        assert receipt["phase"] == "applied"
+        assert receipt["active_revision"] == session.snapshot()["active_revision"] == 1
+
+
+@pytest.mark.asyncio
+async def test_rollout_close_preserves_commit_that_wins_the_lock(tmp_path, monkeypatch):
+    session, control = start(tmp_path, "runtime")
+    session.parallelism.manager._training_weight_updating = True
+    proposal = plan(session, control, CONCURRENCY_TARGET, request_concurrency=1)
+    update = control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)
+    session._admit()
+    await session.parallelism.resize_dispatch(1)
+    locked = session.state.locked
+
+    def commit_first():
+        monkeypatch.setattr(session.state, "locked", locked)
+        session._finish("applied")
+        return locked()
+
+    monkeypatch.setattr(session.state, "locked", commit_first)
+    session.close()
+    receipt = control.status(update["id"])
+    assert receipt["phase"] == "applied" and receipt["candidate"] == {"request_concurrency": 1}
+    assert session.snapshot()["closed"] and session.snapshot()["active_revision"] == 1
+
+
+@pytest.mark.asyncio
+async def test_eval_shares_dispatch_budget_but_ignores_training_abort(tmp_path, monkeypatch):
+    session, control = start(tmp_path, "runtime")
+    manager = session.parallelism.manager
+    manager._training_weight_updating = True
+    manager.args.eval_function_path = manager.args.rollout_function_path
+    manager.args.disable_eval_async_judge = True
+    manager.data_source = manager.data_system_client = None
+    manager._begin_generation = AsyncMock()
+    manager.health_monitoring_resume = Mock()
+    manager.submit_eval_result = AsyncMock()
+    proposal = plan(session, control, CONCURRENCY_TARGET, request_concurrency=1)
+    control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)
+    await session.prepare()
+    gate = session.parallelism.dispatch
+    assert gate.capacity == 1
+    sent = []
+
+    async def respond(request):
+        sent.append(request.url.path)
+        return httpx.Response(200, json={"text": "ok", "meta_info": {}})
+
+    async def evaluate():
+        abort = asyncio.Event()
+        assert await gate.acquire(abort)
+        abort.set()
+        state = SimpleNamespace(abort_event=abort)
+        started = asyncio.Event()
+
+        async def request():
+            started.set()
+            await _post_generation(manager.args, state, "http://router/generate", {}, None, True)
+
+        task = asyncio.create_task(request())
+        try:
+            await started.wait()
+            assert not sent and not task.done()
+        finally:
+            gate.release()
+            await asyncio.wait_for(task, timeout=2)
+        return {}
+
+    manager.eval_generate_rollout = lambda *args, **kwargs: run(evaluate())
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(http_utils, "_http_client", client)
+        monkeypatch.setattr(http_utils, "_distributed_post_enabled", False)
+        await manager.eval(0)
+    assert sent == ["/generate"]
+
+
+@pytest.mark.asyncio
+async def test_runtime_scheduler_changes_only_reserved_limit_without_replacing_engines(tmp_path, monkeypatch):
+    session, control = start(
+        tmp_path,
+        "runtime",
+        rollout={"running_capacity": 8},
+        sglang_speculative_algorithm=None,
+        sglang_max_running_requests=4,
+    )
+    pool = session.parallelism
+    pool.manager._training_weight_updating = True
+    server = pool.server
+    engine = SimpleNamespace(get_url=SimpleNamespace(remote=AsyncMock(return_value="http://worker")))
+    server.engines[0] = engine
+    assert control.snapshot(session.snapshot())["targets"][ENGINE_TARGET] == ["max_running_requests"]
+    for candidate in ({"max_running_requests": 9}, {"max_running_requests": 5, "chunked_prefill_size": 64}):
+        with pytest.raises(HTTPException) as exc:
+            plan(session, control, ENGINE_TARGET, **candidate)
+        assert exc.value.status_code == 409
+    assert session.snapshot()["active_revision"] == 0
+
+    # Only the external SGLang admin endpoint is simulated. Exercise drain, readback and undo.
+    limits = [4]
+
+    async def admin(request):
+        if request.method == "POST":
+            limits.append(json.loads(request.content)["server_args"]["relax_autotune_running_limit"])
+            if limits[-1] == 6:
+                raise httpx.ReadTimeout("Lost acknowledgement after applying the new limit")
+            return httpx.Response(200, json=[True])
+        state = {
+            "relax_autotune_running_capacity": 8,
+            "relax_autotune_capture_bs": [1, 4, 8],
+            "effective_max_running_requests_per_dp": limits[-1],
+        }
+        return httpx.Response(200, json={"internal_states": [state]})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(admin), **kw))
+    proposal = plan(session, control, ENGINE_TARGET, max_running_requests=7)
+    update = control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)
+    await session.prepare()
+    assert control.status(update["id"])["phase"] == "applied"
+    undo = control.rollback(update["id"], dict(expected_revision=1), None)
+    await session.prepare()
+    assert control.status(undo["id"])["phase"] == "rolled_back"
+    assert limits == [4, 7, 4]
+    proposal = plan(session, control, ENGINE_TARGET, max_running_requests=6)
+    failed = control.apply(dict(plan_id=proposal["id"], expected_revision=2), None)
+    await session.prepare()
+    assert control.status(failed["id"])["phase"] == "recovered"
+    assert limits[-2:] == [6, 4]
+    assert server.engines == [engine] and session.snapshot()["layout"] == [{"gpu_offset": 0, "tp": 2, "replicas": 1}]
+
+    async def dispatch():
+        assert await pool.dispatch.acquire(None)
+        pool.dispatch.release()
+
+    await asyncio.wait_for(asyncio.wrap_future(asyncio.run_coroutine_threadsafe(dispatch(), pool.generation_loop)), 2)
+
+
+def test_replaying_rebuilt_engine_can_exceed_original_reservation(tmp_path):
+    session, _ = start(tmp_path)
+    args = session.args
+    args.sglang_speculative_algorithm = None
+    args.hot_tune["rollout"]["running_capacity"] = 16
+    args.sglang_max_running_requests = 24
+    configure_hot_tune(args)
+    with pytest.raises(ValueError, match="initial limit"):
+        prepare_rollout_updates(args, None)
+    args._resume_rollout_updates = True
+    prepare_rollout_updates(args, None)
+    server_args = {"max_running_requests": args.sglang_max_running_requests}
+    assert scheduler_options(args, server_args)["running_limit"] == server_args["max_running_requests"] == 24
+
+
+def test_replayed_engine_override_can_return_to_unset_default(tmp_path):
+    from relax.hot_tune.rollout import replay_settings
+    from relax.hot_tune.rollout.parallelism import RolloutParallelism
+
+    session, _ = start(tmp_path, sglang_prefill_max_requests=None)
+    settings = {"prefill_max_requests": 8}
+    session.state.commit(0, dict(id="a" * 32, target=ENGINE_TARGET, candidate=settings))
+    manager = session.parallelism.manager
+    vars(manager.args).update(replay_settings(session.directory))
+    manager.args._rollout_engine_blocker = None
+    manager.server.engine_groups[0].sglang_overrides.update(manager.args._rollout_engine_overrides)
+    pool = RolloutParallelism(manager, [])
+    assert pool.engine_settings(settings) == settings
+    previous = {"prefill_max_requests": None}
+    pool.schedule(pool.source, revision=2, engine_settings=previous)
+    pool.overrides = pool.next_overrides
+    assert pool.engine_settings(settings) == previous
+
+
+def test_eagle_does_not_offer_engine_replacement(tmp_path):
+    session, control = start(tmp_path)
+    assert set(session.targets()) == {CONCURRENCY_TARGET, REFILL_TARGET, SYNC_TARGET}
+    refusal = plan(session, control, TP_TARGET, tp=1)
+    assert refusal["phase"] == "refused" and "EAGLE" in refusal["error"]
+    with pytest.raises(ValueError, match="EAGLE"):
+        start(tmp_path, rollout={"running_capacity": 16})
+
+
+def test_rollout_only_closes_pending_update_after_last_batch(tmp_path):
+    session, control = start(tmp_path, debug_rollout_only=True)
+    proposal = plan(session, control, CONCURRENCY_TARGET, request_concurrency=1)
+    update = control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)
+    session.close()
+    assert control.status(update["id"])["phase"] == "refused"
+    assert session.snapshot()["active_revision"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["runtime", "benchmark"])
+async def test_hybrid_refill_and_weight_sync_boundaries(tmp_path, mode):
+    session, control = start(tmp_path, mode)
+    assert set(control.snapshot(session.snapshot())["targets"]) == {CONCURRENCY_TARGET, REFILL_TARGET, SYNC_TARGET}
+    manager = session.parallelism.manager
+    manager._training_weight_updating = True
+    manager.data_source = manager.data_system_client = None
+    manager.generate_rollout = lambda args, *a, **kw: list(range(args.over_sampling_batch_size))
+
+    async def batch_size(step):
+        output = await session.generate(manager._generate_batch, step)
+        return len(output.samples)
+
+    assert await batch_size(0) == 4
+    session.report_weight_sync(0)
+    proposal = plan(session, control, REFILL_TARGET, over_sampling_batch_size=6)
+    refill = control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)
+    assert await batch_size(1) == 4
+    await session.prepare()
+    assert await batch_size(2) == 6
+    control.rollback(refill["id"], dict(expected_revision=1), None)
+    await session.prepare()
+    assert await batch_size(3) == 4
+
+    if mode == "runtime":
+        with pytest.raises(HTTPException) as error:
+            plan(session, control, SYNC_TARGET, update_weights_interval=3)
+        assert error.value.status_code == 409
+    else:
+        assert plan(session, control, SYNC_TARGET, update_weights_interval=3)["phase"] == "refused"
+    proposal = plan(session, control, SYNC_TARGET, update_weights_interval=2)
+    update = control.apply(dict(plan_id=proposal["id"], expected_revision=2), None)
+    assert session.weight_sync_due(4)
+    assert session.sync_interval == 1
+    session.report_weight_sync(4)
+    assert not session.weight_sync_due(5)
+    # W5 can fill train_7 (including any debt from train_6), but cannot start train_8.
+    assert await asyncio.wait_for(batch_size(7), timeout=2) == 4
+    entered = asyncio.Event()
+
+    async def prefetch():
+        entered.set()
+        return await batch_size(8)
+
+    waiting = asyncio.create_task(prefetch())
+    await entered.wait()
+    assert not waiting.done()
+    assert session.weight_sync_due(6)
+    session.report_weight_sync(6)
+    assert await asyncio.wait_for(waiting, timeout=2) == 4
+    session.report_weight_sync(8)
+    assert session.weight_sync_due(9)
+    control.rollback(update["id"], dict(expected_revision=3), None)
+    assert session.weight_sync_due(9)
+    session.report_weight_sync(9)
+    assert session.sync_interval == 1
+
+
+def test_hybrid_failed_cadence_commit_does_not_release_prefetch(tmp_path, monkeypatch):
+    session, control = start(tmp_path, "runtime")
+    session.report_weight_sync(0)
+    proposal = plan(session, control, SYNC_TARGET, update_weights_interval=2)
+    control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)
+    assert session.weight_sync_due(1)
+    monkeypatch.setattr(session.state, "commit", Mock(side_effect=OSError("write failed")))
+    with pytest.raises(OSError, match="write failed"):
+        session.report_weight_sync(1)
+    assert session.sync_interval == 1
+    assert not session.generation_ready(4)
+
+
+def test_hybrid_weight_sync_keeps_scheduled_evaluations(tmp_path):
+    from relax.engine.rollout.eval_overlap import wait_for_scheduled_eval
+
+    session, control = start(
+        tmp_path,
+        eval_interval=2,
+        eval_prompt_data=["math", "data"],
+        eval_rollout_start_ratio=1.0,
+        num_rollout_per_epoch=5,
+    )
+    proposal = plan(session, control, SYNC_TARGET, update_weights_interval=2)
+    control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)
+    assert session.weight_sync_due(0)
+    session.report_weight_sync(0)
+    assert wait_for_scheduled_eval(session.args, 1) and session.weight_sync_due(1)
+    session.report_weight_sync(1)
+    assert not session.weight_sync_due(2)
+    session.report_weight_sync(3)
+    assert wait_for_scheduled_eval(session.args, 4) and session.weight_sync_due(4)
+
+
+@pytest.mark.asyncio
+async def test_hybrid_rollout_offload_keeps_per_step_weight_reload(tmp_path):
+    session, control = start(tmp_path, offload_rollout=True, sglang_speculative_algorithm=None)
+    assert SYNC_TARGET not in session.targets()
+    assert plan(session, control, SYNC_TARGET, update_weights_interval=2)["phase"] == "refused"
+    assert plan(session, control, CONCURRENCY_TARGET, request_concurrency=1)["phase"] == "planned"
+
+    async def prefetch(rollout_id, entered):
+        entered.set()
+        await session.before_generation(rollout_id)
+
+    await session.before_generation(0)
+    for step in range(2):
+        entered = asyncio.Event()
+        pending = asyncio.create_task(prefetch(step + 1, entered))
+        await entered.wait()
+        assert not pending.done()
+        session.report_weight_sync(step)
+        await asyncio.wait_for(pending, timeout=2)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"use_opd": True},
+        {"use_critic": True},
+        {"lora_rank": 8},
+        {"sglang_api_key": "test"},
+        {"eval_interval": 1},
+        {"offload_train": True},
+        {"sglang_enable_dp_attention": True},
+    ],
+)
+def test_engine_constraints_leave_dispatch_available(tmp_path, options):
+    session, control = start(tmp_path, sglang_speculative_algorithm=None, **options)
+    assert TP_TARGET not in session.targets()
+    assert plan(session, control, CONCURRENCY_TARGET, request_concurrency=1)["phase"] == "planned"
+
+
+@pytest.mark.parametrize("option", ["custom_generate_function_path", "use_agentic_rollout", "use_distributed_post"])
+def test_dispatch_requires_native_request_path(tmp_path, option):
+    with pytest.raises(ValueError, match=option):
+        start(tmp_path, **{option: True})

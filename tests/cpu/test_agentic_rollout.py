@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import sys
 import time
@@ -9,15 +10,19 @@ from argparse import Namespace
 from collections import deque
 from contextlib import asynccontextmanager
 from functools import partial
-from pathlib import Path
 from threading import Event
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import UUID
 
 import httpx
 import numpy as np
 import pytest
+import torch
+from jinja2 import Template
+from ray import cloudpickle, serve
+from ray.exceptions import ActorUnavailableError
 
 from relax.agentic.observability import SessionObservation, ShardTrajectoryRecorder
 from relax.agentic.pipeline import (
@@ -29,6 +34,7 @@ from relax.agentic.pipeline import (
     TrainingFieldArtifact,
 )
 from relax.agentic.pipeline import runtime as runtime_mod
+from relax.agentic.pipeline import transfer as transfer_mod
 from relax.agentic.pipeline.prepare import PrepareDomain
 from relax.agentic.pipeline.reward import RewardDomain
 from relax.agentic.pipeline.runtime import (
@@ -58,10 +64,32 @@ from relax.agentic.session.service import (
     _SessionResultCell,
 )
 from relax.agentic.session.state import InflightRequest, RequestKind, SessionForest, check_messages
+from relax.distributed.replay_manager import ReplayConfig, replay_data_manager
+from relax.distributed.replay_manager.backend import sglang
+from relax.distributed.replay_manager.backend.megatron import consumer_batch_layout
+from relax.distributed.replay_manager.backend.mm_sglang import META_FIELD, captures_request
+from relax.distributed.replay_manager.backend.sglang import _wire_ref
+from relax.distributed.replay_manager.consumer import ConsumerLayerReader, ConsumerTensorCache
+from relax.distributed.replay_manager.core import ReplayInventory, ReplayManager
+from relax.distributed.replay_manager.mm_embedding import MMPublisher, read_mm_embedding, release_media_entries
+from relax.distributed.replay_manager.ref_data import REFERENCE_FIELD, ReplayRef, moe_route_spans
+from relax.distributed.replay_manager.storage import TQReplayStorage
 from relax.engine.lora_versions.manager import SessionKey
+from relax.engine.rollout.base_types import RolloutFnTrainOutput
+from relax.utils import http_utils, tracing, utils
+from relax.utils.genrm_client import GenRMClient
+from relax.utils.http_utils import post_observation
+from relax.utils.opd.opd_main_worker import LogprobResponse
 from relax.utils.types import Sample
+from relax.utils.utils import post_process_rewards
+from tests.cpu.agentic.test_eager_session_generation import harness
+from tests.cpu.distributed.replay_manager.test_reference import MemoryBody
 from tests.cpu.engine.lora_versions.test_manager import publish
 from tests.cpu.engine.lora_versions.test_runtime import host_with_version, remote
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 # ``relax.agentic.rollout`` only needs this logging helper at import time. Keep
@@ -75,7 +103,7 @@ if _existing_rollout_module is None:
     _rollout_module_stub.get_local_rollout_manager = lambda: SimpleNamespace(training_weight_updating=False)
     sys.modules[_rollout_module_name] = _rollout_module_stub
 try:
-    from relax.agentic.rollout import AgenticResidentPipeline, _StepContext  # noqa: E402
+    from relax.agentic.rollout import AgenticResidentPipeline, _StepContext
 finally:
     if _existing_rollout_module is None:
         sys.modules.pop(_rollout_module_name, None)
@@ -159,9 +187,6 @@ async def test_reward_domain_delegates_sample_reward_to_executor(monkeypatch, ro
 
 
 async def test_resident_genrm_reports_call_once_in_completion_window(monkeypatch) -> None:
-    from relax.engine.rollout.base_types import RolloutFnTrainOutput
-    from relax.utils.genrm_client import GenRMClient
-
     args = _runtime_args(
         num_rollout=3,
         partial_rollout=True,
@@ -218,8 +243,6 @@ async def test_resident_genrm_reports_call_once_in_completion_window(monkeypatch
 
 @pytest.mark.parametrize("cancel", [False, True], ids=["across_steps", "cancel"])
 async def test_resident_teacher_tracks_original_session(monkeypatch, cancel) -> None:
-    from relax.utils.opd.opd_main_worker import LogprobResponse
-
     args = _runtime_args(
         rollout_global_dataset=True,
         use_opd=True,
@@ -519,7 +542,7 @@ class _RecordingTransferQueue:
 def _submit_batches(
     sink: _RecordingTransferQueue,
     *batches: TransferBatch,
-) -> list["asyncio.Task[None]"]:
+) -> list[asyncio.Task[None]]:
     return [
         asyncio.create_task(sink.async_put(data=groups, partition_id=partition_id, is_last=is_last))
         for partition_id, groups, is_last in batches
@@ -1369,12 +1392,6 @@ async def test_generate_without_score_centering_preserves_reserved_token_sanitiz
 
 @pytest.fixture
 def agentic_replay_store(monkeypatch):
-    from relax.distributed.replay_manager.backend import sglang
-    from relax.distributed.replay_manager.config import ReplayConfig
-    from relax.distributed.replay_manager.core import ReplayInventory, ReplayManager
-    from relax.distributed.replay_manager.storage import TQReplayStorage
-    from tests.cpu.distributed.replay_manager.test_reference import MemoryBody
-
     config = ReplayConfig(delivery="reference", run_id="a", chunk_rows=2)
     body = MemoryBody()
     inventory = ReplayInventory(config, body.delete)
@@ -1395,10 +1412,6 @@ def agentic_replay_store(monkeypatch):
     "delivery", ["success", "response-lost", "late-publication", "router-resampled", "cancelled-during-close"]
 )
 async def test_agentic_r3_handoff_by_wire_id(monkeypatch, agentic_replay_store, delivery):
-    import torch
-
-    from relax.distributed.replay_manager.backend import sglang
-
     store, inventory, body = agentic_replay_store
     adapter = _backend_adapter()
     adapter._args.use_rollout_routing_replay = True
@@ -1591,8 +1604,6 @@ async def test_duplicate_wire_id_does_not_abort_worker_owner_during_replay_clean
 async def test_generate_releases_reference_only_if_parsing_fails(
     monkeypatch, agentic_replay_store, valid_score_centering
 ) -> None:
-    from relax.distributed.replay_manager.backend.sglang import _wire_ref
-
     store, _, body = agentic_replay_store
     adapter = _backend_adapter()
     adapter._args.use_rollout_routing_replay = True
@@ -1633,11 +1644,6 @@ async def test_generate_releases_reference_only_if_parsing_fails(
 
 
 def test_session_shard_actor_class_serialization(monkeypatch) -> None:
-    from ray import cloudpickle
-
-    from relax.distributed.replay_manager import ReplayConfig, replay_data_manager
-    from relax.distributed.replay_manager.storage import TQReplayStorage
-
     # The driver opens its transport before Ray ships the class to the shard.
     store = TQReplayStorage(ReplayConfig(delivery="reference", run_id="a"))
     monkeypatch.setattr(replay_data_manager, "_store_instance", store)
@@ -1955,8 +1961,6 @@ async def test_runtime_router_publication_waits_for_every_owner(fails) -> None:
 
 @pytest.mark.parametrize("first_model_pd", [False, True])
 def test_agentic_ingress_keeps_requested_port_while_deferring_router(monkeypatch, first_model_pd) -> None:
-    from relax.agentic.session import service
-
     rollout = ModuleType("relax.distributed.ray.rollout")
     rollout._resolve_sglang_config = lambda _args: SimpleNamespace(
         models=[SimpleNamespace(has_pd_disaggregation=first_model_pd), SimpleNamespace(has_pd_disaggregation=True)]
@@ -1964,16 +1968,16 @@ def test_agentic_ingress_keeps_requested_port_while_deferring_router(monkeypatch
     endpoint = (None, None) if first_model_pd else ("ingress-router", 3131)
     rollout._start_router = MagicMock(return_value=endpoint)
     monkeypatch.setitem(sys.modules, rollout.__name__, rollout)
-    monkeypatch.setattr(service, "AdmissionCoordinator", MagicMock())
-    monkeypatch.setattr(service, "AgenticChatAPIService", MagicMock())
-    monkeypatch.setattr(service, "create_agentic_session_shards", MagicMock(return_value=()))
-    monkeypatch.setattr(service.ray, "get", lambda _ref: None)
-    monkeypatch.setattr(service.serve, "run", MagicMock())
-    monkeypatch.setattr(service, "_DEPLOYED_ADMISSION_COORDINATOR", None)
-    monkeypatch.setattr(service, "_DEPLOYED_SESSION_SHARDS", None)
+    monkeypatch.setattr(service_mod, "AdmissionCoordinator", MagicMock())
+    monkeypatch.setattr(service_mod, "AgenticChatAPIService", MagicMock())
+    monkeypatch.setattr(service_mod, "create_agentic_session_shards", MagicMock(return_value=()))
+    monkeypatch.setattr(service_mod.ray, "get", lambda _ref: None)
+    monkeypatch.setattr(service_mod.serve, "run", MagicMock())
+    monkeypatch.setattr(service_mod, "_DEPLOYED_ADMISSION_COORDINATOR", None)
+    monkeypatch.setattr(service_mod, "_DEPLOYED_SESSION_SHARDS", None)
     args = Namespace(sglang_router_ip=None, sglang_router_port=3131, train_backend="megatron")
 
-    service.deploy_agentic_chat_api_services(config=args, runtime_env={})
+    service_mod.deploy_agentic_chat_api_services(config=args, runtime_env={})
 
     rollout._start_router.assert_called_once_with(args, has_pd_disaggregation=first_model_pd, force_new=False)
     assert args.sglang_router_ip == endpoint[0]
@@ -2111,8 +2115,6 @@ async def test_request_permit_normalizes_acquire_cancellation(outcome: str) -> N
 
 
 async def test_request_permit_lost_acquire_reply_cancels_before_retry() -> None:
-    from ray.exceptions import ActorUnavailableError
-
     held = set()
     calls = []
 
@@ -2488,8 +2490,6 @@ async def test_agentic_upstream_recovery_stops_at_interrupted_cleanup(monkeypatc
 
 @pytest.mark.parametrize(("budget", "expected_sends"), [(0, 1), (None, 2), (2, 3)])
 async def test_agentic_resample_budget_exhaustion_retains_last_attempt(monkeypatch, budget, expected_sends):
-    from uuid import UUID
-
     adapter = _backend_adapter()
     if budget is not None:
         adapter._args.agentic_max_resamples = budget
@@ -2557,8 +2557,6 @@ async def test_agentic_resample_budget_does_not_restart_on_replacement_no_worker
 async def test_unconfirmed_pd_without_restart_spec_drops_group_and_releases_request_permit(
     monkeypatch, status, code, cleanup, drop
 ):
-    from relax.utils import http_utils
-
     monkeypatch.delenv("RELAX_HICACHE_ADMIN_KEY_FILE", raising=False)
     shard, group, session, ir = _router_recovery_shard()
     del shard._admission_lease, shard._sglang_request_permit
@@ -2652,11 +2650,6 @@ async def test_unconfirmed_pd_without_restart_spec_drops_group_and_releases_requ
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fail_once", [False, True])
 async def test_agentic_replay_cleanup_allows_backend_abort_while_storage_is_busy(monkeypatch, fail_once):
-    from relax.distributed.replay_manager.config import ReplayConfig
-    from relax.distributed.replay_manager.core import ReplayInventory
-    from relax.distributed.replay_manager.storage import TQReplayStorage
-    from tests.cpu.distributed.replay_manager.test_reference import MemoryBody
-
     config = ReplayConfig(delivery="reference", run_id="a", chunk_rows=8, publication_bytes=4096)
     body = MemoryBody()
     deletion_started, release = Event(), Event()
@@ -2795,11 +2788,6 @@ async def test_score_centering_reserved_tokens_survive_partial_resume_and_export
 async def _run_reasoning_request(
     parser, template, normalized, chunks, *, defaults=None, sample_kwargs=None, tool_parser=None, model_path=None
 ):
-    pytest.importorskip("sglang.srt.parser.reasoning_parser")
-    from jinja2 import Template
-
-    from tests.cpu.agentic.test_eager_session_generation import harness
-
     tokenizer = _FakeTokenizer()
     tokenizer.name_or_path = model_path
     tokenizer.chat_template = template
@@ -3344,8 +3332,6 @@ async def test_generation_failure_aborts_only_potentially_dispatched_requests(mo
 
 @pytest.mark.parametrize("fail_fast", [False, True])
 async def test_routed_generation_does_not_resend_after_ambiguous_failure(monkeypatch, fail_fast):
-    from relax.utils import http_utils
-
     adapter = _backend_adapter()
     adapter._args.use_rollout_mm_embedding_replay = True
     adapter._worker_urls = AsyncMock(return_value=["http://worker"])
@@ -3673,9 +3659,6 @@ async def test_parameter_rejection_fails_only_current_ir(monkeypatch, managed, c
 @pytest.mark.parametrize("history", [[], [100, 200]])
 @pytest.mark.parametrize("observe", [False, True])
 async def test_agentic_router_503_waits_once_without_losing_prefix(monkeypatch, tmp_path, history, observe):
-    from relax.agentic.observability import SessionObservation, ShardTrajectoryRecorder
-    from relax.utils.http_utils import post_observation
-
     shard, _group, session, ir = _router_recovery_shard()
     ir.history_rollout_token_prefix = history
     calls, sleeps = [], []
@@ -3710,7 +3693,7 @@ async def test_agentic_router_503_waits_once_without_losing_prefix(monkeypatch, 
     await task
 
     assert len(calls) == 2 and calls[0]["request_id"] == calls[1]["request_id"]
-    assert calls[0]["input_ids"] == calls[1]["input_ids"] == history + [300]
+    assert calls[0]["input_ids"] == calls[1]["input_ids"] == [*history, 300]
     assert calls[0]["sampling_params"] == calls[1]["sampling_params"] == {"max_new_tokens": 7}
     assert sleeps == [2.0]
     assert ir.pending_token_delta == [300, 7]
@@ -3949,8 +3932,6 @@ async def test_managed_session_keeps_version_across_abort_resume_and_tool_gap():
 
 
 async def test_managed_generation_transport_error_aborts_and_ends_session():
-    from relax.agentic.observability import SessionObservation
-
     shard, _group, session, ir, _host, manager = _managed_shard_session()
     session.observation = SessionObservation()
     backend = SimpleNamespace(
@@ -4120,8 +4101,6 @@ async def test_pause_abort_propagates_ordinary_error_after_finalization() -> Non
 
 @pytest.mark.asyncio
 async def test_routing_replay_preserves_routes_across_partial_attempts():
-    import base64
-
     shard, _group, session, ir = _router_recovery_shard()
     shard.args.use_rollout_routing_replay = True
     shard.args.hybrid = False
@@ -4160,18 +4139,6 @@ async def test_routing_replay_preserves_routes_across_partial_attempts():
 @pytest.mark.parametrize("cp_size,cp_rank", [(1, 0), (2, 1), pytest.param(0, 0, id="drop-before-transfer")])
 async def test_agentic_reference_r3_resumes_and_transfers_original_routes(monkeypatch, cp_size, cp_rank):
     from megatron.core import mpu
-
-    from relax.agentic.pipeline import TrainingFieldArtifact
-    from relax.agentic.pipeline import transfer as transfer_mod
-    from relax.distributed.replay_manager.backend.megatron import consumer_batch_layout
-    from relax.distributed.replay_manager.backend.sglang import _wire_ref
-    from relax.distributed.replay_manager.config import ReplayConfig
-    from relax.distributed.replay_manager.consumer import ConsumerLayerReader, ConsumerTensorCache
-    from relax.distributed.replay_manager.core import ReplayInventory, ReplayManager
-    from relax.distributed.replay_manager.ref_data import REFERENCE_FIELD, moe_route_spans
-    from relax.distributed.replay_manager.storage import TQReplayStorage
-    from relax.utils import utils
-    from tests.cpu.distributed.replay_manager.test_reference import MemoryBody
 
     config = ReplayConfig(delivery="reference", run_id="a", chunk_rows=8, publication_bytes=4096)
     body = MemoryBody()
@@ -4374,16 +4341,6 @@ def test_routing_replay_preserves_selected_session_branch():
 
 @pytest.mark.parametrize("retired", [False, True])
 async def test_agentic_media_holds_follow_selected_lineage_and_retired_responses(monkeypatch, retired):
-    import torch
-
-    from relax.distributed.replay_manager.backend.mm_sglang import META_FIELD
-    from relax.distributed.replay_manager.config import ReplayConfig
-    from relax.distributed.replay_manager.core import ReplayInventory, ReplayManager
-    from relax.distributed.replay_manager.mm_embedding import MMPublisher, read_mm_embedding, release_media_entries
-    from relax.distributed.replay_manager.ref_data import ReplayRef
-    from relax.distributed.replay_manager.storage import TQReplayStorage
-    from tests.cpu.distributed.replay_manager.test_reference import MemoryBody
-
     config = ReplayConfig(delivery="reference", run_id="a", chunk_rows=2)
     body = MemoryBody()
     inventory = ReplayInventory(config, body.delete)
@@ -4476,8 +4433,6 @@ async def test_agentic_media_holds_follow_selected_lineage_and_retired_responses
 async def test_agentic_combined_media_routing_capture_keeps_eval_and_abort_ids(
     monkeypatch, agentic_replay_store, evaluation, cancel_first
 ):
-    from relax.distributed.replay_manager.backend.mm_sglang import captures_request
-
     adapter = _backend_adapter()
     adapter._args.use_rollout_routing_replay = True
     adapter._args.use_rollout_mm_embedding_replay = True
@@ -4520,8 +4475,6 @@ async def test_agentic_combined_media_routing_capture_keeps_eval_and_abort_ids(
 
 
 def _output_ids_contract_response(raw_ids, sampled_ids, encoding, *, finish_type="stop"):
-    import base64
-
     meta = {
         "finish_reason": {"type": finish_type},
         "output_top_logprobs": [[[-1.0, token, None], [-2.0, 101, None]] for token in sampled_ids],
@@ -4643,8 +4596,6 @@ def _center_batch_rewards(_args, samples):
 
 
 def test_streaming_transfer_preserves_batch_wide_custom_reward_processing():
-    from relax.utils.utils import post_process_rewards
-
     args = _transfer_args(
         fully_async=True,
         use_dynamic_batch_size=True,
@@ -4672,9 +4623,6 @@ def test_streaming_transfer_preserves_batch_wide_custom_reward_processing():
 async def test_concurrent_agentic_backend_requests_use_their_chat_headers(monkeypatch, tmp_path):
     from rl_lens import Stage
     from rl_lens import tracing as sdk_tracing
-
-    from relax.agentic.observability import SessionObservation, ShardTrajectoryRecorder
-    from relax.utils import tracing as tracing
 
     monkeypatch.setenv("RL_LENS_ENABLED", "true")
     monkeypatch.setenv("RL_LENS_EXPORTER", "file")
@@ -4746,8 +4694,6 @@ async def test_concurrent_agentic_backend_requests_use_their_chat_headers(monkey
 
 
 async def test_chat_api_without_tracing_sends_no_trace_headers(monkeypatch) -> None:
-    from ray import serve
-
     monkeypatch.setenv("RL_LENS_ENABLED", "false")
     service_cls = service_mod.AgenticChatAPIService.func_or_class
     shard = MagicMock()

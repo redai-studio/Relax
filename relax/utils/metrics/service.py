@@ -6,7 +6,7 @@ import threading
 from argparse import Namespace
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
-from typing import Any, Dict, List, Optional, Union
+from typing import Any
 
 import wandb
 from fastapi import FastAPI, Request
@@ -19,6 +19,7 @@ from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.metrics.adapters.apprise import _AppriseAdapter
 from relax.utils.metrics.adapters.clearml import _ClearMLAdapter
+from relax.utils.metrics.adapters.swanlab import _SwanLabAdapter
 from relax.utils.metrics.adapters.tensorboard import _TensorboardAdapter
 from relax.utils.metrics.adapters.wandb import _is_offline_mode
 from relax.utils.metrics.sglang_exporter import SGLangMetricsExporter
@@ -49,14 +50,14 @@ TIMELINE_EVENTS_KEY = "__timeline_events__"
 class LogMetricRequest(BaseModel):
     step: int
     metric_name: str
-    metric_value: Union[float, int, str, dict, list[dict]]
-    tags: Optional[Dict[str, str]] = None
+    metric_value: float | int | str | dict | list[dict]
+    tags: dict[str, str] | None = None
 
 
 class LogMetricsBatchRequest(BaseModel):
     step: int
-    metrics: Dict[str, Union[float, int, str, dict, List[dict]]]
-    tags: Optional[Dict[str, str]] = None
+    metrics: dict[str, float | int | str | dict | list[dict]]
+    tags: dict[str, str] | None = None
 
 
 class ReportStepRequest(BaseModel):
@@ -64,12 +65,12 @@ class ReportStepRequest(BaseModel):
 
 
 class ClearMetricsRequest(BaseModel):
-    step: Optional[int] = None
+    step: int | None = None
 
 
 class LogErrorRequest(BaseModel):
     error_message: str
-    error_traceback: Optional[str] = None
+    error_traceback: str | None = None
 
 
 class MetricsBuffer:
@@ -79,11 +80,11 @@ class MetricsBuffer:
         self._buffer = defaultdict(list)
         self._lock = threading.Lock()
 
-    def add_metric(self, step: int, metric_name: str, metric_value: Any, tags: Optional[Dict[str, str]] = None):
+    def add_metric(self, step: int, metric_name: str, metric_value: Any, tags: dict[str, str] | None = None):
         with self._lock:
             self._buffer[step].append({"name": metric_name, "value": metric_value, "tags": tags or {}})
 
-    def get_metrics_for_step(self, step: int) -> List[Dict[str, Any]]:
+    def get_metrics_for_step(self, step: int) -> list[dict[str, Any]]:
         with self._lock:
             return self._buffer.get(step, [])
 
@@ -118,10 +119,10 @@ class MetricsService:
 
     Deployed as a Ray Serve endpoint, this service collects metrics from
     training/inference processes and forwards them to configured backends
-    (TensorBoard, W&B, ClearML) at step boundaries.
+    (TensorBoard, W&B, ClearML, SwanLab) at step boundaries.
     """
 
-    def __init__(self, healthy: Any, pg: Optional[Any], config: Namespace, role: str = "metrics") -> None:
+    def __init__(self, healthy: Any, pg: Any | None, config: Namespace, role: str = "metrics") -> None:
         self.config = config
         self.healthy = healthy
         self.role = role
@@ -130,7 +131,8 @@ class MetricsService:
         self._rollout_handle_task: asyncio.Task[Any] | None = None
         self._sglang_exporter = SGLangMetricsExporter(self._discover_sglang_engines)
         self._adapters = {}
-        self._tracking_finish_task: Optional[asyncio.Task] = None
+        self._adapter_init_errors: dict[str, str] = {}
+        self._tracking_finish_task: asyncio.Task | None = None
 
         if getattr(config, "use_tensorboard", False):
             try:
@@ -145,6 +147,14 @@ class MetricsService:
                 logger.info("ClearML adapter initialized")
             except Exception as e:
                 logger.error(f"Failed to initialize ClearML adapter: {e}")
+
+        if getattr(config, "use_swanlab", False):
+            try:
+                self._adapters["swanlab"] = _SwanLabAdapter(config)
+                logger.info("SwanLab adapter initialized")
+            except Exception as error:
+                self._adapter_init_errors["swanlab"] = f"error: initialization failed ({type(error).__name__})"
+                logger.error("Failed to initialize SwanLab adapter (%s)", type(error).__name__)
 
         if getattr(config, "notify_urls", None):
             try:
@@ -217,7 +227,7 @@ class MetricsService:
         wandb.define_metric("perf/*", step_metric="rollout/step")
 
     @app.post("/log_metric")
-    async def log_metric(self, request: LogMetricRequest) -> Dict[str, Any]:
+    async def log_metric(self, request: LogMetricRequest) -> dict[str, Any]:
         try:
             # Check if this is a timeline event
             if is_timeline_event(request.metric_value):
@@ -235,7 +245,7 @@ class MetricsService:
             return {"status": "error", "message": str(e)}
 
     @app.post("/log_metrics_batch")
-    async def log_metrics_batch(self, request: LogMetricsBatchRequest) -> Dict[str, Any]:
+    async def log_metrics_batch(self, request: LogMetricsBatchRequest) -> dict[str, Any]:
         try:
             timeline_events = []
             regular_metrics = {}
@@ -268,12 +278,12 @@ class MetricsService:
             return {"status": "error", "message": str(e)}
 
     @app.post("/report_step")
-    async def report_step(self, request: ReportStepRequest) -> Dict[str, Any]:
+    async def report_step(self, request: ReportStepRequest) -> dict[str, Any]:
         try:
             step = request.step
             metrics = self.metrics_buffer.get_metrics_for_step(step)
 
-            report_results = {}
+            report_results = dict(getattr(self, "_adapter_init_errors", {}))
 
             # Handle regular metrics reporting
             if metrics:
@@ -325,6 +335,14 @@ class MetricsService:
                         report_results["clearml"] = f"error: {e}"
                         logger.exception(f"Failed to report to ClearML: {e}")
 
+                if "swanlab" in self._adapters:
+                    try:
+                        self._adapters["swanlab"].log(data=metrics_dict, step=step)
+                        report_results["swanlab"] = "success"
+                    except Exception as error:
+                        report_results["swanlab"] = f"error: {type(error).__name__}"
+                        logger.error("Failed to report step %s to SwanLab (%s)", step, type(error).__name__)
+
                 if "apprise" in self._adapters:
                     try:
                         self._adapters["apprise"].log(data=metrics_dict, step=step)
@@ -349,7 +367,7 @@ class MetricsService:
             self.metrics_buffer.clear_step(step)
             logger.info(f"Reported {len(metrics)} metrics for step {step}")
             return {
-                "status": "success",
+                "status": "error" if report_results.get("swanlab", "success") != "success" else "success",
                 "message": f"Reported {len(metrics)} metrics for step {step}",
                 "results": report_results,
             }
@@ -358,7 +376,7 @@ class MetricsService:
             logger.error(f"Failed to report step {request.step}: {e}")
             return {"status": "error", "message": str(e)}
 
-    async def _discover_sglang_engines(self) -> Dict[str, Any]:
+    async def _discover_sglang_engines(self) -> dict[str, Any]:
         # MetricsService starts before Rollout. Resolve lazily and retry on
         # later scrapes if the application is not available yet.
         task = self._rollout_handle_task
@@ -380,7 +398,7 @@ class MetricsService:
         body = await self._sglang_exporter.scrape()
         return Response(content=body, headers={"Content-Type": CONTENT_TYPE_LATEST})
 
-    async def finish_tracking(self) -> Dict[str, Any]:
+    async def finish_tracking(self) -> dict[str, Any]:
         """Persist queued tracking events after successful training, before
         Serve exits.
 
@@ -390,17 +408,21 @@ class MetricsService:
         """
         if self._tracking_finish_task is None:
 
-            def close_backends() -> Dict[str, str]:
-                results = {}
-                for name in ("tensorboard", "clearml"):
+            def close_backends() -> dict[str, str]:
+                results = dict(getattr(self, "_adapter_init_errors", {}))
+                for name in ("tensorboard", "clearml", "swanlab"):
                     if name not in self._adapters:
                         continue
                     try:
                         self._adapters[name].finish()
                         results[name] = "success"
                     except Exception as error:
-                        results[name] = f"error: {error}"
-                        logger.exception(f"Failed to finish tracking backend {name}")
+                        if name == "swanlab":
+                            results[name] = f"error: {type(error).__name__}"
+                            logger.error("Failed to finish SwanLab (%s)", type(error).__name__)
+                        else:
+                            results[name] = f"error: {error}"
+                            logger.exception(f"Failed to finish tracking backend {name}")
                 if self._use_wandb:
                     try:
                         wandb.finish()
@@ -421,7 +443,7 @@ class MetricsService:
         }
 
     @app.get("/health")
-    async def health(self) -> Dict[str, Any]:
+    async def health(self) -> dict[str, Any]:
         """Health check endpoint for the metrics service."""
         return {
             "status": "healthy",
@@ -431,15 +453,15 @@ class MetricsService:
         }
 
     @app.get("/query_metrics")
-    async def query_metrics(self, step: Optional[int] = None) -> Dict[str, Any]:
+    async def query_metrics(self, step: int | None = None) -> dict[str, Any]:
         return {"status": "success", "message": "Metrics retrieval not fully implemented", "metrics": {}}
 
     @app.post("/clear_metrics")
-    async def clear_metrics(self, request: ClearMetricsRequest) -> Dict[str, Any]:
+    async def clear_metrics(self, request: ClearMetricsRequest) -> dict[str, Any]:
         return {"status": "success", "message": "Metrics cleared"}
 
     @app.post("/log_error")
-    async def log_error(self, request: LogErrorRequest) -> Dict[str, Any]:
+    async def log_error(self, request: LogErrorRequest) -> dict[str, Any]:
         """Log error with traceback to Apprise notification service.
 
         This endpoint is used to report runtime errors during training/inference.
@@ -466,7 +488,7 @@ class MetricsService:
             logger.error(f"Failed to send error notification: {e}")
             return {"status": "error", "message": str(e)}
 
-    def get_service_metrics(self) -> Dict[str, Any]:
+    def get_service_metrics(self) -> dict[str, Any]:
         return {
             "service": "metrics",
             "adapters_configured": list(self._adapters.keys()),

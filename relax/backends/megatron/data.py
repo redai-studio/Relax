@@ -523,6 +523,12 @@ def get_batch(
         data_iterator: Iterator providing micro-batch data.
         keys: List of keys to fetch from the iterator.
         pad_multiplier: Multiplier for padding size calculation (default: 128).
+        qkv_format: Attention layout, either packed sequences ("thd") or padded batch rows ("bshd").
+        allgather_cp: Give each CP rank a contiguous slice of the packed stream or of each batch row.
+        is_vl_model: Request unsplit inputs for vision-language models even on text-only batches.
+        pack_device: Device on which to prepack the batch. Defaults to the input tokens' device.
+        model_chunk: Pipeline chunk used to identify the output stage for sampling replay
+            and to bind replayed multimodal embeddings.
 
     Returns a dict including:
     - "tokens": torch.LongTensor of shape [1, T_padded] on the current CUDA device
@@ -994,17 +1000,14 @@ def get_batch(
         # Empty media slots on a vision-language model still count as text.
         has_media = any(multimodal_train_inputs or ())
         media_allowed = not has_media or Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS
-        text_zigzag = not allgather_cp and not (has_media or replay_mm)
-        contiguous_output = (
-            allgather_cp
-            and not cp_output_is_zigzag
-            and getattr(packed_seq_params, "cp_partition_mode", None) == "contiguous"
-        )
+        # Bridge can return document-wise zigzag rows even with allgather attention.
+        use_zigzag = cp_output_is_zigzag or not allgather_cp
+        contiguous_output = not use_zigzag and getattr(packed_seq_params, "cp_partition_mode", None) == "contiguous"
 
         if cp_size == 1:
             if media_allowed:
                 prepare_selective_logits(batch, args, packed_on_cpu=packed_on_cpu)
-        elif global_packed_thd_cp or text_zigzag:
+        elif global_packed_thd_cp or (use_zigzag and media_allowed and not replay_mm):
             prepare_selective_logits_zigzag(batch, args, cp_size, cp_rank, packed_on_cpu=packed_on_cpu)
         elif contiguous_output and media_allowed and not (use_dynamic_context_parallel or mtp_enabled or replay_mm):
             prepare_selective_logits_contiguous(batch, cp_rank, cpu_response_masks)
@@ -1500,6 +1503,8 @@ def get_data_iterator(
     model: torch.nn.Module | Sequence[torch.nn.Module],
     rollout_data: RolloutBatch,
     max_tokens_per_gpu: int | None = None,
+    *,
+    packing_strategy: str | None = None,
 ) -> tuple[list[DataIterator], list[int]]:
     """Create iterators and a micro-batch schedule for a rollout step.
 
@@ -1659,7 +1664,7 @@ def get_data_iterator(
         micro_batch_token_capacity = _get_micro_batch_token_capacity(args, _max_tokens, cp_size)
         # calculate the number of mirobatches for each step
         samples = rollout_data["total_lengths"]
-        packing_strategy = args.sft_packing_strategy
+        packing_strategy = packing_strategy or args.sft_packing_strategy
         assert len(samples) == num_local_samples
         # Bridge pads each THD document before CP splitting, including text-only
         # batches of VL models. Plan with those physical lengths as well.

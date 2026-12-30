@@ -20,12 +20,16 @@ from __future__ import annotations
 
 import math
 from functools import lru_cache
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from relax.models.generative import ArtifactTrack, resolve_sde_indices
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 
 logger = get_logger(__name__)
@@ -79,7 +83,7 @@ def qwen_image_sigmas(num_inference_steps: int, height: int, width: int) -> tupl
     if tail < 1.0:
         scale_factor = (1.0 - tail) / (1.0 - QWEN_SHIFT_TERMINAL)
         shifted = [1.0 - ((1.0 - sigma) / scale_factor) for sigma in shifted]
-    return tuple(float(sigma) for sigma in shifted) + (0.0,)
+    return (*(float(sigma) for sigma in shifted), 0.0)
 
 
 def _calculate_dynamic_mu(

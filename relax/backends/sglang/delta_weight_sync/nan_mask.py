@@ -6,9 +6,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from itertools import chain
+from typing import TYPE_CHECKING
 
 import torch
 from torch.multiprocessing.reductions import StorageWeakRef
@@ -18,6 +18,10 @@ from relax.distributed.delta_weight_sync.codec import checksum as _checksum
 from relax.distributed.delta_weight_sync.codec import unpack_bitmap
 
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
+
 def apply_flush(
     model: torch.nn.Module,
     spec: dict,
@@ -25,6 +29,7 @@ def apply_flush(
     values: torch.Tensor,
     *,
     decode_workspace: torch.Tensor | None = None,
+    reassembly: dict[str, tuple[torch.Tensor, int]] | None = None,
 ) -> None:
     """Validate checksum and apply one dense or sparse flush onto ``model``."""
     got = _checksum(positions, values)
@@ -37,7 +42,13 @@ def apply_flush(
     load_weights = model.load_weights
     encoding = spec["encoding"]
     if encoding == "dense":
-        _apply_dense(load_weights, spec["params"], values, atomic=bool(spec.get("atomic", False)))
+        _apply_dense(
+            load_weights,
+            spec["params"],
+            values,
+            atomic=bool(spec.get("atomic", False)),
+            reassembly=reassembly,
+        )
         return
 
     with _masked_copy(model):
@@ -65,13 +76,67 @@ def apply_flush(
             load_weights(chunk)
 
 
-def _apply_dense(load_weights: Callable, params: list[dict], values: torch.Tensor, *, atomic: bool = False) -> None:
-    """Apply a dense (full-coverage) flush directly without NaN masking."""
+def _reassemble_dense_slice(
+    p: dict,
+    raw_vals: torch.Tensor,
+    dtype: torch.dtype,
+    reassembly: dict[str, tuple[torch.Tensor, int]] | None,
+    *,
+    atomic: bool,
+) -> tuple[str, torch.Tensor] | None:
+    name = str(p["name"])
+    if atomic:
+        raise RuntimeError(f"Chunked dense slice not permitted inside atomic flush for {name}")
+    if reassembly is None:
+        raise RuntimeError(f"Dense slice received for {name} without reassembly state")
+    shape = tuple(int(x) for x in p["shape"])
+    total, s_start, s_end = math.prod(shape), int(p["slice_start"]), int(p["slice_end"])
+    if s_end - s_start != raw_vals.numel() or s_start < 0 or s_end > total:
+        raise RuntimeError(f"Invalid slice range [{s_start}:{s_end}] for {name} (total={total})")
+    if s_start == 0:
+        if name in reassembly:
+            raise RuntimeError(f"Duplicate chunked dense reassembly start for {name}")
+        buf, received = torch.empty(shape, dtype=dtype, device="cpu"), 0
+    else:
+        if name not in reassembly:
+            raise RuntimeError(f"Out-of-order dense slice for {name} starting at {s_start}")
+        buf, received = reassembly[name]
+        if tuple(buf.shape) != shape or buf.dtype != dtype or s_start != received:
+            raise RuntimeError(f"Dense slice mismatch for {name}: expected offset {received}, got {s_start}")
+    buf.view(-1)[s_start:s_end].copy_(raw_vals)
+    if s_end < total:
+        reassembly[name] = (buf, s_end)
+        return None
+    reassembly.pop(name, None)
+    return name, buf
+
+
+def _apply_dense(
+    load_weights: Callable,
+    params: list[dict],
+    values: torch.Tensor,
+    *,
+    atomic: bool = False,
+    reassembly: dict[str, tuple[torch.Tensor, int]] | None = None,
+) -> None:
+    """Apply a dense (full-coverage or chunked-reassembly) flush without NaN
+    masking."""
     chunk: list[tuple[str, torch.Tensor]] = []
     chunk_bytes = 0
     for p in params:
         dtype = getattr(torch, p["dtype"])
-        t = values[p["val_start"] : p["val_end"]].to(dtype).view(p["shape"])
+        raw_vals = values[p["val_start"] : p["val_end"]].to(dtype)
+        if "slice_start" in p:
+            done = _reassemble_dense_slice(p, raw_vals, dtype, reassembly, atomic=atomic)
+            if done is not None:
+                if chunk:
+                    load_weights(chunk)
+                    chunk, chunk_bytes = [], 0
+                load_weights([done])
+                del done
+            continue
+
+        t = raw_vals.view(p["shape"])
         nbytes = t.numel() * t.element_size()
         if not atomic and chunk and chunk_bytes + nbytes > CHUNK_BYTES:
             load_weights(chunk)
