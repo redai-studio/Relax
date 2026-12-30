@@ -3810,7 +3810,7 @@ index b0a2eb8..e4d75e6 100644
              return None  # Only PP0 owns the caller and its deadline.
          if self._pending is not None:
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-index 75602c0..07581d8 100644
+index 75602c0..517b613 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
 +++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
 @@ -20,8 +20,8 @@ from typing import (
@@ -4037,7 +4037,7 @@ index 75602c0..07581d8 100644
  
          if GPU_MEMORY_TYPE_KV_CACHE in tags:
              if scheduler is not None:
-@@ -542,69 +664,240 @@ class SchedulerWeightUpdaterManager:
+@@ -542,69 +664,237 @@ class SchedulerWeightUpdaterManager:
                      queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
                      if queue is not None:
                          queue.release_memory_occupation()
@@ -4060,9 +4060,6 @@ index 75602c0..07581d8 100644
 +            if offload_static_buffers():
 +                torch.get_device_module().synchronize()
              control_request_barrier()
-+            # Without buffer offload the static-state clones are still pending.
-+            if self.tp_worker.model_runner.device == "npu" and not offload_static_buffers():
-+                torch.get_device_module("npu").synchronize()
              self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
 -            self.offload_tags.add(GPU_MEMORY_TYPE_WEIGHTS)
 +            if offload_static_buffers():
@@ -4319,10 +4316,15 @@ index 75602c0..07581d8 100644
  
      def check_weights(self, recv_req: CheckWeightsReqInput):
          try:
-@@ -672,6 +965,16 @@ def _is_later_dp_replica() -> bool:
+@@ -672,15 +962,33 @@ def _is_later_dp_replica() -> bool:
  
  
  def _export_static_state(model):
+-    return dict(
+-        buffers=[
+-            (name, buffer.detach().clone()) for name, buffer in model.named_buffers()
+-        ]
+-    )
 +    if offload_static_buffers():
 +        return dict(
 +            buffers=[
@@ -4333,10 +4335,15 @@ index 75602c0..07581d8 100644
 +                for name, buffer in model.named_buffers()
 +            ]
 +        )
-     return dict(
-         buffers=[
-             (name, buffer.detach().clone()) for name, buffer in model.named_buffers()
-@@ -682,5 +985,11 @@ def _export_static_state(model):
++    buffers = [
++        (name, buffer.detach().clone()) for name, buffer in model.named_buffers()
++    ]
++    # Finish reading NPU buffers before the memory saver unmaps their storage.
++    if any(buffer.device.type == "npu" for _, buffer in buffers):
++        torch.get_device_module().synchronize()
++    return dict(buffers=buffers)
+
+
  def _import_static_state(model, static_params):
      with torch.inference_mode():
          self_named_buffers = dict(model.named_buffers())
