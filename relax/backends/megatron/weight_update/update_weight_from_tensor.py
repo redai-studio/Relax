@@ -756,9 +756,10 @@ class UpdateWeightFromTensor:
             return  # Local destroy completed before the remote ACK failed.
         if group is None or self._group_name != group_name:
             raise RuntimeError(f"Colocate group {group_name} is not connected, abort unconfirmed")
+        # Abort can unblock the receiver ACK while setup is still waiting.
+        self._model_update_groups = None
         group.abort()
         dist.destroy_process_group(group)
-        self._model_update_groups = None
 
     def _configure_sync_process_groups(self) -> None:
         """Retain the audited iterator's communicator closure, independently of

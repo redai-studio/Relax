@@ -1,7 +1,9 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import json
+import threading
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -434,19 +436,36 @@ def test_colocate_sender_abort_during_group_creation(monkeypatch, abort_before_a
     destroy_group = Mock()
     monkeypatch.setattr(sync.dist, "destroy_process_group", destroy_group)
 
+    waiting = threading.Event()
+    ack = threading.Event()
+
     def receive_ack(refs, **kwargs):
         if not abort_before_ack:
             raise TimeoutError("receiver ACK missing")
-        updater.abort_colocate_group("full")
+        waiting.set()
+        assert ack.wait(5)
         return [{"success": True}]
+
+    def on_abort():
+        # The receiver can acknowledge creation before NCCL abort returns.
+        ack.set()
+        with pytest.raises(RuntimeError, match="aborted during setup"):
+            connecting.result(timeout=5)
 
     monkeypatch.setattr(distributed.ray, "get", receive_ack)
     with pytest.raises(RuntimeError, match="not connected"):
         updater.abort_colocate_group("full")
-    with pytest.raises(RuntimeError, match="aborted" if abort_before_ack else "Failed to connect rollout engines"):
-        updater.connect_rollout_engines([Mock(), Mock()], None, [2, 2], [0, 0], mixed_full=sync.MixedFull(1, "full"))
-
-    if not abort_before_ack:
+    full = sync.MixedFull(1, "full")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        connecting = pool.submit(
+            updater.connect_rollout_engines, [Mock(), Mock()], None, [2, 2], [0, 0], mixed_full=full
+        )
+        if abort_before_ack:
+            assert waiting.wait(5)
+            local_group.abort.side_effect = on_abort
+        else:
+            with pytest.raises(RuntimeError, match="Failed to connect rollout engines"):
+                connecting.result(timeout=5)
         updater.abort_colocate_group("full")
     local_group.abort.assert_called_once_with()
     destroy_group.assert_called_once_with(local_group)
