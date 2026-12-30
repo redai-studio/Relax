@@ -65,15 +65,21 @@ class LoopAttention(nn.Module):
         self.v_head_dim = c.v_head_dim
         self.q_a_proj = nn.Linear(c.hidden_size, c.q_lora_rank, bias=False)
         self.q_a_layernorm = RMSNorm(c.q_lora_rank, eps=c.rms_norm_eps)
-        self.q_b_proj = ColumnParallelLinear(c.q_lora_rank, c.num_attention_heads * c.qk_head_dim, bias=False)
+        # Each attention group sees the same requests. Keep head projections and
+        # their reduction local to that group while experts span the full engine.
+        parallel = get_parallel()
+        tp = {"tp_rank": parallel.attn_tp_rank, "tp_size": parallel.attn_tp_size}
+        self.q_b_proj = ColumnParallelLinear(c.q_lora_rank, c.num_attention_heads * c.qk_head_dim, bias=False, **tp)
         self.kv_a_proj_with_mqa = nn.Linear(c.hidden_size, c.kv_lora_rank + c.qk_rope_head_dim, bias=False)
         self.kv_a_layernorm = RMSNorm(c.kv_lora_rank, eps=c.rms_norm_eps)
         self.kv_b_proj = ColumnParallelLinear(
-            c.kv_lora_rank, c.num_attention_heads * (c.qk_nope_head_dim + c.v_head_dim), bias=False
+            c.kv_lora_rank, c.num_attention_heads * (c.qk_nope_head_dim + c.v_head_dim), bias=False, **tp
         )
         # Refreshed by Glm5Next's post_load_weights, including after a bucketed RL update.
         self.w_kc = self.w_vc = None
-        self.o_proj = RowParallelLinear(c.num_attention_heads * c.v_head_dim, c.hidden_size, bias=False)
+        self.o_proj = RowParallelLinear(
+            c.num_attention_heads * c.v_head_dim, c.hidden_size, bias=False, use_dp_attention_reduce=True, **tp
+        )
         self.indexer = Indexer(c) if c.indexer_types[layer_id] == "full" else None
 
     def forward(
@@ -178,10 +184,12 @@ class LoopModel(nn.Module):
         slots = get_req_to_token_pool().req_to_token[forward_batch.req_pool_indices, :width]
         requests = []
         decode = None
-        if is_decode:
+        # A complete prompt-cache hit also extends each request by just one token.
+        counts = forward_batch.extend_seq_lens_cpu
+        if is_decode or (counts and all(n == 1 for n in counts)):
             decode = decode_slots(slots, forward_batch.seq_lens, self.window)
         else:
-            counts = forward_batch.extend_seq_lens_cpu or [1] * len(lengths)
+            counts = counts or [1] * len(lengths)
             offset = 0
             for row, count, length in zip(slots, counts, lengths, strict=True):
                 n = int(length)
