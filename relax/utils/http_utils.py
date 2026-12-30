@@ -391,10 +391,14 @@ def init_http_client(args):
     if not args.rollout_num_gpus:
         return
 
-    _client_concurrency = args.sglang_server_concurrency * args.rollout_num_gpus // args.rollout_num_gpus_per_engine
+    http_gpus = getattr(args, "_rollout_http_num_gpus", args.rollout_num_gpus)
+    _client_concurrency = args.sglang_server_concurrency * http_gpus // args.rollout_num_gpus_per_engine
     if _http_client is None:
+        # RolloutDispatchGate limits native requests across live concurrency and TP
+        # changes. A second, fixed pool limit would cap them at the startup capacity.
+        max_connections = None if getattr(args, "_rollout_update_pool", False) else _client_concurrency
         _http_client = httpx.AsyncClient(
-            limits=httpx.Limits(max_connections=_client_concurrency),
+            limits=httpx.Limits(max_connections=max_connections),
             timeout=httpx.Timeout(None),
             trust_env=False,
         )
