@@ -70,7 +70,7 @@ def parse_json_from_answer(answer_raw: str):
         json_str = processed
 
     if not json_str:
-        assert False, "No candidate JSON content extracted"
+        raise AssertionError("No candidate JSON content extracted")
 
     # Truncate any trailing text after the JSON object/array.
     if "}" in json_str:
@@ -104,7 +104,7 @@ def parse_json_from_answer(answer_raw: str):
             f"First 50 chars of cleaned content: {cleaned_str[:50]}...",
             f"Second error: {second_e!s}",
         ]
-        assert False, "\n".join(filter(None, error_msg))
+        raise AssertionError("\n".join(filter(None, error_msg)))
 
 
 def extract_rec_texts(s: str):
