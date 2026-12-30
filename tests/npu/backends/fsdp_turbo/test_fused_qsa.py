@@ -27,8 +27,17 @@ def reference(q, k, v, dout, lengths, used):
 
 
 @pytest.mark.skipif(not hasattr(torch, "npu") or not torch.npu.is_available(), reason="Requires an Ascend NPU")
-@pytest.mark.parametrize("lengths,used", [([8, 4], [4, 4]), ([5], [5])])
-def test_grouped_backward_storage_and_tail(lengths, used):
+@pytest.mark.parametrize(
+    "lengths,used,poison",
+    [
+        ([8, 4], [4, 4], None),
+        ([5], [5], None),
+        ([5, 4], [5, 4], "next_kv"),
+        ([5, 4], [5, 4], "first_dout"),
+        ([125, 4], [125, 4], "next_kv"),  # The last selected block fills a 128-row KV tile.
+    ],
+)
+def test_grouped_backward_storage_and_tail(lengths: list[int], used: list[int], poison: str | None) -> None:
     from relax.backends.fsdp_turbo.performance_ops.qsa_grouped_ascendc import binding
 
     ops = binding()
@@ -38,6 +47,14 @@ def test_grouped_backward_storage_and_tail(lengths, used):
     k = torch.randn(total, 1, dim).bfloat16()
     v = torch.randn_like(k)
     dout = torch.randn_like(q)
+    # An invalid neighboring document must not affect the clean document's gradients.
+    check = slice(0, total)
+    if poison == "next_kv":
+        k[lengths[0] :] = v[lengths[0] :] = torch.nan
+        check = slice(0, lengths[0])
+    elif poison == "first_dout":
+        dout[: lengths[0]] = torch.nan
+        check = slice(lengths[0], total)
     out, lse, expected = reference(q, k, v, dout.float(), lengths, used)
     # Plan active groups only. Query offsets still include all storage rows.
     descriptors, start = [], 0
@@ -48,7 +65,7 @@ def test_grouped_backward_storage_and_tail(lengths, used):
     starts = [start for start, n in zip(accumulate(lengths, initial=0), lengths) for _ in range(n)]
     origin = torch.tensor(starts, dtype=torch.int32)
     rows = torch.arange(total, dtype=torch.int32)
-    slots = torch.arange(3, dtype=torch.int32)
+    slots = torch.arange((max(lengths) + 3) // 4 + 1, dtype=torch.int32)
     carrier = torch.where(slots <= ((rows - origin) // 4)[:, None], origin[:, None] + slots * 4, -1)
     ids, counts, mask = ops.qsa_group_plan(
         carrier.npu(),
@@ -81,8 +98,8 @@ def test_grouped_backward_storage_and_tail(lengths, used):
         residual_block_mode=0,
     )
     torch.npu.synchronize()
-    for got, want in zip(actual, expected):
-        torch.testing.assert_close(got[:total].cpu().float(), want, atol=0.08, rtol=0.08)
+    for got, want in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got[check].cpu().float(), want[check], atol=0.08, rtol=0.08)
 
 
 @pytest.mark.skipif(not hasattr(torch, "npu") or not torch.npu.is_available(), reason="Requires an Ascend NPU")

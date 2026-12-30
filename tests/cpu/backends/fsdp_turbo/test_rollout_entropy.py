@@ -207,7 +207,7 @@ def _patch_policy_loss_eager(monkeypatch):
     from relax.backends.fsdp_turbo import model_utils as _model_utils
 
     monkeypatch.setattr(
-        _model_utils, "compute_policy_loss", _model_utils.compute_policy_loss._torchdynamo_orig_callable
+        _model_utils, "compute_policy_loss", getattr(_model_utils.compute_policy_loss, "_torchdynamo_orig_callable", _model_utils.compute_policy_loss)
     )
 
 

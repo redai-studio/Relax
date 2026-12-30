@@ -86,12 +86,14 @@ FROM base AS qwen38_train_ops
 ARG OPS_TRANSFORMER_REPO=https://gitcode.com/hw-pbclouds/ops-transformer.git
 ARG OPS_TRANSFORMER_COMMIT=9024c3735c593f9fae37f926c2cb4356ee4f07bb
 RUN python3 -m pip install --no-cache-dir build setuptools==80.10.2 wheel
+COPY docker/npu_patch/ops-transformer-qsa-grad.patch /tmp/ops-transformer-qsa-grad.patch
 RUN : "${OPS_TRANSFORMER_REPO:?OPS_TRANSFORMER_REPO must not be empty}" \
       "${OPS_TRANSFORMER_COMMIT:?OPS_TRANSFORMER_COMMIT must not be empty}" && \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     git clone --no-checkout "${OPS_TRANSFORMER_REPO}" /root/ops-transformer && \
     cd /root/ops-transformer && \
     GIT_LFS_SKIP_SMUDGE=1 git checkout --detach "${OPS_TRANSFORMER_COMMIT}" && \
+    git apply /tmp/ops-transformer-qsa-grad.patch && \
     qwen38_ops=qsa_group_plan,qsa_grouped_attention,qsa_grouped_attention_grad,text_gated_residual,text_gated_residual_grad && \
     bash build.sh --pkg --soc=ascend910_93 --vendor_name=qwen38_qsa_hc \
         --ops="${qwen38_ops},qsa_grouped_attention_metadata" -j32 && \
@@ -138,7 +140,7 @@ ARG SOC_VERSION_FOR_SGL_BUILD
 ARG NATIVE_BUILD_JOBS=24
 COPY docker/npu_patch/sgl-kernel-npu.patch /tmp/sgl-kernel-npu.patch
 # Build the Ascend 910C (A3) kernel wheels for architecture 2201.
-RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
+    source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && \
     source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh && \
     git clone https://github.com/sgl-project/sgl-kernel-npu.git /root/sgl-kernel-npu && \
@@ -376,14 +378,14 @@ RUN apt-get update && \
 COPY docker/npu_patch/megatron-bridge.patch docker/npu_patch/megatron.patch \
     docker/npu_patch/megatron-adaptor.patch docker/npu_patch/fsdpturbo.patch \
     docker/npu_patch/transformer-engine-npu.patch docker/npu_patch/sglang-npu.patch \
-    docker/npu_patch/mindspeed-shared-jit.patch docker/npu_patch/mindspeed-ops.patch \
-    docker/npu_patch/mindspeed-bridge-qwen3-vl-gdn-backend.patch /tmp/npu-patches/
+    docker/npu_patch/mindspeed.patch docker/npu_patch/mindspeed-ops.patch \
+    docker/npu_patch/mindspeed-bridge.patch /tmp/npu-patches/
 RUN git -C /root/FSDPTurbo apply /tmp/npu-patches/fsdpturbo.patch && \
     git -C /root/sglang apply /tmp/npu-patches/sglang-npu.patch && \
     git -C /root/sglang add . && git -C /root/sglang commit -m "install info" && \
-    git -C /root/MindSpeed apply /tmp/npu-patches/mindspeed-shared-jit.patch && \
+    git -C /root/MindSpeed apply /tmp/npu-patches/mindspeed.patch && \
     git -C /root/MindSpeed-Ops apply /tmp/npu-patches/mindspeed-ops.patch && \
-    git -C /root/MindSpeed-Bridge apply /tmp/npu-patches/mindspeed-bridge-qwen3-vl-gdn-backend.patch && \
+    git -C /root/MindSpeed-Bridge apply /tmp/npu-patches/mindspeed-bridge.patch && \
     cd /root/Megatron-Bridge && \
     patch -p1 < /tmp/npu-patches/megatron-bridge.patch && \
     git add . && git commit -m "adapt for Relax" && \
@@ -401,6 +403,10 @@ RUN git -C /root/FSDPTurbo apply /tmp/npu-patches/fsdpturbo.patch && \
 RUN python -m pip check && pip cache purge && \
     rm -rf /tmp/*
 
+# Shared FSDPTurbo installation path.
+ENV FSDPTURBO_ROOT=/root/FSDPTurbo
+
 # Initialize CANN for direct commands as well as interactive shells.
 ENTRYPOINT ["/bin/bash", "-c", "set -e; source /usr/local/Ascend/ascend-toolkit/set_env.sh; source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=${ATB_CXX_ABI:-1}; source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh; exec \"$@\"", "--"]
 CMD ["/bin/bash"]
+

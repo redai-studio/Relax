@@ -481,3 +481,105 @@ def test_production_manager_kv_retry_agrees_on_both_ranks(npu_comm_backend, tmp_
     import torch.multiprocessing as mp
 
     mp.spawn(_kv_retry_worker, args=(str(tmp_path / "kv-retry"), explicit), nprocs=2, join=True)
+def _backend_resume_failure_worker(rank, rendezvous):
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    dist.init_process_group(
+        "gloo",
+        init_method="file://" + rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        def gather(value):
+            values = [None, None]
+            dist.all_gather_object(values, value, group=dist.group.WORLD)
+            return values
+
+        class Backend:
+            tag = "comm"
+            handles_cuda_graph = True
+            resume_requires = {"kv_cache"}
+
+            def __init__(self):
+                self.fail_once = rank == 1
+                self.committed = False
+
+            def unsupported_reason(self):
+                return None
+
+            def agree(self, decision):
+                return all(gather(decision))
+
+            def resume(self):
+                if self.fail_once:
+                    self.fail_once = False
+                    raise RuntimeError("injected backend.resume failure on rank 1")
+
+            def commit_resume(self):
+                self.committed = True
+
+        backend = Backend()
+        with (
+            patch.object(
+                weight_updater,
+                "get_parallel",
+                lambda: SimpleNamespace(
+                    tp_group=SimpleNamespace(cpu_group=dist.group.WORLD)
+                ),
+            ),
+            patch.object(
+                weight_updater,
+                "make_sleep_comm_backend",
+                lambda **kwargs: backend,
+            ),
+            patch.object(weight_updater, "control_request_all_gather_object", gather),
+        ):
+            updater = weight_updater.SchedulerWeightUpdaterManager(
+                tp_worker=SimpleNamespace(),
+                draft_worker=None,
+                memory_saver_adapter=SimpleNamespace(
+                    resume=lambda tag: None, pause=lambda tag: None
+                ),
+                flush_cache=lambda **kwargs: True,
+                is_fully_idle=lambda **kwargs: True,
+                offload_tags={"kv_cache", "cuda_graph", "comm"},
+            )
+            request = ResumeMemoryOccupationReqInput(
+                tags=["kv_cache", "cuda_graph"]
+            )
+            first = updater.resume_memory_occupation(request)
+            first_states = gather(
+                (first.success, tuple(sorted(updater.offload_tags)), backend.committed)
+            )
+            expected_failure = (False, ("comm", "cuda_graph"), False)
+            if first_states != [expected_failure, expected_failure]:
+                raise AssertionError(
+                    f"rank {rank}: divergent first resume {first_states}"
+                )
+
+            second = updater.resume_memory_occupation(request)
+            second_states = gather(
+                (second.success, tuple(sorted(updater.offload_tags)), backend.committed)
+            )
+            if second_states != [(True, (), True), (True, (), True)]:
+                raise AssertionError(
+                    f"rank {rank}: divergent retry {second_states}"
+                )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_backend_resume_failure_returns_on_both_ranks(npu_comm_backend, tmp_path):
+    import torch.multiprocessing as mp
+
+    mp.spawn(
+        _backend_resume_failure_worker,
+        args=(str(tmp_path / "backend-resume-failure"),),
+        nprocs=2,
+        join=True,
+    )

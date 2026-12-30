@@ -2140,3 +2140,185 @@ index 6e17395..245769e 100644
          return model_mod.Qwen4ExpModelOutputWithPast(last_hidden_state=hidden, hidden_states=(hidden,))
  
  
+diff --git a/fsdp_turbo/models/deepseek/deepseek_v4/adapter.py b/fsdp_turbo/models/deepseek/deepseek_v4/adapter.py
+index 1ba973fd2837d54a0f6ee2b181e12d4914ba8cc3..80935f52dcce313186f0aa6c7c70411b7205e227 100644
+--- a/fsdp_turbo/models/deepseek/deepseek_v4/adapter.py
++++ b/fsdp_turbo/models/deepseek/deepseek_v4/adapter.py
+@@ -40,7 +40,12 @@ from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4
+ 
+ from fsdp_turbo.ops.registry import Backend
+ 
+-from .modeling import DeepseekV4ForCausalLM
++from .modeling import (
++    DeepseekV4CSACompressor,
++    DeepseekV4ForCausalLM,
++    DeepseekV4HCACompressor,
++    DeepseekV4Indexer,
++)
+ from .mtp import MultiTokenPredictionLayer
+ 
+ # Reduced 4-layer / 16-expert training profile of DeepSeek-V4-Flash.
+@@ -304,13 +309,10 @@ def materialize_deepseek_v4_model(model: nn.Module, standard_deviation: float |
+     from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
+         ROPE_INIT_FUNCTIONS,
+         DeepseekV4Attention,
+-        DeepseekV4CSACompressor,
+         DeepseekV4Experts,
+-        DeepseekV4HCACompressor,
+         DeepseekV4HashRouter,
+         DeepseekV4HyperConnection,
+         DeepseekV4HyperHead,
+-        DeepseekV4Indexer,
+         DeepseekV4RotaryEmbedding,
+         DeepseekV4TopKRouter,
+     )
+diff --git a/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py b/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py
+index 94d5c1d6e2584edea01991acbd1d91c76305d063..be7146249be82b74bb8311cd8c7f540814e665bd 100755
+--- a/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py
++++ b/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py
+@@ -56,8 +56,6 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
+     DeepseekV4RMSNorm as HFDeepseekV4RMSNorm,
+     DeepseekV4UnweightedRMSNorm as HFDeepseekV4UnweightedRMSNorm,
+     load_balancing_loss_func,
+-    DeepseekV4CSACompressor as HFDeepseekV4CSACompressor,
+-    DeepseekV4HCACompressor as HFDeepseekV4HCACompressor,
+     DeepseekV4DecoderLayer as HFDeepseekV4DecoderLayer,
+     DeepseekV4HyperConnection as HFDeepseekV4HyperConnection,
+     DeepseekV4Experts as HFDeepseekV4Experts,
+@@ -69,6 +67,19 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
+     eager_attention_forward,
+ )
+ 
++try:
++    from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
++        DeepseekV4CSACompressor as HFDeepseekV4CSACompressor,
++        DeepseekV4HCACompressor as HFDeepseekV4HCACompressor,
++    )
++    _DEEPSEEK_V4_UNIFIED_COMPRESSOR = False
++except ImportError:
++    from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4Compressor as HFDeepseekV4Compressor
++
++    HFDeepseekV4CSACompressor = HFDeepseekV4Compressor
++    HFDeepseekV4HCACompressor = HFDeepseekV4Compressor
++    _DEEPSEEK_V4_UNIFIED_COMPRESSOR = True
++
+ from fsdp_turbo.distributed.expert_parallel.dispatcher import (
+     alltoall_combine,
+     alltoall_dispatch,
+@@ -339,7 +350,7 @@ def _compress_training_key_value(
+         (key_value * gate.softmax(dim=2, dtype=torch.float32).to(key_value.dtype)).sum(dim=2)
+     )
+     positions = (torch.arange(compressed_length, device=compressed.device) * ratio).unsqueeze(0)
+-    cos, sin = compressor.rotary_emb(compressed, position_ids=positions, layer_type=compressor.rope_layer_type)
++    cos, sin = compressor.rotary_emb(compressed, position_ids=positions, layer_type=getattr(compressor, "rope_layer_type", "compress"))
+     return apply_rotary_pos_emb(compressed.unsqueeze(1), cos, sin)
+ 
+ 
+@@ -362,7 +373,7 @@ class _DeepseekV4QueryRMSNorm(HFDeepseekV4UnweightedRMSNorm):
+             with torch.inference_mode(False):
+                 scale = torch.ones(hidden_states.shape[-1], device=hidden_states.device, dtype=hidden_states.dtype)
+             self._unit_weight = scale
+-        return rms_norm(hidden_states, scale, self.eps).to(hidden_states.dtype)
++        return rms_norm(hidden_states, scale, getattr(self, "eps", self.variance_epsilon)).to(hidden_states.dtype)
+ 
+ 
+ class DeepseekV4RMSNorm(HFDeepseekV4RMSNorm):
+@@ -380,9 +391,9 @@ class DeepseekV4RMSNorm(HFDeepseekV4RMSNorm):
+ class DeepseekV4Indexer(HFDeepseekV4Indexer):
+     """PR indexer parameters with LLM fused selection and trainable KL scores."""
+ 
+-    def __init__(self, config: DeepseekV4Config) -> None:
++    def __init__(self, config: DeepseekV4Config, layer_idx: int = 0) -> None:
+         """Build stock projections and select the compressed-key RMSNorm path."""
+-        super().__init__(config)
++        super().__init__(config, layer_idx) if _DEEPSEEK_V4_UNIFIED_COMPRESSOR else super().__init__(config)
+         self.config = config
+         self.kv_norm = DeepseekV4RMSNorm(self.head_dim, config.rms_norm_eps)
+ 
+@@ -403,7 +414,13 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
+             getattr(self.config, "ops", {}).get("lightning_indexer_v2", "eager") == "ascendc"
+             and hidden_states.device.type == "npu"
+         )
+-        if kv_hidden_states is None and not fused and not return_scores and not return_indexer_inputs:
++        if (
++            not _DEEPSEEK_V4_UNIFIED_COMPRESSOR
++            and kv_hidden_states is None
++            and not fused
++            and not return_scores
++            and not return_indexer_inputs
++        ):
+             return super().forward(hidden_states, q_residual, position_ids, past_key_values, layer_idx)
+         if past_key_values is not None:
+             raise ValueError("The migrated fused/loss indexer requires full-sequence training without KV cache.")
+@@ -413,7 +430,7 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
+         compressed = _compress_training_key_value(self, prefix, overlap=True)[:, 0]
+         batch, length = hidden_states.shape[:2]
+         query = self.q_b_proj(q_residual).view(batch, length, self.num_heads, self.head_dim).transpose(1, 2)
+-        cos, sin = self.rotary_emb(hidden_states, position_ids=position_ids, layer_type=self.rope_layer_type)
++        cos, sin = self.rotary_emb(hidden_states, position_ids=position_ids, layer_type=getattr(self, "rope_layer_type", "compress"))
+         query = apply_rotary_pos_emb(query, cos, sin).transpose(1, 2)
+         topk = min(self.index_topk, compressed.shape[1])
+         if fused or return_indexer_inputs:
+@@ -469,9 +486,9 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
+ class DeepseekV4HCACompressor(HFDeepseekV4HCACompressor):
+     """Stock HCA with a mask-free full-sequence training output for sparse attention."""
+ 
+-    def __init__(self, config: DeepseekV4Config) -> None:
++    def __init__(self, config: DeepseekV4Config, layer_idx: int = 0) -> None:
+         """Assemble the stock compressor with the model-owned RMSNorm path."""
+-        super().__init__(config)
++        super().__init__(config, layer_idx) if _DEEPSEEK_V4_UNIFIED_COMPRESSOR else super().__init__(config)
+         self.kv_norm = DeepseekV4RMSNorm(self.head_dim, config.rms_norm_eps)
+ 
+     def forward(
+@@ -497,11 +514,11 @@ class DeepseekV4HCACompressor(HFDeepseekV4HCACompressor):
+ class DeepseekV4CSACompressor(HFDeepseekV4CSACompressor):
+     """Stock CSA with direct indexer output for full-sequence sparse attention."""
+ 
+-    def __init__(self, config: DeepseekV4Config) -> None:
++    def __init__(self, config: DeepseekV4Config, layer_idx: int = 0) -> None:
+         """Assemble compressor and indexer norms with shared operator dispatch."""
+-        super().__init__(config)
++        super().__init__(config, layer_idx) if _DEEPSEEK_V4_UNIFIED_COMPRESSOR else super().__init__(config)
+         self.kv_norm = DeepseekV4RMSNorm(self.head_dim, config.rms_norm_eps)
+-        self.indexer = DeepseekV4Indexer(config)
++        self.indexer = DeepseekV4Indexer(config, layer_idx)
+ 
+     def forward(
+         self,
+@@ -680,9 +697,9 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
+         self.q_b_norm = _DeepseekV4QueryRMSNorm(eps=config.rms_norm_eps)
+         self.kv_norm = DeepseekV4RMSNorm(self.head_dim, config.rms_norm_eps)
+         if self.layer_type == "compressed_sparse_attention":
+-            self.compressor = DeepseekV4CSACompressor(config)
++            self.compressor = DeepseekV4CSACompressor(config, layer_idx)
+         elif self.layer_type == "heavily_compressed_attention":
+-            self.compressor = DeepseekV4HCACompressor(config)
++            self.compressor = DeepseekV4HCACompressor(config, layer_idx)
+ 
+     def forward(
+         self,
+@@ -731,7 +748,13 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
+         )
+         positions_validated = kwargs.pop("_sparse_positions_validated", False)
+         shared_sliding_indices = kwargs.pop("_sparse_sliding_window_indices", None)
+-        if cu_seqlens is None and not sparse_attention and not needs_loss and not fused_indexer:
++        if (
++            not _DEEPSEEK_V4_UNIFIED_COMPRESSOR
++            and cu_seqlens is None
++            and not sparse_attention
++            and not needs_loss
++            and not fused_indexer
++        ):
+             return super().forward(
+                 hidden_states,
+                 position_embeddings,
+@@ -1133,7 +1156,7 @@ class DeepseekV4HyperConnection(HFDeepseekV4HyperConnection):
+             hc_mult=self.hc_mult,
+             num_iters=self.hc_sinkhorn_iters,
+             hc_eps=self.hc_eps,
+-            norm_eps=self.input_norm.eps,
++            norm_eps=getattr(self.input_norm, "eps", self.input_norm.variance_epsilon),
+         )
+         return post, comb, collapsed
+ 

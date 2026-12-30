@@ -91,7 +91,7 @@ SFT 和 GRPO 的单文档微批默认使用原生 chunk loss 前向。GRPO 在�
 docker build -f docker/Dockerfile.npu -t relax-npu:cann92 .
 ```
 
-旧路径 `docker/Dockerfile.npu_turbo` 通过相对软链接指向同一份 Dockerfile。启动时用 `--train-backend fsdp_turbo` 和 `--turbo-config` 选择 FSDPTurbo。
+?? docker/Dockerfile.npu ????????? --train-backend fsdp_turbo ? --turbo-config ?? FSDPTurbo?
 
 通过 `--load` 恢复 DCP 或 legacy checkpoint 均需 `lr_scheduler.pt`，缺少该文件的旧 checkpoint 会报错。新训练使用兼容的 HF 模型目录作为 `--hf-checkpoint`，不能直接使用 DCP 目录。
 

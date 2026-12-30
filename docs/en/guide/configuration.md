@@ -91,7 +91,7 @@ Build the shared Megatron and FSDPTurbo image from the repository root.
 docker build -f docker/Dockerfile.npu -t relax-npu:cann92 .
 ```
 
-The legacy `docker/Dockerfile.npu_turbo` path links to the same Dockerfile. Use `--train-backend fsdp_turbo` and `--turbo-config` to select FSDPTurbo at launch.
+Build from docker/Dockerfile.npu, then use --train-backend fsdp_turbo and --turbo-config to select FSDPTurbo at launch.
 
 DCP and legacy resumes with `--load` require `lr_scheduler.pt`; older checkpoints without it fail explicitly. For fresh training, use a compatible HF model with `--hf-checkpoint`, not a DCP directory.
 

@@ -1464,7 +1464,7 @@ new file mode 100644
 index 0000000..bee8932
 --- /dev/null
 +++ b/python/sglang/srt/hardware_backend/npu/sleep_comm.py
-@@ -0,0 +1,716 @@
+@@ -0,0 +1,731 @@
 +"""NPU ``comm`` memory tag: release/resume of the device HCCL communication
 +domains.
 +
@@ -2122,7 +2122,7 @@ index 0000000..bee8932
 +                "[sleep-comm] rebuilding communication domains failed on at least "
 +                f"one rank (this rank: {failure!r})."
 +            )
-+        _DESTROYED_GROUP_NAMES.clear()
++        # Commit the rebuilt-group state only after cache and graph recovery.
 +
 +        # 2. The MoE dispatchers and DeepEP must re-resolve the rebuilt comm.
 +        model_runners = self._target_model_runners()
@@ -2149,7 +2149,22 @@ index 0000000..bee8932
 +            for model_runner in model_runners:
 +                _force_eager(model_runner)
 +            _drop_spec_graphs(self.draft_worker)
-+        torch.npu.synchronize()
++        post_resume_ok = True
++        try:
++            torch.npu.synchronize()
++        except Exception:  # noqa: BLE001 - report after the rank vote
++            logger.exception("[sleep-comm] final resume synchronize failed")
++            post_resume_ok = False
++        if not _all_ranks_ok(post_resume_ok, cpu_group):
++            raise RuntimeError(
++                "[sleep-comm] communication resume failed on at least one rank"
++            )
++        if not post_resume_ok:
++            raise RuntimeError("[sleep-comm] communication resume failed locally")
++
++    def commit_resume(self) -> None:
++        """Commit the communication state after every rank resumed successfully."""
++        _DESTROYED_GROUP_NAMES.clear()
 +
 +    # -- agreement ----------------------------------------------------------
 +    def agree(self, proceed: bool) -> bool:
@@ -3003,7 +3018,7 @@ index 75602c0..6a018ae 100644
  
          if GPU_MEMORY_TYPE_KV_CACHE in tags:
              if scheduler is not None:
-@@ -542,69 +664,225 @@ class SchedulerWeightUpdaterManager:
+@@ -542,69 +664,237 @@ class SchedulerWeightUpdaterManager:
                      queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
                      if queue is not None:
                          queue.release_memory_occupation()
@@ -3257,14 +3272,26 @@ index 75602c0..6a018ae 100644
 +
 +        # Backend last: recapturing graphs needs the rebuilt comms and weights.
 +        if comm_in_tags:
++            resume_error = None
 +            try:
 +                backend.resume()
 +            except Exception as e:  # noqa: BLE001 - never kill the scheduler loop
 +                logger.exception(
 +                    "Resuming the '%s' memory occupation tag failed.", backend_tag
 +                )
-+                # Half rebuilt: leave the tag unclaimed so a retry re-runs it.
-+                return f"Resuming '{backend_tag}' failed: {e}"
++                # Keep the local failure until every rank has voted.
++                resume_error = e
++            if not backend.agree(resume_error is None):
++                if resume_error is None:
++                    return f"Resuming '{backend_tag}' failed on another rank"
++                return f"Resuming '{backend_tag}' failed: {resume_error}"
++            if resume_error is not None:
++                return f"Resuming '{backend_tag}' failed: {resume_error}"
++            # Commit only after the outer all-rank vote. If another rank failed,
++            # keep the destroyed-group state retryable on every rank.
++            commit_resume = getattr(backend, "commit_resume", None)
++            if commit_resume is not None:
++                commit_resume()
 +            applied.add(backend_tag)
 +        return None
  
@@ -3491,7 +3518,7 @@ index e0fa600d04..0d768825df 100644
 +            # BF16 Qwen4 refits omit the PLE scale. Keep its identity value
 +            # during dummy initialization, alongside the neutral FP4 scales.
 +            if name.endswith(
-+                ("weight_scale_inv", "weight_scale_2", ".ple.ple_embedding.ngram_embedding.weight_scale")
++                ("weight_scale_inv", "weight_scale_2")
 +            ):
                  param.fill_(1.0)
                  continue
