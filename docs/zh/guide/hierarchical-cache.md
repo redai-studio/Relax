@@ -96,6 +96,10 @@ CPU 缓存内容依赖模型权重。Relax 的权重同步流程会先暂停引�
 
 检查实际引擎角色、`enable_hierarchical_cache`、host 分配量，以及 `hicache_storage_backend=null`。原生生成响应可通过 `cached_tokens_details` 区分 `device` 与 `host` 命中；CPU 配置的 `storage` 应为零。零命中时详情可能为 `null`。仅看到 host pool 分配，不代表请求发生了 CPU 恢复，应结合 H2D 指标及输出正确性检查。
 
+训练与评估按导出的 Sample 汇总，两个分支共享的前缀会计入两次。device、host、storage 三层命中率与 `prefix_cache_hit_rate` 一样，都以总 prompt token 数为分母。SGLang 可能把未细分的命中上报为 device 命中。
+
+若一次请求缺少分层详情、分层之和与总命中数不符，或命中数超过 prompt 长度，Relax 将该次命中全部计入 `prefix_cache_unattributed_cached_tokens`。`prefix_cache_attribution_coverage` 表示可归因的命中占总命中的比例，零命中时省略。
+
 | 现象 | 排查方向 |
 | --- | --- |
 | 没有 CPU 命中 | 前缀仍在 GPU、长度不足 checkpoint、因权重变化失效，或请求进入另一个引擎 |

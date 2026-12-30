@@ -135,6 +135,22 @@ def _compute_prefix_cache_metrics(args: Namespace, all_samples: list[Sample]) ->
 
     metrics["prefix_cache_hit_rate"] = total_cached_tokens / total_prompt_tokens if total_prompt_tokens > 0 else 0.0
     metrics["avg_cached_tokens_per_sample"] = total_cached_tokens / num_samples
+    # Count shared ancestors once per exported sample, just like the prompt denominator.
+    device = sum(sample.prefix_cache_info.device_cached_tokens for sample in all_samples)
+    host = sum(sample.prefix_cache_info.host_cached_tokens for sample in all_samples)
+    storage = sum(sample.prefix_cache_info.storage_cached_tokens for sample in all_samples)
+    attributed = device + host + storage
+    if attributed > 0 or getattr(args, "sglang_enable_hierarchical_cache", False):
+        metrics["prefix_cache_device_cached_tokens"] = float(device)
+        metrics["prefix_cache_host_cached_tokens"] = float(host)
+        metrics["prefix_cache_unattributed_cached_tokens"] = float(max(0, total_cached_tokens - attributed))
+        metrics["prefix_cache_device_hit_rate"] = device / total_prompt_tokens if total_prompt_tokens > 0 else 0.0
+        metrics["prefix_cache_host_hit_rate"] = host / total_prompt_tokens if total_prompt_tokens > 0 else 0.0
+        if total_cached_tokens > 0:
+            metrics["prefix_cache_attribution_coverage"] = attributed / total_cached_tokens
+    if storage > 0 or getattr(args, "sglang_hicache_storage_backend", None):
+        metrics["prefix_cache_storage_cached_tokens"] = float(storage)
+        metrics["prefix_cache_storage_hit_rate"] = storage / total_prompt_tokens if total_prompt_tokens > 0 else 0.0
     return metrics
 
 

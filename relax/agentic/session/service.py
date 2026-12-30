@@ -94,7 +94,7 @@ from relax.utils.http_utils import is_router_no_available_workers
 from relax.utils.logging_utils import get_logger
 from relax.utils.megatron_peft_utils import is_lora_adapter_mode
 from relax.utils.tracing.agentic import SessionTrace
-from relax.utils.types import WeightVersionSpan
+from relax.utils.types import Sample, WeightVersionSpan
 
 
 if TYPE_CHECKING:
@@ -2069,8 +2069,9 @@ class AgenticSessionShard:
         weight_version = meta_info.get("weight_version")
         if weight_version is not None:
             request.pending_weight_version_delta.append(str(weight_version))
-        request.pending_prefix_cache_delta["cached_tokens"] += int(meta_info.get("cached_tokens", 0) or 0)
-        request.pending_prefix_cache_delta["total_prompt_tokens"] += int(meta_info.get("prompt_tokens", 0) or 0)
+        delta = request.pending_prefix_cache_delta
+        for key, value in Sample.PrefixCacheInfo.parse_meta_info(meta_info).items():
+            delta[key] = delta.get(key, 0) + value
 
     async def lease_group(self, group_id: str, rollout_id: int) -> None:
         """Move one prepared group ref into Runtime and release its IR gate."""
@@ -3756,7 +3757,7 @@ class AgenticSessionShard:
             export_metadata_patch=ir.pending_export_metadata_patch,
         )
         session.resp_state_hash_by_request_id[ir.request_id] = response_node.state_hash
-        prompt_tokens = int(ir.latest_backend_meta.get("prompt_tokens", 0))
+        prompt_tokens = Sample.PrefixCacheInfo.parse_nonnegative_int(ir.latest_backend_meta.get("prompt_tokens"))
         completion_tokens = len(ir.pending_token_delta)
         payload = {
             "request_id": ir.request_id,
