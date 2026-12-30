@@ -12947,7 +12947,7 @@ index 0000000..9440f80
 +            num_local_redundant_experts=config.moe_num_redundant_experts_per_rank,
 +            expert_fc1_numel=2 * expert_numel,
 +            expert_fc2_numel=expert_numel,
-+            max_microbatches=slots,
++            max_microbatches=slots * getattr(config, "_ultra_ep_layer_repeats", 1),
 +            weight_data_dtype=torch.bfloat16,
 +            grad_dtype=torch.float32,
 +        )

@@ -415,6 +415,10 @@ class LoopStack(GLMHybridStack):
                 return x
 
             if self.config.recompute_granularity == "full" and self.training:
+                if getattr(self.config, "moe_enable_ultraep", False):
+                    from megatron.core.transformer.moe.ultra_ep import with_checkpoint_placements
+
+                    forward_block = with_checkpoint_placements(forward_block)
                 # Only checkpoint inputs (hidden and first-pass KV) survive until replay.
                 context = torch.autograd.graph.save_on_cpu(pin_memory=True) if self.offload_inputs else nullcontext()
                 with context:

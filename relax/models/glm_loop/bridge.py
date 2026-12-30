@@ -54,6 +54,8 @@ class GlmLoopProvider(GLM5ModelProvider):
         is_sft = is_sft_mode(args)
         self._relax_training = not args.only_load_weight and (is_sft or args.loss_type == "policy_loss")
         self._relax_offload_inputs = self._relax_training and is_sft
+        # The two passes retain distinct expert placements until checkpoint replay.
+        self._ultra_ep_layer_repeats = 2
         if self._relax_training:
             from megatron.core.tensor_parallel import layers
             from megatron.core.transformer.moe import experts, fused_a2a, token_dispatcher
