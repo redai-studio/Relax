@@ -27,7 +27,7 @@ from relax.models.glm_loop.config import GlmLoopConfig, GlmLoopTextConfig
 from relax.models.glm_loop.loop import mrope_axes, routing_columns, run_loop
 from relax.models.glm_loop.sglang.attention import attend, decode_slots, rotate, select_prefix, select_slots
 from relax.models.glm_loop.sglang.cache import register_loop_pool
-from relax.models.glm_loop.sglang.decode import sparse_decode
+from relax.models.glm_loop.sglang.decode import rope_and_cache, sparse_decode
 
 
 try:
@@ -90,29 +90,25 @@ class LoopAttention(nn.Module):
         low = self.q_a_layernorm(self.q_a_proj(x))
         q = self.q_b_proj(low)[0].view(x.size(0), -1, c.qk_head_dim)
         main, rot = q.split((c.qk_nope_head_dim, c.qk_rope_head_dim), dim=-1)
-        query = torch.cat((torch.bmm(main.transpose(0, 1), self.w_kc), rotate(rot, *rope).transpose(0, 1)), dim=-1)
-        latent, rot = self.kv_a_proj_with_mqa(x).split((c.kv_lora_rank, c.qk_rope_head_dim), dim=-1)
-        kv = torch.cat((self.kv_a_layernorm(latent), rotate(rot[:, None, :], *rope).squeeze(1)), dim=-1)
-
-        # The first pass stores its index key after the compressed MLA row.
+        query = torch.bmm(main.transpose(0, 1), self.w_kc)
+        latent, k_rot = self.kv_a_proj_with_mqa(x).split((c.kv_lora_rank, c.qk_rope_head_dim), dim=-1)
         first, second = get_token_to_kv_pool().get_kv_buffer(self.layer_id)
         first, second = first.flatten(1), second.flatten(1)
-        width = kv.size(-1)
         slots = batch.out_cache_loc
-        if recurrent:
-            second[slots, :width] = kv
-        else:
-            first[slots, :width] = kv
-            if self.indexer is not None:
-                iq, ik, weights = self.indexer(x, low, rope)
-                first[slots, width:] = ik
-                if decode is not None:
-                    selected = select_slots(iq, first[:, width:], weights, decode[0], c.index_topk, batch.seq_lens)
-                else:
-                    selected = [
-                        select_prefix(iq[rows], first[ids, width:], weights[rows], causal, c.index_topk)
-                        for rows, ids, causal in requests
-                    ]
+        query = rope_and_cache(
+            query, rot, self.kv_a_layernorm(latent), k_rot, *rope, second if recurrent else first, slots
+        )
+        width = query.size(-1)
+        if not recurrent and self.indexer is not None:
+            iq, ik, weights = self.indexer(x, low, rope)
+            first[slots, width:] = ik
+            if decode is not None:
+                selected = select_slots(iq, first[:, width:], weights, decode[0], c.index_topk, batch.seq_lens)
+            else:
+                selected = [
+                    select_prefix(iq[rows], first[ids, width:], weights[rows], causal, c.index_topk)
+                    for rows, ids, causal in requests
+                ]
 
         scale = c.qk_head_dim**-0.5
         if decode is not None:

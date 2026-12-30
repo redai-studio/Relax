@@ -13,6 +13,79 @@ from torch import Tensor
 
 
 @triton.jit
+def _rope_and_cache(
+    Q,
+    QRot,
+    KV,
+    KRot,
+    Cos,
+    Sin,
+    Bank,
+    Slots,
+    Out,
+    stride_qr,
+    stride_h,
+    stride_kv,
+    stride_kr,
+    stride_bank,
+    HEADS: tl.constexpr,
+    RANK: tl.constexpr,
+    PAIRS: tl.constexpr,
+):
+    token, head = tl.program_id(0), tl.program_id(1)
+    channels = tl.arange(0, RANK)
+    pairs = tl.arange(0, PAIRS)
+    # One extra program per token writes only the MLA columns, leaving the index key intact.
+    if head == HEADS:
+        slot = tl.load(Slots + token).to(tl.int64)
+        dest = Bank + slot * stride_bank
+        latent = tl.load(KV + token * stride_kv + channels)
+        rot = KRot + token * stride_kr
+    else:
+        row = head * tl.num_programs(0) + token
+        dest = Out + row * (RANK + PAIRS * 2)
+        latent = tl.load(Q + row * RANK + channels)
+        rot = QRot + token * stride_qr + head * stride_h
+    even = tl.load(rot + 2 * pairs).to(tl.float32)
+    odd = tl.load(rot + 2 * pairs + 1).to(tl.float32)
+    cos = tl.load(Cos + token * PAIRS + pairs)
+    sin = tl.load(Sin + token * PAIRS + pairs)
+    tl.store(dest + channels, latent)
+    tl.store(dest + RANK + pairs, even * cos - odd * sin)
+    tl.store(dest + RANK + PAIRS + pairs, odd * cos + even * sin)
+
+
+def rope_and_cache(
+    q: Tensor, q_rot: Tensor, kv: Tensor, k_rot: Tensor, cos: Tensor, sin: Tensor, bank: Tensor, slots: Tensor
+) -> Tensor:
+    """Rotate Q and K, concatenate Q in head-major order, and store K at its physical cache slot."""
+    heads, tokens, rank = q.shape
+    out = q.new_empty((heads, tokens, rank + k_rot.size(-1)))
+    _rope_and_cache[(tokens, heads + 1)](
+        q,
+        q_rot,
+        kv,
+        k_rot,
+        cos,
+        sin,
+        bank,
+        slots,
+        out,
+        q_rot.stride(0),
+        q_rot.stride(1),
+        kv.stride(0),
+        k_rot.stride(0),
+        bank.stride(0),
+        heads,
+        rank,
+        cos.size(-1),
+        # Keep the original FP32 multiply and add rounding before the BF16 store.
+        enable_fp_fusion=False,
+    )
+    return out
+
+
+@triton.jit
 def _index_scores(Query, Keys, Weights, Slots, Scores, stride_k, n, HEADS: tl.constexpr, DIM: tl.constexpr):
     row = tl.program_id(0)
     col = tl.program_id(1) * 64 + tl.arange(0, 64)

@@ -52,3 +52,24 @@ def test_glm_loop_paged_topk_masks_short_rows_and_returns_physical_slots() -> No
     assert selected[0, 0] == table[0, 0] and (selected[0, 1:] == -1).all()
     torch.testing.assert_close(selected[1].sort().values, ids[:2049][ids[:2049] != 37])
     torch.testing.assert_close(selected[2].sort().values, ids[-2048:])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GLM Loop rotary cache writes require CUDA")
+def test_glm_loop_rotary_writes_only_the_selected_mla_rows() -> None:
+    from relax.models.glm_loop.sglang.attention import rotate
+    from relax.models.glm_loop.sglang.decode import rope_and_cache
+
+    torch.manual_seed(31)
+    query = torch.randn(2, 3, 512, dtype=torch.bfloat16, device="cuda")
+    q_rot = query.new_empty(3, 2, 320).normal_()[:, :, 256:]
+    kv, k_rot = query.new_empty(3, 576).normal_().split((512, 64), dim=-1)
+    angles = torch.randn(3, 1, 32, device="cuda")
+    rope = angles.cos(), angles.sin()
+    slots = torch.tensor([7, 1, 3], dtype=torch.int32, device="cuda")
+    bank = query.new_empty(8, 704).normal_()
+    expected = bank.clone()
+    expected[slots, :576] = torch.cat((kv, rotate(k_rot[:, None], *rope).squeeze(1)), dim=-1)
+    packed = torch.cat((query, rotate(q_rot, *rope).transpose(0, 1)), dim=-1)
+    actual = rope_and_cache(query, q_rot, kv, k_rot, *rope, bank, slots)
+    torch.testing.assert_close(actual, packed, rtol=0, atol=0)
+    torch.testing.assert_close(bank, expected, rtol=0, atol=0)
