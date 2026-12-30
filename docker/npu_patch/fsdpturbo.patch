@@ -2551,3 +2551,181 @@ index 636a78a..85c0053 100755
              mtp_outputs = self.mtp(
                  hidden_states=outputs.pre_norm_hidden_state,
                  input_ids=input_ids,
+diff --git a/fsdp_turbo/memory/swap/slab_arena.py b/fsdp_turbo/memory/swap/slab_arena.py
+index 3bbf51a..8635117 100644
+--- a/fsdp_turbo/memory/swap/slab_arena.py
++++ b/fsdp_turbo/memory/swap/slab_arena.py
+@@ -11,10 +11,27 @@
+ # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
++import os
+ import torch
+ from dataclasses import dataclass
+ from typing import Optional, List
+ 
++_OS_PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
++
++
++def _prefault_unpinned_cpu_buf(buf: torch.Tensor) -> None:
++    """Pre-fault every host OS page of an unpinned CPU slab once at creation.
++
++    On Ascend 910C (CANN 9.2 / torch_npu), synchronous D2H copy into freshly
++    mmap()-ed demand-paged unpinned host memory can silently leave unfaulted
++    4 KB pages zeroed under high multi-die concurrency. Touching one byte per
++    OS page preserves Linux 2 MiB THP DMA throughput while guaranteeing every
++    page (including 4 KB fallback regions) is resident and writable.
++    """
++    if buf.numel() > 0:
++        buf[::_OS_PAGE_SIZE].zero_()
++        buf[-1] = 0
++
+ 
+ # torch_npu DMA copies require the start addresses of both ends to be aligned
+ # (measured: >=128B recovers, 512B safest; odd storage_offset halves bandwidth).
+@@ -28,6 +45,8 @@ class SlabBuffer:
+         # capacity is aligned to 8 bytes so views of any dtype (fp64 / int64, etc.) fit
+         self.capacity = (capacity_bytes + 7) // 8 * 8
+         self.buf = torch.empty(self.capacity, dtype=torch.uint8, device=device, pin_memory=pin_memory)
++        if not pin_memory and self.buf.device.type == "cpu":
++            _prefault_unpinned_cpu_buf(self.buf)
+         self.used = 0  # bytes allocated so far
+         self.ref_count = 0  # reference count from the business layer
+         # oversized: a dedicated slab for a single tensor whose payload exceeds
+diff --git a/fsdp_turbo/memory/swap/swap_core.py b/fsdp_turbo/memory/swap/swap_core.py
+index 678f1b6..2208f3d 100644
+--- a/fsdp_turbo/memory/swap/swap_core.py
++++ b/fsdp_turbo/memory/swap/swap_core.py
+@@ -148,6 +148,8 @@ class SwapHandle:
+         self._cpu_buf: Optional[TensorBuffer] = None
+         self._d2h_issued = False
+         self._h2d_issued = False
++        self._d2h_inline = False
++        self._h2d_inline = False
+ 
+     def _ensure_cpu_buf(self):
+         """Lazily register the arena buffer. Only reachable from HBM_ONLY
+@@ -161,6 +163,13 @@ class SwapHandle:
+         """Free the arena buffer eagerly instead of relying on Python GC."""
+         if self._cpu_buf is None:
+             return
++        # Ensure any async D2H/H2D on this handle has finished before returning
++        # the host slice to SlabArena (which is not stream-aware and may reuse
++        # or unmap the buffer immediately).
++        if self._d2h_issued and not self._d2h_inline:
++            self._d2h_event.synchronize()
++        if self._h2d_issued and not self._h2d_inline:
++            self._h2d_event.synchronize()
+         self._cpu_arena.free(self._cpu_buf)
+         self._cpu_buf = None
+ 
+@@ -213,14 +222,15 @@ class SwapHandle:
+     def _wait_d2h(self) -> MemDelta:
+         if self._state != SwapState.D2H_IN_PROGRESS:
+             return MemDelta(0, 0)
+-        # Consume ordering settles on the calling stream; release ordering
+-        # anchors the put stream (freed blocks return to the allocation
+-        # stream's pool), never the release-time ambient.
+-        cur = torch.accelerator.current_stream()
+-        self._d2h_event.wait()
+-        if cur != self._put_stream:
+-            with torch.accelerator.stream(self._put_stream):
+-                self._d2h_event.wait()
++        if not self._d2h_inline:
++            # Consume ordering settles on the calling stream; release ordering
++            # anchors the put stream (freed blocks return to the allocation
++            # stream's pool), never the release-time ambient.
++            cur = torch.accelerator.current_stream()
++            self._d2h_event.wait()
++            if cur != self._put_stream:
++                with torch.accelerator.stream(self._put_stream):
++                    self._d2h_event.wait()
+         self.tensor = None
+         self._state = SwapState.DDR_ONLY
+         return MemDelta(hbm=-self._bytes, ddr=0)
+@@ -228,13 +238,14 @@ class SwapHandle:
+     def _wait_h2d(self) -> MemDelta:
+         if self._state != SwapState.H2D_IN_PROGRESS:
+             return MemDelta(0, 0)
+-        # Dual settle on the calling stream and the put stream, so a later
+-        # zero-cost REPLICATED eviction needs no wait of its own.
+-        cur = torch.accelerator.current_stream()
+-        self._h2d_event.wait()
+-        if cur != self._put_stream:
+-            with torch.accelerator.stream(self._put_stream):
+-                self._h2d_event.wait()
++        if not self._h2d_inline:
++            # Dual settle on the calling stream and the put stream, so a later
++            # zero-cost REPLICATED eviction needs no wait of its own.
++            cur = torch.accelerator.current_stream()
++            self._h2d_event.wait()
++            if cur != self._put_stream:
++                with torch.accelerator.stream(self._put_stream):
++                    self._h2d_event.wait()
+         # REPLICATED: both copies stay accounted until consume or HBM eviction.
+         self._state = SwapState.REPLICATED
+         return MemDelta(hbm=0, ddr=0)
+@@ -284,6 +295,19 @@ class SwapHandle:
+             return MemDelta(hbm=-self._bytes, ddr=0)
+ 
+         self._ensure_cpu_buf()
++        non_blocking = bool(getattr(self._cpu_arena, "pin_memory", False))
++        if not non_blocking:
++            with torch.accelerator.stream(self._put_stream):
++                self._put_stream.synchronize()
++                self._cpu_buf.store_from(self.tensor, non_blocking=False)
++                self._put_stream.synchronize()
++            self._d2h_inline = True
++            self._d2h_issued = True
++            self._state = SwapState.D2H_IN_PROGRESS
++            return MemDelta(hbm=0, ddr=self._bytes)
++
++        if self.tensor is not None and self.tensor.device.type != "cpu":
++            self.tensor.record_stream(self._d2h_stream)
+ 
+         # D2H is ordered after the put event, never the eviction-time ambient
+         # (an unrelated put's context may fork off before this tensor's last
+@@ -316,10 +340,30 @@ class SwapHandle:
+         # tenant's duty to order before it drops the reference). The transfer
+         # is always a 1D contiguous DMA — a non-contiguous pinned source would
+         # force torch_npu H2D through slow host-side materialization.
++        non_blocking = bool(getattr(self._cpu_arena, "pin_memory", False))
++        cur = torch.accelerator.current_stream()
++        if not non_blocking:
++            if cur != self._put_stream:
++                cur.wait_stream(self._put_stream)
++            with torch.accelerator.stream(cur):
++                landing = self._cpu_buf.prepare_landing()
++                cur.synchronize()
++                self.tensor = self._cpu_buf.load_into(landing, non_blocking=False)
++                cur.synchronize()
++            self._h2d_inline = True
++            self._h2d_issued = True
++            self._state = SwapState.H2D_IN_PROGRESS
++            return MemDelta(hbm=self._bytes, ddr=0)
++
+         with torch.accelerator.stream(self._put_stream):
+             landing = self._cpu_buf.prepare_landing()
++        if landing.device.type != "cpu":
++            landing.record_stream(self._h2d_stream)
++            landing.record_stream(cur)
+         with torch.accelerator.stream(self._h2d_stream):
+             self._h2d_stream.wait_stream(self._put_stream)
++            if cur != self._put_stream:
++                self._h2d_stream.wait_stream(cur)
+             if self._dual_stream and self._d2h_issued:
+                 self._h2d_stream.wait_event(self._d2h_event)
+             self.tensor = self._cpu_buf.load_into(landing, non_blocking=True)
+@@ -640,9 +684,9 @@ class SwapCache:
+                 saved.ready_event.record()
+             else:
+                 saved.ready_event.wait()
+-            managed = register_consumer is not None and register_consumer(saved)
+-            if not managed or not saved.handle._h2d_issued:
+-                tensor.record_stream(torch.accelerator.current_stream())
++            if register_consumer is not None:
++                register_consumer(saved)
++            tensor.record_stream(torch.accelerator.current_stream())
+         return tensor
+ 
+     def finish_shared_consumer(self, saved: SharedSwapHandle, done_event: torch.Event) -> None:
