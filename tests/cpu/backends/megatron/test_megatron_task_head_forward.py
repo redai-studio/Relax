@@ -2,9 +2,17 @@
 
 from datetime import timedelta
 
+import megatron.core.tensor_observation as observer
 import pytest
 import torch
 import torch.distributed as dist
+from megatron.core import parallel_state
+from megatron.core.models.gpt import GPTModel
+from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
+from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
+from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.transformer.spec_utils import ModuleSpec
+from megatron.core.transformer.transformer_config import TransformerConfig
 
 from relax.utils.training.ppo_utils import install_critic_value_head_in_provider
 
@@ -16,9 +24,6 @@ class _PassThroughDecoder(torch.nn.Module):
 
 @pytest.fixture
 def task_head_runtime(tmp_path):
-    observer = pytest.importorskip("megatron.core.tensor_observation")
-    from megatron.core import parallel_state
-
     dist.init_process_group(
         "gloo", init_method=(tmp_path / "rendezvous").as_uri(), rank=0, world_size=1, timeout=timedelta(seconds=20)
     )
@@ -32,13 +37,6 @@ def task_head_runtime(tmp_path):
 
 @pytest.mark.parametrize("family", ["gpt", "hybrid"])
 def test_megatron_critic_forward_observes_replicated_values(task_head_runtime, family):
-    from megatron.core.models.gpt import GPTModel
-    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
-    from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
-    from megatron.core.models.hybrid.hybrid_model import HybridModel
-    from megatron.core.transformer.spec_utils import ModuleSpec
-    from megatron.core.transformer.transformer_config import TransformerConfig
-
     config = TransformerConfig(num_layers=1, hidden_size=4, num_attention_heads=1, use_cpu_initialization=True)
     layer = get_gpt_layer_local_spec()
     model_args = dict(

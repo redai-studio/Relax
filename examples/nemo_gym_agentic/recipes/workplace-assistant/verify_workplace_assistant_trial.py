@@ -64,7 +64,7 @@ class CallbackState:
 
 
 class CallbackHandler(BaseHTTPRequestHandler):
-    server: "CallbackServer"
+    server: CallbackServer
 
     def do_POST(self) -> None:
         try:

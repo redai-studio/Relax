@@ -66,7 +66,7 @@ def trace_rollout_sample(*, args_arg: str, sample_arg: str) -> Callable[[_F], _F
                     _CURRENT_SAMPLE.reset(token)
                     trace.finish(results, error)
 
-        return cast(_F, call)
+        return cast("_F", call)
 
     return decorate
 

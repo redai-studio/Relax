@@ -9,22 +9,21 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
-
-try:
-    from relax.core import controller as controller_module
-
-    Controller = controller_module.Controller
-except (ImportError, AssertionError) as exc:
-    pytest.skip(f"relax.core.controller requires the full runtime environment: {exc}", allow_module_level=True)
+from relax.core import controller as controller_module
+from relax.core.controller import Controller
 
 
 def _controller_shell():
     controller = object.__new__(Controller)
-    with patch.object(
-        controller_module, "require_control_plane_resource", side_effect=RuntimeError("stop before runtime startup")
+    with (
+        patch.object(
+            controller_module,
+            "require_control_plane_resource",
+            side_effect=RuntimeError("stop before runtime startup"),
+        ),
+        pytest.raises(RuntimeError, match="stop before runtime startup"),
     ):
-        with pytest.raises(RuntimeError, match="stop before runtime startup"):
-            controller.__init__(SimpleNamespace(debug_train_only=False), {})
+        controller.__init__(SimpleNamespace(debug_train_only=False), {})
     controller._restart_done_event = threading.Event()
     controller._restart_lock = threading.Lock()
     controller._training_wait_done = threading.Event()
@@ -447,7 +446,7 @@ def test_forward_recovery_falls_back_before_clearing_a_final_rollout(
     monkeypatch.setattr(controller_module, "_needs_rollout_manager_setup", lambda services: False)
     monkeypatch.setattr(controller_module.ray, "get", lambda result, **kwargs: result)
     state = controller._inference_recovery = SimpleNamespace(
-        request_recovery=SimpleNamespace(remote=Mock(return_value=1)),
+        request_recovery=SimpleNamespace(remote=Mock(return_value=(False, 1))),
         snapshot=SimpleNamespace(
             remote=Mock(
                 return_value=dict(paused=True, unsafe=False, sync=False, failures={"actor_fwd": "error"}, active={})
@@ -615,6 +614,7 @@ def test_rollout_snapshot_and_eval_drain_share_one_recovery_deadline(monkeypatch
             raise EvalJudgeError("scoring failed before the controller resumed")
 
     state = controller._inference_recovery = Mock()
+    state.request_recovery.remote.return_value = (False, 1)
     state.snapshot.remote.side_effect = snapshot
     rollout = Mock()
     rollout.handle.drain_eval_judges.remote = AsyncMock(side_effect=finish_eval)

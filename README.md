@@ -56,6 +56,7 @@ ______________________________________________________________________
 
 | 📣 Updates                                                                                                                                                                                                       |
 | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **\[12/11/2026\]** 🔥 With [Hot-Tuning](docs/en/guide/hot-tuning.md), Relax can swap SFT operators and change rollout tensor parallelism without restarting the job!                                             |
 | **\[12/09/2026\]** 🚀 Added support for **Qwen4-35B-A3B** (text and vision).                                                                                                                                     |
 | **\[11/30/2026\]** 🎉 [Relax v0.2.0](https://github.com/redai-studio/Relax/releases/tag/v0.2.0) adds new Agentic RL capabilities and scales post-training to larger models, with recipes for 1M-token sequences. |
 | **\[08/20/2026\]** 🧠 Added **M2PO**, **RLOO**, and two **REINFORCE++** variants, with runnable RLOO and REINFORCE++ recipes plus an [Algorithm Reference](docs/en/examples/algorithms.md) covering all four.    |

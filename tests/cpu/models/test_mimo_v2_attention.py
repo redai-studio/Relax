@@ -5,12 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from torch import nn
-
-
-pytest.importorskip("megatron.bridge")
 from megatron.core.extensions.transformer_engine import TEDotProductAttention
 from megatron.core.tensor_parallel.layers import param_is_not_tensor_parallel_duplicate
+from torch import nn
 
 from relax.models.mimo_v2 import MiMoV2ModelProvider, MiMoV2TEDotProductAttention
 

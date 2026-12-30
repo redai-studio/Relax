@@ -1,0 +1,35 @@
+name: Select runners
+
+on:
+  workflow_call:
+    outputs:
+      use-all-runners:
+        description: Whether tests can use the entire runner pool
+        value: ${{ jobs.select.outputs.use-all-runners }}
+
+permissions:
+  contents: read
+  statuses: read
+
+jobs:
+  select:
+    runs-on: ubuntu-slim
+    timeout-minutes: 3
+    outputs:
+      use-all-runners: ${{ steps.pool.outputs.result }}
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/ci
+      - id: pool
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const path = `${process.env.GITHUB_WORKSPACE}/.github/ci/contributors.mjs`;
+            // The classifier starts running once it lands on the base branch.
+            if (!context.payload.pull_request || !require('node:fs').existsSync(path)) return true;
+            const { useAllRunners } = await import(path);
+            return await useAllRunners({ github, context, core });

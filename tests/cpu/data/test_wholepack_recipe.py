@@ -2,7 +2,6 @@
 """Whole-pack replay and exact-once data contracts; CPU only."""
 
 import copy
-import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -82,13 +81,6 @@ def test_wholepack_scope_requires_explicit_recipe():
     ],
 )
 def test_wholepack_real_sampler_checkpoint_replay(oversize, dp, gbs, tp, capacity, pad):
-    import transfer_queue
-
-    if vars(transfer_queue).get("__relax_ci_stub__", False) or not hasattr(transfer_queue, "SeqlenBalancedSampler"):
-        pytest.skip("Requires the pinned TransferQueue sampler")
-    if "assignment_transform" not in inspect.signature(transfer_queue.SeqlenBalancedSampler.sample).parameters:
-        pytest.skip("Requires the image-built TransferQueue assignment_transform callback")
-
     class Partition:
         def __init__(self):
             self.metadata = {i: {"total_lengths": 1800 + (i * 997) % 6000, "producer": i} for i in range(gbs)}
@@ -229,12 +221,9 @@ def test_wholepack_gloo_readiness_and_error_propagation(tmp_path):
 
 @pytest.mark.parametrize("invalid", [False, True])
 def test_real_assignment_api_owns_cache_and_checkpoint_replay(invalid):
-    import transfer_queue
+    from transfer_queue import SeqlenBalancedSampler
 
-    cls = getattr(transfer_queue, "SeqlenBalancedSampler", None)
-    if cls is None or "assignment_transform" not in inspect.signature(cls.sample).parameters:
-        pytest.skip("Requires the image-built TransferQueue assignment_transform callback")
-    sampler = cls(n_samples_per_prompt=1, dp_size=2)
+    sampler = SeqlenBalancedSampler(n_samples_per_prompt=1, dp_size=2)
     calls = []
 
     def transform(groups):
@@ -247,14 +236,14 @@ def test_real_assignment_api_owns_cache_and_checkpoint_replay(invalid):
             sampler.sample(list(range(4)), 2, assignment_transform=lambda _: [[0], [0]], **kwargs)
         assert not sampler.has_cached_result("p", "train", {"dp_rank": 0, "batch_index": 0})
     assert sampler.sample(list(range(4)), 2, assignment_transform=transform, **kwargs) == ([0, 1, 2], [0, 1, 2])
-    recovered = cls(n_samples_per_prompt=1, dp_size=2)
+    recovered = SeqlenBalancedSampler(n_samples_per_prompt=1, dp_size=2)
     recovered.load_checkpoint(copy.deepcopy(sampler.save_checkpoint()))
     kwargs["dp_rank"] = 1
     assert recovered.has_cached_result("p", "train", {"dp_rank": 1, "batch_index": 0})
     assert recovered.sample([], 2, assignment_transform=transform, **kwargs) == ([3], [3])
     assert len(calls) == 1
     with pytest.raises(ValueError, match="DP geometry"):
-        cls(n_samples_per_prompt=1, dp_size=4).load_checkpoint(sampler.save_checkpoint())
+        SeqlenBalancedSampler(n_samples_per_prompt=1, dp_size=4).load_checkpoint(sampler.save_checkpoint())
 
 
 @pytest.mark.parametrize("dp,gbs,tp", [(0, 400, 4), (3, 400, 4), (8, 801, 4), (8, 0, 4), (8, 800, 3), (16, 2047, 4)])

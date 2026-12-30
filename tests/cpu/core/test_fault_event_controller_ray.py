@@ -12,13 +12,13 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from types import ModuleType
 
 import pytest
 import ray
 import requests
 from ray import serve
 
+from relax.core import registry as registry_module
 from relax.utils.async_utils import shutdown_async_loop
 from relax.utils.fault_events.query_server import FaultQueryServer
 from relax.utils.fault_events.runtime import FaultEventRuntime
@@ -30,9 +30,9 @@ ROOT = Path(__file__).resolve().parents[3]
 
 @pytest.fixture(autouse=True)
 def cpu_registry(monkeypatch):
-    registry = ModuleType("relax.core.registry")
-    registry.resolve_algorithm = lambda config: dict.fromkeys(config.cpu_roles, CPUReplica)
-    monkeypatch.setitem(sys.modules, "relax.core.registry", registry)
+    monkeypatch.setattr(
+        registry_module, "resolve_algorithm", lambda config: dict.fromkeys(config.cpu_roles, CPUReplica)
+    )
 
 
 class LocalRay:
@@ -226,10 +226,10 @@ def test_native_health_and_training_threads_complete_actual_global_restart(enabl
     _run_isolated_ray_case(f"check_native_health_and_training_threads_complete_actual_global_restart[{enabled}]")
 
 
-def check_two_real_ray_rebuilds_use_real_worker_completions_and_keep_http(cluster):
+def check_two_real_ray_rebuilds_use_real_worker_completions_and_keep_http(cluster, monkeypatch):
     runtime = FaultEventRuntime()
     server = FaultQueryServer(runtime)
-    controller = cpu_controller_class(cluster, LocalServe())(
+    controller = cpu_controller_class(cluster, LocalServe(), monkeypatch=monkeypatch)(
         config(cpu_roles=["actor", "actor_fwd", "reference"]), {}, runtime
     )
     thread, errors = start_training(controller)
@@ -295,7 +295,7 @@ def check_two_real_ray_rebuilds_use_real_worker_completions_and_keep_http(cluste
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def check_native_health_and_training_threads_complete_actual_global_restart(cluster, enabled):
+def check_native_health_and_training_threads_complete_actual_global_restart(cluster, enabled, monkeypatch):
     from relax.backends.sglang.admin_auth import get_engine_admin_key, prepare_rollout_admin_key
     from relax.utils.async_utils import get_async_loop
     from relax.utils.metrics.service import MetricsService
@@ -303,7 +303,7 @@ def check_native_health_and_training_threads_complete_actual_global_restart(clus
     runtime = FaultEventRuntime() if enabled else None
     args = config(cpu_roles=["actor", "actor_fwd"])
     prepare_rollout_admin_key(args, share=True)
-    controller = cpu_controller_class(cluster, LocalServe(), native=True)(args, {}, runtime)
+    controller = cpu_controller_class(cluster, LocalServe(), native=True, monkeypatch=monkeypatch)(args, {}, runtime)
     thread, errors = start_training(controller)
     try:
         checker = controller._health_manager._checker

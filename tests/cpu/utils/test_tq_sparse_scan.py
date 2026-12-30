@@ -2,10 +2,14 @@
 
 """Readiness scans must not copy holes in the shared global-ID space."""
 
+from threading import RLock
+
 import pytest
 import torch
+import transfer_queue.controller as module
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_flatten
+from transfer_queue.sampler.sequential_sampler import SequentialSampler
 
 
 class ActualTensorWork(TorchDispatchMode):
@@ -22,7 +26,6 @@ class ActualTensorWork(TorchDispatchMode):
 
 
 def _partition(count=5):
-    module = pytest.importorskip("transfer_queue.controller")
     allocator = module.PartitionIndexManager()
     # Model an allocator restored after other partitions used lower global IDs.
     allocator.global_index_counter = 1_048_576
@@ -62,7 +65,6 @@ def test_repeated_readiness_scan_bounds_scratch_by_partition_rows():
 
 @pytest.mark.parametrize("consumption_rows", [0, 1_700_768])
 def test_sparse_scan_treats_missing_consumption_entries_as_unconsumed(consumption_rows):
-    module = pytest.importorskip("transfer_queue.controller")
     partition = module.DataPartitionStatus("train_0")
     high_index = 6_516_704  # Exact failing global ID from the R3 run.
     ids = [0, high_index]
@@ -86,7 +88,6 @@ def test_sparse_scan_treats_missing_consumption_entries_as_unconsumed(consumptio
 
 
 def test_sparse_scan_defers_preallocated_rows_until_production_exists():
-    module = pytest.importorskip("transfer_queue.controller")
     partition = module.DataPartitionStatus("train_0")
     schema = {"tokens": {"dtype": "torch.int64", "shape": [1]}}
     partition.global_indexes.add(0)
@@ -104,11 +105,6 @@ def test_sparse_scan_defers_preallocated_rows_until_production_exists():
 
 
 def test_controller_fetch_consumes_a_new_row_beyond_existing_bitmap():
-    from threading import RLock
-
-    module = pytest.importorskip("transfer_queue.controller")
-    from transfer_queue.sampler.sequential_sampler import SequentialSampler
-
     partition = module.DataPartitionStatus("train_0")
     ids = [0, 128]
     schema = {"tokens": {"dtype": "torch.int64", "shape": [1]}}

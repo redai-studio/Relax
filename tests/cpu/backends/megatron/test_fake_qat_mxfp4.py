@@ -11,11 +11,6 @@ against a verbatim transcription of that reference arithmetic.
 
 from __future__ import annotations
 
-import ast
-import importlib.util
-import sys
-from pathlib import Path
-
 import pytest
 
 
@@ -27,8 +22,9 @@ pytest.importorskip("megatron.core")
 # Reference arithmetic: verbatim transcription of NVIDIA Megatron-Bridge's
 # quantize_mxfp4_e2m1_like_scale + dequantize_mxfp4_e2m1_packed
 # (src/megatron/bridge/models/conversion/quantization_utils.py). The weight
-# push path calls the real implementation; this copy exists so the equivalence
-# test runs without a cluster-side bridge install.
+# push path calls the real implementation; this copy pins the expected
+# arithmetic for unit tests, while the integration test below compares
+# against the installed Bridge module.
 # ---------------------------------------------------------------------------
 
 _FP4_E2M1_TABLE = [
@@ -331,37 +327,8 @@ def test_maybe_install_env_flag_on_installs(monkeypatch):
 @pytest.mark.parametrize("shape", [(1, 32), (7, 96), (64, 3584), (64, 3072)])
 @pytest.mark.parametrize("magnitude", [1e-3, 1.0, 1e3])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_fake_qat_mxfp4_matches_real_bridge_implementation(monkeypatch, shape, magnitude, dtype):
-    bridge_spec = importlib.util.find_spec("megatron.bridge")
-    if bridge_spec is None:
-        pytest.skip("Requires Bridge quantization source")
-    path = Path(bridge_spec.origin).parent / "models/conversion/quantization_utils.py"
-    if not path.exists():
-        pytest.skip("Requires Bridge MXFP4 quantization source")
-    functions = {node.name: node for node in ast.parse(path.read_text()).body if isinstance(node, ast.FunctionDef)}
-    # Older CI images have these functions but treat uint8 scales as numeric
-    # values, rather than E8M0 bytes. Only skip that legacy API; once either
-    # E8M0 branch is present, every arithmetic mismatch must fail below.
-    e8m0_guards = (
-        ("quantize_mxfp4_e2m1_like_scale", "source_scale.dtype == torch.uint8"),
-        ("dequantize_mxfp4_e2m1_packed", "scale.dtype == torch.uint8"),
-    )
-    if not any(
-        ast.unparse(node) == guard
-        for name, guard in e8m0_guards
-        if name in functions
-        for node in ast.walk(functions[name])
-        if isinstance(node, ast.Compare)
-    ):
-        pytest.skip(
-            "Requires Bridge uint8 E8M0 support (Dockerfile.cu13 pin 6862ee170a2569607e8ebc5dde91f119779093ca)"
-        )
-    spec = importlib.util.spec_from_file_location("_test_real_bridge_quantization", path)
-    bridge_utils = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(bridge_utils)
-    if not hasattr(bridge_utils, "quantize_mxfp4_e2m1_like_scale"):
-        pytest.skip("This Bridge version has no MXFP4 quantizer")
-    monkeypatch.setitem(sys.modules, "megatron.bridge.models.conversion.quantization_utils", bridge_utils)
+def test_fake_qat_mxfp4_matches_real_bridge_implementation(shape, magnitude, dtype):
+    from megatron.bridge.models.conversion import quantization_utils as bridge_utils
 
     from relax.backends.megatron.fake_qat_mxfp4 import mxfp4_fake_quantize_tensor
     from relax.backends.megatron.weight_update.bridge_converter import _Mxfp4OnlineQuantizer

@@ -87,10 +87,7 @@ def test_health_status_requests_stable_cpu(monkeypatch, tmp_path):
 
 
 def test_dcs_preserves_base_options_and_stable_cpu(monkeypatch):
-    try:
-        from relax.distributed.checkpoint_service.coordinator import service as dcs_service
-    except ImportError as exc:
-        pytest.skip(f"DCS optional dependencies are unavailable: {exc}")
+    from relax.distributed.checkpoint_service.coordinator import service as dcs_service
 
     fake = type("FakeDCS", (_FakeActorClass,), {"bind": classmethod(lambda cls, **kwargs: "deployment")})
     monkeypatch.setattr(dcs_service, "DCSCoordinator", fake)
@@ -291,10 +288,7 @@ def test_multi_genrm_managers_have_route_specific_names(monkeypatch, tmp_path):
 
 
 def test_dcs_proxy_requests_stable_cpu(monkeypatch, tmp_path):
-    try:
-        from relax.distributed.checkpoint_service.backends import device_direct
-    except ImportError as exc:
-        pytest.skip(f"DCS optional dependencies are unavailable: {exc}")
+    from relax.distributed.checkpoint_service.backends import device_direct
 
     captured = {}
 

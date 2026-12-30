@@ -10,11 +10,12 @@ import pytest
 import torch
 
 from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
+from relax.utils import timer as timing
+from relax.utils.training import train_metric_utils
 
 
 @pytest.fixture
 def backend(monkeypatch):
-    pytest.importorskip("megatron.core")
     from relax.backends.megatron import actor
     from relax.backends.megatron.weight_update import update_weight_from_tensor
 
@@ -32,8 +33,6 @@ def _actor(backend, **args):
 
 @pytest.fixture
 def step_clock(monkeypatch):
-    from relax.utils import timer as timing
-
     clock = [0.0]
     timing_state = timing.Timer()
     monkeypatch.setattr(timing_state, "timers", {})
@@ -50,9 +49,6 @@ def step_clock(monkeypatch):
 
 
 def test_checkpoint_save_is_excluded_from_next_step_wait(backend, monkeypatch, step_clock):
-    from relax.utils import timer as timing
-    from relax.utils.training import train_metric_utils
-
     state, advance = step_clock
     monkeypatch.setattr(state, "seq_lens", [], raising=False)
     monkeypatch.setattr(train_metric_utils, "tracking_utils", Mock())
@@ -90,7 +86,6 @@ def test_checkpoint_save_is_excluded_from_next_step_wait(backend, monkeypatch, s
 def test_train_async_metrics_include_the_component_owned_tail(backend, monkeypatch, failed_updates, step_clock):
     from relax.distributed.ray import inference_sync
     from relax.distributed.ray.actor_group import RayTrainGroup
-    from relax.utils.training import train_metric_utils
 
     timing_state, advance = step_clock
 
@@ -269,7 +264,7 @@ def test_colocate_cpu_export_preserves_training_state(backend, monkeypatch, mode
         manager.clear_num_new_engines.remote.assert_not_called()
     else:
         backend.MegatronTrainRayActor.recovery_update_weights_colocate(worker, ["new"], "lock", [1], [0])
-        assert events == ["enter", "export"] + teardown
+        assert events == ["enter", "export", *teardown]
         manager.clear_num_new_engines.remote.assert_not_called()
     assert (worker.model, worker.optimizer, worker.opt_param_scheduler) == identities
     assert updater.weights_getter is getter

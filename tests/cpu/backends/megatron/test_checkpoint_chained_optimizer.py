@@ -14,10 +14,6 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
-
-
-pytest.importorskip("megatron.core", exc_type=ImportError)
-
 from megatron.core import dist_checkpointing
 from megatron.core.dist_checkpointing.mapping import ShardedTensor
 from megatron.core.dist_checkpointing.strategies.torch import (
@@ -35,7 +31,7 @@ from relax.backends.megatron import checkpoint, checkpoint_metadata
 
 @pytest.fixture(autouse=True)
 def _skip_ple_refill(monkeypatch):
-    """This test uses Namespace placeholders, not PLE model chunks."""
+    """Skip PLE table refill because this test uses Namespace placeholders, not PLE model chunks."""
     monkeypatch.setattr(checkpoint, "_refill_frozen_ple_tables", lambda model: None)
 
 

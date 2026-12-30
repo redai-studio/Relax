@@ -17,7 +17,7 @@ from relax.utils.env import Envs, resolve_in
 from relax.utils.training.intervals import interval_is_due
 
 
-def resolve_sft_eval_split(total_size: int, eval_size: float | int | None) -> tuple[int, int]:
+def resolve_sft_eval_split(total_size: int, eval_size: float | None) -> tuple[int, int]:
     """Return ``(train_size, eval_size)`` for an SFT split."""
     if eval_size is None:
         return total_size, 0
@@ -30,7 +30,7 @@ def resolve_sft_eval_split(total_size: int, eval_size: float | int | None) -> tu
 
 
 def resolve_sft_split_indices(
-    total_size: int, eval_size: float | int | None, seed: int
+    total_size: int, eval_size: float | None, seed: int
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """Return deterministic, disjoint train/eval row IDs in ms-swift order.
 
@@ -268,6 +268,9 @@ def sft_task_name(args: Namespace, *, component: str = "actor") -> str:
     when consuming). Both use ``sft_train`` for offline training.
     """
     if is_offline_mode(args):
+        generation = getattr(args, "_sft_executor_generation", None)
+        if generation is not None:
+            return f"sft_train:executor{generation}:dp{args.data_parallel_size}"
         return "sft_train"
     if component == "actor":
         return "train_actor"

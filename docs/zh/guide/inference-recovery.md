@@ -107,6 +107,35 @@ export RUNTIME_ENV_JSON
 
 `--partial-rollout` 本身不在冲突项中，但恢复时同样可能丢弃半成品和待处理样本，不保证续接故障前生成到一半的内容。
 
+## 手动停止和重启角色 {#role-restart}
+
+调试 Megatron 训练实现时，可以停止整个 Actor 训练组，改完代码再启动。调试推理引擎时，可以单独重建 Rollout。Controller 和 TransferQueue 保留原实例，其他角色暂停消费，作业继续占用原有 GPU 配额。一次只能维护一个角色。
+
+::: warning 预取样本可能丢失
+排空后，Controller 清理未训练的分区和生成缓冲，数据源游标不会回退。恢复后的训练步号可以连续，但样本序列和数值结果可能改变。请在能接受这种变化的开发作业上使用。
+:::
+
+### 选择角色
+
+手动维护沿用上述布局和存储条件，要求 TransferQueue 使用 SimpleStorage，且目标角色独立部署。热调优禁止开启 `--use-fault-tolerance` 和 `--use-health-check`。角色故障时不会自动重启。
+
+| 角色 | 停止和启动时发生什么 |
+| --- | --- |
+| `actor` | Hybrid 和 Fully Async 可在训练不卸载、`ckpt_format=torch_dist` 时重建整个 Megatron 训练组。多节点必须用 `--save` 指定所有训练节点可读写的共享目录。至少完成一个训练步后才能停止。 |
+| `rollout` | 在 Hybrid、Fully Async 或符合条件的同步 Colocate 作业中，重建 Serve 部署、RolloutManager 和框架管理的 SGLang 引擎。原训练 Actor 重新绑定新管理器，向新引擎同步权重。 |
+| `actor_fwd` | 仅适用于单独部署该服务的作业。等接收方退出权重同步后再停止。Hybrid 在训练 Actor 内执行前向计算。 |
+| `advantages` | 重建独立的优势计算服务，从 Actor 的下一训练步重新消费。 |
+
+假设下一训练步为 N。停止 Actor 时，旧组先把第 N−1 步的模型、优化器、学习率调度器和随机数状态写入临时检查点，并核对权重版本。随后断开权重传输连接，注销旧 rank，确认进程退出后移除部署。新组在原资源上以新身份注册，所有 rank 必须恢复到 N。Controller 重新绑定 RolloutManager，完成权重同步后才放行训练。修改时需保持模型、优化器状态和并行布局兼容。临时检查点只供本次维护使用，请继续保留常规训练存档。
+
+### 停止、修改和启动
+
+按[热调优与角色重启](./hot-tuning.md#role-lifecycle)配置作业，通过 HTTP 提交 `role.lifecycle` 停止请求。避开权重同步和最后一轮生成。保存停止操作的执行 ID，启动时用作 `stop_id`。
+
+等状态从 `draining` 变为 `stopped` 后再改源码。让 Controller 和所有目标节点看到同一版本。使用 Ray Jobs 打包快照时，只改提交端文件不会更新运行中的快照。启动时 Controller 会重新加载目标组件模块，新进程会导入后端代码。其他常驻进程已导入的模块不会自动刷新。
+
+使用最新的 `active_revision` 和保存的 `stop_id` 提交启动请求。请求超时后先查执行回执。若部署失败且清理完成，角色会回到 `stopped`，可修正代码后重试。回到 `running` 后，检查目标进程已更换、其他服务仍使用原实例，并在下一次训练或生成中确认新代码生效。
+
 ## 恢复流程
 
 1. Controller 收到 Rollout 或独立 ActorFwd 的运行异常后，检查剩余恢复次数，并暂停新工作。

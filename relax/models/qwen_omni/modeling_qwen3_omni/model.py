@@ -159,7 +159,7 @@ class Qwen3OmniMoeModel(MegatronModule):
         loss_mask: torch.Tensor = None,
         inference_params: InferenceParams = None,
         packed_seq_params: PackedSeqParams = None,
-        extra_block_kwargs: dict = None,
+        extra_block_kwargs: dict | None = None,
         pixel_values: torch.Tensor = None,
         pixel_values_videos: torch.Tensor = None,
         image_grid_thw: torch.Tensor = None,

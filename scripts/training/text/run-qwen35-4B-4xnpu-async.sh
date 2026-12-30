@@ -62,8 +62,7 @@ ROLLOUT_ARGS=(
    --sglang-chunked-prefill-size 8192
    --sglang-max-prefill-tokens 8192
    --sglang-cuda-graph-bs 4 8 16 32 64 96 128
-   --sglang-enable-dp-attention
-   --sglang-enable-dp-lm-head
+   --sglang-attn-dp-size 1
 )
 
 TRAIN_ARGS=(

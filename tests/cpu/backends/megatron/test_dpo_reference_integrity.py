@@ -84,7 +84,8 @@ def test_reference_identity_reads_legacy_source_fields_and_upgrades_on_write(tmp
 def reference_actor_methods():
     """Load the real lifecycle methods without importing the GPU actor
     stack."""
-    checkpoint_module = pytest.importorskip("relax.backends.megatron.checkpoint")
+    from relax.backends.megatron import checkpoint as checkpoint_module
+
     source = Path(__file__).resolve().parents[4] / "relax/backends/megatron/actor.py"
     tree = ast.parse(source.read_text())
     actor = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MegatronTrainRayActor")

@@ -51,7 +51,6 @@ def compute_score(metadata: dict) -> dict:
 def grpo_turn_advantage(metadata_by_slot: list[dict[Any, dict[str, Any]]]):
     """Match SDAR GRPO normalization across every active turn in a prompt
     group."""
-
     scored_turns: list[tuple[int, Any, float]] = []
     for slot_index, slot in enumerate(metadata_by_slot):
         for name, metadata in slot.items():

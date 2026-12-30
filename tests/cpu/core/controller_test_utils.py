@@ -89,12 +89,12 @@ def load_controller_with_stubbed_dependencies(module_name: str):
                 sys.modules[name] = original_module
         if core_module is not None:
             if registry_attr_was_set:
-                setattr(core_module, "registry", original_registry_attr)
+                core_module.registry = original_registry_attr
             elif hasattr(core_module, "registry"):
                 delattr(core_module, "registry")
         if distributed_module is not None:
             if checkpoint_service_attr_was_set:
-                setattr(distributed_module, "checkpoint_service", original_checkpoint_service_attr)
+                distributed_module.checkpoint_service = original_checkpoint_service_attr
             elif hasattr(distributed_module, "checkpoint_service"):
                 delattr(distributed_module, "checkpoint_service")
         if components_module is not None:

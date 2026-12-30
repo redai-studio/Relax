@@ -14,11 +14,9 @@ import numpy as np
 import pybase64
 import pytest
 
+from relax.engine.rollout import sglang_rollout
+from relax.engine.rollout.sglang_rollout import _post_generation
 from relax.utils.types import Sample
-
-
-sglang_rollout = pytest.importorskip("relax.engine.rollout.sglang_rollout", exc_type=ModuleNotFoundError)
-_post_generation = sglang_rollout._post_generation
 
 
 @pytest.mark.parametrize("finish_reason", ["abort", "stop"])
@@ -160,14 +158,15 @@ def _status_error(status_code: int, *, body) -> httpx.HTTPStatusError:
     return httpx.HTTPStatusError("boom", request=request, response=response)
 
 
-_ABORT_499 = lambda: _status_error(499, body={"error": {"message": "Request abc was aborted"}})  # noqa: E731
+def _abort_499() -> httpx.HTTPStatusError:
+    return _status_error(499, body={"error": {"message": "Request abc was aborted"}})
 
 
 @pytest.mark.parametrize("fully_async", [True, False])
 @pytest.mark.asyncio
 async def test_standard_post_maps_strict_499_to_generation_abort(monkeypatch, fully_async):
     async def fake_post(*_args, **_kwargs):
-        raise _ABORT_499()
+        raise _abort_499()
 
     monkeypatch.setattr(sglang_rollout, "post", fake_post)
     with pytest.raises(sglang_rollout.GenerationAborted):
@@ -218,7 +217,7 @@ async def test_eval_delegate_skips_reference_capture_and_keeps_sglang_499_visibl
         semaphore=asyncio.Semaphore(1),
         dp_rank_context=nullcontext,
     )
-    error = _ABORT_499()
+    error = _abort_499()
 
     async def delegate(args, sample, params):
         return await sglang_rollout.generate(args, sample, params)
@@ -269,7 +268,8 @@ def _router_args(**overrides):
     return SimpleNamespace(**values)
 
 
-_NO_WORKERS_503 = lambda: _status_error(503, body={"error": {"code": "no_available_workers"}})  # noqa: E731
+def _no_workers_503() -> httpx.HTTPStatusError:
+    return _status_error(503, body={"error": {"code": "no_available_workers"}})
 
 
 @pytest.mark.asyncio
@@ -299,7 +299,7 @@ async def test_router_no_workers_waits_once_then_retries(monkeypatch, lost_repla
     async def fake_post(_url, request_payload, **_kwargs):
         calls.append(request_payload)
         if len(calls) == 1:
-            raise _NO_WORKERS_503()
+            raise _no_workers_503()
         return {"meta_info": {}}
 
     monkeypatch.setattr(sglang_rollout, "post", fake_post)
@@ -330,7 +330,7 @@ async def test_router_recovery_stops_if_rollout_was_aborted(monkeypatch):
         calls += 1
         state.aborted = True
         state.abort_event.set()
-        raise _NO_WORKERS_503()
+        raise _no_workers_503()
 
     monkeypatch.setattr(sglang_rollout, "post", fake_post)
     with pytest.raises(sglang_rollout.GenerationAborted):
@@ -346,7 +346,7 @@ async def test_router_recovery_does_not_retry_after_abort_during_wait(monkeypatc
     async def fake_post(*_args, **_kwargs):
         nonlocal calls
         calls += 1
-        raise _NO_WORKERS_503()
+        raise _no_workers_503()
 
     async def fake_wait_for(awaitable, timeout):
         del timeout
@@ -365,7 +365,7 @@ async def test_router_recovery_does_not_retry_after_abort_during_wait(monkeypatc
 @pytest.mark.asyncio
 async def test_router_recovery_reports_persistent_503(monkeypatch):
     async def fake_post(*_args, **_kwargs):
-        raise _NO_WORKERS_503()
+        raise _no_workers_503()
 
     monkeypatch.setattr(sglang_rollout, "post", fake_post)
     with pytest.raises(RuntimeError, match="still has no available workers"):
@@ -440,12 +440,12 @@ class _RolloutState:
         self.pendings = set()
         self.protected_pendings = set()
 
-    def submit_generate_tasks(self, samples):
+    def submit_generate_tasks(self, args, samples):
         self.remaining_batch_size += len(samples)
         self.pendings.update(asyncio.create_task(asyncio.sleep(0, result=group)) for group in samples)
 
     def reset(self):
-        pass
+        self.remaining_batch_size = 0
 
 
 def _rollout_args(**overrides):
@@ -520,9 +520,14 @@ async def test_final_backfill_replenishes_aborted_groups(monkeypatch):
     ]
 
 
-@pytest.mark.parametrize(("max_staleness", "expected_requests", "expected_deficit"), [(2, 1, 8), (0, 2, 0)])
+@pytest.mark.parametrize(
+    ("max_staleness", "offload", "hot_tune", "expected_requests", "expected_deficit"),
+    [(2, False, False, 1, 8), (0, False, False, 2, 0), (2, True, False, 1, 8), (2, True, True, 2, 0)],
+)
 @pytest.mark.asyncio
-async def test_old_partition_is_paid_before_current(monkeypatch, max_staleness, expected_requests, expected_deficit):
+async def test_old_partition_is_paid_before_current(
+    monkeypatch, tmp_path, max_staleness, offload, hot_tune, expected_requests, expected_deficit
+):
     state = _RolloutState()
     first = [[Sample(index=i, status=Sample.Status.COMPLETED if i == 0 else Sample.Status.ABORTED)] for i in range(9)]
     second = [[Sample(index=i, status=Sample.Status.COMPLETED)] for i in range(9, 18)]
@@ -539,6 +544,10 @@ async def test_old_partition_is_paid_before_current(monkeypatch, max_staleness, 
     _patch_rollout(monkeypatch, state, transfer)
     args = _rollout_args(
         max_staleness=max_staleness,
+        hybrid=True,
+        offload_rollout=offload,
+        train_backend="megatron",
+        _hot_tune=SimpleNamespace(rollout=tmp_path) if hot_tune else None,
         num_rollout=3,
         rollout_batch_size=8,
         over_sampling_batch_size=8,
@@ -556,9 +565,62 @@ async def test_old_partition_is_paid_before_current(monkeypatch, max_staleness, 
     )
 
     assert len(requests) == expected_requests
-    assert transfers == ([(0, True, 1)] if max_staleness == 2 else [(0, True, 1), (1, True, 8)])
+    assert transfers == ([(0, True, 1)] if expected_deficit else [(0, True, 1), (1, True, 8)])
     assert state.last_step_current_deficit == expected_deficit
     assert output.partition_complete is (expected_deficit == 0)
+
+
+@pytest.mark.asyncio
+async def test_hybrid_publication_boundary_closes_debt_and_expires_buffered_outputs(monkeypatch, tmp_path):
+    from relax.components.rollout import Rollout
+    from relax.distributed.ray.rollout import RolloutManager
+    from relax.hot_tune.rollout.session import RolloutUpdateSession
+
+    state = _RolloutState(last_step_current_deficit=0)
+    partitions = {}
+
+    async def transfer(_args, batch, _count, rollout_id, _client, *, is_last=False):
+        assert is_last
+        partitions[f"train_{rollout_id}"] = [sample.index for group in batch for sample in group]
+
+    _patch_rollout(monkeypatch, state, transfer)
+    manager = object.__new__(RolloutManager.__ray_metadata__.modified_class)
+    args = manager.args = _rollout_args(
+        hybrid=True,
+        use_dynamic_batch_size=True,
+        max_staleness=2,
+        num_rollout=10,
+        train_backend="megatron",
+        over_sampling_batch_size=2,
+        lora_rank=0,
+        save=None,
+    )
+    session = manager.rollout_updates = RolloutUpdateSession(tmp_path, SimpleNamespace(manager=manager, dispatch=None))
+    session.sync_interval = 2
+    session.report_weight_sync(4)
+    batches = [
+        [[Sample(index=0, status=Sample.Status.ABORTED)]],
+        [[Sample(index=i, status=Sample.Status.COMPLETED)] for i in (1, 2)],
+    ]
+    manager.data_source = SimpleNamespace(
+        get_samples=SimpleNamespace(remote=lambda count: batches.pop(0)),
+        add_samples=SimpleNamespace(remote=batches.append),
+    )
+    manager.data_system_client = None
+    manager.generate_rollout = sglang_rollout.generate_rollout
+    await asyncio.wait_for(session.generate(manager._generate_batch, 7), timeout=3)
+    service = object.__new__(Rollout.func_or_class.__mro__[1])
+    service.config = args
+    service.data_system_client = SimpleNamespace(
+        async_check_production_completed=AsyncMock(side_effect=partitions.__contains__)
+    )
+    assert await service._async_check_production_for_update_weight(8)
+    assert state.last_step_current_deficit == 0
+    assert len(batches[0]) == 2
+    session.report_weight_sync(6)
+    batches.append([[Sample(index=3, status=Sample.Status.COMPLETED)]])
+    await asyncio.wait_for(session.generate(manager._generate_batch, 8), timeout=3)
+    assert partitions["train_8"] == [3]
 
 
 @pytest.mark.parametrize("group_rm", [False, True])
@@ -596,7 +658,7 @@ async def test_eval_excludes_aborted_scored_and_unscored_samples(monkeypatch, gr
     rewards = [{"eval_score": 99}, None, {"eval_score": 1}, {"eval_score": 2}, None]
     dataset = SimpleNamespace(samples=[Sample(prompt="x") for _ in states])
     monkeypatch.setattr(sglang_rollout, "prepare_model_maybe_update_args", lambda *_args, **_kwargs: None)
-    monkeypatch.setitem(sglang_rollout.EVAL_PROMPT_DATASET, cfg.cache_key + (args.hf_checkpoint, False), dataset)
+    monkeypatch.setitem(sglang_rollout.EVAL_PROMPT_DATASET, (*cfg.cache_key, args.hf_checkpoint, False), dataset)
 
     async def generate(args, sample, sampling_params, evaluation=False):
         sample.status = states[sample.index]
@@ -639,7 +701,7 @@ def native_eval(monkeypatch):
         args.eval_datasets.append(cfg)
         monkeypatch.setitem(
             sglang_rollout.EVAL_PROMPT_DATASET,
-            cfg.cache_key + (args.hf_checkpoint, False),
+            (*cfg.cache_key, args.hf_checkpoint, False),
             SimpleNamespace(samples=[Sample(prompt=prompt) for prompt in prompts]),
         )
         return cfg
@@ -891,7 +953,7 @@ async def test_eval_discards_whole_aborted_reward_group(monkeypatch):
     monkeypatch.setattr(sglang_rollout, "prepare_model_maybe_update_args", lambda *_args, **_kwargs: None)
     monkeypatch.setitem(
         sglang_rollout.EVAL_PROMPT_DATASET,
-        cfg.cache_key + (args.hf_checkpoint, False),
+        (*cfg.cache_key, args.hf_checkpoint, False),
         SimpleNamespace(samples=[Sample(prompt="x")]),
     )
 
@@ -945,7 +1007,7 @@ async def test_eval_keeps_original_complete_prompt_groups(monkeypatch, group_rm,
     monkeypatch.setattr(sglang_rollout, "prepare_model_maybe_update_args", lambda *_args, **_kwargs: None)
     monkeypatch.setitem(
         sglang_rollout.EVAL_PROMPT_DATASET,
-        cfg.cache_key + (args.hf_checkpoint, False),
+        (*cfg.cache_key, args.hf_checkpoint, False),
         SimpleNamespace(samples=[Sample(prompt="A"), Sample(prompt="B")]),
     )
 
