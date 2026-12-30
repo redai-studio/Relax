@@ -301,8 +301,10 @@ class BridgeConverter:
         from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
         from megatron.bridge.models.conversion.param_mapping import AutoMapping
 
+        from relax.models import ensure_megatron_bridge_for_checkpoint
         from relax.utils.megatron_bridge_utils import patch_megatron_model
 
+        ensure_megatron_bridge_for_checkpoint(self._args.hf_checkpoint)
         bridge = AutoBridge.from_hf_pretrained(self._args.hf_checkpoint, trust_remote_code=True)
         self._bridge = bridge
         checkpoint_keys = _get_hf_checkpoint_keys(bridge)

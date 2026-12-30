@@ -3017,6 +3017,9 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
         from relax.utils.hf_export import bf16_export_reference_loader, write_bf16_export_config
 
         export_reference = _hf_export_reference(args)
+        from relax.models import ensure_megatron_bridge_for_checkpoint
+
+        ensure_megatron_bridge_for_checkpoint(export_reference)
         bridge = AutoBridge.from_hf_pretrained(export_reference, trust_remote_code=True)
         save_fp8 = args.save_hf_dtype == "fp8"
         bf16_reference = None if save_fp8 else bf16_export_reference_loader(bridge)
@@ -3026,6 +3029,7 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
         if export_reference != args.hf_checkpoint:
             # Only shard keys come from ref_load; tokenizer, processor and templates
             # must retain the actor checkpoint's semantics. Both bridges load lazily.
+            ensure_megatron_bridge_for_checkpoint(args.hf_checkpoint)
             actor_bridge = AutoBridge.from_hf_pretrained(args.hf_checkpoint, trust_remote_code=True)
             bridge.hf_pretrained.save_artifacts = actor_bridge.hf_pretrained.save_artifacts
             bf16_artifacts = bf16_export_reference_loader(actor_bridge) is not None

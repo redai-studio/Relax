@@ -124,6 +124,14 @@ def register_hf_config(*, for_training: bool = False) -> None:
             AutoConfig.register(model_type, config_class, exist_ok=True)
 
 
+def __getattr__(name: str) -> type[Any]:
+    # Direct imports and unpickling can precede the first checkpoint load.
+    if name in _HF_CONFIG_NAMES.values():
+        register_hf_config()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def training_hf_config(checkpoint: str, config: Any) -> Any:
     """Restore the composite checkpoint after SGLang registers its flattened
     inference config."""

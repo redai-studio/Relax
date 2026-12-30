@@ -46,7 +46,8 @@ def hybrid_actor(monkeypatch, request):
         state.awake = True
         state.events.append("reload")
 
-    def destroy():
+    def destroy(*, defer_delay):
+        assert defer_delay
         state.tp_group = None
         state.events.append("destroy_groups")
 

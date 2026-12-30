@@ -11819,6 +11819,26 @@ index 162b03c..5c90e90 100644
              static_num_tokens = len(static_forward_batch.input_ids)
 +            self.last_replay_num_tokens = static_num_tokens
              raw_num_tokens = self.raw_num_tokens
+diff --git a/python/sglang/srt/model_loader/loader.py b/python/sglang/srt/model_loader/loader.py
+index c25ce34..8dbaf46 100644
+--- a/python/sglang/srt/model_loader/loader.py
++++ b/python/sglang/srt/model_loader/loader.py
+@@ -128,3 +128,2 @@ from sglang.srt.model_loader.weight_utils import (
+     initialize_capture_safe_weights,
+-    initialize_dummy_weights,
+     instanttensor_weights_iterator,
+@@ -1518,3 +1517,3 @@ class QuantizedRLModelLoader(DefaultModelLoader):
+ class DummyModelLoader(BaseModelLoader):
+-    """Model loader that will set model weights to random values."""
++    """Build the model for a subsequent weight update."""
+
+@@ -1553,6 +1552,2 @@ class DummyModelLoader(BaseModelLoader):
+
+-            # NOTE(woosuk): For accurate performance evaluation, we assign
+-            # random values to the weights.
+-            initialize_dummy_weights(model)
+-
+             post_load_weights(model)
 diff --git a/python/sglang/srt/models/deepseek_v2.py b/python/sglang/srt/models/deepseek_v2.py
 index 7032630..1feae74 100644
 --- a/python/sglang/srt/models/deepseek_v2.py

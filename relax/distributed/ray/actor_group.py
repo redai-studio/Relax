@@ -4,6 +4,7 @@ import os
 import re
 import time
 from copy import copy
+from functools import cache
 from typing import Any
 
 import ray
@@ -22,25 +23,85 @@ from relax.utils.utils import get_ray_accelerator_kwargs
 logger = get_logger(__name__)
 
 
-def _resolve_train_actor_class(args):
-    """Return the train actor class for the configured ``--train-backend``.
+_BACKEND_ACTOR_SPECS: dict[str, tuple[str, str]] = {
+    "megatron": ("relax.backends.megatron.actor", "MegatronTrainRayActor"),
+    "fsdp": ("relax.backends.fsdp.actor", "FSDPTrainRayActor"),
+    "fsdp_turbo": ("relax.backends.fsdp_turbo.actor", "FSDPTurboTrainRayActor"),
+}
 
-    Defaults to Megatron so existing token-RL runs are unaffected; ``fsdp``
-    selects the FSDP2 actor used by native generative RL (design doc 8.3);
-    ``fsdp_turbo`` selects the FSDPTurbo actor for colocate synchronous GRPO.
+_LAZY_ACTOR_FORWARD_METHODS: tuple[str, ...] = (
+    "init",
+    "train",
+    "train_async",
+    "train_hybrid",
+    "train_critic",
+    "train_actor",
+    "fill_routing_replay",
+    "fill_indexer_replay",
+    "compute_log_prob",
+    "compute_ref_log_prob",
+    "compute_actor_log_prob",
+    "finish_forward_metrics",
+    "finish_training_after_skipped_sync",
+    "finish_training_metrics",
+    "record_inference_wait",
+    "sft_topology_snapshot",
+    "save_for_restart",
+    "disconnect_actor",
+    "save_model",
+    "evaluate_after_training",
+    "reset_inference_transport",
+    "unregister_inference_transport",
+    "recovery_update_weights_colocate",
+    "update_weights",
+    "update_weights_fully_async",
+    "recv_weight_fully_async",
+    "load_other_checkpoint",
+    "all_consumed",
+    "all_consumed_streaming",
+    "sleep",
+    "wake_up",
+    "clear_memory",
+    "set_rollout_manager",
+    "set_genrm_manager",
+    "set_teacher_manager",
+    "get_master_addr_and_port",
+    "set_group_rendezvous",
+    "termination_probe",
+    "close",
+    "sampling_fingerprint",
+)
+
+
+@cache
+def _make_lazy_train_actor_class(backend: str) -> type:
+    """Build a lightweight Ray actor shell that imports the training backend
+    inside the GPU worker process instead of the CPU Serve orchestrator.
+
+    Preserves the backend class name (e.g. ``MegatronTrainRayActor``) so Ray
+    process titles, logs, and ``kill_for_ray.sh`` whitelisting remain identical.
     """
-    backend = args.train_backend
-    if backend == "fsdp":
-        from relax.backends.fsdp.actor import FSDPTrainRayActor
+    mod_name, cls_name = _BACKEND_ACTOR_SPECS.get(backend, _BACKEND_ACTOR_SPECS["megatron"])
 
-        return FSDPTrainRayActor
-    if backend == "fsdp_turbo":
-        from relax.backends.fsdp_turbo.actor import FSDPTurboTrainRayActor
+    def _init(self, world_size, rank, master_addr, master_port, lock):
+        import importlib
 
-        return FSDPTurboTrainRayActor
-    from relax.backends.megatron.actor import MegatronTrainRayActor
+        impl_cls = getattr(importlib.import_module(mod_name), cls_name)
+        self._impl = impl_cls(world_size, rank, master_addr, master_port, lock)
 
-    return MegatronTrainRayActor
+    def _invoke(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        return getattr(self._impl, method)(*args, **kwargs)
+
+    def _make_forwarder(name: str):
+        def _forward(self, *args: Any, **kwargs: Any) -> Any:
+            return _invoke(self, name, *args, **kwargs)
+
+        _forward.__name__ = name
+        return _forward
+
+    attrs: dict[str, Any] = {name: _make_forwarder(name) for name in _LAZY_ACTOR_FORWARD_METHODS}
+    attrs.update(__module__=__name__, __init__=_init, _invoke=_invoke)
+    return type(cls_name, (), attrs)
 
 
 class TrainGroupCleanupError(RuntimeError):
@@ -172,17 +233,15 @@ class RayTrainGroup:
         ):
             env_vars["ENABLE_ROUTING_REPLAY"] = "1"
 
-        actor_impl = _resolve_train_actor_class(self.args)
+        actor_impl = _make_lazy_train_actor_class(self.args.train_backend)
 
         TrainRayActor = ray.remote(runtime_env={"env_vars": env_vars})(actor_impl)
         lock = Lock.options(**with_control_plane_affinity(self.args, {"num_cpus": 1, "num_gpus": 0})).remote()
         self._actor_lock = lock
 
-        # Replacement workers can import in parallel and receive the rank-zero address before init.
+        # Import all ranks in parallel, then share rank zero's rendezvous before init.
         profiles = launch_options(self.args, world_size, env_vars) if self.role == "actor" else {}
-        parallel_start = rendezvous_timeout is not None
         started = time.monotonic()
-        master_addr, master_port = None, None
         accelerator_kwargs = get_ray_accelerator_kwargs(num_gpus_per_actor)
         for rank in range(world_size):
             actor = TrainRayActor.options(
@@ -193,14 +252,13 @@ class RayTrainGroup:
                 ),
                 **accelerator_kwargs,
                 **profiles.get(rank, {}),
-            ).remote(world_size, rank, master_addr, master_port, lock)
+            ).remote(world_size, rank, None, None, lock)
             self._actor_handlers.append(actor)
-            if rank == 0 and not parallel_start:
-                master_addr, master_port = ray.get(actor.get_master_addr_and_port.remote())
-        if parallel_start:
-            master = ray.get(self._actor_handlers[0].get_master_addr_and_port.remote(), timeout=rendezvous_timeout)
-            updates = [actor.set_group_rendezvous.remote(*master) for actor in self._actor_handlers[1:]]
-            ray.get(updates, timeout=max(0.0, rendezvous_timeout - (time.monotonic() - started)))
+
+        master = ray.get(self._actor_handlers[0].get_master_addr_and_port.remote(), timeout=rendezvous_timeout)
+        updates = [actor.set_group_rendezvous.remote(*master) for actor in self._actor_handlers[1:]]
+        remaining = None if rendezvous_timeout is None else max(0.0, rendezvous_timeout - (time.monotonic() - started))
+        ray.get(updates, timeout=remaining)
 
     def async_init(self, args, role, with_ref=False, with_opd_teacher=False):
         """Allocate GPU resourced and initialize model, optimzier, local ckpt,

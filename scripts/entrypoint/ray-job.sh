@@ -72,10 +72,49 @@ if [[ -n "${RAY_JOBS_ADDRESS:-}" ]]; then
     export RAY_API_SERVER_ADDRESS="$RAY_JOBS_ADDRESS"
 fi
 # Fresh/dedicated clusters can preserve all existing jobs and placements.
-if [[ "${RELAX_SKIP_CLUSTER_CLEANUP:-0}" != 1 ]]; then
-if [[ -n "${RAY_JOBS_ADDRESS:-}" ]]; then
-    # The cleanup helpers connect via Ray Core; Jobs and Serve use the dashboard.
-    if ! _cleanup_dashboard=$(timeout 30 python - <<'PYRAY'
+SELF_SUB_ID="${RAY_JOB_SUBMISSION_ID:-}"
+if [ -z "$SELF_SUB_ID" ]; then
+    for _fd in 1 2; do
+        _path=$(readlink -f "/proc/self/fd/${_fd}" 2>/dev/null || true)
+        if [[ "$_path" =~ /job-driver-(.+)\.(log|out|err)$ ]]; then
+            SELF_SUB_ID="${BASH_REMATCH[1]}"
+            break
+        fi
+    done
+fi
+echo "=== Own ray submission_id: ${SELF_SUB_ID:-<none — pre-submit entry-point mode>} ==="
+
+if [[ "${RELAX_SKIP_CLUSTER_CLEANUP:-0}" == 1 ]]; then
+    echo "=== Skipping cluster cleanup (RELAX_SKIP_CLUSTER_CLEANUP=1) ==="
+    set -x
+    MASTER_ADDR=$(ray list nodes --filter 'state=ALIVE' --filter 'is_head_node=true' --format json | jq -r '.[0].node_ip')
+    if [ -z "$MASTER_ADDR" ] || [ "$MASTER_ADDR" = "null" ]; then
+        echo "ERROR: failed to resolve Ray head address." >&2
+        exit 1
+    fi
+    _RAY_JOB_ROUTER_ADDR=$(ray list nodes --filter 'state=ALIVE' --limit 10000 --format json | jq -r \
+      --arg stable "${RELAX_INITIAL_NODE_GROUP:-stable}_cpu" \
+      --arg elastic "${RELAX_ELASTIC_NODE_GROUP:-elastic}_cpu" '
+      (map(select((.resources_total[$stable] // 0) > 0)) |
+        sort_by([(.resources_total.CPU // 0) == 0, (.is_head_node | not), (.resources_total.GPU // 0) == 0, -(.resources_total.GPU // 0), -(.resources_total.CPU // 0), .node_ip])) as $stable_nodes |
+      (map(select((.resources_total.CPU // 0) > 0 and (.is_head_node or (.resources_total.GPU // 0) > 0))) |
+        sort_by([(.is_head_node | not), (.resources_total[$elastic] // 0) > 0, -(.resources_total.GPU // 0), -(.resources_total.CPU // 0), .node_ip])) as $schedulable_nodes |
+      (
+        if ($stable_nodes | length) > 0 then $stable_nodes
+        elif ($schedulable_nodes | length) > 0 then $schedulable_nodes
+        else map(select(.is_head_node))
+        end
+      ) |
+      .[0].node_ip
+    ')
+    if [ -z "$_RAY_JOB_ROUTER_ADDR" ] || [ "$_RAY_JOB_ROUTER_ADDR" = "null" ]; then
+        echo "ERROR: failed to resolve MASTER_ADDR (no ALIVE stable, GPU, or Ray head node)." >&2
+        exit 1
+    fi
+else
+    if [[ -n "${RAY_JOBS_ADDRESS:-}" ]]; then
+        # The cleanup helpers connect via Ray Core; Jobs and Serve use the dashboard.
+        if ! _cleanup_dashboard=$(timeout 30 python - <<'PYRAY'
 import os
 from urllib.parse import urlsplit
 
@@ -96,134 +135,34 @@ if node is None or node.state != "ALIVE":
     raise SystemExit("The Jobs endpoint does not report the connected Ray Core node as alive")
 print(dashboard)
 PYRAY
-    ); then
-        echo "Cleanup aborted: could not verify that Ray Core and RAY_JOBS_ADDRESS target the same cluster." >&2
+        ); then
+            echo "Cleanup aborted: could not verify that Ray Core and RAY_JOBS_ADDRESS target the same cluster." >&2
+            exit 1
+        fi
+        export RAY_API_SERVER_ADDRESS="$_cleanup_dashboard"
+        export RAY_JOBS_ADDRESS="$_cleanup_dashboard"
+        export RAY_DASHBOARD_ADDRESS="$_cleanup_dashboard"
+    fi
+
+    _PRELAUNCH_JSON=$(python "${DIR}/../tools/ray_job_prelaunch.py" \
+        --kill-script "${DIR}/../tools/kill_for_ray.sh" \
+        --self-sub-id "${SELF_SUB_ID}" \
+        --stable-group "${RELAX_INITIAL_NODE_GROUP:-stable}" \
+        --elastic-group "${RELAX_ELASTIC_NODE_GROUP:-elastic}" \
+        --dashboard-address "${RAY_DASHBOARD_ADDRESS:-http://127.0.0.1:8265}")
+
+    set -x
+
+    MASTER_ADDR=$(printf '%s' "$_PRELAUNCH_JSON" | jq -r '.master_addr')
+    _RAY_JOB_ROUTER_ADDR=$(printf '%s' "$_PRELAUNCH_JSON" | jq -r '.router_addr')
+    if [ -z "$MASTER_ADDR" ] || [ "$MASTER_ADDR" = "null" ]; then
+        echo "ERROR: failed to resolve Ray head address." >&2
         exit 1
     fi
-    export RAY_API_SERVER_ADDRESS="$_cleanup_dashboard"
-    export RAY_JOBS_ADDRESS="$_cleanup_dashboard"
-    export RAY_DASHBOARD_ADDRESS="$_cleanup_dashboard"
-fi
-echo "=== Cleaning up residual Relax/SGLang worker processes ==="
-python ${DIR}/../tools/run_on_each_ray_node.py ${DIR}/../tools/kill_for_ray.sh || echo "failed"
-
-# ── reserve sglang port range from kernel ephemeral pool ────────────────────
-# Keep NCCL/Gloo ephemeral bootstrap ports from overlapping SGLang's ports.
-echo "=== Reserving sglang port ranges on all GPU nodes ==="
-# Reserved ranges:
-#   15000-20000 — SGLang scheduler and bootstrap ports.
-#   30000-32768 — fallback range for SGLang port_base adjustments.
-#   41955 — monitoring scrape target; exclude from NCCL/Gloo ephemeral allocation.
-#   65001-65500 — exclude the upper ephemeral range to avoid bootstrap conflicts
-#                 on nodes whose ip_local_port_range extends above 65000.
-python ${DIR}/../tools/run_on_each_ray_node.py --timeout 30 "sysctl -w net.ipv4.ip_local_reserved_ports=15000-20000,30000-32768,41955,65001-65500" || echo "reserve_ports failed (non-fatal)"
-
-# Two run scenarios, distinguished by whether we are inside a ray job driver:
-#   A) Entry-point mode — `bash ray-job.sh <run-script>`: this script runs in the
-#      launcher shell BEFORE our own `ray job submit`, so every RUNNING relax job
-#      in the list is a stale prior job — none is us. Safe to stop them all.
-#   B) Driver mode — `ray job submit -- bash ray-job.sh ...`: this script runs
-#      inside our own driver, so we MUST exclude our own submission_id or we
-#      suicide. Resolve it with two strategies:
-#        1) RAY_JOB_SUBMISSION_ID env var — set by Ray ≥ 2.6 via `ray job submit`.
-#        2) Fallback: Ray's job_supervisor redirects driver stdout/stderr to
-#           /tmp/ray/session_latest/logs/job-driver-<sub_id>.log, so readlink
-#           fd 1/2 recovers <sub_id>.
-SELF_SUB_ID="${RAY_JOB_SUBMISSION_ID:-}"
-if [ -z "$SELF_SUB_ID" ]; then
-    for _fd in 1 2; do
-        _path=$(readlink -f "/proc/self/fd/${_fd}" 2>/dev/null || true)
-        if [[ "$_path" =~ /job-driver-(.+)\.(log|out|err)$ ]]; then
-            SELF_SUB_ID="${BASH_REMATCH[1]}"
-            break
-        fi
-    done
-fi
-echo "=== Own ray submission_id: ${SELF_SUB_ID:-<none — pre-submit entry-point mode>} ==="
-# Collect submission_ids of RUNNING relax training jobs (skip placeholder jobs).
-# `ray job list` emits one JobDetails(...) per line; jq is unavailable for this
-# Python-repr output, so match on the same line: status RUNNING + entrypoint
-# contains `relax.entrypoints.train`, then extract submission_id.
-_OLD_RELAX_JOBS=$(ray job list 2>/dev/null \
-    | grep RUNNING \
-    | grep -F 'relax.entrypoints.train' \
-    | grep -oP "submission_id='\\K[^']+" || true)
-if [ -n "$SELF_SUB_ID" ]; then
-    # Driver mode: never stop ourselves.
-    _OLD_RELAX_JOBS=$(printf '%s\n' "$_OLD_RELAX_JOBS" | grep -vFx "$SELF_SUB_ID" || true)
-fi
-if [ -z "$_OLD_RELAX_JOBS" ]; then
-    echo "=== No stale relax training jobs to stop ==="
-else
-    echo "=== Stopping stale relax training jobs ==="
-    printf '%s\n' "$_OLD_RELAX_JOBS" | xargs --no-run-if-empty -n1 ray job stop || true
-fi
-ray serve shutdown -y
-
-# ── remove orphan placement groups ──────────────────────────────────────────
-# `ray job stop` / `ray serve shutdown` do NOT delete placement groups. When a
-# prior driver dies abnormally (e.g. SIGKILL leaving a zombie), its PGs stay in
-# CREATED state forever — GCS still thinks the owner is alive — and keep the GPUs
-# reserved, so the next training's PG request hangs in Pending Demands and this
-# script's process/job cleanup above cannot free it. At this point (before our
-# own `ray job submit`) every CREATED PG is necessarily stale, so remove them.
-echo "=== Removing orphan placement groups ==="
-python - <<'PY' || echo "orphan PG cleanup failed (non-fatal)"
-import ray
-from ray.util.placement_group import remove_placement_group, placement_group_table, PlacementGroup
-
-ray.init(address="auto", log_to_driver=False)
-try:
-    removed = 0
-    for pg_id, info in placement_group_table().items():
-        if info.get("state") == "CREATED":
-            try:
-                remove_placement_group(PlacementGroup(ray._raylet.PlacementGroupID(bytes.fromhex(pg_id))))
-                removed += 1
-            except Exception as exc:  # noqa: BLE001 - best-effort cleanup
-                print(f"  failed to remove PG {pg_id}: {exc!r}")
-    print(f"  removed {removed} orphan placement group(s)")
-finally:
-    ray.shutdown()
-PY
-
-else
-    echo "=== Skipping cluster cleanup (RELAX_SKIP_CLUSTER_CLEANUP=1) ==="
-fi
-
-set -x
-
-# ── environment setup ───────────────────────────────────────────────────────
-# Prefer a stable node with schedulable CPUs (head first), then a schedulable
-# head or GPU worker. A CPU head keeps the Manager outside GPU placement-group
-# reservations. Fall back to a zero-CPU head when no such node exists.
-# NOTE: assignment is split from `export` on purpose — `export VAR=$(...)`
-# always returns 0 (export's own exit code), which would mask failures of
-# the command substitution and defeat `set -eo pipefail` set above.
-# Filter before Ray applies its default 100-row limit so churn cannot hide the Jobs head.
-MASTER_ADDR=$(ray list nodes --filter 'state=ALIVE' --filter 'is_head_node=true' --format json | jq -r '.[0].node_ip')
-if [ -z "$MASTER_ADDR" ] || [ "$MASTER_ADDR" = "null" ]; then
-    echo "ERROR: failed to resolve Ray head address." >&2
-    exit 1
-fi
-_RAY_JOB_ROUTER_ADDR=$(ray list nodes --filter 'state=ALIVE' --limit 10000 --format json | jq -r \
-  --arg stable "${RELAX_INITIAL_NODE_GROUP:-stable}_cpu" \
-  --arg elastic "${RELAX_ELASTIC_NODE_GROUP:-elastic}_cpu" '
-  (map(select((.resources_total[$stable] // 0) > 0)) |
-    sort_by([(.resources_total.CPU // 0) == 0, (.is_head_node | not), (.resources_total.GPU // 0) == 0, -(.resources_total.GPU // 0), -(.resources_total.CPU // 0), .node_ip])) as $stable_nodes |
-  (map(select((.resources_total.CPU // 0) > 0 and (.is_head_node or (.resources_total.GPU // 0) > 0))) |
-    sort_by([(.is_head_node | not), (.resources_total[$elastic] // 0) > 0, -(.resources_total.GPU // 0), -(.resources_total.CPU // 0), .node_ip])) as $schedulable_nodes |
-  (
-    if ($stable_nodes | length) > 0 then $stable_nodes
-    elif ($schedulable_nodes | length) > 0 then $schedulable_nodes
-    else map(select(.is_head_node))
-    end
-  ) |
-  .[0].node_ip
-')
-if [ -z "$_RAY_JOB_ROUTER_ADDR" ] || [ "$_RAY_JOB_ROUTER_ADDR" = "null" ]; then
-    echo "ERROR: failed to resolve MASTER_ADDR (no ALIVE stable, GPU, or Ray head node)." >&2
-    exit 1
+    if [ -z "$_RAY_JOB_ROUTER_ADDR" ] || [ "$_RAY_JOB_ROUTER_ADDR" = "null" ]; then
+        echo "ERROR: failed to resolve MASTER_ADDR (no ALIVE stable, GPU, or Ray head node)." >&2
+        exit 1
+    fi
 fi
 export MASTER_ADDR
 

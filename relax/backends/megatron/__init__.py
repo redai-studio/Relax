@@ -24,10 +24,7 @@ except ImportError:
 # Install NPU stand-ins before a config Namespace is unpickled.
 legacy_repatch = load_megatron_adaptor()
 
-try:
-    import relax.models  # noqa: F401
-except BaseException as e:
-    print(f"failed to import relax.models, error={e}")
+# Custom Relax bridges are registered lazily via relax.models.ensure_megatron_bridge_for_checkpoint().
 
 # Extension hook (analogue of ``--custom-generate-function-path``): every
 # Megatron actor / driver loads this module, so any module names listed in
@@ -74,22 +71,37 @@ def patch_rotary_embedding(cls):
     cls.forward = _patched_forward
 
 
-try:
-    from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.text_model import (
-        Qwen3VLMoETextRotaryEmbedding,
-        Qwen3VLTextRotaryEmbedding,
-    )
+_QWEN_VL_ROTARY_PATCHED = False
+_QWEN_OMNI_ROTARY_PATCHED = False
 
-    patch_rotary_embedding(Qwen3VLTextRotaryEmbedding)
-    patch_rotary_embedding(Qwen3VLMoETextRotaryEmbedding)
-except ImportError:
-    pass
 
-try:
-    from megatron.bridge.models.qwen_omni.modelling_qwen3_omni.text_model import Qwen3OmniMoeThinkerTextRotaryEmbedding
+def ensure_qwen_vl_rotary_patches(model_type: str | None = None) -> None:
+    """Lazily patch Qwen3-VL / Qwen3-Omni rotary embeddings only when needed."""
+    global _QWEN_VL_ROTARY_PATCHED, _QWEN_OMNI_ROTARY_PATCHED
+    need_vl = model_type is None or "vl" in model_type
+    need_omni = model_type is None or "omni" in model_type
+    if need_vl and not _QWEN_VL_ROTARY_PATCHED:
+        _QWEN_VL_ROTARY_PATCHED = True
+        try:
+            from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.text_model import (
+                Qwen3VLMoETextRotaryEmbedding,
+                Qwen3VLTextRotaryEmbedding,
+            )
 
-    patch_rotary_embedding(Qwen3OmniMoeThinkerTextRotaryEmbedding)
-except ImportError:
-    pass
+            patch_rotary_embedding(Qwen3VLTextRotaryEmbedding)
+            patch_rotary_embedding(Qwen3VLMoETextRotaryEmbedding)
+        except ImportError:
+            pass
+    if need_omni and not _QWEN_OMNI_ROTARY_PATCHED:
+        _QWEN_OMNI_ROTARY_PATCHED = True
+        try:
+            from megatron.bridge.models.qwen_omni.modelling_qwen3_omni.text_model import (
+                Qwen3OmniMoeThinkerTextRotaryEmbedding,
+            )
+
+            patch_rotary_embedding(Qwen3OmniMoeThinkerTextRotaryEmbedding)
+        except ImportError:
+            pass
+
 
 logging.getLogger("megatron").setLevel(logging.WARNING)

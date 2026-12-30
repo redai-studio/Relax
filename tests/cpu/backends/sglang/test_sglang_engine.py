@@ -309,6 +309,36 @@ def test_sglang_engine_shutdown_for_recovery_counts_only_running_processes(sglan
         process.close()
 
 
+@pytest.mark.parametrize(
+    "node_rank,nnodes,transport", [(1, 2, None), (0, 2, None), (0, 1, "cuda_ipc"), (0, 1, "cuda_vmm")]
+)
+def test_gate_failure_prevents_early_gpu_allocation(monkeypatch, sglang_engine_module, node_rank, nnodes, transport):
+    from tests.cpu.backends.sglang.test_router_registration import _make_engine
+
+    module = sglang_engine_module
+    engine = _make_engine(module)
+    engine.rank = engine.node_rank = node_rank
+    engine.args._actor_ready = Mock()
+    engine._skip_router_registration = True
+    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+    monkeypatch.setattr(module, "ServerArgs", SimpleNamespace)
+    monkeypatch.setattr(module.ray, "get", Mock(side_effect=RuntimeError("offload failed")), raising=False)
+    monkeypatch.setattr(module, "launch_server_process", Mock())
+
+    with pytest.raises(RuntimeError, match="offload failed"):
+        engine._init_normal(
+            {
+                "host": "worker",
+                "node_rank": node_rank,
+                "nnodes": nnodes,
+                "dp_size": 1,
+                "mm_feature_transport": transport,
+            },
+            apply_policy_load_plan=False,
+        )
+    module.launch_server_process.assert_not_called()
+
+
 @pytest.mark.parametrize("node_rank,gated", [(0, False), (1, False), (0, True)])
 def test_launch_server_process_only_waits_for_ungated_head(monkeypatch, sglang_engine_module, node_rank, gated):
     module = sglang_engine_module

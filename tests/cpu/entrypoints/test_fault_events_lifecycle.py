@@ -171,6 +171,7 @@ def test_reference_startup_failure_cleans_once_under_watchdog(train_loader, monk
     )
     monkeypatch.setattr(replay, "replay_data_manager", manager)
     monkeypatch.setattr(controller, "HealthManager", Mock())
+    monkeypatch.setattr(controller, "create_dcs_deployment", Mock())
     monkeypatch.setattr(
         controller.Controller, "_initialize_data_system", Mock(side_effect=RuntimeError("init failed"))
     )

@@ -8,7 +8,6 @@ from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-import wandb
 from fastapi import FastAPI, Request
 from fastapi.responses import Response
 from prometheus_client import CONTENT_TYPE_LATEST
@@ -17,17 +16,15 @@ from ray import serve
 
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
-from relax.utils.metrics.adapters.apprise import _AppriseAdapter
-from relax.utils.metrics.adapters.clearml import _ClearMLAdapter
-from relax.utils.metrics.adapters.swanlab import _SwanLabAdapter
-from relax.utils.metrics.adapters.tensorboard import _TensorboardAdapter
-from relax.utils.metrics.adapters.wandb import _is_offline_mode
 from relax.utils.metrics.sglang_exporter import SGLangMetricsExporter
 from relax.utils.metrics.timeline_trace import TimelineTraceAdapter
 from relax.utils.straggler.control_routes import router as straggler_router
 
 
 logger = get_logger(__name__)
+# Lazily imported when W&B tracking is enabled; kept at module scope so tests
+# injecting a mock `wandb` into MetricsService methods keep working.
+wandb: Any = None
 
 app = FastAPI()
 app.include_router(straggler_router)
@@ -136,6 +133,8 @@ class MetricsService:
 
         if getattr(config, "use_tensorboard", False):
             try:
+                from relax.utils.metrics.adapters.tensorboard import _TensorboardAdapter
+
                 self._adapters["tensorboard"] = _TensorboardAdapter(config)
                 logger.info("TensorBoard adapter initialized")
             except Exception as e:
@@ -143,6 +142,8 @@ class MetricsService:
 
         if getattr(config, "use_clearml", False):
             try:
+                from relax.utils.metrics.adapters.clearml import _ClearMLAdapter
+
                 self._adapters["clearml"] = _ClearMLAdapter(config)
                 logger.info("ClearML adapter initialized")
             except Exception as e:
@@ -150,6 +151,8 @@ class MetricsService:
 
         if getattr(config, "use_swanlab", False):
             try:
+                from relax.utils.metrics.adapters.swanlab import _SwanLabAdapter
+
                 self._adapters["swanlab"] = _SwanLabAdapter(config)
                 logger.info("SwanLab adapter initialized")
             except Exception as error:
@@ -158,6 +161,8 @@ class MetricsService:
 
         if getattr(config, "notify_urls", None):
             try:
+                from relax.utils.metrics.adapters.apprise import _AppriseAdapter
+
                 self._adapters["apprise"] = _AppriseAdapter(config)
                 logger.info("Apprise adapter initialized")
             except Exception as e:
@@ -191,6 +196,14 @@ class MetricsService:
         rank/group), MetricsService is a single Ray Serve replica that only
         needs basic project and run name configuration.
         """
+        global wandb
+        if wandb is None:
+            import wandb as _wandb
+
+            wandb = _wandb
+
+        from relax.utils.metrics.adapters.wandb import _is_offline_mode
+
         if config.wandb_mode:
             os.environ["WANDB_MODE"] = config.wandb_mode
 
@@ -295,6 +308,11 @@ class MetricsService:
 
                 if self._use_wandb:
                     try:
+                        if wandb is None:
+                            import wandb as _wandb
+
+                            globals()["wandb"] = _wandb
+
                         self._wandb_async_steps = self._wandb_async_steps or bool(metrics_dict.get("eval/async_judge"))
                         if self._wandb_async_steps:
                             # Late eval results cannot use W&B's monotonic history
@@ -425,6 +443,11 @@ class MetricsService:
                             logger.exception(f"Failed to finish tracking backend {name}")
                 if self._use_wandb:
                     try:
+                        if wandb is None:
+                            import wandb as _wandb
+
+                            globals()["wandb"] = _wandb
+
                         wandb.finish()
                         results["wandb"] = "success"
                     except Exception as error:

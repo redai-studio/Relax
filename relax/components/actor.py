@@ -173,7 +173,15 @@ class Actor(Base):
 
         # The backend owns sync and offload lifecycles. SFT syncs before predict.
         if (not self.config.fully_async or self.config.hybrid) and not is_offline_mode(self.config):
-            self.actor_model.update_weights()
+            from relax.utils.config_serialization import can_skip_initial_colocate_weight_sync
+
+            if can_skip_initial_colocate_weight_sync(self.config, starting_step=getattr(self, "step", None)):
+                self._logger.info(
+                    "Skipping redundant initial colocate weight sync at step 0 "
+                    "(SGLang already loaded identical HF checkpoint weights)."
+                )
+            else:
+                self.actor_model.update_weights()
 
     def rebind_rollout_manager(self, rollout_manager: Any) -> None:
         """Replace the inference target while the original training workers are

@@ -555,6 +555,19 @@ def _run_scheduler_with_reply_forwarder(
     return scheduler_entrypoint(*args, **kwargs)
 
 
+def _run_scheduler_with_colocate_gate(*args, actor_offloaded, scheduler_entrypoint=None, **kwargs):
+    # Warm CPU imports before the actor releases its GPUs.
+    from sglang.srt.managers.scheduler import run_scheduler_process
+    from sglang.srt.model_executor import model_runner  # noqa: F401
+
+    parent = multiprocessing.parent_process()
+    while not actor_offloaded.value:
+        if not parent.is_alive():
+            return
+        time.sleep(0.05)
+    return (scheduler_entrypoint or run_scheduler_process)(*args, **kwargs)
+
+
 def _launch_server_with_patches(
     server_args: ServerArgs,
     parent_pid: int | None,
@@ -564,6 +577,7 @@ def _launch_server_with_patches(
     scheduler_entrypoint: Callable | None = None,
     running_limit: int | None = None,
     hot_tune: HotTuneConfig | None = None,
+    actor_offloaded=None,
 ):
     """Launch the server with the capture hooks configured by its engine.
 
@@ -665,6 +679,12 @@ def _launch_server_with_patches(
                     forwarder_module=mod_name,
                     scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
                 )
+    if actor_offloaded is not None:
+        launch_kwargs["run_scheduler_process_func"] = functools.partial(
+            _run_scheduler_with_colocate_gate,
+            actor_offloaded=actor_offloaded,
+            scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
+        )
     endpoint = os.environ.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
     if endpoint and getattr(server_args, "enable_trace", False):
         server_args.otlp_traces_endpoint = endpoint
@@ -716,6 +736,7 @@ def launch_server_process(
     genrm_queue_metrics: bool = False,
     running_limit: int | None = None,
     hot_tune: HotTuneConfig | None = None,
+    actor_ready: ray.ObjectRef | None = None,
 ) -> multiprocessing.Process:
     multiprocessing.set_start_method("spawn", force=True)
 
@@ -739,6 +760,9 @@ def launch_server_process(
     # single-writer flag has no lock for shutdown to acquire after SIGKILL.
     session_ready = multiprocessing.RawValue("b", False) if isolate_process_group else None
     target = _launch_server_with_patches
+    if actor_ready is not None:
+        actor_offloaded = multiprocessing.RawValue("b", False)
+        target = functools.partial(target, actor_offloaded=actor_offloaded)
     if hot_tune is not None:
         target = functools.partial(target, running_limit=running_limit, hot_tune=hot_tune)
     target_args = (
@@ -755,9 +779,22 @@ def launch_server_process(
     p = multiprocessing.Process(target=target, args=target_args)
     p._relax_session_ready = session_ready
     try:
-        p.start()
+        # Keep training-only imports out of the inference subprocess.
+        pythonpath = os.environ.get("PYTHONPATH")
+        try:
+            if pythonpath:
+                os.environ["PYTHONPATH"] = os.pathsep.join(
+                    path for path in pythonpath.split(os.pathsep) if "Megatron-LM" not in path
+                )
+            p.start()
+        finally:
+            if pythonpath:
+                os.environ["PYTHONPATH"] = pythonpath
         if on_started is not None:
             on_started(p)
+        if actor_ready is not None:
+            ray.get(actor_ready)
+            actor_offloaded.value = True
         if launch_gate is None:
             _wait_local_server_healthy(server_args, p, timeout=startup_timeout, cancel_event=cancel_event)
         if cancel_event is not None and cancel_event.is_set():
@@ -838,6 +875,7 @@ def _wait_server_healthy(
         for phase in phases:
             token = (admin_api_key or api_key) if phase == "flush_cache" else api_key
             headers = {"Authorization": f"Bearer {token}"} if token else {}
+            interval = 0.15
             while True:
                 _check_deadline(phase)
                 try:
@@ -856,11 +894,13 @@ def _wait_server_healthy(
                 except requests.RequestException:
                     pass
                 _check_deadline(phase)
-                interval = min(2, max(0, deadline - time.monotonic())) if deadline is not None else 2
+                if deadline is not None:
+                    interval = min(interval, max(0, deadline - time.monotonic()))
                 if cancel_event is None:
                     time.sleep(interval)
                 else:
                     cancel_event.wait(interval)
+                interval = min(0.5, interval + 0.05)
 
 
 class SGLangEngine(RayActor):
@@ -1309,6 +1349,14 @@ class SGLangEngine(RayActor):
             server_args.disaggregation_bootstrap_port if self.worker_type == "prefill" else None
         )
         self._router_dp_size = server_args.dp_size
+        actor_ready = vars(self.args).pop("_actor_ready", None)
+        if actor_ready is not None:
+            # Multi-node engines may auto-select CUDA VMM. Both GPU transports allocate
+            # memory in TokenizerManager, before the scheduler reaches its barrier.
+            if server_args.nnodes > 1 or server_args.mm_feature_transport in ("cuda_ipc", "cuda_vmm"):
+                ray.get(actor_ready)
+            else:
+                options["actor_ready"] = actor_ready
         launch_server_process(
             server_args,
             reference_publication=reference_publication,
@@ -3292,6 +3340,14 @@ def _compute_server_args(
     # Use CUDA IPC only for engines confined to one node; multi-node engines
     # retain SGLang's auto policy, including CUDA VMM where supported. SGLang
     # rejects CUDA IPC on ROCm, so ROCm engines always keep the auto policy.
+    # For real on-disk text-only checkpoints, skip CUDA IPC to avoid reserving
+    # a 1024 MiB multimodal IPC GPU pool inside TokenizerManager.
+    model_path = kwargs.get("model_path")
+    is_known_text_only = False
+    if isinstance(model_path, str) and os.path.isdir(model_path):
+        from relax.utils.misc import resolve_is_vl_model
+
+        is_known_text_only = not resolve_is_vl_model(None, model_path)
     if (
         "mm_feature_transport" in server_arg_fields
         and "mm_feature_transport" not in (sglang_overrides or {})
@@ -3299,6 +3355,7 @@ def _compute_server_args(
         and kwargs["nnodes"] == 1
         and not device_utils.is_rocm
         and (kwargs.get("device") or ("npu" if device_utils.is_npu_available else "cuda")) == "cuda"
+        and not is_known_text_only
     ):
         kwargs["mm_feature_transport"] = "cuda_ipc"
 
@@ -3351,6 +3408,62 @@ def _compute_server_args(
     ):
         # Breakable is SGLang's default prefill backend on CUDA, but it is incompatible with memory saver mode.
         kwargs["cuda_graph_backend_prefill"] = "disabled"
+
+    # Auto-bound decode CUDA graph capture max batch size when the user did not
+    # specify --sglang-cuda-graph-max-bs(-decode) explicitly. Capturing 36 graphs
+    # up to bs=256 takes ~10-30s on small models even when each engine only ever
+    # serves a small number of concurrent rollout/eval requests.
+    cg_max_bs_field = (
+        "cuda_graph_max_bs_decode"
+        if "cuda_graph_max_bs_decode" in server_arg_fields
+        else ("cuda_graph_max_bs" if "cuda_graph_max_bs" in server_arg_fields else None)
+    )
+    if (
+        is_policy_engine
+        and cg_max_bs_field is not None
+        and kwargs.get(cg_max_bs_field) is None
+        and kwargs.get("cuda_graph_bs_decode") is None
+        and kwargs.get("cuda_graph_bs") is None
+        and kwargs.get("cuda_graph_config") is None
+        and not kwargs.get("disable_cuda_graph", False)
+        and not kwargs.get("disable_decode_cuda_graph", False)
+        and not getattr(args, "use_agentic_rollout", False)
+        and not getattr(args, "partial_rollout", False)
+        and not getattr(args, "rollout_external", False)
+        and getattr(args, "sglang_config", None) is None
+        and os.environ.get("RELAX_AUTO_CUDA_GRAPH_MAX_BS", "1") != "0"
+    ):
+        import math
+
+        rollout_bs = getattr(args, "rollout_batch_size", None)
+        n_samples = getattr(args, "n_samples_per_prompt", 1) or 1
+        total_rollout_gpus = getattr(args, "rollout_num_gpus", None)
+        if not total_rollout_gpus and isinstance(getattr(args, "resource", None), dict):
+            rollout_res = args.resource.get("rollout")
+            if isinstance(rollout_res, (list, tuple)) and len(rollout_res) >= 2:
+                total_rollout_gpus = rollout_res[1]
+        gpus_per_eng = num_gpus_per_engine or getattr(args, "rollout_num_gpus_per_engine", 1) or 1
+        if rollout_bs and total_rollout_gpus:
+            num_engines = max(1, int(total_rollout_gpus) // int(gpus_per_eng))
+            peak_reqs = int(rollout_bs) * int(n_samples)
+            if getattr(args, "eval_prompt_data", None):
+                eval_bs = getattr(args, "eval_batch_size", None) or rollout_bs
+                eval_n = getattr(args, "n_samples_per_eval_prompt", 1) or 1
+                peak_reqs = max(peak_reqs, int(eval_bs) * int(eval_n))
+            per_engine_peak = math.ceil(peak_reqs / num_engines)
+            # 2x load-imbalance headroom, rounded up to a multiple of 8, clamped to [16, 256].
+            auto_max_bs = min(256, max(16, ((per_engine_peak * 2 + 7) // 8) * 8))
+            if auto_max_bs < 256:
+                kwargs[cg_max_bs_field] = auto_max_bs
+                if rank == 0:
+                    logger.info(
+                        "Auto-tuned sglang %s=%d (peak_reqs=%d across %d engines; set --sglang-%s to override)",
+                        cg_max_bs_field,
+                        auto_max_bs,
+                        peak_reqs,
+                        num_engines,
+                        cg_max_bs_field.replace("_", "-"),
+                    )
 
     # for compatibility with old args
     if len(unused_keys) > 0:

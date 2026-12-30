@@ -8,6 +8,7 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
+import torch.distributed.nn as dist_nn
 import torch.nn.functional as F
 from megatron.core import mpu
 from torch.utils.checkpoint import checkpoint
@@ -341,7 +342,7 @@ def _allgather_cp_redistribute(
 
         # Single differentiable all-reduce to gather full response from all CP ranks
         all_cat = torch.cat(full_resps, dim=0)
-        all_cat = dist.nn.all_reduce(all_cat, group=cp_group)
+        all_cat = dist_nn.all_reduce(all_cat, group=cp_group)
 
         # Re-slice each sample into zigzag CP pattern
         new_values = []

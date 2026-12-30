@@ -1,5 +1,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+from __future__ import annotations
+
+
 try:
     from enum import StrEnum
 except ImportError:
@@ -12,15 +15,11 @@ except ImportError:
 
 
 from argparse import Namespace
+from collections.abc import Iterator, Mapping
+from importlib import import_module
 from typing import Any
 
 from relax.algorithms import ALGORITHM_SPECS, algorithm_needs_critic
-from relax.components.actor import Actor
-from relax.components.actor_fwd import ActorFwd
-from relax.components.advantages import Advantages
-from relax.components.critic import Critic
-from relax.components.rollout import Rollout
-from relax.components.sft import SFT
 from relax.engine.sft.runtime import is_offline_mode
 
 
@@ -93,42 +92,62 @@ class ROLES_PPO_FULLY_ASYNC_ON_POLICY(StrEnum):
     reference: str = "reference"
 
 
-def _rl_roles(*, needs_critic: bool) -> dict:
-    """Component classes one RL algorithm binds to each role.
+_ROLE_IMPORT_SPECS: dict[ROLES, tuple[str, str]] = {
+    ROLES.actor: ("relax.components.actor", "Actor"),
+    ROLES.actor_fwd: ("relax.components.actor_fwd", "ActorFwd"),
+    ROLES.reference: ("relax.components.actor_fwd", "ActorFwd"),
+    ROLES.advantages: ("relax.components.advantages", "Advantages"),
+    ROLES.critic: ("relax.components.critic", "Critic"),
+    ROLES.rollout: ("relax.components.rollout", "Rollout"),
+    ROLES.sft: ("relax.components.sft", "SFT"),
+}
+_ROLE_CLASS_CACHE: dict[ROLES, Any] = {}
 
-    Every RL algorithm starts the same services except for the critic, which
-    only value-based estimators need.  Deriving the table from the registry is
-    what keeps ``ALGOS`` and ``--advantage-estimator`` from drifting apart: an
-    estimator argument parsing accepts can no longer fail here at
-    service-registration time, because both sides read the same dict.
 
-    This decides which class a role maps to, *not* which roles the controller
-    walks -- that is ``process_role``'s job, which reads the same
-    ``needs_critic`` through ``algorithm_needs_critic``.  ``controller.py``
-    iterates ``list(process_role(config))`` and
-    skips any role missing from this dict, so an algorithm without a critic
-    simply never matches the ``critic`` member the role sets already carry.
-    """
-    roles = {
-        ROLES.rollout: Rollout,
-        ROLES.actor: Actor,
-    }
+def _load_role_class(role: ROLES) -> Any:
+    cls = _ROLE_CLASS_CACHE.get(role)
+    if cls is None:
+        mod_path, attr = _ROLE_IMPORT_SPECS[role]
+        cls = getattr(import_module(mod_path), attr)
+        _ROLE_CLASS_CACHE[role] = cls
+    return cls
+
+
+def _rl_role_names(*, needs_critic: bool) -> tuple[ROLES, ...]:
+    roles: list[ROLES] = [ROLES.rollout, ROLES.actor]
     if needs_critic:
-        roles[ROLES.critic] = Critic
-    roles[ROLES.advantages] = Advantages
-    roles[ROLES.reference] = ActorFwd
-    roles[ROLES.actor_fwd] = ActorFwd
-    return roles
+        roles.append(ROLES.critic)
+    roles.extend((ROLES.advantages, ROLES.reference, ROLES.actor_fwd))
+    return tuple(roles)
+
+
+class _LazyRoleMap(Mapping[ROLES, Any]):
+    """Role-to-component mapping that defers component imports until lookup."""
+
+    def __init__(self, roles: tuple[ROLES, ...]) -> None:
+        self._roles = roles
+
+    def __getitem__(self, key: ROLES) -> Any:
+        for role in self._roles:
+            if role == key:
+                return _load_role_class(role)
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[ROLES]:
+        return iter(self._roles)
+
+    def __len__(self) -> int:
+        return len(self._roles)
+
+    def copy(self) -> dict[ROLES, Any]:
+        return {role: _load_role_class(role) for role in self._roles}
 
 
 # NOTE(dev): `ALGOS` keys live in a different namespace from AlgorithmSpec names.
 # "sft" is the shared offline role key selected by `loss_type`, not by
 # `--advantage-estimator`, so it stays separate from the algorithm registry.
-ALGOS = {name: _rl_roles(needs_critic=spec.needs_critic) for name, spec in ALGORITHM_SPECS.items()}
-ALGOS["sft"] = {
-    ROLES.sft: SFT,
-    ROLES.actor: Actor,
-}
+ALGOS = {name: _LazyRoleMap(_rl_role_names(needs_critic=spec.needs_critic)) for name, spec in ALGORITHM_SPECS.items()}
+ALGOS["sft"] = _LazyRoleMap((ROLES.sft, ROLES.actor))
 
 
 def process_role(config):
@@ -167,7 +186,13 @@ def resolve_algorithm(config: Namespace) -> dict[str, Any]:
     from relax.engine.sft.bootstrap import resolve_sft_algo_key
     from relax.engine.sft.runtime import is_i2i_sft
 
-    algo = ALGOS[resolve_sft_algo_key(config)].copy()
+    active_roles = set(process_role(config))
+    algo_key = resolve_sft_algo_key(config)
+    entry = ALGOS[algo_key]
+    if isinstance(entry, _LazyRoleMap):
+        algo = {role: _load_role_class(role) for role in entry._roles if role in active_roles}
+    else:
+        algo = entry.copy()
     if is_i2i_sft(config):
         from relax.components.image_sft import ImageSFT
 

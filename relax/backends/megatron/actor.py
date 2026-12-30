@@ -459,7 +459,10 @@ class MegatronTrainRayActor(TrainRayActor):
         with_ref: bool = False,
         with_opd_teacher: bool = False,
     ) -> int | None:
+        from relax.utils.config_serialization import rehydrate_config
+
         init_started = time.monotonic()
+        rehydrate_config(args)
         topology = (getattr(args, "sft_updates", None) or {}).get("parallel_topology") or {}
         args._sft_trial = ParallelTrial.from_args(args)
         if (
@@ -553,12 +556,15 @@ class MegatronTrainRayActor(TrainRayActor):
         # Must precede initialize_model_and_optimizer: the optimizer config takes its timers from the profiler.
         install_straggler_profiler(role, args)
 
-        # read config and tokenizer serialized to prevent concurrent writing bug.
-        for i in range(args.num_gpus_per_node):
-            if i == dist.get_rank() % args.num_gpus_per_node:
-                self.hf_config = load_training_hf_config(args.hf_checkpoint)
-                self.tokenizer = AutoTokenizer.from_pretrained(self.args.hf_checkpoint, trust_remote_code=True)
-            dist.barrier(group=get_gloo_group())
+        # Local rank 0 populates any local HF cache first; remaining ranks load concurrently.
+        local_rank_in_node = dist.get_rank() % args.num_gpus_per_node
+        if local_rank_in_node == 0:
+            self.hf_config = load_training_hf_config(args.hf_checkpoint)
+            self.tokenizer = AutoTokenizer.from_pretrained(self.args.hf_checkpoint, trust_remote_code=True)
+        dist.barrier(group=get_gloo_group())
+        if local_rank_in_node != 0:
+            self.hf_config = load_training_hf_config(args.hf_checkpoint)
+            self.tokenizer = AutoTokenizer.from_pretrained(self.args.hf_checkpoint, trust_remote_code=True)
 
         from relax.utils.training.flops_counter import FlopsCounter
 
@@ -795,7 +801,31 @@ class MegatronTrainRayActor(TrainRayActor):
                     self._expected_dpo_reference_identity = read_reference_identity(identity_path)
                 self._rebuild_dpo_reference(args.ref_load or args.hf_checkpoint)
             else:
-                self.load_other_checkpoint("ref", args.ref_load)
+                can_reuse_actor_weights_for_ref = (
+                    not resumed_from_megatron
+                    and not is_lora_enabled(args)
+                    and args.ref_ckpt_step is None
+                    and getattr(args, "ckpt_step", None) is None
+                    and bool(args.ref_load)
+                    and bool(args.hf_checkpoint)
+                    and os.path.realpath(args.ref_load) == os.path.realpath(args.hf_checkpoint)
+                    and not (args.load is not None and is_megatron_checkpoint(args.load))
+                    and not (
+                        args.load is not None
+                        and os.path.exists(args.load)
+                        and os.path.realpath(args.load) != os.path.realpath(args.hf_checkpoint)
+                    )
+                )
+                if can_reuse_actor_weights_for_ref:
+                    if dist.get_rank() == 0:
+                        logger.info(
+                            "Reusing freshly loaded HF actor weights for ref snapshot "
+                            "(ref_load matches hf_checkpoint: %s)",
+                            args.ref_load,
+                        )
+                    self.weights_backuper.backup("ref")
+                else:
+                    self.load_other_checkpoint("ref", args.ref_load)
 
         # Load teacher model for Megatron-based on-policy distillation
         if with_opd_teacher:
@@ -1045,6 +1075,7 @@ class MegatronTrainRayActor(TrainRayActor):
             and hasattr(self.weight_updater, "disconnect_rollout_engines")
         ):
             self.weight_updater.disconnect_rollout_engines()
+            self._rollout_engines_connected = False
         if getattr(self.args, "moe_megakernel_backend", None) == "mok":
             from megatron.core.transformer.moe.megakernel.mok.backend import MoKMegakernel
             from mok.functional import clear_workspace_cache
@@ -1059,10 +1090,10 @@ class MegatronTrainRayActor(TrainRayActor):
         # UltraEP's symmetric replica buffers belong to the original EP group,
         # including across the initial sleep before the first rollout.
         if not keep_process_groups and not getattr(self.args, "moe_enable_ultraep", False):
-            if getattr(getattr(self, "weight_updater", None), "_use_shard_p2p", False):
-                destroy_process_groups(defer_delay=True)
-            else:
-                destroy_process_groups()
+            # Defer the 2s TCP TIME_WAIT cooldown until reload_process_groups()
+            # actually recreates a group; rollout startup/generation normally spans
+            # far longer than 2s, eliminating the wait on the critical path.
+            destroy_process_groups(defer_delay=True)
 
         self._train_state_offloader.offload()
 
@@ -3233,13 +3264,15 @@ class MegatronTrainRayActor(TrainRayActor):
                 process_groups=getattr(self.weight_updater, "process_groups_for_update", None),
             )
 
-        if num_new_engines > 0 or reconnect_rollout_engines:
+        needs_initial_connect = not getattr(self, "_rollout_engines_connected", False)
+        if num_new_engines > 0 or reconnect_rollout_engines or needs_initial_connect:
             self.weight_updater.connect_rollout_engines(
                 rollout_engines,
                 rollout_engine_lock,
                 engine_gpu_counts=engine_gpu_counts,
                 engine_gpu_offsets=engine_gpu_offsets,
             )
+            self._rollout_engines_connected = True
             dist.barrier(group=get_gloo_group())
             if dist.get_rank() == 0:
                 ray.get(self.rollout_manager.clear_num_new_engines.remote())

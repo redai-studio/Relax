@@ -13,12 +13,12 @@ This package provides a distributed checkpoint engine with:
 from typing import TYPE_CHECKING
 
 from relax._version import get_versions
-from relax.distributed.checkpoint_service.backends.base import CommBackend
 from relax.distributed.checkpoint_service.config import BackendType, DCSConfig, RoleInfo
 from relax.distributed.checkpoint_service.metrics import MetricsCollector
 
 
 if TYPE_CHECKING:
+    from relax.distributed.checkpoint_service.backends.base import CommBackend
     from relax.distributed.checkpoint_service.backends.device_direct import DeviceDirectBackend
     from relax.distributed.checkpoint_service.client import CheckpointEngineClient
     from relax.distributed.checkpoint_service.coordinator import DCSCoordinator
@@ -39,6 +39,11 @@ __all__ = [
 
 
 def __getattr__(name: str):
+    if name == "CommBackend":
+        from relax.distributed.checkpoint_service.backends.base import CommBackend
+
+        globals()[name] = CommBackend
+        return CommBackend
     if name == "DeviceDirectBackend":
         from relax.distributed.checkpoint_service.backends.device_direct import DeviceDirectBackend
 

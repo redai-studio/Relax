@@ -80,6 +80,11 @@ class InfoActor:
         return host, gpu, ray.get_runtime_context().get_node_id()
 
 
+@ray.remote(num_cpus=0)
+def _probe_gpu_placement() -> tuple[str, int, str]:
+    return ray.util.get_node_ip_address(), ray_get_device_ids()[0], ray.get_runtime_context().get_node_id()
+
+
 def sort_key(x: tuple[int, str, int]) -> tuple[list[int], int]:
     _, node_identifier, gpu_id = x
     # Sort by node IP number and then by GPU ID
@@ -188,9 +193,18 @@ def create_placement_group(
     try:
         # Submit the real resource demand before waiting for elastic workers.
         ray.get(pg.ready(), timeout=timeout)
-        with probe_gpu_bundles(pg, num_gpus) as refs:
-            placements = ray.get(refs, timeout=timeout)
-        ordered = order_gpu_bundles(placements)
+        # The placement group owns these bundles, so one task per GPU suffices.
+        accelerator_kwargs = {"num_gpus": 1} if detected_accel == "CPU" else get_ray_accelerator_kwargs(1)
+        refs = [
+            _probe_gpu_placement.options(
+                scheduling_strategy=PlacementGroupSchedulingStrategy(
+                    placement_group=pg, placement_group_bundle_index=index
+                ),
+                **accelerator_kwargs,
+            ).remote()
+            for index in range(num_gpus)
+        ]
+        ordered = order_gpu_bundles(ray.get(refs, timeout=timeout))
     except BaseException as error:
         try:
             remove_placement_group(pg)
@@ -235,6 +249,8 @@ def create_rollout_manager(args, pg, data_source=None, runtime_env=None):
         for node in ray.nodes()
     )
 
+    from relax.utils.config_serialization import dehydrate_config
+
     rollout_manager = RolloutManager.options(
         **with_control_plane_affinity(
             args,
@@ -248,7 +264,7 @@ def create_rollout_manager(args, pg, data_source=None, runtime_env=None):
                 ),
             },
         )
-    ).remote(args, pg, data_source=data_source)
+    ).remote(dehydrate_config(args), pg, data_source=data_source)
 
     # Add timeout protection to prevent indefinite blocking during initialization
     # The timeout is set to 120 seconds to allow sufficient time for:
@@ -294,8 +310,16 @@ def create_rollout_manager(args, pg, data_source=None, runtime_env=None):
         ray.get(rollout_manager.check_weights.remote(action="snapshot"))
         ray.get(rollout_manager.check_weights.remote(action="reset_tensors"))
 
+    from relax.utils.config_serialization import can_skip_initial_colocate_weight_sync
+
     if args.offload_rollout:
-        ray.get(rollout_manager.offload.remote())
+        if can_skip_initial_colocate_weight_sync(args):
+            logger.info(
+                "Skipping initial Rollout offload after startup (colocate step 0 shares identical HF weights "
+                "and proceeds directly to rollout)."
+            )
+        else:
+            ray.get(rollout_manager.offload.remote())
 
     return rollout_manager, num_rollout_per_epoch
 

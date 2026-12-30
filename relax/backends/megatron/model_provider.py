@@ -147,11 +147,15 @@ def _initialize_model_provider(args: argparse.Namespace) -> Any:
     if not args.custom_model_provider_path and args.megatron_to_hf_mode == "bridge":
         from megatron.bridge import AutoBridge
 
-        from relax.models import _MINIMAX_IMPORT_ERROR
+        import relax.models as relax_models
 
+        relax_models.ensure_megatron_bridge_for_checkpoint(args.hf_checkpoint)
         bridge = AutoBridge.from_hf_pretrained(args.hf_checkpoint, trust_remote_code=True)
-        if _MINIMAX_IMPORT_ERROR is not None and bridge.hf_pretrained.config.model_type == "minimax_m3_vl":
-            raise ImportError("Failed to register the Relax MiniMax Bridge.") from _MINIMAX_IMPORT_ERROR
+        if (
+            relax_models._MINIMAX_IMPORT_ERROR is not None
+            and bridge.hf_pretrained.config.model_type == "minimax_m3_vl"
+        ):
+            raise ImportError("Failed to register the Relax MiniMax Bridge.") from relax_models._MINIMAX_IMPORT_ERROR
         provider = bridge.to_megatron_provider(load_weights=False)
     elif Envs.RELAX_QWEN38_CP_QUAD_ZIGZAG and args.context_parallel_size > 1:
         raise ValueError("Quad zigzag requires the Qwen Bridge provider without --custom-model-provider-path")

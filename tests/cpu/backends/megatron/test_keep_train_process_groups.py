@@ -66,6 +66,7 @@ def test_actor_preserves_groups_across_per_step_offload_and_weight_sync(monkeypa
     )
     actor.role = "actor"
     actor._keep_train_process_groups = True
+    actor._rollout_engines_connected = True
     actor._flush_resident_sft_parameters = Mock()
     actor._train_state_offloader = SimpleNamespace(uses_tms=False, offload=Mock(), disable_during_update=nullcontext)
     actor.weight_updater = SimpleNamespace(update_weights=Mock())
@@ -94,7 +95,7 @@ def test_actor_preserves_groups_across_per_step_offload_and_weight_sync(monkeypa
     destroy.assert_not_called()
     actor.args.moe_enable_ultraep = False
     sleep(actor)
-    destroy.assert_called_once_with()
+    destroy.assert_called_once_with(defer_delay=True)
     destroy.reset_mock()
     actor._keep_train_process_groups = False
     update_weights(actor)

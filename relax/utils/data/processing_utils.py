@@ -482,8 +482,10 @@ def load_processor(name_or_path: str, **kwargs):
         if processor is not None:
             return processor
 
-    # Register local HF configurations in fresh preprocessing workers.
-    import relax.models  # noqa: F401
+    # Register local HF configurations in fresh preprocessing workers without loading Megatron bridges.
+    from relax.models import register_hf_configs
+
+    register_hf_configs()
 
     try:
         proc = AutoProcessor.from_pretrained(name_or_path, **kwargs)
