@@ -7,6 +7,7 @@ import json
 from collections import Counter
 
 from relax.utils.data.document_packing import document_packs, padded_length
+from relax.utils.env import Envs
 
 
 PLAN_KEY = "_sft_packed_length_rounds_v1"
@@ -37,17 +38,26 @@ def build_document_packs(lengths, sizes, dp_size, capacity):
     """Build whole-document packs in complete DP rounds before rank
     assignment."""
     ordered = sorted(lengths, key=lambda i: (-sizes[i], i))
-    total = sum(sizes.values())
     if sizes[ordered[0]] > capacity:
         raise ValueError("A document exceeds the physical packing capacity")
-    min_rounds = (total + capacity * dp_size - 1) // (capacity * dp_size)
+    pack_cap = capacity
+    target_cap = Envs.RELAX_SFT_PACK_TARGET_TOKENS
+    if target_cap > 0:
+        pack_cap = min(capacity, target_cap)
+    oversized_cnt = sum(1 for i in ordered if sizes[i] > pack_cap)
+    # Keep solo documents in (pack_cap, capacity] unmerged while bounding
+    # multi-document packs to pack_cap so peak host/device memory stays stable.
+    remaining_total = sum(sizes[i] for i in ordered[oversized_cnt:])
+    min_packs = oversized_cnt + (remaining_total + pack_cap - 1) // pack_cap
+    max_rounds = len(ordered) // dp_size
+    min_rounds = min(max_rounds, max(1, (min_packs + dp_size - 1) // dp_size))
     for count in range(min_rounds * dp_size, len(ordered) + 1, dp_size):
         packs = [[i] for i in ordered[:count]]
         loads = [sizes[i] for i in ordered[:count]]
         for i in ordered[count:]:
             target = min(range(count), key=loads.__getitem__)
-            if loads[target] + sizes[i] > capacity:
-                target = _make_room(packs, loads, sizes, sizes[i], capacity)
+            if loads[target] + sizes[i] > pack_cap:
+                target = _make_room(packs, loads, sizes, sizes[i], pack_cap)
                 if target is None:
                     break
             packs[target].append(i)

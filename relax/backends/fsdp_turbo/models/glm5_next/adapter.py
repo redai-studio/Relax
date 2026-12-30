@@ -65,6 +65,8 @@ def glm5_next_token_nll(
     targets: torch.Tensor,
     multimodal: dict[str, Any],
     device: torch.device,
+    *,
+    packed_layout: Any = None,
 ) -> torch.Tensor:
     """Run Glm5Next forward while projecting only supervised positions through
     lm_head.
@@ -88,6 +90,8 @@ def glm5_next_token_nll(
         "use_cache": False,
         "return_dict": True,
     }
+    if packed_layout is not None:
+        forward_kwargs["sft_packing_layout"] = packed_layout
     for key, value in multimodal.items():
         if not isinstance(value, torch.Tensor):
             forward_kwargs[key] = value
@@ -128,8 +132,11 @@ def glm5_next_token_nll(
         if not has_supervised:
             # Keep one token flowing through lm_head so FSDP2 hooks stay synchronized across ranks.
             return (hidden[:1, :1, :],)
-        shift_hidden = hidden[:, :-1, :].reshape(-1, hidden.shape[-1])
-        return (shift_hidden.index_select(0, select_positions).unsqueeze(0),)
+        if packed_layout is not None:
+            flat_hidden = hidden.reshape(-1, hidden.shape[-1])
+        else:
+            flat_hidden = hidden[:, :-1, :].reshape(-1, hidden.shape[-1])
+        return (flat_hidden.index_select(0, select_positions).unsqueeze(0),)
 
     handle = inner.lm_head.register_forward_pre_hook(select_hidden)
     try:
@@ -327,6 +334,10 @@ def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
                 module.use_fused_clipped_swiglu = True
                 patched_experts += 1
 
+    if getattr(getattr(config, "relax_performance", None), "use_packing", False):
+        from relax.backends.fsdp_turbo.packed_model import prepare_packing
+
+        prepare_packing(model)
     unsharded_param_shapes = {name: tuple(param.shape) for name, param in model.named_parameters()}
     turbo = FSDPTurbo(config=config, model=model)
     turbo.model._relax_unsharded_param_shapes = unsharded_param_shapes
