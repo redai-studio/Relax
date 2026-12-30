@@ -1,13 +1,12 @@
 #!/bin/bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 #
-# Full-depth GLM-5.4 on 12 eight-GPU RDMA nodes. TP8 stays within a node.
-# PP3 splits the prelude, recurrent region and coda across 26 / 28 / 24 layers.
+# Full-depth GLM-5.4 on 16 eight-GPU RDMA nodes. TP8 stays within a node.
 # Export NCCL_IB_GID_INDEX and NVSHMEM_IB_GID_INDEX if the fabric requires a specific GID.
 # The long-pack recipe uses the GLM Flash Megatron patch, FlashMLA and cuDNN DSA when available.
 # Set SAVE_INTERVAL=0 for benchmarks, or keep EXP_NAME and SAVE_DIR to resume a native checkpoint.
 # MODEL_DIR=... DATA_DIR=... SAVE_DIR=... RAY_JOBS_ADDRESS=... SAVE_INTERVAL=0 \
-#   bash scripts/training/sft/run-glm5.4-bf16-96xgpu.sh
+#   bash scripts/training/sft/run-glm5.4-bf16-128xgpu.sh
 
 set -eo pipefail
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
@@ -20,8 +19,8 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 HF_CHECKPOINT="${MODEL_DIR}${MODEL_NAME:+/${MODEL_NAME}}"
 TRAIN_FILE="${TRAIN_FILE:-train.jsonl}"
 
-EXP_NAME="${EXP_NAME:-glm5.4-bf16-full-sft-pp3}"
-export TP_SIZE=8 PP_SIZE=3 EP_SIZE=32
+EXP_NAME="${EXP_NAME:-glm5.4-bf16-full-sft-pp1}"
+export TP_SIZE=8 PP_SIZE=1 EP_SIZE=128
 
 if [[ ! -f "${DATA_DIR}/${TRAIN_FILE}" ]]; then
     echo "Missing training data: ${DATA_DIR}/${TRAIN_FILE}" >&2
@@ -70,7 +69,7 @@ if [[ "${SAVE_INTERVAL:-20}" != 0 ]]; then
 fi
 
 RESOURCE_ARGS=(
-    --resource '{"actor":[1,96],"sft":[1,0]}'
+    --resource '{"actor":[1,128],"sft":[1,0]}'
     --num-gpus-per-node 8
     --num-data-storage-units 1
     --sft-max-in-flight-steps 2

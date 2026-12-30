@@ -203,7 +203,7 @@ class LoopAttention(DSAttention):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         per_token_kl = self.config.calculate_per_token_loss and self.config.dsa_indexer_use_sparse_loss
-        split = getattr(self.config, "_relax_pp3_training", False) and per_token_kl
+        split = getattr(self.config, "_relax_training", False) and per_token_kl
         self.query_group = self.pg_collection.tp if split else None
         self.cudnn_backward = False
         if split and torch.cuda.get_device_capability()[0] == 9:
