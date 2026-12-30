@@ -439,6 +439,18 @@ class EngineGroup:
     def uses_elastic_registry_cleanup(self) -> bool:
         return self.supports_elastic_router_cleanup() and elastic_rollout_enabled(self.args)
 
+    def has_pending_registration_cleanup(self) -> bool:
+        if not self.uses_elastic_registry_cleanup():
+            return any(record.cleanup_pending for record in self.engine_init_records.values())
+
+        # TP peers can exit between recovery passes. Only each engine's head
+        # registers with Router and DCS, and an empty slot proves neither removal.
+        for slot in range(0, len(self.all_engines), self.nodes_per_engine):
+            record = self.engine_init_records.get(slot)
+            if record is None or not record.router_removed or not record.dcs_unregistered:
+                return True
+        return False
+
     def cleanup_confirmed_dead_engine(self, engine_index: int, engine: ActorHandle) -> None:
         slot = engine_index * self.nodes_per_engine
         record = self.engine_init_records.get(slot)
@@ -2445,13 +2457,15 @@ class RolloutManager(ReloadableMixin):
 
     @ray.method(concurrency_group="health_monitoring")
     def health_monitoring_pause(self) -> None:
-        for monitor in self._health_monitors:
-            monitor.pause()
+        with self._engine_lifecycle_lock:
+            for monitor in self._health_monitors:
+                monitor.pause()
 
     @ray.method(concurrency_group="health_monitoring")
     def health_monitoring_resume(self) -> None:
-        for monitor in self._health_monitors:
-            monitor.resume()
+        with self._engine_lifecycle_lock:
+            for monitor in self._health_monitors:
+                monitor.resume()
 
     async def check_weights(self, action: str):
         refs = [engine.check_weights.remote(action=action) for engine in self.rollout_engines]
@@ -3604,9 +3618,11 @@ class RolloutManager(ReloadableMixin):
             )
             monitor = RolloutHealthMonitor(engine_group, self.args, on_actor_dead=on_actor_dead)
             monitor.start()
-            if on_actor_dead is not None and any(m.is_checking_enabled() for m in self._health_monitors):
-                monitor.resume()
-            self._health_monitors.append(monitor)
+            # Publish the monitor in the same critical section as inheriting its state.
+            with self._engine_lifecycle_lock:
+                if on_actor_dead is not None and any(m.is_checking_enabled() for m in self._health_monitors):
+                    monitor.resume()
+                self._health_monitors.append(monitor)
 
         logger.info(
             f"{log_prefix} {replica_str}: fully registered. "
@@ -5467,7 +5483,7 @@ class RolloutManager(ReloadableMixin):
                 if (target is None or group is target)
                 and group.lifecycle_status in (EngineGroupLifecycle.ACTIVE, EngineGroupLifecycle.DRAINING)
                 and all(engine is None for engine in group.all_engines)
-                and not any(record.cleanup_pending for record in group.engine_init_records.values())
+                and not group.has_pending_registration_cleanup()
             ]
             monitors_to_remove = [
                 monitor

@@ -575,6 +575,14 @@ def test_recovery_waits_for_all_nodes_of_elastic_engine(monkeypatch):
     assert group.all_engines == [None, None]
     assert server.num_new_engines == 0
 
+    # Another replica finishes scaling in after the peer exits, before the next recovery.
+    manager = create_test_manager(args=args, servers={"default": server})
+    remove_pg = MagicMock()
+    monkeypatch.setattr(rollout.ray.util, "remove_placement_group", remove_pg)
+    manager._cleanup_engine_groups(server)
+    remove_pg.assert_not_called()
+    assert server.engine_groups == [group]
+
     server.recover()
 
     assert group.all_engines == replacements
