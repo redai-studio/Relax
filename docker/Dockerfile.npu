@@ -34,6 +34,7 @@ ARG NO_PROXY
 ARG http_proxy
 ARG https_proxy
 ARG no_proxy
+ARG SOC_VERSION_FOR_SGL_BUILD
 
 ENV http_proxy=${HTTP_PROXY} \
     https_proxy=${HTTPS_PROXY} \
@@ -133,64 +134,25 @@ FROM torch_base AS op_build
 RUN pip install --no-cache-dir build pybind11 decorator attrs psutil pyyaml protobuf 'numpy<2' scipy && \
     python -c "import scipy.sparse"
 
-# Share the pinned checkout, but keep each wheel's compilation independent.
-FROM op_build AS sgl_kernel_source
+FROM op_build AS sgl_kernel_builder
 ARG SGL_KERNEL_NPU_COMMIT=2415c348f5b1dbbd603acc07a42e19c150e2175b
-WORKDIR /root/sgl-kernel-npu
-RUN git clone https://github.com/sgl-project/sgl-kernel-npu.git . && \
-    git fetch --depth 1 origin "${SGL_KERNEL_NPU_COMMIT}" && git checkout --detach "${SGL_KERNEL_NPU_COMMIT}"
-ENV PIP_NO_DEPS=1 PIP_NO_BUILD_ISOLATION=1
-
-# Copy only the patched inputs each builder consumes. Fail if a new patch
-# touches a path that none of the builders below would pick up.
-FROM sgl_kernel_source AS sgl_kernel_patched
-COPY docker/npu_patch/sgl-kernel-npu.patch /tmp/sgl-kernel-npu.patch
-RUN git apply --index /tmp/sgl-kernel-npu.patch && \
-    git diff --cached --exit-code -- . ':!build.sh' ':!contrib/torch_memory_saver' ':!python/sgl_kernel_npu'
-
-FROM sgl_kernel_source AS sgl_kernel_native
-RUN git submodule update --init third_party/catlass third_party/pto-isa
-ENV BUILD_CATLASS_MODULE=ON
-
-# The refactor build replaces the legacy kernels wheel produced by build.sh -a all.
-FROM sgl_kernel_native AS sgl_kernel_builder
-COPY --from=sgl_kernel_patched /root/sgl-kernel-npu/python/sgl_kernel_npu/ python/sgl_kernel_npu/
-ARG NATIVE_BUILD_JOBS=24
-RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
-    source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && \
-    source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh && \
-    python setup.py --arch-version 2201 --jobs "${NATIVE_BUILD_JOBS}" --third-party ops_transformer
-
-FROM sgl_kernel_native AS sgl_deepep_builder
-RUN dep=csrc/deepep/ops/third_party/catlass && \
-    git clone --no-checkout https://gitcode.com/cann/catlass.git "$dep" && \
-    git -C "$dep" checkout -B catlass-v1-stable 404b4309c4e6366f2019fdba8feac376e0021836
-COPY --from=sgl_kernel_patched /root/sgl-kernel-npu/build.sh ./
 ARG SOC_VERSION_FOR_SGL_BUILD
+ARG NATIVE_BUILD_JOBS=24
+COPY docker/npu_patch/sgl-kernel-npu.patch /tmp/sgl-kernel-npu.patch
+# Build the Ascend 910C (A3) kernel wheels for architecture 2201.
 RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && \
     source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh && \
-    VERSION=2026.11.0.post4 bash build.sh -a deepep "${SOC_VERSION_FOR_SGL_BUILD}"
-
-FROM sgl_kernel_source AS sgl_attentions_builder
-RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
-    source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && \
-    source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh && \
-    bash build.sh -a attentions
-
-FROM sgl_kernel_source AS sgl_memory_saver_builder
-COPY --from=sgl_kernel_patched /root/sgl-kernel-npu/contrib/torch_memory_saver/ contrib/torch_memory_saver/
-RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
-    source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && \
-    source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh && \
-    bash build.sh -a memory-saver
-
-# Keep one COPY layer in the runtime and support the legacy docker-ascend builder.
-FROM scratch AS sgl_kernel_wheels
-COPY --from=sgl_kernel_builder /root/sgl-kernel-npu/output/sgl_kernel_npu-*refactor*2201*all*.whl /
-COPY --from=sgl_deepep_builder /root/sgl-kernel-npu/output/deep_ep-*.whl /
-COPY --from=sgl_attentions_builder /root/sgl-kernel-npu/output/attentions-*.whl /
-COPY --from=sgl_memory_saver_builder /root/sgl-kernel-npu/output/torch_memory_saver-*.whl /
+    git clone https://github.com/sgl-project/sgl-kernel-npu.git /root/sgl-kernel-npu && \
+    cd /root/sgl-kernel-npu && git fetch --depth 1 origin "${SGL_KERNEL_NPU_COMMIT}" && git checkout --detach "${SGL_KERNEL_NPU_COMMIT}" && \
+    git apply /tmp/sgl-kernel-npu.patch && \
+    git submodule update --init third_party/catlass third_party/pto-isa && \
+    dep=csrc/deepep/ops/third_party/catlass && \
+    git clone --no-checkout https://gitcode.com/cann/catlass.git "$dep" && \
+    git -C "$dep" checkout -B catlass-v1-stable 404b4309c4e6366f2019fdba8feac376e0021836 && \
+    export VERSION=2026.11.0.post4 BUILD_CATLASS_MODULE=ON PIP_NO_DEPS=1 PIP_NO_BUILD_ISOLATION=1 && \
+    bash build.sh -a all "${SOC_VERSION_FOR_SGL_BUILD}" && \
+    python setup.py --arch-version 2201 --jobs ${NATIVE_BUILD_JOBS} --third-party ops_transformer
 
 FROM op_build AS hyper_multicore_builder
 ARG HYPER_MULTICORE_REPO=https://github.com/mindspore-ai/hyper-multicore.git
@@ -355,7 +317,10 @@ RUN git clone https://github.com/fishAndShrimp/sglang.git /root/sglang && \
     SGLANG_BUILD_RUST_EXTS=none SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG=1.0.0.dev0+g9b4f4d02 \
         python -m pip install -e 'python[srt_npu]' --config-settings editable_mode=compat --constraint /tmp/constraint.txt
 
-COPY --from=sgl_kernel_wheels / /tmp/npu-wheels/
+COPY --from=sgl_kernel_builder /root/sgl-kernel-npu/output/deep_ep-*.whl \
+    /root/sgl-kernel-npu/output/attentions-*.whl \
+    /root/sgl-kernel-npu/output/torch_memory_saver-*.whl \
+    /root/sgl-kernel-npu/output/sgl_kernel_npu-*refactor*2201*all*.whl /tmp/npu-wheels/
 RUN pip install --no-deps --force-reinstall /tmp/npu-wheels/*.whl && \
     site=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))') && \
     test -s "$site"/deep_ep/deep_ep_cpp.*.so && \

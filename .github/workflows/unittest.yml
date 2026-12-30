@@ -232,12 +232,15 @@ jobs:
             --workdir /workspace/Relax \
             --env "ASCEND_VISIBLE_DEVICES=${CI_DEVICES:?Missing device allocation}" \
             --env ASCEND_RT_VISIBLE_DEVICES=0,1 \
+            --env OMP_NUM_THREADS=1 --env MKL_NUM_THREADS=1 --env OPENBLAS_NUM_THREADS=1 \
             "$CI_IMAGE" bash -eo pipefail -c '
               cp -a --no-preserve=ownership /source/. /workspace/Relax/
               export LD_LIBRARY_PATH=/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:${LD_LIBRARY_PATH:-}
               npu-smi info
               python3 -c "import torch, torch_npu; assert torch.npu.device_count() == 2, torch.npu.device_count()"
-              python3 -m pytest tests/npu -v -ra --tb=short --durations=50 --junitxml=/artifacts/junit.xml \
+              # Keep device tests on one worker while the other runs host and Gloo tests.
+              python3 -m pytest tests/npu -n 2 --dist loadgroup --max-worker-restart=0 \
+                -v -ra --tb=short --durations=50 --junitxml=/artifacts/junit.xml \
                 2>&1 | tee /artifacts/pytest.log
             '
 

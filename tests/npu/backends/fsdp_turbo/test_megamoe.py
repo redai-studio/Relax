@@ -67,6 +67,7 @@ def _check_dispatch(rank, rendezvous):
         dist.destroy_process_group()
 
 
+@pytest.mark.xdist_group("npu")
 @pytest.mark.skipif(not hasattr(torch, "npu") or torch.npu.device_count() < 2, reason="Requires two Ascend NPUs")
 def test_megamoe_dispatch(tmp_path: Path):
     mp.spawn(_check_dispatch, args=((tmp_path / "hccl").as_uri(),), nprocs=2)

@@ -26,6 +26,7 @@ def reference(q, k, v, dout, lengths, used):
     return output.detach(), lse, grads
 
 
+@pytest.mark.xdist_group("npu")
 @pytest.mark.skipif(not hasattr(torch, "npu") or not torch.npu.is_available(), reason="Requires an Ascend NPU")
 @pytest.mark.parametrize(
     "lengths,used,poison",
@@ -102,6 +103,7 @@ def test_grouped_backward_storage_and_tail(lengths: list[int], used: list[int], 
         torch.testing.assert_close(got[check].cpu().float(), want[check], atol=0.08, rtol=0.08)
 
 
+@pytest.mark.xdist_group("npu")
 @pytest.mark.skipif(not hasattr(torch, "npu") or not torch.npu.is_available(), reason="Requires an Ascend NPU")
 @pytest.mark.parametrize("lengths", [(5,), (7, 4, 13), (17, 49)])
 def test_shared_grouped_qsa(lengths):
