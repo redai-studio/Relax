@@ -44,6 +44,7 @@ ROLLOUT_ARGS=(
    --input-key prompt
    --label-key label
    --apply-chat-template
+   --rollout-shuffle
    --rm-type openr1mm
    --num-rollout ${NUM_ROLLOUT}
    --rollout-batch-size 32

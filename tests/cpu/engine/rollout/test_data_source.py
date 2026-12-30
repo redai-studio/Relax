@@ -202,6 +202,45 @@ class TestDataSourceIntegration:
         yield filepath, data
         os.unlink(filepath)
 
+    def test_streaming_without_rollout_shuffle_prefetches_in_file_order(self, jsonl_file, data_source_module):
+        filepath, rows = jsonl_file
+        args = Namespace(
+            prompt_data=filepath,
+            rollout_global_dataset=True,
+            hf_checkpoint=None,
+            dump_details=None,
+            use_streaming_dataset=True,
+            rollout_max_prompt_len=None,
+            input_key="text",
+            multimodal_keys={"image": "images"},
+            opd_teacher_prompt_key=None,
+            opd_teacher_image_key=None,
+            label_key="label",
+            tool_key=None,
+            metadata_key="metadata",
+            system_prompt=None,
+            apply_chat_template=False,
+            apply_chat_template_kwargs=None,
+            use_audio_in_video=False,
+            rollout_seed=42,
+            rollout_shuffle=False,
+            n_samples_per_prompt=1,
+            custom_prompt_path=None,
+            streaming_buffer_size=100,
+            prefetch_chunk_size=4,
+            prefetch_max_cached=4,
+            prefetch_num_workers=1,
+        )
+        source = data_source_module.RolloutDataSource(args)
+        prefetch = source.dataset._prefetch_buffer
+        try:
+            # The first row must be loaded in the background, before anyone asks for it.
+            assert prefetch.wait_for(0, timeout=5)
+            groups = source.get_samples(2 * len(rows))
+        finally:
+            prefetch.stop()
+        assert [group[0].label for group in groups] == [row["label"] for row in rows] * 2
+
     def test_factory_function_streaming(self, jsonl_file, data_source_module):
         """Test _create_dataset factory with streaming enabled."""
         from relax.utils.data.streaming_dataset import StreamingDataset

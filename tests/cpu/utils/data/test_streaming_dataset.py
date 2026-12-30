@@ -897,6 +897,22 @@ class TestStreamingDataset:
         finally:
             buffer.stop()
 
+    @pytest.mark.parametrize("saved_shuffled", [False, True])
+    def test_resume_without_shuffle_follows_the_saved_order(self, jsonl_file, mock_tokenizer, saved_shuffled):
+        """A state without a shuffle entry comes from a run that was always
+        shuffled."""
+        filepath, data = jsonl_file
+        saved = StreamingDataset(filepath, mock_tokenizer, processor=None, max_length=None, shuffle=saved_shuffled)
+        saved.get_batch(5)
+        resumed = StreamingDataset(filepath, mock_tokenizer, processor=None, max_length=None, shuffle=False)
+        resumed.shuffle(0)
+        resumed.load_state(saved.get_state())
+
+        # Read past the end of the epoch: the next one must use the same kind of order.
+        expected, _ = saved.get_batch(len(data))
+        actual, _ = resumed.get_batch(len(data))
+        assert [sample.prompt for sample in actual] == [sample.prompt for sample in expected]
+
     def test_shuffle_epoch(self, jsonl_file, mock_tokenizer):
         """Test that shuffle produces different order."""
         filepath, data = jsonl_file
