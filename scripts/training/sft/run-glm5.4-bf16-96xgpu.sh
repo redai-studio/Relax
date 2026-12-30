@@ -37,37 +37,20 @@ fi
 
 source "${SCRIPT_DIR}/../../models/glm5.4-754B-A40B.sh"
 
-# DeepEP needs RDMA across nodes. Use the native NCCL dispatcher for TCP runs.
-if [[ "${NCCL_IB_DISABLE:-0}" == 1 ]]; then
-    DISPATCH_ARGS=(--moe-token-dispatcher-type alltoall)
-else
-    DISPATCH_ARGS=(--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend deepep --moe-flex-dispatcher-num-sms 24)
-fi
-
-# Forward the submitter's network selection to Ray workers.
+# Forward the network selection to Ray workers.
 RUNTIME_ENV_JSON=$(python3 - <<'PYENV'
 import json
 import os
 
 runtime = json.loads(os.environ["RUNTIME_ENV_JSON"])
-for name in (
-    "GLOO_SOCKET_IFNAME",
-    "NCCL_SOCKET_IFNAME",
-    "NCCL_SOCKET_FAMILY",
-    "NCCL_IB_DISABLE",
-    "NCCL_IB_GID_INDEX",
-    "NVSHMEM_IB_GID_INDEX",
-    "NCCL_NET",
-    "NCCL_SOCKET_NTHREADS",
-    "NCCL_NSOCKS_PERTHREAD",
-):
-    if os.environ.get(name):
-        runtime["env_vars"][name] = os.environ[name]
+for key in ("GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME", "NCCL_SOCKET_FAMILY",
+            "NCCL_IB_DISABLE", "NCCL_IB_GID_INDEX", "NVSHMEM_IB_GID_INDEX",
+            "NCCL_NET", "NCCL_SOCKET_NTHREADS", "NCCL_NSOCKS_PERTHREAD"):
+    if os.environ.get(key):
+        runtime["env_vars"][key] = os.environ[key]
 print(json.dumps(runtime))
 PYENV
 )
-
-TRAIN_ENV_VARS='{"PYTORCH_CUDA_ALLOC_CONF":"expandable_segments:True","TORCHINDUCTOR_COMPILE_THREADS":"1"}'
 
 CKPT_ARGS=(
     --hf-checkpoint "${HF_CHECKPOINT}"
@@ -86,6 +69,13 @@ if [[ "${SAVE_INTERVAL:-20}" != 0 ]]; then
     )
 fi
 
+RESOURCE_ARGS=(
+    --resource '{"actor":[1,96],"sft":[1,0]}'
+    --num-gpus-per-node 8
+    --num-data-storage-units 1
+    --sft-max-in-flight-steps 2
+)
+
 SFT_ARGS=(
     --loss-type sft
     --num-rollout "${NUM_ROLLOUT:-20}"
@@ -102,24 +92,19 @@ SFT_ARGS=(
     --rollout-batch-size 128
     --global-batch-size 128
     --seq-length 32768
+    --sft-prefetch-num-workers 16
+    --sft-prefetch-buffer-size 256
+    --calculate-per-token-loss
+)
+
+PERF_ARGS=(
     --use-dynamic-batch-size
     --max-tokens-per-gpu 32768
     --qkv-format thd
     --data-pad-size-multiplier 128
     --balance-data
-    --sft-max-in-flight-steps 2
-    --sft-prefetch-num-workers 16
-    --sft-prefetch-buffer-size 256
-    --sft-tq-timeout-minutes 120
     --sft-chunked-logits
     --sft-logits-chunk-size 1024
-    --calculate-per-token-loss
-    --seed 42
-)
-
-PERF_ARGS=(
-    --train-env-vars "${TRAIN_ENV_VARS}"
-    --distributed-timeout-minutes 120
     --bf16
     --tensor-model-parallel-size "${TP_SIZE}"
     --sequence-parallel
@@ -131,20 +116,28 @@ PERF_ARGS=(
     --expert-model-parallel-size "${EP_SIZE}"
     --expert-tensor-parallel-size 1
     --moe-router-fusion
-    "${DISPATCH_ARGS[@]}"
     --moe-shared-expert-overlap
     --recompute-granularity full
     --recompute-method uniform
     --recompute-num-layers 2
     --disable-weights-backuper
     --no-offload-train
+    # Leave room for NCCL buffers on the first gradient-norm reduction.
+    --empty-unused-memory-level 1
     --attention-backend flash
     --attention-softmax-in-fp32
     --attention-dropout 0
     --hidden-dropout 0
-    --manual-gc
-    --manual-gc-interval 10
 )
+if [[ "${NCCL_IB_DISABLE:-0}" == 1 ]]; then
+    PERF_ARGS+=(--moe-token-dispatcher-type alltoall)
+else
+    PERF_ARGS+=(
+        --moe-token-dispatcher-type flex
+        --moe-flex-dispatcher-backend deepep
+        --moe-flex-dispatcher-num-sms 24
+    )
+fi
 
 OPTIMIZER_ARGS=(
     --optimizer adam
@@ -165,20 +158,26 @@ OPTIMIZER_ARGS=(
     --accumulate-allreduce-grads-in-fp32
 )
 
-# Leave room for NCCL buffers on the first gradient-norm reduction.
+MISC_ARGS=(
+    --distributed-timeout-minutes 120
+    --sft-tq-timeout-minutes 120
+    --manual-gc
+    --manual-gc-interval 10
+    --seed 42
+    --train-env-vars '{"PYTORCH_CUDA_ALLOC_CONF":"expandable_segments:True","TORCHINDUCTOR_COMPILE_THREADS":"1"}'
+)
+
 ray job submit ${RAY_NO_WAIT:+--no-wait} \
     --address="${RAY_JOBS_ADDRESS}" \
     ${RAY_SUBMISSION_ID:+--submission-id "${RAY_SUBMISSION_ID}"} \
     ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
     --runtime-env-json="${RUNTIME_ENV_JSON}" \
     -- python3 -m relax.entrypoints.train \
-    --resource '{"actor":[1,96],"sft":[1,0]}' \
-    --num-gpus-per-node 8 \
-    --num-data-storage-units 1 \
     "${MODEL_ARGS[@]}" \
     "${CKPT_ARGS[@]}" \
+    "${RESOURCE_ARGS[@]}" \
     "${SFT_ARGS[@]}" \
     "${PERF_ARGS[@]}" \
     "${OPTIMIZER_ARGS[@]}" \
-    --empty-unused-memory-level 1 \
+    "${MISC_ARGS[@]}" \
     "$@"
