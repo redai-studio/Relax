@@ -1,0 +1,621 @@
+diff --git a/mindspeed_ops/api/triton/l2norm.py b/mindspeed_ops/api/triton/l2norm.py
+index 0487ee97f262bc211631c7c132decf288b6023ee..c1ff55a3a9a346792ac5d6d87f0467c6b7240823 100644
+--- a/mindspeed_ops/api/triton/l2norm.py
++++ b/mindspeed_ops/api/triton/l2norm.py
+@@ -1,37 +1,75 @@
+-# -*- coding: utf-8 -*-
+-# Copyright (c) 2026, Huawei Technologies Co., Ltd.  All rights reserved.
++# Copyright 2026 Huawei Technologies Co., Ltd.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++#
+ # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
++#
++# This source code is licensed under the MIT license: the full license text
++# and the upstream attribution are in
++#   third_party/flash-linear-attention/LICENSE
++# Upstream project: https://github.com/fla-org/flash-linear-attention
+ from typing import Optional
+ 
+ import torch
+ from torch import nn
+ import triton
+-from mindspeed_ops.api.triton.utils import input_guard
++from mindspeed_ops.api.triton.utils import get_vector_num, input_guard
+ from mindspeed_ops.utils import is_arch35
+ 
+ 
+-def _compute_bt(bd):
+-    """Compute BT block size based on BD to maximize UB utilization.
++# Per-block fp32 element budget (~32KB tile), matching the original sweet spot.
++_TILE_BUDGET_ELEMS = 8192
++# arch35 (A5 / DAV_3510) safety caps on rows-per-block (BT).
++#
++# With a large BT the fused backward corrupts the tail columns of every [BT, BD]
++# block in the current backend: [32, 256] fp16 writes garbage (and zeros) into the
++# last 64 columns, while [8, 256] and [8, 1024] are correct. Capping BT keeps the
++# tile small enough to avoid it. These values are empirically validated by the UT;
++# only raise them together with a (D, BT) sweep on real hardware.
++_A5_FWD_BT_CAP = 8
++_A5_BWD_BT_CAP = 8
+ 
+-    Keeps BT * BD product roughly constant (~8192) so that the per-block
+-    buffer size stays near a sweet spot regardless of feature dimension.
++
++def _compute_bt(bd, budget=_TILE_BUDGET_ELEMS, bt_max=256):
++    """Pick rows-per-block from the tile budget, rounded down to a power of 2.
++
++    Keeps BT * BD close to ``budget`` so the per-block buffer stays near a sweet
++    spot, then clamps to ``bt_max`` (used to keep arch35 blocks small).
+     """
+-    target = 8192
+-    bt = target // bd
+-    if bt < 1:
+-        bt = 1
+-    else:
+-        bt = 1 << (bt.bit_length() - 1)
+-    return max(1, min(bt, 256))
++    bt = budget // bd
++    bt = 1 if bt < 1 else 1 << (bt.bit_length() - 1)
++    return max(1, min(bt, bt_max))
++
++
++def _fwd_bt(bd):
++    return _compute_bt(bd, bt_max=_A5_FWD_BT_CAP if is_arch35() else 256)
++
++
++def _bwd_bt(bd):
++    return _compute_bt(bd, bt_max=_A5_BWD_BT_CAP if is_arch35() else 256)
+ 
+ 
+ def l2norm_fwd(x: torch.Tensor, eps: float = 1e-6, output_dtype: Optional[torch.dtype] = None):
+     if is_arch35():
+-        raise NotImplementedError("this op is not supported in this platform")
+-    from mindspeed_ops.arch32.triton.gdn.l2norm import (
+-        l2norm_fwd_kernel,
+-        l2norm_fwd_kernel1,
+-    )
++        from mindspeed_ops.arch35.triton.gdn.l2norm import (
++            l2norm_fwd_kernel,
++            l2norm_fwd_kernel1,
++        )
++    else:
++        from mindspeed_ops.arch32.triton.gdn.l2norm import (
++            l2norm_fwd_kernel,
++            l2norm_fwd_kernel1,
++        )
+ 
+     x_shape_og = x.shape
+     x = x.view(-1, x.shape[-1])
+@@ -42,23 +80,19 @@ def l2norm_fwd(x: torch.Tensor, eps: float = 1e-6, output_dtype: Optional[torch.
+         y = torch.empty_like(x, dtype=output_dtype)
+     assert y.stride(-1) == 1
+     T, D = x.shape[0], x.shape[-1]
+-    # Less than 64KB per feature: enqueue fused kernel
+-    MAX_FUSED_SIZE = 65536 // x.element_size()
+-    BD = min(MAX_FUSED_SIZE, triton.next_power_of_2(D))
+-    if D > BD:
+-        raise RuntimeError("This layer doesn't support feature dim >= 64KB.")
+ 
+     rstd = torch.empty((T,), dtype=torch.float32, device=x.device)
+     if D <= 8192:
+-        NB = triton.cdiv(T, 2048)
+-        bt_size = 32
+-        BT = _compute_bt(BD)
+-
+-        def grid(meta):
+-            new_bt = meta['BT'] * bt_size
+-            return (triton.cdiv(T, new_bt),)
+-
+-        l2norm_fwd_kernel[grid](
++        BD = triton.next_power_of_2(D)
++        BT = _fwd_bt(BD)
++        # Adaptive rows-per-program: keep the grid at ~2x the vector core count
++        # (equals the previous hard-coded 96 on arch32, where get_vector_num()==48)
++        # so small/medium T does not fall below the core count and idle.
++        row_blocks = triton.cdiv(T, BT)
++        bt_size = max(1, min(32, row_blocks // (2 * get_vector_num())))
++        grid_n = triton.cdiv(row_blocks, bt_size)
++
++        l2norm_fwd_kernel[(grid_n,)](
+             x=x,
+             y=y,
+             rstd=rstd,
+@@ -66,11 +100,11 @@ def l2norm_fwd(x: torch.Tensor, eps: float = 1e-6, output_dtype: Optional[torch.
+             T=T,
+             D=D,
+             BD=BD,
+-            NB=NB,
+             BT=BT,
+             bt_size=bt_size,
+         )
+     else:
++        # D > 8192: chunked two-pass fallback kernel, BD is the column tile size
+         bt_size = 4
+         l2norm_fwd_kernel1[(triton.cdiv(T, bt_size),)](
+             x=x,
+@@ -79,19 +113,24 @@ def l2norm_fwd(x: torch.Tensor, eps: float = 1e-6, output_dtype: Optional[torch.
+             eps=eps,
+             T=T,
+             D=D,
+-            BD=BD,
++            BD=8192,
+             bt_size=bt_size,
+         )
+     return y.view(x_shape_og), rstd.view(x_shape_og[:-1])
+ 
+ 
+ def l2norm_bwd(y: torch.Tensor, rstd: torch.Tensor, dy: torch.Tensor, eps: float = 1e-6):
+-    if is_arch35():
+-        raise NotImplementedError("this op is not supported in this platform")
+-    from mindspeed_ops.arch32.triton.gdn.l2norm import (
+-        l2norm_bwd_kernel,
+-        l2norm_bwd_kernel1,
+-    )
++    arch35 = is_arch35()
++    if arch35:
++        from mindspeed_ops.arch35.triton.gdn.l2norm import (
++            l2norm_bwd_kernel,
++            l2norm_bwd_kernel1,
++        )
++    else:
++        from mindspeed_ops.arch32.triton.gdn.l2norm import (
++            l2norm_bwd_kernel,
++            l2norm_bwd_kernel1,
++        )
+ 
+     y_shape_og = y.shape
+     y = y.view(-1, dy.shape[-1])
+@@ -100,29 +139,41 @@ def l2norm_bwd(y: torch.Tensor, rstd: torch.Tensor, dy: torch.Tensor, eps: float
+     # allocate output
+     dx = torch.empty_like(y)
+     T, D = y.shape[0], y.shape[-1]
+-    # Less than 64KB per feature: enqueue fused kernel
+-    MAX_FUSED_SIZE = 65536 // y.element_size()
+-    BD = min(MAX_FUSED_SIZE, triton.next_power_of_2(D))
+-    if D > BD:
+-        raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
+ 
+     if D <= 8192:
+-        NB = triton.cdiv(T, 2048)
+-        bt_size = 40
+-        BT = _compute_bt(BD)
+-        l2norm_bwd_kernel[(bt_size,)](
+-            y=y,
+-            rstd=rstd,
+-            dy=dy,
+-            dx=dx,
+-            eps=eps,
+-            T=T,
+-            D=D,
+-            BD=BD,
+-            NB=NB,
+-            BT=BT,
+-            bt_size=bt_size,
+-        )
++        BD = triton.next_power_of_2(D)
++        BT = _bwd_bt(BD)
++        if arch35:
++            # arch35 kernel: one [BT, BD] block per program (explicit pointers).
++            l2norm_bwd_kernel[(triton.cdiv(T, BT),)](
++                y=y,
++                rstd=rstd,
++                dy=dy,
++                dx=dx,
++                eps=eps,
++                T=T,
++                D=D,
++                BD=BD,
++                BT=BT,
++            )
++        else:
++            # Work-distribution kernel: program count is 2x the vector core count
++            # (measured 96 beats the former fixed 40, ~5% more bandwidth on large
++            # shapes), capped by the actual row-block count for small T.
++            total_i_t = triton.cdiv(T, BT)
++            num_blocks = min(total_i_t, 2 * get_vector_num())
++            l2norm_bwd_kernel[(num_blocks,)](
++                y=y,
++                rstd=rstd,
++                dy=dy,
++                dx=dx,
++                eps=eps,
++                T=T,
++                D=D,
++                BD=BD,
++                BT=BT,
++                bt_size=num_blocks,
++            )
+     else:
+         bt_size = 4
+         l2norm_bwd_kernel1[(triton.cdiv(T, bt_size),)](
+@@ -133,7 +184,7 @@ def l2norm_bwd(y: torch.Tensor, rstd: torch.Tensor, dy: torch.Tensor, eps: float
+             eps=eps,
+             T=T,
+             D=D,
+-            BD=BD,
++            BD=8192,
+             bt_size=bt_size,
+         )
+ 
+diff --git a/mindspeed_ops/api/triton/utils.py b/mindspeed_ops/api/triton/utils.py
+index b7820a0e3a2dbc1e11e81e878a90710d579573f2..16b48b31ee9902a8fd545bb92a30540284b5ec7f 100644
+--- a/mindspeed_ops/api/triton/utils.py
++++ b/mindspeed_ops/api/triton/utils.py
+@@ -16,23 +16,17 @@ def _cpu_device_warning():
+     warnings.warn('Triton is not supported on current platform, roll back to CPU.', stacklevel=1)
+ 
+ 
+-_device_backend: Optional[str] = None
+-
+-
+ def get_available_device() -> str:
+-    """Probe the Triton backend once it is available; retry while probing fails.
+-
+-    The fallback 'cpu' is not cached: a probe that runs before the device
+-    runtime is ready must not pin the whole process to the CPU path.
+-    """
+-    global _device_backend
+-    if _device_backend is None:
+-        try:
+-            _device_backend = triton.runtime.driver.active.get_current_target().backend
+-        except BaseException:
+-            _cpu_device_warning()
+-            return 'cpu'
+-    return _device_backend
++    # AMP decorators are constructed before the Triton driver is initialized.
++    accelerator = torch.accelerator.current_accelerator()
++    if accelerator is not None:
++        return accelerator.type
++    try:
++        backend = triton.runtime.driver.active.get_current_target().backend
++        return {'hip': 'cuda', 'ascend': 'npu'}.get(backend, backend)
++    except Exception:
++        _cpu_device_warning()
++        return 'cpu'
+ 
+ 
+ @functools.cache
+@@ -91,15 +85,9 @@ def input_guard(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
+                     tensor = value
+                     break
+ 
+-        if tensor is not None:
+-            device = get_available_device()
+-            # torch.cpu has no `device` context manager and CPU tensors report
+-            # a None device index; fall back to a null context in both cases.
+-            if device != 'cpu' and tensor.device.index is not None:
+-                device_torch_lib = getattr(torch, device)
+-                ctx = device_torch_lib.device(tensor.device.index)
+-            else:
+-                ctx = contextlib.nullcontext()
++        if tensor is not None and tensor.device.type != 'cpu':
++            device_torch_lib = torch.get_device_module(tensor.device)
++            ctx = device_torch_lib.device(tensor.device.index)
+         else:
+             ctx = contextlib.nullcontext()
+ 
+diff --git a/mindspeed_ops/arch32/triton/gdn/l2norm.py b/mindspeed_ops/arch32/triton/gdn/l2norm.py
+index 7b7734d8486eb17cfcdf70f511595915f990a605..47cff231fe035d4e65bfaaa54371993b378a0d85 100644
+--- a/mindspeed_ops/arch32/triton/gdn/l2norm.py
++++ b/mindspeed_ops/arch32/triton/gdn/l2norm.py
+@@ -1,12 +1,30 @@
+-# -*- coding: utf-8 -*-
+-# Copyright (c) 2026, Huawei Technologies Co., Ltd.  All rights reserved.
++# Copyright 2026 Huawei Technologies Co., Ltd.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++#
+ # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
++#
++# This source code is licensed under the MIT license: the full license text
++# and the upstream attribution are in
++#   third_party/flash-linear-attention/LICENSE
++# Upstream project: https://github.com/fla-org/flash-linear-attention
++# pylint: disable=duplicate-code
+ 
+ import triton
+ import triton.language as tl
+ 
+ 
+-@triton.jit
++@triton.jit(do_not_specialize=["T", "D", "bt_size"])
+ def l2norm_fwd_kernel1(
+     x,
+     y,
+@@ -17,21 +35,30 @@ def l2norm_fwd_kernel1(
+     BD: tl.constexpr,
+     bt_size,
+ ):
++    # D > 8192 fallback: scan a row in D-chunks over two passes so the whole fp32 row
++    # buffer never has to fit in UB. Pass 1 accumulates the sum of squares into rstd;
++    # pass 2 reloads each chunk, scales and writes back (one extra read of x buys
++    # support for arbitrary D).
+     i_t_start = tl.program_id(0)
+     for offset in range(0, bt_size):
+         i_t = i_t_start * bt_size + offset
+         if i_t < T:
+-            cols = tl.arange(0, BD)
+-            mask = cols < D
+-
+-            b_x = tl.load(x + i_t * D + cols, mask=mask, other=0.0).to(tl.float32)
+-            b_rstd = 1 / tl.sqrt(tl.sum(b_x * b_x) + eps)
+-            b_y = b_x * b_rstd
+-            tl.store(y + i_t * D + cols, b_y, mask=mask)
++            acc = tl.zeros((), dtype=tl.float32)
++            for d_start in range(0, D, BD):
++                cols = d_start + tl.arange(0, BD)
++                mask = cols < D
++                b_x = tl.load(x + i_t * D + cols, mask=mask, other=0.0).to(tl.float32)
++                acc += tl.sum(b_x * b_x)
++            b_rstd = 1 / tl.sqrt(acc + eps)
+             tl.store(rstd + i_t, b_rstd)
++            for d_start in range(0, D, BD):
++                cols = d_start + tl.arange(0, BD)
++                mask = cols < D
++                b_x = tl.load(x + i_t * D + cols, mask=mask, other=0.0).to(tl.float32)
++                tl.store(y + i_t * D + cols, (b_x * b_rstd).to(y.dtype.element_ty), mask=mask)
+ 
+ 
+-@triton.jit
++@triton.jit(do_not_specialize=["T", "D", "bt_size"])
+ def l2norm_bwd_kernel1(
+     y,
+     rstd,
+@@ -43,29 +70,38 @@ def l2norm_bwd_kernel1(
+     BD: tl.constexpr,
+     bt_size,
+ ):
++    # Same structure as fwd_kernel1: two-pass chunked scan; pass 1 accumulates
++    # sum(dy*y), pass 2 computes dx.
+     i_t_start = tl.program_id(0)
+     for offset in range(0, bt_size):
+         i_t = i_t_start * bt_size + offset
+         if i_t < T:
+-            cols = tl.arange(0, BD)
+-            mask = cols < D
+-            b_y = tl.load(y + i_t * D + cols, mask=mask, other=0.0).to(tl.float32)
+             b_rstd = tl.load(rstd + i_t).to(tl.float32)
+-            b_dy = tl.load(dy + i_t * D + cols, mask=mask, other=0.0).to(tl.float32)
+-            b_dx = b_dy * b_rstd - tl.sum(b_dy * b_y) * b_y * b_rstd
+-            tl.store(dx + i_t * D + cols, b_dx, mask=mask)
+-
+-
+-@triton.jit
++            acc = tl.zeros((), dtype=tl.float32)
++            for d_start in range(0, D, BD):
++                cols = d_start + tl.arange(0, BD)
++                mask = cols < D
++                b_y = tl.load(y + i_t * D + cols, mask=mask, other=0.0).to(tl.float32)
++                b_dy = tl.load(dy + i_t * D + cols, mask=mask, other=0.0).to(tl.float32)
++                acc += tl.sum(b_dy * b_y)
++            for d_start in range(0, D, BD):
++                cols = d_start + tl.arange(0, BD)
++                mask = cols < D
++                b_y = tl.load(y + i_t * D + cols, mask=mask, other=0.0).to(tl.float32)
++                b_dy = tl.load(dy + i_t * D + cols, mask=mask, other=0.0).to(tl.float32)
++                b_dx = b_dy * b_rstd - acc * b_y * b_rstd
++                tl.store(dx + i_t * D + cols, b_dx.to(dx.dtype.element_ty), mask=mask)
++
++
++@triton.jit(do_not_specialize=["T", "D", "bt_size"])
+ def l2norm_fwd_kernel(
+     x,
+     y,
+     rstd,
+     eps,
+-    T: tl.constexpr,
+-    D: tl.constexpr,
++    T,
++    D,
+     BD: tl.constexpr,
+-    NB: tl.constexpr,
+     BT: tl.constexpr,
+     bt_size,
+ ):
+@@ -85,17 +121,16 @@ def l2norm_fwd_kernel(
+             tl.store(p_rstd, b_rstd.to(p_rstd.dtype.element_ty), boundary_check=(0,))
+ 
+ 
+-@triton.jit
++@triton.jit(do_not_specialize=["T", "D", "bt_size"])
+ def l2norm_bwd_kernel(
+     y,
+     rstd,
+     dy,
+     dx,
+     eps,
+-    T: tl.constexpr,
+-    D: tl.constexpr,
++    T,
++    D,
+     BD: tl.constexpr,
+-    NB: tl.constexpr,
+     BT: tl.constexpr,
+     bt_size,
+ ):
+diff --git a/mindspeed_ops/arch35/triton/gdn/l2norm.py b/mindspeed_ops/arch35/triton/gdn/l2norm.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..604f41c55199f9158851f7729dd928c9e46bc8cd
+--- /dev/null
++++ b/mindspeed_ops/arch35/triton/gdn/l2norm.py
+@@ -0,0 +1,159 @@
++# Copyright 2026 Huawei Technologies Co., Ltd.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++#
++# Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
++#
++# This source code is licensed under the MIT license: the full license text
++# and the upstream attribution are in
++#   third_party/flash-linear-attention/LICENSE
++# Upstream project: https://github.com/fla-org/flash-linear-attention
++# pylint: disable=duplicate-code
++
++import triton
++import triton.language as tl
++
++
++@triton.jit(do_not_specialize=["T", "D", "bt_size"])
++def l2norm_fwd_kernel1(
++    x,
++    y,
++    rstd,
++    eps,
++    T,
++    D,
++    BD: tl.constexpr,
++    bt_size,
++):
++    # D > 8192 fallback: scan a row in D-chunks over two passes so the whole fp32 row
++    # buffer never has to fit in UB. Pass 1 accumulates the sum of squares into rstd;
++    # pass 2 reloads each chunk, scales and writes back (one extra read of x buys
++    # support for arbitrary D).
++    i_t_start = tl.program_id(0)
++    for offset in range(0, bt_size):
++        i_t = i_t_start * bt_size + offset
++        if i_t < T:
++            acc = tl.zeros((), dtype=tl.float32)
++            for d_start in range(0, D, BD):
++                cols = d_start + tl.arange(0, BD)
++                mask = cols < D
++                b_x = tl.load(x + i_t * D + cols, mask=mask, other=0.0).to(tl.float32)
++                acc += tl.sum(b_x * b_x)
++            b_rstd = 1 / tl.sqrt(acc + eps)
++            tl.store(rstd + i_t, b_rstd)
++            for d_start in range(0, D, BD):
++                cols = d_start + tl.arange(0, BD)
++                mask = cols < D
++                b_x = tl.load(x + i_t * D + cols, mask=mask, other=0.0).to(tl.float32)
++                tl.store(y + i_t * D + cols, (b_x * b_rstd).to(y.dtype.element_ty), mask=mask)
++
++
++@triton.jit(do_not_specialize=["T", "D", "bt_size"])
++def l2norm_bwd_kernel1(
++    y,
++    rstd,
++    dy,
++    dx,
++    eps,
++    T,
++    D,
++    BD: tl.constexpr,
++    bt_size,
++):
++    # Same structure as fwd_kernel1: two-pass chunked scan; pass 1 accumulates
++    # sum(dy*y), pass 2 computes dx.
++    i_t_start = tl.program_id(0)
++    for offset in range(0, bt_size):
++        i_t = i_t_start * bt_size + offset
++        if i_t < T:
++            b_rstd = tl.load(rstd + i_t).to(tl.float32)
++            acc = tl.zeros((), dtype=tl.float32)
++            for d_start in range(0, D, BD):
++                cols = d_start + tl.arange(0, BD)
++                mask = cols < D
++                b_y = tl.load(y + i_t * D + cols, mask=mask, other=0.0).to(tl.float32)
++                b_dy = tl.load(dy + i_t * D + cols, mask=mask, other=0.0).to(tl.float32)
++                acc += tl.sum(b_dy * b_y)
++            for d_start in range(0, D, BD):
++                cols = d_start + tl.arange(0, BD)
++                mask = cols < D
++                b_y = tl.load(y + i_t * D + cols, mask=mask, other=0.0).to(tl.float32)
++                b_dy = tl.load(dy + i_t * D + cols, mask=mask, other=0.0).to(tl.float32)
++                b_dx = b_dy * b_rstd - acc * b_y * b_rstd
++                tl.store(dx + i_t * D + cols, b_dx.to(dx.dtype.element_ty), mask=mask)
++
++
++@triton.jit(do_not_specialize=["T", "D", "bt_size"])
++def l2norm_fwd_kernel(
++    x,
++    y,
++    rstd,
++    eps,
++    T,
++    D,
++    BD: tl.constexpr,
++    BT: tl.constexpr,
++    bt_size,
++):
++    # Fused forward: each program handles ``bt_size`` consecutive [BT, BD] row blocks
++    # in a single pass. Same structure as arch32; the A5-specific constraint lives in
++    # the host-side BT selection (see _A5_FWD_BT_CAP in api/triton/l2norm.py).
++    i_t = tl.program_id(0)
++    for offset in range(0, bt_size):
++        block_start = (i_t * bt_size + offset) * BT
++        if block_start < T:
++            p_x = tl.make_block_ptr(x, (T, D), (D, 1), (block_start, 0), (BT, BD), (1, 0))
++            p_y = tl.make_block_ptr(y, (T, D), (D, 1), (block_start, 0), (BT, BD), (1, 0))
++            p_rstd = tl.make_block_ptr(rstd, (T,), (1,), (block_start,), (BT,), (0,))
++
++            b_x = tl.load(p_x, boundary_check=(0, 1)).to(tl.float32)
++            b_rstd = 1 / tl.sqrt(tl.sum(b_x * b_x, 1) + eps)
++            b_y = b_x * b_rstd[:, None]
++
++            tl.store(p_y, b_y.to(p_y.dtype.element_ty), boundary_check=(0, 1))
++            tl.store(p_rstd, b_rstd.to(p_rstd.dtype.element_ty), boundary_check=(0,))
++
++
++@triton.jit(do_not_specialize=["T", "D"])
++def l2norm_bwd_kernel(
++    y,
++    rstd,
++    dy,
++    dx,
++    eps,
++    T,
++    D,
++    BD: tl.constexpr,
++    BT: tl.constexpr,
++):
++    # Fused backward: one [BT, BD] block per program, explicit pointer + mask
++    # (no make_block_ptr) so the load/store coverage is unambiguous.
++    #
++    # NOTE (A5 / DAV_3510): BT must stay small here. With a large BT the axis=1
++    # reduction corrupts the tail columns of the block in the current backend
++    # (observed: [32, 256] fp16 writes garbage into the last 64 columns, while
++    # [8, 256] / [8, 1024] are correct). BT is capped host-side, see
++    # _A5_BWD_BT_CAP in api/triton/l2norm.py.
++    i_t = tl.program_id(0)
++    rows = i_t * BT + tl.arange(0, BT)
++    cols = tl.arange(0, BD)
++    m = (rows[:, None] < T) & (cols[None, :] < D)
++    off = rows[:, None] * D + cols[None, :]
++
++    b_y = tl.load(y + off, mask=m, other=0.0).to(tl.float32)
++    b_dy = tl.load(dy + off, mask=m, other=0.0).to(tl.float32)
++    b_rstd = tl.load(rstd + rows, mask=rows < T, other=0.0).to(tl.float32)
++
++    acc = tl.sum(b_dy * b_y, 1)
++    b_dx = (b_dy - acc[:, None] * b_y) * b_rstd[:, None]
++    tl.store(dx + off, b_dx.to(dx.dtype.element_ty), mask=m)

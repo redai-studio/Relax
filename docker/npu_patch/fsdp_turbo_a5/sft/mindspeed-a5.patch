@@ -1,0 +1,13 @@
+diff --git a/mindspeed/patch_utils.py b/mindspeed/patch_utils.py
+index 98aec6374516e2a2eab20c27034675f4b3a92e1b..381187b80e9e91c3cd4c74faa72adc53df9fdfa8 100644
+--- a/mindspeed/patch_utils.py
++++ b/mindspeed/patch_utils.py
+@@ -73,7 +73,7 @@ class Patch:
+                 self.wrappers.append(new_func)
+         else:
+             if self.patch_func and not force_patch:
+-                raise RuntimeError('the patch of {} exist !'.format(self.orig_func_name))
++                return
+             self.patch_func = new_func
+         self.is_applied = False
+ 
