@@ -55,15 +55,21 @@ def test_rollout_elastic_config_rejects_incompatible_launch(mode, config, messag
 
 
 @pytest.mark.parametrize(
-    ("key", "value"),
-    [("sampling_mask_max_tokens", 32), ("sampling_backend", "flashinfer"), ("speculative_algorithm", "EAGLE")],
+    ("replay", "key", "value"),
+    [
+        ("sampling", "sampling_mask_max_tokens", 32),
+        ("sampling", "sampling_backend", "flashinfer"),
+        ("sampling", "speculative_algorithm", "EAGLE"),
+        ("routing", "enable_return_routed_experts", False),
+        ("indexer", "enable_return_indexer_topk", False),
+    ],
 )
-def test_rollout_elastic_config_preserves_sampling_replay(key, value):
+def test_rollout_elastic_config_preserves_replay(replay, key, value):
     from relax.utils.arguments import _validate_rollout_elastic_config
 
     config = json.dumps({"engine_config": {key: value}})
     args = _validate_rollout_args("--colocate", "--rollout-elastic-config", config)
-    args.use_rollout_sampling_replay = True
+    setattr(args, f"use_rollout_{replay}_replay", True)
     with pytest.raises(ValueError, match=key):
         _validate_rollout_elastic_config(args)
 

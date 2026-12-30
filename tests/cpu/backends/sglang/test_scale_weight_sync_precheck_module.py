@@ -10,7 +10,7 @@ import sys
 
 def test_precheck_module_exposes_cli_help():
     result = subprocess.run(
-        [sys.executable, "-m", "relax.backends.sglang._scale_weight_sync_precheck", "--help"],
+        [sys.executable, "-m", "relax.distributed.scale_weight_sync_precheck", "--help"],
         capture_output=True,
         check=False,
         text=True,
@@ -23,7 +23,7 @@ def test_precheck_module_exposes_cli_help():
 def test_probe_verdict_starts_on_its_own_line(monkeypatch, capfd):
     import torch
 
-    from relax.backends.sglang import _scale_weight_sync_precheck as probe
+    from relax.distributed import scale_weight_sync_precheck as probe
 
     def fail(_device):
         os.write(sys.stdout.fileno(), b"NCCL log without a trailing newline")

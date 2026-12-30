@@ -24,6 +24,7 @@ from tests.cpu.distributed.ray.conftest import (
     AwaitableValue,
     create_test_manager,
     make_engine_group,
+    make_mock_args,
     make_mock_engine,
     make_rollout_server,
 )
@@ -418,6 +419,48 @@ class _HangingProcess(_CompletedProcess):
         return self.returncode
 
 
+@pytest.mark.parametrize("visible", ["3,2,1,0", "3,1,2,0"])
+def test_colocate_engine_uses_pg_devices_in_server_and_probe(monkeypatch, tmp_path, visible):
+    args = make_mock_args(
+        colocate=True,
+        fully_async=False,
+        hf_checkpoint=str(tmp_path),
+        seed=1,
+        fp16=False,
+        enable_mtp_training=False,
+        use_rollout_indexer_replay=False,
+        qwen_ple_skip_frozen_sync=False,
+        use_shard_p2p_weight_sync=False,
+        sglang_router_ip=None,
+        sglang_router_port=None,
+    )
+    (tmp_path / "config.json").write_text('{"model_type":"llama"}')
+    engine = SGLangEngine(args, rank=0, base_gpu_id=2, num_gpus_per_engine=2)
+    engine._is_scaled_out = True
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
+    monkeypatch.setattr(engine, "get_pid_and_node_id", lambda: {})
+    with patch.object(engine, "_init_normal") as launch:
+        if visible == "3,1,2,0":
+            with pytest.raises(ValueError, match="contiguous"):
+                engine.init("localhost:8000", 8001, 8002, host="localhost", skip_dcs_registration=True)
+            launch.assert_not_called()
+            return
+        engine.init("localhost:8000", 8001, 8002, host="localhost", skip_dcs_registration=True)
+    server_args = launch.call_args.args[0]
+    tp_ids = [server_args["base_gpu_id"] + i * server_args["gpu_id_step"] for i in range(2)]
+    assert [visible.split(",")[i] for i in tp_ids] == ["3", "2"]
+
+    engine._colocate_probe_cumem = "0"
+    with (
+        patch("relax.backends.sglang.sglang_engine.subprocess.Popen", side_effect=_CompletedProcess) as popen,
+        patch("torch.cuda.mem_get_info", return_value=(4 * 1024**3, 80 * 1024**3)) as memory,
+    ):
+        result = engine.run_scale_weight_sync_precheck("localhost", "18000,18001", 1, "remap", 2, 10, world_size=3)
+    assert result["success"]
+    assert [call.args[0] for call in memory.call_args_list] == tp_ids
+    assert [call.kwargs["env"]["CUDA_VISIBLE_DEVICES"] for call in popen.call_args_list] == ["3,2", "3,2"]
+
+
 @pytest.mark.parametrize("world_size", [None, 3], ids=["seed", "colocate"])
 def test_actor_probe_explicitly_limits_child_visible_devices(world_size):
     engine = object.__new__(SGLangEngine)
@@ -452,7 +495,7 @@ def test_actor_probe_explicitly_limits_child_visible_devices(world_size):
 
     assert result["success"] is True
     assert all(
-        process.command[:3] == [sys.executable, "-m", "relax.backends.sglang._scale_weight_sync_precheck"]
+        process.command[:3] == [sys.executable, "-m", "relax.distributed.scale_weight_sync_precheck"]
         for process in created
     )
     assert [process.kwargs["env"]["CUDA_VISIBLE_DEVICES"] for process in created] == ["4,5", "4,5"]

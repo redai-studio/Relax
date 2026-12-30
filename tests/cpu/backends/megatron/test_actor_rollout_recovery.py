@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 from contextlib import nullcontext
-from threading import Event, Lock
+from threading import Lock
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -140,9 +140,6 @@ def test_mixed_full_failure_is_reported_only_before_release(colocate_actor, monk
     candidate.get_weight_version.remote.side_effect = RuntimeError("candidate already rolled back")
     monkeypatch.setattr(actor_module.random, "choice", lambda engines: engines[-1])
     actor.rollout_manager.publish_colocate_full.remote.return_value = None
-    listening = Event()
-    actor.rollout_manager.wait_for_colocate_retirement.remote.side_effect = lambda name: listening.set()
-    monkeypatch.setattr(actor_module, "device_module", SimpleNamespace(current_device=lambda: 0))
     actor._advance_keep_old_actor_queue = Mock()
     operation = (
         actor._advance_keep_old_actor_queue
@@ -154,12 +151,10 @@ def test_mixed_full_failure_is_reported_only_before_release(colocate_actor, monk
         actor_module.MegatronTrainRayActor.update_weights.__wrapped__(actor)
 
     if failing_operation == "backup":
-        assert listening.wait(timeout=5)
         baseline.get_weight_version.remote.assert_called_once()
         actor.rollout_manager.release_colocate_full.remote.assert_called_once()
         actor.rollout_manager.fail_colocate_full.remote.assert_not_called()
     else:
-        assert not listening.is_set()
         actor.rollout_manager.fail_colocate_full.remote.assert_called_once_with("mixed")
         actor.rollout_manager.publish_colocate_full.remote.assert_not_called()
 
@@ -168,6 +163,9 @@ def test_mixed_full_failure_is_reported_only_before_release(colocate_actor, monk
 def test_colocate_retirement_requires_ack_only_from_intact_replicas(monkeypatch, success):
     actor = object.__new__(actor_module.MegatronTrainRayActor)
     actor._colocate_disconnect_lock = Lock()
+    device = SimpleNamespace(set_device=Mock())
+    monkeypatch.setattr(actor_module, "device_module", device)
+    monkeypatch.setattr(actor_module, "Envs", SimpleNamespace(LOCAL_RANK=3))
     updater = actor.weight_updater = object.__new__(actor_module.UpdateWeightFromTensor)
     updater.args = SimpleNamespace()
     updater._model_update_groups = object()
@@ -190,11 +188,8 @@ def test_colocate_retirement_requires_ack_only_from_intact_replicas(monkeypatch,
         actor_module.dist.destroy_process_group.assert_not_called()
         actor.rollout_manager.acknowledge_colocate_group_removed.remote.assert_not_called()
 
-        device = SimpleNamespace(set_device=Mock())
-        monkeypatch.setattr(actor_module, "device_module", device)
-        actor.rollout_manager.wait_for_colocate_retirement.remote.return_value = True
-        actor._wait_for_colocate_retirement("retired", 3)
-        device.set_device.assert_called_once_with(3)
+        actor.disconnect_colocate_weight_group("retired")
+        device.set_device.assert_called_with(3)
         actor.rollout_manager.acknowledge_colocate_group_removed.remote.assert_called_once_with("retired")
         actor.rollout_manager.fail_colocate_full.remote.assert_not_called()
     else:

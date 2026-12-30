@@ -8,7 +8,6 @@ from sglang.srt.server_args import ServerArgs
 
 from relax.utils.http_utils import _wrap_ipv6
 from relax.utils.logging_utils import get_logger
-from relax.utils.scale_utils import supports_colocate_replica_width
 
 
 logger = get_logger(__name__)
@@ -340,6 +339,25 @@ def _normalize_attn_dp_size(args) -> int:
     if args.sglang_attn_dp_size is None:
         args.sglang_attn_dp_size = 1
     return args.sglang_attn_dp_size
+
+
+def supports_colocate_replica_width(args: argparse.Namespace, template: dict) -> bool:
+    """Check the effective SGLang parallelism after inheriting the baseline
+    overrides."""
+    config = getattr(args, "rollout_elastic_config", None) or {}
+    width = config.get("num_gpus_per_engine", args.rollout_num_gpus_per_engine)
+    overrides = template | config.get("engine_config", {})
+    ep = overrides.get("ep_size", getattr(args, "sglang_ep_size", 1))
+    attention_dp = overrides.get("attn_dp_size", getattr(args, "sglang_attn_dp_size", 1))
+    cp = overrides.get("attn_cp_size", getattr(args, "sglang_attn_cp_size", 1))
+    moe_dp = overrides.get("moe_dp_size", getattr(args, "sglang_moe_dp_size", 1))
+    if attention_dp != 1 or any(type(n) is not int or n <= 0 or width % n for n in (ep, cp, moe_dp)):
+        return False
+    if overrides.get("enable_prefill_cp", getattr(args, "sglang_enable_prefill_cp", False)):
+        if overrides.get("cp_strategy", getattr(args, "sglang_cp_strategy", None)) not in ("zigzag", "interleave"):
+            return False
+        cp = width if cp == 1 else cp  # Some model hooks infer the default CP from TP.
+    return moe_dp == 1 or (cp == moe_dp and (ep == 1 or ep * moe_dp == width))
 
 
 def validate_args(args):

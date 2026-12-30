@@ -366,16 +366,20 @@ def test_independent_engines_reuse_group_and_destroy_only_matching_generation(mo
     updater, _ = _same_node_updater(monkeypatch, rank=0, world_size=2, engine_gpus=2, colocate=True)
     updater.args.offload_train = True
     baseline, dynamic = Mock(), Mock()
-    connect = Mock(side_effect=["old-handle", "next-handle"])
+
+    def connect_group(args, name, engines, *, remember_group, **kwargs):
+        handle = f"{name}-handle"
+        remember_group(handle)
+        return handle
+
+    connect = Mock(side_effect=connect_group)
     disconnect = Mock()
     monkeypatch.setattr(sync, "connect_rollout_engines_from_distributed", connect)
     monkeypatch.setattr(sync, "disconnect_rollout_engines_from_distributed", disconnect)
     monkeypatch.setattr(sync.mpu, "get_data_parallel_rank", Mock(side_effect=RuntimeError("DP group is offloaded")))
 
     for _ in range(2):
-        updater.connect_rollout_engines(
-            [baseline, dynamic], None, [2, 2], [0, 0], shared_engine_count=1, remote_group_name="old"
-        )
+        updater.connect_rollout_engines([baseline, dynamic], None, [2, 2], [0, 0], mixed_full=sync.MixedFull(1, "old"))
     assert updater._ipc_engine is baseline
     assert connect.call_count == 1
     assert connect.call_args.args == (updater.args, "old", [dynamic])
@@ -384,9 +388,7 @@ def test_independent_engines_reuse_group_and_destroy_only_matching_generation(mo
     updater.disconnect_distributed_group("old")
     assert disconnect.call_args.args == (updater.args, "old", "old-handle", [dynamic])
     assert disconnect.call_args.kwargs["strict"]
-    updater.connect_rollout_engines(
-        [baseline, dynamic], None, [2, 2], [0, 0], shared_engine_count=1, remote_group_name="next"
-    )
+    updater.connect_rollout_engines([baseline, dynamic], None, [2, 2], [0, 0], mixed_full=sync.MixedFull(1, "next"))
     updater.disconnect_distributed_group("old")
     assert disconnect.call_count == 1
     updater.disconnect_distributed_group("next")
@@ -420,7 +422,8 @@ def test_colocate_disconnect_still_requires_live_receiver_ack(monkeypatch, succe
     group.abort.assert_not_called()
 
 
-def test_failed_receiver_ack_keeps_the_sender_group_for_abort(monkeypatch):
+@pytest.mark.parametrize("abort_before_ack", [False, True])
+def test_colocate_sender_abort_during_group_creation(monkeypatch, abort_before_ack):
     from relax.backends.megatron.weight_update import update_weight_from_distributed as distributed
 
     updater, _ = _same_node_updater(monkeypatch, rank=0, world_size=2, engine_gpus=2, colocate=True)
@@ -428,16 +431,23 @@ def test_failed_receiver_ack_keeps_the_sender_group_for_abort(monkeypatch):
     monkeypatch.setattr(distributed.device_utils, "get_dist_backend", lambda: "nccl")
     monkeypatch.setattr(distributed.ray._private.services, "get_node_ip_address", lambda: "127.0.0.1")
     monkeypatch.setattr(distributed, "init_process_group", Mock(return_value=local_group))
-    monkeypatch.setattr(distributed.ray, "get", Mock(side_effect=TimeoutError("receiver ACK missing")))
-
-    with pytest.raises(RuntimeError, match="Failed to connect rollout engines"):
-        updater.connect_rollout_engines(
-            [Mock(), Mock()], None, [2, 2], [0, 0], shared_engine_count=1, remote_group_name="full"
-        )
-
     destroy_group = Mock()
     monkeypatch.setattr(sync.dist, "destroy_process_group", destroy_group)
-    updater.abort_colocate_group("full")
+
+    def receive_ack(refs, **kwargs):
+        if not abort_before_ack:
+            raise TimeoutError("receiver ACK missing")
+        updater.abort_colocate_group("full")
+        return [{"success": True}]
+
+    monkeypatch.setattr(distributed.ray, "get", receive_ack)
+    with pytest.raises(RuntimeError, match="not connected"):
+        updater.abort_colocate_group("full")
+    with pytest.raises(RuntimeError, match="aborted" if abort_before_ack else "Failed to connect rollout engines"):
+        updater.connect_rollout_engines([Mock(), Mock()], None, [2, 2], [0, 0], mixed_full=sync.MixedFull(1, "full"))
+
+    if not abort_before_ack:
+        updater.abort_colocate_group("full")
     local_group.abort.assert_called_once_with()
     destroy_group.assert_called_once_with(local_group)
     assert updater._model_update_groups is None

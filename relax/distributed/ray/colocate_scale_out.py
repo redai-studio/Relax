@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 import ray
 
 from relax.utils.logging_utils import get_logger
-from relax.utils.scale_utils import ScaleOutFailure, ScaleOutFailureCategory
+from relax.utils.scale_utils import ScaleOutFailure, ScaleOutFailureCategory, is_sync_colocate
 
 from .rollout_scale_types import EngineFinalizeResult, EngineGroupLifecycle, ScaleOutRequest, ScaleOutStatus
 
@@ -24,6 +24,35 @@ logger = get_logger(__name__)
 
 
 _COLOCATE_SHUTDOWN_RESERVE = 8.0  # Confirm engine exit and abort the sender.
+
+
+def scale_out_config_error(args: Any) -> str | None:
+    """Static restrictions shared by the training sender and rollout admission."""
+    if getattr(args, "inference_recovery", False):
+        return "Component recovery uses the engine pool allocated at startup; scale-out is unavailable."
+    if getattr(args, "_genrm_rollout_state_name", None):
+        # A late engine could miss a publication and serve an older policy.
+        return "Scale-out is unavailable with --genrm-backend rollout."
+    if not is_sync_colocate(args):
+        return None
+
+    from relax.engine.sft.runtime import is_offline_mode
+
+    if getattr(args, "rollout_external", False):
+        return "Colocate scale-out requires Ray-native engines"
+    if is_offline_mode(args) or getattr(args, "debug_rollout_only", False):
+        return "Colocate scale-out requires a training Actor"
+    if getattr(args, "train_backend", "megatron") != "megatron":
+        return "Colocate scale-out requires Megatron and SGLang"
+    for flag in (
+        "colocate_expert_weight_routing",
+        "lora_adapter_mode",
+        "use_fault_tolerance",
+        "use_direct_gpu_weight_sync",
+    ):
+        if getattr(args, flag, False):
+            return f"Colocate scale-out is incompatible with --{flag.replace('_', '-')}"
+    return None
 
 
 @dataclasses.dataclass
@@ -59,7 +88,7 @@ class ColocateScaleOut:
         self.retiring: str | None = None
         self._probe_wait_since: float | None = None
         self.dispose_deadline: float | None = None
-        self.failure: str | None = None
+        self.failure: ScaleOutFailureCategory | None = None
         self.shutdown_pgs: set[ray.PlacementGroupID] = set()
         self.retained_pgs: set[ray.PlacementGroupID] = set()
         self.rollbacks: dict[ray.PlacementGroupID, tuple[EngineGroup, asyncio.Task]] = {}
@@ -108,7 +137,7 @@ class ColocateScaleOut:
                     if self.weight_updating():
                         self.fail_full(self.remote_group[0] if self.remote_group else None)
                     else:
-                        self.failure = "sender probe"
+                        self.failure = ScaleOutFailureCategory.NCCL_PRECHECK_FAIL
                 failed = self.failure
                 if failed or not busy:
                     elastic_groups = [
@@ -132,7 +161,9 @@ class ColocateScaleOut:
         if not failed and current is not None:
             try:
                 ray.get(
-                    source.disconnect_colocate_weight_group.remote(current[0]),
+                    source.disconnect_colocate_weight_group.options(concurrency_group="colocate_control").remote(
+                        current[0]
+                    ),
                     timeout=max(0.0, dispose_deadline - time.monotonic() - _COLOCATE_SHUTDOWN_RESERVE),
                 )
             except Exception:
@@ -153,7 +184,12 @@ class ColocateScaleOut:
             finally:
                 if current is not None:
                     try:
-                        ray.get(source.abort_colocate_weight_group.remote(current[0]), timeout=2)
+                        ray.get(
+                            source.abort_colocate_weight_group.options(concurrency_group="colocate_control").remote(
+                                current[0]
+                            ),
+                            timeout=2,
+                        )
                     except Exception as error:
                         sender_error = error
                         logger.exception("[Colocate FULL] Failed to abort the sender's group during shutdown")
@@ -224,7 +260,7 @@ class ColocateScaleOut:
             raise RuntimeError("Could not confirm abort of the colocate FULL sender") from sender_error
         if unconfirmed - self.shutdown_pgs or self.retained_pgs:
             raise RuntimeError("Could not confirm exit of all colocate engines; affected PGs were retained")
-        if self.failure == "sender probe":
+        if self.failure is ScaleOutFailureCategory.NCCL_PRECHECK_FAIL:
             raise RuntimeError("Could not confirm exit of the colocate NCCL sender probe")
         if unconfirmed_probes:
             raise RuntimeError("Could not confirm that all colocate NCCL probes stopped; their PGs were retained")
@@ -249,7 +285,7 @@ class ColocateScaleOut:
                 if not success and candidate.failure is None:
                     candidate.failure = ScaleOutFailure(ScaleOutFailureCategory.NCCL_PRECHECK_FAIL)
                 if not sender_stopped:
-                    self.failure = "sender probe"
+                    self.failure = ScaleOutFailureCategory.NCCL_PRECHECK_FAIL
                     raise RuntimeError("Could not confirm exit of the colocate NCCL sender probe")
             if self.disposing or self.failure or self.weight_updating():
                 raise RuntimeError("Colocate FULL ownership is unavailable")
@@ -346,7 +382,7 @@ class ColocateScaleOut:
         with self.lock:
             current = self.remote_group
             if (current is not None and current[0] == group_name) or (current is None and self.weight_updating()):
-                self.failure = "mixed FULL"
+                self.failure = ScaleOutFailureCategory.WEIGHT_SYNC_FAILED
                 for candidate in self.candidates.values():
                     if candidate.claimed and candidate.result is None and candidate.failure is None:
                         candidate.failure = ScaleOutFailure(ScaleOutFailureCategory.WEIGHT_SYNC_FAILED)
@@ -608,14 +644,16 @@ class ColocateScaleOut:
         async def stop(engine):
             shutdown = engine.shutdown.options(concurrency_group="colocate_shutdown")
             try:
-                await shutdown.remote(wait_for_exit=5.0)
+                await shutdown.remote(wait_for_exit=5.0, unregister=False)
             except ray.exceptions.RayActorError:
                 raise
             except Exception:
                 if self.disposing:
                     raise
                 # A busy server tree can outlive the first five-second reap.
-                await asyncio.wait_for(shutdown.remote(wait_for_exit=5.0), timeout=_COLOCATE_SHUTDOWN_RESERVE)
+                await asyncio.wait_for(
+                    shutdown.remote(wait_for_exit=5.0, unregister=False), timeout=_COLOCATE_SHUTDOWN_RESERVE
+                )
 
         return asyncio.gather(*(stop(e) for e in group.all_engines if e is not None), return_exceptions=True)
 
@@ -671,9 +709,8 @@ class ColocateScaleOut:
                 return
             name, source = current[0], self.source
             self.retiring = name
-        # A worker inside train() services the same generation at update admission
-        # before the queued RPC can run. Both paths use this acknowledgment.
-        ref = source.disconnect_colocate_weight_group.remote(name)
+        # Admission can also retire this generation. Both paths wait for the same acknowledgment.
+        ref = source.disconnect_colocate_weight_group.options(concurrency_group="colocate_control").remote(name)
         deadline = time.monotonic() + timeout
         while True:
             with self.lock:

@@ -3,12 +3,13 @@
 import socket
 import time
 import uuid
+from typing import NamedTuple
 
 import ray
 import torch
 from ray import ObjectRef
 
-from relax.backends.sglang._scale_weight_sync_precheck import launch_probe, transport_fingerprint
+from relax.distributed.scale_weight_sync_precheck import launch_probe, transport_fingerprint
 from relax.utils import device as device_utils
 from relax.utils import scale_utils
 from relax.utils.env import Envs
@@ -17,6 +18,13 @@ from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
+
+
+class MixedFull(NamedTuple):
+    """The first shared_count receivers use IPC. The rest share one NCCL group."""
+
+    shared_count: int
+    group_name: str
 
 
 def precheck_colocate_receiver(

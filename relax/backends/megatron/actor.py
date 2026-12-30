@@ -10,7 +10,7 @@ from argparse import Namespace
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from functools import partial
-from threading import Event, Lock, Thread
+from threading import Event, Lock
 from typing import Any
 
 import ray
@@ -30,7 +30,6 @@ from relax.distributed.replay_manager.backend.megatron import (
     log_reference_replay_metrics,
     reference_execution,
 )
-from relax.engine.lora_versions.training import run_on_training_rank_zero
 from relax.engine.sft.eval.runner import run_sft_eval
 from relax.engine.sft.image_prefetch import SFTImagePrefetch
 from relax.engine.sft.predict.runner import run_sft_predict
@@ -74,7 +73,7 @@ from relax.utils.data.stream_dataloader import (
     post_process_rollout_data,
 )
 from relax.utils.device import device_module
-from relax.utils.distributed_utils import get_gloo_group
+from relax.utils.distributed_utils import get_gloo_group, run_on_training_rank_zero
 from relax.utils.env import Envs
 from relax.utils.megatron_peft_utils import (
     is_lora_adapter_mode,
@@ -161,7 +160,7 @@ from .reference_integrity import (
     write_reference_identity,
 )
 from .resident_shared_expert import verify_resident_shared_readiness
-from .weight_update.colocate_full import precheck_colocate_receiver
+from .weight_update.colocate_full import MixedFull, precheck_colocate_receiver
 from .weight_update.common import named_params_and_buffers
 from .weight_update.train_offload import MegatronTrainStateOffloader, configure_train_process_group_retention
 from .weight_update.update_weight_from_distributed import UpdateWeightFromDistributed
@@ -3149,6 +3148,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
     def disconnect_colocate_weight_group(self, name: str) -> None:
         # Admission must wait for receiver ACKs, even after local destroy.
+        device_module.set_device(Envs.LOCAL_RANK)
         with self._colocate_disconnect_lock:
             self._disconnect_colocate_group(name)
 
@@ -3161,15 +3161,6 @@ class MegatronTrainRayActor(TrainRayActor):
             raise
         ray.get(self.rollout_manager.acknowledge_colocate_group_removed.remote(name))
 
-    def _wait_for_colocate_retirement(self, name: str, device: int) -> None:
-        # The normal retirement RPC may be queued behind a long train().
-        try:
-            if ray.get(self.rollout_manager.wait_for_colocate_retirement.remote(name)):
-                device_module.set_device(device)
-                self.disconnect_colocate_weight_group(name)
-        except Exception:
-            logger.exception("[Colocate FULL] Failed to retire %s while training", name)
-
     def _report_failed_colocate_full(self, name: str) -> None:
         try:
             ray.get(self.rollout_manager.fail_colocate_full.remote(name), timeout=5)
@@ -3177,6 +3168,7 @@ class MegatronTrainRayActor(TrainRayActor):
             logger.exception("[Colocate FULL] Could not report failure of %s", name)
 
     def abort_colocate_weight_group(self, name: str) -> None:
+        device_module.set_device(Envs.LOCAL_RANK)
         with self._colocate_disconnect_lock:
             self.weight_updater.abort_colocate_group(name)
 
@@ -3317,10 +3309,7 @@ class MegatronTrainRayActor(TrainRayActor):
             engine_gpu_offsets = [offset for _, _, offset in snapshot["receivers"]]
             rollout_engine_lock = snapshot["lock"]
             if elastic_full:
-                connect_kwargs = {
-                    "shared_engine_count": snapshot["shared_count"],
-                    "remote_group_name": group_name,
-                }
+                connect_kwargs = {"mixed_full": MixedFull(snapshot["shared_count"], group_name)}
             num_new_engines = snapshot["num_new_engines"]
         else:
             rollout_engines, rollout_engine_lock, num_new_engines, engine_gpu_counts, engine_gpu_offsets = ray.get(
@@ -3396,9 +3385,6 @@ class MegatronTrainRayActor(TrainRayActor):
                 )
                 # Release succeeded. Later failures must not invalidate this FULL.
                 snapshot["group_name"] = None
-                if group_changed and dist.get_rank(get_gloo_group()) == 0:
-                    args = (group_name, device_module.current_device())
-                    Thread(target=self._wait_for_colocate_retirement, args=args, daemon=True).start()
             if self.args.ci_test and len(rollout_engines) > 0:
                 # Publication can already have released rejected candidates for rollback.
                 engine = random.choice(
@@ -3504,7 +3490,6 @@ class MegatronTrainRayActor(TrainRayActor):
 
         managed = getattr(self, "_managed_lora_publication", False)
         if managed:
-            from relax.engine.lora_versions.training import run_on_training_rank_zero
 
             def acquire_topology_lease() -> None:
                 if not ray.get(self.rollout_manager.set_weight_updating.remote(True)):
@@ -3533,7 +3518,6 @@ class MegatronTrainRayActor(TrainRayActor):
             judge_state = None
             if state_name is not None and not actor_fwd_only:
                 from relax.distributed.ray.judge_weight_state import get_judge_weight_state
-                from relax.engine.lora_versions.training import run_on_training_rank_zero
 
                 def begin_judge_publication() -> int:
                     nonlocal judge_state

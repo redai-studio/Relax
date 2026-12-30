@@ -33,6 +33,7 @@ from relax.utils.quant_cast.routed_fp8 import is_routed_blockwise_fp8
 from relax.utils.reloadable_process_group import destroy_process_groups, reload_process_groups, retain_process_groups
 
 from ..sglang import FlattenedTensorBucket, FlattenedTensorMetadata, MultiprocessingSerializer
+from .colocate_full import MixedFull
 from .expert_layout import DirectExpertLayout, direct_expert_chunk, expert_slice_chunk
 from .expert_routing import ExpertLayout, validate_native_server_layout, validate_server_layout
 from .hf_weight_iterator_base import HfWeightIteratorBase
@@ -222,8 +223,7 @@ class UpdateWeightFromTensor:
         engine_gpu_counts: Sequence[int] | None = None,
         engine_gpu_offsets: Sequence[int] | None = None,
         *,
-        shared_engine_count: int | None = None,
-        remote_group_name: str | None = None,
+        mixed_full: MixedFull | None = None,
     ) -> None:
         """Split colocated/distributed engines.
 
@@ -255,7 +255,7 @@ class UpdateWeightFromTensor:
         # cross-node IPC fails with cudaErrorMapBufferObjectFailed.
         group = get_gloo_group()
         receiver_layouts = None
-        if shared_engine_count is None:
+        if mixed_full is None:
             node = ray.get_runtime_context().get_node_id()
             requested = self.actor_weight_retention_requested
             routed_fp8 = is_routed_blockwise_fp8(self.quantization_config or {})
@@ -318,17 +318,17 @@ class UpdateWeightFromTensor:
                     colocate_engine_nums += 1
         else:
             # Engine ownership comes from their PG, even on the same Ray node.
-            colocate_engine_nums = shared_engine_count
+            colocate_engine_nums = mixed_full.shared_count
 
         self.use_distribute = len(rollout_engines) > colocate_engine_nums
-        self._colocate_remote_full = shared_engine_count is not None and self.use_distribute
+        self._colocate_remote_full = mixed_full is not None
         if self._route_experts and self.use_distribute:
             raise ValueError("Expert routing does not support mixed remote/colocated engines")
 
         self.rollout_engines = rollout_engines[:colocate_engine_nums]
         distributed_engines = rollout_engines[colocate_engine_nums:]
         if self.use_distribute:
-            if shared_engine_count is None:
+            if mixed_full is None:
                 self._is_distributed_src_rank = (
                     mpu.get_data_parallel_rank(with_context_parallel=True) == 0
                     and mpu.get_tensor_model_parallel_rank() == 0
@@ -342,11 +342,9 @@ class UpdateWeightFromTensor:
                 # The training rank that owns the FULL lease also owns the remote group.
                 # Megatron's DP group can be unloaded during weight export.
                 self._is_distributed_src_rank = dist.get_rank(group=get_gloo_group()) == 0
-                if remote_group_name is None:
-                    raise ValueError("Independent engines require a weight-update group name")
-                if self._model_update_groups is not None and self._group_name != remote_group_name:
+                if self._model_update_groups is not None and self._group_name != mixed_full.group_name:
                     raise RuntimeError("Old rollout weight-update group still connected")
-                self._group_name = remote_group_name
+                self._group_name = mixed_full.group_name
 
             error = None
             if self._is_distributed_src_rank and self._model_update_groups is None:
@@ -360,27 +358,33 @@ class UpdateWeightFromTensor:
                     else {}
                 )
                 try:
-                    self._model_update_groups = connect_rollout_engines_from_distributed(
+                    connected = connect_rollout_engines_from_distributed(
                         self.args,
                         self._group_name,
                         distributed_engines,
                         engine_gpu_counts=engine_gpu_counts[colocate_engine_nums:],
                         **connection_options,
                     )
+                    if mixed_full is None:
+                        self._model_update_groups = connected
+                    elif self._model_update_groups is None:
+                        # remember_group published the handle before the receiver ACKs.
+                        # A late ACK must not put an aborted group back into service.
+                        raise RuntimeError(f"Colocate group {self._group_name} was aborted during setup")
                 except Exception as exc:
-                    if shared_engine_count is None:
+                    if mixed_full is None:
                         raise
                     error = str(exc)
-            if shared_engine_count is not None:
+            if mixed_full is not None:
                 self._wait_for_ipc([], error=error, all_ranks=True)
-        elif shared_engine_count is None:
+        elif mixed_full is None:
             self.disconnect_distributed_group()
         self.distributed_rollout_engines = distributed_engines
 
         colocate_gpu_offsets = engine_gpu_offsets[:colocate_engine_nums]
         colocate_gpu_counts = engine_gpu_counts[:colocate_engine_nums]
         self._colocate_gpu_counts = tuple(colocate_gpu_counts)
-        self._ipc_engines_local = shared_engine_count is None and ipc_engines_are_local(
+        self._ipc_engines_local = mixed_full is None and ipc_engines_are_local(
             gathered_actor_node_ids, engine_node_ids[:colocate_engine_nums], colocate_gpu_counts, colocate_gpu_offsets
         )
         prev_sync_pgs = getattr(self, "process_groups_for_update", None)
@@ -604,7 +608,7 @@ class UpdateWeightFromTensor:
             if start <= dist.get_rank() < end:
                 self._ipc_engine = engine
 
-        if shared_engine_count is None:
+        if mixed_full is None:
             self._configure_colocate_ipc_reclaim(
                 gathered_actor_node_ids,
                 engine_node_ids,
@@ -747,10 +751,14 @@ class UpdateWeightFromTensor:
         self._model_update_groups = None
 
     def abort_colocate_group(self, group_name: str) -> None:
-        if self._model_update_groups is not None and self._group_name == group_name:
-            self._model_update_groups.abort()
-            dist.destroy_process_group(self._model_update_groups)
-            self._model_update_groups = None
+        group = self._model_update_groups
+        if group is None and getattr(self, "_uncertain_group_removal", None) == group_name:
+            return  # Local destroy completed before the remote ACK failed.
+        if group is None or self._group_name != group_name:
+            raise RuntimeError(f"Colocate group {group_name} is not connected, abort unconfirmed")
+        group.abort()
+        dist.destroy_process_group(group)
+        self._model_update_groups = None
 
     def _configure_sync_process_groups(self) -> None:
         """Retain the audited iterator's communicator closure, independently of
@@ -1861,9 +1869,12 @@ class UpdateWeightFromTensor:
                 else {}
             )
             try:
+                group = self._model_update_groups
+                if group is None:
+                    raise RuntimeError("Weight-update group disconnected before broadcast")
                 remote_refs = update_weights_from_distributed(
                     self._group_name,
-                    self._model_update_groups,
+                    group,
                     self.weight_version,
                     self.distributed_rollout_engines,
                     hf_named_tensors,

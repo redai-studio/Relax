@@ -44,25 +44,6 @@ def is_sync_colocate(args: Any) -> bool:
     )
 
 
-def supports_colocate_replica_width(args: Any, template: dict) -> bool:
-    """Check the effective SGLang parallelism after inheriting the baseline
-    overrides."""
-    config = getattr(args, "rollout_elastic_config", None) or {}
-    width = config.get("num_gpus_per_engine", args.rollout_num_gpus_per_engine)
-    overrides = template | config.get("engine_config", {})
-    ep = overrides.get("ep_size", getattr(args, "sglang_ep_size", 1))
-    attention_dp = overrides.get("attn_dp_size", getattr(args, "sglang_attn_dp_size", 1))
-    cp = overrides.get("attn_cp_size", getattr(args, "sglang_attn_cp_size", 1))
-    moe_dp = overrides.get("moe_dp_size", getattr(args, "sglang_moe_dp_size", 1))
-    if attention_dp != 1 or any(type(n) is not int or n <= 0 or width % n for n in (ep, cp, moe_dp)):
-        return False
-    if overrides.get("enable_prefill_cp", getattr(args, "sglang_enable_prefill_cp", False)):
-        if overrides.get("cp_strategy", getattr(args, "sglang_cp_strategy", None)) not in ("zigzag", "interleave"):
-            return False
-        cp = width if cp == 1 else cp  # Some model hooks infer the default CP from TP.
-    return moe_dp == 1 or (cp == moe_dp and (ep == 1 or ep * moe_dp == width))
-
-
 # Scale-out failure classification: producers emit a structured ``ScaleOutFailure``
 # (category enum + optional short token) at the failure site; the category drives
 # dedup + the monitor bucket, and ``message()`` renders the non-sensitive

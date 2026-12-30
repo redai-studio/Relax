@@ -37,12 +37,12 @@ except ImportError:
     _SGLANG_LOAD_FORMAT_CHOICES = None
 
 from relax.backends.sglang import model_launch_adapters, should_preload_qwen4_ple
-from relax.backends.sglang._scale_weight_sync_precheck import launch_probe, transport_fingerprint
 from relax.backends.sglang.genrm_config import genrm_engine_env_vars, genrm_inherits_rollout_config
 from relax.backends.sglang.server_process import run_in_session, stop_server_process
 from relax.core.node_group_affinity import genrm_elastic_enabled
 from relax.distributed.checkpoint_service.client.engine import create_client
 from relax.distributed.ray.ray_actor import RayActor
+from relax.distributed.scale_weight_sync_precheck import launch_probe, transport_fingerprint
 from relax.utils import device as device_utils
 from relax.utils import scale_utils
 from relax.utils.async_utils import run
@@ -339,6 +339,28 @@ def _to_local_gpu_id(physical_gpu_id: int) -> int:
         f"Device id {physical_gpu_id} is not valid under {visible_env}={cvd}. "
         f"Expected one of {visible} (physical) or 0..{len(visible) - 1} (local)."
     )
+
+
+def _scale_gpu_mapping(base_gpu_id: int, count: int, *, colocate: bool) -> tuple[list[int], list[str]]:
+    """Return parent-local GPU indices and child visibility tokens in TP rank order."""
+    devices = list(range(base_gpu_id, base_gpu_id + count))
+    tokens = [str(i) for i in devices]
+    visible_env = device_utils.get_visible_devices_env_var()
+    visible = [item.strip() for item in os.environ.get(visible_env, "").split(",") if item.strip()]
+    if not visible:
+        return devices, tokens
+    if all(token in visible for token in tokens):
+        local_ids = [visible.index(token) for token in tokens]
+        if colocate:
+            # SGLang schedules TP ranks with base_gpu_id + rank in the actor's visible list.
+            local_ids.sort()
+            if local_ids[-1] - local_ids[0] + 1 != count:
+                raise ValueError(f"PG GPUs {devices} must be contiguous under {visible_env}={visible}")
+        return local_ids, [visible[i] for i in local_ids]
+    if not colocate and all(0 <= i < len(visible) for i in devices):
+        # The seed-based path also accepts already-local device indices.
+        return devices, [visible[i] for i in devices]
+    raise ValueError(f"Cannot map PG GPUs {devices} under {visible_env}={visible}")
 
 
 def _local_gpu_id_to_physical_card(gpu_id: int) -> int:
@@ -1024,6 +1046,11 @@ class SGLangEngine(RayActor):
             self.args = copy.copy(self.args)
             for adapter in model_launch_adapters(self.args.hf_checkpoint, hook="clear_policy_settings"):
                 adapter.clear_policy_settings(self.args, os.environ, keep_model_package=adapter in engine_adapters)
+        overrides = self.sglang_overrides
+        if is_sync_colocate(self.args) and self._is_scaled_out:
+            count = min(self.num_gpus_per_engine, self.args.num_gpus_per_node)
+            local_ids, _ = _scale_gpu_mapping(self.base_gpu_id, count, colocate=True)
+            overrides = overrides | {"base_gpu_id": local_ids[0]}
         server_args_dict, external_engine_need_check_fields = _compute_server_args(
             self.args,
             self.rank,
@@ -1034,7 +1061,7 @@ class SGLangEngine(RayActor):
             self.worker_type,
             disaggregation_bootstrap_port,
             base_gpu_id=self.base_gpu_id,
-            sglang_overrides=self.sglang_overrides,
+            sglang_overrides=overrides,
             num_gpus_per_engine=self.num_gpus_per_engine,
             is_policy_engine=self.is_policy_engine,
         )
@@ -1775,14 +1802,12 @@ class SGLangEngine(RayActor):
         process = getattr(self, "process", None)
         return process is not None and process.is_alive()
 
-    def shutdown(self, *, wait_for_exit: float | None = None):
+    def shutdown(self, *, wait_for_exit: float | None = None, unregister: bool = True) -> None:
         self._startup_cancel.set()
         if self.args.rollout_external:
             return
         try:
-            # Failed colocate FULL reserves this time for process exit. The
-            # Manager stops its own Router during disposal.
-            if wait_for_exit is None and hasattr(self, "node_rank"):
+            if unregister and hasattr(self, "node_rank"):
                 deferred_colocate = (
                     getattr(self, "_skip_router_registration", False)
                     and getattr(self, "_is_scaled_out", False)
@@ -2330,26 +2355,17 @@ class SGLangEngine(RayActor):
 
         env = os.environ.copy()
         visible_env = device_utils.get_visible_devices_env_var()
-        inherited_visible = [item.strip() for item in env.get(visible_env, "").split(",") if item.strip()]
-        physical_gpu_ids = [self.base_gpu_id + local_rank for local_rank in range(tp_size)]
-        if inherited_visible:
-            physical_tokens = [str(gpu_id) for gpu_id in physical_gpu_ids]
-            if all(token in inherited_visible for token in physical_tokens):
-                selected_visible = physical_tokens
-                parent_device_ids = [inherited_visible.index(token) for token in physical_tokens]
-            elif all(0 <= gpu_id < len(inherited_visible) for gpu_id in physical_gpu_ids):
-                selected_visible = [inherited_visible[gpu_id] for gpu_id in physical_gpu_ids]
-                parent_device_ids = physical_gpu_ids
-            else:
-                return {
-                    "success": False,
-                    "category": PrecheckProbeCategory.GPU_MAPPING_MISMATCH.value,
-                    "message": f"cannot map {physical_gpu_ids=} under {visible_env}={inherited_visible}",
-                    "results": [],
-                }
-        else:
-            selected_visible = [str(gpu_id) for gpu_id in physical_gpu_ids]
-            parent_device_ids = physical_gpu_ids
+        try:
+            parent_device_ids, selected_visible = _scale_gpu_mapping(
+                self.base_gpu_id, tp_size, colocate=world_size is not None
+            )
+        except ValueError as exc:
+            return {
+                "success": False,
+                "category": PrecheckProbeCategory.GPU_MAPPING_MISMATCH.value,
+                "message": str(exc),
+                "results": [],
+            }
         # Ray intentionally does not isolate this actor's CVD. Restrict each
         # probe process tree to exactly the GPUs already assigned to the engine.
         env[visible_env] = ",".join(selected_visible)
@@ -2372,12 +2388,15 @@ class SGLangEngine(RayActor):
         try:
             import torch
 
-            for local_rank, (physical_gpu_id, parent_device_id) in enumerate(zip(physical_gpu_ids, parent_device_ids)):
+            physical_ids = range(self.base_gpu_id, self.base_gpu_id + tp_size)
+            if world_size is not None:
+                physical_ids = map(int, selected_visible)
+            for local_rank, (physical_id, parent_device_id) in enumerate(zip(physical_ids, parent_device_ids)):
                 free_bytes, total_bytes = torch.cuda.mem_get_info(parent_device_id)
                 memory_results.append(
                     {
                         "local_rank": local_rank,
-                        "physical_gpu_id": physical_gpu_id,
+                        "physical_gpu_id": physical_id,
                         "parent_device_id": parent_device_id,
                         "free_bytes": free_bytes,
                         "total_bytes": total_bytes,

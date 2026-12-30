@@ -3629,6 +3629,12 @@ def _validate_rollout_elastic_config(args: argparse.Namespace) -> None:
     }
     if getattr(args, "use_rollout_sampling_replay", False):
         protected.update({"sampling_mask_max_tokens", "sampling_backend", "speculative_algorithm"})
+    for replay, field in (
+        ("use_rollout_routing_replay", "enable_return_routed_experts"),
+        ("use_rollout_indexer_replay", "enable_return_indexer_topk"),
+    ):
+        if getattr(args, replay, False) and overrides.get(field, True) is not True:
+            protected.add(field)
     if reserved := overrides.keys() & protected:
         raise ValueError(f"{name}.engine_config cannot override {', '.join(sorted(reserved))}")
     if overrides.get("pp_size", 1) != 1 or overrides.get("dp_size", 1) != 1:

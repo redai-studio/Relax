@@ -887,8 +887,10 @@ def test_colocate_registration_confirms_or_reconciles_queued_worker(monkeypatch,
     assert post.call_args.kwargs["json"]["labels"] == {"relax_actor_id": "elastic-actor"}
 
 
-@pytest.mark.parametrize("scaled_out", [False, True])
-def test_failed_full_shutdown_skips_router_and_passes_exit_timeout(monkeypatch, sglang_engine_module, scaled_out):
+@pytest.mark.parametrize("scaled_out,unregister", [(False, False), (True, False), (True, True)])
+def test_shutdown_controls_router_and_exit_timeout_independently(
+    monkeypatch, sglang_engine_module, scaled_out, unregister
+):
     from unittest.mock import Mock
 
     engine = _make_engine(sglang_engine_module)
@@ -898,12 +900,15 @@ def test_failed_full_shutdown_skips_router_and_passes_exit_timeout(monkeypatch, 
     engine._is_scaled_out = scaled_out
     engine._router_registration_pending = scaled_out
     process = engine.process = Mock(pid=123)
-    unregister = Mock(side_effect=ReadTimeout("Router unresponsive"))
+    remove = Mock()
     stop = Mock()
-    monkeypatch.setattr(engine, "unregister_from_router", unregister)
+    monkeypatch.setattr(engine, "unregister_from_router", remove)
     monkeypatch.setattr(sglang_engine_module, "stop_server_process", stop)
 
-    engine.shutdown(wait_for_exit=2)
+    engine.shutdown(wait_for_exit=2, unregister=unregister)
 
-    unregister.assert_not_called()
+    if unregister:
+        remove.assert_called_once()
+    else:
+        remove.assert_not_called()
     stop.assert_called_once_with(process, timeout=2)
