@@ -767,6 +767,9 @@ class RolloutParallelism:
                 k: v for k, v in requested.items() if k in SCHEDULER_FIELDS and k != "cuda_graph_max_bs_decode"
             }
             expected.update(self.manager.args._rollout_scheduler_overrides)
+            # SGLang keeps the launch sentinel but reports disabled chunking as None.
+            if "chunked_prefill_size" in expected and expected["chunked_prefill_size"] <= 0:
+                expected["chunked_prefill_size"] = None
             actual = {k: live[k] for k in expected}
             if actual != expected:
                 raise ValueError(f"Scheduler settings {actual} differ from requested {expected}")

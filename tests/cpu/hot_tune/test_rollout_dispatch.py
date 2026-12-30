@@ -762,18 +762,8 @@ def test_rollout_replay_keeps_only_scheduler_changes_since_last_rebuild(reserved
     assert pool.next_scheduler_overrides == {"chunked_prefill_size": 256}
 
 
-@pytest.mark.asyncio
-async def test_rollout_rebuild_verifies_live_chunk_and_restores_overrides(reserved_pool, monkeypatch):
-    from relax.hot_tune.rollout.sync import SyncAction
-
-    session, control = reserved_pool
+def mock_rebuild(session, monkeypatch, launch_chunk, actual):
     pool = session.parallelism
-    pool.manager._training_weight_updating = True
-    pool.scheduler_overrides.update(chunked_prefill_size=256, prefill_max_requests=2)
-    session.args._rollout_scheduler_overrides = pool.scheduler_overrides
-    proposal = plan(session, control, ENGINE_TARGET, chunked_prefill_size=1024)
-    assert proposal["previous"] == {"chunked_prefill_size": 256}
-    control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)
     engine = SimpleNamespace(
         _actor_id=Mock(hex=lambda: "worker"), get_url=SimpleNamespace(remote=AsyncMock(return_value="http://worker"))
     )
@@ -788,19 +778,57 @@ async def test_rollout_rebuild_verifies_live_chunk_and_restores_overrides(reserv
 
     monkeypatch.setattr(pool, "_retire", AsyncMock())
     monkeypatch.setattr(pool, "_start", launch)
-    assert await session.prepare() == SyncAction.PUBLISH
-    assert launches == [{"prefill_max_requests": 2}]
+    monkeypatch.setattr(pool, "_generate_probe", AsyncMock(return_value=[dict(input=[-1.0], output=[])]))
 
     def admin(request):
-        actual = dict(chunked_prefill_size=256, prefill_max_requests=2)
-        info = dict(tp_size=2, chunked_prefill_size=1024, internal_states=[dict(relax_autotune_settings=actual)])
+        if request.url.path == "/workers":
+            return httpx.Response(200, json={"workers": []})
+        state = {"relax_autotune_settings": actual}
+        info = dict(tp_size=2, chunked_prefill_size=launch_chunk, internal_states=[state])
         return httpx.Response(200, json=info)
 
     client = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(admin), **kw))
+    return launches
+
+
+@pytest.mark.asyncio
+async def test_rollout_rebuild_verifies_live_chunk_and_restores_overrides(reserved_pool, monkeypatch):
+    from relax.hot_tune.rollout.sync import SyncAction
+
+    session, control = reserved_pool
+    pool = session.parallelism
+    pool.manager._training_weight_updating = True
+    pool.scheduler_overrides.update(chunked_prefill_size=256, prefill_max_requests=2)
+    session.args._rollout_scheduler_overrides = pool.scheduler_overrides
+    proposal = plan(session, control, ENGINE_TARGET, chunked_prefill_size=1024)
+    assert proposal["previous"] == {"chunked_prefill_size": 256}
+    control.apply(dict(plan_id=proposal["id"], expected_revision=0), None)
+    launches = mock_rebuild(session, monkeypatch, 1024, dict(chunked_prefill_size=256, prefill_max_requests=2))
+    assert await session.prepare() == SyncAction.PUBLISH
+    assert launches == [{"prefill_max_requests": 2}]
     assert await session.publish("1", ["worker"]) == SyncAction.RESYNC_RESTORED
     assert launches[-1] == {"chunked_prefill_size": 256, "prefill_max_requests": 2}
     assert "256" in pool.error and "1024" in pool.error
+
+
+@pytest.mark.asyncio
+async def test_rollout_rollback_accepts_disabled_prefill_chunk(reserved_pool, monkeypatch):
+    from relax.hot_tune.rollout.sync import SyncAction
+
+    session, control = reserved_pool
+    session.args.sglang_chunked_prefill_size = -1
+    resumed = restart_pool(session, "chunked_prefill_size", [(-1, 512, False)])
+    pool = resumed.parallelism
+    pool.manager._training_weight_updating = True
+    mock_rebuild(resumed, monkeypatch, -1, dict(chunked_prefill_size=None))
+    undo = control.rollback(resumed.snapshot()["active_update"], dict(expected_revision=1), None)
+    assert await resumed.prepare() == SyncAction.PUBLISH
+    assert await resumed.publish("1", ["worker"]) == SyncAction.COMPLETE
+    receipt = control.status(undo["id"])
+    assert receipt["phase"] == "rolled_back"
+    assert receipt["receipts"][0]["replicas"][0]["engine_settings"]["chunked_prefill_size"] is None
+    assert "chunked_prefill_size" not in resumed.snapshot()["scheduler"]["fields"]
 
 
 def test_rollout_rollback_rebuilds_after_restart_loses_extra_capacity(reserved_pool):
