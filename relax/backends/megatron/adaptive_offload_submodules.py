@@ -1,9 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""PP1 checkpoint boundaries for module-level adaptive activation offload.
-
-Profile saved tensors during the native replay. Only split a checkpoint group
-after all ranks agree on which of its submodules will keep a live graph.
-"""
+"""PP1 checkpoint boundaries for explicitly placed activations."""
 
 from __future__ import annotations
 
@@ -18,12 +14,11 @@ from torch import nn
 from torch.autograd.graph import saved_tensors_hooks
 from torch.utils._pytree import tree_flatten, tree_unflatten
 
-from relax.backends.megatron.checkpoint_saved_tensors import _Saved, _unpack
+from relax.backends.megatron.adaptive_offload_ops import Key, _mode
 
 
 if TYPE_CHECKING:
     from relax.backends.megatron.adaptive_offload_ops import OperatorReplay
-    from relax.backends.megatron.adaptive_offload_plan import Key
     from relax.backends.megatron.adaptive_offload_runtime import AdaptiveOffloadRuntime
 
 
@@ -82,34 +77,6 @@ def _checkpoint(fn: Callable, layer: nn.Module, args: tuple, kwargs: dict) -> An
     return tensor_parallel.checkpoint(call, False, *values)
 
 
-class _Payload:
-    """One saved tensor group. Unpack can be called repeatedly and in any order."""
-
-    def __init__(self, runtime: AdaptiveOffloadRuntime, key: Key) -> None:
-        self.runtime = runtime
-        self.key = key
-        self.indices: dict[_Saved, int] = {}
-        self.views: tuple[torch.Tensor, ...] | None = None
-
-    def unpack(self, saved: Any) -> torch.Tensor:
-        tensor = _unpack(saved)  # Also checks the original version counter.
-        if not isinstance(saved, _Saved):
-            return tensor
-        if saved not in self.indices:
-            # Resident activations stay in place. Require a successful original
-            # tensor unpack during shadow backward, including its version check.
-            if self.key in self.runtime.shadow_keys and self.key in self.runtime.resident:
-                self.runtime.checked_resident.add(self.key)
-            return tensor
-        if self.runtime.compute_stream is not None and torch.cuda.current_stream() != self.runtime.compute_stream:
-            raise RuntimeError("Cannot consume a decoder ring lease on an auxiliary stream")
-        if self.views is None:
-            group = self.runtime.plan[self.key]
-            self.runtime.transfer(group)  # Defensive on-demand reload if no boundary fired.
-            self.views = self.runtime.read(self.key)
-        return self.views[self.indices[saved]].as_strided(saved.shape, saved.stride)
-
-
 # A factory receives the concrete module, the original Megatron boundary
 # (which may include norms and residuals), and a named candidate wrapper.
 Adapter = Callable[[nn.Module, Callable, Callable[[str, Callable], Callable]], Callable | None]
@@ -165,7 +132,7 @@ def bind_boundary(
     runtime: AdaptiveOffloadRuntime,
     layer: nn.Module,
 ) -> tuple[Callable, dict[Key, str]]:
-    """Bind exactly one source of candidates before calibration."""
+    """Resolve the policy while the adapter registers its boundaries."""
     adapter = _adapters.get(type(module))
     if adapter is not None:
         keys = {}
@@ -176,7 +143,7 @@ def bind_boundary(
             key = (index, f"{kind}.{name}")
             if key in keys:
                 raise ValueError(f"Duplicate offload candidate {key}")
-            keys[key] = key[1]
+            keys[key] = _mode.get()
             return runtime._wrap(layer, key, fn)
 
         specialized = adapter(module, forward, candidate)
@@ -188,11 +155,11 @@ def bind_boundary(
             def dispatch(*args: Any, **kwargs: Any) -> Any:
                 if runtime.micro < 0 or not layer.training or torch.is_inference_mode_enabled():
                     return forward(*args, **kwargs)
-                if runtime.step < 3 or runtime.live or not runtime.shadow_keys.isdisjoint(keys):
+                if runtime.live:
                     return specialized(*args, **kwargs)
                 return forward(*args, **kwargs)
 
             return dispatch, keys
 
     key = (index, kind)
-    return runtime._wrap(layer, key, forward), {key: kind}
+    return runtime._wrap(layer, key, forward), {key: _mode.get()}

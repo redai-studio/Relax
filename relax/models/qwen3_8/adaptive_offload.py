@@ -11,12 +11,11 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from relax.backends.megatron.adaptive_offload_ops import current_replay
+from relax.backends.megatron.adaptive_offload_ops import Key, current_replay, offload
 
 
 if TYPE_CHECKING:
     from relax.backends.megatron.adaptive_offload_ops import OperatorReplay
-    from relax.backends.megatron.adaptive_offload_plan import Key
 
 
 # Only enter a process-wide kernel hook from a bound instance of this adapter.
@@ -39,7 +38,7 @@ def _scope(ops: OperatorReplay, module: torch.nn.Module, slot: ContextVar, key: 
     @wraps(fn)
     def call(*args: Any, **kwargs: Any) -> Any:
         replay = _active(ops)
-        if replay is None:
+        if replay is None or (slot is not _MOE and key not in ops.runtime.plan):
             return fn(*args, **kwargs)
         token = slot.set((ops.runtime, key, replay))
         try:
@@ -117,9 +116,8 @@ def _project(ops: OperatorReplay, module: torch.nn.Module, name: str) -> None:
             if hit.stage != "done":
                 raise RuntimeError(f"Missing TE {hit.stage} during cached replay of {key}")
             return result
-        timer = runner.timer(key, replay)
         result = fn(*args, **kwargs)
-        runner.finish(key, replay, timer, (result[0] if isinstance(result, tuple) else result,))
+        runner.finish(key, replay, (result[0] if isinstance(result, tuple) else result,))
         return result
 
     ops.bind(module, "forward", call)
@@ -203,17 +201,14 @@ def _expert_gemm(fn: Callable) -> Callable:
             return fn(*args, **kwargs)
         runner, key, replay = scope
         signature = (tuple(splits), out.shape)
-        if replay and key in runner.spec and runner.expert_shapes.get(key) != signature:
-            runner.count["fallback", "routing"] += 1
-            if runner.checking:
-                runner.rejected.add(key)
-            return fn(*args, **kwargs)
         if replay and runner.hit(key):
+            if runner.expert_shapes.get(key) != signature:
+                runner.count["fallback", "routing"] += 1
+                return fn(*args, **kwargs)
             out.copy_(runner.read(key)[0])
             return None
-        timer = runner.timer(key, replay)
         result = fn(*args, **kwargs)
-        runner.finish(key, replay, timer, (out,))
+        runner.finish(key, replay, (out,))
         if not replay and key in runner.spec:
             runner.expert_shapes[key] = signature
         return result
@@ -234,16 +229,8 @@ def _cached_topk(fn: Callable) -> Callable:
         if replay and runner.hit(key) and runner.hit((index, "router")):
             (indices,) = runner.read(key)
             return scores.gather(1, indices), indices
-        timer = runner.timer(key, replay)
         values, indices = fn(scores, topk, num_groups, group_topk)
-        runner.finish(key, replay, timer, (indices,))
-        if timer is not None:
-            end = runner.timer(("rebuild", key), True)
-            scores.detach().gather(1, indices)
-            end.record()
-        if replay and key in runner.shadow_keys and key in runner.spec:
-            # finish() checks index equality. Never gather with unvalidated indices.
-            runner.checks.append((key, torch.all(scores.gather(1, indices) == values)))
+        runner.finish(key, replay, (indices,))
         return values, indices
 
     return call
@@ -259,20 +246,16 @@ def _triton_fwd(qsa: Any) -> Callable:
         if scope is None:
             return native(ctx, q, k, v, *args, save_residual)
         runner, key, replay = scope
-        if replay and runner.hit(key):
+        if replay:
+            if not runner.hit(key):
+                return native(ctx, q, k, v, *args, save_residual)
             out, residual, lse = runner.read(key)
         else:
-            timer = runner.timer(key, replay)
-            if key not in runner.plan and timer is None:
-                out = native(ctx, q, k, v, *args, save_residual)
-                if not replay:
-                    runner.produced(key)
-                return out
             # No-grad forward normally omits the residual required by backward.
             out, residual = torch.empty_like(q), torch.empty_like(q)
             lse = torch.empty((q.shape[1], q.shape[0]), device=q.device, dtype=torch.float32)
             qsa.launch("fwd", q, k, v, *args, out=out, lse=lse, out_residual=residual)
-            runner.finish(key, replay, timer, (out, residual, lse))
+            runner.finish(key, replay, (out, residual, lse))
         ctx.save_for_backward(q, k, v, out, residual, lse)
         ctx.args = args
         return out
@@ -301,9 +284,8 @@ def _install_moe(routing: Any, moe_utils: Any, fused_a2a: Any) -> None:
             ctx.save_for_backward(inp, weight, bias)
             ctx.router_dtype, ctx.input_dtype, ctx.weight_dtype = router_dtype, inp.dtype, weight.dtype
             return runner.read(key)[0].view(*inp.shape[:-1], weight.size(0))
-        timer = runner.timer(key, replay)
         y = gate(ctx, inp, weight, bias, router_dtype)
-        runner.finish(key, replay, timer, (y,))
+        runner.finish(key, replay, (y,))
         return y
 
     @wraps(combine)
@@ -318,9 +300,8 @@ def _install_moe(routing: Any, moe_utils: Any, fused_a2a: Any) -> None:
             ctx.handle, ctx.group = handle, group
             ctx.async_finish, ctx.allocate_on_comm_stream = async_finish, allocate_on_comm_stream
             return runner.read(key)[0], None
-        timer = runner.timer(key, replay)
         out = combine(ctx, x, group, handle, async_finish, allocate_on_comm_stream)
-        runner.finish(key, replay, timer, (out[0],))
+        runner.finish(key, replay, (out[0],))
         return out
 
     routing.get_routing_replay_compute_topk = topk_factory
@@ -385,15 +366,14 @@ def bind_qwen4(layer: torch.nn.Module, ops: OperatorReplay) -> bool | None:
             or getattr(rule, "__module__", "").startswith(("fla.", "flash_qla."))
         )
     ):
-        projections = (("gin", att, "in_proj"), ("gout", att, "out_proj"))
+        projections = (("gin", getattr(att, "in_proj", None)), ("gout", getattr(att, "out_proj", None)))
     elif type(getattr(att, "core_attention", None)).__name__ == "QSACoreAttention":
-        projections = (("qin", att, "linear_qkv"), ("qout", att, "linear_proj"))
+        projections = (("qin", getattr(att, "linear_qkv", None)), ("qout", getattr(att, "linear_proj", None)))
     else:
         return None
 
-    projections += (("shared_in", shared, "linear_fc1"), ("shared_out", shared, "linear_fc2"))
-    for name, owner, attr in projections:
-        module = getattr(owner, attr, None)
+    shared_in, shared_out = getattr(shared, "linear_fc1", None), getattr(shared, "linear_fc2", None)
+    for name, module in (*projections, ("shared_in", shared_in), ("shared_out", shared_out)):
         if (
             not _te(module, "Linear")
             or getattr(module, "parallel_mode", None) != ("column" if name.endswith("in") else "row")
@@ -405,18 +385,25 @@ def bind_qwen4(layer: torch.nn.Module, ops: OperatorReplay) -> bool | None:
         return None
 
     ops.on_install(_install_hooks)
+    _scope(ops, mlp, _MOE, ops.index)
     if callable(rule):
         _bind_gdn(ops, att)
-    else:
-        _scope(ops, att.core_attention, _CORE, ops.declare("core"))
-    for name, owner, attr in projections:
-        _project(ops, getattr(owner, attr), name)
-    _scope(ops, mlp, _MOE, ops.index)
-    ops.declare("router")
-    ops.declare("topk", requires="router")
-    for name in ("fc1", "fc2"):
-        # TE writes into caller-owned output, so a hit requires one extra copy.
-        key = ops.declare(name, dynamic=True, copies=2)
-        _scope(ops, getattr(experts, f"linear_{name}"), _EXPERT, key)
-    ops.declare("combine", collective=True)
+
+    # Choose output placement here. Keep the small routing state together
+    # and leave variable-size expert GEMMs on the native recompute path.
+    with offload("cpu"):
+        if not callable(rule):
+            _scope(ops, att.core_attention, _CORE, ops.declare("core"))
+        for name, module in projections:
+            _project(ops, module, name)
+        _project(ops, shared_in, "shared_in")
+        # Without shared-expert overlap, MoELayer adds the shared output out of place.
+        ops.declare("combine", collective=True)
+    with offload("resident"):
+        _project(ops, shared_out, "shared_out")
+        ops.declare("router")
+        ops.declare("topk")
+    with offload("recompute"):
+        for name in ("fc1", "fc2"):
+            _scope(ops, getattr(experts, f"linear_{name}"), _EXPERT, ops.declare(name))
     return True

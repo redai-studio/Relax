@@ -605,13 +605,13 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--adaptive-activation-offload",
                 action="store_true",
-                help="Profile three PP1 steps and offload selected decoder segments.",
+                help="Use explicit PP1 activation policies registered with offload().",
             )
             parser.add_argument(
                 "--activation-gpu-pool-gib",
                 type=float,
                 default=10,
-                help="Shared GPU activation arena per rank in GiB for adaptive offload.",
+                help="Limit outstanding activation copies and backward prefetch per rank in GiB. No GPU pool is reserved.",
             )
             parser.add_argument(
                 "--checkpoint-offload-mib",

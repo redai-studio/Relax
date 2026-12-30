@@ -36,24 +36,25 @@ class ChunkedDMA:
         self.credits = deque()
         self.tail: PendingCopy | None = None
 
-    def submit(self, dst, src, samples, dependency: PendingCopy | None = None) -> PendingCopy:
+    def submit(self, dst, src, dependency: PendingCopy | None = None) -> PendingCopy:
         # Capture the producer on the caller. CUDA stream state is thread-local.
         producer = torch.cuda.current_stream().record_event()
-        start = torch.cuda.Event(enable_timing=True)
-        end = torch.cuda.Event(enable_timing=True)
-        samples.append((start, end))
-        job = self.worker.submit(self._copy, dst, src, producer, start, end, dependency, self.tail)
+        job = self.worker.submit(self._copy, dst, src, producer, dependency, self.tail)
         self.tail = PendingCopy(job)
         return self.tail
 
-    def _copy(self, dst, src, producer, start, end, dependency, previous):
+    def _copy(self, dst, src, producer, dependency, previous):
         if previous is not None:
             previous.submitted.result()  # Propagate earlier submission failures.
         with torch.cuda.device(self.stream.device), torch.cuda.stream(self.stream):
             if dependency is not None:
                 dependency.wait(self.stream)
             self.stream.wait_event(producer)
-            self.stream.record_event(start)
+            for t in (src, dst):
+                if t.is_cuda:
+                    t.record_stream(self.stream)
+            src = src.view(-1).view(torch.uint8)
+            dst = dst.view(-1).view(torch.uint8)
             for offset in range(0, src.numel(), CHUNK_BYTES):
                 if len(self.credits) == MAX_IN_FLIGHT:
                     event = self.credits.popleft()
@@ -63,7 +64,7 @@ class ChunkedDMA:
                 region = slice(offset, offset + CHUNK_BYTES)
                 dst[region].copy_(src[region], non_blocking=True)
                 self.credits.append(self.stream.record_event(event))
-            return self.stream.record_event(end)
+            return self.stream.record_event()
 
     def flush(self) -> None:
         if self.tail is not None:

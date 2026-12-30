@@ -46,9 +46,9 @@ def test_bidirectional_dma_limits_across_submissions_and_waits_for_the_tail(monk
     src = torch.arange(53, dtype=torch.uint8) + 1
     host, restored = torch.zeros_like(src), torch.zeros_like(src)
     try:
-        out.submit(host[:16], src[:16], [])
-        written = out.submit(host[16:], src[16:], [])
-        loaded = back.submit(restored, host, [], written)
+        out.submit(host[:16], src[:16])
+        written = out.submit(host[16:], src[16:])
+        loaded = back.submit(restored, host, written)
         assert blocked.wait(5)
         assert not written.query() and not loaded.query()
         assert torch.equal(src[:32], host[:32]) and not host[32:].any()

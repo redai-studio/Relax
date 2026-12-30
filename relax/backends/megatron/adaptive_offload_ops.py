@@ -3,7 +3,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 from typing import TYPE_CHECKING, NamedTuple
@@ -12,15 +13,28 @@ import torch
 
 
 if TYPE_CHECKING:
-    from relax.backends.megatron.adaptive_offload_plan import Key
     from relax.backends.megatron.adaptive_offload_runtime import AdaptiveOffloadRuntime
 
 
+Key = tuple[int, str]
+_mode = ContextVar("offload_policy", default="recompute")
+
+
+@contextmanager
+def offload(mode: str) -> Iterator[None]:
+    """Set the storage policy for operators or submodules registered in this scope."""
+    if mode not in ("cpu", "resident", "recompute"):
+        raise ValueError(f"Unknown offload policy: {mode}")
+    token = _mode.set(mode)
+    try:
+        yield
+    finally:
+        _mode.reset(token)
+
+
 class OutputSpec(NamedTuple):
+    mode: str
     collective: bool
-    dynamic: bool
-    copies: int
-    requires: str | None
 
 
 _scope = ContextVar("adaptive_operator_scope", default=None)
@@ -56,22 +70,11 @@ class OperatorReplay:
     def on_layout(self, update: Callable) -> None:
         self.layouts.append(update)
 
-    def declare(
-        self,
-        name: str,
-        *,
-        collective: bool = False,
-        dynamic: bool = False,
-        copies: int = 1,
-        requires: str | None = None,
-    ) -> Key:
+    def declare(self, name: str, *, collective: bool = False) -> Key:
         key = self.index, name
-        if not name or not name.strip() or key in self.outputs or copies < 1 or (collective and dynamic):
+        if not name or not name.strip() or key in self.outputs:
             raise ValueError(f"Invalid or duplicate operator {key}")
-        # Dependency order is also the order used when pruning a plan.
-        if requires is not None and (self.index, requires) not in self.outputs:
-            raise ValueError(f"Declare {requires} before {key}")
-        self.outputs[key] = OutputSpec(collective, dynamic, copies, requires)
+        self.outputs[key] = OutputSpec(_mode.get(), collective)
         return key
 
     def wrap(self, name: str, kernel: Callable) -> Callable:
@@ -88,9 +91,8 @@ class OperatorReplay:
             runtime, _, replay = scope
             if replay and runtime.hit(key):
                 return runtime.read(key)[0]
-            timer = runtime.timer(key, replay)
             out = kernel(*args, **kwargs)
-            runtime.finish(key, replay, timer, (out,))
+            runtime.finish(key, replay, (out,))
             return out
 
         return call

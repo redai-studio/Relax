@@ -201,20 +201,12 @@ def install(
 
     if len(model) != 1:
         raise ValueError("Saved-activation offload requires one local model chunk")
-    if getattr(args, "adaptive_activation_offload", False):
-        from relax.backends.megatron.adaptive_probe import align_full_gc, record_gc
-
-        record_gc(rollout_id)
-        align_full_gc(rollout_id)
     chunk = model[0]
     existing = getattr(chunk, _ATTR, None)
     if existing is not None:
         existing.manager.refresh(chunk)
-        if hasattr(existing.manager, "adaptive_offload"):
-            scheduler = existing.manager.adaptive_offload
-            scheduler.advance(scheduler.step + 1)
-            return
-        existing.synchronize()
+        if not hasattr(existing.manager, "adaptive_offload"):
+            existing.synchronize()
         return
     adaptive = getattr(args, "adaptive_activation_offload", False)
     native_mok = adaptive and getattr(args, "moe_megakernel_backend", None) == "mok"
