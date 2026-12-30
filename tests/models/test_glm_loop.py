@@ -31,20 +31,24 @@ def test_glm_loop_decode_combines_selected_prefix_and_recurrent_window() -> None
 def test_glm_loop_paged_topk_masks_short_rows_and_returns_physical_slots() -> None:
     from relax.models.glm_loop.sglang.attention import decode_slots, select_slots
 
-    query = torch.zeros((2, 32, 128), dtype=torch.bfloat16, device="cuda")
+    query = torch.zeros((3, 32, 128), dtype=torch.bfloat16, device="cuda")
     query[:, 0, 0] = query[:, 1, 1] = 1
-    weights = torch.zeros((2, 32), device="cuda")
+    weights = torch.zeros((3, 32), device="cuda")
     weights[:, 0] = 1
     weights[:, 1] = -1
-    keys = query.new_zeros((2049, 704))[:, 576:]
+    keys = query.new_zeros((8192, 704))[:, 576:]
     keys[:, 0] = 1
     # Slot 37 scores zero after the per-head ReLU. Without ReLU it would outrank every other key.
     keys[37, 0], keys[37, 1] = -1, -4
-    ids = torch.arange(2049, device="cuda", dtype=torch.int32)
-    table = ids.roll(11).repeat(2, 1)
-    lengths = torch.tensor([1, 2049], dtype=torch.int32, device="cuda")
+    # More than 4096 keys share the same coarse bin. The final 2048 have the largest scores.
+    keys[-2048:, 0] = 1.125
+    ids = torch.arange(8192, device="cuda", dtype=torch.int32)
+    table = ids.repeat(3, 1)
+    table[:, :2049] = ids[:2049].roll(11)
+    lengths = torch.tensor([1, 2049, 8192], dtype=torch.int32, device="cuda")
     prefix, _ = decode_slots(table, lengths, window=128)
     selected = select_slots(query, keys, weights, prefix, 2048, lengths)
 
     assert selected[0, 0] == table[0, 0] and (selected[0, 1:] == -1).all()
-    torch.testing.assert_close(selected[1].sort().values, ids[ids != 37])
+    torch.testing.assert_close(selected[1].sort().values, ids[:2049][ids[:2049] != 37])
+    torch.testing.assert_close(selected[2].sort().values, ids[-2048:])

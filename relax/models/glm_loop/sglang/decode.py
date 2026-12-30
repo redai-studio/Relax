@@ -33,15 +33,14 @@ def _index_scores(Query, Keys, Weights, Slots, Scores, stride_k, n, HEADS: tl.co
 
 def index_slots(query: Tensor, keys: Tensor, weights: Tensor, slots: Tensor, lengths: Tensor) -> Tensor:
     """Score paged BF16 keys in FP32 without materializing [batch, heads, context]."""
-    from sgl_kernel import fast_topk_transform_fused
+    from flashinfer import top_k_page_table_transform
 
     rows, heads, dim = query.shape
     n = slots.size(1)
     scores = weights.new_empty(slots.shape)
     _index_scores[(rows, triton.cdiv(n, 64))](query, keys, weights, slots, scores, keys.stride(0), n, heads, dim)
-    # Decode has one query per request. The kernel emits physical slots and pads short rows with -1.
-    offsets = torch.arange(rows + 1, device=query.device, dtype=torch.int32)
-    return fast_topk_transform_fused(scores, lengths.int(), slots, offsets, 2048)
+    # FlashInfer also handles long rows whose scores concentrate in a single radix bucket.
+    return top_k_page_table_transform(scores, slots, lengths.int(), 2048, dsa_graph_safe=True)
 
 
 @triton.jit
