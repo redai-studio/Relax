@@ -19,6 +19,13 @@ import torch
 
 from relax.backends.fsdp.actor import FSDPTrainRayActor
 from relax.backends.fsdp.arguments import validate_generative_config
+from relax.utils.logging_utils import configure_logger
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _preconfigure_logging() -> None:
+    # Configure logging during setup so the first warning won't remove pytest's caplog handler.
+    configure_logger()
 
 
 class _SaveSpy:
