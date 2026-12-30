@@ -11,7 +11,7 @@ Run the [512-card launcher](../../scripts/training/sft/run-kimi-k3.1-pro-sft-fsd
 Set `MASTER_ADDR` to the Ray head IP. Mount the source trees, checkpoint and data at identical absolute paths on all workers.
 
 - Set `HF_CHECKPOINT` to the indexed 93-layer Hugging Face checkpoint directory with its tokenizer and image processor. The loader accepts BF16 weights and MXFP4 routed experts.
-- Set `DATA_PATH` to an OpenSearch-VL JSONL or Parquet file with `messages`, `images` and optional `tools`. Use at least one readable image per sample to keep the sharded vision forwards aligned across ranks.
+- Set `DATA_PATH` to an OpenSearch-VL JSONL or Parquet file with `messages`, `images` and optional `tools`. Text-only rows (`images: []`) can share a step with image rows. On text-only ranks the vision tower and projector process one zero-valued merge cell to align FSDP collectives. It adds no text positions or loss targets. Each image placeholder still needs a readable image in the same order.
 
 The default invocation submits to an existing Ray cluster. It never starts or stops Ray. The launcher also saves the submission output in `LOG_DIR` (default `log/` under the Relax root).
 

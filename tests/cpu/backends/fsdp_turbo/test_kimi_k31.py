@@ -106,6 +106,69 @@ def _image_batch(tokens, mask):
     }
 
 
+class _MixedModel(nn.Module):
+    """One image cell per placeholder, with the same FSDP boundaries as Kimi."""
+
+    def __init__(self):
+        super().__init__()
+        self._relax_kimi_sft = True
+        self.config = SimpleNamespace(
+            media_placeholder_token_id=9, vision_config=SimpleNamespace(merge_kernel_size=(2, 2))
+        )
+        self.embed = nn.Embedding(12, 8)
+        self.vision_tower = nn.Linear(12, 8)
+        self.vision_tower.patch_size = 1
+        self.vision_tower.merge_kernel_size = (2, 2)
+        self.mm_projector = nn.Linear(8, 8)
+        self.language_model = _LanguageModel(8, 12)
+        set_sft_model_options(self, mu._kimi_sft_options("AdamWSwap"))
+
+    def _extract_image_features(self, pixels, grid):
+        torch.testing.assert_close(grid, torch.tensor([[1, 2, 2]]))
+        return self.vision_tower(pixels.reshape(1, 1, 12))
+
+    def forward(self, input_ids, attention_mask, pixel_values, grid_thws, **kwargs):
+        hidden = self.embed(input_ids)
+        if pixel_values is not None:
+            image = self.mm_projector(self._extract_image_features(pixel_values, grid_thws))
+            hidden = torch.cat((hidden[:, :1], image, hidden[:, 2:]), dim=1)
+        hidden = self.language_model(inputs_embeds=hidden, attention_mask=attention_mask)
+        return SimpleNamespace(logits=self.language_model.lm_head(hidden))
+
+
+def _mixed_batch():
+    return {
+        "tokens": [torch.tensor([1, 2, 3, 4]), torch.tensor([1, 9, 3, 4])],
+        "total_lengths": [4, 4],
+        "loss_masks": [torch.tensor([0, 0, 1, 1])] * 2,
+        "multimodal_train_inputs": [
+            None,
+            {"pixel_values": torch.ones(4, 3, 1, 1), "image_grid_thw": torch.tensor([[1, 2, 2]])},
+        ],
+    }
+
+
+def test_kimi_text_has_unchanged_loss_and_zero_vision_gradients() -> None:
+    model = _MixedModel()
+    batch = _mixed_batch()
+    expected = F.cross_entropy(
+        model.language_model.lm_head(model.embed(batch["tokens"][0][1:3])), torch.tensor([3, 4])
+    )
+    ref = torch.autograd.grad(expected, (model.embed.weight, model.language_model.lm_head.weight))
+    loss, _ = mu.sft_microbatch_loss(model, batch, [0], torch.device("cpu"), 1)
+    torch.testing.assert_close(loss, expected)
+    loss.backward()
+    torch.testing.assert_close(model.embed.weight.grad, ref[0])
+    torch.testing.assert_close(model.language_model.lm_head.weight.grad, ref[1])
+    for module in (model.vision_tower, model.mm_projector):
+        for p in module.parameters():
+            torch.testing.assert_close(p.grad, torch.zeros_like(p))
+    model.zero_grad()
+    image_loss, _ = mu.sft_microbatch_loss(model, batch, [1], torch.device("cpu"), 1)
+    image_loss.backward()
+    assert model.mm_projector.weight.grad.abs().sum() > 0
+
+
 def test_kimi_sft_projects_preceding_expanded_hidden_state(monkeypatch) -> None:
     monkeypatch.setattr(mu, "_ulysses_cp_context", lambda: (object(), 0, 1))
     model = _ImageModel(torch.arange(5.0).reshape(1, 5, 1), vocab=2, expected_ids=[0, 9, 1, 0])
