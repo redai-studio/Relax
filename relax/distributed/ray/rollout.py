@@ -439,6 +439,18 @@ class EngineGroup:
     def uses_elastic_registry_cleanup(self) -> bool:
         return self.supports_elastic_router_cleanup() and elastic_rollout_enabled(self.args)
 
+    def has_pending_registration_cleanup(self) -> bool:
+        if not self.uses_elastic_registry_cleanup():
+            return any(record.cleanup_pending for record in self.engine_init_records.values())
+
+        # TP peers can exit between recovery passes. Only each engine's head
+        # registers with Router and DCS, and an empty slot proves neither removal.
+        for slot in range(0, len(self.all_engines), self.nodes_per_engine):
+            record = self.engine_init_records.get(slot)
+            if record is None or not record.router_removed or not record.dcs_unregistered:
+                return True
+        return False
+
     def cleanup_confirmed_dead_engine(self, engine_index: int, engine: ActorHandle) -> None:
         slot = engine_index * self.nodes_per_engine
         record = self.engine_init_records.get(slot)
@@ -879,8 +891,8 @@ class RolloutServer:
             raise ValueError(f"Heterogeneous nodes_per_engine across groups: {values}")
         return values.pop()
 
-    def recover(self):
-        """Recover dead engines across all active groups, overlapping init."""
+    def recover(self) -> list[EngineGroup]:
+        """Recover dead engines and return unscheduled elastic groups for retirement."""
         groups = list(self.engine_groups)
         dead_per_group = [[i for i, engine in enumerate(g.all_engines) if engine is None] for g in groups]
 
@@ -923,8 +935,12 @@ class RolloutServer:
                     logger.warning(
                         "[Recovery] Deferred recreation until dead engine cleanup: rank=%s", group.rank_offset + slot
                     )
-                    return
+                    return []
+                if len(dead_indices) == len(group.all_engines) and group.uses_elastic_registry_cleanup():
+                    # A concurrent scale-in sweeps all empty groups, even if PG lookup fails.
+                    group.engine_init_records[slot].router_removed = True
 
+        unscheduled = []
         all_handles = []
         port_cursors: dict[str, int] = {}
         groups_to_remove = []
@@ -961,6 +977,30 @@ class RolloutServer:
                         if dead_slots.issuperset(engine_slots):
                             dead_indices.extend(engine_slots)
                     dead_per_group[g_idx] = dead_indices
+                # Each scale-out replica owns its PG. A lost node leaves it rescheduling,
+                # so even the first port probe would block the entire weight update.
+                if dead_indices and len(dead_indices) == len(g.all_engines):
+                    try:
+                        state = ray.util.placement_group_table(g.pg[0]).get("state")
+                    except Exception as error:
+                        # Still await any engine initializations submitted by earlier groups.
+                        logger.warning("Deferring rank %s after PG lookup failed: %s", g.rank_offset, error)
+                        dead_per_group[g_idx] = []
+                        g.num_new_engines = 0
+                        continue
+                    if state != "CREATED":
+                        logger.warning("Retiring elastic replica at rank %s with PG state %s", g.rank_offset, state)
+                        # A failed shutdown can clear the slot without confirming
+                        # actor death. Router removal alone leaves a stale DCS rank.
+                        for slot in dead_indices[::nodes_per_engine]:
+                            record = g.engine_init_records[slot]
+                            if record.dcs_cleanup_pending and not g.unregister_elastic_dcs(slot, record):
+                                break
+                        else:
+                            unscheduled.append(g)
+                        dead_per_group[g_idx] = []
+                        g.num_new_engines = 0
+                        continue
                 handles, port_cursors = g.start_engines(port_cursors, slots=dead_indices)
             else:
                 handles, port_cursors = g.start_engines(port_cursors)
@@ -1005,6 +1045,8 @@ class RolloutServer:
             ray.get(
                 [engine.resume_memory_occupation.remote(tags=[GPU_MEMORY_TYPE_WEIGHTS]) for engine in new_engines_all]
             )
+
+        return unscheduled
 
     def offload(self):
         """Release memory occupation across all groups (concurrent)."""
@@ -1146,6 +1188,7 @@ class RolloutManager(ReloadableMixin):
         self._metric_checker = MetricChecker.maybe_create(args)
         self._tokenizer = None  # Lazy-initialized tokenizer for debug data saving
         self._engine_lifecycle_lock = threading.RLock()
+        self._pending_pg_removals = []
         existing_groups = [group for srv in self.servers.values() for group in srv.engine_groups]
         self._next_engine_rank = max(
             (group.rank_offset + len(group.all_engines) for group in existing_groups),
@@ -2332,7 +2375,8 @@ class RolloutManager(ReloadableMixin):
             gpu_offsets = srv.engine_gpu_offsets if srv else []
             return engines, self.rollout_engine_lock, (srv.num_new_engines if srv else 0), gpu_counts, gpu_offsets
 
-        srv.recover()
+        for group in srv.recover():
+            self._cleanup_engine_groups(srv, target=group)
         return (
             srv.engines,
             self.rollout_engine_lock,
@@ -2413,13 +2457,15 @@ class RolloutManager(ReloadableMixin):
 
     @ray.method(concurrency_group="health_monitoring")
     def health_monitoring_pause(self) -> None:
-        for monitor in self._health_monitors:
-            monitor.pause()
+        with self._engine_lifecycle_lock:
+            for monitor in self._health_monitors:
+                monitor.pause()
 
     @ray.method(concurrency_group="health_monitoring")
     def health_monitoring_resume(self) -> None:
-        for monitor in self._health_monitors:
-            monitor.resume()
+        with self._engine_lifecycle_lock:
+            for monitor in self._health_monitors:
+                monitor.resume()
 
     async def check_weights(self, action: str):
         refs = [engine.check_weights.remote(action=action) for engine in self.rollout_engines]
@@ -3572,7 +3618,11 @@ class RolloutManager(ReloadableMixin):
             )
             monitor = RolloutHealthMonitor(engine_group, self.args, on_actor_dead=on_actor_dead)
             monitor.start()
-            self._health_monitors.append(monitor)
+            # Publish the monitor in the same critical section as inheriting its state.
+            with self._engine_lifecycle_lock:
+                if on_actor_dead is not None and any(m.is_checking_enabled() for m in self._health_monitors):
+                    monitor.resume()
+                self._health_monitors.append(monitor)
 
         logger.info(
             f"{log_prefix} {replica_str}: fully registered. "
@@ -4742,7 +4792,11 @@ class RolloutManager(ReloadableMixin):
                 for group in srv.engine_groups
             ):
                 return False
+            was_updating = self._training_weight_updating
             self._training_weight_updating = is_updating
+            # With staleness, the next generation can span this entire update.
+            if was_updating and not is_updating and self.args.fully_async and self._recovery_generate_active:
+                self.health_monitoring_resume()
             return True
 
     @ray.method(concurrency_group="scale_in")
@@ -5421,14 +5475,15 @@ class RolloutManager(ReloadableMixin):
             logger.warning(f"[ScaleIn] Failed to unregister DCS for engine {engine_id}: {e}")
         await self._shutdown_engine_actors(group, engine_id, live_actors, shutdown_timeout)
 
-    def _cleanup_engine_groups(self, srv) -> None:
+    def _cleanup_engine_groups(self, srv, *, target: EngineGroup | None = None) -> None:
         with self._engine_lifecycle_lock:
             groups_to_remove = [
                 group
                 for group in srv.engine_groups
-                if group.lifecycle_status in (EngineGroupLifecycle.ACTIVE, EngineGroupLifecycle.DRAINING)
+                if (target is None or group is target)
+                and group.lifecycle_status in (EngineGroupLifecycle.ACTIVE, EngineGroupLifecycle.DRAINING)
                 and all(engine is None for engine in group.all_engines)
-                and not any(record.cleanup_pending for record in group.engine_init_records.values())
+                and not group.has_pending_registration_cleanup()
             ]
             monitors_to_remove = [
                 monitor
@@ -5446,15 +5501,21 @@ class RolloutManager(ReloadableMixin):
 
         for group in groups_to_remove:
             if group.pg is not None:
-                try:
-                    ray.util.remove_placement_group(group.pg[0])
-                except Exception as e:
-                    logger.warning(f"[ScaleIn] Failed to remove placement group: {e}")
+                self._remove_or_defer_pg(group.pg[0])
             with self._engine_lifecycle_lock:
                 group.lifecycle_status = EngineGroupLifecycle.REMOVED
 
         if groups_to_remove:
             logger.info(f"[ScaleIn] Cleaned up {len(groups_to_remove)} empty engine groups")
+
+    def _remove_or_defer_pg(self, pg) -> None:
+        try:
+            ray.util.remove_placement_group(pg)
+        except Exception as error:
+            # Retain only the PG. A retired group must stay out of the live engine list.
+            with self._engine_lifecycle_lock:
+                self._pending_pg_removals.append(pg)
+            logger.warning("[ScaleIn] Will retry placement group removal: %s", error)
 
     @ray.method(concurrency_group="scale_in")
     def get_scale_in_status(self, request_id: str) -> dict | None:
@@ -5653,6 +5714,11 @@ class RolloutManager(ReloadableMixin):
                             group.eviction_deadline = deadline
         if evicted_engine_infos:
             self._handle_evictions(evicted_engine_infos, fence_only=fence_only)
+        if not fence_only and self._pending_pg_removals:
+            with self._engine_lifecycle_lock:
+                retry_pgs, self._pending_pg_removals = self._pending_pg_removals, []
+            for pg in retry_pgs:
+                self._remove_or_defer_pg(pg)
         return ready_groups
 
     def _handle_evictions(self, eviction_infos: list[tuple[str, EngineGroup, int]], fence_only: bool = False) -> None:
