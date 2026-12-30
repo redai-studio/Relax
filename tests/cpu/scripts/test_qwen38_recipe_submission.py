@@ -56,7 +56,6 @@ def run_recipe(tmp_path, *, script="run-qwen38-long-context.sh", extra=(), **ove
         SUBMISSION_ID="recipe-test-job",
     )
     env.update(overrides)
-    # These cases exercise recipe/manifest behavior, not the external GPU cluster.
     # Intercept only the architecture probe; all actual recipe Python still runs.
     import shlex
     import sys
@@ -118,8 +117,10 @@ def test_32k_submission_respects_clearml_opt_in(tmp_path, setting, enabled):
     assert ("--use-clearml" in submitted) is enabled
 
 
-def test_128k_submission_disables_scheduled_eval_without_eval_data(tmp_path):
+def test_128k_fresh_run_uses_hf_weights_and_skips_eval_without_data(tmp_path):
     submitted = capture_submission(tmp_path, CONTEXT_LENGTH="128k", EVAL_SIZE="none")
+    assert submitted[submitted.index("--hf-checkpoint") + 1] == str(tmp_path / "model")
+    assert "--load" not in submitted
     assert "--eval-size" not in submitted
     assert "--eval-interval" not in submitted
 
@@ -215,46 +216,25 @@ def test_node_discovery_and_submission_share_ray_address(tmp_path, script, core_
         assert json.loads(probe_capture.read_text())["address"] == core_address
 
 
-@pytest.mark.parametrize("profile", ["native", "mok-fsdp-bf16"])
-def test_recipe_resume_uses_projection_instead_of_legacy_ppl_size(tmp_path, profile):
-    source = tmp_path / "save/source"
-    (source / "logs").mkdir(parents=True)
+@pytest.mark.parametrize("model,length,rows", [("qwen38", "128k", "8192"), ("qwen4", "256k", "32768")])
+def test_resume_uses_checkpoint_and_current_preset(tmp_path, model, length, rows):
+    source = tmp_path / "checkpoint"
+    source.mkdir()
     (source / "latest_checkpointed_iteration.txt").write_text("99\n")
-    override = ["--log-probs-chunk-size=4096"]
-    argv = ["--sft-logits-chunk-size", "2048", *override]
-    legacy = {"extra_args": override}
-    if profile != "native":
-        legacy["profile"] = {"backend_profile": profile, "argv": argv}
-    (source / "recipe-config.json").write_text(json.dumps(legacy))
-    log = source / "logs/effective-config.json"
-    original = json.dumps({"argv": argv})
-    log.write_text(original)
-
-    resume = dict(RESUME="1", LOAD_DIR=str(source))
-    rejected = run_recipe(
-        tmp_path, **resume, EXP_NAME="source", DRY_RUN="0", extra=("--sft-logits-chunk-size=512",), PATH=os.defpath
+    submitted = capture_submission(
+        tmp_path,
+        QWEN_LONG_CONTEXT_MODEL=model,
+        CONTEXT_LENGTH=length,
+        RESUME="1",
+        LOAD_DIR=str(source),
+        EXP_NAME="resumed",
     )
-    assert rejected.returncode != 0 and "--log-probs-chunk-size" in rejected.stderr
-    assert log.read_text() == original
-
-    for extra in ((), ("--log-probs-chunk-size", "2048")):
-        result = run_recipe(tmp_path, **resume, EXP_NAME="target", extra=extra)
-        assert result.returncode == 0, result.stderr
-        args = json.loads(result.stdout)["argv"]
-        assert args.count("--log-probs-chunk-size") == 1
-        assert args[args.index("--log-probs-chunk-size") + 1] == "2048"
-
-
-@pytest.mark.parametrize("value,rows", [("512", 512), ("-1", 1024)])
-def test_recipe_resume_restores_effective_projection(tmp_path, value, rows):
-    submitted = capture_submission(tmp_path, EXP_NAME="source", extra=(f"--log-probs-chunk-size={value}",))
-    assert submitted[submitted.index("--log-probs-chunk-size") + 1] == value
-    source = tmp_path / "save/source"
-    (source / "latest_checkpointed_iteration.txt").write_text("99\n")
-    result = run_recipe(tmp_path, RESUME="1", LOAD_DIR=str(source), EXP_NAME="target")
-    assert result.returncode == 0, result.stderr
-    args = json.loads(result.stdout)["argv"]
-    assert int(args[args.index("--log-probs-chunk-size") + 1]) == rows
+    assert submitted[submitted.index("--load") + 1] == str(source)
+    assert "--use-checkpoint-opt_param-scheduler" in submitted
+    assert submitted[submitted.index("--log-probs-chunk-size") + 1] == rows
+    if model == "qwen4":
+        assert submitted[submitted.index("--sft-prefetch-buffer-size") + 1] == "128"
+        assert submitted[submitted.index("--sft-prefetch-chunk-size") + 1] == "64"
 
 
 @pytest.mark.parametrize("backend,should_submit", [("ddp", True), ("fsdp", False)])
