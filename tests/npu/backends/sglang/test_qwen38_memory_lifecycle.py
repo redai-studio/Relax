@@ -23,6 +23,7 @@ from tests.cpu.backends.sglang.test_qwen38_memory_lifecycle import (
     test_qwen38_weights_only_release_does_not_touch_kv_pools,
 )
 
+
 __all__ = (
     "lifecycle",
     "npu_comm_backend",

@@ -12,11 +12,8 @@ from types import SimpleNamespace
 
 import pytest
 from sglang.srt.managers import scheduler as scheduler_module
-from sglang.srt.managers.io_struct import ResumeMemoryOccupationReqInput
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components import weight_updater
-
-
 
 
 @pytest.fixture
