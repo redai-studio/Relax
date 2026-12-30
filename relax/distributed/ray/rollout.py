@@ -2164,7 +2164,9 @@ class RolloutManager(ReloadableMixin):
                 timeout=self.args.rollout_http_timeout,
             )
         else:
-            await self.onload(tags=[GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_CUDA_GRAPH])
+            # Wait off the event loop: it also sends the start_kv_onload reply,
+            # so blocking it holds the trainer until every engine is restored.
+            await asyncio.to_thread(self._onload_local, [GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_CUDA_GRAPH])
         self.status = "onload"
 
     def get_status(self):
