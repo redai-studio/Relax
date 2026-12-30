@@ -165,7 +165,7 @@ SGLang 接收端 [`tp_shard_adapters.py`](../../../relax/backends/sglang/tp_shar
 ## 5. 启动参数与 910C 关键配置
 
 - **CLI 开关**：在训练启动命令中添加 `--use-shard-p2p-weight-sync` 即可，无需设置额外的 Shard P2P 专属环境变量（910C 上自动启用 `transport=hixl` 与 `scatter=triton`）。`--shard-p2p-staging-buffer-size` 默认 `128`（MiB，双缓冲单槽大小）即开箱可用；大规模集群（高 sender 扇入）且单卡显存充裕时可调至 `256`，以摊大每条 RX lane 并减少 slot 轮数。
-- **910C 强烈建议设置 `SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1`**：SGLang-Ascend 默认可能将 Linear / MoE 权重转为昇腾私有 `FRACTAL_NZ` 格式（`format_id != 2`）。在 Shard P2P 中，直传路径只写入 `ACL_FORMAT_ND`；对于 `FRACTAL_NZ` 的 `FusedMoE` 权重，未适配安全原生 NZ 热更的布局会在 `plan_and_bind` 阶段直接抛出 `RuntimeError` fail-closed 中断绑定（防止热更损坏权重），仅满足 `_supports_native_nz_reload` 的已验证布局（例如 `docker/npu_patch/fsdp_turbo/sglang.patch` 支持的 BF16 gated、`moe_tp_size=1`、非 padded 专家，或显式声明 `supports_nz_weight_reload=True`）才会安全回退原生 NZ 热更。将 `SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1` 透传给所有 Rollout 引擎以保持 `ACL_FORMAT_ND`，既可避免未适配 NZ 布局绑定报错，又能让线性层和专家权重走 Shard P2P 直传。
+- **910C 强烈建议设置 `SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1`**：SGLang-Ascend 默认可能将 Linear / MoE 权重转为昇腾私有 `FRACTAL_NZ` 格式（`format_id != 2`）。在 Shard P2P 中，直传路径只写入 `ACL_FORMAT_ND`；对于 `FRACTAL_NZ` 的 `FusedMoE` 权重，未适配安全原生 NZ 热更的布局会在 `plan_and_bind` 阶段直接抛出 `RuntimeError` fail-closed 中断绑定（防止热更损坏权重），仅满足 `_supports_native_nz_reload` 的已验证布局（例如 `docker/npu_patch/sglang-npu.patch` 支持的 BF16 gated、`moe_tp_size=1`、非 padded 专家，或显式声明 `supports_nz_weight_reload=True`）才会安全回退原生 NZ 热更。将 `SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1` 透传给所有 Rollout 引擎以保持 `ACL_FORMAT_ND`，既可避免未适配 NZ 布局绑定报错，又能让线性层和专家权重走 Shard P2P 直传。
 - **910C 建议保留 `FSDPTURBO_SYNC_CPU_SHM=1`**：98%+ 权重走 HIXL 直传后，剩余 `<2%` 的小张量/回退参数仍走原生通道；在 910C 上保留 `1` 可避免回退通道触发动态 NPU IPC 故障，且传输量极小（约 1 秒级）。其余 Colocate / TMS 环境变量保持原样即可。
 
 ## 6. 提高直传覆盖率与压缩 Fallback 长尾

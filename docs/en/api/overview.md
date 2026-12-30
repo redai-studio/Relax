@@ -35,6 +35,7 @@ The Implementation module deploys concrete RL components as Ray Serve services w
 |---------|-------------|----------|
 | **Actor** | Policy model training | [Actor API](/en/api/actor) |
 | **Rollout** | Sample generation via SGLang | [Rollout API](/en/api/rollout) |
+| **Hot-Tuning** | Plans, canaries, promotion, rollback and diagnostics | [Hot-Tuning API](/en/api/hot-tuning) |
 | **GenRM** | Generative reward model (LLM-as-judge) | [GenRM API](/en/api/genrm) |
 | **ActorFwd** | Forward-only log-prob computation | [ActorFwd API](/en/api/actor-fwd) |
 

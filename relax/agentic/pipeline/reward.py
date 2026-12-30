@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 import time
 from argparse import Namespace
 from collections.abc import Callable, Iterable
@@ -16,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from relax.agentic import format_agentic_status
 from relax.agentic.pipeline.runtime import RuntimeGroupStream, finish_before_cancellation
 from relax.agentic.profile import mark_sample_agentic_event
-from relax.engine.filters.base_types import MetricGatherer, call_dynamic_filter
+from relax.engine.filters.base_types import MetricGatherer, call_dynamic_filter, unpack_dynamic_filter_result
 from relax.engine.rewards import async_rm, batched_async_rm
 from relax.utils import tracing
 from relax.utils.logging_utils import get_logger
@@ -50,11 +51,18 @@ class RewardDomain:
         self._evaluation = rollout_mode == "eval"
 
         custom_advantage_path = args.agentic_custom_advantage_path if rollout_mode == "train" else None
+        pre_filter_path = None if self._evaluation else getattr(args, "agentic_pre_reward_filter_path", None)
+        if pre_filter_path and (self.group_rm or custom_advantage_path):
+            raise ValueError("The agentic pre-reward filter requires ordinary per-sample rewards")
+        self.pre_reward_filter = None
         self.custom_advantage_func = None
-        if custom_advantage_path is not None:
+        if pre_filter_path or custom_advantage_path:
             from relax.utils.utils import load_function
 
-            self.custom_advantage_func = load_function(custom_advantage_path)
+            if pre_filter_path:
+                self.pre_reward_filter = load_function(pre_filter_path)
+            if custom_advantage_path:
+                self.custom_advantage_func = load_function(custom_advantage_path)
         self._group_filter = group_filter if rollout_mode == "train" else None
         # Why the last group filter rejected, for the observability stage record.
         # Set by finalize_group; see the invariant documented there.
@@ -85,6 +93,17 @@ class RewardDomain:
         self._scored_session_ids.difference_update(result.session_id for result in stream.session_results)
         if len(self._scored_session_ids) != previous_count:
             self._progress_callback()
+
+    async def check_before_reward(self, group: GroupExport) -> tuple[bool, str | None]:
+        """Check a complete group before scheduling its per-sample rewards."""
+        result = self.pre_reward_filter(self.args, group.samples)
+        if inspect.isawaitable(result):
+            result = await result
+        keep, reason = unpack_dynamic_filter_result(result)
+        if not keep:
+            self._metric_gatherer.on_dynamic_filter_drop(reason)
+            logger.info(format_agentic_status(f"Filtered 1 group before reward: {reason}"))
+        return keep, reason
 
     async def score_sessions(
         self,

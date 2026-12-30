@@ -13,10 +13,10 @@ import multiprocessing
 import os
 import signal
 import subprocess
-import sys
 import tempfile
 import threading
 import time
+from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlsplit
 
@@ -26,7 +26,6 @@ import sglang_router
 from packaging.version import parse
 from requests.exceptions import ConnectTimeout
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import kill_process_tree
 from transformers import PretrainedConfig
 
 
@@ -39,9 +38,11 @@ except ImportError:
 
 from relax.backends.sglang import model_launch_adapters, should_preload_qwen4_ple
 from relax.backends.sglang.genrm_config import genrm_engine_env_vars, genrm_inherits_rollout_config
+from relax.backends.sglang.server_process import run_in_session, stop_server_process
 from relax.core.node_group_affinity import genrm_elastic_enabled
 from relax.distributed.checkpoint_service.client.engine import create_client
 from relax.distributed.ray.ray_actor import RayActor
+from relax.distributed.scale_weight_sync_precheck import launch_probe, transport_fingerprint
 from relax.utils import device as device_utils
 from relax.utils import scale_utils
 from relax.utils.async_utils import run
@@ -56,12 +57,14 @@ from relax.utils.s3_model_loader import (
     maybe_resolve_s3_model_to_shm,
     resolve_s3_model_metadata_to_shm,
 )
-from relax.utils.scale_utils import PrecheckProbeCategory
+from relax.utils.scale_utils import PrecheckProbeCategory, is_sync_colocate
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from multiprocessing.synchronize import Semaphore
+
+    from relax.hot_tune.mode import HotTuneConfig
 
 
 logger = get_logger(__name__)
@@ -338,6 +341,28 @@ def _to_local_gpu_id(physical_gpu_id: int) -> int:
     )
 
 
+def _scale_gpu_mapping(base_gpu_id: int, count: int, *, colocate: bool) -> tuple[list[int], list[str]]:
+    """Return parent-local GPU indices and child visibility tokens in TP rank order."""
+    devices = list(range(base_gpu_id, base_gpu_id + count))
+    tokens = [str(i) for i in devices]
+    visible_env = device_utils.get_visible_devices_env_var()
+    visible = [item.strip() for item in os.environ.get(visible_env, "").split(",") if item.strip()]
+    if not visible:
+        return devices, tokens
+    if all(token in visible for token in tokens):
+        local_ids = [visible.index(token) for token in tokens]
+        if colocate:
+            # SGLang schedules TP ranks with base_gpu_id + rank in the actor's visible list.
+            local_ids.sort()
+            if local_ids[-1] - local_ids[0] + 1 != count:
+                raise ValueError(f"PG GPUs {devices} must be contiguous under {visible_env}={visible}")
+        return local_ids, [visible[i] for i in local_ids]
+    if not colocate and all(0 <= i < len(visible) for i in devices):
+        # The seed-based path also accepts already-local device indices.
+        return devices, [visible[i] for i in devices]
+    raise ValueError(f"Cannot map PG GPUs {devices} under {visible_env}={visible}")
+
+
 def _local_gpu_id_to_physical_card(gpu_id: int) -> int:
     """Map ``run_scheduler_process``'s ``gpu_id`` back to the host card number.
 
@@ -555,10 +580,13 @@ def _run_scheduler_with_reply_forwarder(
 
 def _launch_server_with_patches(
     server_args: ServerArgs,
-    parent_pid: int,
+    parent_pid: int | None,
     reference_publication: bool = False,
     launch_gate: Semaphore | None = None,
     genrm_queue_metrics: bool = False,
+    scheduler_entrypoint: Callable | None = None,
+    running_limit: int | None = None,
+    hot_tune: HotTuneConfig | None = None,
 ):
     """Launch the server with the capture hooks configured by its engine.
 
@@ -581,11 +609,14 @@ def _launch_server_with_patches(
 
     # A wedged actor cannot run shutdown(). Keep its server tied to its lifetime,
     # including when the actor exits before the child installs this guard.
-    kill_itself_when_parent_died()
-    if os.getppid() != parent_pid:
-        return
+    # Isolated sessions use their own watcher to terminate the whole group.
+    if parent_pid is not None:
+        kill_itself_when_parent_died()
+        if os.getppid() != parent_pid:
+            return
+        if launch_gate is not None:
+            os.setsid()
     if launch_gate is not None:
-        os.setsid()
         launch_gate.acquire()
 
     # SGLang uses this address for its inter-node message queues. In containers,
@@ -606,6 +637,8 @@ def _launch_server_with_patches(
         install_dump_memory_snapshot_route()
 
     launch_kwargs = {}
+    if scheduler_entrypoint is not None and (reference_publication or Envs.RELAX_OPTIMIZE_ROUTING_REPLAY):
+        raise ValueError("custom scheduler conflicts with reference publication or routing replay")
     if reference_publication:
         from relax.distributed.replay_manager.backend.sglang import run_reference_detokenizer, run_reference_scheduler
 
@@ -613,8 +646,16 @@ def _launch_server_with_patches(
             "run_scheduler_process_func": run_reference_scheduler,
             "run_detokenizer_process_func": run_reference_detokenizer,
         }
+    elif scheduler_entrypoint is not None:
+        launch_kwargs["run_scheduler_process_func"] = scheduler_entrypoint
     elif Envs.RELAX_OPTIMIZE_ROUTING_REPLAY:
         launch_kwargs["run_scheduler_process_func"] = _patched_run_scheduler_process
+    if hot_tune is not None:
+        from relax.hot_tune.rollout import tuning_scheduler
+
+        launch_kwargs["run_scheduler_process_func"] = tuning_scheduler(
+            hot_tune, running_limit, launch_kwargs.get("run_scheduler_process_func")
+        )
     if genrm_queue_metrics:
         launch_kwargs["run_scheduler_process_func"] = functools.partial(
             _run_scheduler_with_genrm_queue_time,
@@ -688,8 +729,17 @@ def launch_server_process(
     server_args: ServerArgs,
     *,
     reference_publication: bool = False,
+    startup_timeout: float | None = None,
+    shutdown_timeout: float = 30.0,
+    cancel_event: threading.Event | None = None,
+    on_started: Callable[[multiprocessing.Process], None] | None = None,
+    isolate_process_group: bool = False,
+    scheduler_entrypoint: Callable | None = None,
     launch_gate: Semaphore | None = None,
     genrm_queue_metrics: bool = False,
+    running_limit: int | None = None,
+    hot_tune: HotTuneConfig | None = None,
+    process_lock: AbstractContextManager | None = None,
 ) -> multiprocessing.Process:
     multiprocessing.set_start_method("spawn", force=True)
 
@@ -707,45 +757,83 @@ def launch_server_process(
         f"routing_replay={optimize}, per_pos_token_ids={per_pos}, memory_history={memory_history}"
     )
 
-    p = multiprocessing.Process(
-        target=_launch_server_with_patches,
-        args=(server_args, os.getpid(), reference_publication, launch_gate, genrm_queue_metrics),
+    if cancel_event is not None and cancel_event.is_set():
+        raise RuntimeError("SGLang startup cancelled")
+    # A killed child can leave multiprocessing.Event's Condition locked. This
+    # single-writer flag has no lock for shutdown to acquire after SIGKILL.
+    session_ready = multiprocessing.RawValue("b", False) if isolate_process_group else None
+    target = _launch_server_with_patches
+    if hot_tune is not None:
+        target = functools.partial(target, running_limit=running_limit, hot_tune=hot_tune)
+    target_args = (
+        server_args,
+        None if isolate_process_group else os.getpid(),
+        reference_publication,
+        launch_gate,
+        genrm_queue_metrics,
+        scheduler_entrypoint,
     )
-    p.start()
-    if launch_gate is None:
-        _wait_local_server_healthy(server_args, p)
-    return p
+    if isolate_process_group:
+        target_args = (session_ready, os.getpid(), target, *target_args)
+        target = run_in_session
+    p = multiprocessing.Process(target=target, args=target_args)
+    p._relax_session_ready = session_ready
+    try:
+        # Shutdown must see the child as soon as it starts, before the health wait.
+        with process_lock or nullcontext():
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("SGLang startup cancelled")
+            p.start()
+            if on_started is not None:
+                on_started(p)
+        if launch_gate is None:
+            _wait_local_server_healthy(server_args, p, timeout=startup_timeout, cancel_event=cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("SGLang startup cancelled")
+        return p
+    except BaseException:
+        try:
+            stop_server_process(p, timeout=shutdown_timeout)
+        except Exception:
+            logger.exception("Failed to clean up SGLang after startup failure")
+        raise
 
 
 def _wait_local_server_healthy(
-    server_args: ServerArgs, process: multiprocessing.Process, *, timeout: float | None = None
+    server_args: ServerArgs,
+    process: multiprocessing.Process,
+    *,
+    timeout: float | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> None:
     if server_args.node_rank == 0:
         _wait_server_healthy(
             base_url=server_args.url(),
-            api_key=getattr(server_args, "admin_api_key", None)
-            or os.environ.get("SGLANG_ADMIN_API_KEY")
-            or server_args.api_key,
+            api_key=server_args.api_key,
+            admin_api_key=getattr(server_args, "admin_api_key", None) or os.getenv("SGLANG_ADMIN_API_KEY"),
             is_process_alive=process.is_alive,
             timeout=timeout,
+            cancel_event=cancel_event,
         )
 
 
-def _wait_server_healthy(base_url, api_key, is_process_alive, timeout=None):
+def _wait_server_healthy(
+    base_url, api_key, is_process_alive, timeout=None, cancel_event=None, *, admin_api_key=None, external=False
+):
     """Wait until the server at *base_url* is healthy.
 
     Args:
         base_url: Base URL of the engine (e.g. ``http://host:port``).
         api_key: Bearer token for the engine API (may be ``None``).
+        admin_api_key: Optional token for the administrative flush request.
+        cancel_event: Stop waiting when the owner cancels startup.
+        external: Allow gateway routing and skip local authentication probes.
         is_process_alive: Callable returning ``False`` when the server
             process has exited.
         timeout: Maximum wall-clock seconds to wait.  ``None`` means no
             limit (backward-compatible default).  A ``TimeoutError`` is
             raised when the deadline is exceeded.
     """
-    headers = {"Content-Type": "application/json; charset=utf-8"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
     # Per-request timeout for individual HTTP calls so that a single
     # ``requests.get`` does not block indefinitely on a black-holed host.
     _REQUEST_TIMEOUT = 10  # seconds (connect + read)
@@ -753,40 +841,54 @@ def _wait_server_healthy(base_url, api_key, is_process_alive, timeout=None):
     deadline = (time.monotonic() + timeout) if timeout is not None else None
 
     def _check_deadline(phase: str):
-        if deadline is not None and time.monotonic() > deadline:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("SGLang startup cancelled")
+        if not is_process_alive():
+            raise RuntimeError("Server process terminated unexpectedly.")
+        if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError(
                 f"Timed out waiting for server to become healthy at {base_url} (phase={phase}, timeout={timeout}s)"
             )
 
+    def request_timeout() -> float:
+        if deadline is None:
+            return _REQUEST_TIMEOUT
+        return max(0.001, min(_REQUEST_TIMEOUT, deadline - time.monotonic()))
+
     with requests.Session() as session:
-        while True:
-            _check_deadline("health_generate")
-            try:
-                response = session.get(f"{base_url}/health_generate", headers=headers, timeout=_REQUEST_TIMEOUT)
-                if response.status_code == 200:
-                    break
-            except requests.RequestException:
-                pass
-
-            if not is_process_alive():
-                raise Exception("Server process terminated unexpectedly.")
-
-            time.sleep(2)
-
-        # use flush_cache to make sure the working queue is empty, so that we can do offload
-        while True:
-            _check_deadline("flush_cache")
-            try:
-                response = session.get(f"{base_url}/flush_cache", headers=headers, timeout=_REQUEST_TIMEOUT)
-                if response.status_code == 200:
-                    break
-            except requests.RequestException:
-                pass
-
-            if not is_process_alive():
-                raise Exception("Server process terminated unexpectedly.")
-
-            time.sleep(2)
+        # Only owned listeners have a local authentication contract. External
+        # gateways may use a proxy or deny anonymous requests differently.
+        if not external:
+            session.trust_env = False
+        phases = ["health_generate", "flush_cache"]
+        if api_key and not external:
+            phases.insert(0, "get_model_info")
+        for phase in phases:
+            token = (admin_api_key or api_key) if phase == "flush_cache" else api_key
+            headers = {"Authorization": f"Bearer {token}"} if token else {}
+            while True:
+                _check_deadline(phase)
+                try:
+                    url = f"{base_url}/{phase}"
+                    response = session.get(url, headers=headers, timeout=request_timeout())
+                    _check_deadline(phase)
+                    if phase == "get_model_info" and response.status_code in (401, 403):
+                        raise RuntimeError(f"Server at {base_url} rejected the configured API key")
+                    if response.status_code == 200:
+                        if phase == "get_model_info":
+                            anonymous = session.get(url, timeout=request_timeout())
+                            _check_deadline(phase)
+                            if anonymous.status_code != 401:
+                                raise RuntimeError(f"Server at {base_url} does not enforce the configured API key")
+                        break
+                except requests.RequestException:
+                    pass
+                _check_deadline(phase)
+                interval = min(2, max(0, deadline - time.monotonic())) if deadline is not None else 2
+                if cancel_event is None:
+                    time.sleep(interval)
+                else:
+                    cancel_event.wait(interval)
 
 
 class SGLangEngine(RayActor):
@@ -799,6 +901,10 @@ class SGLangEngine(RayActor):
         sglang_overrides: dict | None = None,
         num_gpus_per_engine: int | None = None,
         register_sigterm_handler: bool = False,
+        startup_timeout: float | None = None,
+        shutdown_timeout: float = 30.0,
+        isolate_process_group: bool = False,
+        scheduler_entrypoint: Callable | None = None,
     ):
         self.args = args
         self.is_policy_engine = getattr(args, "_fsdp_turbo_policy_engine", True)
@@ -807,6 +913,13 @@ class SGLangEngine(RayActor):
         self.base_gpu_id = base_gpu_id
         self.sglang_overrides = sglang_overrides or {}
         self.num_gpus_per_engine = num_gpus_per_engine
+        self.startup_timeout = startup_timeout
+        self.shutdown_timeout = shutdown_timeout
+        self.isolate_process_group = isolate_process_group
+        self.scheduler_entrypoint = scheduler_entrypoint
+        self._startup_cancel = threading.Event()
+        self._process_lock = threading.Lock()
+        self.process = None
         self._is_scaled_out = register_sigterm_handler
         self._evicted = threading.Event()
         self._router_worker_id: str | None = None
@@ -825,6 +938,8 @@ class SGLangEngine(RayActor):
         self._original_sigterm_handler = signal.getsignal(signal.SIGTERM)
 
         def _handle_sigterm(_signum, _frame):
+            if not self._evicted.is_set():
+                self._evicted_at = time.monotonic()
             self._evicted.set()
 
         signal.signal(signal.SIGTERM, _handle_sigterm)
@@ -832,6 +947,10 @@ class SGLangEngine(RayActor):
     def is_evicted(self) -> bool:
         """Check whether this engine has received a SIGTERM eviction signal."""
         return self._evicted.is_set()
+
+    def eviction_age(self) -> float | None:
+        """Report elapsed time without comparing clocks across Ray nodes."""
+        return time.monotonic() - self._evicted_at if self.is_evicted() else None
 
     def _configure_admin_auth(self, server_args: dict[str, Any], *, external: bool) -> None:
         """Keep management credentials separate from ordinary metadata
@@ -927,6 +1046,11 @@ class SGLangEngine(RayActor):
             self.args = copy.copy(self.args)
             for adapter in model_launch_adapters(self.args.hf_checkpoint, hook="clear_policy_settings"):
                 adapter.clear_policy_settings(self.args, os.environ, keep_model_package=adapter in engine_adapters)
+        overrides = self.sglang_overrides
+        if is_sync_colocate(self.args) and self._is_scaled_out:
+            count = min(self.num_gpus_per_engine, self.args.num_gpus_per_node)
+            local_ids, _ = _scale_gpu_mapping(self.base_gpu_id, count, colocate=True)
+            overrides = overrides | {"base_gpu_id": local_ids[0]}
         server_args_dict, external_engine_need_check_fields = _compute_server_args(
             self.args,
             self.rank,
@@ -937,7 +1061,7 @@ class SGLangEngine(RayActor):
             self.worker_type,
             disaggregation_bootstrap_port,
             base_gpu_id=self.base_gpu_id,
-            sglang_overrides=self.sglang_overrides,
+            sglang_overrides=overrides,
             num_gpus_per_engine=self.num_gpus_per_engine,
             is_policy_engine=self.is_policy_engine,
         )
@@ -1056,12 +1180,6 @@ class SGLangEngine(RayActor):
     def _init_external(self, expect_server_args, external_engine_need_check_fields, timeout: float = 300):
         logger.info(f"Use external SGLang engine (rank={self.rank})")
 
-        control_key = (
-            expect_server_args.get("admin_api_key")
-            or os.getenv("SGLANG_ADMIN_API_KEY")
-            or expect_server_args.get("api_key")
-        )
-
         def _sanity_check_server_args(actual_server_args, expect_server_args):
             for adapter in model_launch_adapters(hook="check_external_server_args"):
                 adapter.check_external_server_args(expect_server_args, actual_server_args)
@@ -1072,9 +1190,11 @@ class SGLangEngine(RayActor):
 
         _wait_server_healthy(
             base_url=f"http://{self.server_host}:{self.server_port}",
-            api_key=control_key,
+            api_key=expect_server_args.get("api_key"),
+            admin_api_key=expect_server_args.get("admin_api_key"),
             is_process_alive=lambda: True,
             timeout=timeout,
+            external=True,
         )
         actual_server_args = self._get_engine_info("get_server_info")
         _sanity_check_server_args(actual_server_args, expect_server_args)
@@ -1140,7 +1260,14 @@ class SGLangEngine(RayActor):
             server_args_dict = _apply_sglang_policy_load_plan(server_args_dict, self.args)
             if self.is_policy_engine and getattr(self.args, "rollout_load_frozen_ple_from_hf", False):
                 _validate_frozen_ple_load(server_args_dict, self.args.hf_checkpoint)
-            if self.args.train_backend == "fsdp_turbo" and not self.args.debug_rollout_only and self.is_policy_engine:
+            # debug_rollout_only skips the turbo arg validation, so a Turbo
+            # config is optional there: keep honoring the model override when
+            # the rollout-only debug launch explicitly passes --turbo-config.
+            if (
+                self.args.train_backend == "fsdp_turbo"
+                and (not self.args.debug_rollout_only or self.args.turbo_config)
+                and self.is_policy_engine
+            ):
                 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_sglang_model_override
 
                 config_path = resolve_s3_model_metadata_to_shm(server_args_dict["model_path"], self.args)
@@ -1220,20 +1347,46 @@ class SGLangEngine(RayActor):
             )
 
         server_args_dict = {**server_args_dict, "host": server_args_dict["host"].strip("[]")}
+        from relax.hot_tune.rollout import scheduler_options
 
+        options = scheduler_options(self.args, server_args_dict)
         server_args = ServerArgs(**server_args_dict)
         self._router_bootstrap_port = (
             server_args.disaggregation_bootstrap_port if self.worker_type == "prefill" else None
         )
         self._router_dp_size = server_args.dp_size
-        launch = launch_server_process
-        if (
-            isinstance(self, GenRMEngine)
-            and getattr(self.args, "sglang_enable_metrics", False)
-            and genrm_elastic_enabled(self.args)
-        ):
-            launch = functools.partial(launch, genrm_queue_metrics=True)
-        self.process = launch(server_args, reference_publication=reference_publication, launch_gate=launch_gate)
+        colocate_replica = apply_policy_load_plan and self._is_scaled_out and is_sync_colocate(self.args)
+        if colocate_replica:
+            # SGLang sets this inside the server process. The colocate probe
+            # runs from this wrapper and must use the same cuMem mode.
+            cumem = os.getenv("NCCL_CUMEM_ENABLE")
+            if server_args.enable_symm_mem:
+                cumem = "1"
+            elif cumem is None and server_args.nnodes > 1:
+                from sglang.srt import utils
+
+                if getattr(utils, "is_mnnvl_fabric_device", lambda: False)():
+                    cumem = "1"
+            self._colocate_probe_cumem = "0" if cumem is None else cumem
+        launch_server_process(
+            server_args,
+            reference_publication=reference_publication,
+            launch_gate=launch_gate,
+            genrm_queue_metrics=(
+                isinstance(self, GenRMEngine)
+                and getattr(self.args, "sglang_enable_metrics", False)
+                and genrm_elastic_enabled(self.args)
+            ),
+            startup_timeout=self.startup_timeout,
+            shutdown_timeout=self.shutdown_timeout,
+            cancel_event=self._startup_cancel,
+            on_started=self._set_server_process,
+            process_lock=self._process_lock,
+            # A retry must find workers even after the original server process exited.
+            isolate_process_group=self.isolate_process_group or colocate_replica,
+            scheduler_entrypoint=self.scheduler_entrypoint,
+            **options,
+        )
 
         bootstrap_port = self._router_bootstrap_port
         # Only register to router if skip_router_registration=False
@@ -1593,7 +1746,7 @@ class SGLangEngine(RayActor):
                 json={"abort_all": True},
                 timeout=timeout,
                 **getattr(self, "_admin_request_kwargs", {}),
-            )
+            ).raise_for_status()
         except Exception as e:  # best-effort, keep offloading
             logger.info(f"abort_requests failed (continuing to flush): {e}")
 
@@ -1646,19 +1799,39 @@ class SGLangEngine(RayActor):
                 time.sleep(min(1.0, remaining))
         raise TimeoutError("Timeout while flushing cache.")
 
-    def shutdown(self):
+    def _set_server_process(self, process: multiprocessing.Process) -> None:
+        self.process = process
+        if self._startup_cancel.is_set():
+            raise RuntimeError("SGLang startup cancelled")
+
+    def is_server_alive(self) -> bool:
+        """Check local process liveness on both head and follower actors."""
+        process = getattr(self, "process", None)
+        return process is not None and process.is_alive()
+
+    def shutdown(self, *, wait_for_exit: float | None = None, unregister: bool = True) -> None:
+        self._startup_cancel.set()
         if self.args.rollout_external:
             return
-
-        logger.info(f"Shutdown engine {self.server_host}:{self.server_port}...")
         try:
-            self.unregister_from_router(timeout=5.0)
+            if unregister and hasattr(self, "node_rank"):
+                deferred_colocate = (
+                    getattr(self, "_skip_router_registration", False)
+                    and getattr(self, "_is_scaled_out", False)
+                    and is_sync_colocate(self.args)
+                )
+                if not deferred_colocate:
+                    self.unregister_from_router(timeout=5.0)
+                elif getattr(self, "_router_registration_pending", False) or self._router_worker_id is not None:
+                    self.unregister_from_router(timeout=5.0, allow_already_absent=True)
         finally:
-            process = getattr(self, "process", None)
-            if process is not None:
-                kill_process_tree(process.pid)
+            with self._process_lock:
+                if self.process is not None:
+                    timeout = self.shutdown_timeout if wait_for_exit is None else wait_for_exit
+                    stop_server_process(self.process, timeout=timeout)
+                    self.process = None
 
-    def shutdown_for_recovery(self, timeout: float = 15.0) -> None:
+    def shutdown_for_recovery(self, timeout: float = 15.0, *, unregister: bool = True) -> None:
         """Confirm the still-observable local server tree exits after
         shutdown."""
         import psutil
@@ -1682,6 +1855,14 @@ class SGLangEngine(RayActor):
         alive = [child for child in alive if still_running(child)]
         if alive:
             raise RuntimeError(f"SGLang server processes did not exit: {[child.pid for child in alive]}")
+        if unregister and (client := getattr(self, "checkpoint_engine_client", None)) is not None:
+            run(client.unregister_for_recovery(replaced_role="rollout"))
+
+    def shutdown_for_rollout_update(self) -> None:
+        process = getattr(self, "process", None)
+        if process is not None and process.is_alive():
+            # The parallelism switch already removed the slot from DCS.
+            self.shutdown_for_recovery(unregister=False)
 
     def __del__(self):
         """Safety net: kill SGLang child processes when the actor is garbage-
@@ -1692,9 +1873,9 @@ class SGLangEngine(RayActor):
         was not called explicitly (e.g. Ray actor GC without explicit cleanup).
         """
         process = getattr(self, "process", None)
-        if process is not None and process.is_alive():
+        if process is not None:
             try:
-                kill_process_tree(process.pid)
+                stop_server_process(process, timeout=getattr(self, "shutdown_timeout", 30.0))
             except Exception:
                 pass
 
@@ -1740,13 +1921,15 @@ class SGLangEngine(RayActor):
         self._skip_router_registration = False
         return True
 
-    def _wait_for_registered_pd_worker(self, timeout: float = 60.0) -> None:
-        """Recovery must reach a healthy registry entry before init
-        succeeds."""
+    def _wait_for_registered_worker(self, timeout: float = 60.0, *, healthy: bool = True) -> None:
+        """Wait for the Router to apply its asynchronous registration."""
         deadline = time.monotonic() + timeout
-        expected = self.get_pd_router_worker_spec()
-        if expected is None:
+        url = self.get_url()
+        if url is None:
             return
+        pd = self.worker_type in ("prefill", "decode")
+        if pd:
+            self.get_pd_router_worker_spec()
         last_error = None
         while time.monotonic() < deadline:
             try:
@@ -1758,20 +1941,31 @@ class SGLangEngine(RayActor):
                 matches = [
                     worker
                     for worker in response.json().get("workers", [])
-                    if worker.get("url", "").rstrip("/") == expected["url"].rstrip("/")
+                    if worker.get("url", "").rstrip("/") == url.rstrip("/")
                 ]
                 if len(matches) > 1:
-                    raise ValueError("Duplicate PD worker URL in router registry")
-                if len(matches) == 1 and matches[0].get("is_healthy") is True:
+                    raise ValueError(f"Duplicate {'PD ' if pd else ''}worker URL in router registry")
+                if len(matches) == 1 and (not healthy or matches[0].get("is_healthy") is True):
                     registered_id = self._router_worker_id
                     if registered_id is not None and matches[0].get("id") != registered_id:
-                        raise ValueError("PD worker registration ID changed before readiness")
-                    self.bind_registered_pd_worker(self.router_ip, self.router_port, matches[0])
+                        raise ValueError(f"{'PD' if pd else 'Router'} worker registration ID changed before readiness")
+                    if pd:
+                        self.bind_registered_pd_worker(self.router_ip, self.router_port, matches[0])
+                    else:
+                        worker = matches[0]
+                        actor_id = ray.get_runtime_context().get_actor_id()
+                        if worker.get("metadata", {}).get("relax_actor_id") != actor_id or not worker.get("id"):
+                            raise ValueError("Router worker does not match the registering engine")
+                        self._router_worker_id = str(worker["id"])
+                        self._router_unregister_submitted = False
+                        self._skip_router_registration = False
                     return
             except requests.RequestException as error:
                 last_error = type(error).__name__
             time.sleep(0.25)
-        raise TimeoutError(f"PD worker did not become ready in the router: {last_error}")
+        if pd:
+            raise TimeoutError(f"PD worker did not become ready in the router: {last_error}")
+        raise TimeoutError(f"Worker registration was not confirmed by the router: {last_error}")
 
     def get_pid_and_node_id(self) -> dict:
         """Return the PID and Ray node ID of this engine.
@@ -1786,24 +1980,28 @@ class SGLangEngine(RayActor):
             pass
         return {"pid": os.getpid(), "node_id": node_id}
 
-    def register_to_router(self, bootstrap_port: int | None = None, strict: bool = True) -> bool:
+    def register_to_router(
+        self, bootstrap_port: int | None = None, strict: bool = True, *, confirm: bool = False
+    ) -> bool:
         required = getattr(self, "_require_router_registration", False)
         if self.node_rank != 0:
             return True
         if not self.router_ip or not self.router_port:
-            return not required
+            return not (required or confirm)
         if self.is_evicted():
             return False
 
         worker_url = f"http://{self.server_host}:{self.server_port}"
+        tracked = required or (confirm and parse(sglang_router.__version__) >= parse("0.3.0"))
+        confirm_timeout = 15.0 if confirm else 60.0
         try:
-            if required and (
+            if tracked and (
                 getattr(self, "_router_registration_pending", False)
                 or (self._router_worker_id is not None and not self._router_unregister_submitted)
             ):
                 # A POST may be accepted before health registration completes.
                 # Retry its readiness check, not the mutation that creates a worker.
-                self._wait_for_registered_pd_worker()
+                self._wait_for_registered_worker(timeout=confirm_timeout)
                 self._router_registration_pending = False
                 return True
             if required and self.worker_type == "prefill" and bootstrap_port is None:
@@ -1818,7 +2016,7 @@ class SGLangEngine(RayActor):
                 payload["labels"] = {"relax_actor_id": ray.get_runtime_context().get_actor_id()}
             if self.worker_type == "prefill" and bootstrap_port is not None:
                 payload["bootstrap_port"] = bootstrap_port
-            if required:
+            if tracked:
                 # The router may accept the worker before its HTTP response
                 # is lost. Reconcile that mutation instead of posting twice.
                 self._router_registration_pending = True
@@ -1827,13 +2025,13 @@ class SGLangEngine(RayActor):
                 response = requests.post(
                     f"http://{self.router_ip}:{self.router_port}/workers",
                     json=payload,
-                    timeout=30,
+                    timeout=10 if confirm else 30,
                 )
             except ConnectTimeout:
-                if required:
+                if tracked:
                     self._router_registration_pending = False
                 raise
-            if required and response.status_code >= 400:
+            if tracked and response.status_code >= 400:
                 # Client rejections and the router's queue errors prove
                 # that no registration was submitted. A gateway timeout
                 # or an unrecognized server error can still hide acceptance.
@@ -1874,10 +2072,12 @@ class SGLangEngine(RayActor):
             if self._router_worker_id is None:
                 logger.warning(f"Router did not return a worker_id while registering engine {worker_url}.")
             self._router_unregister_submitted = False
-            if required:
+            if tracked:
                 self._router_registration_pending = True
-                self._wait_for_registered_pd_worker()
+                self._wait_for_registered_worker(timeout=confirm_timeout)
                 self._router_registration_pending = False
+            if confirm:
+                self._skip_router_registration = False
             logger.info(f"Registered engine {worker_url} to router {self.router_ip}:{self.router_port}")
             return True
         except Exception as e:
@@ -1910,7 +2110,9 @@ class SGLangEngine(RayActor):
                 return False
             time.sleep(0.5)
 
-    def unregister_from_router(self, wait_for_removal: bool = False, timeout: float = 30.0) -> bool:
+    def unregister_from_router(
+        self, wait_for_removal: bool = False, timeout: float = 30.0, *, allow_already_absent: bool = False
+    ) -> bool:
         if self.node_rank != 0 or not self.router_ip or not self.router_port:
             return True
         worker_url = f"http://{self.server_host}:{self.server_port}"
@@ -1924,6 +2126,11 @@ class SGLangEngine(RayActor):
             return removed
 
         try:
+            if allow_already_absent and getattr(self, "_router_registration_pending", False):
+                # An accepted or uncertain POST may still be queued. Resolve this
+                # generation before allowing absence to count as removal.
+                self._wait_for_registered_worker(timeout=timeout, healthy=False)
+                self._router_registration_pending = False
             if router_version < parse("0.3.0"):
                 response = requests.delete(
                     f"http://{self.router_ip}:{self.router_port}/workers/{quote(worker_url, safe='')}",
@@ -1934,6 +2141,9 @@ class SGLangEngine(RayActor):
                     f"http://{self.router_ip}:{self.router_port}/workers/{quote(self._router_worker_id, safe='')}",
                     timeout=timeout,
                 )
+            elif allow_already_absent:
+                # No confirmed worker ID or unresolved registration remains.
+                return True
             else:
                 workers_response = requests.get(
                     f"http://{self.router_ip}:{self.router_port}/workers",
@@ -2008,7 +2218,17 @@ class SGLangEngine(RayActor):
     def check_weights(self, action: str):
         return self._make_request("weights_checker", {"action": action})
 
-    def init_weights_update_group(self, master_address, master_port, rank_offset, world_size, group_name, backend):
+    def init_weights_update_group(
+        self,
+        master_address,
+        master_port,
+        rank_offset,
+        world_size,
+        group_name,
+        backend,
+        *,
+        timeout: float | None = None,
+    ):
         return self._make_request(
             "init_weights_update_group",
             {
@@ -2019,22 +2239,34 @@ class SGLangEngine(RayActor):
                 "group_name": group_name,
                 "backend": backend,
             },
+            timeout=timeout,
         )
 
-    def destroy_weights_update_group(self, group_name):
+    def destroy_weights_update_group(self, group_name, *, strict: bool = False):
         try:
             return self._make_request(
                 "destroy_weights_update_group",
                 {
                     "group_name": group_name,
                 },
+                timeout=30 if strict else None,
             )
         except requests.exceptions.RequestException:
+            if strict:
+                raise
             # catch the case there the engine is just created and does not have the group.
             pass
 
     def update_weights_from_distributed(
-        self, names, dtypes, shapes, group_name, flush_cache=False, weight_version: str | None = None
+        self,
+        names,
+        dtypes,
+        shapes,
+        group_name,
+        flush_cache=False,
+        weight_version: str | None = None,
+        *,
+        timeout: float | None = None,
     ):
         payload = {
             "names": names,
@@ -2050,6 +2282,7 @@ class SGLangEngine(RayActor):
         return self._make_request(
             "update_weights_from_distributed",
             payload,
+            timeout=timeout,
         )
 
     def init_weights_send_group_for_remote_instance(
@@ -2081,12 +2314,7 @@ class SGLangEngine(RayActor):
         """The engine's NCCL transport env — a cheap fingerprint (no NCCL, no
         subprocess) for the Stage-1 seed-vs-new compatibility gate before the
         real probe."""
-        return {
-            "nccl_ib_disable": os.environ.get("NCCL_IB_DISABLE"),
-            "nccl_socket_ifname": os.environ.get("NCCL_SOCKET_IFNAME"),
-            "nccl_ib_hca": os.environ.get("NCCL_IB_HCA"),
-            "nccl_ib_gid_index": os.environ.get("NCCL_IB_GID_INDEX"),
-        }
+        return transport_fingerprint()
 
     def run_scale_weight_sync_precheck(
         self,
@@ -2096,6 +2324,9 @@ class SGLangEngine(RayActor):
         run_token: str,
         tp_size: int,
         timeout_secs: float,
+        *,
+        world_size: int | None = None,
+        expires_at: float | None = None,
     ) -> dict:
         """Run an independent NCCL probe without touching ModelRunner groups.
 
@@ -2105,7 +2336,7 @@ class SGLangEngine(RayActor):
         verbatim, so socket-only mode is accepted only when both engine actors
         already received the same job-start environment.
         """
-        if self.node_rank != 0:
+        if self.node_rank != 0 and world_size is None:
             return {"success": False, "category": PrecheckProbeCategory.UNSUPPORTED_NODE_RANK.value, "results": []}
         local_gpu_count = min(self.num_gpus_per_engine, self.args.num_gpus_per_node)
         if tp_size != local_gpu_count:
@@ -2116,6 +2347,10 @@ class SGLangEngine(RayActor):
                 "results": [],
             }
 
+        if expires_at is not None:
+            timeout_secs = min(timeout_secs, expires_at - time.time())
+            if timeout_secs <= 0:
+                return {"success": False, "category": PrecheckProbeCategory.TIMEOUT.value, "results": []}
         port_list = ports.split(",")
         if len(port_list) != tp_size:
             return {
@@ -2127,26 +2362,17 @@ class SGLangEngine(RayActor):
 
         env = os.environ.copy()
         visible_env = device_utils.get_visible_devices_env_var()
-        inherited_visible = [item.strip() for item in env.get(visible_env, "").split(",") if item.strip()]
-        physical_gpu_ids = [self.base_gpu_id + local_rank for local_rank in range(tp_size)]
-        if inherited_visible:
-            physical_tokens = [str(gpu_id) for gpu_id in physical_gpu_ids]
-            if all(token in inherited_visible for token in physical_tokens):
-                selected_visible = physical_tokens
-                parent_device_ids = [inherited_visible.index(token) for token in physical_tokens]
-            elif all(0 <= gpu_id < len(inherited_visible) for gpu_id in physical_gpu_ids):
-                selected_visible = [inherited_visible[gpu_id] for gpu_id in physical_gpu_ids]
-                parent_device_ids = physical_gpu_ids
-            else:
-                return {
-                    "success": False,
-                    "category": PrecheckProbeCategory.GPU_MAPPING_MISMATCH.value,
-                    "message": f"cannot map {physical_gpu_ids=} under {visible_env}={inherited_visible}",
-                    "results": [],
-                }
-        else:
-            selected_visible = [str(gpu_id) for gpu_id in physical_gpu_ids]
-            parent_device_ids = physical_gpu_ids
+        try:
+            parent_device_ids, selected_visible = _scale_gpu_mapping(
+                self.base_gpu_id, tp_size, colocate=world_size is not None
+            )
+        except ValueError as exc:
+            return {
+                "success": False,
+                "category": PrecheckProbeCategory.GPU_MAPPING_MISMATCH.value,
+                "message": str(exc),
+                "results": [],
+            }
         # Ray intentionally does not isolate this actor's CVD. Restrict each
         # probe process tree to exactly the GPUs already assigned to the engine.
         env[visible_env] = ",".join(selected_visible)
@@ -2155,6 +2381,8 @@ class SGLangEngine(RayActor):
         env["NCCL_DEBUG"] = "INFO"
         env["NCCL_DEBUG_SUBSYS"] = "INIT,NET"
         env.pop("NCCL_DEBUG_FILE", None)
+        if world_size is not None:
+            env["NCCL_CUMEM_ENABLE"] = self._colocate_probe_cumem
 
         # Each probe creates a CUDA context next to the live ModelRunner. Check
         # every assigned device before launching any child so low headroom
@@ -2167,12 +2395,15 @@ class SGLangEngine(RayActor):
         try:
             import torch
 
-            for local_rank, (physical_gpu_id, parent_device_id) in enumerate(zip(physical_gpu_ids, parent_device_ids)):
+            physical_ids = range(self.base_gpu_id, self.base_gpu_id + tp_size)
+            if world_size is not None:
+                physical_ids = map(int, selected_visible)
+            for local_rank, (physical_id, parent_device_id) in enumerate(zip(physical_ids, parent_device_ids)):
                 free_bytes, total_bytes = torch.cuda.mem_get_info(parent_device_id)
                 memory_results.append(
                     {
                         "local_rank": local_rank,
-                        "physical_gpu_id": physical_gpu_id,
+                        "physical_gpu_id": physical_id,
                         "parent_device_id": parent_device_id,
                         "free_bytes": free_bytes,
                         "total_bytes": total_bytes,
@@ -2195,53 +2426,59 @@ class SGLangEngine(RayActor):
                 "results": [],
             }
 
+        if expires_at is not None:
+            timeout_secs = min(timeout_secs, expires_at - time.time())
+            if timeout_secs <= 0:
+                return {"success": False, "category": PrecheckProbeCategory.TIMEOUT.value, "results": []}
+        deadline = time.monotonic() + timeout_secs
+        terminate = scale_utils._terminate_probe_process
+        if world_size is not None:
+            terminate = functools.partial(terminate, grace_secs=0.1)
         processes = []
-        log_directory = tempfile.TemporaryDirectory(prefix=f"relax-nccl-precheck-{run_token}-")
-        started_at = time.monotonic()
+        try:
+            log_directory = tempfile.TemporaryDirectory(prefix=f"relax-nccl-precheck-{run_token}-")
+        except OSError:
+            logger.exception("Could not create the NCCL probe log directory")
+            return {"success": False, "stopped": True, "category": PrecheckProbeCategory.LAUNCH_TRANSIENT.value}
+
+        def cleanup_probe_logs() -> None:
+            try:
+                log_directory.cleanup()
+            except OSError:
+                logger.exception("Could not remove the NCCL probe log directory %s", log_directory.name)
+
         for local_rank, port in enumerate(port_list):
-            command = [
-                sys.executable,
-                "-m",
-                "relax.backends.sglang._scale_weight_sync_precheck",
-                "--master-address",
-                master_address,
-                "--master-port",
-                port,
-                "--rank",
-                str(group_rank),
-                "--device-id",
-                str(local_rank),
-                "--timeout-secs",
-                str(timeout_secs),
-                "--run-token",
-                f"{run_token}-{local_rank}",
-            ]
             try:
                 log_path = os.path.join(log_directory.name, f"rank-{local_rank}.log")
                 log_file = open(log_path, "w", encoding="utf-8")
-                process = subprocess.Popen(
-                    command,
+                process = launch_probe(
+                    master_address,
+                    port,
+                    group_rank if world_size is None else group_rank + local_rank,
+                    world_size or 2,
+                    local_rank,
+                    timeout_secs,
+                    f"{run_token}-{local_rank}",
                     stdout=log_file,
                     stderr=subprocess.STDOUT,
                     env=env,
-                    start_new_session=True,
                 )
                 processes.append((local_rank, process, log_file, log_path))
             except Exception as exc:
                 if "log_file" in locals() and not log_file.closed:
                     log_file.close()
                 for _, process, process_log, _ in processes:
-                    scale_utils._terminate_probe_process(process)
+                    terminate(process)
                     process_log.close()
-                log_directory.cleanup()
+                cleanup_probe_logs()
                 return {
                     "success": False,
                     "category": PrecheckProbeCategory.LAUNCH_TRANSIENT.value,
                     "message": f"failed to launch rank {local_rank}: {type(exc).__name__}: {exc}",
+                    "stopped": all(process.poll() is not None for _, process, _, _ in processes),
                     "results": [],
                 }
 
-        deadline = started_at + timeout_secs
         # Wrap the entire post-launch body so an unexpected exception (e.g.
         # ``open`` failing during result collection) cannot leak running child
         # processes (CUDA context + NCCL group on the LIVE gpu) or the tempdir.
@@ -2254,14 +2491,14 @@ class SGLangEngine(RayActor):
             timed_out = {local_rank for local_rank, process, _, _ in processes if process.poll() is None}
             for local_rank, process, _, _ in processes:
                 if local_rank in timed_out:
-                    scale_utils._terminate_probe_process(process)
+                    terminate(process)
 
             results = []
             for local_rank, process, log_file, log_path in processes:
                 # A probe wedged in an uninterruptible (D) state can survive SIGKILL,
                 # so bound the join instead of blocking this actor thread forever.
                 try:
-                    process.wait(timeout=10)
+                    process.wait(timeout=0 if world_size is not None else 10)
                 except subprocess.TimeoutExpired:
                     logger.error(
                         f"NCCL precheck rank {local_rank} (pid {process.pid}) unresponsive after "
@@ -2273,10 +2510,16 @@ class SGLangEngine(RayActor):
                 parsed = None
                 for line in reversed(combined_output.splitlines()):
                     try:
-                        parsed = json.loads(line)
-                        break
+                        record = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    if (
+                        isinstance(record, dict)
+                        and record.get("run_token") == f"{run_token}-{local_rank}"
+                        and isinstance(record.get("success"), bool)
+                    ):
+                        parsed = record
+                        break
                 # Category is derived from structured signals only: the manager
                 # deadline, the subprocess exit code, and its JSON — never by
                 # scanning the NCCL log text.
@@ -2305,30 +2548,26 @@ class SGLangEngine(RayActor):
                 )
 
             failed = [result for result in results if not result["success"]]
-            return {
+            verdict = {
                 "success": not failed,
                 "category": failed[0]["category"] if failed else None,
                 "error_type": failed[0].get("error_type") if failed else None,
                 "error": failed[0].get("error") if failed else None,
                 "run_token": run_token,
                 "memory": memory_results,
-                "fingerprint": {
-                    "nccl_ib_disable": os.environ.get("NCCL_IB_DISABLE"),
-                    "nccl_socket_ifname": os.environ.get("NCCL_SOCKET_IFNAME"),
-                    "nccl_ib_hca": os.environ.get("NCCL_IB_HCA"),
-                    "nccl_ib_gid_index": os.environ.get("NCCL_IB_GID_INDEX"),
-                    "visible_devices": selected_visible,
-                },
+                "fingerprint": {**transport_fingerprint(), "visible_devices": selected_visible},
                 "results": results,
             }
         finally:
             for _, process, log_file, _ in processes:
-                scale_utils._terminate_probe_process(process)
+                terminate(process)
                 try:
                     log_file.close()
                 except Exception:
                     pass
-            log_directory.cleanup()
+            cleanup_probe_logs()
+        verdict["stopped"] = all(process.poll() is not None for _, process, _, _ in processes)
+        return verdict
 
     def pause_generation(self, timeout: float | None = None):
         response = requests.post(
@@ -2401,6 +2640,9 @@ class GenRMEngine(SGLangEngine):
     specific arguments (model path, GPU count, sampling parameters, etc.).
     """
 
+    _genrm_relay = None
+    _relay_key: str | None = None
+
     def init(self, dist_init_addr, port, nccl_port, host=None, disaggregation_bootstrap_port=None):
         """Initialize the genRM engine with genrm-specific arguments."""
         self._isolate_policy_config()
@@ -2408,7 +2650,7 @@ class GenRMEngine(SGLangEngine):
         self.router_port = 0
         self._skip_router_registration = True
         # Memory-history dumps fan out through the rollout router, which the
-        # judge never joins (it stays reachable through its manager only), so
+        # judge never joins (it has its own GenRM router), so
         # recording would carry the stacks="all" overhead to the end of the
         # job without any dump ever landing. Teachers get the same treatment
         # in build_teacher_engine_args().
@@ -2450,6 +2692,9 @@ class GenRMEngine(SGLangEngine):
         self.node_rank = server_args_dict["node_rank"]
         self.server_host = server_args_dict["host"]  # with [] if ipv6
         self.server_port = server_args_dict["port"]
+        self._judge_model = server_args_dict.get("served_model_name") or server_args_dict.get("model_path")
+        self._judge_dp = server_args_dict.get("attn_dp_size", 1)
+        self._judge_api_key = server_args_dict.get("api_key")
 
         if self.args.rollout_external:
             self._init_external(server_args_dict, external_engine_need_check_fields=external_engine_need_check_fields)
@@ -2629,6 +2874,41 @@ class GenRMEngine(SGLangEngine):
                 break
             time.sleep(min(0.2, remaining))
         raise TimeoutError("Cannot confirm the GenRM server session exited before the scale deadline")
+
+    def get_genrm_worker(self, router_key: str) -> tuple[str, str, str, int]:
+        """Start one authenticated relay per HTTP head, never on TP followers."""
+        from relax.backends.sglang.genrm_router import start_managed_relay
+
+        engine_url = self.get_url()
+        if engine_url is None:
+            raise RuntimeError("A GenRM follower cannot serve HTTP")
+        if not self._judge_model:
+            raise RuntimeError("GenRM routing requires a served model name or model path")
+        if self._genrm_relay is not None and self._relay_key != router_key:
+            run(self._genrm_relay.cleanup())
+            self._genrm_relay = None
+        if self._genrm_relay is None:
+            self._genrm_relay, self._relay_url = run(
+                start_managed_relay(
+                    self.server_host,
+                    engine_url,
+                    dp_size=self._judge_dp,
+                    api_key=router_key,
+                    engine_key=self._judge_api_key,
+                    model=self._judge_model,
+                )
+            )
+            self._relay_key = router_key
+        return self._relay_url, engine_url, self._judge_model, self._judge_dp
+
+    def shutdown(self) -> None:
+        try:
+            if self._genrm_relay is not None:
+                run(self._genrm_relay.cleanup())
+                self._genrm_relay = None
+                self._relay_key = None
+        finally:
+            super().shutdown()
 
     def _isolate_policy_config(self) -> None:
         """Keep policy launch hooks and model settings out of an independently
@@ -3033,8 +3313,13 @@ def _compute_server_args(
     _gpus_per_engine = num_gpus_per_engine or args.rollout_num_gpus_per_engine
     nnodes = max(1, _gpus_per_engine // args.num_gpus_per_node)
     node_rank = rank % nnodes
-    base = base_gpu_id if base_gpu_id is not None else get_base_gpu_id(args, rank)
-    base = _to_local_gpu_id(base)
+    if sglang_overrides and "base_gpu_id" in sglang_overrides:
+        # This is already a server-local index. Ray may expose devices by UUID,
+        # so do not try to parse them as physical integer IDs first.
+        base = sglang_overrides["base_gpu_id"]
+    else:
+        base = base_gpu_id if base_gpu_id is not None else get_base_gpu_id(args, rank)
+        base = _to_local_gpu_id(base)
 
     hf_model_path = args.hf_checkpoint
     server_arg_fields = _server_arg_field_names()

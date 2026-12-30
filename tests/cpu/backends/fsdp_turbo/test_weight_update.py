@@ -134,12 +134,18 @@ def test_is_fused_expert_param_matches_fused_markers_and_excludes_mtp(name, expe
     assert wu._is_fused_expert_param(name) is expected
 
 
+def _mock_ple_collective(monkeypatch):
+    # TorchAir can rebind torch.distributed.all_reduce during lazy initialization.
+    dist = SimpleNamespace(ReduceOp=wu.dist.ReduceOp, all_reduce=lambda tensor, op=None, group=None: None)
+    monkeypatch.setattr(wu, "dist", dist)
+    monkeypatch.setattr(wu, "get_gloo_group", lambda: None)
+
+
 def test_ple_stream_folds_pp_stage_into_tp_rank(monkeypatch):
     # A multi-stage engine group numbers its slots TP*PP, but the shard
     # mapping only depends on the TP position: without folding, every PP
     # stage >= 1 rank falls outside [0, tp_size) and never ships its shards.
-    monkeypatch.setattr(wu.dist, "all_reduce", lambda tensor, op=None, group=None: None)
-    monkeypatch.setattr(wu, "get_gloo_group", lambda: None)
+    _mock_ple_collective(monkeypatch)
     table = torch.arange(128 * 4, dtype=torch.float32).reshape(128, 4)
 
     chunks = list(
@@ -169,8 +175,7 @@ def test_ple_stream_uncovered_rank_sentinel_stays_empty(monkeypatch):
     # no engine: it would stream every shard (pinned to device memory just
     # to discard it) and inflate the all-reduced round count for the whole
     # cluster.
-    monkeypatch.setattr(wu.dist, "all_reduce", lambda tensor, op=None, group=None: None)
-    monkeypatch.setattr(wu, "get_gloo_group", lambda: None)
+    _mock_ple_collective(monkeypatch)
 
     chunks = list(
         wu._iter_ple_weight_chunks(

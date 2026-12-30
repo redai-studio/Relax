@@ -331,6 +331,19 @@ def _gloo_auto_select_worker(rank: int, init_method: str, scenario: str, req_q: 
         if delta_dur < 2.0:
             assert exp.auto_select.phase == AutoSelectPhase.DECIDED_DELTA
             assert exp.auto_select.pending_retire is False and exp._acknowledged_bank is not None
+            if scenario == "topo_reset":
+                # Rollback republishes to restored engines before the outer publication commits.
+                with exp.publication(group):
+                    exp.synchronize(lambda: {"layer.0.w": w1}, endpoints=[ep], version="4", group=group)
+                    exp.finish_delivery()
+                    candidate_bank = exp._pending_bank
+                    exp.on_topology_changed()
+                    restored = EngineEndpoint("restored", ep.base_url, ep.tp_size)
+                    exp.synchronize(lambda: {"layer.0.w": w2}, endpoints=[restored], version="5", group=group)
+                    assert exp._pending_bank is candidate_bank
+                    assert not exp._pending_delivered
+                    exp.finish_delivery()
+                assert exp.acknowledged_version == "5"
         else:
             assert exp.auto_select.phase == AutoSelectPhase.DECIDED_FULL
             assert exp.auto_select.pending_retire is True and exp._acknowledged_bank is None

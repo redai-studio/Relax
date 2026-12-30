@@ -272,19 +272,28 @@ def test_preference_datasets_receive_oversize_policy(monkeypatch, loss_type, ove
         load_custom_fn.assert_not_called()
 
 
-def test_sft_skip_limits_individual_sequences_without_shrinking_kv_batches(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("per_rank", "short_row", "longest"),
+    [
+        (9216, 18432, 32768),
+        (8100, 16128, 32384),  # The next token pads the row to 32512, or 8128 tokens per rank.
+    ],
+)
+def test_sft_skip_limits_individual_sequences_without_shrinking_kv_batches(
+    tmp_path, monkeypatch, per_rank, short_row, longest
+):
     from relax.backends.fsdp_turbo.turbo_config_utils import resolve_sft_sample_limit
     from relax.components import sft as sft_module
     from relax.utils.data.length_sorted_rounds import round_microbatches
 
     path = tmp_path / "rows.jsonl"
-    lengths = [18432, 18432, 32768, 32769]
+    lengths = [short_row, short_row, longest, longest + 1]
     with path.open("w") as stream:
         for length in lengths:
             messages = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A" * (length - 1)}]
             stream.write(json.dumps({"messages": messages}) + "\n")
 
-    args = _make_args(max_tokens_per_gpu=9216)
+    args = _make_args(max_tokens_per_gpu=per_rank)
     args.train_backend = "fsdp_turbo"
     args.context_parallel_size = 4
     args.turbo_config = json.dumps(
@@ -311,7 +320,7 @@ def test_sft_skip_limits_individual_sequences_without_shrinking_kv_batches(tmp_p
     try:
         for dataset in (service._dataset, service._eval_dataset):
             rows = dataset.get_batch_by_indices(range(4))
-            assert [row.total_length for row in rows] == [18432, 18432, 32768]
+            assert [row.total_length for row in rows] == [short_row, short_row, longest]
             budget = args.max_tokens_per_gpu * args.context_parallel_size
             assert round_microbatches([[row.total_length for row in rows]], 4, 3, budget, rank=0) == [[0, 1], [2]]
     finally:
@@ -381,6 +390,43 @@ def test_sft_custom_hook_keeps_existing_arguments(monkeypatch, accepts_kwargs):
     )
     assert configured is hook
     assert result[0] is tokens and result[1] is tokens
+
+
+@pytest.mark.asyncio
+async def test_sft_buffer_excludes_paused_time_but_times_out_after_resume(tmp_path, monkeypatch):
+    from relax.components import sft as module
+
+    clock = 0
+    marker = tmp_path / "training-paused"
+    marker.touch()
+
+    async def query():
+        nonlocal clock
+        clock += 1
+        return ["sft_0"]
+
+    async def advance(seconds):
+        nonlocal clock
+        clock += seconds
+        if clock >= 660:
+            marker.unlink(missing_ok=True)
+        assert clock < 730
+
+    loop = SimpleNamespace(time=lambda: clock)
+    monkeypatch.setattr(module, "asyncio", SimpleNamespace(get_event_loop=lambda: loop, sleep=advance))
+    cls = module.SFT.func_or_class
+    producer = cls.__new__(cls)
+    producer.config = _make_args()
+    producer.config.sft_updates = {"directory": str(tmp_path)}
+    producer.config.sft_tq_timeout_minutes = 1
+    producer.step = 1
+    producer._stop_event = MagicMock()
+    producer._stop_event.is_set.return_value = False
+    producer._logger_instance = MagicMock()
+    producer.data_system_client = SimpleNamespace(async_get_partition_list=query)
+    with pytest.raises(TimeoutError, match="buffer stuck"):
+        await producer._wait_for_buffer_capacity()
+    assert 720 <= clock <= 721
 
 
 @pytest.mark.asyncio

@@ -25,8 +25,9 @@ from relax.utils.timer import Timer
     "processor,supported",
     [
         (SimpleNamespace(media_processor=object()), False),
-        (SimpleNamespace(image_processor=object()), True),
-        (SimpleNamespace(image_processor=object(), media_processor=object()), False),
+        (SimpleNamespace(image_processor=lambda **kwargs: {}), True),
+        (SimpleNamespace(image_processor=SimpleNamespace(patch_size=16)), False),
+        (SimpleNamespace(image_processor=lambda **kwargs: {}, media_processor=object()), False),
         (SimpleNamespace(), False),
     ],
 )
@@ -38,7 +39,7 @@ def test_worker_capability_controls_hf_reference_transport(monkeypatch, processo
     monkeypatch.setattr(
         processor_pool,
         "process_sample_in_worker",
-        lambda *args: ([1], {"pixel_values": pixels, "image_grid_thw": grid}),
+        lambda *args, **kwargs: ([1], {"pixel_values": pixels, "image_grid_thw": grid}),
     )
     _, inputs = processor_pool.process_sample_from_paths_in_worker("prompt", {"image": ["/shared/a.jpg"]}, {})
     assert inputs[SFT_HF_IMAGE_REBUILD_SUPPORTED] is supported

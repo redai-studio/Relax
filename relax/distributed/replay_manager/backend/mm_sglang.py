@@ -158,27 +158,28 @@ class MMCapture:
                 self.metrics["pending_peak_bytes"] = max(self.metrics["pending_peak_bytes"], self.pending_bytes)
             source = embedding.detach()
             ready_event = None
-            if source.is_cuda:
-                ready_event = torch.cuda.Event()
-                ready_event.record(torch.cuda.current_stream(source.device))
+            if source.device.type != "cpu":
+                device = torch.get_device_module(source.device)
+                ready_event = device.Event()
+                ready_event.record(device.current_stream(source.device))
             copy_stream = None
             snapshot_bytes = 0
 
             def snapshot_rows(start: int, stop: int) -> Any:
                 nonlocal copy_stream, snapshot_bytes
                 snapshot_bytes += (stop - start) * self.hidden_size * 2
-                if not source.is_cuda:
+                if source.device.type == "cpu":
                     return source[start:stop].contiguous().view(torch.uint8).numpy().copy()
                 # The worker's default device can differ from this TP rank.
-                with torch.cuda.device(source.device):
+                with device.device(source.device):
                     if copy_stream is None:
-                        copy_stream = torch.cuda.Stream(device=source.device)
+                        copy_stream = device.Stream(device=source.device)
                         copy_stream.wait_event(ready_event)
                     host = torch.empty((stop - start, self.hidden_size * 2), dtype=torch.uint8, pin_memory=True)
-                    with torch.cuda.stream(copy_stream):
+                    with device.stream(copy_stream):
                         host.copy_(source[start:stop].contiguous().view(torch.uint8), non_blocking=True)
                         source.record_stream(copy_stream)
-                        copied = torch.cuda.Event()
+                        copied = device.Event()
                         copied.record(copy_stream)
                     copied.synchronize()  # background worker, never the model thread
                     return host.numpy()
@@ -394,12 +395,9 @@ def validate_capture_api() -> None:
 
 def model_hidden_size() -> int:
     """Resolve the producer width from the engine's selected checkpoint."""
-    from sglang.srt.runtime_context import get_server_args
+    from sglang.srt.runtime_context import process_model_config
 
-    from relax.utils.misc import get_hf_config
-
-    config = get_hf_config(get_server_args().model_path)
-    return getattr(config, "text_config", config).hidden_size
+    return process_model_config().hidden_size
 
 
 def install_capture_patch(manager: Any) -> None:

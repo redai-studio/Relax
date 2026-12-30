@@ -61,7 +61,7 @@ fi
 
 : "${MASTER_ADDR:?Set MASTER_ADDR to the Ray head IP or the dedicated head pod name}"
 KIMI_TURBO_ROOT="${KIMI_TURBO_ROOT:-${FSDPTURBO_ROOT:-}}"
-: "${KIMI_TURBO_ROOT:?Use the Kimi image or set KIMI_TURBO_ROOT to a patched FSDPTurbo checkout}"
+: "${KIMI_TURBO_ROOT:?Use the Relax NPU Turbo image with Kimi support or set KIMI_TURBO_ROOT to a compatible FSDPTurbo checkout}"
 KIMI_TURBO_ROOT="$(cd "$KIMI_TURBO_ROOT" && pwd)"
 if [[ ! -r "$KIMI_TURBO_ROOT/fsdp_turbo/models/kimi/kimi_k31_pro/adapter.py" ]]; then
     echo "Missing Kimi adapter in $KIMI_TURBO_ROOT" >&2

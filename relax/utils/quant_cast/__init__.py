@@ -51,6 +51,14 @@ def resolve_push_quantization_config(args: Namespace, hf_config: Any = None) -> 
                     )
                 )
 
+    elastic_overrides = (getattr(args, "rollout_elastic_config", None) or {}).get("engine_config")
+    if elastic_overrides and recipients:
+        # Independent colocate replicas inherit the first regular policy group and its checkpoint.
+        template, model_path, override_json, quantization = recipients[0]
+        name = f"{template}/elastic"
+        engine_overrides[name] = engine_overrides.get(template, {}) | elastic_overrides
+        recipients.append((name, model_path, override_json, quantization))
+
     return resolve_receiver_quantization_config(args, hf_config, recipients, engine_overrides=engine_overrides)
 
 

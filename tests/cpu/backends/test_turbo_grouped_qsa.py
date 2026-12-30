@@ -23,16 +23,21 @@ from relax.backends.fsdp_turbo.performance_ops.qsa_grouped_local import (
 def grouped_ops(monkeypatch):
     # Emulate a differentiable per-head native operation. The actual Relax
     # planner, KV slicing and autograd adapter run unchanged.
-    def forward(q, k, v, *args):
+    def forward(q, k, v, *args, **kwargs):
         return q + 2 * k + 3 * v, q.new_empty(0)
 
-    def backward(q, k, v, dout, *args):
+    def backward(q, k, v, dout, *args, **kwargs):
         summed = dout.sum(1, keepdim=True)
         return dout, 2 * summed, 3 * summed
 
     plan = Mock(side_effect=lambda carrier, rows, descriptors, *args: (carrier, rows, descriptors))
-    native = SimpleNamespace(plan=plan, forward_fp32=forward, backward=backward)
-    monkeypatch.setitem(sys.modules, "qwen38_fused_train_ops.grouped_qsa", SimpleNamespace(binding=lambda: native))
+    native = SimpleNamespace(
+        qsa_group_plan=plan,
+        qsa_grouped_attention_metadata=lambda *args, **kwargs: None,
+        qsa_grouped_attention=forward,
+        qsa_grouped_attention_grad=backward,
+    )
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", SimpleNamespace(ops=native))
     name = "relax.backends.fsdp_turbo.performance_ops.qsa_grouped_ascendc"
     spec = importlib.util.find_spec(name)
     ops = importlib.util.module_from_spec(spec)
@@ -84,7 +89,7 @@ def test_local_grouped_qsa_shares_plan_and_preserves_head_order_and_gradients(mo
     layer.indexer.assert_not_called()
     out, _ = qsa_grouped_local_forward(layer, x, (), mask)
     assert layer.indexer.call_args.args[2] is None
-    assert grouped_ops.binding().plan.call_count == 1
+    assert grouped_ops.binding().qsa_group_plan.call_count == 1
     q, gate = layer.q_proj(x).reshape(1, 4, 4, 512).chunk(2, -1)
     k, v = (proj(x).reshape(1, 4, 2, 256).repeat_interleave(2, dim=2) for proj in (layer.k_proj, layer.v_proj))
     expected = ((q + 2 * k + 3 * v) * gate.sigmoid()).flatten(2)
@@ -180,7 +185,7 @@ def test_ulysses_partial_kv_groups(monkeypatch, grouped_ops, rank):
     layer.double()
     x = x.detach().double().requires_grad_()
     out = run(mask)
-    assert grouped_ops.binding().plan.call_count == 1
+    assert grouped_ops.binding().qsa_group_plan.call_count == 1
     assert layer.indexer.call_args.args[2] is None
     assert layer.indexer.call_args.kwargs["return_block_ids"]
     assert layer.indexer.call_args.args[0].shape[1] == 4
@@ -197,10 +202,10 @@ def test_ulysses_partial_kv_groups(monkeypatch, grouped_ops, rank):
 def test_qhc_checks_wheel_during_configuration(monkeypatch):
     from relax.backends.fsdp_turbo.performance import configure_model
 
-    name = "cann_ops_transformer_qhcofficial.ops.mhc.text_gated_residual.text_gated_residual"
+    name = "cann_ops_transformer.ops"
     options = SimpleNamespace(attention_implementation="native", qhc_implementation="ascendc")
     config = SimpleNamespace(relax_performance=options, distributed=SimpleNamespace())
     monkeypatch.setitem(sys.modules, name, None)
     qhc_ascendc.load_qhc.cache_clear()
-    with pytest.raises(RuntimeError, match="cann_ops_transformer_qhcofficial"):
+    with pytest.raises(RuntimeError, match="cann_ops_transformer.ops"):
         configure_model(config, None)

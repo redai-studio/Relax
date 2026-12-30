@@ -861,7 +861,11 @@ def finalize_consistency_metrics(metrics: dict[str, float]) -> None:
     """Convert accumulated centered sums into step-level ratios in place.
 
     Called after the data-group all-reduce. The centered sums and counts are
-    removed so the step log keeps only interpretable values.
+    removed so the step log keeps only interpretable values. The per-position
+    buckets collapse into one unsuffixed ``train_rollout_{prob,logprob}_abs_diff``
+    (token-count-weighted over every supervised token, same name as the Megatron
+    metric), so runs whose tokens all sit in one bucket (e.g. one-token
+    responses) still report an overall diff.
     """
     count = metrics.pop("train_rollout_prob_count", None)
     if count is None:
@@ -888,11 +892,10 @@ def finalize_consistency_metrics(metrics: dict[str, float]) -> None:
         if any(value is None for value in values):
             continue
         metrics[f"train_rollout_{label}_pearson"] = _pearson_from_sums(n, *values, minimum_n=0.0)
-        if n > 0:
-            # Weight each valid token equally across positional buckets.
-            # This matches Megatron with --calculate-per-token-loss.
-            error = sum(metrics[f"train_rollout_{label}_abs_sum_{name}"] for name in _CONSISTENCY_BUCKET_NAMES)
-            metrics[f"train_rollout_{label}_abs_diff"] = error / n
+    total_prob_sum = 0.0
+    total_lp_sum = 0.0
+    total_prob_count = 0.0
+    total_lp_count = 0.0
     for name in _CONSISTENCY_BUCKET_NAMES:
         bucket_count = metrics.pop(f"train_rollout_bucket_count_{name}", None)
         prob_sum = metrics.pop(f"train_rollout_prob_abs_sum_{name}", None)
@@ -901,8 +904,20 @@ def finalize_consistency_metrics(metrics: dict[str, float]) -> None:
             continue
         if prob_sum is not None:
             metrics[f"train_rollout_prob_abs_diff_{name}"] = prob_sum / bucket_count
+            total_prob_sum += prob_sum
+            total_prob_count += bucket_count
         if lp_sum is not None:
             metrics[f"train_rollout_logprob_abs_diff_{name}"] = lp_sum / bucket_count
+            total_lp_sum += lp_sum
+            total_lp_count += bucket_count
+    # Token-count-weighted, not a mean of bucket means: the buckets hold very
+    # different token counts (long responses concentrate in "64p"). Each
+    # family carries its own count, so one family's missing sums cannot
+    # emit a zero-valued overall ratio for the other.
+    if total_prob_count > 0.0:
+        metrics["train_rollout_prob_abs_diff"] = total_prob_sum / total_prob_count
+    if total_lp_count > 0.0:
+        metrics["train_rollout_logprob_abs_diff"] = total_lp_sum / total_lp_count
 
 
 def grpo_microbatch_loss(
@@ -2853,7 +2868,8 @@ def _restore_qwen4_exp_nonpersistent_buffers(model: torch.nn.Module, device: str
     restored = []
     for name, module in model.named_modules():
         if isinstance(module, Qwen4ExpTextRotaryEmbedding):
-            reference = Qwen4ExpTextRotaryEmbedding(module.config, device="cpu")
+            with torch.device("cpu"):
+                reference = Qwen4ExpTextRotaryEmbedding(module.config)
         elif isinstance(module, Qwen4ExpVisionRotaryEmbedding):
             if hasattr(module, "config"):
                 reference = Qwen4ExpVisionRotaryEmbedding(module.config)
@@ -2890,10 +2906,9 @@ def _restore_qwen4_exp_nonpersistent_buffers(model: torch.nn.Module, device: str
     tp_group = vision_tensor_parallel_group(parallel_state)
     for module in model.modules():
         if isinstance(module, Qwen4ExpVisionModel):
+            rotary = module.rotary_emb if hasattr(module, "rotary_emb") else module.rotary_pos_emb
             for block in module.blocks:
-                block.register_forward_pre_hook(
-                    _make_megatron_qwen4_exp_vision_block_hook(module.rotary_pos_emb), with_kwargs=True
-                )
+                block.register_forward_pre_hook(_make_megatron_qwen4_exp_vision_block_hook(rotary), with_kwargs=True)
                 if tp_group is not None:
                     block.attn.proj._megatron_tp_group = tp_group
                     block.attn.proj.forward = types.MethodType(
@@ -3156,9 +3171,7 @@ def _build_kimi_k31_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
     if efsdp > 1 and parallel.expert_parallel_size <= 1:
         raise ValueError("Kimi Expert FSDP requires expert_parallel_size > 1")
     if not hasattr(config.ops, "chunk_kda"):
-        raise ValueError(
-            "Kimi requires the patched FSDPTurbo checkout described in configs/turbo_config/kimi_k31_pro.md"
-        )
+        raise ValueError("Kimi requires the Relax NPU Turbo image described in configs/turbo_config/kimi_k31_pro.md")
 
     from fsdp_turbo.fsdp_turbo import FSDPTurbo
     from fsdp_turbo.memory.recompute.recompute import register_replay_context
@@ -3207,7 +3220,7 @@ def _build_kimi_k31_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
     offloaded = _select_kimi_offloaded_experts(model, count)
     turbo = FSDPTurbo(config=config, model=model)
     if any(not getattr(m, "_relax_expert_offload_applied", False) for m in offloaded):
-        raise RuntimeError("Apply the Kimi partial Expert FSDP offload patch to FSDPTurbo")
+        raise RuntimeError("Use a Relax NPU Turbo image with Kimi partial Expert FSDP offload support")
     if cp > 1:
         from fsdp_turbo.distributed.context_parallel.ulysses.kda import get_ulysses_kda_forward
         from fsdp_turbo.distributed.context_parallel.ulysses.utils import get_ulysses_context
@@ -3221,7 +3234,7 @@ def _build_kimi_k31_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
                 attn.forward = types.MethodType(get_ulysses_kda_forward(type(attn).forward, group), attn)
             else:
                 if not hasattr(attn, "ulysses_group"):
-                    raise RuntimeError("Apply the Kimi FSDPTurbo CP patch before enabling Ulysses")
+                    raise RuntimeError("Use a Relax NPU Turbo image with Kimi CP support before enabling Ulysses")
                 attn.ulysses_group = group
     device = make_current_torch_device()
     if not offloaded:

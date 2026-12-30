@@ -75,9 +75,11 @@ def test_rl_train_packs_the_complete_identity_window_and_replays_metadata():
     assert sampler.sample(list(lengths), dp_rank=0, **kwargs)[0] == [0, 1, 2]
 
 
-@pytest.mark.parametrize("first_rank", [0, 1])
-def test_identity_window_sampler_balances_count_windows_after_delayed_arrival(first_rank: int) -> None:
-    sampler = IdentityWindowSampler(dp_size=2, placement="balanced")
+@pytest.mark.parametrize("first_rank,initial_dp", [(0, 2), (1, 2), (1, 4), (0, 1)])
+def test_identity_window_sampler_balances_count_windows_after_delayed_arrival(
+    first_rank: int, initial_dp: int
+) -> None:
+    sampler = IdentityWindowSampler(dp_size=initial_dp, placement="balanced")
     lengths = {index: 1000 if index % 8 < 4 else 7000 for index in range(16)}
     partition = _Partition(lengths)
     common = {
@@ -86,6 +88,8 @@ def test_identity_window_sampler_balances_count_windows_after_delayed_arrival(fi
         "partition_id": "train_0",
         "partition": partition,
     }
+    if initial_dp != 2:
+        common["training_dp_size"] = 2
     consumed: list[int] = []
     for batch_index in range(2):
         start = batch_index * 8
@@ -98,7 +102,7 @@ def test_identity_window_sampler_balances_count_windows_after_delayed_arrival(fi
             rank_rows[rank] = rows
             assert len(rows) == 4
             # Model-parallel partners and checkpoint recovery must replay the same assignment.
-            restored = IdentityWindowSampler(dp_size=2, placement="balanced")
+            restored = IdentityWindowSampler(dp_size=initial_dp, placement="balanced")
             restored.load_checkpoint(sampler.save_checkpoint())
             assert restored.sample(ready, dp_rank=rank, batch_index=batch_index, **common)[0] == rows
         assert set(rank_rows[0]).isdisjoint(rank_rows[1])
@@ -108,10 +112,11 @@ def test_identity_window_sampler_balances_count_windows_after_delayed_arrival(fi
     assert sorted(consumed) == list(range(16))
 
 
-def test_identity_window_sampler_backfills_lagging_dp_dummy_round() -> None:
+@pytest.mark.parametrize("initial_dp", [2, 4])
+def test_identity_window_sampler_backfills_lagging_dp_dummy_round(initial_dp: int) -> None:
     """A DP that revisits an old empty round must not be blocked by window
     closure."""
-    sampler = IdentityWindowSampler(dp_size=2, placement="streaming")
+    sampler = IdentityWindowSampler(dp_size=initial_dp, placement="streaming")
     partition = _Partition({0: 20, 1: 1, 2: 20, 3: 1, 4: 20, 5: 1, 6: 20, 7: 1})
     common = {
         "batch_size": 0,

@@ -180,7 +180,8 @@ def _vision_forward(self, hidden_states, grid_thw, **kwargs):
     hidden_states = self.patch_embed(hidden_states, frame_lengths=lengths)
     positions = (self.pos_embed(indices) * weights[:, :, None]).sum(1)
     hidden_states = hidden_states + positions.to(hidden_states.dtype)
-    rotary = self.rotary_pos_emb(hidden_states, position_ids)
+    rotary_emb = self.rotary_emb if hasattr(self, "rotary_emb") else self.rotary_pos_emb
+    rotary = rotary_emb(hidden_states, position_ids)
     for block in self.blocks:
         hidden_states = block(
             hidden_states, cu_seqlens=cu, position_embeddings=rotary, _relax_frame_lengths=lengths, **kwargs

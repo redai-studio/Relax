@@ -153,12 +153,12 @@ class _Clock:
 
 
 def _make_engine(sglang_engine_module):
-    engine = sglang_engine_module.SGLangEngine.__new__(sglang_engine_module.SGLangEngine)
-    engine.args = SimpleNamespace(
+    args = SimpleNamespace(
         optimize_routing_replay=False,
         sglang_external_model_package=None,
         warm_hf_checkpoint_page_cache=False,
     )
+    engine = sglang_engine_module.SGLangEngine(args, rank=0)
     engine.node_rank = 0
     engine.worker_type = "regular"
     engine.router_ip = "router"
@@ -549,7 +549,7 @@ def test_pd_init_requires_successful_router_registration(monkeypatch, sglang_eng
     engine._skip_router_registration = False
     engine.register_to_router = Mock(return_value=registered)
     process = SimpleNamespace(pid=123, is_alive=lambda: False)
-    launch = Mock(return_value=process)
+    launch = Mock(side_effect=lambda args, **kwargs: kwargs["on_started"](process) or process)
     monkeypatch.setattr(sglang_engine_module, "launch_server_process", launch)
     monkeypatch.setattr(sglang_engine_module, "ServerArgs", SimpleNamespace)
     monkeypatch.setattr(sglang_engine_module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
@@ -562,7 +562,10 @@ def test_pd_init_requires_successful_router_registration(monkeypatch, sglang_eng
             engine._init_normal(server_args, apply_policy_load_plan=False)
 
     assert engine.process is process
-    launch.assert_called_once_with(SimpleNamespace(**server_args), reference_publication=False, launch_gate=None)
+    launch.assert_called_once()
+    assert launch.call_args.args == (SimpleNamespace(**server_args),)
+    assert launch.call_args.kwargs["reference_publication"] is False
+    assert launch.call_args.kwargs["launch_gate"] is None
     engine.register_to_router.assert_called_once_with(bootstrap_port=9000)
 
 
@@ -620,6 +623,20 @@ def test_pd_recovery_waits_for_health_and_reuses_effective_bootstrap(monkeypatch
     assert post.call_count == 1 and get.call_count == 2
     assert post.call_args.kwargs["json"]["bootstrap_port"] == 9000
     assert not engine._router_registration_pending
+
+
+def test_pd_readiness_rejects_invalid_spec_before_polling(monkeypatch, sglang_engine_module):
+    from unittest.mock import Mock
+
+    engine = _pd_engine(sglang_engine_module)
+    engine._router_dp_size = 2
+    get = Mock(return_value=_Response(200, {"workers": []}))
+    monkeypatch.setattr(sglang_engine_module.requests, "get", get)
+    monkeypatch.setattr(sglang_engine_module, "time", _Clock())
+
+    with pytest.raises(ValueError, match="dp_size=1"):
+        engine._wait_for_registered_worker(timeout=1)
+    get.assert_not_called()
 
 
 def test_pd_recovery_retries_readiness_without_duplicate_post(monkeypatch, sglang_engine_module):
@@ -680,11 +697,12 @@ def test_pd_shutdown_kills_owned_server_even_if_unregister_raises(monkeypatch, s
     unregister = Mock(side_effect=RuntimeError("router is unavailable"))
     killed = Mock()
     monkeypatch.setattr(engine, "unregister_from_router", unregister)
-    monkeypatch.setattr(sglang_engine_module, "kill_process_tree", killed)
+    process = engine.process
+    monkeypatch.setattr(sglang_engine_module, "stop_server_process", killed)
     with pytest.raises(RuntimeError, match="router is unavailable"):
         engine.shutdown()
     unregister.assert_called_once_with(timeout=5.0)
-    killed.assert_called_once_with(123)
+    killed.assert_called_once_with(process, timeout=engine.shutdown_timeout)
     engine.process = None  # Do not exercise the destructor with the fake pid.
 
 
@@ -807,3 +825,90 @@ def test_pd_id_cleanup_rejects_url_shared_with_another_generation(monkeypatch, s
     )
     assert not sglang_engine_module.remove_dead_router_worker("http://router:3000", old["url"], cleanup)
     assert requests.deletes == []
+
+
+@pytest.mark.parametrize("registration", ["accepted", "rejected", "lost", "unconfirmed"])
+def test_colocate_registration_confirms_or_reconciles_queued_worker(monkeypatch, sglang_engine_module, registration):
+    from unittest.mock import Mock
+
+    engine = _make_engine(sglang_engine_module)
+    engine._is_scaled_out = True
+    engine._skip_router_registration = True
+    engine.args.colocate = True
+    engine.args.rollout_external = False
+    monkeypatch.setattr(
+        sglang_engine_module.ray,
+        "get_runtime_context",
+        lambda: SimpleNamespace(get_actor_id=lambda: "elastic-actor"),
+    )
+    worker = {
+        "id": "elastic-worker",
+        "url": engine.get_url(),
+        "is_healthy": True,
+        "metadata": {"relax_actor_id": "elastic-actor"},
+    }
+    post = {
+        "accepted": Mock(return_value=_Response(202, {"worker_id": worker["id"]})),
+        "rejected": Mock(return_value=_Response(409)),
+        "lost": Mock(side_effect=ReadTimeout("accepted but response lost")),
+        "unconfirmed": Mock(return_value=_Response(504)),
+    }[registration]
+    get = Mock(return_value=_Response(200, {"workers": []}))
+    if registration in ("accepted", "lost"):
+        get.side_effect = [_Response(200, {"workers": rows}) for rows in ([], [worker], [])]
+    delete = Mock(return_value=_Response(202))
+    monkeypatch.setattr(sglang_engine_module.requests, "post", post)
+    monkeypatch.setattr(sglang_engine_module.requests, "get", get)
+    monkeypatch.setattr(sglang_engine_module.requests, "delete", delete)
+    monkeypatch.setattr(sglang_engine_module, "time", _Clock())
+
+    assert engine.register_to_router(confirm=True) is (registration == "accepted")
+    if registration == "accepted":
+        assert get.call_count == 2
+        assert engine.unregister_from_router(wait_for_removal=True)
+        delete.assert_called_once()
+        assert delete.call_args.args[0].endswith("/workers/elastic-worker")
+    elif registration == "unconfirmed":
+        assert not engine.unregister_from_router(wait_for_removal=True, timeout=1, allow_already_absent=True)
+        delete.assert_not_called()
+        get.side_effect = [_Response(200, {"workers": [worker]}), _Response(200, {"workers": []})]
+        assert engine.unregister_from_router(wait_for_removal=True, allow_already_absent=True)
+        delete.assert_called_once()
+        assert delete.call_args.args[0].endswith("/workers/elastic-worker")
+    else:
+        assert engine.unregister_from_router(wait_for_removal=True, allow_already_absent=True)
+        engine.shutdown()
+        if registration == "rejected":
+            get.assert_not_called()
+            delete.assert_not_called()
+        else:
+            assert delete.call_args.args[0].endswith("/workers/elastic-worker")
+    post.assert_called_once()
+    assert post.call_args.kwargs["json"]["labels"] == {"relax_actor_id": "elastic-actor"}
+
+
+@pytest.mark.parametrize("scaled_out,unregister", [(False, False), (True, False), (True, True)])
+def test_shutdown_controls_router_and_exit_timeout_independently(
+    monkeypatch, sglang_engine_module, scaled_out, unregister
+):
+    from unittest.mock import Mock
+
+    engine = _make_engine(sglang_engine_module)
+    engine.args.colocate = True
+    engine.args.rollout_external = False
+    engine._skip_router_registration = scaled_out
+    engine._is_scaled_out = scaled_out
+    engine._router_registration_pending = scaled_out
+    process = engine.process = Mock(pid=123)
+    remove = Mock()
+    stop = Mock()
+    monkeypatch.setattr(engine, "unregister_from_router", remove)
+    monkeypatch.setattr(sglang_engine_module, "stop_server_process", stop)
+
+    engine.shutdown(wait_for_exit=2, unregister=unregister)
+
+    if unregister:
+        remove.assert_called_once()
+    else:
+        remove.assert_not_called()
+    stop.assert_called_once_with(process, timeout=2)

@@ -163,6 +163,18 @@ async def discard_failed_generation(
 ) -> None:
     """Drain sibling requests before releasing samples that will never enter
     the training queue."""
+    from relax.utils.async_utils import finish_before_cancellation
+
+    try:
+        await finish_before_cancellation(_discard_unsent(manager, tasks, group, error), "discard-failed-generation")
+    except asyncio.CancelledError:
+        # The caller re-raises the primary error after the entire batch has settled.
+        pass
+
+
+async def _discard_unsent(
+    manager: ReplayManager, tasks: list[asyncio.Task], group: list, error: BaseException
+) -> None:
     for task in tasks:
         task.cancel()
     completed = await asyncio.gather(*tasks, return_exceptions=True)
