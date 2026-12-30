@@ -4,11 +4,14 @@
 
 import asyncio
 import json
+import pickle
 import threading
 import time
 from collections.abc import Callable, Iterable
+from copy import copy
 from dataclasses import dataclass, replace
-from functools import cached_property
+from functools import cached_property, partial
+from multiprocessing.sharedctypes import RawArray
 from numbers import Integral
 from pathlib import Path
 from typing import Any
@@ -32,8 +35,10 @@ from relax.engine.sft.dataset.multimodal import (
     has_multimodal_content,
     preprocess_multimodal,
     preprocess_multimodal_async,
+    record_preprocess_stats,
     take_preprocess_stats,
 )
+from relax.engine.sft.dataset.oversize import keep_within_sequence_limit
 from relax.engine.sft.dataset.raw_text import raw_text_concat_enabled
 from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
 from relax.utils.data.data_utils import (
@@ -42,7 +47,7 @@ from relax.utils.data.data_utils import (
     count_message_multimodal_items,
     resolve_path_plan,
 )
-from relax.utils.data.image_refs import SFT_IMAGE_REFS_FIELD
+from relax.utils.data.image_refs import SFT_BUNDLE_IMAGE_REFS, SFT_IMAGE_REFS_FIELD
 from relax.utils.data.kimi_k3 import (
     KIMI_K3_SFT_LOSS_MASK,
     KIMI_K3_SFT_REQUEST,
@@ -51,7 +56,13 @@ from relax.utils.data.kimi_k3 import (
 )
 from relax.utils.data.minimax import minimax_image_token_wrappers
 from relax.utils.data.qwen4 import qwen4_chat_encoder
-from relax.utils.data.streaming_dataset import CompositeStreamingReader, IndexManager, PrefetchBuffer, StreamingReader
+from relax.utils.data.streaming_dataset import (
+    CompositeStreamingReader,
+    IndexManager,
+    PrefetchBuffer,
+    StreamingReader,
+    read_jsonl_at,
+)
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.training.metadata_metrics import METADATA_GROUP_FIELD, build_metadata_group_encoder
@@ -580,6 +591,28 @@ def apply_oversize_strategy(
     raise ValueError(f"unknown oversize strategy: {strategy!r}")
 
 
+_worker_dataset: "SFTStreamingDataset | None" = None
+
+
+def _init_prefetch_worker(snapshot: Any) -> None:
+    global _worker_dataset
+    # Only the producer writes this anonymous buffer, before spawning the pool.
+    try:
+        _worker_dataset = pickle.loads(snapshot)
+    except Exception as exc:
+        # A locally importable tokenizer may be unavailable in the spawned interpreter.
+        logger.warning("Cannot restore SFT worker state (%s), using producer threads", type(exc).__name__)
+        _worker_dataset = None
+
+
+def _prefetch_row(idx: int, path: str, offset: int) -> tuple[ProcessedSample | None, dict[str, float]] | None:
+    if _worker_dataset is None:
+        return None  # Initialization failed. A skipped sample returns (None, stats).
+    row = read_jsonl_at(_worker_dataset, path, offset)
+    rendered = _worker_dataset._render_row(idx, row)
+    return _worker_dataset._process_rendered(rendered), take_preprocess_stats()
+
+
 class SFTStreamingDataset:
     """Lazy SFT dataset with epoch-aware shuffle and optional prefetch."""
 
@@ -731,7 +764,9 @@ class SFTStreamingDataset:
         self.index_manager = IndexManager(len(self.reader), seed=seed)
 
         self._prefetch: PrefetchBuffer | None = None
+        self._process_prefetch = False
         if prefetch_max_cached > 0:
+            self._process_prefetch = self._bind_process_prefetch()
             # SFT initializes a processor pool even for text-only datasets.
             # Actual media samples are excluded by the batch renderer.
             batch_text = (
@@ -752,7 +787,7 @@ class SFTStreamingDataset:
             logger.info(
                 f"SFTStreamingDataset: prefetch enabled "
                 f"(max_cached={prefetch_max_cached}, chunk_size={prefetch_chunk_size}, "
-                f"num_workers={prefetch_num_workers})"
+                f"num_workers={prefetch_num_workers}, process_rows={self._process_prefetch})"
             )
 
         logger.info(
@@ -760,6 +795,44 @@ class SFTStreamingDataset:
             f"capacity={self.capacity} prompt_key={self.prompt_key!r} label_key={self.label_key!r} "
             f"task_type={self.task_type!r}"
         )
+
+    def _bind_process_prefetch(self) -> bool:
+        """Keep sampling and refill in the producer. Dispatch only individual indexed rows."""
+        from relax.utils.data.processor_pool import ProcessorPool
+
+        callback = self._oversize_custom_fn
+        if callback is not None and not (
+            isinstance(callback, partial) and callback.func is keep_within_sequence_limit
+        ):
+            return False
+        if not (
+            type(self) is SFTStreamingDataset
+            and self.tokenizer is not None
+            and self.training_mode == "sft"
+            and self.task_type == "causal_lm"
+            and self._image_transport.enabled
+            and set(self.multimodal_keys or {}) == {"image"}
+            and self._sft_adapter is None
+            and self._metric_group_encoder is None
+            and type(self.reader) in (StreamingReader, CompositeStreamingReader)
+            and len(self.reader)
+            and self.reader.jsonl_location(0) is not None
+            and type(self.processor_pool) is ProcessorPool
+        ):
+            return False
+
+        # Preserve the producer tokenizer (including template overrides). Share the
+        # serialized state at spawn, without reader indexes, Ray refs or locks.
+        worker = copy(self)
+        worker.reader = worker.processor_pool = worker.index_manager = worker._error_lock = None
+        try:
+            state = pickle.dumps(worker, protocol=pickle.HIGHEST_PROTOCOL)
+            snapshot = RawArray("B", len(state))
+            memoryview(snapshot).cast("B")[:] = state
+        except Exception as exc:
+            logger.debug("Cannot share SFT worker state (%s), using producer threads", type(exc).__name__)
+            return False
+        return self.processor_pool.try_bind_worker(partial(_init_prefetch_worker, snapshot))
 
     def __len__(self) -> int:
         return len(self.reader)
@@ -1112,6 +1185,17 @@ class SFTStreamingDataset:
         the asyncio context.
         """
         try:
+            if self._process_prefetch and (location := self.reader.jsonl_location(idx)) is not None:
+                result = self.processor_pool.executor.submit(_prefetch_row, idx, *location).result()
+                if result is not None:
+                    sample, stats = result
+                    record_preprocess_stats(**stats)
+                    if sample is not None:
+                        # Avoid holding two extra shared-memory file descriptors per row until TQ put.
+                        sample.tokens = sample.tokens.clone()
+                        sample.loss_mask = sample.loss_mask.clone()
+                    return sample
+                self._process_prefetch = False
             return self._process_one(idx)
         except Exception as exc:
             logger.exception(f"SFTStreamingDataset: failed to process sample idx={idx}")
@@ -1146,6 +1230,7 @@ class SFTStreamingDataset:
         try:
             prompt_ids, mm_inputs = preprocess_multimodal(
                 rendered.sample,
+                **({"in_worker": True} if self is _worker_dataset else {}),
                 processor_pool=self.processor_pool,
                 rendered_text=rendered.rendered_text or "",
                 **({"processor_kwargs": rendered.processor_kwargs} if rendered.processor_kwargs else {}),
@@ -1159,7 +1244,11 @@ class SFTStreamingDataset:
     def _render_one(self, idx: int, *, collect_metric_groups: bool = True) -> "_RenderedSample | None":
         if self.tokenizer is None:
             raise RuntimeError("SFTStreamingDataset: tokenizer is required for _render_one")
-        row = self.reader[idx]
+        return self._render_row(idx, self.reader[idx], collect_metric_groups=collect_metric_groups)
+
+    def _render_row(
+        self, idx: int, row: dict[str, Any], *, collect_metric_groups: bool = True
+    ) -> "_RenderedSample | None":
         sample = self._canonical_sample_or_skip(idx, row)
         if sample is None:
             return None
@@ -1288,6 +1377,19 @@ class SFTStreamingDataset:
                         "add_special_tokens": False,
                     }
         image_refs, image_fallback = self._image_transport.capture(sample.images, idx, self.source_name)
+        # A rank cannot skip a corrupt image after the producer has committed the batch.
+        if (
+            image_refs
+            and Envs.RELAX_SFT_DEFER_BUNDLE_IMAGES
+            and self._invalid_multimodal_strategy == "error"
+            and self.training_mode == "sft"
+            and self._sft_adapter is None
+            and not sample.videos
+            and not sample.audios
+            and (rendered_text is not None or "input_ids" in (processor_kwargs or {}))
+            and all(ref.startswith("wdm-bundle://") for ref in image_refs)
+        ):
+            processor_kwargs = {**(processor_kwargs or {}), SFT_BUNDLE_IMAGE_REFS: image_refs}
         return _RenderedSample(
             idx=idx,
             sample=sample,

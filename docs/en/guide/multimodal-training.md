@@ -46,7 +46,7 @@ This is an argument fragment, not a complete launch command; see [SFT Training](
 
 ### How Image-Reference Transport Works
 
-The producer still runs the full processor to produce tokens, loss masks, and image grids, and performs length checks. For reconstructable images, transport replaces `pixel_values` with file references and shape metadata. Training ranks read the same files and rebuild pixels in the background.
+By default, the producer processes images, generates tokens, loss masks and image grids, and checks sequence lengths. For reconstructable images, TransferQueue carries references and shapes in place of `pixel_values`. Training ranks rebuild pixels in the background.
 
 ```text
 SFT producer                         Vision training rank
@@ -57,7 +57,7 @@ SFT producer                         Vision training rank
                                         attach pixels before training
 ```
 
-This reduces pixel transfer and overlaps rank-side reconstruction with training; it does not remove producer-side image processing. It also adds CPU work and image-storage reads on training nodes.
+References reduce pixel traffic. For WDM images with dimensions, the producer can also defer decoding to the training ranks.
 
 The consumer does not regenerate tokens or loss masks. Reconstruction currently covers the Kimi K3 SFT image path and the generic HF image processor path; pixels are replaced only when the output has a recognized `pixel_values` / `image_grid_thw` structure. Only vision ranks whose model chunks have `pre_process` capability rebuild images; other PP stages retain metadata.
 
@@ -79,12 +79,13 @@ File references must resolve to the same readable images on every training node.
 |---|---|
 | File-path string or a path-only `{"path": "..."}` object | Sends references when reconstruction conditions are met |
 | `wdm-bundle://` URI | Sends references when reconstruction conditions are met |
-| `data:image/...;base64,...`, `{"base64": "..."}`, raw bytes, or an object containing bytes | Automatically retains the sample's pixel payload |
+| `data:image/...;base64,...` as a string or a dictionary's `path` | Sends references when HF reconstruction is supported and all inline references together are smaller than the pixel tensor |
+| `{"base64": "..."}`, raw bytes, or an object containing bytes | Retains the pixel payload |
 | Bare base64 string without a data URI prefix | Interpreted as a file path, not detected as base64; use an inline format above |
 | Processor output without a reconstructable image structure | Retains the original payload |
 | Video or audio fields | Do not use this image-reference optimization; media support still depends on the model and data-processing path |
 
-Fallback applies **per sample**: if any image cannot be represented as a file reference, that sample keeps its image pixels. Other samples in the same batch can still use references. No unsupported-input policy or manual pixel-fallback switch is required.
+If any image cannot travel as a reference, the sample retains its pixels. Other samples in the same batch can still use references.
 
 File errors depend on the stage. Producer read or processing failures follow `--sft-invalid-multimodal-strategy` (`error` by default, with `skip` available). After the producer succeeds, a training-rank read failure or a rebuilt grid / pixel-shape mismatch aborts training rather than silently falling back.
 
@@ -96,7 +97,33 @@ Relax looks for `<root>/<bundle_id>/shards/<shard>.tar` in order and moves to th
 
 Each process caches up to 128 shard entries by default. Set `WDM_MEDIA_BUNDLE_SHARD_CACHE_SIZE` to a positive integer before training or in Ray's runtime `env_vars` to adjust that limit.
 
-The producer and vision ranks check the requested byte range and decode the image. The URI's `sha256` field carries metadata for offline integrity checks.
+#### Pack inline images into WDM shards
+
+Run this command from the repository root on a JSONL file or a directory of JSONL shards. Each file produces one uncompressed tar. The tool preserves image bytes, order and existing file references, and refuses to overwrite a bundle.
+
+```bash
+python -m scripts.data.pack_wdm_images ./train.jsonl /shared/bundles demo
+export WDM_MEDIA_BUNDLE_ROOTS=/shared/bundles
+export RELAX_SFT_DEFER_BUNDLE_IMAGES=1
+```
+
+**Before** (image field only, Base64 and digest abbreviated)
+
+```json
+{"images":["data:image/png;base64,..."]}
+```
+
+**After**
+
+```json
+{"images":["wdm-bundle://demo/part-00000.tar?offset=512&length=85&mime=image/png&sha256=...&w=64&h=32"]}
+```
+
+Set `--prompt-data /shared/bundles/demo/data` and use the image mapping and in-flight budget above. The converter handles images in `images` and `messages` by default. Use `--image-key` and `--prompt-key` for other column names. The URI's `sha256` supports offline integrity checks.
+
+`RELAX_SFT_DEFER_BUNDLE_IMAGES` defaults to off. For image-only media with dimensions on every WDM reference, it lets the producer call the same processor with storage-free PyTorch `meta` tensors and retain tokens, masks and grids. Missing dimensions, unsupported processors and `--sft-invalid-multimodal-strategy skip` keep producer-side decoding. When decoding is deferred, a rank read failure or shape mismatch stops training.
+
+With image references and prefetch enabled, standard SFT datasets automatically use a fresh processor pool to read and process indexed JSONL rows. The producer retains sampling, resume and batch refill. Shared pools, custom filtering callbacks and other unsupported configurations keep thread prefetch.
 
 ### Performance Observation and Troubleshooting
 

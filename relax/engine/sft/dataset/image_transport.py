@@ -10,6 +10,7 @@ from relax.utils.data.image_refs import (
     HF_PROCESSOR_IMAGE_DESCRIPTOR_KIND,
     KIMI_K3_SFT_IMAGE_DESCRIPTOR_KIND,
     SFT_HF_IMAGE_REBUILD_SUPPORTED,
+    SFT_IMAGE_REFS_FIELD,
     extract_stable_image_refs,
     split_pixel_values_from_mm_inputs,
 )
@@ -55,6 +56,12 @@ class ImageReferenceTransport:
     def split(
         self, mm_inputs: dict[str, Any] | None, rendered: _RenderedSample, source_name: str
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        if mm_inputs and SFT_IMAGE_REFS_FIELD in mm_inputs:
+            descriptor = mm_inputs.pop(SFT_IMAGE_REFS_FIELD)
+            if not self.enabled or descriptor["image_refs"] != rendered.image_refs:
+                raise ValueError(f"Unexpected deferred images for sample {rendered.idx} in {source_name!r}")
+            return mm_inputs, descriptor
+
         image_refs_descriptor = None
         hf_rebuild_supported = mm_inputs.pop(SFT_HF_IMAGE_REBUILD_SUPPORTED, False) if mm_inputs else False
         if (

@@ -46,7 +46,7 @@ Async prepack 当前要求 NCCL、THD、PP=1、CP=1、VPP 关闭，且未启用�
 
 ### 图片引用传输的工作方式
 
-Producer 仍执行完整 processor，生成 tokens、loss masks、图片 grid，并完成长度检查。对于可重建的图片，传输时用文件引用和形状元数据替换 `pixel_values`；训练 rank 在后台读取同一文件并重建像素。
+默认由 producer 处理图片、生成 token、监督掩码和图片网格并检查长度。可重建时，TQ 用图片引用和形状信息替换 `pixel_values`。训练 rank 在后台重建像素。
 
 ```text
 SFT producer                         Vision training rank
@@ -57,7 +57,7 @@ SFT producer                         Vision training rank
                                         attach pixels before training
 ```
 
-因此，这项优化减少的是像素传输量，并将 rank 侧重建与训练重叠；producer 的图片处理工作仍然存在。它也会增加训练节点的 CPU 工作和图片存储读取量。
+引用传输减少了像素传输量。对带尺寸的 WDM 图片，还可以将解码推迟到 rank 端。
 
 消费端不重新生成 tokens 或 loss masks。当前重建实现覆盖 Kimi K3 SFT 图片处理路径和通用 HF image processor 路径；只有产出可识别的 `pixel_values` / `image_grid_thw` 结构时才替换像素。模型 chunk 具有 `pre_process` 能力的 vision rank 才重建图片，其余 PP stage 保留元数据。
 
@@ -79,12 +79,13 @@ SFT producer                         Vision training rank
 |---|---|
 | 文件路径字符串，或仅含路径的 `{"path": "..."}` 对象 | 满足重建条件时传文件引用 |
 | `wdm-bundle://` URI | 满足重建条件时传文件引用 |
-| `data:image/...;base64,...`、`{"base64": "..."}`、原始 bytes 或含 bytes 的对象 | 自动保留该样本的像素 payload |
+| `data:image/...;base64,...` 字符串或字典中的 `path` | HF 可重建且内嵌引用总字节数小于像素张量时传引用 |
+| `{"base64": "..."}`、原始 bytes 或含 bytes 的对象 | 保留像素 |
 | 裸 base64 字符串，无 data URI 前缀 | 按文件路径解释，不会自动识别为 base64；应改用上面的内联格式 |
 | processor 输出不具备可重建的图片结构 | 保留原 payload |
 | 视频、音频字段 | 不使用这项图片引用优化；是否支持该媒体仍由模型和数据处理路径决定 |
 
-回退按**样本**生效：一条样本只要有图片不能表示为文件引用，就保留该样本的图片像素；同一 batch 的其他样本仍可使用引用。无需配置 unsupported 策略或手动开启像素回退。
+回退按样本生效。只要一张图片不支持引用传输，该样本就保留像素。同批其他样本仍可使用引用。
 
 文件错误要区分发生阶段：producer 读取或处理失败遵循 `--sft-invalid-multimodal-strategy`（默认 `error`，可选择 `skip`）；producer 成功后，训练 rank 读取失败，或重建出的 grid / 像素形状与描述符不一致，会报错终止训练，不会静默回退。
 
@@ -96,7 +97,33 @@ Relax 按顺序查找 `<root>/<bundle_id>/shards/<shard>.tar`，仅在分片缺�
 
 每个进程默认缓存 128 个分片条目。启动前导出 `WDM_MEDIA_BUNDLE_SHARD_CACHE_SIZE`，或将它写入 Ray 运行时环境的 `env_vars`，即可用正整数调整上限。
 
-Producer 和 vision rank 检查读图的字节范围并解码图片。URI 中的 `sha256` 字段作为离线完整性校验的元数据。
+#### 将内嵌图片转换为 WDM 引用
+
+在仓库根目录执行以下命令。输入可以是单个 JSONL 文件或包含 JSONL 分片的目录。每个文件生成一个未压缩 tar，保留图片原始字节和顺序。已有文件引用保持不变，已存在的图包不会被覆盖。
+
+```bash
+python -m scripts.data.pack_wdm_images ./train.jsonl /shared/bundles demo
+export WDM_MEDIA_BUNDLE_ROOTS=/shared/bundles
+export RELAX_SFT_DEFER_BUNDLE_IMAGES=1
+```
+
+**转换前**（仅展示图片字段，省略 Base64 和摘要）
+
+```json
+{"images":["data:image/png;base64,..."]}
+```
+
+**转换后**
+
+```json
+{"images":["wdm-bundle://demo/part-00000.tar?offset=512&length=85&mime=image/png&sha256=...&w=64&h=32"]}
+```
+
+训练时设置 `--prompt-data /shared/bundles/demo/data`，沿用上方图片列和在途步数配置。工具默认处理 `images` 和 `messages` 中的图片，列名可通过 `--image-key` 和 `--prompt-key` 指定。URI 中的 `sha256` 用于离线核验。
+
+`RELAX_SFT_DEFER_BUNDLE_IMAGES` 默认关闭。开启后，若样本仅含带宽高的 WDM 图片，producer 尝试用无像素存储的 PyTorch `meta` 张量调用原 processor，照常生成 token、掩码和网格。缺少尺寸、processor 不兼容或启用 `--sft-invalid-multimodal-strategy skip` 时仍由 producer 读图。延迟解码时，rank 读图失败或形状不匹配会终止训练。
+
+开启图片引用传输和预取后，标准 SFT 数据集会自动用新建的 processor 进程池读取和处理带行索引的 JSONL。采样、断点恢复和跳过样本后的补齐仍由 producer 管理。共享进程池、外部过滤回调等不兼容场景沿用线程预取。
 
 ### 性能观察与排查
 

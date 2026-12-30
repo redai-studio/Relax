@@ -25,6 +25,12 @@ _PREPROCESS_STATS = {"samples": 0, "pool_s": 0.0}
 _PREPROCESS_STATS_LOCK = threading.Lock()
 
 
+def record_preprocess_stats(samples: int, pool_s: float) -> None:
+    with _PREPROCESS_STATS_LOCK:
+        _PREPROCESS_STATS["samples"] += samples
+        _PREPROCESS_STATS["pool_s"] += pool_s
+
+
 def take_preprocess_stats() -> dict[str, float]:
     """Read and reset the accumulated preprocessing split."""
     with _PREPROCESS_STATS_LOCK:
@@ -64,6 +70,7 @@ def preprocess_multimodal(
     sample: CanonicalSample,
     *,
     processor_pool,
+    in_worker: bool = False,
     rendered_text: str = "",
     processor_kwargs: dict[str, Any] | None = None,
 ) -> tuple[Any | None, dict[str, Any] | None]:
@@ -82,14 +89,15 @@ def preprocess_multimodal(
 
     Args:
         sample: CanonicalSample.
-        processor_pool: Required when sample has any media; raises otherwise.
+        processor_pool: Pool for media preprocessing outside a worker.
+        in_worker: Process inline when the entire row already runs in a pool worker.
         rendered_text: The full chat-template-rendered text (the processor
             needs the text alongside the media to expand placeholders).
         processor_kwargs: Extra kwargs for the underlying HF processor.
     """
     if not has_multimodal_content(sample):
         return None, None
-    if processor_pool is None:
+    if processor_pool is None and not in_worker:
         raise ValueError(
             "preprocess_multimodal: sample has multimodal content but "
             "processor_pool is None. Pass an instance of "
@@ -98,16 +106,15 @@ def preprocess_multimodal(
     from relax.utils.data.processor_pool import MediaLoadError, process_sample_from_paths_in_worker
 
     pool_started = time.perf_counter()
-    future = processor_pool.executor.submit(
-        process_sample_from_paths_in_worker, rendered_text, sample_media_paths(sample), processor_kwargs or {}
-    )
+    args = (rendered_text, sample_media_paths(sample), processor_kwargs or {})
     try:
-        result = future.result()
+        if in_worker:
+            result = process_sample_from_paths_in_worker(*args)
+        else:
+            result = processor_pool.executor.submit(process_sample_from_paths_in_worker, *args).result()
     except MediaLoadError as exc:
         raise _media_load_failure(sample, exc) from exc
-    with _PREPROCESS_STATS_LOCK:
-        _PREPROCESS_STATS["samples"] += 1
-        _PREPROCESS_STATS["pool_s"] += time.perf_counter() - pool_started
+    record_preprocess_stats(1, time.perf_counter() - pool_started)
     return result
 
 

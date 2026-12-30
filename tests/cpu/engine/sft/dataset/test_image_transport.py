@@ -78,7 +78,7 @@ def _write_image_rows(path: Path) -> None:
     )
 
 
-def _make_image_ref_dataset(path: Path) -> SFTStreamingDataset:
+def _make_image_ref_dataset(path: Path, *, invalid_multimodal_strategy: str = "error") -> SFTStreamingDataset:
     return SFTStreamingDataset(
         path=str(path),
         tokenizer=_FakeTokenizer(),
@@ -90,6 +90,7 @@ def _make_image_ref_dataset(path: Path) -> SFTStreamingDataset:
         seed=42,
         prefetch_max_cached=0,
         image_preprocess_on_rank=True,
+        invalid_multimodal_strategy=invalid_multimodal_strategy,
     )
 
 
@@ -274,3 +275,82 @@ def test_kimi_k3_keeps_pixels_even_when_inline_image_is_smaller():
     result, descriptor = transport.split(inputs, rendered, "test")
     assert descriptor is None
     assert result["pixel_values"] is pixels
+
+
+def test_bundle_image_transport_defers_reads_and_preserves_rank_pixels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    from PIL import Image
+    from transformers import Qwen2VLImageProcessor
+
+    from relax.utils.data import image_rebuild, processor_pool
+    from relax.utils.multimodal.config import MultimodalConfig
+    from scripts.data.pack_wdm_images import pack_dataset
+
+    class Processor:
+        image_processor = Qwen2VLImageProcessor(patch_size=14, merge_size=2)
+
+        def __call__(self, text, images):
+            return {"input_ids": [[1, 2, 3]], **self.image_processor(images=images, return_tensors="pt")}
+
+    def image(size, color):
+        import base64
+
+        data = BytesIO()
+        Image.new("RGB", size, color).save(data, "PNG")
+        return "data:image/png;base64," + base64.b64encode(data.getvalue()).decode()
+
+    source = tmp_path / "rows.jsonl"
+    _write_jsonl(
+        source,
+        [
+            {
+                "messages": [
+                    {"role": "user", "content": "<image><image>Describe."},
+                    {"role": "assistant", "content": "A"},
+                ],
+                "images": [image((97, 49), "green"), image((64, 169), "blue")],
+            }
+        ],
+    )
+    view = pack_dataset(source, tmp_path, "demo")
+    monkeypatch.setenv("WDM_MEDIA_BUNDLE_ROOTS", str(tmp_path))
+    monkeypatch.setattr(processor_pool, "_worker_processor", Processor())
+    monkeypatch.setattr(processor_pool, "_worker_multimodal_config", MultimodalConfig(image_max_token_num=8))
+    monkeypatch.setattr(image_rebuild, "_worker_threads_limited", True)
+    short = torch.tensor([1, 2, 3]), torch.tensor([0, 0, 1])
+    with (
+        ThreadPoolExecutor(max_workers=1) as executor,
+        patch("relax.engine.sft.dataset.streaming.render_with_loss_mask", return_value=short),
+        patch("relax.engine.sft.dataset.streaming.render_to_text", return_value="rendered"),
+    ):
+        ds = _make_image_ref_dataset(view / source.name)
+        ds.processor_pool = SimpleNamespace(executor=executor)
+        monkeypatch.setenv("RELAX_SFT_DEFER_BUNDLE_IMAGES", "0")
+        baseline = ds.get_batch_in_order(0, 1)[0]
+        refs = baseline.image_refs_descriptor["image_refs"]
+        _, eager = processor_pool.process_sample_from_paths_in_worker("rendered", {"image": refs}, {})
+        monkeypatch.setenv("RELAX_SFT_DEFER_BUNDLE_IMAGES", "1")
+        monkeypatch.setenv("WDM_MEDIA_BUNDLE_ROOTS", str(tmp_path / "unmounted"))
+        deferred = ds.get_batch_in_order(0, 1)[0]
+        ds.stop()
+
+        # With skip enabled the producer must still detect missing images before committing the row.
+        skip = _make_image_ref_dataset(view / source.name, invalid_multimodal_strategy="skip")
+        skip.processor_pool = SimpleNamespace(executor=executor)
+        assert skip.get_batch_in_order(0, 1) == []
+        skip.stop()
+        monkeypatch.setenv("WDM_MEDIA_BUNDLE_ROOTS", str(tmp_path))
+
+    assert deferred.image_refs_descriptor is not None
+    assert deferred.image_refs_descriptor == baseline.image_refs_descriptor
+    assert torch.equal(deferred.tokens, baseline.tokens)
+    assert torch.equal(deferred.loss_mask, baseline.loss_mask)
+    assert set(deferred.multimodal_train_inputs) == {"image_grid_thw"}
+    rebuilt, _ = image_rebuild.build_image_features_in_worker(deferred.image_refs_descriptor)
+    assert torch.equal(rebuilt["image_grid_thw"], deferred.multimodal_train_inputs["image_grid_thw"])
+    assert torch.equal(rebuilt["pixel_values"], eager["pixel_values"])

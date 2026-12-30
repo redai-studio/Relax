@@ -20,6 +20,8 @@ Input path optimization:
 """
 
 import os
+import threading
+from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from typing import Any
 
@@ -28,7 +30,13 @@ import torch
 import torch.multiprocessing as mp
 from PIL import Image
 
-from relax.utils.data.image_refs import SFT_HF_IMAGE_REBUILD_SUPPORTED
+from relax.utils.data.image_refs import (
+    HF_PROCESSOR_IMAGE_DESCRIPTOR_KIND,
+    SFT_BUNDLE_IMAGE_REFS,
+    SFT_HF_IMAGE_REBUILD_SUPPORTED,
+    SFT_IMAGE_REFS_FIELD,
+    build_image_ref_descriptor,
+)
 from relax.utils.data.kimi_k3 import KIMI_K3_SFT_REQUEST, process_kimi_k3_sft_images
 from relax.utils.data.processing_utils import (
     adapt_processor_kwargs,
@@ -41,7 +49,14 @@ from relax.utils.data.processing_utils import (
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.multimodal.config import MultimodalConfig
-from relax.utils.multimodal.image_utils import fetch_image, resize_qwen_vl_extreme_aspect_ratio
+from relax.utils.multimodal.image_utils import (
+    fetch_image,
+    get_resize_height_width,
+    has_extreme_aspect_ratio,
+    image_resize_limits,
+    resize_qwen_vl_extreme_aspect_ratio,
+)
+from relax.utils.multimodal.media_bundle import parse_bundle_image
 
 
 logger = get_logger(__name__)
@@ -59,6 +74,7 @@ def _init_worker(
     model_path: str,
     trust_remote_code: bool,
     multimodal_config: MultimodalConfig | None,
+    setup: list[Callable[[], None]] | None = None,
 ) -> None:
     """Initialize the HuggingFace processor in each worker process (called
     once)."""
@@ -74,6 +90,8 @@ def _init_worker(
         logger.debug(f"Could not cap torch intra-op threads in pool worker: {exc}")
     _worker_processor = load_processor(model_path, trust_remote_code=trust_remote_code)
     _worker_multimodal_config = multimodal_config
+    for initialize in setup or ():
+        initialize()
     logger.info(f"ProcessorPool worker initialized (pid={os.getpid()})")
 
 
@@ -197,6 +215,66 @@ def _load_media_for_worker(
     return loaded
 
 
+def _try_bundle_metadata(
+    text: str, refs: list[str], processor_kwargs: dict[str, Any]
+) -> tuple[list[int], dict[str, Any]] | None:
+    """Let the processor expand placeholders using shapes, without loading pixels."""
+    processor = get_worker_processor()
+    image_processor = getattr(processor, "image_processor", None)
+    patch_size = getattr(image_processor, "patch_size", None)
+    config = _worker_multimodal_config
+    if (
+        config is None
+        or not callable(image_processor)
+        or not isinstance(patch_size, int)
+        or patch_size <= 0
+        or hasattr(processor, "media_processor")
+        or getattr(processor, "relax_uses_native_image_size", False)
+        or getattr(processor, "relax_image_mode_before_ipc", None)
+    ):
+        return None
+
+    alignment, min_pixels, max_pixels = image_resize_limits(patch_size, config)
+    if max_pixels < min_pixels:
+        return None
+    images = []
+    for ref in refs:
+        size = parse_bundle_image(ref).size
+        if size is None:
+            return None
+        width, height = size
+        if has_extreme_aspect_ratio(height, width):
+            return None  # Preserve processor-specific aspect ratio handling.
+        height, width = get_resize_height_width(None, height, width, alignment, max_pixels, min_pixels)
+        if min(height, width) <= 0:
+            return None
+        images.append(torch.empty((3, height, width), dtype=torch.uint8, device="meta"))
+
+    # PIL-only processors and operators that inspect pixel values need the normal path.
+    try:
+        output = processor(text=text, **adapt_processor_kwargs(processor, {"images": images}, processor_kwargs))
+    except (TypeError, ValueError, RuntimeError, AttributeError, AssertionError, ImportError) as exc:
+        logger.debug("Processor needs decoded bundle images: %s", type(exc).__name__)
+        return None
+    if not hasattr(output, "keys") or set(output) - {"input_ids", "attention_mask", "pixel_values", "image_grid_thw"}:
+        return None
+    pixels = output.get("pixel_values")
+    grid = output.get("image_grid_thw")
+    if (
+        not isinstance(pixels, torch.Tensor)
+        or not pixels.is_meta
+        or not isinstance(grid, torch.Tensor)
+        or grid.device.type != "cpu"
+        or grid.shape != (len(refs), 3)
+        or output.get("input_ids") is None
+        or getattr(output["input_ids"], "is_meta", False)
+    ):
+        return None
+    # Only CPU metadata can cross the worker boundary. Rank rebuild validates both shapes.
+    descriptor = build_image_ref_descriptor(refs, pixels, grid, HF_PROCESSOR_IMAGE_DESCRIPTOR_KIND)
+    return extract_processor_input_ids(output), {"image_grid_thw": grid, SFT_IMAGE_REFS_FIELD: descriptor}
+
+
 def process_sample_from_paths_in_worker(
     text: str,
     media_paths: dict[str, list[Any]],
@@ -212,6 +290,13 @@ def process_sample_from_paths_in_worker(
         MediaLoadError: A referenced media file could not be read (the dataset
             maps this to its invalid-multimodal skip policy).
     """
+    if SFT_BUNDLE_IMAGE_REFS in processor_kwargs:
+        processor_kwargs = processor_kwargs.copy()
+        refs = processor_kwargs.pop(SFT_BUNDLE_IMAGE_REFS)
+        metadata = _try_bundle_metadata(text, refs, processor_kwargs)
+        if metadata is not None:
+            return metadata
+
     media = _load_media_for_worker(media_paths, use_audio_in_video=processor_kwargs.get("use_audio_in_video", False))
     if "images" in media:
         # Array IPC discards palettes and CMYK mode. Convert before dropping PIL metadata.
@@ -381,19 +466,31 @@ class ProcessorPool:
             pool_size = min(16, os.cpu_count() or 8)
 
         ctx = mp.get_context("spawn")
+        self._setup_lock = threading.Lock()
+        self._setup: list[Callable[[], None]] | None = []
         self._pool = ProcessPoolExecutor(
             max_workers=pool_size,
             mp_context=ctx,
             initializer=_init_worker,
-            initargs=(model_path, trust_remote_code, multimodal_config),
+            initargs=(model_path, trust_remote_code, multimodal_config, self._setup),
         )
         self._pool_size = pool_size
         logger.info(f"ProcessorPool created with {pool_size} workers (spawn context)")
+
+    def try_bind_worker(self, setup: Callable[[], None]) -> bool:
+        """Bind one dataset before any worker starts. Shared or warm pools keep their existing setup."""
+        with self._setup_lock:
+            if self._setup is None or self._setup:
+                return False
+            self._setup.append(setup)
+            return True
 
     @property
     def executor(self) -> ProcessPoolExecutor:
         """The underlying ProcessPoolExecutor, for use with
         loop.run_in_executor()."""
+        with self._setup_lock:
+            self._setup = None  # The executor retains the original setup list in initargs.
         return self._pool
 
     def shutdown(self, wait: bool = True) -> None:
