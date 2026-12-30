@@ -131,13 +131,15 @@ class LoopAttention(nn.Module):
 
 
 class LoopLayer(nn.Module):
-    def __init__(self, c: GlmLoopTextConfig, layer_id: int, prefix: str) -> None:
+    def __init__(
+        self, c: GlmLoopTextConfig, layer_id: int, prefix: str, stream: torch.cuda.Stream | None = None
+    ) -> None:
         super().__init__()
         self.input_layernorm = RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
         self.self_attn = LoopAttention(c, layer_id)
         self.post_attention_layernorm = RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
         if c.mlp_layer_types[layer_id] == "sparse":
-            self.mlp = DeepseekV2MoE(c, layer_id, prefix=prefix)
+            self.mlp = DeepseekV2MoE(c, layer_id, prefix=prefix, alt_stream=stream)
         else:
             self.mlp = DeepseekV2MLP(c.hidden_size, c.intermediate_size, c.hidden_act, prefix=prefix)
 
@@ -151,7 +153,9 @@ class LoopModel(nn.Module):
         self.start = c.loop_prelude_layers
         self.end = self.start + c.loop_layers
         self.embed_tokens = VocabParallelEmbedding(c.vocab_size, c.hidden_size)
-        self.layers = nn.ModuleList(LoopLayer(c, i, f"{prefix}.layers.{i}.mlp") for i in range(self.end_layer))
+        # SGLang overlaps the shared expert with routed experts during decode graph capture.
+        stream = torch.cuda.Stream() if torch.cuda.is_available() else None
+        self.layers = nn.ModuleList(LoopLayer(c, i, f"{prefix}.layers.{i}.mlp", stream) for i in range(self.end_layer))
         self.route_columns = [
             routing_columns(i, self.start, c.loop_layers, self.end_layer) for i in range(self.end_layer)
         ]
