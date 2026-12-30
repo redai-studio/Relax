@@ -20,9 +20,7 @@ The Megatron patch supports `nvidia-resiliency-ext` 0.4.1 builds without `__vers
 
 The NPU image installs `megatron-energon==7.2.2` and `multi-storage-client==0.25.0` with MindSpeed-Bridge. These releases support `psutil==6.0.0` and `filelock==3.32.7` without changes to package metadata.
 
-The image applies one patch to [SGLang at 9b4f4d02](https://github.com/fishAndShrimp/sglang/tree/9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8) after installing the editable package.
-
-The four [sgl-kernel-npu wheels at 2415c348](https://github.com/sgl-project/sgl-kernel-npu/tree/2415c348f5b1dbbd603acc07a42e19c150e2175b) share a checkout. Each builder copies only its inputs from the patched tree. DeepEP takes `build.sh`, TorchMemorySaver takes `contrib/torch_memory_saver/`, and SGL Kernel takes `python/sgl_kernel_npu/`. The attentions wheel uses the unmodified checkout. When patching a new path, update the path check in `sgl_kernel_patched` and the corresponding builder's `COPY` together.
+The image applies one patch to [SGLang at 9b4f4d02](https://github.com/fishAndShrimp/sglang/tree/9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8) after installing the editable package and one patch to [sgl-kernel-npu at 2415c348](https://github.com/sgl-project/sgl-kernel-npu/tree/2415c348f5b1dbbd603acc07a42e19c150e2175b).
 
 The pinned SGLang fork adds 22 commits to [upstream `21ef22b4`](https://github.com/sgl-project/sglang/commit/21ef22b439ad573d7c0ead8cd38dc6b8bfdcb179). The NPU image assigns `1.0.0.dev0+g9b4f4d02` to this untagged snapshot. **Prefill/decode (PD) disaggregation is currently unsupported in this NPU image.**
 
