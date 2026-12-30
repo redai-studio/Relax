@@ -688,8 +688,8 @@ def format_effective_config() -> str:
 
 
 def validate_env(extra_env: Mapping[str, str] | None = None) -> None:
-    """Check the environment at startup. Two problems, deliberately handled
-    with different severities.
+    """Check the environment at startup. Removed selective logits options
+    require migration. For other variables:
 
     1. A *declared* variable whose value cannot be parsed raises. Resolution is
        lazy, so a bad value would otherwise surface at an arbitrary later point
@@ -717,6 +717,10 @@ def validate_env(extra_env: Mapping[str, str] | None = None) -> None:
     environment: dict[str, str] = dict(os.environ)
     if extra_env:
         environment.update({str(key): str(value) for key, value in extra_env.items()})
+
+    for name in ("RELAX_SFT_SELECTIVE_LOGITS", "RELAX_RL_SELECTIVE_LOGITS"):
+        if name in environment:
+            raise ValueError(f"{name} has been removed. Use RELAX_SELECTIVE_LOGITS instead.")
 
     # Parse declared variables first, so that reading the settings below cannot
     # itself raise an unreported error.

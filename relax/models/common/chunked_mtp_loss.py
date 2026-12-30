@@ -19,6 +19,7 @@ from torch.utils.checkpoint import checkpoint
 from relax.models.common.mtp_metrics import mtp_tracker_parameters
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
+from relax.utils.training import projection_chunk_size
 from relax.utils.training.fused_ce import ce_implementation, te_cross_entropy
 from relax.utils.training.packing_metrics import record_head_rows
 
@@ -368,8 +369,8 @@ def _resolve_chunk_size() -> int:
 
         rows = get_args().log_probs_chunk_size
     except (ImportError, AssertionError):
-        return 1024
-    return rows if rows > 0 else 1024
+        rows = -1
+    return projection_chunk_size(rows)
 
 
 def _chunked_mtp_enabled(args=None) -> bool:

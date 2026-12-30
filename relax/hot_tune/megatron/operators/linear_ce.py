@@ -7,8 +7,8 @@ from typing import Any
 
 import torch
 
-from relax.engine.sft.runtime import sft_projection_chunk_size
 from relax.hot_tune.protocol import PreparedUpdate, UpdatePlan
+from relax.utils.training import projection_chunk_size
 
 from .bindings import prepare_bindings
 from .ce import RuntimeCrossEntropy
@@ -44,7 +44,7 @@ class RuntimeLinearCrossEntropy(RuntimeCrossEntropy):
         # have reported a successful load. Live training supplies the real group.
         with torch.enable_grad():
             weight = self.head.weight.detach().clone().requires_grad_(True)
-            for rows in sorted({128, sft_projection_chunk_size(self.args)}):
+            for rows in sorted({128, projection_chunk_size(self.args.log_probs_chunk_size)}):
                 x = torch.full((rows, 1, weight.shape[-1]), 0.015625, device=weight.device, dtype=weight.dtype)
                 x.requires_grad_(True)
                 labels = torch.arange(rows, device=weight.device) % weight.shape[0]
@@ -72,7 +72,7 @@ class RuntimeLinearCERegion(RuntimeLinearCrossEntropy):
         builder = getattr(module, "build", None)
         if not callable(builder):
             raise ValueError("Linear CE region artifact must define build(weight, rows, level)")
-        base_rows = sft_projection_chunk_size(self.args)
+        base_rows = projection_chunk_size(self.args.log_probs_chunk_size)
         choose_rows = getattr(module, "chunk_rows", None)
         rows = choose_rows(base_rows, self.level) if choose_rows else base_rows
         if type(rows) is not int or not base_rows <= rows <= max(base_rows, 4096):

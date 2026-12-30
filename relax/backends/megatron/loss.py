@@ -20,7 +20,6 @@ from relax.backends.megatron.tracing_utils import prepare_advantage_results
 from relax.engine.sft.runtime import (
     is_embedding_sft_mode,
     is_sft_mode,
-    sft_projection_chunk_size,
     should_use_sft_chunked,
 )
 from relax.utils import tracing
@@ -37,6 +36,7 @@ from relax.utils.opd.opd_utils import (
 )
 from relax.utils.replay import capture_hooks
 from relax.utils.tracing.advantage import record_deferred_advantage_results
+from relax.utils.training import projection_chunk_size
 from relax.utils.training.dataset_metrics import dataset_loss_sums, finalize_dataset_loss_metrics
 from relax.utils.training.fused_ce import ce_implementation, te_cross_entropy
 from relax.utils.training.metadata_metrics import (
@@ -549,7 +549,7 @@ def _score_policy_responses(
         args=args,
         lm_head_forward=lm_head_forward,
         tp_group=tp_group,
-        chunk_size=args.log_probs_chunk_size if args.log_probs_chunk_size > 0 else 1024,
+        chunk_size=projection_chunk_size(args.log_probs_chunk_size),
         recompute=True,
         with_entropy=with_entropy,
         with_entropy_grad=with_entropy_grad,
@@ -604,7 +604,7 @@ def _score_sft_responses(
             raise ValueError("Chunked SFT recomputation requires deferred head-bucket sync for gradient overlap")
         if getattr(args, "defer_embedding_wgrad_compute", False):
             raise ValueError("Chunked SFT recomputation requires deferred embedding wgrad off")
-    sft_chunk_size = sft_projection_chunk_size(args)
+    sft_chunk_size = projection_chunk_size(args.log_probs_chunk_size)
 
     res = {"log_probs": []}
     if gather_topk_token_ids is not None:
