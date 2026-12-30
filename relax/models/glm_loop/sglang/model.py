@@ -6,6 +6,7 @@ from typing import Any
 
 import torch
 from fast_hadamard_transform import hadamard_transform
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention import vision_utils
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.layers.layernorm import RMSNorm
@@ -18,7 +19,7 @@ from sglang.srt.models.deepseek_v2 import DeepseekV2MLP, DeepseekV2MoE
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration, Glm5NextVisionModel
 from sglang.srt.multimodal.processors.glm4v import Glm4vImageProcessor
 from sglang.srt.runtime_context import get_mm, get_parallel
-from sglang.srt.utils.common import LazyValue, add_prefix
+from sglang.srt.utils.common import LazyValue
 from torch import Tensor, nn
 
 from relax.models.glm_loop.config import GlmLoopConfig, GlmLoopTextConfig
@@ -26,6 +27,12 @@ from relax.models.glm_loop.loop import mrope_axes, run_loop
 from relax.models.glm_loop.sglang.attention import attend, decode_slots, rotate, select_prefix, select_slots
 from relax.models.glm_loop.sglang.cache import register_loop_pool
 from relax.models.glm_loop.sglang.decode import sparse_decode
+
+
+try:
+    from sglang.srt.layers.utils.common import add_prefix
+except ImportError:  # SGLang 0.5.21
+    from sglang.srt.utils.common import add_prefix
 
 
 class Indexer(nn.Module):
@@ -225,7 +232,12 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration):
         self.encoder_only = self.language_only = self.capture_aux_hidden_states = False
         self.is_mrope_enabled = True
         self.fuse_qkv_a_proj = False
-        self.determine_num_fused_shared_experts()
+        if hasattr(self, "determine_num_fused_shared_experts"):  # SGLang 0.5.21
+            self.determine_num_fused_shared_experts()
+        else:
+            from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
+
+            self.num_fused_shared_experts = get_num_fused_shared_experts()
         get_attn_tp_context().init_context(c.q_lora_rank, False, False)
         self.loop_region_gate_1_0 = nn.Linear(c.hidden_size, 1)
         self.loop_region_gate_1_1 = nn.Linear(c.hidden_size, 1)
@@ -255,6 +267,28 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration):
 
 class GlmLoopProcessor(Glm4vImageProcessor):
     models = [GlmLoopForConditionalGeneration]
+
+    async def process_and_combine_mm_data_async(
+        self, base_output: Any, mm_tokens: Any, **kwargs: Any
+    ) -> tuple[list[Any], Tensor, Any]:
+        items, ids, features = await super().process_and_combine_mm_data_async(base_output, mm_tokens, **kwargs)
+        # SGLang can expand the original image prompt IDs while keeping the HF retokenization mask.
+        mask = getattr(features, "attention_mask", None)
+        if (
+            envs.SGLANG_MM_AVOID_RETOKENIZE.get()
+            and isinstance(base_output.input_ids, list)
+            and base_output.images
+            and not base_output.videos
+            and not base_output.audios
+            and mask is not None
+            and mask.ndim == 2
+            and mask.size(0) == 1
+            and mask.size(1) != ids.numel()
+        ):
+            if not bool((mask == 1).all()):
+                raise ValueError("GLM image prompt has a misaligned padded attention mask")
+            features["attention_mask"] = mask.new_ones((1, ids.numel()))
+        return items, ids, features
 
 
 EntryClass = GlmLoopForConditionalGeneration

@@ -3,7 +3,7 @@
 #
 # GLM-5.4 BF16 multimodal GRPO with a frozen vision tower and projection.
 # The 128-GPU layout trains all 78 layers. Run on an existing
-# Ray cluster with the GLM-5 Hybrid Megatron Bridge, TileLang, DeepEP and SGLang 0.5.21.
+# Ray cluster with the GLM-5 Hybrid Megatron Bridge, TileLang, DeepEP and SGLang.
 # MODEL_DIR=... DATA_DIR=... SAVE_DIR=... RAY_JOBS_ADDRESS=... NUM_ROLLOUT=20 SAVE_INTERVAL=20 \
 #   bash scripts/training/multimodal/run-glm5.4-bf16-128xgpu.sh
 # On TCP-only clusters set NCCL_IB_DISABLE=1, GLOO_SOCKET_IFNAME and NCCL_SOCKET_IFNAME.
@@ -20,32 +20,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${RAY_JOBS_ADDRESS:?Set RAY_JOBS_ADDRESS to the Ray Jobs HTTP URL}"
 HF_CHECKPOINT="${MODEL_DIR}${MODEL_NAME:+/${MODEL_NAME}}"
 TRAIN_FILE="${TRAIN_FILE:-train.jsonl}"
-# The 64-GPU entrypoint keeps the original reduced-depth layout.
-if [[ "${GLM54_REDUCED:-0}" == 1 ]]; then
-    EXP_NAME="${EXP_NAME:-glm5.4-bf16-grpo}"
-    gpus=64
-    tp=4
-    ep=32
-    offload=0.66
-    engine_args=(
-        --rollout-num-gpus-per-engine 8
-        --sglang-mem-fraction-static 0.65
-    )
-else
-    EXP_NAME="${EXP_NAME:-glm5.4-bf16-full-grpo}"
-    gpus=128
-    tp=16
-    ep=128
-    offload=1.0
-    engine_args=(
-        --rollout-num-gpus-per-engine 32
-        --sglang-ep-size 32
-        --sglang-moe-runner-backend triton
-        # The vision encoder has only 16 attention heads.
-        --sglang-mm-enable-dp-encoder
-        --sglang-mem-fraction-static 0.82
-    )
-fi
+EXP_NAME="${EXP_NAME:-glm5.4-bf16-full-grpo}"
 
 if [[ ! -f "${DATA_DIR}/${TRAIN_FILE}" ]]; then
     echo "Missing training data: ${DATA_DIR}/${TRAIN_FILE}" >&2
@@ -100,7 +75,7 @@ CKPT_ARGS=(
     --ckpt-format torch_dist
 )
 # Short benchmarks can skip both native and HF checkpoint writes.
-if [[ "${SAVE_INTERVAL:-20}" != 0 || "${GLM54_REDUCED:-0}" == 1 ]]; then
+if [[ "${SAVE_INTERVAL:-20}" != 0 ]]; then
     CKPT_ARGS+=(
         --load "${SAVE_DIR}/${EXP_NAME}/native"
         --save "${SAVE_DIR}/${EXP_NAME}/native"
@@ -148,7 +123,12 @@ ROLLOUT_ARGS=(
 )
 
 SGLANG_ARGS=(
-    "${engine_args[@]}"
+    --rollout-num-gpus-per-engine 32
+    --sglang-ep-size 32
+    --sglang-moe-runner-backend triton
+    # The vision encoder has only 16 attention heads.
+    --sglang-mm-enable-dp-encoder
+    --sglang-mem-fraction-static 0.82
     --sglang-external-model-package relax.models.glm_loop.sglang
     --sglang-load-format dummy
     --sglang-dtype bfloat16
@@ -168,14 +148,14 @@ PERF_ARGS=(
     --train-env-vars "${TRAIN_ENV_VARS}"
     --distributed-timeout-minutes 120
     --bf16
-    --tensor-model-parallel-size "${tp}"
+    --tensor-model-parallel-size 16
     --sequence-parallel
     # Both backward passes through the recurrent layers must add to main_grad.
     --disable-parameter-transpose-cache
     --pipeline-model-parallel-size 1
     --context-parallel-size 1
     --cp-comm-type allgather
-    --expert-model-parallel-size "${ep}"
+    --expert-model-parallel-size 128
     --expert-tensor-parallel-size 1
     --moe-router-fusion
     "${DISPATCH_ARGS[@]}"
@@ -203,7 +183,7 @@ OPTIMIZER_ARGS=(
     --adam-eps 1e-8
     --clip-grad 1.0
     --chunked-optimizer-state-offload
-    --optimizer-state-offload-fraction "${offload}"
+    --optimizer-state-offload-fraction 1.0
     --optimizer-state-offload-chunk-size-mb 192
     --use-precision-aware-optimizer
     --main-grads-dtype fp32
@@ -216,7 +196,7 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} \
     ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
     --runtime-env-json="${RUNTIME_ENV_JSON}" \
     -- python3 -m relax.entrypoints.train \
-    --resource "{\"actor\":[1,${gpus}],\"rollout\":[1,${gpus}]}" \
+    --resource "{\"actor\":[1,128],\"rollout\":[1,128]}" \
     --colocate \
     --max-staleness 0 \
     --num-gpus-per-node 8 \

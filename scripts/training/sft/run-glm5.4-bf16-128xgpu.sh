@@ -20,27 +20,15 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${RAY_JOBS_ADDRESS:?Set RAY_JOBS_ADDRESS to the Ray Jobs HTTP URL}"
 HF_CHECKPOINT="${MODEL_DIR}${MODEL_NAME:+/${MODEL_NAME}}"
 TRAIN_FILE="${TRAIN_FILE:-train.jsonl}"
-pp=1
-# The 64-GPU entrypoint keeps the original reduced-depth layout.
-if [[ "${GLM54_REDUCED:-0}" == 1 ]]; then
-    EXP_NAME="${EXP_NAME:-glm5.4-bf16-sft}"
-    gpus=64
-    tp=4
-    ep=32
-    offload=0.66
-elif [[ "${GLM54_PP3:-0}" == 1 ]]; then
+
+if [[ "${GLM54_PP3:-0}" == 1 ]]; then
     EXP_NAME="${EXP_NAME:-glm5.4-bf16-full-sft-pp3}"
     gpus=96
-    tp=8
-    pp=3
-    ep=32
-    offload=1.0
+    export TP_SIZE=8 PP_SIZE=3 EP_SIZE=32
 else
     EXP_NAME="${EXP_NAME:-glm5.4-bf16-full-sft}"
     gpus=128
-    tp=16
-    ep=128
-    offload=1.0
+    export TP_SIZE=16 PP_SIZE=1 EP_SIZE=128
 fi
 
 if [[ ! -f "${DATA_DIR}/${TRAIN_FILE}" ]]; then
@@ -60,29 +48,13 @@ source "${SCRIPT_DIR}/../glm5.4-network.sh"
 
 TRAIN_ENV_VARS='{"PYTORCH_CUDA_ALLOC_CONF":"expandable_segments:True","TORCHINDUCTOR_COMPILE_THREADS":"1"}'
 
-if [[ "$pp" == 3 ]]; then
-    TRAIN_ENV_VARS=$(cat <<EOF
-{
-    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-    "TORCHINDUCTOR_COMPILE_THREADS": "1",
-    "RELAX_GLM54_CHECKPOINT_CPU_OFFLOAD": "1",
-    "RELAX_GLM54_DSA_QUERY_SPLIT": "1",
-    "RELAX_GLM54_DSA_CUDNN_BWD": "${RELAX_GLM54_DSA_CUDNN_BWD:-0}",
-    "RELAX_GLM54_LOCAL_MLA": "${RELAX_GLM54_LOCAL_MLA:-0}",
-    "RELAX_GLM54_MOE_REPLAY": "${RELAX_GLM54_MOE_REPLAY:-0}",
-    "RELAX_GLM54_SHARED_EXPERT_WEIGHT_GATHER": "${RELAX_GLM54_SHARED_EXPERT_WEIGHT_GATHER:-0}"
-}
-EOF
-)
-fi
-
 CKPT_ARGS=(
     --hf-checkpoint "${HF_CHECKPOINT}"
     --megatron-to-hf-mode bridge
     --ckpt-format torch_dist
 )
 # Short benchmarks can skip both native and HF checkpoint writes.
-if [[ "${SAVE_INTERVAL:-20}" != 0 || "${GLM54_REDUCED:-0}" == 1 ]]; then
+if [[ "${SAVE_INTERVAL:-20}" != 0 ]]; then
     CKPT_ARGS+=(
         --load "${SAVE_DIR}/${EXP_NAME}/native"
         --save "${SAVE_DIR}/${EXP_NAME}/native"
@@ -128,14 +100,14 @@ PERF_ARGS=(
     --train-env-vars "${TRAIN_ENV_VARS}"
     --distributed-timeout-minutes 120
     --bf16
-    --tensor-model-parallel-size "${tp}"
+    --tensor-model-parallel-size "${TP_SIZE}"
     --sequence-parallel
     # Both backward passes through the recurrent layers must add to main_grad.
     --disable-parameter-transpose-cache
-    --pipeline-model-parallel-size "${pp}"
+    --pipeline-model-parallel-size "${PP_SIZE}"
     --context-parallel-size 1
     --cp-comm-type allgather
-    --expert-model-parallel-size "${ep}"
+    --expert-model-parallel-size "${EP_SIZE}"
     --expert-tensor-parallel-size 1
     --moe-router-fusion
     "${DISPATCH_ARGS[@]}"
@@ -165,7 +137,7 @@ OPTIMIZER_ARGS=(
     --adam-eps 1e-8
     --clip-grad 1.0
     --chunked-optimizer-state-offload
-    --optimizer-state-offload-fraction "${offload}"
+    --optimizer-state-offload-fraction 1.0
     --optimizer-state-offload-chunk-size-mb 192
     --use-precision-aware-optimizer
     --main-grads-dtype fp32

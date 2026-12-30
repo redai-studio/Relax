@@ -35,7 +35,6 @@ from megatron.core.utils import WrappedTensor, make_viewless_tensor
 from torch import Tensor, nn
 
 from relax.models.deepseekv41.ops.sparse_attention import sparse_attention
-from relax.utils.env import Envs
 
 from .loop import mrope_axes, packed_positions, run_loop, two_bank_indices
 
@@ -110,7 +109,8 @@ class LoopSelfAttention(AbsorbedMLASelfAttention):
     def forward(
         self, hidden_states: Tensor, attention_mask: Tensor | None, *, packed_seq_params: Any, **kwargs: Any
     ) -> tuple[Tensor, Tensor | None]:
-        if not self.training or not getattr(self.config, "_relax_glm54_local_mla", False):
+        # Gathered projections cost more than exchanging activations on short packs.
+        if not self.training or self.core_attention.query_group is None or packed_seq_params.glm_freqs.size(0) <= 4096:
             return super().forward(hidden_states, attention_mask, packed_seq_params=packed_seq_params, **kwargs)
 
         from megatron.core.tensor_parallel.layers import GatheredWeightLinear
@@ -161,6 +161,9 @@ class _SparseMLA(torch.autograd.Function):
         q = query.squeeze(0).contiguous()
         kv = key.squeeze(1).contiguous()
         slots = indices.squeeze(0).int().contiguous()
+        # SM90 consumes two 64-key blocks per iteration, including on short THD batches.
+        if pad := -slots.size(-1) % 128:
+            slots = torch.nn.functional.pad(slots, (0, pad), value=-1)
         out, _, lse = flash_mla_sparse_fwd(q, kv, slots.unsqueeze(1), scale, d_v=512, attn_sink=None)
         ctx.save_for_backward(q, kv, slots, out, lse)
         ctx.scale = scale
@@ -200,8 +203,16 @@ class LoopAttention(DSAttention):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         per_token_kl = self.config.calculate_per_token_loss and self.config.dsa_indexer_use_sparse_loss
-        self.cudnn_backward = Envs.RELAX_GLM54_DSA_CUDNN_BWD
-        self.query_group = self.pg_collection.tp if Envs.RELAX_GLM54_DSA_QUERY_SPLIT and per_token_kl else None
+        split = getattr(self.config, "_relax_pp3_sft", False) and per_token_kl
+        self.query_group = self.pg_collection.tp if split else None
+        self.cudnn_backward = False
+        if split and torch.cuda.get_device_capability()[0] == 9:
+            try:
+                from cudnn import DSA
+                from flash_mla import flash_mla_sparse_fwd
+            except ImportError:
+                return
+            self.cudnn_backward = callable(flash_mla_sparse_fwd) and hasattr(DSA, "sparse_attention_backward_wrapper")
 
     def _select_rows(self, query: Tensor, key: Tensor, packed: Any, x: Tensor, qr: Tensor) -> Tensor | None:
         group = self.query_group
@@ -243,6 +254,10 @@ class LoopAttention(DSAttention):
         )
         indices, logits = sort_topk_by_index(indices, indices >= 0, sk=k.size(0), topk_scores=logits)
         holder[self.layer_number] = indices.unsqueeze(0)
+        # Align only the KL inputs. Attention and the second pass share the original slots.
+        if pad := -indices.size(-1) % 256:
+            indices = torch.nn.functional.pad(indices, (0, pad), value=-1)
+            logits = torch.nn.functional.pad(logits, (0, pad))
         valid = (indices >= 0) & packed.real_token_mask_q[rows, None]
         target = sparse_indexer_target_interface(
             query[0].detach(), key[:, 0, 0].detach(), indices.masked_fill(~valid, -1), self.softmax_scale
@@ -328,7 +343,7 @@ def replay_moe_tail(hidden: Tensor) -> Iterator[None]:
 class LoopStack(GLMHybridStack):
     def __init__(self, config: Any, *args: Any, **kwargs: Any) -> None:
         super().__init__(config, *args, **kwargs)
-        self.offload_inputs = Envs.RELAX_GLM54_CHECKPOINT_CPU_OFFLOAD
+        self.offload_inputs = getattr(config, "_relax_pp3_sft", False)
         self.replay_experts = getattr(config, "_relax_moe_reuse", False)
         owns_loop = config.pipeline_model_parallel_size == 1 or not (self.pre_process or self.post_process)
         self.loop_gates = nn.ModuleList(

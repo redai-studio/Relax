@@ -2970,7 +2970,10 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
         restore_draft_supplement = None
         try:
             hf_config = getattr(getattr(bridge, "hf_pretrained", None), "config", None)
-            if getattr(hf_config, "model_type", None) in {"glm5_next", "glm_loop"} and args.loss_type == "sft":
+            model_type = getattr(hf_config, "model_type", None)
+            if (model_type == "glm_loop" and not model_has_mtp) or (
+                model_type == "glm5_next" and args.loss_type == "sft"
+            ):
                 from relax.models.glm53_flash import supplement_draft_weights
 
                 restore_draft_supplement = supplement_draft_weights(
@@ -3010,11 +3013,13 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
                 bf16_reference_weight=bf16_reference,
             )
 
+        if is_export_writer and model_type == "glm_loop":
+            # Transformers 5.23.0 serializes GLM-5.3 vision defaults. Remove this copy once
+            # relax/models/glm_loop/config.py uses native GlmLoopConfig and GlmLoopVisionConfig.
+            (path / "config.json").write_bytes((Path(export_reference) / "config.json").read_bytes())
+
         if bf16_artifacts and is_export_writer:
             write_bf16_export_config(path / "config.json")
-        elif is_export_writer and not save_fp8 and getattr(hf_config, "model_type", None) == "glm_loop":
-            # Older Transformers serializes the compatibility vision class with GLM-5.3 RoPE and SwiGLU defaults.
-            (path / "config.json").write_bytes((Path(export_reference) / "config.json").read_bytes())
 
         if save_fp8 and is_export_writer and fp8_writer is not None:
             _apply_fp8_quantization_config(

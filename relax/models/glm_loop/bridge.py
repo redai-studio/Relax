@@ -16,7 +16,6 @@ from megatron.core.transformer.spec_utils import ModuleSpec
 
 from relax.engine.sft.runtime import is_sft_mode
 from relax.models.glm53_flash import validate_fused_projections
-from relax.utils.env import Envs
 
 from .config import GlmLoopConfig
 from .model import GlmLoopModel, LoopAttention, LoopSelfAttention, LoopStack
@@ -50,46 +49,38 @@ class GlmLoopProvider(GLM5ModelProvider):
             )
         if args.qkv_format != "thd" or args.enable_mtp_training:
             raise ValueError("GLM-5.4 requires packed THD without MTP training")
-        if is_sft_mode(args) and Envs.RELAX_GLM54_SHARED_EXPERT_WEIGHT_GATHER:
+        self._relax_pp3_sft = is_sft_mode(args) and self.pipeline_model_parallel_size == 3
+        if self._relax_pp3_sft:
             from megatron.core.tensor_parallel import layers
-
-            validate_fused_projections(args)
-            # KPool > 1 would also switch the attention projections to the GLM Flash path.
-            if self.dsa_indexer_kpool != 1 or not self.moe_shared_expert_overlap or not self.sequence_parallel:
-                raise ValueError(
-                    "GLM-5.4 weight gather requires KPool 1, shared expert overlap and sequence parallelism"
-                )
-            if not hasattr(layers, "GatheredWeightLinear"):
-                raise ValueError("GLM-5.4 weight gather requires the GLM Flash Megatron patch")
-            self._relax_tp_weight_gather = True
-        if is_sft_mode(args) and Envs.RELAX_GLM54_LOCAL_MLA:
-            if not (Envs.RELAX_GLM54_SHARED_EXPERT_WEIGHT_GATHER and Envs.RELAX_GLM54_DSA_QUERY_SPLIT):
-                raise ValueError("GLM-5.4 local MLA requires weight gathering and query splitting")
-            if not (self.calculate_per_token_loss and self.dsa_indexer_use_sparse_loss):
-                raise ValueError("GLM-5.4 local MLA requires per-token loss and sparse indexer loss")
-            self._relax_glm54_local_mla = True
-        if is_sft_mode(args) and Envs.RELAX_GLM54_MOE_REPLAY:
             from megatron.core.transformer.moe import experts, fused_a2a, token_dispatcher
 
-            if not (
-                hasattr(fused_a2a, "_combine_scope")
+            # Older images lack the GLM Flash patch. Keep the native projections
+            # and recompute the full expert output on those builds.
+            self._relax_tp_weight_gather = (
+                hasattr(layers, "GatheredWeightLinear")
+                and self.dsa_indexer_kpool == 1
+                and self.moe_shared_expert_overlap
+                and self.sequence_parallel
+            )
+            self._relax_moe_reuse = (
+                args.recompute_granularity == "full"
+                and args.moe_token_dispatcher_type == "flex"
+                and args.moe_flex_dispatcher_backend == "deepep"
+                and args.moe_grouped_gemm
+                and args.moe_permute_fusion
+                and not args.moe_use_grouped_tensor
+                and not args.moe_virtual_expert_load_balance
+                and self.expert_tensor_parallel_size == 1
+                and hasattr(fused_a2a, "_combine_scope")
                 and hasattr(experts, "_ReplayFC2")
                 and hasattr(token_dispatcher, "_ReplayRestore")
-            ):
-                raise ValueError("GLM-5.4 MoE replay requires the GLM Flash Megatron expert replay patch")
-            validate_fused_projections(args)
-            if (
-                args.recompute_granularity != "full"
-                or args.moe_token_dispatcher_type != "flex"
-                or args.moe_flex_dispatcher_backend != "deepep"
-                or not args.moe_grouped_gemm
-                or not args.moe_permute_fusion
-                or args.moe_use_grouped_tensor
-                or args.moe_virtual_expert_load_balance
-                or self.expert_tensor_parallel_size != 1
-            ):
-                raise ValueError("GLM-5.4 MoE replay requires full recomputation, DeepEP and fused TE grouped experts")
-            self._relax_moe_reuse = True
+            )
+            if self._relax_tp_weight_gather or self._relax_moe_reuse:
+                try:
+                    validate_fused_projections(args)
+                except ValueError:
+                    # Nonstandard DDP or precision settings still support the native path.
+                    self._relax_tp_weight_gather = self._relax_moe_reuse = False
         args.needs_cpu_image_grid = self.vision_dp_when_tp and self.tensor_model_parallel_size > 1
         args.hybrid_layer_pattern = self.hybrid_layer_pattern
 
@@ -98,7 +89,7 @@ class GlmLoopProvider(GLM5ModelProvider):
         spec.module = LoopStack
         attention = spec.submodules.dsa_layer.submodules.self_attention
         attention.submodules.core_attention.module = LoopAttention
-        if getattr(self, "_relax_glm54_local_mla", False):
+        if getattr(self, "_relax_tp_weight_gather", False):
             attention.module = LoopSelfAttention
         return spec
 
