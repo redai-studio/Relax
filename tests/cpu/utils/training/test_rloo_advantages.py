@@ -11,12 +11,18 @@ required.
 from __future__ import annotations
 
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
+import numpy as np
 import pytest
+import torch
 
-
-torch = pytest.importorskip("torch")
+from relax.utils.training.ppo_utils import (
+    compute_policy_loss,
+    compute_rloo_leave_one_out_rewards,
+    compute_rloo_loss,
+)
+from relax.utils.types import Sample
 
 
 def _install_fake_megatron(monkeypatch):
@@ -33,8 +39,6 @@ def _install_fake_megatron(monkeypatch):
 
 
 def _make_sample(reward: float, group_index: int, response_length: int = 5, tokens=None):
-    from relax.utils.types import Sample
-
     if tokens is None:
         tokens = list(range(response_length))
     return Sample(
@@ -47,8 +51,6 @@ def _make_sample(reward: float, group_index: int, response_length: int = 5, toke
 
 
 def _fake_args(**kwargs):
-    from types import SimpleNamespace
-
     defaults = dict(
         advantage_estimator="rloo",
         rewards_normalization=True,
@@ -68,8 +70,6 @@ def _fake_args(**kwargs):
 
 
 def test_rloo_loo_matches_bruteforce_elementwise():
-    from relax.utils.training.ppo_utils import compute_rloo_leave_one_out_rewards
-
     torch.manual_seed(42)
     for G in (2, 3, 5, 8):
         rewards = torch.randn(G, dtype=torch.float64)
@@ -82,8 +82,6 @@ def test_rloo_loo_matches_bruteforce_elementwise():
 
 
 def test_rloo_equals_scaled_mean_centering():
-    from relax.utils.training.ppo_utils import compute_rloo_leave_one_out_rewards
-
     torch.manual_seed(0)
     for G in (2, 3, 5, 8, 16):
         rewards = torch.randn(G, dtype=torch.float64)
@@ -93,8 +91,6 @@ def test_rloo_equals_scaled_mean_centering():
 
 
 def test_rloo_constant_group_gives_zero_advantage():
-    from relax.utils.training.ppo_utils import compute_rloo_leave_one_out_rewards
-
     for G in (2, 3, 5):
         rewards = torch.full((G,), 0.7, dtype=torch.float64)
         got = compute_rloo_leave_one_out_rewards(rewards)
@@ -102,8 +98,6 @@ def test_rloo_constant_group_gives_zero_advantage():
 
 
 def test_rloo_group_size_two_minimal():
-    from relax.utils.training.ppo_utils import compute_rloo_leave_one_out_rewards
-
     rewards = torch.tensor([3.0, 1.0], dtype=torch.float64)
     # A_1 = r_1 - r_2 = 2; A_2 = r_2 - r_1 = -2
     got = compute_rloo_leave_one_out_rewards(rewards)
@@ -111,23 +105,17 @@ def test_rloo_group_size_two_minimal():
 
 
 def test_rloo_rejects_non_1d_input():
-    from relax.utils.training.ppo_utils import compute_rloo_leave_one_out_rewards
-
     rewards_2d = torch.randn(3, 4, dtype=torch.float64)
     with pytest.raises(ValueError, match="1-D"):
         compute_rloo_leave_one_out_rewards(rewards_2d)
 
 
 def test_rloo_rejects_group_size_one():
-    from relax.utils.training.ppo_utils import compute_rloo_leave_one_out_rewards
-
     with pytest.raises(ValueError, match=">= 2"):
         compute_rloo_leave_one_out_rewards(torch.tensor([1.0]))
 
 
 def test_rloo_rejects_nonfinite_reward():
-    from relax.utils.training.ppo_utils import compute_rloo_leave_one_out_rewards
-
     for bad in (float("nan"), float("inf"), float("-inf")):
         rewards = torch.tensor([1.0, bad, 0.5, 0.0], dtype=torch.float64)
         with pytest.raises(ValueError, match="non-finite"):
@@ -209,8 +197,6 @@ def test_post_process_rewards_grpo_unchanged_by_rloo_addition(monkeypatch):
     grpo_args = _fake_args(advantage_estimator="grpo", n_samples_per_prompt=4)
     grpo_norm = post_process_rewards(grpo_args, samples)
     # GRPO with std normalization: (r - mean) / (std + 1e-6)
-    import numpy as np
-
     arr = np.array(raw_rewards)
     expected = (arr - arr.mean()) / (arr.std(ddof=1) + 1e-6)
     for got, exp in zip(grpo_norm, expected.tolist(), strict=True):
@@ -223,8 +209,6 @@ def test_post_process_rewards_grpo_unchanged_by_rloo_addition(monkeypatch):
 
 
 def test_rloo_loss_elementwise_value():
-    from relax.utils.training.ppo_utils import compute_rloo_loss
-
     log_probs = torch.tensor([-0.5, -0.3, -0.2, -0.1], dtype=torch.float64)
     advantages = torch.tensor([0.5, -0.5, 0.25, -0.25], dtype=torch.float64)
     pg_loss, clipfrac = compute_rloo_loss(log_probs, advantages)
@@ -234,8 +218,6 @@ def test_rloo_loss_elementwise_value():
 
 
 def test_rloo_loss_clipfrac_always_zero():
-    from relax.utils.training.ppo_utils import compute_rloo_loss
-
     for _ in range(10):
         log_probs = torch.randn(100, dtype=torch.float64)
         advantages = torch.randn(100, dtype=torch.float64)
@@ -244,8 +226,6 @@ def test_rloo_loss_clipfrac_always_zero():
 
 
 def test_rloo_loss_gradient_equals_neg_advantage():
-    from relax.utils.training.ppo_utils import compute_rloo_loss
-
     advantages = torch.tensor([0.5, -0.3, 0.2, -0.1], dtype=torch.float64)
     log_probs = torch.tensor([-0.4, -0.2, -0.6, -0.8], dtype=torch.float64, requires_grad=True)
     pg_loss, _ = compute_rloo_loss(log_probs, advantages)
@@ -256,8 +236,6 @@ def test_rloo_loss_gradient_equals_neg_advantage():
 
 
 def test_rloo_loss_is_not_ppo_clip():
-    from relax.utils.training.ppo_utils import compute_policy_loss, compute_rloo_loss
-
     # Construct a scenario where PPO-clip would clip but RLOO does not.
     # ppo_kl = old_log - new_log; ratio = exp(-ppo_kl) = exp(new - old)
     # Make ratio large enough to trigger clipping.
@@ -288,8 +266,6 @@ def test_rloo_loss_is_not_ppo_clip():
 def test_rloo_dp_shard_invariance():
     """LOO on full batch, then split into DP shards == compute on each shard
     (the values are identical because LOO is done before split)."""
-    from relax.utils.training.ppo_utils import compute_rloo_leave_one_out_rewards
-
     G = 4
     num_groups = 6
     torch.manual_seed(123)
@@ -319,8 +295,6 @@ def test_rloo_cp_slice_invariance():
     resp_lens = [10, 8, 12, 6]
     torch.manual_seed(7)
     rewards = torch.randn(G, dtype=torch.float64)
-
-    from relax.utils.training.ppo_utils import compute_rloo_leave_one_out_rewards
 
     advantages = compute_rloo_leave_one_out_rewards(rewards)
 
@@ -352,8 +326,6 @@ def test_rloo_cp_slice_invariance():
 
 def test_rloo_broadcast_respects_loss_mask_and_empty_response():
     """Empty response / all-zero mask: no NaN, masked-out tokens excluded."""
-    from relax.utils.training.ppo_utils import compute_rloo_leave_one_out_rewards, compute_rloo_loss
-
     # Group with one empty response (response_length=0)
     rewards = torch.tensor([1.0, 0.0, 1.0, 0.0], dtype=torch.float64)
     advantages = compute_rloo_leave_one_out_rewards(rewards)

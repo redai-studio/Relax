@@ -3,11 +3,14 @@
 """Safety gates and zero-KL inputs for single-update colocate GRPO."""
 
 from contextlib import nullcontext
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
 
+from relax.backends.megatron import actor as actor_module
+from relax.backends.megatron import loss
 from relax.utils.env import Envs
 from relax.utils.training.inline_log_probs import (
     can_reuse_colocate_log_probs,
@@ -160,15 +163,11 @@ def test_existing_modes_do_not_enter_colocate_optimization(actor, inline_guard):
 
 
 def test_zero_kl_uses_sampling_shape_without_sampling_values(monkeypatch):
-    torch = pytest.importorskip("torch")
-    pytest.importorskip("megatron.core", reason="Loss tests require Megatron Core", exc_type=ImportError)
     calls = []
 
     def compute_impl(args, **kwargs):
         calls.append(kwargs["kl"])
         return kwargs["kl"], kwargs["kl"]
-
-    from relax.backends.megatron import loss
 
     monkeypatch.setattr(loss.mpu, "is_pipeline_last_stage", lambda: True)
     monkeypatch.setattr(loss, "maybe_padded_total_lengths", lambda *args, **kwargs: None)
@@ -376,14 +375,12 @@ def test_custom_loss_opt_in_rejects_multi_step_extra_backups_and_postprocess():
     ],
 )
 def test_train_actor_inline_old_log_probs(monkeypatch, flag, overrides, inline):
-    pytest.importorskip("megatron.core", reason="Actor tests require Megatron Core", exc_type=ImportError)
-    from relax.backends.megatron import actor as actor_module
-
     if flag is None:
         monkeypatch.delenv("RELAX_INLINE_OLD_LOG_PROBS", raising=False)
     else:
         monkeypatch.setenv("RELAX_INLINE_OLD_LOG_PROBS", flag)
     actor = _custom_loss_actor()
+    actor._train_actor_step = MethodType(actor_module.MegatronTrainRayActor._train_actor_step, actor)
     vars(actor.args).update(use_dynamic_batch_size=False, use_rollout_routing_replay=False, **overrides)
     if actor.args.loss_type == "sft":
         del actor.weights_backuper

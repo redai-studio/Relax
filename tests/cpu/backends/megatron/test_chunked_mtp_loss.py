@@ -22,20 +22,17 @@ from typing import TYPE_CHECKING
 
 import pytest
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
 
-try:
-    from megatron.core.transformer import multi_token_prediction as _mtp_mod
+from megatron.core.transformer import multi_token_prediction as _mtp_mod
 
-    from relax.models.common import chunked_mtp_loss as _patch
-except Exception as exc:  # pragma: no cover
-    pytest.skip(f"megatron/relax unavailable: {exc}", allow_module_level=True)
+from relax.models.common import chunked_mtp_loss as _patch
 
 
 def _native_process_mtp_loss(*args, **kwargs):
@@ -184,7 +181,7 @@ def test_scale_logits_fn_per_chunk(monkeypatch):
     """A per-token scalar scale_logits_fn is chunk-invariant."""
     head = _FakeHead(H, V)
     cfg = _make_config()
-    sfn = lambda x: 0.5 * x  # noqa: E731
+    sfn = lambda x: 0.5 * x
     _, ref = _run_and_capture(
         _native_process_mtp_loss, head=head, config=cfg, monkeypatch=monkeypatch, scale_logits_fn=sfn
     )

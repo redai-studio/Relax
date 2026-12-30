@@ -9,8 +9,10 @@ one place, and lets :func:`validate_env` reject typos and unregistered
 variables at startup instead of letting them silently do nothing.
 """
 
+import math
 import os
-from typing import Any, Iterator, Mapping, Optional, TypeVar
+from collections.abc import Iterator, Mapping
+from typing import Any, TypeVar
 
 
 T = TypeVar("T")
@@ -108,7 +110,7 @@ class EnvProperty:
 
     __slots__ = ("_env", "_type", "_default", "propagate")
 
-    def __init__(self, env: str, dtype: type, default: Optional[T] = None, *, propagate: bool = False) -> None:
+    def __init__(self, env: str, dtype: type, default: T | None = None, *, propagate: bool = False) -> None:
         self._env = env
         self._type = dtype
         self._default = default
@@ -119,7 +121,7 @@ class EnvProperty:
         """Name of the backing environment variable."""
         return self._env
 
-    def parse(self, raw: Optional[str]) -> Any:
+    def parse(self, raw: str | None) -> Any:
         """Convert a raw string to the declared type, ``None``/empty meaning
         default."""
         if raw is None or raw.strip() == "":
@@ -151,16 +153,24 @@ def validate_engram_table_mode(mode: str) -> str:
 
 
 class _EngramTableModeProperty(EnvProperty):
-    def parse(self, raw: Optional[str]) -> str:
+    def parse(self, raw: str | None) -> str:
         # An explicit empty value must not silently opt a host into locking the tables.
         return validate_engram_table_mode(self._default if raw is None else raw)
+
+
+class _PositiveFloatEnvProperty(EnvProperty):
+    def parse(self, raw: str | None) -> float:
+        seconds = super().parse(raw)
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError(f"{self.env} must be a finite positive number")
+        return seconds
 
 
 class _QSAFusedAttentionProperty(EnvProperty):
     """Keep the boolean switch compatible while allowing explicit versioned
     backends."""
 
-    def parse(self, raw: Optional[str]) -> Any:
+    def parse(self, raw: str | None) -> Any:
         value = raw.strip().lower() if raw is not None else ""
         if value in ("triton_v2", "triton_v3"):
             return value
@@ -189,7 +199,8 @@ class _EnvsMeta(type):
 
 class Envs(metaclass=_EnvsMeta):
     # ------------- GenRM -------------
-    GENRM_SERVE_MAX_ONGOING_REQUESTS = EnvProperty("GENRM_SERVE_MAX_ONGOING_REQUESTS", int, 256)
+    GENRM_SERVE_MAX_ONGOING_REQUESTS = EnvProperty("GENRM_SERVE_MAX_ONGOING_REQUESTS", int, 256, propagate=True)
+    GENRM_HTTP_MAX_CONNECTIONS = EnvProperty("GENRM_HTTP_MAX_CONNECTIONS", int, 2048, propagate=True)
     GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS = EnvProperty(
         "GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS", int, 2048, propagate=True
     )
@@ -256,11 +267,8 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_QWEN38_HC_FUSED_COMBINE = EnvProperty("RELAX_QWEN38_HC_FUSED_COMBINE", bool, True)
     RELAX_QWEN38_PLE_COMPACT_GRAD = EnvProperty("RELAX_QWEN38_PLE_COMPACT_GRAD", bool, False)
     RELAX_QWEN38_PLE_FUSED_CONV = EnvProperty("RELAX_QWEN38_PLE_FUSED_CONV", bool, False)
-    RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD = EnvProperty(
-        "RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", bool, False
-    )
+    RELAX_RL_SELECTIVE_LOGITS = EnvProperty("RELAX_RL_SELECTIVE_LOGITS", bool, False, propagate=True)
     RELAX_GRPO_CHUNKED_MTP_LOSS = EnvProperty("RELAX_GRPO_CHUNKED_MTP_LOSS", bool, False)
-    RELAX_GRPO_CHUNKED_LM_HEAD = EnvProperty("RELAX_GRPO_CHUNKED_LM_HEAD", bool, False)
     RELAX_QWEN38_PLE_CP_FUSED_CONV = EnvProperty("RELAX_QWEN38_PLE_CP_FUSED_CONV", bool, False)
     RELAX_CP4_FLASH_QLA = EnvProperty("RELAX_CP4_FLASH_QLA", bool, False)
     RELAX_QWEN38_RECORD_FUNCTION_TAGS = EnvProperty("RELAX_QWEN38_RECORD_FUNCTION_TAGS", bool, False)
@@ -326,6 +334,7 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_QWEN38_QSA_ROUTED_QKV = EnvProperty("RELAX_QWEN38_QSA_ROUTED_QKV", bool, False)
     RELAX_QWEN38_QSA_TP_SELECTOR = EnvProperty("RELAX_QWEN38_QSA_TP_SELECTOR", bool, False)
     RELAX_QWEN38_QSA_SPARSE_BLOCKMASK = EnvProperty("RELAX_QWEN38_QSA_SPARSE_BLOCKMASK", bool, False)
+    RELAX_HY4_CACHE_DISPATCH = EnvProperty("RELAX_HY4_CACHE_DISPATCH", bool, True, propagate=True)
     RELAX_SFT_SELECTIVE_LOGITS = EnvProperty("RELAX_SFT_SELECTIVE_LOGITS", bool, False)
     RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS = EnvProperty("RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS", bool, False)
     RELAX_SFT_ASSISTANT_MEDIA_TAGS_AS_TEXT = EnvProperty("RELAX_SFT_ASSISTANT_MEDIA_TAGS_AS_TEXT", bool, False)
@@ -359,7 +368,7 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_SFT_ROUTER_FP32 = EnvProperty("RELAX_SFT_ROUTER_FP32", bool, True, propagate=True)
     RELAX_PARQUET_LAZY_READ = EnvProperty("RELAX_PARQUET_LAZY_READ", bool, False, propagate=True)
     RELAX_JSONL_INDEX_WORKERS = EnvProperty("RELAX_JSONL_INDEX_WORKERS", int, 16, propagate=True)
-    RELAX_PROCESSOR_POOL_SIZE = EnvProperty("RELAX_PROCESSOR_POOL_SIZE", int, None)
+    RELAX_PROCESSOR_POOL_SIZE = EnvProperty("RELAX_PROCESSOR_POOL_SIZE", int, None, propagate=True)
     TOKENIZERS_PARALLELISM = EnvProperty("TOKENIZERS_PARALLELISM", str, "true", propagate=True)
     RELAX_LORA_A_INIT_METHOD = EnvProperty("RELAX_LORA_A_INIT_METHOD", str, "")
     RELAX_LORA_EXCLUDE_FROZEN_MODULES = EnvProperty("RELAX_LORA_EXCLUDE_FROZEN_MODULES", bool, False)
@@ -528,6 +537,9 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_WEIGHT_SYNC_PORT_MAX = EnvProperty("RELAX_WEIGHT_SYNC_PORT_MAX", int, 32000)
     # Full group-init attempts for self-healing on bind/init failure.
     RELAX_WEIGHT_SYNC_MAX_INIT_ATTEMPTS = EnvProperty("RELAX_WEIGHT_SYNC_MAX_INIT_ATTEMPTS", int, 4)
+    # NCCL group initialization and broadcasts for independent colocate engines.
+    RELAX_COLOCATE_NCCL_TIMEOUT_SECS = _PositiveFloatEnvProperty("RELAX_COLOCATE_NCCL_TIMEOUT_SECS", float, 30.0)
+    RELAX_COLOCATE_EVICTION_GRACE_SECS = _PositiveFloatEnvProperty("RELAX_COLOCATE_EVICTION_GRACE_SECS", float, 30.0)
     # Independent rendezvous window for the precheck subprocesses; must not
     # overlap the real direct-sync window above.
     RELAX_SCALE_WEIGHT_SYNC_PRECHECK_PORT_BASE = EnvProperty("RELAX_SCALE_WEIGHT_SYNC_PRECHECK_PORT_BASE", int, 18000)
@@ -676,7 +688,7 @@ def format_effective_config() -> str:
     return "Relax effective configuration:\n" + "\n".join(lines)
 
 
-def validate_env(extra_env: Optional[Mapping[str, str]] = None) -> None:
+def validate_env(extra_env: Mapping[str, str] | None = None) -> None:
     """Check the environment at startup. Two problems, deliberately handled
     with different severities.
 

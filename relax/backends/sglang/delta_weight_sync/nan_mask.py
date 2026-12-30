@@ -6,9 +6,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from itertools import chain
+from typing import TYPE_CHECKING
 
 import torch
 from torch.multiprocessing.reductions import StorageWeakRef
@@ -16,6 +16,10 @@ from torch.multiprocessing.reductions import StorageWeakRef
 from relax.distributed.delta_weight_sync.codec import NAN_CHUNK_BYTES as CHUNK_BYTES
 from relax.distributed.delta_weight_sync.codec import checksum as _checksum
 from relax.distributed.delta_weight_sync.codec import unpack_bitmap
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
 
 
 def apply_flush(

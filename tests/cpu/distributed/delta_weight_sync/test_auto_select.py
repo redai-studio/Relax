@@ -331,6 +331,19 @@ def _gloo_auto_select_worker(rank: int, init_method: str, scenario: str, req_q: 
         if delta_dur < 2.0:
             assert exp.auto_select.phase == AutoSelectPhase.DECIDED_DELTA
             assert exp.auto_select.pending_retire is False and exp._acknowledged_bank is not None
+            if scenario == "topo_reset":
+                # Rollback republishes to restored engines before the outer publication commits.
+                with exp.publication(group):
+                    exp.synchronize(lambda: {"layer.0.w": w1}, endpoints=[ep], version="4", group=group)
+                    exp.finish_delivery()
+                    candidate_bank = exp._pending_bank
+                    exp.on_topology_changed()
+                    restored = EngineEndpoint("restored", ep.base_url, ep.tp_size)
+                    exp.synchronize(lambda: {"layer.0.w": w2}, endpoints=[restored], version="5", group=group)
+                    assert exp._pending_bank is candidate_bank
+                    assert not exp._pending_delivered
+                    exp.finish_delivery()
+                assert exp.acknowledged_version == "5"
         else:
             assert exp.auto_select.phase == AutoSelectPhase.DECIDED_FULL
             assert exp.auto_select.pending_retire is True and exp._acknowledged_bank is None
@@ -862,10 +875,9 @@ def test_hard_error_retire_invalidates_observed_endpoints_for_retry(monkeypatch)
     monkeypatch.setattr(exp, "_await_rpc", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("begin boom")))
     monkeypatch.setattr(exp, "_retire_receivers_best_effort", lambda eps, **_kw: retired_calls.extend(eps) or ())
 
-    with _single_rank_gloo() as gloo:
-        with pytest.raises(RuntimeError, match="begin boom"):
-            exp.synchronize(
-                lambda: {"w": torch.ones((2, 2), dtype=torch.bfloat16)}, endpoints=[ep], version="1", group=gloo
-            )
+    with _single_rank_gloo() as gloo, pytest.raises(RuntimeError, match="begin boom"):
+        exp.synchronize(
+            lambda: {"w": torch.ones((2, 2), dtype=torch.bfloat16)}, endpoints=[ep], version="1", group=gloo
+        )
     assert retired_calls == [ep]
     assert exp._observed_endpoints == ()

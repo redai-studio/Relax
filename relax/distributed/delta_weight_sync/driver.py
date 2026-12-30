@@ -14,7 +14,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import torch
@@ -25,9 +25,12 @@ from relax.utils.logging_utils import get_logger
 
 from .auto_select import AutoSelectController
 from .codec import DeltaWeight, WireBucket, encode, schema_digest
-from .config import DeltaSyncConfig
 from .snapshot import CudaShardInputs, PinnedShardBank, ShardBackup, preallocate_spare_bank, shard_bank_layout
 from .transport import GpuSyncGroup, remaining_seconds
+
+
+if TYPE_CHECKING:
+    from .config import DeltaSyncConfig
 
 
 logger = get_logger(__name__)
@@ -257,6 +260,9 @@ class ShardDeltaExporter:
         self._force_full = True
 
     def on_topology_changed(self) -> None:
+        # A rollback can replace the recipients and retry within the same publication.
+        if self._pending_shards is not None:
+            self._abort_pending()
         self._native_schema_accum.clear()
         self._adopt_native_base_version = None
         self.auto_select.on_topology_changed()
@@ -459,7 +465,7 @@ class ShardDeltaExporter:
         current_sigs, rejected_sigs = set(sig), set()
 
         def _fallback(reason: str) -> tuple[bool, str]:
-            keep = lambda ep: ep.signature in current_sigs and ep.signature not in rejected_sigs  # noqa: E731
+            keep = lambda ep: ep.signature in current_sigs and ep.signature not in rejected_sigs
             self._endpoints = tuple(ep for ep in self._endpoints if keep(ep))
             self._observed_endpoints = tuple(ep for ep in self._observed_endpoints if keep(ep))
             return False, reason

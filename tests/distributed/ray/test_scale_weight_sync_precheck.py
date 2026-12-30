@@ -24,6 +24,7 @@ from tests.cpu.distributed.ray.conftest import (
     AwaitableValue,
     create_test_manager,
     make_engine_group,
+    make_mock_args,
     make_mock_engine,
     make_rollout_server,
 )
@@ -221,16 +222,16 @@ def test_actor_probe_reaps_and_cleans_up_on_unexpected_exception():
         patch("torch.cuda.mem_get_info", return_value=(4 * 1024**3, 80 * 1024**3)),
         patch("builtins.open", side_effect=_raising_open),
         patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7"}),
+        pytest.raises(RuntimeError, match="injected collection failure"),
     ):
-        with pytest.raises(RuntimeError, match="injected collection failure"):
-            engine.run_scale_weight_sync_precheck(
-                master_address="10.0.0.1",
-                ports="18000,18001",
-                group_rank=0,
-                run_token="reap",
-                tp_size=2,
-                timeout_secs=10,
-            )
+        engine.run_scale_weight_sync_precheck(
+            master_address="10.0.0.1",
+            ports="18000,18001",
+            group_rank=0,
+            run_token="reap",
+            tp_size=2,
+            timeout_secs=10,
+        )
 
     # every started child is terminated on the failure path
     assert terminate.call_count == len(created) == 2
@@ -397,8 +398,9 @@ class _CompletedProcess:
         type(self)._next_pid += 1
         self.returncode = 0
         rank = int(self.command[self.command.index("--rank") + 1])
+        token = self.command[self.command.index("--run-token") + 1]
         kwargs["stdout"].write("NCCL INFO NET/Socket : Using eth0\n")
-        kwargs["stdout"].write(json.dumps({"success": True, "rank": rank}) + "\n")
+        kwargs["stdout"].write(json.dumps({"success": True, "rank": rank, "run_token": token}) + "\n")
         kwargs["stdout"].flush()
 
     def poll(self):
@@ -417,23 +419,69 @@ class _HangingProcess(_CompletedProcess):
         return self.returncode
 
 
-def test_actor_probe_explicitly_limits_child_visible_devices():
+@pytest.mark.parametrize("visible", ["3,2,1,0", "3,1,2,0"])
+def test_colocate_engine_uses_pg_devices_in_server_and_probe(monkeypatch, tmp_path, visible):
+    args = make_mock_args(
+        colocate=True,
+        fully_async=False,
+        hf_checkpoint=str(tmp_path),
+        seed=1,
+        fp16=False,
+        enable_mtp_training=False,
+        use_rollout_indexer_replay=False,
+        qwen_ple_skip_frozen_sync=False,
+        use_shard_p2p_weight_sync=False,
+        sglang_router_ip=None,
+        sglang_router_port=None,
+    )
+    (tmp_path / "config.json").write_text('{"model_type":"llama"}')
+    engine = SGLangEngine(args, rank=0, base_gpu_id=2, num_gpus_per_engine=2)
+    engine._is_scaled_out = True
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
+    monkeypatch.setattr(engine, "get_pid_and_node_id", lambda: {})
+    with patch.object(engine, "_init_normal") as launch:
+        if visible == "3,1,2,0":
+            with pytest.raises(ValueError, match="contiguous"):
+                engine.init("localhost:8000", 8001, 8002, host="localhost", skip_dcs_registration=True)
+            launch.assert_not_called()
+            return
+        engine.init("localhost:8000", 8001, 8002, host="localhost", skip_dcs_registration=True)
+    server_args = launch.call_args.args[0]
+    tp_ids = [server_args["base_gpu_id"] + i * server_args["gpu_id_step"] for i in range(2)]
+    assert [visible.split(",")[i] for i in tp_ids] == ["3", "2"]
+
+    engine._colocate_probe_cumem = "0"
+    with (
+        patch("relax.backends.sglang.sglang_engine.subprocess.Popen", side_effect=_CompletedProcess) as popen,
+        patch("torch.cuda.mem_get_info", return_value=(4 * 1024**3, 80 * 1024**3)) as memory,
+    ):
+        result = engine.run_scale_weight_sync_precheck("localhost", "18000,18001", 1, "remap", 2, 10, world_size=3)
+    assert result["success"]
+    assert [call.args[0] for call in memory.call_args_list] == tp_ids
+    assert [call.kwargs["env"]["CUDA_VISIBLE_DEVICES"] for call in popen.call_args_list] == ["3,2", "3,2"]
+
+
+@pytest.mark.parametrize("world_size", [None, 3], ids=["seed", "colocate"])
+def test_actor_probe_explicitly_limits_child_visible_devices(world_size):
     engine = object.__new__(SGLangEngine)
     engine.node_rank = 0
     engine.base_gpu_id = 4
     engine.num_gpus_per_engine = 2
     engine.args = SimpleNamespace(num_gpus_per_node=8)
+    engine._colocate_probe_cumem = "0"
     created = []
 
     def _popen(command, **kwargs):
         process = _CompletedProcess(command, **kwargs)
+        kwargs["stdout"].write('{"success": false, "run_token": "unrelated"}\n1\n')
+        kwargs["stdout"].flush()
         created.append(process)
         return process
 
     with (
         patch("relax.backends.sglang.sglang_engine.subprocess.Popen", side_effect=_popen),
         patch("torch.cuda.mem_get_info", return_value=(4 * 1024**3, 80 * 1024**3)),
-        patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7"}),
+        patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7", "NCCL_CUMEM_ENABLE": "1"}),
     ):
         result = engine.run_scale_weight_sync_precheck(
             master_address="10.0.0.1",
@@ -442,18 +490,55 @@ def test_actor_probe_explicitly_limits_child_visible_devices():
             run_token="run",
             tp_size=2,
             timeout_secs=10,
+            world_size=world_size,
         )
 
     assert result["success"] is True
     assert all(
-        process.command[:3] == [sys.executable, "-m", "relax.backends.sglang._scale_weight_sync_precheck"]
+        process.command[:3] == [sys.executable, "-m", "relax.distributed.scale_weight_sync_precheck"]
         for process in created
     )
     assert [process.kwargs["env"]["CUDA_VISIBLE_DEVICES"] for process in created] == ["4,5", "4,5"]
+    assert {process.kwargs["env"]["NCCL_CUMEM_ENABLE"] for process in created} == {
+        "0" if world_size is not None else "1"
+    }
     device_ids = [process.command[process.command.index("--device-id") + 1] for process in created]
     assert device_ids == ["0", "1"]
     assert all(process.kwargs["start_new_session"] is True for process in created)
     assert all(process.kwargs["stdout"] is not subprocess.PIPE for process in created)
+
+
+@pytest.mark.parametrize("partial_launch", [False, True])
+def test_actor_probe_retains_exit_ack_when_log_cleanup_fails(partial_launch):
+    import tempfile
+
+    engine = object.__new__(SGLangEngine)
+    engine.node_rank = 0
+    engine.base_gpu_id = 0
+    engine.num_gpus_per_engine = 2
+    engine.args = SimpleNamespace(num_gpus_per_node=8)
+    engine._colocate_probe_cumem = "0"
+    cleanup = tempfile.TemporaryDirectory.cleanup
+
+    def fail_cleanup(directory):
+        cleanup(directory)
+        raise OSError("log directory cleanup failed")
+
+    def launch(command, **kwargs):
+        if partial_launch and "--rank" in command and command[command.index("--rank") + 1] == "2":
+            raise OSError("second child could not start")
+        return _CompletedProcess(command, **kwargs)
+
+    with (
+        patch("relax.backends.sglang.sglang_engine.subprocess.Popen", side_effect=launch),
+        patch.object(tempfile.TemporaryDirectory, "cleanup", fail_cleanup),
+        patch("torch.cuda.mem_get_info", return_value=(4 * 1024**3, 80 * 1024**3)),
+        patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7"}),
+    ):
+        result = engine.run_scale_weight_sync_precheck("10.0.0.1", "18000,18000", 1, "cleanup", 2, 10, world_size=3)
+    assert result["stopped"] is True
+    assert result["success"] is (not partial_launch)
+    assert result["category"] == ("launch_transient" if partial_launch else None)
 
 
 def test_actor_probe_large_logs_do_not_use_pipe_or_deadlock():
@@ -512,8 +597,12 @@ def test_actor_probe_timeout_terminates_and_reaps_every_child():
         created.append(process)
         return process
 
+    attempted = set()
+
     def _terminate(process):
-        process.returncode = -9
+        if process in attempted:
+            process.returncode = -9
+        attempted.add(process)
 
     with (
         patch("relax.backends.sglang.sglang_engine.subprocess.Popen", side_effect=_popen),
@@ -532,6 +621,7 @@ def test_actor_probe_timeout_terminates_and_reaps_every_child():
 
     assert result["success"] is False
     assert result["category"] == "timeout"
+    assert result["stopped"] is True
     # Timed-out children are terminated in-loop (fast join) AND again in the
     # finally safety-net; both calls are idempotent on an already-dead process.
     assert terminate.call_count == 4
@@ -578,6 +668,7 @@ def test_actor_probe_unreapable_child_does_not_block_actor():
 
     assert result["success"] is False
     assert result["category"] == "timeout"
+    assert result["stopped"] is False
     assert len(created) == 2
 
 

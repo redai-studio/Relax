@@ -15,14 +15,13 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
+import torch
+from megatron.core.optimizer import distrib_optimizer
+from megatron.core.optimizer.cpu_offloading import hybrid_optimizer as hybrid_module
+from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer.optimizer import ChainedOptimizer
 
-
-torch = pytest.importorskip("torch")
-hybrid_module = pytest.importorskip("megatron.core.optimizer.cpu_offloading.hybrid_optimizer")
-
-from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer  # noqa: E402
-
-from relax.backends.megatron.compat import (  # noqa: E402
+from relax.backends.megatron.compat import (
     _patch_hdo_group_steps,
     patch_hybrid_optimizer_native_fp32_checkpoint_load,
     preserve_hdo_dp_reshardable_steps_on_load,
@@ -34,6 +33,28 @@ if TYPE_CHECKING:
 
 
 HybridDeviceOptimizer = hybrid_module.HybridDeviceOptimizer
+
+
+def test_skip_unsharded_hdo_bootstrap_restores_factory(monkeypatch: pytest.MonkeyPatch) -> None:
+    import megatron.core.optimizer as factory
+    from megatron.core.optimizer import distrib_optimizer
+
+    calls = []
+    monkeypatch.setattr(HybridDeviceOptimizer, "_init_sub_optimizers", lambda self: calls.append(self))
+    param = torch.nn.Parameter(torch.ones(2))
+    with pytest.raises(RuntimeError, match="abort"):
+        from relax.hot_tune.megatron.optimizer import skip_unsharded_hdo_init
+
+        with skip_unsharded_hdo_init(True):
+            bootstrap = factory.HybridDeviceOptimizer([param], lr=0.25)
+            assert bootstrap.param_groups[0]["params"][0] is param
+            assert bootstrap.defaults["lr"] == 0.25
+            assert isinstance(bootstrap, distrib_optimizer.HybridDeviceOptimizer)
+            assert calls == []
+            shard_optimizer = distrib_optimizer.HybridDeviceOptimizer([param], **bootstrap.defaults)
+            assert calls == [shard_optimizer]
+            raise RuntimeError("abort")
+    assert factory.HybridDeviceOptimizer is HybridDeviceOptimizer
 
 
 @pytest.fixture(autouse=True)
@@ -358,9 +379,6 @@ def test_dp_reshardable_cpu_adam_updates_match_after_template_step_replacement(m
 
 @pytest.mark.parametrize("unknown_owner", [False, True])
 def test_mixed_hdo_resume_drops_only_cpu_owned_group_counter_before_chained_save(monkeypatch, unknown_owner):
-    from megatron.core.optimizer import distrib_optimizer
-    from megatron.core.optimizer.optimizer import ChainedOptimizer
-
     class HDO(HybridDeviceOptimizer):
         pass
 

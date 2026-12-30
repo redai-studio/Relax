@@ -12,8 +12,8 @@ import torch.nn.functional as F
 
 @pytest.mark.parametrize("fail", [False, True])
 def test_checkpointed_head_disables_fusion_and_restores_state(monkeypatch, fail):
-    model_module = pytest.importorskip("relax.backends.megatron.model")
     from relax.backends.megatron import loss as loss_module
+    from relax.backends.megatron import model as model_module
 
     class Head(torch.nn.Module):
         def __init__(self):

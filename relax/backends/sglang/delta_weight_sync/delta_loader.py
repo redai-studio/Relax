@@ -11,10 +11,9 @@ import math
 import os
 import time
 import zlib
-from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import wraps
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
@@ -25,6 +24,10 @@ from relax.utils.logging_utils import get_logger
 
 from .nan_mask import apply_flush
 from .verify import InstalledWeightVerifier
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
 
 
 logger = get_logger(__name__)

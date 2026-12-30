@@ -35,7 +35,6 @@ def _full_mask(length):
 def audit_warnings(monkeypatch):
     """Collect the audit module's own log records (its logger does not
     propagate)."""
-
     records = []
 
     handler = logging.Handler()

@@ -6,22 +6,27 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 import time
 from argparse import Namespace
-from contextlib import nullcontext
+from collections.abc import Callable, Iterable
+from contextlib import AbstractAsyncContextManager, nullcontext
 from numbers import Real
-from typing import Any, AsyncContextManager, Callable, Iterable, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from relax.agentic import format_agentic_status
-from relax.agentic.pipeline import GroupExport, SessionExport
 from relax.agentic.pipeline.runtime import RuntimeGroupStream, finish_before_cancellation
 from relax.agentic.profile import mark_sample_agentic_event
-from relax.engine.filters.base_types import MetricGatherer, call_dynamic_filter
+from relax.engine.filters.base_types import MetricGatherer, call_dynamic_filter, unpack_dynamic_filter_result
 from relax.engine.rewards import async_rm, batched_async_rm
 from relax.utils import tracing
 from relax.utils.logging_utils import get_logger
 from relax.utils.tracing.advantage import record_custom_advantage_results
-from relax.utils.types import Sample
+
+
+if TYPE_CHECKING:
+    from relax.agentic.pipeline import GroupExport, SessionExport
+    from relax.utils.types import Sample
 
 
 logger = get_logger(__name__)
@@ -46,11 +51,18 @@ class RewardDomain:
         self._evaluation = rollout_mode == "eval"
 
         custom_advantage_path = args.agentic_custom_advantage_path if rollout_mode == "train" else None
+        pre_filter_path = None if self._evaluation else getattr(args, "agentic_pre_reward_filter_path", None)
+        if pre_filter_path and (self.group_rm or custom_advantage_path):
+            raise ValueError("The agentic pre-reward filter requires ordinary per-sample rewards")
+        self.pre_reward_filter = None
         self.custom_advantage_func = None
-        if custom_advantage_path is not None:
+        if pre_filter_path or custom_advantage_path:
             from relax.utils.utils import load_function
 
-            self.custom_advantage_func = load_function(custom_advantage_path)
+            if pre_filter_path:
+                self.pre_reward_filter = load_function(pre_filter_path)
+            if custom_advantage_path:
+                self.custom_advantage_func = load_function(custom_advantage_path)
         self._group_filter = group_filter if rollout_mode == "train" else None
         # Why the last group filter rejected, for the observability stage record.
         # Set by finalize_group; see the invariant documented there.
@@ -82,18 +94,28 @@ class RewardDomain:
         if len(self._scored_session_ids) != previous_count:
             self._progress_callback()
 
+    async def check_before_reward(self, group: GroupExport) -> tuple[bool, str | None]:
+        """Check a complete group before scheduling its per-sample rewards."""
+        result = self.pre_reward_filter(self.args, group.samples)
+        if inspect.isawaitable(result):
+            result = await result
+        keep, reason = unpack_dynamic_filter_result(result)
+        if not keep:
+            self._metric_gatherer.on_dynamic_filter_drop(reason)
+            logger.info(format_agentic_status(f"Filtered 1 group before reward: {reason}"))
+        return keep, reason
+
     async def score_sessions(
         self,
         stream: RuntimeGroupStream,
         *,
-        observe_reward: Callable[[list[Sample]], AsyncContextManager] | None = None,
+        observe_reward: Callable[[list[Sample]], AbstractAsyncContextManager] | None = None,
     ) -> None:
         """Start ordinary RM as each Session export becomes available.
 
         A controlled Session drop ends this helper immediately, allowing the
         sibling Runtime gather in ``_run_group()`` to trigger Group cleanup.
         """
-
         tasks = tuple(
             asyncio.create_task(
                 self._score_session(result.session_id, result.completion, observe_reward),
@@ -119,10 +141,9 @@ class RewardDomain:
         self,
         group: GroupExport,
         *,
-        observe_reward: Callable[[list[Sample]], AsyncContextManager] | None = None,
+        observe_reward: Callable[[list[Sample]], AbstractAsyncContextManager] | None = None,
     ) -> None:
         """Run group RM after every Session export in the Group is complete."""
-
         async with observe_reward(group.samples) if observe_reward else nullcontext():
             samples = group.samples
             reward_start_at = time.time()
@@ -153,7 +174,6 @@ class RewardDomain:
     async def apply_custom_advantage(self, group: GroupExport) -> bool:
         """Write per-export custom advantage values or reject the whole
         Group."""
-
         with tracing.stages.advantage_compute(estimator=self.args.agentic_custom_advantage_path) as span:
             payload = [
                 {export.name: copy.deepcopy(export.sample.metadata) for export in session.exports}
@@ -182,7 +202,6 @@ class RewardDomain:
 
     def finalize_group(self, group: GroupExport) -> GroupExport | None:
         """Apply the final global filter and expose complete Sample refs."""
-
         samples = group.samples
         finalize_start_at = time.time()
         for sample in samples:
@@ -209,7 +228,6 @@ class RewardDomain:
     def collect_metrics(self) -> dict[str, int | float]:
         """Drain completed logical Group selection decisions since the last
         report."""
-
         metrics = self._metric_gatherer.collect()
         self._metric_gatherer = MetricGatherer()
         if self._pre_filter_raw_reward_count:
@@ -224,10 +242,9 @@ class RewardDomain:
         self,
         session_id: str,
         completion: asyncio.Future[SessionExport | None],
-        observe_reward: Callable[[list[Sample]], AsyncContextManager] | None = None,
+        observe_reward: Callable[[list[Sample]], AbstractAsyncContextManager] | None = None,
     ) -> SessionExport | None:
         """Score every JSONL Sample exported by one completed Session."""
-
         outcome = await asyncio.shield(completion)
         if outcome is None:
             return None
@@ -249,10 +266,9 @@ class RewardDomain:
     async def _score_sample(
         self,
         sample: Sample,
-        observe_reward: Callable[[list[Sample]], AsyncContextManager] | None = None,
+        observe_reward: Callable[[list[Sample]], AbstractAsyncContextManager] | None = None,
     ) -> None:
         """Reuse an exported reward or submit one ordinary RM call."""
-
         async with observe_reward([sample]) if observe_reward else nullcontext():
             if sample.reward is None:
                 mark_sample_agentic_event(sample, "reward_start_at")

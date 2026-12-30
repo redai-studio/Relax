@@ -50,6 +50,15 @@ def _args(**overrides):
     return SimpleNamespace(**values)
 
 
+@pytest.mark.parametrize("width", [1, 2])
+def test_attention_dp_width_controls_router_without_legacy_flag(sglang_arguments_module, width):
+    args = _args(sglang_attn_dp_size=width, rollout_num_gpus_per_engine=2)
+    del args.sglang_enable_dp_attention
+    sglang_arguments_module.validate_args(args)
+    assert args.router_dp_aware is (width > 1)
+    assert args.sglang_enable_dp_attention is (width > 1)
+
+
 def test_dp_attention_enables_router_dp_aware_with_warning(sglang_arguments_module, monkeypatch):
     logger = Mock()
     monkeypatch.setattr(sglang_arguments_module, "logger", logger)
@@ -99,6 +108,22 @@ def test_router_uses_sglang_v1_attention_dp_size(sglang_arguments_module, attn_d
 
     assert args.sglang_attn_dp_size == (1 if attn_dp_size is None else attn_dp_size)
     assert args.router_dp_aware is expected
+
+
+def test_elastic_replica_validates_effective_parallelism(sglang_arguments_module):
+    args = _args(
+        rollout_num_gpus_per_engine=8,
+        sglang_expert_parallel_size=8,
+        rollout_elastic_config={"num_gpus_per_engine": 4},
+    )
+    with pytest.raises(ValueError, match="ep_size"):
+        sglang_arguments_module.validate_args(args)
+
+    args.rollout_elastic_config["engine_config"] = {"ep_size": 4}
+    sglang_arguments_module.validate_args(args)
+    args.rollout_elastic_config["engine_config"]["attn_dp_size"] = 2
+    with pytest.raises(ValueError, match="attn_dp_size"):
+        sglang_arguments_module.validate_args(args)
 
 
 def test_v1_rejects_engine_replicas_even_with_attention_dp(sglang_arguments_module):

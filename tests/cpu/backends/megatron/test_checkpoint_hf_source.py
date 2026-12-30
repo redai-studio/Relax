@@ -175,18 +175,16 @@ def test_hdo_step_fix_nested_exceptions_restore_loader(monkeypatch):
         return "loaded"
 
     monkeypatch.setattr(DistributedOptimizer, "load_state_dict", original_load)
-    with pytest.raises(RuntimeError, match="outer failure"):
-        with compat.preserve_hdo_dp_reshardable_steps_on_load():
-            outer_load = DistributedOptimizer.load_state_dict
-            assert outer_load.__wrapped__ is original_load
-            with pytest.raises(RuntimeError, match="inner failure"):
-                with compat.preserve_hdo_dp_reshardable_steps_on_load():
-                    assert DistributedOptimizer.load_state_dict.__wrapped__ is outer_load
-                    assert optimizer.load_state_dict(saved) == "loaded"
-                    raise RuntimeError("inner failure")
-            assert DistributedOptimizer.load_state_dict is outer_load
+    with pytest.raises(RuntimeError, match="outer failure"), compat.preserve_hdo_dp_reshardable_steps_on_load():
+        outer_load = DistributedOptimizer.load_state_dict
+        assert outer_load.__wrapped__ is original_load
+        with pytest.raises(RuntimeError, match="inner failure"), compat.preserve_hdo_dp_reshardable_steps_on_load():
+            assert DistributedOptimizer.load_state_dict.__wrapped__ is outer_load
             assert optimizer.load_state_dict(saved) == "loaded"
-            raise RuntimeError("outer failure")
+            raise RuntimeError("inner failure")
+        assert DistributedOptimizer.load_state_dict is outer_load
+        assert optimizer.load_state_dict(saved) == "loaded"
+        raise RuntimeError("outer failure")
     assert DistributedOptimizer.load_state_dict is original_load
 
 

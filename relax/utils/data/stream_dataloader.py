@@ -5,10 +5,11 @@ import logging
 import pickle
 import time
 from argparse import Namespace
+from collections.abc import Callable
 from concurrent.futures import CancelledError
 from functools import partial
 from threading import Event
-from typing import Any, Callable
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -926,6 +927,10 @@ def get_data_from_transfer_queue(
             dominates ``tgd_bcast_tp_time``.  Caller must ensure
             ``rollout_routed_experts`` is not in ``data_fields`` (its bcast
             path is incompatible) — actor.py guards this.
+        token_budget: Target token count to request instead of a fixed batch size.
+        allow_underfill: Hint passed in ``sampling_config`` when ``token_budget`` is set
+            to indicate whether the sampler may return fewer tokens than requested.
+            ``IdentityWindowSampler`` ignores this hint.
         post_process: Move and reshape rollout fields for Megatron. Set to
             False only for CPU-only background prefetch; the training thread
             must materialize each micro-batch before use.
@@ -1302,7 +1307,9 @@ def get_data_from_transfer_queue(
             for sample in rollout_data["multimodal_train_inputs"]
         ]
 
-    if task_name == "sft_train" and getattr(args, "sft_dp_balance_strategy", "kk") == "lpt":
+    if getattr(args, "sft_dp_balance_strategy", "kk") == "lpt" and (
+        task_name == "sft_train" or task_name.startswith("sft_train:executor")
+    ):
         # The request is GBS / DP, but the sampler owns the actual local row count.
         rows = batch_meta.size
         if rows <= 0 or any(len(rollout_data[key]) != rows for key in ("tokens", "loss_masks", "total_lengths")):
@@ -1363,6 +1370,9 @@ def post_process_rollout_data(args, rollout_data):
 
     replay_consumer = replay_data_manager.register_consumer(rollout_kinds(args))
     replay_consumer.receive_references(rollout_data)
+    if getattr(args, "use_rollout_mm_embedding_replay", False) and mpu.is_pipeline_first_stage():
+        # The replay consumer resolves visual slots with the model's token IDs before packing.
+        rollout_data["mm_replay_tokens_cpu"] = rollout_data["tokens"]
     if Envs.RELAX_SFT_SELECTIVE_LOGITS and args.loss_type == "sft":
         masks = rollout_data["loss_masks"]
         # Per-rank fetch supplies CPU masks. Never copy CUDA masks back in the
@@ -1380,6 +1390,17 @@ def post_process_rollout_data(args, rollout_data):
         ]
 
     cuda_dev = device_utils.make_current_torch_device()
+    if (
+        getattr(args, "hybrid", False)
+        and args.train_backend == "megatron"
+        and args.loss_type == "policy_loss"
+        and args.compute_advantages_and_returns
+        and args.rollout_data_postprocess_path is None
+        and mpu.is_pipeline_last_stage()
+    ):
+        from relax.backends.megatron.loss import prepare_response_indices
+
+        prepare_response_indices(args, rollout_data, device=cuda_dev)
     rollout_data["tokens"] = [torch.as_tensor(t, dtype=torch.long, device=cuda_dev) for t in rollout_data["tokens"]]
     rollout_data["loss_masks"] = [
         torch.as_tensor(t, dtype=torch.int, device=cuda_dev) for t in rollout_data["loss_masks"]
@@ -1811,7 +1832,7 @@ class StreamingTQIterator:
             # Copy CPU tensors too so later mutations cannot change recorded rows.
             log_data = tree_map(
                 lambda value: value.detach().to(device="cpu", copy=True) if isinstance(value, torch.Tensor) else value,
-                data,
+                {key: value for key, value in data.items() if key != "mm_replay_tokens_cpu"},
             )
             self._buffer.append((log_data, meta))
             self._last_real_batch = (data, meta)

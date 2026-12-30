@@ -165,6 +165,7 @@ jobs:
 
       - name: Upload test results
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: ${{ env.ARTIFACT_NAME }}
@@ -195,13 +196,13 @@ jobs:
         uses: ./.github/actions/prepare-image
         timeout-minutes: 120
         with:
-          dockerfile: docker/Dockerfile.npu_turbo
+          dockerfile: docker/Dockerfile.npu
           platform: linux/arm64
           build-args: |
             NO_PROXY=localhost,127.0.0.1,::1,mirrors.tuna.tsinghua.edu.cn
             SOC_VERSION=ascend910_9392
             SOC_VERSION_FOR_SGL_BUILD=Ascend910_9392
-          hash-key: ${{ hashFiles('docker/Dockerfile.npu_turbo', '.dockerignore', 'requirements.txt', 'docker/npu_patch/fsdp_turbo/**', 'docker/patch/sglang-router/**', 'docker/scripts/build_sglang_router.sh', '.github/actions/prepare-image/action.yml') }}
+          hash-key: ${{ hashFiles('docker/Dockerfile.npu', '.dockerignore', 'requirements.txt', 'docker/npu_patch/*.patch', 'docker/patch/sglang-router/**', 'docker/scripts/build_sglang_router.sh', '.github/actions/prepare-image/action.yml') }}
 
       - name: Acquire test devices
         id: devices
@@ -221,7 +222,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$ARTIFACT_DIR"
-          # Keep the Turbo entrypoint so pytest inherits the CANN and fused operator environments.
+          # Keep the image entrypoint so pytest inherits the CANN environment.
           docker run --pull never --rm --init \
             --name "$CI_CONTAINER_NAME" \
             --runtime ascend \
@@ -231,12 +232,16 @@ jobs:
             --workdir /workspace/Relax \
             --env "ASCEND_VISIBLE_DEVICES=${CI_DEVICES:?Missing device allocation}" \
             --env ASCEND_RT_VISIBLE_DEVICES=0,1 \
+            --env HCCL_HOST_SOCKET_PORT_RANGE=auto \
+            --env HCCL_NPU_SOCKET_PORT_RANGE=auto \
+            --env OMP_NUM_THREADS=1 --env MKL_NUM_THREADS=1 --env OPENBLAS_NUM_THREADS=1 \
             "$CI_IMAGE" bash -eo pipefail -c '
               cp -a --no-preserve=ownership /source/. /workspace/Relax/
               export LD_LIBRARY_PATH=/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:${LD_LIBRARY_PATH:-}
               npu-smi info
               python3 -c "import torch, torch_npu; assert torch.npu.device_count() == 2, torch.npu.device_count()"
-              python3 -m pytest tests/npu -v -ra --tb=short --durations=50 --junitxml=/artifacts/junit.xml \
+              python3 -m pytest tests/npu -n 8 --dist loadfile --max-worker-restart=0 \
+                -v -ra --tb=short --durations=50 --junitxml=/artifacts/junit.xml \
                 2>&1 | tee /artifacts/pytest.log
             '
 
@@ -249,6 +254,7 @@ jobs:
 
       - name: Upload test results
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: ${{ env.ARTIFACT_NAME }}

@@ -1,9 +1,9 @@
 diff --git a/build.sh b/build.sh
-index b5e84e3..e4c4a21 100755
+index b5e84e3176282dcef915d37514468804456558eb..e4c4a21d135942b8cabb8156a1a1c6596400ab09 100755
 --- a/build.sh
 +++ b/build.sh
 @@ -56,7 +56,7 @@ TARGET:
-
+ 
  SOC_VERSION:
      Ascend910B1         A2 chip. Valid for deepep/deepep2/kernels.
 -    Ascend910_9382      A3 chip. Valid for all/deepep/kernels.
@@ -34,10 +34,38 @@ index b5e84e3..e4c4a21 100755
          all )
              if [[ "$SOC_VERSION" == "Ascend950" ]]; then
 diff --git a/contrib/torch_memory_saver/csrc/core.cpp b/contrib/torch_memory_saver/csrc/core.cpp
-index 4551b8d..5db6786 100644
+index 4551b8d234913fd47d17e92ead16c2af06369780..251c377f40cd151622dbc83f5aa584f3e7cc9231 100644
 --- a/contrib/torch_memory_saver/csrc/core.cpp
 +++ b/contrib/torch_memory_saver/csrc/core.cpp
-@@ -46,10 +46,14 @@ aclError TorchMemorySaver::free(void *ptr) {
+@@ -1,6 +1,7 @@
+ #include "core.h"
+ #include "api_forwarder.h"
+ #include "utils.h"
++#include <string>
+ 
+ TorchMemorySaver::TorchMemorySaver() {}
+ 
+@@ -13,15 +14,15 @@ aclError TorchMemorySaver::malloc(void **ptr, int device, size_t size,
+                                   const std::string &tag,
+                                   const bool enable_cpu_backup) {
+   aclrtDrvMemHandle allocHandle;
+-  CANNUtils::cann_mem_create(&allocHandle, size, device);
+-  int ret = aclrtReserveMemAddress(ptr, size, 0, nullptr, 0);
++  size_t alloc_size = CANNUtils::cann_mem_create(&allocHandle, size, device);
++  int ret = aclrtReserveMemAddress(ptr, alloc_size, 0, nullptr, 0);
+   SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtReserveMemAddress failed");
+-  ret = aclrtMapMem(*ptr, size, 0, allocHandle, 0);
++  ret = aclrtMapMem(*ptr, alloc_size, 0, allocHandle, 0);
+   SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtMapMem failed");
+   {
+     const std::lock_guard<std::mutex> lock(allocator_metadata_mutex_);
+     allocation_metadata_.emplace(
+-        *ptr, AllocationMetadata{size, device, allocHandle, tag,
++        *ptr, AllocationMetadata{alloc_size, device, allocHandle, tag,
+                                  enable_cpu_backup, nullptr});
+   }
+ #ifdef TMS_DEBUG_LOG
+@@ -46,10 +47,13 @@ aclError TorchMemorySaver::free(void *ptr) {
    static constexpr int32_t kSyncTimeoutMs = 3000;
    int ret = aclrtSynchronizeDeviceWithTimeout(kSyncTimeoutMs);
    SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtSynchronizeDeviceWithTimeout failed.");
@@ -45,8 +73,7 @@ index 4551b8d..5db6786 100644
 -  SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtUnmapMem failed.");
 -  ret = aclrtFreePhysical(metadata.allocHandle);
 -  SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtFreePhysical failed.");
-+  // A cached block may be evicted while paused. Its VA and CPU backup
-+  // still belong to us, but pause() already released the physical memory.
++  // pause() may have released this cached block before eviction.
 +  if (metadata.allocHandle != nullptr) {
 +    ret = aclrtUnmapMem(ptr);
 +    SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtUnmapMem failed.");
@@ -55,43 +82,99 @@ index 4551b8d..5db6786 100644
 +  }
    ret = aclrtReleaseMemAddress(ptr);
    SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtReleaseMemAddress failed.");
-
-@@ -78,6 +82,9 @@ void TorchMemorySaver::pause(const std::string &tag) {
+ 
+@@ -77,6 +81,9 @@ void TorchMemorySaver::pause(const std::string &tag) {
+     if (!tag.empty() && metadata.tag != tag) {
        continue;
      }
-
 +    if (metadata.allocHandle == nullptr) {
 +      continue;
 +    }
+ 
      if (metadata.enable_cpu_backup) {
        if (nullptr == metadata.cpu_backup) {
-         aclrtMallocHost(&metadata.cpu_backup, metadata.size);
 @@ -92,6 +99,7 @@ void TorchMemorySaver::pause(const std::string &tag) {
      SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtUnmapMem failed.");
      ret = aclrtFreePhysical(metadata.allocHandle);
      SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtFreePhysical failed.");
 +    metadata.allocHandle = nullptr;
-
+ 
  #ifdef TMS_DEBUG_LOG
      std::cout << "[torch_memory_saver.cpp] TorchMemorySaver.pause"
-@@ -117,10 +125,14 @@ void TorchMemorySaver::resume(const std::string &tag) {
+@@ -107,7 +115,6 @@ void TorchMemorySaver::pause(const std::string &tag) {
+ 
+ void TorchMemorySaver::resume(const std::string &tag) {
+   const std::lock_guard<std::mutex> lock(allocator_metadata_mutex_);
+-
+   for (auto it = allocation_metadata_.begin(); it != allocation_metadata_.end();
+        ++it) {
+     void *ptr = it->first;
+@@ -116,11 +123,16 @@ void TorchMemorySaver::resume(const std::string &tag) {
+     if (!tag.empty() && metadata.tag != tag) {
        continue;
      }
-
 +    if (metadata.allocHandle != nullptr) {
 +      continue;
 +    }
+ 
      aclrtDrvMemHandle newAllocHandle;
-     CANNUtils::cann_mem_create(&newAllocHandle, metadata.size, metadata.device);
-
+-    CANNUtils::cann_mem_create(&newAllocHandle, metadata.size, metadata.device);
++    metadata.size = CANNUtils::cann_mem_create(&newAllocHandle, metadata.size,
++                                               metadata.device);
+ 
 -    aclrtMapMem(ptr, metadata.size, 0, newAllocHandle, 0);
 +    const aclError ret = aclrtMapMem(ptr, metadata.size, 0, newAllocHandle, 0);
 +    SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtMapMem failed during resume.");
-
+ 
      if (metadata.enable_cpu_backup) {
        SIMPLE_CHECK(metadata.cpu_backup != nullptr,
+diff --git a/contrib/torch_memory_saver/csrc/utils.h b/contrib/torch_memory_saver/csrc/utils.h
+index 980273f35cd080dc90243c5d9f204f3cadd098fd..9bcc11a45ae920b6c723a61b84c375a37feaf825 100644
+--- a/contrib/torch_memory_saver/csrc/utils.h
++++ b/contrib/torch_memory_saver/csrc/utils.h
+@@ -24,8 +24,8 @@
+   } while (false)
+ 
+ namespace CANNUtils {
+-static void cann_mem_create(aclrtDrvMemHandle *alloc_handle, size_t size,
+-                            int device) {
++static size_t cann_mem_create(aclrtDrvMemHandle *alloc_handle, size_t size,
++                              int device) {
+   aclrtPhysicalMemProp prop = {};
+   prop.allocationType = ACL_MEM_ALLOCATION_TYPE_PINNED;
+   prop.location.type = ACL_MEM_LOCATION_TYPE_DEVICE;
+@@ -33,8 +33,28 @@ static void cann_mem_create(aclrtDrvMemHandle *alloc_handle, size_t size,
+   prop.memAttr = ACL_HBM_MEM_HUGE;
+   prop.reserve = 0;
+   prop.handleType = ACL_MEM_HANDLE_TYPE_NONE;
+-  aclError ret = aclrtMallocPhysical(alloc_handle, size, &prop, 0);
++
++  // aclrtMallocPhysical / aclrtReserveMemAddress / aclrtMapMem all require
++  // sizes aligned to the allocation granularity (2 MiB on Ascend HBM).
++  // Small allocations (e.g. 32 B) otherwise fail with
++  // ACL_ERROR_RT_DRV_INTERNAL_ERROR (507899).
++  size_t granularity = 0;
++  aclError gran_ret = aclrtMemGetAllocationGranularity(
++      &prop, ACL_RT_MEM_ALLOC_GRANULARITY_MINIMUM, &granularity);
++  if (gran_ret != ACL_SUCCESS || granularity == 0) {
++    granularity = 2 * 1024 * 1024;
++  }
++  size_t aligned_size = ((size + granularity - 1) / granularity) * granularity;
++
++  aclError ret = aclrtMallocPhysical(alloc_handle, aligned_size, &prop, 0);
++  if (ret != ACL_SUCCESS) {
++    std::cerr << "[torch_memory_saver.cpp] aclrtMallocPhysical failed"
++              << " ret=" << ret << " size=" << size
++              << " aligned_size=" << aligned_size << " device=" << device
++              << " granularity=" << granularity << std::endl;
++  }
+   SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtMallocPhysical failed");
++  return aligned_size;
+ }
+ 
+ static int cann_ctx_get_device() {
 diff --git a/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py b/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
-index b14c561..249d0bb 100644
+index b14c56125bac1300bb1ce52262c48c4fda94c344..fd85192538fe18a70bf1d254717361da1354af0f 100644
 --- a/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
 +++ b/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
 @@ -36,6 +36,7 @@ class TorchMemorySaver:
@@ -109,7 +192,7 @@ index b14c561..249d0bb 100644
 +            **kwargs,
          ):
              yield
-
+ 
 @@ -115,12 +117,17 @@ class _TorchMemorySaverImpl:
          capture_error_mode,
          tag: str,
@@ -129,8 +212,19 @@ index b14c561..249d0bb 100644
          ):
              with self._with_region_config(tag=tag, enable_cpu_backup=enable_cpu_backup):
                  yield
+@@ -155,9 +162,7 @@ class _TorchMemorySaverImpl:
+                 yield
+ 
+             torch.npu.synchronize()
+-            # Note that this operation does not release the device memory immediately. The memory will
+-            # only be released after the memory region is resumed and empty_cache() is invoked.
+-            torch_npu._C._npu_releasePool(torch.npu.current_device(), pool.id)
++            # torch_npu 2.13 balances use_mem_pool and releases the pool on destruction.
+             del pool
+         finally:
+             self._binary_wrapper.cdll.tms_set_interesting_region(True)
 diff --git a/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py b/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
-index 01d497f..a13a822 100644
+index 01d497fe8c011d4abb037b40ba107a206038b1d2..a13a822f264a14284cadabba3fda6642cee2109f 100644
 --- a/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
 +++ b/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
 @@ -22,8 +22,12 @@ if (pathlib.Path(__file__).parent / "_cann").is_dir():
@@ -161,3 +255,57 @@ index 01d497f..a13a822 100644
      os.environ["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join(
          list(dict.fromkeys(_vendors + [path for path in _opp_paths if path]))
      )
+diff --git a/python/sgl_kernel_npu/sgl_kernel_npu/implementation/triton/mamba/short_conv.py b/python/sgl_kernel_npu/sgl_kernel_npu/implementation/triton/mamba/short_conv.py
+index 8001c3691fc1dd3293df769068357541162a5d5e..f4b4ca2468a40052a113d9f28af5f1b22d8720e4 100644
+--- a/python/sgl_kernel_npu/sgl_kernel_npu/implementation/triton/mamba/short_conv.py
++++ b/python/sgl_kernel_npu/sgl_kernel_npu/implementation/triton/mamba/short_conv.py
+@@ -19,9 +19,11 @@ def _vector_cores(device_index):
+ 
+ def _validate(x, weight, dilation, single_token):
+     if x.ndim != 3 or weight.ndim != 3:
+-        raise ValueError("Expected input [B,10240,T] and weight [10240,1,4]")
+-    if x.shape[1] != 10240 or tuple(weight.shape) != (10240, 1, 4):
+-        raise ValueError("PLE requires C=10240 and weight [10240,1,4]")
++        raise ValueError("Expected input [B,C,T] and weight [C,1,4]")
++    # The kernel specializes C at compile time. Both widths divide into
++    # whole tiles for each block size used by launch_info.
++    if x.shape[1] not in (8192, 10240) or tuple(weight.shape) != (x.shape[1], 1, 4):
++        raise ValueError("PLE requires C=8192 or 10240 and weight [C,1,4]")
+     if x.device != weight.device or x.device.type != "npu":
+         raise ValueError("Input and weight must be on the same NPU")
+     if x.dtype not in (torch.bfloat16, torch.float16) or weight.dtype != x.dtype:
+@@ -41,11 +43,12 @@ def _validate(x, weight, dilation, single_token):
+ def launch_info(x, weight, dilation, *, single_token=False):
+     """Validate depthwise convolution inputs and choose the channel tile.
+ 
+-    x is [B,10240,9+W] and weight is [10240,1,4], contiguous on the same
++    C is 8192 or 10240.
++    x is [B,C,9+W] and weight is [C,1,4], contiguous on the same
+     NPU with matching BF16 or FP16 dtype. Dilation is 3 and W is 1..4.
+     The caller supplies nine history positions followed by W new tokens.
+-    For example, input [B,10240,13] produces output [B,4,10240].
+-    single_token=True requires W=1 and returns [B,10240].
++    For example, input [B,C,13] produces output [B,4,C].
++    single_token=True requires W=1 and returns [B,C].
+ 
+     All supported shapes use the same FP32-accumulating Triton kernel.
+     W=1 uses 512/1024-channel tiles for B=1/B>1; W=2..4 uses 256/512.
+diff --git a/python/sgl_kernel_npu/sgl_kernel_npu/operators/mamba/short_conv.py b/python/sgl_kernel_npu/sgl_kernel_npu/operators/mamba/short_conv.py
+index ee6a2579cee6f77ee68d6464a0b3be454959398c..74b6b6fc1771f61b3d0737138aef0267e9e23ecc 100644
+--- a/python/sgl_kernel_npu/sgl_kernel_npu/operators/mamba/short_conv.py
++++ b/python/sgl_kernel_npu/sgl_kernel_npu/operators/mamba/short_conv.py
+@@ -46,10 +46,11 @@ def _short_conv_torch(conv_input, weight, dilation, *, single_token=False):
+ def short_conv(conv_input, weight, dilation, *, single_token=False, impl="auto"):
+     """Apply depthwise convolution with dilation 3 to PLE inputs.
+ 
+-    conv_input is contiguous [B,10240,9+W], W=1..4. weight is contiguous
+-    [10240,1,4] on the same NPU, with the same BF16 or FP16 dtype.
++    C is 8192 or 10240.
++    conv_input is contiguous [B,C,9+W], W=1..4. weight is contiguous
++    [C,1,4] on the same NPU, with the same BF16 or FP16 dtype.
+     Integer dilation must be 3. Boolean single_token defaults to False;
+-    True requires W=1. Return [B,W,10240], or [B,10240] when single_token
++    True requires W=1. Return [B,W,C], or [B,C] when single_token
+     is True, in the input dtype. Inputs are unchanged. impl defaults to auto,
+     selecting Triton.
+ 

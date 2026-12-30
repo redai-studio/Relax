@@ -470,7 +470,7 @@ def test_score_centering_requires_matching_raw_images_and_training_features():
 
 
 def test_score_centering_capture_resolves_real_model_vocab_once(monkeypatch):
-    import relax.utils.misc as misc
+    from relax.utils import misc
 
     args = _args(hf_checkpoint="model", score_centering_vocab_size=None, vocab_size=128)
     calls = []

@@ -68,7 +68,7 @@ class _PinnedTWEnv(AlfredTWEnv):
         self._pinned_game_file = game_file
         super().__init__(config, train_eval=train_eval)
 
-    def collect_game_files(self, verbose: bool = False) -> None:  # noqa: D401 - override
+    def collect_game_files(self, verbose: bool = False) -> None:
         self.game_files = [self._pinned_game_file]
         self.num_games = 1
 

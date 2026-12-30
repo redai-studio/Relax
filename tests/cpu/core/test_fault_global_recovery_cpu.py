@@ -40,9 +40,8 @@ def test_cancelled_startup_stage_keeps_classification_and_resets_on_retry(runtim
     controller = startup_controller(runtime, (Roles.actor,), [])
     recovery = prepare_handoff(controller, runtime)
     startup = GlobalStartup(runtime, recovery, initialized=True)
-    with pytest.raises(asyncio.CancelledError):
-        with getattr(startup, stage)():
-            raise asyncio.CancelledError
+    with pytest.raises(asyncio.CancelledError), getattr(startup, stage)():
+        raise asyncio.CancelledError
     startup.fail(False, recovery)
     assert recovery.outcome == ("recovery_failed" if reason else None)
     if reason:
@@ -335,7 +334,7 @@ def test_actual_error_return_flows_through_restart_consume_and_training_loop(run
     observe(runtime, (Roles.actor,))
     controller.runtime_env = {}
     controller.config.use_agentic_rollout = False
-    controller._autoscaler_config = None
+    controller._autoscaler_apps = []
     controller._health_manager.stop = lambda **kwargs: None
     controller._cancel_pending_tasks = lambda: None
     controller._dispose_rollout_manager = lambda: True

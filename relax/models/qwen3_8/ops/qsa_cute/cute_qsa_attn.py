@@ -347,21 +347,25 @@ def qsa_sparse_attention(
 
     Args:
         q: ``[B, TQ, HQ, D]`` (no head padding required; any ``HQ/H >= 1``).
-        k/v: ``[B, TK, H, D]``. ``TK`` may exceed ``TQ`` under allgather context
+        k: ``[B, TK, H, D]`` Key tensor used to compute attention scores with local queries.
+        v: ``[B, TK, H, D]`` Value tensor whose vectors are combined using the attention weights.
+            ``TK`` may exceed ``TQ`` under allgather context
             parallelism (local queries against the globally gathered K/V).
         block_indices: ``[B, TQ, S]`` GLOBAL block ids in the ``block_bases`` space
             (document-local ids must be offset by the caller under packed THD).
             Slots beyond ``block_counts`` are ignored.
         block_counts: ``[B, TQ]`` valid slots per query.
-        block_bases / block_ends: ``[num_blocks]`` first token and one-past-last
-            valid token of every block (encodes ragged document tails and
-            fully-future own blocks; the kernels never see cu_seqlens).
+        block_bases: ``[num_blocks]`` Inclusive global start index of each block.
+        block_ends: ``[num_blocks]`` Exclusive global end index of each block.
+            These boundaries encode ragged document tails and fully-future
+            own blocks without exposing cu_seqlens to the kernels.
         scale: attention scale, default ``D ** -0.5``.
         q_positions: ``[TQ]`` global token position of each query row for causal
             masking. Defaults to ``arange(TQ)``; REQUIRED when ``TQ != TK``.
         static_shapes: build the superset / CSR structures at shape-only upper bounds
             without host synchronization (CUDA-graph capturable). Results are
             bit-identical to the default builders.
+        precomputed_ss: Optional precomputed query-tile superset metadata used to avoid rebuilding the supersets.
     """
     if scale is None:
         scale = k.shape[-1] ** -0.5

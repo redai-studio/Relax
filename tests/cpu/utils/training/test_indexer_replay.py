@@ -54,10 +54,9 @@ def test_indexer_replay_forward_stage_restores_after_failure():
     IndexerReplay.begin_step([3])
     IndexerReplay.set_stage("replay_backward")
 
-    with pytest.raises(RuntimeError, match="forward failed"):
-        with IndexerReplay.forward_stage():
-            assert IndexerReplay.get_stage() == "replay_forward"
-            raise RuntimeError("forward failed")
+    with pytest.raises(RuntimeError, match="forward failed"), IndexerReplay.forward_stage():
+        assert IndexerReplay.get_stage() == "replay_forward"
+        raise RuntimeError("forward failed")
 
     assert IndexerReplay.get_stage() == "replay_backward"
 

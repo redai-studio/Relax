@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""
-DCS Coordinator Service - Control plane for the Distributed Checkpoint Service.
+"""DCS Coordinator Service - Control plane for the Distributed Checkpoint Service.
 
 Responsibilities:
 - Role registration and discovery
@@ -19,7 +18,7 @@ import asyncio
 import logging
 import threading
 import time
-from typing import Any, Dict
+from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
@@ -57,7 +56,7 @@ class RegisterRequest(BaseModel):
     ip: str | None = None
     port: int | None = None
     device_id: int | None = None
-    metadata: Dict[str, Any] | None = None
+    metadata: dict[str, Any] | None = None
 
 
 class RegisterResponse(BaseModel):
@@ -79,7 +78,7 @@ class HeartbeatResponse(BaseModel):
 class TopologyResponse(BaseModel):
     """Response model for topology query."""
 
-    nodes: Dict[str, Dict[int, Dict[str, Any]]]
+    nodes: dict[str, dict[int, dict[str, Any]]]
     world_size: int
 
 
@@ -124,8 +123,7 @@ DCS_SERVE_MAX_ONGOING_REQUESTS = Envs.DCS_SERVE_MAX_ONGOING_REQUESTS
 )
 @serve.ingress(app)
 class DCSCoordinator:
-    """
-    DCS Coordinator - The control plane service.
+    """DCS Coordinator - The control plane service.
 
     Central management service for the Distributed Checkpoint Service:
 
@@ -244,7 +242,7 @@ class DCSCoordinator:
             actor_id: If provided, only remove the registration owned by this actor
 
         Returns:
-            Dict with status message
+            dict with status message
 
         Raises:
             HTTPException(404): If the registration is absent or belongs to another actor
@@ -292,7 +290,7 @@ class DCSCoordinator:
 
         Returns:
             TopologyResponse with:
-                - nodes: Dict of {role: {rank: {node_info}}}
+                - nodes: dict of {role: {rank: {node_info}}}
                 - world_size: Total number of nodes
         """
         if role_filter:
@@ -363,7 +361,7 @@ class DCSCoordinator:
             rank: Rank within the role
 
         Returns:
-            Dict with global_rank
+            dict with global_rank
 
         Raises:
             HTTPException(404): If node not found
@@ -474,7 +472,7 @@ class DCSCoordinator:
 
 def create_dcs_deployment(
     config: DCSConfig | None = None,
-    ray_actor_options: Dict[str, Any] | None = None,
+    ray_actor_options: dict[str, Any] | None = None,
 ):
     """Create a Ray Serve deployment for the coordinator.
 

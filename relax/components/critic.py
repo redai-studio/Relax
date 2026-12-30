@@ -3,7 +3,7 @@
 import threading
 import time
 from argparse import Namespace
-from typing import Any, Optional
+from typing import Any
 
 import ray
 from ray import serve
@@ -34,7 +34,7 @@ class Critic(Base):
     def __init__(
         self,
         healthy: Any,
-        pgs: Optional[Any],
+        pgs: Any | None,
         num_gpus: int,
         config: Namespace,
         role: str,
@@ -59,7 +59,7 @@ class Critic(Base):
         self.critic_model.init_and_wait(config, role=self.role, with_ref=False)
         self.step = getattr(self.config, "start_rollout_id", None) or 0
         # Wired by controller in colocate PPO to gate wake_up on SGLang offload.
-        self._rollout_barrier: Optional[RolloutOffloadBarrier] = None
+        self._rollout_barrier: RolloutOffloadBarrier | None = None
 
         # Detach the blocking train loop to a background thread so Serve's
         # user-event-loop probe stays green; without this the sync
@@ -70,7 +70,7 @@ class Critic(Base):
     def set_barriers(
         self,
         *,
-        rollout: Optional[RolloutOffloadBarrier] = None,
+        rollout: RolloutOffloadBarrier | None = None,
         peers: Any = None,  # accepted for interface parity; critic has no peers to wait on
     ) -> None:
         del peers
@@ -83,7 +83,7 @@ class Critic(Base):
         try:
             self.train()
         except Exception as exc:
-            error_msg = f"Critic training failed at step {self.step}: {type(exc).__name__}: {str(exc)}"
+            error_msg = f"Critic training failed at step {self.step}: {type(exc).__name__}: {exc!s}"
             self._logger.exception(error_msg)
             try:
                 self.healthy.report_error.remote("critic", error_msg)

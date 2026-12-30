@@ -10,7 +10,6 @@ round-trips against it. Pure-tensor, no distributed / GPU.
 
 from __future__ import annotations
 
-import pytest
 import torch
 
 from relax.backends.megatron.cp_utils import gdn_cp_slice, gdn_reassemble_full, slice_with_cp
@@ -150,7 +149,7 @@ def _toy_gdn_like(full_seq, w_in, w_scan, w_out):
     return scanned @ w_out  # [S, 1, C]
 
 
-def _parity_worker(rank, world_size, init_method):
+def _assert_cp_forward_backward_parity(rank: int, cp_size: int, cp_group) -> None:
     import torch.distributed as dist
 
     from relax.backends.megatron.cp_utils import (
@@ -159,85 +158,122 @@ def _parity_worker(rank, world_size, init_method):
         gdn_reassemble_full,
     )
 
-    dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=world_size)
-    try:
-        torch.manual_seed(0)  # identical params + input on every rank (DDP replicas)
-        c = 4
-        cp_size = world_size
-        # Two samples, each length a multiple of 2*cp so slice_with_cp needs no pad.
-        chunk = 3
-        base = 2 * cp_size * chunk
-        full_lens = [base * (i + 1) for i in range(2)]
-        full_samples = [torch.randn(n, 1, c, dtype=torch.float64) for n in full_lens]
-        x_full = torch.cat(full_samples, dim=0)
-        local_lens = [n // cp_size for n in full_lens]
-        cu_seqlens = _full_cu_seqlens(local_lens, cp_size).tolist()
+    assert dist.get_world_size(group=cp_group) == cp_size
+    cp_rank = dist.get_rank(group=cp_group)
+    assert 0 <= cp_rank < cp_size
 
-        # Shared weights (identical across ranks). Separate leaves for the CP path
-        # and the single-rank reference so their .grad don't collide.
-        w_in0 = torch.randn(c, c, dtype=torch.float64)
-        w_scan0 = torch.randn(c, c, dtype=torch.float64)
-        w_out0 = torch.randn(c, c, dtype=torch.float64)
+    torch.manual_seed(0)  # identical params + input on every rank (DDP replicas)
+    c = 4
+    # Two samples, each length a multiple of 2*cp so slice_with_cp needs no pad.
+    chunk = 3
+    base = 2 * cp_size * chunk
+    full_lens = [base * (i + 1) for i in range(2)]
+    full_samples = [torch.randn(n, 1, c, dtype=torch.float64) for n in full_lens]
+    x_full = torch.cat(full_samples, dim=0)
+    local_lens = [n // cp_size for n in full_lens]
+    cu_seqlens = _full_cu_seqlens(local_lens, cp_size).tolist()
 
-        def leaves():
-            return (
-                w_in0.clone().requires_grad_(True),
-                w_scan0.clone().requires_grad_(True),
-                w_out0.clone().requires_grad_(True),
-            )
+    # Shared weights (identical across ranks). Separate leaves for the CP path
+    # and the single-rank reference so their .grad don't collide.
+    w_in0 = torch.randn(c, c, dtype=torch.float64)
+    w_scan0 = torch.randn(c, c, dtype=torch.float64)
+    w_out0 = torch.randn(c, c, dtype=torch.float64)
 
-        # --- Reference: full sequence on one rank, loss over ALL positions ---
-        x_ref = x_full.clone().requires_grad_(True)
-        w_in_r, w_scan_r, w_out_r = leaves()
-        out_ref = _toy_gdn_like(x_ref, w_in_r, w_scan_r, w_out_r)
-        loss_ref = out_ref.pow(2).sum()
-        loss_ref.backward()
-
-        # --- CP path on this rank: shard -> project -> all-gather -> reassemble
-        #     -> scan -> re-slice -> output proj; loss over this rank's shard ---
-        x_local = _shard_full_like_relax(full_samples, cp_size, rank).clone().requires_grad_(True)
-        w_in_c, w_scan_c, w_out_c = leaves()
-
-        qkvzba_local = x_local @ w_in_c
-        gathered = _AllGatherFullSequence.apply(qkvzba_local, dist.group.WORLD)
-        full = gdn_reassemble_full(gathered, cu_seqlens, cp_size)
-        scanned = torch.cumsum(full, dim=0) @ w_scan_c
-        shard = gdn_cp_slice(scanned, cu_seqlens, cp_size, rank)
-        out_cp = shard @ w_out_c
-        loss_cp = out_cp.pow(2).sum()
-        loss_cp.backward()
-
-        # (1) forward parity: this rank's output == the rank's slice of the ref output
-        out_ref_shard = gdn_cp_slice(out_ref.detach(), cu_seqlens, cp_size, rank)
-        assert torch.allclose(out_cp.detach(), out_ref_shard, atol=1e-9), f"rank{rank}: forward mismatch"
-
-        # (2) input-grad parity: x_local.grad == the rank's slice of dL/dx_full.
-        #     Requires the reduce-scatter backward to sum cross-rank contributions.
-        x_grad_ref_shard = gdn_cp_slice(x_ref.grad, cu_seqlens, cp_size, rank)
-        assert torch.allclose(x_local.grad, x_grad_ref_shard, atol=1e-9), (
-            f"rank{rank}: input-grad mismatch — cross-CP-rank gradient dropped (reduce-scatter backward missing?)"
+    def leaves():
+        return (
+            w_in0.clone().requires_grad_(True),
+            w_scan0.clone().requires_grad_(True),
+            w_out0.clone().requires_grad_(True),
         )
 
-        # (3) param-grad parity: DDP sums param grads across ranks (all-reduce),
-        #     which must equal the full reference param grads.
-        for name, g_cp, g_ref in (
-            ("w_in", w_in_c.grad.clone(), w_in_r.grad),
-            ("w_scan", w_scan_c.grad.clone(), w_scan_r.grad),
-            ("w_out", w_out_c.grad.clone(), w_out_r.grad),
-        ):
-            dist.all_reduce(g_cp, op=dist.ReduceOp.SUM)
-            assert torch.allclose(g_cp, g_ref, atol=1e-9), f"rank{rank}: {name} grad mismatch"
+    # --- Reference: full sequence on one rank, loss over ALL positions ---
+    x_ref = x_full.clone().requires_grad_(True)
+    w_in_r, w_scan_r, w_out_r = leaves()
+    out_ref = _toy_gdn_like(x_ref, w_in_r, w_scan_r, w_out_r)
+    loss_ref = out_ref.pow(2).sum()
+    loss_ref.backward()
+
+    # --- CP path on this rank: shard -> project -> all-gather -> reassemble
+    #     -> scan -> re-slice -> output proj; loss over this rank's shard ---
+    x_local = _shard_full_like_relax(full_samples, cp_size, cp_rank).clone().requires_grad_(True)
+    w_in_c, w_scan_c, w_out_c = leaves()
+
+    qkvzba_local = x_local @ w_in_c
+    gathered = _AllGatherFullSequence.apply(qkvzba_local, cp_group)
+    full = gdn_reassemble_full(gathered, cu_seqlens, cp_size)
+    scanned = torch.cumsum(full, dim=0) @ w_scan_c
+    shard = gdn_cp_slice(scanned, cu_seqlens, cp_size, cp_rank)
+    out_cp = shard @ w_out_c
+    loss_cp = out_cp.pow(2).sum()
+    loss_cp.backward()
+
+    # (1) forward parity: this rank's output == the rank's slice of the ref output
+    out_ref_shard = gdn_cp_slice(out_ref.detach(), cu_seqlens, cp_size, cp_rank)
+    assert torch.allclose(out_cp.detach(), out_ref_shard, atol=1e-9), (
+        f"cp={cp_size} rank{rank} (cp_rank={cp_rank}): forward mismatch"
+    )
+
+    # (2) input-grad parity: x_local.grad == the rank's slice of dL/dx_full.
+    #     Requires the reduce-scatter backward to sum cross-rank contributions.
+    x_grad_ref_shard = gdn_cp_slice(x_ref.grad, cu_seqlens, cp_size, cp_rank)
+    assert torch.allclose(x_local.grad, x_grad_ref_shard, atol=1e-9), (
+        f"cp={cp_size} rank{rank} (cp_rank={cp_rank}): input-grad mismatch — "
+        "cross-CP-rank gradient dropped (reduce-scatter backward missing?)"
+    )
+
+    # (3) param-grad parity: DDP sums param grads across ranks (all-reduce),
+    #     which must equal the full reference param grads.
+    for name, g_cp, g_ref in (
+        ("w_in", w_in_c.grad.clone(), w_in_r.grad),
+        ("w_scan", w_scan_c.grad.clone(), w_scan_r.grad),
+        ("w_out", w_out_c.grad.clone(), w_out_r.grad),
+    ):
+        dist.all_reduce(g_cp, op=dist.ReduceOp.SUM, group=cp_group)
+        assert torch.allclose(g_cp, g_ref, atol=1e-9), (
+            f"cp={cp_size} rank{rank} (cp_rank={cp_rank}): {name} grad mismatch"
+        )
+
+
+def _parity_worker(rank: int, init_method: str) -> None:
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    timeout = timedelta(seconds=15)
+    dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=4, timeout=timeout)
+    try:
+        # CP=4 over WORLD.
+        _assert_cp_forward_backward_parity(rank, 4, dist.group.WORLD)
+
+        # CP=2 over disjoint [0, 1] and [2, 3] subgroups.
+        cp2_groups = [
+            dist.new_group(ranks=[0, 1], backend="gloo", timeout=timeout),
+            dist.new_group(ranks=[2, 3], backend="gloo", timeout=timeout),
+        ]
+        cp2_group = cp2_groups[rank // 2]
+        _assert_cp_forward_backward_parity(rank, 2, cp2_group)
+        dist.barrier(group=dist.group.WORLD)
+        dist.destroy_process_group(cp2_group)
+
+        # CP=1 over single-rank subgroups.
+        cp1_groups = [dist.new_group(ranks=[r], backend="gloo", timeout=timeout) for r in range(4)]
+        cp1_group = cp1_groups[rank]
+        _assert_cp_forward_backward_parity(rank, 1, cp1_group)
+        dist.barrier(group=dist.group.WORLD)
+        dist.destroy_process_group(cp1_group)
     finally:
         dist.destroy_process_group()
+        assert not dist.is_initialized()
 
 
-@pytest.mark.parametrize("world_size", [1, 2, 4])
-def test_gdn_cp_forward_backward_parity(world_size, tmp_path):
-    """CP=world_size reproduces the CP=1 (full-sequence) forward *and*
-    gradients:
+def test_gdn_cp_forward_backward_parity(tmp_path):
+    """CP in {4, 2, 1} reproduces the full-sequence forward *and* gradients:
 
     output, input grad, and (all-reduced) parameter grads.
     """
+    import torch.distributed as dist
     import torch.multiprocessing as mp
 
-    mp.spawn(_parity_worker, args=(world_size, (tmp_path / "gloo").as_uri()), nprocs=world_size, join=True)
+    assert not dist.is_initialized()
+    mp.spawn(_parity_worker, args=((tmp_path / "gloo").as_uri(),), nprocs=4, join=True)
+    assert not dist.is_initialized()

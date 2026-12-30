@@ -23,7 +23,6 @@ def _normalize(text: str, **schema: Any) -> tuple[str, int | None]:
 
 
 def test_dsml_standard_arguments_preserve_literal_tags_and_whitespace() -> None:
-    pytest.importorskip("sglang.srt.function_call.function_call_parser")
     from sglang.srt.entrypoints.openai.protocol import Tool
     from sglang.srt.function_call.function_call_parser import FunctionCallParser
 

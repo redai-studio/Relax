@@ -58,6 +58,7 @@ from relax.engine.sft.runtime import (
     sft_tq_num_shards,
     should_run_sft_eval,
 )
+from relax.hot_tune.megatron.state import control_directory
 from relax.utils.data.processing_utils import load_tokenizer
 from relax.utils.data.processor_pool import ProcessorPool
 from relax.utils.env import Envs
@@ -983,8 +984,16 @@ class SFT(Base):
         timeout_sec = float(getattr(self.config, "sft_tq_timeout_minutes", None) or 30) * 60.0
         loop = asyncio.get_event_loop()
         deadline = loop.time() + timeout_sec
+        directory = control_directory(self.config)
+        marker = directory / "training-paused" if directory else None
         wait_count = 0
         while not self._stop_event.is_set():
+            if marker and marker.exists():
+                paused = loop.time()
+                while marker.exists() and not self._stop_event.is_set():
+                    await asyncio.sleep(1)
+                deadline += loop.time() - paused
+                continue
             partitions = await self.data_system_client.async_get_partition_list()
             if partitions is None:
                 return
@@ -1291,7 +1300,7 @@ class SFT(Base):
             while self.step < self.config.num_rollout and not self._stop_event.is_set():
                 await self._produce_one_step()
         except Exception as exc:
-            error_msg = f"SFT producer crashed at step {self.step}: {type(exc).__name__}: {str(exc)}"
+            error_msg = f"SFT producer crashed at step {self.step}: {type(exc).__name__}: {exc!s}"
             self._logger.exception(error_msg)
             # SFT producer failures are deterministic by nature — data schema
             # mismatches, malformed rows, alignment errors. Restarting the

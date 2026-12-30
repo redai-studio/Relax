@@ -1,10 +1,14 @@
-# DeepSeek V4.1 Flash-1017 multimodal checkpoint conversion
+# DeepSeek V4.1 Flash multimodal checkpoint conversion (1017 and 1214)
 
 [中文](./README.md)
 
-Relax freezes the DeepSeek-V4.1-Flash-1017 vision head by default, including the vision encoder (ViT) and the aligner. Training the vision head is currently unsupported.
+**Relax supports DeepSeek-V4.1-Flash-1214.** Both 1214 and 1017 use the same checkpoint conversion and launch procedures and the same training settings for SFT and OpenR1 GRPO.
 
-Both 128-GPU recipes use the full multimodal 1017 model for BF16 training on Hopper with CUDA 13. OpenR1 GRPO also uses BF16 for rollout. To serve the official 1017 model separately as a GenRM judge, point the judge's `model_path` at the original mixed-precision HF snapshot. [Hopper images](../../../../docker/README.md) · [SFT](../scripts/run-deepseek-v4.1-flash-1017-sft-128xh800.sh) · [OpenR1 GRPO](../scripts/run-deepseek-v4.1-flash-1017-openr1mm-128xh800.sh)
+The examples below use 1017. For 1214, replace `1017` with `1214` in model directory names and run `export HF_CKPT="$MODEL_DIR/DeepSeek-V4.1-Flash-1214-bf16-vision"` before launching training. Both launch scripts keep `1017` in their filenames. When switching versions, use a new `EXP_NAME` or `SAVE_DIR` to avoid resuming from a checkpoint for the previous version.
+
+Relax freezes the vision head on both versions by default, including the vision encoder (ViT) and the aligner. Training the vision head is currently unsupported.
+
+Both 128-GPU recipes use the full multimodal model for BF16 training on Hopper with CUDA 13. OpenR1 GRPO also uses BF16 for rollout. To serve the official 1017 model separately as a GenRM judge, point the judge's `model_path` at the original mixed-precision HF snapshot. [Hopper images](../../../../docker/README.md) · [SFT](../scripts/run-deepseek-v4.1-flash-1017-sft-128xh800.sh) · [OpenR1 GRPO](../scripts/run-deepseek-v4.1-flash-1017-openr1mm-128xh800.sh)
 
 For SFT, set `PROMPT_DATA` and optionally `VAL_DATA` to multimodal JSONL files with `messages`, `images`, and optional `tools` fields. For OpenR1, convert the source data to Parquet with `prompt`, `image`, and `label` columns. Split it into disjoint training and validation sets and pass them as `PROMPT_DATA` and `EVAL_DATA`. [OpenSearch-VL data preparation](../../../opensearch_vl/data-preparation.md) · [OpenR1 converter](../../../../scripts/tools/process_openr1.py)
 
@@ -32,6 +36,8 @@ To resume an interrupted conversion, append `--resume` to the same command. The 
 Run the appropriate command from the repository root on the head node with `MODEL_DIR` set as above. SFT reads `DATA_DIR/train.jsonl` by default and enables validation when `val.jsonl` is present. To resume an existing SFT run, set `EXP_NAME` to its original checkpoint directory name.
 
 OpenR1 GRPO uses low reasoning effort, a 2,048-token prompt limit, a 6,144-token response limit and CP2. The [reward function](../rewards/openr1mm.py) scores only the single nonempty `<answer>...</answer>` block after `</think>`. By default, it saves a training checkpoint every 50 steps in `${SAVE_DIR}/${EXP_NAME}/checkpoints/` and keeps the two most recent checkpoints.
+
+New runs train the MoE router weights by default. To resume an SFT or GRPO checkpoint trained with frozen routers, append `--freeze-params-name-list '\.mlp\.router\.weight$'` to the launch command so the trainable parameters match the saved optimizer state. This applies to both 1017 and 1214.
 
 Both scripts reuse the experiment directory. Keep `SAVE_DIR` and `EXP_NAME` unchanged to resume from an existing training checkpoint. Change either value to start a new experiment. Each launch adds a timestamp to the ClearML task name and writes logs to `${SAVE_DIR}/${EXP_NAME}/logs/submit-<timestamp>.log`.
 

@@ -56,15 +56,17 @@ class TestBoundedCheckpointSelection(unittest.TestCase):
             root = Path(folder) / "checkpoints/rl"
             self.state(root, 2)
             (root / "latest_checkpointed_iteration.txt").write_text("2")
-            with mock.patch.object(Path, "iterdir", side_effect=AssertionError("directory enumeration")):
-                with mock.patch.object(Path, "glob", side_effect=AssertionError("directory enumeration")):
-                    selected = recovery.select_checkpoint(
-                        [root],
-                        "rl",
-                        200,
-                        Path(folder) / "views",
-                        validator=lambda view, sft: 2,
-                    )
+            with (
+                mock.patch.object(Path, "iterdir", side_effect=AssertionError("directory enumeration")),
+                mock.patch.object(Path, "glob", side_effect=AssertionError("directory enumeration")),
+            ):
+                selected = recovery.select_checkpoint(
+                    [root],
+                    "rl",
+                    200,
+                    Path(folder) / "views",
+                    validator=lambda view, sft: 2,
+                )
             self.assertEqual((selected["step"], selected["completed"]), (2, 3))
 
     def test_invalid_latest_tries_only_fixed_formal_boundary(self):
@@ -175,28 +177,36 @@ class TestBoundedCheckpointSelection(unittest.TestCase):
                     calls.append(path)
                 return original_stat(path, *args, **kwargs)
 
-            with mock.patch.dict(sys.modules, {"torch.distributed.checkpoint": module}):
-                with mock.patch.object(checkpoint, "validate_checkpoint", return_value=2):
-                    with mock.patch.object(Path, "stat", stat):
-                        self.assertEqual(recovery.validate_native(root, False), 2)
+            with (
+                mock.patch.dict(sys.modules, {"torch.distributed.checkpoint": module}),
+                mock.patch.object(checkpoint, "validate_checkpoint", return_value=2),
+                mock.patch.object(Path, "stat", stat),
+            ):
+                self.assertEqual(recovery.validate_native(root, False), 2)
             self.assertEqual(calls, [storage])
             storage.write_bytes(b"x" * 31)
-            with mock.patch.dict(sys.modules, {"torch.distributed.checkpoint": module}):
-                with mock.patch.object(checkpoint, "validate_checkpoint", return_value=2):
-                    with self.assertRaises(AssertionError):
-                        recovery.validate_native(root, False)
+            with (
+                mock.patch.dict(sys.modules, {"torch.distributed.checkpoint": module}),
+                mock.patch.object(checkpoint, "validate_checkpoint", return_value=2),
+                self.assertRaises(AssertionError),
+            ):
+                recovery.validate_native(root, False)
             storage.unlink()
-            with mock.patch.dict(sys.modules, {"torch.distributed.checkpoint": module}):
-                with mock.patch.object(checkpoint, "validate_checkpoint", return_value=2):
-                    with self.assertRaises(FileNotFoundError):
-                        recovery.validate_native(root, False)
+            with (
+                mock.patch.dict(sys.modules, {"torch.distributed.checkpoint": module}),
+                mock.patch.object(checkpoint, "validate_checkpoint", return_value=2),
+                self.assertRaises(FileNotFoundError),
+            ):
+                recovery.validate_native(root, False)
             outside = root / "external.distcp"
             outside.write_bytes(b"x" * 32)
             storage.symlink_to(outside)
-            with mock.patch.dict(sys.modules, {"torch.distributed.checkpoint": module}):
-                with mock.patch.object(checkpoint, "validate_checkpoint", return_value=2):
-                    with self.assertRaises(AssertionError):
-                        recovery.validate_native(root, False)
+            with (
+                mock.patch.dict(sys.modules, {"torch.distributed.checkpoint": module}),
+                mock.patch.object(checkpoint, "validate_checkpoint", return_value=2),
+                self.assertRaises(AssertionError),
+            ):
+                recovery.validate_native(root, False)
 
 
 if __name__ == "__main__":

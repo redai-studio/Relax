@@ -19,12 +19,11 @@ from __future__ import annotations
 
 import pytest
 import torch
-
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 # backup() imports megatron's TP-attribute helpers lazily on every call.
-pytest.importorskip("megatron.core")
-
 from relax.utils import device as device_utils
+from relax.utils.training import tensor_backuper
 from relax.utils.training.tensor_backuper import TensorBackuper, _TensorBackuperNoop
 
 
@@ -176,10 +175,6 @@ def test_noop_backuper_signature_compatible():
     ],
 )
 def test_backup_on_device_preserves_each_source_device(monkeypatch, devices):
-    from torch._subclasses.fake_tensor import FakeTensorMode
-
-    from relax.utils.training import tensor_backuper
-
     monkeypatch.setattr(tensor_backuper.device_module, "synchronize", lambda: None)
     with FakeTensorMode():
         params = {name: torch.empty(3, device=device) for name, device in zip(("a", "b"), devices, strict=True)}

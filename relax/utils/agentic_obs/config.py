@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any
 
 from relax.utils.agentic_obs.records import OBSERVATION_DATA_FIELDS
 
@@ -82,7 +82,7 @@ class AgenticObsConfig:
         return self.train_debug_dir / f"step_{rollout_id:08d}_dp_{dp_rank:03d}.jsonl"
 
 
-def agentic_obs_enabled(args: Optional[Namespace]) -> bool:
+def agentic_obs_enabled(args: Namespace | None) -> bool:
     """Whether the caller requested Agentic observation files."""
     return bool(getattr(args, "dump_agentic_obs", False))
 
@@ -127,7 +127,7 @@ def train_generation_args(args: Namespace) -> Namespace:
         return args
 
 
-def resolve_agentic_obs_config(args: Optional[Namespace]) -> Optional[AgenticObsConfig]:
+def resolve_agentic_obs_config(args: Namespace | None) -> AgenticObsConfig | None:
     """Build the file output config when a dump directory was requested."""
     if not agentic_obs_enabled(args):
         return None

@@ -19,19 +19,23 @@ from __future__ import annotations
 import hashlib
 import os
 import time
-from collections.abc import Callable, Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from relax.distributed.ray.train_actor import TrainRayActor
 from relax.engine.sft.runtime import is_i2i_sft
 from relax.models import flow_grpo
-from relax.models.generative import GenerativeModelAdapter
-from relax.models.generative_sft import GenerativeSFTAdapter
 from relax.utils.logging_utils import get_logger
 from relax.utils.tq.lifecycle import attach_tq_client, detach_tq_client
 from relax.utils.utils import load_function
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    from relax.models.generative import GenerativeModelAdapter
+    from relax.models.generative_sft import GenerativeSFTAdapter
 
 
 logger = get_logger(__name__)
@@ -323,7 +327,7 @@ class FSDPTrainRayActor(TrainRayActor):
 
     def init(self, args, role, with_ref=False, with_opd_teacher=False) -> int | None:
         super().init(args, role, with_ref=with_ref, with_opd_teacher=with_opd_teacher)
-        self.device = torch.device(f"cuda:{int(os.environ.get('LOCAL_RANK', 0))}")
+        self.device = torch.device(f"cuda:{int(os.environ.get('LOCAL_RANK', '0'))}")
         # Full-FT diffusion training peaks near the card limit; expandable segments
         # reclaims the "reserved but unallocated" fragmentation (the megatron actor
         # does the same) so the group-forward + AdamW-state allocation fits.
@@ -649,7 +653,7 @@ class FSDPTrainRayActor(TrainRayActor):
     # -- TrainRayActor contract ----------------------------------------------
 
     def _get_parallel_config(self) -> dict[str, Any]:
-        world_size = int(os.environ.get("WORLD_SIZE", 1))
+        world_size = int(os.environ.get("WORLD_SIZE", "1"))
         self.train_parallel_config = {
             "train_backend": "fsdp",
             "dp_size": world_size,
@@ -1810,7 +1814,7 @@ class FSDPTrainRayActor(TrainRayActor):
             weight_sync_manifest=self._build_manifest().to_dict(),
             adapter_contract=self._adapter_contract(),
             adapter_only=(self._trainable_mode == "lora"),
-            is_rank0=(int(os.environ.get("RANK", 0)) == 0),
+            is_rank0=(int(os.environ.get("RANK", "0")) == 0),
             require_rng_state=self._sampling_cfg().get("algorithm") == "art",
         )
 

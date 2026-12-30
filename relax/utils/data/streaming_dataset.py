@@ -31,8 +31,9 @@ import threading
 import time
 from bisect import bisect_right
 from collections import OrderedDict
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from typing import Any, BinaryIO, Callable, Iterable, Iterator
+from typing import Any, BinaryIO
 from weakref import ref
 
 import numpy as np
@@ -74,13 +75,36 @@ __all__ = [
 class _JSONLReadEntry:
     """Own the open file until the reader switches or the worker exits."""
 
-    def __init__(self, reader: "StreamingReader", pid: int, handle: BinaryIO) -> None:
+    def __init__(self, reader: object, pid: int, handle: BinaryIO) -> None:
         self.handle = handle
         self.reader = ref(reader)
         self.pid = pid
 
     def __del__(self) -> None:
         self.handle.close()
+
+
+def read_jsonl_at(owner: object, path: str, offset: int) -> dict:
+    """Read an indexed row, reusing one file handle per worker."""
+    # Each thread needs its own seek position. The PID check also reopens
+    # a handle inherited through fork instead of sharing its seek position.
+    cached = getattr(_JSONL_READ_CACHE, "entry", None)
+    pid = os.getpid()
+    if (
+        cached is None
+        or cached.reader() is not owner
+        or cached.pid != pid
+        or cached.handle.closed
+        or cached.handle.name != path
+    ):
+        if cached is not None:
+            cached.handle.close()
+        cached = _JSONLReadEntry(owner, pid, open(path, "rb"))
+        _JSONL_READ_CACHE.entry = cached
+    handle = cached.handle
+    handle.seek(offset)
+    line = handle.readline().decode("utf-8").strip()
+    return json.loads(line)
 
 
 class StreamingReader:
@@ -102,6 +126,9 @@ class StreamingReader:
 
         Args:
             path: Path to the data file (JSONL or Parquet)
+            pre_make_index: Whether to rebuild JSONL line offsets and cache them when Ray is initialized
+            line_offsets_cache: Mapping from dataset paths to Ray object references for JSONL line offsets
+            with_source: Whether to wrap each row in a ``SourceRow`` with its file path and original row ID
         """
         self.path, self.row_slice = parse_generalized_path(path)
         self._pre_make_index = pre_make_index
@@ -244,6 +271,12 @@ class StreamingReader:
             self._build_index()
         return self._total_lines
 
+    def jsonl_location(self, idx: int) -> tuple[str, int] | None:
+        """Resolve an indexed row without copying the offset table to each process."""
+        if self.with_source or self._line_offsets is None:
+            return None
+        return self.path, self._line_offsets[idx]
+
     def __getitem__(self, idx: int) -> dict:
         """Read a single line/row by index.
 
@@ -262,19 +295,7 @@ class StreamingReader:
         if self._is_parquet:
             return self._with_source(self._parquet_row(idx), idx)
 
-        # Each thread needs its own seek position. The PID check also reopens
-        # a handle inherited through fork instead of sharing its seek position.
-        cached = getattr(_JSONL_READ_CACHE, "entry", None)
-        pid = os.getpid()
-        if cached is None or cached.reader() is not self or cached.pid != pid or cached.handle.closed:
-            if cached is not None:
-                cached.handle.close()
-            cached = _JSONLReadEntry(self, pid, open(self.path, "rb"))
-            _JSONL_READ_CACHE.entry = cached
-        handle = cached.handle
-        handle.seek(self._line_offsets[idx])
-        line = handle.readline().decode("utf-8").strip()
-        return self._with_source(json.loads(line), idx)
+        return self._with_source(read_jsonl_at(self, self.path, self._line_offsets[idx]), idx)
 
     def _with_source(self, data: dict, idx: int) -> dict:
         if not self.with_source:
@@ -381,6 +402,10 @@ class CompositeStreamingReader:
         prev_total = 0 if reader_idx == 0 else self._cumulative_lengths[reader_idx - 1]
         return reader_idx, global_idx - prev_total
 
+    def jsonl_location(self, idx: int) -> tuple[str, int] | None:
+        reader_idx, local_idx = self._locate_reader(self._external_to_global_index(idx))
+        return self.readers[reader_idx].jsonl_location(local_idx)
+
     def __getitem__(self, idx: int) -> dict:
         global_idx = self._external_to_global_index(idx)
         reader_idx, local_idx = self._locate_reader(global_idx)
@@ -400,8 +425,7 @@ class CompositeStreamingReader:
             for (original_pos, external_idx, _), (_, data) in zip(entries, fetched, strict=True):
                 results[original_pos] = (external_idx, data)
 
-        for result in results:
-            yield result
+        yield from results
 
 
 class SampleBuffer:
@@ -1051,6 +1075,11 @@ class StreamingDataset(BaseDataset):
                 prefetch buffer for I/O-bound media decoding.  Set to 1 to
                 serialise decoding (avoids FFmpeg thread-safety issues).
             multimodal_config: MultimodalConfig for multimodal processing
+            custom_prompt_func: Optional ``(prompt, data) -> prompt`` hook applied before formatting messages
+            teacher_prompt_key: Field containing the teacher's prompt
+            teacher_multimodal_keys: Mapping of multimodal types to data fields for the teacher
+            record_source: Whether to record the source file and original row ID for each sample
+            source_split: Default split for recorded samples whose row metadata omits ``split``
         """
         # Initialize base class
         super().__init__(

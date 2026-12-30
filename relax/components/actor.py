@@ -4,9 +4,8 @@ import asyncio
 import threading
 import time
 from argparse import Namespace
-from concurrent.futures import Future
 from contextlib import suppress
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any
 
 import ray
 from fastapi import FastAPI
@@ -14,7 +13,7 @@ from ray import serve
 
 from relax.components.background_loop import BackgroundLoopRunner
 from relax.components.base import Base
-from relax.components.recovery import RecoveryGate
+from relax.components.recovery import ROLE_DRAINED, RecoveryGate
 from relax.distributed.coordination import PeerStepBarrier, RolloutOffloadBarrier
 from relax.distributed.ray.inference_sync import complete_inference_step
 from relax.distributed.ray.placement_group import allocate_train_group
@@ -26,6 +25,8 @@ from relax.engine.sft.runtime import (
     sft_partition_ids,
     sft_task_name,
 )
+from relax.hot_tune.sft.groups import SFTTrainingGroups
+from relax.hot_tune.sft.service import SFTControl, install_sft_routes
 from relax.utils import tracing
 from relax.utils.async_utils import get_async_loop, run
 from relax.utils.opd.opd_utils import set_managed_opd_teacher_on_train_group
@@ -34,11 +35,16 @@ from relax.utils.training.data_fields import build_async_train_data_fields, buil
 from relax.utils.training.intervals import should_save_checkpoint
 
 
+if TYPE_CHECKING:
+    from concurrent.futures import Future
+
+
 app = FastAPI()
+install_sft_routes(app)
 
 
 def _resolve_start_rollout_id(
-    configured_step: Optional[int],
+    configured_step: int | None,
     backend_step: int,
     *,
     explicitly_set: bool,
@@ -61,6 +67,9 @@ class Actor(Base):
     - sync: Waits for rollout data before each training step
     """
 
+    _sft_groups: SFTTrainingGroups | None = None
+    _sft_control: SFTControl | None = None
+
     def __init__(
         self,
         healthy: Any,
@@ -69,6 +78,7 @@ class Actor(Base):
         config: Namespace,
         role: str,
         runtime_env: dict | None = None,
+        resume: tuple[str, int, int] | None = None,
     ) -> None:
         super().__init__()
 
@@ -86,23 +96,52 @@ class Actor(Base):
         self._loop_runner = BackgroundLoopRunner()
         self._pending_sft_clear: Future[None] | None = None
 
-        self.actor_model = allocate_train_group(
-            args=config, num_gpus=num_gpus, pg=pgs, runtime_env=runtime_env, role=self.role
-        )
+        started = time.monotonic()
+        timeout = None
+        if resume is not None:
+            from relax.hot_tune.megatron.restart import configure_restart
 
-        self.data_system_client = attach_tq_client(
-            self.config.tq_config,
-            role=self.role,
-        )
+            configure_restart(config, resume)
+            timeout = config.distributed_timeout_minutes * 60
+        if not (getattr(config, "sft_updates", None) or {}).get("parallel_topology"):
+            self.actor_model = allocate_train_group(
+                args=config,
+                num_gpus=num_gpus,
+                pg=pgs,
+                runtime_env=runtime_env,
+                role=self.role,
+                rendezvous_timeout=timeout,
+            )
+        else:
+            self._sft_groups = SFTTrainingGroups(config, num_gpus, pgs, runtime_env, role, self._stop_event)
+            self.actor_model = self._sft_groups.active
+            timeout = self._sft_groups.switch.timeout
 
-        self.steps = self.actor_model.init_and_wait(
-            config,
-            role=self.role,
-            with_ref=(
-                config.kl_coef != 0 or config.use_kl_loss or (is_dpo_mode(config) and not config.dpo_reference_free)
-            ),
-            with_opd_teacher=self.config.opd_teacher_load,
-        )
+        try:
+            self.data_system_client = attach_tq_client(
+                self.config.tq_config,
+                role=self.role,
+            )
+
+            self.steps = self.actor_model.init_and_wait(
+                config,
+                role=self.role,
+                with_ref=(
+                    config.kl_coef != 0
+                    or config.use_kl_loss
+                    or (is_dpo_mode(config) and not config.dpo_reference_free)
+                ),
+                with_opd_teacher=self.config.opd_teacher_load,
+                timeout=None if timeout is None else max(0.0, timeout - (time.monotonic() - started)),
+            )
+            if resume is not None and set(self.steps) != {config.start_rollout_id}:
+                self.actor_model.terminate()
+                raise RuntimeError(f"Actor restored steps {self.steps}, expected {config.start_rollout_id}")
+            self._sft_control = SFTControl.from_config(config)
+        except BaseException:
+            if self._sft_groups:
+                self._sft_groups.close()
+            raise
 
         assert len(set(self.steps)) == 1
         configured_step = self.config.start_rollout_id
@@ -122,8 +161,8 @@ class Actor(Base):
 
         # Wired by controller in colocate mode. In fully_async / hybrid both
         # stay ``None`` and every barrier-guarded site short-circuits.
-        self._rollout_barrier: Optional[RolloutOffloadBarrier] = None
-        self._peer_barrier: Optional[PeerStepBarrier] = None
+        self._rollout_barrier: RolloutOffloadBarrier | None = None
+        self._peer_barrier: PeerStepBarrier | None = None
 
     def set_rollout_manager(self, rollout_manager: Any) -> None:
         """Set the rollout manager and initialize weights."""
@@ -153,14 +192,36 @@ class Actor(Base):
             )
         )
 
+    def sft_followup(self, topology_plan_id: str | None = None) -> None:
+        """Both live HTTP endpoints can reach the switch while training is paused."""
+        if self._sft_groups:
+            if topology_plan_id is not None:
+                self._sft_groups.switch.plan(self.config, self.step, topology_plan_id)
+            else:
+                self._sft_groups.switch.notify_followup()
+
+    def save_for_restart(self, directory: str, step: int) -> int:
+        if self.step != step or not self._recovery.drained:
+            raise RuntimeError("Actor must drain at the requested step before saving")
+        versions = wait_all(self.actor_model.async_inference_call("save_for_restart", directory, step))
+        if len(set(versions)) != 1:
+            raise RuntimeError(f"Inconsistent Actor weight versions: {versions}")
+        return versions[0]
+
+    def stop_for_recovery(self) -> None:
+        self.actor_model.terminate()
+
+    def disconnect_actor(self) -> None:
+        wait_all(self.actor_model.async_inference_call("disconnect_actor"))
+
     def reset_inference_transport(self, role: str) -> None:
         wait_all(self.actor_model.async_inference_call("reset_inference_transport", role))
 
     def set_barriers(
         self,
         *,
-        rollout: Optional[RolloutOffloadBarrier] = None,
-        peers: Optional[PeerStepBarrier] = None,
+        rollout: RolloutOffloadBarrier | None = None,
+        peers: PeerStepBarrier | None = None,
     ) -> None:
         self._rollout_barrier = rollout
         self._peer_barrier = peers
@@ -188,12 +249,15 @@ class Actor(Base):
         rollout_only: bool = False,
         actor_fwd_only: bool = False,
         recovery_token: dict | None = None,
-        expected_rollout_actor_ids: Optional[list[str]] = None,
+        expected_rollout_actor_ids: list[str] | None = None,
         sync_step: int = 0,
+        maintenance: bool = False,
     ) -> None:
         from relax.utils.fault_events.receipts import emit_receipt
 
         sync_options = dict(rollout_only=rollout_only, actor_fwd_only=actor_fwd_only)
+        if maintenance:
+            sync_options["maintenance"] = True
         if expected_rollout_actor_ids is not None:
             sync_options["expected_rollout_actor_ids"] = expected_rollout_actor_ids
         try:
@@ -205,8 +269,9 @@ class Actor(Base):
             raise
         emit_receipt(self, recovery_token, "actor_send", "succeeded")
 
-    async def run(self) -> None:
+    async def run(self) -> str | None:
         await self._loop_runner.run(self._background_run, before_start=self._reset_consumption)
+        return ROLE_DRAINED if self._recovery.drained else None
 
     def _reset_consumption(self) -> None:
         for partition_id in sft_partition_ids(self.config, self.step):
@@ -221,7 +286,7 @@ class Actor(Base):
         This is a near-direct translation of the original run() logic but uses
         thread-safe access to `self.step` and respects a stop event.
         """
-
+        outcome = "failed"
         try:
             while True:
                 if self._pending_sft_clear is not None and self._pending_sft_clear.done():
@@ -235,6 +300,18 @@ class Actor(Base):
                 if local_step >= self.config.num_rollout:
                     self._logger.info("All training steps finished")
                     break
+
+                if self._sft_groups:
+                    # after_step may have cleared an earlier notification while arming follow-up.
+                    if self._sft_control and self._sft_control.pause_requested:
+                        self._sft_groups.switch.notify_followup()
+                    self._sft_groups.switch.wait_followup()
+                if self._sft_control:
+                    self._sft_control.wait_before_step(local_step, self._stop_event)
+                if self._stop_event.is_set():
+                    break
+                if self._sft_groups:
+                    self.config, self.actor_model = self._sft_groups.before_step(local_step, self._finish_sft_clear)
 
                 if not self.config.fully_async and self.config.colocate and not self.config.debug_train_only:
                     if not self._wait_for_rollout_data():
@@ -259,13 +336,16 @@ class Actor(Base):
                 finally:
                     self._recovery.leave()
             self._finish_sft_clear()
+            outcome = "completed" if self.step >= self.config.num_rollout else "stopped"
 
         except Exception as e:
+            if self._sft_groups:
+                self._sft_groups.switch.abort_step(e)
             try:
                 self._finish_sft_clear()
             except Exception:
                 self._logger.exception("SFT partition cleanup also failed during shutdown")
-            error_msg = f"Actor training failed at step {self.step}: {type(e).__name__}: {str(e)}"
+            error_msg = f"Actor training failed at step {self.step}: {type(e).__name__}: {e!s}"
             self._logger.exception(error_msg)
             try:
                 # Acknowledge the report before waiting for the supervisor. A failed
@@ -279,9 +359,19 @@ class Actor(Base):
                 # Returning here races the health checker and reports false success.
                 self._stop_event.wait()
             raise
+        finally:
+            try:
+                if self._sft_groups:
+                    self._sft_groups.close()
+            except Exception:
+                outcome = "failed"
+                raise
+            finally:
+                if self._sft_control:
+                    self._sft_control.finish_training(outcome)
 
         # A requested stop is incomplete training, but not a health failure.
-        if self.step < self.config.num_rollout:
+        if self.step < self.config.num_rollout and not self._recovery.drained:
             raise RuntimeError("Actor stopped before all training steps finished")
 
     @tracing.traced(tracing.stages.actor_step, step="local_step")
@@ -290,6 +380,9 @@ class Actor(Base):
         self._logger.info(f"Actor training step {local_step}/{self.config.num_rollout}")
         did_train = self._execute_training()
         self._logger.info(f"Actor training completed step {local_step}/{self.config.num_rollout}")
+        if self._sft_groups:
+            self._sft_groups.after_step(local_step, self._recovery.wait)
+
         self._finish_sft_clear()
         if did_train and overlaps_sft_step_tail(self.config):
             self._pending_sft_clear = asyncio.run_coroutine_threadsafe(
@@ -333,7 +426,10 @@ class Actor(Base):
             False if should continue waiting (caller should skip this iteration)
         """
         if self._recovery.state is not None:
-            if ray.get(self._recovery.state.snapshot.remote())["paused"]:
+            status = ray.get(self._recovery.state.snapshot.remote())
+            if status["paused"]:
+                if status.get("maintenance_role") == "actor":
+                    return True  # Let the admission gate acknowledge the drain.
                 time.sleep(0.05)
                 return False
             if self.config.offload_rollout and self._rollout_barrier is not None:
@@ -417,16 +513,29 @@ class Actor(Base):
                 refs = self.actor_model.async_train(self.step, **trace_options)
             self._recovery.wait(refs)
         if self.config.train_backend == "megatron":
-            synchronized = self._recovery.synchronize(
-                lambda: complete_inference_step(
+
+            def synchronize_inference() -> None:
+                from relax.hot_tune.rollout import requires_weight_publication
+
+                has_rollout = self.rollout_manager is not None
+                manages_cadence = has_rollout and requires_weight_publication(self.config)
+                if manages_cadence and not ray.get(self.rollout_manager.rollout_weight_sync_due.remote(self.step)):
+                    self._recovery.wait(self.actor_model.async_inference_call("finish_training_metrics", self.step))
+                    return
+                published = complete_inference_step(
                     self.config,
                     self.actor_model,
                     self.step,
-                    has_rollout=self.rollout_manager is not None,
+                    has_rollout=has_rollout,
                     managed=self._managed_lora_publication,
                     settle=self._recovery.wait,
                 )
-            )
+                if manages_cadence:
+                    if not published:
+                        raise RuntimeError(f"Missing required Hybrid weight publication at step {self.step}")
+                    ray.get(self.rollout_manager.report_rollout_weight_sync.remote(self.step))
+
+            synchronized = self._recovery.synchronize(synchronize_inference)
             if not synchronized:
                 self._recovery.wait(
                     self.actor_model.async_inference_call("finish_training_after_skipped_sync", self.step)
@@ -456,6 +565,8 @@ class Actor(Base):
         """
         import time
 
+        if self._sft_groups:
+            raise RuntimeError("Parallel SFT trials require the continuous Actor training loop")
         self._logger.info(f"Actor.train called with step={step}, clear_data={clear_data}")
         self.step = step
 
@@ -507,7 +618,12 @@ class Actor(Base):
         stops.
         """
         self._stop_event.set()
-        await self._loop_runner.join(timeout=5)
+        if self._sft_control:
+            self._sft_control.request_stop()
+        if self._sft_groups:
+            self._sft_groups.switch.notify_followup()
+        if await self._loop_runner.join(timeout=5) and self._sft_groups:
+            self._sft_groups.close()
 
     # --- HTTP endpoints for restart / recovery (bypass Ray Serve handle) ---
 

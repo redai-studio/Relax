@@ -6,7 +6,7 @@ import math
 import time
 import urllib.parse
 from io import BytesIO
-from typing import Any, Optional
+from typing import Any
 
 import numpy as np
 import requests
@@ -35,6 +35,10 @@ ImageFile.LOAD_TRUNCATED_IMAGES = True
 ImageInput = Image.Image | np.ndarray | bytes | bytearray | str
 
 
+def has_extreme_aspect_ratio(height: int, width: int) -> bool:
+    return max(height, width) / max(min(height, width), 1) > QWEN_VL_MAX_ASPECT_RATIO
+
+
 def resize_qwen_vl_extreme_aspect_ratio(image: Image.Image) -> Image.Image:
     """Resize images that exceed Qwen-VL's hard aspect-ratio limit.
 
@@ -44,9 +48,7 @@ def resize_qwen_vl_extreme_aspect_ratio(image: Image.Image) -> Image.Image:
     remains responsible for its checkpoint-specific pixel and patch limits.
     """
     height, width = image.height, image.width
-    short_side = max(min(height, width), 1)
-    aspect_ratio = max(height, width) / short_side
-    if aspect_ratio <= QWEN_VL_MAX_ASPECT_RATIO:
+    if not has_extreme_aspect_ratio(height, width):
         return image
 
     target_short_side = math.ceil(max(height, width) / QWEN_VL_SAFE_ASPECT_RATIO)
@@ -60,10 +62,10 @@ def resize_qwen_vl_extreme_aspect_ratio(image: Image.Image) -> Image.Image:
 
 
 def get_resize_height_width(
-    max_ratio: Optional[float],
+    max_ratio: float | None,
     height: int,
     width: int,
-    scale_factor: Optional[int],
+    scale_factor: int | None,
     max_pixels: int,
     min_pixels: int,
 ) -> tuple[int, int]:
@@ -117,10 +119,10 @@ def image_smart_resize(
     image: Image.Image,
     height: int,
     width: int,
-    scale_factor: Optional[int] = None,
-    image_min_pixels: Optional[int] = None,
-    image_max_pixels: Optional[int] = None,
-    max_ratio: Optional[float] = None,
+    scale_factor: int | None = None,
+    image_min_pixels: int | None = None,
+    image_max_pixels: int | None = None,
+    max_ratio: float | None = None,
     config: MultimodalConfig = None,
     **kwargs: Any,
 ) -> Image.Image:
@@ -185,7 +187,7 @@ def load_image_from_path(image: str, **kwargs: Any) -> Image.Image:
         # regardless of when this module first got imported.
         attempts = max(1, Envs.ROLLOUT_IMAGE_FETCH_ATTEMPTS)
         backoff = Envs.ROLLOUT_IMAGE_FETCH_BACKOFF_S
-        last_exc: Optional[Exception] = None
+        last_exc: Exception | None = None
         for attempt in range(attempts):
             try:
                 with requests.get(image, stream=True, timeout=Envs.ROLLOUT_IMAGE_FETCH_TIMEOUT_S) as response:
@@ -304,6 +306,17 @@ def load_image(image: ImageInput, **kwargs: Any) -> Image.Image:
     raise NotImplementedError(f"Unsupported image input type: {type(image)}")
 
 
+def image_resize_limits(image_patch_size: int, config: MultimodalConfig | None) -> tuple[int | None, int, int]:
+    """Shared alignment, minimum pixels and maximum pixels for real and shape-only inputs."""
+    patch_factor = int(image_patch_size * SPATIAL_MERGE_SIZE)
+    scale = get_image_resize_scale_factor(config)
+    if scale is None:
+        scale = patch_factor
+    elif scale == 0:
+        scale = None
+    return scale, get_image_min_token_num(config) * patch_factor**2, get_image_max_token_num(config) * patch_factor**2
+
+
 def fetch_image(
     info: dict[str, str | Image.Image], image_patch_size: int = 14, config: MultimodalConfig = None
 ) -> Image.Image:
@@ -325,7 +338,6 @@ def fetch_image(
 
     # load image
     image_obj = None
-    patch_factor = int(image_patch_size * SPATIAL_MERGE_SIZE)
     if isinstance(image, Image.Image):
         image_obj = image
     else:
@@ -335,29 +347,21 @@ def fetch_image(
         raise ValueError(f"Unrecognized image input, support local path, http url and PIL.Image, got {image}")
     image = to_rgb(image_obj)
 
-    # resize
-    config_scale_factor = get_image_resize_scale_factor(config)
-    if config_scale_factor is None:
-        resize_scale_factor = patch_factor
-    elif config_scale_factor == 0:
-        resize_scale_factor = None
-    else:
-        resize_scale_factor = config_scale_factor
-
+    resize_scale_factor, min_pixels, max_pixels = image_resize_limits(image_patch_size, config)
     if "resized_height" in info and "resized_width" in info:
         image = image_smart_resize(
             image,
             info["resized_height"],
             info["resized_width"],
             scale_factor=resize_scale_factor,
-            image_min_pixels=get_image_min_token_num(config) * patch_factor**2,
-            image_max_pixels=get_image_max_token_num(config) * patch_factor**2,
+            image_min_pixels=min_pixels,
+            image_max_pixels=max_pixels,
             config=config,
         )
     else:
         width, height = image.size
-        min_pixels = info.get("min_pixels", get_image_min_token_num(config) * patch_factor**2)
-        max_pixels = info.get("max_pixels", get_image_max_token_num(config) * patch_factor**2)
+        min_pixels = info.get("min_pixels", min_pixels)
+        max_pixels = info.get("max_pixels", max_pixels)
         image = image_smart_resize(
             image,
             height,

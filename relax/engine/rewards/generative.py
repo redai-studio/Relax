@@ -20,14 +20,18 @@ the per-scorer modules (currently only pickscore).
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import torch
 
 from relax.models import flow_grpo
 from relax.utils.logging_utils import get_logger
-from relax.utils.types import Sample
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+    from relax.utils.types import Sample
 
 
 logger = get_logger(__name__)

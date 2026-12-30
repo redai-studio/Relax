@@ -273,7 +273,14 @@ def test_reject_gpu_only_flags_multinode_sglang_pp_and_runtime_env(tmp_path):
 
 
 def test_turbo_packed_rl_and_backend_validation_parity(tmp_path):
-    # Packed GRPO YAML with Ulysses=4 (e.g. qwen3_8_flash_next_rl.yaml) is valid; unpacked is rejected.
+    # Packed GRPO with Ulysses=4 is valid while unpacked is rejected; the
+    # sample is inlined so tuning a shipped recipe cannot flip this parity.
+    packed_cfg = json.dumps(
+        {
+            "distributed": {"fully_shard_parallel_size": 256, "ulysses_parallel_size": 4},
+            "relax_performance": {"use_packing": True},
+        }
+    )
     packed_rl = [
         "--train-backend",
         "fsdp_turbo",
@@ -293,7 +300,7 @@ def test_turbo_packed_rl_and_backend_validation_parity(tmp_path):
         "--global-batch-size",
         "128",
         "--turbo-config",
-        str(ROOT / "configs/turbo_config/qwen3_8_flash_next_rl.yaml"),
+        packed_cfg,
     ]
     ok = check(packed_rl, 256, "fsdp_turbo")
     assert ok.returncode == 0, ok.stderr

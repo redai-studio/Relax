@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
 
@@ -32,6 +35,21 @@ def get_gloo_group():
     if GLOO_GROUP is None:
         raise RuntimeError("Gloo group has not been initialized. Call _init_gloo_group() first.")
     return GLOO_GROUP
+
+
+def run_on_training_rank_zero(function: Callable[[], Any], *, phase: str) -> Any:
+    """Share a control operation's result before any rank can raise."""
+    group = get_gloo_group()
+    outcome = [None]
+    if dist.get_rank(group) == 0:
+        try:
+            outcome[0] = {"value": function(), "error": None}
+        except Exception as error:
+            outcome[0] = {"value": None, "error": f"{type(error).__name__}: {error}"}
+    dist.broadcast_object_list(outcome, src=0, group=group)
+    if outcome[0]["error"] is not None:
+        raise RuntimeError(f"{phase} failed: {outcome[0]['error']}")
+    return outcome[0]["value"]
 
 
 # Copy from pytorch to allow creating multiple main groups.

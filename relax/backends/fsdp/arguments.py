@@ -17,10 +17,13 @@ from __future__ import annotations
 
 import json
 import math
-from argparse import ArgumentParser, Namespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from argparse import ArgumentParser, Namespace
 
 
 logger = get_logger(__name__)

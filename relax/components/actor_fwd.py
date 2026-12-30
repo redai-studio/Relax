@@ -2,7 +2,7 @@
 
 import threading
 from argparse import Namespace
-from typing import Any, Optional
+from typing import Any
 
 import ray
 from fastapi import FastAPI
@@ -10,7 +10,7 @@ from ray import serve
 
 from relax.components.background_loop import BackgroundLoopRunner
 from relax.components.base import Base
-from relax.components.recovery import RecoveryGate
+from relax.components.recovery import ROLE_DRAINED, RecoveryGate
 from relax.distributed.ray.placement_group import allocate_train_group
 from relax.distributed.settlement import UnsafeInferenceError, wait_all
 from relax.utils.tq.lifecycle import attach_tq_client
@@ -25,7 +25,7 @@ class ActorFwd(Base):
     def __init__(
         self,
         healthy: Any,
-        pgs: Optional[Any],
+        pgs: Any | None,
         num_gpus: int,
         config: Namespace,
         role: str,
@@ -52,8 +52,9 @@ class ActorFwd(Base):
         self.actor_model.init_and_wait(config, role=self.role, with_ref=False)
         self.step = 0
 
-    async def run(self) -> None:
+    async def run(self) -> str | None:
         await self._loop_runner.run(self._background_run, before_start=self._reset_consumption)
+        return ROLE_DRAINED if self._recovery.drained else None
 
     def _reset_consumption(self) -> None:
         self.data_system_client.reset_consumption(
@@ -112,7 +113,7 @@ class ActorFwd(Base):
                     break
 
         except Exception as e:
-            error_msg = f"{self.role} failed at step {self.step}: {type(e).__name__}: {str(e)}"
+            error_msg = f"{self.role} failed at step {self.step}: {type(e).__name__}: {e!s}"
             self._logger.exception(error_msg)
             self.healthy.report_error.remote(self.role, error_msg)
             if self._recovery.state is not None or not getattr(self.config, "use_health_check", False):
@@ -131,6 +132,9 @@ class ActorFwd(Base):
                     f"{self.role} background thread still alive after 600s. "
                     "Proceeding with restart anyway — stale thread may leak."
                 )
+
+    def disconnect_actor(self) -> None:
+        wait_all(self.actor_model.async_inference_call("disconnect_actor"))
 
     async def stop_for_recovery(self, timeout: float = 30) -> list[Any]:
         self._stop_event.set()
@@ -184,7 +188,8 @@ class ActorFwd(Base):
     def _receive_after_forward(self, step: int) -> None:
         state = self._recovery.state if self.role == "actor_fwd" else None
         if state is not None:
-            ray.get(state.set_fwd_ready.remote(True))
+            if ray.get(state.set_fwd_ready.remote(True)) is False:
+                return
         try:
             self._recovery.wait(self.actor_model.async_inference_call("recv_weight_fully_async", step))
         except Exception as exc:

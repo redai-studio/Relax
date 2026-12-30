@@ -101,6 +101,32 @@ def test_controller_sampler_selection_and_batch_contract(sampler_module):
     assert sum(lengths[i] for i in right) == 253 * 1024
 
 
+def test_lpt_topology_switch_uses_active_packing_budget(sampler_module):
+    from relax.utils.data.sft_dp_balance import build_sft_sampler, lpt_options
+
+    args = Namespace(
+        sft_updates={"parallel_topology": {"timeout": 30}},
+        sft_dp_balance_strategy="lpt",
+        global_batch_size=6,
+        n_samples_per_prompt=1,
+        context_parallel_size=1,
+        tensor_model_parallel_size=2,
+        max_tokens_per_gpu=5,
+        allgather_cp=False,
+        qkv_format="thd",
+        sft_packing_strategy="balanced",
+    )
+    sampler = build_sft_sampler(args, 2)
+    partition = Partition(dict(enumerate([10, 2, 2, 2, 2, 2])))
+    args.context_parallel_size, args.tensor_model_parallel_size = 2, 1
+    config = dict(dp_rank=0, batch_index=0, sft_lpt=lpt_options(args, 2))
+    task = "sft_train:executornew:dp2"
+    ids, _ = sampler(list(range(6)), 3, task, "sft_0", partition=partition, **config)
+    assert ids == [0]
+    assert sampler.has_cached_result("sft_0", task, config)
+    assert sampler([], 3, task, "sft_0", dp_rank=1, sft_lpt=config["sft_lpt"])[0] == [1, 2, 3, 4, 5]
+
+
 def test_lpt_reserves_rows_for_vpp_groups(sampler_module):
     from relax.utils.data.sft_dp_balance import LptSampler
 

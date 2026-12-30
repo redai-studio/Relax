@@ -2,13 +2,15 @@
 
 from types import SimpleNamespace
 
+import megatron.bridge.models.deepseek.deepseek_v4_bridge as dsv4
 import pytest
+from megatron.core.transformer.enums import LayerType
 from transformers import PretrainedConfig
+
+from relax.backends.megatron.model_provider import _configure_bridge_provider
 
 
 def _dsv4_configs(tmp_path, logical_layers, logical_layout, mtp_layers, pp_size):
-    dsv4 = pytest.importorskip("megatron.bridge.models.deepseek.deepseek_v4_bridge")
-
     class Config(PretrainedConfig):
         model_type = "deepseek_v4"
 
@@ -86,10 +88,6 @@ def test_dsv4_bridge_preserves_logical_recipe_stages(
     dsv4, args, provider = _dsv4_configs(
         tmp_path, logical_layers, logical_layout, mtp_layers, len(expected_stage_counts)
     )
-    from megatron.core.transformer.enums import LayerType
-
-    from relax.backends.megatron.model_provider import _configure_bridge_provider
-
     _configure_bridge_provider(args, provider)
 
     assert args.num_layers == logical_layers  # SGLang still has one route column per HF block.
@@ -117,8 +115,6 @@ def test_dsv4_bridge_rejects_rollout_layer_count_mismatch(tmp_path):
     dsv4, args, provider = _dsv4_configs(tmp_path, 43, None, 1, 8)
     if not hasattr(dsv4, "DeepSeekV4HybridModelProvider"):
         pytest.skip("The legacy DeepSeek-V4 Bridge has no split decoder layout")
-
-    from relax.backends.megatron.model_provider import _configure_bridge_provider
 
     # The argument parser can bypass HF validation, but replay still uses this width.
     args.num_layers = 42

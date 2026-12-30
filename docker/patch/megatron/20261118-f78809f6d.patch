@@ -15249,7 +15249,7 @@ index 7e7b58c..c999430 100644
 # END cu13
 # BEGIN blackwell
 diff --git a/megatron/core/transformer/moe/megakernel/mok/backend.py b/megatron/core/transformer/moe/megakernel/mok/backend.py
-index 7dbc30b..7fce8bd 100644
+index 7dbc30b..8dcd6a2 100644
 --- a/megatron/core/transformer/moe/megakernel/mok/backend.py
 +++ b/megatron/core/transformer/moe/megakernel/mok/backend.py
 @@ -10,12 +10,15 @@ from __future__ import annotations
@@ -15277,7 +15277,7 @@ index 7dbc30b..7fce8bd 100644
          num_local_experts: int,
      ) -> None:
          super().__init__()
-@@ -57,23 +60,36 @@ class MoKMegakernel(MegakernelBackend):
+@@ -57,23 +60,37 @@ class MoKMegakernel(MegakernelBackend):
                  "megatron/core/transformer/moe/README.md"
              ) from exc
 
@@ -15307,6 +15307,7 @@ index 7dbc30b..7fce8bd 100644
                  "use MOK internal expert padding instead of moe_pad_expert_input_to_capacity"
              )
 +        self.ultra_ep = None
++        self._relax_routed_forward = None
          self.ep_group = ep_group
          self.num_local_experts = num_local_experts
 -        self.hidden_size = config.hidden_size
@@ -15318,7 +15319,7 @@ index 7dbc30b..7fce8bd 100644
              raise ValueError(
                  "MOK requires routed and shared experts to use the same intermediate "
                  f"size, got routed={self.intermediate_size}, "
-@@ -81,12 +97,26 @@ class MoKMegakernel(MegakernelBackend):
+@@ -81,12 +98,26 @@ class MoKMegakernel(MegakernelBackend):
              )
          self.topk = config.moe_router_topk
          self.swiglu_limit = config.activation_func_clamp_value
@@ -15346,7 +15347,7 @@ index 7dbc30b..7fce8bd 100644
          except TypeError as exc:
              raise ValueError(f"Invalid MOK option in moe_megakernel_backend_config: {exc}") from exc
 
-@@ -105,7 +135,12 @@ class MoKMegakernel(MegakernelBackend):
+@@ -105,7 +136,12 @@ class MoKMegakernel(MegakernelBackend):
                  "MOK routed weight layout does not match config.moe_single_grouped_weight"
              )
 
@@ -15360,7 +15361,7 @@ index 7dbc30b..7fce8bd 100644
              # Register aliases of the same Parameter objects so DDP's MOK forward
              # pre-hook waits for their overlap-param-gather buckets. named_parameters
              # deduplicates them; no additional payload storage is allocated.
-@@ -131,7 +166,14 @@ class MoKMegakernel(MegakernelBackend):
+@@ -131,7 +167,14 @@ class MoKMegakernel(MegakernelBackend):
              self._routed_fc1_parameter_names = tuple(self._routed_fc1_parameter_names)
              self._routed_fc2_parameter_names = tuple(self._routed_fc2_parameter_names)
 
@@ -15376,7 +15377,7 @@ index 7dbc30b..7fce8bd 100644
 
          # MegatronModule.set_is_first_microbatch discovers this attribute and resets it
          # once per optimizer iteration, matching TE's weight-cache lifecycle.
-@@ -145,6 +187,8 @@ class MoKMegakernel(MegakernelBackend):
+@@ -145,6 +188,8 @@ class MoKMegakernel(MegakernelBackend):
      @property
      def routed_fc1_parameters(self) -> tuple[nn.Parameter, ...]:
          """Return the MCore-owned routed FC1 parameters."""
@@ -15385,7 +15386,7 @@ index 7dbc30b..7fce8bd 100644
          if self.native_single_grouped_weights:
              return (self.routed_fc1_weight,)
          return tuple(getattr(self, name) for name in self._routed_fc1_parameter_names)
-@@ -152,6 +196,8 @@ class MoKMegakernel(MegakernelBackend):
+@@ -152,6 +197,8 @@ class MoKMegakernel(MegakernelBackend):
      @property
      def routed_fc2_parameters(self) -> tuple[nn.Parameter, ...]:
          """Return the MCore-owned routed FC2 parameters."""
@@ -15394,8 +15395,27 @@ index 7dbc30b..7fce8bd 100644
          if self.native_single_grouped_weights:
              return (self.routed_fc2_weight,)
          return tuple(getattr(self, name) for name in self._routed_fc2_parameter_names)
-@@ -163,10 +209,37 @@ class MoKMegakernel(MegakernelBackend):
+@@ -161,12 +208,43 @@ class MoKMegakernel(MegakernelBackend):
+         """Return routed parameters tracked by the MOK autograd bridge."""
+         return self.routed_fc1_parameters + self.routed_fc2_parameters
 
++    def fsdp_main_grad_views(self) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
++        """Get the current FC1/FC2 accumulation buffers, including empty experts."""
++        params = self.autograd_routed_parameters
++        if not all(getattr(p, "__fsdp_param__", False) for p in params):
++            raise RuntimeError("MoK FSDP backward must run after the native backward all-gather")
++        grads = tuple(p.get_main_grad() for p in params)
++        if not all(
++            g.is_contiguous() and g.shape == p.shape and g.dtype in (torch.float32, torch.bfloat16)
++            for p, g in zip(params, grads, strict=True)
++        ):
++            raise RuntimeError("MoK FSDP expected contiguous, unsharded FP32 or BF16 gradient views")
++        # The split MoK backward accumulates. Fresh sharded communication buckets need overwrite.
++        scratch = [g for p, g in zip(params, grads, strict=True) if p.overwrite_main_grad]
++        if scratch:
++            torch._foreach_zero_(scratch)
++        return grads[:self.num_local_experts], grads[self.num_local_experts:]
++
      def main_grad_arguments(self):
          """Return MOK logical main grads and optional per-expert descriptors."""
 -        shared_fc1_grad = _main_grad_buffer(self.shared_fc1_weight)
@@ -15413,20 +15433,7 @@ index 7dbc30b..7fce8bd 100644
 +            else None
 +        )
 +        if self.fsdp_bf16:
-+            params = self.autograd_routed_parameters
-+            if not all(getattr(p, "__fsdp_param__", False) for p in params):
-+                raise RuntimeError("MoK FSDP backward must run after the native backward all-gather")
-+            grads = [p.get_main_grad() for p in params]
-+            if not all(
-+                g.is_contiguous() and g.shape == p.shape and g.dtype in (torch.float32, torch.bfloat16)
-+                for p, g in zip(params, grads, strict=True)
-+            ):
-+                raise RuntimeError("MoK FSDP expected contiguous, unsharded FP32 or BF16 gradient views")
-+            # The split MoK backward accumulates. Fresh sharded communication buckets need overwrite.
-+            scratch = [g for p, g in zip(params, grads, strict=True) if p.overwrite_main_grad]
-+            if scratch:
-+                torch._foreach_zero_(scratch)
-+            fc1_main_grads, fc2_main_grads = grads[:self.num_local_experts], grads[self.num_local_experts:]
++            fc1_main_grads, fc2_main_grads = self.fsdp_main_grad_views()
 +        else:
 +            fc1_main_grads = tuple(_main_grad_buffer(param) for param in self.routed_fc1_parameters)
 +            fc2_main_grads = tuple(_main_grad_buffer(param) for param in self.routed_fc2_parameters)
@@ -15436,10 +15443,16 @@ index 7dbc30b..7fce8bd 100644
          main_grads = (shared_fc1_grad, fc1_main_grads[0], shared_fc2_grad, fc2_main_grads[0])
          if self.native_single_grouped_weights:
              return main_grads, None
-@@ -238,6 +311,13 @@ class MoKMegakernel(MegakernelBackend):
+@@ -238,6 +316,19 @@ class MoKMegakernel(MegakernelBackend):
          # second optimizer parameter or checkpoint entry.
          self.register_parameter("shared_output_gate_weight", output_gate)
 
++    def train(self, mode: bool = True) -> MoKMegakernel:
++        if not mode and self._relax_routed_forward is not None:
++            # The optimizer has updated BF16 weights since the cached training casts.
++            self._routed_weight_view_cache = None
++        return super().train(mode)
++
 +    @torch.no_grad()
 +    def invalidate_storage_cache(self) -> None:
 +        """Discard address-dependent descriptors before native storage is offloaded."""
@@ -15450,7 +15463,7 @@ index 7dbc30b..7fce8bd 100644
      @torch.no_grad()
      def quantized_routed_weights(self):
          """Alias native payloads and refresh the converted scales after parameter sync.
-@@ -249,6 +329,14 @@ class MoKMegakernel(MegakernelBackend):
+@@ -249,6 +340,14 @@ class MoKMegakernel(MegakernelBackend):
          Scale conversion still needs to run after each optimizer update, in place
          so descriptors keep their addresses. It does not requantize the weights.
          """
@@ -15465,7 +15478,7 @@ index 7dbc30b..7fce8bd 100644
          needs_weight_view_update = self._routed_weight_view_cache is None or (
              self.use_mxfp8_weights and self.is_first_microbatch
          )
-@@ -258,14 +346,15 @@ class MoKMegakernel(MegakernelBackend):
+@@ -258,14 +357,15 @@ class MoKMegakernel(MegakernelBackend):
                  if self._routed_weight_view_cache is None
                  else self._routed_weight_view_cache
              )
@@ -15483,7 +15496,7 @@ index 7dbc30b..7fce8bd 100644
                  rows=self.hidden_size,
                  columns=self.intermediate_size,
                  cached_view=cached_fc2,
-@@ -358,7 +447,7 @@ class MoKMegakernel(MegakernelBackend):
+@@ -358,7 +458,7 @@ class MoKMegakernel(MegakernelBackend):
      def forward(
          self, hidden_states: torch.Tensor, probs: torch.Tensor, routing_map: torch.Tensor
      ) -> torch.Tensor:
@@ -15492,7 +15505,7 @@ index 7dbc30b..7fce8bd 100644
 
          Args:
              hidden_states: Input activations of shape ``[..., hidden_size]``.
-@@ -367,15 +456,32 @@ class MoKMegakernel(MegakernelBackend):
+@@ -367,15 +467,38 @@ class MoKMegakernel(MegakernelBackend):
 
          Returns:
              MoE output with the same shape as ``hidden_states``.
@@ -15522,10 +15535,16 @@ index 7dbc30b..7fce8bd 100644
 +            x = torch.nn.functional.pad(x, padding, value=0)
 +            router_weights = torch.nn.functional.pad(router_weights, padding, value=0)
 +            top_experts = torch.nn.functional.pad(top_experts, padding, value=-1)
++
++        if self._relax_routed_forward is not None:
++            output = self._relax_routed_forward(
++                self, x, router_weights, top_experts, *self.autograd_routed_parameters
++            )
++            return output[:num_local_tokens].view(original_shape)
 
          output = _MoKAutograd.apply(
              self,
-@@ -387,4 +493,4 @@ class MoKMegakernel(MegakernelBackend):
+@@ -387,4 +510,4 @@ class MoKMegakernel(MegakernelBackend):
              self.shared_fc1_weight,
              self.shared_fc2_weight,
          )
@@ -16072,4 +16091,116 @@ index ca6a720..7b697cf 100644
              if self.recompute_granularity == "full" and (
                  self.recompute_method != "uniform" or not isinstance(self.recompute_num_layers, int) or self.recompute_num_layers < 1
              ):
+diff --git a/megatron/core/extensions/transformer_engine.py b/megatron/core/extensions/transformer_engine.py
+--- a/megatron/core/extensions/transformer_engine.py
++++ b/megatron/core/extensions/transformer_engine.py
+@@ -1527,13 +1527,22 @@
+             self.te_quant_params, self.training, is_context_quantized
+         )
+
+-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
++    _relax_fp8_projection = None
++
++    def forward(
++        self, x: torch.Tensor, *, all_gather_gemm: Optional[Callable] = None
++    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+         """Forward."""
+         _is_first_microbatch = _resolve_is_first_microbatch(self)
+         quant_context = _get_fp8_autocast_for_quant_params(self.te_quant_params, self.training)
+
+         with quant_context:
+-            out = super().forward(x, is_first_microbatch=_is_first_microbatch)
++            if all_gather_gemm is None:
++                out = super().forward(x, is_first_microbatch=_is_first_microbatch)
++            else:
++                out = super().forward(
++                    x, is_first_microbatch=_is_first_microbatch, all_gather_gemm=all_gather_gemm
++                )
+         self.is_first_microbatch = False
+
+         # TE only returns a tuple when return_bias is True, otherwise
+diff --git a/megatron/core/ssm/gated_delta_net/gdn.py b/megatron/core/ssm/gated_delta_net/gdn.py
+--- a/megatron/core/ssm/gated_delta_net/gdn.py
++++ b/megatron/core/ssm/gated_delta_net/gdn.py
+@@ -355,7 +355,12 @@
+
+         # Input projection
+         nvtx_range_push(suffix="in_proj")
+-        qkvzba, _ = self.in_proj(hidden_states)
++        split = None
++        project = getattr(self.in_proj, "_relax_fp8_projection", None)
++        if project is not None and self.cp_size == 1:
++            qkvzba, split = project(self.in_proj, hidden_states)
++        else:
++            qkvzba, _ = self.in_proj(hidden_states)
+         nvtx_range_pop(suffix="in_proj")
+
+         qkvzba, thd_cp_a2a_inv = a2a_cp_to_hp(
+@@ -367,6 +372,9 @@
+             seq_len,
+             packed_seq_params,
+         )
++
++        if split is not None:
++            qkvzba = split(qkvzba, self._get_feat_dim_split(self.cp_size))
+
+         if self.gdn_pre_gated_delta_rule_fusion:
+             nvtx_range_push(suffix="fused_streamed_pre_gated_delta_rule")
+@@ -787,7 +795,11 @@
+         """Core GDN computation (in_proj -> conv1d -> gated_delta_rule -> norm -> out_proj)."""
+         # Input projection
+         nvtx_range_push(suffix="in_proj")
+-        if getattr(self.config, "_relax_qwen35_optimized", False):
++        split = None
++        project = getattr(self.in_proj, "_relax_fp8_projection", None)
++        if project is not None and cp_size_headwise == cp_size_chunkwise == 1:
++            qkvzba, split = project(self.in_proj, hidden_states)
++        elif getattr(self.config, "_relax_qwen35_optimized", False):
+             from relax.models.qwen3_5.projection_hooks import run_projection
+             qkvzba, _ = run_projection(self.in_proj, hidden_states, self.in_proj)
+         else:
+@@ -830,6 +842,9 @@
+                 seq_len_post_headwise,
+                 packed_seq_params,
+             )
++
++        if split is not None:
++            qkvzba = split(qkvzba, self._get_feat_dim_split(cp_size_headwise))
+
+         if self.gdn_pre_gated_delta_rule_fusion:
+             if cp_size_chunkwise > 1 and batch > 1:
+diff --git a/megatron/core/transformer/attention.py b/megatron/core/transformer/attention.py
+--- a/megatron/core/transformer/attention.py
++++ b/megatron/core/transformer/attention.py
+@@ -2227,7 +2227,11 @@
+             _qwen_extract = Extract.apply
+         if head_wise_gate:
+             assert split_qkv and self.config.head_wise_attn_gate
+-        if getattr(self.config, "_relax_qwen35_optimized", False):
++        split = None
++        project = getattr(self.linear_qkv, "_relax_fp8_projection", None)
++        if project is not None and output_gate and split_qkv and not head_wise_gate:
++            mixed_qkv, split = project(self.linear_qkv, hidden_states)
++        elif getattr(self.config, "_relax_qwen35_optimized", False):
+             from relax.models.qwen3_5.projection_hooks import run_projection
+             mixed_qkv, _ = run_projection(self.linear_qkv, hidden_states, apply_module(self.linear_qkv))
+         else:
+@@ -2260,12 +2264,15 @@
+                 size = mixed_qkv.size()[-1] // self.config.num_query_groups
+                 mixed_qkv = mixed_qkv[:, :, idx * size:(idx + 1) * size]
+         new_tensor_shape = mixed_qkv.size()[:-1] + (self.num_query_groups_per_partition, num_qkv_heads_per_group * self.hidden_size_per_attention_head)
+-        mixed_qkv = mixed_qkv.view(*new_tensor_shape)
++        if split is None:
++            mixed_qkv = mixed_qkv.view(*new_tensor_shape)
+         if output_gate:
+             if not split_qkv:
+                 raise ValueError('split_qkv not supported for gated attention yet.')
+             split_arg_list = [num_query_heads_per_group * self.hidden_size_per_attention_head, num_query_heads_per_group * self.hidden_size_per_attention_head, self.hidden_size_per_attention_head, self.hidden_size_per_attention_head]
+-            if SplitAlongDim is not None:
++            if split is not None:
++                query, gate, key, value = split(mixed_qkv, split_arg_list)
++            elif SplitAlongDim is not None:
+                 query, gate, key, value = SplitAlongDim(mixed_qkv, 3, split_arg_list)
+             else:
+                 query, gate, key, value = torch.split(mixed_qkv, split_arg_list, dim=3)
 # END blackwell
