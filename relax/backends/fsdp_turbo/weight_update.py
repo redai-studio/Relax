@@ -40,6 +40,8 @@ collectives under a dummy partition and submit nothing.
 from __future__ import annotations
 
 import os
+import re
+import socket
 import time
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -75,7 +77,14 @@ _PLE_TABLE_SUFFIX = ".ple.ple_embedding.ngram_embedding.weight"
 # FSDPTurbo stores a layer's routed experts fused in one tensor
 # (``gate_up_proj``: [E, 2I, H], ``down_proj``: [E, H, I]). MTP layers are
 # excluded: SGLang's NEXTN draft loading is a separate path.
-_FUSED_EXPERT_MARKERS = (".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")
+_FUSED_EXPERT_MARKERS = (
+    ".mlp.experts.gate_up_proj",
+    ".mlp.experts.down_proj",
+    ".block_sparse_moe.experts.gate_up_proj",
+    ".block_sparse_moe.experts.down_proj",
+)
+# Non-parameter persistent buffers required by SGLang MoE routing.
+_SYNCABLE_BUFFER_SUFFIXES = (".e_score_correction_bias",)
 # Per-expert buckets stay small: bucket_bytes only bounds the chunking
 # granularity. The stream's peak resident weight memory is the larger of
 # one layer's gathered contiguous copy for this rank's EP group and
@@ -154,6 +163,10 @@ def _wait_engine_memory_settle(timeout_s: float, poll_s: float = 0.5) -> float:
 
 def _strip_turbo_param_prefix(name: str) -> str:
     return name.removeprefix(_TURBO_PARAM_PREFIX)
+
+
+def _is_syncable_buffer(name: str) -> bool:
+    return name.endswith(_SYNCABLE_BUFFER_SUFFIXES)
 
 
 def _is_fused_expert_param(name: str) -> bool:
@@ -241,7 +254,7 @@ def _mesh_ep_group_ranks(mesh, ep_dim: int) -> list[int]:
     return mesh.mesh[tuple(index)].tolist()
 
 
-def _expert_local_geometry(tensor: DTensor, ipc_group) -> tuple[bool, str]:
+def _expert_local_geometry(tensor: DTensor, ipc_group, stage_ranks=None) -> tuple[bool, str]:
     """Whether per-expert local sync covers the engine from this rank's
     placement.
 
@@ -261,7 +274,7 @@ def _expert_local_geometry(tensor: DTensor, ipc_group) -> tuple[bool, str]:
     if ipc_group is None:
         return False, "rollout engines are not colocated for IPC weight sync"
     ep_ranks = _mesh_ep_group_ranks(mesh, info.ep_dim)
-    ipc_ranks = dist.get_process_group_ranks(ipc_group)
+    ipc_ranks = list(stage_ranks) if stage_ranks else dist.get_process_group_ranks(ipc_group)
     # Ordered comparison: the EFS gather delivers the EP axis in mesh order,
     # and engine slot i only applies the contiguous expert block worker i
     # owns, so a rank-order mismatch would silently misroute the blocks.
@@ -317,6 +330,100 @@ def _query_engine_layouts(engines: Sequence[ActorHandle], group) -> tuple[list[d
     return layouts, infos
 
 
+_BIND_SCHEDULE_PER_DST_KEYS = frozenset(
+    {
+        "op",
+        "actor_endpoints",
+        "remote_srcs_by_dst",
+        "ipc_handles_by_dst",
+        "ipc_signal_names_by_dst",
+        "relay_ipc_handles_by_dst",
+        "relay_in_signals_by_dst",
+        "active_relay_leaders",
+        "slots_bin_by_dst",
+        "rank_to_leader",
+        "eplb_fingerprints_by_dst",
+        "replica_collective_by_dst",
+    }
+)
+
+
+def _slice_bind_schedule_per_slot(
+    cmd: list[tuple[str, torch.Tensor]],
+    n_slots: int,
+) -> list[str] | None:
+    """Split multi-rank ``bind_schedule`` commands into one compact payload
+    per.
+
+    engine slot ``pp_rank * tp_size + tp_rank`` so Ray/HTTP/ZMQ/Gloo transport
+    O(N) instead of O(N^2) bytes.
+    """
+    if n_slots <= 1 or not cmd:
+        return None
+    raw_name = cmd[0][0]
+    if not isinstance(raw_name, str) or len(raw_name) < 65536:
+        return None
+    from relax.distributed.checkpoint_service.backends.shard_p2p.protocol import decode_command, encode_command
+
+    body = decode_command(cmd)
+    if body.get("op") != "bind_schedule":
+        return None
+    slots_bin_by_dst = body.get("slots_bin_by_dst")
+    if not isinstance(slots_bin_by_dst, dict) or len(slots_bin_by_dst) != n_slots:
+        return None
+    try:
+        eng_ranks = sorted(int(k) for k in slots_bin_by_dst)
+    except ValueError:
+        return None
+    if not eng_ranks or eng_ranks != list(range(eng_ranks[0], eng_ranks[0] + n_slots)):
+        return None
+
+    unknown_per_dst = sorted(k for k in body if k.endswith("_by_dst") and k not in _BIND_SCHEDULE_PER_DST_KEYS)
+    if unknown_per_dst:
+        raise ValueError(f"_slice_bind_schedule_per_slot encountered unknown per-dst field(s): {unknown_per_dst}")
+
+    actor_endpoints = body.get("actor_endpoints") or {}
+    remote_srcs_by_dst = body.get("remote_srcs_by_dst") or {}
+    ipc_handles_by_dst = body.get("ipc_handles_by_dst") or {}
+    ipc_signal_names_by_dst = body.get("ipc_signal_names_by_dst") or {}
+    relay_ipc_handles_by_dst = body.get("relay_ipc_handles_by_dst") or {}
+    relay_in_signals_by_dst = body.get("relay_in_signals_by_dst") or {}
+    rank_to_leader = body.get("rank_to_leader") or {}
+    eplb_fps = body.get("eplb_fingerprints_by_dst") or {}
+    coll_by_dst = body.get("replica_collective_by_dst") or {}
+    active_relays = set(body.get("active_relay_leaders") or ())
+    # Preserve all non-per-dst shared fields (including topology_fingerprint,
+    # bind_generation, request_id, slot_bytes, param_table, etc.).
+    shared_base = {k: v for k, v in body.items() if k not in _BIND_SCHEDULE_PER_DST_KEYS}
+    shared_base.setdefault("topology_fingerprint", "")
+    shared_base.setdefault("clear_relay_out", False)
+    shared_base["param_table"] = body.get("param_table") or ()
+    shared_base.setdefault("eplb_dynamic", False)
+
+    per_slot: list[str] = []
+    for rk_int in eng_ranks:
+        rk = str(rk_int)
+        r_srcs = remote_srcs_by_dst.get(rk, [])
+        needed_actors = {str(s): actor_endpoints[str(s)] for s in r_srcs if str(s) in actor_endpoints}
+        rk_body = {
+            **shared_base,
+            "actor_endpoints": needed_actors,
+            "remote_srcs_by_dst": {rk: r_srcs},
+            "ipc_handles_by_dst": {rk: ipc_handles_by_dst[rk]} if rk in ipc_handles_by_dst else {},
+            "ipc_signal_names_by_dst": {rk: ipc_signal_names_by_dst[rk]} if rk in ipc_signal_names_by_dst else {},
+            "relay_ipc_handles_by_dst": {rk: relay_ipc_handles_by_dst[rk]} if rk in relay_ipc_handles_by_dst else {},
+            "relay_in_signals_by_dst": {rk: relay_in_signals_by_dst[rk]} if rk in relay_in_signals_by_dst else {},
+            "active_relay_leaders": [rk_int] if rk_int in active_relays else [],
+            "slots_bin_by_dst": {rk: slots_bin_by_dst[rk]},
+            "rank_to_leader": {rk: rank_to_leader[rk]} if rk in rank_to_leader else {},
+            "eplb_fingerprints_by_dst": {rk: eplb_fps[rk]} if rk in eplb_fps else {},
+            "replica_collective_by_dst": {rk: coll_by_dst[rk]} if rk in coll_by_dst else {},
+        }
+        rk_cmd = encode_command("bind_schedule", rk_body, compress=True)
+        per_slot.append(MultiprocessingSerializer.serialize(rk_cmd, output_str=True))
+    return per_slot
+
+
 def _make_shard_p2p_rpc_launcher(
     engines: Sequence[Any],
     engine_gpu_counts: Sequence[int],
@@ -328,9 +435,13 @@ def _make_shard_p2p_rpc_launcher(
     count_by_engine = {id(eng): max(1, int(cnt)) for eng, cnt in zip(engines, engine_gpu_counts, strict=True)}
 
     def _launch(engine: Any, cmd: list[tuple[str, torch.Tensor]]) -> Any:
-        serialized = MultiprocessingSerializer.serialize(cmd, output_str=True)
+        n_slots = count_by_engine[id(engine)]
+        per_slot = _slice_bind_schedule_per_slot(cmd, n_slots)
+        if per_slot is None:
+            serialized = MultiprocessingSerializer.serialize(cmd, output_str=True)
+            per_slot = [serialized] * n_slots
         return engine.update_weights_from_tensor.remote(
-            serialized_named_tensors=[serialized] * count_by_engine[id(engine)],
+            serialized_named_tensors=per_slot,
             load_format=SHARD_P2P_LOADER,
             flush_cache=False,
             selector="target",
@@ -340,11 +451,35 @@ def _make_shard_p2p_rpc_launcher(
     return _launch
 
 
-def _engine_layout_is_static(config: dict) -> bool:
+_KIMI_TEXT_LAYER = re.compile(r"^(?:language_model\.)?model\.layers\.(\d+)\.")
+
+
+def _kimi_stage_owns_weight(name: str, stage: int, bounds: tuple[int, int]) -> bool:
+    layer = _KIMI_TEXT_LAYER.match(name)
+    if layer:
+        return bounds[0] <= int(layer[1]) < bounds[1]
+    language_name = name.removeprefix("language_model.")
+    if language_name.startswith("model.embed_tokens."):
+        return stage == 0
+    if language_name.startswith(("lm_head.", "model.norm.", "model.output_attn_res_")):
+        return stage == 1
+    # The Kimi vision tower and projector are instantiated on both stages.
+    # The HF loader resolves any other shared non-layer weights.
+    return True
+
+
+def _stage_ipc_ranks(ranks: Sequence[int], slot: int, tp: int, pp: int) -> tuple[int, tuple[int, ...]]:
+    if tp <= 0 or pp <= 0 or len(ranks) != tp * pp or not 0 <= slot < len(ranks):
+        raise ValueError(f"Invalid rollout slot {slot} for TP{tp}/PP{pp} and {len(ranks)} ranks")
+    stage = slot // tp
+    return stage, tuple(ranks[stage * tp : (stage + 1) * tp])
+
+
+def _engine_layout_is_static(config: dict, pp_size: int = 1) -> bool:
     """Whether the engine's resolved expert layout keeps the stock static
     expert-to-worker mapping the per-expert stream relies on."""
     return not (
-        config.get("pp_size") not in (None, 1)
+        int(config.get("pp_size") or 1) != pp_size
         or int(config.get("moe_dp_size") or 1) != 1
         or int(config.get("dwdp_size") or 1) != 1
         or config.get("enable_eplb")
@@ -400,6 +535,7 @@ def _iter_weight_chunks(
     target_dtype: torch.dtype | None = None,
     skip_frozen: bool = False,
     skip_experts: bool = False,
+    preserve_fp32_predicate: Callable[[str], bool] | None = None,
     skip_raw_params: frozenset[str] | None = None,
 ):
     """Yield full-tensor chunks bounded by ``buffer_size_bytes``.
@@ -427,7 +563,12 @@ def _iter_weight_chunks(
             continue
         if skip_experts and _is_fused_expert_param(name) and isinstance(param.detach(), DTensor):
             continue
-        if skip_frozen and not param.requires_grad:
+        if (
+            skip_frozen
+            and not param.requires_grad
+            and not _is_syncable_buffer(name)
+            and not _is_always_synced_param(name)
+        ):
             continue
         pair_key = _mla_a_proj_pair_key(name)
         if pair_key is not None:
@@ -439,7 +580,12 @@ def _iter_weight_chunks(
     pending_mla: dict[str, tuple[str, torch.Tensor, int]] = {}
     for name, param, pair_key in candidates:
         tensor = param.detach()
-        cast = target_dtype is not None and tensor.is_floating_point() and tensor.dtype != target_dtype
+        keep_fp32 = (
+            preserve_fp32_predicate is not None and tensor.dtype == torch.float32 and preserve_fp32_predicate(name)
+        )
+        cast = (
+            target_dtype is not None and tensor.is_floating_point() and tensor.dtype != target_dtype and not keep_fp32
+        )
         if isinstance(tensor, DTensor):
             local = tensor.to_local()
             if local.device != device or cast:
@@ -484,6 +630,115 @@ def _iter_weight_chunks(
         chunk_bytes += p_bytes
     if chunk:
         yield chunk
+
+
+def _is_always_synced_param(name: str) -> bool:
+    """Parameters that SGLang requires on every weight-update session even when
+    frozen on the training side (e.g., Kimi K3.1 DSA indexer completeness check
+    in ``end_streamed_kimi_load``)."""
+    return ".self_attn.indexer." in name
+
+
+def _kimi_fp32_sync_param(name: str) -> bool:
+    return name.endswith(
+        (
+            ".A_log",
+            ".dt_bias",
+            ".e_score_correction_bias",
+            ".q_conv1d.weight",
+            ".k_conv1d.weight",
+            ".v_conv1d.weight",
+            ".self_attn.indexer.k_norm.weight",
+            ".self_attn.indexer.k_norm.bias",
+        )
+    )
+
+
+_KIMI_PHASE_A_MIN_DIRECT_BYTES = 1024 * 1024  # 1 MiB in wire dtype
+
+
+def _resolve_kimi_phase_a_wire_dtype(
+    name: str,
+    *,
+    target_dtype: torch.dtype | None,
+    source_dtype: torch.dtype | None = None,
+) -> torch.dtype:
+    """Match UnifiedFSDPTurboSource wire-dtype derivation: FP32-preserved
+    params stay FP32, explicit ``target_dtype`` wins next, and
+    ``target_dtype=None`` falls back to ``source_dtype`` rather than hardcoding
+    BF16."""
+    if _kimi_fp32_sync_param(name):
+        return torch.float32
+    if target_dtype is not None:
+        return target_dtype
+    if source_dtype is not None:
+        return source_dtype
+    raise ValueError(
+        f"Cannot derive Phase A wire dtype for {name!r}: target_dtype is None and source_dtype was not provided"
+    )
+
+
+def _describe_kimi_phase_a_export(
+    name: str,
+    global_shape: tuple[int, ...],
+    *,
+    target_dtype: torch.dtype | None = torch.bfloat16,
+    source_dtype: torch.dtype | None = None,
+):
+    """Phase A Kimi K3.1 Pro export descriptor:
+
+    - Route transposed 3D routed experts (``block_sparse_moe.experts``) to native ``expert_stream``;
+    - Route ``vision_tower.*`` (re-sent on native fallback whenever engines do not retain weights
+      across offload) and tiny ``<1 MiB`` (in wire dtype) 1D norms/biases/conv weights to native
+      ``dense_stream`` to avoid 128-way x 512-shard replicated rect fan-out while keeping ~98.9%
+      (~105.7 GiB) of dense weights on unified Shard P2P direct transfer.
+    - Preserve ``atomic_pair_key`` even on ``fallback_only`` returns so paired MLA projections
+      never split across direct and native streams if one half falls below the byte threshold.
+    """
+    from math import prod
+
+    from relax.distributed.checkpoint_service.backends.shard_p2p.fsdp_turbo_source import (
+        FSDPTurboExportPart,
+        FSDPTurboExportSpec,
+        _mla_a_proj_pair_key,
+        default_fsdp_turbo_export_spec,
+    )
+
+    shape = tuple(int(d) for d in global_shape)
+    numel = prod(shape) if shape else 0
+    wire_dtype = _resolve_kimi_phase_a_wire_dtype(name, target_dtype=target_dtype, source_dtype=source_dtype)
+    wire_nbytes = numel * wire_dtype.itemsize
+    if (
+        _is_fused_expert_param(name)
+        or name.startswith("vision_tower.")
+        or wire_nbytes < _KIMI_PHASE_A_MIN_DIRECT_BYTES
+    ):
+        full_slices = tuple(slice(0, d) for d in shape)
+        return FSDPTurboExportSpec(
+            name,
+            (FSDPTurboExportPart(name, shape, full_slices),),
+            fallback_only=True,
+            atomic_pair_key=_mla_a_proj_pair_key(name),
+        )
+    return default_fsdp_turbo_export_spec(name, global_shape)
+
+
+def _export_expert_row(name: str, gid: int, row: torch.Tensor) -> tuple[tuple[str, torch.Tensor], ...]:
+    """Invert the grouped matmul layout after gathering E-FSDP input slices."""
+    if not _is_fused_expert_param(name):
+        raise RuntimeError(f"unexpected fused expert parameter name: {name}")
+    stem, kind = name.rsplit(".", 1)
+    kimi = stem.endswith(".block_sparse_moe.experts")
+    if kimi:
+        row = row.transpose(0, 1)
+    if kind == "gate_up_proj":
+        projections = ("w1", "w3") if kimi else ("gate_proj", "up_proj")
+    else:
+        projections = ("w2",) if kimi else ("down_proj",)
+    pieces = row.chunk(len(projections), dim=0)
+    return tuple(
+        (f"{stem}.{gid}.{proj}.weight", part.contiguous()) for proj, part in zip(projections, pieces, strict=True)
+    )
 
 
 def _iter_local_expert_chunks(
@@ -568,24 +823,8 @@ def _iter_local_expert_chunks(
             gathered = tensor.full_tensor().contiguous()
             start = block_id * block
             expert_rows = ((gid, gid) for gid in range(start, start + block))
-        # Layout contract: fused gate_up_proj is [E, 2I, H] with [gate; up]
-        # concatenated along dim 1 (not interleaved); FSDPTurbo's fused
-        # expert construction is the source of truth. A wrong contract would
-        # fail silently, so synced expert values must be compared against the
-        # train-side reference during on-hardware validation.
-        is_gate_up = name.endswith(".mlp.experts.gate_up_proj")
-        if not is_gate_up and not name.endswith(".mlp.experts.down_proj"):
-            raise RuntimeError(f"unexpected fused expert parameter name: {name}")
-        intermediate = gathered.shape[1] // 2 if is_gate_up else None
-        stem = name.removesuffix(".gate_up_proj" if is_gate_up else ".down_proj")
         for gid, row in expert_rows:
-            if is_gate_up:
-                items = (
-                    (f"{stem}.{gid}.gate_proj.weight", gathered[row, :intermediate]),
-                    (f"{stem}.{gid}.up_proj.weight", gathered[row, intermediate:]),
-                )
-            else:
-                items = ((f"{stem}.{gid}.down_proj.weight", gathered[row]),)
+            items = _export_expert_row(name, gid, gathered[row])
             for item_name, view in items:
                 item_bytes = view.numel() * view.element_size()
                 if chunk and chunk_bytes + item_bytes > bucket_bytes:
@@ -688,6 +927,8 @@ class FSDPTurboUpdateWeight:
         self._ipc_gather_group = None
         self._ipc_group_ranks: tuple[tuple[int, ...], ...] | None = None
         self._ipc_gather_src: int | None = None
+        self._ipc_stage_bounds = None
+        self._ipc_payload_hosts = None
         self._ipc_same_node = True
         self._ipc_engine: ActorHandle | None = None
         self._ipc_engine_index: int | None = None
@@ -829,13 +1070,43 @@ class FSDPTurboUpdateWeight:
         # failed recovery); stale handles would route chunks to dead engines.
         self._ipc_engine = None
         self._ipc_engine_index = None
+        self._ipc_stage_ranks = ()
+        self._ipc_stage_bounds = None
+        self._ipc_payload_hosts = None
+        pp = int(getattr(self.args, "sglang_pp_size", 1) or 1)
+        hosts = None
+        if pp > 1:
+            inner = getattr(self.model, "model", self.model)
+            config = getattr(inner, "config", None)
+            text_config = getattr(config, "text_config", config)
+            if (
+                pp != 2
+                or not getattr(inner, "_relax_kimi_grpo", False)
+                or getattr(text_config, "num_hidden_layers", None) != 93
+                or not _SYNC_CPU_SHM
+            ):
+                raise ValueError("PP2 stream requires full-layer Kimi GRPO with host IPC")
+            if len(group_ranks) != 2 or any(len(ranks) != 256 for ranks in group_ranks):
+                raise ValueError("Kimi PP2 rollout requires two 256-rank engine groups")
+            if [rank for ranks in group_ranks for rank in ranks] != list(range(dist.get_world_size())):
+                raise ValueError("Kimi PP2 rollout requires colocated slots to cover all training ranks in order")
+            hosts = [None] * dist.get_world_size()
+            dist.all_gather_object(hosts, socket.gethostname(), group=get_gloo_group())
         for index, engine in enumerate(self.rollout_engines):
             start = engine_gpu_offsets[index]
             end = start + engine_gpu_counts[index]
             if start <= dist.get_rank() < end:
                 self._ipc_engine = engine
                 self._ipc_engine_index = index
-                self._ple_tp_size = engine_gpu_counts[index] // self.args.sglang_pp_size
+                self._ple_tp_size = engine_gpu_counts[index] // pp
+                self._ipc_stage, self._ipc_stage_ranks = _stage_ipc_ranks(
+                    group_ranks[index], dist.get_rank() - start, self._ple_tp_size, pp
+                )
+                if hosts is not None:
+                    from sglang.srt.distributed.utils import get_pp_indices
+
+                    self._ipc_stage_bounds = get_pp_indices(93, self._ipc_stage, pp)
+                    self._ipc_payload_hosts = [hosts[rank] for rank in group_ranks[index]]
         self._expert_sync_mode_local = None
         self._expert_partition = None
 
@@ -868,6 +1139,11 @@ class FSDPTurboUpdateWeight:
         for name, tensor in self.model.named_parameters():
             if not self.param_filter.should_skip(name):
                 yield name, tensor
+        named_buffers = getattr(self.model, "named_buffers", None)
+        if callable(named_buffers) and getattr(getattr(self.model, "model", self.model), "_relax_kimi_grpo", False):
+            for name, tensor in named_buffers():
+                if _is_syncable_buffer(name) and not self.param_filter.should_skip(name):
+                    yield name, tensor
 
     def _skip_frozen_params(self) -> bool:
         """Whether the steady-state dense/expert streams may omit frozen
@@ -946,7 +1222,11 @@ class FSDPTurboUpdateWeight:
                 layouts, server_infos = queried, []
             self._engine_layouts = list(layouts)
             self._engine_server_infos = list(server_infos)
-            feasible, reason = _expert_local_geometry(expert_param, self._ipc_gather_group)
+            pp = int(getattr(self.args, "sglang_pp_size", 1) or 1)
+            if pp > 1:
+                feasible, reason = _expert_local_geometry(expert_param, self._ipc_gather_group, self._ipc_stage_ranks)
+            else:
+                feasible, reason = _expert_local_geometry(expert_param, self._ipc_gather_group)
             if uncovered:
                 # GenRM split bundles: this rank's GPU slot hosts a reward
                 # model engine, so it can neither stream to nor cover a
@@ -975,13 +1255,13 @@ class FSDPTurboUpdateWeight:
                 # misread the engine as TP-only and mask a broken invariant.
                 assert self._ipc_engine_index is not None
                 config: dict = layouts[self._ipc_engine_index]
-                group_size = dist.get_world_size(group=self._ipc_gather_group)
+                group_size = dist.get_world_size(group=self._ipc_gather_group) // pp
                 engine_ep = int(config.get("ep_size") or 1)
                 tp_size = int(config.get("tp_size") or 1)
                 if tp_size != group_size:
                     static_ok = 0
                     reason = f"the engine's TP size {tp_size} does not match its {group_size}-rank gather group"
-                elif not _engine_layout_is_static(config):
+                elif not _engine_layout_is_static(config, pp):
                     static_ok = 0
                     reason = "the engine's expert layout is not static (EPLB, redundant experts, a non-trivial init_expert_location, elastic EP, pipeline, MoE data parallel or dwdp > 1)"
                 moe_tp = group_size // engine_ep if engine_ep and group_size % engine_ep == 0 else 0
@@ -1008,6 +1288,8 @@ class FSDPTurboUpdateWeight:
                     + (reason if not static_ok else "a non-static layout was detected on another rank")
                 )
             feasible = bool(flags[0].item())
+            if pp > 1 and not feasible:
+                raise ValueError(f"Kimi PP2 requires stage-local TP slots to match a training EP group: {reason}")
             if not flags[1].item():
                 if partition_ok == 0:
                     if not moe_tp:
@@ -1087,7 +1369,9 @@ class FSDPTurboUpdateWeight:
         )
 
         u_rej = (
-            validate_shard_p2p_server_infos(self._engine_server_infos)
+            validate_shard_p2p_server_infos(
+                self._engine_server_infos, allow_dp_attn_pp=self._ipc_stage_bounds is not None
+            )
             if self._engine_server_infos
             else "rollout server_infos unavailable"
         )
@@ -1345,6 +1629,8 @@ class FSDPTurboUpdateWeight:
             if self._ipc_gather_group is not None:
                 with _wsync_stage(timings, "expert_ack_s"):
                     dist.barrier(group=self._ipc_gather_group)
+            if self._ipc_stage_bounds is not None:
+                self._check_errors(error)
             num_chunks += 1
             del packets, payloads, chunk
         self._check_errors(error)
@@ -1402,10 +1688,25 @@ class FSDPTurboUpdateWeight:
                 f"[fsdp_turbo] dense sync bucket capped to {dense_bucket_bytes >> 20}MB "
                 f"(update_weight_buffer_size={buffer_size_bytes >> 20}MB)"
             )
-        hf_config = getattr(getattr(self.model, "model", self.model), "config", None)
+        inner_model = getattr(self.model, "model", self.model)
+        hf_config = getattr(inner_model, "config", None)
         text_config = getattr(hf_config, "text_config", hf_config)
         num_ple_shards = int(getattr(text_config, "split_ngram_parts", getattr(hf_config, "split_ngram_parts", 512)))
+        is_kimi = bool(
+            getattr(inner_model, "_relax_kimi_k31", False)
+            or getattr(hf_config, "model_type", None) in ("kimi_k31", "kimi_k3", "kimi_linear")
+        )
+        preserve_fp32_predicate = None
+        export_descriptor = None
+        if is_kimi:
+            preserve_fp32_predicate = _kimi_fp32_sync_param
+            target_wire_dtype = _sglang_param_dtype(self.args)
+            raw_param_dtypes = {_strip_turbo_param_prefix(rn): p.dtype for rn, p in self._named_weights()}
+            export_descriptor = lambda name, shape, _td=target_wire_dtype, _sd=raw_param_dtypes: (
+                _describe_kimi_phase_a_export(name, shape, target_dtype=_td, source_dtype=_sd.get(name))
+            )
         group_rank = dist.get_rank(group=self._ipc_gather_group) if self._ipc_gather_group is not None else -1
+
         load_frozen_ple_from_hf = getattr(self.args, "rollout_load_frozen_ple_from_hf", False)
         self._maybe_log_ple_intro(rank, num_ple_shards, load_frozen_ple_from_hf)
         if (
@@ -1434,6 +1735,7 @@ class FSDPTurboUpdateWeight:
                         _sglang_param_dtype(self.args),
                         skip_frozen=self._skip_frozen_params(),
                         skip_experts=expert_stream,
+                        preserve_fp32_predicate=preserve_fp32_predicate,
                         skip_raw_params=skip_raw,
                     )
                     for chunk in dense_iter:
@@ -1449,7 +1751,11 @@ class FSDPTurboUpdateWeight:
                                 # local to the source node, so a multi-node
                                 # engine's other workers could never open them.
                                 packets, payloads = self._prepare_chunk_for_engine(
-                                    chunk, device, replicated=self._ipc_same_node, timings=timings, stage="dense"
+                                    chunk,
+                                    device,
+                                    replicated=self._ipc_same_node and self._ipc_stage_bounds is None,
+                                    timings=timings,
+                                    stage="dense",
                                 )
                             except Exception as exc:
                                 packets, payloads = [], []
@@ -1572,7 +1878,13 @@ class FSDPTurboUpdateWeight:
                     return None
 
             free_before, t_direct0 = (_probe_free() if settle_probe else None), time.monotonic()
-            direct_raw_params = self._run_unified_shard_p2p_direct(device=device, audit=audit, timings=timings)
+            direct_raw_params = self._run_unified_shard_p2p_direct(
+                device=device,
+                audit=audit,
+                timings=timings,
+                export_descriptor=export_descriptor,
+                preserve_fp32_predicate=preserve_fp32_predicate,
+            )
             with _wsync_stage(timings, "stream_barrier_s"):
                 dist.barrier(group=get_gloo_group())
             free_after = _probe_free() if (settle_probe and direct_raw_params and free_before is not None) else None
@@ -1676,6 +1988,12 @@ class FSDPTurboUpdateWeight:
             return [], []
 
         gather_src = self._ipc_gather_src
+        if self._ipc_stage_bounds is not None:
+            hf_named_tensors = [
+                (name, tensor)
+                for name, tensor in hf_named_tensors
+                if _kimi_stage_owns_weight(name, self._ipc_stage, self._ipc_stage_bounds)
+            ]
         is_src = gather_src == dist.get_rank()
 
         serialized_tensors = []
@@ -1791,14 +2109,17 @@ class FSDPTurboUpdateWeight:
                         serialized_for_bucket.append(tensors[bucket_index])
                         continue
                     if empty_serialized_tensor is None:
-                        empty_data = {
-                            "flattened_tensor": torch.empty(
-                                0, dtype=torch.uint8, device=None if _SYNC_CPU_SHM else device
-                            ),
-                            "metadata": [],
-                        }
-                        long_live_tensors.append(empty_data)
-                        empty_serialized_tensor = _serialize_payload(empty_data)
+                        if self._ipc_stage_bounds is not None:
+                            empty_serialized_tensor = MultiprocessingSerializer.serialize(None, output_str=True)
+                        else:
+                            empty_data = {
+                                "flattened_tensor": torch.empty(
+                                    0, dtype=torch.uint8, device=None if _SYNC_CPU_SHM else device
+                                ),
+                                "metadata": [],
+                            }
+                            long_live_tensors.append(empty_data)
+                            empty_serialized_tensor = _serialize_payload(empty_data)
                     serialized_for_bucket.append(empty_serialized_tensor)
                 packets.append(serialized_for_bucket)
         return packets, long_live_tensors
@@ -1815,6 +2136,7 @@ class FSDPTurboUpdateWeight:
                 refs.append(
                     self._ipc_engine.update_weights_from_tensor.remote(
                         serialized_named_tensors=packet,
+                        **({"payload_hosts": self._ipc_payload_hosts} if self._ipc_payload_hosts else {}),
                         load_format="flattened_bucket",
                     )
                 )

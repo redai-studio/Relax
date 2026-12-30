@@ -85,7 +85,7 @@ class _ImageModel(nn.Module):
         self.expected_ids = torch.tensor([expected_ids])
         self.language_model = _LanguageModel(hidden.size(-1), vocab)
         config = SimpleNamespace(media_placeholder_token_id=9, vision_config=SimpleNamespace(merge_kernel_size=(2, 2)))
-        self.model = SimpleNamespace(config=config, language_model=self.language_model, _relax_kimi_sft=True)
+        self.model = SimpleNamespace(config=config, language_model=self.language_model, _relax_kimi_k31=True)
 
         set_sft_model_options(self.model, mu._kimi_sft_options("AdamWSwap"))
 
@@ -184,6 +184,7 @@ def test_kimi_loads_mixed_expert_shards_and_zero_padded_decay(tmp_path) -> None:
         "moe.experts.0.w3.weight": torch.arange(64, dtype=torch.bfloat16).reshape(2, 32),
         "moe.experts.0.w2.weight": torch.arange(64, dtype=torch.bfloat16).reshape(32, 2),
         "moe.bias": torch.tensor([2.0, 3.0]),
+        "moe.time_weight": torch.zeros(2),
         "moe.A_log": torch.cat((torch.arange(96.0), torch.zeros(32))),
     }
     _save_checkpoint(tmp_path, weights)
@@ -195,6 +196,14 @@ def test_kimi_loads_mixed_expert_shards_and_zero_padded_decay(tmp_path) -> None:
     torch.testing.assert_close(model.moe.A_log, torch.arange(96.0))
     torch.testing.assert_close(model.moe.bias, weights["moe.bias"])
     torch.testing.assert_close(model.moe.time_weight, torch.ones(2))
+
+
+def test_kimi_load_requires_persistent_buffers(tmp_path: Path) -> None:
+    model = nn.Module()
+    model.register_buffer("bias", torch.empty(2))
+    _save_checkpoint(tmp_path, {"unrelated": torch.zeros(2)})
+    with pytest.raises(KeyError, match="bias"):
+        mu.load_kimi_k31_weights_sharded(model, str(tmp_path))
 
 
 def _gloo_worker(rank, root, check):
@@ -223,6 +232,10 @@ def _load_ep_efsdp(_rank: int, root: Path) -> None:
         local = torch.empty(shape)
         experts.register_parameter(name, nn.Parameter(DTensor.from_local(local, mesh, [Shard(1), Shard(0)])))
 
+    def reject_expert_export(*_args):
+        raise AssertionError("Loading local EP shards must not export the global expert state")
+
+    experts.register_state_dict_pre_hook(reject_expert_export)
     mu.load_kimi_k31_weights_sharded(model, str(root))
     gate, up = experts.gate_up_proj.full_tensor().chunk(2, dim=-1)
     down = experts.down_proj.full_tensor()
@@ -303,3 +316,27 @@ def _check_collectives(rank, _root):
     for param, sharded in zip(ref.parameters(), model.parameters(), strict=True):
         dist.all_reduce(param.grad, group=group)
         torch.testing.assert_close(param.grad / 4, sharded.grad.full_tensor())
+
+
+@pytest.mark.parametrize("grpo", [False, True])
+def test_kimi_model_identity_is_independent_of_training_mode(grpo: bool) -> None:
+    inner = SimpleNamespace(_relax_kimi_k31=True, _relax_kimi_grpo=grpo)
+    assert mu._is_kimi_model(SimpleNamespace(model=inner))
+    assert not mu._is_kimi_model(SimpleNamespace(_relax_kimi_grpo=grpo))
+
+
+def test_kimi_grpo_scores_response_at_rollout_temperature() -> None:
+    model = _ImageModel(torch.arange(5.0).reshape(1, 5, 1), vocab=2, expected_ids=[0, 9, 1, 0])
+    batch = _image_batch([0, 9, 9, 1, 0], [0, 0, 0, 1, 1])
+    batch["response_lengths"] = [2]
+    cpu = torch.device("cpu")
+    logits = model.language_model.lm_head(model.hidden[0, 2:4])
+    expected = F.log_softmax(logits.float() / 0.5, dim=-1)[[0, 1], [1, 0]]
+    actual = mu._kimi_grpo_response_log_probs(
+        model, batch["tokens"][0].unsqueeze(0), batch, [0], batch["multimodal_train_inputs"][0], cpu, 0.5
+    )
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual.sum(), model.hidden)[0], torch.autograd.grad(expected.sum(), model.hidden)[0]
+    )
+    torch.testing.assert_close(mu.compute_rollout_log_probs(model, batch, [[0]], cpu, 0.5)[0], expected)

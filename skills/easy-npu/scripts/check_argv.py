@@ -71,7 +71,7 @@ def parse_moe_layer_freq(raw: str | None, layers: int) -> int:
     raise ValueError(f"unsupported --moe-layer-freq expression: {raw!r}")
 
 
-def turbo_data_size(source: str | None, actor: int, sft: bool) -> int:
+def turbo_data_size(source: str | None, actor: int, sft: bool, hf_checkpoint: str | None = None) -> int:
     """Check the sampler layout from get_turbo_dp_size without importing the
     training stack."""
     if not source:
@@ -116,11 +116,23 @@ def turbo_data_size(source: str | None, actor: int, sft: bool) -> int:
         raise ValueError("fsdp_turbo does not support KDA P2P, KCP or KV-allgather CP")
     if not sft and (replicas, tp) != (1, 1):
         raise ValueError("fsdp_turbo RL requires data and tensor parallel sizes of 1")
-    if not sft and not packing and cp != 1:
-        raise ValueError(
-            "fsdp_turbo unpacked RL requires distributed.ulysses_parallel_size=1; "
-            "set relax_performance.use_packing=true for packed GRPO"
-        )
+    if not sft and cp != 1:
+        from relax.backends.fsdp_turbo.turbo_config_utils import KIMI_GRPO_CP_SIZES
+        from relax.utils.model_assets import get_local_model_assets
+
+        # Only a verified Kimi checkpoint selects the native unpacked GRPO path.
+        _, hf_config = get_local_model_assets(hf_checkpoint)
+        if hf_config.get("model_type") in ("kimi_k31", "kimi_k31_pro"):
+            if packing or cp not in KIMI_GRPO_CP_SIZES:
+                raise ValueError(f"Kimi GRPO requires unpacked sequences and CP in {KIMI_GRPO_CP_SIZES}")
+            patches = (mesh.get("cp_plan") or {}).get("ulysses_function_patches")
+            if (config.get("model") or {}).get("dsa_implementation") != "ascendc" or patches:
+                raise ValueError("Kimi GRPO CP requires AscendC DSA and native Ulysses")
+            heads = hf_config["text_config"]["linear_attn_config"]["num_heads"]
+            if heads % cp:
+                raise ValueError(f"Kimi KDA head count {heads} must be divisible by CP={cp}")
+        elif not packing:
+            raise ValueError("fsdp_turbo unpacked RL requires CP1 unless --hf-checkpoint identifies Kimi K3.1")
     if actor % (shards * tp) or actor % (cp * tp):
         raise ValueError(f"actor={actor} must be divisible by Turbo FSDP×TP={shards * tp} and Ulysses×TP={cp * tp}")
     # Turbo builds the expert mesh independently of the dense FSDP mesh.
@@ -136,6 +148,8 @@ def validate_turbo_cli_args(
     size,
     sglang_pp: int,
     sglang_dp: int,
+    sglang_ep: int,
+    rollout: int,
     turbo_config: str | None,
     runtime_env: dict | None = None,
 ) -> int | None:
@@ -188,6 +202,10 @@ def validate_turbo_cli_args(
         rollout_external="--rollout-external" in argv,
         sglang_pp_size=sglang_pp,
         sglang_dp_size=sglang_dp,
+        sglang_ep_size=sglang_ep,
+        rollout_num_gpus=rollout,
+        rollout_num_gpus_per_engine=size("--rollout-num-gpus-per-engine"),
+        num_gpus_per_node=size("--num-gpus-per-node", 8),
         rollout_batch_size=rollout_bs,
         n_samples_per_prompt=n_samples,
         global_batch_size=gbs,
@@ -615,10 +633,11 @@ def check(
             raise ValueError("fsdp_turbo does not support LoRA or reference KL")
         if "--dynamic-context-parallel" in argv:
             raise ValueError("set Ulysses in the Turbo SFT config instead of Megatron dynamic CP")
+        sglang_ep = alias_size("--sglang-ep-size", "--sglang-expert-parallel-size")
         effective_gbs = validate_turbo_cli_args(
-            argv, option, size, sglang_pp, sglang_dp, turbo_config, runtime_env=runtime_env
+            argv, option, size, sglang_pp, sglang_dp, sglang_ep, rollout, turbo_config, runtime_env=runtime_env
         )
-        data_size = turbo_data_size(turbo_config, actor, sft)
+        data_size = turbo_data_size(turbo_config, actor, sft, option("--hf-checkpoint"))
         if effective_gbs is not None and effective_gbs % data_size:
             raise ValueError(f"--global-batch-size must be divisible by Turbo data group size {data_size}")
         optimizer_flags = ("--lr", "--min-lr", "--weight-decay", "--adam-beta1", "--adam-beta2", "--clip-grad")

@@ -315,3 +315,17 @@ def test_packed_replay_layout_geometry_mismatch_is_rejected() -> None:
             cp_size=2,
             layout=layout,
         )
+
+
+def test_kimi_cp8_replay_uses_local_expanded_token_rows() -> None:
+    controller = _strict_controller(num_layers=1, num_experts=8)
+    routes = (np.arange(12, dtype=np.int32)[:, None] // 2 + np.array([0, 1], dtype=np.int32)) % 8
+    data = {"rollout_routed_experts": [routes], "total_lengths": [13]}
+    for rank in range(8):
+        assert controller.begin_padded(data, [0], 13, torch.device("cpu"), cp_size=8, cp_rank=rank)
+        local = controller.get(0, 2)
+        assert local.shape == (2, 2)
+        if rank < 6:
+            torch.testing.assert_close(local, torch.as_tensor(routes[2 * rank : 2 * rank + 2], dtype=torch.long))
+    controller.clear()
+    assert controller.get(0, 2) is None

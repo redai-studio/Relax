@@ -3873,6 +3873,8 @@ def _normalize_routing_replay_model_shape(args) -> None:
     if not topk:
         topk = getattr(text_config, "num_experts_per_tok", None)
         if topk is None:
+            topk = getattr(text_config, "num_experts_per_token", None)
+        if topk is None:
             topk = getattr(text_config, "moe_router_topk", None)
     if not num_layers or not topk:
         raise ValueError(
@@ -5389,7 +5391,9 @@ def relax_validate_args(args):
     # the message can still be read. Only the CUDA variable names are checked on purpose:
     # NPU uses a different torch_memory_saver build and its scripts already combine
     # PYTORCH_NPU_ALLOC_CONF=expandable_segments:True with offload successfully.
-    if args.offload_train and not args.selective_offload:
+    # Only the megatron backend LD_PRELOADs torch_memory_saver for train offload
+    # (see actor_group.py); fsdp_turbo uses native CPU offload without TMS.
+    if args.offload_train and args.train_backend == "megatron" and not args.selective_offload:
         alloc_conf_sources = {
             **{name: os.environ.get(name, "") for name in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF")},
             **{key: str(value) for key, value in args.train_env_vars.items()},

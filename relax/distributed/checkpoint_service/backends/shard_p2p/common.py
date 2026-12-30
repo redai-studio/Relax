@@ -235,6 +235,6 @@ def shard_p2p_admission_reason(
         int(getattr(args, "sglang_pp_size", 1) or 1),
         int(getattr(args, "sglang_pipeline_parallel_size", 1) or 1),
     )
-    if enable_dp_attn and sglang_pp > 1:
+    if enable_dp_attn and sglang_pp > 1 and not (backend == "fsdp_turbo" and sglang_pp == 2):
         return f"DP attention with pipeline parallelism enabled (pp_size={sglang_pp})"
     return None

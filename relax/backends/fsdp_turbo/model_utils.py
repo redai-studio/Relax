@@ -26,6 +26,7 @@ import torch.nn.functional
 from relax.backends.fsdp_turbo.models.glm5_next import build_glm5_next_turbo, glm5_next_token_nll, is_glm5_next
 from relax.backends.fsdp_turbo.router_precision import enable_qwen4_router_fp32
 from relax.backends.fsdp_turbo.sft_options import SFTModelOptions, get_sft_model_options, set_sft_model_options
+from relax.backends.fsdp_turbo.turbo_config_utils import KIMI_GRPO_CP_SIZES
 from relax.engine.sft.runtime import is_sft_mode
 from relax.utils.device import make_current_torch_device
 from relax.utils.env import Envs
@@ -507,12 +508,14 @@ def compute_rollout_log_probs(
     rollout_id: int | None = None,
 ) -> list[torch.Tensor]:
     """Recompute response log-probs when rollout log-probs are not reused."""
+    vision = getattr(getattr(model, "model", model), "vision_tower", None) if _is_kimi_model(model) else None
+    frozen_vision = vision is not None and not vision.training
     model.eval()
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
     response_lengths = rollout_data["response_lengths"]
     mm_inputs = rollout_data.get("multimodal_train_inputs")
-    _, _, ulysses_size = _ulysses_cp_context()
+    _, ulysses_rank, ulysses_size = _ulysses_cp_context()
     log_probs: list[torch.Tensor | None] = [None] * len(tokens)
     # Retained eval graphs can exhaust HBM and hang the NPU at the next HCCL collective.
     with torch.no_grad():
@@ -555,8 +558,14 @@ def compute_rollout_log_probs(
                     device,
                     rollout_id=rollout_id,
                     cp_size=ulysses_size,
+                    cp_rank=ulysses_rank,
                 )
             try:
+                if _is_kimi_model(model):
+                    log_probs[microbatch[0]] = _kimi_grpo_response_log_probs(
+                        model, input_ids, rollout_data, microbatch, mm_kwargs, device, temperature
+                    )
+                    continue
                 token_log_probs = _forward_token_log_probs(
                     model, input_ids, attention_mask, temperature=temperature, **mm_kwargs
                 )
@@ -571,6 +580,8 @@ def compute_rollout_log_probs(
                     int(response_lengths[sample_index]),
                 ).clone()
     model.train()
+    if frozen_vision:
+        vision.eval()
     return [lp for lp in log_probs if lp is not None]
 
 
@@ -969,7 +980,7 @@ def grpo_microbatch_loss(
             preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
         )
         if routing_replay is not None:
-            _, _, ulysses_size = _ulysses_cp_context()
+            _, ulysses_rank, ulysses_size = _ulysses_cp_context()
             routing_replay.begin_padded(
                 rollout_data,
                 microbatch,
@@ -977,16 +988,24 @@ def grpo_microbatch_loss(
                 device,
                 rollout_id=rollout_id,
                 cp_size=ulysses_size,
+                cp_rank=ulysses_rank,
             )
         entropy_stash = {} if getattr(args, "use_rollout_entropy", False) else None
-        token_log_probs = _forward_token_log_probs(
-            model,
-            input_ids,
-            attention_mask,
-            temperature=float(args.rollout_temperature),
-            entropy_stash=entropy_stash,
-            **mm_kwargs,
-        )
+        if _is_kimi_model(model):
+            packed_log_probs = [
+                _kimi_grpo_response_log_probs(
+                    model, input_ids, rollout_data, microbatch, mm_kwargs, device, float(args.rollout_temperature)
+                )
+            ]
+        else:
+            token_log_probs = _forward_token_log_probs(
+                model,
+                input_ids,
+                attention_mask,
+                temperature=float(args.rollout_temperature),
+                entropy_stash=entropy_stash,
+                **mm_kwargs,
+            )
         position_entropy = None
         if entropy_stash is not None:
             position_entropy = entropy_stash.get("entropy")
@@ -1249,6 +1268,7 @@ def _kimi_token_nll(
     device: torch.device,
     *,
     cp_group: dist.ProcessGroup | None = None,
+    temperature: float = 1.0,
 ) -> torch.Tensor:
     """Run the compact HF forward, but score positions in Relax's expanded
     sequence."""
@@ -1322,7 +1342,7 @@ def _kimi_token_nll(
             shard_handle.remove()
     losses = torch.cat(
         [
-            _fp32_token_cross_entropy(chunk, target)
+            _fp32_token_cross_entropy(chunk, target, temperature)
             for chunk, target in zip(logits[0].split(_NLL_CHUNK_ROWS), labels.split(_NLL_CHUNK_ROWS), strict=True)
         ]
     )
@@ -1331,8 +1351,63 @@ def _kimi_token_nll(
     return losses.new_zeros(targets.shape).index_copy(1, positions, losses.unsqueeze(0))
 
 
-def _is_kimi_sft(model: torch.nn.Module) -> bool:
-    return getattr(getattr(model, "model", model), "_relax_kimi_sft", False)
+def _rl_response_targets(
+    input_ids: torch.Tensor,
+    rollout_data: Mapping[str, Any],
+    microbatch: Sequence[int],
+) -> torch.Tensor:
+    """Build shifted next-token targets populated only on response tokens."""
+    targets = torch.full_like(input_ids[:, 1:], -100)
+    total_lengths = rollout_data["total_lengths"]
+    response_lengths = rollout_data["response_lengths"]
+    for row, sample_index in enumerate(microbatch):
+        total_length = int(total_lengths[sample_index])
+        response_length = int(response_lengths[sample_index])
+        if response_length <= 0 or total_length <= 1:
+            continue
+        start = total_length - response_length
+        targets[row, start - 1 : total_length - 1] = input_ids[row, start:total_length]
+    return targets
+
+
+def _kimi_grpo_response_log_probs(
+    model: torch.nn.Module,
+    input_ids: torch.Tensor,
+    rollout_data: Mapping[str, Any],
+    microbatch: Sequence[int],
+    multimodal: dict[str, torch.Tensor],
+    device: torch.device,
+    temperature: float,
+) -> torch.Tensor:
+    """Score one expanded Kimi sample and reassemble its response across CP."""
+    targets = _rl_response_targets(input_ids, rollout_data, microbatch)
+    sample = microbatch[0]
+    length = int(rollout_data["total_lengths"][sample])
+    response_length = int(rollout_data["response_lengths"][sample])
+    group, rank, size = _ulysses_cp_context()
+    if size == 1:
+        log_probs = -_kimi_token_nll(model, input_ids, targets, multimodal, device, temperature=temperature)
+        return _slice_response_log_probs(log_probs, 0, length, response_length)
+
+    width = (input_ids.size(1) + size - 1) // size
+    local_targets = _cp_shard_targets(targets, group, width)
+    local_log_probs = -_kimi_token_nll(
+        model, input_ids, local_targets, multimodal, device, cp_group=group, temperature=temperature
+    )[0]
+
+    # Response token t is predicted at position t-1, which can belong to
+    # the previous rank when t is the first token of a shard.
+    start, stop = length - response_length - 1, length - 1
+    sizes = [[max(0, min(stop, (r + 1) * width) - max(start, r * width))] for r in range(size)]
+    local_start = max(0, start - rank * width)
+    fragment = local_log_probs[local_start : local_start + sizes[rank][0]]
+    # Every CP rank computes the complete GRPO loss. Gather backward sums
+    # their copies to compensate for averaging gradients across the FSDP ranks.
+    return torch.cat(_gather_fragments(fragment, sizes, group))
+
+
+def _is_kimi_model(model: torch.nn.Module) -> bool:
+    return getattr(getattr(model, "model", model), "_relax_kimi_k31", False)
 
 
 def _sft_projection_targets(
@@ -1378,7 +1453,7 @@ def _sft_token_nll(
 ) -> torch.Tensor:
     inner = getattr(model, "model", model)
     options = get_sft_model_options(inner)
-    kimi = _is_kimi_sft(model)
+    kimi = _is_kimi_model(model)
     input_device = torch.device("cpu") if kimi else device
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
@@ -2274,6 +2349,16 @@ def _copy_kimi_experts(
             target.copy_(weight.T)
 
 
+def _kimi_checkpoint_tensors(model: torch.nn.Module) -> Iterator[tuple[str, torch.Tensor]]:
+    # state_dict() exports fused EP weights as individual experts, triggering
+    # DTensor all-gathers before we can access the CPU-offloaded local shards.
+    yield from model.named_parameters()
+    for prefix, module in model.named_modules():
+        for name, buffer in module.named_buffers(recurse=False):
+            if name not in module._non_persistent_buffers_set:
+                yield f"{prefix}.{name}" if prefix else name, buffer
+
+
 @torch.no_grad()
 def load_kimi_k31_weights_sharded(model: torch.nn.Module, checkpoint: str) -> None:
     """Read local Kimi HF shards, including BF16 and packed MXFP4 expert
@@ -2293,8 +2378,7 @@ def load_kimi_k31_weights_sharded(model: torch.nn.Module, checkpoint: str) -> No
                 files[shard] = stack.enter_context(safe_open(root / shard, framework="pt", device="cpu"))
             return files[shard].get_slice(key)
 
-        # Include persistent buffers, excluding regenerated vision state such as time_weight.
-        for name, param in model.state_dict(keep_vars=True).items():
+        for name, param in _kimi_checkpoint_tensors(model):
             local = param
             offsets = (0,) * param.ndim
             if isinstance(param, DTensor):
@@ -3135,8 +3219,13 @@ def _select_kimi_offloaded_experts(model: torch.nn.Module, count: int) -> list[t
 def _build_kimi_k31_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> torch.nn.Module:
     """Build Kimi on meta and materialize local shards after FSDP wrapping."""
     parallel = config.distributed
-    if not is_sft_mode(args) or args.micro_batch_size != 1:
-        raise ValueError("Kimi K3.1 Pro on FSDPTurbo requires SFT with --micro-batch-size 1")
+    if not is_sft_mode(args):
+        if parallel.ulysses_parallel_size not in KIMI_GRPO_CP_SIZES or config.relax_performance.use_packing:
+            raise ValueError("Kimi GRPO requires Ulysses CP1, CP4 or CP8 and unpacked sequences")
+        if getattr(args, "use_rollout_entropy", False):
+            raise ValueError("Kimi GRPO does not support rollout entropy")
+    if args.micro_batch_size != 1:
+        raise ValueError("Kimi K3.1 Pro on FSDPTurbo requires --micro-batch-size 1")
     if config.relax_performance.use_packing or config.relax_performance.uses_global_sft_plan:
         raise ValueError("Kimi SFT does not support packing or global SFT scheduling")
     if parallel.tensor_parallel_size != 1 or config.memory.chunk_loss:
@@ -3242,8 +3331,10 @@ def _build_kimi_k31_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
 
         configure_pairwise_fsdp(turbo, parallel.fully_shard_parallel_size, device.type)
     load_kimi_k31_weights_sharded(turbo.model, args.hf_checkpoint)
-    turbo.model._relax_kimi_sft = True
-    set_sft_model_options(turbo.model, _kimi_sft_options(config.optimizer.optimizer_type))
+    turbo.model._relax_kimi_k31 = True
+    turbo.model._relax_kimi_grpo = not is_sft_mode(args)
+    options = _kimi_sft_options(config.optimizer.optimizer_type)
+    set_sft_model_options(turbo.model, replace(options, post_process=turbo.model._relax_kimi_grpo))
     return turbo
 
 

@@ -1811,3 +1811,406 @@ index 55a763c..2958eb2 100644
 +                        manual_gc.step(self._global_step)
                          if prof is not None:
                              prof.step()
+diff --git a/fsdp_turbo/distributed/fine_grained_fully_shard/__init__.py b/fsdp_turbo/distributed/fine_grained_fully_shard/__init__.py
+index c1fac24..e411b11 100644
+--- a/fsdp_turbo/distributed/fine_grained_fully_shard/__init__.py
++++ b/fsdp_turbo/distributed/fine_grained_fully_shard/__init__.py
+@@ -12,7 +12,6 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
+-from fsdp_turbo.distributed.fine_grained_fully_shard.fully_shard import fully_shard
+ from fsdp_turbo.distributed.fine_grained_fully_shard.strategy import (
+     FSDPStrategy,
+     CustomFSDPStrategy,
+@@ -21,6 +20,13 @@ from fsdp_turbo.distributed.fine_grained_fully_shard.strategy import (
+ )
+ 
+ 
++def fully_shard(*args, **kwargs):
++    # Torch 2.13 changed private FSDP imports. Native FSDP does not need this implementation.
++    from fsdp_turbo.distributed.fine_grained_fully_shard.fully_shard import fully_shard as impl
++
++    return impl(*args, **kwargs)
++
++
+ __all__ = [
+     'fully_shard',
+     'FSDPStrategy',
+diff --git a/fsdp_turbo/memory/op_replay/op_replay.py b/fsdp_turbo/memory/op_replay/op_replay.py
+index c8871e0..0187b26 100644
+--- a/fsdp_turbo/memory/op_replay/op_replay.py
++++ b/fsdp_turbo/memory/op_replay/op_replay.py
+@@ -335,6 +335,11 @@ class OpReplayCachingMode(_OpReplayMode):
+         has_tensor = False
+         for leaf in leaves:
+             if isinstance(leaf, torch.Tensor):
++                # Router decisions must survive recomputation without an asynchronous host round trip.
++                if scope.name == "moe_router" and func in (torch.ops.aten.topk.default, torch.ops.aten.gather.default):
++                    info_leaves.append(_maybe_detach(leaf, any_ret_has_alias_info).clone())
++                    has_tensor = True
++                    continue
+                 handle = self.session.op_cache.put(
+                     _maybe_detach(leaf, any_ret_has_alias_info), quantizer=scope.quantizer
+                 )
+diff --git a/fsdp_turbo/memory/swap_optimizer/swap_optimizer.py b/fsdp_turbo/memory/swap_optimizer/swap_optimizer.py
+index fcd0c92..f3b0261 100644
+--- a/fsdp_turbo/memory/swap_optimizer/swap_optimizer.py
++++ b/fsdp_turbo/memory/swap_optimizer/swap_optimizer.py
+@@ -12,6 +12,8 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ import logging
++import os
++from collections import deque
+ from typing import TYPE_CHECKING, List, Optional, Tuple, Union
+ import torch
+ from torch import Tensor
+@@ -66,6 +68,22 @@ def _fmt_bytes(nbytes: int) -> str:
+     return f"{nbytes / 1024:.1f} KB"
+ 
+ 
++class _D2HWindow:
++    """Limit the lifetime of device buffers enqueued for asynchronous host copies."""
++
++    def __init__(self, limit: int):
++        if limit < 0:
++            raise ValueError("FSDP_TURBO_D2H_WINDOW must be nonnegative")
++        self.limit = limit
++        self.pending = deque()
++
++    def record(self, stream):
++        # Retain the tail across steps. Lifetime tracking, not a device-wide fence.
++        self.pending.append(stream.record_event())
++        if len(self.pending) >= self.limit:
++            self.pending.popleft().synchronize()
++
++
+ # pylint: disable=no-member
+ class SwapOptimizerOperate:
+     swap_to_device_stream = None
+@@ -120,6 +138,8 @@ class SwapOptimizerOperate:
+         self.swap_state_keys = set()
+         self.param_prefetch = param_prefetch
+         self.chunk_numel = chunk_numel
++        limit = int(os.getenv("FSDP_TURBO_D2H_WINDOW", "0")) if backend is None else 0
++        self._d2h_window = _D2HWindow(limit) if limit else None
+         self.resident_states_ratio = resident_states_ratio
+         self._prefetch_budget_ratio = prefetch_budget_ratio
+         self._prefetch_batches = prefetch_batches
+@@ -215,8 +235,8 @@ class SwapOptimizerOperate:
+                     cpu_state[key] = dev
+                     param_remote_pairs.append((param, key, dev))
+             else:
+-                cpu_state[key] = torch.empty_like(device_state_tensor[key], pin_memory=True, device='cpu')
+-                cpu_state[key].copy_(device_state_tensor[key], non_blocking=True)
++                cpu_state[key] = torch.empty_like(device_state_tensor[key], pin_memory=False, device='cpu')
++                cpu_state[key].copy_(device_state_tensor[key], non_blocking=False)
+ 
+                 device_state_tensor[key].storage().resize_(0)
+ 
+@@ -269,18 +289,18 @@ class SwapOptimizerOperate:
+         return swap_numel
+ 
+     @staticmethod
+-    def _batch_copy(pairs):
++    def _batch_copy(pairs, *, non_blocking=True):
+         """Issue a batch of ``(dst, src)`` copies; grouped by dtype via ``_foreach_copy_``, falling back to plain ``copy_`` for a single pair."""
+         if not pairs:
+             return
+         if len(pairs) == 1:
+-            pairs[0][0].copy_(pairs[0][1], non_blocking=True)
++            pairs[0][0].copy_(pairs[0][1], non_blocking=non_blocking)
+             return
+         dtype_groups = {}
+         for dst, src in pairs:
+             dtype_groups.setdefault(dst.dtype, []).append((dst, src))
+         for group in dtype_groups.values():
+-            torch._foreach_copy_([dst for dst, _ in group], [src for _, src in group], non_blocking=True)
++            torch._foreach_copy_([dst for dst, _ in group], [src for _, src in group], non_blocking=non_blocking)
+ 
+     def _load_states(self, params):
+         """Load a chunk's states from host back to device; returns the number of copy pairs actually enqueued."""
+@@ -313,7 +333,7 @@ class SwapOptimizerOperate:
+                 param_copies.append((self.param_to_device_buffer[param], _local(param)))
+         if remote_pairs:
+             self._backend.load_states(remote_pairs)
+-        self._batch_copy(state_copies)
++        self._batch_copy(state_copies, non_blocking=False)
+         self._batch_copy(param_copies)
+         return len(remote_pairs) + len(state_copies) + len(param_copies)
+ 
+@@ -759,10 +779,12 @@ class AdamWSwap(AdamW, SwapOptimizerOperate):
+                                     continue
+                                 state_copies.append((_local(cpu_state[key]), dev_local))
+                                 dev_tensors.append(dev_local)
+-                        self._batch_copy(state_copies)
++                        self._batch_copy(state_copies, non_blocking=False)
+                         for dev_local in dev_tensors:
+                             dev_local.record_stream(self.swap_to_host_stream)
+                             dev_local.storage().resize_(0)
++                        if self._d2h_window is not None and dev_tensors:
++                            self._d2h_window.record(self.swap_to_host_stream)
+                 # param D2H stays blocking (pageable host memory: non_blocking still synchronizes)
+                 for param, param_local, param_was_cpu in updated:
+                     if param_was_cpu:
+diff --git a/fsdp_turbo/models/kimi/kimi_k31_pro/dsa.py b/fsdp_turbo/models/kimi/kimi_k31_pro/dsa.py
+index 70d901a..808895b 100644
+--- a/fsdp_turbo/models/kimi/kimi_k31_pro/dsa.py
++++ b/fsdp_turbo/models/kimi/kimi_k31_pro/dsa.py
+@@ -40,6 +40,17 @@ from .modeling_kimi_linear import (
+ from .moe import FSDPTurboKimiSparseMoeBlock
+ 
+ 
++def _kimi_sparse_attention(query, key, value, indices, scale, *, query_rope, **kwargs):
++    # 910C SFA needs a power-of-two number of query heads per shared KV head.
++    if query.shape[-2] != 96:
++        return sparse_flash_attention(query, key, value, indices, scale, query_rope=query_rope, **kwargs)
++    groups = [
++        sparse_flash_attention(q.contiguous(), key, value, indices, scale, query_rope=rope.contiguous(), **kwargs)
++        for q, rope in zip(query.split(32, dim=-2), query_rope.split(32, dim=-2))
++    ]
++    return tuple(torch.cat(parts, dim=axis) for parts, axis in zip(zip(*groups), (-2, -1, -1)))
++
++
+ class LightningIndexer(nn.Module):
+     """Score causal keys with weighted ReLU dot products shared by all MLA heads."""
+ 
+@@ -84,6 +95,7 @@ class KimiDSAAttention(KimiMLAAttention):
+             raise NotImplementedError("This Kimi DSA variant requires the source no-RoPE configuration")
+         self.indexer = LightningIndexer(config)
+         self.indexer_loss = None
++        self.ulysses_group = None
+ 
+     def forward(
+         self,
+@@ -94,7 +106,7 @@ class KimiDSAAttention(KimiMLAAttention):
+         cu_seqlens: torch.Tensor | None = None,
+         **kwargs: object,
+     ) -> torch.Tensor:
+-        """Full-sequence CP=1 training, optionally isolated by cu_seqlens.
++        """Causal attention with optional CP or CP=1 packed sequences.
+ 
+         Packed inputs have one batch row and a separate binary padding mask;
+         cache/generation is unsupported.
+@@ -271,6 +283,17 @@ class KimiDSAAttention(KimiMLAAttention):
+                     key_rotary.unsqueeze(2),
+                 )
+             ]
++            group = self.ulysses_group
++            if group is not None:
++                # Keep queries local. Both AscendC kernels use bottom-right causal
++                # alignment, so rank r needs keys through the end of its own shard.
++                from fsdp_turbo.distributed.context_parallel.kv_allgather.utils import kv_allgather
++
++                if cu_seqlens is not None or length != sequence or enable_indexer_loss:
++                    raise ValueError("Kimi CP requires one unmasked sequence and a frozen indexer")
++                end = (torch.distributed.get_rank(group) + 1) * sequence
++                for slot in (1, 4, 6):  # index key, shared MLA latent, positional key
++                    parts[slot] = kv_allgather(parts[slot], group, gather_dim=0)[:end]
+             if cu_seqlens is None:
+                 # Rebuild the canonical singleton batch stride for BSND.
+                 parts = [tensor.unsqueeze(0) for tensor in parts]
+@@ -290,7 +313,7 @@ class KimiDSAAttention(KimiMLAAttention):
+                 self.indexer.topk,
+                 cu_seqlens,
+             )
+-            output, maximum, denominator = sparse_flash_attention(
++            output, maximum, denominator = _kimi_sparse_attention(
+                 query_part,
+                 key_part,
+                 key_part,
+diff --git a/fsdp_turbo/models/kimi/kimi_k31_pro/modeling_kimi_linear.py b/fsdp_turbo/models/kimi/kimi_k31_pro/modeling_kimi_linear.py
+index b66ad12..7a32a3e 100644
+--- a/fsdp_turbo/models/kimi/kimi_k31_pro/modeling_kimi_linear.py
++++ b/fsdp_turbo/models/kimi/kimi_k31_pro/modeling_kimi_linear.py
+@@ -89,7 +89,7 @@ except ImportError:
+ 
+ from fsdp_turbo.modules.short_conv import ShortConvolution
+ from fsdp_turbo.ops.attn_res import attn_res
+-from fsdp_turbo.ops.kda import chunk_kda
++from fsdp_turbo.ops.kda import chunk_kda as _chunk_kda
+ from fsdp_turbo.ops.rms_norm import rms_norm
+ from fsdp_turbo.ops.triton.utils import tensor_cache
+ from fsdp_turbo.utils.device import get_accelerator_name
+@@ -560,6 +560,19 @@ class KimiMLAAttention(nn.Module):
+         return attn_output
+ 
+ 
++def chunk_kda(*, q, k, use_qk_l2norm_in_kernel, **kwargs):
++    """Keep CP1 and the Ulysses KDA adapter on the same stable 910C path."""
++    if use_qk_l2norm_in_kernel and q.device.type == "npu" and torch.npu.get_device_name(q.device).startswith("Ascend910"):
++        # Match FLA. The fused Q/K normalization can produce nonfinite KDA states.
++        def normalize_qk(tensor):
++            x = tensor.float()
++            return (x * torch.rsqrt(x.square().sum(dim=-1, keepdim=True) + 1e-6)).to(tensor.dtype)
++
++        q, k = normalize_qk(q), normalize_qk(k)
++        use_qk_l2norm_in_kernel = False
++    return _chunk_kda(q=q, k=k, use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel, **kwargs)
++
++
+ class KimiDeltaAttention(nn.Module):
+     def __init__(self, config: KimiLinearConfig, layer_idx: int):
+         super().__init__()
+@@ -839,39 +852,43 @@ class KimiMoEGate(nn.Module):
+                 f"insupportable scoring function for MoE gating: {self.moe_router_activation_func}",
+             )
+ 
+-        # select top-k experts
+         scores = scores.view(bsz * seq_len, -1)
+-        scores_for_choice = scores + self.e_score_correction_bias.unsqueeze(0)
+-        if self.num_expert_group > 1 and self.num_expert_group > self.topk_group:
+-            group_scores = (
+-                scores_for_choice.view(bsz * seq_len, self.num_expert_group, -1).topk(2, dim=-1)[0].sum(dim=-1)
+-            )  # [n, num_expert_group]
+-            group_idx = torch.topk(
+-                group_scores,
+-                k=self.topk_group,
++        controller = getattr(self, "_routing_replay_controller", None)
++        topk_idx = None
++        if controller is not None:
++            topk_idx = controller.get(self._routing_replay_layer_idx, scores.shape[0])
++        if topk_idx is None:
++            scores_for_choice = scores + self.e_score_correction_bias.unsqueeze(0)
++            if self.num_expert_group > 1 and self.num_expert_group > self.topk_group:
++                group_scores = (
++                    scores_for_choice.view(bsz * seq_len, self.num_expert_group, -1).topk(2, dim=-1)[0].sum(dim=-1)
++                )  # [n, num_expert_group]
++                group_idx = torch.topk(
++                    group_scores,
++                    k=self.topk_group,
++                    dim=-1,
++                    sorted=False,
++                )[1]  # [n, top_k_group]
++                group_mask = torch.zeros_like(group_scores)  # [n, num_expert_group]
++                group_mask.scatter_(1, group_idx, 1)  # [n, num_expert_group]
++                score_mask = (
++                    group_mask.unsqueeze(-1)
++                    .expand(
++                        bsz * seq_len,
++                        self.num_expert_group,
++                        self.num_experts // self.num_expert_group,
++                    )
++                    .reshape(bsz * seq_len, -1)
++                )  # [n, e]
++                tmp_scores = scores_for_choice.masked_fill(~score_mask.bool(), float("-inf"))  # [n, e]
++            else:
++                tmp_scores = scores_for_choice
++            _, topk_idx = torch.topk(
++                tmp_scores,
++                k=self.top_k,
+                 dim=-1,
+                 sorted=False,
+-            )[1]  # [n, top_k_group]
+-            group_mask = torch.zeros_like(group_scores)  # [n, num_expert_group]
+-            group_mask.scatter_(1, group_idx, 1)  # [n, num_expert_group]
+-            score_mask = (
+-                group_mask.unsqueeze(-1)
+-                .expand(
+-                    bsz * seq_len,
+-                    self.num_expert_group,
+-                    self.num_experts // self.num_expert_group,
+-                )
+-                .reshape(bsz * seq_len, -1)
+-            )  # [n, e]
+-            tmp_scores = scores_for_choice.masked_fill(~score_mask.bool(), float("-inf"))  # [n, e]
+-        else:
+-            tmp_scores = scores_for_choice
+-        _, topk_idx = torch.topk(
+-            tmp_scores,
+-            k=self.top_k,
+-            dim=-1,
+-            sorted=False,
+-        )
++            )
+         topk_weight = scores.gather(1, topk_idx)
+ 
+         # norm gate to sum 1
+diff --git a/fsdp_turbo/ops/config.py b/fsdp_turbo/ops/config.py
+index f459e1d..bfa7867 100644
+--- a/fsdp_turbo/ops/config.py
++++ b/fsdp_turbo/ops/config.py
+@@ -35,6 +35,7 @@ class OpsConfig:
+     block_sparse_attention_tnd: Backend | None = None
+     causal_flash_attention: Backend | None = None
+     chunk_gated_delta_rule: Backend | None = None
++    chunk_kda: Backend | None = None
+     clipped_swiglu: Backend | None = None
+     compressor: Backend | None = None
+     csa_compress_regions: Backend | None = None
+diff --git a/fsdp_turbo/ops/kda/chunk_kda_ascendc.py b/fsdp_turbo/ops/kda/chunk_kda_ascendc.py
+index 0a23d54..f1fc393 100644
+--- a/fsdp_turbo/ops/kda/chunk_kda_ascendc.py
++++ b/fsdp_turbo/ops/kda/chunk_kda_ascendc.py
+@@ -26,7 +26,7 @@ from functools import cache
+ import torch
+ from fla_npu.ops.ascendc import chunk_kda_bwd as ascendc_chunk_kda_bwd
+ from fla_npu.ops.ascendc import chunk_kda_fwd as ascendc_chunk_kda_fwd
+-from triton_ascend_kernels.attention.fla.kda.chunk import (
++from fla.ops.kda.chunk import (
+     autocast_custom_bwd,
+     autocast_custom_fwd,
+     chunk_kda_fwd,
+@@ -35,7 +35,7 @@ from triton_ascend_kernels.attention.fla.kda.chunk import (
+     l2norm_fwd,
+     prepare_chunk_indices,
+ )
+-from triton_ascend_kernels.attention.fla.kda.chunk import (
++from fla.ops.kda.chunk import (
+     chunk_kda_bwd as triton_chunk_kda_bwd,
+ )
+ 
+@@ -53,7 +53,7 @@ def _platform_from_name(name):
+ @cache
+ def _ascend_platform(device):
+     # Key by the input device, not the process's current device.
+-    return _platform_from_name(torch.accelerator.get_device_name(device))
++    return _platform_from_name(torch.npu.get_device_name(device))
+ 
+ 
+ @cache
+@@ -99,9 +99,9 @@ def _a2a3_recompute(
+     # the model's Triton small operators, then the AscendC state recurrence.
+     # Imports are lazy so the A5 dependency surface remains unchanged.
+     from fla_npu.ops.ascendc import chunk_fwd_h
+-    from triton_ascend_kernels.attention.fla.kda.cumsum_kda import chunk_local_cumsum
+-    from triton_ascend_kernels.attention.fla.kda.gate import kda_gate_chunk_cumsum
+-    from triton_ascend_kernels.attention.fla.kda.wy_fast import recompute_w_u_fwd
++    from fla.ops.utils import chunk_local_cumsum
++    from fla.ops.kda.gate import kda_gate_chunk_cumsum
++    from fla.ops.kda.wy_fast import recompute_w_u_fwd
+ 
+     cu = None if cu_seqlens is None else torch.tensor(cu_seqlens, dtype=torch.int64, device=q.device)
+     indices = (
+diff --git a/fsdp_turbo/training/clip_grads.py b/fsdp_turbo/training/clip_grads.py
+index ee35bcf..f1978e5 100644
+--- a/fsdp_turbo/training/clip_grads.py
++++ b/fsdp_turbo/training/clip_grads.py
+@@ -123,6 +123,7 @@ def compute_grad_norm(
+     parameters: Union[list, torch.Tensor],
+     norm_type: Union[int, float] = 2.0,
+     group: Optional[torch.distributed.ProcessGroup] = None,
++    world_subgroups: tuple = (),
+ ) -> float:
+     """Compute the total p-norm of gradients across parameters.
+ 
+@@ -169,6 +170,8 @@ def compute_grad_norm(
+             # create_graph makes grads require grad; detach stays read-only under autograd.
+             local_g = local_g.detach()
+         shard_groups = _get_shard_groups_if_dtensor(grad, group)
++        if world_subgroups and len(shard_groups) == 1 and shard_groups[0].size() == torch.distributed.get_world_size(torch.distributed.group.WORLD):
++            shard_groups = world_subgroups
+         sig = tuple(id(g) for g in shard_groups)
+         if local_g.device != dev:
+             grouped_host_grads[sig].append(local_g)
+@@ -359,6 +362,8 @@ def clip_grad_norm(
+         return total_norm.item() if isinstance(total_norm, torch.Tensor) else float(total_norm)
+ 
+     params = list(model.parameters())
+-    total_norm = compute_grad_norm(params, norm_type, group=group)
++    total_norm = compute_grad_norm(
++        params, norm_type, group=group, world_subgroups=getattr(model, "_relax_norm_groups", ())
++    )
+     clip_grad_by_norm(params, max_norm, total_norm, keep_on_device=keep_on_device)
+     return total_norm

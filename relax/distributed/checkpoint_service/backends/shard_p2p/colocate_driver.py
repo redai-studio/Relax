@@ -7,6 +7,7 @@ import base64
 import json
 import os
 import pickle
+import re
 import time
 import uuid
 import zlib
@@ -199,6 +200,7 @@ def validate_shard_p2p_server_infos(
     infos: Sequence[Mapping[str, Any]],
     *,
     require_loader: bool = True,
+    allow_dp_attn_pp: bool = False,
 ) -> str | None:
     """Validate live SGLang receiver server_info dicts uniformly across
     Colocate and Fully Async / Hybrid admission checks."""
@@ -228,7 +230,7 @@ def validate_shard_p2p_server_infos(
             and max(int(cfg.get("pp_size") or 1), int(cfg.get("pipeline_parallel_size") or 1)) > 1
         }
     )
-    if dp_pp:
+    if dp_pp and not (allow_dp_attn_pp and dp_pp == [2]):
         return f"DP attention with pipeline parallelism active on receiver (pp_size={', '.join(map(str, dp_pp))})"
     if any(
         (require_loader or "custom_weight_loader" in cfg)
@@ -243,6 +245,8 @@ def _parse_control_reply(response: Mapping[str, Any] | None) -> list[dict[str, A
     if not response or response.get("success") is not True:
         raise RuntimeError(f"SGLang Shard P2P control call failed: {response}")
     message = str(response.get("message", "")).strip()
+    # Attention DP joins replies in arrival order. Only the last PP stage emits JSON.
+    message = re.sub(r"^(?:(?:Success)?\s*\|\s*)+", "", message)
     if not message.startswith("{"):
         return []
     decoder = json.JSONDecoder()

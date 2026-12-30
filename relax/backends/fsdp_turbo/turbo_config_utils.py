@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 
 logger = get_logger(__name__)
+KIMI_GRPO_CP_SIZES = (1, 4, 8)
 
 _YAML_SUFFIXES = (".yaml", ".yml")
 
@@ -257,7 +258,13 @@ def get_turbo_sglang_model_override(source: str, model_path: str, existing: str 
     return json.dumps(overrides)
 
 
-def validate_turbo_config(config: FSDPTurboConfig, allow_cp: bool = False, native_cp: bool = False) -> None:
+def validate_turbo_config(
+    config: FSDPTurboConfig,
+    allow_cp: bool = False,
+    native_cp: bool = False,
+    *,
+    kimi_grpo_cp: bool = False,
+) -> None:
     """Reject unsupported FSDPTurbo plans.
 
     Qwen4 chunk loss requires TP=1. SFT and packed GRPO also support MTP and
@@ -293,11 +300,10 @@ def validate_turbo_config(config: FSDPTurboConfig, allow_cp: bool = False, nativ
         raise ValueError("fsdp_turbo backend does not yet support KV-allgather CP; keep it at 1.")
     ulysses_size = int(getattr(distributed, "ulysses_parallel_size", 1) or 1)
     if ulysses_size > 1:
-        if not (allow_cp or packing):
-            raise ValueError(
-                "Ulysses context parallel requires SFT or packed GRPO. "
-                "Set distributed.ulysses_parallel_size=1 for unpacked RL runs."
-            )
+        if not (allow_cp or packing or kimi_grpo_cp):
+            raise ValueError("Ulysses context parallel requires SFT, packed GRPO, or Kimi GRPO.")
+        if kimi_grpo_cp and not allow_cp and (packing or ulysses_size not in KIMI_GRPO_CP_SIZES):
+            raise ValueError("Kimi GRPO supports Ulysses CP1, CP4 or CP8 with unpacked sequences.")
         if not config.module_patches and not native_cp:
             raise ValueError(
                 "Ulysses context parallel requires module_patches that shard the fused sequence "
@@ -305,6 +311,17 @@ def validate_turbo_config(config: FSDPTurboConfig, allow_cp: bool = False, nativ
                 "fsdp_turbo's consolidated modeling (qwen4_exp modeling_qwen4_exp) whose forward "
                 "shards natively — Relax feeds whole samples and never splits batches externally."
             )
+
+
+def supports_fsdp_turbo_pp(args, pp_size: int, ep_size: int, gpus_per_engine: int) -> bool:
+    """PP2 maps each stage to one colocated training EP group."""
+    return pp_size == 1 or (
+        pp_size == 2
+        and ep_size == 128
+        and gpus_per_engine == 256
+        and getattr(args, "rollout_num_gpus", None) == 512
+        and getattr(args, "num_gpus_per_node", None) == 16
+    )
 
 
 def validate_fsdp_turbo_args(args) -> None:
@@ -358,12 +375,15 @@ def validate_fsdp_turbo_args(args) -> None:
     if not is_sft:
         if args.rollout_external:
             problems.append("fsdp_turbo RL requires local policy engines; --rollout-external is not supported")
-        if int(getattr(args, "sglang_pp_size", 1) or 1) != 1:
-            problems.append("fsdp_turbo weight synchronization requires --sglang-pp-size 1")
+        pp_size = int(getattr(args, "sglang_pp_size", 1) or 1)
+        if pp_size != 1:
+            ep_size = int(getattr(args, "sglang_ep_size", None) or getattr(args, "sglang_expert_parallel_size", 1))
+            if not supports_fsdp_turbo_pp(args, pp_size, ep_size, getattr(args, "rollout_num_gpus_per_engine", 0)):
+                problems.append(
+                    "fsdp_turbo requires --sglang-pp-size 1 except for two colocated TP128/EP128 PP2 engines on 512 NPUs"
+                )
         if int(getattr(args, "sglang_dp_size", 1) or 1) != 1:
             problems.append("fsdp_turbo weight synchronization requires --sglang-dp-size 1")
-        # Engine-level DP/PP stay rejected; attention-DP (--sglang-attn-dp-size)
-        # is supported by the sync paths.
         rows = int(args.rollout_batch_size or 0) * int(args.n_samples_per_prompt or 1)
         if rows != int(args.global_batch_size or rows):
             problems.append(
