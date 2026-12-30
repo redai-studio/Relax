@@ -52,8 +52,8 @@ class GlmLoopProvider(GLM5ModelProvider):
             raise ValueError("GLM-5.4 requires packed THD without MTP training")
         # Policy training shares the PP3 kernels but keeps checkpoint inputs on the GPU.
         is_sft = is_sft_mode(args)
-        self._relax_offload_inputs = pp3 and is_sft
-        self._relax_pp3_training = pp3 and (is_sft or args.loss_type == "policy_loss")
+        self._relax_pp3_training = pp3 and not args.only_load_weight and (is_sft or args.loss_type == "policy_loss")
+        self._relax_offload_inputs = self._relax_pp3_training and is_sft
         if self._relax_pp3_training:
             from megatron.core.tensor_parallel import layers
             from megatron.core.transformer.moe import experts, fused_a2a, token_dispatcher
