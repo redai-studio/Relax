@@ -1133,6 +1133,31 @@ def test_bridge_fsdp_rejects_reentrant_chunked_overlap_before_wrap(
         assert len(provider.distributed_calls) == 1
 
 
+def test_fp8_attention_cp_requires_alignment_only_for_bridge_packing(monkeypatch: pytest.MonkeyPatch) -> None:
+    module, provider = _load_model_provider(monkeypatch)
+    monkeypatch.setattr("relax.backends.megatron.fp8.precision.configure_projections", Mock())
+    args = _bridge_args(
+        tensor_model_parallel_size=1,
+        sequence_parallel=False,
+        context_parallel_size=2,
+        qkv_format="thd",
+        fp8_target_modules=["attention"],
+    )
+    build = module.get_model_provider_func(args)
+
+    # A text model consumes inputs already split and padded by get_batch.
+    assert build() is provider.model
+    assert not getattr(args, "uses_unsplit_forward", False)
+
+    provider.model.uses_unsplit_forward = True
+    with pytest.raises(ValueError, match="qwen38_sft_document_alignment"):
+        build()
+
+    provider.model.supports_qwen38_sft_mok_packing = True
+    assert build() is provider.model
+    assert args.uses_unsplit_forward is True
+
+
 def test_bridge_distributed_model_requires_mok_packing_support_on_every_chunk(monkeypatch):
     first, last = torch.nn.Identity(), torch.nn.Identity()
     first.supports_qwen38_sft_mok_packing = True

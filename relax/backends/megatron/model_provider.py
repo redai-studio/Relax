@@ -30,7 +30,7 @@ from megatron.training.global_vars import set_args
 from transformers import PretrainedConfig
 
 from relax.models.common.lora import resolve_lora_targets
-from relax.utils.data.packing import fp8_cp_document_rows
+from relax.utils.data.packing import fp8_cp_document_rows, needs_unsplit_forward
 from relax.utils.device import is_npu_available, make_current_torch_device
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
@@ -692,15 +692,11 @@ def _maybe_mark_unsplit_forward(args: argparse.Namespace, model: torch.nn.Module
     CP+SP splitting internally (Qwen3VLModel family — used for Qwen3-VL and
     text-only Qwen3.5 / Qwen3.6 sharing the same architecture).
 
-    Read by data.py / loss.py to build unsplit tokens + tp*cp*2-aligned
+    Read by data.py / loss.py to build unsplit tokens + document-aligned
     cu_seqlens instead of the pre-split + cp-multiplied form, and by model.py
     to route those through the forward.
     """
     chunks = model if isinstance(model, (list, tuple)) else [model]
-    if fp8_cp_document_rows(args, getattr(args, "context_parallel_size", 1)) is not None and not all(
-        getattr(chunk, "supports_qwen38_sft_mok_packing", False) for chunk in chunks
-    ):
-        raise ValueError("FP8 document packing needs a Bridge model that consumes qwen38_sft_document_alignment")
     unsplit_chunks = [chunk for chunk in chunks if getattr(chunk, "uses_unsplit_forward", False)]
     if unsplit_chunks:
         alignments = [getattr(chunk, "unsplit_token_alignment", 1) for chunk in unsplit_chunks]
@@ -708,13 +704,24 @@ def _maybe_mark_unsplit_forward(args: argparse.Namespace, model: torch.nn.Module
             raise ValueError("unsplit_token_alignment must be a positive integer")
         args.uses_unsplit_forward = True
         args.unsplit_token_alignment = lcm(getattr(args, "unsplit_token_alignment", 1), *alignments)
-        return
-    try:
-        from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model import Qwen3VLModel
-    except ImportError:
-        return
-    if any(isinstance(chunk, Qwen3VLModel) for chunk in chunks):
-        args.uses_unsplit_forward = True
+    else:
+        try:
+            from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model import Qwen3VLModel
+        except ImportError:
+            pass
+        else:
+            if any(isinstance(chunk, Qwen3VLModel) for chunk in chunks):
+                args.uses_unsplit_forward = True
+
+    # Only Bridge-packed THD inputs carry per-document FP8 alignment metadata.
+    requires_alignment = args.qwen38_sft_mok_packing or (
+        getattr(args, "qkv_format", "thd") == "thd"
+        and not getattr(args, "global_packed_thd_cp", False)
+        and needs_unsplit_forward(args)
+        and fp8_cp_document_rows(args, getattr(args, "context_parallel_size", 1)) is not None
+    )
+    if requires_alignment and not all(getattr(chunk, "supports_qwen38_sft_mok_packing", False) for chunk in chunks):
+        raise ValueError("FP8 document packing needs a Bridge model that consumes qwen38_sft_document_alignment")
 
 
 def synchronize_model_setup(args: argparse.Namespace, local_error: str | None = None) -> None:
