@@ -1627,6 +1627,22 @@ index e23ae6b..43f5655 100644
              router_logits=outputs.router_logits,
          )
  
+@@ -601,7 +601,7 @@ class Qwen3_5MoeVisionModel(hf.Qwen3_5MoeVisionModel):
+ 
+     def __init__(self, config: Qwen3_5MoeVisionConfig) -> None:
+         super().__init__(config)
+-        self._rotary_takes_hidden_states = len(inspect.signature(self.rotary_pos_emb.forward).parameters) == 2
++        self._rotary_takes_hidden_states = len(inspect.signature(self.rotary_emb.forward).parameters) == 2
+         self.cp_group = None
+         self.merger = Qwen3_5MoeVisionPatchMerger(config, use_postshuffle_norm=False)
+         self.cp_group = None
+@@ -623,5 +623,5 @@ class Qwen3_5MoeVisionModel(hf.Qwen3_5MoeVisionModel):
+         hidden_states = self.patch_embed(hidden_states)
+         pos_embeds = (self.pos_embed(interp_indices) * interp_weights[:, :, None]).sum(1)
+         hidden_states = hidden_states + pos_embeds.to(hidden_states.dtype)
+-        position_embeddings = self.rotary_pos_emb(hidden_states, position_ids)
++        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+ 
 diff --git a/fsdp_turbo/models/qwen/qwen3_5_moe/qwen3_5.py b/fsdp_turbo/models/qwen/qwen3_5_moe/qwen3_5.py
 index 455ee17..7f66007 100644
 --- a/fsdp_turbo/models/qwen/qwen3_5_moe/qwen3_5.py
