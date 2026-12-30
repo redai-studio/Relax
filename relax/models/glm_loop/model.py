@@ -238,8 +238,8 @@ class LoopAttention(DSAttention):
         if not self.training or not torch.is_grad_enabled() or not coeff:
             return None
 
-        # The indexer's backward consumes unsorted slots. Match Megatron's
-        # key order for the teacher and the replayed attention itself.
+        # Only the KL teacher needs key order. Reordering attention slots during
+        # checkpoint replay can change BF16 outputs and the following expert routes.
         indices = holder[self.layer_number][0]
         logits = _LocalIndexerScores.apply(
             tensor_parallel.scatter_to_sequence_parallel_region(q[:, 0], group=group),
@@ -253,7 +253,6 @@ class LoopAttention(DSAttention):
             relu,
         )
         indices, logits = sort_topk_by_index(indices, indices >= 0, sk=k.size(0), topk_scores=logits)
-        holder[self.layer_number] = indices.unsqueeze(0)
         # Align only the KL inputs. Attention and the second pass share the original slots.
         if pad := -indices.size(-1) % 256:
             indices = torch.nn.functional.pad(indices, (0, pad), value=-1)
