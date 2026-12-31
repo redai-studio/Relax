@@ -375,7 +375,7 @@ def test_glm_loop_flops_count_shared_block_twice_and_indexers_once():
     # Counted independently from GLM-5.4 checkpoint tensor shapes at top-8 routing.
     active = 40_298_940_674 + 14_177_687_552
     tflops, _ = FlopsCounter(config).estimate([2, 3], delta_time=2)
-    assert tflops == pytest.approx(6 * active * 5 / 2e12)
+    assert tflops == pytest.approx(6 * active * 5 / 2e12, rel=1e-12)
 
 
 def test_unknown_model_type_fallback():

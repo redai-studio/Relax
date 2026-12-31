@@ -133,7 +133,7 @@ else
     PERF_ARGS+=(
         --moe-token-dispatcher-type flex
         --moe-flex-dispatcher-backend deepep
-        --moe-flex-dispatcher-num-sms 16
+        --moe-flex-dispatcher-num-sms 12
         --overlap-dispatch-backward-with-experts-wgrad
         --moe-enable-ultraep
         --moe-num-redundant-experts-per-rank 1
