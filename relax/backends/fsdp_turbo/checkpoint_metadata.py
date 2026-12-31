@@ -3,10 +3,25 @@
 imports."""
 
 import os
+from pathlib import Path
 
 
 _LATEST = "latest_checkpointed_iteration.txt"
 _DCP_METADATA = ".metadata"
+
+
+def checkpoint_save_root(load: str, next_step: int) -> Path:
+    """Follow step aliases to the original save root for the matching SFT cursor."""
+    path = Path(load).resolve()
+    marker = path / _LATEST
+    if (
+        path.name == str(next_step - 1)
+        and (path / _DCP_METADATA).is_file()
+        and marker.is_file()
+        and marker.read_text().strip() == path.name
+    ):
+        return path.parent
+    return path
 
 
 def find_latest_complete_checkpoint(save_root: str) -> str | None:
@@ -35,6 +50,25 @@ def find_latest_complete_checkpoint(save_root: str) -> str | None:
             raise ValueError(f"Published checkpoint is incomplete: {path}")
         return path
     return None
+
+
+def validate_sft_save_directory(save: str, load: str | None) -> None:
+    """Protect both the published step marker and its experiment's data cursors."""
+    root = Path(save).resolve()
+    if not root.exists():
+        return
+    if not root.is_dir() or (root / _DCP_METADATA).is_file():
+        raise ValueError(f"--save must be an experiment directory, not a file or checkpoint step: {save}")
+    if not any(root.iterdir()):
+        return
+    source = Path(load).resolve() if load else None
+    if source == root:
+        return
+    latest = find_latest_complete_checkpoint(str(root))
+    if source is None or latest is None or source != Path(latest) or not (source / _DCP_METADATA).is_file():
+        raise ValueError(
+            f"Refusing to reuse --save {save}. Resume its latest complete step or choose a new directory."
+        )
 
 
 def _resolve_checkpoint_directory(path: str) -> str:

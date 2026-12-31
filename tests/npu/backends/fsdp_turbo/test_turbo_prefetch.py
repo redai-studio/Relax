@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch import nn
 
-from relax.backends.fsdp_turbo.model_utils import _qwen4_exp_fsdp_order
+from relax.backends.fsdp_turbo.model_utils import _configure_qwen4_forward_prefetch
 
 
 def test_qwen_prefetch_follows_text_and_expert_order(monkeypatch):
@@ -49,8 +49,8 @@ def test_qwen_prefetch_follows_text_and_expert_order(monkeypatch):
     monkeypatch.setattr(fsp, "get_fsdp_strategy", lambda impl: strategy)
     monkeypatch.setattr(fsp, "_get_module_state", lambda module: object())
     monkeypatch.setattr(fsp, "wait_last_expert_a2a_before_prefetch", waits.append)
-    with _qwen4_exp_fsdp_order(root, SimpleNamespace(ep_plan=ep)):
-        fsp.fully_shard_parallel_modules(root, None, plan, ep)
+    fsp.fully_shard_parallel_modules(root, None, plan, ep)
+    _configure_qwen4_forward_prefetch(root, SimpleNamespace(fsdp_plan=plan, ep_plan=ep))
 
     for multimodal in (False, True):
         prefetched.clear()
@@ -109,8 +109,8 @@ def test_moe_backward_prefetch_uses_nearest_sharded_layer(monkeypatch, forward_d
     strategy = SimpleNamespace(get_unified_fully_shard_fn=lambda: lambda module, **kwargs: None)
     monkeypatch.setattr(fsp, "get_fsdp_strategy", lambda impl: strategy)
     monkeypatch.setattr(fsp, "_get_module_state", module_state)
-    with _qwen4_exp_fsdp_order(root, SimpleNamespace(ep_plan=ep)):
-        fsp.fully_shard_parallel_modules(root, None, plan, ep)
+    fsp.fully_shard_parallel_modules(root, None, plan, ep)
+    _configure_qwen4_forward_prefetch(root, SimpleNamespace(fsdp_plan=plan, ep_plan=ep))
 
     second.mlp(torch.ones(1, requires_grad=True)).sum().backward()
     assert unsharded == [first.mlp.experts, first]

@@ -272,6 +272,62 @@ def test_preference_datasets_receive_oversize_policy(monkeypatch, loss_type, ove
         load_custom_fn.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("per_rank", "short_row", "longest"),
+    [
+        (9216, 18432, 32768),
+        (8100, 16128, 32384),  # The next token pads the row to 32512, or 8128 tokens per rank.
+    ],
+)
+def test_sft_skip_limits_individual_sequences_without_shrinking_kv_batches(
+    tmp_path, monkeypatch, per_rank, short_row, longest
+):
+    from relax.backends.fsdp_turbo.turbo_config_utils import resolve_sft_sample_limit
+    from relax.components import sft as sft_module
+    from relax.utils.data.length_sorted_rounds import round_microbatches
+
+    path = tmp_path / "rows.jsonl"
+    lengths = [short_row, short_row, longest, longest + 1]
+    with path.open("w") as stream:
+        for length in lengths:
+            messages = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A" * (length - 1)}]
+            stream.write(json.dumps({"messages": messages}) + "\n")
+
+    args = _make_args(max_tokens_per_gpu=per_rank)
+    args.train_backend = "fsdp_turbo"
+    args.context_parallel_size = 4
+    args.turbo_config = json.dumps(
+        {
+            "distributed": {"kv_allgather_parallel_size": 4},
+            "data": {"max_seq_length": 32768},
+            "relax_performance": {"sft_limit_to_max_seq_length": True},
+        }
+    )
+    args.sft_oversize_strategy = "skip"
+    args.sft_max_sample_length = resolve_sft_sample_limit(args)
+    args.prompt_data = str(path)
+    args.eval_prompt_data = ["heldout", str(path)]
+    monkeypatch.setattr(sft_module, "load_tokenizer", lambda *a, **kw: _FakeTokenizer())
+    monkeypatch.setattr(sft_module, "ProcessorPool", lambda *a, **kw: None)
+    monkeypatch.setattr(sft_module, "_resolve_pad_token_ids_from_config", lambda *a, **kw: frozenset())
+    monkeypatch.setattr(sft_module, "print_first_sample", lambda **kw: None)
+
+    service = sft_module.SFT.func_or_class.__new__(sft_module.SFT.func_or_class)
+    service.config, service.step = args, 0
+    service._dataset = service._processor_pool = None
+    service._logger_instance = MagicMock()
+    service._init_data_pipeline()
+    try:
+        for dataset in (service._dataset, service._eval_dataset):
+            rows = dataset.get_batch_by_indices(range(4))
+            assert [row.total_length for row in rows] == [short_row, short_row, longest]
+            budget = args.max_tokens_per_gpu * args.context_parallel_size
+            assert round_microbatches([[row.total_length for row in rows]], 4, 3, budget, rank=0) == [[0, 1], [2]]
+    finally:
+        service._dataset.stop()
+        service._eval_dataset.stop()
+
+
 def test_sft_sequence_limit_is_bound_for_train_and_eval(monkeypatch):
     from relax.components import sft as sft_module
 

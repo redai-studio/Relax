@@ -47,11 +47,14 @@ def _signature(config: Any, size: int) -> str:
     # Preserve legacy checkpoint signatures when the new opt-in is disabled.
     if getattr(config, "sft_mask_reasoning", False):
         value["sft_mask_reasoning"] = True
+    # Keep the original cursor key for recipes that already enforced this limit.
+    if (limit := getattr(config, "sft_max_sample_length", None)) is not None:
+        value["rollout_max_context_len"] = limit
     value["train_size"] = size
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def _state_path(root: str, step: int) -> Path:
+def _state_path(root: str | Path, step: int) -> Path:
     return Path(root) / "sft_data_state" / f"{step:07d}.json"
 
 
@@ -60,6 +63,10 @@ def restore_data_state(config: Any, dataset: Any, step: int, size: int) -> None:
     ignored."""
     root = getattr(config, "load", None)
     path = _state_path(root, step) if root and step else None
+    if path is not None and getattr(config, "train_backend", None) == "fsdp_turbo" and not path.exists():
+        from relax.backends.fsdp_turbo.checkpoint_metadata import checkpoint_save_root
+
+        path = _state_path(checkpoint_save_root(root, step), step)
     if path is not None and path.exists():
         state = json.loads(path.read_text())
         if (

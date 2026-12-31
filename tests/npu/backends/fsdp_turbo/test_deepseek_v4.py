@@ -92,6 +92,21 @@ def test_deepseek_v4_meta_load_and_compression_match_hf(tmp_path: Path, mtp_laye
         torch.testing.assert_close(grad, reference.get_parameter(name).grad, rtol=1e-4, atol=1e-6)
 
 
+def test_deepseek_v4_sparse_indexer_selects_only_complete_groups() -> None:
+    config = _config()
+    config.use_sparse_flash_attn = True
+    indexer = modeling.DeepseekV4Indexer(config, layer_idx=1)
+    with torch.no_grad():
+        indexer.position_bias.zero_()
+    hidden = torch.zeros(1, 8, config.hidden_size)
+    query = torch.zeros(1, 8, config.q_lora_rank)
+    indices = indexer(hidden, query, torch.arange(8)[None], None, 1)
+
+    # Four tokens complete one key. Until token eight there is at most one visible key.
+    expected = torch.tensor([[-1, -1]] * 3 + [[0, -1]] * 4 + [[0, 1]])
+    torch.testing.assert_close(indices[0], expected)
+
+
 def test_deepseek_v4_transformers_526_compressor_construction() -> None:
     """Transformers 5.26 exposes one compressor class with a layer index."""
     config = _config()

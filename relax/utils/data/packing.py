@@ -3,6 +3,7 @@
 """CPU-only bin packing shared by local and wholepack scheduling."""
 
 from argparse import Namespace
+from collections.abc import Sequence
 from math import lcm
 
 
@@ -84,6 +85,41 @@ def vl_cp_document_alignment(args: Namespace, tp_size: int, cp_size: int) -> int
 
 def padded_document_length(length: int, alignment: int) -> int:
     return (length + alignment - 1) // alignment * alignment
+
+
+def build_microbatches(
+    total_lengths: Sequence[int],
+    max_tokens_per_gpu: int | None,
+    micro_batch_size: int | None,
+) -> list[list[int]]:
+    """Greedy-pack sample indices under padded-token and sample-count budgets.
+
+    Padded positions are ``rows * longest_sample``, not the sum of lengths.
+    An over-budget sample still forms a one-sample microbatch.
+    """
+    if not total_lengths:
+        return []
+    budgets = [int(t) for t in total_lengths]
+    microbatches: list[list[int]] = []
+    current: list[int] = []
+    current_max_len = 0
+    for index, length in enumerate(budgets):
+        over_budget = False
+        if max_tokens_per_gpu and current:
+            padded_positions = (len(current) + 1) * max(current_max_len, length)
+            if padded_positions > max_tokens_per_gpu:
+                over_budget = True
+        if micro_batch_size and len(current) >= micro_batch_size:
+            over_budget = True
+        if over_budget:
+            microbatches.append(current)
+            current = []
+            current_max_len = 0
+        current.append(index)
+        current_max_len = max(current_max_len, length)
+    if current:
+        microbatches.append(current)
+    return microbatches
 
 
 def get_binpack_partitions(total_lengths: list[int], max_tokens_per_gpu: int) -> list[list[int]]:

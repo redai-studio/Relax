@@ -21,7 +21,7 @@ tests/                   模块测试与集成回归测试
 ├── cpu/                 无 GPU 环境执行的测试，内部保留模块层级
 ├── gpux2/               需要 2 张 GPU 的测试
 ├── gpux4/               需要 4 张 GPU 的测试
-├── npu/                 需要 Ascend NPU 或统一 NPU 镜像依赖的测试
+├── npu/                 需要 Ascend NPU 或 NPU 镜像依赖的测试
 ├── backends/megatron/   Megatron 后端测试（权重转换等）
 ├── backends/sglang/     SGLang 后端测试
 ├── components/          RL 服务组件测试

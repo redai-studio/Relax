@@ -5,16 +5,68 @@ from typing import Any
 
 from transfer_queue.sampler import BaseSampler
 
+from .packing import build_microbatches, padded_document_length
 
-def assign_rounds(lengths: dict[int, int], dp_size: int, ep_width: int, micro_batch_size: int = 1) -> list[list[int]]:
-    """Each column is a consecutive length bucket; interleave contiguous EP
-    domains."""
+
+def _balance_two_rounds(ids: list[int], widths: list[int], dp_size: int, budget: int) -> list[list[int]] | None:
+    """Pair short and long rows when uniform microbatch sizes require a third forward.
+
+    Start with an even split. Give ranks with the longest rows one extra
+    short row in the first forward and one fewer row in the second. Among feasible
+    splits, minimize the sum of the two largest per-rank padded token counts.
+    """
+    rows = len(ids) // dp_size
+    first = rows // 2
+    second = rows - first
+    best = None
+    for count in range(1, dp_size):
+        # Sorted ranges: extra short rows, smaller half of the middle rows,
+        # larger half of the middle rows, long rows. Process the larger half
+        # first to balance the two forwards across ranks.
+        short_end = count * (first + 1)
+        middle = short_end + (dp_size - count) * second
+        long_start = len(ids) - count * (second - 1)
+        peak1 = max(widths[short_end - 1] * (first + 1), widths[long_start - 1] * first)
+        peak2 = max(widths[middle - 1] * second, widths[-1] * (second - 1))
+        if max(peak1, peak2) > budget:
+            continue
+        # The actor must recover both cuts by applying the same greedy budget.
+        if widths[long_start] * (first + 2) <= budget or widths[middle] * (first + 1) <= budget:
+            continue
+        score = (peak1 + peak2, count, short_end, middle, long_start)
+        if best is None or score < best:
+            best = score
+    if best is None:
+        return None
+    _, count, short_end, middle, long_start = best
+    assignment = []
+    for i in range(count):
+        left, right = i * (first + 1), long_start + i * (second - 1)
+        assignment.append(ids[left : left + first + 1] + ids[right : right + second - 1])
+    for i in range(dp_size - count):
+        left, right = middle + i * first, short_end + i * second
+        assignment.append(ids[left : left + first] + ids[right : right + second])
+    return assignment
+
+
+def assign_rounds(
+    lengths: dict[int, int],
+    dp_size: int,
+    ep_width: int,
+    micro_batch_size: int = 1,
+    *,
+    token_budget: int | None = None,
+    pad_multiple: int = 1,
+) -> list[list[int]]:
+    """Interleave EP domains and assign a complete length bucket to each round."""
     if dp_size <= 0 or ep_width <= 0 or dp_size % ep_width:
         raise ValueError("Length rounds require complete EP data domains")
     if type(micro_batch_size) is not int or micro_batch_size <= 0:
         raise ValueError("Length rounds require a positive integer micro_batch_size")
     if not lengths or len(lengths) % dp_size or any(v <= 0 for v in lengths.values()):
         raise ValueError("Length rounds require positive lengths and complete data rounds")
+    if token_budget is not None and (token_budget <= 0 or pad_multiple <= 0):
+        raise ValueError("Length rounds require positive token and padding budgets")
     ordered = sorted(lengths, key=lambda i: (lengths[i], i))
     domains = dp_size // ep_width
     destinations = [g * ep_width + j for j in range(ep_width) for g in range(domains)]
@@ -23,21 +75,41 @@ def assign_rounds(lengths: dict[int, int], dp_size: int, ep_width: int, micro_ba
     for r, start in enumerate(range(0, len(ordered), width)):
         # Alternate within-round placement without reversing the short-to-long rounds.
         ranks = destinations if r % 2 == 0 else destinations[::-1]
-        for offset, identity in enumerate(ordered[start : start + width]):
-            rank = ranks[offset % dp_size]
-            result[rank].append(identity)
+        block = ordered[start : start + width]
+        if token_budget is None:
+            for offset, identity in enumerate(block):
+                result[ranks[offset % dp_size]].append(identity)
+            continue
+
+        # The last row in each sorted column bounds its cost on every rank.
+        widths = [padded_document_length(lengths[i], pad_multiple) for i in block]
+        groups = build_microbatches(widths[dp_size - 1 :: dp_size], token_budget, None)
+        if len(groups) > 2:
+            pairs = _balance_two_rounds(block, widths, dp_size, token_budget)
+            if pairs is not None:
+                for rank, ids in zip(ranks, pairs, strict=True):
+                    result[rank].extend(ids)
+                continue
+        # Adjacent lengths minimize padding within each uniform microbatch.
+        for group in groups:
+            for slot, rank in enumerate(ranks):
+                offset = group[0] * dp_size + slot * len(group)
+                result[rank].extend(block[offset : offset + len(group)])
     return result
 
 
 def round_microbatches(
-    rank_lengths: list[list[int]], micro_batch_size: int, local_batch_size: int, max_tokens: int | None
+    rank_lengths: list[list[int]],
+    micro_batch_size: int,
+    local_batch_size: int,
+    max_tokens: int | None,
+    *,
+    rank: int | None = None,
 ) -> list[list[int]]:
-    """Split each nominal round identically on all ranks under the padded-token
-    budget.
+    """Keep forward counts aligned without crossing optimizer or length rounds.
 
-    Never merge adjacent length buckets or optimizer batches. A final partial
-    round is supported. As in build_microbatches, an oversized single row is
-    allowed; this function never increases the configured token allowance.
+    A rank can take its own cuts if all participants agree on the number
+    of microbatches. Otherwise compute shared cuts from the column maxima.
     """
     if micro_batch_size <= 0 or local_batch_size <= 0 or not rank_lengths:
         raise ValueError("Invalid length-round microbatch geometry")
@@ -50,6 +122,16 @@ def round_microbatches(
     for batch in range(0, count, local_batch_size):
         for start in range(batch, batch + local_batch_size, micro_batch_size):
             end = min(start + micro_batch_size, batch + local_batch_size)
+            if rank is not None and max_tokens:
+                block = [row[start:end] for row in rank_lengths]
+                splits = [build_microbatches(row, max_tokens, None) for row in block]
+                if all(len(plan) == len(splits[0]) for plan in splits):
+                    groups = splits[rank]
+                else:
+                    maxima = [max(column) for column in zip(*block, strict=True)]
+                    groups = build_microbatches(maxima, max_tokens, None)
+                result.extend([start + i for i in group] for group in groups)
+                continue
             longest = max(max(rows[start:end]) for rows in rank_lengths)
             rows_per_microbatch = end - start
             if max_tokens:
@@ -71,6 +153,8 @@ class LengthSortedRoundSampler(BaseSampler):
         ep_width: int,
         micro_batch_size: int = 1,
         *,
+        token_budget: int | None = None,
+        pad_multiple: int = 1,
         packing_limit: int | None = None,
         cp_size: int = 1,
         compress_ratio: int = 4,
@@ -84,6 +168,8 @@ class LengthSortedRoundSampler(BaseSampler):
             raise ValueError("Length rounds require complete EP data domains")
         if type(micro_batch_size) is not int or micro_batch_size <= 0:
             raise ValueError("Length rounds require a positive integer micro_batch_size")
+        self.token_budget = token_budget
+        self.pad_multiple = pad_multiple
         self.micro_batch_size = micro_batch_size
         self.dp_size = dp_size
         self.global_batch_size = global_batch_size
@@ -147,7 +233,14 @@ class LengthSortedRoundSampler(BaseSampler):
             self._publish_metadata(key, partition)
             units = [[sum(lengths[i] for i in p) for p in updates[a[0]][PLAN_KEY]["groups"]] for a in assignments]
         else:
-            assignments = assign_rounds(lengths, self.dp_size, self.ep_width, self.micro_batch_size)
+            assignments = assign_rounds(
+                lengths,
+                self.dp_size,
+                self.ep_width,
+                self.micro_batch_size,
+                token_budget=self.token_budget,
+                pad_multiple=self.pad_multiple,
+            )
             units = [[lengths[i] for i in a] for a in assignments]
         states = self._states.setdefault(partition_id, {}).setdefault(task_name, {})
         for dp_rank, ids in enumerate(assignments):
