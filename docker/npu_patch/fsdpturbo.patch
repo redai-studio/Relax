@@ -2783,19 +2783,28 @@ index 3bbf51a..8635117 100644
          self.ref_count = 0  # reference count from the business layer
          # oversized: a dedicated slab for a single tensor whose payload exceeds
 diff --git a/fsdp_turbo/memory/swap/swap_core.py b/fsdp_turbo/memory/swap/swap_core.py
-index 678f1b6..2208f3d 100644
+index 678f1b6..6c657d8 100644
 --- a/fsdp_turbo/memory/swap/swap_core.py
 +++ b/fsdp_turbo/memory/swap/swap_core.py
-@@ -148,6 +148,8 @@ class SwapHandle:
+@@ -111,6 +111,7 @@ class SwapHandle:
+         cpu_arena: SlabArena,
+         quantizer: Optional[PayloadQuantizer] = None,
+         meta: Optional[object] = None,
++        _manage_d2h_lifetime: bool = False,
+     ) -> None:
+         self.tensor: Optional[torch.Tensor] = tensor
+         self.id = next(SwapHandle._id_counter)
+@@ -148,6 +149,9 @@ class SwapHandle:
          self._cpu_buf: Optional[TensorBuffer] = None
          self._d2h_issued = False
          self._h2d_issued = False
 +        self._d2h_inline = False
 +        self._h2d_inline = False
++        self._manage_d2h_lifetime = _manage_d2h_lifetime
  
      def _ensure_cpu_buf(self):
          """Lazily register the arena buffer. Only reachable from HBM_ONLY
-@@ -161,6 +163,13 @@ class SwapHandle:
+@@ -161,6 +165,13 @@ class SwapHandle:
          """Free the arena buffer eagerly instead of relying on Python GC."""
          if self._cpu_buf is None:
              return
@@ -2809,7 +2818,18 @@ index 678f1b6..2208f3d 100644
          self._cpu_arena.free(self._cpu_buf)
          self._cpu_buf = None
  
-@@ -213,14 +222,15 @@ class SwapHandle:
+@@ -210,17 +221,34 @@ class SwapHandle:
+     def can_offload(self) -> bool:
+         return self._state in (SwapState.HBM_ONLY, SwapState.REPLICATED)
+ 
++    def _is_d2h_complete(self) -> bool:
++        """Return True when this handle has no unfinished D2H copy."""
++        if self._state != SwapState.D2H_IN_PROGRESS:
++            return True
++        if self._d2h_inline:
++            return True
++        return bool(self._d2h_event.query())
++
      def _wait_d2h(self) -> MemDelta:
          if self._state != SwapState.D2H_IN_PROGRESS:
              return MemDelta(0, 0)
@@ -2820,20 +2840,27 @@ index 678f1b6..2208f3d 100644
 -        self._d2h_event.wait()
 -        if cur != self._put_stream:
 -            with torch.accelerator.stream(self._put_stream):
--                self._d2h_event.wait()
 +        if not self._d2h_inline:
-+            # Consume ordering settles on the calling stream; release ordering
-+            # anchors the put stream (freed blocks return to the allocation
-+            # stream's pool), never the release-time ambient.
-+            cur = torch.accelerator.current_stream()
-+            self._d2h_event.wait()
-+            if cur != self._put_stream:
-+                with torch.accelerator.stream(self._put_stream):
-+                    self._d2h_event.wait()
++            if self._manage_d2h_lifetime:
++                # Managed lifetime: source tensor skipped record_stream(_d2h_stream)
++                # to avoid pinning its HBM block behind later unrelated copies on
++                # the same swap stream. Ensure this copy's own event has finished
++                # before dropping the source tensor reference.
++                if not self._d2h_event.query():
++                    self._d2h_event.synchronize()
++            else:
++                # Consume ordering settles on the calling stream; release ordering
++                # anchors the put stream (freed blocks return to the allocation
++                # stream's pool), never the release-time ambient.
++                cur = torch.accelerator.current_stream()
+                 self._d2h_event.wait()
++                if cur != self._put_stream:
++                    with torch.accelerator.stream(self._put_stream):
++                        self._d2h_event.wait()
          self.tensor = None
          self._state = SwapState.DDR_ONLY
          return MemDelta(hbm=-self._bytes, ddr=0)
-@@ -228,13 +238,14 @@ class SwapHandle:
+@@ -228,13 +256,14 @@ class SwapHandle:
      def _wait_h2d(self) -> MemDelta:
          if self._state != SwapState.H2D_IN_PROGRESS:
              return MemDelta(0, 0)
@@ -2855,7 +2882,7 @@ index 678f1b6..2208f3d 100644
          # REPLICATED: both copies stay accounted until consume or HBM eviction.
          self._state = SwapState.REPLICATED
          return MemDelta(hbm=0, ddr=0)
-@@ -284,6 +295,19 @@ class SwapHandle:
+@@ -284,6 +313,19 @@ class SwapHandle:
              return MemDelta(hbm=-self._bytes, ddr=0)
  
          self._ensure_cpu_buf()
@@ -2870,18 +2897,18 @@ index 678f1b6..2208f3d 100644
 +            self._state = SwapState.D2H_IN_PROGRESS
 +            return MemDelta(hbm=0, ddr=self._bytes)
 +
-+        if self.tensor is not None and self.tensor.device.type != "cpu":
++        if not self._manage_d2h_lifetime and self.tensor is not None and self.tensor.device.type != "cpu":
 +            self.tensor.record_stream(self._d2h_stream)
  
          # D2H is ordered after the put event, never the eviction-time ambient
          # (an unrelated put's context may fork off before this tensor's last
-@@ -316,10 +340,30 @@ class SwapHandle:
+@@ -316,6 +358,21 @@ class SwapHandle:
          # tenant's duty to order before it drops the reference). The transfer
          # is always a 1D contiguous DMA — a non-contiguous pinned source would
          # force torch_npu H2D through slow host-side materialization.
 +        non_blocking = bool(getattr(self._cpu_arena, "pin_memory", False))
-+        cur = torch.accelerator.current_stream()
 +        if not non_blocking:
++            cur = torch.accelerator.current_stream()
 +            if cur != self._put_stream:
 +                cur.wait_stream(self._put_stream)
 +            with torch.accelerator.stream(cur):
@@ -2896,26 +2923,227 @@ index 678f1b6..2208f3d 100644
 +
          with torch.accelerator.stream(self._put_stream):
              landing = self._cpu_buf.prepare_landing()
-+        if landing.device.type != "cpu":
-+            landing.record_stream(self._h2d_stream)
-+            landing.record_stream(cur)
          with torch.accelerator.stream(self._h2d_stream):
-             self._h2d_stream.wait_stream(self._put_stream)
-+            if cur != self._put_stream:
-+                self._h2d_stream.wait_stream(cur)
-             if self._dual_stream and self._d2h_issued:
-                 self._h2d_stream.wait_event(self._d2h_event)
-             self.tensor = self._cpu_buf.load_into(landing, non_blocking=True)
-@@ -640,9 +684,9 @@ class SwapCache:
-                 saved.ready_event.record()
+@@ -355,6 +412,26 @@ class SwapHandle:
+         self._state = SwapState.EMPTY
+         return delta
+ 
++    def _consume_detached_d2h(self) -> tuple[Optional[torch.Tensor], MemDelta, Optional[TensorBuffer]]:
++        """Consume a managed D2H_IN_PROGRESS handle without host-blocking.
++
++        Transfers ownership of both the source tensor and CPU buffer to the
++        managing SwapCache until _d2h_event completes, avoiding record_stream
++        on _d2h_stream and premature SlabArena release.
++        """
++        tensor = self.tensor
++        cpu_buf = self._cpu_buf
++        cur = torch.accelerator.current_stream()
++        self._d2h_event.wait()
++        if cur != self._put_stream:
++            with torch.accelerator.stream(self._put_stream):
++                self._d2h_event.wait()
++        self.quantizer = self.meta = None
++        self._cpu_buf = None
++        self.tensor = None
++        self._state = SwapState.EMPTY
++        return tensor, MemDelta(hbm=-self._bytes, ddr=-self._bytes), cpu_buf
++
+     def consume(self) -> tuple:
+         if self._state == SwapState.D2H_IN_PROGRESS:
+             tensor = self.tensor
+@@ -459,6 +536,10 @@ class SwapCache:
+         # the earliest-issued copy (same-stream copies complete in issue
+         # order, so waiting the head frees HBM fastest).
+         self._d2h_in_flight: dict = {}
++        # Source tensors and CPU buffers popped while their D2H copy was still
++        # in flight; retained until their own _d2h_event completes without
++        # calling record_stream on _d2h_stream.
++        self._d2h_detached: List[tuple[torch.Event, Optional[torch.Tensor], Optional[TensorBuffer]]] = []
+         self._iter_stats = {
+             'hbm_hit': 0,
+             'ddr_load': 0,
+@@ -497,6 +578,24 @@ class SwapCache:
+         if handle.state() == SwapState.D2H_IN_PROGRESS:
+             self._d2h_in_flight[handle] = None
+ 
++    def _reap_completed_d2h(self) -> None:
++        """Release source tensors and detached CPU buffers whose D2H copies completed."""
++        if self._d2h_detached:
++            remaining = []
++            for event, src_tensor, cpu_buf in self._d2h_detached:
++                if event.query():
++                    if cpu_buf is not None:
++                        self._cpu_arena.free(cpu_buf)
++                else:
++                    remaining.append((event, src_tensor, cpu_buf))
++            self._d2h_detached = remaining
++        while self._d2h_in_flight:
++            handle = next(iter(self._d2h_in_flight))
++            if not handle._is_d2h_complete():
++                break
++            self._apply(handle._wait_d2h())
++            self._d2h_in_flight.pop(handle, None)
++
+     def _in_flight_bytes(self) -> int:
+         return sum(handle.bytes() for handle in self._d2h_in_flight)
+ 
+@@ -545,11 +644,15 @@ class SwapCache:
+     def _trim(self) -> None:
+         # Two non-interfering phases: evict to the soft limit on the projected
+         # reading, then wait in-flight D2H for the hard limit on the physical
+-        # reading (waiting never worsens the projection).
++        # reading (waiting never worsens the projection). Reap completed D2H
++        # copies before and after so freed source tensors return to the HBM
++        # allocator immediately.
+         if self.capacity_bytes is None:
+             return
++        self._reap_completed_d2h()
+         self._evict_to_soft_limit()
+         self._wait_for_hard_limit()
++        self._reap_completed_d2h()
+ 
+     def _evict_to_soft_limit(self) -> None:
+         """Soft limit, projected reading: evict proactively until the bytes
+@@ -560,6 +663,9 @@ class SwapCache:
+         while self._projected_hbm_bytes() > self.soft_limit_bytes:
+             if self._evict_candidate():
+                 continue
++            self._reap_completed_d2h()
++            if self._projected_hbm_bytes() <= self.soft_limit_bytes:
++                break
+             # Nothing evictable; wait for in-flight copies to lower the projection.
+             if self._d2h_in_flight:
+                 self._wait_oldest_d2h()
+@@ -569,17 +675,20 @@ class SwapCache:
+     def _wait_for_hard_limit(self) -> None:
+         """Hard limit, physical reading: in-flight copies are accounted on
+         both sides, so physical HBM can exceed capacity while the projection
+-        is fine; wait them out (evict first if nothing is in flight).
++        is fine; reap finished copies first, then wait only the oldest
++        uncompleted copy (evict first if nothing is in flight).
+         """
+         while self.hbm_bytes > self.capacity_bytes:
++            self._reap_completed_d2h()
++            if self.hbm_bytes <= self.capacity_bytes:
++                break
+             if self._d2h_in_flight:
+                 self._wait_oldest_d2h()
+                 continue
+-            # Nothing in flight; only option is evict, then wait the copy.
++            # Nothing in flight; evict a candidate and let the next iteration
++            # reap (e.g. inline/fast D2H) or wait the oldest uncompleted copy.
+             if not self._evict_candidate():
+                 break
+-            if self._d2h_in_flight:
+-                self._wait_oldest_d2h()
+ 
+     def put_shared(self, tensor: torch.Tensor) -> SharedSwapHandle:
+         """Save an unquantized tensor, sharing identical storage/layout/version saves.
+@@ -641,7 +750,7 @@ class SwapCache:
              else:
                  saved.ready_event.wait()
--            managed = register_consumer is not None and register_consumer(saved)
+             managed = register_consumer is not None and register_consumer(saved)
 -            if not managed or not saved.handle._h2d_issued:
--                tensor.record_stream(torch.accelerator.current_stream())
-+            if register_consumer is not None:
-+                register_consumer(saved)
-+            tensor.record_stream(torch.accelerator.current_stream())
++            if not managed or not saved.handle._h2d_issued or saved.handle._h2d_inline:
+                 tensor.record_stream(torch.accelerator.current_stream())
          return tensor
  
-     def finish_shared_consumer(self, saved: SharedSwapHandle, done_event: torch.Event) -> None:
+@@ -666,6 +775,7 @@ class SwapCache:
+         # Returns the handle (the sole pop token) with
+         # hbm_bytes <= capacity_bytes guaranteed; the soft limit decides how
+         # early proactive eviction starts.
++        self._reap_completed_d2h()
+         meta = None
+         if quantizer is not None:
+             with torch.no_grad():
+@@ -677,6 +787,7 @@ class SwapCache:
+             cpu_arena=self._cpu_arena,
+             quantizer=quantizer,
+             meta=meta,
++            _manage_d2h_lifetime=True,
+         )
+         self.handles[handle] = None
+         self._put_order.append(handle)
+@@ -694,16 +805,34 @@ class SwapCache:
+         outside cache accounting, as in MindSpeed-MM.
+         """
+         if handle not in self.handles:
++            self._reap_completed_d2h()
+             return None
++        if handle.state() != SwapState.D2H_IN_PROGRESS:
++            # Reap other completed D2H copies before swap_in allocates an HBM
++            # landing, while avoiding reaping `handle` itself when it is still
++            # in D2H_IN_PROGRESS (saving a needless DDR roundtrip).
++            self._reap_completed_d2h()
+         del self.handles[handle]
+         if handle.is_available_in_hbm():
+             self._iter_stats['hbm_hit'] += 1
+         else:
+             self._iter_stats['ddr_load'] += 1
+         quantizer, meta = handle.quantizer, handle.meta
+-        tensor, delta = handle.consume()
+-        self._apply(delta)
+-        self._d2h_in_flight.pop(handle, None)  # consume may have waited out an in-flight D2H
++        if (
++            handle in self._d2h_in_flight
++            and handle._manage_d2h_lifetime
++            and not handle._d2h_inline
++            and not handle._d2h_event.query()
++        ):
++            tensor, delta, cpu_buf = handle._consume_detached_d2h()
++            self._apply(delta)
++            self._d2h_in_flight.pop(handle, None)
++            self._d2h_detached.append((handle._d2h_event, tensor, cpu_buf))
++        else:
++            tensor, delta = handle.consume()
++            self._apply(delta)
++            self._d2h_in_flight.pop(handle, None)
++        self._reap_completed_d2h()
+ 
+         put_idx = self._handle_to_put_idx.get(handle, -1)
+         self._pop_put_indices.append(put_idx)
+@@ -784,11 +913,20 @@ class SwapCache:
+         for handle in self.handles:
+             handle.clear()
+         self.handles.clear()
++        for handle in list(self._d2h_in_flight):
++            handle.clear()
++        self._d2h_in_flight.clear()
++        while self._d2h_detached:
++            event, _, _ = self._d2h_detached[-1]
++            if not event.query():
++                event.synchronize()
++            _, _, cpu_buf = self._d2h_detached.pop()
++            if cpu_buf is not None:
++                self._cpu_arena.free(cpu_buf)
+         for saved in self._shared_values.values():
+             saved.restored = None
+             saved.ready_event = None
+         self._shared_values.clear()
+-        self._d2h_in_flight.clear()
+         self.hbm_bytes = 0
+         self.ddr_bytes = 0
+ 
+diff --git a/tests/unit_tests/memory/test_swap_core.py b/tests/unit_tests/memory/test_swap_core.py
+index 9df892f..bd88fa8 100644
+--- a/tests/unit_tests/memory/test_swap_core.py
++++ b/tests/unit_tests/memory/test_swap_core.py
+@@ -60,6 +60,9 @@ class _SpyStream:
+     def wait_event(self, event):
+         self.wait_event_calls.append(event)
+ 
++    def synchronize(self):
++        pass
++
+ 
+ class _FakeBuf:
+     def __init__(self, state=None):
+@@ -79,6 +82,8 @@ class _FakeBuf:
+ 
+ 
+ class _FakeArena:
++    pin_memory = True
++
+     def __init__(self, state=None):
+         self._state = state
+         self.buf = None
