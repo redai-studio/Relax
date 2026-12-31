@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from relax.engine.rollout import sglang_rollout
 from relax.engine.rollout.dispatch import RolloutDispatchGate, abort_rollout_workers, rollout_dispatch_gate
 
 
@@ -89,7 +90,6 @@ async def test_dispatch_resize_reaches_router_while_first_request_is_active(monk
 
     from relax.utils import http_utils
 
-    sglang_rollout = pytest.importorskip("relax.engine.rollout.sglang_rollout", exc_type=ModuleNotFoundError)
     args = SimpleNamespace(
         _rollout_update_pool=True,
         sglang_server_concurrency=1,
@@ -142,8 +142,6 @@ async def test_dispatch_resize_reaches_router_while_first_request_is_active(monk
 @pytest.mark.asyncio
 @pytest.mark.parametrize("managed", [False, True])
 async def test_dispatch_defers_worker_abort_during_update(monkeypatch: pytest.MonkeyPatch, managed: bool) -> None:
-    sglang_rollout = pytest.importorskip("relax.engine.rollout.sglang_rollout", exc_type=ModuleNotFoundError)
-
     gate = RolloutDispatchGate(1)
     state = SimpleNamespace(
         aborted=False, abort_event=asyncio.Event(), evaluating=0, protected_pendings=set(), pendings=set()
