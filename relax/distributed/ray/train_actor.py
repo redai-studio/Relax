@@ -78,10 +78,16 @@ class TrainRayActor(RayActor):
             backend=backend,
             timeout=timedelta(minutes=args.distributed_timeout_minutes),
         )
-        init_gloo_group(distributed_timeout_minutes=args.distributed_timeout_minutes)
+        gloo_group = init_gloo_group(distributed_timeout_minutes=args.distributed_timeout_minutes)
 
         args.rank = dist.get_rank()
         args.world_size = dist.get_world_size()
+        if device_utils.get_device_name() == "npu" and args.world_size > 1:
+            from relax.utils.training.train_metric_utils import count_training_npu_cards
+
+            args.train_physical_cards = count_training_npu_cards(
+                gloo_group, ray.get_runtime_context().get_node_id(), str(ray_get_device_ids()[0])
+            )
 
         if args.train_backend == "fsdp_turbo":
             # PLE n-gram sharing requires LOCAL_WORLD_SIZE for node-local /dev/shm collectives.
