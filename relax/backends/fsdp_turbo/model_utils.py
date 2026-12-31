@@ -3309,7 +3309,11 @@ def build_turbo_model(args: Namespace, turbo_config, hf_config, *, tokenizer: An
         turbo = FSDPTurbo(config=turbo_config, model=model)
         with capture_engram_checkpoint(args, turbo.model) as digests:
             load_weights(turbo.model, args.hf_checkpoint, engram_digests=digests)
-        set_sft_model_options(turbo.model, SFTModelOptions(native_nll=forward_nll, pad_multiple=PAD_MULTIPLE))
+        # Count supervised targets on CPU. The native forward transfers only the current microbatch.
+        set_sft_model_options(
+            turbo.model,
+            SFTModelOptions(native_nll=forward_nll, pad_multiple=PAD_MULTIPLE, post_process=not is_sft_mode(args)),
+        )
     elif _is_kimi_k31(hf_config):
         turbo = _build_kimi_k31_turbo(args, turbo_config, torch_dtype)
     elif is_glm5_next(hf_config):

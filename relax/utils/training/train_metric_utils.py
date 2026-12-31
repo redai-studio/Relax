@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import subprocess
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
@@ -15,23 +16,48 @@ from relax.utils.timer import Timer
 if TYPE_CHECKING:
     from argparse import Namespace
 
+    from torch.distributed import ProcessGroup
+
     from relax.utils.training.flops_counter import FlopsCounter
 
 
 logger = get_logger(__name__)
 
 
-def _physical_card_count(world_size: int) -> int:
-    """Ascend A3 exposes two logical NPUs per card. Keep single-device jobs intact."""
-    from relax.utils.device import device_module, get_device_name
+def _local_npu_cards(device_ids: set[str]) -> int | None:
+    """Map Ray's host logic IDs to physical cards, independent of rank order and visibility masks."""
+    from relax.utils.device import device_module
 
-    if world_size % 2 or get_device_name() != "npu":
-        return world_size
+    if len(device_ids) == 1:
+        return 1
     try:
-        name = device_module.get_device_properties().name
-    except (AttributeError, ImportError, RuntimeError):
-        return world_size
-    return world_size // 2 if name.startswith("Ascend910_93") else world_size
+        if not device_module.get_device_properties().name.startswith("Ascend910_93"):
+            return len(device_ids)
+        output = subprocess.check_output(["npu-smi", "info", "-m"], text=True, timeout=5)
+        # NPU ID, Chip ID, Chip Logic ID, Chip Phy-ID, Chip Name. Ignore MCU rows.
+        cards = {}
+        for line in output.splitlines():
+            fields = line.split()
+            if len(fields) >= 3 and fields[0].isdigit() and fields[2].isdigit():
+                cards[fields[2]] = fields[0]
+        return len({cards[device] for device in device_ids})
+    except (AttributeError, KeyError, OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:
+        logger.warning("Cannot resolve NPU placement for %s, omitting per-card rates: %s", device_ids, exc)
+        return None
+
+
+def count_training_npu_cards(group: ProcessGroup, node: str, device_id: str) -> int | None:
+    """Count the training group's cards once at startup, querying topology on one rank per node."""
+    import torch.distributed as dist
+
+    world_size = dist.get_world_size(group)
+    placements = [("", "")] * world_size
+    dist.all_gather_object(placements, (node, device_id), group=group)
+    local = {rank: device for rank, (host, device) in enumerate(placements) if host == node}
+    count = _local_npu_cards(set(local.values())) if dist.get_rank(group) == min(local) else 0
+    counts: list[int | None] = [None] * world_size
+    dist.all_gather_object(counts, count, group=group)
+    return None if None in counts else sum(n for n in counts if n is not None)
 
 
 def log_perf_data_raw(
@@ -173,9 +199,9 @@ def log_perf_data_raw(
                 log_dict["perf/step_resp_token_per_s"] = sum(response_lens) / total_time
 
     # TFLOPS and the peak above are per logical device. Only token rates use physical cards.
-    cards = _physical_card_count(world_size)
+    cards = getattr(args, "train_physical_cards", world_size)
     for name in ("actor_train_tok_per_s", "step_token_per_s", "step_resp_token_per_s"):
-        if f"perf/{name}" in log_dict:
+        if cards and f"perf/{name}" in log_dict:
             log_dict[f"perf/{name}_per_card"] = log_dict[f"perf/{name}"] / cards
 
     if extra_metrics:

@@ -141,21 +141,43 @@ def _base_record(root: Path, field: str, fingerprints: list) -> dict[str, Any]:
     }
 
 
+class IndexedSafetensors(ExitStack):
+    """Open each indexed CPU shard once and close all handles together."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__()
+        self.root = root
+        self.files = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+        self.shards: dict[str, Any] = {}
+
+    def shard_path(self, filename: str) -> Path:
+        if Path(filename).name != filename or not filename.endswith(".safetensors"):
+            raise ValueError(f"Invalid shard filename {filename}")
+        return self.root / filename
+
+    def tensor(self, name: str) -> Any:
+        from safetensors import safe_open
+
+        filename = self.files[name]
+        if filename not in self.shards:
+            path = self.shard_path(filename)
+            self.shards[filename] = self.enter_context(safe_open(path, framework="pt", device="cpu"))
+        return self.shards[filename].get_slice(name)
+
+
 def snapshot_engram_base(root: Path) -> dict[str, Any]:
     """Bind Turbo to the frozen shard layout before cache cleanup, independent of local mtimes."""
     validate_vision_files(root)
-    mapping = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+    index = IndexedSafetensors(root)
     shards = {
         shard
-        for key, shard in mapping.items()
+        for key, shard in index.files.items()
         if key.endswith((".engram.embed.weight", ".engram.embed.scale"))
         or key.startswith(("vision.", "aligner.", "image_"))
     }
     fingerprints = []
     for name in sorted(shards):
-        if Path(name).name != name or not name.endswith(".safetensors"):
-            raise ValueError(f"Unexpected frozen shard path: {name}")
-        path = root / name
+        path = index.shard_path(name)
         fingerprints.append((name, path.stat().st_size, hashlib.sha256(_header_bytes(path)).hexdigest()))
     return _base_record(root, "frozen_headers_sha256", fingerprints)
 
@@ -201,26 +223,15 @@ def engram_digest(parts: Iterable[dict[tuple[str, int], bytes]]) -> str:
 
 def read_engram_digest(root: Path) -> str:
     """Offline export or direct DCP calls without an in-memory snapshot only need the frozen tables."""
-    from safetensors import safe_open
-
-    files = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
     blocks = {}
-    with ExitStack() as stack:
-        shards = {}
-
-        def tensor(name: str) -> Any:
-            shard = files[name]
-            if Path(shard).name != shard or not shard.endswith(".safetensors"):
-                raise ValueError(f"Unexpected frozen shard path: {shard}")
-            if shard not in shards:
-                shards[shard] = stack.enter_context(safe_open(root / shard, framework="pt", device="cpu"))
-            return shards[shard].get_slice(name)
-
-        for name in files:
+    with IndexedSafetensors(root) as reader:
+        for name in reader.files:
             if not name.endswith(".engram.embed.weight"):
                 continue
-            weight = tensor(name)
-            scale = None if weight.get_dtype() in ("BF16", "F32") else tensor(name.removesuffix(".weight") + ".scale")
+            weight = reader.tensor(name)
+            scale = None
+            if weight.get_dtype() not in ("BF16", "F32"):
+                scale = reader.tensor(name.removesuffix(".weight") + ".scale")
             for begin, _, _, digest in engram_blocks(weight, scale, 0, weight.get_shape()[0]):
                 blocks[name, begin] = digest
     return engram_digest([blocks])

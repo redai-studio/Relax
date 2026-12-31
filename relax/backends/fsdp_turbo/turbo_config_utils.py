@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from relax.backends.sglang.admin_auth import admin_request_headers, load_turbo_admin_key
@@ -366,6 +367,25 @@ def resolve_sft_sample_limit(args) -> int | None:
     return min(limit, budget - budget % V41_PAD_MULTIPLE)
 
 
+def _validate_v41_sft_paths(args) -> None:
+    """Check the final paths after CLI and custom YAML overrides have been merged."""
+    from relax.utils.model_assets import get_local_model_assets
+
+    from .checkpoint_metadata import validate_sft_save_directory
+
+    _, config = get_local_model_assets(getattr(args, "hf_checkpoint", None))
+    if config.get("model_type") != "deepseek_v41":
+        return
+    if args.save:
+        validate_sft_save_directory(args.save, args.load)
+    if not (Path(args.hf_checkpoint) / "model.safetensors.index.json").is_file():
+        raise ValueError(f"Missing checkpoint index in {args.hf_checkpoint}")
+    if isinstance(args.prompt_data, str) and args.prompt_data.endswith((".jsonl", ".parquet", ".yaml", ".yml")):
+        data = Path(args.prompt_data)
+        if not data.is_dir() and (not data.is_file() or not data.stat().st_size):
+            raise ValueError(f"Missing training data: {data}")
+
+
 def validate_fsdp_turbo_args(args) -> None:
     """Validate Relax args without importing ``fsdp_turbo`` during parsing.
 
@@ -448,3 +468,4 @@ def validate_fsdp_turbo_args(args) -> None:
         raise ValueError("Invalid fsdp_turbo configuration:\n  - " + "\n  - ".join(problems))
     if is_sft:
         args.sft_max_sample_length = resolve_sft_sample_limit(args)
+        _validate_v41_sft_paths(args)

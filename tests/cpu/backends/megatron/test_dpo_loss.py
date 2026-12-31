@@ -8,13 +8,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from relax.backends.megatron import loss as loss_module
 from relax.engine.sft.eval.preference import finalize_pair_metrics, pair_metric_sums
-
-
-try:
-    from relax.backends.megatron import loss as loss_module
-except Exception as exc:
-    pytest.skip(f"relax.backends.megatron unavailable: {exc}", allow_module_level=True)
 
 
 def _args(*, reference_free: bool = False, beta: float = 0.2) -> Namespace:
