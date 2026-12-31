@@ -14,7 +14,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from relax.engine.sft.data_state import restore_data_state, save_data_state
 from relax.engine.sft.dataset import streaming as streaming_module
 from relax.engine.sft.dataset.streaming import (
     ProcessedSample,
@@ -1134,71 +1133,6 @@ def _media_fetch_rows() -> list[dict]:
         }
         for idx in range(2)
     ]
-
-
-@pytest.mark.parametrize("saved,compatible,incompatible", [(0, 8, 4), (4, 4, 5)])
-def test_resume_checks_only_effective_sample_limit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: int, compatible: int, incompatible: int
-) -> None:
-    path = tmp_path / "train.jsonl"
-    rows = [
-        {"input": [{"role": "user", "content": text}, {"role": "assistant", "content": "A"}]} for text in ("Q", "long")
-    ]
-    _write_jsonl(path, rows)
-    args = SimpleNamespace(save=str(tmp_path), load=str(tmp_path), max_tokens_per_gpu=8, sft_oversize_strategy="skip")
-
-    def dataset(limit: int) -> SFTStreamingDataset:
-        monkeypatch.setenv("RELAX_SFT_MAX_SAMPLE_TOKENS", str(limit))
-        return SFTStreamingDataset(
-            str(path), tokenizer=_FakeTokenizer(), capacity=8, oversize_strategy="skip", prefetch_max_cached=0
-        )
-
-    original = dataset(saved)
-    original.shuffle(0)
-    samples, _ = original.get_batch(1)
-    save_data_state(args, original, 1, len(original), samples)
-    restored = dataset(compatible)
-    restore_data_state(args, restored, 1, len(restored))
-    assert restored.get_batch(1)[0][0].source_idx == original.get_batch(1)[0][0].source_idx
-
-    # The five-token row switches between accepted and skipped at this boundary.
-    with pytest.raises(ValueError, match="configuration"):
-        restore_data_state(args, dataset(incompatible), 1, len(original))
-
-
-def test_streaming_dataset_skips_expanded_sample_above_context_with_larger_budget(tmp_path: Path, monkeypatch):
-    path = tmp_path / "train.jsonl"
-    _write_jsonl(path, _media_fetch_rows())
-    monkeypatch.setenv("RELAX_SFT_MAX_SAMPLE_TOKENS", "4")
-    # The image processor expands a single placeholder to three or two tokens.
-    monkeypatch.setattr(
-        streaming_module,
-        "render_for_training",
-        lambda *args, **kwargs: (torch.tensor([1, 99, 2]), torch.tensor([0, 0, 1]), None),
-    )
-
-    def preprocess(sample, **kwargs):
-        ids = [1, 99, 99, 99, 2] if sample.metadata["row_index"] == 0 else [1, 99, 99, 2]
-        return ids, {"pixel_values": torch.zeros(1, 3, 2, 2)}
-
-    monkeypatch.setattr(streaming_module, "preprocess_multimodal", preprocess)
-    ds = SFTStreamingDataset(
-        str(path),
-        tokenizer=_FakeTokenizer(),
-        processor_pool=MagicMock(),
-        prompt_key="messages",
-        multimodal_keys={"image": "images"},
-        pad_token_ids={99},
-        capacity=8,
-        oversize_strategy="skip",
-        prefetch_max_cached=0,
-    )
-    try:
-        rows = ds.get_batch_by_indices([0, 1])
-        assert [row.source_idx for row in rows] == [1]
-        assert rows[0].loss_mask.tolist() == [0, 0, 0, 1]
-    finally:
-        ds.stop()
 
 
 def test_streaming_dataset_invalid_multimodal_defaults_to_error(tmp_path: Path):

@@ -6,8 +6,6 @@ from argparse import Namespace
 from collections.abc import Sequence
 from math import lcm
 
-from relax.utils.env import Envs
-
 
 def token_budget_limits(args: Namespace) -> tuple[int, int]:
     """Minimum for one full sample and the alignment required by local padding."""
@@ -154,21 +152,12 @@ def get_binpack_partitions(total_lengths: list[int], max_tokens_per_gpu: int) ->
 
     Returns a list of bins, each a sorted list of indices into ``total_lengths``.
     """
-    max_rows = Envs.RELAX_SFT_MAX_PADDED_ROWS
-    if max_rows and max(total_lengths, default=0) > max_rows:
-        raise ValueError("RELAX_SFT_MAX_PADDED_ROWS must fit the longest input")
     bin_sums: list[int] = []
     bins: list[list[int]] = []
     # Stable descending sort, matching binpacking's revargsort tie-breaking.
     for index in sorted(range(len(total_lengths)), key=lambda i: -total_lengths[i]):
         length = total_lengths[index]
-        # Before CP, Bridge pads every row to the longest document (the first in each bin).
-        candidates = [
-            b
-            for b in range(len(bin_sums))
-            if bin_sums[b] + length <= max_tokens_per_gpu
-            and (not max_rows or (len(bins[b]) + 1) * total_lengths[bins[b][0]] <= max_rows)
-        ]
+        candidates = [b for b in range(len(bin_sums)) if bin_sums[b] + length <= max_tokens_per_gpu]
         if candidates:
             # Least-loaded fit. min() keeps the lowest index on ties, like argmin.
             target = min(candidates, key=lambda b: bin_sums[b])

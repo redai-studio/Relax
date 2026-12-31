@@ -559,7 +559,7 @@ def apply_oversize_strategy(
     if strategy == "skip":
         logger.warning(
             f"SFTStreamingDataset[oversize=skip]: sample idx={idx} expanded length {n} "
-            f"exceeds sample limit {cap}; skipping."
+            f"exceeds per-GPU capacity {cap}; skipping."
         )
         return None
     if strategy == "keep":
@@ -701,13 +701,7 @@ class SFTStreamingDataset:
         self.tokenizer = tokenizer
         self._sft_adapter = getattr(tokenizer, "__dict__", {}).get("relax_sft_adapter")
         self.processor_pool = processor_pool
-        # Train and eval share the expanded sample limit, independently of the bin packing budget.
-        packing_capacity = capacity
-        sample_limit = Envs.RELAX_SFT_MAX_SAMPLE_TOKENS
-        if training_mode == "sft" and oversize_strategy == "skip" and sample_limit > 0:
-            capacity = min(capacity, sample_limit) if capacity is not None else sample_limit
         self.capacity = capacity
-        self.sample_limit_override = capacity if capacity != packing_capacity else None
         self.prompt_key = prompt_key
         self.label_key = label_key
         self.multimodal_keys = multimodal_keys
@@ -1359,7 +1353,7 @@ class SFTStreamingDataset:
         if self.capacity is not None and effective_n > self.capacity and self._oversize_strategy == "skip":
             logger.warning(
                 f"SFTStreamingDataset[oversize=skip]: sample idx={idx} length {effective_n} "
-                f"exceeds sample limit {self.capacity}; skipping."
+                f"exceeds per-GPU capacity {self.capacity}; skipping."
             )
             return None
         rendered_text = None

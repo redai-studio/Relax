@@ -17,7 +17,6 @@ from relax.utils.data.packing import (
     vl_cp_document_alignment,
 )
 from relax.utils.data.seqlen_balancing import lpt_partitions_with_peak
-from relax.utils.env import Envs
 
 
 def build_sft_sampler(args: Namespace, dp_size: int) -> BaseSampler:
@@ -66,6 +65,8 @@ class LptSampler(SeqlenBalancedSampler):
 
     def _partition(self, lengths: list[int], dp_size: int) -> list[list[int]]:
         ranks, peak = lpt_partitions_with_peak(lengths, dp_size)
+        # Any two first-fit or binpack bins together exceed capacity. Bound K
+        # from above without running a second packing pass on ordinary batches.
         minimum = min(map(len, ranks))
         average = len(lengths) // dp_size
         if minimum == average:
@@ -73,9 +74,7 @@ class LptSampler(SeqlenBalancedSampler):
         limit = minimum // self.group * self.group
         if self.alignment > 1:
             peak += max(map(len, ranks)) * (self.alignment - 1)
-        # The token-only bound on pack count does not account for a padded-row limit.
-        row_limited = self.strategy == "binpack" and Envs.RELAX_SFT_MAX_PADDED_ROWS
-        if not row_limited and 2 * peak <= limit * self.capacity:
+        if 2 * peak <= limit * self.capacity:
             return ranks
 
         from relax.utils.data.data import get_minimum_num_micro_batch_size
