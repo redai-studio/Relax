@@ -41,12 +41,7 @@ from relax.backends.fsdp_turbo.optimizer import build_megatron_decay_param_group
 from relax.backends.fsdp_turbo.packed_sft import indexer_compress_ratio
 from relax.backends.fsdp_turbo.sft_options import get_sft_model_options
 from relax.backends.fsdp_turbo.train_offload import HostBackups, model_storages, optimizer_storages
-from relax.backends.fsdp_turbo.turbo_config_utils import (
-    allows_oversized_sft_singletons,
-    get_turbo_dp_size,
-    load_turbo_config,
-    validate_turbo_config,
-)
+from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size, load_turbo_config, validate_turbo_config
 from relax.backends.fsdp_turbo.weight_update import FSDPTurboUpdateWeight
 from relax.distributed.ray.train_actor import TrainRayActor
 from relax.engine.sft.runtime import (
@@ -682,7 +677,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         ):
             from relax.utils.data.packed_length_rounds import packed_microbatches, restore_packed_plans
 
-            allow_oversize_singleton = self._rl_train_packing is None and allows_oversized_sft_singletons(self.args)
             plans, error = [], None
             try:
                 plans = restore_packed_plans(
@@ -693,7 +687,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                     max_tokens,
                     int(self.turbo.config.distributed.ulysses_parallel_size),
                     indexer_compress_ratio(self.turbo.model.config.text_config),
-                    allow_oversize_singleton=allow_oversize_singleton,
                 )
                 if self._rl_train_packing is not None and len(plans) != 1:
                     raise ValueError("Turbo RL requires one optimizer batch per rollout")
@@ -716,12 +709,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                     raise ValueError("Document packing requires a positive token budget")
                 cp = int(self.turbo.config.distributed.ulysses_parallel_size)
                 ratio = indexer_compress_ratio(self.turbo.model.config.text_config)
-                allow_oversize_singleton = self._rl_train_packing is None and allows_oversized_sft_singletons(
-                    self.args
-                )
-                microbatches = document_packs(
-                    lengths, max_tokens, cp, ratio, allow_oversize_singleton=allow_oversize_singleton
-                )
+                microbatches = document_packs(lengths, max_tokens, cp, ratio)
             except ValueError as error:
                 packing_error = str(error)
                 microbatches = []

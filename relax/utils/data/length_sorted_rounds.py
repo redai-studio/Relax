@@ -76,7 +76,6 @@ class LengthSortedRoundSampler(BaseSampler):
         compress_ratio: int = 4,
         greedy: bool = False,
         sort_rounds: bool = True,
-        allow_oversize_singleton: bool = False,
     ) -> None:
         super().__init__()
         if dp_size <= 0 or global_batch_size <= 0 or global_batch_size % dp_size:
@@ -94,7 +93,6 @@ class LengthSortedRoundSampler(BaseSampler):
         self.packing_limit, self.cp_size, self.compress_ratio = packing_limit, cp_size, compress_ratio
         self.greedy = greedy
         self.sort_rounds = sort_rounds
-        self.allow_oversize_singleton = allow_oversize_singleton
         self.plan_metadata: dict[tuple, dict] = {}
 
     def sample(
@@ -144,7 +142,6 @@ class LengthSortedRoundSampler(BaseSampler):
                 self.compress_ratio,
                 greedy=self.greedy,
                 sort_rounds=self.sort_rounds,
-                allow_oversize_singleton=self.allow_oversize_singleton,
             )
             self.plan_metadata[key] = updates
             self._publish_metadata(key, partition)
@@ -195,7 +192,6 @@ class LengthSortedRoundSampler(BaseSampler):
             self.cp_size,
             self.compress_ratio,
             *((self.greedy, self.sort_rounds) if self.greedy or not self.sort_rounds else ()),
-            *((("allow_oversize_singleton", True),) if self.allow_oversize_singleton else ()),
         )
 
     def save_checkpoint(self) -> dict:

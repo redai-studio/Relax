@@ -15,11 +15,9 @@ PLAN_KEY = "_sft_packed_length_rounds_v1"
 def _make_room(packs, loads, sizes, size, capacity):
     """Swap two placed documents to free enough space in one pack."""
     for source, pack in enumerate(packs):
-        if loads[source] > capacity:
-            continue
         needed = loads[source] + size - capacity
         for dest, other in enumerate(packs):
-            if dest == source or loads[dest] > capacity:
+            if dest == source:
                 continue
             room = capacity - loads[dest]
             if room < needed:
@@ -35,21 +33,14 @@ def _make_room(packs, loads, sizes, size, capacity):
     return None
 
 
-def build_document_packs(lengths, sizes, dp_size, capacity, *, allow_oversize_singleton: bool = False):
+def build_document_packs(lengths, sizes, dp_size, capacity):
     """Build whole-document packs in complete DP rounds before rank
     assignment."""
     ordered = sorted(lengths, key=lambda i: (-sizes[i], i))
-    if not allow_oversize_singleton and sizes[ordered[0]] > capacity:
+    total = sum(sizes.values())
+    if sizes[ordered[0]] > capacity:
         raise ValueError("A document exceeds the physical packing capacity")
-    oversized_cnt = sum(1 for i in ordered if sizes[i] > capacity)
-    # Keep oversized singletons unmerged while bounding multi-document packs
-    # to capacity (max_tokens_per_gpu).
-    remaining_total = sum(sizes[i] for i in ordered[oversized_cnt:])
-    min_packs = oversized_cnt + (remaining_total + capacity - 1) // capacity
-    max_rounds = len(ordered) // dp_size
-    min_rounds = max(1, (min_packs + dp_size - 1) // dp_size)
-    if max_rounds > 0:
-        min_rounds = min(min_rounds, max_rounds)
+    min_rounds = (total + capacity * dp_size - 1) // (capacity * dp_size)
     for count in range(min_rounds * dp_size, len(ordered) + 1, dp_size):
         packs = [[i] for i in ordered[:count]]
         loads = [sizes[i] for i in ordered[:count]]
@@ -66,13 +57,8 @@ def build_document_packs(lengths, sizes, dp_size, capacity, *, allow_oversize_si
     raise ValueError("Cannot form complete nonempty packing rounds")
 
 
-def _pair_document_packs(ids, lengths, sizes, dp_size, limit, cp, ratio, *, allow_oversize_singleton: bool = False):
-    packs = [
-        [ids[j] for j in pack]
-        for pack in document_packs(
-            [lengths[i] for i in ids], limit, cp, ratio, allow_oversize_singleton=allow_oversize_singleton
-        )
-    ]
+def _pair_document_packs(ids, lengths, sizes, dp_size, limit, cp, ratio):
+    packs = [[ids[j] for j in pack] for pack in document_packs([lengths[i] for i in ids], limit, cp, ratio)]
     target = (len(packs) + dp_size - 1) // dp_size * dp_size
     # Split, never duplicate, discard or fabricate samples to fill rank slots.
     while len(packs) < target:
@@ -108,7 +94,6 @@ def packed_assignments(
     identity_count: int | None = None,
     greedy: bool = False,
     sort_rounds: bool = True,
-    allow_oversize_singleton: bool = False,
 ) -> tuple[list[list[int]], dict[int, dict]]:
     """Plan exactly one selected optimizer batch and serialize its rank
     assignments."""
@@ -121,14 +106,10 @@ def packed_assignments(
     sizes = {i: padded_length(length, cp, ratio) for i, length in lengths.items()}
     capacity = min(limit, max(sizes.values())) if cp > 1 else limit
     if greedy:
-        packs = build_document_packs(
-            lengths, sizes, dp_size, capacity, allow_oversize_singleton=allow_oversize_singleton
-        )
+        packs = build_document_packs(lengths, sizes, dp_size, capacity)
     else:
         ids = sorted(lengths, key=lambda i: (lengths[i], i))
-        packs = _pair_document_packs(
-            ids, lengths, sizes, dp_size, limit, cp, ratio, allow_oversize_singleton=allow_oversize_singleton
-        )
+        packs = _pair_document_packs(ids, lengths, sizes, dp_size, limit, cp, ratio)
     rank_packs = schedule_packs(packs, lengths, dp_size, ep_width, mbs, sort_rounds)
     digest = hashlib.sha256(json.dumps(rank_packs, separators=(",", ":")).encode()).hexdigest()
     assignments, updates = [], {}
@@ -149,8 +130,6 @@ def packed_assignments(
             ratio=ratio,
             mbs=mbs,
         )
-        if allow_oversize_singleton:
-            header["allow_oversize_singleton"] = True
         for i in flat:
             updates[i] = {PLAN_KEY: {"digest": digest}}
         updates[flat[0]][PLAN_KEY] = header
@@ -158,15 +137,7 @@ def packed_assignments(
 
 
 def restore_packed_plans(
-    lengths: list[int],
-    envelopes: list[dict],
-    data_rank: int,
-    mbs: int,
-    limit: int,
-    cp: int,
-    ratio: int,
-    *,
-    allow_oversize_singleton: bool = False,
+    lengths: list[int], envelopes: list[dict], data_rank: int, mbs: int, limit: int, cp: int, ratio: int
 ) -> list[dict]:
     """Validate fetched identities and boundaries; map plans to local sample
     indices."""
@@ -178,22 +149,13 @@ def restore_packed_plans(
         if len(headers) != 1 or len(entries) != len(ids) or len(set(ids)) != len(ids):
             raise ValueError("Missing or ambiguous packed-round metadata")
         h = headers[0]
-        if (
-            h["version"],
-            h["data_rank"],
-            h["mbs"],
-            h["limit"],
-            h["cp"],
-            h["ratio"],
-            bool(h.get("allow_oversize_singleton", False)),
-        ) != (
+        if (h["version"], h["data_rank"], h["mbs"], h["limit"], h["cp"], h["ratio"]) != (
             1,
             data_rank,
             mbs,
             limit,
             cp,
             ratio,
-            allow_oversize_singleton,
         ):
             raise ValueError("Packed-round metadata differs from runtime geometry")
         if ids != h["ids"] or any(e["digest"] != h["digest"] for e in entries):
@@ -204,11 +166,7 @@ def restore_packed_plans(
         index = {identity: offset + j for j, identity in enumerate(ids)}
         groups = [[index[i] for i in p] for p in h["groups"]]
         sizes = [sum(padded_length(lengths[i], cp, ratio) for i in p) for p in groups]
-        exceeds_budget = any(
-            size > h["capacity"] and (not allow_oversize_singleton or len(group) > 1)
-            for group, size in zip(groups, sizes)
-        )
-        if any(not p for p in groups) or not 0 < h["capacity"] <= limit or exceeds_budget:
+        if any(not p for p in groups) or not 0 < h["capacity"] <= limit or max(sizes) > h["capacity"]:
             raise ValueError("Packed-round token budget violated")
         result.append(
             dict(
