@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -33,13 +34,22 @@ def test_cold_receiver_can_fall_back_but_live_receiver_cannot_lose_its_fence(mon
 
 
 def test_receiver_fence_waits_for_cuda_reads(monkeypatch):
-    synchronize = Mock()
-    monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
+    device_synchronize = Mock()
+    cuda_synchronize = Mock()
+    get_device_module = Mock(return_value=SimpleNamespace(synchronize=device_synchronize))
+    monkeypatch.setattr(torch, "get_device_module", get_device_module)
+    monkeypatch.setattr(torch.cuda, "synchronize", cuda_synchronize)
+
     with pytest.raises(ValueError):
         fence_native_weights(None, [("weight", torch.ones(1))])
-    synchronize.assert_not_called()
+    get_device_module.assert_not_called()
+    device_synchronize.assert_not_called()
+    cuda_synchronize.assert_not_called()
+
     fence_native_weights(None, [])
-    synchronize.assert_called_once_with()
+    get_device_module.assert_called_once_with()
+    device_synchronize.assert_called_once_with()
+    cuda_synchronize.assert_not_called()
 
 
 def test_actor_cpu_backup_is_published_only_when_complete():

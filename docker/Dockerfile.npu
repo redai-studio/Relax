@@ -2,7 +2,7 @@
 #
 # Reproduces the Qwen3.8-Flash-Next / Qwen4exp NPU environment on the
 # 26.2.0 / core_r0.18.0 release stack:
-#   Ubuntu 22.04 · Python 3.12 · CANN 9.3.0-beta.2
+#   Ubuntu 22.04 · Python 3.12 · CANN 9.3.0
 #   torch 2.13.0+cpu · torch_npu 2.13.0
 #   triton 3.6.0 + triton-ascend 3.6.0+dev20261105160244
 #   FSDPTurbo 4f310843 · Transformers 5.26.0
@@ -24,7 +24,7 @@ ARG NO_PROXY
 ARG SOC_VERSION_FOR_SGL_BUILD="Ascend910_9392"
 ARG TRANSFORMERS_VERSION=5.26.0
 ARG PIP_INDEX_URL="https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple"
-ARG BASE_IMAGE=quay.io/ascend/cann:9.3.0-beta.2-a3-ubuntu22.04-py3.12@sha256:5526863fbdb93d697b6d49df847f25c3c84094f8d9ff518fc392e47635aae80e
+ARG BASE_IMAGE=quay.io/ascend/cann:9.3.0-a3-ubuntu22.04-py3.12@sha256:5a90e15bc924108a79508de80767cfe107fd12d30448cf00c6aef47e74293d9a
 FROM ${BASE_IMAGE} AS base
 SHELL ["/bin/bash", "-c"]
 

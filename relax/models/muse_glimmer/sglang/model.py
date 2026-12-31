@@ -8,6 +8,7 @@ includes native Muse-Glimmer 1.5 support (see package docstring).
 
 from __future__ import annotations
 
+import inspect
 from typing import TYPE_CHECKING
 
 import torch
@@ -54,6 +55,24 @@ def _invert_permutation(perm: torch.Tensor) -> torch.Tensor:
     return inv
 
 
+_SUPPORTS_ACTUAL_SEQ_LENGTHS_CPU = (
+    "actual_seq_lengths_cpu" in inspect.signature(prepare_vision_attention_metadata).parameters
+)
+
+
+def _prepare_vision_metadata(
+    cu_seqlens: torch.Tensor,
+    cu_seqlens_cpu: torch.Tensor,
+    *,
+    device: torch.device,
+    max_seqlen: int,
+):
+    kwargs: dict[str, object] = {"device": device, "max_seqlen": max_seqlen}
+    if _SUPPORTS_ACTUAL_SEQ_LENGTHS_CPU:
+        kwargs["actual_seq_lengths_cpu"] = cu_seqlens_cpu[1:].tolist()
+    return prepare_vision_attention_metadata(cu_seqlens, **kwargs)
+
+
 class _MuseGlimmerVisionModel(_UpstreamMuseGlimmerVisionModel):
     """Muse-Glimmer 1.5 vision tower with ``ij`` pos emb, CPU ``max_seqlen``, and 16K chunking."""
 
@@ -81,7 +100,7 @@ class _MuseGlimmerVisionModel(_UpstreamMuseGlimmerVisionModel):
 
     def _forward_chunk(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
         pixel_values = pixel_values.to(device=self.device, dtype=self.dtype)
-        grid_thw_cpu = grid_thw.detach().cpu() if grid_thw.is_cuda else grid_thw
+        grid_thw_cpu = grid_thw.detach().cpu() if grid_thw.device.type != "cpu" else grid_thw
         hidden_states = self._embed_patches(pixel_values, grid_thw_cpu)
         hidden_states = self.ln_pre(hidden_states)
 
@@ -106,13 +125,15 @@ class _MuseGlimmerVisionModel(_UpstreamMuseGlimmerVisionModel):
         full_max_seqlen = int((cu_seqlens_cpu[1:] - cu_seqlens_cpu[:-1]).max().item())
         win_max_seqlen = int((cu_window_seqlens_cpu[1:] - cu_window_seqlens_cpu[:-1]).max().item())
         metadata_by_type = {
-            "full_attention": prepare_vision_attention_metadata(
+            "full_attention": _prepare_vision_metadata(
                 cu_seqlens,
+                cu_seqlens_cpu,
                 device=self.device,
                 max_seqlen=full_max_seqlen,
             ),
-            "window_attention": prepare_vision_attention_metadata(
+            "window_attention": _prepare_vision_metadata(
                 cu_window_seqlens,
+                cu_window_seqlens_cpu,
                 device=self.device,
                 max_seqlen=win_max_seqlen,
             ),
