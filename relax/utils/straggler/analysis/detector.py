@@ -65,8 +65,8 @@ an alert, which needs ``recover_windows`` consecutive clean windows.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Hashable, Sequence
 from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -80,6 +80,10 @@ from relax.utils.straggler.core.stats import (
     WAIT_SEGMENTS,
     RankMeta,
 )
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Hashable, Sequence
 
 
 # Order is part of the metric contract (``straggler/flagged/reason`` logs the code).

@@ -13,8 +13,8 @@ adds:
 * latent routed experts and sandwich norms after every attention and FFN block.
 """
 
+from collections.abc import Iterable
 from copy import copy
-from typing import Iterable, Optional
 
 import numpy as np
 import torch
@@ -141,7 +141,7 @@ def _build_mrope(rope_dim, max_position, theta, section, interleaved, neox_style
 class _MRopePositionStore:
     def __init__(self, section):
         self.section = tuple(section)
-        self.buffer: Optional[torch.Tensor] = None
+        self.buffer: torch.Tensor | None = None
 
     def write(self, positions: torch.Tensor, out_cache_loc: torch.Tensor):
         if self.buffer is None:
@@ -196,7 +196,7 @@ class _RowLayout:
             return table.shape[1]
         return self.metadata.get_page_table_64().shape[1] * 64
 
-    def slots(self, logical: torch.Tensor, rows: Optional[torch.Tensor] = None):
+    def slots(self, logical: torch.Tensor, rows: torch.Tensor | None = None):
         """Physical KV slots of logical token positions (int64, clamped in range).
 
         Decode CUDA graphs drop the page_size=1 table, so fall back to the
@@ -226,7 +226,7 @@ def _row_layout(forward_batch: ForwardBatch, metadata, num_rows: int) -> _RowLay
     return layout
 
 
-def _ragged_offsets(layout: "_RowLayout") -> Optional[torch.Tensor]:
+def _ragged_offsets(layout: "_RowLayout") -> torch.Tensor | None:
     if layout.metadata.topk_transform_method != TopkTransformMethod.RAGGED:
         return None
     offsets = layout.metadata.attn_metadata.topk_indices_offset[: layout.num_rows]
@@ -273,7 +273,7 @@ class FlashIndexPool(nn.Module):
         config: HYV4FlashTextConfig,
         layer_id: int,
         prefix: str,
-        rope_store: Optional[_MRopePositionStore] = None,
+        rope_store: _MRopePositionStore | None = None,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -325,7 +325,7 @@ class FlashIndexPool(nn.Module):
         self.intra_group_ape.weight_loader = self._copy_loader
         for linear in (self.key_value_projection, self.key_gating):
             linear.weight.weight_loader = self._copy_loader
-        self._raw_keys: Optional[torch.Tensor] = None
+        self._raw_keys: torch.Tensor | None = None
         self._weights_t = None
         self._key_head_weight = None
 
@@ -627,12 +627,12 @@ class FlashEngramHasher(EngramHasher):
             persistent=False,
         )
         self.pad_id = 0
-        self.history: Optional[torch.Tensor] = None
+        self.history: torch.Tensor | None = None
         self.pad_row = 0
         self.visual_token_ids: tuple[int, ...] = ()
         self._cpu_hash_params = None
         self._loaded = False
-        self.verify_recent: Optional[torch.Tensor] = None
+        self.verify_recent: torch.Tensor | None = None
 
     def load_lookup(self, value: torch.Tensor) -> None:
         lookup = value.detach().cpu().to(torch.int64).numpy()
@@ -682,7 +682,7 @@ class FlashEngramHasher(EngramHasher):
         self,
         input_ids: torch.Tensor,
         forward_batch: ForwardBatch,
-        mm_pad_ids: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+        mm_pad_ids: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
         n = self.max_ngram_size
         device = input_ids.device
@@ -924,8 +924,8 @@ class HYV4FlashAttention(HYV4Attention):
         quant_config,
         prefix,
         alt_stream,
-        rope_store: Optional[_MRopePositionStore] = None,
-        external_indexer: Optional[nn.Module] = None,
+        rope_store: _MRopePositionStore | None = None,
+        external_indexer: nn.Module | None = None,
     ):
         self.is_window_layer = config.layer_types[layer_id] == SLIDING_ATTENTION
         layer_config = copy(config)
@@ -1128,7 +1128,7 @@ class HYV4FlashDecoderLayer(nn.Module):
             self.mlp = HYV4FlashMoE(config, layer_id, quant_config, f"{prefix}.mlp")
         self.hc_attn_layer = HYV4HCLayer(config, f"{prefix}.hc_attn_layer")
         self.hc_mlp_layer = HYV4HCLayer(config, f"{prefix}.hc_mlp_layer")
-        self.engram_layer: Optional[FlashEngram] = None
+        self.engram_layer: FlashEngram | None = None
 
     @staticmethod
     def _ihc_pre(hc_layer, norm, residual, output=None, post=None, out_norm=None):
@@ -1214,7 +1214,7 @@ class HYV4FlashModel(nn.Module):
         config: HYV4FlashTextConfig,
         quant_config=None,
         prefix="",
-        visual_token_ids: Optional[tuple[int, int]] = None,
+        visual_token_ids: tuple[int, int] | None = None,
     ):
         super().__init__()
         if get_parallel().pp_group.world_size != 1:

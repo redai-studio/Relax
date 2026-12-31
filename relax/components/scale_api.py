@@ -2,8 +2,6 @@
 
 """Shared HTTP request and response models for elastic inference services."""
 
-from typing import Optional
-
 from pydantic import BaseModel, Field
 
 
@@ -18,8 +16,8 @@ class CancelResponse(BaseModel):
 class CancelAllScaleOutRequestsRequest(BaseModel):
     """Request model for cancel all scale-out requests."""
 
-    model_name: Optional[str] = Field(None, description="Filter: only cancel requests for this model")
-    status_filter: Optional[str] = Field(None, description="Filter: only cancel requests with this status")
+    model_name: str | None = Field(None, description="Filter: only cancel requests for this model")
+    status_filter: str | None = Field(None, description="Filter: only cancel requests with this status")
     dry_run: bool = Field(False, description="If true, preview what would be cancelled without actually cancelling")
 
 
@@ -49,5 +47,5 @@ class ScaleInAPIRequest(BaseModel):
         description="Engine URLs to remove (e.g., ['http://localhost:30000', 'http://localhost:30001'])",
     )
     force: bool = Field(default=False, description="Force removal without waiting for drain")
-    timeout_secs: Optional[float] = Field(default=None, gt=0, description="Total timeout for the operation")
+    timeout_secs: float | None = Field(default=None, gt=0, description="Total timeout for the operation")
     dry_run: bool = Field(default=False, description="Preview which engines would be removed without removing them")

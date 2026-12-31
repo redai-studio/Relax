@@ -7,7 +7,6 @@ from __future__ import annotations
 import hmac
 import json
 import logging
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from relax.hot_tune.rollout import read_update_token
@@ -16,6 +15,8 @@ from .targets import SCHEDULER_FIELDS
 
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     import httpx
 
 

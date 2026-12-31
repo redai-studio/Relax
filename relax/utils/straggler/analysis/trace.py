@@ -22,10 +22,9 @@ from __future__ import annotations
 import json
 import logging
 import os
-from collections.abc import Sequence
 from dataclasses import dataclass
 from statistics import median
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from relax.utils.straggler.core.modules import module_block
 from relax.utils.straggler.core.stats import (
@@ -38,6 +37,10 @@ from relax.utils.straggler.core.stats import (
     RankMeta,
     RankTrace,
 )
+
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 
 logger = logging.getLogger(__name__)

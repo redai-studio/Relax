@@ -16,9 +16,13 @@ from __future__ import annotations
 import json
 import os
 import struct
-from typing import Iterable, Optional
+from typing import TYPE_CHECKING
 
 import torch
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 
 # The mtp.* drafter bundled with deepseek-ai/DeepSeek-V4-Flash-0731. NOTE:
@@ -88,7 +92,7 @@ def iter_official_tensors(snapshot_dir: str, prefix: str = "mtp.") -> Iterable[t
 
 
 def load_official_mtp_state(
-    snapshot_dir: Optional[str] = None,
+    snapshot_dir: str | None = None,
     dtype: torch.dtype = torch.bfloat16,
 ) -> dict[str, torch.Tensor]:
     """Dequantized ``mtp.*`` state dict in the official tensor naming."""

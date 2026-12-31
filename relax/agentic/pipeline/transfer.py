@@ -9,8 +9,6 @@ batch state.
 from __future__ import annotations
 
 import time
-from argparse import Namespace
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
@@ -20,6 +18,9 @@ from relax.utils.tracing.decorators import trace_transfer
 
 
 if TYPE_CHECKING:
+    from argparse import Namespace
+    from collections.abc import Callable
+
     from relax.utils.types import Sample
 
 

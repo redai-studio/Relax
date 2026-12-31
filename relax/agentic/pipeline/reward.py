@@ -8,8 +8,6 @@ import asyncio
 import copy
 import inspect
 import time
-from argparse import Namespace
-from collections.abc import Callable, Iterable
 from contextlib import AbstractAsyncContextManager, nullcontext
 from numbers import Real
 from typing import TYPE_CHECKING, Any, Literal
@@ -25,6 +23,9 @@ from relax.utils.tracing.advantage import record_custom_advantage_results
 
 
 if TYPE_CHECKING:
+    from argparse import Namespace
+    from collections.abc import Callable, Iterable
+
     from relax.agentic.pipeline import GroupExport, SessionExport
     from relax.utils.types import Sample
 

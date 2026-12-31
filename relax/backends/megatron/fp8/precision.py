@@ -5,9 +5,7 @@
 from __future__ import annotations
 
 import os
-from argparse import Namespace
 from collections import Counter
-from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 from relax.utils.logging_utils import get_logger
@@ -16,6 +14,9 @@ from . import local_mtp_layer_count
 
 
 if TYPE_CHECKING:
+    from argparse import Namespace
+    from collections.abc import Callable, Sequence
+
     from megatron.core.quantization.quant_config import RecipeConfig
     from megatron.core.transformer.transformer_config import TransformerConfig
     from torch.nn import Module

@@ -4,8 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import triton
@@ -14,6 +13,10 @@ import triton.language as tl
 from relax.utils.logging_utils import get_logger
 
 from . import mok_cast, mok_gemm, mok_peer
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 logger = get_logger(__name__)

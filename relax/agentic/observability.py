@@ -24,12 +24,9 @@ import itertools
 import math
 import time
 import uuid
-from argparse import Namespace
-from collections.abc import Iterator
 from copy import copy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from relax.utils.agentic_obs import (
@@ -49,6 +46,10 @@ from relax.utils.logging_utils import get_logger
 
 
 if TYPE_CHECKING:
+    from argparse import Namespace
+    from collections.abc import Iterator
+    from pathlib import Path
+
     from relax.agentic.session.state import SessionForest
     from relax.utils.types import Sample
 

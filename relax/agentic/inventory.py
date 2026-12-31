@@ -8,9 +8,7 @@ import asyncio
 import copy
 import time
 import uuid
-from argparse import Namespace
 from collections import OrderedDict
-from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from relax.utils.agentic_obs.config import resolve_agentic_obs_config, write_manifest
@@ -28,6 +26,9 @@ from relax.utils.logging_utils import get_logger
 
 
 if TYPE_CHECKING:
+    from argparse import Namespace
+    from collections.abc import Sequence
+
     from relax.utils.types import Sample
 
 

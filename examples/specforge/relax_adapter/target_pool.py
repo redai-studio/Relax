@@ -6,11 +6,10 @@ from __future__ import annotations
 
 import json
 import secrets
-import threading
 import time
 from argparse import Namespace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import ray
 from ray.util.placement_group import placement_group
@@ -22,6 +21,10 @@ from relax.distributed.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST
 from relax.utils.logging_utils import get_logger
 
 from .placement import release_placement
+
+
+if TYPE_CHECKING:
+    import threading
 
 
 logger = get_logger(__name__)

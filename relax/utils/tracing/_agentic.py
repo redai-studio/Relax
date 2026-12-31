@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import copy
 import time
-from argparse import Namespace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +21,8 @@ from relax.utils.tracing._runtime import (
 
 
 if TYPE_CHECKING:
+    from argparse import Namespace
+
     from relax.agentic.observability import SessionObservation
     from relax.agentic.pipeline import SessionSpec
     from relax.agentic.session.service import ResidentGroup
