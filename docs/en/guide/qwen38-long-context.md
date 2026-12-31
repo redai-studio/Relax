@@ -76,7 +76,7 @@ Explicit CUDA cache clearing and checkpoint saving are disabled by default. `NUM
 
 Set `QWEN_LONG_CONTEXT_MODEL=qwen4` and use a Qwen4-35B-A3B model directory. New runs default to `QWEN38_BACKEND_PROFILE=mok-bf16-ddp` with 40 layers, TP1/PP1/EP8/ETP1, DoSA boundary mode and `torch_dist` checkpoints. Set `CONTEXT_LENGTH` to choose a preset. It defaults to `128k`.
 
-Qwen4 defaults to BF16. Set `PRECISION=fp8-hybrid` for tensorwise FP8 HYBRID on GDN and QSA projections and MoK routed experts in the decoder and MTP. MoK uses FP8 for dispatch and combine. Parameters, shared experts and the attention core stay in BF16. This preset requires the default MoK DDP backend and eager execution. Set a distinct `EXP_NAME` for each precision.
+Qwen4 defaults to BF16. Set `PRECISION=fp8-hybrid` for tensorwise FP8 HYBRID on GDN and QSA projections and MoK routed experts in the decoder and MTP. MoK uses FP8 for dispatch and combine. Parameters, shared experts and the attention core stay in BF16. This preset uses the default MoK DDP backend. The `--mok-fp8-optimized` flag overlaps dX and dW1 only during eager execution. Set a distinct `EXP_NAME` for each precision. Pass the original `PRECISION` explicitly when resuming.
 
 | Context length | CP | DP | GBS | Packing budget per GPU | Checkpoint-input offload/async prefetch |
 | --- | ---: | ---: | ---: | ---: | --- |

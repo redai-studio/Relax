@@ -640,10 +640,7 @@ elif [[ "${PRECISION:-}" == fp8-hybrid ]]; then
         --fp8-format hybrid
         --fp8-recipe tensorwise
         --fp8-target-modules attention routed-experts
-        --mok-fp8-transport both
-        --mok-fp8-direct
-        --mok-fp8-fuse-fc1
-        --mok-fp8-overlap-dx-dw
+        --mok-fp8-optimized
     )
 fi
 if [[ "${FP8_PARAM_GATHER}" == 1 ]]; then

@@ -83,6 +83,19 @@ def test_mok_targeted_fp8_keeps_bf16_storage_and_binds_weight_refresh(fp8_mok_ar
     assert global_fp8.fp8 == "hybrid"
 
 
+def test_fp8_mok_optimized_rejects_ambiguous_settings() -> None:
+    from relax.utils.arguments import _resolve_fp8_targets
+
+    args = _parse_fp8_args("--fp8-target-modules", "attention", "--mok-fp8-optimized")
+    with pytest.raises(ValueError, match="routed-experts"):
+        _resolve_fp8_targets(args)
+
+    # Even an explicit request for the default BF16 transport conflicts with FP8 transport.
+    args = _parse_fp8_args("--mok-fp8-optimized", "--mok-fp8-transport", "bf16")
+    with pytest.raises(ValueError, match="cannot be combined"):
+        _resolve_fp8_targets(args)
+
+
 @pytest.mark.parametrize(
     "setting,error",
     [
@@ -235,6 +248,36 @@ def test_fp8_mok_rejects_globally_dense_model(
     language.decoder.layers[0].is_moe_layer = False
     with pytest.raises(ValueError, match="routed-experts.*MoE layer"):
         configure_mok(model, fp8_mok_args)
+
+
+@pytest.mark.parametrize("graph", ["none", "local"])
+def test_mok_fp8_optimized_uses_an_overlap_stream_only_in_eager_mode(
+    mixed_mok_model: torch.nn.Module, graph: str
+) -> None:
+    from unittest.mock import patch
+
+    from relax.backends.megatron.fp8.mok_binding import configure_mok
+    from relax.backends.megatron.fp8.mok_hybrid import before_step
+    from relax.utils.arguments import _resolve_fp8_targets
+
+    args = _parse_fp8_args(
+        "--moe-megakernel-backend",
+        "mok",
+        "--use-megatron-fsdp",
+        "--fp8-target-modules",
+        "routed-experts",
+        "--mok-fp8-optimized",
+        "--cuda-graph-impl",
+        graph,
+    )
+    args.moe_megakernel_backend_config = mixed_mok_model.config.moe_megakernel_backend_config
+    _resolve_fp8_targets(args)
+    _resolve_fp8_targets(args)
+    configure_mok(mixed_mok_model, args)
+    with patch.object(torch.cuda, "Stream") as stream:
+        release = before_step(args, 0, 0, [mixed_mok_model], None, None)
+        assert stream.call_count == (1 if graph == "none" else 0)
+        release()
 
 
 def test_fp8_mok_skips_dense_layers_and_requires_routed_bindings(

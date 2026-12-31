@@ -91,11 +91,16 @@ def configure_mok(
     direct = getattr(args, "mok_fp8_direct", False)
     fuse_fc1 = getattr(args, "mok_fp8_fuse_fc1", False)
     overlap = getattr(args, "mok_fp8_overlap_dx_dw", False)
+    graph_enabled = (
+        getattr(args, "cuda_graph_impl", "none") not in (None, "none")
+        or getattr(args, "enable_cuda_graph", False)
+        or getattr(args, "external_cuda_graph", False)
+    )
+    if getattr(args, "mok_fp8_optimized", False):
+        transport, direct, fuse_fc1, overlap = "both", True, True, not graph_enabled
     if direct and transport not in ("dispatch", "both"):
         raise ValueError("Direct expert packing requires FP8 dispatch")
-    if overlap and (
-        getattr(args, "cuda_graph_impl", "none") not in (None, "none") or getattr(args, "enable_cuda_graph", False)
-    ):
+    if overlap and graph_enabled:
         raise ValueError("MoK dX and dW overlap requires eager execution")
 
     compact = not fsdp and direct and transport == "both"

@@ -134,4 +134,4 @@ PRECISION=fp8-hybrid \
 bash scripts/training/sft/run-qwen38-long-context.sh
 ```
 
-该配置在主干和 MTP 的 Attention 投影、MoK 路由专家上启用 FP8 HYBRID，同时启用 FP8 分发和写回、直接打包、前向 FC1 与 SwiGLU 融合、反向 dX 与 dW1 重叠。使用默认的 eager 执行模式。省略 `PRECISION` 且未启用 `USE_MXFP8` 时使用 BF16。对照实验请分别设置 `EXP_NAME`。
+该配置在主干和 MTP 的 Attention 投影、MoK 路由专家上启用 FP8 HYBRID。`--mok-fp8-optimized` 同时启用 FP8 分发和写回、直接打包、前向 FC1 与 SwiGLU 融合，仅在 eager 模式下启用反向 dX 与 dW1 重叠。做消融时用原有的 MoK 选项替换这个开关，两种写法不能混用。省略 `PRECISION` 且未启用 `USE_MXFP8` 时使用 BF16。对照实验请分别设置 `EXP_NAME`。
