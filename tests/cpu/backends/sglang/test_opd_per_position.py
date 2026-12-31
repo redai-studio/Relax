@@ -1,13 +1,10 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-import importlib
 import inspect
 
 import pytest
-
-
-torch = pytest.importorskip("torch")
-logprob = importlib.import_module("sglang.srt.layers.logprob_processor")
+import sglang.srt.layers.logprob_processor as logprob
+import torch
 
 
 @pytest.mark.parametrize("top_k", [1, 3])

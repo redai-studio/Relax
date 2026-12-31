@@ -10,19 +10,8 @@ status and the list wrapper) so it actually reaches /status, /scale_out/{id},
 and the autoscaler poll-back that reads them.
 """
 
-import pytest
-
-
-try:
-    from relax.components.rollout import ListScaleOutRequestsResponse, ScaleOutStatusResponse
-    from relax.distributed.ray.rollout import ScaleOutRequest, ScaleOutStatus
-
-    HAS_DEPS = True
-except ImportError:
-    HAS_DEPS = False
-
-
-pytestmark = pytest.mark.skipif(not HAS_DEPS, reason="Missing ray/serve/fastapi dependencies")
+from relax.components.rollout import ListScaleOutRequestsResponse, ScaleOutStatusResponse
+from relax.distributed.ray.rollout import ScaleOutRequest, ScaleOutStatus
 
 
 def _failed_request():

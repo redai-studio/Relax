@@ -14,7 +14,8 @@ not inspect SDK-specific types or messages.
 
 import asyncio
 import random
-from typing import Awaitable, Callable, TypeVar
+from collections.abc import Awaitable, Callable
+from typing import TypeVar
 
 from relax.utils.logging_utils import get_logger
 

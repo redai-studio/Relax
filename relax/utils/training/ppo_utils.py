@@ -1041,7 +1041,6 @@ def get_advantages_and_returns_batch(
         advantages_list:   list[Tensor], each shape = [resp_len_i]
         returns_list:      list[Tensor], same shape
     """
-
     from megatron.core import mpu
 
     with torch.no_grad():
@@ -1180,14 +1179,13 @@ def chunked_gae(
         values (Tensor):  [B, T] value predictions. The next-value of the final
                           step is assumed to be zero (standard PPO convention).
         gamma (float): discount factor.
-        lam (float): GAE lambda.
+        lambd (float): GAE lambda.
         chunk_size (int): sequence chunk length for parallel scan.
 
     Returns:
         advantages (Tensor): [B, T] computed advantages.
         returns (Tensor):    [B, T] advantages + values.
     """
-
     # -------------------------------------------------------------------------
     # Validate inputs
     # -------------------------------------------------------------------------

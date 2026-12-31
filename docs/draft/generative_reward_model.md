@@ -151,4 +151,4 @@ curl -X POST http://localhost:8000/genrm/generate \
 
 - [GenRM 原始论文](https://arxiv.org/abs/2410.12832)
 - [SGLang 文档](https://github.com/sgl-project/sglang)
-- [示例代码](../examples/genrm/README.md)
+- [示例代码](../../examples/generate_reward_model/README.md)

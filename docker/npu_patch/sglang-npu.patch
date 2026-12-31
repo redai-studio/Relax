@@ -1,44 +1,89 @@
-From c6f70d174afee6b80f562c1e16ef72e9617d9725 Mon Sep 17 00:00:00 2001
-From: TheUgliestofWuli <ilanzhu@icloud.com>
-Date: Fri, 20 Nov 2026 16:20:54 +0000
-Subject: [PATCH] fix(npu): adapt SGLang to Relax weight updates and KV offload
-
-Keep the graph, routing, health check and distributed weight update
-compatibility changes for Relax. Clear and synchronize KV caches
-before offloading them and skip redundant flushes while offloaded.
-Allow 1800 seconds for unbalanced model loading.
----
- python/pyproject_npu.toml                     |  2 +-
- python/sglang/srt/arg_groups/fields/exec_.py  |  5 +-
- python/sglang/srt/entrypoints/http_server.py  |  2 +-
- .../npu/quantization/moe_methods.py           |  5 +-
- python/sglang/srt/managers/io_struct.py       | 17 +++-
- python/sglang/srt/managers/scheduler.py       |  8 ++
- .../scheduler_components/flush_wrapper.py     | 51 ++++++++++++
- .../scheduler_components/weight_updater.py    | 82 +++++++++++++++++--
- .../srt/managers/tokenizer_control_mixin.py   | 14 +++-
- .../load_model_utils.py                       |  2 +-
- .../srt/utils/torch_memory_saver_adapter.py   |  8 +-
- 11 files changed, 174 insertions(+), 22 deletions(-)
-
-diff --git a/python/pyproject_npu.toml b/python/pyproject_npu.toml
-index 47284904e5..726f365cb4 100644
---- a/python/pyproject_npu.toml
-+++ b/python/pyproject_npu.toml
-@@ -68,7 +68,7 @@ dependencies = [
-   "tiktoken",
-   "timm==1.0.25",
-   "tqdm",
--  "transformers==5.19.0",
-+  "transformers==5.16.1",
-   "uvicorn",
-   "uvloop",
-   "xxhash",
+diff --git a/python/sglang/_triton_cache.py b/python/sglang/_triton_cache.py
+new file mode 100644
+index 0000000..c78de3a
+--- /dev/null
++++ b/python/sglang/_triton_cache.py
+@@ -0,0 +1,44 @@
++"""Optional read-only fallback for previously compiled Ascend Triton kernels."""
++
++import json
++from pathlib import Path
++
++from triton.runtime.cache import FileCacheManager
++
++from sglang.srt.environ import envs
++
++
++class SeededCacheManager(FileCacheManager):
++    def __init__(self, key, override=False, dump=False):
++        super().__init__(key, override=override, dump=dump)
++        self._use_seed = not (override or dump)
++
++    def get_group(self, filename):
++        group = super().get_group(filename)
++        seed = envs.SGLANG_TRITON_CACHE_SEED.get()
++        if group is not None or not self.cache_dir or not self._use_seed or not seed:
++            return group
++        # A cache miss, partial copy or relocated seed must compile normally.
++        if Path(filename).name != filename or Path(self.key).name != self.key:
++            return None
++        try:
++            folder = Path(seed).resolve() / "triton" / self.key
++            manifest = folder / ("__grp__" + filename)
++            if manifest.resolve() != manifest:
++                return None
++            group = json.loads(manifest.read_bytes())["child_paths"]
++            if not isinstance(group, dict) or filename not in group:
++                return None
++            if not any(name.endswith(".npubin") for name in group):
++                return None
++            for name, path in group.items():
++                if (
++                    Path(path).parent != folder
++                    or Path(path).name != name
++                    or Path(path).resolve() != Path(path)
++                    or not Path(path).is_file()
++                ):
++                    return None
++        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
++            return None
++        return group
+diff --git a/python/sglang/kernels/ops/memory/memcpy_triton.py b/python/sglang/kernels/ops/memory/memcpy_triton.py
+--- a/python/sglang/kernels/ops/memory/memcpy_triton.py
++++ b/python/sglang/kernels/ops/memory/memcpy_triton.py
+@@ -16,11 +16,18 @@
+     sz_ptr,
+     offset_src: tl.constexpr,
+     chunk_size,  # multiplied for offset and sz
++    max_size,
++    window_size,
+     BLOCK_SIZE: tl.constexpr,
+ ):
+     pid = tl.program_id(axis=0).to(tl.int64)
+     offset = tl.load(offset_ptr).to(tl.int64) * chunk_size
+     sz = tl.load(sz_ptr).to(tl.int64) * chunk_size
++
++    # A draft prefill may reserve target logprob slots but only keep the
++    # last row per request. Bound both sides as in dp_attention.memcpy_cpu.
++    sz = tl.minimum(tl.minimum(sz, max_size), window_size - offset)
++    sz = tl.where(offset >= 0, sz, 0)
+ 
+     start_index = pid * BLOCK_SIZE
+     offs = tl.arange(0, BLOCK_SIZE)
+@@ -46,4 +53,7 @@
+     BLOCK_SIZE = 8192
+     grid = (triton.cdiv(max_size, BLOCK_SIZE),)
+ 
+-    memcpy_triton_kernel[grid](dst, src, offset, sz, offset_src, chunk_size, BLOCK_SIZE)
++    window_size = src.numel() if offset_src else dst.numel()
++    memcpy_triton_kernel[grid](
++        dst, src, offset, sz, offset_src, chunk_size, max_size, window_size, BLOCK_SIZE
++    )
 diff --git a/python/sglang/srt/arg_groups/fields/exec_.py b/python/sglang/srt/arg_groups/fields/exec_.py
-index dcdc59f60a..2ad250a1bd 100644
+index 66aea29..be36a31 100644
 --- a/python/sglang/srt/arg_groups/fields/exec_.py
 +++ b/python/sglang/srt/arg_groups/fields/exec_.py
-@@ -707,7 +707,10 @@ class ExecGraph(msgspec.Struct):
+@@ -761,7 +761,10 @@ class ExecGraph(msgspec.Struct):
      ] = None
      cuda_graph_bs_decode: A[
          Optional[List[int]],
@@ -50,37 +95,2515 @@ index dcdc59f60a..2ad250a1bd 100644
      ] = None
      cuda_graph_bs_prefill: A[
          Optional[List[int]],
+diff --git a/python/sglang/srt/configs/qwen4_exp.py b/python/sglang/srt/configs/qwen4_exp.py
+index fc956fc86f..54862756fa 100644
+--- a/python/sglang/srt/configs/qwen4_exp.py
++++ b/python/sglang/srt/configs/qwen4_exp.py
+@@ -1,3 +1,5 @@
++from copy import deepcopy
++
+ from transformers import PretrainedConfig
+
+ from sglang.srt.configs.qwen3_next import Qwen3NextConfig
+@@ -170,3 +172,57 @@ class Qwen4ExpConfig(PretrainedConfig):
+             self.text_config, "rope_parameters", {}
+         )
+         super().__init__(**kwargs, tie_word_embeddings=tie_word_embeddings)
++
++
++class Qwen4MoeConfig(Qwen4ExpConfig):
++    """Load published Qwen4 names into the existing BF16 runtime in memory.
++
++    Preserve source identity, but normalize runtime dispatch so PLE, GDN,
++    CUDA Graphs and weight loading use the same implementation as Qwen4-Exp.
++    This does not introduce FP4 K/V fake quantization.
++    """
++
++    model_type = "qwen4_moe"
++
++    @classmethod
++    def from_dict(cls, config_dict, **kwargs):
++        normalized = deepcopy(config_dict)
++        normalized.update(
++            model_type=Qwen4ExpConfig.model_type,
++            architectures=["Qwen4ExpForConditionalGeneration"],
++            source_model_type=cls.model_type,
++        )
++        for key, config_class in (
++            ("text_config", Qwen4ExpTextConfig),
++            ("vision_config", Qwen4ExpVisionConfig),
++        ):
++            nested = normalized.get(key)
++            if not isinstance(nested, dict):
++                raise ValueError(f"Qwen4 checkpoint requires a {key} dictionary")
++            nested["source_model_type"] = nested.get("model_type")
++            nested["model_type"] = config_class.model_type
++        return Qwen4ExpConfig.from_dict(normalized, **kwargs)
++
++
++class Qwen4MoeTextConfig(Qwen4ExpTextConfig):
++    model_type = "qwen4_moe_text"
++
++    @classmethod
++    def from_dict(cls, config_dict, **kwargs):
++        text_config = deepcopy(config_dict)
++        text_config.update(
++            model_type=Qwen4ExpTextConfig.model_type,
++            source_model_type=cls.model_type,
++        )
++        return Qwen4ExpConfig.from_dict(
++            {
++                "model_type": Qwen4ExpConfig.model_type,
++                "source_model_type": cls.model_type,
++                "architectures": ["Qwen4ExpForConditionalGeneration"],
++                "language_model_only": True,
++                # The runtime copies the outer setting back to the text config.
++                "tie_word_embeddings": text_config.get("tie_word_embeddings", False),
++                "text_config": text_config,
++            },
++            **kwargs,
++        )
+diff --git a/python/sglang/srt/distributed/parallel_state.py b/python/sglang/srt/distributed/parallel_state.py
+index a824c25..9b52fbb 100644
+--- a/python/sglang/srt/distributed/parallel_state.py
++++ b/python/sglang/srt/distributed/parallel_state.py
+@@ -2150,6 +2150,16 @@ def _group_coordinator_device(local_rank: int) -> torch.device:
+ _WORLD: Optional[GroupCoordinator] = None
+ 
+ 
++def get_all_groups() -> List[GroupCoordinator]:
++    """All still-alive registered GroupCoordinators, unsorted."""
++    groups = []
++    for ref in _groups.values():
++        group = ref()
++        if group is not None:
++            groups.append(group)
++    return groups
++
++
+ def get_world_group() -> GroupCoordinator:
+     return get_parallel().world_group
+ 
 diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
-index 8c55e2a35a..f42850d91d 100644
+index 4537806..473e5e6 100644
 --- a/python/sglang/srt/entrypoints/http_server.py
 +++ b/python/sglang/srt/entrypoints/http_server.py
-@@ -792,7 +792,7 @@ async def health_generate(request: Request) -> Response:
+@@ -777,7 +777,7 @@ async def health_generate(request: Request) -> Response:
      ):
          return Response(status_code=200)
-
+ 
 -    sampling_params = {"max_new_tokens": 1, "temperature": 0.0}
 +    sampling_params = {"max_new_tokens": 1, "temperature": 1.0, "top_k": -1, "top_p": 1.0}
      # uuid keeps rids unique across tokenizer workers (a bare time.time() can
      # collide, and colliding rids overwrite each other's detokenize state).
      rid = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
+@@ -2619,8 +2619,12 @@ def _multi_tokenizer_warmup_kwargs(server_args: ServerArgs, worker_id: int):
+ 
+ 
+ def _freeze_gc_after_server_warmup(server_args: ServerArgs):
++    # NT-27c: env-gated skip. gc.freeze holds the uvicorn event loop (and the
++    # upstream /freeze_gc request 504s), which jams engine readiness signalling.
+     # Freeze GC after server warmup so static objects skip future GC gen2 collection.
+     # Use /freeze_gc to freeze scheduler and detokenizer as well.
++    if os.environ.get("SGLANG_SKIP_FREEZE_GC") == "1":
++        return
+     freeze_key = get_serving().admin_api_key or get_serving().api_key
+     freeze_headers = {}
+     if freeze_key:
+diff --git a/python/sglang/srt/entrypoints/server_utils.py b/python/sglang/srt/entrypoints/server_utils.py
+index 934691e..d3737cf 100644
+--- a/python/sglang/srt/entrypoints/server_utils.py
++++ b/python/sglang/srt/entrypoints/server_utils.py
+@@ -55,6 +55,11 @@ def set_prometheus_multiproc_dir():
+         os.environ["PROMETHEUS_MULTIPROC_DIR"] = prometheus_multiproc_dir.name
+     logger.debug(f"PROMETHEUS_MULTIPROC_DIR: {os.environ['PROMETHEUS_MULTIPROC_DIR']}")
+
++    if envs.SGLANG_PROMETHEUS_USE_PWRITE.get():
++        from sglang.srt.observability.prometheus_writer import configure_writer
++
++        configure_writer()
++
+
+ def add_prometheus_middleware(app):
+     # We need to import prometheus_client after setting the env variable `PROMETHEUS_MULTIPROC_DIR`
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 26906fe..73c4fe6 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -399,6 +399,8 @@ class Envs:
+     SGLANG_ENABLE_REQUEST_DECOMPRESSION = EnvBool(False)
+     # Override parsed request fields from headers.
+     SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES = EnvBool(False)
++    # Trust numeric X-SMG-Routing-Key headers as rollout group IDs.
++    SGLANG_ENABLE_SMG_GROUP_DP_ROUTING = EnvBool(False)
+     # Name prefix of the usage accounting response headers on the kimi_k3 chat
+     # surface (<prefix>-Prompt-Tokens, <prefix>-Cached-Tokens). Empty: not sent.
+     SGLANG_USAGE_HEADER_PREFIX = EnvStr("")
+@@ -1361,6 +1363,13 @@ class Envs:
+     # Ascend NPU
+     # ===================================================================
+     SGLANG_NPU_ENABLE_STATIC_KERNEL = EnvBool(False)
++    # Independent opt-ins for model kernels, decode metadata and memory saver.
++    SGLANG_NPU_DSV41_FASTPATH = EnvBool(False)
++    SGLANG_NPU_DECODE_FASTPATH = EnvBool(False)
++    SGLANG_NPU_OFFLOAD_STATIC_BUFFERS = EnvBool(False)
++    SGLANG_NPU_BF16_MOE_NZ = EnvBool(False)
++    SGLANG_NPU_KEEP_PLE_SHORT_CONV_RESIDENT = EnvBool(False)
++    SGLANG_NPU_EMPTY_CACHE_ON_WEIGHT_UPDATE = EnvBool(False)
+     # True means an unrotated dense DSpark draft needs correction for a GLM DSA
+     # ModelSlim QuaRot target: use checkpoint-local vocab and fold Q into the FC
+     # weights at load time. False preserves the existing loading behavior.
+@@ -1642,6 +1651,10 @@ class Envs:
+     # Cache directories
+     # ===================================================================
+     SGLANG_CACHE_DIR = EnvStr(os.path.expanduser("~/.cache/sglang"))
++    # Opt-in settings for hosts sharing a network filesystem.
++    SGLANG_NPU_PROCESS_CACHE_DIR = EnvStr(None)
++    SGLANG_TRITON_CACHE_SEED = EnvStr(None)
++    SGLANG_PROMETHEUS_USE_PWRITE = EnvBool(False)
+     # Persistent CuTe DSL AOT objects. Resolved lazily so it tracks
+     # SGLANG_CACHE_DIR; set to an empty string to keep compilation
+     # process-local. Must be trusted: cached objects are loaded into the process.
+@@ -2986,6 +2999,28 @@ def redirect_third_party_caches():
+       TORCHINDUCTOR_CACHE_DIR itself.
+     - Humming resolved its cache or temporary directory for the first time.
+     """
++    # On a shared volume PID alone is not unique across nodes.
++    root = envs.SGLANG_NPU_PROCESS_CACHE_DIR.get()
++    if root:
++        host_dir = os.path.join(os.path.abspath(root), os.uname().nodename)
++
++        def set_process_cache():
++            os.environ["TRITON_CACHE_DIR"] = os.path.join(
++                host_dir, "triton", str(os.getpid())
++            )
++
++        set_process_cache()
++        if hasattr(os, "register_at_fork"):
++            os.register_at_fork(after_in_child=set_process_cache)
++        if not os.environ.get("ASCEND_CACHE_PATH"):
++            cann_dir = os.path.join(host_dir, "cann")
++            os.makedirs(cann_dir, exist_ok=True)
++            os.environ["ASCEND_CACHE_PATH"] = cann_dir
++    if envs.SGLANG_TRITON_CACHE_SEED.get():
++        os.environ.setdefault(
++            "TRITON_CACHE_MANAGER", "sglang._triton_cache:SeededCacheManager"
++        )
++
+     for key, value in third_party_cache_defaults().items():
+         os.environ.setdefault(key, value)
+ 
+diff --git a/python/sglang/srt/hardware_backend/npu/allocator_npu.py b/python/sglang/srt/hardware_backend/npu/allocator_npu.py
+index a0bfdee..9d81c3c 100644
+--- a/python/sglang/srt/hardware_backend/npu/allocator_npu.py
++++ b/python/sglang/srt/hardware_backend/npu/allocator_npu.py
+@@ -2,6 +2,7 @@ from typing import TYPE_CHECKING
+ 
+ import torch
+ 
++from sglang.srt.hardware_backend.npu.fastpaths import use_decode_fastpath
+ from sglang.srt.mem_cache.allocator import (
+     PagedTokenToKVPoolAllocator,
+     alloc_extend_naive,
+@@ -118,13 +119,25 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
+         if num_new_pages > len(self.free_pages):
+             return None
+ 
+-        need_new_pages = (seq_lens % self.page_size == 1).int()
+-        end_new_pages = torch.cumsum(need_new_pages, 0)
+-        start_new_pages = end_new_pages - need_new_pages
+-        if num_new_pages == 0:
++        if (
++            use_decode_fastpath(seq_lens)
++            and seq_lens_cpu.device.type == "cpu"
++            and seq_lens_cpu.shape == last_loc.shape == seq_lens.shape
++            and seq_lens.ndim == 1
++            and last_loc.device == self.free_pages.device == seq_lens.device
++            and self.page_size > 1
++        ):
++            from sglang.srt.hardware_backend.npu.decode_metadata import decode_page_slots
++
++            out_indices = decode_page_slots(
++                seq_lens_cpu, last_loc, self.free_pages, self.page_size, num_new_pages
++            )
++        elif num_new_pages == 0:
+             out_indices = last_loc + 1
+         else:
+-            start_new_pages = start_new_pages.clamp(max=num_new_pages - 1)
++            need_new_pages = (seq_lens % self.page_size == 1).int()
++            end_new_pages = torch.cumsum(need_new_pages, 0, dtype=torch.int32).long()
++            start_new_pages = (end_new_pages - need_new_pages).clamp(max=num_new_pages - 1)
+             out_indices = (last_loc + 1) * (1 - need_new_pages) + self.free_pages[
+                 start_new_pages
+             ] * self.page_size * need_new_pages
+diff --git a/python/sglang/srt/hardware_backend/npu/attention/ascend_backend.py b/python/sglang/srt/hardware_backend/npu/attention/ascend_backend.py
+index 74545f7..20618a7 100644
+--- a/python/sglang/srt/hardware_backend/npu/attention/ascend_backend.py
++++ b/python/sglang/srt/hardware_backend/npu/attention/ascend_backend.py
+@@ -1,6 +1,6 @@
+ from __future__ import annotations
+
+-from dataclasses import dataclass
++from dataclasses import dataclass, field
+ from typing import TYPE_CHECKING, List, Optional
+
+ import torch
+@@ -155,6 +155,13 @@ class ForwardMetadata:
+     prefix_token_indices: Optional[torch.Tensor] = None
+     flatten_prefix_block_tables: Optional[torch.Tensor] = None
+
++    genrm_global_kv_lens: Optional[list[int]] = field(default=None, init=False)
++
++    def get_genrm_kv_lens(self, seq_lens: torch.Tensor) -> list[int]:
++        if self.genrm_global_kv_lens is None:
++            self.genrm_global_kv_lens = seq_lens.cpu().tolist()
++        return self.genrm_global_kv_lens
++
+
+ class AscendAttnMaskBuilder:
+     def __init__(self, model_runner: ModelRunner, device, use_fia, use_mla):
+@@ -469,6 +476,9 @@ class AscendAttnBackend(AttentionBackend):
+                 self.sparse_kv_manager,
+             )
+         self.use_fia = get_bool_env_var("ASCEND_USE_FIA", "False")
++        self.genrm_global_fia = get_bool_env_var("SGLANG_GENRM_GLOBAL_FIA", "False")
++        self.genrm_sliding_fia = get_bool_env_var("SGLANG_GENRM_SLIDING_FIA", "False")
++        self.genrm_split_decode = get_bool_env_var("SGLANG_GENRM_SPLIT_DECODE", "False")
+         self.use_fias_v2_bsnd = (
+             get_bool_env_var("SGLANG_NPU_USE_FIAS_V2_BSND", "False")
+             and model_runner.spec_algorithm.is_dspark()
+@@ -1282,6 +1292,8 @@ class AscendAttnBackend(AttentionBackend):
+         Public entry: :py:meth:`init_forward_metadata_out_graph`.
+         """
+         metadata = self.graph_metadata[bs]
++        # The same graph batch size can serve different requests on each replay.
++        metadata.genrm_global_kv_lens = None
+
+         # refill the captured SWA write-target buffer in place from the live loc
+         if self.use_sliding_window_kv_pool and out_cache_loc is not None:
+@@ -2589,7 +2601,44 @@ class AscendAttnBackend(AttentionBackend):
+                     block_tables = self.forward_metadata.block_tables_swa
+                 else:
+                     block_tables = self.forward_metadata.block_tables
+-                if self.use_fia:
++                # Keep every other sliding prefill shape on the measured reference path.
++                lengths = forward_batch.extend_seq_lens_cpu
++                long_single_sliding = (
++                    self.genrm_sliding_fia
++                    and sinks is not None
++                    and layer.sliding_window_size == 127
++                    and layer.tp_q_head_num == 8
++                    and layer.tp_k_head_num == layer.tp_v_head_num == 1
++                    and layer.qk_head_dim == layer.v_head_dim == 64
++                    and layer.scaling == 0.125 and q.dtype == torch.bfloat16
++                    and forward_batch.forward_mode == ForwardMode.EXTEND
++                    and lengths is not None and len(lengths) == 1
++                    and lengths[0] >= 2048 and q.shape[0] == lengths[0]
++                )
++                if long_single_sliding:
++                    result, _ = torch_npu.npu_fused_infer_attention_score_v2(
++                        query=q.reshape(1, lengths[0], 8, 64),
++                        key=k_cache.view(-1, self.page_size, 64),
++                        value=v_cache.view(-1, self.page_size, 64),
++                        num_query_heads=8, num_key_value_heads=1,
++                        input_layout="BSND", block_size=self.page_size,
++                        block_table=block_tables[:1], actual_seq_qlen=[lengths[0]],
++                        actual_seq_kvlen=self.forward_metadata.get_genrm_kv_lens(forward_batch.seq_lens)[:1],
++                        atten_mask=self.fia_mask.unsqueeze(0), sparse_mode=4,
++                        softmax_scale=0.125, pre_tokens=layer.sliding_window_size, next_tokens=0,
++                        learnable_sink=sinks,
++                    )
++                    if not getattr(self, "_long_sliding_fia_observed", False):
++                        logger.info("GenRM long single sliding FIA executed q_len=%d", lengths[0])
++                        self._long_sliding_fia_observed = True
++                    return result[0].reshape(lengths[0], 512)
++                use_global_sink_fia = (
++                    self.genrm_global_fia
++                    and sinks is not None
++                    and layer.sliding_window_size == -1
++                    and layer.qk_head_dim == layer.v_head_dim == 64
++                )
++                if self.use_fia or use_global_sink_fia:
+                     if self._can_use_tnd(layer):
+                         num_token_padding = q.shape[0]
+                         if (
+@@ -2656,13 +2705,24 @@ class AscendAttnBackend(AttentionBackend):
+                     else:
+                         q = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
+
+-                        # FIA BSND with paged KV cache (reads prefix tokens from cache)
+-                        seq_lens_cpu = forward_batch.seq_lens.cpu().tolist()
+-                        attn_out = torch.empty(
+-                            (q.shape[0], layer.tp_q_head_num, layer.v_head_dim),
+-                            device=q.device,
+-                            dtype=q.dtype,
++                        # Global GPT-OSS layers share one paged KV length vector in this forward pass.
++                        if use_global_sink_fia:
++                            seq_lens_cpu = self.forward_metadata.get_genrm_kv_lens(
++                                forward_batch.seq_lens
++                            )
++                        else:
++                            seq_lens_cpu = forward_batch.seq_lens.cpu().tolist()
++                        unpadded_global = use_global_sink_fia and q.shape[0] > 0 and (
++                            sum(forward_batch.extend_seq_lens_cpu) == q.shape[0]
+                         )
++                        if unpadded_global:
++                            parts = []
++                        else:
++                            attn_out = torch.empty(
++                                (q.shape[0], layer.tp_q_head_num, layer.v_head_dim),
++                                device=q.device,
++                                dtype=q.dtype,
++                            )
+                         q_len_offset = 0
+                         for seq_idx, q_len in enumerate(
+                             forward_batch.extend_seq_lens_cpu
+@@ -2670,6 +2730,10 @@ class AscendAttnBackend(AttentionBackend):
+                             if q_len == 0:
+                                 continue
+                             total_kv_len = seq_lens_cpu[seq_idx]
++                            # BSND S_q=1 uses the incremental path. The sole global
++                            # query is the last token, so every valid KV is visible.
++                            # A compressed 2048 causal mask is not valid on this path.
++                            single_global = use_global_sink_fia and q_len == 1
+                             result, _ = torch_npu.npu_fused_infer_attention_score_v2(
+                                 query=q[None, q_len_offset : q_len_offset + q_len],
+                                 key=k_cache.view(
+@@ -2689,21 +2753,39 @@ class AscendAttnBackend(AttentionBackend):
+                                 block_size=self.page_size,
+                                 actual_seq_qlen=[q_len],
+                                 actual_seq_kvlen=[total_kv_len],
+-                                atten_mask=self.fia_mask.unsqueeze(0),
+-                                sparse_mode=4,
++                                atten_mask=None if single_global else self.fia_mask.unsqueeze(0),
++                                sparse_mode=0 if single_global else (3 if use_global_sink_fia else 4),
+                                 softmax_scale=layer.scaling,
+-                                pre_tokens=layer.sliding_window_size,
++                                pre_tokens=FULL_ATTENTION_WINDOW if use_global_sink_fia else layer.sliding_window_size,
+                                 next_tokens=0,
++                                **({"learnable_sink": sinks} if use_global_sink_fia else {}),
+                             )
+-                            attn_out[q_len_offset : q_len_offset + q_len] = result[0]
++                            if use_global_sink_fia and not getattr(self, "_genrm_global_sink_fia_reported", False):
++                                logger.info("GenRM BF16 global sink FIA prefill executed")
++                                self._genrm_global_sink_fia_reported = True
++                            if unpadded_global:
++                                parts.append(result[0])
++                            else:
++                                attn_out[q_len_offset : q_len_offset + q_len] = result[0]
+                             q_len_offset += q_len
+
++                        if unpadded_global:
++                            attn_out = parts[0] if len(parts) == 1 else torch.cat(parts)
++                            if not getattr(self, "_genrm_host_lens_reported", False):
++                                logger.info("GenRM cached global prefill lengths and unpadded output executed")
++                                self._genrm_host_lens_reported = True
+                         attn_out = attn_out.view(
+                             -1, layer.tp_q_head_num * layer.v_head_dim
+                         )
+
+                 else:
+-                    attn_out = attention_sinks_prefill(
++                    if get_bool_env_var("SGLANG_GENRM_TILE_PREFILL", "False"):
++                        from .genrm_tile_prefill import attention_sinks_prefill as run_prefill
++                        tile_args = {"max_query_length": max(forward_batch.extend_seq_lens_cpu)}
++                    else:
++                        run_prefill = attention_sinks_prefill
++                        tile_args = {}
++                    attn_out = run_prefill(
+                         q,
+                         k_cache,
+                         v_cache,
+@@ -2715,6 +2797,7 @@ class AscendAttnBackend(AttentionBackend):
+                         layer.sliding_window_size,
+                         layer.tp_q_head_num,
+                         layer.tp_k_head_num,
++                        **tile_args,
+                     )
+                 return attn_out
+
+@@ -3979,6 +4062,19 @@ class AscendAttnBackend(AttentionBackend):
+                 )
+             return attn_output
+
++    def _use_genrm_split_decode(self, layer, q, sinks):
++        return (
++            self.genrm_split_decode
++            and sinks is not None
++            and layer.sliding_window_size == -1
++            and layer.qk_head_dim == layer.v_head_dim == 64
++            and layer.tp_q_head_num == 8
++            and layer.tp_k_head_num == layer.tp_v_head_num == 1
++            and layer.scaling == 0.125
++            and q.dtype == torch.bfloat16
++            and q.numel() in (512, 1024, 2048)
++        )
++
+     def forward_decode_graph(
+         self,
+         q: torch.Tensor,
+@@ -4122,18 +4218,29 @@ class AscendAttnBackend(AttentionBackend):
+             else:
+                 k_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
+                 v_cache = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
+-                attn_out = attention_sinks(
+-                    q,
+-                    k_cache,
+-                    v_cache,
+-                    sinks,
+-                    block_tables,
+-                    self.forward_metadata.seq_lens,
+-                    layer.scaling,
+-                    layer.sliding_window_size,
+-                    layer.tp_q_head_num,
+-                    layer.tp_k_head_num,
+-                )
++                if self._use_genrm_split_decode(layer, q, sinks):
++                    from .genrm_decode_split import decode
++
++                    attn_out = decode(
++                        q.reshape(-1, 512), k_cache, v_cache, sinks,
++                        block_tables, self.forward_metadata.seq_lens,
++                    )
++                    if not getattr(self, "_genrm_split_decode_seen", False):
++                        logger.info("GenRM four-part global BF16 decode executed")
++                        self._genrm_split_decode_seen = True
++                else:
++                    attn_out = attention_sinks(
++                        q,
++                        k_cache,
++                        v_cache,
++                        sinks,
++                        block_tables,
++                        self.forward_metadata.seq_lens,
++                        layer.scaling,
++                        layer.sliding_window_size,
++                        layer.tp_q_head_num,
++                        layer.tp_k_head_num,
++                    )
+                 return attn_out
+
+         if not self.use_mla:
+@@ -4530,18 +4637,29 @@ class AscendAttnBackend(AttentionBackend):
+                     )
+                     attn_out = attn_out.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+                 else:
+-                    attn_out = attention_sinks(
+-                        q,
+-                        k_cache,
+-                        v_cache,
+-                        sinks,
+-                        block_tables,
+-                        self.forward_metadata.seq_lens,
+-                        layer.scaling,
+-                        layer.sliding_window_size,
+-                        layer.tp_q_head_num,
+-                        layer.tp_k_head_num,
+-                    )
++                    if self._use_genrm_split_decode(layer, q, sinks):
++                        from .genrm_decode_split import decode
++
++                        attn_out = decode(
++                            q.reshape(-1, 512), k_cache, v_cache, sinks,
++                            block_tables, self.forward_metadata.seq_lens,
++                        )
++                        if not getattr(self, "_genrm_split_decode_seen", False):
++                            logger.info("GenRM four-part global BF16 decode executed")
++                            self._genrm_split_decode_seen = True
++                    else:
++                        attn_out = attention_sinks(
++                            q,
++                            k_cache,
++                            v_cache,
++                            sinks,
++                            block_tables,
++                            self.forward_metadata.seq_lens,
++                            layer.scaling,
++                            layer.sliding_window_size,
++                            layer.tp_q_head_num,
++                            layer.tp_k_head_num,
++                        )
+                 return attn_out
+
+             if self.use_fia:
+diff --git a/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py b/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
+index f94fce7ab5..22fd07edf8 100644
+--- a/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
++++ b/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
+@@ -2351,8 +2351,7 @@ class LowRatioCompressAscendBackendMixin:
+         if ratio == 1:
+             # Ratio 1 has no fused compressor: row i is token i, so mask in
+             # place instead of compacting to keep the row order.
+-            pos_row = pos_values.clone()
+-            pos_row.masked_fill_(~keep, 0)
++            pos_row = torch.where(keep, pos_values, torch.zeros_like(pos_values))
+             slot_row = slot_values.to(torch.int32)
+             slot_row.masked_fill_(~keep, self._DSV41_SLOT_SKIP)
+         else:
+@@ -3585,7 +3584,10 @@ class DeepseekV4AscendAttnBackend(
+                 dst.fill_(fill)
+             return
+
+-        ranks = torch.cumsum(keep.to(torch.int64), dim=0) - 1
++        # Each entry is a boolean and this vector spans at most one
++        # scheduling batch. Accumulate counts on AI Core, then widen the
++        # result to retain int64 scatter indices on 910C.
++        ranks = torch.cumsum(keep.to(torch.int32), dim=0, dtype=torch.int32).long() - 1
+         in_bounds = keep & (ranks < dst.numel())
+         safe_ranks = ranks.clamp(min=0, max=dst.numel() - 1)
+         compact_values = torch.where(
+@@ -3599,7 +3601,7 @@ class DeepseekV4AscendAttnBackend(
+             # on device.
+             kept = in_bounds.to(torch.int64).sum()
+             tail = torch.arange(dst.numel(), device=dst.device) >= kept
+-            dst.masked_fill_(tail, fill)
++            dst.copy_(torch.where(tail, torch.full_like(dst, fill), dst))
+
+     def _build_dsv4_graph_replay_ctx(self, forward_batch: ForwardBatch):
+         graph_mode = forward_batch.forward_mode
+diff --git a/python/sglang/srt/hardware_backend/npu/attention/ascend_hybrid_linear_attn_backend.py b/python/sglang/srt/hardware_backend/npu/attention/ascend_hybrid_linear_attn_backend.py
+index bcb3d6c..b0b305d 100644
+--- a/python/sglang/srt/hardware_backend/npu/attention/ascend_hybrid_linear_attn_backend.py
++++ b/python/sglang/srt/hardware_backend/npu/attention/ascend_hybrid_linear_attn_backend.py
+@@ -13,6 +13,7 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+     HybridLinearAttnBackend,
+     MambaAttnBackendBase,
+ )
++from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
+ from sglang.srt.layers.attention.mamba.mamba2_metadata import (
+     ForwardMetadata,
+ )
+@@ -278,7 +279,6 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
+         - index_select kernel launches
+         - nonzero kernel launches
+         """
+-        del req_pool_indices  # accepted for hook parity
+         request_number = last_correct_step_indices.shape[0]
+
+         if state_slots is None:
+@@ -350,7 +350,16 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
+                 draft_token_num,
+             )
+
+-        return
++        src_indices_raw = None
++        if pp_spec_stable_rows_enabled() and req_pool_indices is not None:
++            src_indices_raw = req_pool_indices[:request_number]
++        self._update_ple_state_after_mtp_verify(
++            state_indices_tensor,
++            last_correct_step_indices,
++            mamba_track_indices,
++            mamba_steps_to_track,
++            src_indices_raw,
++        )
+
+     def update_verify_buffers_to_fill_after_draft(
+         self, spec_info: SpecInput, cuda_graph_bs: Optional[int]
+diff --git a/python/sglang/srt/hardware_backend/npu/attention/genrm_decode_split.py b/python/sglang/srt/hardware_backend/npu/attention/genrm_decode_split.py
+new file mode 100644
+index 0000000..f76a5f2
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/attention/genrm_decode_split.py
+@@ -0,0 +1,78 @@
++"""Four-way paged BF16 decode for GenRM attention with learned sinks."""
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _partials(q, keys, values, sinks, table, lengths, maxima, weights, numerators,
++              stride_table: tl.constexpr, table_width: tl.constexpr, scale: tl.constexpr, heads: tl.constexpr,
++              dim: tl.constexpr, page: tl.constexpr, splits: tl.constexpr):
++    seq = tl.program_id(0)
++    part = tl.program_id(1)
++    rows = tl.arange(0, heads)
++    cols = tl.arange(0, dim)
++    offsets = tl.arange(0, page)
++    length = tl.load(lengths + seq)
++    pages = tl.minimum(tl.cdiv(length, page), table_width)
++    span = tl.cdiv(pages, splits)
++    hi = tl.minimum((part + 1) * span, pages)
++    sink = tl.load(sinks + rows).to(tl.float32)
++    peak = sink
++    mass = tl.full((heads,), 0., tl.float32)
++    acc = tl.full((heads, dim), 0., tl.float32)
++    q_tile = tl.load(q + (seq * heads + rows[:, None]) * dim + cols[None, :]).to(tl.float32)
++    for p in range(part * span, hi):
++        physical = tl.load(table + seq.to(tl.int64) * stride_table + p).to(tl.int64)
++        live = p * page + offsets < length
++        kv = (physical * page + offsets[:, None]) * dim + cols[None, :]
++        k = tl.load(keys + kv, mask=live[:, None], other=0.).to(tl.float32)
++        v = tl.load(values + kv, mask=live[:, None], other=0.).to(tl.float32)
++        score = tl.dot(q_tile, tl.trans(k, (1, 0))) * scale
++        score = tl.where(live[None, :], score, -float("inf"))
++        nxt = tl.maximum(peak, tl.max(score, 1))
++        prior = tl.exp(peak - nxt)
++        prob = tl.exp(score - nxt[:, None])
++        acc = acc * prior[:, None] + tl.dot(prob, v)
++        mass = mass * prior + tl.sum(prob, 1)
++        peak = nxt
++    index = (seq * heads + rows) * splits + part
++    tl.store(maxima + index, peak)
++    tl.store(weights + index, mass)
++    tl.store(numerators + index[:, None] * dim + cols[None, :], acc)
++
++@triton.jit
++def _combine(sinks, maxima, weights, numerators, out, dim: tl.constexpr,
++             heads: tl.constexpr, splits: tl.constexpr):
++    seq_head = tl.program_id(0)
++    part = tl.arange(0, splits)
++    cols = tl.arange(0, dim)
++    index = seq_head * splits + part
++    peaks = tl.load(maxima + index)
++    top = tl.max(peaks, 0)
++    coeff = tl.exp(peaks - top)
++    total = tl.sum(tl.load(weights + index) * coeff, 0)
++    total += tl.exp(tl.load(sinks + seq_head % heads) - top)
++    nums = tl.load(numerators + index[:, None] * dim + cols[None, :])
++    value = tl.sum(nums * coeff[:, None], 0) / total
++    tl.store(out + seq_head * dim + cols, value.to(out.type.element_ty))
++
++
++def decode(q, k, v, sinks, table, lens):
++    if table.ndim != 2 or table.stride(1) != 1:
++        raise ValueError("Expected a 2D block table with contiguous columns")
++    batch = q.size(0)
++    page = k.size(1)
++    assert q.dtype == torch.bfloat16 and k.shape[2:] == (1, 64) and q.size(1) == 512
++    heads, dim, splits = 8, 64, 4
++    shape = (batch, heads, splits)
++    peaks = q.new_empty(shape, dtype=torch.float32)
++    mass = torch.empty_like(peaks)
++    nums = q.new_empty((*shape, dim), dtype=torch.float32)
++    out = torch.empty_like(q)
++    _partials[(batch, splits)](
++        q, k, v, sinks, table, lens, peaks, mass, nums,
++        table.stride(0), table.size(1), dim**-0.5, heads, dim, page, splits,
++    )
++    _combine[(batch * heads,)](sinks, peaks, mass, nums, out, dim, heads, splits)
++    return out
+diff --git a/python/sglang/srt/hardware_backend/npu/attention/genrm_tile_prefill.py b/python/sglang/srt/hardware_backend/npu/attention/genrm_tile_prefill.py
+new file mode 100644
+index 0000000..699454f
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/attention/genrm_tile_prefill.py
+@@ -0,0 +1,169 @@
++import logging
++import torch
++import triton
++import triton.language as tl
++
++@triton.jit(
++    do_not_specialize=["table_width", "table_stride"],
++    do_not_specialize_on_alignment=["table_width", "table_stride"],
++)
++def attention_sinks_prefill_kernel(
++    query,
++    k_cache,
++    v_cache,
++    sinks,
++    attn_out,
++    cum_seq_lens,
++    block_tables,
++    kv_seq_lens,
++    scale,
++    sliding_window_size,
++    q_head_num: tl.constexpr,
++    k_head_num: tl.constexpr,
++    D: tl.constexpr,
++    PAGE_SIZE: tl.constexpr,
++    table_width,
++    table_stride,
++):
++    i_b, i_qh = tl.program_id(0), tl.program_id(1)
++    i_kvh = i_qh // (q_head_num // k_head_num)
++
++    q_end_offset = tl.load(cum_seq_lens + i_b)
++    q_start_offset = 0
++    q_start_offset = q_start_offset.to(q_end_offset.dtype)
++    if i_b > 0:
++        q_start_offset = tl.load(cum_seq_lens + i_b - 1)
++
++    Br: tl.constexpr = 16
++
++    i_s = q_start_offset + tl.program_id(2) * Br
++    if i_s < q_end_offset:
++        total_kv_len = tl.load(kv_seq_lens + i_b)
++        kv_seq_len = total_kv_len + i_s - q_end_offset + 1
++        # The final query tile may have fewer than Br rows.
++        kv_end = tl.minimum(kv_seq_len + Br - 1, total_kv_len)
++        page_num = tl.minimum(tl.cdiv(kv_end, PAGE_SIZE), table_width)
++
++        kv_seq_len_block = kv_seq_len + tl.arange(0, Br)
++
++        start_kv_len = 0
++        start_kv_len_block = tl.zeros([Br], dtype=tl.int32)
++        if sliding_window_size != -1:
++            # SGLang passes the number of prior tokens, excluding the query.
++            width = sliding_window_size + 1
++            start_kv_len = tl.maximum((kv_seq_len - width).to(tl.int32), 0)
++            start_kv_len_block = tl.maximum((kv_seq_len_block - width).to(tl.int32), 0)
++        start_page_num = start_kv_len // PAGE_SIZE
++
++        cur_page_start = i_b.to(tl.int64) * table_stride
++        offset_page = tl.arange(0, PAGE_SIZE)
++        offset_d = tl.arange(0, D)
++
++        sink = tl.load(sinks + i_qh)
++        history_max = tl.zeros([Br], dtype=tl.float32) + sink
++        l = tl.zeros([Br], dtype=tl.float32)
++        acc = tl.zeros([Br, D], dtype=tl.float32)
++
++        offset_q = i_qh * D + offset_d
++        offset_seq = (tl.arange(0, Br) + i_s) * D * q_head_num
++        mask_seq = (tl.arange(0, Br) + i_s) < q_end_offset
++        q = tl.load(
++            query + offset_seq[:, None] + offset_q[None, :], mask=mask_seq[:, None]
++        ).to(tl.float32)
++
++        for page_idx in range(start_page_num, page_num):
++            block_idx = tl.load(block_tables + cur_page_start + page_idx).to(tl.int64)
++            cur_offset_page = page_idx * PAGE_SIZE + offset_page
++            mask_page = (cur_offset_page[None, :] < kv_seq_len_block[:, None]) & (
++                cur_offset_page[None, :] >= start_kv_len_block[:, None]
++            )
++
++            offset_k = (
++                block_idx * PAGE_SIZE * k_head_num * D
++                + offset_page[:, None] * k_head_num * D
++                + i_kvh * D
++                + offset_d[None, :]
++            )
++            # Even zero attention weights propagate NaNs from unused values.
++            live = (cur_offset_page >= start_kv_len) & (cur_offset_page < kv_end)
++            k = tl.load(k_cache + offset_k, mask=live[:, None], other=0.).to(tl.float32)
++            v = tl.load(v_cache + offset_k, mask=live[:, None], other=0.).to(tl.float32)
++
++            k = tl.trans(k, (1, 0))
++            qk = tl.dot(q, k)
++            qk = qk * scale
++            qk = tl.where(mask_page, qk, float("-inf"))
++
++            new_e_max = tl.maximum(tl.max(qk, 1), history_max)
++            re_scale = tl.exp(history_max - new_e_max)
++            p_exp = tl.exp(qk - new_e_max[:, None])
++
++            # Online softmax update
++            l = l * re_scale + tl.sum(p_exp, 1)
++            acc = acc * re_scale[:, None] + tl.dot(p_exp.to(v.dtype), v)
++
++            history_max = new_e_max
++
++        sink = tl.math.exp(sink - history_max)
++        l = l + sink
++        acc = acc / l[:, None]
++        tl.store(
++            attn_out + offset_seq[:, None] + offset_q[None, :],
++            acc.to(attn_out.type.element_ty),
++            mask=mask_seq[:, None],
++        )
++
++
++def attention_sinks_prefill(
++    query,
++    k_cache,
++    v_cache,
++    sinks,
++    seq_lens,
++    block_tables,
++    context_lens,
++    scale,
++    sliding_window_size,
++    q_head_num,
++    k_head_num,
++    *, max_query_length,
++):
++    if not getattr(attention_sinks_prefill, "_announced", False):
++        logging.getLogger(__name__).info("GenRM tile-parallel BF16 prefill active")
++        attention_sinks_prefill._announced = True
++    if block_tables.ndim != 2 or block_tables.stride(1) != 1:
++        raise ValueError("Expected a 2D block table with contiguous columns")
++    S = query.shape[0]
++    D = query.shape[-1] // q_head_num
++    PAGE_SIZE = k_cache.shape[1]
++    v_head_dim = v_cache.shape[-1]
++    attn_output = torch.zeros(
++        (S, q_head_num, v_head_dim),
++        dtype=query.dtype,
++        device=query.device,
++    )
++
++    cum_seq_lens = torch.cumsum(seq_lens, dim=0)
++    B = seq_lens.shape[0]
++
++    grid = (B, q_head_num, triton.cdiv(max_query_length, 16))
++    attention_sinks_prefill_kernel[grid](
++        query,
++        k_cache,
++        v_cache,
++        sinks,
++        attn_output,
++        cum_seq_lens,
++        block_tables,
++        context_lens,
++        scale,
++        sliding_window_size,
++        q_head_num,
++        k_head_num,
++        D,
++        PAGE_SIZE,
++        block_tables.size(1),
++        block_tables.stride(0),
++    )
++
++    return attn_output.reshape(-1, q_head_num * v_head_dim)
+diff --git a/python/sglang/srt/hardware_backend/npu/decode_metadata.py b/python/sglang/srt/hardware_backend/npu/decode_metadata.py
+new file mode 100644
+index 0000000..cfddbdd
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/decode_metadata.py
+@@ -0,0 +1,27 @@
++"""Avoid full NPU prefix scans for one DP offset and for decode page assignment."""
++
++import torch
++
++
++def dp_offset(counts: torch.Tensor, rank: int) -> torch.Tensor:
++    if rank == 0:
++        return torch.zeros_like(counts[0], dtype=torch.int64)
++    # Only the prefix preceding this rank contributes to its offset.
++    return counts[:rank].sum(dtype=torch.int32).to(torch.int64)
++
++
++def decode_page_slots(
++    seq_lens_cpu: torch.Tensor,
++    last_loc: torch.Tensor,
++    free_pages: torch.Tensor,
++    page_size: int,
++    num_new_pages: int,
++) -> torch.Tensor:
++    if not num_new_pages:
++        return last_loc + 1
++    starts = (seq_lens_cpu % page_size == 1).to(torch.int64)
++    # Clamp inactive rows to a valid index before the unconditional gather.
++    rank = (starts.cumsum(0) - starts).clamp_max_(num_new_pages - 1)
++    need = starts.to(device=last_loc.device, non_blocking=True)
++    dst = rank.to(device=last_loc.device, non_blocking=True)
++    return torch.where(need.bool(), free_pages[dst] * page_size, last_loc + 1)
+diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_mhc.py b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_mhc.py
+index 22936a6306..012e719245 100644
+--- a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_mhc.py
++++ b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_mhc.py
+@@ -1,8 +1,24 @@
+-"""A3 DSV4.1 residual mixing after a sublayer."""
++"""A3 DSV4.1 residual mixing before and after a sublayer."""
+
+ from __future__ import annotations
+
+ import torch
++import triton
++import triton.language as tl
++
++from sglang.srt.hardware_backend.npu.fastpaths import use_dsv41_fastpath
++
++
++@triton.jit
++def _post_epilogue(X, MIXED, POST, OUT, TILE: tl.constexpr):
++    block = tl.program_id(0)
++    row = block // (5120 // TILE)
++    col = block % (5120 // TILE) * TILE + tl.arange(0, TILE)
++    x = tl.load(X + row * 5120 + col).to(tl.float32)
++    for j in tl.static_range(4):
++        offset = (row * 4 + j) * 5120 + col
++        result = tl.load(MIXED + offset) + tl.load(POST + row * 4 + j) * x
++        tl.store(OUT + offset, result.to(tl.bfloat16))
+
+
+ def post_torch(
+@@ -12,7 +28,84 @@ def post_torch(
+     comb: torch.Tensor,
+ ) -> torch.Tensor:
+     """Accumulate residual mixing and the sublayer output in FP32."""
++    if (
++        use_dsv41_fastpath(x)
++        and x.ndim == 2
++        and x.shape[1] == 5120
++        and 0 < x.shape[0] <= 2048
++        and residual.shape == (x.shape[0], 4, 5120)
++        and post_mix.shape == (x.shape[0], 4)
++        and comb.shape == (x.shape[0], 4, 4)
++        and x.dtype == residual.dtype == torch.bfloat16
++        and post_mix.dtype == comb.dtype == torch.float32
++        and x.device == residual.device == post_mix.device == comb.device
++        and x.is_contiguous()
++        and residual.is_contiguous()
++        and post_mix.is_contiguous()
++        and comb.is_contiguous()
++    ):
++        # Keep the original FP32 BMM accumulation order for BF16 parity.
++        mixed = torch.bmm(comb.transpose(1, 2), residual.float())
++        out = torch.empty_like(residual)
++        _post_epilogue[(x.shape[0] * 5,)](x, mixed, post_mix, out, TILE=1024)
++        return out
+     return (
+         torch.bmm(comb.float().transpose(1, 2), residual.float())
+         + post_mix.float().unsqueeze(-1) * x.float().unsqueeze(1)
+     ).to(x.dtype)
++
++
++def pre_a3(
++    x: torch.Tensor,
++    fn: torch.Tensor,
++    scale: torch.Tensor,
++    base: torch.Tensor,
++    hc_mult: int,
++    sinkhorn_iters: int,
++    hc_eps: float,
++    rms_norm_eps: float,
++    *,
++    pre_mix: torch.Tensor,
++    return_pre: bool,
++):
++    """Project in FP32, then normalize using the SGLang Sinkhorn kernel."""
++    if (
++        not return_pre
++        or x.ndim != 3
++        or x.shape[0] == 0
++        or x.dtype not in (torch.bfloat16, torch.float32)
++        or hc_mult != 4
++        or x.shape[1] != 4
++        or pre_mix is None
++        or pre_mix.shape != x.shape[:-1]
++        or pre_mix.dtype != torch.float32
++        or pre_mix.device != x.device
++        or sinkhorn_iters != 20
++    ):
++        from sgl_kernel_npu.operators.hyper_conn import mhc_pre_dpskv4
++
++        return mhc_pre_dpskv4(
++            x,
++            fn,
++            scale,
++            base,
++            hc_mult,
++            sinkhorn_iters,
++            hc_eps,
++            rms_norm_eps,
++            pre_mix=pre_mix,
++            return_pre=return_pre,
++            impl="torch_native",
++        )
++    from sglang.kernels.ops.layernorm.mhc import _hc_split_sinkhorn_triton
++
++    flat = x.flatten(1).float()
++    mixes = torch.nn.functional.linear(flat, fn.float()) * torch.rsqrt(
++        flat.square().mean(-1, keepdim=True) + rms_norm_eps
++    )
++    pre, post, comb = _hc_split_sinkhorn_triton(
++        mixes.unsqueeze(1), scale, base, hc_mult, sinkhorn_iters, hc_eps
++    )
++    # Use the incoming mix for this layer. The new pre value is for the next one.
++    y = (x.float() * pre_mix.unsqueeze(-1)).sum(1).to(x.dtype)
++    return y, post.squeeze(1), comb.squeeze(1), pre.squeeze(1)
+diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_rope.py b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_rope.py
+index 15bf0c7..96e8a0c 100644
+--- a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_rope.py
++++ b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_rope.py
+@@ -12,6 +12,20 @@ from typing import Optional
+ 
+ import torch
+ 
++from sglang.srt.hardware_backend.npu.fastpaths import use_dsv41_fastpath
++
++
++def _rotate_tail_(
++    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, start: int
++) -> None:
++    import torch_npu
++
++    tail = x[..., start : start + 64]
++    rotated = torch_npu.npu_rotary_mul(
++        tail.unsqueeze(1).contiguous(), cos, sin, rotary_mode="interleave"
++    )
++    tail.copy_(rotated.squeeze(1))
++
+ 
+ class Dsv4NpuRoPE:
+     """Interleaved cos/sin tables, layout [c0,c0,c1,c1,...] / [s0,s0,s1,s1,...]."""
+@@ -160,14 +174,44 @@ class Dsv4NpuRoPE:
+         # kv_rope: [T, 1, head_dim] or None. Prefer the NPU kernel: torch accumulates
+         # bf16 muls in bf16 while the kernel uses fp32; drift compounds and flips argmax.
+         rope_dim = cos4.shape[-1]
++        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
++
++        arch35 = is_npu_arch35()
++        fast = not arch35 and use_dsv41_fastpath(q_rope)
++        if (
++            fast
++            and q_rope.ndim == 3
++            and q_rope.shape[0] > 0
++            and rope_dim == 64
++            and qk_nope_dim == 448
++            and q_rope.shape[-1] == 512
++            and q_rope.device == cos4.device == sin4.device
++            and q_rope.dtype == cos4.dtype == sin4.dtype == torch.bfloat16
++            and cos4.shape == sin4.shape == (q_rope.shape[0], 1, 1, 64)
++            and (
++                kv_rope is None
++                or (
++                    kv_rope.shape == (q_rope.shape[0], 1, 512)
++                    and kv_rope.device == q_rope.device
++                    and kv_rope.dtype == q_rope.dtype
++                )
++            )
++        ):
++            _rotate_tail_(q_rope, cos4, sin4, qk_nope_dim)
++            if kv_rope is not None:
++                _rotate_tail_(kv_rope, cos4, sin4, qk_nope_dim)
++            return
+         from sgl_kernel_npu.operators.rope import inplace_partial_rotary_mul
+ 
++        options = {"impl": "auto" if arch35 else "torch_native"}
++
+         inplace_partial_rotary_mul(
+             q_rope.unsqueeze(1),
+             cos4,
+             sin4,
+             rotary_mode="interleave",
+             partial_slice=[qk_nope_dim, qk_nope_dim + rope_dim],
++            **options,
+         )
+         if kv_rope is not None:
+             if kv_rope.dim() == 3:
+@@ -180,6 +224,7 @@ class Dsv4NpuRoPE:
+                 sin4,
+                 rotary_mode="interleave",
+                 partial_slice=[qk_nope_dim, qk_nope_dim + rope_dim],
++                **options,
+             )
+ 
+ 
+diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/engram.py b/python/sglang/srt/hardware_backend/npu/dsv4/engram.py
+new file mode 100644
+index 0000000000..53df98344a
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/dsv4/engram.py
+@@ -0,0 +1,64 @@
++"""ModelSlim Engram gathering after ownership and local indices are resolved."""
++
++import torch
++import triton
++import triton.language as tl
++
++
++def decode_e8m0(raw: torch.Tensor) -> torch.Tensor:
++    # The largest product 255 * 2**23 fits in int32. Preserve the zero-code subnormal.
++    exps = raw.to(torch.int32)
++    return (exps * 8388608).view(torch.float32).masked_fill(exps == 0, 2.0**-127)
++
++
++def gather_int8(
++    local: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor
++) -> tuple[torch.Tensor, torch.Tensor]:
++    idx = local.reshape(-1)
++    w = torch.index_select(weight, 0, idx).view(*local.shape, weight.shape[-1])
++    s = torch.index_select(scale, 0, idx).view(*local.shape, scale.shape[-1])
++    return w, decode_e8m0(s)
++
++
++@triton.jit
++def _owned_rows_kernel(IDS, W, SCALE, OUT, N, START, ROWS, CORES: tl.constexpr):
++    col = tl.arange(0, 256)
++    group = tl.arange(0, 8)
++    for i in range(tl.program_id(0), N, CORES):
++        # The 256-byte rows can start more than 4 GiB into a shard.
++        row = tl.load(IDS + i).to(tl.int64) - START
++        if (row >= 0) & (row < ROWS):
++            w = tl.load(W + row * 256 + col).to(tl.float32)
++            e = tl.load(SCALE + row * 8 + group).to(tl.int32)
++            scale = (e << 23).to(tl.float32, bitcast=True)
++            # E8M0 code 0 represents 2**-127, as in decode_e8m0.
++            scale = tl.where(e == 0, 5.877471754111438e-39, scale)
++            x = tl.reshape(w, (8, 32)) * scale[:, None]
++            tl.store(OUT + i * 256 + col, tl.reshape(x, (256,)).to(tl.bfloat16))
++        else:
++            tl.store(OUT + i * 256 + col, tl.full((256,), 0, tl.bfloat16))
++
++
++def owned_rows_int8(ids, weight, scale, start):
++    """Return this rank's BF16 rows, or None for the generic lookup."""
++    if not (
++        ids.ndim == 2
++        and ids.shape[1] == 24
++        and 24576 <= ids.numel() <= 1048576
++        and ids.dtype == torch.int64
++        and weight.dtype == torch.int8
++        and scale.dtype == torch.uint8
++        and weight.ndim == 2
++        and weight.shape[1] == 256
++        and scale.shape == (weight.shape[0], 8)
++        and 0 < weight.shape[0] < (1 << 29)
++        and 0 <= start < (1 << 31)
++        and ids.device == weight.device == scale.device
++        and ids.is_contiguous()
++        and weight.is_contiguous()
++        and scale.is_contiguous()
++    ):
++        return None
++    out = torch.empty((*ids.shape, 256), dtype=torch.bfloat16, device=ids.device)
++    _owned_rows_kernel[(48,)](ids, weight, scale, out, ids.numel(), start, weight.shape[0], 48)
++    return out
+diff --git a/python/sglang/srt/hardware_backend/npu/fastpaths.py b/python/sglang/srt/hardware_backend/npu/fastpaths.py
+new file mode 100644
+index 0000000..3297d3b
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/fastpaths.py
+@@ -0,0 +1,30 @@
++"""Opt-in NPU fast paths. Keep hardware discovery out of module imports."""
++
++from functools import lru_cache
++
++from sglang.srt.environ import envs
++
++# The environment belongs to this engine process and is fixed at startup.
++_model = envs.SGLANG_NPU_DSV41_FASTPATH.get()
++_decode = envs.SGLANG_NPU_DECODE_FASTPATH.get()
++_buffers = envs.SGLANG_NPU_OFFLOAD_STATIC_BUFFERS.get()
++
++
++@lru_cache(maxsize=1)
++def _arch22() -> bool:
++    # The backend caches this query. Do not probe ACL for other platforms.
++    from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
++
++    return is_npu_arch22()
++
++
++def use_dsv41_fastpath(tensor) -> bool:
++    return _model and tensor.device.type == "npu" and _arch22()
++
++
++def use_decode_fastpath(tensor) -> bool:
++    return _decode and tensor.device.type == "npu" and _arch22()
++
++
++def offload_static_buffers() -> bool:
++    return _buffers and _arch22()
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/activation.py b/python/sglang/srt/hardware_backend/npu/moe/activation.py
+index 7743d2d..9eb0a9f 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/activation.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/activation.py
+@@ -4,6 +4,7 @@ from typing import Any, Optional, Tuple
+ import torch
+ import torch.nn.functional as F
+
++from sglang.srt.hardware_backend.npu.fastpaths import use_dsv41_fastpath
+ from sglang.srt.distributed.communication_op import (
+     tensor_model_parallel_all_gather,
+ )
+@@ -48,6 +49,36 @@ def _clipped_swiglu_quant(
+     group_list_type: int = 1,
+ ):
+     """A3 DSV4 W8A8: clip before SiLU, then quantize each row for GMM2."""
++    if (
++        use_dsv41_fastpath(hidden_states)
++        and hidden_states.dtype == torch.bfloat16
++        and hidden_states.is_contiguous()
++        and hidden_states.ndim in (2, 3)
++        and hidden_states.size(-1) == 4608
++        and hidden_states.numel() > 0
++        and isinstance(limit, (int, float))
++        and float(limit) == 10.0
++        and (
++            group_list is None
++            or (
++                group_list.is_contiguous()
++                and group_list.ndim == 1
++                and 0 < group_list.numel() <= 256
++                and (
++                    hidden_states.ndim == 2
++                    or group_list.numel() == hidden_states.size(0)
++                )
++                and group_list_type in (0, 1)
++                and group_list.dtype in (torch.int32, torch.int64)
++                and group_list.device == hidden_states.device
++            )
++        )
++    ):
++        from sglang.srt.hardware_backend.npu.moe.clipped_swiglu import (
++            clipped_swiglu_quant,
++        )
++
++        return clipped_swiglu_quant(hidden_states, limit, group_list, group_list_type)
+     if group_list is not None:
+         if group_list_type not in (0, 1):
+             raise ValueError("group_list_type must be cumulative (0) or counts (1)")
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/clipped_swiglu.py b/python/sglang/srt/hardware_backend/npu/moe/clipped_swiglu.py
+new file mode 100644
+index 0000000..aca4531
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/moe/clipped_swiglu.py
+@@ -0,0 +1,84 @@
++"""A3 clipped SwiGLU with FP32 dynamic INT8 quantization and expert padding masks."""
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _a3_clipped_row(
++    X, COUNTS, Q, S, N, ROWS_PER_EXPERT, WIDTH: tl.constexpr, LIMIT: tl.constexpr,
++    GROUP_MODE: tl.constexpr, EXPERT_LAYOUT: tl.constexpr,
++    NG: tl.constexpr, BG: tl.constexpr, CORES: tl.constexpr,
++):
++    # SGLang encodes group sizes as cumulative ends (0) or individual counts (1).
++    # Mode 2 is the unpadded case without a group tensor.
++    if GROUP_MODE == 2:
++        valid_n = N
++    elif GROUP_MODE == 0:
++        valid_n = tl.load(COUNTS + NG - 1).to(tl.int32)
++    else:
++        ge = tl.arange(0, BG)
++        valid_n = tl.sum(tl.load(COUNTS + ge, ge < NG, other=0).to(tl.int32), 0)
++    cols = tl.arange(0, WIDTH)
++    pid = tl.program_id(0)
++    for row in range(pid, N, CORES):
++        if EXPERT_LAYOUT:
++            expert = row // ROWS_PER_EXPERT
++            take = tl.load(COUNTS + expert).to(tl.int32)
++            if GROUP_MODE == 0:
++                prior = tl.load(COUNTS + tl.maximum(expert - 1, 0)).to(tl.int32)
++                take = take - tl.where(expert > 0, prior, 0)
++            valid = row % ROWS_PER_EXPERT < take
++        else:
++            valid = row < valid_n
++        row_offset = row.to(tl.int64) * WIDTH
++        if valid:
++            off = row_offset * 2 + cols
++            g = tl.load(X + off).to(tl.float32)
++            u = tl.load(X + off + WIDTH).to(tl.float32)
++            g = tl.minimum(g, LIMIT)
++            u = tl.maximum(tl.minimum(u, LIMIT), -LIMIT)
++            v = (g * tl.sigmoid(g)) * u
++            scale = tl.maximum(tl.max(tl.abs(v), 0) / 127.0, 1e-30)
++            y = tl.floor(v / scale + 0.5)
++            y = tl.maximum(tl.minimum(y, 127.0), -128.0)
++            tl.store(Q + row_offset + cols, y.to(tl.int8))
++            tl.store(S + row, scale)
++        else:
++            tl.store(Q + row_offset + cols, tl.full((WIDTH,), 0, tl.int8))
++            tl.store(S + row, 1e-30)
++
++
++def clipped_swiglu_quant(
++    x: torch.Tensor, limit: float, groups: torch.Tensor | None = None, mode: int = 1
++) -> tuple[torch.Tensor, torch.Tensor]:
++    assert x.is_contiguous() and x.shape[-1] == 4608
++    width = x.shape[-1] // 2
++    n = x.numel() // (2 * width)
++    s = torch.empty(x.shape[:-1], device=x.device, dtype=torch.float32)
++    q = torch.empty((*x.shape[:-1], width), device=x.device, dtype=torch.int8)
++    if not n:
++        return q, s
++    ne = groups.numel() if groups is not None else 0
++    if groups is not None:
++        assert groups.is_contiguous() and ne > 0 and mode in [0, 1]
++    if x.ndim == 3 and groups is not None:
++        assert ne == x.shape[0]
++    cores = 48
++    _a3_clipped_row[(cores,)](
++        x,
++        groups if ne else q,
++        q,
++        s,
++        n,
++        x.shape[-2],
++        width,
++        float(limit),
++        mode if ne else 2,
++        x.ndim == 3 and ne > 0,
++        ne,
++        max(16, triton.next_power_of_2(max(ne, 1))),
++        cores,
++    )
++    return q, s
 diff --git a/python/sglang/srt/hardware_backend/npu/quantization/moe_methods.py b/python/sglang/srt/hardware_backend/npu/quantization/moe_methods.py
-index 8b7427c6d4..300ca1eb48 100644
+index f0159d5..ecd2a7a 100644
 --- a/python/sglang/srt/hardware_backend/npu/quantization/moe_methods.py
 +++ b/python/sglang/srt/hardware_backend/npu/quantization/moe_methods.py
-@@ -1012,7 +1012,10 @@ class NPUUnquantMoEMethod(_NPUMoEMethodBase):
-         self._validate_weight_prefix(layer, weight_prefix)
-
-         weight: torch.Tensor = getattr(layer, f"{weight_prefix}_weight")
--        weight.data = npu_format_cast(weight)
-+        # Unquant GMM consumes ND-contiguous expert weights.  The FRACTAL_NZ
-+        # re-layout corrupts the values read by the GMM2 raw-pointer path (the
-+        # same issue fixed by the removed NPU unquant format-cast hunk).
-+        weight.data = weight.data.contiguous()
-
+@@ -5,7 +5,7 @@ import torch
+ from torch.nn.parameter import Parameter
+ 
+ from sglang.srt.environ import envs
+-from sglang.srt.hardware_backend.npu.utils import npu_format_cast
++from sglang.srt.hardware_backend.npu.utils import is_ascend_950, npu_format_cast
+ from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
+ 
+ if TYPE_CHECKING:
+@@ -1033,7 +1033,15 @@ class NPUUnquantMoEMethod(_NPUMoEMethodBase):
+             # fused_op owns the per-expert list; the grouped-matmul copy is dead.
+             release_mega_moe_stacked_weight(layer, weight_prefix)
+         else:
+-            weight.data = npu_format_cast(weight)
++            # Default to ND. Repacking an existing NZ parameter breaks graph addresses.
++            if envs.SGLANG_NPU_BF16_MOE_NZ.get() and not is_ascend_950():
++                if not getattr(weight, "_sglang_npu_fractal_nz", False):
++                    casted = npu_format_cast(weight)
++                    if casted is not weight:
++                        weight.data = casted
++                        weight._sglang_npu_fractal_nz = True
++            else:
++                weight.data = weight.data.contiguous()
+ 
          if weight_prefix == "w13":
              self._set_moe_dispatch_dtype(layer, "bf16")
+diff --git a/python/sglang/srt/hardware_backend/npu/sleep_comm.py b/python/sglang/srt/hardware_backend/npu/sleep_comm.py
+new file mode 100644
+index 0000000..bee8932
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/sleep_comm.py
+@@ -0,0 +1,731 @@
++"""NPU ``comm`` memory tag: release/resume of the device HCCL communication
++domains.
++
++Every ``GroupCoordinator.device_group`` holds an HCCL comm with hundreds of MiB
++of device buffers that are not torch allocations, so they are freed with
++``reinit_process_group(pg, rebuild_link=True)``: the comm dies, the
++ProcessGroup object stays alive (so cached ``device_group`` references remain
++valid) and resume rebuilds the comm eagerly.
++
++Ordering: release drops the captured graphs before destroying the comms, resume
++rebuilds the comms before recapturing the graphs.  Every step is collective, so
++all ranks walk the same groups in the same order.
++"""
++
++from __future__ import annotations
++
++import gc
++import logging
++import os
++import sys
++from typing import Any, List, Optional, Sequence, Tuple
++
++import torch
++import torch.distributed
++
++from sglang.srt.constants import (
++    GPU_MEMORY_TYPE_KV_CACHE,
++    GPU_MEMORY_TYPE_WEIGHTS,
++)
++from sglang.srt.utils.sleep_comm import GPU_MEMORY_TYPE_COMM, SleepCommBackend
++
++logger = logging.getLogger(__name__)
++
++_GIB = 1 << 30
++
++# Graph runners owned by a ModelRunner. Both capture collectives on the device
++# group of the parallel group they run in.
++_MODEL_RUNNER_GRAPH_ATTRS = ("prefill_cuda_graph_runner", "decode_cuda_graph_runner")
++# Spec workers keep their own draft graph runners on the worker object.
++_SPEC_WORKER_GRAPH_ATTRS = (
++    "cuda_graph_runner",
++    "cuda_graph_runner_for_draft_extend",
++    # UNO keeps the draft decode runner it installs on the model runner.
++    "_uno_draft_cuda_graph_runner",
++)
++# Per-shape buffers a ViT graph runner caches next to its graphs.
++_VIT_GRAPH_CACHE_ATTRS = ("block_output", "block_input", "block_ws", "sin_cos_ws")
++# Per-step graph runners held by an adaptive spec controller.
++_ADAPTIVE_STATE_GRAPH_ATTRS = (
++    "cuda_graph_runner",
++    "target_graph_runner",
++    "cuda_graph_runner_for_draft_extend",
++)
++# Sort key for the default process group, which is not a GroupCoordinator.
++_DEFAULT_GROUP_NAME = "!default"
++
++# Names of the groups whose comm this process destroyed; resume rebuilds only
++# these and leaves every other group as lazy as it was before the sleep.
++_DESTROYED_GROUP_NAMES: List[str] = []
++
++# Whether this torch_npu can probe for an existing comm without creating one.
++_COMM_PROBE_SUPPORTED: bool = True
++
++
++def _device_group_backend(pg: torch.distributed.ProcessGroup) -> Optional[Any]:
++    """The NPU backend of ``pg`` when it is HCCL, else None."""
++    try:
++        if "hccl" not in torch.distributed.get_backend(pg):
++            return None
++        return pg._get_backend(torch.device("npu"))
++    except Exception:  # noqa: BLE001 - not every registered PG is usable here
++        logger.debug(
++            "[sleep-comm] skipping process group %s: cannot resolve its NPU backend.",
++            pg,
++            exc_info=True,
++        )
++        return None
++
++
++def _comm_groups() -> List[Tuple[str, torch.distributed.ProcessGroup, Any, Any]]:
++    """Every HCCL process group this process must release, sorted by name.
++
++    Sorted because all ranks must destroy/rebuild the comms in the same order.
++    """
++    from sglang.srt.distributed import parallel_state
++
++    groups: List[Tuple[str, torch.distributed.ProcessGroup, Any, Any]] = []
++    seen = set()
++    for group in parallel_state.get_all_groups():
++        pg = getattr(group, "device_group", None)
++        if pg is None or id(pg) in seen:
++            continue
++        backend = _device_group_backend(pg)
++        if backend is None:
++            continue
++        seen.add(id(pg))
++        groups.append((group.unique_name, pg, backend, group.cpu_group))
++
++    # The default group is created by init_process_group and is separate from
++    # the world coordinator's group, so it holds its own comm.
++    default_pg = _default_group()
++    if default_pg is not None and id(default_pg) not in seen:
++        backend = _device_group_backend(default_pg)
++        if backend is not None:
++            groups.append(
++                (_DEFAULT_GROUP_NAME, default_pg, backend, _world_cpu_group())
++            )
++
++    groups.sort(key=lambda entry: entry[0])
++    return groups
++
++
++def _default_group() -> Optional[torch.distributed.ProcessGroup]:
++    from torch.distributed import distributed_c10d
++
++    if not torch.distributed.is_available() or not torch.distributed.is_initialized():
++        return None
++    return distributed_c10d._get_default_group()
++
++
++def _world_cpu_group() -> torch.distributed.ProcessGroup:
++    from sglang.srt.runtime_context import get_parallel
++
++    return get_parallel().world_group.cpu_group
++
++
++def _signature(
++    groups: Sequence[Tuple[str, torch.distributed.ProcessGroup, Any, Any]],
++) -> List[Tuple[str, int]]:
++    """(name, size) per group; must be identical on every rank."""
++    return [(name, torch.distributed.get_world_size(pg)) for name, pg, _, _ in groups]
++
++
++def _assert_ranks_agree(signature: List[Tuple[str, int]], cpu_group) -> None:
++    """Abort before touching anything if ranks disagree on the group set."""
++    gathered: List[Any] = [None] * torch.distributed.get_world_size(cpu_group)
++    torch.distributed.all_gather_object(gathered, signature, group=cpu_group)
++    if any(other != signature for other in gathered):
++        raise RuntimeError(
++            "[sleep-comm] ranks disagree on the communication-group set to "
++            f"release: {gathered}. Nothing has been modified."
++        )
++
++
++def _barrier(cpu_group, what: str) -> None:
++    logger.debug("[sleep-comm] barrier: %s", what)
++    torch.distributed.barrier(group=cpu_group)
++
++
++def _has_reinit_api() -> bool:
++    """Whether this torch_npu provides the comm-reinit API."""
++    try:
++        from torch_npu.distributed import reinit_process_group
++    except Exception:  # noqa: BLE001 - older/other torch_npu builds
++        return False
++    return callable(reinit_process_group)
++
++
++def _has_live_comm(backend: Any, rank: int) -> bool:
++    """Whether this rank already owns an HCCL comm for the group.
++
++    ``init_comm=False`` only reads the comm cache, so no comm is created.
++    """
++    global _COMM_PROBE_SUPPORTED
++    try:
++        has_comm = bool(backend.get_hccl_comm_name(rank, init_comm=False))
++    except TypeError:
++        _COMM_PROBE_SUPPORTED = False
++        return True
++    _COMM_PROBE_SUPPORTED = True
++    return has_comm
++
++
++def _group_ranks(pg: torch.distributed.ProcessGroup) -> Optional[Tuple[int, ...]]:
++    """Global ranks of ``pg``, or None when the API is unavailable."""
++    try:
++        ranks = torch.distributed.get_process_group_ranks(pg)
++    except Exception:  # noqa: BLE001 - not every registered PG exposes this
++        return None
++    return tuple(ranks) if ranks else None
++
++
++def _assert_group_members_agree(pg: torch.distributed.ProcessGroup, cpu_group) -> None:
++    """Abort when the members of one group disagree about who is in it.
++
++    A (name, size) match is not enough: the rank lists must match too.
++    """
++    ours = _group_ranks(pg)
++    if ours is None:
++        return
++    gathered: List[Any] = [None] * torch.distributed.get_world_size(cpu_group)
++    torch.distributed.all_gather_object(gathered, ours, group=cpu_group)
++    if any(other != ours for other in gathered):
++        raise RuntimeError(
++            "[sleep-comm] ranks disagree about the members of a communication "
++            f"group: {gathered}. Nothing has been modified."
++        )
++
++
++def _synchronize_quietly() -> None:
++    """Sync the device without hiding a later barrier from the callers."""
++    try:
++        torch.npu.synchronize()
++    except Exception:  # noqa: BLE001 - the failure is reported after the barrier
++        logger.warning("[sleep-comm] device synchronize failed.", exc_info=True)
++
++
++def _all_ranks_ok(ok: bool, cpu_group) -> bool:
++    """AND-reduce ``ok`` over ``cpu_group``."""
++    tensor = torch.tensor([1 if ok else 0], dtype=torch.int32)
++    torch.distributed.all_reduce(
++        tensor, op=torch.distributed.ReduceOp.MIN, group=cpu_group
++    )
++    return bool(tensor.item())
++
++
++# --------------------------------------------------------------------------- #
++# Graph lifecycle
++# --------------------------------------------------------------------------- #
++def _cleanup_graph_runner(graph_runner: Any) -> None:
++    if graph_runner is None:
++        return
++    cleanup = getattr(getattr(graph_runner, "backend", None), "cleanup", None)
++    if not callable(cleanup):
++        return
++    try:
++        cleanup()
++    except Exception:  # noqa: BLE001 - dropping the object is enough
++        # Every rank must reach the comm-destroy barrier; a locally raised
++        # cleanup error would leave the other ranks waiting there.
++        logger.warning(
++            "[sleep-comm] graph runner cleanup failed; dropping it anyway.",
++            exc_info=True,
++        )
++
++
++def _drop_model_runner_graphs(model_runner: Any) -> int:
++    """Destroy one model runner's prefill and decode graphs; return the count."""
++    from sglang.srt.model_executor.runner import EagerRunner
++
++    if model_runner is None:
++        return 0
++    dropped = 0
++    for attr in _MODEL_RUNNER_GRAPH_ATTRS:
++        graph_runner = getattr(model_runner, attr, None)
++        if graph_runner is None or isinstance(graph_runner, EagerRunner):
++            continue
++        _cleanup_graph_runner(graph_runner)
++        setattr(model_runner, attr, None)
++        dropped += 1
++    # Bookkeeping read by /get_server_info and by the PD role switch.
++    model_runner.decode_cuda_graph_captured = False
++    model_runner.decode_cuda_graph_capture_bs = []
++    return dropped
++
++
++def _force_eager(model_runner: Any) -> None:
++    """Leave one model runner in the eager fallback used at startup."""
++    if model_runner is None:
++        return
++    _drop_model_runner_graphs(model_runner)
++    eager_runner = getattr(model_runner, "eager_runner", None)
++    model_runner.prefill_cuda_graph_runner = eager_runner
++
++
++def _drop_vit_graphs(model_runners: Sequence[Any]) -> int:
++    """Drop vision-encoder graphs, which also capture TP all-gathers."""
++    from sglang.srt.distributed.device_communicators.pynccl_allocator import (
++        set_graph_pool_id,
++    )
++    from sglang.srt.hardware_backend.npu.graph_runner.vit_npu_graph_runner import (
++        ViTNpuGraphRunner,
++    )
++
++    seen = set()
++    for model_runner in model_runners:
++        model = getattr(model_runner, "model", None)
++        if model is None:
++            continue
++        for module in model.modules():
++            graph_runner = getattr(module, "graph_runners", None)
++            if graph_runner is None or id(graph_runner) in seen:
++                continue
++            block_graphs = getattr(graph_runner, "block_graphs", None)
++            if not isinstance(block_graphs, dict):
++                continue
++            seen.add(id(graph_runner))
++            block_graphs.clear()
++            # The per-shape buffers are allocated alongside the graphs and
++            # are recreated on demand by the next capture.
++            for cache_attr in _VIT_GRAPH_CACHE_ATTRS:
++                cache = getattr(graph_runner, cache_attr, None)
++                if isinstance(cache, dict):
++                    cache.clear()
++    if seen:
++        # The graphs are gone, so is their class-level pool and the pool id.
++        ViTNpuGraphRunner._graph_memory_pool = None
++        set_graph_pool_id(None)
++        logger.info("[sleep-comm] dropped %d ViT graph runner(s)", len(seen))
++    return len(seen)
++
++
++def _spec_draft_model_runners(spec_worker: Any) -> List[Any]:
++    if spec_worker is None:
++        return []
++    get_runners = getattr(spec_worker, "_draft_model_runners", None)
++    if not callable(get_runners):
++        return []
++    try:
++        return list(get_runners())
++    except Exception:  # noqa: BLE001 - a spec worker may not have a draft model
++        logger.warning(
++            "[sleep-comm] cannot enumerate the draft model runners.", exc_info=True
++        )
++        return []
++
++
++def _drop_spec_graphs(spec_worker: Any) -> int:
++    """Destroy the graphs a speculative worker owns (draft + per-step)."""
++    if spec_worker is None:
++        return 0
++    dropped = 0
++    for model_runner in _spec_draft_model_runners(spec_worker):
++        dropped += _drop_model_runner_graphs(model_runner)
++
++    workers = [spec_worker]
++    inner = getattr(spec_worker, "_draft_worker", None)
++    if inner is not None and inner is not spec_worker:
++        workers.append(inner)
++    for worker in workers:
++        for attr in _SPEC_WORKER_GRAPH_ATTRS:
++            graph_runner = getattr(worker, attr, None)
++            if graph_runner is None:
++                continue
++            _cleanup_graph_runner(graph_runner)
++            setattr(worker, attr, None)
++            dropped += 1
++
++    # Every adaptive step owns graph runners; a later step switch would
++    # otherwise reinstall graphs captured on the destroyed comms.
++    controller = getattr(spec_worker, "adaptive_controller", None)
++    states = getattr(controller, "_states", None)
++    if states:
++        for state in list(states.values()):
++            for attr in _ADAPTIVE_STATE_GRAPH_ATTRS:
++                _cleanup_graph_runner(getattr(state, attr, None))
++        states.clear()
++    return dropped
++
++
++def _release_graph_pool() -> None:
++    """Release the shared graph pool once every graph runner is gone."""
++    from sglang.srt.distributed.device_communicators.pynccl_allocator import (
++        set_graph_pool_id,
++    )
++    from sglang.srt.model_executor.runner import (
++        get_global_graph_memory_pool,
++        set_global_graph_memory_pool,
++    )
++
++    if get_global_graph_memory_pool() is not None:
++        set_global_graph_memory_pool(None)
++    # The per-backend graph pool handle is gone with the backends.
++    set_graph_pool_id(None)
++    gc.collect()
++    torch.npu.empty_cache()
++
++
++def _recapture_model_runner_graphs(model_runner: Any) -> bool:
++    """Recapture prefill and decode graphs on the rebuilt comms."""
++    if model_runner is None:
++        return True
++    # init_*_cuda_graph() overwrites the runner attribute without cleanup.
++    _drop_model_runner_graphs(model_runner)
++    try:
++        model_runner.init_prefill_cuda_graph()
++        model_runner.init_decode_cuda_graph()
++        return True
++    except Exception:  # noqa: BLE001 - a graph is an optimization, not correctness
++        logger.exception(
++            "[sleep-comm] CUDA graph recapture failed; falling back to eager."
++        )
++        _force_eager(model_runner)
++        return False
++
++
++def _recapture_spec_graphs(spec_worker: Any) -> bool:
++    if spec_worker is None:
++        return True
++    init_cuda_graphs = getattr(spec_worker, "init_cuda_graphs", None)
++    if not callable(init_cuda_graphs):
++        return True
++    try:
++        init_cuda_graphs()
++        return True
++    except Exception:  # noqa: BLE001
++        logger.exception(
++            "[sleep-comm] speculative CUDA graph recapture failed; the draft "
++            "runs eager."
++        )
++        _drop_spec_graphs(spec_worker)
++        return False
++
++
++def _invalidate_cached_comm_names(model_runners: Sequence[Any]) -> None:
++    """Clear the EP comm name cached by the AscendOps MoE dispatcher.
++
++    A rebuilt comm may get a different name, so the dispatcher must re-fetch it.
++    """
++    for model_runner in model_runners:
++        model = getattr(model_runner, "model", None)
++        if model is None:
++            continue
++        for module in model.modules():
++            dispatcher = getattr(module, "dispatcher", None)
++            if getattr(dispatcher, "_ep_comm_name", None) is None:
++                continue
++            dispatcher._ep_comm_name = None
++            logger.info(
++                "[sleep-comm] cleared the cached EP comm name of a MoE dispatcher."
++            )
++
++
++def _invalidate_deepep_buffer() -> None:
++    """Drop DeepEP's cached buffer, which is bound to the old comm."""
++    module = sys.modules.get("sglang.srt.layers.moe.token_dispatcher.deepep")
++    buffer_cls = getattr(module, "DeepEPBuffer", None) if module is not None else None
++    if buffer_cls is None:
++        return
++    get_state = getattr(buffer_cls, "_state", None)
++    if not callable(get_state):
++        return
++    state = get_state()
++    if getattr(state, "buffer", None) is None:
++        return
++    try:
++        buffer_cls.clean_buffer()
++    except Exception:  # noqa: BLE001 - cleaning is best effort
++        logger.warning("[sleep-comm] failed to clean the DeepEP buffer.", exc_info=True)
++    state.buffer = None
++
++
++# --------------------------------------------------------------------------- #
++# Backend
++# --------------------------------------------------------------------------- #
++class NPUSleepCommBackend(SleepCommBackend):
++    """Destroy the HCCL comms of every group on release, rebuild them on resume."""
++
++    tag = GPU_MEMORY_TYPE_COMM
++    # The backend owns the graph lifecycle, so the scheduler skips the
++    # memory-saver graph tag (which cannot pause NPU graph memory anyway).
++    handles_cuda_graph = True
++    # Recapturing a graph runs the model, which reads weights and the KV cache.
++    resume_requires = frozenset({GPU_MEMORY_TYPE_WEIGHTS, GPU_MEMORY_TYPE_KV_CACHE})
++
++    @classmethod
++    def unsupported_reason(cls) -> Optional[str]:
++        """Topologies where destroying the comms is known to break something."""
++        if os.environ.get("SGLANG_MEMORY_SAVER_CUDA_GRAPH", "0").lower() in ("1", "true"):
++            raise ValueError("NPU sleep-comm requires SGLANG_MEMORY_SAVER_CUDA_GRAPH=0")
++
++        from sglang.srt.disaggregation.mode import DisaggregationMode
++        from sglang.srt.runtime_context import (
++            get_disagg,
++            get_flags,
++            get_model,
++            get_parallel,
++        )
++
++        # Compared as a string to avoid importing model_config here.
++        model_impl = getattr(get_model(), "model_impl", None)
++        if str(getattr(model_impl, "value", model_impl) or "").lower() == "mindspore":
++            # MindSpore pins the torch HCCL comm handle into its own group.
++            return (
++                "The 'comm' memory occupation tag is not supported with "
++                "model_impl=mindspore."
++            )
++
++        pp_size = getattr(get_parallel(), "pp_size", 1)
++        if pp_size > 1:
++            # The request only reaches this process set, so a world barrier hangs.
++            return (
++                "The 'comm' memory occupation tag is not supported with pipeline "
++                f"parallelism (pp_size={pp_size}); release the other tags without "
++                "'comm' instead."
++            )
++
++        disaggregation_mode = getattr(get_disagg(), "disaggregation_mode", None)
++        transfer_backend = getattr(get_disagg(), "disaggregation_transfer_backend", "")
++        if transfer_backend == "ascend" and disaggregation_mode not in (
++            None,
++            DisaggregationMode.NULL.value,
++        ):
++            # The Ascend transfer engine keeps using the live HCCL comm handle.
++            return (
++                "The 'comm' memory occupation tag is not supported with the "
++                "Ascend PD-disaggregation transfer backend."
++            )
++
++        if not _has_reinit_api():
++            return (
++                "The 'comm' memory occupation tag needs "
++                "torch_npu.distributed.reinit_process_group, which this torch_npu "
++                "does not provide."
++            )
++
++        # Compiled piecewise graphs cache HCCL collectives nothing here can drop.
++        flags = get_flags()
++        if getattr(getattr(flags, "capture", None), "enable_torch_compile", False):
++            return (
++                "The 'comm' memory occupation tag is not supported together with "
++                "--enable-torch-compile on NPU: compiled piecewise graphs cache "
++                "HCCL collectives outside the graph runners."
++            )
++
++        try:
++            has_comm_groups = bool(_comm_groups())
++        except Exception:  # noqa: BLE001 - report a clear reason instead
++            logger.exception(
++                "[sleep-comm] cannot enumerate the HCCL process groups; assuming "
++                "there are none."
++            )
++            has_comm_groups = False
++        if not has_comm_groups:
++            # No HCCL process group in this process (e.g. zbal device backend).
++            return (
++                "The 'comm' memory occupation tag needs an HCCL device process "
++                "group, but this process has none."
++            )
++        return None
++
++    # -- release ------------------------------------------------------------
++    def release(self) -> None:
++        torch.npu.synchronize()
++        cpu_group = _world_cpu_group()
++        groups = _comm_groups()
++        if not groups:
++            logger.warning(
++                "[sleep-comm] no HCCL process group to release; nothing to do."
++            )
++            return
++        _assert_ranks_agree(_signature(groups), cpu_group)
++
++        # 1. Drop captured graphs. A captured collective records the HCCL comm
++        #    it ran on, which is destroyed below.
++        _barrier(cpu_group, "before graph drop")
++        model_runners = self._target_model_runners()
++        dropped = 0
++        for model_runner in model_runners:
++            dropped += _drop_model_runner_graphs(model_runner)
++        dropped += _drop_vit_graphs(model_runners)
++        dropped += _drop_spec_graphs(self.draft_worker)
++        if dropped:
++            _release_graph_pool()
++        # 2. DeepEP's buffer is bound to its comm.
++        _invalidate_deepep_buffer()
++        _synchronize_quietly()
++
++        # 3. Destroy the comms in place. The ProcessGroup objects survive, so
++        #    every cached device_group reference stays valid.
++        _barrier(cpu_group, "before comm destroy")
++        free_before, _ = torch.npu.mem_get_info()
++        reinit_process_group = self._reinit_process_group()
++        rank = torch.distributed.get_rank()
++        failure: Optional[BaseException] = None
++        for name, pg, backend, group_cpu_group in groups:
++            _assert_group_members_agree(pg, group_cpu_group)
++            # Vote over the group's own ranks so they destroy the comm together.
++            local_live = _has_live_comm(backend, rank)
++            all_live = _all_ranks_ok(local_live, group_cpu_group)
++            all_absent = _all_ranks_ok(not local_live, group_cpu_group)
++            if not all_live and not all_absent:
++                failure = failure or RuntimeError(
++                    f"[sleep-comm] group '{name}' has mixed live handles across ranks; "
++                    "resume the partial release before retrying."
++                )
++                continue
++            if all_absent:
++                logger.info(
++                    "[sleep-comm] group '%s' has no comm yet; leaving it lazy", name
++                )
++                continue
++            logger.info("[sleep-comm] destroying the comm of group '%s'", name)
++            # Recorded before the call so a partial failure still resumes it.
++            if _COMM_PROBE_SUPPORTED:
++                if name not in _DESTROYED_GROUP_NAMES:
++                    _DESTROYED_GROUP_NAMES.append(name)
++            try:
++                reinit_process_group(pg, rebuild_link=True)
++            except Exception as e:  # noqa: BLE001 - reported after the barrier
++                logger.exception(
++                    "[sleep-comm] destroying the comm of group '%s' failed", name
++                )
++                failure = failure or e
++        _synchronize_quietly()
++        _barrier(cpu_group, "after comm destroy")
++        free_after, _ = torch.npu.mem_get_info()
++        logger.info(
++            "[sleep-comm] destroyed %d/%d communication domain(s); free device "
++            "memory %.3f GiB -> %.3f GiB",
++            len(_DESTROYED_GROUP_NAMES),
++            len(groups),
++            free_before / _GIB,
++            free_after / _GIB,
++        )
++        if not _all_ranks_ok(failure is None, cpu_group):
++            raise RuntimeError(
++                "[sleep-comm] releasing communication domains failed on at least "
++                f"one rank (this rank: {failure!r})."
++            )
++        if not _COMM_PROBE_SUPPORTED:
++            logger.warning(
++                "[sleep-comm] this torch_npu cannot report whether a group has a "
++                "comm; the domains are destroyed but resume leaves them lazy."
++            )
++
++    # -- resume -------------------------------------------------------------
++    def resume(self) -> None:
++        torch.npu.synchronize()
++        cpu_group = _world_cpu_group()
++        groups = _comm_groups()
++        if not groups:
++            logger.warning(
++                "[sleep-comm] no HCCL process group to rebuild; nothing to do."
++            )
++            return
++        _assert_ranks_agree(_signature(groups), cpu_group)
++
++        # 1. Rebuild exactly the comms release destroyed, in the release order.
++        #    Groups that had no comm stay lazy, as they were before the sleep.
++        _barrier(cpu_group, "before comm rebuild")
++        rank = torch.distributed.get_rank()
++        to_rebuild = set(_DESTROYED_GROUP_NAMES)
++        rebuilt = 0
++        failure: Optional[BaseException] = None
++        for name, pg, backend, group_cpu_group in groups:
++            _assert_group_members_agree(pg, group_cpu_group)
++            # Same vote as release: comm init is collective and would hang.
++            if not _all_ranks_ok(name in to_rebuild, group_cpu_group):
++                continue
++            logger.info("[sleep-comm] rebuilding the comm of group '%s'", name)
++            try:
++                self._init_comm(backend, rank)
++            except Exception as e:  # noqa: BLE001 - reported after the barrier
++                logger.exception(
++                    "[sleep-comm] rebuilding the comm of group '%s' failed", name
++                )
++                failure = failure or e
++            rebuilt += 1
++        _synchronize_quietly()
++        _barrier(cpu_group, "after comm rebuild")
++        logger.info("[sleep-comm] rebuilt %d communication domain(s)", rebuilt)
++        if not _all_ranks_ok(failure is None, cpu_group):
++            raise RuntimeError(
++                "[sleep-comm] rebuilding communication domains failed on at least "
++                f"one rank (this rank: {failure!r})."
++            )
++        # Commit the rebuilt-group state only after cache and graph recovery.
++
++        # 2. The MoE dispatchers and DeepEP must re-resolve the rebuilt comm.
++        model_runners = self._target_model_runners()
++        _invalidate_cached_comm_names(
++            model_runners + list(_spec_draft_model_runners(self.draft_worker))
++        )
++        _invalidate_deepep_buffer()
++
++        # 3. Recapture the graphs. Every rank falls back to eager together,
++        #    since eager changes its collective sequence.
++        ok = True
++        for model_runner in model_runners:
++            ok = _recapture_model_runner_graphs(model_runner) and ok
++        ok = _recapture_spec_graphs(self.draft_worker) and ok
++        if not _all_ranks_ok(ok, cpu_group):
++            logger.error(
++                "[sleep-comm] CUDA graph recapture failed on at least one rank; "
++                "all ranks fall back to eager so their collective sequences stay "
++                "identical. A capture that fails inside a collective cannot "
++                "unblock the peers that are waiting in it, so this vote only "
++                "reaches ranks that got out; restart the engine if the wake "
++                "appears wedged."
++            )
++            for model_runner in model_runners:
++                _force_eager(model_runner)
++            _drop_spec_graphs(self.draft_worker)
++        post_resume_ok = True
++        try:
++            torch.npu.synchronize()
++        except Exception:  # noqa: BLE001 - report after the rank vote
++            logger.exception("[sleep-comm] final resume synchronize failed")
++            post_resume_ok = False
++        if not _all_ranks_ok(post_resume_ok, cpu_group):
++            raise RuntimeError(
++                "[sleep-comm] communication resume failed on at least one rank"
++            )
++        if not post_resume_ok:
++            raise RuntimeError("[sleep-comm] communication resume failed locally")
++
++    def commit_resume(self) -> None:
++        """Commit the communication state after every rank resumed successfully."""
++        _DESTROYED_GROUP_NAMES.clear()
++
++    # -- agreement ----------------------------------------------------------
++    def agree(self, proceed: bool) -> bool:
++        """AND-reduce a local go/no-go decision over every rank.
++
++        A rank that returns early alone would leave the others in the barrier.
++        """
++        return _all_ranks_ok(proceed, _world_cpu_group())
++
++    # -- helpers ------------------------------------------------------------
++    def _target_model_runners(self) -> List[Any]:
++        runners = list(getattr(self.tp_worker, "model_runner_list", None) or [])
++        if runners:
++            return runners
++        model_runner = getattr(self.tp_worker, "model_runner", None)
++        return [model_runner] if model_runner is not None else []
++
++    @staticmethod
++    def _reinit_process_group():
++        from torch_npu.distributed import reinit_process_group
++
++        return reinit_process_group
++
++    @staticmethod
++    def _init_comm(backend: Any, rank: int) -> None:
++        """Build the comm eagerly (equivalent to running a collective)."""
++        try:
++            backend.get_hccl_comm_name(rank, init_comm=True)
++        except TypeError:
++            # Older torch_npu always initializes.
++            backend.get_hccl_comm_name(rank)
+diff --git a/python/sglang/srt/hardware_backend/npu/utils.py b/python/sglang/srt/hardware_backend/npu/utils.py
+index cc56211..a070a20 100644
+--- a/python/sglang/srt/hardware_backend/npu/utils.py
++++ b/python/sglang/srt/hardware_backend/npu/utils.py
+@@ -331,6 +331,12 @@ def init_npu_backend():
+         torch_npu.npu._lazy_call(configure_internal_format)
+     torch_npu.npu.set_compile_mode(jit_compile=False)
+ 
++    import os
++
++    if os.getenv("SGLANG_NPU_SLEEP_COMM", "0") == "1":
++        from sglang.srt.hardware_backend.npu.sleep_comm import NPUSleepCommBackend
++        from sglang.srt.utils.sleep_comm import register_sleep_comm_backend
++        register_sleep_comm_backend(NPUSleepCommBackend)
+ 
+ def _is_nz_aligned(tensor: torch.Tensor) -> bool:
+     """Check whether the last two dims satisfy FRACTAL_NZ alignment rules.
+diff --git a/python/sglang/srt/hf_transformers/config.py b/python/sglang/srt/hf_transformers/config.py
+index 04a8876e97..6fc966dd11 100644
+--- a/python/sglang/srt/hf_transformers/config.py
++++ b/python/sglang/srt/hf_transformers/config.py
+@@ -173,6 +173,18 @@ def _try_load_speculators_qwen3_dense_config(model, config_dict, unused_kwargs):
+     return config
+
+
++def _qwen4_from_dict(config_dict, unused_kwargs):
++    # Keep runtime aliases local. The training process can also import
++    # Megatron, which must see the original HF model names.
++    model_type = config_dict.get("model_type")
++    if model_type not in ("qwen4_moe", "qwen4_moe_text"):
++        return None
++    from sglang.srt.configs.qwen4_exp import Qwen4MoeConfig, Qwen4MoeTextConfig
++
++    config_class = Qwen4MoeConfig if model_type == "qwen4_moe" else Qwen4MoeTextConfig
++    return config_class.from_dict(config_dict, **unused_kwargs)
++
++
+ def _try_load_longcat_config(
+     model, revision: Optional[str], config_dict: dict, **kwargs
+ ):
+@@ -241,6 +253,8 @@ class HfModelConfigParser(ModelConfigParserBase):
+         config = _try_load_speculators_qwen3_dense_config(
+             model, config_dict, unused_kwargs
+         )
++        if config is None:
++            config = _qwen4_from_dict(config_dict, unused_kwargs)
+         if config is None:
+             config = _try_load_longcat_config(
+                 model, revision, config_dict=config_dict, **kwargs
+@@ -296,7 +310,10 @@ class HfModelConfigParser(ModelConfigParserBase):
+         if is_ocr2:
+             config = DeepseekVLV2Config.from_pretrained(model, revision=revision)
+             _apply_deepseek_ocr_overrides(config, model)
+-        elif isinstance(config, DeepseekV41Config):
++        elif isinstance(config, DeepseekV41Config) or getattr(
++            config, "source_model_type", None
++        ) in ("qwen4_moe", "qwen4_moe_text"):
++            # A registry reload would discard the normalized runtime names.
+             config._name_or_path = model
+         elif config.model_type in ("lfm3", "lfm3_vl", "lfm3_audio", "lfm3_omni"):
+             from sglang.srt.configs.lfm3 import Lfm3Config
+diff --git a/python/sglang/srt/layers/dp_attention.py b/python/sglang/srt/layers/dp_attention.py
+index d13e31e..d722d93 100644
+--- a/python/sglang/srt/layers/dp_attention.py
++++ b/python/sglang/srt/layers/dp_attention.py
+@@ -9,6 +9,7 @@ import torch
+ import triton
+ import triton.language as tl
+
++from sglang.srt.hardware_backend.npu.fastpaths import use_decode_fastpath
+ from sglang.srt.arg_groups.model_override_base import (
+     ep_offset_joiner_of,
+     resolving_view,
+@@ -652,11 +653,22 @@ def get_dp_local_info(forward_batch: ForwardBatch) -> Tuple[torch.Tensor, torch.
+     # `get_dp_local_info` is only called in global DP gather and scatter. We use global DP rank here.
+     if forward_batch.dp_local_start_pos is None:
+         dp_rank = dp_slot_in(forward_batch.global_num_tokens_gpu)
+-        cumtokens = torch.cumsum(forward_batch.global_num_tokens_gpu, dim=0)
+-        if dp_rank == 0:
+-            local_start_pos = torch.zeros_like(cumtokens[0])
++        counts = forward_batch.global_num_tokens_gpu
++        if (
++            use_decode_fastpath(counts)
++            and counts.ndim == 1
++            and 0 < counts.numel() <= 16
++            and counts.dtype == torch.int32
++        ):
++            from sglang.srt.hardware_backend.npu.decode_metadata import dp_offset
++
++            local_start_pos = dp_offset(counts, dp_rank)
+         else:
+-            local_start_pos = cumtokens[dp_rank - 1]
++            cumtokens = torch.cumsum(forward_batch.global_num_tokens_gpu, dim=0)
++            if dp_rank == 0:
++                local_start_pos = torch.zeros_like(cumtokens[0])
++            else:
++                local_start_pos = cumtokens[dp_rank - 1]
+         local_num_tokens = forward_batch.global_num_tokens_gpu[dp_rank]
+
+         forward_batch.dp_local_start_pos = local_start_pos
+diff --git a/python/sglang/srt/layers/engram.py b/python/sglang/srt/layers/engram.py
+index aa59ce4..51b926b 100644
+--- a/python/sglang/srt/layers/engram.py
++++ b/python/sglang/srt/layers/engram.py
+@@ -24,6 +24,7 @@ import numpy as np
+ import torch
+ from torch import nn
+ 
++from sglang.srt.hardware_backend.npu.fastpaths import use_dsv41_fastpath
+ from sglang.kernels.ops.communication.engram_gather_peer import engram_gather_peer
+ from sglang.kernels.ops.embeddings.engram_gate import fused_engram_gate
+ from sglang.kernels.ops.embeddings.engram_gather import (
+@@ -570,9 +571,14 @@ class EngramHasher(nn.Module):
+         with multimodal pad ids read as the image token."""
+         if self.image_token_id is not None:
+             # Scheduler-provided history still carries the multimodal pad ids.
+-            tokens = tokens.masked_fill(
+-                tokens >= MM_PAD_SHIFT_VALUE, self.image_token_id
+-            )
++            # INT64 MaskedFill dispatches to AI CPU during graph capture on A3.
++            is_image = tokens >= MM_PAD_SHIFT_VALUE
++            if tokens.device.type == "npu":
++                tokens = torch.where(
++                    is_image, torch.full_like(tokens, self.image_token_id), tokens
++                )
++            else:
++                tokens = tokens.masked_fill(is_image, self.image_token_id)
+             # Once a lookback hits an image, every older predecessor is PAD.
+             blocked = (
+                 (blocked | (tokens == self.image_token_id))
+@@ -1396,6 +1402,22 @@ class EngramEmbedding(nn.Module):
+             )
+         self.weight.weight_loader = self._load_rows
+         self.scale.weight_loader = self._load_rows
++        if (
++            is_npu()
++            and not _needs_fp8_byte_view()
++            and self.host_table is None
++            and self.weight.dtype == torch.float8_e4m3fn
++            and self.scale.dtype == torch.float8_e8m0fnu
++        ):
++            # A3 can copy the original table but cannot index or cast FP8.
++            # Decode the selected bytes with the exact host conversion.
++            codes = torch.arange(256, device="cpu", dtype=torch.uint8)
++            for label, table in (("weight", self.weight), ("scale", self.scale)):
++                self.register_buffer(
++                    f"_{label}_lut",
++                    codes.view(table.dtype).float().to(table.device),
++                    persistent=False,
++                )
+ 
+     def _init_host_table(
+         self, num_embeddings: int, dim: int, layer_id: int, replication: str
+@@ -1571,15 +1593,45 @@ class EngramEmbedding(nn.Module):
+         if self.rows == 0:
+             return self.new_rows(indices).zero_()
+         if self.host_table is None and not _cuda_kernels(indices):
++            if (
++                use_dsv41_fastpath(indices)
++                and self.weight.dtype == torch.int8
++                and indices.numel() >= 24576
++                and self.rows == self.weight.shape[0]
++                and self.scale is not None
++            ):
++                from sglang.srt.hardware_backend.npu.dsv4.engram import owned_rows_int8
++
++                out = owned_rows_int8(indices, self.weight, self.scale, self.row_start)
++                if out is not None:
++                    return out
+             local = indices - self.row_start
+             owned = (local >= 0) & (local < self.rows)
+-            local = local.masked_fill(~owned, 0)
++            if local.device.type == "npu":
++                local = torch.where(owned, local, torch.zeros_like(local))
++            else:
++                local = local.masked_fill(~owned, 0)
+             weight, scale = self.weight, self.scale
+             if weight.dtype == torch.int8:
+                 # Only the requested rows are dequantized, using graph-safe
+                 # INT8/UINT8 gathers and FP32 arithmetic (no FP8 casts on A3).
+-                weight = weight[local]
+-                scale = _e8m0_to_float(scale[local])
++                if (
++                    use_dsv41_fastpath(local)
++                    and local.numel() >= 3072
++                    and local.dtype in (torch.int32, torch.int64)
++                    and weight.device == scale.device == local.device
++                    and weight.ndim == scale.ndim == 2
++                    and scale.dtype == torch.uint8
++                ):
++                    from sglang.srt.hardware_backend.npu.dsv4.engram import gather_int8
++
++                    weight, scale = gather_int8(local, weight, scale)
++                else:
++                    weight = weight[local]
++                    scale = _e8m0_to_float(scale[local])
++            elif hasattr(self, "_weight_lut"):
++                weight = self._weight_lut[weight.view(torch.uint8)[local].int()]
++                scale = self._scale_lut[scale.view(torch.uint8)[local].int()]
+             elif _needs_fp8_byte_view():
+                 # A5 has neither an fp8 index nor an e8m0 cast, so both tables are
+                 # read as bytes and the scale's float bits are built directly.
+diff --git a/python/sglang/srt/layers/hyperconnection.py b/python/sglang/srt/layers/hyperconnection.py
+index 864d554b76..a39ed11334 100644
+--- a/python/sglang/srt/layers/hyperconnection.py
++++ b/python/sglang/srt/layers/hyperconnection.py
+@@ -70,8 +70,10 @@ class GroupedGemmaRMSNorm(nn.Module):
+                 return grouped_gemma_rmsnorm(
+                     x, self.weight, self.group_size, self.variance_epsilon
+                 )
++        # The NPU compatibility layer can also report is_cuda.
+         if (
+-            self._jit_group_size is not None
++            not _is_npu
++            and self._jit_group_size is not None
+             and x.is_cuda
+             and x.dtype in (torch.bfloat16, torch.float16)
+         ):
+@@ -123,6 +125,13 @@ class GatedResidual(nn.Module):
+             self.hc_count = self.hc_count + 1
+         self.hidden_size = config.hidden_size
+         self.params_dtype = config.params_dtype
++        # The fused NPU kernels only implement the 4 x 2560, rank-320 layout.
++        # Qwen4-35B uses 4 x 2048, rank 256; keep its native path in BF16.
++        self._npu_hc_ok = (
++            _is_npu
++            and (self.hc_count, self.hidden_size, config.hc_lowrank) == (4, 2560, 320)
++            and config.params_dtype == torch.bfloat16
++        )
+
+         norm_dim = (
+             self.config.hidden_size * self.hc_count
+@@ -145,7 +154,7 @@ class GatedResidual(nn.Module):
+             )
+             # NPU HC mix uses an FP32 up weight. Store it in FP32 at load time
+             # so each decode step can reuse it without converting the whole matrix.
+-            resident_up = _is_npu and config.params_dtype == torch.bfloat16
++            resident_up = self._npu_hc_ok
+             self.input_mix_weight_up = nn.Linear(
+                 self.config.hc_lowrank,
+                 self.hc_count * self.hidden_size,
+@@ -202,7 +211,8 @@ class GatedResidual(nn.Module):
+             )
+             # hc_combine rejects other shapes; device and dtype are checked per call.
+             self._jit_combine_ok = (
+-                self.hidden_size % 8 == 0
++                not _is_npu
++                and self.hidden_size % 8 == 0
+                 and (self.hc_count * self.hidden_size) % 2048 == 0
+             )
+             vecs = self.hc_count * self.hidden_size // 8
+@@ -356,7 +366,7 @@ class GatedResidual(nn.Module):
+             hyper_input_normed = self.hc_norm(
+                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
+             ).flatten(-2)
+-        if _is_npu:
++        if self._npu_hc_ok:
+             from sgl_kernel_npu.operators.hyper_conn import hc_mix
+
+             mixed_input = hc_mix(
+@@ -400,7 +410,7 @@ class GatedResidual(nn.Module):
+             mixed_input = hc_mix(hyper_input_normed, *self._mix_flydsl_weights).to(
+                 self.params_dtype
+             )
+-        elif fused_hc_mix_supported(
++        elif not _is_npu and fused_hc_mix_supported(
+             hyper_input_normed,
+             self.input_mix_weight_down.weight,
+             self.input_mix_weight_up.weight,
+@@ -510,7 +520,7 @@ class GatedResidual(nn.Module):
+         if block_output.shape[0] == 0:
+             return hyper_input.to(self.params_dtype)
+
+-        if _is_npu:
++        if self._npu_hc_ok:
+             from sgl_kernel_npu.operators.hyper_conn import hc_combine
+
+             return hc_combine(
+diff --git a/python/sglang/srt/layers/moe/fused_moe_triton/layer.py b/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
+index 4d019af..f569ef7 100644
+--- a/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
++++ b/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
+@@ -347,6 +347,21 @@ def _validate_deepep_v2_quant_method(quant_method) -> None:
+         )
+ 
+ 
++def _npu_format_cast_with_oom_retry(tensor: torch.Tensor, target_format: int) -> torch.Tensor:
++    import torch_npu
++
++    # A format cast does not mutate loader state or write model parameters.
++    # Retry only this allocation, never replay a stateful weight loader.
++    try:
++        return torch_npu.npu_format_cast(tensor, target_format)
++    except torch.OutOfMemoryError:
++        pass
++    # Leave the exception scope first so traceback-held temporaries can die.
++    # One retry can recover cached free segments; persistent OOM propagates.
++    torch.get_device_module(tensor.device).empty_cache()
++    return torch_npu.npu_format_cast(tensor, target_format)
++
++
+ class FusedMoE(torch.nn.Module):
+     """FusedMoE layer for MoE models.
+ 
+@@ -664,6 +679,10 @@ class FusedMoE(torch.nn.Module):
+         expert_mask = getattr(self.dispatcher, "expert_mask_gpu", None)
+         if expert_mask is not None:
+             self.register_buffer("expert_mask_gpu", expert_mask, persistent=False)
++        # Restore the MC2 mask table in place when the model weights are resumed.
++        mc2_mask = getattr(self.dispatcher, "_mc2_mask", None)
++        if mc2_mask is not None:
++            self.register_buffer("_mc2_mask", mc2_mask, persistent=False)
+         self._use_ascend_fuseep = get_moe_a2a_backend().is_ascend_fuseep()
+         # Expose swigluoai alpha/clamp on the layer so deepep's W8A8 apply
+         # (apply_without_routing_weights) picks swiglu_oai_quant instead of plain
+@@ -893,6 +912,28 @@ class FusedMoE(torch.nn.Module):
+         else:
+             start = 0
+ 
++        packed_expert = None
++        if (
++            _is_npu
++            and expert_data.device.type == "npu"
++            and expert_data.dtype == torch.bfloat16
++            and expert_data.ndim == 2
++            and shard_id in {"w1", "w3"}
++            and self.moe_runner_config.is_gated
++        ):
++            import torch_npu
++
++            from sglang.srt.hardware_backend.npu.utils import NPUACLFormat
++
++            if torch_npu.get_npu_format(expert_data) == NPUACLFormat.ACL_FORMAT_FRACTAL_NZ:
++                # Hot reload receives gate and up separately. A partial write to
++                # an NZ expert view can also overwrite its other projection.
++                packed_expert = expert_data
++                unpacked_expert = _npu_format_cast_with_oom_retry(
++                    packed_expert, NPUACLFormat.ACL_FORMAT_ND
++                )
++                expert_data = unpacked_expert
++
+         if self.use_padded_loading:
+             if _is_cpu and is_bias:
+                 shard_dim = 1
+@@ -940,6 +981,12 @@ class FusedMoE(torch.nn.Module):
+         else:
+             expert_data.copy_(loaded_weight)
+ 
++        if packed_expert is not None:
++            # Keep the original weight allocation registered with memory saver.
++            packed_expert.copy_(
++                _npu_format_cast_with_oom_retry(unpacked_expert, NPUACLFormat.ACL_FORMAT_FRACTAL_NZ)
++            )
++
+     def _load_w2(
+         self,
+         expert_data: torch.Tensor,
+diff --git a/python/sglang/srt/layers/moe/token_dispatcher/ascend_ops.py b/python/sglang/srt/layers/moe/token_dispatcher/ascend_ops.py
+index aa09b24b74..802c2c3a2a 100644
+--- a/python/sglang/srt/layers/moe/token_dispatcher/ascend_ops.py
++++ b/python/sglang/srt/layers/moe/token_dispatcher/ascend_ops.py
+@@ -13,6 +13,7 @@ import torch
+ import torch.distributed as dist
+
+ from sglang.srt.environ import envs
++from sglang.srt.hardware_backend.npu.fastpaths import use_dsv41_fastpath
+ from sglang.srt.hardware_backend.npu.moe.routing import (
+     INT8_QUANT_MODE,
+     MXFP8_QUANT_MODE,
+@@ -620,7 +621,35 @@ class AscendOpsDispatcher(BaseDispatcher):
+             )
+
+         scales = None
+-        if quant_mode == MXFP8_QUANT_MODE:
++        # A3 DSV4.1 W4A8 uses the same per-token routing quantizer on each EP
++        # rank. Quantize each row once before the collective. A single fixed
++        # route preserves input order and the native routing rounding rules.
++        if (
++            quant_mode == INT8_QUANT_MODE
++            and self.hidden_size == 5120
++            and self.num_experts == 384
++            and use_dsv41_fastpath(hidden_states)
++        ):
++            if hidden_states.shape[0]:
++                one_route = torch.zeros(
++                    (hidden_states.shape[0], 1),
++                    device=hidden_states.device,
++                    dtype=torch.int32,
++                )
++                routed = npu_moe_init_routing(
++                    hidden_states,
++                    one_route,
++                    self.num_experts,
++                    quant_mode=INT8_QUANT_MODE,
++                    active_expert_range=[0, self.num_local_experts],
++                )
++                hidden_states, scales = routed.hidden_states, routed.scale
++            else:
++                hidden_states = hidden_states.new_empty(
++                    (0, self.hidden_size), dtype=torch.int8
++                )
++                scales = hidden_states.new_empty((0,), dtype=torch.float32)
++        elif quant_mode == MXFP8_QUANT_MODE:
+             if hidden_states.shape[0] > 0:
+                 hidden_states, scales = torch_npu.npu_dynamic_mx_quant(
+                     hidden_states, dst_type=torch.float8_e4m3fn
 diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
-index d98554a0e7..7eb6216829 100644
+index 9bf7b02..c570755 100644
 --- a/python/sglang/srt/managers/io_struct.py
 +++ b/python/sglang/srt/managers/io_struct.py
 @@ -26,6 +26,7 @@ import copy
@@ -91,8 +2614,8 @@ index d98554a0e7..7eb6216829 100644
  from array import array
  from collections import Counter
  from dataclasses import dataclass, field
-@@ -347,6 +348,9 @@ class GenerateReqInput:
-
+@@ -355,6 +356,9 @@ class GenerateReqInput:
+ 
      # For DP routing — external router assigns a specific DP worker
      routed_dp_rank: Optional[int] = None
 +    # Router 0.3.2+slime.dpaware still sends data_parallel_rank on its regular
@@ -101,7 +2624,7 @@ index d98554a0e7..7eb6216829 100644
      # For PD disagg — hint telling decode which prefill DP worker has the KV cache
      disagg_prefill_dp_rank: Optional[int] = None
      # Routing key for routing-key schedule policy
-@@ -478,6 +482,15 @@ class GenerateReqInput:
+@@ -487,6 +491,16 @@ class GenerateReqInput:
              ValueError: If inputs are not properly specified (e.g., none or all of
                         text, input_ids, input_embeds are provided)
          """
@@ -113,20 +2636,21 @@ index d98554a0e7..7eb6216829 100644
 +            )
 +            if self.routed_dp_rank is None:
 +                self.routed_dp_rank = self.data_parallel_rank
++                self._routed_from_legacy = True
 +            self.data_parallel_rank = None
          self._validate_inputs()
          self._determine_batch_size()
          if self.session_id is not None and self.session_params is not None:
-@@ -2030,6 +2043,8 @@ class ClearHiCacheReqOutput(BaseReq, kw_only=True):
-
- class FlushCacheReqInput(BaseReq, kw_only=True):
+@@ -2073,6 +2087,8 @@ class FlushCacheReqInput(BaseReq, kw_only=True):
      timeout_s: Optional[float] = None
-+    # Abort-mode pauses are owned by the tokenizer, not the scheduler.
+     # Internal PP relay: PP0 asks the stages of this DP replica to vote.
+     pp_probe: bool = False
++    # Only the tokenizer knows about abort-mode pauses.
 +    prepare_weight_update: bool = False
-
-
+ 
+ 
  class FlushCacheReqOutput(BaseReq, kw_only=True):
-@@ -2190,7 +2205,7 @@ class UpdateWeightsFromDistributedReqInput(BaseReq, kw_only=True):
+@@ -2242,7 +2258,7 @@ class UpdateWeightsFromDistributedReqInput(BaseReq, kw_only=True):
      # Optional format specification for loading
      load_format: Optional[str] = None
      # which runners the op applies to
@@ -134,28 +2658,50 @@ index d98554a0e7..7eb6216829 100644
 +    selector: Optional[Literal["target", "draft", "all"]] = None
      # Whether to call torch.cuda.empty_cache() during flush
      torch_empty_cache: bool = False
-
+ 
+@@ -2421,7 +2437,8 @@ class ResumeMemoryOccupationReqInput(BaseReq, kw_only=True):
+ 
+ 
+ class ResumeMemoryOccupationReqOutput(BaseReq, kw_only=True):
+-    pass
++    success: bool = True
++    message: str = ""
+ 
+ 
+ class BeginWeightUpdateReqInput(BaseReq, kw_only=True):
+diff --git a/python/sglang/srt/managers/mm_schedule.py b/python/sglang/srt/managers/mm_schedule.py
+index 45d3c87..3798fbd 100644
+--- a/python/sglang/srt/managers/mm_schedule.py
++++ b/python/sglang/srt/managers/mm_schedule.py
+@@ -251,6 +251,7 @@ def _can_skip_pre_embed_feature_move(data_embedding_func: DataEmbeddingFunc) ->
+     return owner.__class__.__name__ in {
+         "Qwen3VLForConditionalGeneration",
+         "Qwen3VLMoeForConditionalGeneration",
++        "Qwen4ExpForConditionalGeneration",
+         "Qwen3_5ForConditionalGeneration",
+         "Qwen3_5MoeForConditionalGeneration",
+         "KimiK25ForConditionalGeneration",
 diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
-index 04ef6ae4dc..76992ceac2 100644
+index 9b62557..46a82d3 100644
 --- a/python/sglang/srt/managers/scheduler.py
 +++ b/python/sglang/srt/managers/scheduler.py
-@@ -331,6 +331,7 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
+@@ -90,6 +90,7 @@ from sglang.srt.configs.model_config import (
+     is_minimax_sparse,
+     is_unlimited_ocr_v2,
  )
- from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
- from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 +from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
- from sglang.srt.managers.scheduler_components.weight_updater import (
-     SchedulerWeightUpdaterManager,
- )
-@@ -1427,6 +1428,7 @@ class Scheduler(
-             flush_cache=self.flush_cache,
+ from sglang.srt.constrained.grammar_manager import GrammarManager
+ from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
+ from sglang.srt.disaggregation import role_switch
+@@ -1460,6 +1461,7 @@ class Scheduler(
              is_fully_idle=self.is_fully_idle,
              send_output=self.send_control_output,
+             pp_rank=get_parallel().pp_rank if get_parallel().pp_size > 1 else None,
 +            weight_update_rejection=lambda: self.weight_updater.legacy_update_rejection(),
          )
          self._last_logged_elastic_radix_namespace: Optional[str] = None
          self.session_controller = SessionController(self.tree_cache)
-@@ -6054,6 +6056,8 @@ class Scheduler(
+@@ -6340,6 +6342,8 @@ class Scheduler(
          self.metrics_reporter.record_scheduler_idle()
 
      def _record_scheduler_state_for_paused_engine(self) -> None:
@@ -164,110 +2710,124 @@ index 04ef6ae4dc..76992ceac2 100644
          if self.deferred_responses.has_pending():
              self.deferred_responses.stream_released()
              time.sleep(0)
-@@ -6253,6 +6257,9 @@ class Scheduler(
-     def flush_cache(self, empty_cache: bool = True):
+@@ -6571,6 +6575,9 @@ class Scheduler(
          """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
-         if self.is_fully_idle(ignore_waiting=self.pause_state.paused):
+         # After the PP vote, every stage must enter reset on the same iteration.
+         if pp_all_idle or self.is_fully_idle(ignore_waiting=self.pause_state.paused):
 +            if GPU_MEMORY_TYPE_KV_CACHE in self.weight_updater.offload_tags:
-+                # The release already cleared and synchronized these pools.
++                # Release cleared the pools before unmapping them.
 +                return True
              self.cur_batch_for_debug = None
              self.last_batch = None
              if self.uocr_runtime is not None:
-@@ -6669,6 +6676,7 @@ class Scheduler(
+@@ -6990,6 +6997,7 @@ class Scheduler(
          self.kv_events_publisher.publish_kv_events()
 
      def continue_generation(self, recv_req: ContinueGenerationReqInput):
 +        self.flush_wrapper.weight_update_ready = False
          if recv_req.torch_empty_cache:
              before_mb = torch.cuda.memory_reserved() / (1024 * 1024)
-             torch.cuda.empty_cache()
+             current_platform.empty_cache()
 diff --git a/python/sglang/srt/managers/scheduler_components/flush_wrapper.py b/python/sglang/srt/managers/scheduler_components/flush_wrapper.py
-index 5dd7caafe2..a2c39b8cf9 100644
+index b0a2eb8..e4d75e6 100644
 --- a/python/sglang/srt/managers/scheduler_components/flush_wrapper.py
 +++ b/python/sglang/srt/managers/scheduler_components/flush_wrapper.py
-@@ -2,7 +2,33 @@ import logging
+@@ -2,6 +2,7 @@ import logging
  import time
  from typing import Callable, Optional, Tuple
 
-+import torch
-+
++from sglang.srt.distributed.communication_op import control_request_all_gather_object
  from sglang.srt.managers.io_struct import FlushCacheReqInput, FlushCacheReqOutput
-+from sglang.srt.runtime_context import get_exec, get_parallel
-+
-+
-+def _weight_update_ready(ready: bool) -> bool:
-+    # Match RequestReceiver's control broadcast. With local control, another
-+    # DP replica may still be running the scheduler's TP-wide all-gather.
-+    parallel = get_parallel()
-+    if parallel.attn_dp_enabled and (
-+        parallel.enable_dp_attention_local_control_broadcast or get_exec().moe.is_ep_scale_joiner
-+    ):
-+        groups = []
-+        if parallel.attn_tp_size > 1:
-+            groups.append(parallel.attn_tp_group.cpu_group)
-+        if parallel.attn_cp_size > 1:
-+            groups.append(parallel.attn_cp_group.cpu_group)
-+    else:
-+        groups = [parallel.tp_group.cpu_group] if parallel.tp_size > 1 else []
-+
-+    if not groups:
-+        return ready
-+    busy = torch.tensor([int(not ready)], device="cpu")
-+    for group in groups:
-+        torch.distributed.all_reduce(busy, op=torch.distributed.ReduceOp.MAX, group=group)
-+    return not busy.item()
 
 
- class SchedulerFlushWrapper:
-@@ -12,14 +38,39 @@ class SchedulerFlushWrapper:
-         flush_cache: Callable[[], bool],
+@@ -13,7 +14,11 @@ class SchedulerFlushWrapper:
          is_fully_idle: Callable[[], bool],
          send_output: Callable[[FlushCacheReqOutput, FlushCacheReqInput], None],
+         pp_rank: Optional[int] = None,
 +        weight_update_rejection: Optional[Callable[[], Optional[str]]] = None,
      ) -> None:
 +        self._weight_update_rejection = weight_update_rejection
 +        self._last_weight_update_error: Optional[str] = None
++        self.weight_update_ready = False
          self._flush_cache = flush_cache
          self._is_fully_idle = is_fully_idle
          # Answers a deferred flush through the scheduler's control-reply path.
-         self._send_output = send_output
-+        self.weight_update_ready = False
+@@ -22,7 +27,37 @@ class SchedulerFlushWrapper:
          self._pending: Optional[Tuple[FlushCacheReqInput, float]] = None
+         self._pp_retry = False
 
++    @property
++    def preparing_weight_update(self) -> bool:
++        return self._pending is not None and self._pending[0].prepare_weight_update
++
++    def weight_update_error(self) -> Optional[str]:
++        if self._weight_update_rejection is None:
++            return None
++        try:
++            error = self._weight_update_rejection()
++        except Exception as exc:
++            # Even a failing rank must enter the readiness vote.
++            logging.exception("Weight update preflight failed")
++            error = f"Weight update preflight failed: {exc}"
++        if error and error != self._last_weight_update_error:
++            logging.error("Distributed weight update rejected: %s", error)
++        self._last_weight_update_error = error
++        return error
++
      def handle(self, recv_req: FlushCacheReqInput) -> Optional[FlushCacheReqOutput]:
 +        if recv_req.prepare_weight_update:
-+            # Only the synchronous control request reaches all TP ranks together.
-+            # Deferred flush callbacks can run on different scheduler iterations.
 +            self.weight_update_ready = False
-+            ready = self._pending is None and self._flush_cache()
-+            error = None
-+            if ready and self._weight_update_rejection is not None:
-+                try:
-+                    error = self._weight_update_rejection()
-+                except Exception as exc:
-+                    # Still join the readiness reduction on every control rank.
-+                    logging.exception("Weight update preflight failed")
-+                    error = f"Weight update preflight failed: {exc}"
-+            # Relax polls on HTTP errors and only the leader returns its message.
-+            if error and error != self._last_weight_update_error:
-+                logging.error("Distributed weight update rejected: %s", error)
-+            self._last_weight_update_error = error
-+            ready = _weight_update_ready(ready and error is None)
-+            self.weight_update_ready = ready
-+            return FlushCacheReqOutput(success=ready, message=error or "")
-+
++            if self._pp_rank is None:
++                # Only ranks receiving this control request together may vote.
++                ready = self._pending is None and self._flush_cache()
++                error = self.weight_update_error() if ready else None
++                self.weight_update_ready = all(
++                    control_request_all_gather_object(ready and error is None)
++                )
++                return FlushCacheReqOutput(
++                    success=self.weight_update_ready, message=error or ""
++                )
+         if self._pp_rank is not None and self._pp_rank != 0:
+             return None  # Only PP0 owns the caller and its deadline.
          if self._pending is not None:
-             return FlushCacheReqOutput(
-                 success=False,
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-index 21c199d49b..b39a96f578 100644
+index 75602c0..6a018ae 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
 +++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-@@ -218,18 +218,64 @@ class SchedulerWeightUpdaterManager:
+@@ -20,8 +20,8 @@ from typing import (
+ import msgspec
+ import torch
+ 
++from sglang.srt.hardware_backend.npu.fastpaths import offload_static_buffers
+ from sglang.srt.constants import (
+-    GPU_MEMORY_ALL_TYPES,
+     GPU_MEMORY_TYPE_CUDA_GRAPH,
+     GPU_MEMORY_TYPE_KV_CACHE,
+     GPU_MEMORY_TYPE_WEIGHTS,
+@@ -71,6 +71,11 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
+ from sglang.srt.model_executor.weight_checker import overall_checksum
+ from sglang.srt.platforms import current_platform
+ from sglang.srt.runtime_context import get_model, get_parallel
++from sglang.srt.utils.sleep_comm import (
++    all_known_tags,
++    make_sleep_comm_backend,
++    resolve_release_tags,
++)
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.model_executor.model_runner import ModelRunner
+@@ -137,6 +142,7 @@ class SchedulerWeightUpdaterManager:
+     scheduler: Optional[Any] = None
+     metrics_collector: Optional[Any] = None
+     offload_tags: set = field(default_factory=set)
++    _partial_offload_tags: set = field(default_factory=set)
+     stashed_model_static_state: Any = None
+     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
+     _session: Optional[_WeightUpdateSession] = None
+@@ -229,12 +235,52 @@ class SchedulerWeightUpdaterManager:
              runners += self.draft_worker.weight_update_runners()
          return runners
-
+ 
 +    def legacy_update_rejection(self) -> Optional[str]:
 +        # Both Relax distributed senders register slime-pp_<rank> groups.
 +        # A plain flush or a tensor update may precede an explicit session.
@@ -309,10 +2869,8 @@ index 21c199d49b..b39a96f578 100644
      ) -> Tuple[bool, str]:
          """Update the online model parameter, fanning out to the selected runners."""
 -        if self._session is None:
-+        # Once the flush succeeds the sender may already be broadcasting.
-+        # Do not refuse the receive on dtype, draft presence or a new idle check.
-+        # Remove this fallback once DeviceDirectBackend and UpdateWeightFromDistributed
-+        # both use begin_weight_update/end_weight_update or a supported equivalent.
++        # After the paused flush the sender may already be broadcasting.
++        # Check formats before the flush reply, not just before the receive.
 +        if self._session is None and (
 +            self.scheduler is None
 +            or not self.scheduler.flush_wrapper.weight_update_ready
@@ -320,17 +2878,7 @@ index 21c199d49b..b39a96f578 100644
              return UpdateWeightsFromDistributedReqOutput(
                  success=False,
                  message="update_weights_from_distributed must run between "
-                 "begin_weight_update() and end_weight_update()",
-             )
-         with self._observe_weight_load("distributed"):
-+            if self._session is None and (
-+                self.scheduler.enable_overlap or get_parallel().pp_size > 1
-+            ):
-+                self.scheduler.schedule_stream.wait_stream(self.scheduler.forward_stream)
-             # only the target runner joined the update group; drafts load its receive
-             target = self.tp_worker.model_runner.weight_updater
-             try:
-@@ -244,13 +290,16 @@ class SchedulerWeightUpdaterManager:
+@@ -256,13 +302,16 @@ class SchedulerWeightUpdaterManager:
                  success, message = False, f"Failed to receive weights: {e}"
                  logger.error(message)
              else:
@@ -352,7 +2900,7 @@ index 21c199d49b..b39a96f578 100644
                  self.record_weight_version_after_update(recv_req.weight_version)
                  success, message = self.flush_cache_after_weight_update(
                      recv_req, success, message
-@@ -263,8 +312,18 @@ class SchedulerWeightUpdaterManager:
+@@ -275,8 +324,18 @@ class SchedulerWeightUpdaterManager:
          self, weights: List[Tuple[str, torch.Tensor]], selector: str
      ) -> Tuple[bool, str]:
          """Load tensors the target runner received into every selected runner."""
@@ -372,71 +2920,1181 @@ index 21c199d49b..b39a96f578 100644
              success, message = runner.weight_updater.load_weights_from_distributed(
                  weights
              )
-@@ -492,7 +551,8 @@ class SchedulerWeightUpdaterManager:
-             tags = GPU_MEMORY_ALL_TYPES
-
-         for tag in tags:
--            self.offload_tags.add(tag)
-+            if tag != GPU_MEMORY_TYPE_KV_CACHE:
-+                self.offload_tags.add(tag)
-
+@@ -508,13 +567,60 @@ class SchedulerWeightUpdaterManager:
+             [count for count, _ in outcomes],
+         )
+ 
++    def _sleep_comm_backend(self):
++        """The current platform's comm-tag executor, or None when it has none."""
++        return make_sleep_comm_backend(
++            tp_worker=self.tp_worker,
++            draft_worker=self.draft_worker,
++            scheduler=self.scheduler,
++        )
++
+     def release_memory_occupation(self, recv_req: ReleaseMemoryOccupationReqInput):
+         scheduler = self.scheduler
++        backend = self._sleep_comm_backend()
++        backend_tag = backend.tag if backend is not None else None
++
++        # Client-caused rejections are returned in the payload: raising here
++        # would take down the scheduler event loop.
++        error = None
++        try:
++            tags = resolve_release_tags(recv_req.tags)
++            if backend_tag is not None and backend_tag in tags:
++                reason = backend.unsupported_reason()
++                if reason is not None:
++                    if recv_req.tags:
++                        raise ValueError(reason)
++                    # A tag-less full release degrades instead of failing.
++                    logger.info("%s Excluding it from the default tag set.", reason)
++                    tags.remove(backend_tag)
++        except ValueError as e:
++            tags, error = None, str(e)
++
++        if error is not None:
++            return ReleaseMemoryOccupationReqOutput(success=False, message=error)
++
+         idle = self.is_fully_idle(
+             ignore_waiting=scheduler is not None and scheduler.pause_state.paused
+         )
+-        # A rank refusing alone would leave its peers in the barriers below.
+-        if not all(control_request_all_gather_object(idle)):
++        if backend is not None and backend_tag in tags:
++            # Only the comm backend runs world-group collectives, so only this
++            # case joins a cross-rank vote. Every rank must enter it, idle or
++            # not, or a refusing rank would leave its peers in the vote.
++            if not backend.agree(idle):
++                if idle:
++                    error = (
++                        "The release was refused on another rank of this process "
++                        "set; see that rank's log."
++                    )
++                else:
++                    error = (
++                        "Memory was not released because requests are still "
++                        "running or queued. Finish them, or pause generation in "
++                        "retract mode, then retry."
++                    )
++                return ReleaseMemoryOccupationReqOutput(success=False, message=error)
++        elif not all(control_request_all_gather_object(idle)):
++            # A rank refusing alone would leave its peers in the barriers below.
+             return ReleaseMemoryOccupationReqOutput(
+                 success=False,
+                 message="Memory was not released because requests are still "
+@@ -522,13 +628,29 @@ class SchedulerWeightUpdaterManager:
+                 "mode, then retry.",
+             )
+ 
+-        tags = recv_req.tags
++        # Idempotent: skip tags that are already released.
++        partial = getattr(self, "_partial_offload_tags", set())
++        tags = [tag for tag in tags if tag not in self.offload_tags or tag in partial]
++        comm_in_tags = backend_tag is not None and backend_tag in tags
++
++        # Claim each tag as its step completes, so a partial failure is recorded.
++        applied = set()
++        try:
++            error = self._release_tags(
++                tags, comm_in_tags, backend, backend_tag, applied
++            )
++        finally:
++            self.offload_tags |= applied
+ 
+-        if tags is None or len(tags) == 0:
+-            tags = GPU_MEMORY_ALL_TYPES
++        if error is not None:
++            return ReleaseMemoryOccupationReqOutput(success=False, message=error)
++        return ReleaseMemoryOccupationReqOutput(success=True, message="Success")
+ 
+-        # Only tags not yet released; each is recorded once its own release succeeds.
+-        tags = set(tags) - self.offload_tags
++    def _release_tags(
++        self, tags, comm_in_tags, backend, backend_tag, applied
++    ) -> Optional[str]:
++        """Apply the tags, claiming each one in ``applied``; return an error."""
++        scheduler = self.scheduler
+ 
          if GPU_MEMORY_TYPE_KV_CACHE in tags:
              if scheduler is not None:
-@@ -506,9 +566,13 @@ class SchedulerWeightUpdaterManager:
+@@ -542,69 +664,237 @@ class SchedulerWeightUpdaterManager:
                      queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
                      if queue is not None:
                          queue.release_memory_occupation()
--            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
-+            # Reset hybrid state mappings while the KV region is still mapped.
-+            # clear() may enqueue device writes; finish them before unmapping.
-             # Cannot be refused: its idle gate is the check at the top.
-             self.flush_cache()
++            # Reset hybrid state and clear allocator caches while KV is still mapped.
++            # Finish pending device writes before TMS unmaps the KV region.
++            if not self.flush_cache(empty_cache=True):
++                return "Cache flush failed"
 +            torch.get_device_module().synchronize()
-+            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
-+            self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
-
+             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
+-            # Cannot be refused: its idle gate is the check at the top.
+-            self.flush_cache()
+-            self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
++            applied.add(GPU_MEMORY_TYPE_KV_CACHE)
+ 
          if GPU_MEMORY_TYPE_WEIGHTS in tags:
              self._assert_weight_cache_inactive("release_memory_occupation")
+             self.stashed_model_static_state = _export_static_state(
+                 self.tp_worker.model_runner.model
+             )
++            if offload_static_buffers():
++                torch.get_device_module().synchronize()
+             control_request_barrier()
+             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
+-            self.offload_tags.add(GPU_MEMORY_TYPE_WEIGHTS)
++            if offload_static_buffers():
++                torch.get_device_module().synchronize()
++            applied.add(GPU_MEMORY_TYPE_WEIGHTS)
+ 
++        # The backend owns the graph lifecycle, so the memory saver must not
++        # also pause this tag.
++        graph_tag_owned_by_backend = comm_in_tags and backend.handles_cuda_graph
+         if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
+-            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_CUDA_GRAPH)
+-            self.offload_tags.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
++            if graph_tag_owned_by_backend:
++                if GPU_MEMORY_TYPE_CUDA_GRAPH in self.offload_tags:
++                    # Take the graphs back from the memory saver first.
++                    self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
++                self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
++                applied.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
++            else:
++                self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_CUDA_GRAPH)
++                applied.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
++
++        if comm_in_tags:
++            try:
++                backend.release()
++            except Exception as e:  # noqa: BLE001 - never kill the scheduler loop
++                logger.exception(
++                    "Releasing the '%s' memory occupation tag failed.",
++                    backend_tag,
++                )
++                # Keep it resumable, but do not skip a release retry.
++                self._partial_offload_tags = getattr(self, "_partial_offload_tags", set())
++                self._partial_offload_tags.add(backend_tag)
++                applied.add(backend_tag)
++                return f"Releasing '{backend_tag}' failed: {e}"
++            getattr(self, "_partial_offload_tags", set()).discard(backend_tag)
++            applied.add(backend_tag)
+ 
+         torch.get_device_module().synchronize()
+-        # The verdict leaves on return; every peer that received the request must have released by then.
++        # The verdict leaves on return; every peer that received the request
++        # must have released by then.
+         control_request_barrier()
+-
+-        return ReleaseMemoryOccupationReqOutput(success=True, message="Success")
++        return None
+ 
+     def resume_memory_occupation(self, recv_req: ResumeMemoryOccupationReqInput):
+-        tags = recv_req.tags
+-
+-        if tags is None or len(tags) == 0:
+-            tags = GPU_MEMORY_ALL_TYPES
+-
+-        # Only released tags; each is cleared once its own resume succeeds.
+-        tags = self.offload_tags.intersection(tags)
++        backend = self._sleep_comm_backend()
++        backend_tag = backend.tag if backend is not None else None
++        try:
++            # Dependency decisions must agree even after a partial local restore.
++            released = self.offload_tags
++            if backend is not None:
++                released = set().union(*control_request_all_gather_object(set(released)))
++            if not recv_req.tags:
++                # No tags means "resume what was released", not "resume all".
++                tags = [tag for tag in all_known_tags() if tag in released]
++            else:
++                tags = resolve_release_tags(recv_req.tags)
++
++            comm_released = backend_tag is not None and backend_tag in released
++            if backend_tag is not None and (backend_tag in tags or comm_released):
++                reason = backend.unsupported_reason()
++                if reason is not None:
++                    raise ValueError(reason)
++
++            # Only tags that are still released are resumed; a repeated or
++            # partially retried request drops the tags it already restored.
++            requested = tags
++            tags = [tag for tag in requested if tag in self.offload_tags]
++
++            # Recapturing graphs reads weights and the KV cache, so the comm
++            # rebuild waits for a request that brings them back.
++            pending = (
++                sorted(
++                    (released & set(backend.resume_requires))
++                    - set(requested)
++                )
++                if (comm_released and backend is not None)
++                else []
++            )
+ 
+-        if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
+-            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
+-            self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
++            if comm_released and backend_tag not in requested:
++                if pending:
++                    # A legacy client waking in stages: rebuild the comms on the
++                    # request that completes the dependency set, not here.
++                    logger.info(
++                        "'%s' stays released until %s is/are resumed; the device "
++                        "communication domains are rebuilt then.",
++                        backend_tag,
++                        pending,
++                    )
++                else:
++                    logger.info(
++                        "'%s' is still released; its dependencies are back, so "
++                        "the device communication domains are rebuilt.",
++                        backend_tag,
++                    )
++                    tags.append(backend_tag)
++            elif pending:
++                raise ValueError(
++                    f"Resuming '{backend_tag}' recaptures the CUDA graphs, which "
++                    f"needs the still-released tag(s) {pending} to be resumed in "
++                    "the same request."
++                )
++            comm_in_tags = backend_tag is not None and backend_tag in tags
++        except ValueError as e:
++            # Request-local: no rank enters the backend, so do not join a world
++            # collective (that would hang under pp). Return a request-local failure.
++            logger.warning("Refusing the resume memory occupation request: %s", e)
++            return ResumeMemoryOccupationReqOutput(success=False, message=str(e))
++
++        if comm_in_tags:
++            # Validation passed; align the go decision across the ranks.
++            if not backend.agree(True):
++                logger.warning(
++                    "The resume memory occupation request was refused on another "
++                    "rank of this process set; see that rank's log."
++                )
++                return ResumeMemoryOccupationReqOutput(
++                    success=False, message="Communication resume refused by another rank"
++                )
+ 
++        # Claim each tag as its step completes; a backend failure (logged in
++        # place) only gates the cuda_graph claim below.
++        applied = set()
++        error = None
++        try:
++            error = self._resume_tags(tags, comm_in_tags, backend, backend_tag, applied)
++        except Exception as e:
++            logger.exception("Resuming memory occupation failed")
++            error = str(e)
++        finally:
++            self.offload_tags -= applied
++            getattr(self, "_partial_offload_tags", set()).difference_update(applied)
++            if error is None and comm_in_tags and backend.handles_cuda_graph:
++                # Graphs were recaptured, so cuda_graph is no longer offloaded.
++                self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
++
++        return ResumeMemoryOccupationReqOutput(success=error is None, message=error or "")
++
++    def _resume_tags(
++        self, tags, comm_in_tags, backend, backend_tag, applied
++    ) -> Optional[str]:
++        """Restore the tags, claiming each one in ``applied``; return an error."""
+         if GPU_MEMORY_TYPE_WEIGHTS in tags:
+-            self._assert_weight_cache_inactive("resume_memory_occupation")
+-            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_WEIGHTS)
+-            control_request_barrier()
+-            _import_static_state(
+-                self.tp_worker.model_runner.model,
+-                self.stashed_model_static_state,
+-            )
++            weights_error = None
++            try:
++                self._assert_weight_cache_inactive("resume_memory_occupation")
++                self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_WEIGHTS)
++                _import_static_state(
++                    self.tp_worker.model_runner.model,
++                    self.stashed_model_static_state,
++                )
++            except Exception as exc:
++                weights_error = exc
++            if not all(control_request_all_gather_object(weights_error is None)):
++                return f"Weights restore failed on at least one rank: {weights_error!r}"
+             del self.stashed_model_static_state
+-            self.offload_tags.discard(GPU_MEMORY_TYPE_WEIGHTS)
++            if offload_static_buffers():
++                import torch_npu
+ 
+-        if GPU_MEMORY_TYPE_KV_CACHE in tags:
+-            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
+-            scheduler = self.scheduler
+-            if scheduler is not None:
+-                if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
+-                    queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
+-                    if queue is not None:
+-                        queue.resume_memory_occupation()
+-                elif scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
+-                    queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
+-                    if queue is not None:
+-                        queue.resume_memory_occupation()
+-            self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
++                if hasattr(torch_npu.npu, "host_empty_cache"):
++                    torch_npu.npu.host_empty_cache()
++            applied.add(GPU_MEMORY_TYPE_WEIGHTS)
+ 
+-        return ResumeMemoryOccupationReqOutput()
++        local_error = None
++        try:
++            # The backend recaptures the graphs itself, so skip the memory saver.
++            if GPU_MEMORY_TYPE_CUDA_GRAPH in tags and not (
++                comm_in_tags and backend.handles_cuda_graph
++            ):
++                self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
++                applied.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
++
++            if GPU_MEMORY_TYPE_KV_CACHE in tags:
++                self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
++                scheduler = self.scheduler
++                if scheduler is not None:
++                    if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
++                        queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
++                        if queue is not None:
++                            queue.resume_memory_occupation()
++                    elif scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
++                        queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
++                        if queue is not None:
++                            queue.resume_memory_occupation()
++                applied.add(GPU_MEMORY_TYPE_KV_CACHE)
++
++        except Exception as exc:
++            local_error = exc
++        if comm_in_tags and not backend.agree(local_error is None):
++            return f"Local memory restore failed on at least one rank: {local_error!r}"
++        if local_error is not None:
++            raise local_error
++
++        # Backend last: recapturing graphs needs the rebuilt comms and weights.
++        if comm_in_tags:
++            resume_error = None
++            try:
++                backend.resume()
++            except Exception as e:  # noqa: BLE001 - never kill the scheduler loop
++                logger.exception(
++                    "Resuming the '%s' memory occupation tag failed.", backend_tag
++                )
++                # Keep the local failure until every rank has voted.
++                resume_error = e
++            if not backend.agree(resume_error is None):
++                if resume_error is None:
++                    return f"Resuming '{backend_tag}' failed on another rank"
++                return f"Resuming '{backend_tag}' failed: {resume_error}"
++            if resume_error is not None:
++                return f"Resuming '{backend_tag}' failed: {resume_error}"
++            # Commit only after the outer all-rank vote. If another rank failed,
++            # keep the destroyed-group state retryable on every rank.
++            commit_resume = getattr(backend, "commit_resume", None)
++            if commit_resume is not None:
++                commit_resume()
++            applied.add(backend_tag)
++        return None
+ 
+     def check_weights(self, recv_req: CheckWeightsReqInput):
+         try:
+@@ -672,6 +950,16 @@ def _is_later_dp_replica() -> bool:
+ 
+ 
+ def _export_static_state(model):
++    if offload_static_buffers():
++        return dict(
++            buffers=[
++                (
++                    name,
++                    buffer.detach().to(device="cpu", copy=True, non_blocking=True),
++                )
++                for name, buffer in model.named_buffers()
++            ]
++        )
+     return dict(
+         buffers=[
+             (name, buffer.detach().clone()) for name, buffer in model.named_buffers()
+@@ -682,5 +970,11 @@ def _export_static_state(model):
+ def _import_static_state(model, static_params):
+     with torch.inference_mode():
+         self_named_buffers = dict(model.named_buffers())
++        from_host = offload_static_buffers()
+         for name, tensor in static_params["buffers"]:
+-            self_named_buffers[name][...] = tensor
++            if from_host:
++                self_named_buffers[name].copy_(tensor, non_blocking=True)
++            else:
++                self_named_buffers[name][...] = tensor
++        if from_host:
++            torch.get_device_module().synchronize()
+diff --git a/python/sglang/srt/managers/scheduler_pp_mixin.py b/python/sglang/srt/managers/scheduler_pp_mixin.py
+index 6c0115b..e9dcd3e 100644
+--- a/python/sglang/srt/managers/scheduler_pp_mixin.py
++++ b/python/sglang/srt/managers/scheduler_pp_mixin.py
+@@ -677,11 +677,20 @@ class SchedulerPPMixin:
+         self._pp_flush_probe = False
+         # All request, tensor and PD sends for this turn have been issued. A
+         # busy PP0 never waits here while later stages still need its sends.
+-        (idle,) = self._pp_flush_vote([self._pp_flush_idle()], across_stages=True)
++        # Only PP0 owns the pending request. Its False flag reaches every
++        # stage through the existing MIN vote, even during a paused relay.
++        idle, plain_flush = self._pp_flush_vote(
++            [self._pp_flush_idle(), not self.flush_wrapper.preparing_weight_update],
++            across_stages=True,
++        )
+         if idle:
+             # Fence every reset before PP0 can enqueue another storage ticket.
+             success = self.flush_cache(pp_all_idle=True)
++            if success and not plain_flush:
++                success = self.flush_wrapper.weight_update_error() is None
+             (idle,) = self._pp_flush_vote([success], across_stages=True)
++        if not plain_flush:
++            self.flush_wrapper.weight_update_ready = bool(idle)
+         if self.pp_group.is_first_rank:
+             self.flush_wrapper.finish_pp_probe(bool(idle))
+
 diff --git a/python/sglang/srt/managers/tokenizer_control_mixin.py b/python/sglang/srt/managers/tokenizer_control_mixin.py
-index c9f1e07550..8ccec9255c 100644
+index e5cfb33..f85ef65 100644
 --- a/python/sglang/srt/managers/tokenizer_control_mixin.py
 +++ b/python/sglang/srt/managers/tokenizer_control_mixin.py
-@@ -331,9 +331,17 @@ class TokenizerControlMixin:
+@@ -372,9 +372,14 @@ class TokenizerControlMixin:
          self: TokenizerManager, timeout_s: Optional[float] = None
      ) -> FlushCacheReqOutput:
          self.auto_create_handle_loop()
--        result = (
--            await self.flush_cache_communicator(FlushCacheReqInput(timeout_s=timeout_s))
--        )[0]
+-        results = await self.flush_cache_communicator(
+-            FlushCacheReqInput(timeout_s=timeout_s)
+-        )
 +        req = FlushCacheReqInput(timeout_s=timeout_s)
 +        if not timeout_s and self.is_pause:
-+            # Serialize the paused flush with resume and weight-update requests.
++            # Serialize paused flushes with resume and weight-update requests.
 +            async with self.is_pause_cond:
 +                req.prepare_weight_update = self.is_pause
 +                results = await self.flush_cache_communicator(req)
 +        else:
 +            results = await self.flush_cache_communicator(req)
-+        # Every Attention-DP cache must be ready before the sender broadcasts.
-+        success, message = FanOutCommunicator.merge_results(results)
-+        result = FlushCacheReqOutput(success=success, message=message)
+         result = next((reply for reply in results if not reply.success), results[0])
          if result.success and self.mm_processor is not None:
              self.mm_processor.clear_preprocess_cache()
-         return result
+@@ -929,7 +934,10 @@ class TokenizerControlMixin:
+         request: Optional[fastapi.Request] = None,
+     ):
+         self.auto_create_handle_loop()
+-        await self.resume_memory_occupation_communicator(obj)
++        results = await self.resume_memory_occupation_communicator(obj)
++        success, message = FanOutCommunicator.merge_results(results)
++        if not success:
++            raise RuntimeError(message)
+ 
+     async def collective_rpc(self: TokenizerManager, obj: RpcReqInput) -> RpcReqOutput:
+         self.auto_create_handle_loop()
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index bae4a98..ab332b7 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -1116,6 +1116,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                 "--enable-strict-thinking"
+             )
+ 
++        if envs.SGLANG_ENABLE_SMG_GROUP_DP_ROUTING.get():
++            self._maybe_route_smg_group(obj, request)
+         self._validate_routed_dp_rank(obj)
+ 
+         self._init_req_state(obj, request)
+@@ -2303,6 +2305,48 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                         except InactivePoolLeaseError:
+                             continue
+ 
++    def _maybe_route_smg_group(
++        self,
++        obj: Union[GenerateReqInput, EmbeddingReqInput],
++        request: Optional[fastapi.Request],
++    ) -> None:
++        """Pin a single prompt to one local attention DP rank behind legacy SMG."""
++        if (
++            request is None
++            or not isinstance(obj, GenerateReqInput)
++            or (
++                obj.routed_dp_rank is not None
++                and not getattr(obj, "_routed_from_legacy", False)
++            )
++            or obj.batch_size != 1
++            or self.disaggregation_mode != DisaggregationMode.NULL
++        ):
++            return
++
++        # Relax sends a decimal group_index, or a session ID for other traffic.
++        key = request.headers.get("x-smg-routing-key")
++        if not (
++            isinstance(key, str)
++            and 1 <= len(key) <= 20
++            and key.isascii()
++            and key.isdecimal()
++        ):
++            return
++
++        parallel = get_parallel()
++        if (
++            parallel.dp_size != 1
++            or parallel.attn_dp_size <= 1
++            or parallel.elastic_ep_initial_size is not None
++            or get_exec().moe.elastic_ep_backend is not None
++            or self.elastic_worker_count != parallel.attn_dp_size
++        ):
++            return
++
++        # Use the raw group ID to avoid reusing the host hash's low bits.
++        obj.routed_dp_rank = int(key) % parallel.attn_dp_size
++        obj._routed_from_legacy = False
++
+     def _validate_routed_dp_rank(self, obj) -> None:
+         """Check an explicit DP pin against the width that is live right now."""
+         if not isinstance(obj, GenerateReqInput) or obj.routed_dp_rank is None:
+diff --git a/python/sglang/srt/mem_cache/memory_pool.py b/python/sglang/srt/mem_cache/memory_pool.py
+index 0346c15..e0b339b 100644
+--- a/python/sglang/srt/mem_cache/memory_pool.py
++++ b/python/sglang/srt/mem_cache/memory_pool.py
+@@ -1698,7 +1698,10 @@ class HybridReqToTokenPool(ReqToTokenPool):
+             layer_ids=short_conv_layer_ids or [],
+             dtype=cache_params.dtype.conv,
+             device=device,
+-            enable_memory_saver=self.enable_memory_saver,
++            enable_memory_saver=(
++                self.enable_memory_saver
++                and not (_is_npu and envs.SGLANG_NPU_KEEP_PLE_SHORT_CONV_RESIDENT.get())
++            ),
+             speculative_num_draft_tokens=speculative_num_draft_tokens,
+         )
+         self.ngram_pool = NGramPool(
 diff --git a/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py b/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
-index e831c37b27..ca011044eb 100644
+index 75cb780..8a31457 100644
 --- a/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
 +++ b/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
-@@ -55,7 +55,7 @@ logger = logging.getLogger(__name__)
+@@ -55,7 +55,8 @@ logger = logging.getLogger(__name__)
  _is_npu = is_npu()
 
 
 -UNBALANCED_MODEL_LOADING_TIMEOUT_S = 480  # leave more time for post data processing
-+UNBALANCED_MODEL_LOADING_TIMEOUT_S = 1800  # leave more time for post data processing
++# Loading large host-backed tables can leave other TP ranks waiting on NPU.
++UNBALANCED_MODEL_LOADING_TIMEOUT_S = 1800 if _is_npu else 480
 
 
- def reserve_rope_cache_for_long_sequences(model, model_config, logger=None):
+ def reserve_rope_cache_for_long_sequences(model, model_config):
+diff --git a/python/sglang/srt/model_executor/model_runner_components/weight_updater.py b/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
+index 66aa46a..5458136 100644
+--- a/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
++++ b/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
+@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple, Union
+ import torch
+ 
+ from sglang.srt.configs.load_config import LoadConfig
++from sglang.srt.environ import envs
+ from sglang.srt.model_loader.loader import (
+     DefaultModelLoader,
+     get_model_loader,
+@@ -351,6 +352,13 @@ class WeightUpdater:
+         # A load outside a session (startup, update from disk) may have left a
+         # half that would otherwise pair with this session's other half.
+         _discard_pending_weight_halves(model)
++        # Restore releases packed originals into the allocator pool. Return
++        # those cached segments before loaders allocate layout temporaries.
++        if (
++            str(self.device).split(":", 1)[0] == "npu"
++            and envs.SGLANG_NPU_EMPTY_CACHE_ON_WEIGHT_UPDATE.get()
++        ):
++            torch.get_device_module(self.device).empty_cache()
+ 
+     def end_weight_update(self: WeightUpdater, *, run_post_load: bool) -> Optional[str]:
+         """Finish the session; return why the update is incomplete, or None."""
+diff --git a/python/sglang/srt/model_loader/weight_utils.py b/python/sglang/srt/model_loader/weight_utils.py
+index e0fa600d04..0d768825df 100644
+--- a/python/sglang/srt/model_loader/weight_utils.py
++++ b/python/sglang/srt/model_loader/weight_utils.py
+@@ -2027,8 +2027,11 @@ def initialize_dummy_weights(
+             param.fill_(127)
+             continue
+         if torch.is_floating_point(param):
+-            # Neutral FP4 global scales keep fused gate/up projections compatible.
+-            if name.endswith(("weight_scale_inv", "weight_scale_2")):
++            # BF16 Qwen4 refits omit the PLE scale. Keep its identity value
++            # during dummy initialization, alongside the neutral FP4 scales.
++            if name.endswith(
++                ("weight_scale_inv", "weight_scale_2")
++            ):
+                 param.fill_(1.0)
+                 continue
+             generator = torch.Generator(device=param.data.device)
+diff --git a/python/sglang/srt/models/deepseek_v2.py b/python/sglang/srt/models/deepseek_v2.py
+index c74961feb2..763f55efba 100644
+--- a/python/sglang/srt/models/deepseek_v2.py
++++ b/python/sglang/srt/models/deepseek_v2.py
+@@ -1634,11 +1634,20 @@ class DeepseekV2MoE(nn.Module):
+                 if getattr(self, "is_hash", False)
+                 else {}
+             )
+-            topk_output = self.topk(
+-                hidden_states,
+-                router_logits,
+-                **topk_kwargs,
+-            )
++            if (
++                _is_npu
++                and get_moe_a2a_backend().is_ascend_ops()
++                and self.gate.e_score_correction_bias_vl is not None
++                and not self.is_hash
++            ):
++                # Route EP rows using the normalized image IDs before dispatch.
++                topk_output = vision_topk(self, router_logits, input_ids_global)
++            else:
++                topk_output = self.topk(
++                    hidden_states,
++                    router_logits,
++                    **topk_kwargs,
++                )
+         else:
+             topk_output = self.topk.empty_topk_output(
+                 hidden_states.device,
+diff --git a/python/sglang/srt/models/deepseek_v4.py b/python/sglang/srt/models/deepseek_v4.py
+index 1f665d656d..ac9b4ac59b 100644
+--- a/python/sglang/srt/models/deepseek_v4.py
++++ b/python/sglang/srt/models/deepseek_v4.py
+@@ -4845,7 +4845,11 @@ def _is_quark_checkpoint(config: DeepSeekV4Config) -> bool:
+
+ def _v41_vision_a2a_supported() -> bool:
+     backend = get_moe_a2a_backend()
+-    return backend.is_none() or (_is_cuda and backend.is_megamoe())
++    return (
++        backend.is_none()
++        or (_is_cuda and backend.is_megamoe())
++        or (_is_npu and backend.is_ascend_ops())
++    )
+
+
+ class DeepseekV4ForCausalLM(
+@@ -4907,7 +4911,7 @@ class DeepseekV4ForCausalLM(
+             ):
+                 raise ValueError(
+                     "V4.1 vision supports TP/EP/DP and prefill CP without PP; "
+-                    "MoE A2A requires CUDA MegaMoE"
++                    "MoE A2A requires CUDA MegaMoE or NPU AscendOps"
+                 )
+
+             args = SimpleNamespace(**vars(config), dim=config.hidden_size)
+diff --git a/python/sglang/srt/models/deepseek_v4_mhc.py b/python/sglang/srt/models/deepseek_v4_mhc.py
+index 65d945a..5b19478 100644
+--- a/python/sglang/srt/models/deepseek_v4_mhc.py
++++ b/python/sglang/srt/models/deepseek_v4_mhc.py
+@@ -42,6 +42,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
+ )
+ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+ from sglang.srt.environ import envs
++from sglang.srt.hardware_backend.npu.fastpaths import use_dsv41_fastpath
+ from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+ from sglang.srt.layers.communication import ar_fusion
+ from sglang.srt.layers.layernorm import RMSNorm
+@@ -567,9 +568,16 @@ def _npu_combine_premix(
+         # one-hot (stream 0 on its own).
+         apply_pre = x.new_zeros((x.shape[0], cfg.mult), dtype=torch.float32)
+         apply_pre[:, 0] = 1.0
+-    from sgl_kernel_npu.operators.hyper_conn import mhc_pre_dpskv4
++    if use_dsv41_fastpath(x):
++        from sglang.srt.hardware_backend.npu.dsv4.dsv4_mhc import pre_a3 as mhc_pre
+ 
+-    y, post_mix, comb, pre = mhc_pre_dpskv4(
++        options = {}
++    else:
++        from sgl_kernel_npu.operators.hyper_conn import mhc_pre_dpskv4 as mhc_pre
++
++        options = {"impl": "auto" if is_npu_arch35() else "torch_native"}
++
++    y, post_mix, comb, pre = mhc_pre(
+         x,
+         hc.fn,
+         hc.scale,
+@@ -580,6 +588,7 @@ def _npu_combine_premix(
+         cfg.rms_eps,
+         pre_mix=apply_pre,
+         return_pre=True,
++        **options,
+     )
+     state.stats = (pre, post_mix, comb)
+     return hc.norm(y)
+diff --git a/python/sglang/srt/models/qwen2_moe.py b/python/sglang/srt/models/qwen2_moe.py
+index a947a46..e756668 100644
+--- a/python/sglang/srt/models/qwen2_moe.py
++++ b/python/sglang/srt/models/qwen2_moe.py
+@@ -375,10 +375,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+             routing_method_type=self.experts.routing_method_type,
+         )
+
++        self._fp32_router = _is_npu and config.model_type == "qwen4_exp_text"
+         self.gate = ReplicatedLinear(
+             config.hidden_size,
+             config.num_experts,
+             bias=False,
++            params_dtype=torch.float32 if self._fp32_router else None,
+             quant_config=None,
+             prefix=add_prefix("gate", prefix),
+         )
+@@ -618,7 +620,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+         shared_output = None
+         if hidden_states.shape[0] > 0:
+             # router_logits: (num_tokens, n_experts)
+-            router_logits, _ = self.gate(hidden_states)
++            router_logits = self._router_logits(hidden_states)
+             if _is_npu and not trace_e2e and envs.SGLANG_NPU_QWEN_MOE_STAGED.get():
+                 from sglang.srt.hardware_backend.npu.moe.qwen_shared_overlap import (
+                     staged_shared_forward,
+@@ -692,7 +694,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+         topk_ids = None
+         topk_weights = None
+         if num_tokens > 0:
+-            router_logits, _ = self.gate(hidden_states)
++            router_logits = self._router_logits(hidden_states)
+             shared_output = self._forward_shared_experts(hidden_states)
+             topk_output = self.topk(
+                 hidden_states,
+@@ -729,6 +731,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+             self.experts.supports_deferred_finalize and self.shared_expert is not None
+         )
+
++    def _router_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        if self._fp32_router:
++            hidden_states = hidden_states.float()
++        return self.gate(hidden_states)[0]
++
+     def _forward_router_experts(
+         self,
+         hidden_states: torch.Tensor,
+@@ -740,7 +747,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+             if topk_output is not None:
+                 return self.experts(hidden_states, topk_output)
+         # router_logits: (num_tokens, n_experts)
+-        router_logits, _ = self.gate(hidden_states)
++        router_logits = self._router_logits(hidden_states)
+         topk_output = self.topk(hidden_states, router_logits)
+         if defer_finalize:
+             if not self.supports_deferred_finalize:
+diff --git a/python/sglang/srt/models/qwen3_5.py b/python/sglang/srt/models/qwen3_5.py
+index 0298f13..313b715 100644
+--- a/python/sglang/srt/models/qwen3_5.py
++++ b/python/sglang/srt/models/qwen3_5.py
+@@ -442,7 +442,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
+ 
+         self._override_weight_loader(
+             self.conv1d.weight,
+-            mamba_v2_sharded_weight_loader(
++            self._conv_weight_loader(mamba_v2_sharded_weight_loader(
+                 [
+                     query_key_settings,
+                     query_key_settings,
+@@ -450,7 +450,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
+                 ],
+                 self.attn_tp_size,
+                 self.attn_tp_rank,
+-            ),
++            )),
+         )
+ 
+         # State parameters
+@@ -528,6 +528,19 @@ class Qwen3_5GatedDeltaNet(nn.Module):
+                 ):
+                     proj.quant_method = AiterMxfp4OnlineLinearMethod()
+ 
++    def _conv_weight_loader(self, loader):
++        def load(param, loaded_weight, *args, **kwargs):
++            result = loader(param, loaded_weight, *args, **kwargs)
++            cached = getattr(self.attn, "_conv_weights_t", None)
++            if cached is not None:
++                transposed = self.conv1d.weight.view(
++                    self.conv1d.weight.size(0), self.conv1d.weight.size(2)
++                ).transpose(0, 1)
++                cached.copy_(transposed)
++            return result
++
++        return load
++
+     @staticmethod
+     def _override_weight_loader(param, loader):
+         """Robustly override loader for:
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 5fc2b6d..2a5c1fd 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -107,6 +107,7 @@ from sglang.srt.models.qwen4_exp_ple_table import (
+ from sglang.srt.runtime_context import (
+     get_forward,
+     get_memory,
++    get_model,
+     get_parallel,
+     linear_attn_parallel_group,
+ )
+@@ -3118,12 +3119,33 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+                 f"{skipped_visual_count} visual weights"
+             )
+ 
+-        for module in self.modules():
++        for name, module in self.named_modules():
+             if isinstance(module, Qwen3_5GatedDeltaNet):
+                 module.finalize_fused_in_proj()
++                if _is_npu and f"{name}.conv1d.weight" in loaded_params:
++                    attn = module.attn
++                    transposed = attn.conv_weights.transpose(0, 1)
++                    cached = getattr(attn, "_conv_weights_t", None)
++                    if cached is None:
++                        # Allocate with the checkpoint weights before graph capture.
++                        attn.register_buffer(
++                            "_conv_weights_t", transposed.contiguous(), persistent=False
++                        )
++                    else:
++                        # Captured convolutions use the existing buffer's address.
++                        cached.copy_(transposed)
+ 
+         return loaded_params
+ 
++    def post_load_weights(self) -> None:
++        # Dummy initialization randomizes floating-point state_dict buffers.
++        # The PLE table's identity scale is a buffer and is not part of the
++        # training weight sync, so restore it after a dummy load.
++        if get_model().load_format == "dummy":
++            for module in self.modules():
++                if isinstance(module, Qwen4ExpNGramEmbedding):
++                    module.ngram_embedding.weight_scale.fill_(1)
++
+     def precompile_kernels_after_loading(self) -> None:
+         from sglang.srt.layers.quantization.unquant import precompile_splitk_tactics
+ 
+diff --git a/python/sglang/srt/multimodal/processors/base_processor.py b/python/sglang/srt/multimodal/processors/base_processor.py
+index d6d0331432..31d9ef72da 100644
+--- a/python/sglang/srt/multimodal/processors/base_processor.py
++++ b/python/sglang/srt/multimodal/processors/base_processor.py
+@@ -1434,7 +1434,18 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
+                     f"expected list[int] input_ids, got {type(base_output.input_ids)}"
+                 )
+                 try:
+-                    counts = self.resolve_image_token_counts(raw_images)
++                    if (
++                        getattr(self, "model_type", None) == "qwen4_exp"
++                        and ret.get("image_grid_thw") is not None
++                    ):
++                        # Qwen4VLProcessor has no _get_num_multimodal_tokens.
++                        # Reuse its actual resized grid and keep the agent's text IDs.
++                        merge = self._processor.image_processor.merge_size
++                        counts = (
++                            ret["image_grid_thw"].prod(-1) // (merge * merge)
++                        ).tolist()
++                    else:
++                        counts = self.resolve_image_token_counts(raw_images)
+                     image_placeholder_token_id = mm_tokens.image_token_id
+                     if image_placeholder_token_id is None:
+                         raise ValueError(
+diff --git a/python/sglang/srt/observability/metrics_collector.py b/python/sglang/srt/observability/metrics_collector.py
+index 01e7aba..3f43369 100644
+--- a/python/sglang/srt/observability/metrics_collector.py
++++ b/python/sglang/srt/observability/metrics_collector.py
+@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Union
+ import msgspec
+
+ from sglang.srt.disaggregation.mode import DisaggregationMode
++from sglang.srt.environ import envs
+ from sglang.srt.model_executor.forward_mode import ForwardMode
+ from sglang.srt.observability.scheduler_stage_metrics import (
+     FORWARD_OVERLAP_CATEGORIES,
+@@ -52,6 +53,12 @@ if TYPE_CHECKING:
+
+ logger = logging.getLogger(__name__)
+
++# Spawned workers inherit the directory without calling the server setup.
++if envs.SGLANG_PROMETHEUS_USE_PWRITE.get() and os.environ.get("PROMETHEUS_MULTIPROC_DIR"):
++    from sglang.srt.observability.prometheus_writer import configure_writer
++
++    configure_writer()
++
+
+ @dataclass
+ class QueueCount:
+diff --git a/python/sglang/srt/observability/prometheus_writer.py b/python/sglang/srt/observability/prometheus_writer.py
+new file mode 100644
+index 0000000..1f41416
+--- /dev/null
++++ b/python/sglang/srt/observability/prometheus_writer.py
+@@ -0,0 +1,91 @@
++"""Optional positional writes for Prometheus files on a shared filesystem."""
++
++import os
++
++
++class PositionalBuffer(bytearray):
++    """Mirror one process's own DB under the Prometheus writer lock.
++
++    Leave multiprocess readers on the normal read-only path. Open a new descriptor
++    without O_APPEND, since Linux appends even positioned writes on an append fd.
++    """
++
++    def __init__(self, handle, capacity):
++        super().__init__(os.pread(handle.fileno(), capacity, 0))
++        if len(self) != capacity:
++            raise OSError("Incomplete initial read of Prometheus file")
++        self._fd = os.open(handle.name, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
++        if not os.path.sameopenfile(handle.fileno(), self._fd):
++            self.close()
++            raise RuntimeError("Prometheus file changed during open")
++
++    def __setitem__(self, key, value):
++        if (
++            not isinstance(key, slice)
++            or key.step is not None
++            or key.start is None
++            or key.stop is None
++            or key.start < 0
++            or key.stop > len(self)
++            or key.stop - key.start != len(value)
++        ):
++            raise ValueError("Unsupported Prometheus file update")
++        if self[key] == value:
++            return
++        if os.pwrite(self._fd, value, key.start) != len(value):
++            raise OSError("Incomplete Prometheus write")
++        super().__setitem__(key, value)
++
++    def close(self):
++        if getattr(self, "_fd", None) is not None:
++            os.close(self._fd)
++            self._fd = None
++
++    def __del__(self):
++        self.close()
++
++
++def configure_writer() -> None:
++    """Opt in after the multiprocess directory exists, in each writer process."""
++    from sglang.srt.environ import envs
++
++    if not (
++        envs.SGLANG_PROMETHEUS_USE_PWRITE.get()
++        and os.environ.get("PROMETHEUS_MULTIPROC_DIR")
++    ):
++        return
++
++    # Importing the client earlier would permanently select single-process mode.
++    from prometheus_client import values
++    from prometheus_client.mmap_dict import MmapedDict
++
++    if values.MmapedDict is not MmapedDict:
++        return
++
++    class PositionalWriter(MmapedDict):
++        def __init__(self, filename, read_mode=False):
++            super().__init__(filename, read_mode=read_mode)
++            root = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
++            if (
++                read_mode
++                or not root
++                or os.path.dirname(os.path.abspath(filename)) != os.path.abspath(root)
++            ):
++                return
++            original = self._m
++            self._m = PositionalBuffer(self._f, self._capacity)
++            original.close()
++
++        def _init_value(self, key):
++            if isinstance(self._m, PositionalBuffer):
++                # Match the client layout: key length, UTF-8 key, padding and two doubles.
++                size = 4 + len(key.encode("utf-8"))
++                end = self._used + size + (8 - size % 8) + 16
++                if end > self._capacity:
++                    while end > self._capacity:
++                        self._capacity *= 2
++                    self._f.truncate(self._capacity)
++                    self._m.extend(bytes(self._capacity - len(self._m)))
++            super()._init_value(key)
++
++    values.MmapedDict = PositionalWriter
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index be37ede..7ab3766 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -1101,12 +1101,19 @@ class DFlashWorkerV2(BaseSpecWorker):
+                         available_mem,
+                     )
+             if capture_decode_cuda_graph:
+-                # Must run before capture so the draft graph folds it in.
++                # Must run before capture so the draft graph folds the head in.
++                # Recapture re-enters this path: replace the previous hook.
++                hooks = self.draft_model_runner.capture_tail_hooks
++                previous_hook = getattr(self, "_draft_sampler_hook", None)
++                if previous_hook is not None and previous_hook in hooks:
++                    hooks.remove(previous_hook)
+                 self._draft_sampler = self._maybe_build_draft_sampler()
++                self._draft_sampler_hook = None
+                 if self._draft_sampler is not None:
+-                    self.draft_model_runner.capture_tail_hooks.append(
+-                        make_draft_sampler_capture_hook(self._draft_sampler)
++                    self._draft_sampler_hook = make_draft_sampler_capture_hook(
++                        self._draft_sampler
+                     )
++                    hooks.append(self._draft_sampler_hook)
+                 if is_cuda() and envs.SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH.get():
+                     self._install_draft_l2_prefetch()
+             self._draft_worker.init_cuda_graphs(
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py b/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
+index 2fee407..943904a 100644
+--- a/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
+@@ -748,11 +748,18 @@ class DSparkWorkerV2(BaseSpecWorker):
+                 # from being the intended precision fallback, skipping the
+                 # unused hook avoids paying for two proposal computations.
+                 if envs.SGLANG_DSPARK_FOLDED_PROPOSAL.get():
++                    # Recapture re-enters this path: replace the previous hook.
++                    hooks = self.draft_model_runner.capture_tail_hooks
++                    previous_hook = getattr(self, "_draft_sampler_hook", None)
++                    if previous_hook is not None and previous_hook in hooks:
++                        hooks.remove(previous_hook)
+                     self._draft_sampler = self._maybe_build_draft_sampler()
++                    self._draft_sampler_hook = None
+                     if self._draft_sampler is not None:
+-                        self.draft_model_runner.capture_tail_hooks.append(
+-                            make_draft_sampler_capture_hook(self._draft_sampler)
++                        self._draft_sampler_hook = make_draft_sampler_capture_hook(
++                            self._draft_sampler
+                         )
++                        hooks.append(self._draft_sampler_hook)
+                 self._proposer.attach_draft_sampler(self._draft_sampler)
+             deferred_draft_kv = self._deferred_draft_kv
+             if deferred_draft_kv is not None:
+diff --git a/python/sglang/srt/utils/sleep_comm.py b/python/sglang/srt/utils/sleep_comm.py
+new file mode 100644
+index 0000000..a0a83b0
+--- /dev/null
++++ b/python/sglang/srt/utils/sleep_comm.py
+@@ -0,0 +1,126 @@
++"""Platform seam for the optional sleep-mode ``comm`` memory tag.
++
++A platform registers a ``SleepCommBackend`` from its own init path, and a
++platform without one keeps the historical tags. An explicit tag of an
++unregistered platform is dropped with a log line instead of failing the request.
++"""
++
++from __future__ import annotations
++
++import logging
++from typing import Any, ClassVar, FrozenSet, List, Optional, Tuple
++
++logger = logging.getLogger(__name__)
++
++#: Tag served by platform sleep-comm backends; kept here to avoid an srt import.
++GPU_MEMORY_TYPE_COMM = "comm"
++
++#: Tags accepted only when the current process registered a backend for them.
++PLATFORM_GATED_TAGS: Tuple[str, ...] = (GPU_MEMORY_TYPE_COMM,)
++
++_BACKEND_CLS: Optional[type] = None
++
++
++class SleepCommBackend:
++    """Release/resume of the device communication domains for one tag.
++
++    Instances are created per request, so backends keep no state of their own.
++    """
++
++    #: The memory-occupation tag this backend serves.
++    tag: ClassVar[str] = GPU_MEMORY_TYPE_COMM
++
++    #: The backend owns the graph lifecycle, so the memory saver must skip it.
++    handles_cuda_graph: ClassVar[bool] = False
++
++    #: Tags that must be resumed in the same request, since ``resume`` reads them.
++    resume_requires: ClassVar[FrozenSet[str]] = frozenset()
++
++    def __init__(self, tp_worker: Any, draft_worker: Any, scheduler: Any) -> None:
++        self.tp_worker = tp_worker
++        self.draft_worker = draft_worker
++        self.scheduler = scheduler
++
++    @classmethod
++    def unsupported_reason(cls) -> Optional[str]:
++        """Why this backend cannot serve its tag in this process, or None."""
++        return None
++
++    def agree(self, proceed: bool) -> bool:
++        """AND-reduce the go/no-go decision over the ranks this backend spans."""
++        return proceed
++
++    def release(self) -> None:
++        raise NotImplementedError
++
++    def resume(self) -> None:
++        raise NotImplementedError
++
++
++def register_sleep_comm_backend(backend_cls: type) -> None:
++    """Register this process's backend. One accelerator per process."""
++    global _BACKEND_CLS
++    if backend_cls.tag not in PLATFORM_GATED_TAGS:
++        raise ValueError(
++            f"sleep-comm backend tag {backend_cls.tag!r} must be listed in "
++            f"PLATFORM_GATED_TAGS ({PLATFORM_GATED_TAGS}); otherwise a tag-less "
++            "request would never resolve it."
++        )
++    _BACKEND_CLS = backend_cls
++
++
++def get_sleep_comm_backend_class() -> Optional[type]:
++    return _BACKEND_CLS
++
++
++def enabled_platform_tags() -> Tuple[str, ...]:
++    """Platform tags the current process can serve."""
++    backend_cls = _BACKEND_CLS
++    return (backend_cls.tag,) if backend_cls is not None else ()
++
++
++def all_known_tags() -> List[str]:
++    """Every tag this build accepts, in the default release order."""
++    from sglang.srt.constants import GPU_MEMORY_ALL_TYPES
++
++    return list(GPU_MEMORY_ALL_TYPES) + list(PLATFORM_GATED_TAGS)
++
++
++def default_release_tags() -> List[str]:
++    """What a tag-less release means in this process."""
++    from sglang.srt.constants import GPU_MEMORY_ALL_TYPES
++
++    return list(GPU_MEMORY_ALL_TYPES) + list(enabled_platform_tags())
++
++
++def resolve_release_tags(raw_tags: Optional[List[str]]) -> List[str]:
++    """Resolve a request's tag list; raise ValueError on an unknown tag."""
++    if not raw_tags:
++        return default_release_tags()
++
++    tags = list(dict.fromkeys(raw_tags))
++    unknown = sorted(set(tags) - set(all_known_tags()))
++    if unknown:
++        raise ValueError(f"Unknown memory occupation tag(s): {unknown}")
++
++    enabled = set(enabled_platform_tags())
++    dropped = [tag for tag in tags if tag in PLATFORM_GATED_TAGS and tag not in enabled]
++    if dropped:
++        logger.info(
++            "Memory occupation tag(s) %s are not supported on this platform; "
++            "ignoring them.",
++            dropped,
++        )
++    return [tag for tag in tags if tag not in dropped]
++
++
++def make_sleep_comm_backend(
++    tp_worker: Any, draft_worker: Any, scheduler: Any
++) -> Optional[SleepCommBackend]:
++    """The current process's backend instance, or None when none registered."""
++    backend_cls = _BACKEND_CLS
++    if backend_cls is None:
++        return None
++    return backend_cls(
++        tp_worker=tp_worker, draft_worker=draft_worker, scheduler=scheduler
++    )
 diff --git a/python/sglang/srt/utils/torch_memory_saver_adapter.py b/python/sglang/srt/utils/torch_memory_saver_adapter.py
-index 613fd033b8..cabcb01cc1 100644
+index 613fd03..cabcb01 100644
 --- a/python/sglang/srt/utils/torch_memory_saver_adapter.py
 +++ b/python/sglang/srt/utils/torch_memory_saver_adapter.py
 @@ -64,7 +64,7 @@ class TorchMemorySaverAdapter(ABC):

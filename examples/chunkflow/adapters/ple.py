@@ -6,13 +6,16 @@ from __future__ import annotations
 
 import inspect
 import os
-from collections.abc import Callable
 from contextvars import ContextVar
 from functools import wraps
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from examples.chunkflow.adapters import prefix
 from examples.chunkflow.runtime import UNIT_ATTR, ChunkflowRuntime
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 _ACTIVE: ContextVar[Any] = ContextVar("chunkflow_ple_batch", default=None)

@@ -5,15 +5,15 @@ dependencies."""
 
 import asyncio
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Callable, Optional
 
 
 @dataclass
 class _RunState:
     done: asyncio.Event = field(default_factory=asyncio.Event)
-    thread: Optional[threading.Thread] = None
-    error: Optional[Exception] = None
+    thread: threading.Thread | None = None
+    error: Exception | None = None
 
 
 class BackgroundLoopRunner:
@@ -25,9 +25,9 @@ class BackgroundLoopRunner:
     """
 
     def __init__(self) -> None:
-        self._state: Optional[_RunState] = None
+        self._state: _RunState | None = None
 
-    async def run(self, target: Callable[[], None], *, before_start: Optional[Callable[[], None]] = None) -> None:
+    async def run(self, target: Callable[[], None], *, before_start: Callable[[], None] | None = None) -> None:
         state = self._state
         if state is None or not state.thread.is_alive():
             if before_start is not None:

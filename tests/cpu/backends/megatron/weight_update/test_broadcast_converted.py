@@ -10,41 +10,20 @@ multi-rank scenarios.
 
 from __future__ import annotations
 
-import ast
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
 
+from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
+from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import (
+    _broadcast_converted_bucket,
+    _broadcast_converted_phase,
+    _compute_slot_size,
+    _decode_metadata,
+    _encode_metadata,
+)
 from relax.utils.types import ParamInfo
-
-
-# Load the actual collective functions without importing the training backend.
-# Global Megatron stubs trigger model/MTP registration in spawned workers and
-# make this CPU/Gloo regression depend on the installed GPU image.
-_SOURCE = Path(__file__).resolve().parents[5] / "relax/backends/megatron/weight_update/hf_weight_iterator_bridge.py"
-_FUNCTIONS = {
-    "_broadcast_converted_bucket",
-    "_broadcast_converted_phase",
-    "_compute_slot_size",
-    "_decode_metadata",
-    "_encode_metadata",
-}
-_CONSTANTS = {"_DTYPE_TO_CODE", "_CODE_TO_DTYPE"}
-_nodes = [
-    node
-    for node in ast.parse(_SOURCE.read_text()).body
-    if (isinstance(node, ast.FunctionDef) and node.name in _FUNCTIONS)
-    or (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in _CONSTANTS for t in node.targets))
-]
-_scope = {"torch": torch, "dist": torch.distributed, "mpu": SimpleNamespace()}
-exec(compile(ast.Module(body=_nodes, type_ignores=[]), str(_SOURCE), "exec"), _scope)
-_broadcast_converted_bucket = _scope["_broadcast_converted_bucket"]
-_broadcast_converted_phase = _scope["_broadcast_converted_phase"]
-_compute_slot_size = _scope["_compute_slot_size"]
-_decode_metadata = _scope["_decode_metadata"]
-_encode_metadata = _scope["_encode_metadata"]
 
 
 # ---------------------------------------------------------------------------
@@ -101,10 +80,7 @@ def _make_phase_mocks(all_converted_per_rank, bucket_infos, group_ranks):
         if ac is not None:
             meta_cache[r] = _encode_metadata(ac, bucket_infos, group_ranks_set, r, max_slot_size)
 
-    allreduce_call_count = [0]
-
     def fake_all_reduce(tensor, op=None, group=None):
-        allreduce_call_count[0] += 1
         if tensor.numel() == 1:
             tensor.fill_(max_slot_size)
         else:
@@ -306,14 +282,14 @@ class TestBroadcastQuantizedBucket:
 
     @staticmethod
     def _run_bucket(bucket_infos, all_converted, pp_size, ep_size):
-        mock_dist, mock_mpu = MagicMock(), MagicMock()
-        with patch.dict(_broadcast_converted_bucket.__globals__, dist=mock_dist, mpu=mock_mpu):
-            mock_dist.get_rank.return_value = 0
-            mock_mpu.get_pipeline_model_parallel_world_size.return_value = pp_size
-            mock_mpu.get_expert_model_parallel_world_size.return_value = ep_size
-            mock_mpu.get_pipeline_model_parallel_group.return_value = MagicMock()
-            mock_mpu.get_expert_model_parallel_group.return_value = MagicMock()
-
+        mpu = SimpleNamespace(
+            get_pipeline_model_parallel_world_size=lambda: pp_size,
+            get_expert_model_parallel_world_size=lambda: ep_size,
+        )
+        with (
+            patch.object(bridge.dist, "get_rank", return_value=0),
+            patch.object(bridge, "mpu", mpu),
+        ):
             return _broadcast_converted_bucket(bucket_infos, all_converted, device="cpu")
 
     def test_no_broadcast_pp1_ep1(self):
@@ -503,7 +479,7 @@ def _cached_gloo_worker(rank: int, rendezvous: str) -> None:
     """Exercise real PP->EP collectives locally, without Ray or CUDA."""
     from datetime import timedelta
 
-    import torch.distributed as distributed
+    from torch import distributed
 
     distributed.init_process_group(
         "gloo", init_method=rendezvous, rank=rank, world_size=4, timeout=timedelta(seconds=60)
@@ -516,61 +492,59 @@ def _cached_gloo_worker(rank: int, rendezvous: str) -> None:
         caches = ({}, {})
         previous = None
         actual_reduce = distributed.all_reduce
-        for step in range(5):
-            # Only rank 3 changes schema. Both PP and EP must refresh together.
-            expected = []
-            for owner in range(4):
-                name = f"expert{owner}" if step < 2 or owner != 3 else "renamed_expert3"
-                values = _make_converted(name, value=10 * step + owner)
-                if step >= 2 and owner == 3:
-                    values[0] = (values[0][0], torch.full((2, 3), step, dtype=torch.int64).t())
-                if step == 4 and owner == 2:
-                    values = []
-                expected.append(values)
-            local = [values if owner == rank else None for owner, values in enumerate(expected)]
-            if step == 3 and rank == 1:
-                # A local eviction must not desynchronize the collective sequence.
-                caches[0].clear()
-            with (
-                patch.dict(
-                    _broadcast_converted_bucket.__globals__,
-                    mpu=SimpleNamespace(
-                        get_pipeline_model_parallel_world_size=lambda: 2,
-                        get_expert_model_parallel_world_size=lambda: 2,
-                        get_pipeline_model_parallel_group=lambda: pp,
-                        get_expert_model_parallel_group=lambda: ep,
-                    ),
-                ),
-                patch.object(distributed, "all_reduce", wraps=actual_reduce) as reduce,
-            ):
-                result = _broadcast_converted_bucket(infos, local, "cpu", phase_caches=caches)
-                expected_calls = {0: 4, 1: 2, 2: 3 + (rank >= 2), 3: 2 + (rank < 2), 4: 3 + (rank >= 2)}
-                assert reduce.call_count == expected_calls[step]
-            assert [name for name, _ in result] == [name for values in expected for name, _ in values]
-            for (_, actual), (_, target) in zip(result, [pair for values in expected for pair in values], strict=True):
-                torch.testing.assert_close(actual, target)
-            if previous is not None:
-                for (_, tensor), saved in zip(previous[0], previous[1], strict=True):
-                    torch.testing.assert_close(tensor, saved)
-            previous = result, [tensor.clone() for _, tensor in result]
+        mpu = SimpleNamespace(
+            get_pipeline_model_parallel_world_size=lambda: 2,
+            get_expert_model_parallel_world_size=lambda: 2,
+            get_pipeline_model_parallel_group=lambda: pp,
+            get_expert_model_parallel_group=lambda: ep,
+        )
+        with patch.object(bridge, "mpu", mpu):
+            for step in range(5):
+                # Only rank 3 changes schema. Both PP and EP must refresh together.
+                expected = []
+                for owner in range(4):
+                    name = f"expert{owner}" if step < 2 or owner != 3 else "renamed_expert3"
+                    values = _make_converted(name, value=10 * step + owner)
+                    if step >= 2 and owner == 3:
+                        values[0] = (values[0][0], torch.full((2, 3), step, dtype=torch.int64).t())
+                    if step == 4 and owner == 2:
+                        values = []
+                    expected.append(values)
+                local = [values if owner == rank else None for owner, values in enumerate(expected)]
+                if step == 3 and rank == 1:
+                    # A local eviction must not desynchronize the collective sequence.
+                    caches[0].clear()
+                with patch.object(distributed, "all_reduce", wraps=actual_reduce) as reduce:
+                    result = _broadcast_converted_bucket(infos, local, "cpu", phase_caches=caches)
+                    expected_calls = {0: 4, 1: 2, 2: 3 + (rank >= 2), 3: 2 + (rank < 2), 4: 3 + (rank >= 2)}
+                    assert reduce.call_count == expected_calls[step]
+                assert [name for name, _ in result] == [name for values in expected for name, _ in values]
+                for (_, actual), (_, target) in zip(
+                    result, [pair for values in expected for pair in values], strict=True
+                ):
+                    torch.testing.assert_close(actual, target)
+                if previous is not None:
+                    for (_, tensor), saved in zip(previous[0], previous[1], strict=True):
+                        torch.testing.assert_close(tensor, saved)
+                previous = result, [tensor.clone() for _, tensor in result]
 
-            # The retained plan must not keep payload tensors or process groups.
-            def check_cpu_metadata(value):
-                assert not isinstance(value, (torch.Tensor, distributed.ProcessGroup))
-                if isinstance(value, dict):
-                    for item in value.values():
-                        check_cpu_metadata(item)
-                elif isinstance(value, (tuple, list)):
-                    for item in value:
-                        check_cpu_metadata(item)
+                # The retained plan must not keep payload tensors or process groups.
+                def check_cpu_metadata(value):
+                    assert not isinstance(value, (torch.Tensor, distributed.ProcessGroup))
+                    if isinstance(value, dict):
+                        for item in value.values():
+                            check_cpu_metadata(item)
+                    elif isinstance(value, (tuple, list)):
+                        for item in value:
+                            check_cpu_metadata(item)
 
-            check_cpu_metadata(caches)
+                check_cpu_metadata(caches)
     finally:
         distributed.destroy_process_group()
 
 
 def test_cached_broadcast_pp_ep_values_and_collective_invalidation(tmp_path):
-    import torch.multiprocessing as multiprocessing
+    from torch import multiprocessing
 
     multiprocessing.start_processes(
         _cached_gloo_worker,

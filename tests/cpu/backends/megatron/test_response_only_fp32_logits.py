@@ -5,6 +5,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from relax.backends.megatron import model as training
 from tests.cpu.backends.megatron.test_score_centering_loss import _args, _backend
 
 
@@ -94,7 +95,7 @@ def test_chunked_grpo_main_head_loss_and_gradients(monkeypatch, cp_size, cp_rank
         opd_token_selection=None,
         eps_clip=0.2,
         eps_clip_high=0.2,
-        sft_logits_chunk_size=3,
+        log_probs_chunk_size=3,
         entropy_coef=entropy_coef,
         overlap_grad_reduce=True,
         recompute_loss_function=False,
@@ -124,7 +125,6 @@ def test_chunked_grpo_main_head_loss_and_gradients(monkeypatch, cp_size, cp_rank
         call_sizes.append(states.size(0))
         return F.linear(states.float(), weight).bfloat16(), None
 
-    head._relax_grpo_response_head = True
     head._relax_chunked_grad_overlap_safe = True
 
     def unexpected_fused_ce(*_):
@@ -163,7 +163,7 @@ def test_chunked_grpo_main_head_loss_and_gradients(monkeypatch, cp_size, cp_rank
     )
     torch.testing.assert_close(got_loss, want_loss, rtol=0, atol=0)
     torch.testing.assert_close(got_metrics, want_metrics, rtol=0, atol=0)
-    assert max(call_sizes) <= args.sft_logits_chunk_size
+    assert max(call_sizes) <= args.log_probs_chunk_size
     assert sum(call_sizes) == max(1, token_count)
     got_loss.backward()
     want_loss.backward()
@@ -173,8 +173,6 @@ def test_chunked_grpo_main_head_loss_and_gradients(monkeypatch, cp_size, cp_rank
 
 
 def test_chunked_grpo_main_bypass_preserves_detached_mtp_calls(monkeypatch):
-    training = pytest.importorskip("relax.backends.megatron.model", exc_type=ImportError)
-    use_head = training._use_grpo_response_head
     args = _args(
         advantage_estimator="grpo",
         bf16=True,
@@ -183,12 +181,12 @@ def test_chunked_grpo_main_bypass_preserves_detached_mtp_calls(monkeypatch):
         mtp_detach_paths=("lm-head",),
         untie_embeddings_and_output_weights=True,
     )
-    monkeypatch.delenv("RELAX_GRPO_CHUNKED_LM_HEAD", raising=False)
-    assert not use_head(args)
-    monkeypatch.setenv("RELAX_GRPO_CHUNKED_LM_HEAD", "1")
-    assert use_head(args)
+    monkeypatch.delenv("RELAX_RL_SELECTIVE_LOGITS", raising=False)
+    assert not training._resolve_rl_selective_logits(args, "actor")
+    monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", "1")
+    assert training._resolve_rl_selective_logits(args, "actor")
     with pytest.raises(ValueError, match="detach"):
-        use_head(_args(**(vars(args) | {"mtp_detach_paths": ()})))
+        training._resolve_rl_selective_logits(_args(**(vars(args) | {"mtp_detach_paths": ()})), "actor")
 
     class Head(torch.nn.Linear):
         sequence_parallel = False
@@ -207,14 +205,23 @@ def test_chunked_grpo_main_bypass_preserves_detached_mtp_calls(monkeypatch):
             assert mtp_logits.shape == (5 - start, 1, 7)
         passthrough, _ = head(hidden)
         assert passthrough is hidden
-    assert project._relax_grpo_response_head
     main_logits, _ = project(hidden[:2])
     torch.testing.assert_close(main_logits, head(hidden[:2])[0], rtol=0, atol=0)
 
 
-def test_supports_fp32_output_inspects_wrapper_stack_and_language_model():
-    training = pytest.importorskip("relax.backends.megatron.model", exc_type=ImportError)
+@pytest.mark.parametrize("last_pp_rank", [False, True])
+def test_grpo_non_output_chunk_keeps_hidden_states(monkeypatch, last_pp_rank):
+    monkeypatch.setattr(training.mpu, "is_pipeline_last_stage", lambda: last_pp_rank)
+    stage = torch.nn.Module()
+    stage.post_process = False  # An earlier VPP chunk can live on the last physical rank.
+    stage.output_layer = torch.nn.Identity()
+    hidden = torch.randn(4, 1, 8, requires_grad=True)
+    with training._bypass_output_layer(stage, grpo_response_head=True) as project:
+        assert project is None
+        assert stage.output_layer(hidden) is hidden
 
+
+def test_supports_fp32_output_inspects_wrapper_stack_and_language_model():
     class StrictModel(torch.nn.Module):
         def forward(self, input_ids, position_ids=None, attention_mask=None, labels=None, packed_seq_params=None):
             return input_ids
@@ -258,7 +265,6 @@ def test_supports_fp32_output_inspects_wrapper_stack_and_language_model():
 def test_forward_only_skips_fp32_output_for_models_without_parameter(monkeypatch):
     from types import SimpleNamespace
 
-    training = pytest.importorskip("relax.backends.megatron.model", exc_type=ImportError)
     args = _args(
         advantage_estimator="grpo",
         bf16=True,
@@ -273,6 +279,7 @@ def test_forward_only_skips_fp32_output_for_models_without_parameter(monkeypatch
         seq_length=4,
         use_dynamic_batch_size=False,
         use_rollout_entropy=False,
+        rl_selective_logits=False,
     )
     batch = dict(
         unconcat_tokens=[torch.tensor([0, 1, 2])],
@@ -318,16 +325,18 @@ def test_forward_only_skips_fp32_output_for_models_without_parameter(monkeypatch
         seen_dtypes.append(logits.dtype)
         return torch.empty(0), {"ok": [torch.ones(1)]}
 
-    monkeypatch.setattr(training, "get_log_probs_and_entropy", score)
     monkeypatch.setattr(training, "get_batch", lambda *a, **kw: batch)
-    monkeypatch.setattr(training, "get_model_config", lambda m: SimpleNamespace(timers=None))
+    monkeypatch.setattr(training, "get_model_config", lambda m: SimpleNamespace(timers=None, fp8=None))
     monkeypatch.setattr(training.mpu, "is_pipeline_last_stage", lambda: True)
 
-    for model, expected_dtype in [
-        (StrictModel(), torch.float32),
-        (VLStrictModel(), torch.float32),
-        (Float16StrictModel(), torch.bfloat16),
+    for model, replay, prefix, expected_dtype in [
+        (StrictModel(), False, "", torch.float32),
+        (VLStrictModel(), False, "", torch.float32),
+        (Float16StrictModel(), False, "", torch.bfloat16),
+        (Float16StrictModel(), True, "", torch.float32),
+        (Float16StrictModel(), True, "ref_", torch.bfloat16),
     ]:
+        args.use_rollout_sampling_replay = replay
         iterator = Iterator()
 
         def cpu_schedule(**kwargs):
@@ -337,16 +346,17 @@ def test_forward_only_skips_fp32_output_for_models_without_parameter(monkeypatch
 
         monkeypatch.setattr(training, "get_forward_backward_func", lambda: cpu_schedule)
         seen_dtypes.clear()
-        training.forward_only(score, args, [model], [iterator], [1], per_sample_output=False)
+        training.forward_only(
+            score, args, [model], [iterator], [1], store_prefix=prefix, per_sample_output=False, policy_log_probs=True
+        )
         assert seen_dtypes == [expected_dtype]
         if isinstance(model, Float16StrictModel):
-            assert model.seen_fp32_output == [False]
+            assert model.seen_fp32_output == [expected_dtype == torch.float32]
 
 
 def test_chunked_mtp_lora_sp_guard_covers_grpo_only_opt_in(monkeypatch):
     from types import SimpleNamespace
 
-    training = pytest.importorskip("relax.backends.megatron.model", exc_type=ImportError)
     head = torch.nn.Module()
     head.to_wrap = SimpleNamespace(sequence_parallel=True)
     chunk = torch.nn.Module()
@@ -367,14 +377,134 @@ def test_chunked_mtp_lora_sp_guard_covers_grpo_only_opt_in(monkeypatch):
         use_opd=False,
         mtp_only_training=False,
         cross_entropy_loss_fusion=False,
+        rl_selective_logits=False,
+        recompute_loss_function=False,
     )
-    monkeypatch.delenv("RELAX_GRPO_CHUNKED_LM_HEAD", raising=False)
+    monkeypatch.delenv("RELAX_RL_SELECTIVE_LOGITS", raising=False)
     monkeypatch.delenv("RELAX_GRPO_CHUNKED_MTP_LOSS", raising=False)
-    training._validate_chunked_mtp_lora_head(args, [chunk])
+    training.synchronize_model_setup(args, training._chunked_head_error(args, [chunk]))
 
     monkeypatch.setenv("RELAX_GRPO_CHUNKED_MTP_LOSS", "1")
     with pytest.raises(ValueError, match="without LoRA"):
-        training._validate_chunked_mtp_lora_head(args, [chunk])
+        training.synchronize_model_setup(args, training._chunked_head_error(args, [chunk]))
 
     config.mtp_loss_type = "e2e_tv"
-    training._validate_chunked_mtp_lora_head(args, [chunk])
+    training.synchronize_model_setup(args, training._chunked_head_error(args, [chunk]))
+
+
+@pytest.mark.parametrize("temperature", [1.0, 0.7])
+def test_masked_grpo_matches_dense_policy_loss_and_gradients(monkeypatch, temperature):
+    backend, _ = _backend(monkeypatch)
+    args = _args(
+        advantage_estimator="grpo",
+        bf16=True,
+        use_opd=False,
+        opd_token_selection=None,
+        rollout_temperature=temperature,
+        context_parallel_size=1,
+        use_rollout_sampling_replay=False,
+        use_rollout_entropy=False,
+        custom_tis_function_path=None,
+        calculate_per_token_loss=True,
+        eps_clip=0.2,
+        eps_clip_high=0.2,
+        eps_clip_c=3.0,
+        kl_coef=0.0,
+        use_kl_loss=True,
+        kl_loss_coef=0.03,
+        kl_loss_type="low_var_kl",
+        use_unbiased_kl=False,
+        use_tis=True,
+        tis_clip=2.0,
+        tis_clip_low=0.0,
+    )
+    masks = [torch.tensor([1, 0, 0, 1, 0, 1]), torch.ones(2), torch.zeros(3)]
+    lengths = [9, 6, 5]
+    responses = [mask.numel() for mask in masks]
+    batch = {
+        "total_lengths": lengths,
+        "response_lengths": responses,
+        "unconcat_tokens": [torch.arange(n) % 11 for n in lengths],
+        "loss_masks": masks,
+        "advantages": torch.linspace(-0.9, 1.1, sum(responses)),
+    }
+    reducer = backend.get_sum_of_sample_mean(lengths, responses, masks, True)
+    logits = torch.randn(1, sum(lengths), 11, generator=torch.Generator().manual_seed(32)).bfloat16()
+    with torch.no_grad():
+        _, scores = backend.get_log_probs_and_entropy(logits.float(), args=args, with_entropy=False, **batch)
+    batch["rollout_log_probs"] = scores["log_probs"]
+    batch["log_probs"] = [x + 0.05 for x in scores["log_probs"]]
+    batch["ref_log_probs"] = [x - 0.1 for x in scores["log_probs"]]
+    dense = logits.clone().requires_grad_()
+    expected_loss, expected_metrics = backend.policy_loss_function(args, batch, dense, reducer)
+    expected_loss.backward()
+
+    # A hybrid step may merge a partially masked mini with a fully dense or empty mini.
+    fields = ("loss_masks", "response_lengths", "total_lengths")
+    left = {key: batch[key][:2] for key in fields}
+    right = {key: batch[key][2:] for key in fields}
+    for mini in (left, right):
+        backend.prepare_response_indices(args, mini, device=logits.device)
+    batch["response_indices"] = left["response_indices"] + right["response_indices"]
+    indices, full, empty = batch["response_indices"]
+    assert indices.tolist() == [0, 3, 5] and empty is None and full is None
+    assert indices.untyped_storage().nbytes() == indices.nbytes
+    for key in ("log_probs", "ref_log_probs"):
+        batch[key][0] = batch[key][0] * masks[0]
+    # Masked observations can have arbitrarily low behavior probability. Sparse
+    # scoring must match the finite dense reference without mutating rollout data.
+    batch["rollout_log_probs"][0][1:3] = torch.tensor([-1000.0, -torch.inf])
+    actual = logits.clone().requires_grad_()
+    loss, metrics = backend.policy_loss_function(args, batch, actual, reducer)
+    assert batch["rollout_log_probs"][0][2].isneginf()
+    loss.backward()
+    torch.testing.assert_close(loss, expected_loss, atol=0, rtol=0)
+    torch.testing.assert_close(metrics, expected_metrics, atol=0, rtol=0)
+    torch.testing.assert_close(actual.grad, dense.grad, atol=0, rtol=0)
+    assert torch.count_nonzero(actual.grad)
+
+
+def test_forward_sort_preserves_step_boundaries_and_restores_output_order():
+    from relax.backends.megatron.data import DataIterator
+
+    batch = {"total_lengths": [2, 7, 5, 8, 10], "sample_indices": list(range(5))}
+    iterator = DataIterator(batch, micro_batch_size=1)
+    iterator.sort_forward_by_length([3, 2])
+    order = [iterator.get_next(["sample_indices"])["sample_indices"][0] for _ in range(5)]
+    assert order == [1, 2, 0, 4, 3]
+    assert training._restore_micro_batch_output_order(order, iterator.micro_batch_indices) == batch["sample_indices"]
+
+
+def test_hybrid_grpo_plans_sparse_indices_before_upload(monkeypatch):
+    from relax.backends.megatron import cp_utils
+    from relax.utils.data import stream_dataloader as stream
+
+    # Meta tensors cannot be copied back to CPU. This catches planning after the upload.
+    monkeypatch.setattr(stream.device_utils, "make_current_torch_device", lambda: torch.device("meta"))
+    monkeypatch.setattr(stream.mpu, "is_pipeline_last_stage", lambda: True)
+    monkeypatch.setattr(cp_utils.mpu, "get_context_parallel_world_size", lambda: 1)
+    args = _args(
+        hybrid=True,
+        train_backend="megatron",
+        advantage_estimator="grpo",
+        compute_advantages_and_returns=True,
+        rollout_data_postprocess_path=None,
+        bf16=True,
+        use_opd=False,
+        context_parallel_size=1,
+        use_rollout_sampling_replay=False,
+        use_rollout_entropy=False,
+        use_rollout_indexer_replay=False,
+        custom_tis_function_path=None,
+        kl_coef=0.0,
+    )
+    batch = {
+        "tokens": [[1, 2, 3, 4], [5, 6, 7]],
+        "total_lengths": [4, 3],
+        "response_lengths": [3, 2],
+        "loss_masks": [[1, 0, 1], torch.ones(2, dtype=torch.int)],
+    }
+    stream.post_process_rollout_data(args, batch)
+    sparse, dense = batch["response_indices"]
+    assert all(mask.is_meta for mask in batch["loss_masks"])
+    assert sparse.is_meta and sparse.numel() == 2 and dense is None

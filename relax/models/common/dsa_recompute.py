@@ -75,6 +75,7 @@ def configure_indexer_recompute_reuse(attention: Any, *, pool_size: int = 1) -> 
         attention_bias: Tensor | None = None,
         packed_seq_params: Any = None,
         up_v_weight: Tensor | None = None,
+        deferred_k_up: Tensor | None = None,
     ) -> Tensor:
         options = dict(
             x=x,
@@ -85,6 +86,8 @@ def configure_indexer_recompute_reuse(attention: Any, *, pool_size: int = 1) -> 
             packed_seq_params=packed_seq_params,
             up_v_weight=up_v_weight,
         )
+        if deferred_k_up is not None:
+            options["deferred_k_up"] = deferred_k_up
         scope = getattr(packed_seq_params, _SCOPE_ATTR, None)
         if scope is None or not self.training or not _is_checkpointing() or self.index_share:
             return original.__func__(self, query, key, value, attention_mask, **options)

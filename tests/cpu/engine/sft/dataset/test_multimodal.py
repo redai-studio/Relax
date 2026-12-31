@@ -211,7 +211,7 @@ async def test_preprocess_multimodal_async_dispatches_to_executor():
 
     pool = _FakePool()
 
-    def _fake_worker(text, mm_inputs_ipc, kwargs):  # noqa: ARG001
+    def _fake_worker(text, mm_inputs_ipc, kwargs):
         pool.calls += 1
         return expected_prompt_ids, expected_inputs
 
@@ -273,6 +273,7 @@ def test_worker_forwards_disabled_video_audio_option(monkeypatch):
         "video prompt",
         {"videos": [frames]},
         {**options, "videos_kwargs": {"do_sample_frames": False, "do_resize": False}},
+        share_memory=True,
     )
     assert process.call_args.args[1]["videos"][0] is frames
     assert not frames.is_shared()

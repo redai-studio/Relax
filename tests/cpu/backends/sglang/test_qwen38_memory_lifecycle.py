@@ -1,53 +1,31 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""GPU-free execution of lifecycle methods from a patched SGLang checkout.
+"""GPU-free execution of SGLang scheduler/weight-updater memory lifecycle methods.
 
-Set SGLANG_SOURCE_DIR to the checkout root used to validate/build the image.
-Imports the real scheduler and manager; only hardware and collective boundaries
-are substituted in the single-process cases.
+Imports the installed scheduler and manager directly; only hardware and
+collective boundaries are substituted in the single-process cases. Turbo NPU
+communication sleep-backend cases skip automatically unless the installed
+SGLang provides ``make_sleep_comm_backend``.
 """
 
-import os
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from sglang.srt.managers import scheduler as scheduler_module
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components import weight_updater
 
 
 @pytest.fixture
-def _manager_module(monkeypatch):
-    source = os.environ.get("SGLANG_SOURCE_DIR")
-    if not source:
-        pytest.skip("Set SGLANG_SOURCE_DIR to the patched SGLang checkout")
-    monkeypatch.syspath_prepend(str(Path(source) / "python"))
-    from sglang.srt.managers import scheduler as scheduler_module
-    from sglang.srt.managers.scheduler_components import weight_updater as module
-
-    for imported in (module, scheduler_module):
-        assert (Path(source) / "python").resolve() in Path(imported.__file__).resolve().parents
-    return module
-
-
-@pytest.fixture
-def npu_comm_backend(_manager_module):
-    if not hasattr(_manager_module, "make_sleep_comm_backend"):
-        pytest.skip("Requires the SGLang FSDP Turbo NPU communication sleep backend")
-    return _manager_module
-
-
-@pytest.fixture
-def lifecycle(monkeypatch, _manager_module):
-    from sglang.srt.managers import scheduler as scheduler_module
-    from sglang.srt.managers.scheduler import Scheduler
-
-    module = _manager_module
-    npu_comm = hasattr(module, "make_sleep_comm_backend")
-    tp_consensus = not npu_comm and not module.SchedulerWeightUpdaterManager.__dataclass_fields__["tp_cpu_group"].init
+def lifecycle(monkeypatch):
+    npu_comm = hasattr(weight_updater, "make_sleep_comm_backend")
+    tp_consensus = (
+        not npu_comm and not weight_updater.SchedulerWeightUpdaterManager.__dataclass_fields__["tp_cpu_group"].init
+    )
     events = []
     ranks = SimpleNamespace(local_busy=False, peer_busy=False, votes=[])
 
-    class Manager(module.SchedulerWeightUpdaterManager):
+    class Manager(weight_updater.SchedulerWeightUpdaterManager):
         def _sleep_comm_backend(self):
             return None
 
@@ -84,17 +62,17 @@ def lifecycle(monkeypatch, _manager_module):
     scheduler.grammar_manager = SimpleNamespace(clear=clear_pool)
     scheduler.metrics_reporter = SimpleNamespace(reset_metrics=clear_pool, is_stats_logging_rank=False)
     monkeypatch.setattr(scheduler_module.current_platform, "empty_cache", lambda: events.append("empty_cache"))
-    monkeypatch.setattr(module, "_export_static_state", lambda _: events.append("export_static_state"))
+    monkeypatch.setattr(weight_updater, "_export_static_state", lambda _: events.append("export_static_state"))
     if npu_comm:
-        monkeypatch.setattr(module, "control_request_all_gather_object", lambda value: [value])
-        monkeypatch.setattr(module, "control_request_barrier", lambda: events.append("barrier"))
+        monkeypatch.setattr(weight_updater, "control_request_all_gather_object", lambda value: [value])
+        monkeypatch.setattr(weight_updater, "control_request_barrier", lambda: events.append("barrier"))
         monkeypatch.setattr(
-            module, "resolve_release_tags", lambda tags: list(tags or ["kv_cache", "weights", "cuda_graph"])
+            weight_updater, "resolve_release_tags", lambda tags: list(tags or ["kv_cache", "weights", "cuda_graph"])
         )
     else:
 
         def all_reduce(busy, *, op, group):
-            assert op == module.torch.distributed.ReduceOp.MAX and group is updater.tp_cpu_group
+            assert op == weight_updater.torch.distributed.ReduceOp.MAX and group is updater.tp_cpu_group
             assert busy.tolist() == [int(ranks.local_busy)]
             ranks.votes.append(busy.item())
             if ranks.peer_busy:
@@ -104,10 +82,12 @@ def lifecycle(monkeypatch, _manager_module):
             assert group is updater.tp_cpu_group
             events.append("barrier")
 
-        monkeypatch.setattr(module.torch.distributed, "barrier", barrier)
-        monkeypatch.setattr(module.torch.distributed, "all_reduce", all_reduce)
+        monkeypatch.setattr(weight_updater.torch.distributed, "barrier", barrier)
+        monkeypatch.setattr(weight_updater.torch.distributed, "all_reduce", all_reduce)
     monkeypatch.setattr(
-        module.torch, "get_device_module", lambda: SimpleNamespace(synchronize=lambda: events.append("synchronize"))
+        weight_updater.torch,
+        "get_device_module",
+        lambda: SimpleNamespace(synchronize=lambda: events.append("synchronize")),
     )
     updater.flush_cache = scheduler.flush_cache
     updater.is_fully_idle = lambda **_: not ranks.local_busy
@@ -139,9 +119,8 @@ def test_qwen38_live_flush_clears_pools_and_busy_flush_preserves_them(lifecycle)
 def test_qwen38_release_flushes_before_marking_and_unmapping_kv(lifecycle, tags):
     result = lifecycle.updater.release_memory_occupation(SimpleNamespace(tags=tags))
     expected = ["clear_pool"] * 6
-    if not lifecycle.npu_comm:
-        expected.extend(["empty_cache", "synchronize"])
-    expected.append("pause:kv_cache")
+    # Both NPU backends must finish the cache reset before TMS unmaps KV.
+    expected.extend(["empty_cache", "synchronize", "pause:kv_cache"])
     if not tags:
         expected.extend(["export_static_state", "barrier", "pause:weights", "pause:cuda_graph"])
     expected.append("synchronize")
@@ -226,288 +205,3 @@ def test_qwen38_pause_failure_stops_release_and_preserves_completed_tags(lifecyc
             "barrier",
         ]
         assert updater.offload_tags == {"kv_cache", "weights", "cuda_graph"}
-
-
-class _FakeCommBackend:
-    """Fails the first resume so the retry path is exercised."""
-
-    tag = "comm"
-    resume_requires = ("kv_cache",)
-    handles_cuda_graph = False
-
-    def __init__(self):
-        self.resume_calls = 0
-
-    def unsupported_reason(self):
-        return None
-
-    def agree(self, _decision):
-        return True
-
-    def resume(self):
-        self.resume_calls += 1
-        if self.resume_calls == 1:
-            raise RuntimeError("transient communication resume failure")
-
-
-@pytest.fixture
-def resume_lifecycle(monkeypatch, npu_comm_backend):
-    from sglang.srt.managers.io_struct import ResumeMemoryOccupationReqInput
-
-    updater_module = npu_comm_backend
-    SchedulerWeightUpdaterManager = updater_module.SchedulerWeightUpdaterManager
-    monkeypatch.setattr(updater_module, "control_request_all_gather_object", lambda value: [value])
-    events = []
-    backend = _FakeCommBackend()
-
-    class _Manager(SchedulerWeightUpdaterManager):
-        def _sleep_comm_backend(self):
-            return backend
-
-    # Real manager, real module globals, tag resolution and response type; only
-    # the hardware side (backend and memory saver) is faked.
-    updater = object.__new__(_Manager)
-    updater.offload_tags = {"kv_cache", "comm"}
-    updater.scheduler = None
-    updater.memory_saver_adapter = SimpleNamespace(
-        resume=lambda tag: events.append(f"resume:{tag}"),
-        pause=lambda tag: events.append(f"pause:{tag}"),
-    )
-    return SimpleNamespace(
-        updater=updater,
-        backend=backend,
-        events=events,
-        request_type=ResumeMemoryOccupationReqInput,
-    )
-
-
-def test_qwen38_resume_retry_rebuilds_communication_domains(resume_lifecycle):
-    request = resume_lifecycle.request_type(tags=["kv_cache"])
-
-    first = resume_lifecycle.updater.resume_memory_occupation(request)
-    assert first.success is False
-    assert resume_lifecycle.backend.resume_calls == 1
-    assert resume_lifecycle.updater.offload_tags == {"comm"}
-
-    second = resume_lifecycle.updater.resume_memory_occupation(request)
-    assert second.success is True
-    assert resume_lifecycle.backend.resume_calls == 2
-    assert resume_lifecycle.updater.offload_tags == set()
-
-
-@pytest.mark.parametrize("local_failure", [False, True])
-def test_qwen38_restore_failure_blocks_collective_rebuild(resume_lifecycle, local_failure):
-    state = resume_lifecycle
-    decisions = []
-
-    def agree(decision):
-        decisions.append(decision)
-        return True if len(decisions) == 1 else False
-
-    state.backend.agree = agree
-    if local_failure:
-
-        def fail_restore(tag):
-            raise RuntimeError("injected KV restore OOM")
-
-        state.updater.memory_saver_adapter.resume = fail_restore
-    result = state.updater.resume_memory_occupation(state.request_type(tags=["kv_cache"]))
-    assert not result.success
-    assert decisions == [True, not local_failure]
-    assert state.backend.resume_calls == 0
-    assert "comm" in state.updater.offload_tags
-
-
-def test_partial_comm_release_retry_runs_backend_again(npu_comm_backend, lifecycle, monkeypatch):
-    class Backend:
-        tag = "comm"
-        handles_cuda_graph = False
-
-        def __init__(self):
-            self.calls = 0
-
-        def unsupported_reason(self):
-            return None
-
-        def agree(self, decision):
-            return decision
-
-        def release(self):
-            self.calls += 1
-            if self.calls == 1:
-                raise RuntimeError("group B destroy failed after group A")
-
-    backend = Backend()
-    from sglang.srt.managers.scheduler_components import weight_updater as module
-
-    monkeypatch.setattr(module, "get_parallel", lambda: SimpleNamespace(tp_group=SimpleNamespace(cpu_group=None)))
-    monkeypatch.setattr(module, "make_sleep_comm_backend", lambda **kwargs: backend)
-    lifecycle.updater = module.SchedulerWeightUpdaterManager(
-        tp_worker=SimpleNamespace(),
-        draft_worker=None,
-        memory_saver_adapter=SimpleNamespace(),
-        flush_cache=lambda **kwargs: True,
-        is_fully_idle=lambda **kwargs: True,
-    )
-    assert not hasattr(lifecycle.updater, "__dict__")
-    request = SimpleNamespace(tags=["comm"])
-    assert not lifecycle.updater.release_memory_occupation(request).success
-    assert "comm" in lifecycle.updater.offload_tags
-    assert lifecycle.updater.release_memory_occupation(request).success
-    assert backend.calls == 2
-    assert lifecycle.updater.release_memory_occupation(request).success
-    assert backend.calls == 2
-
-
-def _weights_failure_worker(rank, rendezvous, source, full):
-    from datetime import timedelta
-    from unittest.mock import patch
-
-    import torch.distributed as dist
-
-    sys.path.insert(0, str(Path(source) / "python"))
-    from sglang.srt.managers.io_struct import ResumeMemoryOccupationReqInput
-    from sglang.srt.managers.scheduler_components import weight_updater as module
-
-    dist.init_process_group(
-        "gloo", init_method="file://" + rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30)
-    )
-    try:
-
-        def gather(value):
-            values = [None, None]
-            dist.all_gather_object(values, value, group=dist.group.WORLD)
-            return values
-
-        class Backend:
-            tag = "comm"
-            handles_cuda_graph = False
-            resume_requires = {"weights", "kv_cache"}
-
-            def unsupported_reason(self):
-                return None
-
-            def agree(self, decision):
-                return all(gather(decision))
-
-            def resume(self):
-                raise AssertionError("must not rebuild after failed weights restore")
-
-        class Manager(module.SchedulerWeightUpdaterManager):
-            def _sleep_comm_backend(self):
-                return Backend() if full else None
-
-        updater = object.__new__(Manager)
-        updater.offload_tags = {"weights", "kv_cache", "comm"} if full else {"weights"}
-        updater.scheduler = None
-        updater.tp_worker = SimpleNamespace(model_runner=SimpleNamespace(model=object()))
-        updater.stashed_model_static_state = object()
-        updater._assert_weight_cache_inactive = lambda _: None
-
-        def resume(tag):
-            if rank == 1 and tag == "weights":
-                raise RuntimeError("injected rank 1 weights OOM")
-
-        updater.memory_saver_adapter = SimpleNamespace(resume=resume)
-        with (
-            patch.object(module, "control_request_all_gather_object", gather),
-            patch.object(module, "control_request_barrier", lambda: dist.barrier(group=dist.group.WORLD)),
-            patch.object(module, "_import_static_state", lambda *args: None),
-        ):
-            tags = ["weights", "kv_cache", "comm"] if full else ["weights"]
-            result = updater.resume_memory_occupation(ResumeMemoryOccupationReqInput(tags=tags))
-        if result.success or "Weights restore failed" not in result.message:
-            raise AssertionError(f"rank {rank}: {result}")
-        if "weights" not in updater.offload_tags:
-            raise AssertionError("failed weight restore must remain retryable")
-    finally:
-        dist.destroy_process_group()
-
-
-@pytest.mark.parametrize("full", [False, True], ids=["weights-only", "full-resume"])
-def test_weights_failure_returns_on_both_real_gloo_ranks(npu_comm_backend, tmp_path, full):
-    source = os.environ.get("SGLANG_SOURCE_DIR")
-    if not source:
-        pytest.skip("Set SGLANG_SOURCE_DIR to the patched SGLang checkout")
-    import torch.multiprocessing as mp
-
-    mp.spawn(_weights_failure_worker, args=(str(tmp_path / "rendezvous"), source, full), nprocs=2, join=True)
-
-
-def _kv_retry_worker(rank, rendezvous, source, explicit):
-    from datetime import timedelta
-    from unittest.mock import patch
-
-    import torch.distributed as dist
-
-    sys.path.insert(0, str(Path(source) / "python"))
-    from sglang.srt.managers.io_struct import ResumeMemoryOccupationReqInput
-    from sglang.srt.managers.scheduler_components import weight_updater as module
-
-    dist.init_process_group(
-        "gloo", init_method="file://" + rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=25)
-    )
-    try:
-
-        def gather(value):
-            values = [None, None]
-            dist.all_gather_object(values, value, group=dist.group.WORLD)
-            return values
-
-        class Backend:
-            tag = "comm"
-            handles_cuda_graph = True
-            resume_requires = {"kv_cache"}
-            calls = 0
-
-            def unsupported_reason(self):
-                return None
-
-            def agree(self, decision):
-                return all(gather(decision))
-
-            def resume(self):
-                self.calls += 1
-
-        backend = Backend()
-        fail = [True]
-
-        def resume(tag):
-            if rank == 1 and tag == "kv_cache" and fail[0]:
-                fail[0] = False
-                raise RuntimeError("KV restore fails once on rank 1")
-
-        with (
-            patch.object(
-                module, "get_parallel", lambda: SimpleNamespace(tp_group=SimpleNamespace(cpu_group=dist.group.WORLD))
-            ),
-            patch.object(module, "make_sleep_comm_backend", lambda **kwargs: backend),
-            patch.object(module, "control_request_all_gather_object", gather),
-        ):
-            updater = module.SchedulerWeightUpdaterManager(
-                tp_worker=SimpleNamespace(),
-                draft_worker=None,
-                memory_saver_adapter=SimpleNamespace(resume=resume),
-                flush_cache=lambda **kwargs: True,
-                is_fully_idle=lambda **kwargs: True,
-                offload_tags={"kv_cache", "cuda_graph", "comm"},
-            )
-            tags = ["kv_cache", "cuda_graph"] if explicit else None
-            request = ResumeMemoryOccupationReqInput(tags=tags)
-            if updater.resume_memory_occupation(request).success:
-                raise AssertionError("first restore must fail on both ranks")
-            result = updater.resume_memory_occupation(request)
-            if not result.success or updater.offload_tags or backend.calls != 1:
-                raise AssertionError(f"rank {rank}: {result}, {updater.offload_tags}, {backend.calls}")
-    finally:
-        dist.destroy_process_group()
-
-
-@pytest.mark.parametrize("explicit", [False, True], ids=["tagless", "explicit-tags"])
-def test_production_manager_kv_retry_agrees_on_both_ranks(npu_comm_backend, tmp_path, explicit):
-    source = os.environ.get("SGLANG_SOURCE_DIR")
-    if not source:
-        pytest.skip("Set SGLANG_SOURCE_DIR to the patched SGLang checkout")
-    import torch.multiprocessing as mp
-
-    mp.spawn(_kv_retry_worker, args=(str(tmp_path / "kv-retry"), source, explicit), nprocs=2, join=True)

@@ -33,7 +33,6 @@
 | `--num-data-storage-units` | int | 1 | TransferQueue SimpleStorageUnit Actor 数量 |
 | `--per-rank-fetch`（RL 兼容选项；SFT 自动选择） | flag | RL: False / Megatron SFT: True | 让每个 TP/PP rank 都并行地各自从 TransferQueue 拉一份数据，省掉 rank-0 pickle + TP/PP broadcast。跨 rank 一致性依赖 TQ sampler 的 `(partition_id, task_name, dp_rank, batch_index)` 缓存（PP/TP 不变量）。当 `rollout_routed_experts` 出现在 `data_fields` 时自动禁用（jagged NestedTensor broadcast 路径不兼容）。多卡训练推荐配合 `--num-data-storage-units >= TP world size` 使用。在 pickle 主导 `tgd_bcast_tp_time` 时有收益。 |
 | `--max-staleness` | int | 0 | TransferQueue 数据系统的最大陈旧度（0=on-policy） |
-| `--polling-mode` | bool | True | 获取 metadata 时是否使用轮询模式 |
 | `--num-iters-per-train-update` | int | 1 | 全异步流水线中每个 global batch 的迭代次数 |
 
 ---
@@ -59,7 +58,7 @@ SFT 使用可训练视觉塔时，各 rank 每个 microbatch 必须进入相同�
 
 优化器和学习率以 Turbo YAML/JSON 的 `optimizer` 为准，Megatron CLI 优化器参数不会覆盖它。显式 `warmup_steps`（包括 `0`）优先于 `warmup_ratio`。batch size 和数据路径仍通过 CLI 设置。
 
-以下 `relax_performance` 选项控制 Qwen4 Exp 注意力和门控残差。AscendC QHC 和分组 QSA 需要 #928 的 Turbo 镜像提供的 NPU 训练算子。
+以下 `relax_performance` 选项控制 Qwen4 Exp 注意力和门控残差。AscendC QHC 和分组 QSA 依赖 910C 统一镜像提供的训练算子。
 
 | 选项 | 默认值 | 其他可选值 |
 | --- | --- | --- |
@@ -86,13 +85,13 @@ SFT 和 GRPO 的单文档微批默认使用原生 chunk loss 前向。GRPO 在�
 
 八机配方需在各节点设置 `MASTER_ADDR` 为头节点名称、`POD_NAME` 为本节点名称、`HOST_IP` 为本节点通信 IP。
 
-Turbo 使用独立的镜像标签：
+在仓库根目录构建 Megatron 和 FSDPTurbo 共用的镜像。
 
 ```bash
-docker build -f docker/Dockerfile.npu_turbo -t relax-turbo:cann92 .
+docker build -f docker/Dockerfile.npu -t relax-npu:cann92 .
 ```
 
-若通过 Makefile 选择此 Dockerfile，也需在命令行指定独立的 `ASCEND_DEV_IMAGE`，避免复用默认 NPU 镜像标签。
+使用 `docker/Dockerfile.npu` 构建镜像，启动时通过 `--train-backend fsdp_turbo` 和 `--turbo-config` 选择 FSDPTurbo。
 
 通过 `--load` 恢复 DCP 或 legacy checkpoint 均需 `lr_scheduler.pt`，缺少该文件的旧 checkpoint 会报错。新训练使用兼容的 HF 模型目录作为 `--hf-checkpoint`，不能直接使用 DCP 目录。
 
@@ -722,6 +721,27 @@ Autoscaler YAML 配置详情请参见 [`relax/utils/autoscaler/autoscaler.yaml`]
 | `--use-tensorboard` | flag | False | 启用 TensorBoard 日志 |
 | `--tb-project-name` | str | None | TensorBoard 日志目录。默认使用环境变量 `TENSORBOARD_DIR` |
 | `--tb-experiment-name` | str | None | TensorBoard 实验名称 |
+
+### SwanLab
+
+在指标服务所在的环境中，根据运行模式选择一条安装命令。
+
+```bash
+# 默认离线记录或在线上报
+pip install swanlab
+# 本地看板模式（--swanlab-mode local）
+pip install 'swanlab[dashboard]'
+```
+
+启用 `--use-metrics-service --use-swanlab` 后，指标服务按步上报指标，训练正常结束时完成写入。默认离线保存。使用在线模式时，通过指标服务的环境变量 `SWANLAB_API_KEY` 提供凭据。
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `--use-swanlab` | flag | False | 启用 SwanLab |
+| `--swanlab-mode` | str | offline | 可选 offline、local、online 或 cloud（等同 online） |
+| `--swanlab-project` | str | None | 项目名 |
+| `--swanlab-experiment-name` | str | None | 实验名 |
+| `--swanlab-dir` | str | None | 运行日志目录 |
 
 ### ClearML
 

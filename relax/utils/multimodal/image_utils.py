@@ -6,7 +6,7 @@ import math
 import time
 import urllib.parse
 from io import BytesIO
-from typing import Any, ByteString, Dict, Optional, Tuple, Union
+from typing import Any
 
 import numpy as np
 import requests
@@ -32,12 +32,11 @@ _LOCAL_IMAGE_RETRY_ERRNOS = {errno.EAGAIN, errno.EIO, errno.ESTALE, errno.ETIMED
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 
-ImageInput = Union[
-    Image.Image,
-    np.ndarray,
-    ByteString,
-    str,
-]
+ImageInput = Image.Image | np.ndarray | bytes | bytearray | str
+
+
+def has_extreme_aspect_ratio(height: int, width: int) -> bool:
+    return max(height, width) / max(min(height, width), 1) > QWEN_VL_MAX_ASPECT_RATIO
 
 
 def resize_qwen_vl_extreme_aspect_ratio(image: Image.Image) -> Image.Image:
@@ -49,9 +48,7 @@ def resize_qwen_vl_extreme_aspect_ratio(image: Image.Image) -> Image.Image:
     remains responsible for its checkpoint-specific pixel and patch limits.
     """
     height, width = image.height, image.width
-    short_side = max(min(height, width), 1)
-    aspect_ratio = max(height, width) / short_side
-    if aspect_ratio <= QWEN_VL_MAX_ASPECT_RATIO:
+    if not has_extreme_aspect_ratio(height, width):
         return image
 
     target_short_side = math.ceil(max(height, width) / QWEN_VL_SAFE_ASPECT_RATIO)
@@ -65,13 +62,13 @@ def resize_qwen_vl_extreme_aspect_ratio(image: Image.Image) -> Image.Image:
 
 
 def get_resize_height_width(
-    max_ratio: Optional[float],
+    max_ratio: float | None,
     height: int,
     width: int,
-    scale_factor: Optional[int],
+    scale_factor: int | None,
     max_pixels: int,
     min_pixels: int,
-) -> Tuple[int, int]:
+) -> tuple[int, int]:
     """Compute a resized height and width that respects pixel and aspect
     constraints.
 
@@ -83,7 +80,7 @@ def get_resize_height_width(
     - max_pixels: Maximum allowed total pixels (height * width) after resize.
     - min_pixels: Minimum required total pixels after resize.
 
-    Returns
+    Returns:
     - Tuple `(new_height, new_width)` of integers that satisfy the constraints.
     """
     if max_ratio is not None:
@@ -122,10 +119,10 @@ def image_smart_resize(
     image: Image.Image,
     height: int,
     width: int,
-    scale_factor: Optional[int] = None,
-    image_min_pixels: Optional[int] = None,
-    image_max_pixels: Optional[int] = None,
-    max_ratio: Optional[float] = None,
+    scale_factor: int | None = None,
+    image_min_pixels: int | None = None,
+    image_max_pixels: int | None = None,
+    max_ratio: float | None = None,
     config: MultimodalConfig = None,
     **kwargs: Any,
 ) -> Image.Image:
@@ -138,7 +135,7 @@ def image_smart_resize(
     - image_min_pixels, image_max_pixels: Optional pixel bounds; if omitted,
     - max_ratio: Optional maximum allowed aspect ratio.
 
-    Returns
+    Returns:
     - A resized `PIL.Image`.
     """
     image_max_pixels = (
@@ -172,7 +169,7 @@ def load_image_from_path(image: str, **kwargs: Any) -> Image.Image:
     - image: Local filesystem path, `file://` URI, HTTP(S) URL, or `wdm-bundle://` URI.
     - **kwargs: Ignored, present for forward compatibility.
 
-    Returns
+    Returns:
     - A `PIL.Image` instance opened from the provided path/URL.
     """
     if image.startswith("data:image/"):
@@ -190,7 +187,7 @@ def load_image_from_path(image: str, **kwargs: Any) -> Image.Image:
         # regardless of when this module first got imported.
         attempts = max(1, Envs.ROLLOUT_IMAGE_FETCH_ATTEMPTS)
         backoff = Envs.ROLLOUT_IMAGE_FETCH_BACKOFF_S
-        last_exc: Optional[Exception] = None
+        last_exc: Exception | None = None
         for attempt in range(attempts):
             try:
                 with requests.get(image, stream=True, timeout=Envs.ROLLOUT_IMAGE_FETCH_TIMEOUT_S) as response:
@@ -207,8 +204,7 @@ def load_image_from_path(image: str, **kwargs: Any) -> Image.Image:
             raise last_exc
     else:
         is_bundle = image.startswith("wdm-bundle://")
-        if image.startswith("file://"):
-            image = image[7:]
+        image = image.removeprefix("file://")
         # Open directly so a failing filesystem stat cannot hide its errno.
         for attempt in range(_LOCAL_IMAGE_READ_ATTEMPTS):
             image_obj = None
@@ -242,7 +238,7 @@ def load_image_from_bytes(image: bytes, **kwargs: Any) -> Image.Image:
     - image: Raw image bytes (e.g. PNG/JPEG file contents).
     - **kwargs: Ignored, present for forward compatibility.
 
-    Returns
+    Returns:
     - A `PIL.Image` instance.
     """
     # Fully decode before the backing buffer goes out of scope. `Image.open`
@@ -282,7 +278,7 @@ def load_image(image: ImageInput, **kwargs: Any) -> Image.Image:
         - `dict`: with one of `bytes`, `base64`, or `path` fields
           (HF `datasets` / OpenAI-style payloads).
 
-    Returns
+    Returns:
     - A `PIL.Image` instance.
     """
     if isinstance(image, Image.Image):
@@ -310,8 +306,19 @@ def load_image(image: ImageInput, **kwargs: Any) -> Image.Image:
     raise NotImplementedError(f"Unsupported image input type: {type(image)}")
 
 
+def image_resize_limits(image_patch_size: int, config: MultimodalConfig | None) -> tuple[int | None, int, int]:
+    """Shared alignment, minimum pixels and maximum pixels for real and shape-only inputs."""
+    patch_factor = int(image_patch_size * SPATIAL_MERGE_SIZE)
+    scale = get_image_resize_scale_factor(config)
+    if scale is None:
+        scale = patch_factor
+    elif scale == 0:
+        scale = None
+    return scale, get_image_min_token_num(config) * patch_factor**2, get_image_max_token_num(config) * patch_factor**2
+
+
 def fetch_image(
-    info: Dict[str, Union[str, Image.Image]], image_patch_size: int = 14, config: MultimodalConfig = None
+    info: dict[str, str | Image.Image], image_patch_size: int = 14, config: MultimodalConfig = None
 ) -> Image.Image:
     """Extract, load and resize an image according to `info` metadata.
 
@@ -321,7 +328,7 @@ def fetch_image(
       `resized_height`, `resized_width`, `min_pixels`, `max_pixels`.
     - image_patch_size: Base patch size used to compute alignment and pixel limits.
 
-    Returns
+    Returns:
     - A resized `PIL.Image` in `RGB` mode.
     """
     if "image" in info:
@@ -331,7 +338,6 @@ def fetch_image(
 
     # load image
     image_obj = None
-    patch_factor = int(image_patch_size * SPATIAL_MERGE_SIZE)
     if isinstance(image, Image.Image):
         image_obj = image
     else:
@@ -341,29 +347,21 @@ def fetch_image(
         raise ValueError(f"Unrecognized image input, support local path, http url and PIL.Image, got {image}")
     image = to_rgb(image_obj)
 
-    # resize
-    config_scale_factor = get_image_resize_scale_factor(config)
-    if config_scale_factor is None:
-        resize_scale_factor = patch_factor
-    elif config_scale_factor == 0:
-        resize_scale_factor = None
-    else:
-        resize_scale_factor = config_scale_factor
-
+    resize_scale_factor, min_pixels, max_pixels = image_resize_limits(image_patch_size, config)
     if "resized_height" in info and "resized_width" in info:
         image = image_smart_resize(
             image,
             info["resized_height"],
             info["resized_width"],
             scale_factor=resize_scale_factor,
-            image_min_pixels=get_image_min_token_num(config) * patch_factor**2,
-            image_max_pixels=get_image_max_token_num(config) * patch_factor**2,
+            image_min_pixels=min_pixels,
+            image_max_pixels=max_pixels,
             config=config,
         )
     else:
         width, height = image.size
-        min_pixels = info.get("min_pixels", get_image_min_token_num(config) * patch_factor**2)
-        max_pixels = info.get("max_pixels", get_image_max_token_num(config) * patch_factor**2)
+        min_pixels = info.get("min_pixels", min_pixels)
+        max_pixels = info.get("max_pixels", max_pixels)
         image = image_smart_resize(
             image,
             height,

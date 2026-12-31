@@ -25,8 +25,8 @@ setup_910c_env() {
     export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
     export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
-    export TMS_HOOK_MODE=preload SGLANG_MEMORY_SAVER_CUDA_GRAPH=false
-    export MINDSPEED_BRIDGE_GDN_USE_TORCH_CONV=1
+    export TMS_HOOK_MODE=${TMS_HOOK_MODE:-preload} SGLANG_MEMORY_SAVER_CUDA_GRAPH=${SGLANG_MEMORY_SAVER_CUDA_GRAPH:-false}
+    export MINDSPEED_BRIDGE_GDN_USE_TORCH_CONV=${MINDSPEED_BRIDGE_GDN_USE_TORCH_CONV:-1}
     if [[ -z ${HCCL_SOCKET_IFNAME:-} ]]; then
         HCCL_SOCKET_IFNAME=$(python3 -c 'import os, psutil
 print(next((name for name, addrs in psutil.net_if_addrs().items()
@@ -37,27 +37,28 @@ print(next((name for name, addrs in psutil.net_if_addrs().items()
     export GLOO_SOCKET_IFNAME=${GLOO_SOCKET_IFNAME:-$HCCL_SOCKET_IFNAME}
     export TP_SOCKET_IFNAME=${TP_SOCKET_IFNAME:-$HCCL_SOCKET_IFNAME}
     export HCCL_CONNECT_TIMEOUT=1200 RAY_DEDUP_LOGS=0
-    export ASCEND_COREDUMP_SIGNAL=none
+    export ASCEND_COREDUMP_SIGNAL=${ASCEND_COREDUMP_SIGNAL:-none}
 }
+
+_RELAX_910C_COMMON_ENV=(
+    MASTER_ADDR_IP ASCEND_COREDUMP_SIGNAL RAY_DEDUP_LOGS TOOLCHAIN_HOME CMAKE_PREFIX_PATH
+    ASCEND_TOOLKIT_HOME ASCEND_TOOLKIT_LATEST_HOME ASCEND_RUNTIME_OPTIONS ATB_CXX_ABI
+    ATB_OPSRUNNER_KERNEL_CACHE_LOCAL_COUNT ATB_OPSRUNNER_KERNEL_CACHE_GLOABL_COUNT
+    ATB_STREAM_SYNC_EVERY_RUNNER_ENABLE ATB_STREAM_SYNC_EVERY_KERNEL_ENABLE
+    ATB_STREAM_SYNC_EVERY_OPERATION_ENABLE ATB_COMPARE_TILING_EVERY_KERNEL ATB_MATMUL_SHUFFLE_K_ENABLE
+    ATB_WORKSPACE_MEM_ALLOC_ALG_TYPE ATB_SHARE_MEMORY_NAME_SUFFIX ASCEND_AICPU_PATH
+    ASCEND_CUSTOM_OPP_PATH ASCEND_HOME_PATH ASCEND_OPP_PATH ATB_HOME_PATH CUDA_DEVICE_MAX_CONNECTIONS
+    GLOO_SOCKET_IFNAME HCCL_CONNECT_TIMEOUT HCCL_HOST_SOCKET_PORT_RANGE HCCL_NPU_SOCKET_PORT_RANGE
+    HCCL_SOCKET_IFNAME HF_HUB_OFFLINE LD_LIBRARY_PATH MEGATRON MEGATRON_BRIDGE_SRC MINDSPEED
+    MINDSPEED_BRIDGE_GDN_BACKEND MINDSPEED_BRIDGE_GDN_USE_TORCH_CONV PATH PYTHONPATH PYTHONUNBUFFERED
+    PYTORCH_NPU_ALLOC_CONF QWEN38_FUSED_TRAIN_OPP_PATH RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES
+    RAY_OVERRIDE_JOB_RUNTIME_ENV RELAX SGLANG_MEMORY_SAVER_CUDA_GRAPH TMS_HOOK_MODE TP_SOCKET_IFNAME
+    TRANSFORMERS_OFFLINE
+)
 
 # Pass only selected variables to the Ray driver and its remote actors.
 build_910c_runtime_env() {
-    local common_env=(
-        MASTER_ADDR_IP ASCEND_COREDUMP_SIGNAL RAY_DEDUP_LOGS TOOLCHAIN_HOME CMAKE_PREFIX_PATH
-        ASCEND_TOOLKIT_HOME ASCEND_TOOLKIT_LATEST_HOME ASCEND_RUNTIME_OPTIONS ATB_CXX_ABI
-        ATB_OPSRUNNER_KERNEL_CACHE_LOCAL_COUNT ATB_OPSRUNNER_KERNEL_CACHE_GLOABL_COUNT
-        ATB_STREAM_SYNC_EVERY_RUNNER_ENABLE ATB_STREAM_SYNC_EVERY_KERNEL_ENABLE
-        ATB_STREAM_SYNC_EVERY_OPERATION_ENABLE ATB_COMPARE_TILING_EVERY_KERNEL ATB_MATMUL_SHUFFLE_K_ENABLE
-        ATB_WORKSPACE_MEM_ALLOC_ALG_TYPE ATB_SHARE_MEMORY_NAME_SUFFIX ASCEND_AICPU_PATH
-        ASCEND_CUSTOM_OPP_PATH ASCEND_HOME_PATH ASCEND_OPP_PATH ATB_HOME_PATH CUDA_DEVICE_MAX_CONNECTIONS
-        GLOO_SOCKET_IFNAME HCCL_CONNECT_TIMEOUT HCCL_HOST_SOCKET_PORT_RANGE HCCL_NPU_SOCKET_PORT_RANGE
-        HCCL_SOCKET_IFNAME HF_HUB_OFFLINE LD_LIBRARY_PATH MEGATRON MEGATRON_BRIDGE_SRC MINDSPEED
-        MINDSPEED_BRIDGE_GDN_BACKEND MINDSPEED_BRIDGE_GDN_USE_TORCH_CONV PATH PYTHONPATH PYTHONUNBUFFERED
-        PYTORCH_NPU_ALLOC_CONF QWEN38_FUSED_TRAIN_OPP_PATH RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES
-        RAY_OVERRIDE_JOB_RUNTIME_ENV RELAX SGLANG_MEMORY_SAVER_CUDA_GRAPH TMS_HOOK_MODE TP_SOCKET_IFNAME
-        TRANSFORMERS_OFFLINE
-    )
-    # Preserve a job override, then a shell override. Otherwise the driver shares a generated key.
+    # Overlay setup_910c_env/shell values onto the entrypoint base; share generated admin key otherwise.
     jq -ce --args '
         .env_vars //= {}
         | reduce ($ARGS.positional[] | select($ENV[.] != null)) as $name
@@ -69,7 +70,85 @@ build_910c_runtime_env() {
         | .env_vars.RELAX_PROPAGATE_ENV_VARS = (
             ((.env_vars.RELAX_PROPAGATE_ENV_VARS // "" | split(",")) + (.env_vars | keys))
             | map(select(length > 0)) | unique | join(","))
-    ' -- "${common_env[@]}" "$@"
+    ' -- "${_RELAX_910C_COMMON_ENV[@]}" "$@"
+}
+
+# Shared pure-Python runtime_env merge for standalone 910C scripts (used in both DRY_RUN and live submit).
+# Precedence: explicit RUNTIME_ENV_JSON.env_vars > shell environment > recipe defaults.
+merge_910c_recipe_runtime_env() {
+    local redact=${1:-0}
+    shift || true
+    python3 - "$redact" "${_RELAX_910C_COMMON_ENV[@]}" HYDRA_FULL_ERROR GDN_ATTN_BACKEND_TRITON CLEARML_OFFLINE_MODE -- "$@" <<'PY'
+import json
+import os
+import sys
+
+SENSITIVE_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "PASSWD", "AUTH")
+
+
+def is_sensitive_key(name: str) -> bool:
+    upper = name.upper()
+    if upper == "TOKENIZERS_PARALLELISM":
+        return False
+    return upper.startswith("CLEARML_API_") or any(marker in upper for marker in SENSITIVE_MARKERS)
+
+
+redact = sys.argv[1] == "1"
+sep_idx = sys.argv.index("--", 2)
+common_keys = tuple(sys.argv[2:sep_idx])
+extra_defaults = {}
+for item in sys.argv[sep_idx + 1 :]:
+    key, sep, val = item.partition("=")
+    if sep:
+        extra_defaults[key] = val
+
+raw_runtime = os.environ.get("RUNTIME_ENV_JSON") or "{}"
+runtime = json.loads(raw_runtime)
+if not isinstance(runtime, dict):
+    raise ValueError("RUNTIME_ENV_JSON must be a JSON object")
+env_vars = runtime.setdefault("env_vars", {})
+if not isinstance(env_vars, dict):
+    raise ValueError("RUNTIME_ENV_JSON.env_vars must be a JSON object")
+
+for key in common_keys:
+    if key not in env_vars and key in os.environ:
+        env_vars[key] = os.environ[key]
+
+for key, default_val in extra_defaults.items():
+    if key not in env_vars:
+        env_vars[key] = os.environ.get(key) or default_val
+
+if not env_vars.get("SGLANG_ADMIN_API_KEY") and os.environ.get("SGLANG_ADMIN_API_KEY"):
+    env_vars["SGLANG_ADMIN_API_KEY"] = os.environ["SGLANG_ADMIN_API_KEY"]
+
+if "MASTER_ADDR" not in env_vars:
+    master = os.environ.get("MASTER_ADDR") or os.environ.get("MASTER_ADDR_IP") or os.environ.get("HOST_IP")
+    if master:
+        env_vars["MASTER_ADDR"] = master
+
+env_vars = {k: v for k, v in env_vars.items() if v is not None}
+existing_prop = [k for k in str(env_vars.get("RELAX_PROPAGATE_ENV_VARS", "")).split(",") if k]
+env_vars["RELAX_PROPAGATE_ENV_VARS"] = ",".join(sorted(set(existing_prop) | set(env_vars.keys())))
+
+if redact:
+    for key in list(env_vars.keys()):
+        if is_sensitive_key(key) and env_vars[key]:
+            env_vars[key] = "***"
+
+runtime["env_vars"] = env_vars
+print(json.dumps(runtime, ensure_ascii=False))
+PY
+}
+
+emit_910c_dry_run_json() {
+    local runtime_json=$1
+    shift
+    python3 - "$runtime_json" "$@" <<'PY'
+import json
+import sys
+
+print(json.dumps({"runtime_env": json.loads(sys.argv[1]), "argv": sys.argv[2:]}, ensure_ascii=False))
+PY
 }
 
 # Arguments: mode, default dashboard address, extra environment array name, then training argv.
@@ -95,7 +174,10 @@ submit_910c_job() {
     if [[ ${DRY_RUN:-0} == 1 ]]; then
         jq --args '
             .env_vars |= with_entries(
-                if .key == "SGLANG_ADMIN_API_KEY" or (.key | startswith("CLEARML_")) then .value = "***" else . end
+                if (.key | ascii_upcase) != "TOKENIZERS_PARALLELISM"
+                   and (.key | ascii_upcase | (startswith("CLEARML_API_") or test("KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|PASSWD|AUTH")))
+                   and ((.value // "") | tostring | length) > 0
+                then .value = "***" else . end
             )
             | {runtime_env:., argv:$ARGS.positional}
         ' -- python3 -m relax.entrypoints.train "$@" <<< "$runtime"

@@ -314,4 +314,4 @@ class TestDeviceCpuHost:
 
     def test_mod_unknown_attribute_raises(self) -> None:
         with pytest.raises(AttributeError):
-            device_module.definitely_not_a_torch_api
+            _ = device_module.definitely_not_a_torch_api

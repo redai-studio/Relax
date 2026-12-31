@@ -18,8 +18,6 @@ Supported inputs (validated once when a QSA layer is built, see ``qsa.py``): an 
 bf16 / fp16, head dim 128 / 256, and a GQA group of at most 128 query heads per KV head.
 """
 
-from typing import Optional
-
 import torch
 import triton
 import triton.language as tl
@@ -49,8 +47,8 @@ def cute_tile_queries(num_q_heads: int, num_kv_heads: int) -> int:
     return 8 if group <= 4 else max(1, 128 // group)
 
 
-def _fake(dtype, ndim: int, last: Optional[int] = None, div: int = 1, align: int = 4):
-    import cutlass.cute as cute
+def _fake(dtype, ndim: int, last: int | None = None, div: int = 1, align: int = 4):
+    from cutlass import cute
 
     shape = tuple((last if (i == ndim - 1 and last is not None) else cute.sym_int()) for i in range(ndim))
     stride = tuple(cute.sym_int64(divisibility=div) if i != ndim - 1 else 1 for i in range(ndim))
@@ -62,7 +60,7 @@ def _compiled_fwd(dtype: torch.dtype, D: int, G: int, BQ: int):
     fn = _COMPILED.get(key)
     if fn is None:
         import cutlass
-        import cutlass.cute as cute
+        from cutlass import cute
 
         from relax.models.qwen3_8.ops.qsa_cute.cute_qsa_attn_kernels import (  # pylint: disable=line-too-long
             QSAFwdSm100,
@@ -122,7 +120,7 @@ def _compiled_dq(dtype: torch.dtype, D: int, G: int, BQ: int):
     fn = _COMPILED.get(key)
     if fn is None:
         import cutlass
-        import cutlass.cute as cute
+        from cutlass import cute
 
         from relax.models.qwen3_8.ops.qsa_cute.cute_qsa_attn_kernels import (  # pylint: disable=line-too-long
             QSADqSm100,
@@ -130,7 +128,7 @@ def _compiled_dq(dtype: torch.dtype, D: int, G: int, BQ: int):
 
         cdt = _cutlass_dtype(dtype)
         kernel = QSADqSm100(D, G, BQ)
-        bf = lambda: _fake(cdt, 4, D, 8, 16)  # noqa: E731
+        bf = lambda: _fake(cdt, 4, D, 8, 16)
         args = [
             bf(),  # q
             bf(),  # k
@@ -189,7 +187,7 @@ def _compiled_dkv(dtype: torch.dtype, D: int, G: int):
     fn = _COMPILED.get(key)
     if fn is None:
         import cutlass
-        import cutlass.cute as cute
+        from cutlass import cute
 
         from relax.models.qwen3_8.ops.qsa_cute.cute_qsa_attn_kernels import (  # pylint: disable=line-too-long
             QSADkvSm100,
@@ -197,7 +195,7 @@ def _compiled_dkv(dtype: torch.dtype, D: int, G: int):
 
         cdt = _cutlass_dtype(dtype)
         kernel = QSADkvSm100(D, G, DKV_TILE_BLOCKS)
-        bf = lambda: _fake(cdt, 4, D, 8, 16)  # noqa: E731
+        bf = lambda: _fake(cdt, 4, D, 8, 16)
         args = [
             bf(),  # q
             bf(),  # k
@@ -340,30 +338,34 @@ def qsa_sparse_attention(
     block_counts: torch.Tensor,
     block_bases: torch.Tensor,
     block_ends: torch.Tensor,
-    scale: Optional[float] = None,
-    q_positions: Optional[torch.Tensor] = None,
+    scale: float | None = None,
+    q_positions: torch.Tensor | None = None,
     static_shapes: bool = False,
-    precomputed_ss: Optional[tq.QSASupersets] = None,
+    precomputed_ss: tq.QSASupersets | None = None,
 ) -> torch.Tensor:
     """Sparse GQA attention over per-query selected 4-token blocks.
 
     Args:
         q: ``[B, TQ, HQ, D]`` (no head padding required; any ``HQ/H >= 1``).
-        k/v: ``[B, TK, H, D]``. ``TK`` may exceed ``TQ`` under allgather context
+        k: ``[B, TK, H, D]`` Key tensor used to compute attention scores with local queries.
+        v: ``[B, TK, H, D]`` Value tensor whose vectors are combined using the attention weights.
+            ``TK`` may exceed ``TQ`` under allgather context
             parallelism (local queries against the globally gathered K/V).
         block_indices: ``[B, TQ, S]`` GLOBAL block ids in the ``block_bases`` space
             (document-local ids must be offset by the caller under packed THD).
             Slots beyond ``block_counts`` are ignored.
         block_counts: ``[B, TQ]`` valid slots per query.
-        block_bases / block_ends: ``[num_blocks]`` first token and one-past-last
-            valid token of every block (encodes ragged document tails and
-            fully-future own blocks; the kernels never see cu_seqlens).
+        block_bases: ``[num_blocks]`` Inclusive global start index of each block.
+        block_ends: ``[num_blocks]`` Exclusive global end index of each block.
+            These boundaries encode ragged document tails and fully-future
+            own blocks without exposing cu_seqlens to the kernels.
         scale: attention scale, default ``D ** -0.5``.
         q_positions: ``[TQ]`` global token position of each query row for causal
             masking. Defaults to ``arange(TQ)``; REQUIRED when ``TQ != TK``.
         static_shapes: build the superset / CSR structures at shape-only upper bounds
             without host synchronization (CUDA-graph capturable). Results are
             bit-identical to the default builders.
+        precomputed_ss: Optional precomputed query-tile superset metadata used to avoid rebuilding the supersets.
     """
     if scale is None:
         scale = k.shape[-1] ** -0.5

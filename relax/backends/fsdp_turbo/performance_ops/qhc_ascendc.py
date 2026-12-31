@@ -7,17 +7,51 @@ from functools import lru_cache
 from typing import Any
 
 import torch
+from torch.autograd.function import once_differentiable
 
 
 @lru_cache(maxsize=1)
 def load_qhc():
+    """Load the two CANN bindings for the shared QHC implementation."""
     try:
-        from cann_ops_transformer_qhcofficial.ops.mhc.text_gated_residual.text_gated_residual import (
-            text_gated_residual,
-        )
+        from cann_ops_transformer.ops import text_gated_residual, text_gated_residual_grad
     except (ImportError, OSError) as exc:
-        raise RuntimeError("AscendC QHC requires a working cann_ops_transformer_qhcofficial wheel") from exc
-    return text_gated_residual
+        raise RuntimeError("AscendC QHC needs the Qwen3.8 training bindings in cann_ops_transformer.ops") from exc
+
+    return text_gated_residual, text_gated_residual_grad
+
+
+class _TextGatedResidual(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w_down, w_up, w_gate, gamma, channels, eps):
+        forward_op, _ = load_qhc()
+        mixed, inject, inv_rms, down_preact, up_preact = forward_op(
+            x, w_down, w_up, w_gate, gamma, channels, eps, True
+        )
+        ctx.save_for_backward(x, w_down, w_up, w_gate, gamma, inv_rms, down_preact, up_preact, inject)
+        ctx.channels = channels
+        return mixed, inject
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_mixed, grad_inject):
+        _, backward_op = load_qhc()
+        x, w_down, w_up, w_gate, gamma, inv_rms, down_preact, up_preact, inject = ctx.saved_tensors
+        gradients = backward_op(
+            grad_mixed,
+            x,
+            w_down,
+            w_up,
+            inv_rms,
+            down_preact,
+            up_preact,
+            grad_inject,
+            w_gate,
+            gamma,
+            inject,
+            ctx.channels,
+        )
+        return (*gradients, None, None)
 
 
 def text_gated_residual(
@@ -31,10 +65,8 @@ def text_gated_residual(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Preserve token layout and links to the original FSDP parameters.
 
-    The wheel owns first-order autograd, missing-output-gradient handling and
-    checkpoint cache allocation. Its operator applies ``1 + gamma`` internally.
+    The operator applies ``1 + gamma`` internally. Keep casts outside autograd.
     """
-    native_forward = load_qhc()
     if x.device.type not in ("npu", "privateuseone"):
         raise ValueError("AscendC QHC requires NPU input")
     if x.dtype not in (torch.bfloat16, torch.float16):
@@ -42,21 +74,20 @@ def text_gated_residual(
     if channels <= 0 or x.ndim < 2 or x.shape[-1] % channels:
         raise ValueError("AscendC QHC requires channels dividing the feature width")
     token_shape = x.shape[:-1]
-    # Cast/contiguous outside the wheel's autograd Function so gradients return
-    # to the original FSDP parameters and their original dtype. Never retain
-    # materialized parameter copies across forwards.
-    result = native_forward(
+    inputs = (
         x.reshape(1, -1, x.shape[-1]).contiguous(),
         w_down.contiguous(),
         w_up.contiguous(),
-        w_gate=w_gate.contiguous() if w_gate is not None else None,
-        channels=channels,
-        gamma=gamma.float().contiguous(),
-        eps=eps,
+        w_gate.contiguous() if w_gate is not None else None,
+        gamma.float().contiguous(),
     )
+    if torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in inputs):
+        mixed, inject = _TextGatedResidual.apply(*inputs, channels, eps)
+    else:
+        forward_op, _ = load_qhc()
+        mixed, inject, *_ = forward_op(*inputs, channels, eps, False)
     if w_gate is None:
-        return result.reshape(*token_shape, x.shape[-1] // channels), None
-    mixed, inject = result
+        return mixed.reshape(*token_shape, x.shape[-1] // channels), None
     return (
         mixed.reshape(*token_shape, x.shape[-1] // channels),
         inject.reshape(*token_shape, channels),

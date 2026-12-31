@@ -373,9 +373,11 @@ def test_chunk_metadata_cuda_uses_current_stream_without_host_sync():
     with torch.cuda.stream(stream):
         warmup = int32_metadata([0, 8192], device)
     stream.synchronize()
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
-        with torch.cuda.stream(stream):
-            outputs = [int32_metadata([0, 8192, 8192 + i], device) + i for i in range(16)]
+    with (
+        torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile,
+        torch.cuda.stream(stream),
+    ):
+        outputs = [int32_metadata([0, 8192, 8192 + i], device) + i for i in range(16)]
     stream.synchronize()
     names = {event.name for event in profile.events()}
     assert "cudaStreamSynchronize" not in names

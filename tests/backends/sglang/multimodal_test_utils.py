@@ -5,7 +5,6 @@
 import array
 import asyncio
 import gc
-import importlib.util
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -13,10 +12,8 @@ from io import BytesIO
 from typing import Any
 
 import pytest
+import torch
 from PIL import Image
-
-
-torch = pytest.importorskip("torch")
 
 
 def image_bytes(mode: str = "RGB", size: tuple[int, int] = (128, 128)) -> bytes:
@@ -70,8 +67,6 @@ def require_cuda_devices(count: int = 1) -> None:
     """Skip before importing SGLang when the needed CUDA devices are absent."""
     if torch.cuda.device_count() < count:
         pytest.skip(f"requires {count} real CUDA GPU(s)")
-    if importlib.util.find_spec("sglang") is None:
-        pytest.skip("requires the patched SGLang dependency")
 
 
 @contextmanager

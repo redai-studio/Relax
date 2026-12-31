@@ -1,11 +1,13 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import asyncio
+import importlib
 import os
 import threading
 import time
 from argparse import Namespace
-from typing import Any, Callable, Optional
+from collections.abc import Callable
+from typing import Any
 
 import ray
 import requests
@@ -13,13 +15,12 @@ from ray import serve
 from ray.util.placement_group import remove_placement_group
 
 from relax.core.node_group_affinity import (
-    elastic_rollout_enabled,
     require_control_plane_resource_on_node,
     with_control_plane_affinity,
 )
 from relax.distributed.ray.placement_group import (
-    ELASTIC_PLACEMENT_TIMEOUT_S,
     _require_node_group_markers,
+    baseline_placement_timeout,
     create_placement_group,
 )
 from relax.utils.fault_events.models import RecoveryEvidence
@@ -42,8 +43,8 @@ class Service:
         healthy: Any,
         config: Namespace,
         num_gpus: int = 0,
-        data_source: Optional[Any] = None,
-        actor_rollout_pgs: Optional[Any] = None,
+        data_source: Any | None = None,
+        actor_rollout_pgs: Any | None = None,
         runtime_env=None,
         *,
         defer_deploy: bool = False,
@@ -73,8 +74,8 @@ class Service:
         self.runtime_env = runtime_env
         self._is_shared_pgs = actor_rollout_pgs is not None
         self._deployed = False
-        self._task_ref: Optional[Any] = None
-        self._heartbeat_thread: Optional[threading.Thread] = None
+        self._task_ref: Any | None = None
+        self._heartbeat_thread: threading.Thread | None = None
         self._stop_heartbeat = threading.Event()
         if actor_rollout_pgs is not None:
             pgs = actor_rollout_pgs
@@ -84,7 +85,7 @@ class Service:
             pgs = create_placement_group(
                 num_gpus=num_gpus,
                 node_group_affinity=self.config.enable_affinity,
-                timeout=ELASTIC_PLACEMENT_TIMEOUT_S if elastic_rollout_enabled(self.config) else None,
+                timeout=baseline_placement_timeout(self.config),
             )
         self.pgs = pgs
         logger.info(f"[{role}] Placement group initialized: {pgs}")
@@ -122,12 +123,20 @@ class Service:
         else:
             self.pgs = None
 
-    def _deploy(self, pgs: Optional[Any] = None) -> None:
+    def _deploy(
+        self,
+        pgs: Any | None = None,
+        *,
+        actor_resume: tuple[str, int, int] | None = None,
+        config: Namespace | None = None,
+    ) -> None:
         """Bind and deploy the Ray Serve deployment with the given placement
         group.
 
         Args:
             pgs: Placement group tuple or None.
+            actor_resume: Private checkpoint directory, step and weight version for an Actor restart.
+            config: Resolved configuration for this deployment only.
         """
         ray_actor_options = with_control_plane_affinity(
             self.config,
@@ -147,13 +156,16 @@ class Service:
                 **ray_actor_options.get("resources", {}),
                 resource: 0.001,
             }
+        actor_options = {"resume": actor_resume} if actor_resume is not None else {}
+        if config is None:
+            config = self.config
         if self.data_source is not None:
             self.service = self.cls.options(ray_actor_options=ray_actor_options, max_constructor_retry_count=1).bind(
-                self.healthy, pgs, self.config, data_source=self.data_source, runtime_env=self.runtime_env
+                self.healthy, pgs, config, data_source=self.data_source, runtime_env=self.runtime_env
             )
         else:
             self.service = self.cls.options(ray_actor_options=ray_actor_options, max_constructor_retry_count=1).bind(
-                self.healthy, pgs, self.num_gpus, self.config, self.role, runtime_env=self.runtime_env
+                self.healthy, pgs, self.num_gpus, config, self.role, runtime_env=self.runtime_env, **actor_options
             )
         logger.info(f"[{self.role}] Deploying service...")
         self.handle = serve.run(self.service, name=self.role, route_prefix=f"/{self.role}")
@@ -186,7 +198,7 @@ class Service:
             logger.info(f"[{self.role}] Heartbeat thread stopped")
 
     def _http_call(
-        self, role: str, path: str, method: str = "GET", params: Optional[dict] = None, timeout: float = 30
+        self, role: str, path: str, method: str = "GET", params: dict | None = None, timeout: float = 30
     ) -> Any:
         """Make an HTTP request to a Ray Serve deployment endpoint.
 
@@ -240,7 +252,7 @@ class Service:
     async def set_genrm_manager(self, genrm_manager: Any) -> None:
         await self.handle.set_genrm_manager.remote(genrm_manager)
 
-    async def get_genrm_manager(self, route_key: Optional[str] = None) -> Any:
+    async def get_genrm_manager(self, route_key: str | None = None) -> Any:
         """Get the GenRM manager selected by ``route_key``."""
         return await self.handle.get_genrm_manager.remote(route_key)
 
@@ -278,13 +290,23 @@ class Service:
     def rebuild_for_recovery(self, check_current: Callable[[], None]) -> None:
         """Replace only an idle inference role, preserving its placement
         group."""
+        self.stop_for_recovery(check_current)
+        self._deploy(self.pgs)
+
+    def stop_for_recovery(self, check_current: Callable[[], None]) -> None:
         from ray.util.state import get_actor
 
         from relax.utils.async_utils import run
 
         check_current()
         self._stop_heartbeat_thread()
-        children = run(asyncio.wait_for(self.handle.stop_for_recovery.remote(), timeout=90))
+        ray.get(self.healthy.set_task_status.remote(self.role, False))
+        # Actor terminates its training group and confirms rank exit before removal.
+        children = []
+        if self.role == "actor":
+            self.handle.stop_for_recovery.remote().result(timeout_s=60)
+        elif self.role in ("rollout", "actor_fwd"):
+            children = run(asyncio.wait_for(self.handle.stop_for_recovery.remote(), timeout=90))
         identities = [child._actor_id.hex() for child in children]
         for child in children:
             ray.kill(child, no_restart=True)
@@ -300,8 +322,46 @@ class Service:
         check_current()
         serve.delete(self.role)
         check_current()
-        self._deploy(self.pgs)
         self._task_ref = None
+
+    def start_rollout(self) -> str | None:
+        return self.start_role()
+
+    def start_role(
+        self,
+        actor_resume: tuple[str, int, int] | None = None,
+        *,
+        config: Namespace | None = None,
+    ) -> str | None:
+        """Rebuild the Serve deployment, including its frozen FastAPI
+        routes."""
+        try:
+            module = importlib.import_module(f"relax.components.{self.role}")
+            self.cls = getattr(importlib.reload(module), self.cls.name)
+            if self.role == "actor" and actor_resume is None:
+                raise RuntimeError("Missing Actor restart state")
+            self._deploy(self.pgs, actor_resume=actor_resume, config=config)
+        except Exception as exc:
+            # Retry only after Serve confirms that no partial deployment remains.
+            logger.exception("[%s] Deployment failed, waiting for a corrected start", self.role)
+            serve.delete(self.role)
+            if self.role == "actor" and actor_resume is not None and (self.config.fully_async or self.config.hybrid):
+                self._clear_failed_actor_registrations()
+            return str(exc)
+        return None
+
+    def _clear_failed_actor_registrations(self) -> None:
+        """A rank may have registered before another rank failed
+        initialization."""
+        from ray.util.state import get_actor
+
+        from relax.distributed.checkpoint_service.client.engine import unregister_failed_actors
+
+        def exited(identity: str) -> bool:
+            worker = get_actor(identity)
+            return worker is not None and worker.state == "DEAD"
+
+        unregister_failed_actors(self.config.coordinator_url, exited)
 
     def restart(self, fault_observer: Callable[..., None] | None = None) -> None:
         """Restart this service in-place: reuse placement groups and dynamic
@@ -368,7 +428,7 @@ class Service:
             observe_recovery(fault_observer, observed=RecoveryEvidence.TASK_SUBMITTED)
         logger.info(f"[{self.role}] Service task re-launched after restart, task_ref={task_ref}")
 
-    def _ensure_placement_group(self) -> Optional[Any]:
+    def _ensure_placement_group(self) -> Any | None:
         """Validate existing placement group or rebuild it if broken.
 
         For shared PGs (colocate scenario), always reuse without rebuilding.
@@ -410,7 +470,7 @@ class Service:
         new_pgs = create_placement_group(
             num_gpus=self.num_gpus,
             node_group_affinity=self.config.enable_affinity,
-            timeout=ELASTIC_PLACEMENT_TIMEOUT_S if elastic_rollout_enabled(self.config) else None,
+            timeout=baseline_placement_timeout(self.config),
         )
         self.pgs = new_pgs
         logger.info(f"[{self.role}] New placement group created")

@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Union
+from typing import Any
 
 import numpy as np
 import torch
@@ -43,11 +43,11 @@ class PipelineUnit:
         self,
         seperate_cfg: bool = False,
         take_over: bool = False,
-        input_params: tuple[str] = None,
-        output_params: tuple[str] = None,
-        input_params_posi: dict[str, str] = None,
-        input_params_nega: dict[str, str] = None,
-        onload_model_names: tuple[str] = None,
+        input_params: tuple[str] | None = None,
+        output_params: tuple[str] | None = None,
+        input_params_posi: dict[str, str] | None = None,
+        input_params_nega: dict[str, str] | None = None,
+        onload_model_names: tuple[str] | None = None,
     ) -> None:
         self.seperate_cfg = seperate_cfg
         self.take_over = take_over
@@ -231,7 +231,7 @@ class SenseNovaU1ImagePipeline(BasePipeline):
         height: int = 2048,
         width: int = 2048,
         # Randomness
-        seed: int = None,
+        seed: int | None = None,
         rand_device: str = "cuda",
         # Steps
         num_inference_steps: int = 50,
@@ -240,7 +240,7 @@ class SenseNovaU1ImagePipeline(BasePipeline):
         # Reasoning
         think_mode: bool = False,
         # Image editing
-        edit_image: Union[Image.Image, list[Image.Image]] = None,
+        edit_image: Image.Image | list[Image.Image] = None,
         # Progress bar
         progress_bar_cmd: Any = tqdm,
     ) -> Any:

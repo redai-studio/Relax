@@ -14,7 +14,6 @@ _Result = TypeVar("_Result")
 
 async def finish_before_cancellation(work: Awaitable[_Result], task_name: str) -> _Result:
     """Finish owned cleanup before forwarding caller cancellation."""
-
     task = asyncio.ensure_future(work)
     if isinstance(task, asyncio.Task):
         task.set_name(task_name)

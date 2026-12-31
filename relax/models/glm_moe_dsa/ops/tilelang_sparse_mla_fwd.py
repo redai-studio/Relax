@@ -1,4 +1,3 @@
-# ruff: noqa
 # Adapted from https://github.com/tile-ai/tilelang/blob/e666d2d3cc483829c57618c9ebf2e4f4ada0819d/examples/deepseek_v32/sparse_mla_fwd.py
 import tilelang
 from tilelang import language as T
@@ -28,7 +27,7 @@ def sparse_mla_fwd(
     assert tail_dim == tilelang.math.next_power_of_2(tail_dim), (
         f"haven't check padding correctness yet, dim={tail_dim}"
     )
-    assert is_causal == True, "non-casual is not supported"
+    assert is_causal == True, "non-casual is not supported"  # noqa: E712
     assert topk % block_I == 0, "otherwise will load some index=0 thus causing wrong kv to be loaded"
 
     if sm_scale is None:
@@ -52,7 +51,7 @@ def sparse_mla_fwd(
     dtype = T.bfloat16
     accum_dtype = T.float32
 
-    G = kv_group
+    G = kv_group  # noqa: F841
     H = head_kv
     padded_H = max(tilelang.math.next_power_of_2(head_kv), 16)
 
@@ -95,8 +94,8 @@ def sparse_mla_fwd(
             Q_tail_shared = T.alloc_shared([H_per_block, D_tail], dtype)
             KV_shared = T.alloc_shared([BI, D], dtype)
             K_tail_shared = T.alloc_shared([BI, D_tail], dtype)
-            O_shared = T.alloc_shared([H_per_block, D], dtype)
-            Lse_shared = T.alloc_shared([H_per_block], accum_dtype)
+            O_shared = T.alloc_shared([H_per_block, D], dtype)  # noqa: F841
+            Lse_shared = T.alloc_shared([H_per_block], accum_dtype)  # noqa: F841
 
             mask = T.alloc_fragment([BI], "bool")
             acc_o = T.alloc_fragment([H_per_block, D], accum_dtype)
@@ -115,7 +114,7 @@ def sparse_mla_fwd(
             b_i, g_i = by, bz
             s_i = bx if REPLICATE_H == 1 else (bx // REPLICATE_H)
             q_i = s_i
-            max_kv_i = q_i
+            max_kv_i = q_i  # noqa: F841
 
             H0 = g_i * padded_H + (0 if REPLICATE_H == 1 else (bx % REPLICATE_H) * 64)
             H1 = H0 + H_per_block
@@ -195,7 +194,7 @@ def sparse_mla_fwd_interface(
 
     is_casual = True
 
-    assert return_p_sum == False, "This kernel file is for fwd only"
+    assert return_p_sum == False, "This kernel file is for fwd only"  # noqa: E712
     assert q.is_contiguous() and kv.is_contiguous() and indices.is_contiguous()
 
     batch, seq_len, heads, dim_plus_tail_dim = q.shape

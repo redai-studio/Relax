@@ -9,7 +9,7 @@ Its parts, each importing only the ones before it (a CPU test checks):
 * ``analysis``: detection, reporting and display of the collected windows; no
   torch, Megatron or other Relax imports.
 * ``megatron_adapter``: Megatron's timer names, layer blocks, parallel state
-  and schedule, pinned by contract tests.
+  and schedule.
 * ``collectives``: the dedicated Gloo group and the collectives on it; torch
   only.
 * ``relax_integration``: settings, install, metrics, timeline;

@@ -21,9 +21,9 @@ import json
 import re
 import sys
 import tempfile
-from collections import namedtuple
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import NamedTuple
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -141,7 +141,9 @@ class TestCheckpointModeDetection:
 
         from relax.backends.megatron.checkpoint import _save_lora_to_checkpoint
 
-        Item = namedtuple("Item", ["param_name", "weight"])
+        class Item(NamedTuple):
+            param_name: str
+            weight: torch.Tensor
 
         with tempfile.TemporaryDirectory() as tmpdir:
             model = MagicMock()
@@ -228,8 +230,8 @@ class TestCheckpointModeDetection:
 
 
 def _make_sync(tmp_path, model_type="qwen3", save="/data/run"):
-    # The helper imports relax.backends.megatron.misc_utils; skip if unavailable.
-    lora_adapter_sync = pytest.importorskip("relax.backends.megatron.weight_update.lora_adapter_sync")
+    from relax.backends.megatron.weight_update import lora_adapter_sync
+
     (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
     args = SimpleNamespace(
         lora_rank=8,
@@ -738,7 +740,7 @@ def test_lora_engine_effective_topology(adapter_server_args, overrides, adapter_
 def _colocate_delta_updater(monkeypatch, *, unchanged):
     """An adapter-mode updater whose delta decision is controlled by the
     caller."""
-    sync_module = pytest.importorskip("relax.backends.megatron.weight_update.update_weight_from_tensor")
+    from relax.backends.megatron.weight_update import update_weight_from_tensor as sync_module
 
     updater = object.__new__(sync_module.UpdateWeightFromTensor)
     updater.weight_version = 3
@@ -814,7 +816,7 @@ def test_colocate_adapter_stamp_failure_keeps_every_rank_on_the_old_ordinal(monk
     ordinal.
     """
     updater, calls = _colocate_delta_updater(monkeypatch, unchanged=False)
-    sync_module = pytest.importorskip("relax.backends.megatron.weight_update.update_weight_from_tensor")
+    from relax.backends.megatron.weight_update import update_weight_from_tensor as sync_module
 
     def fail_stamps(refs):
         if isinstance(refs, list) and refs and getattr(refs[0], "stamp", False):

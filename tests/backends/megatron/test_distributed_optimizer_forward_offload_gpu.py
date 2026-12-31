@@ -11,6 +11,7 @@ colocate park/wake between updates with real optimizer-owned state.
 import os
 import traceback
 from argparse import Namespace
+from collections.abc import Iterator
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -18,39 +19,52 @@ from unittest.mock import Mock
 import pytest
 import torch
 import torch.distributed as dist
+from megatron.core import parallel_state
+from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+from megatron.core.distributed import param_and_grad_buffer as buffer_module
+from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
+from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.tensor_parallel.layers import set_defaults_if_not_set_tensor_model_parallel_attributes
+from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.transformer_config import TransformerConfig
+from transformer_engine.pytorch.optimizers import FusedAdam
+
+from relax.utils.training.nonfinite_grad import configure_nonfinite_guard, install_nonfinite_guard
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="DistributedOptimizer and TE Adam require CUDA")
-@pytest.mark.parametrize("overlap", [False, True], ids=["synchronous_gather", "overlapped_gather"])
-def test_distributed_optimizer_forward_offload_matches_resident_master(
-    monkeypatch: pytest.MonkeyPatch, tmp_path, record_property, overlap: bool
-) -> None:
+@pytest.fixture(scope="module")
+def nccl_rank(tmp_path_factory: pytest.TempPathFactory) -> Iterator[int]:
     pytest.importorskip("megatron.core", exc_type=ImportError)
-    from megatron.core import parallel_state
-    from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
-    from megatron.core.distributed import param_and_grad_buffer as buffer_module
-    from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
-    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
-    from megatron.core.tensor_parallel.layers import set_defaults_if_not_set_tensor_model_parallel_attributes
-    from megatron.core.transformer.module import MegatronModule
-    from megatron.core.transformer.transformer_config import TransformerConfig
-    from transformer_engine.pytorch.optimizers import FusedAdam
-
-    from relax.backends.megatron import model as module
-    from relax.backends.megatron.weight_update.train_offload import _SelectiveOffloadStrategy
-    from relax.utils.training.nonfinite_grad import configure_nonfinite_guard, install_nonfinite_guard
-
+    # Both parameterizations use the same torchrun rendezvous. Keep the world
+    # group alive so the second case cannot read stale NCCL bootstrap keys.
     assert not dist.is_initialized(), "Run this regression in a dedicated pytest process"
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     rank = int(os.environ.get("RANK", "0"))
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     dist.init_process_group(
         "nccl",
-        init_method="env://" if world_size > 1 else (tmp_path / "rendezvous").as_uri(),
+        init_method="env://" if world_size > 1 else (tmp_path_factory.mktemp("nccl") / "rendezvous").as_uri(),
         rank=rank,
         world_size=world_size,
         timeout=timedelta(seconds=90),
     )
+    try:
+        yield rank
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="DistributedOptimizer and TE Adam require CUDA")
+@pytest.mark.parametrize("overlap", [False, True], ids=["synchronous_gather", "overlapped_gather"])
+def test_distributed_optimizer_forward_offload_matches_resident_master(
+    monkeypatch: pytest.MonkeyPatch, nccl_rank: int, record_property, overlap: bool
+) -> None:
+    # Keep lazy: importing relax.backends.megatron runs package initialization
+    # side effects; model also imports checkpoint, which patches torch
+    # ShardedTensor/EnumerableShardingSpec at import time.
+    from relax.backends.megatron import model as module
+    from relax.backends.megatron.weight_update.train_offload import _SelectiveOffloadStrategy
+
     try:
         parallel_state.initialize_model_parallel(create_gloo_process_groups=False)
         config = TransformerConfig(
@@ -196,7 +210,7 @@ def test_distributed_optimizer_forward_offload_matches_resident_master(
             losses[variant].append(loss.detach())
             loss.backward()
             models[variant].finish_grad_sync()
-            if context.get("bad") is not None and rank == 0:
+            if context.get("bad") is not None and nccl_rank == 0:
                 models[variant].module.up.weight.main_grad.view(-1)[0] = context["bad"]
             return []
 
@@ -268,12 +282,12 @@ def test_distributed_optimizer_forward_offload_matches_resident_master(
             ):
                 left_opt, right_opt = left_child.optimizer, right_child.optimizer
                 for left_group, right_group in zip(left_opt.param_groups, right_opt.param_groups, strict=True):
+                    # FusedAdam skips empty local shards before creating the step counter.
                     assert len(left_group["params"]) == len(right_group["params"])
                     if left_group["params"]:
                         assert left_group["step"] == right_group["step"] == step + 1
                     else:
-                        # DistOpt preserves groups with no local shard; no Adam step is scheduled for them.
-                        assert left_group.get("step") == right_group.get("step")
+                        assert "step" not in left_group and "step" not in right_group
                     assert left_group["lr"] == right_group["lr"] > 0
                     for left, right in zip(left_group["params"], right_group["params"], strict=True):
                         for key in ("master_param", "exp_avg", "exp_avg_sq"):
@@ -312,4 +326,3 @@ def test_distributed_optimizer_forward_offload_matches_resident_master(
     finally:
         torch.cuda.synchronize()
         parallel_state.destroy_model_parallel()
-        dist.destroy_process_group()
