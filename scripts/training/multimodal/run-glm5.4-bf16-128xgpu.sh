@@ -77,6 +77,11 @@ for key in ("GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME", "NCCL_SOCKET_FAMILY",
             "NCCL_NET", "NCCL_SOCKET_NTHREADS", "NCCL_NSOCKS_PERTHREAD"):
     if os.environ.get(key):
         runtime["env_vars"][key] = os.environ[key]
+# Round-robin small decode collectives across QPs without splitting each message.
+runtime["env_vars"]["RELAX_ROLLOUT_EXTRA_ENV_VARS"] = (
+    "NCCL_IB_QPS_PER_CONNECTION=8,NCCL_IB_SPLIT_DATA_ON_QPS=0,"
+    "SGLANG_MOE_CONFIG_DIR=" + os.path.join(os.environ["RELAX"], "relax/models/glm_loop/sglang")
+)
 print(json.dumps(runtime))
 PYENV
 )
@@ -152,11 +157,13 @@ SGLANG_ARGS=(
     --rollout-num-gpus-per-engine 32
     --sglang-router-policy cache_aware
     --sglang-image-processor-backend pil
-    --sglang-ep-size 32
+    # Four identical attention groups keep TP8 reductions on NVLink.
+    --sglang-attn-cp-size 4
+    --sglang-ep-size 2
     --sglang-moe-runner-backend triton
     # The vision encoder has only 16 attention heads.
     --sglang-mm-enable-dp-encoder
-    --sglang-mem-fraction-static 0.82
+    --sglang-mem-fraction-static 0.86
     --sglang-external-model-package relax.models.glm_loop.sglang
     --sglang-load-format dummy
     --sglang-dtype bfloat16
@@ -203,7 +210,8 @@ PERF_ARGS=(
     --hidden-dropout 0
     --moe-token-dispatcher-type flex
     --moe-flex-dispatcher-backend deepep
-    --moe-flex-dispatcher-num-sms 24
+    --moe-flex-dispatcher-num-sms 16
+    --overlap-dispatch-backward-with-experts-wgrad
 )
 
 OPTIMIZER_ARGS=(

@@ -73,6 +73,9 @@ def _init_capture(original: Callable, capturer: Any, model_config: Any, *args: A
         model_config = copy(model_config)
         text = model_config.hf_text_config = copy(model_config.hf_text_config)
         text.num_hidden_layers += text.loop_layers
+        # SGLang 1.0 slices the trace by stage even for PP=1.
+        if "stage_end_layer" in kwargs:
+            kwargs["stage_end_layer"] = text.num_hidden_layers
     original(capturer, model_config, *args, **kwargs)
 
 

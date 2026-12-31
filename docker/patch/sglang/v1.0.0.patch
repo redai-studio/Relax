@@ -11243,6 +11243,28 @@ index dcd152f..352f677 100644
              raise NotImplementedError(f"Unknown load_format={load_format}")
 +        device_module.synchronize()
          return True, "Success"
+diff --git a/python/sglang/srt/model_executor/runner/base_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/base_cuda_graph_runner.py
+--- a/python/sglang/srt/model_executor/runner/base_cuda_graph_runner.py
++++ b/python/sglang/srt/model_executor/runner/base_cuda_graph_runner.py
+@@ -31,4 +31,5 @@
+     get_exec,
+     get_flags,
++    get_parallel,
+ )
+ from sglang.srt.utils import ceil_align
+@@ -95,5 +96,11 @@
+     # padding to CP width only creates dummy requests (e.g. bs=4 for one
+     # six-token verify at CP8). Keep the original constraint elsewhere.
+-    decode_uses_tp_rows = False
++    # GLM Loop splits attention heads and keeps all decode rows on every CP rank.
++    decode_uses_tp_rows = (
++        captured_req_width == 1
++        and getattr(model_runner.model_config.hf_config, "model_type", None) == "glm_loop"
++        and not get_parallel().attn_dp_enabled
++        and not get_exec().overlap.enable_two_batch_overlap
++    )
+     if can_defer_cp_decode_attn_tp():
+         hf_config = model_runner.model_config.hf_config
 diff --git a/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
 index 162b03c..5c90e90 100644
 --- a/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py

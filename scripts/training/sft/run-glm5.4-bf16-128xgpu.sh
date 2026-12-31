@@ -3,7 +3,7 @@
 #
 # Full-depth GLM-5.4 on 16 eight-GPU RDMA nodes. TP8 stays within a node.
 # Export NCCL_IB_GID_INDEX and NVSHMEM_IB_GID_INDEX if the fabric requires a specific GID.
-# The long-pack recipe uses the GLM Flash Megatron patch, FlashMLA and cuDNN DSA when available.
+# The RDMA recipe uses the GLM Flash Megatron patch with UltraEP, FlashMLA and cuDNN DSA.
 # Set SAVE_INTERVAL=0 for benchmarks, or keep EXP_NAME and SAVE_DIR to resume a native checkpoint.
 # MODEL_DIR=... DATA_DIR=... SAVE_DIR=... RAY_JOBS_ADDRESS=... SAVE_INTERVAL=0 \
 #   bash scripts/training/sft/run-glm5.4-bf16-128xgpu.sh
@@ -121,8 +121,7 @@ PERF_ARGS=(
     --recompute-num-layers 2
     --disable-weights-backuper
     --no-offload-train
-    # Leave room for NCCL buffers on the first gradient-norm reduction.
-    --empty-unused-memory-level 1
+    --empty-unused-memory-level 0
     --attention-backend flash
     --attention-softmax-in-fp32
     --attention-dropout 0
@@ -134,7 +133,10 @@ else
     PERF_ARGS+=(
         --moe-token-dispatcher-type flex
         --moe-flex-dispatcher-backend deepep
-        --moe-flex-dispatcher-num-sms 24
+        --moe-flex-dispatcher-num-sms 16
+        --overlap-dispatch-backward-with-experts-wgrad
+        --moe-enable-ultraep
+        --moe-num-redundant-experts-per-rank 1
     )
 fi
 
