@@ -116,7 +116,7 @@ SFT_ARGS=(
     --sft-prefetch-buffer-size 256
     --sft-tq-timeout-minutes 120
     --sft-chunked-logits
-    --sft-logits-chunk-size 1024
+    --log-probs-chunk-size 1024
     --calculate-per-token-loss
     --seed 42
 )

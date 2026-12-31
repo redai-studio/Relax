@@ -168,7 +168,7 @@ ENV_ARGS=(
     LCE_BWD_VOCAB_SPLIT_SIZE=62208
     RELAX_SFT_MTP_ACCEPTANCE_METRICS=0
     RELAX_SFT_RESIDENT_PARAM_OVERLAP=0
-    RELAX_SFT_SELECTIVE_LOGITS=1
+    RELAX_SELECTIVE_LOGITS=1
     RELAX_SKIP_NONFINITE_GRAD=0
 )
 for key in GLOO_SOCKET_IFNAME NCCL_SOCKET_IFNAME NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME; do
@@ -229,7 +229,7 @@ PARALLEL_ARGS=(
     --colocate
     --no-rope-fusion
     --sft-chunked-logits
-    --sft-logits-chunk-size 8192
+    --log-probs-chunk-size 8192
     --recompute-granularity full
     --recompute-method uniform
     --recompute-num-layers 1

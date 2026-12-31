@@ -179,7 +179,7 @@ def _response_head_distributed_worker(rank, rendezvous):
     try:
         # Only the last stage's final virtual chunk owns the head. Both ranks must reject a wrapped head.
         with pytest.MonkeyPatch.context() as patch:
-            patch.setenv("RELAX_RL_SELECTIVE_LOGITS", "1")
+            patch.setenv("RELAX_SELECTIVE_LOGITS", "1")
             init_gloo_group()
             args = _args(
                 advantage_estimator="grpo",

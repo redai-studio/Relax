@@ -149,7 +149,7 @@ PERF_ARGS=(
     --disable-weights-backuper
     --cross-entropy-loss-fusion
     --sft-chunked-logits
-    --sft-logits-chunk-size "${SFT_LOGITS_CHUNK_SIZE:-256}"
+    --log-probs-chunk-size "${LOG_PROBS_CHUNK_SIZE:-256}"
 
     "${DISPATCHER_ARGS[@]}"
 )

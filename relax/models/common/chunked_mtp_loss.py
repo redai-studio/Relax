@@ -19,6 +19,7 @@ from torch.utils.checkpoint import checkpoint
 from relax.models.common.mtp_metrics import mtp_tracker_parameters
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
+from relax.utils.training import projection_chunk_size
 from relax.utils.training.fused_ce import ce_implementation, te_cross_entropy
 from relax.utils.training.packing_metrics import record_head_rows
 
@@ -366,11 +367,10 @@ def _resolve_chunk_size() -> int:
     try:
         from megatron.training.global_vars import get_args
 
-        args = get_args()
+        rows = get_args().log_probs_chunk_size
     except (ImportError, AssertionError):
-        return 1024
-    rows = args.sft_logits_chunk_size if args.sft_chunked_logits else args.log_probs_chunk_size
-    return rows if rows > 0 else 1024
+        rows = -1
+    return projection_chunk_size(rows)
 
 
 def _chunked_mtp_enabled(args=None) -> bool:
@@ -525,7 +525,7 @@ def process_mtp_loss(
     # Keep the runtime layer mask for loss weighting and acceptance counts.
     selected_rows_by_depth = None
     if (
-        Envs.RELAX_SFT_SELECTIVE_LOGITS
+        Envs.RELAX_SELECTIVE_LOGITS
         and not derived_labels_from_input_ids
         and is_training
         and labels.ndim == 2

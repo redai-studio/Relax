@@ -56,7 +56,6 @@ def run_recipe(tmp_path, *, script="run-qwen38-long-context.sh", extra=(), **ove
         SUBMISSION_ID="recipe-test-job",
     )
     env.update(overrides)
-    # These cases exercise recipe/manifest behavior, not the external GPU cluster.
     # Intercept only the architecture probe; all actual recipe Python still runs.
     import shlex
     import sys
@@ -118,8 +117,10 @@ def test_32k_submission_respects_clearml_opt_in(tmp_path, setting, enabled):
     assert ("--use-clearml" in submitted) is enabled
 
 
-def test_128k_submission_disables_scheduled_eval_without_eval_data(tmp_path):
+def test_128k_fresh_run_uses_hf_weights_and_skips_eval_without_data(tmp_path):
     submitted = capture_submission(tmp_path, CONTEXT_LENGTH="128k", EVAL_SIZE="none")
+    assert submitted[submitted.index("--hf-checkpoint") + 1] == str(tmp_path / "model")
+    assert "--load" not in submitted
     assert "--eval-size" not in submitted
     assert "--eval-interval" not in submitted
 
@@ -215,48 +216,25 @@ def test_node_discovery_and_submission_share_ray_address(tmp_path, script, core_
         assert json.loads(probe_capture.read_text())["address"] == core_address
 
 
-@pytest.mark.parametrize(
-    "profile,changed_settings",
-    [
-        ("qwen38-length", {"NUM_STEPS": "210"}),
-        ("native", {"OPTIMIZER": "muon"}),
-        ("native", {"USE_MXFP8": "1"}),
-    ],
-)
-def test_recipe_resume_rejects_changed_training_configuration_before_submission(tmp_path, profile, changed_settings):
-    executable = tmp_path / "bin/ray"
-    executable.parent.mkdir()
-    executable.write_text(
-        "#!/usr/bin/env python3\nimport os\nfrom pathlib import Path\n"
-        "with Path(os.environ['CAPTURE_RAY']).open('a') as stream: stream.write('submitted\\n')\n"
-    )
-    executable.chmod(0o755)
-    capture = tmp_path / "submitted.txt"
-    settings = dict(
-        DRY_RUN="0",
-        QWEN38_BACKEND_PROFILE=profile,
-        NUM_STEPS="200",
-        SAVE_INTERVAL="100",
-        CAPTURE_RAY=str(capture),
-        PATH=str(executable.parent) + os.pathsep + os.environ["PATH"],
-    )
-    created = run_recipe(tmp_path, EXP_NAME="source", **settings)
-    assert created.returncode == 0, created.stderr
-    source = tmp_path / "save/source"
-    # Only a recipe identity fixture: no model checkpoint is created or loaded.
-    manifest = source / "recipe-config.json"
-    original = manifest.read_bytes()
+@pytest.mark.parametrize("model,length,rows", [("qwen38", "128k", "8192"), ("qwen4", "256k", "32768")])
+def test_resume_uses_checkpoint_and_current_preset(tmp_path, model, length, rows):
+    source = tmp_path / "checkpoint"
+    source.mkdir()
     (source / "latest_checkpointed_iteration.txt").write_text("99\n")
-    resumed = run_recipe(tmp_path, RESUME="1", LOAD_DIR=str(source), EXP_NAME="resumed", **settings)
-    assert resumed.returncode == 0, resumed.stderr
-    assert capture.read_text().splitlines() == ["submitted", "submitted"]
-    changed = run_recipe(
-        tmp_path, RESUME="1", LOAD_DIR=str(source), EXP_NAME="rejected", **dict(settings, **changed_settings)
+    submitted = capture_submission(
+        tmp_path,
+        QWEN_LONG_CONTEXT_MODEL=model,
+        CONTEXT_LENGTH=length,
+        RESUME="1",
+        LOAD_DIR=str(source),
+        EXP_NAME="resumed",
     )
-    assert changed.returncode != 0 and "differs from the saved" in changed.stderr
-    assert capture.read_text().splitlines() == ["submitted", "submitted"]
-    assert not (tmp_path / "save/rejected").exists()
-    assert manifest.read_bytes() == original
+    assert submitted[submitted.index("--load") + 1] == str(source)
+    assert "--use-checkpoint-opt_param-scheduler" in submitted
+    assert submitted[submitted.index("--log-probs-chunk-size") + 1] == rows
+    if model == "qwen4":
+        assert submitted[submitted.index("--sft-prefetch-buffer-size") + 1] == "128"
+        assert submitted[submitted.index("--sft-prefetch-chunk-size") + 1] == "64"
 
 
 @pytest.mark.parametrize("backend,should_submit", [("ddp", True), ("fsdp", False)])

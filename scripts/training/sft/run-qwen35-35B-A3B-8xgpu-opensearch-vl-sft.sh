@@ -53,7 +53,7 @@ args=(
     --no-offload-train
     --cross-entropy-loss-fusion
     --sft-chunked-logits
-    --sft-logits-chunk-size 1024
+    --log-probs-chunk-size 1024
     --recompute-loss-function
     --recompute-granularity full
     --recompute-method uniform

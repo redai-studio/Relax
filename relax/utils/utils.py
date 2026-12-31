@@ -659,11 +659,8 @@ def post_process_env(args, env):
 
     logger.info("Ray runtime env variable names: %s", sorted(env["env_vars"]))
 
-    # Last point where both env sources are merged and still on the driver:
-    # reject unparseable declared variables here, where a single traceback is
-    # readable, rather than letting every worker fail independently later. Also
-    # warns about unregistered RELAX_*/SLIME_* names, which have no effect.
-    validate_env(env["env_vars"])
+    # Check training overrides here without forwarding them to other actors.
+    validate_env({**env["env_vars"], **getattr(args, "train_env_vars", {})})
 
     return env
 

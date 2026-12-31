@@ -122,14 +122,13 @@ PERF_ARGS=(
     --balance-data
     --data-pad-size-multiplier "${DATA_PAD_SIZE_MULTIPLIER:-1024}"
     --sft-chunked-logits
-    --sft-logits-chunk-size "${SFT_LOGITS_CHUNK_SIZE:-1024}"
+    --log-probs-chunk-size "${LOG_PROBS_CHUNK_SIZE:-1024}"
     --tensor-model-parallel-size "$TP_SIZE"
     --pipeline-model-parallel-size "$PP_SIZE"
     --context-parallel-size "$CP_SIZE"
     --expert-model-parallel-size "$EP_SIZE"
     --expert-tensor-parallel-size "$ETP_SIZE"
     --linear-cp-mode headwise
-    --log-probs-chunk-size 2048
     --recompute-loss-function
     --recompute-granularity full
     --recompute-method "$RECOMPUTE_METHOD"

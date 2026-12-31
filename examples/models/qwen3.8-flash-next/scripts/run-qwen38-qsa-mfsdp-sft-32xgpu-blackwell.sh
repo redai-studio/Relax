@@ -90,7 +90,7 @@ ENV_ARGS=(
     TORCHINDUCTOR_AUTOTUNE_LOCAL_CACHE=1
     "RELAX_AUTOTUNE_LOG_DIR=${RELAX_AUTOTUNE_LOG_DIR-${SAVE_DIR}/autotune}"
     RELAX_QWEN38_HC_FUSED_MIX=1
-    RELAX_SFT_SELECTIVE_LOGITS=1
+    RELAX_SELECTIVE_LOGITS=1
     RELAX_QWEN38_QSA_TP_SELECTOR=1
     RELAX_QWEN38_QSA_FUSED_SELECTOR=0
     RELAX_QWEN38_QSA_GROUPED_BACKWARD_WARPS=4
@@ -153,7 +153,7 @@ PARALLEL_ARGS=(
     --colocate
     --no-rope-fusion
     --sft-chunked-logits
-    --sft-logits-chunk-size 8192
+    --log-probs-chunk-size 8192
     --recompute-granularity full
     --recompute-method uniform
     --recompute-num-layers 2
@@ -292,7 +292,7 @@ runtime = json.loads(sys.argv[2])
 # Only record explicitly selected training settings, not inherited credentials.
 selected = {key: value for key, value in runtime.get("env_vars", {}).items()
             if key.startswith(("RELAX_QWEN38_", "RELAX_SFT_")) or key in
-            ("MCORE_QSA_SPARSE_BACKEND", "CUDA_DEVICE_MAX_CONNECTIONS", "DEEPEP_V2_MAX_TOKENS_PER_RANK", "EP_DISABLE_GIN",
+            ("RELAX_SELECTIVE_LOGITS", "MCORE_QSA_SPARSE_BACKEND", "CUDA_DEVICE_MAX_CONNECTIONS", "DEEPEP_V2_MAX_TOKENS_PER_RANK", "EP_DISABLE_GIN",
              "NVTE_USE_CUTLASS_GROUPED_GEMM")}
 Path(sys.argv[1]).write_text(json.dumps({"argv": sys.argv[3:], "env_vars": selected}, indent=2) + "\n")
 PYCONFIG

@@ -567,7 +567,7 @@ def get_batch(
             extra_keys.append("response_indices")
         if "mimo_cp_image_rows" in data_iterator.rollout_data:
             extra_keys.append("mimo_cp_image_rows")
-        if Envs.RELAX_SFT_SELECTIVE_LOGITS:
+        if Envs.RELAX_SELECTIVE_LOGITS and "selective_loss_masks_cpu" in data_iterator.rollout_data:
             extra_keys.append("selective_loss_masks_cpu")
         if "embedding_positions" in data_iterator.rollout_data:
             extra_keys.append("embedding_positions")

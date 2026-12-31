@@ -98,7 +98,7 @@ CONTEXT_LENGTH=1m EXP_NAME=qwen4-1m \
   bash scripts/training/sft/run-qwen38-long-context.sh
 ```
 
-For the legacy Qwen4 FSDP recipe, set `QWEN38_BACKEND_PROFILE=mok-fsdp-bf16`. It uses CP1/2/4/8 for 128K/256K/512K/1M, GBS32, a 128K packing budget per GPU, checkpoint-input offload at 512K and 1M, and `fsdp_dtensor` checkpoints. With `RESUME=1` and no explicit profile, the launcher reads the backend from the source `recipe-config.json`. Use the original run's training settings when resuming.
+For the legacy Qwen4 FSDP recipe, set `QWEN38_BACKEND_PROFILE=mok-fsdp-bf16`. It uses CP1/2/4/8 for 128K/256K/512K/1M, GBS32, a 128K packing budget per GPU, checkpoint-input offload at 512K and 1M, and `fsdp_dtensor` checkpoints.
 
 Both model routes leave ClearML disabled by default. To enable it explicitly, configure ClearML in the runtime and set `USE_CLEARML=1`. The default project is `Relax/sft/${QWEN_LONG_CONTEXT_MODEL}-long-context`; `PROJECT_NAME` overrides it and `EXP_NAME` names the run. Save and resume use the same contract below, including matching the selected model and training horizon.
 
@@ -114,7 +114,7 @@ RESUME=1 LOAD_DIR="$SAVE_DIR/reference" EXP_NAME=resumed SAVE_INTERVAL=180 NUM_S
   bash scripts/training/sft/run-qwen38-512k-cp.sh --ckpt-step 179
 ```
 
-Without `LOAD_DIR`, resume reads `$SAVE_DIR/$EXP_NAME`. The entrypoint checks the checkpoint tracker and `recipe-config.json`, requiring matching model, data, optimizer, parallelism, training horizon and feature settings. Save interval, output locations and checkpoint step may change. Fresh runs reject existing checkpoints; a separate resume destination must also have no checkpoints. Set paths through `SAVE_DIR`, `LOAD_DIR` and `EXP_NAME`; extra `--load` / `--save` arguments are rejected.
+Resume from a directory containing `latest_checkpointed_iteration.txt`. `LOAD_DIR` defaults to `$SAVE_DIR/$EXP_NAME`. New and resumed runs use the same model and context length presets. Reapply any overrides to `QWEN38_BACKEND_PROFILE`, `--log-probs-chunk-size` and prefetch settings when resuming. Choose an output directory without checkpoints for a new run or a separate resume destination.
 
 Resume enables `--use-checkpoint-opt_param-scheduler` and uses native checkpoint recovery for model, optimizer, LR/WD schedule and data position.
 

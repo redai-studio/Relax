@@ -33,13 +33,13 @@ def _args(**overrides):
     ],
 )
 def test_sc_response_head_rejects_incompatible_schedule(monkeypatch, option):
-    monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", "1")
+    monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", "1")
     with pytest.raises(ValueError, match=option):
         module._resolve_rl_selective_logits(_args(**{option: True}), "actor")
 
 
 def test_rl_selective_logits_leaves_other_algorithms_unchanged(monkeypatch):
-    monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", "1")
+    monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", "1")
     assert not module._resolve_rl_selective_logits(_args(advantage_estimator="gspo"), "actor")
     assert not module._resolve_rl_selective_logits(_args(loss_type="sft"), "actor")
     assert not module._resolve_rl_selective_logits(_args(), "critic")
@@ -57,7 +57,7 @@ def test_rl_selective_logits_leaves_other_algorithms_unchanged(monkeypatch):
 )
 @pytest.mark.parametrize("role", ["actor", "reference", "actor_fwd"])
 def test_incompatible_schedule_fails_at_model_setup(monkeypatch, algorithm, option, role):
-    monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", "1")
+    monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", "1")
     args = _args(
         advantage_estimator=algorithm,
         pipeline_model_parallel_size=2,
@@ -84,9 +84,9 @@ def test_forward_only_projects_with_native_or_deferred_head(monkeypatch, algorit
     from relax.backends.megatron import actor
 
     if switch is None:
-        monkeypatch.delenv("RELAX_RL_SELECTIVE_LOGITS", raising=False)
+        monkeypatch.delenv("RELAX_SELECTIVE_LOGITS", raising=False)
     else:
-        monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", switch)
+        monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", switch)
     args = _args(
         advantage_estimator=algorithm,
         task_type="causal_lm",
@@ -106,7 +106,7 @@ def test_forward_only_projects_with_native_or_deferred_head(monkeypatch, algorit
         use_rollout_mm_embedding_replay=False,
     )
     args.rl_selective_logits = module._resolve_rl_selective_logits(args, "actor")
-    monkeypatch.delenv("RELAX_RL_SELECTIVE_LOGITS", raising=False)
+    monkeypatch.delenv("RELAX_SELECTIVE_LOGITS", raising=False)
     batch = dict(
         unconcat_tokens=[torch.tensor([1, 2, 3])],
         tokens=torch.tensor([[1, 2, 3]]),

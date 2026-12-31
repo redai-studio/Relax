@@ -239,7 +239,7 @@ PERF_ARGS=(
     --disable-weights-backuper
     --cross-entropy-loss-fusion
     --sft-chunked-logits
-    --sft-logits-chunk-size "${SFT_LOGITS_CHUNK_SIZE:-2048}"
+    --log-probs-chunk-size "${LOG_PROBS_CHUNK_SIZE:-2048}"
 
     "${DISPATCHER_ARGS[@]}"
 )
@@ -291,7 +291,7 @@ values = {
     "TORCHINDUCTOR_COMPILE_THREADS": "1",
     "TORCH_NCCL_AVOID_RECORD_STREAMS": "1",
     "NVTE_FWD_LAYERNORM_SM_MARGIN": "16", "NVTE_BWD_LAYERNORM_SM_MARGIN": "16",
-    "RELAX_SFT_SELECTIVE_LOGITS": "1",
+    "RELAX_SELECTIVE_LOGITS": "1",
     "RELAX_KIMI_K3_FUSED_SITU": "1", "RELAX_KIMI_K3_FUSED_ATTN_RES": "1",
     "RELAX_KIMI_K31_DSA_SELECTION_REUSE": "1" if use_tilelang else "0",
     # Fused indexer is validated on Blackwell (SM10) only; keep opt-in on this generic entrypoint.

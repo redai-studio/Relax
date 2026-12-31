@@ -1907,7 +1907,7 @@ def test_muse_glimmer_chat_template_multiturn_learn_false():
 
 
 def test_muse_glimmer_training_scripts_guard_cluster_and_forward_args():
-    """Verify RL script does not source local.sh, forwards $@, and SFT script forwards NIC env even when SELECTIVE_LOGITS=0."""
+    """Verify the RL and SFT arguments and worker environment submitted to Ray."""
     import json
     import os
     import subprocess
@@ -1963,27 +1963,22 @@ def test_muse_glimmer_training_scripts_guard_cluster_and_forward_args():
         assert "--check-shard-p2p-weight-consistency" in ray_args
         assert ray_args[-2:] == ["--lr", "5e-7"]
 
-    # SFT script's runtime env block must inject NIC & allocator env vars even with SELECTIVE_LOGITS=0
-    sft_text = sft_script.read_text()
-    start = sft_text.index("export RUNTIME_ENV_JSON=")
-    end = sft_text.index("\nMISC_ARGS=", start)
-    snippet = sft_text[start:end]
-    probe_env = {
-        **os.environ,
-        "SELECTIVE_LOGITS": "0",
-        "RUNTIME_ENV_JSON": json.dumps({"env_vars": {}}),
-        "GLOO_SOCKET_IFNAME": "eth0",
-        "NCCL_SOCKET_IFNAME": "eth0",
-    }
-    probe = subprocess.run(
-        ["bash", "-c", f'{snippet}\necho "$RUNTIME_ENV_JSON"'],
-        env=probe_env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    parsed = json.loads(probe.stdout.strip())
-    assert parsed["env_vars"]["GLOO_SOCKET_IFNAME"] == "eth0"
-    assert parsed["env_vars"]["NCCL_SOCKET_IFNAME"] == "eth0"
-    assert parsed["env_vars"]["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
-    assert "RELAX_SFT_SELECTIVE_LOGITS" not in parsed["env_vars"]
+        run_env.update(
+            PROMPT_DATA=str(tmp / "train.jsonl"),
+            SAVE_DIR=tmpdir,
+            LOG_DIR=tmpdir,
+            RELAX_SELECTIVE_LOGITS="0",
+            LOG_PROBS_CHUNK_SIZE="512",
+            RUNTIME_ENV_JSON=json.dumps({"env_vars": {"RELAX_SELECTIVE_LOGITS": "1"}}),
+            GLOO_SOCKET_IFNAME="eth0",
+            NCCL_SOCKET_IFNAME="eth0",
+        )
+        subprocess.run(["bash", str(sft_script)], cwd=tmpdir, env=run_env, check=True, capture_output=True, text=True)
+        ray_args = captured.read_text().splitlines()
+        assert ray_args[ray_args.index("--log-probs-chunk-size") + 1] == "512"
+        runtime = next(arg.partition("=")[2] for arg in ray_args if arg.startswith("--runtime-env-json="))
+        env_vars = json.loads(runtime)["env_vars"]
+        assert env_vars["RELAX_SELECTIVE_LOGITS"] == "0"
+        assert env_vars["GLOO_SOCKET_IFNAME"] == "eth0"
+        assert env_vars["NCCL_SOCKET_IFNAME"] == "eth0"
+        assert env_vars["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"

@@ -115,7 +115,7 @@ def test_cp_image_rows_match_each_packed_document(monkeypatch, expected_rows, ex
         sft_chunked_logits=True,
         enable_mtp_training=False,
     )
-    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "1")
+    monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", "1")
     monkeypatch.setenv("RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS", "1")
     monkeypatch.setattr(data, "get_args", lambda: args)
     monkeypatch.setattr(data.mpu, "is_pipeline_last_stage", lambda: False, raising=False)

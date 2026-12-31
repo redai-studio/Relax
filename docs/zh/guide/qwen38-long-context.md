@@ -98,7 +98,7 @@ CONTEXT_LENGTH=1m EXP_NAME=qwen4-1m \
   bash scripts/training/sft/run-qwen38-long-context.sh
 ```
 
-若要使用旧版 Qwen4 FSDP recipe，设置 `QWEN38_BACKEND_PROFILE=mok-fsdp-bf16`。128K/256K/512K/1M 分别使用 CP1/2/4/8，默认 GBS32，每卡 packing 预算均为 128K，512K 和 1M 启用 checkpoint 输入卸载，checkpoint 格式为 `fsdp_dtensor`。设置 `RESUME=1` 且未显式指定recipe时，入口从源 `recipe-config.json` 读取后端，续训需沿用原任务的训练配置。
+若要使用旧版 Qwen4 FSDP recipe，设置 `QWEN38_BACKEND_PROFILE=mok-fsdp-bf16`。128K/256K/512K/1M 分别使用 CP1/2/4/8，默认 GBS32，每卡 packing 预算均为 128K，512K 和 1M 启用 checkpoint 输入卸载，checkpoint 格式为 `fsdp_dtensor`。
 
 两个模型入口默认均不启用 ClearML。如需使用，请配置运行环境的 ClearML，并显式设置 `USE_CLEARML=1`。默认项目为 `Relax/sft/${QWEN_LONG_CONTEXT_MODEL}-long-context`，可用 `PROJECT_NAME` 覆盖，`EXP_NAME` 作为运行名称。保存与续训遵循下文同一契约，包括模型选择和训练总步数保持一致。
 
@@ -114,7 +114,7 @@ RESUME=1 LOAD_DIR="$SAVE_DIR/reference" EXP_NAME=resumed SAVE_INTERVAL=180 NUM_S
   bash scripts/training/sft/run-qwen38-512k-cp.sh --ckpt-step 179
 ```
 
-省略 `LOAD_DIR` 时从 `$SAVE_DIR/$EXP_NAME` 恢复。入口校验 checkpoint tracker 和 `recipe-config.json`，保持模型、数据、优化器、并行、训练总步数及功能开关一致；允许修改保存间隔、输出位置和恢复步数。新训练遇到已有 checkpoint 会拒绝隐式恢复；独立恢复输出目录也不能已有 checkpoint。路径通过 `SAVE_DIR`、`LOAD_DIR` 和 `EXP_NAME` 设置，不接受附加 `--load` / `--save`。
+`LOAD_DIR` 指向包含 `latest_checkpointed_iteration.txt` 的目录，默认为 `$SAVE_DIR/$EXP_NAME`。续训和新训练按相同的模型和长度预设启动。原任务若覆盖过 `QWEN38_BACKEND_PROFILE`、`--log-probs-chunk-size` 或预取参数，续训时请显式传入原值。新训练或另存续训结果时，请使用没有 checkpoint 的输出目录。
 
 恢复自动启用 `--use-checkpoint-opt_param-scheduler`，模型、优化器、LR/WD 计划和数据位置使用原生 checkpoint 恢复。
 
