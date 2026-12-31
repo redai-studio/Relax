@@ -3,7 +3,7 @@
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 import torch
 
@@ -11,6 +11,25 @@ import torch
 NativeNLL = Callable[
     [torch.nn.Module, Mapping[str, Any], Sequence[int], torch.device], tuple[torch.Tensor, torch.Tensor]
 ]
+
+
+class TokenNLL(Protocol):
+    """Per-model token NLL projection supporting both singleton and packed SFT."""
+
+    def __call__(
+        self,
+        model: torch.nn.Module,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        targets: torch.Tensor,
+        multimodal: dict[str, Any],
+        device: torch.device,
+        *,
+        packed_layout: Any = None,
+    ) -> torch.Tensor: ...
+
+
+PackingInstaller = Callable[[Any, Any], None]
 
 
 @dataclass(frozen=True)
@@ -29,6 +48,8 @@ class SFTModelOptions:
     configured_swap: bool = False
     native_nll: NativeNLL | None = None
     pad_multiple: int | None = None
+    token_nll: TokenNLL | None = None
+    install_packing: PackingInstaller | None = None
 
 
 _DEFAULT_SFT_MODEL_OPTIONS = SFTModelOptions()

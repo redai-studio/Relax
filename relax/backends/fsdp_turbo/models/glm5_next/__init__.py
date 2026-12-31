@@ -9,6 +9,7 @@ from .adapter import (
     resolve_glm5_ce_chunk_rows,
 )
 from .kda import ensure_glm5_kda_backend
+from .packing import install_glm5_next_packing
 from .weights import load_glm5_next_shards, unwrap_local_and_global_slices
 
 
@@ -16,6 +17,7 @@ __all__ = [
     "build_glm5_next_turbo",
     "ensure_glm5_kda_backend",
     "glm5_next_token_nll",
+    "install_glm5_next_packing",
     "is_glm5_next",
     "load_glm5_next_shards",
     "normalize_glm5_next_layer_types",
