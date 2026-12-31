@@ -175,6 +175,7 @@ SGLANG_ARGS=(
     --sglang-max-total-tokens 98304
     --sglang-chunked-prefill-size 2048
     --sglang-max-running-requests 64
+    --sglang-schedule-conservativeness 0.4
     --sglang-server-concurrency 64
     --sglang-cuda-graph-bs-decode 1 2 4 8 12 16 24 32 48 64
     --sglang-disable-prefill-cuda-graph
