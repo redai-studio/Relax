@@ -3,9 +3,6 @@
 what they measure, the blocks of its transformer layers, its parallel state,
 its metrics rank and its interleaved schedule.
 
-A Megatron upgrade that renames a timer, moves a block or changes one of the
-functions used here should fail the contract tests
-(``tests/cpu/utils/straggler/test_megatron_contract.py``), not a training run.
 Megatron is imported only inside the functions that call it, and of the rest
 of Relax only ``core`` is imported here.
 """

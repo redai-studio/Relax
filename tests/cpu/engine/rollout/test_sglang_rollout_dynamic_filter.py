@@ -11,20 +11,18 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import httpx
+import numpy as np
 import pytest
 
+from relax.distributed.replay_manager.config import ReplayConfig
+from relax.distributed.replay_manager.core import ReplayInventory, ReplayManager
+from relax.distributed.replay_manager.storage import TQReplayStorage
 from relax.engine.filters.dynamic_sampling_filters import check_reward_nonzero_std
+from relax.engine.rollout import sglang_rollout
 from relax.utils import genrm_client, genrm_metrics
 from relax.utils.genrm_client import GenRMClient
 from relax.utils.types import Sample
-
-
-try:
-    from relax.engine.rollout import sglang_rollout
-except ModuleNotFoundError as exc:
-    if exc.name.split(".")[0] not in {"ray", "sglang", "sglang_router", "pybase64"}:
-        raise
-    pytest.skip(f"Missing inference dependency: {exc.name}", allow_module_level=True)
+from tests.cpu.distributed.replay_manager.test_reference import MemoryBody
 
 
 Group = list[Sample]
@@ -409,13 +407,6 @@ async def test_sync_rollout_drain_carries_protected_completion_only_with_partial
 
 
 async def test_sync_rollout_releases_replay_for_groups_it_discards(run_rollout: Callable, monkeypatch) -> None:
-    import numpy as np
-
-    from relax.distributed.replay_manager.config import ReplayConfig
-    from relax.distributed.replay_manager.core import ReplayInventory, ReplayManager
-    from relax.distributed.replay_manager.storage import TQReplayStorage
-    from tests.cpu.distributed.replay_manager.test_reference import MemoryBody
-
     config = ReplayConfig(delivery="reference", run_id="a")
     body = MemoryBody()
     inventory = ReplayInventory(config, body.delete)
