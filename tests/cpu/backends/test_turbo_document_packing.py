@@ -1058,10 +1058,67 @@ def test_glm5_packed_attention_edge_cases_and_unknown_block_type():
         install_packing(SimpleNamespace(model=model, config=config), args)
 
 
-def test_sft_model_options_empty_cache_defaults_off_and_cpu_safe():
+def test_sft_model_options_empty_cache_defaults_off_and_cpu_safe(monkeypatch):
     from relax.backends.fsdp_turbo.sft_options import SFTModelOptions
     from relax.utils.device import device_module
 
     assert SFTModelOptions().empty_cache_between_packed_microbatches is False
     # Must be a safe no-op on CPU-only runners.
     device_module.empty_cache()
+
+    try:
+        import relax.backends.fsdp_turbo.actor as actor_mod
+    except ModuleNotFoundError as exc:
+        if (exc.name or "").split(".", 1)[0] in {
+            "ray",
+            "transfer_queue",
+            "tensordict",
+            "transformers",
+            "sglang",
+            "megatron",
+            "pybase64",
+            "fsdp_turbo",
+        }:
+            pytest.skip(f"Real actor import requires optional external runtime dependency: {exc.name}")
+        raise
+
+    seen_microbatches: list[list[int]] = []
+    empty_cache_after: list[int] = []
+    real_empty_cache = actor_mod.device_module.empty_cache
+
+    def _fake_loss(_turbo, _data, microbatch, device, *_a, **_k):
+        seen_microbatches.append(list(microbatch))
+        w = torch.tensor(1.0, device=device, requires_grad=True)
+        return w * 1.0, {"nll_sum": 1.0, "token_count": 1.0}
+
+    def _spy_empty_cache() -> None:
+        empty_cache_after.append(len(seen_microbatches))
+        real_empty_cache()
+
+    monkeypatch.setattr(actor_mod, "sft_step_supervised_tokens", lambda _data: 3)
+    monkeypatch.setattr(actor_mod, "sft_microbatch_loss", _fake_loss)
+    monkeypatch.setattr(actor_mod.dist, "get_world_size", lambda group=None: 1)
+    monkeypatch.setattr(actor_mod.dist, "all_reduce", lambda *a, **k: None)
+    monkeypatch.setattr(actor_mod.device_module, "empty_cache", _spy_empty_cache)
+
+    def _run_case(*, use_packing: bool, empty_cache_enabled: bool) -> list[int]:
+        seen_microbatches.clear()
+        empty_cache_after.clear()
+        actor = object.__new__(actor_mod.FSDPTurboTrainRayActor)
+        actor.args = SimpleNamespace(calculate_per_token_loss=True)
+        actor.turbo = object()
+        actor._use_document_packing = use_packing
+        actor._sft_options = SFTModelOptions(empty_cache_between_packed_microbatches=empty_cache_enabled)
+        actor._mtp_loss_scaling = 0.0
+        actor._prefetch_module = None
+        actor.parallel_state = SimpleNamespace(get_group=lambda _name: None)
+        actor._validate_visual_microbatches = lambda *a, **k: None
+        actor._train_sft(0, {}, [[0], [1], [2]], torch.device("cpu"), 3.0)
+        return list(empty_cache_after)
+
+    # Default SFTModelOptions() must not call empty_cache() even when packing is enabled.
+    assert _run_case(use_packing=True, empty_cache_enabled=False) == []
+    # Opt-in flag must stay silent when packing is disabled.
+    assert _run_case(use_packing=False, empty_cache_enabled=True) == []
+    # Opt-in flag with packing calls empty_cache() only between non-final microbatches (after mb 0 and mb 1).
+    assert _run_case(use_packing=True, empty_cache_enabled=True) == [1, 2]
