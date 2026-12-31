@@ -197,7 +197,9 @@ def _validate_glm5_next_config(args: Namespace, config: Any) -> int:
     parallel = config.distributed
     if not is_sft_mode(args):
         raise ValueError("GLM-5.3-Flash on FSDPTurbo currently supports SFT only")
-    if parallel.ulysses_parallel_size != 1 or parallel.tensor_parallel_size != 1:
+    raw_cli_cp = getattr(args, "context_parallel_size", 1)
+    cli_cp = 1 if raw_cli_cp is None else int(raw_cli_cp)
+    if parallel.ulysses_parallel_size != 1 or parallel.tensor_parallel_size != 1 or cli_cp != 1:
         raise ValueError("GLM-5.3-Flash on FSDPTurbo requires CP=TP=1")
     options = config.model
     if options.skip_weight_load or getattr(options, "mtp_num_layers", 0):

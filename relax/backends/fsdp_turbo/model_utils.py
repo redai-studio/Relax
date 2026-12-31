@@ -2969,6 +2969,9 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     Nested parent/child ``apply_modules`` require post-order sharding so
     children are sharded before parents.
     """
+    if turbo_config.relax_performance.use_packing and not turbo_config.memory.chunk_loss:
+        raise ValueError("Qwen4-Exp document packing requires memory.chunk_loss=true")
+
     from fsdp_turbo.fsdp_turbo import FSDPTurbo
     from fsdp_turbo.models.qwen.modeling_qwen4_exp import Qwen4ExpForConditionalGeneration
     from fsdp_turbo.utils.model import convert_model_dtype, set_num_hidden_layers

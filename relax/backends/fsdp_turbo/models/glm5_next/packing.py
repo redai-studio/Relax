@@ -155,7 +155,8 @@ def install_glm5_next_packing(turbo: Any, args: Any) -> None:
         raise ValueError("Local document packing requires MBS1; use length rounds for multiple packs per microbatch")
     if not args.calculate_per_token_loss or get_sft_model_options(model).packed_token_nll is None:
         raise ValueError("GLM-5.3-Flash SFT document packing requires per-token loss and packed supervised projection")
-    cli_cp = int(getattr(args, "context_parallel_size", 1) or 1)
+    raw_cli_cp = getattr(args, "context_parallel_size", 1)
+    cli_cp = 1 if raw_cli_cp is None else int(raw_cli_cp)
     if (
         config.distributed.tensor_parallel_size != 1
         or config.distributed.ulysses_parallel_size != 1
