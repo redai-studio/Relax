@@ -4,14 +4,16 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
 
+from relax.utils.env import Envs
+
 
 if TYPE_CHECKING:
-    from flash_qla.ops.gated_delta_rule.chunk.cp import FlashQLACPContext
+    from flash_qla.ops.gated_delta_rule.chunk.cp import CPCache, FlashQLACPContext
     from megatron.core.packed_seq_params import PackedSeqParams
 
 
@@ -41,7 +43,19 @@ def build_dual_cp(
     context = build_cp_context(cu, group=group, cu_seqlens_cpu=cpu, num_v_heads=heads, zigzag=True, is_train=True)
     # FLA handles the short convolution separately, using the same local boundaries.
     context.conv1d_kernel_size = width
+    if Envs.RELAX_QWEN38_GDN_STATE_REUSE and Envs.RELAX_QWEN38_QSA_RECOMPUTE_REPLAY:
+        context.preprocess_fwd = _replay_cp_state
     return cu, context
+
+
+def _replay_cp_state(context: FlashQLACPContext, **inputs: Any) -> tuple[torch.Tensor, CPCache]:
+    from flash_qla.ops.gated_delta_rule.chunk.cp import cp_preprocess_fwd
+
+    from relax.models.qwen3_8.qsa_cp import _cached
+
+    # Keep the entering state and fold matrices on the checkpoint tape, never
+    # on the shared layout. FlashQLA still recomputes the per-chunk h in backward.
+    return _cached("flashqla_cp", context, lambda: cp_preprocess_fwd(context, **inputs))
 
 
 def _exchange_halos(edges: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
