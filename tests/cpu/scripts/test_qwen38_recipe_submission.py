@@ -21,6 +21,7 @@ def run_recipe(tmp_path, *, script="run-qwen38-long-context.sh", extra=(), **ove
         "QWEN38_BACKEND_PROFILE",
         "MTP_NUM_LAYERS",
         "OPTIMIZER",
+        "PRECISION",
         "USE_MXFP8",
         "FP8_PARAM_GATHER",
         "TRAIN_BACKEND",

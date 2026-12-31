@@ -76,6 +76,8 @@ Qwen3.8 默认使用 `qwen38-length`，支持 `CONTEXT_LENGTH=32k|128k|256k|512k
 
 设置 `QWEN_LONG_CONTEXT_MODEL=qwen4`，并使用 Qwen4-35B-A3B 模型目录。新任务默认采用 `QWEN38_BACKEND_PROFILE=mok-bf16-ddp`，使用 40 层、TP1/PP1/EP8/ETP1、DoSA boundary 和 `torch_dist` checkpoint。通过 `CONTEXT_LENGTH` 选择预设，默认 `128k`。
 
+Qwen4 默认使用 BF16。设置 `PRECISION=fp8-hybrid` 后，主干和 MTP 的 GDN、QSA 投影及 MoK 路由专家使用张量级 FP8 HYBRID，MoK 分发和写回使用 FP8。参数、共享专家和 Attention 核心保持 BF16。该组合使用默认的 MoK DDP 后端，`--mok-fp8-optimized` 仅在 eager 模式下启用 dX 与 dW1 重叠。对比不同精度时请分别指定 `EXP_NAME`。续训时请显式沿用原任务的 `PRECISION`。
+
 | 上下文长度 | CP | DP | GBS | 每卡 packing 预算 | checkpoint 输入卸载/异步预取 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | `32k` | 1 | 32 | 128 | 32K | 关闭 |

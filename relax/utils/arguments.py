@@ -214,24 +214,33 @@ def _add_fp8_target_arguments(parser: argparse.ArgumentParser) -> None:
         help="Restrict tensorwise FP8 HYBRID to attention projections and/or MoK routed experts on a BF16 model.",
     )
     group.add_argument(
+        "--mok-fp8-optimized",
+        action="store_true",
+        help="Use FP8 dispatch and combine, direct packing, fused FC1 and eager-only dX/dW overlap.",
+    )
+    # Distinguish omitted controls from explicit overrides, including BF16 transport.
+    group.add_argument(
         "--mok-fp8-transport",
         choices=_MOK_TRANSPORT,
-        default="bf16",
+        default=argparse.SUPPRESS,
         help="Select which MoK transfers use FP8. By default both directions use BF16.",
     )
     group.add_argument(
         "--mok-fp8-direct",
         action="store_true",
+        default=argparse.SUPPRESS,
         help="Pack dispatched FP8 inputs directly into the expert GEMM layout.",
     )
     group.add_argument(
         "--mok-fp8-fuse-fc1",
         action="store_true",
+        default=argparse.SUPPRESS,
         help="Fuse SwiGLU into the MoK forward FC1 epilogue.",
     )
     group.add_argument(
         "--mok-fp8-overlap-dx-dw",
         action="store_true",
+        default=argparse.SUPPRESS,
         help="Overlap MoK input and weight gradient computation in eager mode.",
     )
 
@@ -4758,9 +4767,12 @@ def _resolve_fp8_targets(args: argparse.Namespace) -> None:
     targets = getattr(args, "fp8_target_modules", None)
     transport = getattr(args, "mok_fp8_transport", "bf16")
     switches = ("mok_fp8_direct", "mok_fp8_fuse_fc1", "mok_fp8_overlap_dx_dw")
-    for key in switches:
+    for key in (*switches, "mok_fp8_optimized"):
         if not isinstance(getattr(args, key, False), bool):
             raise ValueError(f"{key} must be a boolean")
+    optimized = getattr(args, "mok_fp8_optimized", False)
+    if optimized and any(hasattr(args, key) for key in ("mok_fp8_transport", *switches)):
+        raise ValueError("--mok-fp8-optimized cannot be combined with individual --mok-fp8-* options")
     if transport not in _MOK_TRANSPORT:
         raise ValueError(f"Unsupported --mok-fp8-transport: {transport}")
     if targets is not None and (
@@ -4771,7 +4783,7 @@ def _resolve_fp8_targets(args: argparse.Namespace) -> None:
     ):
         raise ValueError(f"--fp8-target-modules expects distinct entries from {_FP8_TARGETS}")
     routed = "routed-experts" in (targets or ())
-    if not routed and (transport != "bf16" or any(getattr(args, key, False) for key in switches)):
+    if not routed and (optimized or transport != "bf16" or any(getattr(args, key, False) for key in switches)):
         raise ValueError("--mok-fp8-* options require --fp8-target-modules routed-experts")
     hook = getattr(args, "custom_megatron_before_train_step_hook_path", None)
     if not routed and hook == _MOK_STEP_HOOK:
@@ -4789,9 +4801,17 @@ def _resolve_fp8_targets(args: argparse.Namespace) -> None:
     if routed:
         if args.mtp_only_training:
             raise ValueError("--mtp-only-training freezes decoder experts, which FP8 MoK requires to be trainable")
-        if args.moe_megakernel_backend != "mok" or not args.use_megatron_fsdp:
-            raise ValueError("FP8 routed-experts requires --moe-megakernel-backend mok and --use-megatron-fsdp")
-        if args.mok_fp8_direct and transport not in ("dispatch", "both"):
+        if args.moe_megakernel_backend != "mok":
+            raise ValueError("FP8 routed-experts requires --moe-megakernel-backend mok")
+        # The provider also checks the model family and the actual expert parameter layout after freezing.
+        if not args.use_megatron_fsdp and (
+            args.use_torch_fsdp2 or not args.use_distributed_optimizer or not args.gradient_accumulation_fusion
+        ):
+            raise ValueError(
+                "FP8 routed-experts requires --use-megatron-fsdp or Qwen4 DDP with distributed optimizer "
+                "and gradient accumulation fusion"
+            )
+        if getattr(args, "mok_fp8_direct", False) and transport not in ("dispatch", "both"):
             raise ValueError("--mok-fp8-direct requires --mok-fp8-transport dispatch or both")
         if hook not in (None, _MOK_STEP_HOOK):
             raise ValueError("FP8 routed-experts conflicts with the configured before-train-step hook")

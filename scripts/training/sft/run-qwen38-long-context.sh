@@ -11,6 +11,15 @@ export RELAX="${RELAX_ROOT}"
 # Training choices are independent of the sequence-length preset.
 export MTP_NUM_LAYERS="${MTP_NUM_LAYERS:-1}"
 export OPTIMIZER="${OPTIMIZER:-adam}"
+case "${PRECISION:-}" in
+    "") ;;
+    bf16|fp8-hybrid)
+        [[ "${USE_MXFP8:-0}" == 0 ]] || { echo "PRECISION=${PRECISION} conflicts with USE_MXFP8" >&2; exit 2; } ;;
+    mxfp8)
+        [[ "${USE_MXFP8:-1}" == 1 ]] || { echo 'PRECISION=mxfp8 conflicts with USE_MXFP8' >&2; exit 2; }
+        USE_MXFP8=1 ;;
+    *) echo 'PRECISION must be bf16, mxfp8 or fp8-hybrid' >&2; exit 2 ;;
+esac
 export USE_MXFP8="${USE_MXFP8:-0}"
 export FP8_PARAM_GATHER="${FP8_PARAM_GATHER:-0}"
 case "${MTP_NUM_LAYERS}" in 0|1) ;; *) echo 'MTP_NUM_LAYERS must be 0 or 1' >&2; exit 2 ;; esac
@@ -43,6 +52,11 @@ if [[ "${QWEN_LONG_CONTEXT_MODEL}" == qwen4 ]]; then
     default_backend_profile=mok-bf16-ddp
 fi
 export QWEN38_BACKEND_PROFILE="${QWEN38_BACKEND_PROFILE:-${default_backend_profile}}"
+if [[ "${PRECISION:-}" == fp8-hybrid && ( "${QWEN38_BACKEND_PROFILE}" != mok-bf16-ddp ||
+      "${RELAX_SKIP_NONFINITE_GRAD:-0}" != 0 || "${PARAM_STORAGE:-bf16}" != bf16 ) ]]; then
+    echo 'fp8-hybrid requires Qwen4 MoK DDP with BF16 parameters and RELAX_SKIP_NONFINITE_GRAD=0' >&2
+    exit 2
+fi
 case "${QWEN38_BACKEND_PROFILE}" in
     native)
         [[ "${QWEN_LONG_CONTEXT_MODEL}" != qwen4 ]] || { echo 'Qwen4 requires a MoK BF16 profile' >&2; exit 2; }
@@ -620,6 +634,13 @@ if [[ "${USE_MXFP8}" == 1 ]]; then
     MISC_ARGS+=(
         --fp8-format e4m3
         --fp8-recipe mxfp8
+    )
+elif [[ "${PRECISION:-}" == fp8-hybrid ]]; then
+    MISC_ARGS+=(
+        --fp8-format hybrid
+        --fp8-recipe tensorwise
+        --fp8-target-modules attention routed-experts
+        --mok-fp8-optimized
     )
 fi
 if [[ "${FP8_PARAM_GATHER}" == 1 ]]; then
