@@ -5108,7 +5108,7 @@ index 38531a0..66dee14 100644
              cu_seqlens_q = None
 
 diff --git a/megatron/core/ssm/gated_delta_net/gdn.py b/megatron/core/ssm/gated_delta_net/gdn.py
-index 6c66153..0a1bc4e 100644
+index 6c66153..6638a63 100644
 --- a/megatron/core/ssm/gated_delta_net/gdn.py
 +++ b/megatron/core/ssm/gated_delta_net/gdn.py
 @@ -32,6 +32,7 @@ from megatron.core.ssm.gated_delta_net.common import (
@@ -5119,17 +5119,24 @@ index 6c66153..0a1bc4e 100644
  from megatron.core.ssm.ops.common.causal_conv1d_triton import causal_conv1d_update
  from megatron.core.ssm.ops.common.causal_conv1d_varlen import (
      causal_conv1d_varlen_carry_states,
-@@ -79,6 +80,9 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+@@ -79,6 +80,16 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
  
      def _setup_variant_attrs(self):
          """Set the GDN in_proj sizing, split tables, gate parameter dims, and kernel."""
 +        from relax.utils.env import Envs
 +
 +        self._gdn_bf16_exp_enabled = Envs.RELAX_QWEN38_GDN_BF16_EXP
++        self._aligned_chunkwise = (
++            Envs.RELAX_QWEN38_GDN_CHUNKWISE_CP
++            and not Envs.RELAX_QWEN38_CP_QUAD_ZIGZAG
++            and self.config.tensor_model_parallel_size == 1
++            and self.config.cp_partition_mode == "zigzag"
++            and not self.config.gdn_pre_gated_delta_rule_fusion
++        )
          self.gdn_pre_gated_delta_rule_fusion = self.config.gdn_pre_gated_delta_rule_fusion
          if self.config.deterministic_mode and self.gdn_pre_gated_delta_rule_fusion:
              raise ValueError(
-@@ -175,8 +179,15 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+@@ -175,8 +186,15 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
          """Compute the per-head log-decay g and the write strength beta."""
          # ``gate_feats`` arrives in ``in_proj_split_names`` order: beta, then alpha.
          beta, alpha = gate_feats
@@ -5147,7 +5154,7 @@ index 6c66153..0a1bc4e 100644
          return g, {"beta": beta.contiguous()}
  
      def _apply_gated_norm(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-@@ -201,7 +212,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+@@ -201,7 +219,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
          # Output gate. In the fused pre-GDR path, gate is a strided view of
          # qkvzba's Z channels. Keep it 4-D so this pointwise operation reads Z
          # through its strides instead of reshape() materializing a copy.
@@ -5156,7 +5163,109 @@ index 6c66153..0a1bc4e 100644
          y = y.to(x_dtype)
          return y
  
-@@ -766,18 +777,49 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+@@ -549,6 +567,40 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+         y = self._apply_gated_norm(core_attn_out, gate)
+         return y.reshape(1, token_count, -1).transpose(0, 1).contiguous()
+
++    def _prepare_chunkwise_input(self, hidden_states, packed_seq_params, cp_group, pg_collection):
++        """Return contiguous CP input and the inverse layout conversion."""
++        # The mirrored half must span at least one full 64-row chunk.
++        if (
++            self._aligned_chunkwise
++            and self.gdn_backend == "fla"
++            and cp_group.size() % 2 == 0
++            and packed_seq_params is not None
++            and packed_seq_params.qkv_format == "thd"
++            and packed_seq_params.cp_partition_mode == "zigzag"
++            and packed_seq_params.cu_seqlens_q.numel() == 2
++            and (packed_seq_params.cu_seqlens_q_padded is None
++                 or packed_seq_params.cu_seqlens_q_padded.numel() == 2)
++            and hidden_states.size(0) >= 128
++        ):
++            from relax.models.qwen3_8.gdn_chunkwise import aligned_input
++
++            return aligned_input(hidden_states, cp_group, self.conv_kernel_dim)
++
++        hidden_states, converter = convert_module_input_tensors_cp_partition_mode(
++            hidden_states=hidden_states,
++            packed_seq_params=packed_seq_params,
++            cp_group=cp_group,
++            tp_group=self.tp_group,
++            tp_cp_group=getattr(pg_collection, "tp_cp", None),
++            target_partition_mode="contiguous",
++            sequence_parallel=self.config.sequence_parallel,
++            config=self.config,
++        )
++        if converter is None:
++            return hidden_states, None, None
++        restore = partial(converter.convert, seq_dim=0, sequence_parallel=self.config.sequence_parallel)
++        return hidden_states, restore, None
++
+     def _forward_training(
+         self,
+         hidden_states: torch.Tensor,
+@@ -590,22 +642,18 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+         cp_size_chunkwise = cp_group_chunkwise.size() if cp_group_chunkwise is not None else 1
+         cp_size_headwise = cp_group_headwise.size() if cp_group_headwise is not None else 1
+         cp_size_runtime = cp_group.size()
+-        back_to_input_converter = None
++        # Aligned chunks may differ in length by rank. Resolve packed lengths
++        # against the original equal-size partitions.
++        seq_len_global = hidden_states.size(0) * self.sp_size * cp_size_runtime
++        restore_layout = None
++        chunkwise_cp_context = None
+         if self.config.linear_cp_mode == "chunkwise":
+-            hidden_states, back_to_input_converter = convert_module_input_tensors_cp_partition_mode(
+-                hidden_states=hidden_states,
+-                packed_seq_params=packed_seq_params,
+-                cp_group=cp_group_chunkwise,
+-                tp_group=self.tp_group,
+-                tp_cp_group=getattr(active_pg_collection, "tp_cp", None),
+-                target_partition_mode="contiguous",
+-                sequence_parallel=self.config.sequence_parallel,
+-                config=self.config,
++            hidden_states, restore_layout, chunkwise_cp_context = self._prepare_chunkwise_input(
++                hidden_states, packed_seq_params, cp_group_chunkwise, active_pg_collection
+             )
+
+         seq_len_local, batch, _ = hidden_states.shape
+         seq_len_post_headwise = seq_len_local * self.sp_size * cp_size_headwise
+-        seq_len_global = seq_len_post_headwise * cp_size_chunkwise
+
+         if inference_context is not None:
+             assert (
+@@ -665,7 +713,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+             cu_seqlens_q = None
+             cu_seqlens_kv = None
+
+-        if cp_size_chunkwise > 1:
++        if cp_size_chunkwise > 1 and chunkwise_cp_context is None:
+             if build_cp_context is None:
+                 raise ImportError(
+                     "FLA chunkwise context parallelism requires fla.ops.cp.build_cp_context. "
+@@ -695,8 +743,6 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+                     group=cp_group_chunkwise,
+                     conv1d_kernel_size=self.conv_kernel_dim,
+                 )
+-        else:
+-            chunkwise_cp_context = None
+
+         if self.recompute_gdn and self.training:
+
+@@ -743,10 +789,8 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+                 chunkwise_cp_context,
+             )
+
+-        if back_to_input_converter is not None:
+-            out = back_to_input_converter.convert(
+-                out, seq_dim=0, sequence_parallel=self.config.sequence_parallel
+-            )
++        if restore_layout is not None:
++            out = restore_layout(out)
+
+         return out, out_bias
+
+@@ -766,18 +810,49 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
          """Core GDN computation (in_proj -> conv1d -> gated_delta_rule -> norm -> out_proj)."""
          # Input projection
          nvtx_range_push(suffix="in_proj")
@@ -5215,7 +5324,7 @@ index 6c66153..0a1bc4e 100644
  
          if self.gdn_pre_gated_delta_rule_fusion:
              if cp_size_chunkwise > 1 and batch > 1:
-@@ -827,21 +869,29 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+@@ -827,21 +902,29 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                      "gdn_conv_pad_alignment is incompatible with GDN chunkwise CP. Padding "
                      "chunk-local causal-conv inputs can change later chunk numerics."
                  )
@@ -5256,7 +5365,7 @@ index 6c66153..0a1bc4e 100644
              **kernel_inputs,
              initial_state=None,
              output_final_state=False,
-@@ -883,7 +933,11 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+@@ -883,7 +966,11 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
  
          # Output projection
          nvtx_range_push(suffix="out_proj")
@@ -5269,7 +5378,7 @@ index 6c66153..0a1bc4e 100644
          nvtx_range_pop(suffix="out_proj")
  
          if self.recompute_norm_out and self.training:
-@@ -929,10 +983,17 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+@@ -929,10 +1016,17 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
      ):
          """Prepare QKV, gate, beta, and decay tensors before the gated delta rule."""
  

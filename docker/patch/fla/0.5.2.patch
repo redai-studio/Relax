@@ -861,10 +861,15 @@ diff --git a/fla/modules/conv/triton/ops.py b/fla/modules/conv/triton/ops.py
          stride_x_t=stride_x_t,
          stride_x_d=stride_x_d,
 diff --git a/fla/ops/gated_delta_rule/chunk.py b/fla/ops/gated_delta_rule/chunk.py
-index 576278e..04e60c0 100644
+index 576278e..12a5dc2 100644
 --- a/fla/ops/gated_delta_rule/chunk.py
 +++ b/fla/ops/gated_delta_rule/chunk.py
-@@ -12,7 +12,7 @@ import torch
+@@ -8,11 +8,12 @@
+ import warnings
+
+ import torch
++import torch.distributed as dist
+
  from fla.modules.l2norm import l2norm_bwd, l2norm_fwd
  from fla.ops.backends import dispatch
  from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_gated_delta_rule_fwd_h
@@ -873,7 +878,7 @@ index 576278e..04e60c0 100644
  from fla.ops.common.gate import fused_beta_sigmoid, fused_beta_sigmoid_bwd
  from fla.ops.cp import FLACPContext
  from fla.ops.cp.chunk_delta_h import (
-@@ -47,6 +47,7 @@ def chunk_gated_delta_rule_fwd(
+@@ -47,6 +48,7 @@ def chunk_gated_delta_rule_fwd(
      A_log: torch.Tensor | None = None,
      dt_bias: torch.Tensor | None = None,
      chunk_size: int = 64,
@@ -881,9 +886,11 @@ index 576278e..04e60c0 100644
  ):
      g_input = g if use_gate_in_kernel else None
      if use_gate_in_kernel:
-@@ -80,17 +81,33 @@ def chunk_gated_delta_rule_fwd(
+@@ -79,18 +81,46 @@ def chunk_gated_delta_rule_fwd(
+         chunk_size=chunk_size,
      )
 
++    send_final = False
      if cp_context is not None:
 -        initial_state = chunk_gated_delta_rule_fwd_h_pre_process(
 -            k=k,
@@ -897,6 +904,17 @@ index 576278e..04e60c0 100644
 -            chunk_size=chunk_size,
 -        )
 +        def compute_h0():
++            nonlocal send_final
++            if cp_context.ordered_state:
++                # A replay hits the cached h0 and skips both sides of the transfer.
++                send_final = not cp_context.is_last_rank
++                dims = (k.size(-1), u.size(-1))
++                state = k.new_zeros((1, u.size(2), *(dims[::-1] if state_v_first else dims)), dtype=torch.float32)
++                if not cp_context.is_first_rank:
++                    group = cp_context.group
++                    dist.recv(state, src=dist.get_global_rank(group, group.rank() - 1), group=group)
++                return state
++
 +            return chunk_gated_delta_rule_fwd_h_pre_process(
 +                k=k,
 +                w=w,
@@ -926,16 +944,30 @@ index 576278e..04e60c0 100644
 
      h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
          k=k,
-@@ -106,7 +123,7 @@ def chunk_gated_delta_rule_fwd(
+@@ -98,15 +128,20 @@ def chunk_gated_delta_rule_fwd(
+         u=u,
+         g=g,
+         initial_state=initial_state,
+-        output_final_state=output_final_state,
++        output_final_state=output_final_state or send_final,
+         cu_seqlens=cu_seqlens,
+         chunk_indices=chunk_indices,
+         state_v_first=state_v_first,
+         chunk_size=chunk_size,
      )
 
++    if send_final:
++        group = cp_context.group
++        dist.send(final_state, dst=dist.get_global_rank(group, group.rank() + 1), group=group)
++        final_state = None
++
      if cp_context is not None:
 -        initial_state = compress_h0(initial_state, context=cp_context)
 +        initial_state = packed_h0 if reuse_state else compress_h0(initial_state, context=cp_context)
 
      o = chunk_fwd_o(
          q=q,
-@@ -120,7 +137,8 @@ def chunk_gated_delta_rule_fwd(
+@@ -120,7 +155,8 @@ def chunk_gated_delta_rule_fwd(
          state_v_first=state_v_first,
          chunk_size=chunk_size,
      )
@@ -945,7 +977,7 @@ index 576278e..04e60c0 100644
 
 
  def chunk_gated_delta_rule_bwd(
-@@ -143,32 +161,35 @@ def chunk_gated_delta_rule_bwd(
+@@ -143,32 +179,35 @@ def chunk_gated_delta_rule_bwd(
      A_log: torch.Tensor | None = None,
      dt_bias: torch.Tensor | None = None,
      chunk_size: int = 64,
@@ -1005,7 +1037,34 @@ index 576278e..04e60c0 100644
      dv = chunk_bwd_dv_local(
          q=q,
          k=k,
-@@ -289,7 +310,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
+@@ -180,7 +219,13 @@ def chunk_gated_delta_rule_bwd(
+         chunk_size=chunk_size,
+     )
+
+-    if cp_context is not None:
++    ordered = cp_context is not None and cp_context.ordered_state
++    if ordered:
++        group = cp_context.group
++        if not cp_context.is_last_rank:
++            dht = torch.empty_like(initial_state)
++            dist.recv(dht, src=dist.get_global_rank(group, group.rank() + 1), group=group)
++    elif cp_context is not None:
+         # initial_state is None in the CP mode
+         # We only need to compute dht of current rank and pass it to the backward kernel
+         dht, initial_state = chunk_gated_delta_rule_bwd_dhu_pre_process(
+@@ -214,6 +259,11 @@ def chunk_gated_delta_rule_bwd(
+         state_v_first=state_v_first,
+         chunk_size=chunk_size,
+     )
++    if ordered:
++        if not cp_context.is_first_rank:
++            dist.send(dh0, dst=dist.get_global_rank(group, group.rank() - 1), group=group)
++        dh0 = None
++
+     dq, dk, dw, dg = chunk_bwd_dqkwg(
+         q=q,
+         k=k,
+@@ -289,7 +339,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
          chunk_indices = None
          if cu_seqlens is not None:
              chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
@@ -1014,7 +1073,7 @@ index 576278e..04e60c0 100644
              q=q,
              k=k,
              v=v,
-@@ -306,6 +327,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
+@@ -306,6 +356,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
              A_log=A_log,
              dt_bias=dt_bias,
              chunk_size=chunk_size,
@@ -1022,7 +1081,7 @@ index 576278e..04e60c0 100644
          )
          ctx.save_for_backward(
              q,
-@@ -323,6 +345,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
+@@ -323,6 +374,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
              g_input,
              A_log,
              dt_bias,
@@ -1030,7 +1089,7 @@ index 576278e..04e60c0 100644
          )
          ctx.scale = scale
          ctx.chunk_size = chunk_size
-@@ -358,6 +381,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
+@@ -358,6 +410,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
              g_input,
              A_log,
              dt_bias,
@@ -1038,7 +1097,7 @@ index 576278e..04e60c0 100644
          ) = ctx.saved_tensors
          dq, dk, dv, db, dg, dh0, dA_log, ddt_bias = chunk_gated_delta_rule_bwd(
              q=q,
-@@ -379,6 +403,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
+@@ -379,6 +432,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
              A_log=A_log,
              dt_bias=dt_bias,
              chunk_size=ctx.chunk_size,
@@ -1046,3 +1105,23 @@ index 576278e..04e60c0 100644
          )
          if ctx.use_qk_l2norm_in_kernel:
              dq = l2norm_bwd(q, q_rstd, dq)
+diff --git a/fla/ops/cp/context.py b/fla/ops/cp/context.py
+index 0a0b811..d0e06fd 100644
+--- a/fla/ops/cp/context.py
++++ b/fla/ops/cp/context.py
+@@ -31,6 +31,7 @@ class FLACPContext:
+     post_num_ranks: int | None = None
+     conv1d_kernel_size: int | None = None
+     pre_num_conv_tokens: int | None = None
++    ordered_state: bool = False
+
+     def copy_for_backward(self) -> FLACPContext:
+         """Create a copy for backward pass (useful when PP_SIZE > 1)."""
+@@ -44,6 +45,7 @@ class FLACPContext:
+             post_num_ranks=self.post_num_ranks,
+             conv1d_kernel_size=self.conv1d_kernel_size,
+             pre_num_conv_tokens=self.pre_num_conv_tokens,
++            ordered_state=self.ordered_state,
+         )
+
+     @property
