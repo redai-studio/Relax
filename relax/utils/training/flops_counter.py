@@ -7,6 +7,7 @@ import inspect
 import math
 from collections.abc import Callable
 from functools import cache
+from typing import Any
 
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
@@ -485,6 +486,40 @@ def _estimate_deepseek_v3_flops(config, tokens_sum, batch_seqlens, delta_time):
     return (dense_N_flops + attn_qkv_flops) / delta_time / 1e12
 
 
+def _estimate_glm_loop_flops(config: Any, tokens_sum: int, batch_seqlens: list[int], delta_time: float) -> float:
+    """GLM-5.4 language-model 6N convention. Excludes frozen vision, lookups and attention score products."""
+    c = getattr(config, "text_config", config)
+    h, heads = c.hidden_size, c.num_attention_heads
+    q, kv = c.q_lora_rank, c.kv_lora_rank
+    # Repeated passes reuse weights and first-pass index selections.
+    start = c.loop_prelude_layers
+    block = c.mlp_layer_types[start : start + c.loop_layers]
+    layers = c.mlp_layer_types + block * (c.loop_cycles - 1)
+    attention = (
+        2 * h
+        + h * q
+        + q
+        + q * heads * c.qk_head_dim
+        + h * (kv + c.qk_rope_head_dim)
+        + kv
+        + kv * heads * (c.qk_nope_head_dim + c.v_head_dim)
+        + heads * c.v_head_dim * h
+    )
+    dense = 3 * h * c.intermediate_size
+    sparse = h * c.n_routed_experts + 3 * h * (c.num_experts_per_tok + c.n_shared_experts) * c.moe_intermediate_size
+    indexer = c.index_head_dim * (c.index_n_heads * q + h + 2) + c.index_n_heads * h
+    active = (
+        len(layers) * attention
+        + layers.count("dense") * dense
+        + layers.count("sparse") * sparse
+        + c.indexer_types.count("full") * indexer
+        + h * c.vocab_size
+        + h
+        + (h + 1) * c.loop_cycles  # LM head, final norm and loop gates
+    )
+    return 6 * active * tokens_sum / delta_time / 1e12
+
+
 def _estimate_fallback_flops(config, tokens_sum, batch_seqlens, delta_time):
     """Fallback for unknown model types using standard dense transformer
     formula."""
@@ -556,6 +591,8 @@ _ESTIMATE_FUNC = {
     "deepseek_v3": _estimate_deepseek_v3_flops,
     "glm4_moe_lite": _estimate_deepseek_v3_flops,
     "glm_moe_dsa": _estimate_deepseek_v3_flops,
+    "glm_loop": _estimate_glm_loop_flops,
+    "glm_loop_text": _estimate_glm_loop_flops,
     # Vision-language
     "qwen2_vl": _estimate_qwen2_flops,
     "qwen2_5_vl": _estimate_qwen2_flops,
