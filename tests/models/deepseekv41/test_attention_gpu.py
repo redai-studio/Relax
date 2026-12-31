@@ -17,7 +17,8 @@ from torch import Tensor
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 cuda_capability = torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
-requires_e4m3 = pytest.mark.skipif(cuda_capability < (8, 9), reason="Triton E4M3 conversion requires SM89 or newer")
+supports_e4m3 = cuda_capability >= (8, 9)
+requires_e4m3 = pytest.mark.skipif(not supports_e4m3, reason="Triton E4M3 conversion requires SM89 or newer")
 
 
 @pytest.fixture(autouse=True)
@@ -273,13 +274,24 @@ def _config(ratios: list[int], cp_size: int, tp_size: int = 1, sequence_parallel
 def test_packed_attention_matches_independent_samples_and_gradients(tmp_path: Path) -> None:
     """Compare packed attention with independent BSHD samples, also under
     torchrun."""
+    import torch.distributed as dist
+
     rank = int(os.environ.get("LOCAL_RANK", "0"))
     world = int(os.environ.get("WORLD_SIZE", "1"))
     init_method = (tmp_path / "rendezvous").as_uri() if world == 1 else "env://"
-    _check_packed_attention(rank, world, init_method, (37, 158), 256)
+    if world not in (1, 2, 4):
+        raise ValueError("The THD attention regression expects one, two or four GPUs.")
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "nccl", init_method=init_method, rank=rank, world_size=world, timeout=timedelta(seconds=180)
+    )
+    try:
+        _check_packed_attention(rank, world, (37, 158), 256)
+    finally:
+        dist.destroy_process_group()
 
 
-def _check_packed_attention(rank: int, world: int, init_method: str, lengths: tuple[int, int], total: int) -> None:
+def _check_packed_attention(rank: int, world: int, lengths: tuple[int, int], total: int) -> None:
     import torch.distributed as dist
     from megatron.core import parallel_state
     from megatron.core.process_groups_config import ProcessGroupCollection
@@ -290,17 +302,11 @@ def _check_packed_attention(rank: int, world: int, init_method: str, lengths: tu
     from relax.models.deepseekv41.runtime import V41Runtime
     from relax.models.deepseekv41.thd.layout import ThdLayout
 
-    if world not in (1, 2, 4):
-        raise ValueError("The THD attention regression expects one, two or four GPUs.")
-    torch.cuda.set_device(rank)
     # Spawned CP workers do not inherit the pytest fixture.
     torch.backends.cuda.matmul.allow_tf32 = False
-    dist.init_process_group(
-        "nccl", init_method=init_method, rank=rank, world_size=world, timeout=timedelta(seconds=180)
-    )
     parallel_state.initialize_model_parallel(context_parallel_size=world)
-    tp, group = parallel_state.get_tensor_model_parallel_group(), dist.group.WORLD
     try:
+        tp, group = parallel_state.get_tensor_model_parallel_group(), dist.group.WORLD
         torch.manual_seed(331)
         model_parallel_cuda_manual_seed(331)
         ratios = [0, 2, 1, 1, 1]
@@ -371,7 +377,7 @@ def _check_packed_attention(rank: int, world: int, init_method: str, lengths: tu
             else:
                 actual = run(candidate, candidate_runtime, local, metadata)
             actual.backward(upstream.chunk(world)[rank].contiguous())
-            prefix = f"thd/cp{world}/rank{rank}/recompute{recompute}"
+            prefix = f"thd/cp{world}/total{total}/rank{rank}/recompute{recompute}"
             failures = []
 
             def compare(value, target, name, tolerance):
@@ -408,4 +414,3 @@ def _check_packed_attention(rank: int, world: int, init_method: str, lengths: tu
             assert not failed.item(), f"{prefix}: failed on this or another rank; local failures={failures}"
     finally:
         parallel_state.destroy_model_parallel()
-        dist.destroy_process_group()
