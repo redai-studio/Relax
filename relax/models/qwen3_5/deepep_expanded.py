@@ -8,37 +8,10 @@ import torch
 from megatron.core.transformer.moe import fused_a2a as fa
 from megatron.core.transformer.moe import token_dispatcher as td
 
-from relax.models.common.deepep_expanded import ExpandedDispatch, event_args
+from relax.models.common.deepep_expanded import ExpandedCombine, ExpandedDispatch
 
 
 CAPACITY = 131072
-
-
-class ExpandedCombine(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, buffer, x, handle, asynchronous, allocate):
-        assert handle.do_expand
-        out, _, event = buffer.combine(
-            x.contiguous(), handle, num_sms=handle.num_sms, **event_args(buffer, asynchronous, allocate)
-        )
-        if asynchronous:
-            event.current_stream_wait()
-        ctx.buffer, ctx.handle = buffer, handle
-        ctx.asynchronous, ctx.allocate = asynchronous, allocate
-        return out
-
-    @staticmethod
-    def backward(ctx, grad):
-        out, _, _, _, event = ctx.buffer.dispatch(
-            grad.contiguous(),
-            handle=ctx.handle,
-            do_expand=True,
-            num_sms=ctx.handle.num_sms,
-            **event_args(ctx.buffer, ctx.asynchronous, ctx.allocate),
-        )
-        if ctx.asynchronous:
-            event.current_stream_wait()
-        return None, out, None, None, None
 
 
 class ExpandedManager(td._DeepepV2Manager):
