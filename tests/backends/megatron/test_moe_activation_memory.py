@@ -20,12 +20,18 @@ import torch.distributed as dist
 def test_real_moe_schedule_memory_and_gradients(
     tmp_path: Path, record_property: Callable[[str, object], None]
 ) -> None:
-    # TE reads the flag at import, which may already have happened in this pytest worker.
+    # TE reads the flag at import. Keep assertions enabled in the fresh interpreter.
+    env = dict(os.environ, NVTE_CPU_OFFLOAD_V1="1", PYTHONOPTIMIZE="0")
+    # Running this file directly puts its directory on sys.path. Megatron also imports relax from the checkout.
+    script = Path(__file__).resolve()
+    root = str(script.parents[3])
+    pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = os.pathsep.join((root, pythonpath)) if pythonpath else root
+
     report = tmp_path / "moe.json"
     result = subprocess.run(
-        [sys.executable, str(Path(__file__).resolve()), str(report)],
-        # Plain Python must keep the case assertions even if the parent runs with optimizations.
-        env=dict(os.environ, NVTE_CPU_OFFLOAD_V1="1", PYTHONOPTIMIZE="0"),
+        [sys.executable, str(script), str(report)],
+        env=env,
         capture_output=True,
         text=True,
         timeout=600,
