@@ -31,6 +31,17 @@ def snapshot_directory(args: Namespace) -> str | None:
     return getattr(args, "_actor_replay_directory", None) or getattr(args, "_sft_snapshot_directory", None)
 
 
+def remove_snapshot(directory: str) -> None:
+    """Several nodes may be cleaning the same shared directory."""
+    path = Path(directory)
+    for name in ("weights", "index.json", "owner"):
+        (path / name).unlink(missing_ok=True)
+    try:
+        path.rmdir()
+    except FileNotFoundError:
+        pass
+
+
 @dataclass
 class ParallelTrial:
     timings: dict | None = None

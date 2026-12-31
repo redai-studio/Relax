@@ -13,6 +13,7 @@ import shutil
 import time
 import weakref
 from argparse import Namespace
+from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -23,7 +24,7 @@ import torch.distributed as dist
 from torch.overrides import TorchFunctionMode
 
 from relax.backends.megatron.checkpoint_metadata import _collective_checkpoint_probe
-from relax.hot_tune.megatron.parallel.state import snapshot_directory
+from relax.hot_tune.megatron.parallel.state import remove_snapshot, snapshot_directory
 
 
 class SkipHostWeightInit(TorchFunctionMode):
@@ -114,12 +115,13 @@ def _coordinates(shard: Any) -> tuple:
     )
 
 
-def _shards(models: list, dp_group: Any) -> list[tuple[Any, dict]]:
+def _shards(models: list, dp_group: Any, per_layer: bool) -> list[tuple[Any, dict]]:
     from megatron.core.utils import unwrap_model
 
     result = []
     for module in unwrap_model(models):
-        state = module.sharded_state_dict(metadata={"dp_cp_group": dp_group})
+        # Use global layer numbers instead of one stacked tensor spanning PP stages.
+        state = module.sharded_state_dict(metadata={"dp_cp_group": dp_group, "non_homogeneous_layers": per_layer})
         # TE's per-expert extra state has no BF16 weights and can change layout.
         tensors = {k: v for k, v in state.items() if not k.rsplit(".", 1)[-1].startswith("_extra_state")}
         local = {k for k in module.state_dict() if not k.rsplit(".", 1)[-1].startswith("_extra_state")}
@@ -169,34 +171,59 @@ def _allocate(path: Path, index: dict, offset: int) -> None:
     (path / "index.json").write_text(json.dumps(index))
 
 
-def _create_snapshot(path: Path, local: list, group: Any, storage: int) -> None:
+def _storage_plans(gathered: list) -> list:
+    partitions = defaultdict(list)
+    for rank, (owner, _) in enumerate(gathered):
+        partitions[owner].append(rank)
+    plans = [[None, None] for _ in gathered]
+    required = defaultdict(set)
+    if len(partitions) > 1:
+        for _, shards in gathered:
+            for shard in shards:
+                required[shard.key].add((shard.global_offset, shard.local_shape))
+
+    for owner, ranks in partitions.items():
+        plans[owner][0] = _layout([gathered[rank][1] for rank in ranks])
+        if len(partitions) == 1:
+            continue  # Shared file: use Megatron's global main replica.
+        # A node may only hold non-main DP/CP replicas. Elect a writer
+        # for each distinct slice on this storage, never one per replica.
+        present = defaultdict(set)
+        for rank in ranks:
+            writes = set()
+            for shard in gathered[rank][1]:
+                extent = (shard.global_offset, shard.local_shape)
+                if extent not in present[shard.key]:
+                    present[shard.key].add(extent)
+                    writes.add((shard.key, *extent))
+            plans[rank][1] = writes
+        for key, extents in present.items():
+            if extents != required[key]:
+                raise ValueError(f"Incomplete local tensor {key}. Set snapshot_directory to a shared mount")
+    return plans
+
+
+def _create_snapshot(path: Path, local: list, group: Any, storage: int) -> set | None:
     from megatron.core.dist_checkpointing.validation import validate_sharding_integrity
 
     leader = dist.get_rank(group) == 0
     size = dist.get_world_size(group)
     gathered = [None] * size if leader else None
     dist.gather_object((storage, local), gathered, dst=0, group=group)
-    plans = [None] * size if leader else None
+    plans = []
 
     def plan() -> None:
         if not leader:
             return
         validate_sharding_integrity([shards for _, shards in gathered])
-        owners, partitions = {}, {}
-        for owner, shards in gathered:
-            partitions.setdefault(owner, []).append(shards)
-            for shard in shards:
-                if owners.setdefault(shard.key, owner) != owner:
-                    raise ValueError(
-                        f"Tensor {shard.key} spans storage roots. Set snapshot_directory to a shared mount"
-                    )
-        for owner, ranks in partitions.items():
-            plans[owner] = _layout(ranks)
+        plans.extend(_storage_plans(gathered))
 
     _collective_checkpoint_probe(plan)
     result = [None]
-    dist.scatter_object_list(result, plans, src=0, group=group)
-    _collective_checkpoint_probe(lambda: _allocate(path, *result[0]) if result[0] else None)
+    dist.scatter_object_list(result, plans if leader else None, src=0, group=group)
+    allocation, writes = result[0]
+    _collective_checkpoint_probe(lambda: _allocate(path, *allocation) if allocation else None)
+    return writes
 
 
 def _copy_host(fd: int, offset: int, tensor: torch.Tensor, save: bool) -> None:
@@ -211,7 +238,9 @@ def _copy_host(fd: int, offset: int, tensor: torch.Tensor, save: bool) -> None:
 
 
 @torch.no_grad()
-def _transfer(path: Path, states: list, *, save: bool, tables: FrozenTables | None = None) -> None:
+def _transfer(
+    path: Path, states: list, *, save: bool, tables: FrozenTables | None = None, writes: set | None = None
+) -> None:
     from megatron.core.dist_checkpointing.dict_utils import dict_list_map_outplace
     from megatron.core.dist_checkpointing.mapping import ShardedTensorFactory, is_main_replica
 
@@ -231,7 +260,12 @@ def _transfer(path: Path, states: list, *, save: bool, tables: FrozenTables | No
         def transfer(shard: Any) -> torch.Tensor:
             nonlocal stream
             tensor = shard.data
-            if save and not is_main_replica(shard.replica_id):
+            if save and writes is not None:
+                extent = (shard.key, shard.global_offset, shard.local_shape)
+                if extent not in writes:
+                    return tensor
+                writes.remove(extent)
+            elif save and not is_main_replica(shard.replica_id):
                 return tensor
             if shard.key not in index:
                 raise ValueError(f"Missing local tensor {shard.key}. Set snapshot_directory to a shared mount")
@@ -280,6 +314,8 @@ def _transfer(path: Path, states: list, *, save: bool, tables: FrozenTables | No
                 if not save:
                     # Run native load hooks, including frozen host embedding readiness.
                     module.load_state_dict(local, strict=True)
+            if writes:
+                raise ValueError(f"Missing snapshot write for {next(iter(writes))}")
         finally:
             if stream is not None:
                 stream.synchronize()  # The file mapping must outlive all reads, including on failure.
@@ -325,6 +361,7 @@ class InitialWeights:
         self.directory = snapshot_directory(args)
         self.restore = getattr(args, "_sft_join_revision", None) is not None
         self.storage = None if getattr(args, "_sft_snapshot_directory", None) else 0
+        self.per_layer = self.storage is None and getattr(args, "actor_num_nodes", 1) > 1
         self.owner = False
         self.snapshot_bytes = 0
         self.tables = None
@@ -364,7 +401,13 @@ class InitialWeights:
         if self.storage is None:
             self._open_storage(dist.get_rank(group))
         transfer_initial_weights(
-            self.directory, model, group, save=not self.restore, tables=self.tables, storage=self.storage
+            self.directory,
+            model,
+            group,
+            save=not self.restore,
+            tables=self.tables,
+            storage=self.storage,
+            per_layer=self.per_layer,
         )
         if self.owner and not self.snapshot_bytes:
             self.snapshot_bytes = (Path(self.directory) / "weights").stat().st_size
@@ -373,15 +416,19 @@ class InitialWeights:
 
     def close(self) -> None:
         if self.owner:
-            path = Path(self.directory)
-            for name in ("weights", "index.json", "owner"):
-                (path / name).unlink(missing_ok=True)
-            path.rmdir()
+            remove_snapshot(self.directory)
             self.owner = False
 
 
 def transfer_initial_weights(
-    directory: str, models: list, group: Any, *, save: bool, tables: FrozenTables | None = None, storage: int = 0
+    directory: str,
+    models: list,
+    group: Any,
+    *,
+    save: bool,
+    tables: FrozenTables | None = None,
+    storage: int = 0,
+    per_layer: bool = False,
 ) -> None:
     from megatron.core import mpu
 
@@ -389,15 +436,16 @@ def transfer_initial_weights(
     states = []
 
     def collect() -> None:
-        states.extend(_shards(models, mpu.get_data_parallel_group(with_context_parallel=True)))
+        states.extend(_shards(models, mpu.get_data_parallel_group(with_context_parallel=True), per_layer))
 
     _collective_checkpoint_probe(collect)
+    writes = None
     if save:
         local = []
         _collective_checkpoint_probe(lambda: local.extend(_metadata(states)))
-        _create_snapshot(path, local, group, storage)
+        writes = _create_snapshot(path, local, group, storage)
         del local
-    _collective_checkpoint_probe(lambda: _transfer(path, states, save=save, tables=tables))
+    _collective_checkpoint_probe(lambda: _transfer(path, states, save=save, tables=tables, writes=writes))
     if save and tables is not None:
         # The collective above has confirmed that every writer finished.
         _collective_checkpoint_probe(lambda: tables.bind(states, path))

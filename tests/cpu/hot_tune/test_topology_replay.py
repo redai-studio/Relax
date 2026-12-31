@@ -45,6 +45,34 @@ def test_snapshot_restores_new_partitions_from_one_copy(tmp_path) -> None:
     assert (tmp_path / "weights").read_bytes() == bytes(matrix.nbytes) + matrix.numpy().tobytes()
 
 
+def test_snapshot_non_main_replicas_restore_local_tensor(tmp_path) -> None:
+    from megatron.core.dist_checkpointing.mapping import ShardedTensor
+
+    from relax.hot_tune.megatron.parallel.snapshot import _allocate, _storage_plans, _transfer
+
+    matrix = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    ranks = []
+    for replica in range(3):
+        for column, part in enumerate(matrix.chunk(2, dim=1)):
+            model = torch.nn.Linear(2, 3, bias=False)
+            model.weight.data.copy_(part)
+            shard = ShardedTensor.from_rank_offsets("w", model.weight, (1, column, 2), replica_id=replica)
+            ranks.append((model, shard))
+
+    # Both non-main replicas share a second disk. Each column must be written exactly once there.
+    metadata = [(0 if i < 2 else 2, [shard.without_data()]) for i, (_, shard) in enumerate(ranks)]
+    with pytest.raises(ValueError, match="shared mount"):
+        _storage_plans(metadata[:3])
+    plans = _storage_plans(metadata)
+    _allocate(tmp_path, *plans[2][0])
+    assert sum(len(writes) for _, writes in plans[2:]) == 2
+    for (model, shard), (_, writes) in zip(ranks[2:], plans[2:], strict=True):
+        _transfer(tmp_path, [(model, {"weight": shard})], save=True, writes=writes)
+    target = torch.nn.Linear(4, 3, bias=False)
+    _transfer(tmp_path, [(target, {"weight": ShardedTensor.from_rank_offsets("w", target.weight)})], save=False)
+    torch.testing.assert_close(target.weight, matrix, rtol=0, atol=0)
+
+
 def test_snapshot_cleanup_preserves_other_jobs(tmp_path) -> None:
     from relax.hot_tune.megatron.parallel.snapshot import InitialWeights, _allocate
     from relax.hot_tune.megatron.parallel.state import configure_snapshot
@@ -205,7 +233,7 @@ def test_topology_replay_switches_and_rolls_back(tmp_path, monkeypatch, storage,
     monkeypatch.setattr(groups.ray, "get", lambda refs, timeout: refs)
     for worker_group in (original, replacement, rebuilt):
         worker_group.async_inference_call.side_effect = lambda name, *args: (
-            [{}, {"Parameter": 1}] if name == "release_sft_state" and retained else []
+            [{}, {"Parameter": 1}] if name == "release_sft_state" and retained else [None, None]
         )
     client = UpdateControl(tmp_path, mode="benchmark")
     client.job_state.initialize()

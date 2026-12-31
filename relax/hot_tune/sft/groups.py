@@ -12,7 +12,12 @@ from typing import Any
 import ray
 
 from relax.distributed.ray.placement_group import allocate_train_group
-from relax.hot_tune.megatron.parallel.state import configure_snapshot, replay_steps, snapshot_directory
+from relax.hot_tune.megatron.parallel.state import (
+    configure_snapshot,
+    remove_snapshot,
+    replay_steps,
+    snapshot_directory,
+)
 from relax.hot_tune.megatron.state import control_directory
 from relax.utils.logging_utils import get_logger
 
@@ -99,12 +104,35 @@ class SFTTrainingGroups:
     def close(self) -> None:
         if self._standby_executor is not None:
             self._close_standby()
-        if self._in_process and self.active is not None:
-            self._in_process = False
+        if not self._in_process:
+            return
+        self._in_process = False
+        if self.active is not None:
             try:
-                ray.get(self.active.async_inference_call("remove_sft_snapshot"), timeout=self.switch.timeout)
+                refs = self.active.async_inference_call("remove_sft_snapshot")
+                if refs:  # terminate() clears all worker handles.
+                    ray.get(refs, timeout=self.switch.timeout)
+                    return
             except Exception:
-                logger.exception("Failed to clean up SFT snapshot %s", snapshot_directory(self.config))
+                logger.warning("SFT worker cleanup failed, retrying on the placement nodes")
+
+        # Initialization or recovery can kill the entire group. Only clean up
+        # at session close: replacement workers still need the snapshot for rollback.
+        directory = snapshot_directory(self.config)
+        try:
+            from ray.util.placement_group import placement_group_table
+            from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+            size, (placement, bundles, _), _ = self._topology_allocation
+            nodes = placement_group_table(placement)["bundles_to_node_id"]
+            cleanup = ray.remote(num_cpus=0)(remove_snapshot)
+            refs = [
+                cleanup.options(scheduling_strategy=NodeAffinitySchedulingStrategy(node, soft=False)).remote(directory)
+                for node in {nodes[b] for b in bundles[:size]}
+            ]
+            ray.get(refs, timeout=self.switch.timeout)
+        except Exception:
+            logger.exception("Failed to clean up SFT snapshot %s", directory)
 
     def _allocate_group(self, config: Namespace):
         num_gpus, placement, runtime_env = self._topology_allocation
