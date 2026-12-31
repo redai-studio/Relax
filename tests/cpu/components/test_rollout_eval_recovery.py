@@ -767,7 +767,8 @@ async def test_agentic_eval_shares_training_reward_permits_and_preserves_deferre
         manager._stop_eviction_monitor = Mock()
         manager._health_monitors = []
         manager._eval_judge = None
-        manager._shutdown_all_engines = Mock()
+        manager.servers = {}
+        manager._shutdown_all_engines = Mock(return_value=set())
         monkeypatch.setattr("relax.distributed.ray.rollout.stop_launched_routers", Mock())
         await asyncio.to_thread(manager.dispose)
     assert loops[0].is_closed()

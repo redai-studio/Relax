@@ -105,7 +105,7 @@ def test_per_item_capture_publishes_complete_embeddings_before_chunking(monkeypa
         )
     monkeypatch.setattr(sglang, "_install_response_patch", lambda *_: None)
     monkeypatch.setattr(sglang, "_install_abort_patch", lambda: None)
-    monkeypatch.setattr(mm_sglang, "model_hidden_size", lambda: 2560)
+    monkeypatch.setattr(context, "process_model_config", lambda: SimpleNamespace(hidden_size=2560))
     monkeypatch.setattr(mm_sglang, "MMCapture", lambda *a, **kw: runtime)
     monkeypatch.setenv("RELAX_REPLAY_ENGINE_PUBLISHER", '[0, "engine"]')
     mm_sglang.install_capture_patch(SimpleNamespace(store=lambda: store))

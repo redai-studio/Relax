@@ -9,16 +9,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from relax.engine.rollout import sglang_rollout
 from relax.engine.rollout.data_source import RolloutDataSource
 from relax.utils.types import Sample
-
-
-try:
-    from relax.engine.rollout import sglang_rollout
-except ModuleNotFoundError as exc:
-    if exc.name.split(".")[0] not in {"ray", "sglang", "sglang_router", "pybase64"}:
-        raise
-    pytest.skip(f"Missing inference dependency: {exc.name}", allow_module_level=True)
 
 
 @pytest.mark.parametrize("interval,rotate,total", [(3, False, 5), (10, False, 3), (10, True, 5)])

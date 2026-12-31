@@ -271,7 +271,7 @@ class TestCheckAndHandleEvictions:
         ):
             manager._check_and_handle_evictions()
 
-        handle.assert_called_once_with([("default", group, 1)])
+        handle.assert_called_once_with([("default", group, 1)], fence_only=False)
 
     def test_all_dead_engines_skipped(self, patch_ray_get):
         g = make_engine_group(engines=[None, None])
@@ -299,7 +299,7 @@ class TestCheckAndHandleEvictions:
         ):
             manager._check_and_handle_evictions()
 
-        handle.assert_called_once_with([("default", first_group, 0), ("default", second_group, 0)])
+        handle.assert_called_once_with([("default", first_group, 0), ("default", second_group, 0)], fence_only=False)
 
 
 class TestHandleEvictions:

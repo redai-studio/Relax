@@ -5,35 +5,40 @@
 from __future__ import annotations
 
 import faulthandler
-import importlib.util
 import os
 import sys
 import tempfile
 import time
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, TextIO
+from uuid import uuid4
 
+import numpy as np
 import pytest
+import ray
 import torch
+import transfer_queue as tq
+from omegaconf import OmegaConf
+from ray._raylet import PlacementGroupID
+from ray.util.placement_group import PlacementGroup
+from tensordict import TensorDict
+from transfer_queue import GRPOGroupNSampler
+from transfer_queue.storage.managers.simple_storage_manager import AsyncSimpleStorageManager
 
+from relax.components.sft import _prepare_sft_tq_payload
+from relax.distributed.replay_manager.config import ReplayConfig
+from relax.distributed.replay_manager.mm_embedding import MMPublisher, read_mm_embedding, release_media_entries
+from relax.distributed.replay_manager.storage import TQReplayStorage
+from relax.engine.sft.dataset.streaming import ProcessedSample
+from relax.utils.async_utils import run
 from relax.utils.tq.correctness import diff_digests, leaf_digests, payload_rows
+from relax.utils.utils import dict_to_tensordict
 
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
 
-def _has_real_submodule(dotted: str) -> bool:
-    try:
-        return importlib.util.find_spec(dotted) is not None
-    except (ImportError, ValueError, TypeError):
-        return False
-
-
-pytestmark = pytest.mark.skipif(
-    not (_has_real_submodule("transfer_queue.storage") and importlib.util.find_spec("ray")),
-    reason="requires real TransferQueue, Ray, and a startable local CPU cluster",
-)
 _TQ_ACTOR = "TransferQueueController"
 _TQ_NS = "transfer_queue"
 _PG_REAP_TIMEOUT_SECONDS = 15.0
@@ -44,8 +49,6 @@ _STACK_DUMP_NAME = "hung_thread_stacks.log"
 
 
 def _wait_controller_gone(timeout: float = 20.0) -> bool:
-    import ray
-
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
@@ -57,8 +60,6 @@ def _wait_controller_gone(timeout: float = 20.0) -> bool:
 
 
 def _force_kill_controller() -> None:
-    import ray
-
     try:
         ray.kill(ray.get_actor(_TQ_ACTOR, namespace=_TQ_NS))
     except ValueError:
@@ -66,8 +67,6 @@ def _force_kill_controller() -> None:
 
 
 def _placement_group_states() -> dict[str, str]:
-    import ray
-
     return {pg_id: str(info.get("state")) for pg_id, info in ray.util.placement_group_table().items()}
 
 
@@ -82,10 +81,6 @@ def _reap_placement_groups(pg_ids: set[str]) -> None:
     SimpleStorage's normal ``tq.close()`` path does not remove these groups.
     Reclaim them before reinitializing TQ to avoid exhausting cluster CPUs.
     """
-    import ray
-    from ray._raylet import PlacementGroupID
-    from ray.util.placement_group import PlacementGroup
-
     for pg_id in sorted(pg_ids):
         ray.util.remove_placement_group(PlacementGroup(PlacementGroupID.from_hex(pg_id)))
 
@@ -135,8 +130,6 @@ def _real_ray_wait_deadline(request: pytest.FixtureRequest) -> Iterator[None]:
 
 
 def _payload(samples: int, fields: list[str], columns: int, seed: int = 0) -> Any:
-    from tensordict import TensorDict
-
     generator = torch.Generator().manual_seed(seed)
     return TensorDict(
         {field: torch.randn(samples, columns, generator=generator) for field in fields},
@@ -173,8 +166,6 @@ def _get(client: Any, partition: str, fields: list[str], size: int) -> Any:
 
 @pytest.fixture(scope="module")
 def _ray_cluster(request: pytest.FixtureRequest) -> Iterator[None]:
-    import ray
-
     if ray.is_initialized():
         pytest.fail("TransferQueue tests must not reuse or shut down another test's Ray runtime")
     # Module setup/teardown run outside the per-test watchdog. Arm separate
@@ -199,10 +190,6 @@ def _ray_cluster(request: pytest.FixtureRequest) -> Iterator[None]:
 
 @pytest.fixture
 def tq_factory(_ray_cluster):
-    import transfer_queue as tq
-    from omegaconf import OmegaConf
-    from transfer_queue import GRPOGroupNSampler
-
     leaked: set[str] = set()
 
     def reinit(capacity: int | None = 1024, storage_units: int = 1):
@@ -264,10 +251,6 @@ def test_dense_round_trip_is_byte_exact(tq_factory, fields: list[str], columns: 
 
 
 def test_compact_sft_transport_restores_original_text_rows(tq_factory) -> None:
-    from relax.components.sft import _prepare_sft_tq_payload
-    from relax.engine.sft.dataset.streaming import ProcessedSample
-    from relax.utils.async_utils import run
-
     rows = [
         ProcessedSample(
             tokens=torch.arange(length) + index * 100,
@@ -340,9 +323,6 @@ def test_clear_partition_and_reinit_are_isolated(tq_factory) -> None:
 def test_advantages_advances_after_actor_retires_final_batch(tq_factory, streaming: bool) -> None:
     """Real final-output publication may retire a partition before its put
     returns."""
-    import ray
-    from tensordict import TensorDict
-
     client = tq_factory()
     batch = TensorDict(
         {
@@ -432,8 +412,6 @@ def test_advantages_advances_after_actor_retires_final_batch(tq_factory, streami
 
 
 def test_multimodal_non_tensor_full_link_is_byte_exact(tq_factory, record_property) -> None:
-    from relax.utils.utils import dict_to_tensordict
-
     samples = 4
     source = _multimodal_payload(samples)
     expected_mm = [leaf_digests(row) for row in source["multimodal_train_inputs"]]
@@ -460,16 +438,6 @@ def test_replay_parallel_transport_roundtrip_and_private_partition_cleanup(tq_fa
     split across storage units, or generic TQ repacking on the receive path.
     Reuse this module's bounded CPU Ray cluster instead of adding a new one.
     """
-    from uuid import uuid4
-
-    import numpy as np
-    import ray
-    from transfer_queue.storage.managers.simple_storage_manager import AsyncSimpleStorageManager
-
-    from relax.distributed.replay_manager.config import ReplayConfig
-    from relax.distributed.replay_manager.mm_embedding import MMPublisher, read_mm_embedding, release_media_entries
-    from relax.distributed.replay_manager.storage import TQReplayStorage
-
     client = tq_factory(storage_units=2)
     connection = ray.get(ray.get_actor(_TQ_ACTOR, namespace=_TQ_NS).get_config.remote())
     store = TQReplayStorage(ReplayConfig(delivery="reference", run_id=uuid4().hex, chunk_rows=2))

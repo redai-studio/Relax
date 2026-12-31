@@ -1700,6 +1700,56 @@ def test_streaming_dataset_prefetch_and_inline_yield_same_samples(tmp_path: Path
     assert sorted(inline_order) == list(range(8))
 
 
+def test_process_prefetch_keeps_resumed_order_and_skip_policy(tmp_path: Path):
+    from relax.utils.data.processor_pool import ProcessorPool
+
+    # Local-only model directory. The producer tokenizer supplies the chat template.
+    (tmp_path / "config.json").write_text('{"model_type": "bert"}')
+    (tmp_path / "vocab.txt").write_text("[PAD]\n[UNK]\n[CLS]\n[SEP]\n[MASK]\n")
+    rows = [
+        {"messages": [{"role": "user", "content": "Q" * i}, {"role": "assistant", "content": "A"}]}
+        for i in range(1, 9)
+    ]
+    rows[3] = _invalid_image_url_rows()[0]
+    _write_jsonl(tmp_path / "a.jsonl", rows[:4])
+    _write_jsonl(tmp_path / "b.jsonl", rows[4:])
+    pool = ProcessorPool(str(tmp_path), pool_size=1)
+
+    def make_dataset():
+        return SFTStreamingDataset(
+            path=str(tmp_path),
+            prompt_key="messages",
+            tokenizer=_FakeTokenizer(),
+            processor_pool=pool,
+            multimodal_keys={"image": "images"},
+            image_preprocess_on_rank=True,
+            invalid_multimodal_strategy="skip",
+            prefetch_max_cached=4,
+            prefetch_num_workers=1,
+            prefetch_chunk_size=1,
+        )
+
+    first = make_dataset()
+    shared = make_dataset()
+    try:
+        assert first._process_prefetch and not shared._process_prefetch
+        for ds in (first, shared):
+            ds.shuffle(1, position=1)
+        actual, _ = asyncio.run(first.get_batch_async(6))
+        expected, _ = asyncio.run(shared.get_batch_async(6))
+        assert first._process_prefetch
+        assert len(actual) == len(expected) == 6
+        assert first.index_manager.position == shared.index_manager.position
+        for left, right in zip(actual, expected, strict=True):
+            assert left.source_idx == right.source_idx != 3
+            assert torch.equal(left.tokens, right.tokens)
+            assert torch.equal(left.loss_mask, right.loss_mask)
+    finally:
+        first.stop()
+        shared.stop()
+        pool.shutdown()
+
+
 # ----------------------------------------------------------------------
 # _expand_loss_mask_via_alignment
 # ----------------------------------------------------------------------

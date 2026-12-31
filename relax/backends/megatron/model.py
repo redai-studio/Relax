@@ -1467,6 +1467,7 @@ def forward_only(
             cp_output_is_zigzag=batch.get("cp_output_is_zigzag", False),
             pre_shifted_labels=batch.get("unconcat_pre_shifted_labels"),
             loss_masks=batch.get("loss_masks", None),
+            response_indices=batch.get("response_indices"),
             dynamic_cp_size=batch.get("dynamic_cp_size", None),
             dynamic_cp_rank=batch.get("dynamic_cp_rank", None),
             classification_labels=batch.get("classification_labels", None),
@@ -1832,6 +1833,8 @@ def train_one_step(
         pipeline_adam = PipelineAdamState.create(model, optimizer, num_microbatches)
 
     main_loss_has_tokens = False
+    # The batch fetch has one call site. A single trace per update identifies it.
+    capture_batch_stack = getattr(args, "timeline_dump_dir", None) is not None
     packing_metrics = PackingMetrics()
 
     def forward_step(
@@ -1852,7 +1855,7 @@ def train_one_step(
             Output tensor(s) and the loss function, which returns
             (loss, num_elems, {"keys": list[str], "values": torch.Tensor}).
         """
-        nonlocal main_loss_has_tokens
+        nonlocal main_loss_has_tokens, capture_batch_stack
         is_vl_model = getattr(args, "is_vl_model", False)
         mtp_only = args.mtp_only_training
         # Get the batch.
@@ -1862,9 +1865,10 @@ def train_one_step(
             timer(
                 f"get_data_batch_{uuid.uuid4().hex[:8]}",
                 keep=False,
-                capture_stack=getattr(args, "timeline_dump_dir", None) is not None,
+                capture_stack=capture_batch_stack,
             ),
         ):
+            capture_batch_stack = False
             _opd_keys: list[str] = []
             if args.use_opd:
                 consume_opd_train_data(_opd_keys, args)

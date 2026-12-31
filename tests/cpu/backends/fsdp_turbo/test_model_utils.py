@@ -286,7 +286,11 @@ def test_padded_grpo_loss_forwards_multimodal_payloads(monkeypatch):
 
     # This host has no working Inductor toolchain; run the shared clipped
     # surrogate in its eager form (same object the NPU branch uses).
-    monkeypatch.setattr(model_utils, "compute_policy_loss", model_utils.compute_policy_loss._torchdynamo_orig_callable)
+    monkeypatch.setattr(
+        model_utils,
+        "compute_policy_loss",
+        getattr(model_utils.compute_policy_loss, "_torchdynamo_orig_callable", model_utils.compute_policy_loss),
+    )
     model = _RecordingModel()
     rollout_data = {
         "tokens": [torch.tensor([5, 6, 7, 8]), torch.tensor([5, 6, 7])],

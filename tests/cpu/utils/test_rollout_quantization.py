@@ -298,3 +298,41 @@ def test_fp8_receiver_dtype_selects_scale_layout(quantization_args, monkeypatch,
     converted = [("model.layers.0.self_attn.o_proj.weight", weight)]
     scale = qf.quantize_params_fp8(args, name, converted, resolved)[1][1]
     assert (scale.dtype, scale.shape) == ((torch.int32, (128, 1)) if packed else (torch.float32, (1, 4)))
+
+
+@pytest.mark.parametrize("yaml_group,ue8m0", [(False, True), (True, True), (False, False)])
+def test_elastic_fp8_receivers_must_agree_on_actual_scale_layout(quantization_args, monkeypatch, yaml_group, ue8m0):
+    from relax.backends.megatron.weight_conversion.processors import quantizer_fp8 as qf
+
+    args = quantization_args
+    checkpoint = Path(args.hf_checkpoint)
+    config = {"quant_method": "fp8", "activation_scheme": "dynamic", "weight_block_size": [128, 128]}
+    (checkpoint / "config.json").write_text(json.dumps({"quantization_config": config, "dtype": "bfloat16"}))
+    args.sglang_fp8_gemm_runner_backend = "deep_gemm"
+    dynamic_runner = "triton"
+    if yaml_group:
+        # The dynamic DeepGEMM receiver inherits the YAML group's BF16 output dtype.
+        args.fp16 = True
+        overrides = {"fp8_gemm_runner_backend": "triton", "dtype": "bfloat16"}
+        group = {"worker_type": "regular", "num_gpus": 2, "overrides": overrides}
+        path = checkpoint / "engines.yaml"
+        path.write_text(json.dumps({"sglang": [{"name": "actor", "engine_groups": [group]}]}))
+        args.sglang_config = str(path)
+        dynamic_runner = "deep_gemm"
+    args.rollout_elastic_config = {"engine_config": {"fp8_gemm_runner_backend": dynamic_runner}}
+    resolved = quant_cast.resolve_push_quantization_config(args)
+
+    weight = torch.ones(128, 128, dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        qf, "should_deepgemm_weight_requant_ue8m0", lambda output_dtype, **_: ue8m0 and output_dtype == torch.bfloat16
+    )
+    cast = Mock(return_value=[])
+    monkeypatch.setattr(qf, "_quantize_param", cast)
+    name = "module.module.decoder.layers.0.self_attention.linear_proj.weight"
+    converted = [("model.layers.0.self_attn.o_proj.weight", weight)]
+    if ue8m0:
+        with pytest.raises(ValueError, match="different FP8 scale layouts"):
+            qf.quantize_params_fp8(args, name, converted, resolved)
+    else:
+        qf.quantize_params_fp8(args, name, converted, resolved)
+        assert cast.call_args.kwargs["pack_ue8m0"] is False
