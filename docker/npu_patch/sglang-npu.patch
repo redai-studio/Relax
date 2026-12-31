@@ -337,7 +337,7 @@ index a0bfdee..9d81c3c 100644
                  start_new_pages
              ] * self.page_size * need_new_pages
 diff --git a/python/sglang/srt/hardware_backend/npu/attention/ascend_backend.py b/python/sglang/srt/hardware_backend/npu/attention/ascend_backend.py
-index 74545f7..20618a7 100644
+index 74545f7..041238a 100644
 --- a/python/sglang/srt/hardware_backend/npu/attention/ascend_backend.py
 +++ b/python/sglang/srt/hardware_backend/npu/attention/ascend_backend.py
 @@ -1,6 +1,6 @@
@@ -372,7 +372,25 @@ index 74545f7..20618a7 100644
          self.use_fias_v2_bsnd = (
              get_bool_env_var("SGLANG_NPU_USE_FIAS_V2_BSND", "False")
              and model_runner.spec_algorithm.is_dspark()
-@@ -1282,6 +1292,8 @@ class AscendAttnBackend(AttentionBackend):
+@@ -518,6 +528,17 @@ class AscendAttnBackend(AttentionBackend):
+         if self.use_flash_mla:
+             self.flash_mla_mask = self.mtp_mask.to(torch.int8)
+         self.is_hybrid_swa = model_runner.is_hybrid_swa
++        if (
++            self.is_hybrid_swa
++            and not self.use_fia
++            and not self.use_mla
++            and not getattr(model_runner.model_config, "has_attention_sinks", False)
++        ):
++            raise RuntimeError(
++                "Non-MLA hybrid sliding-window attention without attention sinks on "
++                "Ascend NPU requires ASCEND_USE_FIA=1 before engine/KV-pool "
++                "initialization so SWA layers use block_tables_swa and FIA v2."
++            )
+         if self.is_hybrid_swa:
+             self.full_to_swa_index_mapping = (
+                 model_runner.token_to_kv_pool.full_to_swa_index_mapping
+@@ -1282,6 +1303,8 @@ class AscendAttnBackend(AttentionBackend):
          Public entry: :py:meth:`init_forward_metadata_out_graph`.
          """
          metadata = self.graph_metadata[bs]
@@ -381,7 +399,18 @@ index 74545f7..20618a7 100644
 
          # refill the captured SWA write-target buffer in place from the live loc
          if self.use_sliding_window_kv_pool and out_cache_loc is not None:
-@@ -2589,7 +2601,44 @@ class AscendAttnBackend(AttentionBackend):
+@@ -1331,7 +1354,9 @@ class AscendAttnBackend(AttentionBackend):
+                     seq_lens_int = seq_lens_cpu[:bs].int().to(self.device)
+                 else:
+                     seq_lens_int = seq_lens[:bs].int()
+-                starts = torch.clamp(seq_lens_int - self.sliding_window_size, min=0)
++                # sliding_window_size stores the look-back span (window - 1, matching FIA pre_tokens),
++                # so inclusive decode visibility covers sliding_window_size + 1 tokens.
++                starts = torch.clamp(seq_lens_int - (self.sliding_window_size + 1), min=0)
+                 indices = self.graph_metadata["swa_indices"]
+                 start_exp = starts.unsqueeze(1)
+                 seq_exp = seq_lens_int.unsqueeze(1)
+@@ -2589,7 +2614,44 @@ class AscendAttnBackend(AttentionBackend):
                      block_tables = self.forward_metadata.block_tables_swa
                  else:
                      block_tables = self.forward_metadata.block_tables
@@ -427,7 +456,7 @@ index 74545f7..20618a7 100644
                      if self._can_use_tnd(layer):
                          num_token_padding = q.shape[0]
                          if (
-@@ -2656,13 +2705,24 @@ class AscendAttnBackend(AttentionBackend):
+@@ -2656,13 +2718,24 @@ class AscendAttnBackend(AttentionBackend):
                      else:
                          q = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
 
@@ -458,7 +487,7 @@ index 74545f7..20618a7 100644
                          q_len_offset = 0
                          for seq_idx, q_len in enumerate(
                              forward_batch.extend_seq_lens_cpu
-@@ -2670,6 +2730,10 @@ class AscendAttnBackend(AttentionBackend):
+@@ -2670,6 +2743,10 @@ class AscendAttnBackend(AttentionBackend):
                              if q_len == 0:
                                  continue
                              total_kv_len = seq_lens_cpu[seq_idx]
@@ -469,7 +498,7 @@ index 74545f7..20618a7 100644
                              result, _ = torch_npu.npu_fused_infer_attention_score_v2(
                                  query=q[None, q_len_offset : q_len_offset + q_len],
                                  key=k_cache.view(
-@@ -2689,21 +2753,39 @@ class AscendAttnBackend(AttentionBackend):
+@@ -2689,21 +2766,39 @@ class AscendAttnBackend(AttentionBackend):
                                  block_size=self.page_size,
                                  actual_seq_qlen=[q_len],
                                  actual_seq_kvlen=[total_kv_len],
@@ -514,7 +543,7 @@ index 74545f7..20618a7 100644
                          q,
                          k_cache,
                          v_cache,
-@@ -2715,6 +2797,7 @@ class AscendAttnBackend(AttentionBackend):
+@@ -2715,6 +2810,7 @@ class AscendAttnBackend(AttentionBackend):
                          layer.sliding_window_size,
                          layer.tp_q_head_num,
                          layer.tp_k_head_num,
@@ -522,7 +551,7 @@ index 74545f7..20618a7 100644
                      )
                  return attn_out
 
-@@ -3979,6 +4062,19 @@ class AscendAttnBackend(AttentionBackend):
+@@ -3979,6 +4075,19 @@ class AscendAttnBackend(AttentionBackend):
                  )
              return attn_output
 
@@ -542,7 +571,16 @@ index 74545f7..20618a7 100644
      def forward_decode_graph(
          self,
          q: torch.Tensor,
-@@ -4122,18 +4218,29 @@ class AscendAttnBackend(AttentionBackend):
+@@ -4049,7 +4158,7 @@ class AscendAttnBackend(AttentionBackend):
+             attn_output = attn_output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+             return attn_output
+
+-        if sinks is not None or self.is_hybrid_swa:
++        if sinks is not None or (self.is_hybrid_swa and (not self.use_fia or self.use_mla)):
+             # Use SWA block tables if hybrid SWA is enabled for this layer
+             if self._is_swa_layer(layer):
+                 block_tables = self.forward_metadata.block_tables_swa
+@@ -4122,18 +4231,29 @@ class AscendAttnBackend(AttentionBackend):
              else:
                  k_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
                  v_cache = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
@@ -584,7 +622,16 @@ index 74545f7..20618a7 100644
                  return attn_out
 
          if not self.use_mla:
-@@ -4530,18 +4637,29 @@ class AscendAttnBackend(AttentionBackend):
+@@ -4498,7 +4618,7 @@ class AscendAttnBackend(AttentionBackend):
+                         mask = self.ascend_attn_mask_builder.get_swa_mask(
+                             self.forward_metadata.seq_lens,
+                             max_model_len,
+-                            layer.sliding_window_size,
++                            layer.sliding_window_size + 1,
+                         )
+
+                     attn_out, _ = torch_npu.npu_fused_infer_attention_score_v2(
+@@ -4530,18 +4650,29 @@ class AscendAttnBackend(AttentionBackend):
                      )
                      attn_out = attn_out.view(-1, layer.tp_q_head_num * layer.v_head_dim)
                  else:
@@ -2682,7 +2729,7 @@ index 45d3c87..3798fbd 100644
          "Qwen3_5MoeForConditionalGeneration",
          "KimiK25ForConditionalGeneration",
 diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
-index 9b62557..46a82d3 100644
+index 9b62557..4213bfd 100644
 --- a/python/sglang/srt/managers/scheduler.py
 +++ b/python/sglang/srt/managers/scheduler.py
 @@ -90,6 +90,7 @@ from sglang.srt.configs.model_config import (
@@ -2720,14 +2767,24 @@ index 9b62557..46a82d3 100644
              self.cur_batch_for_debug = None
              self.last_batch = None
              if self.uocr_runtime is not None:
-@@ -6990,6 +6997,7 @@ class Scheduler(
+@@ -6990,10 +6997,15 @@ class Scheduler(
          self.kv_events_publisher.publish_kv_events()
 
      def continue_generation(self, recv_req: ContinueGenerationReqInput):
 +        self.flush_wrapper.weight_update_ready = False
          if recv_req.torch_empty_cache:
-             before_mb = torch.cuda.memory_reserved() / (1024 * 1024)
+-            before_mb = torch.cuda.memory_reserved() / (1024 * 1024)
++            device_module = torch.get_device_module()
++            before_mb = device_module.memory_reserved() / (1024 * 1024)
++            if current_platform.is_npu():
++                # Flush pending async NPU frees before empty_cache() so reserved stats reflect released blocks.
++                device_module.synchronize()
              current_platform.empty_cache()
+-            after_mb = torch.cuda.memory_reserved() / (1024 * 1024)
++            after_mb = device_module.memory_reserved() / (1024 * 1024)
+             logger.info(
+                 f"[continue_generation] empty_cache() called: "
+                 f"reserved {before_mb:.1f} MB -> {after_mb:.1f} MB "
 diff --git a/python/sglang/srt/managers/scheduler_components/flush_wrapper.py b/python/sglang/srt/managers/scheduler_components/flush_wrapper.py
 index b0a2eb8..e4d75e6 100644
 --- a/python/sglang/srt/managers/scheduler_components/flush_wrapper.py

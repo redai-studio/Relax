@@ -1032,3 +1032,30 @@ diff --git a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py b/megatr
 
      def _register_load_state_dict_hooks(self):
          def pre_load_state_dict_hook(self, state_dict):
+diff --git a/megatron/core/transformer/attention.py b/megatron/core/transformer/attention.py
+--- a/megatron/core/transformer/attention.py
++++ b/megatron/core/transformer/attention.py
+@@ -1348,15 +1348,22 @@ class SelfAttention(Attention):
+
+         return output, bias
+
+-    @jit_fuser
+     def _apply_output_gate(self, x, gate):
++        if x.device.type == "npu":
++            x_dtype = x.dtype
++            gate = gate.contiguous().view(*x.shape)
++            return (x * torch.sigmoid(gate.float())).to(x_dtype)
++        return self._apply_output_gate_jit(x, gate)
++
++    @jit_fuser
++    def _apply_output_gate_jit(self, x, gate):
+         x_dtype = x.dtype
+         gate = gate.contiguous()
+         gate = gate.view(*x.shape)
+         x = x * torch.sigmoid(gate.float())
+         x = x.to(x_dtype)
+         return x
+
+     def set_for_recompute_input_layernorm(self):
+         """Set the attention layer for recompute input_layernorm. Only needed for fp8."""
+         raise NotImplementedError("set_for_recompute_input_layernorm is not implemented.")
