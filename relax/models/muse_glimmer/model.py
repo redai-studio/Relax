@@ -128,7 +128,7 @@ class MuseGlimmerVisionRotaryEmbedding(_BaseMuseGlimmerVisionRotaryEmbedding):
 
 
 class MuseGlimmerVisionAttention(_BaseMuseGlimmerVisionAttention):
-    """FlashAttention-accelerated packed vision attention with exact fallback."""
+    """Accelerated packed vision attention with exact fallback."""
 
     def forward(
         self,
@@ -148,11 +148,11 @@ class MuseGlimmerVisionAttention(_BaseMuseGlimmerVisionAttention):
         query = ((query.float() * cosine) + (_rotate_half(query.float()) * sine)).to(query_dtype)
         key = ((key.float() * cosine) + (_rotate_half(key.float()) * sine)).to(key_dtype)
 
-        if query.is_cuda and query.dtype in (torch.bfloat16, torch.float16):
+        if query.device.type == "cuda" and query.dtype in (torch.bfloat16, torch.float16):
             fa_fn, is_v3 = _resolve_vision_flash_attn(query.device)
             if fa_fn is not None:
                 if max_seqlen is None:
-                    cu_cpu = cu_seqlens.detach().cpu() if cu_seqlens.is_cuda else cu_seqlens
+                    cu_cpu = cu_seqlens.detach().cpu() if cu_seqlens.device.type == "cuda" else cu_seqlens
                     max_seqlen = int((cu_cpu[1:] - cu_cpu[:-1]).max().item())
                 cu = (
                     cu_seqlens
@@ -186,6 +186,30 @@ class MuseGlimmerVisionAttention(_BaseMuseGlimmerVisionAttention):
                         softmax_scale=self.scaling,
                         causal=False,
                     )
+                return self.proj(attn_out.reshape(sequence_length, -1))
+
+        if query.device.type == "npu" and query.dtype in (torch.bfloat16, torch.float16):
+            try:
+                import torch_npu
+            except ImportError:
+                pass
+            else:
+                cu = cu_seqlens.detach().cpu().to(dtype=torch.int32)
+                actual_seqlens = cu[1:].tolist()
+                attn_out = torch_npu.npu_fusion_attention(
+                    query,
+                    key,
+                    value,
+                    self.num_heads,
+                    "TND",
+                    scale=self.scaling,
+                    keep_prob=1.0,
+                    pre_tockens=2147483647,
+                    next_tockens=2147483647,
+                    actual_seq_qlen=actual_seqlens,
+                    actual_seq_kvlen=actual_seqlens,
+                    sparse_mode=0,
+                )[0]
                 return self.proj(attn_out.reshape(sequence_length, -1))
 
         outputs = []
@@ -298,7 +322,7 @@ def _adapt_vision_tower(
 
 
 class MuseGlimmerVisionModel(_BaseMuseGlimmerVisionModel):
-    """Muse vision tower with 1.5 ij-pos, FP32 RoPE, and zero-sync FlashAttention."""
+    """Muse vision tower with 1.5 ij-pos, FP32 RoPE, and accelerated packed attention."""
 
     def __init__(
         self,
@@ -315,7 +339,7 @@ class MuseGlimmerVisionModel(_BaseMuseGlimmerVisionModel):
         pixel_values: Tensor,
         grid_thw: Tensor,
     ) -> Tensor:
-        grid_thw_cpu = grid_thw.detach().cpu() if grid_thw.is_cuda else grid_thw
+        grid_thw_cpu = grid_thw.detach().cpu() if grid_thw.device.type != "cpu" else grid_thw
         full_cu_seqlens_cpu = _vision_cu_seqlens(grid_thw_cpu)
         window_index, window_cu_seqlens_cpu = _vision_window_index(
             grid_thw_cpu,
@@ -326,8 +350,9 @@ class MuseGlimmerVisionModel(_BaseMuseGlimmerVisionModel):
 
         hidden_states = self.ln_pre(self.patch_embedder(pixel_values, grid_thw_cpu))
         window_index_dev = window_index.to(device=hidden_states.device)
-        full_cu_seqlens = full_cu_seqlens_cpu.to(device=hidden_states.device, dtype=torch.int32)
-        window_cu_seqlens = window_cu_seqlens_cpu.to(device=hidden_states.device, dtype=torch.int32)
+        cu_device = torch.device("cpu") if hidden_states.device.type == "npu" else hidden_states.device
+        full_cu_seqlens = full_cu_seqlens_cpu.to(device=cu_device, dtype=torch.int32)
+        window_cu_seqlens = window_cu_seqlens_cpu.to(device=cu_device, dtype=torch.int32)
 
         hidden_states = hidden_states[window_index_dev]
         position_ids = _vision_position_ids(grid_thw_cpu)[window_index].to(device=hidden_states.device)
@@ -416,6 +441,18 @@ class MuseGlimmerModel(_BaseMuseGlimmerModel):
             (features.shape[-1],),
             eps=self.config.layernorm_epsilon,
         )
+
+    @staticmethod
+    def _scatter_features(inputs_embeds: Tensor, input_ids: Tensor, features: Tensor, token_id: int) -> Tensor:
+        token_mask = input_ids == token_id
+        slot_count = int(token_mask.sum().item())
+        if slot_count * inputs_embeds.size(-1) != features.numel():
+            raise ValueError(
+                f"Muse media token count mismatch for token {token_id}: "
+                f"{slot_count} text slots vs {features.shape[0]} vision features."
+            )
+        mask = token_mask.unsqueeze(-1).expand_as(inputs_embeds)
+        return inputs_embeds.masked_scatter(mask, features.to(inputs_embeds.device, inputs_embeds.dtype))
 
     def forward(
         self,

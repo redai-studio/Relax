@@ -1,3 +1,166 @@
+diff --git a/transformer_engine/pytorch/attention/dot_product_attention/backends.py b/transformer_engine/pytorch/attention/dot_product_attention/backends.py
+index fe41602..d206620 100644
+--- a/transformer_engine/pytorch/attention/dot_product_attention/backends.py
++++ b/transformer_engine/pytorch/attention/dot_product_attention/backends.py
+@@ -28,8 +28,38 @@ def get_compressed_causal_mask(device="npu"):
+     return _COMPRESSED_CAUSAL_MASK
+
+
+-def get_fa_config(attn_mask_type: str) -> Dict[str, int]:
++_CAUSAL_SWA_MASK_TYPES = (
++    'causal',
++    'padding_causal',
++    'padding,causal',
++    'causal,padding',
++)
++
++
++def _is_sliding_window(window_size: Optional[Tuple[int, int]]) -> bool:
++    return window_size is not None and (window_size[0] >= 0 or window_size[1] > 0)
++
++
++def get_fa_config(
++    attn_mask_type: str, window_size: Optional[Tuple[int, int]] = None
++) -> Dict[str, int]:
+     fa_config = {'pre_tokens': 65536, 'next_tokens': 0, 'sparse_mode': 0}
++
++    if _is_sliding_window(window_size):
++        if attn_mask_type not in _CAUSAL_SWA_MASK_TYPES:
++            raise NotImplementedError(
++                f"Sliding Window Attention with attn_mask_type={attn_mask_type!r} "
++                "is not supported on TransformerEngineNPU."
++            )
++        left, right = window_size
++        if right < 0:
++            right = 0
++        if left < 0 or right < 0:
++            raise ValueError("Sliding Window Attention requires non-negative window_size bounds.")
++        if right != 0:
++            raise ValueError("Causal Sliding Window Attention requires window_size[1] == 0.")
++        fa_config.update({'pre_tokens': left, 'next_tokens': right, 'sparse_mode': 4})
++        return fa_config
+
+     if attn_mask_type == 'no_mask':
+         return fa_config
+@@ -72,6 +102,7 @@ class FlashAttention(torch.nn.Module):
+         cu_seqlens_q: Optional[torch.Tensor] = None,
+         cu_seqlens_kv: Optional[torch.Tensor] = None,
+         attn_mask_type: str = "causal",
++        window_size: Optional[Tuple[int, int]] = None,
+     ):
+         if qkv_format == 'sbhd':
+             seq_length, bsz, n_head, head_dim = query_layer.shape
+@@ -100,7 +131,9 @@ class FlashAttention(torch.nn.Module):
+                 f"Unsupported qkv_format: {qkv_format}. Only 'sbhd' and 'thd' are supported."
+             )
+
+-        fa_config = get_fa_config(attn_mask_type)
++        fa_config = get_fa_config(attn_mask_type, window_size)
++        if fa_config['sparse_mode'] == 4 and attention_mask is None:
++            attention_mask = get_compressed_causal_mask()
+
+         output = torch_npu.npu_fusion_attention(  # pylint: disable=no-member
+             query_layer,
+diff --git a/transformer_engine/pytorch/attention/dot_product_attention/dot_product_attention.py b/transformer_engine/pytorch/attention/dot_product_attention/dot_product_attention.py
+index 475a1f2..f2675d0 100644
+--- a/transformer_engine/pytorch/attention/dot_product_attention/dot_product_attention.py
++++ b/transformer_engine/pytorch/attention/dot_product_attention/dot_product_attention.py
+@@ -8,11 +8,22 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+ import torch
+ from torch.distributed import ProcessGroup as dist_group_type
+
+-from .backends import FlashAttention
++from .backends import FlashAttention, _is_sliding_window, get_fa_config
+ from .context_parallel import CPStrategyFactory
+ from .utils import get_distributed_world_size
+
+
++_SLIDING_WINDOW_CP_ERROR = (
++    "Sliding Window Attention is not yet supported with Context Parallelism "
++    "(cp_size > 1) on TransformerEngineNPU."
++)
++
++
++def _validate_window_size_cp(window_size: Optional[Tuple[int, int]], context_parallel: bool) -> None:
++    if context_parallel and _is_sliding_window(window_size):
++        raise NotImplementedError(_SLIDING_WINDOW_CP_ERROR)
++
++
+ class DotProductAttention(torch.nn.Module):
+     r"""Allows the model to jointly attend to information from different
+     representation subspaces as described in the paper:
+@@ -211,8 +222,7 @@ class DotProductAttention(torch.nn.Module):
+
+         self.qkv_format = qkv_format
+         self.attn_mask_type = attn_mask_type
+-        if window_size is not None:
+-            raise AssertionError("Sliding Window Attention is not supported!")
++        self.window_size = window_size
+
+         if tp_group is None:
+             self.tp_size = tp_size
+@@ -266,6 +276,7 @@ class DotProductAttention(torch.nn.Module):
+             for group in cp_group:
+                 cp_size *= get_distributed_world_size(group)
+         self.context_parallel = cp_size > 1
++        _validate_window_size_cp(self.window_size, self.context_parallel)
+
+         if self.context_parallel:
+             self.core_attention = CPStrategyFactory.create_strategy(
+@@ -343,6 +354,7 @@ class DotProductAttention(torch.nn.Module):
+             for group in cp_group:
+                 cp_size *= get_distributed_world_size(group)
+         self.context_parallel = cp_size > 1
++        _validate_window_size_cp(self.window_size, self.context_parallel)
+
+         if self.context_parallel:
+             self.core_attention = CPStrategyFactory.create_strategy(
+@@ -360,11 +372,15 @@ class DotProductAttention(torch.nn.Module):
+         cu_seqlens_q_padded=None,
+         cu_seqlens_kv_padded=None,
+         attn_mask_type=None,
++        window_size=None,
+         **other_kwargs,
+     ) -> Dict[str, Any]:
+         """
+         Build a unified parameter dictionary based on different core_attention types.
+         """
++        window_size = self.window_size if window_size is None else window_size
++        _validate_window_size_cp(window_size, self.context_parallel)
++
+         kwargs = {}
+         if self.context_parallel:
+             kwargs['cp_group'] = self.cp_group
+@@ -434,6 +450,8 @@ class DotProductAttention(torch.nn.Module):
+                 ring_config.inter_dkv_comm = inter_dkv_comm
+
+                 kwargs['ring_config'] = ring_config
++        else:
++            kwargs['window_size'] = window_size
+
+         return kwargs
+
+@@ -633,8 +651,12 @@ class DotProductAttention(torch.nn.Module):
+         # checks for attention mask
+         if attn_mask_type is None:
+             attn_mask_type = self.attn_mask_type
++        window_size = self.window_size if window_size is None else window_size
++        _validate_window_size_cp(window_size, self.context_parallel)
++        if _is_sliding_window(window_size):
++            get_fa_config(attn_mask_type, window_size)
+
+         if attn_mask_type in ('causal', 'padding_causal', 'padding,causal', 'causal,padding'):
+             from .backends import get_compressed_causal_mask
+
+             attention_mask = get_compressed_causal_mask()
+@@ -663,6 +685,7 @@ class DotProductAttention(torch.nn.Module):
+             cu_seqlens_q_padded,
+             cu_seqlens_kv_padded,
+             attn_mask_type,
++            window_size,
+             **kwargs,
+         )
+
 diff --git a/transformer_engine/pytorch/attention/dot_product_attention/ring_context_parallel.py b/transformer_engine/pytorch/attention/dot_product_attention/ring_context_parallel.py
 index 7dbeb58..6194e38 100644
 --- a/transformer_engine/pytorch/attention/dot_product_attention/ring_context_parallel.py

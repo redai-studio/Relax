@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import math
+import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -196,7 +198,10 @@ def test_atem_chat_template_normalization():
         {"role": "user", "content": "Find the text"},
         {
             "role": "assistant",
-            "content": '<think>Need to zoom in.</think><tool_call>{"name":"crop","arguments":{"image":"img_1","x":10,"y":20,"width":30,"height":40}}</tool_call>',
+            "content": (
+                '<think>Need to zoom in.</think><tool_call>{"name":"crop","arguments":'
+                '{"image":"img_1","x":10,"y":20,"width":30,"height":40}}</tool_call>'
+            ),
         },
         {"role": "tool", "content": "<observation>Cropped ok</observation>"},
         {"role": "assistant", "content": "<think>Now I see it.</think><response>A</response>"},
@@ -709,7 +714,8 @@ def test_opensearch_extract_calls_rejects_malformed_atem_and_to_tool_call():
 
     # Valid ATEM call succeeds
     ok = mod.extract_calls(
-        '<atem:function_calls><atem:invoke name="crop"><atem:parameter name="x">5</atem:parameter></atem:invoke></atem:function_calls>'
+        '<atem:function_calls><atem:invoke name="crop">'
+        '<atem:parameter name="x">5</atem:parameter></atem:invoke></atem:function_calls>'
     )
     assert ok == [{"name": "crop", "arguments": {"x": 5}}]
 
@@ -724,7 +730,8 @@ def test_opensearch_extract_calls_rejects_malformed_atem_and_to_tool_call():
     # Unclosed <atem:parameter> or </atem:function_calls> raises ValueError
     with pytest.raises(ValueError, match="ATEM"):
         mod.extract_calls(
-            '<atem:function_calls><atem:invoke name="crop"><atem:parameter name="x">5</atem:invoke></atem:function_calls>'
+            '<atem:function_calls><atem:invoke name="crop">'
+            '<atem:parameter name="x">5</atem:invoke></atem:function_calls>'
         )
     with pytest.raises(ValueError, match="ATEM"):
         mod.extract_calls(
@@ -737,7 +744,7 @@ def test_opensearch_extract_calls_rejects_malformed_atem_and_to_tool_call():
 
 
 def test_sglang_rollout_sanitizes_processor_media_tokens():
-    """Rollout media sanitization handles Muse processor IDs, text-only models, empty responses, and multi-EOS lists."""
+    """Check rollout sanitization for Muse processor IDs, text-only models, empty responses, and multi-EOS lists."""
     from types import SimpleNamespace
 
     from relax.engine.rollout.sglang_rollout import (
@@ -1132,7 +1139,8 @@ def test_opensearch_vl_benchmark_muse_http_runner_multiturn_and_tool_calls():
             "parts": [
                 {
                     "text": (
-                        '<|start|>assistant to=tool_call<|message|>{"name":"crop","arguments":{"image":"img_1","x":20}}<|eot|>'
+                        "<|start|>assistant to=tool_call<|message|>"
+                        '{"name":"crop","arguments":{"image":"img_1","x":20}}<|eot|>'
                     )
                 }
             ],
@@ -1809,7 +1817,8 @@ def test_muse_glimmer_chat_template_multiturn_learn_false():
     muse_template = (
         "{% for msg in messages %}"
         "{% if msg['role'] == 'user' %}<|start|>user<|message|>{{ msg['content'] }}<|eot|>"
-        "{% elif msg['role'] == 'assistant' %}<|start|>assistant to=user<|message|>{% generation %}{{ msg['content'] }}<|eot|>{% endgeneration %}"
+        "{% elif msg['role'] == 'assistant' %}<|start|>assistant to=user<|message|>"
+        "{% generation %}{{ msg['content'] }}<|eot|>{% endgeneration %}"
         "{% endif %}{% endfor %}"
     )
 
@@ -1982,3 +1991,214 @@ def test_muse_glimmer_training_scripts_guard_cluster_and_forward_args():
         assert env_vars["GLOO_SOCKET_IFNAME"] == "eth0"
         assert env_vars["NCCL_SOCKET_IFNAME"] == "eth0"
         assert env_vars["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+
+
+class _FakeNPUTensor(torch.Tensor):
+    @property
+    def device(self):
+        return SimpleNamespace(type="npu")
+
+    @property
+    def is_cuda(self):
+        return True
+
+
+class _CuSeqlensSpy(torch.Tensor):
+    conversions = []
+
+    def to(self, *args, **kwargs):
+        result = super().to(*args, **kwargs)
+        if kwargs.get("dtype") is torch.int32:
+            self.conversions.append((result.device.type, result.dtype))
+        return result
+
+
+def _make_packed_vision_attention():
+    from relax.models.muse_glimmer.model import MuseGlimmerVisionAttention
+
+    config = MuseGlimmerVisionConfig(
+        hidden_size=8,
+        intermediate_size=16,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        patch_size=2,
+        patch_temporal=1,
+        merge_size=2,
+        pos_emb_height=2,
+        pos_emb_width=2,
+        max_position_embeddings=4,
+        layer_types=["full_attention"],
+    )
+    attention = MuseGlimmerVisionAttention(config)
+    attention.q_proj = torch.nn.Identity()
+    attention.k_proj = torch.nn.Identity()
+    attention.v_proj = torch.nn.Identity()
+    attention.proj = torch.nn.Identity()
+    return attention
+
+
+def test_muse_glimmer_vision_attention_npu_dispatch(monkeypatch):
+    """NPU dispatch uses device.type even when transfer_to_npu aliases is_cuda."""
+    attention = _make_packed_vision_attention()
+    hidden_states = torch.tensor(
+        [[float(index + channel) for channel in range(8)] for index in range(3)],
+        dtype=torch.bfloat16,
+    ).as_subclass(_FakeNPUTensor)
+    cu_seqlens = torch.tensor([0, 2, 3], dtype=torch.int64).as_subclass(_CuSeqlensSpy)
+    _CuSeqlensSpy.conversions.clear()
+    position_embeddings = (torch.ones(3, 4), torch.zeros(3, 4))
+    npu_attention = Mock(return_value=(hidden_states.reshape(3, 2, 4),))
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_fusion_attention=npu_attention))
+
+    output = attention(hidden_states, cu_seqlens, position_embeddings)
+
+    npu_attention.assert_called_once()
+    args, kwargs = npu_attention.call_args
+    assert args[3] == 2
+    assert args[4] == "TND"
+    assert kwargs["actual_seq_qlen"] == [2, 3]
+    assert kwargs["actual_seq_kvlen"] == [2, 3]
+    assert kwargs["keep_prob"] == 1.0
+    assert kwargs["pre_tockens"] == 2147483647
+    assert kwargs["next_tockens"] == 2147483647
+    assert kwargs["sparse_mode"] == 0
+    assert _CuSeqlensSpy.conversions == [("cpu", torch.int32)]
+    assert torch.equal(output, hidden_states)
+
+
+def test_muse_glimmer_vision_attention_fp32_fallback(monkeypatch):
+    attention = _make_packed_vision_attention()
+    hidden_states = torch.tensor(
+        [[float(index * 2 + channel) / 8 for channel in range(8)] for index in range(3)],
+        dtype=torch.float32,
+    ).as_subclass(_FakeNPUTensor)
+    cu_seqlens = torch.tensor([0, 2, 3], dtype=torch.int32)
+    position_embeddings = (torch.ones(3, 4), torch.zeros(3, 4))
+    npu_attention = Mock()
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_fusion_attention=npu_attention))
+
+    output = attention(hidden_states, cu_seqlens, position_embeddings)
+
+    npu_attention.assert_not_called()
+    reference = hidden_states.as_subclass(torch.Tensor)
+    expected = []
+    for start, end in ((0, 2), (2, 3)):
+        values = reference[start:end].reshape(end - start, 2, 4).transpose(0, 1).unsqueeze(0)
+        weights = torch.matmul(values, values.transpose(-2, -1)) * 0.5
+        probabilities = torch.softmax(weights, dim=-1)
+        expected.append(torch.matmul(probabilities, values).squeeze(0).transpose(0, 1).reshape(end - start, 8))
+    torch.testing.assert_close(output.as_subclass(torch.Tensor), torch.cat(expected))
+
+
+def test_muse_glimmer_launch_adapter_clears_external_package_only(tmp_path):
+    """Muse launch adapter keeps POLICY_ENV_VARS empty (leaving global ASCEND_USE_FIA untouched)
+    and drops only the Muse external package for auxiliary engines."""
+    import json
+
+    from relax.backends.sglang import model_launch_adapters
+    from relax.backends.sglang import muse_glimmer as muse_adapter
+
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "muse_glimmer"}))
+    assert muse_adapter.POLICY_ENV_VARS == ()
+    assert model_launch_adapters(str(tmp_path), hook="clear_policy_settings") == (muse_adapter,)
+
+    aux_args = SimpleNamespace(sglang_external_model_package="relax.models.muse_glimmer.sglang")
+    aux_env = {
+        "ASCEND_USE_FIA": "1",
+        "SGLANG_EXTERNAL_MODEL_PACKAGE": "relax.models.muse_glimmer.sglang",
+        "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE": "relax.models.muse_glimmer.sglang",
+        "SGLANG_EXTERNAL_MM_MODEL_ARCH": "MuseGlimmerForConditionalGeneration",
+    }
+    muse_adapter.clear_policy_settings(aux_args, aux_env, keep_model_package=False)
+    assert aux_args.sglang_external_model_package is None
+    assert aux_env == {"ASCEND_USE_FIA": "1"}
+
+
+def test_muse_glimmer_provider_to_model_config_preserves_dynamic_npu_attrs(monkeypatch):
+    """Dynamic runtime attributes attached to MuseGlimmerModelProvider survive to_model_config()
+    without deepcopying or leaking provider-only fields."""
+    import dataclasses
+    from typing import Any
+
+    from relax.models.muse_glimmer import provider as provider_mod
+
+    @dataclasses.dataclass
+    class _FakeTransformerConfig:
+        num_layers: int = 2
+        hidden_size: int = 16
+        params_dtype: Any = torch.bfloat16
+        pipeline_dtype: Any = None
+        pipeline_model_parallel_size: int = 1
+        num_layers_in_first_pipeline_stage: int | None = None
+        num_layers_in_last_pipeline_stage: int | None = None
+        init_method: Any = None
+        embedding_init_method: Any = None
+        output_layer_init_method: Any = None
+        init_method_std: float = 0.02
+
+        def finalize(self) -> None:
+            self.finalized = True
+
+    monkeypatch.setattr(provider_mod, "MuseGlimmerTransformerConfig", _FakeTransformerConfig)
+
+    class _Uncopyable:
+        def __deepcopy__(self, memo):
+            raise TypeError("cannot deepcopy")
+
+    @dataclasses.dataclass
+    class _MiniProvider(_FakeTransformerConfig):
+        vocab_size: int = 32
+        should_pad_vocab: bool = False
+        make_vocab_size_divisible_by: int = 8
+        seq_length: int = 64
+        parallel_output: bool = True
+        share_embeddings_and_output_weights: bool = False
+        hybrid_layer_pattern: str = "**"
+        position_embedding_type: str = "rope"
+        rotary_percent: float = 1.0
+        rotary_base: float = 500_000.0
+        seq_len_interpolation_factor: float | None = None
+        fp16_lm_cross_entropy: bool = False
+        vision: Any = "provider-vision"
+        image_token_id: int = 1
+        video_token_id: int = 2
+        bos_token_id: int | None = 3
+        eos_token_id: int | list[int] | None = 4
+        pad_token_id: int | None = 5
+        vision_output_size: int = 8
+        projector_hidden_size: int = 8
+        projector_hidden_activation: str = "gelu"
+        freeze_language_model: bool = False
+        freeze_vision_model: bool = False
+        freeze_vision_projection: bool = False
+        recompute_vision_layers: bool = False
+        to_model_config = provider_mod.MuseGlimmerModelProvider.to_model_config
+
+    prov = _MiniProvider()
+    marker = _Uncopyable()
+    prov.use_ascend_mc2 = True
+    prov.runtime_handle = marker
+    prov._private_state = "ignored"
+
+    model_cfg = prov.to_model_config()
+    assert model_cfg.transformer.finalized is True
+    assert model_cfg.transformer.use_ascend_mc2 is True
+    assert model_cfg.transformer.runtime_handle is marker
+    assert not hasattr(model_cfg.transformer, "_private_state")
+    assert not hasattr(model_cfg.transformer, "vision")
+
+
+def test_muse_glimmer_model_scatter_features_matches_and_validates():
+    """MuseGlimmerModel._scatter_features scatters vision features without boolean-index copies."""
+    from relax.models.muse_glimmer.model import MuseGlimmerModel
+
+    embeds = torch.zeros(1, 5, 4)
+    input_ids = torch.tensor([[10, 99, 20, 99, 30]])
+    feats = torch.arange(1, 9, dtype=torch.float32).reshape(2, 4)
+    out = MuseGlimmerModel._scatter_features(embeds, input_ids, feats, token_id=99)
+    assert torch.equal(out[0, 1], feats[0])
+    assert torch.equal(out[0, 3], feats[1])
+    assert torch.equal(out[0, 0], torch.zeros(4))
+
+    with pytest.raises(ValueError, match="token count mismatch"):
+        MuseGlimmerModel._scatter_features(embeds, input_ids, feats[:1], token_id=99)

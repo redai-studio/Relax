@@ -203,6 +203,12 @@ class MuseGlimmerModelProvider(ModelProviderMixin[MuseGlimmerModel], MuseGlimmer
             transformer_kwargs["num_layers_in_first_pipeline_stage"] = None
             transformer_kwargs["num_layers_in_last_pipeline_stage"] = None
         transformer = MuseGlimmerTransformerConfig(**transformer_kwargs)
+        # Preserve dynamic runtime attributes attached to the provider (e.g. NPU args
+        # mounted by model_provider.py) without deepcopying or leaking provider-only fields.
+        provider_fields = {f.name for f in dataclasses.fields(type(self))}
+        for key, value in vars(self).items():
+            if not key.startswith("_") and key not in provider_fields and not hasattr(transformer, key):
+                setattr(transformer, key, value)
         from megatron.core.utils import init_method_normal, scaled_init_method_normal
 
         if transformer.init_method is None:
