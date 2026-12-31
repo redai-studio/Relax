@@ -1,6 +1,9 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """910C regression tests for FSDPTurbo SwapCache unpinned and pinned paths."""
 
+import gc
+import weakref
+
 import pytest
 import torch
 import torch.multiprocessing as mp
@@ -83,11 +86,11 @@ def _check_swap_cache_roundtrip(rank: int, pin_memory: bool) -> None:
 
 
 @pytest.mark.skipif(not hasattr(torch, "npu") or not torch.npu.is_available(), reason="Requires an Ascend NPU")
-def test_fsdpturbo_swap_cache_managed_d2h_and_deferred_slab_lifecycle() -> None:
-    mp.spawn(_check_managed_d2h_and_deferred_slab, nprocs=1)
+def test_fsdpturbo_swap_cache_managed_d2h_lifecycle() -> None:
+    mp.spawn(_check_managed_d2h_lifecycle, nprocs=1)
 
 
-def _check_managed_d2h_and_deferred_slab(rank: int) -> None:
+def _check_managed_d2h_lifecycle(rank: int) -> None:
     from fsdp_turbo.memory.swap.slab_arena import SlabArena
     from fsdp_turbo.memory.swap.swap_core import SwapCache, SwapHandle, SwapState
     from fsdp_turbo.utils.device import set_accelerator_compatible
@@ -96,7 +99,6 @@ def _check_managed_d2h_and_deferred_slab(rank: int) -> None:
     torch.npu.set_device(rank)
     device = torch.device(f"npu:{rank}")
 
-    # Track record_stream invocations on swap streams.
     recorded: list[tuple[int, object]] = []
     orig_record_stream = torch.Tensor.record_stream
 
@@ -119,83 +121,15 @@ def _check_managed_d2h_and_deferred_slab(rank: int) -> None:
         standalone_handle.clear()
         standalone_arena.release_empty_slabs()
 
-        # 2) SwapCache-managed D2H must skip record_stream(_d2h_stream) and defer H2D waits on pooled slabs.
+        # 2) SwapCache-managed D2H skips record_stream(_d2h_stream), retains source tensors until
+        # their own _d2h_event completes, and waits only the earliest uncompleted copy on overflow.
         recorded.clear()
-        arena = SlabArena(slab_size_bytes=64 * 1024 * 1024, pin_memory=True, pool_policy="standard")
-        cache = SwapCache(
-            capacity_bytes=8 * 1024 * 1024,
-            soft_limit_bytes=0,
-            cpu_arena=arena,
-            enable_prefetch=True,
-        )
-        numel = (4 * 1024 * 1024) // 2  # 4 MiB bf16 per tensor (4 tensors = 16 MiB > 8 MiB budget)
-        h2d_sync_calls = 0
-
-        class _CountingEvent:
-            def __init__(self, inner):
-                self._inner = inner
-
-            def record(self, *a, **kw):
-                return self._inner.record(*a, **kw)
-
-            def wait(self, *a, **kw):
-                return self._inner.wait(*a, **kw)
-
-            def query(self):
-                return self._inner.query()
-
-            def synchronize(self):
-                nonlocal h2d_sync_calls
-                h2d_sync_calls += 1
-                return self._inner.synchronize()
-
-            def __getattr__(self, name):
-                return getattr(self._inner, name)
-
-        for iteration in range(2):
-            handles = []
-            refs = []
-            for idx in range(4):
-                src = torch.full(
-                    (numel,), float((iteration + 1) * 10 + idx) * 0.125, dtype=torch.bfloat16, device=device
-                )
-                refs.append(src.clone())
-                h = cache.put(src)
-                h._h2d_event = _CountingEvent(h._h2d_event)
-                handles.append(h)
-                del src
-
-            # Managed D2H path must never record_stream onto cache._d2h_stream.
-            assert not any(s is cache._d2h_stream for _, s in recorded)
-
-            # Force D2H completion and verify eager reaping releases completed source tensors.
-            cache._d2h_stream.synchronize()
-            cache._reap_completed_d2h()
-            assert all(h.state() is SwapState.DDR_ONLY for h in handles)
-            assert cache.hbm_bytes == 0
-
-            h2d_sync_calls = 0
-            for h, ref in reversed(list(zip(handles, refs))):
-                out = cache.pop(h)
-                assert int((out.view(torch.int16) != ref.view(torch.int16)).sum().item()) == 0
-                del out, ref
-
-            # Pooled slab must defer H2D waits off the per-unpack path.
-            assert h2d_sync_calls == 0
-            if iteration == 1:
-                assert cache._iter_stats["prefetch_issued"] >= 2
-
-            cache.clear()
-
-        # 3) Early pop() while D2H_IN_PROGRESS detaches without host sync or record_stream,
-        # retains the source tensor in _d2h_detached until its event completes, and syncs on clear().
-        recorded.clear()
-        d2h_sync_calls = 0
 
         class _GatedEvent:
             def __init__(self, inner):
                 self._inner = inner
                 self.hold_pending = True
+                self.sync_calls = 0
 
             def record(self, *a, **kw):
                 return self._inner.record(*a, **kw)
@@ -207,62 +141,129 @@ def _check_managed_d2h_and_deferred_slab(rank: int) -> None:
                 return False if self.hold_pending else self._inner.query()
 
             def synchronize(self):
-                nonlocal d2h_sync_calls
-                d2h_sync_calls += 1
+                self.sync_calls += 1
                 self.hold_pending = False
                 return self._inner.synchronize()
 
             def __getattr__(self, name):
                 return getattr(self._inner, name)
 
-        early_src = torch.full((numel,), 3.5, dtype=torch.bfloat16, device=device)
-        early_ref = early_src.clone()
         orig_event_cls = torch.accelerator.Event
 
-        def _make_gated_event():
-            return _GatedEvent(orig_event_cls())
+        def _put_gated(cache_obj, tensor):
+            torch.accelerator.Event = lambda: _GatedEvent(orig_event_cls())
+            try:
+                handle = cache_obj.put(tensor)
+            finally:
+                torch.accelerator.Event = orig_event_cls
+            handle._put_event.hold_pending = False
+            handle._h2d_event.hold_pending = False
+            return handle
 
-        torch.accelerator.Event = _make_gated_event
-        try:
-            early_h = cache.put(early_src)
-        finally:
-            torch.accelerator.Event = orig_event_cls
-        del early_src
-        early_h._put_event.hold_pending = False
-        early_h._h2d_event.hold_pending = False
-        assert early_h.state() is SwapState.D2H_IN_PROGRESS
+        arena = SlabArena(slab_size_bytes=64 * 1024 * 1024, pin_memory=True, pool_policy="standard")
+        cache = SwapCache(
+            capacity_bytes=8 * 1024 * 1024,
+            soft_limit_bytes=0,
+            cpu_arena=arena,
+            enable_prefetch=True,
+        )
+        numel = (4 * 1024 * 1024) // 2  # 4 MiB bf16 per tensor (2 tensors = 8 MiB budget)
 
-        early_out = cache.pop(early_h)
-        assert d2h_sync_calls == 0
+        t0 = torch.full((numel,), 1.25, dtype=torch.bfloat16, device=device)
+        t1 = torch.full((numel,), 2.25, dtype=torch.bfloat16, device=device)
+        ref0, ref1 = t0.clone(), t1.clone()
+        w0, w1 = weakref.ref(t0), weakref.ref(t1)
+        h0 = _put_gated(cache, t0)
+        h1 = _put_gated(cache, t1)
+        del t0, t1
+        gc.collect()
+
+        assert not any(s is cache._d2h_stream for _, s in recorded)
+        assert h0.state() is SwapState.D2H_IN_PROGRESS
+        assert h1.state() is SwapState.D2H_IN_PROGRESS
+        assert w0() is not None
+        assert w1() is not None
+        assert h0._d2h_event.sync_calls == 0
+        assert h1._d2h_event.sync_calls == 0
+
+        # Putting a 3rd tensor exceeds 8 MiB budget: must synchronize ONLY h0 (earliest) and release t0.
+        t2 = torch.full((numel,), 3.25, dtype=torch.bfloat16, device=device)
+        ref2 = t2.clone()
+        w2 = weakref.ref(t2)
+        h2 = _put_gated(cache, t2)
+        del t2
+        gc.collect()
+
+        assert h0._d2h_event.sync_calls == 1
+        assert h1._d2h_event.sync_calls == 0
+        assert h2._d2h_event.sync_calls == 0
+        assert h0.state() is SwapState.DDR_ONLY
+        assert w0() is None
+        assert h1.state() is SwapState.D2H_IN_PROGRESS
+        assert h2.state() is SwapState.D2H_IN_PROGRESS
+        assert w1() is not None
+        assert w2() is not None
+
+        # Reaping after h1 finishes releases t1 without host sync while h2 remains alive.
+        cache._d2h_stream.synchronize()
+        h1._d2h_event.hold_pending = False
+        cache._reap_completed_d2h()
+        gc.collect()
+        assert h1._d2h_event.sync_calls == 0
+        assert h1.state() is SwapState.DDR_ONLY
+        assert w1() is None
+        assert h2.state() is SwapState.D2H_IN_PROGRESS
+        assert w2() is not None
+
+        # 3) Early pop() on h2 while D2H_IN_PROGRESS: keeps source tensor and CPU buffer alive until
+        # _d2h_event finishes without host sync or record_stream, then reclaims both on reap/clear.
+        out2 = cache.pop(h2)
+        assert h2._d2h_event.sync_calls == 0
         assert not any(s is cache._d2h_stream for _, s in recorded)
         assert len(cache._d2h_detached) == 1
-        assert int((early_out.view(torch.int16) != early_ref.view(torch.int16)).sum().item()) == 0
-        del early_out, early_ref
+        assert int((out2.view(torch.int16) != ref2.view(torch.int16)).sum().item()) == 0
+        del out2, ref2
+        gc.collect()
+        # Source tensor must remain alive before copy completes.
+        assert w2() is not None
 
-        # Reaping after real DMA finishes releases the detached tensor with zero host sync.
-        cache._d2h_stream.synchronize()
-        early_h._d2h_event.hold_pending = False
+        h2._d2h_event.hold_pending = False
         cache._reap_completed_d2h()
+        gc.collect()
         assert not cache._d2h_detached
-        assert d2h_sync_calls == 0
+        assert w2() is None
+        assert h2._d2h_event.sync_calls == 0
 
-        # Also verify cache.clear() synchronizes any still-pending detached entry before dropping it.
-        clear_src = torch.full((numel,), 4.5, dtype=torch.bfloat16, device=device)
-        torch.accelerator.Event = _make_gated_event
-        try:
-            clear_h = cache.put(clear_src)
-        finally:
-            torch.accelerator.Event = orig_event_cls
-        del clear_src
-        clear_h._put_event.hold_pending = False
-        clear_h._h2d_event.hold_pending = False
-        assert clear_h.state() is SwapState.D2H_IN_PROGRESS
-        clear_out = cache.pop(clear_h)
-        del clear_out
-        assert len(cache._d2h_detached) == 1
+        # Verify restored DDR tensors are bit-exact as well.
+        out1 = cache.pop(h1)
+        out0 = cache.pop(h0)
+        assert int((out1.view(torch.int16) != ref1.view(torch.int16)).sum().item()) == 0
+        assert int((out0.view(torch.int16) != ref0.view(torch.int16)).sum().item()) == 0
+        del out0, out1, ref0, ref1
         cache.clear()
+        assert arena.stats()["active_slabs"] == 0
+
+        # Also verify cache.clear() synchronizes and reclaims any still-pending detached entry.
+        clear_src = torch.full((numel,), 4.5, dtype=torch.bfloat16, device=device)
+        clear_ref = clear_src.clone()
+        w_clear = weakref.ref(clear_src)
+        clear_h = _put_gated(cache, clear_src)
+        del clear_src
+        clear_out = cache.pop(clear_h)
+        assert clear_h._d2h_event.sync_calls == 0
+        assert int((clear_out.view(torch.int16) != clear_ref.view(torch.int16)).sum().item()) == 0
+        del clear_out, clear_ref
+        gc.collect()
+        assert len(cache._d2h_detached) == 1
+        assert w_clear() is not None
+        assert arena.stats()["active_slabs"] == 1
+
+        cache.clear()
+        gc.collect()
         assert not cache._d2h_detached
-        assert d2h_sync_calls == 1
+        assert w_clear() is None
+        assert arena.stats()["active_slabs"] == 0
+        assert clear_h._d2h_event.sync_calls == 1
 
         torch.npu.synchronize()
         cache.release_empty_slabs()
