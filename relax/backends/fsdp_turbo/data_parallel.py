@@ -2,43 +2,10 @@
 """Keep FSDP/EP collective schedules aligned for distinct input batches."""
 
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from typing import Any
 
-
-def build_microbatches(
-    total_lengths: Sequence[int],
-    max_tokens_per_gpu: int | None,
-    micro_batch_size: int | None,
-) -> list[list[int]]:
-    """Greedy-pack sample indices under padded-token and sample-count budgets.
-
-    Padded positions are ``rows * longest_sample``, not the sum of lengths.
-    An over-budget sample still forms a one-sample microbatch.
-    """
-    if not total_lengths:
-        return []
-    budgets = [int(t) for t in total_lengths]
-    microbatches: list[list[int]] = []
-    current: list[int] = []
-    current_max_len = 0
-    for index, length in enumerate(budgets):
-        over_budget = False
-        if max_tokens_per_gpu and current:
-            padded_positions = (len(current) + 1) * max(current_max_len, length)
-            if padded_positions > max_tokens_per_gpu:
-                over_budget = True
-        if micro_batch_size and len(current) >= micro_batch_size:
-            over_budget = True
-        if over_budget:
-            microbatches.append(current)
-            current = []
-            current_max_len = 0
-        current.append(index)
-        current_max_len = max(current_max_len, length)
-    if current:
-        microbatches.append(current)
-    return microbatches
+from relax.utils.data.packing import build_microbatches as build_microbatches
 
 
 def fetch_with_agreement(

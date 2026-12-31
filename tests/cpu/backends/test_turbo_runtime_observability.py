@@ -14,11 +14,12 @@ from relax.backends.fsdp_turbo.memory_snapshot import TurboTrainMemorySnapshot
 from relax.backends.fsdp_turbo.profiling import TurboTrainProfiler
 
 
-def test_runtime_config_logs_checkpoint_policy(monkeypatch):
+def _runtime_config_actor(monkeypatch: pytest.MonkeyPatch) -> tuple[SimpleNamespace, list[str]]:
     monkeypatch.setitem(sys.modules, "fsdp_turbo.training.clip_grads", SimpleNamespace(clip_grad_norm=lambda: None))
 
     @dataclass
     class Run:
+        manual_gc_interval: int = 0
         memory_snapshot: dict = field(default_factory=lambda: {"enable": True})
 
     @dataclass
@@ -29,6 +30,7 @@ def test_runtime_config_logs_checkpoint_policy(monkeypatch):
 
     args = SimpleNamespace(
         train_backend="fsdp_turbo",
+        manual_gc=False,
         resource={"actor": [1, 1]},
         debug_rollout_only=False,
         save="out",
@@ -55,6 +57,23 @@ def test_runtime_config_logs_checkpoint_policy(monkeypatch):
     )
     messages = []
     monkeypatch.setattr(runtime_config.logger, "info", messages.append)
+    return actor, messages
+
+
+def test_runtime_config_logs_native_adapter_depth(monkeypatch: pytest.MonkeyPatch) -> None:
+    actor, messages = _runtime_config_actor(monkeypatch)
+    # A V4.1 adapter has no HF config. Its actual depth can differ from the checkpoint.
+    actor.turbo.model = SimpleNamespace(model_args=SimpleNamespace(n_layers=4))
+    actor.hf_config = SimpleNamespace(text_config=SimpleNamespace(num_hidden_layers=40))
+    runtime_config.log_runtime_config(actor, 2, 0)
+    prefix = "[fsdp_turbo] config.model.num_hidden_layers="
+    [entry] = [json.loads(line.removeprefix(prefix)) for line in messages if line.startswith(prefix)]
+    assert entry["value"] == 4
+
+
+def test_runtime_config_logs_checkpoint_policy(monkeypatch):
+    actor, messages = _runtime_config_actor(monkeypatch)
+    args = actor.args
 
     def check(save, load):
         messages.clear()
@@ -220,6 +239,7 @@ def test_actor_reports_snapshot_error_before_closing(monkeypatch, stage):
     trainer._train_rollout = lambda step: trainer._train_actor(step, {"total_lengths": [1]})
     trainer._aligned_microbatches = Mock(return_value=[[0]])
     trainer._mean_data_count = Mock(return_value=1)
+    trainer.turbo = SimpleNamespace(swap_manager=Mock())
     trainer._train_sft = Mock(return_value=({}, True))
     trainer.optimizer = Mock(param_groups=[{"lr": 0.0}])
     trainer.rollout_manager = Mock()
@@ -241,6 +261,8 @@ def test_actor_reports_snapshot_error_before_closing(monkeypatch, stage):
     with pytest.raises(type(error)) as caught:
         trainer.train(1)
     assert caught.value is error
+    # A skipped update still ends the activation-cache iteration before checkpoint or weight sync.
+    trainer.turbo.swap_manager.step_end.assert_called_once_with()
     tracker.on_error.assert_called_once_with(1, error)
     tracker.on_step_end.assert_not_called()
     tracker._stop_memory_history.assert_called_once_with()

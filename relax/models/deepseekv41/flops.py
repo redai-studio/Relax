@@ -25,6 +25,20 @@ from numbers import Integral, Real
 from typing import Any
 
 
+# Turbo applies these masks to native module names before sharding. Only the
+# router changes the count below: vision and retrieval are already forward-only,
+# and image markers and Engram lookups do not contribute GEMMs.
+_TURBO_FROZEN_SCOPES = frozenset(
+    {
+        "^model[.]vision[.]",
+        "^model[.]aligner[.]",
+        "^model[.]image_",
+        "[.]ffn[.]gate[.]",
+        "[.]attn[.]indexer[.]",
+        "[.]engram[.]embed[.]",
+    }
+)
+
 UNSUPPORTED_WARNING = (
     "DeepSeek V4.1 FLOPs/MFU omitted for unsupported inputs, architecture or training policy. "
     "Image batches require the frozen vision configuration and a patch grid per image. "
@@ -193,6 +207,7 @@ def estimate_flops(
     delta_time: float,
     *,
     forward_only: bool = False,
+    train_backend: str | None = None,
     freeze_params_name_list: Sequence[str] | None = None,
     image_grid_thw: Sequence[Sequence[int]] | None = None,
     images_seqlens: Sequence[int] | None = None,
@@ -200,9 +215,13 @@ def estimate_flops(
 ) -> float:
     """Global TFLOPS/s for the text backbone and optional frozen vision
     tower."""
-    # Only the documented all-layer router mask has a known dW discount.
-    # Other masks may match additional parameters or just a subset of layers.
-    freeze_router = tuple(freeze_params_name_list or ()) == (r"\.mlp\.router\.weight$",)
+    # An unrelated or partial freeze must not inherit the all-layer router discount.
+    if train_backend == "fsdp_turbo":
+        if frozenset(freeze_params_name_list or ()) != _TURBO_FROZEN_SCOPES:
+            return float("nan")
+        freeze_router = True
+    else:
+        freeze_router = tuple(freeze_params_name_list or ()) == (r"\.mlp\.router\.weight$",)
     if (
         kwargs.get("lora_rank", 0)
         or kwargs.get("freeze_language_model", False)

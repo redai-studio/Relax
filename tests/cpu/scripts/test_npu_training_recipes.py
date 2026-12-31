@@ -42,12 +42,14 @@ def dry_run(tmp_path, script, smoke, **overrides):
     return json.loads(result.stdout)["argv"]
 
 
-def check(argv, total, backend="megatron", runtime_env=None, env=None):
+def check(argv, total, backend="megatron", runtime_env=None, env=None, *, entrypoint="check_argv.py", model_type=None):
     payload = {"argv": argv}
+    if model_type is not None:
+        payload["model_type"] = model_type
     if runtime_env is not None:
         payload["runtime_env"] = runtime_env
     return subprocess.run(
-        [sys.executable, TOOLS / "check_argv.py", str(total), "--expect-backend", backend],
+        [sys.executable, TOOLS / entrypoint, str(total), "--expect-backend", backend],
         input=json.dumps(payload),
         env=env,
         capture_output=True,
@@ -113,6 +115,143 @@ def test_turbo_sft_checks_config_and_data_group():
     assert result.returncode == 0, result.stderr
     assert "data group size 4" in check([*argv, "--global-batch-size", "2"], 8, "fsdp_turbo").stderr
     assert "expected --train-backend" in check(argv, 8).stderr
+
+
+@pytest.fixture
+def turbo_v41_recipe(tmp_path):
+    recipe = Path("scripts/training/sft/run-deepseek-v4.1-flash-sft-fsdp-turbo-256xnpu.sh")
+    script = tmp_path / recipe
+    script.parent.mkdir(parents=True)
+    script.write_bytes((ROOT / recipe).read_bytes())
+    (tmp_path / "scripts/entrypoint").symlink_to(ROOT / "scripts/entrypoint", target_is_directory=True)
+    (tmp_path / "model.safetensors.index.json").touch()
+    # A directory of shards is one valid SFT input. Leave expansion to the reader.
+    shards = tmp_path / "shards"
+    shards.mkdir()
+    (shards / "a.jsonl").write_text("{}\n")
+    (shards / "b.jsonl").write_text("{}\n")
+    ray = tmp_path / "ray"
+    ray.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    ray.chmod(0o755)
+    (tmp_path / "relax").symlink_to(ROOT / "relax", target_is_directory=True)
+    return script, {
+        "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+        "RAY_JOBS_ADDRESS": "unused",
+        "TURBO_CONFIG": str(ROOT / "configs/turbo_config/deepseek_v41_flash.yaml"),
+        "MODEL_DIR": str(tmp_path),
+        "DATA_PATH": str(shards),
+        "GLOO_SOCKET_IFNAME": "submit0",
+    }
+
+
+@pytest.mark.parametrize(("mode", "wrapped"), [("external", False), ("ray-job", False), ("ray-job", True)])
+def test_turbo_v41_worker_overrides_take_precedence_over_launcher_defaults(tmp_path, turbo_v41_recipe, mode, wrapped):
+    # The submit host and workers may use different interfaces. Dry runs exit before the recipe builds the Ray request.
+    script, base_env = turbo_v41_recipe
+    worker = {"GLOO_SOCKET_IFNAME": "worker0", "HCCL_CONNECT_TIMEOUT": "1800", "HCCL_BUFFSIZE": "192"}
+    if mode == "external":
+        worker["ASCEND_OPP_PATH"] = str(tmp_path / "worker_opp")
+        worker["ASCEND_CUSTOM_OPP_PATH"] = str(tmp_path / "worker_vendor")
+        worker["HCCL_SOCKET_IFNAME"] = "rdma0"
+    # Ray entrypoints supply generic defaults. External runtimes supply intentional worker settings.
+    runtime_vars = {**worker, "OMP_NUM_THREADS": "24", "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"}
+    if wrapped:
+        runtime_vars.pop("HCCL_BUFFSIZE")
+        runtime_vars["RELAX_PROPAGATE_ENV_VARS"] = "MASTER_ADDR"
+        runtime_vars.update(PATH="/launcher/bin", PYTHONPATH="/launcher/python", LD_LIBRARY_PATH="/launcher/torch/lib")
+    if mode == "external":
+        runtime_vars["PYTHONPATH"] = "/opt/extra"
+    allocator = "expandable_segments:False"
+    env = {
+        **base_env,
+        "RELAX_ENTRYPOINT_MODE": mode,
+        "FSDP_TURBO_ROOT": "/submit/checkout",
+        "PYTHONPATH": "/submit/checkout",
+        "LD_LIBRARY_PATH": "/submit/lib",
+        "ASCEND_OPP_PATH": "/submit/opp",
+        "ASCEND_HOME_PATH": "/submit/cann",
+        "ATB_HOME_PATH": "/submit/atb",
+        "HCCL_SOCKET_IFNAME": "",
+        "TP_SOCKET_IFNAME": "",
+        "HCCL_BUFFSIZE": "192" if wrapped else "96",
+        **({"ASCEND_CUSTOM_OPP_PATH": str(tmp_path / "submit_vendor")} if wrapped else {}),
+        "RUNTIME_ENV_JSON": json.dumps({"env_vars": runtime_vars}),
+        "PYTORCH_NPU_ALLOC_CONF": allocator,
+        **({"RELAX_REAL_RAY": str(tmp_path / "ray")} if wrapped else {}),
+    }
+    result = subprocess.run(["bash", script], env=env, capture_output=True, text=True, timeout=15, check=True)
+    runtime = next(arg.split("=", 1)[1] for arg in result.stdout.splitlines() if arg.startswith("--runtime-env-json="))
+    expected = {k: v for k, v in runtime_vars.items() if k != "PYTHONPATH"}
+    if wrapped:
+        expected = {**worker, "OMP_NUM_THREADS": "4", "PYTORCH_NPU_ALLOC_CONF": allocator}
+    env_vars = json.loads(runtime)["env_vars"]
+    assert expected.items() <= env_vars.items()
+    paths = env_vars["PYTHONPATH"].split(os.pathsep)
+    assert str(tmp_path) in paths
+    assert ("/opt/extra" if mode == "external" else "${PYTHONPATH}") in paths
+    assert env_vars["HCCL_SOCKET_IFNAME"] == ("rdma0" if mode == "external" else "worker0")
+    assert env_vars["TP_SOCKET_IFNAME"] == "worker0"
+    # Workers run in a different directory and inherit the CANN paths from their own Ray service.
+    assert not {"FSDP_TURBO_ROOT", "PATH", "LD_LIBRARY_PATH", "ASCEND_HOME_PATH", "ATB_HOME_PATH"} & env_vars.keys()
+    assert "/submit/" not in env_vars["PYTHONPATH"] and "/launcher/" not in env_vars["PYTHONPATH"]
+    # Reusing a detached Serve controller requires explicit forwarding of job overrides.
+    forwarded = env_vars["RELAX_PROPAGATE_ENV_VARS"].split(",")
+    assert {
+        "GLOO_SOCKET_IFNAME",
+        "HCCL_BUFFSIZE",
+        "PYTORCH_NPU_ALLOC_CONF",
+        "SGL_KERNEL_NPU_SKIP_STANDARD_OPP",
+    } <= set(forwarded)
+    if wrapped:
+        assert "MASTER_ADDR" in forwarded
+    for name in ("ASCEND_OPP_PATH", "ASCEND_CUSTOM_OPP_PATH"):
+        assert (name in forwarded) == (name in worker)
+        assert env_vars.get(name) == worker.get(name)
+
+
+def test_turbo_kv_cp_counts_shared_samples_only_for_deepseek_v41(tmp_path):
+    config = {
+        "model": {"engram_storage_backend": "host_offload"},
+        "distributed": {"fully_shard_parallel_size": 8, "kv_allgather_parallel_size": 4},
+    }
+    argv = ["--train-backend", "fsdp_turbo", "--colocate", "--loss-type", "sft"]
+    argv += ["--resource", '{"actor": [1, 8], "sft": [1, 0]}', "--max-tokens-per-gpu", "4096"]
+    argv += ["--turbo-config", json.dumps(config), "--hf-checkpoint", str(tmp_path), "--global-batch-size"]
+    checkpoint = tmp_path / "config.json"
+    checkpoint.write_text('{"model_type": "deepseek_v41"}')
+    # The producer defaults to CP1. It would filter whole sequences using only one rank's budget.
+    for extra in ([], ["--context-parallel-size", "2"]):
+        mismatch = check([*argv, "2", *extra], 8, "fsdp_turbo")
+        assert mismatch.returncode != 0 and "--context-parallel-size" in mismatch.stderr
+    argv = ["--context-parallel-size", "4", *argv]
+    # Four ranks share each sample, so two samples fill the eight ranks and one cannot.
+    valid = check([*argv, "2"], 8, "fsdp_turbo")
+    assert valid.returncode == 0, valid.stderr
+    assert "data group size 2" in check([*argv, "1"], 8, "fsdp_turbo").stderr
+
+    # With KV CP1 the actor cannot fit a producer's CP4-sized row, even without a per-sample cap.
+    config["distributed"]["kv_allgather_parallel_size"] = 1
+    unsharded = argv.copy()
+    unsharded[unsharded.index("--turbo-config") + 1] = json.dumps(config)
+    mismatch = check([*unsharded, "8"], 8, "fsdp_turbo")
+    assert mismatch.returncode != 0 and "--context-parallel-size" in mismatch.stderr
+
+    checkpoint.write_text('{"model_type": "deepseek_v4"}')
+    wrong_model = check([*argv, "2"], 8, "fsdp_turbo")
+    assert wrong_model.returncode != 0
+    assert "KV-allgather CP" in wrong_model.stderr
+
+
+@pytest.mark.parametrize("entrypoint", ["check_argv.py", "check_runtime.py"])
+def test_turbo_v41_rejects_mtp_without_context_parallelism(entrypoint):
+    # Reject unsupported V4.1 options before the image check imports the training stack.
+    config = {"model": {"engram_storage_backend": "host_offload", "mtp_num_layers": 1}}
+    argv = ["--train-backend", "fsdp_turbo", "--colocate", "--loss-type", "sft"]
+    argv += ["--resource", '{"actor": [1, 8], "sft": [1, 0]}', "--max-tokens-per-gpu", "4096"]
+    argv += ["--turbo-config", json.dumps(config), "--global-batch-size", "8"]
+    result = check(argv, 8, "fsdp_turbo", entrypoint=entrypoint, model_type="deepseek_v41")
+    assert result.returncode == 2
+    assert "MTP disabled" in result.stderr
 
 
 def test_turbo_expert_mesh_is_independent_of_dense_sharding():

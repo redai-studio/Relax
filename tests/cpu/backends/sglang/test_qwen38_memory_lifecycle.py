@@ -3,9 +3,8 @@
 """GPU-free execution of SGLang scheduler/weight-updater memory lifecycle methods.
 
 Imports the installed scheduler and manager directly; only hardware and
-collective boundaries are substituted in the single-process cases. Turbo NPU
-communication sleep-backend cases skip automatically unless the installed
-SGLang provides ``make_sleep_comm_backend``.
+collective boundaries are substituted in the single-process cases. The 910C
+suite also runs these cases with the NPU communication backend.
 """
 
 from types import SimpleNamespace

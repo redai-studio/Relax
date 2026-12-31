@@ -157,7 +157,9 @@ def _resolve_sft_dataset_options(config: Any, logger: Any | None = None) -> dict
         logger.info(f"SFT oversize strategy: {oversize_strategy}")
     if logger is not None:
         logger.info(f"SFT invalid multimodal strategy: {invalid_multimodal_strategy}")
+    budget = config.max_tokens_per_gpu * config.context_parallel_size
     return {
+        "capacity": getattr(config, "sft_max_sample_length", None) or budget,
         "oversize_strategy": oversize_strategy,
         "invalid_multimodal_strategy": invalid_multimodal_strategy,
         "oversize_custom_fn": oversize_custom_fn,
@@ -431,8 +433,6 @@ class _SFTBatchProducerActor:
             self._processor_pool = None
 
         pad_token_ids = _resolve_pad_token_ids_from_config(self.config.hf_checkpoint)
-        cp_size = max(1, getattr(self.config, "context_parallel_size", 1) or 1)
-        capacity = self.config.max_tokens_per_gpu * cp_size
         dataset_options = _resolve_sft_dataset_options(self.config)
         task_type = getattr(self.config, "task_type", "causal_lm")
         classification_sentinel_token_id = (
@@ -443,7 +443,6 @@ class _SFTBatchProducerActor:
             self.config,
             tokenizer=self._tokenizer,
             processor_pool=self._processor_pool,
-            capacity=capacity,
             prefetch_buffer_size=getattr(self.config, "sft_prefetch_buffer_size", 256),
             prefetch_chunk_size=getattr(self.config, "sft_prefetch_chunk_size", 32),
             prefetch_num_workers=prefetch_num_workers,
@@ -696,8 +695,6 @@ class SFT(Base):
         pad_token_ids = _resolve_pad_token_ids_from_config(self.config.hf_checkpoint)
         self._logger.info(f"Resolved multimodal pad token ids from model config: {sorted(pad_token_ids)}")
 
-        cp_size = max(1, getattr(self.config, "context_parallel_size", 1) or 1)
-        capacity = self.config.max_tokens_per_gpu * cp_size
         seed = getattr(self.config, "seed", 42)
         task_type = getattr(self.config, "task_type", "causal_lm")
         classification_sentinel_token_id = (
@@ -710,7 +707,6 @@ class SFT(Base):
                 self.config,
                 tokenizer=self._tokenizer,
                 processor_pool=self._processor_pool,
-                capacity=capacity,
                 prefetch_buffer_size=0,
                 prefetch_chunk_size=getattr(self.config, "sft_prefetch_chunk_size", 32),
                 prefetch_num_workers=1,
@@ -752,7 +748,7 @@ class SFT(Base):
             path=[d.path for d in eval_prompt_data],
             tokenizer=self._tokenizer,
             processor_pool=self._processor_pool,
-            capacity=capacity,
+            capacity=dataset_options["capacity"],
             prompt_key=eval_input_key,
             label_key=eval_label_key,
             multimodal_keys=self.config.multimodal_keys,
@@ -804,8 +800,6 @@ class SFT(Base):
         pad_token_ids = _resolve_pad_token_ids_from_config(self.config.hf_checkpoint)
         self._logger.info(f"Resolved multimodal pad token ids from model config: {sorted(pad_token_ids)}")
 
-        cp_size = max(1, getattr(self.config, "context_parallel_size", 1) or 1)
-        capacity = self.config.max_tokens_per_gpu * cp_size
         prefetch_buffer_size = getattr(self.config, "sft_prefetch_buffer_size", 256)
         prefetch_chunk_size = getattr(self.config, "sft_prefetch_chunk_size", 32)
         prefetch_num_workers = getattr(self.config, "sft_prefetch_num_workers", 4)
@@ -820,7 +814,6 @@ class SFT(Base):
             self.config,
             tokenizer=self._tokenizer,
             processor_pool=self._processor_pool,
-            capacity=capacity,
             prefetch_buffer_size=prefetch_buffer_size,
             prefetch_chunk_size=prefetch_chunk_size,
             prefetch_num_workers=prefetch_num_workers,
@@ -879,7 +872,7 @@ class SFT(Base):
                     source_name="+".join(d.name for d in eval_prompt_data),
                     max_length=self.config.preference_max_length,
                     max_completion_length=self.config.preference_max_completion_length,
-                    pair_capacity=capacity,
+                    pair_capacity=dataset_options["capacity"],
                     oversize_strategy=dataset_options["oversize_strategy"],
                     oversize_custom_fn=dataset_options["oversize_custom_fn"],
                     seed=seed,
@@ -891,7 +884,7 @@ class SFT(Base):
                     path=[d.path for d in eval_prompt_data],
                     tokenizer=self._tokenizer,
                     processor_pool=self._processor_pool,
-                    capacity=capacity,
+                    capacity=dataset_options["capacity"],
                     prompt_key=eval_input_key,
                     label_key=eval_label_key,
                     multimodal_keys=self.config.multimodal_keys,

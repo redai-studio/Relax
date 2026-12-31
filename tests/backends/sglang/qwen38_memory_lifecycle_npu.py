@@ -11,8 +11,7 @@ from sglang.srt.managers.scheduler_components import weight_updater
 
 @pytest.fixture
 def npu_comm_backend():
-    if not hasattr(weight_updater, "make_sleep_comm_backend"):
-        pytest.skip("Requires the SGLang FSDP Turbo NPU communication sleep backend")
+    assert callable(weight_updater.make_sleep_comm_backend), "The 910C image requires the SGLang sleep backend"
 
 
 class _FakeCommBackend:

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from relax.backends.sglang.admin_auth import admin_request_headers, load_turbo_admin_key
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 _YAML_SUFFIXES = (".yaml", ".yml")
+V41_PAD_MULTIPLE = 128
 
 
 def load_turbo_config(source: str | None) -> FSDPTurboConfig:
@@ -67,10 +69,10 @@ def load_turbo_config(source: str | None) -> FSDPTurboConfig:
     from .performance_config import PerformanceConfig
 
     config.relax_performance = PerformanceConfig.from_dict(payload.get("relax_performance"))
-    if "ple_layer_ids" in model_payload:
-        # FSDPTurbo's ModelConfig drops unknown keys; preserve this Relax-side
-        # qwen4_exp override so the actor can apply it before model construction.
-        config.model.ple_layer_ids = model_payload["ple_layer_ids"]
+    # The inline JSON loader drops model-specific fields outside ModelConfig.
+    for key in ("ple_layer_ids", "long_sequence_chunking_plan", "enable_shared_expert_overlap"):
+        if key in model_payload:
+            setattr(config.model, key, model_payload[key])
     for _flag in (
         "mtp_detach_embedding",
         "mtp_detach_backbone",
@@ -130,6 +132,8 @@ def length_round_sampler(args, algo_key: str, dp_size: int):
         raise ValueError("sft_length_sorted_rounds does not support i2i SFT")
     distributed = payload.get("distributed") or {}
     unit = int(distributed.get("ulysses_parallel_size") or 1) * int(distributed.get("tensor_parallel_size") or 1)
+    kv_size = int(distributed.get("kv_allgather_parallel_size") or 1)
+    unit *= kv_size
     ep = int(distributed.get("expert_parallel_size") or 1)
     if ep <= 0 or (ep % unit and unit % ep):
         raise ValueError("Length rounds require nested EP and CP*TP domains")
@@ -155,6 +159,11 @@ def length_round_sampler(args, algo_key: str, dp_size: int):
             packing_limit=limit,
             cp_size=int(distributed.get("ulysses_parallel_size") or 1),
             compress_ratio=ratio,
+        )
+    elif kv_size > 1 and args.max_tokens_per_gpu:
+        packing = dict(
+            token_budget=args.max_tokens_per_gpu * kv_size,
+            pad_multiple=V41_PAD_MULTIPLE,
         )
     return LengthSortedRoundSampler(dp_size, args.global_batch_size, max(ep // unit, 1), mbs, **packing)
 
@@ -186,6 +195,7 @@ def get_turbo_dp_size(args) -> int:
     replicas = int(distributed.get("data_parallel_size") or 1)
     shards = int(distributed.get("fully_shard_parallel_size") or 1)
     context = int(distributed.get("ulysses_parallel_size") or 1)
+    context *= int(distributed.get("kv_allgather_parallel_size") or 1)
     tensor = int(distributed.get("tensor_parallel_size") or 1)
     resource = args.resource or {}
     world_size = int(resource["actor"][1]) if "actor" in resource else replicas * shards * tensor
@@ -257,16 +267,37 @@ def get_turbo_sglang_model_override(source: str, model_path: str, existing: str 
     return json.dumps(overrides)
 
 
-def validate_turbo_config(config: FSDPTurboConfig, allow_cp: bool = False, native_cp: bool = False) -> None:
+def validate_turbo_config(
+    config: FSDPTurboConfig, allow_cp: bool = False, native_cp: bool = False, *, native_kv_cp: bool = False
+) -> None:
     """Reject unsupported FSDPTurbo plans.
 
     Qwen4 chunk loss requires TP=1. SFT and packed GRPO also support MTP and
-    Ulysses CP with internal sequence sharding.
+    Ulysses CP with internal sequence sharding. DeepSeek V4.1 SFT uses its
+    native KV-allgather path with TP=1.
     """
     distributed = config.distributed
     packing = getattr(getattr(config, "relax_performance", None), "use_packing", False)
     if int(getattr(distributed, "kda_p2p_parallel_size", 1) or 1) > 1:
         raise ValueError("fsdp_turbo does not support KDA P2P; keep distributed.kda_p2p_parallel_size=1.")
+    if native_kv_cp:
+        if packing:
+            raise ValueError("Document packing currently supports Qwen4-Exp. Disable use_packing for DeepSeek V4.1.")
+        if not allow_cp or any(
+            getattr(distributed, field, 1) != 1
+            for field in ("tensor_parallel_size", "ulysses_parallel_size", "kcp_parallel_size")
+        ):
+            raise ValueError("DeepSeek V4.1 requires SFT, TP=1 and only supports KV-allgather CP.")
+        kv_cp = distributed.kv_allgather_parallel_size
+        if kv_cp < 1 or V41_PAD_MULTIPLE % kv_cp:
+            raise ValueError(f"DeepSeek V4.1 KV-allgather CP must divide the padding multiple of {V41_PAD_MULTIPLE}.")
+        if getattr(config.model, "mtp_num_layers", 0):
+            raise ValueError("DeepSeek V4.1 SFT requires MTP disabled.")
+        if getattr(config.model, "indexer_loss_coeff", 0):
+            raise ValueError("DeepSeek V4.1 SFT requires model.indexer_loss_coeff=0.")
+        if config.model.engram_storage_backend != "host_offload":
+            raise ValueError("DeepSeek V4.1 SFT requires model.engram_storage_backend=host_offload.")
+        return
     if getattr(config.memory, "chunk_loss", False):
         if not native_cp:
             raise ValueError("Relax chunk loss currently requires Qwen4 Exp.")
@@ -305,6 +336,54 @@ def validate_turbo_config(config: FSDPTurboConfig, allow_cp: bool = False, nativ
                 "fsdp_turbo's consolidated modeling (qwen4_exp modeling_qwen4_exp) whose forward "
                 "shards natively — Relax feeds whole samples and never splits batches externally."
             )
+
+
+def validate_sft_kv_cp(kv_cp: int, context_parallel_size: int, *, evaluation: bool = False) -> None:
+    """The producer and Actor must agree on the full token budget even at KV CP1."""
+    if context_parallel_size != kv_cp:
+        raise ValueError("--context-parallel-size must match distributed.kv_allgather_parallel_size")
+    if kv_cp > 1 and evaluation:
+        raise ValueError("DeepSeek V4.1 KV-allgather CP supports training only. Disable --eval-interval or use CP=1.")
+
+
+def resolve_sft_sample_limit(args) -> int | None:
+    """Resolve the opt-in per-row limit for both sample filtering and data cursor validation."""
+    from .performance_config import PerformanceConfig
+
+    payload = read_turbo_payload(args.turbo_config)
+    kv_cp = (payload.get("distributed") or {}).get("kv_allgather_parallel_size", 1)
+    options = PerformanceConfig.from_dict(payload.get("relax_performance"))
+    if kv_cp != 1 or options.sft_limit_to_max_seq_length:
+        validate_sft_kv_cp(kv_cp, args.context_parallel_size)
+    if not options.sft_limit_to_max_seq_length or args.sft_oversize_strategy != "skip":
+        return None
+    limit = (payload.get("data") or {}).get("max_seq_length")
+    if type(limit) is not int or limit <= 0:
+        raise ValueError("sft_limit_to_max_seq_length requires a positive data.max_seq_length")
+    # V4.1 pads the full row before KV sharding. Only the budget includes padding.
+    budget = args.max_tokens_per_gpu * kv_cp
+    if budget < V41_PAD_MULTIPLE:
+        raise ValueError(f"--max-tokens-per-gpu * KV CP must fit one padded row of {V41_PAD_MULTIPLE} tokens")
+    return min(limit, budget - budget % V41_PAD_MULTIPLE)
+
+
+def _validate_v41_sft_paths(args) -> None:
+    """Check the final paths after CLI and custom YAML overrides have been merged."""
+    from relax.utils.model_assets import get_local_model_assets
+
+    from .checkpoint_metadata import validate_sft_save_directory
+
+    _, config = get_local_model_assets(getattr(args, "hf_checkpoint", None))
+    if config.get("model_type") != "deepseek_v41":
+        return
+    if args.save:
+        validate_sft_save_directory(args.save, args.load)
+    if not (Path(args.hf_checkpoint) / "model.safetensors.index.json").is_file():
+        raise ValueError(f"Missing checkpoint index in {args.hf_checkpoint}")
+    if isinstance(args.prompt_data, str) and args.prompt_data.endswith((".jsonl", ".parquet", ".yaml", ".yml")):
+        data = Path(args.prompt_data)
+        if not data.is_dir() and (not data.is_file() or not data.stat().st_size):
+            raise ValueError(f"Missing training data: {data}")
 
 
 def validate_fsdp_turbo_args(args) -> None:
@@ -387,3 +466,6 @@ def validate_fsdp_turbo_args(args) -> None:
 
     if problems:
         raise ValueError("Invalid fsdp_turbo configuration:\n  - " + "\n  - ".join(problems))
+    if is_sft:
+        args.sft_max_sample_length = resolve_sft_sample_limit(args)
+        _validate_v41_sft_paths(args)

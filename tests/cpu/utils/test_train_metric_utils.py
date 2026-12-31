@@ -2,7 +2,13 @@
 
 import math
 from argparse import Namespace
-from unittest.mock import Mock
+from datetime import timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from relax.utils.training import train_metric_utils
 
@@ -25,7 +31,7 @@ class FakeTimer:
         pass
 
 
-def _collect_perf_metrics(monkeypatch, peak_tflops):
+def _collect_perf_metrics(monkeypatch, peak_tflops, **extra_args):
     timer = FakeTimer()
     flops_counter = Mock()
     flops_counter.estimate.return_value = (300.0, peak_tflops)
@@ -51,6 +57,7 @@ def _collect_perf_metrics(monkeypatch, peak_tflops):
         lora_rank=0,
         freeze_params_name_list=None,
         only_train_params_name_list=None,
+        **extra_args,
     )
     train_metric_utils.log_perf_data_raw(
         rollout_id=3,
@@ -113,6 +120,49 @@ def test_log_perf_data_raw_reports_baseline_per_card_throughput(monkeypatch):
     assert logged_metrics["perf/actor_train_tok_per_s_per_card"] == 75.0
     assert logged_metrics["perf/step_token_per_s_per_card"] == 50.0
     assert logged_metrics["perf/step_resp_token_per_s_per_card"] == 25.0
+
+
+def _check_npu_card_counts(rank: int, rendezvous: str) -> None:
+    from relax.utils import device
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
+    try:
+        # The two logical chips of card 3 need not be consecutive in a container.
+        mapping = "3 0 0 6 Ascend910\n3 1 2 7 Ascend910\n3 2 - - Mcu\n4 0 1 8 Ascend910"
+        props = SimpleNamespace(name="Ascend910_9392")
+        group = dist.group.WORLD
+        with (
+            patch.object(device.device_module, "get_device_properties", return_value=props),
+            patch("subprocess.check_output", return_value=mapping),
+        ):
+            count = train_metric_utils.count_training_npu_cards
+            assert count(group, "a", str(2 * rank)) == 1
+            assert count(group, "a", str(rank)) == 2
+            assert count(group, f"node-{rank}", "0") == 2
+            assert count(group, "a", str(3 * rank)) is None
+    finally:
+        dist.destroy_process_group()
+
+
+def test_training_card_count_distinguishes_local_chips_and_node_boundaries(tmp_path: Path) -> None:
+    mp.spawn(_check_npu_card_counts, args=((tmp_path / "store").as_uri(),), nprocs=2)
+
+
+def test_dual_die_910c_uses_physical_cards_for_throughput_and_logical_peaks_for_mfu(monkeypatch):
+    metrics = _collect_perf_metrics(monkeypatch, 354.0, train_physical_cards=1)
+    # Two logical ranks on one card. Training takes 2 s, the whole step takes 3 s.
+    assert metrics["perf/actor_train_tok_per_s_per_card"] == 150
+    assert metrics["perf/step_token_per_s_per_card"] == 100
+    assert metrics["perf/step_resp_token_per_s_per_card"] == 50
+    assert metrics["perf/actor_train_tflops"] == 75
+    assert metrics["perf/mfu/actor_train"] == 75 / 354
+
+
+def test_unknown_npu_placement_omits_only_per_card_rates(monkeypatch):
+    metrics = _collect_perf_metrics(monkeypatch, 354.0, train_physical_cards=None)
+    assert "perf/actor_train_tok_per_s_per_card" not in metrics
+    assert metrics["perf/actor_train_tok_per_s"] == 150
+    assert metrics["perf/mfu/actor_train"] == 75 / 354
 
 
 def test_projection_counts_are_training_only_and_consumed_once(monkeypatch):

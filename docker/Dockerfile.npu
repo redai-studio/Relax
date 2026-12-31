@@ -5,7 +5,7 @@
 #   Ubuntu 22.04.5 · Python 3.12.15 · CANN 9.2.0
 #   torch 2.13.0+cpu · torch_npu 2.13.0
 #   triton 3.6.0 + triton-ascend 3.6.0+dev20261105160244
-#   FSDPTurbo 9d92ebbf · Transformers 5.26.0
+#   FSDPTurbo 4f310843 · Transformers 5.26.0
 #   Megatron-LM core_v0.18.0 · Megatron-Bridge v0.5.0
 #   MegatronAdaptor 26.2.0_core_r0.18.0 · TransformerEngineNPU 26.2.0_release_v2.17
 #   MindSpeed 26.2.0_core_r0.18.0 · MindSpeed-Ops 26.2.0
@@ -353,7 +353,7 @@ RUN pip install -r /tmp/requirements.txt --no-cache-dir --constraint /tmp/constr
         numpy==1.26.4 torchao==0.18.0 plotly matplotlib expecttest msguard
 
 # Use the same Torch, Transformers and fused QSA/HC vendor for both trainers.
-ARG FSDPTURBO_COMMIT=9d92ebbf973b7145d3e35477c5da24b1c4ffd43d
+ARG FSDPTURBO_COMMIT=4f31084346d9203c504fdc113cfbc0fcbb11028d
 RUN git clone https://gitcode.com/Ascend/FSDPTurbo.git /root/FSDPTurbo && \
     cd /root/FSDPTurbo && git checkout --detach "${FSDPTURBO_COMMIT}" && \
     sed -i -E "s/transformers>=5[.]16[.]0,<=5[.]22[.]2/transformers==${TRANSFORMERS_VERSION}/" pyproject.toml && \

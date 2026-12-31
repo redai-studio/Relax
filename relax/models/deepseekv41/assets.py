@@ -7,6 +7,8 @@ import hashlib
 import json
 import struct
 import uuid
+from collections.abc import Iterable, Iterator
+from contextlib import ExitStack
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -44,19 +46,27 @@ V41_REPLICATED_LAYER_WEIGHTS = {
 }
 
 
-def read_safetensors_header(path: Path) -> tuple[dict[str, Any], int]:
-    """Return tensor records and the byte offset of shard data without loading
-    weights."""
-    with path.open("rb") as source:
+def _header_bytes(path: Path) -> bytes:
+    with path.open("rb", buffering=0) as source:
         prefix = source.read(8)
         if len(prefix) != 8:
             raise ValueError(f"Invalid safetensors header: {path}")
         size = struct.unpack("<Q", prefix)[0]
-        if size > min(path.stat().st_size - 8, 100 * 1024**2):
+        if not 0 < size <= min(path.stat().st_size - 8, 100 * 1024**2):
             raise ValueError(f"Invalid safetensors header size: {path}")
-        header = json.loads(source.read(size))
+        raw = source.read(size)
+        if len(raw) != size:
+            raise ValueError(f"Incomplete safetensors header: {path}")
+        return raw
+
+
+def read_safetensors_header(path: Path) -> tuple[dict[str, Any], int]:
+    """Return tensor records and the byte offset of shard data without loading
+    weights."""
+    raw = _header_bytes(path)
+    header = json.loads(raw)
     header.pop("__metadata__", None)
-    return header, size + 8
+    return header, len(raw) + 8
 
 
 def vision_tensor_shapes(config: dict[str, Any]) -> dict[str, tuple[int, ...]]:
@@ -114,34 +124,184 @@ FROZEN_BASE_RECORD = "v41-frozen-base.json"
 CHECKPOINT_BASE_REQUIREMENTS = {FROZEN_BASE_RECORD: "the original composite DeepSeek V4.1 BF16 base"}
 
 
-@lru_cache(maxsize=4)
-def frozen_base_identity(root: Path) -> dict[str, Any]:
-    """Fingerprint immutable base metadata and shard stats once per process,
-    without reading TBs."""
-    validate_vision_files(root)
-    index = root / "model.safetensors.index.json"
-    shards = sorted(set(json.loads(index.read_text())["weight_map"].values()))
-    stats = []
-    for name in shards:
-        stat = (root / name).stat()
-        stats.append((name, stat.st_size, stat.st_mtime_ns))
-    files = ["config.json", index.name, "tokenizer.json", "tokenizer_config.json", *NATIVE_VISION_FILES]
+def _base_record(root: Path, field: str, fingerprints: list) -> dict[str, Any]:
+    files = [
+        "config.json",
+        "model.safetensors.index.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        *NATIVE_VISION_FILES,
+    ]
     for name in ("chat_template.jinja", "conversion.json"):
         if (root / name).is_file():
             files.append(name)
     return {
         "files_sha256": {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in files},
-        "shard_stats_sha256": hashlib.sha256(json.dumps(stats).encode()).hexdigest(),
+        field: hashlib.sha256(json.dumps(fingerprints).encode()).hexdigest(),
     }
 
 
-def check_frozen_base(directory: Path, base: Path, *, record: bool = False) -> None:
-    """Bind a DCP iteration to the exact immutable composite base used to train
-    it."""
+class IndexedSafetensors(ExitStack):
+    """Open each indexed CPU shard once and close all handles together."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__()
+        self.root = root
+        self.files = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+        self.shards: dict[str, Any] = {}
+
+    def shard_path(self, filename: str) -> Path:
+        if Path(filename).name != filename or not filename.endswith(".safetensors"):
+            raise ValueError(f"Invalid shard filename {filename}")
+        return self.root / filename
+
+    def tensor(self, name: str) -> Any:
+        from safetensors import safe_open
+
+        filename = self.files[name]
+        if filename not in self.shards:
+            path = self.shard_path(filename)
+            self.shards[filename] = self.enter_context(safe_open(path, framework="pt", device="cpu"))
+        return self.shards[filename].get_slice(name)
+
+
+def snapshot_engram_base(root: Path) -> dict[str, Any]:
+    """Bind Turbo to the frozen shard layout before cache cleanup, independent of local mtimes."""
+    validate_vision_files(root)
+    index = IndexedSafetensors(root)
+    shards = {
+        shard
+        for key, shard in index.files.items()
+        if key.endswith((".engram.embed.weight", ".engram.embed.scale"))
+        or key.startswith(("vision.", "aligner.", "image_"))
+    }
+    fingerprints = []
+    for name in sorted(shards):
+        path = index.shard_path(name)
+        fingerprints.append((name, path.stat().st_size, hashlib.sha256(_header_bytes(path)).hexdigest()))
+    return _base_record(root, "frozen_headers_sha256", fingerprints)
+
+
+# Keep digest boundaries independent of VP rank ownership and aligned to both supported scale grids.
+ENGRAM_BLOCK_ROWS = 16384
+
+
+def engram_blocks(weight: Any, scale: Any, start: int, stop: int) -> Iterator[tuple[int, Any, Any, bytes]]:
+    """Yield the original CPU slices and their digest together, before dequantization."""
+    import torch
+
+    rows = weight.get_shape()[0]
+    stride = rows // scale.get_shape()[0] if scale is not None else 1
+    if stride not in (1, 32) or (scale is not None and stride * scale.get_shape()[0] != rows):
+        raise ValueError("Invalid Engram scale grid")
+    for begin in range(start // ENGRAM_BLOCK_ROWS * ENGRAM_BLOCK_ROWS, stop, ENGRAM_BLOCK_ROWS):
+        end = min(begin + ENGRAM_BLOCK_ROWS, rows)
+        values = weight[begin:end]
+        digest = hashlib.sha256(values.view(torch.uint8).numpy())
+        factors = None
+        if scale is not None:
+            factors = scale[begin // stride : end // stride]
+            digest.update(factors.view(torch.uint8).numpy())
+        yield begin, values, factors, digest.digest()
+
+
+def engram_digest(parts: Iterable[dict[tuple[str, int], bytes]]) -> str:
+    """Merge duplicate VP replicas and partially overlapping boundary blocks in logical row order."""
+    merged = {}
+    for blocks in parts:
+        for key, value in blocks.items():
+            if merged.setdefault(key, value) != value:
+                raise ValueError(f"Frozen vision/Engram base differs across replicas for {key}")
+    if not merged:
+        raise ValueError("Missing frozen Engram blocks")
+    digest = hashlib.sha256()
+    for (name, begin), value in sorted(merged.items()):
+        digest.update(f"{name}:{begin}:".encode())
+        digest.update(value)
+    return digest.hexdigest()
+
+
+def read_engram_digest(root: Path) -> str:
+    """Offline export or direct DCP calls without an in-memory snapshot only need the frozen tables."""
+    blocks = {}
+    with IndexedSafetensors(root) as reader:
+        for name in reader.files:
+            if not name.endswith(".engram.embed.weight"):
+                continue
+            weight = reader.tensor(name)
+            scale = None
+            if weight.get_dtype() not in ("BF16", "F32"):
+                scale = reader.tensor(name.removesuffix(".weight") + ".scale")
+            for begin, _, _, digest in engram_blocks(weight, scale, 0, weight.get_shape()[0]):
+                blocks[name, begin] = digest
+    return engram_digest([blocks])
+
+
+def _shard_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(8 * 1024**2), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def snapshot_frozen_base(root: Path, *, content: bool = False) -> dict[str, Any]:
+    """Reproduce Megatron shard stats or an older Turbo full-content record."""
+    validate_vision_files(root)
+    index = root / "model.safetensors.index.json"
+    shards = sorted(set(json.loads(index.read_text())["weight_map"].values()))
+    if content:
+        # Only older Turbo records require reading the weight payload on restore.
+        from concurrent.futures import ThreadPoolExecutor
+
+        if any(Path(name).name != name for name in shards):
+            raise ValueError("Unexpected shard path in DeepSeek V4.1 index")
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            fingerprints = list(zip(shards, pool.map(_shard_digest, (root / name for name in shards)), strict=True))
+        field = "shard_content_sha256"
+    else:
+        fingerprints = []
+        for name in shards:
+            stat = (root / name).stat()
+            fingerprints.append((name, stat.st_size, stat.st_mtime_ns))
+        field = "shard_stats_sha256"
+    return _base_record(root, field, fingerprints)
+
+
+@lru_cache(maxsize=4)
+def frozen_base_identity(root: Path) -> dict[str, Any]:
+    """Cache immutable mounted bases across repeated checkpoint operations."""
+    return snapshot_frozen_base(root)
+
+
+def check_frozen_base(
+    directory: Path, base: Path | dict[str, Any], *, record: bool = False, legacy_root: Path | None = None
+) -> None:
+    """Check a mounted base or the snapshot captured by Turbo during initialization."""
     path = directory / FROZEN_BASE_RECORD
-    expected = frozen_base_identity(base.resolve())
+    saved = None
     if path.is_file():
-        if json.loads(path.read_text()) != expected:
+        saved = json.loads(path.read_text())
+        if not isinstance(saved, dict):
+            raise ValueError(f"Invalid training base identity in {path}")
+    if legacy_root is not None and saved is not None and "frozen_headers_sha256" not in saved:
+        # The cached layout cannot verify a legacy stats or full-content record.
+        expected = snapshot_frozen_base(legacy_root, content="shard_content_sha256" in saved)
+    elif isinstance(base, dict):
+        expected = base
+        if saved is not None and "frozen_headers_sha256" in saved and "engram_sha256" not in saved:
+            # Older layout-only records have no table digest to compare.
+            expected = {k: v for k, v in base.items() if k != "engram_sha256"}
+    elif saved is not None and "frozen_headers_sha256" in saved:
+        expected = snapshot_engram_base(base)
+        if "engram_sha256" in saved:
+            expected["engram_sha256"] = read_engram_digest(base)
+    elif saved is not None and "shard_content_sha256" in saved:
+        expected = snapshot_frozen_base(base, content=True)
+    else:
+        expected = frozen_base_identity(base.resolve())
+    if saved is not None:
+        if saved != expected:
             raise ValueError(f"Frozen vision/Engram base differs from the training record in {path}")
         return
     if not record:

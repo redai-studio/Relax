@@ -1,8 +1,8 @@
 diff --git a/fsdp_turbo/distributed/context_parallel/ulysses/ulysses_attention.py b/fsdp_turbo/distributed/context_parallel/ulysses/ulysses_attention.py
-index 7badc8e..a46fffa 100644
+index 594f674..334327c 100644
 --- a/fsdp_turbo/distributed/context_parallel/ulysses/ulysses_attention.py
 +++ b/fsdp_turbo/distributed/context_parallel/ulysses/ulysses_attention.py
-@@ -356,6 +356,11 @@ def get_qwen4_exp_ulysses_forward(original: Callable, group: dist.ProcessGroup)
+@@ -359,6 +359,11 @@ def get_qwen4_exp_ulysses_forward(original: Callable, group: dist.ProcessGroup)
              )
          if past_key_values is not None:
              raise ValueError("Qwen4 QSA CP supports training without a KV cache only.")
@@ -15,10 +15,10 @@ index 7badc8e..a46fffa 100644
              raise ValueError("Qwen4 QSA CP requires SDPA.")
          batch, local_length, _ = hidden_states.shape
 diff --git a/fsdp_turbo/distributed/expert_parallel/expert_fully_shard_parallel.py b/fsdp_turbo/distributed/expert_parallel/expert_fully_shard_parallel.py
-index ee040a4..5f945b4 100644
+index 1671385..3b5f31a 100644
 --- a/fsdp_turbo/distributed/expert_parallel/expert_fully_shard_parallel.py
 +++ b/fsdp_turbo/distributed/expert_parallel/expert_fully_shard_parallel.py
-@@ -91,6 +91,13 @@ def expert_fully_shard_modules(
+@@ -100,6 +100,13 @@ def expert_fully_shard_modules(
 
      gradient_divide_factor = ep_plan.gradient_divide_factor
      for experts in efsdp_modules:
@@ -33,10 +33,10 @@ index ee040a4..5f945b4 100644
          if isinstance(experts, torch.nn.ModuleList):
              for expert in experts:
 diff --git a/fsdp_turbo/distributed/fine_grained_fully_shard/fully_shard.py b/fsdp_turbo/distributed/fine_grained_fully_shard/fully_shard.py
-index f772b19..7000ad0 100644
+index 0a658be..2170899 100644
 --- a/fsdp_turbo/distributed/fine_grained_fully_shard/fully_shard.py
 +++ b/fsdp_turbo/distributed/fine_grained_fully_shard/fully_shard.py
-@@ -123,7 +123,7 @@ def fully_shard(
+@@ -132,7 +132,7 @@ def fully_shard(
  
      _move_states_to_device(params, buffers, device)
      if params:
@@ -45,9 +45,9 @@ index f772b19..7000ad0 100644
              params,
              modules,
              mesh_info,
-@@ -133,6 +133,12 @@ def fully_shard(
-             mp_policy,
-             offload_policy,
+@@ -145,6 +145,12 @@ def fully_shard(
+             direct_all_gather_min_full_mb=direct_all_gather_min_full_mb,
+             direct_all_gather_max_params=direct_all_gather_max_params,
          )
 +        # Newer torch derives the singular `_fsdp_param_group` property from
 +        # the plural list and provides no setter, so fall back to the list.
@@ -59,10 +59,10 @@ index f772b19..7000ad0 100644
      # For Dynamo
      for managed_module in managed_modules:
 diff --git a/fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py b/fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py
-index 59893a8..6acd8d5 100644
+index c699977..4aee18e 100644
 --- a/fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py
 +++ b/fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py
-@@ -155,7 +155,16 @@ class FSDPParamGroup(PyTorchFSDPParamGroup):
+@@ -309,7 +309,16 @@ class FSDPParamGroup(PyTorchFSDPParamGroup):
                  with torch.no_grad():
                      unsharded_param = src.to(self.device, non_blocking=True)
                  if fsdp_param.is_dtensor:
@@ -81,7 +81,7 @@ index 59893a8..6acd8d5 100644
              self._to_unsharded()
              self._all_gather_result = None
 diff --git a/fsdp_turbo/distributed/fine_grained_fully_shard/state.py b/fsdp_turbo/distributed/fine_grained_fully_shard/state.py
-index eefd317..1be03a9 100644
+index a2b807e..db2655a 100644
 --- a/fsdp_turbo/distributed/fine_grained_fully_shard/state.py
 +++ b/fsdp_turbo/distributed/fine_grained_fully_shard/state.py
 @@ -149,6 +149,13 @@ class FSDPState(PyTorchFSDPState):
@@ -136,18 +136,10 @@ index 902a035..f6717f5 100644
  
      return new_comm_ctx
 diff --git a/fsdp_turbo/distributed/fully_shard_parallel/fully_shard_parallel.py b/fsdp_turbo/distributed/fully_shard_parallel/fully_shard_parallel.py
-index 5c7a9ce..86a9a22 100644
+index 0045e36..6d07264 100644
 --- a/fsdp_turbo/distributed/fully_shard_parallel/fully_shard_parallel.py
 +++ b/fsdp_turbo/distributed/fully_shard_parallel/fully_shard_parallel.py
-@@ -13,6 +13,7 @@
- # limitations under the License.
- # Copyright (c) 2024 Meta Inc.
- import logging
-+from dataclasses import replace
- from typing import Set, List, Any, Optional
- 
- import torch
-@@ -33,6 +34,13 @@ from fsdp_turbo.utils.dtype import get_dtype
+@@ -34,6 +34,13 @@ from fsdp_turbo.utils.dtype import get_dtype
  logger = logging.getLogger(__name__)
  
  
@@ -161,17 +153,14 @@ index 5c7a9ce..86a9a22 100644
  def fully_shard_parallel_modules(
      model: torch.nn.Module, fsdp_mesh: DeviceMesh, fsdp_plan: FSDPPlanConfig, ep_plan: EPPlanConfig = None
  ) -> torch.nn.Module:
-@@ -65,8 +73,10 @@ def fully_shard_parallel_modules(
+@@ -93,6 +100,7 @@ def fully_shard_parallel_modules(
                  output_dtype=None,
                  cast_forward_inputs=policy.cast_forward_inputs,
              )
 +        module_config["mp_policy"] = _forward_output_policy(module, module_config["mp_policy"])
-         hook_module = find_hook_module(module, hook_modules)
+         hook_module = find_hook_module(module, hook_modules) if module is not model else None
          fully_shard_fn(module, hook_module=hook_module, **module_config)
-+    config["mp_policy"] = _forward_output_policy(model, config["mp_policy"])
-     fully_shard_fn(model, **config)
      if ignored_modules and fsdp_mesh.device_type != "cpu":
-         device = torch.device(f"{fsdp_mesh.device_type}:{torch.accelerator.current_device_index()}")
 diff --git a/fsdp_turbo/distributed/parallel_state.py b/fsdp_turbo/distributed/parallel_state.py
 index d5653e3..5430cd4 100644
 --- a/fsdp_turbo/distributed/parallel_state.py
@@ -199,10 +188,10 @@ index d5653e3..5430cd4 100644
                  device_type=device_type, mesh_shape=mesh_shape, mesh_dim_names=mesh_dim_names
              )
 diff --git a/fsdp_turbo/distributed/vocab_parallel/vocab_parallel.py b/fsdp_turbo/distributed/vocab_parallel/vocab_parallel.py
-index 97bf035..b111929 100644
+index af505ff..b0da06d 100644
 --- a/fsdp_turbo/distributed/vocab_parallel/vocab_parallel.py
 +++ b/fsdp_turbo/distributed/vocab_parallel/vocab_parallel.py
-@@ -172,7 +172,8 @@ def vocab_parallelize_modules(
+@@ -180,7 +180,8 @@ def vocab_parallelize_modules(
          print_rank(
              logger.info,
              f"[Vocabulary Parallel]: rank={vp_rank}/{vp_size}, local weight shape={local_shape}, "
@@ -210,36 +199,36 @@ index 97bf035..b111929 100644
 +            f"vocab range=[{module._vp_vocab_start_index}, {module._vp_vocab_end_index}), "
 +            f"weight device={module.weight.device}, local device={module.weight.to_local().device}",
          )
-     return model
- 
+     if plan.freeze:
+         from .frozen import _load_frozen_tables
 diff --git a/fsdp_turbo/distributed/vocab_parallel/vp_dispatcher.py b/fsdp_turbo/distributed/vocab_parallel/vp_dispatcher.py
-index 6a807c2..812c80a 100644
+index 6b77d90..69ab44b 100644
 --- a/fsdp_turbo/distributed/vocab_parallel/vp_dispatcher.py
 +++ b/fsdp_turbo/distributed/vocab_parallel/vp_dispatcher.py
-@@ -65,6 +65,10 @@ def _prepare_lookup(
+@@ -72,6 +72,10 @@ def _prepare_lookup(
+         return rows.view(*shape, module.embedding_dim)
  
      vp_size = 1 if vp_group is None else dist.get_world_size(vp_group)
-     chunk_rows = (module.num_embeddings + vp_size - 1) // vp_size
 +    local_weight = _local_tensor(module.weight)
 +    # Host-backed VP keeps routing on the input device until host_row_lookup.
 +    if plan is None and input_ids.device != local_weight.device:
 +        input_ids = input_ids.to(local_weight.device)
      flat_ids = input_ids.reshape(-1).long()
-     owners = torch.div(flat_ids, chunk_rows, rounding_mode="floor")
- 
-@@ -88,7 +92,6 @@ def _prepare_lookup(
-     recv_counts = recv_counts_tensor.cpu().tolist()
- 
-     received_ids = alltoallv(sorted_local_ids, vp_group, send_counts, recv_counts)
+     permutation = None
+     if vp_size == 1:
+@@ -91,7 +95,6 @@ def _prepare_lookup(
+             local_ids = local_ids[permutation]
+         send_counts, recv_counts = _exchange_counts(owners, vp_size, vp_group)
+         received_ids = alltoallv(local_ids, vp_group, send_counts, recv_counts)
 -    local_weight = _local_tensor(module.weight)
  
      local_padding_idx = None
      if module.padding_idx is not None:
 diff --git a/fsdp_turbo/fsdp_turbo_config.py b/fsdp_turbo/fsdp_turbo_config.py
-index 23767c0..021ecf2 100644
+index 44cd1bd..ffa43da 100644
 --- a/fsdp_turbo/fsdp_turbo_config.py
 +++ b/fsdp_turbo/fsdp_turbo_config.py
-@@ -330,6 +330,12 @@ class TrainRunConfig:
+@@ -353,6 +353,12 @@ class TrainRunConfig:
      profile: ProfileConfig = field(default_factory=ProfileConfig)
      memory_snapshot: MemorySnapshotConfig = field(default_factory=MemorySnapshotConfig)
  
@@ -252,7 +241,7 @@ index 23767c0..021ecf2 100644
  
  @dataclass
  class CheckpointConfig:
-@@ -624,6 +630,7 @@ class DistributedConfig:
+@@ -765,6 +771,7 @@ class DistributedConfig:
      vocab_fully_shard_parallel_size: Optional[int] = None
      vocab_data_parallel_size: int = 1
      vp_plan: VPPlanConfig = None
@@ -260,7 +249,7 @@ index 23767c0..021ecf2 100644
      # Give independent parallel dimensions separate communication groups.
      split_com_groups: bool = False
      kda_p2p_parallel_size: int = 1
-@@ -730,8 +737,12 @@ class FSDPTurboConfig:
+@@ -884,8 +891,12 @@ class FSDPTurboConfig:
      ops: OpsConfig = field(default_factory=OpsConfig)
 
      def __post_init__(self):
@@ -273,7 +262,7 @@ index 23767c0..021ecf2 100644
          self.validate_ops_config()
          self.validate_model_config()
          self.validate_indexer_loss_config()
-@@ -812,7 +823,7 @@ class FSDPTurboConfig:
+@@ -994,7 +1005,7 @@ class FSDPTurboConfig:
          if any(
              module_name_match(pattern, name)
              for pattern in [*recompute_patterns, *swap_patterns]
@@ -282,7 +271,7 @@ index 23767c0..021ecf2 100644
          ):
              raise ValueError("memory.chunk_loss cannot wrap the head or root in recompute/swap_activation hooks.")
  
-@@ -1727,6 +1738,10 @@ class FSDPTurboConfig:
+@@ -2041,6 +2052,10 @@ class FSDPTurboConfig:
          for scope in self.memory.op_replay_scopes:
              if not scope.apply_modules or not isinstance(scope.save_rng, bool):
                  raise ValueError("Replay scopes require apply_modules and boolean save_rng")
@@ -542,6 +531,197 @@ index e75489d..6de5eba 100644
              return swap_tensor
  
          def _on_get_saved_tensor(tensor) -> torch.Tensor:
+diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py b/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py
+index 88fcc50..438f444 100644
+--- a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py
++++ b/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py
+@@ -19,10 +19,13 @@ global sequence coordinates. Window-only BSND attention crops raw KV after gathe
+
+ from __future__ import annotations
+
++from contextlib import nullcontext
+ from typing import TYPE_CHECKING
+
+ import torch
+ import torch.distributed as dist
++from torch.distributed._functional_collectives import AsyncCollectiveTensor, wait_tensor
++from torch.utils._python_dispatch import is_in_torch_dispatch_mode
+ from torch.utils.checkpoint import checkpoint
+
+ from fsdp_turbo.distributed.context_parallel.kv_allgather.utils import kv_allgather
+@@ -191,6 +194,24 @@ def exchange_cp_hash_inputs_halo(
+     return torch.cat((halo, input_ids), dim=1), slice(halo_size, halo_size + length)
+
+
++def _indexer_replay(attention, state):
++    """Decide once per forward so replay follows the original autograd and operator order."""
++    replay = state.replay
++    if replay is None:
++        return None
++    if replay.enabled is None:
++        indexer = attention.indexer
++        # Operator replay consumes a FIFO per op and cannot skip the indexer's projections.
++        replay.enabled = (
++            not is_in_torch_dispatch_mode()
++            and not attention.indexer_loss_coeff
++            and not indexer.native_indexer
++            and not indexer.quantized_indexer
++            and not any(param.requires_grad for param in indexer.parameters())
++        )
++    return replay if replay.enabled else None
++
++
+ def _indexer_forward(
+     indexer,
+     hidden_states,
+@@ -204,6 +225,7 @@ def _indexer_forward(
+     candidates,
+     *,
+     attention_mask=None,
++    cached_selection=None,
+ ):
+     ratio = indexer.compress_ratio
+     length = hidden_states.shape[1]
+@@ -211,6 +233,12 @@ def _indexer_forward(
+         k = indexer.k_norm(indexer.wk(latent))
+         k = apply_rotary_emb(k, rotary_freqs[start : start + length : ratio])
+         index_k = kv_allgather(k, group, gather_dim=1)
++    # Every CP rank must gather keys, even when only some ranks reuse local selections.
++    if cached_selection is not None:
++        if isinstance(index_k, AsyncCollectiveTensor):
++            index_k = index_k.wait()
++        indices, candidates = cached_selection
++        return indices, index_k, candidates, None
+     q = indexer.wq_b(query_latent).unflatten(-1, (indexer.n_local_heads, indexer.index_head_dim))
+     q = apply_rotary_emb(q, rotary_freqs[start : start + length])
+     weights = indexer.weights_proj(hidden_states) * (indexer.softmax_scale * indexer.n_heads**-0.5)
+@@ -234,6 +262,9 @@ def _indexer_forward(
+
+
+ def _bsnd_kv_slice(kv, start, end):
++    # A batch-one gather can stay asynchronous through views. Preserve its autograd edge at the kernel boundary.
++    if isinstance(kv, AsyncCollectiveTensor):
++        kv = wait_tensor(kv)
+     rows = kv.narrow(1, start, end - start).contiguous()
+     # At B=1 contiguous() can keep the full sequence batch stride; CANN reads the literal stride.
+     return rows.view(rows.shape)
+@@ -362,15 +393,19 @@ def compute_context_parallel_attention(
+     state: ContextParallelAttentionState | None = None,
+     attention_mask: torch.Tensor | None = None,
+ ) -> tuple[torch.Tensor, ContextParallelAttentionState]:
+-    """Compute local rows and return immutable cross-layer state for checkpoint replay."""
++    """Compute local rows and return a new cross-layer state.
++
++    The input from ``cp_state_for_block`` caches frozen selections in ``state.replay``
++    for this block call and its checkpoint replays only.
++    """
+     if start_pos != 0 or not attention.training:
+         raise ValueError("DeepSeek-V4.1 CP attention is training-only; decode/cache is unsupported.")
+     batch, length, _ = hidden_states.shape
+     size, rank = dist.get_world_size(group), dist.get_rank(group)
+     start, total = rank * length, size * length
+-    compress_kv, index_k, topk_idxs, candidates, indexer_inputs, _ = (
+-        state if state is not None else ContextParallelAttentionState()
+-    )
++    state = state if state is not None else ContextParallelAttentionState()
++    compress_kv, index_k = state.compress_kv, state.index_k
++    topk_idxs, candidates, indexer_inputs = state.topk_idxs, state.candidates, state.indexer_inputs
+     rotary_freqs = attention.freqs_cis[start : start + length]
+     query_latent = attention.q_norm(attention.wq_a(hidden_states))
+     kv = attention.kv_norm(attention.wkv(hidden_states))
+@@ -385,19 +420,24 @@ def compute_context_parallel_attention(
+     if attention.compress_ratio:
+         latent = attention.compressor(hidden_states, 0) if attention.is_kv_source else None
+         if attention.is_index_source:
+-            topk_idxs, index_k, candidates, indexer_inputs = _indexer_forward(
+-                attention.indexer,
+-                hidden_states,
+-                query_latent,
+-                latent,
+-                attention.freqs_cis,
+-                start,
+-                total,
+-                group,
+-                index_k,
+-                candidates,
+-                attention_mask=attention_mask,
+-            )
++            replay = _indexer_replay(attention, state)
++            with torch.no_grad() if replay is not None else nullcontext():
++                topk_idxs, index_k, candidates, indexer_inputs = _indexer_forward(
++                    attention.indexer,
++                    hidden_states,
++                    query_latent,
++                    latent,
++                    attention.freqs_cis,
++                    start,
++                    total,
++                    group,
++                    index_k,
++                    candidates,
++                    attention_mask=attention_mask,
++                    cached_selection=replay.selection if replay is not None else None,
++                )
++            if replay is not None and replay.selection is None:
++                replay.selection = topk_idxs, candidates
+         if latent is not None:
+             # Index K was computed from the unrotated latent above. Clone before
+             # RoPE so autograd's saved indexer input is never modified in place.
+diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/model.py b/fsdp_turbo/models/deepseek/deepseek_v41/model.py
+index bf038e2..f307473 100644
+--- a/fsdp_turbo/models/deepseek/deepseek_v41/model.py
++++ b/fsdp_turbo/models/deepseek/deepseek_v41/model.py
+@@ -71,6 +71,7 @@ from .layers import (
+ from .model_args import ModelArgs as ModelArgs
+ from .runtime import (
+     ContextParallelAttentionState,
++    cp_state_for_block,
+     SharedAttentionRuntime as SharedAttentionRuntime,
+     shared_attn as shared_attn,
+ )
+@@ -282,7 +283,7 @@ class Transformer(nn.Module):
+                 engram_hash_ids=engram_hash_ids,
+                 engram_mask=engram_mask,
+                 cp_group=cp_group,
+-                **({"cp_state": cp_state} if cp_state is not None else {}),
++                **({"cp_state": cp_state_for_block(cp_state)} if cp_state is not None else {}),
+             )
+             if cp_state is not None:
+                 h, pre_mix, cp_state = layer_output
+diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/runtime.py b/fsdp_turbo/models/deepseek/deepseek_v41/runtime.py
+index be22fc8..5263b52 100644
+--- a/fsdp_turbo/models/deepseek/deepseek_v41/runtime.py
++++ b/fsdp_turbo/models/deepseek/deepseek_v41/runtime.py
+@@ -29,6 +29,14 @@ TNDDocumentState = dict[
+ ]
+
+
++class _BlockReplay:
++    """One checkpoint leaf, shared by a single block call and its replays."""
++
++    def __init__(self) -> None:
++        self.enabled: bool | None = None
++        self.selection: tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None] | None = None
++
++
+ class ContextParallelAttentionState(NamedTuple):
+     """Pass cross-layer CP tensors explicitly across activation-checkpoint boundaries.
+
+@@ -45,6 +53,14 @@ class ContextParallelAttentionState(NamedTuple):
+     candidates: tuple[torch.Tensor, torch.Tensor] | None = None
+     indexer_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+     tnd_documents: TNDDocumentState | None = None
++    replay: _BlockReplay | None = None
++
++
++def cp_state_for_block(state: ContextParallelAttentionState) -> ContextParallelAttentionState:
++    """Keep cross-layer tensors but isolate each BSND block call and its checkpoint replays."""
++    if state.tnd_documents is not None:
++        return state
++    return state._replace(replay=_BlockReplay())
+
+
+ _SLOTS = (
 diff --git a/fsdp_turbo/models/kimi/kimi_k31_pro/dsa.py b/fsdp_turbo/models/kimi/kimi_k31_pro/dsa.py
 index 70d901a..808895b 100644
 --- a/fsdp_turbo/models/kimi/kimi_k31_pro/dsa.py
@@ -642,7 +822,7 @@ index b66ad12..25622e8 100644
      def __init__(self, config: KimiLinearConfig, layer_idx: int):
          super().__init__()
 diff --git a/fsdp_turbo/models/qwen/modeling_qwen4_exp.py b/fsdp_turbo/models/qwen/modeling_qwen4_exp.py
-index 3a9387e..018ef07 100644
+index 67fa3ee..aa14a50 100644
 --- a/fsdp_turbo/models/qwen/modeling_qwen4_exp.py
 +++ b/fsdp_turbo/models/qwen/modeling_qwen4_exp.py
 @@ -46,6 +46,7 @@ Overrides, by concern:
@@ -676,7 +856,7 @@ index 3a9387e..018ef07 100644
      Qwen4ExpPreTrainedModel,
      Qwen4ExpTextAttention as HFQwen4ExpTextAttention,
      Qwen4ExpTextDecoderLayer as HFQwen4ExpTextDecoderLayer,
-@@ -289,13 +292,8 @@ class Qwen4ExpTextAttention(HFQwen4ExpTextAttention):
+@@ -290,13 +293,8 @@ class Qwen4ExpTextAttention(HFQwen4ExpTextAttention):
          past_key_values: Cache | None = None,
          **kwargs: Unpack[TransformersKwargs],
      ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -691,7 +871,7 @@ index 3a9387e..018ef07 100644
          # The cos/sin are the full positions here due to the indexer, so we need to slice to get current positions
          position_embeddings = (x[:, -hidden_states.shape[1] :, :] for x in position_embeddings)
          input_shape = hidden_states.shape[:-1]
-@@ -316,6 +314,19 @@ class Qwen4ExpTextAttention(HFQwen4ExpTextAttention):
+@@ -317,6 +315,19 @@ class Qwen4ExpTextAttention(HFQwen4ExpTextAttention):
          if past_key_values is not None:
              key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)
  
@@ -711,7 +891,7 @@ index 3a9387e..018ef07 100644
          attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
              self.config._attn_implementation, _stock_eager_attention_forward
          )
-@@ -365,11 +376,19 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
+@@ -366,11 +377,19 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
                  "gdn_implementation='eager' does not support skip_gdn_recompute; "
                  "use gdn_implementation='triton' or disable skip_gdn_recompute."
              )
@@ -732,7 +912,7 @@ index 3a9387e..018ef07 100644
          )
          self.norm = Qwen4ExpTextRMSNormGated(
              self.head_v_dim, eps=self.layer_norm_epsilon, activation=config.output_gate_type or config.hidden_act
-@@ -382,8 +401,9 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
+@@ -383,8 +402,9 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
          attention_mask: torch.Tensor | None = None,
          **kwargs: Unpack[TransformersKwargs],
      ):
@@ -743,7 +923,7 @@ index 3a9387e..018ef07 100644
          from fsdp_turbo.ops.causal_conv1d import causal_conv1d as _ft_causal_conv1d
          from fsdp_turbo.ops.causal_conv1d import causal_conv1d_update as _ft_causal_conv1d_update
          from fsdp_turbo.ops.chunk_gated_delta_rule import chunk_gated_delta_rule as _ft_chunk_gdr
-@@ -440,6 +460,7 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
+@@ -441,6 +461,7 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
                      bias=self.conv1d.bias,
                      activation=self.activation,
                      cu_seqlens=cu_seqlens,
@@ -751,7 +931,7 @@ index 3a9387e..018ef07 100644
                  )
              elif conv_impl == "triton_with_transpose":
                  # Triton-with-transpose path (no contiguous transpose of weight);
-@@ -450,6 +471,7 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
+@@ -451,6 +472,7 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
                      bias=self.conv1d.bias,
                      activation=self.activation,
                      cu_seqlens=cu_seqlens,
@@ -759,7 +939,7 @@ index 3a9387e..018ef07 100644
                  )
              else:
                  mixed_qkv = mixed_qkv.transpose(1, 2)
-@@ -483,7 +505,8 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
+@@ -484,7 +506,8 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
  
          beta = b.sigmoid()
          g = -self.A_log.float().exp() * torch.nn.functional.softplus(a.float() + self.dt_bias)
@@ -769,7 +949,7 @@ index 3a9387e..018ef07 100644
              if conv_impl in ("triton_with_transpose", "ascendc"):
                  query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=1)
                  key = key.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=1)
-@@ -590,7 +613,7 @@ class Qwen4ExpTextNGramEmbeddingCpu(Qwen4ExpTextNGramEmbedding):
+@@ -591,7 +614,7 @@ class Qwen4ExpTextNGramEmbeddingCpu(Qwen4ExpTextNGramEmbedding):
          self._ngram_hf_dir = getattr(config, "_ngram_hf_dir", None)
          if ple_on_cpu:
              _save_ngram_dims(self, config)
@@ -778,7 +958,7 @@ index 3a9387e..018ef07 100644
          # Stash the config-derived head vocab sizes/offsets as plain Python
          # lists: from_pretrained loads the checkpoint's buffer copies, which
          # may reflect a different ngram_vocab_size_base
-@@ -610,22 +633,28 @@ class Qwen4ExpTextPLELayer(HFQwen4ExpTextPLELayer):
+@@ -611,22 +634,28 @@ class Qwen4ExpTextPLELayer(HFQwen4ExpTextPLELayer):
      def __init__(self, config: Qwen4ExpTextConfig, layer_idx: int, ple_layer_index: int):
          super().__init__(config, layer_idx, ple_layer_index)
          self.ple_embedding = Qwen4ExpTextNGramEmbeddingCpu(config, config.ple_embed_dim, layer_idx, ple_layer_index)
@@ -810,7 +990,7 @@ index 3a9387e..018ef07 100644
          self.ple = Qwen4ExpTextPLELayer(config, layer_idx, ple_layer_index) if ple_layer_index is not None else None
          self.attn_hyper_connection = Qwen4ExpTextGatedResidual(config)
          self.mlp_hyper_connection = Qwen4ExpTextGatedResidual(config)
-@@ -649,13 +678,68 @@ class Qwen4ExpTextModel(HFQwen4ExpTextModel):
+@@ -650,13 +679,68 @@ class Qwen4ExpTextModel(HFQwen4ExpTextModel):
  
  
  class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
@@ -880,7 +1060,7 @@ index 3a9387e..018ef07 100644
          attention_mask: torch.Tensor | None = None,
          position_ids: torch.LongTensor | None = None,
          past_key_values: Cache | None = None,
-@@ -669,7 +753,14 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -670,7 +754,14 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
          logits_to_keep: int | torch.Tensor = 0,
          **kwargs: Unpack[TransformersKwargs],
      ) -> list[torch.Tensor] | None:
@@ -896,7 +1076,7 @@ index 3a9387e..018ef07 100644
          if input_ids is None or labels is None:
              return None
          if not self.layers:
-@@ -681,7 +772,7 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -682,7 +773,7 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
              avg_per_step_token_num = getattr(loss_function, "avg_per_step_token_num", None)
              if avg_per_step_token_num is None:
                  raise KeyError("per_token_loss must use PrefetchGradAccDataLoader")
@@ -905,7 +1085,7 @@ index 3a9387e..018ef07 100644
              global_avg_num_tokens = avg_per_step_token_num.detach().clone()
              torch.distributed.all_reduce(global_avg_num_tokens, op=torch.distributed.ReduceOp.AVG)
  
-@@ -690,8 +781,6 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -691,8 +782,6 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
          cp_group = ps.get_cp_group() if cp_enabled else None
          cp_size = ps.get_cp_group_size() if cp_enabled else 1
          use_cp = cp_size > 1
@@ -914,7 +1094,7 @@ index 3a9387e..018ef07 100644
          compress_ratio = int(getattr(self.config, "indexer_compress_ratio", 1) or 1)
          pad_multiple = cp_size * compress_ratio
          use_packing = "cu_seqlens" in kwargs and kwargs["cu_seqlens"] is not None
-@@ -707,36 +796,44 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -708,36 +797,44 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
  
          original_length = input_ids.size(1)
          original_position_ids = position_ids
@@ -975,7 +1155,7 @@ index 3a9387e..018ef07 100644
              position_ids, text_position_ids, cache_position = self._prepare_position_ids(
                  position_ids, input_ids, past_key_values, cache_position
              )
-@@ -758,30 +855,36 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -759,30 +856,36 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
                          position_ids = F.pad(position_ids, (0, _pad_len), value=0)
                      if labels is not None:
                          labels = F.pad(labels, (0, _pad_len), value=-100)
@@ -1020,7 +1200,7 @@ index 3a9387e..018ef07 100644
                      position_ids=text_position_ids,
                      allow_is_causal_skip=False,
                  )
-@@ -791,25 +894,23 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -792,25 +895,23 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
                      generated = _generate_ulysses_cu_seqlen_params(text_position_ids)
                      if generated is not None:
                          kwargs["cu_seqlens"] = generated.squeeze(0).to(device=input_ids.device, dtype=torch.long)
@@ -1050,7 +1230,7 @@ index 3a9387e..018ef07 100644
                      inputs_embeds = (
                          _split_forward_gather_backward(
                              inputs_embeds.transpose(0, 1).contiguous(), cp_group, dim=0, split_sizes=split_sizes
-@@ -818,57 +919,83 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -819,57 +920,83 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
                          .contiguous()
                      )
  
@@ -1161,7 +1341,7 @@ index 3a9387e..018ef07 100644
                  mtp_labels = shift_tensor(labels, shifts=-1, dims=-1, fill_value=-100)
                  mtp_num_tokens = (mtp_labels > -1).sum().clamp(min=1)
                  mtp_loss = _MTPPerTokenLoss.apply(
-@@ -877,16 +1004,39 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -878,16 +1005,39 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
                      mtp_num_tokens,
                      global_avg_num_tokens.clamp(min=1),
                  )
@@ -1205,7 +1385,7 @@ index 3a9387e..018ef07 100644
  class Qwen4ExpModel(HFQwen4ExpModel):
      """Multimodal wrapper with the post-fusion block-aligned CP forward and fused language model.
  
-@@ -920,6 +1070,7 @@ class Qwen4ExpModel(HFQwen4ExpModel):
+@@ -921,6 +1071,7 @@ class Qwen4ExpModel(HFQwen4ExpModel):
      ) -> Qwen4ExpModelOutputWithPast:
          """Fuse full multimodal inputs, then shard only the language-model sequence."""
  
@@ -1213,7 +1393,7 @@ index 3a9387e..018ef07 100644
          if (input_ids is None) ^ (inputs_embeds is not None):
              raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
  
-@@ -968,10 +1119,39 @@ class Qwen4ExpModel(HFQwen4ExpModel):
+@@ -969,10 +1120,39 @@ class Qwen4ExpModel(HFQwen4ExpModel):
                  video_grid_thw=video_grid_thw,
                  inputs_embeds=inputs_embeds,
                  attention_mask=attention_mask,
@@ -1254,7 +1434,7 @@ index 3a9387e..018ef07 100644
          if cp_size > 1:
              if not any(
                  getattr(module.forward, "_qwen4_qsa_ulysses", False) for module in self.language_model.modules()
-@@ -980,6 +1160,7 @@ class Qwen4ExpModel(HFQwen4ExpModel):
+@@ -981,6 +1161,7 @@ class Qwen4ExpModel(HFQwen4ExpModel):
              # Keep the global validity mask lightweight. The dedicated QSA forward
              # gathers only compressed block keys and the selected-token KV; passing
              # a mapping also prevents Transformers from constructing a local S^2 mask.
@@ -1262,7 +1442,7 @@ index 3a9387e..018ef07 100644
              full_validity = attention_mask
              if full_validity is None:
                  full_validity = torch.ones(inputs_embeds.shape[:2], dtype=torch.bool, device=inputs_embeds.device)
-@@ -1000,6 +1181,7 @@ class Qwen4ExpModel(HFQwen4ExpModel):
+@@ -1001,6 +1182,7 @@ class Qwen4ExpModel(HFQwen4ExpModel):
                  group=cp_group,
              )
              attention_mask = {
@@ -1270,7 +1450,7 @@ index 3a9387e..018ef07 100644
                  "full_attention": full_validity,
                  "linear_attention": attention_mask,
              }
-@@ -1018,14 +1200,14 @@ class Qwen4ExpModel(HFQwen4ExpModel):
+@@ -1019,14 +1201,14 @@ class Qwen4ExpModel(HFQwen4ExpModel):
              input_ids=None,
              position_ids=position_ids,
              attention_mask=attention_mask,
@@ -1287,7 +1467,7 @@ index 3a9387e..018ef07 100644
  
  
  def _shift_and_align_labels(labels, hidden_states, group, ignore_index=-100):
-@@ -1059,6 +1241,9 @@ class Qwen4ExpChunkedLMHead(nn.Linear):
+@@ -1060,6 +1242,9 @@ class Qwen4ExpChunkedLMHead(nn.Linear):
      """
  
      _fsdp_turbo_chunk_loss_head = True
@@ -1297,7 +1477,7 @@ index 3a9387e..018ef07 100644
  
      def __init__(self, hidden_size: int, vocab_size: int, kernel: Callable, loss_forward: Callable) -> None:
          super().__init__(hidden_size, vocab_size, bias=False)
-@@ -1073,6 +1258,7 @@ class Qwen4ExpChunkedLMHead(nn.Linear):
+@@ -1074,6 +1259,7 @@ class Qwen4ExpChunkedLMHead(nn.Linear):
          *,
          chunk_loss_labels: torch.Tensor | None = None,
          chunk_loss_size: int = 512,
@@ -1305,7 +1485,7 @@ index 3a9387e..018ef07 100644
      ) -> torch.Tensor:
          """Return logits, a local main-loss sum, or a globally normalized MTP loss."""
          group = None
-@@ -1097,12 +1283,37 @@ class Qwen4ExpChunkedLMHead(nn.Linear):
+@@ -1098,12 +1284,37 @@ class Qwen4ExpChunkedLMHead(nn.Linear):
              {"shift_labels": label_chunk, "alpha": alpha, "reduction": "sum", "ignore_index": -100}
              for label_chunk in torch.split(aligned_labels, chunk_loss_size, dim=1)
          ]
@@ -1344,9 +1524,9 @@ index 3a9387e..018ef07 100644
  @register_model("qwen4_exp")
  class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
      """Qwen4ExpForConditionalGeneration with fused modules and MTP support.
-@@ -1125,7 +1336,14 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
-         self.model = Qwen4ExpModel(config)
-         text_config = config.text_config
+@@ -1141,7 +1352,14 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+             print_rank(logger.info, f"MTP enabled: mtp_num_layers={mtp_num_layers}")
+
          self.enable_chunk_loss = getattr(text_config, "enable_chunk_loss", False)
 -        if self.enable_chunk_loss:
 +        self.sft_chunk_rows = getattr(text_config, "sft_chunk_rows", 0)
@@ -1360,7 +1540,7 @@ index 3a9387e..018ef07 100644
              # Do not pass Python callables through ``from_pretrained``.  Newer
              # Transformers versions forward unknown kwargs while constructing
              # the generation config, where a function cannot be JSON encoded.
-@@ -1141,7 +1359,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1157,7 +1375,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
                  text_config.hidden_size, text_config.vocab_size, chunk_loss_kernel, chunk_loss_forward
              )
          else:
@@ -1368,7 +1548,7 @@ index 3a9387e..018ef07 100644
 +            self.lm_head = Qwen4ExpMTPLMHead(text_config.hidden_size, text_config.vocab_size, bias=False)
          self.post_init()
  
-         text_config = getattr(config, "text_config", config)
+     def _compute_mtp_loss(self, hidden_states, **kwargs):
 @@ -1247,10 +1465,9 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
              loss=loss,
              aux_loss=aux_loss,
@@ -1471,28 +1651,28 @@ index 3a9387e..018ef07 100644
 +                )
          finally:
 -            handle.remove()
--
++            if handle is not None:
++                handle.remove()
+
 -        # can_return_tuple may return a plain tuple or the dataclass; normalize.
 -        if isinstance(result, Qwen4ExpCausalLMOutputWithPast):
 -            output = result
 -        elif isinstance(result, tuple):
 -            output = Qwen4ExpCausalLMOutputWithPast(*result)
 -        else:
--            return result
-+            if handle is not None:
-+                handle.remove()
- 
--        if not self.enable_mtp or labels is None:
 +        if not compute_mtp:
              return result
  
+-        if not self.enable_mtp or labels is None:
+-            return result
+-
 -        # Prefer output.hidden_states[-1] (full all-layer tuple); fall back to
 -        # the hook-captured last_hidden_state when capture_outputs failed.
 -        hidden_states = output.hidden_states[-1] if output.hidden_states else None
+-        if hidden_states is None:
+-            hidden_states = captured["last_hidden_state"]
 +        hidden_states = captured.get("hidden_states")
          if hidden_states is None:
--            hidden_states = captured["last_hidden_state"]
--        if hidden_states is None:
 -            print_rank(
 -                logger.warning,
 -                "[MTP] hidden_states is None after forward; skipping MTP loss. "
@@ -1559,10 +1739,10 @@ index 3a9387e..018ef07 100644
                  _weight=shared_weight,
              )
 diff --git a/fsdp_turbo/models/qwen/qwen3_5_moe/modeling_qwen3_5_moe.py b/fsdp_turbo/models/qwen/qwen3_5_moe/modeling_qwen3_5_moe.py
-index e23ae6b..43f5655 100644
+index 26c08a7..3f2a552 100644
 --- a/fsdp_turbo/models/qwen/qwen3_5_moe/modeling_qwen3_5_moe.py
 +++ b/fsdp_turbo/models/qwen/qwen3_5_moe/modeling_qwen3_5_moe.py
-@@ -130,6 +130,7 @@ class Qwen3_5MoeGatedDeltaNet(hf.Qwen3_5MoeGatedDeltaNet):
+@@ -132,6 +132,7 @@ class Qwen3_5MoeGatedDeltaNet(hf.Qwen3_5MoeGatedDeltaNet):
          **kwargs: Unpack[TransformersKwargs],
      ) -> torch.Tensor:
          """Compute one GDN layer, retaining HF Cache continuation semantics."""
@@ -1570,7 +1750,7 @@ index e23ae6b..43f5655 100644
          if self.cp_group is not None:
              return GatedDeltaNet.forward(
                  self,
-@@ -274,6 +275,7 @@ class Qwen3_5MoeAttention(hf.Qwen3_5MoeAttention):
+@@ -277,6 +278,7 @@ class Qwen3_5MoeAttention(hf.Qwen3_5MoeAttention):
          Without cumulative lengths the NPU adapter's ``1TND`` route uses native
          BSND, preserving the batch axis and returning sequence-major output.
          """
@@ -1578,7 +1758,25 @@ index e23ae6b..43f5655 100644
          if kwargs.get("position_ids") is not None and kwargs["position_ids"].ndim == 3:
              kwargs["position_ids"] = kwargs["position_ids"][0]
          input_shape = hidden_states.shape[:-1]
-@@ -690,8 +692,9 @@ class Qwen3_5MoeTextModel(hf.Qwen3_5MoeTextModel):
+@@ -604,7 +606,7 @@ class Qwen3_5MoeVisionModel(hf.Qwen3_5MoeVisionModel):
+
+     def __init__(self, config: Qwen3_5MoeVisionConfig) -> None:
+         super().__init__(config)
+-        self._rotary_takes_hidden_states = len(inspect.signature(self.rotary_pos_emb.forward).parameters) == 2
++        self._rotary_takes_hidden_states = len(inspect.signature(self.rotary_emb.forward).parameters) == 2
+         self.cp_group = None
+         self.merger = Qwen3_5MoeVisionPatchMerger(config, use_postshuffle_norm=False)
+         self.cp_group = None
+@@ -626,7 +628,7 @@ class Qwen3_5MoeVisionModel(hf.Qwen3_5MoeVisionModel):
+         hidden_states = self.patch_embed(hidden_states)
+         pos_embeds = (self.pos_embed(interp_indices) * interp_weights[:, :, None]).sum(1)
+         hidden_states = hidden_states + pos_embeds.to(hidden_states.dtype)
+-        position_embeddings = self.rotary_pos_emb(hidden_states, position_ids)
++        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
+         seq_len, _ = hidden_states.size()
+         hidden_states = hidden_states.reshape(seq_len, -1)
+@@ -693,8 +695,9 @@ class Qwen3_5MoeTextModel(hf.Qwen3_5MoeTextModel):
          use_cache: bool | None = None,
          cache_position: torch.LongTensor | None = None,
          **kwargs: Unpack[TransformersKwargs],
@@ -1589,7 +1787,7 @@ index e23ae6b..43f5655 100644
          if self.cp_group is not None:
              if past_key_values is not None or cache_position is not None or use_cache:
                  raise NotImplementedError("Qwen3.5 CP does not support KV cache.")
-@@ -722,7 +725,7 @@ class Qwen3_5MoeTextModel(hf.Qwen3_5MoeTextModel):
+@@ -725,7 +728,7 @@ class Qwen3_5MoeTextModel(hf.Qwen3_5MoeTextModel):
              input_ids=input_ids,
              attention_mask=attention_mask,
              position_ids=position_ids,
@@ -1598,7 +1796,7 @@ index e23ae6b..43f5655 100644
              inputs_embeds=inputs_embeds,
              use_cache=use_cache,
              cache_position=cache_position,
-@@ -816,6 +819,7 @@ class Qwen3_5MoeForConditionalGeneration(hf.Qwen3_5MoeForConditionalGeneration):
+@@ -820,6 +823,7 @@ class Qwen3_5MoeForConditionalGeneration(hf.Qwen3_5MoeForConditionalGeneration):
          **kwargs: Unpack[TransformersKwargs],
      ) -> tuple | hf.Qwen3_5MoeCausalLMOutputWithPast:
          """Compute multimodal outputs and the configured LM and router losses."""
@@ -1606,7 +1804,7 @@ index e23ae6b..43f5655 100644
          if self.cp_group is not None:
              if kwargs.get("output_router_logits", False):
                  raise NotImplementedError("Qwen3.5 CP with router auxiliary loss is not supported.")
-@@ -832,7 +836,7 @@ class Qwen3_5MoeForConditionalGeneration(hf.Qwen3_5MoeForConditionalGeneration):
+@@ -836,7 +840,7 @@ class Qwen3_5MoeForConditionalGeneration(hf.Qwen3_5MoeForConditionalGeneration):
              video_grid_thw=video_grid_thw,
              position_ids=position_ids,
              attention_mask=attention_mask,
@@ -1615,7 +1813,7 @@ index e23ae6b..43f5655 100644
              inputs_embeds=inputs_embeds,
              mm_token_type_ids=mm_token_type_ids,
              cache_position=cache_position,
-@@ -873,10 +877,9 @@ class Qwen3_5MoeForConditionalGeneration(hf.Qwen3_5MoeForConditionalGeneration):
+@@ -875,10 +879,9 @@ class Qwen3_5MoeForConditionalGeneration(hf.Qwen3_5MoeForConditionalGeneration):
              loss=loss,
              aux_loss=aux_loss,
              logits=logits,
@@ -1626,22 +1824,6 @@ index e23ae6b..43f5655 100644
 -            rope_deltas=outputs.rope_deltas,
              router_logits=outputs.router_logits,
          )
- 
-@@ -601,7 +601,7 @@ class Qwen3_5MoeVisionModel(hf.Qwen3_5MoeVisionModel):
- 
-     def __init__(self, config: Qwen3_5MoeVisionConfig) -> None:
-         super().__init__(config)
--        self._rotary_takes_hidden_states = len(inspect.signature(self.rotary_pos_emb.forward).parameters) == 2
-+        self._rotary_takes_hidden_states = len(inspect.signature(self.rotary_emb.forward).parameters) == 2
-         self.cp_group = None
-         self.merger = Qwen3_5MoeVisionPatchMerger(config, use_postshuffle_norm=False)
-         self.cp_group = None
-@@ -623,5 +623,5 @@ class Qwen3_5MoeVisionModel(hf.Qwen3_5MoeVisionModel):
-         hidden_states = self.patch_embed(hidden_states)
-         pos_embeds = (self.pos_embed(interp_indices) * interp_weights[:, :, None]).sum(1)
-         hidden_states = hidden_states + pos_embeds.to(hidden_states.dtype)
--        position_embeddings = self.rotary_pos_emb(hidden_states, position_ids)
-+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
  
 diff --git a/fsdp_turbo/models/qwen/qwen3_5_moe/qwen3_5.py b/fsdp_turbo/models/qwen/qwen3_5_moe/qwen3_5.py
 index 455ee17..7f66007 100644
@@ -1728,10 +1910,10 @@ index a86db17..a59ac1d 100644
 -    return Qwen3_5MoeModelOutputWithPast(**outputs, rope_deltas=self.rope_deltas)
 +    return Qwen3_5MoeBaseModelOutputWithPast(**outputs)
 diff --git a/fsdp_turbo/modules/gated_delta_net.py b/fsdp_turbo/modules/gated_delta_net.py
-index 319b111..291b23b 100644
+index e83c6cf..ed1b851 100644
 --- a/fsdp_turbo/modules/gated_delta_net.py
 +++ b/fsdp_turbo/modules/gated_delta_net.py
-@@ -371,7 +371,7 @@ class GatedDeltaNet(nn.Module):
+@@ -379,7 +379,7 @@ class GatedDeltaNet(nn.Module):
              g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
  
          head_repeats = local_num_v_heads // local_num_k_heads
@@ -1763,17 +1945,17 @@ index 5d20320..61afaad 100644
 +    output, state = kernel(q, k, v, g, beta, **kwargs)
      return (output.transpose(1, 2) if head_first else output), state
 diff --git a/fsdp_turbo/ops/config.py b/fsdp_turbo/ops/config.py
-index f459e1d..bfa7867 100644
+index 93ec86e..35982ef 100644
 --- a/fsdp_turbo/ops/config.py
 +++ b/fsdp_turbo/ops/config.py
-@@ -35,6 +35,7 @@ class OpsConfig:
+@@ -37,6 +37,7 @@ class OpsConfig:
      block_sparse_attention_tnd: Backend | None = None
      causal_flash_attention: Backend | None = None
      chunk_gated_delta_rule: Backend | None = None
 +    chunk_kda: Backend | None = None
+     chunk_loss: Backend | None = None
      clipped_swiglu: Backend | None = None
      compressor: Backend | None = None
-     csa_compress_regions: Backend | None = None
 diff --git a/fsdp_turbo/ops/fla_compat.py b/fsdp_turbo/ops/fla_compat.py
 new file mode 100644
 index 0000000..6c049e8
@@ -1842,7 +2024,7 @@ index 0000000..6c049e8
 +
 +    return chunk_gated_delta_rule
 diff --git a/fsdp_turbo/ops/kda/chunk_kda_ascendc.py b/fsdp_turbo/ops/kda/chunk_kda_ascendc.py
-index 0a23d54..f1fc393 100644
+index 3c266e4..f985d5f 100644
 --- a/fsdp_turbo/ops/kda/chunk_kda_ascendc.py
 +++ b/fsdp_turbo/ops/kda/chunk_kda_ascendc.py
 @@ -26,7 +26,7 @@ from functools import cache
@@ -1885,8 +2067,48 @@ index 0a23d54..f1fc393 100644
 
      cu = None if cu_seqlens is None else torch.tensor(cu_seqlens, dtype=torch.int64, device=q.device)
      indices = (
+diff --git a/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2_eager.py b/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2_eager.py
+index 4c782cd..89b71ba 100644
+--- a/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2_eager.py
++++ b/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2_eager.py
+@@ -142,11 +142,20 @@ def _candidate_mask(score, candidate_block_indices, candidate_block_length, bloc
+     valid = valid & (flat_indices >= 0) & (flat_indices < num_blocks)
+     mask = torch.zeros(batch_size * sequence_length, num_blocks + 1, dtype=torch.bool, device=score.device)
+     mask.scatter_(-1, flat_indices.long().masked_fill(~valid, num_blocks), True)
+-    return (
+-        mask[:, :num_blocks]
+-        .repeat_interleave(block_size, dim=-1)[:, :key_length]
+-        .reshape(batch_size, sequence_length, key_length)
+-    )
++    # Every block has the same width. Expand this fixed axis without materializing repeated indices.
++    blocks = mask[:, :num_blocks, None].expand(-1, -1, block_size)
++    return blocks.reshape(batch_size, sequence_length, num_blocks * block_size)[..., :key_length]
++
++
++@torch.no_grad()
++def _full_pool_scores(query, key, head_weights):
++    """Limit the per-head temporary without changing the key pool or tie order."""
++    key = key.float()
++    parts = []
++    for q, weights in zip(query.split(128, dim=1), head_weights.split(128, dim=1), strict=True):
++        dots = torch.einsum("bshd,btd->bsht", q.float(), key)
++        parts.append(dots.relu_().mul_(weights.float().unsqueeze(-1)).sum(dim=2))
++    return torch.cat(parts, dim=1)
+
+
+ def select_compressed_keys(
+@@ -222,8 +231,7 @@ def select_compressed_keys(
+             stable,
+             sort_by_position,
+         )
+-    score = torch.einsum("bshd,btd->bsht", query.float(), key.float())
+-    score = (score.relu_() * head_weights.float().unsqueeze(-1)).sum(dim=2)
++    score = _full_pool_scores(query, key, head_weights)
+     visible = (
+         ((torch.arange(1, sequence_length + 1, device=query.device) + (query_start or 0)) // compress_ratio)
+         .unsqueeze(0)
 diff --git a/fsdp_turbo/ops/triton/qsa_indexer.py b/fsdp_turbo/ops/triton/qsa_indexer.py
-index 2dc4746..d1318b9 100644
+index 1b4b849..0001a6f 100644
 --- a/fsdp_turbo/ops/triton/qsa_indexer.py
 +++ b/fsdp_turbo/ops/triton/qsa_indexer.py
 @@ -57,19 +57,19 @@ if _TRITON_AVAILABLE:
@@ -2010,21 +2232,21 @@ index 2dc4746..d1318b9 100644
          compress_ratio: tl.constexpr,
          BLOCK_T: tl.constexpr,
 diff --git a/fsdp_turbo/training/clip_grads.py b/fsdp_turbo/training/clip_grads.py
-index ee35bcf..e48e6ed 100644
+index 2c9224f..727e540 100644
 --- a/fsdp_turbo/training/clip_grads.py
 +++ b/fsdp_turbo/training/clip_grads.py
-@@ -123,6 +123,7 @@ def compute_grad_norm(
+@@ -162,6 +162,7 @@ def compute_grad_norm(
      parameters: Union[list, torch.Tensor],
      norm_type: Union[int, float] = 2.0,
      group: Optional[torch.distributed.ProcessGroup] = None,
 +    world_subgroups: tuple = (),
- ) -> float:
-     """Compute the total p-norm of gradients across parameters.
-
-@@ -169,6 +170,12 @@ def compute_grad_norm(
-             # create_graph makes grads require grad; detach stays read-only under autograd.
-             local_g = local_g.detach()
-         shard_groups = _get_shard_groups_if_dtensor(grad, group)
+     *,
+     return_tensor: bool = False,
+     clip_units: list[torch.Tensor] | None = None,
+@@ -224,6 +225,12 @@ def compute_grad_norm(
+             shard_groups = mesh_groups[key]
+         else:
+             shard_groups = _get_shard_groups_if_dtensor(grad, group)
 +        if (
 +            world_subgroups
 +            and len(shard_groups) == 1
@@ -2034,15 +2256,15 @@ index ee35bcf..e48e6ed 100644
          sig = tuple(id(g) for g in shard_groups)
          if local_g.device != dev:
              grouped_host_grads[sig].append(local_g)
-@@ -359,6 +366,8 @@ def clip_grad_norm(
-         return total_norm.item() if isinstance(total_norm, torch.Tensor) else float(total_norm)
+@@ -446,6 +453,8 @@ def clip_grad_norm(
 
      params = list(model.parameters())
--    total_norm = compute_grad_norm(params, norm_type, group=group)
+     units = [] if norm_type == 2.0 else None
+-    total_norm = compute_grad_norm(params, norm_type, group=group, clip_units=units)
 +    total_norm = compute_grad_norm(
-+        params, norm_type, group=group, world_subgroups=getattr(model, "_relax_norm_groups", ())
++        params, norm_type, group=group, world_subgroups=getattr(model, "_relax_norm_groups", ()), clip_units=units
 +    )
-     clip_grad_by_norm(params, max_norm, total_norm, keep_on_device=keep_on_device)
+     _scale_gradients(params, max_norm, total_norm, keep_on_device, units)
      return total_norm
 diff --git a/fsdp_turbo/training/manual_gc.py b/fsdp_turbo/training/manual_gc.py
 new file mode 100644
@@ -2095,7 +2317,7 @@ index 0000000..645e7f6
 +            gc.enable()
 +        self._active = False
 diff --git a/fsdp_turbo/training/trainer.py b/fsdp_turbo/training/trainer.py
-index 55a763c..2958eb2 100644
+index 428b700..68a7b4e 100644
 --- a/fsdp_turbo/training/trainer.py
 +++ b/fsdp_turbo/training/trainer.py
 @@ -15,7 +15,7 @@
@@ -2128,7 +2350,7 @@ index 55a763c..2958eb2 100644
              # Compute start epoch and skip batches from consumed_samples.
              sampler = getattr(self.dataloader, "sampler", None)
              length_balanced = isinstance(sampler, LengthBalancedDistributedSampler)
-@@ -294,6 +299,7 @@ class BaseTrainer:
+@@ -296,6 +301,7 @@ class BaseTrainer:
                          self._global_step += 1
                          self._on_log_step(loss, grad_norm, aux_loss, indexer_kl=synced.get("indexer_kl"))
                          self._on_checkpoint_step()
@@ -2157,31 +2379,31 @@ index 6e17395..245769e 100644
  
  
 diff --git a/fsdp_turbo/models/deepseek/deepseek_v4/adapter.py b/fsdp_turbo/models/deepseek/deepseek_v4/adapter.py
-index 1ba973fd2837d54a0f6ee2b181e12d4914ba8cc3..80935f52dcce313186f0aa6c7c70411b7205e227 100644
+index 92d09cffb5acce7f94bba0c4487b545251f47e4d..21e1653a2663120e9fc21c4e32ba8283f6592867 100644
 --- a/fsdp_turbo/models/deepseek/deepseek_v4/adapter.py
 +++ b/fsdp_turbo/models/deepseek/deepseek_v4/adapter.py
-@@ -40,7 +40,12 @@ from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4
- 
+@@ -42,7 +42,13 @@ from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4
+ from fsdp_turbo.ops.config import OpsConfig
  from fsdp_turbo.ops.registry import Backend
  
--from .modeling import DeepseekV4ForCausalLM
+-from .modeling import DeepseekV4ForCausalLM, DeepseekV4HashRouter
 +from .modeling import (
 +    DeepseekV4CSACompressor,
 +    DeepseekV4ForCausalLM,
 +    DeepseekV4HCACompressor,
++    DeepseekV4HashRouter,
 +    DeepseekV4Indexer,
 +)
  from .mtp import MultiTokenPredictionLayer
  
  # Reduced 4-layer / 16-expert training profile of DeepSeek-V4-Flash.
-@@ -304,13 +309,10 @@ def materialize_deepseek_v4_model(model: nn.Module, standard_deviation: float |
+@@ -262,12 +268,9 @@ def materialize_deepseek_v4_model(model: nn.Module, standard_deviation: float |
      from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
          ROPE_INIT_FUNCTIONS,
          DeepseekV4Attention,
 -        DeepseekV4CSACompressor,
          DeepseekV4Experts,
 -        DeepseekV4HCACompressor,
-         DeepseekV4HashRouter,
          DeepseekV4HyperConnection,
          DeepseekV4HyperHead,
 -        DeepseekV4Indexer,
@@ -2189,20 +2411,30 @@ index 1ba973fd2837d54a0f6ee2b181e12d4914ba8cc3..80935f52dcce313186f0aa6c7c70411b
          DeepseekV4TopKRouter,
      )
 diff --git a/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py b/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py
-index 94d5c1d6e2584edea01991acbd1d91c76305d063..be7146249be82b74bb8311cd8c7f540814e665bd 100755
+index 33bca735437f1f919f405992aa50cb61b74921b7..47ebf3c28bba73e4121408789ce62f22ff59bc57 100755
 --- a/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py
 +++ b/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py
-@@ -56,8 +56,6 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
+@@ -37,7 +37,7 @@ from torch import nn
+ from torch.distributed._functional_collectives import all_to_all_single_autograd
+ from torch.distributed.tensor import DTensor
+ from transformers import initialization as init
+-from transformers.masking_utils import create_sliding_window_causal_mask
++from transformers.masking_utils import create_compression_mask, create_sliding_window_causal_mask
+ from transformers.utils import can_return_tuple
+ from transformers.modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
+ from transformers.cache_utils import DynamicCache
+@@ -55,9 +55,7 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
      DeepseekV4RMSNorm as HFDeepseekV4RMSNorm,
      DeepseekV4UnweightedRMSNorm as HFDeepseekV4UnweightedRMSNorm,
      load_balancing_loss_func,
 -    DeepseekV4CSACompressor as HFDeepseekV4CSACompressor,
+     DeepseekV4HashRouter as HFDeepseekV4HashRouter,
 -    DeepseekV4HCACompressor as HFDeepseekV4HCACompressor,
      DeepseekV4DecoderLayer as HFDeepseekV4DecoderLayer,
      DeepseekV4HyperConnection as HFDeepseekV4HyperConnection,
      DeepseekV4Experts as HFDeepseekV4Experts,
-@@ -69,6 +67,19 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
-     eager_attention_forward,
+@@ -67,6 +65,19 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
+     DeepseekV4SparseMoeBlock as HFDeepseekV4SparseMoeBlock,
  )
  
 +try:
@@ -2221,138 +2453,8 @@ index 94d5c1d6e2584edea01991acbd1d91c76305d063..be7146249be82b74bb8311cd8c7f5408
  from fsdp_turbo.distributed.expert_parallel.dispatcher import (
      alltoall_combine,
      alltoall_dispatch,
-@@ -339,7 +350,7 @@ def _compress_training_key_value(
-         (key_value * gate.softmax(dim=2, dtype=torch.float32).to(key_value.dtype)).sum(dim=2)
-     )
-     positions = (torch.arange(compressed_length, device=compressed.device) * ratio).unsqueeze(0)
--    cos, sin = compressor.rotary_emb(compressed, position_ids=positions, layer_type=compressor.rope_layer_type)
-+    cos, sin = compressor.rotary_emb(compressed, position_ids=positions, layer_type=getattr(compressor, "rope_layer_type", "compress"))
-     return apply_rotary_pos_emb(compressed.unsqueeze(1), cos, sin)
- 
- 
-@@ -362,7 +373,7 @@ class _DeepseekV4QueryRMSNorm(HFDeepseekV4UnweightedRMSNorm):
-             with torch.inference_mode(False):
-                 scale = torch.ones(hidden_states.shape[-1], device=hidden_states.device, dtype=hidden_states.dtype)
-             self._unit_weight = scale
--        return rms_norm(hidden_states, scale, self.eps).to(hidden_states.dtype)
-+        return rms_norm(hidden_states, scale, getattr(self, "eps", getattr(self, "variance_epsilon", 1e-6))).to(hidden_states.dtype)
- 
- 
- class DeepseekV4RMSNorm(HFDeepseekV4RMSNorm):
-@@ -380,9 +391,9 @@ class DeepseekV4RMSNorm(HFDeepseekV4RMSNorm):
- class DeepseekV4Indexer(HFDeepseekV4Indexer):
-     """PR indexer parameters with LLM fused selection and trainable KL scores."""
- 
--    def __init__(self, config: DeepseekV4Config) -> None:
-+    def __init__(self, config: DeepseekV4Config, layer_idx: int = 0) -> None:
-         """Build stock projections and select the compressed-key RMSNorm path."""
--        super().__init__(config)
-+        super().__init__(config, layer_idx) if _DEEPSEEK_V4_UNIFIED_COMPRESSOR else super().__init__(config)
-         self.config = config
-         self.kv_norm = DeepseekV4RMSNorm(self.head_dim, config.rms_norm_eps)
- 
-@@ -403,7 +414,13 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
-             getattr(self.config, "ops", {}).get("lightning_indexer_v2", "eager") == "ascendc"
-             and hidden_states.device.type == "npu"
-         )
--        if kv_hidden_states is None and not fused and not return_scores and not return_indexer_inputs:
-+        if (
-+            not _DEEPSEEK_V4_UNIFIED_COMPRESSOR
-+            and kv_hidden_states is None
-+            and not fused
-+            and not return_scores
-+            and not return_indexer_inputs
-+        ):
-             return super().forward(hidden_states, q_residual, position_ids, past_key_values, layer_idx)
-         if past_key_values is not None:
-             raise ValueError("The migrated fused/loss indexer requires full-sequence training without KV cache.")
-@@ -413,7 +430,7 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
-         compressed = _compress_training_key_value(self, prefix, overlap=True)[:, 0]
-         batch, length = hidden_states.shape[:2]
-         query = self.q_b_proj(q_residual).view(batch, length, self.num_heads, self.head_dim).transpose(1, 2)
--        cos, sin = self.rotary_emb(hidden_states, position_ids=position_ids, layer_type=self.rope_layer_type)
-+        cos, sin = self.rotary_emb(hidden_states, position_ids=position_ids, layer_type=getattr(self, "rope_layer_type", "compress"))
-         query = apply_rotary_pos_emb(query, cos, sin).transpose(1, 2)
-         topk = min(self.index_topk, compressed.shape[1])
-         if fused or return_indexer_inputs:
-@@ -469,9 +486,9 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
- class DeepseekV4HCACompressor(HFDeepseekV4HCACompressor):
-     """Stock HCA with a mask-free full-sequence training output for sparse attention."""
- 
--    def __init__(self, config: DeepseekV4Config) -> None:
-+    def __init__(self, config: DeepseekV4Config, layer_idx: int = 0) -> None:
-         """Assemble the stock compressor with the model-owned RMSNorm path."""
--        super().__init__(config)
-+        super().__init__(config, layer_idx) if _DEEPSEEK_V4_UNIFIED_COMPRESSOR else super().__init__(config)
-         self.kv_norm = DeepseekV4RMSNorm(self.head_dim, config.rms_norm_eps)
- 
-     def forward(
-@@ -497,11 +514,11 @@ class DeepseekV4HCACompressor(HFDeepseekV4HCACompressor):
- class DeepseekV4CSACompressor(HFDeepseekV4CSACompressor):
-     """Stock CSA with direct indexer output for full-sequence sparse attention."""
- 
--    def __init__(self, config: DeepseekV4Config) -> None:
-+    def __init__(self, config: DeepseekV4Config, layer_idx: int = 0) -> None:
-         """Assemble compressor and indexer norms with shared operator dispatch."""
--        super().__init__(config)
-+        super().__init__(config, layer_idx) if _DEEPSEEK_V4_UNIFIED_COMPRESSOR else super().__init__(config)
-         self.kv_norm = DeepseekV4RMSNorm(self.head_dim, config.rms_norm_eps)
--        self.indexer = DeepseekV4Indexer(config)
-+        self.indexer = DeepseekV4Indexer(config, layer_idx)
- 
-     def forward(
-         self,
-@@ -680,9 +697,9 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
-         self.q_b_norm = _DeepseekV4QueryRMSNorm(eps=config.rms_norm_eps)
-         self.kv_norm = DeepseekV4RMSNorm(self.head_dim, config.rms_norm_eps)
-         if self.layer_type == "compressed_sparse_attention":
--            self.compressor = DeepseekV4CSACompressor(config)
-+            self.compressor = DeepseekV4CSACompressor(config, layer_idx)
-         elif self.layer_type == "heavily_compressed_attention":
--            self.compressor = DeepseekV4HCACompressor(config)
-+            self.compressor = DeepseekV4HCACompressor(config, layer_idx)
- 
-     def forward(
-         self,
-@@ -731,7 +748,13 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
-         )
-         positions_validated = kwargs.pop("_sparse_positions_validated", False)
-         shared_sliding_indices = kwargs.pop("_sparse_sliding_window_indices", None)
--        if cu_seqlens is None and not sparse_attention and not needs_loss and not fused_indexer:
-+        if (
-+            not _DEEPSEEK_V4_UNIFIED_COMPRESSOR
-+            and cu_seqlens is None
-+            and not sparse_attention
-+            and not needs_loss
-+            and not fused_indexer
-+        ):
-             return super().forward(
-                 hidden_states,
-                 position_embeddings,
-@@ -1133,7 +1156,7 @@ class DeepseekV4HyperConnection(HFDeepseekV4HyperConnection):
-             hc_mult=self.hc_mult,
-             num_iters=self.hc_sinkhorn_iters,
-             hc_eps=self.hc_eps,
--            norm_eps=self.input_norm.eps,
-+            norm_eps=getattr(self.input_norm, "eps", getattr(self.input_norm, "variance_epsilon", 1e-6)),
-         )
-         return post, comb, collapsed
- 
-diff --git a/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py b/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py
-index 636a78a..85c0053 100755
---- a/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py
-+++ b/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py
-@@ -37,7 +37,7 @@ import torch
- from torch import nn
- from torch.distributed._functional_collectives import all_to_all_single_autograd
- from torch.distributed.tensor import DTensor
--from transformers.masking_utils import create_sliding_window_causal_mask
-+from transformers.masking_utils import create_compression_mask, create_sliding_window_causal_mask
- from transformers.utils import can_return_tuple
- from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
- from transformers.modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
-@@ -108,6 +108,16 @@ from .context_parallel import deepseek_v4_cp_attention_forward
- from .context_parallel import AttentionPreprocess, ContextParallelPreprocess, prepare_context_parallel_positions
+@@ -102,6 +113,16 @@ from .tnd import TNDCompression, TNDMetadata
+ from .context_parallel import packed_metadata, packed_positions
  
  
 +def _prepare_turbo_rope_coefficients(cos: torch.Tensor, sin: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -2368,46 +2470,113 @@ index 636a78a..85c0053 100755
  def apply_rotary_pos_emb(
      x: torch.Tensor,
      cos: torch.Tensor,
-@@ -121,6 +131,7 @@ def apply_rotary_pos_emb(
+@@ -115,6 +136,7 @@ def apply_rotary_pos_emb(
+     Leading non-rotary channels remain unchanged; inverse rotates outputs back.
+     CP consumes contiguous BNSD. Other callers retain the BSND storage layout.
      """
-     if x.device.type != "npu":
-         return _stock_apply_rotary_pos_emb(x, cos, -sin if inverse else sin)
 +    cos, sin = _prepare_turbo_rope_coefficients(cos, sin)
      rotary_dim = 2 * cos.shape[-1]
-     rotated = rope(
-         x[..., -rotary_dim:].transpose(1, 2),
-@@ -134,6 +145,7 @@ def apply_rotary_pos_emb(
- 
+     if contiguous_bnsd and inverse:
+         rotated = rope(x[..., -rotary_dim:], cos.unsqueeze(1), sin.unsqueeze(1), interleaved=True, inverse=True)
+@@ -133,6 +155,7 @@ def apply_rotary_pos_emb(
+
  def _apply_partial_query_rope(query: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
      """Rotate the fresh RMSNorm output in place; its backward saves the pre-norm input."""
 +    cos, sin = _prepare_turbo_rope_coefficients(cos, sin)
      return partial_rope(query, cos[0], sin[0], inplace=True).transpose(1, 2)
- 
- 
-@@ -414,13 +426,7 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
-             getattr(self.config, "ops", {}).get("lightning_indexer_v2", "eager") == "ascendc"
-             and hidden_states.device.type == "npu"
-         )
--        if (
--            not _DEEPSEEK_V4_UNIFIED_COMPRESSOR
--            and kv_hidden_states is None
--            and not fused
--            and not return_scores
--            and not return_indexer_inputs
--        ):
-+        if kv_hidden_states is None and not fused and not return_scores and not return_indexer_inputs:
-             return super().forward(hidden_states, q_residual, position_ids, past_key_values, layer_idx)
+
+
+@@ -379,7 +402,7 @@ def _compress_training_key_value(
+         positions = (torch.arange(compressed_length, device=compressed.device) * ratio).unsqueeze(0)
+     compressed = compressor_module.kv_norm(compressed)
+     cos, sin = compressor_module.rotary_emb(
+-        compressed, position_ids=positions, layer_type=compressor_module.rope_layer_type
++        compressed, position_ids=positions, layer_type=getattr(compressor_module, "rope_layer_type", "compress")
+     )
+     return apply_rotary_pos_emb(compressed.unsqueeze(1), cos, sin)
+
+@@ -403,7 +426,7 @@ class _DeepseekV4QueryRMSNorm(HFDeepseekV4UnweightedRMSNorm):
+             with torch.inference_mode(False):
+                 scale = torch.ones(hidden_states.shape[-1], device=hidden_states.device, dtype=hidden_states.dtype)
+             self._unit_weight = scale
+-        return rms_norm(hidden_states, scale, self.eps).to(hidden_states.dtype)
++        return rms_norm(hidden_states, scale, getattr(self, "eps", getattr(self, "variance_epsilon", 1e-6))).to(hidden_states.dtype)
+
+
+ class DeepseekV4RMSNorm(HFDeepseekV4RMSNorm):
+@@ -417,9 +440,10 @@ class DeepseekV4RMSNorm(HFDeepseekV4RMSNorm):
+ class DeepseekV4Indexer(HFDeepseekV4Indexer):
+     """Compressed key selection and trainable KL scores."""
+
+-    def __init__(self, config: DeepseekV4Config) -> None:
++    def __init__(self, config: DeepseekV4Config, layer_idx: int = 0) -> None:
+         """Build stock projections and select the compressed-key RMSNorm path."""
+-        super().__init__(config)
++        super().__init__(config, layer_idx) if _DEEPSEEK_V4_UNIFIED_COMPRESSOR else super().__init__(config)
++        self.config = config
+         self.kv_norm = DeepseekV4RMSNorm(self.head_dim, config.rms_norm_eps)
+
+     def forward(
+@@ -436,6 +460,14 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
+         return_indexer_inputs: bool = False,
+     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+         """Select document-local keys via ops and keep KL gradients local to the indexer."""
++        # Transformers 5.26 passes (compression_mask, cache) in place of (past_key_values, layer_idx).
++        use_hf = (
++            isinstance(past_key_values, torch.Tensor)
++            if _DEEPSEEK_V4_UNIFIED_COMPRESSOR
++            else not getattr(self.config, "use_sparse_flash_attn", True)
++        )
++        if use_hf and kv_hidden_states is None and tnd is None and not return_scores and not return_indexer_inputs:
++            return super().forward(hidden_states, q_residual, position_ids, past_key_values, layer_idx)
          if past_key_values is not None:
-             raise ValueError("The migrated fused/loss indexer requires full-sequence training without KV cache.")
-@@ -501,6 +507,7 @@ class DeepseekV4HCACompressor(HFDeepseekV4HCACompressor):
-         *,
+             raise ValueError("DeepSeek-V4 indexer training does not support KV cache inputs.")
+         hidden_states, q_residual = hidden_states.detach(), q_residual.detach()
+@@ -443,7 +475,7 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
+         compressed = _compress_training_key_value(self, prefix, overlap=True, tnd=tnd)[:, 0]
+         batch, length = hidden_states.shape[:2]
+         query = self.q_b_proj(q_residual).view(batch, length, self.num_heads, self.head_dim).transpose(1, 2)
+-        cos, sin = self.rotary_emb(hidden_states, position_ids=position_ids, layer_type=self.rope_layer_type)
++        cos, sin = self.rotary_emb(hidden_states, position_ids=position_ids, layer_type=getattr(self, "rope_layer_type", "compress"))
+         query = apply_rotary_pos_emb(query, cos, sin).transpose(1, 2)
+         weights = (
+             self.scorer.weights_proj(hidden_states).float() * self.scorer.weights_scaling * self.scorer.softmax_scale
+@@ -489,9 +521,9 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
+ class DeepseekV4HCACompressor(HFDeepseekV4HCACompressor):
+     """Stock HCA with a mask-free full-sequence training output for sparse attention."""
+
+-    def __init__(self, config: DeepseekV4Config) -> None:
++    def __init__(self, config: DeepseekV4Config, layer_idx: int = 0) -> None:
+         """Assemble the stock compressor with the model-owned RMSNorm path."""
+-        super().__init__(config)
++        super().__init__(config, layer_idx) if _DEEPSEEK_V4_UNIFIED_COMPRESSOR else super().__init__(config)
+         self.kv_norm = DeepseekV4RMSNorm(self.head_dim, config.rms_norm_eps)
+
+     def forward(
+@@ -505,6 +537,7 @@ class DeepseekV4HCACompressor(HFDeepseekV4HCACompressor):
          kv_hidden_states: torch.Tensor | None = None,
+         tnd: TNDMetadata | None = None,
          return_indices: bool = False,
 +        **kwargs: object,
      ) -> tuple[torch.Tensor, torch.Tensor | None]:
          """Return stock KV/mask or sparse KV/None, compressing kv_hidden_states when supplied by CP."""
          if not return_indices:
-@@ -532,6 +539,7 @@ class DeepseekV4CSACompressor(HFDeepseekV4CSACompressor):
+@@ -518,11 +551,11 @@ class DeepseekV4HCACompressor(HFDeepseekV4HCACompressor):
+ class DeepseekV4CSACompressor(HFDeepseekV4CSACompressor):
+     """Stock CSA with direct indexer output for full-sequence sparse attention."""
+
+-    def __init__(self, config: DeepseekV4Config) -> None:
++    def __init__(self, config: DeepseekV4Config, layer_idx: int = 0) -> None:
+         """Assemble compressor and indexer norms with shared operator dispatch."""
+-        super().__init__(config)
++        super().__init__(config, layer_idx) if _DEEPSEEK_V4_UNIFIED_COMPRESSOR else super().__init__(config)
+         self.kv_norm = DeepseekV4RMSNorm(self.head_dim, config.rms_norm_eps)
+-        self.indexer = DeepseekV4Indexer(config)
++        self.indexer = DeepseekV4Indexer(config, layer_idx)
+
+     def forward(
+         self,
+@@ -537,6 +570,7 @@ class DeepseekV4CSACompressor(HFDeepseekV4CSACompressor):
          return_indices: bool = False,
          return_scores: bool = False,
          return_indexer_inputs: bool = False,
@@ -2415,34 +2584,55 @@ index 636a78a..85c0053 100755
      ) -> (
          tuple[torch.Tensor, torch.Tensor]
          | tuple[
-@@ -748,19 +756,16 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
-         )
-         positions_validated = kwargs.pop("_sparse_positions_validated", False)
+@@ -743,9 +777,9 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
+         self.q_b_norm = _DeepseekV4QueryRMSNorm(eps=config.rms_norm_eps)
+         self.kv_norm = DeepseekV4RMSNorm(self.head_dim, config.rms_norm_eps)
+         if self.layer_type == "compressed_sparse_attention":
+-            self.compressor = DeepseekV4CSACompressor(config)
++            self.compressor = DeepseekV4CSACompressor(config, layer_idx)
+         elif self.layer_type == "heavily_compressed_attention":
+-            self.compressor = DeepseekV4HCACompressor(config)
++            self.compressor = DeepseekV4HCACompressor(config, layer_idx)
+
+     def forward(
+         self,
+@@ -770,6 +804,11 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
+         """
          shared_sliding_indices = kwargs.pop("_sparse_sliding_window_indices", None)
--        if (
--            not _DEEPSEEK_V4_UNIFIED_COMPRESSOR
--            and cu_seqlens is None
--            and not sparse_attention
--            and not needs_loss
--            and not fused_indexer
--        ):
-+        if cu_seqlens is None and not sparse_attention and not needs_loss and not fused_indexer:
-+            # Keep the ordinary eager path on the HF 5.26 attention contract.
-+            # Remove the alias before forwarding so cache is not passed twice.
+         loss_context = kwargs.pop("attention_indexer_loss", None)
++        if self.cp_group is None and cu_seqlens is None and not train_indexer and not getattr(
++            self.config, "use_sparse_flash_attn", True
++        ):
 +            cache = kwargs.pop("cache", past_key_values)
-             return super().forward(
-                 hidden_states,
-                 position_embeddings,
-                 position_ids,
-                 attention_mask,
--                past_key_values,
-+                cache,
-                 **kwargs,
-             )
-         if past_key_values is not None and past_key_values.get_seq_length() > 0:
-@@ -1311,24 +1316,37 @@ class DeepseekV4Model(HFDeepseekV4Model):
-             past_key_values = DynamicCache(config=self.config)
-         if inputs_embeds is None:
++            return super().forward(hidden_states, position_embeddings, position_ids, attention_mask, cache, **kwargs)
+         has_cache = past_key_values is not None and past_key_values.get_seq_length() > 0
+         if tnd_metadata is not None:
+             cu_seqlens = tnd_metadata.q
+@@ -1191,7 +1230,7 @@ class DeepseekV4HyperConnection(HFDeepseekV4HyperConnection):
+             hc_mult=self.hc_mult,
+             num_iters=self.hc_sinkhorn_iters,
+             hc_eps=self.hc_eps,
+-            norm_eps=self.input_norm.eps,
++            norm_eps=getattr(self.input_norm, "eps", getattr(self.input_norm, "variance_epsilon", 1e-6)),
+         )
+         return post, comb, collapsed
+
+@@ -1312,7 +1351,11 @@ class DeepseekV4Model(HFDeepseekV4Model):
+             local_positions, documents = packed_positions(source, cu_seqlens)
+             if position_ids is None:
+                 position_ids = local_positions
+-        elif source is not None and getattr(self, "_fsdp_turbo_context_parallel", None) is None:
++        elif (
++            source is not None
++            and getattr(self, "_fsdp_turbo_context_parallel", None) is None
++            and (getattr(self.config, "use_sparse_flash_attn", True) or kwargs.get("train_indexer"))
++        ):
+             batch_size, sequence_length = source.shape[:2]
+             position_ids = _validated_sparse_position_ids(position_ids, batch_size, sequence_length, source.device)
+             kwargs["share_query_rope_coefficients"] = True
+@@ -1378,23 +1421,37 @@ class DeepseekV4Model(HFDeepseekV4Model):
+             inputs_embeds = mtp_token_embeddings[:, : input_ids.shape[1]]
+         elif inputs_embeds is None:
              inputs_embeds = self.embed_tokens(input_ids)
 +        if isinstance(attention_mask, dict):
 +            # Callers such as generation may already provide both mask types.
@@ -2465,8 +2655,7 @@ index 636a78a..85c0053 100755
 +            }
 +
          if position_ids is None:
--            past_seen = past_key_values.get_seq_length() if past_key_values is not None else 0
--            position_ids = (torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen).unsqueeze(0)
+-            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
 -        causal_mask = (
 -            None
 -            if cu_seqlens is not None
@@ -2495,7 +2684,7 @@ index 636a78a..85c0053 100755
          hidden_states = inputs_embeds.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
          position_embeddings = {
              name: self.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type=name)
-@@ -1339,7 +1357,7 @@ class DeepseekV4Model(HFDeepseekV4Model):
+@@ -1405,7 +1462,7 @@ class DeepseekV4Model(HFDeepseekV4Model):
                  hidden_states,
                  position_embeddings=position_embeddings,
                  position_ids=position_ids,
@@ -2504,7 +2693,7 @@ index 636a78a..85c0053 100755
                  input_ids=input_ids,
                  past_key_values=past_key_values,
                  cu_seqlens=cu_seqlens,
-@@ -1688,23 +1706,32 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
+@@ -1753,23 +1810,32 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
          if self.mtp.layers:
              cp_group = self.mtp.cp_group
              uses_cp = cp_group is not None and torch.distributed.get_world_size(cp_group) > 1
@@ -2513,7 +2702,7 @@ index 636a78a..85c0053 100755
 -                position_ids = torch.arange(start, start + hidden.shape[1], device=hidden.device).unsqueeze(0)
              # The PR CP installer prepares global masks from local 2D inputs.
              mask = attention_mask
-             if not uses_cp:
+-            if not uses_cp and attention_mask is not None:
 -                mask = (
 -                    next(iter(attention_mask.values()))
 -                    if isinstance(attention_mask, dict)
@@ -2525,6 +2714,7 @@ index 636a78a..85c0053 100755
 -                        position_ids=position_ids,
 -                    )
 -                )
++            if not uses_cp:
 +                if isinstance(attention_mask, dict):
 +                    mask = attention_mask
 +                else:

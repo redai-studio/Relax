@@ -85,6 +85,65 @@ def test_reasoning_mask_preserves_legacy_resume_but_rejects_policy_changes(tmp_p
         restore_data_state(args, dataset(), 1, 13)
 
 
+@pytest.mark.parametrize("source", ["root", "step", "alias"])
+def test_turbo_sft_resume_checks_the_effective_skip_limit(tmp_path, source):
+    from relax.backends.fsdp_turbo.turbo_config_utils import resolve_sft_sample_limit
+
+    args, original = config(tmp_path), dataset()
+    args.train_backend = "fsdp_turbo"
+    if source != "root":
+        step = tmp_path / "0"
+        step.mkdir()
+        (step / ".metadata").touch()
+        (step / "latest_checkpointed_iteration.txt").write_text("0")
+        if source == "alias":
+            alias = tmp_path / "other" / "latest"
+            alias.parent.mkdir()
+            alias.symlink_to(step, target_is_directory=True)
+            step = alias
+        args.load = str(step)
+    args.turbo_config = "{}"
+    args.max_tokens_per_gpu = 8192
+    args.context_parallel_size = 1
+    args.sft_oversize_strategy = "skip"
+    samples, _ = original.get_batch(4)
+    save_data_state(args, original, 1, 13, samples)
+    # Legacy recipes keep their cursor even with a smaller rollout context.
+    args.rollout_max_context_len = 4096
+    args.sft_max_sample_length = resolve_sft_sample_limit(args)
+    restore_data_state(args, dataset(), 1, 13)
+
+    def set_limit(cp, limit=32768):
+        args.context_parallel_size = cp
+        args.turbo_config = json.dumps(
+            {
+                "relax_performance": {"sft_limit_to_max_seq_length": True},
+                "distributed": {"kv_allgather_parallel_size": cp},
+                "data": {"max_seq_length": limit},
+            }
+        )
+        args.sft_max_sample_length = resolve_sft_sample_limit(args)
+
+    # A legacy cursor did not record CP, so it cannot certify an opt-in limit.
+    set_limit(4)
+    with pytest.raises(ValueError, match="configuration"):
+        restore_data_state(args, dataset(), 1, 13)
+    save_data_state(args, original, 1, 13, samples)
+    if source == "alias":
+        other = config(tmp_path / "other")
+        other.seed += 1
+        save_data_state(other, original, 1, 13, samples)
+    # CP8 keeps the 32K limit. CP2 would skip a 20K row even with the same per-rank budget.
+    set_limit(8)
+    restore_data_state(args, dataset(), 1, 13)
+    set_limit(2)
+    with pytest.raises(ValueError, match="configuration"):
+        restore_data_state(args, dataset(), 1, 13)
+    set_limit(4, 16384)
+    with pytest.raises(ValueError, match="configuration"):
+        restore_data_state(args, dataset(), 1, 13)
+
+
 @pytest.mark.parametrize("key,value", [("position", 14), ("epoch", -1), ("next_step", 9), ("version", 0)])
 def test_corrupt_cursor_is_not_silently_replayed(tmp_path, key, value):
     args, original = config(tmp_path), dataset()
