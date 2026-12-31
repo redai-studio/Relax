@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -17,6 +16,8 @@ import numpy as np
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from relax.utils.types import Sample
 
 

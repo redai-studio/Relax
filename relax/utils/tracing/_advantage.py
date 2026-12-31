@@ -7,7 +7,6 @@ from __future__ import annotations
 import atexit
 import math
 import os
-from collections.abc import Callable
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -16,7 +15,7 @@ from relax.utils.tracing._sample_data import _export_id
 
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from tensordict import TensorDict
     from torch import Tensor

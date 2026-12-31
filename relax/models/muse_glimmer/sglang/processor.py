@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import math
 import os
-from typing import Optional
 
 import numpy as np
 import sglang.srt.configs.muse_glimmer  # noqa: F401
@@ -150,8 +149,8 @@ class MuseGlimmerVideoProcessor:
         self,
         total_frames: int,
         avg_fps: float,
-        num_frames: Optional[int] = None,
-        fps: Optional[float] = None,
+        num_frames: int | None = None,
+        fps: float | None = None,
     ) -> tuple[list[int], list[float]]:
         """Uniformly sample an even multiple of ``temporal_patch_size`` frames."""
         sampling_fps = float(fps if fps is not None else self.fps)
@@ -168,12 +167,12 @@ class MuseGlimmerVideoProcessor:
     def preprocess_video(
         self,
         video,
-        num_frames: Optional[int] = None,
-        fps: Optional[float] = None,
-        max_video_frame_tokens: Optional[int] = None,
-        video_compression_ratio: Optional[int] = None,
+        num_frames: int | None = None,
+        fps: float | None = None,
+        max_video_frame_tokens: int | None = None,
+        video_compression_ratio: int | None = None,
         video_metadata=None,
-        do_sample_frames: Optional[bool] = None,
+        do_sample_frames: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, list[float]]:
         """Decode (if wrapper/path), resize, normalize, and temporally patchify one video.
 
@@ -358,7 +357,7 @@ class MuseGlimmerVideoProcessor:
         return pixel_values_videos, video_grid_thw, group_timestamps
 
 
-def _load_video_processor_kwargs(model_path: str, revision: Optional[str]) -> dict:
+def _load_video_processor_kwargs(model_path: str, revision: str | None) -> dict:
     """Read ``video_processor`` from ``processor_config.json`` with ``config.json`` vcr fallback."""
     local = os.path.join(model_path, PROCESSOR_CONFIG_NAME)
     config_file = local if os.path.isfile(local) else cached_file(model_path, PROCESSOR_CONFIG_NAME, revision=revision)
@@ -533,7 +532,7 @@ class MuseGlimmerMultimodalProcessor(_UpstreamMuseGlimmerMultimodalProcessor):
         self,
         original_ids: list[int],
         counts: list[int],
-        placeholder_token_id: Optional[int],
+        placeholder_token_id: int | None,
     ) -> list[int]:
         if placeholder_token_id is None:
             raise ValueError("placeholder_token_id is not set for Muse Glimmer")

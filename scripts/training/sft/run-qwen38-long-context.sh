@@ -11,6 +11,15 @@ export RELAX="${RELAX_ROOT}"
 # Training choices are independent of the sequence-length preset.
 export MTP_NUM_LAYERS="${MTP_NUM_LAYERS:-1}"
 export OPTIMIZER="${OPTIMIZER:-adam}"
+case "${PRECISION:-}" in
+    "") ;;
+    bf16|fp8-hybrid)
+        [[ "${USE_MXFP8:-0}" == 0 ]] || { echo "PRECISION=${PRECISION} conflicts with USE_MXFP8" >&2; exit 2; } ;;
+    mxfp8)
+        [[ "${USE_MXFP8:-1}" == 1 ]] || { echo 'PRECISION=mxfp8 conflicts with USE_MXFP8' >&2; exit 2; }
+        USE_MXFP8=1 ;;
+    *) echo 'PRECISION must be bf16, mxfp8 or fp8-hybrid' >&2; exit 2 ;;
+esac
 export USE_MXFP8="${USE_MXFP8:-0}"
 export FP8_PARAM_GATHER="${FP8_PARAM_GATHER:-0}"
 case "${MTP_NUM_LAYERS}" in 0|1) ;; *) echo 'MTP_NUM_LAYERS must be 0 or 1' >&2; exit 2 ;; esac
@@ -25,9 +34,13 @@ case "${QWEN_LONG_CONTEXT_MODEL}" in
     qwen4) source "${RELAX_ROOT}/scripts/models/qwen4-35B-A3B.sh" ;;
     *) echo 'QWEN_LONG_CONTEXT_MODEL must be qwen38 or qwen4' >&2; exit 2 ;;
 esac
-# Checkpoint paths must agree with the recipe's saved configuration.
+use_chunk_preset=1
 for arg in "$@"; do
     case "${arg}" in
+        --log-probs-chunk-size|--log-probs-chunk-size=*) use_chunk_preset=0 ;;
+        --sft-logits-chunk-size|--sft-logits-chunk-size=*)
+            echo 'Replace --sft-logits-chunk-size with --log-probs-chunk-size' >&2
+            exit 2 ;;
         --load|--load=*|--save|--save=*)
             echo 'Use SAVE_DIR, EXP_NAME and SAVE_INTERVAL instead of --load/--save' >&2
             exit 2 ;;
@@ -38,15 +51,12 @@ if [[ "${QWEN_LONG_CONTEXT_MODEL}" == qwen4 ]]; then
     CONTEXT_LENGTH="${CONTEXT_LENGTH:-128k}"
     default_backend_profile=mok-bf16-ddp
 fi
-if [[ -z "${QWEN38_BACKEND_PROFILE:-}" && "${RESUME:-0}" == 1 &&
-      -n "${SAVE_DIR:-}" && -n "${EXP_NAME:-}" ]]; then
-    resume_manifest="${LOAD_DIR:-${SAVE_DIR}/${EXP_NAME}}/recipe-config.json"
-    if [[ -f "${resume_manifest}" ]]; then
-        default_backend_profile=$(python3 -c \
-            'import json, sys; print(json.load(sys.stdin).get("profile", {}).get("backend_profile", "native"))' < "${resume_manifest}")
-    fi
-fi
 export QWEN38_BACKEND_PROFILE="${QWEN38_BACKEND_PROFILE:-${default_backend_profile}}"
+if [[ "${PRECISION:-}" == fp8-hybrid && ( "${QWEN38_BACKEND_PROFILE}" != mok-bf16-ddp ||
+      "${RELAX_SKIP_NONFINITE_GRAD:-0}" != 0 || "${PARAM_STORAGE:-bf16}" != bf16 ) ]]; then
+    echo 'fp8-hybrid requires Qwen4 MoK DDP with BF16 parameters and RELAX_SKIP_NONFINITE_GRAD=0' >&2
+    exit 2
+fi
 case "${QWEN38_BACKEND_PROFILE}" in
     native)
         [[ "${QWEN_LONG_CONTEXT_MODEL}" != qwen4 ]] || { echo 'Qwen4 requires a MoK BF16 profile' >&2; exit 2; }
@@ -97,32 +107,8 @@ prefetch_args=(--sft-prefetch-num-workers 16)
 max_in_flight_steps=4
 default_blas_threads=24
 if [[ "${QWEN_LONG_CONTEXT_MODEL}:${QWEN38_BACKEND_PROFILE}:${CONTEXT_LENGTH}" == qwen4:mok-bf16-ddp:256k ]]; then
-    prefetch_workers=64; prefetch_buffer=128; prefetch_chunk=64; max_in_flight_steps=8
-    if [[ "${RESUME:-0}" == 1 ]]; then
-        # Resume with the defaults recorded by the original recipe.
-        prefetch_defaults=$(python3 - "${LOAD_DIR:-${SAVE_DIR}/${EXP_NAME}}/recipe-config.json" "${RELAX_ROOT}" <<'PYPREFETCH'
-import json
-import sys
-
-sys.path.insert(0, sys.argv[2])
-from scripts.tools.qwen38_recipe_identity import build_profile_identity
-
-saved = json.load(open(sys.argv[1]))
-argv = saved["profile"]["argv"]
-extra = build_profile_identity({}, saved.get("extra_args", []))["argv"]
-if extra and argv[-len(extra):] == extra:
-    argv = argv[:-len(extra)]
-options = ("num-workers", "buffer-size", "chunk-size")
-values = [argv[argv.index(f"--sft-prefetch-{key}") + 1] if f"--sft-prefetch-{key}" in argv else "-" for key in options]
-values.append(argv[argv.index("--sft-max-in-flight-steps") + 1])
-print(" ".join(values))
-PYPREFETCH
-        )
-        read -r prefetch_workers prefetch_buffer prefetch_chunk max_in_flight_steps <<< "${prefetch_defaults}"
-    fi
-    prefetch_args=(--sft-prefetch-num-workers "${prefetch_workers}")
-    if [[ "${prefetch_buffer}" != - ]]; then prefetch_args+=(--sft-prefetch-buffer-size "${prefetch_buffer}"); fi
-    if [[ "${prefetch_chunk}" != - ]]; then prefetch_args+=(--sft-prefetch-chunk-size "${prefetch_chunk}"); fi
+    prefetch_args=(--sft-prefetch-num-workers 64 --sft-prefetch-buffer-size 128 --sft-prefetch-chunk-size 64)
+    max_in_flight_steps=8
     default_blas_threads=1
 fi
 if [[ "${QWEN38_BACKEND_PROFILE}" != native ]]; then
@@ -256,9 +242,15 @@ export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 export RELAX_SKIP_CLUSTER_CLEANUP="${RELAX_SKIP_CLUSTER_CLEANUP:-1}"
 export EXP_NAME="${EXP_NAME:-${QWEN_LONG_CONTEXT_MODEL}-${CONTEXT_LENGTH}-32gpu}"
 export PROJECT_NAME="${PROJECT_NAME:-${default_project}}"
-export LOAD_DIR="${LOAD_DIR:-${SAVE_DIR}/${EXP_NAME}}"
-if [[ "${RESUME:-0}" != 1 && "${LOAD_DIR}" != "${SAVE_DIR}/${EXP_NAME}" ]]; then
-    echo 'A separate LOAD_DIR requires RESUME=1' >&2; exit 2
+run_dir="${SAVE_DIR}/${EXP_NAME}"
+if [[ "${RESUME:-0}" == 1 ]]; then
+    LOAD_DIR="${LOAD_DIR:-${run_dir}}"
+    [[ -f "${LOAD_DIR}/latest_checkpointed_iteration.txt" ]] || { echo "No checkpoint in ${LOAD_DIR}" >&2; exit 2; }
+elif [[ -n "${LOAD_DIR:-}" ]]; then
+    echo 'LOAD_DIR requires RESUME=1' >&2; exit 2
+fi
+if [[ -f "${run_dir}/latest_checkpointed_iteration.txt" && ! "${LOAD_DIR:-}" -ef "${run_dir}" ]]; then
+    echo "Checkpoint already exists in ${run_dir}. Set RESUME=1 or choose a new EXP_NAME." >&2; exit 2
 fi
 now=$(date "+%Y%m%d-%H%M%S")
 export SUBMISSION_ID="${SUBMISSION_ID:-${EXP_NAME}-${now}-$$}"
@@ -329,7 +321,7 @@ ENV_ARGS=(
     # Recompute HC intermediates for long inputs and output heads.
     "RELAX_QWEN38_HC_RECOMPUTE=${RELAX_QWEN38_HC_RECOMPUTE:-1}"
     "RELAX_QWEN38_HC_OUTER_BYPASS_MAX_LOCAL_ROWS=${RELAX_QWEN38_HC_OUTER_BYPASS_MAX_LOCAL_ROWS:-65536}"
-    "RELAX_SFT_SELECTIVE_LOGITS=${RELAX_SFT_SELECTIVE_LOGITS:-1}"
+    "RELAX_SELECTIVE_LOGITS=${RELAX_SELECTIVE_LOGITS:-1}"
     RELAX_QWEN38_QSA_TP_SELECTOR=1
     RELAX_QWEN38_QSA_FUSED_SELECTOR=0
     RELAX_QWEN38_QSA_GROUPED_BACKWARD_WARPS=4
@@ -395,7 +387,7 @@ if [[ "${QWEN38_BACKEND_PROFILE}" == qwen38-length ]]; then
         "RELAX_STRAGGLER_PROFILER=${RELAX_STRAGGLER_PROFILER:-${default_straggler}}"
         "RELAX_STRAGGLER_LEVEL=${RELAX_STRAGGLER_LEVEL:-2}"
         "RELAX_STRAGGLER_REPORT_INTERVAL=${RELAX_STRAGGLER_REPORT_INTERVAL:-2}"
-        "RELAX_STRAGGLER_TRACE_DIR=${RELAX_STRAGGLER_TRACE_DIR:-${SAVE_DIR}/${EXP_NAME}/straggler}")
+        "RELAX_STRAGGLER_TRACE_DIR=${RELAX_STRAGGLER_TRACE_DIR:-${run_dir}/straggler}")
     if (( CP_SIZE > 1 )); then ENV_ARGS+=(RELAX_QSA_EXACT_FRESH_MODE=ordinal-full); fi
     if [[ "${CONTEXT_LENGTH}" == 128k ]]; then
         ENV_ARGS+=(EP_DISABLE_GIN=1 NCCL_CUMEM_ENABLE=1 DEEPEP_V2_MAX_TOKENS_PER_RANK=65536
@@ -461,7 +453,6 @@ PARALLEL_ARGS=(
     --colocate
     --no-rope-fusion
     --sft-chunked-logits
-    --sft-logits-chunk-size "${logits_chunk_size}"
     --recompute-granularity full
     --recompute-method uniform
     --recompute-num-layers 2
@@ -469,6 +460,7 @@ PARALLEL_ARGS=(
     --empty-unused-memory-level 0
 )
 
+if (( use_chunk_preset )); then PARALLEL_ARGS+=(--log-probs-chunk-size "${logits_chunk_size}"); fi
 if (( TP_SIZE > 1 )); then PARALLEL_ARGS+=(--sequence-parallel); fi
 if [[ "${QWEN38_BACKEND_PROFILE}" == native ]]; then
     PARALLEL_ARGS+=(--moe-flex-dispatcher-backend hybridep)
@@ -500,11 +492,6 @@ else
 fi
 
 # Relax takes an integer interval and always saves on the final step.
-SAVE_INTERVAL="${SAVE_INTERVAL:-none}"
-SAVE_ARGS=()
-if [[ "${SAVE_INTERVAL}" != none ]]; then
-    SAVE_ARGS=(--save "${SAVE_DIR}/${EXP_NAME}" --save-interval "${SAVE_INTERVAL}")
-fi
 EVAL_ARGS=()
 EVAL_SIZE="${EVAL_SIZE:-${default_eval}}"
 if [[ "${EVAL_SIZE}" != none ]]; then
@@ -519,10 +506,14 @@ CKPT_ARGS=(
     --ref-load "${MODEL_DIR}"
     --megatron-to-hf-mode bridge
     --num-rollout "${NUM_STEPS:-200}"
-    --load "${LOAD_DIR}"
-    "${SAVE_ARGS[@]}"
     --ckpt-format "${CKPT_FORMAT}"
 )
+if [[ "${RESUME:-0}" == 1 ]]; then
+    CKPT_ARGS+=(--load "${LOAD_DIR}" --use-checkpoint-opt_param-scheduler)
+fi
+if [[ "${SAVE_INTERVAL:-none}" != none ]]; then
+    CKPT_ARGS+=(--save "${run_dir}" --save-interval "${SAVE_INTERVAL}")
+fi
 if [[ "${QWEN38_BACKEND_PROFILE}" != qwen38-length || "${CONTEXT_LENGTH}" != 128k ]]; then
     CKPT_ARGS+=(--max-actor-ckpt-to-keep 2)
 fi
@@ -644,6 +635,13 @@ if [[ "${USE_MXFP8}" == 1 ]]; then
         --fp8-format e4m3
         --fp8-recipe mxfp8
     )
+elif [[ "${PRECISION:-}" == fp8-hybrid ]]; then
+    MISC_ARGS+=(
+        --fp8-format hybrid
+        --fp8-recipe tensorwise
+        --fp8-target-modules attention routed-experts
+        --mok-fp8-optimized
+    )
 fi
 if [[ "${FP8_PARAM_GATHER}" == 1 ]]; then
     MISC_ARGS+=(
@@ -668,7 +666,6 @@ METRICS_ARGS=(
 )
 
 if [[ "${USE_CLEARML:-0}" == 1 ]]; then METRICS_ARGS+=(--use-clearml); fi
-if [[ "${RESUME:-0}" == 1 ]]; then CKPT_ARGS+=(--use-checkpoint-opt_param-scheduler); fi
 
 TRAIN_ARGS=(
     --resource '{"sft":[1,0],"actor":[1,32]}'
@@ -687,51 +684,6 @@ TRAIN_ARGS=(
     "${METRICS_ARGS[@]}"
     "$@"
 )
-
-# MoK profiles record their semantic argv and selected feature flags.
-# Output locations and the requested checkpoint step may differ on resume.
-export QWEN38_PROFILE_IDENTITY_JSON='{}'
-if [[ "${QWEN38_BACKEND_PROFILE}" != native || "${MTP_NUM_LAYERS}" != 1 ||
-      "${OPTIMIZER}" != adam || "${USE_MXFP8}" != 0 || "${FP8_PARAM_GATHER}" != 0 ]]; then
-    QWEN38_PROFILE_IDENTITY_JSON=$(python3 - "${TRAIN_ENV_JSON}" "${TRAIN_ARGS[@]}" <<'PYPROFILE'
-import json
-import os
-import sys
-
-from scripts.tools.qwen38_recipe_identity import build_profile_identity
-
-profile = build_profile_identity(json.loads(sys.argv[1]), sys.argv[2:])
-profile["backend_profile"] = os.environ["QWEN38_BACKEND_PROFILE"]
-print(json.dumps(profile))
-PYPROFILE
-    )
-    export QWEN38_PROFILE_IDENTITY_JSON
-fi
-
-# Keep data semantics and parallel/optimizer settings consistent on resume.
-# This is a recipe check; checkpoint loading and data-position recovery remain native.
-python3 "${RELAX_ROOT}/scripts/tools/qwen38_recipe_identity.py" check "${SAVE_DIR}/${EXP_NAME}" "${RESUME:-0}" "${DRY_RUN:-0}" \
-    "${CONTEXT_LENGTH}" "${MODEL_DIR}" "${DATA_DIR}" "${SEQ_LENGTH}" "${CP_SIZE}" \
-    "${MAX_TOKENS_PER_GPU}" "${GBS}" "${SEED:-${default_seed}}" \
-    "${QWEN38_PLE_INPUT_HALO_TRANSPORT}" "${LR:-2e-5}" "${MIN_LR:-2e-6}" \
-    "${PIPELINE_LAYOUT:-${DEFAULT_LAYOUT}}" "$@"
-
-# Record the effective argv and worker environment for reproducibility.
-if [[ "${DRY_RUN:-0}" != 1 ]]; then
-    mkdir -p "${SAVE_DIR}/${EXP_NAME}/logs"
-    python3 - "${SAVE_DIR}/${EXP_NAME}/logs/effective-config.json" "${RUNTIME_ENV_JSON}" "${TRAIN_ARGS[@]}" <<'PYCONFIG'
-import json
-import sys
-from pathlib import Path
-
-runtime = json.loads(sys.argv[2])
-# Only record explicitly selected training settings, not inherited credentials.
-selected = {key: value for key, value in runtime.get("env_vars", {}).items()
-            if key.startswith(("RELAX_QWEN38_", "RELAX_SFT_", "QWEN38_PLE_", "QWEN38_DOSA_")) or key in
-            ("MCORE_QSA_SPARSE_BACKEND", "CUDA_DEVICE_MAX_CONNECTIONS", "RELAX_HYBRID_EP_COMMIT", "RELAX_QSA_EXACT_FRESH_MODE")}
-Path(sys.argv[1]).write_text(json.dumps({"argv": sys.argv[3:], "env_vars": selected}, indent=2) + "\n")
-PYCONFIG
-fi
 
 if [[ "${DRY_RUN:-0}" == 1 ]]; then
     python3 - "${RUNTIME_ENV_JSON}" python3 -m relax.entrypoints.train "${TRAIN_ARGS[@]}" <<'PYDRY'
@@ -753,11 +705,11 @@ if [[ -n "${RELAX_SFT_DATA_NODE_IP:-}" ]]; then
         "${RELAX_SFT_DATA_NODE_IP}")
     RAY_NODE_ARGS+=(--entrypoint-resources "${DATA_NODE_RESOURCES}")
 fi
-mkdir -p "${SAVE_DIR}/${EXP_NAME}/logs"
+mkdir -p "${run_dir}/logs"
 ray job submit ${RAY_NO_WAIT:+--no-wait} \
     "${RAY_NODE_ARGS[@]}" \
     --submission-id "${SUBMISSION_ID}" \
     ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
     --runtime-env-json="${RUNTIME_ENV_JSON}" \
     -- python3 -m relax.entrypoints.train "${TRAIN_ARGS[@]}" \
-    2>&1 | tee "${SAVE_DIR}/${EXP_NAME}/logs/${SUBMISSION_ID}.log"
+    2>&1 | tee "${run_dir}/logs/${SUBMISSION_ID}.log"

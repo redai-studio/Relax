@@ -577,12 +577,12 @@ def test_actor_init_optimizer_only_groups_glm5_next(monkeypatch) -> None:
 def test_glm5_next_ce_chunk_size_matches_full_ce(monkeypatch) -> None:
     from relax.backends.fsdp_turbo import model_utils
 
-    # Parser defaults sft_logits_chunk_size=1024 even when omitted; keep 4096 unless opted in.
-    assert resolve_glm5_ce_chunk_rows(SimpleNamespace(sft_chunked_logits=False, sft_logits_chunk_size=1024)) == 4096
-    assert resolve_glm5_ce_chunk_rows(SimpleNamespace(sft_chunked_logits=True, sft_logits_chunk_size=1024)) == 1024
+    assert resolve_glm5_ce_chunk_rows(SimpleNamespace(sft_chunked_logits=False, log_probs_chunk_size=1024)) == 4096
+    assert resolve_glm5_ce_chunk_rows(SimpleNamespace(sft_chunked_logits=True, log_probs_chunk_size=-1)) == 1024
+    assert resolve_glm5_ce_chunk_rows(SimpleNamespace(sft_chunked_logits=True, log_probs_chunk_size=512)) == 512
     for bad in (0, -4):
         with pytest.raises(ValueError, match="must be positive"):
-            resolve_glm5_ce_chunk_rows(SimpleNamespace(sft_chunked_logits=True, sft_logits_chunk_size=bad))
+            resolve_glm5_ce_chunk_rows(SimpleNamespace(sft_chunked_logits=True, log_probs_chunk_size=bad))
 
     torch.manual_seed(7)
     stub_full = _Glm5NextStub(hidden_dim=4, vocab_size=11)
@@ -769,7 +769,7 @@ def test_glm5_next_128die_config_and_build_guards(monkeypatch, tmp_path: Path) -
         only_train_params_name_list=None,
         freeze_params_name_list=[r"^model[.]visual[.]"],
         sft_chunked_logits=True,
-        sft_logits_chunk_size=1024,
+        log_probs_chunk_size=1024,
     )
 
     state["ckpt_layers"] = 16
@@ -799,6 +799,8 @@ def test_glm5_next_128die_config_and_build_guards(monkeypatch, tmp_path: Path) -
     state["swap_manager"] = _ValidSwapManager()
     valid_cfg = _make_cfg(num_layers=45, ep=16, efsdp=8, swap_inputs=True)
     turbo = build_glm5_next_turbo(args, valid_cfg, torch.float32)
+    from relax.backends.fsdp_turbo.models.glm5_next import glm5_next_token_nll, install_glm5_next_packing
+
     sft_opts = get_sft_model_options(turbo.model)
     assert sft_opts == SFTModelOptions(
         enable_hf_checkpointing=False,
@@ -807,6 +809,8 @@ def test_glm5_next_128die_config_and_build_guards(monkeypatch, tmp_path: Path) -
         use_supervised_projection=True,
         ce_chunk_rows=1024,
         visual_dtype=torch.bfloat16,
+        token_nll=glm5_next_token_nll,
+        install_packing=install_glm5_next_packing,
     )
     assert "model.visual" in valid_cfg.distributed.fsdp_plan.ignored_modules
     assert not turbo.model.model.visual.proj.weight.requires_grad

@@ -626,7 +626,7 @@ def _validate_vit_lr_trainable_params(args: Namespace, model: list[DDP]) -> None
 
 def _resolve_rl_selective_logits(args: Namespace, role: str) -> bool:
     """Resolve the policy head once, before building any pipeline stage."""
-    if not Envs.RELAX_RL_SELECTIVE_LOGITS or role == "critic" or args.loss_type != "policy_loss":
+    if not Envs.RELAX_SELECTIVE_LOGITS or role == "critic" or args.loss_type != "policy_loss":
         return False
     algorithm = args.advantage_estimator
     if algorithm not in ("grpo", "score_centering"):

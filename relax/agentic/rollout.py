@@ -14,7 +14,6 @@ import copy
 import threading
 import time
 import uuid
-from argparse import Namespace
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -68,6 +67,8 @@ from relax.utils.utils import compute_dp_size
 
 
 if TYPE_CHECKING:
+    from argparse import Namespace
+
     from relax.utils.training.eval_config import EvalDatasetConfig
 
 

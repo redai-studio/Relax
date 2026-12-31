@@ -26,7 +26,7 @@ CKPT_ARGS=(
 SFT_ARGS=(
     --loss-type sft
     --sft-chunked-logits
-    --sft-logits-chunk-size 1024
+    --log-probs-chunk-size 1024
     --recompute-loss-function
     --prompt-data "${PROMPT_DATA}"
     --input-key messages

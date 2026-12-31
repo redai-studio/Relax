@@ -7,11 +7,15 @@ import json
 import math
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from ..turbo_config_utils import V41_PAD_MULTIPLE as PAD_MULTIPLE
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
 
 
 def model_options(config: dict[str, Any], depth: int | None) -> dict[str, Any]:

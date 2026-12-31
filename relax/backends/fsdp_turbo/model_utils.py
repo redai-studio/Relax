@@ -1344,7 +1344,7 @@ def _sft_projection_targets(
 ) -> torch.Tensor | None:
     inner = getattr(model, "model", model)
     options = get_sft_model_options(inner)
-    if not getattr(inner, "sft_chunk_rows", 0) and not options.use_supervised_projection:
+    if not getattr(inner, "sft_chunk_rows", 0) and not options.use_supervised_projection and options.token_nll is None:
         return None
 
     targets = torch.full_like(input_ids[:, 1:], -100)
@@ -1427,6 +1427,8 @@ def _sft_token_nll(
             # Shift before sharding so a boundary token predicts the next rank's first token.
             targets = _cp_shard_targets(targets, group, (input_ids.size(1) + size - 1) // size)
         return _kimi_token_nll(model, input_ids, targets, mm_kwargs, device, cp_group=group if size > 1 else None)
+    if options.token_nll is not None:
+        return options.token_nll(model, input_ids, attention_mask, targets, mm_kwargs, device)
     if options.use_supervised_projection:
         return glm5_next_token_nll(model, input_ids, attention_mask, targets, mm_kwargs, device)
     return _forward_token_nll(
@@ -2969,6 +2971,9 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     Nested parent/child ``apply_modules`` require post-order sharding so
     children are sharded before parents.
     """
+    if turbo_config.relax_performance.use_packing and not turbo_config.memory.chunk_loss:
+        raise ValueError("Qwen4-Exp document packing requires memory.chunk_loss=true")
+
     from fsdp_turbo.fsdp_turbo import FSDPTurbo
     from fsdp_turbo.models.qwen.modeling_qwen4_exp import Qwen4ExpForConditionalGeneration
     from fsdp_turbo.utils.model import convert_model_dtype, set_num_hidden_layers

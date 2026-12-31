@@ -20,8 +20,6 @@ Qwen4's exact cast point is preserved:
 
 from __future__ import annotations
 
-from typing import Optional
-
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -360,7 +358,7 @@ def _launch_forward(
     program_limit: int,
     contiguous_partition: bool,
     save_rstd: bool,
-) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     x = hidden_states.contiguous()
     g = gate.contiguous()
     w = weight if weight.is_contiguous() else weight.contiguous()

@@ -6,9 +6,8 @@ from __future__ import annotations
 
 import dataclasses
 import os
-from argparse import Namespace
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from megatron.bridge.models.model_provider import ModelProviderMixin
 from megatron.bridge.models.muse_glimmer.muse_glimmer_config import MuseGlimmerTransformerConfig
@@ -18,6 +17,10 @@ from megatron.training.vocab_utils import calculate_padded_vocab_size
 
 from .config import MuseGlimmerModelConfig, MuseGlimmerVisionConfig
 from .model import MuseGlimmerModel, get_muse_glimmer_hybrid_stack_spec
+
+
+if TYPE_CHECKING:
+    from argparse import Namespace
 
 
 _MUSE_ARCHITECTURE_KEYS: tuple[str, ...] = (

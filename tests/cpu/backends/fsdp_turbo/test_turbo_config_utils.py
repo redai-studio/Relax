@@ -3,13 +3,17 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 
 from relax.backends.fsdp_turbo.turbo_config_utils import validate_fsdp_turbo_args
 from tests.cpu.utils.test_arguments_opd_teacher_colocate import arguments_module as _arguments_module_fixture
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 arguments_module = _arguments_module_fixture

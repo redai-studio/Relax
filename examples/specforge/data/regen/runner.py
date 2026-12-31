@@ -10,7 +10,6 @@ import os
 import random
 import time
 from functools import partial
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import httpx
@@ -22,6 +21,8 @@ from relax.utils.logging_utils import get_logger
 
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from examples.specforge.config import ServerConfig
     from examples.specforge.data.regen.adapter import ModelAdapter
 

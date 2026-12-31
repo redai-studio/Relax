@@ -56,7 +56,7 @@ export SUBMISSION_ID="${SUBMISSION_ID:-${EXP_NAME}-${now}-$$}"
 ENV_ARGS=(
     RELAX_SKIP_NONFINITE_GRAD=0
     # Reuse the multimodal selective gate; Hopper linear CE remains opt-in.
-    "RELAX_SFT_SELECTIVE_LOGITS=${RELAX_SFT_SELECTIVE_LOGITS:-1}"
+    "RELAX_SELECTIVE_LOGITS=${RELAX_SELECTIVE_LOGITS:-1}"
     "RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS=${RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS:-1}"
     "RELAX_SFT_FUSED_LINEAR_CE=${RELAX_SFT_FUSED_LINEAR_CE:-0}"
     MCORE_QSA_SPARSE_BACKEND=flex
@@ -175,7 +175,7 @@ PARALLEL_ARGS=(
     --colocate
     --no-rope-fusion
     --sft-chunked-logits
-    --sft-logits-chunk-size 2048
+    --log-probs-chunk-size 2048
     --recompute-granularity full
     --recompute-method uniform
     --recompute-num-layers 1

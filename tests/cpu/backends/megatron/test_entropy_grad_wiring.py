@@ -172,7 +172,7 @@ def test_sft_chunked_lm_head_matches_log_softmax_gradients(monkeypatch: pytest.M
         qkv_format="thd",
         rollout_temperature=temperature,
         sft_chunked_logits=True,
-        sft_logits_chunk_size=2,
+        log_probs_chunk_size=2,
         mtp_only_training=False,
     )
 
@@ -232,7 +232,7 @@ def test_sft_chunked_allgather_cp_padding_rank_keeps_graph(monkeypatch: pytest.M
         qkv_format="thd",
         rollout_temperature=1.0,
         sft_chunked_logits=True,
-        sft_logits_chunk_size=2,
+        log_probs_chunk_size=2,
         recompute_loss_function=True,
         mtp_only_training=False,
     )

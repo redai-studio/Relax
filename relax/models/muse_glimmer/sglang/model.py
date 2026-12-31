@@ -8,7 +8,7 @@ includes native Muse-Glimmer 1.5 support (see package docstring).
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterable, Optional
+from typing import TYPE_CHECKING
 
 import torch
 from sglang.srt.layers.attention.vision import prepare_vision_attention_metadata
@@ -40,6 +40,8 @@ from relax.models.muse_glimmer.pos_embed import bilinear_indices_and_weights
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
     from sglang.srt.managers.req_types import MultimodalDataItem
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -58,7 +60,7 @@ class _MuseGlimmerVisionModel(_UpstreamMuseGlimmerVisionModel):
     def __init__(
         self,
         config,
-        quant_config: Optional[QuantizationConfig] = None,
+        quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__(config, quant_config=quant_config, prefix=prefix)
@@ -166,7 +168,7 @@ class _MuseGlimmerVisionAdapter(_UpstreamMuseGlimmerVisionAdapter):
     def __init__(
         self,
         config,
-        quant_config: Optional[QuantizationConfig] = None,
+        quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
         tp_size = get_parallel().tp_size
@@ -182,7 +184,7 @@ class _MuseGlimmerVisionAdapter(_UpstreamMuseGlimmerVisionAdapter):
 class _MuseGlimmerTextEmbedNorm:
     """Callable embedding view applying Muse ``embed_norm`` before vision scatter."""
 
-    def __init__(self, embed_tokens: nn.Module, embed_norm: Optional[nn.Module]) -> None:
+    def __init__(self, embed_tokens: nn.Module, embed_norm: nn.Module | None) -> None:
         self._embed_tokens = embed_tokens
         self._embed_norm = embed_norm
         self.num_embeddings = embed_tokens.num_embeddings
@@ -215,10 +217,10 @@ class _MuseGlimmerEmbedRoutineLM:
 
     def __call__(
         self,
-        input_ids: Optional[torch.Tensor] = None,
-        positions: Optional[torch.Tensor] = None,
-        forward_batch: Optional[ForwardBatch] = None,
-        input_embeds: Optional[torch.Tensor] = None,
+        input_ids: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
+        forward_batch: ForwardBatch | None = None,
+        input_embeds: torch.Tensor | None = None,
         **kwargs,
     ):
         if input_embeds is None:
@@ -265,7 +267,7 @@ class MuseGlimmerForConditionalGeneration(
     def __init__(
         self,
         config,
-        quant_config: Optional[QuantizationConfig] = None,
+        quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
         # Call CausalLM init directly to avoid constructing the upstream 50-layer ViT twice.
@@ -320,7 +322,7 @@ class MuseGlimmerForConditionalGeneration(
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
-        input_embeds: Optional[torch.Tensor] = None,
+        input_embeds: torch.Tensor | None = None,
     ):
         if self.language_model_only:
             if input_embeds is None:

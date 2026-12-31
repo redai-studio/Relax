@@ -85,7 +85,7 @@ def build_environment() -> dict[str, str]:
             "FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED": "0",
             "NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM": "0",
             "NVTE_CUTEDSL_FUSED_GROUPED_MLP": "0",
-            "RELAX_SFT_SELECTIVE_LOGITS": "1",
+            "RELAX_SELECTIVE_LOGITS": "1",
             "RELAX_DISABLE_VISION_BRANCH_SYNC": "1",
             "RELAX_LOGPROB_CE_IMPL": "native",
             "RELAX_MTP_CE_IMPL": "native",
@@ -193,7 +193,7 @@ SFT_ARGS=(
     --sft-prefetch-num-workers 16
     --sft-tq-timeout-minutes 60
     --sft-chunked-logits
-    --sft-logits-chunk-size 1024
+    --log-probs-chunk-size 1024
     --eval-size 0.01
     --eval-interval 0
     --per-rank-fetch
@@ -294,7 +294,6 @@ MISC_ARGS=(
     --resource '{"sft":[1,0],"actor":[1,64]}'
     --max-staleness 0
     --num-data-storage-units 8
-    --log-probs-chunk-size 2048
     --min-lr 1e-6
     --seed 42
     --attention-dropout 0.0

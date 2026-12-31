@@ -116,7 +116,7 @@ SFT_ARGS=(
     --sft-tq-timeout-minutes 60
     --per-rank-fetch
     --sft-chunked-logits
-    --sft-logits-chunk-size "${SFT_LOGITS_CHUNK_SIZE:-1024}"
+    --log-probs-chunk-size "${LOG_PROBS_CHUNK_SIZE:-1024}"
     --cross-entropy-loss-fusion
     --balance-data
 )
@@ -161,7 +161,7 @@ PERF_ARGS=(
     --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU}"
     --disable-weights-backuper
     # Disable the async Inductor process pool to avoid fork deadlocks during cold compilation.
-    --train-env-vars "{\"PYTORCH_CUDA_ALLOC_CONF\":\"expandable_segments:True\",\"CUDA_MODULE_LOADING\":\"${CUDA_MODULE_LOADING:-EAGER}\",\"TORCHINDUCTOR_COMPILE_THREADS\":\"${TORCHINDUCTOR_COMPILE_THREADS:-1}\",\"RELAX_SFT_SELECTIVE_LOGITS\":\"${RELAX_SFT_SELECTIVE_LOGITS:-1}\",\"RELAX_GLM53_DSA_SELECTION_REUSE\":\"${RELAX_GLM53_DSA_SELECTION_REUSE:-${DEFAULT_DSA_SELECTION_REUSE}}\",\"RELAX_SFT_FUSED_LINEAR_CE\":\"${RELAX_SFT_FUSED_LINEAR_CE:-0}\",\"RELAX_QWEN38_FLA_CONV_CACHE_REUSE\":\"${RELAX_QWEN38_FLA_CONV_CACHE_REUSE:-1}\"}"
+    --train-env-vars "{\"PYTORCH_CUDA_ALLOC_CONF\":\"expandable_segments:True\",\"CUDA_MODULE_LOADING\":\"${CUDA_MODULE_LOADING:-EAGER}\",\"TORCHINDUCTOR_COMPILE_THREADS\":\"${TORCHINDUCTOR_COMPILE_THREADS:-1}\",\"RELAX_SELECTIVE_LOGITS\":\"${RELAX_SELECTIVE_LOGITS:-1}\",\"RELAX_GLM53_DSA_SELECTION_REUSE\":\"${RELAX_GLM53_DSA_SELECTION_REUSE:-${DEFAULT_DSA_SELECTION_REUSE}}\",\"RELAX_SFT_FUSED_LINEAR_CE\":\"${RELAX_SFT_FUSED_LINEAR_CE:-0}\",\"RELAX_QWEN38_FLA_CONV_CACHE_REUSE\":\"${RELAX_QWEN38_FLA_CONV_CACHE_REUSE:-1}\"}"
     --calculate-per-token-loss
     --empty-unused-memory-level "${EMPTY_UNUSED_MEMORY_LEVEL:-1}"
     --attention-backend flash

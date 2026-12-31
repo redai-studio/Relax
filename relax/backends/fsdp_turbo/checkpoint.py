@@ -16,11 +16,9 @@ import re
 import shutil
 import socket
 import uuid
-from argparse import Namespace
-from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
@@ -30,6 +28,11 @@ from relax.backends.fsdp_turbo.checkpoint_publication import checkpoint_publicat
 from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from argparse import Namespace
+    from collections.abc import Iterator
 
 
 logger = get_logger(__name__)

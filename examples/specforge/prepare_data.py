@@ -9,13 +9,16 @@ import hashlib
 import json
 import os
 import tempfile
-from collections.abc import Sequence
 from contextlib import ExitStack
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from examples.specforge.relax_adapter.corpus import iter_rows, normalize_row, validate_canonical_row
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 
 logger = get_logger(__name__)

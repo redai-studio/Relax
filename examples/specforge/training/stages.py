@@ -4,7 +4,6 @@
 
 import os
 import threading
-from typing import Optional
 
 import yaml
 
@@ -32,8 +31,8 @@ class NodeTraining:
             log_dir=os.path.join(self.control_dir, "logs"),
             log_suffix=f".node{self.node_rank}" if self.is_multinode else "",
         )
-        self._resolved_config_path: Optional[str] = None
-        self._checkpoint_before_train: Optional[tuple] = None
+        self._resolved_config_path: str | None = None
+        self._checkpoint_before_train: tuple | None = None
         self._stop_event = threading.Event()
 
     def prepare(self) -> None:
@@ -78,7 +77,7 @@ class NodeTraining:
         topology = config.deployment.trainer
         config.validate_world_size(topology.nnodes * topology.nproc_per_node)
 
-    def _resolve_offline_max_steps(self) -> Optional[int]:
+    def _resolve_offline_max_steps(self) -> int | None:
         """Stop finite offline training at its last complete accumulation
         window."""
         config = self.config
@@ -129,7 +128,7 @@ class NodeTraining:
             )
         return max_steps
 
-    def _maybe_init_draft(self) -> Optional[str]:
+    def _maybe_init_draft(self) -> str | None:
         """Build the draft warm start, unless one was supplied or init is off.
 
         Returns the directory to use as `model.draft_checkpoint_path`, or None
@@ -190,7 +189,7 @@ class NodeTraining:
             self._checkpoint_before_train = self._latest_checkpoint_signature()
             self.runner.train(self._resolved_config_path, topology=self.config.topology)
 
-    def _latest_checkpoint_signature(self) -> Optional[tuple]:
+    def _latest_checkpoint_signature(self) -> tuple | None:
         checkpoint = os.path.join(self.config.run.output_dir, f"{self.config.run.id}-latest", "training_state.pt")
         try:
             stat = os.stat(checkpoint)

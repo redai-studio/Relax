@@ -14,9 +14,10 @@ import re
 import shutil
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any
 
 from relax.utils.logging_utils import get_logger
 
@@ -41,7 +42,7 @@ def attempt_path(root: str, rid: str) -> Path:
     return Path(root) / f"{rid}.chunks"
 
 
-def _normalize_keep_ranges(length: int, keep_ranges: Optional[Sequence[tuple[int, int]]]) -> list:
+def _normalize_keep_ranges(length: int, keep_ranges: Sequence[tuple[int, int]] | None) -> list:
     if keep_ranges is None:
         return [[0, length]]
     normalized = []
@@ -65,11 +66,11 @@ def _normalize_keep_ranges(length: int, keep_ranges: Optional[Sequence[tuple[int
 def register(
     root: str,
     length: int,
-    keep_ranges: Optional[Sequence[tuple[int, int]]] = None,
+    keep_ranges: Sequence[tuple[int, int]] | None = None,
     *,
-    sliding_window: Optional[int] = None,
-    aux_layer_ids: Optional[Sequence[int]] = None,
-    model_type: Optional[str] = None,
+    sliding_window: int | None = None,
+    aux_layer_ids: Sequence[int] | None = None,
+    model_type: str | None = None,
 ) -> str:
     """Create an isolated attempt for a full request and retained source
     ranges.
@@ -103,7 +104,7 @@ def register(
     return rid
 
 
-def validate_capture_identity(root: str, rid: str, layer_ids: Optional[list], model_type: str) -> None:
+def validate_capture_identity(root: str, rid: str, layer_ids: list | None, model_type: str) -> None:
     manifest = _manifest(attempt_path(root, rid), rid)
     if "aux_layer_ids" in manifest and manifest["aux_layer_ids"] != layer_ids:
         raise RuntimeError("capture server layer IDs differ from the requested draft configuration")
@@ -247,7 +248,7 @@ def write_chunk(root: str, rid: str, source_start: int, payload: dict[str, Any])
         raise
 
 
-def _complete_paths(directory: Path, expected: int) -> Optional[list]:
+def _complete_paths(directory: Path, expected: int) -> list | None:
     intervals = _intervals(directory)
     cursor = 0
     gap = False

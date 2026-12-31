@@ -8,8 +8,11 @@ import math
 import time
 import uuid
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterable
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
 
 
 class FirstRequestMetrics:

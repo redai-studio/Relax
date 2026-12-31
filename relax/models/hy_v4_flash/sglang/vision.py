@@ -16,7 +16,7 @@
 # ==============================================================================
 """HYV4 vision tower (ViT + spatial-merge projector)."""
 
-from typing import Iterable, Optional
+from collections.abc import Iterable
 
 import numpy as np
 import torch
@@ -89,7 +89,7 @@ class HYV4VisionMLP(nn.Module):
     def __init__(
         self,
         config: HYV4VLVisionConfig,
-        quant_config: Optional[QuantizationConfig] = None,
+        quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ):
         super().__init__()
@@ -121,7 +121,7 @@ class HYV4VisionBlock(nn.Module):
     def __init__(
         self,
         config: HYV4VLVisionConfig,
-        quant_config: Optional[QuantizationConfig] = None,
+        quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ):
         super().__init__()
@@ -146,8 +146,8 @@ class HYV4VisionBlock(nn.Module):
         x: torch.Tensor,
         cu_seqlens: torch.Tensor,
         forward_metadata: VisionAttentionMetadata,
-        rotary_pos_emb_cos: Optional[torch.Tensor] = None,
-        rotary_pos_emb_sin: Optional[torch.Tensor] = None,
+        rotary_pos_emb_cos: torch.Tensor | None = None,
+        rotary_pos_emb_sin: torch.Tensor | None = None,
     ) -> torch.Tensor:
         x = x + self.self_attn(
             self.input_layernorm(x),
@@ -246,7 +246,7 @@ class HYV4VisionTransformer(nn.Module):
     def __init__(
         self,
         config: HYV4VLVisionConfig,
-        quant_config: Optional[QuantizationConfig] = None,
+        quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ):
         super().__init__()

@@ -1373,7 +1373,7 @@ def post_process_rollout_data(args, rollout_data):
     if getattr(args, "use_rollout_mm_embedding_replay", False) and mpu.is_pipeline_first_stage():
         # The replay consumer resolves visual slots with the model's token IDs before packing.
         rollout_data["mm_replay_tokens_cpu"] = rollout_data["tokens"]
-    if Envs.RELAX_SFT_SELECTIVE_LOGITS and args.loss_type == "sft":
+    if Envs.RELAX_SELECTIVE_LOGITS and args.loss_type == "sft":
         masks = rollout_data["loss_masks"]
         # Per-rank fetch supplies CPU masks. Never copy CUDA masks back in the
         # training path; unsupported producers simply retain the original head.

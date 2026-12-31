@@ -267,7 +267,7 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_QWEN38_HC_FUSED_COMBINE = EnvProperty("RELAX_QWEN38_HC_FUSED_COMBINE", bool, True)
     RELAX_QWEN38_PLE_COMPACT_GRAD = EnvProperty("RELAX_QWEN38_PLE_COMPACT_GRAD", bool, False)
     RELAX_QWEN38_PLE_FUSED_CONV = EnvProperty("RELAX_QWEN38_PLE_FUSED_CONV", bool, False)
-    RELAX_RL_SELECTIVE_LOGITS = EnvProperty("RELAX_RL_SELECTIVE_LOGITS", bool, False, propagate=True)
+    RELAX_SELECTIVE_LOGITS = EnvProperty("RELAX_SELECTIVE_LOGITS", bool, False, propagate=True)
     RELAX_GRPO_CHUNKED_MTP_LOSS = EnvProperty("RELAX_GRPO_CHUNKED_MTP_LOSS", bool, False)
     RELAX_QWEN38_PLE_CP_FUSED_CONV = EnvProperty("RELAX_QWEN38_PLE_CP_FUSED_CONV", bool, False)
     RELAX_CP4_FLASH_QLA = EnvProperty("RELAX_CP4_FLASH_QLA", bool, False)
@@ -335,7 +335,6 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_QWEN38_QSA_TP_SELECTOR = EnvProperty("RELAX_QWEN38_QSA_TP_SELECTOR", bool, False)
     RELAX_QWEN38_QSA_SPARSE_BLOCKMASK = EnvProperty("RELAX_QWEN38_QSA_SPARSE_BLOCKMASK", bool, False)
     RELAX_HY4_CACHE_DISPATCH = EnvProperty("RELAX_HY4_CACHE_DISPATCH", bool, True, propagate=True)
-    RELAX_SFT_SELECTIVE_LOGITS = EnvProperty("RELAX_SFT_SELECTIVE_LOGITS", bool, False)
     RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS = EnvProperty("RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS", bool, False)
     RELAX_SFT_ASSISTANT_MEDIA_TAGS_AS_TEXT = EnvProperty("RELAX_SFT_ASSISTANT_MEDIA_TAGS_AS_TEXT", bool, False)
     RELAX_LOGPROB_CE_IMPL = EnvProperty("RELAX_LOGPROB_CE_IMPL", str, "native")
@@ -689,8 +688,8 @@ def format_effective_config() -> str:
 
 
 def validate_env(extra_env: Mapping[str, str] | None = None) -> None:
-    """Check the environment at startup. Two problems, deliberately handled
-    with different severities.
+    """Check the environment at startup. Removed selective logits options
+    require migration. For other variables:
 
     1. A *declared* variable whose value cannot be parsed raises. Resolution is
        lazy, so a bad value would otherwise surface at an arbitrary later point
@@ -718,6 +717,10 @@ def validate_env(extra_env: Mapping[str, str] | None = None) -> None:
     environment: dict[str, str] = dict(os.environ)
     if extra_env:
         environment.update({str(key): str(value) for key, value in extra_env.items()})
+
+    for name in ("RELAX_SFT_SELECTIVE_LOGITS", "RELAX_RL_SELECTIVE_LOGITS"):
+        if name in environment:
+            raise ValueError(f"{name} has been removed. Use RELAX_SELECTIVE_LOGITS instead.")
 
     # Parse declared variables first, so that reading the settings below cannot
     # itself raise an unreported error.

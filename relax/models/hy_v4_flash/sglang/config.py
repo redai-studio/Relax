@@ -9,7 +9,7 @@ detection, MLA geometry, quantization) see them.
 """
 
 from copy import deepcopy
-from typing import Any, Optional
+from typing import Any
 
 from sglang.srt.multimodal.customized_mm_processor_utils import (
     register_customized_processor,
@@ -177,7 +177,7 @@ def _normalize_ignored_module(name: str) -> list[str]:
     return names
 
 
-def _normalize_quantization_config(quant: Optional[dict]) -> Optional[dict]:
+def _normalize_quantization_config(quant: dict | None) -> dict | None:
     if not quant:
         return quant
     quant = dict(quant)
@@ -220,9 +220,9 @@ class HYV4FlashTextConfig(PretrainedConfig):
         qk_nope_head_dim: int = 192,
         qk_rope_head_dim: int = 64,
         v_head_dim: int = 256,
-        mlp_layer_types: Optional[list] = None,
-        layer_types: Optional[list] = None,
-        indexer_types: Optional[list] = None,
+        mlp_layer_types: list | None = None,
+        layer_types: list | None = None,
+        indexer_types: list | None = None,
         index_topk: int = 2048,
         index_head_dim: int = 128,
         index_n_heads: int = 16,
@@ -235,15 +235,15 @@ class HYV4FlashTextConfig(PretrainedConfig):
         gating_type: str = "elementwise",
         learnable_sink: bool = True,
         swiglu_limit: float = 10.0,
-        rope_parameters: Optional[dict] = None,
+        rope_parameters: dict | None = None,
         num_nextn_predict_layers: int = 0,
-        routed_expert_hidden_size: Optional[int] = None,
+        routed_expert_hidden_size: int | None = None,
         sandwich_norm: bool = True,
         dsa_skip_attn_post_norm: bool = False,
-        swa_num_attention_heads: Optional[int] = None,
-        swa_qk_nope_head_dim: Optional[int] = None,
-        swa_qk_rope_head_dim: Optional[int] = None,
-        swa_v_head_dim: Optional[int] = None,
+        swa_num_attention_heads: int | None = None,
+        swa_qk_nope_head_dim: int | None = None,
+        swa_qk_rope_head_dim: int | None = None,
+        swa_v_head_dim: int | None = None,
         sliding_window: int = 512,
         use_compressed_indexer: bool = True,
         compressed_indexer_compress_ratio: int = 4,
@@ -254,15 +254,15 @@ class HYV4FlashTextConfig(PretrainedConfig):
         compressed_indexer_reuse_fine_indexer: bool = False,
         compressed_indexer_skip_fine_select: bool = True,
         compressed_indexer_key_pooling: str = "gated",
-        engram_layer_ids: Optional[list] = None,
+        engram_layer_ids: list | None = None,
         engram_max_ngram_size: int = 3,
         engram_n_embed_per_ngram: int = 768,
         engram_n_head_per_ngram: int = 8,
         engram_pad_id: int = 120002,
         engram_seed: int = 0,
         engram_fp8_embedding: bool = False,
-        engram_layer_head_vocab_sizes: Optional[dict] = None,
-        quantization_config: Optional[dict] = None,
+        engram_layer_head_vocab_sizes: dict | None = None,
+        quantization_config: dict | None = None,
         **kwargs,
     ):
         kwargs.pop("engram_enable", None)
@@ -358,7 +358,7 @@ class HYV4FlashTextConfig(PretrainedConfig):
         self.topk_group = 1
         self._validate()
 
-    def _normalize_rope(self, rope: Optional[dict]) -> dict:
+    def _normalize_rope(self, rope: dict | None) -> dict:
         rope = deepcopy(rope or {})
         for alias in _SPARSE_ALIASES - {SPARSE_ATTENTION}:
             if alias in rope:
@@ -381,7 +381,7 @@ class HYV4FlashTextConfig(PretrainedConfig):
             value.pop("mrope_interleaved", None)
         return nested
 
-    def _mrope_settings(self, rope: Optional[dict]):
+    def _mrope_settings(self, rope: dict | None):
         rope = rope or {}
         values = [rope, *(v for v in rope.values() if isinstance(v, dict))]
         sections = {tuple(v["mrope_section"]) for v in values if "mrope_section" in v}
@@ -449,7 +449,7 @@ class HYV4FlashConfig(PretrainedConfig):
     def __init__(
         self,
         text_config: Any = None,
-        vision_config: Optional[dict] = None,
+        vision_config: dict | None = None,
         image_start_token_id: int = 120118,
         image_end_token_id: int = 120119,
         image_token_id: int = 120120,
@@ -490,7 +490,7 @@ class HYV4FlashConfig(PretrainedConfig):
         if self.architectures:
             self.text_config.architectures = list(self.architectures)
 
-    def _build_vision_config(self, vision_config) -> Optional[HYV4VLVisionConfig]:
+    def _build_vision_config(self, vision_config) -> HYV4VLVisionConfig | None:
         if vision_config is None:
             return None
         if not isinstance(vision_config, HYV4VLVisionConfig):

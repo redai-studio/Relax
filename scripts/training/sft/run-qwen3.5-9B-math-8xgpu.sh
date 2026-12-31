@@ -78,7 +78,7 @@ PERF_ARGS=(
    --colocate
    --cross-entropy-loss-fusion
    --sft-chunked-logits
-   --sft-logits-chunk-size ${SFT_LOGITS_CHUNK_SIZE:-1024}
+   --log-probs-chunk-size ${LOG_PROBS_CHUNK_SIZE:-1024}
 )
 
 OPTIMIZER_ARGS=(

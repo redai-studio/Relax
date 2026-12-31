@@ -125,13 +125,13 @@ class AutoscalerConfig:
     condition_window_secs: float = 60.0
     min_coverage_scale_out: float = 0.5
     min_coverage_scale_in: float = 1.0
-    scale_out_request_timeout_secs: Optional[float] = None
+    scale_out_request_timeout_secs: float | None = None
     rollout_service_url: str = "http://localhost:8000/rollout"
     scale_out_policy: ScaleOutPolicy = field(default_factory=ScaleOutPolicy)
     scale_in_policy: ScaleInPolicy = field(default_factory=ScaleInPolicy)
 
-    genrm_model: Optional[str] = None
-    genrm_service_url: Optional[str] = None
+    genrm_model: str | None = None
+    genrm_service_url: str | None = None
 
     @property
     def target_service_url(self) -> str:
@@ -221,7 +221,7 @@ class AutoscalerConfig:
             )
 
     @classmethod
-    def from_yaml(cls, yaml_path: str, rollout_service_url: Optional[str] = None) -> "AutoscalerConfig":
+    def from_yaml(cls, yaml_path: str, rollout_service_url: str | None = None) -> "AutoscalerConfig":
         """Load configuration from YAML file.
 
         Args:
@@ -239,7 +239,7 @@ class AutoscalerConfig:
 
     @classmethod
     def deployments_from_yaml(
-        cls, yaml_path: str, rollout_service_url: Optional[str] = None
+        cls, yaml_path: str, rollout_service_url: str | None = None
     ) -> dict[str, "AutoscalerConfig"]:
         """Load the primary policy and any independent GenRM policies."""
         data = cls._load_yaml(yaml_path)
@@ -271,7 +271,7 @@ class AutoscalerConfig:
         return data
 
     @classmethod
-    def _from_dict(cls, data: dict, rollout_service_url: Optional[str]) -> "AutoscalerConfig":
+    def _from_dict(cls, data: dict, rollout_service_url: str | None) -> "AutoscalerConfig":
         scale_out_policy = ScaleOutPolicy.from_dict(data.get("scale_out_policy", {}))
         scale_in_policy = ScaleInPolicy.from_dict(data.get("scale_in_policy", {}))
 

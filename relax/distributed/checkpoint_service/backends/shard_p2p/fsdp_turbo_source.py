@@ -4,10 +4,9 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from math import prod
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -15,6 +14,10 @@ import torch.distributed as dist
 from .common import IPC_DTYPES, is_mtp_param_name
 from .layout import TensorRegion
 from .schedule import SlotSchedule, SourceRegionSpec
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
 
 
 _ADMITTED_CAST_WIRE_DTYPES = frozenset({torch.bfloat16, torch.float16})

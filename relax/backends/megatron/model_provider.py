@@ -30,6 +30,7 @@ from megatron.training.global_vars import set_args
 from transformers import PretrainedConfig
 
 from relax.models.common.lora import resolve_lora_targets
+from relax.utils.data.packing import fp8_cp_document_rows, needs_unsplit_forward
 from relax.utils.device import is_npu_available, make_current_torch_device
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
@@ -561,9 +562,13 @@ def _configure_bridge_model(
     targets = getattr(args, "fp8_target_modules", None)
     if "attention" in (targets or ()):
         from relax.backends.megatron.fp8.precision import configure_projections
+        from relax.models.qwen4 import precision as qwen4_precision
 
         install_packing = None
-        if qwen38:
+        if qwen4_precision.is_qwen4_moe(model):
+            if not args.use_megatron_fsdp and args.context_parallel_size == 1:
+                install_packing = qwen4_precision.install_fp8_packing
+        elif qwen38:
             from relax.models.qwen3_8.precision import install_fp8_packing as install_packing
 
         configure_projections(
@@ -687,15 +692,11 @@ def _maybe_mark_unsplit_forward(args: argparse.Namespace, model: torch.nn.Module
     CP+SP splitting internally (Qwen3VLModel family — used for Qwen3-VL and
     text-only Qwen3.5 / Qwen3.6 sharing the same architecture).
 
-    Read by data.py / loss.py to build unsplit tokens + tp*cp*2-aligned
+    Read by data.py / loss.py to build unsplit tokens + document-aligned
     cu_seqlens instead of the pre-split + cp-multiplied form, and by model.py
     to route those through the forward.
     """
     chunks = model if isinstance(model, (list, tuple)) else [model]
-    if args.qwen38_sft_mok_packing and not all(
-        getattr(chunk, "supports_qwen38_sft_mok_packing", False) for chunk in chunks
-    ):
-        raise ValueError("--qwen38-sft-mok-packing needs a Bridge model that consumes qwen38_sft_document_alignment")
     unsplit_chunks = [chunk for chunk in chunks if getattr(chunk, "uses_unsplit_forward", False)]
     if unsplit_chunks:
         alignments = [getattr(chunk, "unsplit_token_alignment", 1) for chunk in unsplit_chunks]
@@ -703,13 +704,24 @@ def _maybe_mark_unsplit_forward(args: argparse.Namespace, model: torch.nn.Module
             raise ValueError("unsplit_token_alignment must be a positive integer")
         args.uses_unsplit_forward = True
         args.unsplit_token_alignment = lcm(getattr(args, "unsplit_token_alignment", 1), *alignments)
-        return
-    try:
-        from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model import Qwen3VLModel
-    except ImportError:
-        return
-    if any(isinstance(chunk, Qwen3VLModel) for chunk in chunks):
-        args.uses_unsplit_forward = True
+    else:
+        try:
+            from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model import Qwen3VLModel
+        except ImportError:
+            pass
+        else:
+            if any(isinstance(chunk, Qwen3VLModel) for chunk in chunks):
+                args.uses_unsplit_forward = True
+
+    # Only Bridge-packed THD inputs carry per-document FP8 alignment metadata.
+    requires_alignment = args.qwen38_sft_mok_packing or (
+        getattr(args, "qkv_format", "thd") == "thd"
+        and not getattr(args, "global_packed_thd_cp", False)
+        and needs_unsplit_forward(args)
+        and fp8_cp_document_rows(args, getattr(args, "context_parallel_size", 1)) is not None
+    )
+    if requires_alignment and not all(getattr(chunk, "supports_qwen38_sft_mok_packing", False) for chunk in chunks):
+        raise ValueError("FP8 document packing needs a Bridge model that consumes qwen38_sft_document_alignment")
 
 
 def synchronize_model_setup(args: argparse.Namespace, local_error: str | None = None) -> None:
@@ -1187,12 +1199,7 @@ def get_bridge_distributed_model(
             post_process = bool(getattr(model_chunk, "post_process", False))
             sends_pipeline_output.append(not post_process)
             _configure_bridge_model(provider, model_chunk, args, role, post_process, projection_chunks)
-            freeze_model_params(model_chunk, args)
-            # Bind after freezing so MoK can check the actual routed weights before MFSDP wrapping.
-            if "routed-experts" in (getattr(args, "fp8_target_modules", None) or ()):
-                from relax.backends.megatron.fp8.mok_binding import configure_mok
-
-                configure_mok(model_chunk, args, post_process=post_process)
+            _freeze_and_bind_experts(model_chunk, args, post_process)
             ensure_sequence_classification_head_trainable(model_chunk, args, role, post_process)
             install_conditional_branch_sync(args, model_chunk)
         if projection_chunks:
@@ -1274,6 +1281,16 @@ def get_bridge_distributed_model(
     return model
 
 
+def _freeze_and_bind_experts(model: GPTModel, args: argparse.Namespace, post_process: bool) -> None:
+    # Check the final trainability of routed weights before DDP or MFSDP takes ownership.
+    freeze_model_params(model, args)
+    if "routed-experts" in (getattr(args, "fp8_target_modules", None) or ()):
+        from relax.backends.megatron.fp8.mok_binding import configure_mok
+        from relax.models.qwen4.precision import is_qwen4_moe
+
+        configure_mok(model, args, post_process=post_process, allow_ddp=is_qwen4_moe(model))
+
+
 def wrap_model_provider_with_freeze(original_provider, args):
     def wrapped_provider(pre_process=True, post_process=True, vp_stage=None, **kwargs):
         if vp_stage is None and mpu.get_virtual_pipeline_model_parallel_world_size() is not None:
@@ -1287,7 +1304,7 @@ def wrap_model_provider_with_freeze(original_provider, args):
             **kwargs,
         )
 
-        freeze_model_params(model, args)
+        _freeze_and_bind_experts(model, args, post_process)
         ensure_sequence_classification_head_trainable(model, args, "actor", post_process)
 
         return model

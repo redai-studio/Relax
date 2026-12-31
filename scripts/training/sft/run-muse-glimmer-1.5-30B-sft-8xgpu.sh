@@ -73,8 +73,6 @@ RECOMPUTE="${RECOMPUTE:-full}"
 RECOMPUTE_MODULES="${RECOMPUTE_MODULES:-core_attn mlp layernorm}"
 OPTIMIZER_OFFLOAD_FRACTION="${OPTIMIZER_OFFLOAD_FRACTION:-1.0}"
 ATTENTION_BACKEND="${ATTENTION_BACKEND:-flash}"
-SELECTIVE_LOGITS="${SELECTIVE_LOGITS:-1}"
-LOGITS_CHUNK_SIZE="${LOGITS_CHUNK_SIZE:-2048}"
 LR="${LR:-5e-6}"
 RECOMPUTE_LOSS_FUNCTION="${RECOMPUTE_LOSS_FUNCTION:-1}"
 OVERLAP_DISTRIBUTED_OPTIMIZER="${OVERLAP_DISTRIBUTED_OPTIMIZER:-0}"
@@ -181,7 +179,7 @@ PERF_ARGS=(
     --colocate
     --cross-entropy-loss-fusion
     --sft-chunked-logits
-    --sft-logits-chunk-size "${LOGITS_CHUNK_SIZE}"
+    --log-probs-chunk-size "${LOG_PROBS_CHUNK_SIZE:-2048}"
     --no-offload-train
 )
 if [[ "${RECOMPUTE_LOSS_FUNCTION}" == 1 ]]; then PERF_ARGS+=(--recompute-loss-function); fi
@@ -238,15 +236,12 @@ WANDB_ARGS=(
     --tb-experiment-name "${EXP_NAME}-relax-${now}"
 )
 
-# Always forward allocator & multi-node NIC env vars to Ray workers; gate only RELAX_SFT_SELECTIVE_LOGITS.
 set +x
-export SELECTIVE_LOGITS
 export RUNTIME_ENV_JSON="$(python3 - <<'PY'
 import json, os
 runtime = json.loads(os.environ["RUNTIME_ENV_JSON"])
 env_vars = runtime.setdefault("env_vars", {})
-if os.environ.get("SELECTIVE_LOGITS") == "1":
-    env_vars["RELAX_SFT_SELECTIVE_LOGITS"] = "1"
+env_vars["RELAX_SELECTIVE_LOGITS"] = os.environ.get("RELAX_SELECTIVE_LOGITS", env_vars.get("RELAX_SELECTIVE_LOGITS", "1"))
 env_vars.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 for k in ("GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME", "NCCL_IB_HCA", "NCCL_IB_GID_INDEX", "NCCL_IB_TC"):
     if os.environ.get(k):
