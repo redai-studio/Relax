@@ -26,8 +26,9 @@ import time
 import uuid
 from array import array
 from collections import OrderedDict, deque
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 from relax.utils.logging_utils import get_logger
 

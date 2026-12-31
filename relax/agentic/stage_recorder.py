@@ -18,8 +18,9 @@ import copy
 import uuid
 from argparse import Namespace
 from collections import OrderedDict
+from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any, AsyncIterator, Iterable, Literal, Mapping
+from typing import TYPE_CHECKING, Any, Literal
 
 from relax.agentic.observability import sample_reward_fields
 from relax.utils.agentic_obs import (
