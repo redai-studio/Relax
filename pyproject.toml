@@ -158,12 +158,17 @@ select = [
     "FA",
 ]
 ignore = [
+    # Unnecessary collection call (allow `dict(...)` / `list()` / `tuple()`)
     "C408",
+    # Unnecessary dict comprehension for iterable (allow `{k: v for ...}` over `dict.fromkeys(...)`)
     "C420",
+    # Line too long (line wrapping is delegated to `ruff format`)
     "E501",
+    # Do not assign a lambda expression, use a `def`
     "E731",
+    # Ambiguous variable name (`l`, `O`, or `I`)
     "E741",
-    # Allow explicit open() mode arguments ("Explicit is better than implicit")
+    # Redundant open mode arguments (allow explicit `open(..., "r")`)
     "UP015",
 ]
 unfixable = ["NPY001"]
