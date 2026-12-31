@@ -10,36 +10,18 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import ray
+
+from relax.distributed.ray.colocate_scale_out import ColocateScaleOut
+from relax.distributed.ray.rollout import (
+    EngineGroup,
+    RolloutServer,
+    _get_engine_actor_states,
+)
 
 
 # Make this directory importable so test files can do ``from conftest import X``
 sys.path.insert(0, os.path.dirname(__file__))
-
-
-# ---------------------------------------------------------------------------
-# Conditional import -- tests are skipped when dependencies are missing.
-# ---------------------------------------------------------------------------
-try:
-    import ray
-
-    from relax.distributed.ray.rollout import (
-        EngineGroup,
-        RolloutServer,
-        _get_engine_actor_states,
-    )
-
-    # Extract the original Python class from the Ray actor wrapper so we can
-    # create lightweight instances without calling the heavy __init__.
-    from relax.distributed.ray.rollout import RolloutManager as _RayRM
-
-    # Ray's ActorClass stores the original Python class at
-    # __ray_metadata__.modified_class (Ray 2.x).
-    _meta = getattr(_RayRM, "__ray_metadata__", None)
-    _OriginalRM = getattr(_meta, "modified_class", None) or _RayRM
-    HAS_DEPS = True
-except ImportError:
-    HAS_DEPS = False
-    _OriginalRM = None
 
 
 # ---------------------------------------------------------------------------
@@ -103,6 +85,7 @@ def make_mock_engine(
     engine.continue_generation.remote.return_value = AwaitableValue(None)
     engine.flush_cache.remote.return_value = AwaitableValue(None)
     engine.is_evicted.remote.return_value = AwaitableValue(evicted)
+    engine.eviction_age.options.return_value.remote.return_value = AwaitableValue(0.0 if evicted else None)
     engine.set_weight_updating.remote.return_value = AwaitableValue(None)
     engine.get_pid_and_node_id.remote.return_value = AwaitableValue({"pid": 123, "node_id": "node1"})
     engine.init_weights_send_group_for_remote_instance.remote.return_value = AwaitableValue({"success": True})
@@ -246,12 +229,17 @@ def create_test_manager(args=None, servers=None):
     Bypasses ``__init__`` entirely and sets up the minimal state needed by the
     scaling methods.
     """
-    if _OriginalRM is None:
-        pytest.skip("Cannot create test manager: dependencies missing")
+    from relax.distributed.ray.rollout import RolloutManager
+
+    # Ray's ActorClass stores the original Python class at
+    # __ray_metadata__.modified_class (Ray 2.x). Keep this import outside the
+    # module-level try/except so runtime import errors propagate directly.
+    meta = getattr(RolloutManager, "__ray_metadata__", None)
+    manager_cls = getattr(meta, "modified_class", None) or RolloutManager
     if args is None:
         args = make_mock_args()
 
-    manager = object.__new__(_OriginalRM)
+    manager = object.__new__(manager_cls)
     manager._weight_sync_port_cursor = None
     manager._weight_sync_port_allocation_lock = asyncio.Lock()
     manager._scale_weight_sync_precheck_port_allocation_lock = asyncio.Lock()
@@ -261,7 +249,12 @@ def create_test_manager(args=None, servers=None):
     manager._scale_out_requests = {}
     manager._scale_in_requests = {}
     manager._engine_lifecycle_lock = threading.RLock()
+    manager._pending_pg_removals = []
     manager._training_weight_updating = False
+    manager._recovery_generate_active = False
+    manager._colocate = ColocateScaleOut(
+        args, manager._engine_lifecycle_lock, lambda: manager._training_weight_updating, manager.set_weight_updating
+    )
     manager._scale_out_weight_updating = False
     manager._next_engine_rank = max(
         (
@@ -295,20 +288,9 @@ def mock_args():
 
 
 @pytest.fixture
-def patch_ray_get():
-    """Replace ``ray.get`` directly on the module to unwrap
-    :class:`AwaitableValue`.
-
-    Using ``patch("ray.get", ...)`` is unreliable when Ray is initialised
-    because Ray may wrap the function internally.  Directly replacing the
-    attribute on the module object is the safest approach.
-    """
-    _original = ray.get
-    ray.get = mock_ray_get
-    try:
-        yield
-    finally:
-        ray.get = _original
+def patch_ray_get(monkeypatch):
+    """Unwrap AwaitableValue and restore nested ray.get overrides in reverse order."""
+    monkeypatch.setattr(ray, "get", mock_ray_get)
 
 
 @pytest.fixture

@@ -25,6 +25,7 @@ import logging
 import multiprocessing
 import os
 import re
+import threading
 from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
@@ -692,6 +693,9 @@ def filter_long_prompts(
             )
         ]
     elif processor:
+        # Ray runs evaluation in a worker thread. Forking there can inherit a locked log stream.
+        if num_workers <= 0 and threading.current_thread() is not threading.main_thread():
+            num_workers = 1
         actual_workers = min(multiprocessing.cpu_count(), len(samples), 8) if num_workers <= 0 else num_workers
 
         if actual_workers > 1 and len(samples) > 1:

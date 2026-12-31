@@ -9,6 +9,7 @@ on:
       - 'relax/**'
       - 'package.json'
       - 'scripts/tools/generate_openapi.py'
+      - 'scripts/tools/hot_tune_openapi.py'
       - '.github/workflows/deploy-docs.yml'
   pull_request:
   workflow_dispatch:

@@ -35,6 +35,7 @@ Implementation 模块将具体的 RL 组件部署为 Ray Serve 服务，通过 F
 |------|------|----------|
 | **Actor** | 策略模型训练 | [Actor API](./actor.md) |
 | **Rollout** | 通过 SGLang 生成样本 | [Rollout API](./rollout.md) |
+| **热调优** | 计划、灰度、推全、回退和采集 | [热调优 API](./hot-tuning.md) |
 | **GenRM** | 生成式奖励模型（LLM-as-judge）| [GenRM API](./genrm.md) |
 | **ActorFwd** | 前向推理 log-prob 计算 | [ActorFwd API](./actor-fwd.md) |
 

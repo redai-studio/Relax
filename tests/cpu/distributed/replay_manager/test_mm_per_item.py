@@ -12,6 +12,9 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
+from sglang.srt import runtime_context as context
+from sglang.srt.managers import mm_schedule as schedule
+from sglang.srt.managers.req_types import Modality, MultimodalDataItem
 
 from relax.distributed.replay_manager.backend import mm_sglang, sglang
 from relax.distributed.replay_manager.mm_embedding import read_mm_embedding, release_media_entries
@@ -23,8 +26,6 @@ from tests.cpu.distributed.replay_manager.test_mm_sglang import capture, finish 
     [("cold-tensor", False), ("cold-list", False), ("cache-hit", False), ("eviction", False), ("eviction", True)],
 )
 def test_per_item_capture_publishes_complete_embeddings_before_chunking(monkeypatch, capture, case, batched):  # noqa: F811
-    schedule = pytest.importorskip("sglang.srt.managers.mm_schedule")
-    context = pytest.importorskip("sglang.srt.runtime_context")
     runtime, store, _ = capture
     # Restore every native function that install_capture_patch replaces.
     for name in (
@@ -39,8 +40,6 @@ def test_per_item_capture_publishes_complete_embeddings_before_chunking(monkeypa
     if case.startswith("cold"):
         schedule.embedding_cache.max_size = 0
     monkeypatch.setattr(context, "get_parallel", lambda: SimpleNamespace(attn_tp_rank=0, tp_size=1))
-
-    from sglang.srt.managers.req_types import Modality, MultimodalDataItem
 
     images = []
     expected = {}
@@ -106,7 +105,7 @@ def test_per_item_capture_publishes_complete_embeddings_before_chunking(monkeypa
         )
     monkeypatch.setattr(sglang, "_install_response_patch", lambda *_: None)
     monkeypatch.setattr(sglang, "_install_abort_patch", lambda: None)
-    monkeypatch.setattr(mm_sglang, "model_hidden_size", lambda: 2560)
+    monkeypatch.setattr(context, "process_model_config", lambda: SimpleNamespace(hidden_size=2560))
     monkeypatch.setattr(mm_sglang, "MMCapture", lambda *a, **kw: runtime)
     monkeypatch.setenv("RELAX_REPLAY_ENGINE_PUBLISHER", '[0, "engine"]')
     mm_sglang.install_capture_patch(SimpleNamespace(store=lambda: store))

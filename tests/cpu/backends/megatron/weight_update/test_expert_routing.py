@@ -7,12 +7,15 @@ import importlib.util
 import sys
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+
+from relax.utils.types import ParamInfo
 
 
 # Spawned CPU workers must not run Megatron's model-registration side effects.
@@ -272,10 +275,7 @@ def _exchange_worker(rank: int, rendezvous: str, with_bridge: bool) -> None:
 
 
 def _check_bridge_chunk_rounds(rank: int, layout: ExpertLayout, *, interleaved: bool) -> None:
-    from types import SimpleNamespace
-
     from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
-    from relax.utils.types import ParamInfo
 
     iterator = object.__new__(bridge.HfWeightIteratorBridge)
     iterator.args = SimpleNamespace(update_weight_buffer_size=2304)
@@ -348,10 +348,7 @@ def _check_bridge_chunk_rounds(rank: int, layout: ExpertLayout, *, interleaved: 
 
 
 def _check_bf16_replicas(rank: int, layout: ExpertLayout) -> None:
-    from types import SimpleNamespace
-
     from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
-    from relax.utils.types import ParamInfo
 
     iterator = object.__new__(bridge.HfWeightIteratorBridge)
     iterator.args = SimpleNamespace(update_weight_buffer_size=4096)
@@ -443,17 +440,8 @@ def _check_bf16_replicas(rank: int, layout: ExpertLayout) -> None:
             assert iterator._unrouted_expert_buckets == iterator._unrouted_expert_broadcast_caches == []
 
 
-def _require_bridge_runtime() -> None:
-    pytest.importorskip("megatron.core", reason="Bridge iterator checks require Megatron Core", exc_type=ImportError)
-    pytest.importorskip(
-        "megatron.bridge", reason="Bridge iterator checks require Megatron Bridge", exc_type=ImportError
-    )
-
-
 @pytest.mark.parametrize("with_bridge", [False, True])
 def test_expert_routing_multirank_values_empty_ranks_and_cache_refresh(tmp_path, with_bridge, monkeypatch):
-    if with_bridge:
-        _require_bridge_runtime()
     # Enable native-crash tracebacks before spawned interpreters import torch.
     monkeypatch.setenv("PYTHONFAULTHANDLER", "1")
     mp.start_processes(
@@ -475,9 +463,7 @@ def test_expert_routing_rejects_model_expert_count_mismatch():
 
 
 def test_expert_routing_parallel_owner_buckets_respect_fanin_and_uneven_owners():
-    _require_bridge_runtime()
     from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import _bucket_experts_by_owner
-    from relax.utils.types import ParamInfo
 
     layout = ExpertLayout(8, 2, (0, 2), 4)
     infos = [

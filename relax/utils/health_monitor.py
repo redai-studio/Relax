@@ -5,7 +5,7 @@ from collections.abc import Callable
 
 import ray
 from ray.actor import ActorHandle
-from ray.exceptions import ActorDiedError, RayActorError
+from ray.exceptions import ActorDiedError, ActorUnavailableError, RayActorError
 
 from relax.utils.logging_utils import get_logger
 
@@ -37,7 +37,8 @@ class RolloutHealthMonitor:
         self._check_timeout = args.rollout_health_check_timeout
         self._check_first_wait = args.rollout_health_check_first_wait
         self._max_consecutive_failures = args.rollout_health_check_max_consecutive_failures
-        self._need_first_wait = True  # Need to wait after each resume
+        self._retry_unavailable = False
+        self._wakeup = threading.Event()
         self._is_checking_enabled = False  # Track if health checking should be active
         self._intentionally_removed: set = set()  # Engine indices being intentionally removed (scale-in)
         self._consecutive_failures: dict[int, int] = {}  # engine_id -> consecutive failure count
@@ -56,6 +57,7 @@ class RolloutHealthMonitor:
             return True
 
         logger.info("Starting RolloutHealthMonitor...")
+        self._wakeup.clear()
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
         self._pause_event.set()  # Start in paused state until resume() is called
@@ -79,7 +81,7 @@ class RolloutHealthMonitor:
         logger.info("Stopping RolloutHealthMonitor...")
         assert self._stop_event is not None
         self._stop_event.set()
-        # Also clear pause to let the thread exit
+        self._wakeup.set()
         if self._pause_event:
             self._pause_event.clear()
         self._is_checking_enabled = False
@@ -114,12 +116,12 @@ class RolloutHealthMonitor:
 
         Called when engines are onloaded.
         """
-        if self._pause_event is None:
+        if self._pause_event is None or not self._pause_event.is_set():
             return
         logger.info("Resuming health monitor...")
-        self._need_first_wait = True  # Need to wait after each resume
         self._pause_event.clear()
         self._is_checking_enabled = True
+        self._wakeup.set()
 
     def is_checking_enabled(self) -> bool:
         """Return whether health checking is currently enabled (not paused)."""
@@ -132,33 +134,20 @@ class RolloutHealthMonitor:
         assert self._stop_event is not None
         assert self._pause_event is not None
 
+        delay = None  # Start paused until the first resume.
         while not self._stop_event.is_set():
-            # Wait while paused
-            while self._pause_event.is_set() and not self._stop_event.is_set():
-                self._stop_event.wait(timeout=0.5)
+            if self._wakeup.wait(delay):
+                self._wakeup.clear()
+                # A resume starts a fresh grace period, replacing any old interval.
+                delay = self._check_first_wait
+                continue
+            if self._pause_event.is_set():
+                delay = None
+                continue
 
-            if self._stop_event.is_set():
-                break
-
-            # Do first wait after each resume (for large MoE models to be ready)
-            if self._need_first_wait:
-                logger.info(f"Health monitor doing first wait after resume: {self._check_first_wait}s")
-                if self._stop_event.wait(self._check_first_wait):
-                    logger.info("Health monitor stopped during first wait.")
-                    break
-                if self._pause_event.is_set():
-                    # Got paused during first wait, skip this round and wait again next resume
-                    logger.info("Health monitor paused during first wait, will wait again next resume.")
-                    continue
-                self._need_first_wait = False
-
-            # Run health checks
-            if not self._pause_event.is_set() and not self._stop_event.is_set():
-                self._run_health_checks()
-
-            # Wait for next check interval
-            if self._stop_event.wait(self._check_interval):
-                break
+            self._retry_unavailable = False
+            self._run_health_checks()
+            delay = min(1.0, self._check_interval) if self._retry_unavailable else self._check_interval
 
     def _run_health_checks(self) -> None:
         for rollout_engine_id, engine in enumerate(self._engine_group.engines):
@@ -180,6 +169,11 @@ class RolloutHealthMonitor:
         try:
             ray.get(engine.health_generate.remote(timeout=self._check_timeout))
         except RayActorError as e:
+            if self._on_actor_dead is not None and isinstance(e, ActorUnavailableError):
+                # Ray can report a lost node before it confirms actor death. Keep
+                # this handle so a later probe can fence the original request.
+                self._retry_unavailable = True
+                return
             # Hard death: the whole rollout actor (or its node) is gone. The
             # consecutive-failure counter can never recover from this, so bypass
             # it and kill/rebuild immediately.

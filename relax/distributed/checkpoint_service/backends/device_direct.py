@@ -434,6 +434,25 @@ class DeviceDirectBackend(CommBackend):
                 continue
             yield name, tensor
 
+    def disconnect_actor(self) -> None:
+        """Detach both ends of an idle weight transport before replacing the
+        sender."""
+        if self.role_info.role_name == "actor_fwd":
+            groups = self._model_update_groups_for_actor_fwd_ref
+            if groups is not None:
+                for group in groups.values():
+                    dist.destroy_process_group(group)
+                self._model_update_groups_for_actor_fwd_ref = None
+            return
+
+        self.reset_inference_transport("actor_fwd")
+        if self._model_update_groups is not None:
+            requests = self._batch_request("/destroy_weights_update_group", {"group_name": self._group_name})
+            dist.destroy_process_group(self._model_update_groups)
+            self._model_update_groups = None
+            _await_rollout_futures(requests, timeout=60)
+        self.reset_inference_transport("rollout")
+
     def _close_shard_p2p(self) -> None:
         """Close Shard P2P driver/staging state safely (safe when bypassed in
         tests)."""
@@ -592,7 +611,7 @@ class DeviceDirectBackend(CommBackend):
             timeout: Optional per-request HTTP timeout in seconds.
 
         Returns:
-            list of Ray futures for the remote calls.
+            Ray object references or local HTTP request futures.
         """
         if not self.rollout_engines:
             logger.warning("No rollout engines available for batch request")
@@ -1007,9 +1026,9 @@ class DeviceDirectBackend(CommBackend):
         )
 
     def _validate_shard_p2p_receivers(self, group: Any, health_source: int) -> None:
-        """Verify every healthy rollout engine supports Shard P2P (no
-        speculative decoding, CUDA device, loader registered); otherwise
-        disable Shard P2P collectively."""
+        """Verify every healthy rollout engine supports Shard P2P (CUDA device,
+        supported parallelism, loader registered); otherwise disable Shard P2P
+        collectively."""
         from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
             retire_rollout_engines,
             validate_shard_p2p_server_infos,
@@ -1064,6 +1083,8 @@ class DeviceDirectBackend(CommBackend):
                 "serialized_named_tensors": [serialized] * count_by_engine[id(engine)],
                 "load_format": SHARD_P2P_LOADER,
                 "flush_cache": False,
+                "selector": "target",
+                "disable_draft_model": True,
             }
             if timeout_s is not None:
                 return engine.make_request.remote("/update_weights_from_tensor", req_payload, timeout=timeout_s)
@@ -1837,6 +1858,17 @@ class DeviceDirectBackend(CommBackend):
                 exp_err = f"{type(exc).__name__}: {exc}"
         _sync_pass_error(exp_err, "native expert weight pass failed")
 
+    def _shard_p2p_audit_zero_draft(self) -> bool | list[bool]:
+        if not getattr(self.args, "enable_mtp_training", False):
+            return False
+        topo = getattr(self, "rollout_topology", {}) or {}
+        return [
+            bool((info.get("metadata") or {}).get("sync_nextn_draft"))
+            if isinstance(info := topo.get(r, topo.get(str(r))), Mapping)
+            else False
+            for r in sorted(self.rollout_engines.keys())
+        ]
+
     def _update_weights_via_shard_p2p(self, *, rollout_only: bool, pbar: tqdm | None) -> None:
         """Disaggregated/Hybrid Shard P2P direct weight sync (`Actor ->
         Rollout`) with native fallback and decoupled `actor_fwd`/`reference`
@@ -1886,6 +1918,7 @@ class DeviceDirectBackend(CommBackend):
                     rollout_only=True, actor_fwd_only=False, pbar=pbar
                 ),
                 post_baseline=device_module.empty_cache,
+                zero_draft=self._shard_p2p_audit_zero_draft() if rank == 0 else False,
             )
 
         need_bind = (
@@ -2373,12 +2406,22 @@ class DeviceDirectBackend(CommBackend):
         named_tensors.clear()
 
         def _send_expert_bucket() -> None:
-            flattened = [pair for rank_params in all_gathered_params for pair in rank_params]
+            if self._use_bridge:
+                from .shard_p2p.unified_source import iter_bridge_experts
+
+                # Raw receivers also need one global tensor per stacked expert
+                # parameter. Rollout exclusions never apply to ActorFwd/Ref.
+                experts = iter_bridge_experts(
+                    all_gathered_params, self._bridge_converter, skip_rollout_names if rollout_only else frozenset()
+                )
+            else:
+                experts = (pair for rank_params in all_gathered_params for pair in rank_params)
             if not rollout_only:
-                self._update_bucket_weights_from_distributed_for_actor_fwd_ref(flattened)
+                experts = list(experts)
+                self._update_bucket_weights_from_distributed_for_actor_fwd_ref(experts)
             if not actor_fwd_only:
                 converted_hf_tensors = []
-                for name, param in flattened:
+                for name, param in experts:
                     if name in skip_rollout_names:
                         continue
                     if self._use_bridge:
@@ -2390,7 +2433,6 @@ class DeviceDirectBackend(CommBackend):
                 if converted_hf_tensors:
                     self._update_bucket_weights_from_distributed(converted_hf_tensors, pbar)
                     converted_hf_tensors.clear()
-            flattened.clear()
 
         self._sync_pp_src_action(_send_expert_bucket, context="expert bucket weight update")
         all_gathered_params.clear()

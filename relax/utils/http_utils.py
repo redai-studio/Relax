@@ -69,7 +69,7 @@ def router_routing_policies(args: Namespace) -> tuple[str | None, ...]:
     return (policy,)
 
 
-def is_expected_sglang_499(error: httpx.HTTPStatusError) -> bool:
+def is_expected_sglang_499(error: httpx.HTTPStatusError, *, openai_format: bool = False) -> bool:
     """Return whether an HTTP error is SGLang's pre-dispatch abort.
 
     In SGLang v0.5.17 a ``/generate`` request that is aborted before it reaches
@@ -88,12 +88,13 @@ def is_expected_sglang_499(error: httpx.HTTPStatusError) -> bool:
         return False
     if not isinstance(body, dict):
         return False
-    error = body.get("error")
-    if not isinstance(error, dict):
+    # The OpenAI-compatible endpoint returns ErrorResponse at the top level.
+    detail = body if openai_format else body.get("error")
+    if not isinstance(detail, dict):
         # A gateway 499 whose "error" is a string/list/number is not the SGLang
         # abort contract — keep it visible rather than crashing on ``.get``.
         return False
-    message = error.get("message", "")
+    message = detail.get("message", "")
     # Anchored full match on SGLang's RequestAbortedError text; <rid> is a single
     # non-space token. Fail-safe: anything else surfaces as a real error.
     return isinstance(message, str) and re.fullmatch(r"Request \S+ was aborted", message) is not None
@@ -390,10 +391,14 @@ def init_http_client(args):
     if not args.rollout_num_gpus:
         return
 
-    _client_concurrency = args.sglang_server_concurrency * args.rollout_num_gpus // args.rollout_num_gpus_per_engine
+    http_gpus = getattr(args, "_rollout_http_num_gpus", args.rollout_num_gpus)
+    _client_concurrency = args.sglang_server_concurrency * http_gpus // args.rollout_num_gpus_per_engine
     if _http_client is None:
+        # RolloutDispatchGate limits native requests across live concurrency and TP
+        # changes. A second, fixed pool limit would cap them at the startup capacity.
+        max_connections = None if getattr(args, "_rollout_update_pool", False) else _client_concurrency
         _http_client = httpx.AsyncClient(
-            limits=httpx.Limits(max_connections=_client_concurrency),
+            limits=httpx.Limits(max_connections=max_connections),
             timeout=httpx.Timeout(None),
             trust_env=False,
         )

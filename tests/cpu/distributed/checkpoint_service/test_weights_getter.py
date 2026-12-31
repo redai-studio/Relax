@@ -21,12 +21,14 @@ from argparse import Namespace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import pytest
 import torch
 import torch.distributed as dist
 
 from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
+from relax.distributed.checkpoint_service.backends import device_direct
 from relax.distributed.checkpoint_service.backends.device_direct import DeviceDirectBackend
+from relax.distributed.checkpoint_service.client import engine as engine_mod
+from relax.distributed.checkpoint_service.config import BackendType
 
 
 def _bare_backend(*, weights_getter, device, use_bridge=False) -> DeviceDirectBackend:
@@ -80,9 +82,6 @@ def test_skipped_snapshot_is_not_staged_to_gpu():
 
 
 def test_bridge_snapshot_names_are_initialized_before_first_sync(monkeypatch):
-    from relax.distributed.checkpoint_service.backends import device_direct
-    from relax.distributed.checkpoint_service.config import BackendType
-
     model = torch.nn.Linear(2, 2, bias=False)
     snapshot = model.weight.detach().clone()
 
@@ -126,8 +125,6 @@ def test_bridge_snapshot_names_are_initialized_before_first_sync(monkeypatch):
 
 
 def test_engine_client_threads_weights_getter(monkeypatch):
-    from relax.distributed.checkpoint_service.client import engine as engine_mod
-
     def weights_getter():
         return {"w": torch.randn(2)}
 
@@ -184,7 +181,6 @@ def _import_actor_module():
 
 
 def test_rollout_only_skips_actor_fwd_group_init(monkeypatch):
-    pytest.importorskip("megatron.core")
     actor_mod = _import_actor_module()
 
     actor = actor_mod.MegatronTrainRayActor.__new__(actor_mod.MegatronTrainRayActor)

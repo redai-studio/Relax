@@ -3,19 +3,23 @@
 """Behavioral checks for Relax's private patch on the official SGLang
 release."""
 
-from importlib import metadata
+from array import array
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from packaging.version import Version
-
-
-torch = pytest.importorskip("torch")
-pytest.importorskip("sglang")
-SGLANG_VERSION = Version(metadata.version("sglang"))
-SGLANG_V1 = SGLANG_VERSION >= Version("1.0.0")
-pytestmark = pytest.mark.skipif(SGLANG_VERSION < Version("0.5.21"), reason="SGLang 0.5.21")
+import torch
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_TOKEN, TreeSlot
+from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
+from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.unified_cache.cache_action import BackupKV
+from sglang.srt.runtime_context import get_context
+from sglang.srt.utils import MultiprocessingSerializer, SafeUnpickler
+from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 
 
 @pytest.mark.parametrize("kernel_heads", [12])
@@ -42,9 +46,6 @@ def test_deepseek_sink_refresh_keeps_existing_views(kernel_heads):
 
 
 def _v1_tree(backend):
-    from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-    from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_TOKEN, TreeSlot
-    from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
     pool = Mock(spec=HybridReqToTokenPool, holds_state_slots=True)
@@ -69,14 +70,43 @@ def _v1_tree(backend):
     return cache
 
 
-def _check_v1_tail(backend):
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_real_deferred_checkpoint_respects_namespace_and_cache_salt(backend):
+    with get_context().override_server_args(hybrid_cache_checkpoints_level=2, mamba_max_states_per_path=-1):
+        core = _v1_tree(backend).tree_core
+        core.write_through_threshold = 2
+    key = RadixKey(array("q", range(256)), extra_key="adapter", cache_salt="tenant")
+    step = core.begin_insert(
+        InsertParams(
+            key=key,
+            value=torch.arange(1000, 1256, dtype=torch.int64),
+            mamba_value=torch.tensor([256], dtype=torch.int64),
+            prev_prefix_len=0,
+            inserted_len=0,
+        )
+    )
+    actions = list(step.actions)
+    while step.result is None:
+        step = core.resume_insert()
+        actions.extend(step.actions)
+    actions.extend(core.end_insert())
+    assert actions == []
+    node = core.match_full_device_prefix(key)[1]
+    assert not core.is_root(node)
+    for extra_key, cache_salt, expected in [
+        ("adapter", "tenant", 256),
+        ("other-adapter", "tenant", 0),
+        ("adapter", "other-tenant", 0),
+    ]:
+        key = RadixKey(array("q", range(256)), extra_key=extra_key, cache_salt=cache_salt)
+        assert core.match_full_device_prefix(key)[0] == expected
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_real_tree_final_short_tail_uses_backend_neutral_identity_and_clears_once(backend):
     """A level-2 Mamba checkpoint is held until finish, then counted once per
     request."""
-    from array import array
-
     from sglang.srt.managers.schedule_batch import ReqKvInfo
-    from sglang.srt.mem_cache.unified_cache.cache_action import BackupKV
-    from sglang.srt.runtime_context import get_context
 
     with get_context().override_server_args(hybrid_cache_checkpoints_level=2, mamba_max_states_per_path=-1):
         cache = _v1_tree(backend)
@@ -125,176 +155,8 @@ def _check_v1_tail(backend):
             cache.unlock(req.lock)
 
 
-def _deferred_tree(backend, *, enabled=True):
-    from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-    from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
-    from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-    from sglang.srt.mem_cache.unified_cache.components import (
-        FullComponent,
-        MambaComponent,
-    )
-    from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
-    from sglang.srt.runtime_context import get_context
-
-    if SGLANG_V1:
-        with get_context().override_server_args(hybrid_cache_checkpoints_level=2, mamba_max_states_per_path=-1):
-            core = _v1_tree(backend).tree_core
-            core.write_through_threshold = 2
-            return core
-
-    with get_context().override_server_args(_mamba_cache_chunk_size=256, mamba_max_states_per_path=-1):
-        params = CacheInitParams(
-            disable=False,
-            req_to_token_pool=Mock(spec=HybridReqToTokenPool),
-            token_to_kv_pool_allocator=None,
-            page_size=64,
-            enable_mamba_extra_buffer=True,
-            tree_components=(ComponentType.FULL, ComponentType.MAMBA),
-        )
-        if backend == "rust":
-            from sglang.srt.mem_cache.rust_tree_core.adapter import RustUnifiedTreeCore
-
-            core = RustUnifiedTreeCore(params)
-        else:
-            cache = SimpleNamespace(enable_session_radix_cache=False, token_to_kv_pool_allocator=None)
-            components = {
-                ComponentType.FULL: FullComponent(cache, params),
-                ComponentType.MAMBA: MambaComponent(cache, params),
-            }
-            core = UnifiedTreeCore(params, components)
-            cache.tree_core = core
-    if enabled:
-        core.set_hicache_enabled()
-    core.write_through_threshold = 2
-    return core
-
-
-def _chunked_checkpoint(core, length=256, *, prefix_len=0, tokens=None, mamba_slot=None, value_offset=1000):
-    from array import array
-
-    from sglang.srt.mem_cache.base_prefix_cache import InsertParams
-    from sglang.srt.mem_cache.radix_cache import RadixKey
-
-    key = RadixKey(array("q", range(length) if tokens is None else tokens), extra_key="adapter", cache_salt="tenant")
-    progress = {"inserted_len": prefix_len} if SGLANG_V1 else {"chunked": True}
-    step = core.begin_insert(
-        InsertParams(
-            key=key,
-            value=torch.arange(value_offset, value_offset + length, dtype=torch.int64),
-            mamba_value=torch.tensor([length if mamba_slot is None else mamba_slot], dtype=torch.int64),
-            prev_prefix_len=prefix_len,
-            **progress,
-        )
-    )
-    actions = list(step.actions)
-    while step.result is None:
-        step = core.resume_insert()
-        actions.extend(step.actions)
-    actions.extend(core.end_insert())
-    assert actions == []
-    return core.match_full_device_prefix(key)[1]
-
-
-@pytest.mark.parametrize("backend", ["python", "rust"])
-def test_real_deferred_checkpoint_respects_namespace_and_cache_salt(backend):
-    from array import array
-
-    from sglang.srt.mem_cache.radix_cache import RadixKey
-
-    core = _deferred_tree(backend)
-    node = _chunked_checkpoint(core)
-    assert not core.is_root(node)
-    for extra_key, cache_salt, expected in [
-        ("adapter", "tenant", 256),
-        ("other-adapter", "tenant", 0),
-        ("adapter", "other-tenant", 0),
-    ]:
-        key = RadixKey(array("q", range(256)), extra_key=extra_key, cache_salt=cache_salt)
-        assert core.match_full_device_prefix(key)[0] == expected
-
-
-@pytest.mark.parametrize("backend,condition", [("python", "finished"), ("rust", "finished")])
-def test_real_tree_final_short_tail_uses_backend_neutral_identity_and_clears_once(backend, condition):
-    if SGLANG_V1:
-        _check_v1_tail(backend)
-        return
-
-    from sglang.srt.managers.schedule_batch import FINISH_ABORT
-    from sglang.srt.mem_cache.base_prefix_cache import InsertResult
-    from sglang.srt.mem_cache.unified_cache.cache_action import BackupKV
-    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-
-    core = _deferred_tree(backend)
-    core.write_through_threshold = 1
-    node = _chunked_checkpoint(core)
-    receipt = core.inc_lock_ref(node).to_dec_params()
-    root = core.root_node_handle("adapter")
-    marker = (root, node, 256)
-    if condition == "stale_root":
-        core.reset()
-        node = _chunked_checkpoint(core)
-        receipt = core.inc_lock_ref(node).to_dec_params()
-    elif condition == "stale_node":
-        marker = (root, root, 256)
-    elif condition == "stale_length":
-        marker = (root, node, 192)
-    request = SimpleNamespace(
-        _hicache_deferred_chunked_backup=marker,
-        origin_input_ids=list(range(256)),
-        output_ids=[1],
-        kv=SimpleNamespace(req_pool_idx=0, cache_protected_len=256),
-        last_node=node,
-        priority=0,
-        session_id=None,
-        kv_rotation_base=None,
-        extra_key="adapter",
-        cache_salt="tenant",
-        finished_reason=FINISH_ABORT() if condition == "abort" else None if condition == "unfinished" else object(),
-    )
-    actions = []
-    events = []
-
-    def apply_actions(pending):
-        assert not events and request.kv.cache_protected_len == 256
-        actions.extend(pending)
-
-    cache = SimpleNamespace(
-        disable=False,
-        cache_controller=object(),
-        enable_mamba_extra_buffer=True,
-        enable_session_radix_cache=False,
-        page_size=64,
-        req_to_token_pool=SimpleNamespace(req_to_token=torch.arange(512).reshape(1, 512)),
-        tree_core=core,
-        _components_tuple=[
-            SimpleNamespace(
-                component_type="mamba",
-                prepare_for_caching_req=lambda **kwargs: 0,
-                floor_cache_len=lambda size: size,
-                cleanup_after_caching_req=lambda *args, **kwargs: events.append("cleanup"),
-            )
-        ],
-        insert=lambda params: InsertResult(prefix_len=0, last_device_node=core.root_node_handle("adapter")),
-        _apply_cache_actions=apply_actions,
-    )
-    try:
-        UnifiedRadixCache.insert_req(cache, request, up_to=257)
-        assert request._hicache_deferred_chunked_backup is None
-        assert len(actions) == (1 if condition == "finished" else 0)
-        if actions:
-            assert isinstance(actions[0], BackupKV) and actions[0].node_ids == [node]
-        UnifiedRadixCache.insert_req(cache, request, up_to=257)
-        assert len(actions) == (1 if condition == "finished" else 0)
-        assert events == ["cleanup", "cleanup"]
-    finally:
-        core.dec_lock_ref(node, receipt)
-
-
 @pytest.mark.parametrize("kind,output_str", [("named", False)])
 def test_relax_weight_payloads_use_native_safe_pickle_types(monkeypatch, record_property, kind, output_str):
-    from sglang.srt.utils import MultiprocessingSerializer, SafeUnpickler
-    from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
-
     named = [("bf16", torch.arange(4, dtype=torch.bfloat16)), ("fp32", torch.arange(4.0)), ("ids", torch.arange(2))]
     if kind == "mixed_bucket":
         bucket = FlattenedTensorBucket(named_tensors=named)
@@ -343,7 +205,6 @@ def test_relax_weight_payloads_use_native_safe_pickle_types(monkeypatch, record_
 @pytest.mark.parametrize("elastic", [False])
 def test_skip_server_warmup_never_freezes_gc_before_http_bind(monkeypatch, elastic):
     from sglang.srt.entrypoints import http_server
-    from sglang.srt.runtime_context import get_context
 
     manager = SimpleNamespace(server_status=None)
     monkeypatch.setattr(http_server, "_global_state", SimpleNamespace(tokenizer_manager=manager))
@@ -363,7 +224,6 @@ def test_skip_server_warmup_never_freezes_gc_before_http_bind(monkeypatch, elast
 
 @pytest.fixture
 def legacy_load_service(monkeypatch):
-    fastapi = pytest.importorskip("fastapi")
     from sglang.srt.entrypoints import http_server
 
     manager = SimpleNamespace(get_loads=AsyncMock(return_value=[]))
@@ -371,7 +231,7 @@ def legacy_load_service(monkeypatch):
     monkeypatch.setattr(http_server, "_global_state", SimpleNamespace(tokenizer_manager=manager))
     monkeypatch.setattr(http_server, "time", SimpleNamespace(perf_counter=clock))
     # Keep the registered routes without starting the server or its middleware.
-    return fastapi.FastAPI(routes=http_server.app.routes), manager, clock
+    return FastAPI(routes=http_server.app.routes), manager, clock
 
 
 def _snapshot(rank, running, waiting, total, used):
@@ -385,7 +245,6 @@ def _snapshot(rank, running, waiting, total, used):
 
 
 def test_legacy_load_preserves_router_array_and_dp_token_accounting(legacy_load_service):
-    TestClient = pytest.importorskip("fastapi.testclient").TestClient
     app, manager, clock = legacy_load_service
     manager.get_loads.return_value = [_snapshot(2, 2, 3, 70, 20), _snapshot(7, 0, 4, 100, 60)]
     with TestClient(app) as client:
@@ -416,7 +275,6 @@ def test_legacy_load_preserves_router_array_and_dp_token_accounting(legacy_load_
 
 
 def test_legacy_load_does_not_report_fake_idle_on_backend_error(legacy_load_service):
-    TestClient = pytest.importorskip("fastapi.testclient").TestClient
     app, manager, _ = legacy_load_service
     manager.get_loads.side_effect = RuntimeError("load snapshots unavailable")
     with TestClient(app, raise_server_exceptions=False) as client:
@@ -426,7 +284,6 @@ def test_legacy_load_does_not_report_fake_idle_on_backend_error(legacy_load_serv
     assert response.text == "Internal Server Error"
 
 
-@pytest.mark.skipif(not SGLANG_V1, reason="SGLang v1 with Transformers 5.23")
 def test_diffusion_qwen_vl_outputs_preserve_rope_deltas():
     from sglang.multimodal_gen.runtime.models.encoders import qwen2_5vl, qwen3vl
 

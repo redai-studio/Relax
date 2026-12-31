@@ -1,14 +1,14 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """Exercise lazy reads and row identity on real Parquet files."""
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
+
+from relax.utils.data.streaming_dataset import CompositeStreamingReader, StreamingReader
 
 
 def test_streaming_parquet_lazy_reads_only_requested_groups(tmp_path, monkeypatch):
-    pa = pytest.importorskip("pyarrow")
-    pq = pytest.importorskip("pyarrow.parquet")
-    from relax.utils.data.streaming_dataset import StreamingReader
-
     rows = [{"nested": [{"num": i}], "binary": bytes([i])} for i in range(7)]
     path = tmp_path / "part.parquet"
     pq.write_table(pa.Table.from_pylist(rows), path, row_group_size=3)
@@ -34,10 +34,6 @@ def test_streaming_parquet_lazy_reads_only_requested_groups(tmp_path, monkeypatc
 
 @pytest.mark.parametrize("lazy", ["0", "1"])
 def test_streaming_parquet_batch_respects_file_slice(tmp_path, monkeypatch, lazy):
-    pa = pytest.importorskip("pyarrow")
-    pq = pytest.importorskip("pyarrow.parquet")
-    from relax.utils.data.streaming_dataset import StreamingReader
-
     path = tmp_path / "sliced.parquet"
     pq.write_table(pa.table({"n": [0, 1, 2, 3]}), path, row_group_size=2)
     monkeypatch.setenv("RELAX_PARQUET_LAZY_READ", lazy)
@@ -53,10 +49,6 @@ def test_streaming_parquet_batch_respects_file_slice(tmp_path, monkeypatch, lazy
 
 
 def test_streaming_parquet_lazy_keeps_shard_and_row_identity(tmp_path, monkeypatch):
-    pa = pytest.importorskip("pyarrow")
-    pq = pytest.importorskip("pyarrow.parquet")
-    from relax.utils.data.streaming_dataset import CompositeStreamingReader
-
     paths = []
     for part in range(2):
         path = tmp_path / f"part-{part}.parquet"

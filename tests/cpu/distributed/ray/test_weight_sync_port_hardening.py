@@ -22,16 +22,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-
-
-try:
-    from relax.distributed.ray.rollout import ScaleOutStatus  # noqa: F401
-    from relax.utils import misc
-
-    HAS_DEPS = True
-except ImportError:
-    HAS_DEPS = False
-
 from conftest import (
     AwaitableValue,
     create_test_manager,
@@ -40,11 +30,11 @@ from conftest import (
     make_rollout_server,
 )
 
-
-pytestmark = pytest.mark.skipif(not HAS_DEPS, reason="Missing ray/sglang dependencies")
-
-
-from relax.utils.logging_utils import get_logger  # noqa: E402
+from relax.distributed.ray import ray_actor
+from relax.distributed.ray.genrm import _allocate_genrm_engine_addr_and_ports
+from relax.distributed.ray.rollout import _allocate_rollout_engine_addr_and_ports_normal
+from relax.utils import misc
+from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
@@ -54,9 +44,6 @@ EPHEMERAL_FLOOR = 32768  # Linux default ephemeral range starts here.
 
 
 def test_dist_ports_follow_the_group_and_judge_attention_dp_widths(patch_ray_get):
-    from relax.distributed.ray.genrm import _allocate_genrm_engine_addr_and_ports
-    from relax.distributed.ray.rollout import _allocate_rollout_engine_addr_and_ports_normal
-
     args = SimpleNamespace(
         num_gpus_per_node=8,
         rollout_num_gpus_per_engine=8,
@@ -81,9 +68,26 @@ def test_dist_ports_follow_the_group_and_judge_attention_dp_widths(patch_ray_get
     assert second - first == 30 + 2
 
 
-def test_diffusion_ports_keep_the_offline_broker_free_on_each_replica(patch_ray_get):
-    from relax.distributed.ray.rollout import _allocate_rollout_engine_addr_and_ports_normal
+def test_genrm_split_uses_actual_hosts_and_nonoverlapping_ports(patch_ray_get):
+    from relax.distributed.ray.genrm import _allocate_genrm_engine_addr_and_ports
 
+    def engine(host):
+        actor = make_mock_engine()
+        actor._get_current_node_ip_and_free_port.remote.side_effect = lambda start_port=10000, **kw: AwaitableValue(
+            (host, start_port)
+        )
+        return actor
+
+    args = SimpleNamespace(num_gpus_per_node=8, genrm_num_gpus=12, genrm_num_gpus_per_engine=4)
+    hosts = ["192.0.2.1", "192.0.2.2", "192.0.2.2"]
+    ports = _allocate_genrm_engine_addr_and_ports(args=args, new_engines=list(enumerate(map(engine, hosts))))
+    assert [ports[rank]["host"] for rank in range(3)] == hosts
+    assert ports[1]["port"] != ports[2]["port"]
+    assert ports[1]["dist_init_addr"].startswith(hosts[1] + ":")
+    assert ports[1]["dist_init_addr"] != ports[2]["dist_init_addr"]
+
+
+def test_diffusion_ports_keep_the_offline_broker_free_on_each_replica(patch_ray_get):
     def allocate(start_port=10000, consecutive=1):
         # The first HTTP port is available, but its adjacent broker port is occupied.
         if start_port <= 18001 < start_port + consecutive:
@@ -116,8 +120,6 @@ def test_diffusion_ports_keep_the_offline_broker_free_on_each_replica(patch_ray_
 
 @pytest.mark.parametrize("gpus_per_engine", [4, 16], ids=["independent-tp4", "two-node-tp16"])
 def test_adjacent_engine_ranks_allocate_ports_on_their_own_nodes(patch_ray_get, gpus_per_engine):
-    from relax.distributed.ray.rollout import _allocate_rollout_engine_addr_and_ports_normal
-
     def engine_on(host, first_free_port):
         engine = make_mock_engine()
         engine._get_current_node_ip_and_free_port.remote.side_effect = lambda start_port=10000, consecutive=1: (
@@ -170,7 +172,6 @@ def test_multinode_rollout_defaults_base_port_to_20000_below_ephemeral(patch_ray
     """Multi-node rollout engines default to port 20000 (above Ray worker/GenRM
     ports and below Linux's ephemeral range), while single-node stays at
     15000."""
-    from relax.distributed.ray.rollout import _allocate_rollout_engine_addr_and_ports_normal
 
     def engine_on(host: str):
         engine = make_mock_engine()
@@ -214,7 +215,6 @@ def test_multinode_dist_ports_require_common_free_block_across_ranks(patch_ray_g
     """A busy port on a non-head rank must push the shared dist_init_addr block
     forward until every rank in the engine has the full window free, skipping
     reserved GenRM ports and failing cleanly if no valid port block remains."""
-    from relax.distributed.ray.rollout import _allocate_rollout_engine_addr_and_ports_normal
 
     def engine_with_busy(host: str, busy: set[int], first_free: int = 15000):
         def probe(start_port=10000, consecutive=1):
@@ -264,9 +264,6 @@ def test_multinode_dist_ports_require_common_free_block_across_ranks(patch_ray_g
 
 @pytest.mark.parametrize("peer_busy", [False, True])
 def test_multinode_dist_ports_last_legal_block(patch_ray_get, peer_busy):
-    from relax.distributed.ray import ray_actor
-    from relax.distributed.ray.rollout import _allocate_rollout_engine_addr_and_ports_normal
-
     def engine_on(host, busy):
         def available(port):
             assert port <= 65535  # Fail fast if the real scanner ever runs past the TCP limit.
@@ -331,8 +328,6 @@ def test_rollout_ports_exclude_configured_genrm_windows(
 ):
     """A free-but-not-yet-bound judge port must not become a rollout
     TCPStore."""
-    from relax.distributed.ray.rollout import _allocate_rollout_engine_addr_and_ports_normal
-
     genrm_kwargs = {"genrm_instances": None, "genrm_model_path": None, **genrm_config}
     args = SimpleNamespace(num_gpus_per_node=1, rollout_num_gpus_per_engine=1, sglang_dp_size=1, **genrm_kwargs)
     engine = make_mock_engine()

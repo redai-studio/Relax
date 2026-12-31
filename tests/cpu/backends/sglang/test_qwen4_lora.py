@@ -4,6 +4,8 @@
 
 import pytest
 import torch
+from sglang.srt.configs.qwen4_exp import Qwen4ExpTextConfig
+from sglang.srt.layers.linear import ReplicatedLinear
 
 
 @pytest.mark.parametrize(
@@ -15,8 +17,7 @@ import torch
     ],
 )
 def test_gdn_lora_auto_detection_requires_model_support(model_name, supports_ba):
-    qwen4 = pytest.importorskip("sglang.srt.models.qwen4_exp", exc_type=ImportError)
-    from sglang.srt.layers.linear import ReplicatedLinear
+    import sglang.srt.models.qwen4_exp as qwen4
     from sglang.srt.lora.utils import auto_detect_lora_target_modules
     from sglang.srt.models import qwen3_5
 
@@ -31,8 +32,6 @@ def test_gdn_lora_auto_detection_requires_model_support(model_name, supports_ba)
 
 
 def test_qwen4_lora_uses_gated_attention_gdn_and_moe_dimensions():
-    pytest.importorskip("sglang.srt.models.qwen4_exp", exc_type=ImportError)
-    from sglang.srt.configs.qwen4_exp import Qwen4ExpTextConfig
     from sglang.srt.lora.utils import auto_detect_lora_target_modules, get_hidden_dim
     from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration, Qwen4ExpModel
 

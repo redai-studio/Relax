@@ -15,7 +15,13 @@ from pydantic import BaseModel, Field
 from ray import serve
 
 from relax.components.base import Base
-from relax.components.recovery import RecoveryGate
+from relax.components.recovery import ROLE_DRAINED, RecoveryGate
+from relax.components.scale_api import (
+    CancelAllScaleOutRequestsRequest,
+    CancelAllScaleOutRequestsResponse,
+    CancelResponse,
+    ScaleInAPIRequest,
+)
 from relax.distributed.coordination import PeerStepBarrier
 from relax.distributed.ray.placement_group import create_rollout_manager
 from relax.engine.rollout.base_types import DatasetStateMismatchError, EvalJudgeError
@@ -25,6 +31,9 @@ from relax.engine.rollout.eval_overlap import (
     requires_eval_barrier,
     wait_for_scheduled_eval,
 )
+from relax.hot_tune.mode import maintenance_id
+from relax.hot_tune.rollout import requires_weight_publication, update_directory
+from relax.hot_tune.rollout.service import install_rollout_routes, rollout_control
 from relax.utils import tracing
 from relax.utils.env import Envs
 from relax.utils.http_utils import _wrap_ipv6
@@ -33,6 +42,7 @@ from relax.utils.tq.lifecycle import attach_tq_client, training_partition_steps
 
 
 app = FastAPI()
+install_rollout_routes(app)
 
 
 # ===================== Scale-Out API Models =====================
@@ -48,7 +58,6 @@ class ScaleOutAPIRequest(BaseModel):
     - If engine_urls is provided: external mode. engine_urls are filtered to exclude engines already active
       in the system or currently being processed by in-flight scale-out requests (status in
       PENDING, CREATING, CONNECTING, HEALTH_CHECKING, WEIGHT_SYNCING, READY, ACTIVE).
-    - num_gpus_per_engine is always taken from args.rollout_num_gpus_per_engine.
     """
 
     model_name: str = Field(default="default", description="Target model name")
@@ -103,14 +112,6 @@ class EnginesInfoResponse(BaseModel):
     total_engines: int
 
 
-class CancelResponse(BaseModel):
-    """Response model for cancel operation."""
-
-    request_id: str
-    status: str
-    message: str
-
-
 class ListScaleOutRequestsResponse(BaseModel):
     """Response model for list scale-out requests endpoint."""
 
@@ -120,45 +121,7 @@ class ListScaleOutRequestsResponse(BaseModel):
     status_filter: str | None = Field(None, description="Filter used: status")
 
 
-class CancelAllScaleOutRequestsRequest(BaseModel):
-    """Request model for cancel all scale-out requests."""
-
-    model_name: str | None = Field(None, description="Filter: only cancel requests for this model")
-    status_filter: str | None = Field(None, description="Filter: only cancel requests with this status")
-    dry_run: bool = Field(False, description="If true, preview what would be cancelled without actually cancelling")
-
-
-class CancelAllScaleOutRequestsResponse(BaseModel):
-    """Response model for cancel all scale-out requests."""
-
-    succeeded: list[str] = Field(..., description="List of cancelled request IDs")
-    skipped: list[dict] = Field(  # pyright: ignore[reportMissingTypeArgument]
-        ..., description="List of requests that couldn't be cancelled, with reasons"
-    )
-    total_count: int = Field(..., description="Total requests matching filters")
-    dry_run: bool = Field(..., description="Whether this was a dry-run")
-    filters: dict = Field(..., description="Filters that were applied")  # pyright: ignore[reportMissingTypeArgument]
-
-
 # ===================== Scale-In API Models =====================
-
-
-class ScaleInAPIRequest(BaseModel):
-    """API request model for scale-in operation."""
-
-    model_name: str = Field(default="default", description="Target model name")
-    num_replicas: int = Field(
-        default=0,
-        ge=0,
-        description="Target number of remaining replicas after scale-in. If > 0, takes priority over engine_urls.",
-    )
-    engine_urls: list[str] = Field(
-        default_factory=list,
-        description="Engine URLs to remove (e.g., ['http://localhost:30000', 'http://localhost:30001'])",
-    )
-    force: bool = Field(default=False, description="Force removal without waiting for drain")
-    timeout_secs: float | None = Field(default=None, gt=0, description="Total timeout for the operation")
-    dry_run: bool = Field(default=False, description="Preview which engines would be removed without removing them")
 
 
 class ScaleInResponse(BaseModel):
@@ -346,6 +309,11 @@ class Rollout(Base):
             # deployment keeps an explicitly configured router port.
             config.sglang_router_ip = None
             config.sglang_router_port = None
+            if directory := update_directory(config):
+                from relax.hot_tune.rollout import replay_settings
+
+                vars(config).update(replay_settings(directory))
+                config._resume_rollout_updates = True
         self._resume_data_source = False
         self.healthy = healthy
 
@@ -356,6 +324,7 @@ class Rollout(Base):
         self.rollout_manager, self.num_rollout_per_epoch = create_rollout_manager(
             config, pg, data_source=data_source, runtime_env=runtime_env
         )
+        self._rollout_control = rollout_control(config)
         self.step = 0
         self.data_source = data_source
 
@@ -387,10 +356,9 @@ class Rollout(Base):
         self._logger.info(f"Checking whether to evaluate rollout {step}, should_eval: {should_eval}")
         return should_eval
 
-    async def run(self) -> None:
+    async def run(self) -> str | None:
         if self._run_task is not None and not self._run_task.done():
-            await self._run_task
-            return
+            return await self._run_task
         if self.config.rollout_global_dataset and not self._resume_data_source:
             try:
                 await self.rollout_manager.load.remote(self.step - 1)
@@ -402,8 +370,10 @@ class Rollout(Base):
                 ):
                     raise
 
+        if maintenance_id(self.config):
+            await self._recovery_gate.state.rollout_ready.remote(self.config.num_rollout - 1)
         self._run_task = asyncio.ensure_future(self._async_run())
-        await self._run_task
+        return await self._run_task
 
     def resume_data_source(self) -> None:
         self._resume_data_source = True
@@ -471,7 +441,7 @@ class Rollout(Base):
         if self._eval_error is not None:
             raise self._eval_error
 
-    async def _async_run(self) -> None:
+    async def _async_run(self) -> str | None:
         from relax.engine.sft.runtime import is_offline_mode
 
         # Offline training has no RL rollout loop. SFT can use a passive SGLang
@@ -518,6 +488,8 @@ class Rollout(Base):
                         break
 
                 local_step = await asyncio.to_thread(self._recovery_gate.admit, local_step)
+                if local_step is None:
+                    return ROLE_DRAINED
                 self.step = local_step
                 generation = self._recovery_gate.generation
                 with tracing.stages.rollout_step(step=local_step) as span:
@@ -601,18 +573,31 @@ class Rollout(Base):
                             wait_count += 1
                             await asyncio.sleep(1)
                             continue
-                        else:
-                            if wait_count > 0:
-                                self._logger.info(f"Rollout {local_step}: data system caught up after {wait_count}s")
-                            break
+                        # Wait outside the active operation so maintenance can drain even if it pauses the publisher.
+                        if (
+                            not rollout_done
+                            and maintenance_id(self.config)
+                            and requires_weight_publication(self.config)
+                            and not await self.rollout_manager.rollout_generation_ready.remote(local_step + 1)
+                        ):
+                            await asyncio.sleep(0.05)
+                            continue
+                        if wait_for_scheduled_eval(self.config, local_step):
+                            # Maintenance can pause the Actor before it schedules /evaluate.
+                            # Recheck admission and stop requests while waiting for publication.
+                            try:
+                                await asyncio.wait_for(self._scheduled_eval.wait(), timeout=1)
+                            except asyncio.TimeoutError:
+                                continue
+                            self._scheduled_eval.clear()
+                        if wait_count > 0:
+                            self._logger.info(f"Rollout {local_step}: data system caught up after {wait_count}s")
+                        break
 
                     if restart_window:
-                        continue
-                    if wait_for_scheduled_eval(self.config, local_step):
-                        # Hybrid can finish production ahead of the Actor. Wait for
-                        # /evaluate to install the gate for the newly published policy.
-                        await self._scheduled_eval.wait()
+                        # A surviving Rollout must not consume the old Actor's signal on the next step.
                         self._scheduled_eval.clear()
+                        continue
                     await self._maybe_save_data(local_step)
                     self.step += 1
                     if is_final_backfill_step:

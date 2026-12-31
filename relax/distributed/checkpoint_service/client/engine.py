@@ -16,6 +16,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import httpx
+import requests
 import torch
 import torch.distributed as dist
 
@@ -27,6 +28,26 @@ from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
+
+
+def _recovery_registration(role: str, rank: int | str, metadata: Mapping) -> dict:
+    params = {"role": role, "rank": rank}
+    if role in ("actor", "rollout"):
+        params["actor_id"] = metadata["actor_id"]
+    return params
+
+
+def unregister_failed_actors(coordinator: str, exited: Callable[[str], bool]) -> None:
+    """Failed startup can leave registrations without a live client to unregister them."""
+    response = requests.get(f"{coordinator}/topology", params={"role_filter": "actor"}, timeout=10)
+    response.raise_for_status()
+    for rank, node in response.json()["nodes"]["actor"].items():
+        params = _recovery_registration("actor", rank, node["metadata"])
+        if not exited(params["actor_id"]):
+            raise RuntimeError(f"Cannot confirm failed Actor rank {rank} exited")
+        # The coordinator also checks actor_id in case a new owner has taken this rank.
+        response = requests.delete(f"{coordinator}/unregister", params=params, timeout=10)
+        response.raise_for_status()
 
 
 class CheckpointEngineClient:
@@ -232,6 +253,8 @@ class CheckpointEngineClient:
                 response.raise_for_status()
                 data = response.json()
 
+                if self.role_info.rank is not None and data["rank"] != self.role_info.rank:
+                    raise RuntimeError("DCS returned a different rank for an explicit registration")
                 self._rank = data["rank"]
                 self._registered = True
 
@@ -245,13 +268,20 @@ class CheckpointEngineClient:
                     raise RuntimeError(f"Failed to register with coordinator: {e}")
         return self._rank
 
-    async def unregister_for_recovery(self) -> None:
-        """Confirm old forward registration is removed before replacement."""
-        if self.role != "actor_fwd":
-            raise RuntimeError("Only the replaced ActorFwd worker may unregister its inference transport")
-        response = await self._http_client.delete(
-            f"{self.coordinator_url}/unregister", params={"role": self.role, "rank": self.rank}
-        )
+    async def disconnect_actor(self) -> None:
+        if self.role == "actor" and self.rank == 0:
+            response = await self._http_client.get(f"{self.coordinator_url}/clear_weight_meta")
+            response.raise_for_status()
+        self.backend.disconnect_actor()
+        if self.role == "actor":
+            await self.unregister_for_recovery(replaced_role="actor")
+
+    async def unregister_for_recovery(self, *, replaced_role: str = "actor_fwd") -> None:
+        """Remove only the registration of the worker being replaced."""
+        if self.role != replaced_role or replaced_role not in ("actor", "actor_fwd", "rollout"):
+            raise RuntimeError("Only the replaced worker may unregister its transport")
+        params = _recovery_registration(self.role, self.rank, getattr(self.role_info, "metadata", {}))
+        response = await self._http_client.delete(f"{self.coordinator_url}/unregister", params=params)
         response.raise_for_status()
         self._registered = False
 

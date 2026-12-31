@@ -10,9 +10,9 @@ import pytest
 import torch
 import torchvision.io as image_io
 from PIL import Image
+from sglang.srt.multimodal import media_io
 from sglang.srt.multimodal.processors.base_processor import Modality
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor, SGLangBaseProcessor
-from sglang.srt.utils import common
 from torchvision.io import ImageReadMode
 from transformers.models.qwen2_vl.image_processing_qwen2_vl import Qwen2VLImageProcessor
 
@@ -50,11 +50,6 @@ def processor_factory(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[str
 
 @pytest.fixture
 def jpeg_loader() -> Any:
-    # v1 moved the CUDA dispatch and JPEG decoder together into media_io.
-    if hasattr(common, "is_jpeg_with_cuda"):
-        return common
-    from sglang.srt.multimodal import media_io
-
     return media_io
 
 

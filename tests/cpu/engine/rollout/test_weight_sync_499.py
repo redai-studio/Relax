@@ -440,12 +440,12 @@ class _RolloutState:
         self.pendings = set()
         self.protected_pendings = set()
 
-    def submit_generate_tasks(self, samples):
+    def submit_generate_tasks(self, args, samples):
         self.remaining_batch_size += len(samples)
         self.pendings.update(asyncio.create_task(asyncio.sleep(0, result=group)) for group in samples)
 
     def reset(self):
-        pass
+        self.remaining_batch_size = 0
 
 
 def _rollout_args(**overrides):
@@ -520,9 +520,14 @@ async def test_final_backfill_replenishes_aborted_groups(monkeypatch):
     ]
 
 
-@pytest.mark.parametrize(("max_staleness", "expected_requests", "expected_deficit"), [(2, 1, 8), (0, 2, 0)])
+@pytest.mark.parametrize(
+    ("max_staleness", "offload", "hot_tune", "expected_requests", "expected_deficit"),
+    [(2, False, False, 1, 8), (0, False, False, 2, 0), (2, True, False, 1, 8), (2, True, True, 2, 0)],
+)
 @pytest.mark.asyncio
-async def test_old_partition_is_paid_before_current(monkeypatch, max_staleness, expected_requests, expected_deficit):
+async def test_old_partition_is_paid_before_current(
+    monkeypatch, tmp_path, max_staleness, offload, hot_tune, expected_requests, expected_deficit
+):
     state = _RolloutState()
     first = [[Sample(index=i, status=Sample.Status.COMPLETED if i == 0 else Sample.Status.ABORTED)] for i in range(9)]
     second = [[Sample(index=i, status=Sample.Status.COMPLETED)] for i in range(9, 18)]
@@ -539,6 +544,10 @@ async def test_old_partition_is_paid_before_current(monkeypatch, max_staleness, 
     _patch_rollout(monkeypatch, state, transfer)
     args = _rollout_args(
         max_staleness=max_staleness,
+        hybrid=True,
+        offload_rollout=offload,
+        train_backend="megatron",
+        _hot_tune=SimpleNamespace(rollout=tmp_path) if hot_tune else None,
         num_rollout=3,
         rollout_batch_size=8,
         over_sampling_batch_size=8,
@@ -556,9 +565,62 @@ async def test_old_partition_is_paid_before_current(monkeypatch, max_staleness, 
     )
 
     assert len(requests) == expected_requests
-    assert transfers == ([(0, True, 1)] if max_staleness == 2 else [(0, True, 1), (1, True, 8)])
+    assert transfers == ([(0, True, 1)] if expected_deficit else [(0, True, 1), (1, True, 8)])
     assert state.last_step_current_deficit == expected_deficit
     assert output.partition_complete is (expected_deficit == 0)
+
+
+@pytest.mark.asyncio
+async def test_hybrid_publication_boundary_closes_debt_and_expires_buffered_outputs(monkeypatch, tmp_path):
+    from relax.components.rollout import Rollout
+    from relax.distributed.ray.rollout import RolloutManager
+    from relax.hot_tune.rollout.session import RolloutUpdateSession
+
+    state = _RolloutState(last_step_current_deficit=0)
+    partitions = {}
+
+    async def transfer(_args, batch, _count, rollout_id, _client, *, is_last=False):
+        assert is_last
+        partitions[f"train_{rollout_id}"] = [sample.index for group in batch for sample in group]
+
+    _patch_rollout(monkeypatch, state, transfer)
+    manager = object.__new__(RolloutManager.__ray_metadata__.modified_class)
+    args = manager.args = _rollout_args(
+        hybrid=True,
+        use_dynamic_batch_size=True,
+        max_staleness=2,
+        num_rollout=10,
+        train_backend="megatron",
+        over_sampling_batch_size=2,
+        lora_rank=0,
+        save=None,
+    )
+    session = manager.rollout_updates = RolloutUpdateSession(tmp_path, SimpleNamespace(manager=manager, dispatch=None))
+    session.sync_interval = 2
+    session.report_weight_sync(4)
+    batches = [
+        [[Sample(index=0, status=Sample.Status.ABORTED)]],
+        [[Sample(index=i, status=Sample.Status.COMPLETED)] for i in (1, 2)],
+    ]
+    manager.data_source = SimpleNamespace(
+        get_samples=SimpleNamespace(remote=lambda count: batches.pop(0)),
+        add_samples=SimpleNamespace(remote=batches.append),
+    )
+    manager.data_system_client = None
+    manager.generate_rollout = sglang_rollout.generate_rollout
+    await asyncio.wait_for(session.generate(manager._generate_batch, 7), timeout=3)
+    service = object.__new__(Rollout.func_or_class.__mro__[1])
+    service.config = args
+    service.data_system_client = SimpleNamespace(
+        async_check_production_completed=AsyncMock(side_effect=partitions.__contains__)
+    )
+    assert await service._async_check_production_for_update_weight(8)
+    assert state.last_step_current_deficit == 0
+    assert len(batches[0]) == 2
+    session.report_weight_sync(6)
+    batches.append([[Sample(index=3, status=Sample.Status.COMPLETED)]])
+    await asyncio.wait_for(session.generate(manager._generate_batch, 8), timeout=3)
+    assert partitions["train_8"] == [3]
 
 
 @pytest.mark.parametrize("group_rm", [False, True])

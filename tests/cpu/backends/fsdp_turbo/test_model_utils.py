@@ -15,6 +15,7 @@ from relax.backends.fsdp_turbo.model_utils import (
     _resolved_vision_freeze_state,
     compute_rollout_log_probs,
     grpo_microbatch_loss,
+    uses_native_cp,
 )
 
 
@@ -236,6 +237,12 @@ def test_resolved_vision_freeze_state_merger_only_freeze():
     assert _resolved_vision_freeze_state(model) == (False, True)
 
 
+def test_models_with_native_cp() -> None:
+    assert uses_native_cp(SimpleNamespace(model_type="kimi_k31_pro"))
+    assert uses_native_cp(SimpleNamespace(text_config=SimpleNamespace(model_type="qwen4_exp")))
+    assert not uses_native_cp(SimpleNamespace(model_type="deepseek_v4"))
+
+
 class _RecordingModel(torch.nn.Module):
     def __init__(self, vocab=16):
         super().__init__()
@@ -279,7 +286,11 @@ def test_padded_grpo_loss_forwards_multimodal_payloads(monkeypatch):
 
     # This host has no working Inductor toolchain; run the shared clipped
     # surrogate in its eager form (same object the NPU branch uses).
-    monkeypatch.setattr(model_utils, "compute_policy_loss", model_utils.compute_policy_loss._torchdynamo_orig_callable)
+    monkeypatch.setattr(
+        model_utils,
+        "compute_policy_loss",
+        getattr(model_utils.compute_policy_loss, "_torchdynamo_orig_callable", model_utils.compute_policy_loss),
+    )
     model = _RecordingModel()
     rollout_data = {
         "tokens": [torch.tensor([5, 6, 7, 8]), torch.tensor([5, 6, 7])],

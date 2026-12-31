@@ -1,10 +1,17 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import sys
 from collections import Counter
 from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
+from megatron.core.tensor_parallel import random as tp_random
+from megatron.core.transformer.moe import ultra_ep
+from megatron.core.transformer.moe.token_dispatcher import MoEFlexTokenDispatcher
+from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionLayer
+from megatron.core.transformer.transformer_block import TransformerBlock
+from megatron.core.transformer.transformer_config import TransformerConfig
 
 
 class _Completion:
@@ -129,9 +136,6 @@ def _layer(expert_balance, manager, layer_number, weights):
 
 
 def test_flex_shared_expert_overlap_preserves_ultra_ep_restore_backward():
-    ultra_ep = pytest.importorskip("megatron.core.transformer.moe.ultra_ep", exc_type=ImportError)
-    from megatron.core.transformer.moe.token_dispatcher import MoEFlexTokenDispatcher
-
     restores = []
     manager = SimpleNamespace(weight_sync=lambda slot, *, async_finish: restores.append((slot, async_finish)))
     balance = SimpleNamespace(manager=manager)
@@ -163,10 +167,6 @@ def test_flex_shared_expert_overlap_preserves_ultra_ep_restore_backward():
     ids=["mcore", "partial", "four", "native-vl-bridge"],
 )
 def test_full_recompute_reuses_placements_and_restores_each_layers_replicas(monkeypatch, bridge, group_size):
-    ultra_ep = pytest.importorskip("megatron.core.transformer.moe.ultra_ep", exc_type=ImportError)
-    from megatron.core.tensor_parallel import random as tp_random
-    from megatron.core.transformer.transformer_block import TransformerBlock
-
     # Exercise MCore's reentrant checkpoint with only CUDA RNG state replaced.
     monkeypatch.setattr(tp_random, "_get_all_rng_states", lambda: (torch.get_rng_state(),))
     monkeypatch.setattr(tp_random, "_set_all_rng_states", torch.set_rng_state)
@@ -252,8 +252,6 @@ def test_full_recompute_reuses_placements_and_restores_each_layers_replicas(monk
 
 
 def test_ultraep_mtp_requires_a_dense_predictor():
-    from megatron.core.transformer.transformer_config import TransformerConfig
-
     class DenseMTPConfig(TransformerConfig):
         mtp_uses_dense_ffn = True
 
@@ -298,9 +296,6 @@ class _SparseReplicas(_ReplicaBuffer):
 
 @pytest.mark.parametrize("mtp", [False, True], ids=["direct", "gpt-mtp"])
 def test_mok_sparse_checkpoint_preserves_routes_and_restores_replicas(monkeypatch, mtp):
-    import sys
-
-    ultra_ep = pytest.importorskip("megatron.core.transformer.moe.ultra_ep", exc_type=ImportError)
     if not hasattr(ultra_ep, "MoKExpertBalance"):
         pytest.skip("MoK UltraEP requires the Blackwell Megatron patch")
     from megatron.core.transformer.moe.megakernel.mok.runtime import _MoKAutograd
@@ -355,9 +350,6 @@ def test_mok_sparse_checkpoint_preserves_routes_and_restores_replicas(monkeypatc
         return _MoKAutograd.apply(module, hidden_states, probs, input_ids, None, *fc1, *fc2, None, None)
 
     if mtp:
-        from megatron.core.tensor_parallel import random as tp_random
-        from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionLayer
-
         monkeypatch.setattr(tp_random, "_get_all_rng_states", lambda: (torch.get_rng_state(),))
         monkeypatch.setattr(tp_random, "_set_all_rng_states", torch.set_rng_state)
         layer = SimpleNamespace(
@@ -389,8 +381,6 @@ def test_mok_sparse_checkpoint_preserves_routes_and_restores_replicas(monkeypatc
 
 
 def _mok_mtp_config(**overrides):
-    from megatron.core.transformer.transformer_config import TransformerConfig
-
     options = dict(
         num_layers=40,
         hidden_size=2048,
@@ -418,8 +408,6 @@ def _mok_mtp_config(**overrides):
 
 
 def test_mok_ultra_ep_routed_mtp_config():
-    from megatron.core.transformer.moe import ultra_ep
-
     if not hasattr(ultra_ep, "MoKExpertBalance"):
         with pytest.raises(ValueError, match="UltraEP"):
             _mok_mtp_config()
@@ -435,7 +423,6 @@ def test_mok_ultra_ep_routed_mtp_config():
 
 
 def test_ultra_ep_republishes_ddp_addresses_after_selective_reload(monkeypatch: pytest.MonkeyPatch) -> None:
-    ultra_ep = pytest.importorskip("megatron.core.transformer.moe.ultra_ep", exc_type=ImportError)
     from relax.backends.megatron.weight_update import train_offload
 
     monkeypatch.setattr(train_offload, "_PIN_MEMORY", False)

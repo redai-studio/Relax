@@ -6,12 +6,15 @@ import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from relax.utils.chat_template import merge_chat_template_kwargs
 from relax.utils.data import data_utils
 from relax.utils.data.data import Dataset
 from relax.utils.data.data_utils import build_messages, collect_message_multimodal_data
+from relax.utils.data.streaming_dataset import StreamingDataset
 from relax.utils.types import Sample
 
 
@@ -161,8 +164,6 @@ def test_dataset_loads_preencoded_text_with_multimodal_processor(tmp_path):
 def test_dataset_loads_raw_nested_labels_and_native_template_ids(tmp_path, monkeypatch, streaming, prompt):
     """The tokenizer boundary returns IDs that cannot be recovered from display
     text."""
-    pa = pytest.importorskip("pyarrow")
-    pq = pytest.importorskip("pyarrow.parquet")
 
     class NativeTokenizer:
         def apply_chat_template(self, messages, *, tokenize, add_generation_prompt, tools, enable_thinking):
@@ -198,8 +199,6 @@ def test_dataset_loads_raw_nested_labels_and_native_template_ids(tmp_path, monke
         apply_chat_template_kwargs={"enable_thinking": True},
     )
     if streaming:
-        from relax.utils.data.streaming_dataset import StreamingDataset
-
         dataset = StreamingDataset(str(path), **kwargs)
         samples, _ = dataset.get_batch(3)
     else:
@@ -262,6 +261,21 @@ def test_check_sample_length_rejects_invalid_preencoded_prompts(token_ids, media
 
     with pytest.raises(ValueError, match="metadata.prompt_token_ids"):
         data_utils.check_sample_length(sample, tokenize_characters, None, max_length=10)
+
+
+def test_filter_long_prompts_in_rollout_thread():
+    checked = []
+
+    def tokenizer(text, **kwargs):
+        checked.append(text)
+        return tokenize_characters(text)
+
+    samples = [Sample(prompt=prompt) for prompt in ["a", "too long", "bc"]]
+    with ThreadPoolExecutor(1) as pool:
+        filtered = pool.submit(data_utils.filter_long_prompts, samples, tokenizer, object(), 2).result(timeout=15)
+
+    assert [sample.prompt for sample in filtered] == ["a", "bc"]
+    assert checked == ["a", "too long", "bc"]
 
 
 @pytest.mark.parametrize("max_length", [1, 20])

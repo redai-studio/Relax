@@ -54,6 +54,8 @@ python3 examples/opensearch_vl/tools/serve_sglang.py \
 
 按实际空卡和显存选择TP/DP；脚本名中的8卡是训练配置，benchmark模式只请求已有模型服务。保留原始`<tool_call>`文本，不启用会消费它的工具解析器。客户端核对包含全部历史图片的实际输入token数，32K内不做历史截断。
 
+> **Muse-Glimmer 1.5（SGLang v1.0.0）**：`serve_sglang.py` 会在检测到 `model_type == "muse_glimmer"` 时自动注入 `SGLANG_EXTERNAL_MODEL_PACKAGE=relax.models.muse_glimmer.sglang`、`SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE=relax.models.muse_glimmer.sglang` 并补齐 `PYTHONPATH`；若直接通过 `python3 -m sglang.launch_server` 或外部 rollout 服务拉起，请显式设置这两个环境变量与仓库根 `PYTHONPATH`。
+
 ## 运行与比较
 
 ```bash
