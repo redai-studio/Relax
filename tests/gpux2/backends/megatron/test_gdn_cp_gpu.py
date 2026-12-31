@@ -9,7 +9,9 @@ tests/gpux2/backends/megatron/test_gdn_cp_gpu.py
 
 from __future__ import annotations
 
+from itertools import accumulate
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -131,7 +133,7 @@ def _build_gdn(mode, *, sequence_parallel=False):
     )
 
 
-def _forward_backward(gdn, hidden, packed, grad_out, *, recompute=False):
+def _forward_backward(gdn, hidden, packed, grad_out, *, recompute=False, reentrant=False):
     from torch.utils.checkpoint import checkpoint
 
     gdn.zero_grad(set_to_none=True)
@@ -140,7 +142,7 @@ def _forward_backward(gdn, hidden, packed, grad_out, *, recompute=False):
     def forward(x):
         return gdn(x, None, packed_seq_params=packed)[0]
 
-    out = checkpoint(forward, hidden, use_reentrant=False) if recompute else forward(hidden)
+    out = checkpoint(forward, hidden, use_reentrant=reentrant) if recompute else forward(hidden)
     (out.float() * grad_out).sum().backward()
     grads = {name: param.grad.detach().float().clone() for name, param in gdn.named_parameters()}
     return out.detach(), hidden.grad.detach(), grads
@@ -175,7 +177,7 @@ def _use_one_fla_config():
     triton.autotune = single_config
 
 
-def _check_gdn_cp_mode(rank: int, init_method: str, tested_mode: str) -> None:
+def _check_gdn_cp_mode(rank: int, init_method: str, tested_mode: str, *, dual_cp: bool = False) -> None:
     import torch.distributed as dist
     from megatron.core import parallel_state
     from megatron.core.packed_seq_params import PackedSeqParams
@@ -198,12 +200,11 @@ def _check_gdn_cp_mode(rank: int, init_method: str, tested_mode: str) -> None:
         if "all_gather" in models:
             models["all_gather"].load_state_dict(models["chunkwise"].state_dict())
 
-        # Unequal packed samples; the contiguous CP boundary at 512 splits the
-        # first sample, exercising recurrent/convolution state across ranks.
-        lengths = [768, 256]
+        # Dual CP needs a single document. The packed case splits its first sample at 512.
+        lengths = [4096] if dual_cp else [768, 256]
         total = sum(lengths)
         hidden_size = models["chunkwise"].config.hidden_size
-        cu = torch.tensor([0, lengths[0], total], device="cuda", dtype=torch.int32)
+        cu = torch.tensor([0, *accumulate(lengths)], device="cuda", dtype=torch.int32)
         generator = torch.Generator().manual_seed(7)
         hidden = torch.randn(total, 1, hidden_size, generator=generator).cuda().to(torch.bfloat16)
         grad_out = torch.randn(total, 1, hidden_size, generator=generator).cuda()
@@ -231,6 +232,22 @@ def _check_gdn_cp_mode(rank: int, init_method: str, tested_mode: str) -> None:
         ref_out, ref_dx, ref_grads = _forward_backward(models["chunkwise"], hidden, packed(solo, 1), grad_out)
         shard = hidden[indices]
         grad_shard = grad_out[indices]
+        if dual_cp:
+            import flash_qla
+
+            with patch.object(flash_qla, "chunk_gated_delta_rule", wraps=flash_qla.chunk_gated_delta_rule) as rule:
+                out, dx, grads = _forward_backward(
+                    models["chunkwise"], shard, packed(cp_group, 2), grad_shard, recompute=True, reentrant=True
+                )
+            # Both the no-grad forward and its recomputation must use the zigzag kernel.
+            assert [call.kwargs["cp_context"].is_zigzag for call in rule.call_args_list] == [True, True]
+            _assert_grad_close(out, ref_out[indices], "Dual CP output")
+            _assert_grad_close(dx, ref_dx[indices], "Dual CP input gradient")
+            for name, grad in grads.items():
+                dist.all_reduce(grad, group=cp_group)
+                _assert_grad_close(grad, ref_grads[name], f"Dual CP {name}")
+            return
+
         for mode, gdn in models.items():
             if mode != tested_mode:
                 continue
@@ -255,8 +272,6 @@ def _check_gdn_cp_mode(rank: int, init_method: str, tested_mode: str) -> None:
                 dist.all_reduce(grad, group=cp_group)
                 _assert_grad_close(grad, ref_grads[name], f"{mode} {name}")
             if mode == "chunkwise":
-                from unittest.mock import patch
-
                 from relax.backends.megatron.data import (
                     _prebuild_cp_route,
                     move_tensors_to_device,
@@ -307,9 +322,12 @@ def _check_gdn_cp_mode(rank: int, init_method: str, tested_mode: str) -> None:
         dist.destroy_process_group()
 
 
-def _worker_gdn_cp(rank: int, init_dir: str) -> None:
+def _worker_gdn_cp(rank: int, init_dir: str, dual_cp: bool = False) -> None:
     torch.cuda.set_device(rank)
     _use_one_fla_config()  # Install once before Megatron/FLA imports create kernels.
+    if dual_cp:
+        _check_gdn_cp_mode(rank, f"file://{init_dir}/dual_cp", "chunkwise", dual_cp=True)
+        return
     # Run native chunkwise first: all_gather installs a persistent forward patch.
     # Reuse imports/JIT kernels, but rebuild groups, models and references per mode.
     for mode in ("chunkwise", "all_gather"):
@@ -323,3 +341,13 @@ def test_gdn_cp_layout_and_gradients(tmp_path):
     """Check exact layouts and CP=2 output/input/parameter gradients against
     CP=1."""
     mp.spawn(_worker_gdn_cp, args=(str(tmp_path),), nprocs=2, join=True)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+    reason="FlashQLA Dual CP requires the Hopper image",
+)
+def test_gdn_flashqla_dual_cp_gradients(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLA_FLASH_QLA", "0")
+    monkeypatch.setenv("RELAX_QWEN38_GDN_DUAL_CP", "1")
+    mp.spawn(_worker_gdn_cp, args=(str(tmp_path), True), nprocs=2, join=True)

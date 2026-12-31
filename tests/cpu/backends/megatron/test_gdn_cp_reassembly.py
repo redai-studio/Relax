@@ -234,6 +234,27 @@ def _assert_cp_forward_backward_parity(rank: int, cp_size: int, cp_group) -> Non
         )
 
 
+def _assert_zigzag_conv_parity(group: torch.distributed.ProcessGroup) -> None:
+    """Compare the two local convolutions and their boundary gradients to one full convolution."""
+    from relax.models.qwen3_8.flashqla_cp import add_conv_grad, conv_state
+
+    segments = 2 * group.size()
+    owned = [group.rank(), segments - 1 - group.rank()]
+    x = torch.arange(segments * 8 * 2, dtype=torch.float64).view(-1, 2).requires_grad_()
+    weight = torch.tensor([1, 2, 3, 4])
+    full = (torch.nn.functional.pad(x, (0, 0, 3, 0)).unfold(0, 4, 1) * weight).sum(-1)
+    full.square().sum().backward()
+
+    local = x.detach().view(segments, 8, 2)[owned].view(1, -1, 2).requires_grad_()
+    state = conv_state(local.detach(), 4, group).requires_grad_()
+    padded = torch.cat((state[:, :, 1:].transpose(1, 2), local.view(2, 8, 2)), dim=1)
+    out = (padded.unfold(1, 4, 1) * weight).sum(-1)
+    out.square().sum().backward()
+    add_conv_grad(local.grad, state.grad, group)
+    torch.testing.assert_close(out, full.view(segments, 8, 2)[owned], rtol=0, atol=0)
+    torch.testing.assert_close(local.grad.view(2, 8, 2), x.grad.view(segments, 8, 2)[owned], rtol=0, atol=0)
+
+
 def _parity_worker(rank: int, init_method: str) -> None:
     from datetime import timedelta
 
@@ -244,6 +265,7 @@ def _parity_worker(rank: int, init_method: str) -> None:
     try:
         # CP=4 over WORLD.
         _assert_cp_forward_backward_parity(rank, 4, dist.group.WORLD)
+        _assert_zigzag_conv_parity(dist.group.WORLD)
 
         # CP=2 over disjoint [0, 1] and [2, 3] subgroups.
         cp2_groups = [
@@ -252,6 +274,7 @@ def _parity_worker(rank: int, init_method: str) -> None:
         ]
         cp2_group = cp2_groups[rank // 2]
         _assert_cp_forward_backward_parity(rank, 2, cp2_group)
+        _assert_zigzag_conv_parity(cp2_group)
         dist.barrier(group=dist.group.WORLD)
         dist.destroy_process_group(cp2_group)
 

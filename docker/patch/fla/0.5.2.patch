@@ -1046,3 +1046,39 @@ index 576278e..04e60c0 100644
          )
          if ctx.use_qk_l2norm_in_kernel:
              dq = l2norm_bwd(q, q_rstd, dq)
+diff --git a/fla/modules/conv/cp/ops.py b/fla/modules/conv/cp/ops.py
+index c18534f..5b57438 100644
+--- a/fla/modules/conv/cp/ops.py
++++ b/fla/modules/conv/cp/ops.py
+@@ -51,6 +51,10 @@ class CausalConv1dFunctionCP(torch.autograd.Function):
+         W = weight.shape[-1]  # weight: [D, W]
+         D = weight.shape[0]
+         initial_state = None
++        if getattr(context, "is_zigzag", False):
++            from relax.models.qwen3_8.flashqla_cp import conv_state
++
++            return conv_state(x, W, group)
+         if not context.is_first_rank:
+             # Non-first rank needs initial_state
+             assert x.dim() == 3 and x.shape[0] == 1, f"CP requires [1, T, D], got {x.shape}"
+@@ -157,6 +161,7 @@ class CausalConv1dFunctionCP(torch.autograd.Function):
+         ctx.chunk_size = chunk_size
+         ctx.group = group
+         ctx.W = W
++        ctx.is_zigzag = getattr(cp_context, "is_zigzag", False)
+         ctx.is_first_rank = cp_context.is_first_rank
+         ctx.pre_num_conv_tokens = cp_context.pre_num_conv_tokens
+
+@@ -202,6 +207,12 @@ class CausalConv1dFunctionCP(torch.autograd.Function):
+             BT=ctx.chunk_size,
+         )
+
++        if ctx.is_zigzag:
++            from relax.models.qwen3_8.flashqla_cp import add_conv_grad
++
++            add_conv_grad(dx, dh0, group)
++            return dx, dw, db, None, None, None, None, None
++
+         # Correct dx gradients for CP
+         CausalConv1dFunctionCP._correct_dx_for_cp(
+             dx=dx,
