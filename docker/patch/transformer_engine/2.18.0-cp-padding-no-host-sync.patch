@@ -202,3 +202,24 @@
              )
              out, new_weight_workspace = linear_fn(
                  *autograd_ctx,
+--- a/transformer_engine/pytorch/cpp_extensions/gemm.py
++++ b/transformer_engine/pytorch/cpp_extensions/gemm.py
+@@ -473,6 +473,7 @@
+     grad: bool = False,
+     alpha: Optional[torch.Tensor] = None,
+     beta: Optional[torch.Tensor] = None,
++    sm_margin: Optional[int] = None,
+ ) -> Union[torch.Tensor, List[torch.Tensor]]:
+     """
+     Grouped GEMM using GroupedTensor inputs.
+@@ -560,7 +561,9 @@
+     workspace_cublas = _get_grouped_cublas_workspace(device.index, layout)
+
+     sm_count = get_sm_count()
+-    sm_count = sm_count - int(os.getenv("NVTE_EXT_MARGIN_SM", str(sm_count)))
++    if sm_margin is None:
++        sm_margin = int(os.getenv("NVTE_EXT_MARGIN_SM", str(sm_count)))
++    sm_count -= sm_margin
+
+     return grouped_gemm_impl(
+         A,

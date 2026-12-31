@@ -5,12 +5,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import torch
 import triton
 import triton.language as tl
 
+from relax.backends.megatron.mok_grad import routed_main_grad_views
 from relax.utils.logging_utils import get_logger
 
 from . import mok_cast, mok_gemm, mok_peer
@@ -32,7 +34,9 @@ def before_step(
         expected = get_attr_wrapped_model(chunk, "_relax_fp8_mok_count")
         bound = [m for m in chunk.modules() if isinstance(m, MoKMegakernel) and m._relax_routed_forward is not None]
         if len(bound) != expected:
-            raise RuntimeError(f"Expected {expected} bound HYBRID MoK layers after MFSDP wrapping, found {len(bound)}")
+            raise RuntimeError(
+                f"Expected {expected} bound HYBRID MoK layers after distributed wrapping, found {len(bound)}"
+            )
         targets.extend(bound)
     if not targets:
         return None
@@ -142,7 +146,7 @@ def _router_dot(Y, DY, Top, DP, H: tl.constexpr, TOPK: tl.constexpr, TILE: tl.co
 
 
 class RoutedHybrid(torch.autograd.Function):
-    """Keep MoK dispatch, output epilogues and the MFSDP gradient bridge."""
+    """Keep MoK dispatch, output epilogues and the native gradient bridge."""
 
     @staticmethod
     def forward(
@@ -157,14 +161,21 @@ class RoutedHybrid(torch.autograd.Function):
         from megatron.core.transformer.moe.megakernel.mok.runtime import _live_ep_group
         from mok import functional, ops
 
+        group = _live_ep_group(module.ep_group)
+        hidden = x.shape[1]
+        width = mok_peer.workspace_width(hidden, top.shape[1], group.size()) if module._hybrid_compact else hidden
         w = functional.get_workspace(
             module.mok_config,
-            _live_ep_group(module.ep_group),
+            group,
             device=x.device,
             num_local_tokens=x.shape[0],
-            hidden_size=x.shape[1],
+            hidden_size=width,
             topk=top.shape[1],
         )
+        if width != hidden:
+            # Only the HYBRID kernels see the logical width. Do not mutate
+            # the physical workspace cached by the native MoK implementation.
+            w = replace(w, hidden_size=hidden)
         mok_cast.publish(w, x, backward=False, packed=module._hybrid_dispatch, direct=module._hybrid_direct)
         w.router_weight_buffer.copy_(prob)
         # Recomputed router choices can change. Only consume the schedule
@@ -200,13 +211,13 @@ class RoutedHybrid(torch.autograd.Function):
         )
         _fence(w)
         if module._hybrid_combine:
-            y = mok_peer.combine(w.combine_buffer, s.top_experts, w.router_weight_buffer)
+            y = mok_peer.combine(w.combine_buffer, s.top_experts, w.router_weight_buffer, hidden=w.hidden_size)
         else:
             y = ops.fwd_epilogue(None, w.combine_buffer, w.router_weight_buffer, s.top_experts)
         if save_backward:
             # Retain unweighted FC2 values from recompute to its backward only.
             routed = (
-                mok_peer.snapshot(w.combine_buffer, s.top_experts)
+                mok_peer.snapshot(w.combine_buffer, s.top_experts, hidden=w.hidden_size)
                 if module._hybrid_combine
                 else w.combine_buffer.clone()
             )
@@ -235,6 +246,7 @@ class RoutedHybrid(torch.autograd.Function):
             _router_dot[(prob.numel(),)](
                 routed, original_dy, s.top_experts, dp, w.hidden_size, w.topk, triton.next_power_of_2(w.hidden_size)
             )
+        del routed, original_dy
         qdy = mok_cast.gather(
             w,
             s,
@@ -245,12 +257,15 @@ class RoutedHybrid(torch.autograd.Function):
             packed=module._hybrid_dispatch,
             direct=module._hybrid_direct,
         )
-        dh = mok_gemm.project(*qdy, *w2, ends, transposed=True)
-        dw1, dw2 = module.fsdp_main_grad_views()
+        dw1, dw2 = routed_main_grad_views(module)
+        # Finish dW2 before allocating dH so the two full-capacity buffers
+        # need not overlap. Both GEMMs consume the same E5M2 output gradient.
         mok_gemm.wgrad(*qdy, h, hs, ends, dw2)
+        del h
+        dh = mok_gemm.project(*qdy, *w2, ends, transposed=True)
         del qdy
-        qgu = mok_cast.swiglu_backward(gu, dh, ends)
-        del dh
+        qgu = mok_cast.swiglu_backward(gu, dh, ends, fuse_dglu=module._hybrid_compact)
+        del dh, gu
 
         side = module._hybrid_dx_stream
 
@@ -281,9 +296,15 @@ class RoutedHybrid(torch.autograd.Function):
                 main.wait_stream(side)
         _fence(w)
         if module._hybrid_combine:
-            dx = mok_peer.combine(w.d_x_routed_buffer, s.top_experts)
+            dx = mok_peer.combine(w.d_x_routed_buffer, s.top_experts, hidden=w.hidden_size)
         else:
             dx = ops.bwd_epilogue(None, w.d_x_routed_buffer, s.top_experts)
         if hasattr(module, "_hybrid_stats"):
             module._hybrid_stats[2] += 1
         return None, dx, dp, None, None, *module.finish_routed_weight_gradients()
+
+
+class CompactRoutedHybrid(RoutedHybrid):
+    """Release saved activation storage as its last backward consumer runs."""
+
+    clear_saved_tensors_on_access = True

@@ -204,7 +204,6 @@ if [[ "${QWEN38_SFT_MODALITY:-multimodal}" == multimodal ]]; then
     SFT_ARGS+=(
         --multimodal-keys '{"image":"images"}'
         --image-max-token-num 128
-        --sft-image-preprocess-on-rank
     )
 fi
 

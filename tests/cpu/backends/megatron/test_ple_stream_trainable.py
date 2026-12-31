@@ -237,7 +237,7 @@ def test_actual_bridge_checkpoint_restores_two_microbatch_states(setup, monkeypa
     block = Qwen3VLTransformerBlock.__new__(Qwen3VLTransformerBlock)
     nn.Module.__init__(block)
     block.config = SimpleNamespace(
-        fp8=False, distribute_saved_activations=False, recompute_method="uniform", recompute_num_layers=1
+        fp8=False, fp4=None, distribute_saved_activations=False, recompute_method="uniform", recompute_num_layers=1
     )
     block.num_layers_per_pipeline_rank = 1
     block.layers = nn.ModuleList([PLEOnlyLayer(model)])

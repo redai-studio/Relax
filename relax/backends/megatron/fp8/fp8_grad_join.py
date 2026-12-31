@@ -10,11 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
-from relax.backends.megatron.fp8.scaling import compute_scales
-
-
-GDN = (5120, 3072, 24, 24)
-QSA = (3072, 3072, 256, 256)
+from .scaling import compute_scales
 
 
 @triton.jit
@@ -37,12 +33,13 @@ def _join_part(X, SCALE, Y, N, WIDTH: tl.constexpr, OUT: tl.constexpr, BLOCK: tl
     tl.store(Y + dst, val.to(tl.float8e5), offset < N)
 
 
-def join_e5m2(parts: tuple[torch.Tensor, ...], quantizer: Any) -> torch.Tensor:
+def join_e5m2(parts: tuple[torch.Tensor, ...], quantizer: Any, *, groups: int) -> torch.Tensor:
     """Accept contiguous BF16 matrices with identical rows and a local amax."""
     assert len(parts) == 4
     rows = parts[0].shape[0]
     sizes = tuple(x.shape[1] for x in parts)
-    assert sizes in (GDN, QSA)
+    assert all(width % 8 == 0 for width in sizes)
+    assert rows % groups == 0
     assert all(
         x.dtype == torch.bfloat16
         and x.is_contiguous()
@@ -56,7 +53,9 @@ def join_e5m2(parts: tuple[torch.Tensor, ...], quantizer: Any) -> torch.Tensor:
     assert rows * sum(sizes) < 2**31
     dev = parts[0].device
     data = torch.empty((rows, 1, sum(sizes)), dtype=torch.float8_e5m2, device=dev)
-    result = quantizer.create_tensor_from_data(data.view(torch.uint8), fake_dtype=torch.bfloat16)
+    # Pack by group, but expose a single TE gradient row per token.
+    logical = data.view(rows // groups, 1, groups * sum(sizes))
+    result = quantizer.create_tensor_from_data(logical.view(torch.uint8), fake_dtype=torch.bfloat16)
     scratch = torch.zeros(1024, device=dev, dtype=torch.float32)
     scale = torch.empty(1, device=dev, dtype=torch.float32)
     for x in parts:

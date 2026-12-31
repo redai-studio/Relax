@@ -1,4 +1,8 @@
-# Qwen4 RL
+# Qwen4
+
+128K 低精度微调见 [Blackwell SFT](#blackwell-sft)。
+
+## Qwen4 RL
 
 基于 GitHub `redai-studio/Relax` 的 DAPO Math 文本 RL recipe，先在 16 卡上验收，再做效果对照。参考 [Miles #5141](https://github.com/radixark/miles/pull/5141)，固定参考 head `f17b4cfec4f9a33e3dd4f8a362a8cefb71e815c9`。多模态 FP8 训练见 [OpenR1MM FP8](#openr1mm-fp8)。
 
@@ -118,3 +122,39 @@ bash examples/models/qwen4/scripts/run-qwen4-35B-A3B-openr1mm-fp8-16xh800.sh
 默认跑 2 步 GRPO，每步 128 题 × 8 条，global batch 1024，context 32768。训练使用 TP2 / PP2 / CP4 / EP8 / ETP1，rollout 使用 TP2 / EP2，开启 R3，保留 BF16 KV，关闭 MTP。只有路由专家使用 blockwise FP8，权重同步时在线量化。
 
 使用包含最新 `docker/patch/sglang/v1.0.0.patch` 的镜像。`--sglang-qwen4-preload-ple` 让 Rollout 在 dummy 初始化时从 HF 预加载冻结的 PLE 大表。默认 `VERIFY_REFIT=1`，前两次同步后抽查每层一个本地专家的权重和 scale。设为 `VERIFY_REFIT=0` 时不加载外部模型包，仍预加载 PLE。跑 3 步时设置 `NUM_ROLLOUT=3`。
+
+## Blackwell SFT
+
+Qwen4-35B-A3B 的两套 128K 图文脚本均使用 4 台 8 卡 SM103、DDP、分布式 Adam、TP1、PP1、CP1、EP8、DP32、MTP1 和 GBS 512。每两层一组做全层重算。GDN 和 QSA 投影使用 FP8 HYBRID，共享专家保持 BF16。
+
+| 脚本                                                         | MoK 路由专家              | 额外依赖                                                                    |
+| ------------------------------------------------------------ | ------------------------- | --------------------------------------------------------------------------- |
+| [FP8](scripts/run-qwen4-35B-A3B-fp8-32xgpu-blackwell.sh)     | 张量级 FP8 HYBRID         | 无需 NVFP4 适配库                                                           |
+| [NVFP4](scripts/run-qwen4-35B-A3B-nvfp4-32xgpu-blackwell.sh) | NVFP4，更新内复用量化权重 | [共享适配库及 cuBLAS 13.4.3.11](../qwen3.8-flash-next/README.md#依赖与构建) |
+
+两者均使用本分支的 CUDA 13 Blackwell 镜像、带补丁的 Megatron、TE 2.18 和 MoK。指定所有节点可访问的绝对路径。`MEGATRON` 下要有 `megatron/core` 和 `megatron/bridge`。数据集应包含 `messages` 和 `images`，单图上限 128 个 token。两者均跳过无效或超长样本，使用 binpack 装箱。离线 FlashInfer 缓存可设置 `FLASHINFER_CUBIN_DIR`。
+
+```bash
+export MODEL_DIR="$qwen4_hf_model"
+export DATA_DIR="$sft_data"
+export SAVE_DIR="$shared_output_root"
+export MEGATRON="$patched_megatron_root"
+scripts=examples/models/qwen4/scripts
+script="$scripts/run-qwen4-35B-A3B-fp8-32xgpu-blackwell.sh"
+
+# For NVFP4, set the two library paths and choose the NVFP4 script instead.
+# export QWEN38_ADAPTER_DIR="$shared_adapter_build"
+# export QWEN38_CUBLAS_LIB_DIR="$cublas_library_dir"
+# script="$scripts/run-qwen4-35B-A3B-nvfp4-32xgpu-blackwell.sh"
+
+DRY_RUN=1 bash "$script"
+bash "$script" --check
+export RAY_JOBS_ADDRESS="$verified_ray_jobs_address"
+bash "$script"
+```
+
+`DRY_RUN=1` 输出完整参数，`--check` 检查本地路径以及 NVFP4 所需的适配库校验和，并确认 cuBLAS 文件存在。默认训练 10 步，开启 ClearML，关闭 profiler 和定期保存。通过 `TRAIN_STEPS`、`PROJECT_NAME`、`EXP_NAME` 和 `CLEARML` 调整。设置 `PROFILE=1 PROFILE_UPDATE=5` 可采集第 5 次更新。`RAY_NO_WAIT=1` 只等待提交，完整日志请通过 Ray Job ID 查询。
+
+`SAVE_INTERVAL` 设为正数时，脚本在 `$SAVE_DIR/$EXP_NAME/checkpoints` 保存最近两个检查点。恢复时使用相同的实验名、输出根目录和并行配置，`TRAIN_STEPS` 为目标总步数。两种精度默认使用不同的实验名，自定义时也请分开保存。
+
+Qwen4 的 TP1 投影布局和 MoK 选择条件在 `relax/models/qwen4/precision.py`。FP8 和 NVFP4 两种训练共用 `relax/backends/megatron/fp8/` 下的 Attention 投影实现及 `relax/backends/megatron/mok_grad.py` 的梯度缓冲区访问逻辑。NVFP4 DDP 通过 `relax/backends/megatron/mok_nvfp4/ddp.py` 在一次优化器更新内复用量化专家权重，更新结束后释放缓存。

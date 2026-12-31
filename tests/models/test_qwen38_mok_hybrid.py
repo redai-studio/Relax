@@ -57,6 +57,32 @@ def test_mok_hybrid_grouped_forward_and_gradients_with_empty_expert() -> None:
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="Requires one SM100 or SM103 GPU for E5M2 SwiGLU gradient packing",
+)
+def test_mok_dglu_uses_joint_scales_for_each_active_expert() -> None:
+    from relax.backends.megatron.fp8 import mok_cast
+
+    # At G=0, SiLU' is 1/2. At G=28, sigmoid rounds to 1 in FP32. The
+    # largest derivative changes from the gate column to the up column.
+    gu = torch.full((768, 1024), 7, device="cuda", dtype=torch.bfloat16)
+    gu[:256, :512] = 0
+    gu[256:, :512] = 28
+    dh = torch.ones((768, 512), device="cuda", dtype=torch.bfloat16)
+    ends = torch.tensor([256, 256, 768], device="cuda", dtype=torch.int32)
+    packed, inverse = mok_cast.swiglu_backward(gu, dh, ends, fuse_dglu=True)
+    expected_scales = torch.tensor([3.5 / 57344, 1, 28 / 57344], device="cuda")
+    torch.testing.assert_close(inverse, expected_scales, rtol=0, atol=0)
+    expected = torch.empty_like(gu, dtype=torch.float32)
+    expected[:256, :512] = 3.5
+    expected[:256, 512:] = 0
+    expected[256:, :512] = 7
+    expected[256:, 512:] = 28
+    scales = expected_scales.repeat_interleave(torch.tensor([256, 0, 512], device="cuda"), output_size=768)
+    torch.testing.assert_close(packed.float() * scales[:, None], expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
     reason="Requires one SM100 or SM103 GPU for FP8 MoK epilogue and combine",
 )
 def test_mok_packed_routes_preserve_unweighted_output_for_router_gradients() -> None:

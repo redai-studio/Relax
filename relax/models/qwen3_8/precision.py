@@ -1,17 +1,15 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Selective MoE FP8 compute and parameter storage for Qwen3.8 and Qwen4.
+"""Selective FP8 for Qwen3.8 and Qwen4, and MoK NVFP4 for Qwen3.8.
 
-The GDN input projection contains small gate sections which make its TP shards
-incompatible with block-scaled FP8. Keep attention, vision, PLE and MTP in
-their original precision while quantizing the backbone's aligned expert GEMMs.
-The global recipe stays enabled for expert padding and activation
-recomputation.
+The MoK MFSDP path configures attention and experts together. With a global
+FP8 recipe, keep attention, vision, PLE and MTP in their original precision
+while quantizing the backbone's aligned expert GEMMs.
 """
 
 from argparse import Namespace
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -23,6 +21,10 @@ from relax.utils.quant_cast.routed_fp8 import (
     is_routed_expert_projection,
     validate_routed_blockwise_fp8_ignore_list,
 )
+
+
+if TYPE_CHECKING:
+    from relax.backends.megatron.fp8.precision import ProjectionLayout
 
 
 logger = get_logger(__name__)
@@ -107,34 +109,35 @@ def _store_mxfp8_weights(module: torch.nn.Module) -> None:
         module.register_parameter(name, quantized)
 
 
+def fp8_layout() -> "ProjectionLayout":
+    # Checkpoint import/export uses this module without initializing the Megatron backend.
+    from relax.backends.megatron.fp8.precision import ProjectionLayout
+
+    return ProjectionLayout(
+        hidden_size=2560,
+        tp_size=2,
+        gdn=(5120, 3072, 24, 24),
+        qsa=(3072, 3072, 256, 256),
+        qsa_groups=1,
+        reuse_qsa_output_proj_input=True,
+    )
+
+
 def install_fp8_packing(
     args: Namespace,
     layers: Sequence[torch.nn.Module],
     modules: dict[str, torch.nn.Module],
     targets: dict[str, torch.nn.Module],
 ) -> None:
-    """Validate Qwen3.8's GDN/QSA layout before installing the packed
-    operators."""
-    if (
-        not args.sequence_parallel
-        or args.tensor_model_parallel_size != 2
-        or args.context_parallel_size != 1
-        or args.micro_batch_size != 1
-        or args.hidden_size != 2560
-    ):
-        raise ValueError("Qwen3.8 packed FP8 projections require BF16, TP2 with sequence parallelism, CP1 and MBS 1")
+    """Qwen3.8 interleaves GDN with QSA on every fourth decoder layer."""
+    layout = fp8_layout()
+    layout.validate(args)
     if any(hasattr(layer.self_attention, "in_proj") != (layer.layer_number % 4 != 0) for layer in layers):
         raise ValueError("Qwen3.8 packed FP8 requires QSA every fourth decoder layer")
-    if not targets:
-        return
+    if targets:
+        from relax.backends.megatron.fp8.projection_join import install
 
-    from transformer_engine import pytorch as te
-
-    from .ops.projection_join import install
-
-    if not all(isinstance(layer, te.Linear) for layer in targets.values()):
-        raise TypeError("Qwen3.8 packed FP8 projections require TE Linear")
-    install(modules, targets)
+        install(modules, targets, layout=layout)
 
 
 def _validate_blockwise_recipe(config: Any) -> None:
@@ -153,9 +156,17 @@ def _validate_blockwise_recipe(config: Any) -> None:
         raise ValueError("Set NVTE_FP8_BLOCK_SCALING_FP32_SCALES=1 before importing Transformer Engine")
 
 
-def configure_fp8(model: torch.nn.Module, args: Namespace) -> dict[str, str]:
-    """Configure TE layers before DDP and optionally replace expert weight
-    storage."""
+def configure_precision(model: torch.nn.Module, args: Namespace) -> dict[str, str]:
+    """Configure MoK NVFP4 or selective FP8 before distributed wrapping."""
+    if any(name.startswith("qwen38_fp8_") for name in vars(args)):
+        raise ValueError("Remove qwen38_fp8_* options. The MoK NVFP4 recipe configures FP8 projections directly.")
+    if (getattr(args, "moe_megakernel_backend_config", None) or {}).get("fsdp_nvfp4_compute") is True:
+        from .mok.precision import configure
+
+        return configure(model, args)
+
+    if getattr(args, "fp4", None) or getattr(args, "fp4_param_gather", False):
+        raise ValueError("Qwen3.8 FP4 requires MoK with fsdp_nvfp4_compute and BF16 parameter storage")
     if not getattr(args, "fp8", None):
         return {}
     if not getattr(args, "bf16", False):
@@ -260,3 +271,7 @@ def configure_fp8(model: torch.nn.Module, args: Namespace) -> dict[str, str]:
     )
     logger.debug("Qwen3.8 module precision: %s", plan)
     return plan
+
+
+# Existing callers use this entry point for FP8 parameter setup.
+configure_fp8 = configure_precision

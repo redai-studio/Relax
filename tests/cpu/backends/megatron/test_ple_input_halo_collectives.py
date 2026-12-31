@@ -173,6 +173,7 @@ def _check_block_interleaving(rank, *, implementation):
     layer = PLELayer(model)
     layer._relax_qsa_attention_retained = implementation == "qsa_retained"
     block = SimpleNamespace(
+        training=True,
         config=SimpleNamespace(
             fp8=False,
             fp4=False,
@@ -276,6 +277,7 @@ def test_native_checkpoint_without_ple():
 
     layer = Layer()
     block = SimpleNamespace(
+        training=True,
         config=SimpleNamespace(
             fp8=False,
             fp4=False,

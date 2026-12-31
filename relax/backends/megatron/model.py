@@ -2160,6 +2160,10 @@ def train_one_step(
         num_zeros_in_grad = None
         record_optimizer_result(False)
         record_rl_optimizer_result(False, "zero_effective_tokens")
+        # Optimizer-owned training windows normally close in step(), which we bypass here.
+        on_zero_tokens = getattr(optimizer, "_relax_on_zero_tokens", None)
+        if on_zero_tokens is not None:
+            on_zero_tokens()
     else:
         try:
             with span("optimizer", "relax.optimizer.step") as optimizer_span:

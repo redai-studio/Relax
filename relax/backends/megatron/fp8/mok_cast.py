@@ -167,6 +167,46 @@ def _dispatch(
 
 
 @triton.jit
+def _derivatives(u, dh, sig, silu):
+    dg = (dh * u * (sig + silu * (1.0 - sig))).to(tl.bfloat16)
+    du = (dh * silu).to(tl.bfloat16)
+    return dg, du
+
+
+@triton.jit
+def _expert_dglu(GU, DH, Ends, Peaks, Scale, Out, F: tl.constexpr, BR: tl.constexpr, BINS: tl.constexpr):
+    # The MoK schedule pads each expert to 256 rows. Each CTA reduces
+    # several tiles of one expert and owns its maximum (no atomics).
+    tl.static_assert(256 % BR == 0)
+    expert = tl.program_id(0)
+    lane = tl.program_id(1)
+    start = tl.load(Ends + expert - 1, expert != 0, 0)
+    end = tl.load(Ends + expert)
+    cols = tl.arange(0, F)
+    if Scale is not None:
+        scale = tl.load(Scale + expert)
+    else:
+        peak = tl.full((BR, F), 0.0, tl.float32)
+    for first in range(start + lane * BR, end, BINS * BR):
+        rows = (first + tl.arange(0, BR)).to(tl.int64)
+        offset = rows[:, None] * (2 * F) + cols[None, :]
+        g = tl.load(GU + offset).to(tl.float32)
+        u = tl.load(GU + offset + F).to(tl.float32)
+        dh = tl.load(DH + rows[:, None] * F + cols[None, :]).to(tl.float32)
+        sig = tl.sigmoid(g)
+        dg, du = _derivatives(u, dh, sig, g * sig)
+        dg = dg.to(tl.float32)
+        du = du.to(tl.float32)
+        if Scale is not None:
+            tl.store(Out + offset, (dg * scale).to(Out.dtype.element_ty))
+            tl.store(Out + offset + F, (du * scale).to(Out.dtype.element_ty))
+        else:
+            peak = tl.maximum(peak, tl.maximum(tl.abs(dg), tl.abs(du)))
+    if Scale is None:
+        tl.store(Peaks + expert * BINS + lane, tl.max(peak))
+
+
+@triton.jit
 def _swiglu(
     GU,
     DH,
@@ -193,8 +233,7 @@ def _swiglu(
         hpos = rows[:, None] * F + cols[None, :]
         if BACKWARD:
             dh = tl.load(DH + hpos, cols[None, :] < F, other=0.0).to(tl.float32)
-            dg = (dh * u * (sig + silu * (1.0 - sig))).to(tl.bfloat16)
-            du = (dh * silu).to(tl.bfloat16)
+            dg, du = _derivatives(u, dh, sig, silu)
             tl.store(Values + pos, dg, cols[None, :] < F)
             tl.store(Values + pos + F, du, cols[None, :] < F)
             # Concatenated dG and dU share a single E5M2 scale for this expert.
@@ -222,11 +261,15 @@ def _pack(Values, Ends, Scale, Out, WIDTH: tl.constexpr, E: tl.constexpr, PAD: t
 _BINS = 256
 
 
+def _validate_ends(ends: torch.Tensor) -> None:
+    if not ends.is_cuda or ends.ndim != 1 or not ends.is_contiguous() or not ends.numel():
+        raise ValueError("MoK requires contiguous expert end offsets on CUDA")
+
+
 def _stage(
     ends: torch.Tensor, capacity: int, width: int, dtype: torch.dtype = torch.bfloat16
 ) -> tuple[torch.Tensor, torch.Tensor, tuple[int]]:
-    if not ends.is_cuda or ends.ndim != 1 or not ends.is_contiguous() or not ends.numel():
-        raise ValueError("MoK requires contiguous expert end offsets on CUDA")
+    _validate_ends(ends)
     values = torch.empty((capacity, width), dtype=dtype, device=ends.device)
     maxima = torch.zeros((ends.numel(), _BINS), dtype=torch.float32, device=ends.device)
     grid = (torch.cuda.get_device_properties(ends.device).multi_processor_count * 8,)
@@ -267,7 +310,8 @@ def publish(w: Any, x: torch.Tensor, *, backward: bool, packed: bool = False, di
     if (
         x.shape != (w.num_local_tokens, w.hidden_size)
         or x.dtype != torch.bfloat16
-        or buf.shape != x.shape
+        or buf.shape[0] != x.shape[0]
+        or buf.nbytes < x.numel() + 2 * (x.numel() // _wire_group(w, backward) + w.num_local_tokens)
         or buf.dtype != x.dtype
         or not buf.is_contiguous()
         or buf.device != x.device
@@ -279,10 +323,10 @@ def publish(w: Any, x: torch.Tensor, *, backward: bool, packed: bool = False, di
     # The packed output and its original BF16 source must never overlap.
     if x.untyped_storage().data_ptr() == buf.untyped_storage().data_ptr():
         x = x.clone()
-    scales = buf.view(-1)[buf.numel() // 2 :]
+    scales = buf.view(-1)[x.numel() // 2 :]
     group = _wire_group(w, backward)
     width = w.hidden_size if direct else 4096
-    peaks = scales[buf.numel() // group :] if direct else None
+    peaks = scales[x.numel() // group :] if direct else None
     _encode_wire[(x.numel() // width,)](
         x, buf.view(torch.uint8), scales, peaks, group, width, triton.next_power_of_2(width), num_warps=4, num_stages=1
     )
@@ -292,16 +336,19 @@ def publish(w: Any, x: torch.Tensor, *, backward: bool, packed: bool = False, di
 def _metadata(
     w: Any, peers: torch.Tensor, group: int, backward: bool, direct: bool
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    # The first half of the symmetric buffer holds E4M3 tokens. After the
+    # The symmetric buffer starts with packed E4M3 tokens. After the
     # published BF16 scales and optional token peaks, stage each peer's
     # scales and router probabilities once, replacing scattered NVLink reads.
     buf = w.d_y_buffer if backward else w.x_buffer
-    offset = buf.numel() // 2
-    count = buf.numel() // group + (w.num_local_tokens if direct else 0)
+    elements = w.num_local_tokens * w.hidden_size
+    offset = elements // 2
+    count = elements // group + (w.num_local_tokens if direct else 0)
     tail = buf.view(-1)[offset + count :]
     words = w.ep_size * count
     probs = peers[2]
-    if tail.numel() < words + (2 * w.ep_size * w.num_local_tokens * w.topk if backward else 0):
+    # Keep the start of the FP32 probability table naturally aligned, including odd token counts.
+    prob_start = words + ((offset + count + words) % 2 if backward else 0)
+    if tail.numel() < prob_start + (2 * w.ep_size * w.num_local_tokens * w.topk if backward else 0):
         raise ValueError("Insufficient MoK workspace for packed dispatch metadata")
     scales = tail[:words]
     _cache_wire_metadata[(w.ep_size, triton.cdiv(count, 2048))](
@@ -309,7 +356,7 @@ def _metadata(
     )
     if backward:
         count = w.num_local_tokens * w.topk
-        probs = tail[words : words + 2 * w.ep_size * count].view(torch.float32)
+        probs = tail[prob_start : prob_start + 2 * w.ep_size * count].view(torch.float32)
         _cache_wire_metadata[(w.ep_size, triton.cdiv(count, 1024))](peers[2], probs, 0, count, 1024, num_warps=4)
     return scales, probs
 
@@ -382,7 +429,9 @@ def gather(
     return _quantize(values, ends, maxima, grid, backward)
 
 
-def _activation(gu: torch.Tensor, dh: torch.Tensor | None, ends: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _activation(
+    gu: torch.Tensor, dh: torch.Tensor | None, ends: torch.Tensor, *, fuse_dglu: bool = False
+) -> tuple[torch.Tensor, torch.Tensor]:
     if gu.ndim != 2 or gu.dtype != torch.bfloat16 or not gu.is_contiguous() or gu.device != ends.device:
         raise ValueError("Expected contiguous BF16 gate/up pairs")
     rows, width = gu.shape
@@ -394,6 +443,17 @@ def _activation(gu: torch.Tensor, dh: torch.Tensor | None, ends: torch.Tensor) -
         dh.shape != (rows, f) or dh.dtype != torch.bfloat16 or not dh.is_contiguous() or dh.device != ends.device
     ):
         raise ValueError("Expected one contiguous BF16 gradient per SwiGLU activation")
+    if backward and fuse_dglu and f == 512:
+        _validate_ends(ends)
+        # The first pass only finds the joint expert peak. After reducing it,
+        # the second pass rounds dG/dU to BF16 and packs them directly to E5M2.
+        grid = (ends.numel(), _BINS)
+        maxima = torch.empty(grid, device=gu.device, dtype=torch.float32)
+        values = torch.empty_like(gu, dtype=torch.float8_e5m2)
+        _expert_dglu[grid](gu, dh, ends, maxima, None, None, f, 4, _BINS, num_warps=8, num_stages=1)
+        scale, inverse = _factors(maxima, values.dtype)
+        _expert_dglu[grid](gu, dh, ends, None, scale, values, f, 4, _BINS, num_warps=8, num_stages=1)
+        return values, inverse
     values, maxima, grid = _stage(ends, rows, width if backward else f)
     # Keep wide gate/up pairs and their gradients in registers. MoK pads each expert to 256 rows.
     columns = triton.next_power_of_2(f)
@@ -421,7 +481,9 @@ def swiglu(gu: torch.Tensor, ends: torch.Tensor) -> tuple[torch.Tensor, torch.Te
     return _activation(gu, None, ends)
 
 
-def swiglu_backward(gu: torch.Tensor, dh: torch.Tensor, ends: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def swiglu_backward(
+    gu: torch.Tensor, dh: torch.Tensor, ends: torch.Tensor, *, fuse_dglu: bool = False
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Return E5M2 gradients of the concatenated FC1 outputs and their inverse
     scales."""
-    return _activation(gu, dh, ends)
+    return _activation(gu, dh, ends, fuse_dglu=fuse_dglu)

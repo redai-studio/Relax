@@ -48,6 +48,7 @@ def main():
         package_data={
             "": ["*.yaml"],
             "relax.models.qwen3_8.ops.qsa_cute": ["ordinal_rank.cu"],
+            "relax.backends.megatron.mok_nvfp4.native": ["*.cu", "*.cuh", "*.cpp", "LICENSE"],
             "examples.specforge": ["configs/draft_models/*.json", "configs/recipes/*.yaml"],
         },
         packages=find_packages(),

@@ -218,7 +218,9 @@ def test_train_one_step_preserves_logical_batch_and_capture(
             "num_tokens": torch.tensor(token_count),
         }
     ]
+    calls["discard"] = 0
     optimizer = SimpleNamespace(
+        _relax_on_zero_tokens=lambda: calls.__setitem__("discard", calls["discard"] + 1),
         step=lambda: calls.__setitem__("optimizer", calls["optimizer"] + 1) or (True, 1.0, 0),
         zero_grad=lambda: None,
         param_groups=[],
@@ -277,6 +279,7 @@ def test_train_one_step_preserves_logical_batch_and_capture(
     )
 
     assert calls["optimizer"] == (0 if zero_tokens else 1)
+    assert calls["discard"] == int(zero_tokens)
     assert calls["scheduler"] == ([] if zero_tokens else [2])
     assert calls["capture_begin"] == calls["capture_end"] == 1
     # A skipped zero-token step is not a successful update for critic movement checks.
