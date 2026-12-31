@@ -16,9 +16,7 @@ Consolidates three previously separate suites:
   base/adapter prefix-join used by the merge lookup.
 """
 
-import ast
 import json
-import re
 import sys
 import tempfile
 from pathlib import Path
@@ -408,7 +406,10 @@ class TestMergeContract:
 
 @pytest.fixture
 def merge_entrypoints(monkeypatch):
-    """Execute the production merge methods without importing Megatron/CUDA."""
+    """Exercise the real production merge methods with an isolated LoRAMerge spy."""
+    from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as iterator_module
+    from relax.distributed.checkpoint_service.backends.device_direct import DeviceDirectBackend
+
     calls = []
 
     class LoRAMerge:
@@ -428,24 +429,17 @@ def merge_entrypoints(monkeypatch):
         get_expert_model_parallel_world_size=lambda: 2,
         get_expert_model_parallel_rank=lambda: 1,
     )
-    namespace = {"torch": torch, "re": re, "mpu": mpu, "LoRAMerge": LoRAMerge}
-    root = Path(__file__).resolve().parents[5]
-    for path, class_name, method_name in (
-        ("relax/distributed/checkpoint_service/backends/device_direct.py", "DeviceDirectBackend", "_merge_full_base"),
-        (
-            "relax/backends/megatron/weight_update/hf_weight_iterator_bridge.py",
-            "HfWeightIteratorBridge",
-            "_merge_base_with_adapter",
-        ),
-    ):
-        tree = ast.parse((root / path).read_text())
-        cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name)
-        method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == method_name)
-        definitions = [
-            node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_base_param_prefix"
-        ]
-        exec(compile(ast.Module(body=[*definitions, method], type_ignores=[]), str(root / path), "exec"), namespace)
-    return SimpleNamespace(**namespace, calls=calls, tp_group=tp_group, etp_group=etp_group)
+    monkeypatch.setattr(iterator_module, "mpu", mpu)
+    monkeypatch.setattr(iterator_module, "LoRAMerge", LoRAMerge)
+    return SimpleNamespace(
+        DeviceDirectBackend=DeviceDirectBackend,
+        HfWeightIteratorBridge=iterator_module.HfWeightIteratorBridge,
+        _base_param_prefix=iterator_module._base_param_prefix,
+        mpu=mpu,
+        calls=calls,
+        tp_group=tp_group,
+        etp_group=etp_group,
+    )
 
 
 @pytest.mark.parametrize("expert", [False, True])
@@ -463,19 +457,20 @@ def test_lora_merge_entrypoints_preserve_weights_and_parallel_groups(merge_entry
     linear_out = torch.stack([b * 7, b]) if expert else b
     args = SimpleNamespace(lora_alpha=8, lora_rank=2, num_experts=4)
     if entrypoint == "dcs":
-        instance = SimpleNamespace(
-            args=args,
-            _lora_adapter_full={prefix: {"in": linear_in, "out": linear_out}} if paired else {},
-            _megatron=SimpleNamespace(base_param_prefix=env._base_param_prefix, mpu=env.mpu),
-        )
-        result = env._merge_full_base(instance, name, base)
+        instance = env.DeviceDirectBackend.__new__(env.DeviceDirectBackend)
+        instance.args = args
+        instance._lora_adapter_full = {prefix: {"in": linear_in, "out": linear_out}} if paired else {}
+        instance._megatron = SimpleNamespace(base_param_prefix=env._base_param_prefix, mpu=env.mpu)
+        result = instance._merge_full_base(name, base)
         expected_group = None
     else:
-        instance = SimpleNamespace(
-            args=args, lora_alpha=8, lora_dim=2, _adapter_map={prefix: {"in": "A", "out": "B"}} if paired else {}
-        )
+        instance = env.HfWeightIteratorBridge.__new__(env.HfWeightIteratorBridge)
+        instance.args = args
+        instance.lora_alpha = 8
+        instance.lora_dim = 2
+        instance._adapter_map = {prefix: {"in": "A", "out": "B"}} if paired else {}
         info = SimpleNamespace(name=name, attrs={"tensor_model_parallel": True, "partition_dim": 0})
-        result = env._merge_base_with_adapter(instance, info, base, {"A": linear_in, "B": linear_out}, "cpu")
+        result = instance._merge_base_with_adapter(info, base, {"A": linear_in, "B": linear_out}, "cpu")
         expected_group = env.etp_group if expert else env.tp_group
         if paired:
             assert not result.requires_grad
