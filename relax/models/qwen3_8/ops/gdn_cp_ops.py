@@ -543,3 +543,55 @@ class FusedA2AHp2CpAndUnpack(torch.autograd.Function):
         grad_send = torch.empty_like(grad_recv)
         dist.all_to_all_single(grad_send, grad_recv, group=cp_group)
         return grad_send.reshape(in_shape), None, None
+
+
+@triton.jit
+def _split_qkv_l2(X, Q, K, V, Inv, DQ, DK, DV, BACKWARD: tl.constexpr, BLOCK: tl.constexpr):
+    # Each program handles Q or K and the corresponding half of the V heads.
+    side = tl.program_id(1)
+    row = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    token, head = row // 16, row % 16
+    channel = tl.arange(0, 128)
+    pair = token * 32 + side * 16 + head
+    src = (token * 32 + pair)[:, None] * 128 + channel[None, :]
+    dst = row[:, None] * 128 + channel[None, :]
+    val = pair[:, None] * 128 + channel[None, :]
+    y_ptr = (Q if side == 0 else K) + dst
+    if BACKWARD:
+        dy = tl.load((DQ if side == 0 else DK) + dst).to(tl.float32)
+        y = tl.load(y_ptr).to(tl.float32)
+        inv = tl.load(Inv + pair)[:, None]
+        dx = dy * inv - tl.sum(dy * y, 1)[:, None] * y * inv
+        tl.store(X + src, dx)
+        tl.store(X + src + 4096, tl.load(DV + val))
+    else:
+        x = tl.load(X + src).to(tl.float32)
+        inv = 1 / tl.sqrt(tl.sum(x * x, 1) + 1e-6)
+        tl.store(Inv + pair, inv)
+        tl.store(y_ptr, x * inv[:, None])
+        tl.store(V + val, tl.load(X + src + 4096))
+
+
+class FusedSplitQKVL2(torch.autograd.Function):
+    """Split Qwen4's packed [1, T, 8192] convolution output into 16/16/32 heads and normalize Q/K."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        n = x.shape[1]
+        q = x.new_empty((1, n, 16, 128))
+        k = torch.empty_like(q)
+        v = x.new_empty((1, n, 32, 128))
+        inv = x.new_empty((n, 32), dtype=torch.float32)
+        _split_qkv_l2[(n, 2)](x, q, k, v, inv, None, None, None, False, 16, num_warps=4)
+        ctx.save_for_backward(q, k, inv)
+        return q, k, v
+
+    @staticmethod
+    def backward(ctx, dq: torch.Tensor, dk: torch.Tensor, dv: torch.Tensor) -> torch.Tensor:
+        q, k, inv = ctx.saved_tensors
+        n = q.shape[1]
+        dx = q.new_empty((1, n, 8192))
+        _split_qkv_l2[(n * 2, 2)](
+            dx, q, k, None, inv, dq.contiguous(), dk.contiguous(), dv.contiguous(), True, 8, num_warps=8
+        )
+        return dx

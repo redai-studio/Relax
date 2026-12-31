@@ -107,3 +107,23 @@ def test_gdn_cp_triton_kernels_handle_empty_inputs():
     assert (y0.shape, y1.shape, y2.shape, y3.shape) == ((1, 0, 16), (1, 0, 8), (1, 0, 4), (1, 0, 4))
     assert gdn_cp_ops.gather_split4_to_rows_triton(y0, y1, y2, y3, empty_idx, (16, 8, 4, 4)).shape == (0, 1, 32)
     assert common._build_head_perm_for_split_sections((16, 8, 8), 2, device).numel() == 32
+
+
+def test_grouped_qkv_l2_matches_fla() -> None:
+    from fla.modules.l2norm import l2norm
+
+    torch.manual_seed(42)
+    x = torch.randn(1, 122, 8192, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    qk, v = x.view(1, 122, 64, 128).chunk(2, dim=2)
+    q, k = l2norm(qk.contiguous()).chunk(2, dim=2)
+    expected = (q, k, v)
+    actual = gdn_cp_ops.FusedSplitQKVL2.apply(x)
+    # FLA may autotune to a different FP32 reduction order before the BF16 cast.
+    torch.testing.assert_close(actual[:2], expected[:2], rtol=1e-2, atol=1e-5)
+    torch.testing.assert_close(actual[2], v, rtol=0, atol=0)
+
+    grads = tuple(torch.randn_like(t) for t in expected)
+    (dx,) = torch.autograd.grad(actual, x, grads)
+    (ref_dx,) = torch.autograd.grad(expected, x, grads)
+    torch.testing.assert_close(dx[..., :4096], ref_dx[..., :4096], rtol=1e-2, atol=1e-4)
+    torch.testing.assert_close(dx[..., 4096:], ref_dx[..., 4096:], rtol=0, atol=0)
