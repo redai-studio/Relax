@@ -801,21 +801,117 @@ def test_glm5_packed_sft_loss_matches_unpacked_per_document_loss(monkeypatch):
     torch.testing.assert_close(packed_model.lm_head.weight.grad, unpacked_model.lm_head.weight.grad)
 
 
-def test_build_document_packs_respects_target_tokens_cap_and_keeps_oversized_solo(monkeypatch):
-    from relax.utils.data.packed_length_rounds import build_document_packs
+def test_oversized_singletons_stay_solo_across_greedy_pair_local_and_mbs_gt_1():
+    from relax.utils.data.packed_length_rounds import (
+        build_document_packs,
+        packed_assignments,
+        packed_microbatches,
+        restore_packed_plans,
+    )
 
-    monkeypatch.setenv("RELAX_SFT_PACK_TARGET_TOKENS", "24")
     lengths = {0: 30, 1: 12, 2: 12, 3: 10, 4: 10, 5: 8}
     sizes = dict(lengths)
-    packs = build_document_packs(lengths, sizes, dp_size=2, capacity=32)
+
+    # Default allow_oversize_singleton=False strictly rejects oversized singletons.
+    with pytest.raises(ValueError, match="physical packing capacity"):
+        build_document_packs(lengths, sizes, dp_size=2, capacity=24)
+    with pytest.raises(ValueError, match="exceeds token budget"):
+        document_packs([30, 12, 10], 24, cp_size=1)
+
+    # allow_oversize_singleton=True keeps oversized singletons solo while bounding multi-doc packs to 24.
+    packs = build_document_packs(lengths, sizes, dp_size=2, capacity=24, allow_oversize_singleton=True)
     assert len(packs) % 2 == 0
     assert sorted(i for p in packs for i in p) == [0, 1, 2, 3, 4, 5]
-    # Oversized solo doc (30 > 24, <= 32) stays solo; every multi-doc pack stays <= 24.
     for pack in packs:
         if 0 in pack:
             assert pack == [0]
         else:
             assert sum(sizes[i] for i in pack) <= 24
+
+    # Local document_packs honors allow_oversize_singleton for both CP=1 and CP>1.
+    assert document_packs([10, 30, 12, 12], 24, cp_size=1, allow_oversize_singleton=True) == [[0], [1], [2, 3]]
+    assert document_packs([8, 28, 8, 28], 24, cp_size=2, compress_ratio=4, allow_oversize_singleton=True) == [
+        [0, 2],
+        [1],
+        [3],
+    ]
+    assert document_packs([28, 30], 24, cp_size=2, compress_ratio=4, allow_oversize_singleton=True) == [[0], [1]]
+
+    # Fewer docs than dp_size still raises the canonical ValueError.
+    with pytest.raises(ValueError, match="Cannot form complete nonempty packing rounds"):
+        build_document_packs({0: 8}, {0: 8}, dp_size=2, capacity=24, allow_oversize_singleton=True)
+
+    # Both greedy and pair modes with mbs=2 keep oversized solo doc (30) unmerged and multi-doc mbs <= 24.
+    mbs_lengths = {0: 30, 1: 2, 2: 16, 3: 14}
+    for greedy in (True, False):
+        assignments, updates = packed_assignments(
+            mbs_lengths,
+            dp_size=2,
+            ep_width=1,
+            mbs=2,
+            limit=24,
+            cp=1,
+            ratio=1,
+            greedy=greedy,
+            sort_rounds=True,
+            allow_oversize_singleton=True,
+        )
+        plans_by_rank = []
+        for rank, ids in enumerate(assignments):
+            envelopes = [{"ids": ids, "metadata": [updates[i] for i in ids]}]
+            # Geometry check must reject restoring an oversize-enabled plan with allow_oversize_singleton=False.
+            with pytest.raises(ValueError, match="runtime geometry"):
+                restore_packed_plans([mbs_lengths[i] for i in ids], envelopes, rank, mbs=2, limit=24, cp=1, ratio=1)
+            plans_by_rank.append(
+                restore_packed_plans(
+                    [mbs_lengths[i] for i in ids],
+                    envelopes,
+                    rank,
+                    mbs=2,
+                    limit=24,
+                    cp=1,
+                    ratio=1,
+                    allow_oversize_singleton=True,
+                )
+            )
+        mbs_by_rank = packed_microbatches(plans_by_rank, mbs=2, data_size=2)
+        for rank, mbs in enumerate(mbs_by_rank):
+            ids = assignments[rank]
+            for mb in mbs:
+                mb_ids = [ids[idx] for idx in mb]
+                mb_tokens = sum(mbs_lengths[i] for i in mb_ids)
+                if 0 in mb_ids:
+                    assert mb_ids == [0]
+                else:
+                    assert mb_tokens <= 24
+
+    # Even with allow_oversize_singleton=True, a multi-document pack exceeding capacity must be rejected.
+    bad_header = {
+        "version": 1,
+        "digest": "d",
+        "data_rank": 0,
+        "groups": [[0, 1]],
+        "ids": [0, 1],
+        "lengths": [16, 14],
+        "global_count": 2,
+        "capacity": 24,
+        "limit": 24,
+        "cp": 1,
+        "ratio": 1,
+        "mbs": 1,
+        "allow_oversize_singleton": True,
+    }
+    bad_env = [
+        {
+            "ids": [0, 1],
+            "metadata": [
+                {"_sft_packed_length_rounds_v1": bad_header},
+                {"_sft_packed_length_rounds_v1": {"digest": "d"}},
+            ],
+        }
+    ]
+    with pytest.raises(ValueError, match="token budget violated"):
+        restore_packed_plans([16, 14], bad_env, 0, mbs=1, limit=24, cp=1, ratio=1, allow_oversize_singleton=True)
 
 
 def test_length_round_sampler_allows_glm5_without_chunk_loss(monkeypatch, tmp_path):
@@ -856,21 +952,24 @@ def test_length_round_sampler_allows_glm5_without_chunk_loss(monkeypatch, tmp_pa
         "  chunk_loss: false\n",
         encoding="utf-8",
     )
-    args = SimpleNamespace(
-        train_backend="fsdp_turbo",
-        turbo_config=str(yaml_path),
-        hf_checkpoint=str(tmp_path),
-        max_tokens_per_gpu=32768,
-        global_batch_size=4,
-        micro_batch_size=1,
-        calculate_per_token_loss=True,
-    )
-    sampler = length_round_sampler(args, "sft", dp_size=2)
-    assert sampler is not None
-    assert sampler.packing_limit == 32768
-    assert sampler.compress_ratio == 4
-    assert sampler.greedy is True
-    assert sampler.sort_rounds is True
+    for strategy, expected_oversize in (("skip", False), ("keep", True), ("custom", True)):
+        args = SimpleNamespace(
+            train_backend="fsdp_turbo",
+            turbo_config=str(yaml_path),
+            hf_checkpoint=str(tmp_path),
+            max_tokens_per_gpu=24576,
+            global_batch_size=4,
+            micro_batch_size=1,
+            calculate_per_token_loss=True,
+            sft_oversize_strategy=strategy,
+        )
+        sampler = length_round_sampler(args, "sft", dp_size=2)
+        assert sampler is not None
+        assert sampler.packing_limit == 24576
+        assert sampler.compress_ratio == 4
+        assert sampler.greedy is True
+        assert sampler.sort_rounds is True
+        assert sampler.allow_oversize_singleton is expected_oversize
 
 
 def test_glm5_packed_attention_edge_cases_and_unknown_block_type():
@@ -959,48 +1058,6 @@ def test_glm5_packed_attention_edge_cases_and_unknown_block_type():
         install_packing(SimpleNamespace(model=model, config=config), args)
 
 
-def test_packed_microbatches_enforces_target_tokens_with_mbs_gt_1_and_validates_bounds(monkeypatch):
-    from relax.utils.data.packed_length_rounds import (
-        build_document_packs,
-        packed_assignments,
-        packed_microbatches,
-        restore_packed_plans,
-    )
-
-    # Negative target must raise ValueError.
-    monkeypatch.setenv("RELAX_SFT_PACK_TARGET_TOKENS", "-1")
-    with pytest.raises(ValueError, match="non-negative"):
-        build_document_packs({0: 8, 1: 8}, {0: 8, 1: 8}, dp_size=2, capacity=32)
-
-    # Fewer docs than dp_size must still raise the canonical ValueError, not empty-sequence min().
-    monkeypatch.setenv("RELAX_SFT_PACK_TARGET_TOKENS", "24")
-    with pytest.raises(ValueError, match="Cannot form complete nonempty packing rounds"):
-        build_document_packs({0: 8}, {0: 8}, dp_size=2, capacity=32)
-
-    # With mbs=2 and target=24 < capacity=32, packed_microbatches must NOT merge packs
-    # above pack_capacity=24 or merge an oversized solo doc (30) with another doc (2).
-    lengths = {0: 30, 1: 2, 2: 16, 3: 14}
-    assignments, updates = packed_assignments(
-        lengths, dp_size=2, ep_width=1, mbs=2, limit=32, cp=1, ratio=1, greedy=True, sort_rounds=True
-    )
-    plans_by_rank = []
-    for rank, ids in enumerate(assignments):
-        envelopes = [{"ids": ids, "metadata": [updates[i] for i in ids]}]
-        plans_by_rank.append(
-            restore_packed_plans([lengths[i] for i in ids], envelopes, rank, mbs=2, limit=32, cp=1, ratio=1)
-        )
-    mbs_by_rank = packed_microbatches(plans_by_rank, mbs=2, data_size=2)
-    for rank, mbs in enumerate(mbs_by_rank):
-        ids = assignments[rank]
-        for mb in mbs:
-            mb_ids = [ids[idx] for idx in mb]
-            mb_tokens = sum(lengths[i] for i in mb_ids)
-            if 0 in mb_ids:
-                assert mb_ids == [0]
-            else:
-                assert mb_tokens <= 24
-
-
 def test_sft_model_options_empty_cache_defaults_off_and_cpu_safe():
     from relax.backends.fsdp_turbo.sft_options import SFTModelOptions
     from relax.utils.device import device_module
@@ -1008,62 +1065,3 @@ def test_sft_model_options_empty_cache_defaults_off_and_cpu_safe():
     assert SFTModelOptions().empty_cache_between_packed_microbatches is False
     # Must be a safe no-op on CPU-only runners.
     device_module.empty_cache()
-
-
-def test_glm5_128die_launch_script_forwards_pack_target_tokens():
-    import json
-    import os
-    import subprocess
-    from pathlib import Path
-
-    script = Path(__file__).resolve().parents[3] / "scripts/training/sft/run-glm5.3-flash-sft-fsdp-turbo-128xnpu.sh"
-    text = script.read_text(encoding="utf-8")
-    start = text.index("RUNTIME_ENV_JSON=$(")
-    end = text.index("\nsubmit_args=(", start)
-    snippet = text[start:end]
-
-    base_env = {
-        **os.environ,
-        "BASE_PYTHONPATH": "/tmp/relax",
-        "PYTHONPATH": "/tmp/relax",
-        "HCCL_NPU_SOCKET_PORT_RANGE": "auto",
-        "HCCL_CONNECT_TIMEOUT": "600",
-        "HCCL_EXEC_TIMEOUT": "1800",
-        "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
-        "TASK_QUEUE_ENABLE": "2",
-        "CPU_AFFINITY_CONF": "2",
-        "MULTI_STREAM_MEMORY_REUSE": "1",
-        "OMP_NUM_THREADS": "8",
-        "MKL_NUM_THREADS": "8",
-        "no_proxy": "127.0.0.1,localhost",
-        "NO_PROXY": "127.0.0.1,localhost",
-    }
-    base_env.pop("RELAX_SFT_PACK_TARGET_TOKENS", None)
-    base_env.pop("RUNTIME_ENV_JSON", None)
-
-    def _run_snippet(extra_env: dict[str, str]) -> dict:
-        res = subprocess.run(
-            ["bash", "-c", f'{snippet}\necho "$RUNTIME_ENV_JSON"'],
-            env={**base_env, **extra_env},
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        return json.loads(res.stdout.strip())
-
-    # 1. Shell RELAX_SFT_PACK_TARGET_TOKENS is forwarded when absent from RUNTIME_ENV_JSON.
-    forwarded = _run_snippet({"RELAX_SFT_PACK_TARGET_TOKENS": "24576"})
-    assert forwarded["env_vars"]["RELAX_SFT_PACK_TARGET_TOKENS"] == "24576"
-
-    # 2. Explicit RUNTIME_ENV_JSON override takes precedence over the shell value.
-    overridden = _run_snippet(
-        {
-            "RELAX_SFT_PACK_TARGET_TOKENS": "24576",
-            "RUNTIME_ENV_JSON": json.dumps({"env_vars": {"RELAX_SFT_PACK_TARGET_TOKENS": "16384"}}),
-        }
-    )
-    assert overridden["env_vars"]["RELAX_SFT_PACK_TARGET_TOKENS"] == "16384"
-
-    # 3. Unset shell variable does not inject an empty override.
-    unset = _run_snippet({})
-    assert "RELAX_SFT_PACK_TARGET_TOKENS" not in unset["env_vars"]

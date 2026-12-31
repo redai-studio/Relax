@@ -262,8 +262,6 @@ for opt_key in (
 ):
     if os.environ.get(opt_key):
         env[opt_key] = os.environ[opt_key]
-if os.environ.get("RELAX_SFT_PACK_TARGET_TOKENS"):
-    env.setdefault("RELAX_SFT_PACK_TARGET_TOKENS", os.environ["RELAX_SFT_PACK_TARGET_TOKENS"])
 print(json.dumps(runtime))
 PY
 )

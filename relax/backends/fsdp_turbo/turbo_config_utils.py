@@ -102,6 +102,13 @@ def read_turbo_payload(source: str) -> dict:
     return payload
 
 
+def allows_oversized_sft_singletons(args) -> bool:
+    """Whether the SFT dataset oversize policy permits solo samples exceeding
+    ``max_tokens_per_gpu`` (e.g. ``keep`` or ``custom`` such as
+    ``keep_within_sequence_limit``)."""
+    return getattr(args, "sft_oversize_strategy", "skip") in ("keep", "custom")
+
+
 def length_round_sampler(args, algo_key: str, dp_size: int):
     """Return an opt-in sampler, rejecting paths that would bypass its
     ordering."""
@@ -160,6 +167,7 @@ def length_round_sampler(args, algo_key: str, dp_size: int):
             packing_limit=limit,
             cp_size=int(distributed.get("ulysses_parallel_size") or 1),
             compress_ratio=ratio,
+            allow_oversize_singleton=allows_oversized_sft_singletons(args),
         )
     return LengthSortedRoundSampler(dp_size, args.global_batch_size, max(ep // unit, 1), mbs, **packing)
 
