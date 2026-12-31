@@ -77,10 +77,12 @@ for key in ("GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME", "NCCL_SOCKET_FAMILY",
             "NCCL_NET", "NCCL_SOCKET_NTHREADS", "NCCL_NSOCKS_PERTHREAD"):
     if os.environ.get(key):
         runtime["env_vars"][key] = os.environ[key]
+# Ray unpacks the working directory on each worker.
+root = "." if os.environ.get("WORKING_DIR") else os.environ["RELAX"]
 # Round-robin small decode collectives across QPs without splitting each message.
 runtime["env_vars"]["RELAX_ROLLOUT_EXTRA_ENV_VARS"] = (
     "NCCL_IB_QPS_PER_CONNECTION=8,NCCL_IB_SPLIT_DATA_ON_QPS=0,"
-    "SGLANG_MOE_CONFIG_DIR=" + os.path.join(os.environ["RELAX"], "relax/models/glm_loop/sglang")
+    "SGLANG_MOE_CONFIG_DIR=" + os.path.join(root, "relax/models/glm_loop/sglang")
 )
 print(json.dumps(runtime))
 PYENV
