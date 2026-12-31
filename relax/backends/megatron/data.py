@@ -27,6 +27,7 @@ from relax.utils import device as device_utils
 from relax.utils import tracking_utils
 from relax.utils.data import zigzag
 from relax.utils.data.data import get_minimum_num_micro_batch_size
+from relax.utils.data.packed_length_rounds import PLAN_KEY
 from relax.utils.data.packing import (
     fp8_cp_document_rows,
     get_binpack_partitions,
@@ -1657,6 +1658,18 @@ def get_data_iterator(
             )
         return data_iterator
 
+    if PLAN_KEY in rollout_data:
+        from relax.utils.distributed_utils import get_gloo_group
+
+        from .greedy_packing import restore_groups
+
+        groups = restore_groups(
+            args, rollout_data, dp_size, mpu.get_data_parallel_rank(with_context_parallel=False), get_gloo_group()
+        )
+        return _generate_data_iterator(rollout_data, None, groups, max_tokens_per_gpu=args.max_tokens_per_gpu), [
+            len(groups)
+        ]
+
     wholepack_plan = rollout_data.pop("_sft_wholepack_v1", None)
     if wholepack_plan is not None:
         from relax.utils.data.wholepack import enabled
@@ -1876,6 +1889,7 @@ def log_rollout_data(
                 "packed_seq_params",
                 "vlm_packed_seq_params",
                 "__loss_scale__",
+                PLAN_KEY,
                 "_sft_wholepack_v1",
                 ROLLOUT_MINI_LOCAL_SAMPLE_COUNTS_KEY,
                 ROLLOUT_MINI_GLOBAL_SAMPLE_COUNTS_KEY,

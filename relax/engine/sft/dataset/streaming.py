@@ -7,7 +7,7 @@ import json
 import pickle
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from copy import copy
 from dataclasses import dataclass, replace
 from functools import cached_property, partial
@@ -59,6 +59,8 @@ from relax.utils.data.kimi_k3 import (
 )
 from relax.utils.data.minimax import minimax_image_token_wrappers
 from relax.utils.data.muse_glimmer import muse_glimmer_media_token_wrappers
+from relax.utils.data.packed_length_rounds import sealed_assignments
+from relax.utils.data.packing_consumer import ConsumptionPlan
 from relax.utils.data.qwen4 import qwen4_chat_encoder
 from relax.utils.data.streaming_dataset import (
     CompositeStreamingReader,
@@ -902,7 +904,14 @@ class SFTStreamingDataset:
             return self._get_batch_prefetch(n)
         return self._get_batch_inline(n)
 
-    async def get_batch_async(self, n: int) -> tuple[list[ProcessedSample], bool]:
+    async def get_batch_async(self, n: int, *, stop_at_epoch: bool = False) -> tuple[list[ProcessedSample], bool]:
+        if stop_at_epoch:
+            # Limit raw reads, including skipped documents. The next call advances the epoch lazily.
+            manager = self.index_manager
+            available = manager.total_size - manager.position or manager.total_size
+            if self._prefetch is not None:
+                return await self._get_batch_prefetch_async(n, available)
+            return await self._get_batch_async_gather(n, available)
         if self._prefetch is not None:
             return await self._get_batch_prefetch_async(n)
         return await self._get_batch_async_gather(n)
@@ -1089,12 +1098,16 @@ class SFTStreamingDataset:
             )
         return samples, crossed_epoch
 
-    async def _get_batch_prefetch_async(self, n: int) -> tuple[list[ProcessedSample], bool]:
+    async def _get_batch_prefetch_async(
+        self, n: int, raw_limit: int | None = None
+    ) -> tuple[list[ProcessedSample], bool]:
         self._raise_if_failed()
         samples: list[ProcessedSample] = []
         crossed_epoch = False
         max_attempts = max(n * 10, 32)
         attempts = 0
+        if raw_limit is not None:
+            max_attempts = raw_limit
         prefetch_wait_timeout_s = 300.0
         prefetch_wait_poll_s = 0.02
         assert self._prefetch is not None
@@ -1173,15 +1186,17 @@ class SFTStreamingDataset:
             )
         return samples, crossed_epoch
 
-    async def _get_batch_async_gather(self, n: int) -> tuple[list[ProcessedSample], bool]:
+    async def _get_batch_async_gather(
+        self, n: int, raw_limit: int | None = None
+    ) -> tuple[list[ProcessedSample], bool]:
         self._raise_if_failed()
         out: list[ProcessedSample] = []
         crossed_epoch = False
-        max_attempts = max(n * 10, 32)
+        max_attempts = raw_limit if raw_limit is not None else max(n * 10, 32)
         attempts = 0
         while len(out) < n and attempts < max_attempts:
             rendered: list[_RenderedSample] = []
-            need = n - len(out)
+            need = min(n - len(out), max_attempts - attempts)
             indices, ec = self.index_manager.get_next_indices(need)
             crossed_epoch = crossed_epoch or ec
             for idx in indices:
@@ -1872,8 +1887,41 @@ def pack_samples_for_tq(
     return batch
 
 
+def pack_planned_samples_for_tq(
+    plan: ConsumptionPlan,
+    rows: Mapping[int, ProcessedSample],
+    *,
+    limit: int,
+    cp: int,
+    ratio: int,
+    mbs: int,
+    sample_weights: Mapping[int, float] | None = None,
+    force_multimodal_field: bool = False,
+    force_image_refs_field: bool = False,
+) -> tuple[list[list[int]], dict, list[dict]]:
+    """Prepare one sealed update from buffered SFT rows indexed by domain ordinal.
+
+    Data and metadata follow flattened rank order. Keep these ordinals distinct
+    from any storage-specific keys allocated when publishing the partition.
+    """
+    lengths = {i: rows[i].total_length for i in plan.lengths}
+    assignments, metadata = sealed_assignments(plan, lengths, limit=limit, cp=cp, ratio=ratio, mbs=mbs)
+    ids = [i for rank in assignments for i in rank]
+    payload = pack_samples_for_tq(
+        [rows[i] for i in ids],
+        force_multimodal_field=force_multimodal_field,
+        force_image_refs_field=force_image_refs_field,
+        sample_weights=[sample_weights[i] for i in ids] if sample_weights is not None else None,
+    )
+    if payload is None:
+        raise ValueError("Cannot publish an empty SFT update")
+    custom_meta = [dict(total_lengths=lengths[i], sealed_id=i, sealed_count=len(ids), **metadata[i]) for i in ids]
+    return assignments, payload, custom_meta
+
+
 __all__ = [
     "ProcessedSample",
     "SFTStreamingDataset",
     "pack_samples_for_tq",
+    "pack_planned_samples_for_tq",
 ]

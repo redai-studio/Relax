@@ -76,6 +76,9 @@ def log_runtime_config(actor: FSDPTurboTrainRayActor, scheduler_steps: int, warm
     logger.info(f"[fsdp_turbo] runtime mesh: world_size={state.world_size} {mesh_summary}")
     record("runtime.world_size", state.world_size, "mesh")
     record("runtime.global_batch_size", args.global_batch_size, "Relax.global_batch_size")
+    if getattr(actor, "_packing_plan", None) is not None:
+        record("runtime.packing_window", actor._packing_plan.window_docs, "Relax.greedy_fill_packing_window")
+        record("runtime.packing_rounds", actor._update_rounds, "GBS / DP")
 
     for path, name in {
         "model.model_name_or_path": "hf_checkpoint",

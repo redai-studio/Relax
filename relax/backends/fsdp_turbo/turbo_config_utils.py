@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from relax.backends.sglang.admin_auth import admin_request_headers, load_turbo_admin_key
+from relax.utils.data.greedy_packing import PackingPlan
 from relax.utils.logging_utils import get_logger
 
 
@@ -104,6 +105,59 @@ def read_turbo_payload(source: str) -> dict:
     return payload
 
 
+def turbo_packing_options(args) -> tuple[PackingPlan | None, int | None]:
+    """Read the same opt-in recipe in the producer, controller and workers."""
+    if getattr(args, "sft_packing_strategy", None) != "greedy_fill":
+        return None, None
+    payload = read_turbo_payload(args.turbo_config)
+    plan = PackingPlan(args.greedy_fill_packing_window)
+    perf = payload.get("relax_performance") or {}
+    if perf.get("sft_greedy_packing") or perf.get("sft_length_sorted_rounds"):
+        raise ValueError("greedy_fill conflicts with legacy Turbo packing strategies")
+    if (payload.get("relax_performance") or {}).get("use_packing") is not True:
+        raise ValueError("greedy_fill requires relax_performance.use_packing")
+    if int((payload.get("distributed") or {}).get("tensor_parallel_size") or 1) != 1:
+        raise ValueError("greedy_fill requires TP1")
+    if (getattr(args, "max_tokens_per_gpu", None) or 0) <= 0:
+        raise ValueError("greedy_fill requires a positive max_tokens_per_gpu")
+    # SFT model builders validate their loss heads. In particular, GLM supports
+    # packed CP1 without the Qwen chunk-loss projection.
+    if args.loss_type != "sft" and not (payload.get("memory") or {}).get("chunk_loss"):
+        raise ValueError("greedy_fill RL requires chunk loss")
+    rounds = None
+    if args.loss_type == "sft":
+        if any(getattr(args, key, None) == "epoch" for key in ("save_interval", "eval_interval")):
+            raise ValueError("greedy_fill requires step-based evaluation and checkpoints")
+        dp = get_turbo_dp_size(args)
+        if not args.global_batch_size or args.global_batch_size % dp or not args.calculate_per_token_loss:
+            raise ValueError("greedy_fill SFT requires GBS divisible by DP and per-token loss")
+        rounds = args.global_batch_size // dp
+        if getattr(args, "custom_dataset_class_path", None) or getattr(args, "num_epoch", None) is not None:
+            raise ValueError(
+                "greedy_fill SFT requires the streaming dataset and explicit --num-rollout, not --num-epoch"
+            )
+    elif any(getattr(args, flag, False) for flag in ("partial_rollout", "use_dynamic_global_batch_size")) or getattr(
+        args, "num_steps_per_rollout", None
+    ) not in (None, 1):
+        raise ValueError("greedy_fill GRPO requires one complete policy rollout per update")
+    return plan, rounds
+
+
+def sft_packing_geometry(args, payload: dict) -> dict[str, int]:
+    distributed = payload.get("distributed") or {}
+    with open(os.path.join(args.hf_checkpoint, "config.json"), encoding="utf-8") as file:
+        hf = json.load(file)
+    from .packed_sft import indexer_compress_ratio
+
+    cp = int(distributed.get("ulysses_parallel_size") or 1)
+    return dict(
+        limit=args.max_tokens_per_gpu,
+        cp=cp,
+        ratio=indexer_compress_ratio(hf.get("text_config", hf), allow_missing=cp == 1),
+        mbs=args.micro_batch_size,
+    )
+
+
 def length_round_sampler(args, algo_key: str, dp_size: int):
     """Return an opt-in sampler, rejecting paths that would bypass its
     ordering."""
@@ -116,7 +170,8 @@ def length_round_sampler(args, algo_key: str, dp_size: int):
     # RL train fetches supply their packing geometry to the identity-aware sampler.
     if algo_key != "sft" and options.use_packing:
         return None
-    if not options.uses_global_sft_plan:
+    plan, _ = turbo_packing_options(args)
+    if not options.uses_global_sft_plan and plan is None:
         return None
     mbs = getattr(args, "micro_batch_size", None)
     if algo_key != "sft" or type(mbs) is not int or mbs <= 0:
@@ -146,22 +201,16 @@ def length_round_sampler(args, algo_key: str, dp_size: int):
             raise ValueError("use_packing with a global SFT plan requires positive max_tokens_per_gpu")
         if int(distributed.get("tensor_parallel_size") or 1) != 1:
             raise ValueError("Document packing currently requires TP1")
-        cp_size = int(distributed.get("ulysses_parallel_size") or 1)
         if not getattr(args, "calculate_per_token_loss", False):
             raise ValueError("Packed length rounds require per-token loss")
-        with open(os.path.join(args.hf_checkpoint, "config.json"), encoding="utf-8") as file:
-            hf = json.load(file)
-        text_config = hf.get("text_config", hf)
-        # Use the same model-specific padding as the actor, never guess a default.
-        from .packed_sft import indexer_compress_ratio
-
-        ratio = indexer_compress_ratio(text_config, allow_missing=(cp_size == 1))
+        geometry = sft_packing_geometry(args, payload)
         packing = dict(
             greedy=options.sft_greedy_packing,
             sort_rounds=options.sft_length_sorted_rounds,
             packing_limit=limit,
-            cp_size=cp_size,
-            compress_ratio=ratio,
+            cp_size=geometry["cp"],
+            compress_ratio=geometry["ratio"],
+            sealed=plan is not None,
         )
     elif kv_size > 1 and args.max_tokens_per_gpu:
         packing = dict(
@@ -398,6 +447,8 @@ def validate_fsdp_turbo_args(args) -> None:
     from relax.algorithms import algorithm_needs_critic
 
     is_sft = args.loss_type == "sft"
+    plan, _ = turbo_packing_options(args)
+    args.greedy_fill = plan is not None
 
     problems: list[str] = []
     if getattr(args, "use_routing_replay", False) and not getattr(args, "use_rollout_routing_replay", False):

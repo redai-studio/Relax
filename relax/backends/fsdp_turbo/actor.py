@@ -42,7 +42,6 @@ from relax.backends.fsdp_turbo.packed_sft import indexer_compress_ratio
 from relax.backends.fsdp_turbo.sft_options import get_sft_model_options
 from relax.backends.fsdp_turbo.train_offload import HostBackups, model_storages, optimizer_storages
 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size, load_turbo_config
-from relax.backends.fsdp_turbo.weight_update import FSDPTurboUpdateWeight
 from relax.distributed.ray.train_actor import TrainRayActor
 from relax.engine.sft.runtime import (
     evaluation_step_for_rollout,
@@ -258,6 +257,11 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         self._fsdp_size = int(self.parallel_state.get_group_size("fsdp"))
         self._tp_size = int(self.parallel_state.get_group_size("tp"))
         self._rl_train_packing = None
+        from .turbo_config_utils import turbo_packing_options
+
+        self._packing_plan, self._update_rounds = turbo_packing_options(args)
+        if (self._packing_plan is not None) != bool(getattr(args, "greedy_fill", False)):
+            raise ValueError("Packing strategy differs between controller and actor")
         if self._use_document_packing and not is_sft_mode(args):
             cp = int(turbo_config.distributed.ulysses_parallel_size)
             ep = int(self.parallel_state.get_group_size("ep"))
@@ -270,11 +274,25 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             )
             if not args.max_tokens_per_gpu or args.max_tokens_per_gpu <= 0:
                 raise ValueError("RL document packing requires a positive max_tokens_per_gpu")
+            if self._packing_plan is not None:
+                from dataclasses import asdict
+
+                self._rl_train_packing.update(
+                    plan=asdict(self._packing_plan),
+                    rows=args.rollout_batch_size * args.n_samples_per_prompt,
+                    group_size=args.n_samples_per_prompt,
+                    rounds=self._update_rounds,
+                )
         if args.global_batch_size % self._dp_size:
             raise ValueError("global_batch_size must be divisible by the Turbo data group size")
         self._build_same_data_group()
 
-        self.weight_updater = FSDPTurboUpdateWeight(args, self.turbo)
+        # Offline SFT never exports weights to an inference engine.
+        self.weight_updater = None
+        if not is_sft_mode(args):
+            from relax.backends.fsdp_turbo.weight_update import FSDPTurboUpdateWeight
+
+            self.weight_updater = FSDPTurboUpdateWeight(args, self.turbo)
 
         from relax.utils.training.flops_counter import FlopsCounter
 
@@ -513,6 +531,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         sampling_config = {"dp_rank": self._dp_rank, "task_name": task_name}
         if task_name == "train" and self._rl_train_packing is not None:
             sampling_config["rl_train_packing"] = self._rl_train_packing
+            if "plan" in self._rl_train_packing:
+                sampling_config["rl_train_packing"] = dict(self._rl_train_packing, update_id=self._sealed_update)
         agreement_group = get_gloo_group() if all_data else self._same_data_group
 
         def fetch() -> dict | None:
@@ -533,12 +553,20 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             if (
                 rollout_data is not None
                 and self._use_document_packing
-                and (self.turbo.config.relax_performance.uses_global_sft_plan or "rl_train_packing" in sampling_config)
+                and (
+                    self.turbo.config.relax_performance.uses_global_sft_plan
+                    or "rl_train_packing" in sampling_config
+                    or (task_name == "sft_train" and getattr(self, "_packing_plan", None) is not None)
+                )
             ):
                 from relax.utils.data.packed_length_rounds import PLAN_KEY
 
                 try:
-                    envelope = {"ids": list(batch_meta.global_indexes), "metadata": batch_meta.get_all_custom_meta()}
+                    metadata = batch_meta.get_all_custom_meta()
+                    ids = list(batch_meta.global_indexes)
+                    if task_name == "sft_train" and getattr(self, "_packing_plan", None) is not None:
+                        ids = [m["sealed_id"] for m in metadata]
+                    envelope = {"ids": ids, "metadata": metadata}
                 except Exception as error:
                     envelope = {"error": str(error)}
                 rollout_data[PLAN_KEY] = [envelope]
@@ -639,15 +667,28 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         fetched: list[dict] = []
         batch_index = 0
         empty_poll_sleep_s = Envs.RELAX_EMPTY_POLL_SLEEP_MS / 1000.0
-        while not self.all_consumed(task_name, rollout_id, partition_id):
+        sealed = getattr(self, "_packing_plan", None) is not None
+        if sealed:
+            self._sealed_update = rollout_id
+            # TQ's batch_size is a readiness hint. The sampler returns every real row for this rank.
+            batch_size = 1
+            deadline = time.monotonic() + float(getattr(self.args, "sft_tq_timeout_minutes", 30) or 30) * 60
+        while sealed or not self.all_consumed(task_name, rollout_id, partition_id):
             rollout_data = self._fetch_batch_with_agreement(
-                task_name, partition_id, data_fields, batch_size, batch_index
+                task_name, partition_id, data_fields, batch_size, batch_index, all_data=sealed
             )
             if rollout_data is None:
+                if sealed:
+                    expired = torch.tensor([int(time.monotonic() >= deadline)], dtype=torch.int32)
+                    dist.all_reduce(expired, op=dist.ReduceOp.MAX, group=get_gloo_group())
+                    if expired.item():
+                        raise TimeoutError(f"Timed out waiting for a complete sealed update in {partition_id}")
                 if empty_poll_sleep_s > 0:
                     time.sleep(empty_poll_sleep_s)
                 continue
             fetched.append(rollout_data)
+            if sealed:
+                break
             batch_index += 1
 
         counts = [None] * dist.get_world_size()
@@ -695,10 +736,11 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 microbatch_token_budget = max_tokens * self.turbo.config.distributed.kv_allgather_parallel_size
         group = get_gloo_group()
         use_packing = self.turbo.config.relax_performance.use_packing
+        sealed = getattr(self, "_packing_plan", None) is not None and local_batch_size is None
         if self._rl_train_packing is not None:
             micro_batch_size = self._rl_train_packing["mbs"]
         if use_packing and (
-            self._rl_train_packing is not None or self.turbo.config.relax_performance.uses_global_sft_plan
+            sealed or self._rl_train_packing is not None or self.turbo.config.relax_performance.uses_global_sft_plan
         ):
             from relax.utils.data.packed_length_rounds import packed_microbatches, restore_packed_plans
 
@@ -718,7 +760,17 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 )
                 if self._rl_train_packing is not None and len(plans) != 1:
                     raise ValueError("Turbo RL requires one optimizer batch per rollout")
-                if local_batch_size is None and any(p["global_count"] != self.args.global_batch_size for p in plans):
+                if sealed:
+                    if len(plans) != 1 or "sealed" not in plans[0]:
+                        raise ValueError("Missing sealed optimizer update")
+                    if self._update_rounds is not None and len(plans[0]["groups"]) != self._update_rounds:
+                        raise ValueError("Unexpected number of sealed rounds")
+                    if (
+                        self._rl_train_packing is not None
+                        and plans[0]["global_count"] != self._rl_train_packing["rows"]
+                    ):
+                        raise ValueError("Incomplete sealed rollout")
+                elif local_batch_size is None and any(p["global_count"] != self.args.global_batch_size for p in plans):
                     raise ValueError("Packed plan does not match configured GBS")
             except Exception as exc:
                 error = str(exc)
@@ -859,7 +911,11 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         Timer().seq_lens = [int(length) for length in rollout_data["total_lengths"]]
 
         mean_step_samples = self._mean_data_count(len(rollout_data["total_lengths"]), device)
-        if not is_sft_mode(self.args) and round(mean_step_samples * self._dp_size) > self.args.global_batch_size:
+        if (
+            not is_sft_mode(self.args)
+            and getattr(self, "_packing_plan", None) is None
+            and round(mean_step_samples * self._dp_size) > self.args.global_batch_size
+        ):
             raise ValueError("fsdp_turbo RL supports only one global optimizer batch per rollout")
         skip_optimizer_step = False
         if is_sft_mode(self.args):
@@ -912,6 +968,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         elif (swap_manager := getattr(turbo, "swap_manager", None)) is not None:
             swap_manager.step_end()
         metrics["lr"] = float(self.optimizer.param_groups[0]["lr"])
+        if getattr(self, "_packing_plan", None) is not None and metrics["optimizer_step_skipped"]:
+            raise RuntimeError("Optimizer skipped a sealed update; refusing to acknowledge or checkpoint it")
 
         # Include the final collection in the last training step's throughput.
         is_train_done = rollout_id + 1 == self.args.num_rollout
@@ -931,6 +989,11 @@ class FSDPTurboTrainRayActor(TrainRayActor):
 
             log_dict = {f"train/{key}": value for key, value in metrics.items()}
             log_dict["train/global_batch_size"] = float(mean_step_samples * self._dp_size)
+            if getattr(self, "_packing_plan", None) is not None:
+                log_dict["train/packing_documents"] = float(mean_step_samples * self._dp_size)
+                log_dict["train/packing_packs"] = len(microbatches) * self._dp_size
+                if is_sft_mode(self.args):
+                    log_dict["train/global_batch_size"] = self.args.global_batch_size
             for param_group_id, param_group in enumerate(self.optimizer.param_groups):
                 log_dict[f"train/lr-pg_{param_group_id}"] = float(param_group["lr"])
             log_dict["train/step"] = rollout_id
@@ -1665,7 +1728,11 @@ class FSDPTurboTrainRayActor(TrainRayActor):
 
     @torch.no_grad()
     def update_weights(self) -> None:
-        if self.args.debug_train_only or self.args.debug_rollout_only:
+        if self.weight_updater is None and self.rollout_manager is not None:
+            from relax.backends.fsdp_turbo.weight_update import FSDPTurboUpdateWeight
+
+            self.weight_updater = FSDPTurboUpdateWeight(self.args, self.turbo)
+        if self.weight_updater is None or self.args.debug_train_only or self.args.debug_rollout_only:
             return
         if self._phase_offload:
             self._model_backup.restore()

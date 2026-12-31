@@ -160,9 +160,11 @@ class LengthSortedRoundSampler(BaseSampler):
         compress_ratio: int = 4,
         greedy: bool = False,
         sort_rounds: bool = True,
+        sealed: bool = False,
     ) -> None:
         super().__init__()
-        if dp_size <= 0 or global_batch_size <= 0 or global_batch_size % dp_size:
+        self.sealed = sealed
+        if dp_size <= 0 or global_batch_size <= 0 or (not sealed and global_batch_size % dp_size):
             raise ValueError("Length rounds require positive GBS divisible by input data size")
         if ep_width <= 0 or dp_size % ep_width:
             raise ValueError("Length rounds require complete EP data domains")
@@ -195,6 +197,8 @@ class LengthSortedRoundSampler(BaseSampler):
         if not 0 <= rank < self.dp_size:
             raise ValueError("Length rounds received an invalid data rank")
         is_eval = "eval" in task_name or "eval" in partition_id
+        if self.sealed and not is_eval:
+            return self._sealed_batch(ready_indexes, task_name, partition_id, rank, batch_index, kwargs["partition"])
         if batch_size <= 0 or (not is_eval and batch_size * self.dp_size != self.global_batch_size):
             raise ValueError("Length rounds require a full optimizer batch per fetch")
         cached = self._states.get(partition_id, {}).get(task_name, {}).get(rank, {}).get(batch_index)
@@ -263,6 +267,46 @@ class LengthSortedRoundSampler(BaseSampler):
         )
         return assignments[rank].copy(), assignments[rank].copy()
 
+    def _sealed_batch(self, ready, task, partition_id, rank, batch_index, partition):
+        """Resolve stable source ordinals to TQ storage keys once for all replicas."""
+        if batch_index != 0:
+            raise ValueError("A sealed SFT partition holds exactly one update")
+        states = self._states.setdefault(partition_id, {}).setdefault(task, {})
+        if rank in states:
+            ids = states[rank][0][0]
+            return ids.copy(), ids.copy()
+        if not ready:
+            return [], []
+        from .packed_length_rounds import PLAN_KEY
+
+        metadata = partition.get_custom_meta(ready)
+        count = metadata[ready[0]]["sealed_count"]
+        if len(ready) < count:
+            return [], []
+        by_ordinal = {metadata[i]["sealed_id"]: i for i in ready}
+        if (
+            len(ready) != count
+            or len(by_ordinal) != count
+            or any(m["sealed_count"] != count for m in metadata.values())
+        ):
+            raise ValueError("Inconsistent sealed SFT partition size or identities")
+        assignments = {}
+        for row in metadata.values():
+            header = row[PLAN_KEY]
+            if "groups" in header:
+                dest = header["data_rank"]
+                if dest in assignments or header["global_count"] != count:
+                    raise ValueError("Duplicate or inconsistent SFT rank header")
+                keys = [by_ordinal[i] for i in header["ids"]]
+                assignments[dest] = {0: (keys, keys.copy())}
+        if set(assignments) != set(range(self.dp_size)) or sorted(
+            i for result in assignments.values() for i in result[0][0]
+        ) != sorted(ready):
+            raise ValueError("Incomplete sealed rank coverage")
+        states.update(assignments)
+        ids = states[rank][0][0]
+        return ids.copy(), ids.copy()
+
     def _publish_metadata(self, key: tuple, partition: Any) -> None:
         if partition is None or key not in self.plan_metadata:
             raise ValueError("Packed-round replay requires matching plan metadata")
@@ -284,6 +328,7 @@ class LengthSortedRoundSampler(BaseSampler):
             self.packing_limit,
             self.cp_size,
             self.compress_ratio,
+            *(("sealed",) if self.sealed else ()),
             *((self.greedy, self.sort_rounds) if self.greedy or not self.sort_rounds else ()),
         )
 

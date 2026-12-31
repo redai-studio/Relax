@@ -606,6 +606,9 @@ def post_process_env(args, env):
         from relax.engine.sft.runtime import sft_tq_num_shards
 
         samples_per_partition = batch_size_for_capacity * args.n_samples_per_prompt
+        if getattr(args, "greedy_fill", False) and args.loss_type == "sft":
+            # One atomically published variable-size partition, terminated by is_last.
+            samples_per_partition = 1
         sft_shards = sft_tq_num_shards(args, runtime_env=env["env_vars"])
         if sft_shards > 1:
             # The SFT producer slices the training batch, not the rollout batch.
@@ -730,6 +733,22 @@ def get_debug_data(
     for sample in data:
         rows_by_sample_index.setdefault(sample.index, []).append(sample)
     sample_indices = list(rows_by_sample_index)
+    if rl_packing is not None and "plan" in rl_packing:
+        from relax.utils.data.packed_length_rounds import PLAN_KEY
+        from relax.utils.data.rollout_packing import rollout_assignments, rollout_metadata
+
+        # Normalize complete reward groups before rank assignment, even for non-divisible row counts.
+        ordered = sorted(data, key=lambda s: (s.group_index, s.index))
+        converted = convert_samples_to_train_data(args, ordered)
+        metadata = build_rollout_custom_meta(converted)
+        rollout_metadata(ordered, metadata)
+        assignments, updates = rollout_assignments(
+            dict(enumerate(metadata)), dp_size, f"debug_{rollout_id}", {**rl_packing, "update_id": rollout_id}
+        )
+        ids = assignments[dp_rank]
+        result = {key: [column[i] for i in ids] for key, column in converted.items()}
+        result[PLAN_KEY] = [{"ids": ids, "metadata": [updates[i] for i in ids]}]
+        return result
     if rl_packing is not None:
         from relax.utils.data.packed_length_rounds import PLAN_KEY, packed_assignments
 
@@ -789,6 +808,10 @@ async def put_rollout_batch(
             )
         batch = convert_samples_to_train_data(args, samples)
     custom_meta = build_rollout_custom_meta(batch)
+    if getattr(args, "greedy_fill", False):
+        from relax.utils.data.rollout_packing import rollout_metadata
+
+        rollout_metadata(samples, custom_meta)
     if args.save_debug_rollout_data and replay_data_manager.uses_references:
         from relax.distributed.replay_manager.consumer import read_debug_routes
 
