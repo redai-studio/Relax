@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Optional
+from typing import Any
 
 from relax.distributed.ray.rollout_scale_types import (
     SCALE_IN_TERMINAL_STATUSES as SCALE_IN_TERMINAL_STATUSES,
@@ -148,8 +148,8 @@ class ScalingDecisionEngine:
         self,
         aggregated_metrics: AggregatedMetrics,
         current_engines: int,
-        last_scale_time: Optional[float],
-        last_scale_action: Optional[ScalingAction],
+        last_scale_time: float | None,
+        last_scale_action: ScalingAction | None,
         pending_requests: list[dict[str, Any]],
         *,
         min_replicas: int = 0,
@@ -372,7 +372,7 @@ class ScalingDecisionEngine:
             ("scale_in", self.scale_in_conditions, self.config.scale_in_policy.condition_duration_secs),
         ):
             cond_map: dict[str, Any] = {}
-            last_updated: Optional[float] = None
+            last_updated: float | None = None
             for name in conditions:
                 st = self._condition_state.get((direction, name))
                 if st is None:
