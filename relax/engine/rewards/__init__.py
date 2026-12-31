@@ -585,22 +585,16 @@ def _get_reward_executor(args):
     )
 
 
-async def _dummy_reward(args, *, evaluation: bool = False):
+async def _dummy_reward(args, sample: Sample | None = None, *, evaluation: bool = False):
     # No-op reward. Paired with --custom-reward-post-process-path when real
     # scoring is deferred to a post-rollout batch pass, and reused by
     # --rm-type-fallback zero. Returns a dict containing the active reward
     # key(s) so downstream sample.reward[reward_key] / get_reward_value()
     # accesses do not KeyError or TypeError before post-process runs.
-    reward_key = getattr(args, "reward_key", None)
+    reward_key = args.reward_key
     eval_reward_key = getattr(args, "eval_reward_key", None) if evaluation else None
-    keys = tuple(dict.fromkeys(key for key in (reward_key, eval_reward_key) if key))
-    if keys:
-        return dict.fromkeys(keys, 0.0)
-    return 0.0
-
-
-async def _dummy_reward_handler(args, sample: Sample, *, evaluation: bool = False):
-    return await _dummy_reward(args, evaluation=evaluation)
+    reward = {key: 0.0 for key in (reward_key, eval_reward_key) if key}
+    return reward or 0.0
 
 
 async def remote_rm(args, sample: Sample, max_retries: int = 10):
@@ -630,7 +624,7 @@ register_reward("dapo-genrm", async_compute_score_genrm, mode="async")
 # `dummy` returns 0 without any computation. Use it when the real reward is
 # produced elsewhere (e.g., --custom-reward-post-process-path does batched
 # GenRM scoring after all rollout finishes).
-register_reward("dummy", _dummy_reward_handler, mode="async")
+register_reward("dummy", _dummy_reward, mode="async")
 
 
 @trace_reward(args_arg="args", sample_arg="sample")

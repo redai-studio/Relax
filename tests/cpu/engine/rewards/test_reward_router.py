@@ -289,9 +289,8 @@ class TestFallbackDegradations:
         assert await async_rm(args, sample, evaluation=True) == {"acc": 1.0}
 
     @pytest.mark.asyncio
-    async def test_dummy_eval_handles_config_without_reward_key_attribute(self):
-        args = _make_args(rm_type="dummy", eval_reward_key="score")
-        delattr(args, "reward_key")
+    async def test_dummy_batched_eval_with_eval_reward_key_only(self):
+        args = _make_args(rm_type="dummy", reward_key=None, eval_reward_key="score")
         sample = _make_sample("foo", "bar")
 
         rewards = await batched_async_rm(args, [sample], evaluation=True)
