@@ -9,6 +9,7 @@ import json
 import math
 import mmap
 import os
+import shutil
 import time
 import weakref
 from argparse import Namespace
@@ -142,10 +143,7 @@ def _metadata(states: list) -> list:
     return result
 
 
-def _create(path: Path, metadata: list) -> None:
-    from megatron.core.dist_checkpointing.validation import validate_sharding_integrity
-
-    validate_sharding_integrity(metadata)
+def _layout(metadata: list) -> tuple[dict, int]:
     index = {}
     offset = 0
     for rank in metadata:
@@ -154,6 +152,13 @@ def _create(path: Path, metadata: list) -> None:
                 index[shard.key] = (offset, shard.global_shape, str(shard.dtype))
                 size = math.prod(shard.global_shape) * shard.dtype.itemsize
                 offset += math.ceil(size / mmap.PAGESIZE) * mmap.PAGESIZE
+    return index, offset
+
+
+def _allocate(path: Path, index: dict, offset: int) -> None:
+    free = shutil.disk_usage(path).free
+    if offset > free:
+        raise OSError(errno.ENOSPC, f"Snapshot needs {offset} bytes, {free} available. Set snapshot_directory", path)
     with (path / "weights").open("xb") as data:
         try:
             os.posix_fallocate(data.fileno(), 0, offset)
@@ -162,6 +167,36 @@ def _create(path: Path, metadata: list) -> None:
                 raise
             data.truncate(offset)
     (path / "index.json").write_text(json.dumps(index))
+
+
+def _create_snapshot(path: Path, local: list, group: Any, storage: int) -> None:
+    from megatron.core.dist_checkpointing.validation import validate_sharding_integrity
+
+    leader = dist.get_rank(group) == 0
+    size = dist.get_world_size(group)
+    gathered = [None] * size if leader else None
+    dist.gather_object((storage, local), gathered, dst=0, group=group)
+    plans = [None] * size if leader else None
+
+    def plan() -> None:
+        if not leader:
+            return
+        validate_sharding_integrity([shards for _, shards in gathered])
+        owners, partitions = {}, {}
+        for owner, shards in gathered:
+            partitions.setdefault(owner, []).append(shards)
+            for shard in shards:
+                if owners.setdefault(shard.key, owner) != owner:
+                    raise ValueError(
+                        f"Tensor {shard.key} spans storage roots. Set snapshot_directory to a shared mount"
+                    )
+        for owner, ranks in partitions.items():
+            plans[owner] = _layout(ranks)
+
+    _collective_checkpoint_probe(plan)
+    result = [None]
+    dist.scatter_object_list(result, plans, src=0, group=group)
+    _collective_checkpoint_probe(lambda: _allocate(path, *result[0]) if result[0] else None)
 
 
 def _copy_host(fd: int, offset: int, tensor: torch.Tensor, save: bool) -> None:
@@ -198,6 +233,8 @@ def _transfer(path: Path, states: list, *, save: bool, tables: FrozenTables | No
             tensor = shard.data
             if save and not is_main_replica(shard.replica_id):
                 return tensor
+            if shard.key not in index:
+                raise ValueError(f"Missing local tensor {shard.key}. Set snapshot_directory to a shared mount")
             offset, shape, dtype = index[shard.key]
             if tuple(shape) != shard.global_shape or dtype != str(tensor.dtype):
                 raise ValueError(f"Snapshot shape or dtype changed for {shard.key}")
@@ -287,6 +324,9 @@ class InitialWeights:
     def __init__(self, args: Namespace) -> None:
         self.directory = snapshot_directory(args)
         self.restore = getattr(args, "_sft_join_revision", None) is not None
+        self.storage = None if getattr(args, "_sft_snapshot_directory", None) else 0
+        self.owner = False
+        self.snapshot_bytes = 0
         self.tables = None
         if os.environ.get("QWEN38_PLE_CPU_OFFLOAD") == "1":
             self.tables = FrozenTables(local_only=args.actor_num_nodes > 1)
@@ -296,17 +336,52 @@ class InitialWeights:
         with defer_frozen_tables(), SkipHostWeightInit():
             yield
 
+    def _open_storage(self, rank: int) -> None:
+        path = Path(self.directory)
+
+        def claim() -> None:
+            # One creator per visible directory, even when the same path is local on each host.
+            try:
+                path.mkdir(mode=0o700, parents=True)
+            except FileExistsError:
+                return
+            self.owner = True
+            (path / "owner").write_text(str(rank))
+
+        def locate() -> None:
+            self.storage = int((path / "owner").read_text())
+            self.owner = self.storage == rank
+
+        if not self.restore:
+            _collective_checkpoint_probe(claim)
+        _collective_checkpoint_probe(locate)
+
     def transfer(self, model: list, timings: dict) -> None:
         from relax.utils.distributed_utils import get_gloo_group
 
         started = time.monotonic()
-        transfer_initial_weights(self.directory, model, get_gloo_group(), save=not self.restore, tables=self.tables)
+        group = get_gloo_group()
+        if self.storage is None:
+            self._open_storage(dist.get_rank(group))
+        transfer_initial_weights(
+            self.directory, model, group, save=not self.restore, tables=self.tables, storage=self.storage
+        )
+        if self.owner and not self.snapshot_bytes:
+            self.snapshot_bytes = (Path(self.directory) / "weights").stat().st_size
         timings["snapshot_read" if self.restore else "snapshot_write"] = time.monotonic() - started
         self.restore = True
 
+    def close(self) -> None:
+        if self.owner:
+            path = Path(self.directory)
+            for name in ("weights", "index.json", "owner"):
+                (path / name).unlink(missing_ok=True)
+            path.rmdir()
+            self.owner = False
+
 
 def transfer_initial_weights(
-    directory: str, models: list, group: Any, *, save: bool, tables: FrozenTables | None = None
+    directory: str, models: list, group: Any, *, save: bool, tables: FrozenTables | None = None, storage: int = 0
 ) -> None:
     from megatron.core import mpu
 
@@ -320,11 +395,8 @@ def transfer_initial_weights(
     if save:
         local = []
         _collective_checkpoint_probe(lambda: local.extend(_metadata(states)))
-        leader = dist.get_rank(group) == 0
-        metadata = [None] * dist.get_world_size(group) if leader else None
-        dist.gather_object(local, metadata, dst=0, group=group)
-        _collective_checkpoint_probe(lambda: _create(path, metadata) if leader else None)
-        del local, metadata
+        _create_snapshot(path, local, group, storage)
+        del local
     _collective_checkpoint_probe(lambda: _transfer(path, states, save=save, tables=tables))
     if save and tables is not None:
         # The collective above has confirmed that every writer finished.

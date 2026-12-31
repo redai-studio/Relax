@@ -12,7 +12,7 @@ from typing import Any
 import ray
 
 from relax.distributed.ray.placement_group import allocate_train_group
-from relax.hot_tune.megatron.parallel.state import replay_steps, snapshot_directory
+from relax.hot_tune.megatron.parallel.state import configure_snapshot, replay_steps, snapshot_directory
 from relax.hot_tune.megatron.state import control_directory
 from relax.utils.logging_utils import get_logger
 
@@ -36,6 +36,7 @@ class SFTTrainingGroups:
         from relax.hot_tune.megatron.parallel.topology import validate_topology_session
         from relax.hot_tune.sft.topology_switch import SFTTopologySwitch
 
+        configure_snapshot(config)
         validate_topology_session(config)
         self.switch = SFTTopologySwitch(
             directory,
@@ -98,6 +99,12 @@ class SFTTrainingGroups:
     def close(self) -> None:
         if self._standby_executor is not None:
             self._close_standby()
+        if self._in_process and self.active is not None:
+            self._in_process = False
+            try:
+                ray.get(self.active.async_inference_call("remove_sft_snapshot"), timeout=self.switch.timeout)
+            except Exception:
+                logger.exception("Failed to clean up SFT snapshot %s", snapshot_directory(self.config))
 
     def _allocate_group(self, config: Namespace):
         num_gpus, placement, runtime_env = self._topology_allocation

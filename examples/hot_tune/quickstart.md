@@ -70,7 +70,7 @@ PYTHONPATH="$PWD" python3 "$SFT/update.py" "$CONTROL" layout --candidate '{"tp":
 
 **启动时启用复验，训练中用 HTTP API 切换配置。** 已启动但未启用复验的作业需要带上配置重新启动一次。仅用于独立性能试验，应用和回退都会丢弃当前训练权重、优化器和调度器状态。
 
-**1. 启动作业。** 将下面的内容保存为 `/path/to/hot.yaml`，把快照路径换成本次作业独占的空目录。使用自己的训练脚本时，给 `relax.entrypoints.train` 加上 `--custom-config-path /path/to/hot.yaml`。如果已有自定义 YAML，将这两项合入同一份文件。
+**1. 启动作业。** 将下面的内容保存为 `/path/to/hot.yaml`。使用自己的训练脚本时，给 `relax.entrypoints.train` 加上 `--custom-config-path /path/to/hot.yaml`。如果已有自定义 YAML，将这两项合入同一份文件。
 
 ```yaml
 hot_tune:
@@ -79,13 +79,22 @@ sft_updates:
   directory: update-control
   parallel_topology:
     replay_steps: 3
-    snapshot_directory: /path/to/empty-job-directory
 ```
+
+启用 `replay_steps` 后，第一次从 HF 加载的初始权重默认保存在各节点的 `/dev/shm`。如需更换存储位置，在启动前把下表中的配置加到 `replay_steps` 同级。训练期间的 REST 请求只提交训练参数。
+
+| 启动配置                                        | 行为                                                                                               |
+| ----------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| 省略 `snapshot_directory`                       | 使用 `/dev/shm`，快照占用主机内存。                                                                |
+| `snapshot_directory: /local/nvme/snapshots`     | 使用各节点的本地盘。CPU offload 占用较高时优先选这种方式。                                         |
+| `snapshot_directory: /path/to/shared/snapshots` | 指向所有 rank 可见、支持共享可写 mmap 的同一挂载。权重跨节点分片或切换后需要从其他节点读取时使用。 |
+| `snapshot_directory: null`                      | 不建快照，切换时替换训练进程并重新加载 HF。                                                        |
+
+将示例路径替换为实际挂载的绝对路径。Relax 在其中创建作业独占的子目录，正常结束时清理。各节点通过同一路径能否看到同一个目录识别共享存储。请预留初始权重、优化器及文件缓存所需的空间。注册到 CUDA 的 PLE 文件页在使用期间无法回收。空间不足时请换路径后重新启动。
 
 沿用本页 [SFT](#sft) 的模型、数据和输出路径时，直接把 YAML 作为示例脚本的第一个参数。脚本会复制配置并传入 `--custom-config-path`。`update-control` 相对于训练实际加载的 YAML 所在目录解析。
 
 ```bash
-mkdir -m 700 /path/to/empty-job-directory
 bash examples/hot_tune/sft-operator-updates/run-qwen3.5-9b-opensearch-vl.sh /path/to/hot.yaml
 ```
 
@@ -99,7 +108,7 @@ PYTHONPATH="$PWD" python3 examples/hot_tune/sft-operator-updates/update.py \
 
 `replay_steps: 3` 表示每三步回到数据集起点，在窗口之间处理切换请求。没有请求时只回卷数据，模型继续训练。每个窗口都会重新预处理数据，随机增强可能产生差异。
 
-从第 0 步启动同步 Megatron BF16 DDP，关闭检查点保存、输入采集、动态 CP、异步预打包、`resident_reset`、FP8 参数存储和备用 worker。快照需要一份完整初始权重的磁盘空间。多机使用所有 rank 可见、支持共享可写 mmap 和文件锁的同一路径。第一次从 HF 加载后写入快照，后续在原进程中按新布局读取分片。只设置 `replay_steps` 时仍替换训练进程并从 HF 加载。
+从第 0 步启动同步 Megatron BF16 DDP，关闭检查点保存、输入采集、动态 CP、异步预打包、`resident_reset`、FP8 参数存储和备用 worker。使用快照时，后续在原进程中按新布局读取分片。若启用 `prestart_workers`，省略快照路径会沿用备用进程从 HF 加载的方式。
 
 ## GRPO
 

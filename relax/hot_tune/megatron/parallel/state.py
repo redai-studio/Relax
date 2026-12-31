@@ -5,6 +5,8 @@
 import math
 from argparse import Namespace
 from dataclasses import dataclass
+from pathlib import Path
+from uuid import uuid4
 
 
 def replay_steps(args: Namespace) -> int:
@@ -13,12 +15,20 @@ def replay_steps(args: Namespace) -> int:
     return topology.get("replay_steps", 0)
 
 
+def configure_snapshot(args: Namespace) -> None:
+    """Choose one job ID before dispatch, including on workers with separate mounts."""
+    topology = args.sft_updates["parallel_topology"]
+    root = topology.get("snapshot_directory", None if topology.get("prestart_workers") else "/dev/shm")
+    args._sft_snapshot_directory = None
+    if not replay_steps(args) or root is None:
+        return
+    if not isinstance(root, str) or not Path(root).is_absolute():
+        raise ValueError("snapshot_directory must be an absolute path or null to reload HF weights")
+    args._sft_snapshot_directory = str(Path(root) / f"sft-init-{uuid4().hex}")
+
+
 def snapshot_directory(args: Namespace) -> str | None:
-    if directory := getattr(args, "_actor_replay_directory", None):
-        return directory
-    if replay_steps(args):
-        return args.sft_updates["parallel_topology"].get("snapshot_directory")
-    return None
+    return getattr(args, "_actor_replay_directory", None) or getattr(args, "_sft_snapshot_directory", None)
 
 
 @dataclass

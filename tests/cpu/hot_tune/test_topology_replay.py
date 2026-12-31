@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import json
+from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -42,6 +43,29 @@ def test_snapshot_restores_new_partitions_from_one_copy(tmp_path) -> None:
             if not save:
                 torch.testing.assert_close(m.weight, expected, rtol=0, atol=0)
     assert (tmp_path / "weights").read_bytes() == bytes(matrix.nbytes) + matrix.numpy().tobytes()
+
+
+def test_snapshot_cleanup_preserves_other_jobs(tmp_path) -> None:
+    from relax.hot_tune.megatron.parallel.snapshot import InitialWeights, _allocate
+    from relax.hot_tune.megatron.parallel.state import configure_snapshot
+
+    def create() -> InitialWeights:
+        topology = {"replay_steps": 1, "snapshot_directory": str(tmp_path)}
+        args = SimpleNamespace(sft_updates={"parallel_topology": topology})
+        configure_snapshot(args)
+        weights = InitialWeights(args)
+        weights._open_storage(0)
+        _allocate(Path(weights.directory), {}, 4096)
+        return weights
+
+    original = tmp_path / "weights"
+    original.write_bytes(b"unrelated")
+    first, second = create(), create()
+    first.close()
+    assert not Path(first.directory).exists()
+    assert (Path(second.directory) / "weights").stat().st_size == 4096
+    second.close()
+    assert original.read_bytes() == b"unrelated"
 
 
 @pytest.fixture
@@ -129,14 +153,16 @@ async def test_topology_replay_remote_producer_preserves_shard_offset(replay_dat
     assert batches[0] == batches[2] != batches[1]
 
 
-@pytest.mark.parametrize("snapshot,retained", [(True, False), (False, False), (True, True)])
-def test_topology_replay_switches_and_rolls_back(tmp_path, monkeypatch, snapshot, retained) -> None:
+@pytest.mark.parametrize("storage,retained", [("default", False), ("cold", False), ("custom", True)])
+def test_topology_replay_switches_and_rolls_back(tmp_path, monkeypatch, storage, retained) -> None:
     from relax.hot_tune.control import UpdateControl
     from relax.hot_tune.megatron.state import TOPOLOGY_TARGET
     from relax.hot_tune.sft import groups
 
-    reuse = snapshot and not retained
-    topology = {"replay_steps": 2, "snapshot_directory": str(tmp_path) if snapshot else None}
+    reuse = storage != "cold" and not retained
+    topology = {"replay_steps": 2}
+    if storage != "default":
+        topology["snapshot_directory"] = str(tmp_path) if storage == "custom" else None
     config = SimpleNamespace(
         sft_updates={"directory": str(tmp_path), "parallel_topology": topology},
         loss_type="sft",
@@ -208,6 +234,7 @@ def test_topology_replay_switches_and_rolls_back(tmp_path, monkeypatch, snapshot
             "rebuild_sft_state",
             "release_sft_state",
             "rebuild_sft_state",
+            "remove_sft_snapshot",
         ]
     else:
         replacement.terminate.assert_called_once()

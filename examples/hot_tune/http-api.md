@@ -125,7 +125,7 @@ curl -fsS -H "$AUTH" "$U" | jq '{phase,active_revision,targets,stop_id,generatio
 
 ### 改配置并重启角色
 
-要在原进程内复验 SFT Actor，启动训练时通过 `--custom-config-path /path/to/hot.yaml` 传入[复验配置](./quickstart.md#从相同初态比较-actor-配置)，同时设置 `replay_steps` 和 `snapshot_directory`。训练开始后可直接请求 Ray Serve。示例脚本 `update.py layout` 用的是相同的计划和执行流程。
+要在原进程内复验 SFT Actor，启动训练时通过 `--custom-config-path /path/to/hot.yaml` 传入[复验配置](./quickstart.md#从相同初态比较-actor-配置)，设置 `replay_steps`。快照默认写入 `/dev/shm`，可在启动时用 `snapshot_directory` 指定其他位置。训练开始后可直接请求 Ray Serve 切换训练配置。示例脚本 `update.py layout` 用的是相同的计划和执行流程。
 
 以 TP2 切到 TP1 为例，令 `U=/hot-tune/roles/actor/updates`，使用控制目录 `http-token.json` 中的 `token` 作为 Bearer 令牌。以下请求假设当前版本为 0。
 

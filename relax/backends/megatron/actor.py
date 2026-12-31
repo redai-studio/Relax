@@ -2976,10 +2976,17 @@ class MegatronTrainRayActor(TrainRayActor):
     def replay_optimizer_updated(self) -> bool:
         return self.args._sft_trial.optimizer_ok is True
 
+    def remove_sft_snapshot(self) -> None:
+        if self._initial_weights is not None:
+            self._initial_weights.close()
+
     def sft_topology_snapshot(self) -> dict:
         from relax.hot_tune.megatron.parallel.worker import topology_snapshot
 
-        return topology_snapshot(self.args)
+        snapshot = topology_snapshot(self.args)
+        if self._initial_weights is not None:
+            snapshot["snapshot_bytes"] = self._initial_weights.snapshot_bytes
+        return snapshot
 
     def finish_training_after_skipped_sync(self, rollout_id: int) -> None:
         """Park retained weights before recovery can rebuild Rollout on the
