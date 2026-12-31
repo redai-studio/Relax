@@ -4,7 +4,7 @@ Full-parameter 45-layer GLM-5.3-Flash multimodal SFT runs on 8x 910C hosts (64 p
 
 ## Environment
 
-Start from the Torch 2.13 / CANN 9.2 / FSDPTurbo 26.2.0 NPU image (`/root/FSDPTurbo`, which includes `fsdp_turbo.models.glm5_next`). No in-place patch to `FSDPTurbo` is required: Relax bridges FSDPTurbo's NPU KDA dispatch to the image's `fla` / `fla_npu` AscendC kernels at runtime and enables `Glm5NextTextExperts.use_fused_clipped_swiglu` when CANN's `cann_ops_nn` package is on `PYTHONPATH`.
+Start from the Torch 2.13 / CANN 9.2 / FSDPTurbo 26.2.0 NPU image (`/root/FSDPTurbo`, which includes `fsdp_turbo.models.glm5_next`). No in-place patch to `FSDPTurbo` is required: Relax bridges FSDPTurbo's NPU KDA dispatch to the image's `fla` / `fla_npu` AscendC kernels at runtime and enables `use_fused_clipped_swiglu` on text MLPs, expert MLPs, vision MLPs, and the vision PatchMerger when CANN's `cann_ops_nn` package is on `PYTHONPATH`.
 
 ## Parallelism and Memory Layout (8 Hosts x 16 Dies = 128 Dies)
 

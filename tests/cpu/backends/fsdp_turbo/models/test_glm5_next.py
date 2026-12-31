@@ -659,17 +659,17 @@ def test_glm5_next_128die_config_and_build_guards(monkeypatch, tmp_path: Path) -
     cfg_path = root / "configs/turbo_config/glm5_3_flash/128die.yaml"
 
     # Exercise Relax's real config-to-DP resolution on 128die.yaml without fsdp_turbo.
-    assert get_turbo_dp_size(SimpleNamespace(turbo_config=str(cfg_path), resource={"actor": [1, 128]})) == 128
+    assert get_turbo_dp_size(SimpleNamespace(turbo_config=str(cfg_path), resource={"actor": [1, 16]})) == 16
     with pytest.raises(ValueError, match="divisible"):
-        get_turbo_dp_size(SimpleNamespace(turbo_config=str(cfg_path), resource={"actor": [1, 64]}))
+        get_turbo_dp_size(SimpleNamespace(turbo_config=str(cfg_path), resource={"actor": [1, 8]}))
 
     # When fsdp_turbo is installed, also verify derived parser fields before installing stubs.
     if importlib.util.find_spec("fsdp_turbo") is not None:
         from relax.backends.fsdp_turbo.turbo_config_utils import load_turbo_config
 
-        monkeypatch.setenv("WORLD_SIZE", "128")
+        monkeypatch.setenv("WORLD_SIZE", "16")
         parsed_cfg = load_turbo_config(str(cfg_path))
-        assert parsed_cfg.distributed.ep_plan.gradient_divide_factor == 128
+        assert parsed_cfg.distributed.ep_plan.gradient_divide_factor == 16
 
     ckpt = {
         "lm_head.weight": torch.arange(8, dtype=torch.bfloat16).reshape(2, 4),
@@ -685,6 +685,22 @@ def test_glm5_next_128die_config_and_build_guards(monkeypatch, tmp_path: Path) -
             self.model.visual = nn.Module()
             self.model.visual.proj = nn.Linear(2, 2, bias=False)
             self.model.language_model = nn.Module()
+            self.text_mlp = _StubTextMLP()
+            self.text_experts = _StubTextExperts()
+            self.vision_mlp = _StubVisionMLP()
+            self.patch_merger = _StubVisionPatchMerger()
+
+    class _StubTextMLP(nn.Module):
+        pass
+
+    class _StubTextExperts(nn.Module):
+        pass
+
+    class _StubVisionMLP(nn.Module):
+        pass
+
+    class _StubVisionPatchMerger(nn.Module):
+        pass
 
     class _ValidSwapManager:
         def step_end(self) -> None:
@@ -736,9 +752,14 @@ def test_glm5_next_128die_config_and_build_guards(monkeypatch, tmp_path: Path) -
     sys.modules["fsdp_turbo.fsdp_turbo"].FSDPTurbo = _FakeTurbo
     sys.modules["fsdp_turbo.models.glm5_next"].register_glm5_next = lambda: None
     sys.modules["fsdp_turbo.models.glm5_next.configuration_glm5_next"].Glm5NextConfig = _FakeGlm5Config
-    sys.modules["fsdp_turbo.models.glm5_next.modeling_glm5_next"].Glm5NextForConditionalGeneration = _TinyGlm5
-    sys.modules["fsdp_turbo.models.glm5_next.modeling_glm5_next"].Glm5NextTextExperts = type("_Experts", (), {})
-    sys.modules["fsdp_turbo.models.glm5_next.modeling_glm5_next"].Glm5NextVisionRotaryEmbedding = type("_RoPE", (), {})
+    modeling_module = sys.modules["fsdp_turbo.models.glm5_next.modeling_glm5_next"]
+    modeling_module.Glm5NextForConditionalGeneration = _TinyGlm5
+    modeling_module.Glm5NextTextMLP = _StubTextMLP
+    modeling_module.Glm5NextTextExperts = _StubTextExperts
+    modeling_module.Glm5NextVisionMLP = _StubVisionMLP
+    modeling_module.Glm5NextVisionPatchMerger = _StubVisionPatchMerger
+    modeling_module.Glm5NextVisionRotaryEmbedding = type("_RoPE", (), {})
+    monkeypatch.setitem(sys.modules, "cann_ops_nn", types.ModuleType("cann_ops_nn"))
     sys.modules["fsdp_turbo.utils.dtype"].get_dtype = lambda _name: torch.bfloat16
     monkeypatch.setattr(glm5_next_adapter, "ensure_glm5_kda_backend", lambda **_k: "stub")
     monkeypatch.setattr("relax.utils.device.make_current_torch_device", lambda: torch.device("cpu"))
@@ -798,7 +819,10 @@ def test_glm5_next_128die_config_and_build_guards(monkeypatch, tmp_path: Path) -
 
     state["swap_manager"] = _ValidSwapManager()
     valid_cfg = _make_cfg(num_layers=45, ep=16, efsdp=8, swap_inputs=True)
+    valid_cfg.model.use_fused_clipped_swiglu = True
     turbo = build_glm5_next_turbo(args, valid_cfg, torch.float32)
+    for name in ("text_mlp", "text_experts", "vision_mlp", "patch_merger"):
+        assert getattr(turbo.model, name).use_fused_clipped_swiglu is True
     sft_opts = get_sft_model_options(turbo.model)
     assert sft_opts == SFTModelOptions(
         enable_hf_checkpointing=False,

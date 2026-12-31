@@ -234,6 +234,36 @@ def _configure_glm5_next_architecture(architecture: Any, config: Any, efsdp: int
     return text
 
 
+def _read_optional_attr(module_name: str, attr: str, default: str) -> str:
+    try:
+        module = importlib.import_module(module_name)
+    except ImportError:
+        return default
+    return str(getattr(module, attr, default))
+
+
+def _resolve_glm5_indexer_backend(implementation: str) -> str:
+    if implementation != "triton":
+        return "eager"
+    try:
+        from fsdp_turbo.ops.triton.utils import is_arch35
+    except ImportError:
+        return "triton_ascend"
+    return "eager(arch35)" if is_arch35() else "triton_ascend"
+
+
+def _resolve_glm5_attention_backend(npu_fused_attention: bool, dsa_implementation: str) -> str:
+    if not npu_fused_attention:
+        return "eager"
+    try:
+        module = importlib.import_module("fsdp_turbo.ops.npu.fused_attention")
+    except ImportError:
+        return "eager"
+    if getattr(module, "torch_npu", None) is None:
+        return "eager"
+    return "npu_fused+sfa_sparse" if dsa_implementation == "sfa" else "npu_fused"
+
+
 def _restore_glm5_next_buffers(
     turbo: torch.nn.Module,
     *,
@@ -277,6 +307,9 @@ def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
     from fsdp_turbo.models.glm5_next.modeling_glm5_next import (
         Glm5NextForConditionalGeneration,
         Glm5NextTextExperts,
+        Glm5NextTextMLP,
+        Glm5NextVisionMLP,
+        Glm5NextVisionPatchMerger,
         Glm5NextVisionRotaryEmbedding,
     )
     from fsdp_turbo.utils.dtype import get_dtype
@@ -320,12 +353,18 @@ def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
         except ImportError:
             logger.warning("[glm5_next] cann_ops_nn not found on PYTHONPATH; disabling use_fused_clipped_swiglu")
             use_clipped_swiglu = False
-    patched_experts = 0
+    patched_swiglu = 0
     if use_clipped_swiglu:
+        fused_swiglu_types = (
+            Glm5NextTextMLP,
+            Glm5NextTextExperts,
+            Glm5NextVisionMLP,
+            Glm5NextVisionPatchMerger,
+        )
         for module in model.modules():
-            if isinstance(module, Glm5NextTextExperts):
+            if isinstance(module, fused_swiglu_types):
                 module.use_fused_clipped_swiglu = True
-                patched_experts += 1
+                patched_swiglu += 1
 
     unsharded_param_shapes = {name: tuple(param.shape) for name, param in model.named_parameters()}
     turbo = FSDPTurbo(config=config, model=model)
@@ -396,9 +435,25 @@ def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
             visual_dtype=compute_dtype if visual_excluded else None,
         ),
     )
+    conv_backend = _read_optional_attr("fsdp_turbo.ops.npu.causal_conv1d", "_CAUSAL_CONV1D_BACKEND", "unknown")
+    indexer_backend = _resolve_glm5_indexer_backend(str(getattr(text, "indexer_implementation", "eager")))
+    attn_backend = _resolve_glm5_attention_backend(
+        bool(getattr(text, "use_npu_fused_attention", False)),
+        str(getattr(text, "dsa_implementation", "eager")),
+    )
+    if kda_backend != "ascendc":
+        logger.warning(f"[glm5_next] KDA backend is {kda_backend}, expected ascendc")
+    if conv_backend != "ascendc":
+        logger.warning(f"[glm5_next] causal_conv1d backend is {conv_backend}, expected ascendc")
+    if indexer_backend != "triton_ascend":
+        logger.warning(f"[glm5_next] indexer backend is {indexer_backend}, expected triton_ascend")
+    if attn_backend == "eager":
+        logger.warning("[glm5_next] NPU fused attention is not active; attention will run eager")
     logger.info(
         f"[glm5_next] ready: layers={text.num_hidden_layers} ep={parallel.expert_parallel_size} "
-        f"efsdp={efsdp} kda_backend={kda_backend} fused_clipped_swiglu={patched_experts} "
+        f"efsdp={efsdp} kda_backend={kda_backend} conv_backend={conv_backend} "
+        f"indexer_backend={indexer_backend} attn_backend={attn_backend} "
+        f"fused_clipped_swiglu={patched_swiglu} "
         f"visual_excluded={visual_excluded} trainable_text={trainable_text_tensors} "
         f"trainable_visual={trainable_visual_tensors} frozen_visual={frozen_visual_tensors} "
         f"mtp_draft=0 cpu_offload={fsdp_plan.cpu_offload} swap_inputs={swap_inputs_enabled} "
