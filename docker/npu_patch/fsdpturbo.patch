@@ -2783,7 +2783,7 @@ index 3bbf51a..8635117 100644
          self.ref_count = 0  # reference count from the business layer
          # oversized: a dedicated slab for a single tensor whose payload exceeds
 diff --git a/fsdp_turbo/memory/swap/swap_core.py b/fsdp_turbo/memory/swap/swap_core.py
-index 678f1b6..4e63ffb 100644
+index 678f1b6..6c657d8 100644
 --- a/fsdp_turbo/memory/swap/swap_core.py
 +++ b/fsdp_turbo/memory/swap/swap_core.py
 @@ -111,6 +111,7 @@ class SwapHandle:
@@ -2951,21 +2951,10 @@ index 678f1b6..4e63ffb 100644
      def consume(self) -> tuple:
          if self._state == SwapState.D2H_IN_PROGRESS:
              tensor = self.tensor
-@@ -454,11 +531,16 @@ class SwapCache:
-         self._shared_values: WeakValueDictionary[tuple, SharedSwapHandle] = WeakValueDictionary()
-         self.hbm_bytes = 0
-         self.ddr_bytes = 0
--        # In-flight D2H copies as an insertion-ordered set (dict keys only):
--        # exact membership for O(k) _in_flight_bytes queries, and the head is
--        # the earliest-issued copy (same-stream copies complete in issue
--        # order, so waiting the head frees HBM fastest).
--        self._d2h_in_flight: dict = {}
-+        # In-flight D2H copies as an insertion-ordered map (handle -> source
-+        # tensor): exact membership for O(k) _in_flight_bytes queries, explicit
-+        # source-tensor retention until each copy's own _d2h_event completes
-+        # (avoiding record_stream tail-pinning on _d2h_stream), and FIFO head
-+        # ordering so waiting the earliest copy frees HBM fastest.
-+        self._d2h_in_flight: dict[SwapHandle, Optional[torch.Tensor]] = {}
+@@ -459,6 +536,10 @@ class SwapCache:
+         # the earliest-issued copy (same-stream copies complete in issue
+         # order, so waiting the head frees HBM fastest).
+         self._d2h_in_flight: dict = {}
 +        # Source tensors and CPU buffers popped while their D2H copy was still
 +        # in flight; retained until their own _d2h_event completes without
 +        # calling record_stream on _d2h_stream.
@@ -2973,19 +2962,10 @@ index 678f1b6..4e63ffb 100644
          self._iter_stats = {
              'hbm_hit': 0,
              'ddr_load': 0,
-@@ -491,11 +573,29 @@ class SwapCache:
-         self._iter_stats['peak_ddr_bytes'] = max(self._iter_stats['peak_ddr_bytes'], self.ddr_bytes)
- 
-     def _track_in_flight(self, handle: SwapHandle) -> None:
--        """Register handle iff its eviction actually issued an async D2H
--        (zero-cost REPLICATED evictions never enter).
-+        """Register handle and retain its source tensor iff its eviction
-+        actually issued a D2H (zero-cost REPLICATED evictions never enter).
-         """
+@@ -497,6 +578,24 @@ class SwapCache:
          if handle.state() == SwapState.D2H_IN_PROGRESS:
--            self._d2h_in_flight[handle] = None
-+            self._d2h_in_flight[handle] = handle.tensor
-+
+             self._d2h_in_flight[handle] = None
+ 
 +    def _reap_completed_d2h(self) -> None:
 +        """Release source tensors and detached CPU buffers whose D2H copies completed."""
 +        if self._d2h_detached:
@@ -3003,10 +2983,11 @@ index 678f1b6..4e63ffb 100644
 +                break
 +            self._apply(handle._wait_d2h())
 +            self._d2h_in_flight.pop(handle, None)
- 
++
      def _in_flight_bytes(self) -> int:
          return sum(handle.bytes() for handle in self._d2h_in_flight)
-@@ -545,11 +645,15 @@ class SwapCache:
+ 
+@@ -545,11 +644,15 @@ class SwapCache:
      def _trim(self) -> None:
          # Two non-interfering phases: evict to the soft limit on the projected
          # reading, then wait in-flight D2H for the hard limit on the physical
@@ -3023,7 +3004,7 @@ index 678f1b6..4e63ffb 100644
  
      def _evict_to_soft_limit(self) -> None:
          """Soft limit, projected reading: evict proactively until the bytes
-@@ -560,6 +664,9 @@ class SwapCache:
+@@ -560,6 +663,9 @@ class SwapCache:
          while self._projected_hbm_bytes() > self.soft_limit_bytes:
              if self._evict_candidate():
                  continue
@@ -3033,7 +3014,7 @@ index 678f1b6..4e63ffb 100644
              # Nothing evictable; wait for in-flight copies to lower the projection.
              if self._d2h_in_flight:
                  self._wait_oldest_d2h()
-@@ -569,17 +676,20 @@ class SwapCache:
+@@ -569,17 +675,20 @@ class SwapCache:
      def _wait_for_hard_limit(self) -> None:
          """Hard limit, physical reading: in-flight copies are accounted on
          both sides, so physical HBM can exceed capacity while the projection
@@ -3058,7 +3039,7 @@ index 678f1b6..4e63ffb 100644
  
      def put_shared(self, tensor: torch.Tensor) -> SharedSwapHandle:
          """Save an unquantized tensor, sharing identical storage/layout/version saves.
-@@ -641,7 +751,7 @@ class SwapCache:
+@@ -641,7 +750,7 @@ class SwapCache:
              else:
                  saved.ready_event.wait()
              managed = register_consumer is not None and register_consumer(saved)
@@ -3067,7 +3048,7 @@ index 678f1b6..4e63ffb 100644
                  tensor.record_stream(torch.accelerator.current_stream())
          return tensor
  
-@@ -666,6 +776,7 @@ class SwapCache:
+@@ -666,6 +775,7 @@ class SwapCache:
          # Returns the handle (the sole pop token) with
          # hbm_bytes <= capacity_bytes guaranteed; the soft limit decides how
          # early proactive eviction starts.
@@ -3075,7 +3056,7 @@ index 678f1b6..4e63ffb 100644
          meta = None
          if quantizer is not None:
              with torch.no_grad():
-@@ -677,6 +788,7 @@ class SwapCache:
+@@ -677,6 +787,7 @@ class SwapCache:
              cpu_arena=self._cpu_arena,
              quantizer=quantizer,
              meta=meta,
@@ -3083,7 +3064,7 @@ index 678f1b6..4e63ffb 100644
          )
          self.handles[handle] = None
          self._put_order.append(handle)
-@@ -694,16 +806,34 @@ class SwapCache:
+@@ -694,16 +805,34 @@ class SwapCache:
          outside cache accounting, as in MindSpeed-MM.
          """
          if handle not in self.handles:
@@ -3111,8 +3092,8 @@ index 678f1b6..4e63ffb 100644
 +        ):
 +            tensor, delta, cpu_buf = handle._consume_detached_d2h()
 +            self._apply(delta)
-+            src_tensor = self._d2h_in_flight.pop(handle, None)
-+            self._d2h_detached.append((handle._d2h_event, src_tensor, cpu_buf))
++            self._d2h_in_flight.pop(handle, None)
++            self._d2h_detached.append((handle._d2h_event, tensor, cpu_buf))
 +        else:
 +            tensor, delta = handle.consume()
 +            self._apply(delta)
@@ -3121,7 +3102,7 @@ index 678f1b6..4e63ffb 100644
  
          put_idx = self._handle_to_put_idx.get(handle, -1)
          self._pop_put_indices.append(put_idx)
-@@ -784,11 +914,20 @@ class SwapCache:
+@@ -784,11 +913,20 @@ class SwapCache:
          for handle in self.handles:
              handle.clear()
          self.handles.clear()
