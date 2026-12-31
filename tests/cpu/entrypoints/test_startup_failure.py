@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -454,7 +455,7 @@ for spec in json.loads(scenarios_json):
             traceback.print_exc()
             sys.stderr.flush()
             os._exit(202)
-    deadline = time.monotonic() + 15.0
+    deadline = time.monotonic() + 5.0
     status = None
     while time.monotonic() < deadline:
         waited_pid, wait_status = os.waitpid(pid, os.WNOHANG)
@@ -484,16 +485,24 @@ for spec in json.loads(scenarios_json):
 def _hard_exit_results(tmp_path_factory):
     """Import relax.entrypoints.train once in a clean subprocess and fork each hard-exit case."""
     base_dir = tmp_path_factory.mktemp("hard_exit_scenarios")
-    result = subprocess.run(
+    proc = subprocess.Popen(
         [sys.executable, "-c", _HARD_EXIT_BATCH_RUNNER, str(ROOT), str(base_dir), json.dumps(_HARD_EXIT_SCENARIOS)],
         cwd=ROOT,
-        timeout=60,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
+        start_new_session=True,
     )
-    assert result.returncode == 0, (
-        f"hard-exit batch runner failed:\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
-    )
+    try:
+        stdout, stderr = proc.communicate(timeout=120)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        stdout, stderr = proc.communicate()
+        pytest.fail(f"hard-exit batch runner timed out:\nstdout:\n{stdout}\nstderr:\n{stderr}")
+    assert proc.returncode == 0, f"hard-exit batch runner failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     return json.loads((base_dir / "results.json").read_text(encoding="utf-8"))
 
 
