@@ -176,21 +176,6 @@ def glm5_next_token_nll(
     return flat_nll.reshape(targets.shape)
 
 
-def glm5_next_packed_token_nll(
-    model: torch.nn.Module,
-    input_ids: torch.Tensor,
-    attention_mask: torch.Tensor,
-    targets: torch.Tensor,
-    multimodal: dict[str, Any],
-    device: torch.device,
-    packed_layout: Any,
-) -> torch.Tensor:
-    """Packed SFT token NLL hook registered on ``SFTModelOptions``."""
-    return glm5_next_token_nll(
-        model, input_ids, attention_mask, targets, multimodal, device, packed_layout=packed_layout
-    )
-
-
 def _validate_glm5_next_config(args: Namespace, config: Any) -> int:
     from relax.engine.sft.runtime import is_sft_mode
 
@@ -199,7 +184,12 @@ def _validate_glm5_next_config(args: Namespace, config: Any) -> int:
         raise ValueError("GLM-5.3-Flash on FSDPTurbo currently supports SFT only")
     raw_cli_cp = getattr(args, "context_parallel_size", 1)
     cli_cp = 1 if raw_cli_cp is None else int(raw_cli_cp)
-    if parallel.ulysses_parallel_size != 1 or parallel.tensor_parallel_size != 1 or cli_cp != 1:
+    if (
+        parallel.ulysses_parallel_size != 1
+        or getattr(parallel, "kv_allgather_parallel_size", 1) != 1
+        or parallel.tensor_parallel_size != 1
+        or cli_cp != 1
+    ):
         raise ValueError("GLM-5.3-Flash on FSDPTurbo requires CP=TP=1")
     options = config.model
     if options.skip_weight_load or getattr(options, "mtp_num_layers", 0):
@@ -425,9 +415,8 @@ def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
             use_supervised_projection=True,
             ce_chunk_rows=ce_chunk_rows,
             visual_dtype=compute_dtype if visual_excluded else None,
-            packed_token_nll=glm5_next_packed_token_nll,
+            token_nll=glm5_next_token_nll,
             install_packing=install_glm5_next_packing,
-            empty_cache_between_packed_microbatches=True,
         ),
     )
     logger.info(

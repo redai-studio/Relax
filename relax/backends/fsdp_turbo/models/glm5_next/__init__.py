@@ -3,7 +3,6 @@
 
 from .adapter import (
     build_glm5_next_turbo,
-    glm5_next_packed_token_nll,
     glm5_next_token_nll,
     is_glm5_next,
     normalize_glm5_next_layer_types,
@@ -17,7 +16,6 @@ from .weights import load_glm5_next_shards, unwrap_local_and_global_slices
 __all__ = [
     "build_glm5_next_turbo",
     "ensure_glm5_kda_backend",
-    "glm5_next_packed_token_nll",
     "glm5_next_token_nll",
     "install_glm5_next_packing",
     "is_glm5_next",

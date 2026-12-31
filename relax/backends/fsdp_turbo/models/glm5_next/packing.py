@@ -52,38 +52,28 @@ def _glm5_linear_attn_forward(self, original, hidden_states, cache_params=None, 
     clean_kwargs = {k: v for k, v in kwargs.items() if not k.startswith("sft_")}
     if layout is None or len(layout.lengths) == 1:
         return original(hidden_states, cache_params=cache_params, attention_mask=attention_mask, **clean_kwargs)
+    if cache_params is not None:
+        raise ValueError("GLM-5.3-Flash document packing requires use_cache=False")
     clean_kwargs.pop("cu_seqlens", None)
     clean_kwargs.pop("cu_seqlens_cpu", None)
-    if getattr(self, "_relax_glm5_varlen_kda", True) and cache_params is None:
-        target_device = (
-            torch.device("cpu") if getattr(self, "_relax_glm5_host_cu_seqlens", False) else hidden_states.device
-        )
-        cu_seqlens = _cached_cu_seqlens(layout.offsets, target_device)
-        extra_kwargs: dict[str, Any] = {}
-        if (
-            getattr(self, "_relax_glm5_pass_cu_seqlens_cpu", False)
-            and getattr(self, "causal_conv1d_implementation", None) == "triton"
-        ):
-            extra_kwargs["cu_seqlens_cpu"] = _cached_cu_seqlens(layout.offsets, torch.device("cpu"))
-        return original(
-            hidden_states,
-            cache_params=None,
-            attention_mask=attention_mask,
-            cu_seqlens=cu_seqlens,
-            **extra_kwargs,
-            **clean_kwargs,
-        )
-    outputs = []
-    for a, b in zip(layout.local_offsets[:-1], layout.local_offsets[1:]):
-        outputs.append(
-            original(
-                hidden_states[:, a:b].contiguous(),
-                cache_params=cache_params,
-                attention_mask=None if attention_mask is None else attention_mask[:, a:b].contiguous(),
-                **clean_kwargs,
-            )
-        )
-    return torch.cat(outputs, dim=1)
+    target_device = (
+        torch.device("cpu") if getattr(self, "_relax_glm5_host_cu_seqlens", False) else hidden_states.device
+    )
+    cu_seqlens = _cached_cu_seqlens(layout.offsets, target_device)
+    extra_kwargs: dict[str, Any] = {}
+    if (
+        getattr(self, "_relax_glm5_pass_cu_seqlens_cpu", False)
+        and getattr(self, "causal_conv1d_implementation", None) == "triton"
+    ):
+        extra_kwargs["cu_seqlens_cpu"] = _cached_cu_seqlens(layout.offsets, torch.device("cpu"))
+    return original(
+        hidden_states,
+        cache_params=None,
+        attention_mask=attention_mask,
+        cu_seqlens=cu_seqlens,
+        **extra_kwargs,
+        **clean_kwargs,
+    )
 
 
 def _slice_glm5_attention_mask(attention_mask: torch.Tensor | None, a: int, b: int) -> torch.Tensor | None:
@@ -141,29 +131,22 @@ def _glm5_dsa_forward(
 
 
 def install_glm5_next_packing(turbo: Any, args: Any) -> None:
-    """Install GLM-5.3-Flash KDA/DSA document isolation after FSDP wrapping."""
+    """Install GLM-5.3-Flash KDA/DSA document isolation after FSDP wrapping.
+
+    Common SFT/TP/KV-CP constraints are checked by ``packed_model.install_packing``
+    and GLM-5.3-Flash parallel limits are validated pre-build by
+    ``_validate_glm5_next_config``; this hook verifies module-tree invariants.
+    """
     from torch.distributed.fsdp import FSDPModule
 
     from relax.backends.fsdp_turbo.sft_options import get_sft_model_options
     from relax.engine.sft.runtime import is_sft_mode
 
     model = turbo.model
-    config = turbo.config
     if not is_sft_mode(args):
         raise ValueError("GLM-5.3-Flash document packing currently supports SFT only")
-    if args.micro_batch_size != 1 and not config.relax_performance.uses_global_sft_plan:
-        raise ValueError("Local document packing requires MBS1; use length rounds for multiple packs per microbatch")
-    if not args.calculate_per_token_loss or get_sft_model_options(model).packed_token_nll is None:
-        raise ValueError("GLM-5.3-Flash SFT document packing requires per-token loss and packed supervised projection")
-    raw_cli_cp = getattr(args, "context_parallel_size", 1)
-    cli_cp = 1 if raw_cli_cp is None else int(raw_cli_cp)
-    if (
-        config.distributed.tensor_parallel_size != 1
-        or config.distributed.ulysses_parallel_size != 1
-        or getattr(config.distributed, "kv_allgather_parallel_size", 1) != 1
-        or cli_cp != 1
-    ):
-        raise ValueError("GLM-5.3-Flash document packing currently requires TP=CP=1 (both Turbo config and CLI)")
+    if get_sft_model_options(model).token_nll is None:
+        raise ValueError("GLM-5.3-Flash SFT document packing requires a registered token_nll hook")
     if not getattr(model, "_relax_packing_context_installed", False):
         raise RuntimeError("Packing context must be installed before activation checkpoint wrapping")
 
@@ -183,7 +166,6 @@ def install_glm5_next_packing(turbo: Any, args: Any) -> None:
             continue
         block_type = getattr(layer, "block_type", None)
         if block_type == "linear_attention":
-            module._relax_glm5_varlen_kda = True
             module._relax_glm5_host_cu_seqlens = cu_on_host
             module._relax_glm5_pass_cu_seqlens_cpu = pass_cu_cpu
             _bind(module, _glm5_linear_attn_forward)

@@ -403,23 +403,23 @@ def install_packing(turbo, args):
 
     model = turbo.model
     config = turbo.config
-    custom_installer = get_sft_model_options(model).install_packing
-    if custom_installer is not None:
-        custom_installer(turbo, args)
-        return
-    if not _is_qwen4_exp(model.config):
-        raise ValueError("Document packing currently supports Qwen4-Exp")
     # RL microbatches are document packs, so the MBS1 contract only binds SFT.
     if is_sft_mode(args) and args.micro_batch_size != 1 and not config.relax_performance.uses_global_sft_plan:
         raise ValueError("Local document packing requires MBS1; use length rounds for multiple packs per microbatch")
-    if not config.memory.chunk_loss:
-        raise ValueError("Document packing requires chunk loss")
     if is_sft_mode(args) and not args.calculate_per_token_loss:
         raise ValueError("SFT document packing requires per-token loss")
     if config.distributed.tensor_parallel_size != 1:
         raise ValueError("Document packing supports TP1 with optional Ulysses CP")
     if getattr(config.distributed, "kv_allgather_parallel_size", 1) != 1:
         raise ValueError("Document packing uses Ulysses CP, not KV-allgather CP")
+    custom_installer = get_sft_model_options(model).install_packing
+    if custom_installer is not None:
+        custom_installer(turbo, args)
+        return
+    if not _is_qwen4_exp(model.config):
+        raise ValueError("Document packing currently supports Qwen4-Exp")
+    if not config.memory.chunk_loss:
+        raise ValueError("Document packing requires chunk loss")
     layers = list(model.model.language_model.layers)
     if model.enable_mtp:
         layers.extend(model.mtp.layers)

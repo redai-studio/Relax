@@ -619,16 +619,16 @@ def test_packed_chunk_loss_accepts_mtp_with_ulysses(sft):
         validate_turbo_config(config, allow_cp=sft, native_cp=True)
 
 
-def test_indexer_compress_ratio_cp1_default_and_cp_gt_1_guard():
+def test_indexer_compress_ratio_allow_missing_contract():
     from relax.backends.fsdp_turbo.packed_sft import indexer_compress_ratio
 
-    assert indexer_compress_ratio({"indexer_compress_ratio": 4}, cp_size=1) == 4
-    assert indexer_compress_ratio(SimpleNamespace(indexer_compress_ratio=2), cp_size=2) == 2
-    assert indexer_compress_ratio({}, cp_size=1) == 1
-    assert indexer_compress_ratio(SimpleNamespace(), cp_size=1) == 1
-    for cfg in ({}, SimpleNamespace()):
-        with pytest.raises(ValueError, match="CP > 1 requires text_config.indexer_compress_ratio"):
-            indexer_compress_ratio(cfg, cp_size=2)
+    assert indexer_compress_ratio({"indexer_compress_ratio": 4}) == 4
+    assert indexer_compress_ratio(SimpleNamespace(indexer_compress_ratio=2), allow_missing=True) == 2
+    assert indexer_compress_ratio({}, allow_missing=True) == 1
+    assert indexer_compress_ratio(SimpleNamespace(), allow_missing=True) == 1
+    for cfg in ({}, SimpleNamespace(), SimpleNamespace(indexer_compress_ratio=None)):
+        with pytest.raises(ValueError, match="requires text_config.indexer_compress_ratio"):
+            indexer_compress_ratio(cfg)
 
 
 class _StubGlm5Linear(nn.Module):
@@ -697,8 +697,8 @@ class _StubTurbo:
         return self.model(*args, **kwargs)
 
 
-def _make_glm5_turbo(layers=(), *, cp: int = 1, model=None, kda_backend: str | None = None):
-    from relax.backends.fsdp_turbo.models.glm5_next import glm5_next_packed_token_nll, install_glm5_next_packing
+def _make_glm5_turbo(layers=(), *, cp: int = 1, tp: int = 1, model=None, kda_backend: str | None = None):
+    from relax.backends.fsdp_turbo.models.glm5_next import glm5_next_token_nll, install_glm5_next_packing
     from relax.backends.fsdp_turbo.sft_options import SFTModelOptions, set_sft_model_options
 
     if model is None:
@@ -712,12 +712,12 @@ def _make_glm5_turbo(layers=(), *, cp: int = 1, model=None, kda_backend: str | N
         model,
         SFTModelOptions(
             use_supervised_projection=True,
-            packed_token_nll=glm5_next_packed_token_nll,
+            token_nll=glm5_next_token_nll,
             install_packing=install_glm5_next_packing,
         ),
     )
     cfg = SimpleNamespace(
-        distributed=SimpleNamespace(tensor_parallel_size=1, ulysses_parallel_size=cp),
+        distributed=SimpleNamespace(tensor_parallel_size=tp, ulysses_parallel_size=cp),
         memory=SimpleNamespace(chunk_loss=False),
         relax_performance=PerformanceConfig(use_packing=True),
     )
@@ -725,6 +725,7 @@ def _make_glm5_turbo(layers=(), *, cp: int = 1, model=None, kda_backend: str | N
 
 
 def test_glm5_packed_attention_isolation_caching_and_guards(monkeypatch):
+    from relax.backends.fsdp_turbo.models.glm5_next import adapter as glm5_adapter
     from relax.backends.fsdp_turbo.models.glm5_next import packing as glm5_packing
     from relax.backends.fsdp_turbo.packed_model import install_packing, prepare_packing
 
@@ -733,6 +734,15 @@ def test_glm5_packed_attention_isolation_caching_and_guards(monkeypatch):
     l2 = _StubGlm5Layer("deepseek_sparse_attention")
     turbo = _make_glm5_turbo([l0, l0_b, l1, l2], kda_backend="triton")
 
+    # Pre-build parallel guard rejects CLI CP=0/2 and YAML CP=2 before weight load.
+    for bad_args, bad_cp in [
+        (_sft_args(context_parallel_size=0), 1),
+        (_sft_args(context_parallel_size=2), 1),
+        (_sft_args(), 2),
+    ]:
+        with pytest.raises(ValueError, match="CP=TP=1"):
+            glm5_adapter._validate_glm5_next_config(bad_args, _make_glm5_turbo(cp=bad_cp).config)
+
     with pytest.raises(RuntimeError, match="before activation checkpoint wrapping"):
         install_packing(turbo, _sft_args())
     prepare_packing(turbo.model)
@@ -740,9 +750,8 @@ def test_glm5_packed_attention_isolation_caching_and_guards(monkeypatch):
     prepare_packing(bad.model)
     for target, args, match in [
         (turbo, _sft_args(loss_type="policy_loss"), "SFT only"),
-        (_make_glm5_turbo(cp=2, model=turbo.model), _sft_args(), "TP=CP=1"),
-        (turbo, _sft_args(context_parallel_size=2), "TP=CP=1"),
-        (turbo, _sft_args(context_parallel_size=0), "TP=CP=1"),
+        (_make_glm5_turbo(tp=2, model=turbo.model), _sft_args(), "TP1"),
+        (turbo, _sft_args(micro_batch_size=2), "MBS1"),
         (bad, _sft_args(), "Unsupported GLM-5.3-Flash block_type"),
     ]:
         with pytest.raises(ValueError, match=match):
@@ -777,7 +786,7 @@ def test_glm5_packed_attention_isolation_caching_and_guards(monkeypatch):
     ref_out.sum().backward()
     torch.testing.assert_close(x.grad, ref_x.grad)
 
-    # Auto-dispatched AscendC cu_seqlens modes through install_packing(), non-varlen fallback, and DSA guards.
+    # Auto-dispatched AscendC cu_seqlens modes through install_packing(), cache guard, and DSA guards.
     for conv_ascendc, expect_host, expect_cpu in [(True, True, False), (False, False, True)]:
         monkeypatch.setattr(glm5_packing, "_causal_conv1d_uses_ascendc", lambda v=conv_ascendc: v)
         lin = _StubGlm5Layer("linear_attention")
@@ -794,12 +803,8 @@ def test_glm5_packed_attention_isolation_caching_and_guards(monkeypatch):
         if expect_host:
             assert cu_val.device.type == "cpu"
 
-    l0.self_attn._relax_glm5_varlen_kda = False
-    l0.self_attn.seen.clear()
-    torch.testing.assert_close(
-        l0(x.detach(), cu_seqlens=torch.tensor([0, 8]), sft_packing_layout=layout)[0], x.detach() * 2.0
-    )
-    assert [cu for cu, _ in l0.self_attn.seen] == [None, None]
+    with pytest.raises(ValueError, match="use_cache=False"):
+        l0(x.detach(), cache_params=object(), sft_packing_layout=layout)
     with pytest.raises(ValueError, match="does not match packed sequence length"):
         l2(x.detach(), prev_topk_indices=torch.zeros(1, 5, 2, dtype=torch.long), sft_packing_layout=layout)
     dsa_partial = _StubGlm5Dsa(emit_topk=True, partial_none=True)
@@ -808,7 +813,7 @@ def test_glm5_packed_attention_isolation_caching_and_guards(monkeypatch):
         dsa_partial(x.detach(), sft_packing_layout=layout)
 
 
-def test_glm5_packed_sft_loss_end_to_end_isolation(monkeypatch):
+def test_glm5_packed_sft_loss_end_to_end_isolation_and_custom_token_nll(monkeypatch):
     from relax.backends.fsdp_turbo import model_utils
     from relax.backends.fsdp_turbo.packed_model import install_packing, prepare_packing
     from relax.backends.fsdp_turbo.packed_sft import packed_sft_loss
@@ -843,9 +848,9 @@ def test_glm5_packed_sft_loss_end_to_end_isolation(monkeypatch):
     monkeypatch.setattr(model_utils, "_ulysses_cp_context", lambda: (None, 0, 1))
     cpu = torch.device("cpu")
     data = {
-        "tokens": [torch.tensor([1, 2, 3, 4]), torch.tensor([5, 6, 7])],
-        "total_lengths": [4, 3],
-        "loss_masks": [torch.tensor([0, 1, 1, 1]), torch.tensor([0, 1, 1])],
+        "tokens": [torch.tensor([1, 2, 3, 4]), torch.tensor([5, 6, 7]), torch.tensor([8, 9, 10])],
+        "total_lengths": [4, 3, 3],
+        "loss_masks": [torch.tensor([0, 1, 1, 1]), torch.tensor([0, 1, 1]), torch.tensor([0, 1, 1])],
     }
 
     def _unpacked_loss(batch, idx, step_tokens):
@@ -867,7 +872,7 @@ def test_glm5_packed_sft_loss_end_to_end_isolation(monkeypatch):
     # Doc-2-only supervision: doc-1 token grads stay strictly 0 (catches dropped layout forwarding).
     packed.zero_grad(set_to_none=True)
     unpacked.zero_grad(set_to_none=True)
-    doc2_only = {**data, "loss_masks": [torch.tensor([0, 0, 0, 0]), torch.tensor([0, 1, 1])]}
+    doc2_only = {**data, "loss_masks": [torch.tensor([0, 0, 0, 0]), torch.tensor([0, 1, 1]), torch.tensor([0, 1, 1])]}
     p2, _ = packed_sft_loss(turbo, doc2_only, [0, 1], cpu, 0.0, True, 2)
     u2 = _unpacked_loss(doc2_only, 1, 2)
     p2.backward()
@@ -875,9 +880,28 @@ def test_glm5_packed_sft_loss_end_to_end_isolation(monkeypatch):
     torch.testing.assert_close(p2, u2)
     assert packed.embed.weight.grad[1:5].abs().max().item() == 0.0
 
-    # Generic supervised-projection model without packed_token_nll must fail fast.
+    # Custom token_nll hook handles BOTH packed ([0, 1]) and singleton ([2]) in train & eval without hitting GLM.
+    seen_layouts = []
+
+    def _custom_nll(_m, _ids, _mask, targets, _mm, _dev, *, packed_layout=None):
+        seen_layouts.append(None if packed_layout is None else packed_layout.lengths)
+        return torch.ones_like(targets, dtype=torch.float32, requires_grad=torch.is_grad_enabled())
+
+    custom_inner = SimpleNamespace(
+        config=SimpleNamespace(model_type="other_model", text_config=SimpleNamespace(eos_token_id=0))
+    )
+    set_sft_model_options(custom_inner, SFTModelOptions(use_supervised_projection=True, token_nll=_custom_nll))
+    custom_turbo = _StubTurbo(custom_inner, SimpleNamespace(relax_performance=PerformanceConfig(use_packing=True)))
+    for mb in ([0, 1], [2]):
+        model_utils.sft_microbatch_loss(
+            custom_turbo, data, mb, cpu, num_local_samples=3, per_token_loss=True, step_token_count=7
+        )
+        model_utils.sft_microbatch_nll_stats(custom_turbo, data, mb, cpu)
+    assert seen_layouts == [(4, 3), (4, 3), None, None]
+
+    # Model with use_supervised_projection=True but token_nll=None must fail fast on packed SFT.
     no_hook = copy.deepcopy(unpacked)
-    set_sft_model_options(no_hook, SFTModelOptions(use_supervised_projection=True, packed_token_nll=None))
+    set_sft_model_options(no_hook, SFTModelOptions(use_supervised_projection=True, token_nll=None))
     with pytest.raises(ValueError, match="chunk loss and whole-step token normalization"):
         packed_sft_loss(SimpleNamespace(model=no_hook), data, [0, 1], cpu, 0.0, True, 5)
 
@@ -888,6 +912,7 @@ def test_length_round_sampler_allows_cp1_without_chunk_loss_or_indexer_ratio(mon
     import sys
     import types
 
+    from relax.backends.fsdp_turbo.model_utils import _build_qwen4_exp_turbo
     from relax.backends.fsdp_turbo.turbo_config_utils import length_round_sampler
 
     if "transfer_queue" not in sys.modules and importlib.util.find_spec("transfer_queue") is None:
@@ -914,56 +939,5 @@ def test_length_round_sampler_allows_cp1_without_chunk_loss_or_indexer_ratio(mon
     )
     sampler = length_round_sampler(args, "sft", dp_size=2)
     assert sampler is not None and sampler.packing_limit == 32768 and sampler.compress_ratio == 1
-
-    from relax.backends.fsdp_turbo.model_utils import _build_qwen4_exp_turbo
-
     with pytest.raises(ValueError, match="Qwen4-Exp document packing requires memory.chunk_loss=true"):
         _build_qwen4_exp_turbo(args, _make_glm5_turbo().config, torch.bfloat16)
-
-
-def test_sft_model_options_empty_cache_defaults_off_and_cpu_safe(monkeypatch):
-    from relax.backends.fsdp_turbo.sft_options import SFTModelOptions
-    from relax.utils.device import device_module
-
-    assert SFTModelOptions().empty_cache_between_packed_microbatches is False
-    device_module.empty_cache()
-
-    try:
-        import relax.backends.fsdp_turbo.actor as actor_mod
-    except ModuleNotFoundError as exc:
-        opt = {"ray", "transfer_queue", "tensordict", "transformers", "sglang", "megatron", "pybase64", "fsdp_turbo"}
-        if (exc.name or "").split(".", 1)[0] in opt:
-            pytest.skip(f"actor import requires optional dependency: {exc.name}")
-        raise
-
-    seen, emptied = [], []
-    real_empty = actor_mod.device_module.empty_cache
-    monkeypatch.setattr(actor_mod, "sft_step_supervised_tokens", lambda _data: 3)
-    monkeypatch.setattr(
-        actor_mod,
-        "sft_microbatch_loss",
-        lambda _t, _d, mb, dev, *_a, **_k: (
-            seen.append(list(mb)) or torch.tensor(1.0, device=dev, requires_grad=True) * 1.0,
-            {"nll_sum": 1.0, "token_count": 1.0},
-        ),
-    )
-    monkeypatch.setattr(actor_mod.dist, "get_world_size", lambda group=None: 1)
-    monkeypatch.setattr(actor_mod.dist, "all_reduce", lambda *a, **k: None)
-    monkeypatch.setattr(actor_mod.device_module, "empty_cache", lambda: (emptied.append(len(seen)), real_empty()))
-
-    def _run(*, use_packing: bool, enabled: bool) -> list[int]:
-        seen.clear()
-        emptied.clear()
-        actor = object.__new__(actor_mod.FSDPTurboTrainRayActor)
-        actor.args = _sft_args()
-        actor.turbo, actor._use_document_packing = object(), use_packing
-        actor._sft_options = SFTModelOptions(empty_cache_between_packed_microbatches=enabled)
-        actor._mtp_loss_scaling, actor._prefetch_module = 0.0, None
-        actor.parallel_state = SimpleNamespace(get_group=lambda _name: None)
-        actor._validate_visual_microbatches = lambda *a, **k: None
-        actor._train_sft(0, {}, [[0], [1], [2]], torch.device("cpu"), 3.0)
-        return list(emptied)
-
-    assert _run(use_packing=True, enabled=False) == []
-    assert _run(use_packing=False, enabled=True) == []
-    assert _run(use_packing=True, enabled=True) == [1, 2]

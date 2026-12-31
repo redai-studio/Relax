@@ -57,7 +57,7 @@ from relax.utils.data.stream_dataloader import (
     get_data_from_transfer_queue,
     post_process_rollout_data,
 )
-from relax.utils.device import device_module, get_torch_device_module, make_current_torch_device
+from relax.utils.device import get_torch_device_module, make_current_torch_device
 from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
@@ -266,7 +266,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 mbs=1,
                 limit=args.max_tokens_per_gpu,
                 cp=cp,
-                ratio=indexer_compress_ratio(self.turbo.model.config.text_config, cp_size=cp),
+                ratio=int(self.turbo.model.config.text_config.indexer_compress_ratio),
             )
             if not args.max_tokens_per_gpu or args.max_tokens_per_gpu <= 0:
                 raise ValueError("RL document packing requires a positive max_tokens_per_gpu")
@@ -712,7 +712,9 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                     micro_batch_size,
                     max_tokens,
                     cp,
-                    indexer_compress_ratio(self.turbo.model.config.text_config, cp_size=cp),
+                    indexer_compress_ratio(
+                        self.turbo.model.config.text_config, allow_missing=(is_sft_mode(self.args) and cp == 1)
+                    ),
                 )
                 if self._rl_train_packing is not None and len(plans) != 1:
                     raise ValueError("Turbo RL requires one optimizer batch per rollout")
@@ -734,7 +736,9 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 if not max_tokens:
                     raise ValueError("Document packing requires a positive token budget")
                 cp = int(self.turbo.config.distributed.ulysses_parallel_size)
-                ratio = indexer_compress_ratio(self.turbo.model.config.text_config, cp_size=cp)
+                ratio = indexer_compress_ratio(
+                    self.turbo.model.config.text_config, allow_missing=(is_sft_mode(self.args) and cp == 1)
+                )
                 microbatches = document_packs(lengths, max_tokens, cp, ratio)
             except ValueError as error:
                 packing_error = str(error)
@@ -1072,12 +1076,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             )
             self._backward_microbatch(loss, rollout_id, mb_idx, len(microbatches))
             del loss
-            if (
-                self._use_document_packing
-                and self._sft_options.empty_cache_between_packed_microbatches
-                and mb_idx + 1 < len(microbatches)
-            ):
-                device_module.empty_cache()
             for key, value in micro_metrics.items():
                 if key in ("nll_sum", "token_count", "mtp_numerator", "mtp_denominator"):
                     # Preserve raw sums for the exact step token-mean below.

@@ -2,7 +2,7 @@
 """Backend-internal capability flags attached by FSDPTurbo model builders."""
 
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 import torch
 
@@ -10,10 +10,24 @@ import torch
 NativeNLL = Callable[
     [torch.nn.Module, Mapping[str, Any], Sequence[int], torch.device], tuple[torch.Tensor, torch.Tensor]
 ]
-PackedTokenNLL = Callable[
-    [torch.nn.Module, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any], torch.device, Any],
-    torch.Tensor,
-]
+
+
+class TokenNLL(Protocol):
+    """Per-model token NLL projection supporting both singleton and packed SFT."""
+
+    def __call__(
+        self,
+        model: torch.nn.Module,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        targets: torch.Tensor,
+        multimodal: dict[str, Any],
+        device: torch.device,
+        *,
+        packed_layout: Any = None,
+    ) -> torch.Tensor: ...
+
+
 PackingInstaller = Callable[[Any, Any], None]
 
 
@@ -33,9 +47,8 @@ class SFTModelOptions:
     configured_swap: bool = False
     native_nll: NativeNLL | None = None
     pad_multiple: int | None = None
-    packed_token_nll: PackedTokenNLL | None = None
+    token_nll: TokenNLL | None = None
     install_packing: PackingInstaller | None = None
-    empty_cache_between_packed_microbatches: bool = False
 
 
 _DEFAULT_SFT_MODEL_OPTIONS = SFTModelOptions()

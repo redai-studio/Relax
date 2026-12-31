@@ -155,7 +155,7 @@ def length_round_sampler(args, algo_key: str, dp_size: int):
         # Use the same model-specific padding as the actor, never guess a default.
         from .packed_sft import indexer_compress_ratio
 
-        ratio = indexer_compress_ratio(text_config, cp_size=cp_size)
+        ratio = indexer_compress_ratio(text_config, allow_missing=(cp_size == 1))
         packing = dict(
             greedy=options.sft_greedy_packing,
             sort_rounds=options.sft_length_sorted_rounds,
