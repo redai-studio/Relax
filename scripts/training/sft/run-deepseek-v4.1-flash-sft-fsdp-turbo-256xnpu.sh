@@ -71,8 +71,6 @@ DATA_ARGS=(
     --sft-oversize-strategy skip
     --seed 1234
     --rollout-shuffle
-    --image-min-token-num 1
-    --image-max-token-num 256
     --sft-prefetch-num-workers 16
     --sft-prefetch-buffer-size 512
     --sft-tq-timeout-minutes 60
@@ -115,45 +113,6 @@ fi
 export RAY_JOBS_ADDRESS="${RAY_JOBS_ADDRESS:-${RAY_JOB_ADDRESS:?Set the Ray dashboard URL}}"
 export RELAX="$RELAX_ROOT"
 export HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-128}"
-
-# Check the final paths, including trailing --flag=value overrides.
-save="" load=""
-for ((i=0; i<${#TRAIN_ARGS[@]}; i++)); do
-    arg=${TRAIN_ARGS[i]}
-    value=${TRAIN_ARGS[i+1]:-}
-    if [[ $arg == *=* ]]; then value=${arg#*=}; fi
-    case ${arg%%=*} in
-        --hf-checkpoint) checkpoint=$value ;;
-        --prompt-data) data=$value ;;
-        --save) save=$value ;;
-        --load) load=$value ;;
-    esac
-done
-[[ -f "$checkpoint/model.safetensors.index.json" ]] || { echo "Missing checkpoint index in $checkpoint" >&2; exit 1; }
-if [[ ! -d "$data" && "$data" =~ \.(jsonl|parquet|ya?ml)$ && ! -s "$data" ]]; then
-    echo "Missing training data: $data" >&2
-    exit 1
-fi
-# Publishing into a DCP step would overwrite its completion marker.
-if [[ -n "$save" && -f "$save/.metadata" ]]; then
-    echo "--save points to a checkpoint step ($save). Use the experiment root or a new directory." >&2
-    exit 1
-fi
-# Rewinding into a populated run can overwrite its data cursors before the next model save fails.
-if [[ -e "$save" && ! "$save" -ef "$load" ]]; then
-    first=$(find -H "$save" -mindepth 1 -print -quit)
-    if [[ ! -d "$save" || -n "$first" ]]; then
-        latest=$(PYTHONPATH="$RELAX" python3 -c '
-import sys
-from relax.backends.fsdp_turbo.checkpoint_metadata import find_latest_complete_checkpoint
-print(find_latest_complete_checkpoint(sys.argv[1]) or "")
-' "$save")
-        if [[ -z "$latest" || ! -f "$load/.metadata" || ! "$load" -ef "$latest" ]]; then
-            echo "Refusing to reuse $save. Resume its latest complete step or choose a new EXP_NAME." >&2
-            exit 1
-        fi
-    fi
-fi
 
 if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
     export RELAX_SKIP_CLUSTER_CLEANUP=1

@@ -12,6 +12,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import uuid
@@ -522,13 +523,30 @@ if _HAS_DCP:
                 process_group=get_gloo_group(),
             )
 
-    def _load_dcp(load_dir: str, model: torch.nn.Module, optimizer: torch.optim.Optimizer | None) -> int:
+    def _load_dcp(
+        load_dir: str,
+        model: torch.nn.Module,
+        optimizer: torch.optim.Optimizer | None,
+        *,
+        decoder_depth: int | None = None,
+    ) -> int:
         """Resume DCP shards in place and return ``saved_rollout_id + 1``.
 
         Host memory stays at one local shard per rank.
         """
         app = _AppState(model, optimizer, 0)
         metadata = dcp.FileSystemReader(load_dir).read_metadata()
+        if decoder_depth is not None:
+            # DCP reads only requested keys, so a shorter decoder would silently drop the saved tail.
+            layers = {
+                int(match[1])
+                for key in metadata.state_dict_metadata
+                if (match := re.match(r"app\.model\.(?:model\.)*layers\.(\d+)\.", key))
+            }
+            if layers != set(range(decoder_depth)):
+                raise ValueError(
+                    f"DeepSeek V4.1 decoder layers in DCP {sorted(layers)} do not match depth {decoder_depth}"
+                )
         if optimizer is not None and not any(path[:2] == ("app", "optim") for path in metadata.planner_data.values()):
             raise ValueError("Checkpoint has no optimizer state; use --no-load-optim to restore weights only")
         app.saved_optimizer_keys = {
@@ -994,7 +1012,8 @@ def load_checkpoint(
                 f"[fsdp_turbo] load_checkpoint: {load_dir} is a DCP sharded checkpoint but "
                 "torch.distributed.checkpoint is unavailable in this build; cannot resume it"
             )
-        resumed_rollout_id = _load_dcp(load_dir, model, optimizer)
+        depth = model.model.model_args.n_layers if getattr(hf_config, "model_type", None) == "deepseek_v41" else None
+        resumed_rollout_id = _load_dcp(load_dir, model, optimizer, decoder_depth=depth)
         _restore_lr_scheduler(load_dir, lr_scheduler)
         return resumed_rollout_id
 

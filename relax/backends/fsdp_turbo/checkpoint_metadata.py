@@ -52,6 +52,25 @@ def find_latest_complete_checkpoint(save_root: str) -> str | None:
     return None
 
 
+def validate_sft_save_directory(save: str, load: str | None) -> None:
+    """Protect both the published step marker and its experiment's data cursors."""
+    root = Path(save).resolve()
+    if not root.exists():
+        return
+    if not root.is_dir() or (root / _DCP_METADATA).is_file():
+        raise ValueError(f"--save must be an experiment directory, not a file or checkpoint step: {save}")
+    if not any(root.iterdir()):
+        return
+    source = Path(load).resolve() if load else None
+    if source == root:
+        return
+    latest = find_latest_complete_checkpoint(str(root))
+    if source is None or latest is None or source != Path(latest) or not (source / _DCP_METADATA).is_file():
+        raise ValueError(
+            f"Refusing to reuse --save {save}. Resume its latest complete step or choose a new directory."
+        )
+
+
 def _resolve_checkpoint_directory(path: str) -> str:
     if not any(os.path.isfile(os.path.join(path, name)) for name in (_DCP_METADATA, "model.safetensors", "model.bin")):
         latest = find_latest_complete_checkpoint(path)

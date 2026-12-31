@@ -173,6 +173,33 @@ def test_deepseek_v41_dcp_keeps_hf_engram_shards_and_restores_adamw(
         checkpoint.load_checkpoint(args, model, new, None, None)
 
 
+def test_deepseek_v41_dcp_rejects_depth_change_before_restoring_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    request.addfinalizer(dist.destroy_process_group)
+    monkeypatch.setattr(checkpoint, "get_gloo_group", lambda: dist.group.WORLD)
+    model = torch.nn.Module()
+    model.model = torch.nn.Module()
+    model.model.model = torch.nn.Module()
+    layers = model.model.model.layers = torch.nn.ModuleList([torch.nn.Linear(1, 1) for _ in range(2)])
+    model.model.model_args = SimpleNamespace(n_layers=2)
+    config = SimpleNamespace(model_type="deepseek_v41")
+    args = SimpleNamespace(load=str(tmp_path), no_load_optim=True)
+    checkpoint._save_dcp(str(tmp_path), model, None, 4)
+    expected = layers[0].weight.detach().clone()
+    layers[0].weight.detach().add_(1)
+    removed = layers.pop(-1)
+    model.model.model_args.n_layers = 1
+    with pytest.raises(ValueError, match="decoder layers"):
+        checkpoint.load_checkpoint(args, model, None, config, None)
+    torch.testing.assert_close(layers[0].weight, expected + 1)
+    layers.append(removed)
+    model.model.model_args.n_layers = 2
+    assert checkpoint.load_checkpoint(args, model, None, config, None) == 5
+    torch.testing.assert_close(layers[0].weight, expected)
+
+
 def _resume_cached_engram(rank: int, root: Path) -> None:
     from transformers import PretrainedConfig
 
@@ -361,12 +388,13 @@ def test_deepseek_v41_microbatch_shifts_each_row_and_ignores_right_padding() -> 
     assert mean.grad.item() == 3
 
 
-def test_deepseek_v41_sft_keeps_preprocessed_tokens_on_device() -> None:
+@pytest.mark.parametrize("source", ["cpu", "meta"])
+def test_deepseek_v41_sft_stages_cpu_or_device_inputs_on_the_target_device(source: str) -> None:
     # A CPU-only run would silently accept a device-to-host copy during padding.
     device = torch.device("meta")
     data = {
-        "tokens": [torch.empty(4, dtype=torch.long, device=device)],
-        "loss_masks": [torch.empty(4, dtype=torch.int, device=device)],
+        "tokens": [torch.empty(4, dtype=torch.long, device=source)],
+        "loss_masks": [torch.empty(4, dtype=torch.int, device=source)],
         "total_lengths": [4],
     }
     head = Mock(return_value=SimpleNamespace(loss=torch.empty((), device=device)))
