@@ -10,7 +10,8 @@ import time
 import uuid
 from argparse import Namespace
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Any, Sequence
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
 
 from relax.utils.agentic_obs.config import resolve_agentic_obs_config, write_manifest
 from relax.utils.agentic_obs.records import (
