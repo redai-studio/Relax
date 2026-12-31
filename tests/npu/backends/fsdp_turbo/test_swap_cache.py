@@ -186,6 +186,84 @@ def _check_managed_d2h_and_deferred_slab(rank: int) -> None:
                 assert cache._iter_stats["prefetch_issued"] >= 2
 
             cache.clear()
+
+        # 3) Early pop() while D2H_IN_PROGRESS detaches without host sync or record_stream,
+        # retains the source tensor in _d2h_detached until its event completes, and syncs on clear().
+        recorded.clear()
+        d2h_sync_calls = 0
+
+        class _GatedEvent:
+            def __init__(self, inner):
+                self._inner = inner
+                self.hold_pending = True
+
+            def record(self, *a, **kw):
+                return self._inner.record(*a, **kw)
+
+            def wait(self, *a, **kw):
+                return self._inner.wait(*a, **kw)
+
+            def query(self):
+                return False if self.hold_pending else self._inner.query()
+
+            def synchronize(self):
+                nonlocal d2h_sync_calls
+                d2h_sync_calls += 1
+                self.hold_pending = False
+                return self._inner.synchronize()
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        early_src = torch.full((numel,), 3.5, dtype=torch.bfloat16, device=device)
+        early_ref = early_src.clone()
+        orig_event_cls = torch.accelerator.Event
+
+        def _make_gated_event():
+            return _GatedEvent(orig_event_cls())
+
+        torch.accelerator.Event = _make_gated_event
+        try:
+            early_h = cache.put(early_src)
+        finally:
+            torch.accelerator.Event = orig_event_cls
+        del early_src
+        early_h._put_event.hold_pending = False
+        early_h._h2d_event.hold_pending = False
+        assert early_h.state() is SwapState.D2H_IN_PROGRESS
+
+        early_out = cache.pop(early_h)
+        assert d2h_sync_calls == 0
+        assert not any(s is cache._d2h_stream for _, s in recorded)
+        assert len(cache._d2h_detached) == 1
+        assert int((early_out.view(torch.int16) != early_ref.view(torch.int16)).sum().item()) == 0
+        del early_out, early_ref
+
+        # Reaping after real DMA finishes releases the detached tensor with zero host sync.
+        cache._d2h_stream.synchronize()
+        early_h._d2h_event.hold_pending = False
+        cache._reap_completed_d2h()
+        assert not cache._d2h_detached
+        assert d2h_sync_calls == 0
+
+        # Also verify cache.clear() synchronizes any still-pending detached entry before dropping it.
+        clear_src = torch.full((numel,), 4.5, dtype=torch.bfloat16, device=device)
+        torch.accelerator.Event = _make_gated_event
+        try:
+            clear_h = cache.put(clear_src)
+        finally:
+            torch.accelerator.Event = orig_event_cls
+        del clear_src
+        clear_h._put_event.hold_pending = False
+        clear_h._h2d_event.hold_pending = False
+        assert clear_h.state() is SwapState.D2H_IN_PROGRESS
+        clear_out = cache.pop(clear_h)
+        del clear_out
+        assert len(cache._d2h_detached) == 1
+        cache.clear()
+        assert not cache._d2h_detached
+        assert d2h_sync_calls == 1
+
         torch.npu.synchronize()
         cache.release_empty_slabs()
     finally:

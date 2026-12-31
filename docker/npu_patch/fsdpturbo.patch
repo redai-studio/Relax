@@ -2897,7 +2897,7 @@ index 3bbf51a..d9a24e6 100644
      def stats(self):
          owned = self._active + self._free
 diff --git a/fsdp_turbo/memory/swap/swap_core.py b/fsdp_turbo/memory/swap/swap_core.py
-index 678f1b6..2265a36 100644
+index 678f1b6..53429dd 100644
 --- a/fsdp_turbo/memory/swap/swap_core.py
 +++ b/fsdp_turbo/memory/swap/swap_core.py
 @@ -111,6 +111,7 @@ class SwapHandle:
@@ -3156,7 +3156,7 @@ index 678f1b6..2265a36 100644
              # Nothing evictable; wait for in-flight copies to lower the projection.
              if self._d2h_in_flight:
                  self._wait_oldest_d2h()
-@@ -569,9 +679,13 @@ class SwapCache:
+@@ -569,17 +679,20 @@ class SwapCache:
      def _wait_for_hard_limit(self) -> None:
          """Hard limit, physical reading: in-flight copies are accounted on
          both sides, so physical HBM can exceed capacity while the projection
@@ -3171,17 +3171,17 @@ index 678f1b6..2265a36 100644
              if self._d2h_in_flight:
                  self._wait_oldest_d2h()
                  continue
-@@ -579,6 +693,9 @@ class SwapCache:
+-            # Nothing in flight; only option is evict, then wait the copy.
++            # Nothing in flight; evict a candidate and let the next iteration
++            # reap (e.g. inline/fast D2H) or wait the oldest uncompleted copy.
              if not self._evict_candidate():
                  break
-             if self._d2h_in_flight:
-+                self._reap_completed_d2h()
-+                if self.hbm_bytes <= self.capacity_bytes:
-+                    break
-                 self._wait_oldest_d2h()
+-            if self._d2h_in_flight:
+-                self._wait_oldest_d2h()
  
      def put_shared(self, tensor: torch.Tensor) -> SharedSwapHandle:
-@@ -641,7 +758,7 @@ class SwapCache:
+         """Save an unquantized tensor, sharing identical storage/layout/version saves.
+@@ -641,7 +754,7 @@ class SwapCache:
              else:
                  saved.ready_event.wait()
              managed = register_consumer is not None and register_consumer(saved)
@@ -3190,7 +3190,7 @@ index 678f1b6..2265a36 100644
                  tensor.record_stream(torch.accelerator.current_stream())
          return tensor
  
-@@ -666,6 +783,7 @@ class SwapCache:
+@@ -666,6 +779,7 @@ class SwapCache:
          # Returns the handle (the sole pop token) with
          # hbm_bytes <= capacity_bytes guaranteed; the soft limit decides how
          # early proactive eviction starts.
@@ -3198,7 +3198,7 @@ index 678f1b6..2265a36 100644
          meta = None
          if quantizer is not None:
              with torch.no_grad():
-@@ -677,6 +795,7 @@ class SwapCache:
+@@ -677,6 +791,7 @@ class SwapCache:
              cpu_arena=self._cpu_arena,
              quantizer=quantizer,
              meta=meta,
@@ -3206,7 +3206,7 @@ index 678f1b6..2265a36 100644
          )
          self.handles[handle] = None
          self._put_order.append(handle)
-@@ -694,16 +813,31 @@ class SwapCache:
+@@ -694,16 +809,31 @@ class SwapCache:
          outside cache accounting, as in MindSpeed-MM.
          """
          if handle not in self.handles:
@@ -3240,7 +3240,7 @@ index 678f1b6..2265a36 100644
  
          put_idx = self._handle_to_put_idx.get(handle, -1)
          self._pop_put_indices.append(put_idx)
-@@ -784,11 +918,17 @@ class SwapCache:
+@@ -784,11 +914,18 @@ class SwapCache:
          for handle in self.handles:
              handle.clear()
          self.handles.clear()
@@ -3248,9 +3248,10 @@ index 678f1b6..2265a36 100644
 +            handle.clear()
 +        self._d2h_in_flight.clear()
 +        while self._d2h_detached:
-+            event, _ = self._d2h_detached.pop()
++            event, _ = self._d2h_detached[-1]
 +            if not event.query():
 +                event.synchronize()
++            self._d2h_detached.pop()
          for saved in self._shared_values.values():
              saved.restored = None
              saved.ready_event = None
