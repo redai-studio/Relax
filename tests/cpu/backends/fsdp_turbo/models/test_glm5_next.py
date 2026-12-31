@@ -807,6 +807,7 @@ def test_glm5_next_128die_config_and_build_guards(monkeypatch, tmp_path: Path) -
         use_supervised_projection=True,
         ce_chunk_rows=1024,
         visual_dtype=torch.bfloat16,
+        empty_cache_between_packed_microbatches=True,
     )
     assert "model.visual" in valid_cfg.distributed.fsdp_plan.ignored_modules
     assert not turbo.model.model.visual.proj.weight.requires_grad

@@ -57,7 +57,7 @@ from relax.utils.data.stream_dataloader import (
     get_data_from_transfer_queue,
     post_process_rollout_data,
 )
-from relax.utils.device import get_torch_device_module, make_current_torch_device
+from relax.utils.device import device_module, get_torch_device_module, make_current_torch_device
 from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
@@ -1033,8 +1033,12 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             )
             self._backward_microbatch(loss, rollout_id, mb_idx, len(microbatches))
             del loss
-            if self._use_document_packing and mb_idx + 1 < len(microbatches):
-                get_torch_device_module().empty_cache()
+            if (
+                self._use_document_packing
+                and self._sft_options.empty_cache_between_packed_microbatches
+                and mb_idx + 1 < len(microbatches)
+            ):
+                device_module.empty_cache()
             for key, value in micro_metrics.items():
                 if key in ("nll_sum", "token_count", "mtp_numerator", "mtp_denominator"):
                     # Preserve raw sums for the exact step token-mean below.

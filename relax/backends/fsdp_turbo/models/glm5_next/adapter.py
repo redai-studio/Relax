@@ -405,6 +405,7 @@ def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
             use_supervised_projection=True,
             ce_chunk_rows=ce_chunk_rows,
             visual_dtype=compute_dtype if visual_excluded else None,
+            empty_cache_between_packed_microbatches=True,
         ),
     )
     logger.info(

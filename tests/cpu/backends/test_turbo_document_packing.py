@@ -871,3 +871,199 @@ def test_length_round_sampler_allows_glm5_without_chunk_loss(monkeypatch, tmp_pa
     assert sampler.compress_ratio == 4
     assert sampler.greedy is True
     assert sampler.sort_rounds is True
+
+
+def test_glm5_packed_attention_edge_cases_and_unknown_block_type():
+    from relax.backends.fsdp_turbo.packed_model import (
+        _glm5_dsa_forward,
+        _glm5_linear_attn_forward,
+        install_packing,
+        prepare_packing,
+    )
+    from relax.backends.fsdp_turbo.sft_options import SFTModelOptions, set_sft_model_options
+
+    # 1. Explicit cu_seqlens=None in kwargs must not raise duplicate-kwarg TypeError.
+    class _LinearAttn(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.seen_cu = []
+
+        def forward(self, hidden_states, cache_params=None, attention_mask=None, cu_seqlens=None, **kwargs):
+            self.seen_cu.append(None if cu_seqlens is None else cu_seqlens.tolist())
+            return hidden_states
+
+    lin = _LinearAttn()
+    _bind(lin, _glm5_linear_attn_forward)
+    layout = DocumentLayout((3, 5), cp_size=1, cp_rank=0, compress_ratio=1)
+    x = torch.randn(1, 8, 2)
+    lin(x, cu_seqlens=None, sft_packing_layout=layout)
+    assert lin.seen_cu == [[0, 3, 8]]
+    lin._relax_glm5_varlen_kda = False
+    lin.seen_cu.clear()
+    lin(x, cu_seqlens=torch.tensor([0, 8]), sft_packing_layout=layout)
+    assert lin.seen_cu == [None, None]
+
+    # 2. 4D attention_mask must slice along both sequence dimensions, partial doc_topk=None
+    #    and mismatched prev_topk_indices must fail fast.
+    class _DsaMaskAndTopk(nn.Module):
+        def __init__(self, partial_none: bool = False):
+            super().__init__()
+            self.partial_none = partial_none
+            self.mask_shapes = []
+
+        def forward(self, hidden_states, attention_mask=None, past_key_values=None, prev_topk_indices=None, **kwargs):
+            if attention_mask is not None:
+                self.mask_shapes.append(tuple(attention_mask.shape))
+            seqlen = hidden_states.shape[1]
+            topk = None if (self.partial_none and seqlen == 3) else torch.zeros(1, seqlen, 2, dtype=torch.long)
+            return hidden_states, None, topk
+
+    dsa_ok = _DsaMaskAndTopk(partial_none=False)
+    _bind(dsa_ok, _glm5_dsa_forward)
+    mask_4d = torch.zeros(1, 1, 8, 8)
+    _, _, out_topk = dsa_ok(x, attention_mask=mask_4d, sft_packing_layout=layout)
+    assert dsa_ok.mask_shapes == [(1, 1, 3, 3), (1, 1, 5, 5)]
+    assert out_topk.shape == (1, 8, 2)
+    with pytest.raises(ValueError, match="does not match packed sequence length"):
+        dsa_ok(x, prev_topk_indices=torch.zeros(1, 5, 2, dtype=torch.long), sft_packing_layout=layout)
+
+    dsa_partial = _DsaMaskAndTopk(partial_none=True)
+    _bind(dsa_partial, _glm5_dsa_forward)
+    with pytest.raises(ValueError, match="Inconsistent GLM-5 DSA top-k outputs"):
+        dsa_partial(x, sft_packing_layout=layout)
+
+    # 3. Unknown block_type must fail fast in install_packing.
+    class _BadLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.block_type = "unknown_block"
+            self.self_attn = nn.Identity()
+
+        def forward(self, hidden_states, **kwargs):
+            return hidden_states
+
+    bad_layer = _BadLayer()
+    model = SimpleNamespace(
+        config=SimpleNamespace(model_type="glm5_next"),
+        model=SimpleNamespace(language_model=SimpleNamespace(layers=[bad_layer])),
+    )
+    set_sft_model_options(model, SFTModelOptions(use_supervised_projection=True))
+    prepare_packing(model)
+    config = SimpleNamespace(
+        distributed=SimpleNamespace(tensor_parallel_size=1, ulysses_parallel_size=1),
+        memory=SimpleNamespace(chunk_loss=False),
+        relax_performance=PerformanceConfig(use_packing=True),
+    )
+    args = SimpleNamespace(loss_type="sft", micro_batch_size=1, calculate_per_token_loss=True)
+    with pytest.raises(ValueError, match="Unsupported GLM-5.3-Flash block_type"):
+        install_packing(SimpleNamespace(model=model, config=config), args)
+
+
+def test_packed_microbatches_enforces_target_tokens_with_mbs_gt_1_and_validates_bounds(monkeypatch):
+    from relax.utils.data.packed_length_rounds import (
+        build_document_packs,
+        packed_assignments,
+        packed_microbatches,
+        restore_packed_plans,
+    )
+
+    # Negative target must raise ValueError.
+    monkeypatch.setenv("RELAX_SFT_PACK_TARGET_TOKENS", "-1")
+    with pytest.raises(ValueError, match="non-negative"):
+        build_document_packs({0: 8, 1: 8}, {0: 8, 1: 8}, dp_size=2, capacity=32)
+
+    # Fewer docs than dp_size must still raise the canonical ValueError, not empty-sequence min().
+    monkeypatch.setenv("RELAX_SFT_PACK_TARGET_TOKENS", "24")
+    with pytest.raises(ValueError, match="Cannot form complete nonempty packing rounds"):
+        build_document_packs({0: 8}, {0: 8}, dp_size=2, capacity=32)
+
+    # With mbs=2 and target=24 < capacity=32, packed_microbatches must NOT merge packs
+    # above pack_capacity=24 or merge an oversized solo doc (30) with another doc (2).
+    lengths = {0: 30, 1: 2, 2: 16, 3: 14}
+    assignments, updates = packed_assignments(
+        lengths, dp_size=2, ep_width=1, mbs=2, limit=32, cp=1, ratio=1, greedy=True, sort_rounds=True
+    )
+    plans_by_rank = []
+    for rank, ids in enumerate(assignments):
+        envelopes = [{"ids": ids, "metadata": [updates[i] for i in ids]}]
+        plans_by_rank.append(
+            restore_packed_plans([lengths[i] for i in ids], envelopes, rank, mbs=2, limit=32, cp=1, ratio=1)
+        )
+    mbs_by_rank = packed_microbatches(plans_by_rank, mbs=2, data_size=2)
+    for rank, mbs in enumerate(mbs_by_rank):
+        ids = assignments[rank]
+        for mb in mbs:
+            mb_ids = [ids[idx] for idx in mb]
+            mb_tokens = sum(lengths[i] for i in mb_ids)
+            if 0 in mb_ids:
+                assert mb_ids == [0]
+            else:
+                assert mb_tokens <= 24
+
+
+def test_sft_model_options_empty_cache_defaults_off_and_cpu_safe():
+    from relax.backends.fsdp_turbo.sft_options import SFTModelOptions
+    from relax.utils.device import device_module
+
+    assert SFTModelOptions().empty_cache_between_packed_microbatches is False
+    # Must be a safe no-op on CPU-only runners.
+    device_module.empty_cache()
+
+
+def test_glm5_128die_launch_script_forwards_pack_target_tokens():
+    import json
+    import os
+    import subprocess
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[3] / "scripts/training/sft/run-glm5.3-flash-sft-fsdp-turbo-128xnpu.sh"
+    text = script.read_text(encoding="utf-8")
+    start = text.index("RUNTIME_ENV_JSON=$(")
+    end = text.index("\nsubmit_args=(", start)
+    snippet = text[start:end]
+
+    base_env = {
+        **os.environ,
+        "BASE_PYTHONPATH": "/tmp/relax",
+        "PYTHONPATH": "/tmp/relax",
+        "HCCL_NPU_SOCKET_PORT_RANGE": "auto",
+        "HCCL_CONNECT_TIMEOUT": "600",
+        "HCCL_EXEC_TIMEOUT": "1800",
+        "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
+        "TASK_QUEUE_ENABLE": "2",
+        "CPU_AFFINITY_CONF": "2",
+        "MULTI_STREAM_MEMORY_REUSE": "1",
+        "OMP_NUM_THREADS": "8",
+        "MKL_NUM_THREADS": "8",
+        "no_proxy": "127.0.0.1,localhost",
+        "NO_PROXY": "127.0.0.1,localhost",
+    }
+    base_env.pop("RELAX_SFT_PACK_TARGET_TOKENS", None)
+    base_env.pop("RUNTIME_ENV_JSON", None)
+
+    def _run_snippet(extra_env: dict[str, str]) -> dict:
+        res = subprocess.run(
+            ["bash", "-c", f'{snippet}\necho "$RUNTIME_ENV_JSON"'],
+            env={**base_env, **extra_env},
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return json.loads(res.stdout.strip())
+
+    # 1. Shell RELAX_SFT_PACK_TARGET_TOKENS is forwarded when absent from RUNTIME_ENV_JSON.
+    forwarded = _run_snippet({"RELAX_SFT_PACK_TARGET_TOKENS": "24576"})
+    assert forwarded["env_vars"]["RELAX_SFT_PACK_TARGET_TOKENS"] == "24576"
+
+    # 2. Explicit RUNTIME_ENV_JSON override takes precedence over the shell value.
+    overridden = _run_snippet(
+        {
+            "RELAX_SFT_PACK_TARGET_TOKENS": "24576",
+            "RUNTIME_ENV_JSON": json.dumps({"env_vars": {"RELAX_SFT_PACK_TARGET_TOKENS": "16384"}}),
+        }
+    )
+    assert overridden["env_vars"]["RELAX_SFT_PACK_TARGET_TOKENS"] == "16384"
+
+    # 3. Unset shell variable does not inject an empty override.
+    unset = _run_snippet({})
+    assert "RELAX_SFT_PACK_TARGET_TOKENS" not in unset["env_vars"]

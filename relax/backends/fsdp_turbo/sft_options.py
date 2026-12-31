@@ -21,6 +21,7 @@ class SFTModelOptions:
     requires_visual_alignment: bool = False
     post_process: bool = True
     configured_swap: bool = False
+    empty_cache_between_packed_microbatches: bool = False
 
 
 _DEFAULT_SFT_MODEL_OPTIONS = SFTModelOptions()
