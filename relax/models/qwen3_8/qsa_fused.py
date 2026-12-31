@@ -9,15 +9,17 @@ back to the validated FlexAttention path by clearing the flag alone.
 
 from __future__ import annotations
 
-from typing import Any
-
-from megatron.core.transformer.experimental_attention_variant import qsa
-from torch import Tensor
+from typing import TYPE_CHECKING, Any
 
 from relax.models.qwen3_8 import qsa_cp, qsa_dispatch
 from relax.models.qwen3_8.ops import qsa_fused_attention
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from megatron.core.transformer.experimental_attention_variant import qsa
+    from torch import Tensor
 
 
 logger = get_logger(__name__)

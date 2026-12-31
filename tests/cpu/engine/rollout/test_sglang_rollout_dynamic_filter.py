@@ -11,20 +11,18 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import httpx
+import numpy as np
 import pytest
 
+from relax.distributed.replay_manager.config import ReplayConfig
+from relax.distributed.replay_manager.core import ReplayInventory, ReplayManager
+from relax.distributed.replay_manager.storage import TQReplayStorage
 from relax.engine.filters.dynamic_sampling_filters import check_reward_nonzero_std
+from relax.engine.rollout import sglang_rollout
 from relax.utils import genrm_client, genrm_metrics
 from relax.utils.genrm_client import GenRMClient
 from relax.utils.types import Sample
-
-
-try:
-    from relax.engine.rollout import sglang_rollout
-except ModuleNotFoundError as exc:
-    if exc.name.split(".")[0] not in {"ray", "sglang", "sglang_router", "pybase64"}:
-        raise
-    pytest.skip(f"Missing inference dependency: {exc.name}", allow_module_level=True)
+from tests.cpu.distributed.replay_manager.test_reference import MemoryBody
 
 
 Group = list[Sample]
@@ -61,6 +59,7 @@ def run_rollout(monkeypatch: pytest.MonkeyPatch) -> Callable:
         fully_async: bool = False,
         max_staleness: int = 0,
         partial_rollout: bool = False,
+        partial_genrm=None,
         dynamic_global_batch_size: bool = True,
         reward_key: str | None = None,
         filter_fn: Callable | None = check_reward_nonzero_std,
@@ -91,6 +90,8 @@ def run_rollout(monkeypatch: pytest.MonkeyPatch) -> Callable:
         )
         state = SimpleNamespace(
             last_step_current_deficit=0,
+            abort_event=asyncio.Event(),
+            partial_genrm=partial_genrm,
             remaining_batch_size=0,
             prefetched_samples_ref=None,
             pendings=set(),
@@ -102,7 +103,7 @@ def run_rollout(monkeypatch: pytest.MonkeyPatch) -> Callable:
         async def completed(group: Group) -> Group:
             return group
 
-        def submit(groups: list[Group]) -> None:
+        def submit(_args: Namespace, groups: list[Group]) -> None:
             state.remaining_batch_size += len(groups)
             generate = generate_group or completed
             state.pendings.update(asyncio.create_task(generate(group)) for group in groups)
@@ -334,6 +335,30 @@ async def test_sglang_rollout_defers_drain_filter_without_dynamic_batch_size(run
     assert [call.args[1] for call in filter_fn.call_args_list] == [accepted]
 
 
+@pytest.mark.parametrize("fully_async", [False, True])
+async def test_partial_judge_bounds_replacements_and_resets_on_delivery(
+    run_rollout: Callable, fully_async: bool
+) -> None:
+    judge = SimpleNamespace(transport_failed=lambda group: group[0].group_index != 0, aclose=AsyncMock())
+
+    def failed(i):
+        return _group(i, (None, 1.0), status=Sample.Status.ABORTED)
+
+    with pytest.raises(RuntimeError, match="GenRM transport failed for 3 groups"):
+        await run_rollout(
+            [[failed(i)] for i in range(4)], fully_async=fully_async, partial_rollout=True, partial_genrm=judge
+        )
+    # Two failed batches on either side of a successful delivery are safe.
+    result = await run_rollout(
+        [[failed(i)] for i in range(1, 5)] + [[_group(5)]] + [[failed(i)] for i in range(6, 10)] + [[_group(10)]],
+        partial_rollout=True,
+        partial_genrm=judge,
+        fully_async=fully_async,
+        rollout_batch_size=2,
+    )
+    assert _group_ids(result.transferred) == {5, 10}
+
+
 async def test_sync_rollout_replaces_aborted_groups_before_committing(run_rollout: Callable) -> None:
     aborted = _group(0, (None, None), status=Sample.Status.ABORTED)
     accepted = _group(1)
@@ -382,13 +407,6 @@ async def test_sync_rollout_drain_carries_protected_completion_only_with_partial
 
 
 async def test_sync_rollout_releases_replay_for_groups_it_discards(run_rollout: Callable, monkeypatch) -> None:
-    import numpy as np
-
-    from relax.distributed.replay_manager.config import ReplayConfig
-    from relax.distributed.replay_manager.core import ReplayInventory, ReplayManager
-    from relax.distributed.replay_manager.storage import TQReplayStorage
-    from tests.cpu.distributed.replay_manager.test_reference import MemoryBody
-
     config = ReplayConfig(delivery="reference", run_id="a")
     body = MemoryBody()
     inventory = ReplayInventory(config, body.delete)

@@ -488,7 +488,7 @@ def all_gather_with_cp(
 
 def slice_bshd_contiguous_cp(
     tensor: torch.Tensor,
-    pad_value: int | float,
+    pad_value: float,
     max_seq_len: int,
     *,
     cp_size: int,
@@ -697,7 +697,7 @@ def _nccl_all_gather_variable_tensors(
     max_total = max(s.sum().item() for s in all_sizes)
     max_total = max(max_total, 1)
     extra_dims = list(local_cat.shape[1:])
-    padded = torch.zeros([max_total] + extra_dims, dtype=local_cat.dtype, device=local_cat.device)
+    padded = torch.zeros([max_total, *extra_dims], dtype=local_cat.dtype, device=local_cat.device)
     padded[: local_cat.shape[0]] = local_cat
 
     gathered = [torch.empty_like(padded) for _ in range(world_size)]

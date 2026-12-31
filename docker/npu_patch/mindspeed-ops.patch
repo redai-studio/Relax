@@ -1,8 +1,54 @@
 diff --git a/mindspeed_ops/api/triton/utils.py b/mindspeed_ops/api/triton/utils.py
-index 5169973..4514a98 100644
+index 5169973..208f211 100644
 --- a/mindspeed_ops/api/triton/utils.py
 +++ b/mindspeed_ops/api/triton/utils.py
-@@ -158,7 +158,13 @@ def prepare_lens(cu_seqlens: torch.LongTensor) -> torch.LongTensor:
+@@ -16,13 +16,23 @@ def _cpu_device_warning():
+     warnings.warn('Triton is not supported on current platform, roll back to CPU.', stacklevel=1)
+ 
+ 
+-@functools.cache
++_device_backend: Optional[str] = None
++
++
+ def get_available_device() -> str:
+-    try:
+-        return triton.runtime.driver.active.get_current_target().backend
+-    except BaseException:
+-        _cpu_device_warning()
+-        return 'cpu'
++    """Probe the Triton backend once it is available; retry while probing fails.
++
++    The fallback 'cpu' is not cached: a probe that runs before the device
++    runtime is ready must not pin the whole process to the CPU path.
++    """
++    global _device_backend
++    if _device_backend is None:
++        try:
++            _device_backend = triton.runtime.driver.active.get_current_target().backend
++        except BaseException:
++            _cpu_device_warning()
++            return 'cpu'
++    return _device_backend
+ 
+ 
+ @functools.cache
+@@ -83,8 +93,13 @@ def input_guard(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
+ 
+         if tensor is not None:
+             device = get_available_device()
+-            device_torch_lib = getattr(torch, device)
+-            ctx = device_torch_lib.device(tensor.device.index)
++            # torch.cpu has no `device` context manager and CPU tensors report
++            # a None device index; fall back to a null context in both cases.
++            if device != 'cpu' and tensor.device.index is not None:
++                device_torch_lib = getattr(torch, device)
++                ctx = device_torch_lib.device(tensor.device.index)
++            else:
++                ctx = contextlib.nullcontext()
+         else:
+             ctx = contextlib.nullcontext()
+ 
+@@ -158,7 +173,13 @@ def prepare_lens(cu_seqlens: torch.LongTensor) -> torch.LongTensor:
      return cu_seqlens[1:] - cu_seqlens[:-1]
  
  
@@ -17,6 +63,19 @@ index 5169973..4514a98 100644
  def prepare_chunk_indices(cu_seqlens: torch.LongTensor, chunk_size: int) -> torch.LongTensor:
      indices = torch.cat([torch.arange(n) for n in triton.cdiv(prepare_lens(cu_seqlens), chunk_size).tolist()])
      return torch.stack([indices.eq(0).cumsum(0) - 1, indices], 1).to(cu_seqlens)
+diff --git a/mindspeed_ops/arch32/triton/gdn/chunk_gated_delta_rule_bwd_dhu.py b/mindspeed_ops/arch32/triton/gdn/chunk_gated_delta_rule_bwd_dhu.py
+index bf62b0b..1925eca 100644
+--- a/mindspeed_ops/arch32/triton/gdn/chunk_gated_delta_rule_bwd_dhu.py
++++ b/mindspeed_ops/arch32/triton/gdn/chunk_gated_delta_rule_bwd_dhu.py
+@@ -21,7 +21,7 @@ from mindspeed_ops.api.triton.utils import prepare_chunk_indices, prepare_chunk_
+ )
+ @triton.autotune(
+     configs=get_autotune_config(multibuffer_list=(True, False)),
+-    key=['H', 'K', 'V', 'BT', 'BV', 'USE_G', 'IS_VARLEN'],
++    key=['H', 'K', 'V', 'BT', 'BV'],
+ )
+ @triton.jit(do_not_specialize=['T'])
+ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
 diff --git a/mindspeed_ops/arch32/triton/gdn/chunk_gated_delta_rule_fwd_h.py b/mindspeed_ops/arch32/triton/gdn/chunk_gated_delta_rule_fwd_h.py
 index 3c7bb4c..b9bdb7e 100644
 --- a/mindspeed_ops/arch32/triton/gdn/chunk_gated_delta_rule_fwd_h.py
@@ -66,7 +125,7 @@ index 494a575..5e0cad8 100644
      BK: tl.constexpr,
      BV: tl.constexpr,
 diff --git a/mindspeed_ops/arch32/triton/gdn/wy_fast.py b/mindspeed_ops/arch32/triton/gdn/wy_fast.py
-index 20dc443..1e5e3d2 100644
+index 05fb427..c669cfa 100644
 --- a/mindspeed_ops/arch32/triton/gdn/wy_fast.py
 +++ b/mindspeed_ops/arch32/triton/gdn/wy_fast.py
 @@ -17,8 +17,10 @@ import triton.language as tl

@@ -8,27 +8,29 @@ from __future__ import annotations
 import pickle
 from argparse import Namespace
 from copy import deepcopy
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
+import torch
+import transformers
+from megatron.bridge.models.conversion.auto_bridge import AutoBridge
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
-
-torch = pytest.importorskip("torch")
-transformers = pytest.importorskip("transformers")
-pytest.importorskip("megatron.bridge.models.conversion.model_bridge")
-
-from megatron.bridge.models.conversion.auto_bridge import AutoBridge  # noqa: E402
-
-from relax.models.deepseekv41.bridge import DeepSeekV41Bridge  # noqa: E402
-from relax.models.deepseekv41.configuration import (  # noqa: E402
+from relax.models import load_training_hf_config
+from relax.models.deepseekv41 import configuration
+from relax.models.deepseekv41.bridge import DeepSeekV41Bridge
+from relax.models.deepseekv41.configuration import (
     DeepSeekV41Config,
     register_hf_config,
 )
-from relax.models.deepseekv41.execution_config import validate_execution_config  # noqa: E402
-from relax.models.deepseekv41.provider import DeepSeekV41ModelProvider  # noqa: E402
-from relax.utils.misc import resolve_is_vl_model  # noqa: E402
+from relax.models.deepseekv41.execution_config import validate_execution_config
+from relax.models.deepseekv41.provider import DeepSeekV41ModelProvider
+from relax.utils.misc import resolve_is_vl_model
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 @pytest.fixture
@@ -126,11 +128,6 @@ def bridge(checkpoint_config: dict[str, Any]) -> DeepSeekV41Bridge:
 def test_training_registration_restores_rollout_override_without_rebinding_config(
     monkeypatch: pytest.MonkeyPatch, checkpoint_config: dict[str, Any], tmp_path: Path
 ) -> None:
-    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
-
-    from relax.models import load_training_hf_config
-    from relax.models.deepseekv41 import configuration
-
     class RolloutOnlyConfig(transformers.PretrainedConfig):
         model_type = "deepseek_v41"
 
@@ -271,6 +268,52 @@ def test_quantized_export_restores_source_geometry_and_round_trips(
     if not packed:
         assert exported[name].dtype == torch.float8_e4m3fn
     assert torch.equal(bridge.maybe_modify_loaded_hf_weight(name, exported), weight)
+
+
+@pytest.mark.parametrize("freeze_router", [False, True])
+def test_provider_router_freeze_preserves_input_gradients(
+    checkpoint_config: dict[str, Any], monkeypatch: pytest.MonkeyPatch, freeze_router: bool
+) -> None:
+    from relax.backends.megatron.model_provider import freeze_model_params
+    from relax.models.deepseekv41 import model
+
+    config = DeepSeekV41Config(**checkpoint_config)
+    provider = AutoBridge.from_hf_config(config).to_megatron_provider(load_weights=False)
+    provider.configure_runtime(Namespace(mtp_num_layers=None))
+
+    # Preserve Megatron parameter names for the generic freeze policy.
+    router = torch.nn.Linear(2, 1, bias=False)
+    torch.nn.init.ones_(router.weight)
+
+    def init_decoder(self: torch.nn.Module, **kwargs: Any) -> None:
+        torch.nn.Module.__init__(self)
+        self.decoder = torch.nn.Module()
+        layer = torch.nn.Module()
+        layer.mlp = torch.nn.Module()
+        layer.mlp.router = router
+        self.decoder.layers = torch.nn.ModuleList([layer])
+
+    monkeypatch.setattr(model, "get_v41_spec", lambda *args, **kwargs: None)
+    monkeypatch.setattr(model.GPTModel, "__init__", init_decoder)
+    gpt = model.DeepSeekV41GPTModel(
+        provider, vocab_size=128, max_sequence_length=8, pre_process=False, pg_collection=SimpleNamespace()
+    )
+    freeze_model_params(
+        gpt,
+        Namespace(
+            task_type="causal_lm",
+            only_train_params_name_list=None,
+            freeze_params_name_list=[r"\.mlp\.router\.weight$"] if freeze_router else None,
+        ),
+    )
+
+    x = torch.tensor([[2.0, 3.0]], requires_grad=True)
+    router(x).sum().backward()
+    torch.testing.assert_close(x.grad, torch.ones_like(x))
+    if freeze_router:
+        assert router.weight.grad is None
+    else:
+        torch.testing.assert_close(router.weight.grad, x.detach())
 
 
 def test_provider_rejects_expert_parallel_overlap_at_pp1(checkpoint_config: dict[str, Any]) -> None:

@@ -2,24 +2,18 @@
 
 import pytest
 import torch
+from sglang.srt.layers.pooler import EmbeddingPoolerOutput
+from sglang.srt.managers.multimodal_processor import PROCESSOR_MAPPING, import_processors
+from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 
-
-try:
-    import sglang.srt.models.qwen3_5  # noqa: F401
-    from sglang.srt.layers.pooler import EmbeddingPoolerOutput, score_and_pool  # noqa: F401
-    from sglang.srt.managers.multimodal_processor import PROCESSOR_MAPPING, import_processors
-    from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
-except Exception as exc:
-    pytest.skip(f"requires a Qwen3.5-compatible SGLang >= 0.5.12 image: {exc}", allow_module_level=True)
-
-from examples.seq_cls_sft.models.sglang.model import (  # noqa: E402
+from examples.seq_cls_sft.models.sglang.model import (
     EntryClass,
     Qwen3_5ForSequenceClassification,
     Qwen3_5MoeForSequenceClassification,
     Qwen3VLForSequenceClassification,
     Qwen3VLSequenceClassificationProcessor,
 )
-from examples.seq_cls_sft.tools.launch_sglang_text_classification import (  # noqa: E402
+from examples.seq_cls_sft.tools.launch_sglang_text_classification import (
     _is_multimodal_sequence_classifier,
 )
 

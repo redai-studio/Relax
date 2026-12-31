@@ -37,6 +37,7 @@ def _monitor(max_failures=2):
     m = object.__new__(RolloutHealthMonitor)
     m._intentionally_removed = set()
     m._on_actor_dead = None
+    m._wakeup = threading.Event()
     m._consecutive_failures = {}
     m._max_consecutive_failures = max_failures
     m._check_timeout = 30
@@ -122,8 +123,8 @@ def test_health_monitor_resume_does_not_reset_counter(monkeypatch):
     m._kill_engine = mock.MagicMock()
     # resume() touches these attributes.
     m._pause_event = threading.Event()
-    m._need_first_wait = False
-    m._is_checking_enabled = True
+    m._pause_event.set()
+    m._is_checking_enabled = False
     engine = _Engine()
 
     # Soft failure -> pause/resume window boundary -> soft failure again.
@@ -221,6 +222,23 @@ def test_health_monitor_soft_causes_share_single_counter(monkeypatch):
     m._check_engine_health(0, engine)
     assert m._consecutive_failures[0] == 2
     m._kill_engine.assert_called_once_with(rollout_engine_id=0)
+
+
+def test_resume_interrupts_previous_health_check_interval():
+    args = mock.Mock(rollout_health_check_interval=60, rollout_health_check_first_wait=0)
+    monitor = RolloutHealthMonitor(_Group([_Engine()]), args)
+    probed = threading.Event()
+    monitor._run_health_checks = probed.set
+    monitor.start()
+    try:
+        monitor.resume()
+        assert probed.wait(2)
+        monitor.pause()
+        probed.clear()
+        monitor.resume()
+        assert probed.wait(2)
+    finally:
+        monitor.stop(timeout=2)
 
 
 def test_bounded_stop_retains_live_thread_state_until_cleanup_finishes():

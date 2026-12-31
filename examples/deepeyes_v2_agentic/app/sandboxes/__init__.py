@@ -15,7 +15,7 @@ Public API:
   tree.
 """
 
-from typing import Any, Optional
+from typing import Any
 
 from .backends import _REGISTRY, register_backend
 from .base import (
@@ -61,10 +61,10 @@ __all__ = [
 
 
 def get_sandbox_backend(
-    name: Optional[str] = None,
+    name: str | None = None,
     *,
-    config: Optional[dict] = None,
-    custom_path: Optional[str] = None,
+    config: dict | None = None,
+    custom_path: str | None = None,
 ) -> BaseSandbox:
     """Resolve a backend class and instantiate it with ``config``.
 

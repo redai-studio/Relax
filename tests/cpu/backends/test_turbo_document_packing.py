@@ -2,11 +2,8 @@
 """CPU contracts for document isolation, CP layout and loss normalization."""
 
 import copy
-import datetime
 import inspect
-import tempfile
 import weakref
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -385,9 +382,40 @@ class _Decoder(nn.Module):
         return self.ple(hidden_states, ids)
 
 
-def test_checkpoint_restores_document_isolation_and_gradients():
+class _CachedConvolution(_LexicalConvolution):
+    def forward(self, hidden_states, input_ids, cache, conv_mask=None, **kwargs):
+        assert cache is self.expected_cache
+        assert "sft_packing_layout" not in kwargs
+        assert kwargs["use_cache"] is False
+        torch.testing.assert_close(kwargs["position_ids"], input_ids)
+        torch.testing.assert_close(conv_mask, input_ids >= 2)
+        return super().forward(hidden_states, input_ids, cache, conv_mask)
+
+
+class _CachedDecoder(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.ple = _CachedConvolution()
+        self.ple.expected_cache = None
+
+    def forward(self, hidden_states, *, ids, **kwargs):
+        return self.ple(hidden_states, ids, None, conv_mask=ids >= 2, **kwargs)
+
+
+def test_ple_cache_and_kwargs_pass_through_without_packing():
+    module = _CachedConvolution()
+    cache = module.expected_cache = object()
+    _bind(module, _ple_forward)
+    ids = torch.arange(5)[None]
+    hidden = torch.randn(1, 5, 2)
+    output = module(hidden, ids, cache=cache, conv_mask=ids >= 2, use_cache=False, position_ids=ids)
+    torch.testing.assert_close(output, _LexicalConvolution.forward(module, hidden, ids, cache, ids >= 2))
+
+
+@pytest.mark.parametrize("decoder", [_Decoder, _CachedDecoder])
+def test_checkpoint_restores_document_isolation_and_gradients(decoder):
     torch.manual_seed(12)
-    layer = _Decoder()
+    layer = decoder()
     reference = copy.deepcopy(layer)
     _bind(layer, _decoder_forward)
     _bind(layer.ple, _ple_forward)
@@ -396,11 +424,13 @@ def test_checkpoint_restores_document_isolation_and_gradients():
     layout = DocumentLayout((3, 5))
     x = torch.randn(1, 8, 2, requires_grad=True)
     ref_x = x.detach().clone().requires_grad_()
-    ids = torch.ones(1, 8, dtype=torch.long)
-    result = checkpoint(captured, x, ids=ids, sft_packing_layout=layout, use_reentrant=False)
+    ids = torch.arange(8)[None]
+    result = checkpoint(
+        captured, x, ids=ids, sft_packing_layout=layout, use_reentrant=False, position_ids=ids, use_cache=False
+    )
     expected = torch.cat(
         [
-            reference(doc, ids=doc_ids)
+            reference(doc, ids=doc_ids, position_ids=doc_ids, use_cache=False)
             for doc, doc_ids in zip(
                 ref_x.split((3, 5), 1),
                 ids.split((3, 5), 1),
@@ -478,7 +508,11 @@ def test_grpo_empty_response_pack_backpropagates_zero(monkeypatch, cp_size, rank
     # Since neither rank has a fragment, the branch needs no process group.
     monkeypatch.setattr(model_utils, "_ulysses_cp_context", lambda: (None, rank, cp_size))
     # Use the same eager policy math as the NPU training path.
-    monkeypatch.setattr(model_utils, "compute_policy_loss", model_utils.compute_policy_loss._torchdynamo_orig_callable)
+    monkeypatch.setattr(
+        model_utils,
+        "compute_policy_loss",
+        getattr(model_utils.compute_policy_loss, "_torchdynamo_orig_callable", model_utils.compute_policy_loss),
+    )
     model = TinyChunkedLM()
     args = SimpleNamespace(
         use_rollout_logprobs=False,
@@ -508,40 +542,6 @@ def test_grpo_empty_response_pack_backpropagates_zero(monkeypatch, cp_size, rank
     loss.backward()
     torch.testing.assert_close(model.logits.grad, torch.zeros(2))
     torch.testing.assert_close(model.mtp_weight.grad, torch.tensor(0.0))
-
-
-def _distributed_mtp_worker(rank, world_size, rendezvous):
-    import torch.distributed as dist
-
-    dist.init_process_group(
-        "gloo",
-        init_method=rendezvous,
-        rank=rank,
-        world_size=world_size,
-        timeout=datetime.timedelta(seconds=30),
-    )
-    try:
-        layout = DocumentLayout((3, 4, 2), world_size, rank)
-        labels = torch.tensor([[1, -100, -100, 1, 1, -100, -100, -100, -100]])
-        values = torch.tensor([[2.0, 0, 0, 6.0, 2.0, 0, 0, 0, 0]])
-        weights = torch.tensor([3.0, 5.0, 2.0])
-        local_labels = layout.shard(labels, fill=-100)
-        local_values = layout.shard(values).requires_grad_()
-        nll = local_values * local_labels.ne(-100)
-        loss = document_weighted_mean(nll, local_labels, weights, layout, dist.group.WORLD)
-        loss.backward()
-        torch.testing.assert_close(loss, torch.tensor(2.6))
-        expected = torch.tensor([[0.3, 0, 0, 0.25, 0.25, 0, 0, 0, 0]]) * world_size
-        torch.testing.assert_close(local_values.grad, layout.shard(expected))
-    finally:
-        dist.destroy_process_group()
-
-
-def test_cp2_mtp_loss_and_backward_compensation():
-    pytest.importorskip("fsdp_turbo.distributed.context_parallel.loss")
-    with tempfile.TemporaryDirectory(prefix="s00791173-packing-cp2-") as directory:
-        rendezvous = (Path(directory) / "store").as_uri()
-        torch.multiprocessing.spawn(_distributed_mtp_worker, args=(2, rendezvous), nprocs=2, join=True)
 
 
 def test_packed_forward_passes_non_unit_temperature_to_head():

@@ -5,15 +5,13 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import pytest
 import torch
 import torch.distributed as dist
+from megatron.core.transformer.moe.router import TopKRouter
+from megatron.core.transformer.transformer_config import TransformerConfig
 
 
 def _router(local, world, per_token):
-    from megatron.core.transformer.moe.router import TopKRouter
-    from megatron.core.transformer.transformer_config import TransformerConfig
-
     # Keep the dataclass defaults without constructing unrelated GPU layer specs.
     config = TransformerConfig.__new__(TransformerConfig)
     vars(config).update(
@@ -75,6 +73,5 @@ def _run_router(rank, rendezvous):
 
 
 def test_lpt_moe_dummy_excludes_aux_gradients_and_router_counts(tmp_path, monkeypatch):
-    pytest.importorskip("megatron.core.transformer.moe.router")
     monkeypatch.setenv("TORCHDYNAMO_DISABLE", "1")
     torch.multiprocessing.spawn(_run_router, args=((tmp_path / "gloo").as_uri(),), nprocs=2)

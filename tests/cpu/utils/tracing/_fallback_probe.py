@@ -26,7 +26,7 @@ def main() -> None:
         LOG_LEVEL="INFO",
     )
     before = dict(os.environ)
-    import relax.utils.tracing as tracing
+    from relax.utils import tracing
     from relax.utils.tracing import advantage, agentic, decorators, rollout, service, train
 
     assert not tracing.enabled()

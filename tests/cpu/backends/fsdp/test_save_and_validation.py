@@ -19,6 +19,13 @@ import torch
 
 from relax.backends.fsdp.actor import FSDPTrainRayActor
 from relax.backends.fsdp.arguments import validate_generative_config
+from relax.utils.logging_utils import configure_logger
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _preconfigure_logging() -> None:
+    # Configure logging during setup so the first warning won't remove pytest's caplog handler.
+    configure_logger()
 
 
 class _SaveSpy:
@@ -517,7 +524,9 @@ def test_validate_rejects_unconsumed_flags():
 def test_validate_warns_but_accepts_inert_flags(caplog):
     # async_save is forced by relax_validate_args alongside --rotate-ckpt, so it
     # must warn rather than fail.
-    validate_generative_config(_valid_args(async_save=True))
+    with caplog.at_level("WARNING"):
+        validate_generative_config(_valid_args(async_save=True))
+    assert any(r.levelname == "WARNING" and "async_save has no effect" in r.message for r in caplog.records)
 
 
 def test_lr_at_step_constant_by_default():

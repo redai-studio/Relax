@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Literal
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     import torch
     import torch.distributed as dist
 

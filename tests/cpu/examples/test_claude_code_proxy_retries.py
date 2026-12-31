@@ -5,6 +5,8 @@
 import copy
 import json
 import threading
+from contextlib import ExitStack
+from functools import partialmethod
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request, urlopen
 
@@ -19,8 +21,24 @@ def model_replies():
     return []
 
 
+def _stop_server(server: ThreadingHTTPServer, thread: threading.Thread) -> None:
+    if thread.is_alive():
+        server.shutdown()
+        thread.join(timeout=2)
+
+
+def _close_proxy(proxy: LocalModelProxy) -> None:
+    try:
+        proxy.close()
+    except Exception:
+        # close() can fail before stopping the proxy's HTTP server.
+        with proxy._server:
+            _stop_server(proxy._server, proxy._thread)
+        raise
+
+
 @pytest.fixture
-def proxy(model_replies):
+def proxy(model_replies, monkeypatch):
     calls = []
 
     class Model(BaseHTTPRequestHandler):
@@ -44,18 +62,19 @@ def proxy(model_replies):
             self.end_headers()
             self.wfile.write(body)
 
-    backend = ThreadingHTTPServer(("127.0.0.1", 0), Model)
-    thread = threading.Thread(target=backend.serve_forever, daemon=True)
-    thread.start()
-    proxy = LocalModelProxy(f"http://127.0.0.1:{backend.server_port}", "test-session")
-    proxy.start()
-    try:
+    with ThreadingHTTPServer(("127.0.0.1", 0), Model) as backend, ExitStack() as cleanup:
+        # Both threads capture serve_forever at construction.
+        with monkeypatch.context() as patch:
+            serve = partialmethod(ThreadingHTTPServer.serve_forever, poll_interval=0.01)
+            patch.setattr(ThreadingHTTPServer, "serve_forever", serve)
+            thread = threading.Thread(target=backend.serve_forever, daemon=True)
+            proxy = LocalModelProxy(f"http://127.0.0.1:{backend.server_port}", "test-session")
+
+        cleanup.callback(_stop_server, backend, thread)
+        cleanup.callback(_close_proxy, proxy)
+        thread.start()
+        proxy.start()
         yield proxy, calls
-    finally:
-        proxy.close()
-        backend.shutdown()
-        backend.server_close()
-        thread.join(timeout=2)
 
 
 def send(proxy, payload):

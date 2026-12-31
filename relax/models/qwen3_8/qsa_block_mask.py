@@ -9,10 +9,11 @@ This patch only replaces the expensive token-pair scan used to discover which
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 from megatron.core.transformer.experimental_attention_variant import qsa
 from torch import Tensor
-from torch.nn.attention.flex_attention import BlockMask
 
 from relax.models.qwen3_8.ops.qsa_block_mask import (
     _build_sparse_block_mask as _build_sparse_block_mask,
@@ -25,6 +26,10 @@ from relax.models.qwen3_8.ops.qsa_block_mask import (
 )
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from torch.nn.attention.flex_attention import BlockMask
 
 
 logger = get_logger(__name__)

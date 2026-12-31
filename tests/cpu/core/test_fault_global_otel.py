@@ -16,11 +16,13 @@ from opentelemetry.sdk.trace import TracerProvider
 
 from relax.utils.fault_events.runtime import start_fault_events
 from tests.cpu.core.test_fault_global_recovery_cpu import Roles, prepare_handoff, startup_controller
+from tests.cpu.core.test_fault_global_recovery_cpu import cpu_algorithm_registry as _cpu_registry
 from tests.cpu.utils.test_fault_event_otel_exporter import collector as _collector_fixture
 from tests.cpu.utils.test_fault_health_flow import HealthStatusImpl
 
 
 collector = _collector_fixture
+cpu_algorithm_registry = _cpu_registry
 
 
 def _drained(runtime):

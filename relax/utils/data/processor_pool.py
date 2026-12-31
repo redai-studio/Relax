@@ -20,6 +20,8 @@ Input path optimization:
 """
 
 import os
+import threading
+from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from typing import Any
 
@@ -28,11 +30,18 @@ import torch
 import torch.multiprocessing as mp
 from PIL import Image
 
-from relax.utils.data.image_refs import SFT_HF_IMAGE_REBUILD_SUPPORTED
+from relax.utils.data.image_refs import (
+    HF_PROCESSOR_IMAGE_DESCRIPTOR_KIND,
+    SFT_BUNDLE_IMAGE_STRATEGY,
+    SFT_HF_IMAGE_REBUILD_SUPPORTED,
+    SFT_IMAGE_REFS_FIELD,
+    build_image_ref_descriptor,
+)
 from relax.utils.data.kimi_k3 import KIMI_K3_SFT_REQUEST, process_kimi_k3_sft_images
 from relax.utils.data.processing_utils import (
     adapt_processor_kwargs,
     expand_kimi_k25_placeholders,
+    extract_processor_input_ids,
     image_pixels_for_ipc,
     load_processor,
     remap_mm_train_inputs,
@@ -40,7 +49,14 @@ from relax.utils.data.processing_utils import (
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.multimodal.config import MultimodalConfig
-from relax.utils.multimodal.image_utils import fetch_image, resize_qwen_vl_extreme_aspect_ratio
+from relax.utils.multimodal.image_utils import (
+    fetch_image,
+    get_resize_height_width,
+    has_extreme_aspect_ratio,
+    image_resize_limits,
+    resize_qwen_vl_extreme_aspect_ratio,
+)
+from relax.utils.multimodal.media_bundle import parse_bundle_image
 
 
 logger = get_logger(__name__)
@@ -58,6 +74,7 @@ def _init_worker(
     model_path: str,
     trust_remote_code: bool,
     multimodal_config: MultimodalConfig | None,
+    setup: list[Callable[[], None]] | None = None,
 ) -> None:
     """Initialize the HuggingFace processor in each worker process (called
     once)."""
@@ -73,6 +90,8 @@ def _init_worker(
         logger.debug(f"Could not cap torch intra-op threads in pool worker: {exc}")
     _worker_processor = load_processor(model_path, trust_remote_code=trust_remote_code)
     _worker_multimodal_config = multimodal_config
+    for initialize in setup or ():
+        initialize()
     logger.info(f"ProcessorPool worker initialized (pid={os.getpid()})")
 
 
@@ -190,16 +209,76 @@ def _load_media_for_worker(
                     )
                 else:
                     items.append(loader(source))
-            except Exception as exc:  # noqa: BLE001 - re-raised with position context
+            except Exception as exc:  # re-raised with position context
                 raise MediaLoadError(f"failed to load {kind} position={position}: {source!r}") from exc
         loaded["audio" if kind == "audio" else f"{kind}s"] = items
     return loaded
+
+
+def _try_bundle_metadata(
+    text: str, refs: list[str], processor_kwargs: dict[str, Any], decoded: list[Image.Image] | None = None
+) -> tuple[list[int], dict[str, Any]] | None:
+    """Expand placeholders using image shapes, without running pixel transforms."""
+    processor = get_worker_processor()
+    image_processor = getattr(processor, "image_processor", None)
+    patch_size = getattr(image_processor, "patch_size", None)
+    config = _worker_multimodal_config
+    if (
+        config is None
+        or not callable(image_processor)
+        or not isinstance(patch_size, int)
+        or patch_size <= 0
+        or hasattr(processor, "media_processor")
+        or getattr(processor, "relax_uses_native_image_size", False)
+        or getattr(processor, "relax_image_mode_before_ipc", None)
+    ):
+        return None
+
+    alignment, min_pixels, max_pixels = image_resize_limits(patch_size, config)
+    if max_pixels < min_pixels:
+        return None
+    images = []
+    for index, ref in enumerate(refs):
+        size = decoded[index].size if decoded is not None else parse_bundle_image(ref).size
+        if size is None:
+            return None
+        width, height = size
+        if has_extreme_aspect_ratio(height, width):
+            return None  # Preserve processor-specific aspect ratio handling.
+        height, width = get_resize_height_width(None, height, width, alignment, max_pixels, min_pixels)
+        if min(height, width) <= 0:
+            return None
+        images.append(torch.empty((3, height, width), dtype=torch.uint8, device="meta"))
+
+    # Some processors expand the flat token list in place. Keep the original for pixel fallback.
+    if isinstance(processor_kwargs.get("input_ids"), list):
+        processor_kwargs = {**processor_kwargs, "input_ids": processor_kwargs["input_ids"].copy()}
+    output = processor(text=text, **adapt_processor_kwargs(processor, {"images": images}, processor_kwargs))
+    if not hasattr(output, "keys") or set(output) - {"input_ids", "attention_mask", "pixel_values", "image_grid_thw"}:
+        return None
+    pixels = output.get("pixel_values")
+    grid = output.get("image_grid_thw")
+    if (
+        not isinstance(pixels, torch.Tensor)
+        or not pixels.is_meta
+        or not isinstance(grid, torch.Tensor)
+        or grid.device.type != "cpu"
+        or grid.shape != (len(refs), 3)
+        or output.get("input_ids") is None
+        or getattr(output["input_ids"], "is_meta", False)
+    ):
+        return None
+    # Only CPU metadata can cross the worker boundary. Rank rebuild validates both shapes.
+    descriptor = build_image_ref_descriptor(refs, pixels, grid, HF_PROCESSOR_IMAGE_DESCRIPTOR_KIND)
+    return extract_processor_input_ids(output), {"image_grid_thw": grid, SFT_IMAGE_REFS_FIELD: descriptor}
 
 
 def process_sample_from_paths_in_worker(
     text: str,
     media_paths: dict[str, list[Any]],
     processor_kwargs: dict[str, Any],
+    *,
+    share_memory: bool = True,
 ) -> tuple[list[int], dict[str, Any] | None]:
     """``process_sample_in_worker`` with the media read inside the worker.
 
@@ -211,7 +290,27 @@ def process_sample_from_paths_in_worker(
         MediaLoadError: A referenced media file could not be read (the dataset
             maps this to its invalid-multimodal skip policy).
     """
-    media = _load_media_for_worker(media_paths, use_audio_in_video=processor_kwargs.get("use_audio_in_video", False))
+    media = None
+    if SFT_BUNDLE_IMAGE_STRATEGY in processor_kwargs:
+        processor_kwargs = processor_kwargs.copy()
+        if processor_kwargs.pop(SFT_BUNDLE_IMAGE_STRATEGY) == "skip":
+            media = _load_media_for_worker(media_paths)
+        # A failed shape-only call does not make the sample invalid. The full
+        # processor below remains authoritative for the dataset's error policy.
+        try:
+            metadata = _try_bundle_metadata(
+                text, media_paths["image"], processor_kwargs, media["images"] if media else None
+            )
+        except Exception as exc:
+            logger.debug("Retrying with decoded bundle images: %s", type(exc).__name__)
+        else:
+            if metadata is not None:
+                return metadata
+
+    if media is None:
+        media = _load_media_for_worker(
+            media_paths, use_audio_in_video=processor_kwargs.get("use_audio_in_video", False)
+        )
     if "images" in media:
         # Array IPC discards palettes and CMYK mode. Convert before dropping PIL metadata.
         image_mode = getattr(get_worker_processor(), "relax_image_mode_before_ipc", None)
@@ -233,12 +332,12 @@ def process_sample_from_paths_in_worker(
                 "do_resize": False,
             },
         }
-    prompt_ids, train_inputs = process_sample_in_worker(text, media, processor_kwargs)
+    prompt_ids, train_inputs = process_sample_in_worker(text, media, processor_kwargs, share_memory=share_memory)
     if train_inputs is not None:
         processor = get_worker_processor()
-        train_inputs[SFT_HF_IMAGE_REBUILD_SUPPORTED] = getattr(
-            processor, "image_processor", None
-        ) is not None and not hasattr(processor, "media_processor")
+        train_inputs[SFT_HF_IMAGE_REBUILD_SUPPORTED] = callable(
+            getattr(processor, "image_processor", None)
+        ) and not hasattr(processor, "media_processor")
     return prompt_ids, train_inputs
 
 
@@ -268,19 +367,22 @@ def process_sample_in_worker(
     text: str,
     multimodal_inputs: dict,
     processor_kwargs: dict[str, Any],
+    *,
+    share_memory: bool = True,
 ) -> tuple[list[int], dict[str, torch.Tensor] | None]:
     """Run the HuggingFace processor in a worker process.
 
-    Restores input types (numpy → PIL for images), runs the processor, then places
-    output tensors in shared memory for zero-copy return to the main process.
+    By default the output is ready for IPC. Whole-row workers first drop
+    rebuildable pixels and let torch share only the tensors they return.
 
     Args:
         text: The prompt text to process.
         multimodal_inputs: Dict prepared by prepare_mm_inputs_for_ipc().
         processor_kwargs: Extra kwargs forwarded to the processor (e.g. use_audio_in_video).
+        share_memory: Prepare outputs for immediate transfer to another process.
 
     Returns:
-        (prompt_ids, mm_train_inputs) where mm_train_inputs tensors are in shared memory.
+        (prompt_ids, mm_train_inputs) with the requested storage policy.
 
     Raises:
         RuntimeError: If processor execution fails, with original error details preserved.
@@ -306,11 +408,7 @@ def process_sample_in_worker(
             adapted = adapt_processor_kwargs(_worker_processor, restored, processor_kwargs)
             processor_output = _worker_processor(text=text, **adapted)
 
-        prompt_ids = processor_output["input_ids"][0]
-        # K2.x adapt_processor_kwargs forces return_tensors="pt", so
-        # input_ids is a 1D Tensor; downstream sample.tokens contract is list[int].
-        if isinstance(prompt_ids, torch.Tensor):
-            prompt_ids = prompt_ids.tolist()
+        prompt_ids = extract_processor_input_ids(processor_output)
 
         mm_train_inputs = {}
         for k, v in processor_output.items():
@@ -323,9 +421,8 @@ def process_sample_in_worker(
                     v = image_pixels_for_ipc(_worker_processor, v)
                 elif k in _BF16_DOWNCAST_KEYS and v.dtype == torch.float32:
                     v = v.to(torch.bfloat16)
-                # Place in shared memory for zero-copy return via fd-based IPC.
-                # contiguous() is required: share_memory_() does not support non-contiguous storage.
-                mm_train_inputs[k] = v.contiguous().share_memory_()
+                v = v.contiguous()
+                mm_train_inputs[k] = v.share_memory_() if share_memory else v
 
         train_inputs = remap_mm_train_inputs(_worker_processor, mm_train_inputs or None)
         if kimi_request is None:
@@ -384,19 +481,31 @@ class ProcessorPool:
             pool_size = min(16, os.cpu_count() or 8)
 
         ctx = mp.get_context("spawn")
+        self._setup_lock = threading.Lock()
+        self._setup: list[Callable[[], None]] | None = []
         self._pool = ProcessPoolExecutor(
             max_workers=pool_size,
             mp_context=ctx,
             initializer=_init_worker,
-            initargs=(model_path, trust_remote_code, multimodal_config),
+            initargs=(model_path, trust_remote_code, multimodal_config, self._setup),
         )
         self._pool_size = pool_size
         logger.info(f"ProcessorPool created with {pool_size} workers (spawn context)")
+
+    def try_bind_worker(self, setup: Callable[[], None]) -> bool:
+        """Bind one dataset before any worker starts. Shared or warm pools keep their existing setup."""
+        with self._setup_lock:
+            if self._setup is None or self._setup:
+                return False
+            self._setup.append(setup)
+            return True
 
     @property
     def executor(self) -> ProcessPoolExecutor:
         """The underlying ProcessPoolExecutor, for use with
         loop.run_in_executor()."""
+        with self._setup_lock:
+            self._setup = None  # The executor retains the original setup list in initargs.
         return self._pool
 
     def shutdown(self, wait: bool = True) -> None:

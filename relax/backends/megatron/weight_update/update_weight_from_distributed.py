@@ -5,6 +5,7 @@ import time
 from argparse import Namespace
 from collections.abc import Callable, Mapping, Sequence
 from datetime import timedelta
+from itertools import chain
 
 import ray
 import torch
@@ -181,8 +182,7 @@ class UpdateWeightFromDistributed:
         buffer_size: int,
         pbar: tqdm | None = None,
     ) -> int | None:
-        """
-        Non-expert: gather TP → rm pad → HF → buffer (flush if full). All gather, PP source buffers.
+        """Non-expert: gather TP → rm pad → HF → buffer (flush if full). All gather, PP source buffers.
         Returns updated bytes on source, None on non-source.
         """
         param = all_gather_param(self.args, name, param)
@@ -205,9 +205,7 @@ class UpdateWeightFromDistributed:
         buffer_size: int,
         pbar: tqdm | None = None,
     ) -> int:
-        """
-        Expert: gather TP → rm pad → buffer. EP gather + HF deferred. Threshold × EP size.
-        """
+        """Expert: gather TP → rm pad → buffer. EP gather + HF deferred. Threshold × EP size."""
         param = all_gather_param(self.args, name, param)
 
         param_size = param.numel() * param.element_size()
@@ -253,9 +251,8 @@ class UpdateWeightFromDistributed:
         if not self._is_pp_src_rank:
             return
 
-        all_gathered_params = sum(all_gathered_params, [])
         converted_hf_tensors = []
-        for name, param in all_gathered_params:
+        for name, param in chain.from_iterable(all_gathered_params):
             converted_hf_tensors += convert_to_hf(self.args, self.model_name, name, param, self.quantization_config)
 
         self._update_bucket_weights_from_distributed(converted_hf_tensors, pbar)
@@ -291,6 +288,9 @@ def connect_rollout_engines_from_distributed(
     rollout_engines: Sequence[ActorHandle],
     engine_gpu_counts: Sequence[int] | None = None,
     max_retries: int = 3,
+    *,
+    timeout_secs: float | None = None,
+    remember_group: Callable[[dist.ProcessGroup], None] | None = None,
 ) -> dist.ProcessGroup:
     """Create NCCL group: training rank 0 + all engine GPUs. Blocks until
     joined.
@@ -312,10 +312,12 @@ def connect_rollout_engines_from_distributed(
     last_error = None
     dist_backend = device_utils.get_dist_backend()
     for attempt in range(1, max_retries + 1):
+        started_at = time.monotonic()
         with socket.socket() as sock:
             sock.bind(("", 0))
             master_port = sock.getsockname()[1]
 
+        timeout_args = {"timeout": timeout_secs} if timeout_secs is not None else {}
         refs = [
             engine.init_weights_update_group.remote(
                 master_address,
@@ -324,6 +326,7 @@ def connect_rollout_engines_from_distributed(
                 world_size,
                 group_name,
                 backend=dist_backend,
+                **timeout_args,
             )
             for i, engine in enumerate(rollout_engines)
         ]
@@ -334,9 +337,20 @@ def connect_rollout_engines_from_distributed(
                 world_size=world_size,
                 rank=0,
                 group_name=group_name,
-                timeout=timedelta(minutes=args.distributed_timeout_minutes),
+                timeout=(
+                    timedelta(minutes=args.distributed_timeout_minutes)
+                    if timeout_secs is None
+                    else timedelta(seconds=timeout_secs)
+                ),
             )
-            ray.get(refs)
+            if remember_group is not None:
+                remember_group(model_update_groups)
+            if timeout_secs is None:
+                ray.get(refs)
+            else:
+                acknowledgments = ray.get(refs, timeout=max(0, timeout_secs - (time.monotonic() - started_at)))
+                if any(not isinstance(ack, dict) or ack.get("success") is not True for ack in acknowledgments):
+                    raise RuntimeError("Rollout receiver did not acknowledge creation of the NCCL group")
             return model_update_groups
         except Exception as e:
             last_error = e
@@ -354,11 +368,33 @@ def connect_rollout_engines_from_distributed(
     raise RuntimeError(f"Failed to connect rollout engines after {max_retries} attempts") from last_error
 
 
-def disconnect_rollout_engines_from_distributed(args, group_name, model_update_groups, rollout_engines):
+def disconnect_rollout_engines_from_distributed(
+    args,
+    group_name,
+    model_update_groups,
+    rollout_engines,
+    *,
+    strict: bool = False,
+    on_local_destroy: Callable[[], None] | None = None,
+):
     """Destroy NCCL on training and engines."""
-    refs = [engine.destroy_weights_update_group.remote(group_name) for engine in rollout_engines]
+    kwargs = {"strict": True} if strict else {}
+    refs = [engine.destroy_weights_update_group.remote(group_name, **kwargs) for engine in rollout_engines]
     dist.destroy_process_group(model_update_groups)
-    ray.get(refs)
+    if on_local_destroy is not None:
+        on_local_destroy()
+    if strict:
+        # A dead receiver has no group left to destroy. Still require every live peer's acknowledgment.
+        deadline = time.monotonic() + 35
+        for ref in refs:
+            try:
+                result = ray.get(ref, timeout=max(0, deadline - time.monotonic()))
+            except ray.exceptions.ActorDiedError:
+                continue
+            if not isinstance(result, dict) or result.get("success") is not True:
+                raise RuntimeError(f"Engine did not acknowledge destruction of weight-update group {group_name}")
+    else:
+        ray.get(refs)
     # Wait for NCCL socket ports to be released by the OS
     time.sleep(2.0)
 
@@ -369,8 +405,11 @@ def update_weights_from_distributed(
     weight_version: int,
     rollout_engines: Sequence[ActorHandle],
     converted_named_tensors: Sequence[tuple[str, torch.Tensor]],
+    *,
+    timeout_secs: float | None = None,
 ) -> list[ObjectRef]:
     """Send metadata (Ray), broadcast tensors (NCCL rank 0 → engines)."""
+    timeout_args = {"timeout": timeout_secs} if timeout_secs is not None else {}
     refs = [
         engine.update_weights_from_distributed.remote(
             names=[name for name, _ in converted_named_tensors],
@@ -378,6 +417,7 @@ def update_weights_from_distributed(
             shapes=[param.shape for _, param in converted_named_tensors],
             group_name=group_name,
             weight_version=str(weight_version),
+            **timeout_args,
         )
         for engine in rollout_engines
     ]

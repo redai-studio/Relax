@@ -59,10 +59,9 @@ make docs-preview
 
 ## 需要帮助？
 
-- 📖 [完整文档指南](../DOCS_GUIDE.md)
+- 📖 [完整文档指南](./README.md)
 - 📋 [快速参考](./QUICK_REFERENCE.md)
 - 📊 [部署总结](./DEPLOYMENT_SUMMARY.md)
-- ✅ [完成报告](../DOCUMENTATION_COMPLETE.md)
 
 ## 文档结构
 

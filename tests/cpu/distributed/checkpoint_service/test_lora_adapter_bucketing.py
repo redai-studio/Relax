@@ -16,15 +16,7 @@ receiving engine by the full adapter size.
 
 import random
 
-import pytest
-
-
-# DeviceDirectBackend imports megatron.core at module level; skip on CPU-only checkouts.
-pytest.importorskip("megatron.core")
-
-from relax.distributed.checkpoint_service.backends.device_direct import (  # noqa: E402
-    bucket_tensor_counts,
-)
+from relax.distributed.checkpoint_service.backends.device_direct import bucket_tensor_counts
 
 
 class TestBucketTensorCounts:

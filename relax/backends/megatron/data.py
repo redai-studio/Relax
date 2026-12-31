@@ -523,6 +523,12 @@ def get_batch(
         data_iterator: Iterator providing micro-batch data.
         keys: List of keys to fetch from the iterator.
         pad_multiplier: Multiplier for padding size calculation (default: 128).
+        qkv_format: Attention layout, either packed sequences ("thd") or padded batch rows ("bshd").
+        allgather_cp: Give each CP rank a contiguous slice of the packed stream or of each batch row.
+        is_vl_model: Request unsplit inputs for vision-language models even on text-only batches.
+        pack_device: Device on which to prepack the batch. Defaults to the input tokens' device.
+        model_chunk: Pipeline chunk used to identify the output stage for sampling replay
+            and to bind replayed multimodal embeddings.
 
     Returns a dict including:
     - "tokens": torch.LongTensor of shape [1, T_padded] on the current CUDA device
@@ -530,7 +536,6 @@ def get_batch(
     - "packed_seq_params": PackedSeqParams with T-H-D settings (cu_seqlens on CUDA, dtype=int)
     Plus any other requested keys forwarded from the iterator.
     """
-
     assert "tokens" in keys
     sampling_reference = False
     if "rollout_sampling_mask_ids" in keys and get_args().use_rollout_sampling_replay:
@@ -555,7 +560,11 @@ def get_batch(
             replay_mm = not uses_native_vision()
             if replay_mm and "rollout_replay_refs" not in keys:
                 keys = (*keys, "rollout_replay_refs")
+            if replay_mm and "mm_replay_positions" in data_iterator.rollout_data:
+                keys = (*keys, "mm_replay_positions")
         extra_keys = []
+        if "response_indices" in data_iterator.rollout_data:
+            extra_keys.append("response_indices")
         if "mimo_cp_image_rows" in data_iterator.rollout_data:
             extra_keys.append("mimo_cp_image_rows")
         if Envs.RELAX_SFT_SELECTIVE_LOGITS:
@@ -995,17 +1004,14 @@ def get_batch(
         # Empty media slots on a vision-language model still count as text.
         has_media = any(multimodal_train_inputs or ())
         media_allowed = not has_media or Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS
-        text_zigzag = not allgather_cp and not (has_media or replay_mm)
-        contiguous_output = (
-            allgather_cp
-            and not cp_output_is_zigzag
-            and getattr(packed_seq_params, "cp_partition_mode", None) == "contiguous"
-        )
+        # Bridge can return document-wise zigzag rows even with allgather attention.
+        use_zigzag = cp_output_is_zigzag or not allgather_cp
+        contiguous_output = not use_zigzag and getattr(packed_seq_params, "cp_partition_mode", None) == "contiguous"
 
         if cp_size == 1:
             if media_allowed:
                 prepare_selective_logits(batch, args, packed_on_cpu=packed_on_cpu)
-        elif global_packed_thd_cp or text_zigzag:
+        elif global_packed_thd_cp or (use_zigzag and media_allowed and not replay_mm):
             prepare_selective_logits_zigzag(batch, args, cp_size, cp_rank, packed_on_cpu=packed_on_cpu)
         elif contiguous_output and media_allowed and not (use_dynamic_context_parallel or mtp_enabled or replay_mm):
             prepare_selective_logits_contiguous(batch, cp_rank, cpu_response_masks)
@@ -1225,7 +1231,6 @@ def gather_log_data(
     step derived from `rollout_id` and batch sizes. Returns the reduced dict on
     the DP source rank; returns None on others.
     """
-
     if mpu.get_data_parallel_rank(with_context_parallel=True) == 0:
         dp_size = mpu.get_data_parallel_world_size(with_context_parallel=True)
 
@@ -1346,6 +1351,24 @@ class DataIterator:
         # A streamed microbatch already has its position in the enclosing stream.
         batch["micro_batch_index"] = self.rollout_data.get("micro_batch_index", micro_batch_index)
         return batch
+
+    def sort_forward_by_length(self, num_microbatches: Sequence[int]) -> None:
+        """Align long inputs across DP ranks without crossing optimizer step boundaries.
+
+        forward_only restores per-sample outputs using micro_batch_indices. The training
+        iterator is created independently and keeps its original order.
+        """
+        if self.micro_batch_size != 1 or self.micro_batch_indices is not None:
+            return
+        lengths = self.rollout_data["total_lengths"]
+        indices = []
+        start = 0
+        for count in num_microbatches:
+            order = sorted(range(start, start + count), key=lengths.__getitem__, reverse=True)
+            indices.extend([i] for i in order)
+            start += count
+        self.micro_batch_indices = indices
+        self.micro_batch_size = None
 
     def reset(self) -> "DataIterator":
         """Reset internal offset to the start and return self."""
@@ -1502,6 +1525,8 @@ def get_data_iterator(
     model: torch.nn.Module | Sequence[torch.nn.Module],
     rollout_data: RolloutBatch,
     max_tokens_per_gpu: int | None = None,
+    *,
+    packing_strategy: str | None = None,
 ) -> tuple[list[DataIterator], list[int]]:
     """Create iterators and a micro-batch schedule for a rollout step.
 
@@ -1661,7 +1686,7 @@ def get_data_iterator(
         micro_batch_token_capacity = _get_micro_batch_token_capacity(args, _max_tokens, cp_size)
         # calculate the number of mirobatches for each step
         samples = rollout_data["total_lengths"]
-        packing_strategy = args.sft_packing_strategy
+        packing_strategy = packing_strategy or args.sft_packing_strategy
         assert len(samples) == num_local_samples
         # Bridge pads each THD document before CP splitting, including text-only
         # batches of VL models. Plan with those physical lengths as well.
@@ -1828,6 +1853,9 @@ def log_rollout_data(
                 "tokens",
                 "multimodal_train_inputs",
                 "loss_masks",
+                "response_indices",
+                "mm_replay_positions",
+                "mm_replay_tokens_cpu",
                 "sample_indices",
                 "dataset_ids",
                 "sft_metric_groups",
@@ -2134,7 +2162,7 @@ def move_tensors_to_device(data: Any, device: torch.device, *, non_blocking: boo
         # Sampling replay also selects CSR rows on CPU before building its GPU mask.
         return {
             k: v
-            if k in ("grid_thws", *SAMPLING_MASK_FIELDS)
+            if k in ("grid_thws", "mm_replay_tokens_cpu", *SAMPLING_MASK_FIELDS)
             else move_tensors_to_device(v, device, non_blocking=non_blocking)
             for k, v in data.items()
         }

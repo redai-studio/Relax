@@ -1,8 +1,8 @@
 diff --git a/hyper_multicore/modules/mega_moe/workspace.py b/hyper_multicore/modules/mega_moe/workspace.py
-index ba2bc62..d2d2708 100644
+index d6a4fc7..68cc266 100644
 --- a/hyper_multicore/modules/mega_moe/workspace.py
 +++ b/hyper_multicore/modules/mega_moe/workspace.py
-@@ -381,6 +381,9 @@ class MegaMoeWorkspace:
+@@ -424,6 +424,9 @@ class MegaMoeWorkspace:
  
          # Initialize the persistent generation before any peer can signal it.
          events[self.event_counter_bytes:].zero_()

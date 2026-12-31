@@ -6,7 +6,6 @@ import itertools
 import threading
 import time
 from dataclasses import asdict, replace
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -405,27 +404,23 @@ def test_sender_never_replaces_unconfirmed_request_and_queue_stays_bounded(monke
 
 @pytest.mark.parametrize("failure", ["creation", "enqueue"])
 def test_ordinary_component_calls_start_no_sender_and_observer_failure_keeps_exception(monkeypatch, failure):
-    import ast
-
+    from relax.components.actor import Actor
     from relax.utils.fault_events import receipts
 
-    ROOT = Path(__file__).resolve().parents[3]
-    source = ast.parse((ROOT / "relax/components/actor.py").read_text())
-    cls = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == "Actor")
-    fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "update_weights_fully_async")
-    ns = {}
-    module = ast.Module(body=ast.parse("from __future__ import annotations").body + [fn], type_ignores=[])
-    exec(compile(ast.fix_missing_locations(module), "Actor", "exec"), ns)
+    send = Actor.func_or_class.__mro__[1].update_weights_fully_async
     calls = []
+    observer_calls = []
     owner = SimpleNamespace(
+        healthy=object(),
         actor_model=SimpleNamespace(async_inference_call=lambda *a, **k: calls.append(k)),
         _recovery=SimpleNamespace(state=None, wait_for_maintenance=lambda refs: refs),
     )
-    ns[fn.name](owner)
+    send(owner)
     assert calls == [{"rollout_only": False, "actor_fwd_only": False}]
     assert not hasattr(owner, "_fault_receipt_sender")
 
     def broken_sender(*args):
+        observer_calls.append(args)
         raise RuntimeError("observer transport failed")
 
     def broken_worker(*args, **kwargs):
@@ -436,11 +431,19 @@ def test_ordinary_component_calls_start_no_sender_and_observer_failure_keeps_exc
     else:
         owner._fault_receipt_sender = SimpleNamespace(emit=broken_sender)
     token = {"run_id": new_id(), "recovery_id": new_id(), "recovery_generation": 1}
-    ns[fn.name](owner, recovery_token=token)
+    send(owner, recovery_token=token)
     assert len(calls) == 2
     owner.actor_model.async_inference_call = broken_worker
     with pytest.raises(ValueError, match="original worker error"):
-        ns[fn.name](owner, recovery_token=token)
+        send(owner, recovery_token=token)
+
+    if failure == "creation":
+        assert observer_calls == [(owner.healthy,), (owner.healthy,)]
+    else:
+        assert observer_calls == [
+            (token, "actor_send", "succeeded"),
+            (token, "actor_send", "failed"),
+        ]
 
 
 @pytest.mark.parametrize("field,value", [("token", {}), ("operation", "unknown"), ("outcome", True)])

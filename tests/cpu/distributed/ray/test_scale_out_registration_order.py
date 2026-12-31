@@ -4,21 +4,9 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, call, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
 
 import pytest
-
-from relax.core.node_group_affinity import maybe_pin_baseline_to_stable, with_control_plane_affinity
-
-
-try:
-    from relax.distributed.ray.rollout import EngineFinalizeResult, ScaleOutRequest, ScaleOutStatus
-    from relax.utils.scale_utils import ScaleOutFailure, ScaleOutFailureCategory
-
-    HAS_DEPS = True
-except ImportError:
-    HAS_DEPS = False
-
 from conftest import (
     AwaitableValue,
     create_test_manager,
@@ -28,8 +16,11 @@ from conftest import (
     make_rollout_server,
 )
 
-
-pytestmark = pytest.mark.skipif(not HAS_DEPS, reason="Missing ray/sglang dependencies")
+from relax.core.node_group_affinity import maybe_pin_baseline_to_stable, with_control_plane_affinity
+from relax.distributed.ray import rollout
+from relax.distributed.ray.rollout import EngineFinalizeResult, ScaleOutRequest, ScaleOutStatus
+from relax.utils.autoscaler.monitor import _categorize_scale_error
+from relax.utils.scale_utils import ScaleOutFailure, ScaleOutFailureCategory
 
 
 @pytest.mark.asyncio
@@ -71,7 +62,7 @@ async def test_ray_native_scale_out_requests_elastic_marker(
     request = ScaleOutRequest(request_id="test", num_replicas=2, timeout_secs=0, status=ScaleOutStatus.PENDING)
 
     with (
-        patch("relax.distributed.ray.rollout.device_utils.get_ray_accelerator_name", return_value="GPU"),
+        patch("relax.distributed.ray.placement_group.device_utils.get_ray_accelerator_name", return_value="GPU"),
         patch("relax.distributed.ray.rollout.ray.util.placement_group") as create_pg,
         patch("relax.distributed.ray.rollout.ray.util.remove_placement_group") as remove_pg,
     ):
@@ -107,6 +98,37 @@ async def test_weight_sync_failure_never_registers_engine_to_dcs():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("version_accepted", [True, False])
+async def test_native_scale_out_publishes_the_copied_seed_version(patch_async_helpers, version_accepted):
+    args = make_mock_args(scale_weight_sync_precheck=False)
+    seed = make_mock_engine(weight_version="17")
+    server = make_rollout_server(engine_groups=[make_engine_group(args=args, engines=[seed])])
+    manager = create_test_manager(args=args, servers={"default": server})
+    engine = make_mock_engine(weight_version="default")
+    group = make_engine_group(args=args, engines=[engine], is_scaled_out=True)
+    request = ScaleOutRequest(request_id="test", status=ScaleOutStatus.CREATING)
+
+    def publish(version):
+        engine.pause_generation.remote.assert_called_once()
+        engine.send_weights_to_remote_instance.remote.assert_called_once()
+        engine.continue_generation.remote.assert_not_called()
+        engine.register_to_router.remote.assert_not_called()
+        return AwaitableValue({"success": version_accepted})
+
+    engine.update_weight_version.remote.side_effect = publish
+    result = await manager._finalize_engine_group_registration(
+        request, server, engines=group.engines, engine_group=group
+    )
+    engine.update_weight_version.remote.assert_called_once_with("17")
+    assert result.success is version_accepted
+    assert engine.continue_generation.remote.called == version_accepted
+    assert engine.register_to_router.remote.called == version_accepted
+    assert (group in server.engine_groups) == version_accepted
+    if not version_accepted:
+        engine.register_dcs.remote.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_ray_native_finalizer_failure_rolls_back_precreated_group():
     manager = create_test_manager()
     server = make_rollout_server()
@@ -120,12 +142,13 @@ async def test_ray_native_finalizer_failure_rolls_back_precreated_group():
     manager._rollback_engines = AsyncMock()
 
     info_actor = MagicMock()
-    info_actor.get_ip_and_gpu_id.remote.return_value = AwaitableValue(("10.0.0.1", 0))
+    info_actor.get_gpu_placement.remote.return_value = AwaitableValue(("10.0.0.1", 0, "node-1"))
     info_actor_class = MagicMock()
     info_actor_class.options.return_value.remote.return_value = info_actor
 
     with (
         patch("relax.distributed.ray.rollout.EngineGroup", return_value=group),
+        patch("relax.distributed.ray.placement_group.InfoActor", info_actor_class),
         patch("relax.distributed.ray.rollout.ray.kill"),
     ):
         result = await manager._bring_up_single_replica(
@@ -133,11 +156,8 @@ async def test_ray_native_finalizer_failure_rolls_back_precreated_group():
             srv=server,
             pg=object(),
             replica_idx=0,
-            num_gpus=1,
             gpus_per_engine=1,
             engine_offset=1,
-            sort_key=lambda item: item,
-            InfoActor=info_actor_class,
         )
 
     assert result.success is False
@@ -165,12 +185,13 @@ async def test_ray_native_multinode_replica_allocates_one_slot_per_actor():
     manager._finalize_engine_group_registration = AsyncMock(return_value=EngineFinalizeResult(True, group=group))
 
     info_actor = MagicMock()
-    info_actor.get_ip_and_gpu_id.remote.return_value = AwaitableValue(("10.0.0.1", 0))
+    info_actor.get_gpu_placement.remote.return_value = AwaitableValue(("10.0.0.1", 0, "node-1"))
     info_actor_class = MagicMock()
     info_actor_class.options.return_value.remote.return_value = info_actor
 
     with (
         patch("relax.distributed.ray.rollout.EngineGroup", side_effect=capture_group),
+        patch("relax.distributed.ray.placement_group.InfoActor", info_actor_class),
         patch("relax.distributed.ray.rollout.ray.kill"),
     ):
         result = await manager._bring_up_single_replica(
@@ -178,11 +199,8 @@ async def test_ray_native_multinode_replica_allocates_one_slot_per_actor():
             srv=server,
             pg=object(),
             replica_idx=0,
-            num_gpus=16,
             gpus_per_engine=16,
             engine_offset=2,
-            sort_key=lambda item: item,
-            InfoActor=info_actor_class,
         )
 
     assert result.success is True
@@ -217,12 +235,13 @@ async def test_ray_native_scale_out_inherits_canonical_model_override():
     manager._rollback_engines = AsyncMock()
 
     info_actor = MagicMock()
-    info_actor.get_ip_and_gpu_id.remote.return_value = AwaitableValue(("192.0.2.2", 0))
+    info_actor.get_gpu_placement.remote.return_value = AwaitableValue(("192.0.2.2", 0, "node-1"))
     info_actor_class = MagicMock()
     info_actor_class.options.return_value.remote.return_value = info_actor
 
     with (
         patch("relax.distributed.ray.rollout.EngineGroup", return_value=group) as engine_group_cls,
+        patch("relax.distributed.ray.placement_group.InfoActor", info_actor_class),
         patch("relax.distributed.ray.rollout.ray.kill"),
     ):
         await manager._bring_up_single_replica(
@@ -230,11 +249,8 @@ async def test_ray_native_scale_out_inherits_canonical_model_override():
             srv=server,
             pg=object(),
             replica_idx=0,
-            num_gpus=1,
             gpus_per_engine=1,
             engine_offset=4,
-            sort_key=lambda item: item,
-            InfoActor=info_actor_class,
         )
 
     inherited = engine_group_cls.call_args.kwargs["sglang_overrides"]
@@ -270,8 +286,6 @@ async def test_finalize_propagates_precheck_root_cause_to_error_message():
     (e.g. NCCL wrong_type) all the way into ScaleOutRequest.error_message +
     failure_categories, so the monitor TUI can categorize it instead of showing
     a generic 'All N replicas failed'."""
-    from relax.utils.autoscaler.monitor import _categorize_scale_error
-
     manager = create_test_manager()
     engine = make_mock_engine()
     server = make_rollout_server()
@@ -314,8 +328,6 @@ async def test_finalize_propagates_precheck_root_cause_to_error_message():
 async def test_final_status_provision_timeout_is_categorizable():
     """A PG provision timeout reason must categorize as elastic node provision
     timeout (not the generic 'All N replicas failed')."""
-    from relax.utils.autoscaler.monitor import _categorize_scale_error
-
     manager = create_test_manager()
     server = make_rollout_server()
     request = ScaleOutRequest(request_id="test", num_replicas=2, status=ScaleOutStatus.CREATING)
@@ -334,8 +346,6 @@ async def test_engine_init_timeout_propagates_as_provision_timeout():
     """A wait_for timeout during engine init carries an empty message; the
     reason must still explicitly say 'timed out' + 'provision' so the monitor
     buckets it as an elastic-node provision timeout instead of 'other'."""
-    from relax.utils.autoscaler.monitor import _categorize_scale_error
-
     manager = create_test_manager()
     server = make_rollout_server()
     request = ScaleOutRequest(request_id="test", num_replicas=1, status=ScaleOutStatus.CREATING)
@@ -345,15 +355,16 @@ async def test_engine_init_timeout_propagates_as_provision_timeout():
     manager._rollback_engines = AsyncMock()
 
     info_actor = MagicMock()
-    info_actor.get_ip_and_gpu_id.remote.return_value = AwaitableValue(("10.0.0.1", 0))
+    info_actor.get_gpu_placement.remote.return_value = AwaitableValue(("10.0.0.1", 0, "node-1"))
     info_actor_class = MagicMock()
     info_actor_class.options.return_value.remote.return_value = info_actor
 
     async def _raise_timeout(*args, **kwargs):
-        raise asyncio.TimeoutError()
+        raise asyncio.TimeoutError
 
     with (
         patch("relax.distributed.ray.rollout.EngineGroup", return_value=group),
+        patch("relax.distributed.ray.placement_group.InfoActor", info_actor_class),
         patch("relax.distributed.ray.rollout.ray.kill"),
         patch("relax.distributed.ray.rollout.asyncio.wait_for", side_effect=_raise_timeout),
     ):
@@ -362,11 +373,8 @@ async def test_engine_init_timeout_propagates_as_provision_timeout():
             srv=server,
             pg=object(),
             replica_idx=0,
-            num_gpus=1,
             gpus_per_engine=1,
             engine_offset=1,
-            sort_key=lambda item: item,
-            InfoActor=info_actor_class,
         )
 
     assert result.success is False
@@ -386,8 +394,6 @@ async def test_external_outer_catch_does_not_leak_exception_args():
     """The outermost catch-all must surface only the exception *type* (never
     its args, which may carry addresses / secrets) and set a structured
     category."""
-    from unittest.mock import PropertyMock
-
     manager = create_test_manager()
     request = ScaleOutRequest(
         request_id="test", status=ScaleOutStatus.PENDING, model_name="default", engine_urls=["h:1"]
@@ -449,8 +455,6 @@ def test_error_message_is_bounded_and_scrubbed():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("autoscaler_enabled", [False, True])
 async def test_native_scale_out_monitor_only_cleans_registrations_for_elastic_jobs(monkeypatch, autoscaler_enabled):
-    from relax.distributed.ray import rollout
-
     args = make_mock_args(use_fault_tolerance=True, _relax_elastic_rollout_enabled=autoscaler_enabled)
     engine = make_mock_engine()
     group = make_engine_group(args=args, engines=[engine], is_scaled_out=True)

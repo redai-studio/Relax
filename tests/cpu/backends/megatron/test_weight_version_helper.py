@@ -6,13 +6,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-import pytest
-
-
-try:
-    from relax.distributed.checkpoint_service.backends import device_direct
-except (ImportError, AssertionError) as exc:
-    pytest.skip(f"relax weights management unavailable: {exc}", allow_module_level=True)
+from relax.distributed.checkpoint_service.backends import device_direct
 
 
 def test_published_version_joins_the_managed_sequence_not_attempts():

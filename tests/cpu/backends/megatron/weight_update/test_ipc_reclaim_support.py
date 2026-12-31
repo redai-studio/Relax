@@ -45,8 +45,6 @@ def test_validate_colocate_ipc_completion_requires_each_receivers_contract(offse
 
 @pytest.fixture
 def sync():
-    pytest.importorskip("megatron.core", reason="Weight sync requires Megatron Core", exc_type=ImportError)
-    pytest.importorskip("sglang.srt.utils", reason="Weight sync requires SGLang serialization", exc_type=ImportError)
     from relax.backends.megatron.weight_update import update_weight_from_tensor
 
     return update_weight_from_tensor
@@ -57,6 +55,7 @@ def local_actor(sync, monkeypatch):
     """Use production connection and update flow with local transport
     substitutes."""
     updater = sync.UpdateWeightFromTensor.__new__(sync.UpdateWeightFromTensor)
+    updater._model_update_groups = None
     updater.actor_weight_retention_requested = updater.actor_weight_retention_enabled = False
     updater.lora_enabled = updater._route_experts = False
     updater._ipc_placement = updater._ipc_gather_group = updater._ipc_gather_src = updater._ipc_engine = None

@@ -89,7 +89,7 @@ def test_archived_recipe_key_map_preserves_legacy_supervision_and_explicit_flags
         {"role": "tool_call", "content": '{"name":"lookup","arguments":{}}', "step_loss_mask": 0, "loss": True},
     ]
     original = deepcopy(raw)
-    mapped = streaming_module._apply_conversation_key_map(
+    mapped = streaming_module.apply_conversation_key_map(
         raw, {"tool_call": "assistant", "step_loss_mask": "legacy_step_loss_mask"}
     )
     messages = _canonicalize_messages(mapped, require_response=True)
@@ -380,12 +380,12 @@ class _FakeTokenizer:
         self,
         messages,
         *,
-        tools=None,  # noqa: ARG002
+        tools=None,
         tokenize=True,
-        return_tensors=None,  # noqa: ARG002
+        return_tensors=None,
         return_dict=False,
         return_assistant_tokens_mask=False,
-        **kwargs,  # noqa: ARG002
+        **kwargs,
     ):
         ids: list[int] = []
         masks: list[int] = []
@@ -1382,11 +1382,11 @@ def test_streaming_dataset_async_prefetch_waits_without_foreground_fallback(tmp_
             self.get_called = False
             self.get_cached_calls = 0
 
-        def get(self, idx: int):  # noqa: ARG002
+        def get(self, idx: int):
             self.get_called = True
             raise AssertionError("async prefetch path must not use synchronous fallback")
 
-        def get_cached(self, idx: int, *, record_miss: bool = True):  # noqa: ARG002
+        def get_cached(self, idx: int, *, record_miss: bool = True):
             self.get_cached_calls += 1
             if self.get_cached_calls == 1:
                 return False, None
@@ -1398,7 +1398,7 @@ def test_streaming_dataset_async_prefetch_waits_without_foreground_fallback(tmp_
                 source_idx=idx,
             )
 
-        def set_index_order(self, indices: list[int]) -> None:  # noqa: ARG002
+        def set_index_order(self, indices: list[int]) -> None:
             raise AssertionError("test should not re-prime prefetch")
 
         def stop(self) -> None:
@@ -1446,7 +1446,7 @@ def test_streaming_dataset_async_prefetch_rechecks_cache_after_worker_exit(tmp_p
         def __init__(self) -> None:
             self.get_cached_calls = 0
 
-        def get_cached(self, idx: int, *, record_miss: bool = True):  # noqa: ARG002
+        def get_cached(self, idx: int, *, record_miss: bool = True):
             self.get_cached_calls += 1
             if self.get_cached_calls == 1:
                 return False, None
@@ -1504,7 +1504,7 @@ def test_streaming_dataset_async_prefetch_reprimes_current_epoch_boundary_index(
         def set_index_order(self, indices: list[int]) -> None:
             self.index_orders.append(list(indices))
 
-        def get_cached(self, idx: int, *, record_miss: bool = True):  # noqa: ARG002
+        def get_cached(self, idx: int, *, record_miss: bool = True):
             return True, ProcessedSample(
                 tokens=torch.tensor([1], dtype=torch.long),
                 loss_mask=torch.tensor([1], dtype=torch.long),
@@ -1553,10 +1553,10 @@ def test_streaming_dataset_async_prefetch_raises_when_worker_exits(tmp_path: Pat
         cache_size = 0
         is_alive = False
 
-        def get_cached(self, idx: int, *, record_miss: bool = True):  # noqa: ARG002
+        def get_cached(self, idx: int, *, record_miss: bool = True):
             return False, None
 
-        def wait_for(self, idx: int, timeout: float | None = None):  # noqa: ARG002
+        def wait_for(self, idx: int, timeout: float | None = None):
             return False
 
         def stop(self) -> None:
@@ -1700,6 +1700,56 @@ def test_streaming_dataset_prefetch_and_inline_yield_same_samples(tmp_path: Path
     assert sorted(inline_order) == list(range(8))
 
 
+def test_process_prefetch_keeps_resumed_order_and_skip_policy(tmp_path: Path):
+    from relax.utils.data.processor_pool import ProcessorPool
+
+    # Local-only model directory. The producer tokenizer supplies the chat template.
+    (tmp_path / "config.json").write_text('{"model_type": "bert"}')
+    (tmp_path / "vocab.txt").write_text("[PAD]\n[UNK]\n[CLS]\n[SEP]\n[MASK]\n")
+    rows = [
+        {"messages": [{"role": "user", "content": "Q" * i}, {"role": "assistant", "content": "A"}]}
+        for i in range(1, 9)
+    ]
+    rows[3] = _invalid_image_url_rows()[0]
+    _write_jsonl(tmp_path / "a.jsonl", rows[:4])
+    _write_jsonl(tmp_path / "b.jsonl", rows[4:])
+    pool = ProcessorPool(str(tmp_path), pool_size=1)
+
+    def make_dataset():
+        return SFTStreamingDataset(
+            path=str(tmp_path),
+            prompt_key="messages",
+            tokenizer=_FakeTokenizer(),
+            processor_pool=pool,
+            multimodal_keys={"image": "images"},
+            image_preprocess_on_rank=True,
+            invalid_multimodal_strategy="skip",
+            prefetch_max_cached=4,
+            prefetch_num_workers=1,
+            prefetch_chunk_size=1,
+        )
+
+    first = make_dataset()
+    shared = make_dataset()
+    try:
+        assert first._process_prefetch and not shared._process_prefetch
+        for ds in (first, shared):
+            ds.shuffle(1, position=1)
+        actual, _ = asyncio.run(first.get_batch_async(6))
+        expected, _ = asyncio.run(shared.get_batch_async(6))
+        assert first._process_prefetch
+        assert len(actual) == len(expected) == 6
+        assert first.index_manager.position == shared.index_manager.position
+        for left, right in zip(actual, expected, strict=True):
+            assert left.source_idx == right.source_idx != 3
+            assert torch.equal(left.tokens, right.tokens)
+            assert torch.equal(left.loss_mask, right.loss_mask)
+    finally:
+        first.stop()
+        shared.stop()
+        pool.shutdown()
+
+
 # ----------------------------------------------------------------------
 # _expand_loss_mask_via_alignment
 # ----------------------------------------------------------------------
@@ -1767,10 +1817,11 @@ def test_gemma4_dataset_aligns_image_wrappers_and_disables_row_token_types(tmp_p
     )
     monkeypatch.setattr(
         streaming_module,
-        "render_with_loss_mask",
+        "render_for_training",
         lambda *args, **kwargs: (
             torch.tensor([1, 99, 2, 99, 3]),
             torch.tensor([0, 0, 1, 0, 1]),
+            None,
         ),
     )
     monkeypatch.setattr(streaming_module, "render_to_text", lambda *args, **kwargs: "rendered")
@@ -1844,8 +1895,8 @@ def test_minimax_dataset_masks_wrapped_images(tmp_path, monkeypatch, prefix, res
     )
     monkeypatch.setattr(
         streaming_module,
-        "render_with_loss_mask",
-        lambda *args, **kwargs: (short_ids, mask),
+        "render_for_training",
+        lambda *args, **kwargs: (short_ids, mask, None),
     )
     monkeypatch.setattr(streaming_module, "render_to_text", lambda *args, **kwargs: short_text)
     expanded = tokenizer(expanded_text, add_special_tokens=False)["input_ids"]
@@ -1928,6 +1979,84 @@ def test_gemma4_real_processor_image_expansion_aligns_without_token_types():
     )
     assert output.sum() == 1
     assert expanded["input_ids"][0][output.bool()].tolist() == [tokenizer.convert_tokens_to_ids("A")]
+
+
+def test_qwen4_mapped_null_supervision_preserves_explicit_flags(tmp_path, monkeypatch):
+    monkeypatch.setattr(streaming_module, "qwen4_chat_encoder", lambda tokenizer: _FakeTokenizer)
+    path = tmp_path / "mapped.jsonl"
+    row = {
+        "messages": [
+            {"role": "user", "content": "Q"},
+            {"role": "assistant", "content": "A", "supervise": None, "loss": None},
+            {"role": "assistant", "content": "B", "supervise": False, "loss": True},
+            {"role": "assistant", "content": "C", "supervise": None, "loss": 0},
+            {"role": "assistant", "content": "D", "supervise": True},
+        ],
+        "message_loss_mask": None,
+    }
+    _write_jsonl(path, [row])
+    dataset = SFTStreamingDataset(
+        str(path),
+        tokenizer=_FakeTokenizer(),
+        prompt_key="messages",
+        conversation_key_map={"supervise": "learn"},
+        prefetch_max_cached=0,
+    )
+    sample = dataset.get_canonical_sample(0)
+    assert [message.learn for message in sample.messages] == [False, True, False, False, True]
+
+
+@pytest.mark.parametrize(("field", "excluded"), [("learn", False), ("loss", False), ("step_loss_mask", 0)])
+def test_streaming_parquet_preserves_native_and_aliased_supervision(tmp_path, monkeypatch, field, excluded):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    monkeypatch.setattr(streaming_module, "qwen4_chat_encoder", lambda tokenizer: _FakeTokenizer)
+    path = tmp_path / "mixed.parquet"
+    messages = [
+        {"role": "user", "content": "Q"},
+        {"role": "assistant", "content": "A", field: excluded},
+        {"role": "assistant", "content": "B", "supervise": excluded},
+        {"role": "assistant", "content": "C"},
+    ]
+    pq.write_table(pa.Table.from_pylist([{"messages": messages}]), path)
+    dataset = SFTStreamingDataset(
+        str(path),
+        tokenizer=_FakeTokenizer(),
+        prompt_key="messages",
+        conversation_key_map={"supervise": field},
+        prefetch_max_cached=0,
+    )
+    sample = dataset.get_canonical_sample(0)
+    assert [message.learn for message in sample.messages] == [False, False, False, True]
+
+
+@pytest.mark.parametrize(
+    ("strategy", "mask"),
+    [
+        ("truncate_right", [0, 0, 0, 0, 1, 1]),
+        ("truncate_left", [0, 0, 1, 0, 0, 0]),
+        ("skip", [0, 0, 0, 0, 0, 0]),
+    ],
+)
+def test_qwen4_checks_next_token_targets_after_oversize_policy(tmp_path, monkeypatch, strategy, mask):
+    path = tmp_path / "oversize.jsonl"
+    _write_jsonl(path, [{"input": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A"}]}])
+    # Supply the checkpoint tokenizer's output at the renderer boundary.
+    monkeypatch.setattr(streaming_module, "qwen4_chat_encoder", lambda tokenizer: _FakeTokenizer)
+    monkeypatch.setattr(
+        streaming_module,
+        "render_for_training",
+        lambda *args, **kwargs: (torch.arange(len(mask)), torch.tensor(mask), None),
+    )
+    dataset = SFTStreamingDataset(
+        str(path), tokenizer=_FakeTokenizer(), capacity=4, oversize_strategy=strategy, prefetch_max_cached=0
+    )
+    if strategy == "skip":
+        assert dataset._process_one(0) is None
+    else:
+        with pytest.raises(ValueError, match="no supervised assistant tokens"):
+            dataset._process_one(0)
 
 
 def test_message_loss_mask_preserves_selected_assistant_round(tmp_path):
@@ -2276,7 +2405,7 @@ def test_tool_json_normalization_reaches_chat_template_without_mutating_row(enco
         ],
     }
     original = deepcopy(row)
-    sample = streaming_module._build_canonical_sample_from_row(
+    sample = streaming_module.build_canonical_sample_from_row(
         row,
         row_index=0,
         prompt_key="messages",
@@ -2451,3 +2580,67 @@ def test_canonicalize_flat_tool_call_rejects_invalid_arguments(arguments, error_
 
     with pytest.raises(error_type, match=message):
         _canonicalize_messages(raw, require_response=True)
+
+
+@pytest.mark.parametrize("prefetch", [0, 8])
+def test_mix_chat_and_raw_text_without_template_leakage(tmp_path, prefetch):
+    class Tokenizer(_FakeTokenizer):
+        eos_token_id = 0
+
+        def encode(self, text, *, add_special_tokens):
+            assert add_special_tokens
+            return list(map(ord, text))
+
+    messages = [
+        {"role": "user", "content": "Q"},
+        {"role": "assistant", "content": "A"},
+        {"role": "user", "content": "Q2"},
+        {"role": "assistant", "content": "OK"},
+    ]
+    _write_jsonl(tmp_path / "chat.jsonl", [{"messages": messages}])
+    _write_jsonl(tmp_path / "docs.jsonl", [{"text": " x\n"}, {"text": "Z\0"}])
+    config = tmp_path / "mix.yaml"
+    config.write_text(
+        "datasets:\n  chat: {path: chat.jsonl, weight: 1}\n  docs: {path: docs.jsonl, weight: 2, format: raw_text}\n"
+    )
+    ds = SFTStreamingDataset(str(config), tokenizer=Tokenizer(), prompt_key="messages", prefetch_max_cached=prefetch)
+    try:
+        ds.shuffle(0)
+        rows, _ = ds.get_batch(3)
+        chat, doc, eos = sorted(rows, key=lambda row: row.source_idx)
+        assert [chat.dataset_id, doc.dataset_id, eos.dataset_id] == [0, 1, 1]
+        assert chat.loss_mask.tolist() == [0, 1, 0, 0, 1, 1]
+        assert doc.tokens.tolist() == [32, 120, 10, 0]
+        assert doc.loss_mask.tolist() == [1, 1, 1, 1]
+        assert eos.tokens.tolist() == [90, 0]
+        assert eos.loss_mask.tolist() == [1, 1]
+        assert [row.source_idx for row in ds.get_batch_by_indices([2, 0, 1])] == [2, 0, 1]
+    finally:
+        ds.stop()
+
+
+def test_raw_text_mixture_obeys_cpt_capacity_and_rejects_images(tmp_path):
+    from relax.engine.sft.dataset.preference import PreferenceStreamingDataset
+
+    from .test_cpt import TextTokenizer
+
+    _write_jsonl(tmp_path / "docs.jsonl", [{"text": "ab"}, {"text": "x", "images": ["x.png"]}])
+    config = tmp_path / "mix.yaml"
+    config.write_text("datasets:\n  docs: {path: docs.jsonl, format: raw_text}\n")
+    ds = SFTStreamingDataset(
+        str(config),
+        tokenizer=TextTokenizer(),
+        prompt_key="messages",
+        multimodal_keys={"image": "images"},
+        apply_chat_template_kwargs={"hy4_opensearch_vl": True},
+        capacity=3,
+        oversize_strategy="skip",
+        prefetch_max_cached=0,
+    )
+    assert ds.get_batch_in_order(0, 1)[0].tokens.tolist() == [97, 98, 0]
+    with pytest.raises(ValueError, match="text-only CPT"):
+        ds.get_batch_in_order(1, 1)
+    with pytest.raises(ValueError, match="Preference training"):
+        PreferenceStreamingDataset(path=str(config), prefetch_max_cached=0)
+    with pytest.raises(ValueError, match="causal LM SFT"):
+        SFTStreamingDataset(str(config), training_mode="cpt", prefetch_max_cached=0)

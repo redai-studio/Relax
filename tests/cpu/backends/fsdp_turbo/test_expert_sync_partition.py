@@ -25,19 +25,14 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.tensor import DTensor
+from torch.distributed.tensor.placement_types import Shard
 
-from tests.cpu.backends.fsdp_turbo.test_weight_update import _load_module
-
-
-torch = pytest.importorskip("torch")
-import torch.distributed as dist  # noqa: E402
-import torch.multiprocessing as mp  # noqa: E402
-from torch.distributed.device_mesh import DeviceMesh  # noqa: E402
-from torch.distributed.tensor import DTensor  # noqa: E402
-from torch.distributed.tensor.placement_types import Shard  # noqa: E402
-
-
-wu = _load_module()
+from relax.backends.fsdp_turbo import weight_update as wu
 
 
 def _updater_args() -> SimpleNamespace:
