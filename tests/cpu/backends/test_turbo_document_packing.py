@@ -619,35 +619,35 @@ def test_packed_chunk_loss_accepts_mtp_with_ulysses(sft):
         validate_turbo_config(config, allow_cp=sft, native_cp=True)
 
 
-def test_indexer_compress_ratio_supports_dict_and_index_kpool():
+def test_indexer_compress_ratio_defaults_at_cp1_and_requires_explicit_at_cp_gt_1():
     from relax.backends.fsdp_turbo.packed_sft import indexer_compress_ratio
 
-    assert indexer_compress_ratio({"indexer_compress_ratio": 4}) == 4
-    assert indexer_compress_ratio({"index_kpool": 8}) == 8
-    assert indexer_compress_ratio(SimpleNamespace(indexer_compress_ratio=2)) == 2
-    assert indexer_compress_ratio(SimpleNamespace(index_kpool=4)) == 4
-    with pytest.raises(KeyError):
-        indexer_compress_ratio({})
-    with pytest.raises(AttributeError):
-        indexer_compress_ratio(SimpleNamespace())
+    assert indexer_compress_ratio({"indexer_compress_ratio": 4}, cp_size=1) == 4
+    assert indexer_compress_ratio({"indexer_compress_ratio": 4}, cp_size=2) == 4
+    assert indexer_compress_ratio(SimpleNamespace(indexer_compress_ratio=2), cp_size=2) == 2
+    assert indexer_compress_ratio({}, cp_size=1) == 1
+    assert indexer_compress_ratio(SimpleNamespace(), cp_size=1) == 1
+    with pytest.raises(ValueError, match="CP > 1 requires text_config.indexer_compress_ratio"):
+        indexer_compress_ratio({}, cp_size=2)
+    with pytest.raises(ValueError, match="CP > 1 requires text_config.indexer_compress_ratio"):
+        indexer_compress_ratio(SimpleNamespace(), cp_size=2)
 
 
 def test_glm5_packed_attention_wrappers_isolate_documents_and_shared_topk():
-    from relax.backends.fsdp_turbo.packed_model import (
-        _glm5_dsa_forward,
-        _glm5_linear_attn_forward,
-        install_packing,
-        prepare_packing,
-    )
+    from relax.backends.fsdp_turbo.models.glm5_next import glm5_next_packed_token_nll, install_glm5_next_packing
+    from relax.backends.fsdp_turbo.models.glm5_next.packing import _glm5_dsa_forward, _glm5_linear_attn_forward
+    from relax.backends.fsdp_turbo.packed_model import install_packing, prepare_packing
     from relax.backends.fsdp_turbo.sft_options import SFTModelOptions, set_sft_model_options
 
     class _LinearAttn(nn.Module):
         def __init__(self):
             super().__init__()
             self.seen_cu_seqlens = []
+            self.seen_cu_tensors = []
 
         def forward(self, hidden_states, cache_params=None, attention_mask=None, cu_seqlens=None, **kwargs):
             self.seen_cu_seqlens.append(None if cu_seqlens is None else cu_seqlens.tolist())
+            self.seen_cu_tensors.append(cu_seqlens)
             return hidden_states * 2.0
 
     class _DsaAttn(nn.Module):
@@ -682,19 +682,27 @@ def test_glm5_packed_attention_wrappers_isolate_documents_and_shared_topk():
             return out, topk
 
     layer0 = _Layer("linear_attention")
+    layer0_b = _Layer("linear_attention")
     layer1 = _Layer("deepseek_sparse_attention", emit_topk=True)
     layer2 = _Layer("deepseek_sparse_attention", emit_topk=False)
     model = SimpleNamespace(
         config=SimpleNamespace(model_type="glm5_next"),
-        model=SimpleNamespace(language_model=SimpleNamespace(layers=[layer0, layer1, layer2])),
+        model=SimpleNamespace(language_model=SimpleNamespace(layers=[layer0, layer0_b, layer1, layer2])),
     )
-    set_sft_model_options(model, SFTModelOptions(use_supervised_projection=True))
+    set_sft_model_options(
+        model,
+        SFTModelOptions(
+            use_supervised_projection=True,
+            packed_token_nll=glm5_next_packed_token_nll,
+            install_packing=install_glm5_next_packing,
+        ),
+    )
     config = SimpleNamespace(
         distributed=SimpleNamespace(tensor_parallel_size=1, ulysses_parallel_size=1),
         memory=SimpleNamespace(chunk_loss=False),
         relax_performance=PerformanceConfig(use_packing=True),
     )
-    args = SimpleNamespace(loss_type="sft", micro_batch_size=1, calculate_per_token_loss=True)
+    args = SimpleNamespace(loss_type="sft", micro_batch_size=1, calculate_per_token_loss=True, context_parallel_size=1)
     turbo = SimpleNamespace(model=model, config=config)
 
     with pytest.raises(RuntimeError, match="before activation checkpoint wrapping"):
@@ -709,6 +717,13 @@ def test_glm5_packed_attention_wrappers_isolate_documents_and_shared_topk():
         bad_cfg = copy.deepcopy(config)
         bad_cfg.distributed.ulysses_parallel_size = 2
         install_packing(SimpleNamespace(model=model, config=bad_cfg), args)
+    with pytest.raises(ValueError, match="TP=CP=1"):
+        install_packing(
+            turbo,
+            SimpleNamespace(
+                loss_type="sft", micro_batch_size=1, calculate_per_token_loss=True, context_parallel_size=2
+            ),
+        )
 
     install_packing(turbo, args)
     layout = DocumentLayout((3, 5), cp_size=1, cp_rank=0, compress_ratio=1)
@@ -716,8 +731,12 @@ def test_glm5_packed_attention_wrappers_isolate_documents_and_shared_topk():
     pos = torch.arange(8).unsqueeze(0)
 
     h0, _ = layer0(x, sft_packing_layout=layout)
+    h0_b, _ = layer0_b(h0, sft_packing_layout=layout)
     assert layer0.self_attn.seen_cu_seqlens == [[0, 3, 8]]
-    h1, topk = layer1(h0, position_ids=pos, sft_packing_layout=layout)
+    assert layer0_b.self_attn.seen_cu_seqlens == [[0, 3, 8]]
+    # Same pack reuses cached cu_seqlens tensor across KDA layers instead of recreating per layer.
+    assert layer0.self_attn.seen_cu_tensors[0] is layer0_b.self_attn.seen_cu_tensors[0]
+    h1, topk = layer1(h0_b, position_ids=pos, sft_packing_layout=layout)
     h2, _ = layer2(h1, position_ids=pos, prev_topk_indices=topk, sft_packing_layout=layout)
     assert layer1.self_attn.seen_pos == [[[0, 1, 2]], [[0, 1, 2, 3, 4]]]
     assert layer2.self_attn.seen_prev_topk == [
@@ -729,7 +748,7 @@ def test_glm5_packed_attention_wrappers_isolate_documents_and_shared_topk():
     ref_x = x.detach().clone().requires_grad_()
     ref_parts = []
     for doc in ref_x.split((3, 5), dim=1):
-        r0 = doc * 2.0
+        r0 = doc * 2.0 * 2.0
         r1 = r0 + r0.mean(dim=1, keepdim=True)
         r2 = r1 + r1.mean(dim=1, keepdim=True)
         ref_parts.append(r2)
@@ -750,39 +769,77 @@ def test_glm5_packed_attention_wrappers_isolate_documents_and_shared_topk():
 
 def test_glm5_packed_sft_loss_matches_unpacked_per_document_loss(monkeypatch):
     from relax.backends.fsdp_turbo import model_utils
+    from relax.backends.fsdp_turbo.models.glm5_next import glm5_next_packed_token_nll, install_glm5_next_packing
+    from relax.backends.fsdp_turbo.packed_model import install_packing, prepare_packing
     from relax.backends.fsdp_turbo.packed_sft import packed_sft_loss
     from relax.backends.fsdp_turbo.sft_options import SFTModelOptions, set_sft_model_options
 
     torch.manual_seed(7)
 
+    class _ContextDsaAttn(nn.Module):
+        def forward(self, hidden_states, attention_mask=None, past_key_values=None, prev_topk_indices=None, **kwargs):
+            # Sequence-wide mean creates cross-document coupling if sft_packing_layout is dropped.
+            return hidden_states + hidden_states.mean(dim=1, keepdim=True), None, None
+
+    class _ContextLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.block_type = "deepseek_sparse_attention"
+            self.self_attn = _ContextDsaAttn()
+
+        def forward(self, hidden_states, **kwargs):
+            out, _, _ = self.self_attn(hidden_states, **kwargs)
+            return out
+
     class _TinyGlm5(nn.Module):
         def __init__(self):
             super().__init__()
             self.embed = nn.Embedding(16, 4)
+            self.layers = nn.ModuleList([_ContextLayer()])
+            self.language_model = SimpleNamespace(layers=self.layers)
             self.lm_head = nn.Linear(4, 16, bias=False)
             self.config = SimpleNamespace(
                 model_type="glm5_next",
-                text_config=SimpleNamespace(index_kpool=2, eos_token_id=0),
+                text_config=SimpleNamespace(eos_token_id=0),
                 relax_performance=PerformanceConfig(use_packing=True),
             )
             self.model = self
-            set_sft_model_options(self, SFTModelOptions(use_supervised_projection=True))
+            set_sft_model_options(
+                self,
+                SFTModelOptions(
+                    use_supervised_projection=True,
+                    packed_token_nll=glm5_next_packed_token_nll,
+                    install_packing=install_glm5_next_packing,
+                ),
+            )
 
         def forward(self, input_ids, attention_mask, sft_packing_layout=None, **kwargs):
             h = self.embed(input_ids)
+            for layer in self.layers:
+                h = layer(h, sft_packing_layout=sft_packing_layout)
             return SimpleNamespace(logits=self.lm_head(h))
 
     packed_model = _TinyGlm5()
     unpacked_model = copy.deepcopy(packed_model)
     unpacked_model.config.relax_performance = PerformanceConfig(use_packing=False)
 
+    prepare_packing(packed_model)
+    turbo_cfg = SimpleNamespace(
+        distributed=SimpleNamespace(tensor_parallel_size=1, ulysses_parallel_size=1),
+        memory=SimpleNamespace(chunk_loss=False),
+        relax_performance=PerformanceConfig(use_packing=True),
+    )
+    args = SimpleNamespace(loss_type="sft", micro_batch_size=1, calculate_per_token_loss=True, context_parallel_size=1)
+    install_packing(SimpleNamespace(model=packed_model, config=turbo_cfg), args)
+
+    monkeypatch.setattr(model_utils, "_ulysses_cp_context", lambda: (None, 0, 1))
+
+    # 1. End-to-end equivalence across two supervised documents with context-dependent attention.
     data = {
         "tokens": [torch.tensor([1, 2, 3, 4]), torch.tensor([5, 6, 7])],
         "total_lengths": [4, 3],
         "loss_masks": [torch.tensor([0, 1, 1, 1]), torch.tensor([0, 1, 1])],
     }
-    monkeypatch.setattr(model_utils, "_ulysses_cp_context", lambda: (None, 0, 1))
-
     p_loss, p_metrics = packed_sft_loss(packed_model, data, [0, 1], torch.device("cpu"), 0.0, True, 5)
     p_loss.backward()
 
@@ -800,8 +857,41 @@ def test_glm5_packed_sft_loss_matches_unpacked_per_document_loss(monkeypatch):
     torch.testing.assert_close(packed_model.embed.weight.grad, unpacked_model.embed.weight.grad)
     torch.testing.assert_close(packed_model.lm_head.weight.grad, unpacked_model.lm_head.weight.grad)
 
+    # 2. Supervise only document 2: document-1-only token embeddings must receive strictly zero gradient.
+    #    This fails immediately if adapter.py stops forwarding sft_packing_layout to the model.
+    packed_model.zero_grad(set_to_none=True)
+    unpacked_model.zero_grad(set_to_none=True)
+    doc2_only_data = {
+        "tokens": [torch.tensor([1, 2, 3, 4]), torch.tensor([5, 6, 7])],
+        "total_lengths": [4, 3],
+        "loss_masks": [torch.tensor([0, 0, 0, 0]), torch.tensor([0, 1, 1])],
+    }
+    p_loss_doc2, _ = packed_sft_loss(packed_model, doc2_only_data, [0, 1], torch.device("cpu"), 0.0, True, 2)
+    p_loss_doc2.backward()
+    u_loss_doc2, _ = model_utils.sft_microbatch_loss(
+        unpacked_model,
+        doc2_only_data,
+        [1],
+        torch.device("cpu"),
+        num_local_samples=2,
+        per_token_loss=True,
+        step_token_count=2,
+    )
+    u_loss_doc2.backward()
 
-def test_length_round_sampler_allows_glm5_without_chunk_loss(monkeypatch, tmp_path):
+    torch.testing.assert_close(p_loss_doc2, u_loss_doc2)
+    assert packed_model.embed.weight.grad[1:5].abs().max().item() == 0.0
+    torch.testing.assert_close(packed_model.embed.weight.grad, unpacked_model.embed.weight.grad)
+
+    # 3. Models with use_supervised_projection=True but no packed_token_nll hook (e.g. Kimi)
+    #    must be rejected rather than silently routed to GLM-5.
+    no_hook_model = copy.deepcopy(unpacked_model)
+    set_sft_model_options(no_hook_model, SFTModelOptions(use_supervised_projection=True, packed_token_nll=None))
+    with pytest.raises(ValueError, match="chunk loss and whole-step token normalization"):
+        packed_sft_loss(no_hook_model, data, [0, 1], torch.device("cpu"), 0.0, True, 5)
+
+
+def test_length_round_sampler_allows_cp1_without_chunk_loss_or_indexer_ratio(monkeypatch, tmp_path):
     import importlib.util
     import json
     import sys
@@ -822,7 +912,7 @@ def test_length_round_sampler_allows_glm5_without_chunk_loss(monkeypatch, tmp_pa
         monkeypatch.setitem(sys.modules, "transfer_queue.sampler", tq_sampler_mod)
 
     (tmp_path / "config.json").write_text(
-        json.dumps({"model_type": "glm5_next", "text_config": {"index_kpool": 4}}),
+        json.dumps({"model_type": "glm5_next", "text_config": {}}),
         encoding="utf-8",
     )
     yaml_path = tmp_path / "glm5_pack.yaml"
@@ -852,40 +942,62 @@ def test_length_round_sampler_allows_glm5_without_chunk_loss(monkeypatch, tmp_pa
     sampler = length_round_sampler(args, "sft", dp_size=2)
     assert sampler is not None
     assert sampler.packing_limit == 32768
-    assert sampler.compress_ratio == 4
+    assert sampler.compress_ratio == 1
     assert sampler.greedy is True
     assert sampler.sort_rounds is True
 
 
 def test_glm5_packed_attention_edge_cases_and_unknown_block_type():
-    from relax.backends.fsdp_turbo.packed_model import (
+    from relax.backends.fsdp_turbo.models.glm5_next import glm5_next_packed_token_nll, install_glm5_next_packing
+    from relax.backends.fsdp_turbo.models.glm5_next.packing import (
         _glm5_dsa_forward,
         _glm5_linear_attn_forward,
-        install_packing,
-        prepare_packing,
+        _resolve_cu_seqlens_mode,
     )
+    from relax.backends.fsdp_turbo.packed_model import install_packing, prepare_packing
     from relax.backends.fsdp_turbo.sft_options import SFTModelOptions, set_sft_model_options
 
-    # 1. Explicit cu_seqlens=None in kwargs must not raise duplicate-kwarg TypeError.
+    # 1. Explicit cu_seqlens=None in kwargs must not raise duplicate-kwarg TypeError,
+    #    and host/CPU metadata mode reuses a CPU int64 tensor cleanly.
     class _LinearAttn(nn.Module):
         def __init__(self):
             super().__init__()
             self.seen_cu = []
+            self.seen_cu_devices = []
+            self.seen_cu_cpu = []
+            self.causal_conv1d_implementation = "triton"
 
-        def forward(self, hidden_states, cache_params=None, attention_mask=None, cu_seqlens=None, **kwargs):
+        def forward(
+            self, hidden_states, cache_params=None, attention_mask=None, cu_seqlens=None, cu_seqlens_cpu=None, **kwargs
+        ):
             self.seen_cu.append(None if cu_seqlens is None else cu_seqlens.tolist())
+            self.seen_cu_devices.append(None if cu_seqlens is None else cu_seqlens.device.type)
+            self.seen_cu_cpu.append(None if cu_seqlens_cpu is None else cu_seqlens_cpu.tolist())
             return hidden_states
 
     lin = _LinearAttn()
+    lin._relax_glm5_host_cu_seqlens = True
     _bind(lin, _glm5_linear_attn_forward)
     layout = DocumentLayout((3, 5), cp_size=1, cp_rank=0, compress_ratio=1)
     x = torch.randn(1, 8, 2)
     lin(x, cu_seqlens=None, sft_packing_layout=layout)
     assert lin.seen_cu == [[0, 3, 8]]
+    assert lin.seen_cu_devices == ["cpu"]
+    assert lin.seen_cu_cpu == [None]
+
+    lin._relax_glm5_host_cu_seqlens = False
+    lin._relax_glm5_pass_cu_seqlens_cpu = True
+    lin.seen_cu.clear()
+    lin.seen_cu_cpu.clear()
+    lin(x, cu_seqlens=None, cu_seqlens_cpu=None, sft_packing_layout=layout)
+    assert lin.seen_cu == [[0, 3, 8]]
+    assert lin.seen_cu_cpu == [[0, 3, 8]]
+
     lin._relax_glm5_varlen_kda = False
     lin.seen_cu.clear()
     lin(x, cu_seqlens=torch.tensor([0, 8]), sft_packing_layout=layout)
     assert lin.seen_cu == [None, None]
+    assert _resolve_cu_seqlens_mode(SimpleNamespace(_relax_glm5_kda_backend="triton")) == (False, False)
 
     # 2. 4D attention_mask must slice along both sequence dimensions, partial doc_topk=None
     #    and mismatched prev_topk_indices must fail fast.
@@ -931,14 +1043,21 @@ def test_glm5_packed_attention_edge_cases_and_unknown_block_type():
         config=SimpleNamespace(model_type="glm5_next"),
         model=SimpleNamespace(language_model=SimpleNamespace(layers=[bad_layer])),
     )
-    set_sft_model_options(model, SFTModelOptions(use_supervised_projection=True))
+    set_sft_model_options(
+        model,
+        SFTModelOptions(
+            use_supervised_projection=True,
+            packed_token_nll=glm5_next_packed_token_nll,
+            install_packing=install_glm5_next_packing,
+        ),
+    )
     prepare_packing(model)
     config = SimpleNamespace(
         distributed=SimpleNamespace(tensor_parallel_size=1, ulysses_parallel_size=1),
         memory=SimpleNamespace(chunk_loss=False),
         relax_performance=PerformanceConfig(use_packing=True),
     )
-    args = SimpleNamespace(loss_type="sft", micro_batch_size=1, calculate_per_token_loss=True)
+    args = SimpleNamespace(loss_type="sft", micro_batch_size=1, calculate_per_token_loss=True, context_parallel_size=1)
     with pytest.raises(ValueError, match="Unsupported GLM-5.3-Flash block_type"):
         install_packing(SimpleNamespace(model=model, config=config), args)
 

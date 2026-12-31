@@ -11,17 +11,19 @@ import torch.nn.functional as F
 from relax.utils.data.document_packing import padded_length
 
 
-def indexer_compress_ratio(text_config) -> int:
-    if isinstance(text_config, dict):
-        for key in ("indexer_compress_ratio", "index_kpool"):
-            if text_config.get(key) is not None:
-                return int(text_config[key])
-        raise KeyError("text_config missing indexer_compress_ratio / index_kpool")
-    for attr in ("indexer_compress_ratio", "index_kpool"):
-        val = getattr(text_config, attr, None)
-        if val is not None:
-            return int(val)
-    raise AttributeError("text_config missing indexer_compress_ratio / index_kpool")
+def indexer_compress_ratio(text_config, *, cp_size: int = 1) -> int:
+    """Return ``indexer_compress_ratio`` when configured, defaulting to 1 at
+    CP=1 where document padding does not depend on it."""
+    val = (
+        text_config.get("indexer_compress_ratio")
+        if isinstance(text_config, dict)
+        else getattr(text_config, "indexer_compress_ratio", None)
+    )
+    if val is not None:
+        return int(val)
+    if cp_size == 1:
+        return 1
+    raise ValueError("Document packing with CP > 1 requires text_config.indexer_compress_ratio")
 
 
 @dataclass(frozen=True)
@@ -122,17 +124,17 @@ def packed_sft_nll_stats(model, data, indices, device, *, with_mtp: bool = False
         _supervised_mask,
         _ulysses_cp_context,
     )
-    from .models.glm5_next import glm5_next_token_nll
     from .sft_options import get_sft_model_options
 
     inner = getattr(model, "model", model)
     sft_options = get_sft_model_options(inner)
+    packed_token_nll = sft_options.packed_token_nll
     group, rank, size = _ulysses_cp_context()
     layout = DocumentLayout(
         tuple(int(data["total_lengths"][i]) for i in indices),
         size,
         rank,
-        indexer_compress_ratio(inner.config.text_config),
+        indexer_compress_ratio(inner.config.text_config, cp_size=size),
     )
     ids = torch.cat([data["tokens"][i][:length].reshape(1, -1) for i, length in zip(indices, layout.lengths)], 1)
     ids = ids.to(device=device, dtype=torch.long)
@@ -146,7 +148,7 @@ def packed_sft_nll_stats(model, data, indices, device, *, with_mtp: bool = False
         mask[:, start : start + length - 1] = supervised
         targets[:, start : start + length - 1] = ids[:, start + 1 : start + length].masked_fill(supervised == 0, -100)
         mtp_mask[:, start : start + length - 1] = data["loss_masks"][i][1:length].to(device, dtype=torch.bool)
-        if not sft_options.use_supervised_projection:
+        if packed_token_nll is None:
             positions.append(_document_positions(model, data, i, length))
     weights = torch.stack([doc.sum() for doc in layout.documents(mask)])
     mm = _collate_multimodal_inputs(
@@ -155,8 +157,8 @@ def packed_sft_nll_stats(model, data, indices, device, *, with_mtp: bool = False
         device,
         preserve_vision_metadata=getattr(inner, "_relax_vision_metadata", False),
     )
-    if sft_options.use_supervised_projection:
-        nll = glm5_next_token_nll(model, ids, torch.ones_like(ids), targets, mm, device, packed_layout=layout)
+    if packed_token_nll is not None:
+        nll = packed_token_nll(model, ids, torch.ones_like(ids), targets, mm, device, layout)
     else:
         nll = _forward_token_nll(
             model,
@@ -185,7 +187,7 @@ def packed_sft_loss(model, data, indices, device, mtp_scaling, per_token_loss, s
 
     inner = getattr(model, "model", model)
     has_chunked_head = (
-        bool(getattr(inner, "sft_chunk_rows", 0)) or get_sft_model_options(inner).use_supervised_projection
+        bool(getattr(inner, "sft_chunk_rows", 0)) or get_sft_model_options(inner).packed_token_nll is not None
     )
     if not per_token_loss or not step_count or not has_chunked_head:
         raise ValueError("Document packing requires chunk loss and whole-step token normalization")

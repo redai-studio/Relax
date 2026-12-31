@@ -266,7 +266,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 mbs=1,
                 limit=args.max_tokens_per_gpu,
                 cp=cp,
-                ratio=indexer_compress_ratio(self.turbo.model.config.text_config),
+                ratio=indexer_compress_ratio(self.turbo.model.config.text_config, cp_size=cp),
             )
             if not args.max_tokens_per_gpu or args.max_tokens_per_gpu <= 0:
                 raise ValueError("RL document packing requires a positive max_tokens_per_gpu")
@@ -704,14 +704,15 @@ class FSDPTurboTrainRayActor(TrainRayActor):
 
             plans, error = [], None
             try:
+                cp = int(self.turbo.config.distributed.ulysses_parallel_size)
                 plans = restore_packed_plans(
                     lengths,
                     packed_metadata or [],
                     self._dp_rank,
                     micro_batch_size,
                     max_tokens,
-                    int(self.turbo.config.distributed.ulysses_parallel_size),
-                    indexer_compress_ratio(self.turbo.model.config.text_config),
+                    cp,
+                    indexer_compress_ratio(self.turbo.model.config.text_config, cp_size=cp),
                 )
                 if self._rl_train_packing is not None and len(plans) != 1:
                     raise ValueError("Turbo RL requires one optimizer batch per rollout")
@@ -733,7 +734,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 if not max_tokens:
                     raise ValueError("Document packing requires a positive token budget")
                 cp = int(self.turbo.config.distributed.ulysses_parallel_size)
-                ratio = indexer_compress_ratio(self.turbo.model.config.text_config)
+                ratio = indexer_compress_ratio(self.turbo.model.config.text_config, cp_size=cp)
                 microbatches = document_packs(lengths, max_tokens, cp, ratio)
             except ValueError as error:
                 packing_error = str(error)

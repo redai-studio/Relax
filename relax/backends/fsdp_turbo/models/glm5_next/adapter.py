@@ -176,6 +176,21 @@ def glm5_next_token_nll(
     return flat_nll.reshape(targets.shape)
 
 
+def glm5_next_packed_token_nll(
+    model: torch.nn.Module,
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    targets: torch.Tensor,
+    multimodal: dict[str, Any],
+    device: torch.device,
+    packed_layout: Any,
+) -> torch.Tensor:
+    """Packed SFT token NLL hook registered on ``SFTModelOptions``."""
+    return glm5_next_token_nll(
+        model, input_ids, attention_mask, targets, multimodal, device, packed_layout=packed_layout
+    )
+
+
 def _validate_glm5_next_config(args: Namespace, config: Any) -> int:
     from relax.engine.sft.runtime import is_sft_mode
 
@@ -396,6 +411,9 @@ def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
         elif param.requires_grad:
             trainable_text_tensors += 1
 
+    from .packing import install_glm5_next_packing
+
+    turbo.model._relax_glm5_kda_backend = kda_backend
     set_sft_model_options(
         turbo.model,
         SFTModelOptions(
@@ -405,6 +423,8 @@ def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
             use_supervised_projection=True,
             ce_chunk_rows=ce_chunk_rows,
             visual_dtype=compute_dtype if visual_excluded else None,
+            packed_token_nll=glm5_next_packed_token_nll,
+            install_packing=install_glm5_next_packing,
             empty_cache_between_packed_microbatches=True,
         ),
     )

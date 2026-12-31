@@ -799,6 +799,8 @@ def test_glm5_next_128die_config_and_build_guards(monkeypatch, tmp_path: Path) -
     state["swap_manager"] = _ValidSwapManager()
     valid_cfg = _make_cfg(num_layers=45, ep=16, efsdp=8, swap_inputs=True)
     turbo = build_glm5_next_turbo(args, valid_cfg, torch.float32)
+    from relax.backends.fsdp_turbo.models.glm5_next import glm5_next_packed_token_nll, install_glm5_next_packing
+
     sft_opts = get_sft_model_options(turbo.model)
     assert sft_opts == SFTModelOptions(
         enable_hf_checkpointing=False,
@@ -807,6 +809,8 @@ def test_glm5_next_128die_config_and_build_guards(monkeypatch, tmp_path: Path) -
         use_supervised_projection=True,
         ce_chunk_rows=1024,
         visual_dtype=torch.bfloat16,
+        packed_token_nll=glm5_next_packed_token_nll,
+        install_packing=install_glm5_next_packing,
         empty_cache_between_packed_microbatches=True,
     )
     assert "model.visual" in valid_cfg.distributed.fsdp_plan.ignored_modules

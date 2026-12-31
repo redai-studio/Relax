@@ -146,23 +146,21 @@ def length_round_sampler(args, algo_key: str, dp_size: int):
             raise ValueError("use_packing with a global SFT plan requires positive max_tokens_per_gpu")
         if int(distributed.get("tensor_parallel_size") or 1) != 1:
             raise ValueError("Document packing currently requires TP1")
+        cp_size = int(distributed.get("ulysses_parallel_size") or 1)
+        if not getattr(args, "calculate_per_token_loss", False):
+            raise ValueError("Packed length rounds require per-token loss")
         with open(os.path.join(args.hf_checkpoint, "config.json"), encoding="utf-8") as file:
             hf = json.load(file)
-        is_glm5 = hf.get("model_type") == "glm5_next"
-        if not getattr(args, "calculate_per_token_loss", False) or (
-            not is_glm5 and not (payload.get("memory") or {}).get("chunk_loss")
-        ):
-            raise ValueError("Packed length rounds require per-token loss and chunk loss")
         text_config = hf.get("text_config", hf)
         # Use the same model-specific padding as the actor, never guess a default.
         from .packed_sft import indexer_compress_ratio
 
-        ratio = indexer_compress_ratio(text_config)
+        ratio = indexer_compress_ratio(text_config, cp_size=cp_size)
         packing = dict(
             greedy=options.sft_greedy_packing,
             sort_rounds=options.sft_length_sorted_rounds,
             packing_limit=limit,
-            cp_size=int(distributed.get("ulysses_parallel_size") or 1),
+            cp_size=cp_size,
             compress_ratio=ratio,
         )
     elif kv_size > 1 and args.max_tokens_per_gpu:

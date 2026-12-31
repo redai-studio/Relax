@@ -10,6 +10,11 @@ import torch
 NativeNLL = Callable[
     [torch.nn.Module, Mapping[str, Any], Sequence[int], torch.device], tuple[torch.Tensor, torch.Tensor]
 ]
+PackedTokenNLL = Callable[
+    [torch.nn.Module, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any], torch.device, Any],
+    torch.Tensor,
+]
+PackingInstaller = Callable[[Any, Any], None]
 
 
 @dataclass(frozen=True)
@@ -28,6 +33,8 @@ class SFTModelOptions:
     configured_swap: bool = False
     native_nll: NativeNLL | None = None
     pad_multiple: int | None = None
+    packed_token_nll: PackedTokenNLL | None = None
+    install_packing: PackingInstaller | None = None
     empty_cache_between_packed_microbatches: bool = False
 
 
