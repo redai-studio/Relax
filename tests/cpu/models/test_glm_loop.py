@@ -42,6 +42,33 @@ def test_glm_loop_shared_weight_receives_both_passes_and_prefix_gradient():
     torch.testing.assert_close(gates[1].bias.grad, torch.tensor([1.75]))
 
 
+def test_glm_loop_projection_weights_are_sharded_on_attention_tp() -> None:
+    from sglang.srt.runtime_context import get_parallel
+
+    from relax.models.glm_loop.config import GlmLoopTextConfig
+    from relax.models.glm_loop.sglang.model import LoopAttention
+
+    config = GlmLoopTextConfig(
+        hidden_size=32,
+        num_attention_heads=8,
+        q_lora_rank=16,
+        kv_lora_rank=8,
+        qk_nope_head_dim=8,
+        qk_rope_head_dim=4,
+        qk_head_dim=12,
+        v_head_dim=8,
+        rms_norm_eps=1e-6,
+        indexer_types=["shared"],
+    )
+    with get_parallel().override(tp_rank=3, tp_size=4, attn_tp_rank=1, attn_tp_size=2):
+        layer = LoopAttention(config, 0)
+
+    # Each attention partition owns four heads, even when the experts span four ranks.
+    assert layer.q_b_proj.weight.shape == (48, 16)
+    assert layer.kv_b_proj.weight.shape == (64, 8)
+    assert layer.o_proj.weight.shape == (32, 32)
+
+
 def test_glm_loop_cached_queries_normalize_over_selected_prefix_and_window():
     from relax.models.glm_loop.sglang.attention import attend, select_prefix
 

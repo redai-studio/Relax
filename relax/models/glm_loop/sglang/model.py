@@ -2,6 +2,7 @@
 
 """GLM-5.4 BF16 rollout on SGLang's TP path."""
 
+import inspect
 from typing import Any
 
 import torch
@@ -67,8 +68,11 @@ class LoopAttention(nn.Module):
         self.q_a_layernorm = RMSNorm(c.q_lora_rank, eps=c.rms_norm_eps)
         # Each attention group sees the same requests. Keep head projections and
         # their reduction local to that group while experts span the full engine.
-        parallel = get_parallel()
-        tp = {"tp_rank": parallel.attn_tp_rank, "tp_size": parallel.attn_tp_size}
+        if "parallel_group" in inspect.signature(ColumnParallelLinear.__init__).parameters:
+            tp = {"parallel_group": "attn_tp"}
+        else:  # SGLang 0.5.21
+            parallel = get_parallel()
+            tp = {"tp_rank": parallel.attn_tp_rank, "tp_size": parallel.attn_tp_size}
         self.q_b_proj = ColumnParallelLinear(c.q_lora_rank, c.num_attention_heads * c.qk_head_dim, bias=False, **tp)
         self.kv_a_proj_with_mqa = nn.Linear(c.hidden_size, c.kv_lora_rank + c.qk_rope_head_dim, bias=False)
         self.kv_a_layernorm = RMSNorm(c.kv_lora_rank, eps=c.rms_norm_eps)
