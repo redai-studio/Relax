@@ -3,6 +3,10 @@
 # Full 45-layer GLM-5.3-Flash multimodal SFT on native FSDPTurbo (8x 910C hosts / 128 logical dies).
 # See configs/turbo_config/glm5_3_flash/README.md for setup and parallelism details.
 set -eo pipefail
+set -x
+
+export TASK_QUEUE_ENABLE=1
+export CPU_AFFINITY_CONF=2
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RELAX_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
