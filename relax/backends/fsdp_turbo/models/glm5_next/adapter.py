@@ -61,6 +61,8 @@ def glm5_next_token_nll(
     targets: torch.Tensor,
     multimodal: dict[str, Any],
     device: torch.device,
+    *,
+    packed_layout: Any = None,
 ) -> torch.Tensor:
     """Run Glm5Next forward while projecting only supervised positions through
     lm_head.
@@ -84,6 +86,8 @@ def glm5_next_token_nll(
         "use_cache": False,
         "return_dict": True,
     }
+    if packed_layout is not None:
+        forward_kwargs["sft_packing_layout"] = packed_layout
     for key, value in multimodal.items():
         if not isinstance(value, torch.Tensor):
             forward_kwargs[key] = value
@@ -124,8 +128,11 @@ def glm5_next_token_nll(
         if not has_supervised:
             # Keep one token flowing through lm_head so FSDP2 hooks stay synchronized across ranks.
             return (hidden[:1, :1, :],)
-        shift_hidden = hidden[:, :-1, :].reshape(-1, hidden.shape[-1])
-        return (shift_hidden.index_select(0, select_positions).unsqueeze(0),)
+        if packed_layout is not None:
+            flat_hidden = hidden.reshape(-1, hidden.shape[-1])
+        else:
+            flat_hidden = hidden[:, :-1, :].reshape(-1, hidden.shape[-1])
+        return (flat_hidden.index_select(0, select_positions).unsqueeze(0),)
 
     handle = inner.lm_head.register_forward_pre_hook(select_hidden)
     try:
@@ -171,7 +178,14 @@ def _validate_glm5_next_config(args: Namespace, config: Any) -> int:
     parallel = config.distributed
     if not is_sft_mode(args):
         raise ValueError("GLM-5.3-Flash on FSDPTurbo currently supports SFT only")
-    if parallel.ulysses_parallel_size != 1 or parallel.tensor_parallel_size != 1:
+    raw_cli_cp = getattr(args, "context_parallel_size", 1)
+    cli_cp = 1 if raw_cli_cp is None else int(raw_cli_cp)
+    if (
+        parallel.ulysses_parallel_size != 1
+        or getattr(parallel, "kv_allgather_parallel_size", 1) != 1
+        or parallel.tensor_parallel_size != 1
+        or cli_cp != 1
+    ):
         raise ValueError("GLM-5.3-Flash on FSDPTurbo requires CP=TP=1")
     options = config.model
     if options.skip_weight_load or getattr(options, "mtp_num_layers", 0):
@@ -323,6 +337,10 @@ def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
                 module.use_fused_clipped_swiglu = True
                 patched_experts += 1
 
+    if getattr(getattr(config, "relax_performance", None), "use_packing", False):
+        from relax.backends.fsdp_turbo.packed_model import prepare_packing
+
+        prepare_packing(model)
     unsharded_param_shapes = {name: tuple(param.shape) for name, param in model.named_parameters()}
     turbo = FSDPTurbo(config=config, model=model)
     turbo.model._relax_unsharded_param_shapes = unsharded_param_shapes
@@ -381,6 +399,9 @@ def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
         elif param.requires_grad:
             trainable_text_tensors += 1
 
+    from .packing import install_glm5_next_packing
+
+    turbo.model._relax_glm5_kda_backend = kda_backend
     set_sft_model_options(
         turbo.model,
         SFTModelOptions(
@@ -390,6 +411,8 @@ def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
             use_supervised_projection=True,
             ce_chunk_rows=ce_chunk_rows,
             visual_dtype=compute_dtype if visual_excluded else None,
+            token_nll=glm5_next_token_nll,
+            install_packing=install_glm5_next_packing,
         ),
     )
     logger.info(
