@@ -6,9 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from examples.specforge.data.regen.state import RunState
@@ -16,6 +14,9 @@ from relax.utils.logging_utils import get_logger
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
     from typing_extensions import Self
 
     from examples.specforge.data.regen.config import GenerationConfig

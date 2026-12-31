@@ -2,7 +2,6 @@
 
 import asyncio
 import re
-from typing import Optional
 
 import torch
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
@@ -204,9 +203,7 @@ class HYV4VLMultimodalProcessor(SGLangBaseProcessor):
         # Decoded per run: special tokens decoded together can gain separators.
         return self._tokenizer.decode(token_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
 
-    def _canonicalize_prompt(
-        self, input_text, num_images: int, num_videos: int, rid
-    ) -> tuple[str, Optional[list[int]]]:
+    def _canonicalize_prompt(self, input_text, num_images: int, num_videos: int, rid) -> tuple[str, list[int] | None]:
         canonical_ids = None
         if isinstance(input_text, list):
             text, canonical_ids, counts = self._normalize_id_prompt(input_ids=input_text, rid=rid)

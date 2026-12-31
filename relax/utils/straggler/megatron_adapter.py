@@ -9,12 +9,15 @@ of Relax only ``core`` is imported here.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from relax.utils.straggler.core.modules import ModuleSpec, ModuleTimers, module_names
 from relax.utils.straggler.core.stats import FIELD_INDEX
 from relax.utils.straggler.core.timers import EventSink, StragglerTimers
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping, Sequence
 
 
 # The Megatron timers of ``dp_grad_sync``, in the order finalize_model_grads

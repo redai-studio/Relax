@@ -14,7 +14,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
@@ -164,12 +164,12 @@ class TargetConfig(StrictModel):
     """
 
     model_path: str
-    snapshot_hash: Optional[str] = None
-    tokenizer_path: Optional[str] = None
+    snapshot_hash: str | None = None
+    tokenizer_path: str | None = None
     dtype: Literal["bfloat16"] = "bfloat16"
     embedding_key: str = "embed.weight"
     lm_head_key: str = "head.weight"
-    mask_token_id: Optional[int] = 128799
+    mask_token_id: int | None = 128799
     trust_remote_code: bool = True
 
 
@@ -199,7 +199,7 @@ class DraftConfig(StrictModel):
     architecture: Literal["deepseek_v4_dspark_draft", "dflash"] = "deepseek_v4_dspark_draft"
     init: Literal["from_target", "from_official", "random"] = "from_target"
     config_path: str
-    checkpoint_path: Optional[str] = None
+    checkpoint_path: str | None = None
     main_proj_init: Literal["identity-last", "average"] = "identity-last"
     seed: int = 42
 
@@ -208,21 +208,21 @@ class DataConfig(StrictModel):
     """Offline feature directory and the source corpus recorded for
     provenance."""
 
-    max_length: Optional[int] = Field(default=None, gt=0)
+    max_length: int | None = Field(default=None, gt=0)
     chat_template: str
-    train_data_path: Optional[str] = None
-    hidden_states_path: Optional[str] = None
+    train_data_path: str | None = None
+    hidden_states_path: str | None = None
     is_preformatted: bool = False
 
 
 class TrainingConfig(StrictModel):
     strategy: Literal["dspark", "dflash"] = "dspark"
     role: Literal["auto", "all", "both"] = "both"
-    num_epochs: Optional[int] = None
-    max_steps: Optional[int] = None
+    num_epochs: int | None = None
+    max_steps: int | None = None
     batch_size: int = 1
-    num_anchors: Optional[int] = None
-    loss_decay_gamma: Optional[float] = None
+    num_anchors: int | None = None
+    loss_decay_gamma: float | None = None
     objective_chunk_blocks: int = Field(128, ge=0, strict=True)
     accumulation_steps: int
     learning_rate: float
@@ -235,7 +235,7 @@ class TrainingConfig(StrictModel):
     # an unbounded run fills the filesystem. SpecForge's own default keeps
     # everything; bound it here and let callers raise it deliberately.
     max_checkpoints: int = 3
-    resume_from: Optional[str] = None
+    resume_from: str | None = None
     fsdp_sharding: Literal["FULL_SHARD", "SHARD_GRAD_OP"] = "FULL_SHARD"
     fsdp_no_sync_grad_accum: bool = False
     # Park the fp32 Adam master copy and its moments on CPU. AdamW allocates
@@ -246,17 +246,17 @@ class TrainingConfig(StrictModel):
     optimizer_cpu_offload: bool = False
     attention_backend: Literal["native", "flex_attention", "eager", "sdpa"] = "native"
     dataloader_num_workers: int = 8
-    dspark_ce_loss_alpha: Optional[float] = None
-    dspark_l1_loss_alpha: Optional[float] = None
-    dspark_confidence_head_alpha: Optional[float] = None
+    dspark_ce_loss_alpha: float | None = None
+    dspark_l1_loss_alpha: float | None = None
+    dspark_confidence_head_alpha: float | None = None
 
 
 class CaptureConfig(StrictModel):
     """Capture settings recorded with the offline training recipe."""
 
     aux_layer_ids: list[int]
-    context_length: Optional[int] = Field(default=None, gt=0)
-    server_urls: Optional[list[str]] = None
+    context_length: int | None = Field(default=None, gt=0)
+    server_urls: list[str] | None = None
     tp_size: int = Field(default=8, gt=0)
     batch_size: int = Field(default=1, gt=0)
     num_replicas: int = Field(default=1, ge=1, le=3333)
@@ -265,7 +265,7 @@ class CaptureConfig(StrictModel):
     startup_timeout: float = Field(default=1800, gt=0)
     request_timeout: float = Field(default=1800, gt=0)
     mem_fraction_static: float = Field(default=0.85, gt=0, lt=1)
-    num_samples: Optional[int] = Field(default=None, gt=0)
+    num_samples: int | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def _validate_non_empty(self):
@@ -291,7 +291,7 @@ class ExportConfig(StrictModel):
     the only scope that can see both blocks.
     """
 
-    output_dir: Optional[str] = None
+    output_dir: str | None = None
     format: Literal["hf", "sglang", "official_bundle"] = "official_bundle"
 
 
@@ -313,7 +313,7 @@ class SpecforgeWorkflowConfig(StrictModel):
     data: DataConfig
     data_preparation: DataPreparation | None = None
     training: TrainingConfig
-    tracking: Optional[TrackingConfig] = None
+    tracking: TrackingConfig | None = None
     capture: CaptureConfig
     export: ExportConfig = Field(default_factory=ExportConfig)
     mooncake: None = None

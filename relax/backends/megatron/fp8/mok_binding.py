@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-from argparse import Namespace
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -14,6 +13,8 @@ from . import local_mtp_layer_count
 
 
 if TYPE_CHECKING:
+    from argparse import Namespace
+
     from megatron.core.transformer.moe.megakernel.mok.backend import MoKMegakernel
     from torch import Tensor
     from torch.nn import Module

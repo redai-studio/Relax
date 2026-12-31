@@ -6,10 +6,10 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from argparse import Namespace
+from collections.abc import Callable
 from contextvars import ContextVar
 from functools import wraps
-from typing import TYPE_CHECKING, Any, Callable, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from relax.utils.agentic_obs.writers import best_effort
 from relax.utils.logging_utils import get_logger
@@ -18,6 +18,8 @@ from relax.utils.tracing._sample_data import _export_id, _iter_samples
 
 
 if TYPE_CHECKING:
+    from argparse import Namespace
+
     from relax.utils.types import Sample
 
 

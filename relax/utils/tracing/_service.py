@@ -5,11 +5,15 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from functools import wraps
+from typing import TYPE_CHECKING
 
 from relax.utils.tracing._runtime import enabled, set_process_role, stage
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def trace_service_init(function: Callable) -> Callable:
