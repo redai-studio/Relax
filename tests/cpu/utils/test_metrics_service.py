@@ -336,7 +336,7 @@ def test_is_timeline_event_validates_event_dicts(value, expected):
 
 
 def test_log_metric_timeline_events_dump_cleanly_across_steps(tmp_path):
-    service_cls = getattr(MetricsService, "func_or_class", MetricsService)
+    service_cls = MetricsService.func_or_class.__mro__[1]
     service = service_cls(
         healthy=None,
         pg=None,
