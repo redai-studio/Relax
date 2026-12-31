@@ -136,14 +136,58 @@ def _make_kda_wrapper(impl: Callable[..., Any], *, map_skip_recompute: bool) -> 
 
 
 def _has_new_kda_layout() -> bool:
-    if "fsdp_turbo.ops.npu.chunk_kda" in sys.modules:
+    if sys.modules.get("fsdp_turbo.ops.npu.chunk_kda") is not None:
         return False
-    if "fsdp_turbo.ops.kda.chunk_kda" in sys.modules:
+    if sys.modules.get("fsdp_turbo.ops.kda.chunk_kda") is not None:
         return True
     try:
         return importlib.util.find_spec("fsdp_turbo.ops.kda.chunk_kda") is not None
     except (ModuleNotFoundError, ValueError):
         return False
+
+
+def _sync_registry_kda_backend(ft_registry: Any, reg_backend: str, wrapper: Callable[..., Any]) -> None:
+    """Register ``wrapper`` under ``reg_backend`` and ensure dispatch resolves
+    to it."""
+    if reg_backend == "triton":
+        # Remove any higher-priority NPU ascendc entry so default BACKEND_PRIORITY
+        # dispatch does not shadow triton on FSDPTurbo builds whose OpsConfig does
+        # not yet expose a per-op chunk_kda selector.
+        backend_reg = getattr(ft_registry, "_BACKEND_REGISTRY", None)
+        if isinstance(backend_reg, dict):
+            ascendc_impls = backend_reg.get("chunk_kda", {}).get("ascendc")
+            if isinstance(ascendc_impls, dict):
+                ascendc_impls.pop("npu", None)
+    ft_registry.register_op("chunk_kda", reg_backend, devices=("npu",))(wrapper)
+
+    # Also pin OpsConfig.chunk_kda when supported by the installed FSDPTurbo build,
+    # preserving all other configured operator selections.
+    get_cfg = getattr(ft_registry, "get_ops_backend_config", None)
+    set_cfg = getattr(ft_registry, "set_ops_backend_config", None)
+    if callable(get_cfg) and callable(set_cfg):
+        try:
+            ops_cfg_cls = importlib.import_module("fsdp_turbo.ops.config").OpsConfig
+        except (ImportError, AttributeError):
+            ops_cfg_cls = None
+        if ops_cfg_cls is not None:
+            from dataclasses import fields, is_dataclass, replace
+
+            ops = get_cfg()
+            if ops is None:
+                ops = ops_cfg_cls()
+            if is_dataclass(ops) and any(f.name == "chunk_kda" for f in fields(ops)):
+                set_cfg(replace(ops, chunk_kda=reg_backend))
+
+
+def _new_layout_is_active(ft_registry: Any, installed_backend: str, installed_impl: Any) -> bool:
+    reg_backend = "ascendc" if installed_backend == "ascendc" else "triton"
+    backend_reg = getattr(ft_registry, "_BACKEND_REGISTRY", None)
+    if isinstance(backend_reg, dict):
+        if backend_reg.get("chunk_kda", {}).get(reg_backend, {}).get("npu") is not installed_impl:
+            return False
+        if reg_backend == "triton" and "npu" in backend_reg.get("chunk_kda", {}).get("ascendc", {}):
+            return False
+    return installed_impl is not None
 
 
 def ensure_glm5_kda_backend(*, prefer_ascendc: bool = True) -> str:
@@ -160,10 +204,16 @@ def ensure_glm5_kda_backend(*, prefer_ascendc: bool = True) -> str:
     prefer_ascendc = bool(prefer_ascendc)
     if _has_new_kda_layout():
         existing_kda = sys.modules.get("fsdp_turbo.ops.kda.chunk_kda")
-        if existing_kda is not None:
+        existing_registry = sys.modules.get("fsdp_turbo.ops.registry")
+        if existing_kda is not None and existing_registry is not None:
             installed_backend = getattr(existing_kda, _RELAX_KDA_BACKEND_ATTR, None)
+            installed_impl = getattr(existing_kda, _RELAX_KDA_IMPL_ATTR, None)
             installed_prefer = getattr(existing_kda, _RELAX_KDA_PREFER_ATTR, None)
-            if installed_backend in {"ascendc", "fla_triton_ascend"} and installed_prefer is prefer_ascendc:
+            if (
+                installed_backend in {"ascendc", "fla_triton_ascend"}
+                and installed_prefer is prefer_ascendc
+                and _new_layout_is_active(existing_registry, installed_backend, installed_impl)
+            ):
                 return installed_backend
 
         inserted, inserted_attrs = _ensure_triton_ascend_kernels_alias()
@@ -184,7 +234,7 @@ def ensure_glm5_kda_backend(*, prefer_ascendc: bool = True) -> str:
                     )
                 else:
                     wrapper = _make_kda_wrapper(chunk_kda_ascendc, map_skip_recompute=True)
-                    ft_registry.register_op("chunk_kda", "ascendc", devices=("npu",))(wrapper)
+                    _sync_registry_kda_backend(ft_registry, "ascendc", wrapper)
                     setattr(ft_kda, _RELAX_KDA_BACKEND_ATTR, "ascendc")
                     setattr(ft_kda, _RELAX_KDA_IMPL_ATTR, wrapper)
                     setattr(ft_kda, _RELAX_KDA_PREFER_ATTR, prefer_ascendc)
@@ -192,7 +242,7 @@ def ensure_glm5_kda_backend(*, prefer_ascendc: bool = True) -> str:
 
             fla_chunk_kda = importlib.import_module("fla.ops.kda").chunk_kda
             wrapper = _make_kda_wrapper(fla_chunk_kda, map_skip_recompute=False)
-            ft_registry.register_op("chunk_kda", "triton", devices=("npu",))(wrapper)
+            _sync_registry_kda_backend(ft_registry, "triton", wrapper)
             setattr(ft_kda, _RELAX_KDA_BACKEND_ATTR, "fla_triton_ascend")
             setattr(ft_kda, _RELAX_KDA_IMPL_ATTR, wrapper)
             setattr(ft_kda, _RELAX_KDA_PREFER_ATTR, prefer_ascendc)

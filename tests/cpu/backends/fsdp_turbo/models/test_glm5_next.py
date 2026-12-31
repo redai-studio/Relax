@@ -1198,20 +1198,39 @@ def test_glm5_kda_backend_supports_new_ops_kda_registry_layout(monkeypatch) -> N
         sys.modules["fla.ops.kda"].chunk_kda = _make_kernel("fla")
 
         registered: dict[tuple[str, str, tuple[str, ...]], Any] = {}
+        backend_registry: dict[str, dict[str, dict[str, Any]]] = {}
         registry_mod = types.ModuleType("fsdp_turbo.ops.registry")
+        registry_mod._BACKEND_REGISTRY = backend_registry
+
+        from dataclasses import dataclass
+
+        @dataclass
+        class _OpsConfig:
+            chunk_gated_delta_rule: str | None = None
+            chunk_kda: str | None = None
+
+        active_ops_cfg: list[Any] = [_OpsConfig(chunk_gated_delta_rule="ascendc")]
+        config_mod = types.ModuleType("fsdp_turbo.ops.config")
+        config_mod.OpsConfig = _OpsConfig
 
         def _register_op(op_name: str, backend: str, devices: tuple[str, ...] = ()):
             def _decorator(fn):
                 registered[(op_name, backend, tuple(devices))] = fn
+                dev_map = backend_registry.setdefault(op_name, {}).setdefault(backend, {})
+                for dev in devices or ("*",):
+                    dev_map[dev] = fn
                 return fn
 
             return _decorator
 
         registry_mod.register_op = _register_op
+        registry_mod.get_ops_backend_config = lambda: active_ops_cfg[0]
+        registry_mod.set_ops_backend_config = lambda cfg: active_ops_cfg.__setitem__(0, cfg)
         kda_mod = types.ModuleType("fsdp_turbo.ops.kda.chunk_kda")
         ascendc_mod = types.ModuleType("fsdp_turbo.ops.kda.chunk_kda_ascendc")
         ascendc_mod.chunk_kda_ascendc = _make_kernel("ascendc")
 
+        monkeypatch.setitem(sys.modules, "fsdp_turbo.ops.config", config_mod)
         monkeypatch.setitem(sys.modules, "fsdp_turbo.ops.registry", registry_mod)
         monkeypatch.setitem(sys.modules, "fsdp_turbo.ops.kda.chunk_kda", kda_mod)
         monkeypatch.setitem(sys.modules, "fsdp_turbo.ops.kda.chunk_kda_ascendc", ascendc_mod)
@@ -1219,6 +1238,7 @@ def test_glm5_kda_backend_supports_new_ops_kda_registry_layout(monkeypatch) -> N
 
         assert ensure_glm5_kda_backend(prefer_ascendc=True) == "ascendc"
         ascendc_wrapper = registered[("chunk_kda", "ascendc", ("npu",))]
+        assert active_ops_cfg[0] == _OpsConfig(chunk_gated_delta_rule="ascendc", chunk_kda="ascendc")
         assert ensure_glm5_kda_backend(prefer_ascendc=True) == "ascendc"
         assert registered[("chunk_kda", "ascendc", ("npu",))] is ascendc_wrapper
 
@@ -1238,6 +1258,17 @@ def test_glm5_kda_backend_supports_new_ops_kda_registry_layout(monkeypatch) -> N
         assert res[2]["A_log"].dtype == torch.float32
         assert res[2]["dt_bias"].dtype == torch.float32
 
+        # Switching True -> False must prevent ascendc from shadowing triton and pin OpsConfig.chunk_kda.
+        assert ensure_glm5_kda_backend(prefer_ascendc=False) == "fla_triton_ascend"
+        assert "npu" not in backend_registry["chunk_kda"]["ascendc"]
+        assert "npu" in backend_registry["chunk_kda"]["triton"]
+        assert active_ops_cfg[0] == _OpsConfig(chunk_gated_delta_rule="ascendc", chunk_kda="triton")
+
+        # Switching back False -> True must restore ascendc cleanly.
+        assert ensure_glm5_kda_backend(prefer_ascendc=True) == "ascendc"
+        assert "npu" in backend_registry["chunk_kda"]["ascendc"]
+        assert active_ops_cfg[0] == _OpsConfig(chunk_gated_delta_rule="ascendc", chunk_kda="ascendc")
+
         # Missing new-layout chunk_kda_ascendc must fall back to FLA Triton cleanly.
         monkeypatch.delitem(sys.modules, "fsdp_turbo.ops.kda.chunk_kda_ascendc", raising=False)
         monkeypatch.setattr(kda_mod, "_relax_glm5_kda_backend", None, raising=False)
@@ -1254,10 +1285,20 @@ def test_glm5_kda_backend_supports_new_ops_kda_registry_layout(monkeypatch) -> N
         monkeypatch.setattr(importlib, "import_module", _missing_ascendc)
         assert ensure_glm5_kda_backend(prefer_ascendc=True) == "fla_triton_ascend"
         triton_wrapper = registered[("chunk_kda", "triton", ("npu",))]
+        assert "npu" not in backend_registry["chunk_kda"]["ascendc"]
         assert ensure_glm5_kda_backend(prefer_ascendc=True) == "fla_triton_ascend"
         assert attempts == 1
         fla_res = triton_wrapper("q", "k", "v", "g", "beta", 0.25, skip_recompute=True)
         assert fla_res[0] == "fla" and fla_res[1] == 0.25 and fla_res[2]["disable_recompute"] is False
+
+        # Negative sys.modules cache (None) must not misclassify the KDA layout.
+        from relax.backends.fsdp_turbo.models.glm5_next.kda import _has_new_kda_layout
+
+        monkeypatch.setitem(sys.modules, "fsdp_turbo.ops.kda.chunk_kda", None)
+        monkeypatch.setitem(sys.modules, "fsdp_turbo.ops.npu.chunk_kda", None)
+        assert _has_new_kda_layout() is False
+        monkeypatch.setitem(sys.modules, "fsdp_turbo.ops.kda.chunk_kda", kda_mod)
+        assert _has_new_kda_layout() is True
 
         # Non-missing ImportError must propagate and clean up synthetic aliases.
         _clear_synthetic_aliases()
