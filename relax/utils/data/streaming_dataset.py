@@ -511,6 +511,7 @@ class IndexManager:
         seed: int = 42,
         index_pool: Iterable[int] | None = None,
         dataset_seed_offset: int = 0,
+        shuffle: bool = True,
     ):
         """Initialize the index manager.
 
@@ -521,10 +522,13 @@ class IndexManager:
                 ``range(total_size)``.
             dataset_seed_offset: Number of dataset RNG seeds consumed before
                 the persistent dataset shuffle.
+            shuffle: Whether to shuffle each epoch. If False, every epoch
+                follows the order of ``index_pool``.
         """
         self.total_size = total_size
         self.seed = seed
         self.dataset_seed_offset = dataset_seed_offset
+        self.shuffle_enabled = shuffle
         self.index_pool = tuple(range(total_size)) if index_pool is None else tuple(index_pool)
         if len(self.index_pool) != total_size:
             raise ValueError(f"index_pool length {len(self.index_pool)} does not match total_size {total_size}")
@@ -539,6 +543,12 @@ class IndexManager:
             epoch_id: Epoch identifier (used with seed for reproducibility)
         """
         if epoch_id == self.current_epoch:
+            return
+
+        if not self.shuffle_enabled:
+            self.indices = list(self.index_pool)
+            self.current_epoch = epoch_id
+            self.position = 0
             return
 
         # Stage 1: a dataset shuffle whose seed is drawn from RandomState(seed),
@@ -612,14 +622,23 @@ class IndexManager:
 
     def get_state(self) -> dict:
         """Get current state for checkpointing."""
-        return {
+        state = {
             "epoch_id": self.current_epoch,
             "position": self.position,
         }
+        if not self.shuffle_enabled:
+            state["shuffle"] = False
+        return state
 
     def load_state(self, state: dict) -> None:
         """Load state from checkpoint."""
-        epoch_id = state.get("epoch_id", 0)
+        # States saved before this entry existed were always in shuffled order.
+        shuffle = state.get("shuffle", True)
+        if shuffle != self.shuffle_enabled:
+            self.shuffle_enabled = shuffle
+            self.current_epoch = -1
+        # A state saved before the first sample has epoch -1. Reading starts with epoch 0.
+        epoch_id = max(state.get("epoch_id", 0), 0)
         position = state.get("position", 0)
         self.reset(position=position, epoch_id=epoch_id)
 
@@ -1048,6 +1067,7 @@ class StreamingDataset(BaseDataset):
         teacher_multimodal_keys: dict | None = None,
         record_source: bool = False,
         source_split: str = "train",
+        shuffle: bool = True,
     ):
         """Initialize the streaming dataset.
 
@@ -1080,6 +1100,7 @@ class StreamingDataset(BaseDataset):
             teacher_multimodal_keys: Mapping of multimodal types to data fields for the teacher
             record_source: Whether to record the source file and original row ID for each sample
             source_split: Default split for recorded samples whose row metadata omits ``split``
+            shuffle: Whether to shuffle each epoch. If False, every epoch follows the file order
         """
         # Initialize base class
         super().__init__(
@@ -1111,7 +1132,7 @@ class StreamingDataset(BaseDataset):
         else:
             self.reader = CompositeStreamingReader(paths, row_slice, with_source=record_source)
         self.buffer = SampleBuffer(max_size=buffer_size)
-        self.index_manager = IndexManager(len(self.reader), seed=seed)
+        self.index_manager = IndexManager(len(self.reader), seed=seed, shuffle=shuffle)
 
         self._filter_count = 0
         self._total_processed = 0

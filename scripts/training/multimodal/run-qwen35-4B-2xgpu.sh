@@ -41,6 +41,7 @@ ROLLOUT_ARGS=(
    --input-key prompt
    --label-key label
    --apply-chat-template
+   --rollout-shuffle
    --use-streaming-dataset
    --streaming-buffer-size 1000
    --balance-data
