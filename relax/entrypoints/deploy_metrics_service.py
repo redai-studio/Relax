@@ -24,6 +24,8 @@ def create_demo_args() -> argparse.Namespace:
         "use_wandb": False,  # Set to True if you have W&B configured
         "use_tensorboard": True,
         "use_clearml": False,  # Set to True if you have ClearML configured
+        "clearml_resume": False,
+        "clearml_resume_task_id": None,
         "tb_project_name": "demo-project",
         "tb_experiment_name": "demo-experiment",
         "wandb_project": "demo-project",
