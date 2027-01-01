@@ -11259,7 +11259,7 @@ index 07be971..1f1c96a 100644
 
      def broadcast_params(self):
 diff --git a/megatron/training/checkpointing.py b/megatron/training/checkpointing.py
-index ed9ed7f..7e2dd7a 100644
+index ed9ed7f..6e575b6 100644
 --- a/megatron/training/checkpointing.py
 +++ b/megatron/training/checkpointing.py
 @@ -15,6 +15,7 @@ import types
@@ -11332,6 +11332,17 @@ index ed9ed7f..7e2dd7a 100644
 
      # Additional callback for one_logger (last rank)
      if not skip_weight_ckpt and (not torch.distributed.is_initialized() or is_last_rank()):
+@@ -1743,8 +1773,8 @@ def generate_state_dict(
+
+         state_dict[key] = model_sd
+
+-    # Optimizer stuff.
+-    if not args.no_save_optim:
++    is_load_template = args.ckpt_format == 'torch_dist' and (optim_sd_kwargs or {}).get('is_loading')
++    if is_load_template or not args.no_save_optim:
+         if optimizer is not None and not optimizer.is_stub_optimizer:
+             if args.ckpt_format == 'torch_dist':
+                 optimizer_sd = optimizer.sharded_state_dict(
 @@ -1910,6 +1940,29 @@ def preprocess_fsdp_dtensor_state_dict(
      apply(handle_mtp_in_state_dict)
      preprocess_state_dict_for_uneven_dtensor(state_dict)
