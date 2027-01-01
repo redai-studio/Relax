@@ -58,7 +58,7 @@ def _state_path(root: str | Path, step: int) -> Path:
     return Path(root) / "sft_data_state" / f"{step:07d}.json"
 
 
-def restore_data_state(config: Any, dataset: Any, step: int, size: int) -> None:
+def restore_data_state(config: Any, dataset: Any, step: int, size: int, *, packing=None) -> None:
     """Select the exact checkpoint boundary; future prefetched states are
     ignored."""
     root = getattr(config, "load", None)
@@ -70,7 +70,7 @@ def restore_data_state(config: Any, dataset: Any, step: int, size: int) -> None:
     if path is not None and path.exists():
         state = json.loads(path.read_text())
         if (
-            state.get("version") != 1
+            state.get("version") != (2 if packing is not None else 1)
             or state.get("next_step") != step
             or state.get("signature") != _signature(config, size)
         ):
@@ -80,12 +80,16 @@ def restore_data_state(config: Any, dataset: Any, step: int, size: int) -> None:
             raise ValueError(f"Invalid SFT data cursor: {path}")
         dataset.index_manager.reset(position=position, epoch_id=epoch)
         dataset.shuffle(epoch, position=position)
+        if packing is not None:
+            packing.restore(state["packing"], dataset, step)
         logger.info("Restored SFT data boundary step=%s epoch=%s position=%s", step, epoch, position)
         return
     dataset.index_manager.reset(position=0, epoch_id=0)
     dataset.shuffle(0)
     if not step:
         return
+    if packing is not None:
+        raise ValueError("Cannot resume variable-size SFT without its matching packing checkpoint")
     # Old checkpoints contain no raw cursor. Replaying accepted batches is slower
     # but preserves filtering semantics; step * GBS is incorrect after a skip.
     logger.warning("No SFT data cursor at step=%s; replaying %s accepted batches to restore position", step, step)
@@ -101,7 +105,7 @@ def restore_data_state(config: Any, dataset: Any, step: int, size: int) -> None:
     )
 
 
-def save_data_state(config: Any, dataset: Any, next_step: int, size: int, samples: list[Any]) -> None:
+def save_data_state(config: Any, dataset: Any, next_step: int, size: int, samples: list[Any], *, packing=None) -> None:
     """Write before publishing a batch, so a model save always has its
     boundary."""
     root = getattr(config, "save", None)
@@ -116,6 +120,8 @@ def save_data_state(config: Any, dataset: Any, next_step: int, size: int, sample
         "position": dataset.index_manager.position,
         "source_ids_sha256": ids_hash,
     }
+    if packing is not None:
+        state.update(version=2, packing=packing.checkpoint())
     path = _state_path(root, next_step)
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:

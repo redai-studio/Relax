@@ -7,6 +7,7 @@ import json
 from collections import Counter
 
 from relax.utils.data.document_packing import document_packs, padded_length
+from relax.utils.data.packing_consumer import ConsumptionPlan
 
 
 PLAN_KEY = "_sft_packed_length_rounds_v1"
@@ -111,7 +112,45 @@ def packed_assignments(
         ids = sorted(lengths, key=lambda i: (lengths[i], i))
         packs = _pair_document_packs(ids, lengths, sizes, dp_size, limit, cp, ratio)
     rank_packs = schedule_packs(packs, lengths, dp_size, ep_width, mbs, sort_rounds)
-    digest = hashlib.sha256(json.dumps(rank_packs, separators=(",", ":")).encode()).hexdigest()
+    return _serialize(rank_packs, lengths, capacity, limit, cp, ratio, mbs)
+
+
+def sealed_assignments(
+    plan: ConsumptionPlan, lengths: dict[int, int], *, limit: int, cp: int, ratio: int, mbs: int
+) -> tuple[list[list[int]], dict[int, dict]]:
+    """Serialize a complete update against its actual rows and declared backend limit."""
+    counts = {len(rank) for rank in plan.ranks}
+    if len(counts) != 1 or 0 in counts or mbs < 1 or plan.lengths != lengths:
+        raise ValueError("Sealed plan does not cover the expected update")
+    rank_packs = []
+    seen = set()
+    for rank in plan.ranks:
+        groups = []
+        for pack in rank:
+            if not pack.ids or len(pack.offsets) != len(pack.ids) + 1 or pack.offsets[0]:
+                raise ValueError("Invalid sealed boundaries")
+            for identity in pack.ids:
+                if identity in seen:
+                    raise ValueError("Duplicate sealed identity")
+                seen.add(identity)
+            physical = sum(padded_length(lengths[i], cp, ratio) for i in pack.ids)
+            if physical != pack.physical_tokens or physical > limit:
+                raise ValueError("Sealed plan differs from runtime physical budget")
+            groups.append(list(pack.ids))
+        rank_packs.append(groups)
+    return _serialize(rank_packs, lengths, limit, limit, cp, ratio, mbs, sealed=plan.digest)
+
+
+def _layout_hash(layout: object) -> str:
+    return hashlib.sha256(json.dumps(layout, separators=(",", ":")).encode()).hexdigest()
+
+
+def _serialize(rank_packs, lengths, capacity, limit, cp, ratio, mbs, *, sealed=None):
+    if sealed is None:
+        digest = _layout_hash(rank_packs)
+    else:
+        hashes = [_layout_hash([groups, [lengths[i] for pack in groups for i in pack]]) for groups in rank_packs]
+        digest = _layout_hash([sealed, hashes])
     assignments, updates = [], {}
     for rank, groups in enumerate(rank_packs):
         flat = [i for p in groups for i in p]
@@ -130,6 +169,8 @@ def packed_assignments(
             ratio=ratio,
             mbs=mbs,
         )
+        if sealed is not None:
+            header.update(version=2, sealed=sealed)
         for i in flat:
             updates[i] = {PLAN_KEY: {"digest": digest}}
         updates[flat[0]][PLAN_KEY] = header
@@ -150,7 +191,7 @@ def restore_packed_plans(
             raise ValueError("Missing or ambiguous packed-round metadata")
         h = headers[0]
         if (h["version"], h["data_rank"], h["mbs"], h["limit"], h["cp"], h["ratio"]) != (
-            1,
+            2 if "sealed" in h else 1,
             data_rank,
             mbs,
             limit,
@@ -179,10 +220,30 @@ def restore_packed_plans(
                 ids=ids,
             )
         )
+        if "sealed" in h:
+            if [i for pack in h["groups"] for i in pack] != ids:
+                raise ValueError("Sealed identity order changed")
+            result[-1].update(sealed=h["sealed"], data_rank=data_rank, row_hash=_layout_hash([h["groups"], local]))
         offset += len(ids)
     if offset != len(lengths) or not result:
         raise ValueError("Packed-round metadata does not cover fetched samples")
     return result
+
+
+def _validate_sealed_ranks(plans: list[dict], data_size: int) -> None:
+    if len({p.get("sealed") for p in plans}) != 1:
+        raise ValueError("Ranks disagree on sealed update")
+    replicas = Counter(p["data_rank"] for p in plans)
+    if replicas != {rank: len(plans) // data_size for rank in range(data_size)}:
+        raise ValueError("Sealed update is missing rank replicas")
+    hashes = [None] * data_size
+    for p in plans:
+        rank = p["data_rank"]
+        if hashes[rank] is not None and hashes[rank] != p["row_hash"]:
+            raise ValueError("Sealed replica boundaries or lengths disagree")
+        hashes[rank] = p["row_hash"]
+    if _layout_hash([plans[0]["sealed"], hashes]) != plans[0]["digest"]:
+        raise ValueError("Sealed boundaries or lengths disagree with plan digest")
 
 
 def packed_microbatches(plans_by_rank: list[list[dict]], mbs: int, data_size: int) -> list[list[list[int]]]:
@@ -210,8 +271,13 @@ def packed_microbatches(plans_by_rank: list[list[dict]], mbs: int, data_size: in
         if len(identities) != plans[0]["global_count"] or set(identities.values()) != {len(plans) // data_size}:
             raise ValueError("Packed ranks duplicate or omit global sample identities")
         capacity = plans[0]["capacity"]
-        for start in range(0, count, mbs):
-            end = min(start + mbs, count)
+        step = mbs
+        if any("sealed" in p for p in plans):
+            _validate_sealed_ranks(plans, data_size)
+            # One sealed pack per forward until a backend supports independent lanes.
+            step = 1
+        for start in range(0, count, step):
+            end = min(start + step, count)
             cursor = start
             while cursor < end:
                 stop = cursor + 1

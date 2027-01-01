@@ -817,8 +817,14 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "LPT MoE padding requires the matching Relax Megatron router patch.",
             )
             parser.add_argument(
+                "--greedy-fill-packing-window",
+                type=int,
+                default=1000,
+                help="Documents per independent greedy_fill window. SFT GBS counts packs. RL keeps its sample count.",
+            )
+            parser.add_argument(
                 "--sft-packing-strategy",
-                choices=["balanced", "binpack"],
+                choices=["balanced", "binpack", "greedy_fill"],
                 default="balanced",
                 help="Dynamic SFT microbatch packing algorithm; binpack preserves the archived SFT recipe.",
             )
@@ -3563,6 +3569,16 @@ def _parse_args_impl(add_custom_arguments=None, *, model_source=None):
     elif not args.debug_rollout_only:
         args = megatron_validate_args(args)
 
+    args.greedy_fill = args.sft_packing_strategy == "greedy_fill"
+    if args.greedy_fill:
+        if args.sft_wholepack or args.sft_dp_balance_strategy != "kk":
+            raise ValueError("greedy_fill owns pack allocation and cannot use another DP scheduler")
+        if args.train_backend not in ("megatron", "fsdp_turbo"):
+            raise ValueError("greedy_fill requires Megatron or FSDPTurbo")
+        if args.train_backend == "megatron":
+            from relax.backends.megatron.greedy_packing import validate as validate_greedy_fill
+
+            validate_greedy_fill(args)
     configure_sft_data_pipeline(args)
 
     if not skip_sglang:

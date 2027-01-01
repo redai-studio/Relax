@@ -268,6 +268,10 @@ def _prepare_sft_tq_payload(
     )
     assert backend_batch is not None
     custom_meta = [{"total_lengths": int(length)} for length in backend_batch["total_lengths"]]
+    return _sft_storage_payload(backend_batch, custom_meta, storage_manager)
+
+
+def _sft_storage_payload(backend_batch: dict, custom_meta: list[dict], storage_manager: Any) -> dict:
     from transfer_queue.storage.managers.simple_storage_manager import AsyncSimpleStorageManager
 
     if isinstance(storage_manager, AsyncSimpleStorageManager):
@@ -600,6 +604,7 @@ class SFT(Base):
         self._runtime_env = runtime_env
         self.healthy = healthy
         self.step = getattr(config, "start_rollout_id", 0)
+        self._packing = None
 
         self.data_system_client = attach_tq_client(
             self.config.tq_config,
@@ -913,8 +918,14 @@ class SFT(Base):
                     image_preprocess_on_rank=getattr(self.config, "sft_image_preprocess_on_rank", False),
                 )
 
+        if getattr(self.config, "greedy_fill", False):
+            from relax.engine.sft.packed_producer import PackedSFTProducer
+
+            if not isinstance(self._dataset, streaming_dataset.SFTStreamingDataset):
+                raise ValueError("greedy_fill requires SFTStreamingDataset")
+            self._packing = PackedSFTProducer.from_config(self.config)
         if isinstance(self._dataset, streaming_dataset.SFTStreamingDataset):
-            restore_data_state(self.config, self._dataset, self.step, self._train_size)
+            restore_data_state(self.config, self._dataset, self.step, self._train_size, packing=self._packing)
             return
 
         # Preserve custom dataset positioning contracts.
@@ -939,6 +950,8 @@ class SFT(Base):
         deadline = None if timeout_sec is None else asyncio.get_event_loop().time() + timeout_sec
         while not self._stop_event.is_set():
             partitions = await self.data_system_client.async_get_partition_list()
+            if partitions is None and getattr(self, "_packing", None) is not None:
+                raise RuntimeError("Cannot confirm packing completion without a partition list")
             if partitions is None or partition_id not in partitions:
                 return True
             if deadline is not None and asyncio.get_event_loop().time() >= deadline:
@@ -1041,6 +1054,42 @@ class SFT(Base):
         except Exception as exc:
             self._logger.warning(f"print_first_sample failed: {exc}")
 
+    async def _produce_packed_step(self, partition_id: str) -> None:
+        producer = self._packing
+        samples, batch, metadata = await producer.prepare(
+            self._dataset,
+            self.step,
+            force_multimodal_field=self.config.multimodal_keys is not None,
+            force_image_refs_field=getattr(self.config, "sft_image_preprocess_on_rank", False),
+        )
+        save_data_state(self.config, self._dataset, self.step + 1, self._train_size, samples, packing=producer)
+        self._maybe_print_first_sample(samples)
+        payload = _sft_storage_payload(batch, metadata, getattr(self.data_system_client, "storage_manager", None))
+        await self.data_system_client.async_put(partition_id=partition_id, is_last=True, **payload)
+        await self._maybe_produce_eval(self.step + 1)
+        # Actor clears the partition only after successful training. Sampler fetch is not an ack.
+        timeout = float(self.config.sft_tq_timeout_minutes or 30) * 60
+        if not await self._wait_for_partition_drained(partition_id, timeout_sec=timeout):
+            if self._stop_event.is_set():
+                return
+            raise TimeoutError(f"Unacknowledged packing step {partition_id}")
+        packs = [p for rank in producer.issued.ranks for p in rank]
+        sizes = [p.physical_tokens for p in packs]
+        producer.acknowledge()
+        self._logger.info(
+            "[greedy_fill] step=%s window=%s documents=%s packs=%s valid=%s physical=%s min=%s max=%s pending=%s",
+            self.step,
+            producer.stream.plan.window_docs,
+            len(samples),
+            len(packs),
+            sum(p.valid_tokens for p in packs),
+            sum(p.physical_tokens for p in packs),
+            min(sizes),
+            max(sizes),
+            len(producer.stream.pending),
+        )
+        self.step += 1
+
     async def _produce_one_step(self) -> None:
         batch_producers = getattr(self, "_batch_producers", [])
         assert batch_producers or (self._dataset is not None and self._tokenizer is not None)
@@ -1052,6 +1101,11 @@ class SFT(Base):
 
         partition_ids = sft_partition_ids(self.config, self.step)
         num_shards = len(partition_ids)
+        if getattr(self, "_packing", None) is not None:
+            if num_shards != 1 or batch_producers:
+                raise ValueError("Sealed SFT requires a single producer partition")
+            await self._produce_packed_step(partition_ids[0])
+            return
         if batch_producers:
             if len(batch_producers) != num_shards:
                 raise RuntimeError(

@@ -191,6 +191,13 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
         )
 
         packing = kwargs.get("rl_train_packing") if task_name == "train" else None
+        sealed = packing is not None and "plan" in packing
+        if sealed:
+            target_identity_count = packing["rows"]
+            if batch_index != 0 or len(ready_indexes) > target_identity_count:
+                raise ValueError("Sealed GRPO expects exactly one complete optimizer update per partition")
+            if len(ready_indexes) == target_identity_count and len(identity_order) != target_identity_count:
+                raise ValueError("Invalid GRPO response identity coverage")
         if self.placement != "balanced" and packing is None:
             if any(
                 window_id < batch_index and not window.admission_closed
@@ -227,16 +234,23 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
         if packing is None:
             rank_rows = _BalancedRowPlacement.place(selected_rows, lengths, dp_size)
         else:
-            from relax.utils.data.packed_length_rounds import packed_assignments
+            if sealed:
+                from relax.utils.data.rollout_packing import rollout_assignments
 
-            rank_rows, updates = packed_assignments(
-                lengths,
-                dp_size=dp_size,
-                identity_count=target_identity_count,
-                **packing,
-                greedy=True,
-                sort_rounds=True,
-            )
+                rank_rows, updates = rollout_assignments(
+                    {i: custom_meta[i] for i in selected_rows}, dp_size, partition_id, packing
+                )
+            else:
+                from relax.utils.data.packed_length_rounds import packed_assignments
+
+                rank_rows, updates = packed_assignments(
+                    lengths,
+                    dp_size=dp_size,
+                    identity_count=target_identity_count,
+                    **packing,
+                    greedy=True,
+                    sort_rounds=True,
+                )
             partition.set_custom_meta({i: {**custom_meta[i], **plan} for i, plan in updates.items()})
             self._packed_windows[(partition_id, task_name, batch_index)] = updates
         self._admit_identities(task_state, window, selected_identities, rows_by_identity)

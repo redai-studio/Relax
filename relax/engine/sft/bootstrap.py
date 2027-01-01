@@ -93,6 +93,12 @@ def resolve_sft_num_rollout(config: Namespace) -> dict | None:
     # call get_batch — we just need len() to derive num_rollout.
     total_size = len(sizing_dataset)
     dataset_size, eval_size = resolve_sft_eval_split(total_size, getattr(config, "eval_size", None))
+    if getattr(config, "greedy_fill", False):
+        if not config.num_rollout or config.num_rollout <= 0 or not dataset_size:
+            raise ValueError("Sealed SFT requires a positive --num-rollout and a nonempty training dataset")
+        config.num_rollout_per_epoch = config.num_rollout_per_epoch_for_metrics = None
+        config._sft_train_dataset_size = dataset_size
+        return line_offsets_cache or None
     assert dataset_size >= config.rollout_batch_size, (
         f"Offline dataset size {dataset_size} < rollout_batch_size {config.rollout_batch_size}"
     )

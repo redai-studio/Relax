@@ -1362,12 +1362,6 @@ def post_process_rollout_data(args, rollout_data):
         rollout_data.clear()
         rollout_data.update(expanded)
 
-    from relax.backends.megatron.cp_utils import (
-        maybe_padded_total_lengths,
-        needs_unsplit_forward,
-        slice_log_prob_with_cp,
-    )
-
     replay_consumer = replay_data_manager.register_consumer(rollout_kinds(args))
     replay_consumer.receive_references(rollout_data)
     if getattr(args, "use_rollout_mm_embedding_replay", False) and mpu.is_pipeline_first_stage():
@@ -1436,16 +1430,18 @@ def post_process_rollout_data(args, rollout_data):
 
         rollout_data["max_seq_lens"] = [max_seq_len] * len(rollout_data["tokens"])
 
-    padded_total_lengths = (
-        maybe_padded_total_lengths(
+    # A Turbo SFT worker has no Megatron CP fields. Importing the backend
+    # also installs its device adaptor, which would repatch the active worker.
+    padded_total_lengths = None
+    if uses_megatron_cp:
+        from relax.backends.megatron.cp_utils import maybe_padded_total_lengths, needs_unsplit_forward
+
+        padded_total_lengths = maybe_padded_total_lengths(
             rollout_data["total_lengths"],
             args.qkv_format,
             needs_unsplit_forward(args, "multimodal_train_inputs" in rollout_data),
             args=args,
         )
-        if uses_megatron_cp
-        else None
-    )
 
     response_float_fields = [
         "log_probs",
@@ -1491,6 +1487,8 @@ def post_process_rollout_data(args, rollout_data):
                 torch.as_tensor(log_prob, device=field_device, dtype=dtype) for log_prob in rollout_data[key]
             ]
             continue
+        from relax.backends.megatron.cp_utils import slice_log_prob_with_cp
+
         rollout_data[key] = [
             torch.as_tensor(
                 slice_log_prob_with_cp(

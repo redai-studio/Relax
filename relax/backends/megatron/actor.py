@@ -1665,6 +1665,17 @@ class MegatronTrainRayActor(TrainRayActor):
                 if empty_poll_sleep_s > 0:
                     time.sleep(empty_poll_sleep_s)
                 continue
+            if getattr(self.args, "greedy_fill", False):
+                from relax.utils.data.packed_length_rounds import PLAN_KEY
+
+                metadata = batch_meta.get_all_custom_meta()
+                ids = (
+                    [row["sealed_id"] for row in metadata]
+                    if is_offline_mode(self.args)
+                    else list(batch_meta.global_indexes)
+                )
+                rollout_data[PLAN_KEY] = [dict(ids=ids, metadata=metadata)]
+                rollout_data[ROLLOUT_MINI_LOCAL_SAMPLE_COUNTS_KEY] = [len(rollout_data["total_lengths"])]
             batch_index += 1
             if is_offline_mode(self.args):
                 # Start N+1 only after every rank has finalized N. A raw
@@ -4126,6 +4137,12 @@ class MegatronTrainRayActor(TrainRayActor):
         sampling_config = _sampling_config(self.args, task_name)
         if getattr(self.args, "_actor_weight_version", None) is not None:
             sampling_config["training_dp_size"] = mpu.get_data_parallel_world_size(with_context_parallel=False)
+        if getattr(self.args, "greedy_fill", False) and task_name in ("train", "sft_train"):
+            if task_name == "train":
+                from .greedy_packing import rollout_options
+
+                sampling_config["rl_train_packing"] = rollout_options(self.args, rollout_id)
+            batch_size = 1
         # Skip the PP broadcast when PP world size is 1: it's a self-broadcast
         # but still pays the full pickle cost on every TP rank-0 fetcher
         # (multimodal pixel_values can be hundreds of MB → seconds per call).

@@ -446,6 +446,14 @@ class Controller:
         from relax.backends.fsdp_turbo.turbo_config_utils import length_round_sampler
 
         round_sampler = length_round_sampler(self.config, algo_key, dp_size)
+        if (
+            algo_key == "sft"
+            and getattr(self.config, "greedy_fill", False)
+            and self.config.train_backend == "megatron"
+        ):
+            from relax.utils.data.length_sorted_rounds import LengthSortedRoundSampler
+
+            round_sampler = LengthSortedRoundSampler(dp_size, self.config.global_batch_size, 1, sealed=True)
         if round_sampler is not None:
             sampler = round_sampler
             logger.info("Using LengthSortedRoundSampler with dp_size=%s", dp_size)
