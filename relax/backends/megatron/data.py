@@ -1718,7 +1718,10 @@ def get_data_iterator(
         )
         dist.all_reduce(required_num_microbatches, op=dist.ReduceOp.MAX, group=dp_group)
         if vpp_size > 1:
-            if check_moe:
+            if getattr(config, "relax_min_vp_group", False) and not check_moe:
+                # The schedule picks G after the DP MAX. Only M < PP needs padding.
+                required_num_microbatches.clamp_(min=config.pipeline_model_parallel_size)
+            elif check_moe:
                 required_num_microbatches[:-1] = _round_up_to_microbatch_group(
                     required_num_microbatches[:-1], microbatch_group_size_per_vp_stage
                 )

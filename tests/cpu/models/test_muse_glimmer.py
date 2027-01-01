@@ -2202,3 +2202,71 @@ def test_muse_glimmer_model_scatter_features_matches_and_validates():
 
     with pytest.raises(ValueError, match="token count mismatch"):
         MuseGlimmerModel._scatter_features(embeds, input_ids, feats[:1], token_id=99)
+
+
+def test_muse_glimmer_provider_configure_runtime_vpp2_hybrid_pattern():
+    """SFT VPP=2 hybrid_layer_pattern validates 8 segments and enables dynamic min-G grouping."""
+    from relax.models.muse_glimmer.provider import MuseGlimmerModelProvider
+
+    pattern = "****|*******|********|*******|*****|*******|*******|*******"
+    provider = MuseGlimmerModelProvider(
+        num_layers=52,
+        hidden_size=256,
+        ffn_hidden_size=512,
+        num_attention_heads=4,
+        num_query_groups=2,
+        tensor_model_parallel_size=2,
+        pipeline_model_parallel_size=4,
+        virtual_pipeline_model_parallel_size=2,
+        num_layers_in_first_pipeline_stage=10,
+        num_layers_in_last_pipeline_stage=12,
+        params_dtype=torch.bfloat16,
+        bf16=True,
+    )
+    args = SimpleNamespace(
+        loss_type="sft",
+        hybrid_layer_pattern=pattern,
+        use_dynamic_batch_size=True,
+        freeze_language_model=False,
+        freeze_vision_model=True,
+        freeze_vision_projection=False,
+        recompute_granularity="full",
+    )
+    provider.configure_runtime(args)
+    assert provider.hybrid_layer_pattern == pattern
+    assert provider.num_layers_in_first_pipeline_stage is None
+    assert provider.num_layers_in_last_pipeline_stage is None
+    assert getattr(provider, "relax_min_vp_group", False) is True
+    assert provider.microbatch_group_size_per_vp_stage == 4
+
+    model_cfg = provider.to_model_config()
+    assert model_cfg.hybrid_layer_pattern == pattern
+    assert getattr(model_cfg.transformer, "relax_min_vp_group", False) is True
+    assert model_cfg.transformer.microbatch_group_size_per_vp_stage == 4
+
+    # Invalid segment count, empty segment, and mismatched layer count are rejected.
+    for bad_pattern in (
+        "****|*******|********|*******",
+        "****||********|*******|*****|*******|*******|*******",
+        "***|*******|********|*******|*****|*******|*******|*******",
+    ):
+        bad_args = SimpleNamespace(**{**vars(args), "hybrid_layer_pattern": bad_pattern})
+        with pytest.raises(ValueError, match="nonempty Muse segments"):
+            provider.configure_runtime(bad_args)
+
+    # Non-SFT runs do not activate relax_min_vp_group.
+    rl_provider = MuseGlimmerModelProvider(
+        num_layers=52,
+        hidden_size=256,
+        ffn_hidden_size=512,
+        num_attention_heads=4,
+        num_query_groups=2,
+        tensor_model_parallel_size=2,
+        pipeline_model_parallel_size=4,
+        virtual_pipeline_model_parallel_size=2,
+        params_dtype=torch.bfloat16,
+        bf16=True,
+    )
+    rl_args = SimpleNamespace(**{**vars(args), "loss_type": "policy_loss"})
+    rl_provider.configure_runtime(rl_args)
+    assert getattr(rl_provider, "relax_min_vp_group", False) is False

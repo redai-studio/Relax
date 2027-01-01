@@ -109,6 +109,7 @@ from .model_provider import (
 )
 from .selective_logits import supports_selective_head_rows
 from .train_trace_ranges import microbatch_trace_ranges, train_range
+from .vpp import set_min_vp_group
 
 
 if TYPE_CHECKING:
@@ -1493,6 +1494,8 @@ def forward_only(
         num_steps_per_rollout = len(num_microbatches)
         with _schedule_timers(config, timers):
             for step_id in range(num_steps_per_rollout):
+                for chunk in model:
+                    set_min_vp_group(get_model_config(chunk), num_microbatches[step_id])
                 forward_data_store += forward_backward_func(
                     forward_step_func=forward_step,
                     data_iterator=data_iterator,
@@ -1787,6 +1790,8 @@ def train_one_step(
             vision_batches = prepare_vision(data_iterator[0], num_microbatches)
 
     config = getattr(model[0], "config", None)
+    for chunk in model:
+        set_min_vp_group(get_model_config(chunk), num_microbatches)
     use_streaming = (
         args.use_dynamic_batch_size
         and args.fully_async

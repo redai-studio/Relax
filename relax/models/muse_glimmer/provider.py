@@ -250,6 +250,20 @@ class MuseGlimmerModelProvider(ModelProviderMixin[MuseGlimmerModel], MuseGlimmer
         )
 
     def configure_runtime(self, args: Namespace) -> None:
+        pattern = getattr(args, "hybrid_layer_pattern", None)
+        if pattern and "|" in pattern and getattr(args, "loss_type", None) == "sft":
+            pp_size = self.pipeline_model_parallel_size
+            vp_size = self.virtual_pipeline_model_parallel_size or 1
+            parts = pattern.split("|")
+            if len(parts) != pp_size * vp_size or not all(parts) or "".join(parts) != "*" * self.num_layers:
+                raise ValueError(f"Expected {pp_size * vp_size} nonempty Muse segments and {self.num_layers} stars")
+            self.hybrid_layer_pattern = pattern
+            self.num_layers_in_first_pipeline_stage = None
+            self.num_layers_in_last_pipeline_stage = None
+            if vp_size == 2 and getattr(args, "use_dynamic_batch_size", False):
+                # to_model_config forwards public runtime attributes to each chunk.
+                self.relax_min_vp_group = True
+                self.microbatch_group_size_per_vp_stage = pp_size
         # Use Transformer Engine backend by default so packed THD sequences,
         # FlashAttention sliding windows, and CP work at full speed.
         if os.environ.get("RELAX_MUSE_GLIMMER_LOCAL_IMPL") == "1":

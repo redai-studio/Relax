@@ -188,6 +188,16 @@ submit_910c_job() {
     mkdir -p "$log_dir"
     local ray_args=(--address "${RAY_DASHBOARD_ADDRESS:-$default_address}" --runtime-env-json "$runtime")
     if [[ ${RAY_NO_WAIT:-0} == 1 ]]; then ray_args+=(--no-wait); fi
-    ray job submit "${ray_args[@]}" -- python3 -m relax.entrypoints.train "$@" \
+    # Ray joins entrypoint tokens into a shell command string and only quotes tokens with spaces.
+    # Single-quote empty or space-free tokens containing shell metacharacters (e.g. --hybrid-layer-pattern, compact JSON).
+    local ray_train_args=() arg
+    for arg in "$@"; do
+        if [[ -z $arg || ($arg != *" "* && $arg =~ [^A-Za-z0-9_@%+=:,./-]) ]]; then
+            ray_train_args+=("'${arg//\'/\'\\\'\'}'")
+        else
+            ray_train_args+=("$arg")
+        fi
+    done
+    ray job submit "${ray_args[@]}" -- python3 -m relax.entrypoints.train "${ray_train_args[@]}" \
         2>&1 | tee "$log_dir/$EXP_NAME-$(date +%Y%m%d-%H%M%S).log"
 }

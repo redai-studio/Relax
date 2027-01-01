@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 #
 # Muse-Glimmer-1.5-30B multimodal SFT on 16 Ascend 910C NPUs per node.
-# Defaults: TP=2, PP=4, CP=1, DP=2 on one node; TE-NPU fused sliding-window attention.
+# Defaults: TP=2, PP=4, VPP=2 (frozen ViT), CP=1, DP=2 on one node; 16K packing with 32K admission.
 #
 # Usage on the head of an existing Ray cluster:
 #   MODEL_DIR=/models PROMPT_DATA=/data/train.jsonl SAVE_DIR=/outputs \
@@ -79,28 +79,65 @@ DEFAULT_NPU_IDS=$(seq -s, 0 $((NPUS_PER_NODE - 1)))
 export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-${DEFAULT_NPU_IDS}}"
 export HCCL_HOST_SOCKET_PORT_RANGE="${HCCL_HOST_SOCKET_PORT_RANGE:-63000-63150}"
 export HCCL_NPU_SOCKET_PORT_RANGE="${HCCL_NPU_SOCKET_PORT_RANGE:-64000-64150}"
-export PYTORCH_NPU_ALLOC_CONF="${USER_PYTORCH_NPU_ALLOC_CONF:-expandable_segments:False}"
 export HCCL_OP_EXPANSION_MODE="${HCCL_OP_EXPANSION_MODE:-AIV}"
 export FREEZE_VISION_MODEL="${FREEZE_VISION_MODEL:-1}"
+
+# Default 52-layer PP=4 layout:
+# - Frozen ViT: 8-segment VPP=2 split (4|7|8|7|5|7|7|7) to balance PP stages and cut pipeline bubble.
+#   Set HYBRID_PP_PATTERN="" to fall back to VPP=1 (10|15|15|12).
+# - Unfrozen ViT: VPP=1 split (8|16|16|12) leaving headroom on PP0 for trainable 50-layer ViT.
+if [[ ${PP} -eq 4 && ${FREEZE_VISION_MODEL} == 1 ]]; then
+    HYBRID_PP_PATTERN="${HYBRID_PP_PATTERN-****|*******|********|*******|*****|*******|*******|*******}"
+else
+    HYBRID_PP_PATTERN="${HYBRID_PP_PATTERN-}"
+fi
+
+if [[ -n ${HYBRID_PP_PATTERN} ]]; then
+    DEFAULT_NPU_ALLOC_CONF="expandable_segments:True"
+    DEFAULT_OVERLAP_P2P_COMM=0
+    if [[ ${FREEZE_VISION_MODEL} == 1 ]]; then
+        DEFAULT_OPTIMIZER_OFFLOAD_FRACTION=0.3
+    else
+        DEFAULT_OPTIMIZER_OFFLOAD_FRACTION=1.0
+    fi
+else
+    DEFAULT_NPU_ALLOC_CONF="expandable_segments:False"
+    DEFAULT_OVERLAP_P2P_COMM=1
+    DEFAULT_OPTIMIZER_OFFLOAD_FRACTION=1.0
+fi
+export PYTORCH_NPU_ALLOC_CONF="${USER_PYTORCH_NPU_ALLOC_CONF:-${DEFAULT_NPU_ALLOC_CONF}}"
 
 source "${RELAX}/scripts/models/${MODEL_CONFIG:-muse-glimmer-1.5-30B}.sh"
 
 NUM_EPOCHS="${NUM_EPOCHS:-1}"
 GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-32}"
-MAX_TOKENS_PER_GPU="${MAX_TOKENS_PER_GPU:-32768}"
+MAX_TOKENS_PER_GPU="${MAX_TOKENS_PER_GPU:-16384}"
+DEFAULT_SFT_SEQ_LENGTH=$(( MAX_TOKENS_PER_GPU > 32768 ? MAX_TOKENS_PER_GPU : 32768 ))
+SFT_SEQ_LENGTH="${SFT_SEQ_LENGTH:-${DEFAULT_SFT_SEQ_LENGTH}}"
+if [[ -z ${SFT_OVERSIZE_STRATEGY:-} ]]; then
+    if (( MAX_TOKENS_PER_GPU < SFT_SEQ_LENGTH )); then
+        SFT_OVERSIZE_STRATEGY=custom
+    else
+        SFT_OVERSIZE_STRATEGY=skip
+    fi
+fi
+if [[ ${SFT_OVERSIZE_STRATEGY} == custom ]]; then
+    SFT_OVERSIZE_CUSTOM_FUNCTION_PATH="${SFT_OVERSIZE_CUSTOM_FUNCTION_PATH:-relax.engine.sft.dataset.oversize.keep_within_sequence_limit}"
+fi
 RECOMPUTE="${RECOMPUTE:-full}"
 RECOMPUTE_MODULES="${RECOMPUTE_MODULES:-core_attn mlp layernorm}"
-OPTIMIZER_OFFLOAD_FRACTION="${OPTIMIZER_OFFLOAD_FRACTION:-1.0}"
+OPTIMIZER_OFFLOAD_FRACTION="${OPTIMIZER_OFFLOAD_FRACTION:-${DEFAULT_OPTIMIZER_OFFLOAD_FRACTION}}"
+OVERLAP_P2P_COMM="${OVERLAP_P2P_COMM:-${DEFAULT_OVERLAP_P2P_COMM}}"
 ATTENTION_BACKEND="${ATTENTION_BACKEND:-flash}"
 LR="${LR:-5e-6}"
 RECOMPUTE_LOSS_FUNCTION="${RECOMPUTE_LOSS_FUNCTION:-1}"
 OVERLAP_DISTRIBUTED_OPTIMIZER="${OVERLAP_DISTRIBUTED_OPTIMIZER:-0}"
 SAVE_CHECKPOINT="${SAVE_CHECKPOINT:-1}"
 
-# The 50-layer ViT runs on PP0 and lm_head (202K vocab) runs on PP3; default
-# 52-layer PP=4 splits leave headroom for 32K packing + offline SFT eval:
-# 10|15|15|12 (frozen ViT) and 8|16|16|12 (unfrozen ViT).
-if [[ ${PP} -eq 4 ]]; then
+if [[ -n ${HYBRID_PP_PATTERN} ]]; then
+    PP_FIRST_LAYERS=""
+    PP_LAST_LAYERS=""
+elif [[ ${PP} -eq 4 ]]; then
     if [[ ${FREEZE_VISION_MODEL} == 0 ]]; then
         PP_FIRST_LAYERS="${PP_FIRST_LAYERS-8}"
     else
@@ -146,9 +183,9 @@ SFT_ARGS=(
     --image-min-token-num "${IMAGE_MIN_TOKEN_NUM:-1}"
     --global-batch-size "${GLOBAL_BATCH_SIZE}"
     --use-dynamic-batch-size
-    --seq-length "${MAX_TOKENS_PER_GPU}"
+    --seq-length "${SFT_SEQ_LENGTH}"
     --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU}"
-    --sft-oversize-strategy "${SFT_OVERSIZE_STRATEGY:-skip}"
+    --sft-oversize-strategy "${SFT_OVERSIZE_STRATEGY}"
     --balance-data
     --per-rank-fetch
     --sft-prefetch-num-workers "${SFT_PREFETCH_WORKERS:-8}"
@@ -156,6 +193,9 @@ SFT_ARGS=(
     --sft-max-in-flight-steps "${SFT_MAX_IN_FLIGHT_STEPS:-4}"
     --sft-train-data-prefetch
 )
+if [[ -n ${SFT_OVERSIZE_CUSTOM_FUNCTION_PATH:-} ]]; then
+    SFT_ARGS+=(--sft-oversize-custom-function-path "${SFT_OVERSIZE_CUSTOM_FUNCTION_PATH}")
+fi
 if [[ -n ${TOOL_KEY} ]]; then SFT_ARGS+=(--tool-key "${TOOL_KEY}"); fi
 if [[ -n ${MULTIMODAL_KEYS} ]]; then SFT_ARGS+=(--multimodal-keys "${MULTIMODAL_KEYS}"); fi
 if [[ -n ${APPLY_CHAT_TEMPLATE_KWARGS} ]]; then
@@ -194,6 +234,12 @@ if [[ ${PP} -gt 1 && -n ${PP_FIRST_LAYERS:-} ]]; then
 fi
 if [[ ${PP} -gt 1 && -n ${PP_LAST_LAYERS:-} ]]; then
     PERF_ARGS+=(--decoder-last-pipeline-num-layers "${PP_LAST_LAYERS}")
+fi
+if [[ -n ${HYBRID_PP_PATTERN} ]]; then
+    PERF_ARGS+=(--hybrid-layer-pattern "${HYBRID_PP_PATTERN}")
+fi
+if [[ ${OVERLAP_P2P_COMM} == 0 ]]; then
+    PERF_ARGS+=(--no-overlap-p2p-communication)
 fi
 if [[ ${RECOMPUTE} == full ]]; then
     PERF_ARGS+=(
@@ -246,13 +292,28 @@ MISC_ARGS=(
     --accumulate-allreduce-grads-in-fp32
     --attention-softmax-in-fp32
     --attention-backend "${ATTENTION_BACKEND}"
-    --use-health-check
 )
+
+# Relax uses store_true (default false). Consume the negative alias here.
+extra_args=()
+for arg in "$@"; do
+    if [[ $arg == --no-use-health-check ]]; then
+        USE_HEALTH_CHECK=0
+    else
+        extra_args+=("$arg")
+    fi
+done
+set -- "${extra_args[@]}"
+case ${USE_HEALTH_CHECK:-1} in
+    1) MISC_ARGS+=(--use-health-check) ;;
+    0) ;;
+    *) echo "USE_HEALTH_CHECK must be 0 or 1" >&2; exit 2 ;;
+esac
 if [[ ${FREEZE_VISION_MODEL} == 1 ]]; then MISC_ARGS+=(--freeze-vision-model); fi
 
 # The shared submit helper overlays explicit shell values on the runtime environment.
-RUNTIME_ENV_JSON=$(jq -ce '.env_vars.RELAX_SELECTIVE_LOGITS //= "1"' <<< "${RUNTIME_ENV_JSON:-"{}"}")
-extra_env=(HCCL_OP_EXPANSION_MODE RELAX_SELECTIVE_LOGITS)
+RUNTIME_ENV_JSON=$(jq -ce '.env_vars.RELAX_SELECTIVE_LOGITS //= "1" | .env_vars.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS //= "1"' <<< "${RUNTIME_ENV_JSON:-"{}"}")
+extra_env=(HCCL_OP_EXPANSION_MODE RELAX_SELECTIVE_LOGITS RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS)
 TRAIN_ARGS=(
     --resource "{\"sft\": [1, 0], \"actor\": [1, ${ACTOR_NPUS}]}"
     --actor-num-nodes "${NNODES}"
