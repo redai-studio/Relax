@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
@@ -9,11 +10,28 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from relax.utils.agentic_obs.records import UNASSIGNED_SAMPLE_EXPORT_ID
+from relax.utils.logging_utils import get_logger
 from relax.utils.sampling_mask import RolloutSamplingMask
 
 
 if TYPE_CHECKING:
     import numpy as np
+
+
+logger = get_logger(__name__)
+_PREFIX_CACHE_WARNED_REASONS: set[str] = set()
+
+
+def _warn_prefix_cache_once(reason: str) -> None:
+    if reason not in _PREFIX_CACHE_WARNED_REASONS:
+        _PREFIX_CACHE_WARNED_REASONS.add(reason)
+        logger.warning("Skipping prefix cache attribution: %s", reason)
+
+
+def _cache_count(value: Any) -> int | None:
+    if value is None:
+        return 0
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
 _SPEC_TOKEN_COUNT_KEYS = (
@@ -235,27 +253,82 @@ class Sample:
     class PrefixCacheInfo:
         cached_tokens: int = 0
         total_prompt_tokens: int = 0
+        device_cached_tokens: int = 0
+        host_cached_tokens: int = 0
+        storage_cached_tokens: int = 0
 
         @property
         def prefix_cache_hit_rate(self) -> float:
             return self.cached_tokens / self.total_prompt_tokens if self.total_prompt_tokens > 0 else 0.0
 
-        def add(self, meta_info: dict):
-            self.cached_tokens += meta_info.get("cached_tokens", 0)
-            # new_tokens = input_tokens - cached_tokens
-            self.total_prompt_tokens += meta_info.get("prompt_tokens", 0)
+        @staticmethod
+        def parse_nonnegative_int(value: Any) -> int:
+            return _cache_count(value) or 0
 
-        def to_dict(self):
+        @classmethod
+        def parse_meta_info(cls, meta_info: Mapping[str, Any] | None) -> dict[str, int]:
+            """Attribute one backend attempt before summing across retries or turns."""
+            if not isinstance(meta_info, Mapping):
+                return cls().to_dict()
+            cached = _cache_count(meta_info.get("cached_tokens"))
+            prompt = _cache_count(meta_info.get("prompt_tokens"))
+            out = cls(cached_tokens=cached or 0, total_prompt_tokens=prompt or 0).to_dict()
+            if cached is None or prompt is None:
+                _warn_prefix_cache_once("invalid token totals")
+                return out
+            if not cached:
+                return out
+
+            details = meta_info.get("cached_tokens_details")
+            if cached > prompt:
+                _warn_prefix_cache_once("cached_tokens exceeds prompt_tokens")
+                return out
+            if details is None:
+                _warn_prefix_cache_once("missing cached_tokens_details")
+                return out
+            if not isinstance(details, Mapping):
+                _warn_prefix_cache_once("invalid cached_tokens_details type")
+                return out
+
+            device = _cache_count(details.get("device"))
+            host = _cache_count(details.get("host"))
+            storage = _cache_count(details.get("storage"))
+            # A future tier must not silently count as complete attribution.
+            unknown = any(
+                key not in {"device", "host", "storage", "storage_backend"}
+                and isinstance(value, int)
+                and not isinstance(value, bool)
+                and value != 0
+                for key, value in details.items()
+            )
+            if unknown or device is None or host is None or storage is None or device + host + storage != cached:
+                _warn_prefix_cache_once("invalid or inconsistent cached_tokens_details")
+                return out
+            out.update(device_cached_tokens=device, host_cached_tokens=host, storage_cached_tokens=storage)
+            return out
+
+        def add(self, meta_info: dict) -> None:
+            for key, value in self.parse_meta_info(meta_info).items():
+                setattr(self, key, getattr(self, key) + value)
+
+        def to_dict(self) -> dict[str, int]:
             return {
                 "cached_tokens": self.cached_tokens,
                 "total_prompt_tokens": self.total_prompt_tokens,
+                "device_cached_tokens": self.device_cached_tokens,
+                "host_cached_tokens": self.host_cached_tokens,
+                "storage_cached_tokens": self.storage_cached_tokens,
             }
 
-        @staticmethod
-        def from_dict(data: dict):
-            info = Sample.PrefixCacheInfo()
-            info.cached_tokens = data.get("cached_tokens", 0)
-            info.total_prompt_tokens = data.get("total_prompt_tokens", 0)
+        @classmethod
+        def from_dict(cls, data: Mapping[str, Any] | None) -> Sample.PrefixCacheInfo:
+            if not isinstance(data, Mapping):
+                return cls()
+            info = cls(**{key: cls.parse_nonnegative_int(data.get(key)) for key in cls.__dataclass_fields__})
+            # Saved samples may combine attributed and unattributed attempts.
+            attributed = info.device_cached_tokens + info.host_cached_tokens + info.storage_cached_tokens
+            if attributed > min(info.cached_tokens, info.total_prompt_tokens):
+                return cls(cached_tokens=info.cached_tokens, total_prompt_tokens=info.total_prompt_tokens)
             return info
 
     prefix_cache_info: PrefixCacheInfo = field(default_factory=PrefixCacheInfo)
@@ -286,7 +359,7 @@ class Sample:
             data["rollout_sampling_mask"] = RolloutSamplingMask(**data["rollout_sampling_mask"])
         data["status"] = Sample.Status(data["status"])
         data["spec_info"] = Sample.SpecInfo.from_dict(data.get("spec_info", {}))
-        data["prefix_cache_info"] = Sample.PrefixCacheInfo.from_dict(data.get("prefix_cache_info", {}))
+        data["prefix_cache_info"] = Sample.PrefixCacheInfo.from_dict(data.get("prefix_cache_info") or {})
         data["weight_version_spans"] = [
             WeightVersionSpan(**span) if isinstance(span, dict) else span
             for span in data.get("weight_version_spans", [])

@@ -96,6 +96,10 @@ Pausing generation does not complete pending GPU↔CPU transfers. The accompanyi
 
 Inspect actual engine roles, `enable_hierarchical_cache`, host allocations, and `hicache_storage_backend=null`. Native generation responses can attribute hits through `cached_tokens_details.device` and `.host`; `.storage` should be zero in this CPU configuration. Details may be `null` for a zero-hit response. A host-pool allocation alone does not prove CPU restoration: also check H2D counters and output correctness.
 
+Rollout and evaluation metrics count each exported Sample, so two branches count their shared prefix twice. The device, host and storage hit rates use the same total prompt tokens as `prefix_cache_hit_rate`. SGLang may report undifferentiated hits as device hits.
+
+Relax leaves an attempt's hits in `prefix_cache_unattributed_cached_tokens` if the breakdown is missing or conflicts with the hit total, or if cached hits exceed the prompt length. `prefix_cache_attribution_coverage` is the fraction of hits attributed to a tier and is omitted when there are no hits.
+
 | Symptom | Check |
 | --- | --- |
 | No CPU hits | Prefix still on GPU, insufficient checkpoint length, weight invalidation, or routing to another engine |

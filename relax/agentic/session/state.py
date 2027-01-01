@@ -35,10 +35,7 @@ class RequestKind(str, Enum):
 
 
 # Zero-valued prefix-cache accounting shape accumulated across resumptions.
-_EMPTY_PREFIX_CACHE_DELTA = {
-    "cached_tokens": 0,
-    "total_prompt_tokens": 0,
-}
+_EMPTY_PREFIX_CACHE_DELTA = Sample.PrefixCacheInfo().to_dict()
 
 
 @dataclass(frozen=True)
