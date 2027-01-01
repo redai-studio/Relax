@@ -216,6 +216,43 @@ def test_hc_fusion_production_width_dynamic_tokens(runtime, monkeypatch, combine
 
 
 @gpu
+@pytest.mark.parametrize("combine", [False, True])
+def test_hc_projection_replay(runtime, monkeypatch, combine):
+    from relax.models.qwen3_8.ops import hc_triton_mix
+
+    monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_MIX", "1")
+    monkeypatch.setenv("RELAX_QWEN38_QSA_RECOMPUTE_REPLAY", "1")
+    monkeypatch.setenv("RELAX_QWEN38_HC_RECOMPUTE", "0")
+    make, _ = runtime
+    model = make(combine, hidden_size=2048, rank=256)
+    x = torch.randn(31, 1, 8192, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    linear = Mock(wraps=torch.nn.functional.linear)
+    monkeypatch.setattr(hc_triton_mix, "F", SimpleNamespace(linear=linear))
+
+    def loss(value):
+        outputs = model._mix(value)
+        return sum(out.float().square().mean() for out in outputs if out is not None)
+
+    def run(enabled):
+        monkeypatch.setenv("RELAX_QWEN38_HC_PROJECTION_REPLAY", str(int(enabled)))
+        linear.reset_mock()
+        result = tp_random.checkpoint(loss, False, x)
+        result.backward()
+        grads = [value.grad for value in (x, *model.parameters())]
+        model.zero_grad(set_to_none=True)
+        x.grad = None
+        return result.detach(), grads
+
+    reference, reference_grads = run(False)
+    actual, grads = run(True)
+    # Only the wide up projection runs twice.
+    assert [call.args[1].shape[0] for call in linear.call_args_list] == [256, 8192] + ([4] if combine else []) + [8192]
+    assert torch.equal(actual, reference)
+    for grad, expected in zip(grads, reference_grads):
+        _close(grad, expected)
+
+
+@gpu
 def test_hc_mixer_cache_limit_preserves_output_and_gradients(runtime):
     make, original = runtime
     # With one entry, the decoder and output-mixer signatures cannot both
