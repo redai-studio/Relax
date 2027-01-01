@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
 """CI utilities for Megatron backend testing."""
 
 from collections.abc import Sequence
@@ -53,7 +55,9 @@ def assert_critic_value_head_updated(
     )
 
 
-def check_mtp_only_grad(model: Sequence[DDP], step_id: int, require_non_mtp_zero: bool = True) -> None:
+def check_mtp_only_grad(
+    model: Sequence[DDP], step_id: int, require_non_mtp_zero: bool = True, *, require_mtp_nonzero: bool = True
+) -> None:
     """Check MTP gradients and optionally require only MTP parameters to have
     gradients.
 
@@ -65,9 +69,10 @@ def check_mtp_only_grad(model: Sequence[DDP], step_id: int, require_non_mtp_zero
         model: Sequence of DDP-wrapped model chunks.
         step_id: Current step index for logging.
         require_non_mtp_zero: Whether non-MTP gradients should be rejected.
+        require_mtp_nonzero: Whether a local MTP gradient must be non-zero.
 
     Raises:
-        AssertionError: If any non-MTP parameter has a non-zero gradient.
+        AssertionError: If a required gradient check fails.
     """
     non_mtp_nonzero_grads = []
     mtp_nonzero_grads = []
@@ -99,7 +104,7 @@ def check_mtp_only_grad(model: Sequence[DDP], step_id: int, require_non_mtp_zero
         f"MTP params on this rank: {mtp_param_count}, "
         f"MTP params with non-zero grad: {len(mtp_nonzero_grads)}, "
         f"non-MTP params with non-zero grad: {len(non_mtp_nonzero_grads)}, "
-        f"require_non_mtp_zero={require_non_mtp_zero}"
+        f"require_non_mtp_zero={require_non_mtp_zero}, require_mtp_nonzero={require_mtp_nonzero}"
     )
 
     if require_non_mtp_zero and non_mtp_nonzero_grads:
@@ -117,11 +122,11 @@ def check_mtp_only_grad(model: Sequence[DDP], step_id: int, require_non_mtp_zero
         logger.info(f"[CI MTP Grad Check] Step {step_id}: no local MTP parameters; skipping MTP grad assertion")
         return
 
-    # Also verify that MTP params do have gradients (otherwise the test is not valid)
-    assert len(mtp_nonzero_grads) > 0, (
-        "Expected MTP parameters to have non-zero gradients, but all were zero. "
-        "This may indicate the MTP loss is not being computed."
-    )
+    if require_mtp_nonzero:
+        assert len(mtp_nonzero_grads) > 0, (
+            "Expected MTP parameters to have non-zero gradients, but all were zero. "
+            "This may indicate the MTP loss is not being computed."
+        )
 
 
 def check_mtp_loss(mtp_loss: float, max_mtp_loss: float = 1.0) -> None:

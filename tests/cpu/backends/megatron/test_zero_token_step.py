@@ -301,6 +301,166 @@ def test_train_one_step_preserves_logical_batch_and_capture(
     assert grad_norm == (0.0 if zero_tokens else 1.0)
 
 
+@pytest.mark.parametrize("per_token", [False, True], ids=["sample-mean", "token-mean"])
+def test_mtp_only_step_skips_empty_draft_targets_without_changing_normalization(model_module, monkeypatch, per_token):
+    from relax.backends.megatron.loss import loss_function
+    from relax.utils.sft_utils import align_sample_mask
+
+    args = _make_args()
+    args.loss_type = "sft"
+    args.mtp_only_training = args.enable_mtp_training = True
+    args.calculate_per_token_loss = per_token
+    args.allgather_cp = False
+    args.qkv_format = "thd"
+    monkeypatch.setattr(model_module.mpu, "get_data_parallel_world_size", lambda **kwargs: 1)
+    _patch_mpu(
+        monkeypatch,
+        model_module,
+        pp_size=1,
+        is_last_stage=True,
+        all_reduce_impl=lambda tensor, group=None: None,
+        broadcast_impl=None,
+    )
+
+    def microbatch(targets, prompt=0, dummy=False, *, cp_size=1, cp_rank=0, local_tokens=None, draft_tokens=None):
+        # Each row is a separate document. Positions are zero-based.
+        masks = [
+            align_sample_mask(torch.arange(prompt, 4).eq(target).int(), 4, 4 - prompt, False) for target in targets
+        ]
+        batch = {
+            "total_lengths": [4] * len(masks),
+            "response_lengths": [4 - prompt] * len(masks),
+            "loss_masks": masks,
+            "dynamic_cp_size": cp_size,
+            "dynamic_cp_rank": cp_rank,
+            "__is_dummy__": dummy,
+        }
+        if draft_tokens is not None:
+            batch["mtp_loss_stats"] = {"num_tokens": torch.tensor(draft_tokens)}
+        _, normalizer, metrics = loss_function(args, batch, 1, torch.ones(1, requires_grad=True))
+        if local_tokens is None:
+            local_tokens = 0 if dummy else len(masks)
+        assert normalizer == (local_tokens if per_token else 1)
+        assert metrics["values"][0] == (local_tokens if per_token else 0)
+        return metrics
+
+    def skipped(*microbatches):
+        _, _, tokens = model_module._reduce_loss_metrics(list(microbatches), args)
+        return model_module._is_global_zero_token_step(tokens)
+
+    # The second token is a valid main target, but has no two-token predictor.
+    assert skipped(microbatch([1, 1]), microbatch([2], dummy=True))
+    assert skipped(microbatch([1], prompt=1))
+    assert not skipped(microbatch([1, 2]))
+    assert not skipped(microbatch([2]), microbatch([1]))
+    assert not skipped(microbatch([2], prompt=2))
+
+    # For length four, CP rank 0 owns predictors [0, 3] and rank 1 owns [1, 2].
+    # Only the document start loses a target, not the start of rank 1's shard.
+    for target, counts in ((1, (1, 0)), (2, (0, 1))):
+        shards = [
+            microbatch([target], cp_size=2, cp_rank=rank, local_tokens=count) for rank, count in enumerate(counts)
+        ]
+        assert skipped(*shards) is (target == 1)
+
+    # A draft on rank 0 can predict a label whose main predictor is on rank 1.
+    assert not skipped(
+        microbatch([2], cp_size=2, cp_rank=0, local_tokens=0, draft_tokens=1),
+        microbatch([2], cp_size=2, cp_rank=1, local_tokens=1, draft_tokens=0),
+    )
+
+
+def test_train_one_step_mtp_only_ci_checks_gradients_on_empty_and_valid_steps(model_module, monkeypatch):
+    args = _make_args()
+    args.loss_type = "sft"
+    args.ci_test = args.enable_mtp_training = args.mtp_only_training = True
+    args.calculate_per_token_loss = True
+    args.use_opd = args.sft_chunked_logits = args.allgather_cp = False
+    args.qkv_format = "thd"
+    args.data_pad_size_multiplier = 1
+
+    # The first next-token predictor has supervision, but no MTP row can predict its target.
+    mask = torch.tensor([1, 0, 0])
+    batch = {
+        "tokens": torch.arange(3).unsqueeze(0),
+        "packed_seq_params": None,
+        "full_loss_masks": mask.unsqueeze(0),
+        "loss_masks": [mask],
+        "total_lengths": [3],
+        "response_lengths": [3],
+        "dynamic_cp_size": 1,
+        "dynamic_cp_rank": 0,
+    }
+
+    class Chunk(torch.nn.Module):
+        masked = False
+
+        def __init__(self):
+            super().__init__()
+            self.decoder = torch.nn.Linear(1, 1, bias=False)
+            self.decoder.mtp = torch.nn.Linear(1, 1, bias=False)
+
+        def zero_grad_buffer(self):
+            self.zero_grad()
+
+        def forward(self, **kwargs):
+            if self.masked:
+                # The VL bridge copies the options and filters the sole draft target.
+                options = dict(kwargs["mtp_kwargs"])
+                options["mtp_loss_stats"]["num_tokens"] = torch.tensor(0)
+            return self.decoder.mtp.weight
+
+    chunk = Chunk()
+
+    def schedule(forward_step_func, **kwargs):
+        output, loss_callback = forward_step_func(None, chunk)
+        loss, _, metrics = loss_callback(output)
+        loss.backward()  # The zero-connected main loss supplies a zero MTP gradient.
+        return [metrics]
+
+    monkeypatch.setattr(model_module, "get_args", lambda: args)
+    monkeypatch.setattr(model_module, "get_batch", lambda *a, **kw: batch)
+    monkeypatch.setattr(model_module, "should_bypass_main_output_layer", lambda args: False)
+    monkeypatch.setattr(model_module, "get_forward_backward_func", lambda: schedule)
+    monkeypatch.setattr(model_module.mpu, "get_context_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(model_module.mpu, "get_data_parallel_world_size", lambda **kw: 1)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 1)
+    _patch_mpu(
+        monkeypatch,
+        model_module,
+        pp_size=1,
+        is_last_stage=True,
+        all_reduce_impl=lambda tensor, **kw: None,
+        broadcast_impl=None,
+    )
+
+    def run_step():
+        optimizer = SimpleNamespace(zero_grad=lambda: None, step=lambda: pytest.fail("unexpected update"))
+        model_module.train_one_step(args, 0, 1, [[]], [chunk], optimizer, None, 1, 1)
+
+    run_step()
+    chunk.decoder.weight.main_grad = torch.ones_like(chunk.decoder.weight)
+    with pytest.raises(AssertionError, match="Expected all non-MTP parameters to have zero gradients"):
+        run_step()
+
+    # Moving supervision to the third token makes the missing MTP gradient an error again.
+    chunk.decoder.weight.main_grad.zero_()
+    mask.copy_(torch.tensor([0, 1, 0]))
+    with pytest.raises(AssertionError, match="Expected MTP parameters to have non-zero gradients"):
+        run_step()
+
+    # Model-side filtering overrides the same nonempty document mask for this step only.
+    chunk.masked = True
+    run_step()
+    chunk.masked = False
+
+    # A valid draft gradient must not hide a gradient on the frozen backbone.
+    chunk.decoder.mtp.weight.main_grad = torch.ones_like(chunk.decoder.mtp.weight)
+    chunk.decoder.weight.main_grad.fill_(1)
+    with pytest.raises(AssertionError, match="Expected all non-MTP parameters to have zero gradients"):
+        run_step()
+
+
 def _make_opd_policy_args(clip: str, per_token: bool, use_tis: bool = False) -> SimpleNamespace:
     return SimpleNamespace(
         loss_type="policy_loss",
