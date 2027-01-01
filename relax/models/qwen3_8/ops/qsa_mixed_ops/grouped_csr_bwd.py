@@ -242,9 +242,10 @@ def _load_triton_kernels():
         BK: tl.constexpr,
         SCALE: tl.constexpr,
         BF16_PRODUCTS: tl.constexpr,
+        OFFSET_DTYPE: tl.constexpr,
     ):
-        t = tl.program_id(0).to(tl.int64)
-        kh = tl.program_id(1).to(tl.int64)
+        t = tl.program_id(0).to(OFFSET_DTYPE)
+        kh = tl.program_id(1).to(OFFSET_DTYPE)
         h = tl.arange(0, BH)
         d = tl.arange(0, D)
         b = tl.arange(0, BK)
@@ -262,7 +263,7 @@ def _load_triton_kernels():
         safe_lse = tl.where(lse == -float("inf"), 0.0, lse)
         for start in range(tl.cdiv(S, BK)):
             offset = start * BK + b
-            ids = tl.load(I + t * S + offset, offset < S, other=-1).to(tl.int64)
+            ids = tl.load(I + t * S + offset, offset < S, other=-1).to(OFFSET_DTYPE)
             valid = ids >= 0
             ptr = (tl.maximum(ids, 0)[:, None] * HK + kh) * D + d[None, :]
             k = tl.load(K + ptr, valid[:, None], other=0)
@@ -664,6 +665,7 @@ def csr_grouped_backward(
         )
 
     import triton
+    import triton.language as tl
 
     _, dq_kernel, dkv_kernel = _load_triton_kernels()
     g = hq // hk
@@ -676,6 +678,8 @@ def csr_grouped_backward(
     delta = None if reuse else torch.empty((t_q, hq), dtype=torch.float32, device=q.device)
     grad_c = grad.contiguous()
 
+    # Element offsets, not byte offsets. Packed slots cover the route array and all heads.
+    max_elements = max(q.numel(), k.numel(), packed.numel() if reuse else indices.numel())
     dq_kernel[(t_q, hk)](
         q,
         k,
@@ -696,6 +700,7 @@ def csr_grouped_backward(
         BK=dq_block_k,
         SCALE=scale,
         BF16_PRODUCTS=bf16_products,
+        OFFSET_DTYPE=tl.int32 if max_elements <= 2**31 else tl.int64,
         num_warps=dq_num_warps,
         num_stages=dq_num_stages,
     )
