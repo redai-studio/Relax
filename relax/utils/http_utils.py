@@ -374,6 +374,9 @@ async def _post(client, url, payload, max_retries=MAX_RETRIES, headers=None, fai
     return output
 
 
+_ENVELOPE_STRIPPED_HEADERS = frozenset({b"content-encoding", b"content-length", b"transfer-encoding"})
+
+
 async def _post_with_error_envelope(
     client, url, payload, max_retries=MAX_RETRIES, headers=None, fail_fast_no_workers=False
 ):
@@ -381,7 +384,12 @@ async def _post_with_error_envelope(
     try:
         return 0, await _post(client, url, payload, max_retries, headers, fail_fast_no_workers)
     except httpx.HTTPStatusError as error:
-        return error.response.status_code, error.response.text
+        response_headers = [
+            (name, value)
+            for name, value in error.response.headers.raw
+            if name.lower() not in _ENVELOPE_STRIPPED_HEADERS
+        ]
+        return error.response.status_code, error.response.content, response_headers
 
 
 def init_http_client(args):
@@ -485,10 +493,13 @@ async def post(url, payload, max_retries=MAX_RETRIES, headers=None, fail_fast_no
                 # number of in-flight POSTs that can be waited on in parallel
                 # and produces large tail latencies under high concurrency.
                 obj_ref = actor.do_post.remote(url, payload, max_retries, headers, fail_fast_no_workers)
-                status_code, result = await obj_ref
+                envelope = await obj_ref
+                status_code, result = envelope[0], envelope[1]
+                response_headers = envelope[2] if len(envelope) > 2 else None
                 if status_code:
                     request = httpx.Request("POST", url)
-                    response = httpx.Response(status_code, request=request, text=result)
+                    body_kwargs = {"content": result} if isinstance(result, bytes) else {"text": result}
+                    response = httpx.Response(status_code, request=request, headers=response_headers, **body_kwargs)
                     response.raise_for_status()
                 return result
         except Exception as e:
