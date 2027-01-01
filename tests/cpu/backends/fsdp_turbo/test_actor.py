@@ -21,6 +21,28 @@ def _shell(kimi, kind="AdamW", **over):
     return shell
 
 
+def test_kimi_visual_schedule_counts_text_participation(monkeypatch):
+    from relax.backends.fsdp_turbo import actor
+
+    shell = _shell(True)
+    shell._has_trainable_visual = False
+    peer = [(True, False)]
+    monkeypatch.setattr(actor, "get_gloo_group", lambda: None)
+    monkeypatch.setattr(actor.dist, "get_world_size", lambda group: 2)
+
+    def gather(schedules, local, group):
+        schedules[:] = [local, peer]
+
+    monkeypatch.setattr(actor.dist, "all_gather_object", gather)
+    shell._validate_visual_microbatches({}, [[0]])
+    with pytest.raises(ValueError, match="visual forward participation"):
+        shell._validate_visual_microbatches({}, [[0], [1]])
+    shell._has_trainable_visual = True
+    shell._sft_options = SFTModelOptions()
+    with pytest.raises(ValueError, match="visual forward participation"):
+        shell._validate_visual_microbatches({}, [[0]])
+
+
 @pytest.mark.parametrize(("kind", "kimi"), [("AdamW", False), ("AdamWSwap", False), ("AdamWSwap", True)])
 def test_actor_optimizer_factory(monkeypatch, kind, kimi) -> None:
     shell = _shell(kimi, kind)

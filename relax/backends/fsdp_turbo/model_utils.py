@@ -1245,6 +1245,18 @@ def _compact_kimi_image_tokens(
     return ids[keep]
 
 
+def _kimi_text_vision_dependency(model: torch.nn.Module, hidden: torch.Tensor) -> torch.Tensor:
+    """Run one merge cell before CP slicing so text ranks join vision FSDP with zero gradient."""
+    tower = model.vision_tower
+    kh, kw = tower.merge_kernel_size
+    patch = tower.patch_size
+    ph, pw = (patch, patch) if isinstance(patch, int) else patch
+    pixels = hidden.new_zeros((kh * kw, 3, ph, pw))
+    grid = torch.tensor([[1, kh, kw]], device=hidden.device)
+    features = model.mm_projector(model._extract_image_features(pixels, grid))
+    return hidden + (features[0].float().sum() * 0).to(hidden.dtype)
+
+
 def _kimi_token_nll(
     model: torch.nn.Module,
     input_ids: torch.Tensor,
@@ -1274,7 +1286,12 @@ def _kimi_token_nll(
     elif (ids == config.media_placeholder_token_id).any():
         raise ValueError("Kimi image tokens without pixels")
 
-    def shard_fused_inputs(_module: torch.nn.Module, args: tuple, kwargs: dict[str, Any]) -> tuple:
+    def prepare_fused_inputs(_module: torch.nn.Module, args: tuple, kwargs: dict[str, Any]) -> tuple:
+        if pixels is None:
+            kwargs["inputs_embeds"] = _kimi_text_vision_dependency(inner, kwargs["inputs_embeds"])
+        if cp_group is None:
+            return args, kwargs
+
         from fsdp_turbo.distributed.context_parallel.batch import pad_tensor_to_group, split_tensor_to_group
 
         hidden = kwargs["inputs_embeds"]
@@ -1306,11 +1323,11 @@ def _kimi_token_nll(
         return (hidden.index_select(1, positions),)
 
     # Upstream projects every position to FP32 logits. Limit the projection itself, not just CE.
-    handle = inner.language_model.lm_head.register_forward_pre_hook(select_hidden)
-    shard_handle = None
-    try:
-        if cp_group is not None:
-            shard_handle = inner.language_model.register_forward_pre_hook(shard_fused_inputs, with_kwargs=True)
+    with ExitStack() as hooks:
+        lm = inner.language_model
+        hooks.enter_context(lm.lm_head.register_forward_pre_hook(select_hidden))
+        if cp_group is not None or pixels is None:
+            hooks.enter_context(lm.register_forward_pre_hook(prepare_fused_inputs, with_kwargs=True))
         compact = ids.unsqueeze(0).to(device=device)
         logits = model(
             input_ids=compact,
@@ -1320,10 +1337,6 @@ def _kimi_token_nll(
             use_cache=False,
             return_dict=True,
         ).logits
-    finally:
-        handle.remove()
-        if shard_handle is not None:
-            shard_handle.remove()
     losses = torch.cat(
         [
             _fp32_token_cross_entropy(chunk, target)
@@ -2308,6 +2321,16 @@ def _copy_kimi_experts(
             target.copy_(weight.T)
 
 
+def _kimi_load_targets(model: torch.nn.Module) -> Iterator[tuple[str, torch.Tensor]]:
+    # After EP, Turbo's state_dict() exports transposed, contiguous per-expert
+    # copies. Loading those would leave the packed DTensor parameters untouched.
+    yield from model.named_parameters()
+    for prefix, module in model.named_modules():
+        for name, buffer in module.named_buffers(recurse=False):
+            if name not in module._non_persistent_buffers_set:
+                yield (f"{prefix}.{name}" if prefix else name), buffer
+
+
 @torch.no_grad()
 def load_kimi_k31_weights_sharded(model: torch.nn.Module, checkpoint: str) -> None:
     """Read local Kimi HF shards, including BF16 and packed MXFP4 expert
@@ -2328,7 +2351,7 @@ def load_kimi_k31_weights_sharded(model: torch.nn.Module, checkpoint: str) -> No
             return files[shard].get_slice(key)
 
         # Include persistent buffers, excluding regenerated vision state such as time_weight.
-        for name, param in model.state_dict(keep_vars=True).items():
+        for name, param in _kimi_load_targets(model):
             local = param
             offsets = (0,) * param.ndim
             if isinstance(param, DTensor):
