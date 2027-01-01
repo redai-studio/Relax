@@ -44,13 +44,6 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
         echo "Usage: $0 <run-script.sh> [extra-args...]" >&2
         exit 1
     fi
-elif [ -z "${_RAY_JOB_RUN_SCRIPT}" ]; then
-    for _caller in "${BASH_SOURCE[@]:1}"; do
-        if [[ "${_caller}" == */scripts/training/*.sh ]]; then
-            _RAY_JOB_RUN_SCRIPT="${_caller}"
-            break
-        fi
-    done
 fi
 
 set -eo pipefail
@@ -191,7 +184,9 @@ else
     echo "=== Skipping cluster cleanup (RELAX_SKIP_CLUSTER_CLEANUP=1) ==="
 fi
 
-set -x
+if [ -n "$_RAY_JOB_RUN_SCRIPT" ]; then
+    set -x
+fi
 
 # ── environment setup ───────────────────────────────────────────────────────
 # Prefer a stable node with schedulable CPUs (head first), then a schedulable
@@ -258,7 +253,9 @@ NVSHMEM_LIB_PATH="${NVSHMEM_LIB_PATH:-/usr/local/lib/python3.12/dist-packages/nv
 TORCH_LIB_PATH="${TORCH_LIB_PATH:-/usr/local/lib/python3.12/dist-packages/torch/lib}"
 CURRENT_LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}${NVSHMEM_LIB_PATH}:${TORCH_LIB_PATH}"
 
-relax_kernel_cache_configure "${_RAY_JOB_RUN_SCRIPT}" "$@"
+# When sourced, $0 still names the recipe, even through local.sh. Use it for
+# the cache only, since the caller may already have consumed positional arguments.
+relax_kernel_cache_configure "${_RAY_JOB_RUN_SCRIPT:-${RELAX_RUN_SCRIPT_PATH:-$0}}" "$@"
 relax_kernel_cache_start_agents cluster
 
 # Cap OMP/MKL/OpenBLAS threads (default 24) to avoid CPU oversubscription when colocating multiple Ray actors per node.
