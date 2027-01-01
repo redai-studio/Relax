@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import warnings
 from dataclasses import asdict
 from datetime import timedelta
 from pathlib import Path
@@ -59,7 +60,9 @@ def _worker(rank: int, init_method: str, run_attention: bool) -> None:
             # With 128 rows per rank, rank 3 has only padding but must still
             # participate in every backward collective.
             _check_packed_attention(rank, 4, (37, 290), 512)
-            dist.set_timeout(vision_timeout, group=dist.group.WORLD)
+            # Older PyTorch versions keep the timeout set when WORLD was created.
+            if hasattr(dist, "set_timeout"):
+                dist.set_timeout(vision_timeout, group=dist.group.WORLD)
         # Run rank-local vision assertions last so a failure cannot strand peers in CP collectives.
         _check_vision_dp(rank)
     finally:
@@ -88,3 +91,8 @@ def test_vision_dp_and_packed_attention_cp(tmp_path: Path) -> None:
             if process.is_alive():
                 process.kill()
                 process.join(timeout=5)
+    if not supports_e4m3:
+        warnings.warn(
+            "Vision DP passed. Skipped both packed attention CP cases because Triton E4M3 conversion requires SM89+.",
+            stacklevel=1,
+        )
