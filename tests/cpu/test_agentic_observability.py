@@ -43,6 +43,7 @@ from relax.agentic.stage_recorder import (
 )
 from relax.utils.agentic_obs import merge_train_updates, resolve_agentic_obs_config
 from relax.utils.agentic_obs.writers import close_observation_writers
+from relax.utils.metrics.metric_utils import compute_pass_rate
 from relax.utils.training.data_fields import build_data_fields
 from relax.utils.types import Sample, WeightVersionSpan
 
@@ -1347,6 +1348,50 @@ def test_eval_rollout_records_dataset_and_eval_reward(tmp_path, rollout_module, 
     assert result.metrics["eval/dataset_b/agentic/startup/first_ir_ready_count"] == 2.0
     assert runtime.collect_agentic_kv_metrics.await_count == (0 if hybrid else 1)
     assert runtime.shutdown.await_count == 2
+
+
+@pytest.mark.parametrize(
+    "solved, dropped, expected, num_valid_prompts",
+    [
+        # One of the two prompts is solved, by one of its two responses.
+        (0, None, {"pass@1": 0.25, "pass@2": 0.5}, 2),
+        # The solved prompt lost its other response, so only the unsolved prompt counts.
+        (1, 0, {"pass@1": 0.0, "pass@2": 0.0}, 1),
+    ],
+)
+def test_eval_rollout_groups_passrate_by_dataset_prompt(
+    tmp_path, rollout_module, monkeypatch, solved, dropped, expected, num_valid_prompts
+):
+    args = _obs_args(
+        tmp_path,
+        eval_datasets=[SimpleNamespace(name="math", n_samples_per_eval_prompt=2)],
+        n_samples_per_eval_prompt=1,
+        use_agentic_rollout=True,
+        reward_key=None,
+        eval_reward_key=None,
+        group_rm=False,
+        agentic_custom_advantage_path=None,
+    )
+    samples = [Sample(index=i, group_index=i // 2) for i in range(4)]
+    monkeypatch.setattr(rollout_module, "_build_eval_samples", lambda args, dataset: samples)
+    monkeypatch.setattr(rollout_module, "_agentic_eval_runtime_concurrency", lambda *args: 1)
+    runtime = SimpleNamespace(
+        collect_agentic_kv_metrics=AsyncMock(return_value={}),
+        collect_first_request_metrics=AsyncMock(return_value={}),
+        shutdown=AsyncMock(),
+    )
+    monkeypatch.setattr(rollout_module.RuntimeDomain, "connect", AsyncMock(return_value=runtime))
+
+    async def scored_groups(**kwargs):
+        for sample in samples:
+            sample.reward = float(sample.index == solved)
+        return tuple(SimpleNamespace(samples=[sample]) for sample in samples if sample.index != dropped)
+
+    monkeypatch.setattr(rollout_module, "_eval_groups", scored_groups)
+    result = asyncio.run(rollout_module.eval_rollout(args, 7)).data["math"]
+
+    assert compute_pass_rate(result["rewards"], group_size=result["group_size"]) == expected
+    assert (result["num_prompts"], result["num_valid_prompts"]) == (2, num_valid_prompts)
 
 
 def test_update_membership_masks_and_optimizer_skip(tmp_path, fake_mpu):
