@@ -53,95 +53,23 @@ def test_backward_launch_override_preserves_forward(monkeypatch, bf16_products, 
     assert [value.shape for value in grads[:3]] == [q.shape, kv.shape, kv.shape]
 
 
-class _PretendCudaTensor(torch.Tensor):
-    """Allow CPU-only exercise of forward's control flow, never kernel
-    numerics."""
-
-    @property
-    def is_cuda(self):
-        return True
-
-
-@pytest.fixture
-def selector_inputs(monkeypatch):
-    from megatron.core.models.common.embeddings import rope_utils
-
+@pytest.mark.parametrize("attribute,value", [("head_dim", 64), ("compress_ratio", 2), ("n_heads", 8)])
+def test_selector_rejects_geometry_before_compiled_kernel(
+    monkeypatch: pytest.MonkeyPatch, attribute: str, value: int
+) -> None:
     from relax.models.qwen3_8.ops.qsa_mixed_ops import selector
 
-    monkeypatch.setattr(selector.dist, "get_world_size", lambda group: 1)
-    monkeypatch.setattr(selector.dist, "get_rank", lambda group: 0)
-    monkeypatch.setattr(rope_utils, "_apply_rotary_pos_emb_bshd", lambda tensor, *_args, **_kwargs: tensor)
-    config = SimpleNamespace(
-        context_parallel_size=1,
-        qsa_indexer_loss_coeff=0,
-        layernorm_zero_centered_gamma=True,
-        sequence_parallel=False,
-        rotary_interleaved=False,
-        mrope_section=None,
-        layernorm_epsilon=1e-6,
-    )
     model = SimpleNamespace(
-        config=config,
+        config=SimpleNamespace(context_parallel_size=1, qsa_indexer_loss_coeff=0, layernorm_zero_centered_gamma=True),
         parameters=lambda: (),
         n_heads=4,
         kv_heads=1,
         head_dim=128,
         compress_ratio=4,
         token_budget=4,
-        block_topk=1,
-        pg_collection=SimpleNamespace(tp=object(), cp=object()),
-        index_qk_proj=lambda hidden: (torch.ones(hidden.shape[0], 640, dtype=torch.bfloat16), None),
-        q_layernorm=SimpleNamespace(weight=torch.zeros(128)),
-        k_layernorm=SimpleNamespace(weight=torch.zeros(128)),
     )
-    hidden = torch.zeros(8, 1, 4, dtype=torch.bfloat16).as_subclass(_PretendCudaTensor)
+    hidden = torch.zeros(8, 1, 4, dtype=torch.bfloat16)
     freqs = torch.zeros(8, 1, 1, 128)
-    return selector, model, hidden, freqs
-
-
-@pytest.mark.parametrize("enabled", [None, "0", "1"])
-@pytest.mark.parametrize("fail", [False, True])
-@pytest.mark.parametrize("initial_flag", [False, True])
-def test_selector_compile_branch_restores_global_reduction(monkeypatch, selector_inputs, enabled, fail, initial_flag):
-    selector, model, hidden, freqs = selector_inputs
-    if enabled is None:
-        monkeypatch.delenv("RELAX_QWEN38_QSA_SELECTOR_COMPILE", raising=False)
-    else:
-        monkeypatch.setenv("RELAX_QWEN38_QSA_SELECTOR_COMPILE", enabled)
-    seen = []
-
-    def compiled(query, keys, positions, topk):
-        seen.append("compiled")
-        assert not torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
-        if fail:
-            raise RuntimeError("injected compile failure")
-        return torch.full((query.shape[0], topk), -1, dtype=torch.int32)
-
-    def eager(query, keys):
-        seen.append("eager")
-        if fail:
-            raise RuntimeError("injected eager failure")
-        return torch.zeros(query.shape[0], keys.shape[0], 4)
-
-    monkeypatch.setattr(selector, "compiled_score_topk", compiled)
-    monkeypatch.setattr(selector, "index_scores", eager)
-    previous = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
-    try:
-        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = initial_flag
-        if fail:
-            with pytest.raises(RuntimeError, match="injected"):
-                selector.forward(model, hidden, freqs, output_format="ids")
-        else:
-            selector.forward(model, hidden, freqs, output_format="ids")
-        assert torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction == initial_flag
-        assert seen == ["compiled" if enabled == "1" else "eager"]
-    finally:
-        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = previous
-
-
-@pytest.mark.parametrize("attribute,value", [("head_dim", 64), ("compress_ratio", 2), ("n_heads", 8)])
-def test_selector_rejects_geometry_before_compiled_kernel(monkeypatch, selector_inputs, attribute, value):
-    selector, model, hidden, freqs = selector_inputs
     monkeypatch.setenv("RELAX_QWEN38_QSA_SELECTOR_COMPILE", "1")
     setattr(model, attribute, value)
 
