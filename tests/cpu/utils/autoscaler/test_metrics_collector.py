@@ -3,6 +3,9 @@
 """Unit tests for autoscaler metrics collection."""
 
 import asyncio
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
 
 from relax.utils.autoscaler.config import AutoscalerConfig
 from relax.utils.autoscaler.metrics_collector import (
@@ -301,3 +304,39 @@ def test_aggregated_overflow_or_reduced_across_engines():
     agg = collector.get_aggregated_metrics()
     assert agg.max_queue_time_p95_overflow is True
     assert agg.max_ttft_p95_overflow is False
+
+
+def _latency_p95s(*scrapes: tuple[int, int]) -> tuple[float, float]:
+    """Queue time and TTFT P95 of a Rollout engine after the last scrape.
+
+    Each scrape gives the cumulative number of fast (<= 1s) and slow (10s to
+    20s) requests.
+    """
+    collector = _collector()
+    collector._session = MagicMock()
+    response = collector._session.get.return_value.__aenter__.return_value
+    response.status = 200
+    for fast, slow in scrapes:
+        total = fast + slow
+        lines = []
+        for name in ("sglang:queue_time_seconds", "sglang:time_to_first_token_seconds"):
+            lines += [f'{name}_bucket{{le="{le}"}} {n}' for le, n in (("1", fast), ("10", fast), ("20", total))]
+            lines += [f'{name}_bucket{{le="+Inf"}} {total}', f"{name}_count {total}"]
+        response.text = AsyncMock(return_value="\n".join(lines))
+        collector.add_snapshot(asyncio.run(collector.collect_all([{"id": "e1", "url": "http://e1"}])))
+    metrics = collector.get_aggregated_metrics()
+    return metrics.max_queue_time_p95, metrics.max_ttft_p95
+
+
+@pytest.mark.parametrize(
+    "scrapes, expected",
+    [
+        pytest.param([(10000, 0), (10000, 50)], 19.5, id="burst-after-fast-history"),
+        pytest.param([(0, 1000), (50, 1000)], 0.95, id="recovery-after-slow-history"),
+        pytest.param([(0, 1000), (0, 1000)], 0.0, id="no-new-requests"),
+        pytest.param([(0, 1000), (0, 20)], 0.0, id="restart-starts-new-baseline"),
+        pytest.param([(0, 1000), (0, 20), (0, 40)], 19.5, id="counts-again-after-restart"),
+    ],
+)
+def test_rollout_latency_p95_only_counts_new_requests(scrapes, expected):
+    assert _latency_p95s(*scrapes) == pytest.approx((expected, expected))
