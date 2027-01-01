@@ -11,7 +11,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
-from relax.models.qwen3_8.ops.qsa_cute.collectives import gather_sequence
+from relax.models.qwen3_8.ops.qsa_cute.collectives import gather_kv, gather_sequence
 from relax.models.qwen3_8.ops.qsa_cute.layout import validate_bounds
 from relax.models.qwen3_8.ops.qsa_cute.profiling import profile_range
 from relax.models.qwen3_8.ops.qsa_cute.selector import select_ids
@@ -238,8 +238,7 @@ def core_forward(self: Any, query: Tensor, key: Tensor, value: Tensor, selection
     if q.shape[0] != 1 or selection._relax_qsa_query_positions.shape != (q.shape[1],):
         raise ValueError("CuTe QSA CP query tensor does not match its selection")
     with profile_range("attention/kv_gather"):
-        kv = gather_sequence(torch.cat((k[0], v[0]), dim=-2), group, selection._relax_qsa_key_reorder)
-    k, v = kv.split(k.shape[-2], dim=-2)
+        k, v = gather_kv(k[0], v[0], group, selection._relax_qsa_key_reorder)
     if Envs.RELAX_QWEN38_QSA_MIXED_LONG_BACKEND == "grouped_cp":
         from relax.models.qwen3_8.ops.qsa_mixed_ops.geometry import validate_geometry
         from relax.models.qwen3_8.ops.qsa_mixed_ops.grouped import attention as grouped_tf32

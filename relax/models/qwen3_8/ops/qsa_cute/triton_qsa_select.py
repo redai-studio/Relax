@@ -70,6 +70,22 @@ ID_BITS = 21
 _MAX_ID_CODE = (1 << ID_BITS) - 1
 
 
+@triton.jit
+def _ordered_kv(KV, K, V, ORDER, D: tl.constexpr, BACKWARD: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    d = tl.arange(0, D)
+    pos = tl.load(ORDER + row).to(tl.int64)
+    pair = KV + pos * (2 * D) + d
+    kr = K + row * D + d
+    vr = V + row * D + d
+    if BACKWARD:
+        tl.store(pair, tl.load(kr))
+        tl.store(pair + D, tl.load(vr))
+    else:
+        tl.store(kr, tl.load(pair))
+        tl.store(vr, tl.load(pair + D))
+
+
 @triton.autotune(
     configs=[
         triton.Config({"BM": bm, "BN": bn, "BK": bkk}, num_warps=w)

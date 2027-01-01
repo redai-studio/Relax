@@ -16,6 +16,20 @@ import pytest
 import torch
 
 
+def test_qsa_zigzag_split_preserves_kv_gradients():
+    from relax.models.qwen3_8.ops.qsa_cute.collectives import _SplitZigzagKV
+
+    order = torch.tensor([0, 1, 4, 5, 6, 7, 2, 3], device="cuda")
+    pair = torch.randn(8, 4, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    ref = pair.index_select(0, order).chunk(2, dim=1)
+    actual = _SplitZigzagKV.apply(pair, order)
+    grad = torch.randn_like(pair).chunk(2, dim=1)
+    torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, pair, grad), torch.autograd.grad(ref, pair, grad), rtol=0, atol=0
+    )
+
+
 def _routes(lengths: tuple[int, ...], budget: int):
     from megatron.core.transformer.experimental_attention_variant import qsa
 
