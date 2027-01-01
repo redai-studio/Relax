@@ -19,6 +19,10 @@ from relax.agentic.session.admission import AdmissionAction, AdmissionReason, Bu
 from relax.utils.http_utils import router_worker_base_urls
 
 
+_BLOCKED_METRICS = {
+    AdmissionReason.CAPACITY_EXHAUSTED: "capacity_blocked_seconds",
+    AdmissionReason.PRESSURE_GUARD: "pressure_blocked_seconds",
+}
 _RECONCILE_INTERVAL_S = 2.0
 _LEASE_TTL_S = 600.0
 _METRICS_TIMEOUT_S = 5.0
@@ -181,6 +185,7 @@ class AdmissionCoordinator:
         self._waiter_order: deque[str] = deque()
         self._cancelled_tickets: dict[str, float] = {}
         self._counters: dict[str, float] = {}
+        self._blocked: tuple[AdmissionReason, float] | None = None
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(_METRICS_TIMEOUT_S), trust_env=False)
         self._poll_task: asyncio.Task[None] | None = None
 
@@ -293,8 +298,16 @@ class AdmissionCoordinator:
     async def metrics(self, reset: bool = False) -> dict[str, float]:
         if not self._program_admission:
             return {}
-        snapshot = self._state.snapshot(now=time.monotonic(), reset_usage_window=reset)
+        now = time.monotonic()
+        snapshot = self._state.snapshot(now=now, reset_usage_window=reset)
         counters = self._counters.copy()
+        for key in _BLOCKED_METRICS.values():
+            counters.setdefault(key, 0.0)
+        if self._blocked is not None:
+            reason, since = self._blocked
+            counters[_BLOCKED_METRICS[reason]] += now - since
+            if reset:
+                self._blocked = (reason, now)
         wait_granted = counters.pop("wait_granted", 0)
         wait_seconds_sum = counters.pop("wait_seconds_sum", 0.0)
         lease_expired = counters.pop("lease_expired", 0)
@@ -349,6 +362,7 @@ class AdmissionCoordinator:
                         tokens=waiter.tokens,
                     )
                 )
+        self._finish_blocked_interval(time.monotonic())
         self._waiters.clear()
         self._waiter_order.clear()
         self._cancelled_tickets.clear()
@@ -381,8 +395,16 @@ class AdmissionCoordinator:
             wait_s=wait_s,
         )
 
+    def _finish_blocked_interval(self, now: float) -> None:
+        # Only the FIFO head can block the queue, regardless of how many tickets wait behind it.
+        if self._blocked is not None:
+            reason, since = self._blocked
+            self._increment(_BLOCKED_METRICS[reason], now - since)
+            self._blocked = None
+
     def _drain_waiters(self) -> None:
         now = time.monotonic()
+        self._finish_blocked_interval(now)
         while self._waiter_order:
             ticket_id = self._waiter_order[0]
             waiter = self._waiters.get(ticket_id)
@@ -407,6 +429,7 @@ class AdmissionCoordinator:
                 continue
             grant = self._state.reserve(ticket_id=ticket_id, tokens=waiter.tokens, now=now)
             if not grant.granted and grant.reason is not AdmissionReason.DEGRADED:
+                self._blocked = (grant.reason, now)
                 break
             self._waiter_order.popleft()
             self._waiters.pop(ticket_id)

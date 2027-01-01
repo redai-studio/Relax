@@ -147,11 +147,15 @@ Admission reports once per rollout step, alongside the existing `rollout/` and `
 | `agentic_kv/admission/defer_rate` | `wait / (admit + wait + bypass)`; the proportion of requests placed in the FIFO wait queue by admission control |
 | `agentic_kv/admission/degraded_rate` | `bypass_degraded / (admit + wait + bypass)`; the proportion of requests allowed to proceed directly when capacity signals are unavailable or stale |
 | `agentic_kv/admission/wait_seconds_mean` | Mean queue time for requests granted after waiting |
+| `agentic_kv/admission/capacity_blocked_seconds` | Seconds the FIFO head could not fit in the remaining token budget |
+| `agentic_kv/admission/pressure_blocked_seconds` | Seconds the pressure guard blocked the FIFO head |
 | `agentic_kv/budget/ceiling` / `reserved` / `available_tokens` | Admission ceiling and token ledger state |
 | `agentic_kv/budget/reserved_utilization` | Reserved tokens divided by the admission ceiling |
 | `agentic_kv/budget/lease_count` / `lease_expired` | Current leases and leases reclaimed by TTL |
 | `agentic_kv/budget/kv_token_usage_mean` / `kv_token_usage_max` | In-window mean and peak engine KV token usage |
 | `agentic_kv/budget/epoch` / `degraded` | Worker-set generation and capacity-snapshot health |
+
+Both counters measure queue wall time. Two requests blocked together for 2 seconds count as 2 seconds. Each interval follows the last reservation decision until the queue is checked again. Pressure takes precedence when both limits apply. A stall spanning a reporting boundary contributes only the portion in each window.
 
 ::: warning
 `agentic_kv/budget/kv_token_usage_*` are sampled over a running window that is drained once per step, because an instantaneous read at log time lands after the rollout has drained and understates the real peak. The engine-side release gains — pool size, forced evictions, freed tokens — are not in this table; read them from the engine's own Prometheus `/metrics`.

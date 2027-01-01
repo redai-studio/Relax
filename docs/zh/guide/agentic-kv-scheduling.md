@@ -147,11 +147,15 @@ Admission 按 rollout step 上报一次，与已有的 `rollout/` 和 `perf/` �
 | `agentic_kv/admission/defer_rate` | `wait / (admit + wait + bypass)`；请求因准入控制而进入 FIFO 等待队列的比例 |
 | `agentic_kv/admission/degraded_rate` | `bypass_degraded / (admit + wait + bypass)`；容量信号不可用或过期时，准入控制直接放行请求的比例 |
 | `agentic_kv/admission/wait_seconds_mean` | 排队后获得 lease 的 request 平均等待时间 |
+| `agentic_kv/admission/capacity_blocked_seconds` | FIFO 队首请求因剩余 Token 预算不足而阻塞的秒数 |
+| `agentic_kv/admission/pressure_blocked_seconds` | FIFO 队首请求因触发压力保护而阻塞的秒数 |
 | `agentic_kv/budget/ceiling` / `reserved` / `available_tokens` | Admission ceiling 与 token ledger 状态 |
 | `agentic_kv/budget/reserved_utilization` | Reserved token 数占 admission ceiling 的比例 |
 | `agentic_kv/budget/lease_count` / `lease_expired` | 当前 lease 与 TTL 回收的 lease 数 |
 | `agentic_kv/budget/kv_token_usage_mean` / `kv_token_usage_max` | 窗口内 engine KV token usage 的均值与峰值 |
 | `agentic_kv/budget/epoch` / `degraded` | Worker-set generation 与 capacity snapshot 健康状态 |
+
+两项指标按队列的实际阻塞时间统计。两个请求同时等待 2 秒只计 2 秒。每段时间按最近一次资源预留判定的原因归类，直到再次检查队列。两种限制同时触发时，优先计入压力保护。跨统计窗口的阻塞时间按窗口边界分摊。
 
 ::: warning
 `agentic_kv/budget/kv_token_usage_*` 采样自一个每 step 排空一次的滑动窗口，因为在打日志那一刻做瞬时读取时 rollout 已经排空，会低估真实峰值。Engine 侧的释放收益——pool 大小、强制 eviction、释放的 token 数——不在此表中，需要从 engine 自身的 Prometheus `/metrics` 读取。
