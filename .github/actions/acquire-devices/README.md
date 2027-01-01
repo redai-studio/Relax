@@ -38,13 +38,13 @@ action repository download.
 
 ## Inputs and outputs
 
-| Input      | Default                | Meaning                                                                                                                            |
-| ---------- | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `backend`  | `nvidia`               | Device discovery/visibility backend: `nvidia` or `ascend`.                                                                         |
-| `count`    | `1`                    | Positive integer; reserve this many devices from the candidate pool.                                                               |
-| `devices`  | All discovered devices | Optional comma-separated candidate pool of physical `nvidia-smi` indices or full GPU UUIDs. It is a pool, not an additional count. |
-| `timeout`  | `1800`                 | Nonnegative integer seconds waiting for locks, after discovery. `0` tries once. This does not expire an acquired reservation.      |
-| `lock-dir` | `/tmp/acquire-devices` | Absolute local directory shared by all competing runners on the host.                                                              |
+| Input      | Default                                   | Meaning                                                                                                                            |
+| ---------- | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `backend`  | `nvidia`                                  | Device discovery/visibility backend: `nvidia` or `ascend`.                                                                         |
+| `count`    | `1`                                       | Positive integer; reserve this many devices from the candidate pool.                                                               |
+| `devices`  | All discovered devices                    | Optional comma-separated candidate pool of physical `nvidia-smi` indices or full GPU UUIDs. It is a pool, not an additional count. |
+| `timeout`  | `1800`                                    | Nonnegative integer seconds waiting for locks, after discovery. `0` tries once. This does not expire an acquired reservation.      |
+| `lock-dir` | `~/.local/state/relax-ci/acquire-devices` | Absolute local directory shared by all competing runners on the host.                                                              |
 
 Outputs are `devices` (comma-separated NVIDIA UUIDs or Ascend chip physical IDs) and `count`. NVIDIA
 allocations also set `CUDA_VISIBLE_DEVICES` for subsequent steps. No Python or
@@ -114,9 +114,7 @@ chips must use this backend and the same host lock directory.
 
 ## Lock and lifecycle contract
 
-- All consumers must cooperate through this action and the **same host lock
-  directory**, including jobs in other repositories. Ordinary CUDA processes
-  do not honor file locks. Visibility variables are not a security boundary.
+- All consumers must share the same host lock directory, including jobs in other repositories. The default assumes all runners on the host share a home directory. Otherwise, set the same absolute `lock-dir` for all runners. Ordinary CUDA processes do not honor file locks. Visibility variables are not a security boundary.
 - Each physical device has one kernel `flock`. Acquisition is all-or-none:
   partial allocations are released before retrying. There is no FIFO guarantee.
 - Locks cover only this host. Use a local filesystem, not NFS. Containerized

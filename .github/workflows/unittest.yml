@@ -160,7 +160,8 @@ jobs:
         run: |
           if docker inspect "$CI_CONTAINER_NAME" >/dev/null 2>&1; then
             docker logs "$CI_CONTAINER_NAME" > "$ARTIFACT_DIR/container.log" 2>&1 || true
-            flock -w 60 /tmp/relax-ci-container-cleanup.lock docker rm --force "$CI_CONTAINER_NAME"
+            mkdir -p "$HOME/.local/state/relax-ci"
+            flock -w 60 "$HOME/.local/state/relax-ci/container-cleanup.lock" docker rm --force "$CI_CONTAINER_NAME"
           fi
 
       - name: Upload test results

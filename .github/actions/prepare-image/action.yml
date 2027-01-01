@@ -15,8 +15,7 @@ inputs:
     description: Target image platform
     default: linux/amd64
   lock-dir:
-    description: Shared directory for per-cache-key locks on the same Docker daemon
-    default: /tmp/relax-ci-image-build
+    description: Shared directory for per-cache-key locks (defaults to ~/.local/state/relax-ci/image-build)
 
 outputs:
   image-id:
@@ -53,6 +52,7 @@ runs:
         image_id="$(docker image ls --quiet --no-trunc --filter "reference=$tag")"
 
         if [[ -z "$image_id" ]]; then
+          IMAGE_LOCK_DIR="${IMAGE_LOCK_DIR:-$HOME/.local/state/relax-ci/image-build}"
           mkdir -p "$IMAGE_LOCK_DIR"
           lock_file="$IMAGE_LOCK_DIR/$cache_key.lock"
           echo "Waiting for local image build lock: $lock_file"
