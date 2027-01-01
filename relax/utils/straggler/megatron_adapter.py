@@ -188,6 +188,8 @@ def interleaved_schedule_table(
     from megatron.core.pipeline_parallel.schedules import get_schedule_table
     from megatron.core.utils import get_model_config
 
+    from relax.backends.megatron.vpp import min_vp_group_size
+
     config = get_model_config(model[0])
     if config.overlap_moe_expert_parallel_comm and not forward_only:
         return ()
@@ -195,9 +197,13 @@ def interleaved_schedule_table(
     table: list[tuple[int, int]] = []
     offset = 0
     for count in calls:
+        group_size = (
+            min_vp_group_size(config, count)
+            if getattr(config, "relax_min_vp_group", False) is True
+            else config.microbatch_group_size_per_vp_stage
+        )
         table += [
-            (offset + micro_batch, chunk)
-            for micro_batch, chunk in get_schedule_table(count, len(model), config.microbatch_group_size_per_vp_stage)
+            (offset + micro_batch, chunk) for micro_batch, chunk in get_schedule_table(count, len(model), group_size)
         ]
         offset += count
     return table

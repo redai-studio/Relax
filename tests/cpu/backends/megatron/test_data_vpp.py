@@ -121,6 +121,38 @@ def test_set_min_vp_group_selects_minimal_valid_group():
         set_min_vp_group(enabled, 3)
 
 
+def test_straggler_interleaved_schedule_uses_per_call_min_vp_group(monkeypatch):
+    from relax.utils.straggler.megatron_adapter import interleaved_schedule_table
+
+    seen_calls: list[tuple[int, int, int]] = []
+    schedules_mod = types.ModuleType("megatron.core.pipeline_parallel.schedules")
+
+    def _fake_schedule_table(num_microbatches, num_model_chunks, microbatch_group_size_per_vp_stage):
+        seen_calls.append((num_microbatches, num_model_chunks, microbatch_group_size_per_vp_stage))
+        return [(0, 0)]
+
+    schedules_mod.get_schedule_table = _fake_schedule_table
+    utils_mod = types.ModuleType("megatron.core.utils")
+    cfg = Namespace(
+        overlap_moe_expert_parallel_comm=False,
+        pipeline_model_parallel_size=4,
+        microbatch_group_size_per_vp_stage=4,
+        relax_min_vp_group=True,
+    )
+    utils_mod.get_model_config = lambda _model: cfg
+    monkeypatch.setitem(sys.modules, "megatron", types.ModuleType("megatron"))
+    monkeypatch.setitem(sys.modules, "megatron.core", types.ModuleType("megatron.core"))
+    monkeypatch.setitem(
+        sys.modules, "megatron.core.pipeline_parallel", types.ModuleType("megatron.core.pipeline_parallel")
+    )
+    monkeypatch.setitem(sys.modules, "megatron.core.pipeline_parallel.schedules", schedules_mod)
+    monkeypatch.setitem(sys.modules, "megatron.core.utils", utils_mod)
+
+    table = interleaved_schedule_table([object(), object()], [5, 6], forward_only=True)
+    assert table == [(0, 0), (5, 0)]
+    assert seen_calls == [(5, 2, 5), (6, 2, 6)]
+
+
 @pytest.mark.parametrize(
     ("relax_min_vp_group", "lengths", "expected_counts"),
     [

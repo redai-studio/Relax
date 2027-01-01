@@ -151,6 +151,56 @@ print(json.dumps({"runtime_env": json.loads(sys.argv[1]), "argv": sys.argv[2:]},
 PY
 }
 
+_ray_submit_uses_shlex_join() {
+    local ray_bin=${RELAX_REAL_RAY:-$(command -v ray 2>/dev/null || true)}
+    local ray_shebang=""
+    if [[ -r $ray_bin ]]; then
+        ray_shebang=$(head -n 1 "$ray_bin" | sed -n 's/^#![[:space:]]*//p')
+    fi
+    local py_cmd=(python3)
+    if [[ $ray_shebang == "/usr/bin/env "* ]]; then
+        # shellcheck disable=SC2206
+        py_cmd=(${ray_shebang#/usr/bin/env })
+    elif [[ -n $ray_shebang && -x ${ray_shebang%% *} ]]; then
+        py_cmd=("${ray_shebang%% *}")
+    fi
+    "${py_cmd[@]}" - <<'PY' 2>/dev/null
+import inspect
+import sys
+
+try:
+    from ray.dashboard.modules.job import cli
+except Exception:
+    sys.exit(1)
+
+target = getattr(cli.submit, "callback", cli.submit)
+sys.exit(0 if "shlex.join" in inspect.getsource(target) else 1)
+PY
+}
+
+_quote_arg_for_ray_list2cmdline() {
+    local arg=$1
+    # list2cmdline already quotes empty args and args with spaces or tabs.
+    if [[ -z $arg || $arg == *$' '* || $arg == *$'\t'* || ! $arg =~ [^A-Za-z0-9_@%+=:,./-] ]]; then
+        REPLY=$arg
+        return 0
+    fi
+    # Split on '"' so list2cmdline emits '\"' outside single quotes, which /bin/sh unescapes back to '"'.
+    local out="" rest=$arg piece
+    while [[ $rest == *\"* ]]; do
+        piece=${rest%%\"*}
+        if [[ -n $piece ]]; then
+            out+="'${piece//\'/\'\\\'\'}'"
+        fi
+        out+='"'
+        rest=${rest#*\"}
+    done
+    if [[ -n $rest ]]; then
+        out+="'${rest//\'/\'\\\'\'}'"
+    fi
+    REPLY=$out
+}
+
 # Arguments: mode, default dashboard address, extra environment array name, then training argv.
 submit_910c_job() {
     { set +x; } 2>/dev/null
@@ -188,16 +238,17 @@ submit_910c_job() {
     mkdir -p "$log_dir"
     local ray_args=(--address "${RAY_DASHBOARD_ADDRESS:-$default_address}" --runtime-env-json "$runtime")
     if [[ ${RAY_NO_WAIT:-0} == 1 ]]; then ray_args+=(--no-wait); fi
-    # Ray joins entrypoint tokens into a shell command string and only quotes tokens with spaces.
-    # Single-quote empty or space-free tokens containing shell metacharacters (e.g. --hybrid-layer-pattern, compact JSON).
+    # Ray >= 2.56 uses shlex.join(entrypoint) on POSIX; pass argv raw to avoid double quoting.
+    # Ray <= 2.55 uses subprocess.list2cmdline(entrypoint), leaving unquoted shell metacharacters exposed.
     local ray_train_args=() arg
-    for arg in "$@"; do
-        if [[ -z $arg || ($arg != *" "* && $arg =~ [^A-Za-z0-9_@%+=:,./-]) ]]; then
-            ray_train_args+=("'${arg//\'/\'\\\'\'}'")
-        else
-            ray_train_args+=("$arg")
-        fi
-    done
+    if _ray_submit_uses_shlex_join; then
+        ray_train_args=("$@")
+    else
+        for arg in "$@"; do
+            _quote_arg_for_ray_list2cmdline "$arg"
+            ray_train_args+=("$REPLY")
+        done
+    fi
     ray job submit "${ray_args[@]}" -- python3 -m relax.entrypoints.train "${ray_train_args[@]}" \
         2>&1 | tee "$log_dir/$EXP_NAME-$(date +%Y%m%d-%H%M%S).log"
 }

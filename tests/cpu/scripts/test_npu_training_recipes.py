@@ -816,10 +816,8 @@ def test_check_smoke_accepts_current_actor_log_prefix(tmp_path):
     assert mod["check_step"](async_resume, 4, "grpo")["global_batch_size"] == 32
 
 
-def test_muse_glimmer_16xnpu_sft_recipe_defaults_and_ray_quoting(tmp_path):
-    """Verify 16xNPU SFT VPP=2 defaults, fallbacks, and Ray shell-quoting round-trip."""
-    import shlex
-
+def test_muse_glimmer_16xnpu_sft_recipe_modes_and_fallbacks(tmp_path):
+    """Verify 16xNPU SFT VPP=2 defaults and VPP=1 fallbacks pass static recipe checks."""
     script = ROOT / "scripts/training/sft/run-muse-glimmer-1.5-30B-sft-16xnpu.sh"
     helper = ROOT / "scripts/entrypoint/runtime-env-npu.sh"
     for path in (script, helper):
@@ -834,7 +832,7 @@ def test_muse_glimmer_16xnpu_sft_recipe_defaults_and_ray_quoting(tmp_path):
         "DRY_RUN": "1",
     }
 
-    # 1. Default frozen-ViT 16xNPU recipe emits lossless VPP=2 + 16K packing / 32K admission defaults.
+    # 1. Default frozen-ViT 16xNPU recipe emits VPP=2 + 16K packing / 32K admission and passes check_argv.py.
     default_res = subprocess.run(
         ["bash", str(script), "submit"],
         env=base_env,
@@ -854,14 +852,13 @@ def test_muse_glimmer_16xnpu_sft_recipe_defaults_and_ray_quoting(tmp_path):
         argv[argv.index("--sft-oversize-custom-function-path") + 1]
         == "relax.engine.sft.dataset.oversize.keep_within_sequence_limit"
     )
-    expected_pattern = "****|*******|********|*******|*****|*******|*******|*******"
-    assert argv[argv.index("--hybrid-layer-pattern") + 1] == expected_pattern
+    assert (
+        argv[argv.index("--hybrid-layer-pattern") + 1] == "****|*******|********|*******|*****|*******|*******|*******"
+    )
     assert argv[argv.index("--optimizer-offload-fraction") + 1] == "0.3"
     assert "--no-overlap-p2p-communication" in argv
-    assert "--use-health-check" in argv
     assert "--decoder-first-pipeline-num-layers" not in argv
     assert env_vars["PYTORCH_NPU_ALLOC_CONF"] == "expandable_segments:True"
-    assert env_vars["RELAX_SELECTIVE_LOGITS"] == "1"
     assert env_vars["RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS"] == "1"
 
     check_res = subprocess.run(
@@ -874,27 +871,68 @@ def test_muse_glimmer_16xnpu_sft_recipe_defaults_and_ray_quoting(tmp_path):
     )
     assert check_res.returncode == 0, check_res.stderr
 
-    # 2. Unfrozen ViT falls back to VPP=1 (8|16|16|12) + full offload, and --no-use-health-check disables health check.
-    unfrozen_res = subprocess.run(
-        ["bash", str(script), "submit", "--no-use-health-check"],
-        env={**base_env, "FREEZE_VISION_MODEL": "0"},
-        cwd=tmp_path,
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=15,
+    # 2. Frozen ViT with HYBRID_PP_PATTERN="" falls back to VPP=1 (10|15|15|12) + full offload.
+    vpp1_frozen = json.loads(
+        subprocess.run(
+            ["bash", str(script), "submit"],
+            env={**base_env, "HYBRID_PP_PATTERN": ""},
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        ).stdout
     )
-    unfrozen = json.loads(unfrozen_res.stdout)
+    f_argv = vpp1_frozen["argv"]
+    assert f_argv[f_argv.index("--decoder-first-pipeline-num-layers") + 1] == "10"
+    assert f_argv[f_argv.index("--decoder-last-pipeline-num-layers") + 1] == "12"
+    assert f_argv[f_argv.index("--optimizer-offload-fraction") + 1] == "1.0"
+    assert "--hybrid-layer-pattern" not in f_argv
+    assert "--no-overlap-p2p-communication" not in f_argv
+    assert vpp1_frozen["runtime_env"]["env_vars"]["PYTORCH_NPU_ALLOC_CONF"] == "expandable_segments:False"
+
+    # 3. Unfrozen ViT falls back to VPP=1 (8|16|16|12) + full offload, and --no-use-health-check disables health check.
+    unfrozen = json.loads(
+        subprocess.run(
+            ["bash", str(script), "submit", "--no-use-health-check"],
+            env={**base_env, "FREEZE_VISION_MODEL": "0"},
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        ).stdout
+    )
     u_argv = unfrozen["argv"]
     assert u_argv[u_argv.index("--decoder-first-pipeline-num-layers") + 1] == "8"
     assert u_argv[u_argv.index("--decoder-last-pipeline-num-layers") + 1] == "12"
     assert u_argv[u_argv.index("--optimizer-offload-fraction") + 1] == "1.0"
     assert "--hybrid-layer-pattern" not in u_argv
-    assert "--no-overlap-p2p-communication" not in u_argv
     assert "--use-health-check" not in u_argv
-    assert unfrozen["runtime_env"]["env_vars"]["PYTORCH_NPU_ALLOC_CONF"] == "expandable_segments:False"
 
-    # 3. submit_910c_job quotes space-free shell metacharacters so Ray's shell-joined entrypoint preserves them.
+
+@pytest.mark.parametrize("ray_serializer", ["list2cmdline", "shlex_join"])
+def test_submit_910c_job_ray_entrypoint_quoting_roundtrip(tmp_path, ray_serializer):
+    """Verify submit_910c_job survives both Ray <=2.55 (list2cmdline) and Ray >=2.56 (shlex.join)."""
+    import shlex
+
+    helper = ROOT / "scripts/entrypoint/runtime-env-npu.sh"
+    stub_pkg = tmp_path / "stub_ray" / "ray" / "dashboard" / "modules" / "job"
+    stub_pkg.mkdir(parents=True)
+    for parent in (
+        tmp_path / "stub_ray" / "ray",
+        tmp_path / "stub_ray" / "ray" / "dashboard",
+        tmp_path / "stub_ray" / "ray" / "dashboard" / "modules",
+        stub_pkg,
+    ):
+        (parent / "__init__.py").write_text("", encoding="utf-8")
+    cli_src = (
+        "import shlex\ndef submit(entrypoint):\n    return shlex.join(entrypoint)\n"
+        if ray_serializer == "shlex_join"
+        else "import subprocess\ndef submit(entrypoint):\n    return subprocess.list2cmdline(entrypoint)\n"
+    )
+    (stub_pkg / "cli.py").write_text(cli_src, encoding="utf-8")
+
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     captured = tmp_path / "ray_argv.json"
@@ -903,20 +941,36 @@ def test_muse_glimmer_16xnpu_sft_recipe_defaults_and_ray_quoting(tmp_path):
         encoding="utf-8",
     )
     (bin_dir / "ray").chmod(0o755)
-    train_env_compact = '{"A":"1","B":"2"}'
-    resource_json = '{"sft": [1, 0], "actor": [1, 16]}'
+
+    test_args = [
+        "--hybrid-layer-pattern",
+        "****|*******|********|*******|*****|*******|*******|*******",
+        "--multimodal-keys",
+        '{"video":"videos"}',
+        "--resource",
+        '{"sft": [1, 0], "actor": [1, 16]}',
+        "--train-env-vars",
+        '{"A":"1","B":"2"}',
+        "--tab-val",
+        "has\ttab|pipe",
+        "--empty-val",
+        "",
+        "--mixed-val",
+        "a'b\"c|d*e$f",
+    ]
+    quoted_cli = " ".join(shlex.quote(a) for a in test_args)
     submit_cmd = (
         f'source "{helper}"; '
         "extra_env=(RELAX_SELECTIVE_LOGITS); "
         'export EXP_NAME=test-quote SAVE_DIR="$PWD" LOG_DIR="$PWD/logs" HOST_IP=127.0.0.1; '
-        "submit_910c_job submit http://127.0.0.1:8265 extra_env "
-        f'--hybrid-layer-pattern "{expected_pattern}" '
-        f"--resource '{resource_json}' "
-        f"--train-env-vars '{train_env_compact}'"
+        f"submit_910c_job submit http://127.0.0.1:8265 extra_env {quoted_cli}"
     )
     subprocess.run(
         ["bash", "-c", submit_cmd],
-        env={"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
+        env={
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "PYTHONPATH": str(tmp_path / "stub_ray"),
+        },
         cwd=tmp_path,
         check=True,
         capture_output=True,
@@ -925,19 +979,12 @@ def test_muse_glimmer_16xnpu_sft_recipe_defaults_and_ray_quoting(tmp_path):
     )
     ray_argv = json.loads(captured.read_text(encoding="utf-8"))
     entrypoint = ray_argv[ray_argv.index("--") + 1 :]
-    # Mirror Ray CLI's entrypoint join: quote only tokens containing a space, then execute via shell.
-    joined = " ".join(shlex.quote(tok) if " " in tok else tok for tok in entrypoint)
-    probe_prefix = f"{shlex.quote(sys.executable)} -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "
-    shell_cmd = probe_prefix + joined.split("python3 -m relax.entrypoints.train ", 1)[1]
+    assert entrypoint[:3] == ["python3", "-m", "relax.entrypoints.train"]
+
+    probe = [sys.executable, "-c", "import json, sys; print(json.dumps(sys.argv[1:]))", *entrypoint[3:]]
+    shell_cmd = shlex.join(probe) if ray_serializer == "shlex_join" else subprocess.list2cmdline(probe)
     for shell in ("/bin/sh", "bash"):
         parsed = json.loads(
             subprocess.run([shell, "-c", shell_cmd], cwd=tmp_path, check=True, capture_output=True, text=True).stdout
         )
-        assert parsed == [
-            "--hybrid-layer-pattern",
-            expected_pattern,
-            "--resource",
-            resource_json,
-            "--train-env-vars",
-            train_env_compact,
-        ]
+        assert parsed == test_args

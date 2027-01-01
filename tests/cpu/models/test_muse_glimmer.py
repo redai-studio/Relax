@@ -2270,3 +2270,22 @@ def test_muse_glimmer_provider_configure_runtime_vpp2_hybrid_pattern():
     rl_args = SimpleNamespace(**{**vars(args), "loss_type": "policy_loss"})
     rl_provider.configure_runtime(rl_args)
     assert getattr(rl_provider, "relax_min_vp_group", False) is False
+
+    # Static SFT with VPP > 1 still initializes microbatch_group_size_per_vp_stage to pp_size without relax_min_vp_group.
+    static_provider = MuseGlimmerModelProvider(
+        num_layers=52,
+        hidden_size=256,
+        ffn_hidden_size=512,
+        num_attention_heads=4,
+        num_query_groups=2,
+        tensor_model_parallel_size=2,
+        pipeline_model_parallel_size=4,
+        virtual_pipeline_model_parallel_size=2,
+        microbatch_group_size_per_vp_stage=1,
+        params_dtype=torch.bfloat16,
+        bf16=True,
+    )
+    static_args = SimpleNamespace(**{**vars(args), "use_dynamic_batch_size": False})
+    static_provider.configure_runtime(static_args)
+    assert static_provider.microbatch_group_size_per_vp_stage == 4
+    assert getattr(static_provider, "relax_min_vp_group", False) is False
