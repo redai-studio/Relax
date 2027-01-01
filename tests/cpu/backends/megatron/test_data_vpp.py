@@ -94,6 +94,112 @@ def test_vpp_microbatch_rounding_uses_ceil_multiple(monkeypatch):
     assert rounded.tolist() == [4, 4, 4, 8]
 
 
+def test_set_min_vp_group_selects_minimal_valid_group():
+    from relax.backends.megatron.vpp import set_min_vp_group
+
+    disabled = Namespace(
+        relax_min_vp_group=False,
+        pipeline_model_parallel_size=4,
+        microbatch_group_size_per_vp_stage=4,
+    )
+    set_min_vp_group(disabled, 5)
+    assert disabled.microbatch_group_size_per_vp_stage == 4
+
+    enabled = Namespace(
+        relax_min_vp_group=True,
+        pipeline_model_parallel_size=4,
+        microbatch_group_size_per_vp_stage=4,
+    )
+    expected = {4: 4, 5: 5, 6: 6, 7: 7, 8: 4, 9: 5, 10: 5, 11: 6, 12: 4, 13: 7, 14: 5, 15: 5, 16: 4}
+    for num_microbatches, group_size in expected.items():
+        set_min_vp_group(enabled, num_microbatches)
+        assert enabled.microbatch_group_size_per_vp_stage == group_size
+        rem = num_microbatches % group_size
+        assert rem == 0 or rem >= 4
+
+    with pytest.raises(ValueError, match="at least 4 microbatches"):
+        set_min_vp_group(enabled, 3)
+
+
+def test_straggler_interleaved_schedule_uses_per_call_min_vp_group(monkeypatch):
+    from relax.utils.straggler.megatron_adapter import interleaved_schedule_table
+    from relax.utils.straggler.relax_integration import _schedule_vp_group_size
+
+    seen_calls: list[tuple[int, int, int]] = []
+    schedules_mod = types.ModuleType("megatron.core.pipeline_parallel.schedules")
+
+    def _fake_schedule_table(num_microbatches, num_model_chunks, microbatch_group_size_per_vp_stage):
+        seen_calls.append((num_microbatches, num_model_chunks, microbatch_group_size_per_vp_stage))
+        return [(0, 0)]
+
+    schedules_mod.get_schedule_table = _fake_schedule_table
+    utils_mod = types.ModuleType("megatron.core.utils")
+    cfg = Namespace(
+        overlap_moe_expert_parallel_comm=False,
+        pipeline_model_parallel_size=4,
+        microbatch_group_size_per_vp_stage=4,
+        relax_min_vp_group=True,
+    )
+    utils_mod.get_model_config = lambda _model: cfg
+    monkeypatch.setitem(sys.modules, "megatron", types.ModuleType("megatron"))
+    monkeypatch.setitem(sys.modules, "megatron.core", types.ModuleType("megatron.core"))
+    monkeypatch.setitem(
+        sys.modules, "megatron.core.pipeline_parallel", types.ModuleType("megatron.core.pipeline_parallel")
+    )
+    monkeypatch.setitem(sys.modules, "megatron.core.pipeline_parallel.schedules", schedules_mod)
+    monkeypatch.setitem(sys.modules, "megatron.core.utils", utils_mod)
+
+    table = interleaved_schedule_table(
+        [object(), object()], [5, 6], forward_only=True, group_size_fn=_schedule_vp_group_size
+    )
+    assert table == [(0, 0), (5, 0)]
+    assert seen_calls == [(5, 2, 5), (6, 2, 6)]
+
+
+@pytest.mark.parametrize(
+    ("relax_min_vp_group", "lengths", "expected_counts"),
+    [
+        (True, [10, 10, 10, 10, 10], [5]),
+        (True, [10, 10], [4]),
+        (False, [10, 10, 10, 10, 10], [8]),
+    ],
+)
+def test_get_data_iterator_min_vp_group_avoids_dummy_rounding(
+    monkeypatch, relax_min_vp_group, lengths, expected_counts
+):
+    data_module = _load_data_module(monkeypatch)
+    monkeypatch.setattr(data_module.mpu, "get_data_parallel_world_size", lambda **kwargs: 1, raising=False)
+    monkeypatch.setattr(data_module.mpu, "get_data_parallel_group", lambda: object(), raising=False)
+    monkeypatch.setattr(data_module.mpu, "get_virtual_pipeline_model_parallel_world_size", lambda: 2, raising=False)
+    monkeypatch.setattr(data_module.mpu, "get_context_parallel_world_size", lambda: 1, raising=False)
+    monkeypatch.setattr(data_module.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(data_module.dist, "all_reduce", lambda tensor, op=None, group=None: None)
+
+    utils_mod = types.ModuleType("megatron.core.utils")
+    cfg = Namespace(
+        pipeline_model_parallel_size=4,
+        microbatch_group_size_per_vp_stage=4,
+        relax_min_vp_group=relax_min_vp_group,
+    )
+    utils_mod.get_model_config = lambda _model: cfg
+    monkeypatch.setitem(sys.modules, "megatron.core.utils", utils_mod)
+
+    args = Namespace(
+        balance_data=False,
+        global_batch_size=len(lengths),
+        use_dynamic_batch_size=True,
+        partial_rollout=False,
+        max_tokens_per_gpu=10,
+        allgather_cp=False,
+        sft_packing_strategy="binpack",
+        qkv_format="thd",
+    )
+    iterators, counts = data_module.get_data_iterator(args, [object(), object()], {"total_lengths": lengths})
+
+    assert len(iterators) == 2
+    assert counts == expected_counts
+
+
 @pytest.mark.parametrize("cp_rank, expected_rows", [(0, [6, 7]), (1, [0, 1, 2, 3, 4, 5])])
 def test_dynamic_cp_microbatch_slices_score_centering_heads_with_sampled_probs(monkeypatch, cp_rank, expected_rows):
     data_module = _load_data_module(monkeypatch)

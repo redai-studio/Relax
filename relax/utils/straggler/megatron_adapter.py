@@ -17,7 +17,7 @@ from relax.utils.straggler.core.timers import EventSink, StragglerTimers
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
 
 # The Megatron timers of ``dp_grad_sync``, in the order finalize_model_grads
@@ -174,7 +174,10 @@ def is_metrics_primary_rank() -> bool:
 
 
 def interleaved_schedule_table(
-    model: Sequence[Any], num_microbatches: int | Sequence[int], forward_only: bool
+    model: Sequence[Any],
+    num_microbatches: int | Sequence[int],
+    forward_only: bool,
+    group_size_fn: Callable[[Any, int], int] | None = None,
 ) -> Sequence[tuple[int, int]]:
     """Megatron's interleaved schedule table for the forward-backward calls of
     ``num_microbatches`` (one count per call), joined in call order with each
@@ -195,9 +198,11 @@ def interleaved_schedule_table(
     table: list[tuple[int, int]] = []
     offset = 0
     for count in calls:
+        group_size = (
+            group_size_fn(config, count) if group_size_fn is not None else config.microbatch_group_size_per_vp_stage
+        )
         table += [
-            (offset + micro_batch, chunk)
-            for micro_batch, chunk in get_schedule_table(count, len(model), config.microbatch_group_size_per_vp_stage)
+            (offset + micro_batch, chunk) for micro_batch, chunk in get_schedule_table(count, len(model), group_size)
         ]
         offset += count
     return table

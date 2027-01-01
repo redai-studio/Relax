@@ -359,6 +359,14 @@ def initial_level(trace_on: bool, world_size: int) -> int:
     return 2 if trace_on and world_size <= _TRACE_DEFAULT_MAX_RANKS else 1
 
 
+def _schedule_vp_group_size(config: Any, count: int) -> int:
+    if getattr(config, "relax_min_vp_group", False) is True:
+        from relax.backends.megatron.vpp import min_vp_group_size
+
+        return min_vp_group_size(config, count)
+    return config.microbatch_group_size_per_vp_stage
+
+
 def straggler_timers(
     phase: str, model: Sequence[Any] | None = None, num_microbatches: int | Sequence[int] | None = None
 ) -> StragglerTimers | None:
@@ -381,7 +389,13 @@ def straggler_timers(
         if num_microbatches is not None:
             forward_only = phase == "forward_only"
             _PROFILER.collector.recorder.note_schedule(
-                partial(megatron_adapter.interleaved_schedule_table, model, num_microbatches, forward_only),
+                partial(
+                    megatron_adapter.interleaved_schedule_table,
+                    model,
+                    num_microbatches,
+                    forward_only,
+                    group_size_fn=_schedule_vp_group_size,
+                ),
                 forward_only,
             )
     return timers
