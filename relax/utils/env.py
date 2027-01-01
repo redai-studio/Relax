@@ -245,6 +245,9 @@ class Envs(metaclass=_EnvsMeta):
     # Megatron execution settings; recipes must explicitly opt in.
     RELAX_MEGATRON_SCOPED_ATEN_NO_FILL = EnvProperty("RELAX_MEGATRON_SCOPED_ATEN_NO_FILL", bool, False)
     RELAX_INLINE_OLD_LOG_PROBS = EnvProperty("RELAX_INLINE_OLD_LOG_PROBS", bool, False, propagate=True)
+    # Megatron NPU GDN context-parallel all-to-all knobs (docker/npu_patch/megatron.patch).
+    RELAX_GDN_A2A_ALIGN_BYTES = EnvProperty("RELAX_GDN_A2A_ALIGN_BYTES", int, 512, propagate=True)
+    RELAX_GDN_LOCAL_GATE = EnvProperty("RELAX_GDN_LOCAL_GATE", bool, True, propagate=True)
 
     # Qwen model compatibility and optional training kernels.
     RELAX_LOGPROB_FAST_PATH = EnvProperty("RELAX_LOGPROB_FAST_PATH", bool, False)

@@ -388,17 +388,17 @@ index 99853939f..e594161e9 100644
                      output_weight=output_weight,
 
 diff --git a/megatron/core/ssm/gated_delta_net.py b/megatron/core/ssm/gated_delta_net.py
-index 1dbaf161e..51eb9e177 100644
+index 1dbaf16..2326a42 100644
 --- a/megatron/core/ssm/gated_delta_net.py
 +++ b/megatron/core/ssm/gated_delta_net.py
-@@ -7,6 +7,7 @@
+@@ -6,6 +6,7 @@
+ # LICENSE file in the root directory of this source tree.
  
  import logging
++import os
  from dataclasses import dataclass, replace
-+from functools import lru_cache
  from typing import List, Optional, Tuple, Union
  
- import torch
 @@ -308,7 +309,8 @@ class GatedDeltaNet(MegatronModule):
                  not self.config.deterministic_mode
              ), "Packed sequence does not support deterministic mode."
@@ -429,10 +429,11 @@ index 1dbaf161e..51eb9e177 100644
                  "Currently only support cu_seqlens_q equals to cu_seqlens_kv, "
                  f"but got {cu_seqlens_q=} and {cu_seqlens_kv=}"
              )
-@@ -342,40 +342,41 @@ class GatedDeltaNet(MegatronModule):
+@@ -341,59 +341,80 @@ class GatedDeltaNet(MegatronModule):
+         qkvzba, _ = self.in_proj(hidden_states)
          nvtx_range_pop(suffix="in_proj")
  
-         # CP All to All: CP to HP
+-        # CP All to All: CP to HP
 -        if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
 -            unpacked_qkvzba = _unpack_sequence(qkvzba, cu_seqlens_q // self.cp_size, dim=0)
 -            outputs = []
@@ -455,53 +456,153 @@ index 1dbaf161e..51eb9e177 100644
 -            qkvzba = torch.cat(outputs, dim=0)
 -        else:
 -            qkvzba = tensor_a2a_cp2hp(
-+        if self.cp_size > 1:
-+            # Pre-permute head dim so a single unsectioned a2a is equivalent to per-section a2a.
-+            # The permutation is built once per shape; its inverse gives a cheap backward that
-+            # avoids NPU's slow last-dim index_select scatter.
-+            qkvzba = _permute_head_for_split_sections(
-                 qkvzba,
+-                qkvzba,
 -                seq_dim=0,
 -                head_dim=-1,
 -                cp_group=self.pg_collection.cp,
 -                split_sections=[
-+                (
-                     self.qk_dim_local_tp,
-                     self.qk_dim_local_tp,
-                     self.v_dim_local_tp,
-                     self.v_dim_local_tp,
-                     self.num_value_heads // self.tp_size,
-                     self.num_value_heads // self.tp_size,
+-                    self.qk_dim_local_tp,
+-                    self.qk_dim_local_tp,
+-                    self.v_dim_local_tp,
+-                    self.v_dim_local_tp,
+-                    self.num_value_heads // self.tp_size,
+-                    self.num_value_heads // self.tp_size,
 -                ],
-+                ),
-+                self.cp_size,
-+            )
-+        if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
-+            qkvzba = tensor_a2a_cp2hp(
-+                qkvzba,
-+                seq_dim=0,
-+                head_dim=-1,
-+                cp_group=self.pg_collection.cp,
-+                undo_attention_load_balancing=False,
-+            )
-+            if self.cp_size > 1:
-+                # Permute at the seq dim so that a single unsectioned a2a
-+                # is equivalent to per-sequence a2a.
-+                # This also folds the ``_undo_attention_load_balancing`` step.
-+                thd_cp_a2a_idx, thd_cp_a2a_inv = _get_thd_cp_a2a_perm(
-+                    packed_seq_params, cu_seqlens_q, self.cp_size, seq_len
-+                )
-+                qkvzba = qkvzba.index_select(0, thd_cp_a2a_idx)
-+        else:
-+            qkvzba = tensor_a2a_cp2hp(
-+                qkvzba, seq_dim=0, head_dim=-1, cp_group=self.pg_collection.cp
++        # CP All to All: CP to HP. The head permutation is fused into the single
++        # all-to-all send pack inside tensor_a2a_cp2hp (one cat instead of a
++        # last-dim index_select plus a separate split/cat). When RELAX_GDN_LOCAL_GATE
++        # is active (and out_norm is head-shared), keep gate (z) local in SP/CP and
++        # all-to-all only (q, k, v, b, a), applying the gated norm after HP->CP.
++        is_thd = packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'
++        out_norm_weight = getattr(self.out_norm, "weight", None)
++        local_gate = (
++            self.cp_size > 1
++            and _env_flag("RELAX_GDN_LOCAL_GATE", True)
++            and isinstance(out_norm_weight, torch.Tensor)
++            and out_norm_weight.shape == (self.value_head_dim,)
++        )
++        n_v_heads_local_tp = self.num_value_heads // self.tp_size
++        in_proj_split_sections = (
++            self.qk_dim_local_tp,
++            self.qk_dim_local_tp,
++            self.v_dim_local_tp,
++            self.v_dim_local_tp,
++            n_v_heads_local_tp,
++            n_v_heads_local_tp,
++        ) if self.cp_size > 1 else None
++
++        skip_sections = (False, False, False, True, False, False) if local_gate else None
++        if local_gate:
++            # in_proj channel order is [q, k, v, z(gate), b, a].
++            z_start = 2 * self.qk_dim_local_tp + self.v_dim_local_tp
++            gate = qkvzba[:, :, z_start : z_start + self.v_dim_local_tp]
++        qkvzba = tensor_a2a_cp2hp(
++            qkvzba,
++            seq_dim=0,
++            head_dim=-1,
++            cp_group=self.pg_collection.cp,
++            split_sections=in_proj_split_sections,
++            undo_attention_load_balancing=not is_thd,
++            skip_sections=skip_sections,
++        )
++        if is_thd and self.cp_size > 1:
++            # Permute at the seq dim so that a single unsectioned a2a
++            # is equivalent to per-sequence a2a.
++            # This also folds the ``_undo_attention_load_balancing`` step.
++            # Backward uses the inverse permutation gather, not index_select scatter.
++            thd_cp_a2a_idx, thd_cp_a2a_inv = _get_thd_cp_a2a_perm(
++                packed_seq_params, cu_seqlens_q, self.cp_size, seq_len
              )
++            qkvzba = _PermuteAlongDim.apply(qkvzba, thd_cp_a2a_idx, thd_cp_a2a_inv, 0)
  
          # Transpose: s b x --> b s x
-@@ -489,14 +490,15 @@ class GatedDeltaNet(MegatronModule):
+         # From sbhd to bshd format
+         qkvzba = qkvzba.transpose(0, 1)
+ 
+         # Split, reorder, and reshape the tensor into q, k, v, gate, beta, alpha
+-        qkv, gate, beta, alpha = torch.split(
+-            qkvzba,
+-            [
+-                (self.qk_dim_local_tp * 2 + self.v_dim_local_tp) // self.cp_size,
+-                self.v_dim_local_tp // self.cp_size,
+-                self.num_value_heads // self.tp_size // self.cp_size,
+-                self.num_value_heads // self.tp_size // self.cp_size,
+-            ],
+-            dim=-1,
+-        )
+-        gate = gate.reshape(batch, seq_len, -1, self.value_head_dim)
++        if local_gate:
++            qkv, beta, alpha = torch.split(
++                qkvzba,
++                [
++                    (self.qk_dim_local_tp * 2 + self.v_dim_local_tp) // self.cp_size,
++                    n_v_heads_local_tp // self.cp_size,
++                    n_v_heads_local_tp // self.cp_size,
++                ],
++                dim=-1,
++            )
++        else:
++            qkv, gate, beta, alpha = torch.split(
++                qkvzba,
++                [
++                    (self.qk_dim_local_tp * 2 + self.v_dim_local_tp) // self.cp_size,
++                    self.v_dim_local_tp // self.cp_size,
++                    n_v_heads_local_tp // self.cp_size,
++                    n_v_heads_local_tp // self.cp_size,
++                ],
++                dim=-1,
++            )
++            gate = gate.reshape(batch, seq_len, -1, self.value_head_dim)
+         beta = beta.reshape(batch, seq_len, -1)
+         alpha = alpha.reshape(batch, seq_len, -1)
+ 
+@@ -447,11 +468,19 @@ class GatedDeltaNet(MegatronModule):
+             )
+         nvtx_range_pop(suffix="conv1d")
+ 
+-        # Prepare QKV tensors (split, reshape, L2 norm, repeat_interleave, contiguous)
++        # Prepare QKV tensors (split, reshape, L2 norm, repeat_interleave, contiguous).
++        # _prepare_qkv_for_gated_delta_rule only calls gate.contiguous() on gate; when
++        # local_gate is active, gate is local SP [T_local, b, v_dim_local_tp] and is not
++        # needed until after HP->CP, so pass beta in the unused gate slot to avoid a copy.
+         nvtx_range_push(suffix="prepare_qkv_for_gated_delta_rule")
+-        query, key, value, gate, beta, alpha = self._prepare_qkv_for_gated_delta_rule(
+-            qkv, gate, beta, alpha, batch, seq_len
+-        )
++        if local_gate:
++            query, key, value, _, beta, alpha = self._prepare_qkv_for_gated_delta_rule(
++                qkv, beta, beta, alpha, batch, seq_len
++            )
++        else:
++            query, key, value, gate, beta, alpha = self._prepare_qkv_for_gated_delta_rule(
++                qkv, gate, beta, alpha, batch, seq_len
++            )
+         nvtx_range_pop(suffix="prepare_qkv_for_gated_delta_rule")
+ 
+         # Calculate g and beta
+@@ -477,30 +506,37 @@ class GatedDeltaNet(MegatronModule):
+         )
+         nvtx_range_pop(suffix="gated_delta_rule")
+ 
+-        # RMSNorm
+-        nvtx_range_push(suffix="gated_norm")
+-        norm_out = self._apply_gated_norm(core_attn_out, gate)
+-        nvtx_range_pop(suffix="gated_norm")
++        # Apply gated norm before HP->CP by default, or after HP->CP on local SP layout
++        # when local_gate is active (out_norm is head-shared and gate stayed local).
++        if not local_gate:
++            nvtx_range_push(suffix="gated_norm")
++            core_attn_out = self._apply_gated_norm(core_attn_out, gate)
++            nvtx_range_pop(suffix="gated_norm")
+ 
+         # Transpose: b s x --> s b x
+         # From bshd back to sbhd format
+-        norm_out = norm_out.reshape(batch, seq_len, -1)
++        norm_out = core_attn_out.reshape(batch, seq_len, -1)
+         norm_out = norm_out.transpose(0, 1).contiguous()
  
          # CP all to all: HP to CP
-         if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
+-        if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
 -            unpacked_norm_out = _unpack_sequence(norm_out, cu_seqlens_q, dim=0)
 -            outputs = []
 -            for norm_out_i in unpacked_norm_out:
@@ -510,19 +611,32 @@ index 1dbaf161e..51eb9e177 100644
 -                )
 -                outputs.append(norm_out_i)
 -            norm_out = torch.cat(outputs, dim=0)
-+            if self.cp_size > 1:
-+                norm_out = norm_out.index_select(0, thd_cp_a2a_inv)
-+            norm_out = tensor_a2a_hp2cp(
-+                norm_out,
-+                seq_dim=0,
-+                head_dim=-1,
-+                cp_group=self.pg_collection.cp,
-+                redo_attention_load_balancing=False,
-+            )
-         else:
-             norm_out = tensor_a2a_hp2cp(
-                 norm_out, seq_dim=0, head_dim=-1, cp_group=self.pg_collection.cp
-@@ -573,15 +575,25 @@ class GatedDeltaNet(MegatronModule):
+-        else:
+-            norm_out = tensor_a2a_hp2cp(
+-                norm_out, seq_dim=0, head_dim=-1, cp_group=self.pg_collection.cp
+-            )
++        if is_thd and self.cp_size > 1:
++            norm_out = _PermuteAlongDim.apply(norm_out, thd_cp_a2a_inv, thd_cp_a2a_idx, 0)
++        norm_out = tensor_a2a_hp2cp(
++            norm_out,
++            seq_dim=0,
++            head_dim=-1,
++            cp_group=self.pg_collection.cp,
++            redo_attention_load_balancing=not is_thd,
++        )
++
++        if local_gate:
++            nvtx_range_push(suffix="gated_norm")
++            t_local = norm_out.size(0)
++            norm_out = self._apply_gated_norm(
++                norm_out.reshape(t_local, batch, -1, self.value_head_dim),
++                gate.reshape(t_local, batch, -1, self.value_head_dim),
++            ).reshape(t_local, batch, -1)
++            nvtx_range_pop(suffix="gated_norm")
+ 
+         # Output projection
+         nvtx_range_push(suffix="out_proj")
+@@ -573,15 +609,25 @@ class GatedDeltaNet(MegatronModule):
          return g, beta
  
      def _resolve_cu_seqlens(
@@ -551,7 +665,7 @@ index 1dbaf161e..51eb9e177 100644
          if total_cu != total_seq_len:
              raise ValueError(
                  f"GDN: {name}[-1]={total_cu} does not match "
-@@ -589,7 +601,7 @@ class GatedDeltaNet(MegatronModule):
+@@ -589,7 +635,7 @@ class GatedDeltaNet(MegatronModule):
                  f"({cu_seqlens_padded=}, {cu_seqlens_actual=})."
              )
  
@@ -560,7 +674,7 @@ index 1dbaf161e..51eb9e177 100644
          if (seq_lengths % cp_size != 0).any():
              raise ValueError(
                  f"All per-sequence lengths in cu_seqlens must be divisible by cp_size={cp_size}, "
-@@ -708,6 +720,133 @@ def _unpack_sequence(x, cu_seqlens, dim=1):
+@@ -708,6 +754,143 @@ def _unpack_sequence(x, cu_seqlens, dim=1):
      return unpacked_x
  
  
@@ -604,112 +718,227 @@ index 1dbaf161e..51eb9e177 100644
 +    return idx, inv
 +
 +
-+class _PermuteLastDim(torch.autograd.Function):
-+    """Apply a precomputed last-dim permutation with a cheap inverse backward.
++class _PermuteAlongDim(torch.autograd.Function):
++    """Apply a precomputed full permutation along ``dim`` with inverse-gather backward.
 +
-+    The stock NPU autograd for ``index_select`` along the last dim uses a slow
-+    scatter; because the index is a complete permutation, its backward is just
-+    another ``index_select`` with the inverse permutation.
++    Forward ``y = x.index_select(dim, perm)`` is a bijection when ``perm`` is a
++    permutation; its exact adjoint is ``grad_x = grad_y.index_select(dim, inv)``
++    (no scatter-add / atomic accumulation, bit-identical gradients).
 +    """
 +
 +    @staticmethod
-+    def forward(ctx, tensor, perm, inv):
++    def forward(ctx, tensor, perm, inv, dim):
++        ctx.dim = dim
 +        ctx.inv = inv
-+        return tensor.index_select(-1, perm)
++        return tensor.index_select(dim, perm)
 +
 +    @staticmethod
 +    def backward(ctx, grad_output):
-+        return grad_output.index_select(-1, ctx.inv), None, None
-+
-+
-+@lru_cache(maxsize=32)
-+def _build_head_perm_for_split_sections(
-+    split_sections: tuple[int, ...], cp_size: int, device: torch.device
-+):
-+    """Build (perm, inverse_perm) for the fused-section all-to-all layout."""
-+    assert all(
-+        s % cp_size == 0 for s in split_sections
-+    ), f"split_sections {split_sections} must be divisible by cp_size {cp_size} for GDN"
-+    offset = 0
-+    parts = []
-+    for s in split_sections:
-+        parts.append(torch.arange(offset, offset + s, device=device, dtype=torch.long).view(cp_size, -1))
-+        offset += s
-+    perm = torch.cat(parts, dim=-1).view(-1)
-+    inv = torch.empty_like(perm)
-+    inv[perm] = torch.arange(perm.numel(), device=device, dtype=torch.long)
-+    return perm, inv
-+
-+
-+def _permute_head_for_split_sections(
-+    tensor: torch.Tensor, split_sections: tuple[int, ...], cp_size: int
-+) -> torch.Tensor:
-+    perm, inv = _build_head_perm_for_split_sections(split_sections, cp_size, tensor.device)
-+    return _PermuteLastDim.apply(tensor, perm, inv)
++        return grad_output.index_select(ctx.dim, ctx.inv), None, None, None
 +
 +
 +def _tensor_version(tensor) -> Optional[int]:
 +    """Return the tensor version, or None for inference tensors without one."""
++    if getattr(tensor, "is_inference", None) is not None and tensor.is_inference():
++        return None
 +    try:
 +        return tensor._version
 +    except (AttributeError, RuntimeError):
 +        return None
 +
 +
++def _env_flag(name: str, default: bool = False) -> bool:
++    value = os.environ.get(name, "").strip().lower()
++    if not value:
++        return default
++    if value in {"1", "t", "true", "y", "yes", "on"}:
++        return True
++    if value in {"0", "f", "false", "n", "no", "off"}:
++        return False
++    raise ValueError(f"Invalid boolean for {name}: {value!r}")
++
++
 +def _packed_cu_seqlens_equal(packed_seq_params, cu_seqlens_q, cu_seqlens_kv) -> bool:
 +    """Cache the per-layer cu_seqlens equality check per microbatch."""
++    if cu_seqlens_q is cu_seqlens_kv:
++        return True
++    if (
++        cu_seqlens_q.device == cu_seqlens_kv.device
++        and cu_seqlens_q.dtype == cu_seqlens_kv.dtype
++        and cu_seqlens_q.shape == cu_seqlens_kv.shape
++        and cu_seqlens_q.stride() == cu_seqlens_kv.stride()
++        and cu_seqlens_q.data_ptr() == cu_seqlens_kv.data_ptr()
++    ):
++        return True
++    ver_q = _tensor_version(cu_seqlens_q)
++    ver_kv = _tensor_version(cu_seqlens_kv)
++    if ver_q is None or ver_kv is None:
++        return torch.equal(cu_seqlens_q, cu_seqlens_kv)
 +    key = (
 +        id(cu_seqlens_q),
 +        cu_seqlens_q.data_ptr(),
-+        _tensor_version(cu_seqlens_q),
++        ver_q,
 +        id(cu_seqlens_kv),
 +        cu_seqlens_kv.data_ptr(),
-+        _tensor_version(cu_seqlens_kv),
++        ver_kv,
 +    )
 +    cached = getattr(packed_seq_params, "_gdn_cu_seqlens_equal_cache", None)
-+    if cached is not None and cached[0] == key:
++    if (
++        cached is not None
++        and cached[0] == key
++        and cached[2] is cu_seqlens_q
++        and cached[3] is cu_seqlens_kv
++    ):
 +        return cached[1]
 +    equal = torch.equal(cu_seqlens_q, cu_seqlens_kv)
-+    packed_seq_params._gdn_cu_seqlens_equal_cache = (key, equal)
++    packed_seq_params._gdn_cu_seqlens_equal_cache = (key, equal, cu_seqlens_q, cu_seqlens_kv)
 +    return equal
 +
 +
 +def _get_thd_cp_a2a_perm(packed_seq_params, cu_seqlens, cp_size, t_global):
 +    """Return the cached seq permutation for this microbatch."""
++    ver = _tensor_version(cu_seqlens)
++    if ver is None:
++        return _build_thd_cp_a2a_perm(cu_seqlens, cp_size, t_global)
 +    key = (
 +        id(cu_seqlens),
 +        cu_seqlens.data_ptr(),
-+        _tensor_version(cu_seqlens),
++        ver,
 +        cp_size,
 +        t_global,
 +    )
 +    cached = getattr(packed_seq_params, "_gdn_thd_cp_a2a_perm_cache", None)
-+    if cached is not None and cached[0] == key:
++    if cached is not None and cached[0] == key and cached[3] is cu_seqlens:
 +        return cached[1], cached[2]
 +    idx, inv = _build_thd_cp_a2a_perm(cu_seqlens, cp_size, t_global)
-+    packed_seq_params._gdn_thd_cp_a2a_perm_cache = (key, idx, inv)
++    packed_seq_params._gdn_thd_cp_a2a_perm_cache = (key, idx, inv, cu_seqlens)
 +    return idx, inv
 +
 +
  ####################
  # Sharded state dict utilities
  ####################
+@@ -826,6 +1009,7 @@ def tensor_a2a_cp2hp(
+     cp_group: torch.distributed.ProcessGroup,
+     split_sections: Optional[List[int]] = None,
+     undo_attention_load_balancing: bool = True,
++    skip_sections: Optional[List[bool]] = None,
+ ):
+     """All-to-all context parallel to hidden parallel.
+ 
+@@ -835,10 +1019,12 @@ def tensor_a2a_cp2hp(
+         seq_dim (int): The dimension of sequence length. Currently only supports seq_dim == 0.
+         head_dim (int): The dimension of head. Currently only supports head_dim == -1 or 2.
+         cp_group (torch.distributed.ProcessGroup): The context parallel group.
+-        split_sections (Optional[List[int]]): If not None, split the tensor along the dimension
+-            head_dim into sections first, then do all-to-all for each section separately,
+-            finally concatenate the separated tensors along the dimension head_dim.
++        split_sections (Optional[List[int]]): If not None, pack this rank's head slice of each
++            section into a single fused all-to-all send buffer (one collective, equivalent to
++            per-section all-to-all followed by concatenating along head_dim).
+         undo_attention_load_balancing (bool): Whether to undo the attention load balancing of CP.
++        skip_sections (Optional[List[bool]]): If given alongside split_sections, omit sections
++            whose flag is True from the all-to-all pack (they are not exchanged or concatenated).
+ 
+     Returns:
+         torch.Tensor: The all-to-all tensor.
+@@ -859,22 +1045,9 @@ def tensor_a2a_cp2hp(
+         tensor.dim() == 3
+     ), f"tensor_a2a_cp2hp only supports 3-d input tensor for now, but got {tensor.dim()=}"
+ 
+-    # Split first if needed.
+-    if split_sections is not None:
+-        inputs = torch.split(tensor, split_sections, dim=head_dim)
+-        outputs = []
+-        for x in inputs:
+-            x = tensor_a2a_cp2hp(
+-                x,
+-                seq_dim=seq_dim,
+-                head_dim=head_dim,
+-                cp_group=cp_group,
+-                undo_attention_load_balancing=False,
+-            )
+-            outputs.append(x)
+-        tensor = torch.cat(outputs, dim=head_dim)
+-    else:
+-        tensor = _all_to_all_cp2hp(tensor, cp_group)
++    tensor = _all_to_all_cp2hp(
++        tensor, cp_group, split_sections=split_sections, skip_sections=skip_sections
++    )
+ 
+     # Undo attention load balancing last if needed.
+     if undo_attention_load_balancing:
 diff --git a/megatron/core/ssm/mamba_context_parallel.py b/megatron/core/ssm/mamba_context_parallel.py
-index 3925f8bd8..9dc45bbd9 100644
+index 3925f8b..99b13ab 100644
 --- a/megatron/core/ssm/mamba_context_parallel.py
 +++ b/megatron/core/ssm/mamba_context_parallel.py
-@@ -7,7 +7,7 @@ import torch.nn as nn
+@@ -1,5 +1,7 @@
+ # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ 
++import math
++import os
+ from typing import Optional
+ 
+ import torch
+@@ -7,7 +9,7 @@ import torch.nn as nn
  import torch.nn.functional as F
  
  from megatron.core.packed_seq_params import PackedSeqParams
 -from megatron.core.tensor_parallel import all_to_all
-+from megatron.core.tensor_parallel.mappings import all_to_all_hp2sp, all_to_all_sp2hp
++from megatron.core.tensor_parallel.mappings import all_to_all
  from megatron.core.utils import is_te_min_version
  
  try:
-@@ -322,20 +322,9 @@ def _all_to_all_cp2hp(
+@@ -300,9 +302,26 @@ class MambaContextParallel:
+         return param[start:end]
+ 
+ 
+-# TODO(duncan): Consider combining with all_to_all_sp2hp in mappings.py and using einops.rearrange
++def _get_a2a_align_bytes() -> int:
++    raw = os.environ.get("RELAX_GDN_A2A_ALIGN_BYTES", "512").strip()
++    return int(raw) if raw else 512
++
++
++def _a2a_pad_h(row_bytes: int, h_peer: int, align_bytes: int, cp_size: int) -> int:
++    # For equal-split all_to_all_single on [cp_size * rows_per_peer, h_peer], per-peer bytes
++    # equal row_bytes * h_peer. h_peer + pad_h divisible by align_bytes/gcd(row_bytes, align_bytes)
++    # guarantees bytes_per_peer % align_bytes == 0.
++    if cp_size <= 1 or align_bytes <= 0 or row_bytes <= 0:
++        return 0
++    align_elems = align_bytes // math.gcd(row_bytes, align_bytes)
++    return (-h_peer) % align_elems
++
++
+ def _all_to_all_cp2hp(
+-    input_: torch.Tensor, cp_group: torch.distributed.ProcessGroup
++    input_: torch.Tensor,
++    cp_group: torch.distributed.ProcessGroup,
++    split_sections: Optional[list[int] | tuple[int, ...]] = None,
++    skip_sections: Optional[list[bool] | tuple[bool, ...]] = None,
+ ) -> torch.Tensor:
+     """
+     Perform AlltoAll communication on a context parallel group, transform the
+@@ -315,31 +334,72 @@ def _all_to_all_cp2hp(
+             The input tensor, which is partitioned along the sequence dimension
+         cp_group (torch.distributed.ProcessGroup):
+             Process group to use for context parallel
++        split_sections (Optional[list[int] | tuple[int, ...]]):
++            If given, split the last dimension into these section sizes first,
++            take this rank's head chunk from each section, and pack all sections
++            into a single contiguous all-to-all send buffer. Equivalent to
++            section-wise all-to-all followed by torch.cat along the last dim.
++        skip_sections (Optional[list[bool] | tuple[bool, ...]]):
++            Optional boolean flags parallel to split_sections; sections marked True
++            are skipped (not sent or included in the output last dimension).
+ 
+     Returns:
+         torch.Tensor: The output tensor with shape
+-            [global-sequence, batch, local-hidden/context-parallel-size].
++            [global-sequence, batch, local-hidden/cp_size] (summed over non-skipped
++            sections when split_sections/skip_sections are used).
      """
      assert input_.dim() == 3, "all_to_all_cp2hp assumes 3-d input shape."
++    cp_size = cp_group.size()
      s_in, b_in, h_in = input_.shape
 -    # Squash the first two dimensions -> [s*b, h]
 -    input_ = input_.reshape(-1, h_in)
@@ -725,15 +954,67 @@ index 3925f8bd8..9dc45bbd9 100644
 -    output = all_to_all(cp_group, concat_tensor)
 -    # Recover the s and b dimensions
 -    output = output.reshape(s_in * world_size, b_in, h_out)
-+    s_out, h_out = s_in * cp_group.size(), h_in // cp_group.size()
-+    output = all_to_all_sp2hp(input_, group=cp_group)
-+    output = output.reshape(s_out, b_in, h_out)
-     return output
- 
- 
-@@ -361,18 +350,9 @@ def _all_to_all_hp2cp(
+-    return output
+-
+-
+-# TODO(duncan): Consider combining with all_to_all_hp2sp in mappings.py and using einops.rearrange
++    assert h_in % cp_size == 0, f"h_in={h_in} must be divisible by cp_size={cp_size}"
++    h_out = h_in // cp_size
++    align_bytes = _get_a2a_align_bytes()
++    row_bytes = s_in * b_in * input_.element_size()
++
++    if split_sections is not None:
++        assert sum(split_sections) == h_in, (
++            f"split_sections sum {sum(split_sections)} must equal last dim {h_in}"
++        )
++        assert all(s % cp_size == 0 for s in split_sections), (
++            f"split_sections {split_sections} must be divisible by cp_size={cp_size}"
++        )
++        if skip_sections is not None:
++            assert len(skip_sections) == len(split_sections), (
++                "skip_sections must have the same length as split_sections"
++            )
++        split_tensors = torch.split(input_, list(split_sections), dim=-1)
++        parts = []
++        h_out = 0
++        for idx, (section, chunk) in enumerate(zip(split_sections, split_tensors)):
++            if skip_sections is not None and skip_sections[idx]:
++                continue
++            section_hp = section // cp_size
++            parts.append(chunk.reshape(s_in, b_in, cp_size, section_hp).permute(2, 0, 1, 3))
++            h_out += section_hp
++        pad_h = _a2a_pad_h(row_bytes, h_out, align_bytes, cp_size)
++        if pad_h > 0:
++            parts.append(
++                torch.zeros((cp_size, s_in, b_in, pad_h), dtype=input_.dtype, device=input_.device)
++            )
++        send = torch.cat(parts, dim=-1).reshape(-1, h_out + pad_h)
++    else:
++        pad_h = _a2a_pad_h(row_bytes, h_out, align_bytes, cp_size)
++        part = input_.reshape(s_in, b_in, cp_size, h_out).permute(2, 0, 1, 3)
++        if pad_h > 0:
++            pad = torch.zeros((cp_size, s_in, b_in, pad_h), dtype=input_.dtype, device=input_.device)
++            send = torch.cat([part, pad], dim=-1).reshape(-1, h_out + pad_h)
++        else:
++            send = part.reshape(cp_size * s_in * b_in, h_out)
++
++    output = all_to_all(cp_group, send)
++    s_out = s_in * cp_size
++    # SliceBackward materializes a contiguous [s_out, b_in, h_out + pad_h] zero-padded grad
++    # before _AllToAll.backward, so backward all_to_all_single is also align_bytes-aligned.
++    if pad_h > 0:
++        return output.reshape(s_out, b_in, h_out + pad_h)[..., :h_out]
++    return output.reshape(s_out, b_in, h_out)
++
++
+ def _all_to_all_hp2cp(
+     input_: torch.Tensor, cp_group: torch.distributed.ProcessGroup
+ ) -> torch.Tensor:
+@@ -360,20 +420,28 @@ def _all_to_all_hp2cp(
+             [global-sequence/context-parallel-size, batch, local-hidden].
      """
      assert input_.dim() == 3, "all_to_all_hp2cp assumes 3-d input shape."
++    cp_size = cp_group.size()
      s_in, b_in, h_in = input_.shape
 -    # Squash the first two dimensions -> [s*b, h]
 -    input_ = input_.reshape(-1, h_in)
@@ -747,12 +1028,30 @@ index 3925f8bd8..9dc45bbd9 100644
 -    output = torch.cat(split_tensors, dim=-1)
 -    # Recover the s and b dimensions
 -    output = output.reshape(s_out, b_in, h_in * world_size)
-+    s_out, h_out = s_in // cp_group.size(), h_in * cp_group.size()
-+    output = all_to_all_hp2sp(input_, group=cp_group)
-+    output = output.reshape(s_out, b_in, h_out)
-     return output
+-    return output
++    assert s_in % cp_size == 0, f"s_in={s_in} must be divisible by cp_size={cp_size}"
++    s_out, h_out = s_in // cp_size, h_in * cp_size
++    # Each peer receives s_out * b_in rows of h_in channels.
++    align_bytes = _get_a2a_align_bytes()
++    pad_h = _a2a_pad_h(s_out * b_in * input_.element_size(), h_in, align_bytes, cp_size)
++    if pad_h > 0:
++        parts = [
++            input_.reshape(cp_size, s_out * b_in, h_in),
++            torch.zeros((cp_size, s_out * b_in, pad_h), dtype=input_.dtype, device=input_.device),
++        ]
++        send = torch.cat(parts, dim=-1).reshape(-1, h_in + pad_h)
++        output = all_to_all(cp_group, send)
++        return (
++            output.reshape(cp_size, s_out * b_in, h_in + pad_h)[..., :h_in]
++            .permute(1, 0, 2)
++            .reshape(s_out, b_in, h_out)
++        )
++    send = input_.reshape(s_in * b_in, h_in)
++    output = all_to_all(cp_group, send)
++    return output.reshape(cp_size, s_out * b_in, h_in).permute(1, 0, 2).reshape(s_out, b_in, h_out)
  
  
+ def _undo_attention_load_balancing(
 diff --git a/megatron/core/transformer/module.py b/megatron/core/transformer/module.py
 --- a/megatron/core/transformer/module.py
 +++ b/megatron/core/transformer/module.py
