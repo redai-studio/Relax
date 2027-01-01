@@ -112,7 +112,6 @@ fi
 : "${GLOO_SOCKET_IFNAME:?Set the inter-host network interface}"
 export RAY_JOBS_ADDRESS="${RAY_JOBS_ADDRESS:-${RAY_JOB_ADDRESS:?Set the Ray dashboard URL}}"
 export RELAX="$RELAX_ROOT"
-export HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-128}"
 
 if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
     export RELAX_SKIP_CLUSTER_CLEANUP=1

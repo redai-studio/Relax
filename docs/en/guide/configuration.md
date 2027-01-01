@@ -88,7 +88,7 @@ For the eight-node recipe, set `MASTER_ADDR` to the head node name, `POD_NAME` t
 Build the shared Megatron and FSDPTurbo image from the repository root.
 
 ```bash
-docker build -f docker/Dockerfile.npu -t relax-npu:cann92 .
+docker build -f docker/Dockerfile.npu -t relax-npu:cann93 .
 ```
 
 Build from docker/Dockerfile.npu, then use --train-backend fsdp_turbo and --turbo-config to select FSDPTurbo at launch.

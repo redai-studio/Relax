@@ -2,7 +2,7 @@
 #
 # Reproduces the Qwen3.8-Flash-Next / Qwen4exp NPU environment on the
 # 26.2.0 / core_r0.18.0 release stack:
-#   Ubuntu 22.04.5 · Python 3.12.15 · CANN 9.2.0
+#   Ubuntu 22.04 · Python 3.12 · CANN 9.3.0
 #   torch 2.13.0+cpu · torch_npu 2.13.0
 #   triton 3.6.0 + triton-ascend 3.6.0+dev20261105160244
 #   FSDPTurbo 4f310843 · Transformers 5.26.0
@@ -24,7 +24,7 @@ ARG NO_PROXY
 ARG SOC_VERSION_FOR_SGL_BUILD="Ascend910_9392"
 ARG TRANSFORMERS_VERSION=5.26.0
 ARG PIP_INDEX_URL="https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple"
-ARG BASE_IMAGE=quay.io/ascend/cann:9.2.0-a3-ubuntu22.04-py3.12
+ARG BASE_IMAGE=quay.io/ascend/cann:9.3.0-a3-ubuntu22.04-py3.12
 FROM ${BASE_IMAGE} AS base
 SHELL ["/bin/bash", "-c"]
 
@@ -68,7 +68,7 @@ RUN ARCH=$(uname -m) && \
     fi && \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && \
-    source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh
+    source /usr/local/Ascend/cann/share/info/ascendnpu-ir/bin/set_env.sh
 # Configure pip and git.
 ARG PIP_INDEX_URL
 RUN pip config set global.index-url ${PIP_INDEX_URL} && \
@@ -135,16 +135,21 @@ RUN pip install --no-cache-dir build pybind11 decorator attrs psutil pyyaml prot
     python -c "import scipy.sparse"
 
 FROM op_build AS sgl_kernel_builder
-ARG SGL_KERNEL_NPU_COMMIT=2415c348f5b1dbbd603acc07a42e19c150e2175b
+ARG SGL_KERNEL_NPU_COMMIT=afe6078c2fcc3b3edaa649504f00b6ec407110d5
+# Keep the four Qwen3.8 PLE and HC operators from the original integration.
+ARG SGL_QWEN_OPS_COMMIT=2415c348f5b1dbbd603acc07a42e19c150e2175b
 ARG SOC_VERSION_FOR_SGL_BUILD
 ARG NATIVE_BUILD_JOBS=24
 COPY docker/npu_patch/sgl-kernel-npu.patch /tmp/sgl-kernel-npu.patch
 # Build the Ascend 910C (A3) kernel wheels for architecture 2201.
 RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && \
-    source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh && \
+    source /usr/local/Ascend/cann/share/info/ascendnpu-ir/bin/set_env.sh && \
     git clone https://github.com/sgl-project/sgl-kernel-npu.git /root/sgl-kernel-npu && \
     cd /root/sgl-kernel-npu && git fetch --depth 1 origin "${SGL_KERNEL_NPU_COMMIT}" && git checkout --detach "${SGL_KERNEL_NPU_COMMIT}" && \
+    git fetch --depth 2 origin "${SGL_QWEN_OPS_COMMIT}" && \
+    git diff --diff-filter=A "${SGL_QWEN_OPS_COMMIT}^!" -- python/sgl_kernel_npu/sgl_kernel_npu > /tmp/qwen-ops.patch && \
+    git apply /tmp/qwen-ops.patch && \
     git apply /tmp/sgl-kernel-npu.patch && \
     git submodule update --init third_party/catlass third_party/pto-isa && \
     dep=csrc/deepep/ops/third_party/catlass && \
@@ -156,17 +161,17 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
 
 FROM op_build AS hyper_multicore_builder
 ARG HYPER_MULTICORE_REPO=https://github.com/mindspore-ai/hyper-multicore.git
-ARG HYPER_MULTICORE_COMMIT=1065f23ed66929b45baa8c2de3168cd825862b35
-COPY docker/npu_patch/hyper-multicore-ready-init.patch /tmp/hyper-multicore-ready-init.patch
+ARG HYPER_MULTICORE_COMMIT=2ebbd58db1bdfc57012664342e118b24ad0ea082
+COPY docker/npu_patch/hyper-multicore.patch /tmp/hyper-multicore.patch
 # HyperMulticore provides the native MegaMoE kernels for training.
-# The ready-init patch orders the device-side event reset before the SHMEM host barrier.
+# The ready-state reset must complete on device before peers can signal each other.
 # Keep Git LFS pointers in the locked native dependency archives.
 RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && \
-    source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh && \
+    source /usr/local/Ascend/cann/share/info/ascendnpu-ir/bin/set_env.sh && \
     git clone ${HYPER_MULTICORE_REPO} /root/hyper-multicore && \
     cd /root/hyper-multicore && git checkout ${HYPER_MULTICORE_COMMIT} && \
-    git apply /tmp/hyper-multicore-ready-init.patch && \
+    git apply /tmp/hyper-multicore.patch && \
     GIT_LFS_SKIP_SMUDGE=1 bash build.sh --soc-list ascend910_93 --jobs 32
 
 # Build the R3 HTTP router against the same CANN base as the runtime.
@@ -225,7 +230,7 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     /tmp/qwen38-ops-dist/qwen38-qsa-hc.run --quiet --install-for-all && \
     pip install --no-index --no-deps /tmp/qwen38-ops-dist/cann_ops_transformer_qwen38_qsa_hc-*.whl && \
     rm -rf /tmp/qwen38-ops-dist
-ENV QWEN38_FUSED_TRAIN_OPP_PATH=/usr/local/Ascend/cann-9.2.0/opp/vendors/qwen38_qsa_hc_transformer
+ENV QWEN38_FUSED_TRAIN_OPP_PATH=/usr/local/Ascend/cann/opp/vendors/qwen38_qsa_hc_transformer
 ENV ASCEND_CUSTOM_OPP_PATH=${QWEN38_FUSED_TRAIN_OPP_PATH}:${ASCEND_CUSTOM_OPP_PATH}
 ENV LD_LIBRARY_PATH=${QWEN38_FUSED_TRAIN_OPP_PATH}/op_api/lib:${LD_LIBRARY_PATH}
 
@@ -233,7 +238,7 @@ ENV LD_LIBRARY_PATH=${QWEN38_FUSED_TRAIN_OPP_PATH}/op_api/lib:${LD_LIBRARY_PATH}
 COPY --from=hyper_multicore_builder /root/hyper-multicore/dist/hyper_multicore-*.whl /tmp/hyper-multicore/
 RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && \
-    source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh && \
+    source /usr/local/Ascend/cann/share/info/ascendnpu-ir/bin/set_env.sh && \
     pip install --no-deps --force-reinstall /tmp/hyper-multicore/*.whl && \
     rm -rf /tmp/hyper-multicore && \
     ln -sfn "$(python3 -c 'import hyper_multicore, pathlib; print(pathlib.Path(hyper_multicore.__file__).resolve().parent)')" /usr/local/hyper-multicore
@@ -267,7 +272,7 @@ RUN git clone https://gitcode.com/Ascend/MegatronAdaptor.git /root/MegatronAdapt
 RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && \
-    source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh && \
+    source /usr/local/Ascend/cann/share/info/ascendnpu-ir/bin/set_env.sh && \
     cd /root/Megatron-LM && git checkout ${MEGATRON_COMMIT} && pip install -e . --no-build-isolation && \
     cd /root/Megatron-Bridge && git checkout ${MEGATRON_BRIDGE_COMMIT} && \
     cd /root/MegatronAdaptor && git checkout ${MEGATRON_ADAPTOR_COMMIT} && pip install -e . && \
@@ -407,5 +412,5 @@ RUN python -m pip check && pip cache purge && \
 ENV FSDPTURBO_ROOT=/root/FSDPTurbo
 
 # Initialize CANN for direct commands as well as interactive shells.
-ENTRYPOINT ["/bin/bash", "-c", "set -e; source /usr/local/Ascend/ascend-toolkit/set_env.sh; source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=${ATB_CXX_ABI:-1}; source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh; exec \"$@\"", "--"]
+ENTRYPOINT ["/bin/bash", "-c", "set -e; source /usr/local/Ascend/ascend-toolkit/set_env.sh; source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=${ATB_CXX_ABI:-1}; source /usr/local/Ascend/cann/share/info/ascendnpu-ir/bin/set_env.sh; exec \"$@\"", "--"]
 CMD ["/bin/bash"]

@@ -3,7 +3,7 @@ index d6a4fc7..68cc266 100644
 --- a/hyper_multicore/modules/mega_moe/workspace.py
 +++ b/hyper_multicore/modules/mega_moe/workspace.py
 @@ -424,6 +424,9 @@ class MegaMoeWorkspace:
- 
+
          # Initialize the persistent generation before any peer can signal it.
          events[self.event_counter_bytes:].zero_()
 +        # Finish local ready-state initialization before any peer can publish.

@@ -3311,13 +3311,26 @@ def build_turbo_model(args: Namespace, turbo_config, hf_config, *, tokenizer: An
 
         model = build_model(args.hf_checkpoint, tokenizer, turbo_config, torch_dtype)
         _apply_param_freeze(model, args)
+        sft = is_sft_mode(args)
+        optimizer = turbo_config.optimizer
+        group_decay = sft and optimizer.optimizer_type == "AdamW" and optimizer.weight_decay > 0
+        if group_decay:
+            # A sharded matrix can look one-dimensional to AdamW.
+            unsharded_shapes = {name: tuple(param.shape) for name, param in model.named_parameters()}
         turbo = FSDPTurbo(config=turbo_config, model=model)
+        if group_decay:
+            turbo.model._relax_unsharded_param_shapes = unsharded_shapes
         with capture_engram_checkpoint(args, turbo.model) as digests:
             load_weights(turbo.model, args.hf_checkpoint, engram_digests=digests)
         # Count supervised targets on CPU. The native forward transfers only the current microbatch.
         set_sft_model_options(
             turbo.model,
-            SFTModelOptions(native_nll=forward_nll, pad_multiple=PAD_MULTIPLE, post_process=not is_sft_mode(args)),
+            SFTModelOptions(
+                native_nll=forward_nll,
+                pad_multiple=PAD_MULTIPLE,
+                post_process=not sft,
+                megatron_weight_decay=group_decay,
+            ),
         )
     elif _is_kimi_k31(hf_config):
         turbo = _build_kimi_k31_turbo(args, turbo_config, torch_dtype)

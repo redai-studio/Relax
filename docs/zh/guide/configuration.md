@@ -88,7 +88,7 @@ SFT 和 GRPO 的单文档微批默认使用原生 chunk loss 前向。GRPO 在�
 在仓库根目录构建 Megatron 和 FSDPTurbo 共用的镜像。
 
 ```bash
-docker build -f docker/Dockerfile.npu -t relax-npu:cann92 .
+docker build -f docker/Dockerfile.npu -t relax-npu:cann93 .
 ```
 
 使用 `docker/Dockerfile.npu` 构建镜像，启动时通过 `--train-backend fsdp_turbo` 和 `--turbo-config` 选择 FSDPTurbo。
