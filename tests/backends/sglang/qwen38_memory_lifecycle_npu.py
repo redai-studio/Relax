@@ -2,6 +2,10 @@
 
 """NPU-only SGLang memory lifecycle regression cases."""
 
+import traceback
+from contextlib import contextmanager, suppress
+from datetime import timedelta
+from time import monotonic
 from types import SimpleNamespace
 
 import pytest
@@ -141,16 +145,24 @@ def test_partial_comm_release_retry_runs_backend_again(npu_comm_backend, lifecyc
     assert backend.calls == 2
 
 
-def _weights_failure_worker(rank, rendezvous, full):
-    from datetime import timedelta
+@contextmanager
+def _gloo_scenario(rank, name):
+    import torch.distributed as dist
+
+    try:
+        yield
+        # Both ranks must finish their assertions and undo patches before the next scenario.
+        dist.barrier(group=dist.group.WORLD)
+    except Exception as exc:
+        raise AssertionError(f"{name} failed on rank {rank}") from exc
+
+
+def _weights_failure_worker(rank, full):
     from unittest.mock import patch
 
     import torch.distributed as dist
 
-    dist.init_process_group(
-        "gloo", init_method="file://" + rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30)
-    )
-    try:
+    with _gloo_scenario(rank, "full-resume" if full else "weights-only"):
 
         def gather(value):
             values = [None, None]
@@ -198,27 +210,14 @@ def _weights_failure_worker(rank, rendezvous, full):
             raise AssertionError(f"rank {rank}: {result}")
         if "weights" not in updater.offload_tags:
             raise AssertionError("failed weight restore must remain retryable")
-    finally:
-        dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("full", [False, True], ids=["weights-only", "full-resume"])
-def test_weights_failure_returns_on_both_real_gloo_ranks(npu_comm_backend, tmp_path, full):
-    import torch.multiprocessing as mp
-
-    mp.spawn(_weights_failure_worker, args=(str(tmp_path / "rendezvous"), full), nprocs=2, join=True)
-
-
-def _kv_retry_worker(rank, rendezvous, explicit):
-    from datetime import timedelta
+def _kv_retry_worker(rank, explicit):
     from unittest.mock import patch
 
     import torch.distributed as dist
 
-    dist.init_process_group(
-        "gloo", init_method="file://" + rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=25)
-    )
-    try:
+    with _gloo_scenario(rank, "explicit-tags" if explicit else "tagless"):
 
         def gather(value):
             values = [None, None]
@@ -272,31 +271,14 @@ def _kv_retry_worker(rank, rendezvous, explicit):
             result = updater.resume_memory_occupation(request)
             if not result.success or updater.offload_tags or backend.calls != 1:
                 raise AssertionError(f"rank {rank}: {result}, {updater.offload_tags}, {backend.calls}")
-    finally:
-        dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("explicit", [False, True], ids=["tagless", "explicit-tags"])
-def test_production_manager_kv_retry_agrees_on_both_ranks(npu_comm_backend, tmp_path, explicit):
-    import torch.multiprocessing as mp
-
-    mp.spawn(_kv_retry_worker, args=(str(tmp_path / "kv-retry"), explicit), nprocs=2, join=True)
-
-
-def _backend_resume_failure_worker(rank, rendezvous):
-    from datetime import timedelta
+def _backend_resume_failure_worker(rank):
     from unittest.mock import patch
 
     import torch.distributed as dist
 
-    dist.init_process_group(
-        "gloo",
-        init_method="file://" + rendezvous,
-        rank=rank,
-        world_size=2,
-        timeout=timedelta(seconds=30),
-    )
-    try:
+    with _gloo_scenario(rank, "backend-resume-failure"):
 
         def gather(value):
             values = [None, None]
@@ -359,16 +341,46 @@ def _backend_resume_failure_worker(rank, rendezvous):
             second_states = gather((second.success, tuple(sorted(updater.offload_tags)), backend.committed))
             if second_states != [(True, (), True), (True, (), True)]:
                 raise AssertionError(f"rank {rank}: divergent retry {second_states}")
+
+
+def _lifecycle_worker(rank, rendezvous, failure):
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=25))
+    try:
+        _weights_failure_worker(rank, full=False)
+        _weights_failure_worker(rank, full=True)
+        _kv_retry_worker(rank, explicit=False)
+        _kv_retry_worker(rank, explicit=True)
+        _backend_resume_failure_worker(rank)
+    except Exception:
+        # Save the first error before teardown can break the peer's barrier.
+        with suppress(FileExistsError), failure.open("x", encoding="utf-8") as report:
+            traceback.print_exc(file=report)
+        raise
     finally:
         dist.destroy_process_group()
 
 
-def test_backend_resume_failure_returns_on_both_ranks(npu_comm_backend, tmp_path):
+def test_qwen38_memory_resume_on_both_gloo_ranks(npu_comm_backend, tmp_path):
     import torch.multiprocessing as mp
 
-    mp.spawn(
-        _backend_resume_failure_worker,
-        args=(str(tmp_path / "backend-resume-failure"),),
-        nprocs=2,
-        join=True,
-    )
+    timeout = 90
+    failure = tmp_path / "first-failure.txt"
+    deadline = monotonic() + timeout
+    workers = mp.spawn(_lifecycle_worker, args=((tmp_path / "rendezvous").as_uri(), failure), nprocs=2, join=False)
+    try:
+        while (remaining := deadline - monotonic()) > 0:
+            if workers.join(timeout=remaining, grace_period=2):
+                return
+        pytest.fail(f"Qwen3.8 memory resume exceeded {timeout} seconds")
+    except (mp.ProcessRaisedException, mp.ProcessExitedException) as exc:
+        if failure.is_file():
+            raise RuntimeError(failure.read_text(encoding="utf-8")) from exc
+        raise
+    finally:
+        for worker in workers.processes:
+            if worker.is_alive():
+                worker.kill()
+        for worker in workers.processes:
+            worker.join(timeout=2)
