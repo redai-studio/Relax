@@ -75,6 +75,24 @@ def test_dense_stream_keeps_integer_params_at_their_dtype():
     assert chunks[0][0][1].dtype == torch.int64
 
 
+def test_dense_singleton_can_avoid_a_second_vocab_allocation_before_host_copy() -> None:
+    weight = torch.arange(16, dtype=torch.float32)[4:].view(3, 4)
+    expected = weight.clone()
+    tensors = [("embed.weight", weight)]
+    staged = wu._flatten_weight_bucket(tensors, allow_view=True)
+    direct = wu._flatten_weight_bucket(tensors, allow_view=False)
+
+    # Only the path that takes a separate host copy may borrow the source storage.
+    flat = staged.get_flattened_tensor()
+    assert flat.data_ptr() == weight.data_ptr()
+    received = wu.FlattenedTensorBucket(flattened_tensor=flat.clone(), metadata=staged.get_metadata())
+    weight.zero_()
+    for bucket in (received, direct):
+        [(name, restored)] = bucket.reconstruct_tensors()
+        assert name == "embed.weight"
+        torch.testing.assert_close(restored, expected, rtol=0, atol=0)
+
+
 def test_dense_stream_skip_frozen_drops_frozen_params_only_when_requested():
     # Steady-state RL rounds re-send only trainable weights; the freeze
     # regexes are rank-identical so the collective walk stays aligned.

@@ -51,7 +51,7 @@ from ray import ObjectRef
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.placement_types import Replicate, Shard
 
-from relax.backends.megatron.sglang import FlattenedTensorBucket, MultiprocessingSerializer
+from relax.backends.megatron.sglang import FlattenedTensorBucket, FlattenedTensorMetadata, MultiprocessingSerializer
 from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.backends.megatron.weight_update.utils import raise_if_any_rank_failed
 from relax.utils.device import device_module, make_current_torch_device
@@ -356,6 +356,19 @@ def _engine_layout_is_static(config: dict) -> bool:
         or config.get("ep_join_mode")
         or config.get("elastic_ep_backend")
     )
+
+
+def _flatten_weight_bucket(
+    named_tensors: list[tuple[str, torch.Tensor]], *, allow_view: bool
+) -> FlattenedTensorBucket:
+    # A single FP32 vocab matrix exceeds the bucket cap. Avoid torch.cat's
+    # second 2.47 GiB allocation when a separate host copy will own the IPC data.
+    if allow_view and len(named_tensors) == 1 and FlattenedTensorMetadata is not None:
+        name, tensor = named_tensors[0]
+        if tensor.is_contiguous() and getattr(FlattenedTensorBucket, "supports_multi_dtypes", False):
+            metadata = FlattenedTensorMetadata(name, tensor.shape, tensor.dtype, 0, tensor.nbytes, tensor.nbytes)
+            return FlattenedTensorBucket(flattened_tensor=tensor.view(-1).view(torch.uint8), metadata=[metadata])
+    return FlattenedTensorBucket(named_tensors=named_tensors)
 
 
 def _copy_bucket_to_host(flat: torch.Tensor) -> torch.Tensor:
@@ -1810,11 +1823,14 @@ class FSDPTurboUpdateWeight:
                     for name, tensor in hf_named_tensors:
                         serialized_by_dtype.setdefault(tensor.dtype, []).append((name, tensor))
 
+                copy_to_host = replicated or _SYNC_CPU_SHM
                 for named_tensors in serialized_by_dtype.values():
                     with _wsync_stage(timings, f"{stage}_flatten_s"):
-                        bucket = FlattenedTensorBucket(named_tensors=named_tensors)
+                        bucket = _flatten_weight_bucket(
+                            named_tensors, allow_view=copy_to_host and named_tensors[0][1].device.type == "npu"
+                        )
                         flat = bucket.get_flattened_tensor()
-                    if replicated or _SYNC_CPU_SHM:
+                    if copy_to_host:
                         # Replicated packets hand one serialization to every engine
                         # slot, and a NPU IPC handle opened by multiple slots never
                         # releases the sender's storage (rank 0 accumulates
