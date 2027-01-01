@@ -147,7 +147,7 @@ FROM ${TRAIN_IMAGE} as hybridep_builder
 COPY docker/patch/deepep/eb9cee7-hybridep-namespace.patch /tmp/hybridep-namespace.patch
 ARG HYBRID_EP_COMMIT
 ARG HYBRID_EP_CUDA_ARCH_LIST=9.0
-RUN pip install --no-deps "nvidia-nvshmem-cu12==3.4.5" "pynvml==13.0.1" && \
+RUN pip install --no-deps "nvidia-nvshmem-cu12==3.4.5" "nvidia-ml-py>=12.0.0" && \
     git clone --no-checkout https://github.com/deepseek-ai/DeepEP.git /tmp/HybridEP && \
     cd /tmp/HybridEP && git checkout --detach "$HYBRID_EP_COMMIT" && \
     test "$(git rev-parse HEAD)" = "$HYBRID_EP_COMMIT" && \
@@ -306,7 +306,7 @@ COPY docker/patch/cudnn/1.32.0-dsa-sm90-signature-cache.patch /tmp/cudnn-dsa-sm9
 RUN python -c 'import importlib.metadata as m; print("\n".join("{}=={}".format(d.metadata["Name"], d.version) for d in m.distributions() if d.metadata["Name"].lower().replace("_", "-") in ("torch", "torchvision", "torchaudio", "triton", "transformer-engine", "transformer-engine-cu12", "transformer-engine-torch") or d.metadata["Name"].lower().startswith("nvidia-")))' > /tmp/cu12-abi-constraints.txt && \
     pip install --no-cache-dir -c /tmp/cu12-abi-constraints.txt -r /opt/relax/cu12-runtime-requirements.txt && \
     python /opt/relax/repair_te_wheel_metadata.py /opt/relax/te-wheel-tag.patch && \
-    pip install --no-deps "nvidia-nvshmem-cu12==3.4.5" "pynvml==13.0.1" && \
+    pip install --no-deps "nvidia-nvshmem-cu12==3.4.5" "nvidia-ml-py>=12.0.0" && \
     pip install --force-reinstall --no-deps /tmp/ep-wheels/*.whl && \
     rm -r /tmp/ep-wheels && \
     pip install --no-cache-dir setuptools-scm==9.2.2 && \
