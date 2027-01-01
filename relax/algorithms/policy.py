@@ -33,7 +33,9 @@ def policy_loss_ppo_clip(
     advantages: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Standard clipped surrogate objective (GRPO, GSPO, PPO, REINFORCE++)."""
-    return compute_policy_loss(ppo_kl, advantages, args.eps_clip, args.eps_clip_high)
+    return compute_policy_loss(
+        ppo_kl, advantages, args.eps_clip, args.eps_clip_high, eps_clip_c=getattr(args, "eps_clip_c", None)
+    )
 
 
 def policy_loss_sapo(

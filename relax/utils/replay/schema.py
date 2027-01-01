@@ -142,6 +142,7 @@ class RecomputeConfig:
     eps_clip: float = 0.2
     eps_clip_high: float = 0.2
     entropy_coef: float = 0.0
+    eps_clip_c: float | None = None
 
 
 @dataclass
@@ -391,6 +392,7 @@ def index_to_dict(index: BundleIndex) -> dict[str, Any]:
             "eps_clip": index.config.eps_clip,
             "eps_clip_high": index.config.eps_clip_high,
             "entropy_coef": index.config.entropy_coef,
+            "eps_clip_c": index.config.eps_clip_c,
         },
     }
 
@@ -409,5 +411,6 @@ def index_from_dict(data: dict[str, Any]) -> BundleIndex:
             eps_clip=config_raw.get("eps_clip", 0.2),
             eps_clip_high=config_raw.get("eps_clip_high", 0.2),
             entropy_coef=config_raw.get("entropy_coef", 0.0),
+            eps_clip_c=config_raw.get("eps_clip_c"),
         ),
     )

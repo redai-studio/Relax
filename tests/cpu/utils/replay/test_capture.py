@@ -11,7 +11,9 @@ bundle is replayable by the PR A runner.
 from __future__ import annotations
 
 import json
+import math
 import threading
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -37,6 +39,7 @@ from relax.utils.replay.capture import (
     should_capture,
     should_capture_rollout,
 )
+from relax.utils.replay.report import StageStatus
 from relax.utils.replay.runner import replay
 from relax.utils.replay.schema import (
     ActorStepId,
@@ -45,7 +48,7 @@ from relax.utils.replay.schema import (
     StageCapability,
     StageId,
 )
-from tests.utils.replay.helpers import make_capture_record, make_rollout_capture_record
+from tests.utils.replay.helpers import make_capture_record, make_rollout_capture_record, resign_metadata_checksums
 
 
 @pytest.fixture(autouse=True)
@@ -278,6 +281,46 @@ def test_capture_loss_only_roundtrip(tmp_path):
 
     assert replay(bundle_path).passed
     assert replay(bundle_path, batch_ids=["mb-0000"]).passed
+
+
+@pytest.mark.parametrize(("legacy", "loss"), [(False, 6.0), (True, 16.0)], ids=["dual-clip", "legacy"])
+def test_capture_policy_loss_preserves_dual_clip_for_replay(tmp_path, legacy, loss):
+    record = make_capture_record("dual-clip")
+    args = SimpleNamespace(**vars(record.config))
+    args.eps_clip_c = 3.0
+    args.entropy_coef = 0.0
+    # One negative advantage, ratio 8. The dual clip reduces 16 to 6.
+    expected = {"loss": loss, "pg_loss": loss, "pg_clipfrac": 0.0, "ppo_kl": -math.log(8), "entropy_loss": 0.0}
+    loss_only = CaptureRecord(
+        actor_step_id=record.actor_step_id,
+        identity=record.identity,
+        samples=[],
+        config=capture_hooks.build_config_from_args(args),
+        tensors={
+            "old_log_probs": torch.tensor([-math.log(8)]),
+            "log_probs": torch.zeros(1),
+            "entropy": torch.zeros(1),
+            "advantages": torch.tensor([-2.0]),
+        },
+        expected={StageId.LOSS_POLICY.value: expected},
+        bundle_id="dual-clip",
+        stages={StageId.LOSS_POLICY},
+        response_lengths=[1],
+        total_lengths=[2],
+        loss_masks_tensor=torch.ones(1),
+    )
+    bundle_path = build_bundle_from_record(loss_only, tmp_path)
+    if legacy:
+        # Captures written before dual clipping had no such key, even with a cap configured.
+        index_path = bundle_path / "index.json"
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+        del index["config"]["eps_clip_c"]
+        index_path.write_text(json.dumps(index), encoding="utf-8")
+        resign_metadata_checksums(bundle_path)
+
+    report = replay(bundle_path)
+    policy = next(stage for stage in report.stages if stage.stage == StageId.LOSS_POLICY.value)
+    assert policy.status == StageStatus.PASS
 
 
 def test_capture_rollout_roundtrip_parity(tmp_path):
