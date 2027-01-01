@@ -2,6 +2,7 @@
 
 """Unit tests for shared data processing utilities."""
 
+import itertools
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -357,3 +358,81 @@ def test_length_filters_use_native_ids_instead_of_rendered_text():
     assert not data_utils.check_sample_length(native, tokenize_characters, None, 30)
     assert data_utils.check_sample_length(native, tokenize_characters, None, 31)
     assert data_utils.filter_long_prompts([native, plain], tokenize_characters, None, 30) == [plain]
+
+
+def _write_jsonl(path, texts):
+    path.write_text("".join(json.dumps({"text": text}) + "\n" for text in texts), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("suffix", "expected"),
+    [
+        ("@[1:3]", ["row-1", "row-2"]),
+        ("@[-2:]", ["row-3", "row-4"]),
+        ("@[:-1]", ["row-0", "row-1", "row-2", "row-3"]),
+        ("@[-3:-1]", ["row-2", "row-3"]),
+    ],
+)
+def test_read_file_applies_negative_row_slices(tmp_path, suffix, expected):
+    path = tmp_path / "rows.jsonl"
+    _write_jsonl(path, [f"row-{i}" for i in range(5)])
+
+    assert [row["text"] for row in data_utils.read_file(f"{path}{suffix}")] == expected
+
+
+def test_read_file_applies_negative_row_slices_to_parquet(tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    path = tmp_path / "rows.parquet"
+    pq.write_table(pa.Table.from_pylist([{"text": f"row-{i}"} for i in range(5)]), path)
+
+    assert [row["text"] for row in data_utils.read_file(f"{path}@[-2:]")] == ["row-3", "row-4"]
+
+
+def test_read_file_applies_negative_outer_slice_across_files(tmp_path):
+    first = tmp_path / "first.jsonl"
+    second = tmp_path / "second.jsonl"
+    _write_jsonl(first, [f"row-{i}" for i in range(5)])
+    _write_jsonl(second, [f"other-{i}" for i in range(3)])
+
+    rows = data_utils.read_file(f"[{first}, {second}]@[-2:]")
+
+    assert [row["text"] for row in rows] == ["other-1", "other-2"]
+
+
+def test_read_file_applies_negative_per_file_slice(tmp_path):
+    first = tmp_path / "first.jsonl"
+    second = tmp_path / "second.jsonl"
+    _write_jsonl(first, [f"row-{i}" for i in range(5)])
+    _write_jsonl(second, [f"other-{i}" for i in range(3)])
+
+    rows = data_utils.read_file(f"[{first}@[-1:], {second}]@[0:2]")
+
+    assert [row["text"] for row in rows] == ["row-4", "other-0"]
+
+
+def test_read_file_matches_streaming_reader_for_negative_slices(tmp_path):
+    from relax.utils.data.streaming_dataset import StreamingReader
+
+    path = tmp_path / "rows.jsonl"
+    _write_jsonl(path, [f"row-{i}" for i in range(5)])
+
+    for suffix in ("@[1:3]", "@[-2:]", "@[:-1]", "@[-3:-1]"):
+        reader = StreamingReader(f"{path}{suffix}")
+        streaming = [reader[index]["text"] for index in range(len(reader))]
+
+        assert [row["text"] for row in data_utils.read_file(f"{path}{suffix}")] == streaming
+
+
+def test_dataset_accepts_negative_row_slices(tmp_path, monkeypatch):
+    path = tmp_path / "rows.jsonl"
+    _write_jsonl(path, [f"row-{i}" for i in range(5)])
+    monkeypatch.setattr(Dataset, "_process_data", lambda self, row: Sample(prompt=row["text"]))
+
+    dataset = Dataset(f"{path}@[-2:]", tokenize_characters, object(), None)
+
+    assert [sample.prompt for sample in dataset.samples] == ["row-3", "row-4"]
+
+
+def test_apply_row_slice_keeps_non_negative_bounds_lazy():
+    assert list(data_utils._apply_row_slice(itertools.count(), slice(0, 3))) == [0, 1, 2]

@@ -830,6 +830,21 @@ def resolve_path_plan(path: Any) -> tuple[list[str], slice | None]:
     return _normalize_paths(path), None
 
 
+def _apply_row_slice(reader, row_slice: slice | None):
+    """Apply ``row_slice`` to ``reader`` with list-slice semantics.
+
+    ``itertools.islice`` rejects negative bounds, so a slice such as ``@[-2:]``
+    needs the rows materialized first. Non-negative bounds keep the lazy
+    iterator path.
+    """
+    if row_slice is None:
+        return reader
+    bounds = (row_slice.start, row_slice.stop, row_slice.step)
+    if any(bound is not None and bound < 0 for bound in bounds):
+        return list(reader)[row_slice]
+    return itertools.islice(reader, row_slice.start, row_slice.stop, row_slice.step)
+
+
 def _build_reader_for_path(path: str, *, with_source: bool = False):
     path, row_slice = parse_generalized_path(path)
     if not os.path.exists(path):
@@ -854,10 +869,7 @@ def _build_reader_for_path(path: str, *, with_source: bool = False):
                         logger.warning(f"JSON decode error at line {line_num}: {e}")
                         continue
 
-        reader = jsonl_reader(path)
-        if row_slice is not None:
-            reader = itertools.islice(reader, row_slice.start, row_slice.stop, row_slice.step)
-        return reader
+        return _apply_row_slice(jsonl_reader(path), row_slice)
 
     if path.endswith(".parquet"):
         if pq is None:
@@ -880,10 +892,7 @@ def _build_reader_for_path(path: str, *, with_source: bool = False):
                     yield data
                     row_id += 1
 
-        reader = parquet_reader(path)
-        if row_slice is not None:
-            reader = itertools.islice(reader, row_slice.start, row_slice.stop, row_slice.step)
-        return reader
+        return _apply_row_slice(parquet_reader(path), row_slice)
 
     raise ValueError(f"Unsupported file format: {path}. Supported formats are .jsonl and .parquet.")
 
@@ -891,7 +900,8 @@ def _build_reader_for_path(path: str, *, with_source: bool = False):
 def read_file(path: str, *, with_source: bool = False):
     """Read data from JSONL or Parquet files.
 
-    # Supports path with slice notation like 'file.jsonl@[0:100]'.
+    # Supports path with slice notation like 'file.jsonl@[0:100]', including negative bounds
+    # such as 'file.jsonl@[-100:]', which read the rows before slicing them.
     # Also supports a list of files, e.g. '[file1.jsonl, file2.jsonl]' or '(file1.jsonl, file2.jsonl)'.
     # Also supports a directory, e.g. '/data/dir' '/data/dir@[0:100]'.
     # Also supports directories and files hybrid, e.g. '[/data/dir, a.parquet]@[0:100]'.
@@ -908,7 +918,7 @@ def read_file(path: str, *, with_source: bool = False):
 
     if row_slice is not None:
         logger.info("read_file paths=%s applying slice row_slice=%s", paths, row_slice)
-        reader = itertools.islice(reader, row_slice.start, row_slice.stop, row_slice.step)
+        reader = _apply_row_slice(reader, row_slice)
 
     yield from reader
 
