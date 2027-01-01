@@ -28,20 +28,24 @@ def test_expert_fsdp_local_rejects_quoted_false(tmp_path: Path, inline: bool) ->
 
 
 @pytest.mark.skipif(not hasattr(torch, "npu") or not torch.npu.is_available(), reason="Requires an Ascend NPU")
-@pytest.mark.parametrize("resident", [False, True])
-def test_router_replay_residency_is_independent_of_label(resident: bool) -> None:
+def test_router_replay_residency_is_independent_of_label() -> None:
     # Turbo installs a process-wide accelerator proxy. Isolate it from other tests.
-    mp.spawn(_check_router_replay, args=(resident,), nprocs=1)
+    mp.spawn(_run_router_replay_checks, nprocs=1)
 
 
-def _check_router_replay(rank: int, resident: bool) -> None:
-    from fsdp_turbo.memory.op_replay.op_replay import OpReplayController, OpReplayScope, OpReplayScopeConfig
-    from fsdp_turbo.memory.swap.slab_arena import SlabArena
-    from fsdp_turbo.memory.swap.swap_core import SwapCache
+def _run_router_replay_checks(rank: int) -> None:
     from fsdp_turbo.utils.device import set_accelerator_compatible
 
     set_accelerator_compatible(torch.npu)
     torch.npu.set_device(rank)
+    _check_router_replay(resident=False)
+    _check_router_replay(resident=True)
+
+
+def _check_router_replay(*, resident: bool) -> None:
+    from fsdp_turbo.memory.op_replay.op_replay import OpReplayController, OpReplayScope, OpReplayScopeConfig
+    from fsdp_turbo.memory.swap.slab_arena import SlabArena
+    from fsdp_turbo.memory.swap.swap_core import SwapCache
 
     cfg = OpReplayScopeConfig(
         name="moe_router", save_rng=False, cache_ops=["aten.topk.default", "aten.gather.default"]
