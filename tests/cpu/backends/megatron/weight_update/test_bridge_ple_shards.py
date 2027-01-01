@@ -1,18 +1,27 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 from argparse import Namespace
+from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 
+PLECheck = Callable[[tuple, pytest.MonkeyPatch], None]
+PLECaseRunner = Callable[[PLECheck, bool, int], None]
+
+
 @pytest.fixture
-def ple_converter(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> tuple:
+def run_ple_case(monkeypatch: pytest.MonkeyPatch) -> PLECaseRunner:
     provider_module = pytest.importorskip("megatron.bridge.models.qwen.qwen4_exp_bridge")
-    owner, row_rank = request.param
-    tp_group = SimpleNamespace(size=lambda: 4, rank=lambda: row_rank)
-    return _make_ple_converter(monkeypatch, provider_module.PLENGramEmbeddingMapping, owner, tp_group)
+
+    def run(check: PLECheck, owner: bool, row_rank: int) -> None:
+        tp_group = SimpleNamespace(size=lambda: 4, rank=lambda: row_rank)
+        converter = _make_ple_converter(monkeypatch, provider_module.PLENGramEmbeddingMapping, owner, tp_group)
+        check(converter, monkeypatch)
+
+    return run
 
 
 def _make_ple_converter(
@@ -49,11 +58,16 @@ def _make_ple_converter(
 
 
 @pytest.mark.parametrize(
-    "ple_converter",
+    "owner,row_rank",
     [(owner, rank) for owner in (False, True) for rank in range(4)],
-    indirect=True,
 )
-def test_bridge_ple_shards_exports_on_owner_and_non_owner_pp_ranks(ple_converter, monkeypatch):
+def test_bridge_ple_shards_exports_on_owner_and_non_owner_pp_ranks(
+    run_ple_case: PLECaseRunner, owner: bool, row_rank: int
+) -> None:
+    run_ple_case(_check_export, owner, row_rank)
+
+
+def _check_export(ple_converter: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
     converter, name, mapping, tp_group, pp_group, row_group = ple_converter
     full_table = torch.arange(24, dtype=torch.float32).reshape(12, 2)
     rank_start = row_group.rank() * 3
@@ -86,12 +100,12 @@ def test_bridge_ple_shards_exports_on_owner_and_non_owner_pp_ranks(ple_converter
     assert mapping.tp_group is tp_group
 
 
-@pytest.mark.parametrize(
-    "ple_converter",
-    [(False, 0), (True, 0)],
-    indirect=True,
-)
-def test_bridge_ple_shards_restores_pp_group_on_early_close(ple_converter, monkeypatch):
+@pytest.mark.parametrize("owner", [False, True])
+def test_bridge_ple_shards_restores_pp_group_on_early_close(run_ple_case: PLECaseRunner, owner: bool) -> None:
+    run_ple_case(_check_early_close, owner, 0)
+
+
+def _check_early_close(ple_converter: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
     converter, name, mapping, tp_group, pp_group, _ = ple_converter
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, *, group: None)
     shards = converter.iter_ple_shards(name, torch.ones(3, 2))
@@ -102,12 +116,14 @@ def test_bridge_ple_shards_restores_pp_group_on_early_close(ple_converter, monke
     assert mapping.tp_group is tp_group
 
 
-@pytest.mark.parametrize(
-    "ple_converter",
-    [(False, 0), (True, 1)],
-    indirect=True,
-)
-def test_bridge_ple_shard_count_matches_mapping_and_rejects_non_ple(ple_converter):
+@pytest.mark.parametrize("owner,row_rank", [(False, 0), (True, 1)])
+def test_bridge_ple_shard_count_matches_mapping_and_rejects_non_ple(
+    run_ple_case: PLECaseRunner, owner: bool, row_rank: int
+) -> None:
+    run_ple_case(_check_shard_count, owner, row_rank)
+
+
+def _check_shard_count(ple_converter: tuple, _monkeypatch: pytest.MonkeyPatch) -> None:
     converter, name, *_ = ple_converter
     assert converter.ple_shard_count("module.module." + name) == 3
     with pytest.raises(ValueError, match="No Qwen4Exp PLE shard mapping"):
