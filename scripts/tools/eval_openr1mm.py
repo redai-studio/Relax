@@ -7,6 +7,9 @@ Use the SFT test.parquet (messages, images, source_id). Each problem receives
 independent seeded samples. Only final <answer> content is scored against the
 reference <answer>, never the reference or generated reasoning. Results retain
 all generations; pass@k uses the unbiased combinatorial estimator.
+
+Scorer v3 keeps explicit lists of options distinct from single choices.
+Use a new output directory for runs scored with v3 instead of resuming v2.
 """
 
 from __future__ import annotations
@@ -32,7 +35,20 @@ SYSTEM_PROMPT = (
     "Solve the problem using the image. Put only the final answer inside <answer>...</answer>. "
     "For multiple-choice questions, give the option letter."
 )
-SCORER_VERSION = "final_answer_rule_v2"
+SCORER_VERSION = "final_answer_rule_v3"
+
+_CHOICE_WIDTH = str.maketrans(
+    "ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ（），：；／", "ABCDEFGHIJKLMNOPQRSTUVWXYZ(),:;/"
+)
+# Only a wrapped label is atomic. Keep markers inside other parentheses visible.
+_TOKEN = re.compile(
+    r"\(\s*[A-Z]\s*项?\s*\)|(?i:and/or)|\d+\.\d+|[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*|答案|选项|或者|或是|以及|\S"
+)
+_MARKERS = {"answer", "option", "choice", "答案", "选项"}
+_JOINERS = {"and", "or", "and/or", "和", "或", "或者", "或是", "与", "及", "且", "以及", "、", "&", ";", "/"}
+_OPERATORS = {"+", "-", "*", "/", "^"}
+_SEPARATORS = _JOINERS | {",", ".", ":", "+", "("}
+_BOUNDARIES = _SEPARATORS | {"", ")", "。", "!", "！", "?", "？"}
 
 
 def extract_answer(text: str) -> str | None:
@@ -43,17 +59,163 @@ def extract_answer(text: str) -> str | None:
     return answer or None
 
 
+def _choice_tokens(text: str) -> list[str]:
+    """Normalize markers and suffixes once for all list positions."""
+    tokens = [""]  # A leading label has no marker.
+    openings: list[int] = []
+    last_explicit = 0
+    for word in _TOKEN.findall(text.translate(_CHOICE_WIDTH)):
+        if tokens[-1].lower() in _MARKERS and word.lower() in {"is", "是", "为", ":"}:
+            continue
+        if tokens[-1].isupper() and word == "项":
+            continue
+        tokens.append(word)
+        if word == "(":
+            openings.append(len(tokens) - 1)
+        elif word == ")" and openings:
+            opening = openings.pop()
+            if last_explicit < opening:
+                _fold_group(tokens, opening)
+        if tokens[-2].lower() in _MARKERS and _label(tokens[-1]):
+            last_explicit = len(tokens) - 1
+    return tokens + ["", ""]
+
+
+def _label(token: str) -> str:
+    if token.startswith("(") and token.endswith(")"):
+        token = token[1:-1].strip().removesuffix("项").strip()
+    return token if token.isascii() and token.isalpha() and token.isupper() else ""
+
+
+def _fold_group(tokens: list[str], opening: int) -> None:
+    """Keep lists visible, normalize a named label, or hide a caption."""
+    # Inspect the start, since a caption like (U.S. and U.K.) also contains a joiner.
+    first = tokens[opening + 1]
+    if first.lower() in _JOINERS:
+        return
+    label = _label(first)
+    if label:
+        sep = tokens[opening + 2].lower()
+        if sep in _JOINERS | {","} and _label(tokens[opening + 3]):
+            return
+        if tokens[opening - 1].lower() in _MARKERS | _JOINERS and sep in {")", ":", ".", ",", "-"}:
+            tokens[opening:] = [f"({label})"]  # or (B: blue), Option (AB)
+            return
+    tokens[opening:] = ["(", ")"]
+
+
+def _continues_list(tokens: list[str], end: int, i: int) -> bool:
+    """Allow a caption between a label and the next separator."""
+    gap = tokens[end:i]
+    if gap and gap[0] == "(" and ")" in gap:
+        gap = gap[gap.index(")") + 1 :]
+    if any(part.lower() not in _SEPARATORS for part in gap):
+        return False
+    if tokens[i - 1].lower() in _JOINERS or tokens[i].startswith("("):
+        return True
+    # A weak separator can also introduce a description ("X轴", "A red car").
+    after = tokens[i + 1]
+    return len(tokens[i]) == 1 and (after.lower() in _BOUNDARIES or len(_label(after)) == 1)
+
+
+def _leading_choice(tokens: list[str]) -> bool:
+    """Allow a label, caption or list, but not a leading variable."""
+    sep = tokens[2].lower()
+    if sep == "(":
+        return ")" in tokens and tokens[tokens.index(")") + 1].lower() in _BOUNDARIES
+    if sep in _JOINERS | {","}:
+        if tokens[3].lower() in _MARKERS or tokens[3] == "(":
+            return True
+        return sep in {",", "or", "或", "and/or"} and bool(_label(tokens[3])) and tokens[4].lower() in _BOUNDARIES
+    return sep in {"", ".", ":", "。", "!", "！", "?", "？"}
+
+
+def _is_article(tokens: list[str], i: int) -> bool:
+    """Keep a noun phrase intact unless the words after A explain a choice."""
+    word, following = tokens[i + 1].lower(), tokens[i + 2].lower()
+    if not word.isascii() or not word[:1].isalnum() or word in _JOINERS:
+        return False
+    # "A near the top" introduces a separate noun phrase after the label.
+    if following in {"the", "this", "these", "those"}:
+        return False
+    if (word, following) in {("based", "on"), ("according", "to")}:
+        return False
+    if word in {"only", "here", "clearly"} and following in _BOUNDARIES:
+        return False
+    return word not in {"as", "because", "by", "from", "in", "on", "since", "that", "when", "where", "which", "with"}
+
+
+def _equation_operands(tokens: list[str]) -> set[int]:
+    """Walk left through the operands and operators of each local equation."""
+    operands = set()
+    for i, token in enumerate(tokens):
+        if token != "=":
+            continue
+        depth = 0
+        for pos in range(i - 1, 0, -1):
+            word = tokens[pos]
+            if word == ")":
+                depth += 1
+            elif word == "(":
+                if not depth:  # The equality is inside a caption.
+                    break
+                depth -= 1
+            elif word not in _OPERATORS:
+                if not (word[0].isalnum() or _label(word)):
+                    break
+                operands.add(pos)
+                if tokens[pos - 1] not in _OPERATORS | {"("}:
+                    break
+    return operands
+
+
+def _choice_labels(text: str) -> set[str]:
+    """Collect explicit, leading and list-connected labels."""
+    tokens = _choice_tokens(text)
+    last_marker = max((i for i, word in enumerate(tokens) if word.lower() in _MARKERS), default=0)
+    operands = _equation_operands(tokens)
+    labels: set[str] = set()
+    end = 0
+    for i, word in enumerate(tokens):
+        label = _label(word)
+        if not label:
+            continue
+        marker, tail = tokens[i - 1].lower(), tokens[i + 1].lower()
+        if i in operands or tail in {"*", "^"} or (tail == "-" and len(_label(tokens[i + 2])) == 1):
+            continue
+
+        if marker in _MARKERS:
+            # A value before an explicit option ("YES, ... option B") is not another label.
+            value = marker == "answer" or (
+                marker == "答案" and i < last_marker and tokens[i + 2].lower() not in _MARKERS
+            )
+            if len(label) > 1 and value:
+                continue
+            if marker == "answer" and word == "A" and _is_article(tokens, i):
+                continue
+        elif i == 1:
+            # Bare variables in "X / X" and "X and Y are ..." must stay prose.
+            if len(label) != 1 or not _leading_choice(tokens):
+                continue
+        elif not end or not _continues_list(tokens, end, i):
+            end = 0
+            continue
+        labels.add(label)
+        end = i + 1
+    return labels
+
+
 def canonical_answer(text: str) -> tuple[str, str]:
     """Normalize explicit choices and complete math; keep prose/multi-value
     answers intact."""
     text = " ".join(text.strip().split())
-    choices = re.findall(r"(?:option|choice|answer)\s*(?:is\s+)?(?:option\s+)?\(?([A-Z])\b", text)
-    choices += re.findall(r"(?:选项|答案)(?:是|为)?\s*([A-Z])", text)
-    if len(set(choices)) == 1:
-        return "letter", choices[0]
-    leading = re.match(r"^([A-Z])(?:[.:]\s|$)", text)
-    if leading:
-        return "letter", leading[1]
+    labels = _choice_labels(text)
+    if labels:
+        label = labels.pop()
+        if not labels and len(label) == 1:
+            return "letter", label
+        # Do not re-score a choice list using a number from its explanation.
+        return "text", text.casefold()
     text = re.sub(r"^(?:Therefore,?\s*)?(?:So\s+)?(?:the\s+)?(?:correct\s+)?answer\s+is\s+", "", text, flags=re.I)
     text = text.rstrip(".")
     text = text.replace("\\\\", "\\")
