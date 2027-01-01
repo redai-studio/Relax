@@ -6,7 +6,7 @@ import torch
 
 
 @pytest.mark.skipif(not hasattr(torch, "npu") or not torch.npu.is_available(), reason="Requires one Ascend NPU")
-@pytest.mark.parametrize("backend", ["ascend_ops", "none"])
+@pytest.mark.parametrize("backend", ["ascend_ops", "deepep", "none"])
 @torch.inference_mode()
 def test_deepseek_v41_bf16_routed_experts_clip_before_silu(monkeypatch: pytest.MonkeyPatch, backend: str) -> None:
     from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig

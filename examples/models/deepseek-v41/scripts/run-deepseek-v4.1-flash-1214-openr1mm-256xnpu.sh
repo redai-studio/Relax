@@ -116,26 +116,54 @@ SGL_ARGS=(
     --sglang-device npu
     --rollout-num-gpus-per-engine 32
     --sglang-ep-size 32
-    --sglang-moe-a2a-backend ascend_ops
     --sglang-cuda-graph-backend-decode full
-    --sglang-cuda-graph-max-bs-decode 16
-    --sglang-cuda-graph-bs-decode 8 16
     --sglang-cuda-graph-backend-prefill disabled
-    --sglang-attn-dp-size 4
     --sglang-router-policy round_robin
-    --sglang-server-concurrency 64
-    --sglang-max-running-requests 64
-    --sglang-chunked-prefill-size 16384
     --sglang-engram-config '{"placement":"gpu"}'
     --sglang-context-length 8192
     --sglang-attention-backend dsv4
     --sglang-image-processor-backend pil
     # Frozen image parameters are loaded from HF and must survive colocated weight release/resume.
     --sglang-enable-weights-cpu-backup
-    --sglang-mem-fraction-static 0.85
     --sglang-dist-timeout 1800
     --sglang-watchdog-timeout 3600
 )
+if [[ -n "${DSPARK_DRAFT_MODEL:-}" ]]; then
+    # The vision checkpoint may omit the three frozen draft stages.
+    SGL_ARGS+=(
+        --sglang-speculative-algorithm DSPARK
+        --sglang-speculative-draft-model-path "$DSPARK_DRAFT_MODEL"
+        --sglang-speculative-draft-model-quantization unquant
+        --sglang-speculative-draft-attention-backend ascend
+        --sglang-speculative-draft-kv-cache-dtype bf16
+        --sglang-speculative-num-draft-tokens 6
+        --sglang-speculative-dspark-block-size 5
+        --sglang-attn-dp-size 32
+        --sglang-enable-dp-lm-head
+        --sglang-moe-a2a-backend deepep
+        --sglang-deepep-mode auto
+        --sglang-deepep-dispatcher-output-dtype bf16
+        --sglang-page-size 128
+        --sglang-cuda-graph-max-bs-decode 1
+        --sglang-cuda-graph-bs-decode 1
+        --sglang-server-concurrency 32
+        --sglang-max-running-requests 32
+        --sglang-chunked-prefill-size 32768
+        --sglang-max-prefill-tokens 32768
+        --sglang-mem-fraction-static 0.88
+    )
+else
+    SGL_ARGS+=(
+        --sglang-moe-a2a-backend ascend_ops
+        --sglang-attn-dp-size 4
+        --sglang-cuda-graph-max-bs-decode 16
+        --sglang-cuda-graph-bs-decode 8 16
+        --sglang-server-concurrency 64
+        --sglang-max-running-requests 64
+        --sglang-chunked-prefill-size 16384
+        --sglang-mem-fraction-static 0.85
+    )
+fi
 
 EVAL_ARGS=(
     --eval-prompt-data openr1_holdout "${DATA_DIR}/eval.parquet"
@@ -242,6 +270,23 @@ rollout_env.update(
     SGLANG_SKIP_FREEZE_GC="1",
     SGL_KERNEL_NPU_SKIP_STANDARD_OPP="0",
 )
+if "--sglang-speculative-dspark-block-size" in sys.argv[1:]:
+    rollout_env.update(
+        SGLANG_OPT_BF16_FP32_GEMM_ALGO="torch",
+        SGLANG_OPT_USE_FUSED_HASH_TOPK="0",
+        SGLANG_OPT_USE_TILELANG_MHC_PRE="0",
+        SGLANG_OPT_USE_TILELANG_MHC_POST="0",
+        SGLANG_OPT_FP8_WO_A_GEMM="0",
+        SGLANG_ENABLE_OVERLAP_PLAN_STREAM="1",
+        SGLANG_RAGGED_VERIFY_MODE="static",
+        SGLANG_DSPARK_NVLINK_VOCAB_GATHER="0",
+        DEEP_NORMAL_MODE_USE_INT8_QUANT="0",
+        DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ="1",
+        DEEPEP_NORMAL_LONG_SEQ_ROUND="16",
+        DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS="2048",
+        SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK="100",
+        DEEPEP_HCCL_BUFFSIZE="2048",
+    )
 if "--use-shard-p2p-weight-sync" in sys.argv[1:]:
     # Only actors write remote shards. Rollout keeps a single HIXL channel for the receiver.
     rollout_env["RELAX_SHARD_P2P_HIXL_MAX_ACTIVE_CHANNELS"] = "1"
@@ -298,9 +343,6 @@ workers = {
 # Without an explicit file, Relax shares a per-job admin key through Ray.
 if key_file := env.get("FSDPTURBO_ADMIN_KEY_FILE", os.getenv("FSDPTURBO_ADMIN_KEY_FILE")):
     workers["FSDPTURBO_ADMIN_KEY_FILE"] = key_file
-# Only this recipe opts into the 910C BF16 graph kernels.
-for key in ("SGLANG_NPU_DSV41_FUSE_SINKHORN", "SGLANG_NPU_DSV41_FUSE_DECODE"):
-    workers[key] = env.get(key, os.getenv(key, "1"))
 for key in (
     "GLOO_SOCKET_IFNAME", "HCCL_SOCKET_IFNAME", "TP_SOCKET_IFNAME", "HCCL_NPU_SOCKET_PORT_RANGE",
     "HCCL_CONNECT_TIMEOUT", "HCCL_EXEC_TIMEOUT",
