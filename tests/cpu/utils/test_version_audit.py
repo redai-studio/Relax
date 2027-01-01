@@ -162,9 +162,15 @@ class TestPostGenerationLag:
         stats = compute_sample_stats([_span("3", 0, 2)], consumed_weight_version="5", effective_ranges=_full_mask(2))
         assert stats["post_generation_lag"] is None
 
-    def test_cli_reads_the_completion_version_from_the_trajectory(self, tmp_path, capsys):
+    @pytest.mark.parametrize("span_versions_known", [True, False], ids=["known-spans", "unknown-spans"])
+    def test_cli_reads_the_completion_version_from_the_trajectory(self, tmp_path, capsys, span_versions_known):
         root = tmp_path / "run-1"
         row = json.loads(json.dumps(TRAJECTORY_ROW))
+        if not span_versions_known:
+            for node in row["lineage"]:
+                node["weight_versions"] = []
+                for span in node["weight_version_spans"]:
+                    span["version"] = None
         row["agentic_trace"] = {"events": {"generation_complete_weight_version": "4"}}
         _write_jsonl(root / "trajectories" / "shard_00.jsonl", [row])
         _write_jsonl(
@@ -175,8 +181,9 @@ class TestPostGenerationLag:
 
         main([str(root), "--jsonl"])
         (detail,) = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
-        # Spans are v1 and v3, consumed at 7, completed at v4.
-        assert detail["newest_lag"] == 4  # 7 - 3
+        # The ledger stamps completion at v4 even if the backend did not
+        # label the generation spans (otherwise v1 and v3).
+        assert detail["newest_lag"] == (4 if span_versions_known else None)
         assert detail["post_generation_lag"] == 3  # 7 - 4
 
 
