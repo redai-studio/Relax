@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -374,30 +375,142 @@ def test_train_base_exception_records_outcome_without_replacing_error(tmp_path, 
     assert end["status"] == status and end["operation"] == "training"
 
 
-def test_train_sigterm_flushes_run_outcome_before_hard_exit(tmp_path):
-    script = f"""
+_HARD_EXIT_SCENARIOS = (
+    {"id": "sigterm", "kind": "sigterm"},
+    *(
+        {"id": f"deadline-{hang_at}-{exit_code}", "kind": "deadline", "hang_at": hang_at, "exit_code": exit_code}
+        for hang_at in ("serve", "controller")
+        for exit_code in (0, 1, 143)
+    ),
+)
+
+_HARD_EXIT_BATCH_RUNNER = """
+import json
 import os
 import signal
 import sys
-sys.path.insert(0, {str(ROOT)!r})
+import threading
+import time
+import traceback
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
+
+root, base_dir, scenarios_json = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
+sys.path.insert(0, root)
+
 from relax.entrypoints import train as train_mod
 from relax.utils.agentic_obs.run_hooks import RunRecorder
-train_mod.logger = Mock()
-train_mod.ray = Mock()
-train_mod.serve = Mock()
-train_mod.tracing = SimpleNamespace(initialize_run=Mock(), flush=Mock())
-recorder = RunRecorder(SimpleNamespace(dump_agentic_obs={str(tmp_path)!r}, agentic_obs_run_id="run_test", dump_agentic_obs_media=False, n_samples_per_prompt=1, advantage_estimator="grpo"))
-recorder.start()
-recorder.set_phase("training")
-train_mod._run_recorder = recorder
-signal.signal(signal.SIGTERM, train_mod._graceful_shutdown)
-os.kill(os.getpid(), signal.SIGTERM)
+
+
+def _run_case(spec, case_dir):
+    train_mod.logger = Mock()
+    train_mod.ray = Mock()
+    train_mod.serve = Mock()
+    train_mod.tracing = SimpleNamespace(initialize_run=Mock(), flush=Mock())
+    recorder = RunRecorder(
+        SimpleNamespace(
+            dump_agentic_obs=str(case_dir),
+            agentic_obs_run_id="run_test",
+            dump_agentic_obs_media=False,
+            n_samples_per_prompt=1,
+            advantage_estimator="grpo",
+        )
+    )
+    recorder.start()
+    if spec["kind"] == "sigterm":
+        recorder.set_phase("training")
+        train_mod._run_recorder = recorder
+        signal.signal(signal.SIGTERM, train_mod._graceful_shutdown)
+        os.kill(os.getpid(), signal.SIGTERM)
+        os._exit(200)
+    exit_code = spec["exit_code"]
+    recorder.record_outcome("completed" if exit_code == 0 else "failed")
+    train_mod._run_recorder = recorder
+    train_mod._SHUTDOWN_TIMEOUT_SEC = 0.05
+    train_mod._NORMAL_SHUTDOWN_TIMEOUT_SEC = 0.05
+    if spec["hang_at"] == "controller":
+        train_mod._ctrl = SimpleNamespace(shutdown=threading.Event().wait)
+    else:
+        train_mod.serve.shutdown.side_effect = threading.Event().wait
+    train_mod._graceful_shutdown(exit_code=exit_code)
+    os._exit(201)
+
+
+results = {}
+for spec in json.loads(scenarios_json):
+    case_dir = base_dir / spec["id"]
+    case_dir.mkdir(parents=True, exist_ok=True)
+    err_path = case_dir / "stderr.log"
+    sys.stdout.flush()
+    sys.stderr.flush()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            err_fd = os.open(err_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.dup2(err_fd, 2)
+            os.close(err_fd)
+            _run_case(spec, case_dir)
+        except BaseException:
+            traceback.print_exc()
+            sys.stderr.flush()
+            os._exit(202)
+    deadline = time.monotonic() + 5.0
+    status = None
+    while time.monotonic() < deadline:
+        waited_pid, wait_status = os.waitpid(pid, os.WNOHANG)
+        if waited_pid == pid:
+            status = wait_status
+            break
+        time.sleep(0.01)
+    timed_out = status is None
+    if timed_out:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        os.waitpid(pid, 0)
+    results[spec["id"]] = {
+        "case_dir": str(case_dir),
+        "timed_out": timed_out,
+        "returncode": None if timed_out else os.waitstatus_to_exitcode(status),
+        "stderr": err_path.read_text(encoding="utf-8", errors="replace") if err_path.exists() else "",
+    }
+
+(base_dir / "results.json").write_text(json.dumps(results), encoding="utf-8")
 """
-    result = subprocess.run([sys.executable, "-c", script], cwd=ROOT, timeout=30, capture_output=True, text=True)
-    assert result.returncode == 128 + signal.SIGTERM, result.stderr
-    path = tmp_path / "run_test/stages/run.jsonl"
+
+
+@pytest.fixture(scope="module")
+def _hard_exit_results(tmp_path_factory):
+    """Import relax.entrypoints.train once in a clean subprocess and fork each hard-exit case."""
+    base_dir = tmp_path_factory.mktemp("hard_exit_scenarios")
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _HARD_EXIT_BATCH_RUNNER, str(ROOT), str(base_dir), json.dumps(_HARD_EXIT_SCENARIOS)],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=120)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        stdout, stderr = proc.communicate()
+        pytest.fail(f"hard-exit batch runner timed out:\nstdout:\n{stdout}\nstderr:\n{stderr}")
+    assert proc.returncode == 0, f"hard-exit batch runner failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    return json.loads((base_dir / "results.json").read_text(encoding="utf-8"))
+
+
+def test_train_sigterm_flushes_run_outcome_before_hard_exit(_hard_exit_results):
+    outcome = _hard_exit_results["sigterm"]
+    assert not outcome["timed_out"], outcome["stderr"]
+    assert outcome["returncode"] == 128 + signal.SIGTERM, outcome["stderr"]
+    path = Path(outcome["case_dir"]) / "run_test/stages/run.jsonl"
     start, end = [json.loads(line) for line in path.read_text().splitlines()]
     assert end["status"] == "cancelled" and "SIGTERM" in end["reason"]
     assert start["stage_id"] == end["stage_id"]
@@ -405,34 +518,11 @@ os.kill(os.getpid(), signal.SIGTERM)
 
 @pytest.mark.parametrize("hang_at", ["serve", "controller"])
 @pytest.mark.parametrize("exit_code", [0, 1, 143])
-def test_train_shutdown_deadline_exits_blocked_process(tmp_path, hang_at, exit_code):
-    script = f"""
-import sys
-import threading
-sys.path.insert(0, {str(ROOT)!r})
-from types import SimpleNamespace
-from unittest.mock import Mock
-from relax.entrypoints import train as train_mod
-from relax.utils.agentic_obs.run_hooks import RunRecorder
-train_mod.logger = Mock()
-train_mod.ray = Mock()
-train_mod.serve = Mock()
-train_mod.tracing = SimpleNamespace(initialize_run=Mock(), flush=Mock())
-recorder = RunRecorder(SimpleNamespace(dump_agentic_obs={str(tmp_path)!r}, agentic_obs_run_id="run_test", dump_agentic_obs_media=False, n_samples_per_prompt=1, advantage_estimator="grpo"))
-recorder.start()
-recorder.record_outcome("completed" if {exit_code} == 0 else "failed")
-train_mod._run_recorder = recorder
-train_mod._SHUTDOWN_TIMEOUT_SEC = 0.05
-train_mod._NORMAL_SHUTDOWN_TIMEOUT_SEC = 0.05
-if {hang_at!r} == "controller":
-    train_mod._ctrl = SimpleNamespace(shutdown=threading.Event().wait)
-else:
-    train_mod.serve.shutdown.side_effect = threading.Event().wait
-train_mod._graceful_shutdown(exit_code={exit_code})
-"""
-    result = subprocess.run([sys.executable, "-c", script], cwd=ROOT, timeout=30, capture_output=True, text=True)
-    assert result.returncode == exit_code, result.stderr
-    path = tmp_path / "run_test/stages/run.jsonl"
+def test_train_shutdown_deadline_exits_blocked_process(_hard_exit_results, hang_at, exit_code):
+    outcome = _hard_exit_results[f"deadline-{hang_at}-{exit_code}"]
+    assert not outcome["timed_out"], outcome["stderr"]
+    assert outcome["returncode"] == exit_code, outcome["stderr"]
+    path = Path(outcome["case_dir"]) / "run_test/stages/run.jsonl"
     start, end = [json.loads(line) for line in path.read_text().splitlines()]
     assert end["is_terminal"] and end["status"] == ("completed" if exit_code == 0 else "failed")
 
