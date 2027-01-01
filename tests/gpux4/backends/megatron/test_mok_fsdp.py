@@ -12,7 +12,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
-from torch.distributed.tensor import Shard
+from torch.distributed.tensor import Replicate, Shard
 
 
 def _check_close(actual, expected, label):
@@ -22,7 +22,7 @@ def _check_close(actual, expected, label):
     torch.testing.assert_close(actual, expected, rtol=0.04, atol=0.002, msg=lambda message: f"{label}: {message}")
 
 
-def _worker(rank, rendezvous):
+def _worker(rank, rendezvous, replicas):
     from megatron.core import parallel_state as ps
     from megatron.core import tensor_parallel
     from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
@@ -33,7 +33,9 @@ def _worker(rank, rendezvous):
 
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl", init_method=rendezvous, rank=rank, world_size=4, timeout=timedelta(minutes=3))
-    ps.initialize_model_parallel(expert_model_parallel_size=1, expert_tensor_parallel_size=1)
+    ps.initialize_model_parallel(
+        expert_model_parallel_size=1, expert_tensor_parallel_size=1, num_distributed_optimizer_instances=replicas
+    )
     try:
         tensor_parallel.model_parallel_cuda_manual_seed(123)
         config = TransformerConfig(
@@ -102,6 +104,8 @@ def _worker(rank, rendezvous):
                     )
         ddp = DistributedDataParallelConfig(
             use_megatron_fsdp=True,
+            num_distributed_optimizer_instances=replicas,
+            outer_dp_sharding_strategy="no_shard",
             data_parallel_sharding_strategy="optim_grads_params",
             overlap_param_gather=False,
             overlap_grad_reduce=True,
@@ -114,6 +118,10 @@ def _worker(rank, rendezvous):
         )
         wrapped = FullyShardedDataParallel(config, ddp, model, fsdp_unit_modules=[Unit])
         owner = wrapped.module
+        inner = ps.get_expert_data_parallel_group(partial_expert_data_parallel=replicas > 1)
+        assert inner.size() == 4 // replicas
+        outer = ps.get_inter_distributed_optimizer_instance_group() if replicas > 1 else None
+        placements = (Replicate(), Shard(0)) if replicas > 1 else (Shard(0),)
         for step in range(2):
             owner.zero_grad_buffer()
             owner.start_param_sync()
@@ -147,24 +155,25 @@ def _worker(rank, rendezvous):
                     if weight.grad is not None:
                         grads[key].add_(weight.grad)
             owner.finish_grad_sync()
+            # The reference reduces over all inputs, including the other replica.
             for grad in grads.values():
                 dist.all_reduce(grad, group=ps.get_expert_data_parallel_group())
             parameters = owner.param_and_grad_buffer.optimizer_named_parameters
             # Gather every shard shape before local assertions, including empty shards.
             local_rows = torch.tensor([param.to_local().shape[0] for _, param in parameters], device="cuda")
-            gathered = [torch.empty_like(local_rows) for _ in range(4)]
-            dist.all_gather(gathered, local_rows, group=ps.get_expert_data_parallel_group())
+            gathered = [torch.empty_like(local_rows) for _ in range(inner.size())]
+            dist.all_gather(gathered, local_rows, group=inner)
             rows_by_rank = torch.stack(gathered).cpu().tolist()
             for index, (name, param) in enumerate(parameters):
                 layer = 1 if "linear_fc1" in name else 2
                 expert = int(name.rsplit("weight", 1)[1])
                 assert param.device_mesh.size() == 4
-                assert param.placements == (Shard(0),)
+                assert param.placements == placements
                 # A bucket can split individual parameters unevenly, including empty shards.
                 local = param.to_local()
                 rows = [counts[index] for counts in rows_by_rank]
                 assert sum(rows) == param.shape[0]
-                start = sum(rows[: param.device_mesh.get_local_rank()])
+                start = sum(rows[: dist.get_rank(inner)])
                 expected_grad = grads[expert, layer].narrow(0, start, local.shape[0])
                 if local.numel() == 0:
                     assert param.grad is None
@@ -173,6 +182,10 @@ def _worker(rank, rendezvous):
                 _check_close(param.grad.to_local(), expected_grad, name)
                 with torch.no_grad():
                     local.add_(param.grad.to_local(), alpha=-0.01)
+                    if outer is not None:
+                        copies = [torch.empty_like(local) for _ in range(replicas)]
+                        dist.all_gather(copies, local.contiguous(), group=outer)
+                        torch.testing.assert_close(copies[0], copies[1], rtol=0, atol=0)
             owner.install_optimized_model_weights()
             for key, weight in master.items():
                 weight.add_(grads[key], alpha=-0.01)
@@ -186,13 +199,16 @@ def _worker(rank, rendezvous):
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 4, reason="Requires four GPUs for real expert parameter sharding")
-def test_mok_fsdp_rebinds_weights_and_accumulates_microbatches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("replicas", [1, 2], ids=["fsdp", "hsdp"])
+def test_mok_fsdp_rebinds_weights_and_accumulates_microbatches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replicas: int
+):
     if torch.cuda.get_device_capability(0)[0] != 10:
         pytest.skip("The pinned MoK extension requires Blackwell")
     pytest.importorskip("mok")
     monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32")
     monkeypatch.setenv("NVSHMEM_DISABLE_NCCL", "1")
-    context = mp.spawn(_worker, args=((tmp_path / "mok-fsdp").as_uri(),), nprocs=4, join=False)
+    context = mp.spawn(_worker, args=((tmp_path / "mok-fsdp").as_uri(), replicas), nprocs=4, join=False)
     try:
         deadline = monotonic() + 240
         while not context.join(timeout=1):

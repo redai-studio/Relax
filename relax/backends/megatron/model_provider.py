@@ -1231,7 +1231,12 @@ def get_bridge_distributed_model(
             "Megatron DDP; gradient sharding enables overlap even without --overlap-grad-reduce."
         )
     pg_kwargs = {}
-    if wrap_with_ddp and getattr(args, "create_all_gather_group", False):
+    independent_ag = wrap_with_ddp and getattr(args, "create_all_gather_group", False)
+    if independent_ag and args.num_distributed_optimizer_instances > 1:
+        # MCore's separate AG groups span all replicas. HSDP weights are
+        # partitioned only inside each replica, just like their gradients.
+        logger.info("Using intra-replica FSDP groups for HSDP parameter all-gather")
+    elif independent_ag:
         from datetime import timedelta
 
         from megatron.core.parallel_state import create_all_gather_groups

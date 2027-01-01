@@ -2,6 +2,8 @@
 
 import random
 import socket
+from argparse import Namespace
+from math import ceil, gcd
 
 import numpy as np
 import torch
@@ -12,9 +14,12 @@ from megatron.core.num_microbatches_calculator import init_num_microbatches_calc
 from megatron.training import global_vars
 
 from relax.utils.logging_utils import get_logger
+from relax.utils.model_assets import get_local_model_assets
 
 
 logger = get_logger(__name__)
+
+_QWEN_FSDP_GROUP_LIMIT = 64
 
 
 def _set_random_seed(
@@ -36,6 +41,54 @@ def _set_random_seed(
     tensor_parallel.model_parallel_cuda_manual_seed(seed, te_rng_tracker, inference_rng_tracker, use_cudagraphable_rng)
 
 
+def _configure_fsdp_instances(args: Namespace) -> None:
+    """Choose the fewest replicated groups that keep Qwen FSDP shards within 64 ranks."""
+    if not (
+        getattr(args, "_auto_fsdp_instances", False)
+        and args.use_megatron_fsdp
+        and args.data_parallel_sharding_strategy == "optim_grads_params"
+        and args.outer_dp_sharding_strategy == "no_shard"
+        and getattr(args, "expert_outer_dp_sharding_strategy", None) in (None, "no_shard")
+    ):
+        return
+
+    # MCore shards dense weights across DP including CP. Expert weights use
+    # their own DP domain but must have the same number of outer replicas.
+    tp = args.tensor_model_parallel_size
+    etp = args.expert_tensor_parallel_size or tp
+    stage_size = args.world_size // args.pipeline_model_parallel_size
+    dense = stage_size // tp
+    expert = stage_size // (args.expert_model_parallel_size * etp)
+    minimum = ceil(max(dense, expert) / _QWEN_FSDP_GROUP_LIMIT)
+    if minimum <= 1:
+        return
+    _, config = get_local_model_assets(args.hf_checkpoint)
+    if config.get("model_type") not in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"):
+        return
+
+    if args.calculate_per_token_loss and args.ddp_average_in_collective:
+        raise ValueError(
+            "Qwen HSDP with per-token loss requires gradient sums across replicas. "
+            "Remove --ddp-average-in-collective or set --num-distributed-optimizer-instances 1."
+        )
+    common = gcd(dense, expert)
+    for replicas in range(minimum, common + 1):
+        if common % replicas == 0:
+            args.num_distributed_optimizer_instances = replicas
+            if args.rank == 0:
+                logger.info(
+                    "Qwen HSDP: %d replicas, dense shard size %d, expert shard size %d",
+                    replicas,
+                    dense // replicas,
+                    expert // replicas,
+                )
+            return
+    raise ValueError(
+        f"Cannot limit Qwen FSDP groups to 64 ranks with dense DP×CP={dense} and expert DP={expert}. "
+        "Set --num-distributed-optimizer-instances explicitly or change the parallel layout."
+    )
+
+
 def _initialize_distributed(args, get_embedding_ranks=None, get_position_embedding_ranks=None):
     """Initialize torch.distributed and core model parallel."""
     # Set the tensor model-parallel, pipeline model-parallel, and
@@ -43,6 +96,7 @@ def _initialize_distributed(args, get_embedding_ranks=None, get_position_embeddi
     extra_args = dict()
     if getattr(args, "dynamic_context_parallel", False):
         extra_args["dynamic_context_parallel"] = True
+    _configure_fsdp_instances(args)
     mpu.initialize_model_parallel(
         args.tensor_model_parallel_size,
         args.pipeline_model_parallel_size,

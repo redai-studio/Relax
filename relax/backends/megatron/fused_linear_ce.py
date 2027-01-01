@@ -58,7 +58,9 @@ def _mfsdp_nonunit_bucket(weight: torch.Tensor, *, owner: Any = None) -> tuple[A
 
     if not isinstance(owner, MegatronFSDP):
         return None
-    if owner.dist_index.use_hybrid_fsdp or owner.enable_fine_grained_param_gather_backward_hook:
+    # Replicated outer groups keep the same persistent head bucket as FSDP.
+    # A second sharding axis would require another weight gather.
+    if owner.dist_index.hsdp_outer_dp_shard or owner.enable_fine_grained_param_gather_backward_hook:
         return None
     if owner.data_parallel_sharding_strategy not in ("optim", "optim_grads", "optim_grads_params"):
         return None

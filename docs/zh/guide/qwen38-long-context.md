@@ -104,6 +104,14 @@ CONTEXT_LENGTH=1m EXP_NAME=qwen4-1m \
 
 两个模型入口默认均不启用 ClearML。如需使用，请配置运行环境的 ClearML，并显式设置 `USE_CLEARML=1`。默认项目为 `Relax/sft/${QWEN_LONG_CONTEXT_MODEL}-long-context`，可用 `PROJECT_NAME` 覆盖，`EXP_NAME` 作为运行名称。保存与续训遵循下文同一契约，包括模型选择和训练总步数保持一致。
 
+## FSDP 分组
+
+Qwen3.8 和 Qwen4 使用 Megatron 全分片训练时，每组默认最多 64 个 rank。超过上限时，Relax 使用 HSDP，组内分片，组间按 DDP 同步梯度。纯 DDP 配方保持原样。
+
+副本数须同时整除稠密参数的 DP × CP 和专家参数的 DP。例如 128 卡、TP1、PP1、CP2、EP8、专家 TP1 时，稠密参数每组 64 卡，专家参数每组 8 卡，各有两份副本。
+
+显式指定 `--num-distributed-optimizer-instances` 可覆盖默认值，设为 `1` 可保留单组全分片。按 token 计算 loss 时，请保持 `--ddp-average-in-collective` 关闭，以便先对各副本的梯度求和，再做归一化。
+
 ## 保存与续训
 
 ```bash

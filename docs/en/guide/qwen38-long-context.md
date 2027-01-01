@@ -104,6 +104,14 @@ For the legacy Qwen4 FSDP recipe, set `QWEN38_BACKEND_PROFILE=mok-fsdp-bf16`. It
 
 Both model routes leave ClearML disabled by default. To enable it explicitly, configure ClearML in the runtime and set `USE_CLEARML=1`. The default project is `Relax/sft/${QWEN_LONG_CONTEXT_MODEL}-long-context`; `PROJECT_NAME` overrides it and `EXP_NAME` names the run. Save and resume use the same contract below, including matching the selected model and training horizon.
 
+## FSDP groups
+
+Qwen3.8 and Qwen4 training with Megatron full sharding defaults to at most 64 ranks per shard group. Above that limit, Relax uses HSDP to shard within each group and synchronize gradients across replicas. DDP recipes are unchanged.
+
+The replica count must evenly divide both dense DP × CP and expert DP. For example, with 128 GPUs, TP1, PP1, CP2, EP8 and expert TP1, each of the two replicas shards dense weights across 64 ranks and expert weights across 8 ranks.
+
+Pass `--num-distributed-optimizer-instances` to override the default. Set it to `1` to keep a single fully sharded group. For per-token loss, leave `--ddp-average-in-collective` off so gradients are summed across replicas before normalization.
+
 ## Save and resume
 
 ```bash

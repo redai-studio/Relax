@@ -503,6 +503,8 @@ class MegatronTrainRayActor(TrainRayActor):
                 )
         if role == "reference" or role == "actor_fwd":
             process_args(args, role)
+            # Forward-only models are not FSDP-wrapped and can have their own layout.
+            args._auto_fsdp_instances = False
         monkey_patch_torch_dist(args)
         from relax.utils.checkpoint_write_patch import patch_checkpoint_write
 

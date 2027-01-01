@@ -1042,7 +1042,8 @@ def test_bridge_provider_preserves_native_offload_policy(monkeypatch, distribute
     assert {name: getattr(provider, name) for name in policy} == policy
 
 
-def test_bridge_distributed_model_uses_megatron_fsdp(monkeypatch):
+@pytest.mark.parametrize("instances", [1, 2])
+def test_bridge_distributed_model_uses_megatron_fsdp(monkeypatch, instances):
     from megatron.training import arguments, training
 
     monkeypatch.setattr(
@@ -1052,11 +1053,15 @@ def test_bridge_distributed_model_uses_megatron_fsdp(monkeypatch):
             "train",
             "--use-megatron-fsdp",
             "--use-precision-aware-optimizer",
+            "--num-distributed-optimizer-instances",
+            str(instances),
             "--data-parallel-sharding-strategy",
             "optim_grads_params",
         ],
     )
     args = arguments.parse_args()
+    # Independent all-gather groups span both replicas and cannot serve HSDP.
+    args.create_all_gather_group = instances > 1
     vars(args).update(
         vars(
             _bridge_args(
@@ -1079,6 +1084,7 @@ def test_bridge_distributed_model_uses_megatron_fsdp(monkeypatch):
     ddp_config = provider.distributed_calls[0]["ddp_config"]
     assert isinstance(ddp_config, training.DistributedDataParallelConfig)
     assert ddp_config.use_megatron_fsdp
+    assert ddp_config.num_distributed_optimizer_instances == instances
     assert ddp_config.megatron_fsdp_use_decoupled_grad
     assert ddp_config.data_parallel_sharding_strategy == "optim_grads_params"
     assert provider.distributed_calls == [
