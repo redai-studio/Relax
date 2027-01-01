@@ -161,7 +161,7 @@ RUN env -u LD_PRELOAD CUDA_VISIBLE_DEVICES="" python /opt/relax/mok-build/build.
 # records NCCL/NVSHMEM paths in its wheel and extension rpath.
 FROM ${TRAIN_IMAGE} as ep_builder_base
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install --no-deps "nvidia-nvshmem-cu13==3.4.5" "pynvml==13.0.1" \
+    pip install --no-deps "nvidia-nvshmem-cu13==3.4.5" "nvidia-ml-py>=12.0.0" \
         "nvidia-nccl-cu13==2.30.7"
 
 FROM ep_builder_base as hybridep_builder
@@ -440,8 +440,6 @@ FROM relax_build as relax_ep
 # Build both DeepEP and HybridEP against this image, not archived .so files.
 ARG HYBRID_EP_COMMIT
 ENV RELAX_HYBRID_EP_COMMIT=${HYBRID_EP_COMMIT}
-# DeepEP declares the pynvml distribution; nvidia-ml-py alone only supplies its import.
-# 13.0.1 permits nvidia-ml-py >=12 without the <13 cap of pynvml 12.0.0.
 # UltraEP requires NVML Python >=12.570 for the fabric-domain APIs.
 # Both architectures need the cuBLAS split-K fix (6580689).
 RUN --mount=type=bind,from=hybridep_builder,source=/opt/ep-wheels,target=/tmp/ep-wheels \
@@ -449,7 +447,7 @@ RUN --mount=type=bind,from=hybridep_builder,source=/opt/ep-wheels,target=/tmp/ep
     --mount=type=cache,target=/root/.cache/pip \
     printf '%s\n' 'nvidia-cublas==13.4.3.11' >> "$PIP_CONSTRAINT" && \
     python -m pip install --no-deps --only-binary=:all: nvidia-cublas && \
-    pip install --no-deps "nvidia-nvshmem-cu13==3.4.5" "pynvml==13.0.1" "nvidia-ml-py>=12.570" && \
+    pip install --no-deps "nvidia-nvshmem-cu13==3.4.5" "nvidia-ml-py>=12.570" && \
     pip install --force-reinstall --no-deps /tmp/ep-wheels/*.whl /tmp/ultra-ep-wheels/*.whl && \
     python /opt/relax/validate_hybridep_install.py && \
     ultra_ep_so=$(CUDA_VISIBLE_DEVICES="" python -c "import torch, ultra_ep._C; from ultra_ep import Manager; from pynvml import c_nvmlGpuFabricInfoV_t, nvmlDeviceGetGpuFabricInfoV; print(ultra_ep._C.__file__)") && \
