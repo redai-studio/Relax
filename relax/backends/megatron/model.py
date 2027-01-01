@@ -1495,7 +1495,8 @@ def forward_only(
         with _schedule_timers(config, timers):
             for step_id in range(num_steps_per_rollout):
                 for chunk in model:
-                    set_min_vp_group(get_model_config(chunk), num_microbatches[step_id])
+                    chunk_cfg = getattr(chunk, "config", None) or getattr(unwrap_model(chunk), "config", None)
+                    set_min_vp_group(chunk_cfg, num_microbatches[step_id])
                 forward_data_store += forward_backward_func(
                     forward_step_func=forward_step,
                     data_iterator=data_iterator,
@@ -1791,7 +1792,8 @@ def train_one_step(
 
     config = getattr(model[0], "config", None)
     for chunk in model:
-        set_min_vp_group(get_model_config(chunk), num_microbatches)
+        chunk_cfg = getattr(chunk, "config", None) or getattr(unwrap_model(chunk), "config", None)
+        set_min_vp_group(chunk_cfg, num_microbatches)
     use_streaming = (
         args.use_dynamic_batch_size
         and args.fully_async

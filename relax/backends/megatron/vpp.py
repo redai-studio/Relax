@@ -7,7 +7,7 @@ from typing import Any
 
 def set_min_vp_group(config: Any, num_microbatches: int) -> None:
     """Use the shortest legal warmup, allowing a final group of at least PP."""
-    if not getattr(config, "relax_min_vp_group", False):
+    if getattr(config, "relax_min_vp_group", False) is not True:
         return
     pp_size = config.pipeline_model_parallel_size
     if num_microbatches < pp_size:
