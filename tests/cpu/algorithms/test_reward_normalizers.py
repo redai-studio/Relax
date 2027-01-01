@@ -90,6 +90,7 @@ def _reward_fixtures():
         "normal": [rng.uniform(-3, 3) for _ in range(12)],
         "binary": [float(rng.randint(0, 1)) for _ in range(12)],
         "all_equal": [0.7] * 12,
+        "sparse_fractional": [0.0, 0.0, 0.0, 0.85] * 3,
         "one_group_collapsed": [1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.5, 0.25, -1.0, 2.0, -0.5, 3.0],
         "negatives": [-rng.uniform(0, 5) for _ in range(12)],
         "duplicates": [1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0, 5.0, 6.0, 6.0],
@@ -115,6 +116,31 @@ def test_normalizer_is_bitwise_identical_to_legacy(estimator, grpo_std_normaliza
     actual = _new_normalize(args, samples, raw)
 
     _assert_bitwise_equal(expected, actual)
+
+
+@pytest.mark.parametrize("use_std", [True, False])
+def test_equal_fractional_rewards_have_zero_advantage_without_erasing_small_differences(use_std):
+    args = _args("grpo", n=3, grpo_std_normalization=use_std)
+    # Interleave two groups. 0.9 rounds differently from its float32 mean over
+    # three copies. A neighbouring group differs by one representable step.
+    samples = _samples([7, 42, 7, 42, 7, 42])
+    adjacent = torch.nextafter(torch.tensor(0.9), torch.tensor(1.0)).item()
+    raw = [0.9, 0.9, 0.9, adjacent, 0.9, 0.9]
+
+    actual = _new_normalize(args, samples, raw)
+
+    assert actual[::2] == [0.0] * 3
+    assert actual[1] != actual[3]
+    _assert_bitwise_equal(actual[1::2], _legacy_post_process_rewards(args, samples, raw)[1::2])
+
+
+@pytest.mark.parametrize("use_std", [True, False])
+def test_constant_infinite_rewards_remain_invalid(use_std):
+    args = _args("grpo", n=3, grpo_std_normalization=use_std)
+    # A bad reward must remain visible even if every response has the same infinity.
+    samples = _samples([7, 42] * 3)
+    actual = _new_normalize(args, samples, [float("inf"), float("-inf")] * 3)
+    assert torch.isnan(torch.tensor(actual)).all()
 
 
 def test_missing_group_index_raises():
