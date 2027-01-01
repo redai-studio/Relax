@@ -289,10 +289,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             # Same for PLE: the non-VP build force-freezes the n-gram lookup
             # table, which the freeze regexes do not describe.
             self.flops_counter.ple_freeze_state = ple_freeze_state
-        # SFT and packed GRPO training pass labels to the configured MTP head.
-        self.flops_counter.mtp_state = _resolved_mtp_estimation_state(
-            self.turbo.model, is_sft_mode(args), self._mtp_loss_scaling, packed_rl=self._rl_train_packing is not None
-        )
+        # Any mode with a configured MTP scaling passes labels to the MTP head.
+        self.flops_counter.mtp_state = _resolved_mtp_estimation_state(self.turbo.model, self._mtp_loss_scaling)
 
         # Initialize the metrics adapter on the primary rank.
         if (not dist.is_initialized()) or dist.get_rank() == 0:
@@ -683,6 +681,15 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         multiple = self._sft_options.pad_multiple
         widths = lengths
         microbatch_token_budget = max_tokens
+        if not is_sft_mode(self.args) and (
+            int(self.turbo.config.distributed.ulysses_parallel_size) > 1
+            or self.turbo.config.relax_performance.attention_implementation == "ascendc_grouped"
+        ):
+            # The CP attention kernels (grouped QSA) are validated for single-row forwards
+            # only: the sequence is the sharding axis under Ulysses CP, and the grouped
+            # kernel's row-parallel layout accepts one sequence per forward even at CP=1.
+            # Packed plans override this below with their own fused-row size.
+            micro_batch_size = 1
         packing_error = None
         if multiple is not None:
             # Check unpadded rows. Report through the existing count exchange so all ranks stop before forward.
@@ -1116,7 +1123,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
     ) -> dict[str, float]:
         """Accumulate GRPO gradients and metrics for one optimizer batch."""
         metrics: dict[str, float] = defaultdict(float)
-        report_mtp = self._rl_train_packing is not None and self._mtp_loss_scaling
+        report_mtp = bool(self._mtp_loss_scaling)
         if report_mtp:
             # Keep the reduction order identical even for empty responses.
             metrics.update(mtp_numerator=0.0, mtp_denominator=0.0)
@@ -1219,7 +1226,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 device,
                 step_sample_count=mean_step_samples,
                 step_token_count=mean_step_tokens,
-                mtp_loss_scaling=self._mtp_loss_scaling if self._rl_train_packing is not None else None,
+                mtp_loss_scaling=self._mtp_loss_scaling,
                 routing_replay=self._routing_replay,
                 rollout_id=rollout_id,
                 consistency_shifts=consistency_shifts,

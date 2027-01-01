@@ -177,7 +177,10 @@ def _validate_glm5_next_config(args: Namespace, config: Any) -> int:
 
     parallel = config.distributed
     if not is_sft_mode(args):
-        raise ValueError("GLM-5.3-Flash on FSDPTurbo currently supports SFT only")
+        raise ValueError(
+            "GLM-5.3-Flash on FSDPTurbo is only validated with the SFT loss path; "
+            "the RL (policy-gradient) log-prob and loss forwards are not wired for it yet"
+        )
     raw_cli_cp = getattr(args, "context_parallel_size", 1)
     cli_cp = 1 if raw_cli_cp is None else int(raw_cli_cp)
     if (

@@ -271,13 +271,18 @@ def get_turbo_sglang_model_override(source: str, model_path: str, existing: str 
 
 
 def validate_turbo_config(
-    config: FSDPTurboConfig, allow_cp: bool = False, native_cp: bool = False, *, native_kv_cp: bool = False
+    config: FSDPTurboConfig, *, single_replica_only: bool, native_cp: bool, native_kv_cp: bool = False
 ) -> None:
     """Reject unsupported FSDPTurbo plans.
 
-    Qwen4 chunk loss requires TP=1. SFT and packed GRPO also support MTP and
-    Ulysses CP with internal sequence sharding. DeepSeek V4.1 SFT uses its
-    native KV-allgather path with TP=1.
+    ``single_replica_only`` reports the world the caller runs in: RL plans
+    stay single-replica (their DP=TP=1 contract is enforced by
+    ``validate_fsdp_turbo_args`` at parse time), and the DeepSeek V4.1 path is
+    only validated for SFT. Ulysses CP is supported for both SFT and RL: the
+    model forward must shard internally, either natively (``native_cp``) or
+    via ``module_patches``, and Relax keeps loss aggregation and per-sample
+    response gathering CP-aware (``backends/fsdp_turbo/model_utils.py``).
+    DeepSeek V4.1 SFT uses its native KV-allgather path with TP=1 instead.
     """
     distributed = config.distributed
     packing = getattr(getattr(config, "relax_performance", None), "use_packing", False)
@@ -286,7 +291,7 @@ def validate_turbo_config(
     if native_kv_cp:
         if packing:
             raise ValueError("Document packing currently supports Qwen4-Exp. Disable use_packing for DeepSeek V4.1.")
-        if not allow_cp or any(
+        if single_replica_only or any(
             getattr(distributed, field, 1) != 1
             for field in ("tensor_parallel_size", "ulysses_parallel_size", "kcp_parallel_size")
         ):
@@ -313,12 +318,6 @@ def validate_turbo_config(
             )
         ):
             raise ValueError("Relax chunk loss requires TP=1 and supports only Ulysses CP.")
-        if not allow_cp and not packing and int(getattr(config.model, "mtp_num_layers", 0) or 0):
-            raise ValueError("GRPO chunk loss does not support MTP without packing.")
-    if not allow_cp:
-        for field in ("data_parallel_size", "tensor_parallel_size"):
-            if int(getattr(distributed, field, 1) or 1) != 1:
-                raise ValueError(f"fsdp_turbo RL currently requires distributed.{field}=1.")
     if getattr(distributed, "kcp_parallel_size", 1) > 1:
         raise ValueError("fsdp_turbo backend does not support KCP in Relax; keep distributed.kcp_parallel_size=1.")
     # TODO: Support combined CP after aligning data slots, targets/masks, loss
@@ -327,11 +326,6 @@ def validate_turbo_config(
         raise ValueError("fsdp_turbo backend does not yet support KV-allgather CP; keep it at 1.")
     ulysses_size = int(getattr(distributed, "ulysses_parallel_size", 1) or 1)
     if ulysses_size > 1:
-        if not (allow_cp or packing):
-            raise ValueError(
-                "Ulysses context parallel requires SFT or packed GRPO. "
-                "Set distributed.ulysses_parallel_size=1 for unpacked RL runs."
-            )
         if not config.module_patches and not native_cp:
             raise ValueError(
                 "Ulysses context parallel requires module_patches that shard the fused sequence "
@@ -394,6 +388,7 @@ def validate_fsdp_turbo_args(args) -> None:
 
     Only colocated, critic-free/KL-free GRPO and SFT are supported. GRPO can
     offload training shards between phases when FSDP CPU offload is disabled.
+    RL runs additionally keep the training plan at data/tensor parallel 1.
     """
     from relax.algorithms import algorithm_needs_critic
 
@@ -464,6 +459,18 @@ def validate_fsdp_turbo_args(args) -> None:
             problems.append("--entropy-coef must be 0 (entropy regularization is not implemented)")
         if float(args.rollout_temperature) <= 0:
             problems.append("--rollout-temperature must be positive for RL log-probabilities")
+        # RL runs keep the training plan single-rank over data/tensor
+        # parallel. Read the raw payload only: the heavy fsdp_turbo import
+        # stays in the train actor, and unreadable configs surface from
+        # load_turbo_config there.
+        if args.turbo_config:
+            try:
+                distributed = read_turbo_payload(args.turbo_config).get("distributed") or {}
+            except (OSError, ValueError):
+                distributed = {}
+            for field in ("data_parallel_size", "tensor_parallel_size"):
+                if int(distributed.get(field, 1) or 1) != 1:
+                    problems.append(f"fsdp_turbo RL currently requires distributed.{field}=1.")
     if not args.turbo_config:
         problems.append("--turbo-config is required (path to a FSDPTurbo YAML, see configs/turbo_config/)")
 
