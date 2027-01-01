@@ -52,7 +52,7 @@ The [GRPO configuration](deepseek_v41_flash_grpo.yaml) samples eight replies per
 
 | Phase   | Settings                                                                                                                                                                                                                                                                    |
 | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Rollout | Eight engines with TP 32, EP 32, attention DP 4 and `ascend_ops`. DSpark runs up to 32 requests per engine with decode graphs for 4 and 8 requests per attention group. Each step verifies up to five draft tokens alongside the current token.                             |
+| Rollout | Eight engines with TP 32, EP 32, attention DP 4 and `ascend_ops`. Each engine handles up to 64 requests. Graphs cover 8 and 16 requests per attention group. DSpark verifies the current token and up to five draft tokens together.                                        |
 | Actor   | TP 1, KV CP 2, EP 32, FSDP 64, expert FSDP 8 and vocabulary parallelism 128. Each of the 128 data groups receives four replies. Dynamic batching uses 4,096 tokens per KV rank. The actor replays the six expert IDs per token from all 40 layers for scoring and training. |
 | Memory  | The actor and rollout engines share the devices in separate phases. FSDP offloads shards to the host and uses fused CPU AdamW. Keep the engine CPU backup enabled so frozen weights survive offload.                                                                        |
 
@@ -76,7 +76,7 @@ The managed engines share a job-scoped admin key. To supply your own, mount the 
 
 ### Optional Shard P2P
 
-On hosts with HIXL support, validate the direct path on fresh engines before using it for a longer run. If HIXL cannot reserve its virtual address range, use the default shared-memory path.
+Check the host driver on every node with `npu-smi info`. HIXL needs to reserve a virtual address range and register Fabric memory. In two-host tests on 910C, both CANN 9.2.0 and 9.3.0 completed transfers with driver 26.1.3. Driver 25.2.1 failed during address reservation and 25.5.1 failed during registration. If either operation fails, use the default shared-memory path. Validate the full model on fresh engines before a longer run.
 
 ```bash
 sync_args=(--use-shard-p2p-weight-sync --shard-p2p-staging-buffer-size 128)
@@ -112,7 +112,7 @@ To resume a specific step, set `LOAD_PATH` to the published step directory or a 
 
 Use `RELAX_ROLLOUT_EXTRA_ENV_VARS` for comma-separated `NAME=value` pairs that apply only to inference. Ray runtime settings take precedence over shell settings. The recipe keeps its allocator, garbage collection and operator settings, including `ASCEND_USE_FIA=1` for sliding-window attention. It limits HIXL channels when Shard P2P is enabled.
 
-To run standard SGLang decoding without a draft, unset `DSPARK_DRAFT_MODEL`. This keeps the same parallel layout and raises concurrency to 64 requests per engine with decode graph sizes 8 and 16. Keep the dataset, initial checkpoint, sampling settings and weight sync fixed. Compare updates 3 and 4 after two warmup updates. Report response throughput and draft acceptance separately.
+To run standard SGLang decoding without a draft, unset `DSPARK_DRAFT_MODEL`. Both modes use the same parallel layout, concurrency and graph sizes. With a draft model, the script sets `SGLANG_NPU_DSV41_FASTPATH=1` on rollout workers to enable SGLang’s optimized V4.1 operators. DSpark sets `--sglang-max-total-tokens 196608` and a static memory fraction of 0.88. Standard decoding lets the engine size its cache with a fraction of 0.85. Keep the dataset, initial checkpoint, sampling settings and weight sync fixed. Compare updates 3 and 4 after two warmup updates. Report response throughput and draft acceptance separately.
 
 ```bash
 SAVE_DIR= LOAD_PATH= NUM_STEPS=4 bash "$script" --skip-eval-before-train

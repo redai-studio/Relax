@@ -143,11 +143,12 @@ if [[ -n "${DSPARK_DRAFT_MODEL:-}" ]]; then
         --sglang-speculative-dspark-block-size 5
         --sglang-enable-dp-lm-head
         --sglang-page-size 128
-        --sglang-cuda-graph-max-bs-decode 8
-        --sglang-cuda-graph-bs-decode 4 8
-        --sglang-server-concurrency 32
-        --sglang-max-running-requests 32
+        --sglang-cuda-graph-max-bs-decode 16
+        --sglang-cuda-graph-bs-decode 8 16
+        --sglang-server-concurrency 64
+        --sglang-max-running-requests 64
         --sglang-max-prefill-tokens 16384
+        --sglang-max-total-tokens 196608
         --sglang-mem-fraction-static 0.88
     )
 else
@@ -268,6 +269,7 @@ rollout_env.update(
 )
 if "--sglang-speculative-dspark-block-size" in sys.argv[1:]:
     rollout_env.update(
+        SGLANG_NPU_DSV41_FASTPATH="1",
         SGLANG_OPT_BF16_FP32_GEMM_ALGO="torch",
         SGLANG_OPT_USE_FUSED_HASH_TOPK="0",
         SGLANG_OPT_USE_TILELANG_MHC_PRE="0",
@@ -323,7 +325,7 @@ workers = {
     # Limit the default per-group buffer, preserving the separate MoE budget.
     "HCCL_BUFFSIZE": "32",
     "DEEPEP_HCCL_BUFFSIZE": "512",
-    # Attention TP 8 splits each DP group’s 8 × 6 verification rows across the EP ranks.
+    # Attention TP 8 splits each DP group’s 16 × 6 verification rows across the EP ranks.
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "16",
     "RELAX_FSDPTURBO_WEIGHT_SWITCH_TIMING": "1",
     # Keep the same contiguous BF16 expert layout for native and direct updates.
