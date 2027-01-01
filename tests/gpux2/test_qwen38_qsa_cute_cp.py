@@ -54,6 +54,7 @@ def _worker(rank, rendezvous, backend):
                 torch.testing.assert_close(actual.grad.float(), expected.grad[rows], atol=0.15, rtol=0.06)
         else:
             from relax.models.qwen3_8.ops.qsa_cute.cp import core_forward
+            from relax.models.qwen3_8.qsa_cp import _with_replay
 
             owner = SimpleNamespace(pg_collection=SimpleNamespace(cp=dist.group.WORLD), softmax_scale=256**-0.5)
             packed = SimpleNamespace(qkv_format="thd")
@@ -69,7 +70,12 @@ def _worker(rank, rendezvous, backend):
             for csr_backward in ("0", "1"):
                 os.environ["RELAX_QWEN38_QSA_GROUPED_CSR_BACKWARD"] = csr_backward
                 ql, kl, vl = [tensor[rows].detach().requires_grad_() for tensor in full]
-                out = core_forward(owner, ql, kl, vl, selection, packed).view_as(ql)
+                os.environ["RELAX_QWEN38_QSA_PREFETCH_KV"] = csr_backward
+                run = _with_replay(core_forward)
+                with torch.no_grad():
+                    original = run(owner, ql, kl, vl, selection, packed)
+                out = run(owner, ql, kl, vl, selection, packed).view_as(ql)
+                torch.testing.assert_close(out, original.view_as(ql), rtol=0, atol=0)
                 out.float().square().sum().backward()
                 torch.testing.assert_close(out.float(), reference[rows], atol=0.035, rtol=0.035)
                 for actual, expected in zip((ql, kl, vl), (qr, kr, vr)):

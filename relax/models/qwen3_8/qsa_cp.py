@@ -3,8 +3,7 @@
 """Opt-in local-query QSA and invocation-local MCore checkpoint replay.
 
 The replay tape belongs to a CheckpointFunction invocation, never to a layer.
-Only frozen indexer metadata and BlockMasks are retained; K/V stays
-differentiable.
+Cached values are local to this checkpoint. K/V stays differentiable.
 """
 
 from __future__ import annotations
@@ -39,6 +38,8 @@ class _ReplayTape:
     entries: list[tuple[tuple[str, int], Any]] = field(default_factory=list)
     cursor: int = 0
     replay: bool = False
+    prefetch_kv: Callable | None = None
+    pending_kv: tuple[Tensor, torch.distributed.Work] | None = None
 
     def get(self, key: tuple[str, int], build: Callable[[], Any]) -> Any:
         if self.replay:
@@ -68,6 +69,8 @@ def _with_replay(function: Callable) -> Callable:
         tape.cursor = 0
         token = _active_tape.set(tape)
         try:
+            if tape.replay and tape.prefetch_kv is not None:
+                tape.pending_kv = tape.prefetch_kv()
             result = function(*args, **kwargs)
             if tape.replay and tape.cursor != len(tape.entries):
                 raise RuntimeError("QSA checkpoint replay did not consume all forward entries")
