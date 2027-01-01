@@ -4079,6 +4079,21 @@ index 65d945a..5b19478 100644
      )
      state.stats = (pre, post_mix, comb)
      return hc.norm(y)
+diff --git a/python/sglang/srt/models/deepseek_v4_platform_stage.py b/python/sglang/srt/models/deepseek_v4_platform_stage.py
+index 14993721..2e0f5330 100644
+--- a/python/sglang/srt/models/deepseek_v4_platform_stage.py
++++ b/python/sglang/srt/models/deepseek_v4_platform_stage.py
+@@ -115,7 +115,9 @@ class NonCudaDecoderMixin:
+             return
+         self._next_layer = None
+         if isinstance(next_layer, NonCudaDecoderMixin) and next_layer.engram is None:
+-            self._next_layer = next_layer
++            # The layer list owns this sibling. Registering it here hides its
++            # canonical name from named_parameters() during online updates.
++            object.__setattr__(self, "_next_layer", next_layer)
+
+     def refresh_mhc_norm_weight_cache(self):
+         super().refresh_mhc_norm_weight_cache()
 diff --git a/python/sglang/srt/models/qwen2_moe.py b/python/sglang/srt/models/qwen2_moe.py
 index a947a46..e756668 100644
 --- a/python/sglang/srt/models/qwen2_moe.py

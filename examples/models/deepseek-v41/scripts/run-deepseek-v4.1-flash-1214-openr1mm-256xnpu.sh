@@ -116,6 +116,9 @@ SGL_ARGS=(
     --sglang-device npu
     --rollout-num-gpus-per-engine 32
     --sglang-ep-size 32
+    --sglang-moe-a2a-backend ascend_ops
+    --sglang-attn-dp-size 4
+    --sglang-chunked-prefill-size 16384
     --sglang-cuda-graph-backend-decode full
     --sglang-cuda-graph-backend-prefill disabled
     --sglang-router-policy round_robin
@@ -138,29 +141,21 @@ if [[ -n "${DSPARK_DRAFT_MODEL:-}" ]]; then
         --sglang-speculative-draft-kv-cache-dtype bf16
         --sglang-speculative-num-draft-tokens 6
         --sglang-speculative-dspark-block-size 5
-        --sglang-attn-dp-size 32
         --sglang-enable-dp-lm-head
-        --sglang-moe-a2a-backend deepep
-        --sglang-deepep-mode auto
-        --sglang-deepep-dispatcher-output-dtype bf16
         --sglang-page-size 128
-        --sglang-cuda-graph-max-bs-decode 1
-        --sglang-cuda-graph-bs-decode 1
+        --sglang-cuda-graph-max-bs-decode 8
+        --sglang-cuda-graph-bs-decode 4 8
         --sglang-server-concurrency 32
         --sglang-max-running-requests 32
-        --sglang-chunked-prefill-size 32768
-        --sglang-max-prefill-tokens 32768
+        --sglang-max-prefill-tokens 16384
         --sglang-mem-fraction-static 0.88
     )
 else
     SGL_ARGS+=(
-        --sglang-moe-a2a-backend ascend_ops
-        --sglang-attn-dp-size 4
         --sglang-cuda-graph-max-bs-decode 16
         --sglang-cuda-graph-bs-decode 8 16
         --sglang-server-concurrency 64
         --sglang-max-running-requests 64
-        --sglang-chunked-prefill-size 16384
         --sglang-mem-fraction-static 0.85
     )
 fi
@@ -266,6 +261,7 @@ for source in (os.environ, env, custom_env):
             rollout_env[name] = value
 # Expandable segments bypass memory saver on 910C. Inference must release weights before training.
 rollout_env.update(
+    ASCEND_USE_FIA="1",
     PYTORCH_NPU_ALLOC_CONF="expandable_segments:False",
     SGLANG_SKIP_FREEZE_GC="1",
     SGL_KERNEL_NPU_SKIP_STANDARD_OPP="0",
@@ -280,12 +276,6 @@ if "--sglang-speculative-dspark-block-size" in sys.argv[1:]:
         SGLANG_ENABLE_OVERLAP_PLAN_STREAM="1",
         SGLANG_RAGGED_VERIFY_MODE="static",
         SGLANG_DSPARK_NVLINK_VOCAB_GATHER="0",
-        DEEP_NORMAL_MODE_USE_INT8_QUANT="0",
-        DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ="1",
-        DEEPEP_NORMAL_LONG_SEQ_ROUND="16",
-        DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS="2048",
-        SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK="100",
-        DEEPEP_HCCL_BUFFSIZE="2048",
     )
 if "--use-shard-p2p-weight-sync" in sys.argv[1:]:
     # Only actors write remote shards. Rollout keeps a single HIXL channel for the receiver.
@@ -333,6 +323,7 @@ workers = {
     # Limit the default per-group buffer, preserving the separate MoE budget.
     "HCCL_BUFFSIZE": "32",
     "DEEPEP_HCCL_BUFFSIZE": "512",
+    # Attention TP 8 splits each DP group’s 8 × 6 verification rows across the EP ranks.
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "16",
     "RELAX_FSDPTURBO_WEIGHT_SWITCH_TIMING": "1",
     # Keep the same contiguous BF16 expert layout for native and direct updates.

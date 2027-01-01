@@ -29,7 +29,7 @@ Run the [OpenR1MM recipe](../../examples/models/deepseek-v41/scripts/run-deepsee
 
 Mount the composite 1214 BF16 checkpoint and the OpenR1MM `stratified-eval128-v1` directory at the same paths on all 16 hosts. Both `train.parquet` and `eval.parquet` need `prompt`, `image` and `label` columns. The [reward function](../../examples/models/deepseek-v41/rewards/openr1mm.py) compares the generated answer with `label`. Keep the 128 evaluation prompts out of training.
 
-For DSpark, mount a BF16 1214 checkpoint with the three draft stages and Markov head on every host. Set `DSPARK_DRAFT_MODEL` to that directory. It can be the same as `MODEL_DIR` if the composite checkpoint includes the draft. The actor and policy engines both load `MODEL_DIR`. Only the policy engine shares its input embedding and output head with the draft. The draft stages stay frozen.
+Set `DSPARK_DRAFT_MODEL` to the BF16 1214 checkpoint containing the three draft stages and Markov head. Use `MODEL_DIR` if it already includes them. To skip scanning unrelated shards, you can supply a directory with just the `mtp.*` shards, a matching safetensors index, and the original configuration and tokenizer. Mount it at the same path on every host. The draft stages stay frozen and share the policy engine's input embedding and output head.
 
 ```bash
 cd /root/Relax
@@ -38,23 +38,21 @@ export DSPARK_DRAFT_MODEL=/path/to/1214-bf16-with-draft
 export GLOO_SOCKET_IFNAME="${TRAIN_INTERFACE:?Set TRAIN_INTERFACE}"
 export RAY_JOBS_ADDRESS=http://127.0.0.1:8265
 script=examples/models/deepseek-v41/scripts/run-deepseek-v4.1-flash-1214-openr1mm-256xnpu.sh
-sync_args=(--use-shard-p2p-weight-sync --shard-p2p-staging-buffer-size 128)
-DRY_RUN=1 bash "$script" "${sync_args[@]}"
+DRY_RUN=1 bash "$script"
 ```
 
-Run four updates to check Shard P2P against native loading at initialization and after the first optimizer step. Once both checks pass, start the 200-update run on fresh engines. It evaluates the initial policy before sampling training replies. For native shared-memory sync, omit the Shard P2P flags and the consistency check.
+The default sync path transfers weights through host shared memory. Run four updates and confirm each new policy version reaches the engines before starting the 200-update run. The longer run evaluates the initial policy before training. See [Save and resume](#save-and-resume) to enable checkpoints.
 
 ```bash
-NUM_STEPS=4 bash "$script" --skip-eval-before-train "${sync_args[@]}" --check-shard-p2p-weight-consistency
-
-NUM_STEPS=200 bash "$script" "${sync_args[@]}"
+NUM_STEPS=4 bash "$script" --skip-eval-before-train
+NUM_STEPS=200 bash "$script"
 ```
 
 The [GRPO configuration](deepseek_v41_flash_grpo.yaml) samples eight replies per prompt for 64 prompts per update (GBS 512). Each sequence allows 2,048 prompt tokens and 6,144 response tokens. Every ten updates the engines answer each holdout prompt once at temperature zero.
 
 | Phase   | Settings                                                                                                                                                                                                                                                                    |
 | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Rollout | Eight engines with 32 ranks each and EP 32. DSpark uses attention DP 32, a replicated output head, BF16 DeepEP and one request per decode graph on each attention rank. Each step verifies up to five draft tokens alongside the current token.                             |
+| Rollout | Eight engines with TP 32, EP 32, attention DP 4 and `ascend_ops`. DSpark runs up to 32 requests per engine with decode graphs for 4 and 8 requests per attention group. Each step verifies up to five draft tokens alongside the current token.                             |
 | Actor   | TP 1, KV CP 2, EP 32, FSDP 64, expert FSDP 8 and vocabulary parallelism 128. Each of the 128 data groups receives four replies. Dynamic batching uses 4,096 tokens per KV rank. The actor replays the six expert IDs per token from all 40 layers for scoring and training. |
 | Memory  | The actor and rollout engines share the devices in separate phases. FSDP offloads shards to the host and uses fused CPU AdamW. Keep the engine CPU backup enabled so frozen weights survive offload.                                                                        |
 
@@ -68,11 +66,7 @@ The actor and policy engines must load the same checkpoint directory. Symlinks t
 
 With rollout offload and `--sglang-config`, every policy engine must report `enable_weights_cpu_backup=true` after group overrides. A missing or disabled backup stops the first sync before generation pauses.
 
-The recipe sets `SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1` on both sides so both sync paths use contiguous BF16 expert weights in ND format. Shard P2P requires HIXL and uses the native loader for parameters that need packing or conversion, including mHC, compressor and normalization weights. The consistency check clears only the parameters written by the native loader. Frozen weights stay at their original checkpoint values.
-
-The script sets `RELAX_SHARD_P2P_HIXL_MAX_ACTIVE_CHANNELS=1` only in rollout workers when Shard P2P is enabled. The engines receive remote writes and broadcast the shards across replicas. Limiting HIXL stream use on the receivers leaves room for decode graphs. Keep the actor setting unset. Each actor can write to multiple peers and needs a transfer slot per peer.
-
-Look for `Shard P2P mode=unified` and `transport=hixl scatter=triton` in the logs. The reported `direct_pct` divides direct bytes by all registered parameter bytes in one replica, including frozen weights. With the consistency check enabled, expect two `consistency_check PASSED` messages with `mismatches=0`. The first compares the initial weights with native loading. The second checks the first updated policy. Exclude both audits and graph capture from steady-state timing.
+The recipe sets `SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1` on both sides so both sync paths use contiguous BF16 expert weights in ND format. For the default path, look for `weight sync v1 done` with the IPC chunk count before the first rollout. Check that the version advances after each update.
 
 Verify that the optimizer completes each step and the next rollout uses the updated weights. Compare training reward and holdout accuracy separately. `train_rollout_logprob_abs_diff` measures the mean absolute difference between actor and rollout log probabilities over the same valid response tokens. For end-to-end throughput, divide total response tokens by the elapsed time for those updates and by 128 physical cards. Report evaluation time separately.
 
@@ -80,13 +74,28 @@ Both routed and shared experts clip BF16 projections before SiLU when the model 
 
 The managed engines share a job-scoped admin key. To supply your own, mount the same non-empty file with mode `0600` on every host and set `FSDPTURBO_ADMIN_KEY_FILE` to its path. An explicit path must resolve to a private file.
 
+### Optional Shard P2P
+
+On hosts with HIXL support, validate the direct path on fresh engines before using it for a longer run. If HIXL cannot reserve its virtual address range, use the default shared-memory path.
+
+```bash
+sync_args=(--use-shard-p2p-weight-sync --shard-p2p-staging-buffer-size 128)
+NUM_STEPS=4 bash "$script" --skip-eval-before-train "${sync_args[@]}" --check-shard-p2p-weight-consistency
+```
+
+Shard P2P uses the native loader for parameters that need packing or conversion, including mHC, compressor and normalization weights. The consistency check clears only the parameters written by the native loader. Frozen weights stay at their original checkpoint values.
+
+The script sets `RELAX_SHARD_P2P_HIXL_MAX_ACTIVE_CHANNELS=1` only in rollout workers when Shard P2P is enabled. The engines receive remote writes and broadcast the shards across replicas. Limiting HIXL stream use on the receivers leaves room for decode graphs. Keep the actor setting unset. Each actor can write to multiple peers and needs a transfer slot per peer.
+
+Look for `Shard P2P mode=unified` and `transport=hixl scatter=triton` in the logs. The reported `direct_pct` divides direct bytes by all registered parameter bytes in one replica, including frozen weights. With the consistency check enabled, expect two `consistency_check PASSED` messages with `mismatches=0`. The first compares the initial weights with native loading. The second checks the first updated policy. Exclude both audits and graph capture from steady-state timing.
+
 ### Save and resume
 
 Checkpoints are disabled by default. Set `SAVE_DIR` to a shared directory and choose a fresh `EXP_NAME` to enable them. The script retains one actor checkpoint and needs room for two during publication. The example saves every ten updates.
 
 ```bash
 export SAVE_DIR=/path/to/checkpoints EXP_NAME=openr1mm-1214 SAVE_INTERVAL=10
-NUM_STEPS=200 bash "$script" "${sync_args[@]}"
+NUM_STEPS=200 bash "$script"
 ```
 
 After an interruption, keep the same model, data, parallelism, frozen parameters and save settings. Freezing a previously trained layer on resume leaves the policy engine at its original HF weights for that layer. The actor restores its trained weights from the checkpoint.
@@ -94,18 +103,18 @@ After an interruption, keep the same model, data, parallelism, frozen parameters
 The saved iteration must contain `v41-frozen-base.json`. Turbo checks the contents of the vision tower, aligner, image markers, router, Indexer and host Engram tables against this record before restoring the actor. Keep the original BF16 directory immutable.
 
 ```bash
-LOAD_PATH="$SAVE_DIR/$EXP_NAME" NUM_STEPS=200 bash "$script" "${sync_args[@]}"
+LOAD_PATH="$SAVE_DIR/$EXP_NAME" NUM_STEPS=200 bash "$script"
 ```
 
 To resume a specific step, set `LOAD_PATH` to the published step directory or a symlink to it and use a fresh `EXP_NAME`. Keep the matching `dataset/global_dataset_state_dict_<step>.pt` under the original experiment root. A step directory cannot serve as the save root.
 
 ### Compare rollout settings
 
-Use `RELAX_ROLLOUT_EXTRA_ENV_VARS` for comma-separated `NAME=value` pairs that apply only to inference. Ray runtime settings take precedence over shell settings. The recipe keeps its required allocator, garbage collection and operator settings, plus the HIXL channel limit when Shard P2P is enabled.
+Use `RELAX_ROLLOUT_EXTRA_ENV_VARS` for comma-separated `NAME=value` pairs that apply only to inference. Ray runtime settings take precedence over shell settings. The recipe keeps its allocator, garbage collection and operator settings, including `ASCEND_USE_FIA=1` for sliding-window attention. It limits HIXL channels when Shard P2P is enabled.
 
-To run standard SGLang decoding without a draft, unset `DSPARK_DRAFT_MODEL`. This uses attention DP 4, `ascend_ops`, and decode graph sizes 8 and 16. Keep the dataset, initial checkpoint, sampling settings and weight sync fixed. The engine layouts and concurrency also change, so compare end-to-end performance separately from the draft acceptance rate.
+To run standard SGLang decoding without a draft, unset `DSPARK_DRAFT_MODEL`. This keeps the same parallel layout and raises concurrency to 64 requests per engine with decode graph sizes 8 and 16. Keep the dataset, initial checkpoint, sampling settings and weight sync fixed. Compare updates 3 and 4 after two warmup updates. Report response throughput and draft acceptance separately.
 
 ```bash
-DSPARK_DRAFT_MODEL= NUM_STEPS=4 bash "$script" --skip-eval-before-train "${sync_args[@]}"
-NUM_STEPS=4 bash "$script" --skip-eval-before-train "${sync_args[@]}"
+SAVE_DIR= LOAD_PATH= NUM_STEPS=4 bash "$script" --skip-eval-before-train
+SAVE_DIR= LOAD_PATH= NUM_STEPS=4 DSPARK_DRAFT_MODEL= bash "$script" --skip-eval-before-train
 ```
