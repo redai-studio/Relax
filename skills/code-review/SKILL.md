@@ -20,7 +20,9 @@ Read the applicable repository instructions, including `AGENTS.md`, for project 
 
 ## Evidence and Judgment
 
-- Investigate candidates through callers, contracts, tests, and prior behavior; try to disprove a finding before reporting it. Identify a reachable failure or concrete maintenance burden, not merely a pattern that could be problematic elsewhere.
+- **Is this a problem Relax needs to solve?** Treat each suspected defect as a hypothesis, including prior human or AI feedback. Before building a reproducer, try to disprove it. Trace real callers, configuration constraints, lifecycle rules, and existing safeguards. Check what the original requirements and design promise at the affected boundary, using prior behavior and tests as evidence.
+- **What does the reproduction prove?** A test can fail consistently on mocked or synthetic data while assuming an impossible state or behavior Relax never promised. If a mock bypasses a safeguard, check whether a real path can bypass it too. Drop unreachable scenarios and unsupported expectations without requesting guards, compatibility branches, or tests that would turn them into requirements.
+- **Is action warranted?** Identify who is affected, how likely and widespread the impact is, and what actually goes wrong or becomes harder to maintain. Assess rare but severe consequences separately. Omit concerns with no concrete impact. Even for a real defect, recommend a fix only when its benefit justifies the added state, branches, cognitive load, and regression risk across the affected design.
 - Each finding needs a code location, the relevant requirement or contract, a trigger or concrete impact, and a minimal next action. Cite the rule when it is the basis of the finding; missing information is a question or validation gap, not proof of a defect.
 - All checklist patterns and examples are investigation prompts, including SOLID heuristics. A keyword, function length, or repetition count alone is not a finding. Accept an equally sound alternative supported by the requirements; do not require an abstraction, fallback, cache, or test solely to satisfy a checklist.
 - Focus on issues introduced or worsened by the change. Separate relevant pre-existing issues from the PR verdict; avoid unrelated cleanup and repeat reports of formatting already enforced by CI.
@@ -57,6 +59,12 @@ Apply these checks to every review and to all suggested fixes:
 ## Review Lenses
 
 Load [development checks](references/development-checklist.md) first to establish necessity and user contracts, then the separate, unchanged [SOLID checklist](references/solid-checklist.md) for architecture prompts. A proposed refactor needs a concrete benefit and a minimal safe change; use an incremental plan when needed.
+
+### Cognitive Load
+
+Trace one affected task as an experienced engineer new to Relax. Can they tell where to change the behavior, who owns the state, and which assumptions must hold? Look for inconsistent names, layers that obscure decisions, or ordering rules that callers must piece together across files.
+
+For each concern, show what a maintainer could reasonably miss and suggest the smallest simplification that preserves the contract. For example, if `step` means a rollout in one module and an optimizer update in another, show where a caller could use the wrong counter and suggest naming the units at that boundary. Keep indirection that isolates a real backend difference.
 
 ### Framework Architecture
 
