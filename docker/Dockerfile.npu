@@ -24,7 +24,7 @@ ARG NO_PROXY
 ARG SOC_VERSION_FOR_SGL_BUILD="Ascend910_9392"
 ARG TRANSFORMERS_VERSION=5.26.0
 ARG PIP_INDEX_URL="https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple"
-ARG BASE_IMAGE=quay.io/ascend/cann:9.3.0-a3-ubuntu22.04-py3.12@sha256:5a90e15bc924108a79508de80767cfe107fd12d30448cf00c6aef47e74293d9a
+ARG BASE_IMAGE=quay.io/ascend/cann:9.3.0-a3-ubuntu22.04-py3.12
 FROM ${BASE_IMAGE} AS base
 SHELL ["/bin/bash", "-c"]
 
@@ -161,10 +161,10 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
 
 FROM op_build AS hyper_multicore_builder
 ARG HYPER_MULTICORE_REPO=https://github.com/mindspore-ai/hyper-multicore.git
-ARG HYPER_MULTICORE_COMMIT=1065f23ed66929b45baa8c2de3168cd825862b35
+ARG HYPER_MULTICORE_COMMIT=2ebbd58db1bdfc57012664342e118b24ad0ea082
 COPY docker/npu_patch/hyper-multicore.patch /tmp/hyper-multicore.patch
 # HyperMulticore provides the native MegaMoE kernels for training.
-# Reset events before the SHMEM host barrier and let CANN register mHC tiling functions.
+# The ready-state reset must complete on device before peers can signal each other.
 # Keep Git LFS pointers in the locked native dependency archives.
 RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && \

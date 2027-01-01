@@ -2,7 +2,7 @@
 
 Use the same [910C image](../../docker/Dockerfile.npu) on all 16 Ray hosts in one supernode. Each host exposes eight physical cards as 16 logical NPUs.
 
-Build the image from this revision. The [HyperMulticore patch](../../docker/npu_patch/hyper-multicore.patch) leaves mHC tiling registration to CANN. An older wheel can register the same functions twice and produce non-finite values.
+Build the image from this revision. The pinned [HyperMulticore revision](https://github.com/mindspore-ai/hyper-multicore/commit/2ebbd58db1bdfc57012664342e118b24ad0ea082) leaves mHC tiling registration to CANN. An older wheel can register the same functions twice and produce non-finite values.
 
 Use the matching Relax checkout at `/root/Relax` on every host. Mount it there if the image does not include Relax. Mounting the checkout alone does not update the installed wheels.
 
