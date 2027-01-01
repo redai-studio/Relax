@@ -151,30 +151,48 @@ print(json.dumps({"runtime_env": json.loads(sys.argv[1]), "argv": sys.argv[2:]},
 PY
 }
 
-_ray_submit_uses_shlex_join() {
+# Return codes: 0 = shlex.join (Ray >= 2.56), 1 = subprocess.list2cmdline (Ray <= 2.55), 2 = probe failed.
+_detect_ray_submit_serializer() {
     local ray_bin=${RELAX_REAL_RAY:-$(command -v ray 2>/dev/null || true)}
     local ray_shebang=""
     if [[ -r $ray_bin ]]; then
         ray_shebang=$(head -n 1 "$ray_bin" | sed -n 's/^#![[:space:]]*//p')
     fi
-    local py_cmd=(python3)
+    local py_cmd=(python3) candidate=""
     if [[ $ray_shebang == "/usr/bin/env "* ]]; then
         # shellcheck disable=SC2206
-        py_cmd=(${ray_shebang#/usr/bin/env })
-    elif [[ -n $ray_shebang && -x ${ray_shebang%% *} ]]; then
-        py_cmd=("${ray_shebang%% *}")
+        local env_tokens=(${ray_shebang#/usr/bin/env })
+        for candidate in "${env_tokens[@]}"; do
+            [[ $candidate == -* ]] && continue
+            if [[ $(basename -- "$candidate") == *python* ]]; then
+                py_cmd=("$candidate")
+            fi
+            break
+        done
+    elif [[ -n $ray_shebang ]]; then
+        candidate=${ray_shebang%% *}
+        if [[ -x $candidate && $(basename -- "$candidate") == *python* ]]; then
+            py_cmd=("$candidate")
+        fi
     fi
-    "${py_cmd[@]}" - <<'PY' 2>/dev/null
+    "${py_cmd[@]}" - <<'PY'
 import inspect
 import sys
 
 try:
     from ray.dashboard.modules.job import cli
-except Exception:
-    sys.exit(1)
+    target = getattr(cli.submit, "callback", cli.submit)
+    src = inspect.getsource(target)
+except Exception as exc:
+    print(f"ERROR: failed to inspect ray.dashboard.modules.job.cli.submit: {exc}", file=sys.stderr)
+    sys.exit(2)
 
-target = getattr(cli.submit, "callback", cli.submit)
-sys.exit(0 if "shlex.join" in inspect.getsource(target) else 1)
+if "shlex.join" in src:
+    sys.exit(0)
+if "list2cmdline" in src:
+    sys.exit(1)
+print("ERROR: unrecognized Ray job submit entrypoint serializer (expected shlex.join or list2cmdline)", file=sys.stderr)
+sys.exit(2)
 PY
 }
 
@@ -240,15 +258,24 @@ submit_910c_job() {
     if [[ ${RAY_NO_WAIT:-0} == 1 ]]; then ray_args+=(--no-wait); fi
     # Ray >= 2.56 uses shlex.join(entrypoint) on POSIX; pass argv raw to avoid double quoting.
     # Ray <= 2.55 uses subprocess.list2cmdline(entrypoint), leaving unquoted shell metacharacters exposed.
+    local ray_serializer_rc=0
+    _detect_ray_submit_serializer || ray_serializer_rc=$?
     local ray_train_args=() arg
-    if _ray_submit_uses_shlex_join; then
-        ray_train_args=("$@")
-    else
-        for arg in "$@"; do
-            _quote_arg_for_ray_list2cmdline "$arg"
-            ray_train_args+=("$REPLY")
-        done
-    fi
+    case $ray_serializer_rc in
+        0)
+            ray_train_args=("$@")
+            ;;
+        1)
+            for arg in "$@"; do
+                _quote_arg_for_ray_list2cmdline "$arg"
+                ray_train_args+=("$REPLY")
+            done
+            ;;
+        *)
+            echo "ERROR: aborting ray job submit because Ray CLI entrypoint serializer could not be determined." >&2
+            return 2
+            ;;
+    esac
     ray job submit "${ray_args[@]}" -- python3 -m relax.entrypoints.train "${ray_train_args[@]}" \
         2>&1 | tee "$log_dir/$EXP_NAME-$(date +%Y%m%d-%H%M%S).log"
 }

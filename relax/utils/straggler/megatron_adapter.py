@@ -17,7 +17,7 @@ from relax.utils.straggler.core.timers import EventSink, StragglerTimers
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
 
 # The Megatron timers of ``dp_grad_sync``, in the order finalize_model_grads
@@ -174,7 +174,10 @@ def is_metrics_primary_rank() -> bool:
 
 
 def interleaved_schedule_table(
-    model: Sequence[Any], num_microbatches: int | Sequence[int], forward_only: bool
+    model: Sequence[Any],
+    num_microbatches: int | Sequence[int],
+    forward_only: bool,
+    group_size_fn: Callable[[Any, int], int] | None = None,
 ) -> Sequence[tuple[int, int]]:
     """Megatron's interleaved schedule table for the forward-backward calls of
     ``num_microbatches`` (one count per call), joined in call order with each
@@ -188,8 +191,6 @@ def interleaved_schedule_table(
     from megatron.core.pipeline_parallel.schedules import get_schedule_table
     from megatron.core.utils import get_model_config
 
-    from relax.backends.megatron.vpp import min_vp_group_size
-
     config = get_model_config(model[0])
     if config.overlap_moe_expert_parallel_comm and not forward_only:
         return ()
@@ -198,9 +199,7 @@ def interleaved_schedule_table(
     offset = 0
     for count in calls:
         group_size = (
-            min_vp_group_size(config, count)
-            if getattr(config, "relax_min_vp_group", False) is True
-            else config.microbatch_group_size_per_vp_stage
+            group_size_fn(config, count) if group_size_fn is not None else config.microbatch_group_size_per_vp_stage
         )
         table += [
             (offset + micro_batch, chunk) for micro_batch, chunk in get_schedule_table(count, len(model), group_size)

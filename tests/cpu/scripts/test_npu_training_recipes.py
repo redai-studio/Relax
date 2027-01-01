@@ -988,3 +988,45 @@ def test_submit_910c_job_ray_entrypoint_quoting_roundtrip(tmp_path, ray_serializ
             subprocess.run([shell, "-c", shell_cmd], cwd=tmp_path, check=True, capture_output=True, text=True).stdout
         )
         assert parsed == test_args
+
+
+def test_submit_910c_job_fails_loudly_on_unrecognized_ray_serializer(tmp_path):
+    """Verify submit_910c_job aborts with diagnostics instead of silently falling back when Ray probing fails."""
+    helper = ROOT / "scripts/entrypoint/runtime-env-npu.sh"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    # Non-Python bash shim must fall back to python3 rather than executing Python code with /bin/bash.
+    (bin_dir / "ray").write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+    (bin_dir / "ray").chmod(0o755)
+    stub_pkg = tmp_path / "stub_bad_ray" / "ray" / "dashboard" / "modules" / "job"
+    stub_pkg.mkdir(parents=True)
+    for parent in (
+        tmp_path / "stub_bad_ray" / "ray",
+        tmp_path / "stub_bad_ray" / "ray" / "dashboard",
+        tmp_path / "stub_bad_ray" / "ray" / "dashboard" / "modules",
+        stub_pkg,
+    ):
+        (parent / "__init__.py").write_text("", encoding="utf-8")
+    (stub_pkg / "cli.py").write_text("def submit(entrypoint):\n    return ' '.join(entrypoint)\n", encoding="utf-8")
+
+    submit_cmd = (
+        f'source "{helper}"; '
+        "extra_env=(RELAX_SELECTIVE_LOGITS); "
+        'export EXP_NAME=test-fail SAVE_DIR="$PWD" LOG_DIR="$PWD/logs" HOST_IP=127.0.0.1; '
+        'submit_910c_job submit http://127.0.0.1:8265 extra_env --hybrid-layer-pattern "****|****"'
+    )
+    res = subprocess.run(
+        ["bash", "-c", submit_cmd],
+        env={
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "PYTHONPATH": str(tmp_path / "stub_bad_ray"),
+        },
+        cwd=tmp_path,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode == 2
+    assert "unrecognized Ray job submit entrypoint serializer" in res.stderr
+    assert "aborting ray job submit" in res.stderr

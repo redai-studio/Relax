@@ -123,6 +123,7 @@ def test_set_min_vp_group_selects_minimal_valid_group():
 
 def test_straggler_interleaved_schedule_uses_per_call_min_vp_group(monkeypatch):
     from relax.utils.straggler.megatron_adapter import interleaved_schedule_table
+    from relax.utils.straggler.relax_integration import _schedule_vp_group_size
 
     seen_calls: list[tuple[int, int, int]] = []
     schedules_mod = types.ModuleType("megatron.core.pipeline_parallel.schedules")
@@ -148,7 +149,9 @@ def test_straggler_interleaved_schedule_uses_per_call_min_vp_group(monkeypatch):
     monkeypatch.setitem(sys.modules, "megatron.core.pipeline_parallel.schedules", schedules_mod)
     monkeypatch.setitem(sys.modules, "megatron.core.utils", utils_mod)
 
-    table = interleaved_schedule_table([object(), object()], [5, 6], forward_only=True)
+    table = interleaved_schedule_table(
+        [object(), object()], [5, 6], forward_only=True, group_size_fn=_schedule_vp_group_size
+    )
     assert table == [(0, 0), (5, 0)]
     assert seen_calls == [(5, 2, 5), (6, 2, 6)]
 
