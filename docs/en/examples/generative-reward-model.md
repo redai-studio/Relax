@@ -300,7 +300,7 @@ python3 relax/entrypoints/train.py \
     --rm-type dapo-genrm
 ```
 
-## Multi-Instance GenRM (multiple judge models behind one service)
+## Multi-Instance GenRM (multiple judge models behind one service) {#multi-instance-genrm}
 
 Everything above deploys a single judge model. `--genrm-instances` lets **one GenRM Serve deployment host several independent judge models at once** — different sizes, different checkpoints, different scoring criteria — each addressed by a `route_key` string the caller supplies per request. The Serve deployment, HTTP route (`/genrm`), and health/metrics endpoints stay the same; only the request payload gains one field.
 
@@ -603,7 +603,7 @@ If GenRM engines fail to initialize:
 
 ### GenRM Always Returns 0
 
-The DAPO-GenRM reward function uses strict equality to parse responses — only an exact `"1"` string yields a positive score. If the GenRM model outputs anything else (e.g., `"1."`, `"Yes"`, or multi-line text), the score will be 0. Verify that the GenRM model and prompt template produce clean `"1"` / `"0"` outputs. If the judge is a reasoning-tuned model, check whether it is emitting a `<think>` trace before its verdict — see the "thinking mode" tip under [Multi-Instance GenRM](#multi-instance-genrm-multiple-judge-models-behind-one-service).
+The DAPO-GenRM reward function uses strict equality to parse responses — only an exact `"1"` string yields a positive score. If the GenRM model outputs anything else (e.g., `"1."`, `"Yes"`, or multi-line text), the score will be 0. Verify that the GenRM model and prompt template produce clean `"1"` / `"0"` outputs. If the judge is a reasoning-tuned model, check whether it is emitting a `<think>` trace before its verdict — see the "thinking mode" tip under [Multi-Instance GenRM](#multi-instance-genrm).
 
 ### `--genrm-instances`: "missing required key 'num_gpus'"
 

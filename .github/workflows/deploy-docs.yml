@@ -55,6 +55,16 @@ jobs:
           DOCS_BASE: ${{ github.event_name == 'pull_request' && '/' || '' }}
         run: npm run docs:build
 
+      - name: Check internal anchors with Lychee
+        if: github.event_name == 'pull_request'
+        uses: lycheeverse/lychee-action@v2.9.0
+        with:
+          args: >-
+            --offline --include-fragments --include '#.+' --no-progress
+            --root-dir "${{ github.workspace }}/docs/.vitepress/dist"
+            --index-files index.html --fallback-extensions html
+            'docs/.vitepress/dist/**/*.html'
+
       - name: Upload PR preview
         if: github.event_name == 'pull_request' && github.repository == 'redai-studio/Relax'
         uses: actions/upload-artifact@v7

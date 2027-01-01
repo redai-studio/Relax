@@ -314,7 +314,7 @@ During Direct Sync, `_is_weight_updating = True` is set to prevent concurrent we
 When weight sync fails, scaled-out engines will serve requests with stale weights. If strict weight consistency is required, you can mark them as unhealthy in the Router first, then mark them healthy after sync completes.
 :::
 
-### Weight Sync Precheck
+### Weight Sync Precheck {#weight-sync-precheck}
 
 In synchronous colocate, the default precheck uses the training sender GPU and all TP GPUs of each first-time candidate. It runs a small NCCL collective in subprocesses before the candidate joins an Actor FULL update. A failed candidate stays out of the Router. The existing `--no-scale-weight-sync-precheck` option skips this check.
 

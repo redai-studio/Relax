@@ -42,7 +42,7 @@ GenRM（生成式奖励模型）服务提供基于 LLM 的响应评估。它以 
 
 ### 多实例（`route_key`）
 
-一次 GenRM 部署可以同时托管多个独立的评判模型（用 `--genrm-instances` 配置），由请求体里的 `route_key` 字段选择具体调用哪一个。只有一个实例时可以省略 `route_key`，多个实例时需显式指定。配置格式、`/health` 与 `/metrics` 的按实例明细，以及 agentic 场景下按模块路由的写法，参见 [GenRM 示例 · 多实例 GenRM](/zh/examples/generative-reward-model#多实例-genrm一个服务托管多个评判模型)。
+一次 GenRM 部署可以同时托管多个独立的评判模型（用 `--genrm-instances` 配置），由请求体里的 `route_key` 字段选择具体调用哪一个。只有一个实例时可以省略 `route_key`，多个实例时需显式指定。配置格式、`/health` 与 `/metrics` 的按实例明细，以及 agentic 场景下按模块路由的写法，参见 [GenRM 示例 · 多实例 GenRM](/zh/examples/generative-reward-model#multi-instance-genrm)。
 
 ### 弹性副本
 

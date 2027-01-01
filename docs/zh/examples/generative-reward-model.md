@@ -299,7 +299,7 @@ python3 relax/entrypoints/train.py \
     --rm-type dapo-genrm
 ```
 
-## 多实例 GenRM（一个服务托管多个评判模型）
+## 多实例 GenRM（一个服务托管多个评判模型） {#multi-instance-genrm}
 
 以上内容都假设只部署一个评判模型。`--genrm-instances` 让**一个 GenRM Serve 部署同时托管多个独立的评判模型**——不同大小、不同 checkpoint、不同评分标准——每个由调用方在请求中传入的 `route_key` 字符串来选择。Serve 部署本身、HTTP 路由（`/genrm`）以及健康检查 / metrics 接口都不变，只是请求体多了一个字段。
 
@@ -602,7 +602,7 @@ print(response)  # "1" 或 "0"
 
 ### GenRM 始终返回 0
 
-DAPO-GenRM 奖励函数使用严格相等来解析响应 — 只有精确的 `"1"` 字符串才会产生正分。如果 GenRM 模型输出了其他内容（如 `"1."`、`"Yes"` 或多行文本），分数将为 0。请验证 GenRM 模型和 prompt 模板能产生干净的 `"1"` / `"0"` 输出。如果评判模型是推理增强模型，检查它是否在给结论前先输出了 `<think>` 思考轨迹——见 [多实例 GenRM](#多实例-genrm一个服务托管多个评判模型) 一节里的「思考模式」提示。
+DAPO-GenRM 奖励函数使用严格相等来解析响应 — 只有精确的 `"1"` 字符串才会产生正分。如果 GenRM 模型输出了其他内容（如 `"1."`、`"Yes"` 或多行文本），分数将为 0。请验证 GenRM 模型和 prompt 模板能产生干净的 `"1"` / `"0"` 输出。如果评判模型是推理增强模型，检查它是否在给结论前先输出了 `<think>` 思考轨迹——见 [多实例 GenRM](#multi-instance-genrm) 一节里的「思考模式」提示。
 
 ### `--genrm-instances`：报错 "missing required key 'num_gpus'"
 
