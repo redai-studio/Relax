@@ -225,3 +225,62 @@ class TestFallbackDegradations:
         assert all(isinstance(r, (int, float)) for r in rewards)
         assert rewards == [1.0, 0.0, 1.0, 0.0, 0.0]
         assert reward_registry.get_router_stats() == {("unknown", "mystery"): 1}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["dummy", "zero_fallback"])
+    @pytest.mark.parametrize(
+        ("evaluation", "reward_key", "eval_reward_key", "expected"),
+        [
+            (False, None, None, 0.0),
+            (False, None, "acc", 0.0),
+            (False, "score", "acc", {"score": 0.0}),
+            (True, None, None, 0.0),
+            (True, "score", None, {"score": 0.0}),
+            (True, "score", "score", {"score": 0.0}),
+            (True, None, "score", {"score": 0.0}),
+            (True, "score", "acc", {"score": 0.0, "acc": 0.0}),
+        ],
+    )
+    async def test_dummy_and_zero_fallback_respect_eval_reward_key(
+        self, path, evaluation, reward_key, eval_reward_key, expected
+    ):
+        if path == "dummy":
+            args = _make_args(rm_type="dummy", reward_key=reward_key, eval_reward_key=eval_reward_key)
+            sample = _make_sample("foo", "bar")
+        else:
+            args = _make_args(
+                rm_type="math",
+                rm_type_fallback="zero",
+                reward_key=reward_key,
+                eval_reward_key=eval_reward_key,
+            )
+            sample = _make_sample("foo", "bar", metadata={"rm_type": "mystery"})
+
+        reward = await async_rm(args, sample, evaluation=evaluation)
+        assert reward == expected
+        sample.reward = reward
+
+        active_key = (eval_reward_key if evaluation else None) or reward_key
+        if active_key:
+            assert sample.reward[active_key] == 0.0
+        if reward_key:
+            assert sample.get_reward_value(args) == 0.0
+
+    @pytest.mark.asyncio
+    async def test_eval_async_reward_without_evaluation_param_receives_no_extra_kwarg(self):
+        async def two_arg_async_rm(args, sample):
+            return {"acc": 1.0}
+
+        reward_registry.register_reward("two_arg_eval", two_arg_async_rm, mode="async")
+        args = _make_args(rm_type="two_arg_eval", reward_key="score", eval_reward_key="acc")
+        sample = _make_sample("foo", "bar")
+
+        assert await async_rm(args, sample, evaluation=True) == {"acc": 1.0}
+
+    @pytest.mark.asyncio
+    async def test_dummy_batched_eval_with_eval_reward_key_only(self):
+        args = _make_args(rm_type="dummy", reward_key=None, eval_reward_key="score")
+        sample = _make_sample("foo", "bar")
+
+        rewards = await batched_async_rm(args, [sample], evaluation=True)
+        assert rewards == [{"score": 0.0}]
