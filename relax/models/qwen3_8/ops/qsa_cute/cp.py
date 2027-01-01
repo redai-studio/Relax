@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+from functools import lru_cache
 from typing import Any
 
 import torch
@@ -15,6 +16,11 @@ from relax.models.qwen3_8.ops.qsa_cute.collectives import gather_sequence
 from relax.models.qwen3_8.ops.qsa_cute.layout import validate_bounds
 from relax.models.qwen3_8.ops.qsa_cute.profiling import profile_range
 from relax.models.qwen3_8.ops.qsa_cute.selector import select_ids
+
+
+@lru_cache
+def _selection_stream(device: torch.device) -> torch.cuda.Stream:
+    return torch.cuda.Stream(device=device)
 
 
 def selector_query_plan(
@@ -159,6 +165,16 @@ def forward(
         shard_ids = selected.new_full((padded_rows, self.block_topk), -1)
     # CPU segment lengths make the per-document slices static without reading GPU
     # offsets or synchronizing to discover this rank's document membership.
+    # The frozen DoSA search is local after the index-key gather. Enqueue it
+    # alongside QKV projection and the CP attention gather on the main stream.
+    stream = None
+    if (
+        q.is_cuda
+        and select_impl == "dosa-set"
+        and not ordinal
+        and Envs.RELAX_QWEN38_QSA_MIXED_LONG_BACKEND == "grouped_cp"
+    ):
+        stream = _selection_stream(q.device)
     offset = 0
     for document, (start, end) in enumerate(zip(bounds, bounds[1:])):
         rows = (end - start) // size
@@ -198,13 +214,14 @@ def forward(
                         size,
                     )
                 else:
-                    selected[offset : offset + rows] = select_ids(
-                        q[offset : offset + rows],
-                        pooled,
-                        local_positions,
-                        self.block_topk,
-                        impl=select_impl,
-                    )
+                    if stream is not None:
+                        stream.wait_stream(torch.cuda.current_stream(q.device))
+                        for tensor in (q, pooled, local_positions, selected):
+                            tensor.record_stream(stream)
+                    with torch.cuda.stream(stream):
+                        selected[offset : offset + rows] = select_ids(
+                            q[offset : offset + rows], pooled, local_positions, self.block_topk, impl=select_impl
+                        )
         offset += rows
     if shard_queries and padded_rows:
         with profile_range("selector/tp_ids_gather"):
@@ -224,6 +241,7 @@ def forward(
         _relax_qsa_mixed_bounds=bounds,
         _relax_qsa_query_positions=query_positions,
         _relax_qsa_key_reorder=reorder,
+        _relax_qsa_ids_ready=stream.record_event() if stream is not None else None,
     )
 
 
@@ -249,6 +267,9 @@ def core_forward(self: Any, query: Tensor, key: Tensor, value: Tensor, selection
         if not q.is_cuda:
             raise ValueError("Grouped CP requires CUDA tensors")
         validate_geometry("grouped", q.shape[2], k.shape[1], q.shape[3], k.shape[2])
+        ready = getattr(selection, "_relax_qsa_ids_ready", None)
+        if ready is not None:
+            ready.wait(torch.cuda.current_stream(q.device))
         with profile_range("attention/grouped_cp_routes"):
             indices = token_routes(selection, 1, q.shape[1], query_positions=selection._relax_qsa_query_positions)
         with profile_range("attention/grouped_cp"):
