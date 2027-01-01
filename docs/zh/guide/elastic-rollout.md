@@ -292,7 +292,7 @@ Direct Sync 期间会设置 `_is_weight_updating = True`，阻止并发的权重
 权重同步失败时，scaled-out 引擎将使用旧权重处理请求。如果对权重一致性要求严格，可以在 Router 中先标记为不健康，权重同步完成后再标记为健康。
 :::
 
-### 权重同步预检查（precheck）
+### 权重同步预检查（precheck） {#weight-sync-precheck}
 
 同步 colocate 默认对首次加入的候选执行预检查，使用训练发送端的 GPU 和候选的全部 TP GPU，在独立子进程中执行一次小型 NCCL collective。检查通过后，候选才可参加 Actor FULL。检查失败的候选不会进入 Router。可用现有 `--no-scale-weight-sync-precheck` 跳过检查。
 
