@@ -15246,6 +15246,73 @@ index 7e7b58c..c999430 100644
                          continue
                      bucket_state = state_dict[gbuf_idx][dtype][bucket_idx]
                      bucket_state = [
+diff --git a/megatron/core/transformer/moe/moe_utils.py b/megatron/core/transformer/moe/moe_utils.py
+--- a/megatron/core/transformer/moe/moe_utils.py
++++ b/megatron/core/transformer/moe/moe_utils.py
+@@ -800,6 +800,25 @@
+     return routing_map
+
+
++def _router_topk(
++    scores: torch.Tensor, k: int, *, sorted: bool = True, sparse: bool = False
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    from relax.utils.env import Envs
++
++    if (
++        Envs.RELAX_QWEN38_ROUTER_TOP8
++        and k == 8
++        and scores.is_cuda
++        and scores.dtype == torch.float32
++        and scores.shape[0] > 0
++        and scores.shape[1] in (256, 272)
++    ):
++        from relax.models.qwen3_8.ops.router_top8 import select_top8
++
++        return select_top8(scores, sorted=sorted, sparse=sparse)
++    return torch.topk(scores, k=k, dim=1, sorted=sorted)
++
++
+ def topk_routing_with_score_function(
+     logits: torch.Tensor,
+     topk: int,
+@@ -972,7 +991,7 @@
+             if Envs.RELAX_QWEN38_ROUTER_SORTED_REPLAY:
+                 from relax.models.qwen3_8.ops.router_sorted_replay import use_sorted_topk
+                 sort_topk = sort_topk or use_sorted_topk(logits, topk, use_pre_softmax, num_groups, group_topk, scaling_factor, score_function, expert_bias, fused, router_replay, dense_output, qb_histogram, qb_bin_bounds, topk_indices)
+-            return torch.topk(scores, k=topk, dim=1, sorted=sort_topk)
++            return _router_topk(scores, topk, sorted=sort_topk)
+
+     def compute_topk(scores, topk, num_groups=None, group_topk=None):
+         # Default behavior if no replay is active
+@@ -1134,7 +1153,7 @@
+     else:
+         scores = compute_normalized_router_scores(logits, score_function)
+
+-        _, top_indices = torch.topk(scores, k=topk, dim=1)
++        _, top_indices = _router_topk(scores, topk)
+         routing_map = torch.zeros_like(logits).int().scatter(1, top_indices, 1).bool()
+
+     # Apply padding mask to scores if provided
+diff --git a/megatron/core/transformer/moe/token_dispatcher.py b/megatron/core/transformer/moe/token_dispatcher.py
+--- a/megatron/core/transformer/moe/token_dispatcher.py
++++ b/megatron/core/transformer/moe/token_dispatcher.py
+@@ -42,6 +42,7 @@
+ )
+ from megatron.core.transformer.moe.moe_utils import (
+     ProcessGroupCollection,
++    _router_topk,
+     get_align_size_for_quantization,
+     get_capacity,
+     pad_routing_map,
+@@ -1666,7 +1667,7 @@
+         if routing_map.dtype == torch.bool:
+             routing_map = routing_map.reshape(num_tokens, self.num_experts)
+             # Convert the format of routing map from multihot to indices.
+-            self.token_probs, self.token_indices = torch.topk(probs, self.router_topk, dim=-1)
++            self.token_probs, self.token_indices = _router_topk(probs, self.router_topk, sparse=True)
+         else:
+             # Dense top-k indices (TE's fused router output) paired with the full-width
+             # [num_tokens, num_experts] probs; select the weights at those indices here.
 # END cu13
 # BEGIN blackwell
 diff --git a/megatron/core/transformer/moe/megakernel/mok/backend.py b/megatron/core/transformer/moe/megakernel/mok/backend.py
