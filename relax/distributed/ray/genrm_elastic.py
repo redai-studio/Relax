@@ -21,6 +21,7 @@ from relax.distributed.ray.rollout_scale_types import (
     normalize_engine_addr,
 )
 from relax.utils import scale_utils
+from relax.utils.http_utils import _wrap_ipv6
 from relax.utils.logging_utils import get_logger
 
 
@@ -235,7 +236,7 @@ class GenRMElasticPool:
                         "instance_id": self._extra[rank].instance_id
                         if rank in self._extra
                         else self._baseline_ids.get(rank),
-                        "url": f"http://{host}:{port}",
+                        "url": f"http://{_wrap_ipv6(host)}:{port}",
                         "status": "active",
                         "elastic": rank in self._extra,
                         "inflight": self._inflight[rank],
@@ -278,11 +279,15 @@ class GenRMElasticPool:
         replicas = self._retiring | self._extra if force else self._extra
         # Prefer an active replica if its address was reused after shutdown.
         ranks_by_address = {
-            f"{replica.endpoint[0]}:{replica.endpoint[1]}": rank
+            address: rank
             for rank, replica in replicas.items()
             if replica.endpoint is not None
+            for address in (
+                f"{replica.endpoint[0].strip('[]')}:{replica.endpoint[1]}",
+                f"{_wrap_ipv6(replica.endpoint[0])}:{replica.endpoint[1]}",
+            )
         }
-        return tuple(rank for address, rank in ranks_by_address.items() if address in addresses)
+        return tuple(dict.fromkeys(rank for address, rank in ranks_by_address.items() if address in addresses))
 
     def reserve(
         self,
