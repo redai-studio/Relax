@@ -2,18 +2,17 @@
 
 """Frozen-reference checksum, optimizer and sidecar tests."""
 
-import ast
 import json
-import os
-import types
 from argparse import Namespace
 from contextlib import nullcontext
-from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
+from relax.backends.megatron import actor as actor_module
+from relax.backends.megatron.actor import MegatronTrainRayActor
 from relax.backends.megatron.reference_integrity import (
     DPOReferenceIdentity,
     canonical_tensor_sha256,
@@ -21,8 +20,7 @@ from relax.backends.megatron.reference_integrity import (
     reference_identity_path,
     write_reference_identity,
 )
-from relax.engine.sft.runtime import is_dpo_mode
-from relax.utils.model_source import is_model_source_alias
+from relax.utils.timer import Timer
 from relax.utils.training import tensor_backuper
 
 
@@ -81,39 +79,10 @@ def test_reference_identity_reads_legacy_source_fields_and_upgrades_on_write(tmp
 
 
 @pytest.fixture
-def reference_actor_methods():
-    """Load the real lifecycle methods without importing the GPU actor
-    stack."""
-    from relax.backends.megatron import checkpoint as checkpoint_module
-
-    source = Path(__file__).resolve().parents[4] / "relax/backends/megatron/actor.py"
-    tree = ast.parse(source.read_text())
-    actor = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MegatronTrainRayActor")
-    method_names = {
-        "_flush_resident_sft_parameters",
-        "_switch_model",
-        "_is_standard_dpo",
-        "_assert_dpo_reference_identity",
-        "_rebuild_dpo_reference",
-        "save_model",
-    }
-    methods = [node for node in actor.body if isinstance(node, ast.FunctionDef) and node.name in method_names]
-    for method in methods:
-        method.decorator_list = []
-    namespace = {
-        "DPOReferenceIdentity": DPOReferenceIdentity,
-        "os": os,
-        "is_model_source_alias": is_model_source_alias,
-        "is_dpo_mode": is_dpo_mode,
-        "is_megatron_checkpoint": checkpoint_module.is_megatron_checkpoint,
-        "_checkpoint_iteration_dir": checkpoint_module._checkpoint_iteration_dir,
-        "canonical_tensor_sha256": canonical_tensor_sha256,
-        "reference_identity_path": reference_identity_path,
-        "write_reference_identity": write_reference_identity,
-        "device_utils": types.SimpleNamespace(maybe_backend_process_on_model_switch=lambda: None),
-    }
-    exec(compile(ast.Module(body=methods, type_ignores=[]), str(source), "exec"), namespace)
-    return type("ReferenceActor", (), {name: namespace[name] for name in method_names}), namespace
+def reference_actor(monkeypatch):
+    """Return a real MegatronTrainRayActor instance with device switching isolated."""
+    monkeypatch.setattr(actor_module.device_utils, "maybe_backend_process_on_model_switch", lambda: None)
+    return object.__new__(MegatronTrainRayActor)
 
 
 @pytest.mark.parametrize(
@@ -135,9 +104,9 @@ def reference_actor_methods():
     ],
 )
 def test_reference_rebuild_preserves_actor_and_optimizer(
-    monkeypatch, tmp_path, reference_actor_methods, source, ref_ckpt_step, outcome, schema_version
+    monkeypatch, tmp_path, reference_actor, source, ref_ckpt_step, outcome, schema_version
 ):
-    actor_type, namespace = reference_actor_methods
+    instance = reference_actor
     parameter = torch.nn.Parameter(torch.tensor([1.0]))
     optimizer = torch.optim.Adam([parameter], lr=0.1)
     parameter.square().sum().backward()
@@ -165,7 +134,6 @@ def test_reference_rebuild_preserves_actor_and_optimizer(
         (iteration_dir / "common.pt").write_bytes(b"reference checkpoint")
         if source == "iteration":
             reference_path = iteration_dir
-    instance = actor_type()
     instance.args = Namespace(
         load=str(tmp_path / "actor-checkpoint"),
         hf_checkpoint=str(reference_path),
@@ -213,8 +181,8 @@ def test_reference_rebuild_preserves_actor_and_optimizer(
         if outcome == "loader_failure":
             raise RuntimeError("injected loader failure")
 
-    namespace["load_checkpoint"] = load_reference
-    namespace["named_params_and_buffers"] = lambda *args, **kwargs: [("weight", parameter)]
+    monkeypatch.setattr(actor_module, "load_checkpoint", load_reference)
+    monkeypatch.setattr(actor_module, "named_params_and_buffers", lambda *args, **kwargs: [("weight", parameter)])
     optimizer_state_before = {name: value.clone() for name, value in optimizer.state[parameter].items()}
     errors = {
         "loader_failure": "injected loader failure",
@@ -251,8 +219,8 @@ def test_reference_rebuild_preserves_actor_and_optimizer(
         "release_with_step",
     ],
 )
-def test_reference_rebuild_rejects_missing_or_ambiguous_checkpoint(tmp_path, reference_actor_methods, source):
-    actor_type, namespace = reference_actor_methods
+def test_reference_rebuild_rejects_missing_or_ambiguous_checkpoint(monkeypatch, tmp_path, reference_actor, source):
+    instance = reference_actor
     reference_path = tmp_path / "reference"
     ref_ckpt_step = None
     error = "existing Hugging Face or Megatron checkpoint"
@@ -276,7 +244,6 @@ def test_reference_rebuild_rejects_missing_or_ambiguous_checkpoint(tmp_path, ref
         iteration_dir.mkdir()
         (iteration_dir / "common.pt").write_bytes(b"reference checkpoint")
         error = "Megatron cannot select this reference step"
-    instance = actor_type()
     instance.args = Namespace(
         load=str(tmp_path / "actor-checkpoint"),
         ckpt_step=123,
@@ -290,19 +257,26 @@ def test_reference_rebuild_rejects_missing_or_ambiguous_checkpoint(tmp_path, ref
     instance.model = [object()]
     instance._active_model_tag = "actor"
     instance.weights_backuper = Mock(backup_tags={"actor"})
-    namespace["load_checkpoint"] = Mock()
+    load_checkpoint = Mock()
+    monkeypatch.setattr(actor_module, "load_checkpoint", load_checkpoint)
 
     with pytest.raises(ValueError, match=error):
         instance._rebuild_dpo_reference(str(reference_path))
 
-    namespace["load_checkpoint"].assert_not_called()
+    load_checkpoint.assert_not_called()
     assert vars(instance.args) == original_args
     assert instance._active_model_tag == "actor"
 
 
-def test_save_model_persists_reference_identity(tmp_path, reference_actor_methods):
-    actor_type, namespace = reference_actor_methods
-    instance = actor_type()
+def test_save_model_persists_reference_identity(monkeypatch, tmp_path, reference_actor):
+    timing_state = Timer()
+    monkeypatch.setattr(timing_state, "timers", {})
+    monkeypatch.setattr(timing_state, "start_time", {})
+    monkeypatch.setattr(timing_state, "start_info", {})
+    monkeypatch.setattr(timing_state, "records", [])
+    timing_state.start("train_wait")
+
+    instance = reference_actor
     instance.args = Namespace(
         loss_type="dpo",
         dpo_reference_free=False,
@@ -317,16 +291,15 @@ def test_save_model_persists_reference_identity(tmp_path, reference_actor_method
     instance.model = [object()]
     instance.optimizer = instance.opt_param_scheduler = None
     instance._dpo_reference_identity = DPOReferenceIdentity(2, "a" * 64)
-    namespace.update(
-        dist=types.SimpleNamespace(get_rank=lambda **kwargs: 0, barrier=lambda **kwargs: None),
-        get_gloo_group=lambda: None,
-        rotate_ckpt=Mock(),
-        save=Mock(),
+    save_mock = Mock()
+    monkeypatch.setattr(
+        actor_module, "dist", SimpleNamespace(get_rank=lambda **kwargs: 0, barrier=lambda **kwargs: None)
     )
+    monkeypatch.setattr(actor_module, "get_gloo_group", lambda: None)
+    monkeypatch.setattr(actor_module, "rotate_ckpt", Mock())
+    monkeypatch.setattr(actor_module, "save", save_mock)
     instance.save_model(7)
-    namespace["save"].assert_called_once_with(
-        7, instance.model, None, None, lora_only=False, checkpointing_context=None
-    )
+    save_mock.assert_called_once_with(7, instance.model, None, None, lora_only=False, checkpointing_context=None)
     path = reference_identity_path(tmp_path, 7)
     assert read_reference_identity(path) == instance._dpo_reference_identity
     assert json.loads(path.read_text()) == {"schema_version": 2, "parameter_sha256": "a" * 64}
