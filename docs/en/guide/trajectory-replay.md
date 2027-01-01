@@ -102,6 +102,23 @@ bundle b-00001 — first divergent stage: advantage.estimate
           ...
 ```
 
+### Diagnostic reports and baseline gates
+
+`report` combines `validate` and `replay` into a deterministic diagnosis for a single bundle, a capture directory, or a `rank-*` cohort directory:
+
+```bash
+# Markdown summary (default) for a bundle, capture directory or cohort.
+python -m relax.tools.trajectory_replay report <bundle-or-dir> --format markdown
+
+# Self-contained offline HTML report with stage / category / sample filters.
+python -m relax.tools.trajectory_replay report <bundle-or-dir> --format html --output report.html
+
+# Compare candidate against a baseline and fail CI on new regressions or missing bundles.
+python -m relax.tools.trajectory_replay report <candidate> --baseline <baseline> --format json --fail-on-regression
+```
+
+Each diagnosis carries a verdict (`pass` / `fail` / `invalid` / `partial` / `unsupported`), classified failure categories, the first divergent stage, per-stage mismatch / non-finite / max-error summaries, and affected sample, semantic group, micro-batch and field counts. Directory reports include a cohort completeness table with expected, present and missing ranks. Incomplete cohorts and multi-rank bundles without the parent `COMPLETE` are reported as `partial` instead of crashing. `--baseline` matches bundles by relative path and classifies each as `added`, `removed`, `regression`, `fixed`, `changed` or `unchanged`; a pass-to-non-pass transition, a divergent stage moving earlier, or a removed bundle counts as a regression for `--fail-on-regression`. JSON output is sorted and deterministic for CI consumption; non-finite numbers are serialized as the strings `"NaN"`, `"Infinity"` and `"-Infinity"` so strict JSON parsers never see bare literals. `--fail-on-regression` also blocks when any baseline or candidate bundle is unavailable (`invalid` / `partial` / `unsupported`) or a cohort is incomplete, even if another failing bundle makes the aggregate verdict `fail`. Reports emit only bundle ids, hashes and numeric summaries; HTML output escapes all metadata, filters failing stages/categories/samples and loads no external assets. Without `--fail-on-regression`, `report` exits 0 after rendering even when the verdict is `fail` or `invalid`.
+
 ## Enabling production capture
 
 Capture is off by default and does not change training numerics. Turn it on with

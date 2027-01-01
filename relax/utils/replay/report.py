@@ -43,6 +43,8 @@ class StageResult:
     max_abs_error: float | None = None
     mismatch_count: int = 0
     non_finite_count: int = 0
+    affected_samples: dict[str, int] = field(default_factory=dict)
+    field_mismatches: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass

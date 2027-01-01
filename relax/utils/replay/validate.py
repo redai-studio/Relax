@@ -36,15 +36,15 @@ class ValidationResult:
         self.warnings.append(message)
 
 
-def validate_bundle(path: str | Path) -> ValidationResult:
-    """Validate format, integrity, safety and closure of a bundle."""
+def validate_bundle_with_loaded(path: str | Path) -> tuple[ValidationResult, LoadedBundle | None]:
+    """Validate a bundle and return the loaded bundle when reading succeeded."""
     result = ValidationResult(valid=True)
     _validate_unknown_fields(Path(path), result)
     try:
         bundle = BundleReader(path).load()
     except Exception as exc:  # surface every read failure as a validation error
         result.add_error(f"bundle read failed: {exc}")
-        return result
+        return result, None
 
     _validate_identity(bundle, result)
     _validate_sample_records(bundle, result)
@@ -52,6 +52,12 @@ def validate_bundle(path: str | Path) -> ValidationResult:
     _validate_numerics(bundle, result)
     _validate_closure(bundle, result)
     _validate_producer(bundle, result)
+    return result, bundle
+
+
+def validate_bundle(path: str | Path) -> ValidationResult:
+    """Validate format, integrity, safety and closure of a bundle."""
+    result, _bundle = validate_bundle_with_loaded(path)
     return result
 
 
