@@ -94,18 +94,16 @@ class TestDataSourceIntegration:
         assert source.spec_generations == [record]
         assert source.spec_info.spec_accept_token_num == 1
 
-    @pytest.mark.parametrize("streaming", [False, True])
-    def test_cursor_identity_checks_data_and_order_before_restoring(self, tmp_path, data_source_module, streaming):
-        from relax.engine.rollout.base_types import DatasetStateMismatchError
-
+    @pytest.fixture
+    def cursor_args(self, tmp_path):
         manifest = tmp_path / "prompts.jsonl"
         manifest.write_text("".join(json.dumps({"text": x}) + "\n" for x in ("A", "B", "C", "D")))
-        args = Namespace(
+        return Namespace(
             prompt_data=str(manifest),
             rollout_global_dataset=True,
             hf_checkpoint=None,
             dump_details=None,
-            use_streaming_dataset=streaming,
+            use_streaming_dataset=False,
             rollout_max_prompt_len=None,
             input_key="text",
             multimodal_keys=None,
@@ -130,6 +128,55 @@ class TestDataSourceIntegration:
             prefetch_max_cached=256,
             prefetch_num_workers=1,
         )
+
+    def test_eager_empty_slice_rejects_positive_requests(self, data_source_module, cursor_args):
+        cursor_args.prompt_data += "@[:0]"
+        source = data_source_module.RolloutDataSource(cursor_args)
+        assert source.get_samples(0) == []
+        with pytest.raises(ValueError, match="empty rollout dataset"):
+            source.get_samples(1)
+        assert source.epoch_id == source.sample_offset == 0
+
+    @pytest.mark.parametrize("shuffle", [False, True])
+    def test_eager_oversampling_fills_multiple_epochs_and_resumes(self, data_source_module, cursor_args, shuffle):
+        from relax.utils.data.data import Dataset
+
+        cursor_args.rollout_shuffle = shuffle
+        cursor_args.buffer_filter_path = None
+        source = data_source_module.RolloutDataSourceWithBuffer(cursor_args)
+        # Start one prompt before the boundary, then top up across two more epochs.
+        first = source.get_samples(3)
+        source.add_samples([first[0]])
+        groups = source.get_samples(11)
+        assert len(groups) == 11
+        assert groups[0] is first[0]
+        assert [g[0].group_index for g in groups[1:]] == list(range(3, 13))
+        assert [s.index for g in groups[1:] for s in g] == list(range(6, 26))
+
+        source.save(0)
+        resumed = data_source_module.RolloutDataSourceWithBuffer(cursor_args)
+        resumed.load(0)
+        tail = resumed.get_samples(3)
+        assert [g[0].group_index for g in tail] == [13, 14, 15]
+        prompts = [g[0].prompt for g in first + groups[1:] + tail]
+        reference = Dataset(cursor_args.prompt_data, None, None, None, seed=cursor_args.rollout_seed)
+        expected = []
+        for epoch_id in range(4):
+            if shuffle:
+                reference.shuffle(epoch_id)
+            expected.extend(sample.prompt for sample in reference.samples)
+        assert prompts == expected
+        assert (resumed.epoch_id, resumed.sample_offset) == (3, 4)
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    def test_cursor_identity_checks_data_and_order_before_restoring(
+        self, tmp_path, data_source_module, streaming, cursor_args
+    ):
+        from relax.engine.rollout.base_types import DatasetStateMismatchError
+
+        args = cursor_args
+        args.use_streaming_dataset = streaming
+        manifest = tmp_path / "prompts.jsonl"
         original = data_source_module.RolloutDataSource(args)
         original.get_samples(1)
         original.save(0)
