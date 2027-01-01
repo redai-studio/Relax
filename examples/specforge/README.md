@@ -181,7 +181,7 @@ QS raw 任务先执行 `prepare_data`，再把规范 JSONL 交给同一个示例
 | `training/`                            | 初始化 draft，生成各节点的训练配置，通过 torchrun 启动 SpecForge rank，导出 checkpoint |
 | `training/dspark_v4/`                  | DeepSeek-V4 官方权重初始化、格式转换和 bundle                                          |
 
-在 SpecForge 训练镜像中，从仓库根目录运行 CPU 测试。修改示例或其测试的 PR 会通过 [SpecForge 工作流](../../.github/workflows/specforge.yml) 在 CUDA 13 Hopper 派生镜像中运行同一套测试。
+在 SpecForge 训练镜像中，从仓库根目录运行 CPU 测试。对于目标分支为 `main` 或 `release/*` 的 PR，如果修改了 `examples/specforge/` 或 `tests/cpu/examples/specforge/`，[Unit Tests 工作流](../../.github/workflows/unittest.yml) 的 CPU 任务会基于 Relax 的 CUDA 13 Hopper 镜像构建独立的 SpecForge 镜像，并在其中运行同一套测试。手动触发该工作流时，勾选 `specforge` 也可以运行这一步。
 
 ```bash
 CUDA_VISIBLE_DEVICES="" python -m pytest -q -ra tests/cpu/examples/specforge
