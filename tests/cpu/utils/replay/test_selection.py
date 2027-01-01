@@ -30,6 +30,12 @@ def test_select_single_sample_closure(tmp_path):
     assert closure.group_ids == {"g-0"}
 
 
+def test_select_repeated_samples_preserves_first_occurrence(tmp_path):
+    _, index, _ = build_grpo_bundle(tmp_path / "b")
+    closure = expand_selection(index, sample_ids=["s-3", "s-1", "s-3"])
+    assert closure.sample_ids == ["s-3", "s-1", "s-0", "s-2"]
+
+
 def test_select_batch_closure(tmp_path):
     bundle, index, _ = build_grpo_bundle(tmp_path / "b")
     closure = expand_selection(index, batch_ids=["mb-0008"])
@@ -37,9 +43,10 @@ def test_select_batch_closure(tmp_path):
     assert closure.group_ids == {"g-1"}
 
 
-def test_replay_single_sample_passes_and_skips_loss(tmp_path):
+@pytest.mark.parametrize("sample_ids", [["s-0"], ["s-0"] * 3])
+def test_replay_single_sample_passes_and_skips_loss(tmp_path, sample_ids):
     bundle, _, _ = build_grpo_bundle(tmp_path / "b")
-    report = replay(bundle, sample_ids=["s-0"])
+    report = replay(bundle, sample_ids=sample_ids)
     assert report.passed is True
     assert _stage(report, "advantage.estimate").status == StageStatus.PASS
     assert _stage(report, "loss.policy").status == StageStatus.SKIPPED
