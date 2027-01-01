@@ -53,6 +53,30 @@ def _capturer(rows: torch.Tensor) -> RoutedExpertsCapturer:
     return capturer
 
 
+def test_glm_loop_capture_preserves_second_pass_at_host_writeback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sglang.srt.runtime_context import get_context
+    from sglang.srt.state_capturer import base, routed_experts
+
+    from relax.models.glm_loop.sglang.cache import _init_capture
+
+    # Three physical layers, one repeated. Keep the KV allocation at three.
+    text = SimpleNamespace(num_hidden_layers=3, loop_layers=1, num_experts_per_tok=2)
+    model = SimpleNamespace(hf_config=SimpleNamespace(model_type="glm_loop"), hf_text_config=text)
+    monkeypatch.setitem(base.ALLOC_MEMORY_FUNCS, "cpu", lambda shape, dtype, **_: torch.empty(shape, dtype=dtype))
+    monkeypatch.setattr(routed_experts, "is_scheduler_io_rank", lambda: True)
+    cls = routed_experts.RoutedExpertsCapturer
+    capturer = cls.__new__(cls)
+    with get_context().override_server_args(chunked_prefill_size=2):
+        _init_capture(cls.__init__, capturer, model, 4, 2, 0, stage_start_layer=0, stage_end_layer=3, device="cpu")
+        routes = torch.tensor([[2, 5], [4, 3], [7, 1], [5, 6]], dtype=torch.int32)
+        for layer, ids in enumerate(routes):
+            capturer.capture(layer, ids[None])
+        batch = SimpleNamespace(out_cache_loc=torch.tensor([2]), out_cache_loc_virtual=None)
+        capturer.on_forward_end(batch, True, 1)
+    torch.testing.assert_close(capturer.host_cache.buffer[2], routes)
+    assert text.num_hidden_layers == 3
+
+
 def test_dp_local_routing_reads_from_buffer_start(monkeypatch: pytest.MonkeyPatch) -> None:
     from sglang.srt.state_capturer import routed_experts
 

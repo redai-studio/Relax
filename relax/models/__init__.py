@@ -47,6 +47,14 @@ except Exception as _e:
 
     get_logger(__name__).warning("Failed to import relax.models.glm_moe_dsa: %s", _e)
 
+try:
+    from relax.models.glm_loop.bridge import GlmLoopBridge as GlmLoopBridge
+    from relax.models.glm_loop.config import GlmLoopConfig as GlmLoopConfig
+except ImportError as _e:
+    from relax.utils.logging_utils import get_logger
+
+    get_logger(__name__).debug("GLM-5.4 Bridge unavailable: %s", _e)
+
 # Register DotsOCR2 bridge. Importing the module triggers its
 # @MegatronModelBridge.register_bridge decorator.
 try:

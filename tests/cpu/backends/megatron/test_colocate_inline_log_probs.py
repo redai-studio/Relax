@@ -93,6 +93,15 @@ def inline_guard():
     )
 
 
+def test_grpo_without_tis_reuses_only_fixed_expert_bias(actor, inline_guard):
+    actor.args.use_tis = False
+    actor.args.moe_router_enable_expert_bias = True
+    actor.args.moe_router_bias_update_rate = 0.0
+    assert inline_guard(actor, [2])
+    actor.args.moe_router_bias_update_rate = 0.001
+    assert not inline_guard(actor, [2])
+
+
 def test_single_fresh_grpo_update_is_eligible(actor, inline_guard):
     assert inline_guard(actor, [22])
 

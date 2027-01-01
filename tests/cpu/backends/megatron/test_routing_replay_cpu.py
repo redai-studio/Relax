@@ -214,6 +214,40 @@ def test_bshd_routing_replay_interleaves_samples_in_local_sequence_order(replay_
     assert layer.entries[0][:, 0].tolist() == [10, 20, 11, 21, 12, 0, 13, 1]
 
 
+def test_glm_loop_replay_preserves_both_calls_to_a_shared_router(replay_method):
+    from relax.distributed.replay_manager.backend.megatron import bind_full_moe_batch, local_moe_routers
+    from relax.models.glm_loop.loop import routing_columns
+
+    _, parallel, _ = replay_method
+    parallel.get_context_parallel_world_size = lambda: 1
+    parallel.get_context_parallel_rank = lambda: 0
+    parallel.get_tensor_model_parallel_world_size = lambda: 1
+    args = SimpleNamespace(
+        num_layers=4,
+        moe_router_topk=1,
+        num_experts=32,
+        qkv_format="thd",
+        allgather_cp=False,
+        sequence_parallel=False,
+        data_pad_size_multiplier=1,
+    )
+    # Three physical blocks. The middle router reuses its weights, with the second pass after the coda column.
+    first, second = _RecordedLayer(1), _RecordedLayer(3)
+    columns = routing_columns(1, start=1, count=1, depth=3)
+    router = SimpleNamespace(
+        layer_number=4,
+        routing_replay=second,
+        routing_replay_bindings=tuple(zip(columns, (first, second), strict=True)),
+    )
+    bindings = list(local_moe_routers([SimpleNamespace(modules=lambda: iter([router]))], args.num_layers))
+    for rows in ([[0, 5, 2, 9]], [[0, 4, 2, 8], [0, 3, 2, 7]]):
+        routes = torch.tensor(rows, dtype=torch.int32)
+        bind_full_moe_batch(args, {"rollout_routed_experts": [routes]}, bindings, [torch.arange(len(rows) + 1)])
+
+    assert [x[:-1, 0].tolist() for x in first.entries] == [[5], [4, 3]]
+    assert [x[:-1, 0].tolist() for x in second.entries] == [[9], [8, 7]]
+
+
 def test_hybrid_qwen_replay_uses_global_hf_block_columns(replay_method):
     from relax.distributed.replay_manager.backend.megatron import bind_full_moe_batch, local_moe_routers
 

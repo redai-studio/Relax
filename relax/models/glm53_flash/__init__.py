@@ -52,6 +52,18 @@ def configure_runtime(provider: Any, args: Namespace) -> None:
         _configure_sft_optimizations(provider, args)
 
 
+def validate_fused_projections(args: Namespace) -> None:
+    """Fused projections bypass module forward and accumulate directly into DDP's main_grad."""
+    if args.lora_rank or args.use_megatron_fsdp or args.use_torch_fsdp2:
+        raise ValueError("GLM Flash fused projections require local DDP weights without LoRA or FSDP")
+    if args.overlap_grad_reduce or args.overlap_param_gather or args.tp_comm_overlap:
+        raise ValueError("GLM Flash fused projections require DDP and TP communication overlap to be disabled")
+    if args.transformer_impl != "transformer_engine" or args.add_bias_linear or not args.gradient_accumulation_fusion:
+        raise ValueError("GLM Flash fused projections require bias-free TE with fused gradient accumulation")
+    if args.main_grads_dtype != torch.float32 or not args.bf16 or args.fp8 or args.fp4:
+        raise ValueError("GLM Flash fused projections require BF16 weights and FP32 main gradients")
+
+
 def _configure_sft_optimizations(provider: Any, args: Namespace) -> None:
     """Apply explicit GLM Flash training options."""
     selector = Envs.RELAX_GLM53_DSA_SELECTOR_BACKEND
@@ -67,25 +79,13 @@ def _configure_sft_optimizations(provider: Any, args: Namespace) -> None:
     if provider._relax_retain_activations:
         provider.deallocate_pipeline_outputs = False
 
-    # These projections bypass the module forward and accumulate into DDP's main_grad.
     if (
         provider._relax_tp_weight_gather
         or provider._relax_kda_overlap
         or provider._relax_retain_activations
         or provider._relax_moe_reuse
     ):
-        if args.lora_rank or args.use_megatron_fsdp or args.use_torch_fsdp2:
-            raise ValueError("GLM Flash fused projections require local DDP weights without LoRA or FSDP")
-        if args.overlap_grad_reduce or args.overlap_param_gather or args.tp_comm_overlap:
-            raise ValueError("GLM Flash fused projections require DDP and TP communication overlap to be disabled")
-        if (
-            args.transformer_impl != "transformer_engine"
-            or args.add_bias_linear
-            or not args.gradient_accumulation_fusion
-        ):
-            raise ValueError("GLM Flash fused projections require bias-free TE with fused gradient accumulation")
-        if args.main_grads_dtype != torch.float32 or not args.bf16 or args.fp8 or args.fp4:
-            raise ValueError("GLM Flash fused projections require BF16 weights and FP32 main gradients")
+        validate_fused_projections(args)
 
     if provider._relax_retain_activations or provider._relax_moe_reuse or provider._relax_pipeline_adam:
         if args.recompute_granularity != "full" or args.recompute_method != "uniform":

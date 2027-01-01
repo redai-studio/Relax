@@ -242,6 +242,52 @@ def test_glm_fp8_reference_exports_bf16_weights_and_preserves_fp32_router_bias(m
     assert "quantization_config" not in json.loads((output / "config.json").read_text())
 
 
+def test_glm_loop_grpo_fp8_export_preserves_draft_and_vision_config(monkeypatch, tmp_path):
+    from megatron.bridge import AutoBridge
+    from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
+    from safetensors.torch import load_file, save_file
+
+    from relax.models.glm_loop.bridge import GlmLoopBridge
+    from relax.models.glm_loop.config import GlmLoopConfig
+
+    source = tmp_path / "source"
+    source.mkdir()
+    config = {
+        "architectures": ["GlmLoopForConditionalGeneration"],
+        "model_type": "glm_loop",
+        "text_config": {"num_hidden_layers": 1, "num_nextn_predict_layers": 1},
+        "vision_config": {"model_type": "glm_loop_vision"},
+    }
+    (source / "config.json").write_text(json.dumps(config))
+    # Norms stay on CPU in the FP8 writer. Only the backbone comes from training.
+    base = "model.language_model.layers.0.input_layernorm.weight"
+    draft = "model.language_model.layers.1.input_layernorm.weight"
+    tensors = {base: torch.tensor([1.0]), draft: torch.tensor([2.0])}
+    save_file(tensors, source / "model.safetensors")
+    wrapper = PreTrainedCausalLM(source, device="cpu")
+    wrapper.config = GlmLoopConfig(**config)
+    bridge = AutoBridge(wrapper)
+    monkeypatch.setattr(AutoBridge, "from_hf_pretrained", lambda *a, **kw: bridge)
+    monkeypatch.setattr(wrapper, "save_artifacts", lambda path, **kw: wrapper.config.save_pretrained(path))
+    monkeypatch.setattr(GlmLoopBridge, "stream_weights_megatron_to_hf", lambda *a, **kw: iter([(base, tensors[base])]))
+
+    args = _args(tmp_path)
+    args.hf_checkpoint = str(source)
+    args.loss_type = "policy_loss"
+    args.save_hf_dtype = "fp8"
+    args.save_hf_fp8_quant_mode = "block"
+    args.save_hf_fp8_block_size = [128, 128]
+    module = torch.nn.Module()
+    module.config = SimpleNamespace(mtp_num_layers=None, share_embeddings_and_output_weights=False)
+    model_mod.save_hf_model(args, 1, [module])
+
+    output = tmp_path / "hf_out/iter_1"
+    torch.testing.assert_close(load_file(output / "model.safetensors")[draft], tensors[draft])
+    saved_config = json.loads((output / "config.json").read_text())
+    assert saved_config["vision_config"] == config["vision_config"]
+    assert saved_config["quantization_config"]["quant_method"] == "fp8"
+
+
 def test_vision_reference_with_text_only_model_keeps_strict(monkeypatch, tmp_path):
     """The tower is copied in from the reference, so nothing ends up absent."""
     recorded = {}

@@ -808,7 +808,8 @@ def setup_model_and_optimizer(
         for model_chunk in model:
             for module in model_chunk.modules():
                 if hasattr(module, "routing_replay") and module.routing_replay is not None:
-                    active_replays.append(module.routing_replay)
+                    bindings = getattr(module, "routing_replay_bindings", ((None, module.routing_replay),))
+                    active_replays.extend(replay for _, replay in bindings)
         RoutingReplay.all_routing_replays = active_replays
 
     _patch_gdn_cu_seqlens_validation()
@@ -3090,7 +3091,10 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
         restore_draft_supplement = None
         try:
             hf_config = getattr(getattr(bridge, "hf_pretrained", None), "config", None)
-            if getattr(hf_config, "model_type", None) == "glm5_next" and args.loss_type == "sft":
+            model_type = getattr(hf_config, "model_type", None)
+            if (model_type == "glm_loop" and not model_has_mtp) or (
+                model_type == "glm5_next" and args.loss_type == "sft"
+            ):
                 from relax.models.glm53_flash import supplement_draft_weights
 
                 restore_draft_supplement = supplement_draft_weights(
@@ -3129,6 +3133,11 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
                 supplement_mtp=allow_missing_mtp_keys,
                 bf16_reference_weight=bf16_reference,
             )
+
+        if is_export_writer and model_type == "glm_loop":
+            # Transformers 5.23.0 serializes GLM-5.3 vision defaults. Remove this copy once
+            # relax/models/glm_loop/config.py uses native GlmLoopConfig and GlmLoopVisionConfig.
+            (path / "config.json").write_bytes((Path(export_reference) / "config.json").read_bytes())
 
         if bf16_artifacts and is_export_writer:
             write_bf16_export_config(path / "config.json")

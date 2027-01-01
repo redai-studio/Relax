@@ -343,6 +343,41 @@ def test_mfu_calculation():
     assert math.isclose(mfu, 200.0 / 989.0, rel_tol=1e-6)
 
 
+def test_glm_loop_flops_count_shared_block_twice_and_indexers_once():
+    config = Config(
+        {
+            "model_type": "glm_loop",
+            "text_config": {
+                "hidden_size": 6144,
+                "vocab_size": 154880,
+                "num_attention_heads": 64,
+                "q_lora_rank": 2048,
+                "kv_lora_rank": 512,
+                "qk_head_dim": 256,
+                "qk_nope_head_dim": 192,
+                "qk_rope_head_dim": 64,
+                "v_head_dim": 256,
+                "intermediate_size": 12288,
+                "moe_intermediate_size": 2048,
+                "n_routed_experts": 256,
+                "num_experts_per_tok": 8,
+                "n_shared_experts": 1,
+                "index_n_heads": 32,
+                "index_head_dim": 128,
+                "loop_prelude_layers": 26,
+                "loop_layers": 28,
+                "loop_cycles": 2,
+                "mlp_layer_types": ["dense"] * 3 + ["sparse"] * 75,
+                "indexer_types": ["full"] * 2 + ["full", "shared", "shared", "shared"] * 19,
+            },
+        }
+    )
+    # Counted independently from GLM-5.4 checkpoint tensor shapes at top-8 routing.
+    active = 40_298_940_674 + 14_177_687_552
+    tflops, _ = FlopsCounter(config).estimate([2, 3], delta_time=2)
+    assert tflops == pytest.approx(6 * active * 5 / 2e12, rel=1e-12)
+
+
 def test_unknown_model_type_fallback():
     config = Config(
         {
