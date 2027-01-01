@@ -626,3 +626,26 @@ def qsa_build_kv_tile_csr_fused(block_indices, block_counts, num_blocks, tile_bl
         P, tile_offsets, entry_query, entry_bits, s, stride, CH=_META_CH, PACK=pack, num_warps=4
     )
     return tile_offsets, entry_query, entry_bits, NT
+
+
+@triton.jit
+def _expand_cp_rows(IDS, POS, QUERY, OUT, K: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, K)
+    pos = tl.load(POS + row)
+    base = tl.load(QUERY + row).to(tl.int32) - pos
+    ids = tl.sort(tl.load(IDS + row * K + cols))
+    offsets = tl.arange(0, 4)
+    full = base + ids[:, None] * 4 + offsets[None, :]
+    start = OUT + row * (K * 4 + 3)
+    tl.store(start + cols[:, None] * 4 + offsets[None, :], tl.where(ids[:, None] < 0, -1, full))
+    tail = tl.where(offsets < (pos + 1) % 4, base + pos // 4 * 4 + offsets, -1)
+    tl.store(start + K * 4 + offsets, tail, offsets < 3)
+
+
+def expand_cp_rows(ids: torch.Tensor, positions: torch.Tensor, queries: torch.Tensor) -> torch.Tensor:
+    """Sort four-token blocks and append each query's incomplete causal tail."""
+    _, rows, k = ids.shape
+    out = ids.new_empty((1, rows, 4 * k + 3))
+    _expand_cp_rows[(rows,)](ids.contiguous(), positions.contiguous(), queries.contiguous(), out, k, num_warps=1)
+    return out
