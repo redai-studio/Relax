@@ -2,7 +2,8 @@
 
 """NPU-only SGLang memory lifecycle regression cases."""
 
-from contextlib import contextmanager
+import traceback
+from contextlib import contextmanager, suppress
 from datetime import timedelta
 from time import monotonic
 from types import SimpleNamespace
@@ -342,7 +343,7 @@ def _backend_resume_failure_worker(rank):
                 raise AssertionError(f"rank {rank}: divergent retry {second_states}")
 
 
-def _lifecycle_worker(rank, rendezvous):
+def _lifecycle_worker(rank, rendezvous, failure):
     import torch.distributed as dist
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=25))
@@ -352,6 +353,11 @@ def _lifecycle_worker(rank, rendezvous):
         _kv_retry_worker(rank, explicit=False)
         _kv_retry_worker(rank, explicit=True)
         _backend_resume_failure_worker(rank)
+    except Exception:
+        # Save the first error before teardown can break the peer's barrier.
+        with suppress(FileExistsError), failure.open("x", encoding="utf-8") as report:
+            traceback.print_exc(file=report)
+        raise
     finally:
         dist.destroy_process_group()
 
@@ -360,13 +366,18 @@ def test_qwen38_memory_resume_on_both_gloo_ranks(npu_comm_backend, tmp_path):
     import torch.multiprocessing as mp
 
     timeout = 90
+    failure = tmp_path / "first-failure.txt"
     deadline = monotonic() + timeout
-    workers = mp.spawn(_lifecycle_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2, join=False)
+    workers = mp.spawn(_lifecycle_worker, args=((tmp_path / "rendezvous").as_uri(), failure), nprocs=2, join=False)
     try:
         while (remaining := deadline - monotonic()) > 0:
             if workers.join(timeout=remaining, grace_period=2):
                 return
         pytest.fail(f"Qwen3.8 memory resume exceeded {timeout} seconds")
+    except (mp.ProcessRaisedException, mp.ProcessExitedException) as exc:
+        if failure.is_file():
+            raise RuntimeError(failure.read_text(encoding="utf-8")) from exc
+        raise
     finally:
         for worker in workers.processes:
             if worker.is_alive():
