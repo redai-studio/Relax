@@ -69,7 +69,10 @@ def _is_correct_gsm8k(solution_str: str, gt: str) -> tuple[bool, str]:
 
 
 def _compute_gsm8k_score(response: str, label) -> float:
-    """MOPD scorer for GSM8K-style (text math) data.
+    r"""MOPD scorer for GSM8K-style (text math) data.
+
+    Responses with ``\boxed{}``, the format ``prepare_data.py`` asks for, are
+    graded by the rm_type="math" scorer. Other responses use the parser below.
 
     Improvements over base dapo scorer:
       - Strips EOS noise (</s>, <|im_end|>, etc.) before parsing
@@ -80,6 +83,9 @@ def _compute_gsm8k_score(response: str, label) -> float:
     gt = str(label.get("ground_truth") or label.get("answer", "") if isinstance(label, dict) else label)
 
     response = _strip_eos(response)
+
+    if "\\boxed" in response:
+        return 1.0 if grade_answer_verl(response, gt) else -1.0
 
     if response.count("####") > 5:
         return -1.0
@@ -101,7 +107,8 @@ def get_mopd_reward(response: str, label, metadata: dict | None = None) -> float
       - geometry3k / geo3k         : rm_type="math" scorer (grade_answer_verl, {0,1})
       - multimodal-open-r1 / openr1mm : openr1mm rule-based scorer
       - dapo-math                  : DAPO scorer's scalar "score" (dict → scalar)
-      - all others                 : GSM8K scorer with EOS/repeat hardening (-1/1)
+      - all others                 : rm_type="math" scorer if the answer is boxed, else
+                                     GSM8K scorer with EOS/repeat hardening (-1/1)
     """
     data_source = (metadata or {}).get("data_source", "").lower()
     if "geometry3k" in data_source or "geo3k" in data_source:
