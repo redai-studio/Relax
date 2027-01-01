@@ -1090,3 +1090,38 @@ async def test_standard_generation_retry_preserves_parent_and_routing(monkeypatc
     finally:
         if sdk_tracing._TRACER_PROVIDER is not None:
             sdk_tracing._TRACER_PROVIDER.shutdown()
+
+
+def _add_answer_instruction(prompt, data):
+    return f"{prompt} Reply in <answer> tags."
+
+
+@pytest.mark.asyncio
+async def test_eval_applies_custom_prompt_path(monkeypatch, native_eval, tmp_path):
+    from relax.utils.training.eval_config import EvalDatasetConfig
+
+    args, _ = native_eval
+    path = tmp_path / "eval.jsonl"
+    path.write_text('{"prompt": "2+2?"}\n')
+    args.custom_prompt_path = f"{__name__}._add_answer_instruction"
+    args.eval_max_prompt_len = 64
+    args.multimodal_keys = args.apply_chat_template_kwargs = args.system_prompt = None
+    args.use_audio_in_video = False
+
+    def tokenizer(prompts, **_):
+        return {"input_ids": [[0]] * len(prompts)}
+
+    async def generate(args, sample, sampling_params, evaluation=False):
+        sample.response, sample.reward = "4", {"eval_score": 1}
+        sample.status = Sample.Status.COMPLETED
+        return sample
+
+    monkeypatch.setattr(sglang_rollout, "EVAL_PROMPT_DATASET", {})
+    monkeypatch.setattr(sglang_rollout, "load_tokenizer", lambda *_, **__: tokenizer)
+    monkeypatch.setattr(sglang_rollout, "load_processor", lambda *_, **__: None)
+    monkeypatch.setattr(sglang_rollout, "generate_and_rm", generate)
+    cfg = EvalDatasetConfig(name="eval", path=str(path), input_key="prompt", n_samples_per_eval_prompt=1)
+
+    out = (await sglang_rollout.eval_rollout_single_dataset(args, 0, cfg))[cfg.name]
+
+    assert [sample.prompt for sample in out["samples"]] == ["2+2? Reply in <answer> tags."]
