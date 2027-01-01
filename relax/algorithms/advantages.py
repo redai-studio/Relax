@@ -34,14 +34,73 @@ def _as_reward_tensor(rewards: Any, kl: list[torch.Tensor]) -> torch.Tensor:
     return torch.tensor(rewards, dtype=torch.float32, device=kl[0].device)
 
 
-def advantage_grpo_broadcast(args: Any, *, rewards, kl, **_unused):
-    """Broadcast scalar rewards or pass through token-aligned rewards."""
+ADVANTAGE_NORMALIZATION_MODES = ("none", "token", "sequence")
+
+
+def apply_advantage_normalization(
+    advantages: list[torch.Tensor],
+    mode: str,
+    loss_masks: list[torch.Tensor] | None = None,
+    response_lengths: list[int] | None = None,
+    global_response_count: int | None = None,
+) -> list[torch.Tensor]:
+    """Rescale broadcast advantages at a configurable granularity.
+
+    ``"none"`` returns the inputs untouched, preserving the historical GRPO
+    behaviour.  ``"token"`` divides each sample's advantage by that sample's
+    masked response-token count (``loss_masks[i].sum()``, falling back to
+    ``response_lengths[i]`` when loss masks are absent), removing the
+    length-dependent gradient weighting with the per-token loss reducer.
+    Sequence normalization requires the logical response count for the whole
+    optimizer update. Fully masked responses retain their original values.
+    """
+    if mode == "none":
+        return advantages
+    if mode not in ADVANTAGE_NORMALIZATION_MODES:
+        raise ValueError(f"advantage_normalization must be one of {ADVANTAGE_NORMALIZATION_MODES}; got {mode!r}.")
+    if mode == "sequence":
+        if type(global_response_count) is not int or global_response_count <= 0:
+            raise ValueError("sequence advantage normalization requires the global response count for the update")
+        return [advantage / global_response_count for advantage in advantages]
+    if loss_masks is not None:
+        return [
+            advantage / mask.sum().clamp_min(1).to(device=advantage.device)
+            for advantage, mask in zip(advantages, loss_masks, strict=True)
+        ]
+    if response_lengths is not None:
+        return [advantage / max(length, 1) for advantage, length in zip(advantages, response_lengths, strict=True)]
+    raise ValueError("token advantage normalization requires loss_masks or response_lengths")
+
+
+def advantage_grpo_broadcast(
+    args: Any,
+    *,
+    rewards,
+    kl,
+    loss_masks: list[torch.Tensor] | None = None,
+    response_lengths: list[int] | None = None,
+    global_response_count: int | None = None,
+    **_unused,
+):
+    """Broadcast scalar rewards or pass through token-aligned rewards.
+
+    ``args.advantage_normalization`` (optional, default ``"none"``) rescales
+    the broadcast advantages via :func:`apply_advantage_normalization`;
+    returns are never rescaled.
+    """
     if isinstance(rewards, list) and rewards and isinstance(rewards[0], torch.Tensor):
         reward_values = [reward.detach().to(dtype=torch.float32, device=kl[0].device, copy=True) for reward in rewards]
     else:
         reward_values = _as_reward_tensor(rewards, kl)
     returns = get_grpo_returns(reward_values, kl)
     advantages = list(returns)  # separate list so rebinding one does not move the other
+    advantages = apply_advantage_normalization(
+        advantages,
+        getattr(args, "advantage_normalization", "none"),
+        loss_masks=loss_masks,
+        response_lengths=response_lengths,
+        global_response_count=global_response_count,
+    )
     return advantages, returns
 
 
@@ -143,6 +202,7 @@ def compute_advantages_and_returns(
     total_lengths: list[int] | None = None,
     values: list[torch.Tensor] | None = None,
     padded_total_lengths: list[int] | None = None,
+    global_response_count: int | None = None,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     """Dispatch to the estimator registered for ``args.advantage_estimator``.
 
@@ -152,6 +212,14 @@ def compute_advantages_and_returns(
     cannot supply one omits it rather than inventing a value.
     """
     spec = get_algorithm(args.advantage_estimator)
+    mode = getattr(args, "advantage_normalization", "none")
+    if mode != "none" and spec.name != "grpo":
+        raise ValueError("advantage_normalization is supported only for GRPO")
+    if mode == "token" and (
+        not getattr(args, "calculate_per_token_loss", False)
+        or getattr(args, "custom_pg_loss_reducer_function_path", None) is not None
+    ):
+        raise ValueError("token advantage normalization requires the default per-token loss reducer")
     fn = ADVANTAGE_FNS[spec.advantage_fn]
     return fn(
         args,
@@ -162,4 +230,5 @@ def compute_advantages_and_returns(
         total_lengths=total_lengths,
         values=values,
         padded_total_lengths=padded_total_lengths,
+        global_response_count=global_response_count,
     )
