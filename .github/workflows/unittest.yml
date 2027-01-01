@@ -240,6 +240,7 @@ jobs:
               export LD_LIBRARY_PATH=/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:${LD_LIBRARY_PATH:-}
               npu-smi info
               python3 -c "import torch, torch_npu; assert torch.npu.device_count() == 2, torch.npu.device_count()"
+              export PYTHONPATH="${MEGATRON_BRIDGE_SRC:-$HOME/Megatron-Bridge/src}${PYTHONPATH:+:$PYTHONPATH}"
               python3 -m pytest tests/npu -n 8 --dist loadfile --max-worker-restart=0 \
                 -v -ra --tb=short --durations=50 --junitxml=/artifacts/junit.xml \
                 2>&1 | tee /artifacts/pytest.log
