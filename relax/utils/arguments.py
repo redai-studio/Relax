@@ -3942,7 +3942,11 @@ def _normalize_routing_replay_model_shape(args) -> None:
     if num_layers and topk:
         # Megatron already parsed both; keep the CLI values (and honor explicit
         # routing-replay overrides) instead of replacing them from the config.
+        # Record the logical capture layer count in routing_replay_num_layers
+        # before Megatron validate_args expands args.num_layers for split-hybrid
+        # patterns (e.g. GLM-5.3-Flash 45 logical blocks -> 90 physical layers).
         args.num_layers = int(num_layers)
+        args.routing_replay_num_layers = int(num_layers)
         args.moe_router_topk = int(topk)
         return
     from transformers import AutoConfig
@@ -3962,6 +3966,7 @@ def _normalize_routing_replay_model_shape(args) -> None:
             "Pass --routing-replay-num-layers/--routing-replay-topk explicitly."
         )
     args.num_layers = int(num_layers)
+    args.routing_replay_num_layers = int(num_layers)
     args.moe_router_topk = int(topk)
 
 

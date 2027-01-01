@@ -37,6 +37,13 @@ def _sample_media(samples: Sequence[Any]) -> list[dict]:
     ]
 
 
+def replay_num_layers(args: Any) -> int:
+    """Return logical MoE capture layer count before backend physical
+    expansion."""
+    override = getattr(args, "routing_replay_num_layers", None)
+    return int(override) if override else int(args.num_layers)
+
+
 def refs_from_samples(samples: Sequence[Any]) -> list[ReplayRef]:
     return [ref for sample in samples for ref in iter_refs(sample.rollout_replay_refs or {})]
 
@@ -477,7 +484,7 @@ class ReplayManager:
 
         import numpy as np
 
-        layer_shape = (model_args.num_layers, model_args.moe_router_topk) if model_args is not None else None
+        layer_shape = (replay_num_layers(model_args), model_args.moe_router_topk) if model_args is not None else None
         if layer_shape is None:
             template = next(
                 (

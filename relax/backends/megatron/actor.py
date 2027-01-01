@@ -104,8 +104,8 @@ from relax.utils.tracking_utils import init_tracking
 from relax.utils.training import train_dump_utils
 from relax.utils.training.data_fields import base_rollout_fields, build_async_train_data_fields, build_data_fields
 from relax.utils.training.inline_log_probs import (
-    can_reuse_colocate_log_probs,
     colocate_custom_loss_inline_log_probs_blockers,
+    colocate_log_probs_reuse_blockers,
 )
 from relax.utils.training.intervals import should_save_checkpoint
 from relax.utils.types import RolloutBatch
@@ -2276,12 +2276,35 @@ class MegatronTrainRayActor(TrainRayActor):
             data_iterator, num_microbatches = get_data_iterator(self.args, self.model, rollout_data, **options)
         else:
             data_iterator, num_microbatches = prepared_data_iterator, prepared_num_microbatches
-        inline_old_log_probs = hasattr(self, "weights_backuper") and can_reuse_colocate_log_probs(
-            self.args,
-            num_microbatches,
-            backup_tags=self.weights_backuper.backup_tags,
-            rollout_data_postprocess=self.rollout_data_postprocess,
+        inline_log_probs_blockers = (
+            colocate_log_probs_reuse_blockers(
+                self.args,
+                num_microbatches,
+                backup_tags=self.weights_backuper.backup_tags,
+                rollout_data_postprocess=self.rollout_data_postprocess,
+            )
+            if hasattr(self, "weights_backuper")
+            else ["weights_backuper"]
         )
+        inline_old_log_probs = not inline_log_probs_blockers
+        if (
+            not is_offline_mode(self.args)
+            and getattr(self.args, "colocate", False)
+            and getattr(self.args, "true_on_policy_mode", False)
+            and is_megatron_main_rank()
+            and not getattr(self, "_logged_colocate_inline_log_probs", False)
+        ):
+            self._logged_colocate_inline_log_probs = True
+            if inline_old_log_probs:
+                logger.info(
+                    "Colocate --true-on-policy-mode enabled: skipping standalone compute_log_prob "
+                    "and reusing training forward log_probs as old_log_probs."
+                )
+            else:
+                logger.warning(
+                    "Colocate --true-on-policy-mode fell back to standalone compute_log_prob due to "
+                    f"ineligible settings: {inline_log_probs_blockers}"
+                )
         if not is_offline_mode(self.args) and not inline_old_log_probs and Envs.RELAX_INLINE_OLD_LOG_PROBS:
             inline_blockers = (
                 colocate_custom_loss_inline_log_probs_blockers(

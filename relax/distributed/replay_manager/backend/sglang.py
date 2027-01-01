@@ -24,7 +24,7 @@ import pybase64
 from relax.utils.logging_utils import get_logger
 
 from ..codecs import moe_route_codec
-from ..core import ReplayManager, replay_data_manager
+from ..core import ReplayManager, replay_data_manager, replay_num_layers
 from ..producer import Producer
 from ..ref_data import (
     MoERouteSpan,
@@ -260,7 +260,7 @@ class SGLangProducer(Producer):
                 sample.rollout_routed_experts = decode_routed_experts(
                     meta,
                     len(sample.tokens) - 1,
-                    args.num_layers,
+                    replay_num_layers(args),
                     args.moe_router_topk,
                     allow_mismatch=allow_mismatch,
                 )
@@ -292,7 +292,7 @@ class SGLangProducer(Producer):
             if not isinstance(value, dict):
                 # External/unpatched SGLang keeps its original HTTP payload.
                 # Publish it at ingress; TQ still carries only a reference.
-                values = decode_routed_experts(meta, len(tokens) - 1, args.num_layers, args.moe_router_topk)
+                values = decode_routed_experts(meta, len(tokens) - 1, replay_num_layers(args), args.moe_router_topk)
                 if hasattr(args, "tq_config"):
                     self.manager.store().register_local_owner(args.tq_config)
                 value = self._publish_response(
@@ -358,7 +358,9 @@ class SGLangProducer(Producer):
         with routes.response(meta):
             refs = routes.accept_route_refs(meta, args, tokens[start:], captured_tokens[start:])
             spans = moe_route_spans(refs["moe"]) if refs else ()
-            if any((span.ref.layers, span.ref.topk) != (args.num_layers, args.moe_router_topk) for span in spans):
+            if any(
+                (span.ref.layers, span.ref.topk) != (replay_num_layers(args), args.moe_router_topk) for span in spans
+            ):
                 raise ValueError("Agentic MoE replay shape does not match the model")
             yield tuple(
                 MoERouteSpan(span.ref, start + span.start, start + span.stop, span.training_tokens) for span in spans

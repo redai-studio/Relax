@@ -43,8 +43,8 @@ def configure_runtime(provider: Any, args: Namespace) -> None:
         args.global_packed_thd_cp = True
         args.uses_unsplit_forward = True
 
-    if is_sft:
-        # The HF checkpoint contains a draft block, but ordinary SFT
+    if is_sft or not args.enable_mtp_training:
+        # The HF checkpoint contains a draft block, but ordinary SFT / RL
         # consumes only the main model logits and supplies no MTP labels.
         provider.mtp_num_layers = None
         provider.mtp_hybrid_override_pattern = None

@@ -313,3 +313,143 @@ def test_dsv4_replay_binds_rollout_columns_on_each_pipeline_stage(
         [packed] = router.routing_replay.entries
         torch.testing.assert_close(packed[:2, 0], routes[:, column])
     assert model.mtp.routing_replay.entries == []
+
+
+@pytest.mark.parametrize("cli_num_layers", [45, 90])
+def test_glm53_flash_replay_binds_rollout_columns_with_dense_prefix(replay_method, cli_num_layers):
+    from relax.distributed.replay_manager.backend.megatron import (
+        _moe_capture_layers,
+        _moe_layout,
+        bind_full_moe_batch,
+        local_moe_routers,
+    )
+
+    _, parallel, _ = replay_method
+    parallel.get_context_parallel_world_size = lambda: 1
+    parallel.get_context_parallel_rank = lambda: 0
+    parallel.get_tensor_model_parallel_world_size = lambda: 1
+    args = SimpleNamespace(
+        num_layers=cli_num_layers,
+        moe_router_topk=2,
+        num_experts=288,
+        qkv_format="thd",
+        allgather_cp=False,
+        sequence_parallel=False,
+        data_pad_size_multiplier=1,
+        qwen38_sft_mok_packing=False,
+    )
+    # PP0 VPP0 has 3 leading dense layers (K-K-K-) followed by 4 MoE layers (DEKEKEKE):
+    # HF blocks 3..6 map to 1-indexed physical sublayers 8, 10, 12, 14.
+    # PP3 VPP1 has DEKEKEKEDEKE (HF blocks 39..44 -> physical sublayers 80..90).
+    stages = [
+        ("K-K-K-DEKEKEKE", (8, 10, 12, 14), (3, 4, 5, 6)),
+        ("DEKEKEKEDEKE", (80, 82, 84, 86, 88, 90), (39, 40, 41, 42, 43, 44)),
+    ]
+    models = []
+    expected = []
+    for pattern, physical_ids, columns in stages:
+        records = [_RecordedLayer(index) for index in columns]
+        expected.extend(zip(records, columns, strict=True))
+        modules = [
+            SimpleNamespace(layer_number=number, routing_replay=record)
+            for number, record in zip(physical_ids, records, strict=True)
+        ]
+        decoder = SimpleNamespace(config=SimpleNamespace(num_layers=90), layer_type_list=list(pattern))
+        models.append(
+            SimpleNamespace(
+                module=SimpleNamespace(language_model=SimpleNamespace(decoder=decoder)),
+                modules=lambda modules=modules: iter(modules),
+            )
+        )
+    capture_layers = _moe_capture_layers(args, models)
+    assert capture_layers == 45
+    routes = torch.arange(2 * 45 * 2, dtype=torch.int32).reshape(2, 45, 2)
+    bindings = list(local_moe_routers(models, capture_layers))
+    layout = _moe_layout(
+        args,
+        [(chunk, layer, SimpleNamespace(channel=record)) for chunk, layer, record in bindings],
+        capture_layers=capture_layers,
+    )
+    assert layout.capture_layers == 45
+    bind_full_moe_batch(
+        args, {"rollout_routed_experts": [routes]}, bindings, [torch.arange(3)], num_layers=capture_layers
+    )
+
+    for record, column in expected:
+        [packed] = record.entries
+        torch.testing.assert_close(packed[:2], routes[:, column])
+
+
+def test_glm53_flash_full_delivery_decodes_and_enqueues_logical_layers_after_megatron_expansion(
+    replay_method,
+) -> None:
+    import numpy as np
+    import pybase64
+
+    from relax.distributed.replay_manager import ReplayConfig, ReplayManager
+    from relax.distributed.replay_manager.backend.megatron import (
+        _moe_capture_layers,
+        bind_full_moe_batch,
+        local_moe_routers,
+    )
+    from relax.distributed.replay_manager.backend.sglang import SGLangProducer
+    from relax.utils.arguments import _normalize_routing_replay_model_shape
+    from relax.utils.types import Sample
+
+    _, parallel, _ = replay_method
+    parallel.get_context_parallel_world_size = lambda: 1
+    parallel.get_context_parallel_rank = lambda: 0
+    parallel.get_tensor_model_parallel_world_size = lambda: 1
+
+    args = SimpleNamespace(
+        train_backend="megatron",
+        use_rollout_routing_replay=True,
+        routing_replay_num_layers=None,
+        routing_replay_topk=None,
+        num_layers=45,
+        moe_router_topk=8,
+        num_experts=288,
+        qkv_format="thd",
+        allgather_cp=False,
+        sequence_parallel=False,
+        data_pad_size_multiplier=1,
+        qwen38_sft_mok_packing=False,
+    )
+    # Relax normalizes logical shape BEFORE Megatron validate_args expands
+    # args.num_layers from 45 logical HF blocks to 90 physical split-hybrid sublayers.
+    _normalize_routing_replay_model_shape(args)
+    assert args.routing_replay_num_layers == 45
+    args.num_layers = 90
+
+    raw_routes = (np.arange(2 * 45 * 8, dtype=np.int32) % 288).reshape(2, 45, 8)
+    meta = {"routed_experts": pybase64.b64encode(raw_routes.tobytes()).decode("ascii")}
+    sample = Sample(tokens=[10, 11, 12], response_length=1, loss_mask=[1], status=Sample.Status.COMPLETED)
+
+    manager = ReplayManager(config=ReplayConfig(delivery="full"))
+    producer = SGLangProducer(manager, kinds={"moe"})
+    producer.accept_response(sample, meta, args)
+    assert sample.rollout_routed_experts is not None
+    assert sample.rollout_routed_experts.shape == (2, 45, 8)
+
+    fields = manager.build_tq_fields([sample], required_fields=frozenset({"rollout_routed_experts"}), model_args=args)
+    enqueued = fields["rollout_routed_experts"][0]
+    assert enqueued.shape == (2, 45, 8)
+
+    record = _RecordedLayer(3)
+    decoder = SimpleNamespace(config=SimpleNamespace(num_layers=90), layer_type_list=list("K-K-K-DE"))
+    model = SimpleNamespace(
+        module=SimpleNamespace(language_model=SimpleNamespace(decoder=decoder)),
+        modules=lambda: iter([SimpleNamespace(layer_number=8, routing_replay=record)]),
+    )
+    capture_layers = _moe_capture_layers(args, [model])
+    assert capture_layers == 45
+    bindings = list(local_moe_routers([model], capture_layers))
+    bind_full_moe_batch(
+        args,
+        {"rollout_routed_experts": [torch.from_numpy(enqueued.copy())]},
+        bindings,
+        [torch.tensor([10, 11, 12])],
+        num_layers=capture_layers,
+    )
+    [packed] = record.entries
+    torch.testing.assert_close(packed[:2], torch.from_numpy(raw_routes[:, 3, :]))
