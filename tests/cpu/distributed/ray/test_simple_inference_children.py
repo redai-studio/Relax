@@ -291,6 +291,25 @@ def test_kv_onload_failure_does_not_resume_generation(monkeypatch):
     assert manager.status == "offload"
 
 
+def test_start_kv_onload_replies_before_engines_finish_restoring():
+    # Ray runs the call as its own task and replies from that task's done
+    # callback, which queues behind the restore task the call created.
+    manager, _ = _kv_manager()
+    manager.args.inference_recovery = False
+    replied = threading.Event()
+    replied_first = []
+    manager.servers["default"].onload = lambda tags: replied_first.append(replied.wait(timeout=5))
+
+    async def scenario():
+        await asyncio.create_task(manager.start_kv_onload())
+        replied.set()
+        await manager._begin_generation()
+
+    asyncio.run(scenario())
+    assert replied_first == [True]
+    assert manager.status == "onload"
+
+
 def test_offload_waits_for_inflight_kv_onload(monkeypatch):
     # Race fixed here: the background onload flips status to "onload" only
     # after _offload_local's early-return check has looked at it, so an
