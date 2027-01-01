@@ -4,11 +4,11 @@
 
 import time
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from threading import Condition, Lock
-from typing import Any, Callable
+from typing import Any
 from uuid import uuid4
 
 import ray

@@ -38,6 +38,7 @@ from relax.backends.fsdp_turbo.model_utils import (
     sft_step_supervised_tokens,
 )
 from relax.backends.fsdp_turbo.optimizer import build_megatron_decay_param_groups
+from relax.backends.fsdp_turbo.packed_sft import indexer_compress_ratio
 from relax.backends.fsdp_turbo.sft_options import get_sft_model_options
 from relax.backends.fsdp_turbo.train_offload import HostBackups, model_storages, optimizer_storages
 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size, load_turbo_config
@@ -703,14 +704,17 @@ class FSDPTurboTrainRayActor(TrainRayActor):
 
             plans, error = [], None
             try:
+                cp = int(self.turbo.config.distributed.ulysses_parallel_size)
                 plans = restore_packed_plans(
                     lengths,
                     packed_metadata or [],
                     self._dp_rank,
                     micro_batch_size,
                     max_tokens,
-                    int(self.turbo.config.distributed.ulysses_parallel_size),
-                    int(self.turbo.model.config.text_config.indexer_compress_ratio),
+                    cp,
+                    indexer_compress_ratio(
+                        self.turbo.model.config.text_config, allow_missing=(is_sft_mode(self.args) and cp == 1)
+                    ),
                 )
                 if self._rl_train_packing is not None and len(plans) != 1:
                     raise ValueError("Turbo RL requires one optimizer batch per rollout")
@@ -732,7 +736,9 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 if not max_tokens:
                     raise ValueError("Document packing requires a positive token budget")
                 cp = int(self.turbo.config.distributed.ulysses_parallel_size)
-                ratio = int(self.turbo.model.config.text_config.indexer_compress_ratio)
+                ratio = indexer_compress_ratio(
+                    self.turbo.model.config.text_config, allow_missing=(is_sft_mode(self.args) and cp == 1)
+                )
                 microbatches = document_packs(lengths, max_tokens, cp, ratio)
             except ValueError as error:
                 packing_error = str(error)
@@ -1069,6 +1075,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 step_token_count=step_token_count,
             )
             self._backward_microbatch(loss, rollout_id, mb_idx, len(microbatches))
+            del loss
             for key, value in micro_metrics.items():
                 if key in ("nll_sum", "token_count", "mtp_numerator", "mtp_denominator"):
                     # Preserve raw sums for the exact step token-mean below.

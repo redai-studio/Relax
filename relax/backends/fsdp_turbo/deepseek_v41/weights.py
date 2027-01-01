@@ -3,32 +3,15 @@
 
 from __future__ import annotations
 
-import json
 import math
-from contextlib import ExitStack
 from pathlib import Path
-from typing import Any
 
 import torch
 
+from relax.models.deepseekv41.assets import IndexedSafetensors, engram_blocks
 
-class Checkpoint(ExitStack):
-    def __init__(self, root: Path) -> None:
-        super().__init__()
-        self.root = root
-        self.files = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
-        self.shards: dict[str, Any] = {}
 
-    def tensor(self, name: str) -> Any:
-        from safetensors import safe_open
-
-        filename = self.files[name]
-        if filename not in self.shards:
-            if Path(filename).name != filename or not filename.endswith(".safetensors"):
-                raise ValueError(f"Invalid shard filename {filename}")
-            self.shards[filename] = self.enter_context(safe_open(self.root / filename, framework="pt", device="cpu"))
-        return self.shards[filename].get_slice(name)
-
+class Checkpoint(IndexedSafetensors):
     def copy_rows(
         self,
         name: str,
@@ -70,8 +53,6 @@ class Checkpoint(ExitStack):
             dest[lo - start : hi - start].copy_(values[lo - begin : hi - begin])
 
         if engram_digests is not None:
-            from relax.models.deepseekv41.assets import engram_blocks
-
             for begin, values, factors, digest in engram_blocks(weight, scale, start, start + len(dest)):
                 engram_digests[name, begin] = digest
                 copy_block(begin, values, factors)

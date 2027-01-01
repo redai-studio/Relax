@@ -6,9 +6,8 @@ from __future__ import annotations
 
 import dataclasses
 import os
-from argparse import Namespace
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from megatron.bridge.models.model_provider import ModelProviderMixin
 from megatron.bridge.models.muse_glimmer.muse_glimmer_config import MuseGlimmerTransformerConfig
@@ -18,6 +17,10 @@ from megatron.training.vocab_utils import calculate_padded_vocab_size
 
 from .config import MuseGlimmerModelConfig, MuseGlimmerVisionConfig
 from .model import MuseGlimmerModel, get_muse_glimmer_hybrid_stack_spec
+
+
+if TYPE_CHECKING:
+    from argparse import Namespace
 
 
 _MUSE_ARCHITECTURE_KEYS: tuple[str, ...] = (
@@ -200,6 +203,12 @@ class MuseGlimmerModelProvider(ModelProviderMixin[MuseGlimmerModel], MuseGlimmer
             transformer_kwargs["num_layers_in_first_pipeline_stage"] = None
             transformer_kwargs["num_layers_in_last_pipeline_stage"] = None
         transformer = MuseGlimmerTransformerConfig(**transformer_kwargs)
+        # Preserve dynamic runtime attributes attached to the provider (e.g. NPU args
+        # mounted by model_provider.py) without deepcopying or leaking provider-only fields.
+        provider_fields = {f.name for f in dataclasses.fields(type(self))}
+        for key, value in vars(self).items():
+            if not key.startswith("_") and key not in provider_fields and not hasattr(transformer, key):
+                setattr(transformer, key, value)
         from megatron.core.utils import init_method_normal, scaled_init_method_normal
 
         if transformer.init_method is None:

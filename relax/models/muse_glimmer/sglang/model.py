@@ -8,7 +8,8 @@ includes native Muse-Glimmer 1.5 support (see package docstring).
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterable, Optional
+import inspect
+from typing import TYPE_CHECKING
 
 import torch
 from sglang.srt.layers.attention.vision import prepare_vision_attention_metadata
@@ -40,6 +41,8 @@ from relax.models.muse_glimmer.pos_embed import bilinear_indices_and_weights
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
     from sglang.srt.managers.req_types import MultimodalDataItem
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -52,13 +55,31 @@ def _invert_permutation(perm: torch.Tensor) -> torch.Tensor:
     return inv
 
 
+_SUPPORTS_ACTUAL_SEQ_LENGTHS_CPU = (
+    "actual_seq_lengths_cpu" in inspect.signature(prepare_vision_attention_metadata).parameters
+)
+
+
+def _prepare_vision_metadata(
+    cu_seqlens: torch.Tensor,
+    cu_seqlens_cpu: torch.Tensor,
+    *,
+    device: torch.device,
+    max_seqlen: int,
+):
+    kwargs: dict[str, object] = {"device": device, "max_seqlen": max_seqlen}
+    if _SUPPORTS_ACTUAL_SEQ_LENGTHS_CPU:
+        kwargs["actual_seq_lengths_cpu"] = cu_seqlens_cpu[1:].tolist()
+    return prepare_vision_attention_metadata(cu_seqlens, **kwargs)
+
+
 class _MuseGlimmerVisionModel(_UpstreamMuseGlimmerVisionModel):
     """Muse-Glimmer 1.5 vision tower with ``ij`` pos emb, CPU ``max_seqlen``, and 16K chunking."""
 
     def __init__(
         self,
         config,
-        quant_config: Optional[QuantizationConfig] = None,
+        quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__(config, quant_config=quant_config, prefix=prefix)
@@ -79,7 +100,7 @@ class _MuseGlimmerVisionModel(_UpstreamMuseGlimmerVisionModel):
 
     def _forward_chunk(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
         pixel_values = pixel_values.to(device=self.device, dtype=self.dtype)
-        grid_thw_cpu = grid_thw.detach().cpu() if grid_thw.is_cuda else grid_thw
+        grid_thw_cpu = grid_thw.detach().cpu() if grid_thw.device.type != "cpu" else grid_thw
         hidden_states = self._embed_patches(pixel_values, grid_thw_cpu)
         hidden_states = self.ln_pre(hidden_states)
 
@@ -104,13 +125,15 @@ class _MuseGlimmerVisionModel(_UpstreamMuseGlimmerVisionModel):
         full_max_seqlen = int((cu_seqlens_cpu[1:] - cu_seqlens_cpu[:-1]).max().item())
         win_max_seqlen = int((cu_window_seqlens_cpu[1:] - cu_window_seqlens_cpu[:-1]).max().item())
         metadata_by_type = {
-            "full_attention": prepare_vision_attention_metadata(
+            "full_attention": _prepare_vision_metadata(
                 cu_seqlens,
+                cu_seqlens_cpu,
                 device=self.device,
                 max_seqlen=full_max_seqlen,
             ),
-            "window_attention": prepare_vision_attention_metadata(
+            "window_attention": _prepare_vision_metadata(
                 cu_window_seqlens,
+                cu_window_seqlens_cpu,
                 device=self.device,
                 max_seqlen=win_max_seqlen,
             ),
@@ -166,7 +189,7 @@ class _MuseGlimmerVisionAdapter(_UpstreamMuseGlimmerVisionAdapter):
     def __init__(
         self,
         config,
-        quant_config: Optional[QuantizationConfig] = None,
+        quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
         tp_size = get_parallel().tp_size
@@ -182,7 +205,7 @@ class _MuseGlimmerVisionAdapter(_UpstreamMuseGlimmerVisionAdapter):
 class _MuseGlimmerTextEmbedNorm:
     """Callable embedding view applying Muse ``embed_norm`` before vision scatter."""
 
-    def __init__(self, embed_tokens: nn.Module, embed_norm: Optional[nn.Module]) -> None:
+    def __init__(self, embed_tokens: nn.Module, embed_norm: nn.Module | None) -> None:
         self._embed_tokens = embed_tokens
         self._embed_norm = embed_norm
         self.num_embeddings = embed_tokens.num_embeddings
@@ -215,10 +238,10 @@ class _MuseGlimmerEmbedRoutineLM:
 
     def __call__(
         self,
-        input_ids: Optional[torch.Tensor] = None,
-        positions: Optional[torch.Tensor] = None,
-        forward_batch: Optional[ForwardBatch] = None,
-        input_embeds: Optional[torch.Tensor] = None,
+        input_ids: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
+        forward_batch: ForwardBatch | None = None,
+        input_embeds: torch.Tensor | None = None,
         **kwargs,
     ):
         if input_embeds is None:
@@ -265,7 +288,7 @@ class MuseGlimmerForConditionalGeneration(
     def __init__(
         self,
         config,
-        quant_config: Optional[QuantizationConfig] = None,
+        quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
         # Call CausalLM init directly to avoid constructing the upstream 50-layer ViT twice.
@@ -320,7 +343,7 @@ class MuseGlimmerForConditionalGeneration(
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
-        input_embeds: Optional[torch.Tensor] = None,
+        input_embeds: torch.Tensor | None = None,
     ):
         if self.language_model_only:
             if input_embeds is None:

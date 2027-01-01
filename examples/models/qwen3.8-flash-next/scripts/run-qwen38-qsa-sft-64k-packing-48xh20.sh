@@ -60,7 +60,7 @@ esac
 source "${RELAX}/scripts/models/qwen38-flash-next.sh"
 ENV_ARGS=(
     RELAX_SKIP_NONFINITE_GRAD=0
-    RELAX_SFT_SELECTIVE_LOGITS=1
+    RELAX_SELECTIVE_LOGITS=1
     RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS=1
     RELAX_SFT_FUSED_LINEAR_CE=1
     MCORE_QSA_SPARSE_BACKEND=id_sparse
@@ -195,7 +195,7 @@ PERF_ARGS=(
     --moe-grouped-gemm
     --no-rope-fusion
     --sft-chunked-logits
-    --sft-logits-chunk-size 2048
+    --log-probs-chunk-size 2048
     --recompute-granularity full
     --recompute-method uniform
     --no-offload-train

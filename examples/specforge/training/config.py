@@ -7,7 +7,7 @@ under ``training``. Draft architecture and initialization are described by the
 HF-style draft config file, rather than additional run-config fields.
 """
 
-from typing import Any, Optional
+from typing import Any
 
 from examples.specforge.config import SpecforgeWorkflowConfig
 
@@ -16,7 +16,7 @@ class OfflineConfigBuilder:
     """Translate either supported draft algorithm into a SpecForge training
     recipe."""
 
-    def __init__(self, config: SpecforgeWorkflowConfig, draft_checkpoint_override: Optional[str] = None):
+    def __init__(self, config: SpecforgeWorkflowConfig, draft_checkpoint_override: str | None = None):
         self.config = config
         # The warm-start directory produced by the workflow's init stage
         # (`dspark_v4/init_from_target.py`), which is only known at

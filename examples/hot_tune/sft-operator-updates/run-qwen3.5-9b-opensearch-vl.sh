@@ -101,7 +101,7 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} \
     --tensor-model-parallel-size 2 --pipeline-model-parallel-size 1 --context-parallel-size 1 \
     --expert-model-parallel-size "${DEFAULT_EP}" --expert-tensor-parallel-size 1 \
     --sequence-parallel --calculate-per-token-loss --no-rope-fusion \
-    --colocate --no-offload-train --cross-entropy-loss-fusion --sft-chunked-logits --sft-logits-chunk-size 1024 \
+    --colocate --no-offload-train --cross-entropy-loss-fusion --sft-chunked-logits --log-probs-chunk-size 1024 \
     --recompute-loss-function --recompute-granularity full --recompute-method uniform --recompute-num-layers 1 \
     --optimizer adam --lr 2e-5 --min-lr 0 --lr-decay-style cosine --lr-warmup-fraction 0.1 \
     --weight-decay 0 --adam-beta1 0.9 --adam-beta2 0.999 --adam-eps 1e-8 --clip-grad 1.0 \

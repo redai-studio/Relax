@@ -12,11 +12,10 @@ import inspect
 import os
 import time
 import uuid
-from argparse import Namespace
 from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import TYPE_CHECKING, Any
 
 from rl_lens import RLTracer, Stage, TraceConfig, iteration_context
 from rl_lens import current_headers as current_headers
@@ -34,6 +33,11 @@ from rl_lens import traced as traced
 
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from argparse import Namespace
+    from collections.abc import Callable, Iterator
 
 
 logger = get_logger(__name__)

@@ -8,8 +8,6 @@ import fcntl
 import hashlib
 import json
 import sqlite3
-from collections.abc import Iterator
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from examples.specforge.data.io import atomic_jsonl, fingerprint, serialize
@@ -18,6 +16,9 @@ from examples.specforge.relax_adapter.corpus import iter_rows
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from pathlib import Path
+
     from examples.specforge.data.regen.config import GenerationConfig
 
 

@@ -6,12 +6,15 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Callable
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from relax.agentic.pipeline import GroupInput
 from relax.agentic.pipeline.runtime import RuntimeDomain, RuntimeGroupStream
 from relax.utils.types import Sample
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 _PreparedGroup = tuple[RuntimeGroupStream, str | None, tuple[int | str, ...]]

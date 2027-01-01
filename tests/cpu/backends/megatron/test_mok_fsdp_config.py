@@ -83,6 +83,19 @@ def test_mok_targeted_fp8_keeps_bf16_storage_and_binds_weight_refresh(fp8_mok_ar
     assert global_fp8.fp8 == "hybrid"
 
 
+def test_fp8_mok_optimized_rejects_ambiguous_settings() -> None:
+    from relax.utils.arguments import _resolve_fp8_targets
+
+    args = _parse_fp8_args("--fp8-target-modules", "attention", "--mok-fp8-optimized")
+    with pytest.raises(ValueError, match="routed-experts"):
+        _resolve_fp8_targets(args)
+
+    # Even an explicit request for the default BF16 transport conflicts with FP8 transport.
+    args = _parse_fp8_args("--mok-fp8-optimized", "--mok-fp8-transport", "bf16")
+    with pytest.raises(ValueError, match="cannot be combined"):
+        _resolve_fp8_targets(args)
+
+
 @pytest.mark.parametrize(
     "setting,error",
     [
@@ -163,7 +176,7 @@ def test_fp8_loss_only_stage_skips_projection_and_mok_work() -> None:
 
 
 @pytest.fixture
-def mixed_mok_model(monkeypatch: pytest.MonkeyPatch) -> torch.nn.Module:
+def mixed_mok_model(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> torch.nn.Module:
     import sys
     from types import ModuleType, SimpleNamespace
 
@@ -171,7 +184,13 @@ def mixed_mok_model(monkeypatch: pytest.MonkeyPatch) -> torch.nn.Module:
     from torch import nn
 
     model = nn.Module()
-    model.config = config = _config(num_layers=2, moe_layer_freq=[0, 1])
+    fsdp = getattr(request, "param", "fsdp") == "fsdp"
+    model.config = config = _config(
+        num_layers=2,
+        moe_layer_freq=[0, 1],
+        gradient_accumulation_fusion=not fsdp,
+        moe_megakernel_backend_config={"fsdp_bf16": fsdp, "shared_expert_mode": "native"},
+    )
     model.decoder = nn.Module()
     dense, routed = nn.Module(), nn.Module()
     model.decoder.layers = nn.ModuleList([dense, routed])
@@ -195,7 +214,8 @@ def mixed_mok_model(monkeypatch: pytest.MonkeyPatch) -> torch.nn.Module:
         # Hopper CI lacks the Blackwell MoK constructor. Expose only the metadata
         # consumed by the binding code, with the same live split parameters.
         class RoutedExperts(nn.Module):
-            fsdp_bf16 = True
+            fsdp_bf16 = fsdp
+            native_single_grouped_weights = False
             ultra_ep = swiglu_limit = situ_beta = _relax_routed_forward = None
             num_local_experts = config.num_moe_experts
             hidden_size = config.hidden_size
@@ -230,6 +250,36 @@ def test_fp8_mok_rejects_globally_dense_model(
         configure_mok(model, fp8_mok_args)
 
 
+@pytest.mark.parametrize("graph", ["none", "local"])
+def test_mok_fp8_optimized_uses_an_overlap_stream_only_in_eager_mode(
+    mixed_mok_model: torch.nn.Module, graph: str
+) -> None:
+    from unittest.mock import patch
+
+    from relax.backends.megatron.fp8.mok_binding import configure_mok
+    from relax.backends.megatron.fp8.mok_hybrid import before_step
+    from relax.utils.arguments import _resolve_fp8_targets
+
+    args = _parse_fp8_args(
+        "--moe-megakernel-backend",
+        "mok",
+        "--use-megatron-fsdp",
+        "--fp8-target-modules",
+        "routed-experts",
+        "--mok-fp8-optimized",
+        "--cuda-graph-impl",
+        graph,
+    )
+    args.moe_megakernel_backend_config = mixed_mok_model.config.moe_megakernel_backend_config
+    _resolve_fp8_targets(args)
+    _resolve_fp8_targets(args)
+    configure_mok(mixed_mok_model, args)
+    with patch.object(torch.cuda, "Stream") as stream:
+        release = before_step(args, 0, 0, [mixed_mok_model], None, None)
+        assert stream.call_count == (1 if graph == "none" else 0)
+        release()
+
+
 def test_fp8_mok_skips_dense_layers_and_requires_routed_bindings(
     mixed_mok_model: torch.nn.Module, fp8_mok_args: argparse.Namespace
 ) -> None:
@@ -258,6 +308,32 @@ def test_fp8_mok_skips_dense_layers_and_requires_routed_bindings(
     assert callable(backend._relax_routed_forward)
 
 
+@pytest.mark.parametrize("mixed_mok_model", ["ddp"], indirect=True)
+def test_fp8_mok_ddp_provider_binds_only_qwen4_after_freezing(
+    mixed_mok_model: torch.nn.Module, fp8_mok_args: argparse.Namespace
+) -> None:
+    from relax.backends.megatron.model_provider import wrap_model_provider_with_freeze
+
+    model, args = mixed_mok_model, fp8_mok_args
+    args.use_megatron_fsdp = False
+    args.use_distributed_optimizer = True
+    args.gradient_accumulation_fusion = True
+    args.moe_megakernel_backend_config = {"shared_expert_mode": "native"}
+    provider = wrap_model_provider_with_freeze(lambda: model, args)
+    with pytest.raises(ValueError, match="FP8 MoK DDP"):
+        provider(vp_stage=0)
+
+    model.config.hf_text_config = argparse.Namespace(model_type="qwen4_moe_text")
+    args.freeze_params_name_list = ["linear_fc2"]
+    with pytest.raises(ValueError, match="frozen routed expert"):
+        provider(vp_stage=0)
+
+    args.freeze_params_name_list = []
+    args.only_train_params_name_list = [".*"]
+    bound = provider(vp_stage=0)
+    assert callable(bound.decoder.layers[1].mlp.megakernel_experts._relax_routed_forward)
+
+
 @pytest.mark.parametrize("fail", [False, True], ids=["optimizer", "schedule-error"])
 def test_fp8_mok_train_one_step_releases_cached_weights(
     monkeypatch: pytest.MonkeyPatch, mixed_mok_model: torch.nn.Module, fp8_mok_args: argparse.Namespace, fail: bool
@@ -279,11 +355,13 @@ def test_fp8_mok_train_one_step_releases_cached_weights(
     monkeypatch.setattr(trainer, "_is_global_zero_token_step", lambda _: False)
     # Only the device cast is external. Use the real step hook, weight cache and cleanup.
     monkeypatch.setattr(mok_hybrid, "_weight_group", lambda weights: torch.empty(1))
+    casts: list[tuple] = []
 
     def schedule(**kwargs: object) -> list:
         weights = mok_hybrid._weights(backend, backend.autograd_routed_parameters)
-        assert backend._routed_weight_view_cache is weights
-        if fail:
+        assert mok_hybrid._weights(backend, backend.autograd_routed_parameters) is weights
+        casts.append(weights)
+        if fail and len(casts) == 1:
             raise RuntimeError("schedule failed")
         return []
 
@@ -302,7 +380,12 @@ def test_fp8_mok_train_one_step_releases_cached_weights(
         trainer.train_one_step(*inputs)
         optimizer.step.assert_called_once()
     assert backend._routed_weight_view_cache is None
-    assert backend._hybrid_stats == [1, 0, 0]
+    # Outside the update casts must not be retained. A retry must rebuild them.
+    mok_hybrid._weights(backend, backend.autograd_routed_parameters)
+    assert backend._routed_weight_view_cache is None
+    trainer.train_one_step(*inputs)
+    assert casts[1] is not casts[0]
+    assert backend._routed_weight_view_cache is None
 
 
 def test_mok_ordinary_ddp_still_requires_fused_accumulation():

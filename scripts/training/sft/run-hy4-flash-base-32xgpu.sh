@@ -196,7 +196,7 @@ PY
 )"
     MULTIMODAL_ARGS=(
         --sft-chunked-logits
-        --sft-logits-chunk-size "$chunk"
+        --log-probs-chunk-size "$chunk"
         --recompute-loss-function
         --apply-chat-template-kwargs "$template_kwargs"
         --seed 42

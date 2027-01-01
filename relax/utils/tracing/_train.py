@@ -9,11 +9,11 @@ training samples with optimizer update decisions using CPU metadata only.
 from __future__ import annotations
 
 import inspect
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
-from typing import Any, Callable, Iterator, TypeVar, cast
+from typing import Any, TypeVar, cast
 
 from relax.utils.agentic_obs.writers import best_effort
 from relax.utils.logging_utils import get_logger

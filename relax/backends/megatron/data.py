@@ -28,6 +28,7 @@ from relax.utils import tracking_utils
 from relax.utils.data import zigzag
 from relax.utils.data.data import get_minimum_num_micro_batch_size
 from relax.utils.data.packing import (
+    fp8_cp_document_rows,
     get_binpack_partitions,
     padded_document_length,
     padded_token_budget,
@@ -567,7 +568,7 @@ def get_batch(
             extra_keys.append("response_indices")
         if "mimo_cp_image_rows" in data_iterator.rollout_data:
             extra_keys.append("mimo_cp_image_rows")
-        if Envs.RELAX_SFT_SELECTIVE_LOGITS:
+        if Envs.RELAX_SELECTIVE_LOGITS and "selective_loss_masks_cpu" in data_iterator.rollout_data:
             extra_keys.append("selective_loss_masks_cpu")
         if "embedding_positions" in data_iterator.rollout_data:
             extra_keys.append("embedding_positions")
@@ -711,9 +712,8 @@ def get_batch(
         packed_seq_params = None
 
     elif global_packed_thd_cp:
-        # GLM Bridge consumes a single global THD row. Keep one physical
-        # layout for the Bridge, rank-local tokens, and the external SFT loss.
-        align_size = 2 * cp_size * mpu.get_tensor_model_parallel_world_size()
+        # Bridge output and rollout log probabilities must use the same document boundaries.
+        align_size = vl_cp_document_alignment(args, mpu.get_tensor_model_parallel_world_size(), cp_size)
         valid_lengths = [t.numel() for t in tokens]
         padded_lengths = [padded_document_length(length, align_size) for length in valid_lengths]
         padded_tokens = [
@@ -797,7 +797,7 @@ def get_batch(
                 cu_seqlens_q_padded=cu_seqlens_padded,
                 cu_seqlens_kv_padded=cu_seqlens_padded,
             )
-            if args.qwen38_sft_mok_packing:
+            if fp8_cp_document_rows(args, cp_size) is not None:
                 vlm_packed_seq_params.qwen38_sft_document_alignment = align_size
             # Preserve producer-owned physical boundaries for QSA without device synchronization.
             select_offsets = [0]

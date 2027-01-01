@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import os
 import socket
-from collections.abc import Callable, Sequence
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -50,6 +49,8 @@ from relax.utils.timer import TimelineEvent, Timer
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
     from relax.utils.straggler.core.timers import StragglerTimers
 
 

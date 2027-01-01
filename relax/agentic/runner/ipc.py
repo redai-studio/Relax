@@ -26,15 +26,18 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from relax.agentic.profile import agentic_trace_events, mark_agentic_event
 from relax.utils.agentic_obs.writers import best_effort, submit_background
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
 
 
 # Repository root used as the launcher subprocess import root and local socket

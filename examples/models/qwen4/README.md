@@ -1,4 +1,8 @@
-# Qwen4 RL
+# Qwen4
+
+可配置上下文长度的低精度微调见 [Blackwell SFT](#blackwell-sft)。
+
+## Qwen4 RL
 
 基于 GitHub `redai-studio/Relax` 的 DAPO Math 文本 RL recipe，先在 16 卡上验收，再做效果对照。参考 [Miles #5141](https://github.com/radixark/miles/pull/5141)，固定参考 head `f17b4cfec4f9a33e3dd4f8a362a8cefb71e815c9`。多模态 FP8 训练见 [OpenR1MM FP8](#openr1mm-fp8)。
 
@@ -118,3 +122,16 @@ bash examples/models/qwen4/scripts/run-qwen4-35B-A3B-openr1mm-fp8-16xh800.sh
 默认跑 2 步 GRPO，每步 128 题 × 8 条，global batch 1024，context 32768。训练使用 TP2 / PP2 / CP4 / EP8 / ETP1，rollout 使用 TP2 / EP2，开启 R3，保留 BF16 KV，关闭 MTP。只有路由专家使用 blockwise FP8，权重同步时在线量化。
 
 使用包含最新 `docker/patch/sglang/v1.0.0.patch` 的镜像。`--sglang-qwen4-preload-ple` 让 Rollout 在 dummy 初始化时从 HF 预加载冻结的 PLE 大表。默认 `VERIFY_REFIT=1`，前两次同步后抽查每层一个本地专家的权重和 scale。设为 `VERIFY_REFIT=0` 时不加载外部模型包，仍预加载 PLE。跑 3 步时设置 `NUM_ROLLOUT=3`。
+
+## Blackwell SFT
+
+Qwen4-35B-A3B 使用[长上下文 SFT 脚本](../../../scripts/training/sft/run-qwen38-long-context.sh)。按[训练指南](../../../docs/zh/guide/qwen38-long-context.md#qwen4) 设置 `MODEL_DIR`、`DATA_DIR`、`SAVE_DIR` 和 `MEGATRON` 后，可在 32 张 Blackwell GPU 上启动 256K FP8 训练。
+
+```bash
+QWEN_LONG_CONTEXT_MODEL=qwen4 \
+CONTEXT_LENGTH=256k \
+PRECISION=fp8-hybrid \
+bash scripts/training/sft/run-qwen38-long-context.sh
+```
+
+该配置在主干和 MTP 的 Attention 投影、MoK 路由专家上启用 FP8 HYBRID。`--mok-fp8-optimized` 同时启用 FP8 分发和写回、直接打包、前向 FC1 与 SwiGLU 融合，仅在 eager 模式下启用反向 dX 与 dW1 重叠。做消融时用原有的 MoK 选项替换这个开关，两种写法不能混用。省略 `PRECISION` 且未启用 `USE_MXFP8` 时使用 BF16。对照实验请分别设置 `EXP_NAME`。

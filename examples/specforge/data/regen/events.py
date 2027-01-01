@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 from examples.specforge.data.io import fingerprint
@@ -14,6 +13,8 @@ from examples.specforge.relax_adapter.rendering import validate_supervision
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from examples.specforge.data.regen.config import GenerationConfig
 
 

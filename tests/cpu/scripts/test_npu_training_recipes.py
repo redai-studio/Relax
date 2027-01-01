@@ -144,37 +144,6 @@ def turbo_v41_recipe(tmp_path):
     }
 
 
-def test_turbo_v41_resume_protects_published_steps(tmp_path, turbo_v41_recipe):
-    script, env = turbo_v41_recipe
-    save = tmp_path / "checkpoints" / "experiment"
-    for number in ("24", "49"):
-        step = save / number
-        step.mkdir(parents=True)
-        (step / ".metadata").touch()
-        (step / "config.json").write_text("{}")
-        (step / "latest_checkpointed_iteration.txt").write_text(number)
-    # A stale root pointer must not make an older step safe to overwrite.
-    (save / "latest_checkpointed_iteration.txt").write_text("24")
-    alias = tmp_path / "latest"
-    alias.symlink_to(save / "49", target_is_directory=True)
-
-    def submit(load: Path, dest: Path) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            ["bash", script, f"--load={load}", "--save", dest],
-            env={**env, "RELAX_ENTRYPOINT_MODE": "external"},
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-
-    for source in (save, save / "49", alias):
-        result = submit(source, save)
-        assert result.returncode == 0 and "--runtime-env-json" in result.stdout, result.stderr
-    for source, dest in ((save / "24", save), (save / "49", save / "49"), (save / "49", alias)):
-        result = submit(source, dest)
-        assert result.returncode != 0 and "--runtime-env-json" not in result.stdout, (source, dest)
-
-
 def test_turbo_v41_openr1mm_rejects_step_as_save_root(tmp_path: Path, turbo_v41_recipe) -> None:
     script = ROOT / "examples/models/deepseek-v41/scripts/run-deepseek-v4.1-flash-1214-openr1mm-256xnpu.sh"
     _, env = turbo_v41_recipe

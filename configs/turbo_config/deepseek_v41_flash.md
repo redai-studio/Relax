@@ -1,10 +1,8 @@
 # DeepSeek V4.1 Flash on 910C
 
-Use the same [910C image](../../docker/Dockerfile.npu) on all 16 Ray hosts in one supernode. Each host exposes eight physical cards as 16 logical NPUs.
+Use the same [910C image](../../docker/Dockerfile.npu) built from this revision on all 16 Ray hosts in one supernode. Each host exposes eight physical cards as 16 logical NPUs.
 
-Build the image from this revision. The [HyperMulticore patch](../../docker/npu_patch/hyper-multicore.patch) leaves mHC tiling registration to CANN. An older wheel can register the same functions twice and produce non-finite values.
-
-Use the matching Relax checkout at `/root/Relax` on every host. Mount it there if the image does not include Relax. Mounting the checkout alone does not update the installed wheels.
+Run both recipes from the matching Relax checkout at `/root/Relax`. If the image does not include the checkout, mount it there on every host.
 
 ## Run multimodal SFT
 
@@ -27,7 +25,7 @@ Use `DRY_RUN=1` to inspect the command or `NUM_STEPS=8` for a short run. Read pe
 
 ## Run multimodal GRPO
 
-Run the [OpenR1MM recipe](../../examples/models/deepseek-v41/scripts/run-deepseek-v4.1-flash-1214-openr1mm-256xnpu.sh) once on the Ray head. Use the shared 910C image and matching checkout described above. The image includes the [SGLang patch](../../docker/npu_patch/sglang-npu.patch), [FSDPTurbo patch](../../docker/npu_patch/fsdpturbo.patch) and [router with expert ID support](../../docker/patch/sglang-router/README.md).
+Run the [OpenR1MM recipe](../../examples/models/deepseek-v41/scripts/run-deepseek-v4.1-flash-1214-openr1mm-256xnpu.sh) once on the Ray head.
 
 Mount the composite 1214 BF16 checkpoint and the OpenR1MM `stratified-eval128-v1` directory at the same paths on all 16 hosts. Both `train.parquet` and `eval.parquet` need `prompt`, `image` and `label` columns. The [reward function](../../examples/models/deepseek-v41/rewards/openr1mm.py) compares the generated answer with `label`. Keep the 128 evaluation prompts out of training.
 

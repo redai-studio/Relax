@@ -397,7 +397,7 @@ PERF_ARGS=(
 
    --no-store-param-remainders
    --sft-chunked-logits
-   --sft-logits-chunk-size ${SFT_LOGITS_CHUNK_SIZE:-2048}
+   --log-probs-chunk-size ${LOG_PROBS_CHUNK_SIZE:-2048}
 
    # The MTP head shifts per-token rotary frequencies by the prediction depth,
    # which needs the unfused rotary path.

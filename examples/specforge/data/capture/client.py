@@ -10,7 +10,6 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Optional
 
 import torch
 
@@ -60,7 +59,7 @@ def load_draft_capture_layers(draft_config_path: str) -> list[int]:
     return list(layer_ids)
 
 
-def load_draft_sliding_window(draft_config_path: str) -> Optional[int]:
+def load_draft_sliding_window(draft_config_path: str) -> int | None:
     """Read the capture window, not the model's per-layer attention window.
 
     DFlash retains complete context, including for mixed attention drafts;
@@ -92,7 +91,7 @@ def load_preformatted_metadata(data_path: str, limit) -> list[dict]:
     return [{"tokens": row.get("tokens")} for _, row in iter_preformatted_rows(data_path, limit)]
 
 
-def resolve_max_length(rows: list, requested: Optional[int]) -> int:
+def resolve_max_length(rows: list, requested: int | None) -> int:
     declared_lengths = [row.get("tokens") for row in rows]
     if not declared_lengths or any(type(length) is not int or length < 1 for length in declared_lengths):
         raise ValueError("preformatted rows must declare positive `tokens` for faithful compact capture")
@@ -105,7 +104,7 @@ def resolve_max_length(rows: list, requested: Optional[int]) -> int:
     return requested if requested is not None else required
 
 
-def build_compact_capture_plan(loss_mask: torch.Tensor, sliding_window: Optional[int]) -> tuple:
+def build_compact_capture_plan(loss_mask: torch.Tensor, sliding_window: int | None) -> tuple:
     """Keep every trainable run plus the exact left context DSpark reads.
 
     Runs shorter than two tokens cannot produce a valid anchor and are omitted.
@@ -165,8 +164,8 @@ def _tokenize_preformatted_batch(
     indexed_rows: list[tuple],
     tokenizer,
     max_length: int,
-    sliding_window: Optional[int],
-    vocab_size: Optional[int] = None,
+    sliding_window: int | None,
+    vocab_size: int | None = None,
 ) -> tuple:
     """Prepare a bounded batch and preserve each row's source index."""
     prepared = []
@@ -205,10 +204,10 @@ def iter_tokenized_preformatted_batches(
     limit,
     tokenizer,
     max_length: int,
-    sliding_window: Optional[int],
+    sliding_window: int | None,
     tokenize_batch_size: int,
     *,
-    vocab_size: Optional[int] = None,
+    vocab_size: int | None = None,
 ):
     """Stream bounded tokenizer batches without retaining the whole corpus."""
     if tokenize_batch_size < 1:

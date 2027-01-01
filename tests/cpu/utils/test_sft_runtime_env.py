@@ -54,6 +54,19 @@ def test_post_process_env_keeps_credentials_out_of_logs(monkeypatch):
     assert all(name in messages for name in expected)
 
 
+@pytest.mark.parametrize("name", ["RELAX_SFT_SELECTIVE_LOGITS", "RELAX_RL_SELECTIVE_LOGITS"])
+def test_training_env_migrates_selective_logits(monkeypatch, name):
+    monkeypatch.delenv("RELAX_SELECTIVE_LOGITS", raising=False)
+    monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
+    args = _make_args()
+    args.train_env_vars = {name: "1"}
+    with pytest.raises(ValueError, match=f"{name}.*RELAX_SELECTIVE_LOGITS"):
+        post_process_env(args, {"env_vars": {}})
+
+    args.train_env_vars = {"RELAX_SELECTIVE_LOGITS": "1"}
+    assert "RELAX_SELECTIVE_LOGITS" not in post_process_env(args, {"env_vars": {}})["env_vars"]
+
+
 def test_sft_tq_shards_is_registered_and_typed(monkeypatch):
     monkeypatch.setenv("RELAX_SFT_TQ_SHARDS", "3")
     args = SimpleNamespace(loss_type="sft", sft_async_prepack=True)

@@ -30,12 +30,9 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 
-try:
-    from megatron.core.transformer import multi_token_prediction as _mtp_mod
+from megatron.core.transformer import multi_token_prediction as _mtp_mod
 
-    from relax.models.common import chunked_mtp_loss as _patch
-except Exception as exc:  # pragma: no cover
-    pytest.skip(f"megatron/relax unavailable: {exc}", allow_module_level=True)
+from relax.models.common import chunked_mtp_loss as _patch
 
 
 def _native_process_mtp_loss(*args, **kwargs):

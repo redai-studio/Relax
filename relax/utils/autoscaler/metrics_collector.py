@@ -13,7 +13,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from relax.utils.logging_utils import get_logger
 
@@ -376,7 +376,7 @@ class MetricsCollector:
             int(config.condition_window_secs / config.metrics_interval_secs),
         )
         self._history: deque = deque(maxlen=history_size)
-        self._session: Optional[Any] = None  # aiohttp.ClientSession
+        self._session: Any | None = None  # aiohttp.ClientSession
         # Number of active engines used as the coverage denominator.
         self._last_num_candidates: int = 0
 
@@ -421,7 +421,7 @@ class MetricsCollector:
         engine_url: str,
         engine_id: str,
         instance_id: str | None = None,
-    ) -> Optional[EngineMetrics]:
+    ) -> EngineMetrics | None:
         """Fetch and parse metrics from a single engine.
 
         Args:
@@ -563,7 +563,7 @@ class MetricsCollector:
 
         return metrics_dict
 
-    def add_snapshot(self, snapshot: dict[str, EngineMetrics], num_candidates: Optional[int] = None) -> None:
+    def add_snapshot(self, snapshot: dict[str, EngineMetrics], num_candidates: int | None = None) -> None:
         """Add a metrics snapshot to history.
 
         Args:

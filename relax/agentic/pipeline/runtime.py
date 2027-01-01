@@ -9,9 +9,6 @@ import base64
 import os
 import time
 import uuid
-from argparse import Namespace
-from collections.abc import Awaitable, Callable, Sequence
-from concurrent.futures import Executor
 from dataclasses import dataclass, field
 from functools import partial
 from io import BytesIO
@@ -76,6 +73,10 @@ from relax.utils.score_centering import (
 
 
 if TYPE_CHECKING:
+    from argparse import Namespace
+    from collections.abc import Awaitable, Callable, Sequence
+    from concurrent.futures import Executor
+
     from relax.utils.types import Sample
 
 

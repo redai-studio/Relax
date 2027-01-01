@@ -220,7 +220,7 @@ async def test_component_constructor_initializes_shared_runner(component, monkey
         qwen38_sft_mok_packing=False,
         sft_async_prepack=False,
         sft_train_data_prefetch=False,
-        sft_logits_chunk_size=1024,
+        log_probs_chunk_size=1024,
         tq_config={},
         kl_coef=0,
         megatron_to_hf_mode="raw",

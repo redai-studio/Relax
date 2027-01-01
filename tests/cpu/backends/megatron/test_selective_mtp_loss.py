@@ -9,11 +9,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-
-try:
-    from relax.models.common import chunked_mtp_loss as patch
-except ImportError as exc:
-    pytest.skip(f"Megatron unavailable: {exc}", allow_module_level=True)
+from relax.models.common import chunked_mtp_loss as patch
 
 
 class Head(torch.nn.Module):
@@ -244,7 +240,7 @@ def test_selective_mtp_process_gates_and_rolled_mask(monkeypatch, fallback):
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
     # Model the pinned image's acceptance API even when running on older MCore.
     monkeypatch.setattr(patch, "_COMPUTE_MTP_ACCEPTANCE_COUNTS", lambda *_args: None)
-    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "0" if fallback == "disabled" else "1")
+    monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", "0" if fallback == "disabled" else "1")
     monkeypatch.setattr(patch, "_chunked_mtp_enabled", lambda: True)
     monkeypatch.setattr(patch, "_main_update_token_normalization_enabled", lambda: False)
     monkeypatch.setattr(patch, "_resolve_chunk_size", lambda: 3)
@@ -335,7 +331,7 @@ def test_mxfp8_mtp_projects_aligned_chunks_with_a_sparse_cp_plan(monkeypatch):
             return F.linear(hidden, self.weight), None
 
     cp_group = SimpleNamespace(size=lambda: 2)
-    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "1")
+    monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", "1")
     monkeypatch.setenv("RELAX_SFT_MTP_ACCEPTANCE_METRICS", "0")
     monkeypatch.setattr(patch, "_resolve_chunk_size", lambda: 16)
     monkeypatch.setattr(patch, "_main_update_token_normalization_enabled", lambda: False)
@@ -431,7 +427,7 @@ def test_teacher_mask_multi_depth_loss_gradients_and_acceptance(monkeypatch, all
     head = Head()
     outputs = []
     for enabled in (False, True):
-        monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", str(int(enabled)))
+        monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", str(int(enabled)))
         scaled.clear()
         tracked.clear()
         head.rows.clear()

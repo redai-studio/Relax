@@ -16,10 +16,9 @@ from __future__ import annotations
 import asyncio
 import copy
 import uuid
-from argparse import Namespace
 from collections import OrderedDict
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any, AsyncIterator, Iterable, Literal, Mapping
+from typing import TYPE_CHECKING, Any, Literal
 
 from relax.agentic.observability import sample_reward_fields
 from relax.utils.agentic_obs import (
@@ -34,6 +33,9 @@ from relax.utils.logging_utils import get_logger
 
 
 if TYPE_CHECKING:
+    from argparse import Namespace
+    from collections.abc import AsyncIterator, Iterable, Mapping
+
     from relax.agentic.pipeline import GroupExport
     from relax.agentic.pipeline.runtime import RuntimeGroupStream
     from relax.utils.types import Sample

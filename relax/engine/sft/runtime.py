@@ -215,7 +215,7 @@ def should_use_sft_chunked(args: Namespace) -> bool:
 
 def should_use_sft_selective_logits(args: Namespace, qkv_format: str) -> bool:
     """Enable supervised-row projection for chunked THD SFT."""
-    return Envs.RELAX_SFT_SELECTIVE_LOGITS and qkv_format == "thd" and should_use_sft_chunked(args)
+    return Envs.RELAX_SELECTIVE_LOGITS and qkv_format == "thd" and should_use_sft_chunked(args)
 
 
 def sft_partition_prefix(args: Namespace) -> str:

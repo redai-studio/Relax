@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from relax.backends.sglang.admin_auth import admin_request_headers, load_turbo_admin_key
@@ -145,18 +146,21 @@ def length_round_sampler(args, algo_key: str, dp_size: int):
             raise ValueError("use_packing with a global SFT plan requires positive max_tokens_per_gpu")
         if int(distributed.get("tensor_parallel_size") or 1) != 1:
             raise ValueError("Document packing currently requires TP1")
-        if not getattr(args, "calculate_per_token_loss", False) or not (payload.get("memory") or {}).get("chunk_loss"):
-            raise ValueError("Packed length rounds require per-token loss and chunk loss")
+        cp_size = int(distributed.get("ulysses_parallel_size") or 1)
+        if not getattr(args, "calculate_per_token_loss", False):
+            raise ValueError("Packed length rounds require per-token loss")
         with open(os.path.join(args.hf_checkpoint, "config.json"), encoding="utf-8") as file:
             hf = json.load(file)
         text_config = hf.get("text_config", hf)
         # Use the same model-specific padding as the actor, never guess a default.
-        ratio = int(text_config["indexer_compress_ratio"])
+        from .packed_sft import indexer_compress_ratio
+
+        ratio = indexer_compress_ratio(text_config, allow_missing=(cp_size == 1))
         packing = dict(
             greedy=options.sft_greedy_packing,
             sort_rounds=options.sft_length_sorted_rounds,
             packing_limit=limit,
-            cp_size=int(distributed.get("ulysses_parallel_size") or 1),
+            cp_size=cp_size,
             compress_ratio=ratio,
         )
     elif kv_size > 1 and args.max_tokens_per_gpu:
@@ -371,6 +375,25 @@ def resolve_sft_sample_limit(args) -> int | None:
     return min(limit, budget - budget % V41_PAD_MULTIPLE)
 
 
+def _validate_v41_sft_paths(args) -> None:
+    """Check the final paths after CLI and custom YAML overrides have been merged."""
+    from relax.utils.model_assets import get_local_model_assets
+
+    from .checkpoint_metadata import validate_sft_save_directory
+
+    _, config = get_local_model_assets(getattr(args, "hf_checkpoint", None))
+    if config.get("model_type") != "deepseek_v41":
+        return
+    if args.save:
+        validate_sft_save_directory(args.save, args.load)
+    if not (Path(args.hf_checkpoint) / "model.safetensors.index.json").is_file():
+        raise ValueError(f"Missing checkpoint index in {args.hf_checkpoint}")
+    if isinstance(args.prompt_data, str) and args.prompt_data.endswith((".jsonl", ".parquet", ".yaml", ".yml")):
+        data = Path(args.prompt_data)
+        if not data.is_dir() and (not data.is_file() or not data.stat().st_size):
+            raise ValueError(f"Missing training data: {data}")
+
+
 def validate_fsdp_turbo_args(args) -> None:
     """Validate Relax args without importing ``fsdp_turbo`` during parsing.
 
@@ -453,3 +476,4 @@ def validate_fsdp_turbo_args(args) -> None:
         raise ValueError("Invalid fsdp_turbo configuration:\n  - " + "\n  - ".join(problems))
     if is_sft:
         args.sft_max_sample_length = resolve_sft_sample_limit(args)
+        _validate_v41_sft_paths(args)

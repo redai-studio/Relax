@@ -7,12 +7,16 @@ import json
 import math
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
 
 from ..turbo_config_utils import V41_PAD_MULTIPLE as PAD_MULTIPLE
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
 
 
 def model_options(config: dict[str, Any], depth: int | None) -> dict[str, Any]:
@@ -85,7 +89,7 @@ def model_options(config: dict[str, Any], depth: int | None) -> dict[str, Any]:
         vision_downsample_ratio=vision["downsample_ratio"],
         vision_max_n_token=vision["max_image_tokens"],
         vision_min_pixels=vision["min_pixels"],
-        vision_max_wh_ratio=vision["max_wh_ratio"],
+        vision_max_wh_ratio=vision.get("max_wh_ratio"),
         image_token_id=config["image_token_id"],
     )
 

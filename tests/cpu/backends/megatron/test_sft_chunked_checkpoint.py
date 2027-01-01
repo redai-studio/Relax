@@ -34,7 +34,7 @@ def _setup(monkeypatch, labels, chunk_size, temperature):
     return Namespace(
         recompute_loss_function_use_reentrant=True,
         opd_log_prob_top_k=0,
-        sft_logits_chunk_size=chunk_size,
+        log_probs_chunk_size=chunk_size,
         rollout_temperature=temperature,
         entropy_coef=0,
         advantage_estimator=None,
@@ -236,7 +236,7 @@ def test_selective_logits_loss_main_grad_and_work(monkeypatch, mask_kind, enable
     # by test_packing_metrics. Assert the public metrics consumed by training.
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda _group: 1)
-    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", str(int(enabled)))
+    monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", str(int(enabled)))
     torch.manual_seed(71)
     hidden = torch.randn(23, 9, requires_grad=not frozen_hidden)
     weight = torch.randn(31, 9, requires_grad=True)
@@ -290,7 +290,7 @@ def test_selective_logits_loss_main_grad_and_work(monkeypatch, mask_kind, enable
 
 
 def test_selective_logits_empty_mask_fused_ce_runs_single_dummy_row(monkeypatch):
-    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "1")
+    monkeypatch.setenv("RELAX_SELECTIVE_LOGITS", "1")
     monkeypatch.setenv("RELAX_SFT_FUSED_LINEAR_CE", "1")
     torch.manual_seed(73)
     hidden = torch.randn(17, 9, requires_grad=True)

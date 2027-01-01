@@ -109,7 +109,7 @@ PERF_ARGS=(
    --cross-entropy-loss-fusion
    --no-rope-fusion
    --sft-chunked-logits
-   --sft-logits-chunk-size ${SFT_LOGITS_CHUNK_SIZE:-2048}
+   --log-probs-chunk-size ${LOG_PROBS_CHUNK_SIZE:-2048}
 
    --colocate
 )

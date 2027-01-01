@@ -75,8 +75,18 @@ def padded_token_budget(max_tokens: int, pad_size: int) -> int:
     return (max_tokens // pad_size) * pad_size
 
 
+def fp8_cp_document_rows(args: Namespace, cp_size: int) -> int | None:
+    """Local rows per document that Bridge must preserve when splitting over CP."""
+    if args.qwen38_sft_mok_packing:
+        return 32
+    # Module-level FP8 leaves global autocast off. TE still needs eight rows per projection.
+    if cp_size > 1 and "attention" in (getattr(args, "fp8_target_modules", None) or ()):
+        return 8
+    return None
+
+
 def vl_cp_document_alignment(args: Namespace, tp_size: int, cp_size: int) -> int:
-    local_rows = 32 if args.qwen38_sft_mok_packing else 2
+    local_rows = fp8_cp_document_rows(args, cp_size) or 2
     # Model-provided alignment applies to the full local shard.
     unsplit_alignment = getattr(args, "unsplit_token_alignment", 1)
     alignment = tp_size * cp_size * local_rows
