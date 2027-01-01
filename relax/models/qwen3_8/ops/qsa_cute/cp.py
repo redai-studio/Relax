@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+from functools import cache
 from typing import Any
 
 import torch
@@ -15,6 +16,15 @@ from relax.models.qwen3_8.ops.qsa_cute.collectives import gather_sequence
 from relax.models.qwen3_8.ops.qsa_cute.layout import validate_bounds
 from relax.models.qwen3_8.ops.qsa_cute.profiling import profile_range
 from relax.models.qwen3_8.ops.qsa_cute.selector import select_ids
+from relax.utils.logging_utils import get_logger
+
+
+logger = get_logger(__name__)
+
+
+@cache
+def _log_bq_fallback(reason: str) -> None:
+    logger.info("Grouped CP QSA falling back to BQ=1 because %s.", reason)
 
 
 def selector_query_plan(
@@ -249,14 +259,48 @@ def core_forward(self: Any, query: Tensor, key: Tensor, value: Tensor, selection
         if not q.is_cuda:
             raise ValueError("Grouped CP requires CUDA tensors")
         validate_geometry("grouped", q.shape[2], k.shape[1], q.shape[3], k.shape[2])
-        with profile_range("attention/grouped_cp_routes"):
-            indices = token_routes(selection, 1, q.shape[1], query_positions=selection._relax_qsa_query_positions)
-        with profile_range("attention/grouped_cp"):
-            # The differentiable KV gather already sums and scatters gradients.
-            if Envs.RELAX_QWEN38_QSA_GROUPED_CP_BF16:
-                output = grouped_bf16(q[0], k, v, indices[0], self.softmax_scale, block_k=64, gradient_group=None)
-            else:
-                output = grouped_tf32(q[0], k, v, indices[0], self.softmax_scale)
+        s_blk = selection.selected_ids.shape[-1] if selection.selected_ids is not None else 0
+        g = q.shape[2] // k.shape[1]
+        backward_block_k = Envs.RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K
+        reason = None
+        if not Envs.RELAX_QWEN38_QSA_GROUPED_CSR_BACKWARD:
+            reason = "CSR_BACKWARD is disabled"
+        elif selection.compress_ratio != 4:
+            reason = f"BQ=2 requires compress_ratio=4, got compress_ratio={selection.compress_ratio}"
+        elif g != 8:
+            reason = f"BQ=2 requires G=8, got G={g}"
+        elif s_blk <= 0 or (s_blk & (s_blk - 1)) != 0:
+            reason = f"BQ=2 requires a positive power of two, got s_blk={s_blk}"
+        elif backward_block_k not in (16, 32, 64):
+            reason = f"BQ=2 dQ supports 16, 32 or 64, got BACKWARD_BLOCK_K={backward_block_k}"
+        if reason is None:
+            from relax.models.qwen3_8.ops.qsa_mixed_ops.grouped_bq import attention_bq_from_selection
+
+            bounds = getattr(selection, "_relax_qsa_mixed_bounds", None)
+            bounds_aligned_4 = bool(bounds) and all((b % 4) == 0 for b in bounds)
+            with profile_range("attention/grouped_cp_bq"):
+                output = attention_bq_from_selection(
+                    q[0],
+                    k,
+                    v,
+                    selection,
+                    selection._relax_qsa_query_positions,
+                    self.softmax_scale,
+                    bq=2,
+                    bf16_products=bool(Envs.RELAX_QWEN38_QSA_GROUPED_CP_BF16),
+                    bounds_aligned_4=bounds_aligned_4,
+                    replay_owner=self,
+                )
+        else:
+            _log_bq_fallback(reason)
+            with profile_range("attention/grouped_cp_routes"):
+                indices = token_routes(selection, 1, q.shape[1], query_positions=selection._relax_qsa_query_positions)
+            with profile_range("attention/grouped_cp"):
+                # The differentiable KV gather already sums and scatters gradients.
+                if Envs.RELAX_QWEN38_QSA_GROUPED_CP_BF16:
+                    output = grouped_bf16(q[0], k, v, indices[0], self.softmax_scale, block_k=64, gradient_group=None)
+                else:
+                    output = grouped_tf32(q[0], k, v, indices[0], self.softmax_scale)
     else:
         from relax.models.qwen3_8.ops.qsa_cute.adapter import sparse_attention
 
