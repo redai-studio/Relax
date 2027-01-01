@@ -433,6 +433,17 @@ class RolloutDataSourceWithBuffer(RolloutDataSource):
         self.buffer.clear()
         return count
 
+    def rewind_for_actor_replay(self) -> None:
+        """The controller has drained producers and discarded all old partitions."""
+        self.discard_pending()
+        self.epoch_id = self.sample_offset = self.sample_group_index = self.sample_index = 0
+        self.metadata = {}
+        if self.dataset is not None:
+            if self._use_streaming:
+                self.dataset.load_state({"epoch_id": 0, "position": 0})
+            elif self.args.rollout_shuffle:
+                self.dataset.shuffle(0)
+
     def add_samples(self, samples: list[list[Sample]]):
         """Add a sample group to buffer."""
         if not samples:

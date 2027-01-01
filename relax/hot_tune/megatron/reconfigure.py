@@ -6,6 +6,7 @@ from argparse import Namespace
 
 from relax.utils.data.packing import validate_token_budgets
 
+from ..mode import actor_replay
 from ..rollout import shares_rollout_gpus
 from .parallel.topology import parallel_layout, resolve_parallel_layout
 from .state import TOPOLOGY_TARGET
@@ -20,6 +21,7 @@ PARALLEL_FIELDS = {
 }
 RECOMPUTE = ("recompute_granularity", "recompute_method", "recompute_num_layers")
 OVERLAP = ("overlap_grad_reduce", "overlap_param_gather")
+FUSIONS = ("bias_dropout_fusion", "bias_swiglu_fusion", "moe_permute_fusion", "gradient_accumulation_fusion")
 LAYOUT_FIELDS = {
     *PARALLEL_FIELDS,
     "data_parallel_size",
@@ -35,7 +37,7 @@ def supports_layout(args: Namespace) -> bool:
         and not args.lora_rank
         and not args.use_routing_replay
         and args.use_distributed_optimizer
-        and args.ckpt_fully_parallel_save
+        and (actor_replay(args) or args.ckpt_fully_parallel_save)
     )
 
 
@@ -47,6 +49,7 @@ def configurable_fields(args: Namespace, role: str, *, sft: bool = False) -> lis
             if not getattr(args, "num_experts", None):
                 fields.remove("expert_tensor_parallel_size")
         fields.extend((*RECOMPUTE, *OVERLAP))
+        fields.extend(name for name in FUSIONS if hasattr(args, name))
         if (
             getattr(args, "use_precision_aware_optimizer", False)
             and args.use_distributed_optimizer
@@ -85,7 +88,9 @@ def describe_change(args: Namespace, previous: dict, overrides: dict, rejected: 
             result["rejected_layout"] = failed["layout"]
     if before.get("layout") != after.get("layout") or "rejected_layout" in result:
         result.update(previous=before["layout"], layout=after["layout"])
-        result["restore_rng"] = all(before["layout"][k] == after["layout"][k] for k in ("tp", "pp"))
+        result["restore_rng"] = not actor_replay(args) and all(
+            before["layout"][k] == after["layout"][k] for k in ("tp", "pp")
+        )
     return result
 
 
@@ -113,7 +118,7 @@ def resolve(args: Namespace, role: str, target: str, candidate: dict, previous: 
     axes, patch = _split_candidate(target, candidate)
     overrides = previous | patch
     _validate_settings(args, overrides)
-    if "optimizer_cpu_offload" in patch:
+    if "optimizer_cpu_offload" in patch and not actor_replay(args):
         overrides.pop("store_param_remainders", None)
         if patch["optimizer_cpu_offload"] != args.optimizer_cpu_offload:
             _resolve_optimizer_offload(args, overrides)
@@ -130,6 +135,7 @@ def resolve(args: Namespace, role: str, target: str, candidate: dict, previous: 
         layout = parallel_layout(resolved)
         if (
             any(layout[k] != current[k] for k in ("tp", "pp", "ep", "etp"))
+            and not actor_replay(args)
             and not args.dist_ckpt_optim_fully_reshardable
         ):
             raise ValueError("TP, PP, EP or ETP changes require --dist-ckpt-optim-fully-reshardable")
@@ -170,7 +176,7 @@ def _validate_settings(args: Namespace, settings: dict) -> None:
         if not getattr(args, "decoupled_weight_decay", True):
             raise ValueError("optimizer_cpu_offload requires decoupled weight decay")
     for key, value in settings.items():
-        if key in (*OVERLAP, "optimizer_cpu_offload") and type(value) is not bool:
+        if key in (*OVERLAP, *FUSIONS, "optimizer_cpu_offload") and type(value) is not bool:
             raise ValueError(f"{key} must be a boolean")
         if key in ("max_tokens_per_gpu", "log_probs_max_tokens_per_gpu") and (type(value) is not int or value <= 0):
             raise ValueError(f"{key} must be a positive integer")

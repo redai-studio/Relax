@@ -5,10 +5,23 @@ from copy import copy
 from math import prod
 
 from relax.engine.sft.runtime import is_sft_mode
+from relax.hot_tune.megatron.parallel.state import snapshot_directory
 from relax.utils.data.wholepack_policy import enabled as wholepack_enabled
 
 
 def validate_topology_session(args: Namespace) -> None:
+    topology = args.sft_updates["parallel_topology"]
+    if "replay_steps" in topology:
+        steps = topology["replay_steps"]
+        if type(steps) is not int or steps < 1:
+            raise ValueError(f"Expected a positive replay_steps, got {steps!r}")
+        if args.sft_async_prepack or args.start_rollout_id or args.sft_updates.get("resident_reset"):
+            raise ValueError("Topology replay needs a fresh global batch prefix without prepack or rank-local replay")
+        if snapshot_directory(args):
+            if not args.bf16 or getattr(args, "fp8_param_gather", False) or getattr(args, "use_megatron_fsdp", False):
+                raise ValueError("File-backed replay needs BF16 DDP without FP8 parameter storage")
+            if topology.get("prestart_workers"):
+                raise ValueError("In-process replay reuses the workers and cannot prestart another group")
     if (
         not is_sft_mode(args)
         or args.train_backend != "megatron"

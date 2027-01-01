@@ -60,11 +60,57 @@ PYTHONPATH="$PWD" python3 "$SFT/update.py" "$CONTROL" --rollback operator \
 
 ### 切换并行布局
 
-按 YAML 末尾说明关闭固定布局选项，开启 `parallel_topology`，从固定 HF 权重启动同步 SFT。关闭检查点保存、输入采集和动态 CP。每次切换都会停止旧训练组，新组从初始权重开始。总卡数固定，DP 随 TP、PP 和 CP 调整。以下示例要求卡数和模型分层能支持 PP2。
+按 YAML 末尾说明关闭固定布局选项，开启 `parallel_topology`，从固定 HF 权重启动同步 SFT。关闭检查点保存、输入采集和动态 CP。默认每次切换都会停止旧训练组，新组从初始权重开始。要复用训练进程，见[从相同初态比较 Actor 配置](#从相同初态比较-actor-配置)。总卡数固定，DP 随 TP、PP 和 CP 调整。以下示例要求卡数和模型分层能支持 PP2。
 
 ```bash
 PYTHONPATH="$PWD" python3 "$SFT/update.py" "$CONTROL" layout --candidate '{"tp":1,"pp":2,"cp":1}'
 ```
+
+### 从相同初态比较 Actor 配置
+
+**启动时启用复验，训练中用 HTTP API 切换配置。** 已启动但未启用复验的作业需要带上配置重新启动一次。仅用于独立性能试验，应用和回退都会丢弃当前训练权重、优化器和调度器状态。
+
+**1. 启动作业。** 将下面的内容保存为 `/path/to/hot.yaml`。使用自己的训练脚本时，给 `relax.entrypoints.train` 加上 `--custom-config-path /path/to/hot.yaml`。如果已有自定义 YAML，将这两项合入同一份文件。
+
+```yaml
+hot_tune:
+  mode: benchmark
+sft_updates:
+  directory: update-control
+  parallel_topology:
+    replay_steps: 3
+```
+
+启用 `replay_steps` 后，第一次从 HF 加载的初始权重默认保存在各节点的 `/dev/shm`。如需更换存储位置，在启动前把下表中的配置加到 `replay_steps` 同级。训练期间的 REST 请求只提交训练参数。
+
+| 启动配置                                        | 行为                                                                                               |
+| ----------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| 省略 `snapshot_directory`                       | 使用 `/dev/shm`，快照占用主机内存。                                                                |
+| `snapshot_directory: /local/nvme/snapshots`     | 使用各节点的本地盘。CPU offload 占用较高时优先选这种方式。                                         |
+| `snapshot_directory: /path/to/shared/snapshots` | 指向所有 rank 可见、支持共享可写 mmap 的同一挂载。权重跨节点分片或切换后需要从其他节点读取时使用。 |
+| `snapshot_directory: null`                      | 不建快照，切换时替换训练进程并重新加载 HF。                                                        |
+
+将示例路径替换为实际挂载的绝对路径。Relax 在其中创建作业独占的子目录，作业结束时清理。训练进程已退出时，Relax 会尝试在原节点上清理。节点失联或整个作业被强杀后可能需要手动清理残留目录。
+
+多机 SFT 按全局层号区分流水段。能看到同一目录的进程共用一份快照。跨节点的 DP/CP 副本使用本地盘时，每个节点都要保存一份本地完整权重，节点内的副本只写一次。若某个张量在本节点只有部分分片，或切换后需要读取其他节点的层，请使用共享盘。请预留初始权重、优化器及文件缓存所需的空间。注册到 CUDA 的 PLE 文件页在使用期间无法回收。空间不足时请换路径后重新启动。
+
+沿用本页 [SFT](#sft) 的模型、数据和输出路径时，直接把 YAML 作为示例脚本的第一个参数。脚本会复制配置并传入 `--custom-config-path`。`update-control` 相对于训练实际加载的 YAML 所在目录解析。
+
+```bash
+bash examples/hot_tune/sft-operator-updates/run-qwen3.5-9b-opensearch-vl.sh /path/to/hot.yaml
+```
+
+**2. 在基线训练期间提交候选。** 在 Ray 头节点另开终端，把 `CONTROL` 换成启动日志里的 `HTTP job directory`。以下命令将 TP2 切到 TP1。`update.py` 是 [HTTP 客户端](./http-api.md#改配置并重启角色)，负责提交计划、申请执行并等待首次有效参数更新。接入自己的调优程序时可以直接调用 API。
+
+```bash
+CONTROL=/path/printed/by/launcher/update-control
+PYTHONPATH="$PWD" python3 examples/hot_tune/sft-operator-updates/update.py \
+  "$CONTROL" layout --candidate '{"tp":1}'
+```
+
+`replay_steps: 3` 表示每三步回到数据集起点，在窗口之间处理切换请求。没有请求时只回卷数据，模型继续训练。每个窗口都会重新预处理数据，随机增强可能产生差异。
+
+从第 0 步启动同步 Megatron BF16 DDP，关闭检查点保存、输入采集、动态 CP、异步预打包、`resident_reset`、FP8 参数存储和备用 worker。使用快照时，后续在原进程中按新布局读取分片。若启用 `prestart_workers`，省略快照路径会沿用备用进程从 HF 加载的方式。
 
 ## GRPO
 
@@ -75,7 +121,6 @@ export MODEL_DIR=/path/to/models  # 包含 Qwen3-4B/
 export DATA_DIR=/path/to/data     # 包含 dapo-math-17k/dapo-math-17k.jsonl
 export SAVE_DIR=/path/to/runs
 export EXP_NAME="qwen3-4b-rollout-$(date +%Y%m%d-%H%M%S)"
-export USE_CLEARML=0
 bash examples/hot_tune/rollout-updates/scripts/run-qwen3-4B-8xgpu.sh
 ```
 
@@ -93,5 +138,23 @@ PYTHONPATH="$PWD" python3 "$CLIENT" "$CONTROL" --tp 2 --rollback
 ```
 
 TP 切换会排空请求、分批替换副本、同步权重并检查生成结果。核对 `applied` 和 `rolled_back` 回执中的 `layout`、`active_revision` 和 `elapsed_seconds`。并发变更按计划回执的 `boundary` 在推权准备或下一批生成前生效。若收到 HTTP 409 和 `RUNTIME_GUARANTEE_UNAVAILABLE`，请求未入队。
+
+### 只重建训练 Actor
+
+在从 HF 初态启动的 Megatron BF16 DDP hybrid 或 colocated 作业中，使用以下配置并通过 [Actor 的角色重配置接口](./http-api.md#改配置并重启角色)提交候选。为作业选择独占的控制目录和维护标识，快照存放在控制目录下。多机存储要求与 SFT 相同。
+
+```yaml
+hot_tune:
+  mode: benchmark
+  directory: /path/to/job-control
+  maintenance_id: grpo-replay
+  actor_replay: true
+```
+
+应用和回退都会丢弃训练进度。Rollout 保留进程，暂停采样并重置数据源，收到新权重后重新采样。自定义数据源需实现 `rewind_for_actor_replay`。同一批提示可能生成不同的回答。需要从 checkpoint 续训时保持 `actor_replay` 关闭。
+
+开启 `actor_replay` 后，Actor 只接受重配置及其回退，不能手动停止或启动。如果旧训练状态已释放而原地重建失败，需要重启作业。此时不要等待 `recovered`。
+
+从同一个训练步边界计时，`seconds.boundary_to_ready` 表示所有训练 rank 就绪，`boundary_to_resume` 表示允许继续采样。再次查询执行回执，等到 `boundary_to_update` 出现后再记录首次成功更新。
 
 [能力矩阵](./README.md) · [HTTP API](./http-api.md)

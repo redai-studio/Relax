@@ -11,7 +11,9 @@ from typing import Any
 from relax.hot_tune.mode import maintenance_id
 
 
-def optimizer_init_context(args: Namespace, config: Any, model: list) -> AbstractContextManager:
+def optimizer_init_context(
+    args: Namespace, config: Any, model: list, *, replay: bool = False
+) -> AbstractContextManager:
     from megatron.core.distributed import DistributedDataParallel as DDP
 
     skip_unsharded = (
@@ -21,11 +23,11 @@ def optimizer_init_context(args: Namespace, config: Any, model: list) -> Abstrac
         and config.use_distributed_optimizer
         and all(isinstance(chunk, DDP) and not chunk.ddp_config.use_megatron_fsdp for chunk in model)
     )
-    return skip_unsharded_hdo_init(skip_unsharded)
+    return skip_unsharded_hdo_init(skip_unsharded, replay=replay)
 
 
 @contextmanager
-def skip_unsharded_hdo_init(enabled: bool) -> Iterator[None]:
+def skip_unsharded_hdo_init(enabled: bool, *, replay: bool = False) -> Iterator[None]:
     """Build CPU masters only after Megatron has selected the local DDP
     shards."""
     if not enabled:
@@ -46,11 +48,50 @@ def skip_unsharded_hdo_init(enabled: bool) -> Iterator[None]:
         def _init_sub_optimizers(self):
             pass
 
+    if replay:
+        split = original._get_sub_optimizer_param_groups
+
+        def direct_masters(optimizer: Any, offload_fraction: float) -> tuple:
+            groups = optimizer.param_groups
+            if (
+                offload_fraction != 1
+                or not optimizer.param_update_in_fp32
+                or not optimizer.pin_cpu_params
+                or not all(p.is_cuda for group in groups for p in group["params"])
+            ):
+                return split(optimizer, offload_fraction)
+            return _offload_masters(groups)
+
+        original._get_sub_optimizer_param_groups = direct_masters
     optimizer_module.HybridDeviceOptimizer = UnshardedHybridOptimizer
     try:
         yield
     finally:
         optimizer_module.HybridDeviceOptimizer = original
+        if replay:
+            original._get_sub_optimizer_param_groups = split
+
+
+def _offload_masters(groups: list[dict]) -> tuple:
+    """Copy each fresh shard straight into its final pinned FP32 master."""
+    import torch
+
+    cpu_groups, copies, promoted = [], {}, {}
+    for group in groups:
+        if not group["params"]:
+            continue
+        params = []
+        for shard in group["params"]:
+            master = torch.empty(shard.shape, dtype=torch.float32, device="cpu", pin_memory=True)
+            master.copy_(shard.detach(), non_blocking=True)
+            copies[shard] = master
+            if shard.dtype != torch.float32:
+                promoted[shard] = master
+            params.append(master)
+        cpu_groups.append(dict(group, params=params))
+    # CPU optimizers may inspect the masters as soon as the factory returns.
+    torch.cuda.current_stream().synchronize()
+    return cpu_groups, [], copies, {master: shard for shard, master in copies.items()}, promoted
 
 
 def training_model_provider(args: Namespace, role: str, provider: Any) -> Any:

@@ -25,6 +25,7 @@ from relax.engine.sft.runtime import (
     sft_partition_ids,
     sft_task_name,
 )
+from relax.hot_tune.maintenance import ActorReplay
 from relax.hot_tune.sft.groups import SFTTrainingGroups
 from relax.hot_tune.sft.service import SFTControl, install_sft_routes
 from relax.utils import tracing
@@ -98,6 +99,7 @@ class Actor(Base):
 
         started = time.monotonic()
         timeout = None
+        self._replay = ActorReplay.for_role(config, role)
         if resume is not None:
             from relax.hot_tune.megatron.restart import configure_restart
 
@@ -199,6 +201,14 @@ class Actor(Base):
                 self._sft_groups.switch.plan(self.config, self.step, topology_plan_id)
             else:
                 self._sft_groups.switch.notify_followup()
+
+    def rebuild_for_replay(self, step: int, overrides: dict) -> list[dict]:
+        if self._replay is None or self.step != step or not self._recovery.drained:
+            raise RuntimeError("Actor replay needs a drained benchmark at the requested step")
+        config, ranks = self._replay.rebuild(self.actor_model, step, overrides)
+        self.actor_model.args = self.config = self._recovery.config = config
+        self._recovery.drained = False
+        return ranks
 
     def save_for_restart(self, directory: str, step: int) -> int:
         if self.step != step or not self._recovery.drained:
@@ -512,6 +522,8 @@ class Actor(Base):
             else:
                 refs = self.actor_model.async_train(self.step, **trace_options)
             self._recovery.wait(refs)
+        if replay := getattr(self, "_replay", None):
+            replay.after_train(self.actor_model, self._recovery.state, self.step)
         if self.config.train_backend == "megatron":
 
             def synchronize_inference() -> None:

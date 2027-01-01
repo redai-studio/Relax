@@ -38,6 +38,7 @@ class HotTuneControl:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.auth = UpdateControl(directory, load_or_create_token(directory, mode), mode=mode)
         self.sft_topology = settings.sft_topology
+        self.actor_replay = settings.actor_replay
         self.roles = roles
         self.recovery = recovery
         self.updates = {}
@@ -103,7 +104,9 @@ class HotTuneControl:
                 manager = await handle.get_rollout_manager.remote()
                 result.update(await manager.rollout_update_snapshot.remote())
         if role in self.roles:
-            result.setdefault("targets", {})["role.lifecycle"] = ["stop", "start"]
+            result.setdefault("targets", {})
+            if role != "actor" or not self.actor_replay:
+                result["targets"]["role.lifecycle"] = ["stop", "start"]
             if fields := result.pop("reconfigure_fields", None):
                 result["targets"][RECONFIGURE_TARGET] = {"fields": fields, "rebuild": [role]}
             if role == "actor" and "layout" in result:

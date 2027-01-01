@@ -49,6 +49,7 @@ class SFTTopologySwitch:
         ready_ns = time.time_ns()
         receipt["ready_ns"] = ready_ns
         receipt["seconds"]["cutover"] = (ready_ns - receipt["submitted_ns"]) / 1e9
+        receipt["seconds"]["boundary_to_ready"] = (ready_ns - receipt["boundary_ns"]) / 1e9
 
     def _prepare(self, args: Namespace, request: dict, source: dict, state: dict, step: int) -> tuple[Namespace, dict]:
         from relax.hot_tune.megatron.parallel.topology import parallel_layout, resolve_sft_topology
@@ -85,6 +86,8 @@ class SFTTopologySwitch:
             "action": request["action"],
             "active_revision": revision,
             "target": source["target"],
+            "role": "actor",
+            "rebuild": ["actor"],
             "layout": layout,
             "previous_layout": previous,
             "settings": settings,
@@ -148,6 +151,7 @@ class SFTTopologySwitch:
     ) -> Namespace:
         from relax.hot_tune.megatron.parallel.topology import resolve_sft_topology
 
+        boundary_ns = time.time_ns()
         with self.job_state.locked():
             request = read_json(self.directory / "pending.json")
             if not request or read_json(request_file(self.directory, request["id"], "receipt")):
@@ -174,7 +178,10 @@ class SFTTopologySwitch:
         started = time.monotonic()
         submitted_ns = request["submitted_ns"]
         receipt["submitted_ns"] = submitted_ns
-        stages = {"wait_boundary": (time.time_ns() - submitted_ns) / 1e9}
+        receipt["boundary_ns"] = max(boundary_ns, submitted_ns)
+        stages = {"wait_boundary": (receipt["boundary_ns"] - submitted_ns) / 1e9}
+        if request["action"] == "apply":
+            stages["plan_to_apply"] = (submitted_ns - source["submitted_ns"]) / 1e9
         receipt["seconds"] = stages
         try:
             finish_data()
@@ -240,13 +247,16 @@ class SFTTopologySwitch:
         if self.result is None:
             return
         receipt = self.result
-        receipt["seconds"]["ready_to_result"] = (time.time_ns() - receipt["ready_ns"]) / 1e9
+        result_ns = time.time_ns()
+        receipt["seconds"]["ready_to_result"] = (result_ns - receipt["ready_ns"]) / 1e9
         loss = result.get("train/loss") if result else None
         grad_norm = result.get("train/grad_norm") if result else None
         valid = isinstance(loss, (int, float)) and math.isfinite(loss)
         valid = valid and isinstance(grad_norm, (int, float)) and math.isfinite(grad_norm)
         if valid and result.get("optimizer_updated") is True:
-            receipt["seconds"]["first_valid_result"] = (time.time_ns() - receipt["submitted_ns"]) / 1e9
+            if "boundary_ns" in receipt:
+                receipt["seconds"]["boundary_to_update"] = (result_ns - receipt["boundary_ns"]) / 1e9
+            receipt["seconds"]["first_valid_result"] = (result_ns - receipt["submitted_ns"]) / 1e9
             if self.followup_wait:
                 self._followup_ready.clear()
                 self._await_followup = True

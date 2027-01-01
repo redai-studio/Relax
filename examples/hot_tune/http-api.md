@@ -125,6 +125,18 @@ curl -fsS -H "$AUTH" "$U" | jq '{phase,active_revision,targets,stop_id,generatio
 
 ### 改配置并重启角色
 
+要在原进程内复验 SFT Actor，启动训练时通过 `--custom-config-path /path/to/hot.yaml` 传入[复验配置](./quickstart.md#从相同初态比较-actor-配置)，设置 `replay_steps`。快照默认写入 `/dev/shm`，可在启动时用 `snapshot_directory` 指定其他位置。训练开始后可直接请求 Ray Serve 切换训练配置。示例脚本 `update.py layout` 用的是相同的计划和执行流程。
+
+以 TP2 切到 TP1 为例，令 `U=/hot-tune/roles/actor/updates`，使用控制目录 `http-token.json` 中的 `token` 作为 Bearer 令牌。以下请求假设当前版本为 0。
+
+| 顺序 | 请求              | 请求体或返回值                                                                       |
+| ---- | ----------------- | ------------------------------------------------------------------------------------ |
+| 1    | `GET U`           | 读取 `active_revision`，替换下方两处版本号。                                         |
+| 2    | `POST U/plan`     | `{"target":"megatron.parallel_topology","candidate":{"tp":1},"expected_revision":0}` |
+| 3    | `GET U/{计划 ID}` | 用上一步返回的 `id` 轮询，确认 `phase=planned` 且 `plan.supported=true`。            |
+| 4    | `POST U`          | `{"plan_id":"<计划 ID>","expected_revision":0}`                                      |
+| 5    | `GET U/{执行 ID}` | 用第 4 步返回的 `id` 轮询。`verified` 表示新配置已完成首次有效参数更新。             |
+
 在 `benchmark` 模式下，GRPO 启用角色维护，SFT 启用[训练组重建](./quickstart.md#切换并行布局)（`sft_updates.parallel_topology`）。查询 `GET U` 返回的 `targets["role.reconfigure"].fields`。用配置字段名提交差异。GRPO 只重建目标角色，SFT 只重建 Actor 内的训练组。该操作自动完成停止和启动，不必手动提交 `stop` 和 `start`。
 
 | 角色          | 可调整的字段                                                                                                                                                                                                                                                                                                          |
@@ -143,7 +155,9 @@ curl -fsS -H "$AUTH" "$U" | jq '{phase,active_revision,targets,stop_id,generatio
 
 **SFT 每次重建都会丢弃当前训练进度**，包括只切换优化器设备、回退和启动失败后恢复原配置。每次从同一份 HF 权重初始化模型和优化器，无需为迁移检查点指定 `--no-store-param-remainders` 或 `--dist-ckpt-optim-fully-reshardable`。例如 `candidate` 可用 `{"optimizer_cpu_offload":true}`，也可以同时指定 `pipeline_model_parallel_size`。应用时不传 `trial`。等首个训练步确认优化器已更新且损失和梯度范数有限后，再按 `verified`、`rolled_back` 或 `recovered` 判断结果。
 
-**GRPO** 确认计划中的 `rebuild`、`settings` 和可选的 `layout`，向 `POST U` 提交 `plan_id` 和原版本，轮询 `GET U/{apply-id}`。重建和重新接入完成后返回 `applied`，后续重启沿用生效的配置。评估候选前还需确认下一步实际完成了优化器更新，且损失与梯度范数均为有限值。快照中的 `settings` 只列出相对启动配置的非布局覆盖项。用 `POST U/{apply-id}/rollback` 和最新 `expected_revision` 恢复上一次配置。若新部署启动失败，系统尝试重新部署上一次配置，恢复成功返回 `recovered`。常规启停和源码修改仍按上节操作。
+**GRPO** 确认计划中的 `rebuild`、`settings` 和可选的 `layout`，向 `POST U` 提交 `plan_id` 和原版本，轮询 `GET U/{apply-id}`。重建和重新接入完成后返回 `applied`，后续重启沿用生效的配置。评估候选前还需确认下一步实际完成了优化器更新，且损失与梯度范数均为有限值。快照中的 `settings` 只列出相对启动配置的非布局覆盖项。用 `POST U/{apply-id}/rollback` 和最新 `expected_revision` 恢复上一次配置。
+
+开启 `actor_replay` 后，Actor 不提供 `role.lifecycle` 手动启停。原地重建会先释放旧训练状态，如果此后重建失败，作业会中止，需重新启动作业。只有走服务替换流程时，候选部署启动失败才会尝试重新部署上一次配置，恢复成功返回 `recovered`。
 
 GRPO 角色快照的 `active_config_id` 标识当前生效的重配置，启动配置对应 `null`。例如应用配置 A 后版本为 1，执行一次停止和启动后版本为 3，仍可向 `POST U/{A的apply-id}/rollback` 提交 `{"expected_revision":3}`。若配置 B 已经生效，需要先回退 B 才能回退 A。普通启停和候选启动失败后恢复原配置都不会替换当前配置 ID。
 

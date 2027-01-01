@@ -76,7 +76,7 @@ def _initialize_distributed(args, get_embedding_ranks=None, get_position_embeddi
     )
 
 
-def init(args):
+def init(args, *, reuse_parallel_groups: bool = False):
     global_vars.set_args(args)
 
     if getattr(args, "disable_jit_fuser", False):
@@ -90,7 +90,8 @@ def init(args):
         set_experimental_flag(True)
 
     # Pytorch distributed.
-    _initialize_distributed(args)
+    if not reuse_parallel_groups:
+        _initialize_distributed(args)
 
     # DEBUG: verify which backend each parallel group uses (nccl vs gloo).
     # Remove once the broadcast_object_list UnicodeDecodeError issue is diagnosed.
@@ -150,7 +151,7 @@ def init(args):
         torch.backends.cudnn.benchmark = False
         torch.use_deterministic_algorithms(True, warn_only=False)
 
-    if args.tp_comm_overlap:
+    if args.tp_comm_overlap and not reuse_parallel_groups:
         from megatron.training.initialize import _initialize_tp_communicators
 
         if run_config is None:

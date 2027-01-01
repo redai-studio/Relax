@@ -190,6 +190,16 @@ class UpdateWeightFromTensor:
         self._uncertain_group_removal: str | None = None
         self.distributed_rollout_engines: list[ActorHandle] = []
 
+    def retire_for_replay(self) -> None:
+        """Drop updater-owned transports after the last weight push has drained."""
+        if self._shard_p2p_driver is not None:
+            self._shard_p2p_driver.close()
+        for group in self.process_groups_for_update or ():
+            group._keep_alive_for_weight_sync = False
+        for group in (self._model_update_groups, self._expert_routing_group, self._ipc_gather_group):
+            if group is not None and group is not dist.group.WORLD:
+                dist.destroy_process_group(group)
+
     def prepare_for_recovery(
         self,
         rollout_engines: Sequence[ActorHandle],

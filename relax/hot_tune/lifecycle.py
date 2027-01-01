@@ -6,6 +6,7 @@ The recovery actor serializes HTTP and CLI admission.
 """
 
 import hashlib
+import time
 import uuid
 from argparse import Namespace
 from contextlib import ExitStack
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from .megatron.state import prepare_profile_restart
+from .mode import actor_replay
 from .reconfigure import plan_rebuild, public_receipt, snapshot
 from .state import JobUpdateState, publish_json, read_json, request_file
 
@@ -38,6 +40,8 @@ class RoleLifecycle:
         self.receipts: dict[str, dict] = {}
         self.stop_id: str | None = None
         self.pending: str | None = None
+        self.replay: dict | None = None
+        self.replay_boundary = 0.0
         self.config: Namespace | None = None
         self.overrides: dict[str, dict] = {}
         self.active_config_ids: dict[str, str | None] = {}
@@ -86,6 +90,10 @@ class RoleLifecycle:
         if session:
             return session.read()["active_revision"]
         return self.revisions.get(role, 0)
+
+    def require_manual_control(self, role: str) -> None:
+        if role == "actor" and actor_replay(self.config):
+            raise ValueError("actor_replay only supports Actor reconfiguration and rollback, not manual stop/start")
 
     def reserve(self, role: str, action: str, expected: int | None = None, *, plan: bool = False) -> None:
         """Check all affected inboxes before marking any of them busy."""
@@ -155,6 +163,8 @@ class RoleLifecycle:
         receipt = self.receipts[self.pending]
         result = phase
         if phase == "running" and error is None and "rebuild" in receipt:
+            if receipt is self.replay:
+                receipt["seconds"]["boundary_to_resume"] = time.monotonic() - self.replay_boundary
             self.overrides[role] = receipt["overrides"]
             if "start_error" in receipt:
                 result = "recovered"
@@ -198,7 +208,9 @@ class RoleLifecycle:
             if set(body) != {"target", "candidate", "expected_revision"} or not isinstance(candidate, dict):
                 raise ValueError("Expected a lifecycle candidate")
             rebuild = {}
-            if body["target"] != "role.lifecycle":
+            if body["target"] == "role.lifecycle":
+                self.require_manual_control(role)
+            else:
                 rebuild = plan_rebuild(self.config, role, body["target"], candidate, self.overrides.get(role, {}))
             if rebuild or candidate == {"action": "stop"}:
                 if phase != "running":
@@ -219,7 +231,7 @@ class RoleLifecycle:
                     supported=True,
                     action="rebuild" if rebuild else candidate["action"],
                     pauses_training=True,
-                    checkpoint_required=role == "actor",
+                    checkpoint_required=role == "actor" and not (rebuild and actor_replay(self.config)),
                     target=body["target"],
                     **rebuild,
                 ),
@@ -259,6 +271,23 @@ class RoleLifecycle:
 
     def record_request(self, identifier: str, action: str, body: dict, plan: dict | None = None) -> dict:
         if plan:
-            self.receipts[identifier].update(plan)
+            receipt = self.receipts[identifier]
+            receipt.update(plan)
+            if receipt["role"] == "actor" and "rebuild" in plan and actor_replay(self.config):
+                self.replay = receipt
+                self.replay_boundary = time.monotonic()
         self.requests[identifier] = (action, body)
         return {"id": identifier}
+
+    def replay_ready(self, step: int, ranks: list[dict]) -> None:
+        if self.replay is None:
+            raise RuntimeError("No Actor replay in progress")
+        self.replay.update(
+            step=step, ranks=ranks, seconds={"boundary_to_ready": time.monotonic() - self.replay_boundary}
+        )
+
+    def replay_updated(self, step: int) -> None:
+        if self.replay is None or self.replay["step"] != step:
+            raise RuntimeError("First Actor update is outside the replay window")
+        self.replay["seconds"]["boundary_to_update"] = time.monotonic() - self.replay_boundary
+        self.replay = None

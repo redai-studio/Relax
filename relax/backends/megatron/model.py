@@ -7,6 +7,7 @@ import json
 import math
 import os
 import string
+import time
 import uuid
 from argparse import Namespace
 from collections.abc import Callable, Iterator, Sequence
@@ -112,6 +113,7 @@ from .train_trace_ranges import microbatch_trace_ranges, train_range
 
 
 if TYPE_CHECKING:
+    from relax.hot_tune.megatron.parallel.snapshot import InitialWeights
     from relax.hot_tune.megatron.trial_step import StepObservation
 
 
@@ -723,10 +725,25 @@ def _configure_chunked_head_grad_sync(args: Namespace, model: Sequence[DDP]) -> 
 
 
 def setup_model_and_optimizer(
-    args: Namespace, role: str = "actor"
+    args: Namespace, role: str = "actor", initial_weights: "InitialWeights | None" = None
 ) -> tuple[list[DDP], MegatronOptimizer | None, OptimizerParamScheduler | None]:
     """Build the model, optimizer and scheduler without loading a
     checkpoint."""
+    trial = getattr(args, "_sft_trial", None)
+    started = time.monotonic()
+    restore = initial_weights is not None and initial_weights.restore
+    with initial_weights.build() if restore else nullcontext():
+        model, skip_nonfinite = _build_model_for_training(args, role)
+    if trial:
+        trial.timings["model_and_ddp"] = time.monotonic() - started
+    if restore:
+        initial_weights.transfer(model, trial.timings)
+    if args.only_load_weight:
+        return model, None, None
+    return _build_training_optimizer(args, model, skip_nonfinite, initial_weights is not None)
+
+
+def _build_model_for_training(args: Namespace, role: str) -> tuple[list[DDP], bool]:
     assert not args.moe_use_upcycling
     assert args.load is not None or args.pretrained_checkpoint is not None
     if getattr(args, "moe_enable_ultraep", False):
@@ -828,9 +845,12 @@ def setup_model_and_optimizer(
                 f"key_heads={model_config.linear_num_key_heads} value_heads={model_config.linear_num_value_heads}"
             )
 
-    if args.only_load_weight:
-        return model, None, None
-    # Optimizer
+    return model, skip_nonfinite
+
+
+def _build_training_optimizer(
+    args: Namespace, model: list[DDP], skip_nonfinite: bool, replay: bool
+) -> tuple[list[DDP], MegatronOptimizer, OptimizerParamScheduler]:
     kwargs = _build_optimizer_config_kwargs(args)
     config = OptimizerConfig(**kwargs)
     config.timers = straggler_timers("train")
@@ -845,13 +865,16 @@ def setup_model_and_optimizer(
         if patch_hdo_native_fp32_gradients():
             logger.info("Enabled HDO native FP32 GPU gradients.")
 
-    with optimizer_init_context(args, config, model):
+    started = time.monotonic()
+    with optimizer_init_context(args, config, model, replay=replay):
         optimizer = get_megatron_optimizer(
             config=config,
             model_chunks=model,
             config_overrides=_build_optimizer_config_overrides(args, config),
             use_gloo_process_groups=args.use_gloo_process_groups,
         )
+    if trial := getattr(args, "_sft_trial", None):
+        trial.timings["optimizer"] = time.monotonic() - started
     from relax.utils.training.lora_grad_sync import exclude_replicated_expert_adapter_grads_from_norm
 
     exclude_replicated_expert_adapter_grads_from_norm(optimizer, ep_rank=mpu.get_expert_model_parallel_rank())
@@ -2234,7 +2257,7 @@ def train_one_step(
             grad_norm = float("nan")
 
     if parallel_trial := getattr(args, "_sft_trial", None):
-        parallel_trial.optimizer_ok &= bool(update_successful)
+        parallel_trial.record_update(bool(update_successful))
 
     if critic_value_head_snapshot is not None:
         from relax.backends.megatron.ci_utils import assert_critic_value_head_updated
@@ -2300,6 +2323,12 @@ def should_disable_forward_pre_hook(args: Namespace) -> bool:
     return (
         args.use_distributed_optimizer and args.overlap_param_gather and not getattr(args, "use_megatron_fsdp", False)
     )
+
+
+def detach_training_callbacks(model: Sequence[DDP]) -> None:
+    """Release bound methods installed by train() before retiring the model."""
+    config = get_model_config(model[0])
+    config.grad_scale_func = config.no_sync_func = config.grad_sync_func = config.param_sync_func = None
 
 
 @trace_model_train(step_arg="rollout_id", model_arg="model", get_args=get_args)
@@ -3161,13 +3190,14 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
 
 
 def initialize_model_and_optimizer(
-    args: Namespace, role: str = "actor"
+    args: Namespace, role: str = "actor", *, initial_weights: "InitialWeights | None" = None
 ) -> tuple[list[DDP], MegatronOptimizer, OptimizerParamScheduler, int]:
     """Initialize model(s), optimizer, scheduler, and load from checkpoint.
 
     Args:
         args (Namespace): Runtime arguments.
         role (str): Logical role of the model (e.g., "actor", "critic").
+        initial_weights: Optional job snapshot for independent training trials.
 
     Returns:
         tuple[list[DDP], MegatronOptimizer, OptimizerParamScheduler, int]:
@@ -3181,8 +3211,14 @@ def initialize_model_and_optimizer(
         filesystem_async_module.FileSystemWriterAsync = ROCmFileSystemWriterAsync
         logger.info("[ROCm] Applied FileSystemWriterAsync patch for HIP compatibility")
 
-    model, optimizer, opt_param_scheduler = setup_model_and_optimizer(args, role)
+    trial = getattr(args, "_sft_trial", None)
+    timings = trial.timings if trial else None
+    started = time.monotonic()
+    restore = initial_weights is not None and initial_weights.restore
+    model, optimizer, opt_param_scheduler = setup_model_and_optimizer(args, role, initial_weights)
     model[0].role = role
+    if timings is not None:
+        timings["model_and_optimizer"] = time.monotonic() - started
     value_head_param_ids = ()
     reward_head_param_ids = ()
     classification_head_param_ids = ()
@@ -3192,14 +3228,23 @@ def initialize_model_and_optimizer(
         classification_head_param_ids = validate_sequence_classification_head_registration(model, optimizer, args)
     if role == "actor" and is_rm_mode(args):
         reward_head_param_ids = validate_reward_model_head_registration(model, optimizer)
-    clear_memory()
-    iteration, _ = load_checkpoint(
-        model,
-        optimizer,
-        opt_param_scheduler,
-        checkpointing_context={},
-        skip_load_to_model_and_opt=False,
-    )
+    if not restore:
+        clear_memory()
+    started = time.monotonic()
+    if restore:
+        iteration = 0
+    else:
+        iteration, _ = load_checkpoint(
+            model,
+            optimizer,
+            opt_param_scheduler,
+            checkpointing_context={},
+            skip_load_to_model_and_opt=False,
+        )
+        if initial_weights is not None:
+            initial_weights.transfer(model, timings)
+    if timings is not None:
+        timings["load_weights"] = time.monotonic() - started
     if (
         optimizer is not None
         and getattr(args, "fp8_param_gather", False)
@@ -3231,7 +3276,11 @@ def initialize_model_and_optimizer(
         )
     if optimizer is not None:
         _maybe_offload_optimizer_state_for_forward(args, optimizer)
-    clear_memory()
+    if restore:
+        # Release build-only GPU allocations before the first training step.
+        torch.cuda.empty_cache()
+    else:
+        clear_memory()
 
     return model, optimizer, opt_param_scheduler, iteration
 

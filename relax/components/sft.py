@@ -58,6 +58,7 @@ from relax.engine.sft.runtime import (
     sft_tq_num_shards,
     should_run_sft_eval,
 )
+from relax.hot_tune.megatron.parallel.state import replay_steps
 from relax.hot_tune.megatron.state import control_directory
 from relax.utils.data.processing_utils import load_tokenizer
 from relax.utils.data.processor_pool import ProcessorPool
@@ -512,7 +513,8 @@ class _SFTBatchProducerActor:
         if self._train_size == 0:
             raise RuntimeError("SFT train pool is empty (check --eval-size relative to dataset size).")
 
-        self._seek_shard_for_step(step, global_batch_size)
+        window = replay_steps(self.config)
+        self._seek_shard_for_step(step % window if window else step, global_batch_size)
         batch_size = self._shard_batch_size(global_batch_size)
         samples, crossed_epoch = await self._dataset.get_batch_async(batch_size)
         if len(samples) != batch_size:
@@ -1082,6 +1084,10 @@ class SFT(Base):
         # path (already parallel via background threads). When prefetch is off,
         # it parallelises multimodal preprocess via asyncio.gather over the pool.
         batch_started = time.monotonic()
+        window = replay_steps(self.config)
+        if window and self.step and self.step % window == 0:
+            # Rewind before prefetch can publish the next trial's first partition.
+            _set_sft_dataset_position(self._dataset, epoch=0, position=0)
         samples, crossed_epoch = await self._dataset.get_batch_async(self.config.global_batch_size)
         batch_s = time.monotonic() - batch_started
         if len(samples) != self.config.global_batch_size:
@@ -1090,7 +1096,7 @@ class SFT(Base):
                 "after bounded refill attempts. Refusing to push a partial TQ partition because the Megatron "
                 "consumer requires a full global batch. Check invalid-multimodal and oversize skip warnings."
             )
-        if isinstance(self._dataset, streaming_dataset.SFTStreamingDataset):
+        if not window and isinstance(self._dataset, streaming_dataset.SFTStreamingDataset):
             save_data_state(self.config, self._dataset, self.step + 1, self._train_size, samples)
         self._maybe_print_first_sample(samples)
         put_started = time.monotonic()
