@@ -8698,7 +8698,7 @@ index 5f80c7e..8f2fba3 100644
                  permuted_local_hidden_states,
                  tokens_per_expert,
 diff --git a/megatron/core/transformer/moe/fused_a2a.py b/megatron/core/transformer/moe/fused_a2a.py
-index 20a5f4e..7e7f70c 100644
+index 20a5f4e..0d0d7e8 100644
 --- a/megatron/core/transformer/moe/fused_a2a.py
 +++ b/megatron/core/transformer/moe/fused_a2a.py
 @@ -9,7 +9,7 @@ from typing import Callable, Optional
@@ -8759,7 +8759,60 @@ index 20a5f4e..7e7f70c 100644
 
      num_bytes = ElasticBuffer.get_buffer_size_hint(
          group, num_max_tokens_per_rank=num_max_tokens_per_rank, hidden=hidden, num_topk=num_topk
-@@ -511,14 +522,14 @@ def _has_parameter(function: Callable, parameter: str) -> bool:
+@@ -220,26 +231,36 @@ class FusedCombine(torch.autograd.Function):
+     @staticmethod
+     def forward(ctx, x, group, handle, async_finish=False, allocate_on_comm_stream=False):
+         """Forward pass of fused combine."""
+-        previous_event = None
+-        if async_finish:
+-            previous_event = EventOverlap(EventHandle())
+-        buffer = get_buffer(group, get_hidden_bytes(x))
+-        combined_x, _, after_event = buffer.combine(
+-            x,
+-            handle=handle,
+-            async_finish=async_finish,
+-            previous_event=previous_event,
+-            allocate_on_comm_stream=allocate_on_comm_stream,
+-        )
+-        # Make sure current stream is synchronized
+-        if async_finish:
+-            after_event.current_stream_wait()
+-
+         ctx.handle = handle
+         ctx.group = group
+         ctx.async_finish = async_finish
+         ctx.allocate_on_comm_stream = allocate_on_comm_stream
+-        return combined_x, None
++
++        def combine():
++            previous_event = EventOverlap(EventHandle()) if async_finish else None
++            buffer = get_buffer(group, get_hidden_bytes(x))
++            combined_x, _, after_event = buffer.combine(
++                x,
++                handle=handle,
++                async_finish=async_finish,
++                previous_event=previous_event,
++                allocate_on_comm_stream=allocate_on_comm_stream,
++            )
++            if async_finish:
++                after_event.current_stream_wait()
++            return combined_x
++
++        from relax.utils.env import Envs
++
++        if Envs.RELAX_QWEN38_MOE_COMBINE_REPLAY:
++            from relax.models.qwen3_8.qsa_cp import _active_tape
++
++            tape = _active_tape.get()
++            if tape is not None:
++                # Downstream shared experts may add to this output in place.
++                output = tape.get(("moe_combine", id(FusedCombine)), combine)
++                return output.clone(), None
++        return combine(), None
+
+     @staticmethod
+     def backward(ctx, grad_output, previous_event=None):
+@@ -511,14 +532,14 @@ def _has_parameter(function: Callable, parameter: str) -> bool:
 
 
  try:
@@ -8776,7 +8829,7 @@ index 20a5f4e..7e7f70c 100644
 
          HAVE_HYBRIDEP_INFERRED_DENSE_ROUTING = hasattr(
              hybrid_ep_cpp.HybridEpConfigInstance(), "topk"
-@@ -536,8 +547,8 @@ except ImportError:
+@@ -536,8 +557,8 @@ except ImportError:
 
  _hybrid_ep_buffer = None
 
