@@ -2,6 +2,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """Basic tests for the Metrics Service components."""
 
+import asyncio
+import json
 import unittest
 from unittest.mock import Mock, patch
 
@@ -11,7 +13,14 @@ import requests
 # MetricsBuffer is defined inside metrics.py, we need to import it correctly
 from relax.utils.metrics.client import MetricsClient
 from relax.utils.metrics.metrics_service_adapter import MetricsServiceAdapter
-from relax.utils.metrics.service import MetricsBuffer
+from relax.utils.metrics.service import (
+    LogMetricRequest,
+    LogMetricsBatchRequest,
+    MetricsBuffer,
+    MetricsService,
+    ReportStepRequest,
+    is_timeline_event,
+)
 from relax.utils.misc import create_namespace
 
 
@@ -304,6 +313,86 @@ def test_metrics_requests_bypass_external_proxy(monkeypatch, operation):
     assert len(observed) == 1
     assert not observed[0][1]["proxies"]
     assert observed[0][1]["timeout"] == (10 if operation == "report" else 5)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ([], True),
+        ([{"name": "rollout", "ph": "X", "ts": 1000, "dur": 500}], True),
+        ([{"ph": "B", "ts": 1}, {"ph": "E", "ts": 2}], True),
+        ([1.0, 2.0], False),
+        (["ph_ts"], False),
+        ([{"ph": "X", "ts": 1}, {"other": 2}], False),
+        ([{"ph": "X", "ts": 1}, "not-a-dict"], False),
+        ({"ph": "X", "ts": 1}, False),
+        (0.5, False),
+        ("loss", False),
+        (None, False),
+    ],
+)
+def test_is_timeline_event_validates_event_dicts(value, expected):
+    assert is_timeline_event(value) is expected
+
+
+def test_log_metric_timeline_events_dump_cleanly_across_steps(tmp_path):
+    service_cls = MetricsService.func_or_class.__mro__[1]
+    service = service_cls(
+        healthy=None,
+        pg=None,
+        config=create_namespace({"timeline_dump_dir": str(tmp_path)}),
+    )
+
+    async def scenario():
+        empty_resp = await service.log_metric(
+            LogMetricRequest(step=1, metric_name="__timeline_events__", metric_value=[])
+        )
+        assert empty_resp["status"] == "success"
+        assert service._timeline_adapter.get_event_count() == 0
+
+        events_step1 = [
+            {"name": "rollout", "ph": "X", "ts": 2000, "dur": 500, "pid": 1, "tid": 1},
+            {"name": "train", "ph": "X", "ts": 1000, "dur": 200, "pid": 1, "tid": 1},
+        ]
+        log_resp = await service.log_metric(
+            LogMetricRequest(step=1, metric_name="__timeline_events__", metric_value=events_step1)
+        )
+        assert log_resp["status"] == "success"
+        assert service._timeline_adapter.get_event_count() == 2
+
+        non_timeline_resp = await service.log_metric(
+            LogMetricRequest(step=1, metric_name="custom_list", metric_value=[{"foo": "bar"}])
+        )
+        assert non_timeline_resp["status"] == "success"
+        assert service._timeline_adapter.get_event_count() == 2
+        assert service.metrics_buffer.get_metrics_for_step(1) == [
+            {"name": "custom_list", "value": [{"foo": "bar"}], "tags": {}}
+        ]
+
+        report1 = await service.report_step(ReportStepRequest(step=1))
+        assert report1["status"] == "success"
+        assert report1["results"]["timeline"] == "dumped 2 events"
+
+        batch_resp = await service.log_metrics_batch(
+            LogMetricsBatchRequest(
+                step=2,
+                metrics={
+                    "__timeline_events__": [{"name": "eval", "ph": "X", "ts": 3000, "dur": 100, "pid": 1, "tid": 1}]
+                },
+            )
+        )
+        assert batch_resp["status"] == "success"
+
+        report2 = await service.report_step(ReportStepRequest(step=2))
+        assert report2["status"] == "success"
+        assert report2["results"]["timeline"] == "dumped 3 events"
+
+    asyncio.run(scenario())
+
+    step1_events = json.loads((tmp_path / "timeline_step_1.json").read_text())
+    assert [event["ts"] for event in step1_events] == [1000, 2000]
+    step2_events = json.loads((tmp_path / "timeline_step_2.json").read_text())
+    assert [event["ts"] for event in step2_events] == [1000, 2000, 3000]
 
 
 if __name__ == "__main__":
