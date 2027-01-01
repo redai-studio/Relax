@@ -289,7 +289,7 @@ class TestHighConcurrency:
             _make_sample(response="\\boxed{42}", label="42", metadata={"rm_type": "openr1mm"}),
             _make_sample(response="\\boxed{42}", label="42", metadata={"rm_type": "openr1mm"}),
             _make_sample(response="\\boxed{42}", label="42", metadata={"rm_type": "openr1mm"}),
-            _make_sample(response="A", label="A", metadata={"rm_type": "multiple_choice"}),
+            _make_sample(response="<answer>A</answer>", label="A", metadata={"rm_type": "multiple_choice"}),
         ]
         rewards = await asyncio.wait_for(
             batched_async_rm(args, samples),
