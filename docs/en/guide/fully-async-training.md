@@ -23,7 +23,7 @@ Both modes use TransferQueue as the data transport layer. In Colocate mode, Roll
 
 1. **Eliminate GPU idle time** — Rollout and Training run simultaneously; Rollout engines continue generating data during training
 2. **Flexible resource allocation** — Training and inference can use different numbers of GPUs, adapting to heterogeneous hardware
-3. **Controllable On/Off-Policy degree** — The `max_staleness` parameter precisely controls data freshness
+3. **Bounded rollout lead** — `max_staleness` limits how far Rollout can advance while Actor trains
 4. **Pipelined weight updates** — DCS enables weight distribution to overlap with training computation
 
 ______________________________________________________________________
@@ -296,41 +296,24 @@ ______________________________________________________________________
 
 ### Concept
 
-**Staleness** measures the version gap between the rollout data used for training and the current model weights.
-
-- **Staleness = 0**: training data must come from the current model version
-- **Staleness = N**: training data can come from current or previous N model versions
-
-```bash
---max-staleness 2    # Allow Rollout to be up to 2 steps ahead of Actor
-```
+`--max-staleness` limits how far Rollout can run ahead of Actor, in rollout steps. A single multi-turn sample can span several weight updates. To measure the actual version gap between generation and training, start the Agentic run with `--dump-agentic-obs <dir>`. The [weight version staleness audit](./weight-version-audit.md) reads the `trajectories/` and `train/` records in the run directory. Relax does not write these records by default.
 
 ### Impact on Training
 
-```
-max_staleness = 0 (On-Policy):
-  Rollout step 0 → Actor trains step 0 → Rollout step 1 → Actor trains step 1 → ...
-  (Rollout must wait for Actor to consume current data before continuing)
-
-max_staleness = 2 (Partial Off-Policy):
-  Rollout: step 0 → step 1 → step 2 → [wait] → step 3 → step 4 → step 5 → [wait] → ...
-  Actor:   ........................step 0 → step 1 → step 2 → ...............step 3 → ...
-  (Rollout can be up to 2 steps ahead; pauses when exceeding the limit)
-```
+With the default `--max-staleness 0`, Rollout waits for Actor to clear all training partitions before starting the next step. A positive value allows generation and training to overlap across steps.
 
 ### Implementation
 
-```python
-# relax/components/rollout.py
-def satisfy_staleness(partition_list, current_rollout_id, max_staleness):
-    """Check if the current rollout is within the allowed staleness bound."""
-    if not partition_list:
-        return True
-    oldest_step = min(int(p.split("_")[-1]) for p in partition_list)
-    return current_rollout_id + 1 - oldest_step <= max_staleness
-```
+Before the next step, `satisfy_staleness` in `relax/components/rollout.py` checks the `train_<step>` partitions still in TransferQueue. The check ignores replay bodies and other partitions such as `sft_0`. Even after Actor reads a training partition, it still counts until Actor clears it. If no training partitions remain, the check passes. Otherwise, the next rollout step must be within `max_staleness` steps of the oldest remaining training step.
 
-If there are `max_staleness` or more unconsumed partitions in TransferQueue, Rollout pauses and waits for Actor to catch up.
+For example, after step 6 with `--max-staleness 2`, Rollout checks whether it can start step 7.
+
+| Uncleared training partitions | Gap to step 7 | Staleness check |
+| --- | --- | --- |
+| `train_4`, `train_5`, `train_6` | `7 - 4 = 3` | Wait |
+| `train_5`, `train_6` | `7 - 5 = 2` | Pass |
+
+Once Actor clears `train_4`, the gap equals the limit. Rollout passes this check even though two training partitions remain.
 
 ### Effect of Different max_staleness Values
 

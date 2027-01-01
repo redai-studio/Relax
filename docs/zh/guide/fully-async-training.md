@@ -23,7 +23,7 @@
 
 1. **消除 GPU 空闲时间** — Rollout 和 Training 同时运行，推理引擎在训练期间持续生成数据
 2. **灵活的资源配比** — 训练和推理可以使用不同数量的 GPU，适应异构硬件
-3. **可控的 On/Off-Policy 程度** — `max_staleness` 参数精确控制数据新鲜度
+3. **限制 Rollout 领先步数** — `max_staleness` 控制 Rollout 最多可以领先 Actor 多少步
 4. **流水线化的权重更新** — DCS 使权重分发与训练计算重叠
 
 ______________________________________________________________________
@@ -296,41 +296,24 @@ ______________________________________________________________________
 
 ### 概念
 
-**Staleness（陈旧度）** 衡量训练使用的 rollout 数据与当前模型权重之间的版本差距。
-
-- **Staleness = 0**：训练数据必须来自当前模型版本
-- **Staleness = N**：训练数据可来自当前或前 N 个版本的模型
-
-```bash
---max-staleness 2    # 允许 Rollout 最多领先 Actor 2 步
-```
+`--max-staleness` 以 rollout 步数为单位，限制 Rollout 领先 Actor 的幅度。生成一条多轮对话样本期间，模型权重可能更新多次。要查看生成与训练消费之间的实际权重版本差，请在启动 Agentic 训练时指定 `--dump-agentic-obs <dir>`。[权重版本滞后审计](./weight-version-audit.md) 会读取本次运行目录下的 `trajectories/` 和 `train/` 记录。默认情况下不会写入这些记录。
 
 ### 对训练的影响
 
-```
-max_staleness = 0（On-Policy）：
-  Rollout step 0 → Actor 训练 step 0 → Rollout step 1 → Actor 训练 step 1 → ...
-  （Rollout 必须等待 Actor 消费完当前数据才能继续）
-
-max_staleness = 2（部分 Off-Policy）：
-  Rollout: step 0 → step 1 → step 2 → [等待] → step 3 → step 4 → step 5 → [等待] → ...
-  Actor:   ........................step 0 → step 1 → step 2 → ...............step 3 → ...
-  （Rollout 最多领先 2 步；超限时暂停等待 Actor 追赶）
-```
+默认值为 `--max-staleness 0`。此时 Rollout 要等 Actor 清除所有训练分区，才能开始下一步。设为正数时，Rollout 可以在 Actor 训练期间提前生成后续步骤的数据。
 
 ### 实现机制
 
-```python
-# relax/components/rollout.py
-def satisfy_staleness(partition_list, current_rollout_id, max_staleness):
-    """检查当前 rollout 是否在允许的 staleness 范围内"""
-    if not partition_list:
-        return True
-    oldest_step = min(int(p.split("_")[-1]) for p in partition_list)
-    return current_rollout_id + 1 - oldest_step <= max_staleness
-```
+开始下一步前，`relax/components/rollout.py` 中的 `satisfy_staleness` 只检查 TransferQueue 中尚未清除的 `train_<step>` 训练分区，忽略回放数据分区和 `sft_0` 等其他分区。Actor 读完数据后，该分区仍参与计算，直到 Actor 将其清除。若没有剩余的训练分区，检查直接通过。否则，下一步与最旧训练分区的步号之差必须小于或等于 `max_staleness`。
 
-当 TransferQueue 中有 `max_staleness` 个或更多未消费的分区时，Rollout 将暂停等待 Actor 消费。
+例如，设置 `--max-staleness 2` 后，Rollout 在第 6 步结束时检查能否开始第 7 步。
+
+| 尚未清除的训练分区 | 与第 7 步的差值 | 检查结果 |
+| --- | --- | --- |
+| `train_4`, `train_5`, `train_6` | `7 - 4 = 3` | 等待 |
+| `train_5`, `train_6` | `7 - 5 = 2` | 通过 |
+
+Actor 清除 `train_4` 后，步数差恰好等于上限。此时虽然还剩两个训练分区，Rollout 已能通过这项检查。
 
 ### 不同 max_staleness 值的效果
 
