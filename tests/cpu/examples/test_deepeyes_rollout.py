@@ -70,3 +70,24 @@ def test_deepeyes_observation_inputs_preserve_processor_messages(monkeypatch, ap
     assert images == ["image"]
     assert multimodal_inputs == {"images": [image]}
     assert train_inputs == {"pixel_values": "pixels"}
+
+
+def test_deepeyes_observation_keeps_newline_after_sampled_turn() -> None:
+    rollout = pytest.importorskip("examples.deepeyes.rollout")
+
+    class CharTokenizer:
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [ord(char) for char in text]
+
+        def apply_chat_template(self, messages: list[dict], add_generation_prompt: bool, **kwargs) -> str:
+            text = "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages)
+            return text + "<|im_start|>assistant\n" if add_generation_prompt else text
+
+    message = {"role": "user", "content": "observation"}
+    train_ids, rollout_ids, *_ = rollout._encode_observation_for_generation(
+        CharTokenizer(), None, message, None, True, None
+    )
+
+    # The sampled turn ends with <|im_end|>, without the newline that follows it in the template.
+    assert "".join(map(chr, train_ids)) == "\n<|im_start|>user\nobservation<|im_end|>\n<|im_start|>assistant\n"
+    assert rollout_ids == train_ids
