@@ -87,3 +87,9 @@ bash scripts/training/text/run-qwen3-4B-8xgpu.sh
 | `SGLANG_RUST_BUILD_MODE` | `never` | 直接使用镜像中已编译好的 Rust radix-tree cache，而不是在每个新容器中重新编译。 |
 
 SGLang 基础镜像还通过 `SGLANG_USE_AITER=1` 启用了 aiter kernel。
+
+镜像还用基础镜像对应的 ROCm 10.0 源码加上
+[ROCm/rocm-systems#9908](https://github.com/ROCm/rocm-systems/pull/9908)（已包含在 ROCm 10.1 中）重新编译了 ROCr
+（`libhsa-runtime64.so.1`）。否则 colocate 且 `--rollout-num-gpus-per-engine 1` 时，同步权重后引擎会读到过期的权重
+（logprob 出现 NaN、`--check-weight-update-equal` 校验失败）。如果挂载或预加载其他 ROCr，请保留该修复。基础镜像升级到
+ROCm 10.1 或更高版本后就不再需要这个修复，镜像构建会在 ROCm 10.0 的版本检查处停下，届时删掉重新编译 ROCr 这一步即可。
