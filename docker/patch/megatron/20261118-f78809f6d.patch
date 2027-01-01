@@ -15114,6 +15114,148 @@ diff --git a/megatron/bridge/models/deepseek/deepseek_v4_bridge.py b/megatron/br
      def maybe_modify_converted_hf_weight(
          self,
          task: WeightConversionTask,
+diff --git a/megatron/core/fusions/fused_gated_norm.py b/megatron/core/fusions/fused_gated_norm.py
+index 3fc293d..ff34bb5 100644
+--- a/megatron/core/fusions/fused_gated_norm.py
++++ b/megatron/core/fusions/fused_gated_norm.py
+@@ -1,6 +1,6 @@
+ # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+-"""GDN output RMSNorm/SiLU fusion preserving intermediate activation rounding."""
++"""GDN output RMSNorm and gate fusion preserving intermediate activation rounding."""
+
+ import torch
+ import triton
+@@ -43,9 +43,10 @@ def gated_norm_fwd(
+     GATE_FLAT_TOKENS: tl.constexpr,
+     EPS: tl.constexpr,
+     ZERO_CENTERED: tl.constexpr,
++    SIGMOID_GATE: tl.constexpr,
+     BT: tl.constexpr,
+ ):
+-    """Apply output RMSNorm and SiLU gating."""
++    """Apply output RMSNorm and sigmoid or SiLU gating."""
+     row = tl.program_id(0) * BT + tl.arange(0, BT)
+     d = tl.arange(0, D)
+     off = row[:, None] * D + d[None, :]
+@@ -68,7 +69,8 @@ def gated_norm_fwd(
+     )
+     goff = grow[:, None] + d[None, :] * GATE_STRIDES[3]
+     gv = tl.load(gate + goff, row[:, None] < ROWS, 0).to(tl.float32)
+-    result = norm * (gv * tl.sigmoid(gv))
++    sig = tl.sigmoid(gv)
++    result = norm * (sig if SIGMOID_GATE else gv * sig)
+     tl.store(out + off, result, row[:, None] < ROWS)
+     tl.store(rstd + row, inv, row < ROWS)
+
+@@ -92,9 +94,10 @@ def gated_norm_bwd(
+     X_FLAT_TOKENS: tl.constexpr,
+     GATE_FLAT_TOKENS: tl.constexpr,
+     ZERO_CENTERED: tl.constexpr,
++    SIGMOID_GATE: tl.constexpr,
+     BT: tl.constexpr,
+ ):
+-    """Differentiate output RMSNorm and SiLU gating."""
++    """Differentiate output RMSNorm and sigmoid or SiLU gating."""
+     tile = tl.program_id(0)
+     row = tile * BT + tl.arange(0, BT)
+     d = tl.arange(0, D)
+@@ -120,8 +123,10 @@ def gated_norm_bwd(
+     goff = grow[:, None] + d[None, :] * GATE_STRIDES[3]
+     gv = tl.load(gate + goff, row[:, None] < ROWS, 0).to(tl.float32)
+     sig = tl.sigmoid(gv)
+-    grad_norm = (grad * (gv * sig)).to(x.dtype.element_ty).to(tl.float32)
+-    grad_gate = (grad * norm) * (sig * (1 + gv * (1 - sig)))
++    act = sig if SIGMOID_GATE else gv * sig
++    grad_act = sig * (1 - sig) if SIGMOID_GATE else sig * (1 + gv * (1 - sig))
++    grad_norm = (grad * act).to(x.dtype.element_ty).to(tl.float32)
++    grad_gate = (grad * norm) * grad_act
+     weighted_grad = grad_norm * w[None, :]
+     dot = tl.sum(weighted_grad * xn, 1) / D
+     grad_x = (weighted_grad - xn * dot[:, None]) * inv[:, None]
+@@ -139,6 +144,7 @@ def forward_impl(
+     zero_centered: bool = False,
+     bt: int = 4,
+     warps: int = 2,
++    sigmoid_gate: bool = False,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     """Normalize and gate [batch, sequence, head, dimension] tensor views."""
+     batch, sequence, heads, d = x.shape
+@@ -162,6 +168,7 @@ def forward_impl(
+         GATE_FLAT_TOKENS=batch == 1 or gate_strides[0] == sequence * gate_strides[1],
+         EPS=eps,
+         ZERO_CENTERED=zero_centered,
++        SIGMOID_GATE=sigmoid_gate,
+         BT=bt,
+         num_warps=warps,
+         enable_fp_fusion=True,
+@@ -178,6 +185,7 @@ def backward_impl(
+     zero_centered: bool = False,
+     bt: int = 16,
+     warps: int = 2,
++    sigmoid_gate: bool = False,
+ ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+     """Compute activation, gate, and RMSNorm-weight gradients."""
+     dy = dy.contiguous()
+@@ -205,6 +213,7 @@ def backward_impl(
+         X_FLAT_TOKENS=batch == 1 or x_strides[0] == sequence * x_strides[1],
+         GATE_FLAT_TOKENS=batch == 1 or gate_strides[0] == sequence * gate_strides[1],
+         ZERO_CENTERED=zero_centered,
++        SIGMOID_GATE=sigmoid_gate,
+         BT=bt,
+         num_warps=warps,
+         enable_fp_fusion=True,
+@@ -216,18 +225,20 @@ class _FusedGatedNorm(torch.autograd.Function):
+     """First-order autograd for fused output gating."""
+
+     @staticmethod
+-    def forward(ctx, x, gate, weight, eps, zero_centered):
++    def forward(ctx, x, gate, weight, eps, zero_centered, sigmoid_gate):
+         """Save activations and inverse norms for backward."""
+-        out, rstd = forward_impl(x, gate, weight, eps, zero_centered)
++        out, rstd = forward_impl(x, gate, weight, eps, zero_centered, sigmoid_gate=sigmoid_gate)
+         ctx.save_for_backward(x, gate, weight, rstd)
+         ctx.zero_centered = zero_centered
++        ctx.sigmoid_gate = sigmoid_gate
+         return out
+
+     @staticmethod
+     @torch.autograd.function.once_differentiable
+     def backward(ctx, dy):
+         """Return activation, gate, and norm-weight gradients."""
+-        return (*backward_impl(*ctx.saved_tensors, dy, ctx.zero_centered), None, None)
++        grads = backward_impl(*ctx.saved_tensors, dy, ctx.zero_centered, sigmoid_gate=ctx.sigmoid_gate)
++        return (*grads, None, None, None)
+
+
+ @torch.compiler.disable
+@@ -237,9 +248,10 @@ def fused_gated_norm(
+     weight: torch.Tensor,
+     eps: float,
+     zero_centered: bool = False,
++    sigmoid_gate: bool = False,
+ ) -> torch.Tensor:
+-    """Run fused RMSNorm/SiLU gating with first-order autograd support."""
+-    return _FusedGatedNorm.apply(x, gate, weight, eps, zero_centered)
++    """Run fused RMSNorm and sigmoid or SiLU gating with first-order autograd support."""
++    return _FusedGatedNorm.apply(x, gate, weight, eps, zero_centered, sigmoid_gate)
+
+
+ def validate_gated_norm(module: torch.nn.Module, x: torch.Tensor, gate: torch.Tensor) -> None:
+diff --git a/megatron/core/ssm/gated_delta_net/gdn.py b/megatron/core/ssm/gated_delta_net/gdn.py
+index 0a1bc4e..96e8e8d 100644
+--- a/megatron/core/ssm/gated_delta_net/gdn.py
++++ b/megatron/core/ssm/gated_delta_net/gdn.py
+@@ -197,7 +197,8 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+
+             validate_gated_norm(self, x, gate)
+             return fused_gated_norm(
+-                x, gate, self.out_norm.weight, self.out_norm.eps, self.out_norm.zero_centered_gamma
++                x, gate, self.out_norm.weight, self.out_norm.eps, self.out_norm.zero_centered_gamma,
++                sigmoid_gate=self.gate_act_fn is torch.sigmoid,
+             )
+         return self._apply_gated_norm_unfused(x, gate)
+
 # END common
 # BEGIN cu13
 diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimizer/distrib_optimizer.py
