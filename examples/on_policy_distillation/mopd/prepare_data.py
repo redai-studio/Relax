@@ -412,7 +412,7 @@ def _merge_and_shuffle(
         rows.append(groups[pick].iloc[cursor[pick]])
         cursor[pick] += 1
 
-    return pd.DataFrame(rows).reset_index(drop=True)
+    return pd.DataFrame(rows, columns=merged.columns).reset_index(drop=True)
 
 
 def _train_test_split(
@@ -433,7 +433,8 @@ def _train_test_split(
         test_frames.append(shuffled.iloc[:n_test])
         train_frames.append(shuffled.iloc[n_test:])
 
-    train = pd.concat(train_frames, ignore_index=True).sample(frac=1, random_state=seed).reset_index(drop=True)
+    # A plain shuffle here would undo the interleaving of _merge_and_shuffle.
+    train = _merge_and_shuffle(train_frames, seed=seed)
     test = pd.concat(test_frames, ignore_index=True).sample(frac=1, random_state=seed).reset_index(drop=True)
     return train, test
 
