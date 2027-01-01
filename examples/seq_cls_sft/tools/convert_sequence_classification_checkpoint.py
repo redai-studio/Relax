@@ -18,7 +18,6 @@ import json
 import os
 import shutil
 import sys
-from collections.abc import Iterable
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -28,6 +27,8 @@ from safetensors import safe_open
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     import torch
 
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import inspect
-from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
@@ -18,6 +17,8 @@ from examples.chunkflow.runtime import RECOMPUTE_ATTR, UNIT_ATTR, ChunkflowRunti
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from examples.chunkflow.state_store import ChunkState
 
 

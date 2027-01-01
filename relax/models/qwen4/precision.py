@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from relax.backends.megatron.fp8.precision import ProjectionLayout
@@ -11,6 +10,7 @@ from relax.backends.megatron.fp8.precision import ProjectionLayout
 
 if TYPE_CHECKING:
     from argparse import Namespace
+    from collections.abc import Sequence
 
     from torch.nn import Module
 

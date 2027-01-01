@@ -6,8 +6,8 @@ from __future__ import annotations
 import contextlib
 import copy
 import os
-from collections.abc import Iterator
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 import torch
 from megatron.core import parallel_state
@@ -25,6 +25,10 @@ from examples.chunkflow.runtime import RECOMPUTE_ATTR, UNIT_ATTR, require_runtim
 from examples.chunkflow.unit_batch import slice_parent_batch
 from examples.chunkflow.units import Unit, completed_groups, make_model_plan, merge_model_plans
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 logger = get_logger(__name__)
