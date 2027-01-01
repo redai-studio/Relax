@@ -3,7 +3,6 @@
 from types import SimpleNamespace
 
 import pytest
-import torch
 
 from tests.cpu.backends.megatron.weight_update.test_bridge_ple_shards import (
     _make_ple_converter,
@@ -28,6 +27,4 @@ def ple_converter(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureReques
     # Keep TP distinct from EP so selecting the wrong collective cannot pass.
     ep_group = SimpleNamespace(size=lambda: 4, rank=lambda: row_rank)
     tp_group = SimpleNamespace(size=lambda: 2, rank=lambda: row_rank % 2)
-    # MindSpeed allocates each assembly chunk on the current device.
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: torch.device("cpu"))
     return _make_ple_converter(monkeypatch, PLENGramEmbeddingMapping, owner, tp_group, ep_group)
