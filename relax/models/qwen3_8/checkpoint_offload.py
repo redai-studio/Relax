@@ -154,9 +154,11 @@ def checkpoint_offload_context(
         or config.distribute_saved_activations
         or has_visual_inputs
         or config.recompute_method != "uniform"
-        or config.recompute_num_layers != 2
+        or config.recompute_num_layers not in (1, 2)
     ):
-        raise ValueError("Checkpoint offload requires text-only BF16 uniform2 without distributed saved activations")
+        raise ValueError(
+            "Checkpoint offload requires text-only BF16 uniform1 or uniform2 without distributed saved activations"
+        )
     copy_stream = None
     if Envs.RELAX_QWEN38_CHECKPOINT_ASYNC_D2H:
         if not hasattr(block, "_checkpoint_offload_stream"):

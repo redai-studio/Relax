@@ -160,8 +160,8 @@ def test_prefetch_stays_with_the_backward_microbatch(monkeypatch):
     torch.testing.assert_close(x.grad, 48 * (x.detach() + 1), rtol=1e-6, atol=1e-5)
 
 
-@pytest.mark.parametrize("entry", ["core_gpt", "vl_block"])
-def test_model_checkpoint_entry_offloads_per_forward(tmp_path, monkeypatch, entry):
+@pytest.mark.parametrize(("entry", "span"), [("core_gpt", 2), ("vl_block", 2), ("vl_block", 1)])
+def test_model_checkpoint_entry_offloads_per_forward(tmp_path, monkeypatch, entry, span):
     from datetime import timedelta
 
     import torch.distributed as dist
@@ -190,7 +190,7 @@ def test_model_checkpoint_entry_offloads_per_forward(tmp_path, monkeypatch, entr
             gradient_accumulation_fusion=False,
             recompute_granularity="full",
             recompute_method="uniform",
-            recompute_num_layers=2,
+            recompute_num_layers=span,
         )
         spec = get_gpt_layer_with_transformer_engine_spec()
         if entry == "core_gpt":
@@ -227,12 +227,14 @@ def test_model_checkpoint_entry_offloads_per_forward(tmp_path, monkeypatch, entr
                 first = model(hidden.clone().requires_grad_(), attention_mask=None)
                 second = model((hidden + 1).requires_grad_(), attention_mask=None)
             if enabled:
-                assert len(states) == 4
-                assert states[0] is states[1] and states[2] is states[3] and states[0] is not states[2]
-                assert all(len(state.pending) == 2 for state in (states[0], states[2]))
+                count = config.num_layers // span
+                assert len(states) == 2 * count and states[0] is not states[count]
+                assert all(state is states[0] for state in states[:count])
+                assert all(state is states[count] for state in states[count:])
+                assert all(len(state.pending) == count for state in (states[0], states[count]))
             first.float().square().mean().backward()
             if enabled:
-                assert all(ref().restored is None for ref in states[2].pending)
+                assert all(ref().restored is None for ref in states[count].pending)
             second.float().square().mean().backward()
             results.append([first.detach(), second.detach(), *(p.grad.clone() for p in model.parameters())])
         for actual, expected in zip(results[1], results[0], strict=True):
