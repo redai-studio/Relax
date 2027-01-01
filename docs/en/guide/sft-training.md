@@ -25,6 +25,12 @@ The current launch scripts use `ray job submit` and auto-source [`scripts/entryp
 | [`run-qwen3.5-35B-A3B-classification-lora-sft-8xgpu.sh`](../../../examples/seq_cls_sft/run-qwen3.5-35B-A3B-classification-lora-sft-8xgpu.sh) | SST-2, AG News, or GoEmotions | `Qwen3.5-35B-A3B` | 8 GPU actor plus SFT producer | LoRA sequence-classification SFT; defaults to GoEmotions. |
 | [`run-qwen38-flash-next-fp8-32xgpu-blackwell.sh`](../../../examples/models/qwen3.8-flash-next/scripts/run-qwen38-flash-next-fp8-32xgpu-blackwell.sh) | Messages with optional images and tools | `Qwen3.8-Flash-Next` | 32 GPUs across four nodes | 128K SFT with FP8 HYBRID, MoK, Megatron FSDP and MTP. |
 
+## Megatron activation offload and prefetch (experimental)
+
+Use a Relax image with the Megatron patch from this branch. Enable `--adaptive-activation-offload` with BF16, PP1 and per-layer `full/uniform` recomputation. At registration, use `with offload("cpu")` for direct offload and backward prefetch, `"resident"` to retain activations on the GPU, or `"recompute"` to replay the computation. Unregistered operators keep their original behavior. See the [registration example](../../../skills/smart-recompute/SKILL.md).
+
+`--checkpoint-offload-mib` sets the pinned host budget per rank and defaults to 65536 MiB when enabled. `--activation-gpu-pool-gib` limits outstanding forward transfers and backward prefetch. It does not reserve a GPU pool or limit resident activations. For small metadata reads in DeepEP and Megatron QSA, apply the optional [SM patch](../../../scripts/training/sft/adaptive-offload-metadata.patch).
+
 ## MiMo-V2.6-Pro BF16 SFT
 
 This recipe trains all 70 language layers and freezes the vision tower and projector. Use a trusted BF16 checkpoint with separate Q, K and V projections, the MiMo model code and the tokenizer. The training image needs DeepEP and Transformer Engine with fused router, permutation and cross-entropy support.

@@ -8788,10 +8788,28 @@ index 20a5f4e..7e7f70c 100644
 
  def init_hybrid_ep_buffer(
 diff --git a/megatron/core/transformer/moe/moe_utils.py b/megatron/core/transformer/moe/moe_utils.py
-index eae1da2..6d61de8 100644
+index eae1da2..4e93252 100644
 --- a/megatron/core/transformer/moe/moe_utils.py
 +++ b/megatron/core/transformer/moe/moe_utils.py
-@@ -967,12 +967,12 @@ def topk_routing_with_score_function(
+@@ -1,6 +1,7 @@
+ # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ import functools
+ import math
++from contextvars import ContextVar
+ from dataclasses import dataclass
+ from typing import List, Optional, Sequence, Tuple, Union
+
+@@ -38,6 +39,9 @@ from megatron.core.transformer.transformer_config import TransformerConfig
+ from megatron.core.utils import deprecated, internal_api, is_te_min_version
+ from megatron.core.utils import maybe_move_tensor_to_cpu as _maybe_move_tensor_to_cpu
+
++# Keep the resident routing order when an offload group falls back to recomputation.
++checkpoint_sorted_topk = ContextVar("checkpoint_sorted_topk", default=False)
++
+ if HAVE_TE:
+     from megatron.core.extensions.transformer_engine import (
+         fused_compute_score_for_moe_aux_loss,
+@@ -967,12 +971,12 @@ def topk_routing_with_score_function(
              )
          else:
              # Sorting top-k turned off during inference
@@ -8802,28 +8820,28 @@ index eae1da2..6d61de8 100644
 -                sorted=torch.is_grad_enabled() or is_batch_invariant_mode_enabled(),
 -            )
 +            from relax.utils.env import Envs
-+            sort_topk = torch.is_grad_enabled() or is_batch_invariant_mode_enabled()
++            sort_topk = torch.is_grad_enabled() or checkpoint_sorted_topk.get() or is_batch_invariant_mode_enabled()
 +            if Envs.RELAX_QWEN38_ROUTER_SORTED_REPLAY:
 +                from relax.models.qwen3_8.ops.router_sorted_replay import use_sorted_topk
 +                sort_topk = sort_topk or use_sorted_topk(logits, topk, use_pre_softmax, num_groups, group_topk, scaling_factor, score_function, expert_bias, fused, router_replay, dense_output, qb_histogram, qb_bin_bounds, topk_indices)
 +            return torch.topk(scores, k=topk, dim=1, sorted=sort_topk)
- 
+
      def compute_topk(scores, topk, num_groups=None, group_topk=None):
          # Default behavior if no replay is active
-@@ -984,6 +984,9 @@ def topk_routing_with_score_function(
+@@ -984,6 +988,9 @@ def topk_routing_with_score_function(
                  scores, topk, num_groups, group_topk, _compute_topk
              )
- 
+
 +    from relax.distributed.replay_manager.backend.megatron import get_routing_replay_compute_topk
 +    compute_topk = get_routing_replay_compute_topk(compute_topk)
 +
      # Precision notes:
      # - Logits are converted to fp32 for score functions.
      # - All the intermediate calculations are in fp32.
-@@ -1632,7 +1635,16 @@ class RouterGatingLinearFunction(torch.autograd.Function):
+@@ -1632,7 +1639,16 @@ class RouterGatingLinearFunction(torch.autograd.Function):
          inp_shape = inp.shape
          inp = inp.view(-1, inp_shape[-1])
- 
+
 -        if te_general_gemm is not None and router_dtype != torch.float64:
 +        from relax.utils.env import Envs
 +
@@ -8838,10 +8856,10 @@ index eae1da2..6d61de8 100644
              # cuBLASLt's non-FP8 bias epilogue expects bias and output to have the same
              # dtype. Router parameters may be BF16 while router logits are FP32, so cast the
              # small bias vector before passing it to TE.
-@@ -1671,7 +1683,16 @@ class RouterGatingLinearFunction(torch.autograd.Function):
+@@ -1671,7 +1687,16 @@ class RouterGatingLinearFunction(torch.autograd.Function):
          inp = inp.view(-1, inp_shape[-1])
          grad_output = grad_output.view(-1, grad_shape[-1])
- 
+
 -        if te_general_gemm is not None and ctx.router_dtype != torch.float64:
 +        from relax.utils.env import Envs
 +
@@ -15114,6 +15132,94 @@ diff --git a/megatron/bridge/models/deepseek/deepseek_v4_bridge.py b/megatron/br
      def maybe_modify_converted_hf_weight(
          self,
          task: WeightConversionTask,
+diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
+index b7e0c27..f0dbd47 100644
+--- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
++++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
+@@ -478,6 +478,8 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+     Transformer Block for Qwen3VL model.
+     """
+
++    _relax_checkpoint_saved_tensors = None
++
+     def __init__(
+         self,
+         config: Qwen3VLTransformerConfig,
+@@ -651,6 +653,16 @@ class Qwen3VLTransformerBlock(TransformerBlock):
+                 from megatron.core.transformer.moe.ultra_ep import with_checkpoint_placements
+
+                 forward_func = with_checkpoint_placements(forward_func)
++            offloader = getattr(self, "_relax_checkpoint_saved_tensors", None)
++            if offloader is not None:
++                inputs = (
++                    hidden_states, attention_mask, context, context_mask, rotary_pos_emb,
++                    padding_mask, visual_pos_masks, *deepstack_visual_embeds_tuple,
++                )
++                result, _ = offloader.checkpoint(
++                    self, layer_idx, forward_func, inputs, None, lambda: native_checkpoint_handler(forward_func)
++                )
++                return result
+             with checkpoint_offload_context(
+                 self, hidden_states, prefetch_state,
+                 has_visual_inputs=visual_pos_masks is not None or bool(deepstack_visual_embeds),
+diff --git a/megatron/core/models/hybrid/hybrid_block.py b/megatron/core/models/hybrid/hybrid_block.py
+index 4b7e857..eca085a 100644
+--- a/megatron/core/models/hybrid/hybrid_block.py
++++ b/megatron/core/models/hybrid/hybrid_block.py
+@@ -125,6 +125,8 @@ class HybridStack(MegatronModule):
+             to select hash-routed MoE layers.
+     """
+
++    _relax_checkpoint_saved_tensors = None
++
+     def __init__(
+         self,
+         config: TransformerConfig,
+diff --git a/megatron/core/recompute.py b/megatron/core/recompute.py
+index e821339..138d827 100644
+--- a/megatron/core/recompute.py
++++ b/megatron/core/recompute.py
+@@ -267,14 +267,24 @@ def checkpointed_forward(
+                 from megatron.core.transformer.moe.ultra_ep import with_checkpoint_placements
+
+                 cf = with_checkpoint_placements(cf, reuse_weights=reuse_moe)
+-            with checkpoint_offload_context(self, hidden_states, prefetch_state):
+-                hidden_states, context = precision_aware_checkpoint(
+-                    cf,
++
++            def native_checkpoint_handler(forward_func):
++                return precision_aware_checkpoint(
++                    forward_func,
+                     self.config,
+                     self.pg_collection.tp,
+                     *args,
+                     distribute_saved_activations=self.config.distribute_saved_activations,
+                 )
++
++            offloader = getattr(self, "_relax_checkpoint_saved_tensors", None)
++            if offloader is not None:
++                (hidden_states, context), _ = offloader.checkpoint(
++                    self, start, cf, args, None, lambda: native_checkpoint_handler(cf)
++                )
++            else:
++                with checkpoint_offload_context(self, hidden_states, prefetch_state):
++                    hidden_states, context = native_checkpoint_handler(cf)
+         else:
+             # Note: original block-branch no-checkpoint path omitted padding_mask
+             # (relied on its default=None); restored here for consistency.
+diff --git a/megatron/core/transformer/transformer_block.py b/megatron/core/transformer/transformer_block.py
+index de21feb..813040a 100755
+--- a/megatron/core/transformer/transformer_block.py
++++ b/megatron/core/transformer/transformer_block.py
+@@ -276,6 +276,8 @@ def _get_block_submodules(
+ class TransformerBlock(GraphableMegatronModule, MegatronModule):
+     """Transformer class."""
+
++    _relax_checkpoint_saved_tensors = None
++
+     def __init__(
+         self,
+         config: TransformerConfig,
 # END common
 # BEGIN cu13
 diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimizer/distrib_optimizer.py
@@ -15905,18 +16011,19 @@ index eccf722..a3d23f0 100644
          nvtx_range_pop(suffix="prepare_input_for_gated_delta_rule")
  
 diff --git a/megatron/core/transformer/moe/moe_utils.py b/megatron/core/transformer/moe/moe_utils.py
-index 6d61de8..6326e0e 100644
+index 4e93252..d3cdcb7 100644
 --- a/megatron/core/transformer/moe/moe_utils.py
 +++ b/megatron/core/transformer/moe/moe_utils.py
-@@ -1,6 +1,7 @@
+@@ -1,7 +1,8 @@
  # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  import functools
  import math
 +import os
+ from contextvars import ContextVar
  from dataclasses import dataclass
  from typing import List, Optional, Sequence, Tuple, Union
- 
-@@ -1743,6 +1744,15 @@ def get_align_size_for_quantization(config: TransformerConfig) -> int:
+
+@@ -1747,6 +1748,15 @@ def get_align_size_for_quantization(config: TransformerConfig) -> int:
      if config.use_transformer_engine_op_fuser or config.moe_use_grouped_tensor:
          return TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT
      if config.fp8:

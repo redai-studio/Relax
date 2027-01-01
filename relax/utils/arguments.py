@@ -650,6 +650,24 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "Each TP rank processes a chunk of images, then all-reduce gathers the full embedding.",
             )
             parser.add_argument(
+                "--adaptive-activation-offload",
+                action="store_true",
+                help="Use explicit PP1 activation policies registered with offload().",
+            )
+            parser.add_argument(
+                "--activation-gpu-pool-gib",
+                type=float,
+                default=10,
+                help="Limit outstanding activation copies and backward prefetch per rank in GiB. No GPU pool is reserved.",
+            )
+            parser.add_argument(
+                "--checkpoint-offload-mib",
+                type=int,
+                default=0,
+                help="Pinned CPU memory per rank in MiB for --adaptive-activation-offload. "
+                "Zero uses the default of 65536 MiB when enabled.",
+            )
+            parser.add_argument(
                 "--recompute-loss-function",
                 action="store_true",
                 help="Whether to recompute the loss function to save memory during training.",
@@ -4759,6 +4777,29 @@ def _configure_rollout_only_gpus(args: argparse.Namespace) -> None:
     args.colocate = False
 
 
+def validate_adaptive_offload(args: argparse.Namespace) -> None:
+    if not math.isfinite(args.activation_gpu_pool_gib) or args.activation_gpu_pool_gib < 2:
+        raise ValueError("--activation-gpu-pool-gib must be finite and at least 2 GiB")
+    mok = getattr(args, "moe_megakernel_backend", None) == "mok"
+    if mok:
+        env = args.train_env_vars
+        if (
+            args.tensor_model_parallel_size != 1
+            or args.context_parallel_size != 1
+            or args.micro_batch_size != 1
+            or env.get("RELAX_QWEN38_QSA_COMMUNITY_BACKEND", Envs.RELAX_QWEN38_QSA_COMMUNITY_BACKEND) != "mixed"
+            or env.get("RELAX_QWEN38_QSA_MIXED_LONG_BACKEND", Envs.RELAX_QWEN38_QSA_MIXED_LONG_BACKEND) != "cute"
+        ):
+            raise ValueError("Adaptive offload with MoK requires TP1, CP1, micro batch size 1 and mixed CuTe QSA")
+    widths = (1, 2) if mok else (1,)
+    if (
+        args.pipeline_model_parallel_size != 1
+        or args.recompute_method != "uniform"
+        or args.recompute_num_layers not in widths
+    ):
+        raise ValueError(f"Adaptive offload requires PP1 and uniform checkpoint group size in {widths}")
+
+
 def _resolve_fp8_targets(args: argparse.Namespace) -> None:
     """Consume the FP8 format before Megatron can enable global autocast or FP8
     parameter storage."""
@@ -5623,6 +5664,17 @@ def relax_validate_args(args):
     # Custom YAML is applied late and may override any checkpoint or MTP option, so
     # validate these modes only after those overrides settle.
     validate_save_lora_only_args(args)
+    if getattr(args, "adaptive_activation_offload", False):
+        validate_adaptive_offload(args)
+        args.checkpoint_offload_mib = args.checkpoint_offload_mib or 65536
+    if getattr(args, "checkpoint_offload_mib", 0):
+        if args.checkpoint_offload_mib < 0:
+            raise ValueError("--checkpoint-offload-mib must be nonnegative")
+        if args.train_backend != "megatron" or not args.bf16:
+            raise ValueError("--checkpoint-offload-mib requires the Megatron backend with BF16")
+        from relax.backends.megatron.checkpoint_offload_plan import validate_recompute
+
+        validate_recompute(args)
     if (
         not args.debug_rollout_only
         and args.custom_megatron_init_path == "relax.backends.megatron.async_checkpoint.install"

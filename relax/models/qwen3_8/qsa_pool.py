@@ -4,6 +4,19 @@
 import torch
 from torch import Tensor
 
+from relax.backends.megatron.sm_metadata import use_sm_metadata
+
+
+def _block_indices(valid: Tensor, *, use_sm: bool) -> tuple[Tensor, Tensor]:
+    if not use_sm or not valid.numel():
+        return valid.nonzero(as_tuple=True)
+
+    from relax.backends.megatron.sm_metadata import selected_offsets
+
+    # Read the count through the SM kernel, then recover the original row-major indices.
+    offsets = selected_offsets(valid, "qsa_pool")
+    return offsets // valid.size(1), offsets % valid.size(1)
+
 
 def pool_complete_blocks(
     raw_keys: Tensor, doc_ids: Tensor, num_docs: int, max_doc_len: int, ratio: int
@@ -17,7 +30,8 @@ def pool_complete_blocks(
     lengths.scatter_add_(0, doc_ids.long(), torch.ones_like(doc_ids, dtype=torch.long))
     columns = torch.arange(max_doc_len // ratio, device=raw_keys.device)
     valid = columns.unsqueeze(0) < (lengths // ratio).unsqueeze(1)
-    doc, block = valid.nonzero(as_tuple=True)
+    use_sm = valid.is_cuda and use_sm_metadata.get()
+    doc, block = _block_indices(valid, use_sm=use_sm)
     starts = lengths.cumsum(0) - lengths
     first = starts[doc] + block * ratio
     rows = first[:, None] + torch.arange(ratio, device=raw_keys.device)

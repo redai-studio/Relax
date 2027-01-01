@@ -25,6 +25,12 @@ SFT 通过 `--loss-type sft` 启用。该模式下，Relax 会启动一个 SFT p
 | [`run-qwen3.5-35B-A3B-classification-lora-sft-8xgpu.sh`](../../../examples/seq_cls_sft/run-qwen3.5-35B-A3B-classification-lora-sft-8xgpu.sh) | SST-2、AG News 或 GoEmotions | `Qwen3.5-35B-A3B` | 8 GPU Actor，加 SFT producer | LoRA 序列分类 SFT，默认使用 GoEmotions。 |
 | [`run-qwen38-flash-next-fp8-32xgpu-blackwell.sh`](../../../examples/models/qwen3.8-flash-next/scripts/run-qwen38-flash-next-fp8-32xgpu-blackwell.sh) | 消息和可选的图片、工具数据 | `Qwen3.8-Flash-Next` | 四节点 32 张 GPU | 128K SFT，使用 FP8 HYBRID、MoK、Megatron FSDP 和 MTP。 |
 
+## Megatron 激活卸载与预取（实验性）
+
+使用包含本分支 Megatron 补丁的 Relax 镜像，在 BF16、PP1、逐层 `full/uniform` 重算配置上添加 `--adaptive-activation-offload`。注册时用 `with offload("cpu")` 指定直接卸载和反向预取，用 `"resident"` 保留在 GPU，用 `"recompute"` 重算。未注册的算子沿用原重算路径。详见[接入示例](../../../skills/smart-recompute/SKILL.md)。
+
+`--checkpoint-offload-mib` 仅指定每卡锁页内存预算，启用后默认 65536 MiB。`--activation-gpu-pool-gib` 限制前向在途数据和反向预取，不预分配 GPU 池，也不限制常驻激活。DeepEP 和 Megatron QSA 的小元数据读回可另行应用 [SM 补丁](../../../scripts/training/sft/adaptive-offload-metadata.patch)。
+
 ## MiMo-V2.6-Pro BF16 SFT
 
 该配方训练语言模型全部 70 层的参数，冻结视觉塔和投影层。请使用可信的 BF16 checkpoint，包含分开的 Q、K、V 投影权重、MiMo 模型代码和 tokenizer。训练镜像需提供 DeepEP 和支持路由融合、排列融合与交叉熵算子的 Transformer Engine。
