@@ -2,38 +2,79 @@
 
 """Real TE MoE and native scheduled activation offload on CUDA."""
 
+import json
 import os
+import subprocess
+import sys
+from collections.abc import Callable
 from contextlib import nullcontext
+from itertools import product
+from pathlib import Path
 
 import pytest
 import torch
 import torch.distributed as dist
 
 
-@pytest.fixture(scope="module")
-def model_parallel(tmp_path_factory):
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="TE MoE activation offload requires CUDA")
+def test_real_moe_schedule_memory_and_gradients(
+    tmp_path: Path, record_property: Callable[[str, object], None]
+) -> None:
+    # TE reads the flag at import. Keep assertions enabled in the fresh interpreter.
+    env = dict(os.environ, NVTE_CPU_OFFLOAD_V1="1", PYTHONOPTIMIZE="0")
+    # Running this file directly puts its directory on sys.path. Megatron also imports relax from the checkout.
+    script = Path(__file__).resolve()
+    root = str(script.parents[3])
+    pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = os.pathsep.join((root, pythonpath)) if pythonpath else root
+
+    report = tmp_path / "moe.json"
+    result = subprocess.run(
+        [sys.executable, str(script), str(report)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    cases = json.loads(report.read_text())
+    assert len(cases) == 8
+    for case, measurements in cases.items():
+        expected = {"reference", "actual"}
+        if "offload" in case:
+            expected.update({"profiled_copy_events", "offload_bytes"})
+        assert measurements.keys() == expected, case
+        for name, value in measurements.items():
+            record_property(f"{case}.{name}", value)
+
+
+def _run_cases(report: Path) -> None:
     from megatron.core import parallel_state as mpu
 
-    path = tmp_path_factory.mktemp("moe-process-group")
+    # Share one NCCL group across all cases, including under torchrun.
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
-    dist.init_process_group(
-        "nccl", **({} if "RANK" in os.environ else dict(init_method=f"file://{path}/pg", rank=0, world_size=1))
-    )
-    mpu.initialize_model_parallel(expert_model_parallel_size=dist.get_world_size(group=dist.group.WORLD))
+    if "RANK" in os.environ:
+        dist.init_process_group("nccl")
+    else:
+        dist.init_process_group("nccl", init_method=f"file://{report.parent}/pg", rank=0, world_size=1)
+    cases = {}
     try:
-        yield
+        mpu.initialize_model_parallel(expert_model_parallel_size=dist.get_world_size(group=dist.group.WORLD))
+        modes = ("recompute", "moe-recompute", "offload", "recompute-offload")
+        for empty_experts, mode in product((False, True), modes):
+            case = f"check_real_moe_schedule_memory_and_gradients[{empty_experts}-{mode}]"
+            try:
+                cases[case] = check_real_moe_schedule_memory_and_gradients(mode, empty_experts)
+            except Exception as exc:
+                raise AssertionError(f"Failed {case}") from exc
     finally:
         mpu.destroy_model_parallel()
         dist.destroy_process_group()
+    report.write_text(json.dumps(cases))
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or os.environ.get("NVTE_CPU_OFFLOAD_V1") != "1",
-    reason="requires CUDA and NVTE_CPU_OFFLOAD_V1=1 before importing Transformer Engine",
-)
-@pytest.mark.parametrize("mode", ["recompute", "moe-recompute", "offload", "recompute-offload"])
-@pytest.mark.parametrize("empty_experts", [False, True])
-def test_real_moe_schedule_memory_and_gradients(model_parallel, mode, empty_experts, record_property):
+def check_real_moe_schedule_memory_and_gradients(mode: str, empty_experts: bool) -> dict[str, object]:
     # Must be set before importing TE in a fresh test process.
     assert os.environ.get("NVTE_CPU_OFFLOAD_V1") == "1"
     from megatron.core.models.gpt import GPTModel
@@ -116,6 +157,7 @@ def test_real_moe_schedule_memory_and_gradients(model_parallel, mode, empty_expe
         return model
 
     try:
+        measurements = {}
         reference = create(False)
         actual = create(True)
         actual.load_state_dict(reference.state_dict())
@@ -198,20 +240,26 @@ def test_real_moe_schedule_memory_and_gradients(model_parallel, mode, empty_expe
                 optimizer.step()
                 if trace is not None:
                     copies = [event.name for event in trace.events() if "memcpy" in event.name.lower()]
-                    record_property("profiled_copy_events", sorted(set(copies)))
+                    measurements["profiled_copy_events"] = sorted(set(copies))
                     if not empty_experts or dist.get_rank(group=dist.group.WORLD) == 0:
                         assert any("DtoH" in name for name in copies)
                         assert any("HtoD" in name for name in copies)
-            record_property("actual" if model is actual else "reference", dict(peak_bytes=peaks, elapsed_ms=elapsed))
+            measurements["actual" if model is actual else "reference"] = dict(peak_bytes=peaks, elapsed_ms=elapsed)
             if model is reference:
                 model.zero_grad(set_to_none=True)
             if model is actual and "offload" in mode:
                 summary = PipelineOffloadManager.get_instance().offload_summary_bytes
-                record_property("offload_bytes", summary)
-                total = torch.tensor(summary.get("expert_fc1", 0), device="cuda", dtype=torch.long)
+                measurements["offload_bytes"] = dict(summary)
+                # Megatron groups expert_fc1 and moe_act into one transfer when both are enabled.
+                total = torch.tensor(summary.get("fused_group_mlp", 0), device="cuda", dtype=torch.long)
                 dist.all_reduce(total, group=dist.group.WORLD)
                 assert total.item() > 0
         for (name, param), (_, expected) in zip(actual.named_parameters(), reference.named_parameters(), strict=True):
             torch.testing.assert_close(param, expected, rtol=0, atol=0)
+        return measurements
     finally:
         Offload.reset_instance()
+
+
+if __name__ == "__main__":
+    _run_cases(Path(sys.argv[1]))
