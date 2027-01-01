@@ -5,16 +5,19 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 import torch
 
+from relax.utils.replay.capture import build_bundle_from_record
 from relax.utils.replay.report import StageStatus
 from relax.utils.replay.runner import replay
 from relax.utils.replay.validate import validate_bundle
 from tests.utils.replay.helpers import (
     DEFAULT_LOSS,
     build_grpo_bundle,
+    make_capture_record,
     resign_metadata_checksums,
 )
 
@@ -59,6 +62,29 @@ def test_corrupt_input_detected(tmp_path, corrupt, first_stage, kwargs):
     bundle, _, _ = build_grpo_bundle(tmp_path / "bundle", corrupt=corrupt, **kwargs)
     report = replay(bundle)
     assert report.first_divergent_stage == first_stage
+
+
+def test_replay_rejects_nonfinite_recorded_advantages(tmp_path: Path) -> None:
+    bundle, _, _ = build_grpo_bundle(tmp_path / "bundle", corrupt="nan")
+    report = replay(bundle)
+
+    assert report.first_divergent_stage == "advantage.estimate"
+    stage = next(stage for stage in report.stages if stage.stage == "advantage.estimate")
+    assert stage.non_finite_count == stage.mismatch_count == 1
+    (divergence,) = stage.divergences
+    assert (divergence.field, divergence.sample_id, divergence.token_offset) == ("advantages", "s-0", 0)
+
+
+def test_replay_rejects_infinite_recorded_loss(tmp_path: Path) -> None:
+    record = make_capture_record()
+    record.expected["loss.policy"]["loss"] = float("inf")
+    report = replay(build_bundle_from_record(record, tmp_path))
+
+    assert report.first_divergent_stage == "loss.policy"
+    stage = next(stage for stage in report.stages if stage.stage == "loss.policy")
+    (divergence,) = stage.divergences
+    assert divergence.field == "loss"
+    assert divergence.actual == pytest.approx(DEFAULT_LOSS)
 
 
 def test_corrupt_schema_field_detected(tmp_path):

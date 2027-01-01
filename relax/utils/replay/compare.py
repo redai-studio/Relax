@@ -25,7 +25,9 @@ def tolerance_for(
 
 def compare_scalar(expected: float, actual: float, *, atol: float, rtol: float) -> bool:
     """True when |actual - expected| <= atol + rtol * |expected|."""
-    return abs(actual - expected) <= atol + rtol * abs(expected)
+    # An infinite reference can make both the error and tolerance infinite.
+    error = scalar_error(expected, actual)
+    return error < float("inf") and error <= atol + rtol * abs(expected)
 
 
 def scalar_error(expected: float, actual: float) -> float:
@@ -55,9 +57,11 @@ def compare_tensors(
 
     diff = (actual - expected).abs()
     threshold = atol + rtol * expected.abs()
-    mismatched = (diff > threshold).nonzero(as_tuple=False).flatten().tolist()
+    # A NaN difference or an infinite tolerance can hide a corrupt reference.
+    non_finite_mask = ~torch.isfinite(expected) | ~torch.isfinite(actual)
+    mismatched = (non_finite_mask | (diff > threshold)).nonzero(as_tuple=False).flatten().tolist()
 
-    non_finite = int((~torch.isfinite(actual)).sum().item())
+    non_finite = int(non_finite_mask.sum().item())
     max_abs_error = float(diff.max().item()) if diff.numel() else 0.0
 
     divergences: list[FieldDivergence] = []
