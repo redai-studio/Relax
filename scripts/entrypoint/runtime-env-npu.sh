@@ -28,6 +28,13 @@ setup_910c_env() {
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
     export TMS_HOOK_MODE=${TMS_HOOK_MODE:-preload} SGLANG_MEMORY_SAVER_CUDA_GRAPH=${SGLANG_MEMORY_SAVER_CUDA_GRAPH:-false}
     export MINDSPEED_BRIDGE_GDN_USE_TORCH_CONV=${MINDSPEED_BRIDGE_GDN_USE_TORCH_CONV:-1}
+    setup_910c_network_env
+    export HCCL_CONNECT_TIMEOUT=1200 RAY_DEDUP_LOGS=0
+    export ASCEND_COREDUMP_SIGNAL=${ASCEND_COREDUMP_SIGNAL:-none}
+}
+
+# FSDP Turbo shares the network defaults but sets its own allocator and operator paths.
+setup_910c_network_env() {
     if [[ -z ${HCCL_SOCKET_IFNAME:-} ]]; then
         HCCL_SOCKET_IFNAME=$(python3 -c 'import os, psutil
 print(next((name for name, addrs in psutil.net_if_addrs().items()
@@ -37,8 +44,6 @@ print(next((name for name, addrs in psutil.net_if_addrs().items()
     export HCCL_SOCKET_IFNAME
     export GLOO_SOCKET_IFNAME=${GLOO_SOCKET_IFNAME:-$HCCL_SOCKET_IFNAME}
     export TP_SOCKET_IFNAME=${TP_SOCKET_IFNAME:-$HCCL_SOCKET_IFNAME}
-    export HCCL_CONNECT_TIMEOUT=1200 RAY_DEDUP_LOGS=0
-    export ASCEND_COREDUMP_SIGNAL=${ASCEND_COREDUMP_SIGNAL:-none}
 }
 
 enable_910c_fla_ops() {

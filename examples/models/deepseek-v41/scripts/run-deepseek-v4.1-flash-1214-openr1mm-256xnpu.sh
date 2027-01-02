@@ -187,13 +187,16 @@ if [[ "${DRY_RUN:-0}" == 1 ]]; then
     exit 0
 fi
 
-: "${GLOO_SOCKET_IFNAME:?Set GLOO_SOCKET_IFNAME to the inter-host interface shared by all hosts}"
-export RAY_JOBS_ADDRESS="${RAY_JOBS_ADDRESS:-${RAY_JOB_ADDRESS:?Set RAY_JOB_ADDRESS to the Ray dashboard URL}}"
+source "$RELAX_ROOT/scripts/entrypoint/runtime-env-npu.sh"
+# Preserve a caller-supplied Gloo interface as the default for the other backends.
+export HCCL_SOCKET_IFNAME="${HCCL_SOCKET_IFNAME:-${GLOO_SOCKET_IFNAME:-}}"
+export TP_SOCKET_IFNAME="${TP_SOCKET_IFNAME:-${GLOO_SOCKET_IFNAME:-}}"
+setup_910c_network_env
+dashboard="${RAY_DASHBOARD_ADDRESS:-${RAY_API_SERVER_ADDRESS:-http://${HOST_IP:-127.0.0.1}:8265}}"
+export RAY_JOBS_ADDRESS="${RAY_JOBS_ADDRESS:-${RAY_JOB_ADDRESS:-$dashboard}}"
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 export RELAX="$RELAX_ROOT" FSDP_TURBO_ROOT
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}" MKL_NUM_THREADS="${MKL_NUM_THREADS:-4}" OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
-export HCCL_SOCKET_IFNAME="${HCCL_SOCKET_IFNAME:-$GLOO_SOCKET_IFNAME}"
-export TP_SOCKET_IFNAME="${TP_SOCKET_IFNAME:-$GLOO_SOCKET_IFNAME}"
 export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
 export HCCL_NPU_SOCKET_PORT_RANGE="${HCCL_NPU_SOCKET_PORT_RANGE:-auto}"
 export HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-900}"

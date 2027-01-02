@@ -25,7 +25,7 @@ Use `DRY_RUN=1` to inspect the command or `NUM_STEPS=8` for a short run. Read pe
 
 ## Run multimodal GRPO
 
-Run the [OpenR1MM recipe](../../examples/models/deepseek-v41/scripts/run-deepseek-v4.1-flash-1214-openr1mm-256xnpu.sh) once on the Ray head.
+Run the [OpenR1MM recipe](../../examples/models/deepseek-v41/scripts/run-deepseek-v4.1-flash-1214-openr1mm-256xnpu.sh) once on the Ray head. The script uses the interface matching `HOST_IP` or the default route and connects to the local Ray dashboard on port 8265. Set `GLOO_SOCKET_IFNAME` or `RAY_JOBS_ADDRESS` only to override these defaults.
 
 Mount the composite 1214 BF16 checkpoint and the OpenR1MM `stratified-eval128-v1` directory at the same paths on all 16 hosts. Both `train.parquet` and `eval.parquet` need `prompt`, `image` and `label` columns. The [reward function](../../examples/models/deepseek-v41/rewards/openr1mm.py) compares the generated answer with `label`. Keep the 128 evaluation prompts out of training.
 
@@ -34,8 +34,6 @@ DSpark is enabled by default. Use the [full multimodal conversion](../../example
 ```bash
 cd /root/Relax
 export MODEL_DIR=/path/to/checkpoint DATA_DIR=/path/to/stratified-eval128-v1
-export GLOO_SOCKET_IFNAME="${TRAIN_INTERFACE:?Set TRAIN_INTERFACE}"
-export RAY_JOBS_ADDRESS=http://127.0.0.1:8265
 script=examples/models/deepseek-v41/scripts/run-deepseek-v4.1-flash-1214-openr1mm-256xnpu.sh
 DRY_RUN=1 bash "$script"
 ```
