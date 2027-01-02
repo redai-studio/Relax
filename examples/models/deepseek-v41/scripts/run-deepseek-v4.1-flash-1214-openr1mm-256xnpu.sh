@@ -130,6 +130,15 @@ SGL_ARGS=(
     --sglang-enable-weights-cpu-backup
     --sglang-dist-timeout 1800
     --sglang-watchdog-timeout 3600
+    --sglang-enable-dp-lm-head
+    --sglang-page-size 128
+    --sglang-cuda-graph-max-bs-decode 16
+    --sglang-cuda-graph-bs-decode 8 16
+    --sglang-server-concurrency 64
+    --sglang-max-running-requests 64
+    --sglang-max-prefill-tokens 16384
+    --sglang-max-total-tokens 196608
+    --sglang-mem-fraction-static 0.88
 )
 if [[ -n "${DSPARK_DRAFT_MODEL:-}" ]]; then
     # The vision checkpoint may omit the three frozen draft stages.
@@ -141,23 +150,6 @@ if [[ -n "${DSPARK_DRAFT_MODEL:-}" ]]; then
         --sglang-speculative-draft-kv-cache-dtype bf16
         --sglang-speculative-num-draft-tokens 6
         --sglang-speculative-dspark-block-size 5
-        --sglang-enable-dp-lm-head
-        --sglang-page-size 128
-        --sglang-cuda-graph-max-bs-decode 16
-        --sglang-cuda-graph-bs-decode 8 16
-        --sglang-server-concurrency 64
-        --sglang-max-running-requests 64
-        --sglang-max-prefill-tokens 16384
-        --sglang-max-total-tokens 196608
-        --sglang-mem-fraction-static 0.88
-    )
-else
-    SGL_ARGS+=(
-        --sglang-cuda-graph-max-bs-decode 16
-        --sglang-cuda-graph-bs-decode 8 16
-        --sglang-server-concurrency 64
-        --sglang-max-running-requests 64
-        --sglang-mem-fraction-static 0.85
     )
 fi
 
@@ -266,16 +258,17 @@ rollout_env.update(
     PYTORCH_NPU_ALLOC_CONF="expandable_segments:False",
     SGLANG_SKIP_FREEZE_GC="1",
     SGL_KERNEL_NPU_SKIP_STANDARD_OPP="0",
+    SGLANG_NPU_DSV41_FASTPATH="1",
+    SGLANG_OPT_BF16_FP32_GEMM_ALGO="torch",
+    SGLANG_OPT_USE_FUSED_HASH_TOPK="0",
+    SGLANG_OPT_USE_TILELANG_MHC_PRE="0",
+    SGLANG_OPT_USE_TILELANG_MHC_POST="0",
+    SGLANG_OPT_FP8_WO_A_GEMM="0",
+    SGLANG_ENABLE_OVERLAP_PLAN_STREAM="1",
 )
+rollout_env.setdefault("SGLANG_NPU_DSV41_CANN_OPS", "1")
 if "--sglang-speculative-dspark-block-size" in sys.argv[1:]:
     rollout_env.update(
-        SGLANG_NPU_DSV41_FASTPATH="1",
-        SGLANG_OPT_BF16_FP32_GEMM_ALGO="torch",
-        SGLANG_OPT_USE_FUSED_HASH_TOPK="0",
-        SGLANG_OPT_USE_TILELANG_MHC_PRE="0",
-        SGLANG_OPT_USE_TILELANG_MHC_POST="0",
-        SGLANG_OPT_FP8_WO_A_GEMM="0",
-        SGLANG_ENABLE_OVERLAP_PLAN_STREAM="1",
         SGLANG_RAGGED_VERIFY_MODE="static",
         SGLANG_DSPARK_NVLINK_VOCAB_GATHER="0",
     )

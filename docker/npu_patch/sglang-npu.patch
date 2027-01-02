@@ -227,7 +227,7 @@ index 934691e..d3737cf 100644
  def add_prometheus_middleware(app):
      # We need to import prometheus_client after setting the env variable `PROMETHEUS_MULTIPROC_DIR`
 diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
-index 26906fe..73c4fe6 100644
+index 26906fe..da8cad0 100644
 --- a/python/sglang/srt/environ.py
 +++ b/python/sglang/srt/environ.py
 @@ -399,6 +399,8 @@ class Envs:
@@ -239,12 +239,13 @@ index 26906fe..73c4fe6 100644
      # Name prefix of the usage accounting response headers on the kimi_k3 chat
      # surface (<prefix>-Prompt-Tokens, <prefix>-Cached-Tokens). Empty: not sent.
      SGLANG_USAGE_HEADER_PREFIX = EnvStr("")
-@@ -1361,6 +1363,13 @@ class Envs:
+@@ -1361,6 +1363,14 @@ class Envs:
      # Ascend NPU
      # ===================================================================
      SGLANG_NPU_ENABLE_STATIC_KERNEL = EnvBool(False)
 +    # Independent opt-ins for model kernels, decode metadata and memory saver.
 +    SGLANG_NPU_DSV41_FASTPATH = EnvBool(False)
++    SGLANG_NPU_DSV41_CANN_OPS = EnvBool(False)
 +    SGLANG_NPU_DECODE_FASTPATH = EnvBool(False)
 +    SGLANG_NPU_OFFLOAD_STATIC_BUFFERS = EnvBool(False)
 +    SGLANG_NPU_BF16_MOE_NZ = EnvBool(False)
@@ -253,7 +254,7 @@ index 26906fe..73c4fe6 100644
      # True means an unrotated dense DSpark draft needs correction for a GLM DSA
      # ModelSlim QuaRot target: use checkpoint-local vocab and fold Q into the FC
      # weights at load time. False preserves the existing loading behavior.
-@@ -1642,6 +1651,10 @@ class Envs:
+@@ -1642,6 +1652,10 @@ class Envs:
      # Cache directories
      # ===================================================================
      SGLANG_CACHE_DIR = EnvStr(os.path.expanduser("~/.cache/sglang"))
@@ -264,7 +265,7 @@ index 26906fe..73c4fe6 100644
      # Persistent CuTe DSL AOT objects. Resolved lazily so it tracks
      # SGLANG_CACHE_DIR; set to an empty string to keep compilation
      # process-local. Must be trusted: cached objects are loaded into the process.
-@@ -2986,6 +2999,28 @@ def redirect_third_party_caches():
+@@ -2986,6 +3000,28 @@ def redirect_third_party_caches():
        TORCHINDUCTOR_CACHE_DIR itself.
      - Humming resolved its cache or temporary directory for the first time.
      """
@@ -1130,10 +1131,10 @@ index 0000000..cfddbdd
 +    dst = rank.to(device=last_loc.device, non_blocking=True)
 +    return torch.where(need.bool(), free_pages[dst] * page_size, last_loc + 1)
 diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_mhc.py b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_mhc.py
-index 22936a6306..012e719245 100644
+index 22936a6306..00f40f8c2c 100644
 --- a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_mhc.py
 +++ b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_mhc.py
-@@ -1,8 +1,24 @@
+@@ -1,8 +1,27 @@
 -"""A3 DSV4.1 residual mixing after a sublayer."""
 +"""A3 DSV4.1 residual mixing before and after a sublayer."""
 
@@ -1143,7 +1144,10 @@ index 22936a6306..012e719245 100644
 +import triton
 +import triton.language as tl
 +
++from sglang.srt.environ import envs
 +from sglang.srt.hardware_backend.npu.fastpaths import use_dsv41_fastpath
++
++_CANN_OPS = envs.SGLANG_NPU_DSV41_CANN_OPS.get()
 +
 +
 +@triton.jit
@@ -1159,7 +1163,7 @@ index 22936a6306..012e719245 100644
 
 
  def post_torch(
-@@ -12,7 +28,84 @@ def post_torch(
+@@ -12,7 +31,96 @@ def post_torch(
      comb: torch.Tensor,
  ) -> torch.Tensor:
      """Accumulate residual mixing and the sublayer output in FP32."""
@@ -1179,6 +1183,11 @@ index 22936a6306..012e719245 100644
 +        and post_mix.is_contiguous()
 +        and comb.is_contiguous()
 +    ):
++        if _CANN_OPS:
++            from sgl_kernel_npu.operators.hyper_conn import mhc_post_dpskv4
++
++            return mhc_post_dpskv4(x, residual, post_mix, comb)
++
 +        # Keep the original FP32 BMM accumulation order for BF16 parity.
 +        mixed = torch.bmm(comb.transpose(1, 2), residual.float())
 +        out = torch.empty_like(residual)
@@ -1203,8 +1212,8 @@ index 22936a6306..012e719245 100644
 +    pre_mix: torch.Tensor,
 +    return_pre: bool,
 +):
-+    """Project in FP32, then normalize using the SGLang Sinkhorn kernel."""
-+    if (
++    """Apply the preceding pre-mix and compute the next sublayer coefficients."""
++    use_reference = (
 +        not return_pre
 +        or x.ndim != 3
 +        or x.shape[0] == 0
@@ -1216,6 +1225,12 @@ index 22936a6306..012e719245 100644
 +        or pre_mix.dtype != torch.float32
 +        or pre_mix.device != x.device
 +        or sinkhorn_iters != 20
++    )
++    if use_reference or (
++        _CANN_OPS
++        and x.dtype == torch.bfloat16
++        and x.shape[2] == 5120
++        and fn.dtype == scale.dtype == base.dtype == torch.float32
 +    ):
 +        from sgl_kernel_npu.operators.hyper_conn import mhc_pre_dpskv4
 +
@@ -1230,7 +1245,8 @@ index 22936a6306..012e719245 100644
 +            rms_norm_eps,
 +            pre_mix=pre_mix,
 +            return_pre=return_pre,
-+            impl="torch_native",
++            # With pre_mix, auto selects Sinkhorn V2 and keeps the BF16 output.
++            impl="torch_native" if use_reference else "auto",
 +        )
 +    from sglang.kernels.ops.layernorm.mhc import _hc_split_sinkhorn_triton
 +
@@ -1245,14 +1261,17 @@ index 22936a6306..012e719245 100644
 +    y = (x.float() * pre_mix.unsqueeze(-1)).sum(1).to(x.dtype)
 +    return y, post.squeeze(1), comb.squeeze(1), pre.squeeze(1)
 diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_rope.py b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_rope.py
-index 15bf0c7..96e8a0c 100644
+index 15bf0c78c8..e38a869bdd 100644
 --- a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_rope.py
 +++ b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_rope.py
-@@ -12,6 +12,20 @@ from typing import Optional
- 
+@@ -12,6 +12,23 @@ from typing import Optional
+
  import torch
- 
+
++from sglang.srt.environ import envs
 +from sglang.srt.hardware_backend.npu.fastpaths import use_dsv41_fastpath
++
++_CANN_OPS = envs.SGLANG_NPU_DSV41_CANN_OPS.get()
 +
 +
 +def _rotate_tail_(
@@ -1266,19 +1285,19 @@ index 15bf0c7..96e8a0c 100644
 +    )
 +    tail.copy_(rotated.squeeze(1))
 +
- 
+
  class Dsv4NpuRoPE:
      """Interleaved cos/sin tables, layout [c0,c0,c1,c1,...] / [s0,s0,s1,s1,...]."""
-@@ -160,14 +174,44 @@ class Dsv4NpuRoPE:
+@@ -160,14 +177,45 @@ class Dsv4NpuRoPE:
          # kv_rope: [T, 1, head_dim] or None. Prefer the NPU kernel: torch accumulates
          # bf16 muls in bf16 while the kernel uses fp32; drift compounds and flips argmax.
          rope_dim = cos4.shape[-1]
 +        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 +
 +        arch35 = is_npu_arch35()
-+        fast = not arch35 and use_dsv41_fastpath(q_rope)
-+        if (
-+            fast
++        fast = (
++            not arch35
++            and use_dsv41_fastpath(q_rope)
 +            and q_rope.ndim == 3
 +            and q_rope.shape[0] > 0
 +            and rope_dim == 64
@@ -1295,14 +1314,15 @@ index 15bf0c7..96e8a0c 100644
 +                    and kv_rope.dtype == q_rope.dtype
 +                )
 +            )
-+        ):
++        )
++        if fast and not _CANN_OPS:
 +            _rotate_tail_(q_rope, cos4, sin4, qk_nope_dim)
 +            if kv_rope is not None:
 +                _rotate_tail_(kv_rope, cos4, sin4, qk_nope_dim)
 +            return
          from sgl_kernel_npu.operators.rope import inplace_partial_rotary_mul
- 
-+        options = {"impl": "auto" if arch35 else "torch_native"}
+
++        options = {"impl": "auto" if arch35 or fast else "torch_native"}
 +
          inplace_partial_rotary_mul(
              q_rope.unsqueeze(1),
@@ -1314,14 +1334,14 @@ index 15bf0c7..96e8a0c 100644
          )
          if kv_rope is not None:
              if kv_rope.dim() == 3:
-@@ -180,6 +224,7 @@ class Dsv4NpuRoPE:
+@@ -180,6 +228,7 @@ class Dsv4NpuRoPE:
                  sin4,
                  rotary_mode="interleave",
                  partial_slice=[qk_nope_dim, qk_nope_dim + rope_dim],
 +                **options,
              )
- 
- 
+
+
 diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_weight_update.py b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_weight_update.py
 new file mode 100644
 index 0000000..731c20e

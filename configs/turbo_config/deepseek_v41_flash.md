@@ -112,7 +112,9 @@ To resume a specific step, set `LOAD_PATH` to the published step directory or a 
 
 Use `RELAX_ROLLOUT_EXTRA_ENV_VARS` for comma-separated `NAME=value` pairs that apply only to inference. Ray runtime settings take precedence over shell settings. The recipe keeps its allocator, garbage collection and operator settings, including `ASCEND_USE_FIA=1` for sliding-window attention. It limits HIXL channels when Shard P2P is enabled.
 
-To run standard SGLang decoding without a draft, unset `DSPARK_DRAFT_MODEL`. Both modes use the same parallel layout, concurrency and graph sizes. With a draft model, the script sets `SGLANG_NPU_DSV41_FASTPATH=1` on rollout workers to enable SGLang’s optimized V4.1 operators. DSpark sets `--sglang-max-total-tokens 196608` and a static memory fraction of 0.88. Standard decoding lets the engine size its cache with a fraction of 0.85. Keep the dataset, initial checkpoint, sampling settings and weight sync fixed. Compare updates 3 and 4 after two warmup updates. Report response throughput and draft acceptance separately.
+Use the same dataset, BF16 checkpoint and weight sync settings for both runs. Unset `DSPARK_DRAFT_MODEL` to switch to standard decoding. Both modes use the same parallel layout, 64 requests per engine, 8 and 16 request graphs, a 196,608-token cache limit and a static memory fraction of 0.88.
+
+The recipe enables Sinkhorn V2, MhcPost and InplacePartialRotaryMul on 910C rollout workers. To measure the effect of these operators, keep the decoding mode fixed and rerun with `RELAX_ROLLOUT_EXTRA_ENV_VARS=SGLANG_NPU_DSV41_CANN_OPS=0`. Compare updates 3 and 4 after two warmup updates. Report response throughput and mean response length together. For DSpark, also record the number of output tokens per verification step.
 
 ```bash
 SAVE_DIR= LOAD_PATH= NUM_STEPS=4 bash "$script" --skip-eval-before-train
