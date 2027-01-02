@@ -207,8 +207,7 @@ def _failure_worker_entry(
     queue: Queue,
     ready: Event,
     start: Event,
-    worker: Callable[..., None],
-    worker_args: tuple[str, ...],
+    worker: Callable[[int, str, Queue], None],
     startup_timeout: float,
     run_timeout: float,
 ) -> None:
@@ -219,18 +218,18 @@ def _failure_worker_entry(
         raise TimeoutError(f"rank {rank} did not receive the test start signal")
     faulthandler.dump_traceback_later(max(run_timeout - 5, run_timeout / 2))
     try:
-        worker(rank, rendezvous, *worker_args, queue)
+        worker(rank, rendezvous, queue)
     finally:
         faulthandler.cancel_dump_traceback_later()
 
 
 def _run_failure_workers(
-    worker: Callable[..., None],
+    worker: Callable[[int, str, Queue], None],
     rendezvous: str,
-    *worker_args: str,
+    *,
     startup_timeout: float = 120,
     run_timeout: float = 20,
-) -> list[tuple[int, str]]:
+) -> list[tuple[int, dict[str, tuple[str, str]]]]:
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
     start = ctx.Event()
@@ -238,7 +237,7 @@ def _run_failure_workers(
     processes = [
         ctx.Process(
             target=_failure_worker_entry,
-            args=(rank, rendezvous, queue, ready[rank], start, worker, worker_args, startup_timeout, run_timeout),
+            args=(rank, rendezvous, queue, ready[rank], start, worker, startup_timeout, run_timeout),
         )
         for rank in range(2)
     ]
@@ -261,11 +260,9 @@ def _run_failure_workers(
             process.join(timeout=max(0, deadline - time.monotonic()))
         hung_ranks = [rank for rank, process in enumerate(processes) if process.is_alive()]
         if hung_ranks:
-            pytest.fail(
-                f"{worker.__name__}{worker_args}: ranks {hung_ranks} hung during execution/exit ({run_timeout}s)"
-            )
+            pytest.fail(f"{worker.__name__}: ranks {hung_ranks} hung during execution/exit ({run_timeout}s)")
         assert all(process.exitcode == 0 for process in processes), [process.exitcode for process in processes]
-        results = sorted(queue.get(timeout=2) for _ in processes)
+        results = sorted((queue.get(timeout=2) for _ in processes), key=lambda item: item[0])
         assert [rank for rank, _ in results] == [0, 1]
         return results
     finally:
@@ -285,68 +282,107 @@ def _run_failure_workers(
         queue.join_thread()
 
 
-def _serialization_failure_worker(rank: int, rendezvous: str, queue) -> None:
-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=10))
+def _run_serialization_failure_scenario(rank: int) -> tuple[str, str]:
     from relax.utils import distributed_utils
 
-    distributed_utils.GLOO_GROUP = dist.new_group(backend="gloo", timeout=timedelta(seconds=10))
+    local_error = "RuntimeError: injected serializer failure" if rank == 1 else None
     try:
-        local_error = "RuntimeError: injected serializer failure" if rank == 1 else None
         errors = _collect_weight_sync_errors(local_error)
         _raise_weight_sync_errors(4, "IPC tensor preparation/serialization", errors)
         dist.gather_object(rank, [None, None] if rank == 0 else None, dst=0, group=distributed_utils.GLOO_GROUP)
-        queue.put((rank, "unexpected-success"))
+        return ("unexpected-success", "unexpected-success")
     except WeightSyncError as exc:
-        queue.put((rank, str(exc)))
-    finally:
-        dist.destroy_process_group()
+        return (type(exc).__name__, str(exc))
 
 
-def test_non_src_serialization_failure_exits_all_ranks_without_hang(tmp_path):
-    # A fresh file store avoids reserving and then releasing a TCP port before
-    # spawned workers finish importing their dependencies.
-    results = _run_failure_workers(_serialization_failure_worker, (tmp_path / "rendezvous").as_uri())
-    assert all("injected serializer failure" in message for _, message in results)
+def _run_model_load_failure_scenario(rank: int) -> tuple[str, str]:
+    shell = object.__new__(FSDPTrainRayActor)
+    shell._rank = rank
+    called = False
+
+    class _Adapter:
+        def load_train_model(self, _args):
+            nonlocal called
+            called = True
+            if rank == 1:
+                raise OSError("injected model load failure")
+            return object()
+
+    shell.adapter = _Adapter()
+    try:
+        FSDPTrainRayActor._load_train_model_waved(shell, SimpleNamespace(fsdp_load_wave_size=1))
+        return ("unexpected-success", "unexpected-success")
+    except Exception as exc:
+        if not called:
+            return ("missing-load-call", f"rank {rank} never invoked load_train_model")
+        return (type(exc).__name__, str(exc))
 
 
-def _local_phase_failure_worker(rank: int, rendezvous: str, phase: str, queue) -> None:
+def _run_tq_read_failure_scenario(rank: int) -> tuple[str, str]:
+    shell = object.__new__(FSDPTrainRayActor)
+    shell._rank = rank
+    shell.args = SimpleNamespace()
+    shell.adapter = object()
+    called = False
+
+    def _read(_rollout_id):
+        nonlocal called
+        called = True
+        raise OSError("injected TQ read failure")
+
+    shell._read_train_partition = _read
+    try:
+        FSDPTrainRayActor._load_train_batches(shell, 3, None)
+        return ("unexpected-success", "unexpected-success")
+    except Exception as exc:
+        if rank != 0 and called:
+            return ("unexpected-read-call", f"rank {rank} unexpectedly invoked _read_train_partition")
+        return (type(exc).__name__, str(exc))
+
+
+def _failure_scenarios_worker(rank: int, rendezvous: str, queue: Queue) -> None:
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=10))
     from relax.utils import distributed_utils
 
-    distributed_utils.GLOO_GROUP = dist.new_group(backend="gloo", timeout=timedelta(seconds=10))
-    shell = object.__new__(FSDPTrainRayActor)
-    shell._rank = rank
+    previous_gloo_group = distributed_utils.GLOO_GROUP
+    gloo_group = dist.new_group(backend="gloo", timeout=timedelta(seconds=10))
+    distributed_utils.GLOO_GROUP = gloo_group
     try:
-        if phase == "model_load":
-
-            class _Adapter:
-                def load_train_model(self, _args):
-                    if rank == 1:
-                        raise OSError("injected model load failure")
-                    return object()
-
-            shell.adapter = _Adapter()
-            FSDPTrainRayActor._load_train_model_waved(shell, SimpleNamespace(fsdp_load_wave_size=1))
-        else:
-            shell.args = SimpleNamespace()
-            shell.adapter = object()
-
-            def _read(_rollout_id):
-                raise OSError("injected TQ read failure")
-
-            shell._read_train_partition = _read
-            FSDPTrainRayActor._load_train_batches(shell, 3, None)
-        queue.put((rank, "unexpected-success"))
-    except Exception as exc:
-        queue.put((rank, f"{type(exc).__name__}: {exc}"))
+        scenarios = (
+            ("serialization", _run_serialization_failure_scenario),
+            ("model_load", _run_model_load_failure_scenario),
+            ("tq_read", _run_tq_read_failure_scenario),
+        )
+        outcomes: dict[str, tuple[str, str]] = {}
+        for name, scenario in scenarios:
+            dist.barrier(group=gloo_group)
+            outcomes[name] = scenario(rank)
+            dist.barrier(group=gloo_group)
+        queue.put((rank, outcomes))
     finally:
+        distributed_utils.GLOO_GROUP = previous_gloo_group
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("phase, message", [("model_load", "model load failure"), ("tq_read", "TQ read failure")])
-def test_rank_local_precollective_failure_exits_all_ranks_without_hang(phase, message, tmp_path):
-    results = _run_failure_workers(_local_phase_failure_worker, (tmp_path / "rendezvous").as_uri(), phase)
-    assert all(message in result for _, result in results)
+def test_weight_sync_and_precollective_failures_exit_all_ranks_without_hang(tmp_path):
+    # A single 2-rank Gloo spawn covers all three failure-agreement scenarios
+    # sequentially with isolated stub state and reset error context per scenario.
+    results = _run_failure_workers(_failure_scenarios_worker, (tmp_path / "rendezvous").as_uri())
+    (_, rank0_outcomes), (_, rank1_outcomes) = results
+    assert rank0_outcomes == rank1_outcomes
+    assert set(rank0_outcomes) == {"serialization", "model_load", "tq_read"}
+
+    ser_type, ser_msg = rank0_outcomes["serialization"]
+    assert ser_type == "WeightSyncError"
+    assert "injected serializer failure" in ser_msg and "rank 1" in ser_msg
+
+    load_type, load_msg = rank0_outcomes["model_load"]
+    assert load_type == "RuntimeError"
+    assert "model load failure" in load_msg and "rank 1" in load_msg
+
+    tq_type, tq_msg = rank0_outcomes["tq_read"]
+    assert tq_type == "RuntimeError"
+    assert "TQ read failure" in tq_msg and "rank 0" in tq_msg
 
 
 @pytest.mark.parametrize("offload_train", [False, True])
