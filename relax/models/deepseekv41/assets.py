@@ -166,20 +166,31 @@ class IndexedSafetensors(ExitStack):
 
 
 def snapshot_engram_base(root: Path) -> dict[str, Any]:
-    """Bind Turbo to the frozen shard layout before cache cleanup, independent of local mtimes."""
+    """Bind Turbo to the weights left on the policy engine across syncs."""
+    import torch
+    from safetensors import safe_open
+
     validate_vision_files(root)
     index = IndexedSafetensors(root)
-    shards = {
-        shard
-        for key, shard in index.files.items()
-        if key.endswith((".engram.embed.weight", ".engram.embed.scale"))
-        or key.startswith(("vision.", "aligner.", "image_"))
-    }
+    shards: dict[str, list[str]] = {}
+    for key, shard in index.files.items():
+        if key.endswith((".engram.embed.weight", ".engram.embed.scale")):
+            # The VP owners hash their Engram rows and scales while loading them.
+            shards.setdefault(shard, [])
+        elif key.startswith(("vision.", "aligner.", "image_")) or ".ffn.gate." in key or ".attn.indexer." in key:
+            shards.setdefault(shard, []).append(key)
     fingerprints = []
+    weights = hashlib.sha256()
     for name in sorted(shards):
         path = index.shard_path(name)
         fingerprints.append((name, path.stat().st_size, hashlib.sha256(_header_bytes(path)).hexdigest()))
-    return _base_record(root, "frozen_headers_sha256", fingerprints)
+        if shards[name]:
+            with safe_open(path, framework="pt", device="cpu") as source:
+                for key in sorted(shards[name]):
+                    weights.update(source.get_tensor(key).reshape(-1).view(torch.uint8).numpy())
+    result = _base_record(root, "frozen_headers_sha256", fingerprints)
+    result["frozen_weights_sha256"] = weights.hexdigest()
+    return result
 
 
 # Keep digest boundaries independent of VP rank ownership and aligned to both supported scale grids.
@@ -289,13 +300,9 @@ def check_frozen_base(
         expected = snapshot_frozen_base(legacy_root, content="shard_content_sha256" in saved)
     elif isinstance(base, dict):
         expected = base
-        if saved is not None and "frozen_headers_sha256" in saved and "engram_sha256" not in saved:
-            # Older layout-only records have no table digest to compare.
-            expected = {k: v for k, v in base.items() if k != "engram_sha256"}
     elif saved is not None and "frozen_headers_sha256" in saved:
         expected = snapshot_engram_base(base)
-        if "engram_sha256" in saved:
-            expected["engram_sha256"] = read_engram_digest(base)
+        expected["engram_sha256"] = read_engram_digest(base)
     elif saved is not None and "shard_content_sha256" in saved:
         expected = snapshot_frozen_base(base, content=True)
     else:

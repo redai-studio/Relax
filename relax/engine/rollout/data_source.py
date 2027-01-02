@@ -350,16 +350,29 @@ class RolloutDataSource(DataSource):
         if rollout_id < 0:
             return
 
-        path = os.path.join(self.args.load, f"dataset/global_dataset_state_dict_{rollout_id}.pt")
+        filename = f"global_dataset_state_dict_{rollout_id}.pt"
+        root = Path(self.args.load)
         is_art = (self.args.sampling_config or {}).get("algorithm") == "art"
+        if (
+            not is_art
+            and getattr(self.args, "train_backend", None) == "fsdp_turbo"
+            and not (root / "dataset" / filename).exists()
+            and not (root / "rollout" / filename).exists()
+        ):
+            # An explicit DCP step or alias normally keeps its cursor in the experiment root.
+            from relax.backends.fsdp_turbo.checkpoint_metadata import checkpoint_save_root
+
+            root = checkpoint_save_root(self.args.load, rollout_id + 1)
+
+        path = root / "dataset" / filename
         if is_art:
             from relax.backends.fsdp.checkpoint import load_art_dataset_state
 
             state_dict = load_art_dataset_state(self.args.load, rollout_id, self.args.n_samples_per_prompt)
-        elif not os.path.exists(path):
+        elif not path.exists():
             # Backwards compat: older checkpoints wrote to rollout/ instead of dataset/.
-            legacy_path = os.path.join(self.args.load, f"rollout/global_dataset_state_dict_{rollout_id}.pt")
-            if os.path.exists(legacy_path):
+            legacy_path = root / "rollout" / filename
+            if legacy_path.exists():
                 logger.warning(f"Loading dataset state from legacy path {legacy_path} (new path: dataset/)")
                 path = legacy_path
             else:

@@ -30,7 +30,9 @@ def converter() -> ModuleType:
     return module
 
 
-def _checkpoint(directory: Path, *, omit_dense_scale: bool = False) -> dict[str, torch.Tensor]:
+def _checkpoint(
+    directory: Path, *, omit_dense_scale: bool = False, with_draft: bool = False
+) -> dict[str, torch.Tensor]:
     from relax.models.deepseekv41.assets import vision_tensor_shapes
 
     directory.mkdir()
@@ -53,6 +55,7 @@ def _checkpoint(directory: Path, *, omit_dense_scale: bool = False) -> dict[str,
             "compress_ratios": [0, 1, 0],
             "num_nextn_predict_layers": 3,
             "dspark_block_size": 5,
+            "dspark_target_layer_ids": [0, 1],
         },
         "image_token_id": 7,
         "vision_config": {
@@ -69,6 +72,19 @@ def _checkpoint(directory: Path, *, omit_dense_scale: bool = False) -> dict[str,
             "expert_dtype": "fp4",
         },
     }
+    if with_draft:
+        config["text_config"].update(
+            num_hidden_layers=1,
+            num_nextn_predict_layers=1,
+            dspark_target_layer_ids=[0],
+            dspark_markov_rank=2,
+            engram_layer_ids=[0],
+            engram_num_embeddings=[2],
+            compress_ratios=[0, 0],
+            kv_source_layer_ids=[],
+            index_source_layer_ids=[],
+            candidate_source_layer_id=-1,
+        )
     for asset in ("encoding/encoding.py", "inference/image_processor.py", "inference/vision.py", "tokenizer.json"):
         (directory / asset).parent.mkdir(parents=True, exist_ok=True)
         (directory / asset).write_text(f"# {asset}")
@@ -120,7 +136,16 @@ def _checkpoint(directory: Path, *, omit_dense_scale: bool = False) -> dict[str,
         second[prefix + ".scale"] = torch.tensor([[128, 126]], dtype=torch.uint8)
         expected[prefix + ".weight"] = expert_expected.clone().reshape(1, 64).to(torch.bfloat16)
 
-    first["mtp.layers.0.weight"] = torch.ones(1, dtype=torch.bfloat16)
+    if with_draft:
+        first["mtp.0.attn.wq_a.weight"] = first[dense_name].clone()
+        second["mtp.0.attn.wq_a.scale"] = second["layers.0.attn.wq_a.scale"].clone()
+        first["mtp.0.ffn.experts.0.w1.weight"] = packed.clone().view(torch.int8).reshape(1, 32)
+        second["mtp.0.ffn.experts.0.w1.scale"] = torch.tensor([[128, 126]], dtype=torch.uint8)
+        first["mtp.0.ffn.gate.bias_vl"] = torch.tensor([0.375])
+        for name in ("embed", "head"):
+            first[f"mtp.0.markov_head.{name}.weight"] = raw["embed.weight"].clone()
+    else:
+        first["mtp.layers.0.weight"] = torch.ones(1, dtype=torch.bfloat16)
     for offset, (name, shape) in enumerate(vision_tensor_shapes(config).items(), start=1):
         dtype = torch.float32 if "norm" in name or "bias_vl" in name else torch.bfloat16
         first[name] = torch.full(shape, offset, dtype=dtype)
@@ -140,6 +165,36 @@ def _checkpoint(directory: Path, *, omit_dense_scale: bool = False) -> dict[str,
         json.dumps({"metadata": {"total_size": total_size}, "weight_map": weight_map})
     )
     return expected
+
+
+def test_draft_is_dequantized_separately_from_training_weights(converter: ModuleType, tmp_path: Path) -> None:
+    src, dst = tmp_path / "source", tmp_path / "converted"
+    expected = _checkpoint(src, with_draft=True)
+    converter.convert(src, dst)
+    draft = dst / "dspark"
+    index = "model.safetensors.index.json"
+    assert json.loads((dst / index).read_text())["weight_map"].keys() == expected.keys()
+    assert "dspark_block_size" not in json.loads((dst / "config.json").read_text())["text_config"]
+    config = json.loads((draft / "config.json").read_text())
+    assert config["text_config"] == json.loads((src / "config.json").read_text())["text_config"]
+    assert "quantization_config" not in config
+    assert (draft / "tokenizer.json").read_bytes() == (src / "tokenizer.json").read_bytes()
+    weights = json.loads((draft / index).read_text())["weight_map"]
+    reference = {
+        "mtp.0.attn.wq_a.weight": expected["layers.0.attn.wq_a.weight"],
+        "mtp.0.ffn.experts.0.w1.weight": expected["layers.0.ffn.experts.0.w1.weight"],
+        "mtp.0.ffn.gate.bias_vl": torch.tensor([0.375]),
+        "mtp.0.markov_head.embed.weight": expected["embed.weight"],
+        "mtp.0.markov_head.head.weight": expected["embed.weight"],
+    }
+    assert weights.keys() == reference.keys()
+    for name, value in reference.items():
+        actual = load_file(draft / weights[name])[name]
+        assert torch.equal(actual.view(torch.uint8), value.view(torch.uint8))
+    shard = draft / weights["mtp.0.attn.wq_a.weight"]
+    shard.write_bytes(shard.read_bytes()[:-1])
+    with pytest.raises(ValueError, match="incomplete or incompatible"):
+        converter.convert(src, dst, resume=True)
 
 
 def test_missing_scale_is_rejected_before_writing(converter: ModuleType, tmp_path: Path) -> None:
@@ -172,6 +227,7 @@ def test_frozen_vision_sft_checkpoint_roundtrip(converter: ModuleType, tmp_path:
     converter.convert(src, base, decoder_layers=1, check_only=True)
     assert not base.exists()
     converter.convert(src, base, decoder_layers=1)
+    assert not (base / "dspark").exists()
     converter.convert(src, base, decoder_layers=1, resume=True)
     with pytest.raises(ValueError, match="matching conversion.json"):
         other = tmp_path / "other"

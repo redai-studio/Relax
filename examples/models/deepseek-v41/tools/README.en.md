@@ -27,7 +27,9 @@ convert=(python "$TOOLS/convert_to_bf16.py" --model-dir "$SOURCE_1017" --save-di
 "${convert[@]}"
 ```
 
-`--check-only` validates source shard headers and required assets and estimates the output size. By default, the converter keeps all 40 language layers, the frozen vision tower, aligner, image markers, image router biases and image processor. It dequantizes FP8 dense weights and FP4 routed experts to BF16 and preserves the original bytes of the frozen Engram embeddings and their scales. The training base omits the MTP/DSpark speculative decoding components.
+`--check-only` validates source shard headers and required assets and estimates the output size. By default, the converter keeps all 40 language layers, the frozen vision tower, aligner, image markers, image router biases and image processor. It dequantizes FP8 dense weights and FP4 routed experts to BF16 and preserves the original bytes of the frozen Engram embeddings and their scales.
+
+When the source specifies `dspark_target_layer_ids`, full multimodal conversion writes the MTP weights to `dspark/` under the output directory. The main weight index excludes MTP. With DSpark enabled, SGLang versions that support subfolder discovery can load the draft directly from this layout. Text-only and reduced-depth conversions skip the draft.
 
 To resume an interrupted conversion, append `--resume` to the same command. The converter sets `complete` to `true` in `conversion.json` when it finishes. Both training scripts default to `BASE_1017` as set above. For a custom directory, set `export HF_CKPT="$BASE_1017"`.
 

@@ -3,8 +3,8 @@
 # Adapted from Miles (Apache-2.0):
 # https://github.com/radixark/miles/blob/6f52e0b3021484e8d6ad0d43c1074100adc8e4b9/tools/convert_deepseek_v4_1_to_bf16.py
 
-"""Prepare a DeepSeek-V4.1 Flash-1017 BF16 HF checkpoint with its native vision
-branch.
+"""Prepare a DeepSeek-V4.1 Flash BF16 HF checkpoint with native vision and
+a separate dspark/ draft for full multimodal models.
 
 Process one tensor at a time; raw tensors (including the large Engram tables)
 are streamed without loading them into Torch. No Miles or GPU dependency.
@@ -34,7 +34,7 @@ v41_assets = load_model_assets("deepseekv41")
 read_header = v41_assets.read_safetensors_header
 COPY_BYTES = 64 * 1024**2
 RAW_SUFFIXES = (".engram.embed.weight", ".engram.embed.scale")
-DROP_PREFIXES = ("mtp.", "vision.", "aligner.", "image_")
+VISION_PREFIXES = ("vision.", "aligner.", "image_")
 DTYPE_BYTES = {"BF16": 2, "F32": 4, "F8_E4M3": 1, "F8_E8M0": 1, "I8": 1, "U8": 1}
 
 
@@ -76,8 +76,10 @@ def convert_config(
     return text
 
 
-def kept(name: str) -> bool:
-    return not name.startswith(DROP_PREFIXES) and not name.endswith(".ffn.gate.bias_vl")
+def kept(name: str, *, keep_draft: bool = False) -> bool:
+    if name.startswith("mtp."):
+        return keep_draft  # Includes the draft's own vision router biases.
+    return not name.startswith(VISION_PREFIXES) and not name.endswith(".ffn.gate.bias_vl")
 
 
 def converted_entry(name: str, entry: dict[str, Any]) -> dict[str, Any]:
@@ -104,9 +106,12 @@ def plan_conversion(
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Inspect all headers, scales and indexed tensors before writing
     anything."""
-    config = convert_config(
-        json.loads((src / "config.json").read_text()), keep_vision=keep_vision, decoder_layers=decoder_layers
-    )
+    original = json.loads((src / "config.json").read_text())
+    config = convert_config(original, keep_vision=keep_vision, decoder_layers=decoder_layers)
+    text = original["text_config"]
+    # The draft consumes hidden states from specific layers of the full target.
+    target_layers = text.get("dspark_target_layer_ids")
+    keep_draft = keep_vision and decoder_layers in (None, text["num_hidden_layers"]) and bool(target_layers)
     visual = v41_assets.vision_tensor_shapes(config) if keep_vision else {}
     if keep_vision:
         v41_assets.validate_vision_files(src)
@@ -135,9 +140,9 @@ def plan_conversion(
                 continue
         if name in visual:
             v41_assets.validate_vision_entry(name, entry, visual[name])
-        elif keep_vision and name.startswith(("vision.", "aligner.", "image_")):
+        elif keep_vision and name.startswith(VISION_PREFIXES):
             raise ValueError(f"Unrecognized native vision tensor: {name}")
-        elif not kept(name):
+        elif not kept(name, keep_draft=keep_draft):
             continue
         if name.endswith(".scale") and not name.endswith(RAW_SUFFIXES):
             weight = all_entries.get(name.removesuffix("scale") + "weight", {})
@@ -155,8 +160,17 @@ def plan_conversion(
                     raise ValueError(f"Invalid FP4 block width: {name}")
             if scale.get("dtype") not in ("F8_E8M0", "U8") or scale.get("shape") != expected:
                 raise ValueError(f"Missing or incompatible scale: {name}: {scale}")
-        output.setdefault(weight_map[name], {})[name] = converted
+        filename = weight_map[name]
+        output.setdefault(f"dspark/{filename}" if name.startswith("mtp.") else filename, {})[name] = converted
     names = {name for entries in output.values() for name in entries}
+    if keep_draft:
+        stages = len(text["dspark_target_layer_ids"])
+        if {name.split(".")[1] for name in names if name.startswith("mtp.")} != {str(i) for i in range(stages)}:
+            raise ValueError("Missing or unexpected DSpark draft stages.")
+        if text.get("dspark_markov_rank") and not all(
+            f"mtp.{stages - 1}.markov_head.{part}.weight" in names for part in ("embed", "head")
+        ):
+            raise ValueError("Missing DSpark Markov head weights.")
     if missing := visual.keys() - names:
         raise ValueError(f"Missing native vision tensors: {sorted(missing)[:5]}")
     text = config.get("text_config", config)
@@ -269,6 +283,43 @@ def convert_shard(
     pending.replace(dst / filename)
 
 
+def _write_weights(
+    src: Path, dst: Path, shards: dict[str, Any], output: dict[str, Any], device: str
+) -> dict[str, int]:
+    source_map = json.loads((src / "model.safetensors.index.json").read_text())["weight_map"]
+    for filename, entries in output.items():
+        path = dst / filename
+        if path.exists():
+            actual, start = read_header(path)
+            expected, size = output_header(entries)
+            if actual != expected or path.stat().st_size != start + size:
+                raise ValueError(f"Existing shard is incomplete or incompatible: {path}")
+            logger.info("Resume: keeping %s", filename)
+            continue
+        logger.info("Converting %s", filename)
+        convert_shard(src, dst, filename, shards, entries, source_map, device)
+    if {path.name for path in dst.glob("*.safetensors")} != output.keys():
+        raise ValueError("Unexpected output shards; use a clean destination.")
+    size = sum(output_header(entries)[1] for entries in output.values())
+    weights = {name: filename for filename, entries in output.items() for name in entries}
+    write_json(dst / "model.safetensors.index.json", {"metadata": {"total_size": size}, "weight_map": weights})
+    return {"tensors": len(weights), "total_size": size}
+
+
+def _write_draft(src: Path, dst: Path, shards: dict[str, Any], draft: dict[str, Any], device: str) -> dict[str, int]:
+    dst.mkdir(exist_ok=True)
+    stats = _write_weights(src, dst, shards, draft, device)
+    for path in src.glob("tokenizer*"):
+        if path.is_file():
+            shutil.copy2(path, dst / path.name)
+    # SGLang discovers dspark/ via config.json. Publish it after all draft weights are available.
+    config = json.loads((src / "config.json").read_text())
+    config.pop("quantization_config", None)
+    config["text_config"].pop("quantization_config", None)
+    write_json(dst / "config.json", config)
+    return stats
+
+
 def convert(
     src: Path,
     dst: Path,
@@ -296,7 +347,6 @@ def convert(
         )
     if check_only:
         return
-    source_map = json.loads((src / "model.safetensors.index.json").read_text())["weight_map"]
     identity = {"source": str(src), "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
     for filename in ("config.json", "model.safetensors.index.json"):
         identity[filename + "_sha256"] = hashlib.sha256((src / filename).read_bytes()).hexdigest()
@@ -336,29 +386,16 @@ def convert(
     dst.mkdir(parents=True, exist_ok=True)
     record = {"source_identity": identity, "complete": False}
     write_json(marker, record)
-    for filename, entries in output.items():
-        path = dst / filename
-        if path.exists():
-            actual, start = read_header(path)
-            expected, size = output_header(entries)
-            if actual != expected or path.stat().st_size != start + size:
-                raise ValueError(f"Existing shard is incomplete or incompatible: {path}")
-            logger.info("Resume: keeping %s", filename)
-            continue
-        logger.info("Converting %s", filename)
-        convert_shard(src, dst, filename, shards, entries, source_map, device)
-    if {path.name for path in dst.glob("*.safetensors")} != output.keys():
-        raise ValueError("Unexpected output shards; use a clean destination.")
+    draft = {Path(k).name: v for k, v in output.items() if k.startswith("dspark/")}
+    target = {k: v for k, v in output.items() if not k.startswith("dspark/")}
+    record.update(_write_weights(src, dst, shards, target, device))
     for asset in assets:
         (dst / asset).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src / asset, dst / asset)
     write_json(dst / "config.json", config)
-    index = {
-        "metadata": {"total_size": total_size},
-        "weight_map": {name: filename for filename, entries in output.items() for name in entries},
-    }
-    write_json(dst / "model.safetensors.index.json", index)
-    record.update(complete=True, tensors=len(index["weight_map"]), total_size=total_size)
+    if draft:
+        record["dspark"] = _write_draft(src, dst / "dspark", shards, draft, device)
+    record["complete"] = True
     write_json(marker, record)
     logger.info("Complete: %s", dst)
 

@@ -764,6 +764,7 @@ def plan_global_writes(
     enable_replica_allgather: bool = False,
     enable_host_ipc_relay: bool = True,
     enable_replica_collective: bool = False,
+    prefer_remote_replica: bool = False,
     collective_bucket_bytes: int | None = None,
     rejected_logical_params: Sequence[str] | frozenset[str] = (),
     min_lane_bytes: int | None = None,
@@ -1297,12 +1298,15 @@ def plan_global_writes(
             )
             for tmpl in tmpl_entries:
                 sg = tmpl[0]
-                local_cands = [
+                # A replica can receive a shard on behalf of the entire group. Prefer a remote
+                # owner when colocated processes cannot import each other's device allocations.
+                candidates = [
                     i
                     for i, mr in enumerate(members)
-                    if rollout_boot_by_rank[mr] and rollout_host_key_by_rank[mr] in sg.by_host_key
+                    if rollout_boot_by_rank[mr]
+                    and (rollout_host_key_by_rank[mr] in sg.by_host_key) != prefer_remote_replica
                 ]
-                og = min(local_cands or range(len(members)), key=lambda i: (ob_vec[i], i))
+                og = min(candidates or range(len(members)), key=lambda i: (ob_vec[i], i))
                 owner_r = members[og]
                 dst_boot, dst_scope, dst_hkey = (
                     rollout_boot_by_rank[owner_r],
@@ -1311,6 +1315,10 @@ def plan_global_writes(
                 )
                 local_pool = sg.by_host_key.get(dst_hkey) if dst_boot else None
                 pool = local_pool or sg.ordered_entries
+                if prefer_remote_replica and local_pool and len(sg.by_host_key) > 1:
+                    # If every replica host has a source copy, choose a copy on a different host.
+                    pool = tuple(e for e in sg.ordered_entries if actor_host_key_by_rank[e[0].source_rank] != dst_hkey)
+                    local_pool = None
                 plen = len(pool)
                 if plen == 1:
                     chosen, src_p_idx = pool[0]
@@ -2055,6 +2063,7 @@ def build_slot_schedule(
     enable_replica_allgather: bool = False,
     enable_host_ipc_relay: bool = True,
     enable_replica_collective: bool = False,
+    prefer_remote_replica: bool = False,
     collective_bucket_bytes: int | None = None,
     rejected_logical_params: Sequence[str] | frozenset[str] = (),
     min_lane_bytes: int | None = None,
@@ -2079,6 +2088,7 @@ def build_slot_schedule(
         enable_replica_allgather=enable_replica_allgather,
         enable_host_ipc_relay=enable_host_ipc_relay,
         enable_replica_collective=enable_replica_collective,
+        prefer_remote_replica=prefer_remote_replica,
         collective_bucket_bytes=collective_bucket_bytes,
         rejected_logical_params=rejected_logical_params,
         min_lane_bytes=min_lane_bytes,

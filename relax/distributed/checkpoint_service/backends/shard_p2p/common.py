@@ -67,8 +67,8 @@ def worker_identity(generation: str, device: torch.device) -> dict:
     """Capture cold identity in the process owning the CUDA/NPU allocation.
 
     Device ordinals and container hostnames are not physical placement evidence.
-    Linux boot identity distinguishes hosts, while UUID binds the device even
-    when visible-device env vars renumber it. Do not cache this across restarts.
+    Use the boot ID and device UUID (or the physical NPU ID on older drivers)
+    to identify each device across visible-device remapping and process restarts.
     """
     if device.type not in ("cuda", "npu") or device.index is None:
         raise ValueError("Worker identity requires its current CUDA or NPU device")
@@ -78,6 +78,14 @@ def worker_identity(generation: str, device: torch.device) -> dict:
     uuid = getattr(dev_mod.get_device_properties(device), "uuid", None)
     if uuid is None:
         raise RuntimeError(f"{device.type.upper()} device properties do not expose a device UUID")
+    if device.type == "npu" and str(uuid) == str(UUID(int=0)):
+        import acl
+
+        # CANN already accounts for ASCEND_RT_VISIBLE_DEVICES in this API.
+        physical_id, ret = acl.rt.get_phy_dev_id_by_logic_dev_id(device.index)
+        if ret != 0 or physical_id < 0:
+            raise RuntimeError(f"Cannot resolve physical ID for {device} (ACL status {ret})")
+        uuid = f"npu-physical-{physical_id}"
     result = dict(
         boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
         hostname=socket.gethostname(),

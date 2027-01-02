@@ -11,7 +11,7 @@ _DCP_METADATA = ".metadata"
 
 
 def checkpoint_save_root(load: str, next_step: int) -> Path:
-    """Follow step aliases to the original save root for the matching SFT cursor."""
+    """Follow step aliases to the original save root for the matching data cursor."""
     path = Path(load).resolve()
     marker = path / _LATEST
     if (

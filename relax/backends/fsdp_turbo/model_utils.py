@@ -500,6 +500,37 @@ def _slice_response_log_probs(
     return token_log_probs[row, start - 1 : total_length - 1]
 
 
+def _policy_log_probs(
+    model: torch.nn.Module,
+    data: Mapping[str, Any],
+    microbatch: Sequence[int],
+    device: torch.device,
+    temperature: float,
+    routing_replay: Any | None,
+    rollout_id: int | None,
+    entropy_stash: dict | None = None,
+) -> torch.Tensor:
+    """Use the same padded policy forward for old scores and GRPO updates."""
+    native_forward = getattr(model, "forward_policy_log_probs", None)
+    if native_forward is not None:
+        return native_forward(data, microbatch, device, temperature, routing_replay, rollout_id, entropy_stash)
+    input_ids, attention_mask = _pad_batch([data["tokens"][i] for i in microbatch], device)
+    mm_kwargs = _collate_multimodal_inputs(
+        data.get("multimodal_train_inputs"),
+        microbatch,
+        device,
+        preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
+    )
+    if routing_replay is not None:
+        _, _, ulysses_size = _ulysses_cp_context()
+        routing_replay.begin_padded(
+            data, microbatch, input_ids.shape[1], device, rollout_id=rollout_id, cp_size=ulysses_size
+        )
+    return _forward_token_log_probs(
+        model, input_ids, attention_mask, temperature=temperature, entropy_stash=entropy_stash, **mm_kwargs
+    )
+
+
 @torch.no_grad()
 def compute_rollout_log_probs(
     model: torch.nn.Module,
@@ -511,12 +542,13 @@ def compute_rollout_log_probs(
     rollout_id: int | None = None,
 ) -> list[torch.Tensor]:
     """Recompute response log-probs when rollout log-probs are not reused."""
-    model.eval()
+    # The V4.1 KV adapter requires training mode even for a no-grad scoring
+    # pass. Its decoder and frozen vision tower have no dropout.
+    if getattr(model, "forward_policy_log_probs", None) is None:
+        model.eval()
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
     response_lengths = rollout_data["response_lengths"]
-    mm_inputs = rollout_data.get("multimodal_train_inputs")
-    _, _, ulysses_size = _ulysses_cp_context()
     log_probs: list[torch.Tensor | None] = [None] * len(tokens)
     # Retained eval graphs can exhaust HBM and hang the NPU at the next HCCL collective.
     with torch.no_grad():
@@ -541,28 +573,9 @@ def compute_rollout_log_probs(
                 for sample_index, sample_log_probs in zip(microbatch, packed):
                     log_probs[sample_index] = sample_log_probs.clone()
                 continue
-            input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
-            # Multimodal batches forward per-sample vision inputs alongside the
-            # token ids (SFT parity): without them the visual tower would see
-            # bare image placeholder tokens and train on wrong log-probs.
-            mm_kwargs = _collate_multimodal_inputs(
-                mm_inputs,
-                microbatch,
-                device,
-                preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
-            )
-            if routing_replay is not None:
-                routing_replay.begin_padded(
-                    rollout_data,
-                    microbatch,
-                    input_ids.shape[1],
-                    device,
-                    rollout_id=rollout_id,
-                    cp_size=ulysses_size,
-                )
             try:
-                token_log_probs = _forward_token_log_probs(
-                    model, input_ids, attention_mask, temperature=temperature, **mm_kwargs
+                token_log_probs = _policy_log_probs(
+                    model, rollout_data, microbatch, device, temperature, routing_replay, rollout_id
                 )
             finally:
                 if routing_replay is not None:
@@ -934,7 +947,6 @@ def grpo_microbatch_loss(
     global token-weighted mean (same denominator as ``pg_loss``) under
     ``--calculate-per-token-loss`` / token-global normalization.
     """
-    tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
     response_lengths = rollout_data["response_lengths"]
     loss_masks = rollout_data["loss_masks"]
@@ -963,33 +975,16 @@ def grpo_microbatch_loss(
             rollout_id=rollout_id,
         )
     else:
-        input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
-        # Multimodal batches forward per-sample vision inputs alongside the
-        # token ids (SFT parity); text-only rollouts produce no multimodal_train_inputs.
-        mm_kwargs = _collate_multimodal_inputs(
-            rollout_data.get("multimodal_train_inputs"),
+        entropy_stash = {} if getattr(args, "use_rollout_entropy", False) else None
+        token_log_probs = _policy_log_probs(
+            model,
+            rollout_data,
             microbatch,
             device,
-            preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
-        )
-        if routing_replay is not None:
-            _, _, ulysses_size = _ulysses_cp_context()
-            routing_replay.begin_padded(
-                rollout_data,
-                microbatch,
-                input_ids.shape[1],
-                device,
-                rollout_id=rollout_id,
-                cp_size=ulysses_size,
-            )
-        entropy_stash = {} if getattr(args, "use_rollout_entropy", False) else None
-        token_log_probs = _forward_token_log_probs(
-            model,
-            input_ids,
-            attention_mask,
-            temperature=float(args.rollout_temperature),
-            entropy_stash=entropy_stash,
-            **mm_kwargs,
+            float(args.rollout_temperature),
+            routing_replay,
+            rollout_id,
+            entropy_stash,
         )
         position_entropy = None
         if entropy_stash is not None:
@@ -1153,7 +1148,7 @@ def grpo_microbatch_loss(
         weighted = torch.stack([pg_loss * count for pg_loss, count in zip(pg_losses, token_counts)]).sum()
         loss = weighted / local_total
     else:
-        sample_count = step_sample_count if step_sample_count is not None else len(tokens)
+        sample_count = step_sample_count if step_sample_count is not None else len(total_lengths)
         loss = torch.stack(pg_losses).sum() / max(float(sample_count), 1.0)
 
     metrics = {
@@ -2497,7 +2492,7 @@ def _is_deepseek_v4(hf_config) -> bool:
 
 
 def _is_deepseek_v41(hf_config: Any) -> bool:
-    """V4.1 SFT requires the composite text and vision config."""
+    """V4.1 requires the composite text and vision config."""
     return getattr(hf_config, "model_type", None) == "deepseek_v41"
 
 
@@ -3277,14 +3272,21 @@ def _build_kimi_k31_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
 def build_turbo_model(args: Namespace, turbo_config, hf_config, *, tokenizer: Any = None) -> torch.nn.Module:
     """Build the configured model and wrap it with FSDPTurbo."""
     is_deepseek_v41 = _is_deepseek_v41(hf_config)
+    native_policy = is_deepseek_v41 and getattr(args, "loss_type", None) == "policy_loss"
     validate_turbo_config(
-        turbo_config, allow_cp=is_sft_mode(args), native_cp=uses_native_cp(hf_config), native_kv_cp=is_deepseek_v41
+        turbo_config,
+        allow_cp=is_sft_mode(args) or native_policy,
+        native_cp=uses_native_cp(hf_config),
+        native_kv_cp=is_deepseek_v41,
     )
     if is_deepseek_v41:
         validate_sft_kv_cp(
             turbo_config.distributed.kv_allgather_parallel_size,
             args.context_parallel_size,
-            evaluation=args.eval_interval is not None and (args.eval_size is not None or bool(args.eval_prompt_data)),
+            # RL evaluation is handled by the rollout engine, outside the training KV group.
+            evaluation=is_sft_mode(args)
+            and args.eval_interval is not None
+            and (args.eval_size is not None or bool(args.eval_prompt_data)),
         )
 
     # MoonEP's NPU backend still uses this legacy accelerator API.
@@ -3307,13 +3309,13 @@ def build_turbo_model(args: Namespace, turbo_config, hf_config, *, tokenizer: An
     logger.info(f"[fsdp_turbo] model.torch_dtype={raw_dtype!r} -> master dtype {torch_dtype}")
     if is_deepseek_v41:
         from .checkpoint import capture_engram_checkpoint
-        from .deepseek_v41 import PAD_MULTIPLE, build_model, forward_nll, load_weights
+        from .deepseek_v41 import PAD_MULTIPLE, build_model, forward_nll, forward_policy_log_probs, load_weights
 
         model = build_model(args.hf_checkpoint, tokenizer, turbo_config, torch_dtype)
         _apply_param_freeze(model, args)
         sft = is_sft_mode(args)
         optimizer = turbo_config.optimizer
-        group_decay = sft and optimizer.optimizer_type == "AdamW" and optimizer.weight_decay > 0
+        group_decay = native_policy or (sft and optimizer.optimizer_type == "AdamW" and optimizer.weight_decay > 0)
         if group_decay:
             # A sharded matrix can look one-dimensional to AdamW.
             unsharded_shapes = {name: tuple(param.shape) for name, param in model.named_parameters()}
@@ -3321,17 +3323,24 @@ def build_turbo_model(args: Namespace, turbo_config, hf_config, *, tokenizer: An
         if group_decay:
             turbo.model._relax_unsharded_param_shapes = unsharded_shapes
         with capture_engram_checkpoint(args, turbo.model) as digests:
-            load_weights(turbo.model, args.hf_checkpoint, engram_digests=digests)
+            load_weights(
+                turbo.model,
+                args.hf_checkpoint,
+                cpu_offload=turbo_config.distributed.fsdp_plan.cpu_offload,
+                engram_digests=digests,
+            )
         # Count supervised targets on CPU. The native forward transfers only the current microbatch.
         set_sft_model_options(
             turbo.model,
             SFTModelOptions(
-                native_nll=forward_nll,
+                native_nll=None if native_policy else forward_nll,
                 pad_multiple=PAD_MULTIPLE,
                 post_process=not sft,
                 megatron_weight_decay=group_decay,
             ),
         )
+        if native_policy:
+            turbo.forward_policy_log_probs = types.MethodType(forward_policy_log_probs, turbo)
     elif _is_kimi_k31(hf_config):
         turbo = _build_kimi_k31_turbo(args, turbo_config, torch_dtype)
     elif is_glm5_next(hf_config):

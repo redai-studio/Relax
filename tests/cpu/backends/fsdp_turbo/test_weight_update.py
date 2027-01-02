@@ -18,12 +18,18 @@ accumulator. The expert stream's coverage partition has its own suite in
 
 from __future__ import annotations
 
+from datetime import timedelta
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
 
 from relax.backends.fsdp_turbo import weight_update as wu
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _param(name: str, tensor: torch.Tensor, requires_grad: bool = True):
@@ -73,6 +79,60 @@ def test_dense_stream_keeps_integer_params_at_their_dtype():
     chunks = _chunks(params, 1024, target_dtype=torch.bfloat16)
 
     assert chunks[0][0][1].dtype == torch.int64
+
+
+def _check_tiled_dense_gather(rank: int, rendezvous: str) -> None:
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import DeviceMesh
+    from torch.distributed.tensor import DTensor, Shard
+    from torch.distributed.tensor.debug import CommDebugMode
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=60))
+    try:
+        expected = torch.arange(35, dtype=torch.float32).reshape(5, 7) / 37
+        shard = DTensor.from_local(
+            expected.chunk(2)[rank].contiguous(),
+            DeviceMesh("cpu", [0, 1]),
+            [Shard(0)],
+            shape=expected.shape,
+            stride=expected.stride(),
+            run_check=False,
+        )
+        with CommDebugMode() as comm:
+            chunks = list(
+                wu._iter_weight_chunks(
+                    lambda: [("model.embed.weight", shard)], 64, torch.device("cpu"), gather_large_to_host=True
+                )
+            )
+        # Gathering 140 bytes with a 64-byte cap requires at least three transfers.
+        assert comm.get_total_counts() >= 3
+        [[(name, result)]] = chunks
+        assert name == "embed.weight"
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_dense_stream_tiles_uneven_row_shards_into_one_host_weight(tmp_path: Path) -> None:
+    torch.multiprocessing.spawn(_check_tiled_dense_gather, args=((tmp_path / "dense").as_uri(),), nprocs=2)
+
+
+def test_dense_singleton_can_avoid_a_second_vocab_allocation_before_host_copy() -> None:
+    weight = torch.arange(16, dtype=torch.float32)[4:].view(3, 4)
+    expected = weight.clone()
+    tensors = [("embed.weight", weight)]
+    staged = wu._flatten_weight_bucket(tensors, allow_view=True)
+    direct = wu._flatten_weight_bucket(tensors, allow_view=False)
+
+    # Only the path that takes a separate host copy may borrow the source storage.
+    flat = staged.get_flattened_tensor()
+    assert flat.data_ptr() == weight.data_ptr()
+    received = wu.FlattenedTensorBucket(flattened_tensor=flat.clone(), metadata=staged.get_metadata())
+    weight.zero_()
+    for bucket in (received, direct):
+        [(name, restored)] = bucket.reconstruct_tensors()
+        assert name == "embed.weight"
+        torch.testing.assert_close(restored, expected, rtol=0, atol=0)
 
 
 def test_dense_stream_skip_frozen_drops_frozen_params_only_when_requested():
@@ -307,11 +367,79 @@ def _updater(overrides) -> wu.FSDPTurboUpdateWeight:
 
 
 def _dense_round(updater) -> list:
-    return list(
-        wu._iter_weight_chunks(
-            updater._named_weights, 1024, torch.device("cpu"), skip_frozen=updater._skip_frozen_params()
-        )
+    return list(updater._dense_chunks(1024, torch.device("cpu"), skip_experts=False, skip_raw_params=None))
+
+
+def test_v41_bf16_rollout_preserves_fp32_dense_weights() -> None:
+    model = torch.nn.Module()
+    model.forward_policy_log_probs = torch.nn.Identity()
+    model.model = torch.nn.Module()
+    model.model.hc_head_scale = torch.nn.Parameter(torch.tensor([1.001]))
+    model.model.attn = torch.nn.Module()
+    model.model.attn.attn_sink = torch.nn.Parameter(torch.tensor([-3.003]))
+    args = _retention_args(train_backend="fsdp_turbo", sglang_dtype="bfloat16")
+    updater = wu.FSDPTurboUpdateWeight(args, model)
+
+    received = dict(pair for chunk in _dense_round(updater) for pair in chunk)
+
+    torch.testing.assert_close(received["hc_head_scale"], model.model.hc_head_scale, rtol=0, atol=0)
+    torch.testing.assert_close(received["attn.attn_sink"], model.model.attn.attn_sink, rtol=0, atol=0)
+
+
+def test_v41_sync_requires_restorable_frozen_tables_and_maps_trainable_experts() -> None:
+    model = torch.nn.Module()
+    model.forward_policy_log_probs = torch.nn.Identity()
+    model.model = _SyncModel()
+    expert = torch.nn.Module()
+    expert.experts = torch.nn.Module()
+    expert.experts.gate_up_proj = torch.nn.Parameter(torch.ones(2, 4, 3))
+    model.model.model.layers.ffn = expert
+    args = _retention_args(train_backend="fsdp_turbo", offload_rollout=True)
+    updater = wu.FSDPTurboUpdateWeight(args, model)
+    with pytest.raises(ValueError, match="enable-weights-cpu-backup"):
+        list(updater._named_weights())
+    args.sglang_enable_weights_cpu_backup = True
+    sent = dict(updater._named_weights())
+    assert set(sent) == {"model.layers.self_attn.q_proj.weight", "model.layers.mlp.experts.gate_up_proj"}
+    assert sent["model.layers.mlp.experts.gate_up_proj"] is expert.experts.gate_up_proj
+
+
+def test_v41_shard_p2p_falls_back_as_a_pair_for_incomplete_fused_targets() -> None:
+    from relax.distributed.checkpoint_service.backends.shard_p2p.fsdp_turbo_source import UnifiedFSDPTurboSource
+    from relax.distributed.checkpoint_service.backends.shard_p2p.schedule import TargetRegionSpec, build_slot_schedule
+    from relax.distributed.checkpoint_service.backends.shard_p2p.topology import EndpointIdentity
+
+    q, kv, out = (f"layers.0.attn.{proj}.weight" for proj in ("wq_a", "wkv", "wo_b"))
+    gate, up = (f"layers.0.ffn.shared_experts.{proj}.weight" for proj in ("w1", "w3"))
+    compressor = "layers.0.attn.compressor.wkv.weight"
+    params = [(name, torch.ones(8, 8)) for name in (q, kv, out, gate, up, compressor)]
+    source = UnifiedFSDPTurboSource(
+        torch.nn.Module(),
+        rank=0,
+        target_dtype=torch.bfloat16,
+        export_descriptor=wu._v41_export_descriptor,
+        named_params_fn=lambda: params,
     )
+    result = source.build()
+    # The receiver accepts Q and gate but not their partners. Sending either
+    # alone would mix direct and native writes to the same fused projection.
+    endpoint = EndpointIdentity(rank=0, hostname="node", boot_id="boot", local_rank=0)
+    targets = [
+        TargetRegionSpec(0, r.logical_param, r.logical_param, r.region, "torch.bfloat16", 8 * 8 * 2)
+        for r in result.source_regions
+        if r.logical_param not in (kv, up)
+    ]
+    plan = build_slot_schedule(
+        [endpoint],
+        [endpoint],
+        result.source_regions,
+        targets,
+        all_logical_params=result.all_logical_params,
+        atomic_source_groups=result.atomic_source_groups,
+        rejected_logical_params=result.rejected_logical_params,
+    )
+    assert source.bind_direct_schedule(plan) == {out}
+    assert plan.fallback_logical_params == {q, kv, gate, up, compressor}
 
 
 def test_dense_rounds_restore_frozen_weights_after_unbacked_offload():

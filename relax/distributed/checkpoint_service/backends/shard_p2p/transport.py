@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import ipaddress
+import json
 import logging
 import os
 import random
@@ -31,12 +32,17 @@ def resolve_transport_kind(device: torch.device, override: str | None = None) ->
     return ("hixl" if device.type == "npu" else "nixl") if raw == "auto" else raw
 
 
+def hixl_fabric_mem_disabled() -> bool:
+    """Opt out on hosts that expose FabricMem but cannot import its device handles."""
+    return os.getenv("RELAX_SHARD_P2P_HIXL_FABRIC_MEM") == "0"
+
+
 def resolve_hixl_fabric_mem(
     device: torch.device, override: bool | None = None, *, hixl_mod: Any | None = None
 ) -> bool:
     if override is not None:
         return bool(override)
-    if device.type != "npu":
+    if device.type != "npu" or hixl_fabric_mem_disabled():
         return False
     if hixl_mod is None:
         try:
@@ -343,6 +349,14 @@ class HixlTransport(_BaseTransport):
             torch.npu.set_device(device)
         bind_ip = _resolve_hixl_host_ip(host_ip)
         opts = {"EnableUseFabricMem": "1"} if self._use_fabric_mem else {}
+        resources = {}
+        if channels := os.getenv("RELAX_SHARD_P2P_HIXL_MAX_ACTIVE_CHANNELS"):
+            resources["comm_resource_config.max_active_channels"] = int(channels)
+        # HIXL uses its own device rank table, independent of HCCL_NPU_SOCKET_PORT_RANGE.
+        if port := os.getenv("RELAX_SHARD_P2P_HIXL_LISTEN_PORT"):
+            resources["comm_resource_config.listen_port"] = int(port)
+        if resources:
+            opts["GlobalResourceConfig"] = json.dumps(resources)
         engine, engine_name, last_st = None, "", None
         for _ in range(16):
             cand_name, cand_eng = f"{bind_ip}:{_pick_free_tcp_port(bind_ip)}", self._hixl.Hixl()
@@ -486,7 +500,10 @@ class HixlTransport(_BaseTransport):
     def _send_notify_raw(self, peer_name: str, payload: bytes, remaining_ms: int | None) -> bool:
         if remaining_ms is not None and remaining_ms <= 0:
             raise TimeoutError(f"HIXL send_notify deadline exhausted for {peer_name}")
-        t_ms = 10_000 if remaining_ms is None else min(10_000, int(remaining_ms))
+        # CANN 9.3 uses the same number as microseconds for the control write
+        # and milliseconds for the ACK. Capping a live slot at 10_000 gives
+        # its write only 10 ms. Pass the remaining slot budget without retries.
+        t_ms = 10_000 if remaining_ms is None else min(2**31 - 1, int(remaining_ms))
         return (
             self._engine.send_notify(peer_name, self._hixl.NotifyDesc(self._engine_name, bytes(payload).hex()), t_ms)
             == self._hixl.SUCCESS

@@ -227,7 +227,7 @@ index 934691e..d3737cf 100644
  def add_prometheus_middleware(app):
      # We need to import prometheus_client after setting the env variable `PROMETHEUS_MULTIPROC_DIR`
 diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
-index 26906fe..73c4fe6 100644
+index 26906fe..da8cad0 100644
 --- a/python/sglang/srt/environ.py
 +++ b/python/sglang/srt/environ.py
 @@ -399,6 +399,8 @@ class Envs:
@@ -239,12 +239,13 @@ index 26906fe..73c4fe6 100644
      # Name prefix of the usage accounting response headers on the kimi_k3 chat
      # surface (<prefix>-Prompt-Tokens, <prefix>-Cached-Tokens). Empty: not sent.
      SGLANG_USAGE_HEADER_PREFIX = EnvStr("")
-@@ -1361,6 +1363,13 @@ class Envs:
+@@ -1361,6 +1363,14 @@ class Envs:
      # Ascend NPU
      # ===================================================================
      SGLANG_NPU_ENABLE_STATIC_KERNEL = EnvBool(False)
 +    # Independent opt-ins for model kernels, decode metadata and memory saver.
 +    SGLANG_NPU_DSV41_FASTPATH = EnvBool(False)
++    SGLANG_NPU_DSV41_CANN_OPS = EnvBool(False)
 +    SGLANG_NPU_DECODE_FASTPATH = EnvBool(False)
 +    SGLANG_NPU_OFFLOAD_STATIC_BUFFERS = EnvBool(False)
 +    SGLANG_NPU_BF16_MOE_NZ = EnvBool(False)
@@ -253,7 +254,7 @@ index 26906fe..73c4fe6 100644
      # True means an unrotated dense DSpark draft needs correction for a GLM DSA
      # ModelSlim QuaRot target: use checkpoint-local vocab and fold Q into the FC
      # weights at load time. False preserves the existing loading behavior.
-@@ -1642,6 +1651,10 @@ class Envs:
+@@ -1642,6 +1652,10 @@ class Envs:
      # Cache directories
      # ===================================================================
      SGLANG_CACHE_DIR = EnvStr(os.path.expanduser("~/.cache/sglang"))
@@ -264,7 +265,7 @@ index 26906fe..73c4fe6 100644
      # Persistent CuTe DSL AOT objects. Resolved lazily so it tracks
      # SGLANG_CACHE_DIR; set to an empty string to keep compilation
      # process-local. Must be trusted: cached objects are loaded into the process.
-@@ -2986,6 +2999,28 @@ def redirect_third_party_caches():
+@@ -2986,6 +3000,28 @@ def redirect_third_party_caches():
        TORCHINDUCTOR_CACHE_DIR itself.
      - Humming resolved its cache or temporary directory for the first time.
      """
@@ -674,7 +675,7 @@ index 74545f7..041238a 100644
 
              if self.use_fia:
 diff --git a/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py b/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
-index f94fce7ab5..22fd07edf8 100644
+index f94fce7a..01cba4d2 100644
 --- a/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
 +++ b/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
 @@ -2351,8 +2351,7 @@ class LowRatioCompressAscendBackendMixin:
@@ -687,6 +688,28 @@ index f94fce7ab5..22fd07edf8 100644
              slot_row = slot_values.to(torch.int32)
              slot_row.masked_fill_(~keep, self._DSV41_SLOT_SKIP)
          else:
+@@ -2450,8 +2449,8 @@ class LowRatioCompressAscendBackendMixin:
+         if not hasattr(metadata, "kernel_metadata") or metadata.kernel_metadata is None:
+             metadata.kernel_metadata = {}
+         if not is_npu_arch35():
+-            # BF16 SMLA and its AICPU metadata have a fixed, shared ABI. Do not
+-            # probe MQSMLA/QLI or allocate packed-index metadata on A3.
++            # Match the BF16 SMLA producer on the current device and stream.
++            size = npu_attention_ops.get_sparse_flash_mla_metadata_size()
+             probe_batch = (
+                 forward_batch
+                 if forward_batch is not None
+@@ -2461,8 +2460,8 @@ class LowRatioCompressAscendBackendMixin:
+                 attention_type = "win" if ratio == 0 else f"c{ratio}a"
+                 key = f"kernel_metadata_{attention_type}"
+                 buf = self.graph_metadata.get(key)
+-                if buf is None or buf.numel() != 2048:
+-                    buf = torch.zeros(2048, dtype=torch.int32, device=device)
++                if buf is None or buf.numel() != size:
++                    buf = torch.empty(size, dtype=torch.int32, device=device)
+                     self.graph_metadata[key] = buf
+                 # Warmup/capture uses this table before the first replay
+                 # refresh; an all-zero allocation is not a valid schedule.
 @@ -3585,7 +3584,10 @@ class DeepseekV4AscendAttnBackend(
                  dst.fill_(fill)
              return
@@ -1108,10 +1131,10 @@ index 0000000..cfddbdd
 +    dst = rank.to(device=last_loc.device, non_blocking=True)
 +    return torch.where(need.bool(), free_pages[dst] * page_size, last_loc + 1)
 diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_mhc.py b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_mhc.py
-index 22936a6306..012e719245 100644
+index 22936a6306..00f40f8c2c 100644
 --- a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_mhc.py
 +++ b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_mhc.py
-@@ -1,8 +1,24 @@
+@@ -1,8 +1,27 @@
 -"""A3 DSV4.1 residual mixing after a sublayer."""
 +"""A3 DSV4.1 residual mixing before and after a sublayer."""
 
@@ -1121,7 +1144,10 @@ index 22936a6306..012e719245 100644
 +import triton
 +import triton.language as tl
 +
++from sglang.srt.environ import envs
 +from sglang.srt.hardware_backend.npu.fastpaths import use_dsv41_fastpath
++
++_CANN_OPS = envs.SGLANG_NPU_DSV41_CANN_OPS.get()
 +
 +
 +@triton.jit
@@ -1137,7 +1163,7 @@ index 22936a6306..012e719245 100644
 
 
  def post_torch(
-@@ -12,7 +28,84 @@ def post_torch(
+@@ -12,7 +31,96 @@ def post_torch(
      comb: torch.Tensor,
  ) -> torch.Tensor:
      """Accumulate residual mixing and the sublayer output in FP32."""
@@ -1157,6 +1183,11 @@ index 22936a6306..012e719245 100644
 +        and post_mix.is_contiguous()
 +        and comb.is_contiguous()
 +    ):
++        if _CANN_OPS:
++            from sgl_kernel_npu.operators.hyper_conn import mhc_post_dpskv4
++
++            return mhc_post_dpskv4(x, residual, post_mix, comb)
++
 +        # Keep the original FP32 BMM accumulation order for BF16 parity.
 +        mixed = torch.bmm(comb.transpose(1, 2), residual.float())
 +        out = torch.empty_like(residual)
@@ -1181,8 +1212,8 @@ index 22936a6306..012e719245 100644
 +    pre_mix: torch.Tensor,
 +    return_pre: bool,
 +):
-+    """Project in FP32, then normalize using the SGLang Sinkhorn kernel."""
-+    if (
++    """Apply the preceding pre-mix and compute the next sublayer coefficients."""
++    use_reference = (
 +        not return_pre
 +        or x.ndim != 3
 +        or x.shape[0] == 0
@@ -1194,6 +1225,12 @@ index 22936a6306..012e719245 100644
 +        or pre_mix.dtype != torch.float32
 +        or pre_mix.device != x.device
 +        or sinkhorn_iters != 20
++    )
++    if use_reference or (
++        _CANN_OPS
++        and x.dtype == torch.bfloat16
++        and x.shape[2] == 5120
++        and fn.dtype == scale.dtype == base.dtype == torch.float32
 +    ):
 +        from sgl_kernel_npu.operators.hyper_conn import mhc_pre_dpskv4
 +
@@ -1208,7 +1245,8 @@ index 22936a6306..012e719245 100644
 +            rms_norm_eps,
 +            pre_mix=pre_mix,
 +            return_pre=return_pre,
-+            impl="torch_native",
++            # With pre_mix, auto selects Sinkhorn V2 and keeps the BF16 output.
++            impl="torch_native" if use_reference else "auto",
 +        )
 +    from sglang.kernels.ops.layernorm.mhc import _hc_split_sinkhorn_triton
 +
@@ -1223,14 +1261,17 @@ index 22936a6306..012e719245 100644
 +    y = (x.float() * pre_mix.unsqueeze(-1)).sum(1).to(x.dtype)
 +    return y, post.squeeze(1), comb.squeeze(1), pre.squeeze(1)
 diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_rope.py b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_rope.py
-index 15bf0c7..96e8a0c 100644
+index 15bf0c78c8..e38a869bdd 100644
 --- a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_rope.py
 +++ b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_rope.py
-@@ -12,6 +12,20 @@ from typing import Optional
- 
+@@ -12,6 +12,23 @@ from typing import Optional
+
  import torch
- 
+
++from sglang.srt.environ import envs
 +from sglang.srt.hardware_backend.npu.fastpaths import use_dsv41_fastpath
++
++_CANN_OPS = envs.SGLANG_NPU_DSV41_CANN_OPS.get()
 +
 +
 +def _rotate_tail_(
@@ -1244,19 +1285,19 @@ index 15bf0c7..96e8a0c 100644
 +    )
 +    tail.copy_(rotated.squeeze(1))
 +
- 
+
  class Dsv4NpuRoPE:
      """Interleaved cos/sin tables, layout [c0,c0,c1,c1,...] / [s0,s0,s1,s1,...]."""
-@@ -160,14 +174,44 @@ class Dsv4NpuRoPE:
+@@ -160,14 +177,45 @@ class Dsv4NpuRoPE:
          # kv_rope: [T, 1, head_dim] or None. Prefer the NPU kernel: torch accumulates
          # bf16 muls in bf16 while the kernel uses fp32; drift compounds and flips argmax.
          rope_dim = cos4.shape[-1]
 +        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 +
 +        arch35 = is_npu_arch35()
-+        fast = not arch35 and use_dsv41_fastpath(q_rope)
-+        if (
-+            fast
++        fast = (
++            not arch35
++            and use_dsv41_fastpath(q_rope)
 +            and q_rope.ndim == 3
 +            and q_rope.shape[0] > 0
 +            and rope_dim == 64
@@ -1273,14 +1314,15 @@ index 15bf0c7..96e8a0c 100644
 +                    and kv_rope.dtype == q_rope.dtype
 +                )
 +            )
-+        ):
++        )
++        if fast and not _CANN_OPS:
 +            _rotate_tail_(q_rope, cos4, sin4, qk_nope_dim)
 +            if kv_rope is not None:
 +                _rotate_tail_(kv_rope, cos4, sin4, qk_nope_dim)
 +            return
          from sgl_kernel_npu.operators.rope import inplace_partial_rotary_mul
- 
-+        options = {"impl": "auto" if arch35 else "torch_native"}
+
++        options = {"impl": "auto" if arch35 or fast else "torch_native"}
 +
          inplace_partial_rotary_mul(
              q_rope.unsqueeze(1),
@@ -1292,14 +1334,121 @@ index 15bf0c7..96e8a0c 100644
          )
          if kv_rope is not None:
              if kv_rope.dim() == 3:
-@@ -180,6 +224,7 @@ class Dsv4NpuRoPE:
+@@ -180,6 +228,7 @@ class Dsv4NpuRoPE:
                  sin4,
                  rotary_mode="interleave",
                  partial_slice=[qk_nope_dim, qk_nope_dim + rope_dim],
 +                **options,
              )
- 
- 
+
+
+diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_weight_update.py b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_weight_update.py
+new file mode 100644
+index 0000000..731c20e
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_weight_update.py
+@@ -0,0 +1,101 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Load one complete local DeepSeek V4.1 expert projection for NPU replay."""
++
++from collections.abc import Callable
++
++import torch
++
++
++def pack_expert_projection(
++    weights: list[tuple[str, torch.Tensor]],
++    layer: int,
++    target: torch.Tensor,
++    parts: tuple[str, ...],
++    local_expert_id: Callable[[int], int],
++) -> torch.Tensor:
++    """Validate every row and reconstruct the engine's local storage order."""
++    rows = [None] * (target.size(0) * len(parts))
++    expected = (target.size(1) // len(parts), target.size(2))
++    for name, tensor in weights:
++        fields = name.split(".")
++        if (
++            len(fields) != 7
++            or fields[:4] != ["layers", str(layer), "mlp", "experts"]
++            or not fields[4].isdigit()
++            or fields[5] not in parts
++            or fields[6] != "weight"
++            or tensor.dtype != target.dtype
++            or tuple(tensor.shape) != expected
++        ):
++            raise ValueError(f"Unexpected V4.1 projection row: {name}, {tensor.shape}")
++        local = local_expert_id(int(fields[4]))
++        slot = local * len(parts) + parts.index(fields[5])
++        if not 0 <= slot < len(rows) or rows[slot] is not None:
++            raise ValueError(f"Duplicate or nonlocal V4.1 projection row: {name}")
++        rows[slot] = tensor
++    if any(row is None for row in rows):
++        raise ValueError(f"Incomplete V4.1 projection at layer {layer}")
++
++    # FlattenedTensorBucket typically supplies consecutive views into one
++    # shared allocation. Other layouts (including up-first) require a copy.
++    first = rows[0]
++    if first.device.type == "cpu" and first.is_shared():
++        offset = first.storage_offset()
++        count = first.numel()
++        base = first.untyped_storage().data_ptr()
++        if all(
++            row.is_contiguous()
++            and row.device == first.device
++            and row.untyped_storage().data_ptr() == base
++            and row.storage_offset() == offset + i * count
++            for i, row in enumerate(rows)
++        ):
++            flat = first.as_strided((count * len(rows),), (1,), storage_offset=offset)
++            return flat.view(target.shape)
++    return torch.stack(rows).view(target.shape)
++
++
++@torch.no_grad()
++def load_expert_projection(model, weights: list[tuple[str, torch.Tensor]]) -> None:
++    """Repack in place to preserve both the memory saver and graph addresses."""
++    import torch_npu
++
++    from sglang.srt.environ import envs
++    from sglang.srt.hardware_backend.npu.utils import NPUACLFormat
++
++    fields = weights[0][0].split(".")
++    if len(fields) != 7 or fields[0] != "layers" or not fields[1].isdigit():
++        raise ValueError(f"Invalid expert update: {weights[0][0]}")
++    layer = int(fields[1])
++    experts = model.model.layers[layer].mlp.experts
++    down = fields[-2] == "down_proj"
++    target = experts.w2_weight if down else experts.w13_weight
++    fmt = torch_npu.get_npu_format(target)
++    is_nd = fmt == NPUACLFormat.ACL_FORMAT_ND
++    if (
++        model.num_fused_shared_experts
++        or experts.moe_tp_size != 1
++        or target.dtype != torch.bfloat16
++        or fmt not in (NPUACLFormat.ACL_FORMAT_FRACTAL_NZ, NPUACLFormat.ACL_FORMAT_ND)
++        or (is_nd and (not target.is_contiguous() or not envs.SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT.get()))
++    ):
++        raise ValueError("V4.1 expert updates require EP-only BF16 ND or NZ weights")
++
++    parts = ("down_proj",) if down else ("gate_proj", "up_proj")
++    if not down and getattr(experts.quant_method, "load_up_proj_weight_first", False):
++        parts = parts[::-1]
++    dense = pack_expert_projection(
++        weights, layer, target, parts, experts._map_global_expert_id_to_local_expert_id
++    )
++    # ND accepts an in-place copy. Partial NZ writes can corrupt the other
++    # projection, so convert the entire local tensor before copying.
++    if is_nd:
++        target.copy_(dense)
++    else:
++        packed = torch_npu.npu_format_cast(
++            dense.to(target.device), NPUACLFormat.ACL_FORMAT_FRACTAL_NZ
++        )
++        target.copy_(packed)
++    targets = getattr(model, "_relax_native_targets", None)
++    if targets is not None:
++        targets.add(target)
 diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/engram.py b/python/sglang/srt/hardware_backend/npu/dsv4/engram.py
 new file mode 100644
 index 0000000000..53df98344a
@@ -1407,7 +1556,7 @@ index 0000000..3297d3b
 +def offload_static_buffers() -> bool:
 +    return _buffers and _arch22()
 diff --git a/python/sglang/srt/hardware_backend/npu/moe/activation.py b/python/sglang/srt/hardware_backend/npu/moe/activation.py
-index 7743d2d..9eb0a9f 100644
+index 7743d2d..ba64ffe 100644
 --- a/python/sglang/srt/hardware_backend/npu/moe/activation.py
 +++ b/python/sglang/srt/hardware_backend/npu/moe/activation.py
 @@ -4,6 +4,7 @@ from typing import Any, Optional, Tuple
@@ -1418,7 +1567,23 @@ index 7743d2d..9eb0a9f 100644
  from sglang.srt.distributed.communication_op import (
      tensor_model_parallel_all_gather,
  )
-@@ -48,6 +49,36 @@ def _clipped_swiglu_quant(
+@@ -24,7 +25,15 @@ class BaseActivation(ABC):
+ # Concrete activation implementations
+ # =============================================================================
+ class NPUSwiglu(BaseActivation):
++    def __init__(self, swiglu_limit: Optional[float] = None):
++        self.swiglu_limit = swiglu_limit
++
+     def _apply_activation(self, hidden_states: torch.Tensor):
++        if self.swiglu_limit is not None:
++            # Match the shared expert: clip the gate and up projections before SiLU.
++            return torch.ops.npu.npu_clipped_swiglu(
++                hidden_states, alpha=1, limit=self.swiglu_limit, bias=0, interleaved=False
++            ), None
+         return torch.ops.npu.npu_swiglu(hidden_states), None
+
+
+@@ -48,6 +57,36 @@ def _clipped_swiglu_quant(
      group_list_type: int = 1,
  ):
      """A3 DSV4 W8A8: clip before SiLU, then quantize each row for GMM2."""
@@ -2669,6 +2834,60 @@ index 4d019af..f569ef7 100644
      def _load_w2(
          self,
          expert_data: torch.Tensor,
+diff --git a/python/sglang/srt/layers/moe/moe_runner/ascend.py b/python/sglang/srt/layers/moe/moe_runner/ascend.py
+index a44f05d..d7c76d2 100644
+--- a/python/sglang/srt/layers/moe/moe_runner/ascend.py
++++ b/python/sglang/srt/layers/moe/moe_runner/ascend.py
+@@ -33,6 +33,7 @@ from sglang.srt.hardware_backend.npu.moe.routing import (
+ )
+ from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+     NPUMXFP8MoEMethod,
++    NPUUnquantMoEMethod,
+     NPUW4A8Int8MoEMethod,
+     NPUW4A8MXFP4MoEMethod,
+     NPUW8A8Int8MoEMethod,
+@@ -146,12 +147,20 @@ class AscendRunnerCore(MoeRunnerCore):
+         super().__init__(config)
+
+         kernel = config.layer.w2_kernel
+-        # A3 W4A8/W8A8 checkpoints retain DSV4's clip-before-SiLU semantics.
+-        # Leave the A5 MX and existing unclipped activation paths unchanged.
++        # A3 DSV4 uses clip-before-SiLU for BF16 as well as W4A8/W8A8.
++        # gemm1_clamp_limit selects a different activation and takes precedence.
++        bf16_swiglu = (
++            isinstance(kernel, NPUUnquantMoEMethod)
++            and config.params_dtype == torch.bfloat16
++            and config.gemm1_clamp_limit is None
++        )
+         swiglu_limit = (
+             config.swiglu_limit
+             if not is_npu_arch35()
+-            and isinstance(kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod))
++            and (
++                bf16_swiglu
++                or isinstance(kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod))
++            )
+             and config.activation == "silu"
+             and config.swiglu_limit is not None
+             and config.swiglu_limit > 0
+@@ -206,6 +215,8 @@ class AscendRunnerCore(MoeRunnerCore):
+                         beta=beta,
+                         linear_beta=config.gemm1_clamp_limit,
+                     )
++            elif bf16_swiglu and swiglu_limit is not None:
++                self.activation = NPUSwiglu(swiglu_limit)
+             else:
+                 self.activation = NPUSwigluDeepEPKernel(
+                     need_quant=is_quant_kernel,
+@@ -238,7 +249,7 @@ class AscendRunnerCore(MoeRunnerCore):
+                             clamp_limit=config.gemm1_clamp_limit
+                         )
+                     else:
+-                        inner = NPUSwiglu()
++                        inner = NPUSwiglu(swiglu_limit)
+                 else:
+                     inner = NPUGeluAndMul()
+
 diff --git a/python/sglang/srt/layers/moe/token_dispatcher/ascend_ops.py b/python/sglang/srt/layers/moe/token_dispatcher/ascend_ops.py
 index aa09b24b74..802c2c3a2a 100644
 --- a/python/sglang/srt/layers/moe/token_dispatcher/ascend_ops.py
@@ -2917,7 +3136,7 @@ index b0a2eb8..e4d75e6 100644
              return None  # Only PP0 owns the caller and its deadline.
          if self._pending is not None:
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-index 75602c0..6a018ae 100644
+index 75602c0..517b613 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
 +++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
 @@ -20,8 +20,8 @@ from typing import (
@@ -3423,10 +3642,15 @@ index 75602c0..6a018ae 100644
  
      def check_weights(self, recv_req: CheckWeightsReqInput):
          try:
-@@ -672,6 +950,16 @@ def _is_later_dp_replica() -> bool:
+@@ -672,15 +962,33 @@ def _is_later_dp_replica() -> bool:
  
  
  def _export_static_state(model):
+-    return dict(
+-        buffers=[
+-            (name, buffer.detach().clone()) for name, buffer in model.named_buffers()
+-        ]
+-    )
 +    if offload_static_buffers():
 +        return dict(
 +            buffers=[
@@ -3437,10 +3661,15 @@ index 75602c0..6a018ae 100644
 +                for name, buffer in model.named_buffers()
 +            ]
 +        )
-     return dict(
-         buffers=[
-             (name, buffer.detach().clone()) for name, buffer in model.named_buffers()
-@@ -682,5 +970,11 @@ def _export_static_state(model):
++    buffers = [
++        (name, buffer.detach().clone()) for name, buffer in model.named_buffers()
++    ]
++    # Finish reading NPU buffers before the memory saver unmaps their storage.
++    if any(buffer.device.type == "npu" for _, buffer in buffers):
++        torch.get_device_module().synchronize()
++    return dict(buffers=buffers)
+
+
  def _import_static_state(model, static_params):
      with torch.inference_mode():
          self_named_buffers = dict(model.named_buffers())
@@ -3606,7 +3835,7 @@ index 75cb780..8a31457 100644
 
  def reserve_rope_cache_for_long_sequences(model, model_config):
 diff --git a/python/sglang/srt/model_executor/model_runner_components/weight_updater.py b/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
-index 66aa46a..5458136 100644
+index 66aa46a..e87d719 100644
 --- a/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
 +++ b/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
 @@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple, Union
@@ -3631,6 +3860,21 @@ index 66aa46a..5458136 100644
  
      def end_weight_update(self: WeightUpdater, *, run_post_load: bool) -> Optional[str]:
          """Finish the session; return why the update is incomplete, or None."""
+@@ -459,8 +467,12 @@ class WeightUpdater:
+         )
+         reconstructed_tensors = bucket.reconstruct_tensors()
+
+-        # Load the reconstructed tensors using the standard method
+-        self.get_model().load_weights(reconstructed_tensors)
++        model = self.get_model()
++        if self.device == "npu" and flattened_tensor.device.type == "cpu":
++            load = getattr(model, "load_npu_weight_bucket", model.load_weights)
++        else:
++            load = model.load_weights
++        load(reconstructed_tensors)
+
+         return True, "Success"
+
 diff --git a/python/sglang/srt/model_loader/weight_utils.py b/python/sglang/srt/model_loader/weight_utils.py
 index e0fa600d04..0d768825df 100644
 --- a/python/sglang/srt/model_loader/weight_utils.py
@@ -3680,7 +3924,7 @@ index c74961feb2..763f55efba 100644
              topk_output = self.topk.empty_topk_output(
                  hidden_states.device,
 diff --git a/python/sglang/srt/models/deepseek_v4.py b/python/sglang/srt/models/deepseek_v4.py
-index 1f665d656d..ac9b4ac59b 100644
+index 1f665d6..8bb2a50 100644
 --- a/python/sglang/srt/models/deepseek_v4.py
 +++ b/python/sglang/srt/models/deepseek_v4.py
 @@ -4845,7 +4845,11 @@ def _is_quark_checkpoint(config: DeepSeekV4Config) -> bool:
@@ -3705,6 +3949,117 @@ index 1f665d656d..ac9b4ac59b 100644
                  )
 
              args = SimpleNamespace(**vars(config), dim=config.hidden_size)
+@@ -5616,7 +5620,22 @@ class DeepseekV4ForCausalLM(
+             time.perf_counter() - tic - compile_secs,
+         )
+
+-    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
++    def load_npu_weight_bucket(self, weights: Iterable[Tuple[str, torch.Tensor]]):
++        """Accept partial online updates without weakening checkpoint validation."""
++        if getattr(self.config, "model_type", None) != "deepseek_v41":
++            return self.load_weights(weights)
++        weights = list(weights)
++        if weights and ".mlp.experts." in weights[0][0]:
++            from sglang.srt.hardware_backend.npu.dsv4.dsv4_weight_update import (
++                load_expert_projection,
++            )
++
++            return load_expert_projection(self, weights)
++        return self.load_weights(weights, partial=True)
++
++    def load_weights(
++        self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False, *, partial=False
++    ):
+         params_dict = dict(self.named_parameters())
+         loaded_params: Set[str] = set()
+
+@@ -5832,6 +5851,8 @@ class DeepseekV4ForCausalLM(
+                             break
+                         else:
+                             if skip_unmaterialized_expert_param:
++                                if partial:
++                                    raise KeyError(f"Unmapped V4.1 expert update: {name}")
+                                 continue
+                             if name.endswith(".bias") and name not in params_dict:
+                                 continue
+@@ -5944,6 +5965,8 @@ class DeepseekV4ForCausalLM(
+                                             )
+                                             break
+                                 if name not in params_dict:
++                                    if partial:
++                                        raise KeyError(f"Unmapped V4.1 update: {name}")
+                                     if not name.startswith("mtp"):
+                                         logger.warning(
+                                             f"{name} not found in params_dict."
+@@ -5975,6 +5998,9 @@ class DeepseekV4ForCausalLM(
+                 "Skipped checkpoint tensors not wired yet: "
+                 + ", ".join(f"{k}={v}" for k, v in sorted(skipped_by_group.items())),
+             )
++        targets = getattr(self, "_relax_native_targets", None)
++        if partial and targets is not None:
++            targets.update(params_dict[name] for name in loaded_params)
+         unloaded_params = params_dict.keys() - loaded_params
+
+         skipped_checking_patterns = [
+@@ -5997,7 +6023,7 @@ class DeepseekV4ForCausalLM(
+                 for skipped_checking_pattern in skipped_checking_patterns
+             )
+         }
+-        if unloaded_params:
++        if unloaded_params and not partial:
+             logger.warning(
+                 f"Some weights are not initialized from checkpoints: {unloaded_params}"
+             )
+diff --git a/python/sglang/srt/models/deepseek_v4_dspark.py b/python/sglang/srt/models/deepseek_v4_dspark.py
+index d66e7db7..b55f59bf 100644
+--- a/python/sglang/srt/models/deepseek_v4_dspark.py
++++ b/python/sglang/srt/models/deepseek_v4_dspark.py
+@@ -673,13 +673,15 @@ class DSparkV4PlatformStage(
+ DSparkV4Stage = DSparkV4CudaStage if _is_cuda else DSparkV4PlatformStage
+
+
++def _uses_stage_local_draft_weights(quant_config: Optional[QuantizationConfig]) -> bool:
++    # Only 910 ModelSlim exports carry QuaRot-aligned, MTP-local vocab weights.
++    # BF16 drafts share the target embedding and head, including online updates.
++    return _is_npu and not is_npu_arch35() and quant_config is not None
++
++
+ class DeepseekV4ForCausalLMDSpark(nn.Module):
+     draft_parallel_spec = DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
+
+-    # ModelSlim NPU checkpoints carry QuaRot-aligned, MTP-local
+-    # embedding/head weights. The native CUDA path keeps the original DSpark
+-    # behavior and shares the target model's vocabulary modules.
+-    uses_own_vocab_modules = _is_npu and not is_npu_arch35()
+     precompile_kernels_after_loading = (
+         DeepseekV4ForCausalLM.precompile_kernels_after_loading
+     )
+@@ -690,7 +692,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
+         hf_config,
+         quant_config,
+     ):
+-        if cls.uses_own_vocab_modules:
++        if _uses_stage_local_draft_weights(quant_config):
+             return (
+                 "NPU DSpark ModelSlim weight loading does not support mapping "
+                 "shared experts into fused expert slots."
+@@ -713,6 +715,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
+         super().__init__()
+         self.config = config
+         self.quant_config = quant_config
++        self.uses_own_vocab_modules = _uses_stage_local_draft_weights(quant_config)
+         self._is_npu_arch22 = is_npu_arch22()
+         self.num_fused_shared_experts = get_num_fused_shared_experts()
+
+@@ -1047,7 +1050,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
+         for name, loaded_weight in weights:
+             mapped = (
+                 remap_dspark_weight_name_npu(name)
+-                if (_is_npu and not is_npu_arch35())
++                if self.uses_own_vocab_modules
+                 else self._remap_dspark_weight_name(name)
+             )
+             if mapped is None:
 diff --git a/python/sglang/srt/models/deepseek_v4_mhc.py b/python/sglang/srt/models/deepseek_v4_mhc.py
 index 65d945a..5b19478 100644
 --- a/python/sglang/srt/models/deepseek_v4_mhc.py
@@ -3724,7 +4079,7 @@ index 65d945a..5b19478 100644
 -    from sgl_kernel_npu.operators.hyper_conn import mhc_pre_dpskv4
 +    if use_dsv41_fastpath(x):
 +        from sglang.srt.hardware_backend.npu.dsv4.dsv4_mhc import pre_a3 as mhc_pre
- 
+
 -    y, post_mix, comb, pre = mhc_pre_dpskv4(
 +        options = {}
 +    else:
@@ -3744,6 +4099,21 @@ index 65d945a..5b19478 100644
      )
      state.stats = (pre, post_mix, comb)
      return hc.norm(y)
+diff --git a/python/sglang/srt/models/deepseek_v4_platform_stage.py b/python/sglang/srt/models/deepseek_v4_platform_stage.py
+index 14993721..2e0f5330 100644
+--- a/python/sglang/srt/models/deepseek_v4_platform_stage.py
++++ b/python/sglang/srt/models/deepseek_v4_platform_stage.py
+@@ -115,7 +115,9 @@ class NonCudaDecoderMixin:
+             return
+         self._next_layer = None
+         if isinstance(next_layer, NonCudaDecoderMixin) and next_layer.engram is None:
+-            self._next_layer = next_layer
++            # The layer list owns this sibling. Registering it here hides its
++            # canonical name from named_parameters() during online updates.
++            object.__setattr__(self, "_next_layer", next_layer)
+
+     def refresh_mhc_norm_weight_cache(self):
+         super().refresh_mhc_norm_weight_cache()
 diff --git a/python/sglang/srt/models/qwen2_moe.py b/python/sglang/srt/models/qwen2_moe.py
 index a947a46..e756668 100644
 --- a/python/sglang/srt/models/qwen2_moe.py
@@ -4062,8 +4432,36 @@ index be37ede..7ab3766 100644
                  if is_cuda() and envs.SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH.get():
                      self._install_draft_l2_prefetch()
              self._draft_worker.init_cuda_graphs(
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_verify.py b/python/sglang/srt/speculative/dspark_components/dspark_verify.py
+index 31ca75e1..60e28b5a 100644
+--- a/python/sglang/srt/speculative/dspark_components/dspark_verify.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_verify.py
+@@ -64,6 +64,7 @@ from sglang.srt.speculative.spec_utils import (
+     sample_simulated_acc_len,
+     simulated_acc_len_generator,
+ )
++from sglang.srt.state_capturer.base import TopkCaptureOutput
+ from sglang.srt.utils import is_npu
+ from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
+
+@@ -106,6 +107,7 @@ def draft_folds_static_commit(
+ class TargetVerifyResult(msgspec.Struct, frozen=True):
+     logits_output: object
+     can_run_cuda_graph: bool
++    routed_experts_output: Optional[TopkCaptureOutput] = None
+
+
+ def candidate_request_length_bound(
+@@ -373,6 +375,7 @@ class TargetVerifyExecutor:
+         return TargetVerifyResult(
+             logits_output=target_out.logits_output,
+             can_run_cuda_graph=target_out.can_run_cuda_graph,
++            routed_experts_output=target_out.routed_experts_output,
+         )
+
+     def commit_hidden(
 diff --git a/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py b/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
-index 2fee407..943904a 100644
+index 2fee4072..2ee35d55 100644
 --- a/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
 +++ b/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
 @@ -748,11 +748,18 @@ class DSparkWorkerV2(BaseSpecWorker):
@@ -4087,6 +4485,15 @@ index 2fee407..943904a 100644
                  self._proposer.attach_draft_sampler(self._draft_sampler)
              deferred_draft_kv = self._deferred_draft_kv
              if deferred_draft_kv is not None:
+@@ -1426,6 +1433,8 @@ class DSparkWorkerV2(BaseSpecWorker):
+             next_draft_input=next_draft_input,
+             speculative_num_draft_tokens=int(self.verify_num_draft_tokens),
+             new_seq_lens=accept.new_seq_lens,
++            # Overlap defers the target's KV-slot route copies to the scheduler.
++            routed_experts_output=target_verify.routed_experts_output,
+         )
+
+     def _sampling_graph_eligible(
 diff --git a/python/sglang/srt/utils/sleep_comm.py b/python/sglang/srt/utils/sleep_comm.py
 new file mode 100644
 index 0000000..a0a83b0

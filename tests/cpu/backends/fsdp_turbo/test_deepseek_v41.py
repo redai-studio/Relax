@@ -14,6 +14,7 @@ from safetensors.torch import save_file
 
 from relax.backends.fsdp_turbo import checkpoint, checkpoint_publication
 from relax.backends.fsdp_turbo.deepseek_v41 import PAD_MULTIPLE, forward_nll
+from relax.backends.fsdp_turbo.deepseek_v41.adapter import _policy_token_log_probs
 from relax.backends.fsdp_turbo.deepseek_v41.weights import Checkpoint
 from relax.backends.fsdp_turbo.model_utils import build_turbo_model, sft_microbatch_loss, sft_microbatch_nll_stats
 from relax.backends.fsdp_turbo.performance_config import PerformanceConfig
@@ -79,7 +80,7 @@ def test_deepseek_v41_rejects_incompatible_kv_cp_before_model_construction(
         build_turbo_model(args, config, SimpleNamespace(model_type="deepseek_v41"))
 
 
-def _write_engram_base(root: Path, tables: torch.nn.ModuleList, offset: int) -> None:
+def _write_engram_base(root: Path, tables: torch.nn.ModuleList, offset: int, *, vision: float | None = None) -> None:
     for name in ("config.json", "tokenizer.json", "tokenizer_config.json", *NATIVE_VISION_FILES):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text("{}")
@@ -87,7 +88,9 @@ def _write_engram_base(root: Path, tables: torch.nn.ModuleList, offset: int) -> 
         f"layers.{i}.engram.embed.weight": torch.cat([table.weight, torch.full_like(table.weight, 7 + i)]) + offset
         for i, table in enumerate(tables)
     }
-    # The header, file size and mtime stay constant when only the table values change.
+    if vision is not None:
+        weights["vision.patch_embed.proj.weight"] = torch.full((1, 3), vision, dtype=torch.bfloat16)
+    # The header, file size and mtime stay constant when only the values change.
     save_file(weights, root / "tables.safetensors")
     os.utime(root / "tables.safetensors", (100, 100))
     index = {"weight_map": dict.fromkeys(weights, "tables.safetensors")}
@@ -122,8 +125,8 @@ def test_deepseek_v41_dcp_keeps_hf_engram_shards_and_restores_adamw(
     for table in model.tables:
         table.weight.requires_grad_(False)
         table.weight._engram_host_offload = True
-    _write_engram_base(base, model.tables, offset=0)
-    _write_engram_base(other, model.tables, offset=1)
+    _write_engram_base(base, model.tables, offset=0, vision=1.0)
+    _write_engram_base(other, model.tables, offset=1, vision=1.0)
 
     param_ids = [id(p) for p in model.parameters()]
     old = torch.optim.AdamW(model.parameters(), lr=0.01)
@@ -133,12 +136,18 @@ def test_deepseek_v41_dcp_keeps_hf_engram_shards_and_restores_adamw(
     expected = model.proj.weight.detach().clone()
     checkpoint.save_checkpoint(args, 4, model, old, PretrainedConfig(), None)
     assert [id(p) for p in old.param_groups[0]["params"]] == param_ids
+    # A policy loaded from this same directory would retain the changed tower even after weight sync.
+    _write_engram_base(base, model.tables, offset=0, vision=2.0)
+    new = torch.optim.AdamW(model.parameters(), lr=0.03)
+    model.proj.weight.detach().zero_()
+    with pytest.raises(ValueError, match="base differs"):
+        checkpoint.load_checkpoint(args, model, new, None, None)
+    assert not new.state and not model.proj.weight.count_nonzero()
+    _write_engram_base(base, model.tables, offset=0, vision=1.0)
     with torch.no_grad():
         # Resume with a different shard owner. Its freshly loaded HF rows must survive the DCP restore.
         for i, table in enumerate(model.tables):
             table.weight.fill_(7 + i)
-        model.proj.weight.zero_()
-    new = torch.optim.AdamW(model.parameters(), lr=0.03)
     args.hf_checkpoint = str(other)
     with pytest.raises(ValueError, match="base differs"):
         checkpoint.load_checkpoint(args, model, new, None, None)
@@ -299,6 +308,26 @@ def test_deepseek_v41_rejects_trainable_host_engram_even_without_a_checkpoint(lo
     args = SimpleNamespace(load=load, save=None)
     with pytest.raises(ValueError, match="freeze-params"), checkpoint.capture_engram_checkpoint(args, model):
         pytest.fail("A trainable host table must be rejected before loading weights")
+
+
+def test_deepseek_v41_policy_log_probs_shift_targets_and_mask_gradients() -> None:
+    # Sequence two ends after the first prediction. A shift after masking the
+    # source positions would score a padding token in both rows.
+    ids = torch.tensor([[1, 0, 2, 1, 0], [0, 2, 0, 0, 0]])
+    mask = torch.tensor([[1, 1, 1, 1, 0], [1, 1, 0, 0, 0]])
+    logits = torch.arange(30, dtype=torch.float32).remainder(5).reshape(2, 5, 3).requires_grad_()
+    scores = _policy_token_log_probs(logits, ids, mask, None, temperature=0.5)
+
+    expected = torch.zeros(2, 4)
+    grad = torch.zeros_like(logits)
+    for row, pos, label in [(0, 0, 0), (0, 1, 2), (0, 2, 1), (1, 0, 2)]:
+        probs = (logits.detach()[row, pos] * 2).softmax(-1)
+        expected[row, pos] = probs[label].log()
+        grad[row, pos] = -2 * probs
+        grad[row, pos, label] += 2
+    torch.testing.assert_close(scores, expected)
+    scores.sum().backward()
+    torch.testing.assert_close(logits.grad, grad)
 
 
 class _NativeHead(torch.nn.Module):

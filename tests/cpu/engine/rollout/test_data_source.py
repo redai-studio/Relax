@@ -13,6 +13,7 @@ import os
 import sys
 import tempfile
 from argparse import Namespace
+from pathlib import Path
 from types import ModuleType
 from unittest.mock import MagicMock
 
@@ -94,18 +95,16 @@ class TestDataSourceIntegration:
         assert source.spec_generations == [record]
         assert source.spec_info.spec_accept_token_num == 1
 
-    @pytest.mark.parametrize("streaming", [False, True])
-    def test_cursor_identity_checks_data_and_order_before_restoring(self, tmp_path, data_source_module, streaming):
-        from relax.engine.rollout.base_types import DatasetStateMismatchError
-
+    @pytest.fixture(params=[False, True], ids=["eager", "streaming"])
+    def cursor_args(self, tmp_path: Path, request: pytest.FixtureRequest) -> Namespace:
         manifest = tmp_path / "prompts.jsonl"
         manifest.write_text("".join(json.dumps({"text": x}) + "\n" for x in ("A", "B", "C", "D")))
-        args = Namespace(
+        return Namespace(
             prompt_data=str(manifest),
             rollout_global_dataset=True,
             hf_checkpoint=None,
             dump_details=None,
-            use_streaming_dataset=streaming,
+            use_streaming_dataset=request.param,
             rollout_max_prompt_len=None,
             input_key="text",
             multimodal_keys=None,
@@ -130,6 +129,38 @@ class TestDataSourceIntegration:
             prefetch_max_cached=256,
             prefetch_num_workers=1,
         )
+
+    def test_turbo_step_resumes_matching_rollout_cursor(
+        self, tmp_path: Path, data_source_module, cursor_args: Namespace
+    ) -> None:
+        cursor_args.train_backend = "fsdp_turbo"
+        original = data_source_module.RolloutDataSource(cursor_args)
+        original.get_samples(2)
+        original.save(9)
+        expected = original.get_samples(1)[0][0]
+        original.save(19)
+
+        step = tmp_path / "9"
+        step.mkdir()
+        (step / ".metadata").touch()
+        (step / "latest_checkpointed_iteration.txt").write_text("9")
+        alias = tmp_path / "selected"
+        alias.symlink_to(step, target_is_directory=True)
+        cursor_args.save = str(tmp_path / "new")
+        for source in (step, alias):
+            cursor_args.load = str(source)
+            restored = data_source_module.RolloutDataSource(cursor_args)
+            restored.load(9)
+            sample = restored.get_samples(1)[0][0]
+            assert (sample.prompt, sample.group_index, sample.index) == (expected.prompt, 2, 4)
+
+    def test_cursor_identity_checks_data_and_order_before_restoring(
+        self, data_source_module, cursor_args: Namespace
+    ) -> None:
+        from relax.engine.rollout.base_types import DatasetStateMismatchError
+
+        args = cursor_args
+        manifest = Path(args.prompt_data)
         original = data_source_module.RolloutDataSource(args)
         original.get_samples(1)
         original.save(0)

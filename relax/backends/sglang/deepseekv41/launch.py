@@ -79,10 +79,20 @@ def configure_weight_reload(
 def configure_policy(args: argparse.Namespace, kwargs: dict) -> None:
     validate_bf16_checkpoint = load_model_assets("deepseekv41", "checkpoint").validate_bf16_checkpoint
 
-    is_v41 = validate_bf16_checkpoint(args.hf_checkpoint)
+    actor_is_v41 = validate_bf16_checkpoint(args.hf_checkpoint)
     if kwargs["model_path"] != args.hf_checkpoint:
-        is_v41 = validate_bf16_checkpoint(kwargs["model_path"], require_v41=is_v41)
-    if not is_v41:
+        if not validate_bf16_checkpoint(kwargs["model_path"], require_v41=actor_is_v41):
+            return
+        # Turbo skips frozen weights even on the first sync. An unresolved Actor URI cannot prove a shared base.
+        if (
+            getattr(args, "train_backend", None) == "fsdp_turbo"
+            and not args.debug_rollout_only
+            and (not actor_is_v41 or os.path.realpath(kwargs["model_path"]) != os.path.realpath(args.hf_checkpoint))
+        ):
+            raise ValueError(
+                "DeepSeek V4.1 FSDPTurbo rollout must load the same frozen base directory as --hf-checkpoint."
+            )
+    elif not actor_is_v41:
         return
 
     if kwargs.get("dtype") not in (None, "auto", "bfloat16"):
