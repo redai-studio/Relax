@@ -1146,6 +1146,9 @@ def _alloc_hixl_huge_pages(shape: tuple[int, int], device: torch.device) -> torc
     # aclrtMemMallocPolicy in acl_rt.h. PyACL takes the numeric value.
     acl_mem_malloc_huge_only = 1
     with torch.npu.device(device):
+        # ACL and HCCL cannot reuse PyTorch's idle blocks from the native verification pass.
+        # Return them once when each persistent staging buffer is created.
+        torch.npu.empty_cache()
         ptr, status = acl.rt.malloc(size, acl_mem_malloc_huge_only)
         if status:
             raise RuntimeError(f"HIXL could not allocate {size} bytes of huge pages on {device}: status={status}")

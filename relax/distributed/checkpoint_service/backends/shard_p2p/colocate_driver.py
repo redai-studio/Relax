@@ -57,7 +57,7 @@ from .staging import (
     run_sender_slots_gpu,
 )
 from .topology import EndpointIdentity
-from .transport import _pick_free_tcp_port, _resolve_hixl_host_ip
+from .transport import _pick_free_tcp_port, _resolve_hixl_host_ip, hixl_fabric_mem_disabled
 
 
 logger = get_logger(__name__)
@@ -915,6 +915,7 @@ class ShardP2PDriver:
                     enable_replica_allgather=enable_replica_allgather,
                     enable_host_ipc_relay=use_host_relay,
                     enable_replica_collective=use_replica_collective,
+                    prefer_remote_replica=eff_transport == "hixl" and hixl_fabric_mem_disabled(),
                     collective_bucket_bytes=eff_coll_bucket,
                     rejected_logical_params=rejected_logical_params,
                     min_lane_bytes=min_lane_bytes,

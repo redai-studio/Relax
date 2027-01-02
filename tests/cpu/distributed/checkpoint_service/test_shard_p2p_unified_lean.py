@@ -20,6 +20,7 @@ from relax.backends.sglang import shard_p2p_loader as ldr
 from relax.backends.sglang.tp_shard_adapters import target_parameter
 from relax.backends.sglang.tp_shard_layout import is_npu_fractal_nz
 from relax.distributed.checkpoint_service.backends.shard_p2p import colocate_driver as cd
+from relax.distributed.checkpoint_service.backends.shard_p2p import common
 from relax.distributed.checkpoint_service.backends.shard_p2p import fsdp_turbo_source as fsrc
 from relax.distributed.checkpoint_service.backends.shard_p2p import protocol as proto
 from relax.distributed.checkpoint_service.backends.shard_p2p import schedule as sc
@@ -40,7 +41,7 @@ class _FakeHixlEngine:
         self.registered: dict[int, tuple[int, int]] = {}
         self.connected: set[str] = set()
         self.xfers: dict[int, tuple[str, list[Any]]] = {}
-        self.notifies_sent: list[tuple[str, str, str]] = []
+        self.notifies_sent: list[tuple[str, str, str, int]] = []
         self.notifies_inbox: list[Any] = []
         self.finalized = False
 
@@ -77,8 +78,8 @@ class _FakeHixlEngine:
         seq = self.mod.status_script.get(req_id)
         return self.mod.SUCCESS, (seq.pop(0) if seq else self.mod.TransferStatus.COMPLETED)
 
-    def send_notify(self, peer_name: str, desc: Any, _timeout_ms: int) -> int:
-        self.notifies_sent.append((peer_name, desc.name, desc.notify_msg))
+    def send_notify(self, peer_name: str, desc: Any, timeout_ms: int) -> int:
+        self.notifies_sent.append((peer_name, desc.name, desc.notify_msg, timeout_ms))
         return self.mod.SUCCESS
 
     def get_notifies(self) -> tuple[int, list[Any]]:
@@ -142,6 +143,27 @@ def _load_weight_update():
 # 1. Transport (HIXL FabricMem + NIXL)
 
 
+def test_worker_identity_matches_remapped_npu_with_zero_uuid(monkeypatch: pytest.MonkeyPatch) -> None:
+    boot = "a2e87921-6bec-42da-8422-aa3b14f042c6"
+    monkeypatch.setattr(common, "Path", lambda _: SimpleNamespace(read_text=lambda: boot))
+    device = SimpleNamespace(type="npu", index=0)
+    props = SimpleNamespace(uuid="00000000-0000-0000-0000-000000000000")
+    npu = SimpleNamespace(current_device=lambda: device.index, get_device_properties=lambda _: props)
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    rt = SimpleNamespace(get_phy_dev_id_by_logic_dev_id=lambda i: (i + 4, 0))
+    monkeypatch.setitem(sys.modules, "acl", SimpleNamespace(rt=rt))
+    remapped = common.worker_identity("actor", device)
+    rt.get_phy_dev_id_by_logic_dev_id = lambda i: (i, 0)
+    other = common.worker_identity("rollout", device)
+    device.index = 4
+    same = common.worker_identity("rollout", device)
+    assert remapped["gpu_uuid"] == same["gpu_uuid"] != other["gpu_uuid"]
+
+    rt.get_phy_dev_id_by_logic_dev_id = lambda _: (0, 107001)
+    with pytest.raises(RuntimeError, match="107001"):
+        common.worker_identity("rollout", device)
+
+
 def test_transport_hixl_fabric_mem_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
     # The runtime exposes FabricMem even on drivers where importing a device handle will fail.
     device = SimpleNamespace(type="npu", index=0)
@@ -193,7 +215,11 @@ def test_transport_hixl_and_nixl_lifecycle() -> None:
     mod.status_script[hdl.req_id] = [mod.TransferStatus.WAITING, mod.TransferStatus.COMPLETED]
     assert tx.check_xfer_state(hdl, remaining_ms=500) == "PROC"
     assert tx.check_xfer_state(hdl, remaining_ms=500) == "DONE"
-    assert eng.notifies_sent == [("192.0.2.2:15000", tx.agent_name, "dead")]
+    tx.send_notif(1, b"ack", remaining_ms=85_000)
+    assert eng.notifies_sent == [
+        ("192.0.2.2:15000", tx.agent_name, "dead", 500),
+        ("192.0.2.3:15001", tx.agent_name, "61636b", 85_000),
+    ]
 
     eng.notifies_inbox.append(mod.NotifyDesc("192.0.2.2:15000", "beef"))
     assert tx.get_new_notifs() == {"192.0.2.2:15000": [b"\xbe\xef"]}
@@ -435,6 +461,49 @@ def test_replica_collective_schedule_codec_and_cpu_sim() -> None:
     for ep in rollouts:
         for lay in range(n_layers):
             assert torch.equal(rollout_w[ep.rank][f"s.l{lay}"], full_w[lay][ep.tp_rank * 8 : (ep.tp_rank + 1) * 8])
+
+
+def test_replica_collective_delivers_sharded_and_replicated_weights_without_device_ipc() -> None:
+    # Two colocated hosts each hold a unique row and a copy of the bias. Neither
+    # can open the local actor's IPC buffer. Each rollout must get both weights.
+    actors = [_ep(i, f"host{i}", 0) for i in range(2)]
+    rollouts = [_ep(i, f"host{i}", 0, replica_id=i) for i in range(2)]
+    bias = TensorRegion(MatrixShard((0, 0), (1, 4)), 4, 4, 0)
+    full = TensorRegion(MatrixShard((0, 0), (2, 4)), 4, 4, 0)
+    sources, targets = [], []
+    weights = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    biases = torch.tensor([[9.0, 8.0, 7.0, 6.0]])
+    actor, rollout = {}, {}
+    for i in range(2):
+        row = TensorRegion(MatrixShard((i, 0), (1, 4)), 4, 4, 0)
+        sources.append(sc.SourceRegionSpec(i, "w", "w", row, "torch.float32"))
+        sources.append(sc.SourceRegionSpec(i, "b", "b", bias, "torch.float32"))
+        targets.append(sc.TargetRegionSpec(i, "w", "w", full, "torch.float32", 32))
+        targets.append(sc.TargetRegionSpec(i, "b", "b", bias, "torch.float32", 16))
+        actor[i] = {"w": weights[i : i + 1].clone(), "b": biases.clone()}
+        rollout[i] = {"w": torch.full_like(weights, -1), "b": torch.full_like(biases, -1)}
+    schedule = sc.build_slot_schedule(
+        actors,
+        rollouts,
+        sources,
+        targets,
+        slot_bytes=4096,
+        enable_host_ipc_relay=False,
+        enable_replica_collective=True,
+        prefer_remote_replica=True,
+    )
+    assert schedule.total_local_bytes == 0
+    assert schedule.total_remote_bytes == 48
+    st.execute_schedule_cpu_sim(
+        schedule.slots_by_src,
+        actor,
+        rollout,
+        slot_bytes=4096,
+        replica_collective_groups=schedule.replica_collective_groups,
+    )
+    for replica in rollout.values():
+        assert torch.equal(replica["w"], weights)
+        assert torch.equal(replica["b"], biases)
 
 
 # ---------------------------------------------------------------------------

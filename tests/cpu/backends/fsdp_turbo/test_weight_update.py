@@ -18,6 +18,8 @@ accumulator. The expert stream's coverage partition has its own suite in
 
 from __future__ import annotations
 
+from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -73,6 +75,42 @@ def test_dense_stream_keeps_integer_params_at_their_dtype():
     chunks = _chunks(params, 1024, target_dtype=torch.bfloat16)
 
     assert chunks[0][0][1].dtype == torch.int64
+
+
+def _check_tiled_dense_gather(rank: int, rendezvous: str) -> None:
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import DeviceMesh
+    from torch.distributed.tensor import DTensor, Shard
+    from torch.distributed.tensor.debug import CommDebugMode
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=60))
+    try:
+        expected = torch.arange(35, dtype=torch.float32).reshape(5, 7) / 37
+        shard = DTensor.from_local(
+            expected.chunk(2)[rank].contiguous(),
+            DeviceMesh("cpu", [0, 1]),
+            [Shard(0)],
+            shape=expected.shape,
+            stride=expected.stride(),
+            run_check=False,
+        )
+        with CommDebugMode() as comm:
+            chunks = list(
+                wu._iter_weight_chunks(
+                    lambda: [("model.embed.weight", shard)], 64, torch.device("cpu"), gather_large_to_host=True
+                )
+            )
+        # Gathering 140 bytes with a 64-byte cap requires at least three transfers.
+        assert comm.get_total_counts() >= 3
+        [[(name, result)]] = chunks
+        assert name == "embed.weight"
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_dense_stream_tiles_uneven_row_shards_into_one_host_weight(tmp_path: Path) -> None:
+    torch.multiprocessing.spawn(_check_tiled_dense_gather, args=((tmp_path / "dense").as_uri(),), nprocs=2)
 
 
 def test_dense_singleton_can_avoid_a_second_vocab_allocation_before_host_copy() -> None:

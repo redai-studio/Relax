@@ -287,6 +287,28 @@ def _unshard_expert_group(tensor: DTensor) -> torch.Tensor:
     return tensor.redistribute(placements=placements).to_local()
 
 
+def _gather_experts_to_host(tensor: DTensor, info: _ExpertShardInfo) -> torch.Tensor:
+    """Gather bounded groups of local experts into one complete CPU projection."""
+    mesh = tensor.device_mesh
+    local = tensor.to_local()
+    host = torch.empty((info.num_local, *tensor.shape[1:]), dtype=tensor.dtype, device="cpu")
+    # The EFS all-gather and its reordered result can coexist on device.
+    # Each EP rank takes the same slice within its own contiguous expert block.
+    experts_per_tile = max(1, (128 * 1024**2) // host[0].nbytes)
+    for start in range(0, info.num_local, experts_per_tile):
+        part = local[start : start + experts_per_tile]
+        tile = DTensor.from_local(
+            part,
+            mesh,
+            tensor.placements,
+            shape=torch.Size((part.size(0) * mesh.size(info.ep_dim), *tensor.shape[1:])),
+            stride=tensor.stride(),
+            run_check=False,
+        )
+        host[start : start + part.size(0)].copy_(_copy_bucket_to_host(_unshard_expert_group(tile).contiguous()))
+    return host
+
+
 def _query_engine_layouts(engines: Sequence[ActorHandle], group) -> tuple[list[dict], list[dict]]:
     """Fetch every engine's resolved expert layout and server_info, including
     overrides.
@@ -455,6 +477,27 @@ def _v41_export_descriptor(name: str, shape: tuple[int, ...]) -> FSDPTurboExport
     return replace(spec, fallback_only=True)
 
 
+def _gather_rows_to_host(tensor: DTensor, device: torch.device, max_bytes: int) -> torch.Tensor:
+    """Gather a row-sharded matrix by columns without holding the full matrix on device."""
+    rows, cols = tensor.shape
+    width = max(1, max_bytes // (rows * tensor.element_size()))
+    host = torch.empty((rows, cols), dtype=tensor.dtype, device="cpu")
+    # All ranks split the same unsharded dimension, including a short last tile.
+    # Preserve the DTensor placements so uneven row shards retain their padding rules.
+    for offset, part in enumerate(tensor.to_local().split(width, dim=1)):
+        start = offset * width
+        tile = DTensor.from_local(
+            part.to(device=device).contiguous(),
+            tensor.device_mesh,
+            tensor.placements,
+            shape=torch.Size((rows, part.size(1))),
+            stride=(part.size(1), 1),
+            run_check=False,
+        )
+        host[:, start : start + part.size(1)].copy_(_copy_bucket_to_host(tile.full_tensor().contiguous()))
+    return host
+
+
 def _iter_weight_chunks(
     named_params_getter: Callable[[], Iterable[tuple[str, torch.Tensor]]],
     buffer_size_bytes: int,
@@ -463,6 +506,7 @@ def _iter_weight_chunks(
     skip_frozen: bool = False,
     skip_experts: bool = False,
     skip_raw_params: frozenset[str] | None = None,
+    gather_large_to_host: bool = False,
 ):
     """Yield full-tensor chunks bounded by ``buffer_size_bytes``.
 
@@ -502,6 +546,23 @@ def _iter_weight_chunks(
     for name, param, pair_key in candidates:
         tensor = param.detach()
         cast = target_dtype is not None and tensor.is_floating_point() and tensor.dtype != target_dtype
+        if (
+            gather_large_to_host
+            and not cast
+            and pair_key is None
+            and isinstance(tensor, DTensor)
+            and tensor.ndim == 2
+            and tensor.nbytes > buffer_size_bytes
+            and all(p.is_replicate() or p.is_shard(0) for p in tensor.placements)
+        ):
+            # A single V4.1 vocabulary matrix is 2525 MiB in FP32. The CPU SHM
+            # loader needs one complete matrix, but the colocated NPU cannot fit it.
+            if chunk:
+                yield chunk
+                chunk = []
+                chunk_bytes = 0
+            yield [(name, _gather_rows_to_host(tensor, device, min(buffer_size_bytes, 64 * 1024**2)))]
+            continue
         if isinstance(tensor, DTensor):
             local = tensor.to_local()
             if local.device != device or cast:
@@ -609,7 +670,10 @@ def _iter_local_expert_chunks(
             info = _expert_shard_info(tensor)
             if info is None:
                 raise RuntimeError(f"expert parameter {name} lost its EP shard layout during local sync")
-            gathered = _unshard_expert_group(tensor).contiguous()
+            if whole_projection and _SYNC_CPU_SHM and device.type == "npu":
+                gathered = _gather_experts_to_host(tensor, info)
+            else:
+                gathered = _unshard_expert_group(tensor).contiguous()
             expert_rows = ((info.gid_start + expert, expert) for expert in range(info.num_local))
         else:
             # Full-coverage mode: this engine's workers do not each own a
@@ -983,6 +1047,7 @@ class FSDPTurboUpdateWeight:
             skip_frozen=self._skip_frozen_params(),
             skip_experts=skip_experts,
             skip_raw_params=skip_raw_params,
+            gather_large_to_host=self._native_v41 and _SYNC_CPU_SHM and device.type == "npu",
         )
 
     def _skip_frozen_params(self) -> bool:

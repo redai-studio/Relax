@@ -500,7 +500,10 @@ class HixlTransport(_BaseTransport):
     def _send_notify_raw(self, peer_name: str, payload: bytes, remaining_ms: int | None) -> bool:
         if remaining_ms is not None and remaining_ms <= 0:
             raise TimeoutError(f"HIXL send_notify deadline exhausted for {peer_name}")
-        t_ms = 10_000 if remaining_ms is None else min(10_000, int(remaining_ms))
+        # CANN 9.3 uses the same number as microseconds for the control write
+        # and milliseconds for the ACK. Capping a live slot at 10_000 gives
+        # its write only 10 ms. Pass the remaining slot budget without retries.
+        t_ms = 10_000 if remaining_ms is None else min(2**31 - 1, int(remaining_ms))
         return (
             self._engine.send_notify(peer_name, self._hixl.NotifyDesc(self._engine_name, bytes(payload).hex()), t_ms)
             == self._hixl.SUCCESS

@@ -77,21 +77,29 @@ Check the driver on each host with `npu-smi info`. HIXL normally selects FabricM
 
 On a cluster with either affected driver, set `RELAX_SHARD_P2P_HIXL_FABRIC_MEM=0` before launching. The script applies it to both the actor and the rollout engines. Only the HIXL send and receive buffers use dedicated device huge pages. The actor keeps its expandable allocator. Leave the variable unset for automatic selection.
 
-The actor and rollout engine share a device. When using HIXL without FabricMem, give the rollout engine a separate, unused device port through `RELAX_ROLLOUT_EXTRA_ENV_VARS`. The example uses 26666 for the receiver and leaves the actor on the HIXL default of 16666. Test both the initial load and the first policy update on fresh engines before a longer run.
+The actor and rollout engine share a device. When using HIXL without FabricMem, give the rollout engine a separate, unused device port through `RELAX_ROLLOUT_EXTRA_ENV_VARS`. The example uses port 26666 for the receiver and the default port 16666 for the actor. The scheduler prefers a remote replica when possible to avoid local IPC imports. The example uses 64 MiB staging slots, a 192 MiB rollout MoE communication buffer and smaller prefill and cache limits to leave room for HCCL and evaluation on 64 GiB devices. The context length stays at 8,192 and each engine still accepts up to 64 requests. Set `SAVE_DIR` and a fresh `EXP_NAME` as described in [Save and resume](#save-and-resume) to save every ten updates.
 
 ```bash
 # Use this override on drivers that cannot register FabricMem.
 export RELAX_SHARD_P2P_HIXL_FABRIC_MEM=0
-export RELAX_ROLLOUT_EXTRA_ENV_VARS=RELAX_SHARD_P2P_HIXL_LISTEN_PORT=26666
-sync_args=(--use-shard-p2p-weight-sync --shard-p2p-staging-buffer-size 128)
-NUM_STEPS=4 bash "$script" --skip-eval-before-train "${sync_args[@]}" --check-shard-p2p-weight-consistency
+export RELAX_ROLLOUT_EXTRA_ENV_VARS=RELAX_SHARD_P2P_HIXL_LISTEN_PORT=26666,DEEPEP_HCCL_BUFFSIZE=192
+sync_args=(
+    --use-shard-p2p-weight-sync
+    --shard-p2p-staging-buffer-size 64
+    --check-shard-p2p-weight-consistency
+    --sglang-swa-prefix-tails 8
+    --sglang-chunked-prefill-size 4096
+    --sglang-max-prefill-tokens 4096
+    --sglang-max-total-tokens 147456
+)
+SAVE_INTERVAL=10 NUM_STEPS=200 bash "$script" "${sync_args[@]}"
 ```
 
 Shard P2P uses the native loader for parameters that need packing or conversion, including mHC, compressor and normalization weights. The consistency check clears only the parameters written by the native loader. Frozen weights stay at their original checkpoint values.
 
 The script sets `RELAX_SHARD_P2P_HIXL_MAX_ACTIVE_CHANNELS=1` only in rollout workers when Shard P2P is enabled. The engines receive remote writes and broadcast the shards across replicas. Limiting HIXL stream use on the receivers leaves room for decode graphs. Keep the actor setting unset. Each actor can write to multiple peers and needs a transfer slot per peer.
 
-Look for `Shard P2P mode=unified` and `transport=hixl scatter=triton` in the logs. The reported `direct_pct` divides direct bytes by all registered parameter bytes in one replica, including frozen weights. With the consistency check enabled, expect two `consistency_check PASSED` messages with `mismatches=0`. The first compares the initial weights with native loading. The second checks the first updated policy. Exclude both audits and graph capture from steady-state timing. Compare `perf/weight_sync_time` for the full synchronization, including native loading and any consistency checks, and `perf/update_weights_time` for the update including the switch between training and rollout. For the default shared-memory path, omit the Shard P2P flags.
+Look for `Shard P2P mode=unified` and `transport=hixl scatter=triton` in the logs. For this BF16 recipe, the direct path handles 1,027.04 GiB of the weights updated per replica and the native loader handles 1.39 GiB, giving 99.865% direct coverage by logical update bytes. The logged `direct_pct` uses all registered parameter bytes in one replica as its denominator, including frozen and replicated weights. With the consistency check enabled, expect two `consistency_check PASSED` messages with `mismatches=0`. The first compares the initial weights with native loading. The second checks the first updated policy. During the native comparison, the actor gathers large FP32 matrices in column tiles and BF16 expert projections in small groups of experts. It reassembles the complete tensors on the CPU, leaving the HIXL buffers in place. Exclude both audits and graph capture from steady-state timing. Compare `perf/weight_sync_time` for the full synchronization, including native loading and any consistency checks, and `perf/update_weights_time` for the update including the switch between training and rollout. For the default shared-memory path, omit the Shard P2P flags.
 
 ### Save and resume
 
