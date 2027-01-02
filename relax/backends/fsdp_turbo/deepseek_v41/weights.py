@@ -102,12 +102,17 @@ class Checkpoint(IndexedSafetensors):
 
 @torch.no_grad()
 def load_weights(
-    model: torch.nn.Module, checkpoint: str, *, engram_digests: dict[tuple[str, int], bytes] | None = None
+    model: torch.nn.Module,
+    checkpoint: str,
+    *,
+    cpu_offload: bool = False,
+    engram_digests: dict[tuple[str, int], bytes] | None = None,
 ) -> None:
     from fsdp_turbo.models.deepseek.deepseek_v41 import initialize_deepseek_v41_model
     from fsdp_turbo.models.deepseek.deepseek_v41.engram.host_offload_engram import host_engram_tables
 
-    initialize_deepseek_v41_model(model, device=torch.accelerator.current_accelerator(), initialize_weights=False)
+    device = torch.device("cpu") if cpu_offload else torch.accelerator.current_accelerator()
+    initialize_deepseek_v41_model(model, device=device, initialize_weights=False)
     tables = {id(table.weight): table for table in host_engram_tables(model)}
     with Checkpoint(Path(checkpoint)) as reader:
         for key, param in model.named_parameters():

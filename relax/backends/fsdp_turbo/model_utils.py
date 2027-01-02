@@ -3313,7 +3313,12 @@ def build_turbo_model(args: Namespace, turbo_config, hf_config, *, tokenizer: An
         _apply_param_freeze(model, args)
         turbo = FSDPTurbo(config=turbo_config, model=model)
         with capture_engram_checkpoint(args, turbo.model) as digests:
-            load_weights(turbo.model, args.hf_checkpoint, engram_digests=digests)
+            load_weights(
+                turbo.model,
+                args.hf_checkpoint,
+                cpu_offload=turbo_config.distributed.fsdp_plan.cpu_offload,
+                engram_digests=digests,
+            )
         # Count supervised targets on CPU. The native forward transfers only the current microbatch.
         set_sft_model_options(
             turbo.model,
