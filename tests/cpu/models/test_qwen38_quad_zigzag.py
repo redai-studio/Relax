@@ -1,12 +1,17 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import traceback
+from contextlib import suppress
 from datetime import timedelta
+from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
 import torch.distributed as dist
+import torch.multiprocessing as mp
 
 
 def _oracle(width, size, rank):
@@ -103,21 +108,17 @@ def _check_ple(group, widths, cu, rows):
                 torch.testing.assert_close(local.grad, hidden.grad[rows], rtol=1e-5, atol=1e-6)
 
 
-def _worker(rank, size, store):
+def _check_group(group: dist.ProcessGroup, failure: Path) -> None:
     from megatron.core.context_parallel_layout import routes
     from megatron.core.ssm import mamba_context_parallel as mamba
     from megatron.core.ssm.gated_delta_net import common
     from megatron.core.transformer import multi_token_prediction as mtp
 
-    from relax.models.qwen3_8 import quad_zigzag
     from relax.models.qwen3_8.ops.qsa_cute.collectives import gather_sequence
     from relax.models.qwen3_8.ops.qsa_cute.triton_qsa_select import qsa_cp_layout_static
 
-    torch.set_num_threads(1)
-    dist.init_process_group("gloo", init_method=store, world_size=size, rank=rank, timeout=timedelta(seconds=75))
+    size, rank = group.size(), group.rank()
     try:
-        quad_zigzag.install()
-        group = dist.group.WORLD
         widths = [2 * size, 6 * size, 38 * size]
         cu = torch.tensor([0, widths[0], sum(widths[:2]), sum(widths)], dtype=torch.int32)
         parts = [_oracle(w, size, rank) + a for w, a in zip(widths, cu.tolist(), strict=False)]
@@ -146,7 +147,7 @@ def _worker(rank, size, store):
             torch.testing.assert_close(local.grad, dense.grad[rows])
 
         all_rows = [torch.empty_like(rows) for _ in range(size)]
-        dist.all_gather(all_rows, rows)
+        dist.all_gather(all_rows, rows, group=group)
         idx, inv = common._build_thd_cp_a2a_perm(cu, size, len(full))
         rank_major = torch.cat(all_rows).double().requires_grad_()
         sequential = rank_major[idx]
@@ -167,13 +168,56 @@ def _worker(rank, size, store):
             assert torch.equal(rolled[0], reference[rows])
 
         _check_ple(group, widths, cu, rows)
+    except Exception:
+        # Record the first error before teardown can break a peer's collective.
+        with suppress(FileExistsError), failure.open("x", encoding="utf-8") as report:
+            report.write(f"Quad ZigZag failed at CP={size} on rank {rank}\n")
+            traceback.print_exc(file=report)
+        raise
+
+
+def _worker(rank: int, size: int, store: str, failure: Path) -> None:
+    from relax.models.qwen3_8 import quad_zigzag
+
+    torch.set_num_threads(1)
+    timeout = timedelta(seconds=75)
+    dist.init_process_group("gloo", init_method=store, world_size=size, rank=rank, timeout=timeout)
+    try:
+        quad_zigzag.install()
+        _check_group(dist.group.WORLD, failure)
+        # Gloo's differentiable all-gather can use global scatter sources starting at 0.
+        for cp in (4, 2):
+            group = dist.new_group(list(range(cp)), timeout=timeout)
+            if rank < cp:
+                try:
+                    _check_group(group, failure)
+                finally:
+                    dist.destroy_process_group(group)
+            dist.barrier(group=dist.group.WORLD)
     finally:
         dist.destroy_process_group()
+        assert not dist.is_initialized()
 
 
-@pytest.mark.parametrize("size", [2, 4, 8])
-def test_gloo_gdn_mtp_and_ple(size, tmp_path, monkeypatch):
+def test_gloo_gdn_mtp_and_ple(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("RELAX_QWEN38_CP_QUAD_ZIGZAG", "1")
     monkeypatch.setenv("QWEN38_PLE_INPUT_HALO_CP", "1")
+    size = 8
+    failure = tmp_path / "first-failure.txt"
+    deadline = monotonic() + 180
     # A pytest worker may have already initialized autograd threads that are unsafe to fork.
-    torch.multiprocessing.spawn(_worker, args=(size, (tmp_path / "store").as_uri()), nprocs=size)
+    workers = mp.spawn(_worker, args=(size, (tmp_path / "store").as_uri(), failure), nprocs=size, join=False)
+    try:
+        while not workers.join(timeout=max(0, deadline - monotonic()), grace_period=2):
+            if monotonic() >= deadline:
+                raise TimeoutError("Quad ZigZag Gloo workers timed out")
+    except (mp.ProcessRaisedException, mp.ProcessExitedException, TimeoutError) as exc:
+        if failure.is_file():
+            raise RuntimeError(failure.read_text(encoding="utf-8")) from exc
+        raise
+    finally:
+        for worker in workers.processes:
+            if worker.is_alive():
+                worker.kill()
+        for worker in workers.processes:
+            worker.join(timeout=2)
