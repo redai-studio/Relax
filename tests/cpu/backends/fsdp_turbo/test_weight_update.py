@@ -19,13 +19,17 @@ accumulator. The expert stream's coverage partition has its own suite in
 from __future__ import annotations
 
 from datetime import timedelta
-from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
 
 from relax.backends.fsdp_turbo import weight_update as wu
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _param(name: str, tensor: torch.Tensor, requires_grad: bool = True):
