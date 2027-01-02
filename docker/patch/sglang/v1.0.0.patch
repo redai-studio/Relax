@@ -1581,6 +1581,139 @@ index 643cb93..9be4a48 100644
          FUSE_GATING=gating is not None,
 +        **_gdn_gate_flags(a),
          BLOCK_GATE_HEADS=triton.next_power_of_2(num_v_heads),
+diff --git a/python/sglang/kernels/ops/elementwise/qwen4_gate.py b/python/sglang/kernels/ops/elementwise/qwen4_gate.py
+index 362a121..e7a1c73 100644
+--- a/python/sglang/kernels/ops/elementwise/qwen4_gate.py
++++ b/python/sglang/kernels/ops/elementwise/qwen4_gate.py
+@@ -5,2 +5,3 @@ import triton
+ import triton.language as tl
++from triton.language.extra import libdevice
+
+@@ -8,4 +9,3 @@ from sglang.kernels.numerics import round_bf16_to_fp32
+
+-_QWEN4_HC_COUNT = 4
+-_QWEN4_HIDDEN_SIZE = 2560
++_QWEN4_MAX_HIDDEN_SIZE = 8192
+
+@@ -22,3 +22,3 @@ def _qwen4_gate_value_kernel(
+ ):
+-    token_group = tl.program_id(0)
++    token_group = tl.program_id(0).to(tl.int64)
+     token = token_group // HC_COUNT
+@@ -44,3 +44,3 @@ def _qwen4_gate_value_kernel(
+ def can_fuse_qwen4_gate_value(gate: torch.Tensor, value: torch.Tensor) -> bool:
+-    """Return whether inputs match Qwen4's fixed BF16 gate/value contract."""
++    """Return whether inputs match Qwen4's BF16 gate/value contract."""
+
+@@ -50,7 +50,10 @@ def can_fuse_qwen4_gate_value(gate: torch.Tensor, value: torch.Tensor) -> bool:
+         and gate.dim() == 3
+-        and gate.shape[1:] == (_QWEN4_HC_COUNT, 1)
++        and gate.shape[1] > 0
++        and gate.shape[2] == 1
+         and gate.is_contiguous()
+-        and value.is_cuda
++        and value.device == gate.device
+         and value.dtype == gate.dtype
+-        and value.shape == (gate.shape[0], _QWEN4_HIDDEN_SIZE)
++        and value.ndim == 2
++        and value.shape[0] == gate.shape[0]
++        and 0 < value.shape[1] <= _QWEN4_MAX_HIDDEN_SIZE
+         and value.is_contiguous()
+@@ -64,9 +67,7 @@ def fused_qwen4_gate_value(gate: torch.Tensor, value: torch.Tensor) -> torch.Ten
+         raise ValueError("unsupported input for fused Qwen4 PLE gate/value")
+-    output = torch.empty(
+-        (gate.shape[0], _QWEN4_HC_COUNT, _QWEN4_HIDDEN_SIZE),
+-        dtype=value.dtype,
+-        device=value.device,
+-    )
+-    if gate.shape[0]:
+-        _qwen4_gate_value_kernel[(gate.shape[0] * _QWEN4_HC_COUNT,)](
++    tokens, hc_count, _ = gate.shape
++    hidden_size = value.shape[-1]
++    output = value.new_empty((tokens, hc_count, hidden_size))
++    if tokens:
++        _qwen4_gate_value_kernel[(tokens * hc_count,)](
+             gate,
+@@ -74,7 +75,7 @@ def fused_qwen4_gate_value(gate: torch.Tensor, value: torch.Tensor) -> torch.Ten
+             output,
+-            gate.shape[0],
+-            HC_COUNT=_QWEN4_HC_COUNT,
+-            HIDDEN_SIZE=_QWEN4_HIDDEN_SIZE,
+-            BLOCK_SIZE=4096,
+-            num_warps=8,
++            tokens,
++            HC_COUNT=hc_count,
++            HIDDEN_SIZE=hidden_size,
++            BLOCK_SIZE=triton.next_power_of_2(hidden_size),
++            num_warps=4,
+         )
+@@ -92,4 +93,5 @@ def _qwen4_gate_reduce_kernel(
+     BLOCK_SIZE: tl.constexpr,
++    FP32_GATE: tl.constexpr,
+ ):
+-    group = tl.program_id(0)
++    group = tl.program_id(0).to(tl.int64)
+     hidden = tl.arange(0, BLOCK_SIZE)
+@@ -100,9 +102,17 @@ def _qwen4_gate_reduce_kernel(
+     )
+-    product = round_bf16_to_fp32(key * query)
+-    gate = round_bf16_to_fp32(tl.sum(product, 0))
+-    gate = round_bf16_to_fp32(gate * (HIDDEN_SIZE**-0.5))
+-    magnitude = round_bf16_to_fp32(tl.maximum(tl.abs(gate), 1.0e-6))
+-    root = round_bf16_to_fp32(tl.sqrt(magnitude))
++    if FP32_GATE:
++        # Megatron rounds only the final gated value to BF16.
++        gate = tl.sum(key * query, 0) * (HIDDEN_SIZE**-0.5)
++        root = tl.sqrt_rn(tl.maximum(tl.abs(gate), 1.0e-6))
++    else:
++        product = round_bf16_to_fp32(key * query)
++        gate = round_bf16_to_fp32(tl.sum(product, 0))
++        gate = round_bf16_to_fp32(gate * (HIDDEN_SIZE**-0.5))
++        magnitude = round_bf16_to_fp32(tl.maximum(tl.abs(gate), 1.0e-6))
++        root = round_bf16_to_fp32(tl.sqrt(magnitude))
+     sign = tl.where(gate > 0, 1.0, tl.where(gate < 0, -1.0, 0.0))
+-    activated = round_bf16_to_fp32(tl.sigmoid(round_bf16_to_fp32(root * sign)))
++    if FP32_GATE:
++        activated = tl.div_rn(1.0, 1.0 + libdevice.exp(-root * sign))
++    else:
++        activated = round_bf16_to_fp32(tl.sigmoid(round_bf16_to_fp32(root * sign)))
+     value = tl.load(
+@@ -118,3 +128,4 @@ def can_fuse_qwen4_gate_reduce(key, query, value):
+         and key.ndim == 3
+-        and key.shape[1:] == (_QWEN4_HC_COUNT, _QWEN4_HIDDEN_SIZE)
++        and key.shape[1] > 0
++        and 0 < key.shape[2] <= _QWEN4_MAX_HIDDEN_SIZE
+         and key.is_contiguous()
+@@ -124,3 +135,3 @@ def can_fuse_qwen4_gate_reduce(key, query, value):
+         and query.is_contiguous()
+-        and value.shape == (key.shape[0], _QWEN4_HIDDEN_SIZE)
++        and value.shape == (key.shape[0], key.shape[2])
+         and value.dtype == key.dtype
+@@ -131,8 +142,10 @@ def can_fuse_qwen4_gate_reduce(key, query, value):
+
+-def fused_qwen4_gate_reduce(key, query, value):
++def fused_qwen4_gate_reduce(key, query, value, *, fp32_gate=False):
+     if not can_fuse_qwen4_gate_reduce(key, query, value):
+         raise ValueError("unsupported input for Qwen4 PLE gate reduction")
++    tokens, hc_count, hidden_size = key.shape
+     output = torch.empty_like(key)
+-    if key.shape[0]:
+-        _qwen4_gate_reduce_kernel[(key.shape[0] * _QWEN4_HC_COUNT,)](
++    if tokens:
++        # Keep the same reduction tree for each stream across decode and verify.
++        _qwen4_gate_reduce_kernel[(tokens * hc_count,)](
+             key,
+@@ -141,5 +154,7 @@ def fused_qwen4_gate_reduce(key, query, value):
+             output,
+-            HIDDEN_SIZE=_QWEN4_HIDDEN_SIZE,
+-            HC_COUNT=_QWEN4_HC_COUNT,
+-            BLOCK_SIZE=triton.next_power_of_2(_QWEN4_HIDDEN_SIZE),
++            HIDDEN_SIZE=hidden_size,
++            HC_COUNT=hc_count,
++            BLOCK_SIZE=triton.next_power_of_2(hidden_size),
++            FP32_GATE=fp32_gate,
++            num_warps=4,
+             enable_fp_fusion=False,
 diff --git a/python/sglang/kernels/ops/gemm/hc_fixed_down.py b/python/sglang/kernels/ops/gemm/hc_fixed_down.py
 new file mode 100644
 index 0000000..ff7ca49
@@ -12222,7 +12355,7 @@ index 409f932..c28991c 100644
 +        ).last_hidden_state
 
 diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
-index 2439a1d..e955d88 100644
+index 2439a1d..034da54 100644
 --- a/python/sglang/srt/models/qwen4_exp.py
 +++ b/python/sglang/srt/models/qwen4_exp.py
 @@ -2,4 +2,6 @@
@@ -12253,10 +12386,23 @@ index 2439a1d..e955d88 100644
 -        return True
 +        return not is_layer_skipped(prefix, quant_config.ignored_layers)
      if isinstance(quant_config, ModelOptMixedPrecisionConfig):
-@@ -1567,3 +1573,11 @@ class Qwen4ExpPLELayer(nn.Module):
-         )
+@@ -1562,9 +1568,17 @@ class Qwen4ExpPLELayer(nn.Module):
+
+-        fused_gate_reduce = (
+-            self.ple_embedding.enable_ple_fusion
+-            and batch.mode.is_target_verify()
+-            and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
+-        )
 -        if fused_gate_reduce:
-+        if get_bool_env_var("RELAX_QWEN38_PLE_MCORE_GATE"):
+-            gated_value = fused_qwen4_gate_reduce(key_normed, query_normed, value)
++        fp32_gate = get_bool_env_var("RELAX_QWEN38_PLE_MCORE_GATE")
++        if self.ple_embedding.enable_ple_fusion and can_fuse_qwen4_gate_reduce(
++            key_normed, query_normed, value
++        ):
++            gated_value = fused_qwen4_gate_reduce(
++                key_normed, query_normed, value, fp32_gate=fp32_gate
++            )
++        elif fp32_gate:
 +            gate = (key_normed.float() * query_normed.float()).sum(
 +                dim=-1, keepdim=True
 +            ) / math.sqrt(hidden_size)
@@ -12264,8 +12410,7 @@ index 2439a1d..e955d88 100644
 +            gated_value = (
 +                torch.sigmoid(gate) * value.unsqueeze(-2).float()
 +            ).to(hidden_states.dtype)
-+        elif fused_gate_reduce:
-             gated_value = fused_qwen4_gate_reduce(key_normed, query_normed, value)
+         else:
 @@ -1750,2 +1764,5 @@ def _prepare_decode_moe_comm(mlp):
          return None
 +    if get_bool_env_var("RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT"):
