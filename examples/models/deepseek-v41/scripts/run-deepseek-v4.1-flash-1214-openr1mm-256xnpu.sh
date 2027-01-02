@@ -140,11 +140,10 @@ SGL_ARGS=(
     --sglang-max-total-tokens 196608
     --sglang-mem-fraction-static 0.88
 )
-if [[ -n "${DSPARK_DRAFT_MODEL:-}" ]]; then
-    # The vision checkpoint may omit the three frozen draft stages.
+if [[ "${ENABLE_DSPARK:-1}" == 1 ]]; then
+    # SGLang discovers the frozen draft stages under the policy checkpoint.
     SGL_ARGS+=(
         --sglang-speculative-algorithm DSPARK
-        --sglang-speculative-draft-model-path "$DSPARK_DRAFT_MODEL"
         --sglang-speculative-draft-model-quantization unquant
         --sglang-speculative-draft-attention-backend ascend
         --sglang-speculative-draft-kv-cache-dtype bf16

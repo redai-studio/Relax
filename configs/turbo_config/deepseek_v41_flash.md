@@ -29,12 +29,11 @@ Run the [OpenR1MM recipe](../../examples/models/deepseek-v41/scripts/run-deepsee
 
 Mount the composite 1214 BF16 checkpoint and the OpenR1MM `stratified-eval128-v1` directory at the same paths on all 16 hosts. Both `train.parquet` and `eval.parquet` need `prompt`, `image` and `label` columns. The [reward function](../../examples/models/deepseek-v41/rewards/openr1mm.py) compares the generated answer with `label`. Keep the 128 evaluation prompts out of training.
 
-Set `DSPARK_DRAFT_MODEL` to the BF16 1214 checkpoint containing the three draft stages and Markov head. Use `MODEL_DIR` if it already includes them. To skip scanning unrelated shards, you can supply a directory with just the `mtp.*` shards, a matching safetensors index, and the original configuration and tokenizer. Mount it at the same path on every host. The draft stages stay frozen and share the policy engine's input embedding and output head.
+DSpark is enabled by default. Use the [full multimodal conversion](../../examples/models/deepseek-v41/tools/README.en.md) to create one BF16 checkpoint directory with the policy at its root and the three draft stages and Markov head under `dspark/`. SGLang discovers `dspark/config.json` and loads the draft weights from that directory. The frozen draft stages share the policy engine's input embedding and output head.
 
 ```bash
 cd /root/Relax
 export MODEL_DIR=/path/to/checkpoint DATA_DIR=/path/to/stratified-eval128-v1
-export DSPARK_DRAFT_MODEL=/path/to/1214-bf16-with-draft
 export GLOO_SOCKET_IFNAME="${TRAIN_INTERFACE:?Set TRAIN_INTERFACE}"
 export RAY_JOBS_ADDRESS=http://127.0.0.1:8265
 script=examples/models/deepseek-v41/scripts/run-deepseek-v4.1-flash-1214-openr1mm-256xnpu.sh
@@ -112,11 +111,11 @@ To resume a specific step, set `LOAD_PATH` to the published step directory or a 
 
 Use `RELAX_ROLLOUT_EXTRA_ENV_VARS` for comma-separated `NAME=value` pairs that apply only to inference. Ray runtime settings take precedence over shell settings. The recipe keeps its allocator, garbage collection and operator settings, including `ASCEND_USE_FIA=1` for sliding-window attention. It limits HIXL channels when Shard P2P is enabled.
 
-Use the same dataset, BF16 checkpoint and weight sync settings for both runs. Unset `DSPARK_DRAFT_MODEL` to switch to standard decoding. Both modes use the same parallel layout, 64 requests per engine, 8 and 16 request graphs, a 196,608-token cache limit and a static memory fraction of 0.88.
+Use the same dataset, BF16 checkpoint and weight sync settings for both runs. Set `ENABLE_DSPARK=0` to switch to standard decoding. Both modes use the same parallel layout, 64 requests per engine, 8 and 16 request graphs, a 196,608-token cache limit and a static memory fraction of 0.88.
 
-The recipe enables Sinkhorn V2, MhcPost and InplacePartialRotaryMul on 910C rollout workers. To measure the effect of these operators, keep the decoding mode fixed and rerun with `RELAX_ROLLOUT_EXTRA_ENV_VARS=SGLANG_NPU_DSV41_CANN_OPS=0`. Compare updates 3 and 4 after two warmup updates. Report response throughput and mean response length together. For DSpark, also record the number of output tokens per verification step.
+The recipe enables Sinkhorn V2, MhcPost and InplacePartialRotaryMul on 910C rollout workers. To measure the effect of these operators, keep the decoding mode fixed and append `SGLANG_NPU_DSV41_CANN_OPS=0` to `RELAX_ROLLOUT_EXTRA_ENV_VARS`, preserving any receiver port override. Compare updates 3 and 4 after two warmup updates. Report response throughput and mean response length together. For DSpark, also record the number of output tokens per verification step.
 
 ```bash
 SAVE_DIR= LOAD_PATH= NUM_STEPS=4 bash "$script" --skip-eval-before-train
-SAVE_DIR= LOAD_PATH= NUM_STEPS=4 DSPARK_DRAFT_MODEL= bash "$script" --skip-eval-before-train
+SAVE_DIR= LOAD_PATH= NUM_STEPS=4 ENABLE_DSPARK=0 bash "$script" --skip-eval-before-train
 ```

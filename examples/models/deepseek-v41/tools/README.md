@@ -27,7 +27,9 @@ convert=(python "$TOOLS/convert_to_bf16.py" --model-dir "$SOURCE_1017" --save-di
 "${convert[@]}"
 ```
 
-`--check-only` 检查源分片头部和必需资产，估算输出大小。转换默认保留全部 40 层语言模型、冻结视觉塔、aligner、图像标记、图像路由偏置和图像处理器。FP8 稠密权重和 FP4 路由专家权重反量化为 BF16，冻结的 Engram 嵌入表及其 scale 保留原始字节。训练基座移除用于推测解码的 MTP/DSpark。
+`--check-only` 检查源分片头部和必需资产，估算输出大小。转换默认保留全部 40 层语言模型、冻结视觉塔、aligner、图像标记、图像路由偏置和图像处理器。FP8 稠密权重和 FP4 路由专家权重反量化为 BF16，冻结的 Engram 嵌入表及其 scale 保留原始字节。
+
+完整多模态转换会将官方快照中配置了 `dspark_target_layer_ids` 的 MTP 权重单独转换到输出目录的 `dspark/` 下。主模型的权重索引不包含 MTP。启用 DSpark 时，支持子目录发现的 SGLang 可直接从主模型目录加载草稿模型。纯文本和减层转换跳过草稿模型。
 
 中断后可用相同参数追加 `--resume`。完成时 `conversion.json` 中的 `complete` 为 `true`。两个训练脚本默认读取上面的 `BASE_1017`，自定义目录时设置 `export HF_CKPT="$BASE_1017"`。
 
