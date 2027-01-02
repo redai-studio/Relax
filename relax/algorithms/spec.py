@@ -156,6 +156,12 @@ class AlgorithmSpec:
     only sees a slice of). Those get their own field; do not fold them here.
     """
 
+    policy_token_metric_names: tuple[str, ...] = ()
+    """Names for per-token diagnostics returned after any scalar metrics.
+
+    Each tensor matches ``ppo_kl`` and uses its masked loss reducer.
+    """
+
     def __post_init__(self) -> None:
         """Reject an unsupported enum value while the registry is being built.
 
@@ -179,10 +185,13 @@ class AlgorithmSpec:
                     f"Expected one of {sorted(allowed)}."
                 )
 
-        if any(not name for name in self.policy_scalar_metric_names):
-            raise ValueError(f"AlgorithmSpec({self.name!r}) has an empty policy scalar metric name.")
-        if len(set(self.policy_scalar_metric_names)) != len(self.policy_scalar_metric_names):
-            raise ValueError(f"AlgorithmSpec({self.name!r}) has duplicate policy scalar metric names.")
+        for kind, names in (("scalar", self.policy_scalar_metric_names), ("token", self.policy_token_metric_names)):
+            if any(not name for name in names):
+                raise ValueError(f"AlgorithmSpec({self.name!r}) has an empty policy {kind} metric name.")
+            if len(set(names)) != len(names):
+                raise ValueError(f"AlgorithmSpec({self.name!r}) has duplicate policy {kind} metric names.")
+        if set(self.policy_scalar_metric_names).intersection(self.policy_token_metric_names):
+            raise ValueError(f"AlgorithmSpec({self.name!r}) has overlapping policy scalar and token metric names.")
 
     @property
     def is_group_normalized(self) -> bool:
@@ -261,6 +270,21 @@ ALGORITHM_SPECS: dict[str, AlgorithmSpec] = {
             "ppo_kl_m2_after",
             "m2po_eps_low",
             "m2po_eps_high",
+        ),
+    ),
+    "fipo": AlgorithmSpec(
+        name="fipo",
+        reward_normalizer="group_mean_std",
+        requires_complete_reward_groups=True,
+        advantage_fn="grpo_broadcast",
+        policy_loss_fn="fipo",
+        needs_full_log_probs=True,
+        supports_context_parallel=True,
+        policy_token_metric_names=(
+            "fipo_future_kl_mean",
+            "fipo_influence_weight_mean",
+            "fipo_safety_keep_ratio",
+            "fipo_clipfrac",
         ),
     ),
     "rloo": AlgorithmSpec(

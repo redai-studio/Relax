@@ -21,9 +21,12 @@ def utils_mod(monkeypatch):
     tensordict.TensorDictBase = dict
     misc = ModuleType("relax.utils.misc")
     misc.load_function = Mock(side_effect=AssertionError("Custom callback loader must be configured by the test"))
+    timer = ModuleType("relax.utils.timer")
+    timer.Timer = Mock()
     monkeypatch.setitem(sys.modules, "ray", ModuleType("ray"))
     monkeypatch.setitem(sys.modules, "tensordict", tensordict)
     monkeypatch.setitem(sys.modules, "relax.utils.misc", misc)
+    monkeypatch.setitem(sys.modules, "relax.utils.timer", timer)
 
     # A separate module object keeps the production module cache untouched.
     path = Path(__file__).resolve().parents[3] / "relax/utils/utils.py"
@@ -97,3 +100,25 @@ def test_unknown_estimator_raises_from_the_registry(utils_mod):
     samples = [_Sample(0, 1.0) for _ in range(4)]
     with pytest.raises(KeyError, match="Unknown advantage estimator"):
         utils_mod.post_process_rewards(args, samples)
+
+
+def test_convert_samples_dense_rewards_require_grpo_broadcast(utils_mod: ModuleType) -> None:
+    args = _args(
+        "fipo",
+        custom_convert_samples_to_train_data_path=None,
+        agentic_custom_advantage_path="pkg.mod.advantage",
+        use_rollout_indexer_replay=False,
+        multimodal_keys=None,
+        use_opd=False,
+        debug_train_only=True,
+    )
+    samples = [
+        utils_mod.Sample(index=0, tokens=[1, 2, 3], response_length=2, custom_advantage=[0.5, -0.25]),
+        utils_mod.Sample(index=1, tokens=[1, 4, 5, 6], response_length=3, custom_advantage=0.75),
+    ]
+    data = utils_mod.convert_samples_to_train_data(args, samples)
+    assert data["rewards"] == [[0.5, -0.25], [0.75, 0.75, 0.75]]
+    for estimator in ("ppo", "reinforce_plus_plus", "unknown"):
+        args.advantage_estimator = estimator
+        with pytest.raises(ValueError, match=f"dense rewards are not supported for {estimator!r}"):
+            utils_mod.convert_samples_to_train_data(args, samples)

@@ -328,15 +328,9 @@ Recomputation parameters use native Megatron parameters. For details, refer to M
 | `--use-precision-aware-optimizer` / `--no-use-precision-aware-optimizer` | enabled | disabled | Enable or disable TransformerEngine's precision-aware optimizer |
 | `--store-param-remainders` / `--no-store-param-remainders` | disabled | enabled | Control parameter-remainder storage in the distributed optimizer |
 
-With dynamic FP16 loss scaling (`--loss-scale` omitted), Relax preserves its historical values for omitted options and
-emits one warning listing the applied fallbacks. With a static `--loss-scale`, `--initial-loss-scale` and
-`--min-loss-scale` are inactive, so Relax does not fill, validate, or warn about them; the two boolean optimizer options
-still use their FP16 compatibility fallbacks when omitted. Pass the active options explicitly to silence the warning.
-In dynamic mode, both scale values must be finite and greater than zero, and `--min-loss-scale` must not exceed
-`--initial-loss-scale`. Non-FP16 defaults come directly from Megatron's `OptimizerConfig`.
+With dynamic FP16 loss scaling (`--loss-scale` omitted), Relax preserves its historical values for omitted options and emits one warning listing the applied fallbacks. With a static `--loss-scale`, `--initial-loss-scale` and `--min-loss-scale` are inactive, so Relax does not fill, validate, or warn about them; the two boolean optimizer options still use their FP16 compatibility fallbacks when omitted. Pass the active options explicitly to silence the warning. In dynamic mode, both scale values must be finite and greater than zero, and `--min-loss-scale` must not exceed `--initial-loss-scale`. Non-FP16 defaults come directly from Megatron's `OptimizerConfig`.
 
-The Qwen3-4B FP16 recipe configures all four values explicitly. Extra arguments passed to the shell script are appended
-to the training command, so a later value can override the recipe without editing it:
+The Qwen3-4B FP16 recipe configures all four values explicitly. Extra arguments passed to the shell script are appended to the training command, so a later value can override the recipe without editing it:
 
 ```bash
 bash scripts/training/text/run-qwen3-4B-fp16-8xgpu.sh \
@@ -363,7 +357,7 @@ bash scripts/training/text/run-qwen3-4B-fp16-8xgpu.sh \
 
 | Parameter | Type | Default | Options | Description |
 |-----------|------|---------|---------|-------------|
-| `--advantage-estimator` | str | grpo | generated from `ALGORITHM_SPECS` in `relax/algorithms/spec.py`; currently `grpo`, `score_centering`, `gspo`, `sapo`, `cispo`, `rloo`, `ppo`, `reinforce_plus_plus`, `reinforce_plus_plus_baseline` | Advantage estimator. `--help` is authoritative: the choices are read from the registry, so a new algorithm appears there without this table being edited. OPD is independent of this choice; enable it with `--use-opd` and its KL/loss coefficient |
+| `--advantage-estimator` | str | grpo | `grpo`, `score_centering`, `gspo`, `sapo`, `cispo`, `m2po`, `fipo`, `rloo`, `ppo`, `reinforce_plus_plus`, `reinforce_plus_plus_baseline` | Advantage estimator. `--help` reads the available choices from `ALGORITHM_SPECS` in `relax/algorithms/spec.py`. Enable OPD separately with `--use-opd` and its KL or loss coefficient |
 | `--normalize-advantages` | flag | False | - | Whether to normalize advantages |
 | `--disable-grpo-std-normalization` | flag | - | - | Disable GRPO standard deviation normalization (from [Dr.GRPO](https://arxiv.org/pdf/2503.20783)) |
 | `--disable-rewards-normalization` | flag | - | - | Disable reward normalization |
@@ -409,6 +403,25 @@ PPO currently supports synchronous colocate mode and requires `critic` and `adva
 |-----------|------|---------|-------------|
 | `--sapo-tau-pos` | float | 1.0 | SAPO positive advantage temperature |
 | `--sapo-tau-neg` | float | 1.05 | SAPO negative advantage temperature |
+
+### FIPO Parameters
+
+These settings apply to `--advantage-estimator fipo`. For optional numbers, use `none` on the CLI or `null` in YAML to derive gamma from the half-life or disable the corresponding bound. See the [FIPO example](../examples/algorithms.md#fipo).
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `--fipo-decay-rate` | float | 32.0 | Positive half-life in token positions |
+| `--fipo-gamma` | float / none | none | Override the discount in [0, 1]. Zero uses only the current token and one keeps the entire suffix at full weight |
+| `--fipo-alpha` | float | 1.0 | Nonnegative multiplier applied before exponentiation |
+| `--fipo-kl-mode` | str | k1 | Signed log ratio (`k1`), half its square (`k2`) or the nonnegative `k3` estimator |
+| `--fipo-clip-low` | float / none | 1.0 | Nonnegative influence floor |
+| `--fipo-clip-high` | float / none | 1.2 | Nonnegative influence ceiling, at least the floor when both are set |
+| `--fipo-safety-threshold` | float / none | 2.0 | Positive ratio threshold for the negative-advantage safeguard |
+| `--fipo-safety-min-weight` | float | 0.8 | Safety floor in [0, 1]. When triggered, the safeguard replaces the usual clipping range and clamps the raw exponential weight to `[safety_min_weight, 1.0]` |
+| `--fipo-dual-clip` | float / none | 3.0 | Dual-Clip factor greater than 1, also used for participation filtering |
+| `--disable-fipo-dual-clip-participation-mask` | flag | off | Include high-ratio tokens in future KL while retaining Dual-Clip in the loss |
+| `--fipo-max-future-kl` | float | 20.0 | Positive bound on the scaled exponent input, subject to a dtype-safe ceiling |
+| `--fipo-chunk-size` | int | 128 | Positive scan block width. Changing it preserves the full horizon |
 
 ### Critic Configuration
 
@@ -629,21 +642,9 @@ For an agent-backed group reward, set `--group-rm --custom-rm-path package.modul
 | `--genrm-engine-config` | json | None | GenRM engine initialization parameters. Example: `'{"dp_size": 1, "pp_size": 1, "max_total_tokens": 8192}'` |
 | `--genrm-sampling-config` | json | None | GenRM sampling parameters. Available keys: `temperature` (default 0.1), `top_p` (default 1.0), `top_k` (default -1), `max_response_len` (default 4096) |
 
-Set `--genrm-backend rollout` for a fully asynchronous Megatron job with a managed Rollout service.
-Include the GenRM role as `"genrm": [1, 0]` in `--resource` and leave dedicated model and engine settings
-unset. This mode serves generation through `/generate` and non-streaming `/v1/chat/completions` using the
-first configured Rollout policy model, including image messages supported by that model. Shared scoring
-resumes after successful weight publication. This supports full-weight updates and merged LoRA.
-On `/generate`, omit `route_key` or use `__default__`. Other keys return HTTP 422.
-Shared scoring requires every policy engine to receive the published weights. Disable the autoscaler
-when using this backend. Manual scale-out requests return HTTP 409.
+Set `--genrm-backend rollout` for a fully asynchronous Megatron job with a managed Rollout service. Include the GenRM role as `"genrm": [1, 0]` in `--resource` and leave dedicated model and engine settings unset. This mode serves generation through `/generate` and non-streaming `/v1/chat/completions` using the first configured Rollout policy model, including image messages supported by that model. Shared scoring resumes after successful weight publication. This supports full-weight updates and merged LoRA. On `/generate`, omit `route_key` or use `__default__`. Other keys return HTTP 422. Shared scoring requires every policy engine to receive the published weights. Disable the autoscaler when using this backend. Manual scale-out requests return HTTP 409.
 
-Standard and Agentic training rollouts report `perf/genrm_calls/sum`, `perf/genrm_attempts/sum`, and
-`perf/genrm_time/{sum,mean,max}` for client calls in the rollout process. Each completed call counts once,
-including all HTTP attempts and backoff time in its duration (seconds). An Agentic call that spans steps
-counts in the window in which it finishes. Evaluation and calls made inside separate Ray reward workers
-are excluded. Use `GenRMClient.chat_completions()` to include OpenAI-style Judge requests.
-Partial GenRM counts each dispatched chunk and skips replayed results.
+Standard and Agentic training rollouts report `perf/genrm_calls/sum`, `perf/genrm_attempts/sum`, and `perf/genrm_time/{sum,mean,max}` for client calls in the rollout process. Each completed call counts once, including all HTTP attempts and backoff time in its duration (seconds). An Agentic call that spans steps counts in the window in which it finishes. Evaluation and calls made inside separate Ray reward workers are excluded. Use `GenRMClient.chat_completions()` to include OpenAI-style Judge requests. Partial GenRM counts each dispatched chunk and skips replayed results.
 
 ---
 

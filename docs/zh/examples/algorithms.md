@@ -2,7 +2,7 @@
 
 Relax 支持多种策略梯度算法，均通过 `--advantage-estimator` 参数选择。本文档覆盖 PPO 与主要 GRPO-family 算法（OPD 在线策略蒸馏请参阅[单独文档](./on-policy-distillation.md)）。
 
-GRPO、Score Centering、RLOO、CISPO、GSPO、SAPO 与 M2PO 使用相同的 Actor/Rollout 服务拓扑；其中 RLOO 仅支持同步模式，并要求固定批量不变量。PPO 还需要 Critic 模型与 Advantages 服务，因此应从 [PPO 训练配置](../guide/ppo-training.md)开始，而不是只替换 `GRPO_ARGS`。
+GRPO、Score Centering、RLOO、CISPO、GSPO、SAPO、M2PO 与 FIPO 使用相同的 Actor/Rollout 服务拓扑；其中 RLOO 仅支持同步模式，并要求固定批量不变量。PPO 还需要 Critic 模型与 Advantages 服务，因此应从 [PPO 训练配置](../guide/ppo-training.md)开始，而不是只替换 `GRPO_ARGS`。
 
 REINFORCE++ 与 REINFORCE++-baseline 同样复用 GRPO 服务拓扑，但 return、全局归一化和 KL 契约由算法单独定义。启用任一 estimator 前，请先阅读 [REINFORCE++ 训练文档](../guide/reinforce-plus-plus.md)。
 
@@ -457,6 +457,69 @@ M2PO_ARGS=(
 
 ---
 
+## FIPO
+
+[Future-KL Influenced Policy Optimization（arXiv:2603.19835）](https://arxiv.org/abs/2603.19835) 沿用 GRPO 的组内奖励归一化，将优势广播到同一响应的所有 token。随后，FIPO 根据当前策略对每个 token 及其后续 token 的概率变化，为该位置的策略损失分配权重。FIPO 与 GRPO 使用相同的服务，无需 Critic。
+
+### 快速开始
+
+保留 GRPO 训练脚本的其他设置，将算法参数改为以下配置。
+
+```bash
+GRPO_ARGS=(
+   --advantage-estimator fipo
+   --eps-clip 0.2
+   --fipo-decay-rate 32
+   --fipo-clip-low 1.0
+   --fipo-clip-high 1.2
+)
+```
+
+### 权重计算
+
+论文公式（4）至（6）从当前 token 开始累加对数比，直到响应末尾。Relax 使用 `ppo_kl = old_log_probs - log_probs`。扫描前先将 $x_t = -\mathrm{ppo\_kl}_t$ 限制在 $[-20,20]$ 内。默认的 `k1` 使用有符号变化量 $d_t=x_t$。Relax 还支持 `k2` 的 $d_t=x_t^2/2$ 和 `k3` 的 $d_t=\exp(-x_t)-1+x_t$。设响应长度为 $L$，位置从 0 开始编号，半衰期为 $\tau$，反向递推公式为
+
+$$
+F_t = p_t d_t + \gamma F_{t+1}, \quad F_L = 0, \quad \gamma = 2^{-1/\tau}.
+$$
+
+被掩码排除的位置以及默认情况下重要性比超过 Dual-Clip 阈值的位置，其参与标记 $p_t$ 均为 0。这些位置仍计入折扣距离。例如，当 $\gamma=0.5$ 时，后面第二个 token 的贡献为其原值的四分之一，即使中间的 token 被掩码排除也一样。
+
+公式（7）使用指数权重 $\exp(\alpha F_t)$。Relax 在取指数前用 `--fipo-max-future-kl` 和数据类型的安全上限约束 $\alpha F_t$。每个有效 token 只使用一个裁剪区间。常规区间为 `[clip_low, clip_high]`，默认为 `[1.0, 1.2]`。若优势为负且原始重要性比 $\exp(-\mathrm{ppo\_kl}_t)$ 超过安全阈值，Relax 改用保护区间 `[safety_min_weight, 1.0]`（默认为 `[0.8, 1.0]`），直接裁剪原始指数权重。例如，在默认配置下触发保护时，原始权重 $\exp(-0.15) \approx 0.861$ 会保持不变。
+
+权重不参与反向传播，直接乘到经过可选 Dual-Clip 的 PPO-Clip 损失上。PPO 裁剪上界参数 `--eps-clip-high` 默认沿用 `--eps-clip`。其他设置保留默认值且重要性比处于数值安全范围内时，使用 `--fipo-alpha 0 --fipo-dual-clip none` 即可恢复普通 PPO-Clip。
+
+在 `--true-on-policy-mode` 下，旧策略对数概率来自同一次前向计算并已分离梯度。此时未来 KL 为 0，默认权重为 1，梯度仍通过当前策略对数概率回传。
+
+### 参数
+
+将影响权重上下界、安全阈值或 Dual-Clip 设为 `none` 可分别关闭对应限制。关闭 Dual-Clip 也会关闭其参与过滤。
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--fipo-decay-rate` | 32.0 | 以 token 位置计的半衰期，必须为正数 |
+| `--fipo-gamma` | none | 直接指定 [0, 1] 内的折扣因子。0 只计当前 token，1 对整个后缀不衰减 |
+| `--fipo-alpha` | 1.0 | 取指数前的非负缩放系数 |
+| `--fipo-kl-mode` | k1 | 有符号对数比（`k1`）、其平方的一半（`k2`）或非负估计量 `k3` |
+| `--fipo-clip-low` | 1.0 | 影响权重下界，须非负 |
+| `--fipo-clip-high` | 1.2 | 影响权重上界，须非负且不低于已设置的下界 |
+| `--fipo-safety-threshold` | 2.0 | 触发负优势保护的重要性比阈值，须为正数 |
+| `--fipo-safety-min-weight` | 0.8 | 保护下界，取值范围为 [0, 1]。触发保护时，改用 `[safety_min_weight, 1.0]` 直接裁剪原始指数权重 |
+| `--fipo-dual-clip` | 3.0 | 大于 1 的 Dual-Clip 系数，也用作参与过滤阈值 |
+| `--disable-fipo-dual-clip-participation-mask` | 关闭 | 允许高重要性比 token 参与未来 KL 累加，保留损失中的 Dual-Clip |
+| `--fipo-max-future-kl` | 20.0 | 缩放后指数输入的正数限幅，另受数据类型的安全上限约束 |
+| `--fipo-chunk-size` | 128 | 扫描块宽度，须为正整数。调整块宽不会截断后缀 |
+
+### 打包响应与日志指标
+
+打包后每条响应独立累加。静态和动态上下文并行（CP）均先收集每条响应的完整对数概率，扫描后再将结果切回各 rank。梯度只经过本地 PPO 目标。扫描时跨块传递后缀累加值，因此块宽只影响计算和内存开销，不会截断长响应。
+
+`fipo_future_kl_mean` 为折扣累加值的均值，`fipo_influence_weight_mean` 为最终权重的均值，`fipo_safety_keep_ratio` 为未触发安全保护的 token 比例。`fipo_clipfrac` 统计原始指数权重超出常规裁剪区间的 token 比例，触发安全保护的 token 也按常规区间统计。`pg_clipfrac` 单独统计 PPO 裁剪比例。
+
+这四个指标均按 token 计算，与 `pg_clipfrac` 和 `ppo_kl` 共用 `sum_of_sample_mean` 归约流程。默认先对每个样本的有效 token 求均值，再对全局批次中的样本求均值。启用 `--calculate-per-token-loss` 后，直接对全局所有有效 token 求均值。每个 CP rank 只贡献本地分片对应的部分，空分片的贡献为零，因此归约结果与未分片时一致。整个训练步都没有有效 token 时，四个指标均为零。
+
+---
+
 ## 算法对比
 
 | 算法 | Advantage 计算 | 策略损失 | KL 约束方式 |
@@ -471,6 +534,7 @@ M2PO_ARGS=(
 | **GSPO** | 组相对奖励 | PPO-Clip + 序列级 KL | 序列级 ratio |
 | **SAPO** | 组相对奖励 | Sigmoid 门控 | 温度控制 |
 | **M2PO** | 原始样本奖励广播到 token | 二阶矩自适应裁剪 | 可选 KL loss（大 staleness / off-policy 场景优先） |
+| **FIPO** | 组相对奖励 | 影响权重加权的 PPO-Clip，可选 Dual-Clip | 按响应累加折扣未来 KL |
 | **RLOO** | Leave-one-out 基线 | 非裁剪 REINFORCE | 可选 KL loss（同 GRPO） |
 
 截断采样时，可用 Sampling Replay 让 Actor 和 rollout 在相同的候选集合上计算 logprob。使用无截断的全词表采样（`--rollout-top-p 1.0 --rollout-top-k -1`）时，如需修正 score 漂移，可选用 Score Centering。两者都可以与 R3 搭配，重放 MoE 专家路由。

@@ -2,7 +2,7 @@
 
 import math
 from argparse import Namespace
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from functools import partial
 from typing import Any
 
@@ -757,10 +757,10 @@ def get_log_probs_and_entropy(
     """
     assert non_loss_data
 
-    is_score_centering = (
-        args.advantage_estimator is not None
-        and get_algorithm(args.advantage_estimator).policy_loss_fn == "score_centering"
-    )
+    algorithm = ALGORITHM_SPECS.get(args.advantage_estimator)
+    policy_fn = algorithm.policy_loss_fn if algorithm is not None else None
+    is_score_centering = policy_fn == "score_centering"
+    use_batch_cp = is_score_centering or use_rollout_sampling_replay or policy_fn == "fipo"
     policy_head = lm_head_forward is not None and getattr(args, "loss_type", None) == "policy_loss"
     if not is_score_centering:
         validate_opd_topk_gather(args, gather_topk_token_ids)
@@ -779,7 +779,7 @@ def get_log_probs_and_entropy(
         ):
             raise ValueError("sampling replay offsets must match response_length")
     scoring_cp_size = dynamic_cp_size
-    if (is_score_centering or use_rollout_sampling_replay) and scoring_cp_size is None:
+    if use_batch_cp and scoring_cp_size is None:
         scoring_cp_size = mpu.get_context_parallel_world_size()
     if is_score_centering and not cp_output_is_zigzag:
         gather_topk_token_ids = align_score_centering_candidate_ids(
@@ -927,12 +927,7 @@ def get_log_probs_and_entropy(
     if (
         args.allgather_cp
         and not cp_output_is_zigzag
-        and (
-            scoring_cp_size
-            if is_score_centering or use_rollout_sampling_replay
-            else mpu.get_context_parallel_world_size()
-        )
-        > 1
+        and (scoring_cp_size if use_batch_cp else mpu.get_context_parallel_world_size()) > 1
     ):
         _allgather_cp_redistribute(
             res,
@@ -942,8 +937,8 @@ def get_log_probs_and_entropy(
             response_lengths=response_lengths,
             max_seq_lens=max_seq_lens,
             padded_total_lengths=padded_total_lengths,
-            dynamic_cp_size=dynamic_cp_size if is_score_centering or use_rollout_sampling_replay else None,
-            dynamic_cp_rank=dynamic_cp_rank if is_score_centering or use_rollout_sampling_replay else None,
+            dynamic_cp_size=dynamic_cp_size if use_batch_cp else None,
+            dynamic_cp_rank=dynamic_cp_rank if use_batch_cp else None,
         )
 
     return torch.empty((0,), device=logits.device), res
@@ -1280,6 +1275,51 @@ def _reference_kl_loss(
         return sum_of_sample_mean(kl)
 
 
+def _build_fipo_context(
+    args: Namespace,
+    batch: RolloutBatch,
+    log_probs: torch.Tensor,
+    full_log_probs: list[torch.Tensor] | None,
+    full_old_log_probs: list[torch.Tensor] | None,
+) -> dict[str, Any]:
+    """Keep CP layout knowledge here and scan complete responses in the algorithm."""
+    dynamic_cp_size = batch.get("dynamic_cp_size")
+    dynamic_cp_rank = batch.get("dynamic_cp_rank")
+    cp_size = dynamic_cp_size if dynamic_cp_size is not None else mpu.get_context_parallel_world_size()
+    full_loss_masks = [mask.to(device=log_probs.device) for mask in batch["loss_masks"]]
+    if cp_size == 1:
+        return {"loss_masks": full_loss_masks}
+    if full_log_probs is None or full_old_log_probs is None:
+        raise ValueError("FIPO with CP > 1 requires gathered full_log_probs and full_old_log_probs")
+
+    max_seq_lens = batch.get("max_seq_lens")
+    padded_total_lengths = batch.get("padded_total_lengths")
+
+    def slice_to_local(per_sample: Sequence[torch.Tensor]) -> list[torch.Tensor]:
+        return [
+            slice_log_prob_with_cp(
+                row,
+                total_length,
+                response_length,
+                qkv_format=args.qkv_format,
+                max_token_len=max_seq_lens[i] if max_seq_lens is not None else None,
+                padded_total_length=padded_total_lengths[i] if padded_total_lengths is not None else None,
+                dynamic_cp_size=dynamic_cp_size,
+                dynamic_cp_rank=dynamic_cp_rank,
+            )
+            for i, (row, total_length, response_length) in enumerate(
+                zip(per_sample, batch["total_lengths"], batch["response_lengths"], strict=True)
+            )
+        ]
+
+    return {
+        "loss_masks": slice_to_local(full_loss_masks),
+        "full_ppo_kl": [old - new for old, new in zip(full_old_log_probs, full_log_probs, strict=True)],
+        "full_loss_masks": full_loss_masks,
+        "slice_to_local": slice_to_local,
+    }
+
+
 def policy_loss_function(
     args: Namespace,
     batch: RolloutBatch,
@@ -1319,17 +1359,19 @@ def policy_loss_function(
     # OPD uses the original batch masks, even when TIS replaces the policy reducer below.
     opd_metric_reducer = sum_of_sample_mean
 
-    if isinstance(batch["advantages"], list):
-        advantages = torch.cat(batch["advantages"], dim=0)
-    else:
-        advantages = batch["advantages"]
-
     # Same registry field as `compute_advantages_and_returns` reads: the
     # mask-safe reducer is the other half of token-global normalisation, not an
     # independent choice.
     algorithm = get_algorithm(args.advantage_estimator)
     is_token_global = algorithm.advantage_normalization == "token_global"
     is_score_centering = algorithm.policy_loss_fn == "score_centering"
+    is_fipo = algorithm.policy_loss_fn == "fipo"
+
+    if isinstance(batch["advantages"], list):
+        advantages = torch.cat(batch["advantages"], dim=0)
+    else:
+        advantages = batch["advantages"]
+
     if is_score_centering:
         # Checkpoint replay must not mutate the CPU-resident batch or retain GPU tables.
         batch = batch.copy()
@@ -1385,11 +1427,14 @@ def policy_loss_function(
 
     full_log_probs = None
     full_old_log_probs = None
-    if args.use_opsm or algorithm.needs_full_log_probs:
+    needs_gather = algorithm.needs_full_log_probs
+    if is_fipo and needs_gather:
+        cp_size = batch.get("dynamic_cp_size")
+        needs_gather = (cp_size if cp_size is not None else mpu.get_context_parallel_world_size()) > 1
+    if args.use_opsm or needs_gather:
         padded_iter = padded_total_lengths if padded_total_lengths is not None else [None] * len(log_probs)
-        # OPSM supports CP: reconstruct each sample's full response from its CP-local
-        # zig-zag shards. Under dynamic CP, gather over this mb's dynamic CP sub-group
-        # (size/rank/group), not the static CP group. (GSPO does not support CP.)
+        widths = max_seq_lens if max_seq_lens is not None else [None] * len(log_probs)
+        # Reconstruct each response from this microbatch's zigzag CP shards.
         dynamic_cp_size = batch.get("dynamic_cp_size", None)
         dynamic_cp_rank = batch.get("dynamic_cp_rank", None)
         dynamic_cp_group = (
@@ -1398,17 +1443,42 @@ def policy_loss_function(
             else None
         )
 
-        gather_response = partial(
-            all_gather_with_cp,
-            dynamic_cp_size=dynamic_cp_size,
-            dynamic_cp_rank=dynamic_cp_rank,
-            dynamic_cp_group=dynamic_cp_group,
-        )
-        full_log_probs = list(map(gather_response, log_probs, total_lengths, response_lengths, padded_iter))
-        full_old_log_probs = list(map(gather_response, old_log_probs, total_lengths, response_lengths, padded_iter))
+        def gather_responses(rows: list[torch.Tensor]) -> list[torch.Tensor]:
+            return [
+                all_gather_with_cp(
+                    row,
+                    total,
+                    length,
+                    padded_total_length=padded,
+                    qkv_format=args.qkv_format,
+                    max_seq_len=width,
+                    dynamic_cp_size=dynamic_cp_size,
+                    dynamic_cp_rank=dynamic_cp_rank,
+                    dynamic_cp_group=dynamic_cp_group,
+                )
+                for row, total, length, padded, width in zip(
+                    rows, total_lengths, response_lengths, padded_iter, widths, strict=is_fipo
+                )
+            ]
+
+        if is_fipo:
+            # Both the influence weights and OPSM's rejection decision are detached.
+            with torch.no_grad():
+                full_log_probs = gather_responses([row.detach() for row in log_probs])
+                full_old_log_probs = gather_responses([row.detach() for row in old_log_probs])
+        else:
+            full_log_probs = gather_responses(log_probs)
+            full_old_log_probs = gather_responses(old_log_probs)
 
     # Compute OPSM mask if enabled
     if args.use_opsm:
+        if is_fipo:
+            # OPSM multiplies by the mask after subtraction. Clear nonfinite
+            # placeholders first so a masked token cannot veto sequence rejection.
+            for i, mask in enumerate(batch["loss_masks"]):
+                active = mask > 0
+                full_log_probs[i] = torch.where(active, full_log_probs[i], 0.0)
+                full_old_log_probs[i] = torch.where(active, full_old_log_probs[i], 0.0)
         opsm_mask, opsm_clipfrac = compute_opsm_mask(
             args=args,
             full_log_probs=full_log_probs,
@@ -1425,26 +1495,30 @@ def policy_loss_function(
             local_log_probs=log_probs,
             loss_masks=batch["loss_masks"],
         )
-        old_log_probs = torch.cat(old_log_probs, dim=0)
-        log_probs = torch.cat(log_probs, dim=0)
+    old_log_probs = torch.cat(old_log_probs, dim=0)
+    log_probs = torch.cat(log_probs, dim=0)
 
-    else:
-        old_log_probs = torch.cat(old_log_probs, dim=0)
-        log_probs = torch.cat(log_probs, dim=0)
-        ppo_kl = old_log_probs - log_probs
-
-    policy_kwargs: dict[str, dict[str, torch.Tensor]] = {}
-    if is_score_centering:
+    policy_kwargs: dict[str, dict[str, Any]] = {}
+    policy_active = None
+    if is_fipo:
+        policy_kwargs["fipo_context"] = _build_fipo_context(args, batch, log_probs, full_log_probs, full_old_log_probs)
+        local_masks = policy_kwargs["fipo_context"]["loss_masks"]
+        policy_active = torch.cat(local_masks) > 0 if local_masks else torch.zeros_like(log_probs, dtype=torch.bool)
+        if policy_active.shape != log_probs.shape:
+            raise ValueError("FIPO loss_masks must cover exactly the local ppo_kl tokens")
+    elif is_score_centering:
         sc_context = build_score_centering_context(args, batch, log_probs_and_entropy)
-        sc_valid = sc_context["loss_mask"] != 0
+        policy_active = sc_context["loss_mask"] != 0
+        policy_kwargs["score_centering_context"] = sc_context
+    if policy_active is not None:
         # Observation and padding rows may contain -inf behavior placeholders.
         # Sanitize before both the objective and ordinary diagnostic/reward math.
-        log_probs = torch.where(sc_valid, log_probs, 0)
-        old_log_probs = torch.where(sc_valid, old_log_probs, 0)
+        log_probs = torch.where(policy_active, log_probs, 0)
+        old_log_probs = torch.where(policy_active, old_log_probs, 0)
+    if algorithm.kl_level == "token":
         ppo_kl = old_log_probs - log_probs
-        policy_kwargs["score_centering_context"] = sc_context
 
-    pg_loss, pg_clipfrac, policy_scalar_metrics = compute_policy_loss_for(
+    pg_loss, pg_clipfrac, policy_metrics = compute_policy_loss_for(
         args,
         log_probs=log_probs,
         ppo_kl=ppo_kl,
@@ -1457,11 +1531,13 @@ def policy_loss_function(
 
     pg_loss_masks = batch["loss_masks"]
     behavior_log_probs = batch.get("rollout_log_probs")
-    if batch.get("response_indices") is not None and behavior_log_probs is not None:
-        # Sparse GRPO (CP1) leaves zeros at tool tokens. Mask their behavior log-probs
-        # before TIS exponentiation and mismatch diagnostics, including -inf placeholders.
+    if (
+        batch.get("response_indices") is not None or (is_fipo and (args.get_mismatch_metrics or args.use_tis))
+    ) and behavior_log_probs is not None:
+        # Clear placeholders before TIS exponentiation. FIPO rows may be CP-local.
+        behavior_masks = local_masks if is_fipo else pg_loss_masks
         behavior_log_probs = [
-            torch.where(mask != 0, row, 0) for mask, row in zip(pg_loss_masks, behavior_log_probs, strict=True)
+            torch.where(mask != 0, row, 0) for mask, row in zip(behavior_masks, behavior_log_probs, strict=True)
         ]
     if not is_score_centering and (args.get_mismatch_metrics or args.use_tis):
         # Rejection rates must count rejected tokens, so aggregate diagnostics with the original masks.
@@ -1476,6 +1552,10 @@ def policy_loss_function(
         tis_train_log_probs = (
             [lp.detach() for lp in log_probs_and_entropy["log_probs"]] if true_on_policy else batch["log_probs"]
         )
+        if is_fipo:
+            tis_train_log_probs = [
+                torch.where(mask > 0, row, 0) for mask, row in zip(local_masks, tis_train_log_probs, strict=True)
+            ]
         tis_kwargs = {
             "args": args,
             "pg_loss": pg_loss,
@@ -1537,15 +1617,15 @@ def policy_loss_function(
     loss = pg_loss
     if with_entropy:
         entropy = torch.cat(log_probs_and_entropy["entropy"], dim=0)
-        if is_score_centering:
-            entropy = torch.where(sc_valid, entropy, 0)
+        if policy_active is not None:
+            entropy = torch.where(policy_active, entropy, 0)
         entropy_loss = sum_of_sample_mean(entropy)
         loss = pg_loss - args.entropy_coef * entropy_loss
 
     if args.use_kl_loss:
         ref_log_probs = torch.cat(batch["ref_log_probs"], dim=0)
-        if is_score_centering:
-            ref_log_probs = torch.where(sc_valid, ref_log_probs, 0)
+        if policy_active is not None:
+            ref_log_probs = torch.where(policy_active, ref_log_probs, 0)
         kl_loss = _reference_kl_loss(args, log_probs, old_log_probs, ref_log_probs, sum_of_sample_mean)
         if args.kl_loss_coef != 0:
             loss = loss + args.kl_loss_coef * kl_loss
@@ -1586,9 +1666,9 @@ def policy_loss_function(
             train_side_log_probs = torch.cat(batch["log_probs"], dim=0)
         else:
             train_side_log_probs = log_probs.detach()
-        if is_score_centering:
-            rollout_log_probs = torch.where(sc_valid, rollout_log_probs, 0)
-            train_side_log_probs = torch.where(sc_valid, train_side_log_probs, 0)
+        if policy_active is not None:
+            rollout_log_probs = torch.where(policy_active, rollout_log_probs, 0)
+            train_side_log_probs = torch.where(policy_active, train_side_log_probs, 0)
         train_rollout_logprob_abs_diff = sum_of_sample_mean((train_side_log_probs - rollout_log_probs).abs())
         train_rollout_prob_abs_diff = sum_of_sample_mean(
             (torch.exp(train_side_log_probs) - torch.exp(rollout_log_probs)).abs()
@@ -1643,10 +1723,12 @@ def policy_loss_function(
     if args.use_opsm:
         reported_loss["opsm_clipfrac"] = opsm_clipfrac
 
-    duplicate_policy_metrics = reported_loss.keys() & policy_scalar_metrics.keys()
+    duplicate_policy_metrics = reported_loss.keys() & policy_metrics.keys()
     if duplicate_policy_metrics:
-        raise ValueError(f"Policy scalar metrics would overwrite existing metrics: {sorted(duplicate_policy_metrics)}")
-    reported_loss.update(policy_scalar_metrics)
+        raise ValueError(f"Policy metrics would overwrite existing metrics: {sorted(duplicate_policy_metrics)}")
+    for name in algorithm.policy_token_metric_names:
+        policy_metrics[name] = sum_of_sample_mean(policy_metrics[name]).clone().detach()
+    reported_loss.update(policy_metrics)
 
     return loss, reported_loss
 

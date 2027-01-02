@@ -2,12 +2,9 @@
 
 Relax supports multiple policy gradient algorithms, all selected via the `--advantage-estimator` flag. This document covers PPO and the primary GRPO-family algorithms (for On-Policy Distillation, see the [dedicated page](./on-policy-distillation.md)).
 
-GRPO, Score Centering, RLOO, CISPO, GSPO, SAPO, and M2PO share the same actor/rollout service topology, although RLOO is synchronous-only and enforces fixed batch invariants. PPO additionally requires a Critic model and an Advantages service; start from the [PPO training recipe](../guide/ppo-training.md) instead of only replacing `GRPO_ARGS`.
+GRPO, Score Centering, RLOO, CISPO, GSPO, SAPO, M2PO, and FIPO share the same actor/rollout service topology, although RLOO is synchronous-only and enforces fixed batch invariants. PPO additionally requires a Critic model and an Advantages service; start from the [PPO training recipe](../guide/ppo-training.md) instead of only replacing `GRPO_ARGS`.
 
-REINFORCE++ and REINFORCE++-baseline also reuse the GRPO service topology, but
-their return, global normalization and KL contracts are algorithm-specific.
-See [REINFORCE++ Training](../guide/reinforce-plus-plus.md) before enabling
-either estimator.
+REINFORCE++ and REINFORCE++-baseline also reuse the GRPO service topology, but their return, global normalization and KL contracts are algorithm-specific. See [REINFORCE++ Training](../guide/reinforce-plus-plus.md) before enabling either estimator.
 
 ---
 
@@ -409,14 +406,7 @@ where $r_t = \exp(-\text{KL}_t)$ and $\text{KL}_t = \log\pi_{\theta_\text{old}}(
 
 $$M_2 = \frac{1}{|\mathcal{H}|} \sum_{t \in \mathcal{H}} (\log r_t)^2$$
 
-Relax solves this statistic independently on each Megatron microbatch's local
-tokens. Logging preserves the existing aggregation: with
-`--calculate-per-token-loss`, `train/ppo_kl_m2_before` and
-`train/ppo_kl_m2_after` are weighted by the microbatch's loss-token count;
-otherwise, each microbatch scalar is summed unchanged and the framework
-divides by the sample count. The latter is not a sample-weighted mean. Neither
-mode pools all harmful tokens in the global batch. These logged diagnostics
-do not feed back into the loss.
+Relax solves this statistic independently on each Megatron microbatch's local tokens. Logging preserves the existing aggregation: with `--calculate-per-token-loss`, `train/ppo_kl_m2_before` and `train/ppo_kl_m2_after` are weighted by the microbatch's loss-token count; otherwise, each microbatch scalar is summed unchanged and the framework divides by the sample count. The latter is not a sample-weighted mean. Neither mode pools all harmful tokens in the global batch. These logged diagnostics do not feed back into the loss.
 
 - If $M_2 \le$ `kl2_budget`: no clipping, all tokens are kept;
 - Otherwise, use water-filling to select the previous observed breakpoint. This gives a conservative trust-region radius $\tau$ whose capped sum does not exceed $|\mathcal{H}| \cdot \text{kl2\_budget}$, yielding the clip band $[e^{-\tau},\ e^{\tau}]$.
@@ -437,15 +427,7 @@ The final clipping margin is $\varepsilon = \max(\text{adaptive value},\ \text{m
 > M2PO derives its clip bounds adaptively, so it does **not** use `--eps-clip` / `--eps-clip-high`.
 
 ::: warning Existing implementation behavior
-The registry refactor preserves M2PO's existing computation: reward processing
-passes through raw sample rewards, and the threshold solver does not filter
-tokens by the loss mask or aggregate its statistic across CP ranks. Its
-breakpoint comparisons still use host scalars. Registration does not establish
-equivalence to the paper. Because the clipping statistics are local, M2PO
-declares `supports_context_parallel=False`: startup requires
-`--context-parallel-size 1` and dynamic context parallelism disabled. This
-validation leaves the algorithm's reward, solver and metric calculations
-unchanged.
+The registry refactor preserves M2PO's existing computation: reward processing passes through raw sample rewards, and the threshold solver does not filter tokens by the loss mask or aggregate its statistic across CP ranks. Its breakpoint comparisons still use host scalars. Registration does not establish equivalence to the paper. Because the clipping statistics are local, M2PO declares `supports_context_parallel=False`: startup requires `--context-parallel-size 1` and dynamic context parallelism disabled. This validation leaves the algorithm's reward, solver and metric calculations unchanged.
 :::
 
 ### When to Use
@@ -458,12 +440,7 @@ M2PO's benefit grows with how off-policy the training data is, so reach for it *
 
 Conversely, under strictly on-policy synchronous training (`--max-staleness 0` with per-step weight sync), M2PO's gain over GRPO is limited — start from GRPO as a baseline there.
 
-M2PO is valid in true-on-policy mode, but then its importance ratio is exactly
-one and adaptive clipping does not engage. To evaluate its stale-data behavior,
-make sure the run supplies old-policy log probabilities rather than
-auto-enabling `--true-on-policy-mode`. For fully-async rollout staleness, pass
-`--use-rollout-logprobs`: `--use-tis` is applied only after M2PO has already
-chosen its clip bounds.
+M2PO is valid in true-on-policy mode, but then its importance ratio is exactly one and adaptive clipping does not engage. To evaluate its stale-data behavior, make sure the run supplies old-policy log probabilities rather than auto-enabling `--true-on-policy-mode`. For fully-async rollout staleness, pass `--use-rollout-logprobs`: `--use-tis` is applied only after M2PO has already chosen its clip bounds.
 
 ### Quick Start
 
@@ -477,6 +454,69 @@ M2PO_ARGS=(
    --m2po-miniclip-high 0.28
 )
 ```
+
+---
+
+## FIPO
+
+[Future-KL Influenced Policy Optimization (arXiv:2603.19835)](https://arxiv.org/abs/2603.19835) uses GRPO's prompt-group reward normalization and broadcasts the advantage across each response. It then weights each token's policy loss according to how much the current policy changed the probability of that token and the tokens that follow it. FIPO uses the same services as GRPO and needs no critic.
+
+### Quick Start
+
+Keep the rest of your GRPO training script and set its algorithm arguments as follows.
+
+```bash
+GRPO_ARGS=(
+   --advantage-estimator fipo
+   --eps-clip 0.2
+   --fipo-decay-rate 32
+   --fipo-clip-low 1.0
+   --fipo-clip-high 1.2
+)
+```
+
+### How the weight is computed
+
+Equations (4)–(6) accumulate log ratios from the current token through the end of its response. Relax uses `ppo_kl = old_log_probs - log_probs`. The scan first clamps $x_t = -\mathrm{ppo\_kl}_t$ to $[-20,20]$. The default `k1` uses the signed shift $d_t=x_t$. Relax also offers `k2` with $d_t=x_t^2/2$ and `k3` with $d_t=\exp(-x_t)-1+x_t$. For a response of length $L$ indexed from zero, the recurrence with half-life $\tau$ is
+
+$$
+F_t = p_t d_t + \gamma F_{t+1}, \quad F_L = 0, \quad \gamma = 2^{-1/\tau}.
+$$
+
+The participation indicator $p_t$ is zero for masked tokens and, by default, for ratios above the Dual-Clip threshold. Those positions still count toward the distance. For example, with $\gamma=0.5$, a token two positions ahead contributes one quarter of its value even if the intervening token is masked.
+
+Equation (7) uses the exponential weight $\exp(\alpha F_t)$. Before exponentiation, Relax bounds $\alpha F_t$ using `--fipo-max-future-kl` and a dtype-safe upper limit. Each active token uses one clipping range. The usual range is `[clip_low, clip_high]` (default `[1.0, 1.2]`). If the advantage is negative and the original ratio $\exp(-\mathrm{ppo\_kl}_t)$ exceeds the safety threshold, Relax clips the raw exponential directly to `[safety_min_weight, 1.0]` (default `[0.8, 1.0]`). For example, the safeguard preserves a raw weight of $\exp(-0.15) \approx 0.861$ with the default settings.
+
+The detached weight multiplies the PPO-Clip loss after optional Dual-Clip. The PPO upper margin `--eps-clip-high` defaults to `--eps-clip`. With the other defaults, `--fipo-alpha 0 --fipo-dual-clip none` recovers ordinary PPO-Clip for ratios within the numerical safety limits.
+
+In `--true-on-policy-mode` the old log probabilities come from the same forward pass with gradients detached. The future KL is zero and the default weight is one. Gradients still flow through the current log probabilities.
+
+### Parameters
+
+Use `none` to disable either influence bound, the safety threshold or Dual-Clip. Disabling Dual-Clip also removes its participation filter.
+
+| Parameter | Default | Description |
+|---|---|---|
+| `--fipo-decay-rate` | 32.0 | Positive half-life in token positions |
+| `--fipo-gamma` | none | Override the discount in [0, 1]. Zero uses only the current token and one keeps the entire suffix at full weight |
+| `--fipo-alpha` | 1.0 | Nonnegative multiplier applied before exponentiation |
+| `--fipo-kl-mode` | k1 | Signed log ratio (`k1`), half its square (`k2`) or the nonnegative `k3` estimator |
+| `--fipo-clip-low` | 1.0 | Nonnegative influence floor |
+| `--fipo-clip-high` | 1.2 | Nonnegative influence ceiling, at least the floor when both are set |
+| `--fipo-safety-threshold` | 2.0 | Positive ratio threshold for the negative-advantage safeguard |
+| `--fipo-safety-min-weight` | 0.8 | Safety floor in [0, 1]. When triggered, the safeguard replaces the usual clipping range and clamps the raw exponential weight to `[safety_min_weight, 1.0]` |
+| `--fipo-dual-clip` | 3.0 | Dual-Clip factor greater than 1, also used for participation filtering |
+| `--disable-fipo-dual-clip-participation-mask` | off | Include high-ratio tokens in future KL while retaining Dual-Clip in the loss |
+| `--fipo-max-future-kl` | 20.0 | Positive bound on the scaled exponent input, subject to a dtype-safe ceiling |
+| `--fipo-chunk-size` | 128 | Positive scan block width. Changing it preserves the full horizon |
+
+### Packed responses and metrics
+
+Each packed response has its own suffix. Static and dynamic context parallelism (CP) gather complete response log probabilities before scanning and slice the results back to each rank. Only the local PPO surrogate contributes gradients. The scan carries the suffix across blocks, so the block width controls computation and memory without truncating long responses.
+
+`fipo_future_kl_mean` measures the mean discounted sum and `fipo_influence_weight_mean` measures the mean final weight. `fipo_safety_keep_ratio` is the fraction of tokens that did not trigger the safeguard. `fipo_clipfrac` counts the fraction whose raw exponential weight falls outside the usual clipping range, even when the safeguard applies. `pg_clipfrac` measures PPO clipping separately.
+
+All four diagnostics use the same per-token `sum_of_sample_mean` reduction as `pg_clipfrac` and `ppo_kl`. By default, each sample contributes its mean over valid tokens, and the step averages these means over the global batch. With `--calculate-per-token-loss`, the step averages over all valid tokens globally. Each CP rank contributes only its local share, so an empty shard contributes zero and the result matches an unsharded batch. All four metrics are zero on a step with no valid tokens.
 
 ---
 
@@ -494,6 +534,7 @@ M2PO_ARGS=(
 | **GSPO** | Group-relative reward | PPO-Clip + sequence-level KL | Sequence-level ratio |
 | **SAPO** | Group-relative reward | Sigmoid gate | Temperature-controlled |
 | **M2PO** | Raw sample reward broadcast to tokens | Adaptive second-moment clip | Optional KL loss (favor for large-staleness / off-policy) |
+| **FIPO** | Group-relative reward | Influence-weighted PPO-Clip with optional Dual-Clip | Discounted future KL per response |
 | **RLOO** | Leave-one-out baseline | Unclipped REINFORCE | Optional KL loss (same as GRPO) |
 
 For truncated sampling, use Sampling Replay so the Actor and rollout engine compute logprobs over the same candidates. When sampling from the full vocabulary (`--rollout-top-p 1.0 --rollout-top-k -1`), use Score Centering if you need to correct score drift. You can pair either method with R3 to replay MoE expert routes.

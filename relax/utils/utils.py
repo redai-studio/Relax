@@ -13,7 +13,7 @@ import ray
 import torch
 from tensordict import TensorDict
 
-from relax.algorithms import get_algorithm
+from relax.algorithms import ALGORITHM_SPECS, get_algorithm
 from relax.algorithms.rewards import REWARD_NORMALIZERS
 from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
 from relax.distributed.replay_manager.producer import PendingSampleWrite
@@ -236,7 +236,8 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
     assert len(rewards) == len(samples)
 
     if any(isinstance(reward, list) for reward in rewards):
-        if args.advantage_estimator not in ("grpo", "gspo", "sapo", "cispo", "m2po", "rloo", "score_centering"):
+        spec = ALGORITHM_SPECS.get(args.advantage_estimator)
+        if spec is None or spec.advantage_fn != "grpo_broadcast":
             raise ValueError(f"dense rewards are not supported for {args.advantage_estimator!r}")
         rewards = [
             reward if isinstance(reward, list) else [reward] * sample.response_length
