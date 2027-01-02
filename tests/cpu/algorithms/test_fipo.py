@@ -25,6 +25,7 @@ from relax.algorithms.fipo import (
     compute_per_token_kl,
 )
 from relax.algorithms.policy import POLICY_LOSS_FNS, compute_policy_loss_for, policy_loss_fipo
+from relax.utils.training import ppo_utils
 from relax.utils.training.ppo_utils import compute_approx_kl, compute_policy_loss
 
 
@@ -251,7 +252,7 @@ def test_fipo_extreme_ratios_and_unbounded_weights_are_finite(dtype: torch.dtype
             assert result.isfinite().all()
 
 
-def test_fipo_stop_gradient_matches_analytic_and_fixed_suffix_gradcheck() -> None:
+def test_fipo_stop_gradient_matches_analytic_and_fixed_suffix_gradcheck(monkeypatch: pytest.MonkeyPatch) -> None:
     kl = torch.tensor([-0.03, 0.06, -0.08], dtype=torch.float64, requires_grad=True)
     adv = kl.new_tensor([1.0, -0.5, 1.2], requires_grad=True)
     config = FIPOConfig(gamma=0.5, clip_low=None, clip_high=None)
@@ -279,8 +280,30 @@ def test_fipo_stop_gradient_matches_analytic_and_fixed_suffix_gradcheck() -> Non
             slice_to_local=list,
         )[0]
 
-    torch.testing.assert_close(objective(kl), loss)
-    assert torch.autograd.gradcheck(objective, (kl,))
+    # gradcheck invokes autograd.grad(..., retain_graph=True), which AOTAutograd
+    # donated buffers reject on compiled compute_policy_loss. Verify eager parity
+    # with the compiled forward/backward above, then run finite-difference gradcheck.
+    if hasattr(torch.compiler, "set_stance"):
+        eager_ctx = torch.compiler.set_stance("force_eager")
+    else:
+        monkeypatch.setattr(
+            ppo_utils,
+            "compute_policy_loss",
+            getattr(ppo_utils.compute_policy_loss, "_torchdynamo_orig_callable", ppo_utils.compute_policy_loss),
+        )
+        eager_ctx = None
+
+    def run_eager_checks() -> None:
+        eager_loss = objective(kl)
+        torch.testing.assert_close(eager_loss, loss)
+        torch.testing.assert_close(torch.autograd.grad(eager_loss.sum(), kl)[0], kl.grad)
+        assert torch.autograd.gradcheck(objective, (kl,))
+
+    if eager_ctx is not None:
+        with eager_ctx:
+            run_eager_checks()
+    else:
+        run_eager_checks()
 
 
 def test_fipo_seeded_ragged_influence_under_autocast() -> None:
