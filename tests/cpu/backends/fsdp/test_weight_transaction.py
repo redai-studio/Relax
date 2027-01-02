@@ -323,10 +323,11 @@ def _run_tq_read_failure_scenario(rank: int) -> tuple[str, str]:
     shell._rank = rank
     shell.args = SimpleNamespace()
     shell.adapter = object()
+    called = False
 
     def _read(_rollout_id):
-        if rank != 0:
-            raise AssertionError("only rank 0 should read the TQ partition")
+        nonlocal called
+        called = True
         raise OSError("injected TQ read failure")
 
     shell._read_train_partition = _read
@@ -334,6 +335,8 @@ def _run_tq_read_failure_scenario(rank: int) -> tuple[str, str]:
         FSDPTrainRayActor._load_train_batches(shell, 3, None)
         return ("unexpected-success", "unexpected-success")
     except Exception as exc:
+        if rank != 0 and called:
+            return ("unexpected-read-call", f"rank {rank} unexpectedly invoked _read_train_partition")
         return (type(exc).__name__, str(exc))
 
 
