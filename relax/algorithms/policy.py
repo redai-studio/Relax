@@ -178,7 +178,7 @@ def compute_policy_loss_for(
     score_centering_context: dict[str, torch.Tensor] | None = None,
     fipo_context: dict[str, Any] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
-    """Dispatch the registered policy loss and name its scalar diagnostics."""
+    """Dispatch the registered policy loss and name its scalar and per-token diagnostics."""
     spec = get_algorithm(args.advantage_estimator)
     extra = {}
     if spec.policy_loss_fn == "score_centering":
@@ -191,21 +191,23 @@ def compute_policy_loss_for(
                 "FIPO policy loss requires fipo_context with per-sample loss masks and sequence boundaries"
             )
         extra["fipo_context"] = fipo_context
-    pg_loss, pg_clipfrac, *scalar_metric_values = POLICY_LOSS_FNS[spec.policy_loss_fn](
+    pg_loss, pg_clipfrac, *metric_values = POLICY_LOSS_FNS[spec.policy_loss_fn](
         args,
         log_probs=log_probs,
         ppo_kl=ppo_kl,
         advantages=advantages,
         **extra,
     )
-    if len(scalar_metric_values) != len(spec.policy_scalar_metric_names):
+    scalar_count = len(spec.policy_scalar_metric_names)
+    expected_count = scalar_count + len(spec.policy_token_metric_names)
+    if len(metric_values) != expected_count:
+        kind = "metrics" if spec.policy_token_metric_names else "scalar metrics"
         raise ValueError(
             f"Policy loss {spec.policy_loss_fn!r} for algorithm {spec.name!r} returned "
-            f"{len(scalar_metric_values)} scalar metrics, but its spec declares "
-            f"{len(spec.policy_scalar_metric_names)}."
+            f"{len(metric_values)} {kind}, but its spec declares {expected_count}."
         )
-    scalar_metrics: dict[str, torch.Tensor] = {}
-    for name, value in zip(spec.policy_scalar_metric_names, scalar_metric_values, strict=True):
+    policy_metrics: dict[str, torch.Tensor] = {}
+    for name, value in zip(spec.policy_scalar_metric_names, metric_values[:scalar_count], strict=True):
         value = torch.as_tensor(value, device=ppo_kl.device)
         if value.numel() != 1:
             raise ValueError(
@@ -216,5 +218,14 @@ def compute_policy_loss_for(
         # loss.py stacks every metric with a float32 denominator. Normalising
         # here prevents one adapter's float64/int/bool diagnostic from
         # promoting the whole logging vector (and its distributed reduction).
-        scalar_metrics[name] = value.reshape(()).to(dtype=torch.float32).detach()
-    return pg_loss, pg_clipfrac, scalar_metrics
+        policy_metrics[name] = value.reshape(()).to(dtype=torch.float32).detach()
+    for name, value in zip(spec.policy_token_metric_names, metric_values[scalar_count:], strict=True):
+        if not isinstance(value, torch.Tensor) or value.shape != ppo_kl.shape:
+            raise ValueError(
+                f"Policy loss {spec.policy_loss_fn!r} metric {name!r} must be a tensor matching ppo_kl.shape "
+                f"{ppo_kl.shape}."
+            )
+        if value.is_complex():
+            raise ValueError(f"Policy loss {spec.policy_loss_fn!r} metric {name!r} must be real-valued.")
+        policy_metrics[name] = value.to(device=ppo_kl.device, dtype=torch.float32).detach()
+    return pg_loss, pg_clipfrac, policy_metrics

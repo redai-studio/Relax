@@ -218,7 +218,7 @@ def compute_fipo_influence(
     *,
     future_kl: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Compute detached influence weights and active-token means.
+    """Compute detached influence weights and per-token diagnostics.
 
     A packed vector has no intrinsic response boundaries. For such inputs the
     caller must scan full responses first and supply the corresponding local rows.
@@ -264,23 +264,17 @@ def compute_fipo_influence(
     safety_triggered = torch.zeros_like(active)
     if config.safety_threshold is not None:
         safety_triggered = active & (advantages < 0) & (-ppo_kl.to(dtype) > math.log(config.safety_threshold))
-        weight = torch.where(safety_triggered, weight.clamp(config.safety_min_weight, 1.0), weight)
+        safety_weight = raw_weight.clamp(config.safety_min_weight, 1.0)
+        weight = torch.where(safety_triggered, safety_weight, weight)
     weight = torch.where(active, weight, 1.0).clamp_max(target_max).to(ppo_kl.dtype)
 
-    count = active.float().sum()
-    denom = count.clamp_min(1.0)
-    has_active = count > 0
-
-    def mean(values: torch.Tensor, default: float) -> torch.Tensor:
-        total = torch.where(active, values, 0.0).float().sum()
-        return torch.where(has_active, total / denom, default)
-
+    # An unclipped float64 weight can exceed the float32 metric range.
+    metric_weight = weight.to(dtype).clamp_max(torch.finfo(torch.float32).max)
     return weight, {
-        "fipo_future_kl_mean": mean(future_kl, 0.0),
-        # An unclipped float64 weight can exceed even the float32 metric range.
-        "fipo_influence_weight_mean": mean(weight, 1.0).clamp_max(torch.finfo(torch.float32).max),
-        "fipo_safety_keep_ratio": mean(~safety_triggered, 1.0),
-        "fipo_clipfrac": mean(clipped, 0.0),
+        "fipo_future_kl_mean": torch.where(active, future_kl, 0.0).to(torch.float32).detach(),
+        "fipo_influence_weight_mean": torch.where(active, metric_weight, 0.0).to(torch.float32).detach(),
+        "fipo_safety_keep_ratio": (active & ~safety_triggered).to(torch.float32).detach(),
+        "fipo_clipfrac": (active & clipped).to(torch.float32).detach(),
     }
 
 

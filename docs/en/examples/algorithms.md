@@ -485,7 +485,9 @@ $$
 
 The participation indicator $p_t$ is zero for masked tokens and, by default, for ratios above the Dual-Clip threshold. Those positions still count toward the distance. For example, with $\gamma=0.5$, a token two positions ahead contributes one quarter of its value even if the intervening token is masked.
 
-Equation (7) clips the exponential influence weight. Relax bounds $\alpha F_t$ before exponentiation using `--fipo-max-future-kl` and a dtype-safe upper limit, then clips the result to the configured weight range. If the advantage is negative and the original ratio $\exp(-\mathrm{ppo\_kl}_t)$ exceeds the safety threshold, Relax clamps this weight to $[0.8,1]$ by default. The detached weight multiplies the PPO-Clip loss after optional Dual-Clip. The PPO upper margin `--eps-clip-high` defaults to `--eps-clip`. With the other defaults, `--fipo-alpha 0 --fipo-dual-clip none` recovers ordinary PPO-Clip for ratios within the numerical safety limits.
+Equation (7) uses the exponential weight $\exp(\alpha F_t)$. Before exponentiation, Relax bounds $\alpha F_t$ using `--fipo-max-future-kl` and a dtype-safe upper limit. Each active token uses one clipping range. The usual range is `[clip_low, clip_high]` (default `[1.0, 1.2]`). If the advantage is negative and the original ratio $\exp(-\mathrm{ppo\_kl}_t)$ exceeds the safety threshold, Relax clips the raw exponential directly to `[safety_min_weight, 1.0]` (default `[0.8, 1.0]`). For example, the safeguard preserves a raw weight of $\exp(-0.15) \approx 0.861$ with the default settings.
+
+The detached weight multiplies the PPO-Clip loss after optional Dual-Clip. The PPO upper margin `--eps-clip-high` defaults to `--eps-clip`. With the other defaults, `--fipo-alpha 0 --fipo-dual-clip none` recovers ordinary PPO-Clip for ratios within the numerical safety limits.
 
 In `--true-on-policy-mode` the old log probabilities come from the same forward pass with gradients detached. The future KL is zero and the default weight is one. Gradients still flow through the current log probabilities.
 
@@ -502,7 +504,7 @@ Use `none` to disable either influence bound, the safety threshold or Dual-Clip.
 | `--fipo-clip-low` | 1.0 | Nonnegative influence floor |
 | `--fipo-clip-high` | 1.2 | Nonnegative influence ceiling, at least the floor when both are set |
 | `--fipo-safety-threshold` | 2.0 | Positive ratio threshold for the negative-advantage safeguard |
-| `--fipo-safety-min-weight` | 0.8 | Safety floor in [0, 1]. The safety ceiling is 1 |
+| `--fipo-safety-min-weight` | 0.8 | Safety floor in [0, 1]. When triggered, the safeguard replaces the usual clipping range and clamps the raw exponential weight to `[safety_min_weight, 1.0]` |
 | `--fipo-dual-clip` | 3.0 | Dual-Clip factor greater than 1, also used for participation filtering |
 | `--disable-fipo-dual-clip-participation-mask` | off | Include high-ratio tokens in future KL while retaining Dual-Clip in the loss |
 | `--fipo-max-future-kl` | 20.0 | Positive bound on the scaled exponent input, subject to a dtype-safe ceiling |
@@ -512,7 +514,9 @@ Use `none` to disable either influence bound, the safety threshold or Dual-Clip.
 
 Each packed response has its own suffix. Static and dynamic context parallelism (CP) gather complete response log probabilities before scanning and slice the results back to each rank. Only the local PPO surrogate contributes gradients. The scan carries the suffix across blocks, so the block width controls computation and memory without truncating long responses.
 
-The four diagnostics use active local tokens. `fipo_future_kl_mean` averages the discounted sum and `fipo_influence_weight_mean` averages the final weight. `fipo_safety_keep_ratio` counts the fraction that did not trigger the safeguard. `fipo_clipfrac` measures influence clipping before the safeguard, while `pg_clipfrac` measures PPO clipping. With no active tokens the four FIPO values are 0, 1, 1 and 0, respectively.
+`fipo_future_kl_mean` measures the mean discounted sum and `fipo_influence_weight_mean` measures the mean final weight. `fipo_safety_keep_ratio` is the fraction of tokens that did not trigger the safeguard. `fipo_clipfrac` counts the fraction whose raw exponential weight falls outside the usual clipping range, even when the safeguard applies. `pg_clipfrac` measures PPO clipping separately.
+
+All four diagnostics use the same per-token `sum_of_sample_mean` reduction as `pg_clipfrac` and `ppo_kl`. By default, each sample contributes its mean over valid tokens, and the step averages these means over the global batch. With `--calculate-per-token-loss`, the step averages over all valid tokens globally. Each CP rank contributes only its local share, so an empty shard contributes zero and the result matches an unsharded batch. All four metrics are zero on a step with no valid tokens.
 
 ---
 

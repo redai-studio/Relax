@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from relax.algorithms import ALGORITHM_SPECS, get_algorithm
 from relax.algorithms.fipo import (
     FIPOConfig,
     compute_discounted_future_kl,
@@ -23,7 +24,7 @@ from relax.algorithms.fipo import (
     compute_fipo_loss,
     compute_per_token_kl,
 )
-from relax.algorithms.policy import compute_policy_loss_for, policy_loss_fipo
+from relax.algorithms.policy import POLICY_LOSS_FNS, compute_policy_loss_for, policy_loss_fipo
 from relax.utils.training.ppo_utils import compute_approx_kl, compute_policy_loss
 
 
@@ -152,7 +153,8 @@ def test_fipo_no_active_tokens_keep_gradient_path(lengths: list[int]) -> None:
     assert torch.equal(kl.grad, torch.zeros_like(kl))
     assert torch.equal(loss, torch.zeros_like(kl)) and not frac.any()
     assert tuple(metrics) == METRICS
-    assert torch.equal(torch.stack(list(metrics.values())), torch.tensor([0.0, 1.0, 1.0, 0.0]))
+    for value in metrics.values():
+        torch.testing.assert_close(value, torch.zeros_like(kl))
 
 
 def test_fipo_loss_empty_response_between_active_rows() -> None:
@@ -169,10 +171,13 @@ def test_fipo_zero_weight_and_zero_advantage_at_extreme_ratios(dtype: torch.dtyp
     kl = torch.tensor([-10000.0, -10000.0], dtype=dtype, requires_grad=True)
     adv = kl.new_tensor([-2, 0])
     mask = torch.ones_like(kl)
-    config = FIPOConfig(clip_low=0, clip_high=0, safety_min_weight=0, dual_clip=None)
+    config = FIPOConfig(clip_low=0, clip_high=0, safety_threshold=None, dual_clip=None)
     weight, metrics = compute_fipo_influence(kl[None], adv[None], mask[None], config)
     assert torch.equal(weight, torch.zeros_like(weight))
-    assert metrics["fipo_safety_keep_ratio"] == 0.5
+    assert metrics["fipo_safety_keep_ratio"].all()
+    guarded, metrics = compute_fipo_influence(kl[None], adv[None], mask[None], replace(config, safety_threshold=2))
+    torch.testing.assert_close(guarded, kl.new_tensor([[1, 0]]))
+    torch.testing.assert_close(metrics["fipo_safety_keep_ratio"], torch.tensor([[0.0, 1.0]]))
     for settings in (config, FIPOConfig(alpha=0, dual_clip=None)):
         loss, frac, _ = _loss(kl, adv, [mask], settings)
         grad = torch.autograd.grad(loss.sum(), kl)[0]
@@ -189,7 +194,20 @@ def test_fipo_masked_nonfinite_inputs_cannot_poison_gradients() -> None:
     loss.sum().backward()
     torch.testing.assert_close(loss, torch.tensor([-math.exp(0.0125), 0, 0, math.exp(0.2)]))
     torch.testing.assert_close(kl.grad, -loss.detach())
-    assert not frac.any() and all(v.isfinite() for v in metrics.values())
+    assert not frac.any() and all(v.isfinite().all() for v in metrics.values())
+    assert all(torch.equal(v[1:3], torch.zeros(2)) for v in metrics.values())
+
+
+def test_fipo_default_safety_clamps_unclipped_exponential() -> None:
+    kl = torch.full((3,), -math.log(2.5))
+    weights, metrics = compute_fipo_influence(
+        kl, -torch.ones(3), torch.ones(3), FIPOConfig(), future_kl=torch.tensor([-0.15, -1.0, 2.0])
+    )
+    torch.testing.assert_close(weights, torch.tensor([math.exp(-0.15), 0.8, 1.0]))
+    assert 0.8 < weights[0] < 1.0
+    torch.testing.assert_close(metrics["fipo_influence_weight_mean"], weights)
+    torch.testing.assert_close(metrics["fipo_safety_keep_ratio"], torch.zeros(3))
+    torch.testing.assert_close(metrics["fipo_clipfrac"], torch.ones(3))
 
 
 def test_fipo_negative_advantage_safety_and_range_clipping() -> None:
@@ -200,8 +218,8 @@ def test_fipo_negative_advantage_safety_and_range_clipping() -> None:
         -ratios.log(), adv, torch.ones_like(adv), config, future_kl=torch.tensor([[2.0, 2.0, 2.0, -1.0, -2.0]])
     )
     torch.testing.assert_close(weights, torch.tensor([[1.2, 1.0, 1.2, 0.8, 0.3]]))
-    assert metrics["fipo_safety_keep_ratio"] == pytest.approx(3 / 5)
-    assert metrics["fipo_clipfrac"] == pytest.approx(4 / 5)
+    torch.testing.assert_close(metrics["fipo_safety_keep_ratio"], torch.tensor([[1.0, 0, 1, 0, 1]]))
+    torch.testing.assert_close(metrics["fipo_clipfrac"], torch.tensor([[1.0, 1, 1, 0, 1]]))
 
 
 def test_fipo_dual_clip_exclusion_preserves_distance_and_objective() -> None:
@@ -290,9 +308,9 @@ def test_fipo_seeded_ragged_influence_under_autocast() -> None:
             ratios = signed.exp()
             terms = {"k1": signed, "k2": signed**2 / 2, "k3": ratios.reciprocal() + signed - 1}[mode]
             future = _oracle(terms, active, ratios <= 3, gamma)
-            expected = (config.alpha * future).exp().clamp(0.85, 1.35)
+            raw = (config.alpha * future).exp()
             high_negative = (adv < 0) & (ratios > 1.6)
-            expected[high_negative] = expected[high_negative].clamp_max(1.0)
+            expected = torch.where(high_negative, raw.clamp(0.8, 1.0), raw.clamp(0.85, 1.35))
             with torch.autocast("cpu", dtype=torch.bfloat16):
                 weights, metrics = compute_fipo_influence(kl, adv, active, config)
                 rows = [row[:n] for row, n in zip(terms.to(dtype), lengths, strict=True)]
@@ -302,7 +320,7 @@ def test_fipo_seeded_ragged_influence_under_autocast() -> None:
                     rows, masks, keep, gamma=gamma, chunk_size=config.chunk_size
                 )
             torch.testing.assert_close(weights, expected.to(dtype))
-            assert all(v.isfinite() for v in metrics.values())
+            assert all(v.isfinite().all() for v in metrics.values())
             for result, row, mask, participates in zip(packed, rows, masks, keep, strict=True):
                 reference = _oracle(row[None], mask[None], participates[None], gamma)[0]
                 torch.testing.assert_close(result, reference.to(result.dtype), rtol=2e-6, atol=2e-6)
@@ -364,9 +382,44 @@ assert (spec.reward_normalizer, spec.advantage_fn, spec.policy_loss_fn) == ("gro
     subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[3], check=True, timeout=30)
 
 
-def test_fipo_dispatch_context_and_scalar_contract() -> None:
+@pytest.mark.parametrize(
+    ("names", "error"), [(("",), "empty"), (("x", "x"), "duplicate"), (("m2po_eps_low",), "overlap")]
+)
+def test_fipo_rejects_invalid_token_metric_names(names: tuple[str, ...], error: str) -> None:
+    with pytest.raises(ValueError, match=error):
+        replace(get_algorithm("m2po"), policy_token_metric_names=names)
+
+
+def test_policy_dispatch_normalizes_scalar_then_token_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
+    spec = replace(get_algorithm("grpo"), policy_scalar_metric_names=("scale",), policy_token_metric_names=("score",))
+    monkeypatch.setitem(ALGORITHM_SPECS, spec.name, spec)
+    x = torch.tensor([0.25, -0.5], dtype=torch.float64, requires_grad=True)
+    monkeypatch.setitem(POLICY_LOSS_FNS, spec.policy_loss_fn, lambda *args, **kwargs: (x, x, 2, x))
+    _, _, metrics = compute_policy_loss_for(
+        SimpleNamespace(advantage_estimator=spec.name), log_probs=x, ppo_kl=x, advantages=x
+    )
+    torch.testing.assert_close(metrics["scale"], torch.tensor(2.0))
+    torch.testing.assert_close(metrics["score"], torch.tensor([0.25, -0.5]))
+    assert not metrics["score"].requires_grad
+
+
+@pytest.mark.parametrize("value", [1.0, torch.ones(1, 2), torch.ones(2, dtype=torch.complex64)])
+def test_fipo_dispatch_rejects_invalid_token_metrics(monkeypatch: pytest.MonkeyPatch, value: object) -> None:
+    x = torch.ones(2)
+    monkeypatch.setitem(POLICY_LOSS_FNS, "fipo", lambda *args, **kwargs: (x, x, value, x, x, x))
+    with pytest.raises(ValueError, match="fipo_future_kl_mean"):
+        compute_policy_loss_for(
+            SimpleNamespace(advantage_estimator="fipo"),
+            log_probs=x,
+            ppo_kl=x,
+            advantages=x,
+            fipo_context={"loss_masks": [x]},
+        )
+
+
+def test_fipo_dispatch_context_and_token_contract() -> None:
     args = SimpleNamespace(advantage_estimator="fipo", eps_clip=0.2, eps_clip_high=None, fipo_gamma=0.0)
-    log_probs = torch.tensor([math.log(1.5), 0.0], requires_grad=True)
+    log_probs = torch.tensor([math.log(1.5), 0.0], dtype=torch.float64, requires_grad=True)
     inputs = {"log_probs": log_probs, "ppo_kl": -log_probs, "advantages": torch.ones_like(log_probs)}
     with pytest.raises(ValueError, match="fipo_context"):
         compute_policy_loss_for(args, **inputs)
@@ -376,12 +429,13 @@ def test_fipo_dispatch_context_and_scalar_contract() -> None:
     assert tuple(metrics) == METRICS
     for actual, expected in zip(direct, (loss, frac, *metrics.values()), strict=True):
         torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(loss, torch.tensor([-1.44, -1.0]))
+    torch.testing.assert_close(loss, log_probs.new_tensor([-1.44, -1.0]))
     assert torch.equal(frac, torch.tensor([1.0, 0.0]))
     for value in metrics.values():
-        assert value.ndim == 0 and value.dtype == torch.float32
+        assert value.shape == log_probs.shape and value.dtype == torch.float32
         assert value.device == log_probs.device and not value.requires_grad
-    torch.testing.assert_close(torch.stack(list(metrics.values())), torch.tensor([math.log(1.5) / 2, 1.1, 1, 0.5]))
+    expected = torch.tensor([[math.log(1.5), 0], [1.2, 1], [1, 1], [1, 0]])
+    torch.testing.assert_close(torch.stack(list(metrics.values())), expected)
 
 
 def test_fipo_rejects_ambiguous_or_inconsistent_boundaries() -> None:

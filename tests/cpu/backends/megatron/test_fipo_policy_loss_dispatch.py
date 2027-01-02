@@ -104,7 +104,7 @@ def test_fipo_true_on_policy_preserves_score_gradient(monkeypatch: pytest.Monkey
     logits = torch.zeros(1, 4, 4, requires_grad=True)
     loss, metrics = loss_module.policy_loss_function(args, batch, logits, torch.sum)
     assert loss == -1 and metrics["ppo_kl"] == metrics["fipo_future_kl_mean"] == 0
-    assert metrics["fipo_influence_weight_mean"] == 1 and metrics["pg_clipfrac"] == 0
+    assert metrics["fipo_influence_weight_mean"] == 2 and metrics["pg_clipfrac"] == 0
     # At a uniform policy the gradient is A * (1/V - one_hot(target)).
     expected = torch.zeros_like(logits)
     expected[0, 1] = torch.tensor([0.5, 0.5, -1.5, 0.5])
@@ -112,20 +112,60 @@ def test_fipo_true_on_policy_preserves_score_gradient(monkeypatch: pytest.Monkey
     torch.testing.assert_close(torch.autograd.grad(loss, logits)[0], expected)
 
 
+def _uniform_policy_batch(
+    monkeypatch: pytest.MonkeyPatch, ratios: list[float], cp_size: int, rank: int
+) -> tuple[dict[str, Any], torch.Tensor]:
+    """Score uniform logits, supplying only the other CP rank's log probabilities."""
+    _setup_rank(monkeypatch, cp_size, rank)
+    length = len(ratios)
+    current = torch.full((length,), -math.log(8))
+    old = current - torch.tensor(ratios).log()
+    width = length + 2
+    if cp_size == 2:
+        # With two prompt tokens, rank 0 owns no predictors for length 1
+        # and only the first predictor for length 3.
+        split = {1: 0, 3: 1}[length]
+        local = slice(0, split) if rank == 0 else slice(split, length)
+        remote = iter((current, old))
+
+        def all_reduce(part: torch.Tensor, *, group: object) -> torch.Tensor:
+            assert group == "static"
+            other = next(remote).clone()
+            other[local] = 0
+            return part + other
+
+        monkeypatch.setattr(cp_utils, "dist", SimpleNamespace(nn=SimpleNamespace(all_reduce=all_reduce)))
+        old = old[local]
+        width = 2 * math.ceil(width / 4)
+    batch = _batch([old], [-torch.ones_like(old)], [torch.ones(length)])
+    return batch, torch.zeros(1, width, 8, requires_grad=True)
+
+
 @pytest.mark.parametrize("per_token", [False, True])
 def test_fipo_empty_microbatch_keeps_backward(monkeypatch: pytest.MonkeyPatch, per_token: bool) -> None:
-    _setup_rank(monkeypatch, 1, 0)
     args = _args(per_token)
-    batch = _batch([], [], [])
-    logits = torch.ones(1, 1, 4, requires_grad=True)
-    raw, metrics = loss_module.policy_loss_function(args, batch, logits, torch.sum)
-    assert raw == metrics["pg_loss"] == metrics["pg_clipfrac"] == metrics["ppo_kl"] == 0
-    assert metrics["fipo_influence_weight_mean"] == metrics["fipo_safety_keep_ratio"] == 1
-    assert metrics["fipo_future_kl_mean"] == metrics["fipo_clipfrac"] == 0
-    loss, count, log = loss_module.loss_function(args, batch, num_microbatches=1, logits=logits)
-    assert loss == log["num_tokens"] == 0 and count == (0 if per_token else 1)
-    assert log["values"].isfinite().all()
-    assert torch.equal(torch.autograd.grad(loss, logits)[0], torch.zeros_like(logits))
+    args.use_kl_loss = args.use_opsm = args.get_mismatch_metrics = True
+    args.kl_loss_type = "k3"
+    args.use_unbiased_kl = True
+    args.kl_loss_coef = 0.1
+    args.opsm_delta = 0.2
+    args.custom_tis_function_path = None
+    batch, logits = _uniform_policy_batch(monkeypatch, [1.0], 1, 0)
+    batch.update(ref_log_probs=batch["log_probs"], rollout_log_probs=batch["log_probs"])
+    _, _, reference = loss_module.loss_function(args, batch, num_microbatches=1, logits=logits)
+    assert {"kl_loss", "opsm_clipfrac", "mismatch_kl", "fipo_clipfrac"} <= set(reference["keys"])
+
+    for ratios, size in [([], 1), ([1.0, 1.0], 1), ([1.0], 2)]:
+        batch, logits = _uniform_policy_batch(monkeypatch, ratios, size, 0)
+        if size == 1:
+            batch["loss_masks"][0].zero_()
+        batch.update(ref_log_probs=batch["log_probs"], rollout_log_probs=batch["log_probs"])
+        loss, count, log = loss_module.loss_function(args, batch, num_microbatches=1, logits=logits)
+        assert loss == log["num_tokens"] == 0 and count == (0 if per_token else 1)
+        assert log["keys"] == reference["keys"]
+        normalized = loss_module.normalize_reduced_loss_metrics(log["keys"], log["values"].tolist())
+        assert normalized == dict.fromkeys(reference["keys"], 0.0)
+        assert torch.equal(torch.autograd.grad(loss, logits)[0], torch.zeros_like(logits))
 
 
 def test_fipo_cp_opsm_shares_gather_and_ignores_masked_outlier(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -200,14 +240,50 @@ def test_fipo_megatron_reductions_and_metric_denominators(monkeypatch: pytest.Mo
         assert source["pg_clipfrac"] == pytest.approx(1 / first + 1 / second)
         assert source["ppo_kl"] == pytest.approx(-math.log(1.69) / first - math.log(1.25) / second)
     expected_metrics = {
-        "fipo_future_kl_mean": (1.5 * math.log(1.69) + math.log(0.5) + 1.25 * math.log(2.5)) / 5,
-        "fipo_influence_weight_mean": 5.4 / 5,
-        "fipo_safety_keep_ratio": 4 / 5,
-        "fipo_clipfrac": 4 / 5,
+        "fipo_future_kl_mean": 1.5 * math.log(1.69) / first + (math.log(0.5) + 1.25 * math.log(2.5)) / second,
+        "fipo_influence_weight_mean": 2.4 / first + 3 / second,
+        "fipo_safety_keep_ratio": 2 / first + 2 / second,
+        "fipo_clipfrac": 2 / first + 2 / second,
     }
     for name, value in expected_metrics.items():
         assert metrics[name] == pytest.approx(value)
-        assert logged[name] == pytest.approx(value * (5 if per_token else 1))
+        assert logged[name] == pytest.approx(value)
+
+
+@pytest.mark.parametrize("per_token", [False, True])
+@pytest.mark.parametrize(("dp_size", "cp_size"), [(1, 1), (1, 2), (2, 2)])
+def test_fipo_step_metrics_across_microbatches_and_ranks(
+    monkeypatch: pytest.MonkeyPatch, per_token: bool, dp_size: int, cp_size: int
+) -> None:
+    args = _args(per_token)
+    responses = [[1.1], [1.0, 2.5, 1.0]]
+    logs = []
+    for dp_rank in range(dp_size):
+        microbatches = responses[dp_rank::dp_size]
+        for rank in range(cp_size):
+            for ratios in microbatches:
+                batch, logits = _uniform_policy_batch(monkeypatch, ratios, cp_size, rank)
+                _, _, log = loss_module.loss_function(args, batch, num_microbatches=len(microbatches), logits=logits)
+                if cp_size == 2 and rank == 0 and len(ratios) == 1:
+                    assert log["num_tokens"] == 0 and not log["values"].any()
+                logs.append(log)
+
+    keys = logs[0]["keys"]
+    assert all(log["keys"] == keys for log in logs)
+    values = torch.stack([log["values"] for log in logs]).sum(dim=0).tolist()
+    assert values[0] == (4 if per_token else 0)
+    if not per_token:
+        values[0] = args.global_batch_size
+    metrics = loss_module.normalize_reduced_loss_metrics(keys, values)
+    # The longer response has future KL [log(2.5)/2, log(2.5), 0].
+    # Both positive entries exceed the range, but only the second triggers safety.
+    short, long = (1 / 4, 1 / 4) if per_token else (1 / 2, 1 / 6)
+    assert metrics["fipo_future_kl_mean"] == pytest.approx(short * math.log(1.1) + long * 1.5 * math.log(2.5))
+    assert metrics["fipo_influence_weight_mean"] == pytest.approx(short * 1.1 + long * 3.2)
+    assert metrics["fipo_safety_keep_ratio"] == pytest.approx(short + long * 2)
+    assert metrics["fipo_clipfrac"] == pytest.approx(long * 2)
+    assert 0.8 < metrics["fipo_influence_weight_mean"] < 1.2
+    assert 0 < metrics["fipo_safety_keep_ratio"] < 1 and 0 < metrics["fipo_clipfrac"] < 1
 
 
 def test_fipo_megatron_packed_responses_do_not_leak(monkeypatch: pytest.MonkeyPatch) -> None:

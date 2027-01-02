@@ -1366,18 +1366,6 @@ def policy_loss_function(
     is_token_global = algorithm.advantage_normalization == "token_global"
     is_score_centering = algorithm.policy_loss_fn == "score_centering"
     is_fipo = algorithm.policy_loss_fn == "fipo"
-    if is_fipo and not batch["loss_masks"] and not batch["response_lengths"]:
-        # No responses at all. A rank with empty shards of real responses must
-        # still join the CP collectives below.
-        empty = logits[:0].reshape(-1).float()
-        loss = empty.sum()
-        if reentrant_checkpoint and torch.is_grad_enabled() and args.entropy_coef == 0:
-            return loss, {}
-        _, _, metrics = compute_policy_loss_for(
-            args, log_probs=empty, ppo_kl=empty, advantages=empty, fipo_context={"loss_masks": []}
-        )
-        keys = ("loss", "pg_loss", "entropy_loss", "pg_clipfrac", "ppo_kl")
-        return loss, {**dict.fromkeys(keys, loss.detach()), **metrics}
 
     if isinstance(batch["advantages"], list):
         advantages = torch.cat(batch["advantages"], dim=0)
@@ -1530,7 +1518,7 @@ def policy_loss_function(
     if algorithm.kl_level == "token":
         ppo_kl = old_log_probs - log_probs
 
-    pg_loss, pg_clipfrac, policy_scalar_metrics = compute_policy_loss_for(
+    pg_loss, pg_clipfrac, policy_metrics = compute_policy_loss_for(
         args,
         log_probs=log_probs,
         ppo_kl=ppo_kl,
@@ -1735,10 +1723,12 @@ def policy_loss_function(
     if args.use_opsm:
         reported_loss["opsm_clipfrac"] = opsm_clipfrac
 
-    duplicate_policy_metrics = reported_loss.keys() & policy_scalar_metrics.keys()
+    duplicate_policy_metrics = reported_loss.keys() & policy_metrics.keys()
     if duplicate_policy_metrics:
-        raise ValueError(f"Policy scalar metrics would overwrite existing metrics: {sorted(duplicate_policy_metrics)}")
-    reported_loss.update(policy_scalar_metrics)
+        raise ValueError(f"Policy metrics would overwrite existing metrics: {sorted(duplicate_policy_metrics)}")
+    for name in algorithm.policy_token_metric_names:
+        policy_metrics[name] = sum_of_sample_mean(policy_metrics[name]).clone().detach()
+    reported_loss.update(policy_metrics)
 
     return loss, reported_loss
 
@@ -2332,15 +2322,12 @@ def loss_function(
           (pairs for embedding, tokens otherwise).
     """
     is_embedding = is_embedding_sft_mode(args)
-    empty_fipo = not batch["loss_masks"] and args.loss_type == "policy_loss" and args.advantage_estimator == "fipo"
     if is_embedding:
         if num_microbatches != 1:
             raise ValueError("embedding requires one complete contrastive microbatch per optimizer update")
         # A single-token sequence can yield a useful embedding even when its
         # shifted language-model mask is empty.
         num_tokens = logits.new_tensor(len(batch["total_lengths"]) // 2, dtype=torch.int)
-    elif empty_fipo:
-        num_tokens = logits.new_zeros((), dtype=torch.int)
     else:
         # Count this rank's contributing tokens so the CP reduction counts
         # each token once, including when the CP degree changes per microbatch.
@@ -2355,21 +2342,17 @@ def loss_function(
             dynamic_cp_rank=batch.get("dynamic_cp_rank", None),
         )
 
-    sum_of_sample_mean = (
-        torch.sum
-        if empty_fipo
-        else get_sum_of_sample_mean(
-            batch["total_lengths"],
-            batch["response_lengths"],
-            batch["loss_masks"],
-            args.calculate_per_token_loss,
-            args.qkv_format,
-            batch.get("max_seq_lens", None),
-            batch.get("padded_total_lengths", None),
-            dynamic_cp_size=batch.get("dynamic_cp_size", None),
-            dynamic_cp_rank=batch.get("dynamic_cp_rank", None),
-            sample_denoms=batch.get("sample_index_mask_sums", None),
-        )
+    sum_of_sample_mean = get_sum_of_sample_mean(
+        batch["total_lengths"],
+        batch["response_lengths"],
+        batch["loss_masks"],
+        args.calculate_per_token_loss,
+        args.qkv_format,
+        batch.get("max_seq_lens", None),
+        batch.get("padded_total_lengths", None),
+        dynamic_cp_size=batch.get("dynamic_cp_size", None),
+        dynamic_cp_rank=batch.get("dynamic_cp_rank", None),
+        sample_denoms=batch.get("sample_index_mask_sums", None),
     )
 
     loss, log = _compute_loss_and_metrics(

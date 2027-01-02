@@ -417,7 +417,7 @@ PPO 当前支持同步 colocate 模式，并要求在 `--resource` 中包含 `cr
 | `--fipo-clip-low` | float / none | 1.0 | 影响权重下界，须非负 |
 | `--fipo-clip-high` | float / none | 1.2 | 影响权重上界，须非负且不低于已设置的下界 |
 | `--fipo-safety-threshold` | float / none | 2.0 | 触发负优势保护的重要性比阈值，须为正数 |
-| `--fipo-safety-min-weight` | float | 0.8 | 保护下界，取值范围为 [0, 1]。保护上界为 1 |
+| `--fipo-safety-min-weight` | float | 0.8 | 保护下界，取值范围为 [0, 1]。触发保护时，改用 `[safety_min_weight, 1.0]` 直接裁剪原始指数权重 |
 | `--fipo-dual-clip` | float / none | 3.0 | 大于 1 的 Dual-Clip 系数，也用作参与过滤阈值 |
 | `--disable-fipo-dual-clip-participation-mask` | flag | 关闭 | 允许高重要性比 token 参与未来 KL 累加，保留损失中的 Dual-Clip |
 | `--fipo-max-future-kl` | float | 20.0 | 缩放后指数输入的正数限幅，另受数据类型的安全上限约束 |

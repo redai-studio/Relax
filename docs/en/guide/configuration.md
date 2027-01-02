@@ -417,7 +417,7 @@ These settings apply to `--advantage-estimator fipo`. For optional numbers, use 
 | `--fipo-clip-low` | float / none | 1.0 | Nonnegative influence floor |
 | `--fipo-clip-high` | float / none | 1.2 | Nonnegative influence ceiling, at least the floor when both are set |
 | `--fipo-safety-threshold` | float / none | 2.0 | Positive ratio threshold for the negative-advantage safeguard |
-| `--fipo-safety-min-weight` | float | 0.8 | Safety floor in [0, 1]. The safety ceiling is 1 |
+| `--fipo-safety-min-weight` | float | 0.8 | Safety floor in [0, 1]. When triggered, the safeguard replaces the usual clipping range and clamps the raw exponential weight to `[safety_min_weight, 1.0]` |
 | `--fipo-dual-clip` | float / none | 3.0 | Dual-Clip factor greater than 1, also used for participation filtering |
 | `--disable-fipo-dual-clip-participation-mask` | flag | off | Include high-ratio tokens in future KL while retaining Dual-Clip in the loss |
 | `--fipo-max-future-kl` | float | 20.0 | Positive bound on the scaled exponent input, subject to a dtype-safe ceiling |

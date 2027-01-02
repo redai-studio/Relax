@@ -485,7 +485,9 @@ $$
 
 被掩码排除的位置以及默认情况下重要性比超过 Dual-Clip 阈值的位置，其参与标记 $p_t$ 均为 0。这些位置仍计入折扣距离。例如，当 $\gamma=0.5$ 时，后面第二个 token 的贡献为其原值的四分之一，即使中间的 token 被掩码排除也一样。
 
-公式（7）对指数影响权重进行裁剪。Relax 在取指数前用 `--fipo-max-future-kl` 和数据类型的安全上限约束 $\alpha F_t$，再将指数结果裁剪到配置的权重区间内。若优势为负且原始重要性比 $\exp(-\mathrm{ppo\_kl}_t)$ 超过安全阈值，Relax 默认将该权重进一步限制在 $[0.8,1]$ 内。权重不参与反向传播，直接乘到经过可选 Dual-Clip 的 PPO-Clip 损失上。PPO 裁剪上界参数 `--eps-clip-high` 默认沿用 `--eps-clip`。其他设置保留默认值且重要性比处于数值安全范围内时，使用 `--fipo-alpha 0 --fipo-dual-clip none` 即可恢复普通 PPO-Clip。
+公式（7）使用指数权重 $\exp(\alpha F_t)$。Relax 在取指数前用 `--fipo-max-future-kl` 和数据类型的安全上限约束 $\alpha F_t$。每个有效 token 只使用一个裁剪区间。常规区间为 `[clip_low, clip_high]`，默认为 `[1.0, 1.2]`。若优势为负且原始重要性比 $\exp(-\mathrm{ppo\_kl}_t)$ 超过安全阈值，Relax 改用保护区间 `[safety_min_weight, 1.0]`（默认为 `[0.8, 1.0]`），直接裁剪原始指数权重。例如，在默认配置下触发保护时，原始权重 $\exp(-0.15) \approx 0.861$ 会保持不变。
+
+权重不参与反向传播，直接乘到经过可选 Dual-Clip 的 PPO-Clip 损失上。PPO 裁剪上界参数 `--eps-clip-high` 默认沿用 `--eps-clip`。其他设置保留默认值且重要性比处于数值安全范围内时，使用 `--fipo-alpha 0 --fipo-dual-clip none` 即可恢复普通 PPO-Clip。
 
 在 `--true-on-policy-mode` 下，旧策略对数概率来自同一次前向计算并已分离梯度。此时未来 KL 为 0，默认权重为 1，梯度仍通过当前策略对数概率回传。
 
@@ -502,7 +504,7 @@ $$
 | `--fipo-clip-low` | 1.0 | 影响权重下界，须非负 |
 | `--fipo-clip-high` | 1.2 | 影响权重上界，须非负且不低于已设置的下界 |
 | `--fipo-safety-threshold` | 2.0 | 触发负优势保护的重要性比阈值，须为正数 |
-| `--fipo-safety-min-weight` | 0.8 | 保护下界，取值范围为 [0, 1]。保护上界为 1 |
+| `--fipo-safety-min-weight` | 0.8 | 保护下界，取值范围为 [0, 1]。触发保护时，改用 `[safety_min_weight, 1.0]` 直接裁剪原始指数权重 |
 | `--fipo-dual-clip` | 3.0 | 大于 1 的 Dual-Clip 系数，也用作参与过滤阈值 |
 | `--disable-fipo-dual-clip-participation-mask` | 关闭 | 允许高重要性比 token 参与未来 KL 累加，保留损失中的 Dual-Clip |
 | `--fipo-max-future-kl` | 20.0 | 缩放后指数输入的正数限幅，另受数据类型的安全上限约束 |
@@ -512,7 +514,9 @@ $$
 
 打包后每条响应独立累加。静态和动态上下文并行（CP）均先收集每条响应的完整对数概率，扫描后再将结果切回各 rank。梯度只经过本地 PPO 目标。扫描时跨块传递后缀累加值，因此块宽只影响计算和内存开销，不会截断长响应。
 
-四个指标均基于本地有效 token。`fipo_future_kl_mean` 为折扣累加值的均值，`fipo_influence_weight_mean` 为最终权重的均值，`fipo_safety_keep_ratio` 为未触发安全保护的比例。`fipo_clipfrac` 统计安全保护前影响权重被裁剪的比例，`pg_clipfrac` 则统计 PPO 裁剪比例。没有有效 token 时，四个 FIPO 指标依次为 0、1、1、0。
+`fipo_future_kl_mean` 为折扣累加值的均值，`fipo_influence_weight_mean` 为最终权重的均值，`fipo_safety_keep_ratio` 为未触发安全保护的 token 比例。`fipo_clipfrac` 统计原始指数权重超出常规裁剪区间的 token 比例，触发安全保护的 token 也按常规区间统计。`pg_clipfrac` 单独统计 PPO 裁剪比例。
+
+这四个指标均按 token 计算，与 `pg_clipfrac` 和 `ppo_kl` 共用 `sum_of_sample_mean` 归约流程。默认先对每个样本的有效 token 求均值，再对全局批次中的样本求均值。启用 `--calculate-per-token-loss` 后，直接对全局所有有效 token 求均值。每个 CP rank 只贡献本地分片对应的部分，空分片的贡献为零，因此归约结果与未分片时一致。整个训练步都没有有效 token 时，四个指标均为零。
 
 ---
 
