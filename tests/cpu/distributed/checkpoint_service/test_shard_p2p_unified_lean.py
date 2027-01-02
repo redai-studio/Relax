@@ -142,6 +142,31 @@ def _load_weight_update():
 # 1. Transport (HIXL FabricMem + NIXL)
 
 
+def test_transport_hixl_fabric_mem_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The runtime exposes FabricMem even on drivers where importing a device handle will fail.
+    device = SimpleNamespace(type="npu", index=0)
+    mod = _FakeHixlMod()
+    monkeypatch.setattr(torch, "npu", MagicMock(), raising=False)
+    key = "RELAX_SHARD_P2P_HIXL_FABRIC_MEM"
+    monkeypatch.delenv(key, raising=False)
+    assert tr.resolve_hixl_fabric_mem(device, hixl_mod=mod)
+
+    monkeypatch.setenv(key, "0")
+    monkeypatch.setenv("RELAX_SHARD_P2P_HIXL_LISTEN_PORT", "26666")
+    monkeypatch.setenv("RELAX_SHARD_P2P_HIXL_MAX_ACTIVE_CHANNELS", "1")
+    assert not tr.resolve_hixl_fabric_mem(device, hixl_mod=mod)
+    tx = tr.HixlTransport(device, hixl_mod=mod, host_ip="127.0.0.1")
+    try:
+        assert not tx.use_fabric_mem
+        assert "EnableUseFabricMem" not in mod.engines[0].init_opts
+        assert json.loads(mod.engines[0].init_opts["GlobalResourceConfig"]) == {
+            "comm_resource_config.max_active_channels": 1,
+            "comm_resource_config.listen_port": 26666,
+        }
+    finally:
+        tx.close()
+
+
 def test_transport_hixl_and_nixl_lifecycle() -> None:
     assert tr.resolve_transport_kind(torch.device("cuda"), "auto") == "nixl"
     assert tr.resolve_transport_kind(SimpleNamespace(type="npu", index=0), "auto") == "hixl"

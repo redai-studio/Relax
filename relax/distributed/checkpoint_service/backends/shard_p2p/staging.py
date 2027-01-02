@@ -26,6 +26,7 @@ import os
 import struct
 import time
 import uuid
+import weakref
 from collections import defaultdict
 from contextlib import AbstractContextManager, nullcontext
 from multiprocessing import shared_memory
@@ -41,6 +42,7 @@ from .transport import (
     _QUARANTINED_RESOURCES,
     HixlTransport,
     NixlUcxTransport,
+    hixl_fabric_mem_disabled,
     resolve_hixl_fabric_mem,
     resolve_transport_kind,
 )
@@ -1125,6 +1127,47 @@ def _resolve_max_inflight_writes(max_inflight_writes: int | None, *, transport_k
     return DEFAULT_MAX_INFLIGHT_HIXL_WRITES if transport_kind == "hixl" else DEFAULT_MAX_INFLIGHT_RDMA_WRITES
 
 
+def _free_hixl_storage(ptr: int, device: torch.device) -> None:
+    import acl
+
+    with torch.npu.device(device):
+        status = acl.rt.free(ptr)
+    if status:
+        logger.error("HIXL staging aclrtFree failed on %s with status %s", device, status)
+
+
+def _alloc_hixl_huge_pages(shape: tuple[int, int], device: torch.device) -> torch.Tensor:
+    """Use ordinary HCCS pages for TX/RX only. Do not change the process-wide NPU allocator."""
+    import acl
+    import torch_npu
+
+    rows, width = shape
+    size = rows * width
+    # aclrtMemMallocPolicy in acl_rt.h. PyACL takes the numeric value.
+    acl_mem_malloc_huge_only = 1
+    with torch.npu.device(device):
+        ptr, status = acl.rt.malloc(size, acl_mem_malloc_huge_only)
+        if status:
+            raise RuntimeError(f"HIXL could not allocate {size} bytes of huge pages on {device}: status={status}")
+        try:
+            storage = torch_npu._C._construct_storage_from_data_pointer(ptr, device, size)
+        except BaseException:
+            _free_hixl_storage(ptr, device)
+            raise
+        # The storage is non-owning. Keep the allocation alive through slot views, including quarantine.
+        weakref.finalize(storage, _free_hixl_storage, ptr, device).atexit = False
+        meta = {
+            "device": device,
+            "dtype": torch.uint8,
+            "size": shape,
+            "stride": (width, 1),
+            "storage_offset": 0,
+            "nbytes": size,
+            "data_ptr": ptr,
+        }
+        return torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(meta, storage)
+
+
 class StagingPool:
     """Persistent bounded double-buffered GPU/NPU staging memory for one Actor
     or Rollout rank (allocated ONCE inside `torch_memory_saver.disable()`)."""
@@ -1177,7 +1220,9 @@ class StagingPool:
     def _peer_names(self) -> dict[int, str]:
         return self.transport._peer_names if self.transport is not None else {}
 
-    def _alloc_transport_storage(self, shape: tuple[int, ...]) -> torch.Tensor:
+    def _alloc_transport_storage(self, shape: tuple[int, int]) -> torch.Tensor:
+        if self.transport_kind == "hixl" and self.device.type == "npu" and hixl_fabric_mem_disabled():
+            return _alloc_hixl_huge_pages(shape, self.device)
         if self.transport_kind == "hixl" and self.device.type == "npu" and resolve_hixl_fabric_mem(self.device):
             prev_conf = os.environ.get("PYTORCH_NPU_ALLOC_CONF", "").strip()
             conf_tokens = [tok.strip() for tok in prev_conf.split(",") if tok.strip()]

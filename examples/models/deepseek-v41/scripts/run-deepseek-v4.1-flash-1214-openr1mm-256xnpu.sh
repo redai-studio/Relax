@@ -271,9 +271,12 @@ if "--sglang-speculative-dspark-block-size" in sys.argv[1:]:
         SGLANG_RAGGED_VERIFY_MODE="static",
         SGLANG_DSPARK_NVLINK_VOCAB_GATHER="0",
     )
+fabric_key = "RELAX_SHARD_P2P_HIXL_FABRIC_MEM"
 if "--use-shard-p2p-weight-sync" in sys.argv[1:]:
     # Only actors write remote shards. Rollout keeps a single HIXL channel for the receiver.
     rollout_env["RELAX_SHARD_P2P_HIXL_MAX_ACTIVE_CHANNELS"] = "1"
+    if (fabric := custom_env.get(fabric_key, env.get(fabric_key, os.getenv(fabric_key)))) is not None:
+        rollout_env[fabric_key] = fabric
 home = Path.home()
 paths = [
     os.environ["FSDP_TURBO_ROOT"], os.environ["RELAX"],
@@ -335,6 +338,9 @@ for key in (
     workers[key] = env.get(key, os.environ[key])
 for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "PYTORCH_NPU_ALLOC_CONF"):
     workers[key] = worker_overrides.get(key, os.environ[key])
+# Both peers must advertise the same HIXL transport mode.
+if "--use-shard-p2p-weight-sync" in sys.argv[1:] and fabric_key in rollout_env:
+    workers[fabric_key] = rollout_env[fabric_key]
 env.update(workers)
 names = [
     *workers,

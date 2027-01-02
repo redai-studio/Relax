@@ -75,9 +75,16 @@ The managed engines share a job-scoped admin key. To supply your own, mount the 
 
 ### Optional Shard P2P
 
-Check the host driver on every node with `npu-smi info`. HIXL needs to reserve a virtual address range and register Fabric memory. In two-host tests on 910C, both CANN 9.2.0 and 9.3.0 completed transfers with driver 26.1.3. Driver 25.2.1 failed during address reservation and 25.5.1 failed during registration. If either operation fails, use the default shared-memory path. Validate the full model on fresh engines before a longer run.
+Check the driver on each host with `npu-smi info`. HIXL normally selects FabricMem when the runtime advertises support. In two-host tests on 910C, this worked on driver 26.1.3 with both CANN 9.2.0 and 9.3.0. With driver 25.2.1, virtual address reservation failed. With 25.5.1, registration failed.
+
+On a cluster with either affected driver, set `RELAX_SHARD_P2P_HIXL_FABRIC_MEM=0` before launching. The script applies it to both the actor and the rollout engines. Only the HIXL send and receive buffers use dedicated device huge pages. The actor keeps its expandable allocator. Leave the variable unset for automatic selection.
+
+The actor and rollout engine share a device. When using HIXL without FabricMem, give the rollout engine a separate, unused device port through `RELAX_ROLLOUT_EXTRA_ENV_VARS`. The example uses 26666 for the receiver and leaves the actor on the HIXL default of 16666. Test both the initial load and the first policy update on fresh engines before a longer run.
 
 ```bash
+# Use this override on drivers that cannot register FabricMem.
+export RELAX_SHARD_P2P_HIXL_FABRIC_MEM=0
+export RELAX_ROLLOUT_EXTRA_ENV_VARS=RELAX_SHARD_P2P_HIXL_LISTEN_PORT=26666
 sync_args=(--use-shard-p2p-weight-sync --shard-p2p-staging-buffer-size 128)
 NUM_STEPS=4 bash "$script" --skip-eval-before-train "${sync_args[@]}" --check-shard-p2p-weight-consistency
 ```
@@ -86,7 +93,7 @@ Shard P2P uses the native loader for parameters that need packing or conversion,
 
 The script sets `RELAX_SHARD_P2P_HIXL_MAX_ACTIVE_CHANNELS=1` only in rollout workers when Shard P2P is enabled. The engines receive remote writes and broadcast the shards across replicas. Limiting HIXL stream use on the receivers leaves room for decode graphs. Keep the actor setting unset. Each actor can write to multiple peers and needs a transfer slot per peer.
 
-Look for `Shard P2P mode=unified` and `transport=hixl scatter=triton` in the logs. The reported `direct_pct` divides direct bytes by all registered parameter bytes in one replica, including frozen weights. With the consistency check enabled, expect two `consistency_check PASSED` messages with `mismatches=0`. The first compares the initial weights with native loading. The second checks the first updated policy. Exclude both audits and graph capture from steady-state timing.
+Look for `Shard P2P mode=unified` and `transport=hixl scatter=triton` in the logs. The reported `direct_pct` divides direct bytes by all registered parameter bytes in one replica, including frozen weights. With the consistency check enabled, expect two `consistency_check PASSED` messages with `mismatches=0`. The first compares the initial weights with native loading. The second checks the first updated policy. Exclude both audits and graph capture from steady-state timing. Compare `perf/weight_sync_time` for the full synchronization, including native loading and any consistency checks, and `perf/update_weights_time` for the update including the switch between training and rollout. For the default shared-memory path, omit the Shard P2P flags.
 
 ### Save and resume
 

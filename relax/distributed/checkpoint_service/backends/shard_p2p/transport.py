@@ -32,12 +32,17 @@ def resolve_transport_kind(device: torch.device, override: str | None = None) ->
     return ("hixl" if device.type == "npu" else "nixl") if raw == "auto" else raw
 
 
+def hixl_fabric_mem_disabled() -> bool:
+    """Opt out on hosts that expose FabricMem but cannot import its device handles."""
+    return os.getenv("RELAX_SHARD_P2P_HIXL_FABRIC_MEM") == "0"
+
+
 def resolve_hixl_fabric_mem(
     device: torch.device, override: bool | None = None, *, hixl_mod: Any | None = None
 ) -> bool:
     if override is not None:
         return bool(override)
-    if device.type != "npu":
+    if device.type != "npu" or hixl_fabric_mem_disabled():
         return False
     if hixl_mod is None:
         try:
@@ -344,8 +349,14 @@ class HixlTransport(_BaseTransport):
             torch.npu.set_device(device)
         bind_ip = _resolve_hixl_host_ip(host_ip)
         opts = {"EnableUseFabricMem": "1"} if self._use_fabric_mem else {}
+        resources = {}
         if channels := os.getenv("RELAX_SHARD_P2P_HIXL_MAX_ACTIVE_CHANNELS"):
-            opts["GlobalResourceConfig"] = json.dumps({"comm_resource_config.max_active_channels": int(channels)})
+            resources["comm_resource_config.max_active_channels"] = int(channels)
+        # HIXL uses its own device rank table, independent of HCCL_NPU_SOCKET_PORT_RANGE.
+        if port := os.getenv("RELAX_SHARD_P2P_HIXL_LISTEN_PORT"):
+            resources["comm_resource_config.listen_port"] = int(port)
+        if resources:
+            opts["GlobalResourceConfig"] = json.dumps(resources)
         engine, engine_name, last_st = None, "", None
         for _ in range(16):
             cand_name, cand_eng = f"{bind_ip}:{_pick_free_tcp_port(bind_ip)}", self._hixl.Hixl()
