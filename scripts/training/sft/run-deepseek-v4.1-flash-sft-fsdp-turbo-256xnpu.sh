@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 # DeepSeek V4.1 Flash 1214 SFT on 16 hosts x 8 physical 910Cs (256 logical devices).
-# Run once on the Ray head. See configs/turbo_config/deepseek_v41_flash.md.
+# Set LAYER_IDS for a single-host run. Run once on the Ray head. See configs/turbo_config/deepseek_v41_flash.md.
 set -eo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,19 +13,45 @@ EXP_NAME="${EXP_NAME:-deepseek-v4.1-flash-sft-fsdp-turbo-256xnpu}"
 now=$(date +%Y%m%d-%H%M%S)
 
 # Keep the SFT producer's token budget in sync with the Turbo actor.
-read -r KV_CP MBS < <(python3 -c '
-import sys, yaml
-cfg = yaml.safe_load(sys.stdin)
+read -r KV_CP MBS NNODES GBS SEQ_LEN TOKEN_BUDGET TURBO_CONFIG < <(python3 - "$TURBO_CONFIG" "${LAYER_IDS:-}" <<'PYTHON'
+import json
+import sys
+
+import yaml
+
+source, selection = sys.argv[1:]
+with open(source) as f:
+    cfg = yaml.safe_load(f)
+nodes, gbs, seq_len, budget = 16, 512, 32768, 36864
+if selection:
+    try:
+        ids = [int(i) for i in selection.split(",")]
+    except ValueError:
+        sys.exit("LAYER_IDS must be comma-separated integers")
+    if ids[0] < 0 or ids != sorted(set(ids)):
+        sys.exit("LAYER_IDS must be strictly increasing, zero-based decoder indices")
+    nodes, gbs, seq_len, budget = 1, 16, 18432, 18432
+    cfg["model"].update(layer_ids=ids, num_hidden_layers=len(ids))
+    cfg["data"].update(max_seq_length=seq_len, batch_size=1)
+    mesh = cfg["distributed"]
+    mesh.update(
+        data_parallel_size=1, fully_shard_parallel_size=16, kv_allgather_parallel_size=4,
+        expert_parallel_size=8, expert_fully_shard_parallel_size=2,
+        vocab_parallel_size=16, vocab_data_parallel_size=1,
+    )
+    mesh["fsdp_plan"].update(cpu_offload=True, pin_memory=False, num_to_forward_prefetch=0, num_to_backward_prefetch=0)
+    source = json.dumps(cfg, separators=(",", ":"))
 cp = cfg.get("distributed", {}).get("kv_allgather_parallel_size", 1)
 mbs = cfg.get("data", {}).get("batch_size", 1)
 if any(type(n) is not int or n <= 0 for n in (cp, mbs)):
     sys.exit("kv_allgather_parallel_size and batch_size must be positive integers")
-print(cp, mbs)
-' < "$TURBO_CONFIG")
+print(cp, mbs, nodes, gbs, seq_len, budget, source)
+PYTHON
+)
 
 RESOURCE_ARGS=(
-    --resource '{"sft":[1,0],"actor":[1,256]}'
-    --nnodes 16
+    --resource "{\"sft\":[1,0],\"actor\":[1,$((NNODES * 16))]}"
+    --nnodes "$NNODES"
     --num-gpus-per-node 16
     --colocate
     --train-backend fsdp_turbo
@@ -44,23 +70,22 @@ if [[ -n "${SAVE_DIR:-}" ]]; then
     )
 fi
 
-# The per-rank budget covers a 36K microbatch. Each sample is capped at 32K in the YAML.
 SFT_ARGS=(
     --loss-type sft
-    --num-rollout "${NUM_STEPS:-50}"
-    --global-batch-size 512
+    --num-rollout "${NUM_STEPS:-${NUM_ROLLOUT:-50}}"
+    --global-batch-size "$GBS"
     --micro-batch-size "${MICRO_BATCH_SIZE:-$MBS}"
-    --max-tokens-per-gpu "$((36864 / KV_CP))"
+    --max-tokens-per-gpu "$((TOKEN_BUDGET / KV_CP))"
     --context-parallel-size "$KV_CP"
-    --seq-length 32768
-    --rollout-max-context-len 32768
+    --seq-length "$SEQ_LEN"
+    --rollout-max-context-len "$SEQ_LEN"
     --calculate-per-token-loss
     --manual-gc
     --manual-gc-interval 4
     --use-dynamic-batch-size
     --balance-data
     --sft-max-in-flight-steps 2
-    --num-data-storage-units 16
+    --num-data-storage-units "$NNODES"
 )
 
 DATA_ARGS=(
@@ -99,7 +124,7 @@ if [[ "${USE_CLEARML:-0}" == 1 ]]; then
         --use-clearml
         --use-metrics-service
         --tb-project-name "${PROJECT_NAME:-Relax/sft/deepseek-v4.1}"
-        --tb-experiment-name "$EXP_NAME-$now"
+        --tb-experiment-name "${CLEARML_TASK:-$EXP_NAME-$now}"
     )
 fi
 TRAIN_ARGS+=("$@")

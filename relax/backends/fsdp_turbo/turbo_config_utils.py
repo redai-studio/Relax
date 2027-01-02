@@ -70,7 +70,7 @@ def load_turbo_config(source: str | None) -> FSDPTurboConfig:
 
     config.relax_performance = PerformanceConfig.from_dict(payload.get("relax_performance"))
     # The inline JSON loader drops model-specific fields outside ModelConfig.
-    for key in ("ple_layer_ids", "long_sequence_chunking_plan", "enable_shared_expert_overlap"):
+    for key in ("layer_ids", "ple_layer_ids", "long_sequence_chunking_plan", "enable_shared_expert_overlap"):
         if key in model_payload:
             setattr(config.model, key, model_payload[key])
     for _flag in (
@@ -379,6 +379,10 @@ def _validate_v41_sft_paths(args) -> None:
     _, config = get_local_model_assets(getattr(args, "hf_checkpoint", None))
     if config.get("model_type") != "deepseek_v41":
         return
+    if args.save or args.load:
+        model = read_turbo_payload(args.turbo_config).get("model") or {}
+        if model.get("layer_ids") is not None:
+            raise ValueError("DeepSeek V4.1 model.layer_ids requires HF initialization without --save or --load")
     if args.save:
         validate_sft_save_directory(args.save, args.load)
     if not (Path(args.hf_checkpoint) / "model.safetensors.index.json").is_file():

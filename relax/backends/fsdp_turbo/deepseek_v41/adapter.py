@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import asdict
+from collections import OrderedDict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -93,13 +94,64 @@ def model_options(config: dict[str, Any], depth: int | None) -> dict[str, Any]:
     )
 
 
+def _validate_layer_ids(text: dict[str, Any], layer_ids: list[int]) -> None:
+    if (
+        not isinstance(layer_ids, list)
+        or not layer_ids
+        or any(type(i) is not int or not 0 <= i < text["num_hidden_layers"] for i in layer_ids)
+        or layer_ids != sorted(set(layer_ids))
+    ):
+        raise ValueError("model.layer_ids must be strictly increasing, zero-based decoder indices")
+
+    # Attention reuses the most recent source. Skipping it can silently bind a different cache.
+    candidate = text["candidate_source_layer_id"]
+    for i in layer_ids:
+        if not text["compress_ratios"][i]:
+            continue
+        for field in ("kv_source_layer_ids", "index_source_layer_ids"):
+            source = max(j for j in text[field] if j <= i)
+            if source not in layer_ids:
+                raise ValueError(f"Layer {i} requires layer {source} from {field}")
+        if 0 <= candidate < i and candidate not in layer_ids:
+            raise ValueError(f"Layer {i} requires candidate source layer {candidate}")
+
+
+def _select_layers(model: torch.nn.Module, layer_ids: list[int]) -> None:
+    # Build with original IDs for Engram hashing. Keep the same HF keys when iterating the shorter stack.
+    layers = model.model.layers
+    model.model.layers = torch.nn.Sequential(OrderedDict((str(i), layers[i]) for i in layer_ids))
+
+    # Runtime reporting and FLOP accounting use positions in the active stack.
+    args = model.model_args
+    positions = {layer: pos for pos, layer in enumerate(layer_ids)}
+
+    def remap(ids: tuple[int, ...]) -> tuple[int, ...]:
+        return tuple(positions[i] for i in ids if i in positions)
+
+    model.model_args = replace(
+        args,
+        n_layers=len(layer_ids),
+        compress_ratios=tuple(args.compress_ratios[i] for i in layer_ids),
+        kv_source_layers=remap(args.kv_source_layers),
+        index_source_layers=remap(args.index_source_layers),
+        candidate_source_layer=positions.get(args.candidate_source_layer, -1),
+        engram_layer_ids=remap(args.engram_layer_ids),
+        engram_num_embeddings=tuple(
+            rows for i, rows in zip(args.engram_layer_ids, args.engram_num_embeddings, strict=True) if i in positions
+        ),
+    )
+
+
 def build_model(checkpoint: str, tokenizer: Any, config: Any, dtype: torch.dtype) -> torch.nn.Module:
     from fsdp_turbo.models.deepseek.deepseek_v41 import build_deepseek_v41_model, prepare_deepseek_v41_model_for_fsdp
     from fsdp_turbo.models.deepseek.deepseek_v41.context_parallel import validate_sequence_length
     from fsdp_turbo.models.deepseek.deepseek_v41.model_args import ModelArgs
 
     raw = json.loads((Path(checkpoint) / "config.json").read_text())
-    options = model_options(raw, config.model.num_hidden_layers)
+    layer_ids = getattr(config.model, "layer_ids", None)
+    if layer_ids is not None:
+        _validate_layer_ids(raw["text_config"], layer_ids)
+    options = model_options(raw, layer_ids[-1] + 1 if layer_ids is not None else config.model.num_hidden_layers)
     model_args = ModelArgs(
         **options,
         # Size the model's position buffers for the padded input, including the last partial block.
@@ -121,6 +173,8 @@ def build_model(checkpoint: str, tokenizer: Any, config: Any, dtype: torch.dtype
         chunk_loss=config.memory.chunk_loss,
         chunk_loss_size=config.memory.chunk_loss_size,
     )
+    if layer_ids is not None:
+        _select_layers(model, layer_ids)
     return prepare_deepseek_v41_model_for_fsdp(
         model, device=torch.accelerator.current_accelerator(), parameter_dtype=dtype
     )
