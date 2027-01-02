@@ -263,6 +263,21 @@ ALGORITHM_SPECS: dict[str, AlgorithmSpec] = {
             "m2po_eps_high",
         ),
     ),
+    "fipo": AlgorithmSpec(
+        name="fipo",
+        reward_normalizer="group_mean_std",
+        requires_complete_reward_groups=True,
+        advantage_fn="grpo_broadcast",
+        policy_loss_fn="fipo",
+        needs_full_log_probs=True,
+        supports_context_parallel=True,
+        policy_scalar_metric_names=(
+            "fipo_future_kl_mean",
+            "fipo_influence_weight_mean",
+            "fipo_safety_keep_ratio",
+            "fipo_clipfrac",
+        ),
+    ),
     "rloo": AlgorithmSpec(
         name="rloo",
         # REINFORCE leave-one-out (arXiv:2402.14740). The baseline is the mean

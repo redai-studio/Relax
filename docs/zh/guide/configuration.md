@@ -328,15 +328,9 @@ driver 与训练 rank 使用不同 UID 时，应在启动前预置共享组可�
 | `--use-precision-aware-optimizer` / `--no-use-precision-aware-optimizer` | 开启 | 关闭 | 开启或关闭 TransformerEngine 精度感知优化器 |
 | `--store-param-remainders` / `--no-store-param-remainders` | 关闭 | 开启 | 控制分布式优化器是否保存参数余数 |
 
-使用动态 FP16 loss scaling（未设置 `--loss-scale`）时，Relax 会为缺省选项保留历史兼容值，并用一条
-warning 列出实际采用的 fallback。设置静态 `--loss-scale` 后，`--initial-loss-scale` 和
-`--min-loss-scale` 不再生效，因此 Relax 不会为它们补默认值、执行校验或发出 warning；两个布尔优化器选项
-缺省时仍使用 FP16 兼容值。显式传入当前生效的选项即可消除 warning。动态模式下，两个 scale 必须为大于零
-的有限值，且 `--min-loss-scale` 不能大于 `--initial-loss-scale`。非 FP16 默认值直接取自 Megatron 的
-`OptimizerConfig`。
+使用动态 FP16 loss scaling（未设置 `--loss-scale`）时，Relax 会为缺省选项保留历史兼容值，并用一条 warning 列出实际采用的 fallback。设置静态 `--loss-scale` 后，`--initial-loss-scale` 和 `--min-loss-scale` 不再生效，因此 Relax 不会为它们补默认值、执行校验或发出 warning；两个布尔优化器选项缺省时仍使用 FP16 兼容值。显式传入当前生效的选项即可消除 warning。动态模式下，两个 scale 必须为大于零的有限值，且 `--min-loss-scale` 不能大于 `--initial-loss-scale`。非 FP16 默认值直接取自 Megatron 的 `OptimizerConfig`。
 
-Qwen3-4B FP16 脚本会显式配置全部四项。传给脚本的额外参数会追加到训练命令末尾，因此可以覆盖脚本值而
-无需修改文件：
+Qwen3-4B FP16 脚本会显式配置全部四项。传给脚本的额外参数会追加到训练命令末尾，因此可以覆盖脚本值而无需修改文件：
 
 ```bash
 bash scripts/training/text/run-qwen3-4B-fp16-8xgpu.sh \
@@ -363,7 +357,7 @@ bash scripts/training/text/run-qwen3-4B-fp16-8xgpu.sh \
 
 | 参数 | 类型 | 默认值 | 可选值 | 说明 |
 |------|------|--------|--------|------|
-| `--advantage-estimator` | str | grpo | 由 `relax/algorithms/spec.py` 的 `ALGORITHM_SPECS` 生成，当前为 `grpo`、`score_centering`、`gspo`、`sapo`、`cispo`、`rloo`、`ppo`、`reinforce_plus_plus`、`reinforce_plus_plus_baseline` | 优势估计器。以 `--help` 为准：取值直接读注册表，新增算法无需改这张表即可出现。OPD 独立于该选项，使用 `--use-opd` 及对应 KL/loss 系数启用 |
+| `--advantage-estimator` | str | grpo | `grpo`、`score_centering`、`gspo`、`sapo`、`cispo`、`m2po`、`fipo`、`rloo`、`ppo`、`reinforce_plus_plus`、`reinforce_plus_plus_baseline` | 优势估计器。`--help` 从 `relax/algorithms/spec.py` 的 `ALGORITHM_SPECS` 读取可选值。OPD 通过 `--use-opd` 和对应的 KL 或损失系数单独启用 |
 | `--normalize-advantages` | flag | False | - | 是否归一化优势 |
 | `--disable-grpo-std-normalization` | flag | - | - | 禁用 GRPO 标准差归一化（来自 [Dr.GRPO](https://arxiv.org/pdf/2503.20783)） |
 | `--disable-rewards-normalization` | flag | - | - | 禁用 reward 归一化 |
@@ -409,6 +403,25 @@ PPO 当前支持同步 colocate 模式，并要求在 `--resource` 中包含 `cr
 |------|------|--------|------|
 | `--sapo-tau-pos` | float | 1.0 | SAPO 正优势温度 |
 | `--sapo-tau-neg` | float | 1.05 | SAPO 负优势温度 |
+
+### FIPO 参数
+
+以下参数在 `--advantage-estimator fipo` 时生效。可选数值参数在命令行中可写为 `none`，在 YAML 中写为 `null`。此时折扣因子由半衰期推导，其余可选项关闭对应限制。详见 [FIPO 示例](../examples/algorithms.md#fipo)。
+
+| 参数 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `--fipo-decay-rate` | float | 32.0 | 以 token 位置计的半衰期，必须为正数 |
+| `--fipo-gamma` | float / none | none | 直接指定 [0, 1] 内的折扣因子。0 只计当前 token，1 对整个后缀不衰减 |
+| `--fipo-alpha` | float | 1.0 | 取指数前的非负缩放系数 |
+| `--fipo-kl-mode` | str | k1 | 有符号对数比（`k1`）、其平方的一半（`k2`）或非负估计量 `k3` |
+| `--fipo-clip-low` | float / none | 1.0 | 影响权重下界，须非负 |
+| `--fipo-clip-high` | float / none | 1.2 | 影响权重上界，须非负且不低于已设置的下界 |
+| `--fipo-safety-threshold` | float / none | 2.0 | 触发负优势保护的重要性比阈值，须为正数 |
+| `--fipo-safety-min-weight` | float | 0.8 | 保护下界，取值范围为 [0, 1]。保护上界为 1 |
+| `--fipo-dual-clip` | float / none | 3.0 | 大于 1 的 Dual-Clip 系数，也用作参与过滤阈值 |
+| `--disable-fipo-dual-clip-participation-mask` | flag | 关闭 | 允许高重要性比 token 参与未来 KL 累加，保留损失中的 Dual-Clip |
+| `--fipo-max-future-kl` | float | 20.0 | 缩放后指数输入的正数限幅，另受数据类型的安全上限约束 |
+| `--fipo-chunk-size` | int | 128 | 扫描块宽度，须为正整数。调整块宽不会截断后缀 |
 
 ### Critic 配置
 
@@ -629,18 +642,9 @@ Agent Judge 可通过 `--group-rm --custom-rm-path package.module.score_group` �
 | `--genrm-engine-config` | json | None | GenRM 引擎初始化参数。示例：`'{"dp_size": 1, "pp_size": 1, "max_total_tokens": 8192}'` |
 | `--genrm-sampling-config` | json | None | GenRM 采样参数。可用 key：`temperature`（默认 0.1）、`top_p`（默认 1.0）、`top_k`（默认 -1）、`max_response_len`（默认 4096） |
 
-使用框架管理的 Rollout 时，可以在 Megatron 全异步训练中设置 `--genrm-backend rollout`。
-在 `--resource` 中配置 `"genrm": [1, 0]`，专用 GenRM 模型和引擎配置留空。
-该模式使用首个配置的 Rollout 策略模型提供 `/generate` 和非流式 `/v1/chat/completions`，图片输入能力取决于模型。
-权重发布成功后开放评分，支持全量权重和合并后的 LoRA 更新。
-`/generate` 请求可省略 `route_key` 或使用 `__default__`。其他键返回 HTTP 422。
-共享评分要求所有策略引擎都收到已发布的权重。使用该后端时请关闭自动扩容，手工扩容请求会返回 HTTP 409。
+使用框架管理的 Rollout 时，可以在 Megatron 全异步训练中设置 `--genrm-backend rollout`。在 `--resource` 中配置 `"genrm": [1, 0]`，专用 GenRM 模型和引擎配置留空。该模式使用首个配置的 Rollout 策略模型提供 `/generate` 和非流式 `/v1/chat/completions`，图片输入能力取决于模型。权重发布成功后开放评分，支持全量权重和合并后的 LoRA 更新。`/generate` 请求可省略 `route_key` 或使用 `__default__`。其他键返回 HTTP 422。共享评分要求所有策略引擎都收到已发布的权重。使用该后端时请关闭自动扩容，手工扩容请求会返回 HTTP 409。
 
-标准和 Agentic 训练 rollout 记录本进程中 GenRM 客户端的调用次数 `perf/genrm_calls/sum`、
-HTTP 尝试次数 `perf/genrm_attempts/sum` 和耗时 `perf/genrm_time/{sum,mean,max}`。
-每次调用结束时计数一次，耗时以秒为单位，包含重试和退避。跨步的 Agentic 调用计入结束时所在的统计窗口。
-评测请求和独立 Ray RewardWorker 进程内的调用不计入这些指标。OpenAI 格式的评分请求可通过
-`GenRMClient.chat_completions()` 纳入统计。Partial GenRM 只统计实际发出的分段请求，跳过重放结果。
+标准和 Agentic 训练 rollout 记录本进程中 GenRM 客户端的调用次数 `perf/genrm_calls/sum`、HTTP 尝试次数 `perf/genrm_attempts/sum` 和耗时 `perf/genrm_time/{sum,mean,max}`。每次调用结束时计数一次，耗时以秒为单位，包含重试和退避。跨步的 Agentic 调用计入结束时所在的统计窗口。评测请求和独立 Ray RewardWorker 进程内的调用不计入这些指标。OpenAI 格式的评分请求可通过 `GenRMClient.chat_completions()` 纳入统计。Partial GenRM 只统计实际发出的分段请求，跳过重放结果。
 
 ---
 

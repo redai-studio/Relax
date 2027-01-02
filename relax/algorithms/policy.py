@@ -6,7 +6,8 @@ The kernels in :mod:`relax.utils.training.ppo_utils` take different argument
 lists. These adapters normalise them to ``fn(args, *, log_probs, ppo_kl,
 advantages)`` so the caller can look one up by name instead of branching on the
 algorithm. Score centering additionally consumes generation-time candidates
-through its explicit optional context.
+through its explicit optional context. FIPO needs response boundaries and
+the full response when context parallelism shards the tokens.
 """
 
 from collections.abc import Callable
@@ -14,6 +15,7 @@ from typing import Any
 
 import torch
 
+from relax.algorithms.fipo import FIPOConfig, compute_fipo_loss
 from relax.algorithms.score_centering import compute_score_centering_loss
 from relax.algorithms.spec import get_algorithm
 from relax.utils.training.ppo_utils import (
@@ -86,6 +88,34 @@ def policy_loss_m2po(
     )
 
 
+def policy_loss_fipo(
+    args: Any,
+    *,
+    log_probs: torch.Tensor,
+    ppo_kl: torch.Tensor,
+    advantages: torch.Tensor,
+    fipo_context: dict[str, Any],
+) -> tuple[torch.Tensor, ...]:
+    """Weight the clipped token surrogate by detached future KL influence."""
+    eps_clip_high = args.eps_clip if args.eps_clip_high is None else args.eps_clip_high
+    loss, clipfrac, metrics = compute_fipo_loss(
+        ppo_kl=ppo_kl,
+        advantages=advantages,
+        eps_clip=args.eps_clip,
+        eps_clip_high=eps_clip_high,
+        config=FIPOConfig.from_args(args),
+        **fipo_context,
+    )
+    return (
+        loss,
+        clipfrac,
+        metrics["fipo_future_kl_mean"],
+        metrics["fipo_influence_weight_mean"],
+        metrics["fipo_safety_keep_ratio"],
+        metrics["fipo_clipfrac"],
+    )
+
+
 def policy_loss_rloo(
     args: Any,
     *,
@@ -133,6 +163,7 @@ POLICY_LOSS_FNS: dict[str, Callable[..., tuple[Any, ...]]] = {
     "sapo": policy_loss_sapo,
     "cispo": policy_loss_cispo,
     "m2po": policy_loss_m2po,
+    "fipo": policy_loss_fipo,
     "rloo": policy_loss_rloo,
     "score_centering": policy_loss_score_centering,
 }
@@ -145,6 +176,7 @@ def compute_policy_loss_for(
     ppo_kl: torch.Tensor,
     advantages: torch.Tensor,
     score_centering_context: dict[str, torch.Tensor] | None = None,
+    fipo_context: dict[str, Any] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
     """Dispatch the registered policy loss and name its scalar diagnostics."""
     spec = get_algorithm(args.advantage_estimator)
@@ -153,6 +185,12 @@ def compute_policy_loss_for(
         if score_centering_context is None:
             raise ValueError("Score centering requires rollout and current candidate log-probabilities")
         extra["score_centering_context"] = score_centering_context
+    if spec.policy_loss_fn == "fipo":
+        if fipo_context is None:
+            raise ValueError(
+                "FIPO policy loss requires fipo_context with per-sample loss masks and sequence boundaries"
+            )
+        extra["fipo_context"] = fipo_context
     pg_loss, pg_clipfrac, *scalar_metric_values = POLICY_LOSS_FNS[spec.policy_loss_fn](
         args,
         log_probs=log_probs,

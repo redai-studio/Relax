@@ -245,6 +245,11 @@ def _add_fp8_target_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _optional_float(value: str) -> float | None:
+    """Allow an explicit 'none' to turn off an optional numeric setting."""
+    return None if value.lower() == "none" else float(value)
+
+
 def get_slime_extra_args_provider(add_custom_arguments=None):
     def add_slime_arguments(parser):
         # Ray
@@ -2370,6 +2375,35 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 default=0.5,
                 help="M2PO minimum upper clip epsilon floor (paper default: 0.5)",
             )
+            parser.add_argument("--fipo-decay-rate", type=float, default=32.0, help="Future KL half-life in tokens.")
+            parser.add_argument(
+                "--fipo-gamma", type=_optional_float, default=None, help="Override the per-token discount."
+            )
+            parser.add_argument("--fipo-alpha", type=float, default=1.0, help="Scale future KL before exponentiation.")
+            parser.add_argument(
+                "--fipo-kl-mode", type=str, choices=["k1", "k2", "k3"], default="k1", help="Future KL estimator."
+            )
+            parser.add_argument("--fipo-clip-low", type=_optional_float, default=1.0, help="Weight floor or none.")
+            parser.add_argument("--fipo-clip-high", type=_optional_float, default=1.2, help="Weight ceiling or none.")
+            parser.add_argument(
+                "--fipo-safety-threshold",
+                type=_optional_float,
+                default=2.0,
+                help="Ratio above which to limit negative-advantage weights, or none.",
+            )
+            parser.add_argument("--fipo-safety-min-weight", type=float, default=0.8, help="Safety clamp floor.")
+            parser.add_argument(
+                "--fipo-dual-clip", type=_optional_float, default=3.0, help="Dual-clip factor or none."
+            )
+            parser.add_argument(
+                "--disable-fipo-dual-clip-participation-mask",
+                action="store_false",
+                dest="fipo_dual_clip_participation_mask",
+                default=True,
+                help="Include tokens above the dual-clip ratio in future KL.",
+            )
+            parser.add_argument("--fipo-max-future-kl", type=float, default=20.0, help="Bound the weight exponent.")
+            parser.add_argument("--fipo-chunk-size", type=int, default=128, help="Future KL scan block width.")
             parser.add_argument(
                 "--disable-compute-advantages-and-returns",
                 action="store_false",
@@ -4450,6 +4484,15 @@ def _validate_score_centering_args(args: argparse.Namespace) -> None:
         raise ValueError("Score-centering MIS bounds must be finite and satisfy 0 < low <= high.")
 
 
+def _validate_fipo_args(args: argparse.Namespace) -> None:
+    if args.advantage_estimator != "fipo":
+        return
+
+    from relax.algorithms.fipo import FIPOConfig
+
+    FIPOConfig.from_args(args)
+
+
 def validate_algorithm_args(args) -> None:
     """Apply the constraints the algorithm registry declares for this run.
 
@@ -4472,6 +4515,7 @@ def validate_algorithm_args(args) -> None:
 
     args.use_critic = spec.needs_critic
     _validate_score_centering_args(args)
+    _validate_fipo_args(args)
 
     if not spec.supports_context_parallel and (
         getattr(args, "context_parallel_size", 1) != 1 or getattr(args, "dynamic_context_parallel", False)
